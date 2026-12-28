@@ -1751,6 +1751,12 @@ void TestD12SubmittedVelocity() {
             && !camera::VelocityView(image, DXGI_FORMAT_R32G32_FLOAT), "velocity needs the actual typed RG view");
   image.Format = DXGI_FORMAT_R32G32_FLOAT;
   Check(camera::VelocityView(image, image.Format), "whole RG32F render target");
+  Check(!camera::VelocityView(image, DXGI_FORMAT_R16G16B16A16_SNORM), "equal byte width does not imply a copy family");
+  image.Format = DXGI_FORMAT_R16G16B16A16_TYPELESS;
+  Check(camera::VelocityView(image, DXGI_FORMAT_R16G16B16A16_SNORM)
+            && !camera::VelocityView(image, DXGI_FORMAT_R16G16B16A16_FLOAT), "signed velocity RTV on typeless RGBA16");
+  image.Format = DXGI_FORMAT_R16G16B16A16_SNORM;
+  Check(camera::VelocityView(image, image.Format), "whole signed RGBA16 render target");
   image.SampleDesc.Count = 4;
   Check(!camera::VelocityView(image, image.Format), "multisampled velocity cannot be copied directly");
 
@@ -1758,7 +1764,7 @@ void TestD12SubmittedVelocity() {
   constexpr uintptr_t OUTPUT = 2400, RG = 2500, WRITER = 1300, TRANSITION = 1301;
   const std::array<uintptr_t, 1> buffers{OUTPUT};
   const auto hold = [](uintptr_t id) { return std::shared_ptr<void>(reinterpret_cast<void*>(id), [](void*) {}); };
-  const camera::VelocityTarget velocity{hold(RG), DXGI_FORMAT_R16G16_FLOAT, 1024, 576};
+  camera::VelocityTarget velocity{hold(RG), DXGI_FORMAT_R16G16_FLOAT, 1024, 576};
   const camera::VelocityTarget buffer{hold(OUTPUT), DXGI_FORMAT_R16G16_FLOAT, 1280, 720};
   constexpr camera::Viewport render{.width = 960.f, .height = 540.f};
   camera::FrameTarget frame{.source = SOURCE, .frame = {.epoch = 7}, .viewport = {.width = 1280.f, .height = 720.f}};
@@ -1845,7 +1851,10 @@ void TestD12SubmittedVelocity() {
   }
   Check(velocity.owner.use_count() == references, "velocity identity does not pin the application image");
   observe.RemoveResource(SOURCE.device, RG);
+  velocity.format = DXGI_FORMAT_R16G16B16A16_SNORM;
   const auto reused = capture(Fault::NONE);
+  Check(reused.owner == velocity.owner && reused.format == velocity.format,
+        "submitted signed velocity retains its view");
   Check(picked.key && reused.key && reused.key != picked.key, "recycled address gets a new velocity identity");
 }
 

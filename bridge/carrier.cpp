@@ -80,7 +80,8 @@ class DirectWriter {
 };
 
 struct DepthImport {
-  ComPtr<ID3D12Resource> image, motion, wide_motion;
+  ComPtr<ID3D12Resource> image;
+  std::array<ComPtr<ID3D12Resource>, MOTION_FORMATS.size()> motion;
   ComPtr<ID3D12Fence> reader;
   uint64_t point = 0;
   bool armed = false;
@@ -338,7 +339,9 @@ int Run(Session* session) {
   const auto addon = GetModuleHandleW(L"renodx-dlss5.addon64");
   const auto host = GetModuleHandleW(L"dxgi.dll");
   if (!addon || !host || !GetProcAddress(host, "ReShadeRegisterAddon")) return fail(Status::HOST_MISSING, E_NOINTERFACE);
-  DepthImportPlan depth_plan, motion_plan, wide_motion_plan;
+  DepthImportPlan depth_plan;
+  std::array<DepthImportPlan, MOTION_FORMATS.size()> motion_plans;
+  constexpr auto DECODED_PLANE = MotionFormatIndex(DXGI_FORMAT_R16G16_FLOAT);
   const auto depth_support = [&](DXGI_FORMAT format) -> HRESULT {
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{.Format = format};
     constexpr auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
@@ -736,12 +739,12 @@ int Run(Session* session) {
     ID3D12Resource* decoded = nullptr;
     if (SceneDepthApi(route.api) && !redraw) {
       const auto& raw = frame.candidate;
-      const bool wide = raw.format == DXGI_FORMAT_R32G32_FLOAT;
-      auto& candidate = wide ? input.depth.wide_motion : input.depth.motion;
-      auto& plan = wide ? wide_motion_plan : motion_plan;
+      const auto plane = MotionFormatIndex(raw.format);
       if (!editing && session->motion_requested && ValidCandidate(route, raw)
-          && input.depth.Open(device.Get(), route, raw, candidate, plan, selected, now, depth_support, depth_report)) {
-        decoded = audit.Record(device.Get(), copy.list.Get(), input.texture.Get(), candidate.Get(), raw.key,
+          && input.depth.Open(device.Get(), route, raw, input.depth.motion[plane], motion_plans[plane],
+                              selected, now, depth_support, depth_report)) {
+        decoded = audit.Record(device.Get(), copy.list.Get(), input.texture.Get(),
+                               input.depth.motion[plane].Get(), raw.key,
                                frame.sequence, raw.reference, selected, completed, output.submitted + 1, raw.width, raw.height);
       } else {
         audit.Discontinuity();
@@ -816,9 +819,9 @@ int Run(Session* session) {
           uint64_t texture;
           DXGI_FORMAT format = DXGI_FORMAT_R16G16_FLOAT;
         };
-        if (input.depth.Open(device.Get(), route, MotionPlane{frame.scene.motion}, input.depth.motion,
-                             motion_plan, selected, now, depth_support, depth_report)) {
-          scene.motion = input.depth.motion.Get();
+        if (input.depth.Open(device.Get(), route, MotionPlane{frame.scene.motion}, input.depth.motion[DECODED_PLANE],
+                             motion_plans[DECODED_PLANE], selected, now, depth_support, depth_report)) {
+          scene.motion = input.depth.motion[DECODED_PLANE].Get();
         }
       }
       hr = direct_writer.Submit(addon, chain.Get(), identity, [&] {
@@ -827,9 +830,11 @@ int Run(Session* session) {
       });
       input.depth.Submitted(view);
       const auto demand = depth_plan.Demand(view.requested && scene.need_depth, now, depth_support, depth_report);
-      const bool motion = scene.motion_requested && ((route.api == Api::D3D11 && motion_plan.MotionDemand(now, depth_support, depth_report))
-          || (SceneDepthApi(route.api) && (motion_plan.MotionDemand(now, depth_support, depth_report)
-              || wide_motion_plan.MotionDemand(now, depth_support, depth_report, DXGI_FORMAT_R32G32_FLOAT))));
+      const bool motion = scene.motion_requested && (route.api == Api::D3D11
+          ? motion_plans[DECODED_PLANE].MotionDemand(now, depth_support, depth_report)
+          : SceneDepthApi(route.api) && std::ranges::any_of(MOTION_FORMATS, [&](DXGI_FORMAT format) {
+              return motion_plans[MotionFormatIndex(format)].MotionDemand(now, depth_support, depth_report, format);
+            }));
       InterlockedExchange(&session->discover_requested, scene.discover_requested && (motion || demand != DepthDemand::NONE));
       InterlockedExchange(&session->motion_requested, motion);
       InterlockedExchange(&session->camera_requested, scene.camera_requested && demand != DepthDemand::NONE);

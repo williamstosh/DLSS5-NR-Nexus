@@ -393,15 +393,19 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
   constexpr UINT SLOT = 1;
   uint64_t generation = 0;
   std::array<bridge::OwnedHandle, 2> recipients;
-  for (const bool full : {false, true}) {
+  std::array<bridge::ScenePlaneExports, bridge::MOTION_FORMATS.size()> velocities;
+  for (const auto motion_format : {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_SNORM,
+                                   DXGI_FORMAT_R32G32_FLOAT}) {
+    const bool full = motion_format == DXGI_FORMAT_R32G32_FLOAT;
+    const bool snorm = motion_format == DXGI_FORMAT_R16G16B16A16_SNORM;
     const auto format = full ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT;
     const auto demand = full ? bridge::DepthDemand::FLOAT32 : bridge::DepthDemand::AUTO;
     auto& recipient = recipients[full ? 1 : 0];
     ComPtr<ID3D12Resource> imported, imported_motion;
-    bridge::ScenePlaneExports motion_planes;
+    auto& motion_planes = velocities.at(bridge::MotionFormatIndex(motion_format));
     bridge::OwnedHandle motion_recipient;
-    const auto motion_format = full ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R16G16_FLOAT;
-    const auto typeless = full ? DXGI_FORMAT_R32G32_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS;
+    const auto typeless = snorm ? DXGI_FORMAT_R16G16B16A16_TYPELESS
+                                 : full ? DXGI_FORMAT_R32G32_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS;
     for (const bool reversed : {false, true}) {
       const auto depth = reversed ? FORMATS[4] : FORMATS[0];  // R32/D32 or R24G8/D24S8
       const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = WIDTH, .Height = HEIGHT,
@@ -431,14 +435,18 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
       // Reuse this exact Direct list and color slot. The second submission
       // has a smaller, typed motion image with a different row stride.
       const UINT width = reversed ? WIDTH - 3 : WIDTH, height = reversed ? HEIGHT - 2 : HEIGHT;
-      const size_t pixel_bytes = full ? 8 : 4;
+      const size_t pixel_bytes = (full || snorm) ? 8 : 4;
       std::vector<uint8_t> vectors(width * height * pixel_bytes);
       for (UINT y = 0; y < height; ++y) {
         for (UINT x = 0; x < width; ++x) {
           const float u = static_cast<float>(x + generation) / 256.f;
           const float v = -static_cast<float>(y + generation) / 128.f;
           auto* pixel = vectors.data() + (y * width + x) * pixel_bytes;
-          if (full) {
+          if (snorm) {
+            const std::array<int16_t, 4> packed{static_cast<int16_t>(x + 1),
+                                                static_cast<int16_t>(-1 - static_cast<int>(y)), -32768, 32767};
+            std::memcpy(pixel, packed.data(), pixel_bytes);
+          } else if (full) {
             const std::array pair{u, v};
             std::memcpy(pixel, pair.data(), pixel_bytes);
           } else {

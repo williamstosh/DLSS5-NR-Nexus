@@ -730,12 +730,15 @@ void CheckAuditedMotion(ID3D11DeviceContext* context) {
   auto& view = fixture.srvs[3];
   D3D11_TEXTURE2D_DESC desc{};
   texture->GetDesc(&desc);
-  desc.Format = DXGI_FORMAT_R32G32_FLOAT;
-  ComPtr<ID3D11Texture2D> actual;
-  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, texture.ReleaseAndGetAddressOf()))
-            && SUCCEEDED(device->CreateShaderResourceView(texture.Get(), nullptr, view.ReleaseAndGetAddressOf()))
-            && feed::internal::ReadSurface(view.Get(), pass.frame, 3, 0, desc.Format, &pass.inputs[3], &actual),
-        "generic velocity binding");
+  for (const auto format : {DXGI_FORMAT_R16G16B16A16_SNORM, DXGI_FORMAT_R32G32_FLOAT}) {
+    desc.Format = format;
+    ComPtr<ID3D11Texture2D> actual;
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, texture.ReleaseAndGetAddressOf()))
+              && SUCCEEDED(device->CreateShaderResourceView(texture.Get(), nullptr, view.ReleaseAndGetAddressOf()))
+              && feed::internal::ReadSurface(view.Get(), pass.frame, 3, 0, format, &pass.inputs[3], &actual)
+              && pass.inputs[3].kind == feed::Kind::MOTION && pass.inputs[3].format == format,
+          "typed generic velocity binding");
+  }
   desc.Width = desc.Height = 1;
   desc.Usage = D3D11_USAGE_STAGING;
   desc.BindFlags = desc.MiscFlags = 0;

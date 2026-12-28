@@ -97,7 +97,7 @@ struct FrameView {
   bool operator==(const FrameView&) const = default;
 };
 
-// A raw RG render target, never a decoded field. Its consumer still has
+// A raw velocity target, never a decoded field. Its consumer still has
 // to establish direction, units and coverage against the actual color.
 inline bool VelocityView(const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT format) noexcept {
   return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
@@ -105,7 +105,9 @@ inline bool VelocityView(const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT format) no
       && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
       && ((format == DXGI_FORMAT_R16G16_FLOAT && (desc.Format == format || desc.Format == DXGI_FORMAT_R16G16_TYPELESS))
           || (format == DXGI_FORMAT_R32G32_FLOAT
-              && (desc.Format == format || desc.Format == DXGI_FORMAT_R32G32_TYPELESS)));
+              && (desc.Format == format || desc.Format == DXGI_FORMAT_R32G32_TYPELESS))
+          || (format == DXGI_FORMAT_R16G16B16A16_SNORM
+              && (desc.Format == format || desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS)));
 }
 
 struct VelocityTarget {
@@ -811,7 +813,7 @@ struct VelocityWatch {
     for (const auto& target : targets) {
       const auto id = reinterpret_cast<uintptr_t>(target.owner.get());
       if (!id || std::ranges::find(buffers, id) != buffers.end()) continue;
-      if (target.format != DXGI_FORMAT_R16G16_FLOAT && target.format != DXGI_FORMAT_R32G32_FLOAT) {
+      if (!::scene_feed::live_policy::VelocityRank(target.format)) {
         list.unsupported |= 1u << list.count;
       } else {
         uses.try_emplace(id, Use{target});

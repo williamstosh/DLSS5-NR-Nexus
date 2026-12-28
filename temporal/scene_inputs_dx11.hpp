@@ -229,6 +229,7 @@ inline bool ReadSurface(ID3D11View* view, const Frame& frame, uint32_t slot, uin
     case DXGI_FORMAT_R16G16_SNORM:
     case DXGI_FORMAT_R32G32_FLOAT:
     case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
       surface->kind = Kind::MOTION;
       break;
     case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:

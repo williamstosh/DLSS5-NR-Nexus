@@ -54,9 +54,8 @@ class Producer {
   std::shared_ptr<Channel> channel_;
   std::shared_ptr<DepthSend11> depth11_;
   ScenePlaneExports normalized_;
-  // Never replace a shared handle on alternating RG16/RG32 targets.
   // Each format is allocated lazily, only when selected by the source.
-  std::array<ScenePlaneExports, 2> motion_planes_;
+  std::array<ScenePlaneExports, MOTION_FORMATS.size()> motion_planes_;
   ComPtr<ID3D11Device5> device11_;
   ComPtr<ID3D11Texture2D> resolved_;
   ComPtr<ID3D12Device> device12_;
@@ -463,13 +462,14 @@ class Producer {
     if (!RequestedMotion() || route_.api != Api::VULKAN || !MotionFormat(format)
         || !device12_ || slot.generation != route_.generation || slot.index >= SLOT_COUNT || slot.value != next_value_
         || channel_->session->slots[slot.index].owner != static_cast<LONG>(Owner::SOURCE)) return {};
-    return motion_planes_[format == DXGI_FORMAT_R32G32_FLOAT].Get12(*channel_, device12_.Get(), slot.index, format);
+    return motion_planes_[MotionFormatIndex(format)].Get12(*channel_, device12_.Get(), slot.index, format);
   }
 
   bool Publish12(const CaptureSlot& slot, uint64_t source_generation, bool reversed, DXGI_FORMAT format,
                  uint32_t width, uint32_t height, uint64_t key, const SceneProjection& camera = {}) {
-    const auto& planes = motion_planes_[format == DXGI_FORMAT_R32G32_FLOAT];
-    const auto candidate = planes.Candidate12(slot.index, key, current_.sequence - 1, width, height);
+    const auto plane = MotionFormatIndex(format);
+    const auto candidate = plane < motion_planes_.size()
+        ? motion_planes_[plane].Candidate12(slot.index, key, current_.sequence - 1, width, height) : MotionCandidate{};
     return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed, camera), 0, {}, candidate);
   }
 

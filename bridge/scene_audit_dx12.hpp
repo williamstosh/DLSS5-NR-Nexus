@@ -235,7 +235,7 @@ class MotionAudit12 {
     const auto velocity = candidate->GetDesc();
     if (image.Width < 2 || image.Height < 2 || width > image.Width || height > image.Height
         || width > velocity.Width || height > velocity.Height
-        || (velocity.Format != DXGI_FORMAT_R16G16_FLOAT && velocity.Format != DXGI_FORMAT_R32G32_FLOAT)) return abandon();
+        || !policy::VelocityRank(velocity.Format)) return abandon();
     if (!width_) {
       width_ = static_cast<UINT>(image.Width);
       height_ = image.Height;

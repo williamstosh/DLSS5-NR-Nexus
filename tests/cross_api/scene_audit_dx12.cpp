@@ -21,9 +21,11 @@ using DirectX::PackedVector::XMConvertFloatToHalf;
 using DirectX::PackedVector::XMConvertHalfToFloat;
 constexpr UINT WIDTH = 640, HEIGHT = 360;
 
-void Exercise(d3d12_test::Gpu& gpu, bool half) {
+void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format) {
+  const bool half = format == DXGI_FORMAT_R16G16_FLOAT;
+  const bool snorm = format == DXGI_FORMAT_R16G16B16A16_SNORM;
   auto color = gpu.Texture(WIDTH, HEIGHT);
-  auto velocity = gpu.Texture(WIDTH, HEIGHT, half ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R32G32_FLOAT);
+  auto velocity = gpu.Texture(WIDTH, HEIGHT, format);
   auto picture = gpu.CreateTextureTransfer(color.Get());
   auto vectors = gpu.CreateTextureTransfer(velocity.Get());
   const UINT width = half ? WIDTH / 2 : WIDTH, height = half ? HEIGHT / 2 : HEIGHT;
@@ -39,6 +41,11 @@ void Exercise(d3d12_test::Gpu& gpu, bool half) {
       if (half) {
         const std::array pair{XMConvertFloatToHalf(-dx / 2), XMConvertFloatToHalf(dy / 2)};
         std::memcpy(raw.data() + ((height - 1 - y) * WIDTH + x) * stride, pair.data(), stride);
+      } else if (snorm) {
+        // The XY channels are signed UVs. BA must not affect the reading.
+        const std::array<int16_t, 4> packed{static_cast<int16_t>(std::lround(dx * 32767.f / WIDTH)),
+                                            static_cast<int16_t>(std::lround(-dy * 32767.f / HEIGHT)), -32768, 32767};
+        std::memcpy(raw.data() + (y * WIDTH + x) * stride, packed.data(), stride);
       } else {
         const std::array pair{dx / WIDTH, -dy / HEIGHT};
         std::memcpy(raw.data() + (y * WIDTH + x) * stride, pair.data(), stride);
@@ -107,7 +114,8 @@ void Exercise(d3d12_test::Gpu& gpu, bool half) {
       }
     }
     std::printf("WARP BridgeMotion raw=%s active=%ux%u pairs=%u ratio=%.6f pixels=%u\n",
-                half ? "RG16F" : "RG32F", width, height, audit.Pairs(), audit.BestRatio(), width * height);
+                half ? "RG16F" : snorm ? "RGBA16_SNORM" : "RG32F",
+                width, height, audit.Pairs(), audit.BestRatio(), width * height);
   }
   Check(!record(17, LAST + 3, LAST + 2, gpu.serial), "skipped source used an unrelated reference");
   gpu.Submit();
@@ -165,8 +173,9 @@ int main(int argc, char** argv) {
       layer->EnableDebugLayer();
     }
     d3d12_test::Gpu gpu(false, WIDTH, HEIGHT);
-    Exercise(gpu, true);
-    Exercise(gpu, false);
+    Exercise(gpu, DXGI_FORMAT_R16G16_FLOAT);
+    Exercise(gpu, DXGI_FORMAT_R32G32_FLOAT);
+    Exercise(gpu, DXGI_FORMAT_R16G16B16A16_SNORM);
     if (debug) {
       Microsoft::WRL::ComPtr<ID3D12InfoQueue> messages;
       Check(SUCCEEDED(gpu.device.As(&messages)), "D3D12 message queue");

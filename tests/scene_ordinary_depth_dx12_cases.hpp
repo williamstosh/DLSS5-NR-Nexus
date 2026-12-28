@@ -99,8 +99,9 @@ struct Geometry {
     if (packed) {
       // The auxiliary render target does not change the first depth plane.
       pso.NumRenderTargets = 2;
-      pso.RTVFormats[1] = DXGI_FORMAT_R16G16_FLOAT;
       for (const auto format : {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D16_UNORM}) {
+        pso.RTVFormats[1] = format == DXGI_FORMAT_D24_UNORM_S8_UINT ? DXGI_FORMAT_R16G16B16A16_SNORM
+                                                                  : DXGI_FORMAT_R16G16_FLOAT;
         pso.DSVFormat = format;
         ComPtr<ID3D12PipelineState> mrt;
         Check(SUCCEEDED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&mrt))), "ordinary MRT pipeline");

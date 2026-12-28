@@ -170,7 +170,8 @@ inline void Targets(api::command_list* list, uint32_t count, const api::resource
       const auto view = device->get_resource_view_desc(colors[i]);
       const auto format = static_cast<DXGI_FORMAT>(view.format);
       if (!(format >= DXGI_FORMAT_R16G16_TYPELESS && format <= DXGI_FORMAT_R16G16_SINT)
-          && !(format >= DXGI_FORMAT_R32G32_TYPELESS && format <= DXGI_FORMAT_R32G32_SINT)) continue;
+          && !(format >= DXGI_FORMAT_R32G32_TYPELESS && format <= DXGI_FORMAT_R32G32_SINT)
+          && !(format >= DXGI_FORMAT_R16G16B16A16_TYPELESS && format <= DXGI_FORMAT_R16G16B16A16_SINT)) continue;
       const auto id = device->get_resource_from_view(colors[i]).handle;
       if (!id) continue;
       auto& target = targets[n++];

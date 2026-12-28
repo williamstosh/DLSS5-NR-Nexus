@@ -693,7 +693,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               auto& writer = channel.depth12;
               if (writer) writer->Release(slot);
               const bool copy_depth = candidate && demand != bridge::DepthDemand::NONE;
-              const bool copy_motion = candidate.motion && sink.RequestedMotion();
+              const auto plane = bridge::MotionFormatIndex(candidate.motion_format);
+              const bool copy_motion = candidate.motion && plane < velocities.size() && sink.RequestedMotion();
               if (!copy_depth && !copy_motion) return {};
               if (!writer) {
                 try {
@@ -703,8 +704,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                 }
               }
               if (copy_motion) {
-                auto& velocity = velocities[candidate.motion_format == DXGI_FORMAT_R32G32_FLOAT];
-                motion = writer->RecordMotion(channel, velocity, device, list, slot, candidate.motion.Get(),
+                motion = writer->RecordMotion(channel, velocities[plane], device, list, slot, candidate.motion.Get(),
                     candidate.motion_state, candidate.motion_format, candidate.motion_width, candidate.motion_height,
                     candidate.motion_key, sink.CurrentSequence() - 1);
               }

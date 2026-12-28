@@ -45,7 +45,7 @@ try {
     $arguments = @()
     if ($DebugLayer) { $arguments += '--debug' }
     $lines = @(Invoke-TestProcess -Executable $exe -Directory $output -Name 'audit' -Arguments $arguments)
-    foreach ($format in 'RG16F','RG32F') {
+    foreach ($format in 'RG16F','RG32F','RGBA16_SNORM') {
         if (!($lines -match "^WARP BridgeMotion raw=$format ")) { throw "Missing $format readback." }
     }
     $lines | Write-Host

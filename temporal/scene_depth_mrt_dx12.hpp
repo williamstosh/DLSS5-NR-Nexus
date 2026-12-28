@@ -46,7 +46,8 @@ inline bool Color(DXGI_FORMAT format) {
 }
 
 inline bool Auxiliary(DXGI_FORMAT format) {
-  return format == DXGI_FORMAT_R16G16_FLOAT || format == DXGI_FORMAT_R32G32_FLOAT;
+  return format == DXGI_FORMAT_R16G16_FLOAT || format == DXGI_FORMAT_R32G32_FLOAT
+      || format == DXGI_FORMAT_R16G16B16A16_SNORM;
 }
 
 inline bool Whole(const D3D12_RESOURCE_DESC& desc) {
