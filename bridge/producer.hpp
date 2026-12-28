@@ -60,7 +60,7 @@ class Producer {
   Frame current_;
   SourceInput input_;
   std::shared_ptr<Channel> channel_;
-  std::shared_ptr<DepthSend11> depth11_;
+  std::shared_ptr<DepthSend11> depth11_, other_depth11_;
   using RecordDepth = DepthFrame (*)(std::shared_ptr<DepthSend11>&, const Channel&, uint32_t,
                                      ID3D11Device*, ID3D11DeviceContext*, const legacy::Relay11&, DepthDemand) noexcept;
   using RecordMotion = bool (*)(std::shared_ptr<DepthSend11>&, ID3D11DeviceContext*, ID3D11Texture2D*,
@@ -96,6 +96,7 @@ class Producer {
       channel_.reset();
     }
     depth11_.reset();
+    other_depth11_.reset();
     feedback_ = {};
     motion_engine_.Reset();
     normalized_ = {};
@@ -316,7 +317,7 @@ class Producer {
       frame.depth = depth;
       frame.scene = scene;
       frame.candidate = candidate;
-      if (candidate.texture && session.RequestedMotion()) {
+      if ((candidate.texture || other.motion.texture) && session.RequestedMotion()) {
         const auto device = device12_ ? reinterpret_cast<uintptr_t>(device12_.Get()) : reinterpret_cast<uintptr_t>(device11_.Get());
         const auto engine = motion_engine_.Get(device, reinterpret_cast<HWND>(route_.source_window));
         frame.motion_family = static_cast<uint32_t>(engine.VerifiedFamily());
@@ -512,7 +513,8 @@ class Producer {
   template <class WriteDepth = std::nullptr_t, class ReadCamera = std::nullptr_t>
   bool Submit11(ID3D11DeviceContext* immediate, ID3D11Texture2D* color, int64_t source_qpc = 0,
                 WriteDepth write_depth = nullptr, DepthTicket delayed_depth = {}, ReadCamera read_camera = nullptr,
-                ID3D11Texture2D* before_ui = nullptr, const legacy::Relay11* relay = nullptr) {
+                ID3D11Texture2D* before_ui = nullptr, const legacy::Relay11* relay = nullptr,
+                uint64_t attachment_key = 0) {
     if (!immediate || !color || immediate->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
     D3D11_TEXTURE2D_DESC desc{};
     color->GetDesc(&desc);
@@ -562,48 +564,96 @@ class Producer {
         && captured.source_qpc == source_qpc && delayed_depth.generation == route_.generation);
     const auto demand = RequestedDepth();
     const bool has_scene = same_frame && relay && RequestedScene();
-    const bool has_depth = has_scene && relay->depth && demand != DepthDemand::NONE;
-    const auto record_plane = [&] {
-      const auto& region = relay->fields.depth;
-      if (relay->normalized_depth) {
-        depth = normalized_.Copy11(*channel_, target.index, device.Get(), immediate, relay->depth,
-                                   region.format, region.key, region.reversed);
-      } else if (legacy_depth_) {
-        depth = legacy_depth_(depth11_, *channel_, target.index, device.Get(), immediate, *relay, demand);
-        if (depth.texture && region.width && region.height) {
+    const auto sequence = source_qpc ? delayed_depth.sequence : current_.sequence;
+    SceneSample other;
+    auto& facts = other.facts;
+    if (has_scene) facts = Facts(relay->fields, sequence);
+    // Each depth slot keeps its own shared handle across changes of source.
+    // The event collector and scene graph can refer to the very same plane.
+    const auto record = [&](bool secondary, const legacy::Image* image, ID3D11Texture2D* texture,
+                            bool normalized = false) {
+      auto& writer = secondary ? other_depth11_ : depth11_;
+      auto& plane = secondary ? other_depth_ : normalized_;
+      auto& output = secondary ? other.depth : depth;
+      if (output.texture || (secondary && !channel_->extra)) return;
+      SceneFrame alternate;
+      if (!image) {
+        if constexpr (!std::is_same_v<WriteDepth, std::nullptr_t>) {
+          if (same_frame && (writer || demand != DepthDemand::NONE || RequestedMotion())) {
+            output = write_depth(writer, *channel_, target.index, device.Get(), demand, secondary ? alternate : scene);
+          }
+        }
+      } else if (texture && demand != DepthDemand::NONE) {
+        if (normalized && (route_.api != Api::D3D9 || !legacy_depth_)) {
+          output = plane.Copy11(*channel_, target.index, device.Get(), immediate, texture,
+                                image->format, image->key, image->reversed);
+        } else if (legacy_depth_) {
+          legacy::Relay11 conversion;
+          conversion.fields.depth = *image;
+          conversion.depth = texture;
+          conversion.normalized_depth = normalized;
+          output = legacy_depth_(writer, *channel_, target.index, device.Get(), immediate, conversion, demand);
+        }
+      }
+      if (!output.texture) return;
+      const auto key = image ? image->key : attachment_key ? attachment_key : output.resource_generation;
+      const auto width = image && image->width && !normalized ? image->width : route_.width;
+      const auto height = image && image->height && !normalized ? image->height : route_.height;
+      if (secondary) {
+        facts.other_depth_key = key;
+        facts.other_depth_width = width;
+        facts.other_depth_height = height;
+        facts.other_reversed = output.reversed != 0;
+        facts.other_reversed_known = !image || image->reversed_known;
+        facts.other_bottom_up = image && image->bottom_up;
+      } else {
+        facts.depth_key = key;
+        facts.reversed_known = !image || image->reversed_known;
+        facts.bottom_up = image && image->bottom_up;
+        if (image && !normalized) {
           scene.has_depth = 1;
-          scene.width = region.width;
-          scene.height = region.height;
+          scene.width = width;
+          scene.height = height;
         }
       }
     };
-    // Prefer a depth read traced back from this output over an unlinked
-    // geometry attachment. Use the other source when either export fails.
-    const bool linked = has_depth && relay->fields.linked_depth;
-    if (linked) record_plane();
-    if constexpr (!std::is_same_v<WriteDepth, std::nullptr_t>) {
-      if (!depth.texture && same_frame && (depth11_ || demand != DepthDemand::NONE || RequestedMotion())) {
-        depth = write_depth(depth11_, *channel_, target.index, device.Get(), demand, scene);
-      }
-    }
-    if (!linked && has_depth && !depth.texture) record_plane();
-    if (has_scene) {
+    if (!has_scene) {
+      record(false, nullptr, nullptr);
+    } else {
       const auto& fields = relay->fields;
-      const auto& image = fields.motion;
-      if (relay->motion && RequestedMotion() && MotionFormat(image.format)) {
-        auto& planes = motion_planes_[MotionFormatIndex(image.format)];
-        const auto sequence = source_qpc ? delayed_depth.sequence : current_.sequence;
-        motion = planes.CopyMotion11(*channel_, target.index, device.Get(), immediate, relay->motion, image,
-                                     fields.reference ? fields.reference : sequence - 1,
-                                     motion_planes_[MotionFormatIndex(DXGI_FORMAT_R16G16_FLOAT)],
-                                     [&](ID3D11Texture2D* output) {
-                                       return legacy_motion_ && legacy_motion_(depth11_, immediate, relay->motion, image, output);
-                                     });
+      facts.depth_key = facts.other_depth_key = 0;
+      const bool graph_first = relay->depth && (fields.linked_depth || !attachment_key
+          || attachment_key == fields.alternate_depth.key);
+      if (graph_first) record(false, &fields.depth, relay->depth, relay->normalized_depth);
+      if (!depth.texture || (attachment_key && attachment_key != facts.depth_key && !relay->alternate_depth)) {
+        record(depth.texture != 0, nullptr, nullptr);
       }
+      if (!graph_first && relay->depth && fields.depth.key != facts.depth_key) {
+        record(depth.texture != 0, &fields.depth, relay->depth, relay->normalized_depth);
+      }
+      if (relay->alternate_depth && fields.alternate_depth.key != facts.depth_key) {
+        record(depth.texture != 0, &fields.alternate_depth, relay->alternate_depth, relay->alternate_normalized_depth);
+      }
+      const auto copy_motion = [&](auto& planes, ID3D11Texture2D* texture, const legacy::Image& image) {
+        if (!texture || !RequestedMotion() || !MotionFormat(image.format)) return MotionCandidate{};
+        return planes[MotionFormatIndex(image.format)].CopyMotion11(
+            *channel_, target.index, device.Get(), immediate, texture, image, facts.reference,
+            planes[MotionFormatIndex(DXGI_FORMAT_R16G16_FLOAT)], [&](ID3D11Texture2D* output) {
+              return legacy_motion_ && legacy_motion_(depth11_, immediate, texture, image, output);
+            });
+      };
+      motion = copy_motion(motion_planes_, relay->motion, fields.motion);
+      if (relay->alternate_motion && (!motion.texture || motion.key != fields.alternate_motion.key)) {
+        if (!motion.texture) motion = copy_motion(motion_planes_, relay->alternate_motion, fields.alternate_motion);
+        else if (channel_->extra) other.motion = copy_motion(other_motion_, relay->alternate_motion, fields.alternate_motion);
+      }
+      facts.other_motion_key = other.motion.key;
       if (relay->before_ui) before_ui = relay->before_ui;
-      if (!depth.camera) depth.camera = fields.camera;
+      if (!depth.camera) depth.camera = fields.camera ? fields.camera : other.depth.camera;
       ApplyPhase(fields, route_, scene);
     }
+    if (scene.reference) facts.reference = scene.reference;
+    if (scene.jitter_known) facts.jitter_known = true;
     // One producer, one acquired color slot, one signal for every field.
     const auto hudless = before_ui && same_frame
         ? hudless_.CopyHudless11(*channel_, target.index, device.Get(), immediate, before_ui,
@@ -615,7 +665,7 @@ class Producer {
     if constexpr (!std::is_same_v<ReadCamera, std::nullptr_t>) {
       if (depth.texture && !depth.camera) read_camera(depth.camera);
     }
-    return Post(target, source_qpc, depth, delayed_depth.sequence, scene, motion, hudless);
+    return Post(target, source_qpc, depth, delayed_depth.sequence, scene, motion, hudless, other);
   }
 
   bool SubmitLegacy11(ID3D11DeviceContext* immediate, ID3D11Texture2D* color, int64_t source_qpc,
@@ -630,7 +680,8 @@ class Producer {
         && depth.sequence && depth.route_generation;
     const DepthTicket ticket = paired ? DepthTicket{depth.route_generation, depth.sequence}
                                       : DepthTicket{relay.generation, relay.sequence};
-    return Submit11(immediate, color, source_qpc, [&](auto&, const Channel& channel, uint32_t index,
+    const auto key = paired && depth.texture ? (depth.graph_key ? depth.graph_key : depth.generation) : 0;
+    return Submit11(immediate, color, source_qpc, [&](auto& writer, const Channel& channel, uint32_t index,
                                                       ID3D11Device* device, DepthDemand demand, SceneFrame&) -> DepthFrame {
       if (!paired || demand == DepthDemand::NONE) return {};
       // The delayed INTZ result and a graph-selected float surface must
@@ -639,13 +690,14 @@ class Producer {
       converted.depth = depth.texture;
       converted.normalized_depth = true;
       converted.fields.depth = {.key = depth.generation, .format = depth.format, .reversed = depth.reversed};
-      auto frame = legacy_depth_ ? legacy_depth_(depth11_, channel, index, device, immediate, converted, demand)
-                                 : normalized_.Copy11(channel, index, device, immediate, depth.texture, depth.format,
+      auto& plane = &writer == &depth11_ ? normalized_ : other_depth_;
+      auto frame = legacy_depth_ ? legacy_depth_(writer, channel, index, device, immediate, converted, demand)
+                                 : plane.Copy11(channel, index, device, immediate, depth.texture, depth.format,
                                                       depth.generation, depth.reversed);
       if (frame.texture && depth.camera) frame.camera = SceneProjection::From(*depth.camera);
       if (frame.texture) frame.before_clear = depth.before_clear;
       return frame;
-    }, ticket, nullptr, nullptr, &relay);
+    }, ticket, nullptr, nullptr, &relay, key);
   }
 
   bool Acquire12(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, CaptureSlot* slot) {
@@ -686,6 +738,7 @@ class Producer {
 
   SceneSample Other(const CaptureSlot& slot, SceneSupplement facts) const noexcept {
     SceneSample sample{.facts = facts};
+    if (!channel_->extra) return sample;
     if (facts.other_depth_key) {
       sample.depth = other_depth_.Frame12(slot.index, facts.other_depth_key, facts.other_reversed);
     }
@@ -706,9 +759,11 @@ class Producer {
         : MotionCandidate{};
     SceneFrame scene;
     ApplyPhase(fields, route_, scene);
+    auto facts = Facts(fields, current_.sequence);
+    if (!fields.alternate_motion) facts.other_motion_key = 0;
+    if (!fields.alternate_depth) facts.other_depth_key = 0;
     return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed, fields.camera), 0,
-                scene, motion, fields.before_ui ? hudless_.Hudless12(slot.index) : 0,
-                Other(slot, Facts(fields, current_.sequence)));
+                scene, motion, fields.before_ui ? hudless_.Hudless12(slot.index) : 0, Other(slot, facts));
   }
 
   bool Publish12(const CaptureSlot& slot, uint64_t source_generation, bool reversed, DXGI_FORMAT format,

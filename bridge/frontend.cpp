@@ -582,7 +582,11 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
             }
             return frame;
           }, {}, [&](bridge::SceneProjection& projection) { output->ReadCamera11(immediate, &projection); },
-          scene_interval.before_ui.Get(), relay);
+          scene_interval.before_ui.Get(), relay,
+          relay && candidate ? relay->depth == candidate.texture.Get() ? relay->fields.depth.key
+              : relay->alternate_depth == candidate.texture.Get() ? relay->fields.alternate_depth.key
+                                                                  : candidate.generation
+                             : 0);
     };
     const auto buffer = chain->get_current_back_buffer();
     auto legacy_frame = output->legacy ? output->legacy->Close(queue, buffer, sink) : bridge::legacy::Frame{};
@@ -686,13 +690,16 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                 if (!legacy_frame.depth) {
                   legacy_frame.depth = {.handle = depth->receipt.resource, .width = depth->receipt.width, .height = depth->receipt.height};
                 }
-                if (relay.depth == candidate.texture.Get()) {
-                  if (!relay.fields.depth.reversed_known) {
-                    relay.fields.depth.reversed = candidate.reversed;
-                    relay.fields.depth.reversed_known = true;
+                const auto identify = [&](bridge::legacy::Image& field, ID3D11Texture2D* texture) {
+                  if (texture != candidate.texture.Get()) return;
+                  if (!field.reversed_known) {
+                    field.reversed = candidate.reversed;
+                    field.reversed_known = true;
                   }
                   if (!relay.fields.camera) relay.fields.camera = candidate.camera;
-                }
+                };
+                identify(relay.fields.depth, relay.depth);
+                identify(relay.fields.alternate_depth, relay.alternate_depth);
               }
               return submit_current(immediate, image, candidate, source_depth_dx10, nullptr, &relay);
             }, legacy_frame);
