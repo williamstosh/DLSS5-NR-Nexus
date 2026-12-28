@@ -752,7 +752,12 @@ int main() {
   reject([] { scene.desc.MultiSampleType = D3DMULTISAMPLE_4_SAMPLES; });
   reject([] { scene.desc.Format = D3DFMT_D24S8; });
   reject([] { scene.levels = 2; });
-  reject([] { Draw(); Clear(.5f); });
+  scene = {};
+  Clear();
+  Draw();
+  Clear(.5f);
+  Draw();
+  Present(true);  // The current directional writer supplies the missing convention.
   reject([] { Draw(); scene.compare = D3DCMP_GREATER; });
 #if defined(NR_NEXUS_DEV_CONTROL)
   Check(Failure(Cause::DIRECTION).previous_draw == 1, "preserve an earlier accepted draw on conflict");
@@ -782,7 +787,7 @@ int main() {
   Present(false);
   Clear(.5f);
   Draw();
-  Present(false);
+  Present(true);
   Clear();
   Callback<Event::draw>()(&unrelated, 3, 1, 0, 0);
   Present(false);

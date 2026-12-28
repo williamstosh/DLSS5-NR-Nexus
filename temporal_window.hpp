@@ -738,7 +738,7 @@ inline void ObserveStandaloneGuides(PresentStream& stream) {
   const bool supplied_motion = scene_feed::Native(motion) || motion == Source::RECONSTRUCTED;
   if (supplied_motion || scene_feed::Native(depth)) {
     scene_feed::Refine(output, output.generation, sequence,
-        {.motion = supplied_motion, .depth = scene_feed::Native(depth) && delivery.native_depth_convention_known,
+        {.motion = supplied_motion, .depth = scene_feed::Native(depth),
          .jitter = pair, .exact_view = pair, .motion_source = motion, .depth_source = depth});
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -831,7 +831,7 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
     }
     if (depth12 && discovered) {
       frame->native_depth = depth12;
-      frame->native_depth_inverted = true;
+      frame->native_depth_inverted = scene_depth::NORMALIZED_INVERTED;
     } else if (depth12 && capture) {
       const auto& contract = capture->contract;
       const auto extent = depth12->GetDesc();
@@ -1168,9 +1168,8 @@ inline const OrdinaryPresentOwnerState* OrdinarySrTurn12(
 }
 
 inline bool GameDepthReady12(const native_fg_input::Image& depth, uintptr_t motion, uintptr_t color,
-                             const std::optional<native_fg_input::Parameters>& params, ID3D12CommandQueue* queue,
-                             ID3D12Device* device, bool enqueue) {
-  return params && params->depth_known && depth.identity && depth.identity != motion && depth.identity != color
+                             ID3D12CommandQueue* queue, ID3D12Device* device, bool enqueue) {
+  return depth.identity && depth.identity != motion && depth.identity != color
       && depth.width && depth.height && depth.Ready(queue, device, enqueue)
       && (depth.copy_on_read || temporal_backend::dx12::NativeDepthSrvFormat(depth.texture->GetDesc()) != DXGI_FORMAT_UNKNOWN);
 }
@@ -1206,7 +1205,7 @@ inline bool HasApplicationDepth12(const PresentStream& stream, ID3D12Resource* c
       Microsoft::WRL::ComPtr<ID3D12Device> device;
       if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device)))
           && GameDepthReady12(packet.Field(&Frame::depth), packet.Field(&Frame::motion).identity,
-                              buffer, packet.frame->parameters, queue, device.Get(), false)) return true;
+                              buffer, queue, device.Get(), false)) return true;
     }
   }
   const auto* capture = SelectStandaloneNativeGuides(stream, color, queue, false,
@@ -2803,7 +2802,7 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   const bool game_motion = params.motion_compatible && finite(params.scale_x) && finite(params.scale_y)
       && params.scale_x && params.scale_y && (!params.jittered || jitter) && usable(motion);
   const bool ready_depth = GameDepthReady12(depth, motion.identity, stream.standalone_source.application_color,
-                                            packet->parameters, queue, device.Get(), true);
+                                            queue, device.Get(), true);
   std::shared_ptr<ID3D12Resource> depth_copy;
   if (ready_depth && depth.copy_on_read) {
     depth_copy = ReserveDepthCopy(pools[static_cast<size_t>(Role::DEPTH)], depth.texture.Get());
@@ -2906,8 +2905,12 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   if (confirmed_scene_depth) {
     stream.AttributeSceneDepth12(delivery);
   } else if (delivery.native_depth) {
-    if (used_game_depth) delivery.native_depth_source = depth.identity;
-    else if (!game_depth && capture && !(tags && tags->depth.texture)) delivery.native_depth_source = capture->native_depth_source;
+    if (used_game_depth) {
+      delivery.native_depth_source = depth.identity;
+      delivery.native_depth_convention_known = packet->parameters && params.depth_known;
+    } else if (!game_depth && capture && !(tags && tags->depth.texture)) {
+      delivery.native_depth_source = capture->native_depth_source;
+    }
   }
   if (delivery.HasGameMotion() && delivery.guides.motion_ready && delivery.guides.motion) {
     if (game_motion) delivery.native_motion_source = motion.identity;
@@ -3722,7 +3725,6 @@ inline void SelectStandaloneFgFields(temporal_backend::client::Delivery*& motion
   const auto depth_rank = [](const client::Delivery& packet) {
     if (!packet.guides.depth_ready || !packet.guides.depth) return 0;
     if (!packet.native_depth) return packet.depth_policy ? 1 : 0;
-    if (!packet.native_depth_convention_known) return 0;
     return packet.discovered_depth ? 2 : 3;
   };
   const int m = motion_rank(other) - motion_rank(*motion);
@@ -4000,7 +4002,6 @@ inline bool PrepareIndependentWindow(
       && delivery->HasGuides(stream.temporal_epoch, sequence)
       && early_delivery.HasGameMotion() && delivery->HasGameMotion()
       && early_delivery.native_depth && delivery->native_depth
-      && early_delivery.native_depth_convention_known && delivery->native_depth_convention_known
       && early_delivery.native_depth_inverted == delivery->native_depth_inverted
       && early_delivery.native_pair_capture != 0
       && early_delivery.native_pair_capture == delivery->native_pair_capture
@@ -4070,7 +4071,7 @@ inline bool PrepareIndependentWindow(
   }
   if (!TemporalGuideEstimationEnabled()
       && (delivery->motion_source != temporal_backend::MotionSourceDx12::NATIVE
-          || !delivery->native_depth || !delivery->native_depth_convention_known)) return false;
+          || !delivery->native_depth)) return false;
   const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame, standalone_xefg, !standalone_xefg);
   apply_video_edit();
   if (prepared && frame->enabled && !standalone_xefg) {
@@ -5048,7 +5049,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       if (scene && (!scene->motion || delivery.discovered_motion != scene->discovered_motion)) scene = nullptr;
     }
     if (delivery.discovered_depth && !scene_depth12) {
-      if (!delivery.native_depth_inverted || !delivery.native_depth_convention_known || !delivery.native_depth_source) return;
+      if (!delivery.native_depth_inverted || !delivery.native_depth_source) return;
       if (!scene || !scene->depth || delivery.native_depth_source != StandaloneDepthIdentity(reinterpret_cast<uint64_t>(scene->depth.Get()))) {
         if (!delivery.HasSceneMotion() && !(issued && prepared.xefg_bridge)) return;
         scene = nullptr;
@@ -5169,10 +5170,9 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
                     == (state.standalone_camera->depth_direction == camera_source::DepthDirection::REVERSED));
     const bool estimated_motion = delivery.motion_source == MotionSourceDx12::AMD_ESTIMATED
         || delivery.motion_source == MotionSourceDx12::NV_ESTIMATED;
-    const bool estimated_with_depth = estimated_motion && delivery.native_depth && delivery.native_depth_convention_known
+    const bool estimated_with_depth = estimated_motion && delivery.SuppliedDepth()
         && delivery.native_depth_source != 0 && pair.continuous && pair.previous.source.sequence != 0;
-    const bool supplied_motion_with_depth = delivery.motion_source == MotionSourceDx12::NATIVE && delivery.native_depth
-        && delivery.native_depth_convention_known && delivery.guides.motion_ready && delivery.guides.depth_ready;
+    const bool supplied_motion_with_depth = delivery.SuppliedMotion() && delivery.SuppliedDepth();
     if (explicit_camera || observed_camera) {
       const auto& view = (explicit_camera ? explicit_receipt->constants->view : state.standalone_camera->view);
       const auto& projection = (explicit_camera ? explicit_receipt->constants->projection : state.standalone_camera->projection);

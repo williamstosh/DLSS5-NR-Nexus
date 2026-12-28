@@ -22,6 +22,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "../temporal/scene_depth_direction.hpp"
 #include "scene_camera.hpp"
 
 namespace renodx::addons::dlss5::bridge::depth9 {
@@ -129,7 +130,7 @@ struct PureState {
   std::optional<uint32_t> test, write;
   std::optional<api::compare_op> compare;
 
-  DrawEvidence Observe(bool reversed) const noexcept {
+  DrawEvidence Observe(std::optional<bool> reversed) const noexcept {
     if (test == D3DZB_FALSE) return {Write::NONE, Cause::TEST_OFF};
     if (write == 0u) return {Write::NONE, Cause::MASK_OFF};
     if (compare == api::compare_op::never || compare == api::compare_op::equal) return {Write::NONE, Cause::TEST_REJECT};
@@ -137,7 +138,7 @@ struct PureState {
     if (compare) {
       const bool forward = *compare == api::compare_op::less || *compare == api::compare_op::less_equal;
       const bool reverse = *compare == api::compare_op::greater || *compare == api::compare_op::greater_equal;
-      if (reversed ? !reverse : !forward) {
+      if (reversed ? (*reversed ? !reverse : !forward) : (!forward && !reverse)) {
         return {Write::UNKNOWN, forward || reverse ? Cause::DIRECTION : Cause::COMPARE};
       }
     }
@@ -427,7 +428,7 @@ struct Frame {
   uint64_t view = 0;
   uint64_t texture = 0;
   DWORD thread = 0;
-  bool reversed = false;
+  bool reversed = false, direction_known = false;
   bool written = false, attached_draw = false;
   bool invalid = false, contaminated = false;
   bool other_depth = false, other_color = false, recheck = false;
@@ -461,7 +462,7 @@ struct Frame {
   }
 
   void Clear(uint64_t surface, uint64_t resource, float depth, bool full) noexcept {
-    if (!full || !surface || !resource || (depth != 0.f && depth != 1.f)) {
+    if (!full || !surface || !resource) {
       if (view && view != surface) Bind(0, surface);
       else Contaminate(Cause::CLEAR);
       return;
@@ -487,7 +488,9 @@ struct Frame {
     // proven handoff between render threads, only one thread can attest
     // that its depth writes are ordered before this Present.
     thread = GetCurrentThreadId();
-    reversed = depth == 0.f;
+    const auto direction = scene_depth::FromClear(depth);
+    reversed = scene_depth::RawInverted(direction);
+    direction_known = direction.has_value();
   }
   void Draw(DrawEvidence draw, uint64_t count) noexcept {
     if (!view || other_depth) return;
@@ -496,6 +499,10 @@ struct Frame {
       Remember(skipped, draw.detail);
 #endif
       return;
+    }
+    if (!direction_known && (draw.state == Write::FORWARD || draw.state == Write::REVERSED)) {
+      reversed = draw.state == Write::REVERSED;
+      direction_known = true;
     }
     if (thread != GetCurrentThreadId()) Invalidate(Cause::THREAD);
     else if (draw.state == Write::ATTACHED_DRAW) attached_draw = true;
@@ -892,7 +899,8 @@ inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances,
         frame->recheck = false;
       }
       if (frame->target.pure) {
-        frame->Draw(frame->states.Observe(frame->reversed), total);
+        const auto direction = frame->direction_known ? std::optional{frame->reversed} : std::nullopt;
+        frame->Draw(frame->states.Observe(direction), total);
         return;  // GetTransform also cannot supply a PURE camera.
       }
       const auto draw = ObserveWrite(native);

@@ -88,12 +88,16 @@ void CheckAttachmentDepthCensus() {
   }
   auto ambiguous_clear = depth;
   ambiguous_clear.clear = .5f;
-  if (const auto copy = census.End(ambiguous_clear); !copy.wanted || copy.reversed) {
-    throw std::runtime_error("an intermediate clear cannot identify depth direction");
+  if (const auto copy = census.End(ambiguous_clear); !copy.wanted || copy.reversed != true) {
+    throw std::runtime_error("an intermediate clear preserves the direction of this submitted image");
   }
   census.Forget(depth.key);
   if (census.End(depth).wanted) {
     throw std::runtime_error("a reused image handle cannot inherit the prior scene attachment");
+  }
+  census.Advance(output, false, std::span{&ambiguous_clear, 1});
+  if (const auto copy = census.End(ambiguous_clear); !copy.wanted || copy.reversed.has_value()) {
+    throw std::runtime_error("a new image remains copyable without inheriting the old direction");
   }
   census.Advance(output, true, submitted);
   for (uint32_t frame = 1; frame < AttachmentDepthCensus::kSdkSilence; ++frame) {

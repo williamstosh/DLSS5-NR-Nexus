@@ -74,7 +74,8 @@ class DepthSource {
     std::shared_ptr<Plane> plane, scratch;
     VkFormat format{};
     uint32_t pitch = 0, draws = 0;
-    bool reversed = false, motion = false;
+    std::optional<bool> reversed;
+    bool motion = false;
     VkImage camera_depth{};
     VkOffset2D camera_origin{};
     uint64_t camera_call = 0, camera_pass = 0;
@@ -671,7 +672,7 @@ class DepthSource {
     request.height = best->use.extent.height;
     request.format = static_cast<uint32_t>(best->format);
     request.row_bytes = best->pitch;
-    request.reversed = best->reversed;
+    request.reversed = scene_depth::RawInverted(best->reversed);
     // A clear can be submitted in a different command buffer. Use the last
     // direction for this image at the snapshot, never a later clear.
     while (best_end) {
@@ -1252,8 +1253,8 @@ class DepthSource {
     if (copy.wanted && copy.reversed) ++stats_.directed;
 #endif
     auto& observed = Observe(recording, pass.frame, {.use = pass.use, .format = pass.format,
-        .draws = copy.draws, .reversed = copy.reversed.value_or(false)});
-    if (copy.wanted && copy.reversed) {
+        .draws = copy.draws, .reversed = copy.reversed});
+    if (copy.wanted) {
       record_snapshot(pass, observed);
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (pass.samples != VK_SAMPLE_COUNT_1_BIT) TraceAttempt(recording, pass, copy, observed);

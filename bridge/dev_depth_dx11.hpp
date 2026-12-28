@@ -191,7 +191,7 @@ struct Window {
           draws_before.invalid_range ? 1u : 0u, draws_before.min_depth, draws_before.max_depth,
           draws_before.ambiguous ? 1u : 0u, draws_before.unclassified, draws_before.equal, draws_before.not_equal, draws_before.always,
           draws_before.first_other, draws_before.last_other, draws_before.segment_writes,
-          draws_before.WholeInterval(cut.closing_view, cut.end_bits) ? 1u : 0u,
+          draws_before.WholeInterval(cut.closing_view) ? 1u : 0u,
           draws_before.alternate_ranges, draws_before.alternate_begin, draws_before.alternate_end,
           draws_before.alternate_min, draws_before.alternate_max, draws_before.other_ranges);
       reshade::log::message(reshade::log::level::info, line);

@@ -8187,7 +8187,10 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             && !pending.shared_depth_policy && !pending.relative_depth_device_scale;
         Check(sr_pair && approximate && phase, "native pair keeps phase, scale and fence without waiting for the camera fit");
         delivery.native_depth_convention_known = false;
-        Check(!resolve().camera.available, "unknown device depth cannot use the SR approximation");
+        const auto undirected = resolve();
+        Check(delivery.SuppliedDepth() && undirected.depth.texture == depth.Get()
+                  && undirected.camera.available && undirected.camera.domain == xefg::CameraDomain::SR_APPROXIMATION,
+              "normalized depth survives unknown source direction without claiming a measured camera");
         delivery.native_depth_convention_known = true;
         delivery.guides.source_sequence = 3;
         const bool stale_rejected = !resolve().camera.available;

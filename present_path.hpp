@@ -1085,7 +1085,7 @@ struct PresentStream {
   // game resource identity only for a submitted read of this snapshot.
   bool AttributeSceneDepth12(temporal_backend::client::Delivery& delivery) const {
     const auto& proof = standalone_depth12;
-    if (!proof.Current() || !proof || !proof.source.surface.depth_owner || !delivery.native_depth || !delivery.native_depth_convention_known
+    if (!proof.Current() || !proof || !proof.source.surface.depth_owner || !delivery.native_depth
         || delivery.native_depth_inverted != proof.source.reversed || !delivery.guides.depth_ready || !delivery.guides.depth
         || !delivery.HasGuides(proof.source.frame.epoch, proof.source.frame.sequence)
         || delivery.depth_binding != temporal_backend::client::DepthBindingDx12::NATIVE
@@ -1095,6 +1095,7 @@ struct PresentStream {
     const auto identity = renodx::utils::directx::NativeIdentity(static_cast<ID3D12Resource*>(proof.source.surface.depth_owner.get()));
     if (!identity) return false;
     delivery.native_depth_source = reinterpret_cast<uintptr_t>(identity);
+    delivery.native_depth_convention_known = proof.source.direction_known;
     delivery.discovered_depth = true;
 #if defined(NR_NEXUS_DEV_CONTROL)
     scene_feed::dx12::depth_diagnostics::delivered.fetch_add(1, std::memory_order_relaxed);
@@ -1104,7 +1105,7 @@ struct PresentStream {
 
   bool MatchesSceneDepth12(const temporal_backend::client::Delivery& delivery, uint64_t epoch, uint64_t sequence,
                            ID3D12CommandQueue* ordinary_queue = nullptr, uint64_t attempt = 0) const {
-    if (!delivery.discovered_depth || !delivery.native_depth || !delivery.native_depth_convention_known
+    if (!delivery.discovered_depth || !delivery.native_depth
         || delivery.depth_binding != temporal_backend::client::DepthBindingDx12::NATIVE
         || !delivery.HasGuides(epoch, sequence) || !delivery.guides.depth_ready || !delivery.guides.depth) return false;
     // Both imported and SR-captured depth are private, normalized guides.
@@ -1534,6 +1535,7 @@ inline void FinishApplicationTagsDx12(const ordinary_sl_guides::Receipt& tags, c
   if (depth) {
     delivery->depth_tag = tag;
     delivery->native_depth_source = tags.depth.identity;
+    delivery->native_depth_convention_known = tags.depth_parameters || native != nullptr;
   } else if (native && supplied_depth) {
     delivery->native_depth_source = native->native_depth_source;
   }
@@ -8802,9 +8804,7 @@ inline void embedded_fsr2::ClearDepth(ID3D12GraphicsCommandList* list, D3D12_CPU
     return rect.left <= 0 && rect.top <= 0 && rect.right >= static_cast<LONG>(image.texture.width)
            && rect.bottom >= static_cast<LONG>(image.texture.height);
   }));
-  ::scene_feed::live_policy::DepthDirection direction;
-  if (full) direction.Cleared(value);
-  if (direction.known) image.reversed = direction.reversed;
+  if (full) image.reversed = scene_depth::FromClear(value, image.reversed);
   lock.unlock();
   Write(list, resource);
 }

@@ -70,7 +70,7 @@ inline bool OnEmbeddedFsr2(reshade::api::command_list* commands, const scene_fee
       .pre_exposure = values.pre_exposure, .frame_time_ms = elapsed,
       .hdr = match.color.format == DXGI_FORMAT_R16G16B16A16_FLOAT || match.color.format == DXGI_FORMAT_R11G11B10_FLOAT,
       .auto_exposure = true, .motion_jittered = values.jittered_motion,
-      .depth_inverted = match.reversed.value_or(false), .dynamic_resolution = true,
+      .depth_inverted = scene_depth::RawInverted(match.reversed), .dynamic_resolution = true,
       .reset = reset, .motion_view = match.motion.format, .output_view = match.output.format};
 
   const sr::provider_activity::OriginalCall12 call{

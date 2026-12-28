@@ -164,7 +164,7 @@ class MotionAudit {
     Constants cb{};
     cb.sizes = {image.width, image.height, image.width, image.height};
     cb.modes[0] = 1;
-    cb.flips[3] = image.reversed;
+    cb.flips[3] = scene_depth::RawInverted(image.reversed);
     ComPtr<ID3DDeviceContextState> saved;
     immediate->SwapDeviceContextState(image.state.Get(), &saved);
     context->UpdateSubresource(image.constants.Get(), 0, nullptr, &cb, 0, 0);
@@ -218,7 +218,7 @@ class MotionAudit {
       return false;
     };
     const auto& graph = pass.graph;
-    if ((!want_motion && (!independent_depth || !reversed.has_value()))
+    if ((!want_motion && !independent_depth)
         || !context || !output || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE
         || !pass.frame.sequence || !pass.frame.epoch || !pass.frame.width || !pass.frame.height
         || !graph.accepted || !graph.temporal
@@ -388,7 +388,7 @@ class MotionAudit {
     // live.cpp's watch compares adjacent frames, never two isolated probes.
     check_motion = check_motion && (want_motion || proven) && points >= policy::kMinAuditSamples && (!proven || phase < 2);
     const bool compare = check_motion && work.history && work.history + 1 == sequence_ && (!proven || phase == 1);
-    const bool use_depth = depth_bound && (proven || independent_depth) && reversed.has_value();
+    const bool use_depth = depth_bound && (proven || independent_depth);
     if (!use_depth) {
       orientation_.Reset();
       work.oriented = false;
@@ -505,7 +505,7 @@ class MotionAudit {
       cb.sizes[3] = pass.inputs[graph.depth].height;
       cb.flips[0] = flip.flipped;
       cb.flips[2] = orient;
-      cb.flips[3] = *reversed;
+      cb.flips[3] = scene_depth::RawInverted(reversed);
     }
     if (measure) {
       const UINT width = graph.width / 2, height = graph.height / 2;

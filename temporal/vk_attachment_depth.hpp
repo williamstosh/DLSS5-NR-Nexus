@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/vulkan_observer_policy.h"
+#include "scene_depth_direction.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -131,10 +132,7 @@ class AttachmentDepthCensus {
   };
 
   static std::optional<bool> ReversedFromClear(float clear) noexcept {
-    if (clear != 0.f && clear != 1.f) return std::nullopt;
-    ::scene_feed::live_policy::DepthDirection direction;
-    direction.Cleared(clear);
-    return direction.reversed;
+    return scene_depth::FromClear(clear);
   }
 
   Copy End(const AttachmentDepthUse& use) {
@@ -154,7 +152,7 @@ class AttachmentDepthCensus {
 #endif
     const bool due = target->copy.End(use.draws);
     if (!due || use.key != selected_) return {};
-    return {.wanted = true, .reversed = use.clear ? ReversedFromClear(*use.clear) : target->reversed,
+    return {.wanted = true, .reversed = use.clear ? scene_depth::FromClear(*use.clear, target->reversed) : target->reversed,
             .draws = target->copy.Draws(),
 #if defined(NR_NEXUS_DEV_CONTROL)
             .expected = target->copy.Expected(), .ordinal = target->ordinal, .segment = target->segment,
@@ -187,7 +185,7 @@ class AttachmentDepthCensus {
       auto* target = FindOrAdd(use.key);
       if (!target) continue;
       target->last_submitted = present_;
-      if (use.clear) target->reversed = ReversedFromClear(*use.clear);
+      if (use.clear) target->reversed = scene_depth::FromClear(*use.clear, target->reversed);
       if (!use.draws) continue;
       const auto previous = std::ranges::find(uses, use.key, &::scene_feed::live_policy::DepthUse::key);
       if (previous == uses.end()) {

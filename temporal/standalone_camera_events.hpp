@@ -798,9 +798,8 @@ inline void NativeDepthClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPT
                              D3D12_CLEAR_FLAGS flags, float depth, UINT rect_count) noexcept {
   if (!SceneDepthArmed() || !(flags & D3D12_CLEAR_FLAG_DEPTH)) return;
   internal::Observe([&] {
-    std::optional<bool> reversed;
-    if (!rect_count && (depth == 0.f || depth == 1.f)) reversed = depth == 0.f;
-    observer.DepthClear(reinterpret_cast<uintptr_t>(list), dsv.ptr, reversed);
+    const auto reversed = rect_count ? std::nullopt : scene_depth::FromClear(depth);
+    observer.DepthClear(reinterpret_cast<uintptr_t>(list), dsv.ptr, reversed, !rect_count);
   });
 }
 

@@ -21,6 +21,7 @@
 #include "output_framerate.hpp"
 #include "temporal/dev_xefg_stage_timing.hpp"
 #include "temporal/ffx_pacing_types.hpp"
+#include "temporal/scene_depth_direction.hpp"
 #include "temporal/standalone_xefg_guides.hpp"
 #include "temporal_backend_api.hpp"
 #include "temporal_depth_policy.hpp"
@@ -478,6 +479,8 @@ struct Delivery {
   bool nr_used_estimated_guides = false;
   bool native_depth = false;
   bool native_depth_inverted = true;
+  // Evidence about the imported plane. guides.depth, when ready, has
+  // already been converted to near-one Z by the producer.
   bool native_depth_convention_known = false;
   uint64_t native_pair_capture = 0;
   std::array<float, 2> native_jitter_pixels{};
@@ -543,7 +546,7 @@ struct Delivery {
   }
 
   bool SuppliedDepth() const {
-    return guides.depth_ready && guides.depth && native_depth && native_depth_convention_known;
+    return guides.depth_ready && guides.depth && native_depth;
   }
 
   void AttributeDiscoveredSr12(DiscoveredSr12 inputs) {
@@ -578,7 +581,7 @@ struct Delivery {
 
   bool HasNativePair(uint64_t generation, uint64_t sequence) const {
     return native_pair_capture != 0 && native_motion_source != 0 && native_depth_source != 0
-        && native_depth && native_depth_convention_known && HasGameMotion() && !discovered_depth
+        && native_depth && HasGameMotion() && !discovered_depth
         && guides.motion_ready && guides.depth_ready && guides.motion != nullptr && guides.depth != nullptr
         && HasGuides(generation, sequence);
   }
@@ -587,8 +590,7 @@ struct Delivery {
                             uint64_t sequence, std::array<float, 2> jitter_pixels) {
     if (motion == 0 || depth == 0 || !HasGuides(generation, sequence)
         || (native_motion_source != 0 && native_motion_source != motion)
-        || !HasGameMotion() || !native_depth || !native_depth_convention_known
-        || (discovered_depth && !native_depth_inverted)
+        || !HasGameMotion() || !native_depth
         || native_depth_source != depth || !guides.motion_ready || !guides.depth_ready
         || guides.motion == nullptr || guides.depth == nullptr
         || std::ranges::any_of(jitter_pixels, [](float value) { return !std::isfinite(value) || std::abs(value) > .5f; })) return false;
@@ -680,7 +682,7 @@ struct GuideSubmission {
       if (take_depth) {
         depth = D3D12_RESOURCE_STATE_COMMON;
         frame.native_depth = view->image;
-        frame.native_depth_inverted = true;  // The source already converted device Z to near-one.
+        frame.native_depth_inverted = scene_depth::NORMALIZED_INVERTED;
         frame.depth_view_scale_x = frame.depth_view_scale_y = 1.f;
         if (scene && scene->fields.has_depth) {
           frame.depth_view_scale_x = static_cast<float>(scene->fields.width) / view->width;

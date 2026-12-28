@@ -317,7 +317,7 @@ inline bool CompleteDepth(ID3D11DeviceContext* context, const feed::discovery::D
                    || (fields->depth_id && fields->depth_id != proof.independent_depth))) return false;
     if (!feed::MotionAudit::DecodeDepth(context, image)) return false;
     normalized = image.normalized;
-    if (projection) *projection = {image.camera, image.reversed, image.sample};
+    if (projection) *projection = {image.camera, scene_depth::RawInverted(image.reversed), image.sample};
     auto& vertex = graph.tracker->depth_source.vertex;
     if (relearn_camera && vertex) vertex->looks.Relearn();
   }
@@ -705,7 +705,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
           .mv_scale_x = static_cast<float>(fields.width), .mv_scale_y = static_cast<float>(fields.height),
           .pre_exposure = fields.scene_linear ? 1.f : fields.pre_exposure,
           .frame_time_ms = static_cast<float>(1000.0 * (pass.qpc - stream->qpc) / frequency.QuadPart),
-          .hdr = true, .auto_exposure = true, .depth_inverted = true, .reset = reset,
+          .hdr = true, .auto_exposure = true, .depth_inverted = scene_depth::NORMALIZED_INVERTED, .reset = reset,
           .discovered_motion = fields.discovered_motion};
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto evaluate_start = output_framerate::NowNs();

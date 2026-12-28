@@ -243,7 +243,7 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
               "independent depth follows current Z convention");
       }
     } else {
-      Check(delivered && out.motion_valid && !out.motion && !out.coverage && !out.depth
+      Check(delivered && out.motion_valid && !out.motion && !out.coverage && out.depth
                 && !out.convention_known && !out.receipt_queued && audit.FlipKnown(),
             "a learned encoding alone cannot deliver motion");
     }
@@ -270,7 +270,7 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
     active_frame();
     Check(audit.Observe(context, pass, resources, &out, std::nullopt, true, camera, true)
               && out.phase_orientation_known && out.phase_flipped == !encoded
-              && !out.depth && !out.depth_orientation_known && out.width == WIDTH
+              && out.depth && out.depth_orientation_known && out.width == WIDTH
               && out.height == HEIGHT && out.frame.sequence == pass.frame.sequence, "motion independent of Z");
     Sample<uint32_t>(context, resources.inputs[1].Get(), 0, 0);
     if (i <= policy::kMinAuditPairs) {
@@ -413,8 +413,8 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
   } else {
     ++pass.frame.sequence;
     Check(!audit.Observe(context, pass, resources, &out, std::nullopt, true, camera, false)
-              && !out.sample_observed && !out.depth && !out.receipt_queued && !audit.FlipKnown(),
-          "no motion demand or known depth releases the watch");
+              && out.sample_observed && out.depth && !out.receipt_queued && !audit.FlipKnown(),
+          "unknown direction still delivers the depth-only observation");
   }
   pass.frame.sequence += 2;
   Check(!audit.Observe(context, pass, resources, &out, true) && !out.depth && !out.motion
@@ -425,8 +425,9 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
   ++pass.frame.sequence;
   ++pass.frame.epoch;
   Check(!audit.Observe(context, pass, resources, &out, std::nullopt, true)
-            && out.sample_observed && !out.depth && !audit.Skipped() && !audit.Pairs(),
-        "drop old readback without assuming depth direction");
+            && out.sample_observed && out.depth && !audit.Skipped() && !audit.Pairs()
+            && Sample<float>(context, out.depth.Get(), 100, 32) == .75f,
+        "new generation discards old votes and decodes unknown Z with the upstream default");
   if (encoded) {
     for (UINT i = 0; i < policy::kRejectAuditPairs + 5; ++i) {
       ++pass.frame.sequence;

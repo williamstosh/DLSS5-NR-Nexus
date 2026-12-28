@@ -24,6 +24,7 @@
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/capture_order.h"
 #include "scene_depth_copy_dx12.hpp"
+#include "scene_depth_direction.hpp"
 #include "standalone_camera_geometry.hpp"
 
 #include <d3d12.h>
@@ -126,7 +127,7 @@ struct DepthSource {
   Surface surface;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   uint32_t width = 0, height = 0;
-  bool reversed = false;
+  bool reversed = false, direction_known = false;
   std::weak_ptr<scene_feed::dx12::DepthRequest> request;
   uint64_t copied_generation = 0;
   ColorAllocation allocation = nullptr;
@@ -658,10 +659,7 @@ struct DepthPass {
 
   void Clear(std::optional<bool> reversed) {
     Cut();
-    if (!reversed) return;
-    ::scene_feed::live_policy::DepthDirection known;
-    known.Cleared(*reversed ? 0.f : 1.f);
-    directions = known.reversed ? 2u : 1u;
+    if (reversed) directions = *reversed ? 2u : 1u;
     state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
   }
 
@@ -1165,7 +1163,7 @@ class Observer {
     if (!generation || source.generation != generation || view.frame != source.frame
         || !source.surface.MatchesDepthSurface(view.surface) || source.surface.depth_owner != view.surface.depth_owner
         || !window.HasBuffer(displayed) || window.foreign_depth || queue.foreign_submission_unproven) return {};
-    if (queue.convention_generation != generation || pass.directions) {
+    if (queue.convention_generation != generation || pass.directions || queue.convention == 3) {
       queue.convention_generation = generation;
       queue.convention = pass.directions;
     }
@@ -1175,7 +1173,7 @@ class Observer {
                             | D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
     if (!pass.draws || !pass.written || !pass.state || (*pass.state & ~readable)
         || !(*pass.state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-        || (queue.convention != 1 && queue.convention != 2)) return {};
+        || queue.convention == 3) return {};
     const ::scene_feed::live_policy::DepthUse use{generation, pass.draws, source.width, source.height};
     // A submitted RGB + depth draw to this back buffer identifies the
     // bridge's unique full-size DSV directly. Other targets still need
@@ -1187,6 +1185,9 @@ class Observer {
     auto result = source;
     result.producer = result.recording = result.copied_generation = 0;
     result.state = *pass.state;
+    // A readable submitted plane survives missing direction evidence. Mixed
+    // writes above still conflict, and a recycled allocation learns anew.
+    result.direction_known = queue.convention != 0;
     result.reversed = queue.convention == 2;
     if (camera && !pass.roots.runs.empty()) *camera = pass.roots.Projection(source.width, source.height);
     queue.borrowed_token = source.token;
@@ -1689,9 +1690,9 @@ class Observer {
     depth.pending_clear = view;
   }
 
-  // Only a forwarded native clear establishes direction. ReShade's callback
+  // Only a forwarded native clear contributes evidence. ReShade's callback
   // can be cancelled and is only used to associate the descriptor with D.
-  void DepthClear(uint64_t native, uint64_t view, std::optional<bool> reversed) {
+  void DepthClear(uint64_t native, uint64_t view, std::optional<bool> reversed, bool whole = true) {
     const internal::ObservationLock lock(mutex_);
     auto* state = NativeDepthList(native);
     if (!state) return;
@@ -1705,7 +1706,7 @@ class Observer {
       if (depth.clear && (!unrelated || view != unrelated)) depth.invalid = true;
       return;
     }
-    if (depth.drawn || !reversed || view != depth.pending_clear || (depth.clear && depth.clear != reversed)) depth.invalid = true;
+    if (depth.drawn || !whole || view != depth.pending_clear) depth.invalid = true;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (depth.pending_clear && view == depth.pending_clear && reversed) {
       depth.observed = true;
@@ -1715,7 +1716,7 @@ class Observer {
     }
 #endif
     depth.pending_clear = 0;
-    depth.clear = reversed;
+    if (reversed) depth.clear = reversed;
   }
 
   void DepthOverwrite(uint64_t list, uint64_t resource) {
@@ -1814,7 +1815,10 @@ class Observer {
     if (depth.target) ++depth.events.color;
     if (ActiveDepth(state->source.device)->HasBuffer(depth.target)) ++depth.events.backbuffer;
 #endif
-    if (!known_attachments || !unpredicated || !depth.clear || depth.clear != pipeline || !depth.full_scissor
+    // A directional writer also establishes the convention for a LOAD.
+    // A pending (cancelled) clear is still checked by CloseDepth.
+    if (!depth.clear && pipeline) depth.clear = pipeline;
+    if (!known_attachments || !unpredicated || !pipeline || depth.clear != pipeline || !depth.full_scissor
         || depth.copy.displayed || (depth.drawn && depth.copy.target_generation != depth.copy.origin_generation)
         || !depth.target || (depth.drawn && depth.target != depth.color)
         || !target.surface.MatchesDepthSurface(state->surface) || state->surface.depth_owner != target.surface.depth_owner
@@ -1822,7 +1826,7 @@ class Observer {
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (!audit.first_draw_reject) {
         audit.first_draw_reject = !known_attachments ? "attachments" : !unpredicated ? "predication"
-            : !depth.clear ? "clear" : !pipeline ? "pipeline" : depth.clear != pipeline ? "direction"
+            : !pipeline ? "pipeline" : depth.clear != pipeline ? "direction"
             : !depth.full_scissor ? "scissor" : !depth.target ? "no_color"
             : depth.state != D3D12_RESOURCE_STATE_COMMON ? "state" : "surface_or_color";
       }
@@ -2008,7 +2012,8 @@ class Observer {
     window.source.producer = native;
     window.source.recording = state->generation;
     window.source.state = depth.state;
-    window.source.reversed = *depth.clear;
+    window.source.direction_known = depth.clear.has_value();
+    window.source.reversed = scene_depth::RawInverted(depth.clear);
     return window.source;
   }
 

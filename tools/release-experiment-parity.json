@@ -105,7 +105,7 @@
         ["temporal/scene_graph_dx11.hpp", "scene.Accepts(step, depth->id, motion->Key())"],
         ["temporal/scene_graph_dx11.hpp", "scene.Finish(displayed, pool.data(), candidates, frame.sequence);"],
         ["temporal/scene_audit_dx11.hpp", "const bool proven = audit_.FlipKnown();"],
-        ["temporal/scene_audit_dx11.hpp", "const bool use_depth = depth_bound && (proven || independent_depth) && reversed.has_value();"],
+        ["temporal/scene_audit_dx11.hpp", "const bool use_depth = depth_bound && (proven || independent_depth);"],
         ["temporal/scene_audit_dx11.hpp", "output->depth = depth_.texture;"],
         ["temporal/scene_audit_dx11.hpp", "camera = resolve_camera(output->phase_orientation_known, output->phase_flipped);"],
         ["temporal/scene_audit_dx11.hpp", "const bool have_phase = want_motion && proven && output->phase_orientation_known"],

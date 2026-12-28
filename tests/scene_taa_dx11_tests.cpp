@@ -248,7 +248,9 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     context->OMSetRenderTargets(0, nullptr, nullptr);
     if (mode == Mode::PRECLEAR) clear(far_depth, true);
     if (mode == Mode::CONFLICT) clear(1.f - far_depth, true);
-    return reversed;
+    // No clear or comparison identified the UNKNOWN plane. MFG Unlocker
+    // sends the raw sample through the forward decoder in this case.
+    return mode != Mode::UNKNOWN && reversed;
   };
   for (auto mode : {Mode::REVERSED, Mode::NORMAL, Mode::PRECLEAR, Mode::DISABLED, Mode::LOAD, Mode::UNKNOWN, Mode::NO_WRITES,
                     Mode::OTHER_OUTPUT, Mode::PARTIAL, Mode::CONFLICT, Mode::OPPOSITE, Mode::REVERSED}) {
@@ -264,7 +266,8 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     Check(!proof.confirmed && status != scene::DisplayStatus::READY
           && !scene::TemporalActivity(context, sequence, EPOCH, {}) && !scene::CompleteDepth(context, stale, fields),
           "depth evidence cannot authorize TAA or replay a previous view");
-    const bool eligible = mode == Mode::REVERSED || mode == Mode::NORMAL || mode == Mode::PRECLEAR || mode == Mode::LOAD;
+    const bool eligible = mode == Mode::REVERSED || mode == Mode::NORMAL || mode == Mode::PRECLEAR || mode == Mode::LOAD
+        || mode == Mode::UNKNOWN || mode == Mode::CONFLICT;
     const bool received = scene::CompleteDepth(context, proof, fields);
     if (received != eligible || fields.has_value() != eligible) {
       const auto* tracker = graph::window.tracker.get();
@@ -275,7 +278,7 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
                    proof.independent_depth, int(status), received);
     }
     Check(received == eligible && fields.has_value() == eligible,
-          "depth requires a demanded, displayed, full, writable view with known direction");
+          "a valid depth survives an unknown convention or a different subsequent clear");
     if (!eligible) continue;
     if (mode == Mode::NORMAL) {
       std::optional<scene::ue4::Fields> motion{std::in_place};
@@ -305,7 +308,7 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   }
   const auto after = scene::Snapshot();
   Check(after.attempts == baseline.attempts && after.matches == baseline.matches
-        && after.depth_deliveries == baseline.depth_deliveries + 6, "independent depth did not evaluate SR");
+        && after.depth_deliveries == baseline.depth_deliveries + 8, "independent depth did not evaluate SR");
 
   namespace bridge = renodx::addons::dlss5::bridge::scene11;
   const auto present = [&](bool motion, bool need_depth, [[maybe_unused]] uint32_t draws = graph::policy::kMinSceneDraws,

@@ -54,25 +54,27 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
       if (!copy.wanted) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
       state.dev_copy_requested_acquire = slot->acquire_id;
-      state.dev_direction_known = copy.reversed.has_value();
 #endif
       reversed = copy.reversed;
-      if (!observation->clear) {
+      if (!observation->clear || !AttachmentDepthCensus::ReversedFromClear(*observation->clear)) {
         // A CLEAR-only pass can precede the scene draws. Only this recording
         // establishes order here. Other commands train direction on submission.
         for (auto prior = state.pending.rbegin(); prior != state.pending.rend(); ++prior) {
           if (prior->acquire == slot->acquire_id && prior->recording == recording
               && prior->use.key == observation->key && prior->use.clear) {
-            reversed = AttachmentDepthCensus::ReversedFromClear(*prior->use.clear);
-            break;
+            if (const auto known = AttachmentDepthCensus::ReversedFromClear(*prior->use.clear)) {
+              reversed = known;
+              break;
+            }
           }
         }
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      state.dev_direction_known = reversed.has_value();
+#endif
       draws = copy.draws;
     }
   }
-  const auto direction = depth_mode.load(std::memory_order_relaxed);
-  if (!reversed && direction != 1 && direction != 2) return false;
   const auto get = window->device.device_proc;
   const auto barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(get(device, "vkCmdPipelineBarrier"));
   const auto copy = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(get(device, "vkCmdCopyImageToBuffer"));
@@ -94,7 +96,7 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
   guides.depth = snapshot(&input, 1, static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y),
                            area.extent.width, area.extent.height);
   if (!guides.depth.buffer) return false;
-  guides.depth_inverted = ResolveDepthInverted(reversed.value_or(false) ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0u);
+  guides.depth_inverted = ResolveDepthInverted(scene_depth::RawInverted(reversed) ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0u);
   record->discovery_generation = generation;
   record->depth_draws = draws;
   record->acquire = slot->acquire_id;

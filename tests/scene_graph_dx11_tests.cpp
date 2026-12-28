@@ -146,8 +146,8 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily f
         Check(role.motion_previous == 4 && internal::MotionIdentity(pass) == std::array<uint64_t, 2>{2, 4},
               "alternating temporal vectors retain both resource generations");
       }
-      if (n <= 5) Check(role.reversed == (n == 4), "clear direction");
-      else Check(!role.reversed.has_value(), "unknown or conflicting depth direction");
+      if (n <= 6) Check(role.reversed == (n == 4), "the last full clear starts a new depth segment");
+      else Check(!role.reversed.has_value(), "missing direction stays unknown");
     }
     tracker.Transfer(20, pass.outputs[0].id, Operation::Copy);
     const auto proof = tracker.Finish(n == 3 && fault == Fault::MISSING_OUTPUT ? 21 : 20);

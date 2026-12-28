@@ -10,6 +10,7 @@
 #include <optional>
 #include <utility>
 
+#include "scene_depth_direction.hpp"
 #include "scene_inputs_dx11.hpp"
 #include "../bridge/scene_camera_look11.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
@@ -18,7 +19,7 @@ namespace renodx::addons::dlss5::scene_feed::dx11::discovery {
 
 struct DepthProjection {
   bridge::SceneProjection camera;
-  bool reversed = true;  // Decoded temporal inputs already use near-one Z.
+  bool reversed = scene_depth::NORMALIZED_INVERTED;  // Camera convention for decoded temporal inputs.
   bridge::camera_vs::Sample11 sample;
 };
 
@@ -33,7 +34,8 @@ struct DepthImage {
   ComPtr<ID3D11Buffer> constants;
   uint32_t width = 0, height = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-  bool reversed = false, decoded = false;
+  std::optional<bool> reversed;
+  bool decoded = false;
   bridge::SceneProjection camera;
   bridge::camera_vs::Sample11 sample;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -43,14 +45,17 @@ struct DepthImage {
 
 namespace depth_policy = ::scene_feed::live_policy;
 
-inline std::optional<bool> DepthWriteDirection(ID3D11DeviceContext* context) noexcept {
+inline std::optional<bool> DepthWriteDirection(ID3D11DeviceContext* context, bool& writable) noexcept {
+  writable = true;
   ComPtr<ID3D11DepthStencilState> state;
   context->OMGetDepthStencilState(&state, nullptr);
   if (!state) return false;  // D3D11 default: LESS and all depth bits writable.
   D3D11_DEPTH_STENCIL_DESC desc{};
   state->GetDesc(&desc);
   const auto compare = desc.DepthFunc;
-  if (!desc.DepthEnable || desc.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ALL) return std::nullopt;
+  writable = desc.DepthEnable && desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL
+      && compare != D3D11_COMPARISON_NEVER && compare != D3D11_COMPARISON_EQUAL;
+  if (!writable) return std::nullopt;
   if (compare == D3D11_COMPARISON_LESS || compare == D3D11_COMPARISON_LESS_EQUAL) return false;
   if (compare == D3D11_COMPARISON_GREATER || compare == D3D11_COMPARISON_GREATER_EQUAL) return true;
   return std::nullopt;
@@ -63,14 +68,14 @@ class DepthSource {
   uint64_t expected_ = 0, selected_ = 0;
   ComPtr<ID3D11Texture2D> source_;
   Surface surface_;
-  depth_policy::DepthDirection direction_;
+  std::optional<bool> direction_;
   bool invalid_ = false, copied_ = false;
 
   // Copy exactly mip zero of a single-sample 2D DSV. As in CopyDepth,
   // make an unbound typeless copy and read only its depth plane.
   bool CopyDepth(ID3D11DeviceContext* context) noexcept {
     const auto format = depth_policy::DepthCopyFormat(surface_.format);
-    if (!direction_.known || !source_ || invalid_ || format == DXGI_FORMAT_UNKNOWN
+    if (!source_ || invalid_ || format == DXGI_FORMAT_UNKNOWN
         || internal::SurfaceId(source_.Get()) != selected_) return false;
     ComPtr<ID3D11Predicate> predicate;
     BOOL expected = FALSE;
@@ -92,7 +97,7 @@ class DepthSource {
       image.format = format;
     }
     context->CopySubresourceRegion(image.copy.Get(), 0, 0, 0, 0, source_.Get(), 0, nullptr);
-    image.reversed = direction_.reversed;
+    image.reversed = direction_;
     image.camera = vertex ? vertex->buffers.Pick(vertex->draws) : bridge::SceneProjection{};
 #if defined(NR_NEXUS_DEV_CONTROL)
     // A clear ends the draw tally before Present can report it.
@@ -164,10 +169,10 @@ class DepthSource {
     source_ = std::move(texture);
   }
 
-  void Draw(const Surface& depth, uint32_t draws, depth_policy::DepthDirection direction, bool full) noexcept {
+  void Draw(const Surface& depth, uint32_t draws, std::optional<bool> direction, bool full) noexcept {
     if (depth.id != selected_ || !source_) return;
-    if (!full || !direction.known || (direction_.known && direction_.reversed != direction.reversed)) invalid_ = true;
-    direction_ = direction;
+    if (!full || (direction_ && direction && direction_ != direction)) invalid_ = true;
+    if (direction) direction_ = direction;
     // A reused depth target may belong to a second view after its clear.
     // Only a newly selected segment could now attest the displayed value.
     copied_ = false;
@@ -176,10 +181,10 @@ class DepthSource {
 
   void Overwrite(ID3D11DeviceContext* context, uint64_t target, const float* clear) noexcept {
     if (target != selected_ || !source_) return;
-    depth_policy::DepthDirection next;
-    if (clear) next.Cleared(*clear);
-    if (!next.known || (direction_.known && next.reversed != direction_.reversed)) invalid_ = true;
+    // Snapshot the old segment before applying the next segment's clear.
+    if (!clear) invalid_ = true;
     if (segments_.EndSegment()) copied_ = CopyDepth(context);
+    if (clear) direction_ = scene_depth::FromClear(*clear, direction_);
     if (vertex) vertex->draws = {};
   }
 

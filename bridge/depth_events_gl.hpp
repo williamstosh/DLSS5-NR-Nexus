@@ -17,6 +17,7 @@
 #include <cstdio>
 #endif
 
+#include "../temporal/scene_depth_direction.hpp"
 #include "depth_gl_source.hpp"
 #include "gl_api.hpp"
 
@@ -102,6 +103,7 @@ struct Target {
   uint64_t birth = 0, frame = 0;
   GLuint framebuffer = 0;
   int direction = 0;
+  bool undirected_clear = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   const char* clear_issue = "no_clear";
   State::Limit clear_limit;
@@ -218,7 +220,10 @@ class Selection {
       if (it->second.frame == frame) it->second.clear_issue = "overwritten_clear";
 #endif
       // A copy after the clear also invalidates an as-yet unwritten target.
-      if (it->second.frame == frame) it->second.direction = 0;
+      if (it->second.frame == frame) {
+        it->second.direction = 0;
+        it->second.undirected_clear = false;
+      }
     }
   }
 
@@ -230,8 +235,10 @@ class Selection {
     target->frame = frame;
     target->framebuffer = state.framebuffer;
     const bool consistent = (view == DEFAULT_DEPTH) == (state.framebuffer == 0);
-    target->direction = first && consistent && state.whole && state.handle == view
-        ? (value == 1.f ? 1 : value == 0.f ? -1 : 0) : 0;
+    const bool full = first && consistent && state.whole && state.handle == view;
+    const auto reversed = scene_depth::FromClear(value);
+    target->direction = full && reversed ? (*reversed ? -1 : 1) : 0;
+    target->undirected_clear = full && !reversed;
 #if defined(NR_NEXUS_DEV_CONTROL)
     ++observed.clears;
     target->clear_limit = state.limit;
@@ -250,6 +257,10 @@ class Selection {
     if (!target) return false;
     const int direction = state.comparison == GL_LESS || state.comparison == GL_LEQUAL ? 1
         : state.comparison == GL_GREATER || state.comparison == GL_GEQUAL ? -1 : 0;
+    if (target->undirected_clear && direction) {
+      target->direction = direction;
+      target->undirected_clear = false;
+    }
     if (!target->supported || target->frame != frame || !direction || target->direction != direction
         || target->framebuffer != state.framebuffer || (!state.whole && !state.local_write)
         || (chosen_ && chosen_ != state.handle)) {

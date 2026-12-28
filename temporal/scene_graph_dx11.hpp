@@ -33,8 +33,8 @@ struct Use {
   uint32_t order = 0, draws = 0, rank = 0;
   uint32_t width = 0, height = 0;
   bool depth = false, conflicting = false;
-  policy::DepthDirection direction;
-  bool unclear = false, live_depth = false, with_color = false;
+  std::optional<bool> direction;
+  bool live_depth = false, with_color = false;
   graph::Id partner = 0;
   policy::DepthUse attachment;
 
@@ -60,6 +60,7 @@ struct Geometry {
   D3D11_VIEWPORT viewport{};
   std::optional<bool> depth_reversed;
   bool color_bound = false;
+  bool depth_writable = false;
 };
 
 // A D3D11 view and its resource description are immutable. The view owns the
@@ -296,20 +297,22 @@ class Tracker {
       step.depth = depth.id;
       step.Write(depth.id);
       Written(depth, count, true, bindings.viewport);
-      if (depth_source.enabled && bindings.depth_reversed) {
+      if (depth_source.enabled && (bindings.depth_writable || bindings.depth_reversed)) {
         auto* use = writes_[current_].Find(depth.id);
         if (!use) return;
-        const policy::DepthDirection direction{.known = true, .reversed = *bindings.depth_reversed};
-        // D3D11 may load existing depth. A directional write identifies its
-        // convention even without a clear. A contrary clear is a conflict.
-        const bool full = !use->conflicting && use->width == depth.width && use->height == depth.height
-            && !use->unclear && (!use->direction.known || use->direction.reversed == direction.reversed);
+        // ALWAYS can write valid Z without identifying its convention. A
+        // directional comparison can supplement a missing or ambiguous clear.
+        if (bindings.depth_reversed) {
+          if (use->direction && use->direction != bindings.depth_reversed) use->conflicting = true;
+          else use->direction = bindings.depth_reversed;
+        }
+        const bool full = !use->conflicting && use->width == depth.width && use->height == depth.height;
         if (full) {
           use->attachment = {depth.id, use->attachment.draws + count, depth.width, depth.height};
           use->live_depth = true;
           use->with_color |= bindings.color_bound || step.writes > 1;
         }
-        depth_source.Draw(depth, count, direction, full);
+        depth_source.Draw(depth, count, use->direction, full);
       }
     }
     scene.trace.Record(step);
@@ -325,11 +328,7 @@ class Tracker {
     // segment can still be linked to the color the application displayed.
     next.attachment = use->attachment;
     next.with_color = use->with_color;
-    if (clear_depth) {
-      next.direction.Cleared(*clear_depth);
-      next.unclear = use->unclear || !next.direction.known
-                     || (use->direction.known && next.direction.reversed != use->direction.reversed);
-    }
+    if (clear_depth) next.direction = scene_depth::FromClear(*clear_depth, use->direction);
     *use = next;
   }
 
@@ -493,7 +492,7 @@ class Tracker {
             depth_ = depth->id;
             motion_ = motion->Key();
             slot_ = role.output;
-            if (depth->direction.known && !depth->unclear) role.reversed = depth->direction.reversed;
+            role.reversed = depth->direction;
           }
         }
       }
@@ -963,8 +962,9 @@ inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) 
       }
     }
     if (dirty & (Window::TARGETS | Window::DEPTH_STATE)) {
+      binding.depth_writable = false;
       binding.depth_reversed = binding.depth.id && window.tracker->depth_source.enabled
-                                   ? DepthWriteDirection(context) : std::nullopt;
+                                   ? DepthWriteDirection(context, binding.depth_writable) : std::nullopt;
     }
     if (binding.depth.id && window.need_viewport) {
       UINT count = 1;
@@ -974,15 +974,16 @@ inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) 
       if (count != 1) binding.viewport = {};
     }
   }
-  if (window.bindings.depth_reversed) window.tracker->depth_source.CameraDraw(context, window.bindings.depth);
+  if (window.bindings.depth_writable) window.tracker->depth_source.CameraDraw(context, window.bindings.depth);
   if (!depth_only) {
     ++window.draws;
-  } else if (window.bindings.depth_reversed) {
+  } else if (window.bindings.depth_writable) {
     // The pixel pass records its own color edges, if any.
     window.Flush();
     const auto& binding = window.bindings;
     window.tracker->Draw({.depth = binding.depth, .viewport = binding.viewport,
-                           .depth_reversed = binding.depth_reversed, .color_bound = binding.color_bound}, 1);
+                           .depth_reversed = binding.depth_reversed, .color_bound = binding.color_bound,
+                           .depth_writable = true}, 1);
   }
 }
 

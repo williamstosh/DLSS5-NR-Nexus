@@ -347,7 +347,7 @@ void CheckSnapshot(bool diagnostics, Change change) {
   if (change == Change::SHARED) sample.shared = true;
   if (change == Change::POST_SEAL) observer.Overwrite(resource);
   const bool success = change == Change::BASE || reverse || partition || change == Change::FULL_RANGE
-      || change == Change::SAME_CLEAR || change == Change::REUSE;
+      || change == Change::SAME_CLEAR || change == Change::REUSE || change == Change::BAD_CLOSE;
   const bool attempted = success || (change >= Change::REWRITE && change < Change::REUSE) || change == Change::BAD_CHAIN;
   {
     auto candidate = observer.Take(change == Change::BAD_CHAIN ? &peer : &chain, sample, CaptureMock::Copy,

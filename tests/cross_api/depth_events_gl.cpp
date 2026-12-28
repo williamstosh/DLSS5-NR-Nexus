@@ -216,7 +216,8 @@ void CheckEvidence() {
   f.Start();
   p.Clear(TEXTURE, state, .5f);
   p.Draw(state);
-  f.Reject("noncanonical clear");
+  const auto inferred = p.Seal(f.scope);
+  Check(inferred.generation && !inferred.reversed, "a depth-writing comparison supplies missing clear direction");
   for (auto op : {GL_EQUAL, GL_NOTEQUAL, GL_ALWAYS, GL_GREATER, GL_GEQUAL}) {
     f.Start();
     p.Clear(TEXTURE, state, 1);

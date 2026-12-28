@@ -1973,6 +1973,7 @@ void TestD12SubmittedDepth() {
     const auto selected = observe.BorrowDepth(*current, fault == Fault::REPLACED ? 13 : 12,
                                              fault == Fault::OTHER_BUFFER ? output + 1 : output);
     if (!selected) return false;
+    if (fault == Fault::UNKNOWN_DIRECTION) return !selected->direction_known && !selected->reversed && observe.CurrentBorrow(*selected);
     if (fault == Fault::COMPUTE_READ) return selected->state == (read | D3D12_RESOURCE_STATE_COPY_SOURCE);
     if (fault == Fault::ENHANCED) return selected->state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (fault != Fault::NONE) return true;
@@ -1995,7 +1996,8 @@ void TestD12SubmittedDepth() {
   Check(capture(Fault::ADJACENT), "an incoming allocation in a separate heap range preserves scene depth");
   Check(!capture(Fault::OVERLAP) && !capture(Fault::UNKNOWN_PLACEMENT), "unresolved or overlapping alias retires the DSV");
   Check(capture(Fault::ENHANCED), "an enhanced SRV layout supports reading in place without touching stencil");
-  for (auto fault : {Fault::UNKNOWN_DIRECTION, Fault::DIRECTION_CONFLICT, Fault::LATE_CLEAR, Fault::REVERSE_ORDER,
+  Check(capture(Fault::UNKNOWN_DIRECTION), "unknown direction keeps a current, readable DSV without asserting forward Z");
+  for (auto fault : {Fault::DIRECTION_CONFLICT, Fault::LATE_CLEAR, Fault::REVERSE_ORDER,
                      Fault::COMPUTE_ALIAS, Fault::ENHANCED_DISCARD, Fault::ENHANCED_SPLIT, Fault::COMPUTE_LAYOUT,
                      Fault::WRONG_QUEUE, Fault::FOREIGN, Fault::DISCARD, Fault::ALIAS, Fault::SPLIT,
                      Fault::OTHER_WRITE, Fault::PIXEL_ONLY, Fault::OTHER_BUFFER, Fault::REPLACED}) {
@@ -2082,7 +2084,7 @@ void TestD12DepthObserver() {
   desc.DepthOrArraySize = 2;
   Check(!camera::internal::WholeDepthTarget(desc, color), "D12 array depth excluded");
 
-  enum class Fault { NONE, NORMAL, OFFSCREEN, CLEAR_CANCELLED, CLEAR_REPLACED, PREDICATED, NO_DRAW, WRONG_DIRECTION, SCISSOR, MISMATCHED_SIZE,
+  enum class Fault { NONE, NORMAL, LOAD, OFFSCREEN, CLEAR_CANCELLED, CLEAR_REPLACED, PREDICATED, NO_DRAW, WRONG_DIRECTION, SCISSOR, MISMATCHED_SIZE,
                      SPLIT, COMMON, ALIAS, OVERWRITE, INDIRECT, DISCARDED, RERECORD, REPLAY, FOREIGN, OTHER_VIEW, RETIRED, RECYCLED,
                      NATIVE_COLOR, NATIVE_DEPTH, NATIVE_UNKNOWN_RTV, NATIVE_UNRELATED, NATIVE_BEFORE_DRAW, NATIVE_AFTER_CLOSE,
                      NATIVE_ALIAS_CLEAR, NATIVE_UNKNOWN_DSV, VIEW_ALIAS, VIEW_ALIAS_WRONG_MIP };
@@ -2140,8 +2142,10 @@ void TestD12DepthObserver() {
     if (!armed) return false;
     if (!observe.DepthArmed() || observe.CloseDepth(native)) return false;
     observe.ResetList(LIST);
-    observe.DepthClearView(LIST, MAIN_DEPTH, MAIN_DSV);
-    if (fault != Fault::CLEAR_CANCELLED) observe.DepthClear(native, fault == Fault::CLEAR_REPLACED ? ALT_DSV : MAIN_DSV, fault != Fault::NORMAL);
+    if (fault != Fault::LOAD) {
+      observe.DepthClearView(LIST, MAIN_DEPTH, MAIN_DSV);
+      if (fault != Fault::CLEAR_CANCELLED) observe.DepthClear(native, fault == Fault::CLEAR_REPLACED ? ALT_DSV : MAIN_DSV, fault != Fault::NORMAL);
+    }
     observe.DepthPipeline(LIST, fault != Fault::WRONG_DIRECTION && fault != Fault::NORMAL);
     observe.DepthScissor(LIST, fault == Fault::SCISSOR ? 800 : 1280, 720);
     observe.DepthTargets(LIST, MAIN_DEPTH, bound_view, displayed, fault == Fault::MISMATCHED_SIZE ? 960 : 1280, 720,
@@ -2231,7 +2235,8 @@ void TestD12DepthObserver() {
            && !observe.ConfirmDepth(*proof, *current, 13, displayed)
            && !observe.ConfirmDepth(*proof, *current, 12, displayed + 1);
   };
-  Check(capture(Fault::NONE), "D12 depth needs actual clear, draw, full transition, submission and displayed frame");
+  Check(capture(Fault::NONE), "D12 depth needs a current draw, full transition, submission and displayed frame");
+  Check(capture(Fault::LOAD), "a directional depth writer establishes reverse Z without another clear");
   Check(capture(Fault::NONE, Hint::INDIRECT), "a previous overlapping indirect event cannot veto a fresh D12 depth proof");
   Check(capture(Fault::NONE, Hint::FOREIGN), "a previous opaque foreign submission cannot veto a fresh D12 depth proof");
   Check(capture(Fault::NONE, Hint::RETIRED), "removing the previously selected DSV still revokes the D12 search hint");

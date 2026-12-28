@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "../temporal/scene_depth_direction.hpp"
 #include "host_shutdown.hpp"
 #include "scene_camera_look11.hpp"
 
@@ -82,10 +83,12 @@ struct Activity {
   }
 
   bool HasPriorWrites() const { return writes != segment_writes; }
-  bool WholeInterval(uint64_t view, uint32_t closing_bits) const {
+  bool Directed() const {
+    return (comparisons == 1 || comparisons == 2) && (!clears || comparisons == clears);
+  }
+  bool WholeInterval(uint64_t view) const {
     return segment_writes && !HasPriorWrites() && !ambiguous && !unconditional && !mixed_views && !invalid_range
-        && (full != partial) && opening_view == view && writer == view
-        && closing_bits && clears == closing_bits && comparisons == clears;
+        && (full != partial) && opening_view == view && writer == view && Directed();
   }
   bool DiscardablePrefix(uint64_t clear_view) const {
     // Local unconditional writes can initialize a sub-pass. Its comparisons
@@ -155,7 +158,7 @@ struct Observation {
     return Unique() && exact == 1 && representative.birth && representative.LiveD24()
         && activity.full && !activity.partial && !activity.late_clear && !activity.ambiguous && !activity.unconditional
         && activity.segment_writes && (!activity.HasPriorWrites() || (activity.reset_local && !activity.mixed_views))
-        && (activity.clears == 1 || activity.clears == 2) && activity.comparisons == activity.clears;
+        && activity.opening_view && activity.Directed();
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool UniqueCut() const {
@@ -605,7 +608,8 @@ class Observer {
     auto* target = Find(view, false);
     if (!target) return false;
     auto& activity = target->activity;
-    const uint32_t bits = (depth == 1 ? 1u : depth == 0 ? 2u : 0u);
+    const auto direction = scene_depth::FromClear(depth);
+    const uint32_t bits = direction ? (*direction ? 2u : 1u) : 0u;
     const bool cut = activity.segment_writes && activity.full && !activity.partial && !rect_count;
     const auto& binding = views_.find(view)->second;
     const auto& surface = target->surface;
@@ -615,7 +619,7 @@ class Observer {
       if (handoff->writer && held_.generation == surface.birth) {
         wrong_thread = tid != handoff->writer;
         handoff->mixed |= wrong_thread;
-      } else if (wrong_thread && request && !held_.resource && bits && !rect_count && !activity.writes
+      } else if (wrong_thread && request && !held_.resource && !rect_count && !activity.writes
                  && !binding.read_only && surface.LiveD24() && surface.width == width_ && surface.height == height_) {
         // Reserve at the opening clear, never on a later draw or based on
         // the previous frame's worker. Ownership is still checked at Seal.
@@ -651,12 +655,14 @@ class Observer {
       }
     }
 #endif
-    if (rect_count || !bits || binding.read_only || wrong_thread
+    if (rect_count || binding.read_only || wrong_thread
         || (target->cleared.writes && binding.serial != target->cleared.view_generation)) target->tainted = true;
     if (!target->tainted && !target->cleared.writes && surface.D24()
-        && activity.WholeInterval(binding.serial, bits)) {
+        && activity.WholeInterval(binding.serial)) {
+      // As in live_d3d11.cpp, this clear starts the next segment. Decode
+      // the saved image using the writer of the preceding one.
       target->cleared = {binding.serial, activity.writes, activity.partitioned ? 0.f : activity.min_depth,
-                         activity.partitioned ? 1.f : activity.max_depth, bits == 2};
+                         activity.partitioned ? 1.f : activity.max_depth, activity.comparisons == 2};
       // The prior sealed frame only predicts this capture point. Validate
       // this frame before copying, then check all remaining events at Seal.
       if (copy && plan_.capture && !plan_.attempted && texture_ && demand_thread_ && current.Complete()
@@ -680,7 +686,7 @@ class Observer {
       }
     }
     if (sample_camera_ && held_.generation == surface.birth) camera_draws_ = {};
-    const bool reset_local = bits && !rect_count && !binding.read_only && !wrong_thread
+    const bool reset_local = !rect_count && !binding.read_only && !wrong_thread
         && activity.DiscardablePrefix(binding.serial);
     activity = {.writes = activity.writes, .late_clear = activity.writes != 0, .partial = rect_count != 0,
                 .clears = bits, .ambiguous = binding.read_only || wrong_thread, .writer = activity.writer,
@@ -694,7 +700,7 @@ class Observer {
 #endif
     // A caller requested the next Present. Only this callback lends a real
     // DSV pointer. Reserve before entering COM to make reentrancy harmless.
-    if (demand_thread_ && request && !held_.resource && bits && !rect_count && !activity.ambiguous
+    if (demand_thread_ && request && !held_.resource && !rect_count && !activity.ambiguous
         && (!activity.writes || reset_local)
         && surface.LiveD24() && surface.width == width_ && surface.height == height_) {
       held_ = {binding.resource, binding.birth, view, binding.serial, sealed + 1, width_, height_};
@@ -847,7 +853,7 @@ class Observer {
     }
     if (!sample.texture || !sample.Eligible()) return {};
     sample.borrowed = true;
-    return {std::move(sample.texture), receipt.generation, sample.activity.clears == 2,
+    return {std::move(sample.texture), receipt.generation, sample.activity.comparisons == 2,
             0, 1, false, motion ? sample.plan.camera : SceneProjection{}, motion ? sample.plan.sample : camera_vs::Sample11{}};
   }
 };
