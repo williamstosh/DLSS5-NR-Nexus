@@ -1963,10 +1963,10 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo
       const auto address = reinterpret_cast<uint64_t>(v.image);
       if (packed && owner->dispatch.acquire_index != UINT32_MAX) sh->image_states.erase(address);
       const auto desc = found->second.device->get_resource_desc({address});
+      const auto final = temporal_backend::vulkan::NativeDepthAttachmentFinal(a.format, v.format, a.final_layout, v.range,
+          a.separate_stencil, desc.type == reshade::api::resource_type::texture_2d
+              && desc.texture.levels == 1 && desc.texture.depth_or_layers == 1);
       if (packed && owner->native_depth_layout_observed) {
-        const auto final = temporal_backend::vulkan::NativeDepthAttachmentFinal(a.format, v.format, a.final_layout, v.range,
-            a.separate_stencil, desc.type == reshade::api::resource_type::texture_2d
-                && desc.texture.levels == 1 && desc.texture.depth_or_layers == 1);
         sh->native_depth_pass.Begin(v.image, final);
 #if defined(NR_NEXUS_DEV_CONTROL)
         sh->depth_pass_diagnostics.native_begins += bool(final);
@@ -1974,7 +1974,10 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo
       }
       using namespace reshade::api;
       const auto& area = info.renderArea;
-      const bool layout_ok = attach_depth && temporal_backend::vulkan::AttachmentDepthLayout(a.format, a.final_layout, v.range.aspectMask);
+      // The copy reads depth only. Its transition and restore must cover
+      // the entire range governed by the render pass's final layout.
+      const auto aspects = packed ? final.aspects : v.range.aspectMask;
+      const bool layout_ok = attach_depth && temporal_backend::vulkan::AttachmentDepthLayout(a.format, a.final_layout, aspects);
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (attach_depth) {
         site.step = DevAttachmentSite::VIEW;
@@ -2009,7 +2012,7 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo
 #endif
       auto& candidate = sh->attachment_depth_pass;
       candidate = {.image = v.image, .view = {reinterpret_cast<uint64_t>(attachments[a.index])},
-          .format = v.format, .range = {v.range.aspectMask, 0, 1, 0, 1},
+          .format = v.format, .range = {aspects, 0, 1, 0, 1},
           .layout = a.final_layout, .area = area, .first_draw = sh->attachment_depth_draws};
       if (a.load == VK_ATTACHMENT_LOAD_OP_CLEAR && info.pClearValues && a.index < info.clearValueCount) {
         candidate.clear = info.pClearValues[a.index].depthStencil.depth;

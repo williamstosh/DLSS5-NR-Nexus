@@ -1841,8 +1841,8 @@ struct ClassicAttachmentPass {
         device, VK_NULL_HANDLE, 1, &graphics, nullptr, &pipeline), "depth-only graphics pipeline");
   }
 
-  void Draw(vk_test::CommandList& list) const {
-    const VkClearValue clear{.depthStencil = {0.f, 7}};
+  void Draw(vk_test::CommandList& list, uint32_t stencil) const {
+    const VkClearValue clear{.depthStencil = {0.f, stencil}};
     const VkRenderPassBeginInfo begin{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass,
         .framebuffer = framebuffer, .renderArea = {.extent = extent}, .clearValueCount = 1, .pClearValues = &clear};
     const auto commands = context.command_buffer;
@@ -2066,7 +2066,9 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     return addon::vk::RecordAttachmentDepth(context.command_buffer, image, VK_FORMAT_D24_UNORM_S8_UINT,
         joint, attachment_transition.newLayout, {.extent = extent}, true, 1);
   };
-  const auto readback = [&](resource image) {
+  // The R16 import leaves room in the RGBA staging buffer for the original S8 plane.
+  constexpr VkDeviceSize stencil_offset = extent.width * extent.height * sizeof(uint16_t);
+  const auto readback = [&](resource image, VkImage packed = VK_NULL_HANDLE) {
     begin();
     list.barrier(1, &image, &sampled, &copy);
     const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -2074,6 +2076,25 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
         device.NativeImage(image), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output.buffer, 1, &region);
     list.barrier(1, &image, &copy, &sampled);
+    if (packed) {
+      // Start in the game's joint final layout after the production snapshot.
+      // Use both aspects for barriers even when the framebuffer view named only depth.
+      VkImageMemoryBarrier read{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+          .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .image = packed, .subresourceRange = joint};
+      barrier(context.command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              0, 0, nullptr, 0, nullptr, 1, &read);
+      const VkBufferImageCopy stencil{.bufferOffset = stencil_offset,
+          .imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, .imageExtent = region.imageExtent};
+      context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
+          packed, read.newLayout, output.buffer, 1, &stencil);
+      std::swap(read.oldLayout, read.newLayout);
+      std::swap(read.srcAccessMask, read.dstAccessMask);
+      barrier(context.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+              0, 0, nullptr, 0, nullptr, 1, &read);
+    }
     const VkMemoryBarrier host{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
     context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(context.command_buffer,
@@ -2378,8 +2399,10 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     Check(!addon::vk::SubmittedPresentGuides(acquired, exact).depth.buffer,
           "a new acquisition cannot reuse the prior depth");
     addon::vk::present_windows.windows.emplace(window.identity.native, active);
+    const bool check_stencil = state == Attachment::DRAWN && expected_format == DXGI_FORMAT_R24G8_TYPELESS;
+    const uint32_t stencil = check_stencil ? static_cast<uint8_t>(frame_id) : 7u;
     if (draw_pass) {
-      renderer->Draw(list);
+      renderer->Draw(list, stencil);
     } else {
       Check(record_attachment() == scene::Enabled(), "the discovery switch controls attachment recording");
     }
@@ -2448,7 +2471,12 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
               && receipt.native_depth == discovered && addon::vk::SceneDepth(receipt.depth) == expected,
           "the imported guide and its depth origin belong to this application frame");
     window.targets = receipt.guides;
-    readback(imported_depth.image);
+    readback(imported_depth.image, check_stencil ? device.NativeImage(attachment) : VK_NULL_HANDLE);
+    if (check_stencil) {
+      const auto* values = static_cast<const uint8_t*>(output_bytes_cpu) + stencil_offset;
+      Check(std::all_of(values, values + extent.width * extent.height, [=](uint8_t value) { return value == stencil; }),
+            "the D24S8 snapshot preserved the game's stencil plane in the joint final layout");
+    }
     const auto* samples = static_cast<const uint16_t*>(output_bytes_cpu);
     const uint16_t expected_bits = state == Attachment::DRAWN ? 0x3400u : (discovered ? 0x3600u : 0x3800u);
     Check(std::all_of(samples, samples + extent.width * extent.height,
@@ -2493,16 +2521,20 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   check_drawn_depth(DXGI_FORMAT_R24G8_TYPELESS);
   std::cout << "PASS Vulkan classic D24S8 evidence=NATIVE_GPU draws=" << ::scene_feed::live_policy::kMinSceneDraws
             << " clear=0 written=0.25 SDK-holdoff/off=plane, explicit callbacks and simulated WSI delivery\n";
-  for (const auto plain : {format::d16_unorm, format::d32_float}) {
-    Check(device.create_resource({extent.width, extent.height, 1, 1, plain, 1,
+  const auto check_depth_view = [&](format storage, DXGI_FORMAT expected) {
+    Check(device.create_resource({extent.width, extent.height, 1, 1, storage, 1,
               memory_heap::gpu_only, resource_usage::depth_stencil | clear | copy},
-              nullptr, resource_usage::undefined, &attachment), "allocate transferable single-aspect depth");
+              nullptr, resource_usage::undefined, &attachment), "allocate transferable depth for a depth-only view");
     renderer.emplace(context, extent);
-    renderer->Create(owner, device.NativeImage(attachment), vk_test::ToVkFormat(plain),
+    renderer->Create(owner, device.NativeImage(attachment), vk_test::ToVkFormat(storage),
                      {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1});
     Check(sample_attachment(Attachment::UNOBSERVED), "first delivered frame restarts discovery after disable");
-    check_drawn_depth(plain == format::d16_unorm ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R32_FLOAT);
-  }
+    check_drawn_depth(expected);
+  };
+  check_depth_view(format::d24_unorm_s8_uint, DXGI_FORMAT_R24G8_TYPELESS);
+  std::cout << "PASS Vulkan classic D24S8 depth-only view evidence=NATIVE_GPU joint layout, drawn=0.25, stencil preserved\n";
+  check_depth_view(format::d16_unorm, DXGI_FORMAT_R16_UNORM);
+  check_depth_view(format::d32_float, DXGI_FORMAT_R32_FLOAT);
   std::cout << "PASS Vulkan classic D16/D32 evidence=NATIVE_GPU clear=0 drawn=0.25 R16 readback, simulated WSI delivery\n";
   scene::Forget(output_id);
   std::cout << "PASS Vulkan attachment D24S8 evidence=NATIVE_GPU+MOCK AMD motion, R16 readback, NR binding,"

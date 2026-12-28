@@ -43,12 +43,12 @@ constexpr NativeDepthAttachmentEnd NativeDepthAttachmentFinal(
     VkFormat attachmentFormat, VkFormat viewFormat, VkImageLayout finalLayout,
     const VkImageSubresourceRange& subresource, bool separate_stencil_layout, bool image_has_single_mip_layer) {
   constexpr auto joint=VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-  // This route initially handles the combined-depth case only. A stencil
-  // pNext, a view of only one aspect, or unresolved range must not create a
-  // joint proof. The image-description contract stays as strict as barriers.
+  // VkFramebufferCreateInfo ignores the view aspectMask for depth/stencil
+  // attachments. With a single final layout both aspects transition at End,
+  // even when the application used a depth-only view for the framebuffer.
   if (attachmentFormat!=VK_FORMAT_D24_UNORM_S8_UINT || viewFormat!=attachmentFormat ||
       separate_stencil_layout || !image_has_single_mip_layer ||
-      subresource.aspectMask!=joint || subresource.baseMipLevel || subresource.baseArrayLayer ||
+      subresource.baseMipLevel || subresource.baseArrayLayer ||
       (subresource.levelCount!=1 && subresource.levelCount!=VK_REMAINING_MIP_LEVELS) ||
       (subresource.layerCount!=1 && subresource.layerCount!=VK_REMAINING_ARRAY_LAYERS)) return {};
   switch(finalLayout) {

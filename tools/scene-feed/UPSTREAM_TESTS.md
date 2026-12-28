@@ -48,7 +48,7 @@ The estimator requires an NVIDIA GPU with Vulkan and D3D12 interop. Supply the c
 * `scene-feed` checks that switching between native motion and AMD optical flow preserves depth 0.75 across all 32,768 pixels, including with discovery off.
 * `mixed-native` checks both estimated motion with native depth and native motion with a fixed depth plane.
 
-These GPU checks use synthetic fields. The classic render-pass draw and import exercise is separate. Run `-Suite vulkan-control-mask -VulkanCase present-guide-return-failure` with the same companion and shader parameters and the matching `-BuildProject`.
+These GPU checks use synthetic fields. The classic render-pass draw and import exercise is separate. Run `-Suite vulkan-control-mask -VulkanCase present-guide-return-failure` with the same companion and shader parameters and the matching `-BuildProject`. For D24S8 it exercises both combined and depth-only framebuffer views. It checks the R16 depth readback against 0.25 and reads back the stencil marker from the original image. D16 and D32 use the same draw and depth readback. Window acquisition and presentation are simulated.
 
 ## 简体中文
 
@@ -90,4 +90,4 @@ python -I -B tools/scene-feed/vendor.py
 * `scene-feed` 验证原生运动与 AMD 光流切换后，全部 32,768 个像素的深度仍为 0.75，覆盖关闭发现的情况。
 * `mixed-native` 分别验证估算运动搭配原生深度、原生运动搭配固定深度平面。
 
-这两项 GPU 验证使用合成输入。经典 RenderPass 的绘制与导入另用 `-Suite vulkan-control-mask -VulkanCase present-guide-return-failure`，沿用同一组 DLL、着色器参数，并指定相应的 `-BuildProject`。
+这两项 GPU 验证使用合成输入。经典 RenderPass 的绘制与导入另用 `-Suite vulkan-control-mask -VulkanCase present-guide-return-failure`，沿用同一组 DLL、着色器参数，并指定相应的 `-BuildProject`。D24S8 分别测试深度与模板联合视图、仅深度视图，检查 R16 深度读回为 0.25，并从原图读回模板标记。D16 和 D32 复用同一绘制与深度读回。窗口取图和送显由夹具模拟。
