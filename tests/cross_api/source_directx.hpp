@@ -588,6 +588,7 @@ class DxgiSource final : public DxgiRenderer {
                 static_cast<unsigned>(requested_level_), static_cast<unsigned>(actual_level_));
     if (schedule_.enabled) std::printf(",\"depth_bind_flags\":%u", depth10_.bind_flags);
   }
+  void CutScene() { scene_->Cut(); }
   SceneFieldCounts SceneCounts() const { return scene10_ ? depth10_.counts : scene_->Submitted(); }
   const DepthScene& Depth() const {
     if (device10_) return depth10_;

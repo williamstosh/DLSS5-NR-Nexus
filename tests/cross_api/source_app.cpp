@@ -531,6 +531,7 @@ int RunSource(int argc, wchar_t** argv) {
     MetadataSchedule metadata;
     DepthSchedule depth;
     bool scene_fields = false;
+    uint32_t scene_cut_at = UINT32_MAX;
     ModeSchedule modes;
     Size exclusive_size{};
     Size size{1280, 720};
@@ -623,6 +624,9 @@ int RunSource(int argc, wchar_t** argv) {
       } else if (option == L"--scene-fields") {
         Check(!scene_fields, "duplicate --scene-fields");
         scene_fields = true;
+      } else if (option == L"--scene-cut-at") {
+        Check(scene_cut_at == UINT32_MAX, "duplicate --scene-cut-at");
+        scene_cut_at = number(1, 1000000);
       } else if (option == L"--scene-motion-snorm") {
         Check(!depth.snorm_motion, "duplicate --scene-motion-snorm");
         depth.snorm_motion = true;
@@ -754,6 +758,7 @@ int RunSource(int argc, wchar_t** argv) {
                             && (!depth.enabled || dx10 || api == L"dx12") && (!depth.camera || dx10)
                             && !switch_at && abrupt_at == UINT32_MAX),
           "--scene-fields requires one DXGI/Vulkan SDR8 window and clean exit, with optional DX10/12 depth or DX10 camera");
+    Check(scene_cut_at == UINT32_MAX || (scene_fields && api == L"dx11"), "--scene-cut-at needs DX11 --scene-fields");
     Check(!scene_fields || !dx10 || depth.SampleCount() == 1,
           "DX10 scene fields share a single-sample color, motion and optional depth pass");
     Check(!depth.snorm_motion || (scene_fields && api == L"dx12"),
@@ -1629,6 +1634,7 @@ int RunSource(int argc, wchar_t** argv) {
       }
       const bool use_secondary = alternate && (phase != 1 || (frame - switch_at) % 2 == 0);
       auto* active = use_secondary ? alternate.get() : renderer.get();
+      if (frame == scene_cut_at) static_cast<DxgiSource*>(active)->CutScene();
       // Color, camera and depth must advance together. Keep the source Present index independent.
       const auto stamp = camera_phase != UINT32_MAX ? 2U * frame + camera_phase
                                                     : (use_secondary ? (frame | 0x800000U) : frame);
@@ -1645,6 +1651,10 @@ int RunSource(int argc, wchar_t** argv) {
         if (vk_application) verify_vk_window();
         if (!use_secondary) size = client = source->Extent();
       });
+      if (frame == scene_cut_at) {
+        std::printf("{\"event\":\"scene_cut\",\"frame\":%u,\"present_qpc\":%lld,\"return_qpc\":%lld}\n", frame, presenting, done);
+        std::fflush(stdout);
+      }
       const auto rendered = api == L"vk" ? static_cast<Vulkan*>(active)->Extent() : size;
       if (depth.enabled) {
         const auto& actual = scene_depth(active);

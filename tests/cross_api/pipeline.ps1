@@ -36,6 +36,7 @@ param(
     [ValidateRange(1,2)][int]$SourceDepthDX11,
     [switch]$DepthScene,
     [switch]$SceneFields,
+    [ValidateRange(1,1000000)][int]$SceneCutAt,
     [switch]$EmbeddedFsr2,
     [switch]$SceneMotionSnorm,
     [switch]$DepthCamera,
@@ -461,7 +462,7 @@ try {
             throw 'The passive Bridge did not preserve the source fixture complete FSR2 output.'
         }
     }
-    if ($SceneFields) { Assert-PipelineSceneFields $events $sourceApi $SceneMotionSnorm.IsPresent }
+    if ($SceneFields) { Assert-PipelineSceneFields $events $sourceApi $SceneMotionSnorm.IsPresent $SceneCutAt }
     if ($DepthScene) {
         Assert-PipelineDepthScene $events $DepthGapAt $DepthGapFrames $ResizeAt $DepthGapAction `
             $DepthClearBeforePresent.IsPresent $DepthViewportMax $DepthComplementary.IsPresent `

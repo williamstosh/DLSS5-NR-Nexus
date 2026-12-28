@@ -8,6 +8,7 @@ param(
     [switch]$NoVulkanWSI,
     [switch]$ExplicitBufferSize,
     [switch]$SceneFields,
+    [ValidateRange(1,1000000)][int]$SceneCutAt,
     [switch]$EmbeddedFsr2,
     [switch]$Fsr2Faults,
     # Timed thirds: FSR2, spatial-only with the same sharpening PSO and UAV,
@@ -320,7 +321,7 @@ try {
     if ($first.event -cne 'started' -or $first.pid -ne $foreground.pid -or $first.hwnd -ne $foreground.hwnd -or
         $first.bits -ne 64 -or $first.api -cne $Api -or $first.hidden -or $last.event -cne 'finished' -or
         $last.api -cne $Api -or $last.quit -or $last.frames -lt 2) { throw 'Inconsistent direct fixture identity or lifetime.' }
-    if ($SceneFields) { Assert-PipelineSceneFields $events $Api }
+    if ($SceneFields) { Assert-PipelineSceneFields $events $Api -CutAt $SceneCutAt }
     if ($EmbeddedFsr2) {
         $outputDxgi = if ($Signal -eq 'sdr8') { 28 } else { 10 } # RGBA8_UNORM or RGBA16_FLOAT
         if (!$first.embedded_fsr2 -or $first.fsr2_output_dxgi -ne $outputDxgi -or

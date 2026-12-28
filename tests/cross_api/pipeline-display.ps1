@@ -100,6 +100,10 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
         if ($dx10 -and $DepthSamples -gt 1) { throw 'DX10 scene MRTs and the DSV must all be single-sample.' }
         $options += '--scene-fields'
     }
+    if ($SceneCutAt) {
+        if (!$SceneFields -or $FixtureApi -ne 'dx11') { throw 'SceneCutAt uses the DX11 temporal fixture.' }
+        $options += @('--scene-cut-at',$SceneCutAt)
+    }
     if ($BridgeSource -and $SceneMotionSnorm) {
         if (!$SceneFields -or $FixtureApi -ne 'dx12') { throw 'SceneMotionSnorm requires DX12 SceneFields.' }
         $options += '--scene-motion-snorm'
@@ -375,7 +379,7 @@ function Get-PipelineSceneName([string]$FixtureApi) {
 }
 
 # Source submissions only. Discovery, transport and actual consumption require the separate Bridge/Carrier receipts.
-function Assert-PipelineSceneFields($Events, [string]$FixtureApi = 'dx11', [bool]$Snorm = $false) {
+function Assert-PipelineSceneFields($Events, [string]$FixtureApi = 'dx11', [bool]$Snorm = $false, [int]$CutAt = 0) {
     $start = $Events[0]
     $end = $Events[-1]
     if ($start.event -ne 'started' -or $start.api -ne $FixtureApi -or
@@ -383,6 +387,12 @@ function Assert-PipelineSceneFields($Events, [string]$FixtureApi = 'dx11', [bool
             $end.event -ne 'finished' -or $end.api -ne $FixtureApi -or $end.scene_fields_frames -ne $end.frames -or
             $end.scene_fields_resets -lt 1 -or $end.frames -le $end.scene_fields_resets) {
         throw 'Missing scene submissions or consecutive frames.'
+    }
+    if ($CutAt) {
+        $cuts = @($Events | Where-Object event -eq 'scene_cut')
+        if ($cuts.Count -ne 1 -or $cuts[0].frame -ne $CutAt -or $cuts[0].return_qpc -lt $cuts[0].present_qpc -or $end.scene_fields_resets -lt 2) {
+            throw 'Missing scheduled source camera cut.'
+        }
     }
     if ($FixtureApi -in 'dx10','dx10.1' -and $start.scene_motion_dxgi -ne 16) {
         throw 'DX10 source did not create an R32G32_FLOAT motion target.'

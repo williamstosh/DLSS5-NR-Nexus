@@ -163,6 +163,9 @@ try {
     $events = @(@{event='started';api='dx11';scene_fields='ue4-taa'},
                 @{event='finished';api='dx11';frames=8;scene_fields_frames=8;scene_fields_resets=2})
     Assert-PipelineSceneFields $events
+    $cut = & $inspect -OutputDirectory $directory -Api dx11 -SceneFields -SceneCutAt 5
+    if (($cut.arguments -join ' ') -cne '--scene-fields --scene-cut-at 5') { throw 'Missing deterministic camera cut.' }
+    Assert-PipelineSceneFields @($events[0],@{event='scene_cut';frame=5;present_qpc=11;return_qpc=12},$events[-1]) dx11 -CutAt 5
     foreach ($key in 'scene_fields_frames','scene_fields_resets') {
         $events[-1][$key] = if ($key -eq 'scene_fields_frames') { 7 } else { 8 }
         $rejected = $false

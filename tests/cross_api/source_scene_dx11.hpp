@@ -89,6 +89,7 @@ class Dx11SceneFields {
  public:
   using Counts = SceneFieldCounts;
   Counts Submitted() const { return counts_; }
+  void Cut() { cut_ = true; }
 
   static void CheckShaders() {
     DepthScene::Compile(false, true, false, "vs_5_0", true);
