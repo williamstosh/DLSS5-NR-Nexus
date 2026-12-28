@@ -6662,10 +6662,8 @@ inline void* StreamlineFeatureLookupSeh(PFun_slGetFeatureFunction* lookup,
   }
 }
 
-// Ask the loader for everything, with no addon lock held.  Cheap and
-// lock-free once both halves are resolved; safe to call on every evaluate and
-// every present, which is what keeps a late-loading NGX core from being
-// missed.
+// Resolve an already loaded game Core independently of the signed NR image.
+// Keep retrying late Core loads outside addon locks, even in an SR-only game.
 // `device` is the D3D12 device the NR runtime will be initialized for, read
 // once for the requirements' GPU identity (see ReadNrRuntimeRequirements);
 // null leaves that identity "unknown" until UpdateDirectRuntimeDeviceIdentity
@@ -6676,9 +6674,12 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
 #if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
   const ColdCpuTraceScope cold_trace("PrimeNgxLoaderSymbols");
 #endif
+  // Vulkan needs the feature requirements before vkCreateDevice, including
+  // when the player will enable NR later on that device.
+  const bool need_nr = for_vulkan || prepare_native || enabled.load(std::memory_order_relaxed);
   {
     const NgxLoaderSymbols& published = NgxLoaderView();
-    if ((published.nr_ready || published.nr_failed) && published.core_ready
+    if ((!need_nr || published.nr_ready || published.nr_failed) && published.core_ready
         && (!prepare_native || published.native_ready || published.native_failed)) {
       return;
     }
@@ -6695,7 +6696,7 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
   }
   NgxLoaderSymbols& symbols = ngx_loader_staging;
 
-  if (!symbols.nr_ready && !symbols.nr_failed) {
+  if (need_nr && !symbols.nr_ready && !symbols.nr_failed) {
     // Note (disassembly, 310.8.0): the runtime carries the NGX framework's
     // env/registry logging config (NGXCore LogLevel/LogPath, __NGX_LOG_LEVEL
     // env) but its InitCommon/NGXInitLog are dead code — the legacy Init
@@ -6723,6 +6724,15 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
       HMODULE loaded = nullptr;
       if (path.is_absolute() && GetModuleHandleExW(0, path.c_str(), &loaded)) return loaded;
       return LoadLibraryWSeh(path.c_str(), exception);
+    };
+    const auto clear_exports = [&symbols] {
+      symbols.init = nullptr;
+      symbols.allocate = nullptr;
+      symbols.destroy = nullptr;
+      symbols.create = nullptr;
+      symbols.evaluate = nullptr;
+      symbols.release = nullptr;
+      symbols.shutdown = nullptr;
     };
     const auto bind_exports = [](HMODULE module, NgxLoaderSymbols* out) {
       NoteLoaderCall("PrimeNgxLoaderSymbols/GetProcAddress");
@@ -6779,13 +6789,7 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
                            LoaderCallSafety::kUnsafeUnderLoaderLock);
             FreeLibrary(module);
           }
-          symbols.init = nullptr;
-          symbols.allocate = nullptr;
-          symbols.destroy = nullptr;
-          symbols.create = nullptr;
-          symbols.evaluate = nullptr;
-          symbols.release = nullptr;
-          symbols.shutdown = nullptr;
+          clear_exports();
           module = nullptr;
           Log(reshade::log::level::warning,
               "NR-Nexus nvngx_dlssnr.dll could not be loaded or lacks required exports for the active API;"
@@ -6866,7 +6870,7 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
         if (module != owned_original_nr_module) {
           FreeLibrary(module);
         }
-        symbols = {};
+        clear_exports();
         symbols.nr_failed = true;
         nr_runtime_fault.store(static_cast<uint8_t>(ui::RuntimeFault::kUnusable),
                                std::memory_order_relaxed);
@@ -31711,6 +31715,7 @@ inline void PreloadNrRuntime(ID3D12Device* device, bool for_vulkan) {
   // removes.  The loader half now runs first with NO lock held and
   // publishes atomically; LoadDirectApi keeps the mutex and only adopts it.
   PrimeNgxLoaderSymbols(device, /*prepare_native=*/false, /*wait_for_prime=*/true, for_vulkan);
+  if (!for_vulkan && !enabled.load(std::memory_order_relaxed)) return;
   RuntimeTryLock lock(runtime_mutex);
   if (!lock.owns_lock()) return;
   const DirectLoadState load_state_before = direct_load_state;

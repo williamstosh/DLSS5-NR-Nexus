@@ -486,7 +486,9 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     native::control_mask_enabled = false;
     native::edit_reuse_enabled = false;
     native::dedupe_mode = addon::kDedupePerEvaluate;
-    native::PrimeNgxLoaderSymbols(gpu.device.Get());
+    native::PreloadNrRuntime(gpu.device.Get(), false);
+    Check(!native::NgxLoaderView().nr_ready && !native::NgxLoaderView().nr_failed,
+          "SR-only startup does not prepare the signed NR image");
     native::InstallHooks();
     Check(native::InstallQueueCompletionHooks(gpu.queue.Get())
               && native::InstallCommandListStateHooks(gpu.list.Get()) && native::cmd_hooks_on_reshade_proxy.load() == proxy,
@@ -890,11 +892,8 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       edit_with_dlaa(false, backend::MotionSourceDx12::NATIVE, client::DepthBindingDx12::NATIVE);
       std::cout << "SR proxy native_first=passed proxy_first=passed guides=MOCK\n";
     }
-    {
-      const addon::RuntimeLock lock(native::runtime_mutex);
-      Check(native::EnsureDirectRuntime(gpu.list.Get()) && native::core_evaluate_feature != nullptr,
-            "load real NR after SR-only processing");
-    }
+    Check(native::NgxLoaderView().core_ready && !native::NgxLoaderView().nr_ready && !native::NgxLoaderView().nr_failed,
+          "SR-only evaluations discover the public Core without loading the NR feature");
     {
       // Creation and first Evaluate are on separate recordings. Observe the
       // selected slot once, after any Core-to-signed fallback has completed.
@@ -921,6 +920,12 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
           }
         }
       } observation{devices->streams.front().dlss->feature};
+      native::PrimeNgxLoaderSymbols(gpu.device.Get());
+      {
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        Check(native::EnsureDirectRuntime(gpu.list.Get()) && native::core_evaluate_feature != nullptr,
+              "load real NR after SR-only processing");
+      }
       Check(native_runtime_evaluations.empty() && native_runtime_evaluation_results.empty(),
             "no NR evaluations during SR-only processing");
       const auto before = native::successful_evaluations.load();
