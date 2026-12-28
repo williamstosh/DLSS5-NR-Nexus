@@ -69,6 +69,20 @@ struct MotionProfile {
   }
 };
 
+// MFG Unlocker live_compose.cpp: an async AuditCS readback measures
+// the reading that was active at submission, even if learning has moved
+// on. These words precede the second set of sums used for raster phase.
+inline constexpr uint32_t MOVER_OFFSET = 8 + family_policy::kMaxHypotheses;
+
+inline void ReadMoverCosts(family_policy::AuditPair& pair, uint32_t measured, const uint32_t* words) noexcept {
+  if (measured == UINT32_MAX) return;
+  pair.moverReading = measured;
+  pair.movers = words[MOVER_OFFSET];
+  pair.moverStill = words[MOVER_OFFSET + 1];
+  pair.moverRead = words[MOVER_OFFSET + 2];
+  pair.moverCamera = words[MOVER_OFFSET + 3];
+}
+
 // One soft suggestion per live observer. The current images must win the
 // normal GPU comparison again. Keep no resources, costs or proof state.
 class LearnedMotion {

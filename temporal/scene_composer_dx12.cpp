@@ -298,7 +298,9 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
                          frame.reset, inputs);
   if (capture.velocityFresh) {
     inputs.decode = sparse
-        ? policy::Decode{sparse->bias_x, sparse->bias_y, sparse->scale_x, sparse->scale_y, sparse->curve, 1u, sparse->flipped}
+        ? policy::Decode{sparse->bias_x, sparse->bias_y, sparse->scale_x, sparse->scale_y,
+                         sparse->curve, sparse->empty == SparseMotionDx12::Empty::XY_ZERO ? 0u : 1u,
+                         sparse->flipped}
         : policy::DecodeOf({policy::Bias::eUnreal, policy::Units::eNdc, -1, 1}, capture.velocityWidth, capture.velocityHeight);
   }
   const auto width = capture.depth && !inputs.depthEmpty ? capture.depthWidth : current.width;

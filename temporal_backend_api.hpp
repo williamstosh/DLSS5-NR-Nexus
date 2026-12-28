@@ -444,8 +444,8 @@ using RecordWithMotionSourceDx12Fn = Result (*)(
 using RecordSceneGuidesDx12Fn = Result (*)(
     void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*, const SceneMotionDx12*) noexcept;
 
-// Only for a proven encoding whose explicit empty marker survives in
-// the borrowed source. The ordinary decoded texture remains the fallback.
+// Retain the proven sparse encoding for StoredEmpty in ComposeCS.
+// The ordinary decoded texture remains available without a camera or D.
 // Scales are current-to-previous pixels in the active velocity rectangle.
 struct SparseMotionDx12 {
   ID3D12Resource* packed = nullptr;
@@ -453,7 +453,12 @@ struct SparseMotionDx12 {
   uint32_t width = 0, height = 0;
   float bias_x = 0.f, bias_y = 0.f, scale_x = 0.f, scale_y = 0.f;
   uint32_t curve = 0, flipped = 0;
+  // The original x64 extension had four bytes of padding here. Only
+  // the explicit XY00 tag selects an empty pair over the Unreal X marker.
+  enum class Empty : uint32_t { X_ZERO, XY_ZERO = 0x30305958u };
+  Empty empty = Empty::X_ZERO;
 };
+static_assert(sizeof(void*) != 8 || sizeof(SparseMotionDx12) == 48);
 
 // Upstream game camera intrinsics and its view rotation, when available.
 // A rotation-only camera can inform a solve without claiming translation.
