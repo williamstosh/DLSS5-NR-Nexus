@@ -2045,8 +2045,11 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                                discover_camera ? &reconstructed : nullptr);
                 continuous |= reconstructed;
               }
+              const bool competing_sr = display == sr::scene_dx11::DisplayStatus::READY && temporal_pass
+                  && dlaa_consumer && !upstream && !stream.dx11_sr_delivered && !committed;
               while (display != sr::scene_dx11::DisplayStatus::UNRELATED) {
-                const auto receipt = sr::scene_dx11::Poll(context, output.generation);
+                const auto receipt = sr::scene_dx11::Poll(context, output.generation,
+                    competing_sr ? stream.application_sequence : 0, output);
                 if (!receipt) break;
                 if (!receipt->valid || receipt->display_rejected) continue;
                 // The current base is registered below, unlike completed past frames.
@@ -2089,7 +2092,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             const auto applied = update_engine({
                 .width = pass_size ? fields->width : 0, .height = pass_size ? fields->height : 0,
                 .output_width = application->region.width, .output_height = application->region.height,
-                .vectors = inspect && need_motion, .sr = takeover && (!stream.dx11_sr_delivered || committed),
+                .vectors = inspect && need_motion,
+                // UE4's requested engine size is independent of whether
+                // this base supplied a replacement (loading screens included).
+                .sr = takeover && (engine.id == scene_feed::engine::Id::UNREAL || !stream.dx11_sr_delivered || committed),
                 .delivered = committed,
                 .scale_draw = takeover, .draw_delivered = draw_delivered,
                 .scene_width = fields && fields->depth ? fields->width : scene_width,

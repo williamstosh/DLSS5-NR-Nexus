@@ -102,17 +102,31 @@ class Receipts {
     }
   }
 
-  std::optional<Receipt> Poll(ID3D11DeviceContext* context) noexcept {
+  std::optional<Receipt> Poll(ID3D11DeviceContext* context, uint64_t deciding_sequence = 0,
+                              uint64_t deciding_epoch = 0) noexcept {
     if (!count_ || !context || context != owner_.Get()) return std::nullopt;
     auto& slot = slots_[first_];
     auto receipt = slot.receipt;
     if (slot.recorded) {
       BOOL done = FALSE;
       const auto hr = context->GetData(slot.finished.Get(), &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH);
-      if (hr == S_FALSE || (hr == S_OK && !done)) return std::nullopt;
-      if (hr == S_OK) {
+      // A competing Present SR needs the actual indirect decision for this output.
+      // Do not wait for unrelated, displaced or merely proposed writes. The
+      // existing 32-byte staging copy is ordered with the two alternative writers.
+      bool decide = false;
+      for (size_t i = 0; deciding_sequence && i < count_; ++i) {
+        const auto& pending = slots_[(first_ + i) % slots_.size()];
+        if (pending.recorded && !pending.receipt.display_rejected
+            && pending.receipt.sequence == deciding_sequence && pending.receipt.epoch == deciding_epoch) {
+          decide = true;
+          break;
+        }
+      }
+      if (!decide && (hr == S_FALSE || (hr == S_OK && !done))) return std::nullopt;
+      if (SUCCEEDED(hr)) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        const auto result = context->Map(slot.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        const auto result = context->Map(slot.staging.Get(), 0, D3D11_MAP_READ,
+                                         decide ? 0u : static_cast<UINT>(D3D11_MAP_FLAG_DO_NOT_WAIT), &mapped);
         if (result == DXGI_ERROR_WAS_STILL_DRAWING) return std::nullopt;
         if (SUCCEEDED(result)) {
           Arguments words{};

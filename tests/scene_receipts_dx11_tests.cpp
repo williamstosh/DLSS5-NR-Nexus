@@ -129,11 +129,26 @@ void main() {
   ring.RejectDisplay(9, 2);
   context->Flush();
   const auto early = ring.Poll(context.Get());
-  const auto still_blocked = ring.Poll(context.Get());
+  const auto another_frame = ring.Poll(context.Get(), 10, 2);
+  const auto another_epoch = ring.Poll(context.Get(), 9, 3);
+  const auto displaced = ring.Poll(context.Get(), 9, 2);
   const auto completed = gate->GetCompletedValue();
   Check(SUCCEEDED(gate->Signal(1)), "open GPU gate");
-  Check(!early && !still_blocked && completed == 0, "no receipt before actual completion");
+  Check(!early && !another_frame && !another_epoch && !displaced && completed == 0,
+        "other, displaced and observation-only choices never wait");
   consume(9, 2, true, true, true);
+
+  // A competing edit of the same current output must see the GPU's choice,
+  // including an original-game writer, without a global drain or CPU guess.
+  for (uint64_t i = 1; i <= 2; ++i) {
+    Check(ring.Prepare(context.Get()), "competing SR receipt");
+    write(i == 1 ? commit : original);
+    ring.Submit(context.Get(), args.Get(), submission(i, 4));
+    const auto decided = ring.Poll(context.Get(), i, 4);
+    Check(decided && decided->valid && !decided->display_rejected && decided->committed == (i == 1),
+          "only an actual same-frame write suppresses competing SR");
+    Check(!ring.Poll(context.Get()), "decision consumed once");
+  }
 
   const std::array<std::array<uint32_t, 8>, 6> malformed{{
       {}, {480, 270, 1, 0, 480, 270, 1, INPUT_SIZE}, {480, 270, 0, 0, 0, 0, 0, INPUT_SIZE},

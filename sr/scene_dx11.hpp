@@ -664,17 +664,19 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
 
 // Only this receipt confirms the GPU-selected writer. Read() reports direct
 // CPU-approved commits, so a late GPU result cannot be counted on both paths.
-inline std::optional<Receipt> Poll(ID3D11DeviceContext* context, uint64_t epoch) noexcept {
+inline std::optional<Receipt> Poll(ID3D11DeviceContext* context, uint64_t epoch, uint64_t deciding_sequence = 0,
+                                  const output_framerate::OutputIdentity& deciding_output = {}) noexcept {
   auto& window = internal::window;
   std::unique_ptr<internal::Stream> stream;
   uint64_t generation = 0;
   {
     std::unique_lock lock(window.mutex);
     if (!context || !window.Current() || context != window.context || epoch != window.epoch || !window.stream) return std::nullopt;
+    if (window.sequence != deciding_sequence || window.output != deciding_output) deciding_sequence = 0;
     stream.reset(std::exchange(window.stream, nullptr));
     generation = window.generation;
   }
-  const auto receipt = stream->receipts.Poll(context);
+  const auto receipt = stream->receipts.Poll(context, deciding_sequence, epoch);
   std::unique_lock lock(window.mutex);
   if (window.generation != generation || !window.Current()) return std::nullopt;
   if (receipt) {
