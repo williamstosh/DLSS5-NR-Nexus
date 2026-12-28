@@ -1019,6 +1019,12 @@ class DepthSource {
     if (pass.use.draws) {
       Observe(*it->second, pass.frame, {.use = pass.use, .format = pass.format});
       pass.use.draws = 0;
+      // The camera follows the surviving depth, not earlier draws on the
+      // same attachment. Keep the viewport and descriptor bindings intact.
+      if (it->second->camera_epoch && it->second->camera_epoch == camera.Epoch()) {
+        vk_camera::PassEnds(command);
+        vk_camera::PassBegins(command, pass.image, pass.use.extent.width, pass.use.extent.height);
+      }
     }
     const float value = depth->clearValue.depthStencil.depth;
     if (Census::ReversedFromClear(value)) {

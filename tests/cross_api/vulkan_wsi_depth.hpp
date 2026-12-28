@@ -731,17 +731,40 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   ms_attachment.samples = ms_image.samples;
   ms_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
   ms_attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+  auto ms_color = ms_image;
+  ms_color.format = VK_FORMAT_R8G8B8A8_UNORM;
+  ms_color.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  VkImage color_image{};
+  DEPTH_D(CreateImage)(device1, &ms_color, nullptr, &color_image);
+  auto color_info = named;
+  color_info.image = color_image;
+  color_info.format = ms_color.format;
+  color_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  VkImageView color_view{};
+  DEPTH_D(CreateImageView)(device1, &color_info, nullptr, &color_view);
+  const VkAttachmentReference ms_color_ref{1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+  const VkAttachmentDescription ms_attachments[]{ms_attachment,
+      {.format = ms_color.format, .samples = ms_color.samples, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+       .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .finalLayout = ms_color_ref.layout}};
+  auto ms_subpass = subpass;
+  ms_subpass.colorAttachmentCount = 1;
+  ms_subpass.pColorAttachments = &ms_color_ref;
   auto ms_render = render;
-  ms_render.pAttachments = &ms_attachment;
+  ms_render.attachmentCount = 2;
+  ms_render.pAttachments = ms_attachments;
+  ms_render.pSubpasses = &ms_subpass;
   VkRenderPass ms_pass{};
   DEPTH_D(CreateRenderPass)(device1, &ms_render, nullptr, &ms_pass);
   auto ms_framebuffer = framebuffer;
   ms_framebuffer.renderPass = ms_pass;
-  ms_framebuffer.pAttachments = &ms_view;
+  const VkImageView ms_views[]{ms_view, color_view};
+  ms_framebuffer.attachmentCount = 2;
+  ms_framebuffer.pAttachments = ms_views;
   VkFramebuffer ms_fb{};
   DEPTH_D(CreateFramebuffer)(device1, &ms_framebuffer, nullptr, &ms_fb);
+  enum class ClearKind { NONE, DEPTH, PARTIAL_DEPTH, COLOR };
   const auto ms_record = [&](VkQueue queue, VkCommandBufferUsageFlags flags, VkDescriptorSet camera_set = VK_NULL_HANDLE,
-                             bool repeated = false) {
+                             bool repeated = false, ClearKind split = ClearKind::NONE) {
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
     DEPTH_D(BeginCommandBuffer)(command, &begin);
     if (camera_set) {
@@ -760,6 +783,20 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
       DEPTH_D(CmdEndRenderPass)(command);
     }
     DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
+    if (split != ClearKind::NONE) {
+      const unsigned old_draws = split == ClearKind::DEPTH ? 640u : 128u;
+      for (unsigned i = 0; i < old_draws; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+      // Bind the next camera before the clear. Neither the viewport nor
+      // this dynamic offset is reissued with the surviving geometry.
+      constexpr uint32_t second_offset = 0;
+      DEPTH_D(CmdBindDescriptorSets)(command, VK_PIPELINE_BIND_POINT_GRAPHICS, Make<VkPipelineLayout>(),
+                                    0, 1, &camera_set, 1, &second_offset);
+      VkClearAttachment wipe{};
+      wipe.aspectMask = split == ClearKind::COLOR ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+      VkClearRect coverage{.rect = full, .layerCount = 1};
+      if (split == ClearKind::PARTIAL_DEPTH) coverage.rect.extent.width /= 2;
+      DEPTH_D(CmdClearAttachments)(command, 1, &wipe, 1, &coverage);
+    }
     for (unsigned i = 0; i < 128; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
     DEPTH_D(CmdEndRenderPass)(command);
     DEPTH_D(EndCommandBuffer)(command);
@@ -857,6 +894,26 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
             && probe.camera_calls && probe.camera_answers == answers,
         "actual leased MSAA target, recorded resolves and selected absolute cameras have independent receipts");
 #endif
+  auto other_pose = pose;
+  other_pose.yaw += 0.8;
+  other_pose.eye[0] += 23.0;
+  const auto other_block = truth::GBufferBlock(other_pose, other_pose, false);
+  std::memcpy(static_cast<std::byte*>(mapped) + 2048, other_block.data(), sizeof(other_block));
+  for (const auto split : {ClearKind::DEPTH, ClearKind::PARTIAL_DEPTH, ClearKind::COLOR}) {
+    ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, camera_set, false, split);
+    const auto result = seal_camera();
+    Check(result.scene.depth.lease && result.scene.depth.reversed, "clear test must keep the current depth");
+    if (split != ClearKind::DEPTH) {
+      Check(!result.camera, "partial depth and color clears do not hide mixed views on surviving depth");
+      continue;
+    }
+    double expected[16]{};
+    truth::Matrix(other_pose, true, false, false, expected);
+    Check(static_cast<bool>(result.camera), "full depth clear preserves current descriptor binding");
+    for (size_t i = 0; i < 16; ++i)
+      Check(std::abs(result.camera.world_to_clip[i] - expected[i]) < 1.e-5 * (1. + std::abs(expected[i])),
+            "discarded draws cannot supply the camera after a full in-pass depth clear");
+  }
   select_family(1);
   ms_record(queue1, 0, camera_set);
   const auto camera_seal = seal_camera();
@@ -919,6 +976,8 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   DEPTH_D(ResetCommandBuffer)(command, 0);
   DEPTH_D(DestroyFramebuffer)(device1, ms_fb, nullptr);
   DEPTH_D(DestroyRenderPass)(device1, ms_pass, nullptr);
+  DEPTH_D(DestroyImageView)(device1, color_view, nullptr);
+  DEPTH_D(DestroyImage)(device1, color_image, nullptr);
   DEPTH_D(DestroyImageView)(device1, ms_view, nullptr);
   DEPTH_D(DestroyImage)(device1, msaa_source, nullptr);
   Check(valid && source_released && msaa_framebuffers.empty() && !msaa_images.empty(),
