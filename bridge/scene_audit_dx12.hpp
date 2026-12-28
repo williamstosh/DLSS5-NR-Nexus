@@ -258,6 +258,9 @@ class MotionAuditRing12 {
 
   // Poll the producing queue's completed value. No allocation or new
   // source observation is needed when the second field goes out of use.
+  bool HasPending() const noexcept {
+    return std::ranges::any_of(slots_, [](const Slot& slot) { return slot.fields.frame != 0; });
+  }
   bool CollectPending(uint64_t completed) noexcept { return Collect(completed); }
   bool TakeFeedback(bridge::MotionFeedback& result) noexcept { return candidates_.TakeFeedback(result, sequence_); }
   bool TakeRejection(uint64_t& key, uint64_t& sequence) noexcept { return candidates_.TakeRejection(key, sequence); }

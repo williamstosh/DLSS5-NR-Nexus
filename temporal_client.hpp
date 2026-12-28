@@ -327,7 +327,7 @@ struct Dx12Context {
   AnalysisExtent analysis, requested_analysis;
   using VelocityAudit = bridge::MotionAuditRing12<RING_SIZE>;
   std::shared_ptr<VelocityAudit> velocity_audit;
-  uint64_t velocity_epoch = 0;
+  uint64_t velocity_epoch = 0, velocity_generation = 0;
 
   Dx12Context(ID3D12Device* face, uint32_t source_width, uint32_t source_height, DXGI_FORMAT source_format, Shader shader, uint32_t guide_width = 0, uint32_t guide_height = 0,
               bool can_estimate_depth = true, bool exports_native_depth = false, bool body_only = false,
@@ -888,6 +888,12 @@ struct GuideSubmission {
     std::shared_ptr<void> velocity_input;
     std::array<std::shared_ptr<void>, 2> alternate_inputs;
     std::shared_ptr<Dx12Context::VelocityAudit> velocity_audit;
+    // The image and command list already belong to this slot. A late
+    // verdict only needs the original queue identity and callback.
+    struct AuditTarget {
+      uint64_t device = 0, queue = 0, epoch = 0, generation = 0;
+      decltype(NativeStates::Candidates::feedback) feedback = nullptr;
+    } report;
     std::shared_ptr<ID3D12Resource> tagged_depth_copy;
     // Keep the probe's shared graphics objects alive through an outstanding Signal.
     std::shared_ptr<void> layer_detector;
@@ -895,6 +901,16 @@ struct GuideSubmission {
     Microsoft::WRL::ComPtr<ID3D12Fence> submitted_camera_fence;
     SubmittedDx12 pending_commit;
     uint64_t fence_value = 0, guide_value = 0, edit_value = 0;
+
+    void CollectAudit(uint64_t completed) noexcept {
+      if (!report.feedback || !guide_value || completed < guide_value) return;
+      const auto target = std::exchange(report, {});
+      if (!velocity_audit || !scene_feed::Enabled() || target.generation != scene_feed::Generation()
+          || !velocity_audit->CollectPending(guide_value)) return;
+      bridge::MotionFeedback answer;
+      if (velocity_audit->TakeFeedback(answer)) target.feedback(target.device, target.queue, target.epoch, answer);
+    }
+
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> edit_allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> edit_commands;
     ID3D12Device* edit_device = nullptr;  // Compared only, retained by edit_commands.
@@ -1197,7 +1213,9 @@ struct GuideSubmission {
   }
 
   bool HasSceneDepthReaders() const noexcept {
-    return std::ranges::any_of(slots, [](const auto& slot) { return slot && (slot->scene_depth_input || slot->velocity_input); });
+    return std::ranges::any_of(slots, [](const auto& slot) {
+      return slot && (slot->scene_depth_input || slot->velocity_input || slot->report.feedback);
+    });
   }
 
   void ReleaseCompletedSceneDepth() noexcept {
@@ -1205,6 +1223,7 @@ struct GuideSubmission {
     const auto completed = fence->GetCompletedValue();
     if (completed == UINT64_MAX) return;
     for (const auto& slot : slots) {
+      if (slot) slot->CollectAudit(std::min(completed, signaled));
       if (slot && (slot->scene_depth_input || slot->velocity_input) && slot->fence_value && slot->fence_value <= std::min(completed, signaled)
           && slot->ReaderRetired()) {
         if (slot->scene_depth_input) slot->inputs[2].Reset();
@@ -1256,6 +1275,7 @@ struct GuideSubmission {
         slot->velocity_input.reset();
         slot->alternate_inputs = {};
         slot->velocity_audit.reset();
+        slot->report = {};
         slot->tagged_depth_copy.reset();
         slot->input_fence.Reset();
         slot->pending_commit = {};
@@ -1469,6 +1489,8 @@ struct GuideSubmission {
       if (!earlier->reader) earlier->reader = std::make_shared<Reader>();
       if (!slot.reader) slot.reader = std::make_shared<Reader>();
     }
+    if (completed != UINT64_MAX && !frame.reset) slot.CollectAudit(std::min(completed, signaled));
+    slot.report = {};
     slot.guide_value = slot.edit_value = 0;
     if (edit == nullptr && slot.edit_device != nullptr) slot.ReleaseEdit();
     slot.scene_motion_source.reset();
@@ -1522,6 +1544,7 @@ struct GuideSubmission {
     // pending costs or future fence point. Older submitted slots keep their
     // own references. A supplied SDK vector always wins before this stage.
     std::shared_ptr<Dx12Context::VelocityAudit> audit;
+    uint64_t audit_generation = 0;
     bool decoded_motion = false;
     const auto* scene_input_camera = scene;
     SparseMotionDx12 sparse;
@@ -1541,7 +1564,9 @@ struct GuideSubmission {
       const auto& raw = native_states->velocity;
       audit = std::move(producer->velocity_audit);
       if (!audit) audit = std::make_shared<Dx12Context::VelocityAudit>();
-      if (frame.reset || producer->velocity_epoch != frame.source_generation) audit->Discontinuity();
+      audit_generation = scene_feed::Generation();
+      if (frame.reset || producer->velocity_epoch != frame.source_generation
+          || producer->velocity_generation != audit_generation) audit->Discontinuity();
       auto inputs = native_states->candidates.views;
       const auto depth_view = frame.native_depth ? frame.native_depth->GetDesc() : D3D12_RESOURCE_DESC{};
       if (!audit_motion) inputs.motion = {};
@@ -1775,7 +1800,11 @@ struct GuideSubmission {
       if (candidates.feedback && audit->TakeFeedback(feedback)) {
         candidates.feedback(candidates.device, candidates.queue, frame.source_generation, feedback);
       }
+      if (candidates.feedback && audit->HasPending()) {
+        slot.report = {candidates.device, candidates.queue, frame.source_generation, audit_generation, candidates.feedback};
+      }
       slot.source->velocity_epoch = frame.source_generation;
+      slot.source->velocity_generation = audit_generation;
       slot.source->velocity_audit = std::move(audit);
     }
     // From Execute onward only the actual queue tail may release this read.

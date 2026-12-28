@@ -1830,6 +1830,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       const bool nr_guides = (selection.nr_usable && (selection.native_motion || selection.native_depth || selection.estimate_motion))
           || (nr && native.candidate.buffer);
       if (window->engine_generation != scene_feed::Generation()) {
+        if (window->estimator && window->estimator->velocity_audit) window->estimator->velocity_audit->Discontinuity();
         window->engine_generation = scene_feed::Generation();
         window->scene_engine.Reset();
       }
@@ -1965,10 +1966,26 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         receipt = window->estimator->Record(source, window->targets, request, import_guides, &native,
             (nr || dlaa_ready) ? +confidence_target : nullptr, window, nvof,
             nullptr, amd_settings.refinement, depth_policy, want_depth, estimate);
-        if ((receipt.audited_velocity || receipt.audited_depth) && window->estimator->velocity_audit) {
-          const auto& audit = *window->estimator->velocity_audit;
+      } else if (need_guides && nvof && window->estimator_unavailable) {
+        receipt.nvof = {.result = temporal_backend::Result::UNSUPPORTED, .reason = "nvof_estimator_unavailable"};
+      }
+      if (window->estimator && window->estimator->velocity_audit) {
+        auto& estimator = *window->estimator;
+        auto& audit = *estimator.velocity_audit;
+        bool review = receipt.audited_velocity || receipt.audited_depth;
+        if (!review) {
+          if (source.reset || native.game_reset || !scene_feed::Enabled()) {
+            audit.Discontinuity();
+          } else if (audit.HasPending()) {
+            // A paused probe has no new capture or signal. Use only the
+            // completed tail that this estimator successfully signaled.
+            const auto completed = estimator.guides_ready->dx12->GetCompletedValue();
+            if (completed != UINT64_MAX) review = audit.CollectPending(std::min(completed, estimator.next_value));
+          }
+        }
+        if (review) {
           bridge::MotionFeedback feedback;
-          window->estimator->velocity_audit->TakeFeedback(feedback);
+          audit.TakeFeedback(feedback);
           std::scoped_lock lock(attachment_depth_mutex);
           const auto found = attachment_depth_windows.find({window->identity.device, window->identity.generation});
           if (found != attachment_depth_windows.end()) {
@@ -1981,8 +1998,6 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
             if (feedback.accepted_motion) attachments.MotionJudged(feedback.accepted_motion, Verdict::eProven);
           }
         }
-      } else if (need_guides && nvof && window->estimator_unavailable) {
-        receipt.nvof = {.result = temporal_backend::Result::UNSUPPORTED, .reason = "nvof_estimator_unavailable"};
       }
       if (receipt.completion_value != 0) {
         ++window->analyzed_sources;

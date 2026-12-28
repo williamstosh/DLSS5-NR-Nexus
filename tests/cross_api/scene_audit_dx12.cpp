@@ -301,7 +301,8 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
               && audit.PendingCosts(source(LAST + 2) % bridge::SLOT_COUNT) == 1,
           "watch uses the linked pictures, not the parity of their tags");
     gpu.Submit();
-    Check(!audit.CollectPending(gpu.serial - 1) && audit.CollectPending(gpu.serial) && !audit.CollectPending(gpu.serial),
+    Check(audit.HasPending() && !audit.CollectPending(gpu.serial - 1) && audit.CollectPending(gpu.serial)
+              && !audit.HasPending() && !audit.CollectPending(gpu.serial),
           "poll only a completed comparison, exactly once without a new recording");
     Check(!record(102, source(LAST + 3), source(LAST + 3) - 1, gpu.serial), "unrelated previous tag decoded");
     gpu.Submit();
