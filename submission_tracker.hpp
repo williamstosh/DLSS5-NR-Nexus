@@ -909,8 +909,7 @@ inline bool CanReuseRecordingObjects(
     std::pair<uint64_t, uint64_t> recording,
     const std::shared_ptr<RecordingStatus>& previous) {
   std::lock_guard lock(tracker_mutex);
-  if (previous == nullptr || (recording.first >> 63) != 0
-      || list_identity_fallbacks.load(std::memory_order_relaxed) != 0) return false;
+  if (previous == nullptr || (recording.first >> 63) != 0 || (previous->list >> 63) != 0) return false;
   for (const void* object : objects) {
     if (object == nullptr) continue;
     const bool discarded = previous->closed.load() && !previous->submitted.load();
@@ -920,7 +919,7 @@ inline bool CanReuseRecordingObjects(
       for (const auto& [generation, data] : state.generations) {
         if (std::ranges::find(data.uses, object) == data.uses.end()) continue;
         known = true;
-        if (data.unreserved_submissions != 0) return false;
+        if ((identity >> 63) != 0 || data.unreserved_submissions != 0) return false;
         if (identity == recording.first && generation == recording.second) continue;
         if (data.open) return false;
         if (data.submissions.empty()) {

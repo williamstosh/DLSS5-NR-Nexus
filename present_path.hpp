@@ -2474,9 +2474,10 @@ inline bool ProveWarmPresentQueueOrder(const PresentStream& owner, std::span<con
     });
   }, &blockers, queue_fence);
   if (work == submission::RecordedWork::kComplete) return true;
-  if (queue_fence == nullptr || submission::list_identity_fallbacks.load(std::memory_order_relaxed) != 0) return false;
+  if (queue_fence == nullptr || (recording.first >> 63) != 0) return false;
   for (const auto& prior : blockers) {
-    if ((prior.owner != submission::RecordingOwner::kOrdinaryPresent && prior.owner != submission::RecordingOwner::kXeFg)
+    if ((prior.list >> 63) != 0
+        || (prior.owner != submission::RecordingOwner::kOrdinaryPresent && prior.owner != submission::RecordingOwner::kXeFg)
         || prior.close_reason != submission::CloseReason::kOwnerDiscarded || prior.first_execute == 0
         || prior.unreserved_submissions != 0 || prior.submissions.size() != 1
         || !std::ranges::any_of(prior.uses, belongs_to_group)) return false;
@@ -4077,8 +4078,9 @@ inline void CapturePresentGuides12(
   }
   const auto frontend = owner_stream ? owner_stream->SrReaderIdentity() : 0;
   bool standalone_admitted = false;
-  if (standalone_only && owner
-      && submission::list_identity_fallbacks.load(std::memory_order_relaxed) == 0) {
+  // RegisterGuideRead checks the current recording's identity and lifetime.
+  // An unrelated list's private-data failure is only a diagnostic.
+  if (standalone_only && owner) {
     const auto& sl_source = streamline_output_context;
     if (!provider && !capture_output && sl_source.source && !sl_source.source_ambiguous && sl_source.local_output
         && sl_source.source->handle == reinterpret_cast<uintptr_t>(handle)
@@ -4538,7 +4540,6 @@ inline void ObserveOriginalGuides12(const sr::FrameDx12& input, const sr::provid
     auto source = call.Current();
     if (!id || !source || !call.configuration || call.configuration != OriginalGuidesRequested12()
         || !queue_tracking_active.load(std::memory_order_relaxed)
-        || submission::list_identity_fallbacks.load(std::memory_order_relaxed)
         || input.command_list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
         || !input.render_width || !input.render_height || input.render_width > input.output_width
         || input.render_height > input.output_height) return;

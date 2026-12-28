@@ -410,6 +410,9 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     original.Atomic(&activity::original_reader12);
     original.Atomic(&native::ngx_dlss_evaluate_seen);
     original.Atomic(&native::last_original_guides12);
+    // Another list failed to store private data before this provider ran.
+    original.Atomic(&addon::submission::list_identity_fallbacks);
+    ++addon::submission::list_identity_fallbacks;
     activity::original_reader12 = &native::original_reader12;
     native::ngx_dlss_evaluate_seen = false;
     native::last_original_guides12 = 0;
