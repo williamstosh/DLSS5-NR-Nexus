@@ -843,6 +843,11 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   Check(!ms_frame(peer).lease, "foreign queue cannot publish resolved depth");
   submitted = VK_ERROR_OUT_OF_HOST_MEMORY;
   Check(!ms_frame().lease, "failed submission cannot publish resolved depth");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(query(&probe.request, sizeof(probe)) && !probe.attempts.count && !probe.attempts.winner
+            && probe.msaa_no_resolve && probe.msaa_submitted < probe.msaa_attempts,
+        "unsubmitted and failed resolves have separate recording and selection receipts");
+#endif
   submitted = VK_SUCCESS;
   // The constant ring, layout and template predate camera demand. All
   // three offsets must be honored, including the dynamic slice at bind.
@@ -1011,6 +1016,41 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
         "the trace separates recording attempts, clear runs, lease winner and submit jobs");
 #endif
   release_snapshot(repeated_ms);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // The producer may already have recorded the next offscreen scene
+  // when the preceding Present closes. Only its later submit owns it.
+  for (uint32_t first_draws : {112u, 128u}) {
+    const auto history = probe;
+    const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    DEPTH_D(BeginCommandBuffer)(command, &begin);
+    const VkClearValue clear{.depthStencil = {1.f, 42}};
+    const VkRenderPassBeginInfo start{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = ms_pass,
+        .framebuffer = ms_fb, .renderArea = full, .clearValueCount = 1, .pClearValues = &clear};
+    for (uint32_t draws : {first_draws, 128u}) {
+      DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
+      for (uint32_t n = 0; n < draws; ++n) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+      DEPTH_D(CmdEndRenderPass)(command);
+    }
+    DEPTH_D(EndCommandBuffer)(command);
+    acquire(chain);
+    Check(!seal().lease && query(&probe.request, sizeof(probe)) && !probe.attempts.count
+              && probe.msaa_attempts == history.msaa_attempts + 2 && probe.paired == history.paired,
+          "recording ahead cannot appear in the preceding presentation");
+    present_without_frontend(chain);
+    execute(queue1);
+    acquire(chain);
+    const auto delayed = seal();
+    Check(delayed.lease && query(&probe.request, sizeof(probe)) && probe.attempts.count == 2
+              && probe.attempts.same_batch && probe.attempts.same_key && !probe.attempts.same_segment
+              && probe.attempts.first.total == first_draws && probe.attempts.second.total == 128
+              && probe.attempts.first_ready && probe.attempts.second_ready && probe.attempts.winner == 2
+              && probe.won_second == history.won_second + 1 && probe.replaced_first == history.replaced_first + 1
+              && probe.replaced_equal == history.replaced_equal + (first_draws == 128u ? 1u : 0u),
+          "the submitted pair and actual replacement survive a prior Present, including a tie");
+    release_snapshot(delayed);
+  }
+#endif
   const auto previous_seals = extra;
   const auto leased = ms_frame(queue1, 0);
   Check(leased.lease && leased.buffer == std::bit_cast<uint64_t>(frozen_plane) && extra == previous_seals + 1

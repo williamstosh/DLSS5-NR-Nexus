@@ -79,7 +79,8 @@ class DepthSource {
     uint64_t camera_call = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint32_t source_samples = 0;
-    uint64_t attempt = 0;
+    DepthProbe::Attempt attempt{};
+    uint32_t segment = 0;
 #endif
   };
   struct Batch {
@@ -133,42 +134,60 @@ class DepthSource {
   Census census_;
 #if defined(NR_NEXUS_DEV_CONTROL)
   DepthProbe stats_{};
-  struct AttemptWindow {
-    DepthProbe::Attempts attempts;
-    uint64_t key = 0, first = 0;
-    uint32_t segment = 0;
-    std::weak_ptr<Batch> batch;
-  } attempts_;
-  uint64_t attempt_serial_ = 0;
-
-  // The first two recording attempts may belong to one clear run or to
-  // different runs. Match the delivered observation by its recording ID.
+  // Recording can run ahead of a Present. Keep the measurements with
+  // the observation until the queue and replay checks accept its batch.
   void TraceAttempt(const Recording& recording, const Pass& pass, const Census::Copy& copy, Observation& observed) {
-    observed.attempt = ++attempt_serial_;
     ++stats_.msaa_attempts;
-    auto& pair = attempts_.attempts;
-    if (++pair.count > 2) return;
-    const DepthProbe::Attempt value{
+    observed.segment = copy.segment;
+    observed.attempt = {
         .draws = pass.use.draws, .total = copy.draws, .ordinal = copy.ordinal, .expected = copy.expected,
         .samples = static_cast<uint32_t>(pass.samples), .one_time = recording.one_time, .replayable_family = recording.foreign_replay,
         .recorded = observed.plane || observed.scratch};
-    if (pair.count == 1) {
-      attempts_.key = pass.use.key;
-      attempts_.segment = copy.segment;
-      attempts_.batch = recording.batches.back();
-      attempts_.first = observed.attempt;
-      pair.first = value;
-      return;
-    }
-    pair.second = value;
-    pair.same_key = attempts_.key == pass.use.key;
-    pair.same_segment = pair.same_key && attempts_.segment == copy.segment;
-    pair.same_batch = attempts_.batch.lock() == recording.batches.back();
-    ++stats_.paired;
-    stats_.same_batch += pair.same_batch;
-    if (pair.first.total > pair.second.total) ++stats_.first_gt;
-    else ++stats_.second_ge;
   }
+
+  struct SelectionTrace {
+    DepthProbe& stats;
+    const Observation* first = nullptr;
+    const Batch* first_batch = nullptr;
+
+    void Consider(const Batch& batch, const Observation& observed) {
+      if (!observed.attempt.samples) return;
+      ++stats.msaa_submitted;
+      auto& pair = stats.attempts;
+      if (++pair.count > 2) return;
+      const bool ready = observed.plane && !observed.plane->lease;
+      if (!first) {
+        first = &observed;
+        first_batch = &batch;
+        pair.first = observed.attempt;
+        pair.first_ready = ready;
+        return;
+      }
+      pair.second = observed.attempt;
+      pair.second_ready = ready;
+      pair.same_key = first->use.key == observed.use.key;
+      pair.same_segment = pair.same_key && first->segment == observed.segment;
+      pair.same_batch = first_batch == &batch;
+      ++stats.paired;
+      stats.same_batch += pair.same_batch;
+      stats.paired_key += pair.same_key;
+      stats.paired_segment += pair.same_segment;
+      if (pair.first.total > pair.second.total) ++stats.first_gt;
+      else ++stats.second_ge;
+    }
+
+    // Called only where the real consumer changes its selection. A
+    // recorded plane may be leased already or lack a successful seal.
+    void Selected(const Observation& observed) {
+      auto& pair = stats.attempts;
+      const auto current = observed.attempt.samples ? pair.count : 0u;
+      if (pair.winner == 1 && current == 2) {
+        ++stats.replaced_first;
+        if (pair.first.total == pair.second.total) ++stats.replaced_equal;
+      }
+      pair.winner = current;
+    }
+  };
 
   // Observe only. Rejected image descriptions must never reach the copy path.
   std::unordered_map<VkImage, DepthProbe::Target> trace_images_;
@@ -257,6 +276,9 @@ class DepthSource {
       // Direct snapshots can outlive the last submission that collected seal jobs.
       CollectJobs();
       slot = std::ranges::find_if(pool, available);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (slot == pool.end() && !motion) ++stats_.depth_pool_busy;
+#endif
       if (slot == pool.end()) return {};
       if (*slot && (*slot)->bytes >= bytes) return *slot;
     }
@@ -300,6 +322,9 @@ class DepthSource {
     observation.pitch = (size.width * bytes + 3u) & ~3u;
     const auto required = uint64_t{observation.pitch} * size.height;
     observation.plane = Reserve(required, observation.motion);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (!observation.plane && pass.samples != VK_SAMPLE_COUNT_1_BIT) ++stats_.msaa_no_buffer;
+#endif
     if (!observation.plane) return;
     auto source = pass.image;
     const bool multisampled = pass.samples != VK_SAMPLE_COUNT_1_BIT;
@@ -307,6 +332,9 @@ class DepthSource {
       source = resolver_.Record(observation.plane->resolve, command, source, pass.format, pass.samples, pass.layout,
                                 pass.image_extent, {pass.origin, size});
       if (!source) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        ++stats_.msaa_no_resolve;
+#endif
         observation.plane.reset();
         return;
       }
@@ -368,9 +396,6 @@ class DepthSource {
   }
 
   void Stop() {
-#if defined(NR_NEXUS_DEV_CONTROL)
-    attempts_ = {};
-#endif
     camera.Stop();
     need_seal_.store(false, std::memory_order_release);
     active_.store(false, std::memory_order_release);
@@ -445,9 +470,6 @@ class DepthSource {
     std::lock_guard lock(mutex_);
     // A skipped frontend callback is still a frame boundary on this queue.
     if (reinterpret_cast<uintptr_t>(queue) == queue_) {
-#if defined(NR_NEXUS_DEV_CONTROL)
-      attempts_ = {};
-#endif
       camera.Finish(extent_);
       interval_.submitted.clear();
       ++motion_frame_;
@@ -509,8 +531,7 @@ class DepthSource {
     }
     if (!attached.load() || request.action != DepthRequest::Action::SEAL || !request.chain || !request.queue) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    const auto captured = std::exchange(attempts_, {});
-    stats_.attempts = captured.attempts;
+    stats_.attempts = {};
     stats_.camera_requested = projection && request.needed;
     stats_.lease_width = stats_.lease_height = stats_.lease_samples = stats_.lease_draws = 0;
 #endif
@@ -549,6 +570,7 @@ class DepthSource {
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (acquired) ++stats_.matched;
+    SelectionTrace selection{stats_};
 #endif
     std::vector<scene::AttachmentDepthUse> uses;
     const Observation* best = nullptr;
@@ -569,7 +591,13 @@ class DepthSource {
         }
         if (!want_depth_) continue;
         uses.push_back(observation.use);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        selection.Consider(*batch, observation);
+#endif
         if (observation.plane && !observation.plane->lease && (!best || best->draws <= observation.draws)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+          selection.Selected(observation);
+#endif
           best = &observation;
           best_end = uses.size();
         }
@@ -591,8 +619,11 @@ class DepthSource {
     stats_.submitted += static_cast<uint32_t>(uses.size());
     if (best) {
       ++stats_.leased;
-      if (captured.first && best->attempt >= captured.first && best->attempt - captured.first < captured.attempts.count)
-        stats_.attempts.winner = static_cast<uint32_t>(best->attempt - captured.first) + 1;
+      if (stats_.attempts.count >= 2) {
+        if (stats_.attempts.winner == 1) ++stats_.won_first;
+        else if (stats_.attempts.winner == 2) ++stats_.won_second;
+        else if (stats_.attempts.winner > 2) ++stats_.won_later;
+      }
       if (best->source_samples > 1) ++stats_.leased_msaa;
       stats_.lease_width = best->use.extent.width;
       stats_.lease_height = best->use.extent.height;

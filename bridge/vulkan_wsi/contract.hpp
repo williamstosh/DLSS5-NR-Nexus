@@ -89,6 +89,9 @@ struct DepthProbe {
   uint32_t camera_submits = 0, camera_queries = 0;
   char camera_state[112]{};
   uint32_t msaa_attempts = 0, paired = 0, same_batch = 0, first_gt = 0, second_ge = 0;
+  uint32_t msaa_submitted = 0, paired_key = 0, paired_segment = 0;
+  uint32_t won_first = 0, won_second = 0, won_later = 0, replaced_first = 0, replaced_equal = 0;
+  uint32_t msaa_no_buffer = 0, msaa_no_resolve = 0, depth_pool_busy = 0;
   uint32_t seal_candidates = 0, seal_recorded = 0, seal_jobs = 0;
   uint32_t seal_depth = 0, seal_motion = 0, seal_msaa = 0;
   struct Attempt {
@@ -97,6 +100,7 @@ struct DepthProbe {
   };
   struct Attempts {
     uint32_t count = 0, same_batch = 0, same_key = 0, same_segment = 0, winner = 0;
+    uint32_t first_ready = 0, second_ready = 0;
     Attempt first, second;
   } attempts;
   struct Target {
