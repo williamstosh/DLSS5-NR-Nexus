@@ -12530,13 +12530,15 @@ inline bool DispatchControlMask(
   const D3D12_RESOURCE_DESC motion_desc = (frame.motion != nullptr ? frame.motion->GetDesc() : D3D12_RESOURCE_DESC{});
   DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
   switch (motion_desc.Format) {
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R32G32_TYPELESS:
     case DXGI_FORMAT_R16G16_FLOAT:
     case DXGI_FORMAT_R32G32_FLOAT:
     case DXGI_FORMAT_R16G16_SNORM:
     case DXGI_FORMAT_R16G16_UNORM:
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
     case DXGI_FORMAT_R32G32B32A32_FLOAT:
-      motion_format = motion_desc.Format;
+      motion_format = ConcreteResourceFormat(motion_desc.Format);
       break;
     default: break;
   }
@@ -13500,8 +13502,8 @@ inline PreparedLookHistory PrepareD3D12LookHistory(
   const auto motion_desc = frame.motion->GetDesc();
   // The bridge widens a non-shareable RG32 texture without changing either
   // component. Compose reads XY; arbitrary four-channel guides stay rejected.
-  const bool xy_format = motion_desc.Format == DXGI_FORMAT_R16G16_FLOAT
-      || motion_desc.Format == DXGI_FORMAT_R32G32_FLOAT
+  const auto motion_format = ConcreteResourceFormat(motion_desc.Format);
+  const bool xy_format = motion_format == DXGI_FORMAT_R16G16_FLOAT || motion_format == DXGI_FORMAT_R32G32_FLOAT
       || (chain.motion_is_bridge_expanded && motion_desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT);
   if (motion_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || motion_desc.Width > UINT32_MAX
       || motion_desc.DepthOrArraySize != 1 || motion_desc.SampleDesc.Count != 1
@@ -18499,9 +18501,13 @@ inline bool RecordInline(
           || (present->ordinary_sl_depth && present->temporal_native_depth));
   const bool control_mask_guides_have_provenance = present == nullptr ? scene_feed::Native(inline_inputs.depth)
       : present->guide_serial != 0 && (present->scene_depth == scene_feed::Source::NONE || scene_feed::Native(present->scene_depth));
+  // An ordinary Streamline tag can outlive Evaluate without a captured SR
+  // guide. The Present owner identifies the native motion it actually bound.
   const bool control_mask_motion_has_provenance = present == nullptr ? scene_feed::Native(inline_inputs.motion)
-      : present->temporal_motion_bound || (present->guide_serial != 0
-          && (present->scene_motion == scene_feed::Source::NONE || scene_feed::Native(present->scene_motion)));
+      : present->temporal_motion_bound
+          || (tagged_motion && present->nr_motion_source == temporal_backend::MotionSourceDx12::NATIVE)
+          || (present->guide_serial != 0
+              && (present->scene_motion == scene_feed::Source::NONE || scene_feed::Native(present->scene_motion)));
   const bool mask_uses_estimated_depth = present != nullptr && depth != nullptr && !present_plane
       && !mask_uses_bound_scene_depth && present->control_mask_present_estimated_depth.value_or(nullptr) == depth;
   const bool control_mask_depth_has_provenance = !present_plane
