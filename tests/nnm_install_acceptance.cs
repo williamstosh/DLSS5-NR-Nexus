@@ -70,7 +70,7 @@ namespace NexusSetup {
                 return stdout.Result;
             }
         }
-        static void RecoverNative(NnmInstallService manager,string[] args) {
+        static void RecoverNative(NnmInstallService manager,string[] args,bool offlineOwner=false) {
             string exe=Path.Combine(args[1],"native","game.exe"),dir=Path.GetDirectoryName(exe);
             var before=Snapshot(dir);var assets=new NnmAssets(args[0],args[3],true);
             string shell=assets.PrivateShell(null,CancellationToken.None);
@@ -85,7 +85,8 @@ namespace NexusSetup {
             baseArgs[1]="Apply";
             Run(shell,script,baseArgs.Concat(new[]{"-ExpectedPlan",preview.Str("token"),"-Yes","-TestInterruptAfter","2"}).ToArray(),temp,73);
             Check(!Equal(before,Snapshot(dir)),"real interrupted deployment changed files");
-            var pending=manager.Plan(exe,version);
+            if(offlineOwner)manager=new NnmInstallService(args[0],args[1],args[2],true,Path.Combine(args[1],"empty-offline"));
+            var pending=manager.Plan(exe,offlineOwner?null:version);
             Check(pending.State=="Pending","manager identifies actual pending journal");
             var recovered=manager.Execute(pending,"Recover");
             Check(recovered.Success&&recovered.Status=="NotInstalled"&&Equal(before,Snapshot(dir)),"manager recovers all preimage");
@@ -120,6 +121,7 @@ namespace NexusSetup {
             try {
                 if(args.Length>6)version=args[6];
                 var manager=new NnmInstallService(args[0],args[1],args[2],args[4]=="1",args[3]);
+                if(args.Length>8&&args[8]=="1"){RecoverNative(manager,args,true);Console.WriteLine("PASSED "+tests);return 0;}
                 if(args.Length>7&&args[7]=="1"){TestSharedAndOffline(manager,args);Console.WriteLine("PASSED "+tests);return 0;}
                 if(args.Length>5&&args[5]=="1"){TestAmbiguous(manager,args);Console.WriteLine("PASSED "+tests);return 0;}
                 Test(manager,Path.Combine(args[1],"native","game.exe"),true);

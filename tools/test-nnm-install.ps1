@@ -3,7 +3,7 @@
 param([Parameter(Mandatory)][string]$OfflineAssets,
  [ValidatePattern('^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Version='2.3.0',
  [string]$OutputDirectory="tmp/nnm/install/$([guid]::NewGuid().ToString('N'))",
- [switch]$PrivateRuntimeOnly,[switch]$AmbiguousOnly,[switch]$SharedAndOfflineOnly)
+ [switch]$PrivateRuntimeOnly,[switch]$AmbiguousOnly,[switch]$SharedAndOfflineOnly,[switch]$RecoverOfflineOnly)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot '../tests/test-support.ps1')
 $output=Initialize-TestOutput $OutputDirectory
@@ -38,7 +38,7 @@ New-ManagerImage (Join-Path $store 'native/game.exe') 64 d3d11.dll
 New-ManagerImage (Join-Path $store 'bridge/game.exe') 32 ddraw.dll
 New-ManagerImage (Join-Path $store 'native-vulkan/game.exe') 64 vulkan-1.dll
 New-ManagerImage (Join-Path $store 'ambiguous/game.exe') 32 kernel32.dll
-if($SharedAndOfflineOnly){
+if($SharedAndOfflineOnly-or$RecoverOfflineOnly){
     # The extracted private shell is verified against its pinned source archive on each Manager launch.
     # Provide that already verified immutable tool while withholding all release metadata/archives.
     $empty=Join-Path $store 'empty-offline';[void][IO.Directory]::CreateDirectory($empty)
@@ -52,5 +52,5 @@ $files=@('NnmAssets.cs','NnmInstallService.cs','GameManager.cs','OfficialSetup.c
 $env:TEMP=$output;$env:TMP=$output;$env:TMPDIR=$output
 & $csc /nologo /target:exe /platform:x64 "/out:$exe" /r:System.Web.Extensions.dll /r:System.Net.Http.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Windows.Forms.dll @files $testFile
 if($LASTEXITCODE){throw 'Manager installation test compilation failed.'}
-& $exe $cache $store $engine $inputRoot ([int][bool]$PrivateRuntimeOnly).ToString() ([int][bool]$AmbiguousOnly).ToString() $Version ([int][bool]$SharedAndOfflineOnly).ToString() 2>&1|Tee-Object -FilePath (Join-Path $output 'result.log')
+& $exe $cache $store $engine $inputRoot ([int][bool]$PrivateRuntimeOnly).ToString() ([int][bool]$AmbiguousOnly).ToString() $Version ([int][bool]$SharedAndOfflineOnly).ToString() ([int][bool]$RecoverOfflineOnly).ToString() 2>&1|Tee-Object -FilePath (Join-Path $output 'result.log')
 if($LASTEXITCODE){throw 'Manager installation acceptance failed.'}
