@@ -661,18 +661,37 @@ inline void Overwrite(api::device* device, api::resource dest) noexcept {
   if (!observing.load(std::memory_order_acquire) || ScopedIgnore::Active()) return;
   Visit(device, [&](Device& owner) { owner.pick.Overwrite(dest.handle); });
 }
+// Texture-copy callbacks are shared by every ReShade backend. Resolve a
+// GL command list through its existing queue registration, not by dereferencing
+// a foreign (or absent) command list before checking that GL is observing.
+inline void Overwrite(api::command_list* list, api::resource dest) noexcept {
+  if (!observing.load(std::memory_order_acquire) || !list || ScopedIgnore::Active()) return;
+  std::lock_guard lock(gate);
+  for (auto& [device, owner] : devices) {
+    const auto registered = std::any_of(owner.queues.begin(), owner.queues.end(),
+        [list](const auto& queue) { return queue.second == list; });
+    if (!registered) continue;
+    try {
+      owner.pick.Overwrite(dest.handle);
+    } catch (...) {
+      owner.pick.Reset();
+      Refresh();
+    }
+    return;
+  }
+}
 inline bool Copy(api::command_list* list, api::resource, api::resource dest) noexcept {
-  Overwrite(list->get_device(), dest);
+  Overwrite(list, dest);
   return false;
 }
 inline bool Region(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
                    api::resource dest, uint32_t, const api::subresource_box*, api::filter_mode) noexcept {
-  Overwrite(list->get_device(), dest);
+  Overwrite(list, dest);
   return false;
 }
 inline bool Resolve(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
                     api::resource dest, uint32_t, uint32_t, uint32_t, uint32_t, api::format) noexcept {
-  Overwrite(list->get_device(), dest);
+  Overwrite(list, dest);
   return false;
 }
 inline bool Upload(api::device* device, const api::subresource_data&, api::resource dest,
@@ -682,7 +701,7 @@ inline bool Upload(api::device* device, const api::subresource_data&, api::resou
 }
 inline bool BufferUpload(api::command_list* list, api::resource, uint64_t, uint32_t, uint32_t,
                          api::resource dest, uint32_t, const api::subresource_box*) noexcept {
-  Overwrite(list->get_device(), dest);
+  Overwrite(list, dest);
   return false;
 }
 

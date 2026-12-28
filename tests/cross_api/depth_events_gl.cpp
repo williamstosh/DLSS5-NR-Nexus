@@ -414,6 +414,51 @@ void CheckHostHandles() {
   Check(!depth::NativeEquals(rc, 0x20000), "foreign WGL context");
 }
 
+void CheckCopyCallbacks() {
+  Fixture f;
+  const auto device = reinterpret_cast<api::device*>(&f.keys[6]);
+  auto& owner = d::devices.emplace(device, d::Device{}).first->second;
+  owner.Queue(f.scope.queue, f.scope.list);
+  owner.Chain(f.scope.chain, true);
+  owner.pick.Init(TEXTURE, Desc(TEXTURE));
+  auto* foreign = reinterpret_cast<api::command_list*>(&f.keys[7]);
+  const auto callbacks = [](api::command_list* list, unsigned kind) {
+    const api::resource dst{TEXTURE};
+    switch (kind) {
+      case 0: return d::Copy(list, {}, dst);
+      case 1: return d::Region(list, {}, 0, nullptr, dst, 0, nullptr, api::filter_mode::min_mag_mip_point);
+      case 2: return d::Resolve(list, {}, 0, nullptr, dst, 0, 0, 0, 0, api::format::unknown);
+      case 3: return d::BufferUpload(list, {}, 0, 0, 0, dst, 0, nullptr);
+      default: std::abort();
+    }
+  };
+  d::Refresh();
+  Check(!d::observing.load(), "cold copy events have no GL owner");
+  for (unsigned kind = 0; kind < 4; ++kind) {
+    Check(!callbacks(nullptr, kind) && !callbacks(foreign, kind) && !callbacks(f.scope.list, kind),
+          "inactive copy events do not touch the callback identity");
+  }
+  owner.pick.Seal(f.scope);
+  d::Refresh();
+  for (unsigned kind = 0; kind < 4; ++kind) {
+    Check(owner.pick.Request(f.scope), "registered GL observer");
+    d::Refresh();
+    owner.pick.Clear(TEXTURE, State(), 1);
+    Check(owner.pick.Draw(State()), "GL depth chosen");
+    Check(!callbacks(nullptr, kind) && !callbacks(foreign, kind), "foreign events stay transparent");
+    Check(owner.pick.Seal(f.scope).kind == depth::Kind::TEXTURE_2D_D24S8,
+          "foreign copies do not retire valid GL depth");
+    Check(owner.pick.Request(f.scope), "next registered GL interval");
+    d::Refresh();
+    owner.pick.Clear(TEXTURE, State(), 1);
+    Check(owner.pick.Draw(State()), "GL depth chosen again");
+    Check(!callbacks(f.scope.list, kind), "the game copy always runs");
+    Check(owner.pick.Seal(f.scope).kind == depth::Kind::NONE, "a real GL copy still retires the written depth");
+  }
+  d::devices.clear();
+  d::Refresh();
+}
+
 void CheckNative() {
   Fixture f;
   f.scope.thread = GetCurrentThreadId();
@@ -535,6 +580,7 @@ int main() {
   CheckIdentity();
   CheckScope();
   CheckHostHandles();
+  CheckCopyCallbacks();
   CheckNative();
   std::printf("PASS case=depth-events-gl evidence=CPU+MOCK bits=%zu dev=%d\n", sizeof(void*) * 8,
 #if defined(NR_NEXUS_DEV_CONTROL)
