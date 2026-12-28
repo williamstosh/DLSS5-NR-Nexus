@@ -38350,8 +38350,9 @@ struct MenuHostState {
   Surface active = Surface::EMBEDDED;
   Surface drawn = Surface::EMBEDDED;
   int frame = -1;
+  int embedded_seen_frame = -1;
   bool floating_seen = false;
-  ImGuiContext* context = nullptr;
+  const ImGuiIO* context = nullptr;
   std::array<float, ui::menu_navigation::kPageOrder.size()> scroll{};
   std::optional<int> scroll_page;
   bool transfer = false;
@@ -45681,8 +45682,8 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
 // capture lane fails. The modern layout uses the available width and keeps
 // its settings scroller separate from the summary and category navigation.
 inline void DrawSharedMenuHost(reshade::api::effect_runtime* runtime, MenuHostState::Surface surface) {
-  if (menu_host.context != ImGui::GetCurrentContext()) {
-    menu_host.context = ImGui::GetCurrentContext();
+  if (menu_host.context != &ImGui::GetIO()) {
+    menu_host.context = &ImGui::GetIO();
     menu_host.frame = -1;
     menu_host.scroll_page.reset();
   }
@@ -45749,6 +45750,7 @@ inline void DrawHostTransfer(MenuHostState::Surface surface) {
 }
 
 inline void OnOverlay(reshade::api::effect_runtime* runtime) {
+  menu_host.embedded_seen_frame = ImGui::GetFrameCount();
   overlay_window_stranded.store(
       !ImGui::IsWindowDocked()
               && (std::min)(ImGui::GetWindowWidth(), ImGui::GetWindowHeight())
@@ -45810,7 +45812,7 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
     }
   }
   if (!hud_overlay_open.load(std::memory_order_relaxed)
-      || (menu_host.active == Surface::EMBEDDED && menu_host.frame != ImGui::GetFrameCount())) {
+      || (menu_host.active == Surface::EMBEDDED && menu_host.embedded_seen_frame != ImGui::GetFrameCount())) {
     menu_host.active = Surface::FLOATING;
   }
   ui::StyleScope theme;
