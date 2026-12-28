@@ -238,13 +238,14 @@ Follow the [installation instructions for your version](#en-install). Open **Qua
 | Available input | What to do | How to tell what ran |
 | --- | --- | --- |
 | Game or [mod](COMMUNITY_UPSCALERS.md#english) offers DLSS, FSR or XeSS | Keep the game's upscaler selected. Nexus can reuse DLSS or replace a compatible FSR/XeSS call. | Check the successful call and the game input → output. When Nexus detects active in-game upscaling, it skips a second temporal pass at Present. |
+| Embedded FSR 2 on DX12, experimental | Enable FSR 2 in the game and keep [Scene Feed](#en-scene-feed) on. Set the rendering resolution with the game’s quality option. | Nexus can use the game’s motion and depth even without a separate FSR 2 DLL. With unified SR on, a successful DLSS evaluation replaces the final FSR 2 image before post-processing. Otherwise the game keeps its FSR 2 output. |
 | Verified DX11 TAA pass, experimental | Keep [Scene Feed](#en-scene-feed) on. In *Stray*, try the game’s resolution scale at 100%, then 67% or 50%. | Equal scene and output sizes give in-engine DLAA. A lower scene resolution can give in-engine SR. If the pass or its inputs cannot be verified, the game keeps its own TAA. |
 | Finished image only | Use matching input and output sizes for DLAA on a supported path. On [Bridge](#en-bridge-preview), turn off VSR. To upscale, set both game dimensions below the output. | Present uses the actual sizes and processes the image including the HUD. It cannot lower the game’s internal rendering resolution. |
 
 ```mermaid
 flowchart TD
-  A{"Game or mod upscaler active?"} -->|Yes| B["Reuse DLSS or replace a compatible call"]
-  A -->|No| C{"Scene Feed on and TAA replacement verified?"}
+  A{"Active game or mod upscaler call?"} -->|Yes| B["Reuse DLSS or replace a compatible call"]
+  A -->|No| C{"Scene Feed on and compatible TAA or embedded FSR 2 pass found?"}
   C -->|Yes| D["In-game DLAA or SR before post-processing"]
   C -->|No| E{"Present eligible and no conflicting processing?"}
   E -->|Yes| F["Present DLAA or Bridge SR"]
@@ -356,7 +357,7 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 <a id="en-scene-feed"></a>
 #### Use game motion and depth with Nexus Scene Feed
 
-**In development after v2.3.0.** Open **General → Scene data**. **Scene Feed** starts on. It searches for usable game resources, can reconstruct motion and allows [verified in-game TAA replacement](#en-unified-sr). Turning it off stops discovery and motion reconstruction and returns TAA to the game. Direct game and mod inputs, independently enabled [Bridge game depth](#en-bridge-preview) and supported estimation remain available.
+**In development after v2.3.0.** Open **General → Scene data**. **Scene Feed** starts on. It looks for usable game resources and can reconstruct motion or [replace compatible TAA or embedded FSR 2 passes](#en-unified-sr). Turning it off stops discovery and motion reconstruction and returns those passes to the game. Direct game and mod inputs, independently enabled [Bridge game depth](#en-bridge-preview) and supported estimation remain available.
 
 | Step | What Nexus uses |
 | --- | --- |
@@ -369,6 +370,7 @@ NR, SR and FG can use different sources in the same frame. Moving an NR pass lea
 | Game and API tested in development | Inputs observed during gameplay |
 | --- | --- |
 | *The Witcher 3* · DX12, native DLSS | Both Max passes used game motion and depth with DLSS Frame Generation on and off. |
+| *Resident Evil 4* (2023) · DX12, embedded FSR 2 | With external mods isolated, 4K borderless mode and FSR 2 Performance, NR and XeSS-FG used game motion and depth with unified SR on and off. The DLSS input was 1920 × 1080. |
 | *The Bridge Curse* · DX12, FSR 2 replaced with DLSS | NR received game motion and depth before SR and at Present. |
 | *Baldur's Gate 3* · Vulkan, native DLSS | Both Present and Lite's Before SR pass used game motion and depth. |
 | *Portal 2* · 32-bit Bridge | With SR off, NR and XeSS-FG used game depth in both tests. DX9Ex used NVIDIA Optical Flow with **Game depth** on and MSAA off. Vulkan used camera-based motion reconstruction with **Scene Feed** on and 4× MSAA. |
@@ -806,7 +808,7 @@ The add-on reports locations available through the actual input path. Standalone
 | Control | Default / options or range | Use |
 | --- | --- | --- |
 | Enable frame generation | **On** in development profiles, **Off** in v2.3.0 | Nexus can insert frames between game frames in a compatible window, even with NR off. Turn it on and restart the game. An existing FG provider stays in control. Interpolation can add input lag. |
-| [Scene Feed](#en-scene-feed) (development build) | **On** / Off | Searches for game resources and supports reconstruction and verified TAA replacement. Direct inputs and optical flow remain available when off. |
+| [Scene Feed](#en-scene-feed) (development build) | **On** / Off | Finds game resources for motion reconstruction and replacement of compatible TAA or embedded FSR 2 passes. Direct inputs and optical flow remain available when off. |
 | [Render resolution](#en-unified-sr) (development build) | **Follows the game** / **Auto** / quality mode / custom ratio | Available on controllable paths. Check both axes of the actual ratio in gameplay. |
 | [FG input](#en-frame-generation) | **Auto** in development builds / **Nexus FG** in v2.3.0 | Advanced overrides include Nexus FG and supported game protocols (DLSS-G, FSR FG, FSR 3.0 FG and XeSS-FG). Restart after changing the input. |
 | FG algorithm / Output method | NVIDIA VFG, XeSS-FG, DLSS-G, Frayxel-FG or AMD FSR FG | Choose an algorithm. If needed, change the output method directly below it, then restart to apply. Older releases use separate engine and model menus. |
@@ -1426,13 +1428,14 @@ v2.3.0 现代布局有**画质、叠层、补帧、诊断、高级**五个页签
 | 可用入口 | 操作 | 如何判断实际效果 |
 | --- | --- | --- |
 | 游戏或[模组](COMMUNITY_UPSCALERS.md#简体中文)提供 DLSS、FSR 或 XeSS | 保留游戏内超分选项。Nexus 可复用 DLSS 或替换兼容的 FSR／XeSS 调用。 | 核对成功调用及游戏输入 → 输出。确认游戏内超分已生效时，Nexus 不再于呈现阶段追加时域处理。 |
+| DX12 内嵌 FSR 2，实验性 | 在游戏中开启 FSR 2，保持[场景输入](#zh-scene-feed)开启。用游戏内的画质档位调节渲染分辨率。 | 即使游戏没有单独的 FSR 2 DLL，Nexus 也可以取得游戏运动与深度。开启统一超分后，DLSS 评估成功才会在游戏后处理前替换 FSR 2 的最终输出，否则保留游戏原有输出。 |
 | 已验证的 DX11 TAA 阶段，实验性 | 保持[场景输入](#zh-scene-feed)开启。在《迷失》（Stray）中，先把游戏渲染比例设为 100%，再试 67% 或 50%。 | 场景和输出等尺寸时为引擎内 DLAA。场景较小时可做游戏内超分。渲染阶段或输入无法确认时，保留游戏原有 TAA。 |
 | 只有最终画面 | 支持的路径在输入与输出尺寸相同时可用 DLAA。[Bridge](#zh-bridge-preview) 需关闭 VSR。要放大画面，游戏的宽和高都要小于输出。 | 呈现阶段按实际尺寸处理含 HUD 的画面，无法降低游戏的内部渲染分辨率。 |
 
 ```mermaid
 flowchart TD
-  A{"游戏或模组已启用超分？"} -->|是| B["复用 DLSS 或替换兼容的调用"]
-  A -->|否| C{"场景输入开启且 TAA 接管通过验证？"}
+  A{"检测到游戏或模组的超分调用？"} -->|是| B["复用 DLSS 或替换兼容的调用"]
+  A -->|否| C{"场景输入已开启并识别到兼容的 TAA 或内嵌 FSR 2？"}
   C -->|是| D["在游戏后处理前执行 DLAA 或超分"]
   C -->|否| E{"呈现阶段可用且没有处理冲突？"}
   E -->|是| F["呈现阶段执行 DLAA 或 Bridge 超分"]
@@ -1544,7 +1547,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 <a id="zh-scene-feed"></a>
 #### 使用 Nexus Scene Feed 获取游戏运动与深度
 
-**开发中，尚未随 v2.3.0 发布。** 打开**通用 → 场景数据**。**场景输入（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管已验证的游戏内 TAA](#zh-unified-sr)。关闭后停止这些操作，TAA 交回游戏处理。游戏和模组直接提供的输入、单独启用的 [Bridge 游戏深度](#zh-bridge-preview)以及受支持的估算仍可用。
+**开发中，尚未随 v2.3.0 发布。** 打开**通用 → 场景数据**。**场景输入（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管兼容的 TAA 或内嵌 FSR 2](#zh-unified-sr)。关闭后停止这些操作，将对应的处理交回游戏。游戏和模组直接提供的输入、单独启用的 [Bridge 游戏深度](#zh-bridge-preview)以及受支持的估算仍可用。
 
 | 步骤 | Nexus 如何处理 |
 | --- | --- |
@@ -1557,6 +1560,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 开发版实测游戏与 API | 游玩时实际使用的数据 |
 | --- | --- |
 | 《巫师 3》· DX12，原生 DLSS | 开启和关闭 DLSS 帧生成时，Max 的两次处理都使用了游戏运动与深度。 |
+| 《生化危机 4 重制版》· DX12，内嵌 FSR 2 | 隔离外部模组，在 4K 无边框模式使用 FSR 2 性能档。开启和关闭统一超分时，NR 和 XeSS-FG 都使用了游戏运动与深度。DLSS 的实际输入为 1920 × 1080。 |
 | 《女鬼桥》· DX12，用 DLSS 替换 FSR 2 | NR 在超分前和呈现阶段都收到了游戏运动与深度。 |
 | 《博德之门 3》· Vulkan，原生 DLSS | 呈现阶段和 Lite 的超分前处理都使用了游戏运动与深度。 |
 | 《传送门 2》· 32 位 Bridge | 关闭超分后，两次测试中 NR 和 XeSS-FG 都用到了游戏深度。DX9Ex 开启**游戏深度**、关闭 MSAA，运动来自 NVIDIA 光流。Vulkan 开启**场景输入**、使用 4× MSAA，运动由相机和深度重建。 |
@@ -1994,7 +1998,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | 控件 | 默认／选项或范围 | 用途 |
 | --- | --- | --- |
 | 帧生成 | 开发版官方方案**开**，v2.3.0 **关** | 在兼容窗口中，Nexus 可在游戏帧之间插帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
-| [场景输入（Scene Feed）](#zh-scene-feed)（开发版） | **开**／关 | 搜索游戏资源，支持运动重建和已验证的 TAA 替换。关闭后仍可使用直接输入和光流估算。 |
+| [场景输入（Scene Feed）](#zh-scene-feed)（开发版） | **开**／关 | 搜索游戏资源，支持运动重建及兼容的 TAA 或内嵌 FSR 2 替换。关闭后仍可使用直接输入和光流估算。 |
 | [渲染分辨率](#zh-unified-sr)（开发版） | **跟随游戏**／**自动**／画质档／自定义比例 | 支持控制尺寸时可调。进入场景后核对宽、高两轴的实际比例。 |
 | [补帧输入](#zh-frame-generation) | 开发版默认**自动**，v2.3.0 默认 **Nexus FG** | 高级选项可指定 Nexus FG 或受支持的游戏协议（DLSS-G、FSR FG、FSR 3.0 FG、XeSS-FG）。更改入口后重启。 |
 | 补帧算法／输出方式 | NVIDIA VFG、XeSS-FG、DLSS-G、Frayxel-FG或 AMD FSR FG | 选好算法后，如需更改输出方式，直接在算法下方选择，重启生效。旧版使用独立的引擎和模型菜单。 |
