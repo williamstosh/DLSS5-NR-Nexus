@@ -23,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -192,6 +193,133 @@ Json CompareBases(const Capture& original, const Capture& capture, const void* o
   return result;
 }
 
+// Optional 2x input for the same offscreen receiver. Each plane is a tightly
+// packed array of four-byte pixels. Motion is unjittered current-to-previous
+// displacement in pixels, with positive Y down. The first field seeds history.
+struct RecordedSequence {
+  Json frames;
+  std::string arm;
+  UINT spacing = 0;
+  UINT count = 0;
+  uint64_t frequency = 0;
+  std::array<std::ifstream, 3> planes;
+  std::vector<ComPtr<ID3D12Resource>> uploads;
+
+  void Open(const std::filesystem::path& root, std::string variant, UINT width, UINT height) {
+    arm = std::move(variant);
+    if (arm == "adjacent-ue4" || arm == "adjacent-nvof") spacing = 1;
+    if (arm == "holdout-camera" || arm == "holdout-nvof") spacing = 2;
+    Require(spacing != 0, "replay variant");
+    std::ifstream input(root / "manifest.json");
+    const auto manifest = Json::parse(input);
+    Require(manifest.at("schema") == "xefg-pq-reverse-z-v1" && manifest.at("width") == width
+        && manifest.at("height") == height, "replay layout");
+    frequency = manifest.at("qpc_hz").get<uint64_t>();
+    frames = manifest.at("frames");
+    Require(frequency != 0 && frames.is_array() && frames.size() >= 3 && frames.size() <= 64, "replay length");
+    count = (static_cast<UINT>(frames.size()) - 1) / spacing + 1;
+    for (size_t i = 1; i < frames.size(); ++i) {
+      Require(frames[i].at("frame").get<uint64_t>() == frames[i-1].at("frame").get<uint64_t>() + 1
+          && frames[i].at("qpc").get<uint64_t>() > frames[i-1].at("qpc").get<uint64_t>(), "replay discontinuity");
+    }
+    const std::array<std::string, 3> names{"source.r10", arm + ".rg16", "depth.f32"};
+    for (size_t i = 0; i < names.size(); ++i) {
+      const auto path = root / names[i];
+      const auto size = uint64_t{width} * height * 4 * (i == 1 ? count : frames.size());
+      Require(std::filesystem::file_size(path) == size, "replay plane length");
+      planes[i].open(path, std::ios::binary);
+      Require(planes[i].good(), "open replay plane");
+    }
+  }
+
+  void Upload(ID3D12Device* device, ID3D12GraphicsCommandList* commands, ID3D12Resource* target,
+              size_t image, size_t part) {
+    const auto desc = target->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 bytes = 0;
+    device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+    constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_RESOURCE_DESC buffer{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes,
+        .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    auto& upload = uploads.emplace_back();
+    Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                          nullptr, IID_PPV_ARGS(&upload)), "replay upload");
+    void* data = nullptr;
+    constexpr D3D12_RANGE no_read{};
+    Check(upload->Map(0, &no_read, &data), "map replay input");
+    auto& file = planes[part];
+    const auto row_bytes = static_cast<std::streamsize>(desc.Width * 4);
+    file.seekg(static_cast<std::streamoff>(image * (part == 1 ? 1 : spacing) * desc.Height * desc.Width * 4));
+    for (UINT y = 0; y < desc.Height; ++y) {
+      file.read(static_cast<char*>(data) + y * footprint.Footprint.RowPitch, row_bytes);
+    }
+    upload->Unmap(0, nullptr);
+    Require(file.good(), "read replay plane");
+    const D3D12_TEXTURE_COPY_LOCATION from{.pResource = upload.Get(),
+        .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = footprint};
+    const D3D12_TEXTURE_COPY_LOCATION to{.pResource = target,
+        .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
+    commands->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    sdk::Transition(commands, target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+  }
+
+  void Constants(UINT image, xefg_swapchain_frame_constant_data_t& constants) const {
+    const auto index = image * spacing;
+    const auto& sample = frames.at(index);
+    const auto matrix = [&](const char* key, float* destination) {
+      const auto& values = sample.at(key);
+      Require(values.is_array() && values.size() == 16, "replay matrix");
+      for (size_t k = 0; k < 16; ++k) destination[k] = values.at(k).get<float>();
+    };
+    matrix("view", constants.viewMatrix);
+    matrix("projection", constants.projectionMatrix);
+    constants.jitterOffsetX = sample.at("jitter").at(0).get<float>();
+    constants.jitterOffsetY = sample.at("jitter").at(1).get<float>();
+    Require(std::abs(constants.jitterOffsetX) <= .5f && std::abs(constants.jitterOffsetY) <= .5f, "replay jitter");
+    constants.frameRenderTime = 0.f;
+    if (image != 0) {
+      const auto ticks = sample.at("qpc").get<uint64_t>() - frames.at(index - spacing).at("qpc").get<uint64_t>();
+      constants.frameRenderTime = static_cast<float>(1000.0 * ticks / frequency);
+    }
+  }
+
+  void Save(Capture& original, Capture& capture, const std::vector<BaseProbe>& bases, Json& report) {
+    Require(bases.size() == count && capture.accepted == capture.count, "missing replay callback");
+    report.erase("warmup");
+    report.erase("samples");
+    report["variant"] = arm;
+    report["spacing"] = spacing;
+    report["qpc_hz"] = frequency;
+    report["reverse_z"] = true;
+    report["sources"] = count;
+    void* raw = nullptr;
+    Check(capture.data->Map(0, nullptr, &raw), "map replay receiver");
+    report["base_comparison"] = CompareBases(original, capture, raw, bases);
+    std::ofstream pixels(arm + ".r10", std::ios::binary);
+    const auto& layout = capture.footprint.Footprint;
+    for (UINT i = 1; i < count; ++i) {
+      const auto right = i * spacing;
+      const auto left = right - spacing;
+      const auto callback = bases[i].callback - 1;
+      Require(bases[i].sdk_outputs == 2 && callback == bases[i-1].callback + 1, "replay callback order");
+      const auto* data = static_cast<const char*>(raw) + callback * capture.stride;
+      for (UINT y = 0; y < layout.Height; ++y) pixels.write(data + y * layout.RowPitch, layout.Width * 4);
+      report["generated"].push_back({{"left", left}, {"right", right}, {"phase", 0.5},
+          {"left_frame", frames.at(left).at("frame")}, {"right_frame", frames.at(right).at("frame")},
+          {"left_qpc", frames.at(left).at("qpc")}, {"right_qpc", frames.at(right).at("qpc")},
+          {"receiver_sequence", callback + 1}, {"present_id", i + 1}});
+    }
+    constexpr D3D12_RANGE no_write{};
+    capture.data->Unmap(0, &no_write);
+    pixels.close();
+    Require(pixels.good(), "save replay output");
+    std::ofstream result(arm + ".json");
+    result << report.dump(2) << '\n';
+    result.close();
+    Require(result.good(), "save replay report");
+  }
+};
+
 // The real XeFG producer may present on its own thread and queue. Copy the
 // current image on that queue before returning the back buffer to DXGI.
 class ObservedChain final : public IDXGISwapChain4 {
@@ -317,7 +445,7 @@ class ObservedChain final : public IDXGISwapChain4 {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) try {
-  Require(argc == 10, "arguments: IntelBin multiplier width height warmup samples baseline|fatbin receiver sourceFps");
+  Require(argc == 10 || argc == 12, "arguments: IntelBin multiplier width height warmup samples baseline|fatbin receiver sourceFps [replay arm]");
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
   const std::filesystem::path intel = argv[1];
   const auto multiplier = static_cast<UINT>(std::stoul(argv[2]));
@@ -325,7 +453,10 @@ int wmain(int argc, wchar_t** argv) try {
   const auto height = static_cast<UINT>(std::stoul(argv[4]));
   const auto warmup = static_cast<UINT>(std::stoul(argv[5]));
   const auto samples = static_cast<UINT>(std::stoul(argv[6]));
-  Require(multiplier >= 2 && multiplier <= sdk::MAX_OUTPUT_INTERPOLATIONS + 1 && width >= 640 && width <= 3840 && height >= 360 && height <= 2160
+  const bool replay = argc == 12;
+  // Only the synthetic strips depend on a 640x360 canvas. Keep native replay crops on the motion worker's grid.
+  Require(multiplier >= 2 && multiplier <= sdk::MAX_OUTPUT_INTERPOLATIONS + 1
+      && width >= (replay ? 64u : 640u) && width <= 3840 && height >= (replay ? 64u : 360u) && height <= 2160
       && warmup >= 1 && warmup <= 100 && samples >= 2 && samples <= 512, "fixture bounds");
   const bool tensor = std::wstring_view(argv[7]) != L"baseline";
   const std::wstring_view receiver_mode = argv[8];
@@ -333,10 +464,16 @@ int wmain(int argc, wchar_t** argv) try {
   const auto source_fps = static_cast<UINT>(std::stoul(argv[9]));
   Require(source_fps == 0 || (source_fps >= 10 && source_fps <= 240), "source fps");
   Require(real_present || receiver_mode == L"offscreen", "receiver mode");
+  RecordedSequence recorded;
+  if (replay) {
+    Require(multiplier == 2 && !tensor && !real_present && source_fps == 0, "replay needs baseline 2x offscreen");
+    recorded.Open(argv[10], std::filesystem::path(argv[11]).string(), width, height);
+  }
   const auto mode = (tensor ? "tensor" : "baseline");
   const std::string name = std::to_string(multiplier) + "x-" + mode;
   std::setvbuf(stdout, nullptr, _IONBF, 0);
-  std::printf("NATIVE_GPU %s %ux%u R10G10B10A2 PQ, layered motion, no UI\n", name.c_str(), width, height);
+  std::printf("NATIVE_GPU %s %ux%u R10G10B10A2 PQ, %s, no UI\n", name.c_str(), width, height,
+              replay ? recorded.arm.c_str() : "layered motion");
 
   ComPtr<IDXGIFactory4> factory;
   Check(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "DXGI");
@@ -369,11 +506,12 @@ int wmain(int argc, wchar_t** argv) try {
   // to the preceding source. Forward depth puts the strip at 0.25.
   constexpr std::array positions{0, 1, 2, 3, 4, 3, 2, 1};
   constexpr std::array formats{FORMAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT};
-  const UINT inputs = CAPTURE_SOURCES + warmup;
-  const UINT measured_end = inputs + samples;
-  const UINT extra_sources = (multiplier == 2 ? static_cast<UINT>(BASE_CASES.size()) : 0u);
+  const UINT observed_sources = (replay ? recorded.count : CAPTURE_SOURCES);
+  const UINT inputs = (replay ? observed_sources : CAPTURE_SOURCES + warmup);
+  const UINT measured_end = (replay ? inputs : inputs + samples);
+  const UINT extra_sources = (!replay && multiplier == 2 ? static_cast<UINT>(BASE_CASES.size()) : 0u);
   const UINT source_count = measured_end + extra_sources;
-  std::array<std::array<ComPtr<ID3D12Resource>, formats.size()>, positions.size()> scene;
+  std::vector<std::array<ComPtr<ID3D12Resource>, formats.size()>> scene(replay ? recorded.count : positions.size());
   constexpr D3D12_DESCRIPTOR_HEAP_DESC descriptors{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
       .NumDescriptors = static_cast<UINT>(positions.size() * formats.size())};
   ComPtr<ID3D12DescriptorHeap> views;
@@ -383,7 +521,7 @@ int wmain(int argc, wchar_t** argv) try {
   const auto step = 48L;
   const auto origin = static_cast<LONG>(width / 4);
   for (size_t image = 0; image < scene.size(); ++image) {
-    const auto center = origin + step * positions[image];
+    const auto center = origin + step * positions[image % positions.size()];
     const D3D12_RECT strip{center - 44, 80, center + 44, static_cast<LONG>(height) - 80};
     const auto dx = (image > 0 && image <= 4 ? -step : step);
     constexpr float background[][4]{{0.1f, 128.f / 1023.f, 0.2f, 1.f}, {0.f}, {0.75f}};
@@ -394,8 +532,13 @@ int wmain(int argc, wchar_t** argv) try {
       const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = height,
           .DepthOrArraySize = 1, .MipLevels = 1, .Format = formats[part], .SampleDesc = {1, 0},
           .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
-      Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+      const auto state = (replay ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_RENDER_TARGET);
+      Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state,
                                             nullptr, IID_PPV_ARGS(&texture)), "scene texture");
+      if (replay) {
+        recorded.Upload(device.Get(), submission.commands.Get(), texture.Get(), image, part);
+        continue;
+      }
       device->CreateRenderTargetView(texture.Get(), nullptr, handle);
       const auto clear = [&](const float* values, const D3D12_RECT* rect) {
         submission.commands->ClearRenderTargetView(handle, values, rect ? 1 : 0, rect);
@@ -424,6 +567,7 @@ int wmain(int argc, wchar_t** argv) try {
   }
   submission.Submit();
   submission.Drain();
+  recorded.uploads.clear();
 
   const auto destroy = [](HWND window) { DestroyWindow(window); };
   std::unique_ptr<HWND__, decltype(destroy)> hwnd(CreateWindowExW(WS_EX_NOACTIVATE,
@@ -447,7 +591,7 @@ int wmain(int argc, wchar_t** argv) try {
   device->GetCopyableFootprints(&color, 0, 1, 0, &capture->footprint, nullptr, nullptr, &capture->stride);
   capture->stride = (capture->stride + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1)
       & ~(UINT64{D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT} - 1);
-  capture->count = 1 + (CAPTURE_SOURCES - 1) * multiplier;
+  capture->count = 1 + (observed_sources - 1) * multiplier;
   capture->tail_start = 1 + (measured_end - 1) * multiplier;
   capture->slots = capture->count + extra_sources * multiplier;
   capture->data = Readback(device.Get(), capture->stride * capture->slots);
@@ -457,7 +601,7 @@ int wmain(int argc, wchar_t** argv) try {
   original.display.Initialize(device.Get(), queue.Get());
   original.footprint = capture->footprint;
   original.stride = capture->stride;
-  original.slots = CAPTURE_SOURCES + extra_sources;
+  original.slots = observed_sources + extra_sources;
   original.data = Readback(device.Get(), original.stride * original.slots);
   ComPtr<IDXGIFactory2> observed;
   observed.Attach(new output::Factory(hwnd.get(), factory.Get(), nullptr, device.Get(),
@@ -508,7 +652,7 @@ int wmain(int argc, wchar_t** argv) try {
                       .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
                       .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT},
       .color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, .maximum_interpolations = multiplier - 1,
-      .ui_mode = XEFG_SWAPCHAIN_UI_MODE_NONE,
+      .inverted_depth = replay, .ui_mode = XEFG_SWAPCHAIN_UI_MODE_NONE,
       .settings = {.interpolations = multiplier - 1, .pacing_mode = sdk::PacingMode::INTEL_SDK},
       .device_depth_shader = shader, .tensor_acceleration = tensor}, &capacity);
   std::printf("initialize=%d image=%s applied=%u\n", initialized, sdk::compatibility::StateName(capacity.image_state).data(),
@@ -555,7 +699,7 @@ int wmain(int argc, wchar_t** argv) try {
   for (UINT index = 0; index < source_count; ++index) {
     const bool tail = index >= measured_end;
     const bool timed = index >= inputs && !tail;
-    const bool observe = index < CAPTURE_SOURCES || tail;
+    const bool observe = index < observed_sources || tail;
     if (index == inputs) {
       retire();
       original.display.Drain();
@@ -571,6 +715,7 @@ int wmain(int argc, wchar_t** argv) try {
       pump();
     }
     const UINT image = (tail ? probe_images[index - measured_end] : index % static_cast<UINT>(scene.size()));
+    Require(!replay || image == index, "replay source order");
     const auto& source = scene[image];
     if (index == measured_end) {
       // Only the 2x scene-change probe reuses this color after timing.
@@ -591,10 +736,14 @@ int wmain(int argc, wchar_t** argv) try {
     sdk::Frame frame{.base = {.texture = source[0].Get()}, .motion = {.texture = source[1].Get()},
         .depth = {.texture = source[2].Get()}, .source_epoch = 1, .source_sequence = index + 1,
         .color_version = index + 1, .present_id = index + 1, .camera_valid = true};
-    std::ranges::copy(VirtualCamera::VIEW, frame.constants.viewMatrix);
-    std::ranges::copy(VirtualCamera::VIEW, frame.constants.projectionMatrix);
+    if (replay) {
+      recorded.Constants(index, frame.constants);
+    } else {
+      std::ranges::copy(VirtualCamera::VIEW, frame.constants.viewMatrix);
+      std::ranges::copy(VirtualCamera::VIEW, frame.constants.projectionMatrix);
+      frame.constants.frameRenderTime = (source_fps != 0 ? 1000.f / source_fps : 33.33f);
+    }
     frame.constants.motionVectorScaleX = frame.constants.motionVectorScaleY = 1.f;
-    frame.constants.frameRenderTime = (source_fps != 0 ? 1000.f / source_fps : 33.33f);
     frame.constants.resetHistory = index == measured_end + 1;
     frame.enabled = index != measured_end + 2;
     const auto observe_color = [&](ID3D12Resource* color) {
@@ -622,7 +771,7 @@ int wmain(int argc, wchar_t** argv) try {
       submission.Submit();
     }
     const auto count = receipt.sdk_present.framesPresented;
-    if (index < CAPTURE_SOURCES || presented != S_OK || count != multiplier) {
+    if (index < observed_sources || presented != S_OK || count != multiplier) {
       std::printf("source=%u hr=0x%08lx generation=%d reset=%d enabled=%d frames=%u accepted=%u\n", index, presented,
           receipt.sdk_present.frameGenResult, receipt.reset_history, receipt.sdk_present.isFrameGenEnabled, count,
           capture->accepted.load());
@@ -649,17 +798,24 @@ int wmain(int argc, wchar_t** argv) try {
     expected += count;
     if (index + 1 == measured_end) {
       retire();
-      seconds = std::chrono::duration<double>(Clock::now() - begin).count();
+      if (!replay) seconds = std::chrono::duration<double>(Clock::now() - begin).count();
       stats = window.TensorStatistics();
       report["accepted"] = capture->accepted.load();
     }
   }
-  if (extra_sources != 0) {
-    retire();
+  if (extra_sources != 0 || replay) {
+    if (!replay) retire();
     original.display.Drain();
   }
   Require(bases.size() == original.slots, "missing base comparison");
   Check(device->GetDeviceRemovedReason(), "device retirement");
+  if (replay) {
+    Require(window.Close() >= 0, "XeFG replay shutdown");
+    runtime.reset();
+    Require(!sdk::compatibility::HasUnrestoredImage(), "runtime retirement");
+    recorded.Save(original, *capture, bases, report);
+    return 0;
+  }
   report["sources_per_second"] = samples / seconds;
   report["timestamp_frequency"] = frequency;
   // The pinned 3.0.2 graph reuses several kernels. The launch count per
