@@ -307,7 +307,7 @@ python -B tools/game-test/bridge_summary.py --run A=tmp/cross-api/a --run B=tmp/
 
 需要单独重算时用 `python -B tools/game-test/bridge_metrics.py <诊断.jsonl> --wire <原始.npm1>`，按 `capture.json` 指定 `--source-pid`、`--processor-pid`、`--generation`、`--session-qpc`、`--chain`、`--start-qpc` 和 `--end-qpc`。不传 `--output` 时写到标准输出。
 
-定位 NR 长帧时，DEV 设置 `NRTelemetrySeconds=1`。`nr_cpu_peak` 记录窗口内最慢一次 NR 命令录制的起止纳秒、模型调用次数、累计和最长耗时（微秒）及最长调用区间。按 QPC 和源帧核对 CPU 调用、GPU 完成和显示。`unavailable` 表示缺测。Carrier 引导日志分别看运动 `nr_motion`（`native/nvof/amd/neutral/unknown`）与深度 `nr_depth`（`native/temporal/plane/neutral`），不能由估算运动推断使用原生深度。
+定位 NR 长帧时，DEV 设置 `NRTelemetrySeconds=1`。`nr_cpu_peak` 记录窗口内最慢一次 NR 命令录制的起止纳秒、模型调用次数、累计和最长耗时（微秒）及最长调用区间。普通 Present 与 Carrier 经统一 SR 前端执行的 NR 都取本轮录制中的模型计时。按 QPC 和源帧核对 CPU 调用、GPU 完成和显示。`unavailable` 表示缺测。Carrier 引导日志分别看运动 `nr_motion`（`native/nvof/amd/neutral/unknown`）与深度 `nr_depth`（`native/temporal/plane/neutral`），不能由估算运动推断使用原生深度。
 
 **驱动垂直同步对照。** 用 64 位 Python 运行 `carrier_capture.py --profiles <游戏EXE绝对路径> <CarrierEXE绝对路径>` 只读查询 NVIDIA DRS。[bridge_vsync.py](bridge_vsync.py) 的 `--preview --vsync on --image <EXE绝对路径>` 只读预检，可重复 `--image`，关闭用 `--vsync off`。改用 `--probe` 在未保存的会话中试设后丢弃。仅在另有驱动配置授权时去掉预检选项并追加 `--run <项目tmp下新目录> -- <测试命令及参数>`，创建并在命令结束后回收本轮临时配置，不修改全局或已有配置。若中断，核对 `vsync.json` 后用 `--recover --run <原目录>`。驱动策略和物理送显分别核验。
 

@@ -655,7 +655,11 @@ class NrStages {
       submission::TrackUse(commands_, motion);
       submission::TrackUse(commands_, depth);
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    RecordInjectionCpu(target.temporal_source_time_ns, &stage.recording.evaluate_cpu);
+#else
     RecordInjectionCpu(target.temporal_source_time_ns);
+#endif
     return accepted && stage.recording.output_ready;
   }
 
