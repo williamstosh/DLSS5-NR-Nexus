@@ -25,6 +25,7 @@
 #include "source_depth_dx12.hpp"
 #include "source_display.hpp"
 #include "source_frame.hpp"
+#include "source_fsr2_dx12.hpp"
 #include "source_scene_dx11.hpp"
 #include "source_signal.hpp"
 
@@ -610,8 +611,9 @@ class DxgiSource final : public DxgiRenderer {
 class Dx12 final : public DxgiRenderer {
  public:
   Dx12(HWND window, Size dimensions, uint32_t requested, Vsync sync, Signal signal,
-       const DesktopMode* initial = nullptr, DepthSchedule depth = {}, bool scene_fields = false)
-      : DxgiRenderer(sync, signal), schedule_(depth), scene_fields_(scene_fields) {
+       const DesktopMode* initial = nullptr, DepthSchedule depth = {}, bool scene_fields = false,
+       EmbeddedFsr2::Mode fsr2 = EmbeddedFsr2::Mode::DISABLED)
+      : DxgiRenderer(sync, signal), schedule_(depth), scene_fields_(scene_fields), fsr2_mode_(fsr2) {
     ComPtr<IDXGIFactory4> factory;
     CheckHr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
     const auto adapter = FindAdapter(factory.Get(), requested);
@@ -657,7 +659,11 @@ class Dx12 final : public DxgiRenderer {
 
   void Resize(Size size) override {
     if (size_.width != 0) {
-      Wait(serial_);
+      if (fsr2_) {
+        FinishFsr2();
+      } else {
+        Wait(serial_);
+      }
       mode.resized = chain_->ResizeBuffers(0, size.width, size.height, DXGI_FORMAT_UNKNOWN, 0);
       CheckHr(mode.resized, "ResizeBuffers(DX12)");
     }
@@ -667,7 +673,12 @@ class Dx12 final : public DxgiRenderer {
     Check(desc.Width == size.width && desc.Height == size.height && desc.Format == BufferFormat(signal_),
           "unexpected DX12 back buffer");
     UINT64 bytes = 0;
-    device_->GetCopyableFootprints(&desc, 0, 1, 0, &layout_, nullptr, nullptr, &bytes);
+    if (fsr2_mode_ == EmbeddedFsr2::Mode::DISABLED) {
+      device_->GetCopyableFootprints(&desc, 0, 1, 0, &layout_, nullptr, nullptr, &bytes);
+    } else {
+      fsr2_.emplace(device_.Get(), size, fsr2_mode_);
+      bytes = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+    }
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_UPLOAD};
     const D3D12_RESOURCE_DESC buffer{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
         .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {.Count = 1}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
@@ -689,11 +700,15 @@ class Dx12 final : public DxgiRenderer {
     const auto index = chain_->GetCurrentBackBufferIndex();
     auto& slot = slots_.at(index);
     Wait(slot.value);
-    void* data = nullptr;
-    const D3D12_RANGE no_read{0, 0};
-    CheckHr(slot.upload->Map(0, &no_read, &data), "Map(upload)");
-    image_.Draw(pattern, data, layout_.Footprint.RowPitch, size_, frame, still);
-    slot.upload->Unmap(0, nullptr);
+    if (fsr2_) {
+      fsr2_->Read(index, &fsr2_counts_);
+    } else {
+      void* data = nullptr;
+      const D3D12_RANGE no_read{0, 0};
+      CheckHr(slot.upload->Map(0, &no_read, &data), "Map(upload)");
+      image_.Draw(pattern, data, layout_.Footprint.RowPitch, size_, frame, still);
+      slot.upload->Unmap(0, nullptr);
+    }
     ComPtr<ID3D12Resource> target;
     CheckHr(chain_->GetBuffer(index, IID_PPV_ARGS(&target)), "GetBuffer(DX12)");
     CheckHr(slot.allocator->Reset(), "Reset(allocator)");
@@ -704,7 +719,9 @@ class Dx12 final : public DxgiRenderer {
     barrier.Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_PRESENT,
                           render ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST};
     list_->ResourceBarrier(1, &barrier);
-    if (render) {
+    if (fsr2_) {
+      fsr2_->Draw(list_.Get(), target.Get(), slot.upload.Get(), index, frame);
+    } else if (render) {
       const auto pan = still ? 0u : frame;
       depth_.Draw(device_.Get(), list_.Get(), target.Get(), slot.upload.Get(), layout_.Footprint.RowPitch, size_,
                   DepthScene::Foreground(signal_, size_, pan), schedule_, draw_depth, pan, consecutive_);
@@ -729,6 +746,14 @@ class Dx12 final : public DxgiRenderer {
       fields_.resets += !consecutive_;
       consecutive_ = true;
     }
+  }
+
+  EmbeddedFsr2::Counts FinishFsr2() {
+    Wait(serial_);
+    for (UINT i = 0; i < slots_.size(); ++i) {
+      fsr2_->Read(i, &fsr2_counts_);
+    }
+    return fsr2_counts_;
   }
 
   SceneFieldCounts SceneCounts() const { return fields_; }
@@ -767,6 +792,9 @@ class Dx12 final : public DxgiRenderer {
   bool scene_fields_ = false, consecutive_ = false;
   SceneFieldCounts fields_;
   Dx12DepthScene depth_;
+  EmbeddedFsr2::Mode fsr2_mode_;
+  std::optional<EmbeddedFsr2> fsr2_;
+  EmbeddedFsr2::Counts fsr2_counts_;
 
  public:
   DxgiMode mode;

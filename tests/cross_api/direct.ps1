@@ -6,6 +6,9 @@ param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "../../tmp/cross-api/pipeline/direct-$([guid]::NewGuid().ToString('N'))"),
     [string]$ReShadeBridgeDirectory = 'stock',
     [switch]$NoVulkanWSI,
+    [switch]$EmbeddedFsr2,
+    [switch]$Fsr2Faults,
+    [switch]$ExpectFsr2Replacement,
     [switch]$DevControl,
     [switch]$StageOnly,
     [ValidateSet('Follow','Borderless')][string]$FullscreenMode = 'Follow',
@@ -87,6 +90,12 @@ $arguments = @('--api',$Api,'--width',$Width,'--height',$Height,'--seconds',$Sec
 $arguments += $displayPlan.arguments
 if ($Vendor) { $arguments += @('--vendor',$Vendor.ToLowerInvariant()) }
 if ($VSync) { $arguments += @('--vsync',$VSync.ToLowerInvariant()) }
+if (($Fsr2Faults -or $ExpectFsr2Replacement) -and !$EmbeddedFsr2) { throw 'Use -EmbeddedFsr2 for FSR2 checks.' }
+if ($EmbeddedFsr2) {
+    if ($Api -ne 'dx12' -or ($Signal -and $Signal -ne 'scrgb')) { throw 'Embedded FSR2 uses DX12 scRGB.' }
+    $Signal = 'scrgb'
+    $arguments += $(if ($Fsr2Faults) { '--fsr2-faults' } else { '--embedded-fsr2' })
+}
 if ($Signal) { $arguments += @('--signal',$Signal.ToLowerInvariant()) }
 if ($MetadataChangeAt) { $arguments += @('--metadata-change-at',$MetadataChangeAt) }
 if ($MetadataClearAt) { $arguments += @('--metadata-clear-at',$MetadataClearAt) }
@@ -209,6 +218,7 @@ try {
     $request = [ordered]@{ architecture='x64'; route='direct'; arguments=$arguments; configuration=$config; dev=[bool]$DevControl;
         fullscreen_mode=$FullscreenMode; stage_only=[bool]$StageOnly; warmup_frames=$WarmupFrames; capture_seconds=$CaptureSeconds;
         hosts=@{x64=$hostRecord}; source_ini_sha256=(Get-FileHash -LiteralPath $ini).Hash }
+    if ($EmbeddedFsr2) { $request.expect_fsr2_replacement = [bool]$ExpectFsr2Replacement }
     if ($wsi) { $request.vulkan_wsi = $wsi }
     if ($NoVulkanWSI) { $request.no_vulkan_wsi = $true }
     if ($VfgTrace) { $request.vfg_trace = $true }
@@ -287,6 +297,20 @@ try {
     if ($first.event -cne 'started' -or $first.pid -ne $foreground.pid -or $first.hwnd -ne $foreground.hwnd -or
         $first.bits -ne 64 -or $first.api -cne $Api -or $first.hidden -or $last.event -cne 'finished' -or
         $last.api -cne $Api -or $last.quit -or $last.frames -lt 2) { throw 'Inconsistent direct fixture identity or lifetime.' }
+    if ($EmbeddedFsr2) {
+        if (!$first.embedded_fsr2 -or [bool]$first.fsr2_faults -ne $Fsr2Faults.IsPresent -or
+            $last.fsr2_frames -ne $last.frames -or ($last.fsr2_original + $last.fsr2_changed) -ne $last.frames) {
+            throw 'Missing embedded FSR2 output or binding samples.'
+        }
+        if ($Fsr2Faults -and (!$last.fsr2_wrong_groups -or !$last.fsr2_wrong_constants -or !$last.fsr2_resumed)) {
+            throw 'Missing FSR2 fault or resumption frames. Allow at least 48 frames.'
+        }
+        if ($ExpectFsr2Replacement) {
+            if (!$last.fsr2_changed -or ($Fsr2Faults -and !$last.fsr2_resumed_changed)) {
+                throw 'The expected FSR2 replacement or its recovery did not reach the back buffer.'
+            }
+        } elseif ($last.fsr2_changed) { throw 'The original FSR2 output was unexpectedly replaced.' }
+    }
     $display = (Get-Content -LiteralPath $analysis -Raw | ConvertFrom-Json).display
     if ($official -and $FullscreenMode -eq 'Borderless' -and !$NoVulkanWSI) {
         if (!$display.covered -or !$display.focused -or !$display.coordinates) {

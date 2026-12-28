@@ -1,0 +1,335 @@
+/* Copyright (c) 2026 Michael Robles. SPDX-License-Identifier: MIT
+ * Adapted from MFG-Unlocker #267, tests/scene_feed/live_d3d12_warp_test.cpp,
+ * RunUpscaler. See third_party/mfg-unlocker/LICENSE. */
+#pragma once
+
+#include <d3d12.h>
+#include <d3dcompiler.h>
+#include <DirectXPackedVector.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "source_frame.hpp"
+
+namespace nr::test::source {
+
+// Engine-owned compute passes, without an FSR DLL or test access to the add-on.
+// The original sharpening marks a small patch by swapping R and B. The following
+// pass inherits the table and CBV and reports the current history and jitter.
+class EmbeddedFsr2 {
+  using Resource = Microsoft::WRL::ComPtr<ID3D12Resource>;
+  enum Step { MEASURE, DILATE, ACCUMULATE, SHARPEN, AFTER, COUNT };
+  static constexpr auto RGBA = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  static constexpr auto XY = DXGI_FORMAT_R16G16_FLOAT;
+  static constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  static constexpr auto WRITE = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  static constexpr auto COPY = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  static constexpr UINT TABLE = 9;
+  static constexpr UINT BLOCK = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+  static constexpr UINT STRIDE = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+
+  struct Sample {
+    Resource buffer;
+    uint32_t frame = 0;
+    float green = 0, jitter_x = 0, jitter_y = 0;
+    bool pending = false, wrong_groups = false, wrong_constants = false, resumed = false;
+  };
+
+  Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
+  std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, COUNT> shaders_;
+  Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> views_, colors_, depths_;
+  Resource color_, motion_, depth_, dilated_, exposure_, history_[2], output_;
+  std::array<Sample, 2> samples_;
+  D3D12_CPU_DESCRIPTOR_HANDLE color_rtv_{}, motion_rtv_{}, dsv_{};
+  UINT table_stride_ = 0;
+  Size render_;
+  Size output_size_;
+  uint32_t generation_frame_ = 0;
+  bool faults_ = false;
+
+ public:
+  enum class Mode { DISABLED, NORMAL, FAULTS };
+
+  struct Counts {
+    uint32_t frames = 0, original = 0, changed = 0, wrong_groups = 0, wrong_constants = 0, resumed = 0, resumed_changed = 0;
+  };
+
+  EmbeddedFsr2(ID3D12Device* device, Size size, Mode mode)
+      : render_{(size.width * 2 + 1) / 3, (size.height * 2 + 1) / 3}, output_size_(size), faults_(mode == Mode::FAULTS) {
+    Check(render_.width >= 320 && render_.height >= 180, "embedded FSR2 needs at least 480 x 270 output");
+    const D3D12_DESCRIPTOR_RANGE ranges[] = {
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4, 0, 0, 5}};
+    const D3D12_ROOT_PARAMETER parameters[] = {
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {2, ranges}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, .Descriptor = {0, 0}}};
+    const D3D12_ROOT_SIGNATURE_DESC desc{.NumParameters = 2, .pParameters = parameters};
+    Microsoft::WRL::ComPtr<ID3DBlob> blob;
+    CheckHr(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr), "FSR2 root layout");
+    CheckHr(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root_)),
+            "FSR2 root signature");
+    static constexpr char CODE[] = R"(
+      cbuffer cbFSR2 : register(b0) {
+        int2 renderSize; int2 maxRenderSize; int2 displaySize; int2 colourSize;
+        int2 lumaSize; int lumaMip; int frameIndex;
+        float4 deviceToView; float2 jitter; float2 vectorScale; float2 downscale;
+      };
+      Texture2D<float> depth : register(t0);
+      Texture2D<float2> vectors : register(t1);
+      Texture2D<float4> colour : register(t2);
+      Texture2D<float2> dilatedIn : register(t3);
+      Texture2D<float4> accumulatedIn : register(t4);
+      RWTexture2D<float2> dilated : register(u0);
+      RWTexture2D<float4> accumulated : register(u1);
+      RWTexture2D<float4> output : register(u2);
+      RWTexture2D<float2> exposure : register(u3);
+      [numthreads(64, 1, 1)] void MeasureCS(uint3 id : SV_DispatchThreadID) {
+        if (!id.x) exposure[uint2(0, 0)] = colour[uint2(0, 0)].xx;
+      }
+      [numthreads(8, 8, 1)] void DilateCS(uint3 id : SV_DispatchThreadID) {
+        dilated[id.xy] = vectors[id.xy] + depth[id.xy] * 1e-30;
+      }
+      [numthreads(8, 8, 1)] void AccumulateCS(uint3 id : SV_DispatchThreadID) {
+        const uint2 at = id.xy * uint2(renderSize) / uint2(displaySize);
+        float4 prior = frameIndex ? accumulatedIn[id.xy] : float4(0, 0, 0, 0);
+        accumulated[id.xy] = colour[at] + (prior + dilatedIn[at].x + depth[at]) * 1e-30;
+      }
+      [numthreads(16, 16, 1)] void SharpenCS(uint3 id : SV_DispatchThreadID) {
+        float4 value = accumulatedIn[id.xy];
+        output[id.xy] = all(id.xy < 32) ? value.bgra : value;
+      }
+      [numthreads(1, 1, 1)] void AfterCS(uint3 id : SV_DispatchThreadID) {
+        dilated[id.xy] = jitter + float2(accumulatedIn[id.xy].g, 0);
+      }
+    )";
+    constexpr const char* ENTRIES[COUNT] = {"MeasureCS", "DilateCS", "AccumulateCS", "SharpenCS", "AfterCS"};
+    for (UINT i = 0; i < COUNT; ++i) {
+      Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
+      const auto hr = D3DCompile(CODE, sizeof(CODE) - 1, "embedded_fsr2", nullptr, nullptr, ENTRIES[i],
+                                 "cs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors);
+      if (FAILED(hr) && errors) {
+        std::fputs(static_cast<const char*>(errors->GetBufferPointer()), stderr);
+      }
+      CheckHr(hr, ENTRIES[i]);
+      const D3D12_COMPUTE_PIPELINE_STATE_DESC state{
+          .pRootSignature = root_.Get(), .CS = {code->GetBufferPointer(), code->GetBufferSize()}};
+      CheckHr(device->CreateComputePipelineState(&state, IID_PPV_ARGS(&shaders_[i])), "FSR2 pipeline");
+    }
+
+    const auto texture = [&](DXGI_FORMAT format, Size dimensions, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      const D3D12_RESOURCE_DESC info{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = dimensions.width,
+          .Height = dimensions.height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = format,
+          .SampleDesc = {.Count = 1}, .Flags = flags};
+      Resource resource;
+      CheckHr(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &info, state, nullptr,
+                                              IID_PPV_ARGS(&resource)), "FSR2 texture");
+      return resource;
+    };
+    constexpr auto UAV = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    color_ = texture(RGBA, render_, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    motion_ = texture(XY, render_, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    depth_ = texture(DXGI_FORMAT_R32_TYPELESS, render_, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    dilated_ = texture(XY, render_, UAV, READ);
+    exposure_ = texture(DXGI_FORMAT_R32G32_FLOAT, {1, 1}, UAV, READ);
+    for (auto& previous : history_) {
+      previous = texture(RGBA, size, UAV, READ);
+    }
+    output_ = texture(RGBA, size, UAV, READ);
+
+    const D3D12_DESCRIPTOR_HEAP_DESC views{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 4 * TABLE,
+                                           .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    const D3D12_DESCRIPTOR_HEAP_DESC colors{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 2};
+    const D3D12_DESCRIPTOR_HEAP_DESC depths{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1};
+    CheckHr(device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&views_)), "FSR2 views");
+    CheckHr(device->CreateDescriptorHeap(&colors, IID_PPV_ARGS(&colors_)), "FSR2 RTVs");
+    CheckHr(device->CreateDescriptorHeap(&depths, IID_PPV_ARGS(&depths_)), "FSR2 DSV");
+    color_rtv_ = colors_->GetCPUDescriptorHandleForHeapStart();
+    motion_rtv_ = {color_rtv_.ptr + device->GetDescriptorHandleIncrementSize(colors.Type)};
+    dsv_ = depths_->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(color_.Get(), nullptr, color_rtv_);
+    device->CreateRenderTargetView(motion_.Get(), nullptr, motion_rtv_);
+    const D3D12_DEPTH_STENCIL_VIEW_DESC depth_view{.Format = DXGI_FORMAT_D32_FLOAT,
+                                                  .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D};
+    device->CreateDepthStencilView(depth_.Get(), &depth_view, dsv_);
+    const D3D12_SHADER_RESOURCE_VIEW_DESC depth_read{.Format = DXGI_FORMAT_R32_FLOAT,
+        .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        .Texture2D = {.MipLevels = 1}};
+    const auto step = device->GetDescriptorHandleIncrementSize(views.Type);
+    table_stride_ = step * TABLE;
+    for (UINT table = 0; table < 4; ++table) {
+      const auto at = [&](UINT index) {
+        return D3D12_CPU_DESCRIPTOR_HANDLE{views_->GetCPUDescriptorHandleForHeapStart().ptr + (table * TABLE + index) * step};
+      };
+      const UINT turn = table / 2;
+      const UINT previous = ((table & 1) ? turn : (turn ^ 1));
+      device->CreateShaderResourceView(depth_.Get(), &depth_read, at(0));
+      device->CreateShaderResourceView(motion_.Get(), nullptr, at(1));
+      device->CreateShaderResourceView(color_.Get(), nullptr, at(2));
+      device->CreateShaderResourceView(dilated_.Get(), nullptr, at(3));
+      device->CreateShaderResourceView(history_[previous].Get(), nullptr, at(4));
+      device->CreateUnorderedAccessView(dilated_.Get(), nullptr, nullptr, at(5));
+      device->CreateUnorderedAccessView(history_[turn].Get(), nullptr, nullptr, at(6));
+      device->CreateUnorderedAccessView(output_.Get(), nullptr, nullptr, at(7));
+      device->CreateUnorderedAccessView(exposure_.Get(), nullptr, nullptr, at(8));
+    }
+    const D3D12_HEAP_PROPERTIES read_heap{.Type = D3D12_HEAP_TYPE_READBACK};
+    const D3D12_RESOURCE_DESC read_info{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 3 * BLOCK, .Height = 1,
+        .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {.Count = 1}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    for (auto& sample : samples_) {
+      CheckHr(device->CreateCommittedResource(&read_heap, D3D12_HEAP_FLAG_NONE, &read_info,
+                                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&sample.buffer)),
+              "FSR2 sample buffer");
+    }
+  }
+
+  // Called only after the source slot's fence or the final queue fence.
+  void Read(UINT slot, Counts* counts) {
+    auto& sample = samples_.at(slot);
+    if (!sample.pending) return;
+    const D3D12_RANGE read_range{0, 2 * BLOCK + 4}, no_write{0, 0};
+    void* mapped = nullptr;
+    CheckHr(sample.buffer->Map(0, &read_range, &mapped), "FSR2 readback");
+    uint16_t before[4]{}, shown[4]{}, after[2]{};
+    const auto* bytes = static_cast<const uint8_t*>(mapped);
+    std::memcpy(before, bytes, sizeof(before));
+    std::memcpy(shown, bytes + BLOCK, sizeof(shown));
+    std::memcpy(after, bytes + 2 * BLOCK, sizeof(after));
+    sample.buffer->Unmap(0, &no_write);
+    sample.pending = false;
+    using DirectX::PackedVector::XMConvertHalfToFloat;
+    const auto red = XMConvertHalfToFloat(shown[0]);
+    const auto green = XMConvertHalfToFloat(shown[1]);
+    const auto blue = XMConvertHalfToFloat(shown[2]);
+    const bool own = red == .75f && green == sample.green && blue == .25f;
+    const bool restored = XMConvertHalfToFloat(after[0]) == sample.jitter_x + sample.green
+        && XMConvertHalfToFloat(after[1]) == sample.jitter_y;
+    const bool known = XMConvertHalfToFloat(before[0]) == .25f && XMConvertHalfToFloat(before[1]) == sample.green
+        && XMConvertHalfToFloat(before[2]) == .75f;
+    // Report a scene-colored output separately from proof of which SDK ran.
+    const bool scene = std::fabs(red - .25f) < .125f && std::isfinite(green) && std::fabs(blue - .75f) < .125f;
+    if (!known || !restored || (!own && !scene) || (!own && (sample.wrong_groups || sample.wrong_constants))) {
+      std::fprintf(stderr, "FSR2 frame %u: history %04x %04x %04x shown %04x %04x %04x inherited %04x %04x\n",
+                   sample.frame, before[0], before[1], before[2], shown[0], shown[1], shown[2], after[0], after[1]);
+      throw std::runtime_error("unexpected FSR2 history, output or inherited bindings");
+    }
+    // Retain representative half-float bit patterns without a per-frame log.
+    if ((own && !counts->original) || (!own && !counts->changed) || sample.wrong_groups || sample.wrong_constants
+        || sample.resumed) {
+      std::printf("{\"event\":\"fsr2_sample\",\"frame\":%u,\"history\":[%u,%u,%u],\"shown\":[%u,%u,%u],"
+                  "\"inherited\":[%u,%u],\"wrong_groups\":%u,\"wrong_constants\":%u,\"resumed\":%u}\n",
+                  sample.frame, before[0], before[1], before[2], shown[0], shown[1], shown[2], after[0], after[1],
+                  unsigned(sample.wrong_groups), unsigned(sample.wrong_constants), unsigned(sample.resumed));
+    }
+    ++counts->frames;
+    counts->original += own;
+    counts->changed += !own;
+    counts->wrong_groups += sample.wrong_groups;
+    counts->wrong_constants += sample.wrong_constants;
+    counts->resumed += sample.resumed;
+    counts->resumed_changed += sample.resumed && !own;
+  }
+
+  void Draw(ID3D12GraphicsCommandList* list, ID3D12Resource* back, ID3D12Resource* constants, UINT slot, uint32_t frame) {
+    auto& sample = samples_.at(slot);
+    Check(!sample.pending, "FSR2 sample not retired");
+    sample.frame = frame;
+    sample.wrong_groups = faults_ && frame % 64 == 45;
+    sample.wrong_constants = faults_ && frame % 64 == 46;
+    sample.resumed = faults_ && frame % 64 == 47;
+    const auto turn = generation_frame_ & 1;
+    constexpr float JITTER_X[]{.25f, -.25f, .125f, -.375f, .375f, -.125f, .0625f, -.0625f};
+    constexpr float JITTER_Y[]{-.125f, .375f, -.375f, .125f, -.25f, .25f, -.0625f, .0625f};
+    sample.jitter_x = JITTER_X[frame % 8];
+    sample.jitter_y = JITTER_Y[frame % 8];
+    sample.green = .375f + .03125f * static_cast<float>(frame % 8);
+    const auto width = output_size_.width, height = output_size_.height;
+    const auto x = render_.width, y = render_.height;
+    const uint32_t sizes[12]{x, y, x, y, width + sample.wrong_constants, height, x, y, 0, 0, 0, generation_frame_};
+    float values[64]{};
+    std::memcpy(values, sizes, sizeof(sizes));
+    values[16] = sample.jitter_x;
+    values[17] = sample.jitter_y;
+    values[18] = 1.f;
+    values[19] = -1.f;
+    values[20] = static_cast<float>(x) / static_cast<float>(width);
+    values[21] = static_cast<float>(y) / static_cast<float>(height);
+    const D3D12_RANGE no_read{0, 0}, written{0, sizeof(values)};
+    void* mapped = nullptr;
+    CheckHr(constants->Map(0, &no_read, &mapped), "Map(FSR2 CBV)");
+    std::memcpy(mapped, values, sizeof(values));
+    constants->Unmap(0, &written);
+
+    const auto box = Pattern::Foreground(render_, frame);
+    const auto prior = Pattern::Foreground(render_, (generation_frame_ ? frame - 1 : frame));
+    const D3D12_RECT rect{LONG(box.left), LONG(box.top), LONG(box.right), LONG(box.bottom)};
+    const float sky[]{.25f, sample.green, .75f, 1.f}, moving[]{.875f, .625f, .125f, 1.f}, still[4]{};
+    const float delta[]{(float(prior.left) - float(box.left)) / float(x), 0.f, 0.f, 0.f};
+    list->ClearRenderTargetView(color_rtv_, sky, 0, nullptr);
+    list->ClearRenderTargetView(color_rtv_, moving, 1, &rect);
+    list->ClearRenderTargetView(motion_rtv_, still, 0, nullptr);
+    list->ClearRenderTargetView(motion_rtv_, delta, 1, &rect);
+    list->ClearDepthStencilView(dsv_, D3D12_CLEAR_FLAG_DEPTH, 1.f, 0, 0, nullptr);
+    list->ClearDepthStencilView(dsv_, D3D12_CLEAR_FLAG_DEPTH, .25f, 0, 1, &rect);
+    const auto move = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+      const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                           .Transition = {resource, 0, from, to}};
+      list->ResourceBarrier(1, &barrier);
+    };
+    move(color_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ);
+    move(motion_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ);
+    move(depth_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, READ);
+    list->SetDescriptorHeaps(1, views_.GetAddressOf());
+    list->SetComputeRootSignature(root_.Get());
+    list->SetComputeRootConstantBufferView(1, constants->GetGPUVirtualAddress());
+    const auto pass = [&](Step step, ID3D12Resource* output, UINT groups_x, UINT groups_y) {
+      move(output, READ, WRITE);
+      const auto table = 2 * turn + (step == SHARPEN);
+      list->SetPipelineState(shaders_[step].Get());
+      list->SetComputeRootDescriptorTable(0, {views_->GetGPUDescriptorHandleForHeapStart().ptr + table * table_stride_});
+      list->Dispatch(groups_x, groups_y, 1);
+    };
+    pass(MEASURE, exposure_.Get(), 1, 1);
+    move(exposure_.Get(), WRITE, READ);
+    pass(DILATE, dilated_.Get(), (x + 7) / 8, (y + 7) / 8);
+    move(dilated_.Get(), WRITE, READ);
+    auto* accumulated = history_[turn].Get();
+    pass(ACCUMULATE, accumulated, (width + 7) / 8, (height + 7) / 8);
+    move(accumulated, WRITE, READ);
+    pass(SHARPEN, output_.Get(), (width + 15) / 16 + sample.wrong_groups, (height + 15) / 16);
+    move(dilated_.Get(), READ, WRITE);
+    list->SetPipelineState(shaders_[AFTER].Get());
+    list->Dispatch(1, 1, 1);
+
+    move(output_.Get(), WRITE, COPY);
+    list->CopyResource(back, output_.Get());
+    move(output_.Get(), COPY, READ);
+    // The scene is sampled before sharpening; its actual delivered pixel comes
+    // from the swap chain. All samples retire with the existing source slot.
+    const auto pixel = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES state, UINT offset, UINT at, DXGI_FORMAT format) {
+      const D3D12_TEXTURE_COPY_LOCATION source{.pResource = resource,
+          .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
+      const D3D12_TEXTURE_COPY_LOCATION dest{.pResource = sample.buffer.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+          .PlacedFootprint = {.Offset = offset, .Footprint = {format, 1, 1, 1, STRIDE}}};
+      const D3D12_BOX point{at, at, 0, at + 1, at + 1, 1};
+      move(resource, state, COPY);
+      list->CopyTextureRegion(&dest, 0, 0, 0, &source, &point);
+      move(resource, COPY, state);
+    };
+    pixel(accumulated, READ, 0, 16, RGBA);
+    pixel(back, D3D12_RESOURCE_STATE_COPY_DEST, BLOCK, 16, RGBA);
+    pixel(dilated_.Get(), WRITE, 2 * BLOCK, 0, XY);
+    move(dilated_.Get(), WRITE, READ);
+    move(color_.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    move(motion_.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    move(depth_.Get(), READ, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    ++generation_frame_;
+    sample.pending = true;
+  }
+};
+
+}  // namespace nr::test::source

@@ -537,6 +537,7 @@ int RunSource(int argc, wchar_t** argv) {
     uint32_t fps = 60;
     uint32_t requested = 0;
     uint32_t seconds = 15;
+    auto fsr2 = EmbeddedFsr2::Mode::DISABLED;
     uint32_t frame_limit = 0;
     uint32_t camera_phase = UINT32_MAX;
     uint32_t switch_at = 0;
@@ -578,6 +579,9 @@ int RunSource(int argc, wchar_t** argv) {
         else if (name == L"hdr10") signal = Signal::HDR10;
         else if (name == L"scrgb") signal = Signal::SCRGB;
         else throw std::runtime_error("--signal sdr8|sdr10|hdr10|scrgb required");
+      } else if (option == L"--embedded-fsr2" || option == L"--fsr2-faults") {
+        Check(fsr2 == EmbeddedFsr2::Mode::DISABLED, "duplicate embedded FSR2 mode");
+        fsr2 = (option == L"--embedded-fsr2" ? EmbeddedFsr2::Mode::NORMAL : EmbeddedFsr2::Mode::FAULTS);
       } else if (option == L"--metadata-change-at") {
         metadata.change = number(1, 0xffffff);
       } else if (option == L"--metadata-clear-at") {
@@ -790,6 +794,10 @@ int RunSource(int argc, wchar_t** argv) {
     Check(dxgi_api || api == L"vk" || signal == Signal::SDR8, "wide signal requires DXGI or Vulkan");
     const bool scheduled = metadata.change != UINT32_MAX || metadata.clear != UINT32_MAX;
     Check((!scheduled && !metadata.disabled) || signal == Signal::HDR10, "metadata requires --signal hdr10");
+    const bool embedded_fsr2 = fsr2 != EmbeddedFsr2::Mode::DISABLED;
+    Check(!embedded_fsr2 || (api == L"dx12" && signal == Signal::SCRGB && !depth.enabled && !scene_fields && !still
+                             && !switch_at && abrupt_at == UINT32_MAX),
+          "embedded FSR2 requires one animated DX12 scRGB window with its own scene and a clean exit");
     Check(!scheduled || !metadata.disabled, "--no-metadata conflicts with scheduled metadata");
     Check(metadata.change == UINT32_MAX || metadata.change < metadata.clear, "metadata change must precede clear");
     const bool fixed_client = client.width || client.height || client_resize_at != UINT32_MAX;
@@ -994,7 +1002,7 @@ int RunSource(int argc, wchar_t** argv) {
       Check(dxgi != nullptr, "DXGI unavailable");
       if (api == L"dx12") {
         return std::make_unique<Dx12>(hwnd, (fixed_client || initial ? size : Size{}), requested, sync, signal, initial,
-                                      depth, scene_fields);
+                                      depth, scene_fields, fsr2);
       }
       auto version = DxgiSource::Api::DX10;
       if (api == L"dx10.1") version = DxgiSource::Api::DX10_1;
@@ -1104,6 +1112,9 @@ int RunSource(int argc, wchar_t** argv) {
       std::printf(",\"auto_resize_client\":true,\"wm_size_count\":%u,\"resize_window_style\":\"%s\"",
                   follow.notices, startup_resize_style ? "startup" : "current");
       if (resize_restore_at != UINT32_MAX) std::printf(",\"resize_restore_at\":%u", resize_restore_at);
+    }
+    if (embedded_fsr2) {
+      std::printf(",\"embedded_fsr2\":true,\"fsr2_faults\":%u", unsigned(fsr2 == EmbeddedFsr2::Mode::FAULTS));
     }
     if (idle_probe) {
       std::printf(",\"idle_probe\":true");
@@ -1708,6 +1719,10 @@ int RunSource(int argc, wchar_t** argv) {
       Check(std::fflush(csv.get()) == 0, "flush CSV");
     }
     const auto last_rendered = size;
+    EmbeddedFsr2::Counts fsr2_counts;
+    if (embedded_fsr2) {
+      fsr2_counts = static_cast<Dx12*>(renderer.get())->FinishFsr2();
+    }
     SceneFieldCounts fields;
     if (scene_fields) {
       if (api == L"vk") fields = static_cast<Vulkan*>(renderer.get())->SceneCounts();
@@ -1782,6 +1797,12 @@ int RunSource(int argc, wchar_t** argv) {
       if (depth.action != DepthAction::NONE) std::printf(",\"depth_action_frames\":%u", depth_actions);
       if (depth.ObserveViewport()) std::printf(",\"depth_closing_clears\":%u", closing_clears);
       if (depth.complementary) std::printf(",\"depth_complementary_frames\":%u", complementary_frames);
+    }
+    if (embedded_fsr2) {
+      std::printf(",\"fsr2_frames\":%u,\"fsr2_original\":%u,\"fsr2_changed\":%u,\"fsr2_wrong_groups\":%u,"
+                  "\"fsr2_wrong_constants\":%u,\"fsr2_resumed\":%u,\"fsr2_resumed_changed\":%u",
+                  fsr2_counts.frames, fsr2_counts.original, fsr2_counts.changed, fsr2_counts.wrong_groups,
+                  fsr2_counts.wrong_constants, fsr2_counts.resumed, fsr2_counts.resumed_changed);
     }
     std::printf(",\"occluded\":%u,\"quit\":%u,\"elapsed_s\":%.6f,\"mean_present_call_ms\":%.5f,",
                 occluded, static_cast<unsigned>(quit),
