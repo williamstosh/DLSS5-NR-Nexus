@@ -7623,12 +7623,22 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           return delivery.StampNativePair(capture.serial, capture.native_motion_source,
               capture.native_depth_source, 7, sequence, jitter);
         };
-        Check(!stamp(3, {.25f, -.125f}) && !stamp(4, {.625f, 0.f}) && !resolve().camera.available,
+        Check(!stamp(3, {.25f, -.125f}) && !stamp(4, {.625f, 0.f}) && !delivery.HasNativePair(7, 4),
               "late fits cannot promote a different SR capture or an invalid raster phase");
+        const auto unphased = resolve();
+        Check(unphased.camera.available && unphased.camera.domain == xefg::CameraDomain::SR_APPROXIMATION
+                  && unphased.camera.jitter_pixels == std::array{0.f, 0.f} && !delivery.game_motion_phase_known
+                  && !delivery.raster_jitter_uv && !unphased.shared_depth_policy && !unphased.relative_depth_device_scale
+                  && unphased.motion.texture == motion.Get() && unphased.depth.texture == depth.Get()
+                  && unphased.guides_fence == gpu.fence.Get() && unphased.guides_value == 8,
+              "normalized game motion and device depth need neither a fitted camera nor an SDK pair stamp");
         delivery.reconstructed_motion = true;
+        const auto reconstructed = resolve();
         Check(!delivery.HasGameMotion() && !stamp(4, {.25f, -.125f}) && !delivery.HasNativePair(7, 4)
-                  && !resolve().camera.available,
-              "a reconstructed texture cannot authorize native-only FG or an unrelated camera");
+                  && reconstructed.camera.available && reconstructed.camera.domain == xefg::CameraDomain::SR_APPROXIMATION
+                  && reconstructed.camera.jitter_pixels == std::array{0.f, 0.f}
+                  && reconstructed.motion.texture == motion.Get() && reconstructed.depth.texture == depth.Get(),
+              "reconstructed motion keeps the current game depth without claiming an SDK pair or an authored camera");
         delivery.reconstructed_motion = false;
         delivery.discovered_motion = true;
         Check(delivery.HasNativeMotion() && !delivery.HasGameMotion() && !stamp(4, {.25f, -.125f})
@@ -7690,7 +7700,10 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         window.standalone_explicit_camera = previous_camera;
       }
       delivery.native_motion_source = 0;
-      Check(!resolve().camera.available, "unproven native motion cannot reuse a camera receipt");
+      const auto unmatched = resolve();
+      Check(unmatched.camera.available && unmatched.camera.domain == backend::standalone_xefg::CameraDomain::SR_APPROXIMATION
+                && unmatched.camera.view[12] != .2f && unmatched.camera.jitter_pixels == std::array{0.f, 0.f},
+            "a different motion source can use the virtual camera but cannot reuse authored constants");
       delivery.native_motion_source = capture.native_motion_source;
       pair.current.region = {2, 1, 4, 6};
       Check(!native::StandaloneStreamlineCamera(window, &capture, application_color.Get()),
@@ -7699,7 +7712,17 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       proof->constants->projection[11] = 0.f;
       Check(!resolve().camera.available, "an unsupported real projection cannot inherit a virtual camera");
       window.standalone_explicit_camera = {};
-      Check(!resolve().camera.available, "synthetic depth alone cannot supply the missing game raster phase");
+      const auto unphased_plane = resolve();
+      Check(unphased_plane.camera.available && unphased_plane.camera.jitter_pixels == std::array{0.f, 0.f}
+                && unphased_plane.camera.domain == backend::standalone_xefg::CameraDomain::SR_APPROXIMATION
+                && unphased_plane.motion.texture == motion.Get() && unphased_plane.depth.texture == depth.Get()
+                && unphased_plane.shared_depth_policy == backend::DepthPolicy::FIXED_PLANE
+                && unphased_plane.estimate_reference_sequence == 3 && unphased_plane.relative_depth_device_scale
+                && !delivery.raster_jitter_uv && !delivery.HasNativePair(7, 4),
+            "normalized motion can use shared depth without inventing a measured game phase");
+      pair.continuous = false;
+      Check(!resolve().camera.available, "synthetic depth still requires this motion's reference frame");
+      pair.continuous = true;
       delivery.raster_jitter_uv = std::array{.25f / width, -.125f / height};
       const auto phased = resolve();
       using VirtualCamera = backend::standalone_xefg_camera::VirtualCamera;
@@ -7712,7 +7735,10 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                 && std::abs(*phased.relative_depth_device_scale - plane) < 1e-5f,
             "real motion keeps its own phase and the virtual projection maps only the missing depth");
       delivery.raster_jitter_uv = std::array{.625f / width, 0.f};
-      Check(!resolve().camera.available, "invalid game phase cannot qualify the virtual camera");
+      const auto outside = resolve();
+      Check(outside.camera.available && outside.camera.jitter_pixels == std::array{0.f, 0.f}
+                && outside.motion.texture == motion.Get() && !delivery.game_motion_phase_known,
+            "an out-of-range offset cannot replace de-jittered motion or reach the SDK");
       delivery.raster_jitter_uv.reset();
       constexpr std::array identity_view{1.f, 0.f, 0.f, 0.f,
                                          0.f, 1.f, 0.f, 0.f,

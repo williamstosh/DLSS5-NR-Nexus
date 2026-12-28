@@ -1117,6 +1117,13 @@ struct PresentStream {
     temporal_backend::AmdAnalysisUse amd_analysis;
     uint64_t application_sequence = 0;
     scene_feed::Source scene_motion = scene_feed::Source::NONE, scene_depth = scene_feed::Source::NONE;
+    struct GuideOwner {
+      ID3D12Fence* fence = nullptr;
+      uint64_t value = 0;
+      bool standalone = false;
+    };
+    GuideOwner xefg_motion, xefg_depth;
+    bool xefg_bridge = false;
   } prepared_fg_motion;
   int64_t temporal_external_input_ns = 0;
   fg::xefg::SourceTemporalIdentity temporal_external_input_owner;

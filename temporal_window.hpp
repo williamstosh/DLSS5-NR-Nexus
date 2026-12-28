@@ -691,7 +691,7 @@ inline void ObserveStandaloneGuides(PresentStream& stream) {
 template <typename Submit>
 inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::FrameDx12* frame,
     const PresentGuideSet* capture, const scene_feed::dx11::ue4::Fields* scene,
-    bool allow_scene_motion, bool force_flow, const Submit& submit, bool video_nr = false) {
+    bool allow_scene_motion, bool force_flow, const Submit& submit) {
   if (bridge.context_native == nullptr) return false;
   const bool ordered = capture && capture->dx11_ordered_sr_output;
   auto* motion = (capture && (!ordered || capture->dx11_ordered_motion) ? capture->motion11 : nullptr);
@@ -711,10 +711,7 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
   if (force_flow) {
     motion = nullptr;
   }
-  const bool xefg = stream->temporal_frontend
-      && stream->temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
   const bool scene_motion = !motion && allow_scene_motion && !force_flow && scene && scene->motion
-      && (!xefg || XeFGScenePhaseSupported(*scene) || (video_nr && scene->discovered_motion))
       && !frame->reset && !stream->temporal_game_reset && stream->temporal_source.pair.continuous;
   const bool discovered = !depth && scene && scene->depth;
   if (scene_motion) {
@@ -853,8 +850,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         && (!share_with_nr || native_guides == nullptr || native_guides->serial != request.partial_capture)) return;
     const bool native_only = !TemporalGuideEstimationEnabled();
     const bool video_nr = video_guides && video::OwnsNr();
-    const auto* scene = native_only && !video_nr ? nullptr : StandaloneSceneFieldsDx11(stream);
-    const bool audited_motion = scene && scene->motion && scene->discovered_motion && pair.continuous && !stream.temporal_game_reset;
+    const auto* scene = StandaloneSceneFieldsDx11(stream);
     if (native_only && !native_guides && !scene) return;
     if (native_guides != nullptr && native_guides->dx11_ordered_sr_output) share_with_nr = false;
     const bool xefg = fg_guides && standalone_xefg_frontend.load(std::memory_order_acquire) == stream.temporal_frontend;
@@ -873,10 +869,6 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
         .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
     const bool force_flow = PreferEstimatedMotion();
-    // NR can use a complete de-jittered field even when XeFG needs a
-    // separate flow estimate because the game never exposed its phase.
-    const bool phase_fallback = !force_flow && xefg && video_nr && audited_motion && !XeFGScenePhaseSupported(*scene)
-        && (!native_guides || !native_guides->motion11);
     const auto submit = [&] {
       if (video_guides && !fg_guides && !native_only && !native_guides && !share_with_nr
           && sr::video::passes_before.load() == 0
@@ -890,7 +882,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           (virtual_view ? nullptr : &kStandaloneCameraShader), nullptr, RequestedAmdAnalysisSettings(),
           &kStandaloneSdkDepthShader, nullptr, false, share_with_nr || video_guides, RequestedTemporalDepthPolicy(),
           /*snapshot_for_xefg=*/false, /*early_camera_completion=*/!virtual_view, native_only,
-          nullptr, nullptr, phase_fallback, {}, video_nr);
+          nullptr, nullptr, false, {}, video_nr);
     };
     const auto bind_motion = [&](ID3D12Resource* motion, const FeatureState& contract) {
       if (motion == nullptr) return;
@@ -916,9 +908,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     auto* native_depth11 = (native_guides != nullptr && (!ordered || native_guides->dx11_ordered_depth)
         ? native_guides->depth11 : nullptr);
     const bool captured_pair = native_motion11 != nullptr && native_depth11 != nullptr
-        && native_guides->dx11_full_sr_output && native_guides->contract.has_jitter
-        && native_guides->native_motion_source != 0 && native_guides->native_depth_source != 0;
-    if (native_only && !video_nr && !captured_pair) return;
+        && native_guides->dx11_full_sr_output;
     const bool sr_fields = native_guides && native_guides->dx11_full_sr_output && (native_motion11 || native_depth11);
     const auto& observed = stream.standalone_camera_frames[request.sequence % stream.standalone_camera_frames.size()];
     const bool current_depth_view = observed && observed->frame
@@ -929,7 +919,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         || (sr_fields && (native_depth11 || !current_depth_view))) {
       const auto* capture = (sr_fields ? native_guides : nullptr);
       if (!ReadStandaloneFieldsDx11(&stream, &frame, capture, scene, fg_guides || video_nr,
-                                    force_flow, submit, video_nr)
+                                    force_flow, submit)
           && !native_only && submit()) {
         ObserveStandaloneGuides(stream);
       }
@@ -3391,6 +3381,62 @@ inline bool FillTemporalWindowFrame(
   return frame->enabled || observed_media;
 }
 
+// The two submissions may carry complementary fields for the same
+// application. Keep a complete packet if it already owns both best fields.
+inline void SelectStandaloneFgFields(temporal_backend::client::Delivery*& motion, temporal_backend::client::Delivery*& depth,
+                                     temporal_backend::client::Delivery& other, uint64_t epoch, uint64_t sequence, bool force_flow) {
+  using namespace temporal_backend;
+  if (!motion->HasGuides(epoch, sequence) || !other.HasGuides(epoch, sequence)
+      || !motion->context || !other.context || motion->context->device != other.context->device
+      || motion->guides.width != other.guides.width || motion->guides.height != other.guides.height) return;
+  const auto motion_rank = [force_flow](const client::Delivery& packet) {
+    if (!packet.guides.motion_ready || !packet.guides.motion || packet.motion_source == MotionSourceDx12::UNAVAILABLE) return 0;
+    if (packet.motion_source != MotionSourceDx12::NATIVE) return 1;
+    if (force_flow) return 0;
+    if (packet.reconstructed_motion) return 2;
+    return packet.discovered_motion ? 3 : 4;
+  };
+  const auto depth_rank = [](const client::Delivery& packet) {
+    if (!packet.guides.depth_ready || !packet.guides.depth) return 0;
+    if (!packet.native_depth) return packet.depth_policy ? 1 : 0;
+    if (!packet.native_depth_convention_known) return 0;
+    return packet.discovered_depth ? 2 : 3;
+  };
+  const int m = motion_rank(other) - motion_rank(*motion);
+  const int d = depth_rank(other) - depth_rank(*depth);
+  if (m > 0 || (d > 0 && m == 0)) motion = &other;
+  if (d > 0 || (m > 0 && d == 0)) depth = &other;
+}
+
+// Only the two selected fields are combined. The original submissions,
+// their fences and the complete-pair receipts remain with their owners.
+inline void BindStandaloneFgDepth(temporal_backend::client::Delivery& packet, const temporal_backend::client::Delivery& depth) {
+  packet.guides.depth = depth.guides.depth;
+  packet.guides.depth_ready = depth.guides.depth_ready;
+  packet.native_depth = depth.native_depth;
+  packet.native_depth_inverted = depth.native_depth_inverted;
+  packet.native_depth_convention_known = depth.native_depth_convention_known;
+  packet.native_depth_source = depth.native_depth_source;
+  packet.discovered_depth = depth.discovered_depth;
+  packet.depth_binding = depth.depth_binding;
+  packet.depth_policy = depth.depth_policy;
+  // Each producer marks the fields it can deliver. A reader's history
+  // reset still restarts interpolation when the other field is reused.
+  packet.reset |= depth.reset;
+  packet.xefg_snapshot.reset();
+  packet.native_pair_capture = 0;
+}
+
+// FSR's window retains the color fence. Reuse an additional DX12 packet
+// only when it is ordered on the same queue as the original guide reader.
+inline bool SameFgGuideQueue12(const PresentStream& stream) {
+  const auto* queue = stream.standalone_submission.queue.Get();
+  if (!queue || stream.standalone_guides.fence.Get() != stream.standalone_submission.fence.Get()) return false;
+  const auto* late = stream.temporal_delivery.fence.Get();
+  return late && ((late == stream.temporal_nr_submission.fence.Get() && queue == stream.temporal_nr_submission.queue.Get())
+      || (late == present_ring.fence && queue == present_ring.queue));
+}
+
 inline bool PrepareIndependentWindow(
     IDXGISwapChain4* chain, const temporal_backend::Dx11SourceFrame* bridge_frame, temporal_backend::WindowFrameDx12* frame,
     const temporal_dxgi::Dx12SourceFrame* source_frame = nullptr,
@@ -3645,23 +3691,19 @@ inline bool PrepareIndependentWindow(
       && video_edit == nullptr && !delivery->native_depth && !delivery->HasNativeMotion() && !delivery->reconstructed_motion;
   const bool force_flow = !game_input && PreferEstimatedMotion();
   if (game_input || use_scene_estimate || prefer_early_native || equivalent_early_native
-      || (standalone_xefg && delivery->HasSceneMotion() && stream.scene_fields
-          && !XeFGScenePhaseSupported(*stream.scene_fields))
       || (force_flow && (delivery->HasNativeMotion() || delivery->reconstructed_motion))
       || !delivery->HasGuides(stream.temporal_epoch, sequence)) {
     delivery = &stream.standalone_guides;
   }
   std::optional<temporal_backend::client::Delivery> flow;
-  const bool phase_fallback = standalone_xefg && !game_input && delivery->HasSceneMotion()
-      && stream.scene_fields && !XeFGScenePhaseSupported(*stream.scene_fields);
-  if ((force_flow || phase_fallback) && delivery->HasGuides(stream.temporal_epoch, sequence)
+  if (force_flow && delivery->HasGuides(stream.temporal_epoch, sequence)
       && (delivery->HasNativeMotion() || delivery->reconstructed_motion)) {
     flow = stream.standalone_submission.EstimatedMotion(*delivery);
     if (!flow) return false;
     delivery = &*flow;
   }
   const bool native_only = game_input || !TemporalGuideEstimationEnabled();
-  if (native_only && !delivery->HasNativePair(stream.temporal_epoch, sequence)) return false;
+  if (game_input && !delivery->HasGuides(stream.temporal_epoch, sequence)) return false;
   if (!native_only && bridge_frame != nullptr && bridge_frame->pre_effects_color != nullptr
       && stream.temporal_source_new && !delivery->HasGuides(stream.temporal_epoch, sequence)) {
     // FG-only analysis reads the earlier scene snapshot, not the finished
@@ -3679,6 +3721,24 @@ inline bool PrepareIndependentWindow(
                                         nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader,
                                         nullptr, false, false, RequestedTemporalDepthPolicy());
   }
+  auto* motion_owner = delivery;
+  auto* depth_owner = delivery;
+  std::optional<temporal_backend::client::Delivery> mixed;
+  // XeFG carries both fences. DX11's private reads and FSR already
+  // share the bridge queue, including the late NR recording.
+  if (!game_input && !flow && (standalone_xefg || (bridge_frame ? matches(bridge_frame)
+                                                               : matches(source_frame) && SameFgGuideQueue12(stream)))) {
+    auto& other = (delivery == &stream.standalone_guides ? stream.temporal_delivery : stream.standalone_guides);
+    SelectStandaloneFgFields(motion_owner, depth_owner, other, stream.temporal_epoch, sequence, force_flow);
+    delivery = motion_owner;
+    if (motion_owner != depth_owner) {
+      delivery = &mixed.emplace(*motion_owner);
+      BindStandaloneFgDepth(*delivery, *depth_owner);
+    }
+  }
+  if (!TemporalGuideEstimationEnabled()
+      && (delivery->motion_source != temporal_backend::MotionSourceDx12::NATIVE
+          || !delivery->native_depth || !delivery->native_depth_convention_known)) return false;
   const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame, standalone_xefg, !standalone_xefg);
   apply_video_edit();
   if (prepared && frame->enabled && !standalone_xefg) {
@@ -3838,6 +3898,14 @@ inline bool PrepareIndependentWindow(
         .amd_analysis = delivery->amd_analysis, .application_sequence = stream.application_sequence,
         .scene_motion = StandaloneMotionSource(*delivery),
         .scene_depth = (frame->depth ? StandaloneDepthSource(*delivery) : scene_feed::Source::PLANE)};
+    if (standalone_xefg && !game_input && !flow) {
+      const auto owner = [&](const auto* packet) {
+        return PresentStream::PreparedFgMotion::GuideOwner{packet->fence.Get(), packet->value, packet == &stream.standalone_guides};
+      };
+      stream.prepared_fg_motion.xefg_motion = owner(motion_owner);
+      stream.prepared_fg_motion.xefg_depth = owner(depth_owner);
+      stream.prepared_fg_motion.xefg_bridge = bridge_frame != nullptr;
+    }
   }
   return prepared && (frame->enabled || frame->media.observed_timing);
 }
@@ -4574,21 +4642,51 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         use(frame->nr_edited && inputs->hudless.texture ? input.edited_ui : input.ui, &inputs->ui);
       }
     }
-    const auto& primary = (!converted && matches(state.temporal_delivery) ? state.temporal_delivery : standalone);
-    const auto flow = (!converted && !matches(primary) && primary.HasNativeMotion()
-        ? state.standalone_submission.EstimatedMotion(primary) : std::nullopt);
-    const auto& delivery = (flow && matches(*flow) ? *flow : primary);
+    const auto& prepared = state.prepared_fg_motion;
+    const auto* selected = (!converted && matches(state.temporal_delivery) ? &state.temporal_delivery : &standalone);
+    std::optional<client::Delivery> mixed;
+    const bool issued = prepared.xefg_motion.fence && prepared.epoch == frame->source_epoch
+        && prepared.sequence == frame->source_sequence;
+    if (issued) {
+      const auto resolve_owner = [&](const auto& owner) -> const client::Delivery* {
+        const auto& packet = owner.standalone ? standalone : state.temporal_delivery;
+        if (!packet.context || packet.fence.Get() != owner.fence || packet.value != owner.value
+            || !packet.HasGuides(frame->source_epoch, frame->source_sequence)) return nullptr;
+        return &packet;
+      };
+      const auto* motion = resolve_owner(prepared.xefg_motion);
+      const auto* depth = resolve_owner(prepared.xefg_depth);
+      if (converted || !motion || !depth || motion->guides.motion != frame->motion || depth->guides.depth != frame->depth) return;
+      selected = motion;
+      if (motion != depth) {
+        selected = &mixed.emplace(*motion);
+        BindStandaloneFgDepth(*mixed, *depth);
+        inputs->depth.producer_fence = depth->fence.Get();
+        inputs->depth.producer_value = depth->value;
+      }
+    }
+    const auto flow = (!converted && !matches(*selected) && selected->HasNativeMotion()
+        ? state.standalone_submission.EstimatedMotion(*selected) : std::nullopt);
+    const auto& delivery = (flow && matches(*flow) ? *flow : *selected);
     const bool shared_estimate = matches(delivery) && delivery.depth_policy && !delivery.native_depth;
     const auto& pair = state.temporal_source.pair;
     const bool scene_depth12 = state.MatchesSceneDepth12(delivery, frame->source_epoch, frame->source_sequence);
     const auto* scene = (delivery.HasSceneMotion() || (delivery.discovered_depth && !scene_depth12)
         ? StandaloneSceneFieldsDx11(state) : nullptr);
-    if (delivery.HasSceneMotion() && (!scene || !scene->motion || !pair.continuous
-        || delivery.discovered_motion != scene->discovered_motion || !XeFGScenePhaseSupported(*scene))) return;
-    if (delivery.discovered_depth && !scene_depth12 && (!scene || !scene->depth || !delivery.native_depth_inverted
-        || !delivery.native_depth_convention_known || delivery.native_depth_source
-            != StandaloneDepthIdentity(reinterpret_cast<uint64_t>(scene->depth.Get())))) return;
-    const bool shared_depth_with_supplied_motion = shared_estimate && (delivery.HasNativeMotion() || delivery.reconstructed_motion);
+    if (delivery.HasSceneMotion()) {
+      if (!pair.continuous || !pair.previous.source.sequence) return;
+      // The fenced DX11 delivery owns the normalized guides. The observer
+      // may have retired its originals before the presenter asks for them.
+      if (scene && (!scene->motion || delivery.discovered_motion != scene->discovered_motion)) scene = nullptr;
+    }
+    if (delivery.discovered_depth && !scene_depth12) {
+      if (!delivery.native_depth_inverted || !delivery.native_depth_convention_known || !delivery.native_depth_source) return;
+      if (!scene || !scene->depth || delivery.native_depth_source != StandaloneDepthIdentity(reinterpret_cast<uint64_t>(scene->depth.Get()))) {
+        if (!delivery.HasSceneMotion() && !(issued && prepared.xefg_bridge)) return;
+        scene = nullptr;
+      }
+    }
+    const bool shared_depth_with_supplied_motion = shared_estimate && delivery.motion_source == MotionSourceDx12::NATIVE;
     if (shared_estimate && (frame->motion == nullptr || frame->depth == nullptr || !delivery.guides.motion_ready
         || !delivery.guides.depth_ready || !pair.continuous || pair.previous.source.sequence == 0)) return;
     if (!shared_depth_with_supplied_motion && shared_estimate) {
@@ -4636,7 +4734,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     state.standalone_depth_sources[frame->source_sequence % state.standalone_depth_sources.size()] = {
         .frame = {frame->source_epoch, frame->source_sequence},
         .producer = producer,
-        .resource = (delivery.native_depth ? delivery.native_depth_source : 0)};
+        .resource = (delivery.native_depth && !mixed ? delivery.native_depth_source : 0)};
     inputs->guides_fence = delivery.fence.Get();
     inputs->guides_value = delivery.value;
     namespace camera_source = standalone_camera_source;
@@ -4656,7 +4754,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       state.standalone_camera_samples_epoch = frame->source_epoch;
       state.standalone_camera_samples_sequence = 0;
     }
-    if (!explicit_camera && !delivery.context->native_only && module.read_camera_samples != nullptr) {
+    if (!explicit_camera && !mixed && !delivery.context->native_only && module.read_camera_samples != nullptr) {
       CameraSamplesDx12 completed;
       if (module.read_camera_samples(producer, frame->source_epoch, frame->source_sequence, &completed)
           && completed.current.epoch == frame->source_epoch && completed.previous.epoch == frame->source_epoch
@@ -4705,8 +4803,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         || delivery.motion_source == MotionSourceDx12::NV_ESTIMATED;
     const bool estimated_with_depth = estimated_motion && delivery.native_depth && delivery.native_depth_convention_known
         && delivery.native_depth_source != 0 && pair.continuous && pair.previous.source.sequence != 0;
-    const bool game_motion_with_phase = shared_depth_with_supplied_motion && delivery.HasGameMotion()
-        && delivery.raster_jitter_uv.has_value();
+    const bool supplied_motion_with_depth = delivery.motion_source == MotionSourceDx12::NATIVE && delivery.native_depth
+        && delivery.native_depth_convention_known && delivery.guides.motion_ready && delivery.guides.depth_ready;
     if (explicit_camera || observed_camera) {
       const auto& view = (explicit_camera ? explicit_receipt->constants->view : state.standalone_camera->view);
       const auto& projection = (explicit_camera ? explicit_receipt->constants->projection : state.standalone_camera->projection);
@@ -4730,11 +4828,9 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       camera.reset_history = explicit_camera && explicit_receipt->constants->reset;
       inputs->camera_read.stage = CameraReadStageDx12::READY;
       camera_ready = true;
-    } else if (scene || estimated_with_depth || game_motion_with_phase
-        || delivery.HasNativePair(frame->source_epoch, frame->source_sequence)) {
-      // Screen-space game vectors keep their measured raster phase even
-      // when only depth is synthetic. Use the same stable camera domain
-      // until an authored or CPU-validated scene camera is available.
+    } else if (estimated_with_depth || shared_depth_with_supplied_motion || supplied_motion_with_depth) {
+      // The matched guide output is already in screen space. Keep the
+      // approximation independent of camera fitting and SDK pair ownership.
       std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, camera.view);
       if (scene && scene->camera_known) {
         // The validated UE4 projection is already reverse-Z and unjittered.
@@ -4755,8 +4851,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       inputs->camera.domain = (estimated_motion ? standalone_xefg::CameraDomain::ESTIMATED_GUIDES
                                                : standalone_xefg::CameraDomain::SR_APPROXIMATION);
       camera_ready = true;
-    } else if (shared_depth_with_supplied_motion || (delivery.native_depth && !delivery.native_depth_convention_known)) {
-      // Synthetic D cannot calibrate the real camera paired with native motion.
+    } else if (delivery.native_depth && !delivery.native_depth_convention_known) {
       inputs->camera_read.stage = CameraReadStageDx12::CPU_SOURCE_UNAVAILABLE;
     } else if (module.read_camera_with_device_depth != nullptr) {
       camera_ready = module.read_camera_with_device_depth(producer, frame->source_epoch, frame->source_sequence,
@@ -4782,13 +4877,13 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       // This copy already contains normalized device depth. Only the
       // synthetic-depth path above requires relative depth conversion.
       if (scene_depth12) inputs->early_guides = delivery.xefg_snapshot;
-    } else if (delivery.discovered_depth && delivery.game_motion_phase_known && delivery.HasGameMotion()) {
+    } else if (delivery.game_motion_phase_known && delivery.HasGameMotion()) {
       jitter = delivery.native_jitter_pixels;
     } else if (scene && XeFGScenePhaseSupported(*scene)) {
       jitter = std::array{scene->jitter_x, scene->jitter_y};
     } else if (delivery.native_pair_capture != 0) {
       jitter = delivery.native_jitter_pixels;
-    } else if (game_motion_with_phase) {
+    } else if (shared_depth_with_supplied_motion && delivery.HasGameMotion() && delivery.raster_jitter_uv) {
       const auto& phase = *delivery.raster_jitter_uv;
       jitter = std::array{phase[0] * static_cast<float>(width), phase[1] * static_cast<float>(height)};
     } else if (current_view && current_view->frame == standalone_xefg_camera::FrameId{camera.epoch, camera.sequence}
@@ -4799,8 +4894,12 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       jitter = std::array{.5f * (*view.jitter_ndc)[0] * view.surface.viewport.width,
                           -.5f * (*view.jitter_ndc)[1] * view.surface.viewport.height};
     }
-    if (!jitter && delivery.discovered_depth && delivery.HasGameMotion()) return;
-    if (jitter && std::ranges::any_of(*jitter, [](float value) { return !std::isfinite(value) || std::abs(value) > .5f; })) return;
+    if (!jitter || std::ranges::any_of(*jitter, [](float value) { return !std::isfinite(value) || std::abs(value) > .5f; })) {
+      // Independent XeFG runs without JITTERED_MV. Zero is an SDK offset
+      // for the de-jittered UV field, never a measured game phase.
+      if (delivery.motion_source == MotionSourceDx12::NATIVE) jitter = std::array{0.f, 0.f};
+      else if (jitter) return;
+    }
     if (shared_depth_with_supplied_motion) {
       const auto depth_scale = standalone_xefg_camera::internal::RelativeDeviceDepthScale(camera.projection);
       if (!jitter || !depth_scale) return;
