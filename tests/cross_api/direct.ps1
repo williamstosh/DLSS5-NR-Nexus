@@ -9,6 +9,9 @@ param(
     [switch]$ExplicitBufferSize,
     [switch]$EmbeddedFsr2,
     [switch]$Fsr2Faults,
+    # Timed thirds: FSR2, spatial-only with the same sharpening PSO and UAV,
+    # then FSR2 with a fresh output allocation. See capture.json/fsr2_samples.
+    [switch]$Fsr2SourceSwitch,
     [switch]$Fsr2Snorm,
     [switch]$Fsr2Typeless,
     [switch]$Fsr2Rgba,
@@ -98,7 +101,7 @@ if ($ExplicitBufferSize) {
 }
 if ($Vendor) { $arguments += @('--vendor',$Vendor.ToLowerInvariant()) }
 if ($VSync) { $arguments += @('--vsync',$VSync.ToLowerInvariant()) }
-if (($Fsr2Faults -or $ExpectFsr2Replacement -or $Fsr2Snorm) -and !$EmbeddedFsr2) {
+if (($Fsr2Faults -or $Fsr2SourceSwitch -or $ExpectFsr2Replacement -or $Fsr2Snorm) -and !$EmbeddedFsr2) {
     throw 'Use -EmbeddedFsr2 for FSR2 checks.'
 }
 if (($Fsr2Typeless -or $Fsr2Rgba) -and !$Fsr2Snorm) { throw 'Use -Fsr2Snorm for signed vector layout variants.' }
@@ -106,6 +109,7 @@ if ($EmbeddedFsr2) {
     if (!$Signal) { $Signal = 'scrgb' }
     if ($Api -ne 'dx12' -or $Signal -notin 'scrgb','sdr8') { throw 'Embedded FSR2 uses DX12 scRGB or SDR8.' }
     $arguments += $(if ($Fsr2Faults) { '--fsr2-faults' } else { '--embedded-fsr2' })
+    if ($Fsr2SourceSwitch) { $arguments += '--fsr2-source-switch' }
     if ($Fsr2Snorm) {
         $motionLayout = if ($Fsr2Rgba) { 'rgba' } else { 'rg' }
         if ($Fsr2Typeless) { $motionLayout += '-typeless' }
@@ -326,6 +330,24 @@ try {
         if ($Fsr2Faults -and (!$last.fsr2_wrong_groups -or !$last.fsr2_wrong_constants -or !$last.fsr2_resumed)) {
             throw 'Missing FSR2 fault or resumption frames. Allow at least 48 frames.'
         }
+        if ($Fsr2SourceSwitch) {
+            $segments = @($events | Where-Object event -CEQ 'fsr2_segment')
+            if (!$first.fsr2_source_switch -or $segments.Count -ne 3 -or
+                ($segments.source -join ',') -cne 'fsr2,spatial,fsr2_restored' -or
+                ($segments.output_allocation -join ',') -ne '1,1,2' -or
+                ($segments | Measure-Object frames -Sum).Sum -ne $last.frames -or
+                ($segments | Measure-Object changed -Sum).Sum -ne $last.fsr2_changed -or
+                $segments[1].changed -or
+                ($ExpectFsr2Replacement -and (!$segments[0].changed -or !$segments[2].changed))) {
+                throw 'Unexpected FSR2 sources, output allocation, spatial overwrite or missing replacement.'
+            }
+            foreach ($segment in $segments) {
+                if (!$segment.frames -or $segment.original + $segment.changed -ne $segment.frames -or
+                    !$segment.begin_qpc -or $segment.end_qpc -le $segment.begin_qpc) {
+                    throw 'Missing a completed FSR2 source segment.'
+                }
+            }
+        }
         if ($ExpectFsr2Replacement) {
             if (!$last.fsr2_changed -or ($Fsr2Faults -and !$last.fsr2_resumed_changed)) {
                 throw 'The expected FSR2 replacement or its recovery did not reach the back buffer.'
@@ -354,6 +376,15 @@ try {
             !$captured.presentmon.chain -or !$captured.presentmon.displayed -or
             ($captured.end_qpc - $captured.start_qpc) -ne ($first.qpc_frequency * $CaptureSeconds)) {
             throw 'Missing verified physical chain for the direct fixture.'
+        }
+        if ($Fsr2SourceSwitch -and $DevControl) {
+            foreach ($segment in $segments) {
+                $samples = @($captured.fsr2_samples | Where-Object source -CEQ $segment.source)
+                if ($samples.Count -ne 2 -or $samples[0].begin_qpc -lt $segment.begin_qpc -or
+                    $samples[1].end_qpc -gt $segment.end_qpc -or $samples[0].end_qpc -ge $samples[1].begin_qpc) {
+                    throw "Missing in-segment DEV evidence for $($segment.source). Check warmup and -Seconds."
+                }
+            }
         }
         if ($VfgTrace -and (!$captured.vfg_trace.verified -or
             $captured.vfg_trace.chain -ne $captured.presentmon.chain -or

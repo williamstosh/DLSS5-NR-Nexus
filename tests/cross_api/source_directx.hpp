@@ -749,6 +749,8 @@ class Dx12 final : public DxgiRenderer {
     }
   }
 
+  void SetFsr2Segment(uint32_t segment) { fsr2_->SetSegment(segment); }
+
   EmbeddedFsr2::Counts FinishFsr2() {
     Wait(serial_);
     for (UINT i = 0; i < slots_.size(); ++i) {

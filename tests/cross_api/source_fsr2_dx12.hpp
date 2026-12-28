@@ -23,7 +23,7 @@ namespace nr::test::source {
 // pass inherits the table and CBV and reports the current history and jitter.
 class EmbeddedFsr2 {
   using Resource = Microsoft::WRL::ComPtr<ID3D12Resource>;
-  enum Step { MEASURE, DILATE, ACCUMULATE, SHARPEN, AFTER, COUNT };
+  enum Step : UINT { MEASURE, DILATE, ACCUMULATE, SHARPEN, AFTER, SPATIAL, COUNT };
   static constexpr auto RGBA = DXGI_FORMAT_R16G16B16A16_FLOAT;
   static constexpr auto XY = DXGI_FORMAT_R16G16_FLOAT;
   static constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -36,6 +36,7 @@ class EmbeddedFsr2 {
   struct Sample {
     Resource buffer;
     uint32_t frame = 0;
+    uint32_t segment = 0;
     float green = 0, jitter_x = 0, jitter_y = 0, motion_x = 0;
     bool pending = false, wrong_groups = false, wrong_constants = false, resumed = false;
   };
@@ -43,7 +44,7 @@ class EmbeddedFsr2 {
   Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
   std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, COUNT> shaders_;
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> views_, colors_, depths_;
-  Resource color_, motion_, depth_, dilated_, exposure_, history_[2], output_;
+  Resource color_, motion_, depth_, dilated_, exposure_, history_[2], output_, restored_output_;
   std::array<Sample, 2> samples_;
   D3D12_CPU_DESCRIPTOR_HANDLE color_rtv_{}, motion_rtv_{}, dsv_{};
   UINT table_stride_ = 0;
@@ -51,15 +52,20 @@ class EmbeddedFsr2 {
   Size output_size_;
   DXGI_FORMAT output_format_;
   uint32_t generation_frame_ = 0;
+  uint32_t segment_ = 0;
   bool faults_ = false, snorm_ = false;
 
  public:
   struct Mode {
-    bool enabled = false, faults = false;
+    bool enabled = false, faults = false, source_switch = false;
     DXGI_FORMAT motion_resource = XY, motion_view = XY;
   };
 
   struct Counts {
+    struct Segment {
+      uint32_t frames = 0, changed = 0;
+    };
+    std::array<Segment, 3> segments{};
     uint32_t snorm_frames = 0;
     uint32_t frames = 0, original = 0, changed = 0, wrong_groups = 0, wrong_constants = 0, resumed = 0, resumed_changed = 0;
   };
@@ -104,6 +110,9 @@ class EmbeddedFsr2 {
         float4 prior = frameIndex ? accumulatedIn[id.xy] : float4(0, 0, 0, 0);
         accumulated[id.xy] = colour[at] + (prior + dilatedIn[at].x + depth[at]) * 1e-30;
       }
+      [numthreads(8, 8, 1)] void SpatialCS(uint3 id : SV_DispatchThreadID) {
+        accumulated[id.xy] = colour[id.xy * uint2(renderSize) / uint2(displaySize)];
+      }
       [numthreads(16, 16, 1)] void SharpenCS(uint3 id : SV_DispatchThreadID) {
         float4 value = accumulatedIn[id.xy];
         output[id.xy] = all(id.xy < 32) ? value.bgra : value;
@@ -112,8 +121,8 @@ class EmbeddedFsr2 {
         dilated[id.xy] = jitter + float2(accumulatedIn[id.xy].g, 0);
       }
     )";
-    constexpr const char* ENTRIES[COUNT] = {"MeasureCS", "DilateCS", "AccumulateCS", "SharpenCS", "AfterCS"};
-    for (UINT i = 0; i < COUNT; ++i) {
+    constexpr const char* ENTRIES[COUNT] = {"MeasureCS", "DilateCS", "AccumulateCS", "SharpenCS", "AfterCS", "SpatialCS"};
+    for (UINT i = 0; i < (mode.source_switch ? COUNT : SPATIAL); ++i) {
       Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
       const auto hr = D3DCompile(CODE, sizeof(CODE) - 1, "embedded_fsr2", nullptr, nullptr, ENTRIES[i],
                                  "cs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors);
@@ -148,9 +157,12 @@ class EmbeddedFsr2 {
     }
     // Write the actual swap-chain format in the final pass, with no conversion on the copy.
     output_ = texture(output_format_, size, UAV, READ);
+    // Keep the old allocation alive so that resumed SR cannot reuse its identity.
+    if (mode.source_switch) restored_output_ = texture(output_format_, size, UAV, READ);
     Check(output_->GetDesc().Format == output_format_, "unexpected FSR2 output texture format");
 
-    const D3D12_DESCRIPTOR_HEAP_DESC views{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 4 * TABLE,
+    const UINT tables = mode.source_switch ? 8u : 4u;
+    const D3D12_DESCRIPTOR_HEAP_DESC views{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = tables * TABLE,
                                            .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     const D3D12_DESCRIPTOR_HEAP_DESC colors{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 2};
     const D3D12_DESCRIPTOR_HEAP_DESC depths{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1};
@@ -173,11 +185,11 @@ class EmbeddedFsr2 {
     motion_read.Format = mode.motion_view;
     const auto step = device->GetDescriptorHandleIncrementSize(views.Type);
     table_stride_ = step * TABLE;
-    for (UINT table = 0; table < 4; ++table) {
+    for (UINT table = 0; table < tables; ++table) {
       const auto at = [&](UINT index) {
         return D3D12_CPU_DESCRIPTOR_HANDLE{views_->GetCPUDescriptorHandleForHeapStart().ptr + (table * TABLE + index) * step};
       };
-      const UINT turn = table / 2;
+      const UINT turn = (table / 2) & 1;
       const UINT previous = ((table & 1) ? turn : (turn ^ 1));
       device->CreateShaderResourceView(depth_.Get(), &depth_read, at(0));
       device->CreateShaderResourceView(motion_.Get(), (snorm_ ? &motion_read : nullptr), at(1));
@@ -186,7 +198,7 @@ class EmbeddedFsr2 {
       device->CreateShaderResourceView(history_[previous].Get(), nullptr, at(4));
       device->CreateUnorderedAccessView(dilated_.Get(), nullptr, nullptr, at(5));
       device->CreateUnorderedAccessView(history_[turn].Get(), nullptr, nullptr, at(6));
-      device->CreateUnorderedAccessView(output_.Get(), nullptr, nullptr, at(7));
+      device->CreateUnorderedAccessView(table < 4 ? output_.Get() : restored_output_.Get(), nullptr, nullptr, at(7));
       device->CreateUnorderedAccessView(exposure_.Get(), nullptr, nullptr, at(8));
     }
     const D3D12_HEAP_PROPERTIES read_heap{.Type = D3D12_HEAP_TYPE_READBACK};
@@ -197,6 +209,13 @@ class EmbeddedFsr2 {
                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&sample.buffer)),
               "FSR2 sample buffer");
     }
+  }
+
+  void SetSegment(uint32_t segment) {
+    if (segment == segment_) return;
+    Check(segment <= 2 && restored_output_, "invalid FSR2 switch segment");
+    segment_ = segment;
+    generation_frame_ = 0;
   }
 
   // Called only after the source slot's fence or the final queue fence.
@@ -242,7 +261,8 @@ class EmbeddedFsr2 {
         && XMConvertHalfToFloat(before[2]) == .75f;
     // Report a scene-colored output separately from proof of which SDK ran.
     const bool scene = std::fabs(red - .25f) < .125f && std::isfinite(green) && std::fabs(blue - .75f) < .125f;
-    if (!known || !restored || (!own && !scene) || (!own && (sample.wrong_groups || sample.wrong_constants))) {
+    if (!known || !restored || (!own && !scene)
+        || (!own && (sample.wrong_groups || sample.wrong_constants || sample.segment == 1))) {
       std::fprintf(stderr, "FSR2 frame %u: history %04x %04x %04x shown %04x %04x %04x inherited %04x %04x\n",
                    sample.frame, before[0], before[1], before[2], shown[0], shown[1], shown[2], after[0], after[1]);
       throw std::runtime_error("unexpected FSR2 history, output or inherited bindings");
@@ -256,6 +276,9 @@ class EmbeddedFsr2 {
                   unsigned(sample.wrong_groups), unsigned(sample.wrong_constants), unsigned(sample.resumed));
     }
     ++counts->frames;
+    auto& segment = counts->segments[sample.segment];
+    ++segment.frames;
+    segment.changed += !own;
     counts->original += own;
     counts->changed += !own;
     counts->wrong_groups += sample.wrong_groups;
@@ -268,9 +291,11 @@ class EmbeddedFsr2 {
     auto& sample = samples_.at(slot);
     Check(!sample.pending, "FSR2 sample not retired");
     sample.frame = frame;
-    sample.wrong_groups = faults_ && frame % 64 == 45;
-    sample.wrong_constants = faults_ && frame % 64 == 46;
-    sample.resumed = faults_ && frame % 64 == 47;
+    sample.segment = segment_;
+    const bool spatial = segment_ == 1;
+    sample.wrong_groups = !spatial && faults_ && frame % 64 == 45;
+    sample.wrong_constants = !spatial && faults_ && frame % 64 == 46;
+    sample.resumed = !spatial && faults_ && frame % 64 == 47;
     const auto turn = generation_frame_ & 1;
     constexpr float JITTER_X[]{.25f, -.25f, .125f, -.375f, .375f, -.125f, .0625f, -.0625f};
     constexpr float JITTER_Y[]{-.125f, .375f, -.375f, .125f, -.25f, .25f, -.0625f, .0625f};
@@ -323,26 +348,33 @@ class EmbeddedFsr2 {
     list->SetComputeRootConstantBufferView(1, constants->GetGPUVirtualAddress());
     const auto pass = [&](Step step, ID3D12Resource* output, UINT groups_x, UINT groups_y) {
       move(output, READ, WRITE);
-      const auto table = 2 * turn + (step == SHARPEN);
+      const auto table = (segment_ == 2 ? 4u : 0u) + 2 * turn + (step == SHARPEN);
       list->SetPipelineState(shaders_[step].Get());
       list->SetComputeRootDescriptorTable(0, {views_->GetGPUDescriptorHandleForHeapStart().ptr + table * table_stride_});
       list->Dispatch(groups_x, groups_y, 1);
     };
-    pass(MEASURE, exposure_.Get(), 1, 1);
-    move(exposure_.Get(), WRITE, READ);
-    pass(DILATE, dilated_.Get(), (x + 7) / 8, (y + 7) / 8);
-    move(dilated_.Get(), WRITE, READ);
+    if (!spatial) {
+      pass(MEASURE, exposure_.Get(), 1, 1);
+      move(exposure_.Get(), WRITE, READ);
+    }
+    if (!spatial || snorm_) {
+      pass(DILATE, dilated_.Get(), (x + 7) / 8, (y + 7) / 8);
+      move(dilated_.Get(), WRITE, READ);
+    }
+    // The spatial path reads no history. Its final PSO, input rotation and
+    // destination are deliberately identical to the first temporal segment.
     auto* accumulated = history_[turn].Get();
-    pass(ACCUMULATE, accumulated, (width + 7) / 8, (height + 7) / 8);
+    auto* output = segment_ == 2 ? restored_output_.Get() : output_.Get();
+    pass(spatial ? SPATIAL : ACCUMULATE, accumulated, (width + 7) / 8, (height + 7) / 8);
     move(accumulated, WRITE, READ);
-    pass(SHARPEN, output_.Get(), (width + 15) / 16 + sample.wrong_groups, (height + 15) / 16);
+    pass(SHARPEN, output, (width + 15) / 16 + sample.wrong_groups, (height + 15) / 16);
     move(dilated_.Get(), READ, WRITE);
     list->SetPipelineState(shaders_[AFTER].Get());
     list->Dispatch(1, 1, 1);
 
-    move(output_.Get(), WRITE, COPY);
-    list->CopyResource(back, output_.Get());
-    move(output_.Get(), COPY, READ);
+    move(output, WRITE, COPY);
+    list->CopyResource(back, output);
+    move(output, COPY, READ);
     // The scene is sampled before sharpening; its actual delivered pixel comes
     // from the swap chain. All samples retire with the existing source slot.
     const auto pixel = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES state, UINT offset, UINT col, UINT row,

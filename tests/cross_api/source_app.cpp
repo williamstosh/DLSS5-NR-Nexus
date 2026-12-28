@@ -2,8 +2,10 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <share.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -584,6 +586,8 @@ int RunSource(int argc, wchar_t** argv) {
         Check(!fsr2.enabled, "duplicate embedded FSR2 mode");
         fsr2.enabled = true;
         fsr2.faults = option == L"--fsr2-faults";
+      } else if (option == L"--fsr2-source-switch") {
+        fsr2.source_switch = true;
       } else if (option == L"--fsr2-snorm" && i + 1 < argc) {
         Check(fsr2_snorm.empty(), "duplicate FSR2 motion layout");
         fsr2_snorm = argv[++i];
@@ -807,6 +811,8 @@ int RunSource(int argc, wchar_t** argv) {
     const bool scheduled = metadata.change != UINT32_MAX || metadata.clear != UINT32_MAX;
     Check((!scheduled && !metadata.disabled) || signal == Signal::HDR10, "metadata requires --signal hdr10");
     const bool embedded_fsr2 = fsr2.enabled;
+    Check(!fsr2.source_switch || (embedded_fsr2 && !frame_limit),
+          "--fsr2-source-switch requires timed embedded FSR2");
     Check(fsr2_snorm.empty() || embedded_fsr2, "--fsr2-snorm requires an embedded FSR2 fixture");
     Check(!embedded_fsr2 || (api == L"dx12" && (signal == Signal::SCRGB || signal == Signal::SDR8)
                              && !depth.enabled && !scene_fields && !still && !switch_at && abrupt_at == UINT32_MAX),
@@ -863,7 +869,13 @@ int RunSource(int argc, wchar_t** argv) {
     std::unique_ptr<FILE, decltype(&std::fclose)> csv(nullptr, &std::fclose);
     if (csv_path) {
       FILE* opened = nullptr;
-      Check(_wfopen_s(&opened, csv_path, L"wbx") == 0 && opened, "cannot create a new CSV");
+      if (fsr2.source_switch) {
+        // The DEV sampler reads frame zero's QPC while the fixture is running.
+        opened = _wfsopen(csv_path, L"wbx", _SH_DENYWR);
+        Check(opened != nullptr, "cannot create the FSR2 timing CSV");
+      } else {
+        Check(_wfopen_s(&opened, csv_path, L"wbx") == 0 && opened, "cannot create a new CSV");
+      }
       csv.reset(opened);
       const auto* extra = switch_at ? ",hwnd,stamp" : (depth.enabled ? ",depth_generation,depth_bound" : "");
       const auto* action = depth.action != DepthAction::NONE ? ",depth_action,depth_action_qpc,depth_action_return_qpc" : "";
@@ -1127,6 +1139,7 @@ int RunSource(int argc, wchar_t** argv) {
       if (resize_restore_at != UINT32_MAX) std::printf(",\"resize_restore_at\":%u", resize_restore_at);
     }
     if (embedded_fsr2) {
+      if (fsr2.source_switch) std::printf(",\"fsr2_source_switch\":true");
       std::printf(",\"embedded_fsr2\":true,\"fsr2_faults\":%u,\"fsr2_output_dxgi\":%u", unsigned(fsr2.faults),
                   unsigned(static_cast<Dx12*>(renderer.get())->Description(size).BufferDesc.Format));
       if (!fsr2_snorm.empty()) {
@@ -1304,6 +1317,7 @@ int RunSource(int argc, wchar_t** argv) {
       idle.directory.resize(slash + 1);
       idle.directory += L"NR-Nexus-Carrier\\";
     }
+    std::array<int64_t, 3> fsr2_begin{};
     const auto start = Qpc();
     auto deadline = start;
     auto previous = start;
@@ -1613,6 +1627,11 @@ int RunSource(int argc, wchar_t** argv) {
       // Color, camera and depth must advance together. Keep the source Present index independent.
       const auto stamp = camera_phase != UINT32_MAX ? 2U * frame + camera_phase
                                                     : (use_secondary ? (frame | 0x800000U) : frame);
+      if (fsr2.source_switch) {
+        const auto segment = static_cast<uint32_t>(3 * (begin - start) / (seconds * hz));
+        if (!fsr2_begin[segment]) fsr2_begin[segment] = begin;
+        static_cast<Dx12*>(active)->SetFsr2Segment(segment);
+      }
       const auto [presenting, done, result, rebuilt] = RenderFrame(*active, pattern, stamp, still, [&](const auto& change) {
         Check(api == L"vk", "unexpected Vulkan surface event");
         if (vk_application) verify_vk_window();
@@ -1708,6 +1727,7 @@ int RunSource(int argc, wchar_t** argv) {
         }
         if (camera_phase != UINT32_MAX) Check(std::fprintf(csv.get(), ",%u", stamp) > 0, "write phase stamp");
         Check(std::fputc('\n', csv.get()) != EOF, "write CSV line");
+        if (fsr2.source_switch && !frame) Check(std::fflush(csv.get()) == 0, "publish FSR2 start time");
       }
       CheckHr(result, "Present");
       if (result == DXGI_STATUS_OCCLUDED || result == S_PRESENT_OCCLUDED) {
@@ -1740,6 +1760,17 @@ int RunSource(int argc, wchar_t** argv) {
     EmbeddedFsr2::Counts fsr2_counts;
     if (embedded_fsr2) {
       fsr2_counts = static_cast<Dx12*>(renderer.get())->FinishFsr2();
+      if (fsr2.source_switch) {
+        constexpr const char* SOURCES[] = {"fsr2", "spatial", "fsr2_restored"};
+        for (size_t i = 0; i < fsr2_begin.size(); ++i) {
+          const auto& segment = fsr2_counts.segments[i];
+          const auto end = i + 1 < fsr2_begin.size() ? fsr2_begin[i + 1] : previous;
+          std::printf("{\"event\":\"fsr2_segment\",\"source\":\"%s\",\"output_allocation\":%u,"
+                      "\"begin_qpc\":%lld,\"end_qpc\":%lld,\"frames\":%u,\"original\":%u,\"changed\":%u}\n",
+                      SOURCES[i], i == 2 ? 2u : 1u, fsr2_begin[i], end,
+                      segment.frames, segment.frames - segment.changed, segment.changed);
+        }
+      }
     }
     SceneFieldCounts fields;
     if (scene_fields) {

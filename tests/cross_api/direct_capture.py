@@ -571,6 +571,34 @@ def export_vfg(work, target, receipt, report):
     return dict(result["identity"], verified=True)
 
 
+def fsr2_checkpoints(directory, plan, hz):
+    if not plan["dev"] or "--fsr2-source-switch" not in plan["arguments"]:
+        return []
+    # Sample within each source segment independently of PresentMon's window.
+    # The parent checks these timestamps against the actual rendered intervals.
+    with (directory / "source.csv").open(encoding="utf-8-sig", newline="") as stream:
+        first = next(csv.DictReader(stream), None)
+    if not first or first["frame"] != "0":
+        raise RuntimeError("Missing first FSR2 source frame")
+    start = int(first["begin_qpc"])
+    ticks = int(option(plan, "--seconds")) * hz
+    return [(start + ticks * (4 * index + offset) // 12, source)
+            for index, source in enumerate(("fsr2", "spatial", "fsr2_restored")) for offset in (1, 2)]
+
+
+def sample_fsr2(target, report, source):
+    trace.check_windows(target, target)
+    client = trace.Client(target["pid"], target["created"], timeout=1)
+    begin = trace.clock()
+    reply = client.scene_feed("read")
+    end = trace.clock()
+    scene = reply.get("scene_feed")
+    if not reply.get("ok") or not isinstance(scene, dict) or not scene.get("dx12", {}).get("sr", {}).get("windows"):
+        raise RuntimeError(f"Missing DX12 SR observation for {source}")
+    report.setdefault("fsr2_samples", []).append(dict(source=source, begin_qpc=begin, end_qpc=end,
+                                                       dx12=scene["dx12"], outputs=scene.get("outputs")))
+
+
 def collect(directory, pid, created):
     plan, hwnd = inputs(directory, pid, created)
     capture = directory / "capture"
@@ -614,17 +642,25 @@ def collect(directory, pid, created):
                 report["warmup_displayed_presents"] = plan["warmup_frames"]
                 report["mapped_images"] = mapped_images(directory, plan, target)
                 report["dev_before"] = trace.status(target, dev)
+                checkpoints = fsr2_checkpoints(directory, plan, hz)
                 trace.check_windows(target, target)
                 begin = trace.clock()
                 end = begin + plan["capture_seconds"] * hz
                 report.update(start_qpc=begin, end_qpc=end)
                 while (remaining := end - trace.clock()) > 0:
+                    if checkpoints and trace.clock() >= checkpoints[0][0]:
+                        sample_fsr2(target, report, checkpoints.pop(0)[1])
                     time.sleep(min(.1, remaining / hz))
                     if child.poll() is not None:
                         raise RuntimeError("PresentMon stopped during capture")
                     trace.check_windows(target, target)
                 wait_displays(wire, child, target, 1, time.monotonic() + drain, interval=(begin, end))
             report["dev_after"] = trace.status(target, dev)
+            for due, source in checkpoints:
+                while (remaining := due - trace.clock()) > 0:
+                    time.sleep(min(.1, remaining / hz))
+                    trace.check_windows(target, target)
+                sample_fsr2(target, report, source)
             if mapped_images(directory, plan, target) != report["mapped_images"]:
                 raise RuntimeError("Direct images changed during observation")
             trace.check_windows(target, target)
