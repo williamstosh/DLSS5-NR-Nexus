@@ -44,4 +44,24 @@ inline std::pair<Ready, Retired> RecordingProof(std::shared_ptr<submission::Reco
         return true;
       }};
 }
+// A real successful borrowed SDK recording. Common for original NGX and FFX
+// interfaces. The caller is responsible for its existing native state
+// envelope; metadata does not depend on the availability of that envelope.
+inline void ObserveBorrowedDx12(ID3D12GraphicsCommandList* commands, Details details, Inputs input,
+                                NativeBindingsDx12 resources,
+                                const std::array<D3D12_RESOURCE_STATES, 3>& states, bool can_restore) noexcept {
+  if (!ObserveWanted(details.consumer)) return;
+  try {
+    StampDetails(details);
+    PublishDetails(details);
+    if (!commands || !Wanted(details.consumer) || !can_restore) return;
+    auto [ready, retired] = RecordingProof(submission::ObserveRecording(commands));
+    static std::mutex mutex;
+    static std::unordered_map<uintptr_t, std::unique_ptr<CaptureDx12>> captures;
+    std::lock_guard lock(mutex);
+    auto& capture = captures[details.device];
+    if (!capture) capture = std::make_unique<CaptureDx12>();
+    capture->Record(commands, details, input, resources, states, std::move(ready), std::move(retired));
+  } catch (...) {}
+}
 } // namespace renodx::addons::dlss5::ui::layer_view

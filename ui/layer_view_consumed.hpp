@@ -41,6 +41,7 @@ struct Details {
   bool camera_known = false;
   std::array<float, 16> camera{};
   uint32_t render_width = 0, render_height = 0, output_width = 0, output_height = 0;
+  bool color_only = false; // consumer actually accepted color without M/D
 };
 
 // Control state is only in the add-on that owns the actual NR/SR/XeFG SDK
@@ -103,8 +104,13 @@ inline void StampDetails(Details& value) {
 }
 inline void PublishDetails(Details value) {
   StampDetails(value);
-  std::lock_guard lock(consumed.mutex);
-  consumed.details[static_cast<size_t>(value.consumer)] = value;
+  std::deque<std::shared_ptr<const Preview>> old;
+  {
+    std::lock_guard lock(consumed.mutex);
+    const auto index = static_cast<size_t>(value.consumer);
+    consumed.details[index] = value;
+    if (value.color_only) old.swap(consumed.previews[index]);
+  }
 }
 
 inline std::optional<Details> ReadDetails(Reader reader) {
@@ -113,11 +119,13 @@ inline std::optional<Details> ReadDetails(Reader reader) {
 }
 
 inline void PublishPreview(std::shared_ptr<const Preview> preview) {
-  if (!preview || !preview->resource) return;
+  if (!preview || !preview->resource || preview->details.color_only) return;
   std::shared_ptr<const Preview> old;
   {
     std::lock_guard lock(consumed.mutex);
-    auto& frames = consumed.previews[static_cast<size_t>(preview->details.consumer)];
+    const auto index = static_cast<size_t>(preview->details.consumer);
+    if (consumed.details[index] && consumed.details[index]->color_only) return;
+    auto& frames = consumed.previews[index];
     // Retain newest observed submissions; producer/GUI independently own
     // their leases. Release outside the receipt lock (resource callbacks).
     frames.push_back(std::move(preview));

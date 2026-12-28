@@ -84,7 +84,8 @@ class CaptureDx12 {
   // specific submission/read/retirement callbacks, never an inferred fence.
   bool Record(ID3D12GraphicsCommandList* commands, Details details, Inputs in, NativeBindingsDx12 source,
               const std::array<D3D12_RESOURCE_STATES, 3>& states, Ready ready, Retired retired,
-              bool ordered_history = false, bool share_dx11 = false) noexcept {
+              bool ordered_history = false, bool share_dx11 = false,
+              std::shared_ptr<const Preview>* deferred = nullptr) noexcept {
     const auto request = GetRequest();
     if (request.mode == Mode::OFF || request.consumer != details.consumer) return false;
     try {
@@ -222,9 +223,11 @@ class CaptureDx12 {
       }
       last_ = surface;
       if (drawn) {
-        PublishPreview(std::make_shared<Preview>(Preview{.details = details, .request = request,
+        auto preview = std::make_shared<Preview>(Preview{.details = details, .request = request,
             .width = size[0], .height = size[1], .resource = reinterpret_cast<uintptr_t>(surface->image.Get()),
-            .shared_handle = reinterpret_cast<uintptr_t>(surface->shared_handle), .lease = surface, .ready = surface->ready}));
+            .shared_handle = reinterpret_cast<uintptr_t>(surface->shared_handle), .lease = surface, .ready = surface->ready});
+        if (deferred) *deferred = std::move(preview);
+        else PublishPreview(std::move(preview));
       }
       return drawn;
     } catch (...) {
