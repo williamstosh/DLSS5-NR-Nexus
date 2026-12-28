@@ -1761,8 +1761,32 @@ struct AttachmentDepthWindow {
   struct Velocity {
     ::scene_feed::vulkan_observer::CopyPlan copy{1};
     uint64_t key = 0;
+    bool rejected = false;
   };
   std::unordered_map<uint64_t, Velocity> velocities;
+  uint64_t selected_velocity = 0;
+
+  // MotionJudged applies to the image the queue actually audited. An
+  // unproven alternative gets a turn before a rejected one. Keep the latter
+  // eligible for the existing audit's periodic retry if it is the only one.
+  void MotionJudged(uint64_t key, ::scene_feed::live_policy::AuditState verdict) noexcept {
+    const bool rejected = verdict == ::scene_feed::live_policy::AuditState::eRejected;
+    if (!key || (!rejected && selected_velocity == key)) return;
+    for (auto& [image, velocity] : velocities) {
+      if (velocity.key != key) continue;
+      velocity.rejected = rejected;
+      selected_velocity = rejected ? 0 : key;
+      return;
+    }
+  }
+
+  uint32_t Priority(uint64_t image, uint32_t rank) const noexcept {
+    const auto it = velocities.find(image);
+    if (it == velocities.end()) return rank;
+    if (it->second.rejected) return 1;
+    return selected_velocity && it->second.key == selected_velocity ? UINT32_MAX : rank;
+  }
+
   VkExtent2D motion_output{};
   bool want_motion = false;
   std::vector<PendingAttachmentDepth> pending;
@@ -1877,6 +1901,7 @@ inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& 
   state.want_motion = want_motion;
   if (!want_motion || state.motion_output.width != extent.width || state.motion_output.height != extent.height) {
     state.velocities.clear();
+    state.selected_velocity = 0;
     state.motion_output = extent;
   }
   for (auto& [image, velocity] : state.velocities) velocity.copy.Present();
@@ -1974,11 +1999,21 @@ inline bool ObserveAttachmentDrawIndirect(reshade::api::command_list* list, resh
   return false;
 }
 
-inline void SelectVelocityAttachment(ComputeShadow& shadow, const NativeDepthPassMetadata::View& view,
+inline void SelectVelocityAttachment(VkDevice device, ComputeShadow& shadow, const NativeDepthPassMetadata::View& view,
                                      VkImageLayout layout, VkRect2D area, bool cleared) {
   auto& current = shadow.attachment_motion_pass;
-  if (VelocityRankVk(view.format) <= VelocityRankVk(current.format) || view.range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT
-      || view.range.baseMipLevel || view.range.baseArrayLayer) return;
+  auto rank = VelocityRankVk(view.format);
+  if (!rank || view.range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || view.range.baseMipLevel || view.range.baseArrayLayer) return;
+  if (current.image) {
+    auto prior = VelocityRankVk(current.format);
+    std::scoped_lock lock(attachment_depth_mutex);
+    for (const auto& [owner, state] : attachment_depth_windows) {
+      if (owner.first != device || !state.want_motion || state.discovery_generation != scene_feed::Generation()) continue;
+      rank = state.Priority(reinterpret_cast<uint64_t>(view.image), rank);
+      prior = state.Priority(reinterpret_cast<uint64_t>(current.image), prior);
+    }
+    if (rank <= prior) return;
+  }
   current = {.image = view.image, .format = view.format, .range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
              .layout = layout, .area = area, .first_draw = shadow.attachment_depth_draws};
   if (cleared) current.clear = 0.f;
@@ -2034,7 +2069,7 @@ inline void BeginDynamicAttachments(VkCommandBuffer commands, const VkRenderingI
       if (!a.imageView || (!suspend && a.storeOp != VK_ATTACHMENT_STORE_OP_STORE)) continue;
       const auto view = native_depth_pass.views.find({device, a.imageView});
       if (view != native_depth_pass.views.end())
-        SelectVelocityAttachment(*shadow, view->second, a.imageLayout, area, !resumed && a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+        SelectVelocityAttachment(device, *shadow, view->second, a.imageLayout, area, !resumed && a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
     }
   }
   if (suspend) {
@@ -2131,7 +2166,7 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo
         if (a.index >= attachments.size()) continue;
         const auto view = native_depth_pass.views.find({dev, attachments[a.index]});
         if (view == native_depth_pass.views.end() || view->second.format != a.format) continue;
-        SelectVelocityAttachment(*sh, view->second, a.layout, info.renderArea, a.cleared);
+        SelectVelocityAttachment(dev, *sh, view->second, a.layout, info.renderArea, a.cleared);
       }
     }
     if (pass == native_depth_pass.passes.end()) return;

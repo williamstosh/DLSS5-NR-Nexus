@@ -28,7 +28,7 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
   std::unique_lock lock(window->native_guides_mutex);
   auto* slot = UniqueSrAcquisition(*window);
   if (!slot || !AttachmentDepthConsumers(*window, *slot, demand).Any()) return false;
-  const auto velocity_rank = VelocityRankVk(format);
+  auto velocity_rank = VelocityRankVk(format);
   uint64_t candidate_key = 0;
   ::scene_feed::vulkan_observer::JitterUse raster_use;
   if (observation && velocity_rank) {
@@ -45,6 +45,7 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
     if (observation->clear) velocity.copy.Clear();
     if (!velocity.copy.End(observation->draws)) return false;
     candidate_key = velocity.key;
+    velocity_rank = state.Priority(observation->key, velocity_rank);
     draws = velocity.copy.Draws();
   } else if (observation) {
     // The same existing output/acquire selection governs training and the

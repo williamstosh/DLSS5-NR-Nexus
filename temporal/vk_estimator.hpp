@@ -69,6 +69,7 @@ struct EstimateReceipt {
   bool guides_submitted = false;
   bool native_motion = false, native_depth = false;
   scene_feed::Source scene_motion = scene_feed::Source::NONE;
+  uint64_t audited_velocity = 0;
 
   scene_feed::Source Motion() const noexcept {
     return scene_motion != scene_feed::Source::NONE ? scene_motion : scene_feed::MotionSource(motion_source);
@@ -614,6 +615,7 @@ struct Estimator {
       audit_frame.commands = capture;
       input.native_motion = api.decode(velocity_audit, device.dx12.Get(), audit_frame, slot.native_motion.texture.Get(),
                                        *native, complete, value + uint64_t(stage_nvof));
+      receipt.audited_velocity = native->candidate_key;
     }
     SceneMotionDx12 camera{};
     const bool projected = cameras.Advance(

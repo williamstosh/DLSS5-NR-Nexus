@@ -4371,6 +4371,18 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         Check(mixed_fields.depth.buffer == readback.buffer && mixed_fields.candidate.buffer
                   && mixed_fields.candidate_key && !mixed_fields.HasMotion() && std::memcmp(pixels, xy, sizeof(xy)) == 0,
               "the SDK D and submitted raw M keep independent storage and source identity");
+        {
+          using Verdict = ::scene_feed::live_policy::AuditState;
+          std::scoped_lock lock(addon::vk::attachment_depth_mutex);
+          auto& state = addon::vk::attachment_depth_windows.at({window->identity.device, window->identity.generation});
+          const auto rank = [&](VkFormat format) { return state.Priority(velocity.key, addon::vk::VelocityRankVk(format)); };
+          state.MotionJudged(mixed_fields.candidate_key, Verdict::eRejected);
+          Check(rank(mv.Format) && rank(mv.Format) < addon::vk::VelocityRankVk(VK_FORMAT_R16G16B16A16_SNORM),
+                "a rejected high-rank candidate yields to an untested attachment without losing its retry");
+          state.MotionJudged(mixed_fields.candidate_key, Verdict::eProven);
+          Check(rank(mv.Format) > addon::vk::VelocityRankVk(VK_FORMAT_R16G16_SFLOAT),
+                "a verified motion image stays ahead of higher format ranks");
+        }
         scene::SetEnabled(false);
         addon::vk::vulkan_backend::NativeGuides withdrawn;
         addon::vk::FillAttachmentDepth(transferred, withdrawn);

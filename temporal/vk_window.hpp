@@ -1904,6 +1904,12 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         receipt = window->estimator->Record(source, window->targets, request, import_guides, &native,
             (nr || dlaa_ready) ? +confidence_target : nullptr, window, nvof,
             nullptr, amd_settings.refinement, depth_policy, want_depth, estimate);
+        if (receipt.audited_velocity && window->estimator->velocity_audit) {
+          std::scoped_lock lock(attachment_depth_mutex);
+          const auto found = attachment_depth_windows.find({window->identity.device, window->identity.generation});
+          if (found != attachment_depth_windows.end())
+            found->second.MotionJudged(receipt.audited_velocity, window->estimator->velocity_audit->State());
+        }
       } else if (need_guides && nvof && window->estimator_unavailable) {
         receipt.nvof = {.result = temporal_backend::Result::UNSUPPORTED, .reason = "nvof_estimator_unavailable"};
       }
