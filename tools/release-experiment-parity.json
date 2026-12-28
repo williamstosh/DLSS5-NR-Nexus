@@ -76,7 +76,7 @@
       "fallback": "Run the original sharpening pass when the chain or replacement is unavailable. Turning Scene Feed off stops matching and leaves Present SR independent.",
       "sources": [
         ["temporal/scene_fsr2_dx12.hpp", "class BuiltUpscaler"],
-        ["temporal/scene_taa_dx12.hpp", "std::optional<policy::JitterOffset> Predict(const Offer& current) const noexcept"],
+        ["temporal/scene_taa_sampling.hpp", "std::optional<policy::JitterOffset> Predict(const Offer& current) const noexcept"],
         ["sr/runtime_dx12.hpp", "constants.Complete(prior->constants);"],
         ["sr/runtime_dx12.hpp", "constants.Record(device.Get(), list, slot.constants, offer);"],
         ["sr/scene_dx12.hpp", "if (sr_requested && (offer.phase || prediction) && frame.depth.resource && frame.motion.resource"],
