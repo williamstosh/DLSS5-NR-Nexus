@@ -1186,9 +1186,18 @@ namespace api = reshade::api;
 // The recording thread alone writes these notes. A finished command list
 // owns its immutable notes and can execute again in another base frame.
 struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
+  // The same snapshot may be retained through an enclosing command
+  // list after the original list has been released. Charge it once.
+  struct Reservation {
+    uint64_t bytes = 0;
+    ~Reservation() {
+      if (bytes) allocated.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+  };
   struct Note {
     Geometry targets;
     // Original DSV for a draw, private snapshot for a clear.
+    std::shared_ptr<Reservation> charge;
     ComPtr<ID3D11Texture2D> texture;
     uint32_t draws = 0;
     std::optional<float> clear;
@@ -1198,7 +1207,7 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
   };
   std::vector<Note> notes;
   Frame frame;
-  uint64_t generation = 0, bytes = 0;
+  uint64_t generation = 0;
   bool dirty = true, closed = false, closing = false, incomplete = false;
   static inline std::atomic_uint64_t allocated{0};
   static inline std::atomic_uint32_t live{0};
@@ -1213,8 +1222,7 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
 
   void Reset() noexcept {
     notes.clear();
-    if (bytes) allocated.fetch_sub(bytes, std::memory_order_relaxed);
-    bytes = generation = 0;
+    generation = 0;
     dirty = true;
     closing = incomplete = false;
   }
@@ -1252,8 +1260,7 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
   void Clear(ID3D11DeviceContext* context, ID3D11DepthStencilView* view, const float* clear) noexcept {
     ViewReader reader{.reuse = true};
     Surface target;
-    ComPtr<ID3D11Texture2D> texture;
-    if (!reader.Read<D3D11_DEPTH_STENCIL_VIEW_DESC>(view, D3D11_DSV_DIMENSION_TEXTURE2D, frame, 0, &target, std::addressof(texture))
+    if (!reader.Read<D3D11_DEPTH_STENCIL_VIEW_DESC>(view, D3D11_DSV_DIMENSION_TEXTURE2D, frame, 0, &target)
         || !policy::SceneSized(target.width, target.height, frame.width, frame.height)) return;
     dirty = true;
     auto* note = Append();
@@ -1261,32 +1268,62 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
     note->targets.depth = target;
     if (!clear) return;
     note->clear = *clear;
+    Save(context, *note);
+  }
+
+  void Save(ID3D11DeviceContext* context, Note& note) noexcept {
+    const auto& target = note.targets.depth;
+    ID3D11Texture2D* texture = nullptr;
     for (size_t i = notes.size() - 1; i; --i) {
       const auto& prior = notes[i - 1];
       if (prior.targets.depth.id != target.id) continue;
       if (!prior.draws) return;
       if (prior.targets.depth_writable) {
-        note->drawn_here = true;
+        note.drawn_here = true;
+        texture = prior.texture.Get();
         break;
       }
     }
-    if (!note->drawn_here) return;
+    if (!texture) return;
 
     // Before ExecuteCommandList the target does not contain this draw.
     // After it, the clear has already destroyed it. Save in the list.
-    const auto copy = DepthCopyDesc(texture.Get(), target);
+    const auto copy = DepthCopyDesc(texture, target);
     const uint64_t charge = uint64_t(copy.Width) * copy.Height * 8 * copy.SampleDesc.Count;
     constexpr uint64_t LIMIT = 256ull * 1024 * 1024;  // MFG Unlocker kListBytes
     if (copy.Format == DXGI_FORMAT_UNKNOWN || charge > LIMIT) return;
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
-    if (allocated.fetch_add(charge, std::memory_order_relaxed) > LIMIT - charge
-        || FAILED(device->CreateTexture2D(&copy, nullptr, &note->texture))) {
-      allocated.fetch_sub(charge, std::memory_order_relaxed);
+    try {
+      note.charge = std::make_shared<Reservation>();
+    } catch (const std::bad_alloc&) {
       return;
     }
-    bytes += charge;
-    CopyWhole(context, note->texture.Get(), texture.Get(), target.subresource);
+    note.charge->bytes = charge;
+    if (allocated.fetch_add(charge, std::memory_order_relaxed) > LIMIT - charge
+        || FAILED(device->CreateTexture2D(&copy, nullptr, &note.texture))) {
+      note.charge.reset();
+      return;
+    }
+    CopyWhole(context, note.texture.Get(), texture, target.subresource);
+  }
+
+  // Recorder::Executing / Executed. Bindings are explicit in each draw
+  // group, so replay can flatten the notes without querying child state.
+  void Executing(ID3D11DeviceContext* context, const DepthList& child) noexcept {
+    dirty = true;
+    if (child.incomplete || child.generation != generation) {
+      incomplete = true;
+      return;
+    }
+    for (const auto& inner : child.notes) {
+      auto* note = Append();
+      if (!note) return;
+      *note = inner;
+      // The child can start with a clear of a DSV drawn by the parent.
+      // Record that save here, immediately before the child executes.
+      if (note->clear && !note->drawn_here) Save(context, *note);
+    }
   }
 
   void Dispatch(ID3D11DeviceContext* context) noexcept {
@@ -1311,7 +1348,6 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
     destination.generation = generation;
     destination.incomplete = incomplete;
     destination.notes.swap(notes);
-    std::swap(destination.bytes, bytes);
     Reset();
   }
 
@@ -1355,7 +1391,15 @@ inline DepthList* Recording(api::command_list* list) noexcept {
   if (notes->closing || notes->generation != scene_feed::Generation()) {
     notes->Reset();
     std::lock_guard lock(window.mutex);
-    if (!window.tracker || !window.tracker->depth_source.enabled) return nullptr;
+    auto* immediate = window.active.load(std::memory_order_relaxed);
+    if (!immediate || !window.tracker || !window.tracker->depth_source.enabled) return nullptr;
+    // Only contexts on this device can execute on the observed queue.
+    ComPtr<ID3D11Device> recorded_device;
+    ComPtr<ID3D11DeviceContext> owner;
+    auto* deferred = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
+    deferred->GetDevice(&recorded_device);
+    recorded_device->GetImmediateContext(&owner);
+    if (immediate != owner.Get()) return nullptr;
     notes->frame = window.tracker->frame;
     notes->generation = scene_feed::Generation();
   }
@@ -1606,6 +1650,11 @@ inline void OnExecute(api::command_list* list, api::command_list* secondary) noe
       notes->Finish(*list->create_private_data<DepthList>());
     } catch (const std::bad_alloc&) {
       notes->Reset();
+    }
+  } else if (notes) {
+    if (auto* outer = Recording(list)) {
+      auto* deferred = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
+      outer->Executing(deferred, *notes);
     }
   }
 }

@@ -459,7 +459,18 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     recording.Finish(finished);
     Check(recording.notes.empty() && finished.closed && finished.notes.size() == (clear_in_list ? 3 : 2)
           && finished.notes[1].draws == graph::policy::kMinSceneDraws
-          && (finished.bytes != 0) == clear_in_list, "coalesced draws save only before an in-list clear");
+          && bool(finished.notes.back().charge) == clear_in_list, "coalesced draws save only before an in-list clear");
+    if (clear_in_list) {
+      const auto bytes = graph::DepthList::allocated.load();
+      recording.generation = finished.generation;
+      recording.Executing(deferred.Get(), finished);
+      deferred->ExecuteCommandList(commands.Get(), FALSE);
+      Check(SUCCEEDED(deferred->FinishCommandList(FALSE, commands.ReleaseAndGetAddressOf())), "finish nested depth commands");
+      finished.Reset();
+      recording.Finish(finished);
+      Check(finished.notes.size() == 3 && bytes && graph::DepthList::allocated.load() == bytes,
+            "nested replay keeps one snapshot after the child is released");
+    }
     for (UINT replay = 0; replay < 2; ++replay) {
       feed::OnPresent(context, replay, WIDTH, HEIGHT, true, EPOCH, color.Get(), true, feed::MotionFamily::eNone, true);
       context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, FAR_Z, 0);
