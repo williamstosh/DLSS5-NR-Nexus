@@ -21,6 +21,14 @@ using Runtime = native_dlaa::RuntimeVk;
 using Context = native_dlaa::ContextVk;
 using Proof = owner::GuideSubmitProof;
 
+inline scene_feed::Demand OriginalGuideDemand() noexcept {
+  if (!nexus::hooks_enabled.load(std::memory_order_acquire) || nexus::shutting_down.load(std::memory_order_acquire)
+      || !nexus::temporal_callbacks_active.load(std::memory_order_acquire) || InsideDirectCall() || SourceScope::current) return {};
+  // Present readiness describes NR-capable windows only. The installed FG
+  // writer can independently consume these same SDK inputs.
+  return {.nr = owner::WantsPresentNrGuides(), .fg = owner::VulkanFgGuidesRequested()};
+}
+
 inline DispatchResult Bypass([[maybe_unused]] const FrameVk& frame, [[maybe_unused]] const char* reason,
                              [[maybe_unused]] uint32_t sdk = 0) noexcept {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -640,10 +648,12 @@ inline void ObserveUpstreamVk(const FrameVk& frame) noexcept {
   nexus::GuardHook([&] {
     // A successful SDK write survives a settings change until this image
     // is presented. This path never requests motion or depth.
-    const auto target = owner::FindSrTarget(frame.device, color.image, {frame.output_width, frame.output_height}, {}, true, false);
+    const auto demand = OriginalGuideDemand();
+    const auto target = owner::FindSrTarget(frame.device, color.image, {frame.output_width, frame.output_height}, demand, true, false);
     if (!target.owner) return;
     std::shared_lock calls(target.owner->calls);
-    if (!target.owner->accepting || (!nexus::PresentSrRequested() && !target.owner->CanPresentDlaa())) return;
+    if (!target.owner->accepting || (!target.copy_guides && !nexus::PresentSrRequested()
+                                     && !target.owner->CanPresentDlaa())) return;
     reshade::api::device* api = nullptr;
     {
       std::shared_lock lock(owner::command_lists_mutex);
@@ -663,6 +673,10 @@ inline void ObserveUpstreamVk(const FrameVk& frame) noexcept {
                          .output_x = color.x, .output_y = color.y};
       const scene_feed::SrSize size{frame.render_width, frame.render_height, frame.output_width, frame.output_height};
       if (size.Valid()) record->game_sr.size = size;
+      record->guides.game_reset = frame.reset;
+      if (frame.jitter_declared) {
+        record->guides.DeclareJitter(frame.jitter_x, frame.jitter_y, frame.render_width, frame.render_height);
+      }
     }
   });
 }

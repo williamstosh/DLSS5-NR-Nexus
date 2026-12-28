@@ -30,14 +30,6 @@ inline bool GameInputsWanted() noexcept { return vulkan_front::TakesInputs(); }
 
 namespace renodx::addons::dlss5::sr::vk_runtime {
 
-inline scene_feed::Demand OriginalGuideDemand() noexcept {
-  if (!nexus::hooks_enabled.load(std::memory_order_acquire) || nexus::shutting_down.load(std::memory_order_acquire)
-      || !nexus::temporal_callbacks_active.load(std::memory_order_acquire) || InsideDirectCall() || SourceScope::current) return {};
-  // Present readiness describes NR-capable windows only. The installed FG
-  // writer can independently consume these same SDK inputs.
-  return {.nr = owner::WantsPresentNrGuides(), .fg = owner::VulkanFgGuidesRequested()};
-}
-
 inline bool WantsOriginalGuides() noexcept { return OriginalGuideDemand().Any(); }
 
 // FFX declares the incoming resource state. XeSS requires read-only inputs.
@@ -163,12 +155,7 @@ inline provider_activity::FinishVk PrepareOriginalGuides(const FrameVk& frame, c
     guides.depth_inverted = nexus::ResolveDepthInverted(
         input.depthInverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0u);
   }
-  guides.jitter_declared = true;  // FFX and XeSS always supply both phase fields.
-  if (jitter) {
-    guides.jitter_known = true;
-    guides.jitter_u = input.jitterX / input.renderWidth;
-    guides.jitter_v = input.jitterY / input.renderHeight;
-  }
+  guides.DeclareJitter(input.jitterX, input.jitterY, input.renderWidth, input.renderHeight);
   if (owner::WatchCamera() && owner::camera_vk::Owns(frame.device) && !guides.HasMotion() && guides.depth.buffer) {
     record->camera_call = ++owner::camera_calls;
     record->camera_origin = {static_cast<int32_t>(frame.depth.x), static_cast<int32_t>(frame.depth.y)};

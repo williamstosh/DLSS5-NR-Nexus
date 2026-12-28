@@ -171,6 +171,7 @@ int main() {
   CHECK(dispatch(&context, &prepare) == 0 && external == 1);
   CHECK(dispatch(&context, &frame.header) == 0 && replaced == 2 && !received.reset && forwarded == 2);
   CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.context == lifetime
+        && upstream.jitter_declared && upstream.jitter_x == -.25f && upstream.jitter_y == .125f && !upstream.reset
         && upstream.device == backend.vkDevice && upstream.command_buffer == frame.commandList
         && upstream.output.image == frame.output.resource && upstream.output_width == 960
         && upstream.output_height == 540 && upstream.output.range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT

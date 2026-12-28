@@ -713,7 +713,7 @@ inline uint32_t RecordNativePresentGuides(
   const bool copy_fields = barrier != nullptr && copy != nullptr;
   const auto motion = (copy_fields && demand.WantsGameMotion() ? get_resource(NVSDK_NGX_Parameter_MotionVectors) : nullptr);
   const auto depth = (copy_fields ? get_resource(NVSDK_NGX_Parameter_Depth) : nullptr);
-  if (!mixed_observation && !PresentSrRequested() && !owner->CanPresentDlaa() && !motion && !depth) return 0;
+  if (!mixed_observation && !PresentSrRequested() && !owner->CanPresentDlaa() && !want_fields) return 0;
 
   std::unique_lock lock(owner->native_guides_mutex);
   auto* tracked = TrackSrWrite(target, api, commands, output->Image,
@@ -772,13 +772,23 @@ inline uint32_t RecordNativePresentGuides(
     if (mixed_prefix) ++dev_mixed_association.completed_prefixes;
   }
 #endif
-  if (!copy_fields) return 0;
-  const auto snapshot = SnapshotGuidePlanes(owner.get(), record, list, shadow, commands, output->Image, barrier, copy);
+  if (!want_fields) return 0;
   auto [render_width, render_height] = GameRenderExtent(parameters, feature.sr_binding, [&] { return input; });
   if (!render_width && !render_height) {
     render_width = depth ? depth->Width : extent.width;
     render_height = depth ? depth->Height : extent.height;
   }
+  // Reset and raster phase belong to the submitted SDK output. Resource
+  // layout or transfer availability can only affect the image snapshot.
+  auto& guides = record.guides;
+  guides.game_reset = GetInt(parameters, NVSDK_NGX_Parameter_Reset, 0) != 0;
+  float jitter_x = 0.f, jitter_y = 0.f;
+  if (GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, jitter_x)
+      && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, jitter_y)) {
+    guides.DeclareJitter(jitter_x, jitter_y, render_width, render_height);
+  }
+  if (!copy_fields) return 0;
+  const auto snapshot = SnapshotGuidePlanes(owner.get(), record, list, shadow, commands, output->Image, barrier, copy);
   if (motion != nullptr) {
     const auto x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
     const auto y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);
@@ -804,18 +814,7 @@ inline uint32_t RecordNativePresentGuides(
     record.guides.depth.reversed_known = true;
     record.guides.depth_inverted = ResolveDepthInverted(create_flags);
   }
-  auto& guides = record.guides;
-  guides.game_reset = GetInt(parameters, NVSDK_NGX_Parameter_Reset, 0) != 0;
   guides.motion_jittered = (create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
-  float jitter_x = 0.f, jitter_y = 0.f;
-  guides.jitter_declared = GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, jitter_x)
-      && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, jitter_y);
-  guides.jitter_known = guides.jitter_declared && render_width && render_height
-      && std::isfinite(jitter_x) && std::isfinite(jitter_y);
-  if (guides.jitter_known) {
-    guides.jitter_u = jitter_x / render_width;
-    guides.jitter_v = jitter_y / render_height;
-  }
   if (WatchCamera() && camera_vk::Owns(native) && !guides.HasMotion() && depth && guides.depth.buffer) {
     record.camera_call = ++camera_calls;
     record.camera_origin = {static_cast<int32_t>(GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X)),

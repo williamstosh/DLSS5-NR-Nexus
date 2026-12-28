@@ -136,7 +136,8 @@ struct PresentNativeRecording {
   vulkan_backend::NativeGuides SubmittedGuides() const noexcept {
     // A replay or competing submission can overwrite a pre-SDK snapshot.
     if (game_sr.original_sdk && (!sr_success || !acquire || !proof || !proof->latest.load(std::memory_order_acquire)
-        || proof->original_submissions.load(std::memory_order_acquire) != 1)) return {};
+        || ((guides.motion.buffer || guides.depth.buffer)
+            && proof->original_submissions.load(std::memory_order_acquire) != 1))) return {};
     return guides;
   }
 

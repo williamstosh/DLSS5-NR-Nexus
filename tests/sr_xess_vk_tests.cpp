@@ -263,12 +263,14 @@ int main() {
   input.output_base.x = -1;
   CHECK(execute(handle, commands, &input) == 2 && native == 4 && last_reset && !input.reset && !untouched && retired_count == 1);
   CHECK(observations == 1 && upstream.source == sr::Source::XESS && upstream.command_buffer == commands
+        && upstream.jitter_declared && upstream.jitter_x == .125f && upstream.jitter_y == .25f
         && upstream.device == device && upstream.context == reinterpret_cast<uintptr_t>(&game)
         && upstream.output_width == 1920 && upstream.output_height == 1080
         && matches(upstream.output, input.output, {9, 10}, VK_IMAGE_LAYOUT_GENERAL));
   input.output_base.x = 9;
   input.depth.range.layerCount = 0;
   CHECK(execute(handle, commands, &input) == 2 && native == 5 && untouched && !last_reset);
+  CHECK(!upstream.reset && upstream.jitter_declared);
   CHECK(before_native == 4 && !fields.depth.image && fields.motion.image == input.velocity.image
         && fields.motion.x == 3 && fields.motion.y == 4 && fields.output.x == 9 && fields.output.y == 10);
   input.depth.range.layerCount = 1;
@@ -280,7 +282,8 @@ int main() {
   input.mask_base.y = 8;
   input.render = {1921, 540};
   CHECK(execute(handle, commands, &input) == 2 && native == 7);
-  CHECK(observations == 4 && !upstream.render_width && !upstream.render_height);
+  CHECK(observations == 4 && !upstream.render_width && !upstream.render_height
+        && upstream.jitter_declared && !std::isfinite(upstream.jitter_x));
   input.render = {960, 540};
   game.scale_result = 0;
   CHECK(execute(handle, commands, &input) == 0 && replaced == 3 && received.reset);

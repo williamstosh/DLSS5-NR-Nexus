@@ -4341,12 +4341,17 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
               auto no_guides = fallback;
               no_guides.motion = {};
               no_guides.depth = {};
+              no_guides.OriginalPhase(true, 0.f, 0.f);
               sr::enabled = true;
               sr::ObserveUpstreamVk(no_guides);
               Check(!addon::vk::HasSubmittedSr(transferred), "the padded SDK write still awaits its queue");
               SubmitAndWait(context);
               addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
               const auto accepted = addon::vk::SubmittedGameSr(transferred);
+              const auto phase_only = addon::vk::SubmittedPresentGuides(transferred, exact);
+              Check(phase_only.game_reset && phase_only.jitter_declared && phase_only.jitter_known
+                        && !phase_only.jitter_u && !phase_only.jitter_v && !phase_only.HasMotion() && !phase_only.depth.buffer,
+                    "an output-only XeSS submission preserves the reset and the declared zero phase");
               Check(blocked("vulkan_dlaa_upstream_sr") && accepted && accepted->original_sdk
                         && accepted->size.output_width == width && accepted->size.output_height == height,
                     "a full XeSS region excludes a second SR even without any guide reader");

@@ -65,6 +65,16 @@ struct FrameVk {
   bool dynamic_resolution = false;
   bool reset = false;
   uint64_t size_owner = 0;
+  bool jitter_declared = false;
+
+  // Only for an observed original SDK output. Do not borrow the
+  // translator's history reset or fabricate a zero phase from defaults.
+  void OriginalPhase(bool restart, float x, float y) noexcept {
+    reset = restart;
+    jitter_declared = true;
+    jitter_x = x;
+    jitter_y = y;
+  }
 };
 
 using DispatchFnVk = DispatchResult (*)(const FrameVk&) noexcept;

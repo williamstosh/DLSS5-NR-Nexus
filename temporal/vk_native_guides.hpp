@@ -49,6 +49,14 @@ struct NativeGuides {
   bool other_depth_inverted = false;
   bool depth_phase = false;  // A measured D phase can be in a different row domain than SDK M.
 
+  void DeclareJitter(float x, float y, uint32_t width, uint32_t height) noexcept {
+    jitter_declared = true;
+    // A declared zero has the same value on every render grid.
+    jitter_known = std::isfinite(x) && std::isfinite(y) && (width || x == 0.f) && (height || y == 0.f);
+    jitter_u = jitter_known && width ? x / width : 0.f;
+    jitter_v = jitter_known && height ? y / height : 0.f;
+  }
+
   bool HasMotion() const noexcept {
     return motion.buffer != VK_NULL_HANDLE && (!motion_jittered || jitter_known)
         && std::isfinite(motion_to_uv_x) && std::isfinite(motion_to_uv_y)

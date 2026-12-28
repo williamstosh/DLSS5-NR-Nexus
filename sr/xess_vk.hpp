@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <shared_mutex>
 #include <utility>
 
@@ -261,6 +262,12 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
       return result;
     }
     if (result >= 0 && (frame.output.image || Map(*request, {}, entry.history, &frame, true))) {
+      // If no reader asked for the current scale, a game-set multiplier
+      // may differ from the default. Never substitute an unread multiplier.
+      const auto unknown = std::numeric_limits<float>::quiet_NaN();
+      const bool scaled = queried ? (reader || valid_scales) : !slot.optional[3];
+      frame.OriginalPhase(request->reset != 0, scaled ? request->jitter_x * scales.jitter_x : unknown,
+                          scaled ? request->jitter_y * scales.jitter_y : unknown);
       provider_activity::Observe(frame);
     }
     return result;

@@ -271,7 +271,11 @@ int32_t Dispatch(void* context, const void* description) {
       if constexpr (std::is_same_v<decltype(frame), FrameDx11>) {
         scene_dx11::ObserveUpstream(entry.native11, Source::FFX, frame.output.resource);
       }
-      const auto render = submitted.Values().render;
+      const auto values = submitted.Values();
+      if constexpr (std::is_same_v<decltype(frame), FrameVk>) {
+        frame.OriginalPhase(values.reset != 0, values.jitter_x, values.jitter_y);
+      }
+      const auto render = values.render;
       const auto color = submitted.Read(0);
       if (render.width && render.height && render.width <= entry.display.width && render.height <= entry.display.height
           && render.width <= entry.maximum.width && render.height <= entry.maximum.height

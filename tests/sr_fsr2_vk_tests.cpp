@@ -190,6 +190,8 @@ int main() {
   CHECK(dispatch(&context, &invalid) == 0 && attempts == 0 && originals == 6);
   CHECK(!fields.motion.image && fields.depth.image == input.depth.image && sdk.inverted);
   CHECK(observations == 2 && upstream.source == sr::Source::FFX && upstream.command_buffer == input.commands
+        && upstream.jitter_declared && upstream.jitter_x == input.jitter_x && upstream.jitter_y == input.jitter_y
+        && upstream.reset == bool(input.reset)
         && upstream.device == config.device && upstream.output.image == input.output.image
         && upstream.output.view == input.output.description.view && upstream.output.range.layerCount == 1
         && upstream.output.range.levelCount == 1 && upstream.output.range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT

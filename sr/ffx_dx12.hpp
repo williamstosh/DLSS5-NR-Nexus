@@ -410,6 +410,11 @@ uint32_t Dispatch(void** context, const Header* description) {
       }
       frame = {};
       if (MapFrame(entry, submitted, &frame, true)) {
+#if __has_include(<vulkan/vulkan.h>)
+        if constexpr (std::is_same_v<decltype(frame), FrameVk>) {
+          frame.OriginalPhase(submitted.reset, submitted.jitter.x, submitted.jitter.y);
+        }
+#endif
         notify(frame);
       }
     };
