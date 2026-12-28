@@ -427,6 +427,7 @@ class Tracker {
   void Transfer(graph::Id dst, graph::Id src, graph::Kind kind, const float* clear_depth = nullptr) noexcept {
     if (!dst || dst == src) return;
     if (dst == proof.output_id) stretch_ = Stretch::NONE;
+    if (unity && dst == unity->output) unity->overlay.Close();
     if (unity && unity->request.Scale()) unity->path.Write(dst, kind == graph::Kind::Copy ? src : 0);
     scene.trace.Transfer(dst, src, kind);
     auto* use = writes_[current_].Find(dst);
@@ -697,9 +698,9 @@ class Tracker {
     if (role.accepted) stretch_ = role.stretch;
   }
 
-  void ScaleDraw(ID3D11DeviceContext* context, Pass& pass, const Resources& resources) noexcept {
+  void ScaleDraw(ID3D11DeviceContext* context, Pass& pass, Resources& resources) noexcept {
     if (unity && unity->camera_event && !pass.compute) {
-      unity->Redirect(context, pass, scene.trace);
+      unity->Redirect(context, pass, resources, scene.trace);
     } else if (unity && unity->request.Scale() && !pass.compute) {
       unity->ScaleDraw(context, pass, resources, writes_[current_], scene.trace.Size(), depth_source, accepted);
     }
@@ -1023,7 +1024,7 @@ class Tracker {
 
 struct Window {
   static constexpr uint32_t TARGETS = 1, VIEWPORT = 2, DEPTH_STATE = 4, ALL = TARGETS | VIEWPORT | DEPTH_STATE;
-  std::atomic_bool watch_depth{false}, watch_motion{false};
+  std::atomic_bool watch_depth{false}, watch_motion{false}, watch_ui{false};
   bool Watching() const noexcept {
     return watch_depth.load(std::memory_order_relaxed) || watch_motion.load(std::memory_order_relaxed);
   }
@@ -1058,6 +1059,7 @@ struct Window {
     const auto context = active.exchange(nullptr, std::memory_order_acq_rel);
     watch_depth.store(false, std::memory_order_relaxed);
     watch_motion.store(false, std::memory_order_relaxed);
+    watch_ui.store(false, std::memory_order_relaxed);
     camera_device.store(0, std::memory_order_release);
     Flush();
     const auto proof = tracker->Finish(id, context, available);
@@ -1073,6 +1075,7 @@ struct Window {
     active.store(nullptr, std::memory_order_release);
     watch_depth.store(false, std::memory_order_relaxed);
     watch_motion.store(false, std::memory_order_relaxed);
+    watch_ui.store(false, std::memory_order_relaxed);
     camera_device.store(0, std::memory_order_release);
     resume_depth.store(nullptr, std::memory_order_release);
     delivered_depth = false;
@@ -1177,7 +1180,7 @@ inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* d
 }
 
 inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& reader,
-                   const Resources* resources = nullptr) noexcept {
+                   Resources* resources = nullptr) noexcept {
   std::lock_guard lock(window.mutex);
   if (window.active.load(std::memory_order_acquire) != context || !window.tracker
       || window.tracker->frame.sequence != pass->frame.sequence || window.tracker->frame.epoch != pass->frame.epoch) return;
@@ -1205,6 +1208,22 @@ inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& r
       blend->GetDesc(&desc);
       const auto& active = desc.RenderTarget[desc.IndependentBlendEnable ? target.slot : 0];
       preserves |= active.BlendEnable || (active.RenderTargetWriteMask & 7u) != 7u;
+    }
+    // A clipped UI quad can still have a full-screen viewport. It
+    // preserves the camera already delivered in place outside its clip.
+    const auto& source = window.tracker->unity;
+    if (!preserves && source && source->camera_event && source->output == target.id) {
+      ComPtr<ID3D11RasterizerState> raster;
+      context->RSGetState(&raster);
+      D3D11_RASTERIZER_DESC state{};
+      if (raster) raster->GetDesc(&state);
+      if (state.ScissorEnable) {
+        D3D11_RECT rect{};
+        UINT count = 1;
+        context->RSGetScissorRects(&count, &rect);
+        preserves = !count || (count == 1 && (rect.left > 0 || rect.top > 0
+            || rect.right < LONG(target.width) || rect.bottom < LONG(target.height)));
+      }
     }
   }
   auto& vectors = window.tracker->velocity;
@@ -1263,10 +1282,11 @@ inline void ReadTargets(ID3D11DeviceContext* context, ViewReader& reader, const 
 
 // Geometry does not need per-draw state queries. Read the actual targets once
 // after a binding change and coalesce the draws until the next graph edge.
-inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) noexcept {
-  if (!context || context != window.active.load(std::memory_order_acquire)) return;
+inline bool GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false,
+                         Draw draw = {}, UINT instances = 1) noexcept {
+  if (!context || context != window.active.load(std::memory_order_acquire)) return false;
   std::lock_guard lock(window.mutex);
-  if (!window.tracker || context != window.active.load(std::memory_order_relaxed)) return;
+  if (!window.tracker || context != window.active.load(std::memory_order_relaxed)) return false;
   const auto dirty = window.dirty.exchange(0, std::memory_order_relaxed);
   if (dirty) {
     window.Flush();
@@ -1295,6 +1315,19 @@ inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) 
       if (count != 1) binding.viewport = {};
     }
   }
+  if (auto* source = window.tracker->unity.get(); source && source->overlay.clean) {
+    for (const auto& target : window.bindings.colors) {
+      if (target.id != source->output) continue;
+      if (!target.slot && source->overlay.Mirror(context, source->color.source, draw, instances)) {
+        // Even a three-index UI element is an overlay here. Leave its
+        // original draw to the game, with the original state restored.
+        ++window.draws;
+        return true;
+      }
+      source->overlay.Close();
+      break;
+    }
+  }
   if (window.bindings.depth_writable) {
     window.tracker->depth_source.CameraDraw(context, window.bindings.depth);
     if (auto& probe = window.tracker->probe_depth) probe->CameraDraw(context, window.bindings.depth);
@@ -1309,6 +1342,7 @@ inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) 
                            .depth_reversed = binding.depth_reversed, .color_bound = binding.color_bound,
                            .depth_writable = true}, 1);
   }
+  return false;
 }
 
 namespace api = reshade::api;
@@ -1563,6 +1597,13 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
             tracker.velocity.Bind(color, note.velocity[i]);
             if (color.id == tracker.velocity.main) drawn_main = color.id;
             if (color.id == tracker.velocity.other) drawn_probe = color.id;
+          }
+        }
+        // A recorded list has no rebindable immediate draw. Only its
+        // actual write into this camera retires the private composite.
+        if (tracker.unity && tracker.unity->overlay.clean) {
+          for (const auto& attached : note.targets.colors) {
+            if (attached.id == tracker.unity->output) tracker.unity->overlay.Close();
           }
         }
         tracker.Draw(note.targets, note.draws);
@@ -1829,8 +1870,19 @@ inline void ClearDepth(api::command_list* list, api::resource_view view, const f
   }
 }
 
-inline bool OnClearDepth(api::command_list* list, api::resource_view view, const float* depth, const uint8_t*,
+inline void UnityDepthClear(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv,
+                            const float* depth, const uint8_t* stencil) noexcept {
+  std::lock_guard lock(window.mutex);
+  if (context == window.active.load(std::memory_order_relaxed) && window.tracker && window.tracker->unity)
+    window.tracker->unity->overlay.ClearDepth(context, dsv, depth, stencil);
+}
+
+inline bool OnClearDepth(api::command_list* list, api::resource_view view, const float* depth, const uint8_t* stencil,
                          uint32_t rects, const api::rect*) noexcept {
+  if (!rects && view.handle && window.watch_ui.load(std::memory_order_acquire)) {
+    if (auto* context = Current(list))
+      UnityDepthClear(context, reinterpret_cast<ID3D11DepthStencilView*>(static_cast<uintptr_t>(view.handle)), depth, stencil);
+  }
   ClearDepth(list, view, depth, rects);
   return false;
 }

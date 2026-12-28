@@ -353,10 +353,23 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     // region, so preserve the draw and replace the picture it produces.
     if (stretch && pass.graph.stretch == frame11::Stretch::RESAMPLE) {
       const auto& read = pass.inputs[pass.graph.stretch_input];
-      if (!Pack(context, result, read.format, target.width, target.height, true)) return false;
-      auto* replacement = read.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? scratch_read.Get() : packed_read.Get();
+      auto* replacement = resources.camera_view.Get();
+      if (!replacement) {
+        if (!Pack(context, result, read.format, target.width, target.height, true)) return false;
+        replacement = read.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? scratch_read.Get() : packed_read.Get();
+      }
       ComPtr<ID3D11ShaderResourceView> original;
       context->PSGetShaderResources(read.slot, 1, &original);
+      if (resources.camera_layer) {
+        ComPtr<ID3D11RenderTargetView> game;
+        ComPtr<ID3D11DepthStencilView> depth;
+        context->OMGetRenderTargets(1, &game, &depth);
+        context->OMSetRenderTargets(1, resources.camera_layer.GetAddressOf(), nullptr);
+        context->PSSetShaderResources(read.slot, 1, &replacement);
+        Replay(context, pass);
+        context->OMSetRenderTargets(1, game.GetAddressOf(), depth.Get());
+      }
+      if (resources.camera_overlay) replacement = resources.camera_overlay.Get();
       context->PSSetShaderResources(read.slot, 1, &replacement);
       Replay(context, pass);
       context->PSSetShaderResources(read.slot, 1, original.GetAddressOf());

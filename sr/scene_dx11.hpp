@@ -1128,6 +1128,15 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
 #endif
         if (!stale && use_audit && !pass.graph.scale_draw && pass.graph.stretch != feed::Stretch::NONE) {
           stream->stretch = submission;
+          if (pass.graph.camera_event && resources.camera_result) {
+            // Prepare the typed full-resolution camera once. Binding this
+            // view alone does not count as delivery to the game's output.
+            const auto format = pass.outputs[0].format;
+            auto& picture = stream->picture;
+            if (picture.Pack(context, stream->scratch.Get(), format, pass.frame.width, pass.frame.height, true)) {
+              *resources.camera_result = format == DXGI_FORMAT_R16G16B16A16_FLOAT ? picture.scratch_read : picture.packed_read;
+            }
+          }
         } else if (!stale && use_audit) {
           committed = stream->picture.Commit(context, pass, resources, stream->scratch.Get());
         } else if (!stale && direct) {

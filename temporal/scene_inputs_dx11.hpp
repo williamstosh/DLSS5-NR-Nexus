@@ -125,6 +125,11 @@ struct Resources {
   // The camera event has no bound PS slot. Its view is a private
   // typed snapshot of what was rendered before the interface.
   ComPtr<ID3D11ShaderResourceView> camera_view;
+  // The marker borrows an output pointer for this synchronous evaluation.
+  // A later stretch takes its own references to the two private images.
+  ComPtr<ID3D11ShaderResourceView>* camera_result = nullptr;
+  ComPtr<ID3D11ShaderResourceView> camera_overlay;
+  ComPtr<ID3D11RenderTargetView> camera_layer;
   // Compact arrays follow Pass::inputs and Pass::outputs, not register numbers.
   std::array<ComPtr<ID3D11Texture2D>, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> inputs;
   std::array<ComPtr<ID3D11Texture2D>, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> outputs;

@@ -91,7 +91,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   // A fullscreen triangle can write a DSV without a pixel shader or RTV.
   // Follow its depth binding even if no color pass can be described.
   if (!compute && window.tracing && (window.unity.owner || discovery::window.watch_depth.load(std::memory_order_relaxed))) {
-    discovery::GeometryDraw(context, true);
+    if (discovery::GeometryDraw(context, true, draw)) return false;
   }
   Shader identity{};
   UINT bytes = sizeof(identity);
@@ -238,7 +238,8 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
       auto& source = *graph.tracker->unity;
       source.redirected = pass.outputs[0].id;
       source.redirected_at = graph.tracker->scene.trace.Size();
-      source.scaled_layer = window.unity.layer && source.after_scale.Save(context, pass.outputs[0], resources.outputs[0].Get());
+      source.scaled_layer = resources.camera_overlay ? resources.camera_layer != nullptr
+          : window.unity.layer && source.after_scale.Save(context, pass.outputs[0], resources.outputs[0].Get());
     }
   }
   return replaced;
@@ -338,11 +339,22 @@ inline void UnityScene(uintptr_t owner, uint64_t base) noexcept {
   BOOL expected = FALSE;
   context->GetPredication(&predicate, &expected);
   if (predicate) context->SetPredication(nullptr, FALSE);
+  ComPtr<ID3D11ShaderResourceView> result;
+  resources.camera_result = &result;
   if (observer(context, pass, resources) && layer) {
     // The in-place result now precedes Unity's UI. Reuse the saved plane.
     discovery::CopyWhole(context, resources.inputs[0].Get(), resources.outputs[0].Get(), 0);
   }
   if (predicate) context->SetPredication(predicate.Get(), expected);
+  if (result) {
+    graph_lock.lock();
+    if (!graph.tracker || graph.tracker->finished || graph.active.load(std::memory_order_relaxed) != context
+        || graph.tracker->frame.epoch != pass.frame.epoch || graph.tracker->frame.sequence != pass.frame.sequence
+        || !graph.tracker->unity || graph.tracker->unity->camera_event != pass.index) return;
+    const auto reversed = graph.tracker->depth_source.image.reversed;
+    graph.tracker->unity->overlay.Open(result.Get(), pass.frame, pass.outputs[0], scene_depth::RawInverted(reversed));
+    graph.watch_ui.store(true, std::memory_order_release);
+  }
 }
 
 // Seal before consumers read the current frame. OnPresent opens the next
@@ -439,7 +451,7 @@ inline bool ObserveDraw(reshade::api::command_list* list, Draw draw, uint32_t in
     return false;
   }
   if (instances == 1 && draw.count >= 3 && draw.count <= 6) return internal::Observe(context, false, {}, draw);
-  discovery::GeometryDraw(context);
+  discovery::GeometryDraw(context, false, draw, instances);
   return false;
 }
 

@@ -1047,7 +1047,9 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     constexpr char BLIT[] = R"(
       Texture2D<float4> image : register(t3);
       float4 main(float4 p : SV_Position) : SV_Target {
-        float4 c = image.Load(int3(int2(p.xy) / 2, 0));
+        uint w, h;
+        image.GetDimensions(w, h);
+        float4 c = image.Load(int3(int2(p.xy * float2(w, h) / float2(640, 384)), 0));
         return float4(c.g, c.r, 1, 1);
       }
     )";
@@ -1099,6 +1101,7 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     for (unsigned step = 0; step < 20; ++step) {
       const bool camera = step >= 9;
       const bool overwritten = step == 14;
+      const bool interface_draw = step == 10 || step == 14 || step == 16;
       native_picture = step >= 15;
       const auto epoch = SCALE + camera + native_picture;
       const auto w = native_picture ? WIDTH : W, h = native_picture ? HEIGHT : H;
@@ -1131,6 +1134,46 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
         feed::UnityScene(773, number - 1);
         feed::UnityScene(773, number - 1);
         Check(evaluations == prior + (written || failure || overwritten), "evaluate once at AfterEverything, before the next game draw");
+        if (interface_draw) {
+          D3D11_RASTERIZER_DESC raster = CD3D11_RASTERIZER_DESC(D3D11_DEFAULT);
+          raster.ScissorEnable = TRUE;
+          ComPtr<ID3D11RasterizerState> ui_raster;
+          Check(SUCCEEDED(device->CreateRasterizerState(&raster, &ui_raster)), "Unity clipped camera");
+          const D3D11_VIEWPORT camera_viewport = native_picture
+              ? D3D11_VIEWPORT{0.f, 0.f, float(WIDTH), float(HEIGHT), 0.f, 1.f}
+              : D3D11_VIEWPORT{11.f, 9.f, 80.f, 50.f, 0.f, 1.f};
+          context->RSSetState(ui_raster.Get());
+          context->RSSetViewports(1, &camera_viewport);
+          context->OMSetRenderTargets(1, camera_target.GetAddressOf(), dsv.Get());
+          graph::window.dirty.store(graph::Window::ALL);
+          for (bool visible : {false, true}) {
+            const D3D11_RECT rect{10, visible ? 20 : 10, 40, visible ? 30 : 18};
+            const float cleared = visible ? 1.f : 0.f;
+            context->RSSetScissorRects(1, &rect);
+            graph::UnityDepthClear(context, dsv.Get(), &cleared, nullptr);
+            graph::EndDepthSegment(context, dsv.Get(), &cleared, false);
+            context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, cleared, 0);
+            if (!visible) {
+              Check(!feed::internal::Observe(context, false, {}, {.count = 3}), "keep the low-resolution game draw");
+            } else {
+              graph::GeometryDraw(context, false, {.count = 3}, 2);
+            }
+            UINT n = 1, m = 1;
+            D3D11_RECT back{};
+            D3D11_VIEWPORT original{};
+            context->RSGetScissorRects(&m, &back);
+            context->RSGetViewports(&n, &original);
+            ComPtr<ID3D11RenderTargetView> main;
+            ComPtr<ID3D11DepthStencilView> z;
+            context->OMGetRenderTargets(1, &main, &z);
+            Check(main == camera_target && z == dsv && n == 1 && m == 1 && !std::memcmp(&rect, &back, sizeof(rect))
+                  && !std::memcmp(&camera_viewport, &original, sizeof(camera_viewport)), "restore Unity camera, DSV, viewport and scissor");
+            context->DrawInstanced(3, visible ? 2 : 1, 0, 0);
+          }
+          context->OMSetRenderTargets(0, nullptr, nullptr);
+          context->RSSetState(nullptr);
+          Check(evaluations == prior + 1, "UI must not evaluate the camera a second time");
+        }
         if (overwritten) {
           graph::Transfer(context, low.Get(), nullptr, graph::graph::Kind::Clear);
           const float green[]{0, .75f, 0, 1};
@@ -1146,12 +1189,18 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
           D3D11_MAPPED_SUBRESOURCE camera_readback{};
           Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &camera_readback)), "read Unity camera");
           const auto rgba = *static_cast<const uint32_t*>(camera_readback.pData);
+          if (interface_draw)
+            Check(static_cast<const uint32_t*>(camera_readback.pData)[20 * camera_readback.RowPitch / 4 + 11] == 0xff004080u,
+                  "in-place DLAA retains later native-size interface draws");
           context->Unmap(readback.Get(), 0);
           Check(rgba == (written ? 0xff0000ffu : 0xff004080u), "only successful DLAA can update the camera");
           Check(proof.before_ui && proof.before_ui.Get() != shown, "camera layer has its own lifetime");
           context->CopySubresourceRegion(readback.Get(), 0, 0, 0, 0, proof.before_ui.Get(), 0, nullptr);
           Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &camera_readback)), "read updated camera layer");
           const auto layer = *static_cast<const uint32_t*>(camera_readback.pData);
+          if (interface_draw)
+            Check(static_cast<const uint32_t*>(camera_readback.pData)[20 * camera_readback.RowPitch / 4 + 11] == rgba,
+                  "in-place clean layer precedes native-size interface draws");
           context->Unmap(readback.Get(), 0);
           Check(layer == rgba, "HUD-less color must follow the successful writer");
           continue;
@@ -1187,6 +1236,12 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
       D3D11_MAPPED_SUBRESOURCE result{};
       Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &result)), "read processed stretch");
       const auto rgba = *static_cast<const uint32_t*>(result.pData);
+      if (interface_draw && !overwritten) {
+        const auto at = [&](UINT x, UINT y) { return static_cast<const uint32_t*>(result.pData)[y * result.RowPitch / 4 + x]; };
+        Check(at(22, 20) == rgba && at(21, 40) == rgba && at(22, 39) == rgba && at(80, 40) == rgba
+              && at(22, 40) == 0xffff8040u && at(79, 59) == 0xffff8040u && at(79, 60) == rgba,
+              "Unity projected UI honors scaled viewport, clip and depth clears before and after rebinding");
+      }
       context->Unmap(readback.Get(), 0);
       Check(rgba == (written ? 0xffffff00u : overwritten ? 0xffff00bfu : 0xffff8040u),
             "the original game shader keeps its color transform and later writes");
@@ -1195,11 +1250,14 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
         context->CopyResource(readback.Get(), proof.before_ui.Get());
         Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &result)), "read post-blit scene layer");
         const auto layer = *static_cast<const uint32_t*>(result.pData);
+        if (interface_draw)
+          Check(static_cast<const uint32_t*>(result.pData)[40 * result.RowPitch / 4 + 22] == rgba,
+                "Unity clean layer uses the game transfer without the earlier UI");
         context->Unmap(readback.Get(), 0);
         Check(layer == rgba, "the SR layer includes the game's display transform");
       }
     }
-    std::puts("PASS Unity AfterEverything in-place, stretch to screen or intermediate, later writes, HUD-less and SDK recovery");
+    std::puts("PASS Unity AfterEverything, UI rebind and scaled raster, depth clears, HUD-less, overwrite and SDK recovery");
     scene::Reset();
     feed::Reset(context);
     ID3D11Buffer* unbound = nullptr;

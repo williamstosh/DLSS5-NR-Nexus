@@ -9,6 +9,7 @@
 #include <memory>
 
 #include "scene_depth_dx11.hpp"
+#include "../sr/scene_unity_ui_dx11.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
 
 namespace renodx::addons::dlss5::scene_feed::dx11 {
@@ -141,10 +142,11 @@ struct SceneCopy {
   Surface source;
   ComPtr<ID3D11Texture2D> image;
   ComPtr<ID3D11ShaderResourceView> view;
+  ComPtr<ID3D11RenderTargetView> target;
 
-  bool Save(ID3D11DeviceContext* context, const Surface& surface, ID3D11Texture2D* texture) noexcept {
+  bool Save(ID3D11DeviceContext* context, const Surface& surface, ID3D11Texture2D* texture, bool render = false) noexcept {
     if (!texture || surface.samples != 1) return false;
-    if (!view || source.width != surface.width || source.height != surface.height
+    if (!view || (render && !target) || source.width != surface.width || source.height != surface.height
         || source.storage != surface.storage || source.format != surface.format) {
       ComPtr<ID3D11Device> device;
       context->GetDevice(&device);
@@ -153,8 +155,16 @@ struct SceneCopy {
       D3D11_SHADER_RESOURCE_VIEW_DESC srv{.Format = surface.format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D};
       srv.Texture2D.MipLevels = 1;
       view.Reset();
+      target.Reset();
+      if (render) {
+        desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
+      }
       if (FAILED(device->CreateTexture2D(&desc, nullptr, image.ReleaseAndGetAddressOf()))
           || FAILED(device->CreateShaderResourceView(image.Get(), &srv, &view))) return false;
+      if (render) {
+        const D3D11_RENDER_TARGET_VIEW_DESC rtv{.Format = surface.format, .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D};
+        if (FAILED(device->CreateRenderTargetView(image.Get(), &rtv, &target))) return false;
+      }
     }
     CopyWhole(context, image.Get(), texture, surface.subresource);
     source = surface;
@@ -180,6 +190,7 @@ struct UnitySceneSource {
   uint32_t count = 0;
   ::scene_feed::live_policy::DepthPicker picker;
   SceneCopy color, velocity, after_scale;
+  sr::scene_dx11::UnityOverlay overlay;
   bool scaled_layer = false;
   uintptr_t redirected = 0;
   size_t redirected_at = 0;
@@ -201,6 +212,8 @@ struct UnitySceneSource {
     scale_depth = 0;
     scale_pass = camera_event = 0;
     ReleaseTargets();
+    if (next.scene_sr) overlay.Close();
+    else overlay = {};
     request = next;
     output = redirected = 0;
     seen = saved = paired = visible = turned = scaled_layer = false;
@@ -278,7 +291,8 @@ struct UnitySceneSource {
   // OpenRedirect / RedirectReads: borrow the game's own final blit so
   // Unity still applies its UV orientation, transfer and alpha. Never
   // replace a later write into a recycled camera target with an old copy.
-  void Redirect(ID3D11DeviceContext* context, Pass& pass, const ::scene_feed::graph::Trace& trace) const noexcept {
+  void Redirect(ID3D11DeviceContext* context, Pass& pass, Resources& resources,
+                const ::scene_feed::graph::Trace& trace) noexcept {
     if (!camera_event || !pass.draw.count || pass.output_count != 1) return;
     const auto& target = pass.outputs[0];
     if (target.width != pass.frame.width || target.height != pass.frame.height || target.subresource || target.samples != 1
@@ -288,9 +302,23 @@ struct UnitySceneSource {
       if (read.id != output || read.subresource || read.mip) continue;
       for (size_t j = at; j < trace.Size(); ++j) {
         const auto& step = trace.At(j);
+        if (overlay.touched && step.kind == ::scene_feed::graph::Kind::Geometry) continue;
         for (uint32_t k = 0; k < step.writes; ++k) if (step.write[k] == output) return;
       }
       if (!PlainScaleTarget(context, pass.frame.width, pass.frame.height, true)) return;
+      if (overlay.clean && read.format == color.source.format) resources.camera_view = overlay.clean;
+      if (overlay.touched) {
+        resources.camera_overlay = overlay.Read(context, read.format);
+        if (!resources.camera_overlay) return;
+        // Apply Unity's exact transfer to a separate HUD-less target.
+        // Preserve alpha when the stretch uses ColorMask RGB.
+        ComPtr<ID3D11RenderTargetView> game;
+        ComPtr<ID3D11DepthStencilView> depth;
+        if (request.layer && overlay.SingleTarget(context, game, depth)
+            && after_scale.Save(context, target, resources.outputs[0].Get(), true)) {
+          resources.camera_layer = after_scale.target;
+        }
+      }
       pass.graph.camera_redirect = true;
       pass.graph.stretch_input = i;
       pass.graph.stretch = Stretch::RESAMPLE;
@@ -370,6 +398,7 @@ struct UnitySceneSource {
   // been recycled. A later replacement of the whole output loses it.
   void Finish(const ::scene_feed::graph::Trace& trace, uintptr_t displayed) noexcept {
     ReleaseTargets();
+    overlay.Close();
     const bool linked = !request.Scale() || path.Finish(displayed);
     if (!seen || !displayed || !linked) return;
     namespace graph = ::scene_feed::graph;
