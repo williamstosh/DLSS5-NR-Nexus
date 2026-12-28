@@ -146,11 +146,17 @@ int main() {
     SceneDeliveryEx extra{};
     extra.scene.depth = offer;
     extra.hudless = Token<ID3D12Resource>(5);
+    extra.scene.motion = Token<ID3D12Resource>(6);
+    extra.sparse = {Token<ID3D12Resource>(7), DXGI_FORMAT_R16G16_UNORM, 960, 540};
     const DepthScope scope(extra);
     SceneDelivery* scene = nullptr;
     Check(CurrentSceneEx(key) == &extra && CurrentDepth(key) == &extra.scene.depth
               && CurrentDepth(key, &scene) == &extra.scene.depth && scene == &extra.scene,
           "all carrier query sizes borrow the same frame");
+    const auto& packed = CurrentSceneEx(key)->sparse;
+    Check(packed.packed == Token<ID3D12Resource>(7) && packed.width == 960 && packed.height == 540
+              && scene->motion == Token<ID3D12Resource>(6) && !CurrentSceneEx({key.generation, key.sequence + 1, key.display_epoch}),
+          "the raw marker belongs to the decoded slot, never a different source frame");
     CurrentSceneEx(key)->hudless_requested = true;
     Check(extra.hudless_requested && !scene->depth.requested && request(scene->depth, source),
           "a layer reader leaves the guide reader independent");

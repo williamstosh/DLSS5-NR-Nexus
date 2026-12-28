@@ -1293,6 +1293,8 @@ struct GuideSubmission {
       CancelStaged();
     }
     // A camera-only producer cannot displace an independently supplied game M.
+    // Keep its transform for an explicitly marked hole in a borrowed field.
+    const auto* offered_camera = scene;
     if (scene && frame.native_motion && scene->velocity_format == DXGI_FORMAT_UNKNOWN) scene = nullptr;
     const bool discovered_depth = scene != nullptr;
     if (!scene && native_states) scene = native_states->DepthCamera(frame);
@@ -1493,8 +1495,13 @@ struct GuideSubmission {
     // own references. A supplied SDK vector always wins before this stage.
     std::shared_ptr<Dx12Context::VelocityAudit> audit;
     bool decoded_motion = false;
+    const auto* scene_input_camera = scene;
     SparseMotionDx12 sparse;
-    const SceneMotionDx12* sparse_camera = nullptr;
+    if (carrier.motion && frame.native_depth && producer->CanComposePicture()) {
+      // BeginRead already reserved the imported slot and the decoded
+      // texture. An older Carrier simply offers no additional raw view.
+      if (const auto* extra = bridge::CurrentSceneEx(carrier.view->key)) sparse = extra->sparse;
+    }
     if (!frame.native_motion && !earlier && !staged && native_states && native_states->velocity.owner) {
       const auto& raw = native_states->velocity;
       audit = std::move(producer->velocity_audit);
@@ -1508,7 +1515,6 @@ struct GuideSubmission {
           raw.key, sequence, frame.reset ? 0 : raw.reference, index, completed, submitted + 1,
           raw.width, raw.height, frame.color_state, raw.state, raw.format, raw.family, &sparse);
       if (decoded) {
-        if (sparse.packed && scene && scene->Matches(frame)) sparse_camera = scene;
         scene = nullptr;
         nvof = {};
         frame.native_motion = decoded;
@@ -1552,11 +1558,13 @@ struct GuideSubmission {
       // The audit restores the attachment after decoding. Borrow that
       // exact read again alongside the decoded fallback, on the same list.
       NativeStates packed_states;
-      if (fill_sparse) packed_states.motion = native_states->velocity.state;
+      if (fill_sparse) packed_states.motion = carrier.motion ? D3D12_RESOURCE_STATE_COMMON : native_states->velocity.state;
       NativeRead packed_read(frame.commands, sparse.packed, nullptr,
           fill_sparse && !(packed_states.motion & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ? &packed_states : nullptr);
+      const auto* camera_for_fill = carrier.motion ? offered_camera : scene_input_camera;
+      if (fill_sparse && camera_for_fill && !camera_for_fill->MatchesCamera(frame)) camera_for_fill = nullptr;
       recorded_composition = producer->module->record_scene_compose(
-          producer->native, &frame, fill_sparse ? sparse_camera : scene, scene_feed::Generation(), &composition,
+          producer->native, &frame, fill_sparse ? camera_for_fill : scene, scene_feed::Generation(), &composition,
           fill_sparse ? &sparse : nullptr);
     }
     const bool composed_motion = recorded_composition && composition.Bind(frame);

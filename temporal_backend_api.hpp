@@ -185,13 +185,18 @@ struct SceneMotionDx12 {
   float camera[11]{};
   DXGI_FORMAT velocity_format = DXGI_FORMAT_UNKNOWN;
 
-  bool Matches(const FrameDx12& frame) const noexcept {
+  bool MatchesCamera(const FrameDx12& frame) const noexcept {
     if (frame.motion_includes_jitter || frame.media_body.sample) return false;
     for (const auto value : camera) {
       if (!std::isfinite(value)) return false;
     }
     if ((camera[0] == 0.f && camera[1] == 0.f && camera[2] == 0.f && camera[3] == 0.f)
         || (camera[4] == 0.f && camera[5] == 0.f && camera[6] == 0.f && camera[7] == 0.f)) return false;
+    return true;
+  }
+
+  bool Matches(const FrameDx12& frame) const noexcept {
+    if (!MatchesCamera(frame)) return false;
     if (!frame.native_motion) return velocity_format == DXGI_FORMAT_UNKNOWN;
     const auto desc = frame.native_motion->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1

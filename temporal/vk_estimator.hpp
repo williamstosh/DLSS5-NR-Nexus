@@ -630,11 +630,7 @@ struct Estimator {
         input.native_depth_inverted, source.source_sequence,
         source.reset ? 0 : source.source_sequence - 1, camera.camera);
     const bool fill_sparse = sparse.packed && input.native_depth;
-    const bool camera_ready = projected && (!input.native_motion || fill_sparse) && [&] {
-      auto camera_input = input;
-      camera_input.native_motion = nullptr;
-      return camera.Matches(camera_input);
-    }();
+    const bool camera_ready = projected && (!input.native_motion || fill_sparse) && camera.MatchesCamera(input);
     SceneCompositionDx12 composition{};
     bool recorded_composition = false;
     if ((!input.native_motion || fill_sparse) && native && native->want_reconstruction && !source.media_identified

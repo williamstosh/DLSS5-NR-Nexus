@@ -750,6 +750,7 @@ int Run(Session* session) {
     // Compare the actual source color, before any output processing. The
     // audit, color copy and decoded plane share this slot's GPU timeline.
     ID3D12Resource* decoded = nullptr;
+    renodx::addons::dlss5::temporal_backend::SparseMotionDx12 sparse;
     if (SceneDepthApi(route.api) && !redraw) {
       const auto& raw = frame.candidate;
       const auto plane = MotionFormatIndex(raw.format);
@@ -763,7 +764,7 @@ int Run(Session* session) {
                                input.depth.motion[plane].Get(), raw.key,
                                frame.sequence, raw.reference, selected, completed, output.submitted + 1, raw.width, raw.height,
                                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, raw.format,
-                               static_cast<::scene_feed::engine_motion::Family>(frame.motion_family));
+                               static_cast<::scene_feed::engine_motion::Family>(frame.motion_family), &sparse);
       } else {
         audit.Discontinuity();
       }
@@ -827,6 +828,7 @@ int Run(Session* session) {
         if (view.image) scene.camera = frame.depth.camera;
       }
       if (decoded) {
+        extra.sparse = sparse;
         scene.motion = decoded;
         scene.fields.width = frame.candidate.width;
         scene.fields.height = frame.candidate.height;

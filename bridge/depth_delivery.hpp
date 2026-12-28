@@ -10,6 +10,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "../temporal_backend_api.hpp"
 #include "identity.hpp"
 #include "protocol.hpp"
 
@@ -113,6 +114,9 @@ struct SceneDeliveryEx {
   // queue points until this slot is safe for the source to write again.
   ID3D12Fence* completion = nullptr;
   uint64_t value = 0;
+  // Same imported slot, queue and retirement point as scene.motion.
+  // Never post the borrowed pointer in the source-process mailbox.
+  temporal_backend::SparseMotionDx12 sparse;
 };
 static_assert(std::is_standard_layout_v<SceneDeliveryEx> && offsetof(SceneDeliveryEx, scene) == 0);
 
