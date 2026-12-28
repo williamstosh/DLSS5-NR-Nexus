@@ -1704,6 +1704,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }), "NR contains one pass chain and the selected phase editor");
         check(!contains(runtime::kSetUnifiedDlssSr) && !contains(runtime::kSetHdrBackend),
               "NR no longer repeats the SR or HDR converter editor");
+        check(find("##present_restore_scope").id != 0 && contains(runtime::kSetPresentSdrRestorePolicy),
+              "NR owns the actual versioned Present scope and SDR restore control");
       } else if (target == Page::UPSCALING) {
         check(contains(runtime::kSetUnifiedDlssSr) && shows_temporal_text(ui::Tr("NVIDIA RTX VSR"))
                   && !shows_temporal_text(ui::Tr("Fullscreen mode")), "Upscaling owns DLSS SR and VSR only");
@@ -1721,6 +1723,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && !contains(runtime::kSetUnifiedDlssSr), "General owns display and HDR, not SR");
       } else {
         check(shows_temporal_text(ui::Tr(ui::text::kAbout)), "Diagnostics owns the version/about section");
+        check(!contains(runtime::kSetPresentSdrRestorePolicy) && std::ranges::none_of(items, [](const auto& entry) {
+          return entry.second.label.ends_with("##present_restore_scope") || entry.second.label.ends_with("##present_hdr_pedestal");
+        }), "Diagnostics retains receipts and capture tools without editing formal Present policy");
       }
       check(profile::Snapshot() == baseline, "page navigation and driver return preserve profile settings");
       interaction = "real six-page navigation, current control ownership and configuration preservation; synthetic ImGui fixture";

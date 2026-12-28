@@ -2956,6 +2956,17 @@ inline constexpr Translation kBg[] = {
     {"Checking game inputs", "Проверка на данните от играта"},
     {"No game motion or depth", "Няма данни за движение или дълбочина от играта"},
     {"Incomplete game inputs", "Непълни данни от играта"},
+    {"Present restoration", "Възстановяване в Present"},
+    {"Final Present only", "Само финален Present"},
+    {"Final Present and pre-FG", "Финален Present и преди FG"},
+    {"Legacy (inherit SDR restore)", "Стар (наследяване на SDR възстановяването)"},
+    {"Off (recommended)", "Изкл. (препоръчително)"},
+    {"Legacy Auto", "Стар автоматичен"},
+    {"Legacy Every block", "Стар по блокове"},
+    {"Legacy Smooth", "Стар изгладен"},
+    {"Legacy", "Стар"},
+    {"Inherited: legacy SDR behavior; HDR at final Present only.", "Наследено: старо поведение на SDR; HDR само във финалния Present."},
+    {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "Изкл. пропуска старото блоково изваждане на SDR; наследяването използва глобалния режим."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

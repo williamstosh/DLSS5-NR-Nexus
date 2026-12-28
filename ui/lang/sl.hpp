@@ -2956,6 +2956,17 @@ inline constexpr Translation kSl[] = {
     {"Checking game inputs", "Preverjanje vhodov igre"},
     {"No game motion or depth", "Igra ne podaja gibanja ali globine"},
     {"Incomplete game inputs", "Nepopolni podatki igre"},
+    {"Present restoration", "Obnovitev Present"},
+    {"Final Present only", "Samo končni Present"},
+    {"Final Present and pre-FG", "Končni Present in pred FG"},
+    {"Legacy (inherit SDR restore)", "Staro (podeduj obnovitev SDR)"},
+    {"Off (recommended)", "Izklop (priporočeno)"},
+    {"Legacy Auto", "Staro samodejno"},
+    {"Legacy Every block", "Staro po blokih"},
+    {"Legacy Smooth", "Staro glajeno"},
+    {"Legacy", "Staro"},
+    {"Inherited: legacy SDR behavior; HDR at final Present only.", "Podedovano: staro vedenje SDR; HDR le pri končnem Present."},
+    {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "Izklop preskoči staro odštevanje blokov SDR; podedovano uporabi globalni način."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

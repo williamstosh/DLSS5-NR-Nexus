@@ -2956,6 +2956,17 @@ inline constexpr Translation kKo[] = {
     {"Checking game inputs", "게임 입력 확인 중"},
     {"No game motion or depth", "게임 모션과 깊이 없음"},
     {"Incomplete game inputs", "게임 입력이 불완전함"},
+    {"Present restoration", "Present 복원"},
+    {"Final Present only", "최종 Present만"},
+    {"Final Present and pre-FG", "최종 Present 및 FG 이전"},
+    {"Legacy (inherit SDR restore)", "레거시 (SDR 복원 상속)"},
+    {"Off (recommended)", "끄기 (권장)"},
+    {"Legacy Auto", "레거시 자동"},
+    {"Legacy Every block", "레거시 블록별"},
+    {"Legacy Smooth", "레거시 부드럽게"},
+    {"Legacy", "레거시"},
+    {"Inherited: legacy SDR behavior; HDR at final Present only.", "상속: 레거시 SDR 동작, HDR은 최종 Present만."},
+    {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "끄기는 기존 SDR 블록 차감을 생략하고, 상속은 전역 모드를 사용합니다."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -2956,6 +2956,17 @@ inline constexpr Translation kIt[] = {
     {"Checking game inputs", "Verifica degli input del gioco"},
     {"No game motion or depth", "Nessun dato di movimento o profondità dal gioco"},
     {"Incomplete game inputs", "Input del gioco incompleti"},
+    {"Present restoration", "Ripristino Present"},
+    {"Final Present only", "Solo Present finale"},
+    {"Final Present and pre-FG", "Present finale e prima di FG"},
+    {"Legacy (inherit SDR restore)", "Precedente (eredita ripristino SDR)"},
+    {"Off (recommended)", "Disattivato (consigliato)"},
+    {"Legacy Auto", "Precedente automatico"},
+    {"Legacy Every block", "Precedente ogni blocco"},
+    {"Legacy Smooth", "Precedente attenuato"},
+    {"Legacy", "Precedente"},
+    {"Inherited: legacy SDR behavior; HDR at final Present only.", "Ereditato: comportamento SDR precedente; HDR solo al Present finale."},
+    {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "Disattivato omette la precedente sottrazione a blocchi SDR; eredita usa la modalità globale."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

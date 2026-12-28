@@ -2956,6 +2956,17 @@ inline constexpr Translation kJa[] = {
     {"Checking game inputs", "ゲーム入力を確認中"},
     {"No game motion or depth", "ゲームのモーションと深度なし"},
     {"Incomplete game inputs", "ゲーム入力が不完全"},
+    {"Present restoration", "Present の復元"},
+    {"Final Present only", "最終 Present のみ"},
+    {"Final Present and pre-FG", "最終 Present と FG 前"},
+    {"Legacy (inherit SDR restore)", "従来方式（SDR 復元を継承）"},
+    {"Off (recommended)", "オフ（推奨）"},
+    {"Legacy Auto", "従来の自動"},
+    {"Legacy Every block", "従来のブロック単位"},
+    {"Legacy Smooth", "従来の平滑化"},
+    {"Legacy", "従来方式"},
+    {"Inherited: legacy SDR behavior; HDR at final Present only.", "継承：SDR は従来動作、HDR は最終 Present のみ。"},
+    {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "オフは従来の SDR ブロック減算を省略し、継承は全体設定を使用します。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

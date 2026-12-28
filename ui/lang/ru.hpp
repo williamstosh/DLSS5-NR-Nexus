@@ -2956,6 +2956,17 @@ inline constexpr Translation kRu[] = {
     {"Checking game inputs", "Проверка данных игры"},
     {"No game motion or depth", "Нет данных движения и глубины от игры"},
     {"Incomplete game inputs", "Неполные данные игры"},
+    {"Present restoration", "Восстановление Present"},
+    {"Final Present only", "Только финальный Present"},
+    {"Final Present and pre-FG", "Финальный Present и до FG"},
+    {"Legacy (inherit SDR restore)", "Старый (наследовать восстановление SDR)"},
+    {"Off (recommended)", "Выкл. (рекомендуется)"},
+    {"Legacy Auto", "Старый, авто"},
+    {"Legacy Every block", "Старый, каждый блок"},
+    {"Legacy Smooth", "Старый, сглаженный"},
+    {"Legacy", "Старый"},
+    {"Inherited: legacy SDR behavior; HDR at final Present only.", "Наследуется: прежнее поведение SDR; HDR только в финальном Present."},
+    {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "Выкл. пропускает старое блочное вычитание SDR; наследование использует глобальный режим."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

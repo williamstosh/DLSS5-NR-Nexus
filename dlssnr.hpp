@@ -43035,6 +43035,73 @@ inline void DrawObservedNrPasses() {
   }
 }
 
+inline void DrawPresentRestoreControls(const ui::PanelText& text) {
+  if (!ui::TreeNode("present_restore_controls", text.Tr("Present restoration"), ImGuiTreeNodeFlags_CollapsingHeader)) return;
+  present_restore_scope::Configuration scope;
+  {
+    std::shared_lock lock(present_restore_configuration.mutex);
+    scope = present_restore_configuration.scope;
+  }
+  // Inherited is not an alias for explicit final-only: pre-FG SDR differs.
+  constexpr const char* choices[] = {"Final Present only", "Final Present and pre-FG"};
+  const int scope_selected = static_cast<int>(scope.scope);
+  ImGui::BeginDisabled(!scope.writable);
+  if (text.modern) ui::RowLabel("Present restore scope", nullptr, true);
+  else ui::ControlLabel("Present restore scope");
+  if (ImGui::BeginCombo("##present_restore_scope", text.Tr(scope.inherited ? "Inherited" : choices[scope_selected]))) {
+    for (int index = 0; index < 2; ++index) {
+      if (ImGui::Selectable(text.Tr(choices[index]), !scope.inherited && scope_selected == index)
+          && !SavePresentRestoreScope(static_cast<present_restore_scope::Scope>(index))) {
+        Log(reshade::log::level::warning, "Present restore scope pair could not be verified; selection not applied");
+      }
+    }
+    ImGui::EndCombo();
+  }
+  ImGui::EndDisabled();
+  if (scope.inherited) {
+    ImGui::TextWrapped("%s", text.Tr("Inherited: legacy SDR behavior; HDR at final Present only."));
+  }
+  if (!scope.writable) ImGui::TextWrapped("%s", text.Tr("Newer or invalid game configuration is read-only."));
+
+  constexpr const char* sdr_policies[] = {
+      "Legacy (inherit SDR restore)", "Off (recommended)", "Legacy Auto", "Legacy Every block", "Legacy Smooth"};
+  const bool sdr_active = hook_point.load() == kHookPresent && present_sdr_restore_active.load(std::memory_order_relaxed);
+  const bool sdr_writable = present_sdr_restore_config_writable.load(std::memory_order_relaxed);
+  ImGui::BeginDisabled(!sdr_active || !sdr_writable);
+  ChoiceSetting(text, kSetPresentSdrRestorePolicy, "Present SDR restore", sdr_policies,
+                "Off skips legacy SDR block subtraction; inherit uses the global mode.");
+  ImGui::EndDisabled();
+  if (!sdr_writable) ImGui::TextWrapped("%s", text.Tr("Newer or invalid game configuration is read-only."));
+  else if (!sdr_active) ImGui::TextWrapped("%s", text.Tr("Unavailable in current environment"));
+
+  present_hdr_pedestal::Configuration hdr_configuration;
+  {
+    std::shared_lock lock(hdr_pedestal_policy_state.mutex);
+    hdr_configuration = hdr_pedestal_policy_state.configuration;
+  }
+  constexpr const char* hdr_policies[] = {"Legacy", "Off (recommended)", "Legacy Smooth"};
+  const int hdr_selected = static_cast<int>(hdr_configuration.policy);
+  const bool hdr_active = present_hdr_pedestal_active.load(std::memory_order_relaxed);
+  ImGui::BeginDisabled(!hdr_active || !hdr_configuration.writable);
+  if (text.modern) ui::RowLabel("Present HDR pedestal", nullptr, true);
+  else ui::ControlLabel("Present HDR pedestal");
+  const int hdr_choice = ui::Segmented("##present_hdr_pedestal", hdr_policies, 3, hdr_selected, nullptr);
+  if (hdr_choice >= 0 && hdr_choice != hdr_selected) {
+    std::unique_lock config_lock(present_restore_configuration.mutex);
+    std::unique_lock policy_lock(hdr_pedestal_policy_state.mutex);
+    if (hdr_pedestal_policy_state.configuration.writable) {
+      ++present_restore_configuration.epoch;
+      hdr_pedestal_policy_state.configuration = present_hdr_pedestal::LoadPolicy(
+          static_cast<uint32_t>(hdr_choice), present_hdr_pedestal::CONFIG_VERSION);
+      configuration::Set(nullptr, kConfigSection, "NRPresentHdrPedestalPolicy", static_cast<uint32_t>(hdr_choice));
+      configuration::Set(nullptr, kConfigSection, "NRPresentHdrPedestalConfigVersion", present_hdr_pedestal::CONFIG_VERSION);
+    }
+  }
+  ImGui::EndDisabled();
+  if (!hdr_configuration.writable) ImGui::TextWrapped("%s", text.Tr("Newer or invalid game configuration is read-only."));
+  else if (!hdr_active) ImGui::TextWrapped("%s", text.Tr("Unavailable in current environment"));
+}
+
 inline void DrawSectionDiagnosticsRaw() {
   const auto draw_roi = [](const char* label, int(&roi)[4]) {
     ImGui::PushID(label);
@@ -43060,18 +43127,6 @@ inline void DrawSectionDiagnosticsRaw() {
         std::shared_lock config_lock(present_restore_configuration.mutex);
         configuration = present_restore_configuration.scope;
       }
-      constexpr const char* choices[] = {"Final Present only", "Final Present and pre-FG"};
-      int selected = (configuration.inherited ? -1 : static_cast<int>(configuration.scope));
-      ImGui::BeginDisabled(!configuration.writable);
-      if (ImGui::Combo(ui::ControlLabel("Present restore scope").c_str(), &selected, choices, 2)) {
-        if (!SavePresentRestoreScope(static_cast<present_restore_scope::Scope>(selected))) {
-          Log(reshade::log::level::warning, "Present restore scope pair could not be verified; selection not applied");
-        }
-      }
-      ImGui::EndDisabled();
-      if (configuration.inherited) {
-        ImGui::TextUnformatted("Inherited configuration: existing SDR behavior; HDR final Present only");
-      }
       {
         std::shared_lock lock(present_restore_effective.mutex);
         ImGui::Text("Restore owner: %s (%s)",
@@ -43080,7 +43135,8 @@ inline void DrawSectionDiagnosticsRaw() {
                 ? present_restore_scope::ReasonText(present_restore_effective.reason) : "contract_rejected");
         ImGui::Text("Owner service: %s", present_restore_effective.status.c_str());
       }
-      if (!configuration.writable) ImGui::TextUnformatted("Scope configuration is read-only");
+      ImGui::Text("Scope configuration: %s%s", present_restore_scope::ReasonText(configuration.reason),
+                  (configuration.writable ? "" : " (read-only)"));
       static int prefg_roi[4] = {0, 0, 256, 128};
       static const char* prefg_request_status = "One bounded multi-role ROI; incomplete or unproven transactions remain invalid.";
       draw_roi("Pre-FG ROI x / y / width / height", prefg_roi);
@@ -43101,48 +43157,16 @@ inline void DrawSectionDiagnosticsRaw() {
       }
     }
     {
-      constexpr const char* policies[] = {
-          "Legacy (inherit NRSdrBlackRestore)", "Off (recommended)",
-          "Legacy Auto", "Legacy Every block", "Legacy Smooth"};
-      ImGui::BeginDisabled(hook_point.load() != kHookPresent
-                           || !present_sdr_restore_active.load(std::memory_order_relaxed)
-                           || !present_sdr_restore_config_writable.load(std::memory_order_relaxed));
-      ChoiceSetting(text, kSetPresentSdrRestorePolicy, "Present SDR restore", policies,
-                    "SDR Present only. Off skips legacy block subtraction; recommended for dark bands and text boxes."
-                    " Legacy inherits the global mode. New and migrated configurations use Off;"
-                    " explicit diagnostic choices are preserved after migration."
-                    " Inactive for HDR. A newer restore config version disables edits and preserves its keys.");
-      ImGui::EndDisabled();
-    }
-    {
-      present_hdr_pedestal::Configuration configuration;
-      {
-        std::shared_lock policy_lock(hdr_pedestal_policy_state.mutex);
-        configuration = hdr_pedestal_policy_state.configuration;
-      }
-      constexpr const char* policies[] = {"Legacy", "Off (recommended)", "Legacy Smooth"};
-      int selected = static_cast<int>(configuration.policy);
-      ImGui::BeginDisabled(!present_hdr_pedestal_active.load(std::memory_order_relaxed) || !configuration.writable);
-      if (ImGui::Combo(ui::ControlLabel("Present HDR pedestal").c_str(), &selected, policies, 3)) {
-        std::unique_lock config_lock(present_restore_configuration.mutex);
-        std::unique_lock policy_lock(hdr_pedestal_policy_state.mutex);
-        if (hdr_pedestal_policy_state.configuration.writable) {
-          ++present_restore_configuration.epoch;
-          hdr_pedestal_policy_state.configuration = present_hdr_pedestal::LoadPolicy(
-              static_cast<uint32_t>(selected), present_hdr_pedestal::CONFIG_VERSION);
-          configuration::Set(nullptr, kConfigSection, "NRPresentHdrPedestalPolicy", static_cast<uint32_t>(selected));
-          configuration::Set(nullptr, kConfigSection, "NRPresentHdrPedestalConfigVersion", present_hdr_pedestal::CONFIG_VERSION);
-        }
-      }
-      ImGui::EndDisabled();
+      std::shared_lock policy_lock(hdr_pedestal_policy_state.mutex);
+      const auto configuration = hdr_pedestal_policy_state.configuration;
       ImGui::Text("HDR pedestal: %s%s",
                   present_hdr_pedestal::ReasonText(present_hdr_pedestal_reason.load(std::memory_order_relaxed)),
                   (configuration.writable ? "" : " (read-only configuration)"));
-      ImGui::BeginDisabled(!present_hdr_pedestal_active.load(std::memory_order_relaxed));
-      ToggleSetting(text, kSetDebugHdrPedestal, "Bypass HDR pedestal (session only)",
-                    "Only zero the HDR commit application gate. Keep legacy measurement and NR history; never saved.");
-      ImGui::EndDisabled();
     }
+    ImGui::BeginDisabled(!present_hdr_pedestal_active.load(std::memory_order_relaxed));
+    ToggleSetting(text, kSetDebugHdrPedestal, "Bypass HDR pedestal (session only)",
+                  "Only zero the HDR commit application gate. Keep legacy measurement and NR history; never saved.");
+    ImGui::EndDisabled();
     ToggleSetting(text, kSetDebugRestore, "Bypass SDR restore",
                 "Skip only SDR restore; keep the NR model and codec route.");
     ToggleSetting(text, kSetDebugLook, "Bypass host look",
@@ -45003,6 +45027,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   if (ui::TreeNode("HDR Colour Bridge", "HDR Colour Bridge", kSectionFlags)) {
     DrawSectionCodecCombo(text);
     DrawSectionHdrDetails(text);
+    DrawPresentRestoreControls(text);
   }
   if (DiagnosticsHeader(text)) {
     DrawRuntimeStatus(card);
@@ -45219,6 +45244,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         // Passes 2-4 already expose their independent controls in their own
         // editor. These are the shared/first-pass compatibility controls.
         DrawSectionHdrDetails(text);
+        DrawPresentRestoreControls(text);
         DrawChainedHistory(text);
       }
       if (reset) ResetSettings({kNrFixesSettings});

@@ -2956,6 +2956,17 @@ inline constexpr Translation kTr[] = {
     {"Checking game inputs", "Oyun verileri kontrol ediliyor"},
     {"No game motion or depth", "Oyundan hareket veya derinlik verisi yok"},
     {"Incomplete game inputs", "Oyun verileri eksik"},
+    {"Present restoration", "Present geri yükleme"},
+    {"Final Present only", "Yalnızca son Present"},
+    {"Final Present and pre-FG", "Son Present ve FG öncesi"},
+    {"Legacy (inherit SDR restore)", "Eski (SDR geri yüklemeyi devral)"},
+    {"Off (recommended)", "Kapalı (önerilen)"},
+    {"Legacy Auto", "Eski otomatik"},
+    {"Legacy Every block", "Eski blok başına"},
+    {"Legacy Smooth", "Eski yumuşak"},
+    {"Legacy", "Eski"},
+    {"Inherited: legacy SDR behavior; HDR at final Present only.", "Devralınan: eski SDR davranışı; HDR yalnızca son Present'ta."},
+    {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "Kapalı, eski SDR blok çıkarmasını atlar; devral seçeneği genel modu kullanır."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

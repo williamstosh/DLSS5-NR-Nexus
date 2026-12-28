@@ -2956,6 +2956,17 @@ inline constexpr Translation kTh[] = {
     {"Checking game inputs", "กำลังตรวจสอบข้อมูลจากเกม"},
     {"No game motion or depth", "ไม่มีข้อมูลการเคลื่อนไหวหรือความลึกจากเกม"},
     {"Incomplete game inputs", "ข้อมูลจากเกมไม่ครบถ้วน"},
+    {"Present restoration", "การคืนค่า Present"},
+    {"Final Present only", "เฉพาะ Present สุดท้าย"},
+    {"Final Present and pre-FG", "Present สุดท้ายและก่อน FG"},
+    {"Legacy (inherit SDR restore)", "แบบเดิม (สืบทอดการคืนค่า SDR)"},
+    {"Off (recommended)", "ปิด (แนะนำ)"},
+    {"Legacy Auto", "แบบเดิมอัตโนมัติ"},
+    {"Legacy Every block", "แบบเดิมทุกบล็อก"},
+    {"Legacy Smooth", "แบบเดิมปรับเรียบ"},
+    {"Legacy", "แบบเดิม"},
+    {"Inherited: legacy SDR behavior; HDR at final Present only.", "สืบทอด: พฤติกรรม SDR แบบเดิม; HDR เฉพาะ Present สุดท้าย"},
+    {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "ปิดจะข้ามการลบค่าต่อบล็อก SDR แบบเดิม ส่วนสืบทอดจะใช้โหมดส่วนกลาง"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -2966,6 +2966,17 @@ inline constexpr Translation kZhHans[] = {
     {"Checking game inputs", "正在识别游戏输入"},
     {"No game motion or depth", "游戏未提供运动和深度"},
     {"Incomplete game inputs", "游戏输入不完整"},
+    {"Present restoration", "Present 恢复"},
+    {"Final Present only", "仅最终 Present"},
+    {"Final Present and pre-FG", "最终 Present 与补帧前"},
+    {"Legacy (inherit SDR restore)", "旧版（继承 SDR 恢复）"},
+    {"Off (recommended)", "关闭（推荐）"},
+    {"Legacy Auto", "旧版自动"},
+    {"Legacy Every block", "旧版逐块"},
+    {"Legacy Smooth", "旧版平滑"},
+    {"Legacy", "旧版"},
+    {"Inherited: legacy SDR behavior; HDR at final Present only.", "继承旧行为：SDR 沿用旧版，HDR 仅最终 Present。"},
+    {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "关闭将跳过 SDR 的旧版分块减法；继承则沿用全局模式。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
