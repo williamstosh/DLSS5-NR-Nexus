@@ -705,7 +705,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     runtime::RefreshUiLanguage();
     const auto production_page = [&] {
       using Page = ui::menu_navigation::Page;
-      if (scenario.action == "six-page") return static_cast<Page>(scenario.page);
+      if (scenario.action == "six-page" || scenario.action == "floating-host" || scenario.action == "gamepad-host") return static_cast<Page>(scenario.page);
       if (scene_overview) return Page::OVERVIEW;
       if (scene_upscale) return Page::UPSCALING;
       if (sr_snapshot || video_sr_snapshot) return Page::UPSCALING;
@@ -1818,6 +1818,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && runtime::menu_host.drawn == runtime::MenuHostState::Surface::FLOATING,
             "real gamepad chord opens floating Nexus without the ReShade overlay");
       press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+      if (runtime::ui_menu_page != static_cast<int>(Page::NEURAL_RENDERING)) {
+        std::printf("controller page=%d mode=%d focused=%d nav=%08x\n", runtime::ui_menu_page,
+                    pad::gamepad_mode, runtime::menu_host.focused, ImGui::GetCurrentContext()->NavId);
+      }
       check(runtime::ui_menu_page == static_cast<int>(Page::NEURAL_RENDERING), "RB reaches the next actual page");
       press(XINPUT_GAMEPAD_LEFT_SHOULDER);
       check(runtime::ui_menu_page == static_cast<int>(Page::OVERVIEW), "LB returns to the previous actual page");
@@ -1826,8 +1830,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
       press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
       check(runtime::ui_menu_page == static_cast<int>(Page::NEURAL_RENDERING), "two RB edges advance two pages, not four");
+      auto* const nav_context = ImGui::GetCurrentContext();
+      const auto nr_switch = find("##nr_enable").id;
+      check(items.contains(nr_switch), "the real NR enable switch is present");
+      for (int n = 0; n < 12 && nav_context->NavId != nr_switch; ++n) {
+        press(n < 6 ? XINPUT_GAMEPAD_DPAD_UP : XINPUT_GAMEPAD_DPAD_DOWN);
+      }
+      check(nav_context->NavId == nr_switch, "native controller focus reaches the real NR enable switch");
+      const bool requested = runtime::enabled.load();
+      press(XINPUT_GAMEPAD_A);
+      check(runtime::enabled.load() != requested, "A activates the real NR setting");
+      press(XINPUT_GAMEPAD_A);
+      check(runtime::enabled.load() == requested, "A restores the real NR setting");
       for (int n = 0; n < 4; ++n) press(XINPUT_GAMEPAD_DPAD_DOWN);
-      check(ImGui::GetCurrentContext()->NavId != 0, "native ImGui gamepad navigation focuses real controls");
+      check(nav_context->NavId != 0, "native ImGui gamepad navigation focuses real controls");
       auto* content = menu_settings_window();
       const float scroll_before = content->Scroll.y;
       controller_fixture->ry = -1.f;
@@ -1836,6 +1852,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       frame(); frame();
       check(content->Scroll.y >= scroll_before && content->Scroll.y <= content->ScrollMax.y,
             "the right stick scrolls the actual content without leaving its bounds");
+      if (nav_context->NavWindow == content && content->Scroll.y > scroll_before) {
+        const auto active = nav_context->NavWindow->NavRectRel[nav_context->NavLayer];
+        check(active.Min.y + content->Pos.y >= content->InnerClipRect.Min.y - 1.f
+                  && active.Max.y + content->Pos.y <= content->InnerClipRect.Max.y + 1.f,
+              "right-stick scrolling retains a visible actual focus target");
+      }
       press(XINPUT_GAMEPAD_B);
       check(!runtime::floating_menu_open, "B closes the last focused menu surface");
       press(pad::kDefaultChord);
