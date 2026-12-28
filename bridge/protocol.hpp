@@ -110,7 +110,8 @@ struct MotionCandidate {
 // Each typed candidate needs its own persistent handle per slot, even
 // when two formats occupy the same number of bytes.
 inline constexpr std::array MOTION_FORMATS{
-    DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R16G16B16A16_SNORM};
+    DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R16G16B16A16_SNORM,
+    DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16_SNORM};
 
 inline constexpr size_t MotionFormatIndex(DXGI_FORMAT format) noexcept {
   for (size_t i = 0; i < MOTION_FORMATS.size(); ++i) {

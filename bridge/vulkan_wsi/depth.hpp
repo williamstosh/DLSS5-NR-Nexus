@@ -24,8 +24,7 @@ namespace renodx::addons::dlss5::bridge::vulkan_wsi {
 namespace scene = temporal_backend::vulkan;
 namespace motion_policy = ::scene_feed::vulkan_observer;
 inline uint32_t VelocityRank(VkFormat format) noexcept {
-  return format == VK_FORMAT_R16G16B16A16_SNORM ? ::scene_feed::live_policy::VelocityRank(DXGI_FORMAT_R16G16B16A16_SNORM)
-                                                : ::scene_feed::vulkan_observer::VelocityRank(static_cast<int32_t>(format));
+  return ::scene_feed::live_policy::VelocityRank(scene::VelocityFormat(format).view);
 }
 
 // One per VkDevice. Static object metadata survives toggles: Vulkan cannot
@@ -330,8 +329,8 @@ class DepthSource {
 
   void Snapshot(VkCommandBuffer command, const Pass& pass, Observation& observation,
                 const Batch* direct = nullptr) {
-    const uint32_t bytes = (pass.format == VK_FORMAT_D16_UNORM ? 2u
-                          : (pass.format == VK_FORMAT_R32G32_SFLOAT || pass.format == VK_FORMAT_R16G16B16A16_SNORM) ? 8u : 4u);
+    const auto velocity = scene::VelocityFormat(pass.format);
+    const uint32_t bytes = velocity.bytes ? velocity.bytes : (pass.format == VK_FORMAT_D16_UNORM ? 2u : 4u);
     const auto size = pass.use.extent;
     if (size.width > (UINT32_MAX - 3u) / bytes) return;
     observation.pitch = (size.width * bytes + 3u) & ~3u;

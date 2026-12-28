@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "../temporal/vk_completion.hpp"
+#include "../temporal/vk_velocity_format.hpp"
 #include "capture.hpp"
 #include "protocol.hpp"
 #include "vulkan_depth_export.hpp"
@@ -230,15 +231,6 @@ class VulkanSource {
       phase_ = CopyPhase::RETIRING;
     }
     return result;
-  }
-
-  static DXGI_FORMAT MotionFormat(VkFormat format) noexcept {
-    switch (format) {
-      case VK_FORMAT_R16G16_SFLOAT: return DXGI_FORMAT_R16G16_FLOAT;
-      case VK_FORMAT_R16G16B16A16_SNORM: return DXGI_FORMAT_R16G16B16A16_SNORM;
-      case VK_FORMAT_R32G32_SFLOAT: return DXGI_FORMAT_R32G32_FLOAT;
-      default: return DXGI_FORMAT_UNKNOWN;
-    }
   }
 
   void FreeMotion(MotionImport* motion) {
@@ -726,8 +718,7 @@ class VulkanSource {
       sink->Motion12(slot, DXGI_FORMAT_R16G16_FLOAT);
       sink->Publish12(slot, uint64_t{}, false, DXGI_FORMAT_R16G16_FLOAT, uint32_t{}, uint32_t{}, uint64_t{});
     }) {
-      const auto format = MotionFormat(motion.format);
-      const uint32_t bytes = (format == DXGI_FORMAT_R16G16_FLOAT ? 4u : 8u);
+      const auto [format, bytes] = temporal_backend::vulkan::VelocityFormat(motion.format);
       if (motion.buffer && motion.hold && motion.generation && format != DXGI_FORMAT_UNKNOWN
           && motion.extent.width && motion.extent.height && motion.row_bytes % bytes == 0
           && motion.row_bytes / bytes >= motion.extent.width
@@ -819,7 +810,7 @@ class VulkanSource {
     const auto camera = entry.depth.source.camera;
     const auto raster = entry.depth.source.raster_jitter_uv;
     const auto motion_key = entry.motion.source.generation;
-    const auto motion_format = MotionFormat(entry.motion.source.format);
+    const auto motion_format = temporal_backend::vulkan::VelocityFormat(entry.motion.source.format).view;
     const auto motion_extent = entry.motion.source.extent;
     if (route_ == Route::POLLED_FENCE && !Poll()) return false;
     if constexpr (requires {

@@ -439,13 +439,14 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
     if (sample) {
       format = sample_motion ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R32_FLOAT;
       bytes = sample_motion ? 8u : 4u;
+    } else if (attachment && index == 0 && subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+      const auto storage = temporal_backend::vulkan::VelocityFormat(input->Format);
+      format = storage.view;
+      bytes = storage.bytes;
     } else if (index == 0 && subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
       switch (input->Format) {
         case VK_FORMAT_R16G16_SFLOAT: format = DXGI_FORMAT_R16G16_FLOAT; bytes = 4; break;
         case VK_FORMAT_R32G32_SFLOAT: format = DXGI_FORMAT_R32G32_FLOAT; bytes = 8; break;
-        case VK_FORMAT_R16G16B16A16_SNORM:
-          if (attachment) { format = DXGI_FORMAT_R16G16B16A16_SNORM; bytes = 8; }
-          break;
         case VK_FORMAT_R16G16_SNORM: format = DXGI_FORMAT_R16G16_SNORM; bytes = 4; break;
         case VK_FORMAT_R16G16_UNORM: format = DXGI_FORMAT_R16G16_UNORM; bytes = 4; break;
         default: break;

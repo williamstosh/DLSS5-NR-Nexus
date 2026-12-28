@@ -826,13 +826,17 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   const auto again = seal_scene(false, true);
   Check(again.motion.generation == key, "motion key follows image identity across frames and pool slots");
   release_motion(again.motion);
-  const auto snorm = make_motion(VK_FORMAT_R16G16B16A16_SNORM, false);
-  draw_motion(snorm, cropped);
-  const auto signed_channels = seal_scene(false, true);
-  Check(signed_channels.motion.lease && signed_channels.motion.format == VK_FORMAT_R16G16B16A16_SNORM
-            && signed_channels.motion.row_bytes == cropped.extent.width * 8,
-        "all four signed channels survive the source-side snapshot");
-  release_motion(signed_channels.motion);
+  for (const auto format : {VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16B16A16_UNORM,
+                            VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16_UNORM}) {
+    const auto packed = make_motion(format, false);
+    draw_motion(packed, cropped);
+    const auto channels = seal_scene(false, true);
+    const bool wide = format == VK_FORMAT_R16G16B16A16_SNORM || format == VK_FORMAT_R16G16B16A16_UNORM;
+    Check(channels.motion.lease && channels.motion.format == format
+              && channels.motion.row_bytes == cropped.extent.width * (wide ? 8 : 4),
+          "all packed channels survive the source-side snapshot");
+    release_motion(channels.motion);
+  }
   const auto before_discard = motion_copies;
   draw_motion(discarded, cropped);
   Check(!seal_scene(false, true).motion.lease && motion_copies == before_discard, "discarded color attachment is not a motion candidate");

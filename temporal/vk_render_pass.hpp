@@ -61,10 +61,7 @@ using temporal_backend::vulkan::NativeDepthPassFormat;
 // Adapt ReadPass and VelocityRank from MFG Unlocker vulkan_observer.cpp
 // (Michael Robles, MIT). Match the raw formats supported by our snapshot.
 inline uint32_t VelocityRankVk(VkFormat format) noexcept {
-  if (format == VK_FORMAT_R16G16B16A16_SNORM)
-    return ::scene_feed::live_policy::VelocityRank(DXGI_FORMAT_R16G16B16A16_SNORM);
-  if (format == VK_FORMAT_R16G16_SNORM) return ::scene_feed::live_policy::VelocityRank(DXGI_FORMAT_R16G16_SNORM);
-  return ::scene_feed::vulkan_observer::VelocityRank(static_cast<int32_t>(format));
+  return ::scene_feed::live_policy::VelocityRank(temporal_backend::vulkan::VelocityFormat(format).view);
 }
 
 template <typename Info>

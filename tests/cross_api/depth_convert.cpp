@@ -394,17 +394,17 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
   uint64_t generation = 0;
   std::array<bridge::OwnedHandle, 2> recipients;
   std::array<bridge::ScenePlaneExports, bridge::MOTION_FORMATS.size()> velocities;
-  for (const auto motion_format : {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_SNORM,
-                                   DXGI_FORMAT_R32G32_FLOAT}) {
+  for (const auto motion_format : bridge::MOTION_FORMATS) {
     const bool full = motion_format == DXGI_FORMAT_R32G32_FLOAT;
-    const bool snorm = motion_format == DXGI_FORMAT_R16G16B16A16_SNORM;
+    const bool wide = motion_format == DXGI_FORMAT_R16G16B16A16_SNORM || motion_format == DXGI_FORMAT_R16G16B16A16_UNORM;
+    const bool packed_motion = !full && motion_format != DXGI_FORMAT_R16G16_FLOAT;
     const auto format = full ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT;
     const auto demand = full ? bridge::DepthDemand::FLOAT32 : bridge::DepthDemand::AUTO;
     auto& recipient = recipients[full ? 1 : 0];
     ComPtr<ID3D12Resource> imported, imported_motion;
     auto& motion_planes = velocities.at(bridge::MotionFormatIndex(motion_format));
     bridge::OwnedHandle motion_recipient;
-    const auto typeless = snorm ? DXGI_FORMAT_R16G16B16A16_TYPELESS
+    const auto typeless = wide ? DXGI_FORMAT_R16G16B16A16_TYPELESS
                                  : full ? DXGI_FORMAT_R32G32_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS;
     for (const bool reversed : {false, true}) {
       const auto depth = reversed ? FORMATS[4] : FORMATS[0];  // R32/D32 or R24G8/D24S8
@@ -475,15 +475,15 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
       }
       // The motion image uses the same color slot and can have a smaller row stride.
       const UINT width = reversed ? WIDTH - 3 : WIDTH, height = reversed ? HEIGHT - 2 : HEIGHT;
-      const size_t pixel_bytes = (full || snorm) ? 8 : 4;
+      const size_t pixel_bytes = (full || wide) ? 8 : 4;
       std::vector<uint8_t> vectors(width * height * pixel_bytes);
       for (UINT y = 0; y < height; ++y) {
         for (UINT x = 0; x < width; ++x) {
           const float u = static_cast<float>(x + generation) / 256.f;
           const float v = -static_cast<float>(y + generation) / 128.f;
           auto* pixel = vectors.data() + (y * width + x) * pixel_bytes;
-          if (snorm) {
-            const std::array<int16_t, 4> packed{static_cast<int16_t>(x + 1),
+          if (packed_motion) {
+            const std::array<int16_t, 4> packed{static_cast<int16_t>(x),
                                                 static_cast<int16_t>(-1 - static_cast<int>(y)), -32768, 32767};
             std::memcpy(pixel, packed.data(), pixel_bytes);
           } else if (full) {
@@ -546,7 +546,7 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
       Check(delivered.size() == WIDTH * HEIGHT * pixel_bytes, "shared DX12 motion plane size");
       for (UINT y = 0; y < height; ++y) {
         Check(!std::memcmp(vectors.data() + y * width * pixel_bytes, delivered.data() + y * WIDTH * pixel_bytes,
-                           width * pixel_bytes), "exact signed motion pixels in the active top-left region");
+                           width * pixel_bytes), "exact raw motion pixels in the active top-left region");
       }
       const auto original = gpu.ReadTexture(before[0]);
       const auto remaining = gpu.ReadTexture(after[0]);

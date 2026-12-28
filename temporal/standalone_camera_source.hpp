@@ -105,16 +105,14 @@ inline bool VelocityView(const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT format, bo
   return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
       && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
       && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
-      && ((direct && ::scene_feed::live_policy::VelocityRank(format)
-           && (desc.Format == format || (desc.Format == DXGI_FORMAT_R16G16_TYPELESS
-                  && (format == DXGI_FORMAT_R16G16_UNORM || format == DXGI_FORMAT_R16G16_SNORM))
-               || (desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS && format == DXGI_FORMAT_R16G16B16A16_UNORM)
-               || (desc.Format == DXGI_FORMAT_R8G8_TYPELESS && (format == DXGI_FORMAT_R8G8_SNORM || format == DXGI_FORMAT_R8G8_UNORM))))
-          || (format == DXGI_FORMAT_R16G16_FLOAT && (desc.Format == format || desc.Format == DXGI_FORMAT_R16G16_TYPELESS))
-          || (format == DXGI_FORMAT_R32G32_FLOAT
-              && (desc.Format == format || desc.Format == DXGI_FORMAT_R32G32_TYPELESS))
-          || (format == DXGI_FORMAT_R16G16B16A16_SNORM
-              && (desc.Format == format || desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS)));
+      && ::scene_feed::live_policy::VelocityRank(format)
+      && (((format == DXGI_FORMAT_R16G16_FLOAT || format == DXGI_FORMAT_R16G16_UNORM || format == DXGI_FORMAT_R16G16_SNORM)
+           && (desc.Format == format || desc.Format == DXGI_FORMAT_R16G16_TYPELESS))
+          || (format == DXGI_FORMAT_R32G32_FLOAT && (desc.Format == format || desc.Format == DXGI_FORMAT_R32G32_TYPELESS))
+          || ((format == DXGI_FORMAT_R16G16B16A16_UNORM || format == DXGI_FORMAT_R16G16B16A16_SNORM)
+              && (desc.Format == format || desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS))
+          || (direct && (format == DXGI_FORMAT_R8G8_SNORM || format == DXGI_FORMAT_R8G8_UNORM)
+              && (desc.Format == format || desc.Format == DXGI_FORMAT_R8G8_TYPELESS)));
 }
 
 struct VelocityTarget {

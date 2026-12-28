@@ -1777,7 +1777,8 @@ void TestD12SubmittedVelocity() {
       .Width = 1024, .Height = 576, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R16G16_TYPELESS,
       .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
   Check(camera::VelocityView(image, DXGI_FORMAT_R16G16_FLOAT)
-            && !camera::VelocityView(image, DXGI_FORMAT_R16G16_UNORM)
+            && camera::VelocityView(image, DXGI_FORMAT_R16G16_UNORM)
+            && camera::VelocityView(image, DXGI_FORMAT_R16G16_SNORM)
             && !camera::VelocityView(image, DXGI_FORMAT_R32G32_FLOAT), "velocity needs the actual typed RG view");
   Check(camera::VelocityView(image, DXGI_FORMAT_R16G16_UNORM, true)
             && camera::VelocityView(image, DXGI_FORMAT_R16G16_SNORM, true)
@@ -1787,7 +1788,8 @@ void TestD12SubmittedVelocity() {
   Check(!camera::VelocityView(image, DXGI_FORMAT_R16G16B16A16_SNORM), "equal byte width does not imply a copy family");
   image.Format = DXGI_FORMAT_R16G16B16A16_TYPELESS;
   Check(camera::VelocityView(image, DXGI_FORMAT_R16G16B16A16_SNORM)
-            && !camera::VelocityView(image, DXGI_FORMAT_R16G16B16A16_FLOAT), "signed velocity RTV on typeless RGBA16");
+            && camera::VelocityView(image, DXGI_FORMAT_R16G16B16A16_UNORM)
+            && !camera::VelocityView(image, DXGI_FORMAT_R16G16B16A16_FLOAT), "typed velocity RTV on typeless RGBA16");
   image.Format = DXGI_FORMAT_R16G16B16A16_SNORM;
   Check(camera::VelocityView(image, image.Format), "whole signed RGBA16 render target");
   image.SampleDesc.Count = 4;

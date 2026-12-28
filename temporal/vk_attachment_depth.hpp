@@ -3,6 +3,7 @@
 
 #include "scene_render_policy.hpp"
 #include "vk_raster_policy.hpp"
+#include "vk_velocity_format.hpp"
 #include "scene_depth_direction.hpp"
 
 #include <algorithm>
