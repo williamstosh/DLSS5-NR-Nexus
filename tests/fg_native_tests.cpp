@@ -22,10 +22,12 @@
 // the process identity or installing a second swapchain.
 namespace carrier_test = renodx::addons::dlss5::bridge;
 static thread_local carrier_test::DepthDelivery* current_carrier_offer = nullptr;
+static thread_local carrier_test::SceneDelivery* current_carrier_scene = nullptr;
 extern "C" __declspec(dllexport) carrier_test::DepthDelivery* WINAPI NexusQueryCarrierDepthV1(
     uint32_t size, const carrier_test::DepthKey* key) noexcept {
-  return size == sizeof(carrier_test::DepthDelivery) && key && current_carrier_offer && *key == current_carrier_offer->key
-      ? current_carrier_offer : nullptr;
+  if (!current_carrier_offer || !key || *key != current_carrier_offer->key) return nullptr;
+  if (size == sizeof(carrier_test::SceneDelivery) && current_carrier_scene) return &current_carrier_scene->depth;
+  return size == sizeof(carrier_test::DepthDelivery) ? current_carrier_offer : nullptr;
 }
 
 // The shared FG runner uses the parent ReShade include root.
@@ -10380,64 +10382,116 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           owner.standalone_depth12 = {};
           owner.standalone_dx12_guide_frontend.reset();
           owner.standalone_dx12_queue.Reset();
-          const auto current = ++owner.application_sequence;
-          auto selected = target;
-          selected.ordinary_attempt = native::BeginOrdinaryPresentAttempt(&face.queue, &face);
-          selected.adaptive_output = output;
-          selected.temporal_fg_consumer = false;
-          selected.temporal_source_generation = epoch;
-          selected.temporal_source_sequence = current;
-          selected.temporal_delivery = &owner.temporal_delivery;
-          selected.temporal_native_depth = selected.temporal_native_motion = false;
-          selected.scene_motion = scene::Source::NEUTRAL;
-          selected.scene_depth = scene::Source::PLANE;
-          owner.standalone_source = {.frontend = frontend, .application_color = back, .buffer_generation = 1,
-              .application_attempt = selected.ordinary_attempt.serial, .source_epoch = epoch, .source_sequence = current,
-              .complete_scene = true};
-          carrier_test::SourceIdentity source{.generation = 9, .sequence = current, .display_epoch = 3,
-              .publisher_thread = GetCurrentThreadId()};
-          carrier_test::DepthDelivery offer{.key = {9, current, 3}, .application = gpu.queue.Get(),
-              .application_color = color.Get(), .queue = gpu.queue.Get(), .device = gpu.device.Get(),
-              .image = private_depth.Get(), .history = {7, DXGI_FORMAT_R32_FLOAT, 0, 1}, .width = 8, .height = 8};
-          current_carrier_offer = &offer;
+          auto imported_motion = gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT);
+          gpu.Write(imported_motion.Get(), 0);
           gpu.Transition(private_depth.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COMMON);
           submit();
-          Check(owner.carrier_depth12.Request(source, gpu.queue.Get(), color.Get(), gpu.queue.Get(), gpu.device.Get(), 8, 8)
-                    && owner.carrier_depth12.Current() == &offer, "request a Carrier depth for NR alone");
-          scene::Observe({.output = output, .source = {.source = frontend, .generation = epoch, .sequence = current},
-                          .region = {.width = 8, .height = 8}}, output.generation, {.demand = {.nr = true}}, native::SteadyNowNs());
-          auto* next = &ring.slots[(ring.submitted + 1) % native::kPresentRing];
-          wait_present_fence(ring.fence, next->value);
-          auto& params = native::FillPresentBlock(&owner, color.Get(), owner.fixed_guides.motion, owner.fixed_guides.depth,
-              contracts[1], 8, 8, 1.f, 0, true);
-          std::vector<std::pair<ID3D12Resource*, ID3D12Resource*>> bindings;
-          model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* model) {
-            bindings.emplace_back(native::GetD3D12Resource(model, "DLSSNR.MVec"),
-                                  native::GetD3D12Resource(model, "DLSSNR.Depth"));
+          static ID3D12Resource* carrier_input;
+          static ID3D12Resource* carrier_normalized;
+          carrier_input = imported_motion.Get();
+          carrier_normalized = native_motion.Get();
+          companion->record_native_guides = +[](void*, const backend::FrameDx12* frame, backend::OutputDx12* result,
+              backend::MotionSourceDx12* origin) noexcept {
+            if (frame->native_motion != carrier_input || frame->motion_includes_jitter
+                || frame->want_estimated_depth || (frame->native_depth && !frame->native_depth_inverted)) {
+              return backend::Result::INVALID_INPUT;
+            }
+            *result = {.result = backend::Result::READY, .motion = carrier_normalized,
+                       .depth = frame->native_depth ? normalized_output : nullptr,
+                       .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+                       .width = 8, .height = 8, .motion_ready = true, .depth_ready = frame->native_depth != nullptr};
+            *origin = backend::MotionSourceDx12::NATIVE;
+            return result->result;
           };
-          {
-            const renodx::addons::dlss5::ngx_serial::PresentTurn turn;
-            const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
-            Check(turn.owns() && native::SubmitPresentGroup(gpu.queue.Get(), &face.queue, next, owner, params,
-                      nullptr, selected, true, {}), "record Carrier NR without SR or FG");
-          }
-          model_parameter_observer = {};
-          current_carrier_offer = nullptr;
-          wait_present_fence(ring.fence, next->value);
-          native::EndOrdinaryPresentAttempt(selected.ordinary_attempt);
-          const auto& supplied = owner.temporal_nr_guides;
-          ComPtr<ID3D12Fence> released;
-          released.Attach(offer.completion);
-          Check(offer.requested && !offer.reading && released && released.Get() == supplied.fence.Get()
-                    && offer.value == supplied.value && released->GetCompletedValue() >= offer.value,
-              "only the real NR normalization submission releases the Carrier import");
-          const auto receipt = scene::Read(output).consumers[static_cast<size_t>(scene::Consumer::NR)];
-          Check(supplied.carrier_depth == offer.history && supplied.discovered_depth && supplied.native_depth_inverted
-                    && supplied.native_depth_source == reinterpret_cast<uintptr_t>(private_depth.Get())
-                    && bindings.size() == 1 && bindings.front() == std::pair{flow, normalized.Get()}
-                    && receipt.sequence == current && receipt.depth == scene::Source::DISCOVERED
-                    && receipt.motion == scene::Source::AMD && !owner.carrier_depth12.Current(),
-              "standalone NR binds the Carrier depth with estimated motion after the source loan ends");
+          const auto check_carrier = [&](carrier_test::MotionKind kind, bool have_depth) {
+            const bool have_motion = kind != carrier_test::MotionKind::NONE;
+            native::scene_motion_comparison.store(have_motion ? 2u : 0u);
+            const auto current = ++owner.application_sequence;
+            auto selected = target;
+            selected.ordinary_attempt = native::BeginOrdinaryPresentAttempt(&face.queue, &face);
+            selected.adaptive_output = output;
+            selected.temporal_fg_consumer = false;
+            selected.temporal_reset = false;
+            selected.temporal_source_generation = epoch;
+            selected.temporal_source_sequence = current;
+            selected.temporal_delivery = &owner.temporal_delivery;
+            selected.temporal_native_depth = selected.temporal_native_motion = false;
+            selected.scene_motion = scene::Source::NEUTRAL;
+            selected.scene_depth = scene::Source::PLANE;
+            owner.standalone_source = {.frontend = frontend, .application_color = back, .buffer_generation = 1,
+                .application_attempt = selected.ordinary_attempt.serial, .source_epoch = epoch, .source_sequence = current,
+                .complete_scene = true};
+            carrier_test::SourceIdentity source{.generation = 9, .sequence = current, .display_epoch = 3,
+                .publisher_thread = GetCurrentThreadId()};
+            carrier_test::SceneDelivery incoming{};
+            auto& offer = incoming.depth;
+            offer = {.key = {9, current, 3}, .application = gpu.queue.Get(),
+                     .application_color = color.Get(), .queue = gpu.queue.Get(), .device = gpu.device.Get(),
+                     .image = have_depth ? private_depth.Get() : nullptr,
+                     .history = have_depth ? carrier_test::DepthHistory{7, DXGI_FORMAT_R32_FLOAT, 0, 1} : carrier_test::DepthHistory{},
+                     .width = 8, .height = 8};
+            renodx::addons::dlss5::temporal_guides::Pair pair{};
+            if (have_motion) {
+              pair.continuous = true;
+              pair.previous.source.sequence = current - 1;
+              pair.current.source.sequence = current;
+              incoming.motion = imported_motion.Get();
+              incoming.fields = {.reference = current - 1, .width = 8, .height = 8,
+                                 .kind = kind, .has_depth = static_cast<uint8_t>(have_depth)};
+              current_carrier_scene = &incoming;
+            }
+            current_carrier_offer = &offer;
+            Check(owner.carrier_depth12.Request(source, gpu.queue.Get(), color.Get(), gpu.queue.Get(), gpu.device.Get(), 8, 8,
+                                               have_motion ? &pair : nullptr)
+                      && owner.carrier_depth12.Current(nullptr) == &offer && incoming.have_motion == have_motion,
+                  "request only the current Carrier scene for NR alone");
+            scene::Observe({.output = output, .source = {.source = frontend, .generation = epoch, .sequence = current},
+                            .region = {.width = 8, .height = 8}}, output.generation, {.demand = {.nr = true}}, native::SteadyNowNs());
+            auto* next = &ring.slots[(ring.submitted + 1) % native::kPresentRing];
+            wait_present_fence(ring.fence, next->value);
+            auto& params = native::FillPresentBlock(&owner, color.Get(), owner.fixed_guides.motion, owner.fixed_guides.depth,
+                contracts[1], 8, 8, 1.f, 0, true);
+            std::vector<std::pair<ID3D12Resource*, ID3D12Resource*>> bindings;
+            model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* model) {
+              bindings.emplace_back(native::GetD3D12Resource(model, "DLSSNR.MVec"),
+                                    native::GetD3D12Resource(model, "DLSSNR.Depth"));
+            };
+            {
+              const renodx::addons::dlss5::ngx_serial::PresentTurn turn;
+              const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+              Check(turn.owns() && native::SubmitPresentGroup(gpu.queue.Get(), &face.queue, next, owner, params,
+                        nullptr, selected, true, {}), "record Carrier NR without SR or FG");
+            }
+            model_parameter_observer = {};
+            current_carrier_offer = nullptr;
+            current_carrier_scene = nullptr;
+            wait_present_fence(ring.fence, next->value);
+            native::EndOrdinaryPresentAttempt(selected.ordinary_attempt);
+            const auto& supplied = owner.temporal_nr_guides;
+            ComPtr<ID3D12Fence> released;
+            released.Attach(offer.completion);
+            Check(offer.requested && !offer.reading && released && released.Get() == supplied.fence.Get()
+                      && offer.value == supplied.value && released->GetCompletedValue() >= offer.value,
+                "only the real NR normalization submission releases the Carrier import");
+            const auto receipt = scene::Read(output).consumers[static_cast<size_t>(scene::Consumer::NR)];
+            const auto expected_motion = !have_motion ? scene::Source::AMD
+                : kind == carrier_test::MotionKind::RECONSTRUCTED ? scene::Source::RECONSTRUCTED : scene::Source::DISCOVERED;
+            Check(supplied.carrier_depth == offer.history && supplied.discovered_depth == have_depth
+                      && (!have_depth || (supplied.native_depth_inverted
+                          && supplied.native_depth_source == reinterpret_cast<uintptr_t>(private_depth.Get())))
+                      && supplied.SuppliedMotion() == have_motion
+                      && (!have_motion || (supplied.context && supplied.context->native_only))
+                      && bindings.size() == 1
+                      && bindings.front() == std::pair{have_motion ? native_motion.Get() : flow,
+                                                       have_depth ? normalized.Get() : owner.fixed_guides.depth}
+                      && receipt.sequence == current && receipt.depth == (have_depth ? scene::Source::DISCOVERED : scene::Source::PLANE)
+                      && receipt.motion == expected_motion && !owner.carrier_depth12.Current(nullptr),
+                "NR binds imported motion with estimation off, retaining independent depth and the depth-only legacy path");
+          };
+          check_carrier(carrier_test::MotionKind::NONE, true);
+          check_carrier(carrier_test::MotionKind::DISCOVERED, false);
+          check_carrier(carrier_test::MotionKind::RECONSTRUCTED, true);
+          carrier_input = carrier_normalized = nullptr;
           scene::SetEnabled(old_scene);
           native::temporal_guide_estimation_enabled.store(old_estimate);
           native::scene_motion_comparison.store(old_compare);

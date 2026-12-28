@@ -7509,7 +7509,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       amd_analysis = flow.amd_analysis;
     }
   }
-  const bool bound_motion = (converted || needs_motion || (shared_guides && normalized_motion))
+  const bool normalized_nr_motion = missing_motion && guide_delivery == &stream.temporal_nr_guides
+      && guide_delivery->SuppliedMotion();
+  const bool bound_motion = (converted || needs_motion || normalized_nr_motion || (shared_guides && normalized_motion))
       && slot->temporal_output.motion_ready
       && slot->temporal_output.motion != nullptr
       && (!target.scene_force_flow || used_motion_source != temporal_backend::MotionSourceDx12::NATIVE);
