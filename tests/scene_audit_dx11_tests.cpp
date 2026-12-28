@@ -134,8 +134,12 @@ void CheckOrientation(ID3D11DeviceContext* context, bool flipped) {
           "flat depth comparison");
     for (UINT n = 0; n <= policy::kMinAuditPairs; ++n) {
       pass.frame.sequence = n + 1;
-      Check(!audit.ObserveLive(context, pass.frame, picture, live, &out) && out.depth
-                && Sample<float>(context, out.depth.Get(), 64, 28) == .5f, "keep current depth without motion");
+      if (n == policy::kMinAuditPairs) {
+        Check(audit.CollectPending(context) && !audit.CollectPending(context), "poll the last comparison without a new draw");
+      } else {
+        Check(!audit.ObserveLive(context, pass.frame, picture, live, &out) && out.depth
+                  && Sample<float>(context, out.depth.Get(), 64, 28) == .5f, "keep current depth without motion");
+      }
       renodx::addons::dlss5::bridge::MotionFeedback result;
       audit.TakeFeedback(result);
       Check(result.accepted_depth == (n == policy::kMinAuditPairs ? 102u : 0u) && !result.accepted_motion,

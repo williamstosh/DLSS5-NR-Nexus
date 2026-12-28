@@ -150,6 +150,66 @@ class MotionAudit {
     return true;
   }
 
+  using Trial = MotionAudits<Pending>::Entry;
+  bool Collect(ID3D11DeviceContext* context, Trial& trial, internal::PhaseCosts& phase_costs,
+               uint32_t& observed_signs, bool& check_motion) noexcept {
+    namespace policy = ::scene_feed::live_policy;
+    if (trial.pending) {
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      HRESULT read = context->GetData(trial.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+      if (read == S_OK) {
+        read = context->Map(trial.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+      }
+      if (read == S_FALSE || read == DXGI_ERROR_WAS_STILL_DRAWING) {
+        check_motion = false;
+      } else {
+        if (FAILED(read)) return false;
+        const auto* words = static_cast<const UINT*>(mapped.pData);
+        policy::AuditPair pair{};
+        pair.compared = trial.compared;
+        pair.samples = words[0];
+        pair.noData = words[1];
+        pair.still = words[2];
+        ComparedFields::Edges(pair, words);
+        for (UINT i = 0; i < trial.count; ++i) {
+          pair.warped[i] = words[HYPOTHESIS_WORD + i];
+        }
+        ReadMoverCosts(pair, trial.mover_reading, words);
+        if (trial.phase_signs) {
+          const UINT OFFSET = trial.fields.Alternative() ? SUM_WORDS : SUM_WORDS / 2;
+          phase_costs = {words[OFFSET], words[OFFSET + 1], words[OFFSET + 2], words[OFFSET + 3], words[OFFSET + 4]};
+          observed_signs = trial.phase_signs;
+          trial.phase_signs = 0;
+        }
+        std::array<UINT, SUM_WORDS / 2> alternative{};
+        if (trial.fields.Alternative()) std::memcpy(alternative.data(), words + SUM_WORDS / 2, sizeof(alternative));
+        context->Unmap(trial.staging.Get(), 0);
+        trial.pending = false;
+        if (phase_costs.samples > MAX_POINTS || pair.samples > MAX_POINTS || pair.noData > MAX_POINTS - pair.samples
+            || pair.orient.edges[0] > MAX_POINTS || pair.orient.edges[1] > MAX_POINTS) return false;
+        if (trial.oriented) {
+          orientation_.Add(pair.orient);
+        }
+        if (pair.compared) {
+          const auto skipped = trial.audit.Skipped();
+          candidates_.Add(trial, pair, trial.fields.frame);
+          // A still scene may never supply a qualifying pair. Once a full
+          // window tells us nothing, check a fresh adjacent pair intermittently.
+          trial.quiet_pairs = (trial.audit.Skipped() > skipped ? trial.quiet_pairs + 1 : 0);
+          if (!trial.audit.FlipKnown() && trial.quiet_pairs >= policy::kRejectAuditPairs) {
+            trial.pause = policy::kWatchEveryFrames - 3;
+            check_motion = false;
+          }
+          if (trial.audit.State() == AuditState::eRejected) {
+            check_motion = false;
+          }
+        }
+        if (trial.fields.Alternative()) candidates_.Compare(&trial, pair, trial.fields, alternative.data());
+      }
+    }
+    return true;
+  }
+
  public:
   // The game viewport can occupy part of a pooled allocation. Use its
   // own dimensions independently of the resolution of the motion field.
@@ -241,6 +301,30 @@ class MotionAudit {
   bool ByMovers() const noexcept { return candidates_.Current().audit.ByMovers(); }
   uint32_t WatchWindows() const noexcept { return candidates_.Current().audit.Windows(); }
   uint32_t Losses() const noexcept { return candidates_.Current().audit.Losses(); }
+  // Finish the last comparison after the source stops supplying a second
+  // field. This does not advance frame identity or create another query.
+  bool CollectPending(ID3D11DeviceContext* context) noexcept {
+    if (!context || !device_) return false;
+    bool received = false;
+    for (;;) {
+      Trial* first = nullptr;
+      for (auto& item : candidates_.Entries()) {
+        if (item.pending && (!first || item.fields.frame < first->fields.frame)) first = &item;
+      }
+      if (!first) return received;
+      internal::PhaseCosts costs{};
+      uint32_t signs = 0;
+      bool check = false;
+      if (!Collect(context, *first, costs, signs, check)) {
+        first->pending = false;
+        continue;
+      }
+      if (first->pending) return received;
+      if (signs) first->convention.Add(costs, signs);
+      received = true;
+    }
+  }
+
   bool TakeFeedback(bridge::MotionFeedback& result) noexcept { return candidates_.TakeFeedback(result); }
   bool TakeRejection(uint64_t& key, uint64_t& sequence) noexcept { return candidates_.TakeRejection(key, sequence); }
   bool TakeSelection(uint64_t& motion, uint64_t& depth) noexcept { return candidates_.TakeSelection(motion, depth); }
@@ -375,7 +459,7 @@ class MotionAudit {
       receipts_ = {};
     }
     auto identity = internal::MotionIdentity(pass);
-    if (live && live->motion.key) identity = {live->motion.key, 0};
+    if (displayed && live->motion.key) identity = {live->motion.key, 0};
     auto& trial = candidates_.Select(sequence_, identity[0], identity[1], motion_width, motion_height,
                                      motion.format, motion.format, layout, profile);
     if (route.turned && !trial.ready && !policy::MirrorMap(trial.readings, trial.count, trial.mirror)) return invalidate();
@@ -399,59 +483,7 @@ class MotionAudit {
       depth_format_ = (z ? z->format : DXGI_FORMAT_UNKNOWN);
       reversed_ = reversed;
     }
-    if (trial.pending) {
-      D3D11_MAPPED_SUBRESOURCE mapped{};
-      HRESULT read = context->GetData(trial.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
-      if (read == S_OK) {
-        read = context->Map(trial.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-      }
-      if (read == S_FALSE || read == DXGI_ERROR_WAS_STILL_DRAWING) {
-        check_motion = false;
-      } else {
-        if (FAILED(read)) return invalidate();
-        const auto* words = static_cast<const UINT*>(mapped.pData);
-        policy::AuditPair pair{};
-        pair.compared = trial.compared;
-        pair.samples = words[0];
-        pair.noData = words[1];
-        pair.still = words[2];
-        ComparedFields::Edges(pair, words);
-        for (UINT i = 0; i < trial.count; ++i) {
-          pair.warped[i] = words[HYPOTHESIS_WORD + i];
-        }
-        ReadMoverCosts(pair, trial.mover_reading, words);
-        if (trial.phase_signs) {
-          const UINT OFFSET = trial.fields.Alternative() ? SUM_WORDS : SUM_WORDS / 2;
-          phase_costs = {words[OFFSET], words[OFFSET + 1], words[OFFSET + 2], words[OFFSET + 3], words[OFFSET + 4]};
-          observed_signs = trial.phase_signs;
-          trial.phase_signs = 0;
-        }
-        std::array<UINT, SUM_WORDS / 2> alternative{};
-        if (trial.fields.Alternative()) std::memcpy(alternative.data(), words + SUM_WORDS / 2, sizeof(alternative));
-        context->Unmap(trial.staging.Get(), 0);
-        trial.pending = false;
-        if (phase_costs.samples > MAX_POINTS || pair.samples > MAX_POINTS || pair.noData > MAX_POINTS - pair.samples
-            || pair.orient.edges[0] > MAX_POINTS || pair.orient.edges[1] > MAX_POINTS) return invalidate();
-        if (trial.oriented) {
-          orientation_.Add(pair.orient);
-        }
-        if (pair.compared) {
-          const auto skipped = trial.audit.Skipped();
-          candidates_.Add(trial, pair, trial.fields.frame);
-          // A still scene may never supply a qualifying pair. Once a full
-          // window tells us nothing, check a fresh adjacent pair intermittently.
-          trial.quiet_pairs = (trial.audit.Skipped() > skipped ? trial.quiet_pairs + 1 : 0);
-          if (!trial.audit.FlipKnown() && trial.quiet_pairs >= policy::kRejectAuditPairs) {
-            trial.pause = policy::kWatchEveryFrames - 3;
-            check_motion = false;
-          }
-          if (trial.audit.State() == AuditState::eRejected) {
-            check_motion = false;
-          }
-        }
-        if (trial.fields.Alternative()) candidates_.Compare(&trial, pair, trial.fields, alternative.data());
-      }
-    }
+    if (!Collect(context, trial, phase_costs, observed_signs, check_motion)) return invalidate();
 
     // A temporal pass still needs the game's currently bound views.
     // The event route reads only this frame's private, typed snapshots.

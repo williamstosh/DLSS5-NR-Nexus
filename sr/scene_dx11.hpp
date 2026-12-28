@@ -428,19 +428,26 @@ inline bool CompleteLive(ID3D11DeviceContext* context, ID3D11Texture2D* displaye
                          const feed::discovery::DisplayProof& proof, std::optional<ue4::Fields>& fields,
                          bool need_motion, bool need_depth) noexcept {
   const bool vectors = need_motion && proof.motion && (!fields || !fields->motion);
-  const bool compare_depth = need_depth && proof.independent_depth && proof.other_depth;
-  if (!context || !displayed || (!vectors && !compare_depth) || !scene_feed::Enabled()) return false;
+  const bool compare_depth = need_depth && (!fields || !fields->depth) && proof.independent_depth && proof.other_depth;
+  if (!context || !displayed || (!need_motion && !need_depth) || !scene_feed::Enabled()) return false;
   auto& window = feed::discovery::window;
   std::lock_guard lock(window.mutex);
   if (!window.tracker || !window.tracker->finished) return false;
   auto& tracker = *window.tracker;
   const auto& frame = tracker.frame;
-  if (frame.sequence != proof.frame.sequence || frame.epoch != proof.frame.epoch
-      || (tracker.audited && tracker.audited == proof.motion && proof.confirmed)) return false;
-
+  if (frame.sequence != proof.frame.sequence || frame.epoch != proof.frame.epoch) return false;
   auto& source = tracker.velocity;
+  const auto idle = [&]() {
+    // A completed alternate can still win after its capture burst ends.
+    // Retire the observation without submitting a new color or guide copy.
+    if (source.audit && source.audit->CollectPending(context)) LiveFeedback(tracker, *source.audit);
+    return false;
+  };
+  const bool submitted = tracker.audited && tracker.audited == proof.motion && proof.confirmed;
+  if ((!vectors || submitted) && !compare_depth) return idle();
+
   feed::discovery::LivePairs live;
-  if (vectors) {
+  if (vectors && !submitted) {
     live.motion = source.Field(context, proof.motion);
     live.other_motion = source.Field(context, proof.other_motion);
     if (!live.motion && live.other_motion) std::swap(live.motion, live.other_motion);
@@ -448,7 +455,7 @@ inline bool CompleteLive(ID3D11DeviceContext* context, ID3D11Texture2D* displaye
   auto& depth = tracker.SelectedDepth();
   if (proof.independent_depth) live.depth = LiveDepth(context, depth, proof.independent_depth);
   if (compare_depth && tracker.probe_depth) live.other_depth = LiveDepth(context, *tracker.probe_depth, proof.other_depth);
-  if (!live.motion && !(live.depth && live.other_depth)) return false;
+  if (!live.motion && !(live.depth && live.other_depth)) return idle();
 
   D3D11_TEXTURE2D_DESC desc{};
   displayed->GetDesc(&desc);
@@ -457,7 +464,7 @@ inline bool CompleteLive(ID3D11DeviceContext* context, ID3D11Texture2D* displaye
                               .format = static_cast<DXGI_FORMAT>(typed), .storage = desc.Format, .kind = feed::Kind::COLOR,
                               .samples = desc.SampleDesc.Count};
   const auto color = feed::discovery::ReadPlane(context, surface, displayed, source.color);
-  if (!color) return false;
+  if (!color) return idle();
   if (!source.audit) {
     try {
       source.audit = std::make_shared<feed::MotionAudit>();

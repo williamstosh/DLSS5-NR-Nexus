@@ -710,6 +710,8 @@ class Tracker {
     if (finished) return displayed == displayed_ ? proof : DisplayProof{};
     finished = true;
     displayed_ = displayed;
+    // A quiet frame can retire the last GPU comparison of a probe burst.
+    if (displayed && velocity.audit) proof.frame = frame;
     std::array<graph::Candidate, graph::kFrontier> pool{};
     std::array<policy::DepthUse, graph::kFrontier> depths;
     size_t depth_count = 0, local_depths = 0;

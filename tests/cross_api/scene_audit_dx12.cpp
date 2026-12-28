@@ -276,21 +276,35 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
     std::swap(velocity, alternate);
     bridge::MotionAlternates12 fields{.motion = {alternate.Get(), 102, format, WIDTH, HEIGHT}};
     bridge::MotionFeedback feedback;
+    // Production supplies the previous real image across skipped Presents.
+    // Even source tags never hit watch phase one on their own. Their stride
+    // would also expire an alternative before it could be selected.
+    const auto source = [=](UINT frame) -> uint64_t { return policy::kWatchEveryFrames - LAST - 1 + 100u * frame; };
     for (UINT frame = 0; frame <= LAST; ++frame) {
       draw(frame);
-      Check(!record(101, frame + 1, frame, gpu.serial, &fields), "runner-up replaced the input before selection");
+      Check(!record(101, source(frame), frame ? source(frame - 1) : 0, gpu.serial, &fields),
+            "runner-up replaced the input before selection");
       gpu.Submit();
       audit.TakeFeedback(feedback);
       Check(feedback.accepted_motion == (frame == LAST ? 102u : 0u), "other motion comparison");
     }
     std::swap(velocity, alternate);
     draw(LAST + 1);
-    auto* promoted = record(102, LAST + 2, LAST + 1, gpu.serial);
+    auto* promoted = record(102, source(LAST + 1), source(LAST), gpu.serial);
     Check(promoted && audit.SelectedMotion() == 102 && audit.Pairs() == policy::kMinAuditPairs,
           "binding the selected alternative must restore its own proof");
     verify(promoted);
-    Check(audit.TakeFeedback(feedback) && feedback.standing_motion == 102 && !audit.TakeFeedback(feedback),
-          "one standing feedback per input");
+    Check(audit.TakeFeedback(feedback) && feedback.standing_motion == 102 && feedback.sequence == source(LAST + 1)
+              && !audit.TakeFeedback(feedback), "one standing feedback per original input");
+    draw(LAST + 2);
+    Check(record(102, source(LAST + 2), source(LAST + 1), gpu.serial)
+              && audit.PendingCosts(source(LAST + 2) % bridge::SLOT_COUNT) == 1,
+          "watch uses the linked pictures, not the parity of their tags");
+    gpu.Submit();
+    Check(!audit.CollectPending(gpu.serial - 1) && audit.CollectPending(gpu.serial) && !audit.CollectPending(gpu.serial),
+          "poll only a completed comparison, exactly once without a new recording");
+    Check(!record(102, source(LAST + 3), source(LAST + 3) - 1, gpu.serial), "unrelated previous tag decoded");
+    gpu.Submit();
 
     // A depth-only pass votes on the same image's edge alignment. The
     // second field has real edges, the first is a constant depth surface.

@@ -92,7 +92,7 @@ class MotionAuditRing12 {
   scene_feed::ReadingLayout reading_layout_;
   uint64_t selected_motion_ = 0, selected_depth_ = 0;
   UINT width_ = 0, height_ = 0;
-  uint64_t sequence_ = 0, history_ = 0;
+  uint64_t sequence_ = 0, history_ = 0, turn_ = 0;
   ComPtr<ID3D12RootSignature> signature_;
   std::array<ComPtr<ID3D12PipelineState>, PASSES> pipelines_;
   Resource luma_, previous_, sums_, coverage_;
@@ -161,13 +161,14 @@ class MotionAuditRing12 {
             && Target(device, slot.decoded, width_, height_, DXGI_FORMAT_R16G16_FLOAT)));
   }
 
-  void Collect(uint64_t completed) noexcept {
+  bool Collect(uint64_t completed) noexcept {
+    bool received = false;
     for (;;) {
       Slot* oldest = nullptr;
       for (auto& slot : slots_) {
         if (slot.fields.frame && (!oldest || slot.submitted < oldest->submitted)) oldest = &slot;
       }
-      if (!oldest || oldest->submitted > completed) return;
+      if (!oldest || oldest->submitted > completed) return received;
       const D3D12_RANGE range{0, oldest->ReadWords() * sizeof(UINT)};
       const UINT costs = std::exchange(oldest->cost_count, 0u);
       const auto fields = std::exchange(oldest->fields, {});
@@ -187,6 +188,7 @@ class MotionAuditRing12 {
       if (fields.depth) scene_feed::ComparedFields::Edges(pair, words);
       if (pair.compared) candidates_.Add(*owner, pair, fields.frame);
       if (fields.Alternative()) candidates_.Compare(owner, pair, fields, words + WORDS / 2);
+      received = true;
       const D3D12_RANGE none{};
       oldest->readback->Unmap(0, &none);
     }
@@ -246,7 +248,7 @@ class MotionAuditRing12 {
     const auto suggestion = candidates_.suggestion;
     candidates_ = {};
     candidates_.suggestion = suggestion;
-    sequence_ = history_ = 0;
+    sequence_ = history_ = turn_ = 0;
     selected_motion_ = selected_depth_ = 0;
     for (auto& slot : slots_) {
       slot.cost_count = 0;
@@ -254,11 +256,18 @@ class MotionAuditRing12 {
     }
   }
 
-  bool TakeFeedback(bridge::MotionFeedback& result) noexcept { return candidates_.TakeFeedback(result); }
+  // Poll the producing queue's completed value. No allocation or new
+  // source observation is needed when the second field goes out of use.
+  bool CollectPending(uint64_t completed) noexcept { return Collect(completed); }
+  bool TakeFeedback(bridge::MotionFeedback& result) noexcept { return candidates_.TakeFeedback(result, sequence_); }
   bool TakeRejection(uint64_t& key, uint64_t& sequence) noexcept { return candidates_.TakeRejection(key, sequence); }
   bool TakeSelection(uint64_t& motion, uint64_t& depth) noexcept { return candidates_.TakeSelection(motion, depth); }
-  bool NeedsAlternate(uint64_t sequence) const noexcept { return candidates_.NeedsAlternate(sequence); }
-  bool NeedsDepthAlternate(uint64_t sequence) const noexcept { return candidates_.NeedsDepthAlternate(sequence); }
+  bool NeedsAlternate(uint64_t sequence) const noexcept {
+    return candidates_.NeedsAlternate(sequence_ ? turn_ + (sequence > sequence_) : sequence);
+  }
+  bool NeedsDepthAlternate(uint64_t sequence) const noexcept {
+    return candidates_.NeedsDepthAlternate(sequence_ ? turn_ + (sequence > sequence_) : sequence);
+  }
   uint64_t SelectedMotion() const noexcept { return selected_motion_; }
   uint64_t SelectedDepth() const noexcept { return selected_depth_; }
 
@@ -339,14 +348,18 @@ class MotionAuditRing12 {
     }
     if (image.Width != width_ || image.Height != height_) return abandon();
     const scene_feed::MotionProfile profile{.family = family, .valid = motion};
-    auto& trial = candidates_.Select(sequence, candidate_key, 0, width, height, velocity_view, reading_format,
+    // The producer names the previous real picture. Its identifiers can
+    // skip Presents. Count linked pictures for the watch and promotion
+    // windows, but keep the original tags for luma and feedback.
+    const bool adjacent = reference && reference == sequence_;
+    turn_ = adjacent ? turn_ + 1 : sequence;
+    auto& trial = candidates_.Select(turn_, candidate_key, 0, width, height, velocity_view, reading_format,
                                      reading_layout_, profile);
-    const bool adjacent = reference && reference == sequence_ && sequence == reference + 1;
     sequence_ = sequence;
     auto& audit = trial.audit;
     const bool ready = motion && (State() != Verdict::eRejected || audit.Rest());
     const bool decode = adjacent && State() == Verdict::eProven;
-    const auto probe = candidates_.Probe(sequence);
+    const auto probe = candidates_.Probe(turn_);
     const bool learning = motion && trial.Learning();
     const bool measure = orient || learning || (probe.seed && (ready || probe.rotating)) || (ready && probe.watch);
     const bool compare = ready && adjacent && history_ == reference && (learning || probe.watch);
@@ -357,7 +370,7 @@ class MotionAuditRing12 {
 
     Constants cb{}, other{};
     scene_feed::ComparedFields fields;
-    if (compare || orient) fields.frame = sequence;
+    if (compare || orient) fields = {.frame = sequence, .turn = turn_};
     const UINT half_width = width_ / 2, half_height = height_ / 2;
     cb.sizes = {width, height};
     cb.origins[2] = viewport_[0];

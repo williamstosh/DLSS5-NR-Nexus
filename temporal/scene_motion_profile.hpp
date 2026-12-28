@@ -131,7 +131,7 @@ class LearnedMotion {
 // The second AuditCS dispatch samples the same luma pair. Keep just the
 // submitted identities and dimensions through readback, never a game view.
 struct ComparedFields {
-  uint64_t frame = 0, depth = 0, other_depth = 0, motion = 0;
+  uint64_t frame = 0, turn = 0, depth = 0, other_depth = 0, motion = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   uint32_t width = 0, height = 0, count = 0;
 
@@ -287,18 +287,19 @@ class MotionAudits {
     other.still = words[2];
     for (uint32_t i = 0; i < fields.count; ++i) other.warped[i] = words[8 + i];
     resources_.Own(owner->image.own);
-    if (const auto key = resources_.Motion(owner->audit, main, other, owner->image.layout, fields.frame)) {
+    const auto turn = fields.turn ? fields.turn : fields.frame;
+    if (const auto key = resources_.Motion(owner->audit, main, other, owner->image.layout, turn)) {
       feedback_.accepted_motion = key;
       if (!feedback_.key) feedback_.sequence = fields.frame;
     }
   }
 
-  bool TakeFeedback(bridge::MotionFeedback& result) noexcept {
+  bool TakeFeedback(bridge::MotionFeedback& result, uint64_t sequence = 0) noexcept {
     const auto& current = Current();
-    if (std::exchange(reported_, current.last) != current.last
-        && current.audit.State() == family_policy::AuditState::eProven) {
+    if (!sequence) sequence = current.last;
+    if (std::exchange(reported_, sequence) != sequence && current.audit.State() == family_policy::AuditState::eProven) {
       feedback_.standing_motion = current.image.key;
-      if (!feedback_.sequence) feedback_.sequence = current.last;
+      if (!feedback_.sequence) feedback_.sequence = sequence;
     }
     result = std::exchange(feedback_, {});
     return result.key || result.other_rejected || result.accepted_motion || result.accepted_depth || result.standing_motion;
