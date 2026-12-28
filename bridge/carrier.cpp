@@ -163,6 +163,7 @@ struct Import {
   uint64_t armed = 0;
   uint64_t retired = 0;
   uint64_t last_value = 0;
+  MotionFeedback feedback;
 #if defined(NR_NEXUS_DEV_CONTROL)
   FenceObservation fence_observation;
 #endif
@@ -235,7 +236,7 @@ struct OutputLifetime {
   ~OutputLifetime() { Close(); }
 };
 
-int Run(Session* session) {
+int Run(Session* session, SceneSlot* extension) {
   const auto route = session->route;
   auto fail = [&](Status status, HRESULT hr) {
     session->Report(status, hr);
@@ -458,7 +459,14 @@ int Run(Session* session) {
     auto& slot = imports[index];
     if (!slot.retired || slot.retired > completed || !slot.depth.Collect(device.Get(), queue.Get(), progress.get())) return;
     slot.retired = 0;
-    session->slots[index].Publish(Owner::FREE);
+    auto& box = session->slots[index];
+    if (extension) {
+      const auto feedback = std::exchange(slot.feedback, MotionFeedback{});
+      if (feedback.sequence > scene_requests.retired_through && session->RequestedScene()) {
+        extension[index].feedback = feedback;
+      }
+    }
+    box.Publish(Owner::FREE);
   };
 
   auto collect = [&](uint64_t completed) {
@@ -778,6 +786,7 @@ int Run(Session* session) {
                                frame.sequence, raw.reference, selected, completed, output.submitted + 1, raw.width, raw.height,
                                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, raw.format,
                                static_cast<::scene_feed::engine_motion::Family>(frame.motion_family), &sparse);
+        if (extension) audit.TakeRejection(input.feedback.key, input.feedback.sequence);
       } else {
         audit.Discontinuity();
       }
@@ -922,10 +931,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
   const auto value = std::wcstoull(command + std::size(prefix) - 1, &end, 10);
   if (!value || value > UINT32_MAX || !end || *end) return ERROR_BAD_ARGUMENTS;
   OwnedHandle mapping(Inherited(value));
-  MappedSession session(static_cast<Session*>(MapViewOfFile(mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(Session))));
+  constexpr DWORD access = FILE_MAP_READ | FILE_MAP_WRITE;
+  auto* mapped = static_cast<SharedSession*>(MapViewOfFile(mapping.get(), access, 0, 0, sizeof(SharedSession)));
+  MappedSession session(mapped ? &mapped->base
+      : static_cast<Session*>(MapViewOfFile(mapping.get(), access, 0, 0, sizeof(Session))));
   if (!session) return ERROR_INVALID_HANDLE;
   try {
-    return Run(session.get());
+    return Run(session.get(), mapped && mapped->Extended() ? mapped->extra.data() : nullptr);
   } catch (...) {
     session->Report(Status::OUTPUT_FAILED, E_FAIL);
     return ERROR_UNHANDLED_EXCEPTION;

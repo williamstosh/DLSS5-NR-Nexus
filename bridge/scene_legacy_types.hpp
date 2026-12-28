@@ -22,8 +22,14 @@ struct Image {
   uint64_t view = 0;
   bool reversed = false, reversed_known = false;
   uint32_t x = 0, y = 0, storage_height = 0;
+  bool bottom_up = false;  // Source row order, before transport.
   explicit operator bool() const noexcept { return handle != 0; }
 };
+
+inline bool SameRegion(const Image& a, const Image& b) noexcept {
+  return a && a.handle == b.handle && a.subresource == b.subresource
+      && a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
 
 struct Frame {
   Image motion, depth, before_ui;
@@ -33,6 +39,9 @@ struct Frame {
   bool linked_depth = false;
   uint32_t width = 0, height = 0;
   uint64_t reference = 0;
+  Image alternate_motion, alternate_depth;
+  bool alternate_linked_depth = false;
+  bool jitter_declared = false, jitter_mixed = false, reset = false;
 };
 
 // CPU metadata travels with the same slot as the source color. The
@@ -44,6 +53,9 @@ struct Relay11 {
   ID3D11Texture2D* depth = nullptr;
   uint64_t generation = 0, sequence = 0;
   bool normalized_depth = false;
+  ID3D11Texture2D* alternate_motion = nullptr;
+  ID3D11Texture2D* alternate_depth = nullptr;
+  bool alternate_normalized_depth = false;
 };
 
 }  // namespace renodx::addons::dlss5::bridge::legacy

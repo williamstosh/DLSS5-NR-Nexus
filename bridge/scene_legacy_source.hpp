@@ -117,7 +117,7 @@ class Source {
     DiscardInterval();
   }
 
-  void Open(api::command_queue* queue, api::swapchain* owner, const Producer& producer, HWND window,
+  void Open(api::command_queue* queue, api::swapchain* owner, Producer& producer, HWND window,
             const Frame& previous, scene_feed::engine::Family family) {
     const auto* page = producer.State();
     if (!page || !page->RequestedScene()) return Reset();
@@ -137,7 +137,8 @@ class Source {
     camera_.Begin(type, generation_, sequence, route.width, route.height, demand_);
     layers_.Open(device, owner->get_current_back_buffer(), route.width, route.height, demand_.layers);
     saved_.Open(list, demand_);
-    observer_.Open(list, owner, sequence, route.width, route.height, demand_, Connect(type));
+    const auto report = producer.TakeMotionFeedback();
+    observer_.Open(list, owner, sequence, route.width, route.height, demand_, Connect(type), report);
   }
 
   Frame Close(api::command_queue* queue, api::resource displayed, const Producer& producer) {
@@ -156,8 +157,17 @@ class Source {
     saved_.Close(pass);
     const auto camera = camera_.Finish(pass.temporal ? &pass : nullptr);
     Frame frame;
-    if (page->RequestedMotion()) frame.motion = ToImage(pass.motion);
-    if (page->RequestedDepth() != DepthDemand::NONE) frame.depth = ToImage(pass.depth, pass.reversed);
+    if (page->RequestedMotion()) {
+      frame.motion = ToImage(pass.motion);
+      if (pass.alternate_motion.image) frame.alternate_motion = ToImage(pass.alternate_motion.image);
+    }
+    if (page->RequestedDepth() != DepthDemand::NONE) {
+      frame.depth = ToImage(pass.depth, pass.reversed);
+      if (pass.alternate_depth.image) {
+        frame.alternate_depth = ToImage(pass.alternate_depth.image, pass.alternate_depth.reversed);
+        frame.alternate_linked_depth = pass.alternate_depth.linked;
+      }
+    }
     if (page->RequestedHudless()) frame.before_ui = layers_.Take(displayed);
     frame.camera = camera.camera;
     frame.jitter = camera.jitter;

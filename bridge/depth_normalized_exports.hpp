@@ -53,7 +53,7 @@ class ScenePlaneExports {
       const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = route.width,
           .Height = route.height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = {1, 0},
           .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
-          .Flags = route.api == Api::D3D12 && !MotionFormat(format) ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+          .Flags = (route.api == Api::D3D12 || route.api == Api::D3D9) && !color && !MotionFormat(format) ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
               : route.api == Api::OPENGL ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE};
       hr = device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON,
                                              nullptr, IID_PPV_ARGS(&next.texture12));

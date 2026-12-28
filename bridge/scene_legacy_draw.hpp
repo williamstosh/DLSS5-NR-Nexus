@@ -97,6 +97,15 @@ struct Draw {
   std::span<const Material> materials;
 };
 
+// One independently ranked image from the same base frame. Its read can
+// precede the primary pass and its depth convention can differ from it.
+struct Probe {
+  Surface image;
+  uint32_t order = 0;
+  std::optional<bool> reversed;
+  bool linked = false;
+};
+
 struct Pass {
   Surface color, depth, motion, history, output;
   uint64_t pipeline = 0, layout = 0;
@@ -107,6 +116,7 @@ struct Pass {
   api::viewport viewport{};
   uint32_t motion_order = 0, depth_order = 0;
   bool linked_motion = false, linked_depth = false;
+  Probe alternate_motion, alternate_depth;
 };
 
 struct Demand {

@@ -20,6 +20,7 @@
 #include "fullscreen_mode.hpp"
 #include "memory.hpp"
 #include "scene_camera.hpp"
+#include "scene_transport.hpp"
 #include "source_tuning.hpp"
 
 namespace renodx::addons::dlss5::bridge {
@@ -332,6 +333,32 @@ static_assert(sizeof(Route) == 256 && offsetof(Session, status) == 264 && offset
 static_assert(offsetof(Session, fullscreen) == 256);
 static_assert(offsetof(Session, source_sequence) == 296 && offsetof(Session, depth_requested) == 304);
 static_assert(offsetof(Session, slots) == 384 && offsetof(Session, source_tuning) == 1728 && sizeof(Session) == 1920);
+
+// Optional suffix of the v11 mapping. Never alter the prefix read by an
+// older peer. One claim and one completion point cover both candidates.
+struct SceneSample {
+  SceneSupplement facts;
+  DepthFrame depth;
+  MotionCandidate motion;
+};
+
+struct SceneSlot {
+  SceneSample other;
+  MotionFeedback feedback;
+};
+
+struct SharedSession {
+  Session base;
+  static constexpr uint32_t SCENE = 0x3253434e;  // NCS2
+  uint32_t magic = SCENE, stride = sizeof(SceneSlot);
+  std::array<SceneSlot, SLOT_COUNT> extra{};
+
+  bool Extended() const noexcept { return magic == SCENE && stride == sizeof(SceneSlot); }
+};
+
+static_assert(offsetof(SharedSession, base) == 0 && offsetof(SharedSession, magic) == sizeof(Session));
+static_assert(std::is_standard_layout_v<SharedSession> && std::is_trivially_copyable_v<SharedSession>);
+static_assert(sizeof(SceneSupplement) == 72 && sizeof(MotionFeedback) == 48);
 
 // Carrier-local, one per Session. A posted image may still be waiting on
 // its fence when the next request starts. A relay may even post it later.

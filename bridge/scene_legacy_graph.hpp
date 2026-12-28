@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
+#include "scene_feedback.hpp"
 #include "scene_legacy_draw.hpp"
 
 namespace renodx::addons::dlss5::bridge::legacy {
@@ -43,7 +44,13 @@ class Graph {
   policy::DepthPicker depth_, motion_;
   policy::DepthTurns turns_;
   uint64_t turn_ = 0;
-  uint64_t sequence_ = 0;
+  uint64_t sequence_ = 0, motion_report_ = 0, depth_report_ = 0;
+  // Only graph ids survive into the next interval, never borrowed views.
+  std::array<trace::Candidate, trace::kFrontier> pool_{};
+  size_t count_ = 0;
+  struct Keys {
+    uint64_t motion = 0, depth = 0;
+  } primary_, probe_;
   uint32_t width_ = 0, height_ = 0;
   Demand demand_;
 
@@ -104,16 +111,59 @@ class Graph {
     return image;
   }
 
+  bool KnownDepth(uint64_t id) const noexcept {
+    return id && (id == primary_.depth || id == probe_.depth || id == scene_.Depth() || id == depth_.Main() || id == turn_);
+  }
+
+  bool KnownMotion(uint64_t id) const noexcept {
+    return id && (id == primary_.motion || id == probe_.motion || scene_.MotionFits(id) || id == motion_.Main());
+  }
+
+  Keys Alternatives() const noexcept {
+    return {demand_.motion ? scene_.Alternative(pool_.data(), count_, true, primary_.motion, sequence_) : 0,
+            demand_.depth ? scene_.Alternative(pool_.data(), count_, false, primary_.depth, sequence_) : 0};
+  }
+
+  void Observe(const MotionFeedback& report, uint64_t sequence) noexcept {
+    // Only the owning mailbox returns a verdict. Age it from the source
+    // picture it describes, not from the frame which recovered the slot.
+    if (!report.sequence || report.sequence >= sequence) return;
+    if (report.accepted_depth && report.sequence > depth_report_) {
+      depth_report_ = report.sequence;
+      scene_.feedback.Depth(report.accepted_depth, report.sequence);
+    }
+    if (report.sequence <= motion_report_) return;
+    if (report.key || report.other_rejected || report.accepted_motion) {
+      motion_report_ = report.sequence;
+      for (const auto key : {report.key, report.other_rejected}) {
+        if (!key) continue;
+        scene_.feedback.Observe(key, false, report.sequence);
+        if (scene_.feedback.Rejected(key, sequence)) motion_.Forget(key);
+      }
+      if (report.accepted_motion) scene_.feedback.Observe(report.accepted_motion, true, report.sequence);
+    }
+    if (report.standing_motion) scene_.Stands(report.standing_motion, report.sequence);
+  }
+
  public:
-  void Begin(uint64_t sequence, uint32_t width, uint32_t height, Demand demand) {
-    if (!sequence_ || sequence != sequence_ + 1 || width != width_ || height != height_) {
+  void Begin(uint64_t sequence, uint32_t width, uint32_t height, Demand demand,
+             const MotionFeedback& report = {}) {
+    const bool restart = !sequence_ || sequence <= sequence_ || width != width_ || height != height_;
+    if (restart || sequence != sequence_ + 1) {
+      const auto feedback = scene_.feedback;
       scene_ = {};
+      // A skipped color breaks history, not the identity of live allocations.
+      if (!restart) scene_.feedback = feedback;
+      else motion_report_ = depth_report_ = sequence ? sequence - 1 : 0;
+      primary_ = {};
+      count_ = 0;
       turns_ = {};
       depth_ = {};
       motion_ = {};
       turn_ = 0;
       current_.clear();
     }
+    Observe(report, sequence);
     previous_.swap(current_);
     current_.clear();
     matches_.clear();
@@ -121,6 +171,10 @@ class Graph {
     width_ = width;
     height_ = height;
     demand_ = demand;
+    // At a destructive write the displayed walk is not complete yet.
+    // Predict at most one probe per field from the preceding pool, then
+    // reselect against this frame's actual output at Finish.
+    probe_ = Alternatives();
   }
 
   void Destroy(api::resource resource) noexcept {
@@ -239,19 +293,23 @@ class Graph {
       }
       const auto format = Dxgi(input.format);
       const bool vectors = current && current->rank && policy::VelocityRank(format);
-      if (vectors) {
+      if (vectors && !scene_.feedback.Rejected(input.id, sequence_)) {
         multiple |= candidate.motion.id != 0;
-        if (!candidate.motion || input.id == scene_.Motion()) {
+        const auto sampled = Sampled(input, *current);
+        if (!candidate.motion || input.id == primary_.motion || (!primary_.motion && input.id == scene_.Motion())) {
           source_slot = rc;
-          candidate.motion = Sampled(input, *current);
+          candidate.motion = sampled;
         }
+        if (input.id == probe_.motion) candidate.alternate_motion = {sampled, draw.order};
       }
       if (current && current->image.depth) {
-        if (!candidate.depth || input.id == scene_.Depth()) {
+        const auto sampled = Sampled(input, *current);
+        if (!candidate.depth || input.id == primary_.depth || (!primary_.depth && input.id == scene_.Depth())) {
           if (!candidate.motion) source_slot = rc;
-          candidate.depth = Sampled(input, *current);
+          candidate.depth = sampled;
           candidate.reversed = current->reversed;
         }
+        if (input.id == probe_.depth) candidate.alternate_depth = {sampled, draw.order, current->reversed};
       }
       read[rc] = &input;
       reads[rc++] = {.id = static_cast<trace::Id>(input.id), .width = input.width, .height = input.height,
@@ -281,10 +339,8 @@ class Graph {
       candidate.layout = step.shape;
       candidate.order = draw.order;
       candidate.viewport = draw.viewport;
-      candidate.depth_stable = candidate.depth && (candidate.depth.id == scene_.Depth()
-          || candidate.depth.id == depth_.Main() || candidate.depth.id == turn_);
-      candidate.motion_stable = candidate.motion && (scene_.MotionFits(candidate.motion.id)
-          || candidate.motion.id == motion_.Main());
+      candidate.depth_stable = KnownDepth(candidate.depth.id);
+      candidate.motion_stable = KnownMotion(candidate.motion.id);
       const bool traced = scene_.Layout() == step.shape && scene_.last.pipeline == step.pipeline
                           && scene_.last.outputs.Feeds(step);
       const uint32_t target = traced && scene_.last.displayedSlot < wc ? scene_.last.displayedSlot : 0u;
@@ -315,11 +371,21 @@ class Graph {
         candidate.stable = candidate.temporal && traced && scene_.MotionFits(candidate.motion.id)
                            && scene_.last.outputs.Has(static_cast<trace::Id>(candidate.history.id));
       }
-      if (candidate.motion) candidate.motion_order = current_.at(candidate.motion.id).sampled = draw.order;
-      if (candidate.depth) candidate.depth_order = current_.at(candidate.depth.id).sampled = draw.order;
+      const auto sampled = [&](const Surface& image, uint32_t& order, Probe& probe) {
+        if (image) order = current_.at(image.id).sampled = draw.order;
+        if (!probe.image) return;
+        if (probe.image.id == image.id) {
+          probe = {};
+        } else {
+          current_.at(probe.image.id).sampled = draw.order;
+        }
+      };
+      sampled(candidate.motion, candidate.motion_order, candidate.alternate_motion);
+      sampled(candidate.depth, candidate.depth_order, candidate.alternate_depth);
       if (candidate.temporal) {
         auto& entry = matches_.emplace_back();
         entry.pass = candidate;
+        entry.pass.alternate_motion = entry.pass.alternate_depth = {};
         entry.count = wc;
         for (uint32_t i = 0; i < wc; ++i) entry.outputs[i] = *output[i];
       }
@@ -335,12 +401,12 @@ class Graph {
     const auto it = current_.find(target.id);
     if (it == current_.end() || !it->second.valid || !it->second.draws) return result;
     auto& write = it->second;
-    if (write.image.depth && (target.id == scene_.Depth() || target.id == depth_.Main() || target.id == turn_)) {
+    if (write.image.depth && KnownDepth(target.id)) {
       result.depth = write.image;
       result.depth_stable = true;
       result.depth_order = order;
       result.reversed = write.reversed;
-    } else if (write.rank && (scene_.MotionFits(target.id) || target.id == motion_.Main())) {
+    } else if (write.rank && KnownMotion(target.id) && !scene_.feedback.Rejected(target.id, sequence_)) {
       result.motion = write.image;
       result.motion_stable = true;
       result.motion_order = order;
@@ -350,16 +416,17 @@ class Graph {
   }
 
   Pass Finish(const Surface& displayed) {
-    std::array<trace::Candidate, trace::kFrontier> pool;
     std::array<policy::DepthUse, trace::kFrontier> depths, velocities;
-    size_t total = 0, dc = 0, mc = 0;
+    count_ = 0;
+    size_t dc = 0, mc = 0;
     for (const auto& [id, write] : current_) {
       if (!write.draws || !(write.image.depth || write.rank)) continue;
-      if (total == pool.size()) {
+      if (!write.image.depth && scene_.feedback.Rejected(id, sequence_)) continue;
+      if (count_ == pool_.size()) {
         scene_.trace.Invalidate("candidate_capacity");
         break;
       }
-      pool[total++] = {static_cast<trace::Id>(id), id, !write.image.depth, write.draws, write.rank};
+      pool_[count_++] = {static_cast<trace::Id>(id), id, !write.image.depth, write.draws, write.rank};
       if (write.image.depth) {
         depths[dc++] = {id, write.draws, write.image.width, write.image.height};
       } else {
@@ -369,7 +436,7 @@ class Graph {
       }
     }
     const auto old_depth = depth_.Main(), old_motion = motion_.Main();
-    scene_.Finish(static_cast<trace::Id>(displayed.id), pool.data(), total, sequence_);
+    scene_.Finish(static_cast<trace::Id>(displayed.id), pool_.data(), count_, sequence_);
     const auto& result = scene_.last;
     Pass out;
     if (result.pipeline) {
@@ -391,22 +458,32 @@ class Graph {
     const auto depth = turn_ && next && current_.contains(turn_) ? turn_ : depth_.Update(depths.data(), dc, preferred);
     turn_ = next;
     const auto motion = motion_.Update(velocities.data(), mc, scene_.Preferred(true, sequence_));
+    const auto field = [&](uint64_t key) -> Probe {
+      const auto it = current_.find(key);
+      if (it == current_.end() || !it->second.draws) return {};
+      const auto& write = it->second;
+      Probe item{write.image, write.sampled, write.reversed, result.Linked(key)};
+      if (!write.valid) Retire(item.image);
+      return item;
+    };
     const auto select = [&](bool vectors, uint64_t picked, Surface& image, bool& stable) {
-      const auto linked = (vectors ? result.motion : result.depth).Winner();
+      const auto& evidence = vectors ? result.motion : result.depth;
+      const auto linked = evidence.Winner();
       // A displayed read wins immediately, before the persistent picker
       // has caught up to a recreation. Ties retain only a linked pick.
       if (image.id && (!linked || linked == image.id)) return;
-      const auto key = linked ? linked : picked;
-      if (!key || (result.HasLinks(vectors) && !result.Linked(key))) return;
-      const auto it = current_.find(key);
-      if (it == current_.end() || !it->second.draws) return;
-      const auto& write = it->second;
-      image = write.image;
-      (vectors ? out.motion_order : out.depth_order) = write.sampled;
-      if (!out.temporal && write.sampled) out.order = (std::max)(out.order, write.sampled);
-      if (!write.valid) Retire(image);
+      auto key = linked ? linked : picked;
+      // An off-screen target may outrank every contributor by format
+      // alone. A tie still offers two real inputs for visual calibration.
+      if (evidence.tied && !result.Linked(key)) key = evidence.key;
+      if (!key) return;
+      const auto item = field(key);
+      if (!item.image.id) return;
+      image = item.image;
+      (vectors ? out.motion_order : out.depth_order) = item.order;
+      if (!out.temporal && item.order) out.order = (std::max)(out.order, item.order);
       stable = key == (vectors ? scene_.Motion() : scene_.Depth()) || key == (vectors ? old_motion : old_depth);
-      if (!vectors) out.reversed = write.reversed;
+      if (!vectors) out.reversed = item.reversed;
     };
     if (demand_.depth || demand_.camera || demand_.temporal) select(false, depth, out.depth, out.depth_stable);
     if (demand_.motion || demand_.temporal) select(true, motion, out.motion, out.motion_stable);
@@ -414,6 +491,10 @@ class Graph {
     // the walk from this output. A tie or another input is not a win.
     out.linked_depth = out.depth.id && out.depth.id == result.depth.Winner();
     out.linked_motion = out.motion.id && out.motion.id == result.motion.Winner();
+    primary_ = {out.motion.id, out.depth.id};
+    const auto alternate = Alternatives();
+    if (alternate.motion) out.alternate_motion = field(alternate.motion);
+    if (alternate.depth) out.alternate_depth = field(alternate.depth);
     return out;
   }
 };

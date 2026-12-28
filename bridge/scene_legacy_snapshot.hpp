@@ -339,10 +339,15 @@ class Collection {
         break;
       }
     }
-    if (!match || !match->saved) return;
+    if (!match || !match->overwritten) return;
+    if (!match->saved) {
+      surface.resource = {};
+      surface.view = {};
+      return;
+    }
     // A later draw on the same allocation can have a different viewport.
-    // Geometry-only picks retain the pre-clear write's own mapping.
-    if (match->boundary_only) surface = match->source;
+    // Both probes and primary picks need the mapping from the saved read.
+    surface = match->source;
     surface.resource = match->saved.resource;
     surface.view = {};
     surface.subresource = 0;
@@ -378,6 +383,10 @@ class Collection {
     if (demand_.depth && (pass.depth_stable || pass.stable)) {
       Watch(pass.depth, pass.depth_order ? pass.depth_order : pass.order, boundary, pass.reversed);
     }
+    if (demand_.motion) Watch(pass.alternate_motion.image, pass.alternate_motion.order, boundary);
+    if (demand_.depth) {
+      Watch(pass.alternate_depth.image, pass.alternate_depth.order, boundary, pass.alternate_depth.reversed);
+    }
   }
 
   void Draw(const legacy::Draw& draw) noexcept {
@@ -398,8 +407,26 @@ class Collection {
     // Only a temporal pass has a shared read order. Independently picked
     // fields may have been sampled by two different passes.
     const auto common = pass.temporal ? pass.order : 0;
-    if (demand_.motion) Restore(pass.motion, pass.motion_order ? pass.motion_order : common);
-    if (demand_.depth) Restore(pass.depth, pass.depth_order ? pass.depth_order : common, &pass.reversed);
+    const auto recover = [&](Surface& image, uint32_t& order, bool& linked, bool& stable,
+                             Probe& alternate, std::optional<bool>* reversed = nullptr) {
+      Restore(image, order ? order : common, reversed);
+      Restore(alternate.image, alternate.order, &alternate.reversed);
+      if (!image && alternate.image) {
+        image = alternate.image;
+        order = alternate.order;
+        if (reversed) *reversed = alternate.reversed;
+        // Keep the surviving field for calibration without claiming it
+        // won the output walk or inherited its peer's stable identity.
+        linked = stable = false;
+        alternate = {};
+      }
+    };
+    if (demand_.motion) {
+      recover(pass.motion, pass.motion_order, pass.linked_motion, pass.motion_stable, pass.alternate_motion);
+    }
+    if (demand_.depth) {
+      recover(pass.depth, pass.depth_order, pass.linked_depth, pass.depth_stable, pass.alternate_depth, &pass.reversed);
+    }
   }
 };
 

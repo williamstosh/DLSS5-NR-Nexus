@@ -133,6 +133,134 @@ void OutputAssociation() {
   CHECK(!fields.motion && fields.motion.id == motion.id && fields.motion_order == 25);
 }
 
+void MotionRejection() {
+  // A normal map in the higher-ranked format must not hide a working
+  // secondary candidate once the carrier actually rejects it.
+  Graph graph;
+  const auto normals = Target(9, api::format::r16g16_float, 2);
+  const std::array targets{color, motion, normals};
+  const auto render = [&](uint64_t sequence, uint64_t key, uint64_t rejected_sequence, bool both) {
+    graph.Begin(sequence, 1920, 1080, guides, {.key = key, .sequence = rejected_sequence});
+    const std::array primary{color, normals};
+    Draw draw{.sequence = sequence, .vertices = 42, .instances = 1, .depth_write = true,
+              .colors = both ? std::span<const Surface>(targets) : std::span<const Surface>(primary), .depth = depth};
+    for (uint32_t i = 0; i < 16; ++i) {
+      draw.order = i + 1;
+      graph.Record(draw);
+    }
+    graph.Transfer(display, color, false, true, 17);
+    auto result = graph.Finish(display);
+    CHECK(result.depth.id == depth.id && result.depth);
+    return result.motion.id;
+  };
+  CHECK(render(1, 0, 0, true) == normals.id);
+  CHECK(render(2, 0, 0, true) == normals.id);
+  CHECK(render(3, normals.id, 2, true) == motion.id);
+  CHECK(render(4, normals.id, 2, true) == motion.id);
+  CHECK(render(5, motion.id, 1, true) == motion.id);
+  CHECK(!render(6, normals.id, 2, false));
+  CHECK(!render(121, normals.id, 2, false));
+  CHECK(render(122, normals.id, 2, false) == normals.id);
+  CHECK(render(123, normals.id, 2, true) == normals.id);
+
+  graph.Begin(124, 1920, 1080, guides, {.key = normals.id, .sequence = 123});
+  Geometry(graph, 124);
+  graph.Record({.sequence = 124, .order = 25, .vertices = 9, .instances = 1, .colors = std::span(&normals, 1)});
+  CHECK(!graph.BeforeWrite(normals, 26).motion);
+  const std::array reads{color, normals, motion, depth};
+  const auto pass = graph.Record({.sequence = 124, .order = 27, .vertices = 3, .instances = 1,
+                                 .reads = reads, .colors = std::span(&display, 1)});
+  CHECK(pass.motion.id == motion.id && pass.depth);
+  const auto delivered = graph.Finish(display);
+  CHECK(delivered.motion.id == motion.id && delivered.linked_motion && delivered.depth);
+}
+
+void Alternatives() {
+  namespace bridge = renodx::addons::dlss5::bridge;
+  Graph graph;
+  const auto normals = Target(9, api::format::r16g16_float, 2);
+  const auto other = Target(8, api::format::d24_unorm_s8_uint);
+  const std::array targets{color, motion, normals};
+  const auto scene = [&](uint64_t sequence, const bridge::MotionFeedback& feedback = {}, Demand demand = guides) {
+    graph.Begin(sequence, 1920, 1080, demand, feedback);
+    Draw draw{.sequence = sequence, .vertices = 42, .instances = 1, .depth_write = true,
+              .colors = targets, .depth = depth, .reversed = true};
+    for (uint32_t i = 1; i <= 29; ++i) {
+      if (i == 18) {
+        draw.depth = other;
+        draw.reversed = false;
+      }
+      draw.order = i;
+      graph.Record(draw);
+    }
+  };
+  const auto present = [&] {
+    graph.Transfer(display, color, false, true, 35);
+    return graph.Finish(display);
+  };
+  scene(1);
+  auto fields = present();
+  CHECK(fields.motion.id == normals.id && fields.alternate_motion.image.id == motion.id);
+  CHECK(fields.depth.id == depth.id && fields.alternate_depth.image.id == other.id);
+  CHECK(fields.reversed == true && fields.alternate_depth.reversed == false && fields.alternate_depth.linked);
+  scene(2);
+  const std::array reads{color, motion, other, normals, depth};
+  auto pass = graph.Record({.sequence = 2, .order = 30, .vertices = 3, .instances = 1,
+                            .reads = reads, .colors = std::span(&display, 1)});
+  CHECK(pass.motion.id == normals.id && pass.alternate_motion.image.id == motion.id);
+  CHECK(pass.depth.id == depth.id && pass.alternate_depth.image.id == other.id);
+  CHECK(pass.alternate_depth.order == 30 && pass.alternate_motion.order == 30);
+  CHECK(graph.BeforeWrite(other, 31).depth.id == other.id);
+  CHECK(graph.BeforeWrite(motion, 32).motion.id == motion.id);
+  graph.Clear(other, nullptr, true, 31);
+  graph.Clear(motion, nullptr, true, 32);
+  fields = graph.Finish(display);
+  CHECK(fields.motion && fields.depth && !fields.alternate_depth.image && !fields.alternate_motion.image);
+  CHECK(fields.alternate_motion.image.id == motion.id && fields.alternate_motion.order == 32);
+  CHECK(fields.alternate_depth.image.id == other.id && fields.alternate_depth.order == 31);
+  scene(3, {.sequence = 2, .accepted_motion = motion.id, .accepted_depth = other.id});
+  fields = present();
+  CHECK(fields.motion.id == motion.id && !fields.alternate_motion.image);
+  CHECK(fields.depth.id == other.id && !fields.alternate_depth.image);
+  // Another slot can deliver a depth-only verdict after a later motion
+  // verdict. Neither may discard or renew the other field's evidence.
+  scene(5, {.sequence = 4, .accepted_motion = motion.id});
+  present();
+  scene(6, {.sequence = 3, .accepted_depth = depth.id});
+  fields = present();
+  CHECK(fields.motion.id == motion.id && fields.depth.id == depth.id && !fields.alternate_depth.image);
+  // A standing result extends selection, not the age of its visual audit.
+  scene(256, {.sequence = 255, .standing_motion = motion.id});
+  fields = present();
+  CHECK(fields.motion.id == motion.id && fields.alternate_motion.image.id == normals.id);
+  scene(257, {.key = motion.id, .sequence = 256, .other_rejected = normals.id});
+  fields = present();
+  CHECK(!fields.motion && !fields.alternate_motion.image && fields.depth);
+  scene(385, {}, {.depth = true});
+  fields = present();
+  CHECK(fields.depth && fields.alternate_depth.image && !fields.motion && !fields.alternate_motion.image);
+  scene(386, {}, {.motion = true});
+  fields = present();
+  CHECK(fields.motion && fields.alternate_motion.image && !fields.depth && !fields.alternate_depth.image);
+  scene(408);
+  fields = present();
+  CHECK(fields.motion && fields.depth && !fields.alternate_motion.image && !fields.alternate_depth.image);
+
+  // The highest ranked target is unrelated to the displayed pass.
+  // Its rank cannot prevent calibration between two tied contributors.
+  Graph tied;
+  tied.Begin(1, 1920, 1080, guides);
+  const auto second = Target(13, api::format::r16g16_snorm, 2);
+  const std::array written{color, motion, second, normals};
+  tied.Record({.sequence = 1, .order = 1, .vertices = 20, .instances = 1, .colors = written});
+  const std::array input{color, motion, second};
+  tied.Record({.sequence = 1, .order = 2, .vertices = 3, .instances = 1,
+               .reads = input, .colors = std::span(&display, 1)});
+  fields = tied.Finish(display);
+  CHECK(fields.motion && fields.alternate_motion.image && fields.motion.id != fields.alternate_motion.image.id);
+  CHECK(fields.motion.id != normals.id && fields.alternate_motion.image.id != normals.id && !fields.linked_motion);
+}
+
 void MaterialBindings() {
   struct Device final : nr::test::vk::DeviceApiStubs {
     api::resource get_resource_from_view(api::resource_view view) const override { return {view.handle}; }
@@ -253,6 +381,8 @@ int main() {
   Temporal(true);
   Independent();
   OutputAssociation();
+  MotionRejection();
+  Alternatives();
   MaterialBindings();
   SourceEvents();
   if (!failures) std::puts("legacy Scene Feed graph and source events (CPU mock) OK");

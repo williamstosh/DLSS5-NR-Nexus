@@ -450,6 +450,24 @@ void CheckRoute() {
 void CheckSceneRestart() {
   bridge::Session session;
   bridge::SceneRequestWindow requests;
+  bridge::SharedSession expanded;
+  auto& proof = expanded.base.slots[0];
+  auto& extra = expanded.extra[0];
+  Check(expanded.Extended() && proof.Claim(Owner::FREE, Owner::SOURCE), "one slot for both scene inputs");
+  proof.frame.sequence = 0x100000052;
+  proof.layer = bridge::Mailbox::HUDLESS;
+  extra.other.motion = {.texture = 8, .key = 0x10000002a};
+  proof.Publish(Owner::POSTED);
+  Check(proof.Claim(Owner::POSTED, Owner::RECEIVER) && extra.other.motion.key == 0x10000002a
+            && !extra.feedback.key && proof.layer == bridge::Mailbox::HUDLESS, "primary and alternate share the claim");
+  extra.feedback = {.key = extra.other.motion.key, .sequence = 0x100000047};
+  proof.Publish(Owner::FREE);
+  Check(proof.Claim(Owner::FREE, Owner::SOURCE), "reclaim a retired motion slot");
+  const auto rejected = std::exchange(extra.feedback, bridge::MotionFeedback{});
+  Check(rejected.key == 0x10000002a && rejected.sequence == 0x100000047 && !extra.feedback.key,
+        "return only the original audited key and base sequence once");
+  expanded.magic = 0;
+  Check(!expanded.Extended() && proof.frame.sequence == 0x100000052, "ordinary v11 slot remains readable");
   session.discover_requested = 1;
   const uint64_t turn = 0x100000001;
   auto& box = session.slots.front();

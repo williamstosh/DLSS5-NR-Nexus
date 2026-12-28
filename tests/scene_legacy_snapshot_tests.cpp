@@ -152,6 +152,55 @@ void CheckVersions() {
   saves.Reset();
 }
 
+void CheckProbes() {
+  int immediate;
+  auto* list = reinterpret_cast<api::command_list*>(&immediate);
+  legacy::snapshot::Collection<Store> saves;
+  const legacy::Surface motion{.resource = {50}, .id = 1, .width = 640, .height = 360};
+  const legacy::Surface depth{.resource = {51}, .id = 2, .width = 640, .height = 360, .depth = true};
+  const legacy::Surface alternate_m{.resource = {52}, .id = 3, .width = 320, .height = 180, .x = 4};
+  const legacy::Surface alternate_d{.resource = {53}, .id = 4, .width = 960, .height = 540, .depth = true};
+  const legacy::Pass picture{.depth = depth, .motion = motion, .order = 20, .motion_stable = true,
+                              .depth_stable = true, .reversed = true, .linked_motion = true, .linked_depth = true,
+                              .alternate_motion = {alternate_m, 18}, .alternate_depth = {alternate_d, 19, false}};
+  const auto copies = Store::copies;
+  Store::failed = 0;
+  saves.Open(list, {.motion = true, .depth = true});
+  saves.Temporal({.list = list, .order = 20}, picture);
+  saves.Clear(alternate_d);
+  saves.Transfer(alternate_m);
+  auto fields = picture;
+  fields.alternate_motion.image.resource = fields.alternate_depth.image.resource = {};
+  fields.alternate_motion.image.width = 111;
+  fields.alternate_depth.reversed = true;
+  saves.Close(fields);
+  Check(Store::held == 4 && Store::copies == copies + 2 && fields.motion.resource == motion.resource
+            && fields.depth.resource == depth.resource && fields.alternate_depth.image && fields.alternate_motion.image
+            && fields.alternate_motion.image.width == alternate_m.width && fields.alternate_motion.image.x == 4
+            && fields.alternate_depth.reversed == false && fields.reversed == true,
+        "a probe retains its own read, viewport and depth direction without copying the primaries");
+  saves.Open(list, {.motion = true, .depth = true});
+  Store::failed = depth.id;
+  saves.Temporal({.list = list, .order = 20}, picture);
+  saves.Clear(depth);
+  fields = picture;
+  fields.depth.resource = {};
+  saves.Close(fields);
+  Check(fields.depth.id == alternate_d.id && fields.depth_order == 19 && !fields.alternate_depth.image
+            && fields.reversed == false && !fields.linked_depth && fields.motion.id == motion.id
+            && fields.alternate_motion.image.id == alternate_m.id,
+        "a failed primary depth save promotes only the surviving depth probe");
+  saves.Open(list, {.motion = true});
+  Store::failed = alternate_m.id;
+  saves.Temporal({.list = list, .order = 20}, picture);
+  saves.Clear(alternate_m);
+  fields = picture;
+  saves.Close(fields);
+  Check(Store::held == 2 && fields.motion.resource == motion.resource && !fields.alternate_motion.image,
+        "a failed probe cannot leak an overwritten image or suppress the original field");
+  Store::failed = 0;
+}
+
 // Exercise the actual copy against destructive writes on WARP. The mock
 // above covers selection and lifetime, not the bytes supplied by a device.
 void CheckDepthMotion10() {
@@ -227,6 +276,7 @@ void CheckDepthMotion10() {
 
 int main() {
   CheckVersions();
+  CheckProbes();
   CheckDepthMotion10();
   std::puts("legacy snapshots: PASS");
 }
