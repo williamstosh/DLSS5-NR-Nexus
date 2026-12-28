@@ -66,6 +66,7 @@ struct Swapchain {
   X(ResetCommandPool, ResetPool) X(ResetCommandBuffer, Reset) X(BeginCommandBuffer, Begin) \
   X(CmdBeginRenderPass, BeginPass) X(CmdBeginRenderPass2, BeginPass) X(CmdBeginRenderPass2KHR, BeginPass) \
   X(CmdEndRenderPass, EndPass) X(CmdEndRenderPass2, EndPass) X(CmdEndRenderPass2KHR, EndPass) \
+  X(CmdClearAttachments, ClearedInside) X(CmdClearDepthStencilImage, ClearedDepth) \
   X(CmdDraw, Draw) X(CmdDrawIndexed, Draw) X(CmdDrawIndirect, Indirect) X(CmdDrawIndexedIndirect, Indirect) \
   X(CmdSetEvent, EarlySignal) X(CmdSetEvent2, EarlySignal) X(CmdSetEvent2KHR, EarlySignal) \
   X(CmdResetEvent, EarlySignal) X(CmdResetEvent2, EarlySignal) X(CmdResetEvent2KHR, EarlySignal) \

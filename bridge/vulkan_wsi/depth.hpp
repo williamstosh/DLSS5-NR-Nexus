@@ -68,6 +68,7 @@ class DepthSource {
   struct TracePass {
     VkImage image{};
     TraceAttachment attachment;
+    VkRect2D area{};
     uint32_t draws = 0;
     bool before = false, covered = false;
     std::optional<float> clear;
@@ -114,11 +115,18 @@ class DepthSource {
     if (attachment == trace_passes_.end() || fb == trace_buffers_.end()) return;
     trace.image = fb->second;
     trace.attachment = attachment->second;
+    trace.area = info.renderArea;
     trace.before = acquisitions_.empty();
     trace.covered = census_.Covers(info.renderArea.extent);
     if (trace.attachment.load == VK_ATTACHMENT_LOAD_OP_CLEAR && info.pClearValues
         && trace.attachment.index < info.clearValueCount)
       trace.clear = info.pClearValues[trace.attachment.index].depthStencil.depth;
+  }
+
+  static void TraceClear(DepthProbe::Target& target, float value) {
+    ++target.clears;
+    if (const auto direction = Census::ReversedFromClear(value))
+      target.direction = *direction ? 2u : 1u;
   }
 
   void EndTrace(const TracePass& trace, const Pass& pass) {
@@ -130,11 +138,7 @@ class DepthSource {
     if (trace.covered) target.covered += trace.draws;
     if (trace.before) target.before += trace.draws;
     if (pass.image == trace.image) target.eligible += trace.draws;
-    if (trace.clear) {
-      ++target.clears;
-      const auto direction = Census::ReversedFromClear(*trace.clear);
-      target.direction = !direction ? 0u : (*direction ? 2u : 1u);
-    }
+    if (trace.clear) TraceClear(target, *trace.clear);
     if (trace.draws >= target.longest) {
       target.longest = trace.draws;
       target.load = trace.attachment.load;
@@ -258,6 +262,16 @@ class DepthSource {
     if (!acquisitions_.empty() && (acquisitions_.begin()->first != target_ || acquisitions_.rbegin()->first != target_))
       return 0;
     return interval_.serial;
+  }
+
+  static Observation& Observe(Recording& recording, uint64_t frame, Observation observation) {
+    auto& batches = recording.batches;
+    if (batches.empty() || batches.back()->frame != frame) {
+      auto batch = std::make_shared<Batch>();
+      batch->frame = frame;
+      batches.push_back(std::move(batch));
+    }
+    return batches.back()->uses.emplace_back(std::move(observation));
   }
 
   void Stop() {
@@ -390,12 +404,14 @@ class DepthSource {
 #endif
     std::vector<scene::AttachmentDepthUse> uses;
     const Observation* best = nullptr;
+    size_t best_end = 0;
     for (const auto& [order, batch] : submitted) {
       if (batch->submitted != order) continue;
       for (const auto& observation : batch->uses) {
         uses.push_back(observation.use);
         if (observation.plane && !observation.plane->lease && (!best || best->draws <= observation.draws)) {
           best = &observation;
+          best_end = uses.size();
         }
       }
     }
@@ -410,6 +426,16 @@ class DepthSource {
     request.format = static_cast<uint32_t>(best->format);
     request.row_bytes = best->pitch;
     request.reversed = best->reversed;
+    // A clear can be submitted in a different command buffer. Use the last
+    // direction for this image at the snapshot, never a later clear.
+    while (best_end) {
+      const auto& use = uses[--best_end];
+      if (use.key != best->use.key || !use.clear) continue;
+      if (const auto direction = Census::ReversedFromClear(*use.clear)) {
+        request.reversed = *direction;
+        break;
+      }
+    }
     request.buffer = std::bit_cast<uint64_t>(best->plane->buffer);
     request.generation = best->use.key;
     request.lease = best->plane->lease = next_id_.fetch_add(1, std::memory_order_relaxed);
@@ -667,6 +693,80 @@ class DepthSource {
       pass.use.clear = info->pClearValues[a.index].depthStencil.depth;
   }
 
+  // Adapted from MFG Unlocker vulkan_observer.cpp, ClearedInside/ClearedDepth
+  // (Copyright (c) 2026 Michael Robles, MIT). Keep the image identity and
+  // draw segment, but learn direction only from a submitted depth clear.
+  void ClearedInside(VkCommandBuffer command, uint32_t count, const VkClearAttachment* attachments,
+                     uint32_t rect_count, const VkClearRect* rects) {
+    if (!active_.load(std::memory_order_acquire) || !attachments || !rects) return;
+    const auto clears = std::span(attachments, count);
+    const auto depth = std::ranges::find_if(clears, [](const auto& attachment) {
+      return attachment.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT;
+    });
+    if (depth == clears.end()) return;
+    std::lock_guard lock(mutex_);
+    const auto it = recordings_.find(command);
+    if (it == recordings_.end()) return;
+    const auto full = [&](VkRect2D area) {
+      return std::ranges::any_of(std::span(rects, rect_count), [&](const VkClearRect& region) {
+        const auto& rect = region.rect;
+        return !region.baseArrayLayer && region.layerCount && rect.offset.x == area.offset.x && rect.offset.y == area.offset.y
+            && rect.extent.width == area.extent.width && rect.extent.height == area.extent.height;
+      });
+    };
+#if defined(NR_NEXUS_DEV_CONTROL)
+    auto& trace = it->second->trace;
+    if (trace.image && full(trace.area)) {
+      trace.clear = depth->clearValue.depthStencil.depth;
+      if (trace.before && trace.covered) ++stats_.before_clears;
+    }
+#endif
+    auto& pass = it->second->pass;
+    if (!pass.image || pass.frame != Interval() || !full({pass.origin, pass.use.extent})) return;
+    // Earlier draws count for scene selection, never for the surviving pixels.
+    if (pass.use.draws) {
+      Observe(*it->second, pass.frame, {.use = pass.use, .format = pass.format});
+      pass.use.draws = 0;
+    }
+    const float value = depth->clearValue.depthStencil.depth;
+    if (Census::ReversedFromClear(value)) {
+      pass.use.clear = value;
+    } else {
+      census_.End({.key = pass.use.key, .extent = pass.use.extent, .clear = value});
+    }
+  }
+
+  void ClearedDepth(VkCommandBuffer command, VkImage image, VkImageLayout, const VkClearDepthStencilValue* value,
+                    uint32_t count, const VkImageSubresourceRange* ranges) {
+    if (!active_.load(std::memory_order_acquire) || !value || !ranges) return;
+    // Tracked images have exactly one mip and layer. REMAINING also covers them.
+    if (!std::ranges::any_of(std::span(ranges, count), [](const VkImageSubresourceRange& range) {
+          return (range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) && !range.baseMipLevel && range.levelCount
+              && !range.baseArrayLayer && range.layerCount;
+        })) return;
+    std::lock_guard lock(mutex_);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (const auto trace = trace_images_.find(image); trace != trace_images_.end()) {
+      TraceClear(trace->second, value->depth);
+      if (acquisitions_.empty() && census_.Covers({trace->second.width, trace->second.height})) ++stats_.before_clears;
+    }
+#endif
+    const auto frame = Interval();
+    const auto record = recordings_.find(command);
+    const auto resource = images_.find(image);
+    if (!frame || record == recordings_.end() || resource == images_.end()) return;
+    const auto& target = resource->second;
+    const VkExtent2D extent{target.extent.width, target.extent.height};
+    if (!census_.Covers(extent)) return;
+    const scene::AttachmentDepthUse clear{.key = target.key, .extent = extent, .clear = value->depth};
+    census_.End(clear);
+    if (!Census::ReversedFromClear(value->depth)) return;
+    Observe(*record->second, frame, {.use = clear, .format = target.format});
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++stats_.clears;
+#endif
+  }
+
   // Recording itself has Vulkan's external command-buffer synchronization.
   // Hold only a weak TLS cache so free and pool reset can retire every use.
   void Count(VkCommandBuffer command, uint32_t draws) {
@@ -719,13 +819,7 @@ class DepthSource {
     if (copy.wanted) ++stats_.wanted;
     if (copy.wanted && copy.reversed) ++stats_.directed;
 #endif
-    auto& batches = recording.batches;
-    if (batches.empty() || batches.back()->frame != pass.frame) {
-      auto batch = std::make_shared<Batch>();
-      batch->frame = pass.frame;
-      batches.push_back(std::move(batch));
-    }
-    auto& observed = batches.back()->uses.emplace_back(Observation{.use = pass.use, .format = pass.format,
+    auto& observed = Observe(recording, pass.frame, {.use = pass.use, .format = pass.format,
         .draws = copy.draws, .reversed = copy.reversed.value_or(false)});
     if (!copy.wanted || !copy.reversed) return;
     if (!recording.foreign_replay) return Snapshot(command, pass, observed);

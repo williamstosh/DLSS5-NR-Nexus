@@ -87,6 +87,18 @@ VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeg
 VkResult VKAPI_CALL ResetCommandBuffer(VkCommandBuffer, VkCommandBufferResetFlags) { return VK_SUCCESS; }
 void VKAPI_CALL CmdBeginRenderPass(VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents) { ended = false; }
 void VKAPI_CALL CmdDraw(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) {}
+uint32_t cleared_inside = 0, cleared_image = 0;
+void VKAPI_CALL CmdClearAttachments(VkCommandBuffer command, uint32_t count, const VkClearAttachment* attachments,
+                                   uint32_t regions, const VkClearRect* rects) {
+  valid &= command == cmd && !ended && count == 1 && attachments && regions == 1 && rects;
+  ++cleared_inside;
+}
+void VKAPI_CALL CmdClearDepthStencilImage(VkCommandBuffer command, VkImage image, VkImageLayout state,
+                                         const VkClearDepthStencilValue* value, uint32_t count,
+                                         const VkImageSubresourceRange* ranges) {
+  valid &= command == cmd && ended && image && state == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && value && count == 1 && ranges;
+  ++cleared_image;
+}
 void VKAPI_CALL CmdEndRenderPass(VkCommandBuffer) { ended = true; }
 void VKAPI_CALL CmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
     uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t count, const VkImageMemoryBarrier* image) {
@@ -155,6 +167,8 @@ PFN_vkVoidFunction Resolve(const char* name) {
   ENTRY_MOCK(CmdBeginRenderPass);
   ENTRY_MOCK(CmdEndRenderPass);
   ENTRY_MOCK(CmdDraw);
+  ENTRY_MOCK(CmdClearAttachments);
+  ENTRY_MOCK(CmdClearDepthStencilImage);
   ENTRY_MOCK(CmdPipelineBarrier);
   ENTRY_MOCK(CmdCopyImageToBuffer);
   ENTRY_MOCK(QueueSubmit);
@@ -171,7 +185,7 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   VkImage image{};
   const VkImageCreateInfo create{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
       .format = storage, .extent = {1920, 1080, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
-      .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+      .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
   DEPTH_D(CreateImage)(device1, &create, nullptr, &image);
   VkImageView view{};
   const VkImageViewCreateInfo named{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
@@ -422,6 +436,95 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   release_snapshot(direct);
   release_snapshot(sealed);
   for (const auto& reader : busy) release_snapshot(reader);
+  // A LOAD pass can receive its depth clear in another command buffer
+  // before acquire. A later clear on that image must not relabel the copy.
+  select_family(0);
+  auto loaded = desc;
+  loaded.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  loaded.initialLayout = layout;
+  auto render_load = render;
+  render_load.pAttachments = &loaded;
+  VkRenderPass load_pass{};
+  DEPTH_D(CreateRenderPass)(device1, &render_load, nullptr, &load_pass);
+  const auto begin_commands = [&] {
+    const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    DEPTH_D(BeginCommandBuffer)(command, &begin);
+  };
+  const auto submit_commands = [&] {
+    DEPTH_D(EndCommandBuffer)(command);
+    execute(queue1);
+  };
+  const auto clear_image = [&](float depth, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT) {
+    begin_commands();
+    VkImageMemoryBarrier barrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image, .subresourceRange = {joint, 0, 1, 0, 1}};
+    DEPTH_D(CmdPipelineBarrier)(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &barrier);
+    const VkClearDepthStencilValue value{depth, 0};
+    const VkImageSubresourceRange range{aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    DEPTH_D(CmdClearDepthStencilImage)(command, image, barrier.newLayout, &value, 1, &range);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = layout;
+    DEPTH_D(CmdPipelineBarrier)(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &barrier);
+    submit_commands();
+  };
+  const auto scene = [&](float depth, uint32_t width, bool draw_before = false) {
+    begin_commands();
+    const VkRenderPassBeginInfo start{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = load_pass,
+        .framebuffer = fb, .renderArea = {.extent = {1920, 1080}}};
+    DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
+    const auto draw = [&] {
+      for (unsigned i = 0; i < 128; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+    };
+    if (draw_before) draw();
+    const VkClearAttachment clear{.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .clearValue = {.depthStencil = {depth, 0}}};
+    const VkClearRect region{.rect = {.extent = {width, 1080}}, .layerCount = 1};
+    DEPTH_D(CmdClearAttachments)(command, 1, &clear, 1, &region);
+    if (!draw_before) draw();
+    DEPTH_D(CmdEndRenderPass)(command);
+    submit_commands();
+  };
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(query(&probe.request, sizeof(probe)), "reset depth sample");
+#endif
+  clear_image(1.f);
+  clear_image(0.f, VK_IMAGE_ASPECT_STENCIL_BIT);
+  scene(0.f, 960);
+  clear_image(0.f);
+  acquire(chain);
+  const auto forward = seal();
+  Check(forward.lease && !forward.reversed, "only preceding full depth writes determine direction");
+  release_snapshot(forward);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(query(&probe.request, sizeof(probe)) && probe.peak.direction == 1 && probe.peak.clears == 1,
+        "LOAD pass shows the full image clear before its draws");
+#endif
+  clear_image(.5f);
+  scene(1.f, 960);
+  acquire(chain);
+  const auto prior = seal();
+  Check(prior.lease && prior.reversed, "partial or ambiguous clear preserves the submitted direction");
+  release_snapshot(prior);
+  const auto before_clear = copies;
+  scene(1.f, 1920, true);
+  acquire(chain);
+  Check(!seal().lease && copies == before_clear, "in-pass clear drops all earlier draws from the surviving segment");
+  scene(0.f, 1920);
+  acquire(chain);
+  const auto inside = seal();
+  Check(inside.lease && inside.reversed && valid && cleared_inside == 4 && cleared_image == 4,
+        "full in-pass depth clear directs subsequent draws and both commands reach the ICD");
+  release_snapshot(inside);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(query(&probe.request, sizeof(probe)) && probe.peak.direction == 2 && probe.peak.clears == 3,
+        "one image clear and two full in-pass clears reach the same depth sample");
+#endif
   select_family(2, VK_COMMAND_POOL_CREATE_PROTECTED_BIT);
   const auto before_protected = copies;
   record(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
