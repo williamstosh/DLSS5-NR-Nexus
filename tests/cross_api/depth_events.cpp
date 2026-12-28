@@ -386,6 +386,56 @@ void SceneCamera() {
   observer.Init(cb, desc, &initial);
   Check(empty(before_map) && empty(draw()), "recreated buffer cannot resurrect a preserved VS sample");
 
+  // A non-camera can occupy the same VS slot at the end of a depth interval.
+  observer.Unknown();
+  observer.Update(cb, 0, sizeof(bytes), bytes.data());
+  observer.Bind(vs);
+  auto tail = draw();
+  const std::array<float, 128> unrelated{};
+  observer.Update(cb, 0, sizeof(unrelated), unrelated.data(), &tail);
+  observer.Draw(tail, 640, 360);
+  Check(std::abs(observer.Pick(tail).world_to_clip[3] + 3 * fx) < 1e-6 && empty(draw()),
+        "equal live non-camera cannot hide a displaced depth draw");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(tail.evidence.from_saved, "the fallback is attributed to the displaced range");
+#endif
+
+  const api::resource other{0x2000};
+  observer.Init(other, desc, nullptr);
+  observer.Update(other, 0, sizeof(unrelated), unrelated.data());
+  observer.Update(cb, 0, sizeof(bytes), bytes.data());
+  auto prior = draw();
+  range.buffer = other;
+  observer.Bind(vs);
+  observer.Draw(prior, 640, 360);
+  observer.Draw(prior, 640, 360);
+  Check(std::abs(observer.Pick(prior).world_to_clip[3] + 3 * fx) < 1e-6,
+        "a more frequent non-camera cannot hide a different live VS buffer");
+  range.buffer = cb;
+  observer.Bind(vs);
+  auto tie = draw();
+  bytes[64 + 3] -= fx;
+  observer.Update(cb, 0, sizeof(bytes), bytes.data(), &tie);
+  observer.Draw(tie, 640, 360);
+  Check(std::abs(observer.Pick(tie).world_to_clip[3] + 4 * fx) < 1e-6,
+        "equal valid VS runs keep the existing live preference");
+
+  // A longer run on another live buffer must not block capture of this
+  // buffer just before its only remaining copy is overwritten.
+  range.buffer = other;
+  observer.Bind(vs);
+  auto displaced = draw();
+  observer.Draw(displaced, 640, 360);
+  range.buffer = cb;
+  observer.Bind(vs);
+  observer.Draw(displaced, 640, 360);
+  observer.Update(cb, 0, sizeof(unrelated), unrelated.data(), &displaced);
+  Check(std::abs(observer.Pick(displaced).world_to_clip[3] + 4 * fx) < 1e-6 && empty(draw()),
+        "unrelated live VS run cannot block saving the displaced camera");
+  observer.Destroy(cb);
+  observer.Init(cb, desc, &initial);
+  Check(empty(displaced) && empty(draw()), "recreated handle cannot supply the displaced run");
+
   // DX10/11 whole-buffer bindings and adjacent V + P in a single CPU upload.
   observer.Unknown();
   const std::array<float, 32> pair{1, 0, 0, 2, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,

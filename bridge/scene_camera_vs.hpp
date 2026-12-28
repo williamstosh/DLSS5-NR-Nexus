@@ -94,9 +94,13 @@ class Observer {
     for (; slots; slots &= slots - 1) {
       const auto index = static_cast<size_t>(std::countr_zero(slots));
       auto& slot = tally->slots[index];
-      const auto& run = slot.current.draws > slot.longest.draws ? slot.current : slot.longest;
+      // Compare draw counts only between runs of the upload being replaced.
+      const bool current = slot.current.written == buffer.written;
+      const bool longest = slot.longest.written == buffer.written;
+      if (!current && !longest) continue;
+      const auto& run = current && (!longest || slot.current.draws > slot.longest.draws) ? slot.current : slot.longest;
       auto& saved = store_->retained[index];
-      if (run.written != buffer.written || (slot.retained && saved.run.draws >= run.draws)) continue;
+      if (slot.retained && saved.run.draws >= run.draws) continue;
       const auto* src = Read(run);
       if (!src) continue;
       // Bound by ConstantCopies, and reused until demand ends. Delay matrix
@@ -112,21 +116,24 @@ class Observer {
     }
   }
 
-  const float* ReadSlot(const Tally::Slot& slot, const Tally::Run*& best,
-                        const Retained* saved = nullptr) const noexcept {
-    best = &slot.current;
-    const auto* other = &slot.longest;
-    if (other->draws > best->draws) std::swap(best, other);
-    const auto* values = Read(*best);
-    if (!values) {
-      best = other;
-      values = Read(*best);
+  // Visit only distinct recorded runs of this interval, most draws first.
+  // A readable range may be unrelated to the camera. Keep live ties first.
+  bool VisitSlot(const Tally& tally, uint32_t index, const auto& accept) const noexcept {
+    const auto& slot = tally.slots[index];
+    if (!slot.current.draws) return false;
+    const auto* first = &slot.current;
+    const auto* second = &slot.longest;
+    if (second->draws > first->draws) std::swap(first, second);
+    const auto& saved = store_->retained[index];
+    bool pending = slot.retained && slot.retained == saved.run.written;
+    for (const auto* run : {first, second}) {
+      if (pending && saved.run.draws > run->draws) {
+        if (accept(saved.run, saved.values.get())) return true;
+        pending = false;
+      }
+      if (const auto* values = Read(*run); values && accept(*run, values)) return true;
     }
-    if (saved && slot.retained && slot.retained == saved->run.written && (!values || saved->run.draws > best->draws)) {
-      best = &saved->run;
-      return saved->values.get();
-    }
-    return values;
+    return pending && accept(saved.run, saved.values.get());
   }
 
   static SceneProjection Projection(const policy::SceneCamera& camera) noexcept {
@@ -247,22 +254,21 @@ class Observer {
   SceneProjection Pick(const Tally& tally) const noexcept {
     if (!store_ || !tally.width || !tally.height) return {};
     const auto& held = known_.camera;
-    const Tally::Run* best = nullptr;
     if (held.found && known_.width == tally.width && known_.height == tally.height) {
-      const auto* values = ReadSlot(tally.slots[known_.slot], best, &store_->retained[known_.slot]);
-      if (values && known_.count == best->count) {
-        const auto next = policy::SceneCameraAt(values, best->count, held.offset, held.columns,
+      const bool matched = VisitSlot(tally, known_.slot, [&](const Tally::Run& run, const float* values) {
+        if (known_.count != run.count) return false;
+        const auto next = policy::SceneCameraAt(values, run.count, held.offset, held.columns,
                                                 tally.width, tally.height, held.form);
-        if (next.found && !next.turnOnly && (!policy::SquarePixels(held) || policy::SquarePixels(next))) {
-          known_.camera = next;
+        if (!next.found || next.turnOnly || (policy::SquarePixels(held) && !policy::SquarePixels(next))) return false;
+        known_.camera = next;
 #if defined(NR_NEXUS_DEV_CONTROL)
-          tally.evidence.from_saved = best == &store_->retained[known_.slot].run;
-          tally.evidence.slot = known_.slot;
-          tally.evidence.offset = next.offset;
+        tally.evidence.from_saved = &run == &store_->retained[known_.slot].run;
+        tally.evidence.slot = known_.slot;
+        tally.evidence.offset = next.offset;
 #endif
-          return Projection(next);
-        }
-      }
+        return true;
+      });
+      if (matched) return Projection(known_.camera);
     }
     struct Seen {
       policy::SceneCamera camera;
@@ -274,22 +280,19 @@ class Observer {
 #endif
     uint32_t n = 0;
     for (uint32_t slot = 0; slot < kSlots; ++slot) {
-      const auto& saved = store_->retained[slot];
-      const auto search = [&](const float* values) {
-        if (!values) return;
+      VisitSlot(tally, slot, [&](const Tally::Run& run, const float* values) {
+        const auto before = n;
         policy::SceneCamera cameras[4];
-        const auto found = policy::FindSceneCameras(values, best->count, tally.width, tally.height, cameras, 4);
+        const auto found = policy::FindSceneCameras(values, run.count, tally.width, tally.height, cameras, 4);
         for (uint32_t i = 0; i < found; ++i) {
-          if (!cameras[i].turnOnly) seen[n++] = {cameras[i], slot, best->count, best->draws};
+          if (!cameras[i].turnOnly) seen[n++] = {cameras[i], slot, run.count, run.draws};
         }
-      };
-      const auto before = n;
-      search(ReadSlot(tally.slots[slot], best, &saved));
-      // An overwritten non-camera must not hide an otherwise readable binding.
-      if (n == before && best == &saved.run) search(ReadSlot(tally.slots[slot], best));
+        if (n == before) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
-      if (best == &saved.run) from_saved |= 1u << slot;
+        if (&run == &store_->retained[slot].run) from_saved |= 1u << slot;
 #endif
+        return true;
+      });
     }
     const int choice = policy::ChooseSceneCamera(n, policy::SquarePixels(held),
         [&](uint32_t i) -> const auto& { return seen[i].camera; },
