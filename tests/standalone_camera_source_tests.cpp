@@ -1294,6 +1294,84 @@ void TestD12ExecutionAndNativeDepth() {
 }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
+void TestD12DepthSubmitDiagnostics() {
+  camera::Observer observe;
+  auto token = observe.Activate(SOURCE, false);
+  constexpr uint64_t color = 2000;
+  for (uint64_t i = 0; i < 4; ++i) observe.AddList(LIST + i, 1000 + i, SOURCE.device, ListKind::D12_DIRECT);
+  auto target = Target(1);
+  target.viewport = {.width = 1280.f, .height = 720.f};
+  auto owner = std::shared_ptr<void>(reinterpret_cast<void*>(MAIN_DEPTH), [](void*) {});
+  const auto draw = [&](uint64_t list) {
+    observe.BindViewport(list, target.viewport);
+    observe.BindDepth(list, MAIN_DSV, MAIN_DEPTH, owner);
+    observe.DrawGeometry(list);
+  };
+  draw(LIST);
+  observe.BindDepth(LIST, SHADOW_DSV, SHADOW_DEPTH);
+  observe.IndirectCommands(LIST);
+  observe.CloseList(LIST);
+  NativeBatch(&observe, SOURCE, true, 1000);
+  const auto previous = observe.SealFrame(token, target);
+  const auto before = observe.Diagnostics(SOURCE).native_lists.impact;
+  Check(previous && before.indirect && std::string_view(before.indirect) == "none" && !before.foreign_unproven,
+        "an unrelated indirect depth does not affect the selected view");
+  if (!previous) return;
+
+  token = observe.Activate(SOURCE, false);
+  const std::array<uintptr_t, 1> buffers{color};
+  Check(observe.ArmDepth(token, *previous, 12, buffers), "watch the previous view for native submit diagnostics");
+  for (uint64_t i = 0; i < 4; ++i) observe.ResetList(LIST + i);
+  // Record the barrier first. The single-list predicate rejects it at once.
+  std::array<D3D12_RESOURCE_BARRIER, 3> barriers{};
+  for (auto& barrier : barriers) {
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {reinterpret_cast<ID3D12Resource*>(MAIN_DEPTH), 0,
+                          D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_READ};
+  }
+  barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_READ;
+  barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  barriers[2].Transition.Subresource = 1;
+  observe.DepthBarriers(1002, barriers);
+  observe.DepthBarriers(1003, barriers);  // Closed but never submitted.
+  draw(LIST + 1);
+  observe.DepthTargets(LIST + 1, MAIN_DEPTH, MAIN_DSV, color, 1280, 720);
+  observe.DepthDraw(1001, true);
+  observe.IndirectCommands(LIST + 1);
+  observe.DepthClearView(LIST, MAIN_DEPTH, MAIN_DSV);
+  observe.DepthClear(1000, MAIN_DSV, false);
+  for (uint64_t i = 0; i < 4; ++i) observe.CloseList(LIST + i);
+  NativeBatch(&observe, SOURCE, true, 1000);
+  NativeBatch(&observe, SOURCE, true, 1001, 1002);
+  ForeignBatch(&observe, OTHER_QUEUE, 1003);
+  target.frame.sequence = 2;
+  observe.SealFrame(token, target);
+  const auto armed = observe.Diagnostics(SOURCE).armed;
+  const auto& queue = armed.queue;
+  Check(armed.same_surface && armed.impact.indirect && std::string_view(armed.impact.indirect) == "depth"
+            && armed.foreign && !armed.impact.foreign_unproven && !armed.producer,
+        "a known foreign recording is distinct from lost provenance");
+  Check(queue.lists == 3 && !queue.unobserved && queue.last_lists == std::array<uint32_t, 3>{1, 2, 3}
+            && queue.events.clears == 1 && queue.events.last_clear == 1 && queue.events.draws == 1
+            && queue.events.color == 1 && queue.events.backbuffer == 1
+            && queue.events.transitions == 2 && queue.events.last_after == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        "only the watched queue contributes and its last transition excludes stencil");
+
+  token = observe.Activate(SOURCE, false);
+  observe.ResetList(LIST);
+  observe.IndirectCommands(LIST);
+  draw(LIST);
+  observe.CloseList(LIST);
+  NativeBatch(&observe, SOURCE, true, 1000);
+  ForeignBatch(&observe, OTHER_QUEUE, 9999);
+  target.frame.sequence = 3;
+  observe.SealFrame(token, target);
+  const auto after = observe.Diagnostics(SOURCE);
+  Check(after.status == camera::CaptureStatus::INCOMPLETE && after.native_lists.impact.foreign_unproven
+            && after.native_lists.impact.indirect && std::string_view(after.native_lists.impact.indirect) == "unknown"
+            && !after.armed.queue.lists, "unknown depth and unknown foreign submission are independent of the previous watch");
+}
+
 void TestD12DepthDiagnostics() {
   camera::Observer observe;
   const auto capture = [&](uint64_t sequence, bool incomplete, uint64_t other_depth) {
@@ -1797,6 +1875,7 @@ int main() {
   TestD12ExecutionAndNativeDepth();
 #if defined(NR_NEXUS_DEV_CONTROL)
   TestD12DepthDiagnostics();
+  TestD12DepthSubmitDiagnostics();
 #endif
   TestD12DepthViewAliases();
   TestD12DepthObserver();

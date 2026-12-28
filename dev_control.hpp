@@ -954,6 +954,10 @@ struct NativeSrSnapshot12 {
       depth = {{"attempts", audit.attempts}, {"admitted", audit.admitted}, {"active", audit.active},
                {"armed", audit.armed}, {"confirmed", audit.confirmed}, {"owner", item.depth_owner},
                {"pause", item.depth_pause}, {"misses", item.depth_misses}, {"last_unarmed", nullptr}};
+      const auto impact = [](const auto& reason) -> Json {
+        return {{"indirect", reason.indirect ? Json(reason.indirect) : Json(nullptr)},
+                {"foreign_unproven", reason.foreign_unproven}};
+      };
       const auto& armed = audit.last_armed;
       if (armed.frame.sequence) {
         depth["last_armed"] = {{"epoch", armed.frame.epoch}, {"sequence", armed.frame.sequence},
@@ -965,12 +969,26 @@ struct NativeSrSnapshot12 {
             {"submitted", armed.submitted}, {"after_submit", armed.after_submit}, {"foreign", armed.foreign},
             {"invalid_window", armed.invalid_window}, {"seal", armed.seal}, {"registered", armed.registered},
             {"forwarded", armed.forwarded}, {"confirmed", armed.confirmed}};
+        auto& result = depth["last_armed"];
+        result["impact"] = impact(armed.impact);
+        if (armed.impact.indirect) result["same_surface"] = armed.same_surface;
+        const auto& submitted = armed.queue;
+        const auto& events = submitted.events;
+        result["queue"] = {{"lists", submitted.lists}, {"unobserved", submitted.unobserved},
+            {"last_lists", submitted.last_lists}, {"clears", events.clears}, {"draws", events.draws},
+            {"color", events.color}, {"backbuffer", events.backbuffer}, {"transitions", events.transitions}};
+        if (events.clears) result["queue"]["last_clear"] = events.last_clear;
+        if (events.transitions) {
+          result["queue"]["last_after"] = events.last_after;
+          result["queue"]["last_flags"] = events.last_flags;
+        }
       }
       if (audit.last_unarmed_sequence) {
         depth["last_unarmed"] = {{"sequence", audit.last_unarmed_sequence}, {"epoch", audit.last_unarmed_epoch},
                                  {"status", audit.status}, {"surfaces", audit.surfaces}, {"matched", audit.matched},
                                  {"selected", audit.selected}, {"hooks", audit.hooks}};
         const auto& lists = audit.native_lists;
+        depth["last_unarmed"]["impact"] = impact(lists.impact);
         depth["last_unarmed"]["submission"] = {
             {"first_failure", lists.first_failure ? lists.first_failure : ""},
             {"host_flush", audit.host_flush}, {"dxgi_calls", audit.dxgi_calls}, {"ignored_dxgi", lists.ignored_dxgi},

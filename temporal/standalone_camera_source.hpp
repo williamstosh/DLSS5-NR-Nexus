@@ -152,10 +152,49 @@ struct SubmitSite {
   bool dxgi = false, same_thread = false, pending = false, single = false, host = false;
 };
 
+struct DepthImpact {
+  const char* indirect = nullptr;
+  bool foreign_unproven = false;
+};
+
+// Native calls observed while recording, independent of the single-list proof.
+struct DepthEvents {
+  uint32_t clears = 0, last_clear = 0, draws = 0, color = 0, backbuffer = 0;
+  uint32_t transitions = 0, last_after = 0, last_flags = 0;
+};
+
+struct SubmittedDepth {
+  DepthEvents events;
+  uint32_t lists = 0, unobserved = 0;
+  std::array<uint32_t, 3> last_lists{};  // Clear, draw, transition in native submission order.
+
+  void Submit(const DepthEvents& recorded) {
+    ++lists;
+    if (recorded.clears) {
+      last_lists[0] = lists;
+      events.last_clear = recorded.last_clear;
+    }
+    if (recorded.draws) last_lists[1] = lists;
+    if (recorded.transitions) {
+      last_lists[2] = lists;
+      events.last_after = recorded.last_after;
+      events.last_flags = recorded.last_flags;
+    }
+    events.clears += recorded.clears;
+    events.draws += recorded.draws;
+    events.color += recorded.color;
+    events.backbuffer += recorded.backbuffer;
+    events.transitions += recorded.transitions;
+  }
+};
+
 // Facts from one armed interval. Recording counts may include lists that
 // never execute. Only the final producer and its reader have queue receipts.
 struct ArmedDepthDiagnostics {
   FrameId frame;
+  DepthImpact impact;
+  SubmittedDepth queue;
+  bool same_surface = false;
   std::array<uint32_t, 4> rtvs{};
   uint32_t unmatched_size = 0, paired_clears = 0, draws = 0, qualified = 0;
   uint32_t closed = 0, invalid = 0, transitioned = 0, direct = 0, copied = 0;
@@ -167,6 +206,7 @@ struct ArmedDepthDiagnostics {
 // One camera interval. Count the submitted recordings even after the first
 // invalidation, when CollectDraw can no longer use their geometry as proof.
 struct NativeListDiagnostics {
+  DepthImpact impact;
   uint32_t known = 0, unmapped = 0, open = 0, wrong_device = 0, incomplete = 0;
   uint32_t unordered = 0, draws = 0, ignored_dxgi = 0;
   SubmitSite first_unmapped, turn_end;
@@ -509,6 +549,7 @@ struct DepthRecording {
   DepthColorPath copy;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool observed = false;
+  DepthEvents events;
 #endif
 
   void Overwrite(uint64_t destination) {
@@ -825,10 +866,13 @@ class Observer {
                          .summary_budget_hits = queue.summary_budget_hits};
 #if defined(NR_NEXUS_DEV_CONTROL)
     queue.diagnostics.native_lists = queue.native_lists;
+    auto& impact = queue.diagnostics.native_lists.impact;
+    impact.foreign_unproven = queue.foreign_submission_unproven;
     const auto& window = queue.depth;
     if (window.source.token == token && window.source.frame == target.frame) {
       auto& armed = queue.diagnostics.armed;
       armed = window.audit;
+      armed.impact = impact;
       armed.frame = target.frame;
       armed.producer = window.source.recording != 0;
       armed.submitted = window.submitted;
@@ -890,14 +934,30 @@ class Observer {
         queue.validated = {};
       }
     }
-    const bool has_indirect = std::ranges::any_of(queue.indirect_surfaces, [&frame](const Surface& surface) {
+    const auto affects_view = [&frame](const Surface& surface) {
       if (surface.depth_resource != 0 && surface.depth_resource != frame.surface.depth_resource) return false;
       const auto& indirect = surface.viewport;
       const auto& viewport = frame.surface.viewport;
       if (!(indirect.width > 0.f && indirect.height > 0.f)) return true;
       return !(indirect.x >= viewport.x + viewport.width || indirect.y >= viewport.y + viewport.height
                || indirect.x + indirect.width <= viewport.x || indirect.y + indirect.height <= viewport.y);
-    });
+    };
+    const bool has_indirect = std::ranges::any_of(queue.indirect_surfaces, affects_view);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    bool bound = false, unknown = false;
+    if (has_indirect) {
+      for (const auto& surface : queue.indirect_surfaces) {
+        if (!affects_view(surface)) continue;
+        if (surface.depth_resource) bound = true;
+        else unknown = true;
+      }
+    }
+    impact.indirect = bound ? (unknown ? "both" : "depth") : (unknown ? "unknown" : "none");
+    if (auto& armed = queue.diagnostics.armed; armed.frame == target.frame) {
+      armed.impact = impact;
+      armed.same_surface = window.source.surface.MatchesDepthSurface(frame.surface);
+    }
+#endif
     queue.diagnostics.status = (has_indirect || queue.foreign_submission_unproven ? CaptureStatus::INCOMPLETE
                                 : frame.jitter_ndc                                ? CaptureStatus::NEEDS_VALIDATION
                                                                                   : CaptureStatus::UNKNOWN_JITTER);
@@ -1175,6 +1235,8 @@ class Observer {
     if (depth.pending_clear && view == depth.pending_clear && reversed) {
       depth.observed = true;
       ++ActiveDepth(state->source.device)->audit.paired_clears;
+      ++depth.events.clears;
+      depth.events.last_clear = *reversed ? 0u : 1u;
     }
 #endif
     depth.pending_clear = 0;
@@ -1252,6 +1314,9 @@ class Observer {
     auto& audit = ActiveDepth(state->source.device)->audit;
     depth.observed = true;
     ++audit.draws;
+    ++depth.events.draws;
+    if (depth.target) ++depth.events.color;
+    if (ActiveDepth(state->source.device)->HasBuffer(depth.target)) ++depth.events.backbuffer;
 #endif
     if (!known_attachments || !unpredicated || !depth.clear || depth.clear != pipeline || !depth.full_scissor
         || depth.copy.displayed || (depth.drawn && depth.copy.target_generation != depth.copy.origin_generation)
@@ -1287,6 +1352,18 @@ class Observer {
     if (!state) return;
     auto& depth = state->depth;
     const auto resource = ActiveDepth(state->source.device)->source.surface.depth_resource;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // The production predicate can reject an earlier barrier in this same call.
+    for (const auto& barrier : barriers) {
+      if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
+      const auto& change = barrier.Transition;
+      if (reinterpret_cast<uintptr_t>(change.pResource) != resource
+          || (change.Subresource && change.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) continue;
+      ++depth.events.transitions;
+      depth.events.last_after = static_cast<uint32_t>(change.StateAfter);
+      depth.events.last_flags = static_cast<uint32_t>(barrier.Flags);
+    }
+#endif
     constexpr UINT reads = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
                            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     for (const auto& barrier : barriers) {
@@ -1876,6 +1953,11 @@ class Observer {
 #if defined(NR_NEXUS_DEV_CONTROL)
         window->audit.foreign |= foreign || source != proof.source;
         window->audit.after_submit |= window->submitted;
+        if (!foreign && graphics && source == proof.source) {
+          auto& submitted = window->audit.queue;
+          if (known && entry->second.depth.token == proof.token) submitted.Submit(entry->second.depth.events);
+          else ++submitted.unobserved;
+        }
 #endif
         if (foreign || source != proof.source || !graphics || !known || window->submitted) {
           window->invalid = true;
