@@ -37,6 +37,22 @@ DWORD FixtureOwner(HWND window, DWORD* pid) {
 #undef GetAncestor
 #undef GetWindowThreadProcessId
 
+// Record which window the real fullscreen policy elects, without installing
+// an HWND hook. The placement controller itself is tested in source_borderless.
+#include "../../bridge/source_borderless.hpp"
+namespace renodx::addons::dlss5::bridge {
+struct FixturePlacement : SourceBorderless {
+  static inline HWND target = nullptr;
+  static std::optional<Receipt> Select(const void*, HWND window, bool = false, SIZE = {}) {
+    target = window;
+    return std::nullopt;
+  }
+};
+}
+#define SourceBorderless FixturePlacement
+#include "../../bridge/fullscreen.hpp"
+#undef SourceBorderless
+
 // Exercise the actual add-on entry points and event callbacks. This EXE
 // supplies the ReShade exports they resolve, without loading a graphics layer.
 #include "../../bridge/frontend.cpp"
@@ -60,6 +76,7 @@ unsigned interval_warnings = 0;
 unsigned vk_acquired_notices = 0;
 unsigned vk_window_notices = 0;
 bool host_forced = false;
+bool virtual_exclusive = false;
 unsigned selections = 0;
 bool dispatch_active = true;
 const void* marked_subject = nullptr;
@@ -370,6 +387,30 @@ void CheckPresentation(HMODULE module) {
   config.clear();
   Check(AddonInit(module, module), "new install defaults to Auto");
   CheckFullscreen(Mode::AUTO);
+  {
+    Device device;
+    device.type = Type::d3d11;
+    NativeChain native;
+    Chain chain(&device);
+    chain.native = reinterpret_cast<uintptr_t>(static_cast<IDXGISwapChain*>(&native));
+    chain.window = fixture_window;
+    for (const auto style : {DWORD(WS_OVERLAPPEDWINDOW), DWORD(WS_POPUP | WS_VISIBLE)}) {
+      fixture_style = style;
+      bridge::Fullscreen::Mode(2);
+      bridge::Fullscreen::Present(&chain, fixture_window);
+      Check(!bridge::FixturePlacement::target, "Auto leaves both ordinary and already-borderless output unchanged");
+    }
+    virtual_exclusive = true;
+    bridge::Fullscreen::Mode(2);
+    bridge::Fullscreen::Present(&chain, fixture_window);
+    Check(bridge::FixturePlacement::target == fixture_window, "Auto converts an actual virtual exclusive request");
+    virtual_exclusive = false;
+    Check(!bridge::Fullscreen::Set(&chain, false, nullptr), "game may leave its virtual exclusive mode");
+    bridge::Fullscreen::Present(&chain, fixture_window);
+    Check(!bridge::FixturePlacement::target, "Auto releases the target on exclusive exit");
+    fixture_style = 0;
+    bridge::Fullscreen::Release(&chain, false);
+  }
   AddonUninit(module, module);
   config = {{mode, '2'}, {borderless, '0'}};
   Check(AddonInit(module, module), "explicit Auto wins over legacy");
@@ -500,11 +541,15 @@ void CheckPresentation(HMODULE module) {
 #ifdef _M_IX86
 #pragma comment(linker, "/EXPORT:ReShadeNexusVirtualFullscreenV1=_ReShadeNexusVirtualFullscreenV1@4")
 #pragma comment(linker, "/EXPORT:ReShadeNexusSetFullscreenPolicyV1=_ReShadeNexusSetFullscreenPolicyV1@4")
+#pragma comment(linker, "/EXPORT:ReShadeNexusReadVirtualFullscreenV1=_ReShadeNexusReadVirtualFullscreenV1@4")
 #pragma comment(linker, "/EXPORT:ReShadeNexusSelectFullscreenV1=_ReShadeNexusSelectFullscreenV1@8")
 #endif
 extern "C" __declspec(dllexport) void WINAPI ReShadeNexusSetFullscreenPolicyV1(BOOL force) {
   Check(registered, "policy attached to live host");
   host_forced = force != FALSE;
+}
+extern "C" __declspec(dllexport) BOOL WINAPI ReShadeNexusReadVirtualFullscreenV1(api::swapchain*) {
+  return virtual_exclusive;
 }
 extern "C" __declspec(dllexport) BOOL WINAPI ReShadeNexusSelectFullscreenV1(api::swapchain* chain, HWND window) {
   Check(registered && host_forced && chain && chain->get_hwnd() == window && window == fixture_window,
