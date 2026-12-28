@@ -850,10 +850,13 @@ inline std::string ControlLabel(const char* label) {
 inline bool Checkbox(const char* label, bool* value) {
   if (ImGui::CalcTextSize(label).x + ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x
       <= ImGui::GetContentRegionAvail().x) {
-    return ImGui::Checkbox(label, value);
+    const bool changed = ImGui::Checkbox(label, value);
+    controller::Track(label);
+    return changed;
   }
   ImGui::BeginGroup();
   bool changed = ImGui::Checkbox((std::string("##") + label).c_str(), value);
+  controller::Track(label);
   ImGui::SameLine();
   ImGui::TextWrapped("%s", label);
   if (ImGui::IsItemClicked()) {

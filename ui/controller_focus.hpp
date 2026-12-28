@@ -28,9 +28,11 @@ struct FocusCandidate {
   ImGuiID id;
   ImGuiWindow* window;
   ImRect bounds;
+  bool visible;
 };
 struct FocusState {
   int page = -1;
+  bool first_visible = true;
   std::optional<size_t> selected, requested;
   std::string_view setting;
   std::vector<FocusCandidate> candidates;
@@ -51,8 +53,10 @@ inline void BeginFocus(int page, bool transfer) {
     focus.selected.reset();
     focus.requested.reset();
     focus.page = page;
+    focus.first_visible = true;
   } else if (transfer && focus.selected) {
     focus.requested = focus.selected;
+    focus.first_visible = false;
   }
   focus.candidates.clear();
   focus.scrolling = nullptr;
@@ -69,12 +73,24 @@ inline void Track(std::string_view local, unsigned index = 0) {
   const auto hash = std::hash<std::string_view>{};
   size_t key = hash(focus.setting) ^ (hash(local) + 0x9e3779b9u + (hash(focus.setting) << 6));
   key ^= index + 0x9e3779b9u + (key << 6);
-  focus.candidates.push_back({key, item.ID, context->CurrentWindow, item.NavRect});
+  const bool visible = ImGui::IsItemVisible();
+  focus.candidates.push_back({key, item.ID, context->CurrentWindow, item.NavRect, visible});
+  // Native page buttons can leave focus on a different child's old item.
+  // On a new page start with the first real usable content control.
+  if (focus.first_visible && visible) {
+    focus.first_visible = false;
+    focus.requested = key;
+  }
   if (ImGui::IsItemFocused()) {
     focus.selected = key;
     if (focus.requested == key) focus.requested.reset();
   }
-  if (focus.requested == key && ImGui::IsItemVisible()) ImGui::SetKeyboardFocusHere(-1);
+  if (focus.requested == key && visible) {
+    ImGui::SetKeyboardFocusHere(-1);
+    // ImGui's Focus API also activates inputable items for keyboard
+    // tabbing. A gamepad focus transfer must not edit or open a control.
+    context->NavMoveFlags &= ~ImGuiNavMoveFlags_Activate;
+  }
 }
 
 inline void Scroll() {
@@ -89,7 +105,22 @@ inline void Scroll() {
 }
 
 inline void FinishScroll() {
-  if (!focus.scrolling || !gamepad_mode) return;
+  if (!gamepad_mode) return;
+  if (!focus.scrolling) {
+    if (focus.requested && std::ranges::none_of(focus.candidates, [](const FocusCandidate& candidate) {
+          return candidate.visible && candidate.key == focus.requested;
+        })) {
+      // A conditional control can disappear between page/host/locale
+      // changes. Find a real visible replacement, rather than trapping A
+      // on an obsolete request identity.
+      const auto next = std::ranges::find_if(focus.candidates, [](const FocusCandidate& candidate) {
+        return candidate.visible;
+      });
+      focus.requested = next == focus.candidates.end() ? std::optional<size_t>{} : std::optional{next->key};
+      focus.first_visible = next == focus.candidates.end();
+    }
+    return;
+  }
   auto* context = ImGui::GetIO().Ctx;
   const auto clip = focus.scrolling->InnerClipRect;
   const auto visible = [&](const FocusCandidate& c) {

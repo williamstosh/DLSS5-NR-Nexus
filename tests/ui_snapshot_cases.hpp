@@ -1838,6 +1838,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       for (int n = 0; n < 12 && nav_context->NavId != nr_switch; ++n) {
         press(n < 6 ? XINPUT_GAMEPAD_DPAD_UP : XINPUT_GAMEPAD_DPAD_DOWN);
       }
+      if (nav_context->NavId != nr_switch) {
+        std::printf("controller focus actual=%08x requested=%08x window=%s mode=%d focused=%d flags=%x backend=%x\n",
+            nav_context->NavId, nr_switch, nav_context->NavWindow ? nav_context->NavWindow->Name : "none",
+            pad::gamepad_mode, runtime::menu_host.focused, io.ConfigFlags, io.BackendFlags);
+        for (const auto& candidate : pad::focus.candidates) {
+          if (candidate.visible) std::printf("visible candidate=%08x window=%s\n", candidate.id, candidate.window->Name);
+        }
+      }
       check(nav_context->NavId == nr_switch, "native controller focus reaches the real NR enable switch");
       const bool requested = runtime::enabled.load();
       press(XINPUT_GAMEPAD_A);
