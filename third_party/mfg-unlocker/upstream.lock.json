@@ -142,7 +142,7 @@
     },
     "source/native/scene_feed/vulkan_camera.cpp": {
       "upstream_sha256": "ec052828f3b92cdffade0a10f5663ad6dced349d1d697d0f444cd6af5f6ec25a",
-      "sha256": "a5749ee5b5e8beb48b288de838da814e1d63777cc17eb6247497d855c0950c34"
+      "sha256": "315696100ae0e29323f97acf1d7bbdf128ee570a93cb4bd641b55306d339d4ba"
     },
     "source/native/scene_feed/vulkan_camera.h": {
       "upstream_sha256": "9b0da9d95ca534824174999ae4f7366fc00b7ec913997028749592e4aa33537f",

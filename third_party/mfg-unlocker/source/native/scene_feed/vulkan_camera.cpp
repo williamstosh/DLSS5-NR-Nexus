@@ -558,6 +558,10 @@ std::vector<Contender> gContenders;
 bool gChosen = false, gProven = false;  // gContenders[0] is the camera
 uint32_t gWatched = 0, gMissed = 0, gSearches = 0, gReports = 0, gRestarts = 0, gLeftAlone = 0;
 uint32_t gFrameDraws = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct WatchCount { uint32_t seen = 0, frames = 0, mixed = 0; };
+std::array<WatchCount, 2> gLastRejectedWatch{};
+#endif
 uint32_t gInexact = 0;
 bool gBeforeKnown = false;
 float gBeforeX = 0.0f, gBeforeY = 0.0f;
@@ -958,6 +962,17 @@ void Choose(const Call& call)
         for (size_t index = 0; index < gContenders.size(); ++index)
             if (steady(gContenders[index])) { Take(index, false, L"the game calls no upscaler, so nothing proves it"); return; }
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (call.exact_depth)
+    {
+        gLastRejectedWatch = {};
+        for (size_t index = 0; index < std::min(gLastRejectedWatch.size(), gContenders.size()); ++index)
+        {
+            const auto& own = gContenders[index];
+            gLastRejectedWatch[index] = {own.seen, own.frames, own.mixed};
+        }
+    }
+#endif
     if (++gRestarts <= 5)
     {
         Log(L"vulkan camera: none of the %zu places proved to be the game's camera; searched for afresh", gContenders.size());
@@ -1861,6 +1876,25 @@ void Describe(char* text, size_t count) noexcept
         std::lock_guard lock(gState);
         if (!Follows()) { snprintf(text, count, "camera=none"); return; }
         const Contender* const own = gContenders.empty() ? nullptr : &gContenders[0];
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (gExactDepth.load(std::memory_order_relaxed))
+        {
+            auto scores = (gRestarts ? gLastRejectedWatch : std::array<WatchCount, 2>{});
+            if (!gRestarts)
+            {
+                for (size_t index = 0; index < std::min(scores.size(), gContenders.size()); ++index)
+                {
+                    const auto& contender = gContenders[index];
+                    scores[index] = {contender.seen, contender.frames, contender.mixed};
+                }
+            }
+            snprintf(text, count, "camera=%s places=%zu source=%d watch=%u retries=%u c0=%u/%u/%u c1=%u/%u/%u",
+                !own ? "search" : !gChosen ? "watch" : "unproven", gContenders.size(), own ? int(own->place.slot.source) : -1,
+                gWatched, gRestarts, scores[0].seen, scores[0].frames, scores[0].mixed,
+                scores[1].seen, scores[1].frames, scores[1].mixed);
+            return;
+        }
+#endif
         snprintf(text, count, "camera=%s places=%zu source=%d jitter=%u/%u small_calls=%u", !own ? "search" : !gChosen ? "watch" : gProven ? "proven" : "unproven",
             gContenders.size(), own ? int(own->place.slot.source) : -1, own ? own->jitter.Same() : 0u, own ? own->jitter.Asked() : 0u, gLeftAlone);
     } catch (...) { text[0] = '\0'; }
