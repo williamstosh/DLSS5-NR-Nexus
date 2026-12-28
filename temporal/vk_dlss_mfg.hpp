@@ -58,10 +58,11 @@ class VulkanMfg {
       return data;
     }
 
-    bool PrepareFsr(temporal_backend::WindowFrameDx12& output) const noexcept {
+    bool PrepareFsr(temporal_backend::WindowFrameDx12& output) noexcept {
       const auto* data = MatchedGuides();
       if (!data || !output.complete_base || !std::isfinite(frame_ms) || frame_ms <= 0.f
           || !vulkan_backend::ResolveFsrGuides(source, *data, output.depth)) return false;
+      fg_depth = (output.depth ? guides.depth.source : vulkan_backend::DepthSource::FIXED_PLANE);
       output.motion = data->motion;
       output.motion_scale_x = static_cast<float>(data->width);
       output.motion_scale_y = static_cast<float>(data->height);
@@ -819,7 +820,7 @@ class VulkanMfg {
                       void* instance) noexcept {
     auto* self = static_cast<VulkanMfg*>(instance);
     if (!self->current_) return false;
-    const auto& input = *self->current_;
+    auto& input = *self->current_;
     const auto& source = input.source;
     if (!source.source_epoch || !source.source_sequence) return false;
     if (self->output_.FsrBridge()) {
@@ -870,7 +871,13 @@ class VulkanMfg {
     std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, inputs->camera.view);
     std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(static_cast<uint32_t>(size.Width), size.Height),
         inputs->camera.projection);
-    inputs->camera.jitter_pixels = std::array{0.f, 0.f};
+    if (self->installed_model_ == 0 && self->current_->guides.raster_jitter_uv) {
+      const auto& guides = self->current_->guides;
+      const auto& phase = *guides.raster_jitter_uv;
+      inputs->camera.jitter_pixels = std::array{phase[0] * guides.dx12.width, phase[1] * guides.dx12.height};
+    } else {
+      inputs->camera.jitter_pixels = std::array{0.f, 0.f};
+    }
     inputs->camera.available = true;
     inputs->camera.domain = standalone_xefg::CameraDomain::ESTIMATED_GUIDES;
     inputs->camera_read.stage = CameraReadStageDx12::READY;

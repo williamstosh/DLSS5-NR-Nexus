@@ -70,14 +70,20 @@ inline void Run(const VkDeviceCreateInfo& info, std::array<VkQueueFamilyProperti
   guides.dx12.depth = depth.Get();
   guides.dx12.motion_ready = guides.dx12.depth_ready = true;
   guides.depth.source = backend::vulkan::DepthSource::NATIVE;
-  const runtime::vk::VulkanMfg::Frame frame{source, guides, 16.f, false};
+  guides.raster_jitter_uv = std::array{.25f / 8.f, -.375f / 8.f};
+  runtime::vk::VulkanMfg::Frame frame{source, guides, 16.f, false};
   backend::WindowFrameDx12 output{.color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, .complete_base = color.Get()};
   Check(frame.PrepareFsr(output) && output.motion == motion.Get() && output.depth == depth.Get()
             && output.motion_scale_x == 8.f && output.motion_scale_y == 8.f && output.complete_base == color.Get()
-            && output.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
-        "FSR uses source-resolution guides and leaves the physical HDR base and transfer function intact");
+            && output.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+            && output.jitter_x == .25f && output.jitter_y == -.375f
+            && frame.fg_depth == backend::vulkan::DepthSource::NATIVE,
+        "FSR uses source-resolution guides and phase while preserving the physical HDR base");
   source.visible = {.offset = {1, 1}, .extent = {6, 6}};
-  Check(frame.PrepareFsr(output) && !output.depth, "An interior Vulkan depth view selects the FSR fallback plane");
+  guides.raster_jitter_uv.reset();
+  Check(frame.PrepareFsr(output) && !output.depth && output.jitter_x == 0.f && output.jitter_y == 0.f
+            && frame.fg_depth == backend::vulkan::DepthSource::FIXED_PLANE,
+        "an interior Vulkan depth view reports the FSR fallback plane without stale jitter");
   source.visible.extent.width = 8;
   Check(!frame.PrepareFsr(output), "Vulkan HDR rejects out-of-range FSR views");
   source.visible = {};
