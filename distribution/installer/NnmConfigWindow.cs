@@ -223,39 +223,7 @@ namespace NexusSetup
                         string v=changes.ContainsKey(f.Key)?changes[f.Key]:f.Value??"";
                         bool enabled=f.Availability=="Available";
                         if(f.BindingKind=="controller"){
-                            var chord=Stack();var buttons=new WrapPanel();chord.Children.Add(buttons);
-                            var hint=Label("",12,Muted);chord.Children.Add(hint);
-                            var checks=new Dictionary<int,CheckBox>();
-                            bool initializing=false;
-                            Func<int> selectedMask=()=>checks.Where(kv=>kv.Value.IsChecked==true).Aggregate(0,(mask,kv)=>mask|kv.Key);
-                            Action refreshHint=()=>{
-                                var mask=selectedMask();
-                                hint.Text=mask==0?T("Unbound"):NnmConfigService.IsControllerChordValid(field,mask)?"":T("Select at least two buttons or clear the binding.");
-                            };
-                            Action changed=()=>{
-                                if(initializing)return;
-                                refreshHint();update(field,selectedMask().ToString(CultureInfo.InvariantCulture));
-                            };
-                            foreach(var kv in field.ControllerButtons.OrderBy(x=>x.Key)){
-                                var check=new CheckBox{Foreground=Text,IsEnabled=enabled,Margin=new Thickness(0,3,8,3),MinHeight=26};
-                                AutomationName(check,field.Key+"_"+kv.Key.ToString(CultureInfo.InvariantCulture));
-                                check.Checked+=(o,a)=>changed();check.Unchecked+=(o,a)=>changed();
-                                checks.Add(kv.Key,check);buttons.Children.Add(check);
-                            }
-                            refreshControllerLabels=()=>{
-                                var styleField=doc.Fields.FirstOrDefault(x=>x.Key=="UiGamepadIcons");
-                                int style=0;string raw=null;
-                                if(styleField!=null&&!changes.TryGetValue(styleField.Key,out raw))raw=styleField.Value;
-                                if(!Int32.TryParse(raw,out style)||style<0||style>3)style=0;
-                                foreach(var kv in checks)kv.Value.Content=configText(field.ControllerButtons[kv.Key][style]);
-                            };
-                            editors[f.Key]=str=>{
-                                initializing=true;int mask;
-                                if(!Int32.TryParse(str,NumberStyles.None,CultureInfo.InvariantCulture,out mask))mask=0;
-                                foreach(var kv in checks)kv.Value.IsChecked=(mask&kv.Key)!=0;
-                                initializing=false;refreshHint();
-                            };
-                            refreshControllerLabels();editors[f.Key](v);AutomationName(chord,f.Key);Col(row,chord,1);
+                            Col(row,RenderControllerEditor(doc,field,changes,editors,update,configText,action=>refreshControllerLabels=action),1);
                         }else if(f.Kind=="boolean"||NnmConfigService.FgSwitch(doc,f)){
                             var check=new CheckBox{IsChecked=NnmConfigService.SwitchOn(doc,f,v),IsEnabled=enabled,Foreground=Text,VerticalAlignment=VerticalAlignment.Center};
                             AutomationName(check,f.Key);bool initializing=false;
@@ -313,6 +281,45 @@ namespace NexusSetup
             bar.Children.Add(Btn("Import","ImportGamePreset",()=>{var file=new Microsoft.Win32.OpenFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json"};if(file.ShowDialog(dlg)==true)try{preview(config.ImportPreset(doc,file.FileName));}catch(Exception ex){status.Text=ex.Message;}}));
             bar.Children.Add(Btn("Export","ExportGamePreset",()=>{var file=new Microsoft.Win32.SaveFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json",AddExtension=true,DefaultExt=".nrnexus.json"};if(file.ShowDialog(dlg)==true)try{var oldValues=new Dictionary<NnmConfigField,string>();foreach(var field in doc.Fields.Where(x=>changes.ContainsKey(x.Key))){oldValues[field]=field.Value;field.Value=changes[field.Key];}try{config.ExportPreset(doc,file.FileName,scope(),changes);status.Text=T("Export");}finally{foreach(var item in oldValues)item.Key.Value=item.Value;}}catch(Exception ex){status.Text=ex.Message;}}));
             bar.Children.Add(Btn("Cancel","CloseGameSettings",()=>dlg.Close()));Row(root,bar,2);dlg.ShowDialog();
+        }
+        FrameworkElement RenderControllerEditor(NnmConfigDocument doc,NnmConfigField field,Dictionary<string,string> changes,
+            Dictionary<string,Action<string>> editors,Action<NnmConfigField,string> update,Func<string,string> configText,Action<Action> bindRefresh)
+        {
+            var chord=Stack();var buttons=new WrapPanel();chord.Children.Add(buttons);
+            var hint=Label("",12,Muted);chord.Children.Add(hint);
+            var checks=new Dictionary<int,CheckBox>();
+            bool enabled=field.Availability=="Available";
+            bool initializing=false;
+            Func<int> selectedMask=()=>checks.Where(kv=>kv.Value.IsChecked==true).Aggregate(0,(mask,kv)=>mask|kv.Key);
+            Action refreshHint=()=>{
+                var mask=selectedMask();
+                hint.Text=mask==0?T("Unbound"):NnmConfigService.IsControllerChordValid(field,mask)?"":T("Select at least two buttons or clear the binding.");
+            };
+            Action changed=()=>{
+                if(initializing)return;
+                refreshHint();update(field,selectedMask().ToString(CultureInfo.InvariantCulture));
+            };
+            foreach(var kv in field.ControllerButtons.OrderBy(x=>x.Key)){
+                var check=new CheckBox{Foreground=Text,IsEnabled=enabled,Margin=new Thickness(0,3,8,3),MinHeight=26};
+                AutomationName(check,field.Key+"_"+kv.Key.ToString(CultureInfo.InvariantCulture));
+                check.Checked+=(o,a)=>changed();check.Unchecked+=(o,a)=>changed();
+                checks.Add(kv.Key,check);buttons.Children.Add(check);
+            }
+            Action refreshControllerLabels=()=>{
+                var styleField=doc.Fields.FirstOrDefault(x=>x.Key=="UiGamepadIcons");
+                int style=0;string raw=null;
+                if(styleField!=null&&!changes.TryGetValue(styleField.Key,out raw))raw=styleField.Value;
+                if(!Int32.TryParse(raw,out style)||style<0||style>3)style=0;
+                foreach(var kv in checks)kv.Value.Content=configText(field.ControllerButtons[kv.Key][style]);
+            };
+            editors[field.Key]=str=>{
+                initializing=true;int mask;
+                if(!Int32.TryParse(str,NumberStyles.None,CultureInfo.InvariantCulture,out mask))mask=0;
+                foreach(var kv in checks)kv.Value.IsChecked=(mask&kv.Key)!=0;
+                initializing=false;refreshHint();
+            };
+            bindRefresh(refreshControllerLabels);refreshControllerLabels();
+            editors[field.Key](changes.ContainsKey(field.Key)?changes[field.Key]:field.Value??"");AutomationName(chord,field.Key);return chord;
         }
         FrameworkElement RenderSizeEditor(NnmConfigDocument doc,NnmConfigField mode,Dictionary<string,string> changes,
             Dictionary<string,Action<string>> editors,Action<NnmConfigField,string> update)
