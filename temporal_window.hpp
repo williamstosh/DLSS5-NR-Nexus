@@ -248,16 +248,15 @@ inline bool HasSingleStandaloneSr(const PresentGuideSet& capture, const PresentS
                                   uintptr_t application_buffer) {
   const auto owner = output_framerate::MatchPresentColorOwner(stream.application_output, application_buffer);
   if (!owner) return false;
-  bool observed = false;
   for (const auto& activity : stream.standalone_sr_activity) {
     const auto& observation = activity.observation;
     if (activity.d3d11 != capture.d3d11 || observation.owner != owner || observation.configuration != capture.sr_configuration
         || observation.returned_ns <= stream.standalone_source_begin_ns || observation.returned_ns > stream.application_time_ns) continue;
-    // An SR with no usable guides still makes an intermediate color ambiguous.
-    if (observed || observation.returned_ns > capture.captured_ns) return false;
-    observed = true;
+    // A later evaluation without readable guides can supersede the snapshot.
+    // Earlier passes and a missing observation do not invalidate its inputs.
+    if (observation.returned_ns > capture.captured_ns) return false;
   }
-  return observed;
+  return true;
 }
 
 // A marker can identify the exact SDK frame or contradict the submitted

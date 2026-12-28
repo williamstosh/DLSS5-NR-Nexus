@@ -3207,8 +3207,13 @@ int main(int argc, char** argv) {
                   [] { return NVSDK_NGX_Result_Success; })), "the game SR call succeeds on the installed frontend");
         return native::present_capture_serial - before;
       };
-      Check(captures(intermediate.Get()) == 1 && !select() && !select_dlaa(),
-          "two successes on one handle do not identify an intermediate scene");
+      const auto previous_serial = native::present_capture_serial;
+      Check(captures(intermediate.Get()) == 1 && select() && select()->serial == previous_serial + 1
+                && select_dlaa() == select(),
+          "two evaluations of the same intermediate keep the latest guided view");
+      stream.standalone_sr_activity.clear();
+      Check(select() && select()->serial == previous_serial + 1,
+          "a missing observation does not veto the current SDK snapshot");
       unified_sr.store(false);
       native::temporal_guide_estimation_enabled.store(false);
       const auto single = inline_source(native::kHookUpscaled)->serial;
