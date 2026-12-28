@@ -117,7 +117,76 @@ struct Sink {
   }
 };
 
-void Native(UINT vendor) {
+// PURE devices cannot expose arbitrary numeric state. A following game
+// draw checks what the device actually uses after the converter's UP draw.
+struct PureDraw {
+  static constexpr DWORD SWATCH = 0xff438ec6;
+  static constexpr DWORD FVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+  static constexpr RECT CLIP{6, 4, 48, 21};
+  struct Vertex { float x, y, z, rhw; DWORD diffuse; float u, v; };
+
+  ComPtr<IDirect3DTexture9> texture;
+  ComPtr<IDirect3DVertexBuffer9> vertices;
+  ComPtr<IDirect3DSurface9> pixels;
+
+  void Prepare(IDirect3DDevice9* device) {
+    HR(device->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &texture, nullptr));
+    ComPtr<IDirect3DSurface9> fill;
+    HR(texture->GetSurfaceLevel(0, &fill));
+    HR(device->ColorFill(fill.Get(), nullptr, SWATCH));
+    HR(device->CreateOffscreenPlainSurface(WIDTH, HEIGHT, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &pixels, nullptr));
+    const float right = WIDTH - .5f, bottom = HEIGHT - .5f;
+    const Vertex strip[] = {{-.5f, -.5f, .5f, 1, 0xffffffff, 0, 0}, {right, -.5f, .5f, 1, 0xffffffff, 1, 0},
+                            {-.5f, bottom, .5f, 1, 0xffffffff, 0, 1}, {right, bottom, .5f, 1, 0xffffffff, 1, 1}};
+    HR(device->CreateVertexBuffer(sizeof(strip), D3DUSAGE_WRITEONLY, FVF, D3DPOOL_DEFAULT, &vertices, nullptr));
+    void* data = nullptr;
+    HR(vertices->Lock(0, sizeof(strip), &data, 0));
+    std::memcpy(data, strip, sizeof(strip));
+    HR(vertices->Unlock());
+    HR(device->SetTexture(0, texture.Get()));
+    HR(device->SetFVF(FVF));
+    HR(device->SetStreamSource(0, vertices.Get(), 0, sizeof(Vertex)));
+    HR(device->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID));
+    HR(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
+    HR(device->SetRenderState(D3DRS_ZENABLE, FALSE));
+    HR(device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE));
+    HR(device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0));
+    HR(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
+    HR(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
+  }
+
+  static UINT Frequency(UINT frame) { return frame <= 2 ? (D3DSTREAMSOURCE_INDEXEDDATA | 2u) : 1u; }
+
+  void CheckAndDraw(IDirect3DDevice9* device, UINT frame) const {
+    ComPtr<IDirect3DBaseTexture9> actual_texture;
+    ComPtr<IDirect3DVertexBuffer9> stream;
+    UINT offset = 0, stride = 0, frequency = 0;
+    HR(device->GetTexture(0, &actual_texture));
+    HR(device->GetStreamSource(0, &stream, &offset, &stride));
+    HR(device->GetStreamSourceFreq(0, &frequency));
+    CHECK(actual_texture.Get() == texture.Get() && stream == vertices);
+    CHECK(offset == 0 && stride == sizeof(Vertex) && frequency == Frequency(frame));
+    // First test non-default stream frequency and MRT restoration. The
+    // subsequent frames use a fixed-function draw without instancing or MRT.
+    if (frame > 2) HR(device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2));
+  }
+
+  void Verify(IDirect3DDevice9* device, IDirect3DSurface9* back, UINT frame) const {
+    HR(device->GetRenderTargetData(back, pixels.Get()));
+    D3DLOCKED_RECT locked{};
+    HR(pixels->LockRect(&locked, nullptr, D3DLOCK_READONLY));
+    for (LONG y = 0; y < static_cast<LONG>(HEIGHT); ++y) {
+      const auto* row = reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(locked.pBits) + y * locked.Pitch);
+      for (LONG x = 0; x < static_cast<LONG>(WIDTH); ++x) {
+        const bool inside = x >= CLIP.left && x < CLIP.right && y >= CLIP.top && y < CLIP.bottom;
+        CHECK(row[x] == (inside ? SWATCH : Marker(frame)));
+      }
+    }
+    HR(pixels->UnlockRect());
+  }
+};
+
+void Native(UINT vendor, bool pure) {
   ComPtr<IDirect3D9Ex> api;
   HR(Direct3DCreate9Ex(D3D_SDK_VERSION, &api));
   UINT ordinal = 0;
@@ -144,7 +213,12 @@ void Native(UINT vendor) {
   pp.hDeviceWindow = hwnd;
   pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
   ComPtr<IDirect3DDevice9Ex> device;
-  HR(api->CreateDeviceEx(ordinal, D3DDEVTYPE_HAL, hwnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, nullptr, &device));
+  const DWORD flags = D3DCREATE_HARDWARE_VERTEXPROCESSING | (pure ? D3DCREATE_PUREDEVICE | D3DCREATE_FPU_PRESERVE : 0);
+  HR(api->CreateDeviceEx(ordinal, D3DDEVTYPE_HAL, hwnd, flags, &pp, nullptr, &device));
+  D3DDEVICE_CREATION_PARAMETERS creation{};
+  HR(device->GetCreationParameters(&creation));
+  CHECK(((creation.BehaviorFlags & D3DCREATE_PUREDEVICE) != 0) == pure);
+  std::printf("DX9Ex creation_flags=%08lx pure=%d\n", creation.BehaviorFlags, pure);
   ComPtr<IDirect3DSurface9> back, aux, ds;
   ComPtr<IDirect3DTexture9> texture;
   ComPtr<IDirect3DQuery9> event;
@@ -162,16 +236,27 @@ void Native(UINT vendor) {
   HR(device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 1));
   const D3DVIEWPORT9 partial{1, 2, WIDTH - 3, HEIGHT - 4, .125f, .875f};
   const D3DVIEWPORT9 full{0, 0, WIDTH, HEIGHT, 0, 1};
+  PureDraw probe;
+  if (pure) probe.Prepare(device.Get());
   Sink sink;
   Dx9Source source;
   for (UINT frame = 1; frame <= FRAMES; ++frame) {
     HR(device->BeginScene());
+    if (pure) {
+      if (frame == 3) HR(device->SetRenderTarget(1, nullptr));
+      HR(device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE));
+      HR(device->SetStreamSourceFreq(0, PureDraw::Frequency(frame)));
+    }
     HR(device->SetViewport(&full));
     const auto z = [&](bool near_plane) { return Reversed(frame) ? Value(frame, near_plane) : 1.f - Value(frame, near_plane); };
     HR(device->Clear(0, nullptr, D3DCLEAR_ZBUFFER | D3DCLEAR_TARGET, Marker(frame), z(false), 0));
     const D3DRECT top{0, 0, WIDTH, HEIGHT / 2};
     HR(device->Clear(1, &top, D3DCLEAR_ZBUFFER, 0, z(true), 0));
     HR(device->SetViewport(&partial));
+    if (pure) {
+      HR(device->SetScissorRect(&PureDraw::CLIP));
+      HR(device->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE));
+    }
     const auto begin = [&](Dx9Source::Path path, int64_t qpc) {
       CHECK(path == Dx9Source::Path::SHARED && qpc > 0);
       sink.sequence = frame;
@@ -190,20 +275,34 @@ void Native(UINT vendor) {
     };
     source.Present(back.Get(), &sink, begin, capture);
     HR(source.GetStatus().error);
-    ComPtr<IDirect3DSurface9> check_rt, check_ds;
-    ComPtr<IDirect3DBaseTexture9> sampler;
-    DWORD filter{}, fill{}, fvf{}, coordinates{};
-    D3DVIEWPORT9 actual{};
-    HR(device->GetDepthStencilSurface(&check_ds));
-    HR(device->GetRenderTarget(1, &check_rt));
-    HR(device->GetViewport(&actual));
-    HR(device->GetSamplerState(0, D3DSAMP_MAGFILTER, &filter));
-    HR(device->GetTexture(0, &sampler));
-    HR(device->GetRenderState(D3DRS_FILLMODE, &fill));
-    HR(device->GetFVF(&fvf));
-    HR(device->GetTextureStageState(0, D3DTSS_TEXCOORDINDEX, &coordinates));
-    CHECK(check_ds == ds && check_rt == aux && !sampler && filter == D3DTEXF_LINEAR && fill == D3DFILL_WIREFRAME);
-    CHECK(coordinates == 1 && fvf == (D3DFVF_XYZRHW | D3DFVF_DIFFUSE) && !std::memcmp(&actual, &partial, sizeof(partial)));
+    if (pure) {
+      ComPtr<IDirect3DSurface9> color, depth, second;
+      D3DVIEWPORT9 viewport{};
+      HR(device->GetDepthStencilSurface(&depth));
+      HR(device->GetRenderTarget(0, &color));
+      HR(device->GetViewport(&viewport));
+      CHECK(color == back && depth == ds && !std::memcmp(&viewport, &partial, sizeof(partial)));
+      if (frame <= 2) {
+        HR(device->GetRenderTarget(1, &second));
+        CHECK(second == aux);
+      }
+      probe.CheckAndDraw(device.Get(), frame);
+    } else {
+      ComPtr<IDirect3DSurface9> check_rt, check_ds;
+      ComPtr<IDirect3DBaseTexture9> sampler;
+      DWORD filter{}, fill{}, fvf{}, coordinates{};
+      D3DVIEWPORT9 actual{};
+      HR(device->GetDepthStencilSurface(&check_ds));
+      HR(device->GetRenderTarget(1, &check_rt));
+      HR(device->GetViewport(&actual));
+      HR(device->GetSamplerState(0, D3DSAMP_MAGFILTER, &filter));
+      HR(device->GetTexture(0, &sampler));
+      HR(device->GetRenderState(D3DRS_FILLMODE, &fill));
+      HR(device->GetFVF(&fvf));
+      HR(device->GetTextureStageState(0, D3DTSS_TEXCOORDINDEX, &coordinates));
+      CHECK(check_ds == ds && check_rt == aux && !sampler && filter == D3DTEXF_LINEAR && fill == D3DFILL_WIREFRAME);
+      CHECK(coordinates == 1 && fvf == (D3DFVF_XYZRHW | D3DFVF_DIFFUSE) && !std::memcmp(&actual, &partial, sizeof(partial)));
+    }
     HR(device->EndScene());
     HR(event->Issue(D3DISSUE_END));
     const auto limit = GetTickCount64() + 2000;
@@ -214,6 +313,7 @@ void Native(UINT vendor) {
       CHECK(GetTickCount64() < limit);
       Sleep(1);
     }
+    if (pure && frame > 2) probe.Verify(device.Get(), back.Get(), frame);
     // Defer the first collection until the next Present. The sink must see
     // the first frame's pixels, sequence, direction and source QPC.
     if (frame != 1) source.FinishPresent(&sink);
@@ -221,6 +321,11 @@ void Native(UINT vendor) {
   }
   CHECK(source.GetStatus().depth_captured == 4 && source.GetStatus().delayed == 1);
   source.Reset();
+  if (pure) {
+    HR(device->SetTexture(0, nullptr));
+    HR(device->SetStreamSource(0, nullptr, 0, 0));
+    probe = {};
+  }
   HR(device->SetDepthStencilSurface(nullptr));
   HR(device->SetRenderTarget(1, nullptr));
   back.Reset();
@@ -229,7 +334,8 @@ void Native(UINT vendor) {
   texture.Reset();
   event.Reset();
   HR(device->ResetEx(&pp, nullptr));
-  std::puts("PASS NATIVE_GPU DX9Ex R16F/R32F deferred=1 paired=4 color_only=2 state=ok reset=ok");
+  std::puts(pure ? "PASS NATIVE_GPU DX9Ex PURE R16F/R32F paired=4 stream=ok texture=ok scissor=ok draw=ok reset=ok"
+                 : "PASS NATIVE_GPU DX9Ex R16F/R32F deferred=1 paired=4 color_only=2 state=ok reset=ok");
 }
 }  // namespace
 
@@ -240,5 +346,7 @@ int main(int argc, char** argv) {
   const std::string_view mode = argv[1];
   if (mode == "cpu") return 0;
   CHECK(mode == "nvidia" || mode == "amd");
-  Native(mode == "nvidia" ? 0x10de : 0x1002);
+  const UINT vendor = mode == "nvidia" ? 0x10de : 0x1002;
+  Native(vendor, false);
+  Native(vendor, true);
 }

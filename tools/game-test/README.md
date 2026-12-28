@@ -168,7 +168,7 @@
 
 DEV 源端的 `NR-BRIDGE depth9_bound` 按清除事件记录首个拒绝条件（如 `depth_unsupported`、`color_not_backbuffer`、`extra_rt`）；同一帧可多次发生，不是帧数或成功使用深度的次数。`color_known=0` 表示在核验资源身份时已返回，没有额外查询颜色描述。
 
-设备检查返回 `unsupported` 时，DEV 源端每队列每秒至多记录一条 `NR-BRIDGE depth9_device`。先查看 `ex_hr` 和 `creation_hr`，两者成功时 `pure=1` 表示纯设备。`dsv_hr`、`desc_hr`、`texture_hr` 分别对应 Present 时的深度绑定、原生表面描述和纹理容器查询，`8000000a` 表示未查询。仅在描述查询成功时解读 `depth_format`，其中 `5a544e49` 是 INTZ，`0000004b` 是 D24S8。该样本只反映 Present 时的绑定，无法确认更早绘制所用的深度。
+纯设备或设备检查未通过时，DEV 源端每队列每秒至多记录一条 `NR-BRIDGE depth9_device`。其中 `pure_present` 用于核对纯设备的当前表面，`unsupported_present` 记录设备检查失败。先查看 `ex_hr` 和 `creation_hr`，两者成功时 `pure=1` 表示纯设备。`dsv_hr`、`desc_hr`、`texture_hr` 分别对应 Present 时的深度绑定、原生表面描述和纹理容器查询，`8000000a` 表示未查询。仅在描述查询成功时解读 `depth_format`，其中 `5a544e49` 是 INTZ，`0000004b` 是 D24S8。该样本只反映 Present 时的绑定，无法确认更早绘制所用的深度。
 
 传入 `-AdapterDirectory`、对应目标 `-Api` 及适用的 `-AdapterConfig`。开启处理时同时指定 `-CandidateDirectory` 和 `-ReShadeBridgeDirectory`。核对原始分辨率、实际源纹理、物理目标和已加载模块，避免把转换层或桌面缩放计为 Nexus 超分。
 

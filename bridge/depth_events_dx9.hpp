@@ -63,9 +63,10 @@ struct Target {
   UINT width = 0;
   UINT height = 0;
   bool motion = false;
+  bool pure = false;
 };
 
-enum class Write { NONE, FORWARD, REVERSED, UNKNOWN };
+enum class Write { NONE, FORWARD, REVERSED, UNKNOWN, ATTACHED_DRAW };
 
 inline bool Full(const D3DVIEWPORT9& view, const Target& target) noexcept {
   return !view.X && !view.Y && view.Width == target.width && view.Height == target.height
@@ -76,6 +77,13 @@ inline bool Supported(const D3DSURFACE_DESC& desc, const Target& target) noexcep
   return desc.Format == INTZ && desc.Type == D3DRTYPE_SURFACE && desc.Pool == D3DPOOL_DEFAULT
       && desc.Usage == D3DUSAGE_DEPTHSTENCIL && desc.MultiSampleType == D3DMULTISAMPLE_NONE
       && !desc.MultiSampleQuality && desc.Width == target.width && desc.Height == target.height;
+}
+
+template <class Device>
+bool FullScissor(Device* native, const Target& target) noexcept {
+  RECT area{};
+  return SUCCEEDED(native->GetScissorRect(&area)) && !area.left && !area.top
+      && area.right == static_cast<LONG>(target.width) && area.bottom == static_cast<LONG>(target.height);
 }
 
 // StateBlock::Apply can change depth state and viewport without a public
@@ -90,13 +98,7 @@ Write ObserveWrite(Device* native, const Target& target) noexcept {
   if (test != D3DZB_TRUE || write != TRUE || FAILED(native->GetRenderState(D3DRS_ZFUNC, &compare))
       || FAILED(native->GetViewport(&view)) || !Full(view, target)
       || FAILED(native->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor))) return Write::UNKNOWN;
-  if (scissor) {
-    RECT area{};
-    if (FAILED(native->GetScissorRect(&area)) || area.left || area.top
-        || area.right != static_cast<LONG>(target.width) || area.bottom != static_cast<LONG>(target.height)) {
-      return Write::UNKNOWN;
-    }
-  }
+  if (scissor && !FullScissor(native, target)) return Write::UNKNOWN;
   switch (compare) {
     case D3DCMP_LESS:
     case D3DCMP_LESSEQUAL: return Write::FORWARD;
@@ -105,6 +107,31 @@ Write ObserveWrite(Device* native, const Target& target) noexcept {
     default: return Write::UNKNOWN;
   }
 }
+
+// PURE devices expose GetViewport and surface interfaces, but not
+// GetRenderState. A full clear establishes the direction. State changes
+// observed this interval can veto a draw, never certify effective state:
+// StateBlock::Apply does not go through SetRenderState.
+struct PureState {
+  std::optional<uint32_t> test, write;
+  std::optional<api::compare_op> compare;
+  bool scissor = false;
+
+  Write Observe(IDirect3DDevice9* native, const Target& target, bool reversed) const noexcept {
+    if (test == D3DZB_FALSE || write == 0u || compare == api::compare_op::never
+        || compare == api::compare_op::equal) return Write::NONE;
+    if ((test && *test != D3DZB_TRUE) || (write && *write != TRUE)) return Write::UNKNOWN;
+    if (compare) {
+      const bool forward = *compare == api::compare_op::less || *compare == api::compare_op::less_equal;
+      const bool reverse = *compare == api::compare_op::greater || *compare == api::compare_op::greater_equal;
+      if (reversed ? !reverse : !forward) return Write::UNKNOWN;
+    }
+    D3DVIEWPORT9 view{};
+    if (FAILED(native->GetViewport(&view)) || !Full(view, target)) return Write::UNKNOWN;
+    if (scissor && !FullScissor(native, target)) return Write::UNKNOWN;
+    return Write::ATTACHED_DRAW;
+  }
+};
 
 inline bool SameObject(IUnknown* left, IUnknown* right) noexcept {
   if (!left || !right) return false;
@@ -190,10 +217,11 @@ inline void ReportDevice(IDirect3DDevice9* native, uint64_t ticket, HRESULT quer
   const HRESULT container = SUCCEEDED(bound) && surface ? surface->GetContainer(IID_PPV_ARGS(&texture)) : E_PENDING;
   char text[448]{};
   std::snprintf(text, sizeof(text),
-      "NR-BRIDGE depth9_device evidence=unsupported_present ticket=%llu ex_hr=%08lx creation_hr=%08lx "
+      "NR-BRIDGE depth9_device evidence=%s ticket=%llu ex_hr=%08lx creation_hr=%08lx "
       "flags=%08lx pure=%u dsv_hr=%08lx desc_hr=%08lx depth_format=%08x depth_size=%ux%u depth_samples=%u "
       "texture_hr=%08lx texture_levels=%u",
-      ticket, static_cast<unsigned long>(query), static_cast<unsigned long>(creation), flags,
+      SUCCEEDED(creation) ? "pure_present" : "unsupported_present", ticket,
+      static_cast<unsigned long>(query), static_cast<unsigned long>(creation), flags,
       static_cast<unsigned>(SUCCEEDED(creation) && (flags & D3DCREATE_PUREDEVICE)),
       static_cast<unsigned long>(bound), static_cast<unsigned long>(description), static_cast<unsigned>(desc.Format),
       desc.Width, desc.Height, static_cast<unsigned>(desc.MultiSampleType), static_cast<unsigned long>(container),
@@ -332,8 +360,9 @@ struct Frame {
   uint64_t texture = 0;
   DWORD thread = 0;
   bool reversed = false;
-  bool written = false;
+  bool written = false, attached_draw = false;
   bool invalid = false;
+  PureState states;
   uint32_t camera_draws = 0, largest_camera_sample = 0, extra_camera_samples = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool clear_seen = false;
@@ -354,7 +383,9 @@ struct Frame {
   }
   void Draw(Write state) noexcept {
     if (!view || state == Write::NONE) return;
-    if (thread != GetCurrentThreadId() || state != (reversed ? Write::REVERSED : Write::FORWARD)) invalid = true;
+    if (thread != GetCurrentThreadId()) invalid = true;
+    else if (state == Write::ATTACHED_DRAW) attached_draw = true;
+    else if (state != (reversed ? Write::REVERSED : Write::FORWARD)) invalid = true;
     else written = true;
   }
   bool ProbeCamera(uint32_t vertices) noexcept {
@@ -372,8 +403,10 @@ struct Frame {
   void Bind(uint64_t rt, uint64_t ds) noexcept {
     if (view && (rt != target.color || ds != view)) invalid = true;
   }
+  bool HasDraw() const noexcept { return target.pure ? attached_draw : written; }
+
   bool Ready(const Target& next) const noexcept {
-    return !invalid && written && view && texture && thread == GetCurrentThreadId()
+    return !invalid && HasDraw() && view && texture && thread == GetCurrentThreadId() && target.pure == next.pure
         && target.color && target.color == next.color
         && target.width == next.width && target.height == next.height;
   }
@@ -387,8 +420,7 @@ struct Owner {
   FrameCameras cameras;
 #if defined(NR_NEXUS_DEV_CONTROL)
   BoundReport bound_report;
-  // Unsupported devices never arm a frame. Keep the throttle across those
-  // unarmed Finish calls, for the lifetime of this queue.
+  // Keep the device sample throttle across unarmed Finish calls.
   ULONGLONG next_device_probe = 0;
 #endif
   Target next;
@@ -436,7 +468,7 @@ struct Owner {
 
 inline std::mutex mutex;
 inline std::unordered_map<api::device*, Owner> devices;
-inline std::atomic<bool> recording = false;
+inline std::atomic<bool> recording = false, pure_recording = false;
 inline uint64_t serial = 0;
 
 inline uint64_t Next() noexcept {
@@ -445,13 +477,13 @@ inline uint64_t Next() noexcept {
 }
 
 inline void Refresh() noexcept {
+  bool active = false, pure = false;
   for (const auto& [device, owner] : devices) {
-    if (owner.active) {
-      recording.store(true, std::memory_order_release);
-      return;
-    }
+    active |= owner.active;
+    pure |= owner.active && owner.frame.target.pure;
   }
-  recording.store(false, std::memory_order_release);
+  recording.store(active, std::memory_order_release);
+  pure_recording.store(pure, std::memory_order_release);
 }
 
 template <class Callback>
@@ -521,6 +553,33 @@ void Observe(api::command_list* list, Callback callback) noexcept {
     if (owner.active && owner.list == list) {
       if (owner.reading) owner.frame.invalid = true;
       else callback(owner);
+    }
+  });
+}
+
+inline void States(api::command_list* list, uint32_t count, const api::dynamic_state* states,
+                   const uint32_t* values) noexcept {
+  if (!pure_recording.load(std::memory_order_acquire)) return;
+  using State = api::dynamic_state;
+  uint32_t first = 0;
+  while (first < count && states[first] != State::depth_enable && states[first] != State::depth_write_mask
+         && states[first] != State::depth_func && states[first] != State::scissor_enable) ++first;
+  if (first == count) return;
+  With(list->get_device(), [&](Owner& owner) {
+    auto& frame = owner.frame;
+    if (!owner.active || owner.list != list || !frame.target.pure || frame.invalid) return;
+    if (owner.reading || (frame.view && frame.thread != GetCurrentThreadId())) {
+      frame.invalid = true;
+      return;
+    }
+    for (uint32_t i = first; i < count; ++i) {
+      switch (states[i]) {
+        case State::depth_enable: frame.states.test = values[i]; break;
+        case State::depth_write_mask: frame.states.write = values[i]; break;
+        case State::depth_func: frame.states.compare = static_cast<api::compare_op>(values[i]); break;
+        case State::scissor_enable: frame.states.scissor = values[i] != 0; break;
+        default: break;
+      }
     }
   });
 }
@@ -615,6 +674,10 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
 inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) noexcept {
   if (vertices && instances) {
     Sample(list, false, [vertices](IDirect3DDevice9* native, Frame* frame, std::optional<CameraSample>* camera) {
+      if (frame->target.pure) {
+        frame->Draw(frame->states.Observe(native, frame->target, frame->reversed));
+        return;  // GetTransform also cannot supply a PURE camera.
+      }
       const auto state = ObserveWrite(native, frame->target);
       frame->Draw(state);
       if (!frame->target.motion || frame->invalid || state == Write::NONE || !frame->ProbeCamera(vertices)) return;
@@ -757,8 +820,9 @@ class PresentScope {
     D3DDEVICE_CREATION_PARAMETERS params{};
     const HRESULT query = native ? native->QueryInterface(IID_PPV_ARGS(&ex)) : E_POINTER;
     const HRESULT creation = SUCCEEDED(query) && ex ? native->GetCreationParameters(&params) : E_PENDING;
-    if (FAILED(creation) || (params.BehaviorFlags & D3DCREATE_PUREDEVICE)) {
+    const bool pure = (params.BehaviorFlags & D3DCREATE_PUREDEVICE) != 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
+    if (FAILED(creation) || pure) {
       bool sample = false;
       const auto sampled_at = GetTickCount64();
       internal::With(device_, [&](internal::Owner& owner) {
@@ -768,10 +832,10 @@ class PresentScope {
         }
       });
       if (sample) internal::ReportDevice(native, ticket, query, creation, params.BehaviorFlags);
-#endif
-      return reject(SelectionResult::UNSUPPORTED_DEVICE);
     }
-    const internal::Target next{chain_->get_current_back_buffer().handle, width, height, motion};
+#endif
+    if (FAILED(creation)) return reject(SelectionResult::UNSUPPORTED_DEVICE);
+    const internal::Target next{chain_->get_current_back_buffer().handle, width, height, motion, pure};
     if (!next.color) return reject(SelectionResult::SOURCE_CHANGED);
     internal::Frame frame;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -798,7 +862,7 @@ class PresentScope {
       if (!frame.target.color) return reject(SelectionResult::UNARMED);
       if (frame.invalid) return reject(SelectionResult::CONFLICT);
       if (!frame.view) return reject(frame.clear_seen ? SelectionResult::UNMATCHED_CLEAR : SelectionResult::NO_CLEAR);
-      if (!frame.written) return reject(SelectionResult::NO_WRITE);
+      if (!frame.HasDraw()) return reject(SelectionResult::NO_WRITE);
       if (frame.thread != GetCurrentThreadId()) return reject(SelectionResult::WRONG_THREAD);
 #endif
       return reject(SelectionResult::SOURCE_CHANGED);
@@ -838,6 +902,7 @@ inline void Events(bool install) {
   NR_DEPTH9_EVENT(destroy_resource, DestroyResource);
   NR_DEPTH9_EVENT(bind_render_targets_and_depth_stencil, Bind);
   NR_DEPTH9_EVENT(bind_stream_output_buffers, Stream);
+  NR_DEPTH9_EVENT(bind_pipeline_states, States);
   NR_DEPTH9_EVENT(clear_depth_stencil_view, Clear);
   NR_DEPTH9_EVENT(draw, Draw);
   NR_DEPTH9_EVENT(draw_indexed, Indexed);

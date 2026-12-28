@@ -58,6 +58,7 @@ struct Scene {
   bool indirect_color = false, missing_color = false, depth_desc_fails = false, color_desc_fails = false,
       color_extent_differs = false;
   unsigned color_desc_reads = 0;
+  void (*during_viewport)() = nullptr;
   UINT levels = 1;
   unsigned reads = 0;
   unsigned camera_queries = 0, transform_queries = 0;
@@ -88,7 +89,8 @@ HRESULT STDMETHODCALLTYPE Caps(Face*, D3DCAPS9* caps) {
   return S_OK;
 }
 HRESULT STDMETHODCALLTYPE Creation(Face*, D3DDEVICE_CREATION_PARAMETERS* params) {
-  params->BehaviorFlags = scene.pure ? D3DCREATE_PUREDEVICE : 0;
+  params->BehaviorFlags = scene.pure
+      ? D3DCREATE_PUREDEVICE | D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE : 0;
   return S_OK;
 }
 HRESULT STDMETHODCALLTYPE Target(Face*, DWORD index, Face** result) {
@@ -103,6 +105,7 @@ HRESULT STDMETHODCALLTYPE Bound(Face*, Face** result) {
   return Borrow(scene.bound ? &surface : nullptr, result);
 }
 HRESULT STDMETHODCALLTYPE Viewport(Face*, D3DVIEWPORT9* view) {
+  if (auto callback = std::exchange(scene.during_viewport, nullptr)) callback();
   *view = scene.viewport;
   return scene.getters ? S_OK : D3DERR_INVALIDCALL;
 }
@@ -111,6 +114,7 @@ HRESULT STDMETHODCALLTYPE Scissor(Face*, RECT* rect) {
   return S_OK;
 }
 HRESULT STDMETHODCALLTYPE State(Face*, D3DRENDERSTATETYPE state, DWORD* value) {
+  Check(!scene.pure, "PURE device has no effective GetRenderState");
   ++scene.reads;
   if (!scene.getters) return D3DERR_INVALIDCALL;
   switch (state) {
@@ -143,6 +147,7 @@ HRESULT STDMETHODCALLTYPE GetDeclaration(Face*, D3DVERTEXELEMENT9* elements, UIN
   return S_OK;
 }
 HRESULT STDMETHODCALLTYPE Transform(Face*, D3DTRANSFORMSTATETYPE kind, D3DMATRIX* matrix) {
+  Check(!scene.pure, "PURE device has no effective GetTransform");
   ++scene.transform_queries;
   *matrix = {};
   if (kind == D3DTS_VIEW) {
@@ -558,23 +563,92 @@ int main() {
   scene.pure = true;
   Present(false);
 #if defined(NR_NEXUS_DEV_CONTROL)
-  Check(has("depth9_device evidence=unsupported_present", "flags=00000010 pure=1")
+  Check(has("depth9_device evidence=pure_present", "flags=00000052 pure=1")
             && has("depth_format=5a544e49", "texture_hr=00000000 texture_levels=1"),
-        "pure device must report the actual INTZ texture without arming");
+        "PURE device reports the actual bound INTZ texture");
   const auto lines = bound_logs.size();
   auto& next = depth::internal::devices.at(&fixture_device).next_device_probe;
   next = UINT64_MAX;
   Present(false);
-  Check(bound_logs.size() == lines, "unarmed Finish must not defeat the device probe throttle");
+  Check(bound_logs.size() == lines, "PURE observation preserves the device probe throttle");
   next = 0;
   scene.desc.Format = D3DFMT_D24S8;
   Present(false);
-  Check(has("depth9_device evidence=unsupported_present", "depth_format=0000004b"),
+  Check(has("depth9_device evidence=pure_present", "depth_format=0000004b"),
         "original D24S8 at Present cannot be identified as INTZ");
   next = 0;
 #endif
+  scene = {};
+  scene.pure = true;
+  using Dynamic = api::dynamic_state;
+  const auto state = [](Dynamic name, uint32_t value) {
+    Callback<Event::bind_pipeline_states>()(&commands, 1, &name, &value);
+  };
+  Check(depth::internal::pure_recording, "a demanded PURE device arms observation");
+  Clear();
+  Present(false, false, true, &camera);
+  Clear();
+  Draw(600);
+  const auto pure_generation = Present(true, false, true, &camera);
+  Check(!camera && !scene.camera_queries, "same-frame INTZ draw without queryable state does not invent a camera");
+  const Dynamic changes[]{Dynamic::depth_enable, Dynamic::depth_write_mask, Dynamic::depth_func};
+  const uint32_t values[]{D3DZB_TRUE, TRUE, static_cast<uint32_t>(api::compare_op::greater_equal)};
+  Callback<Event::bind_pipeline_states>()(&commands, 3, changes, values);
+  Clear(0.f);
+  Callback<Event::draw_indexed>()(&commands, 9, 1, 0, 0, 0);
+  state(Dynamic::depth_write_mask, FALSE);
+  Draw();
+  Check(Present(true, true) == pure_generation, "PURE reverse Z and a read-only HUD retain the bound allocation");
+  Clear();
+  state(Dynamic::depth_enable, FALSE);
+  Draw();
+  Present(false);
+  Clear();
+  state(Dynamic::depth_write_mask, FALSE);
+  Draw();
+  Present(false);
+  Clear();
+  state(Dynamic::depth_func, static_cast<uint32_t>(api::compare_op::greater));
+  Draw();
+  Present(false);
+  Clear();
+  state(Dynamic::scissor_enable, TRUE);
+  Draw();
+  Present(false);
+  Clear();
+  --scene.viewport.Width;
+  Draw();
+  ++scene.viewport.Width;
+  Present(false);
+  scene.desc.Format = D3DFMT_D24S8;
+  Clear();
+  Draw();
+  Present(false);
+  scene.desc.Format = depth::internal::INTZ;
+  Clear();
+  Draw();
+  scene.bound = false;
+  Present(false);
+  scene.bound = true;
+  Clear();
+  std::thread foreign_state([&] { state(Dynamic::depth_write_mask, TRUE); });
+  foreign_state.join();
+  Draw();
+  Present(false);
+  Clear();
+  scene.during_viewport = [] { Present(false); };
+  Draw();
+  Present(false);  // The old sample cannot finish into the next ticket.
+  Clear();
+  Draw();
+  Present(true);
+  Present(false, false, false);
+  Check(!depth::internal::pure_recording, "PURE recording stops with demand");
   scene.pure = false;
   scene.extended = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  next = 0;
+#endif
   Present(false);
 #if defined(NR_NEXUS_DEV_CONTROL)
   Check(has("ex_hr=80004002", "creation_hr=8000000a"), "non-Ex and unevaluated creation state");
@@ -583,7 +657,7 @@ int main() {
   scene.reads = 0;
   Clear();
   Draw();
-  Check(!scene.reads, "pure and non-Ex devices never arm");
+  Check(!scene.reads, "non-Ex devices never arm");
   Callback<Event::destroy_swapchain>()(&chain, false);
   Callback<Event::destroy_command_queue>()(&queue);
   depth::Events(false);

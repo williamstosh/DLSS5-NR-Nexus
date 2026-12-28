@@ -90,9 +90,9 @@ inline bool Supported(const D3DSURFACE_DESC& desc, UINT width, UINT height) noex
       && desc.Width == width && desc.Height == height;
 }
 
-// A reusable D3DSBT_ALL block would pin the game's textures, streams and
-// shaders across Reset. Save only touched state, including DrawPrimitiveUP's
-// implicit stream-zero unbind and SetRenderTarget's viewport/scissor reset.
+// Save only touched state on ordinary devices. On PURE devices, numeric
+// render/sampler getters are unavailable. Keep a D3DSBT_ALL block local
+// to this draw so it cannot retain application resources across Reset.
 class DrawState {
   template <class T>
   using Ptr = Microsoft::WRL::ComPtr<T>;
@@ -114,6 +114,7 @@ class DrawState {
   std::array<DWORD, std::size(SAMPLER)> sampler_{};
   std::array<Ptr<IDirect3DSurface9>, 4> colors_;
   Ptr<IDirect3DSurface9> depth_;
+  Ptr<IDirect3DStateBlock9> block_;
   Ptr<IDirect3DBaseTexture9> texture_;
   Ptr<IDirect3DVertexDeclaration9> declaration_;
   Ptr<IDirect3DVertexShader9> vs_;
@@ -127,7 +128,7 @@ class DrawState {
   float constants_[4]{};
 
  public:
-  HRESULT Save(IDirect3DDevice9* device, IDirect3DSurface9* expected, UINT targets) noexcept {
+  HRESULT Save(IDirect3DDevice9* device, IDirect3DSurface9* expected, UINT targets, bool pure) noexcept {
     auto hr = device->GetDepthStencilSurface(&depth_);
     if (FAILED(hr)) return hr;
     if (!depth_ || depth_.Get() != expected) return E_INVALIDARG;
@@ -135,14 +136,20 @@ class DrawState {
       hr = device->GetRenderTarget(i, &colors_[i]);
       if (FAILED(hr) && (!i || hr != D3DERR_NOTFOUND)) return hr;
     }
+    // D3DDDIARG_STATESET excludes realized textures and current streams
+    // from the driver's pure state. DrawPrimitiveUP implicitly clears stream 0.
     if (FAILED(hr = device->GetTexture(0, &texture_))
-        || FAILED(hr = device->GetFVF(&fvf_))
+        || FAILED(hr = device->GetStreamSource(0, &stream_, &offset_, &stride_))
+        || FAILED(hr = device->GetStreamSourceFreq(0, &frequency_))) return hr;
+    if (pure) {
+      if (FAILED(hr = device->CreateStateBlock(D3DSBT_ALL, &block_))) return hr;
+      return block_ ? block_->Capture() : E_FAIL;
+    }
+    if (FAILED(hr = device->GetFVF(&fvf_))
         || (!fvf_ && FAILED(hr = device->GetVertexDeclaration(&declaration_)))
         || FAILED(hr = device->GetVertexShader(&vs_))
         || FAILED(hr = device->GetPixelShader(&ps_))
         || FAILED(hr = device->GetPixelShaderConstantF(0, constants_, 1))
-        || FAILED(hr = device->GetStreamSource(0, &stream_, &offset_, &stride_))
-        || FAILED(hr = device->GetStreamSourceFreq(0, &frequency_))
         || FAILED(hr = device->GetTextureStageState(0, D3DTSS_TEXCOORDINDEX, &coordinates_))
         || FAILED(hr = device->GetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, &transform_))
         || FAILED(hr = device->GetViewport(&viewport_))
@@ -170,15 +177,17 @@ class DrawState {
         || FAILED(hr = device->SetVertexShader(nullptr))
         || FAILED(hr = device->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1))
         || FAILED(hr = device->SetStreamSourceFreq(0, 1))
-        || (coordinates_ && FAILED(hr = device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0)))
-        || (transform_ && FAILED(hr = device->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE)))
+        || ((block_ || coordinates_) && FAILED(hr = device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0)))
+        || ((block_ || transform_) && FAILED(hr = device->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE)))
         || FAILED(hr = device->SetPixelShader(shader))
         || FAILED(hr = device->SetPixelShaderConstantF(0, range, 1))) return hr;
     for (size_t i = 0; i < render_.size(); ++i) {
-      if (render_[i] != RENDER[i].second && FAILED(hr = device->SetRenderState(RENDER[i].first, RENDER[i].second))) return hr;
+      if ((block_ || render_[i] != RENDER[i].second)
+          && FAILED(hr = device->SetRenderState(RENDER[i].first, RENDER[i].second))) return hr;
     }
     for (size_t i = 0; i < sampler_.size(); ++i) {
-      if (sampler_[i] != SAMPLER[i].second && FAILED(hr = device->SetSamplerState(0, SAMPLER[i].first, SAMPLER[i].second))) return hr;
+      if ((block_ || sampler_[i] != SAMPLER[i].second)
+          && FAILED(hr = device->SetSamplerState(0, SAMPLER[i].first, SAMPLER[i].second))) return hr;
     }
     if (FAILED(hr = device->SetTexture(0, texture))) return hr;
     // D3D9 integer pixel centers. Keep the same row order as StretchRect.
@@ -204,6 +213,15 @@ class DrawState {
       }
     }
     check(device->SetDepthStencilSurface(depth_.Get()));
+    if (block_) {
+      // SetRenderTarget resets the viewport and scissor. Apply the captured
+      // state only after reinstating all original output surfaces.
+      check(block_->Apply());
+      check(device->SetStreamSource(0, stream_.Get(), offset_, stride_));
+      check(device->SetStreamSourceFreq(0, frequency_));
+      check(device->SetTexture(0, texture_.Get()));
+      return result;
+    }
     check(device->SetViewport(&viewport_));
     check(device->SetScissorRect(&scissor_));
     check(fvf_ ? device->SetFVF(fvf_) : device->SetVertexDeclaration(declaration_.Get()));
@@ -239,7 +257,7 @@ class DrawState {
 class Converter {
   Microsoft::WRL::ComPtr<IDirect3DPixelShader9> shader_;
   UINT width_ = 0, height_ = 0, targets_ = 0;
-  bool half_unsupported_ = false;
+  bool half_unsupported_ = false, pure_ = false;
   HRESULT error_ = S_OK;
   ULONGLONG retry_ = 0;
 
@@ -248,8 +266,10 @@ class Converter {
     D3DDEVICE_CREATION_PARAMETERS creation{};
     auto hr = device->GetDeviceCaps(&caps);
     if (FAILED(hr) || FAILED(hr = device->GetCreationParameters(&creation))) return hr;
-    if (caps.PixelShaderVersion < D3DPS_VERSION(3, 0) || !caps.NumSimultaneousRTs || caps.NumSimultaneousRTs > 4
-        || (creation.BehaviorFlags & D3DCREATE_PUREDEVICE)) return DXGI_ERROR_UNSUPPORTED;
+    if (caps.PixelShaderVersion < D3DPS_VERSION(3, 0) || !caps.NumSimultaneousRTs || caps.NumSimultaneousRTs > 4) {
+      return DXGI_ERROR_UNSUPPORTED;
+    }
+    pure_ = (creation.BehaviorFlags & D3DCREATE_PUREDEVICE) != 0;
     if (bytes.size() < 2 * sizeof(DWORD) || bytes.size() % sizeof(DWORD)) return E_INVALIDARG;
     const auto count = bytes.size() / sizeof(DWORD);
     const std::unique_ptr<DWORD[]> code(new (std::nothrow) DWORD[count]);
@@ -285,7 +305,7 @@ class Converter {
     HRESULT hr = S_OK;
     if (!shader_ && FAILED(hr = Initialize(device, bytes))) return fail(hr);
     internal::DrawState state;
-    if (FAILED(hr = state.Save(device, surface.Get(), targets_))) return fail(hr);
+    if (FAILED(hr = state.Save(device, surface.Get(), targets_, pure_))) return fail(hr);
     if (!full_precision && !half_unsupported_) {
       hr = plane.Allocate(device, relay, width_, height_, DXGI_FORMAT_R16_FLOAT);
       if (hr == D3DERR_NOTAVAILABLE || hr == D3DERR_INVALIDCALL || hr == DXGI_ERROR_UNSUPPORTED
