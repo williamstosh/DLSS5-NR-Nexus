@@ -217,7 +217,10 @@ class Interval {
           fields->coverage.Reset();
         }
       }
-      if (need_motion && display != scene::DisplayStatus::UNRELATED) scene::CompleteUnity(context, proof, fields);
+      if (display != scene::DisplayStatus::UNRELATED) {
+        if (need_motion) scene::CompleteUnity(context, proof, fields);
+        scene::CompleteLive(context, displayed, proof, fields, need_motion, need_depth);
+      }
       // An independent D needs a fresh capture next frame. Decide before
       // completion so it cannot turn its own observation off.
       discover_depth = need_depth && (!fields || !fields->depth);
@@ -230,7 +233,7 @@ class Interval {
         const auto* tracker = graph.tracker.get();
         if (tracker && tracker->finished && tracker->depth_source.enabled && tracker->frame.sequence == sequence) {
           const auto& last = tracker->scene.last;
-          trace = {tracker->depth_source.observation, graph.finishes, last.visited, last.partial, last.depth.tied,
+          trace = {tracker->SelectedDepth().observation, graph.finishes, last.visited, last.partial, last.depth.tied,
                    proof.independent_depth != 0, tracker->scene.lastWhy};
         }
 #endif
@@ -262,7 +265,7 @@ class Interval {
     const bool discover = !fields || fields->layout || !fields->shader_generation || discover_depth;
     feed::OnPresent(context, sequence, desc.Width, desc.Height, inputs, generation, displayed, discover,
                     discover ? engine.VerifiedFamily() : feed::MotionFamily::eNone, discover_depth,
-                    need_camera && discover_depth && (!fields || !fields->motion) ? output.device : 0, nullptr, unity);
+                    need_camera && discover_depth && (!fields || !fields->motion) ? output.device : 0, nullptr, unity, need_motion);
     return fields;
   }
 };

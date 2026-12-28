@@ -357,7 +357,7 @@ inline bool CompleteUnity(ID3D11DeviceContext* context, const feed::discovery::D
   }
   feed::AuditedMotion sample;
   if (!source->audit->ObserveScene(context, frame, *source, &sample)
-      || !sample.motion || !sample.coverage || sample.coverage_insufficient) return false;
+      || !sample.motion || !sample.coverage) return false;
   if (!fields) {
     fields.emplace();
     fields->frame = frame;
@@ -368,6 +368,137 @@ inline bool CompleteUnity(ID3D11DeviceContext* context, const feed::discovery::D
   fields->motion = std::move(sample.motion);
   fields->coverage = std::move(sample.coverage);
   fields->discovered_motion = true;
+  return true;
+}
+
+// The two audit entry points share the discovery window. A completed
+// comparison affects future picks. It never invalidates an unrelated
+// plane or prevents a current game/SDK field from being used.
+inline void LiveFeedback(feed::discovery::Tracker& tracker, feed::MotionAudit& audit) noexcept {
+  bridge::MotionFeedback result;
+  if (!audit.TakeFeedback(result)) return;
+  auto& graph = tracker.scene;
+  const auto sequence = result.sequence ? result.sequence : tracker.frame.sequence;
+  if (result.key) graph.feedback.Observe(result.key, false, sequence);
+  if (result.other_rejected) graph.feedback.Observe(result.other_rejected, false, sequence);
+  if (result.accepted_motion) {
+    graph.feedback.Observe(result.accepted_motion, true, sequence);
+    if (tracker.finished && tracker.proof.other_motion == result.accepted_motion) {
+      tracker.velocity.main = result.accepted_motion;
+      tracker.velocity.other = 0;
+    }
+  }
+  if (result.standing_motion) graph.Stands(result.standing_motion, tracker.frame.sequence);
+  if (result.accepted_depth) {
+    graph.feedback.Depth(result.accepted_depth, sequence);
+    // Present comparisons run after CloseStats. A winning probe can
+    // therefore arm the very next frame, without a warm-up gap.
+    if (tracker.finished && tracker.proof.other_depth == result.accepted_depth) {
+      tracker.depth_source.Expect(result.accepted_depth);
+      tracker.next_depth = 0;
+    }
+  }
+}
+
+inline feed::discovery::LiveField LiveDepth(ID3D11DeviceContext* context, feed::discovery::DepthSource& source,
+                                             uint64_t id) noexcept {
+  auto field = source.Field(id);
+  if (!field || field.surface.samples <= 1) return field;
+  // The image audit samples Texture2D. Keep using the real DSV sample
+  // count and direction in the existing nearest-depth resolve.
+  auto& image = source.image;
+  if (!feed::MotionAudit::DecodeDepth(context, image)) return {};
+  feed::ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  field.image = image.normalized;
+  if (FAILED(device->CreateShaderResourceView(field.image.Get(), nullptr, field.view.ReleaseAndGetAddressOf()))) return {};
+  field.reversed = scene_depth::NORMALIZED_INVERTED;
+  field.surface.samples = 1;
+  field.surface.format = field.surface.storage = DXGI_FORMAT_R32_FLOAT;
+  field.surface.width = image.output_width;
+  field.surface.height = image.output_height;
+  field.active = {field.surface.width, field.surface.height};
+  return field;
+}
+
+// live.cpp PrepareLocked audits the source camera picture or, when there
+// is no camera event, the application's displayed image. Only the latter
+// needs this path. No time-domain pass is implied by these candidates.
+inline bool CompleteLive(ID3D11DeviceContext* context, ID3D11Texture2D* displayed,
+                         const feed::discovery::DisplayProof& proof, std::optional<ue4::Fields>& fields,
+                         bool need_motion, bool need_depth) noexcept {
+  const bool vectors = need_motion && proof.motion && (!fields || !fields->motion);
+  const bool compare_depth = need_depth && proof.independent_depth && proof.other_depth;
+  if (!context || !displayed || (!vectors && !compare_depth) || !scene_feed::Enabled()) return false;
+  auto& window = feed::discovery::window;
+  std::lock_guard lock(window.mutex);
+  if (!window.tracker || !window.tracker->finished) return false;
+  auto& tracker = *window.tracker;
+  const auto& frame = tracker.frame;
+  if (frame.sequence != proof.frame.sequence || frame.epoch != proof.frame.epoch
+      || (tracker.audited && tracker.audited == proof.motion && proof.confirmed)) return false;
+
+  auto& source = tracker.velocity;
+  feed::discovery::LivePairs live;
+  if (vectors) {
+    live.motion = source.Field(context, proof.motion);
+    live.other_motion = source.Field(context, proof.other_motion);
+    if (!live.motion && live.other_motion) std::swap(live.motion, live.other_motion);
+  }
+  auto& depth = tracker.SelectedDepth();
+  if (proof.independent_depth) live.depth = LiveDepth(context, depth, proof.independent_depth);
+  if (compare_depth && tracker.probe_depth) live.other_depth = LiveDepth(context, *tracker.probe_depth, proof.other_depth);
+  if (!live.motion && !(live.depth && live.other_depth)) return false;
+
+  D3D11_TEXTURE2D_DESC desc{};
+  displayed->GetDesc(&desc);
+  const auto typed = reshade::api::format_to_default_typed(static_cast<reshade::api::format>(desc.Format));
+  const feed::Surface surface{.id = feed::internal::SurfaceId(displayed), .width = desc.Width, .height = desc.Height,
+                              .format = static_cast<DXGI_FORMAT>(typed), .storage = desc.Format, .kind = feed::Kind::COLOR,
+                              .samples = desc.SampleDesc.Count};
+  const auto color = feed::discovery::ReadPlane(context, surface, displayed, source.color);
+  if (!color) return false;
+  if (!source.audit) {
+    try {
+      source.audit = std::make_shared<feed::MotionAudit>();
+    } catch (const std::bad_alloc&) {
+      return false;
+    }
+  }
+  feed::SceneCameraEvidence camera;
+  if (fields && fields->jitter_known && fields->previous_jitter_known) {
+    camera.phase_known = true;
+    camera.jitter_x = fields->jitter_x;
+    camera.jitter_y = fields->jitter_y;
+    camera.previous_jitter_x = fields->previous_jitter_x;
+    camera.previous_jitter_y = fields->previous_jitter_y;
+  }
+  if (live.depth && live.motion) {
+    auto& image = depth.image;
+    if (!image.camera && image.sample.values) image.sample.Read(context, image.camera);
+    float coefficients[11];
+    // Keep raw depth space for the comparison. The decoder converts
+    // the transform together with its Z plane, exactly once.
+    if (source.camera.Advance(image.camera, true, frame.sequence, frame.sequence - 1, coefficients)) {
+      camera.camera_pair = true;
+      std::copy_n(coefficients, camera.clip_to_previous.size(), camera.clip_to_previous.begin());
+    }
+  }
+  feed::AuditedMotion sample;
+  const bool decoded = source.audit->ObserveLive(context, frame, color, live, &sample, &camera,
+                                                 fields ? fields->width : 0, fields ? fields->height : 0);
+  LiveFeedback(tracker, *source.audit);
+  if (!decoded || !vectors || !sample.motion || !sample.coverage) return false;
+  if (!fields) {
+    fields.emplace();
+    fields->frame = frame;
+    fields->width = sample.width;
+    fields->height = sample.height;
+    fields->jitter_known = false;
+  }
+  fields->motion = std::move(sample.motion);
+  fields->coverage = std::move(sample.coverage);
+  fields->discovered_motion = !sample.camera_fill;
   return true;
 }
 
@@ -393,17 +524,17 @@ inline bool CompleteDepth(ID3D11DeviceContext* context, const feed::discovery::D
   uint32_t width, height;
   {
     std::lock_guard lock(graph.mutex);
-    if (!graph.tracker || !graph.tracker->finished || graph.tracker->depth_source.owner != context
+    if (!graph.tracker || !graph.tracker->finished || graph.tracker->SelectedDepth().owner != context
         || graph.tracker->proof.independent_depth != proof.independent_depth
         || graph.tracker->frame.sequence != frame.sequence || graph.tracker->frame.epoch != frame.epoch
         || graph.tracker->frame.width != frame.width || graph.tracker->frame.height != frame.height) return false;
-    auto& image = graph.tracker->depth_source.image;
+    auto& image = graph.tracker->SelectedDepth().image;
     width = align_to_fields && fields && fields->width ? fields->width : (std::min)(image.active.width, frame.width);
     height = align_to_fields && fields && fields->height ? fields->height : (std::min)(image.active.height, frame.height);
     if (fields && (fields->frame.sequence != frame.sequence || fields->frame.epoch != frame.epoch
                    || fields->frame.width != frame.width || fields->frame.height != frame.height
                    || (fields->depth_id && fields->depth_id != proof.independent_depth))) return false;
-    auto& vertex = graph.tracker->depth_source.vertex;
+    auto& vertex = graph.tracker->SelectedDepth().vertex;
     auto* camera = recover ? vertex.get() : nullptr;
     if (!feed::MotionAudit::DecodeDepth(context, image, width, height, camera, frame.sequence)) return false;
     normalized = image.normalized;
@@ -701,16 +832,29 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     feed::AuditedMotion candidate;
     feed::SceneCameraEvidence camera;
     feed::discovery::DepthImage attachment;
+    feed::discovery::LivePairs live;
     uint64_t selected = 0;
-    if (needs_motion && pass.graph.depth == UINT32_MAX) {
+    {
       // The same pre-clear snapshot and region are available to both
       // the immediate decode and Present. Never retain the game's DSV.
       auto& graph = feed::discovery::window;
       std::lock_guard lock(graph.mutex);
       if (graph.tracker && graph.active.load(std::memory_order_relaxed) == context && !graph.tracker->finished) {
-        auto& source = graph.tracker->depth_source;
-        selected = source.AtTemporalPass(context, 0);
+        auto& tracker = *graph.tracker;
+        auto& source = tracker.depth_source;
+        if (needs_motion && pass.graph.depth == UINT32_MAX) selected = source.AtTemporalPass(context, 0);
         const auto& image = source.image;
+        live.depth.key = selected ? selected : pass.graph.depth < pass.input_count ? pass.inputs[pass.graph.depth].id : 0;
+        if (pass.graph.motion < pass.input_count) {
+          live.motion.key = feed::internal::MotionIdentity(pass)[0];
+        }
+        if (auto& probe = tracker.probe_depth; probe && probe->Selected() != live.depth.key) {
+          live.other_depth = LiveDepth(context, *probe, probe->AtTemporalPass(context, 0));
+        }
+        if (needs_motion) {
+          auto& vectors = tracker.velocity;
+          live.other_motion = vectors.Field(context, vectors.other == live.motion.key ? vectors.main : vectors.other);
+        }
         if (selected && image.samples.Count == 1) {
           attachment.plane = image.plane;
           attachment.active = image.active;
@@ -727,7 +871,15 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       return camera;
     };
     const bool proven = audit.Observe(context, pass, resources, &candidate, reversed, true, observe, needs_motion,
-                                      nullptr, &attachment);
+                                      nullptr, &attachment, &live);
+    {
+      auto& graph = feed::discovery::window;
+      std::lock_guard lock(graph.mutex);
+      if (graph.tracker && graph.active.load(std::memory_order_relaxed) == context) {
+        graph.tracker->audited = candidate.sample_observed ? live.motion.key : 0;
+        LiveFeedback(*graph.tracker, audit);
+      }
+    }
     const std::optional<bool> orientation = candidate.phase_orientation_known
         ? std::optional<bool>(candidate.phase_flipped) : std::nullopt;
     if (!candidate.sample_observed) {

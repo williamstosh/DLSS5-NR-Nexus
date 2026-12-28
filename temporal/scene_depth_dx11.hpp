@@ -164,7 +164,7 @@ class DepthSource {
   }
 
   void CaptureCamera(bool pre_clear) noexcept {
-    image.camera = vertex ? vertex->buffers.Pick(vertex->draws) : bridge::SceneProjection{};
+    image.camera = vertex ? vertex->Bindings().Pick(vertex->draws) : bridge::SceneProjection{};
 #if defined(NR_NEXUS_DEV_CONTROL)
     // A clear ends the draw tally before Present can report it.
     image.camera_evidence = vertex ? vertex->draws.evidence : bridge::camera_vs::Tally::Evidence{};
@@ -172,7 +172,7 @@ class DepthSource {
     image.camera_evidence.selected = static_cast<bool>(image.camera);
 #endif
     if (vertex) {
-      image.sample = vertex->looks.Finish(vertex->buffers, region_.width, region_.height,
+      image.sample = vertex->looks.Finish(vertex->Bindings(), region_.width, region_.height,
                                           static_cast<bool>(image.camera), pre_clear);
 #if defined(NR_NEXUS_DEV_CONTROL)
       vertex->looks.Describe(image.camera_evidence);
@@ -183,6 +183,8 @@ class DepthSource {
  public:
   struct VertexCamera {
     bridge::camera_vs::Observer buffers;
+    bridge::camera_vs::Observer* shared = nullptr;
+    bridge::camera_vs::Observer& Bindings() noexcept { return shared ? *shared : buffers; }
     bridge::camera_vs::Tally draws;
     bridge::camera_vs::Looks11 looks;
 
@@ -246,7 +248,7 @@ class DepthSource {
   // the draw, before another upload or descriptor change can replace it.
   void CameraDraw(ID3D11DeviceContext* context, const Surface& depth) noexcept {
     if (!vertex || depth.id != selected_ || !source_) return;
-    vertex->looks.Draw(context, vertex->buffers, vertex->draws, depth.width, depth.height);
+    vertex->looks.Draw(context, vertex->Bindings(), vertex->draws, depth.width, depth.height);
   }
 
   // A deferred writer has its own constant bindings. The previous
@@ -259,7 +261,19 @@ class DepthSource {
 
   bool NeedsResource() const noexcept { return enabled && !selected_; }
 
-  // At most one game resource is held, only until this frame closes.
+  // One resource per channel. A probe owns its own segment, raw depth
+  // direction, private copy and the camera of that exact draw interval.
+  uint64_t Selected() const noexcept { return selected_; }
+  uint64_t Expected() const noexcept { return expected_; }
+  void Expect(uint64_t key) noexcept { expected_ = key; }
+  LiveField Field(uint64_t key) const noexcept {
+    if (!key || key != selected_ || !copied_) return {};
+    auto plane = surface_;
+    plane.mip = plane.subresource = 0;
+    return {key, plane, image.copy, image.plane, image.active, image.reversed};
+  }
+
+  // Each game reference is dropped when this frame closes.
   // A prediction only controls which surface to copy. It never attests it.
   void Bind(const Surface& depth, ComPtr<ID3D11Texture2D> texture, const Frame& frame) noexcept {
     if (!enabled || selected_ || !depth.id || (expected_ && expected_ != depth.id) || !texture
@@ -316,7 +330,6 @@ class DepthSource {
     if (target != selected_ || !source_) return;
     // A shorter, later segment must not destroy the best pre-clear image.
     // The clear value identifies the next segment, not the saved segment.
-    if (!clear && !discard) invalid_ = true;
     if (current_copy_ && vertex) vertex->looks.Preserve(image.sample);
     if (segments_.EndSegment()) copied_ = current_copy_ || (context && CopyDepth(context, true, shared));
     current_copy_ = false;
@@ -327,13 +340,14 @@ class DepthSource {
 
   uint64_t Finish(ID3D11DeviceContext* context, const depth_policy::DepthUse* uses, size_t count,
                   uint64_t displayed_depth, bool incomplete, uint64_t isolated_depth = 0,
-                  DepthExport available = {}) noexcept {
+                  DepthExport available = {}, uint64_t preferred = 0) noexcept {
     // CloseStats uses the graph as a preference for the depth picker. An
     // opaque post-process can hide the color path after a valid DSV copy.
     const bool predicted = turns_.Turns() && selected_ && picker_.Main();
-    const auto turn = turns_.Update(uses, count, displayed_depth);
+    if (!preferred) preferred = displayed_depth;
+    const auto turn = turns_.Update(uses, count, preferred);
     const bool on_turn = predicted && turn;
-    const auto main = on_turn ? picker_.Main() : picker_.Update(uses, count, displayed_depth);
+    const auto main = on_turn ? picker_.Main() : picker_.Update(uses, count, preferred);
     const auto direct = displayed_depth ? displayed_depth : isolated_depth;
     const auto picked = direct ? direct : (on_turn ? selected_ : main);
     const auto depth = direct || incomplete ? picked : 0;

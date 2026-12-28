@@ -1952,6 +1952,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             && hooks_enabled.load(std::memory_order_acquire) && Dx11NativeRoute() && D3D11OnlySession();
         bool discover = false;
         bool discover_depth = false;
+        bool discover_motion = false;
         bool discover_camera = false;
         scene_feed::dx11::UnityRequest unity;
         auto motion_family = scene_feed::engine::Family::eNone;
@@ -2007,6 +2008,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               complete(saved && saved->dx11_full_sr_output ? saved->Dx11NormalizedFields() : PresentGuideSet::NrFields{});
             }
             discover_depth = need_depth;
+            discover_motion = need_motion;
             discover_camera &= discover_depth;
             if (stream.scene_observing) {
               const auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,
@@ -2024,6 +2026,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                   : std::nullopt;
               if (need_motion && display != sr::scene_dx11::DisplayStatus::UNRELATED
                   && sr::scene_dx11::CompleteUnity(context, proof, fields)) continuous = true;
+              if (display != sr::scene_dx11::DisplayStatus::UNRELATED) {
+                continuous |= sr::scene_dx11::CompleteLive(context, reinterpret_cast<ID3D11Texture2D*>(color.handle),
+                                                           proof, fields, need_motion, discover_depth);
+              }
               if (discover_depth && display != sr::scene_dx11::DisplayStatus::UNRELATED) {
                 bool reconstructed = false;
                 sr::scene_dx11::CompleteDepth(context, proof, fields, nullptr, false, false,
@@ -2109,7 +2115,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             scene_feed::dx11::OnPresent(context, stream.application_sequence, application->region.width,
                                         application->region.height, stream.scene_observing, output.generation,
                                         reinterpret_cast<ID3D11Texture2D*>(color.handle), discover, motion_family, discover_depth,
-                                        discover_camera ? output.device : 0, queue, unity);
+                                        discover_camera ? output.device : 0, queue, unity, discover_motion);
           } else if (observe && !peer) {
             scene_feed::dx11::Reset(context, queue);
           }

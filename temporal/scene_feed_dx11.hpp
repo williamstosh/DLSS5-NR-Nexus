@@ -321,7 +321,7 @@ inline discovery::DisplayProof FinishGraph(ID3D11DeviceContext* context, uint64_
 inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t width, uint32_t height,
                       bool observe, uint64_t epoch = 0, ID3D11Texture2D* displayed = nullptr, bool discover = false,
                       MotionFamily family = MotionFamily::eNone, bool discover_depth = false, uint64_t camera_device = 0,
-                      reshade::api::command_queue* queue = nullptr, UnityRequest unity = {}) {
+                      reshade::api::command_queue* queue = nullptr, UnityRequest unity = {}, bool discover_motion = false) {
   const auto generation = scene_feed::Generation();
   if (!scene_feed::Enabled() || context == nullptr || width == 0 || height == 0 || frame == UINT64_MAX
       || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
@@ -343,7 +343,7 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
     // A verified pass can stop discovery and drop its family hint without changing the source or its constant ranges.
     const bool same_graph = continuous && previous.family == next.frame.family;
     next.tracing = discovery::Advance(context, next.frame, displayed, next.discover, same_graph, &next.reuse_views,
-                                      discover_depth, camera_device, unity);
+                                      discover_depth, camera_device, unity, discover_motion);
   }
   bool track_constants = next.observer != nullptr && next.filter.Restricted();
   bool keep_ranges = continuous && track_constants && state.current.observer == next.observer;
@@ -357,9 +357,9 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
   }
 #endif
   internal::constants.Begin(track_constants ? context : nullptr, keep_ranges);
-  // Bridge already owns its context callback. Only the in-process DX11
-  // path supplies a queue, and only while it needs missing scene depth.
-  next.discard = queue && next.discover && discover_depth;
+  // The same official-host notification covers a discarded DSV or
+  // velocity RTV. Bridge already owns its context callback.
+  next.discard = queue && next.discover && (discover_depth || discover_motion);
   const bool attach = next.discard && (!continuous || !state.current.discard);
   const bool detach = queue && !next.discard && state.current.discard;
   state.current = next;

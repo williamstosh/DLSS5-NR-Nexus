@@ -15,6 +15,7 @@
 #include "scene_inputs_dx11.hpp"
 #include "scene_depth_dx11.hpp"
 #include "scene_unity_dx11.hpp"
+#include "scene_candidates_dx11.hpp"
 #include "scene_family_dx11.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/creation_policy.h"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
@@ -40,6 +41,7 @@ struct Use {
   bool live_depth = false, with_color = false;
   graph::Id partner = 0;
   policy::DepthUse attachment;
+  uint32_t kept_rank = 0, kept_draws = 0;
 
   uint64_t Key() const noexcept { return partner ? std::min(id, partner) : id; }
 };
@@ -198,6 +200,7 @@ struct DisplayProof {
   graph::Id color_id = 0, history_id = 0, output_id = 0;
   bool confirmed = false;
   uint64_t independent_depth = 0;
+  uint64_t other_depth = 0, motion = 0, other_motion = 0;
   ComPtr<ID3D11Texture2D> before_ui;
   bool unity_motion = false;
   uint32_t scale_pass = 0, scene_width = 0, scene_height = 0;
@@ -306,6 +309,29 @@ class Tracker {
   bool finished = false;
   DisplayProof proof;
   DepthSource depth_source;
+  std::unique_ptr<DepthSource> probe_depth;
+  uint64_t next_depth = 0;
+  MotionCandidates velocity;
+  uint64_t audited = 0;
+
+  DepthSource& SelectedDepth() noexcept {
+    return probe_depth && proof.independent_depth == probe_depth->Selected() ? *probe_depth : depth_source;
+  }
+
+  const DepthSource& SelectedDepth() const noexcept {
+    return probe_depth && proof.independent_depth == probe_depth->Selected() ? *probe_depth : depth_source;
+  }
+
+  void BindDepth(const Surface& surface, const ComPtr<ID3D11Texture2D>& texture) noexcept {
+    depth_source.Bind(surface, texture, frame);
+    if (probe_depth && depth_source.Selected() != surface.id) probe_depth->Bind(surface, texture, frame);
+  }
+
+  void EndDepth(ID3D11DeviceContext* context, uint64_t target, const float* clear, bool discard,
+                ID3D11Texture2D* saved) noexcept {
+    depth_source.Overwrite(context, target, clear, discard, saved);
+    if (probe_depth) probe_depth->Overwrite(context, target, clear, discard, saved);
+  }
   std::unique_ptr<UnitySceneSource> unity;
 
   void CaptureUnity(ID3D11DeviceContext* context) noexcept {
@@ -321,8 +347,22 @@ class Tracker {
   ProbeSummary summary;
 #endif
 
-  void Begin(Frame next, bool need_depth = false, bool need_camera = false) noexcept {
+  void Begin(Frame next, bool need_depth = false, bool need_camera = false, bool need_motion = false) noexcept {
     depth_source.Begin(need_depth, need_camera);
+    velocity.Begin(need_motion);
+    audited = 0;
+    if (!need_depth || !next_depth || next_depth == depth_source.Expected()) {
+      probe_depth.reset();
+    } else {
+      if (!probe_depth) probe_depth.reset(new (std::nothrow) DepthSource{});
+      if (probe_depth) {
+        probe_depth->Begin(true, need_camera);
+        probe_depth->Expect(next_depth);
+        // One GPU/CPU constant mirror, two independent draw tallies.
+        if (probe_depth->vertex && depth_source.vertex) probe_depth->vertex->shared = &depth_source.vertex->buffers;
+      }
+    }
+    next_depth = 0;
     depth_visible = false;
     if (!finished || frame.epoch != next.epoch || frame.sequence + 1 != next.sequence
         || frame.width != next.width || frame.height != next.height || scene.last.incomplete) {
@@ -375,9 +415,10 @@ class Tracker {
           use->live_depth = true;
           use->with_color |= bindings.color_bound || step.writes > 1;
         }
-        depth_source.Draw(depth, count, use->direction, !use->conflicting,
-                          {.width = use->width, .height = use->height,
-                           .part = use->width != depth.width || use->height != depth.height, .x = use->x, .y = use->y});
+        const policy::SceneRegion region{use->width, use->height,
+                                         use->width != depth.width || use->height != depth.height, use->x, use->y};
+        depth_source.Draw(depth, count, use->direction, !use->conflicting, region);
+        if (probe_depth) probe_depth->Draw(depth, count, use->direction, !use->conflicting, region);
       }
     }
     scene.trace.Record(step);
@@ -394,6 +435,12 @@ class Tracker {
     // A later clear removes the active binding history. An earlier saved
     // segment can still be linked to the color the application displayed.
     next.attachment = use->attachment;
+    // A frame-ending clear is common. Keep the draw vote even before
+    // selection, or a target cleared every frame could never be learned.
+    if (velocity.enabled && (use->rank || use->kept_rank)) {
+      next.kept_rank = use->rank ? use->rank : use->kept_rank;
+      next.kept_draws = std::max(use->draws, use->kept_draws);
+    }
     next.with_color = use->with_color;
     if (clear_depth) next.direction = scene_depth::FromClear(*clear_depth, use->direction);
     *use = next;
@@ -668,7 +715,8 @@ class Tracker {
     candidates = 0;
     for (const auto& use : writes_[current_].table) {
       const bool attachment = use.live_depth || use.attachment.draws >= policy::kMinSceneDraws;
-      if (!attachment && (!use.id || !use.draws || (!use.depth && !use.rank))) continue;
+      const auto retained = use.kept_draws;
+      if (!attachment && !retained && (!use.id || !use.draws || (!use.depth && !use.rank))) continue;
       if (!attachment && !use.depth && ::scene_feed::engine_motion::FromTemporalPass(frame.family) && !use.partner) continue;
       if (candidates == pool.size()) {
         standalone = 0;
@@ -684,7 +732,9 @@ class Tracker {
           }
         }
       }
-      pool[candidates++] = {use.id, use.Key(), !use.depth && !attachment, std::max(use.draws, use.attachment.draws), use.rank};
+      pool[candidates++] = {use.id, use.Key(), !use.depth && !attachment,
+                            std::max(retained, std::max(use.draws, use.attachment.draws)),
+                            use.rank ? use.rank : use.kept_rank};
     }
     if (unity) {
       unity->Finish(scene.trace, displayed);
@@ -703,25 +753,50 @@ class Tracker {
     FollowHistories(displayed, pool.data());
     scene.Finish(displayed, pool.data(), candidates, frame.sequence);
     const auto& last = scene.last;
+    velocity.Finish(scene, pool.data(), candidates, frame.sequence);
+    if (velocity.main && displayed) {
+      proof.frame = frame;
+      proof.motion = velocity.main;
+      proof.other_motion = velocity.other;
+    }
     if (depth_source.enabled && context) {
       // A complete path can exclude a different output. A gap in a
       // later shader does not undo the depth pick for this frame.
       uint64_t visible = 0;
       if (displayed && !last.incomplete) {
+        const auto preferred = scene.Preferred(false, frame.sequence);
+        const bool compared = preferred && scene.feedback.Verified(false, frame.sequence) == preferred;
+        const auto linked = compared || scene.DepthFits(preferred) ? preferred : last.depth.Winner();
         for (size_t i = 0; i < depth_count; ++i) {
-          if (depths[i].key == last.depth.Winner()) visible = depths[i].key;
+          const auto key = depths[i].key;
+          if (key == linked || (!linked && key == depth_source.Selected() && scene.DepthFits(key))) visible = key;
         }
       }
       // Color can be uploaded independently. A single full-size depth
       // pass without any color binding has no edge into the color graph.
       if (!displayed || local_depths != 1 || last.HasLinks(false)) standalone = 0;
       proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible,
-                                                    displayed && last.incomplete, standalone, available);
+                                                    displayed && last.incomplete, standalone, available,
+                                                    scene.Preferred(false, frame.sequence));
+      // CloseStats, Capture and Discovery::Alternative. A burst compares
+      // one other linked plane, with its own direction, on this same frame.
+      // A camera with a rotating set of DSVs must not compete with itself.
+      const auto main = proof.independent_depth ? proof.independent_depth : depth_source.Expected();
+      next_depth = scene.Alternative(pool.data(), candidates, false, main, frame.sequence);
+      if (probe_depth) {
+        const auto probe = probe_depth->Selected();
+        const auto candidate = probe && displayed && (!last.HasLinks(false) || last.Linked(probe)) ? probe : 0;
+        const auto saved = probe_depth->Finish(context, depths.data(), depth_count, candidate, false);
+        if (!proof.independent_depth && saved && (!available.texture || saved == visible)
+            && (!visible || saved == visible)) proof.independent_depth = saved;
+        else if (saved != proof.independent_depth) proof.other_depth = saved;
+      }
       depth_visible = proof.independent_depth || depth_source.following || available.texture;
       if (proof.independent_depth) {
         proof.frame = frame;
-        proof.scene_width = depth_source.image.active.width;
-        proof.scene_height = depth_source.image.active.height;
+        const auto& image = SelectedDepth().image;
+        proof.scene_width = image.active.width;
+        proof.scene_height = image.active.height;
       }
     }
     proof.confirmed = accepted && displayed && !last.incomplete && last.temporal == 1
@@ -916,7 +991,10 @@ class Tracker {
         ? 0 : policy::VelocityRank(target.format);
     use->partner = 0;
     use->depth = depth;
-    if (!depth) return;
+    if (!depth) {
+      if (use->rank) velocity.Draw(target, draws, viewport);
+      return;
+    }
     const bool creation = frame.family == MotionFamily::eCreation;
     const auto width = creation ? ::scene_feed::creation_policy::WholePart(viewport.Width) : viewport.Width;
     const auto height = creation ? ::scene_feed::creation_policy::WholePart(viewport.Height) : viewport.Height;
@@ -938,9 +1016,12 @@ class Tracker {
 
 struct Window {
   static constexpr uint32_t TARGETS = 1, VIEWPORT = 2, DEPTH_STATE = 4, ALL = TARGETS | VIEWPORT | DEPTH_STATE;
-  std::atomic_bool watch_depth{false};
+  std::atomic_bool watch_depth{false}, watch_motion{false};
+  bool Watching() const noexcept {
+    return watch_depth.load(std::memory_order_relaxed) || watch_motion.load(std::memory_order_relaxed);
+  }
   std::atomic_uint64_t camera_device{0};
-  bool depth_requested = false, delivered_depth = false;
+  bool depth_requested = false, delivered_depth = false, motion_requested = false;
   std::atomic<ID3D11DeviceContext*> resume_depth{nullptr};
   std::mutex mutex;
   std::unique_ptr<Tracker> tracker;
@@ -969,6 +1050,7 @@ struct Window {
     if (tracker->finished) return tracker->Finish(id);
     const auto context = active.exchange(nullptr, std::memory_order_acq_rel);
     watch_depth.store(false, std::memory_order_relaxed);
+    watch_motion.store(false, std::memory_order_relaxed);
     camera_device.store(0, std::memory_order_release);
     Flush();
     const auto proof = tracker->Finish(id, context, available);
@@ -983,6 +1065,7 @@ struct Window {
   void Stop() noexcept {
     active.store(nullptr, std::memory_order_release);
     watch_depth.store(false, std::memory_order_relaxed);
+    watch_motion.store(false, std::memory_order_relaxed);
     camera_device.store(0, std::memory_order_release);
     resume_depth.store(nullptr, std::memory_order_release);
     delivered_depth = false;
@@ -1015,9 +1098,10 @@ inline bool Start(ID3D11DeviceContext* context, Frame next, bool* reuse, bool ne
     window.tracker.reset(new (std::nothrow) Tracker{});
     if (!window.tracker) return false;
   }
-  window.tracker->Begin(next, need_depth, camera_device != 0);
+  window.tracker->Begin(next, need_depth, camera_device != 0, window.motion_requested);
   if (window.tracker->depth_source.vertex) window.camera_device.store(camera_device, std::memory_order_release);
   window.watch_depth.store(need_depth, std::memory_order_relaxed);
+  window.watch_motion.store(window.motion_requested, std::memory_order_relaxed);
   ++window.windows;
   // Continue tracing every displayed image, including the shader, binding
   // identities and history. Periodically re-read even immutable descriptions.
@@ -1031,7 +1115,7 @@ inline bool Start(ID3D11DeviceContext* context, Frame next, bool* reuse, bool ne
 // Unsupported scenes pay for short contiguous runs with a bounded retry.
 inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* displayed,
                     bool requested, bool continuous, bool* reuse, bool need_depth = false, uint64_t camera_device = 0,
-                    UnityRequest unity = {}) noexcept {
+                    UnityRequest unity = {}, bool need_motion = false) noexcept {
   std::lock_guard lock(window.mutex);
   *reuse = false;
   if (!requested || !displayed || !continuous || !next.epoch) {
@@ -1042,12 +1126,14 @@ inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* d
   // A depth request can arrive while the motion search is cooling down.
   // Count only completed intervals that actually had this reader.
   const bool start_depth = need_depth && !window.depth_requested;
+  const bool start_motion = need_motion && !window.motion_requested;
   window.depth_requested = need_depth;
+  window.motion_requested = need_motion;
   if (!need_depth) {
     window.resume_depth.store(nullptr, std::memory_order_release);
     window.delivered_depth = false;
   }
-  if (start_depth || unity.owner) window.pause = 0;
+  if (start_depth || start_motion || unity.owner) window.pause = 0;
   if (window.pause) {
     --window.pause;
     return false;
@@ -1058,7 +1144,7 @@ inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* d
     if (start_depth || unity.owner) {
       window.misses = 0;
     } else if ((window.tracker->proof.confirmed && window.tracker->scene.Layout())
-               || window.tracker->depth_visible) {
+               || window.tracker->depth_visible || window.tracker->proof.motion) {
       window.misses = 0;
       ++window.stable;
     } else {
@@ -1114,6 +1200,10 @@ inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& r
       preserves |= active.BlendEnable || (active.RenderTargetWriteMask & 7u) != 7u;
     }
   }
+  auto& vectors = window.tracker->velocity;
+  if (vectors.enabled && resources) {
+    for (uint32_t i = 0; i < pass->output_count; ++i) vectors.Bind(pass->outputs[i], resources->outputs[i]);
+  }
   window.tracker->Record(pass, preserves, &reader);
   if (resources) window.tracker->ScaleDraw(context, *pass, *resources);
   if (pass->graph.temporal) ++window.probes;
@@ -1127,7 +1217,8 @@ inline ID3D11DeviceContext* Current(reshade::api::command_list* list) noexcept {
 }
 
 inline void ReadTargets(ID3D11DeviceContext* context, ViewReader& reader, const Frame& frame,
-                        Geometry& binding, ComPtr<ID3D11Texture2D>* texture, UnitySceneSource* unity = nullptr) noexcept {
+                        Geometry& binding, ComPtr<ID3D11Texture2D>* texture, UnitySceneSource* unity = nullptr,
+                        MotionCandidates* vectors = nullptr) noexcept {
   binding.colors = {};
   binding.depth = {};
   binding.color_bound = false;
@@ -1140,9 +1231,17 @@ inline void ReadTargets(ID3D11DeviceContext* context, ViewReader& reader, const 
     if (!view) continue;
     binding.color_bound = true;
     ComPtr<ID3D11Texture2D> written;
-    if (reader.Read<D3D11_RENDER_TARGET_VIEW_DESC>(view.Get(), D3D11_RTV_DIMENSION_TEXTURE2D, frame, i,
-          &binding.colors[i], unity && !unity->seen ? std::addressof(written) : nullptr) && written) {
-      unity->Target(binding.colors[i], written);
+    const bool camera = unity && !unity->seen;
+    if (!reader.Read<D3D11_RENDER_TARGET_VIEW_DESC>(view.Get(), D3D11_RTV_DIMENSION_TEXTURE2D, frame, i,
+          &binding.colors[i], camera ? std::addressof(written) : nullptr)) continue;
+    if (camera && written) unity->Target(binding.colors[i], written);
+    if (vectors && vectors->enabled && policy::VelocityRank(binding.colors[i].format)) {
+      if (!written) {
+        ComPtr<ID3D11Resource> resource;
+        view->GetResource(&resource);
+        if (resource) resource.As(&written);
+      }
+      vectors->Bind(binding.colors[i], written);
     }
   }
   if (depth && !reader.Read<D3D11_DEPTH_STENCIL_VIEW_DESC>(depth.Get(), D3D11_DSV_DIMENSION_TEXTURE2D,
@@ -1165,17 +1264,19 @@ inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) 
     if (dirty & Window::TARGETS) {
       auto& source = window.tracker->depth_source;
       ComPtr<ID3D11Texture2D> texture;
-      ReadTargets(context, window.reader, window.tracker->frame, binding,
-                  source.NeedsResource() ? std::addressof(texture) : nullptr, window.tracker->unity.get());
+      auto& probe = window.tracker->probe_depth;
+      const bool bind = source.NeedsResource() || (probe && probe->NeedsResource());
+      ReadTargets(context, window.reader, window.tracker->frame, binding, bind ? std::addressof(texture) : nullptr,
+                  window.tracker->unity.get(), &window.tracker->velocity);
       ++window.target_queries;
-      if (texture) source.Bind(binding.depth, std::move(texture), window.tracker->frame);
+      if (texture) window.tracker->BindDepth(binding.depth, texture);
     }
     if (dirty & (Window::TARGETS | Window::DEPTH_STATE)) {
       binding.depth_writable = false;
       binding.depth_reversed = binding.depth.id && window.tracker->depth_source.enabled
                                    ? DepthWriteDirection(context, binding.depth_writable) : std::nullopt;
     }
-    if (binding.depth.id && window.need_viewport) {
+    if ((binding.depth.id || window.tracker->velocity.enabled) && window.need_viewport) {
       UINT count = 1;
       context->RSGetViewports(&count, &binding.viewport);
       ++window.viewport_queries;
@@ -1183,7 +1284,10 @@ inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) 
       if (count != 1) binding.viewport = {};
     }
   }
-  if (window.bindings.depth_writable) window.tracker->depth_source.CameraDraw(context, window.bindings.depth);
+  if (window.bindings.depth_writable) {
+    window.tracker->depth_source.CameraDraw(context, window.bindings.depth);
+    if (auto& probe = window.tracker->probe_depth) probe->CameraDraw(context, window.bindings.depth);
+  }
   if (!depth_only) {
     ++window.draws;
   } else if (window.bindings.depth_writable) {
@@ -1374,8 +1478,9 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
       const auto& target = note.targets.depth;
       if (note.draws) {
         if (note.texture && note.targets.depth_writable) {
-          depth.Bind(target, note.texture, tracker.frame);
+          tracker.BindDepth(target, note.texture);
           depth.ListDraw(target);
+          if (tracker.probe_depth) tracker.probe_depth->ListDraw(target);
         }
         tracker.Draw(note.targets, note.draws);
       } else {
@@ -1383,7 +1488,7 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
         // A failed save cannot be replaced by a read of the old contents
         // before this command list executes.
         auto* recorder = note.drawn_here && !note.texture ? nullptr : context;
-        depth.Overwrite(recorder, target.id, clear, false, note.texture.Get());
+        tracker.EndDepth(recorder, target.id, clear, false, note.texture.Get());
         tracker.Transfer(target.id, note.source, note.kind, clear);
       }
     }
@@ -1476,34 +1581,44 @@ inline void Transfer(ID3D11DeviceContext* context, ID3D11Resource* dst, ID3D11Re
   if (type != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return;
   D3D11_TEXTURE2D_DESC target{};
   static_cast<ID3D11Texture2D*>(dst)->GetDesc(&target);
-  if (region.discard && !(target.BindFlags & D3D11_BIND_DEPTH_STENCIL)) return;
+  if (region.discard && !(target.BindFlags & (D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_RENDER_TARGET
+                                               | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE))) return;
   std::lock_guard lock(window.mutex);
   if (!window.tracker || context != window.active.load(std::memory_order_relaxed)) return;
   const auto& frame = window.tracker->frame;
-  auto& depth = window.tracker->depth_source;
-  if (region.whole) region.source = region.target = depth.Subresource(dst);
-  const auto mip = region.target % target.MipLevels;
-  if (region.slices > 1) {
-    const auto selected = depth.Subresource(dst);
-    if (selected >= region.target && selected % target.MipLevels == mip
-        && (selected - region.target) / target.MipLevels < region.slices) {
-      region.target = selected;
-    }
-  }
-  const auto width = std::max(1u, target.Width >> mip);
-  const auto height = std::max(1u, target.Height >> mip);
-  if (!policy::SceneSized(width, height, frame.width, frame.height)) return;
   window.Flush();
-  if (src) {
-    src->GetType(&type);
-    D3D11_TEXTURE2D_DESC input{};
-    if (type == D3D11_RESOURCE_DIMENSION_TEXTURE2D) static_cast<ID3D11Texture2D*>(src)->GetDesc(&input);
-    if (!input.MipLevels || width != std::max(1u, input.Width >> (region.source % input.MipLevels))
-        || height != std::max(1u, input.Height >> (region.source % input.MipLevels))) src = nullptr;
-  }
-  const auto destination = internal::SurfaceId(dst, region.target);
-  depth.Overwrite(context, destination, clear_depth, region.discard, region.saved);
-  window.tracker->Transfer(destination, internal::SurfaceId(src, region.source), src ? kind : graph::Kind::Clear, clear_depth);
+  const auto changed = [&](UINT index) {
+    const auto mip = index % target.MipLevels;
+    const auto width = std::max(1u, target.Width >> mip);
+    const auto height = std::max(1u, target.Height >> mip);
+    if (!policy::SceneSized(width, height, frame.width, frame.height)) return;
+    const auto from = region.whole ? index : region.source;
+    auto* input_resource = src;
+    if (src) {
+      D3D11_TEXTURE2D_DESC input{};
+      src->GetType(&type);
+      if (type == D3D11_RESOURCE_DIMENSION_TEXTURE2D) static_cast<ID3D11Texture2D*>(src)->GetDesc(&input);
+      if (!input.MipLevels || width != std::max(1u, input.Width >> (from % input.MipLevels))
+          || height != std::max(1u, input.Height >> (from % input.MipLevels))) input_resource = nullptr;
+    }
+    const auto destination = internal::SurfaceId(dst, index);
+    window.tracker->EndDepth(context, destination, clear_depth, region.discard, region.saved);
+    window.tracker->velocity.Overwrite(context, destination);
+    window.tracker->Transfer(destination, internal::SurfaceId(input_resource, from),
+                             input_resource ? kind : graph::Kind::Clear, clear_depth);
+  };
+  changed(region.target);
+  if (!region.whole && region.slices == 1) return;
+  // A view can span both picks, or an entire resource can be discarded.
+  // Visit only the observed subresources besides the first slice.
+  const auto affected = [&](UINT index) {
+    if (index != region.target && (region.whole || (index >= region.target
+        && (index - region.target) % target.MipLevels == 0
+        && (index - region.target) / target.MipLevels < region.slices))) changed(index);
+  };
+  affected(window.tracker->depth_source.Subresource(dst));
+  if (auto& probe = window.tracker->probe_depth) affected(probe->Subresource(dst));
+  window.tracker->velocity.AtResource(dst, affected);
 }
 inline void ObserveTransfer(api::command_list* list, ID3D11Resource* dst, ID3D11Resource* src, graph::Kind kind,
                             TransferRegion region = {}) noexcept {
@@ -1549,12 +1664,40 @@ inline bool OnResolve(api::command_list* list, api::resource src, uint32_t sourc
                   graph::Kind::Resolve, {.source = source, .target = target});
   return false;
 }
+inline TransferRegion ColorRegion(ID3D11Resource* resource, ID3D11View* view) noexcept {
+  ComPtr<ID3D11RenderTargetView> rtv;
+  ComPtr<ID3D11UnorderedAccessView> uav;
+  TargetView target;
+  if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&rtv)))) {
+    D3D11_RENDER_TARGET_VIEW_DESC desc{};
+    rtv->GetDesc(&desc);
+    if (!target.Read(desc)) return {};
+    if (desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY) target.count = desc.Texture2DArray.ArraySize;
+  } else if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&uav)))) {
+    D3D11_UNORDERED_ACCESS_VIEW_DESC desc{};
+    uav->GetDesc(&desc);
+    if (desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2DARRAY) {
+      target.mip = desc.Texture2DArray.MipSlice;
+      target.slice = desc.Texture2DArray.FirstArraySlice;
+      target.count = desc.Texture2DArray.ArraySize;
+    } else if (desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2D) {
+      target.mip = desc.Texture2D.MipSlice;
+    } else return {};
+  } else {
+    return {.whole = true};
+  }
+  D3D11_TEXTURE2D_DESC desc{};
+  static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
+  return {.target = D3D11CalcSubresource(target.mip, target.slice, desc.MipLevels), .slices = target.count};
+}
+
 inline bool Clear(api::command_list* list, api::resource_view view) noexcept {
   if (view.handle && (Current(list) || window.watch_depth.load(std::memory_order_relaxed))) {
     if (!list || list->get_device()->get_api() != api::device_api::d3d11) return false;
     ComPtr<ID3D11Resource> resource;
-    reinterpret_cast<ID3D11View*>(static_cast<uintptr_t>(view.handle))->GetResource(&resource);
-    ObserveTransfer(list, resource.Get(), nullptr, graph::Kind::Clear);
+    auto* target = reinterpret_cast<ID3D11View*>(static_cast<uintptr_t>(view.handle));
+    target->GetResource(&resource);
+    ObserveTransfer(list, resource.Get(), nullptr, graph::Kind::Clear, ColorRegion(resource.Get(), target));
   }
   return false;
 }
@@ -1593,7 +1736,7 @@ inline bool OnClearDepth(api::command_list* list, api::resource_view view, const
 }
 
 inline void OnDiscard(api::command_queue* queue, ID3D11Resource* resource, ID3D11View* view) noexcept {
-  if (!window.watch_depth.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return;
+  if (!window.Watching() || !scene_feed::Enabled()) return;
   auto* context = Current(queue->get_immediate_command_list());
   if (!context) return;
   if (!resource) {
@@ -1605,7 +1748,13 @@ inline void OnDiscard(api::command_queue* queue, ID3D11Resource* resource, ID3D1
     return;
   }
   ComPtr<ID3D11DepthStencilView> dsv;
-  if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&dsv)))) EndDepthSegment(context, dsv.Get(), nullptr, true);
+  if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&dsv)))) {
+    EndDepthSegment(context, dsv.Get(), nullptr, true);
+  } else {
+    auto region = ColorRegion(resource, view);
+    region.discard = true;
+    Transfer(context, resource, nullptr, graph::Kind::Clear, nullptr, region);
+  }
 }
 
 inline bool OnClearColor(api::command_list* list, api::resource_view view, const float*, uint32_t, const api::rect*) noexcept {

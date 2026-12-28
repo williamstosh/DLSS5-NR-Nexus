@@ -143,7 +143,7 @@ struct SceneCopy {
   ComPtr<ID3D11ShaderResourceView> view;
 
   bool Save(ID3D11DeviceContext* context, const Surface& surface, ID3D11Texture2D* texture) noexcept {
-    if (!texture || surface.mip || surface.subresource || surface.samples != 1) return false;
+    if (!texture || surface.samples != 1) return false;
     if (!view || source.width != surface.width || source.height != surface.height
         || source.storage != surface.storage || source.format != surface.format) {
       ComPtr<ID3D11Device> device;
@@ -156,7 +156,7 @@ struct SceneCopy {
       if (FAILED(device->CreateTexture2D(&desc, nullptr, image.ReleaseAndGetAddressOf()))
           || FAILED(device->CreateShaderResourceView(image.Get(), &srv, &view))) return false;
     }
-    CopyWhole(context, image.Get(), texture, 0);
+    CopyWhole(context, image.Get(), texture, surface.subresource);
     source = surface;
     return true;
   }

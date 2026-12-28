@@ -358,6 +358,98 @@ bool Observe(ID3D11DeviceContext*, const Pass& pass, const Resources& resources)
   return false;
 }
 
+void CheckAlternatives(ID3D11Device* device, ID3D11DeviceContext* context) {
+  namespace policy = discovery::policy;
+  const auto texture = [&](DXGI_FORMAT format, UINT bind) {
+    D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+                              .Format = format, .SampleDesc = {1, 0}, .BindFlags = bind};
+    ComPtr<ID3D11Texture2D> result;
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &result)), "candidate plane");
+    return result;
+  };
+  const auto read = [&](const discovery::LiveField& field) {
+    Check(field && field.image && field.surface.samples == 1, "candidate was saved");
+    D3D11_TEXTURE2D_DESC desc{};
+    field.image->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> copy;
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &copy)), "readback surface");
+    context->CopyResource(copy.Get(), field.image.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(SUCCEEDED(context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "candidate readback");
+    const float value = *static_cast<const float*>(mapped.pData);
+    context->Unmap(copy.Get(), 0);
+    return value;
+  };
+  ComPtr<ID3D11Texture2D> z[2], m[2];
+  ComPtr<ID3D11RenderTargetView> rt[2];
+  ComPtr<ID3D11DepthStencilView> ds[2];
+  discovery::Geometry draws[2];
+  for (UINT i = 0; i < 2; ++i) {
+    z[i] = texture(DXGI_FORMAT_D32_FLOAT, D3D11_BIND_DEPTH_STENCIL);
+    m[i] = texture(DXGI_FORMAT_R32G32_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+    Check(SUCCEEDED(device->CreateRenderTargetView(m[i].Get(), nullptr, &rt[i]))
+          && SUCCEEDED(device->CreateDepthStencilView(z[i].Get(), nullptr, &ds[i])), "candidate targets");
+    auto& draw = draws[i];
+    draw.depth = {.id = internal::SurfaceId(z[i].Get()), .width = WIDTH, .height = HEIGHT,
+                  .format = DXGI_FORMAT_D32_FLOAT, .storage = DXGI_FORMAT_D32_FLOAT, .depth_stencil = true};
+    draw.colors[0] = {.id = internal::SurfaceId(m[i].Get()), .width = WIDTH, .height = HEIGHT,
+                      .format = DXGI_FORMAT_R32G32_FLOAT, .storage = DXGI_FORMAT_R32G32_FLOAT, .kind = Kind::MOTION};
+    draw.viewport = {.Width = WIDTH, .Height = HEIGHT, .MaxDepth = 1};
+    draw.depth_writable = true;
+    draw.depth_reversed = i != 0;
+  }
+  discovery::Tracker tracker;
+  for (UINT n = 1; n <= 3; ++n) {
+    tracker.Begin({n, 17, WIDTH, HEIGHT}, true, false, true);
+    for (UINT i = 0; i < 2; ++i) {
+      const auto& draw = draws[i];
+      const float color[] = {float(10 * n + i), 1, 0, 0};
+      context->ClearRenderTargetView(rt[i].Get(), color);
+      context->ClearDepthStencilView(ds[i].Get(), D3D11_CLEAR_DEPTH, float(2 * n + i) / 8, 0);
+      tracker.BindDepth(draw.depth, z[i]);
+      tracker.velocity.Bind(draw.colors[0], m[i]);
+      tracker.Draw(draw, policy::kMinSceneDraws + 2 - i);
+      if (n == 3) continue;
+      const float empty[4]{};
+      tracker.velocity.Overwrite(context, draw.colors[0].id);
+      tracker.Transfer(draw.colors[0].id, 0, Operation::Clear);
+      tracker.EndDepth(context, draw.depth.id, empty, false, nullptr);
+      tracker.Transfer(draw.depth.id, 0, Operation::Clear, empty);
+      context->ClearRenderTargetView(rt[i].Get(), empty);
+      context->ClearDepthStencilView(ds[i].Get(), D3D11_CLEAR_DEPTH, 0, 0);
+    }
+    tracker.scene.trace.Invalidate("opaque_post");
+    const auto result = tracker.Finish(10001, context);
+    const auto i = n == 3 ? 1 : 0;
+    Check(result.motion == draws[i].colors[0].id && result.independent_depth == draws[i].depth.id,
+          "independent primary choices and auditor promotion");
+    const auto live = tracker.velocity.Field(context, result.motion);
+    if (n == 1) {
+      Check(!live && result.other_motion, "learn velocity even when every frame ends in a clear");
+      continue;
+    }
+    Check(read(live) == float(10 * n + i) && (live.image == m[i]) == (n != 2), "only save M across an overwrite");
+    if (n == 2) {
+      Check(result.other_motion == draws[1].colors[0].id && result.other_depth == draws[1].depth.id,
+            "both alternatives survive a clear on the same frame");
+      const auto main = tracker.SelectedDepth().Field(result.independent_depth);
+      const auto other = tracker.probe_depth->Field(result.other_depth);
+      Check(read(main) == .5f && read(other) == .625f && main.reversed == false && other.reversed == true,
+            "depth snapshots retain their own values and original Z directions");
+      Check(read(tracker.velocity.Field(context, result.other_motion)) == 21.f, "other velocity did not alias the main");
+      tracker.scene.feedback.Observe(result.other_motion, true, n);
+      tracker.scene.feedback.Depth(result.other_depth, n);
+      tracker.depth_source.Expect(result.other_depth);
+    }
+    if (n == 3) Check(!result.other_motion && !tracker.next_depth, "proof suspends probe capture");
+  }
+  tracker.Begin({4, 17, WIDTH, HEIGHT});
+  Check(!tracker.velocity.Field(context, draws[1].colors[0].id) && !tracker.probe_depth, "stop releases both probes");
+}
+
 void Warp() {
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
@@ -365,6 +457,7 @@ void Warp() {
                                    nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)), "WARP");
   ComPtr<ID3D11InfoQueue> info;
   Check(SUCCEEDED(device.As(&info)), "debug info");
+  CheckAlternatives(device.Get(), context.Get());
   {
     D3D11_TEXTURE3D_DESC desc{.Width = 16, .Height = 16, .Depth = 16, .MipLevels = 1,
                               .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
