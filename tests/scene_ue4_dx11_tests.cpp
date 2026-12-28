@@ -194,6 +194,10 @@ void CheckDispatch(ID3D11DeviceContext* context) {
             && !fields.camera_known && !fields.color && fields.jitter_known && Read<float>(context, fields.depth.Get()) == depth,
         "a cut without prior CPU history keeps depth and current phase");
   const auto cut_mask = Read<uint8_t>(context, fields.coverage.Get());
+  const auto cut_motion = Read<std::array<uint16_t, 2>>(context, fields.motion.Get());
+  Check(cut_motion[1] == motion[1] && cut_motion[2] == motion[2]
+            && cut_motion[0] == std::array<uint16_t, 2>{} && cut_motion.back() == std::array<uint16_t, 2>{},
+        "a cut preserves current moving and stationary object vectors while removing previous-view motion");
   Check(cut_mask[0] == 0 && cut_mask[1] == 2 && cut_mask[2] == 2 && cut_mask.back() == 0,
         "explicit object motion and encoded zero survive; camera pixels stay missing on a cut");
   resources.globals[8] = std::byte{};

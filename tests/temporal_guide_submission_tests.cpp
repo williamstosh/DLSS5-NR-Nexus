@@ -4,6 +4,7 @@
 #include <d3d12sdklayers.h>
 
 #include <algorithm>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -640,22 +641,35 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
   gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
   gpu.Transition(mask.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
   gpu.Submit();
-  for (const bool with_depth : {false, true}) {
+  for (const unsigned turn : {0u, 1u, 2u}) {
+    const bool cut = turn == 2;
+    const bool with_depth = turn != 0;
+    if (cut) {
+      // A source cut contains only actual current object pixels.
+      std::replace(tags.begin(), tags.end(), uint8_t{1}, uint8_t{0});
+      gpu.Transition(mask.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+      gpu.UploadTexture(mask.Get(), mask_upload, tags.data(), tags.size(), info.width);
+      gpu.Transition(mask.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+      gpu.Submit();
+    }
     const bridge::SourceIdentity source{.generation = frame.source_generation, .sequence = frame.source_sequence + 1,
                                         .display_epoch = 3, .publisher_thread = GetCurrentThreadId()};
     frame = {.color = color, .source_generation = source.generation, .source_sequence = source.sequence,
-             .native_depth = with_depth ? game_depth : nullptr, .native_depth_inverted = false};
+             .native_depth = with_depth && !cut ? game_depth : nullptr, .native_depth_inverted = false};
     bridge::SceneDeliverySample sample;
     auto& scene = sample.delivery.scene;
     auto& view = scene.depth;
     view = {.key = {source.generation, source.sequence, source.display_epoch},
             .application = gpu.allocator.Get(), .application_color = color, .queue = gpu.queue.Get(),
-            .device = gpu.device.Get(), .width = info.width, .height = info.height};
+            .device = gpu.device.Get(), .image = cut ? imported_depth.Get() : nullptr,
+            .history = cut ? imported_history : bridge::DepthHistory{}, .width = info.width, .height = info.height};
     scene.fields = {.reference = source.sequence - 1, .width = info.width / 2, .height = info.height,
                     .kind = bridge::MotionKind::DISCOVERED};
     scene.motion = imported.Get();
     scene.have_motion = true;
+    scene.have_depth = cut;
     sample.coverage = mask.Get();
+    sample.facts.reset = cut;
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto masked_before = renodx::addons::dlss5::scene_feed::refinements.masked_submissions.load();
 #endif
@@ -663,7 +677,9 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
     GuideSubmission::NativeStates inputs;
     Check(view.Request(source, view.application, color, gpu.queue.Get(), gpu.device.Get(),
                        info.width, info.height, renodx::utils::directx::SameNativeObject)
-              && inputs.BindCarrier(&view, frame, &scene) && send(inputs) && read && view.value == read.value,
+              && inputs.BindCarrier(&view, frame, &scene) && frame.reset == cut
+               && frame.native_motion == imported.Get() && inputs.coverage == mask.Get()
+               && send(inputs) && read && view.value == read.value,
           "an R8 plane travels with the decoded UV read and does not require D");
 #if defined(NR_NEXUS_DEV_CONTROL)
     Check(renodx::addons::dlss5::scene_feed::refinements.masked_submissions.load() == masked_before + 1,
@@ -681,9 +697,15 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
       return !std::memcmp(m.data() + i * sizeof(Vector), displacement.data(), sizeof(Vector))
           && confidence[i * 2] == 0 && confidence[i * 2 + 1] == (trusted ? 0x3c : 0);
     };
-    Check(point(48, {}, true) && point(80, UV, true) && point(112, UV, true)
-              && (with_depth || point(16, {}, false)),
+    Check(delivered.reset == cut && point(48, {}, true) && point(80, cut ? Vector{} : UV, !cut) && point(112, UV, true)
+              && ((with_depth && !cut) || point(16, {}, false)),
           "mask distinguishes static from blank and preserves reconstructed and real motion without re-decoding");
+    if (cut) {
+      const auto d = read_field(delivered.guides.depth);
+      Check(delivered.discovered_motion && delivered.discovered_depth
+                && d.size() == vectors.size() * 2 && d[0] == 0 && d[1] == 0x39,
+            "a source cut keeps current object guides and actual depth without carrying the previous camera");
+    }
   }
   std::cout << "PASS WARP Carrier motion-only, mixed owners, jitter, active extent and read completion\n";
   std::cout << "PASS WARP Carrier early and late scene reprojection from a single depth read\n";

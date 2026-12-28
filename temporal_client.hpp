@@ -733,8 +733,11 @@ struct GuideSubmission {
       // The current D stays readable and an SDK vector keeps its own reset.
       if (facts && facts->reset && !frame.native_motion && !retained_motion) frame.reset = true;
       // The fence retires the imported planes, not this Present's metadata.
+      // The source's coverage identifies actual current object vectors even
+      // on a camera cut. Reset history, not those covered pixels.
       const bool readable = !view->reading && !view->value;
-      const bool take_motion = readable && need_motion && !frame.native_motion && !frame.reset && incoming && incoming->have_motion;
+      const bool take_motion = readable && need_motion && !frame.native_motion && incoming && incoming->have_motion
+          && (!frame.reset || (sample && sample->coverage));
       const bool take_depth = readable && need_depth && !frame.native_depth && view->image && (!incoming || incoming->have_depth);
       // The phase belongs to this source frame even when no imported plane
       // was consumable. Keep any existing SDK phase unless M itself changed.
@@ -1439,7 +1442,10 @@ struct GuideSubmission {
         if (!delivery->HasGuides(source.generation, source.sequence) || delivery->fence.Get() != fence.Get()
             || delivery->context == nullptr) return false;
         const bool replace_picture = delivery->picture_motion && (frame.native_motion || !delivery->SuppliedDepth());
-        if ((delivery->SuppliedMotion() && !replace_picture) || delivery->reset || frame.reset
+        const bool covered_motion = frame.native_motion && native_states && native_states->coverage && !frame.motion_includes_jitter;
+        if (covered_motion && delivery->reset) frame.reset = true;
+        if (frame.reset) scene = nullptr;
+        if ((delivery->SuppliedMotion() && !replace_picture) || ((delivery->reset || frame.reset) && !covered_motion)
             || (frame.motion_includes_jitter && (!frame.native_jitter_known
                 || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v)))) {
           frame.native_motion = nullptr;
