@@ -629,7 +629,7 @@ inline DispatchResult RecordVk(const FrameVk& input, const std::shared_ptr<nativ
 inline void ObserveUpstreamVk(const FrameVk& frame) noexcept {
   using namespace vk_runtime;
   const auto& color = frame.output;
-  if (!nexus::PresentSrRequested() || InsideDirectCall() || SourceScope::current
+  if (InsideDirectCall() || SourceScope::current
       || (frame.source != Source::FFX && frame.source != Source::XESS)
       || !frame.device || !frame.command_buffer || !color.image || !frame.output_width || !frame.output_height
       || !nexus::SubrectFits(color.x, color.y, frame.output_width, frame.output_height, color.width, color.height)
@@ -638,6 +638,12 @@ inline void ObserveUpstreamVk(const FrameVk& frame) noexcept {
   const nexus::CallbackScope callback;
   if (!callback) return;
   nexus::GuardHook([&] {
+    // A successful SDK write survives a settings change until this image
+    // is presented. This path never requests motion or depth.
+    const auto target = owner::FindSrTarget(frame.device, color.image, {frame.output_width, frame.output_height}, {}, true, false);
+    if (!target.owner) return;
+    std::shared_lock calls(target.owner->calls);
+    if (!target.owner->accepting || (!nexus::PresentSrRequested() && !target.owner->CanPresentDlaa())) return;
     reshade::api::device* api = nullptr;
     {
       std::shared_lock lock(owner::command_lists_mutex);
@@ -651,11 +657,6 @@ inline void ObserveUpstreamVk(const FrameVk& frame) noexcept {
     if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.width != color.width
         || desc.texture.height != color.height || desc.texture.depth_or_layers != 1 || desc.texture.samples != 1) return;
     if (color.view && api->get_resource_from_view({reinterpret_cast<uint64_t>(color.view)}).handle != image.handle) return;
-    // The SDK may write the complete presentation into a padded intermediate.
-    const auto target = owner::FindSrTarget(frame.device, color.image, {frame.output_width, frame.output_height}, {}, true, false);
-    if (!target.owner) return;
-    std::shared_lock calls(target.owner->calls);
-    if (!target.owner->accepting) return;
     std::unique_lock lock(target.owner->native_guides_mutex);
     if (auto* record = owner::TrackSrWrite(target, api, frame.command_buffer, color.image, true)) {
       record->game_sr = {.source = frame.source, .game_mode = frame.game_mode, .original_sdk = true,

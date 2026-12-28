@@ -259,7 +259,7 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
     // A retired window can outlive its borrowed DXGI presenter. Inspect the
     // installed route while the registry still protects that presenter.
     const auto route = window->Output();
-    const bool observe = observe_sr && !route.video;
+    const bool observe = observe_sr && !route.video && (!color || PresentSrRequested() || window->SupportsPresentDlaa());
     const bool copy = ((demand.nr || mixed) && window->CanPresentNr()) || (demand.fg && route.fg);
     if (slot != window->images.end()) {
       if (!copy && !observe) return {};
@@ -544,12 +544,11 @@ inline uint32_t RecordNativePresentGuides(
       && prefix->completed_passes != 0;
   // A successful upstream SR write excludes a second Present SR on that output.
   // Its queue proof is useful even when no consumer needs a guide copy.
-  const bool observe_sr = PresentSrRequested();
   const scene_feed::Demand demand{
       .nr = WantsPresentNrGuides() && (lite_fallback || !LiteAutomatic()),
       .fg = fg, .allow_estimation = TemporalGuideEstimationEnabled(),
       .prefer_estimated_motion = PreferEstimatedMotion()};
-  if (!demand.Any() && !mixed_observation && !observe_sr) return 0;
+  if (!demand.Any() && !mixed_observation && !sr_success) return 0;
 
   auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
   const auto get_resource = [&](const char* name) -> const NVSDK_NGX_ImageViewInfo_VK* {
@@ -629,10 +628,11 @@ inline uint32_t RecordNativePresentGuides(
 #endif
   const auto output_extent = GameSrOutputExtent(*output, parameters, feature);
   if (!output_extent.width || !output_extent.height) return 0;
-  const auto target = FindSrTarget(native, output->Image, output_extent, demand, observe_sr, mixed_observation, lite_fallback);
+  const auto target = FindSrTarget(native, output->Image, output_extent, demand, sr_success || PresentSrRequested(),
+                                   mixed_observation, lite_fallback);
   const auto& owner = target.owner;
 #if defined(NR_NEXUS_DEV_CONTROL)
-  if (shadow != nullptr) diagnose_depth(owner != nullptr);
+  if (shadow != nullptr && demand.Any()) diagnose_depth(owner != nullptr);
 #endif
   if (!owner) return 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -659,7 +659,7 @@ inline uint32_t RecordNativePresentGuides(
   const bool copy_fields = barrier != nullptr && copy != nullptr;
   const auto motion = (copy_fields && demand.WantsGameMotion() ? get_resource(NVSDK_NGX_Parameter_MotionVectors) : nullptr);
   const auto depth = (copy_fields ? get_resource(NVSDK_NGX_Parameter_Depth) : nullptr);
-  if (!mixed_observation && !observe_sr && motion == nullptr && depth == nullptr) return 0;
+  if (!mixed_observation && !PresentSrRequested() && !owner->CanPresentDlaa() && !motion && !depth) return 0;
 
   std::unique_lock lock(owner->native_guides_mutex);
   auto* tracked = TrackSrWrite(target, api, commands, output->Image,

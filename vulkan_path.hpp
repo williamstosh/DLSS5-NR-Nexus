@@ -6180,9 +6180,17 @@ inline NVSDK_NGX_Result EvaluateBody(
   }
   const bool nr_requested = enabled.load(std::memory_order_relaxed);
   if (!nr_requested && !VulkanFgGuidesRequested() && !PresentSrRequested()) {
-    nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
-    CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
-    return result;
+    // An existing SR-capable window can enable Present SR between the
+    // game's Evaluate and Present. Never provision a new device for this.
+    std::shared_lock lock(present_windows.mutex);
+    if (std::ranges::none_of(present_windows.windows, [](const auto& entry) {
+          const auto& [_, window] = entry;
+          return window->SupportsPresentDlaa();
+        })) {
+      nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
+      CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
+      return result;
+    }
   }
   if (command_buffer == nullptr || handle == nullptr || parameters == nullptr) {
     CountNrDecline(NrDeclineReason::kMalformedEvaluate);

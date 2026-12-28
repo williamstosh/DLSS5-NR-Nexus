@@ -3856,6 +3856,48 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
                   && original_sr.size.render_width == 8 && original_sr.size.render_height == 8
                   && original_sr.size.output_width == width && original_sr.size.output_height == height,
               "original SDK output retains its own confirmed extent");
+
+        // Turn on SR after the upstream queue submission, before presenting
+        // the same acquired image. No guide reader or scanner is running.
+        window->module = std::make_shared<renodx::addons::dlss5::temporal_backend::client::Module>();
+        window->dlaa_device = renodx::addons::dlss5::temporal::vulkan::DlaaDeviceAvailability::READY;
+        window->dlaa_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        for (const auto source : {sr::Source::NATIVE, sr::Source::FFX, sr::Source::XESS}) {
+          ++transferred.acquire_id;
+          Check(!addon::vk::PresentDlaaBlock(*window, transferred), "new acquisition releases the previous SR writer");
+          sr::enabled = false;
+          begin_frame();
+          const auto& written = (source == sr::Source::NATIVE ? target : output);
+          command_list.barrier(1, &written.image, &storage, &copy_dest);
+          command_list.clear_unordered_access_view_float(written.view, game_clear, 0, nullptr);
+          command_list.barrier(1, &written.image, &copy_dest, &storage);
+          if (source == sr::Source::NATIVE) {
+            Check(addon::vk::EvaluateBody(context.command_buffer, owner, &parameters, 0, [] {
+              return NVSDK_NGX_Result_Success;
+            }) == NVSDK_NGX_Result_Success, "NGX pass-through with SR off");
+          } else {
+            auto upstream = fallback;
+            upstream.source = source;
+            sr::ObserveUpstreamVk(upstream);
+          }
+          SubmitAndWait(context);
+          addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+          sr::enabled = true;
+          bool exact = false;
+          const auto guides = addon::vk::SubmittedPresentGuides(transferred, exact);
+          const auto game = addon::vk::SubmittedGameSr(transferred);
+          Check(blocked("vulkan_dlaa_upstream_sr") && game && game->source == source && !guides.HasMotion()
+                    && !guides.depth.buffer, "hot enable must not duplicate the game's SR or copy M/D");
+          Check(present_receipt(VK_SUCCESS).upstream_ns, "hot enable retains the accepted game SR receipt");
+        }
+        window->module.reset();
+        sr::enabled = false;
+        ++transferred.acquire_id;
+        begin_frame();
+        sr::ObserveUpstreamVk(fallback);
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        Check(!addon::vk::HasSubmittedSr(transferred), "an inactive output without Present SR needs no reader");
         // Original FFX uses a real transfer and queue. Only the SDK return and WSI slot are simulated.
         const auto previous_hook = addon::hook_point.exchange(addon::kHookPresent);
         const bool previous_ready = addon::temporal_vulkan_present_ready.exchange(true);

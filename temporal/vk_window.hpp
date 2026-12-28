@@ -550,14 +550,15 @@ struct PresentWindow {
   bool CanPresentNr(VulkanOutput route) const noexcept { return nr_capable || (route.video && sr::video::Requested()); }
   bool CanPresentNr() const noexcept { return CanPresentNr(Output()); }
 
-  // The same output capability governs actual Present SR and its demand
-  // for attachment discovery. SDK input collection is independent.
-  bool CanPresentDlaa() const noexcept {
+  // Device and output capabilities are immutable after publication. Session
+  // revocation is checked separately under calls.
+  bool SupportsPresentDlaa() const noexcept {
     constexpr VkQueueFlags queues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-    return module && dlaa_color && !dlaa_revoked
+    return module && dlaa_color
         && dlaa_device == temporal::vulkan::DlaaDeviceAvailability::READY
         && (dlaa_queue_flags & queues) == queues;
   }
+  bool CanPresentDlaa() const noexcept { return SupportsPresentDlaa() && !dlaa_revoked; }
 
   void StopAcceptedOutputSampling() {
     // Device shutdown and swapchain replacement can both retire this reader.
