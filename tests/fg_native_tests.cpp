@@ -10487,6 +10487,32 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                       && receipt.sequence == current && receipt.depth == (have_depth ? scene::Source::DISCOVERED : scene::Source::PLANE)
                       && receipt.motion == expected_motion && !owner.carrier_depth12.Current(nullptr),
                 "NR binds imported motion with estimation off, retaining independent depth and the depth-only legacy path");
+            const auto nr_plan = scene::Read(output).plan;
+            Check(nr_plan.evidence.motion == have_motion && nr_plan.evidence.depth == have_depth
+                      && (!have_motion || nr_plan.evidence.motion_source == expected_motion)
+                      && (!have_depth || nr_plan.evidence.depth_source == scene::Source::DISCOVERED)
+                      && !nr_plan.reliable_pair, "NR refines each confirmed Carrier field independently");
+
+            // Exercise the guide reader independently of the completed NR observation.
+            scene::Forget(output);
+            auto reader = std::make_unique<native::PresentStream>();
+            reader->application_output = output;
+            reader->application_sequence = current;
+            reader->temporal_epoch = epoch;
+            reader->temporal_source.pair.current.source.sequence = current;
+            reader->standalone_guides = supplied;
+            const scene::Frame frame{.output = output, .source = {.source = frontend, .generation = epoch, .sequence = current},
+                                     .region = {.width = 8, .height = 8}};
+            scene::Observe(frame, output.generation, scene::Resolve(frame, {.fg = true, .allow_estimation = true}, {}),
+                           native::SteadyNowNs());
+            native::ObserveStandaloneGuides(*reader);
+            const auto observed = scene::Read(output);
+            const auto& guides_receipt = observed.consumers[static_cast<size_t>(scene::Consumer::GUIDES)];
+            Check(guides_receipt.sequence == current && guides_receipt.motion == expected_motion
+                      && observed.plan.evidence.motion == have_motion && observed.plan.evidence.depth == have_depth
+                      && (!have_motion || observed.plan.evidence.motion_source == expected_motion)
+                      && observed.plan.estimate_motion == !have_motion && !observed.plan.reliable_pair,
+                  "the standalone guide reader keeps imported provenance without claiming an exact game pair");
           };
           check_carrier(carrier_test::MotionKind::NONE, true);
           check_carrier(carrier_test::MotionKind::DISCOVERED, false);

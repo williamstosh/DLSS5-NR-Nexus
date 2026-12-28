@@ -690,10 +690,11 @@ inline void ObserveStandaloneGuides(PresentStream& stream) {
   if (motion == Source::NONE && depth == Source::NONE) return;
   const bool pair = delivery.HasNativePair(stream.temporal_epoch, sequence) && !delivery.reset
       && !stream.temporal_game_reset && stream.temporal_source.pair.continuous;
-  if (motion == Source::GAME || scene_feed::Native(depth)) {
+  const bool supplied_motion = scene_feed::Native(motion) || motion == Source::RECONSTRUCTED;
+  if (supplied_motion || scene_feed::Native(depth)) {
     scene_feed::Refine(output, output.generation, sequence,
-        {.motion = motion == Source::GAME, .depth = scene_feed::Native(depth) && delivery.native_depth_convention_known,
-         .jitter = pair, .exact_view = pair, .depth_source = depth});
+        {.motion = supplied_motion, .depth = scene_feed::Native(depth) && delivery.native_depth_convention_known,
+         .jitter = pair, .exact_view = pair, .motion_source = motion, .depth_source = depth});
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   ++stream.present_work.guides;

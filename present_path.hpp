@@ -7965,9 +7965,14 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         scene_feed::Refine(target.adaptive_output, target.adaptive_output.generation,
                            target.temporal_source_sequence, target.ordered_scene);
       }
-      if (bound_scene_depth && guide_delivery && guide_delivery->carrier_depth.resource_generation) {
+      const bool scene_motion = bound_motion && written_color.pass_count && written_color.motion_source
+          && (written_color.scene_motion == scene_feed::Source::DISCOVERED
+              || written_color.scene_motion == scene_feed::Source::RECONSTRUCTED);
+      const bool carrier_depth = bound_scene_depth && guide_delivery && guide_delivery->carrier_depth.resource_generation;
+      if (scene_motion || carrier_depth) {
         scene_feed::Refine(target.adaptive_output, target.adaptive_output.generation, target.temporal_source_sequence,
-                           {.depth = true, .depth_source = scene_feed::Source::DISCOVERED});
+                           {.motion = scene_motion, .depth = carrier_depth, .motion_source = written_color.scene_motion,
+                            .depth_source = scene_feed::Source::DISCOVERED});
       }
       written_color.RecordScene(target.adaptive_output, target.temporal_source_sequence);
       if (ordinary_depth && bound_depth) stream.ConfirmOrdinaryNrDepth12(written_color);
