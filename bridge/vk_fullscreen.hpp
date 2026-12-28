@@ -25,6 +25,9 @@ namespace renodx::addons::dlss5::bridge {
 class VulkanFullscreen {
 #ifndef NR_NEXUS_VK_WSI_LAYER
   static constexpr GUID POLICY_KEY{0x5fc8dede, 0x4bf3, 0x4f65, {0x87, 0x73, 0x42, 0x20, 0x2a, 0x87, 0x76, 0x66}};
+  // Old patched hosts reduce every nonzero policy to Force. This version
+  // marker is published only by hosts preserving the Auto/Force distinction.
+  static constexpr GUID AUTO_KEY{0xd71d39d3, 0x4a23, 0x4412, {0x95, 0x3b, 0x37, 0xe6, 0x81, 0xa5, 0x03, 0x97}};
   static constexpr GUID STATUS_KEY{0x90d42704, 0xf15d, 0x475e, {0xa4, 0xe2, 0xe4, 0xbb, 0x84, 0xfe, 0x2b, 0xa6}};
 
   struct alignas(8) Policy {
@@ -60,12 +63,12 @@ class VulkanFullscreen {
   };
 
 #ifndef NR_NEXUS_VK_WSI_LAYER
-  // 0 follows the game, 1 forces borderless. Call only for a live device,
+  // 0 follows, 1 forces borderless, 2 handles explicit acquisition only. Call only for a live device,
   // including clearing one's own slot before unload. Win32 user handles
   // have 32 significant bits on x64.
   static bool SetPolicy(reshade::api::device* device, bool bridge, uint32_t mode,
                         HWND target = nullptr) noexcept {
-    if (!device || device->get_api() != reshade::api::device_api::vulkan || mode > 1) return false;
+    if (!device || device->get_api() != reshade::api::device_api::vulkan || mode > 2) return false;
     auto* settings = Lookup<Policy>(device, POLICY_KEY);
 #ifndef NR_NEXUS_VK_FULLSCREEN_LAYER
     if (!settings) {
@@ -73,10 +76,21 @@ class VulkanFullscreen {
       if (!query) return false;
       vulkan_wsi::Request request{.action = vulkan_wsi::Request::Action::POLICY, .window = HandleToULong(target),
                                   .device = device->get_native(), .frontend = bridge, .mode = mode};
-      return query(&request, sizeof(request)) != FALSE;
+      if (query(&request, sizeof(request))) return true;
+      if (mode == 2) {
+        // An older official WSI rejects mode 2. Release a previous Force
+        // policy rather than leaving it applied after a hot switch to Auto.
+        request.mode = 0;
+        query(&request, sizeof(request));
+      }
+      return false;
     }
 #endif
     if (!settings) return false;
+    if (mode == 2 && !Lookup<Policy>(device, AUTO_KEY)) {
+      InterlockedExchange64(&settings->owners[bridge], 0);
+      return false;
+    }
     const uint64_t value = mode ? mode | (uint64_t{HandleToULong(target)} << 32) : 0;
     InterlockedExchange64(&settings->owners[bridge], static_cast<LONG64>(value));
     return true;
@@ -140,12 +154,23 @@ class VulkanFullscreen {
     if (!commands) return;
     for (uint32_t i = 0; i < info.enabledExtensionCount; ++i) {
       if (std::strcmp(info.ppEnabledExtensionNames[i], VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME) == 0) {
-        Install<Policy>(device, POLICY_KEY);
+        if (auto* settings = Install<Policy>(device, POLICY_KEY)) {
+#if defined(_CPPUNWIND)
+          try {
+#endif
+            device->set_private_data(reinterpret_cast<const uint8_t*>(&AUTO_KEY), reinterpret_cast<uintptr_t>(settings));
+#if defined(_CPPUNWIND)
+          } catch (...) {}  // Legacy modes remain available when the marker cannot be stored.
+#endif
+        }
         return;
       }
     }
   }
-  static void DestroyDevice(reshade::api::device* device) noexcept { Remove<Policy>(device, POLICY_KEY); }
+  static void DestroyDevice(reshade::api::device* device) noexcept {
+    if (Lookup<Policy>(device, AUTO_KEY)) device->set_private_data(reinterpret_cast<const uint8_t*>(&AUTO_KEY), 0);
+    Remove<Policy>(device, POLICY_KEY);
+  }
 
   static uint32_t PolicyFor(reshade::api::device* device, HWND window) noexcept {
     auto* settings = Lookup<Policy>(device, POLICY_KEY);
@@ -154,7 +179,7 @@ class VulkanFullscreen {
       const auto value = Load(&settings->owners[owner]);
       const auto target = static_cast<uint32_t>(value >> 32);
       if (!value || (target && target != HandleToULong(window))) continue;
-      return 1;
+      return static_cast<uint32_t>(value);
     }
     return 0;
   }
@@ -222,7 +247,7 @@ class VulkanFullscreen {
       if (info.flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) return;
       void* copy = Clone(static_cast<const VkBaseInStructure*>(info.pNext));
       if (!known) return;
-      if (mode) info.pNext = copy;
+      if (mode == 1) info.pNext = copy;
       status.requested = status.effective = fullscreen.fullScreenExclusive;
       status.intent = status.requested == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT
           || status.requested == VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT;
@@ -306,7 +331,9 @@ class VulkanFullscreen {
 
     template <typename Dispatch>
     bool Apply(const Dispatch& next, VkPhysicalDevice physical, VkDevice device, VkSwapchainCreateInfoKHR& info) noexcept {
-      if (!mode || !known || (info.flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR)) return false;
+      // DEFAULT/ALLOWED are permissions, not a request to leave windowed
+      // presentation. Auto leaves creation untouched and acts at acquire.
+      if (mode != 1 || !known || (info.flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR)) return false;
       status.effective = fullscreen.fullScreenExclusive;
       if (status.effective == VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT
           || status.effective == VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT) return false;

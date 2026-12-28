@@ -128,16 +128,17 @@ struct Device {
   bool hdr = false;
   bool attached = false;
   struct Policy {
-    bool enabled = false;
+    uint32_t mode = 0;
     uint32_t target = 0;
   } owners[2]{};
   std::unordered_map<Handle, Swapchain> chains;
 
-  bool Forced(HWND window) const {
-    for (const auto& policy : owners) {
-      if (policy.enabled && (!policy.target || policy.target == HandleToULong(window))) return true;
+  uint32_t WindowMode(HWND window) const {
+    for (int i = 1; i >= 0; --i) {
+      const auto& policy = owners[i];
+      if (policy.mode && (!policy.target || policy.target == HandleToULong(window))) return policy.mode;
     }
-    return false;
+    return 0;
   }
 };
 
@@ -438,7 +439,7 @@ VkResult VKAPI_CALL GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice ph
     if (surface == instance->windows.end()) return result;
     for (const auto& [key, device] : devices) {
       if (device->instance != instance || device->physical != physical || !device->fse) continue;
-      if (!device->attached || !device->Forced(surface->second)) return result;
+      if (!device->attached || device->WindowMode(surface->second) != 1) return result;
       target = surface->second;
     }
   }
@@ -452,7 +453,7 @@ VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
   const auto create = std::bit_cast<PFN_vkCreateSwapchainKHR>(state->gdpa(device, "vkCreateSwapchainKHR"));
   Swapchain chain{};
   state->depth.Retire(Id(info->oldSwapchain));
-  bool force = false;
+  uint32_t mode = 0;
   {
     std::lock_guard lock(registry);
     // oldSwapchain is retired on *attempt*, even when the next create fails.
@@ -461,7 +462,7 @@ VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
     if (state->attached && !(info->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR)) {
       const auto it = state->instance->windows.find(Id(info->surface));
       if (it != state->instance->windows.end()) chain.window = it->second;
-      force = state->Forced(chain.window);
+      mode = state->WindowMode(chain.window);
     }
   }
   if (!chain.window) return create(device, info, allocator, out);
@@ -469,7 +470,7 @@ VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
   Fse::Request request{};
   auto local = *info;
   if (state->fse) {
-    request.Prepare(local, force && SourceWindow(chain.window));
+    request.Prepare(local, mode && SourceWindow(chain.window) ? mode : 0u);
     request.Apply(*state, state->physical, device, local);
     chain.status = request.status;
     chain.status.available = request.known;
@@ -518,7 +519,7 @@ VkResult Exclusive(VkDevice device, VkSwapchainKHR chain, bool acquire) {
   if (acquire) {
     std::lock_guard lock(registry);
     auto it = state->chains.find(Id(chain));
-    if (it != state->chains.end() && Fse::Block(it->second.status, state->Forced(it->second.window))) {
+    if (it != state->chains.end() && Fse::Block(it->second.status, state->WindowMode(it->second.window))) {
       candidate = it->second.window;
     }
   }
@@ -682,13 +683,13 @@ extern "C" BOOL WINAPI NRNexusVulkanWsiV1(Request* request, uint32_t size) {
   for (const auto& [key, device] : devices) {
     if (Id(device->native) != request->device) continue;
     if (request->action == Request::Action::POLICY) {
-      if (request->frontend > 1 || request->mode > 1) return FALSE;
+      if (request->frontend > 1 || request->mode > 2) return FALSE;
       device->attached = true;
       if (request->frontend) {
         vk_camera::Open(device->native, true);
         device->depth.attached.store(true, std::memory_order_release);
       }
-      device->owners[request->frontend] = {request->mode != 0, request->window};
+      device->owners[request->frontend] = {request->mode, request->window};
       return TRUE;
     }
     if (!device->attached) return FALSE;

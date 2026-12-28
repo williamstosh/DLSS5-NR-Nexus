@@ -277,6 +277,10 @@ void Exercise(HMODULE module, bool mock_window) {
             && (support.fullScreenExclusiveSupported != VK_FALSE) == !mock_window && protection.supportsProtected
             && protection.pNext == &support && caps.surfaceCapabilities.minImageCount == 2,
         "only withdraw physical exclusive support on a bound, forced source");
+  policy.mode = 2;
+  Check(query(&policy, sizeof(policy)) && from_physical(physical, &info, &caps) == VK_SUCCESS
+            && support.fullScreenExclusiveSupported, "Auto preserves physical exclusive capability");
+  policy.mode = 1;
   ++policy.window;
   Check(query(&policy, sizeof(policy)) && capabilities(physical, &info, &caps) == VK_SUCCESS
             && support.fullScreenExclusiveSupported, "preserve capability for conflicting windows");
@@ -342,6 +346,7 @@ void Exercise(HMODULE module, bool mock_window) {
   other.Attach(&chain);
   Check(other.Read(PQ).value.MaxMasteringLuminance == 602, "complete 64-bit swapchain identity");
   if (mock_window) {
+    Check(Fse::SetPolicy(&chain.owner, true, 2, WINDOW), "Auto accepted by the official WSI layer");
     Check(D(AcquireFullScreenExclusiveModeEXT)(device1, second) == VK_ERROR_INITIALIZATION_FAILED && !entered
               && Fse::Read(&chain).blocked && !Fse::Read(&chain).acquired, "owned window blocks acquire without false success");
   }
