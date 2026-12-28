@@ -1500,6 +1500,9 @@ struct GuideSubmission {
       audit = std::move(producer->velocity_audit);
       if (!audit) audit = std::make_shared<Dx12Context::VelocityAudit>();
       if (frame.reset || producer->velocity_epoch != frame.source_generation) audit->Discontinuity();
+      const auto depth_view = frame.native_depth ? frame.native_depth->GetDesc() : D3D12_RESOURCE_DESC{};
+      audit->SetReadingLayout({.depth = depth_view.Format,
+          .same_grid = depth_view.Width == raw.width && depth_view.Height == raw.height});
       const auto sequence = frame.source_sequence;
       auto* decoded = audit->Record(device.Get(), slot.commands.Get(), frame.color, static_cast<ID3D12Resource*>(raw.owner.get()),
           raw.key, sequence, frame.reset ? 0 : raw.reference, index, completed, submitted + 1,

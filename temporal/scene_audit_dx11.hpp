@@ -112,6 +112,7 @@ class MotionAudit {
   uint64_t sequence_ = 0;
   uint32_t quiet_pairs_ = 0, pause_ = 0;
   Audit audit_;
+  LearnedMotion learned_;
   ::scene_feed::live_policy::Orientation orientation_;
   uint64_t depth_id_ = 0;
   DXGI_FORMAT depth_format_ = DXGI_FORMAT_UNKNOWN;
@@ -279,6 +280,10 @@ class MotionAudit {
     const bool shared_size = motion.width == color.width && motion.height == color.height;
     const UINT motion_width = shared_size ? graph.width : motion.width;
     const UINT motion_height = shared_size ? graph.height : motion.height;
+    const auto* z = (graph.depth < pass.input_count ? &pass.inputs[graph.depth] : nullptr);
+    const ReadingLayout layout{.route = ReadingLayout::Route::DX11, .pass = graph.layout,
+        .depth = z ? z->format : DXGI_FORMAT_UNKNOWN,
+        .same_grid = z && z->width == motion.width && z->height == motion.height};
     want_motion = want_motion && profile.valid;
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
@@ -289,11 +294,14 @@ class MotionAudit {
                       .family = pass.frame.family, .valid_motion = profile.valid};
     if (device == device_ && route == route_ && pass.frame.sequence <= sequence_) return invalidate();
     if (device != device_ || route != route_ || pass.frame.sequence != sequence_ + 1) {
+      const auto prior = learned_;
+      const bool same_device = device == device_;
       Reset();
+      if (same_device) learned_ = prior;
       device_ = device;
       route_ = route;
       count_ = profile.Build(motion.format, hypotheses_);
-      profile.Start(audit_, motion.format, count_, hypotheses_);
+      learned_.Start(profile, audit_, motion.format, count_, hypotheses_, layout);
     }
     sequence_ = pass.frame.sequence;
     receipts_.Expire();
@@ -301,7 +309,7 @@ class MotionAudit {
     if (want_motion != want_motion_) {
       want_motion_ = want_motion;
       if (!audit_.FlipKnown()) {
-        profile.Start(audit_, motion.format, count_, hypotheses_);
+        learned_.Start(profile, audit_, motion.format, count_, hypotheses_, layout);
       }
       work.history = work.phase_signs = 0;
       work.compared = false;
@@ -321,7 +329,6 @@ class MotionAudit {
 
     internal::PhaseCosts phase_costs{};
     uint32_t observed_signs = 0;
-    const auto* z = (graph.depth < pass.input_count ? &pass.inputs[graph.depth] : nullptr);
     const bool same_depth = z ? depth_id_ == z->id && depth_format_ == z->format && reversed == reversed_
                               : depth_id_ == 0;
     if (!same_depth) {
@@ -373,7 +380,7 @@ class MotionAudit {
         }
         if (pair.compared) {
           const auto skipped = audit_.Skipped();
-          audit_.Add(pair);
+          learned_.Add(audit_, pair, count_, hypotheses_);
           // A still scene may never supply a qualifying pair. Once a full
           // window tells us nothing, check a fresh adjacent pair intermittently.
           quiet_pairs_ = (audit_.Skipped() > skipped ? quiet_pairs_ + 1 : 0);
@@ -424,9 +431,10 @@ class MotionAudit {
         if (edges != policy::Orient::eUnknown
             && (edges == policy::Orient::eFlipped) != hypotheses_[audit_.Best()].flipped) {
           orientation_.Reset();
+          learned_ = {};
           work.oriented = false;
         }
-        profile.Start(audit_, motion.format, count_, hypotheses_);
+        learned_.Start(profile, audit_, motion.format, count_, hypotheses_, layout);
         work.compared = false;
         work.history = 0;
       }

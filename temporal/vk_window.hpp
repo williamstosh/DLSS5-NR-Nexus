@@ -1600,6 +1600,8 @@ inline ID3D12Resource* DecodeVelocityVk(std::shared_ptr<bridge::MotionAuditRing1
   if (!audit) audit = std::make_shared<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>();
   if (frame.reset || native.game_reset) audit->Discontinuity();
   const auto& size = native.candidate.extent;
+  audit->SetReadingLayout({.route = scene_feed::ReadingLayout::Route::VULKAN, .depth = native.depth.format,
+      .same_grid = native.depth.extent.width == size.width && native.depth.extent.height == size.height});
   return audit->Record(device, frame.commands, frame.color, velocity, native.candidate_key, frame.source_sequence,
                        frame.reset ? 0 : frame.source_sequence - 1,
                        frame.slot, complete, signal,

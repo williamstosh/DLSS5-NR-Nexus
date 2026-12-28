@@ -68,6 +68,8 @@ class MotionAuditRing12 {
   };
   Candidate candidate_;
   Policy audit_;
+  scene_feed::ReadingLayout reading_layout_;
+  scene_feed::LearnedMotion learned_;
   ::scene_feed::live_policy::Hypothesis hypotheses_[HYPOTHESES]{};
   UINT count_ = 0, width_ = 0, height_ = 0;
   uint64_t sequence_ = 0, history_ = 0;
@@ -161,7 +163,7 @@ class MotionAuditRing12 {
       }
       const D3D12_RANGE none{};
       oldest->readback->Unmap(0, &none);
-      if (pair.samples <= MAX_POINTS && pair.noData <= MAX_POINTS - pair.samples) audit_.Add(pair);
+      if (pair.samples <= MAX_POINTS && pair.noData <= MAX_POINTS - pair.samples) learned_.Add(audit_, pair, count_, hypotheses_);
     }
   }
 
@@ -220,6 +222,8 @@ class MotionAuditRing12 {
     }
   }
 
+  void SetReadingLayout(scene_feed::ReadingLayout layout) noexcept { reading_layout_ = layout; }
+
   // Native scene views may be typed views of a larger, typeless allocation.
   void SetSourceView(DXGI_FORMAT color, UINT x, UINT y, UINT width, UINT height) noexcept {
     color_view_ = color;
@@ -271,11 +275,11 @@ class MotionAuditRing12 {
       Discontinuity();
       candidate_ = current;
       count_ = profile.Build(reading_format, hypotheses_);
-      profile.Start(audit_, reading_format, count_, hypotheses_);
+      learned_.Start(profile, audit_, reading_format, count_, hypotheses_, reading_layout_, velocity_view);
     } else if (family != ::scene_feed::engine_motion::Family::eNone && !audit_.Hinted() && State() == Verdict::eLearning) {
       // Directory evidence may arrive after the first scene. Preserve measured
       // costs and never displace a reading established by the game's images.
-      profile.Hint(&audit_, reading_format, count_, hypotheses_);
+      profile.Hint(&audit_, reading_format, count_, hypotheses_, reading_layout_.upside_down);
     }
     Collect(completed);
     const bool adjacent = reference && reference == sequence_ && sequence == reference + 1;

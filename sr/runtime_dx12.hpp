@@ -153,6 +153,10 @@ struct TaaMotion12 {
     const auto key = scene_feed::taa_dx12::graph::Mix(offer.pipeline, offer.shape);
     state.MarkInjectionCommandsRecorded();
     const nexus::InjectedCommandScope inside;
+    audit.SetReadingLayout({.route = scene_feed::ReadingLayout::Route::TAA_DX12, .pass = offer.shape,
+        .depth = offer.depth.format,
+        .same_grid = offer.depth.width == offer.motion.width && offer.depth.height == offer.motion.height,
+        .offset = view.x || view.y});
     audit.SetSourceView(offer.color.format, view.x, view.y, view.width, view.height);
     return audit.Record(device.Get(), list, offer.color.resource, offer.motion.resource, key,
                         offer.frame, offer.frame - 1, index, completed, slot.signal, view.width, view.height,

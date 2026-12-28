@@ -205,8 +205,21 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
   gpu.Submit();
   audit.Discontinuity();
   ++sequence;
+  draw(0);
   Check(!record(18, sequence, sequence - 1, gpu.serial) && !audit.Pairs(), "resumed with stale luminance history");
   gpu.Submit();
+  if (format == DXGI_FORMAT_R32G32_FLOAT) {
+    // A new allocation must win again. The source still has the same
+    // layout and no engine suggestion, so four strong pairs now suffice.
+    for (UINT frame = 1; frame <= policy::kHintPairs + 1; ++frame) {
+      ++sequence;
+      draw(frame);
+      auto* decoded = record(18, sequence, sequence - 1, gpu.serial);
+      if (frame <= policy::kHintPairs) Check(!decoded, "hint bypassed fresh image evidence");
+      else Check(decoded && audit.Pairs() == policy::kHintPairs, "same layout did not reuse the validated reading");
+      gpu.Submit();
+    }
+  }
 }
 }  // namespace
 

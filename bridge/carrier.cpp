@@ -747,6 +747,9 @@ int Run(Session* session) {
       if (!editing && session->RequestedMotion() && ValidCandidate(route, raw)
           && input.depth.Open(device.Get(), route, raw, input.depth.motion[plane], motion_plans[plane],
                               selected, now, depth_support, depth_report)) {
+        audit.SetReadingLayout({.route = renodx::addons::dlss5::scene_feed::ReadingLayout::Route::CARRIER,
+            .depth = frame.depth.format,
+            .same_grid = frame.depth.texture && route.width == raw.width && route.height == raw.height});
         decoded = audit.Record(device.Get(), copy.list.Get(), input.texture.Get(),
                                input.depth.motion[plane].Get(), raw.key,
                                frame.sequence, raw.reference, selected, completed, output.submitted + 1, raw.width, raw.height,

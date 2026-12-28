@@ -214,6 +214,55 @@ void CheckHistory() {
   discontinuity([](Fixture& f) { f.resources.view_valid_bytes = 0; });
 }
 
+void CheckLearnedMotion() {
+  namespace feed = renodx::addons::dlss5::scene_feed;
+  namespace policy = ::scene_feed::live_policy;
+  const feed::MotionProfile profile{MotionFamily::eNone, true};
+  constexpr auto format = DXGI_FORMAT_R16G16_FLOAT;
+  policy::Hypothesis set[policy::kMaxHypotheses]{};
+  const auto count = profile.Build(format, set);
+  feed::LearnedMotion memory;
+  policy::Audit audit;
+  feed::ReadingLayout layout{.route = feed::ReadingLayout::Route::DX11, .pass = 18,
+                             .depth = DXGI_FORMAT_R32_FLOAT, .same_grid = true};
+  const auto start = [&] { memory.Start(profile, audit, format, count, set, layout); };
+  const auto observe = [&](uint32_t winner) {
+    policy::AuditPair pair{.samples = 4000, .still = 16000};
+    std::fill_n(pair.warped, count, pair.still);
+    if (winner < count) pair.warped[winner] = 1000;
+    memory.Add(audit, pair, count, set);
+  };
+  start();
+  for (uint32_t i = 0; i < policy::kMinAuditPairs; ++i) observe(3);
+  Check(audit.FlipKnown() && audit.Best() == 3, "image evidence establishes the reading");
+  ++layout.pass;
+  start();
+  Check(!audit.Hinted(), "unrelated pass cannot inherit the reading");
+  --layout.pass;
+  layout.same_grid = false;
+  start();
+  Check(!audit.Hinted(), "unrelated depth grid");
+  layout.same_grid = true;
+  set[0].declared = true;
+  start();
+  Check(!audit.Hinted(), "SDK declarations are not discovery hints");
+  set[0].declared = false;
+  layout.upside_down = true;
+  start();
+  const auto index = audit.Measured();
+  Check(audit.Hinted() && !audit.FlipKnown() && !audit.Pairs() && index < count
+            && set[index].flipped != set[3].flipped && set[index].signY == -set[3].signY
+            && set[index].signX == set[3].signX, "screen hint is turned only for an inverted reference");
+  for (uint32_t i = 0; i < policy::kMinAuditPairs; ++i) {
+    observe(4);
+    if (i + 1 < policy::kMinAuditPairs) Check(!audit.FlipKnown(), "a stale hint never promotes its competitor");
+  }
+  Check(audit.FlipKnown() && audit.Best() == 4, "current images overrule the hint");
+  for (uint32_t i = 0; i < policy::kWatchWindowPairs * policy::kLostWindows; ++i) observe(count);
+  start();
+  Check(!audit.Hinted(), "watch loss retires the obsolete suggestion");
+}
+
 void CheckFamilyProfiles() {
   namespace policy = ::scene_feed::live_policy;
   namespace motion = ::scene_feed::engine_motion;
@@ -389,6 +438,7 @@ void CheckShortConstants() {
 int main() {
   try {
     CheckFamilyProfiles();
+    CheckLearnedMotion();
     CheckRespawn();
     CheckUnrealView();
     CheckShortConstants();
