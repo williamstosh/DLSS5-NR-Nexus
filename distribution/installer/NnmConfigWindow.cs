@@ -233,16 +233,18 @@ namespace NexusSetup
                             var items=f.Choices.Select(x=>new ConfigChoice(x.Key,configText(x.Value))).ToList();
                             var combo=new ComboBox{ItemsSource=items,DisplayMemberPath="Value",SelectedValuePath="Key",IsEnabled=enabled,Margin=new Thickness(2),MinHeight=30};
                             StyleConfigCombo(combo);AutomationName(combo,f.Key);bool initializing=false;
+                            var inherited=f.Key=="NRPresentRestoreScope"?Label(configText("Inherited"),12,Muted):null;
+                            Action showInherited=()=>{if(inherited!=null)inherited.Visibility=combo.SelectedValue==null?Visibility.Visible:Visibility.Collapsed;};
                             editors[f.Key]=str=>{
                                 initializing=true;
                                 // Only a stored or imported main-model request can introduce legacy value 3.
                                 if(doc.SingleProfiles&&field.Key=="NRPreset")
                                     combo.ItemsSource=str=="3"?items.Concat(new[]{new ConfigChoice("3",T("Saved: %s").Replace("%s","3"))}).ToList():items;
-                                combo.SelectedValue=str;initializing=false;
+                                combo.SelectedValue=str;initializing=false;showInherited();
                             };
                             editors[f.Key](v);
-                            combo.SelectionChanged+=(o,a)=>{if(!initializing&&combo.SelectedValue!=null)update(field,Convert.ToString(combo.SelectedValue));};
-                            Col(row,combo,1);
+                            combo.SelectionChanged+=(o,a)=>{showInherited();if(!initializing&&combo.SelectedValue!=null)update(field,Convert.ToString(combo.SelectedValue));};
+                            if(inherited==null)Col(row,combo,1);else{var panel=Stack();panel.Children.Add(combo);panel.Children.Add(inherited);Col(row,panel,1);}
                         }else{
                             var input=new TextBox{Text=v,IsReadOnly=!enabled,Margin=new Thickness(2),MinHeight=28,Background=Surface,Foreground=Text,CaretBrush=Text,BorderBrush=BorderBrushColor,Padding=new Thickness(6,3,6,3),ToolTip=f.Minimum.HasValue?f.Minimum+" – "+f.Maximum:f.Availability};
                             if(doc.SingleProfiles&&(f.Key=="NRDLSSMFGDynamicTarget"||f.Key=="NRStreamlineLimitFps"))
