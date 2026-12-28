@@ -167,7 +167,7 @@ inline void Run(d3d12_test::Gpu& gpu) {
     {
       const std::unique_lock installed(hooks::mutex);
       const bool existing = hooks::Placed::original != nullptr;
-      hooks::ObservePlacement<hooks::Placed>(gpu.device.Get());
+      hooks::ObserveOptional<hooks::Placed>(gpu.device.Get());
       bool made = true;
       for (size_t i = 0; i < images.size(); ++i) {
         made &= SUCCEEDED(gpu.device->CreatePlacedResource(memory.Get(), i == 1 ? size : 0, &desc,

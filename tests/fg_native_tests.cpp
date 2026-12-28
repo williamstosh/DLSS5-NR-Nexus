@@ -8227,7 +8227,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           game::Receipt layers;
           layers.hudless = game::Capture(game::Role::HUDLESS, hudless.Get(), NATIVE_INPUT_STATE,
               0, 0, width, height, true, nullptr);
-          game::TransferEdit(&layers, gpu.device.Get(), gpu.list.Get(), enhanced.Get(), color.Get(), NATIVE_INPUT_STATE);
+          game::TransferEdit(&layers, gpu.device.Get(), gpu.list.Get(), enhanced.Get(), color.Get(), NATIVE_INPUT_STATE, false);
           auto* result = layers.edited_hudless.texture.Get();
           Check(result && result != hudless.Get(), "native FG derives a distinct, frame-owned HUD-less layer");
           auto transfer = gpu.CreateTextureTransfer(result);
@@ -8250,7 +8250,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           gpu.UploadTexture(overlay.Get(), upload, original_ui.data(), original_ui.size(), width * 4);
           gpu.Transition(overlay.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
           layers.ui = game::Capture(game::Role::UI, overlay.Get(), NATIVE_INPUT_STATE, 0, 0, width, height, true, nullptr);
-          game::TransferEdit(&layers, gpu.device.Get(), gpu.list.Get(), enhanced.Get(), color.Get(), NATIVE_INPUT_STATE);
+          game::TransferEdit(&layers, gpu.device.Get(), gpu.list.Get(), enhanced.Get(), color.Get(), NATIVE_INPUT_STATE, false);
           auto* scene = layers.edited_hudless.texture.Get();
           auto* ui = layers.edited_ui.texture.Get();
           Check(scene && ui && ui != overlay.Get(), "derive an owned scene and UI pair");
