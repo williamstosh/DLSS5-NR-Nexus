@@ -1956,9 +1956,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       screen.family = engine.VerifiedFamily();
       if (screen.sr) {
         const auto requested = sr::ResolveRatio(sr::GameMode::NATIVE_AA, true);
-        screen.automatic = !requested.basis_points && requested.requested == sr::GameMode::UNKNOWN;
-        screen.ratio = requested.basis_points ? requested.basis_points
-            : sr::NativeModeRatio(screen.automatic ? requested.profile : requested.requested);
+        screen.automatic = requested.Automatic();
+        screen.ratio = requested.EngineRatio();
       }
       stream.screen_owned = scene_feed::engine::Present(screen);
       stream.screen_unity12 = stream.screen_owned && screen.d3d12 && screen.engine == scene_feed::engine::Id::UNITY;

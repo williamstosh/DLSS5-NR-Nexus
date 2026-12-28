@@ -481,8 +481,18 @@ void CheckMailbox() {
   session.depth_requested = static_cast<LONG>(bridge::DepthDemand::FLOAT32);
   session.motion_requested = 1;
   session.camera_requested = 1;
+  auto screen = bridge::ScreenRequest::For(3840, 2160, 6667, true);
+  session.screen_request = screen.Pack();
+  session.discover_requested = TRUE | bridge::Session::SCREEN | bridge::Session::MOVE_VIEWPORT;
+  const auto request = session.RequestedScreen();
+  Check(request.width == 3840 && request.height == 2160 && request.Ratio() == 6667
+            && request.Automatic() && !request.Delivered() && session.RequestedRaster(), "independent SR request");
+  screen.selection |= bridge::ScreenRequest::DELIVERED;
+  session.screen_request = screen.Pack();
+  Check(session.RequestedScreen().Delivered(), "Carrier SR accepted");
   for (const LONG discover : {0L, 1L, 0L, 1L}) {
     session.discover_requested = discover;
+    Check(!session.RequestedScreen().Ratio(), "withdrawn and earlier peers ignore stale size");
     Check(session.RequestedDepth() == (discover ? bridge::DepthDemand::FLOAT32 : bridge::DepthDemand::NONE)
               && session.RequestedMotion() == (discover != 0) && session.RequestedCamera() == (discover != 0),
           "discovery controls every request even with legacy depth capability and pending field bits");

@@ -98,7 +98,9 @@ struct SceneDelivery {
   SceneFrame fields;
   bool have_motion = false;
   bool have_depth = false;
+  ScreenRequest screen;  // Occupies the existing tail padding.
 };
+static_assert(offsetof(SceneDelivery, have_depth) + 7 == sizeof(SceneDelivery));
 static_assert(std::is_standard_layout_v<SceneDelivery> && offsetof(SceneDelivery, depth) == 0);
 
 using QueryDepthDelivery = DepthDelivery*(WINAPI*)(uint32_t, const DepthKey*) noexcept;

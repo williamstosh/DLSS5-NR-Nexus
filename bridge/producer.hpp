@@ -15,10 +15,11 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
-#include "../temporal/scene_engine.hpp"
+#include "../temporal/scene_engine_runtime.hpp"
 #include "depth_normalized_exports.hpp"
 #include "identity.hpp"
 #include "launcher.hpp"
@@ -55,6 +56,8 @@ class Producer {
   std::shared_ptr<Channel> channel_;
   std::shared_ptr<DepthSend11> depth11_;
   scene_feed::engine::Cache motion_engine_;
+  uintptr_t screen_owner_ = 0;
+  bool screen_checked_ = false;
   ScenePlaneExports normalized_;
   // Each format is allocated lazily, only when selected by the source.
   std::array<ScenePlaneExports, MOTION_FORMATS.size()> motion_planes_;
@@ -91,6 +94,7 @@ class Producer {
   }
 
   bool Failed(HRESULT reason) {
+    ReleaseScreen();
     last_error_ = reason;
     Retire();
     failures_ = (std::min)(failures_ + 1, 6u);
@@ -291,7 +295,50 @@ class Producer {
     if (channel_) channel_->session->source_tuning.Receive(apply);
   }
 
+  // A ResizeBuffers interval replaces the producer, but the same game
+  // swap chain still owns the setting. Release on stop, displacement or
+  // actual destruction, even if no further scene fields are requested.
+  void ReleaseScreen(bool resizing = false) noexcept {
+    const auto owner = std::exchange(screen_owner_, 0);
+    if (owner && !resizing) scene_feed::engine::Release(owner);
+  }
+
+  void UpdateScreen(scene_feed::engine::ScreenFrame frame,
+                    const std::optional<scene_feed::engine::Result>& recognized) noexcept {
+    const auto* session = State();
+    if (!session || !session->presented) return;
+    frame.sequence = current_.sequence;
+    frame.width = route_.width;
+    frame.height = route_.height;
+    frame.independent = true;
+    const auto screen = session->RequestedScreen();
+    frame.vectors = session->RequestedMotion();
+    frame.sr = screen.Ratio() != 0;
+    if (!frame.vectors && !frame.sr) {
+      // Also end a lease carried across ResizeBuffers before our first
+      // successful request in the new session.
+      if (screen_owner_ || !screen_checked_) scene_feed::engine::Present(frame);
+      screen_owner_ = 0;
+      screen_checked_ = true;
+      return;
+    }
+    frame.output_width = frame.sr ? screen.width : frame.width;
+    frame.output_height = frame.sr ? screen.height : frame.height;
+    frame.automatic = screen.Automatic();
+    frame.ratio = screen.Ratio();
+    frame.delivered = screen.Delivered();
+    frame.d3d12 = route_.api == Api::D3D12;
+    const auto device = device12_ ? reinterpret_cast<uintptr_t>(device12_.Get()) : reinterpret_cast<uintptr_t>(device11_.Get());
+    const auto engine = recognized ? *recognized : motion_engine_.Get(device, frame.window);
+    frame.engine = engine.id;
+    frame.family = engine.VerifiedFamily();
+    screen_owner_ = scene_feed::engine::Present(frame) ? frame.owner : 0;
+    screen_checked_ = true;
+  }
+
   void Reset() {
+    ReleaseScreen();
+    screen_checked_ = false;
     input_.Detach();
     Retire();
     history_ = {};
@@ -313,7 +360,7 @@ class Producer {
       route_.depth_enabled = depth_enabled;
       input_.Attach(window);
     }
-    if (SceneDepthApi(api) && !RequestedScene()) {
+    if (!RequestedScene()) {
       motion_engine_.Reset();
     }
     const auto observed = input_.Latest(now);

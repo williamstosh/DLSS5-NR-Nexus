@@ -845,14 +845,17 @@ int Run(Session* session) {
             }));
       // The source reads the common request before its field requests. Stop
       // publishing first on exit, and expose a new request only when complete.
-      const bool discover = motion || demand != DepthDemand::NONE;
+      const bool screen = scene.screen.Ratio() != 0;
+      const bool discover = motion || demand != DepthDemand::NONE || screen;
       if (!discover && scene_requests.Withdraw(*session)) audit.Discontinuity();
       InterlockedExchange(&session->motion_requested, motion);
       InterlockedExchange(&session->camera_requested, scene.camera_requested && demand != DepthDemand::NONE);
       InterlockedExchange(&session->depth_requested, static_cast<LONG>(demand));
       if (discover) {
         const bool move = route.api == Api::VULKAN && demand != DepthDemand::NONE && scene.raster_requested;
-        InterlockedExchange(&session->discover_requested, TRUE | (move ? Session::MOVE_VIEWPORT : 0));
+        if (screen) InterlockedExchange64(&session->screen_request, scene.screen.Pack());
+        InterlockedExchange(&session->discover_requested, TRUE | (move ? Session::MOVE_VIEWPORT : 0)
+                            | (screen ? Session::SCREEN : 0));
       }
     } else {
       hr = direct_writer.Submit(addon, chain.Get(), identity, present);

@@ -82,6 +82,26 @@ foreach ($arch in 'x86','x64') {
                 $link += @('/DLL','gdi32.lib','opengl32.lib','d3d11.lib','d3dcompiler.lib','dxguid.lib','delayimp.lib',
                            '/DELAYLOAD:opengl32.dll','/DELAYLOAD:d3d11.dll','/DELAYLOAD:d3d12.dll','/DELAYLOAD:dxgi.dll')
             }
+            if (!$carrier) {
+                # The core build embeds the same managed URP target for both widths.
+                # Only the frontend runs in the application's process.
+                $native = Join-Path $root 'third_party/mfg-unlocker/source/native'
+                $controllers = @((Join-Path $root 'temporal/scene_engine_runtime.cpp'), (Join-Path $native 'scene_feed/unity_screen.cpp'))
+                if ($arch -eq 'x64') {
+                    foreach ($unit in 'unreal_cvars','creation_screen','dunia_screen','respawn_screen','fromsoft_screen','ue3_screen') {
+                        $controllers += Join-Path $native "scene_feed/$unit.cpp"
+                    }
+                }
+                $objectDir = Join-Path $intermediate "engines-$arch"
+                [void][IO.Directory]::CreateDirectory($objectDir)
+                $argsEngine = @($compile | Where-Object { $_ -notmatch '^/F[oe]' })
+                $argsEngine += @('/c','/DSCENEFEED_URP_PAYLOAD=1',"/I$native","/I$root/temporal/scene_host","/Fo$objectDir/")
+                & cl.exe @argsEngine @controllers
+                if ($LASTEXITCODE) { throw "Scene Feed engine build failed for $file." }
+                foreach ($unit in $controllers) {
+                    $link += Join-Path $objectDir ([IO.Path]::GetFileNameWithoutExtension($unit) + '.obj')
+                }
+            }
             & cl.exe @compile (Join-Path $root "bridge/$source") /link @link
             if ($LASTEXITCODE) { throw "Bridge build failed for $file." }
             $identity = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)

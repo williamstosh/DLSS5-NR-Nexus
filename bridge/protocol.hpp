@@ -186,6 +186,29 @@ struct Route {
   uint32_t depth_enabled = 0;
 };
 
+// The output is known by the Carrier's SR pass. The source owns the
+// actual game setting. Carry one complete request, never a saved setting.
+struct ScreenRequest {
+  static constexpr uint16_t AUTOMATIC = 0x8000, DELIVERED = 0x4000;
+  uint16_t width = 0, height = 0, selection = 0;
+
+  static ScreenRequest For(uint32_t w, uint32_t h, uint32_t ratio, bool automatic) noexcept {
+    if (!w || !h || w > UINT16_MAX || h > UINT16_MAX || !ratio) return {};
+    return {static_cast<uint16_t>(w), static_cast<uint16_t>(h),
+            static_cast<uint16_t>(ratio | (automatic ? AUTOMATIC : 0))};
+  }
+  uint32_t Ratio() const noexcept { return selection & 0x3fffu; }
+  bool Automatic() const noexcept { return (selection & AUTOMATIC) != 0; }
+  bool Delivered() const noexcept { return (selection & DELIVERED) != 0; }
+
+  LONG64 Pack() const noexcept {
+    return width | (LONG64{height} << 16) | (LONG64{selection} << 32);
+  }
+  static ScreenRequest Unpack(LONG64 bits) noexcept {
+    return {static_cast<uint16_t>(bits), static_cast<uint16_t>(bits >> 16), static_cast<uint16_t>(bits >> 32)};
+  }
+};
+
 struct alignas(64) Session {
   Route route;
   FullscreenControl fullscreen;
@@ -213,6 +236,14 @@ struct alignas(64) Session {
   GpuMemory source_gpu;
   std::array<Mailbox, SLOT_COUNT> slots{};
   SourceTuningControl source_tuning;
+  // Reuse the v11 tail padding. A peer predating the request never
+  // sets the bit and does not interpret these bytes.
+  alignas(8) mutable volatile LONG64 screen_request = 0;
+  static constexpr LONG SCREEN = 4;
+  ScreenRequest RequestedScreen() const noexcept {
+    return discover_requested & SCREEN ? ScreenRequest::Unpack(InterlockedCompareExchange64(&screen_request, 0, 0))
+                                       : ScreenRequest{};
+  }
 
   // The carrier withdraws discovery before clearing the individual requests.
   // A legacy precision preference cannot keep an observer running on its own.
@@ -254,6 +285,7 @@ static_assert(sizeof(SceneFrame) == 168 && offsetof(Frame, scene) == 232 && offs
 static_assert(sizeof(MotionCandidate) == 40 && offsetof(Frame, candidate) == 400);
 static_assert(sizeof(Frame) == 440 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 448);
 static_assert(std::is_standard_layout_v<Session> && std::is_trivially_copyable_v<Session>);
+static_assert(offsetof(Session, screen_request) == 1864 && sizeof(ScreenRequest) == 6);
 static_assert(sizeof(Route) == 256 && offsetof(Session, status) == 264 && offsetof(Session, attempted) == 320);
 static_assert(offsetof(Session, fullscreen) == 256);
 static_assert(offsetof(Session, source_sequence) == 296 && offsetof(Session, depth_requested) == 304);

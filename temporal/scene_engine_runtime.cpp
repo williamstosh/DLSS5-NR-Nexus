@@ -46,20 +46,106 @@ struct Control {
   uint64_t camera_ms = 0;
   policy::PresentPace pace;
   policy::ScaleRecovery recovery;
+  bool unity_size = false, undo_unity = false;
+  uint32_t missed_size = 0;
+  uint32_t original_width = 0, original_height = 0;
+  policy::ResolutionInputs resolution;
 #if defined(_WIN64)
   internal::UnrealRatio unreal_scale;
   policy::ScaleWhileTaken direct;
   ::scene_feed::dunia_policy::ScaleLatch stretch;
   bool ue3_size = false;
-  uint32_t original_width = 0, original_height = 0;
-  policy::ResolutionInputs resolution;
 #endif
+
+  // The active source may now be the size we asked for. It is still
+  // owned by this request, not an independent game override.
+  bool AtAskedSize() const noexcept {
+    return resolution.asks && frame.width == resolution.askedWidth && frame.height == resolution.askedHeight;
+  }
+
+  policy::ResolutionStep SourceStep(float scale) noexcept {
+    auto& in = resolution;
+    in.windowWidth = frame.output_width;
+    in.windowHeight = frame.output_height;
+    in.gameWidth = frame.width;
+    in.gameHeight = frame.height;
+    in.engine = in.atWindow = in.bridged = in.dlss = true;
+    in.scale = scale;
+    in.mode = policy::DlssModeForScale(scale);
+    state.scaled = AtAskedSize();
+    in.reached |= state.scaled;
+    const auto step = policy::PlanResolution(in);
+    in.listed = nullptr;
+    in.listedCount = 0;
+    return step;
+  }
+
+  void SourceAsked(uint32_t width, uint32_t height, policy::DlssMode mode) noexcept {
+    auto& in = resolution;
+    if (!in.asks) {
+      original_width = frame.width;
+      original_height = frame.height;
+    }
+    if (in.askedWidth != width || in.askedHeight != height) in.asks = 0;
+    ++in.asks;
+    in.askedWidth = width;
+    in.askedHeight = height;
+    in.askedMode = mode;
+    in.reached = false;
+  }
+
+  bool UnityResolution(float scale, uint32_t& width, uint32_t& height) noexcept {
+    width = height = 0;
+    if (!frame.independent || !frame.sr || !scale || unity::Busy()) return false;
+    const auto last = unity::Last();
+    if (last.urp.identified) return false;
+    // Unity can keep a full-size borderless chain and internally stretch a
+    // smaller scene. Give the game its previous size back if that picture
+    // never reaches this SR input. The upstream "asked" state prevents a
+    // second trial until the requested mode or output changes.
+    if (unity_size && AtAskedSize() && frame.delivered) missed_size = 0;
+    else if (unity_size && ++missed_size >= policy::ScaleRecovery::kMissingFrames && UnityRestore(width, height)) {
+      undo_unity = true;
+      return true;
+    }
+    if (!frame.delivered) return false;
+    const auto step = SourceStep(scale);
+    if (!step.ask) return false;
+    width = step.width;
+    height = step.height;
+    return true;
+  }
+
+  void UnityAsked(uint32_t width, uint32_t height) noexcept {
+    missed_size = 0;
+    if (std::exchange(undo_unity, false)) {
+      resolution.reached = false;
+      unity_size = state.scaled = false;
+      return;
+    }
+    SourceAsked(width, height, resolution.mode);
+    unity_size = true;
+  }
+
+  bool UnityRestore(uint32_t& width, uint32_t& height) const noexcept {
+    width = height = 0;
+    if (!unity_size) return false;
+    const auto last = unity::Last();
+    const bool unchanged = frame.width == original_width && frame.height == original_height;
+    const bool applied = last.width == resolution.askedWidth && last.height == resolution.askedHeight && !*last.why;
+    if (!AtAskedSize() && !(unchanged && applied)) return false;
+    width = applied && last.beforeWidth > 0 ? static_cast<uint32_t>(last.beforeWidth) : original_width;
+    height = applied && last.beforeHeight > 0 ? static_cast<uint32_t>(last.beforeHeight) : original_height;
+    return true;
+  }
 
   void Restore() noexcept {
     if (frame.engine == Id::UNITY) {
       unity::WantVectors(false);
       unity::ReleaseUrp(frame.window);
-      if (camera_asked && !unity::Busy()) unity::AskCamera(frame.window);
+      uint32_t width = 0, height = 0;
+      if (UnityRestore(width, height)) unity::Ask(frame.window, width, height, false);
+      else if (camera_asked && !unity::Busy()) unity::AskCamera(frame.window);
     }
 #if defined(_WIN64)
     if (frame.independent) {
@@ -103,8 +189,15 @@ struct Control {
     const bool reconcile = unity::WantUrp(target);
     state.scaled = last.urp.owned && last.urp.ready;
     const bool changed = frame.NeedsUnityVectors() != camera_asked;
-    if (!reconcile && !changed && camera_ms && now - camera_ms < (last.vectors && last.lensKnown ? 5000u : 2000u)) return;
-    if (unity::Busy() || pace.SteadyMs(now) < policy::kUnitySteadyMs || !unity::AskCamera(frame.window)) return;
+    if (unity::Busy() || pace.SteadyMs(now) < policy::kUnitySteadyMs) return;
+    uint32_t width = 0, height = 0;
+    if (UnityResolution(scale, width, height)) {
+      if (!unity::Ask(frame.window, width, height, false)) return;
+      UnityAsked(width, height);
+    } else {
+      if (!reconcile && !changed && camera_ms && now - camera_ms < (last.vectors && last.lensKnown ? 5000u : 2000u)) return;
+      if (!unity::AskCamera(frame.window)) return;
+    }
     camera_ms = now;
     camera_asked = frame.NeedsUnityVectors();
   }
@@ -127,37 +220,15 @@ struct Control {
       if (!ue3::Detect() || !ue3::Askable(frame.window, why)) return;
       in.busy = ue3::Busy();
     }
-    in.windowWidth = frame.output_width;
-    in.windowHeight = frame.output_height;
-    in.gameWidth = frame.width;
-    in.gameHeight = frame.height;
-    in.engine = in.atWindow = in.bridged = in.dlss = true;
-    in.scale = scale;
-    uint32_t desired_width = 0, desired_height = 0;
-    policy::ScaleSize(scale, frame.output_width, frame.output_height, desired_width, desired_height);
-    in.mode = static_cast<policy::DlssMode>(policy::DlssQualityFor(desired_width, desired_height,
-                                                                  frame.output_width, frame.output_height));
-    state.scaled = in.gameWidth == in.askedWidth && in.gameHeight == in.askedHeight;
-    in.reached |= state.scaled;
-    const auto step = policy::PlanResolution(in);
-    in.listed = nullptr;
-    in.listedCount = 0;
+    const auto step = SourceStep(scale);
     if (!step.ask) return;
-    if (in.askedWidth != step.width || in.askedHeight != step.height) in.asks = 0;
-    ++in.asks;
-    in.askedWidth = step.width;
-    in.askedHeight = step.height;
-    in.askedMode = step.mode;
-    in.reached = false;
     if (cs) {
-      fromsoft::Ask(frame.width, frame.height, step.width, step.height, why);
-    } else if (ue3::Ask(frame.window, step.width, step.height)) {
-      if (!ue3_size) {
-        original_width = frame.width;
-        original_height = frame.height;
-      }
+      if (!fromsoft::Ask(frame.width, frame.height, step.width, step.height, why)) return;
+    } else {
+      if (!ue3::Ask(frame.window, step.width, step.height)) return;
       ue3_size = true;
     }
+    SourceAsked(step.width, step.height, step.mode);
   }
 
   void Internal(float scale) noexcept {
@@ -204,11 +275,37 @@ struct Control {
 std::mutex control_mutex;
 Control control;
 
-bool Update(const ScreenFrame& frame) noexcept {
+bool Update(const ScreenFrame& input) noexcept {
+  auto frame = input;
   std::lock_guard lock(control_mutex);
-  if (control.frame.owner && frame.owner != control.frame.owner) return false;
+  if (control.frame.owner && frame.owner != control.frame.owner) {
+    if (!control.frame.independent || !frame.independent) return false;
+    // The source's selected output has changed during a resize.
+    control.Restore();
+  }
+  if (control.frame.owner && frame.independent && frame.window == control.frame.window) {
+    // ResizeBuffers can be the last source event before a hot disable.
+    control.frame.width = frame.width;
+    control.frame.height = frame.height;
+  }
+#if defined(_WIN64)
+  // Upstream identifies UE3 and CS by the engine itself. Some UE3 games
+  // advertise no Unreal version or engine token at all.
+  if (frame.independent && frame.sr && frame.ratio && frame.engine == Id::UNKNOWN) {
+    if (control.frame.owner && (control.frame.engine == Id::FROM_SOFTWARE || control.frame.engine == Id::UNREAL)) {
+      frame.engine = control.frame.engine;
+      frame.family = control.frame.family;
+    } else if (frame.delivered && !(frame.automatic && frame.GameScale())) {
+      if (fromsoft::Detect()) frame.engine = Id::FROM_SOFTWARE;
+      else if (fg::PinRuntimeCallback() && ue3::Detect()) {
+        frame.engine = Id::UNREAL;
+        frame.family = Family::eUnreal;
+      }
+    }
+  }
+#endif
   const bool unity_game = frame.engine == Id::UNITY;
-  bool wanted = unity_game && (frame.vectors || (frame.sr && !frame.independent));
+  bool wanted = unity_game && (frame.vectors || frame.sr);
 #if defined(_WIN64)
   if (frame.independent) {
     wanted |= frame.sr && frame.ratio && (frame.engine == Id::FROM_SOFTWARE
@@ -221,7 +318,7 @@ bool Update(const ScreenFrame& frame) noexcept {
 #endif
   if (control.frame.owner && (!wanted || frame.window != control.frame.window || frame.engine != control.frame.engine
       || frame.family != control.frame.family || frame.independent != control.frame.independent
-      || (frame.sr && control.frame.sr && frame.automatic != control.frame.automatic))) control.Restore();
+      || (control.frame.sr && (!frame.sr || frame.automatic != control.frame.automatic)))) control.Restore();
   if (!wanted || !frame.owner || !frame.window || !frame.sequence) return false;
   if (frame.sequence == control.frame.sequence) {
     // An earlier screen receipt and a later missing-field report can
@@ -238,14 +335,14 @@ bool Update(const ScreenFrame& frame) noexcept {
   control.frame = frame;
   control.state.family = frame.family;
   if (!frame.automatic || !frame.sr) control.own_size = false;
-  else if (!control.state.scaled && frame.GameScale()) control.own_size = true;
+  else if (frame.GameScale() && (frame.independent ? !control.AtAskedSize() : !control.state.scaled)) control.own_size = true;
   const float scale = control.own_size ? 0.f : static_cast<float>(frame.ratio) / 10000.f;
   if (unity_game) {
     control.Unity(scale);
   }
 #if defined(_WIN64)
   else if (frame.independent) {
-    if (scale > 0.f) control.ResizeSource(scale);
+    if (scale > 0.f && frame.delivered) control.ResizeSource(scale);
   } else {
     control.Internal(scale);
   }

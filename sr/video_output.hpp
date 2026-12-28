@@ -435,7 +435,10 @@ class Output final : public temporal_backend::VideoOutputDx12 {
             if (scene_feed::Enabled()) {
               bridge::SceneDelivery* scene = nullptr;
               bridge::CurrentDepth({source->generation, source->sequence, source->display_epoch}, &scene);
-              if (scene) scene->raster_requested = true;
+              if (scene) {
+                scene->raster_requested = true;
+                if (scene->screen.Ratio()) scene->screen.selection |= bridge::ScreenRequest::DELIVERED;
+              }
             }
           }
         }
@@ -504,6 +507,17 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     Status status{};
     if (present_sr_) {
       if (!active) upscale_.Disable();
+      if (active && scene_feed::Enabled()) {
+        if (const auto identity = bridge::ReadSourceIdentity()) {
+          bridge::SceneDelivery* scene = nullptr;
+          bridge::CurrentDepth({identity->generation, identity->sequence, identity->display_epoch}, &scene);
+          if (scene) {
+            const auto requested = sr::ResolveRatio(sr::GameMode::NATIVE_AA, true);
+            scene->screen = bridge::ScreenRequest::For(latest_.output_width, latest_.output_height,
+                                                       requested.EngineRatio(), requested.Automatic());
+          }
+        }
+      }
       latest_.level = sr::QualityFromDimensions(latest_.input_width, latest_.input_height,
                                                 latest_.output_width, latest_.output_height);
       latest_.preset = sr::ResolveSettings(sr::ReadSettings(), sr::GameMode::UNKNOWN,

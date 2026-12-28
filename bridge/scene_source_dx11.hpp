@@ -82,6 +82,7 @@ class Interval {
 
  public:
   feed::discovery::DepthProjection projection;
+  std::optional<scene_feed::engine::Result> recognized;
 #if defined(NR_NEXUS_DEV_CONTROL)
   struct Trace {
     feed::discovery::DepthSource::Observation depth;
@@ -160,6 +161,7 @@ class Interval {
     }
     state.output = output;
     const auto engine = state.engine.Get(output.device, window);
+    recognized = engine;
     // Known permutations can supply the fields without a graph. A missing
     // depth can also come from the displayed DSV without a temporal pass.
     scene::OnPresent(context, sequence, generation, true, false, nullptr, nullptr, output, 0, false, nullptr,

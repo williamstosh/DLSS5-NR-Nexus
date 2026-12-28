@@ -114,6 +114,11 @@ struct RatioSelection {
   GameMode profile = GameMode::UNKNOWN;
   bool native_default = false;
 
+  bool Automatic() const noexcept { return !basis_points && requested == GameMode::UNKNOWN; }
+  uint32_t EngineRatio() const noexcept {
+    return basis_points ? basis_points : NativeModeRatio(Automatic() ? profile : requested);
+  }
+
   bool WantsModeDefault() const noexcept {
     return !basis_points && requested < GameMode::COUNT && requested != mode;
   }

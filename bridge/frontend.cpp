@@ -45,6 +45,7 @@
 
 namespace {
 namespace bridge = renodx::addons::dlss5::bridge;
+namespace engine = renodx::addons::dlss5::scene_feed::engine;
 namespace api = reshade::api;
 using Event = reshade::addon_event;
 using Level = reshade::log::level;
@@ -357,6 +358,8 @@ void Destroy(api::swapchain* chain, bool resize) {
   // require a queue submission on retirement. ReShade holds that same queue
   // lock while other chains enter Finish, so neither wait may hold registry.
   std::unique_lock lock(output->mutex);
+  output->producer.ReleaseScreen(resize);
+  if (!resize) engine::Release(reinterpret_cast<uintptr_t>(chain));
   DestroyMetadata(chain, *output);
   lock.unlock();
   bridge::depth11::Retire(chain);
@@ -805,6 +808,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
 
     ++output->attempts;
     const auto* page = sink.State();
+    engine::ScreenFrame screen{.owner = reinterpret_cast<uintptr_t>(chain), .window = window};
+    sink.UpdateScreen(screen, scene_interval.recognized);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (api == api::device_api::d3d9 && page) {
       auto& stats = output->depth9;
@@ -1058,6 +1063,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE host) 
   reshade::unregister_event<Event::finish_present>(Finish);
   reshade::unregister_event<Event::destroy_swapchain>(Destroy);
   for (auto* chain : chains) Destroy(chain, false);
+  engine::Release();
   for (auto* device : devices) DestroyDevice(device);
   bridge::WglPresentation::Unbind();
   bridge::official_dx9::Shutdown();
