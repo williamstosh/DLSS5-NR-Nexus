@@ -2573,7 +2573,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 if (discover_motion12) {
                   temporal_backend::SceneMotionDx12 camera;
                   auto& depth12 = stream.standalone_depth12;
-                  if (!bridge::SceneProjection{depth12.world_to_clip}) {
+                  if (!bridge::SceneProjection{depth12.world_to_clip} || depth12.optics.turn_only) {
                     embedded_fsr2::ReadSceneCamera(queue->get_device(), depth12, stream.scene_camera_place12);
                   }
                   const bridge::SceneProjection projection{depth12.world_to_clip};
@@ -2588,9 +2588,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                                        depth12.jitter[1] / depth12.source.height};
                     }
                   }
-                  if (stream.scene_cameras12.Advance(projection, depth12.source.reversed, sequence, previous, camera.camera)) {
+                  depth12.lens = {depth12.optics.x, depth12.optics.y};
+                  if (stream.scene_cameras12.Advance(projection, depth12.source.reversed, sequence, previous, camera.camera,
+                                                       depth12.optics.turn_only, depth12.lens.turn)) {
                     stream.scene_camera_motion12 = camera;
                   }
+                  depth12.lens.turn_known = stream.scene_cameras12.turn_known;
                 }
                 scene_feed::Refine(output, output.generation, sequence,
                     {.depth = true, .depth_source = scene_feed::Source::DISCOVERED});

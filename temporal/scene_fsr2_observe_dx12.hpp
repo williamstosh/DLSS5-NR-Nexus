@@ -376,6 +376,7 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
   const auto use = [&](const policy::SceneCamera& selected) {
     std::copy_n(selected.viewProjection, frame.world_to_clip.size(), frame.world_to_clip.begin());
     frame.jitter = {selected.jitterX, selected.jitterY};
+    frame.optics = {static_cast<float>(selected.focalX), static_cast<float>(selected.focalY), selected.turnOnly};
   };
   std::array<float, 1024> values;
   auto active = std::span(candidates).first(count);
@@ -390,7 +391,7 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
       source.address += offset;
       if (source.Read(*owner, std::span(values).first(size)) != size) break;
       const auto selected = policy::SceneCameraAt(values.data(), size, 0, held.columns, width, height, held.form);
-      if (selected.found && !selected.turnOnly) return use(selected);
+      if (selected.found) return use(selected);
       break;
     }
     held = {};
@@ -415,7 +416,6 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
   if (best < 0) return;
   const auto choice = static_cast<size_t>(best);
   const auto& selected = found[choice];
-  if (selected.turnOnly) return;
   held = owners[choice].place;
   held.offset = selected.offset;
   held.columns = selected.columns;

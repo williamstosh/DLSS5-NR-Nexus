@@ -1634,7 +1634,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       slot.camera_acquire = slot.acquire_id;
       auto* z = SubmittedAttachment(slot, false);
       const auto lens = [](const camera_vk::Frame& frame) {
-        SceneLensDx12 value{frame.lens[0], frame.lens[1], frame.turnKnown};
+        temporal_backend::SceneLensDx12 value{frame.lens[0], frame.lens[1], frame.turnKnown};
         if (frame.turnKnown) std::copy_n(frame.turn, 3, value.turn);
         return value;
       };

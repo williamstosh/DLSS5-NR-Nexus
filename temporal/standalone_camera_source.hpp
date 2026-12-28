@@ -123,6 +123,11 @@ struct VelocityTarget {
   uint64_t key = 0, token = 0;
 };
 
+struct ProjectionInfo {
+  float x = 0.f, y = 0.f;
+  bool turn_only = false;
+};
+
 struct DepthSource {
   DeviceQueue source;
   FrameId frame;
@@ -658,12 +663,13 @@ struct DepthRoots {
     }
   }
 
-  std::array<double, 16> Projection(uint32_t width, uint32_t height, std::array<float, 2>* jitter = nullptr) const noexcept {
+  std::array<double, 16> Projection(uint32_t width, uint32_t height, std::array<float, 2>* jitter = nullptr,
+                                    ProjectionInfo* lens = nullptr) const noexcept {
     namespace policy = ::scene_feed::live_policy;
-    // ChooseSceneCamera compares the strongest overall and square-pixel
-    // candidates. Keep only the strongest member of each class.
-    std::array<policy::SceneCamera, 2> best;
-    uint32_t weights[2]{};
+    // Keep both pixel shapes and both kinds of camera. The upstream
+    // picker prefers one that can describe translation when available.
+    std::array<policy::SceneCamera, 4> best;
+    uint32_t weights[4]{};
     uint32_t count = 0;
     for (const auto& run : runs) {
       const auto& bytes = *run.bytes;
@@ -678,12 +684,14 @@ struct DepthRoots {
       const auto n = policy::FindSceneCameras(values.data(), static_cast<uint32_t>(values.size()),
                                                width, height, found, 4);
       for (uint32_t i = 0; i < n; ++i) {
-        if (found[i].turnOnly) continue;
-        const uint32_t slot = count && policy::SquarePixels(best[0]) != policy::SquarePixels(found[i]) ? 1u : 0u;
+        if (found[i].turnOnly && !lens) continue;
+        uint32_t slot = 0;
+        while (slot < count && (best[slot].turnOnly != found[i].turnOnly
+            || policy::SquarePixels(best[slot]) != policy::SquarePixels(found[i]))) ++slot;
         if (weights[slot] >= run.best) continue;
         best[slot] = found[i];
         weights[slot] = run.best;
-        count = (std::max)(count, slot + 1);
+        if (slot == count) ++count;
       }
     }
     const auto pick = policy::ChooseSceneCamera(count, false, [&](uint32_t i) -> const auto& { return best[i]; },
@@ -693,6 +701,7 @@ struct DepthRoots {
       const auto& camera = best[static_cast<size_t>(pick)];
       std::copy_n(camera.viewProjection, matrix.size(), matrix.begin());
       if (jitter) *jitter = {camera.jitterX, camera.jitterY};
+      if (lens) *lens = {static_cast<float>(camera.focalX), static_cast<float>(camera.focalY), camera.turnOnly};
     }
     return matrix;
   }
@@ -1211,9 +1220,11 @@ class Observer {
   // sealed. The camera's matrix and indirect-work verdicts do not classify
   // this texture. Identity, writes and the final SRV state are independent.
   std::optional<DepthSource> BorrowDepth(const FrameView& view, uint64_t generation, uint64_t displayed,
-                                         std::array<double, 16>* camera = nullptr, std::array<float, 2>* jitter = nullptr) {
+                                         std::array<double, 16>* camera = nullptr, std::array<float, 2>* jitter = nullptr,
+                                         ProjectionInfo* lens = nullptr) {
     if (camera) *camera = {};
     if (jitter) *jitter = {};
+    if (lens) *lens = {};
     const internal::ObservationLock lock(mutex_);
     const auto found = queues_.find(view.source.queue);
     if (found == queues_.end() || found->second.token || !MatchesSealedDepthView(found->second, view)) return {};
@@ -1250,7 +1261,7 @@ class Observer {
     // writes above still conflict, and a recycled allocation learns anew.
     result.direction_known = queue.convention != 0;
     result.reversed = queue.convention == 2;
-    if (camera && !pass.roots.runs.empty()) *camera = pass.roots.Projection(source.width, source.height, jitter);
+    if (camera && !pass.roots.runs.empty()) *camera = pass.roots.Projection(source.width, source.height, jitter, lens);
     queue.borrowed_token = source.token;
     return result;
   }
@@ -1274,7 +1285,8 @@ class Observer {
   }
 
   bool ConfirmDepth(const DepthSource& proof, const FrameView& current, uint64_t generation, uint64_t displayed,
-                    std::array<double, 16>* camera = nullptr, std::array<float, 2>* jitter = nullptr) const {
+                    std::array<double, 16>* camera = nullptr, std::array<float, 2>* jitter = nullptr,
+                    ProjectionInfo* lens = nullptr) const {
     const std::shared_lock lock(mutex_);
     const auto found = queues_.find(proof.source.queue);
     if (found == queues_.end() || found->second.token != 0 || !DepthFrame(found->second, current)) return false;
@@ -1291,7 +1303,7 @@ class Observer {
            && actual.width == proof.width && actual.height == proof.height
            && actual.state == proof.state && actual.reversed == proof.reversed;
     if (matched && camera && !window.pass.roots.runs.empty()) {
-      *camera = window.pass.roots.Projection(proof.width, proof.height, jitter);
+      *camera = window.pass.roots.Projection(proof.width, proof.height, jitter, lens);
     }
     return matched;
   }

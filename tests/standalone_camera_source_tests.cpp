@@ -15,6 +15,7 @@
 #include <optional>
 #include <string_view>
 
+#include "../bridge/scene_reprojection.hpp"
 #include "../temporal/standalone_camera_events.hpp"
 #include "../temporal/standalone_xefg_virtual_camera.hpp"
 
@@ -1733,9 +1734,10 @@ void TestD12BorrowWatch() {
   std::array<double, 16> matrix{};
   const std::array<double, 16> missing{};
   std::array<float, 2> offset{};
+  camera::ProjectionInfo lens;
   const auto borrow = [&] {
     const auto current = seal();
-    const auto source = current ? observe.BorrowDepth(*current, 9, OUTPUT, &matrix, &offset) : std::nullopt;
+    const auto source = current ? observe.BorrowDepth(*current, 9, OUTPUT, &matrix, &offset, &lens) : std::nullopt;
     return source && source->reversed && observe.CurrentBorrow(*source);
   };
   begin();
@@ -1746,6 +1748,21 @@ void TestD12BorrowWatch() {
   Check(borrow() && matrix[2] == 0 && matrix[3] == .28125 && matrix[10] == -.1f && matrix[11] == .9f
             && matrix[14] == 1 && std::abs(offset[0] - .25f) < 1.e-5f && offset[1] == 0.f,
         "submitted root camera retains its pixel offset separately from the unjittered transform");
+  Check(lens.x == .5625f && lens.y == 1.f && !lens.turn_only, "preserve the actual projection scales");
+  renodx::addons::dlss5::bridge::CameraHistory history;
+  float relative[11]{}, turn[3]{};
+  history.Advance({matrix}, true, 1, 0, relative);
+  begin();
+  roots(true);
+  // A projection matrix alone can have the same coefficients as an
+  // identity view at the origin. Give the observer a real yaw instead.
+  const float c = std::cos(.1f), s = std::sin(.1f);
+  const camera::Matrix rotation{c, 0, s, 0, 0, 1, 0, 0, -s, 0, c, 0, 0, 0, 0, 1};
+  observe.PushConstants(LIST, 1, ROOT_LAYOUT, 3, 0, 16, rotation.data());
+  draw(false, true, 1, OUTPUT, true);
+  Check(borrow() && lens.turn_only && lens.y == 1.f, "rotation-only draw still supplies the lens");
+  Check(!history.Advance({matrix}, true, 2, 1, relative, lens.turn_only, turn) && history.turn_known
+            && std::abs(std::abs(turn[1]) - .1f) < 1.e-5f, "retain the measured turn without inventing translation");
   begin();
   roots(true);
   draw(false, true, 3, OUTPUT, false);

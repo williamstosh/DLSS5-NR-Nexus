@@ -15,9 +15,12 @@ namespace renodx::addons::dlss5::bridge {
 struct CameraHistory {
   SceneProjection previous;
   uint64_t sequence = 0;
+  bool previous_turn_only = false, turn_known = false;
 
   bool Advance(const SceneProjection& camera, bool reversed, uint64_t current, uint64_t reference,
-               float (&coefficients)[11]) noexcept {
+               float (&coefficients)[11], bool turn_only = false, float* turn = nullptr) noexcept {
+    const bool placed = !std::exchange(previous_turn_only, turn_only) && !turn_only;
+    turn_known = false;
     const auto last = std::exchange(previous, camera);
     const auto prior = std::exchange(sequence, current);
     if (!reference || reference != prior || !camera || !last) return false;
@@ -26,6 +29,10 @@ struct CameraHistory {
     policy::SceneCamera before{.found = true}, now{.found = true};
     std::ranges::copy(last.world_to_clip, before.viewProjection);
     std::ranges::copy(camera.world_to_clip, now.viewProjection);
+    if (turn) turn_known = policy::CameraTurn(before, now, turn);
+    // A view centred on the origin provides a rotation for SolveCS, not
+    // a camera displacement. Keep the full clip transform independent.
+    if (!placed) return false;
     // The shared texture already contains near-one Z. Adapt the transform
     // for forward-Z sources instead of flipping the image a second time.
     return policy::CameraClipToPrevClip(before, now, coefficients)

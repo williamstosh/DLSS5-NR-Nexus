@@ -1066,6 +1066,7 @@ struct PresentStream {
     } else if (scene_generation == scene_feed::Generation()) {
       source.vertical_focal = scene_vertical_focal;
       source.orthographic = scene_orthographic;
+      if (observed_depth && standalone_depth12.source.generation == observed_depth) source.lens = standalone_depth12.lens;
     }
     return source;
   }

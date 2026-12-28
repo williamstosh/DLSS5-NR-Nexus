@@ -26,6 +26,8 @@ struct FrameDepth {
   uint64_t configuration_id = 0, scene_generation = 0;
   std::array<double, 16> world_to_clip{};
   std::array<float, 2> jitter{};
+  camera::ProjectionInfo optics;
+  temporal_backend::SceneLensDx12 lens;
 
   explicit operator bool() const noexcept { return borrowed || read; }
 
@@ -119,11 +121,12 @@ struct DepthRequest {
     if (current != configuration || !scene_feed::Enabled() || scene_generation != scene_feed::Generation()) return {};
     if (!ready_.load(std::memory_order_acquire) || !result_.Current()
         || !camera::observer.ConfirmDepth(result_.source, view, generation, reinterpret_cast<uintptr_t>(color),
-                                           &result_.world_to_clip, &result_.jitter)) {
+                                           &result_.world_to_clip, &result_.jitter, &result_.optics)) {
       if (!frontend || !queue || !color || !view.surface.depth_owner) return {};
       std::array<double, 16> world_to_clip{};
       std::array<float, 2> jitter{};
-      const auto source = camera::observer.BorrowDepth(view, generation, reinterpret_cast<uintptr_t>(color), &world_to_clip, &jitter);
+      camera::ProjectionInfo optics;
+      const auto source = camera::observer.BorrowDepth(view, generation, reinterpret_cast<uintptr_t>(color), &world_to_clip, &jitter, &optics);
       auto* depth = static_cast<ID3D12Resource*>(view.surface.depth_owner.get());
       if (!source || source->request.lock().get() != this || !BorrowableDepth(depth->GetDesc(), source->width, source->height)
           || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return {};
@@ -133,7 +136,7 @@ struct DepthRequest {
           || !renodx::utils::directx::SameNativeObject(device.Get(), depth_device.Get())) return {};
       FrameDepth direct{.source = *source, .frame = frame, .borrowed = frontend,
                         .configuration_id = configuration, .scene_generation = scene_generation,
-                        .world_to_clip = world_to_clip, .jitter = jitter};
+                        .world_to_clip = world_to_clip, .jitter = jitter, .optics = optics};
       if (!direct.Resolve(queue.Get(), color, current, frame)) return {};
 #if defined(NR_NEXUS_DEV_CONTROL)
       depth_diagnostics::confirmed.fetch_add(1, std::memory_order_relaxed);

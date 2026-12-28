@@ -1745,7 +1745,7 @@
         ["temporal_window.hpp", "frame.native_depth = ordinary_dlaa ? ResolveOrdinaryDepth12(stream, owner->second, native_queue, frame)"],
         ["temporal_window.hpp", ": ResolveSceneDepth12(stream, native_queue, frame);"],
         ["temporal/standalone_camera_source.hpp", "&& !(window.watch_only && (pass.direct_buffers & window.BufferBit(displayed))))"],
-        ["temporal/scene_depth_request_dx12.hpp", "const auto source = camera::observer.BorrowDepth(view, generation, reinterpret_cast<uintptr_t>(color), &world_to_clip, &jitter);"],
+        ["temporal/scene_depth_request_dx12.hpp", "const auto source = camera::observer.BorrowDepth(view, generation, reinterpret_cast<uintptr_t>(color), &world_to_clip, &jitter, &optics);"],
         ["present_path.hpp", "depth_input = depth_turn.Bind(stream, native_queue, source_frame, &owner->second);"],
         ["present_path.hpp", "if (lock.owns_lock() && temporal_backend::standalone_camera_source::observer.CurrentBorrow(depth.source)"],
         ["temporal_window.hpp", "stream.AttributeSceneDepth12(stream.standalone_guides);"],
