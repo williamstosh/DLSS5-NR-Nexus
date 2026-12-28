@@ -15,7 +15,14 @@ python -I -B tools/scene-feed/vendor.py
 ./tests/cross_api/vulkan_wsi.ps1
 ```
 
-The WSI check uses a mock ICD on x86 and x64. It also runs the original Vulkan camera CPU policy and submit routes plus the Bridge's exact-depth, conflicting-view and reset regression on x64.
+After building the Add-on, use the generated Scene Feed shader headers for the WARP composition and HUD tests.
+
+```powershell
+./tools/run-tests.ps1 -Suite scene-layers-dx12,scene-composition-dx12 -ShaderIncludeDirectory build/dlss5.include -DevControlMode Off
+./tools/run-tests.ps1 -Suite scene-layers-dx12,scene-composition-dx12 -ShaderIncludeDirectory build/dev-control/dlss5.include -DevControlMode On
+```
+
+The WSI check uses a mock ICD on x86 and x64 for the legacy and dynamic rendering routes, including suspended and resumed rendering. It also runs the original Vulkan camera CPU policy and submit routes plus the Bridge's exact-depth, conflicting-view and reset regression on x64.
 
 To compare an update, first check the release, file licenses and commit of a local [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) source tree. Stage it in a new directory, for example
 
@@ -28,7 +35,8 @@ The script records the supplied identity and hashes the original and adapted fil
 | Check | Evidence and scope |
 | --- | --- |
 | Vendor | Verifies the complete pinned subset. No download or staging. |
-| Upstream CPU | Runs the original census, constant-copy, D3D12 binding, engine fingerprint, game input, live policy, mip bias, scene graph and Vulkan observer tests once. The Vulkan observer fixture checks formats and when to copy attachments on the CPU and needs no Vulkan SDK or device. Checks original test bytes, imported headers, exit codes and per-test receipts. |
+| Upstream CPU | Runs the original census, constant-copy, D3D12 binding, engine fingerprint, game input, live policy, mip bias, scene graph and Vulkan observer tests, along with UE3, Unreal variables, FromSoftware, Unity camera and managed URP cases. The Vulkan observer fixture checks formats and when to copy attachments on the CPU and needs no Vulkan SDK or device. Checks original test bytes, imported headers, exit codes and per-test receipts. |
+| Composition and HUD WARP | Reads back picture motion, layered movement, sparse motion fill and preserved game vectors. Checks layer ordering, DX11 color layout and the original application image. |
 | Nexus engine | Checks identification and veto decisions. Local core CI compares the two builds and their business results. |
 | DX11 camera CPU | Select `-Suite scene-camera-dx11` to check camera history, jitter phase and conflicting views without a device or embedded shaders. |
 | DX11 WARP | Checks graph selection and motion decoding. Requires the D3D11 debug layer. The audit, TAA, FSR2 (DX11, DX12, Vulkan) and FSR3 DX11 tests compile current audit HLSL with `.local/shader-tools/fxc.exe` and embed it with the host's `build/Release/embed_file.exe`. Both builds must consume identical generated headers. |
@@ -39,7 +47,7 @@ Each run uses a fresh output directory. Inspect `result.json`, `inputs.json`, co
 
 ### Optional Vulkan checks
 
-Both suites require Vulkan headers and run only when selected explicitly. The CPU fixture exits before loading Vulkan. It checks attachment selection after submission, depth direction, resource reuse and the pause after SDK depth arrives.
+Both suites require Vulkan headers and run only when selected explicitly. The CPU fixture exits before loading Vulkan. It checks attachment selection after submission, depth direction, resource reuse and the pause while the SDK supplies depth and immediate reactivation when it stops.
 
 ```powershell
 ./tools/run-tests.ps1 -Suite scene-vulkan-cpu -SoftwareOnly
@@ -66,14 +74,15 @@ python -I -B tools/scene-feed/vendor.py
 ./tests/cross_api/vulkan_wsi.ps1
 ```
 
-WSI 检查在 x86 与 x64 上使用模拟 ICD，并在 x64 上运行原厂 Vulkan 相机策略与提交路径测试，以及 Bridge 同一深度、视角冲突和重置回归。
+WSI 检查在 x86 与 x64 上使用模拟 ICD，覆盖传统渲染、动态渲染及其挂起与恢复，并在 x64 上运行原厂 Vulkan 相机策略与提交路径测试，以及 Bridge 同一深度、视角冲突和重置回归。
 
 更新前先核对本地 [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) 源码的发布版本、文件许可与提交。可按上方英文部分的命令将筛选结果写入新目录，`$sourceTree` 指向已核实的源码根目录。脚本记录传入的版本和原始、适配后哈希，来源身份由维护者核实，现有副本不变。先对比两份清单，复核头文件路径修改、许可和资源契约，再更新仓库内副本，重跑本页测试和 [Census 回放](README.md)。
 
 | 检查 | 证据与范围 |
 | --- | --- |
 | 上游锁 | 验证全部固定文件，不下载或暂存更新。 |
-| 上游 CPU | 原样运行资源普查、常量复制、D3D12 绑定、引擎识别、游戏输入、运行策略、纹理 mip 偏移、场景图和 Vulkan 观察器九组测试各一次。Vulkan 观察器夹具在 CPU 上验证格式和附件复制时机，无需 Vulkan SDK 或设备。检查测试原始字节、引入的头文件、退出码与各组回执。 |
+| 上游 CPU | 原样运行资源普查、常量复制、D3D12 绑定、引擎识别、游戏输入、运行策略、纹理 mip 偏移、场景图和 Vulkan 观察器测试，并覆盖 UE3、Unreal 变量、FromSoftware、Unity 相机与托管 URP。Vulkan 观察器夹具在 CPU 上验证格式和附件复制时机，无需 Vulkan SDK 或设备。检查测试原始字节、引入的头文件、退出码与各组回执。 |
+| 运动合成与 HUD（WARP） | 构建后按[英文命令](#english)选用对应着色器头。回读图像运动、分层运动、稀疏补全和原有游戏矢量，核对图层顺序、DX11 颜色布局和游戏原图。 |
 | Nexus 引擎识别 | 验证识别与否决条件。本地核心 CI 比对普通与 DEV 构建凭据和业务结果。 |
 | DX11 相机 CPU | 选用 `-Suite scene-camera-dx11` 验证相机历史、抖动相位与冲突视图，无需图形设备或着色器生成头。 |
 | DX11 WARP | 验证场景图筛选与运动解码，需要 D3D11 调试层。运动审计、TAA、FSR2（DX11、DX12、Vulkan）及 FSR3 DX11 测试使用 `.local/shader-tools/fxc.exe` 编译当前审计 HLSL，并调用宿主的 `build/Release/embed_file.exe` 嵌入。两种构建必须使用内容一致的生成头。 |
@@ -84,7 +93,7 @@ WSI 检查在 x86 与 x64 上使用模拟 ICD，并在 x64 上运行原厂 Vulka
 
 ### 按需运行 Vulkan 测试
 
-两个套件都需要 Vulkan 头文件，仅在明确选用时运行。CPU 夹具在加载 Vulkan 前退出，验证提交后的附件选择、深度方向、资源复用和 SDK 提供深度后暂停观察的行为。
+两个套件都需要 Vulkan 头文件，仅在明确选用时运行。CPU 夹具在加载 Vulkan 前退出，验证提交后的附件选择、深度方向、资源复用和 SDK 供深度期间暂停观察、断供即恢复的行为。
 
 ```powershell
 ./tools/run-tests.ps1 -Suite scene-vulkan-cpu -SoftwareOnly

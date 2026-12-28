@@ -53,7 +53,7 @@ When applying a file directly to the game in the overlay, select **Include game 
 | Field | Meaning |
 | --- | --- |
 | `NRHookPoint` | `0` After SR, `1` Before SR, `2` Present. For passes 2–4, `NRPass{2,3,4}Stage` uses `0` Same as previous, `1` Before SR, `2` After SR, `3` Present. |
-| `NRSceneFeed` | Boolean. Defaults to on. Off stops scene discovery, motion reconstruction and experimental TAA replacement while independent game/mod inputs and estimation remain available. |
+| `NRSceneFeed` | Boolean. Defaults to on. Off stops discovery, fitting, reconstruction, TAA replacement and Bridge depth capture. It retires captured scene history. SDK and mod inputs, optical flow and Bridge color transport remain available. Legacy SourceDepth settings retain only a precision preference. Zero or a missing key allows automatic capture when Scene Feed is on. |
 | `NRUnifiedDLSSSR` | Boolean for supported game or mod pathways, TAA replacement and Present SR/DLAA. An existing configuration without the key defaults to off, subject to the DLAA migration below. |
 | `NRDLSSSRMode` | `0` no named mode (Auto or Follows the game when no ratio is set), `1` Performance, `2` Balanced, `3` Quality, `4` Ultra Performance, `5` Ultra Quality, `6` Native AA / DLAA, `7` Ultra Quality+. |
 | `NRDLSSSRUnifiedRatio` / `NRDLSSSRGlobalRatio` | Auto, Follows the game and named modes use `true` and `0`. A custom percentage uses mode `0`, `true` and `3333–10000` (33.33–100% per axis). `false` uses the saved `NRDLSSSRRatio…` for the effective mode. Zero clears an override. `NRDLSSSRQuality` is the old editor selection only. |
@@ -109,7 +109,7 @@ The private `slots.json` stores `official_lite`, `official_balanced`, `official_
 | 字段 | 含义 |
 | --- | --- |
 | `NRHookPoint` | `0` 超分后，`1` 超分前，`2` 呈现。第 2–4 层 `NRPass{2,3,4}Stage` 的 `0` 与上一 Pass 相同，`1` 超分前，`2` 超分后，`3` 呈现。 |
-| `NRSceneFeed` | 布尔值，默认开启。关闭后停止场景搜索、运动重建和实验性 TAA 接管，保留独立可用的游戏或 Mod 输入及已有估算。 |
+| `NRSceneFeed` | 布尔值，默认开启。关闭后停止发现、拟合、重建、TAA 接管和 Bridge 深度采集，退役已采集的场景历史。SDK 或 Mod 原生输入、光流估算和 Bridge 颜色传输继续运行。旧 SourceDepth 设置仅保留精度偏好，值为 0 或缺键时仍可随 Scene Feed 自动采集。 |
 | `NRUnifiedDLSSSR` | 原生或 Mod 接入、TAA 接管及呈现阶段 SR/DLAA 的统一布尔开关。已有配置缺键时默认关闭，旧版有效 DLAA 按下文迁移。 |
 | `NRDLSSSRMode` | `0` 不指定档位（无比例覆盖时为自动或跟随游戏），`1` 性能，`2` 均衡，`3` 画质，`4` 超级性能，`5` 超级质量，`6` 原生抗锯齿 / DLAA，`7` 超级质量+。 |
 | `NRDLSSSRUnifiedRatio` / `NRDLSSSRGlobalRatio` | 自动、跟随游戏与指定档位使用 `true` 和 `0`。自定义比例用档位 `0`、`true` 和 `3333–10000`（每轴 33.33–100%）。`false` 使用生效档位的 `NRDLSSSRRatio…`。比例为零表示清除覆盖。`NRDLSSSRQuality` 只保留旧编辑器档位。 |
