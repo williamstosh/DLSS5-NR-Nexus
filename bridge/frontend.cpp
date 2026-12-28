@@ -498,18 +498,21 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
       case api::device_api::d3d9: {
         name = "dx9";
         auto* resource = reinterpret_cast<IDirect3DResource9*>(static_cast<uintptr_t>(buffer.handle));
-        int64_t captured_qpc = 0;
+        bridge::Producer::DepthTicket ticket;
+        bridge::depth9::Candidate candidate;
         accepted = output->dx9.Present(static_cast<IDirect3DSurface9*>(resource), &sink,
             [&](bridge::Dx9Source::Path path, int64_t qpc) {
-              captured_qpc = qpc;
               sink.BeginFrame(window, source_api, color, metadata,
                   path == bridge::Dx9Source::Path::SHARED && source_depth_dx9, qpc);
+              ticket = sink.GetDepthTicket(qpc);
+              if (!ticket.sequence) return;
+              // This also arms the next interval. A busy relay may drop
+              // this frame's color, but the game still renders the next frame.
+              const auto* page = sink.State();
+              candidate = depth9_scope.GetCandidate(page->route.width, page->route.height, sink.RequestedCamera());
             },
             [&](IDirect3DDevice9* device, ID3D11Device* relay, bridge::depth9::Plane& plane) -> bridge::depth9::Ready {
-              const auto ticket = sink.GetDepthTicket(captured_qpc);
               if (!ticket.sequence) return {};
-              const auto* page = sink.State();
-              const auto candidate = depth9_scope.GetCandidate(page->route.width, page->route.height, sink.RequestedCamera());
               auto result = output->dx9.Depth().Convert(device, relay, plane, candidate,
                   source_depth_dx9 == 2 || sink.RequestedDepth() == bridge::DepthDemand::FLOAT32, __bridge_depth_sm3_ps);
 #if defined(NR_NEXUS_DEV_CONTROL)
