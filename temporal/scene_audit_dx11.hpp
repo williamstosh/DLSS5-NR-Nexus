@@ -266,7 +266,8 @@ class MotionAudit {
   bool Observe(ID3D11DeviceContext* context, const Pass& pass, const Resources& resources,
                AuditedMotion* output, std::optional<bool> reversed = std::nullopt,
                bool independent_depth = false, Camera&& resolve_camera = nullptr, bool want_motion = true,
-               const discovery::UnitySceneSource* unity = nullptr) noexcept {
+               const discovery::UnitySceneSource* unity = nullptr,
+               const discovery::DepthImage* attachment = nullptr) noexcept {
     namespace policy = ::scene_feed::live_policy;
     if (output) {
       *output = {};
@@ -355,10 +356,8 @@ class MotionAudit {
     const bool same_depth = z ? depth_id_ == z->id && depth_format_ == z->format && reversed == reversed_
                               : depth_id_ == 0;
     if (!same_depth) {
-      if (!z || depth_id_ != z->id || depth_format_ != z->format) {
-        previous_phase_ = false;
-        work.phase_signs = 0;
-      }
+      // Only the depth-edge votes depend on this SRV. Phase compares
+      // adjacent images, raster offsets and the motion field.
       orientation_.Reset();
       work.oriented = false;
       depth_id_ = (z ? z->id : 0);
@@ -470,7 +469,7 @@ class MotionAudit {
     // live.cpp's watch compares adjacent frames, never two isolated probes.
     check_motion = check_motion && (want_motion || proven) && points >= policy::kMinAuditSamples && (!proven || phase < 2);
     const bool compare = check_motion && work.history && work.history + 1 == sequence_ && (!proven || phase == 1);
-    const bool use_depth = depth_bound && (proven || independent_depth);
+    bool use_depth = depth_bound && (proven || independent_depth);
     if (!use_depth) {
       orientation_.Reset();
       work.oriented = false;
@@ -520,7 +519,7 @@ class MotionAudit {
                             && std::abs(previous_y_ - camera.previous_jitter_y) < 1.e-5f;
     // Once proven phase-free, the encoding is still usable without a CB
     // mirror. A mismatching pair, view change or contrary watch invalidates it.
-    const bool keep_unjittered = want_motion && proven && output->phase_orientation_known && same_depth
+    const bool keep_unjittered = want_motion && proven && output->phase_orientation_known
                                  && previous_flip_ == flip.flipped && camera.image_history
                                  && (!camera.phase_known || (have_phase && !previous_phase_))
                                  && convention_.IncludesJitter() == false;
@@ -546,8 +545,12 @@ class MotionAudit {
     // live_compose.cpp converts the game's camera from the stored
     // rows and Z to the display orientation and near-one convention.
     // Predict from the same coefficients in the existing decode dispatch.
+    // A saved DSV has its own viewport. Use it in this decode when
+    // the shader only reads motion. Independent D still has its normal
+    // Present reader, including the MSAA decoder and VS camera history.
+    const bool use_attachment = !z && attachment && attachment->plane;
     auto& camera_rows = camera.clip_to_previous;
-    const bool fill = output->coverage_insufficient && use_depth && oriented && camera.camera_pair
+    const bool fill = output->coverage_insufficient && (use_depth || use_attachment) && oriented && camera.camera_pair
                       && (scene_depth::RawInverted(reversed)
                           || policy::MirrorCameraDepth(camera_rows.data(), camera_rows.data(), true));
     if (fill && flip.flipped) policy::TurnCameraRows(camera_rows.data());
@@ -583,6 +586,10 @@ class MotionAudit {
       publish = false;
       if (!measure && !use_depth) return proven;
     }
+    if (publish && use_attachment) {
+      depth = attachment->plane;
+      use_depth = true;
+    }
     if (publish) {
       cb.modes[1] = 1;
       cb.truth[3] = receipts_.Ticket();
@@ -595,12 +602,19 @@ class MotionAudit {
       cb.jitter_uv[1] = dy / graph.height;
       cb.truth[2] = (compare_phase ? 1u : 0u) | (output->raw_includes_jitter ? 2u : 0u);
     }
+    if (use_depth && !target(graph.width, graph.height, DXGI_FORMAT_R32_FLOAT, false, &depth_)) {
+      if (!publish || !use_attachment) return invalidate();
+      use_depth = false;
+    }
     if (use_depth) {
-      if (!target(graph.width, graph.height, DXGI_FORMAT_R32_FLOAT, false, &depth_)) return invalidate();
       cb.modes[0] = fill && publish ? 3u : 1u;
       if (fill && publish) std::memcpy(cb.game_camera, camera_rows.data(), sizeof(camera_rows));
-      cb.sizes[2] = graph.width;
-      cb.sizes[3] = graph.height;
+      cb.sizes[2] = use_attachment ? attachment->active.width : graph.width;
+      cb.sizes[3] = use_attachment ? attachment->active.height : graph.height;
+      if (use_attachment) {
+        cb.origins[0] = attachment->active.x;
+        cb.origins[1] = attachment->active.y;
+      }
       cb.flips[0] = flip.flipped;
       cb.flips[2] = orient;
       cb.flips[3] = scene_depth::RawInverted(reversed);
@@ -719,7 +733,7 @@ class MotionAudit {
       output->depth_flipped = oriented && flip.flipped;
     }
     if (publish) {
-      output->camera_fill = fill;
+      output->camera_fill = fill && use_depth;
       output->receipt_queued = true;
       output->motion = motion_.texture;
       output->coverage = coverage_.texture;

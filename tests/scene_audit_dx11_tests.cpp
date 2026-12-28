@@ -413,7 +413,16 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
     for (const bool reversed : {true, false}) {
       active_frame();
       context->Begin(stats.Get());
-      Check(audit.Observe(context, pass, resources, &out, reversed, true, game_camera, true)
+      discovery::DepthImage attachment;
+      if (!encoded && !reversed) {
+        // Same saved plane, but this pass has no depth binding. Exercise
+        // the picker path with a known hole and real camera coefficients.
+        attachment.plane = fixture.srvs[2];
+        attachment.active = policy::RegionOf(0, 0, float(WIDTH), float(HEIGHT), WIDTH, HEIGHT, true);
+        attachment.reversed = reversed;
+        pass.graph.depth = UINT32_MAX;
+      }
+      Check(audit.Observe(context, pass, resources, &out, reversed, true, game_camera, true, nullptr, &attachment)
                 && out.camera_fill && out.motion && out.coverage && out.depth,
             "real game camera completes sparse velocities before polling");
       context->End(stats.Get());

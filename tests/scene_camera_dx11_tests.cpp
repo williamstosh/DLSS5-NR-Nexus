@@ -176,6 +176,22 @@ void CheckRefusals() {
 void CheckHistory() {
   {
     Fixture f;
+    Check(f.Train().camera_pair, "continuous camera before the depth binding changes");
+    f.Frame(160);
+    f.pass.graph.depth = UINT32_MAX;
+    f.pass.graph.reversed.reset();
+    const auto saved = f.history.Observe(f.pass, f.resources, nullptr, true);
+    Check(saved.image_history && saved.phase_known && saved.camera_pair, "the DSV supplies the current raw Z convention");
+    f.Frame(161);
+    const auto missing = f.history.Observe(f.pass, f.resources);
+    Check(missing.image_history && missing.phase_known && !missing.camera_pair, "losing D preserves the raster phase");
+    f.Frame(162);
+    f.pass.graph.depth = 1;
+    f.pass.graph.reversed = true;
+    Check(f.history.Observe(f.pass, f.resources).camera_pair, "the depth SRV resumes on the same color history");
+  }
+  {
+    Fixture f;
     f.Frame(0);
     f.history.Observe(f.pass, f.resources);
     f.Frame(1);

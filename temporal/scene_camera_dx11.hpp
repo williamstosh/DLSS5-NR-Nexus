@@ -185,7 +185,7 @@ class SceneCameraHistory {
   // MFG Unlocker ReadView: ViewToClip minus ViewToClipNoAA supplies the
   // phase even when ClipToPrevClip is absent. Check TemporalAAJitter's
   // previous offset where the view exposes it.
-  bool ReadUnreal(const float* values, SceneCameraEvidence* result) noexcept {
+  bool ReadUnreal(const float* values, SceneCameraEvidence* result, std::optional<bool> reversed) noexcept {
     namespace policy = ::scene_feed::live_policy;
     if (route_.family != MotionFamily::eUnreal4
         || route_.view.floats < policy::kUnrealViewBytes / sizeof(float)) return false;
@@ -208,7 +208,7 @@ class SceneCameraHistory {
     result->jitter_y = view.pixelsY;
     result->previous_jitter_x = prior.pixelsX;
     result->previous_jitter_y = prior.pixelsY;
-    if (!route_.reversed.has_value() || !view.cameraKnown || view.cameraRow < 0) return true;
+    if (!reversed.has_value() || !view.cameraKnown || view.cameraRow < 0) return true;
     const auto* matrix = values + 4 * view.cameraRow;
     if (matrix[15] <= 1.e-6f) return true;
     std::copy_n(view.camera, result->clip_to_previous.size(), result->clip_to_previous.begin());
@@ -219,7 +219,7 @@ class SceneCameraHistory {
     // ReadUnrealView matched both projections. The normalized depth
     // consumer uses near-one D and the camera without raster displacement.
     const auto* projection = policy::UnrealMatrix(values, route_.view.floats, view.projection + 4);
-    if (*route_.reversed && projection && projection[11] == 1.f && projection[10] <= 0.f && projection[14] > 0.f) {
+    if (*reversed && projection && projection[11] == 1.f && projection[10] <= 0.f && projection[14] > 0.f) {
       DirectX::XMFLOAT4X4 transform;
       std::memcpy(&transform, matrix, sizeof(transform));
       const auto determinant = DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(DirectX::XMLoadFloat4x4(&transform)));
@@ -250,7 +250,7 @@ class SceneCameraHistory {
                           && read(1, result->previous_jitter_x, result->previous_jitter_y);
   }
 
-  void Resolve(SceneCameraEvidence* result) const noexcept {
+  void Resolve(SceneCameraEvidence* result, bool direction_known) const noexcept {
     namespace policy = ::scene_feed::live_policy;
     Camera current, previous;
     bool saw_projection = false;
@@ -287,8 +287,7 @@ class SceneCameraHistory {
     result->previous_jitter_x = previous.jitterX;
     result->previous_jitter_y = previous.jitterY;
     double inverse[16];
-    if (!route_.reversed.has_value()
-        || !policy::CameraClipToPrevClip(previous, current, result->clip_to_previous.data())
+    if (!direction_known || !policy::CameraClipToPrevClip(previous, current, result->clip_to_previous.data())
         || !policy::Invert4(current.viewProjection, inverse)) return;
     auto& full = result->clip_to_previous_full;
     policy::Multiply4(previous.viewProjection, inverse, full.data());
@@ -299,7 +298,8 @@ class SceneCameraHistory {
   void Reset() noexcept { *this = {}; }
 
   SceneCameraEvidence Observe(const Pass& pass, const Resources& resources,
-                              ID3D11DeviceContext* context = nullptr) noexcept {
+                              ID3D11DeviceContext* context = nullptr,
+                              std::optional<bool> attachment_reversed = {}) noexcept {
     const auto& frame = pass.frame;
     const auto& graph = pass.graph;
     const auto& shader = pass.shader;
@@ -340,16 +340,21 @@ class SceneCameraHistory {
         && route.globals.offset < route.view.offset + route.view.floats * sizeof(float)
         && route.view.offset < route.globals.offset + route.globals.floats * sizeof(float)) return invalid();
     SceneCameraEvidence result;
+    // Losing the depth binding does not break the color history.
+    // Keep actual conflicts between two observed bindings distinct.
+    auto previous = route_;
+    if (!route.depth || !previous.depth) previous.depth = route.depth;
+    if (!route.reversed || !previous.reversed) previous.reversed = route.reversed;
     auto images = route;
-    images.globals = route_.globals;
-    images.view = route_.view;
+    images.globals = previous.globals;
+    images.view = previous.view;
     // The displayed output and its history can be separate MRTs, or the
     // engine can copy the history before the next call.
-    result.image_history = images == route_ && sequence_ + 1 == frame.sequence && qpc_ < pass.qpc
+    result.image_history = images == previous && sequence_ + 1 == frame.sequence && qpc_ < pass.qpc
                            && (output_ == history.id || graph.traced_history);
-    result.continuous = result.image_history && readable && route == route_;
+    result.continuous = result.image_history && readable && route == previous;
+    route_ = route;
     if (!result.continuous) {
-      route_ = route;
       unreal_ = {};
       respawn_ = {};
       jitter_ = remembered_ = {};
@@ -387,7 +392,11 @@ class SceneCameraHistory {
     count_ = std::min(FRAMES, count_ + 1);
     result.history_frames = count_;
     const bool typed_view = unreal_.found;
-    if (ReadUnreal(row + GLOBALS, &result)) {
+    // The depth picker can supply the current raw Z convention when
+    // this temporal shader does not sample depth. It does not own the
+    // shader's motion or color history and may come and go independently.
+    const auto reversed = graph.reversed ? graph.reversed : attachment_reversed;
+    if (ReadUnreal(row + GLOBALS, &result, reversed)) {
       jitter_ = remembered_ = {};
       return result;
     }
@@ -398,7 +407,7 @@ class SceneCameraHistory {
     }
     Learn(row);
     result.jitter = jitter_;
-    if (jitter_.found) Resolve(&result);
+    if (jitter_.found) Resolve(&result, reversed.has_value());
     EnginePhase(context, pass, resources, result);
     return result;
   }

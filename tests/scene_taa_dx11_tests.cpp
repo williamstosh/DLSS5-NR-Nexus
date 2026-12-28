@@ -1334,6 +1334,7 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
   const auto before = scene::Snapshot();
   bool takeover = false;
   bool saw_motion = false, saw_depth = false;
+  ComPtr<ID3D11Texture2D> attachment;
   const auto draw = [&](UINT n, bool hole, bool needs_motion, bool immediate = false) {
     if (n) Check(fixture.Advance(), "generic history exchange");
     WriteProjection(resources, n);
@@ -1354,6 +1355,19 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
     const auto original_calls = calls;
     scene::OnPresent(context, pass.frame.sequence - 1, pass.frame.epoch, true, takeover || !with_depth, Evaluate, Retire,
                      {}, 0, false, nullptr, {}, needs_motion);
+    if (attachment) {
+      namespace graph = feed::discovery;
+      std::lock_guard lock(graph::window.mutex);
+      bool reuse = false;
+      Check(graph::Start(context, pass.frame, &reuse, true, 0), "open the depth picker");
+      auto& source = graph::window.tracker->depth_source;
+      const feed::Surface plane{.id = feed::internal::SurfaceId(attachment.Get()), .width = WIDTH, .height = HEIGHT,
+                                .format = DXGI_FORMAT_D32_FLOAT, .kind = feed::Kind::DEPTH, .depth_stencil = true};
+      source.Bind(plane, attachment, pass.frame);
+      source.Draw(plane, graph::policy::kMinSceneDraws, true, true,
+                  graph::policy::RegionOf(16, 8, WIDTH / 2, HEIGHT / 2, WIDTH, HEIGHT, true));
+      source.Overwrite(context, plane.id, nullptr, true);
+    }
     const bool replaced = scene::OnPass(context, pass, resources);
     const bool expected = takeover && next_result == sr::DispatchResult::SUCCESS && pass.graph.stretch == feed::Stretch::NONE;
     Check(replaced == expected && calls == original_calls + unsigned(takeover),
@@ -1416,6 +1430,39 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
   Check(saw_motion && saw_depth == with_depth && learned.motion_deliveries == before.motion_deliveries + 1,
         "real motion can be learned and read without a depth SRV");
   if (!with_depth) {
+    // The next pass still has no depth SRV. The shared pre-clear image
+    // arrives after learning the motion and must not reset its history.
+    D3D11_TEXTURE2D_DESC shape{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+                              .Format = DXGI_FORMAT_D32_FLOAT, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_DEPTH_STENCIL};
+    std::vector<float> z(WIDTH * HEIGHT, .125f);
+    for (UINT y = 8; y < 8 + HEIGHT / 2; ++y) std::fill_n(&z[y * WIDTH + 16], WIDTH / 2, .75f);
+    const D3D11_SUBRESOURCE_DATA raw{z.data(), WIDTH * 4u};
+    Check(SUCCEEDED(device->CreateTexture2D(&shape, &raw, &attachment)), "saved DSV input");
+    const auto saved_width = render_width, saved_height = render_height;
+    render_width = WIDTH;
+    render_height = HEIGHT;
+    takeover = true;
+    next_result = sr::DispatchResult::SUCCESS;
+    const auto combined = draw(n++, false, true);
+    Check(combined && combined->motion && combined->depth && combined->depth_id == feed::internal::SurfaceId(attachment.Get())
+          && scene::Snapshot().camera_pair && !feed::discovery::window.tracker->depth_source.image.decoded,
+          "a DSV completes the motion-only temporal pass in its existing dispatch");
+    shape.Format = DXGI_FORMAT_R32_FLOAT;
+    shape.BindFlags = 0;
+    shape.Usage = D3D11_USAGE_STAGING;
+    shape.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> read;
+    Check(SUCCEEDED(device->CreateTexture2D(&shape, nullptr, &read)), "combined TAA depth staging");
+    context->CopyResource(read.Get(), combined->depth.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    Check(SUCCEEDED(context->Map(read.Get(), 0, D3D11_MAP_READ, 0, &map)), "inspect TAA depth");
+    const auto* first = static_cast<const float*>(map.pData);
+    Check(first[0] == .75f && first[(HEIGHT - 1) * map.RowPitch / 4 + WIDTH - 1] == .75f,
+          "the saved viewport covers the whole temporal input");
+    context->Unmap(read.Get(), 0);
+    render_width = saved_width;
+    render_height = saved_height;
+    feed::discovery::Reset();
     scene::Reset();
     return;
   }

@@ -700,14 +700,34 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     auto& audit = *stream->audit;
     feed::AuditedMotion candidate;
     feed::SceneCameraEvidence camera;
+    feed::discovery::DepthImage attachment;
+    uint64_t selected = 0;
+    if (needs_motion && pass.graph.depth == UINT32_MAX) {
+      // The same pre-clear snapshot and region are available to both
+      // the immediate decode and Present. Never retain the game's DSV.
+      auto& graph = feed::discovery::window;
+      std::lock_guard lock(graph.mutex);
+      if (graph.tracker && graph.active.load(std::memory_order_relaxed) == context && !graph.tracker->finished) {
+        auto& source = graph.tracker->depth_source;
+        selected = source.AtTemporalPass(context, 0);
+        const auto& image = source.image;
+        if (selected && image.samples.Count == 1) {
+          attachment.plane = image.plane;
+          attachment.active = image.active;
+          attachment.reversed = image.reversed;
+        }
+      }
+    }
+    const auto reversed = attachment.plane ? attachment.reversed : pass.graph.reversed;
     const auto observe = [&](bool known_orientation, bool flipped) noexcept {
       if (stream->phase_flipped && (!known_orientation || *stream->phase_flipped != flipped)) {
         stream->camera.Reset();
       }
-      camera = stream->camera.Observe(pass, resources, context);
+      camera = stream->camera.Observe(pass, resources, context, attachment.reversed);
       return camera;
     };
-    const bool proven = audit.Observe(context, pass, resources, &candidate, pass.graph.reversed, true, observe, needs_motion);
+    const bool proven = audit.Observe(context, pass, resources, &candidate, reversed, true, observe, needs_motion,
+                                      nullptr, &attachment);
     const std::optional<bool> orientation = candidate.phase_orientation_known
         ? std::optional<bool>(candidate.phase_flipped) : std::nullopt;
     if (!candidate.sample_observed) {
@@ -732,7 +752,10 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       fields.width = candidate.width;
       fields.height = candidate.height;
       if (pass.graph.depth < pass.input_count) fields.depth_id = pass.inputs[pass.graph.depth].id;
-      if (candidate.depth_orientation_known) fields.depth = std::move(candidate.depth);
+      if (candidate.depth_orientation_known) {
+        fields.depth = std::move(candidate.depth);
+        if (attachment.plane) fields.depth_id = selected;
+      }
       if (camera.phase_known && orientation) {
         fields.jitter_known = true;
         fields.jitter_x = camera.jitter_x;
@@ -766,7 +789,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     counts.audit_state = audit.State();
     counts.flip_known = audit.FlipKnown();
     counts.partial_motion = proven && candidate.coverage_insufficient;
-    counts.depth_direction_known = pass.graph.reversed.has_value();
+    counts.depth_direction_known = reversed.has_value();
     counts.depth_orientation_known = candidate.depth_orientation_known;
     counts.depth_flipped = candidate.depth_flipped;
     counts.watch_windows = audit.WatchWindows();
