@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "gl_api.hpp"
 
@@ -221,6 +222,13 @@ void CheckEvidence() {
     p.Clear(TEXTURE, state, 1);
     p.Draw(state);
     p.Draw(State(TEXTURE, op));
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto& r = p.observed;
+    const bool opposite = op == GL_GREATER || op == GL_GEQUAL;
+    Check(!std::strcmp(r.reject, opposite ? "direction" : "comparison") && r.expected == 1
+              && r.comparison == static_cast<GLenum>(op) && r.clears == 1 && r.writes == 1,
+          "comparison failure retains the first whole draw and opening direction");
+#endif
     f.Reject("untrusted or inconsistent depth comparison");
   }
   f.Start();
@@ -232,6 +240,10 @@ void CheckEvidence() {
   p.Clear(TEXTURE, state, 1);
   p.Draw(state);
   p.Clear(TEXTURE, state, 1);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(!std::strcmp(p.observed.reject, "late_clear") && p.observed.clears == 2 && p.observed.writes == 1,
+        "late clear after a whole draw");
+#endif
   f.Reject("late clear");
   f.Start();
   p.Clear(TEXTURE, State(BUFFER), 1);
@@ -404,6 +416,7 @@ void CheckHostHandles() {
 void CheckNative() {
   Fixture f;
   f.scope.thread = GetCurrentThreadId();
+  f.pick.Seal(f.scope);
   const d::Native native{mock::Attachment, mock::Status, mock::Read, f.scope.context, true};
   auto& gl = mock::state;
   gl.rc = f.scope.context;
@@ -435,7 +448,29 @@ void CheckNative() {
       case 10: gl.clip = 0x935F; break;
       case 11: gl.type = GL_NONE; break;
     }
-    Check(!read().whole, "unsupported draw state");
+    const auto draw = read();
+    Check(!draw.whole, "unsupported draw state");
+    if (mode >= 4 && mode <= 10) {
+      f.Start();
+      f.pick.Clear(TEXTURE, State(), 1.f);
+      Check(f.pick.Draw(State()) && !f.pick.Draw(draw), "incomplete draw after a whole draw");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      f.pick.Reject("later");
+      const auto& r = f.pick.observed;
+      const char* kinds[] = {"subresource", "subresource", "scissor", "viewport", "range", "clip", "clip"};
+      Check(!std::strcmp(r.reject, "partial_draw") && !std::strcmp(r.limit.kind, kinds[mode - 4])
+                && r.handle == TEXTURE && r.fbo == 3 && r.comparison == GL_LESS && r.expected == 1
+                && r.writes == 1 && r.clears == 1, "first rejected draw preserved");
+      if (mode == 6) Check(r.limit.c == 1279 && r.limit.d == 720, "scissor bounds");
+      if (mode == 7) Check(r.limit.b == .5 && r.limit.c == 1280, "viewport bounds");
+      if (mode == 8) Check(r.limit.a == 0 && r.limit.b == .98, "device depth range");
+      if (mode >= 9) Check(r.limit.a == gl.origin && r.limit.b == gl.clip, "clip control");
+#endif
+      f.Reject("partial draw still rejects the frame");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      Check(!f.pick.observed.writes && !std::strcmp(f.pick.observed.reject, "none"), "seal resets the frame evidence");
+#endif
+    }
     const bool clear_ok = mode == 0 || mode == 3 || (mode >= 7 && mode <= 10);
     Check(read(true).whole == clear_ok, "state that applies to clears");
   }
