@@ -47,7 +47,8 @@ void* declaration_table[5]{};
 void* surface_table[13]{};
 void* texture_table[19]{};
 Face native_face{device_table}, foreign_face{device_table}, color{surface_table}, offscreen{surface_table},
-    surface{surface_table}, texture{texture_table}, declaration{declaration_table}, vertex_shader{declaration_table};
+    surface{surface_table}, shadow_depth{surface_table}, texture{texture_table},
+    declaration{declaration_table}, vertex_shader{declaration_table};
 
 struct Scene {
   D3DSURFACE_DESC desc{depth::internal::INTZ, D3DRTYPE_SURFACE, D3DUSAGE_DEPTHSTENCIL,
@@ -57,6 +58,7 @@ struct Scene {
   bool pure = false, extended = true, getters = true, bound = true, multi = false, foreign = false;
   bool indirect_color = false, missing_color = false, depth_desc_fails = false, color_desc_fails = false,
       color_extent_differs = false;
+  Face* depth_surface = &surface;
   unsigned color_desc_reads = 0;
   void (*during_viewport)() = nullptr;
   UINT levels = 1;
@@ -102,7 +104,7 @@ HRESULT STDMETHODCALLTYPE Target(Face*, DWORD index, Face** result) {
 }
 HRESULT STDMETHODCALLTYPE Bound(Face*, Face** result) {
   ++scene.reads;
-  return Borrow(scene.bound ? &surface : nullptr, result);
+  return Borrow(scene.bound ? scene.depth_surface : nullptr, result);
 }
 HRESULT STDMETHODCALLTYPE Viewport(Face*, D3DVIEWPORT9* view) {
   if (auto callback = std::exchange(scene.during_viewport, nullptr)) callback();
@@ -168,6 +170,7 @@ HRESULT STDMETHODCALLTYPE Transform(Face*, D3DTRANSFORMSTATETYPE kind, D3DMATRIX
 HRESULT STDMETHODCALLTYPE Describe(Face* face, D3DSURFACE_DESC* desc) {
   *desc = scene.desc;
   if (face == &surface && scene.depth_desc_fails) return D3DERR_INVALIDCALL;
+  if (face == &shadow_depth) desc->Width = desc->Height = 1024;
   if (face == &color || face == &offscreen) {
     ++scene.color_desc_reads;
     if (scene.color_desc_fails) return D3DERR_INVALIDCALL;
@@ -253,7 +256,7 @@ struct Chain final : api::swapchain {
 } chain, second;
 
 void Clear(float value = 1.f, uint32_t count = 0) {
-  Check(!Callback<Event::clear_depth_stencil_view>()(&commands, {surface.Id()}, &value, nullptr, count, nullptr),
+  Check(!Callback<Event::clear_depth_stencil_view>()(&commands, {scene.depth_surface->Id()}, &value, nullptr, count, nullptr),
         "never consume clear");
 }
 void Draw(uint32_t vertices = 3) {
@@ -283,9 +286,90 @@ uint64_t Present(bool expect, bool reversed = false, bool demand = true,
   }
   Callback<Event::finish_present>()(&queue, &chain);
   Check(native_face.references == 1 && foreign_face.references == 1 && color.references == 1
-            && offscreen.references == 1 && surface.references == 1 && texture.references == 1
+            && offscreen.references == 1 && surface.references == 1 && shadow_depth.references == 1
+            && texture.references == 1
             && declaration.references == 1 && vertex_shader.references == 1, "references escaped the frame");
   return generation;
+}
+
+void TestSegments(bool pure) {
+  scene = {};
+  scene.pure = pure;
+  std::optional<bridge::SceneCamera> camera;
+  Present(false, false, true, &camera);
+  const auto bind = [](bool off, Face* ds) {
+    scene.indirect_color = off;
+    scene.depth_surface = ds;
+    const api::resource_view rt{off ? offscreen.Id() : color.Id()};
+    Callback<Event::bind_render_targets_and_depth_stencil>()(&commands, 1, &rt, {ds ? ds->Id() : 0});
+  };
+
+  Clear();
+  Draw(600);
+  scene.view_x = 9.f;
+  scene.projection_z = .5f;
+  scene.compare = D3DCMP_GREATER;
+  Clear(0.f);
+  Draw();
+  Present(true, true, true, &camera);
+  Check(pure ? !camera : camera && camera->view[12] == 9.f, "only the last full clear owns the camera and direction");
+  scene.projection_z = -.5f;
+  scene.compare = D3DCMP_LESSEQUAL;
+  Clear();
+  Draw();
+  Clear();
+  Present(false);  // A full clear cannot inherit earlier draws.
+
+  for (const bool written : {false, true}) {
+    Clear();
+    if (written) Draw();
+    bind(true, &shadow_depth);
+    Clear();
+    const auto reads = scene.reads;
+    Draw();
+    Check(reads == scene.reads, "unrelated depth draws skip the main attachment");
+    bind(false, &surface);
+    Present(written);
+  }
+
+  Clear();
+  bind(false, nullptr);
+  bind(false, &surface);
+  const auto before = scene.color_desc_reads;
+  Draw();
+  Draw();
+  Check(scene.color_desc_reads == before + 1, "return to the original binding is verified once");
+  Present(true);
+  Clear();
+  bind(false, nullptr);
+  bind(false, &surface);
+  scene.foreign = true;
+  Draw();
+  scene.foreign = false;
+  Present(false);  // Event handles cannot replace a successful native rebind check.
+
+  for (const bool reclear : {false, true}) {
+    Clear();
+    Draw();
+    bind(true, &surface);
+    Draw();
+    bind(false, &surface);
+    if (reclear) Clear();
+    Draw();
+    Present(reclear);  // Same depth with an unrelated color was written.
+  }
+  Clear();
+  Draw();
+  Clear(1.f, 1);
+  Draw();
+  Present(false);
+  Clear();
+  std::thread outside([] { Draw(); });
+  outside.join();
+  Clear();
+  Draw();
+  Present(false);  // No full clear repairs overlapping ownership.
+  Present(false, false, false);
 }
 }  // namespace
 
@@ -495,15 +579,10 @@ int main() {
   reject([] { scene.desc.MultiSampleType = D3DMULTISAMPLE_4_SAMPLES; });
   reject([] { scene.desc.Format = D3DFMT_D24S8; });
   reject([] { scene.levels = 2; });
-  reject([] { Draw(); Clear(); });
+  reject([] { Draw(); Clear(.5f); });
   reject([] { Draw(); scene.compare = D3DCMP_GREATER; });
   reject([] { Callback<Event::destroy_resource_view>()(&fixture_device, {surface.Id()}); });
   reject([] { Callback<Event::destroy_resource>()(&fixture_device, {texture.Id()}); });
-  reject([] {
-    const api::resource_view rt{color.Id()};
-    Callback<Event::bind_render_targets_and_depth_stencil>()(&commands, 1, &rt, {});
-    Callback<Event::bind_render_targets_and_depth_stencil>()(&commands, 1, &rt, {surface.Id()});
-  });
   reject([] { Callback<Event::copy_resource>()(&commands, {}, {texture.Id()}); });
   reject([] {
     std::thread outside([] { Draw(); });
@@ -658,6 +737,8 @@ int main() {
   Clear();
   Draw();
   Check(!scene.reads, "non-Ex devices never arm");
+  TestSegments(false);
+  TestSegments(true);
   Callback<Event::destroy_swapchain>()(&chain, false);
   Callback<Event::destroy_command_queue>()(&queue);
   depth::Events(false);

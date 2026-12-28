@@ -361,7 +361,9 @@ struct Frame {
   DWORD thread = 0;
   bool reversed = false;
   bool written = false, attached_draw = false;
-  bool invalid = false;
+  bool invalid = false, contaminated = false;
+  bool other_depth = false, other_color = false, recheck = false;
+  uint32_t segment = 0;
   PureState states;
   uint32_t camera_draws = 0, largest_camera_sample = 0, extra_camera_samples = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -369,10 +371,21 @@ struct Frame {
 #endif
 
   void Clear(uint64_t surface, uint64_t resource, float depth, bool full) noexcept {
-    if (view || !full || !surface || !resource || (depth != 0.f && depth != 1.f)) {
+    if (!full || !surface || !resource || (depth != 0.f && depth != 1.f)) {
+      if (view && view != surface) Bind(0, surface);
+      else contaminated = true;
+      return;
+    }
+    if (view && thread != GetCurrentThreadId()) {
       invalid = true;
       return;
     }
+    // A new full clear replaces the depth contents, including any earlier
+    // incompatible writes. Thread/lifetime failures remain frame-wide.
+    ++segment;
+    camera_draws = largest_camera_sample = extra_camera_samples = 0;
+    written = attached_draw = contaminated = false;
+    other_depth = other_color = recheck = false;
     view = surface;
     texture = resource;
     // DX9 callbacks announce writes before the native command. Without a
@@ -382,10 +395,11 @@ struct Frame {
     reversed = depth == 0.f;
   }
   void Draw(Write state) noexcept {
-    if (!view || state == Write::NONE) return;
+    if (!view || other_depth || state == Write::NONE) return;
     if (thread != GetCurrentThreadId()) invalid = true;
+    else if (other_color) contaminated = true;
     else if (state == Write::ATTACHED_DRAW) attached_draw = true;
-    else if (state != (reversed ? Write::REVERSED : Write::FORWARD)) invalid = true;
+    else if (state != (reversed ? Write::REVERSED : Write::FORWARD)) contaminated = true;
     else written = true;
   }
   bool ProbeCamera(uint32_t vertices) noexcept {
@@ -401,12 +415,16 @@ struct Frame {
     return true;
   }
   void Bind(uint64_t rt, uint64_t ds) noexcept {
-    if (view && (rt != target.color || ds != view)) invalid = true;
+    if (!view) return;
+    other_depth = ds != view;
+    other_color = rt != target.color;
+    recheck |= other_depth || other_color;
   }
   bool HasDraw() const noexcept { return target.pure ? attached_draw : written; }
 
   bool Ready(const Target& next) const noexcept {
-    return !invalid && HasDraw() && view && texture && thread == GetCurrentThreadId() && target.pure == next.pure
+    return !invalid && !contaminated && HasDraw() && view && texture && thread == GetCurrentThreadId()
+        && target.pure == next.pure
         && target.color && target.color == next.color
         && target.width == next.width && target.height == next.height;
   }
@@ -613,7 +631,7 @@ void Sample(api::command_list* list, bool clear, Read read
       owner.frame.invalid = true;
       return;
     }
-    if (!clear && (!owner.frame.view || owner.stream)) return;
+    if (!clear && (!owner.frame.view || owner.frame.other_depth || owner.frame.contaminated || owner.stream)) return;
     ticket = owner.ticket;
     frame = owner.frame;
     owner.reading = true;
@@ -627,6 +645,7 @@ void Sample(api::command_list* list, bool clear, Read read
     if (owner.ticket != ticket || !owner.reading) return;
     owner.reading = false;
     if (!owner.frame.invalid) {
+      if (owner.frame.segment != frame.segment) owner.cameras = {};
       owner.frame = frame;
       if (camera && owner.cameras.count < owner.cameras.samples.size()) {
         owner.cameras.samples[owner.cameras.count++] = *camera;
@@ -650,16 +669,16 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
 #if defined(NR_NEXUS_DEV_CONTROL)
     frame->clear_seen = true;
 #endif
-    if (frame->view) {
-      frame->invalid = true;
-      return;
-    }
     auto texture = Bound(native, frame->target, view.handle
 #if defined(NR_NEXUS_DEV_CONTROL)
                          , &probe
 #endif
                          );
-    if (!texture) return;
+    if (!texture) {
+      if (frame->view && frame->view == view.handle) frame->contaminated = true;
+      else frame->Bind(0, view.handle);
+      return;
+    }
     D3DVIEWPORT9 viewport{};
     const bool full = !count && SUCCEEDED(native->GetViewport(&viewport)) && Full(viewport, frame->target);
     frame->Clear(view.handle, reinterpret_cast<uintptr_t>(texture.Get()), *depth, full);
@@ -674,13 +693,24 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
 inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) noexcept {
   if (vertices && instances) {
     Sample(list, false, [vertices](IDirect3DDevice9* native, Frame* frame, std::optional<CameraSample>* camera) {
+      // A bind alone is not a write. After a detour, verify the actual
+      // surface, texture and back buffer before counting resumed geometry.
+      if (frame->recheck && !frame->other_color) {
+        const auto texture = Bound(native, frame->target, frame->view);
+        if (!texture || reinterpret_cast<uintptr_t>(texture.Get()) != frame->texture) {
+          frame->contaminated = true;
+          return;
+        }
+        frame->recheck = false;
+      }
       if (frame->target.pure) {
         frame->Draw(frame->states.Observe(native, frame->target, frame->reversed));
         return;  // GetTransform also cannot supply a PURE camera.
       }
       const auto state = ObserveWrite(native, frame->target);
       frame->Draw(state);
-      if (!frame->target.motion || frame->invalid || state == Write::NONE || !frame->ProbeCamera(vertices)) return;
+      if (!frame->target.motion || frame->invalid || frame->contaminated || state == Write::NONE
+          || !frame->ProbeCamera(vertices)) return;
 
       ComPtr<IDirect3DVertexShader9> shader;
       if (FAILED(native->GetVertexShader(&shader)) || shader) return;
@@ -743,7 +773,8 @@ inline bool Indexed(api::command_list* list, uint32_t vertices, uint32_t instanc
 inline bool Copy(api::command_list* list, api::resource, api::resource dest) noexcept {
   Observe(list, [&](Owner& owner) {
     if (dest.handle && (dest.handle == owner.frame.texture || dest.handle == owner.frame.view)) {
-      owner.frame.invalid = true;
+      if (owner.frame.thread != GetCurrentThreadId()) owner.frame.invalid = true;
+      else owner.frame.contaminated = true;
     }
   });
   return false;
@@ -860,7 +891,7 @@ class PresentScope {
     if (!frame.Ready(next)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (!frame.target.color) return reject(SelectionResult::UNARMED);
-      if (frame.invalid) return reject(SelectionResult::CONFLICT);
+      if (frame.invalid || frame.contaminated) return reject(SelectionResult::CONFLICT);
       if (!frame.view) return reject(frame.clear_seen ? SelectionResult::UNMATCHED_CLEAR : SelectionResult::NO_CLEAR);
       if (!frame.HasDraw()) return reject(SelectionResult::NO_WRITE);
       if (frame.thread != GetCurrentThreadId()) return reject(SelectionResult::WRONG_THREAD);
