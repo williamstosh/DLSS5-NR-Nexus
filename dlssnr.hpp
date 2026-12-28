@@ -189,6 +189,7 @@
 #include "temporal/scene_taa_dx12.hpp"
 #include "temporal/scene_feed_dx11.hpp"
 #include "sr/scene_dx11.hpp"
+#include "temporal/scene_engine_runtime.hpp"
 #include "temporal/standalone_depth_dx11.hpp"
 #include "temporal/native_dlaa_session.hpp"
 #include "sr/video_runtime.hpp"
@@ -36650,6 +36651,7 @@ struct Setting {
   void StoreLocked(float value) const {
     if (b == &scene_feed::enabled) {
       scene_feed::SetEnabled(value != 0.f);
+      if (!scene_feed::Enabled()) scene_feed::engine::Release();
       return;
     }
     if (b == &enabled && value == 0.f) CancelAsyncAutoscalePreparation();
@@ -47362,6 +47364,7 @@ inline void LoadConfiguration() {
     }
     if (setting == &kSetSceneFeed) {
       scene_feed::SetEnabled(value != 0);
+      if (!scene_feed::Enabled()) scene_feed::engine::Release();
     } else if (setting->b != nullptr) {
       setting->b->store(value != 0);
     } else {

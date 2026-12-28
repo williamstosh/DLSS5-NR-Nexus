@@ -7,7 +7,7 @@
 #include <string_view>
 #include <type_traits>
 
-#include "temporal/scene_engine.hpp"
+#include "temporal/scene_engine_runtime.hpp"
 
 namespace {
 
@@ -115,6 +115,26 @@ void CheckWindowCache() {
 }  // namespace
 
 int main() try {
+  engine::ScreenFrame frame{.sequence = 1, .width = 1920, .height = 1080, .output_width = 1920, .output_height = 1080,
+                            .ratio = 6667, .sr = true};
+  probe::UnrealRatio lease;
+  Check(lease.Update(frame, true, true), "manual Ue4 extent trial");
+  frame.sequence += lease.hold.kHold + 1;
+  Check(!lease.Update(frame, true, true), "a failed pass gives the game's scale back");
+  ++frame.sequence;
+  Check(!lease.Update(frame, true, true), "a failed trial does not restart each Present");
+  frame.automatic = frame.delivered = true;
+  Check(frame.NeedsUnityVectors(), "an active Unity pass keeps its vector producer");
+  for (uint32_t n = 0; n < lease.hold.kTaken; ++n) {
+    ++frame.sequence;
+    lease.Update(frame, true, true);
+  }
+  Check(lease.hold.on && !lease.Update(frame, false, true), "real deliveries recover and disabling releases");
+  frame.width = 1280;
+  frame.height = 720;
+  Check(frame.GameScale(), "existing game scale survives automatic mode");
+  frame.delivered = false;
+  Check(!frame.NeedsUnityVectors() && !lease.Update(frame, true, true), "automatic size waits for an actual pass");
   for (const auto& entry : engine::fingerprint::kEngineNames) {
     const auto id = probe::Token(entry.key);
     Check(id != Id::UNKNOWN && std::string_view(engine::Name(id)) == entry.key, "stable engine token");

@@ -70,6 +70,7 @@ void ObserveOutputPresent(reshade::api::command_queue* queue, reshade::api::swap
 }
 
 void ObserveOutputDestroy(reshade::api::swapchain* swapchain, bool) {
+  nr::scene_feed::engine::Release(reinterpret_cast<uintptr_t>(swapchain));
   nr::output_framerate::DestroyPresentOutput(reinterpret_cast<uintptr_t>(swapchain));
 }
 
@@ -213,6 +214,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
   reshade::unregister_event<reshade::addon_event::dispatch>(nr::scene_feed::dx11::OnDispatch);
   nr::scene_feed::dx11::UninstallGraphEvents();
   if (!terminating) {
+    nr::scene_feed::engine::Release();
     nr::scene_feed::dx11::SetObserver(nullptr);
     nr::scene_feed::dx11::Reset();
     nr::sr::scene_dx11::Reset();

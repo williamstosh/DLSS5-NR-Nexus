@@ -1,0 +1,278 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+// Adapted from MFG Unlocker live.cpp, Copyright (c) 2026 Michael Robles.
+// See third_party/mfg-unlocker/LICENSE.
+#include "scene_engine_runtime.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <mutex>
+#include <numbers>
+
+#include "../fg_frame.hpp"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/unity_screen.h"
+#if defined(_WIN64)
+#include "../third_party/mfg-unlocker/source/native/scene_feed/creation_policy.h"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/creation_screen.h"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/dunia_policy.h"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/dunia_screen.h"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/fromsoft_policy.h"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/fromsoft_screen.h"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/respawn_screen.h"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/ue3_screen.h"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/unreal_cvars.h"
+#endif
+
+namespace renodx::addons::dlss5::scene_feed::engine {
+namespace {
+
+namespace policy = ::scene_feed::live_policy;
+namespace unity = ::scene_feed::unity_screen;
+#if defined(_WIN64)
+namespace creation = ::scene_feed::creation_screen;
+namespace dunia = ::scene_feed::dunia_screen;
+namespace fromsoft = ::scene_feed::fromsoft_screen;
+namespace respawn = ::scene_feed::respawn_screen;
+namespace ue3 = ::scene_feed::ue3_screen;
+namespace unreal = ::scene_feed::unreal_cvars;
+#endif
+
+// The upstream controllers address one main camera / graphics setting in
+// the process. Scope the lease to its real output and give it back even
+// when the last consumer stops before the next Present.
+struct Control {
+  ScreenFrame frame;
+  ScreenState state;
+  bool camera_asked = false, own_size = false;
+  uint64_t camera_ms = 0;
+  policy::PresentPace pace;
+  policy::ScaleRecovery recovery;
+#if defined(_WIN64)
+  internal::UnrealRatio unreal_scale;
+  policy::ScaleWhileTaken direct;
+  ::scene_feed::dunia_policy::ScaleLatch stretch;
+  bool ue3_size = false;
+  uint32_t original_width = 0, original_height = 0;
+  policy::ResolutionInputs resolution;
+#endif
+
+  void Restore() noexcept {
+    if (frame.engine == Id::UNITY) {
+      unity::WantVectors(false);
+      unity::ReleaseUrp(frame.window);
+      if (camera_asked && !unity::Busy()) unity::AskCamera(frame.window);
+    }
+#if defined(_WIN64)
+    if (frame.independent) {
+      if (frame.engine == Id::FROM_SOFTWARE) fromsoft::GiveBack(frame.width, frame.height);
+      if (ue3_size && frame.width == resolution.askedWidth && frame.height == resolution.askedHeight) {
+        ue3::Ask(frame.window, original_width, original_height);
+      }
+    } else if (frame.engine == Id::UNREAL) {
+      unreal::Want(false, 100.f);
+    } else if (frame.family == Family::eCreation) {
+      creation::BlurFirst(false);
+      creation::Want(0.f);
+    } else if (frame.family == Family::eDunia) {
+      dunia::Want(0.f, frame.window);
+    } else if (frame.family == Family::eRespawn) {
+      respawn::Want(0.f);
+    }
+#endif
+    *this = {};
+  }
+
+  void Unity(float scale) noexcept {
+    // Same pace and refresh intervals as UnityCameraLocked. A load hitch
+    // holds the camera request only, never an already available texture.
+    const uint64_t now = GetTickCount64();
+    pace.Present(now);
+    unity::WantVectors(frame.NeedsUnityVectors());
+    const auto last = unity::Last();
+    state.vertical_focal = last.lensKnown && !last.orthographic && last.fovDegrees >= 5.f && last.fovDegrees <= 170.f
+        ? 1.f / std::tan(last.fovDegrees * std::numbers::pi_v<float> / 360.f) : 0.f;
+    // Only ask for a smaller camera on a route which processes that
+    // camera. A final-image relay cannot undo Unity's built-in stretch.
+    const policy::ResolutionInputs in{.scale = scale, .atWindow = true, .dlss = frame.sr,
+        .engine = !frame.independent, .urp = last.urp.identified, .gameWidth = frame.width, .gameHeight = frame.height,
+        .windowWidth = frame.output_width, .windowHeight = frame.output_height};
+    recovery.Observe(in, last.urp.identified, !frame.delivered);
+    recovery.owned = last.urp.owned;
+    const bool render = in.urp && in.dlss && in.engine && !recovery.blocked && (frame.delivered || recovery.owned);
+    const unity::UrpTarget target{.width = frame.output_width, .height = frame.output_height,
+        .scale = render ? scale : 0.f, .nativeCanvas = render && scale > 0.f, .urpOnly = true};
+    const bool reconcile = unity::WantUrp(target);
+    state.scaled = last.urp.owned && last.urp.ready;
+    const bool changed = frame.NeedsUnityVectors() != camera_asked;
+    if (!reconcile && !changed && camera_ms && now - camera_ms < (last.vectors && last.lensKnown ? 5000u : 2000u)) return;
+    if (unity::Busy() || pace.SteadyMs(now) < policy::kUnitySteadyMs || !unity::AskCamera(frame.window)) return;
+    camera_ms = now;
+    camera_asked = frame.NeedsUnityVectors();
+  }
+
+#if defined(_WIN64)
+  void ResizeSource(float scale) noexcept {
+    const char* why = "";
+    const bool cs = frame.engine == Id::FROM_SOFTWARE;
+    constexpr auto CAPACITY = ::scene_feed::fromsoft_policy::kMaxListSizes;
+    uint32_t listed[2 * CAPACITY]{};
+    auto& in = resolution;
+    if (cs) {
+      if (!fromsoft::Detect()) return;
+      fromsoft::SetWindow(frame.window, false);
+      if (!fromsoft::Askable(frame.width, frame.height, why)) return;
+      if (fromsoft::TakeReturned()) in.asks = 0;
+      in.listedCount = fromsoft::ListedSizes(listed, CAPACITY);
+      in.listed = in.listedCount ? listed : nullptr;
+    } else {
+      if (!ue3::Detect() || !ue3::Askable(frame.window, why)) return;
+      in.busy = ue3::Busy();
+    }
+    in.windowWidth = frame.output_width;
+    in.windowHeight = frame.output_height;
+    in.gameWidth = frame.width;
+    in.gameHeight = frame.height;
+    in.engine = in.atWindow = in.bridged = in.dlss = true;
+    in.scale = scale;
+    uint32_t desired_width = 0, desired_height = 0;
+    policy::ScaleSize(scale, frame.output_width, frame.output_height, desired_width, desired_height);
+    in.mode = static_cast<policy::DlssMode>(policy::DlssQualityFor(desired_width, desired_height,
+                                                                  frame.output_width, frame.output_height));
+    state.scaled = in.gameWidth == in.askedWidth && in.gameHeight == in.askedHeight;
+    in.reached |= state.scaled;
+    const auto step = policy::PlanResolution(in);
+    in.listed = nullptr;
+    in.listedCount = 0;
+    if (!step.ask) return;
+    if (in.askedWidth != step.width || in.askedHeight != step.height) in.asks = 0;
+    ++in.asks;
+    in.askedWidth = step.width;
+    in.askedHeight = step.height;
+    in.askedMode = step.mode;
+    in.reached = false;
+    if (cs) {
+      fromsoft::Ask(frame.width, frame.height, step.width, step.height, why);
+    } else if (ue3::Ask(frame.window, step.width, step.height)) {
+      if (!ue3_size) {
+        original_width = frame.width;
+        original_height = frame.height;
+      }
+      ue3_size = true;
+    }
+  }
+
+  void Internal(float scale) noexcept {
+    const bool scene = frame.width && frame.height;
+    const bool asked = frame.sr && scale > 0.f && scale < 1.f;
+    if (frame.engine == Id::UNREAL) {
+      if (asked && (scene || frame.delivered)) unreal::Find();
+      const auto current = unreal::Snapshot();
+      if (!current.found) return;
+      const bool fits = policy::ScreenPercentageFits(current.screenPercentage, frame.width, frame.output_width)
+          || (current.exact && current.screenPercentage <= 0.f && scene);
+      // A percentage already supplied by the player, including a native
+      // 100%, is authoritative in automatic mode. Engine defaults (<= 0)
+      // leave the preset free to make a recommendation.
+      if (frame.automatic && !current.on && current.screenPercentage > 0.f) own_size = true;
+      const bool on = unreal_scale.Update(frame, asked && !own_size, fits);
+      unreal::Want(on, on ? scale * 100.f : 100.f);
+      state.scaled = unreal::Snapshot().on;
+    } else if (frame.family == Family::eCreation) {
+      creation::Start();
+      if (!creation::Found()) return;
+      const auto part = asked ? ::scene_feed::creation_policy::PartScale(scale, frame.output_width, frame.output_height) : 0.;
+      const bool active = asked && part > 0.;
+      const bool on = creation::FillsScreen() ? stretch.Update(active, scene, frame.delivered)
+                                             : direct.Update(active, frame.delivered, frame.delivered);
+      creation::BlurFirst(frame.sr && frame.delivered);
+      creation::Want(on ? static_cast<float>(part) : 0.f);
+      state.scaled = on;
+    } else if (frame.family == Family::eDunia) {
+      if (asked) dunia::Start();
+      const bool on = stretch.Update(asked && dunia::Found(), scene, frame.delivered);
+      dunia::Want(on ? scale : 0.f, frame.window);
+      state.scaled = dunia::Applied() > 0.f;
+    } else if (frame.family == Family::eRespawn) {
+      if (asked) respawn::Start();
+      const bool on = stretch.Update(asked && respawn::Found(), scene, frame.delivered);
+      respawn::Want(on ? scale : 0.f);
+      state.scaled = respawn::Applied() > 0.f;
+    }
+  }
+#endif
+};
+
+std::mutex control_mutex;
+Control control;
+
+bool Update(const ScreenFrame& frame) noexcept {
+  std::lock_guard lock(control_mutex);
+  if (control.frame.owner && frame.owner != control.frame.owner) return false;
+  const bool unity_game = frame.engine == Id::UNITY;
+  bool wanted = unity_game && (frame.vectors || (frame.sr && !frame.independent));
+#if defined(_WIN64)
+  if (frame.independent) {
+    wanted |= frame.sr && frame.ratio && (frame.engine == Id::FROM_SOFTWARE
+        || (frame.engine == Id::UNREAL && frame.family == Family::eUnreal));
+  } else {
+    wanted |= (frame.family == Family::eCreation && frame.vectors)
+        || (frame.sr && (frame.engine == Id::UNREAL || frame.family == Family::eDunia
+                        || frame.family == Family::eRespawn || frame.family == Family::eCreation));
+  }
+#endif
+  if (control.frame.owner && (!wanted || frame.window != control.frame.window || frame.engine != control.frame.engine
+      || frame.family != control.frame.family || frame.independent != control.frame.independent
+      || (frame.sr && control.frame.sr && frame.automatic != control.frame.automatic))) control.Restore();
+  if (!wanted || !frame.owner || !frame.window || !frame.sequence) return false;
+  if (frame.sequence == control.frame.sequence) {
+    // An earlier screen receipt and a later missing-field report can
+    // concern the same base. Merge the new demand without advancing pace.
+    if (unity_game && frame.NeedsUnityVectors() && !control.frame.NeedsUnityVectors()) {
+      control.frame.vectors = true;
+      unity::WantVectors(true);
+      if (!unity::Busy() && control.pace.SteadyMs(GetTickCount64()) >= policy::kUnitySteadyMs
+          && unity::AskCamera(frame.window)) control.camera_asked = true;
+    }
+    return true;
+  }
+  if (!control.frame.owner && !fg::PinRuntimeCallback()) return false;
+  control.frame = frame;
+  control.state.family = frame.family;
+  if (!frame.automatic || !frame.sr) control.own_size = false;
+  else if (!control.state.scaled && frame.GameScale()) control.own_size = true;
+  const float scale = control.own_size ? 0.f : static_cast<float>(frame.ratio) / 10000.f;
+  if (unity_game) {
+    control.Unity(scale);
+  }
+#if defined(_WIN64)
+  else if (frame.independent) {
+    if (scale > 0.f) control.ResizeSource(scale);
+  } else {
+    control.Internal(scale);
+  }
+#endif
+  return true;
+}
+
+void Stop(uintptr_t owner) noexcept {
+  std::lock_guard lock(control_mutex);
+  if (control.frame.owner && (!owner || control.frame.owner == owner)) control.Restore();
+}
+
+ScreenState Inspect(HWND window) noexcept {
+  std::lock_guard lock(control_mutex);
+  return control.frame.window == window ? control.state : ScreenState{};
+}
+
+struct RegisterDriver {
+  RegisterDriver() noexcept {
+    driver.present = &Update;
+    driver.release = &Stop;
+    driver.applied = &Inspect;
+#if defined(_WIN64)
+    driver.offset = &creation::Offset;
+#endif
+  }
+} registration;
+
+}  // namespace
+}  // namespace renodx::addons::dlss5::scene_feed::engine

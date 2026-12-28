@@ -1918,6 +1918,31 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         .prefer_estimated_motion = estimated_only,
         .sr_at_present = carrier_sr || (dlaa_consumer && !temporal_pass)};
     const bool scene_requested = demand.Any();
+    bool unity_taa12 = false;
+    const auto update_engine = [&](scene_feed::engine::ScreenFrame screen, const scene_feed::engine::Result& engine) {
+      screen.owner = reinterpret_cast<uintptr_t>(swapchain);
+      if ((!screen.sr && !screen.vectors) || !scene_feed::Enabled() || scene_feed::Generation() != discovery_generation) {
+        if (std::exchange(stream.screen_owned, false)) scene_feed::engine::Release(screen.owner);
+        stream.screen_unity12 = false;
+        stream.scene_vertical_focal = 0.f;
+        return;
+      }
+      screen.sequence = stream.application_sequence;
+      screen.window = static_cast<HWND>(swapchain->get_hwnd());
+      screen.engine = engine.id;
+      screen.family = engine.VerifiedFamily();
+      if (screen.sr) {
+        const auto requested = sr::ResolveRatio(sr::GameMode::NATIVE_AA, true);
+        screen.automatic = !requested.basis_points && requested.requested == sr::GameMode::UNKNOWN;
+        screen.ratio = requested.basis_points ? requested.basis_points
+            : sr::NativeModeRatio(screen.automatic ? requested.profile : requested.requested);
+      }
+      stream.screen_owned = scene_feed::engine::Present(screen);
+      stream.screen_unity12 = stream.screen_owned && screen.d3d12 && screen.engine == scene_feed::engine::Id::UNITY;
+      stream.scene_vertical_focal = screen.engine == scene_feed::engine::Id::UNITY
+          ? scene_feed::engine::Applied(screen.window).vertical_focal : 0.f;
+    };
+    if (stream.screen_owned && (!discovery_enabled || (!scene_requested && !ordinary_sr) || discovery_changed)) update_engine({}, {});
     const PresentGuideSet* selected_sr = nullptr;
     const auto select_present_sr = [&](bool eligible) {
       if (!dlaa_consumer && !(ordinary_sr && stream.dx11_sr_delivered)) return;
@@ -2075,6 +2100,11 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             sr::scene_dx11::OnPresent(context, stream.application_sequence, output.generation, inspect, takeover,
                                       sr::DispatchDx11, sr::RetireDx11, output, now, upstream || competing,
                                       OtherFgOwnsTemporalOutput, engine, need_motion);
+            const auto& fields = stream.scene_fields;
+            const bool pass_size = fields && fields->shader_generation;
+            update_engine({.width = pass_size ? fields->width : 0, .height = pass_size ? fields->height : 0,
+                           .output_width = application->region.width, .output_height = application->region.height,
+                           .vectors = inspect && need_motion, .sr = takeover, .delivered = stream.dx11_sr_delivered}, engine);
             stream.scene_observing = inspect;
             // A standalone depth winner has no verified temporal permutation.
             discover = inspect && (!stream.scene_fields || stream.scene_fields->layout || !stream.scene_fields->shader_generation);
@@ -2083,6 +2113,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             // depth has no shader generation and still needs the next pose.
             if (stream.scene_fields && stream.scene_fields->shader_generation) discover_camera = false;
           } else if (stream.scene_observing) {
+            if (eligible && stream.screen_owned) update_engine({}, {});
             sr::scene_dx11::Reset();
             stream.scene_engine.Reset();
             stream.scene_observing = false;
@@ -2115,6 +2146,21 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       if (embedded_write) {
         demand.sr = true;
         demand.sr_at_present = false;
+      }
+      if (eligible && !video_output && api == reshade::api::device_api::d3d12) {
+        const bool taken = embedded_write && embedded.observation.scene_taa;
+        if (taken || (stream.screen_owned && !stream.screen_unity12)) {
+          const bool available = discovery_enabled && ordinary_sr && !foreign && !external_native
+              && (taken || stream.present_sr != PresentSrChoice::GAME_SR);
+          const auto size = taken ? embedded.observation.size : scene_feed::SrSize{};
+          const auto engine = available
+              ? stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))
+              : scene_feed::engine::Result{};
+          unity_taa12 = taken && engine.id == scene_feed::engine::Id::UNITY;
+          update_engine({.width = size.render_width, .height = size.render_height,
+                         .output_width = application->region.width, .output_height = application->region.height,
+                         .sr = available, .delivered = taken, .d3d12 = true}, engine);
+        }
       }
       if (!application || (!scene_requested && !embedded_write)) {
         if (std::exchange(stream.scene_active, false)) scene_feed::Forget(output);
@@ -2319,6 +2365,16 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           set_source();
         }
         discover_depth12 = false;
+      }
+    }
+    // A successful Unity TAA replacement above already requested the
+    // camera's vectors. Its own delivered M must not withdraw that request.
+    if (!carrier_source && !unity_taa12 && (discover_motion12 || stream.screen_unity12)) {
+      const auto engine = discover_motion12
+          ? stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))
+          : scene_feed::engine::Result{};
+      if (engine.id == scene_feed::engine::Id::UNITY || stream.screen_unity12) {
+        update_engine({.output_width = width, .output_height = height, .vectors = discover_motion12, .d3d12 = true}, engine);
       }
     }
     if ((discover_depth12 || discover_motion12) && !frontend_depth_reader) {
@@ -5154,6 +5210,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     });
     if (stream == present_streams.end()) return;
     auto& state = stream->second;
+    const float game_focal = scene_feed::Enabled() && state.scene_generation == scene_feed::Generation()
+        ? state.scene_vertical_focal : 0.f;
     if (frame->nr_edited && state.temporal_delivery.edited && state.temporal_color_version == frame->color_version) {
       inputs->nr_workload = state.temporal_delivery.nr_workload;
     }
@@ -5277,7 +5335,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       const auto reference_sequence = pair.previous.source.sequence;
       if (delivery.motion_source != MotionSourceDx12::AMD_ESTIMATED
           && delivery.motion_source != MotionSourceDx12::NV_ESTIMATED) return;
-      const auto projection = standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height);
+      const auto projection = standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height, game_focal);
       if (has_pair) {
         const auto motion = frame->motion->GetDesc();
         const auto depth = frame->depth->GetDesc();
@@ -5424,7 +5482,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
               ? std::optional{scene->clip_to_previous} : state.carrier_depth12.clip_to_previous;
         }
       } else {
-        std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height),
+        std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height, game_focal),
                           camera.projection);
       }
       camera.epoch = frame->source_epoch;

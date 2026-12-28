@@ -23,11 +23,14 @@ struct VirtualCamera {
   static constexpr float INVERSE_DEPTH_SCALE = (1.f - INVERSE_FAR) / 4.f;
 
   // Left-handed row-vector projection in the same reverse-Z domain as DepthConstants().
-  static std::array<float, 16> Projection(uint32_t width, uint32_t height) {
+  static std::array<float, 16> Projection(uint32_t width, uint32_t height, float game_focal = 0.f) {
     if (width == 0 || height == 0) return {};
-    const float focal_x = VERTICAL_FOCAL_LENGTH * (static_cast<float>(height) / static_cast<float>(width));
+    // A measured vertical FOV improves the fallback lens only. The virtual
+    // reverse-Z mapping stays paired with DepthConstants.
+    const float focal = game_focal > 0.f ? game_focal : VERTICAL_FOCAL_LENGTH;
+    const float focal_x = focal * (static_cast<float>(height) / static_cast<float>(width));
     return {focal_x, 0.f, 0.f, 0.f,
-            0.f, VERTICAL_FOCAL_LENGTH, 0.f, 0.f,
+            0.f, focal, 0.f, 0.f,
             0.f, 0.f, DEPTH_OFFSET, 1.f,
             0.f, 0.f, DEPTH_SCALE, 0.f};
   }
