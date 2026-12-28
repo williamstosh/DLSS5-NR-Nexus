@@ -139,7 +139,7 @@ class SceneSlot10 {
     }
   };
 
-  Plane motion_, depth_, layer_;
+  Plane motion_, depth_, layer_, alternate_motion_, alternate_depth_;
   Relay11 pending_;
 
  public:
@@ -147,10 +147,16 @@ class SceneSlot10 {
     if (!sample.sequence && !pending_.sequence) return;
     pending_ = sample;
     if (!sample.sequence) return;
+    auto& fields = pending_.fields;
+    // Compare the original game handles before replacing them with relay textures.
+    if (SameRegion(fields.motion, fields.alternate_motion)) fields.alternate_motion = {};
+    if (SameRegion(fields.depth, fields.alternate_depth)) fields.alternate_depth = {};
     // CopyMotion11 already reads a selected mip/slice and active rect.
-    motion_.Write(device, relay, keyed, pending_.fields.motion, true);
-    depth_.Write(device, relay, keyed, pending_.fields.depth);
-    layer_.Write(device, relay, keyed, pending_.fields.before_ui);
+    motion_.Write(device, relay, keyed, fields.motion, true);
+    alternate_motion_.Write(device, relay, keyed, fields.alternate_motion, true);
+    depth_.Write(device, relay, keyed, fields.depth);
+    alternate_depth_.Write(device, relay, keyed, fields.alternate_depth);
+    layer_.Write(device, relay, keyed, fields.before_ui);
   }
 
   class Access {
@@ -164,6 +170,8 @@ class SceneSlot10 {
       auto& active = slot.pending_;
       active.motion = slot.motion_.Read(active.fields.motion);
       active.depth = slot.depth_.Read(active.fields.depth);
+      active.alternate_motion = slot.alternate_motion_.Read(active.fields.alternate_motion);
+      active.alternate_depth = slot.alternate_depth_.Read(active.fields.alternate_depth);
       active.before_ui = slot.layer_.Read(active.fields.before_ui);
     }
     Access(const Access&) = delete;
@@ -172,6 +180,8 @@ class SceneSlot10 {
       if (!planes.sequence) return;
       slot_.motion_.Release(planes.motion);
       slot_.depth_.Release(planes.depth);
+      slot_.alternate_motion_.Release(planes.alternate_motion);
+      slot_.alternate_depth_.Release(planes.alternate_depth);
       slot_.layer_.Release(planes.before_ui);
       slot_.pending_ = {};
     }

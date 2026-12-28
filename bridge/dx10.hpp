@@ -223,7 +223,9 @@ class Dx10Source {
       legacy::Relay11 sample;
       ComPtr<ID3D11Device> relay;
       if constexpr (requires(Sink& output) { output.GetSceneTicket(int64_t{}); }) {
-        if (fields.motion || fields.depth || fields.before_ui || fields.camera || fields.jitter_known || fields.raster_shifted) {
+        if (fields.motion || fields.alternate_motion || fields.depth || fields.alternate_depth || fields.before_ui
+            || fields.camera || fields.jitter_known || fields.jitter_declared || fields.jitter_mixed
+            || fields.raster_shifted || fields.reset) {
           const auto ticket = sink->GetSceneTicket(now.QuadPart);
           if (ticket.sequence && ticket.generation) {
             sample.fields = fields;

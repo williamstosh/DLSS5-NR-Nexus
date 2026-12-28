@@ -107,8 +107,20 @@ struct Sink {
     const auto& fields = planes.fields;
     Check(planes.generation == 44 && n > received && n <= current && qpc == timestamps[static_cast<size_t>(n)], "stale metadata");
     Check(fields.reference == n - 1 && !planes.normalized_depth, "reference changed or raw D mislabeled");
+    Check(fields.jitter_declared == (n % 3 == 2) && fields.jitter_mixed == (n % 3 == 0)
+              && fields.reset == (n == 2), "phase or reset changed across the color slot");
     const auto index = static_cast<uint32_t>(n);
     Pixel(context, color, 0x01010100u + index);
+    if (n % 3 == 1) {
+      Check(!planes.alternate_motion && !planes.alternate_depth, "duplicate motion or stale alternate depth");
+    } else {
+      Check(fields.alternate_motion.key == n + 90 && fields.alternate_motion.y == 1
+                && fields.alternate_motion.subresource == (direct ? 1u : 0u), "alternate M identity");
+      Pixel(context, planes.alternate_motion, 0x38103d00u + index, fields.alternate_motion.subresource);
+      Check(fields.alternate_depth.key == n + 91 && fields.alternate_depth.reversed_known
+                && !fields.alternate_depth.reversed && !planes.alternate_normalized_depth, "alternate D convention");
+      Pixel(context, planes.alternate_depth, 0x3e800000u + index);
+    }
     if (n % 3 != 0) {
       Check(fields.motion.format == (n % 3 == 2 ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R16G16_FLOAT)
                 && fields.motion.key == n + 39
@@ -160,7 +172,20 @@ void Run(bool version1, Dx10Source::Policy policy, bool modern = false) {
                      .format = n % 3 == 2 ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R16G16_FLOAT,
                      .subresource = n % 3 == 2 ? 1u : 0u, .view = 77, .x = 2, .y = 1};
     fields.reference = n - 1;
-    if (n % 3 != 1) {
+    fields.jitter_declared = n % 3 == 2;
+    fields.jitter_mixed = n % 3 == 0;
+    fields.reset = n == 2;
+    ComPtr<ID3D10Texture2D> alternate_motion, alternate_depth;
+    if (n % 3 == 1) {
+      fields.alternate_motion = fields.motion;
+    } else {
+      alternate_motion = Make(device.Get(), DXGI_FORMAT_R16G16_FLOAT, D3D10_BIND_SHADER_RESOURCE,
+                              0x38103d00u + n, true);
+      alternate_depth = Make(device.Get(), DXGI_FORMAT_R32_FLOAT, D3D10_BIND_SHADER_RESOURCE, 0x3e800000u + n);
+      fields.alternate_motion = {.handle = reinterpret_cast<uintptr_t>(alternate_motion.Get()), .key = n + 90,
+                                 .width = 8, .height = 3, .format = DXGI_FORMAT_R16G16_FLOAT, .subresource = 1, .y = 1};
+      fields.alternate_depth = {.handle = reinterpret_cast<uintptr_t>(alternate_depth.Get()), .key = n + 91,
+                                .width = 8, .height = 4, .format = DXGI_FORMAT_R32_FLOAT, .reversed_known = true};
       fields.depth = {.handle = reinterpret_cast<uintptr_t>(depth.Get()), .key = 83, .width = 8, .height = 4,
                       .format = DXGI_FORMAT_D24_UNORM_S8_UINT, .subresource = n % 3 == 2 ? 1u : 0u,
                       .reversed = true, .reversed_known = true};
