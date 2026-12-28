@@ -582,6 +582,15 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 在同一进程内取 `refinements` 的阶段增量。`picture_layer_requests` 统计向支持分层的合成器发出的分层请求，`picture_layer_bindings` 只计实际绑定分层 M 的次数。`hudless_submissions` 为干净图层提交数，`standing_hudless_submissions` 是其中开启静止界面识别的次数。它们按进程累计，不能据此认定某个像素是静止 UI 或 SDK 已消费、已显示。没有适用场景时保留零增量。
 
+Stray 的 `inside-wall-slot-2` 可用 `--stray-meow-prompt` 重放已观察过的游戏内喵叫提示路线，限上述两个分层开关。沿用本局受保护的 Slot 2 存档、同语言和分辨率的菜单参考图；进档后核对存档和窗口归属，依次按 W 1.7 秒三次、1.9 秒一次，不按喵叫键。每阶段保存原始客户端图、QPC、SHA-256、开关状态及窗口起止 Scene Feed 计数。建议单项运行：
+
+```powershell
+$out = & $pythonPath -B $script prepare --mode read --toggle interface-stands --stray-meow-prompt --samples static turn --output-root tmp/scene-feed/stray-prompt
+./tools/game-test/run-steam-game.ps1 -Game stray -Scene inside-wall-slot-2 -ReferenceDirectory $refs -CandidateDirectory build/dev-control/Release -CaptureScript $script -OutputRoot $out -CaptureSeconds 70 -Preflight
+```
+
+核对预检后去掉 `-Preflight`。另一次独立运行可将 `--toggle` 换成 `picture-layers`，不强制丢弃实际游戏深度。`stray_meow_route` 记录存档 SHA、路线输入和图像；每个 `before/after/restored` 的 `*_window_begin` 与该阶段结果用于比较稳定设置下的 `refinements` 增量，`*_evidence.image` 记录对应客户端图。实际截图中的语言和提示存在性须逐张离线观察（初始 `prompt_visual_review=pending`），没有提示或没有适用分支的样本如实保留；输入完成或画面提示存在都不是 SDK 消费凭据。此可选路线采集合同为 CPU/MOCK 验证，当前引擎候选实机提示和分层触发待验。
+
 DX11 局部运动可沿同一帧核对覆盖掩码。Bridge 的 `source_motion_coverage` 表示提交覆盖图，`carrier_coverage_loaded` 表示对应图已在 Carrier 打开，`carrier_depth_flipped` 单独报告深度与颜色间实际采用的行序校正。普通 DX11 和 Carrier 的 `refinements.masked_motion_submissions` 只计已随 R8 掩码提交并返回可用 M 的引导帧，`masked_motion_compositions` 是其中同时采用运动补全结果的帧数。逐像素空缺、静止和运动的区别用相应引导图回放核对。
 
 核对 `scene-feed.json` 每个样本的 `before`、`after`、`restored`，以及 `set` 和 `restore` 的业务回执。每个阶段的 `*_evidence` 记录开始、读取和结束 QPC、累计计数及 `inputs` 中从零起算的 `first_input` 与 `input_count`。选 `turn` 时各阶段均转镜一次。脚本只恢复已获成功回执、且读回仍为本次目标的项。丢失回执时只查询原请求。缺少完整请求值、其余算法／输入／后端发生变化、失去保护或恢复未确认均无法完成。实际交付另查累计变化与输出记录。

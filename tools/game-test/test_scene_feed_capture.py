@@ -31,7 +31,7 @@ class SceneFeedTests(unittest.TestCase):
         return capture.prepare(['--output-root', str(self.base), *args])
 
     def start(self, mode='dx11', samples=('static',), game='stray', enable_nr=False, measure=False, toggle=None,
-              sr_status=False, profile_slots=None, native_view=False, slot_images=False):
+              sr_status=False, profile_slots=None, native_view=False, slot_images=False, stray_meow_prompt=False):
         extra = ['--shader', '0x3DE48FAE', '--frames', '2'] if mode == 'dx11' else []
         if measure:
             extra.append('--measure')
@@ -48,6 +48,8 @@ class SceneFeedTests(unittest.TestCase):
                                   NRScenePictureLayers=False, NRSceneInterfaceStands=False,
                                   NRIndependentFG=1, NRUnifiedDLSSSR=False, NRFrameGenerationInput=0,
                                   NRIndependentFGBackend=1, NRDLSSMFGModel=2)
+        if stray_meow_prompt:
+            extra.append('--stray-meow-prompt')
         if profile_slots:
             self.owner['path'] = str(self.base / 'game.exe')
             extra.extend(['--profile-slots', *profile_slots])
@@ -61,6 +63,8 @@ class SceneFeedTests(unittest.TestCase):
             output.mkdir(parents=True)
         self.out = capture.runner.output_lifecycle.open_game_capture(capture.ROOT, output / 'run')
         scene = {'stray': 'dead-city', 're4-dx12': 'window', 'the-forest': 'window'}.get(game, 'continue')
+        if stray_meow_prompt:
+            scene = 'inside-wall-slot-2'
         script = Path(capture.__file__)
         target = dict(game=game, steam_scene=scene, executable=self.owner['path'],
                       capture_script=str(script), capture_script_sha256=capture.runner.sha(script),
@@ -83,12 +87,16 @@ class SceneFeedTests(unittest.TestCase):
                                 modified=[True, False, False], pending=False, applying=False, dirty=False, saved=True,
                                 save_failed=False, serial=2, revision=8, lite_effective=False)
             self.waiting = False
+        if stray_meow_prompt:
+            target['save_sha256'] = 'a' * 64
         self.save('target.json', target)
         self.save('source-manifest.json', dict(target_sha256=capture.runner.sha(self.out / 'target.json')))
         self.save('owned-process.json', self.owner)
         self.save('capture-ready.json', dict(pid=42, identity=self.owner, time=capture.runner.stamp(),
                                              automatic_foreground=True))
         self.save('scene.json', dict(scene=scene, identity=self.owner, api='d3d12', evidence='known_checkpoint'))
+        if stray_meow_prompt:
+            self.save('scene.json', dict(scene=scene, identity=self.owner, slot=2, saved_file_sha256='a' * 64))
 
     def save(self, name, obj):
         capture.runner.dump(self.out / name, obj)
@@ -478,6 +486,45 @@ class SceneFeedTests(unittest.TestCase):
         self.assertEqual(sample['set']['status'], 'applied')
         self.assertEqual(sample['restore']['status'], 'applied')
         self.move.assert_not_called()
+
+    def test_stray_meow_prompt_matches_saved_scene_and_records_each_stage(self):
+        self.start('read', samples=['static', 'turn'], toggle='interface-stands', stray_meow_prompt=True)
+        def frame(owner, path, *, activate):
+            self.assertEqual(owner, self.owner)
+            self.assertFalse(activate)
+            path.write_bytes(b'mock client image')
+            return dict(width=3840, height=2160)
+        with (patch.object(capture.desktop, 'key') as key,
+              patch.object(capture.desktop, 'capture', side_effect=frame)):
+            result = self.run_capture()
+        self.assertEqual([call.args[1:] for call in key.call_args_list], [('W', 1.7)] * 3 + [('W', 1.9)])
+        self.assertTrue(all(call.kwargs == {'activate': False} for call in key.call_args_list))
+        route = result['stray_meow_route']
+        self.assertEqual(route['save_sha256'], 'a' * 64)
+        self.assertEqual(len(route['images']), 5)
+        self.assertEqual(len(route['inputs']), 4)
+        for sample in result['samples']:
+            for name, enabled in [('before', False), ('after', True), ('restored', False)]:
+                self.assertIs(sample[name]['requested']['NRSceneInterfaceStands'], enabled)
+                self.assertIs(sample[name + '_window_begin']['scene_feed']['requested']['NRSceneInterfaceStands'], enabled)
+                self.assertEqual(sample[name + '_evidence']['image']['prompt_visual_review'], 'pending')
+            self.assertTrue(sample['complete'])
+
+    def test_stray_meow_prompt_requires_matching_scope_and_save(self):
+        for mode, options in [('read', dict(toggle='feed', stray_meow_prompt=True)),
+                              ('read', dict(toggle='interface-stands', stray_meow_prompt=False)),
+                              ('replay', dict(frames=24, stray_meow_prompt=True))]:
+            with self.subTest(mode=mode, options=options), self.assertRaises(ValueError):
+                capture.validate_plan(mode, ['static'], options)
+        self.start('read', toggle='picture-layers', stray_meow_prompt=True)
+        with self.assertRaisesRegex(ValueError, 'inside-wall-slot-2'):
+            capture.load_plan(self.out, 'stray', steam_scene='dead-city')
+        scene = read(self.out / 'scene.json')
+        scene['saved_file_sha256'] = 'b' * 64
+        self.save('scene.json', scene)
+        with patch.object(capture.desktop, 'key') as key, self.assertRaisesRegex(RuntimeError, 'matching confirmed saved scene'):
+            self.run_capture()
+        key.assert_not_called()
 
     def test_toggle_picture_layers_only(self):
         self.start('read', toggle='picture-layers')

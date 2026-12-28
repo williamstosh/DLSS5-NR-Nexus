@@ -44,6 +44,12 @@ def validate_plan(mode, samples, options):
         if type(options.get('enable_nr_after_entry', False)) is not bool:
             raise ValueError('enable_nr_after_entry must be Boolean')
         keys = set(options) - {'enable_nr_after_entry'}
+        if 'stray_meow_prompt' in keys:
+            if (mode != 'read' or options['stray_meow_prompt'] is not True
+                    or keys != {'stray_meow_prompt', 'toggle'}
+                    or options['toggle'] not in ('picture-layers', 'interface-stands')):
+                raise ValueError('Stray meow prompt requires a Picture Layers or Interface Stands read toggle')
+            keys.remove('stray_meow_prompt')
         if 'native_view' in options:
             if (mode != 'read' or set(options) != {'sr_status', 'sampler_sha256', 'native_view'}
                     or options['native_view'] is not True):
@@ -98,6 +104,8 @@ def prepare(argv):
                              help='Change and restore one scene setting, unified SR or the DEV motion comparison')
     parser.add_argument('--frames', type=int)
     parser.add_argument('--enable-nr-after-entry', action='store_true')
+    parser.add_argument('--stray-meow-prompt', action='store_true',
+                        help='Use the confirmed Stray Slot 2 W route and save client images at each toggle stage')
     parser.add_argument('--shader', type=lambda value: int(value, 0))
     parser.add_argument('--crop-width', type=int)
     parser.add_argument('--crop-height', type=int)
@@ -123,6 +131,8 @@ def prepare(argv):
         if args.mode != 'read':
             parser.error('--toggle requires --mode read')
         options['toggle'] = 'feed' if args.toggle == 'taa' else args.toggle
+    if args.stray_meow_prompt:
+        options['stray_meow_prompt'] = True
     if args.enable_nr_after_entry:
         if args.mode not in ('replay', 'read'):
             parser.error('--enable-nr-after-entry requires --mode replay or read')
@@ -166,6 +176,8 @@ def load_plan(run, game, *, steam_scene=None):
     if folder.name != 'plan-' + hashlib.sha256(data).hexdigest()[:16]:
         raise ValueError('Expected the original Scene Feed plan for this run')
     plan = validate_plan(**json.loads(data))
+    if plan['options'].get('stray_meow_prompt') and (game != 'stray' or steam_scene != 'inside-wall-slot-2'):
+        raise ValueError('Stray meow prompt requires the protected inside-wall-slot-2 scene')
     if game == 'the-forest' and steam_scene == 'window':
         # No confirmed in-game save or navigation yet. Passive observations
         # can run on the owned window, without a synthetic camera input.
@@ -265,7 +277,36 @@ def check_replay_settings(settings):
                            ', '.join(f'{k}={settings.get(k)}' for k in ('NRHookPoint', 'NRPasses', 'NRPass2Stage')))
 
 
-def toggle_read(sample, choice, client, check, stop, turn):
+def prompt_image(review, name, owner, check, end):
+    path = review / (name + '.png')
+    check(end)
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(path)
+    begin = clock()
+    stats = desktop.capture(owner, path, activate=False)
+    captured = clock()
+    check(end)
+    return dict(file=path.name, begin_qpc=begin, end_qpc=captured, sha256=runner.sha(path),
+                prompt_visual_review='pending', **stats)
+
+
+def stray_meow_route(out, owner, review, check, stop, evidence):
+    # The runner has already confirmed this slot, save and owned window.
+    scene = read(out / 'scene.json')
+    evidence.update(save_sha256=scene['saved_file_sha256'], inputs=[], images=[])
+    evidence['images'].append(prompt_image(review, 'meow-entry', owner, check, stop))
+    # Previously observed prompt route: three 1.7s forward holds, then 1.9s.
+    for index, seconds in enumerate((1.7, 1.7, 1.7, 1.9), 1):
+        settle = .28 if index <= 3 else .25
+        check(stop - seconds - settle)
+        begin = clock()
+        desktop.key(owner, 'W', seconds, activate=False)
+        evidence['inputs'].append(dict(key='W', seconds=seconds, begin_qpc=begin, end_qpc=clock()))
+        time.sleep(settle)
+        evidence['images'].append(prompt_image(review, f'meow-walk-{index}', owner, check, stop))
+
+
+def toggle_read(sample, choice, client, check, stop, turn, image=None):
     key = TOGGLE_KEYS[choice]
     comparison = choice == 'motion'
     limit = stop - 4  # Reserve a separate bounded restore window before any outer NR restoration.
@@ -280,8 +321,16 @@ def toggle_read(sample, choice, client, check, stop, turn):
             time.sleep(.45)
         check(end)
         begin, first = clock(), len(sample['inputs'])
+        if image:
+            # Count only the observation window with this stage's setting already applied.
+            initial = client.scene_feed('read', deadline=deadline(end))
+            sample[label + '_window_begin'] = dict(qpc=clock(), ok=initial['ok'],
+                                                   scene_feed=initial.get('scene_feed'))
         if turn:
             turn(end=end)
+        elif image:
+            check(end - .5)
+            time.sleep(.5)
         start = clock()
         reply = client.scene_feed('read', deadline=deadline(end))
         feed = sample[label] = reply.get('scene_feed', {})
@@ -304,6 +353,8 @@ def toggle_read(sample, choice, client, check, stop, turn):
         for k in requested:
             if k in settings and json.dumps(settings[k]) != json.dumps(requested[k]):
                 raise RuntimeError(f'Conflicting {k} at {label}')
+        if image:
+            sample[label + '_evidence']['image'] = image(label, end)
         return requested | {'comparison': feed['comparison']}
 
     def verify(label, expected):
@@ -644,6 +695,8 @@ def capture(run):
                 raise RuntimeError('--enable-nr-after-entry requires initial NeuralUplift=false')
             meta['pre_enable_state'] = meta.pop('initial_state')
             meta['initial_state'] = set_nr(True)
+        if options.get('stray_meow_prompt'):
+            stray_meow_route(out, owner, review, check, stop, meta.setdefault('stray_meow_route', {}))
         samples = plan['samples']
         actions = options.get('profile_slots')
         if actions:
@@ -671,7 +724,12 @@ def capture(run):
             if mode != 'replay' and 'toggle' not in options:
                 observe('before')
             if 'toggle' in options:
-                toggle_read(sample, options['toggle'], client, check, stop, turn if motion == 'turn' else None)
+                image = None
+                if options.get('stray_meow_prompt'):
+                    image = lambda label, end: prompt_image(review, sample['name'] + '-meow-' + label,
+                                                            owner, check, end)
+                toggle_read(sample, options['toggle'], client, check, stop, turn if motion == 'turn' else None,
+                            image=image)
             elif mode == 'read':
                 with native_view_sample(sample, client, check, stop) if options.get('native_view') else nullcontext():
                     if motion == 'turn':
