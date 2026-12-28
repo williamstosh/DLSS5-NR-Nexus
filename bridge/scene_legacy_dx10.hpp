@@ -27,7 +27,7 @@ class SceneSlot10 {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 
     bool Allocate(ID3D10Device* device, ID3D11Device* relay, bool keyed, UINT w, UINT h, DXGI_FORMAT storage) noexcept {
-      if (w == width && h == height && storage == format) return texture != nullptr;
+      if (texture && w == width && h == height && storage == format) return true;
       *this = {};
       width = w;
       height = h;
