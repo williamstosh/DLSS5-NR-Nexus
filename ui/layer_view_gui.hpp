@@ -1,0 +1,210 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include "layer_view_consumed.hpp"
+#include <d3d11_1.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+#include <iterator>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace renodx::addons::dlss5::ui::layer_view {
+
+// The game's ReShade command queue is the last writer of the GUI. Keep each
+// preview's producer lease and its actual SRV through that queue's subsequent
+// finish_present signal, rather than guessing a number of application frames.
+enum class Display : uint8_t { OFF, WAITING, SHOWN, NO_VIEW, NO_FENCE, STALE };
+inline std::atomic<Display> display{Display::OFF};
+inline std::atomic_int details_frame{-1};
+
+struct GuiRead {
+  std::shared_ptr<const Preview> preview;
+  reshade::api::resource_view view{};
+  Microsoft::WRL::ComPtr<ID3D11Resource> opened;
+  bool owns_view = false;
+  bool pending = false;
+  uint64_t completion = 0;
+};
+
+struct GuiSurface {
+  reshade::api::device* device = nullptr;
+  reshade::api::command_queue* queue = nullptr;
+  uint64_t swapchain = 0;
+  reshade::api::fence fence{};
+  uint64_t next_value = 0;
+  std::vector<GuiRead> reads;
+  const Preview* current = nullptr;
+};
+
+inline std::mutex gui_mutex;
+inline std::unordered_map<reshade::api::effect_runtime*, GuiSurface> gui_surfaces;
+inline std::atomic_bool gui_work{false};
+
+inline uintptr_t NativeDevice(reshade::api::device* device) {
+  // ReShade exposes native resource identities for these three backends.
+  return device ? static_cast<uintptr_t>(device->get_native()) : 0;
+}
+
+inline void CollectGui(GuiSurface& surface, bool all = false, const Preview* keep = nullptr) {
+  const uint64_t completed = all ? UINT64_MAX : surface.device->get_completed_fence_value(surface.fence);
+  std::erase_if(surface.reads, [&](const GuiRead& read) {
+    if (!all && (read.preview.get() == keep || read.pending || !read.completion || read.completion > completed)) return false;
+    if (read.owns_view) {
+      surface.device->destroy_resource_view(read.view);
+    }
+    return true;
+  });
+}
+
+inline bool CreateGuiRead(GuiSurface& surface, std::shared_ptr<const Preview> preview, GuiRead* read) {
+  read->preview = std::move(preview);
+  const auto& frame = *read->preview;
+  auto* device = surface.device;
+  if (frame.view && frame.details.device == NativeDevice(device)) {
+    read->view = {frame.view};
+    return true;
+  }
+  uint64_t resource = frame.resource;
+  if (frame.details.device != NativeDevice(device)) {
+    if (device->get_api() != reshade::api::device_api::d3d11 || !frame.shared_handle) return false;
+    auto* native = reinterpret_cast<ID3D11Device*>(device->get_native());
+    Microsoft::WRL::ComPtr<ID3D11Device1> device1;
+    if (FAILED(native->QueryInterface(IID_PPV_ARGS(&device1)))
+        || FAILED(device1->OpenSharedResource1(reinterpret_cast<HANDLE>(frame.shared_handle),
+                                               IID_PPV_ARGS(&read->opened)))) return false;
+    resource = reinterpret_cast<uintptr_t>(read->opened.Get());
+  }
+  read->owns_view = device->create_resource_view({resource}, reshade::api::resource_usage::shader_resource,
+      reshade::api::resource_view_desc(reshade::api::format::r16g16b16a16_float), &read->view);
+  return read->owns_view && read->view.handle != 0;
+}
+
+inline void DrawGui(reshade::api::effect_runtime* runtime) {
+  const auto request = GetRequest();
+  if (request.mode == Mode::OFF) {
+    display.store(Display::OFF, std::memory_order_relaxed);
+    return;
+  }
+  if (!runtime) return;
+  auto* device = runtime->get_device();
+  auto* queue = runtime->get_command_queue();
+  if (!device || !queue) {
+    display.store(Display::NO_VIEW, std::memory_order_relaxed);
+    return;
+  }
+  const auto native = NativeDevice(device);
+  auto preview = ReadPreview(request.consumer, native, queue->get_native());
+  if (!preview && device->get_api() == reshade::api::device_api::d3d11) {
+    // The native Direct3D 11 NR producer is a private D3D12 interop consumer.
+    // Its diagnostic output, not a game texture, owns the explicit NT handle.
+    auto shared = ReadPreview(request.consumer, 0, queue->get_native());
+    if (shared && shared->shared_handle) preview = std::move(shared);
+  }
+  if (!preview) {
+    display.store(Display::WAITING, std::memory_order_relaxed);
+    return;
+  }
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (preview->details.observed_ns && now - preview->details.observed_ns > 250'000'000LL) {
+    display.store(Display::STALE, std::memory_order_relaxed);
+    return;
+  }
+  std::lock_guard lock(gui_mutex);
+  auto& surface = gui_surfaces[runtime];
+  if (!surface.fence.handle) {
+    surface.device = device;
+    surface.queue = queue;
+    surface.swapchain = runtime->get_native();
+    if (!device->create_fence(0, reshade::api::fence_flags{}, &surface.fence)) {
+      gui_surfaces.erase(runtime);
+      display.store(Display::NO_FENCE, std::memory_order_relaxed);
+      return;
+    }
+    gui_work.store(true, std::memory_order_release);
+  }
+  // Creating another surface is never a substitute for the current owner's
+  // GPU completion. A runtime is recreated when its native swapchain changes.
+  if (surface.device != device || surface.queue != queue) return;
+  CollectGui(surface, false, preview.get());
+  auto read = std::ranges::find_if(surface.reads, [&](const auto& frame) { return frame.preview == preview; });
+  if (read == surface.reads.end()) {
+    GuiRead next;
+    if (!CreateGuiRead(surface, std::move(preview), &next)) {
+      display.store(Display::NO_VIEW, std::memory_order_relaxed);
+      return;
+    }
+    surface.reads.push_back(std::move(next));
+    read = std::prev(surface.reads.end());
+  }
+  const auto* viewport = ImGui::GetMainViewport();
+  if (!viewport) return;
+  gui_work.store(true, std::memory_order_release);
+  surface.current = read->preview.get();
+  read->pending = true;
+  auto* draw = ImGui::GetBackgroundDrawList(ImGui::GetMainViewport());
+  // This draw is performed with the ordinary ReShade GUI after the model and
+  // presentation color work. It never writes its diagnostic texture back.
+  draw->AddImage(ImTextureRef(static_cast<ImTextureID>(read->view.handle)), viewport->Pos,
+      ImVec2(viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y),
+      ImVec2(0.f,0.f), ImVec2(1.f,1.f), IM_COL32_WHITE);
+}
+
+inline void FinishGui(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
+  if (!gui_work.load(std::memory_order_acquire) || !queue || !swapchain) return;
+  std::lock_guard lock(gui_mutex);
+  for (auto entry = gui_surfaces.begin(); entry != gui_surfaces.end();) {
+    auto& surface = entry->second;
+    if (surface.queue == queue && surface.swapchain == swapchain->get_native()) {
+      if (std::ranges::any_of(surface.reads, [](const auto& read) { return read.pending; })) {
+        const auto value = ++surface.next_value;
+        if (queue->signal(surface.fence, value)) {
+          for (auto& read : surface.reads) {
+            if (read.pending) {
+              read.completion = value;
+              read.pending = false;
+            }
+          }
+          display.store(Display::SHOWN, std::memory_order_relaxed);
+        } else {
+          // The caller does not know that a submitted GPU read has finished.
+          // Keep its lease and recover on the next real submission/teardown.
+          display.store(Display::NO_FENCE, std::memory_order_relaxed);
+        }
+      }
+      const auto request = GetRequest();
+      const auto preserve = std::ranges::find_if(surface.reads, [&](const GuiRead& read) {
+        return read.preview.get() == surface.current && read.preview->request.generation == request.generation
+            && request.mode != Mode::OFF;
+      });
+      surface.current = preserve == surface.reads.end() ? nullptr : preserve->preview.get();
+      CollectGui(surface, false, surface.current);
+      if (surface.reads.empty() && request.mode == Mode::OFF) {
+        surface.device->destroy_fence(surface.fence);
+        entry = gui_surfaces.erase(entry);
+        continue;
+      }
+    }
+    ++entry;
+  }
+  gui_work.store(!gui_surfaces.empty(), std::memory_order_release);
+}
+
+inline void DestroyGui(reshade::api::effect_runtime* runtime) {
+  if (!gui_work.load(std::memory_order_acquire)) return;
+  std::lock_guard lock(gui_mutex);
+  const auto it = gui_surfaces.find(runtime);
+  if (it == gui_surfaces.end()) return;
+  auto& surface = it->second;
+  // This is the actual owner shutdown, not a per-frame stall.
+  surface.queue->wait_idle();
+  CollectGui(surface, true);
+  surface.device->destroy_fence(surface.fence);
+  gui_surfaces.erase(it);
+  gui_work.store(!gui_surfaces.empty(), std::memory_order_release);
+}
+
+}  // namespace renodx::addons::dlss5::ui::layer_view
+

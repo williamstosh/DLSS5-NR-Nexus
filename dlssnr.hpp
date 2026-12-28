@@ -160,6 +160,7 @@
 #include "ui/update.hpp"
 #include "submission_tracker.hpp"
 #include "ui/layer_view_capture_submission.hpp"
+#include "ui/layer_view_gui.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "temporal/dlss_mfg_phase_probe.hpp"
 #endif
@@ -35366,6 +35367,7 @@ inline void OnInitEffectRuntime(reshade::api::effect_runtime* runtime) {
 inline void CancelDx12HostColor(reshade::api::swapchain* swapchain, reshade::api::effect_runtime* runtime = nullptr);
 
 inline void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
+  ui::layer_view::DestroyGui(runtime);
   hdr_output::existing_surface::Retire(nullptr, runtime);
   if (ui::overlay_modifiers::window.load() != nullptr
       && ui::overlay_modifiers::window.load() == runtime->get_hwnd()) ui::overlay_modifiers::Track(nullptr);
@@ -35680,6 +35682,10 @@ inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime)
   OnHostGuiOverlay(runtime);
   OnFloatingMenuOverlay(runtime);
   OnControllerOverlay(runtime);
+  if (runtime != nullptr && (monitor_runtime.load() == nullptr || monitor_runtime.load() == runtime)) {
+    if (ui::layer_view::details_frame != ImGui::GetFrameCount()) ui::layer_view::SetDetailsWanted(false);
+    GuardHook([&] { ui::layer_view::DrawGui(runtime); });
+  }
   if (floating_menu_open.load(std::memory_order_relaxed) && runtime != nullptr
       && (monitor_runtime.load() == nullptr || monitor_runtime.load() == runtime)) {
     bool listening = false;
@@ -35692,6 +35698,7 @@ inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime)
 }
 
 inline void OnFinishPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
+  GuardHook([&] { ui::layer_view::FinishGui(queue, swapchain); });
 #if defined(NR_NEXUS_DEV_CONTROL)
   dev_census::AfterPresent(swapchain);
 #endif
@@ -48412,6 +48419,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   // The bridge releasing its private device's ReShade proxy.
   if (bridge_releasing_device) return;
   if (device == nullptr) return;
+  ui::layer_view::ForgetConsumed(device->get_native());
   sr::sizing::Device(device);
 #if defined(NR_NEXUS_DEV_CONTROL)
   dx11_lifetime::DestroyDevice(device);
