@@ -28,6 +28,10 @@ inline DeviceQueue SourceIdentity(reshade::api::command_queue* queue) {
   return {.device = queue->get_device()->get_native(), .queue = queue->get_native()};
 }
 
+// ReShade reports native Map with a nonempty read range as read_write.
+// An observer-owned read must neither dirty nor unmap an application CB.
+inline thread_local uintptr_t reading_upload = 0;
+
 inline bool SceneDepthArmed() noexcept {
   return observer.DepthArmed() && scene_feed::Enabled();
 }
@@ -233,6 +237,7 @@ inline bool OnUpdateBufferCommand(api::command_list* list, const void* data, api
 
 inline void OnMapBuffer(api::device* device, api::resource resource, uint64_t offset,
                         uint64_t size, api::map_access access, void**) noexcept {
+  if (reading_upload && reading_upload == resource.handle) return;
   Observe([&] {
     if (access == api::map_access::read_only || !observer.WatchesDevice(device->get_native())) return;
     if (RememberBuffer(device, resource) && device->get_api() == api::device_api::d3d11) {
@@ -243,6 +248,7 @@ inline void OnMapBuffer(api::device* device, api::resource resource, uint64_t of
 }
 
 inline void OnUnmapBuffer(api::device* device, api::resource resource) noexcept {
+  if (reading_upload && reading_upload == resource.handle) return;
   Observe([&] { observer.Unmap(device->get_native(), resource.handle); });
 }
 
@@ -758,10 +764,11 @@ inline void NativeDepthCopyRegion(ID3D12GraphicsCommandList* list, const D3D12_T
 }
 
 inline void NativeDepthBarriers(ID3D12GraphicsCommandList* list, UINT count,
-                                const D3D12_RESOURCE_BARRIER* barriers, bool velocity = false) noexcept {
+                                const D3D12_RESOURCE_BARRIER* barriers, bool velocity = false,
+                                Observer::PlacementReader placement_of = nullptr) noexcept {
   if ((!velocity && !SceneDepthArmed()) || count == 0) return;
   if (!barriers) return InvalidateDepthRecording(list);
-  internal::Observe([&] { observer.DepthBarriers(reinterpret_cast<uintptr_t>(list), {barriers, count}); });
+  internal::Observe([&] { observer.DepthBarriers(reinterpret_cast<uintptr_t>(list), {barriers, count}, placement_of); });
 }
 
 inline void NativeDepthLayouts(ID3D12GraphicsCommandList* list, UINT count,

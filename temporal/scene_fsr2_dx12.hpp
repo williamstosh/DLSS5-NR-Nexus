@@ -1,0 +1,352 @@
+/* Copyright (c) 2026 Michael Robles. SPDX-License-Identifier: MIT
+ * Adapted from MFG-Unlocker #267, source/native/scene_feed/live_d3d12.cpp
+ * (BuiltUpscaler, OnBuiltUpscaler and ReadBuiltConstants). */
+#pragma once
+
+#include <d3d12.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <initializer_list>
+#include <optional>
+#include <span>
+
+#include "../third_party/mfg-unlocker/source/native/scene_feed/capture_order.h"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
+
+namespace renodx::addons::dlss5::scene_feed::fsr2_dx12 {
+
+namespace policy = ::scene_feed::live_policy;
+
+struct Binding {
+  ID3D12Resource* resource = nullptr;
+  uint32_t width = 0, height = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  bool whole = true, simultaneous = false;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+};
+
+struct Pass {
+  std::span<const Binding> reads, writes;
+  uint32_t groups_x = 0, groups_y = 0, groups_z = 1;
+  ::scene_feed::shader_threads::Group threads{};
+  bool unknown_writes = false;
+};
+
+struct Constants : policy::Fsr2Constants {
+  std::optional<bool> inverted;
+  float pre_exposure = 1.f;
+  std::optional<uint32_t> frame_index;
+  bool jittered_motion = false;
+};
+
+// FSR2 packs the motion scale and render-to-display ratios together. Some
+// engines keep 2.0's size and jitter fields but align that group at c6.
+// In that case a clip-space jitter followed by two incidental ratio values
+// can otherwise win the generic search ahead of the real motion scale.
+inline Constants Decode(std::span<const float> values, const Binding& color, const Binding& output) noexcept {
+  auto numbers = policy::ReadFsr2(values.data(), static_cast<uint32_t>(values.size()),
+                                 color.width, color.height, output.width, output.height);
+  bool aligned = false;
+  if (!numbers.layout && values.size() >= 28 && std::bit_cast<uint32_t>(values[2]) == output.width
+      && std::bit_cast<uint32_t>(values[3]) == output.height) {
+    std::array<float, 26> legacy{};
+    std::copy_n(values.begin(), 12, legacy.begin());
+    std::copy_n(values.begin() + 24, 4, legacy.begin() + 22);
+    const auto packed = policy::ReadFsr2(legacy.data(), static_cast<uint32_t>(legacy.size()),
+                                         color.width, color.height, output.width, output.height);
+    if (packed.layout == 20) {
+      numbers = packed;
+      aligned = true;
+    }
+  }
+  Constants out{numbers};
+  if (!numbers.layout) return out;
+
+  // FidelityFX FSR2 2.0/2.1 cbFSR2. A view-space depth conversion is
+  // authoritative even when the shader reads a copy of the original DSV.
+  const bool modern = numbers.layout == 21;
+  out.frame_index = std::bit_cast<uint32_t>(values[modern ? 11 : 7]);
+  const auto projection = values.subspan(aligned ? 16 : 12, 4);
+  const float a = projection[0], b = projection[1], c = projection[2];
+  if (std::isfinite(a) && std::isfinite(b)) {
+    if (modern) {
+      if (a <= 0.f && b > 0.f) out.inverted = true;
+      if (a >= 1.f && b < 0.f) out.inverted = false;
+    } else if (b < 0.f && std::isfinite(c)) {
+      if (a >= 0.f && c > 0.f) out.inverted = true;
+      if (a <= -1.f && c < 0.f) out.inverted = false;
+    }
+  }
+  if (aligned) return out;  // This variant does not imply the standard exposure and cancellation offsets.
+  const size_t exposure = modern ? 24 : 26;
+  if (values.size() > exposure && std::isfinite(values[exposure]) && values[exposure] > 0.f)
+    out.pre_exposure = values[exposure];
+  const size_t cancel = modern ? 22 : 28;
+  if (values.size() > cancel + 1) {
+    const float x = values[cancel], y = values[cancel + 1];
+    out.jittered_motion = std::isfinite(x) && std::isfinite(y) && (x != 0.f || y != 0.f);
+  }
+  return out;
+}
+
+struct Match {
+  Binding color, depth, motion, accumulated, output;
+  Constants numbers;
+  std::optional<bool> reversed;
+};
+
+// Only allocation identities survive a Scene Feed toggle. They have no
+// resource ownership, timing, motion, depth or authority over another output.
+template <size_t Slots>
+struct OutputHistory {
+  uint64_t output = 0;
+  std::array<uint64_t, Slots> allocations{};
+  size_t next = 0;
+
+  bool Matches(uint64_t generation, uint64_t allocation) const noexcept {
+    return generation && generation == output && allocation
+        && std::find(allocations.begin(), allocations.end(), allocation) != allocations.end();
+  }
+
+  void Remember(uint64_t generation, uint64_t allocation) noexcept {
+    if (!generation || !allocation || Matches(generation, allocation)) return;
+    if (generation != output) {
+      *this = {};
+      output = generation;
+    }
+    allocations[next] = allocation;
+    next = (next + 1) % Slots;
+  }
+};
+
+// A standard FSR counter belongs to the temporal pass. A custom layout
+// may have only an associated application-output sequence, or no clock yet.
+struct History {
+  uint64_t generation = 0, output = 0;
+  std::optional<uint64_t> last;
+
+  bool Advance(uint64_t current, const Constants& values, uint64_t owner = 0, uint64_t sequence = 0) noexcept {
+    std::optional<uint64_t> next = values.frame_index;
+    if (next) owner = 0;
+    else if (owner) next = sequence;
+    const bool reset = generation != current || values.frame_index == 0
+        || (last && next && (output != owner || *last + 1 != *next));
+    generation = current;
+    output = owner;
+    last = next;
+    return reset;
+  }
+};
+
+// One per recording. Identities are borrowed, constant buffers are consumed
+// synchronously. The caller owns GPU work, state restoration and the decision
+// to suppress the original dispatch only after a successful replacement.
+class BuiltUpscaler {
+  Match pending;
+  uint64_t recording = 0;
+  uint32_t looks = 0;
+
+  void Invalidate(auto&& overwritten) noexcept {
+    for (auto* field : {&pending.accumulated, &pending.color, &pending.depth, &pending.motion}) {
+      if (!field->resource || !overwritten(field->resource)) continue;
+      if (!pending.accumulated.resource || field == &pending.accumulated) {
+        Reset();
+        return;
+      }
+      // RCAS reads the accumulation. Once it exists, losing an earlier
+      // input invalidates only that image. Keep its extent for late constants.
+      field->resource = nullptr;
+    }
+  }
+
+ public:
+  bool Active() const noexcept { return pending.color.resource || pending.accumulated.resource; }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const Match& Observed() const noexcept { return pending; }
+#endif
+
+  void Reset() noexcept { *this = {}; }
+
+  void Write(ID3D12Resource* resource) noexcept {
+    if (resource && Active()) Invalidate([resource](ID3D12Resource* held) { return held == resource; });
+  }
+
+  void Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES after) noexcept {
+    if (!resource || !Active()) return;
+    for (auto* held : {&pending.color, &pending.depth, &pending.motion, &pending.accumulated}) {
+      if (held->resource == resource) {
+        held->state = after;
+      }
+    }
+  }
+
+  void Alias(ID3D12Resource* before, ID3D12Resource* after, auto&& placement_of,
+             ID3D12Resource** output = nullptr) noexcept {
+    if (before == after) return;
+    if (output && *output == before) *output = nullptr;
+    Write(before);
+    if (!after || (!Active() && (!output || !*output))) return;
+    // A wildcard on the outgoing side can still name an incoming allocation
+    // that demonstrably overlaps a captured input.
+    const auto taken = placement_of(after);
+    if (!taken.Known() || taken.own) return;
+    const auto overlaps = [&](ID3D12Resource* held) {
+      if (!held || held == after) return false;
+      const auto place = placement_of(held);
+      return place.Known() && !::scene_feed::order::Apart(place, taken);
+    };
+    if (output && overlaps(*output)) *output = nullptr;
+    Invalidate(overlaps);
+  }
+
+  std::optional<Match> Dispatch(uint64_t serial, const Pass& pass, auto&& read_constants) noexcept {
+    if (Active()) {
+      if (recording != serial) {
+        Reset();
+      }
+      for (const auto& write : pass.writes) {
+        Write(write.resource);
+      }
+    }
+    if (pass.groups_z != 1) return std::nullopt;
+
+    // A game's own exposure pass can precede FSR's luminance pyramid.
+    // Keep the last single picture until the depth/vector pass binds its inputs.
+    const bool seek_inputs = !pending.motion.resource && !pending.accumulated.resource;
+    if (seek_inputs && std::any_of(pass.writes.begin(), pass.writes.end(), [](const Binding& write) {
+          return write.resource && write.width == 1 && write.height == 1;
+        })) {
+      const Binding* picture = nullptr;
+      for (const auto& read : pass.reads) {
+        if (!read.resource || !read.whole || read.simultaneous || read.width < 320 || read.height < 180
+            || !policy::PictureFormat(read.format)) continue;
+        if (picture && picture->resource != read.resource) {
+          picture = nullptr;
+          break;
+        }
+        picture = &read;
+      }
+      if (picture) {
+        pending.color = *picture;
+        recording = serial;
+        return std::nullopt;
+      }
+    }
+    if (!Active()) return std::nullopt;
+    const auto& color = pending.color;
+    if (seek_inputs) {
+      const Binding* motion = nullptr;
+      const Binding* depth = nullptr;
+      const Binding* packed = nullptr;
+      bool ambiguous_packed = false;
+      for (const auto& read : pass.reads) {
+        if (!read.resource || !read.whole || read.simultaneous || read.resource == color.resource
+            || read.width != color.width || read.height != color.height) continue;
+        switch (read.format) {
+          case DXGI_FORMAT_R16G16_FLOAT:
+          case DXGI_FORMAT_R32G32_FLOAT:
+          case DXGI_FORMAT_R16G16_SNORM:
+            if (motion && motion->resource != read.resource) return std::nullopt;
+            motion = &read;
+            break;
+          case DXGI_FORMAT_R16G16B16A16_SNORM:
+            // Nexus also accepts #266's signed XY in a four-channel view.
+            // It cannot displace an unambiguous two-channel FSR input.
+            if (packed && packed->resource != read.resource) {
+              ambiguous_packed = true;
+            }
+            packed = &read;
+            break;
+          case DXGI_FORMAT_R32_FLOAT:
+          case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+          case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+          case DXGI_FORMAT_R16_UNORM:
+            if (depth && depth->resource != read.resource) return std::nullopt;
+            depth = &read;
+            break;
+          default:
+            break;
+        }
+      }
+      if (!motion && !ambiguous_packed) {
+        motion = packed;
+      }
+      if (motion && depth) {
+        pending.motion = *motion;
+        pending.depth = *depth;
+      }
+      return std::nullopt;
+    }
+
+    const bool reads_accumulated = pending.accumulated.resource
+        && std::any_of(pass.reads.begin(), pass.reads.end(), [&](const Binding& read) {
+             return read.resource == pending.accumulated.resource;
+           });
+    if (!pending.accumulated.resource) {
+      if (pass.reads.size() < 4) return std::nullopt;
+      for (const auto& write : pass.writes) {
+        const float x = static_cast<float>(write.width) / static_cast<float>(color.width);
+        const float y = static_cast<float>(write.height) / static_cast<float>(color.height);
+        if (!write.resource || x < 1.1f || x > 3.2f || std::fabs(x - y) > 0.03f * x
+            || !policy::PictureFormat(write.format)
+            || !policy::CoversImage(pass.groups_x, pass.groups_y, write.width, write.height, pass.threads)) continue;
+        bool history = false, scene = false;
+        for (const auto& read : pass.reads) {
+          if (!read.resource) continue;
+          history |= read.width == write.width && read.height == write.height;
+          scene |= read.width == color.width && read.height == color.height;
+        }
+        if (!history || !scene) continue;
+        pending.accumulated = write;
+        break;
+      }
+      if (!pending.accumulated.resource) return std::nullopt;
+    }
+
+    const auto read_numbers = [&]() {
+      Constants numbers;
+      read_constants([&](std::span<const float> values) {
+        if (!numbers.found) {
+          numbers = Decode(values, color, pending.accumulated);
+        }
+        return numbers.found;
+      });
+      return numbers;
+    };
+    // The sharpening pass may only bind its own constants. Preserve the first
+    // valid FSR constants from accumulation or the few intervening passes.
+    if (!reads_accumulated) {
+      constexpr uint32_t BUILT_LOOKS = 4;
+      if (!pending.numbers.found && looks < BUILT_LOOKS) {
+        ++looks;
+        pending.numbers = read_numbers();
+      }
+      return std::nullopt;
+    }
+
+    const auto& image = pending.accumulated;
+    if (pass.writes.size() != 1 || pass.unknown_writes || !pass.writes[0].resource || !pass.writes[0].whole
+        || pass.writes[0].resource == image.resource || pass.writes[0].width != image.width
+        || pass.writes[0].height != image.height || pass.groups_x != (image.width + 15) / 16
+        || pass.groups_y != (image.height + 15) / 16) {
+      Reset();
+      return std::nullopt;
+    }
+    Match made = pending;
+    made.output = pass.writes[0];
+    const auto numbers = read_numbers();
+    Reset();
+    if (numbers.found) {
+      made.numbers = numbers;
+    }
+    if (!made.numbers.found) return std::nullopt;
+    made.reversed = made.numbers.inverted;
+    return made;
+  }
+};
+
+}  // namespace renodx::addons::dlss5::scene_feed::fsr2_dx12

@@ -1,0 +1,327 @@
+/* Copyright (c) 2026 Michael Robles. SPDX-License-Identifier: MIT
+ * CPU adaptation of MFG-Unlocker #267 tests/scene_feed/live_d3d12_warp_test.cpp
+ * and tests/scene_feed/live_policy_tests.cpp (TestFsr2Constants). */
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <optional>
+#include <span>
+#include <stdexcept>
+
+#include "../temporal/scene_fsr2_dx12.hpp"
+
+namespace {
+
+namespace fsr = renodx::addons::dlss5::scene_feed::fsr2_dx12;
+using fsr::Binding;
+using fsr::Match;
+using fsr::Pass;
+
+void Check(bool ok, const char* message) {
+  if (!ok) throw std::runtime_error(message);
+}
+
+// Resource pointers here are opaque identities. The real DX12 observer owns
+// descriptor lookup, command list restoration and the contents of the output.
+struct Recording {
+  fsr::BuiltUpscaler chain;
+  uint64_t serial = 1;
+  unsigned probes = 0;
+  uintptr_t ids[12]{};
+  ID3D12Resource* Id(unsigned index) { return reinterpret_cast<ID3D12Resource*>(&ids[index]); }
+
+  static constexpr DXGI_FORMAT PICTURE = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  static constexpr auto UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  static constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+  Binding color{Id(0), 1706, 960, PICTURE};
+  Binding depth{Id(1), 1706, 960, DXGI_FORMAT_R32_FLOAT};
+  Binding vectors{Id(2), 1706, 960, DXGI_FORMAT_R16G16_FLOAT};
+  Binding luminance{Id(3), 1, 1, DXGI_FORMAT_R32G32_FLOAT, true, false, UAV};
+  Binding dilated{Id(4), 1706, 960, DXGI_FORMAT_R16G16_FLOAT, true, false, UAV};
+  Binding history{Id(5), 2560, 1440, PICTURE};
+  Binding accumulated{Id(6), 2560, 1440, PICTURE, true, false, UAV};
+  Binding output{Id(7), 2560, 1440, PICTURE, true, false, UAV};
+
+  std::optional<Match> Record(Pass pass, std::span<const float> constants = {}) {
+    bool rejected_other = true;
+    auto result = chain.Dispatch(serial, pass, [&](auto accept) {
+      ++probes;
+      const float other[] = {0.25f, -0.5f, 1.0f, 0.0f};
+      rejected_other = !accept(other);
+      if (!constants.empty()) {
+        accept(constants);
+      }
+    });
+    Check(rejected_other, "unrelated constant buffer");
+    return result;
+  }
+
+  void Inputs(std::span<const Binding> extra = {}) {
+    const auto start = probes;
+    Binding earlier{Id(8), 1706, 960, PICTURE};
+    Check(!Record({{&earlier, 1}, {&luminance, 1}, 1, 1}), "game exposure is not a match");
+    Check(!Record({{&color, 1}, {&luminance, 1}, 1, 1}), "FSR pyramid is not a match");
+    std::array<Binding, 4> reads{depth, vectors};
+    for (size_t i = 0; i < extra.size(); ++i) {
+      reads.at(i + 2) = extra[i];
+    }
+    Check(!Record({{reads.data(), 2 + extra.size()}, {&dilated, 1}, 214, 120}), "dilation is not a match");
+    Check(start == probes, "no constant reads on pyramid or dilation");
+  }
+
+  void Accumulate(std::span<const float> constants = {}) {
+    const Binding reads[] = {color, depth, dilated, history};
+    Check(!Record({reads, {&accumulated, 1}, 320, 180, 1, {8, 8, 1}}, constants), "early replacement");
+    chain.Transition(accumulated.resource, READ);
+  }
+
+  std::optional<Match> Sharpen(std::span<const float> constants = {}, uint32_t side = 16) {
+    return Record({{&accumulated, 1}, {&output, 1}, 2560 / side, 1440 / side}, constants);
+  }
+};
+
+void CheckRecognition() {
+  fsr::OutputHistory<2> outputs;
+  outputs.Remember(1, 9);
+  outputs.Remember(1, 10);
+  Check(outputs.Matches(1, 9) && outputs.Matches(1, 10)
+        && !outputs.Matches(2, 9) && !outputs.Matches(1, 11) && !outputs.Matches(1, 0),
+        "known FSR output is local to this rotation and live allocation");
+  outputs.Remember(2, 11);
+  Check(outputs.Matches(2, 11) && !outputs.Matches(2, 9) && !outputs.Matches(1, 9),
+        "output recreation forgets old FSR allocations");
+  Recording list;
+  std::array<float, 64> modern{};
+  modern[0] = std::bit_cast<float>(1280u);
+  modern[1] = std::bit_cast<float>(720u);
+  modern[2] = std::bit_cast<float>(1706u);
+  modern[3] = std::bit_cast<float>(960u);
+  modern[4] = std::bit_cast<float>(2560u);
+  modern[5] = std::bit_cast<float>(1440u);
+  modern[11] = std::bit_cast<float>(5u);
+  modern[12] = -0.0001f;
+  modern[13] = 0.1f;
+  modern[16] = -0.375f;
+  modern[17] = -0.0556f;
+  modern[18] = 1.0f;
+  modern[19] = -1.0f;
+  modern[20] = modern[21] = 0.5f;
+  modern[22] = 0.25f / 1280;
+  modern[24] = 2.f;
+  std::array<float, 64> legacy{};
+  legacy[0] = modern[2];
+  legacy[1] = modern[3];
+  legacy[2] = modern[4];
+  legacy[3] = modern[5];
+  legacy[10] = 0.25f;
+  legacy[11] = 0.1f;
+  legacy[12] = -1.0001f;
+  legacy[13] = -1.f;
+  legacy[14] = -0.2f;
+  legacy[22] = 0.5f;
+  legacy[23] = -0.5f;
+  legacy[24] = 1706.0f / 2560;
+  legacy[25] = 960.0f / 1440;
+  std::array<float, 64> custom{};
+  custom[5] = fsr::policy::Halton(4, 2) - 0.5f;
+  custom[6] = -(fsr::policy::Halton(4, 3) - 0.5f);
+  custom[12] = 1.0f / 1706;
+  custom[13] = 1.0f / 960;
+  custom[14] = legacy[24];
+  custom[15] = legacy[25];
+
+  const Binding packed{list.Id(9), 1706, 960, DXGI_FORMAT_R16G16B16A16_SNORM};
+  for (auto format : {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R16G16_SNORM,
+                      DXGI_FORMAT_R16G16B16A16_SNORM}) {
+    list.vectors.format = format;
+    if (format == packed.format) {
+      list.Inputs();
+    } else {
+      list.Inputs({&packed, 1});
+    }
+    list.Accumulate(modern);
+    list.chain.Transition(list.depth.resource, D3D12_RESOURCE_STATE_DEPTH_READ);
+    auto match = list.Sharpen();
+    Check(match && !list.chain.Active() && match->color.resource == list.color.resource
+          && match->motion.resource == list.vectors.resource && match->motion.format == format
+          && match->depth.resource == list.depth.resource && match->depth.state == D3D12_RESOURCE_STATE_DEPTH_READ
+          && match->accumulated.state == Recording::READ && match->output.resource == list.output.resource
+          && match->output.state == Recording::UAV, "wrong input identities, view, state or output");
+    const auto& numbers = match->numbers;
+    Check(numbers.layout == 21 && numbers.renderWidth == 1280 && numbers.renderHeight == 720
+          && numbers.jitterX == modern[16] && numbers.jitterY == modern[17] && numbers.scaleY == -1.0f
+          && numbers.frame_index == 5 && numbers.jittered_motion && numbers.pre_exposure == 2.f && match->reversed == true
+          && match->color.width == 1706 && match->output.width == 2560, "2.1+ viewport and cached constants");
+    ++list.serial;
+  }
+
+  list.Inputs({&packed, 1});
+  list.Accumulate(modern);
+  Check(!list.Sharpen(), "two distinct four-channel candidates are ambiguous");
+  ++list.serial;
+  list.vectors.format = DXGI_FORMAT_R16G16_FLOAT;
+  list.Inputs();
+  list.Accumulate(modern);
+  auto match = list.Sharpen(legacy);
+  Check(match && match->numbers.layout == 20 && match->numbers.jitterX == 0.25f
+        && match->numbers.frame_index == 0 && !match->numbers.jittered_motion && match->reversed == false
+        && match->numbers.scaleX == 0.5f, "prefer FSR 2.0 constants bound at sharpening");
+
+  // An aligned 2.0 header. Clip jitter is immediately followed by a pair
+  // matching the image ratio. That incidental pair must not set MV scale.
+  auto aligned = legacy;
+  aligned[10] = fsr::policy::Halton(16, 2) - .5f;
+  aligned[11] = fsr::policy::Halton(16, 3) - .5f;
+  aligned[12] = -2.f * aligned[10] / 1706;
+  aligned[13] = 2.f * aligned[11] / 960;
+  aligned[14] = aligned[26] = legacy[24];
+  aligned[15] = aligned[27] = legacy[25];
+  aligned[16] = .0001f;
+  aligned[17] = -.9999f;
+  aligned[18] = .1f;
+  aligned[22] = aligned[23] = 1.f;
+  aligned[24] = 1.f / 1706;
+  aligned[25] = 1.f / 960;
+  aligned[28] = aligned[29] = 1.f;
+  list.Inputs();
+  list.Accumulate(aligned);
+  match = list.Sharpen();
+  Check(match && match->numbers.scaleX == aligned[24] && match->numbers.scaleY == aligned[25]
+        && match->numbers.jitterX == aligned[10] && match->numbers.jitterY == aligned[11]
+        && match->reversed == true && !match->numbers.jittered_motion, "aligned constant fields");
+  aligned[14] = aligned[15] = 0.f;
+  aligned[7] = std::bit_cast<float>(1u);
+  aligned[18] = 0.f;
+  list.Inputs();
+  list.Accumulate(aligned);
+  match = list.Sharpen();
+  Check(match && match->numbers.frame_index == 1 && !match->reversed && match->numbers.scaleX == aligned[24],
+        "missing projection information does not invalidate motion or depth");
+
+  fsr::History history;
+  auto values = match->numbers;
+  Check(history.Advance(1, values), "start of FSR history");
+  values.frame_index = 2;
+  Check(!history.Advance(1, values, 8, 11), "other windows do not advance the FSR counter");
+  values.frame_index = 4;
+  Check(history.Advance(1, values), "missed FSR evaluation");
+  values.frame_index = 0;
+  Check(history.Advance(1, values), "engine reset");
+  values.frame_index.reset();
+  Check(history.Advance(2, values, 2, 8) && !history.Advance(2, values, 2, 9)
+        && history.Advance(2, values, 3, 10), "custom layout follows its application output");
+  Check(!history.Advance(2, values), "missing output metadata is not a conflict");
+
+  list.Inputs();
+  list.Accumulate();
+  const auto initial = list.probes;
+  for (int i = 0; i < 5; ++i) {
+    list.Record({{}, {}, 1, 1});
+  }
+  Check(list.probes == initial + 3, "constant sampling is bounded after accumulation");
+  match = list.Sharpen(custom);
+  Check(match && !match->numbers.layout && match->numbers.scaleX == custom[12]
+        && match->numbers.jitterY == custom[6], "engine-specific constant layout");
+  custom[5] = 0.2222f;
+  list.Inputs();
+  list.Accumulate(custom);
+  Check(!list.Sharpen(), "arbitrary ratio without FSR jitter");
+  auto wrong = modern;
+  wrong[4] = std::bit_cast<float>(2561u);
+  list.Inputs();
+  list.Accumulate(wrong);
+  Check(!list.Sharpen(wrong), "mismatched output width");
+  list.Inputs();
+  list.Accumulate(modern);
+  Check(!list.Sharpen({}, 8) && !list.Sharpen(modern), "first consumer is not RCAS");
+
+  const auto placement = [&](ID3D12Resource* resource) -> ::scene_feed::order::Placement {
+    if (resource == list.depth.resource) return {&list, 32, 16};
+    if (resource == list.Id(10)) return {&list, 48, 16};
+    if (resource == list.Id(11)) return {&list, 40, 16};
+    return {};
+  };
+  list.Inputs();
+  list.Accumulate(modern);
+  list.chain.Alias(nullptr, nullptr, placement);
+  list.chain.Alias(nullptr, list.Id(10), placement);
+  list.chain.Write(list.dilated.resource);
+  Check(list.Sharpen().has_value(), "unrelated alias or write discarded a match");
+  list.Inputs();
+  list.Accumulate(modern);
+  list.chain.Alias(nullptr, list.Id(11), placement);
+  match = list.Sharpen();
+  Check(match && !match->depth.resource && match->motion.resource == list.vectors.resource
+        && match->numbers.scaleY == modern[19] && match->output.resource == list.output.resource,
+        "depth memory reused, motion and game output preserved");
+  auto* final_image = list.depth.resource;
+  list.chain.Alias(nullptr, list.Id(10), placement, &final_image);
+  list.chain.Alias(nullptr, list.Id(9), placement, &final_image);
+  Check(final_image == list.depth.resource, "adjacent or unknown placement leaves the output intact");
+  list.chain.Alias(nullptr, list.Id(11), placement, &final_image);
+  Check(!final_image, "overlapping allocation retires the output after FSR2 completed");
+  list.Inputs();
+  list.Accumulate(modern);
+  list.chain.Alias(list.vectors.resource, nullptr, placement);
+  // A later exposure pass cannot restart a chain that already accumulated.
+  list.Record({{&list.color, 1}, {&list.luminance, 1}, 1, 1});
+  match = list.Sharpen();
+  Check(match && !match->motion.resource && match->depth.resource == list.depth.resource
+        && match->reversed == true && match->numbers.jitterX == modern[16], "vector alias keeps depth");
+  list.Inputs();
+  list.Accumulate();
+  list.Record({{}, {&list.color, 1}, 1, 1});
+  match = list.Sharpen(modern);
+  Check(match && !match->color.resource && match->motion.resource == list.vectors.resource
+        && match->depth.resource == list.depth.resource && match->numbers.renderWidth == 1280,
+        "overwritten color preserves both guides and the extent for late constants");
+  list.Inputs();
+  list.Accumulate(modern);
+  list.chain.Write(list.vectors.resource);
+  list.chain.Write(list.depth.resource);
+  match = list.Sharpen();
+  Check(match && !match->motion.resource && !match->depth.resource && match->output.resource == list.output.resource,
+        "the original sharpening output is still identified when both guides were overwritten");
+  list.Inputs();
+  list.chain.Write(list.depth.resource);
+  list.Accumulate(modern);
+  Check(!list.Sharpen(), "an interrupted input chain cannot establish accumulation");
+  list.Inputs();
+  list.Accumulate(modern);
+  list.chain.Write(list.accumulated.resource);
+  Check(!list.Sharpen(), "overwritten intermediate");
+  list.Inputs();
+  list.Accumulate(modern);
+  ++list.serial;
+  Check(!list.Sharpen(), "previous command recording");
+  list.Inputs();
+  list.Accumulate(modern);
+  list.chain.Reset();
+  Check(!list.Sharpen(), "crossed command list recordings");
+  list.Inputs();
+  list.Accumulate(modern);
+  Check(list.Sharpen().has_value(), "fresh chain did not recover");
+}
+
+}  // namespace
+
+int main() try {
+  CheckRecognition();
+  std::puts("NR_RELEASE_PARITY scene-fsr2-dx12 recognition layouts=20,21,custom viewport=dynamic history=1 overwrite=1 recovery=1");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::puts("PASS scene-fsr2-dx12 dev=1");
+#else
+  std::puts("PASS scene-fsr2-dx12 dev=0");
+#endif
+  return 0;
+} catch (const std::exception& error) {
+  std::fprintf(stderr, "FAIL scene-fsr2-dx12 CPU: %s\n", error.what());
+  return 1;
+}

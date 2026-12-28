@@ -42,10 +42,14 @@ struct Command {
     auto forward = reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, Args...)>(original);
     if constexpr (Slot == 47) {
       forward(list, args...);
-      if (callback && scope.outermost && depth_source::observer.DepthArmed() && !SuppressCommandStateObservation()) {
+      if (callback && scope.outermost && !SuppressCommandStateObservation()) {
         const auto values = std::tie(args...);
         depth_source::NativeDepthClear(list, std::get<0>(values), std::get<1>(values),
                                        std::get<2>(values), std::get<4>(values));
+        GuardHook([&] {
+          embedded_fsr2::ClearDepth(list, std::get<0>(values), std::get<1>(values),
+                                    std::get<2>(values), std::get<4>(values), std::get<5>(values));
+        });
       }
       return;
     }
@@ -53,6 +57,9 @@ struct Command {
       forward(list, args...);
       // NGX and addon-injected calls can also change inherited predication.
       ObservePredication(list, std::get<0>(std::tie(args...)));
+      if (callback && !SuppressCommandStateObservation()) {
+        if (auto* recording = embedded_fsr2::Find(list)) recording->predicated = std::get<0>(std::tie(args...)) != nullptr;
+      }
       return;
     }
     if constexpr (Slot == 19 || Slot == 49 || Slot == 50 || Slot == 51 || Slot == 64) {
@@ -61,6 +68,7 @@ struct Command {
         constexpr size_t destination_index = (Slot == 49 || Slot == 50) ? 2 : 0;
         auto* destination = std::get<destination_index>(std::tie(args...));
         if (!SuppressCommandStateObservation()) depth_source::NativeDepthOverwrite(list, destination);
+        embedded_fsr2::Write(list, destination);
         GuardHook([&] {
           ObserveStandaloneSceneWrite(list, destination);
           ObservePresentSourceWork(list, UnknownLayout);
@@ -73,8 +81,12 @@ struct Command {
       GuardHook([&] {
         if constexpr (Slot == 26) {
           ObservePresentSourceBarriers(list, args...);
+          if (!SuppressCommandStateObservation()) embedded_fsr2::Barriers(list, args...);
         } else {
-          if constexpr (Slot == 80) ObserveStandaloneSrEnhanced(list, args...);
+          if constexpr (Slot == 80) {
+            ObserveStandaloneSrEnhanced(list, args...);
+            if (!SuppressCommandStateObservation()) embedded_fsr2::Layouts(list, args...);
+          }
           ObservePresentSourceWork(list, UnknownLayout);
         }
       });
@@ -90,7 +102,7 @@ struct Command {
           depth_source::NativeDepthDraw(list, std::get<0>(values), std::get<1>(values), unpredicated);
           if (renderer) native_renderer::OnDraw(list, std::get<0>(values), std::get<1>(values), unpredicated);
         } else if constexpr (Slot == 26) {
-          depth_source::NativeDepthBarriers(list, args...);
+          depth_source::NativeDepthBarriers(list, args..., false, native_renderer::PlacementOf);
           if (renderer) native_renderer::Barrier(list, args...);
         } else if constexpr (UnknownLayout || Slot == 79) {
           if constexpr (Slot == 80) depth_source::NativeDepthLayouts(list, args...);

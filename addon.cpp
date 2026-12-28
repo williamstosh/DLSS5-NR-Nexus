@@ -207,6 +207,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
   // loaded companion may already have destroyed both frontend registries.
   const bool terminating = nr::bridge::HostTerminating();
   reshade::unregister_event<reshade::addon_event::init_pipeline>(nr::scene_feed::dx11::OnInitPipeline);
+  nr::internal::embedded_fsr2::Events(false);
   nr::scene_feed::dx11::UninstallConstantEvents();
   reshade::unregister_event<reshade::addon_event::dispatch>(nr::scene_feed::dx11::OnDispatch);
   nr::scene_feed::dx11::UninstallGraphEvents();

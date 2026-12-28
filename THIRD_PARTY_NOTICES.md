@@ -30,6 +30,21 @@ The [DX12 multi-pass test](tests/cross_api/source_fsr2_dx12.hpp) adapts the comp
 [MFG Unlocker #267](https://github.com/dashdogy/MFG-Unlocker/blob/869bb4109d029d72271dd7c04d937c17ed93b080/tests/scene_feed/live_d3d12_warp_test.cpp#L2196-L2532).
 Nexus adds swapchain output and history readback, a follow-up binding check, and dispatch and constant fault cases in the existing DirectX test program.
 
+The [embedded FSR2 chain](temporal/scene_fsr2_dx12.hpp), [DX12 binding observer](temporal/scene_fsr2_observe_dx12.hpp)
+and [unified SR handoff](sr/scene_dx12.hpp) adapt MFG Unlocker [#267](https://github.com/dashdogy/MFG-Unlocker/pull/267)
+from the pinned [pass reader](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d12.cpp#L4221-L4484)
+and [BuiltUpscaler implementation](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d12.cpp#L5379-L5638).
+The original ReadFsr2 parser in [live_policy.h](third_party/mfg-unlocker/source/native/scene_feed/live_policy.h) supplies the render dimensions, jitter and vector scale.
+Nexus also normalizes a vector-aligned layout and reads depth direction and frame metadata using the published
+[FSR 2.0.1](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/blob/v2.0.1/src/ffx-fsr2-api/ffx_fsr2_private.h#L22-L46)
+and [2.2.1](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/blob/v2.2.1/src/ffx-fsr2-api/ffx_fsr2_private.h#L22-L46)
+constant buffer layouts (AMD, MIT, see FidelityFX below).
+The [device hooks](present_renderer_hooks.hpp) and [resource metadata](present_renderer_bindings.hpp) adapt
+[NotePlaced and PlacementOf](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d12.cpp#L6914-L6935).
+Nexus defers allocation size queries until a relevant alias and keeps the result on that resource.
+[Recognition tests](tests/scene_fsr2_dx12_tests.cpp) reuse the constant layouts from [live_policy_tests.cpp](third_party/mfg-unlocker/tests/scene_feed/live_policy_tests.cpp).
+Nexus uses its own command-list tracking, shared inputs and SR dispatcher, then commits the result from a private texture.
+
 The Vulkan attachment observer uses [`vulkan_observer_policy.h`](third_party/mfg-unlocker/source/native/scene_feed/vulkan_observer_policy.h) with a localized include and the unchanged [`vulkan_observer_tests.cpp`](third_party/mfg-unlocker/tests/scene_feed/vulkan_observer_tests.cpp). Nexus adapts the attachment pass and Present lifecycle (`Ended` and `Present`) from [`vulkan_observer.cpp`](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/vulkan_observer.cpp#L526-L587). The [Bridge Vulkan layer](bridge/vulkan_wsi/depth.hpp) adapts [`ClearedInside` and `ClearedDepth`](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/vulkan_observer.cpp#L487-L516) to track full depth clears in command buffers and resolve direction in submission order. The Bridge layer also adapts [ReadPass](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/vulkan_observer.cpp#L117-L131), using the upstream VelocityRank and CopyPlan to snapshot raw RG16F and RG32F candidates. Nexus attaches those buffers to its existing source-slot lease and submission lifecycle.
 
 The [Bridge Vulkan camera reader](third_party/mfg-unlocker/source/native/scene_feed/vulkan_camera.cpp) and its policies, declarations and original CPU tests come from MFG Unlocker v1.8.2 under the MIT license above. [Local changes](tools/scene-feed/vulkan-camera-bridge.patch) bind the Vulkan camera to Nexus's observed source depth and add an observation reset for the owning output. Nexus retains the existing Vulkan queue and source-slot lifecycle. The unchanged test inputs do not require game binaries or a Vulkan device.

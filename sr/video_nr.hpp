@@ -104,7 +104,7 @@ class D3DGuides {
       reader_ = producer.ReserveReader(delivery);
       if (reader_) {
         delivery_ = delivery;
-        if (stream.ordinary_depth_owner && delivery.discovered_depth && delivery.SuppliedDepth()) {
+        if (stream.ordinary_depth_owner && delivery.discovered_depth && !delivery.discovered_sr_depth && delivery.SuppliedDepth()) {
           scene_.ordinary_depth_attempt = stream.standalone_source.application_attempt;
         }
         if (delivery.HasNativeMotion() && PreferEstimatedMotion()) {

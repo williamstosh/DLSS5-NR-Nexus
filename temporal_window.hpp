@@ -466,6 +466,7 @@ inline bool CurrentSrActivity(const PresentStream& stream, const PresentStream::
                               output_framerate::OutputIdentity owner, bool d3d11, uint64_t configuration) {
   const auto& observation = activity.observation;
   return owner && observation.owner == owner && activity.d3d11 == d3d11 && observation.configuration == configuration
+      && (!observation.temporal_recording12 || observation.temporal_recording12->submitted.load())
       && observation.returned_ns > stream.standalone_source_begin_ns && observation.returned_ns <= stream.application_time_ns;
 }
 
@@ -510,7 +511,8 @@ inline void RetirePresentSrEdit(PresentStream& stream) {
 }
 
 inline bool HasPresentSrActivity(const PresentStream& stream, bool d3d11,
-                                 IUnknown* color = nullptr, IUnknown* context11 = nullptr) {
+                                 IUnknown* color = nullptr, IUnknown* context11 = nullptr,
+                                 const PresentGuideSet** matched = nullptr) {
   if (!stream.application_output) return false;
   const auto& activity = stream.present_sr_activity;
   const auto configuration = configuration_generation.load(std::memory_order_relaxed);
@@ -528,22 +530,31 @@ inline bool HasPresentSrActivity(const PresentStream& stream, bool d3d11,
     if (!capture.serial || !capture.sr_sequence || capture.d3d11 != d3d11 || capture.sr_configuration != configuration
         || reinterpret_cast<uintptr_t>(capture.device_identity) != stream.application_output.device
         || capture.captured_ns <= stream.standalone_source_begin_ns || capture.captured_ns > stream.application_time_ns) continue;
-    if (capture.output == stream.application_output && capture.CurrentSrSource()) return true;
+    if (capture.output == stream.application_output && capture.CurrentSrSource()) {
+      if (capture.contract.sr_binding.source == sr::Source::TEMPORAL && capture.sr_recording
+          && !capture.sr_recording->submitted.load()) continue;
+      if (matched) *matched = &capture;
+      return true;
+    }
     // A view can be bound between the SDK recording and this Present.
     if (!d3d11 && !capture.output && capture.sr_source.handle && capture.sr_source.resource_generation
         && capture.CurrentSrSource() && output_framerate::FindSourceOutput(capture.sr_source) == stream.application_output)
       return true;
     ordered |= (d3d11 ? capture.dx11_ordered_sr_output : capture.dx12_ordered_sr_output) == stream.application_output;
   }
-  return ordered && color && SelectStandaloneNativeGuides(stream, color,
+  if (!ordered || !color) return false;
+  const auto* selected = SelectStandaloneNativeGuides(stream, color,
       d3d11 ? context11 : stream.standalone_dx12_queue.Get(), d3d11);
+  if (matched) *matched = selected;
+  return selected != nullptr;
 }
 
 // Decide before producing shared guides. A retained game pass can require
 // skipping the color edit even when it supplied no readable motion or depth.
 inline PresentSrChoice ChoosePresentSr(const PresentStream& stream, bool d3d11, bool color_access,
-                                       IUnknown* color = nullptr, IUnknown* context11 = nullptr) {
-  if (HasPresentSrActivity(stream, d3d11, color, context11)) return PresentSrChoice::GAME_SR;
+                                       IUnknown* color = nullptr, IUnknown* context11 = nullptr,
+                                       const PresentGuideSet** matched = nullptr) {
+  if (HasPresentSrActivity(stream, d3d11, color, context11, matched)) return PresentSrChoice::GAME_SR;
   if (stream.temporal_activity) return PresentSrChoice::GAME_TEMPORAL;
   if (!color_access) return PresentSrChoice::COLOR_UNAVAILABLE;
   return PresentSrChoice::DLAA;
@@ -1801,6 +1812,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         .prefer_estimated_motion = estimated_only,
         .sr_at_present = carrier_sr || (dlaa_consumer && !temporal_pass)};
     const bool scene_requested = demand.Any();
+    const PresentGuideSet* selected_sr = nullptr;
     const auto select_present_sr = [&](bool eligible) {
       if (!dlaa_consumer && !(ordinary_sr && stream.temporal_activity)) return;
       const auto attempt = CurrentOrdinaryPresentAttempt(swapchain);
@@ -1812,7 +1824,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       const bool dx11 = api == reshade::api::device_api::d3d11;
       auto* context = dx11 && stream.temporal_fg_owner
           ? renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_native())) : nullptr;
-      stream.present_sr = ChoosePresentSr(stream, dx11, full, reinterpret_cast<IUnknown*>(color.handle), context);
+      stream.present_sr = ChoosePresentSr(stream, dx11, full, reinterpret_cast<IUnknown*>(color.handle), context, &selected_sr);
       const bool selected = stream.present_sr == PresentSrChoice::DLAA;
       demand.sr_at_present = selected;
       demand.sr = temporal_pass || selected;
@@ -1977,7 +1989,20 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             .source_epoch = stream.temporal_epoch, .source_sequence = stream.application_sequence, .complete_scene = true};
       }
       select_present_sr(eligible);
-      if (!application || !scene_requested) {
+      const auto& embedded = stream.present_sr_activity;
+      const bool embedded_output = eligible && discovery_enabled && embedded.observation.temporal_output12
+          && CurrentSrActivity(stream, embedded, output_framerate::FindPresentColorOwnerForRoute(output),
+                               false, configuration_generation.load(std::memory_order_relaxed))
+          && (embedded.MatchesOutput() || (selected_sr && selected_sr->contract.sr_binding.source == sr::Source::TEMPORAL
+              && selected_sr->sr_recording == embedded.observation.temporal_recording12
+              && selected_sr->sr_source.resource == embedded.observation.temporal_output12));
+      if (embedded_output) stream.temporal_writers.Remember(output.generation, embedded.observation.temporal_allocation12);
+      const bool embedded_write = embedded_output && !embedded.observation.original_sdk;
+      if (embedded_write) {
+        demand.sr = true;
+        demand.sr_at_present = false;
+      }
+      if (!application || (!scene_requested && !embedded_write)) {
         if (std::exchange(stream.scene_active, false)) scene_feed::Forget(output);
         return;
       }
@@ -1988,9 +2013,16 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                         ? scene_feed::Source::DISCOVERED : scene_feed::Source::RECONSTRUCTED,
                     .depth_source = scene_feed::Source::DISCOVERED};
       }
+      if (embedded_write) {
+        evidence = {.motion = true, .depth = true, .jitter = true, .exact_view = true,
+                    .motion_source = scene_feed::Source::DISCOVERED, .depth_source = scene_feed::Source::DISCOVERED};
+      }
       scene_feed::Observe(*application, output.generation, scene_feed::Resolve(*application, demand, evidence), now);
       stream.scene_active = true;
-      if (committed && stream.scene_fields) {
+      if (embedded_write) {
+        scene_feed::Record(output, output.generation, stream.application_sequence, scene_feed::Consumer::SR,
+                           evidence.motion_source, evidence.depth_source, embedded.observation.size);
+      } else if (committed && stream.scene_fields) {
         scene_feed::Record(output, output.generation, stream.application_sequence, scene_feed::Consumer::SR,
                            evidence.motion_source, evidence.depth_source, {stream.scene_fields->width, stream.scene_fields->height,
                                application->region.width, application->region.height});
@@ -2802,7 +2834,8 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
       nullptr, 0, nullptr, need_flow ? RequestedTemporalNvof() : temporal_backend::NvofOptionDx12{},
       nullptr, nullptr, !native_only || video_flow ? RequestedAmdAnalysisSettings() : temporal_backend::AmdAnalysisSettings{},
       nullptr, &read, false, false, RequestedTemporalDepthPolicy(), false, false, native_only,
-      &states, nullptr, video_flow, confirmed_scene_depth, video_nr);
+      &states, nullptr, video_flow, confirmed_scene_depth, video_nr, nullptr,
+      (capture ? capture->DiscoveredInputs12(frame) : temporal_backend::client::DiscoveredSr12{}));
   depth_turn.Release();
   if (read) {
     if (game_motion) motion.MarkRead(read);
@@ -3405,7 +3438,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only || edited_scene || depth_only,
         carrier_bound || raw_tags || ((native_only || edited_scene || depth_only) && guide_turn) ? &shader_read_states : nullptr,
         nullptr, false, confirmed_scene_depth, video_nr,
-        stream.carrier_depth12.Motion(carrier_depth && !have.motion && !force_flow));
+        stream.carrier_depth12.Motion(carrier_depth && !have.motion && !force_flow),
+        (read_capture ? native_guides->DiscoveredInputs12(frame) : temporal_backend::client::DiscoveredSr12{}));
     depth_turn.Release();
     if (sl_tags && read_point) {
       FinishApplicationTagsDx12(*sl_tags, frame, read_capture && !have.Any() ? native_guides : nullptr,
@@ -3671,6 +3705,7 @@ inline void BindStandaloneFgDepth(temporal_backend::client::Delivery& packet, co
   packet.depth_jitter_uv = depth.depth_jitter_uv;
   packet.UseDepthPhase();
   packet.discovered_depth = depth.discovered_depth;
+  packet.discovered_sr_depth = depth.discovered_sr_depth;
   packet.carrier_depth = depth.carrier_depth;
   if (!packet.carrier_projection) packet.carrier_projection = depth.carrier_projection;
   packet.depth_binding = depth.depth_binding;
@@ -4961,9 +4996,10 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     const bool shared_estimate = matches(delivery) && delivery.depth_policy && !delivery.native_depth;
     const auto& pair = state.temporal_source.pair;
     const bool scene_depth12 = state.MatchesSceneDepth12(delivery, frame->source_epoch, frame->source_sequence);
-    const auto* scene = (delivery.HasSceneMotion() || (delivery.discovered_depth && !scene_depth12)
+    const bool observed_motion = delivery.HasSceneMotion() && !delivery.discovered_sr_motion;
+    const auto* scene = (observed_motion || (delivery.discovered_depth && !scene_depth12)
         ? StandaloneSceneFieldsDx11(state) : nullptr);
-    if (delivery.HasSceneMotion()) {
+    if (observed_motion) {
       if (!pair.continuous || !pair.previous.source.sequence) return;
       // The fenced DX11 delivery owns the normalized guides. The observer
       // may have retired its originals before the presenter asks for them.

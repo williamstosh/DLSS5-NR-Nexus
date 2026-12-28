@@ -109,13 +109,15 @@ inline void OnStreamPipeline(ID3D12PipelineState* state, const D3D12_PIPELINE_ST
 
 template <size_t Slot, typename Return, typename... Args>
 struct DeviceMethod {
+  using Interface = std::conditional_t<Slot == native_renderer_slots::DEVICE10_PLACED2, ID3D12Device10,
+                    std::conditional_t<Slot == native_renderer_slots::DEVICE8_PLACED1, ID3D12Device8, ID3D12Device>>;
   inline static void* original = nullptr;
   inline static detour_guard::Record record;
   inline static const size_t slot = Slot;
 
-  static Return STDMETHODCALLTYPE Call(ID3D12Device* device, Args... args) {
+  static Return STDMETHODCALLTYPE Call(Interface* device, Args... args) {
     const CallbackScope callback;
-    auto forward = reinterpret_cast<Return(STDMETHODCALLTYPE*)(ID3D12Device*, Args...)>(original);
+    auto forward = reinterpret_cast<Return(STDMETHODCALLTYPE*)(Interface*, Args...)>(original);
     const auto data = std::tie(args...);
     if constexpr (std::is_same_v<Return, HRESULT>) {
       const auto result = forward(device, args...);
@@ -133,35 +135,78 @@ struct DeviceMethod {
                                desc->NumRenderTargets, desc->RTVFormats[0], desc->DepthStencilState, desc->SampleMask,
                                desc->SampleDesc.Count, desc->PrimitiveTopologyType);
           }
+        } else if constexpr (Slot == native_renderer_slots::DEVICE_PLACED || Slot == native_renderer_slots::DEVICE8_PLACED1
+                             || Slot == native_renderer_slots::DEVICE10_PLACED2) {
+          if (scene_feed::Enabled() && !SuppressCommandStateObservation() && !bridge::IsCarrierProcess()) {
+            NotePlaced(std::get<0>(data), std::get<1>(data), std::get<sizeof...(Args) - 1>(data));
+          }
         } else if constexpr (Slot == native_renderer_slots::DEVICE_ROOT) {
           void** returned = std::get<4>(data);
           if (returned && *returned && std::get<3>(data) == __uuidof(ID3D12RootSignature)) {
-            native_renderer_root::OnCreate(static_cast<ID3D12RootSignature*>(*returned), std::get<1>(data), std::get<2>(data));
+            native_renderer_root::OnCreate(device, static_cast<ID3D12RootSignature*>(*returned), std::get<1>(data), std::get<2>(data));
           }
         }
       });
       return result;
     } else {
       forward(device, args...);
-      if (!callback || !has_output_pipeline.load(std::memory_order_relaxed)) return;
+      if (!callback) return;
+      const bool hdr = has_output_pipeline.load(std::memory_order_relaxed);
+      if constexpr (Slot == native_renderer_slots::DEVICE_RTV) {
+        if (!hdr) return;
+      }
+      if constexpr (Slot == native_renderer_slots::DEVICE_COPY_BATCH || Slot == native_renderer_slots::DEVICE_COPY) {
+        const auto type = std::get<sizeof...(Args) - 1>(data);
+        if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV
+            && (!hdr || type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) return;
+      }
+      using Kind = ::scene_feed::d3d12_bindings::Register;
       GuardHook([&] {
         const auto owner = FindDevice(device);
         if (!owner) return;
         if constexpr (Slot == native_renderer_slots::DEVICE_CBV) {
-          OnView(owner.get(), std::get<1>(data).ptr, {});
+          const auto* desc = std::get<0>(data);
+          OnView(owner.get(), std::get<1>(data).ptr, {},
+                 {.address = desc ? desc->BufferLocation : 0, .detail = desc ? desc->SizeInBytes : 0, .kind = Kind::eConstants});
         } else if constexpr (Slot == native_renderer_slots::DEVICE_SRV) {
           auto* resource = std::get<0>(data);
           const auto* desc = std::get<1>(data);
-          const bool accept = desc == nullptr
-                              || (desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D
-                                  && desc->Texture2D.MostDetailedMip == 0 && desc->Texture2D.PlaneSlice == 0
-                                  && (desc->Texture2D.MipLevels == 1 || desc->Texture2D.MipLevels == UINT32_MAX)
-                                  && desc->Shader4ComponentMapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
-                                  && desc->Texture2D.ResourceMinLODClamp == 0.f);
+          // Scene Feed follows mip zero of one image (MFG Unlocker OnReadView/OnWriteView).
+          // The HDR renderer additionally needs its exact view layout.
+          const bool texture = desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D;
+          const bool array = desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+          const auto mip = texture ? desc->Texture2D.MostDetailedMip : array ? desc->Texture2DArray.MostDetailedMip : 0u;
+          const bool base = !desc || (!mip && ((texture && !desc->Texture2D.PlaneSlice)
+              || (array && !desc->Texture2DArray.FirstArraySlice && !desc->Texture2DArray.PlaneSlice)));
+          const bool accept = !desc || (texture && base
+              && (desc->Texture2D.MipLevels == 1 || desc->Texture2D.MipLevels == UINT32_MAX)
+              && desc->Shader4ComponentMapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+              && desc->Texture2D.ResourceMinLODClamp == 0.f);
           const auto format = desc != nullptr ? desc->Format : DXGI_FORMAT_UNKNOWN;
-          OnView(owner.get(), std::get<2>(data).ptr, accept ? Texture(resource, format) : Plane{});
+          OnView(owner.get(), std::get<2>(data).ptr, hdr && accept ? Texture(resource, format) : Plane{},
+                 {.address = reinterpret_cast<uintptr_t>(resource), .detail = static_cast<uint32_t>(format),
+                  .mip = static_cast<uint16_t>(mip), .kind = Kind::eRead, .whole = base});
         } else if constexpr (Slot == native_renderer_slots::DEVICE_UAV) {
-          OnView(owner.get(), std::get<3>(data).ptr, {});
+          const auto* desc = std::get<2>(data);
+          const bool texture = desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D;
+          const bool array = desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+          const auto mip = texture ? desc->Texture2D.MipSlice : array ? desc->Texture2DArray.MipSlice : 0u;
+          const bool base = !desc || (!mip && ((texture && !desc->Texture2D.PlaneSlice)
+              || (array && !desc->Texture2DArray.FirstArraySlice && !desc->Texture2DArray.PlaneSlice)));
+          OnView(owner.get(), std::get<3>(data).ptr, {},
+                 {.address = reinterpret_cast<uintptr_t>(std::get<0>(data)),
+                  .detail = desc ? static_cast<uint32_t>(desc->Format) : 0u, .mip = static_cast<uint16_t>(mip),
+                  .kind = Kind::eWrite, .whole = base});
+        } else if constexpr (Slot == native_renderer_slots::DEVICE_DSV) {
+          // As in MFG Unlocker's depth-view observer, follow the view through
+          // CopyDescriptors. Only its base plane can describe the FSR input.
+          const auto* desc = std::get<1>(data);
+          const bool base = !desc
+                            || (desc->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D && !desc->Texture2D.MipSlice)
+                            || (desc->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY
+                                && !desc->Texture2DArray.MipSlice && !desc->Texture2DArray.FirstArraySlice);
+          OnView(owner.get(), std::get<2>(data).ptr, {},
+                 {.address = reinterpret_cast<uintptr_t>(std::get<0>(data)), .kind = Kind::eWrite, .whole = base});
         } else if constexpr (Slot == native_renderer_slots::DEVICE_RTV) {
           auto* resource = std::get<0>(data);
           const auto* desc = std::get<1>(data);
@@ -253,11 +298,18 @@ struct StreamPso {
 };
 static_assert(std::is_same_v<decltype(&StreamPso::Call), StreamPso::Create>);
 
+using Placed = DeviceMethod<native_renderer_slots::DEVICE_PLACED, HRESULT, ID3D12Heap*, UINT64,
+    const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**>;
+using Placed1 = DeviceMethod<native_renderer_slots::DEVICE8_PLACED1, HRESULT, ID3D12Heap*, UINT64,
+    const D3D12_RESOURCE_DESC1*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**>;
+using Placed2 = DeviceMethod<native_renderer_slots::DEVICE10_PLACED2, HRESULT, ID3D12Heap*, UINT64,
+    const D3D12_RESOURCE_DESC1*, D3D12_BARRIER_LAYOUT, const D3D12_CLEAR_VALUE*, UINT32, const DXGI_FORMAT*, REFIID, void**>;
 using Root = DeviceMethod<native_renderer_slots::DEVICE_ROOT, HRESULT, UINT, const void*, SIZE_T, REFIID, void**>;
 using Cbv = DeviceMethod<native_renderer_slots::DEVICE_CBV, void, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE>;
 using Srv = DeviceMethod<native_renderer_slots::DEVICE_SRV, void, ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE>;
 using Uav = DeviceMethod<native_renderer_slots::DEVICE_UAV, void, ID3D12Resource*, ID3D12Resource*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE>;
 using Rtv = DeviceMethod<native_renderer_slots::DEVICE_RTV, void, ID3D12Resource*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE>;
+using Dsv = DeviceMethod<native_renderer_slots::DEVICE_DSV, void, ID3D12Resource*, const D3D12_DEPTH_STENCIL_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE>;
 using Batch = DeviceMethod<native_renderer_slots::DEVICE_COPY_BATCH, void, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, UINT,
                            const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, D3D12_DESCRIPTOR_HEAP_TYPE>;
 using Copy = DeviceMethod<native_renderer_slots::DEVICE_COPY, void, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE>;
@@ -275,7 +327,10 @@ using Dwords = ListMethod<native_renderer_slots::LIST_DWORDS, UINT, UINT, const 
 using Targets = ListMethod<native_renderer_slots::LIST_TARGETS, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, BOOL, const D3D12_CPU_DESCRIPTOR_HANDLE*>;
 
 inline std::shared_mutex mutex;
-inline bool devices_hooked = false, stream_hooked = false;
+inline bool devices_hooked = false, stream_hooked = false, dsv_hooked = false;
+// DetourAttachEx may resolve a thunk to a different address. Remember
+// the actual slots as well as the locations owned by detour_guard.
+inline std::array<void*, 6> descriptor_entries{};
 inline void** graphics_table = nullptr;
 // Set by the original compute-state installer before the first SDK request.
 // Its proxy and native targets may differ independently for each method.
@@ -290,6 +345,18 @@ inline std::array<detour_guard::Hook, sizeof...(Method)> Describe(void** table) 
                              .record = &Method::record}...};
 }
 
+// Placement is optional. Missing device revisions or an unavailable method
+// leave that allocation unknown without changing descriptor or SR coverage.
+template <class Method>
+inline void ObservePlacement(ID3D12Device* device) {
+  if (Method::original) return;
+  Microsoft::WRL::ComPtr<typename Method::Interface> version;
+  if (FAILED(device->QueryInterface(IID_PPV_ARGS(&version)))) return;
+  const auto hooks = Describe<Method>(*reinterpret_cast<void***>(version.Get()));
+  size_t failed = 0;
+  detour_guard::AttachAll(hooks, &failed);
+}
+
 inline void InstallDevice(reshade::api::device* host) {
   if (!hooks_enabled.load(std::memory_order_acquire) || !fg::PinRuntimeCallback()) return;
   auto* device = reinterpret_cast<ID3D12Device*>(host->get_native());
@@ -297,7 +364,10 @@ inline void InstallDevice(reshade::api::device* host) {
   renodx::utils::directx::NativeFromReShadeProxy(&device);
   std::unique_lock installed(mutex);
   auto** table = *reinterpret_cast<void***>(device);
+  const std::array entries{table[Cbv::slot], table[Srv::slot], table[Uav::slot],
+                           table[Rtv::slot], table[Batch::slot], table[Copy::slot]};
   if (!devices_hooked) {
+    descriptor_entries = entries;
     const auto hooks = Describe<Pso, Root, Cbv, Srv, Uav, Rtv, Batch, Copy>(table);
     size_t failed = 0;
     const auto attached = detour_guard::AttachAll(hooks, &failed);
@@ -305,12 +375,25 @@ inline void InstallDevice(reshade::api::device* host) {
     if (!devices_hooked)
       for (const auto& hook : hooks) detour_guard::Detach(hook);
   }
-  // The runtime may interpose on PSO/root creation between a bootstrap
-  // device and the rendering device. Require the descriptor callbacks on
-  // this device, and accept PSOs and layouts only from observed creations.
-  if (!devices_hooked || Srv::record.target != table[Srv::slot] || Rtv::record.target != table[Rtv::slot]
-      || Uav::record.target != table[Uav::slot] || Cbv::record.target != table[Cbv::slot]
-      || Batch::record.target != table[Batch::slot] || Copy::record.target != table[Copy::slot]) return;
+  if (!devices_hooked) return;
+  ObservePlacement<Placed>(device);
+  ObservePlacement<Placed1>(device);
+  ObservePlacement<Placed2>(device);
+  // HDR composition needs all six descriptor operations. A different
+  // RTV entry on a second device cannot invalidate its compute bindings.
+  const std::array targets{Cbv::record.target, Srv::record.target, Uav::record.target,
+                           Rtv::record.target, Batch::record.target, Copy::record.target};
+  bool composition_descriptors = true;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (entries[i] != descriptor_entries[i] && entries[i] != targets[i]) composition_descriptors = false;
+  }
+  // A depth clear reveals the convention, independently of the HDR
+  // descriptor hooks and of the compute views used by FSR2.
+  if (!dsv_hooked) {
+    const auto hooks = Describe<Dsv>(table);
+    size_t failed = 0;
+    dsv_hooked = detour_guard::AttachAll(hooks, &failed) == hooks.size();
+  }
   if (!stream_hooked) {
     Microsoft::WRL::ComPtr<ID3D12Device2> modern;
     if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&modern))) && modern.Get() == device) {
@@ -323,6 +406,8 @@ inline void InstallDevice(reshade::api::device* host) {
   if (!devices.contains(device)) {
     auto owner = std::make_shared<Device>();
     owner->host = host;
+    owner->composition_descriptors = composition_descriptors;
+    owner->scene_stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     devices.emplace(device, std::move(owner));
   }
 }
@@ -371,6 +456,11 @@ inline void Uninstall() {
     Detach<StreamPso>();
     stream_hooked = false;
   }
+  if (dsv_hooked) {
+    Detach<Dsv>();
+    dsv_hooked = false;
+  }
+  Detach<Placed, Placed1, Placed2>();
   if (devices_hooked) {
     Detach<Pso, Root, Cbv, Srv, Uav, Rtv, Batch, Copy>();
     devices_hooked = false;

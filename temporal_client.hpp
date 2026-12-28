@@ -460,6 +460,13 @@ enum class DepthBindingDx12 : uint8_t {
   FIXED_PLANE,
 };
 
+// Original resource identities for the selected fields of an embedded
+// temporal pass. The recording retains the actual SRV copies independently.
+struct DiscoveredSr12 {
+  uintptr_t motion = 0;
+  uintptr_t depth = 0;
+};
+
 struct Delivery {
   std::shared_ptr<Dx12Context> context;
   OutputDx12 guides;
@@ -489,6 +496,8 @@ struct Delivery {
   bool reconstructed_motion = false;
   bool discovered_motion = false;
   bool discovered_depth = false;
+  bool discovered_sr_motion = false;
+  bool discovered_sr_depth = false;
   // Metadata of the imported source, never a loan on the rotating IPC slot.
   bridge::DepthHistory carrier_depth{};
   std::optional<std::array<float, 16>> carrier_projection;
@@ -535,6 +544,20 @@ struct Delivery {
 
   bool SuppliedDepth() const {
     return guides.depth_ready && guides.depth && native_depth && native_depth_convention_known;
+  }
+
+  void AttributeDiscoveredSr12(DiscoveredSr12 inputs) {
+    if (inputs.motion && SuppliedMotion()) {
+      native_motion_source = inputs.motion;
+      discovered_motion = true;
+      discovered_sr_motion = true;
+    }
+    if (inputs.depth && SuppliedDepth()) {
+      native_depth_source = inputs.depth;
+      discovered_depth = true;
+      discovered_sr_depth = true;
+      depth_binding = DepthBindingDx12::NATIVE;
+    }
   }
 
   void UseDepthPhase() {
@@ -1015,6 +1038,7 @@ struct GuideSubmission {
       view.native_motion_source = 0;
       view.motion_tag.reset();
       view.discovered_motion = false;
+      view.discovered_sr_motion = false;
       view.game_motion_phase_known = false;
       view.raster_jitter_uv.reset();
       view.xefg_snapshot.reset();
@@ -1206,7 +1230,7 @@ struct GuideSubmission {
               bool early_camera_completion = false, bool native_only = false,
               const NativeStates* native_states = nullptr, const StagedNvof* staged = nullptr,
               bool separate_flow = false, const std::shared_ptr<ID3D12Resource>& confirmed_scene_depth = {},
-              bool video_nr = false, const SceneMotionDx12* scene = nullptr) {
+              bool video_nr = false, const SceneMotionDx12* scene = nullptr, DiscoveredSr12 discovered_sr = {}) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     if (staged_.context && !staged) {
@@ -1727,6 +1751,7 @@ struct GuideSubmission {
     if (!earlier || new_motion) {
       delivery->motion_tag.reset();
       delivery->native_motion_source = 0;
+      delivery->discovered_sr_motion = false;
       const bool supplied = output.motion_ready && output.motion && motion_source == MotionSourceDx12::NATIVE;
       delivery->reconstructed_motion = supplied && (scene
           || (carrier.motion && carrier.fields->kind == bridge::MotionKind::RECONSTRUCTED));
@@ -1741,6 +1766,7 @@ struct GuideSubmission {
     }
     if (!earlier || new_depth) {
       delivery->depth_tag.reset();
+      delivery->discovered_sr_depth = false;
       delivery->depth_jitter_uv = frame.native_depth && !frame.native_motion ? phase : std::nullopt;
       delivery->carrier_depth = carrier.depth && output.depth_ready && output.depth
           ? carrier.view->history : bridge::DepthHistory{};
@@ -1753,6 +1779,14 @@ struct GuideSubmission {
       delivery->depth_policy = adopted_policy;
       delivery->depth_binding = depth_binding;
     }
+    // A supplement retains the other field and its original producer.
+    if (!use_native_motion || (earlier && !new_motion)) {
+      discovered_sr.motion = 0;
+    }
+    if (!frame.native_depth || (earlier && !new_depth)) {
+      discovered_sr.depth = 0;
+    }
+    delivery->AttributeDiscoveredSr12(discovered_sr);
     if (!earlier) delivery->carrier_projection.reset();
     if (carrier.fields && carrier.fields->camera_known && (carrier.motion || (carrier.depth && carrier.fields->has_depth))) {
       delivery->carrier_projection = carrier.fields->view_to_clip;

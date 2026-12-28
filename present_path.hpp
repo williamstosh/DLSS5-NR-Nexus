@@ -626,6 +626,15 @@ struct PresentGuideSet {
     bool depth = false;
     bool Any() const { return motion || depth; }
   };
+  temporal_backend::client::DiscoveredSr12 DiscoveredInputs12(const temporal_backend::FrameDx12& frame) const {
+    if (d3d11 || contract.sr_binding.source != sr::Source::TEMPORAL) return {};
+    const bool use_motion = frame.native_motion && (frame.native_motion == motion
+        || (dx12_guide_read && frame.native_motion == dx12_guide_read->motion.Get()));
+    const bool use_depth = frame.native_depth && (frame.native_depth == depth
+        || (dx12_guide_read && frame.native_depth == dx12_guide_read->depth.Get()));
+    return {.motion = (use_motion ? native_motion_source : 0), .depth = (use_depth ? native_depth_source : 0)};
+  }
+
   NrFields Dx11Fields() const {
     return {.motion = motion11 && (!dx11_ordered_sr_output || dx11_ordered_motion),
             .depth = depth11 && (!dx11_ordered_sr_output || dx11_ordered_depth)};
@@ -1099,9 +1108,9 @@ struct PresentStream {
     if (!delivery.discovered_depth || !delivery.native_depth || !delivery.native_depth_convention_known
         || delivery.depth_binding != temporal_backend::client::DepthBindingDx12::NATIVE
         || !delivery.HasGuides(epoch, sequence) || !delivery.guides.depth_ready || !delivery.guides.depth) return false;
-    // The import was normalized before returning the source slot. Its
-    // consumers share the fenced output, not a borrowed local DSV.
-    if (delivery.carrier_depth.resource_generation) return true;
+    // Both imported and SR-captured depth are private, normalized guides.
+    // Only a local DSV reader needs a live depth observer snapshot.
+    if (delivery.carrier_depth.resource_generation || delivery.discovered_sr_depth) return true;
     const auto& proof = standalone_depth12;
     const auto& current = standalone_source;
     const auto& owner = ordinary_queue ? ordinary_depth_owner : standalone_dx12_guide_frontend;
@@ -1179,6 +1188,7 @@ struct PresentStream {
   // Retain the latest call for diagnostics and later frame matching. Only
   // a match to this output can veto another temporal pass.
   StandaloneSrActivity present_sr_activity;
+  scene_feed::fsr2_dx12::OutputHistory<temporal_backend::RING_SIZE> temporal_writers;
   PendingNativeOutput12 pending_native12;
   NativeOutput12 last_native12;
   PendingNativeOutput12 deferred_view12;
@@ -3127,15 +3137,47 @@ inline void ObservePresentSrActivity(StandaloneSrObservation observation, const 
   }
 }
 
+// Remembering an output alone cannot veto a Present pass. This callback
+// runs only on the game's actual final dispatch to its current bound UAV.
+inline void ObserveKnownTemporalOutput12(ID3D12GraphicsCommandList* list, ID3D12Resource* target) {
+  uint64_t allocation = 0;
+  UINT bytes = sizeof(allocation);
+  if (!target || FAILED(target->GetPrivateData(kAdaptiveOutputIdentityGuid, &bytes, &allocation))
+      || !allocation || bytes != sizeof(allocation)) return;
+  std::optional<RuntimeLock> lock;
+  if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
+  for (const auto& [_, stream] : present_streams) {
+    const auto output = stream.application_output;
+    if (!stream.temporal_writers.Matches(output.generation, allocation)) continue;
+    const auto physical = output_framerate::FindPresentColorOwnerForRoute(output);
+    if (!physical) continue;
+    const auto recording = submission::ObserveRecording(list);
+    if (!recording) return;
+    ObservePresentSrActivity({.configuration = configuration_generation.load(std::memory_order_relaxed),
+        .returned_ns = SteadyNowNs(), .source = sr::Source::TEMPORAL, .original_sdk = true,
+        .temporal_recording12 = recording}, reinterpret_cast<const void*>(output.device), physical, false, false);
+    return;
+  }
+}
+
 // FSR/XeSS completed in the original SDK. Its output can veto a duplicate
 // Present edit, but is not evidence of an NGX evaluation or a submission.
 template <typename Frame>
-inline void ObserveProviderSrOutput(const Frame& frame, const void* device, bool d3d11, bool original_guides11 = false) noexcept {
+inline void ObserveProviderSrOutput(const Frame& frame, const void* device, bool d3d11,
+                                    bool original_guides11 = false, bool replaced = false) noexcept {
   if (!device || !frame.context || !frame.output.resource || !frame.output_width || !frame.output_height
-      || (frame.source != sr::Source::FFX && frame.source != sr::Source::XESS)) return;
-  const StandaloneSrObservation observation{.configuration = configuration_generation.load(std::memory_order_relaxed),
+      || (frame.source != sr::Source::FFX && frame.source != sr::Source::XESS && frame.source != sr::Source::TEMPORAL)) return;
+  StandaloneSrObservation observation{.configuration = configuration_generation.load(std::memory_order_relaxed),
       .returned_ns = SteadyNowNs(), .size = {frame.render_width, frame.render_height, frame.output_width, frame.output_height},
-      .source = frame.source, .original_sdk = true};
+      .source = frame.source, .original_sdk = !replaced,
+      .temporal_output12 = frame.source == sr::Source::TEMPORAL
+          ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.output.resource)) : 0};
+  if constexpr (std::is_same_v<Frame, sr::FrameDx12>) {
+    if (observation.temporal_output12) {
+      observation.temporal_recording12 = submission::ObserveRecording(frame.command_list);
+      observation.temporal_allocation12 = AdaptiveResourceGeneration(frame.output.resource);
+    }
+  }
   const auto color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.output.resource));
   if (!color) return;
   std::optional<RuntimeLock> lock;
@@ -4315,12 +4357,19 @@ inline void CapturePresentGuides12(
   if (output == motion) motion = nullptr;
   if (output == depth) depth = nullptr;
   if (!mixed_predecessor && !standalone_only && motion == nullptr && depth == nullptr) return;
-  const D3D12_RESOURCE_DESC motion_desc = (motion != nullptr ? motion->GetDesc() : D3D12_RESOURCE_DESC{});
+  auto motion_desc = (motion != nullptr ? motion->GetDesc() : D3D12_RESOURCE_DESC{});
+  if (provider && provider->frame.source == sr::Source::TEMPORAL) {
+    const auto view = provider->frame.motion_view;
+    if ((motion_desc.Format == DXGI_FORMAT_R16G16_TYPELESS && view == DXGI_FORMAT_R16G16_SNORM)
+        || (motion_desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS && view == DXGI_FORMAT_R16G16B16A16_SNORM)) {
+      motion_desc.Format = view;
+    }
+  }
   const D3D12_RESOURCE_DESC depth_desc = (depth != nullptr ? depth->GetDesc() : D3D12_RESOURCE_DESC{});
   const D3D12_RESOURCE_DESC output_desc = output->GetDesc();
   const bool independent_inputs = (standalone_only || owner_stream != nullptr) && !mixed_predecessor;
   const bool allow_partial_guides = mixed_predecessor || independent_inputs || !screenshot::WantsFinalPresent();
-  for (const auto& [resource, desc] : {std::pair{&motion, &motion_desc}, std::pair{&depth, &depth_desc}}) {
+  for (const auto& [resource, desc] : {std::pair{&motion, &std::as_const(motion_desc)}, std::pair{&depth, &depth_desc}}) {
     if (*resource != nullptr && (desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
                                 || desc->DepthOrArraySize != 1 || desc->SampleDesc.Count != 1)) {
       if (!allow_partial_guides) return;
@@ -4700,6 +4749,14 @@ inline void CapturePresentGuides(
     const NVSDK_NGX_Parameter* parameters,
     D3D12_RESOURCE_STATES motion_state,
     D3D12_RESOURCE_STATES depth_state, bool mixed_predecessor, bool successful_dlss_sr, bool standalone_camera_only) {
+  // Embedded SR evaluates into a private image. The caller publishes the
+  // same input once against the actual game output, including on bypass.
+  if (const auto* scope = sr::SourceScope::current; scope && scope->source == sr::Source::TEMPORAL) {
+    if (!standalone_camera_only && !mixed_predecessor && enabled.load(std::memory_order_relaxed)) {
+      CountNrDecline(NrDeclineReason::kPresentHook);
+    }
+    return;
+  }
   CapturePresentGuides12(command_list, handle, parameters, motion_state, depth_state,
                          mixed_predecessor, successful_dlss_sr, standalone_camera_only, nullptr);
 }
@@ -4719,17 +4776,18 @@ inline uint64_t OriginalGuidesRequested12() noexcept {
 // a read. Each stream keeps only its own matching successful observation.
 inline std::atomic_int64_t last_original_guides12{0};
 
-inline void ObserveOriginalGuides12(const sr::FrameDx12& input, const sr::provider_activity::OriginalCall12& call) noexcept {
+inline void PublishProviderGuides12(const sr::FrameDx12& input, const sr::provider_activity::OriginalCall12& call,
+                                    bool replaced) noexcept {
   GuardHook([&] {
     if (!input.command_list || !input.output.resource || !input.context
-        || (input.source != sr::Source::FFX && input.source != sr::Source::XESS)) return;
+        || (input.source != sr::Source::FFX && input.source != sr::Source::XESS && input.source != sr::Source::TEMPORAL)) return;
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     if (FAILED(input.command_list->GetDevice(IID_PPV_ARGS(&device)))) return;
     const auto* identity = renodx::utils::directx::NativeIdentity(device.Get());
     const auto id = reinterpret_cast<uintptr_t>(identity);
     std::optional<RuntimeLock> lock;
     if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
-    ObserveProviderSrOutput(input, identity, false);
+    ObserveProviderSrOutput(input, identity, false, false, replaced);
     auto source = call.Current();
     if (!id || !source || !call.configuration || call.configuration != OriginalGuidesRequested12()
         || !queue_tracking_active.load(std::memory_order_relaxed)
@@ -4749,7 +4807,10 @@ inline void ObserveOriginalGuides12(const sr::FrameDx12& input, const sr::provid
           || desc.SampleDesc.Count != 1 || !SubrectFits(resource.x, resource.y, width, height, desc)) return false;
       // CopyMip0 reads the resource as a copy source. Only our private
       // texture needs to support a shader view.
-      return output || sr::provider_activity::OriginalGuideCopyState12(resource.state);
+      // For the embedded path we track the actual state after the last
+      // compute read. A game can return depth to DEPTH_READ or COMMON.
+      return output || (resource.state != UINT_MAX && (frame.source == sr::Source::TEMPORAL
+                                                      || sr::provider_activity::OriginalGuideCopyState12(resource.state)));
     };
     if (!bind(frame.output, frame.output_width, frame.output_height, true)) return;
     // A read-side guide alias cannot be proved from an output of the SDK call.
@@ -4788,6 +4849,10 @@ inline void ObserveOriginalGuides12(const sr::FrameDx12& input, const sr::provid
     CapturePresentGuides12(frame.command_list, nullptr, nullptr, frame.motion.state, frame.depth.state, false,
                            false, !OriginalNrRequested12(), &provider);
   });
+}
+
+inline void ObserveOriginalGuides12(const sr::FrameDx12& input, const sr::provider_activity::OriginalCall12& call) noexcept {
+  PublishProviderGuides12(input, call, false);
 }
 
 inline constexpr sr::provider_activity::OriginalReader12 original_reader12{
@@ -7279,6 +7344,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   temporal_backend::AmdAnalysisUse amd_analysis;
   const temporal_backend::client::Delivery* guide_delivery = (shared_guides ? &shared_source : nullptr);
   bool captured_sr_pair = false;
+  temporal_backend::client::DiscoveredSr12 discovered_sr;
   bool copied_tag_depth = false;
   std::optional<DepthPolicy> recorded_depth_policy;
   if (converted && !shared_guides) return false;
@@ -7335,6 +7401,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         source_frame.motion_to_uv_y = native_contract.motion_scale_y / view_height;
         source_frame.motion_includes_jitter =
             (native_contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+      }
+      if (motion_guide || depth_guide) {
         source_frame.native_jitter_known = native_contract.has_jitter
             && native_contract.input_width != 0 && native_contract.input_height != 0;
         if (source_frame.native_jitter_known) {
@@ -7367,6 +7435,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         || (!guides && target.ordinary_sl_motion && !needs_motion && !target.temporal_native_depth))) {
       BindApplicationTagsDx12(source_frame, *sl_guides, target.scene_force_flow, guides ? &guides->contract : nullptr);
       temporal_native_depth = source_frame.native_depth != nullptr;
+    }
+    if (native_guides_match) {
+      discovered_sr = guides->DiscoveredInputs12(source_frame);
     }
     const bool tagged_motion = sl_guides && source_frame.native_motion
         && (!source_frame.motion_includes_jitter || source_frame.native_jitter_known);
@@ -7409,7 +7480,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               nullptr, 0, nullptr, nvof, target.temporal_xefg_camera && !separate_flow ? &kStandaloneCameraShader : nullptr,
               nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy,
               false, false, normalize_only, (normalize_only || raw_tags || shader_read_states.carrier) ? &shader_read_states : nullptr,
-              nullptr, false, depth_input, false, stream.carrier_depth12.Motion(carrier_bound && incoming_depth && missing_motion))) {
+              nullptr, false, depth_input, false, stream.carrier_depth12.Motion(carrier_bound && incoming_depth && missing_motion),
+              discovered_sr)) {
         depth_turn.Release();
         if (depth_input) {
           if (stream.ordinary_depth_owner) stream.PublishOrdinaryDepth12(stream.temporal_nr_guides);
@@ -7524,7 +7596,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   // SR supplies its own D in the parameter block. A scene DSV travels
   // through the normalized shared guides and still needs an explicit bind.
   const bool ordinary_depth = !converted && needs_depth && early_source_matches
-      && guide_delivery && guide_delivery->discovered_depth
+      && guide_delivery && guide_delivery->discovered_depth && !guide_delivery->discovered_sr_depth
       && (stream.ordinary_depth_owner
           ? stream.MatchesSceneDepth12(*guide_delivery, source_generation, source_sequence,
                                        native_queue, target.ordinary_attempt.serial)
@@ -7532,7 +7604,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               && stream.MatchesSceneDepth12(*guide_delivery, source_generation, source_sequence));
   const bool shared_depth = shared_guides && normalized_depth;
   const bool bound_game_depth = converted || (shared_depth && !shared_source.discovered_depth);
-  const bool bound_scene_depth = ordinary_depth || (shared_depth && early_source_matches
+  const bool bound_scene_depth = ordinary_depth || (shared_depth && (early_source_matches || shared_source.discovered_sr_depth)
       && stream.MatchesSceneDepth12(shared_source, source_generation, source_sequence));
   const bool bound_depth = slot->temporal_output.depth_ready && slot->temporal_output.depth
       && (bound_game_depth || bound_scene_depth
@@ -7620,6 +7692,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     if (bound_motion || bound_depth) recording_target.spatial_frame = {};
     if (bound_motion) {
       recording_target.scene_motion = scene_feed::MotionSource(used_motion_source);
+      if (used_motion_source == MotionSource::NATIVE && !guide_delivery && discovered_sr.motion) {
+        recording_target.scene_motion = scene_feed::Source::DISCOVERED;
+      }
       if (used_motion_source == MotionSource::NATIVE && guide_delivery != nullptr) {
         if (guide_delivery->discovered_motion) recording_target.scene_motion = scene_feed::Source::DISCOVERED;
         if (guide_delivery->reconstructed_motion) {
@@ -7823,6 +7898,12 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       published.fence = present_ring.fence;
       published.value = slot->value;
       published.depth_policy = recorded_depth_policy;
+      published.AttributeDiscoveredSr12(discovered_sr);
+      if (guides && (published.discovered_sr_motion || published.discovered_sr_depth)) {
+        const auto phase = LookJitter(guides->contract);
+        if (published.discovered_sr_motion) published.raster_jitter_uv = phase;
+        if (published.discovered_sr_depth) published.depth_jitter_uv = phase;
+      }
     }
     published.edited = frame_ordered && written_color.pass_count != 0;
     published.nr_workload = published.edited ? written_color.workload : 0;
@@ -8290,6 +8371,30 @@ inline void SealStandaloneCopyGuideRead(ID3D12GraphicsCommandList* list) {
 inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* source,
                                      ID3D12Resource* destination, bool full, bool native_whole = false) {
   if (source == nullptr || destination == nullptr || SuppressCommandStateObservation()) return;
+  // A copied final image can identify the output even when SR is the
+  // only consumer. Guide capture itself never depends on this observation.
+  if (full && scene_feed::Enabled() && PresentSrRequested()) {
+    auto* pending = embedded_fsr2::Find(list);
+    if (pending && pending->final_image == source && pending->generation == scene_feed::Generation()
+        && PresentSourceUnpredicated(list)) {
+      const auto buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(destination));
+      const auto owner = output_framerate::FindPresentOwner(0, buffer);
+      if (owner) {
+        std::optional<RuntimeLock> lock;
+        if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
+        const auto recording = submission::ObserveRecording(list);
+        for (auto& [_, stream] : present_streams) {
+          auto& activity = stream.present_sr_activity;
+          const auto& observed = activity.observation;
+          if (observed.temporal_recording12 == recording
+              && observed.temporal_output12 == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source))
+              && observed.owner == owner && observed.returned_ns > stream.application_time_ns) {
+            activity.output_matched = true;
+          }
+        }
+      }
+    }
+  }
   const bool observe_base = ObservesPresentBaseFrames() || ObservesAdaptiveSourceDelivery();
   if (!observe_base && !ObservesNativeSrGuides()) return;
   const auto input = renodx::utils::directx::NativeIdentity(source);
@@ -8605,7 +8710,17 @@ struct MediaColorViews {
 };
 inline std::shared_mutex media_color_device_mutex;
 inline std::unordered_map<reshade::api::device*, MediaColorViews> media_color_devices;
-inline std::unordered_map<const ID3D12CommandList*, reshade::api::device*> media_color_lists;
+struct MediaColorList {
+  reshade::api::device* host;
+  embedded_fsr2::Recording scene;
+};
+inline std::unordered_map<const ID3D12CommandList*, MediaColorList> media_color_lists;
+
+inline embedded_fsr2::Recording* embedded_fsr2::Find(ID3D12GraphicsCommandList* list) noexcept {
+  std::shared_lock lock(media_color_device_mutex);
+  const auto found = media_color_lists.find(list);
+  return found != media_color_lists.end() ? &found->second.scene : nullptr;
+}
 
 inline void RememberMediaColorDevice(reshade::api::device* device) {
   auto* native = reinterpret_cast<ID3D12Device*>(device->get_native());
@@ -8617,7 +8732,7 @@ inline void RememberMediaColorDevice(reshade::api::device* device) {
 
 inline void ForgetMediaColorDevice(reshade::api::device* device) {
   std::unique_lock lock(media_color_device_mutex);
-  std::erase_if(media_color_lists, [device](const auto& entry) { return entry.second == device; });
+  std::erase_if(media_color_lists, [device](const auto& entry) { return entry.second.host == device; });
   media_color_devices.erase(device);
 }
 
@@ -8629,7 +8744,7 @@ inline void RememberMediaColorList(reshade::api::command_list* commands) {
   if (native == nullptr) return;
   std::unique_lock lock(media_color_device_mutex);
   if (media_color_devices.contains(device)) {
-    media_color_lists.insert_or_assign(native, device);
+    media_color_lists.insert_or_assign(native, MediaColorList{.host = device});
   }
 }
 
@@ -8642,7 +8757,9 @@ inline void RememberMediaColorView(reshade::api::device* device, reshade::api::r
                                    reshade::api::resource_usage usage, const reshade::api::resource_view_desc&,
                                    reshade::api::resource_view view) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12
-      || usage != reshade::api::resource_usage::render_target || view.handle == 0) return;
+      || (usage != reshade::api::resource_usage::render_target
+          && (usage & reshade::api::resource_usage::depth_stencil) == reshade::api::resource_usage{})
+      || view.handle == 0) return;
   std::unique_lock lock(media_color_device_mutex);
   if (auto found = media_color_devices.find(device); found != media_color_devices.end()) {
     found->second.registered_targets.insert_or_assign(view.handle, resource.handle);
@@ -8666,11 +8783,41 @@ inline reshade::api::resource CurrentMediaColorTarget(ID3D12GraphicsCommandList*
   if (descriptor.ptr == 0) return {};
   const auto list_owner = media_color_lists.find(list);
   if (list_owner == media_color_lists.end()) return {};
-  const auto owner = media_color_devices.find(list_owner->second);
+  const auto owner = media_color_devices.find(list_owner->second.host);
   if (owner == media_color_devices.end() || !owner->second.registered_targets.contains(descriptor.ptr)) return {};
-  if (device) *device = list_owner->second;
+  if (device) *device = list_owner->second.host;
   if (native) *native = owner->second.native;
-  return list_owner->second->get_resource_from_view({descriptor.ptr});
+  return list_owner->second.host->get_resource_from_view({descriptor.ptr});
+}
+
+inline void embedded_fsr2::ClearDepth(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE descriptor,
+                                      D3D12_CLEAR_FLAGS flags, float value, UINT count, const D3D12_RECT* rects) {
+  if (!(flags & D3D12_CLEAR_FLAG_DEPTH) || !EmbeddedFsr2Requested()) return;
+  reshade::api::device* host = nullptr;
+  {
+    std::shared_lock lock(media_color_device_mutex);
+    const auto at = media_color_lists.find(list);
+    if (at == media_color_lists.end()) return;
+    host = at->second.host;
+  }
+  const auto owner = Owner(host);
+  if (!owner) return;
+  const auto view = native_renderer::ReadView(owner.get(), descriptor.ptr).scene;
+  auto* resource = reinterpret_cast<ID3D12Resource*>(view.address);
+  if (!resource || !view.whole) return;
+  std::unique_lock lock(owner->mutex);
+  const auto at = owner->scene_resources.find(resource);
+  if (at == owner->scene_resources.end() || at->second.generation != view.generation) return;
+  auto& image = at->second;
+  const bool full = !count || (rects && std::ranges::any_of(std::span(rects, count), [&](const D3D12_RECT& rect) {
+    return rect.left <= 0 && rect.top <= 0 && rect.right >= static_cast<LONG>(image.texture.width)
+           && rect.bottom >= static_cast<LONG>(image.texture.height);
+  }));
+  ::scene_feed::live_policy::DepthDirection direction;
+  if (full) direction.Cleared(value);
+  if (direction.known) image.reversed = direction.reversed;
+  lock.unlock();
+  Write(list, resource);
 }
 
 inline void RecordNativeMediaColorClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE descriptor,
@@ -8714,13 +8861,14 @@ inline void STDMETHODCALLTYPE HookedNativeMediaColorClear(ID3D12GraphicsCommandL
   if (!clear_scope.outermost || SuppressCommandStateObservation()) return;
   CallbackScope callback;
   if (!callback) return;
-  if (temporal_backend::standalone_camera_source::observer.DepthArmed()) {
+  if (temporal_backend::standalone_camera_source::observer.DepthArmed() || EmbeddedFsr2Requested()) {
     ID3D12Resource* destination = nullptr;
     GuardHook([&] {
       std::shared_lock lock(media_color_device_mutex);
       const auto target = CurrentMediaColorTarget(list, descriptor, nullptr, nullptr);
       destination = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(target.handle));
     });
+    embedded_fsr2::Write(list, destination);
     temporal_backend::standalone_camera_source::NativeDepthOverwrite(list, destination);
   }
   GuardHook([&] { native_renderer::OnClear(list, descriptor.ptr); });
@@ -8737,6 +8885,12 @@ inline void STDMETHODCALLTYPE HookedNativeMediaBeginPass(ID3D12GraphicsCommandLi
   if (!clear_scope.outermost || SuppressCommandStateObservation()) return;
   CallbackScope callback;
   if (!callback) return;
+  if (depth && depth->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
+    GuardHook([&] {
+      embedded_fsr2::ClearDepth(list, depth->cpuDescriptor, D3D12_CLEAR_FLAG_DEPTH,
+                                depth->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth, 0, nullptr);
+    });
+  }
   // A raw render pass can suspend or discard attachments without any host event.
   temporal_backend::standalone_camera_source::InvalidateDepthRecording(list);
   // No snapshot copies inside a render pass. Its attachments can still
@@ -8761,6 +8915,7 @@ inline void STDMETHODCALLTYPE HookedMixedCopyResource(ID3D12GraphicsCommandList*
   real_mixed_copy_resource(list, destination, source);
   if (!copy_scope.outermost) return;
   CallbackScope callback;
+  if (callback) embedded_fsr2::Write(list, destination);
   if (callback && !SuppressCommandStateObservation() && temporal_backend::standalone_camera_source::observer.DepthArmed()) {
     temporal_backend::standalone_camera_source::NativeDepthCopy(list, source, destination, PresentSourceUnpredicated(list));
   }
@@ -8797,6 +8952,9 @@ inline void STDMETHODCALLTYPE HookedMixedCopyRegion(ID3D12GraphicsCommandList* l
       && source->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && source->SubresourceIndex == 0
       && destination->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && destination->SubresourceIndex == 0;
   CallbackScope callback;
+  if (callback && destination->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && !destination->SubresourceIndex) {
+    embedded_fsr2::Write(list, destination->pResource);
+  }
   if (callback && !SuppressCommandStateObservation() && temporal_backend::standalone_camera_source::observer.DepthArmed()) {
     temporal_backend::standalone_camera_source::NativeDepthCopyRegion(
         list, source, destination, x, y, z, box, PresentSourceUnpredicated(list));
@@ -10660,13 +10818,16 @@ inline void RunPresentPath(
         && (game_pair ? !stream.standalone_guides.reset
                       : (new_frame || sl_guides) && (!guides || !guides->contract.frame_reset)
                           && (!sl_guides || !sl_guides->parameters || !sl_guides->parameters->reset));
+    const bool discovered_sr = !d3d11 && guides && guides->contract.sr_binding.source == sr::Source::TEMPORAL;
+    const auto sr_motion = (discovered_sr && native_motion_present ? SceneSource::DISCOVERED : SceneSource::GAME);
+    const auto sr_depth = (discovered_sr && native_depth_present ? SceneSource::DISCOVERED : SceneSource::GAME);
     const scene_feed::Evidence evidence{
         .motion = game_motion || have_scene_motion,
         .depth = game_depth || (aligned && fields->depth != nullptr),
         .jitter = jitter || (aligned && fields->jitter_known), .exact_view = stable_pair && game_motion && game_depth && jitter,
-        .motion_source = (game_motion ? SceneSource::GAME
+        .motion_source = (game_motion ? sr_motion
             : (have_scene_motion && fields->discovered_motion ? SceneSource::DISCOVERED : SceneSource::RECONSTRUCTED)),
-        .depth_source = (game_depth ? SceneSource::GAME : SceneSource::DISCOVERED)};
+        .depth_source = (game_depth ? sr_depth : SceneSource::DISCOVERED)};
     const auto selection = scene_feed::Resolve(application, {
         .nr = true,
         .allow_estimation = TemporalGuideEstimationEnabled(), .prefer_estimated_motion = PreferEstimatedMotion()}, evidence);

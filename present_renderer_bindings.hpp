@@ -44,7 +44,7 @@ inline const GUID kLayoutGuid = ModuleScopedGuid(
     {0x0995de2a, 0x693d, 0x4294, {0xb5, 0x6b, 0xdb, 0x62, 0x51, 0x28, 0xb6, 0x7f}});
 
 // The original device's CreateRootSignature actually accepted these bytes.
-inline void OnCreate(ID3D12RootSignature* root, const void* bytes, size_t length) {
+inline void OnCreate(ID3D12Device* device, ID3D12RootSignature* root, const void* bytes, size_t length) {
   if (root == nullptr || bytes == nullptr || length == 0) return;
   Microsoft::WRL::ComPtr<ID3D12VersionedRootSignatureDeserializer> parser;
   if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(bytes, length, IID_PPV_ARGS(&parser)))) return;
@@ -61,6 +61,7 @@ inline void OnCreate(ID3D12RootSignature* root, const void* bytes, size_t length
         || converted == nullptr) return;
     root1 = converted->Desc_1_1;
   }
+  embedded_fsr2::OnLayout(device, root, root1);
   if ((root1.Flags & D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS) != 0
       || root1.NumParameters > D3D12_MAX_ROOT_COST) return;
   Layout metadata;
@@ -231,13 +232,36 @@ struct Plane {
   [[nodiscard]] explicit operator bool() const { return image != 0; }
 };
 
+// A CBV stores GPU VA and byte size. Texture entries carry a non-owning
+// resource key and the allocation generation for this particular view.
+struct SceneDescriptor {
+  uint64_t address = 0, generation = 0;
+  uint32_t detail = 0;
+  uint16_t mip = 0;
+  ::scene_feed::d3d12_bindings::Register kind = ::scene_feed::d3d12_bindings::Register::eNone;
+  bool whole = false;
+};
+
+struct SceneResource {
+  uint64_t generation = 0, upload = 0;
+  scene_feed::fsr2_dx12::Binding texture;
+  std::optional<bool> reversed;
+};
+
+struct Upload {
+  ID3D12Resource* buffer;
+  uint64_t size;
+};
+
 struct View {
   Plane plane;
   uint64_t version = 0;
+  SceneDescriptor scene;
 };
 
 struct Device {
   reshade::api::device* host = nullptr;
+  bool composition_descriptors = false;
   std::atomic_uint32_t requested = 0;
   std::atomic_uint64_t extent = 0;
 
@@ -260,6 +284,14 @@ struct Device {
   std::shared_mutex mutex;
   std::unordered_map<SIZE_T, View> descriptors;
   uint64_t next_descriptor = 0;
+  std::unordered_map<ID3D12RootSignature*, ::scene_feed::d3d12_bindings::RootLayout> scene_layouts;
+  std::unordered_map<ID3D12Resource*, SceneResource> scene_resources;
+  std::map<uint64_t, Upload> scene_uploads;
+  std::shared_ptr<sr::provider_activity::OriginalContext12> scene_provider;
+  scene_feed::fsr2_dx12::History scene_history;
+  int64_t scene_time_ns = 0;
+  bool scene_replaced = false;
+  uint32_t scene_stride = 0;
 };
 
 inline const GUID kAllocation = ModuleScopedGuid(
@@ -273,6 +305,38 @@ inline std::shared_ptr<Device> FindDevice(ID3D12Device* device) {
   auto at = devices.find(device);
   if (at != devices.end()) return at->second;
   return {};
+}
+
+// Adapted from MFG Unlocker live_d3d12.cpp, NotePlaced and PlacementOf
+// (Michael Robles, MIT). The resource owns the data and keeps its heap alive.
+// No registry or reference survives the originating allocation.
+inline const GUID kPlacement = ModuleScopedGuid(
+    {0x01a2bc99, 0x9327, 0x7b14, {0x89, 0xbb, 0xdf, 0xa9, 0xf6, 0x61, 0x4b, 0x55}});
+
+inline void NotePlaced(ID3D12Heap* heap, UINT64 offset, void** made) noexcept {
+  if (!heap || !made || !*made) return;
+  Microsoft::WRL::ComPtr<ID3D12Object> object;
+  if (SUCCEEDED(static_cast<IUnknown*>(*made)->QueryInterface(IID_PPV_ARGS(&object))) && object) {
+    const ::scene_feed::order::Placement place{heap, offset};
+    object->SetPrivateData(kPlacement, sizeof(place), &place);
+  }
+}
+
+inline ::scene_feed::order::Placement PlacementOf(ID3D12Resource* resource) noexcept {
+  ::scene_feed::order::Placement place;
+  UINT size = sizeof(place);
+  if (!resource || FAILED(resource->GetPrivateData(kPlacement, &size, &place)) || size != sizeof(place) || !place.heap) return {};
+  if (!place.bytes) {
+    // Targets can predate the swap chain. Defer the driver query until an
+    // alias actually concerns the recorded pass and cache it on the object.
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    if (FAILED(resource->GetDevice(IID_PPV_ARGS(&device)))) return {};
+    const auto desc = resource->GetDesc();
+    place.bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+    if (!place.bytes || place.bytes == UINT64_MAX) return {};
+    resource->SetPrivateData(kPlacement, sizeof(place), &place);
+  }
+  return place;
 }
 
 inline Image Identity(ID3D12Resource* resource) {
@@ -303,10 +367,27 @@ inline Plane Texture(ID3D12Resource* resource, DXGI_FORMAT format = DXGI_FORMAT_
   return {image, desc.Format, static_cast<uint32_t>(desc.Width), desc.Height};
 }
 
-inline void OnView(Device* owner, SIZE_T cpu, const Plane& plane) {
+inline void OnView(Device* owner, SIZE_T cpu, const Plane& plane, SceneDescriptor scene = {}) {
+  using Kind = ::scene_feed::d3d12_bindings::Register;
   std::unique_lock lock(owner->mutex);
-  if (plane)
-    owner->descriptors.insert_or_assign(cpu, View{plane, ++owner->next_descriptor});
+  if (scene.address && (scene.kind == Kind::eRead || scene.kind == Kind::eWrite)) {
+    auto* resource = reinterpret_cast<ID3D12Resource*>(scene.address);
+    auto& allocation = owner->scene_resources[resource];
+    if (!allocation.generation) {
+      allocation.generation = ++owner->next_descriptor;
+      const auto desc = resource->GetDesc();
+      if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+        allocation.texture = {resource, static_cast<uint32_t>(desc.Width), desc.Height, desc.Format,
+                              desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1,
+                              (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0};
+      }
+    }
+    scene.generation = allocation.generation;
+  }
+  // The shader-visible ring may be initialized with many null SRVs.
+  // A null read has no dependency; a known null UAV explains a missing write.
+  if (plane || scene.address || scene.kind == Kind::eWrite)
+    owner->descriptors.insert_or_assign(cpu, View{plane, ++owner->next_descriptor, scene});
   else
     owner->descriptors.erase(cpu);
 }
@@ -314,9 +395,11 @@ inline void OnView(Device* owner, SIZE_T cpu, const Plane& plane) {
 inline void OnCopies(Device* owner, ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type,
                      std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> destinations, const UINT* dst_counts,
                      std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> sources, const UINT* src_counts) {
-  if ((type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+  if ((type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV
+       && type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
       || sources.empty() || destinations.empty()) return;
-  const UINT stride = device->GetDescriptorHandleIncrementSize(type);
+  const UINT stride = type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && owner->scene_stride
+      ? owner->scene_stride : device->GetDescriptorHandleIncrementSize(type);
   std::unique_lock lock(owner->mutex);
   size_t source_index = 0;
   UINT source_offset = 0;

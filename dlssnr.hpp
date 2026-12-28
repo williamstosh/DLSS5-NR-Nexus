@@ -185,6 +185,7 @@
 #include "temporal/standalone_xefg_virtual_camera.hpp"
 #include "temporal/standalone_source_frame.hpp"
 #include "temporal/standalone_camera_events.hpp"
+#include "temporal/scene_fsr2_dx12.hpp"
 #include "temporal/scene_feed_dx11.hpp"
 #include "sr/scene_dx11.hpp"
 #include "temporal/standalone_depth_dx11.hpp"
@@ -12536,6 +12537,7 @@ inline bool DispatchControlMask(
     case DXGI_FORMAT_R16G16_FLOAT:
     case DXGI_FORMAT_R32G32_FLOAT:
     case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
     case DXGI_FORMAT_R16G16_UNORM:
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
     case DXGI_FORMAT_R32G32B32A32_FLOAT:
@@ -24735,6 +24737,9 @@ struct StandaloneSrObservation {
   scene_feed::SrSize size;
   sr::Source source = sr::Source::NATIVE;
   bool exact_output = false, original_sdk = false;
+  uintptr_t temporal_output12 = 0;
+  uint64_t temporal_allocation12 = 0;
+  std::shared_ptr<submission::RecordingStatus> temporal_recording12;
   uint64_t rr_generation = 0, sr_token = 0;
   sr::RrRequest rr_request;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -25693,10 +25698,22 @@ inline void GuardHook(Work&& work) noexcept {
 
 inline bool RendererWritesCovered(ID3D12GraphicsCommandList* list);
 
+inline bool InstallCommandListStateHooks(ID3D12GraphicsCommandList* command_list);
+inline bool InstallPresentSourceHooks(ID3D12GraphicsCommandList* list);
+inline bool EmbeddedFsr2Requested(bool output_only = false);
+inline void ObserveKnownTemporalOutput12(ID3D12GraphicsCommandList* list, ID3D12Resource* target);
+inline bool OnEmbeddedFsr2(reshade::api::command_list* commands, const scene_feed::fsr2_dx12::Match& match);
+
+namespace embedded_fsr2 {
+inline void Reset(ID3D12GraphicsCommandList* list) noexcept;
+inline void OnLayout(ID3D12Device* device, ID3D12RootSignature* root, const D3D12_ROOT_SIGNATURE_DESC1& source);
+}  // namespace embedded_fsr2
+
 inline HRESULT STDMETHODCALLTYPE HookedNativeCmdClose(ID3D12GraphicsCommandList* list) {
   const auto result = reinterpret_cast<HRESULT (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*)>(
       real_native_cmd_close)(list);
   if (SUCCEEDED(result)) {
+    embedded_fsr2::Reset(list);
     GuardHook([&] { SealStandaloneCopyGuideRead(list); });
     if (scene_feed::Enabled() && !SuppressCommandStateObservation() && temporal_backend::standalone_camera_source::observer.DepthArmed()) {
       GuardHook([&] {
@@ -25717,6 +25734,7 @@ inline HRESULT STDMETHODCALLTYPE HookedNativeCmdClose(ID3D12GraphicsCommandList*
 }
 
 #include "present_renderer_bindings.hpp"
+#include "temporal/scene_fsr2_observe_dx12.hpp"
 #include "present_renderer.hpp"
 #include "present_renderer_hooks.hpp"
 
@@ -25766,6 +25784,7 @@ inline HRESULT STDMETHODCALLTYPE HookedNativeCmdReset(ID3D12GraphicsCommandList*
     if (SUCCEEDED(result)) {
       temporal_media::native_color_writes.Forget(command_list);
       ObservePresentSourceNativeReset(command_list);
+      embedded_fsr2::Reset(command_list);
     }
     if (updates_shadow) {
       ObserveCmdResetState(command_list, initial_state, result);
@@ -29988,6 +30007,8 @@ inline bool UnifiedSrDx12Requested() noexcept {
   return UnifiedSrRequested() && !D3D11OnlySession()
       && (d3d12_device_seen.load(std::memory_order_acquire) || D3D12SessionKnown());
 }
+
+#include "sr/scene_dx12.hpp"
 
 inline void InstallUpscalerHooks(HMODULE module, bool dx11, bool dx12, bool vulkan) noexcept {
   if (dx11) {
@@ -47719,6 +47740,9 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 #endif
   if (device->get_api() == reshade::api::device_api::d3d12) {
     NexusStreamlineSession::EndDevice(reinterpret_cast<ID3D12Device*>(device->get_native()));
+    if (const auto owner = embedded_fsr2::Owner(device); owner && owner->scene_provider) {
+      sr::RetireDx12(sr::Source::TEMPORAL, reinterpret_cast<uintptr_t>(owner->scene_provider.get()));
+    }
     ForgetMediaColorDevice(device);
     std::unique_lock lock(native_renderer::device_mutex);
     std::erase_if(native_renderer::devices, [device](const auto& entry) { return entry.second->host == device; });
@@ -48588,7 +48612,11 @@ inline void RegisterReShadeCallbacks() {
         auto* device = commands->get_device();
         if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
         auto* native = reinterpret_cast<ID3D12GraphicsCommandList*>(commands->get_native());
-        if (native == nullptr || native->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+        if (native == nullptr) return;
+        if (native->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT || native->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+          internal::GuardHook([&] { internal::embedded_fsr2::Arm(native); });
+        }
+        if (native->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
         // Media color lineage is also needed by applications with no native SR.
         internal::GuardHook([&] {
           internal::InstallMixedPresentCopyHooks(native);
@@ -48599,6 +48627,7 @@ inline void RegisterReShadeCallbacks() {
         });
       });
   reshade::register_event<reshade::addon_event::init_pipeline>(internal::native_renderer::OnHostPipeline);
+  internal::embedded_fsr2::Events(true);
   reshade::register_event<reshade::addon_event::init_pipeline>(scene_feed::dx11::OnInitPipeline);
   scene_feed::dx11::InstallConstantEvents();
   scene_feed::dx11::SetObserver(sr::scene_dx11::OnPass, sr::scene_dx11::SHADER_CRC32, sr::scene_dx11::TAAU_SHADER_CRC32, true);

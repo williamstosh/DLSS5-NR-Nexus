@@ -32,6 +32,36 @@
       ]
     },
     {
+      "id": "scene-fsr2-dx12",
+      "state": "ready",
+      "intent": ["NRSceneFeed", "NRUnifiedDLSSSR"],
+      "commands": [],
+      "producer": "The DX12 observer follows the render-size image, depth and motion through FSR2 accumulation to the final sharpening pass on the game command list.",
+      "consumer": "NR and FG can read the discovered fields even when the original game runs. Unified SR uses the measured render region, jitter and signed vector scale.",
+      "success": "Keep game history passes and replace only the final image after a successful SR evaluation and commit.",
+      "refusal": "Incompatible dispatches, wrong constants, or overwritten inputs cannot authorize replacing a pass.",
+      "fallback": "Run the original sharpening pass when the chain or replacement is unavailable.",
+      "sources": [
+        ["temporal/scene_fsr2_dx12.hpp", "class BuiltUpscaler"],
+        ["temporal/scene_fsr2_dx12.hpp", "numbers = policy::ReadFsr2("],
+        ["temporal/scene_fsr2_dx12.hpp", "made.output = pass.writes[0];"],
+        ["temporal/scene_fsr2_observe_dx12.hpp", "NR_EMBEDDED_FSR2_EVENT(dispatch, Dispatch);"],
+        ["temporal/scene_fsr2_observe_dx12.hpp", "replaced = OnEmbeddedFsr2(commands, *match);"],
+        ["sr/scene_dx12.hpp", "replaced = sr::DispatchDx12(frame) == sr::DispatchResult::SUCCESS;"],
+        ["sr/scene_dx12.hpp", "PublishProviderGuides12(frame, call, replaced);"],
+        ["sr/runtime_dx12.hpp", "nexus::CopyMip0(commands, frame.output.resource, evaluated);"],
+        ["temporal_window.hpp", "evidence.motion_source, evidence.depth_source, embedded.observation.size);"]
+      ],
+      "cases": [
+        {
+          "suite": "scene-fsr2-dx12", "name": "test", "log": "test",
+          "receipt": "^PASS scene-fsr2-dx12 dev={dev}$",
+          "scenarios": ["recognition"],
+          "expect": {"recognition": "^layouts=20,21,custom viewport=dynamic history=1 overwrite=1 recovery=1$"}
+        }
+      ]
+    },
+    {
       "id": "scene-discovery-dx11",
       "state": "ready",
       "intent": [],
@@ -1038,7 +1068,8 @@
         ["sr/runtime_dx11.hpp", "params->Set(NVSDK_NGX_Parameter_Output, frame.output.resource);"],
         ["sr/runtime_dx11.hpp", "const auto result = api.evaluate("],
         ["sr/runtime_dx12.hpp", "const auto result = dlss->EvaluateFeature("],
-        ["sr/runtime_dx12.hpp", ".output = frame.output.resource"],
+        ["sr/runtime_dx12.hpp", "embedded ? stream->scene_result.Get() : frame.output.resource;"],
+        ["sr/runtime_dx12.hpp", ".output = evaluated"],
         ["sr/runtime_vk.hpp", "Add(input.output, Input::OUTPUT,"],
         ["sr/runtime_vk.hpp", "const auto result = owner::EvaluateBody("],
         ["sr/runtime_vk.hpp", "return runtime->api.evaluate(input.command_buffer,"],

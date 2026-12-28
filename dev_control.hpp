@@ -1256,6 +1256,19 @@ inline Json SceneCapture(const Json& request) {
     // recorded separately for each application output and source sequence.
     namespace depth12 = scene_feed::dx12::depth_diagnostics;
     result["dx12"]["sr"] = stages ? native_sr.Report() : Json(nullptr);
+    namespace fsr2 = embedded_fsr2::diagnostics;
+    result["dx12"]["embedded_fsr2"] = {
+        {"layouts", fsr2::layouts.load(std::memory_order_relaxed)}, {"listed", fsr2::listed.load(std::memory_order_relaxed)},
+        {"owned", fsr2::owned.load(std::memory_order_relaxed)}, {"armed", fsr2::armed.load(std::memory_order_relaxed)},
+        {"eligible", fsr2::eligible.load(std::memory_order_relaxed)}, {"shadows", fsr2::shadows.load(std::memory_order_relaxed)},
+        {"rooted", fsr2::rooted.load(std::memory_order_relaxed)}, {"heaps", fsr2::heaps.load(std::memory_order_relaxed)},
+        {"reflected", fsr2::reflected.load(std::memory_order_relaxed)}, {"input_views", fsr2::input_views.load(std::memory_order_relaxed)},
+        {"dispatches", fsr2::dispatches.load(std::memory_order_relaxed)}, {"bindings", fsr2::bindings.load(std::memory_order_relaxed)},
+        {"pyramids", fsr2::pyramids.load(std::memory_order_relaxed)}, {"inputs", fsr2::inputs.load(std::memory_order_relaxed)},
+        {"accumulations", fsr2::accumulations.load(std::memory_order_relaxed)},
+        {"readable_buffers", fsr2::readable.load(std::memory_order_relaxed)},
+        {"constants", fsr2::constants.load(std::memory_order_relaxed)}, {"matches", fsr2::matches.load(std::memory_order_relaxed)},
+        {"recorded_replacements", fsr2::replacements.load(std::memory_order_relaxed)}};
     result["dx12"]["scene_depth"] = {
         {"armed", depth12::armed.load(std::memory_order_relaxed)}, {"closed", depth12::closed.load(std::memory_order_relaxed)},
         {"registered", depth12::registered.load(std::memory_order_relaxed)}, {"reused", depth12::reused.load(std::memory_order_relaxed)},

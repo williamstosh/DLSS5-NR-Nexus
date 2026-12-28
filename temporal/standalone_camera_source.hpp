@@ -1585,6 +1585,16 @@ class Observer {
     }
   }
 
+  std::optional<bool> RecordedDepthDirection(uint64_t native, uint64_t resource) {
+    if (!DepthArmed()) return {};
+    const std::shared_lock lock(mutex_);
+    const auto* state = NativeDepthList(native);
+    if (!state || state->depth.resource != resource) return {};
+    const auto& depth = state->depth;
+    if (depth.pass.directions == 1 || depth.pass.directions == 2) return depth.pass.directions == 2;
+    return depth.clear;
+  }
+
   void DepthPipeline(uint64_t list, std::optional<bool> reversed, std::optional<bool> writer = {},
                      uint8_t mrt_rgb = 0) {
     const internal::ObservationLock lock(mutex_);
@@ -1832,7 +1842,10 @@ class Observer {
 #endif
   }
 
-  void DepthBarriers(uint64_t native, std::span<const D3D12_RESOURCE_BARRIER> barriers) {
+  using PlacementReader = ::scene_feed::order::Placement (*)(ID3D12Resource*);
+
+  void DepthBarriers(uint64_t native, std::span<const D3D12_RESOURCE_BARRIER> barriers,
+                     PlacementReader placement_of = nullptr) {
     const internal::ObservationLock lock(mutex_);
     if (velocity_) {
       if (auto* state = NativeVelocityList(native)) state->velocity->Barriers(barriers);
@@ -1840,7 +1853,8 @@ class Observer {
     auto* state = NativeDepthList(native);
     if (!state) return;
     auto& depth = state->depth;
-    const auto resource = ActiveDepth(state->source.device)->source.surface.depth_resource;
+    const auto& surface = ActiveDepth(state->source.device)->source.surface;
+    const auto resource = surface.depth_resource;
     // The legacy copy predicate can reject an earlier barrier in this call.
     // Record the complete ordered sequence for plane zero independently.
     for (const auto& barrier : barriers) {
@@ -1851,9 +1865,15 @@ class Observer {
         // contain nameless barriers while the game renders on Direct.
         if (!before && !after && state->kind == internal::ListKind::D12_COMPUTE) continue;
         if (!before) {
-          // No outgoing identity or heap placement to exclude an overlap.
-          depth.pass.Cut();
+          // An unnamed outgoing allocation can still invalidate color.
+          // Keep the in-place DSV when its own bytes are known to be separate.
           depth.invalid = true;
+          if (after && after != resource && placement_of) {
+            const auto taken = placement_of(barrier.Aliasing.pResourceAfter);
+            if (taken.Known() && ::scene_feed::order::Apart(taken, placement_of(
+                    static_cast<ID3D12Resource*>(surface.depth_owner.get())))) continue;
+          }
+          depth.pass.Cut();
         } else {
           depth.Overwrite(before);
           if (after) depth.Overwrite(after);

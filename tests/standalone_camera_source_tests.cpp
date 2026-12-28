@@ -1870,7 +1870,8 @@ void TestD12SubmittedVelocity() {
 void TestD12SubmittedDepth() {
   enum class Fault { NONE, UNKNOWN_DIRECTION, DIRECTION_CONFLICT, LATE_CLEAR, REVERSE_ORDER, WRONG_QUEUE,
                      FOREIGN, OTHER_WRITE, DISCARD, ALIAS, SPLIT, PIXEL_ONLY, OTHER_BUFFER, REPLACED,
-                     COMPUTE_READ, COMPUTE_ALIAS, ENHANCED, ENHANCED_DISCARD, ENHANCED_SPLIT, COMPUTE_LAYOUT };
+                     COMPUTE_READ, COMPUTE_ALIAS, ENHANCED, ENHANCED_DISCARD, ENHANCED_SPLIT, COMPUTE_LAYOUT,
+                     ADJACENT, OVERLAP, UNKNOWN_PLACEMENT };
   const auto capture = [](Fault fault) {
     camera::Observer observe;
     auto token = observe.Activate(SOURCE, false);
@@ -1952,7 +1953,17 @@ void TestD12SubmittedDepth() {
     observe.ResetList(LIST + 3);
     D3D12_RESOURCE_BARRIER alias{.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
     if (fault == Fault::COMPUTE_ALIAS) alias.Aliasing.pResourceBefore = reinterpret_cast<ID3D12Resource*>(MAIN_DEPTH);
-    observe.DepthBarriers(1003, {&alias, 1});
+    if (fault == Fault::ADJACENT) alias.Aliasing.pResourceAfter = reinterpret_cast<ID3D12Resource*>(ALT_DEPTH);
+    if (fault == Fault::OVERLAP) alias.Aliasing.pResourceAfter = reinterpret_cast<ID3D12Resource*>(SHADOW_DEPTH);
+    if (fault == Fault::UNKNOWN_PLACEMENT) alias.Aliasing.pResourceAfter = reinterpret_cast<ID3D12Resource*>(output);
+    observe.DepthBarriers(1003, {&alias, 1}, [](ID3D12Resource* image) -> ::scene_feed::order::Placement {
+      static const int heap = 0;
+      const auto id = reinterpret_cast<uintptr_t>(image);
+      if (id == MAIN_DEPTH) return {&heap, 32, 16};
+      if (id == ALT_DEPTH) return {&heap, 48, 16};
+      if (id == SHADOW_DEPTH) return {&heap, 40, 16};
+      return {};
+    });
     observe.NativeDepthOverwrite(1003, fault == Fault::OTHER_WRITE ? MAIN_DEPTH : ALT_DEPTH);
     observe.CloseList(LIST + 3);
     ForeignBatch(&observe, OTHER_QUEUE, 1003);
@@ -1981,6 +1992,8 @@ void TestD12SubmittedDepth() {
   };
   Check(capture(Fault::NONE), "ordinary depth follows the submitted lists and expires on a subsequent resource write");
   Check(capture(Fault::COMPUTE_READ), "a nameless compute alias preserves the entire concurrent read mask");
+  Check(capture(Fault::ADJACENT), "an incoming allocation in a separate heap range preserves scene depth");
+  Check(!capture(Fault::OVERLAP) && !capture(Fault::UNKNOWN_PLACEMENT), "unresolved or overlapping alias retires the DSV");
   Check(capture(Fault::ENHANCED), "an enhanced SRV layout supports reading in place without touching stencil");
   for (auto fault : {Fault::UNKNOWN_DIRECTION, Fault::DIRECTION_CONFLICT, Fault::LATE_CLEAR, Fault::REVERSE_ORDER,
                      Fault::COMPUTE_ALIAS, Fault::ENHANCED_DISCARD, Fault::ENHANCED_SPLIT, Fault::COMPUTE_LAYOUT,

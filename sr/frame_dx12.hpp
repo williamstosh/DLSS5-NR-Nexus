@@ -55,10 +55,13 @@ struct FrameDx12 {
   bool dynamic_resolution = false;
   bool reset = false;
   uint64_t size_owner = 0;
+  // An embedded pass has a typed view even if its backing image is typeless.
+  DXGI_FORMAT motion_view = DXGI_FORMAT_UNKNOWN;
+  DXGI_FORMAT output_view = DXGI_FORMAT_UNKNOWN;
 };
 
-// Only BYPASS permits a dispatch of the game's original upscaler. A failed
-// NGX evaluation can already have recorded writes to the output.
+// In-place SDK providers may run the original only on BYPASS. The embedded
+// pass uses a private result, leaving its destination unchanged on FAILED.
 enum class DispatchResult : uint8_t { BYPASS, SUCCESS, FAILED };
 using DispatchFn = DispatchResult (*)(const FrameDx12&) noexcept;
 using RetireFn = void (*)(Source, uintptr_t) noexcept;
