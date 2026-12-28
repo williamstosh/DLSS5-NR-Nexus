@@ -154,39 +154,6 @@ inline void OnExecute(api::command_queue* queue, api::command_list* list) noexce
   events::OnExecute(queue, list);
 }
 
-// ReShade expands contiguous RTV ranges and resolves default views at
-// creation. Resolve the live CPU descriptor at bind, never again at Present.
-inline void Targets(api::command_list* list, uint32_t count, const api::resource_view* colors,
-                    api::resource_view depth) noexcept {
-  events::OnRenderTargets(list, count, colors, depth);
-  if (!capture_velocity.load(std::memory_order_acquire)) return;
-  events::Observe([&] {
-    auto* device = list->get_device();
-    if (device->get_api() != api::device_api::d3d12) return;
-    std::array<source::VelocityTarget, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> targets{};
-    uint32_t n = 0;
-    for (uint32_t i = 0; colors && i < count && i < targets.size(); ++i) {
-      if (!colors[i].handle) continue;
-      const auto view = device->get_resource_view_desc(colors[i]);
-      const auto format = static_cast<DXGI_FORMAT>(view.format);
-      if (!(format >= DXGI_FORMAT_R16G16_TYPELESS && format <= DXGI_FORMAT_R16G16_SINT)
-          && !(format >= DXGI_FORMAT_R32G32_TYPELESS && format <= DXGI_FORMAT_R32G32_SINT)
-          && !(format >= DXGI_FORMAT_R16G16B16A16_TYPELESS && format <= DXGI_FORMAT_R16G16B16A16_SINT)) continue;
-      const auto id = device->get_resource_from_view(colors[i]).handle;
-      if (!id) continue;
-      auto& target = targets[n++];
-      target.owner = events::HoldDepth(id);
-      const auto desc = static_cast<ID3D12Resource*>(target.owner.get())->GetDesc();
-      if (view.type != api::resource_view_type::texture_2d || view.texture.first_level
-          || view.texture.first_layer || !source::VelocityView(desc, format)) continue;
-      target.format = format;
-      target.width = static_cast<uint32_t>(desc.Width);
-      target.height = desc.Height;
-    }
-    source::observer.BindVelocity(events::ListKey(list), {targets.data(), n});
-  });
-}
-
 inline bool Copy(api::command_list* list, api::resource, api::resource destination) noexcept {
   if (source::SceneDepthArmed() || capture_velocity.load(std::memory_order_acquire)) {
     events::Observe([&] { source::observer.DepthOverwrite(events::ListKey(list), destination.handle); });
@@ -275,7 +242,7 @@ inline void Observe(bool enabled) {
   NR_BRIDGE_DEPTH_EVENT(push_constants, RootConstants)
   NR_BRIDGE_DEPTH_EVENT(bind_viewports, events::OnViewports)
   NR_BRIDGE_DEPTH_EVENT(bind_scissor_rects, events::OnScissors)
-  NR_BRIDGE_DEPTH_EVENT(bind_render_targets_and_depth_stencil, Targets)
+  NR_BRIDGE_DEPTH_EVENT(bind_render_targets_and_depth_stencil, events::OnRenderTargets)
   NR_BRIDGE_DEPTH_EVENT(begin_render_pass, BeginPass)
   NR_BRIDGE_DEPTH_EVENT(clear_render_target_view, ClearColor)
   NR_BRIDGE_DEPTH_EVENT(end_render_pass, EndPass)

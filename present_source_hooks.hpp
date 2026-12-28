@@ -67,7 +67,9 @@ struct Command {
       if (callback && scope.outermost) {
         constexpr size_t destination_index = (Slot == 49 || Slot == 50) ? 2 : 0;
         auto* destination = std::get<destination_index>(std::tie(args...));
-        if (!SuppressCommandStateObservation()) depth_source::NativeDepthOverwrite(list, destination);
+        if (!SuppressCommandStateObservation()) {
+          depth_source::NativeDepthOverwrite(list, destination, depth_source::observer.DirectVelocity());
+        }
         embedded_fsr2::Write(list, destination);
         GuardHook([&] {
           ObserveStandaloneSceneWrite(list, destination);
@@ -94,18 +96,19 @@ struct Command {
     forward(list, args...);
     if (callback && scope.outermost && !SuppressCommandStateObservation()) {
       const bool renderer = native_renderer::has_renderer.load(std::memory_order_relaxed);
-      if (!renderer && !depth_source::observer.DepthArmed()) return;
+      const bool velocity = depth_source::observer.VelocityArmed() && scene_feed::Enabled();
+      if (!renderer && !velocity && !depth_source::observer.DepthArmed()) return;
       GuardHook([&] {
         if constexpr (Slot == 12 || Slot == 13) {
           const auto values = std::tie(args...);
           const bool unpredicated = PresentSourceUnpredicated(list);
-          depth_source::NativeDepthDraw(list, std::get<0>(values), std::get<1>(values), unpredicated);
+          depth_source::NativeDepthDraw(list, std::get<0>(values), std::get<1>(values), unpredicated, velocity);
           if (renderer) native_renderer::OnDraw(list, std::get<0>(values), std::get<1>(values), unpredicated);
         } else if constexpr (Slot == 26) {
-          depth_source::NativeDepthBarriers(list, args..., false, native_renderer::PlacementOf);
+          depth_source::NativeDepthBarriers(list, args..., velocity, native_renderer::PlacementOf);
           if (renderer) native_renderer::Barrier(list, args...);
         } else if constexpr (UnknownLayout || Slot == 79) {
-          if constexpr (Slot == 80) depth_source::NativeDepthLayouts(list, args...);
+          if constexpr (Slot == 80) depth_source::NativeDepthLayouts(list, args..., velocity);
           else depth_source::InvalidateDepthRecording(list, Slot == 59);
           if (!renderer) return;
           using Effect = native_renderer::BoundaryEffect;

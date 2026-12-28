@@ -1713,9 +1713,10 @@ void TestD12BorrowWatch() {
   };
   std::array<double, 16> matrix{};
   const std::array<double, 16> missing{};
+  std::array<float, 2> offset{};
   const auto borrow = [&] {
     const auto current = seal();
-    const auto source = current ? observe.BorrowDepth(*current, 9, OUTPUT, &matrix) : std::nullopt;
+    const auto source = current ? observe.BorrowDepth(*current, 9, OUTPUT, &matrix, &offset) : std::nullopt;
     return source && source->reversed && observe.CurrentBorrow(*source);
   };
   begin();
@@ -1724,7 +1725,8 @@ void TestD12BorrowWatch() {
   const float later = 1.f;
   observe.PushConstants(LIST, 1, ROOT_LAYOUT, 3, 3, 1, &later);
   Check(borrow() && matrix[2] == 0 && matrix[3] == .28125 && matrix[10] == -.1f && matrix[11] == .9f
-            && matrix[14] == 1, "borrowed root camera is unjittered, in raw Z, and frozen at the forwarded draw");
+            && matrix[14] == 1 && std::abs(offset[0] - .25f) < 1.e-5f && offset[1] == 0.f,
+        "submitted root camera retains its pixel offset separately from the unjittered transform");
   begin();
   roots(true);
   draw(false, true, 3, OUTPUT, false);
@@ -1758,6 +1760,9 @@ void TestD12SubmittedVelocity() {
   Check(camera::VelocityView(image, DXGI_FORMAT_R16G16_FLOAT)
             && !camera::VelocityView(image, DXGI_FORMAT_R16G16_UNORM)
             && !camera::VelocityView(image, DXGI_FORMAT_R32G32_FLOAT), "velocity needs the actual typed RG view");
+  Check(camera::VelocityView(image, DXGI_FORMAT_R16G16_UNORM, true)
+            && camera::VelocityView(image, DXGI_FORMAT_R16G16_SNORM, true)
+            && !camera::VelocityView(image, DXGI_FORMAT_R32G32_FLOAT, true), "local SRV uses typed velocity family");
   image.Format = DXGI_FORMAT_R32G32_FLOAT;
   Check(camera::VelocityView(image, image.Format), "whole RG32F render target");
   Check(!camera::VelocityView(image, DXGI_FORMAT_R16G16B16A16_SNORM), "equal byte width does not imply a copy family");
@@ -1865,6 +1870,53 @@ void TestD12SubmittedVelocity() {
   Check(reused.owner == velocity.owner && reused.format == velocity.format,
         "submitted signed velocity retains its view");
   Check(picked.key && reused.key && reused.key != picked.key, "recycled address gets a new velocity identity");
+  D3D12_RESOURCE_STATES live{};
+  Check(!observe.VelocityArmed() && observe.CurrentVelocity(reused.token, live) && live == reused.state,
+        "sealing retires collection but keeps the single submitted image available");
+  const auto next = observe.Activate(SOURCE, false);
+  Check(observe.WatchVelocity(next, SOURCE, std::array<uintptr_t, 1>{OUTPUT}, true)
+            && observe.DirectVelocity(), "local motion does not depend on DSV arming");
+  observe.AddList(LIST + 4, WRITER + 4, SOURCE.device, ListKind::D12_COMPUTE);
+  observe.ResetList(LIST + 4);
+  D3D12_TEXTURE_BARRIER read{.SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+      .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING, .AccessBefore = D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+      .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE, .LayoutBefore = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+      .LayoutAfter = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, .pResource = reinterpret_cast<ID3D12Resource*>(RG)};
+  D3D12_BARRIER_GROUP group{.Type = D3D12_BARRIER_TYPE_TEXTURE, .NumBarriers = 1};
+  group.pTextureBarriers = &read;
+  observe.DepthLayouts(WRITER + 4, {&group, 1});
+  observe.CloseList(LIST + 4);
+  NativeBatch(&observe, OTHER_QUEUE, false, WRITER + 4);
+  Check(observe.CurrentVelocity(reused.token, live), "parallel SRV read leaves the selected motion usable");
+  observe.ResetList(LIST);
+  observe.NativeDepthOverwrite(WRITER, RG + 1);
+  observe.CloseList(LIST);
+  NativeBatch(&observe, SOURCE, true, WRITER);
+  Check(observe.CurrentVelocity(reused.token, live), "an unrelated late writer did not touch the borrowed target");
+  observe.ResetList(LIST);
+  observe.NativeDepthOverwrite(WRITER, RG);
+  observe.CloseList(LIST);
+  NativeBatch(&observe, SOURCE, true, WRITER);
+  Check(!observe.CurrentVelocity(reused.token, live), "late overwrite retired only the selected attachment");
+
+  observe.ResetList(LIST);
+  observe.BindViewport(LIST, render);
+  observe.BindVelocity(LIST, {&velocity, 1});
+  observe.DepthDraw(WRITER, true);
+  read.SyncBefore = D3D12_BARRIER_SYNC_RENDER_TARGET;
+  read.AccessBefore = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+  read.LayoutBefore = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+  observe.DepthLayouts(WRITER, {&group, 1});
+  observe.CloseList(LIST);
+  NativeBatch(&observe, SOURCE, true, WRITER);
+  const auto color_viewport = frame.viewport;
+  frame.viewport = {.width = 640.f, .height = 360.f};
+  ++frame.frame.sequence;
+  camera::VelocityTarget full;
+  observe.SealFrame(next, frame, &full, &color_viewport);
+  Check(full.owner == velocity.owner && full.width == 960 && full.height == 540
+            && full.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        "a smaller depth viewport does not clip a readable motion grid");
 }
 
 void TestD12SubmittedDepth() {

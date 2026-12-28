@@ -270,25 +270,25 @@ inline bool OnCopyBuffer(api::command_list* list, api::resource, uint64_t, api::
 }
 
 inline bool OnCopyResource(api::command_list* list, api::resource src, api::resource dest) noexcept {
-  if (SceneDepthArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
+  if (SceneDepthArmed() || observer.VelocityArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
   return OnCopyBuffer(list, src, 0, dest, 0, UINT64_MAX);
 }
 
 inline bool OnCopyTexture(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
                           api::resource dest, uint32_t, const api::subresource_box*, api::filter_mode) noexcept {
-  if (SceneDepthArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
+  if (SceneDepthArmed() || observer.VelocityArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
   return false;
 }
 
 inline bool OnBufferToTexture(api::command_list* list, api::resource, uint64_t, uint32_t, uint32_t,
                               api::resource dest, uint32_t, const api::subresource_box*) noexcept {
-  if (SceneDepthArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
+  if (SceneDepthArmed() || observer.VelocityArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
   return false;
 }
 
 inline bool OnResolveTexture(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
                              api::resource dest, uint32_t, uint32_t, uint32_t, uint32_t, api::format) noexcept {
-  if (SceneDepthArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
+  if (SceneDepthArmed() || observer.VelocityArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
   return false;
 }
 
@@ -301,7 +301,7 @@ inline bool OnDepthClear(api::command_list* list, api::resource_view view, const
 }
 
 inline bool OnColorClear(api::command_list* list, api::resource_view view, const float*, uint32_t, const api::rect*) noexcept {
-  if (SceneDepthArmed()) Observe([&] {
+  if (SceneDepthArmed() || observer.VelocityArmed()) Observe([&] {
     observer.DepthOverwrite(ListKey(list), list->get_device()->get_resource_from_view(view).handle);
   });
   return false;
@@ -441,6 +441,32 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     const uint64_t id = ObserveList(list);
     if (id == 0) return;
     auto* device = list->get_device();
+    // ReShade has expanded contiguous RTV ranges and resolved default
+    // views. Retain the live resource at bind, never the CPU handle.
+    if (observer.VelocityArmed() && device->get_api() == api::device_api::d3d12) {
+      std::array<VelocityTarget, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> targets{};
+      uint32_t n = 0;
+      for (uint32_t i = 0; colors && i < count && i < targets.size(); ++i) {
+        if (!colors[i].handle) continue;
+        const auto view = device->get_resource_view_desc(colors[i]);
+        const auto format = static_cast<DXGI_FORMAT>(view.format);
+        if (!(format >= DXGI_FORMAT_R8G8_TYPELESS && format <= DXGI_FORMAT_R8G8_SINT)
+            && !(format >= DXGI_FORMAT_R16G16_TYPELESS && format <= DXGI_FORMAT_R16G16_SINT)
+            && !(format >= DXGI_FORMAT_R32G32_TYPELESS && format <= DXGI_FORMAT_R32G32_SINT)
+            && !(format >= DXGI_FORMAT_R16G16B16A16_TYPELESS && format <= DXGI_FORMAT_R16G16B16A16_SINT)) continue;
+        const auto image = device->get_resource_from_view(colors[i]).handle;
+        if (!image) continue;
+        auto& target = targets[n++];
+        target.owner = HoldDepth(image);
+        const auto desc = static_cast<ID3D12Resource*>(target.owner.get())->GetDesc();
+        if (view.type != api::resource_view_type::texture_2d || view.texture.first_level
+            || view.texture.first_layer || !VelocityView(desc, format, observer.DirectVelocity())) continue;
+        target.format = format;
+        target.width = static_cast<uint32_t>(desc.Width);
+        target.height = desc.Height;
+      }
+      observer.BindVelocity(id, {targets.data(), n});
+    }
     const uint64_t resource = (depth.handle == 0 ? 0 : device->get_resource_from_view(depth).handle);
     uint64_t watched = 0;
     bool watch_only = false;
@@ -543,10 +569,22 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
   });
 }
 
-inline void OnBeginRenderPass(api::command_list* list, uint32_t, const api::render_pass_render_target_desc*,
+inline void OnBeginRenderPass(api::command_list* list, uint32_t count, const api::render_pass_render_target_desc* colors,
                               const api::render_pass_depth_stencil_desc* depth) noexcept {
   if (SceneDepthArmed()) Observe([&] { observer.InvalidateDepthRecording(list->get_native()); });
-  OnRenderTargets(list, 0, nullptr, depth != nullptr ? depth->view : api::resource_view{});
+  std::array<api::resource_view, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> stored{};
+  uint32_t n = 0;
+  if (observer.DirectVelocity()) {
+    for (; colors && n < count && n < stored.size(); ++n) {
+      const auto& target = colors[n];
+      if (!target.view.handle || target.load_op == api::render_pass_load_op::no_access) continue;
+      if (target.load_op != api::render_pass_load_op::load || target.store_op != api::render_pass_store_op::store) {
+        OnColorClear(list, target.view, nullptr, 0, nullptr);
+      }
+      if (target.store_op == api::render_pass_store_op::store) stored[n] = target.view;
+    }
+  }
+  OnRenderTargets(list, n, n ? stored.data() : nullptr, depth != nullptr ? depth->view : api::resource_view{});
 }
 
 inline void OnEndRenderPass(api::command_list* list) noexcept {

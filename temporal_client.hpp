@@ -18,6 +18,8 @@
 #include "../../utils/directx.hpp"
 
 #include "bridge/depth_delivery.hpp"
+#include "bridge/scene_audit_dx12.hpp"
+#include "third_party/mfg-unlocker/source/native/scene_feed/engine_motion.h"
 #include "output_framerate.hpp"
 #include "temporal/dev_xefg_stage_timing.hpp"
 #include "temporal/ffx_pacing_types.hpp"
@@ -309,6 +311,9 @@ struct Dx12Context {
   bool normalizes_depth = false;
   bool native_only = false;
   AnalysisExtent analysis, requested_analysis;
+  using VelocityAudit = bridge::MotionAuditRing12<RING_SIZE>;
+  std::shared_ptr<VelocityAudit> velocity_audit;
+  uint64_t velocity_epoch = 0;
 
   Dx12Context(ID3D12Device* face, uint32_t source_width, uint32_t source_height, DXGI_FORMAT source_format, Shader shader, uint32_t guide_width = 0, uint32_t guide_height = 0,
               bool can_estimate_depth = true, bool exports_native_depth = false, bool body_only = false,
@@ -662,6 +667,17 @@ struct GuideSubmission {
 
     bridge::SceneDelivery* scene = nullptr;
 
+    // The command queue turn owns the raw attachment until Execute. The
+    // guide slot keeps the resource and its audit allocations to the fence.
+    struct Velocity {
+      std::shared_ptr<void> owner;
+      uint64_t key = 0, reference = 0;
+      uint32_t width = 0, height = 0;
+      DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+      D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+      ::scene_feed::engine_motion::Family family = ::scene_feed::engine_motion::Family::eNone;
+    } velocity;
+
     bool BindCarrier(bridge::DepthDelivery* view, FrameDx12& frame, bridge::SceneDelivery* incoming = nullptr,
                      bool need_motion = true, bool need_depth = true) {
       if (!view || view->reading || view->value) return false;
@@ -823,6 +839,8 @@ struct GuideSubmission {
     // Retaining the texture alone would not prevent another recording from
     // writing the same private storage while this submission still reads it.
     std::shared_ptr<ID3D12Resource> scene_depth_input;
+    std::shared_ptr<void> velocity_input;
+    std::shared_ptr<Dx12Context::VelocityAudit> velocity_audit;
     std::shared_ptr<ID3D12Resource> tagged_depth_copy;
     Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
     Microsoft::WRL::ComPtr<ID3D12Fence> submitted_camera_fence;
@@ -1127,7 +1145,7 @@ struct GuideSubmission {
   }
 
   bool HasSceneDepthReaders() const noexcept {
-    return std::ranges::any_of(slots, [](const auto& slot) { return slot && slot->scene_depth_input; });
+    return std::ranges::any_of(slots, [](const auto& slot) { return slot && (slot->scene_depth_input || slot->velocity_input); });
   }
 
   void ReleaseCompletedSceneDepth() noexcept {
@@ -1135,10 +1153,12 @@ struct GuideSubmission {
     const auto completed = fence->GetCompletedValue();
     if (completed == UINT64_MAX) return;
     for (const auto& slot : slots) {
-      if (slot && slot->scene_depth_input && slot->fence_value && slot->fence_value <= std::min(completed, signaled)
+      if (slot && (slot->scene_depth_input || slot->velocity_input) && slot->fence_value && slot->fence_value <= std::min(completed, signaled)
           && slot->ReaderRetired()) {
-        slot->inputs[2].Reset();
+        if (slot->scene_depth_input) slot->inputs[2].Reset();
         slot->scene_depth_input.reset();
+        slot->velocity_input.reset();
+        slot->velocity_audit.reset();
       }
     }
   }
@@ -1180,6 +1200,8 @@ struct GuideSubmission {
         slot->xefg_snapshot.reset();
         slot->inputs = {};
         slot->scene_depth_input.reset();
+        slot->velocity_input.reset();
+        slot->velocity_audit.reset();
         slot->tagged_depth_copy.reset();
         slot->input_fence.Reset();
         slot->pending_commit = {};
@@ -1433,6 +1455,32 @@ struct GuideSubmission {
                                                         desc.Height, desc.Format, shader, 0, 0, !body_only, !body_only, body_only, settings, active, native_only);
     }
     auto producer = delivery->context;
+    // An abandoned command list must not publish its luminance history,
+    // pending costs or future fence point. Older submitted slots keep their
+    // own references. A supplied SDK vector always wins before this stage.
+    std::shared_ptr<Dx12Context::VelocityAudit> audit;
+    bool decoded_motion = false;
+    if (!frame.native_motion && !earlier && !staged && native_states && native_states->velocity.owner) {
+      const auto& raw = native_states->velocity;
+      audit = std::move(producer->velocity_audit);
+      if (!audit) audit = std::make_shared<Dx12Context::VelocityAudit>();
+      if (frame.reset || producer->velocity_epoch != frame.source_generation) audit->Discontinuity();
+      const auto sequence = frame.source_sequence;
+      auto* decoded = audit->Record(device.Get(), slot.commands.Get(), frame.color, static_cast<ID3D12Resource*>(raw.owner.get()),
+          raw.key, sequence, frame.reset ? 0 : raw.reference, index, completed, submitted + 1,
+          raw.width, raw.height, frame.color_state, raw.state, raw.format, raw.family);
+      if (decoded) {
+        scene = nullptr;
+        nvof = {};
+        frame.native_motion = decoded;
+        frame.motion_to_uv_x = frame.motion_to_uv_y = 1.f;
+        frame.motion_view_scale_x = static_cast<float>(raw.width) / static_cast<float>(desc.Width);
+        frame.motion_view_scale_y = static_cast<float>(raw.height) / static_cast<float>(desc.Height);
+        frame.motion_view_offset_x = frame.motion_view_offset_y = 0.f;
+        frame.motion_includes_jitter = false;
+        decoded_motion = true;
+      }
+    }
     if (scene && ((!frame.native_depth && !retained_depth) || !producer->module
         || !producer->module->record_scene_guides || !scene->Matches(frame))) {
       // Keep the ordinary estimation choice and independent D. Never feed
@@ -1580,6 +1628,8 @@ struct GuideSubmission {
       discard_pending();
       return false;
     }
+    slot.velocity_input = audit ? native_states->velocity.owner : nullptr;
+    slot.velocity_audit = audit;
     slot.source = std::move(producer);
     slot.inputs = {frame.color, frame.native_motion, copied_depth ? native_states->depth_copy.source : frame.native_depth};
     slot.tagged_depth_copy = copied_depth ? native_states->depth_copy.target : nullptr;
@@ -1594,6 +1644,10 @@ struct GuideSubmission {
     if (depth_policy.has_value() && !body_only) may_normalize_failed_claim = false;
     queue->ExecuteCommandLists(1, lists);
     carrier.executed = true;
+    if (audit) {
+      slot.source->velocity_epoch = frame.source_generation;
+      slot.source->velocity_audit = std::move(audit);
+    }
     // From Execute onward only the actual queue tail may release this read.
     if (staged) staged_ = {};
     if (early_camera_completion && !body_only && camera != nullptr && commit_camera != nullptr
@@ -1757,7 +1811,8 @@ struct GuideSubmission {
       const bool supplied = output.motion_ready && output.motion && motion_source == MotionSourceDx12::NATIVE;
       delivery->reconstructed_motion = supplied && (scene
           || (carrier.motion && carrier.fields->kind == bridge::MotionKind::RECONSTRUCTED));
-      delivery->discovered_motion = supplied && carrier.motion && carrier.fields->kind == bridge::MotionKind::DISCOVERED;
+      delivery->discovered_motion = supplied && (decoded_motion
+          || (carrier.motion && carrier.fields->kind == bridge::MotionKind::DISCOVERED));
       delivery->game_motion_phase_known = false;
       delivery->raster_jitter_uv = motion_source == MotionSourceDx12::NATIVE ? phase : std::nullopt;
       delivery->nvof = nvof_outcome;

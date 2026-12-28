@@ -241,9 +241,13 @@ class MotionAuditRing12 {
     const auto image = color->GetDesc();
     const auto velocity = candidate->GetDesc();
     if (velocity_view == DXGI_FORMAT_UNKNOWN) velocity_view = velocity.Format;
+    // RenoDX ReadsAsColor also accepts known RGBA16F motion. Keep the
+    // four-channel SRV, but learn the same signed XY readings as RG16F.
+    // VelocityRank still excludes ordinary FP16 scene colour from discovery.
+    const auto reading_format = velocity_view == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_FORMAT_R16G16_FLOAT : velocity_view;
     if (image.Width < 2 || image.Height < 2 || width > image.Width || height > image.Height
         || width > velocity.Width || height > velocity.Height
-        || !policy::VelocityRank(velocity_view)) return abandon();
+        || !policy::VelocityRank(reading_format)) return abandon();
     if (!width_) {
       width_ = static_cast<UINT>(image.Width);
       height_ = image.Height;
@@ -254,12 +258,12 @@ class MotionAuditRing12 {
     if (candidate_ != current || sequence <= sequence_) {
       Discontinuity();
       candidate_ = current;
-      count_ = profile.Build(velocity_view, hypotheses_);
-      profile.Start(audit_, velocity_view, count_, hypotheses_);
+      count_ = profile.Build(reading_format, hypotheses_);
+      profile.Start(audit_, reading_format, count_, hypotheses_);
     } else if (family != ::scene_feed::engine_motion::Family::eNone && !audit_.Hinted() && State() == Verdict::eLearning) {
       // Directory evidence may arrive after the first scene. Preserve measured
       // costs and never displace a reading established by the game's images.
-      profile.Hint(&audit_, velocity_view, count_, hypotheses_);
+      profile.Hint(&audit_, reading_format, count_, hypotheses_);
     }
     Collect(completed);
     const bool adjacent = reference && reference == sequence_ && sequence == reference + 1;

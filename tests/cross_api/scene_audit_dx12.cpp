@@ -24,8 +24,10 @@ constexpr UINT WIDTH = 640, HEIGHT = 360;
 void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
   const bool half = format == DXGI_FORMAT_R16G16_FLOAT;
   const bool snorm = format == DXGI_FORMAT_R16G16B16A16_SNORM;
+  const bool rgba = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+  const bool typed_view = snorm || rgba;
   auto color = gpu.Texture(WIDTH, HEIGHT);
-  auto velocity = gpu.Texture(WIDTH, HEIGHT, snorm ? DXGI_FORMAT_R16G16B16A16_TYPELESS : format);
+  auto velocity = gpu.Texture(WIDTH, HEIGHT, typed_view ? DXGI_FORMAT_R16G16B16A16_TYPELESS : format);
   auto picture = gpu.CreateTextureTransfer(color.Get());
   auto vectors = gpu.CreateTextureTransfer(velocity.Get());
   const UINT width = half ? WIDTH / 2 : WIDTH, height = half ? HEIGHT / 2 : HEIGHT;
@@ -42,6 +44,10 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
         const std::array pair{XMConvertFloatToHalf(unity ? -dx / WIDTH : -dx / 2),
                               XMConvertFloatToHalf(unity ? dy / HEIGHT : dy / 2)};
         std::memcpy(raw.data() + ((height - 1 - y) * WIDTH + x) * stride, pair.data(), stride);
+      } else if (rgba) {
+        const std::array packed{XMConvertFloatToHalf(dx / WIDTH), XMConvertFloatToHalf(-dy / HEIGHT),
+                                XMConvertFloatToHalf(12.f), XMConvertFloatToHalf(-8.f)};
+        std::memcpy(raw.data() + (y * WIDTH + x) * stride, packed.data(), stride);
       } else if (snorm) {
         // The XY channels are signed UVs. BA must not affect the reading.
         const std::array<int16_t, 4> packed{static_cast<int16_t>(std::lround(dx * 32767.f / WIDTH)),
@@ -65,18 +71,18 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
     // Exercise the in-process typeless MRT and a shared compute read without
     // changing the known motion or the existing Carrier control.
     constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
-    const auto color_state = snorm ? D3D12_RESOURCE_STATE_COPY_DEST : common;
-    const auto motion_state = snorm ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : common;
-    if (snorm) {
+    const auto color_state = typed_view ? D3D12_RESOURCE_STATE_COPY_DEST : common;
+    const auto motion_state = typed_view ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : common;
+    if (typed_view) {
       gpu.Transition(color.Get(), common, color_state);
       gpu.Transition(velocity.Get(), common, motion_state);
     }
     auto* result = audit.Record(gpu.device.Get(), gpu.list.Get(), color.Get(), velocity.Get(), key, sequence, reference,
                                 static_cast<UINT>(sequence % bridge::SLOT_COUNT), completed, gpu.serial + 1, width, height,
-                                color_state, motion_state, snorm ? format : DXGI_FORMAT_UNKNOWN,
+                                color_state, motion_state, typed_view ? format : DXGI_FORMAT_UNKNOWN,
                                 half && sequence >= 2 ? ::scene_feed::engine_motion::Family::eUnityBuiltIn
                                                       : ::scene_feed::engine_motion::Family::eNone);
-    if (snorm) {
+    if (typed_view) {
       gpu.Transition(velocity.Get(), motion_state, common);
       gpu.Transition(color.Get(), color_state, common);
     }
@@ -135,7 +141,7 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
       }
     }
     std::printf("WARP BridgeMotion raw=%s active=%ux%u pairs=%u ratio=%.6f pixels=%u\n",
-                half ? "RG16F" : snorm ? "RGBA16_SNORM" : "RG32F",
+                half ? "RG16F" : snorm ? "RGBA16_SNORM" : rgba ? "RGBA16F" : "RG32F",
                 width, height, audit.Pairs(), audit.BestRatio(), width * height);
   }
   Check(!record(17, LAST + 3, LAST + 2, gpu.serial), "skipped source used an unrelated reference");
@@ -199,6 +205,7 @@ int main(int argc, char** argv) {
     Exercise(gpu, DXGI_FORMAT_R16G16_FLOAT, true);
     Exercise(gpu, DXGI_FORMAT_R32G32_FLOAT);
     Exercise(gpu, DXGI_FORMAT_R16G16B16A16_SNORM);
+    Exercise(gpu, DXGI_FORMAT_R16G16B16A16_FLOAT);
     if (debug) {
       Microsoft::WRL::ComPtr<ID3D12InfoQueue> messages;
       Check(SUCCEEDED(gpu.device.As(&messages)), "D3D12 message queue");

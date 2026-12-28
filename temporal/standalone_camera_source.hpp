@@ -101,11 +101,16 @@ struct FrameView {
 
 // A raw velocity target, never a decoded field. Its consumer still has
 // to establish direction, units and coverage against the actual color.
-inline bool VelocityView(const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT format) noexcept {
+inline bool VelocityView(const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT format, bool direct = false) noexcept {
   return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
       && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
       && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
-      && ((format == DXGI_FORMAT_R16G16_FLOAT && (desc.Format == format || desc.Format == DXGI_FORMAT_R16G16_TYPELESS))
+      && ((direct && ::scene_feed::live_policy::VelocityRank(format)
+           && (desc.Format == format || (desc.Format == DXGI_FORMAT_R16G16_TYPELESS
+                  && (format == DXGI_FORMAT_R16G16_UNORM || format == DXGI_FORMAT_R16G16_SNORM))
+               || (desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS && format == DXGI_FORMAT_R16G16B16A16_UNORM)
+               || (desc.Format == DXGI_FORMAT_R8G8_TYPELESS && (format == DXGI_FORMAT_R8G8_SNORM || format == DXGI_FORMAT_R8G8_UNORM))))
+          || (format == DXGI_FORMAT_R16G16_FLOAT && (desc.Format == format || desc.Format == DXGI_FORMAT_R16G16_TYPELESS))
           || (format == DXGI_FORMAT_R32G32_FLOAT
               && (desc.Format == format || desc.Format == DXGI_FORMAT_R32G32_TYPELESS))
           || (format == DXGI_FORMAT_R16G16B16A16_SNORM
@@ -117,7 +122,7 @@ struct VelocityTarget {
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   uint32_t width = 0, height = 0;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
-  uint64_t key = 0;
+  uint64_t key = 0, token = 0;
 };
 
 struct DepthSource {
@@ -608,7 +613,7 @@ struct DepthRoots {
     }
   }
 
-  std::array<double, 16> Projection(uint32_t width, uint32_t height) const noexcept {
+  std::array<double, 16> Projection(uint32_t width, uint32_t height, std::array<float, 2>* jitter = nullptr) const noexcept {
     namespace policy = ::scene_feed::live_policy;
     // ChooseSceneCamera compares the strongest overall and square-pixel
     // candidates. Keep only the strongest member of each class.
@@ -639,7 +644,11 @@ struct DepthRoots {
     const auto pick = policy::ChooseSceneCamera(count, false, [&](uint32_t i) -> const auto& { return best[i]; },
         [&](uint32_t i) { return weights[i]; }, [](uint32_t) { return false; });
     std::array<double, 16> matrix{};
-    if (pick >= 0) std::copy_n(best[static_cast<size_t>(pick)].viewProjection, matrix.size(), matrix.begin());
+    if (pick >= 0) {
+      const auto& camera = best[static_cast<size_t>(pick)];
+      std::copy_n(camera.viewProjection, matrix.size(), matrix.begin());
+      if (jitter) *jitter = {camera.jitterX, camera.jitterY};
+    }
     return matrix;
   }
 };
@@ -799,7 +808,7 @@ struct VelocityRecording {
   }
 };
 
-// One opt-in Bridge interval. Only this interval owns the extra references;
+// One opt-in application interval. Only this interval owns the extra references;
 // closed and replayable recordings retain no application resources here.
 struct VelocityWatch {
   struct Use {
@@ -809,7 +818,7 @@ struct VelocityWatch {
   };
   DeviceQueue source;
   uint64_t token = 0;
-  std::array<uintptr_t, DXGI_MAX_SWAP_CHAIN_BUFFERS> buffers{};
+  std::array<uintptr_t, 2 * DXGI_MAX_SWAP_CHAIN_BUFFERS> buffers{};
   std::unordered_map<uint64_t, Use> uses;
 
   void Bind(VelocityRecording& list, std::span<const VelocityTarget> targets) {
@@ -1051,15 +1060,20 @@ class Observer {
 
   bool DepthArmed() const noexcept { return depth_queue_.load(std::memory_order_acquire) != 0; }
 
-  bool WatchVelocity(uint64_t token, DeviceQueue source, std::span<const uintptr_t> buffers) {
+  bool VelocityArmed() const noexcept { return velocity_armed_.load(std::memory_order_acquire); }
+
+  bool DirectVelocity() const noexcept { return velocity_armed_.load(std::memory_order_acquire) == 2; }
+
+  bool WatchVelocity(uint64_t token, DeviceQueue source, std::span<const uintptr_t> buffers, bool direct = false) {
     const internal::ObservationLock lock(mutex_);
     const auto it = queues_.find(source.queue);
     if (!token || it == queues_.end() || it->second.source != source || it->second.token != token
-        || buffers.empty() || buffers.size() > DXGI_MAX_SWAP_CHAIN_BUFFERS) return false;
+        || buffers.empty() || buffers.size() > 2 * DXGI_MAX_SWAP_CHAIN_BUFFERS) return false;
     velocity_ = std::make_unique<internal::VelocityWatch>();
     velocity_->source = source;
     velocity_->token = token;
     std::ranges::copy(buffers, velocity_->buffers.begin());
+    velocity_armed_.store(direct ? 2u : 1u, std::memory_order_release);
     return true;
   }
 
@@ -1151,8 +1165,9 @@ class Observer {
   // sealed. The camera's matrix and indirect-work verdicts do not classify
   // this texture. Identity, writes and the final SRV state are independent.
   std::optional<DepthSource> BorrowDepth(const FrameView& view, uint64_t generation, uint64_t displayed,
-                                         std::array<double, 16>* camera = nullptr) {
+                                         std::array<double, 16>* camera = nullptr, std::array<float, 2>* jitter = nullptr) {
     if (camera) *camera = {};
+    if (jitter) *jitter = {};
     const internal::ObservationLock lock(mutex_);
     const auto found = queues_.find(view.source.queue);
     if (found == queues_.end() || found->second.token || !MatchesSealedDepthView(found->second, view)) return {};
@@ -1189,9 +1204,18 @@ class Observer {
     // writes above still conflict, and a recycled allocation learns anew.
     result.direction_known = queue.convention != 0;
     result.reversed = queue.convention == 2;
-    if (camera && !pass.roots.runs.empty()) *camera = pass.roots.Projection(source.width, source.height);
+    if (camera && !pass.roots.runs.empty()) *camera = pass.roots.Projection(source.width, source.height, jitter);
     queue.borrowed_token = source.token;
     return result;
+  }
+
+  // The source queue lock spans this lookup and recording the reader.
+  // A later transition changes the read state, not the pixels.
+  bool CurrentVelocity(uint64_t token, D3D12_RESOURCE_STATES& state) const {
+    const std::shared_lock lock(mutex_);
+    if (!token || last_velocity_.token != token) return false;
+    state = last_velocity_.state;
+    return true;
   }
 
   bool CurrentBorrow(const DepthSource& source) const {
@@ -1203,13 +1227,14 @@ class Observer {
         && !found->second.history.back().depth_claim_retired;
   }
 
-  bool ConfirmDepth(const DepthSource& proof, const FrameView& current, uint64_t generation, uint64_t displayed) const {
+  bool ConfirmDepth(const DepthSource& proof, const FrameView& current, uint64_t generation, uint64_t displayed,
+                    std::array<double, 16>* camera = nullptr, std::array<float, 2>* jitter = nullptr) const {
     const std::shared_lock lock(mutex_);
     const auto found = queues_.find(proof.source.queue);
     if (found == queues_.end() || found->second.token != 0 || !DepthFrame(found->second, current)) return false;
     const auto& window = found->second.depth;
     const auto& actual = window.source;
-    return window.submitted && !window.invalid && displayed != 0 && displayed == window.color
+    const bool matched = window.submitted && !window.invalid && displayed != 0 && displayed == window.color
            && proof.source == actual.source && actual.source == current.source && actual.token == proof.token
            && actual.producer == proof.producer && actual.recording == proof.recording
            && actual.generation == generation && generation == proof.generation
@@ -1219,6 +1244,10 @@ class Observer {
            && actual.surface.depth_owner == proof.surface.depth_owner && proof.surface.depth_owner == current.surface.depth_owner
            && actual.width == proof.width && actual.height == proof.height
            && actual.state == proof.state && actual.reversed == proof.reversed;
+    if (matched && camera && !window.pass.roots.runs.empty()) {
+      *camera = window.pass.roots.Projection(proof.width, proof.height, jitter);
+    }
+    return matched;
   }
 
   bool WatchesDevice(uint64_t device) const {
@@ -1266,7 +1295,7 @@ class Observer {
   }
 
   std::optional<FrameView> SealFrame(uint64_t token, const FrameTarget& target,
-                                     VelocityTarget* velocity = nullptr) {
+                                     VelocityTarget* velocity = nullptr, const Viewport* color_viewport = nullptr) {
     if (velocity) *velocity = {};
     const internal::ObservationLock lock(mutex_);
     const auto entry = queues_.find(target.source.queue);
@@ -1276,11 +1305,13 @@ class Observer {
     // the same queue interval before the independent depth selection.
     if (velocity && velocity_ && velocity_->token == token) {
       const auto previous = last_velocity_.source == target.source ? last_velocity_.id : 0;
-      *velocity = velocity_->Pick(target.viewport, previous);
+      *velocity = velocity_->Pick(color_viewport ? *color_viewport : target.viewport, previous);
       const auto id = reinterpret_cast<uintptr_t>(velocity->owner.get());
       if (id) {
         if (previous != id) last_velocity_ = {target.source, id, ++serial_};
         velocity->key = last_velocity_.key;
+        velocity->token = last_velocity_.token = token;
+        last_velocity_.state = velocity->state;
       }
     }
     DisarmDepth(target.source.queue);
@@ -1799,7 +1830,7 @@ class Observer {
         if (mask & 1u) displays |= depth.displays[slot];
       }
       depth.pass.Draw(depth.writer ? depth.writer : depth.pipeline_mrt, displays);
-      if (depth.root_camera) depth.pass.roots.Draw(state->bindings);
+      if (depth.root_camera || velocity_) depth.pass.roots.Draw(state->bindings);
     }
     const auto& attachments = depth.attachments;
     const bool known_attachments = !attachments.unresolved
@@ -1947,8 +1978,19 @@ class Observer {
         if (!barrier.pResource || !::scene_feed::order::IncludesBase(barrier.Subresources)) continue;
         const auto id = reinterpret_cast<uintptr_t>(barrier.pResource);
         const auto layout = ::scene_feed::order::Layout::Read(barrier);
-        // The Bridge still uses a legacy transition for its motion copy.
-        if (motion && (layout.before != layout.after || layout.discard)) motion->velocity->Cut(id);
+        const bool readable = layout.Complete()
+            && (layout.after == D3D12_BARRIER_LAYOUT_GENERIC_READ || layout.after == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE
+                || layout.after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ
+                || layout.after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE);
+        if (motion && (layout.before != layout.after || layout.discard)) {
+          // A local compute SRV needs no legacy barrier on a readable
+          // enhanced layout. The Bridge's copy still needs COPY_SOURCE.
+          if (DirectVelocity() && readable && !layout.discard && layout.before != D3D12_BARRIER_LAYOUT_UNDEFINED) {
+            motion->velocity->Record({id, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE});
+          } else {
+            motion->velocity->Cut(id);
+          }
+        }
         if (!state) continue;
         auto& depth = state->depth;
         if (layout.discard || layout.before == D3D12_BARRIER_LAYOUT_UNDEFINED) {
@@ -1959,10 +2001,6 @@ class Observer {
         // Never issue a legacy COPY_SOURCE transition against an enhanced
         // layout. The mask below describes the in-place SRV only.
         depth.invalid = true;
-        const bool readable = layout.Complete()
-            && (layout.after == D3D12_BARRIER_LAYOUT_GENERIC_READ || layout.after == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE
-                || layout.after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ
-                || layout.after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE);
         if (readable && layout.before == layout.after && state->kind == internal::ListKind::D12_COMPUTE) continue;
         depth.pass.touched = true;
         depth.pass.written |= layout.before == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE;
@@ -2080,7 +2118,7 @@ class Observer {
   void RemoveDevice(uint64_t device) {
     const internal::ObservationLock lock(mutex_);
     if (last_velocity_.source.device == device) last_velocity_ = {};
-    if (velocity_ && velocity_->source.device == device) velocity_.reset();
+    if (velocity_ && velocity_->source.device == device) DisarmDepth(velocity_->source.queue);
     if (ActiveDepth(device)) depth_queue_.store(0, std::memory_order_release);
     devices_.erase(device);
     std::erase_if(lists_, [device](const auto& entry) { return entry.second.source.device == device; });
@@ -2094,6 +2132,7 @@ class Observer {
     const internal::ObservationLock lock(mutex_);
     depth_queue_.store(0, std::memory_order_release);
     velocity_.reset();
+    velocity_armed_.store(0, std::memory_order_release);
     last_velocity_ = {};
     devices_.clear();
     lists_.clear();
@@ -2471,7 +2510,10 @@ class Observer {
   }
 
   void DisarmDepth(uint64_t queue) {
-    if (velocity_ && velocity_->source.queue == queue) velocity_.reset();
+    if (velocity_ && velocity_->source.queue == queue) {
+      velocity_.reset();
+      velocity_armed_.store(0, std::memory_order_release);
+    }
     if (depth_queue_.load(std::memory_order_relaxed) == queue) depth_queue_.store(0, std::memory_order_release);
   }
 
@@ -2561,7 +2603,19 @@ class Observer {
                          && entry->second.source.device == source.device;
       if (velocity_ && source.device == velocity_->source.device) {
         if (entry != lists_.end() && entry->second.closed && entry->second.source.device == source.device) {
-          velocity_->Submit(entry->second.velocity.get(), graphics && source == velocity_->source);
+          const auto* recorded = entry->second.velocity.get();
+          const bool local = graphics && source == velocity_->source;
+          velocity_->Submit(recorded, local);
+          // SealFrame may precede the actual Present reader. Retire only
+          // writes/aliasing of the borrowed image and keep its final state.
+          if (last_velocity_.token && recorded && last_velocity_.source.device == source.device) {
+            for (const auto& event : recorded->events) {
+              if (event.resource != last_velocity_.id) continue;
+              if (event.draws || !event.state || !local) last_velocity_.token = 0;
+              else last_velocity_.state = *event.state;
+            }
+            if (recorded->overflow && recorded->overflow->contains(last_velocity_.id)) last_velocity_.token = 0;
+          }
         }
       }
       if (auto* window = ActiveDepth(source.device)) {
@@ -3028,11 +3082,13 @@ class Observer {
   std::atomic_bool enabled_ = false;
   std::atomic_uint64_t depth_queue_ = 0;
   std::atomic_bool depth_mrt_armed_ = false;
+  std::atomic_uint8_t velocity_armed_ = 0;  // 1 = exported, 2 = local SRV
   std::unique_ptr<internal::VelocityWatch> velocity_;
   // Identity only. RemoveResource retires it before a reused address can match.
   struct VelocityIdentity {
     DeviceQueue source;
-    uint64_t id = 0, key = 0;
+    uint64_t id = 0, key = 0, token = 0;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   } last_velocity_;
   std::unordered_map<uint64_t, internal::Device> devices_;
   std::unordered_map<uint64_t, internal::List> lists_;

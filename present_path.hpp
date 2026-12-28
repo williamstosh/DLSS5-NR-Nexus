@@ -1031,6 +1031,12 @@ struct PresentStream {
   std::shared_ptr<native_guide_queue::GuideFrontend> standalone_dx12_guide_frontend;
   std::shared_ptr<scene_feed::dx12::DepthRequest> standalone_depth_request;
   scene_feed::dx12::FrameDepth standalone_depth12;
+  temporal_backend::standalone_camera_source::VelocityTarget velocity12;
+  scene_feed::engine::Family velocity_family12 = scene_feed::engine::Family::eNone;
+  bridge::CameraHistory scene_cameras12;
+  ::scene_feed::live_policy::CameraOffsets scene_offsets12;
+  std::optional<std::array<float, 2>> scene_phase12;
+  std::optional<temporal_backend::SceneMotionDx12> scene_camera_motion12;
   CarrierDepth12 carrier_depth12;
   bool standalone_depth_hooks = false;
   // The ordinary output owns neither an FG frontend nor an SDK SR capture.
@@ -1059,6 +1065,11 @@ struct PresentStream {
     if (!ordinary_depth_owner) return;
     ordinary_depth_owner->current.store(false, std::memory_order_release);
     ordinary_depth_owner.reset();
+    velocity12 = {};
+    scene_camera_motion12.reset();
+    scene_cameras12 = {};
+    scene_offsets12 = {};
+    scene_phase12.reset();
     ordinary_depth_misses = 0;
     ordinary_depth_delivered = false;
     standalone_depth_hooks = false;
@@ -1738,6 +1749,40 @@ struct SceneDepthTurn12 {
   std::shared_ptr<StandaloneCameraQueueOrder> order;
   std::unique_lock<std::mutex> lock;
 
+  // A direct attachment remains game-owned. Use the same ordered turn as
+  // the DSV reader even on motion-only frames. Only the guide slot retains it.
+  bool BindVelocity(PresentStream& stream, ID3D12CommandQueue* queue, const temporal_backend::FrameDx12& frame,
+                    temporal_backend::client::GuideSubmission::NativeStates& states) {
+    const auto& input = stream.velocity12;
+    if (frame.native_motion || !input.owner || !scene_feed::Enabled() || stream.scene_generation != scene_feed::Generation()
+        || !stream.standalone_source.Matches(stream.standalone_source.frontend,
+            reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.color)),
+            stream.standalone_source.buffer_generation, stream.standalone_source.application_attempt,
+            frame.source_generation, frame.source_sequence)) return false;
+    if (!lock.owns_lock()) {
+      order = standalone_camera_queue_order.load(std::memory_order_acquire);
+      if (!order || order->queue != queue) return false;
+      lock = std::unique_lock(order->submit_mutex, std::try_to_lock);
+      if (!lock.owns_lock()) return false;
+    }
+    auto state = input.state;
+    if (!temporal_backend::standalone_camera_source::observer.CurrentVelocity(input.token, state)) return false;
+    const auto& pair = stream.temporal_source.pair;
+    states.velocity = {.owner = input.owner, .key = input.key,
+        .reference = pair.continuous ? pair.previous.source.sequence : 0, .width = input.width, .height = input.height,
+        .format = input.format, .state = state, .family = stream.velocity_family12};
+    states.motion = D3D12_RESOURCE_STATE_COMMON;  // The decoded UV field, not the game attachment.
+    if (stream.ordinary_depth_owner) stream.ordinary_depth_read_pending = true;
+    return true;
+  }
+
+  static void BindPhase(const PresentStream& stream, temporal_backend::FrameDx12& frame) {
+    if (!stream.scene_phase12 || frame.native_jitter_known || frame.native_motion) return;
+    frame.native_jitter_known = true;
+    frame.native_jitter_u = (*stream.scene_phase12)[0];
+    frame.native_jitter_v = (*stream.scene_phase12)[1];
+  }
+
   bool Acquire(const scene_feed::dx12::FrameDepth& depth) {
     if (!depth.borrowed) return true;
     order = standalone_camera_queue_order.load(std::memory_order_acquire);
@@ -1760,6 +1805,7 @@ struct SceneDepthTurn12 {
     frame.native_depth_inverted = depth.source.reversed;
     frame.depth_view_scale_x = frame.depth_view_scale_y = 1.f;
     frame.depth_view_offset_x = frame.depth_view_offset_y = 0.f;
+    BindPhase(stream, frame);
     return depth.Retain();
   }
 
@@ -7464,14 +7510,18 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         depth_input = depth_turn.Bind(stream, native_queue, source_frame, &owner->second);
         if (depth_input) stream.ordinary_depth_read_pending = true;
       }
-      if ((allow_estimate_source || source_frame.native_motion || source_frame.native_depth)
+      const bool local_motion = !mixed && !separate_flow && missing_motion
+          && depth_turn.BindVelocity(stream, native_queue, source_frame, shader_read_states);
+      const auto* reconstructed = depth_input && missing_motion && stream.scene_camera_motion12
+          ? &*stream.scene_camera_motion12 : stream.carrier_depth12.Motion(carrier_bound && incoming_depth && missing_motion);
+      if ((allow_estimate_source || source_frame.native_motion || source_frame.native_depth || local_motion)
           && EnqueueWarmPresentQueueWaits(native_queue, handoff_waits) && EnqueueWarmPresentQueueWaits(native_queue, waits)
           && stream.temporal_nr_submission.Submit(native_queue, source_frame,
               {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.temporal_nr_guides,
               nullptr, 0, nullptr, nvof, target.temporal_xefg_camera && !separate_flow ? &kStandaloneCameraShader : nullptr,
               nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy,
-              false, false, normalize_only, (normalize_only || raw_tags || shader_read_states.carrier) ? &shader_read_states : nullptr,
-              nullptr, false, depth_input, false, stream.carrier_depth12.Motion(carrier_bound && incoming_depth && missing_motion),
+              false, false, normalize_only, (normalize_only || raw_tags || shader_read_states.carrier || local_motion) ? &shader_read_states : nullptr,
+              nullptr, false, depth_input, false, reconstructed,
               discovered_sr)) {
         depth_turn.Release();
         if (depth_input) {
