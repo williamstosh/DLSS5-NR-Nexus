@@ -1710,6 +1710,113 @@ void TestD12BorrowWatch() {
         "replacement allocation needs its own observed writes");
 }
 
+void TestD12SubmittedVelocity() {
+  D3D12_RESOURCE_DESC image{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+      .Width = 1024, .Height = 576, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R16G16_TYPELESS,
+      .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+  Check(camera::VelocityView(image, DXGI_FORMAT_R16G16_FLOAT)
+            && !camera::VelocityView(image, DXGI_FORMAT_R16G16_UNORM)
+            && !camera::VelocityView(image, DXGI_FORMAT_R32G32_FLOAT), "velocity needs the actual typed RG view");
+  image.Format = DXGI_FORMAT_R32G32_FLOAT;
+  Check(camera::VelocityView(image, image.Format), "whole RG32F render target");
+  image.SampleDesc.Count = 4;
+  Check(!camera::VelocityView(image, image.Format), "multisampled velocity cannot be copied directly");
+
+  camera::Observer observe;
+  constexpr uintptr_t OUTPUT = 2400, RG = 2500, WRITER = 1300, TRANSITION = 1301;
+  const std::array<uintptr_t, 1> buffers{OUTPUT};
+  const auto hold = [](uintptr_t id) { return std::shared_ptr<void>(reinterpret_cast<void*>(id), [](void*) {}); };
+  const camera::VelocityTarget velocity{hold(RG), DXGI_FORMAT_R16G16_FLOAT, 1024, 576};
+  const camera::VelocityTarget buffer{hold(OUTPUT), DXGI_FORMAT_R16G16_FLOAT, 1280, 720};
+  constexpr camera::Viewport render{.width = 960.f, .height = 540.f};
+  camera::FrameTarget frame{.source = SOURCE, .frame = {.epoch = 7}, .viewport = {.width = 1280.f, .height = 720.f}};
+  enum class Fault { NONE, NO_DRAW, NOT_SUBMITTED, OUTPUT, PREDICATED, OFFSET, CLEAR, SPLIT, FOREIGN, REPLAY,
+                     LOCAL_DRAWS, UNRELATED, OTHER_ALIAS, ALIAS };
+  const auto capture = [&](Fault fault) {
+    const auto token = observe.Activate(SOURCE, false);
+    ++frame.frame.sequence;
+    Check(observe.WatchVelocity(token, SOURCE, buffers), "independent velocity request");
+    if (frame.frame.sequence == 1) {
+      observe.AddList(LIST, WRITER, SOURCE.device, ListKind::D12_DIRECT);
+      observe.AddList(LIST + 1, TRANSITION, SOURCE.device, ListKind::D12_DIRECT);
+      observe.AddList(LIST + 2, WRITER + 2, SOURCE.device, ListKind::D12_DIRECT);
+      observe.ResetList(LIST + 2);
+      observe.NativeDepthOverwrite(WRITER + 2, RG + 1);
+      observe.CloseList(LIST + 2);
+    }
+    if (fault != Fault::REPLAY) {
+      // The tail was recorded and closed before the writer, then submitted after it.
+      observe.ResetList(LIST + 1);
+      D3D12_RESOURCE_BARRIER barrier{};
+      barrier.Transition = {reinterpret_cast<ID3D12Resource*>(RG), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+      if (fault == Fault::SPLIT) barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+      observe.DepthBarriers(TRANSITION, {&barrier, 1});
+      if (fault == Fault::CLEAR) observe.NativeDepthOverwrite(TRANSITION, RG);
+      if (fault == Fault::ALIAS || fault == Fault::OTHER_ALIAS) {
+        D3D12_RESOURCE_BARRIER alias{.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
+        alias.Aliasing = {fault == Fault::ALIAS ? reinterpret_cast<ID3D12Resource*>(RG) : nullptr,
+                          reinterpret_cast<ID3D12Resource*>(RG + 1)};
+        observe.DepthBarriers(TRANSITION, {&alias, 1});
+      }
+      observe.CloseList(LIST + 1);
+      observe.ResetList(LIST);
+      auto area = render;
+      if (fault == Fault::OFFSET) area.x = 8.f;
+      observe.BindViewport(LIST, area);
+      const auto& target = fault == Fault::OUTPUT ? buffer : velocity;
+      observe.BindVelocity(LIST, {&target, 1});
+      if (fault != Fault::NO_DRAW) observe.DepthDraw(WRITER, fault != Fault::PREDICATED);
+      if (fault == Fault::LOCAL_DRAWS) {
+        observe.BindViewport(LIST, {.width = 320.f, .height = 200.f});
+        observe.DepthDraw(WRITER, true);
+        observe.BindViewport(LIST, {.x = 320.f, .y = 12.f, .width = 320.f, .height = 200.f});
+        observe.DepthDraw(WRITER, true);
+      }
+      observe.BindVelocity(LIST, {});
+      observe.CloseList(LIST);
+    }
+    if (fault != Fault::NOT_SUBMITTED) NativeBatch(&observe, SOURCE, true, WRITER);
+    NativeBatch(&observe, fault == Fault::FOREIGN ? OTHER_QUEUE : SOURCE, true, TRANSITION);
+    if (fault == Fault::UNRELATED) {
+      NativeBatch(&observe, SOURCE, true, WRITER + 2, WRITER + 10);
+      NativeBatch(&observe, OTHER_QUEUE, true, WRITER + 11);
+      observe.AddList(LIST + 3, WRITER + 3, SOURCE.device, ListKind::D12_DIRECT);
+      observe.ResetList(LIST + 3);
+      for (size_t i = 0; i <= camera::internal::MAX_LIST_OPERATIONS; ++i) {
+        observe.NativeDepthOverwrite(WRITER + 3, RG + 2 + i % 2);
+      }
+      observe.CloseList(LIST + 3);
+      NativeBatch(&observe, SOURCE, true, WRITER + 3);
+      observe.InvalidateNativeSubmission(OTHER_QUEUE);
+    }
+    camera::VelocityTarget candidate;
+    Check(!observe.SealFrame(token, frame, &candidate), "a velocity draw cannot create a DSV receipt");
+    return candidate;
+  };
+  const auto picked = capture(Fault::NONE);
+  Check(picked.owner == velocity.owner && picked.width == 960 && picked.height == 540
+            && picked.format == velocity.format && picked.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        "current RG-only draw carries submitted final state and the actual render area");
+  Check(!capture(Fault::REPLAY).owner, "old recording does not renew a velocity candidate");
+  for (const auto fault : {Fault::NO_DRAW, Fault::NOT_SUBMITTED, Fault::OUTPUT, Fault::PREDICATED,
+                           Fault::OFFSET, Fault::CLEAR, Fault::SPLIT, Fault::ALIAS, Fault::FOREIGN}) {
+    Check(!capture(fault).owner, "velocity requires a local forwarded draw, eligible view and known tail");
+  }
+  Check(capture(Fault::NONE).owner == velocity.owner, "new current recording recovers without D");
+  const auto references = velocity.owner.use_count();
+  for (const auto fault : {Fault::LOCAL_DRAWS, Fault::UNRELATED, Fault::OTHER_ALIAS}) {
+    const auto current = capture(fault);
+    Check(current.owner == velocity.owner && current.width == 960 && current.height == 540
+              && current.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE && current.key == picked.key,
+          "unrelated lists and local viewports retain the current velocity grid and final state");
+  }
+  Check(velocity.owner.use_count() == references, "velocity identity does not pin the application image");
+  observe.RemoveResource(SOURCE.device, RG);
+  const auto reused = capture(Fault::NONE);
+  Check(picked.key && reused.key && reused.key != picked.key, "recycled address gets a new velocity identity");
+}
+
 void TestD12SubmittedDepth() {
   enum class Fault { NONE, UNKNOWN_DIRECTION, DIRECTION_CONFLICT, LATE_CLEAR, REVERSE_ORDER, WRONG_QUEUE,
                      FOREIGN, OTHER_WRITE, DISCARD, ALIAS, SPLIT, PIXEL_ONLY, OTHER_BUFFER, REPLACED };
@@ -2120,6 +2227,7 @@ int main() {
   TestD12DepthObserver();
   TestD12BorrowWatch();
   TestD12SubmittedDepth();
+  TestD12SubmittedVelocity();
   TestD12DepthColorCopy();
   TestD12FiniteBufferProvenance();
   TestD12UnwrittenRangeProvenance();

@@ -29,6 +29,7 @@ using Queue = ID3D12CommandQueue;
 // can submit its own private color list on this thread while borrowing D.
 inline std::recursive_mutex order;
 inline std::atomic_bool watching{false};
+inline std::atomic_bool capture_velocity{false};
 inline bool recording = false;
 inline source::DeviceQueue owner;
 inline std::atomic_bool any_predication{false};
@@ -112,21 +113,36 @@ struct Command {
   static void STDMETHODCALLTYPE Forward(List* list, Args... args) noexcept {
     const Call call;
     entry.Original()(list, args...);
-    if (!source::observer.DepthArmed()) return;
+    const bool velocity = capture_velocity.load(std::memory_order_acquire);
+    if (!velocity && !source::observer.DepthArmed()) return;
     [[maybe_unused]] const auto values = std::tie(args...);
     if constexpr (Index == 12 || Index == 13) {
-      source::NativeDepthDraw(list, std::get<0>(values), std::get<1>(values), Unpredicated(list));
+      source::NativeDepthDraw(list, std::get<0>(values), std::get<1>(values), Unpredicated(list), velocity);
     } else if constexpr (Index == 26) {
-      source::NativeDepthBarriers(list, args...);
+      source::NativeDepthBarriers(list, args..., velocity);
     } else if constexpr (Index == 47) {
       source::NativeDepthClear(list, std::get<0>(values), std::get<1>(values),
                                std::get<2>(values), std::get<4>(values));
     } else if constexpr (Index == 51) {
-      source::NativeDepthOverwrite(list, std::get<0>(values));
+      source::NativeDepthOverwrite(list, std::get<0>(values), velocity);
     } else if constexpr (Index == 55) {
       Predicate(list, std::get<0>(values) != nullptr);
     } else {
       source::InvalidateDepthRecording(list);
+      // An enhanced layout change makes just the named texture unsuitable
+      // for a copy recorded with the classic state tracked by the Bridge.
+      if (!velocity) return;
+      const auto groups = std::get<1>(values);
+      for (UINT i = 0; groups && i < std::get<0>(values); ++i) {
+        const auto& group = groups[i];
+        if (group.Type != D3D12_BARRIER_TYPE_TEXTURE) continue;
+        for (UINT j = 0; group.pTextureBarriers && j < group.NumBarriers; ++j) {
+          const auto& barrier = group.pTextureBarriers[j];
+          if (barrier.LayoutBefore != barrier.LayoutAfter || (barrier.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD)) {
+            source::NativeDepthOverwrite(list, barrier.pResource, true);
+          }
+        }
+      }
     }
   }
 

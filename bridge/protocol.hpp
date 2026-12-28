@@ -308,7 +308,7 @@ inline bool ActiveSceneRegion(const Route& route, const SceneFrame& scene) noexc
 }
 
 inline bool ValidCandidate(const Route& route, const MotionCandidate& field) noexcept {
-  return route.api == Api::VULKAN && MotionFormat(field.format) && ValidSceneHandle(route, field.texture)
+  return SceneDepthApi(route.api) && MotionFormat(field.format) && ValidSceneHandle(route, field.texture)
       && field.width && field.height && field.width <= route.width && field.height <= route.height;
 }
 

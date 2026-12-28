@@ -734,7 +734,7 @@ int Run(Session* session) {
     // Compare the actual source color, before any output processing. The
     // audit, color copy and decoded plane share this slot's GPU timeline.
     ID3D12Resource* decoded = nullptr;
-    if (route.api == Api::VULKAN && !redraw) {
+    if (SceneDepthApi(route.api) && !redraw) {
       const auto& raw = frame.candidate;
       const bool wide = raw.format == DXGI_FORMAT_R32G32_FLOAT;
       auto& candidate = wide ? input.depth.wide_motion : input.depth.motion;
@@ -828,7 +828,7 @@ int Run(Session* session) {
       input.depth.Submitted(view);
       const auto demand = depth_plan.Demand(view.requested && scene.need_depth, now, depth_support, depth_report);
       const bool motion = scene.motion_requested && ((route.api == Api::D3D11 && motion_plan.MotionDemand(now, depth_support, depth_report))
-          || (route.api == Api::VULKAN && (motion_plan.MotionDemand(now, depth_support, depth_report)
+          || (SceneDepthApi(route.api) && (motion_plan.MotionDemand(now, depth_support, depth_report)
               || wide_motion_plan.MotionDemand(now, depth_support, depth_report, DXGI_FORMAT_R32G32_FLOAT))));
       InterlockedExchange(&session->discover_requested, scene.discover_requested && (motion || demand != DepthDemand::NONE));
       InterlockedExchange(&session->motion_requested, motion);

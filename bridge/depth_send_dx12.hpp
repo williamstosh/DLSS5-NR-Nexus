@@ -26,6 +26,7 @@ class DepthSend12 {
     ComPtr<ID3D12DescriptorHeap> views;
     ComPtr<ID3D12Resource> source;
     ComPtr<ID3D12Resource> target;
+    ComPtr<ID3D12Resource> velocity, shared_velocity;
   };
   std::array<Slot, SLOT_COUNT> slots_;
   ComPtr<ID3D12RootSignature> layout_;
@@ -94,9 +95,39 @@ class DepthSend12 {
     return planes.Frame12(index, generation, reversed);
   }
 
+  // The submitted RTV determines the typed family, including typeless
+  // allocations. Copy its active region without rounding RG32 to RG16.
+  MotionCandidate RecordMotion(const Channel& channel, ScenePlaneExports& planes, ID3D12Device* device,
+                               ID3D12GraphicsCommandList* list, uint32_t index, ID3D12Resource* source,
+                               D3D12_RESOURCE_STATES state, DXGI_FORMAT format, uint32_t width,
+                               uint32_t height, uint64_t key, uint64_t reference) noexcept {
+    const auto dst = planes.Get12(channel, device, index, format);
+    if (!dst.image) return {};
+    auto& slot = slots_[index];
+    slot.velocity = source;
+    slot.shared_velocity = dst.image;
+    D3D12_RESOURCE_BARRIER barriers[] = {
+        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+         .Transition = {source, 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+         .Transition = {dst.image, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST}},
+    };
+    const auto first = (state & D3D12_RESOURCE_STATE_COPY_SOURCE) ? 1u : 0u;
+    list->ResourceBarrier(2 - first, barriers + first);
+    const D3D12_TEXTURE_COPY_LOCATION from{.pResource = source, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    const D3D12_TEXTURE_COPY_LOCATION to{.pResource = dst.image, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    const D3D12_BOX box{0, 0, 0, width, height, 1};
+    list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+    for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    list->ResourceBarrier(2 - first, barriers + first);
+    return planes.Candidate12(index, key, reference, width, height);
+  }
+
   void Release(uint32_t index) noexcept {
     slots_[index].source.Reset();
     slots_[index].target.Reset();
+    slots_[index].velocity.Reset();
+    slots_[index].shared_velocity.Reset();
   }
 };
 

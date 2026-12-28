@@ -382,8 +382,10 @@ void CheckRoute() {
   Check(!bridge::ValidMotion(route, scene) && bridge::ValidDepth(route, depth, true), "aliased motion retains depth");
   const bridge::MotionCandidate candidate{.texture = 102, .key = 1, .reference = 3, .width = route.width,
                                                .height = route.height, .format = DXGI_FORMAT_R32G32_FLOAT};
-  route.api = bridge::Api::VULKAN;
-  Check(bridge::ValidCandidate(route, candidate) && !bridge::ValidMotion(route, {}), "raw is not decoded motion");
+  for (const auto api : {bridge::Api::D3D12, bridge::Api::VULKAN}) {
+    route.api = api;
+    Check(bridge::ValidCandidate(route, candidate) && !bridge::ValidMotion(route, {}), "raw is not decoded motion");
+  }
   route.api = bridge::Api::D3D11;
   route.depth_enabled = 1;
   Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "FP16 depth");

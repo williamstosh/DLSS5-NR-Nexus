@@ -606,14 +606,18 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         name = "dx12";
         const auto* page = sink.State();
         const auto candidate = bridge::depth12::Present(queue, chain, sink.RequestedDepth() != bridge::DepthDemand::NONE,
-                                                       page ? page->route.generation : 0, sink.RequestedCamera());
+                                                       page ? page->route.generation : 0, sink.RequestedCamera(),
+                                                       sink.RequestedMotion());
         accepted = sink.Submit12(reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native())),
             reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(buffer.handle)), D3D12_RESOURCE_STATE_PRESENT, 0,
-            [&](bridge::Channel& channel, bridge::ScenePlaneExports& planes, ID3D12Device* device,
-                ID3D12GraphicsCommandList* list, uint32_t slot, bridge::DepthDemand demand) noexcept -> bridge::DepthFrame {
+            [&](bridge::Channel& channel, bridge::ScenePlaneExports& planes, auto& velocities, ID3D12Device* device,
+                ID3D12GraphicsCommandList* list, uint32_t slot, bridge::DepthDemand demand,
+                bridge::MotionCandidate& motion) noexcept -> bridge::DepthFrame {
               auto& writer = channel.depth12;
               if (writer) writer->Release(slot);
-              if (!candidate || demand == bridge::DepthDemand::NONE) return {};
+              const bool copy_depth = candidate && demand != bridge::DepthDemand::NONE;
+              const bool copy_motion = candidate.motion && sink.RequestedMotion();
+              if (!copy_depth && !copy_motion) return {};
               if (!writer) {
                 try {
                   writer = std::make_shared<bridge::DepthSend12>();
@@ -621,6 +625,13 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                   return {};
                 }
               }
+              if (copy_motion) {
+                auto& velocity = velocities[candidate.motion_format == DXGI_FORMAT_R32G32_FLOAT];
+                motion = writer->RecordMotion(channel, velocity, device, list, slot, candidate.motion.Get(),
+                    candidate.motion_state, candidate.motion_format, candidate.motion_width, candidate.motion_height,
+                    candidate.motion_key, sink.CurrentSequence() - 1);
+              }
+              if (!copy_depth) return {};
               auto frame = writer->Record(channel, planes, device, list, slot, demand, candidate.texture.Get(),
                                           candidate.generation, candidate.reversed);
               if (frame.texture) frame.camera = candidate.camera;

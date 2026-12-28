@@ -15,7 +15,9 @@
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -93,6 +95,25 @@ struct FrameView {
   // to be absent). A principal-point offset alone cannot identify jitter.
   std::optional<std::array<float, 2>> jitter_ndc;
   bool operator==(const FrameView&) const = default;
+};
+
+// A raw RG render target, never a decoded field. Its consumer still has
+// to establish direction, units and coverage against the actual color.
+inline bool VelocityView(const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT format) noexcept {
+  return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
+      && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+      && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
+      && ((format == DXGI_FORMAT_R16G16_FLOAT && (desc.Format == format || desc.Format == DXGI_FORMAT_R16G16_TYPELESS))
+          || (format == DXGI_FORMAT_R32G32_FLOAT
+              && (desc.Format == format || desc.Format == DXGI_FORMAT_R32G32_TYPELESS)));
+}
+
+struct VelocityTarget {
+  std::shared_ptr<void> owner;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  uint32_t width = 0, height = 0;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+  uint64_t key = 0;
 };
 
 struct DepthSource {
@@ -712,12 +733,162 @@ struct DepthWindow {
   bool HasBuffer(uint64_t id) const { return id && std::ranges::find(buffers, id) != buffers.end(); }
 };
 
+// Adapted from MFG Unlocker 1.8.2 live_d3d12.cpp (Michael Robles, MIT).
+// Submission order can differ from recording order. Keep transition-only
+// lists too, including those recorded before the render target was bound.
+struct VelocityRecording {
+  struct Event {
+    uint64_t resource = 0;
+    std::optional<D3D12_RESOURCE_STATES> state;
+    uint32_t width = 0, height = 0, draws = 0;
+  };
+  uint64_t token = 0;
+  std::array<uint64_t, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> bound{};
+  uint32_t count = 0, unsupported = 0;
+  std::vector<Event> events;
+  std::optional<std::unordered_set<uint64_t>> overflow;
+
+  void Record(Event event) {
+    if (!event.resource) return;
+    if (!events.empty() && events.back().resource == event.resource && events.back().state == event.state
+        && events.back().width == event.width && events.back().height == event.height) {
+      events.back().draws += event.draws;
+    } else if (events.size() < MAX_LIST_OPERATIONS) {
+      events.push_back(event);
+    } else {
+      // Lost tail evidence for this resource says nothing about other targets.
+      if (!overflow) overflow.emplace();
+      overflow->insert(event.resource);
+    }
+  }
+
+  void Cut(uint64_t resource) { Record({.resource = resource}); }
+
+  void Barriers(std::span<const D3D12_RESOURCE_BARRIER> barriers) {
+    for (const auto& barrier : barriers) {
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+        Cut(reinterpret_cast<uintptr_t>(barrier.Aliasing.pResourceBefore));
+        Cut(reinterpret_cast<uintptr_t>(barrier.Aliasing.pResourceAfter));
+      } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+        const auto& change = barrier.Transition;
+        if (change.Subresource && change.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) continue;
+        const auto resource = reinterpret_cast<uintptr_t>(change.pResource);
+        if (barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE
+            || (change.StateAfter & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST
+                                    | D3D12_RESOURCE_STATE_RESOLVE_DEST))) Cut(resource);
+        else Record({resource, change.StateAfter});
+      }
+    }
+  }
+};
+
+// One opt-in Bridge interval. Only this interval owns the extra references;
+// closed and replayable recordings retain no application resources here.
+struct VelocityWatch {
+  struct Use {
+    VelocityTarget target;
+    uint32_t width = 0, height = 0, draws = 0;
+    bool foreign = false;
+  };
+  DeviceQueue source;
+  uint64_t token = 0;
+  std::array<uintptr_t, DXGI_MAX_SWAP_CHAIN_BUFFERS> buffers{};
+  std::unordered_map<uint64_t, Use> uses;
+
+  void Bind(VelocityRecording& list, std::span<const VelocityTarget> targets) {
+    list.count = list.unsupported = 0;
+    for (const auto& target : targets) {
+      const auto id = reinterpret_cast<uintptr_t>(target.owner.get());
+      if (!id || std::ranges::find(buffers, id) != buffers.end()) continue;
+      if (target.format != DXGI_FORMAT_R16G16_FLOAT && target.format != DXGI_FORMAT_R32G32_FLOAT) {
+        list.unsupported |= 1u << list.count;
+      } else {
+        uses.try_emplace(id, Use{target});
+      }
+      list.bound[list.count++] = id;
+      if (list.count == list.bound.size()) break;
+    }
+  }
+
+  void Draw(VelocityRecording& list, const Viewport& area, bool unpredicated) {
+    if (!unpredicated) return;
+    for (uint32_t i = 0; i < list.count; ++i) {
+      const auto id = list.bound[i];
+      if (list.unsupported & (1u << i)) {
+        list.Cut(id);
+        continue;
+      }
+      const auto use = uses.find(id);
+      if (use == uses.end()) continue;
+      const auto& target = use->second.target;
+      if (area.x != 0.f || area.y != 0.f
+          || !(area.width >= 1 && area.width <= static_cast<float>(target.width) && area.width == std::floor(area.width)
+               && area.height >= 1 && area.height <= static_cast<float>(target.height)
+               && area.height == std::floor(area.height))) {
+        // A local draw does not replace the origin or extent of the full view.
+        list.Record({id, D3D12_RESOURCE_STATE_RENDER_TARGET});
+        continue;
+      }
+      list.Record({id, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                   static_cast<uint32_t>(area.width), static_cast<uint32_t>(area.height), 1});
+    }
+  }
+
+  void Submit(const VelocityRecording* list, bool local) {
+    if (!list) return;
+    for (const auto& event : list->events) {
+      if (!local) {
+        // The other queue may submit before the first local RTV binding.
+        uses[event.resource].foreign = true;
+        continue;
+      }
+      const auto found = uses.find(event.resource);
+      if (found == uses.end()) continue;
+      auto& use = found->second;
+      if (!event.state || (event.draws && list->token != token)) {
+        // Replaying an earlier writer replaces only the image it wrote.
+        use.draws = 0;
+        continue;
+      }
+      use.target.state = *event.state;
+      if (event.draws) {
+        if (!use.draws || uint64_t{event.width} * event.height > uint64_t{use.width} * use.height) {
+          use.width = event.width;
+          use.height = event.height;
+        }
+        use.draws += event.draws;
+      }
+    }
+    if (!list->overflow) return;
+    for (const auto resource : *list->overflow) {
+      if (!local) uses[resource].foreign = true;
+      else if (auto it = uses.find(resource); it != uses.end()) it->second.draws = 0;
+    }
+  }
+
+  VelocityTarget Pick(const Viewport& output, uint64_t previous) const {
+    const Use* best = nullptr;
+    const auto rank = [previous](const Use& use) {
+      return std::tuple{reinterpret_cast<uintptr_t>(use.target.owner.get()) == previous,
+                        ::scene_feed::live_policy::VelocityRank(use.target.format), use.draws};
+    };
+    for (const auto& [_, use] : uses) {
+      if (use.foreign || !use.draws || static_cast<float>(use.width) > output.width
+          || static_cast<float>(use.height) > output.height) continue;
+      if (!best || rank(use) > rank(*best)) best = &use;
+    }
+    if (!best) return {};
+    return {best->target.owner, best->target.format, best->width, best->height, best->target.state};
+  }
+};
+
 struct List {
   DeviceQueue source;
   ListKind kind;
   uint64_t native = 0, generation = 0, layout = 0, layout_generation = 0;
   Surface surface;
   DepthRecording depth;
+  std::unique_ptr<VelocityRecording> velocity;
   std::vector<BoundBytes> bindings;
   std::vector<std::variant<BufferWrite, Draw>> operations;
   bool closed = false, incomplete = false;
@@ -862,6 +1033,23 @@ class Observer {
   bool Enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
 
   bool DepthArmed() const noexcept { return depth_queue_.load(std::memory_order_acquire) != 0; }
+
+  bool WatchVelocity(uint64_t token, DeviceQueue source, std::span<const uintptr_t> buffers) {
+    const internal::ObservationLock lock(mutex_);
+    const auto it = queues_.find(source.queue);
+    if (!token || it == queues_.end() || it->second.source != source || it->second.token != token
+        || buffers.empty() || buffers.size() > DXGI_MAX_SWAP_CHAIN_BUFFERS) return false;
+    velocity_ = std::make_unique<internal::VelocityWatch>();
+    velocity_->source = source;
+    velocity_->token = token;
+    std::ranges::copy(buffers, velocity_->buffers.begin());
+    return true;
+  }
+
+  void BindVelocity(uint64_t list, std::span<const VelocityTarget> targets) {
+    const internal::ObservationLock lock(mutex_);
+    if (auto* state = VelocityList(list)) velocity_->Bind(*state->velocity, targets);
+  }
 
   bool DepthMrtArmed() const noexcept { return DepthArmed() && depth_mrt_armed_.load(std::memory_order_acquire); }
 
@@ -1043,6 +1231,7 @@ class Observer {
     const internal::ObservationLock lock(mutex_);
     if (const auto queue = queues_.find(source.queue); queue != queues_.end() && queue->second.source == source) {
       DisarmDepth(source.queue);
+      if (last_velocity_.source == source) last_velocity_ = {};
       queues_.erase(queue);
       if (std::ranges::none_of(queues_, [source](const auto& item) { return item.second.source.device == source.device; })) {
         devices_.erase(source.device);
@@ -1053,11 +1242,24 @@ class Observer {
     enabled_.store(!queues_.empty(), std::memory_order_release);
   }
 
-  std::optional<FrameView> SealFrame(uint64_t token, const FrameTarget& target) {
+  std::optional<FrameView> SealFrame(uint64_t token, const FrameTarget& target,
+                                     VelocityTarget* velocity = nullptr) {
+    if (velocity) *velocity = {};
     const internal::ObservationLock lock(mutex_);
     const auto entry = queues_.find(target.source.queue);
     if (entry == queues_.end() || entry->second.source != target.source || token == 0 || entry->second.token != token) return {};
     auto& queue = entry->second;
+    // A velocity-only render pass need not have a DSV. Seal it against
+    // the same queue interval before the independent depth selection.
+    if (velocity && velocity_ && velocity_->token == token) {
+      const auto previous = last_velocity_.source == target.source ? last_velocity_.id : 0;
+      *velocity = velocity_->Pick(target.viewport, previous);
+      const auto id = reinterpret_cast<uintptr_t>(velocity->owner.get());
+      if (id) {
+        if (previous != id) last_velocity_ = {target.source, id, ++serial_};
+        velocity->key = last_velocity_.key;
+      }
+    }
     DisarmDepth(target.source.queue);
     queue.token = 0;
     const auto& device = devices_.at(target.source.device);
@@ -1314,7 +1516,12 @@ class Observer {
   void AddList(uint64_t list, uint64_t native, uint64_t device, internal::ListKind kind) {
     const internal::ObservationLock lock(mutex_);
     if (!devices_.contains(device)) return;
-    lists_.try_emplace(list, internal::List{.source = {.device = device}, .kind = kind, .native = native, .generation = ++serial_});
+    auto [entry, created] = lists_.try_emplace(list,
+        internal::List{.source = {.device = device}, .kind = kind, .native = native, .generation = ++serial_});
+    if (created && velocity_ && velocity_->source.device == device) {
+      entry->second.velocity = std::make_unique<internal::VelocityRecording>();
+      entry->second.velocity->token = velocity_->token;
+    }
     if (kind == internal::ListKind::D12_DIRECT || kind == internal::ListKind::D12_OTHER) {
       native_lists_.insert_or_assign(native, list);
     }
@@ -1339,7 +1546,16 @@ class Observer {
     const auto entry = lists_.find(list);
     if (entry == lists_.end()) return;
     auto& state = entry->second;
+    auto recording = std::move(state.velocity);
     state = {.source = state.source, .kind = state.kind, .native = state.native, .generation = ++serial_};
+    if (velocity_ && velocity_->source.device == state.source.device) {
+      if (!recording) recording = std::make_unique<internal::VelocityRecording>();
+      recording->token = velocity_->token;
+      recording->count = 0;
+      recording->events.clear();
+      recording->overflow.reset();
+      state.velocity = std::move(recording);
+    }
     if (auto* window = ActiveDepth(state.source.device); window
         && (state.kind == internal::ListKind::D12_DIRECT || state.kind == internal::ListKind::D12_OTHER)) {
       state.depth.token = window->source.token;
@@ -1461,11 +1677,17 @@ class Observer {
 
   void DepthOverwrite(uint64_t list, uint64_t resource) {
     const internal::ObservationLock lock(mutex_);
+    if (velocity_) {
+      if (auto* state = VelocityList(list)) state->velocity->Cut(resource);
+    }
     if (auto* state = DepthList(list)) state->depth.Overwrite(resource);
   }
 
   void NativeDepthOverwrite(uint64_t native, uint64_t destination) {
     const internal::ObservationLock lock(mutex_);
+    if (velocity_) {
+      if (auto* state = NativeVelocityList(native)) state->velocity->Cut(destination);
+    }
     if (auto* state = NativeDepthList(native)) state->depth.Overwrite(destination);
   }
 
@@ -1507,6 +1729,11 @@ class Observer {
 
   void DepthDraw(uint64_t native, bool unpredicated) {
     const internal::ObservationLock lock(mutex_);
+    if (velocity_) {
+      if (auto* state = NativeVelocityList(native)) {
+        velocity_->Draw(*state->velocity, state->surface.viewport, unpredicated);
+      }
+    }
     auto* state = NativeDepthList(native);
     if (!state) return;
     auto& depth = state->depth;
@@ -1570,6 +1797,9 @@ class Observer {
 
   void DepthBarriers(uint64_t native, std::span<const D3D12_RESOURCE_BARRIER> barriers) {
     const internal::ObservationLock lock(mutex_);
+    if (velocity_) {
+      if (auto* state = NativeVelocityList(native)) state->velocity->Barriers(barriers);
+    }
     auto* state = NativeDepthList(native);
     if (!state) return;
     auto& depth = state->depth;
@@ -1691,6 +1921,9 @@ class Observer {
     auto& state = entry->second;
     if (state.kind == internal::ListKind::D12_DIRECT) {
       state.depth.invalid = true;
+      if (auto* recording = state.velocity.get()) {
+        for (uint32_t i = 0; i < recording->count; ++i) recording->Cut(recording->bound[i]);
+      }
       // The native D3D12 event cannot distinguish an indirect dispatch from
       // a draw that changes root parameters and writes this view.
       if (state.operations.size() < internal::MAX_LIST_OPERATIONS) {
@@ -1719,6 +1952,8 @@ class Observer {
     const internal::ObservationLock lock(mutex_);
     const auto entry = devices_.find(device);
     if (entry == devices_.end()) return;
+    if (last_velocity_.source.device == device && last_velocity_.id == resource) last_velocity_ = {};
+    if (velocity_ && velocity_->source.device == device) velocity_->uses.erase(resource);
     entry->second.resources.erase(resource);
     InvalidateCandidateFields(device, [resource](const internal::MatrixLocation& field) {
       return field.binding.type == BindingType::CONSTANT_BUFFER && field.binding.resource == resource;
@@ -1734,6 +1969,8 @@ class Observer {
 
   void RemoveDevice(uint64_t device) {
     const internal::ObservationLock lock(mutex_);
+    if (last_velocity_.source.device == device) last_velocity_ = {};
+    if (velocity_ && velocity_->source.device == device) velocity_.reset();
     if (ActiveDepth(device)) depth_queue_.store(0, std::memory_order_release);
     devices_.erase(device);
     std::erase_if(lists_, [device](const auto& entry) { return entry.second.source.device == device; });
@@ -1746,6 +1983,8 @@ class Observer {
     enabled_.store(false, std::memory_order_release);
     const internal::ObservationLock lock(mutex_);
     depth_queue_.store(0, std::memory_order_release);
+    velocity_.reset();
+    last_velocity_ = {};
     devices_.clear();
     lists_.clear();
     native_lists_.clear();
@@ -2107,7 +2346,20 @@ class Observer {
            && !queue.history.back().foreign_submission_unproven;
   }
 
+  internal::List* VelocityList(uint64_t list) {
+    const auto entry = lists_.find(list);
+    if (!velocity_ || entry == lists_.end() || !entry->second.velocity
+        || entry->second.velocity->token != velocity_->token) return nullptr;
+    return &entry->second;
+  }
+
+  internal::List* NativeVelocityList(uint64_t native) {
+    const auto id = native_lists_.find(native);
+    return id == native_lists_.end() ? nullptr : VelocityList(id->second);
+  }
+
   void DisarmDepth(uint64_t queue) {
+    if (velocity_ && velocity_->source.queue == queue) velocity_.reset();
     if (depth_queue_.load(std::memory_order_relaxed) == queue) depth_queue_.store(0, std::memory_order_release);
   }
 
@@ -2195,6 +2447,11 @@ class Observer {
       const auto entry = (id == native_lists_.end() ? lists_.end() : lists_.find(id->second));
       const bool known = entry != lists_.end() && entry->second.closed && !entry->second.incomplete
                          && entry->second.source.device == source.device;
+      if (velocity_ && source.device == velocity_->source.device) {
+        if (entry != lists_.end() && entry->second.closed && entry->second.source.device == source.device) {
+          velocity_->Submit(entry->second.velocity.get(), graphics && source == velocity_->source);
+        }
+      }
       if (auto* window = ActiveDepth(source.device)) {
         const auto& proof = window->source;
         {
@@ -2659,6 +2916,12 @@ class Observer {
   std::atomic_bool enabled_ = false;
   std::atomic_uint64_t depth_queue_ = 0;
   std::atomic_bool depth_mrt_armed_ = false;
+  std::unique_ptr<internal::VelocityWatch> velocity_;
+  // Identity only. RemoveResource retires it before a reused address can match.
+  struct VelocityIdentity {
+    DeviceQueue source;
+    uint64_t id = 0, key = 0;
+  } last_velocity_;
   std::unordered_map<uint64_t, internal::Device> devices_;
   std::unordered_map<uint64_t, internal::List> lists_;
   std::unordered_map<uint64_t, uint64_t> native_lists_;

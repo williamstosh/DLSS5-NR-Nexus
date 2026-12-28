@@ -24,6 +24,14 @@ struct Candidate {
   bool reversed = false;
   SceneProjection camera;
 
+  // Raw candidate for the Carrier color audit. Test this pointer separately
+  // from operator bool(), which reports the existing depth lease.
+  Microsoft::WRL::ComPtr<ID3D12Resource> motion;
+  D3D12_RESOURCE_STATES motion_state = D3D12_RESOURCE_STATE_COMMON;
+  DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
+  uint64_t motion_key = 0;
+  uint32_t motion_width = 0, motion_height = 0;
+
   explicit operator bool() const { return texture && submission.owns_lock(); }
 };
 
@@ -34,7 +42,7 @@ struct Interval {
   uint64_t route = 0, sequence = 0, token = 0, generation = 0;
   source::Viewport viewport;
   std::optional<source::Surface> candidate;
-  bool pending = false, camera = false;
+  bool pending = false, depth = false, camera = false, motion = false;
 };
 inline Interval window;
 inline std::atomic_bool capture_roots{false};
@@ -43,6 +51,7 @@ inline uint64_t serial = 0;
 // The bridge has exactly one selected output. This observer is local to
 // its source DLL and does not share state with the receiver or main add-on.
 inline bool Reset() noexcept {
+  capture_velocity.store(false, std::memory_order_release);
   capture_roots.store(false, std::memory_order_release);
   recording = false;
   owner = {};
@@ -55,31 +64,47 @@ inline void Begin(std::span<const uintptr_t> buffers) {
   window.pending = false;
   window.token = source::observer.Activate(owner, false);
   ++window.sequence;
-  const bool watched = window.candidate && source::observer.WatchDepth(window.token, owner,
+  capture_velocity.store(window.motion && source::observer.WatchVelocity(window.token, owner, buffers),
+                         std::memory_order_release);
+  const bool watched = window.depth && window.candidate && source::observer.WatchDepth(window.token, owner,
       {.epoch = window.route, .sequence = window.sequence}, *window.candidate, window.generation, buffers);
   capture_roots.store(watched && window.camera, std::memory_order_release);
   recording = window.token != 0;
 }
 
 inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t displayed) {
+  capture_velocity.store(false, std::memory_order_release);
   capture_roots.store(false, std::memory_order_release);
   recording = false;
   window.pending = true;
   if (!window.token) return {};
+  Candidate result;
+  source::VelocityTarget velocity;
   const auto frame = source::observer.SealFrame(std::exchange(window.token, 0),
-      {.source = owner, .frame = {.epoch = window.route, .sequence = window.sequence}, .viewport = window.viewport});
+      {.source = owner, .frame = {.epoch = window.route, .sequence = window.sequence}, .viewport = window.viewport},
+      window.motion ? &velocity : nullptr);
+  if (velocity.owner) {
+    result.motion = static_cast<ID3D12Resource*>(velocity.owner.get());
+    result.motion_key = velocity.key;
+    result.motion_width = velocity.width;
+    result.motion_height = velocity.height;
+    result.motion_format = velocity.format;
+    result.motion_state = velocity.state;
+    result.submission = std::move(guard);
+  }
   // A missing draw has no usable depth. Keep only the allocation to watch
   // again when the scene returns, never its last pass or frame identity.
-  if (!frame) return {};
+  if (!window.depth) window.candidate.reset();
+  if (!window.depth || !frame) return result;
   if (!frame->surface.depth_owner || !frame->surface.depth_subresource || !frame->surface.depth_subresource->dx12) {
     window.candidate.reset();
-    return {};
+    return result;
   }
   auto* texture = static_cast<ID3D12Resource*>(frame->surface.depth_owner.get());
   if (!scene_feed::dx12::BorrowableDepth(texture->GetDesc(), static_cast<uint32_t>(window.viewport.width),
                                          static_cast<uint32_t>(window.viewport.height))) {
     window.candidate.reset();
-    return {};
+    return result;
   }
   // The previous COM reference pins this allocation across the comparison.
   // A newly selected surface only seeds the next observation interval.
@@ -87,11 +112,10 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
     window.generation = ++serial;
   }
   window.candidate = frame->surface;
-  Candidate result;
   const auto proof = source::observer.BorrowDepth(*frame, window.generation, displayed,
       window.camera ? &result.camera.world_to_clip : nullptr);
-  if (!proof || !source::observer.CurrentBorrow(*proof)) return {};
-  result.submission = std::move(guard);
+  if (!proof || !source::observer.CurrentBorrow(*proof)) return result;
+  if (!result.motion) result.submission = std::move(guard);
   result.texture = texture;
   result.state = proof->state;
   result.generation = proof->generation;
@@ -130,11 +154,77 @@ inline void OnExecute(api::command_queue* queue, api::command_list* list) noexce
   events::OnExecute(queue, list);
 }
 
+// ReShade expands contiguous RTV ranges and resolves default views at
+// creation. Resolve the live CPU descriptor at bind, never again at Present.
+inline void Targets(api::command_list* list, uint32_t count, const api::resource_view* colors,
+                    api::resource_view depth) noexcept {
+  events::OnRenderTargets(list, count, colors, depth);
+  if (!capture_velocity.load(std::memory_order_acquire)) return;
+  events::Observe([&] {
+    auto* device = list->get_device();
+    if (device->get_api() != api::device_api::d3d12) return;
+    std::array<source::VelocityTarget, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> targets{};
+    uint32_t n = 0;
+    for (uint32_t i = 0; colors && i < count && i < targets.size(); ++i) {
+      if (!colors[i].handle) continue;
+      const auto view = device->get_resource_view_desc(colors[i]);
+      const auto format = static_cast<DXGI_FORMAT>(view.format);
+      if (!(format >= DXGI_FORMAT_R16G16_TYPELESS && format <= DXGI_FORMAT_R16G16_SINT)
+          && !(format >= DXGI_FORMAT_R32G32_TYPELESS && format <= DXGI_FORMAT_R32G32_SINT)) continue;
+      const auto id = device->get_resource_from_view(colors[i]).handle;
+      if (!id) continue;
+      auto& target = targets[n++];
+      target.owner = events::HoldDepth(id);
+      const auto desc = static_cast<ID3D12Resource*>(target.owner.get())->GetDesc();
+      if (view.type != api::resource_view_type::texture_2d || view.texture.first_level
+          || view.texture.first_layer || !source::VelocityView(desc, format)) continue;
+      target.format = format;
+      target.width = static_cast<uint32_t>(desc.Width);
+      target.height = desc.Height;
+    }
+    source::observer.BindVelocity(events::ListKey(list), {targets.data(), n});
+  });
+}
+
 inline bool Copy(api::command_list* list, api::resource, api::resource destination) noexcept {
-  if (source::SceneDepthArmed()) {
+  if (source::SceneDepthArmed() || capture_velocity.load(std::memory_order_acquire)) {
     events::Observe([&] { source::observer.DepthOverwrite(events::ListKey(list), destination.handle); });
   }
   return false;
+}
+
+inline bool CopyTexture(api::command_list* list, api::resource src, uint32_t, const api::subresource_box*,
+                        api::resource dest, uint32_t, const api::subresource_box*, api::filter_mode) noexcept {
+  return Copy(list, src, dest);
+}
+
+inline bool BufferToTexture(api::command_list* list, api::resource src, uint64_t, uint32_t, uint32_t,
+                            api::resource dest, uint32_t, const api::subresource_box*) noexcept {
+  return Copy(list, src, dest);
+}
+
+inline bool Resolve(api::command_list* list, api::resource src, uint32_t, const api::subresource_box*,
+                    api::resource dest, uint32_t, uint32_t, uint32_t, uint32_t, api::format) noexcept {
+  return Copy(list, src, dest);
+}
+
+inline bool ClearColor(api::command_list* list, api::resource_view view, const float*, uint32_t,
+                       const api::rect*) noexcept {
+  if (view.handle && capture_velocity.load(std::memory_order_acquire)) {
+    Copy(list, {}, list->get_device()->get_resource_from_view(view));
+  }
+  return false;
+}
+
+inline void BeginPass(api::command_list* list, uint32_t count, const api::render_pass_render_target_desc* colors,
+                      const api::render_pass_depth_stencil_desc* depth) noexcept {
+  events::OnBeginRenderPass(list, count, colors, depth);
+  if (!capture_velocity.load(std::memory_order_acquire)) return;
+  // The store/resolve policy of an explicit pass is independent of OM bindings.
+  events::Observe([&] { source::observer.BindVelocity(events::ListKey(list), {}); });
+  for (uint32_t i = 0; colors && i < count; ++i) {
+    if (colors[i].view.handle) Copy(list, {}, list->get_device()->get_resource_from_view(colors[i].view));
+  }
 }
 
 inline void EndPass(api::command_list* list) noexcept {
@@ -184,14 +274,15 @@ inline void Observe(bool enabled) {
   NR_BRIDGE_DEPTH_EVENT(push_constants, RootConstants)
   NR_BRIDGE_DEPTH_EVENT(bind_viewports, events::OnViewports)
   NR_BRIDGE_DEPTH_EVENT(bind_scissor_rects, events::OnScissors)
-  NR_BRIDGE_DEPTH_EVENT(bind_render_targets_and_depth_stencil, events::OnRenderTargets)
-  NR_BRIDGE_DEPTH_EVENT(begin_render_pass, events::OnBeginRenderPass)
+  NR_BRIDGE_DEPTH_EVENT(bind_render_targets_and_depth_stencil, Targets)
+  NR_BRIDGE_DEPTH_EVENT(begin_render_pass, BeginPass)
+  NR_BRIDGE_DEPTH_EVENT(clear_render_target_view, ClearColor)
   NR_BRIDGE_DEPTH_EVENT(end_render_pass, EndPass)
   NR_BRIDGE_DEPTH_EVENT(clear_depth_stencil_view, events::OnDepthClear)
   NR_BRIDGE_DEPTH_EVENT(copy_resource, Copy)
-  NR_BRIDGE_DEPTH_EVENT(copy_texture_region, events::OnCopyTexture)
-  NR_BRIDGE_DEPTH_EVENT(copy_buffer_to_texture, events::OnBufferToTexture)
-  NR_BRIDGE_DEPTH_EVENT(resolve_texture_region, events::OnResolveTexture)
+  NR_BRIDGE_DEPTH_EVENT(copy_texture_region, CopyTexture)
+  NR_BRIDGE_DEPTH_EVENT(copy_buffer_to_texture, BufferToTexture)
+  NR_BRIDGE_DEPTH_EVENT(resolve_texture_region, Resolve)
   NR_BRIDGE_DEPTH_EVENT(draw, events::OnDraw)
   NR_BRIDGE_DEPTH_EVENT(draw_indexed, events::OnDrawIndexed)
   NR_BRIDGE_DEPTH_EVENT(draw_or_dispatch_indirect, events::OnIndirect)
@@ -220,9 +311,9 @@ inline void Forget(reshade::api::swapchain* chain) noexcept {
 }
 
 inline Candidate Present(reshade::api::command_queue* queue, reshade::api::swapchain* chain,
-                         bool demand, uint64_t route, bool camera = false) noexcept {
+                         bool demand, uint64_t route, bool camera = false, bool motion = false) noexcept {
   using namespace detail;
-  if (!chain || !queue || !demand || !route || queue->get_device()->get_api() != api::device_api::d3d12
+  if (!chain || !queue || (!demand && !motion) || !route || queue->get_device()->get_api() != api::device_api::d3d12
       || chain->get_device() != queue->get_device()) {
     Forget(chain);
     return {};
@@ -242,7 +333,9 @@ inline Candidate Present(reshade::api::command_queue* queue, reshade::api::swapc
       owner = id;
       window = {.chain = chain, .route = route, .viewport = viewport};
     }
+    window.depth = demand;
     window.camera = camera;
+    window.motion = motion;
     return Seal(std::move(guard), static_cast<uintptr_t>(displayed));
   } catch (...) {
     Forget(chain);

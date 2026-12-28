@@ -679,11 +679,14 @@ inline Dx11CpuEventCounts ReadDx11CpuEventCounts() noexcept {
 }
 
 inline void InvalidateDepthRecording(ID3D12GraphicsCommandList* list, bool indirect = false) noexcept {
-  if (SceneDepthArmed()) internal::Observe([&] { observer.InvalidateDepthRecording(reinterpret_cast<uintptr_t>(list), indirect); });
+  if (SceneDepthArmed()) internal::Observe([&] {
+    observer.InvalidateDepthRecording(reinterpret_cast<uintptr_t>(list), indirect);
+  });
 }
 
-inline void NativeDepthOverwrite(ID3D12GraphicsCommandList* list, ID3D12Resource* destination) noexcept {
-  if (!SceneDepthArmed()) return;
+inline void NativeDepthOverwrite(ID3D12GraphicsCommandList* list, ID3D12Resource* destination,
+                                 bool velocity = false) noexcept {
+  if (!velocity && !SceneDepthArmed()) return;
   internal::Observe([&] { observer.NativeDepthOverwrite(reinterpret_cast<uintptr_t>(list), reinterpret_cast<uintptr_t>(destination)); });
 }
 
@@ -718,8 +721,9 @@ inline void NativeDepthCopyRegion(ID3D12GraphicsCommandList* list, const D3D12_T
   NativeDepthCopy(list, source->pResource, destination->pResource, unpredicated, box);
 }
 
-inline void NativeDepthBarriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers) noexcept {
-  if (!SceneDepthArmed() || count == 0) return;
+inline void NativeDepthBarriers(ID3D12GraphicsCommandList* list, UINT count,
+                                const D3D12_RESOURCE_BARRIER* barriers, bool velocity = false) noexcept {
+  if ((!velocity && !SceneDepthArmed()) || count == 0) return;
   if (!barriers) return InvalidateDepthRecording(list);
   internal::Observe([&] { observer.DepthBarriers(reinterpret_cast<uintptr_t>(list), {barriers, count}); });
 }
@@ -734,8 +738,9 @@ inline void NativeDepthMrtPipeline(ID3D12GraphicsCommandList* list, ID3D12Pipeli
   });
 }
 
-inline void NativeDepthDraw(ID3D12GraphicsCommandList* list, UINT count, UINT instances, bool unpredicated) noexcept {
-  if (!SceneDepthArmed() || !count || !instances) return;
+inline void NativeDepthDraw(ID3D12GraphicsCommandList* list, UINT count, UINT instances, bool unpredicated,
+                            bool velocity = false) noexcept {
+  if ((!velocity && !SceneDepthArmed()) || !count || !instances) return;
   internal::Observe([&] { observer.DepthDraw(reinterpret_cast<uintptr_t>(list), unpredicated); });
 }
 
