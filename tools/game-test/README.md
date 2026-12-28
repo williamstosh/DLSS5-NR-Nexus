@@ -224,6 +224,41 @@ python tests/cross_api/source_idle.py <上一步输出目录>
 - **送显端排队。** `-Settings @{NRCarrierQueueLimit=1}` 设置 Carrier 应用交换链上限，默认 1，可选 2。DEV 用 `-HotSettings '4:NRCarrierQueueLimit=2','9:NRCarrierQueueLimit=1'` 往返。对照 `hot_settings[].readback.observed` 的 DXGI 回读、交换链代次和逐帧 `pacing`。上限不等于实时排队深度。A/B 保持源端 `SourceMaxFrameLatency`、同步和负载一致。
 - **长稳。** 非独占且不切桌面模式的合成会话可用 `-Seconds 1800 -CaptureSeconds 60`。会话最多 3600 秒，计时采集最多 900 秒。短窗 CPU、功耗和显示速率不能外推到全程。
 
+#### 跨进程 XeSS-FG 时相对照
+
+在支持 Tensor XeSS-FG 的设备上，用同一份 DEV 候选、同一份 x86 源程序和同一套 ReShade 做四次短采集。源程序按 60 Hz 目标绘制 960×540 SDR8 移动图案及近远深度。A、B 绘制偶数时相，C、D 独立绘制奇数时相。A、C 开启相机重建，B、D 使用 NVOF，四组都要有实际消费的源深度。将 `$official` 指向官方 ReShade 四文件目录，准备含 NumPy、Pillow 和现有采集依赖的 Python。
+
+```powershell
+$fixture = ./tests/cross_api/source_build.ps1 -Architecture x86
+$id = [guid]::NewGuid().ToString('N')
+$runs = @('a','b','c','d') | ForEach-Object { Join-Path $PWD "tmp/cross-api/pipeline/$id-$_" }
+$score = Join-Path $PWD "tmp/cross-api/pipeline/$id.json"
+$nrSr = 0
+$options = @{
+    Fixture=$fixture; ReShadeBridgeDirectory=$official; Architecture='x86'; Api='dx11'; DevControl=$true
+    DepthScene=$true; DepthCamera=$true; SourceDepthDX11=1; Width=960; Height=540; Fps=60
+    Seconds=28; CaptureSeconds=12; Reflex=$true
+}
+$settings = @{
+    NeuralUplift=$nrSr; NRUnifiedDLSSSR=$nrSr; NRHookPoint=2; NRPasses=1; NRVideoSRMode=0
+    NRIndependentFG=1; NRIndependentFGBackend=3; NRDLSSMFGModel=1; NRDLSSMFGMultiplier=2
+    NRDLSSMFGDynamic=0; NRIndependentFGOutputFps=0; NRIndependentXeFGTensorCore=1
+    NRXeFGTensorCoreConfigVersion=1; NRIndependentXeFGFrames=1; NRMotionEstimator=1
+    NRFrameGenerationInput=0; NRHdrBackend=0; NRResolutionScale=1; NRPreset=1
+}
+foreach ($i in 0..3) {
+    $settings.NRSceneFeed = 1 - ($i % 2)
+    ./tests/cross_api/pipeline.ps1 @options -CameraPhase ($i -shr 1) -Settings $settings -OutputDirectory $runs[$i]
+}
+python -B tools/game-test/carrier_phase_quality.py @runs --output $score
+```
+
+- 采集保持 12 秒。示例让测试源运行 28 秒，给设备初始化、采集结束和核验窗口留出时间。评分记录各组的 `fixture_seconds`，以相同图案编号、实际消费者、提交和送显时序核对样本。
+- `$nrSr=0` 单测 FG。两组前后基础帧都要在采样区 RGB 字节一致，C、D 同时存在时还要求两幅参考基础帧完全一致。也可只采 A、B、C 并按该顺序向[评分器](carrier_phase_quality.py)传三个目录。将 `$nrSr` 改为 1，换新目录重测 NR、Present SR 等尺寸和 FG 整链。整链的基础帧可能不同，两套参考各有独立历史，应并列报告同一时相交集的两组结果。
+- 每次最多 12 组。按源端 `source.csv` 的 `stamp` 对齐颜色、相机和深度，核验两端 Present 的 QPC 嵌套、实际消费者、SDK 记录和同一 Token 的硬件 G→B 顺序。读回顺序为右 B、G。跳号、缺失和歧义不插补。对照 `common_midpoints`、`arm[].rejected`、`excluded` 与源端和 Carrier 实际间隔。图案的中点不等于显示时间中点，帧率及调度差异也会影响时域处理。
+- 评分范围为左上角 (384, 222) 起的 192×96 SDR8 RGB 区域。`psnr_db` 越高越好，`mae_8bit` 及近景左边界两侧各 8 像素的 `edge_mae_8bit` 越低越好。完全相同的像素用 `identical` 标记，PSNR 留空。`a_minus_b` 为重建减 NVOF。该比较仅覆盖合成源的局部生成图，不单独评定 NR、SR 或实机游戏画质。
+- 核验报告后，对本轮各目录执行 `foreach ($run in $runs) { ./tools/game-test/complete-carrier-phases.ps1 -RunDirectory $run -ScoreFile $score }`，按登记和哈希释放本组 `planes.raw`，保留时序和回执。追加 `-WhatIf` 可预查。回归用 `python -B tools/game-test/test_carrier_phase_quality.py`，只查时序可用 `python -B tools/game-test/carrier_phase_quality.py --links-only @runs`。
+
 #### 采集和分析
 
 **受保护的画面采集。** 从仓库根运行 `$reader = ./tests/cross_api/hdr_region.ps1`，将 `-HdrRegionDll $reader` 传给支持的场景。Desktop Duplication（DDA）只读取本轮游戏的可见客户区或指定区域。核对源进程、前台 HWND、客户区、目标显示器和遮挡。跨进程时还要核对 Carrier 身份及唯一输出 HWND，确认输出窗口位于源窗口上方、完全不透明、允许输入穿透且不抢焦点。截图与同名 JSON 保存在 `capture-review/`，查看源端和输出端身份、`desktop_qpc`、色彩格式及 SHA-256。预览图不能证明显示器实际亮度。

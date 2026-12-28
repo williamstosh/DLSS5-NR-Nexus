@@ -131,7 +131,7 @@ def check_hot_fixture(args, directory, report):
     foreground = read(run / "foreground.json")
     if (marker["status"] != "Running" or Path(marker["entry"]) != runner.ROOT / "tests/cross_api/pipeline.ps1"
             or not runner.acceptance_owner_is_parent(marker["ownerPid"])
-            or request["dev"] is not True or request.get("hot_settings") != args.hot_settings
+            or request["dev"] is not True or request.get("hot_settings", []) != args.hot_settings
             or request.get("observe_rebind", False) is not getattr(args, "observe_rebind", False)
             or request["capture_seconds"] != args.seconds or Path(report["source"]["path"]) != run / "source_app.exe"
             or any(foreground[k] != report["source"][k] for k in ("pid", "created", "hwnd"))):
@@ -1097,7 +1097,7 @@ def output_segments(path, report, rows):
 SOURCE_PROBES = ("BridgeInputRelay", "BridgeInputStatus")
 
 
-def decode(path, receipt, pid, *, source_pid=None):
+def decode(path, receipt, pid, *, source_pid=None, phase_sample=False):
     """Read raw QPC events. Only the source bridge may supply pump receipts."""
     if source_pid is not None and (not positive(source_pid) or source_pid == pid):
         raise ValueError("Expected a separate source process")
@@ -1111,6 +1111,9 @@ def decode(path, receipt, pid, *, source_pid=None):
               "Relay", "Owner", "SourceThread", "RemovalQpc",
               "pIDXGISwapChain", "Flags", "PhysicalSwapChain", "OutputLimitWaitCount", "HResult",
               *SL_POLICY, *VFG_POLICY, *reflex_timing._HOST}
+    if phase_sample:
+        fields.update(("ColorOnly", "FeatureBound", "RecordedMask", "RequestedPhases", "Evaluations",
+                       "Rejected", "Incomplete", "Disabled", "Reset"))
     xml = ET.iterparse(path, events=("start", "end"))
     _, root = next(xml)
     for action, element in xml:
@@ -1163,6 +1166,9 @@ def decode(path, receipt, pid, *, source_pid=None):
         properties = {}
         for entry in element.findall(f"{tag}EventData/{tag}Data"):
             key = entry.get("Name")
+            if phase_sample and name == "StandaloneXeFGStreamline" and key == "Stage":
+                properties[key] = (entry.text or "").strip()
+                continue
             if key in fields or (key in frayxel_trace.FIELDS and (
                     name in frayxel_trace.EVENTS or name == "StandaloneXeFGStreamline")):
                 value = (entry.text or "").strip()
@@ -1476,7 +1482,7 @@ def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
     return result
 
 
-def export_reflex(work, receipt, session, rows, packets, *, hot_settings=()):
+def export_reflex(work, receipt, session, rows, packets, *, hot_settings=(), phase=None):
     etl = work / "vfg-display.etl"
     if (not receipt.get("stopped") or receipt.get("etl_sha256") != runner.sha(etl)
             or receipt["pid"] != session["processor_pid"] or receipt["hwnd"] != session["output_window"]
@@ -1490,8 +1496,41 @@ def export_reflex(work, receipt, session, rows, packets, *, hot_settings=()):
                                     size_limit=fg_timing.TRACERPT_XML_LIMIT)
     if code:
         raise subprocess.CalledProcessError(code, command)
-    events, pcl = decode(xml, receipt, session["processor_pid"], source_pid=session["source_pid"])
+    events, pcl = decode(xml, receipt, session["processor_pid"], source_pid=session["source_pid"], phase_sample=bool(phase))
+    if phase:
+        margin = session["frequency"] // 4
+        window = [e for e in events if e["pid"] == session["processor_pid"]
+                  and e["name"] in ("SceneConsumer", "StandaloneXeFGStreamline")
+                  and phase["start"] - margin <= e["qpc"] <= phase["end"] + margin]
+        write_json(work.parent / "phase_events.json", dict(capture_id=phase["capture_id"],
+                   etl_sha256=receipt["etl_sha256"], events=window))
     return analyze_reflex(session, rows, packets, events, pcl, hot_settings=hot_settings)
+
+
+def sample_camera(directory, feed, source, output, child, end, settings):
+    from phase_capture import record_batch
+
+    stop = time.monotonic() + (end - clock()) / feed.hz - .25
+
+    def check():
+        if child.poll() is not None or time.monotonic() >= stop:
+            raise TimeoutError("Phase sample outside the monitored fixture")
+        feed.poll()
+        check_windows(source, output, feed)
+
+    # Aim at the same edge sweep. Only the source CSV stamp and actual QPC joins identify a sample.
+    while True:
+        check()
+        last = max(feed.frames, key=lambda r: r["source_qpc"])
+        remaining = (last["source_qpc"] - clock()) / feed.hz + (801 - last["sequence"]) / 60
+        if remaining <= 0:
+            break
+        time.sleep(min(.05, remaining))
+    if remaining < -.075 or stop - time.monotonic() < 2:
+        raise TimeoutError("Camera sweep not inside the sample interval")
+    client = Client(output["pid"], str(output["created"]), timeout=2)
+    return record_batch(client, output, directory, directory, "carrier_phases", settings,
+                        12, {"x": 384, "y": 222}, [], stop, check, time.sleep)
 
 
 def collect(args, directory, report):
@@ -1518,8 +1557,25 @@ def collect(args, directory, report):
                                     display_epoch=feed.epoch)
         report.update(source=source, output=output, session=feed.session, display_epoch=feed.epoch,
                       diagnostics=str(args.jsonl), dev_before=status(output, args.dev))
-        if report.get("hot_settings"):
+        phase = getattr(args, "phase_sample", False)
+        if phase and (not args.reflex or args.dev != "required" or expected or protected or args.hot_settings):
+            raise ValueError("A phase sample requires the fixed DEV camera fixture and Reflex")
+        if report.get("hot_settings") or phase:
             check_hot_fixture(args, directory, report)
+        if phase:
+            request = read(directory.parent / "request.json")
+            settings = request["configuration"]
+            required = dict(NRIndependentFGBackend=3, NRDLSSMFGModel=1, NRDLSSMFGMultiplier=2,
+                            NRIndependentFG=1, NRMotionEstimator=1)
+            stages = settings.get("NeuralUplift"), settings.get("NRUnifiedDLSSSR")
+            state = report["dev_before"]
+            if ("--camera-phase" not in request["arguments"] or request.get("source_depth_dx11") != 1
+                    or stages not in ((1, 1), (0, 0)) or settings.get("NRVideoSRMode", 0) != 0
+                    or any(settings.get(k) != v for k, v in required.items())
+                    or state["scene_feed"]["requested"]["NRSceneFeed"] != settings["NRSceneFeed"]
+                    or state["fg"]["streamline"]["installed_model"] != 1):
+                raise ValueError("Expected the fixed 2x XeSS-FG camera fixture")
+            report.update(sample_kind="camera_phases", steady_state=False)
         work = directory / "work"
         write_json(directory / "owner.json", dict(source=source, output=output, session=feed.session))
         with ExitStack() as recording:
@@ -1557,6 +1613,8 @@ def collect(args, directory, report):
                    if report.get("hot_settings") else None)
             wake = hot.events[0]["target_qpc"] if hot else end
             write_json(directory / "ready.json", report)
+            if phase:
+                report["phase_sample"] = sample_camera(directory, feed, source, output, child, end, settings)
             while True:
                 remaining = (wake - clock()) / hz
                 if remaining > 0:
@@ -1610,7 +1668,8 @@ def collect(args, directory, report):
             report["hot_intervals"] = hot_intervals(report, rows, packets)
             report["presentmon"].update(steady_state=False, displayed_content_per_base=None)
     if args.reflex:
-        analysis = export_reflex(work, receipt, feed.session, rows, packets, hot_settings=report.get("hot_settings", ()))
+        analysis = export_reflex(work, receipt, feed.session, rows, packets, hot_settings=report.get("hot_settings", ()),
+                                 phase=report.get("phase_sample"))
         write_json(directory / "reflex.json", analysis)
         if "segments" in analysis:
             report["reflex"] = dict(scope=analysis["scope"], steady_state=False, counts=analysis["counts"],
@@ -1946,6 +2005,7 @@ def main():
     parser.add_argument("--dev", choices=("optional", "required", "off"), default="optional")
     parser.add_argument("--hot-setting", action="append", dest="hot_settings", default=[],
                         help="Active DEV pipeline only. Repeat seconds:setting=value in increasing order.")
+    parser.add_argument("--phase-sample", action="store_true", help="Read 12 phase groups from the fixed DX11 camera fixture")
     parser.add_argument("--observe-rebind", action="store_true", help="Separate confirmed Carrier output epochs")
     parser.add_argument("--reflex", action="store_true", help="Enable PCL and a separate Reflex ETW trace")
     args = parser.parse_args()

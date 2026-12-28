@@ -538,6 +538,7 @@ int RunSource(int argc, wchar_t** argv) {
     uint32_t requested = 0;
     uint32_t seconds = 15;
     uint32_t frame_limit = 0;
+    uint32_t camera_phase = UINT32_MAX;
     uint32_t switch_at = 0;
     uint32_t resize_at = UINT32_MAX;
     uint32_t resize_restore_at = UINT32_MAX;
@@ -600,6 +601,9 @@ int RunSource(int argc, wchar_t** argv) {
       } else if (option == L"--scene-fields") {
         Check(!scene_fields, "duplicate --scene-fields");
         scene_fields = true;
+      } else if (option == L"--camera-phase") {
+        Check(camera_phase == UINT32_MAX, "duplicate --camera-phase");
+        camera_phase = number(0, 1);
       } else if (option == L"--depth-scene") {
         Check(!depth.enabled, "duplicate --depth-scene");
         depth.enabled = true;
@@ -728,6 +732,8 @@ int RunSource(int argc, wchar_t** argv) {
     const bool single_depth = depth9 || depth_gl || api == L"dx12" || api == L"vk";
     Check(!depth.enabled || ((dx10 || api == L"dx11" || single_depth) && !switch_at && abrupt_at == UINT32_MAX),
           "--depth-scene requires a single supported source and a clean exit");
+    Check(camera_phase == UINT32_MAX || (depth.camera && api == L"dx11" && !still && !depth.gap_at && fps == 60),
+          "--camera-phase requires the continuous DX11 camera fixture at 60 fps");
     Check(!depth.camera || (depth.enabled && (dx10 || api == L"dx11" || api == L"dx12" || api == L"vk")
                             && signal == Signal::SDR8 && !depth.complementary),
           "--depth-camera requires DX10/10.1, DX11, DX12 or Vulkan --depth-scene with the moving SDR8 pattern");
@@ -832,8 +838,8 @@ int RunSource(int argc, wchar_t** argv) {
       const auto* action = depth.action != DepthAction::NONE ? ",depth_action,depth_action_qpc,depth_action_return_qpc" : "";
       const auto* viewport = depth.ObserveViewport() ? ",depth_viewport_max,depth_clear_qpc,depth_clear_return_qpc" : "";
       const auto* complement = depth.complementary ? ",depth_complement_min,depth_complement_max" : "";
-      std::fprintf(opened, "frame,width,height,begin_qpc,present_qpc,return_qpc,status%s%s%s%s\n",
-                   extra, action, viewport, complement);
+      std::fprintf(opened, "frame,width,height,begin_qpc,present_qpc,return_qpc,status%s%s%s%s%s\n",
+                   extra, action, viewport, complement, camera_phase == UINT32_MAX ? "" : ",stamp");
     }
 
     if (dpi_unaware) {
@@ -1559,7 +1565,9 @@ int RunSource(int argc, wchar_t** argv) {
       }
       const bool use_secondary = alternate && (phase != 1 || (frame - switch_at) % 2 == 0);
       auto* active = use_secondary ? alternate.get() : renderer.get();
-      const auto stamp = use_secondary ? (frame | 0x800000U) : frame;
+      // Color, camera and depth must advance together. Keep the source Present index independent.
+      const auto stamp = camera_phase != UINT32_MAX ? 2U * frame + camera_phase
+                                                    : (use_secondary ? (frame | 0x800000U) : frame);
       const auto [presenting, done, result, rebuilt] = RenderFrame(*active, pattern, stamp, still, [&](const auto& change) {
         Check(api == L"vk", "unexpected Vulkan surface event");
         if (vk_application) verify_vk_window();
@@ -1653,6 +1661,7 @@ int RunSource(int argc, wchar_t** argv) {
             }
           }
         }
+        if (camera_phase != UINT32_MAX) Check(std::fprintf(csv.get(), ",%u", stamp) > 0, "write phase stamp");
         Check(std::fputc('\n', csv.get()) != EOF, "write CSV line");
       }
       CheckHr(result, "Present");

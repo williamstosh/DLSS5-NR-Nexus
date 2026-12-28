@@ -81,7 +81,33 @@ def capture_phases(run, entry_script, step, settings):
     if (not state.get('available') or not settings
             or any(key not in state['settings'] or state['settings'][key] != value for key, value in settings.items())):
         raise RuntimeError('Unexpected phase settings')
-    label = step['name'] + '_phases'
+    events = []
+    continuous = step.get('continuous') is True
+    count, delta, interval = (36, 4, .006) if continuous else (3, 180, .045)
+
+    def pulse(dx):
+        check()
+        t = clock()
+        desktop.move_camera(owner, dx, 0)
+        events.append(dict(dx=dx, begin_qpc=t, end_qpc=clock()))
+        wait(interval)
+
+    def move_camera(forward):
+        for _ in range(count):
+            pulse(delta if forward else -delta)
+        if forward:
+            wait(.75)
+
+    return record_batch(client, owner, out, review, step['name'] + '_phases', settings, frames, roi,
+                        events, stop, check, wait, move_camera)
+
+
+def record_batch(client, owner, out, review, label, settings, frames, roi, events, stop, check, wait, move=None):
+    """Read a bounded DEV sample after the caller has verified process identity and scene."""
+    import runner
+    from vfg_capture import clock
+
+    path = Path(__file__).resolve()
     folder = review / label
     receipt = out / (label + '.json')
     if receipt.exists() or receipt.is_symlink():
@@ -89,7 +115,6 @@ def capture_phases(run, entry_script, step, settings):
     folder.mkdir()
     raw = folder / 'planes.raw'
     capture_id = uuid.uuid4().hex
-    events = []
     meta = dict(name=label, pid=owner['pid'], created=str(owner['created']), hwnd=owner['hwnd'],
                 capture_id=capture_id, requested=frames, roi=roi, settings=dict(settings),
                 script_sha256=runner.sha(path), inputs=events, plane_sha256=[], complete=False)
@@ -107,28 +132,17 @@ def capture_phases(run, entry_script, step, settings):
             raise RuntimeError('Phase capture identity changed')
         return data
 
-    continuous = step.get('continuous') is True
-    count, delta, interval = (36, 4, .006) if continuous else (3, 180, .045)
-
-    def pulse(dx):
-        check()
-        t = clock()
-        desktop.move_camera(owner, dx, 0)
-        events.append(dict(dx=dx, begin_qpc=t, end_qpc=clock()))
-        wait(interval)
-
     attempted = False
     try:
-        for _ in range(count):
-            pulse(delta)
-        wait(.75)
+        if move:
+            move(True)
         meta['start'] = clock()
         attempted = True
         meta['arm'] = command('arm', frames=frames, **roi)
         if meta['arm']['phase'] != 'recording':
             raise RuntimeError('Unexpected arm receipt')
-        for _ in range(count):
-            pulse(-delta)
+        if move:
+            move(False)
         deadline = min(stop, time.monotonic() + 7)
         while True:
             data = meta['capture'] = command('status')

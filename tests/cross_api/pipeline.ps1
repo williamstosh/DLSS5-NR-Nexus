@@ -37,6 +37,7 @@ param(
     [switch]$DepthScene,
     [switch]$SceneFields,
     [switch]$DepthCamera,
+    [ValidateRange(0,1)][int]$CameraPhase = -1,
     [ValidateSet(1,2,4,8)][int]$DepthSamples,
     [switch]$DepthReversed,
     [switch]$DepthClearBeforePresent,
@@ -112,6 +113,13 @@ if ($legacy) {
     if ([IO.Path]::GetDirectoryName($path) -ine (Join-Path $root 'tmp/cross-api/pipeline')) {
         throw 'Use a new direct child of tmp/cross-api/pipeline for the foreground identity check.'
     }
+}
+if ($CameraPhase -ge 0 -and (!$DevControl -or !$Reflex -or !$DepthScene -or !$DepthCamera -or
+        $SourceDepthDX11 -ne 1 -or $sourceApi -ne 'dx11' -or $Architecture -ne 'x86' -or
+        $Width -ne 960 -or $Height -ne 540 -or $Fps -ne 60 -or $CaptureSeconds -ne 12 -or
+        $VisibleProbe -or $HotSettings.Count -or $DepthGapAt -or $ResizeAt -or $ClientResizeAt -or
+        $StageOnly -or $ObserveRebind -or $legacy -or $SceneFields)) {
+    throw 'CameraPhase requires a fixed 960x540 60 Hz x86 DX11 DEV depth camera with SourceDepthDX11 1 and a 12 s Reflex capture.'
 }
 if ($StageOnly -and !$Fixture) { throw 'StageOnly requires an existing Fixture.' }
 if (($VisibleProbe -or $CaptureSeconds) -and !$DevControl) { throw 'The observers require DEV frame diagnostics.' }
@@ -245,6 +253,10 @@ $directory = Initialize-TestOutput $OutputDirectory
 $outcome = 'Failed'
 try {
     if ($CaptureSeconds) { $global:NexusTestOutputs[$directory].retainedPaths += 'capture/presentmon.npm1' }
+    if ($CameraPhase -ge 0) {
+        $raw = 'capture/carrier_phases/planes.raw'
+        Register-TestDisposable -Directory $directory -Path (Join-Path $directory $raw) -Kind 'camera-phase-planes'
+    }
     $carrier = Join-Path $directory 'NR-Nexus-Carrier'
     $executable = Join-Path $directory 'source_app.exe'
     $backend = Join-Path $carrier 'nexus-carrier.exe'
@@ -330,6 +342,7 @@ try {
     $arguments = @('--api',$sourceApi,'--width',$Width,'--height',$Height,'--seconds',$Seconds,'--fps',$Fps,'--csv','source.csv')
     if ($legacy) { $arguments += $legacy.arguments }
     $arguments += $displayPlan.arguments
+    if ($CameraPhase -ge 0) { $arguments += @('--camera-phase',$CameraPhase) }
     if ($IdleProbe) { $arguments += '--idle-probe' }
     if ($NoVulkanSemaphore) { $arguments += '--no-vk-semaphore' }
     if ($Vendor) { $arguments += @('--vendor', $Vendor) }
@@ -405,6 +418,7 @@ try {
                 '--source-created',$created,'--carrier',$backend,'--output',(Join-Path $directory 'capture'),
                 '--seconds',$CaptureSeconds,'--warmup-frames',$WarmupFrames,'--timeout',25,'--dev','required')
             if ($Reflex) { $captureArgs += '--reflex' }
+            if ($CameraPhase -ge 0) { $captureArgs += '--phase-sample' }
             if ($hotArgs.Count) { $captureArgs += $hotArgs }
             if ($ObserveRebind) { $captureArgs += '--observe-rebind' }
             & $python @captureArgs *> (Join-Path $directory 'collector.log')
@@ -635,6 +649,13 @@ try {
     if ($ModeProbe -and $PreserveSourceSize -and $AutoResizeClient -and $ResizeAt -and !$ClientWidth -and
         !$ClientHeight -and !$ClientResizeAt -and !$RepositionAt -and !$Exclusive -and !$ExclusiveAt -and !$AbruptAt) {
         Assert-PipelinePreservedResize $events $sourceLog $ResizeAt $ResizeRestoreAt $UseStartupResizeStyle.IsPresent $records
+    }
+    if ($CameraPhase -ge 0) {
+        # Only successful samples await cross-run scoring. Failed captures
+        # retain their diagnostics but release their own transient planes.
+        $state = $global:NexusTestOutputs[$directory]
+        $state.disposables = @($state.disposables | Where-Object { $_.kind -ne 'camera-phase-planes' })
+        $state.retainedPaths += $raw
     }
     $outcome = 'Passed'
 } finally {
