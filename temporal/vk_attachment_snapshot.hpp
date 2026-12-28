@@ -30,6 +30,7 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
   if (!slot || !AttachmentDepthConsumers(*window, *slot, demand).Any()) return false;
   const auto velocity_rank = VelocityRankVk(format);
   uint64_t candidate_key = 0;
+  ::scene_feed::vulkan_observer::JitterUse raster_use;
   if (observation && velocity_rank) {
     std::scoped_lock census_lock(attachment_depth_mutex);
     const auto entry = attachment_depth_windows.find({device, window->identity.generation});
@@ -73,6 +74,7 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
       state.dev_copy_requested_acquire = slot->acquire_id;
 #endif
       reversed = copy.reversed;
+      raster_use = copy.jitter;
       if (!observation->clear || !AttachmentDepthCensus::ReversedFromClear(*observation->clear)) {
         // A CLEAR-only pass can precede the scene draws. Only this recording
         // establishes order here. Other commands train direction on submission.
@@ -124,6 +126,13 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
   guides.depth = snapshot(&input, 1, static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y),
                            area.extent.width, area.extent.height);
   if (!guides.depth.buffer) return false;
+  record->raster_mixed = raster_use.Mixed();
+  if (raster_use.step && !record->raster_mixed) {
+    const auto offset = ::scene_feed::vulkan_observer::JitterOf(raster_use.step);
+    guides.jitter_known = true;
+    guides.jitter_u = offset.x / area.extent.width;
+    guides.jitter_v = offset.y / area.extent.height;
+  }
   if (WatchCamera() && camera_vk::Owns(device)) {
     record->camera_call = ++camera_calls;
     record->camera_pass = camera_vk::Called(commands, record->camera_call,

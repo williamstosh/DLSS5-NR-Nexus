@@ -37,7 +37,6 @@ class PresentSr {
   using Result = native_dlaa::Result;
   using Delivery = temporal_backend::client::Delivery;
   using Depth = temporal_backend::client::DepthBindingDx12;
-  using Motion = temporal_backend::MotionSourceDx12;
 
  public:
   static bool BindGuides(const Delivery* delivery, sr::video::Observation& observation,
@@ -58,8 +57,9 @@ class PresentSr {
         : selected.depth == Source::PLANE ? "fixed_plane" : scene_feed::Name(selected.depth);
     // Motion is already normalized and unjittered. The color phase is in
     // source pixels, independent of both the guide grid and output scale.
-    const auto& phase = delivery->raster_jitter_uv;
-    observation.measured_jitter = delivery->motion_source == Motion::NATIVE && phase.has_value();
+    const auto phase = delivery->raster_jitter_uv ? delivery->raster_jitter_uv
+        : delivery->depth_binding == Depth::NATIVE ? delivery->depth_jitter_uv : std::nullopt;
+    observation.measured_jitter = phase.has_value();
     input.guides = &guides;
     input.motion_source = delivery->motion_source;
     input.jitter = observation.measured_jitter ? native_dlaa::FrameJitterDx12::MEASURED

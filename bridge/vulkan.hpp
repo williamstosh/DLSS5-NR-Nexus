@@ -817,10 +817,19 @@ class VulkanSource {
     const bool reversed = entry.depth.source.reversed;
     // Poll may retire the import and release the source lease.
     const auto camera = entry.depth.source.camera;
+    const auto raster = entry.depth.source.raster_jitter_uv;
     const auto motion_key = entry.motion.source.generation;
     const auto motion_format = MotionFormat(entry.motion.source.format);
     const auto motion_extent = entry.motion.source.extent;
     if (route_ == Route::POLLED_FENCE && !Poll()) return false;
+    if constexpr (requires {
+      sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height, motion_key, camera, raster);
+    }) {
+      if (generation && (raster[0] || raster[1])) {
+        return sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height,
+                               motion_key, camera, raster);
+      }
+    }
     if constexpr (requires {
       sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height, motion_key);
     }) {

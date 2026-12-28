@@ -92,6 +92,9 @@ struct DevAttachmentSites {
 #endif
 
 namespace camera_vk = ::scene_feed::vulkan_camera;
+namespace raster = temporal_backend::vulkan::raster;
+inline std::atomic_bool raster_observing{false};
+inline raster::Recording* RasterRecording(VkCommandBuffer commands, VkPipeline pipeline = VK_NULL_HANDLE) noexcept;
 inline bool CameraRecording(VkCommandBuffer commands);
 inline void BeginDynamicAttachments(VkCommandBuffer commands, const VkRenderingInfo* info);
 inline void EndNativeDepthPass(VkCommandBuffer commands);
@@ -101,6 +104,7 @@ inline bool WatchCamera() noexcept {
 }
 
 struct NativeWsiDevice {
+  raster::Pipelines raster_pipelines;
   temporal::vulkan::DeviceDispatch dispatch;
   PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR native_capabilities = nullptr;
   bool wsi_covered = false;

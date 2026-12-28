@@ -93,6 +93,7 @@ struct SceneDelivery {
   bool camera_requested = false;
   bool discovery_depth = true;  // Older add-ons also route legacy depth through Scene Feed.
   bool need_depth = true, motion_requested = false, discover_requested = false;
+  bool raster_requested = false;
   ID3D12Resource* motion = nullptr;
   SceneFrame fields;
   bool have_motion = false;

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../../temporal/vk_attachment_depth.hpp"
+#include "../../temporal/vk_raster.hpp"
 #include "../../temporal/vk_native_render_pass_depth.hpp"
 #include "camera.hpp"
 #include "contract.hpp"
@@ -61,6 +62,7 @@ class DepthSource {
     uint64_t frame = 0;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkExtent2D image_extent{};
+    uint32_t offset = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
     bool before = false;
     uint32_t before_draws = 0;
@@ -83,6 +85,7 @@ class DepthSource {
     VkImage camera_depth{};
     VkOffset2D camera_origin{};
     uint64_t camera_call = 0, camera_pass = 0;
+    motion_policy::JitterUse raster;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint32_t source_samples = 0;
     DepthProbe::Attempt attempt{};
@@ -110,6 +113,7 @@ class DepthSource {
     VkCommandPool pool{};
     bool foreign_replay = false, simultaneous = false, early_signal = false;
     Pass pass{}, motion{};
+    std::shared_ptr<scene::raster::Recording> raster;
     uint64_t camera_epoch = 0;
     // A LOAD pass can contribute to the same surviving depth as earlier draws in this recording.
     std::unordered_map<uint64_t, uint64_t> camera_segments;
@@ -424,6 +428,7 @@ class DepthSource {
 
   void Stop() {
     camera.Stop();
+    raster_pipelines.Enable(false);
     need_seal_.store(false, std::memory_order_release);
     active_.store(false, std::memory_order_release);
     target_ = queue_ = 0;
@@ -438,6 +443,7 @@ class DepthSource {
  public:
   std::atomic_bool attached{false};
   CameraInputs camera;
+  scene::raster::Pipelines raster_pipelines;
 
   void Bind(VkDevice device, VkPhysicalDevice physical, const VkDeviceCreateInfo& info, PFN_vkGetDeviceProcAddr proc,
             PFN_vkGetPhysicalDeviceMemoryProperties memory, PFN_vkGetPhysicalDeviceProperties2 properties,
@@ -485,6 +491,7 @@ class DepthSource {
 #endif
     if (target_) {
       acquisitions_.emplace(chain, index);
+      if (chain == target_) census_.Back();
       if (chain != target_) {
         interval_.submitted.clear();
         camera.Finish(extent_);
@@ -544,7 +551,8 @@ class DepthSource {
   } catch (...) { return false; }
 #endif
 
-  bool Request(DepthRequest& request, MotionCandidate* motion = nullptr, SceneProjection* projection = nullptr) noexcept try {
+  bool Request(DepthRequest& request, MotionCandidate* motion = nullptr, SceneProjection* projection = nullptr,
+               RasterRequest* raster = nullptr) noexcept try {
     std::lock_guard lock(mutex_);
     if (request.action == DepthRequest::Action::RELEASE) {
       if (!request.lease) return false;
@@ -571,6 +579,8 @@ class DepthSource {
       if (request.chain == target_) Stop();
       return false;
     }
+    const bool move = raster && request.needed && (raster->flags & RasterRequest::MOVE);
+    if (raster) raster->jitter_u = raster->jitter_v = 0.f;
     if (request.chain != target_ || request.queue != queue_
         || request.width != extent_.width || request.height != extent_.height) {
       Stop();
@@ -579,6 +589,8 @@ class DepthSource {
       interval_.serial = ++serial_;
       extent_ = {request.width, request.height};
       census_.Advance(extent_, false);
+      raster_pipelines.Enable(move);
+      census_.PlanRaster(raster_pipelines.Active(), false, false);
       want_depth_ = request.needed != 0;
       want_motion_ = motion != nullptr;
       camera.Configure(device_, projection && want_depth_, extent_);
@@ -595,6 +607,8 @@ class DepthSource {
     ++motion_frame_;
     auto submitted = std::exchange(interval_.submitted, {});
     if (!unambiguous || (!acquired && (!acquisitions_.empty() || submitted.empty()))) {
+      raster_pipelines.Enable(false);
+      census_.PlanRaster(false, false, false);
       camera.Finish(extent_);
       return false;
     }
@@ -646,6 +660,13 @@ class DepthSource {
     const auto camera_pass = (best ? best->camera_pass : 0);
     camera.Finish(extent_, (camera_pass ? best->camera_depth : VK_NULL_HANDLE), camera_pass);
     census_.Advance(extent_, false, uses);
+    raster_pipelines.Enable(move);
+    census_.PlanRaster(raster_pipelines.Active(), false, best && best->raster.Mixed());
+    if (raster && best && best->raster.step && !best->raster.Mixed()) {
+      const auto offset = motion_policy::JitterOf(best->raster.step);
+      raster->jitter_u = offset.x / best->use.extent.width;
+      raster->jitter_v = offset.y / best->use.extent.height;
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     stats_.submitted += static_cast<uint32_t>(uses.size());
     if (best) {
@@ -688,7 +709,7 @@ class DepthSource {
       }
     }
     request.buffer = std::bit_cast<uint64_t>(best->plane->buffer);
-    request.generation = best->use.key;
+    request.generation = census_.Identity(best->use.key);
     request.lease = best->plane->lease = next_id_.fetch_add(1, std::memory_order_relaxed);
     return true;
   } catch (...) { return false; }
@@ -1069,13 +1090,14 @@ class DepthSource {
         ? scene::NativeDepthAttachmentFinal(a.format, v.format, a.final_layout, v.range, a.separate_stencil, true).aspects
         : v.range.aspectMask;
     if (!scene::AttachmentDepthLayout(a.format, a.final_layout, aspects)) return;
-    pass = {.use = {.key = image.key, .extent = area.extent}, .image = v.image, .format = a.format,
+    pass = {.use = {.key = image.key, .extent = area.extent, .format = a.format}, .image = v.image, .format = a.format,
         .layout = a.final_layout, .aspects = aspects, .origin = area.offset, .frame = interval,
         .samples = image.samples, .image_extent = {image.extent.width, image.extent.height},
 #if defined(NR_NEXUS_DEV_CONTROL)
         .before = pass.before,
 #endif
     };
+    pass.offset = census_.BeginRaster(pass.use.key);
     if (watching) {
       auto& segment = segments[pass.use.key];
       segment = vk_camera::PassBegins(command, pass.image, area.extent.width, area.extent.height,
@@ -1119,6 +1141,7 @@ class DepthSource {
     if (pass.use.draws) {
       Observe(*it->second, pass.frame, {.use = pass.use, .format = pass.format});
       pass.use.draws = 0;
+      pass.use.jitter = {};
     }
     // With a LOAD, the clear can discard previous geometry even if nothing
     // has drawn in this render pass yet.
@@ -1169,25 +1192,58 @@ class DepthSource {
 
   // Recording itself has Vulkan's external command-buffer synchronization.
   // Hold only a weak TLS cache so free and pool reset can retire every use.
-  void Count(VkCommandBuffer command, uint32_t draws) {
-    if (!active_.load(std::memory_order_acquire) || !draws) return;
+  std::shared_ptr<Recording> RecordingOf(VkCommandBuffer command) {
     thread_local VkCommandBuffer previous{};
     thread_local std::weak_ptr<Recording> cached;
     auto record = command == previous ? cached.lock() : nullptr;
     if (!record) {
       std::lock_guard lock(mutex_);
       const auto it = recordings_.find(command);
-      if (it == recordings_.end()) return;
+      if (it == recordings_.end()) return {};
       record = it->second;
       cached = record;
       previous = command;
     }
+    return record;
+  }
+
+  scene::raster::Recording* Raster(VkCommandBuffer command) {
+    if (!raster_pipelines.Active()) return nullptr;
+    const auto record = RecordingOf(command);
+    if (!record) return nullptr;
+    if (!record->raster) record->raster = std::make_shared<scene::raster::Recording>();
+    return record->raster.get();
+  }
+
+  void PipelineBound(VkCommandBuffer command, VkPipelineBindPoint point, VkPipeline pipeline) {
+    if (point != VK_PIPELINE_BIND_POINT_GRAPHICS) return;
+    if (auto* raster = Raster(command)) raster->pipeline = raster_pipelines.Bits(pipeline);
+  }
+
+  void DepthTest(VkCommandBuffer command, VkBool32 enabled) {
+    if (auto* raster = Raster(command)) raster->depth_test = enabled != 0;
+  }
+
+  void DepthCompare(VkCommandBuffer command, VkCompareOp op) {
+    if (auto* raster = Raster(command)) raster->any_depth = motion_policy::AnyDepth(op);
+  }
+
+  void Count(VkCommandBuffer command, uint32_t draws) {
+    if (!active_.load(std::memory_order_acquire) || !draws) return;
+    const auto record = RecordingOf(command);
+    if (!record) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
     record->trace.draws += draws;
     if (record->pass.before) record->pass.before_draws += draws;
 #endif
     if (record->pass.image) {
       record->pass.use.draws += draws;
+      auto& pass = record->pass;
+      if (pass.offset) {
+        if (!record->raster) pass.use.jitter.Add(0, draws, pass.offset);
+        else record->raster->Drawing(command, pass.use.extent, raster_pipelines.Active() ? pass.offset : 0,
+                                     draws, pass.use.jitter);
+      }
       if (record->camera_epoch && record->camera_epoch == camera.Epoch()) vk_camera::Drawn(command, draws);
     }
     if (record->motion.image) record->motion.use.draws += draws;
@@ -1204,6 +1260,11 @@ class DepthSource {
 
   template <typename... Rest>
   void EndPass(VkCommandBuffer command, Rest...) {
+    // An already moved pass may straddle a disable. Restore the application's
+    // exact viewport even if the next acquire no longer requests observation.
+    if (raster_pipelines.Observed()) {
+      if (const auto record = RecordingOf(command); record && record->raster) record->raster->Put(command, {}, 0);
+    }
     if (!active_.load(std::memory_order_acquire)) return;
     std::lock_guard lock(mutex_);
     const auto it = recordings_.find(command);
@@ -1257,7 +1318,7 @@ class DepthSource {
     if (copy.wanted && copy.reversed) ++stats_.directed;
 #endif
     auto& observed = Observe(recording, pass.frame, {.use = pass.use, .format = pass.format,
-        .draws = copy.draws, .reversed = copy.reversed});
+        .draws = copy.draws, .reversed = copy.reversed, .raster = copy.jitter});
     if (copy.wanted) {
       record_snapshot(pass, observed);
 #if defined(NR_NEXUS_DEV_CONTROL)

@@ -22,6 +22,7 @@
 #include "../temporal/vk_native_depth_layout.hpp"
 #include "../temporal/vk_native_render_pass_depth.hpp"
 #include "../temporal/vk_attachment_depth.hpp"
+#include "../temporal/vk_raster.hpp"
 #include "../temporal/vk_estimator.hpp"
 
 namespace {
@@ -67,6 +68,132 @@ static_assert(!AttachmentDepthLayout(VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_LAYOU
 static_assert(AttachmentDepthLayout(VK_FORMAT_D16_UNORM, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, kDepth));
 static_assert(AttachmentDepthLayout(VK_FORMAT_D32_SFLOAT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, kDepth));
 static_assert(!AttachmentDepthLayout(VK_FORMAT_D32_SFLOAT, VK_IMAGE_LAYOUT_UNDEFINED, kDepth));
+
+// Policy cases from RenoDX MFG Unlock 069406c5 vulkan_observer_tests.cpp.
+// Copyright (c) 2026 ImDreamt and Michael Robles, MIT.
+void CheckDxvkRaster() {
+  using namespace ::scene_feed::vulkan_observer;
+  const auto check = [](bool ok) {
+    if (!ok) throw std::runtime_error("DXVK depth rotation or viewport jitter mismatch");
+  };
+  {
+    using Use = ::scene_feed::live_policy::DepthUse;
+    TargetsInTurn turns;
+    // One target, and a second drawn into in every frame: no turns.
+    for (int i = 0; i < 40; ++i) {
+      const Use uses[] = {{1, 500}, {2, uint32_t(i % 2 ? 600 : 400)}};
+      turns.Update(uses, 2, 1);
+      check(!turns.Count());
+    }
+    // In turns, with a few draws into the one that rests and part of the next frame counted already.
+    for (int i = 0; i < 40; ++i) {
+      const Use uses[] = {{uint64_t(1 + i % 2), 1100}, {uint64_t(2 - i % 2), uint32_t(i % 3 ? 11 : 200)}};
+      turns.Update(uses, 2, 1);
+      if (i > 20) check(turns.Count() == 2 && turns.Has(1) && turns.Has(2) && !turns.Has(3) && !turns.Has(0) && turns.Name() == 1);
+    }
+    // One of them stays: over, within a few frames.
+    for (int i = 0; i < 20; ++i) {
+      const Use uses[] = {{2, 1100}};
+      turns.Update(uses, 1, 2);
+    }
+    check(!turns.Count() && !turns.Name());
+    // The scene moves once: no turns.
+    for (int i = 0; i < 40; ++i) {
+      const Use uses[] = {{uint64_t(i < 20 ? 2 : 3), 900}};
+      turns.Update(uses, 1, 2);
+      check(!turns.Count());
+    }
+  }
+  {
+    check(!JitterOf(0).x && !JitterOf(0).y);
+    for (uint32_t step = 1; step <= kJitterSteps; ++step) {
+      const auto offset = JitterOf(step);
+      check((offset.x || offset.y) && std::fabs(offset.x) < 0.5f && std::fabs(offset.y) < 0.5f);
+    }
+    // The scene's draws: compared with the depth, by the pipeline or by what was set last.
+    check(ComparesDepth(eDepthTest, false, true) && !ComparesDepth(0, true, false) && !ComparesDepth(eDepthTest | eAnyDepth, true, false));
+    check(ComparesDepth(eDynamicTest, true, false) && !ComparesDepth(eDynamicTest | eDepthTest, false, false));
+    check(!ComparesDepth(eDepthTest | eDynamicCompare, true, true) && ComparesDepth(eDepthTest | eDynamicCompare | eAnyDepth, true, false));
+    // Y up as Vulkan writes it, DXVK's half a pixel, and what is not the whole target.
+    check(CoversTarget(0, 0, 1280, 720, 1280, 720) && CoversTarget(0.5f, 720.5f, 1280, -720, 1280, 720));
+    check(!CoversTarget(0, 0, 640, 720, 1280, 720) && !CoversTarget(640, 720, 1280, -720, 1280, 720) && !CoversTarget(0, 720, 1280, 720, 1280, 720));
+    JitterUse use;
+    use.Add(0, 3, 2);
+    check(!use.Mixed() && !use.step);
+    use.Add(100, 0, 2);
+    check(!use.Mixed() && use.step == 2);
+    use.Add(0, 60, 2);
+    check(use.Mixed());
+    use = {};
+    use.Add(100, 0, 2);
+    use.Add(1, 0, 3);
+    check(use.Mixed());
+    // One step a frame, by the pass into the window's image: a second run of the scene's depth keeps the offset.
+    FrameStep step;
+    check(step.Take() && !step.Take());
+    for (int frame = 0; frame < 20; ++frame) {
+      step.Back();
+      step.Back();
+      step.Present();
+      check(step.Take() && !step.Take());
+    }
+    // Presents of frames recorded before do not start one in the middle; without such a pass they do.
+    for (int present = 0; present < 3; ++present) step.Present();
+    check(!step.Take());
+    for (uint32_t present = 0; present <= FrameStep::kWithout; ++present) step.Present();
+    check(step.Take() && !step.Take());
+    step.Present();
+    check(step.Take());
+  }
+
+  AttachmentDepthCensus census;
+  constexpr VkExtent2D extent{1280, 720};
+  census.Advance(extent, false);
+  for (uint64_t i = 0; i < 20; ++i) {
+    const AttachmentDepthUse active{.key = 1 + i % 2, .extent = extent, .draws = 520, .clear = 0.f, .format = VK_FORMAT_D32_SFLOAT};
+    census.Advance(extent, false, std::span{&active, 1});
+  }
+  check(census.Selected(1) && census.Selected(2) && census.Identity(2) == census.Identity(1));
+  check(!census.BeginRaster(2));
+  census.PlanRaster(true, true, false);
+  check(!census.BeginRaster(2));
+  census.PlanRaster(true, false, false);
+  const auto phase = census.BeginRaster(2);
+  check(phase == 1 && census.BeginRaster(2) == phase);
+  raster::Recording recording;
+  struct Trace {
+    uint32_t sets = 0;
+    VkViewport main{}, inset{};
+  } trace;
+  const auto command = reinterpret_cast<VkCommandBuffer>(&trace);
+  const auto set = +[](VkCommandBuffer cmd, uint32_t count, const VkViewport* values) {
+    if (count != 2) throw std::runtime_error("viewport count changed");
+    auto& result = *reinterpret_cast<Trace*>(cmd);
+    ++result.sets;
+    result.main = values[0];
+    result.inset = values[1];
+  };
+  constexpr VkViewport values[] = {{.5f, 720.5f, 1280.f, -720.f, 0.f, 1.f}, {20.f, 400.f, 200.f, -200.f, 0.f, 1.f}};
+  recording.Viewports(0, 2, values, nullptr, set);
+  AttachmentDepthUse draw{.key = 2, .extent = extent, .draws = 480, .clear = 0.f, .format = VK_FORMAT_D32_SFLOAT};
+  recording.Drawing(command, extent, phase, 400, draw.jitter);
+  recording.Drawing(command, extent, phase, 80, draw.jitter);
+  const auto jitter = JitterOf(phase);
+  check(trace.sets == 1 && trace.main.x == values[0].x + jitter.x && trace.main.y == values[0].y + jitter.y
+        && trace.inset.x == values[1].x && trace.inset.y == values[1].y);
+  recording.pipeline = eDynamicTest | eDynamicCompare | eDynamicViewportCount;
+  recording.any_depth = true;
+  recording.Drawing(command, extent, phase, 40, draw.jitter);
+  check(trace.sets == 2 && trace.main.x == values[0].x && trace.main.y == values[0].y);
+  const auto copy = census.End(draw);
+  check(copy.wanted && copy.jitter.step == phase && !copy.jitter.Mixed() && copy.jitter.moved == 480);
+  census.Back();
+  check(census.BeginRaster(1) == 2);
+  census.PlanRaster(false, false, false);
+  check(!census.BeginRaster(1));
+  census.Forget(2);
+  check(!census.Selected(2));
+}
 
 void CheckAttachmentDepthCensus() {
   AttachmentDepthCensus census;
@@ -267,6 +394,7 @@ int wmain(int argument_count, wchar_t** arguments) {
   try {
     CheckNativeDepthBarrierLifetime();
     CheckAttachmentDepthCensus();
+    CheckDxvkRaster();
     CheckDirectPresentWait();
     CheckMfgWindowTeardown();
     namespace scene = renodx::addons::dlss5::scene_feed;

@@ -843,7 +843,10 @@ int Run(Session* session) {
       InterlockedExchange(&session->motion_requested, motion);
       InterlockedExchange(&session->camera_requested, scene.camera_requested && demand != DepthDemand::NONE);
       InterlockedExchange(&session->depth_requested, static_cast<LONG>(demand));
-      if (discover) InterlockedExchange(&session->discover_requested, TRUE);
+      if (discover) {
+        const bool move = route.api == Api::VULKAN && demand != DepthDemand::NONE && scene.raster_requested;
+        InterlockedExchange(&session->discover_requested, TRUE | (move ? Session::MOVE_VIEWPORT : 0));
+      }
     } else {
       hr = direct_writer.Submit(addon, chain.Get(), identity, present);
     }

@@ -57,6 +57,7 @@
 #include "temporal/vk_native_depth_layout.hpp"
 #include "temporal/vk_native_render_pass_depth.hpp"
 #include "temporal/vk_attachment_depth.hpp"
+#include "temporal/vk_raster.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -1684,6 +1685,7 @@ struct __declspec(uuid("6a3f1e52-8c1d-4b7e-9f2a-5d0c3b4e7a91")) ComputeShadow {
   };
   std::unordered_map<uint64_t, ImageState> image_states;
   temporal_backend::vulkan::NativeDepthPassState native_depth_pass;
+  std::shared_ptr<raster::Recording> raster_commands;
   struct AttachmentDepthPass {
     VkImage image = VK_NULL_HANDLE;
     reshade::api::resource_view view{};
@@ -1694,6 +1696,8 @@ struct __declspec(uuid("6a3f1e52-8c1d-4b7e-9f2a-5d0c3b4e7a91")) ComputeShadow {
     uint32_t first_draw = 0;
     std::optional<float> clear;
     bool camera = false;
+    uint32_t offset = 0;
+    ::scene_feed::vulkan_observer::JitterUse jitter;
   } attachment_depth_pass, attachment_motion_pass;
   uint32_t attachment_depth_draws = 0;
   std::shared_ptr<GuideSubmitProof> attachment_depth_recording;
@@ -1715,6 +1719,21 @@ inline ComputeShadow* Shadow(reshade::api::command_list* cmd_list) {
   return shadow != nullptr ? shadow : cmd_list->create_private_data<ComputeShadow>();
 }
 
+
+inline raster::Recording* RasterRecording(VkCommandBuffer commands, VkPipeline pipeline) noexcept try {
+  if (!raster_observing.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return nullptr;
+  std::shared_lock lock(command_lists_mutex);
+  const auto entry = command_lists.find(commands);
+  if (entry == command_lists.end()) return nullptr;
+  auto* shadow = Shadow(entry->second.list);
+  if (!shadow) return nullptr;
+  if (!shadow->raster_commands) shadow->raster_commands = std::make_shared<raster::Recording>();
+  if (pipeline) {
+    const auto owner = NativeWsiDeviceFor(reinterpret_cast<VkDevice>(entry->second.device->get_native()));
+    if (owner) shadow->raster_commands->pipeline = owner->raster_pipelines.Bits(pipeline);
+  }
+  return shadow->raster_commands.get();
+} catch (...) { return nullptr; }
 
 inline bool CameraRecording(VkCommandBuffer commands) {
   std::shared_lock lock(command_lists_mutex);
@@ -1791,6 +1810,9 @@ inline bool WantsAttachmentDepth() {
 }
 
 inline void UpdateAttachmentDepthObservation() {
+  raster_observing.store(std::ranges::any_of(attachment_depth_windows, [](const auto& entry) {
+    return entry.second.census.Moving();
+  }), std::memory_order_relaxed);
   attachment_depth_observing_configuration.store(configuration_generation.load(std::memory_order_relaxed),
                                                    std::memory_order_relaxed);
   attachment_depth_observing.store(std::ranges::any_of(attachment_depth_windows, [](const auto& entry) {
@@ -1799,7 +1821,8 @@ inline void UpdateAttachmentDepthObservation() {
 }
 
 inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& owner, VkExtent2D extent,
-                                         uint64_t acquire, bool wanted, bool sdk_depth_fed, bool want_motion = false) noexcept try {
+                                         uint64_t acquire, bool wanted, bool sdk_depth_fed, bool want_motion = false,
+                                         bool delivered_sr = false, bool game_jitter = false, bool mixed = false) noexcept try {
   if (!owner.device || !owner.generation || !acquire) return;
   const auto key = std::pair{owner.device, owner.generation};
   std::scoped_lock lock(attachment_depth_mutex);
@@ -1852,6 +1875,7 @@ inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& 
   }
   for (auto& [image, velocity] : state.velocities) velocity.copy.Present();
   state.census.Advance(extent, sdk_depth_fed, submitted);
+  state.census.PlanRaster(delivered_sr && !sdk_depth_fed && raster::OnDxvk(), game_jitter, mixed);
 #if defined(NR_NEXUS_DEV_CONTROL)
   state.dev_accepted_acquire = acquire;
   state.dev_submitted_uses = submitted.size();
@@ -1902,15 +1926,22 @@ inline bool OnAttachmentDepthCleared(reshade::api::command_list* list, reshade::
   if (count == 0 || full_area) {
     pass.clear = *depth;
     pass.first_draw = shadow->attachment_depth_draws;
+    pass.jitter = {};
   }
   return false;
 }
 
-inline void AttachmentDepthDraw(reshade::api::command_list* list, uint32_t count) {
+inline void AttachmentDepthDraw(reshade::api::command_list* list, uint32_t count, bool secondary = false) {
   if (!count || !attachment_depth_observing.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return;
   if (attachment_depth_observing_configuration.load(std::memory_order_relaxed)
       != configuration_generation.load(std::memory_order_relaxed)) return;
   if (auto* shadow = list->get_private_data<ComputeShadow>()) {
+    auto& pass = shadow->attachment_depth_pass;
+    if (pass.offset) {
+      if (secondary || !shadow->raster_commands) pass.jitter.Add(0, count, pass.offset);
+      else shadow->raster_commands->Drawing(reinterpret_cast<VkCommandBuffer>(list->get_native()),
+                                             pass.area.extent, pass.offset, count, pass.jitter);
+    }
     if (shadow->attachment_depth_pass.camera && WatchCamera())
       camera_vk::Drawn(reinterpret_cast<VkCommandBuffer>(list->get_native()), count);
     shadow->attachment_depth_draws += std::min(count, UINT32_MAX - shadow->attachment_depth_draws);
@@ -1947,7 +1978,16 @@ inline void SelectVelocityAttachment(ComputeShadow& shadow, const NativeDepthPas
   if (cleared) current.clear = 0.f;
 }
 
-inline void StartDepthCamera(VkDevice device, VkCommandBuffer commands, ComputeShadow::AttachmentDepthPass& pass) {
+inline void StartDepthObservation(VkDevice device, VkCommandBuffer commands, ComputeShadow::AttachmentDepthPass& pass) {
+  if (pass.image && raster_observing.load(std::memory_order_relaxed) && EffectiveNativeDlaaEnabled()) {
+    std::scoped_lock lock(attachment_depth_mutex);
+    for (auto& [owner, state] : attachment_depth_windows) {
+      if (owner.first != device || state.discovery_generation != scene_feed::Generation()
+          || state.configuration != configuration_generation.load()) continue;
+      pass.offset = state.census.BeginRaster(reinterpret_cast<uint64_t>(pass.image));
+      if (pass.offset) break;
+    }
+  }
   if (!pass.image || !WatchCamera() || !camera_vk::Owns(device)) return;
   pass.camera = camera_vk::PassBegins(commands, pass.image, pass.area.extent.width, pass.area.extent.height) != 0;
 }
@@ -1979,7 +2019,7 @@ inline void BeginDynamicAttachments(VkCommandBuffer commands, const VkRenderingI
         pass = {.image = v.image, .view = {reinterpret_cast<uint64_t>(z->imageView)}, .format = v.format,
                 .range = v.range, .layout = z->imageLayout, .area = area, .first_draw = shadow->attachment_depth_draws};
         if (!resumed && z->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) pass.clear = z->clearValue.depthStencil.depth;
-        StartDepthCamera(device, commands, pass);
+        StartDepthObservation(device, commands, pass);
       }
     }
   }
@@ -2156,13 +2196,14 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo
       if (a.load == VK_ATTACHMENT_LOAD_OP_CLEAR && info.pClearValues && a.index < info.clearValueCount) {
         candidate.clear = info.pClearValues[a.index].depthStencil.depth;
       }
-      StartDepthCamera(dev, commands, candidate);
+      StartDepthObservation(dev, commands, candidate);
     }
   }
 } catch (...) {
 }
 inline void EndNativeDepthPass(VkCommandBuffer commands) try {
   ComputeShadow::AttachmentDepthPass pass, velocity;
+  std::shared_ptr<raster::Recording> restore;
   uint32_t total = 0;
   {
     std::shared_lock lists(command_lists_mutex);
@@ -2175,9 +2216,11 @@ inline void EndNativeDepthPass(VkCommandBuffer commands) try {
 #endif
     shadow->native_depth_pass.End();
     pass = std::exchange(shadow->attachment_depth_pass, {});
+    if (pass.offset) restore = shadow->raster_commands;
     velocity = std::exchange(shadow->attachment_motion_pass, {});
     total = shadow->attachment_depth_draws;
   }
+  if (restore) restore->Put(commands, {}, 0);
   if (pass.camera) camera_vk::PassEnds(commands);
   if ((!pass.image && !velocity.image) || !WantsAttachmentDepth()) return;
   for (const auto* field : {&pass, &velocity}) {
@@ -2185,7 +2228,7 @@ inline void EndNativeDepthPass(VkCommandBuffer commands) try {
     const auto draws = total - field->first_draw;
     if (!draws && !field->clear) continue;
     const AttachmentDepthUse use{.key = reinterpret_cast<uint64_t>(field->image), .extent = field->area.extent,
-                                 .draws = draws, .clear = field->clear};
+                                 .draws = draws, .clear = field->clear, .format = field->format, .jitter = field->jitter};
     RecordAttachmentDepth(commands, field->image, field->format, field->range, field->layout, field->area, std::nullopt, 0, &use);
   }
 } catch (...) {
@@ -2419,7 +2462,7 @@ inline void OnExecuteSecondaryImageStates(reshade::api::command_list* cmd_list,
   for (const auto& [image, state] : recorded->image_states) primary->image_states[image] = state;
   if ((primary->attachment_depth_pass.image || primary->attachment_motion_pass.image)
       && attachment_depth_observing.load(std::memory_order_relaxed)) {
-    AttachmentDepthDraw(cmd_list, recorded->attachment_depth_draws);
+    AttachmentDepthDraw(cmd_list, recorded->attachment_depth_draws, true);
   }
 }
 
@@ -2911,6 +2954,7 @@ inline void ConfirmRecordingReset(VkCommandBuffer buffer, bool one_time = false)
       recording = found->second.list;
       if (auto* shadow = Shadow(recording)) {
         shadow->one_time_submit = one_time;
+        shadow->raster_commands.reset();
       }
     }
   }

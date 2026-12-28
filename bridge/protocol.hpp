@@ -217,6 +217,9 @@ struct alignas(64) Session {
   // The carrier withdraws discovery before clearing the individual requests.
   // A legacy precision preference cannot keep an observer running on its own.
   bool RequestedScene() const noexcept { return discover_requested != 0; }
+  // One atomic field withdraws both discovery and the optional DXVK offset.
+  static constexpr LONG MOVE_VIEWPORT = 2;
+  bool RequestedRaster() const noexcept { return (discover_requested & MOVE_VIEWPORT) != 0; }
   bool RequestedMotion() const noexcept { return RequestedScene() && motion_requested != 0; }
   bool RequestedCamera() const noexcept { return RequestedScene() && camera_requested != 0; }
   DepthDemand RequestedDepth() const noexcept {

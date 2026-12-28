@@ -69,6 +69,17 @@ struct CameraRequest {
 static_assert(sizeof(CameraRequest) == 256 && offsetof(CameraRequest, scene) == 0
               && std::is_standard_layout_v<CameraRequest> && std::is_trivially_copyable_v<CameraRequest>);
 
+// Optional suffix of the same in-process query. The returned offset is
+// normalized by the game viewport before a depth export can resize it.
+struct RasterRequest {
+  CameraRequest view;
+  enum Flag : uint32_t { CAMERA = 1, MOVE = 2 };
+  uint32_t flags = 0;
+  float jitter_u = 0.f, jitter_v = 0.f;
+};
+static_assert(sizeof(RasterRequest) == 272 && offsetof(RasterRequest, view) == 0
+              && std::is_standard_layout_v<RasterRequest> && std::is_trivially_copyable_v<RasterRequest>);
+
 #if defined(NR_NEXUS_DEV_CONTROL)
 // Read-only, opt-in query. The 80-byte source and release calls stay unchanged.
 struct DepthProbe {

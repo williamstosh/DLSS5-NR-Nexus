@@ -120,6 +120,7 @@ struct PresentNativeRecording {
   VkImage camera_depth = VK_NULL_HANDLE;
   VkOffset2D camera_origin{};
   uint32_t depth_draws = 0;
+  bool raster_mixed = false;
 
   // Each registered region already covers the whole window. An atlas can
   // contain more than one such region of the same size.
@@ -198,6 +199,11 @@ inline void FillAttachmentDepth(const PresentSlot& slot, vulkan_backend::NativeG
     native.depth_inverted = best->guides.depth_inverted;
     native.depth_source = scene_feed::Source::DISCOVERED;
     native.camera = best->guides.camera;
+    if (!native.jitter_known && best->guides.jitter_known) {
+      native.jitter_known = true;
+      native.jitter_u = best->guides.jitter_u;
+      native.jitter_v = best->guides.jitter_v;
+    }
   }
 }
 
@@ -243,9 +249,11 @@ inline vulkan_backend::NativeGuides SubmittedOutputGuides(const PresentSlot& slo
       native.motion_to_uv_x = fields.motion_to_uv_x;
       native.motion_to_uv_y = fields.motion_to_uv_y;
       native.motion_jittered = fields.motion_jittered;
-      native.jitter_known = fields.jitter_known;
-      native.jitter_u = fields.jitter_u;
-      native.jitter_v = fields.jitter_v;
+      if (fields.jitter_known) {
+        native.jitter_known = true;
+        native.jitter_u = fields.jitter_u;
+        native.jitter_v = fields.jitter_v;
+      }
       motion = submitted;
     }
     if (submitted > depth && fields.depth.buffer) {
@@ -2224,14 +2232,17 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   const auto& fg_input = receipt.dx12;
   uint64_t depth_acquire = 0;
   bool attachment_depth_wanted = false, sdk_depth_fed = false, seek_motion = false;
+  bool game_jitter = false, raster_mixed = false;
   const auto accept_look = [&](VkResult result, bool complete_base = true) {
     if (!game_sr && !prepared.look_delivery && !depth_acquire) return result;
     const bool batch_accepted = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
     const auto accepted = (batch_accepted && request.pResults != nullptr ? request.pResults[0] : result);
     const bool delivered = complete_base && (accepted == VK_SUCCESS || accepted == VK_SUBOPTIMAL_KHR);
     if (prepared.look_delivery) prepared.look_delivery->Resolve(delivered);
-    if (delivered && depth_acquire) {
-      AdvanceAttachmentDepthFrame(window->identity, window->extent, depth_acquire, attachment_depth_wanted, sdk_depth_fed, seek_motion);
+    if (depth_acquire) {
+      const bool ran = delivered && prepared.dlaa && prepared.dlaa->submitted_rgb && !game_sr;
+      AdvanceAttachmentDepthFrame(window->identity, window->extent, depth_acquire, delivered && attachment_depth_wanted,
+                                  sdk_depth_fed, seek_motion, ran, game_jitter, raster_mixed);
     }
     if (game_sr && delivered) {
       std::unique_lock lock(window->native_guides_mutex);
@@ -2332,6 +2343,8 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
         const auto* active = SubmittedSrOutput(slot);
         const auto submitted = active ? SubmittedOutputGuides(slot, *active) : vulkan_backend::NativeGuides{};
         sdk_depth_fed = submitted.depth.buffer && submitted.depth_source == scene_feed::Source::GAME;
+        game_jitter = submitted.jitter_known;
+        if (const auto* snapshot = SubmittedAttachment(slot, false)) raster_mixed = snapshot->raster_mixed;
         seek_motion = !submitted.HasMotion() && !PreferEstimatedMotion();
       }
     }
@@ -2511,6 +2524,13 @@ inline VkResult AcquireTemporalImage(PresentWindow* window, uint64_t timeout, Vk
     {
       std::unique_lock lock(window->native_guides_mutex);
       slot.acquire_id = ++window->acquisitions;
+      // Our WSI already tracks the window image at acquire. Use that same
+      // boundary for FrameStep instead of observing unrelated color draws.
+      if (raster_observing.load(std::memory_order_relaxed) && scene_feed::Enabled()) {
+        std::scoped_lock census_lock(attachment_depth_mutex);
+        const auto at = attachment_depth_windows.find({window->identity.device, window->identity.generation});
+        if (at != attachment_depth_windows.end()) at->second.census.Back();
+      }
       slot.mixed_transfers.clear();
     }
     if ((slot.delivered == VK_NULL_HANDLE || slot.gate == VK_NULL_HANDLE) && window->module != nullptr) {

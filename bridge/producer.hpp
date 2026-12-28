@@ -339,6 +339,9 @@ class Producer {
   bool RequestedCamera() const noexcept {
     return channel_ && channel_->session->RequestedCamera();
   }
+  bool RequestedRaster() const noexcept {
+    return channel_ && channel_->session->RequestedRaster();
+  }
   struct DepthTicket {
     uint64_t generation = 0, sequence = 0;
   };
@@ -478,11 +481,22 @@ class Producer {
   }
 
   bool Publish12(const CaptureSlot& slot, uint64_t source_generation, bool reversed, DXGI_FORMAT format,
-                 uint32_t width, uint32_t height, uint64_t key, const SceneProjection& camera = {}) {
+                 uint32_t width, uint32_t height, uint64_t key, const SceneProjection& camera = {},
+                 std::array<float, 2> raster = {}) {
     const auto plane = MotionFormatIndex(format);
     const auto candidate = plane < motion_planes_.size()
         ? motion_planes_[plane].Candidate12(slot.index, key, current_.sequence - 1, width, height) : MotionCandidate{};
-    return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed, camera), 0, {}, candidate);
+    SceneFrame fields;
+    if (raster[0] || raster[1]) {
+      // Legacy Vulkan D is already normalized to the entire color slot.
+      // A separately decoded motion plane can have another active region.
+      fields.width = route_.width;
+      fields.height = route_.height;
+      fields.jitter_u = raster[0];
+      fields.jitter_v = raster[1];
+      fields.jitter_known = 1;
+    }
+    return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed, camera), 0, fields, candidate);
   }
 
   bool Publish12(const CaptureSlot& slot) { return Post(slot, 0); }

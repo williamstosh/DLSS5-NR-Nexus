@@ -3,6 +3,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 
@@ -22,6 +23,7 @@ struct VulkanDepth {
   uint64_t generation = 0;
   std::shared_ptr<void> hold;
   SceneProjection camera;
+  std::array<float, 2> raster_jitter_uv{};
 };
 
 // Cropped, unmodified float channels. The consumer must audit the encoding

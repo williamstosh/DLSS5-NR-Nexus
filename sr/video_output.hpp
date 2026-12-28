@@ -430,7 +430,14 @@ class Output final : public temporal_backend::VideoOutputDx12 {
         ++latest_.accepted;
         if (present_sr_ && latest_.carrier.sequence) {
           const auto source = bridge::ReadSourceIdentity();
-          if (source && CarrierFrameFor(*source) == latest_.carrier) latest_.accepted_ns = SteadyNowNs();
+          if (source && CarrierFrameFor(*source) == latest_.carrier) {
+            latest_.accepted_ns = SteadyNowNs();
+            if (scene_feed::Enabled()) {
+              bridge::SceneDelivery* scene = nullptr;
+              bridge::CurrentDepth({source->generation, source->sequence, source->display_epoch}, &scene);
+              if (scene) scene->raster_requested = true;
+            }
+          }
         }
       }
     }

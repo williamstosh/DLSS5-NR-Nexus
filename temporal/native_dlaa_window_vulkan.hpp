@@ -279,6 +279,11 @@ class NativeDlaaWindow {
       return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_no_current_depth"}};
     }
     auto input = Input(source);
+    if (receipt.raster_jitter_uv) {
+      input.jitter = native_dlaa::FrameJitterVk::MEASURED;
+      input.frame.jitter_x = (*receipt.raster_jitter_uv)[0] * source.visible.extent.width;
+      input.frame.jitter_y = (*receipt.raster_jitter_uv)[1] * source.visible.extent.height;
+    }
     const auto color = Color(host, source, &input);
     if (color.result != ResultVk::READY) return {.status = color};
     DlaaWindowCommands::Slot* selected = nullptr;

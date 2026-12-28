@@ -71,6 +71,9 @@ struct Swapchain {
   X(DestroyDescriptorUpdateTemplate, camera.TemplateDestroyed) X(DestroyDescriptorUpdateTemplateKHR, camera.TemplateDestroyed) \
   X(UpdateDescriptorSetWithTemplate, camera.TemplateWritten) X(UpdateDescriptorSetWithTemplateKHR, camera.TemplateWritten) \
   X(CmdBindDescriptorSets, camera.Sets) X(CmdBindDescriptorSets2, camera.Sets2) X(CmdBindDescriptorSets2KHR, camera.Sets2) \
+  X(CreateGraphicsPipelines, raster_pipelines.Created) X(DestroyPipeline, raster_pipelines.Destroyed) \
+  X(CmdBindPipeline, PipelineBound) X(CmdSetDepthTestEnable, DepthTest) X(CmdSetDepthTestEnableEXT, DepthTest) \
+  X(CmdSetDepthCompareOp, DepthCompare) X(CmdSetDepthCompareOpEXT, DepthCompare) \
   X(CmdSetViewport, camera.Viewport) X(CmdSetViewportWithCount, camera.Viewports) X(CmdSetViewportWithCountEXT, camera.Viewports) \
   X(CreateImage, ImageCreated) X(DestroyImage, ImageDestroyed) \
   X(CreateImageView, ViewCreated) X(DestroyImageView, ViewDestroyed) \
@@ -184,6 +187,16 @@ template <>
 inline constexpr bool release_before_dispatch<&DepthDispatch::UnmapMemory2KHR> = true;
 template <>
 inline constexpr bool release_before_dispatch<&DepthDispatch::FreeMemory> = true;
+// Apply the offset before the actual draw, while the pipeline and original
+// viewport state still belong to that draw.
+template <>
+inline constexpr bool release_before_dispatch<&DepthDispatch::CmdDraw> = true;
+template <>
+inline constexpr bool release_before_dispatch<&DepthDispatch::CmdDrawIndexed> = true;
+template <>
+inline constexpr bool release_before_dispatch<&DepthDispatch::CmdDrawIndirect> = true;
+template <>
+inline constexpr bool release_before_dispatch<&DepthDispatch::CmdDrawIndexedIndirect> = true;
 
 template <typename Signature, auto Entry, auto Event>
 struct DepthHook;
@@ -195,7 +208,15 @@ struct DepthHook<R(VKAPI_PTR*)(T, Args...), Entry, Event> {
     [[maybe_unused]] const auto notify = [&] {
       if (!device.depth.attached.load(std::memory_order_acquire)) return;
       if constexpr (!std::is_same_v<T, VkQueue>) {
-        try { Event(device.depth, object, args...); } catch (...) {}
+        try {
+          Event(device.depth, object, args...);
+          using Function = R(VKAPI_PTR*)(T, Args...);
+          if constexpr (std::is_same_v<Function, PFN_vkCmdSetViewport>) {
+            if (auto* raster = device.depth.Raster(object)) raster->Viewports(args..., device.dispatch.*Entry, nullptr);
+          } else if constexpr (std::is_same_v<Function, PFN_vkCmdSetViewportWithCountEXT>) {
+            if (auto* raster = device.depth.Raster(object)) raster->Viewports(0, args..., nullptr, device.dispatch.*Entry);
+          }
+        } catch (...) {}
       }
     };
     if constexpr (std::is_same_v<T, VkQueue>) {
@@ -702,7 +723,8 @@ extern "C" BOOL WINAPI NRNexusVulkanDepthV1(DepthRequest* request, uint32_t size
 #else
   constexpr bool probe = false;
 #endif
-  const bool extended = size == sizeof(CameraRequest);
+  auto* raster = size == sizeof(RasterRequest) ? reinterpret_cast<RasterRequest*>(request) : nullptr;
+  const bool extended = raster || size == sizeof(CameraRequest);
   const bool scene = request && (extended || size == sizeof(SceneRequest)) && request->action == DepthRequest::Action::SEAL;
   if (!request || (size != sizeof(DepthRequest) && !probe && !scene)) return FALSE;
   std::shared_ptr<Device> owner;
@@ -723,9 +745,10 @@ extern "C" BOOL WINAPI NRNexusVulkanDepthV1(DepthRequest* request, uint32_t size
     auto* fields = reinterpret_cast<SceneRequest*>(request);
     fields->supported = 1;
     fields->motion = {};
-    auto* projection = extended ? &reinterpret_cast<CameraRequest*>(fields)->camera : nullptr;
+    const bool camera = raster ? (raster->flags & RasterRequest::CAMERA) != 0 : extended;
+    auto* projection = camera ? &reinterpret_cast<CameraRequest*>(fields)->camera : nullptr;
     if (projection) *projection = {};
-    return owner->depth.Request(*request, fields->motion_needed ? &fields->motion : nullptr, projection);
+    return owner->depth.Request(*request, fields->motion_needed ? &fields->motion : nullptr, projection, raster);
   }
   return owner->depth.Request(*request);
 }

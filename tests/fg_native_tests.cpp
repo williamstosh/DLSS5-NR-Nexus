@@ -7697,6 +7697,14 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                         && std::string_view(status.sr_depth) == (use_depth ? "native" : "fixed_plane")
                         && !lane.EstimatedMotion(delivery) && !lane.scene_motion_context,
                     "Carrier SR shares game guides and estimates only missing motion without stale phase");
+              if (!use_motion && use_depth) {
+                auto phase = delivery;
+                phase.depth_jitter_uv = std::array{.25f / width, -.125f / height};
+                Check(native::video::PresentSr::BindGuides(&phase, status, input)
+                          && input.motion_source == Motion::AMD_ESTIMATED && status.measured_jitter
+                          && input.jitter_x == .25f && input.jitter_y == -.125f,
+                      "Carrier SR keeps the same-frame D phase with estimated M");
+              }
               if (!native_only && use_depth) {
                 CheckCarrierResolve(gpu, submit, delivery, true);
                 CheckCarrierResolve(gpu, submit, delivery, false);

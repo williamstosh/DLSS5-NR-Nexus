@@ -790,7 +790,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         const bool need_depth = sink.RequestedDepth() != bridge::DepthDemand::NONE;
         const bool need_motion = sink.RequestedMotion();
         output->requested_vk = need_depth || need_motion;
-        const auto scene = bridge::depth_vk::SealScene(queue, chain, need_depth, need_motion, sink.RequestedCamera());
+        const auto scene = bridge::depth_vk::SealScene(queue, chain, need_depth, need_motion,
+                                                       sink.RequestedCamera(), sink.RequestedRaster());
         accepted = output->vk.Present(queue, chain, &sink, scene.depth, __vk_bridge_depth, scene.motion);
         output->finish_vk = accepted;
         switch (output->vk.GetRoute()) {

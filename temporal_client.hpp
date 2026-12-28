@@ -720,7 +720,7 @@ struct GuideSubmission {
       // Both phases are in source UVs. Unjittered motion without a measured
       // phase leaves the phase supplied by this frame's depth intact.
       if (scene && scene->fields.jitter_known
-          && (take_motion || (take_depth && scene->fields.has_depth && !frame.native_jitter_known))) {
+          && (take_motion || (take_depth && !frame.native_jitter_known))) {
         frame.native_jitter_known = true;
         frame.native_jitter_u = scene->fields.jitter_u;
         frame.native_jitter_v = scene->fields.jitter_v;

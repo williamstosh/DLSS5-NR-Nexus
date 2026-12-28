@@ -5,6 +5,26 @@
 // per-implementation trampolines. Descriptor metadata has the lifetime
 // of device objects. Draws and mapped reads stop with the last reader.
 struct NativeSceneEvents : bridge::vulkan_wsi::CameraInputs {
+  void Graphics(VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos,
+                const VkAllocationCallbacks* allocator, VkPipeline* pipelines) noexcept try {
+    if (!raster_observing.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return;
+    if (const auto owner = NativeWsiDeviceFor(device)) {
+      owner->raster_pipelines.Enable(true);
+      owner->raster_pipelines.Created(device, cache, count, infos, allocator, pipelines);
+    }
+  } catch (...) {}
+  void PipelineGone(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* allocator) noexcept try {
+    if (const auto owner = NativeWsiDeviceFor(device)) owner->raster_pipelines.Destroyed(device, pipeline, allocator);
+  } catch (...) {}
+  void GraphicsBound(VkCommandBuffer command, VkPipelineBindPoint point, VkPipeline pipeline) {
+    if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) RasterRecording(command, pipeline);
+  }
+  void DepthTest(VkCommandBuffer command, VkBool32 enabled) {
+    if (auto* recording = RasterRecording(command)) recording->depth_test = enabled != 0;
+  }
+  void DepthCompare(VkCommandBuffer command, VkCompareOp op) {
+    if (auto* recording = RasterRecording(command)) recording->any_depth = ::scene_feed::vulkan_observer::AnyDepth(op);
+  }
   void Dynamic(VkCommandBuffer command, const VkRenderingInfo* info) {
     BeginDynamicAttachments(command, info);
   }
@@ -40,8 +60,18 @@ struct SceneEntry<Result(VKAPI_PTR*)(Object, Args...), Event, Name, Before, Rend
     }
     const auto notify = [&] {
       if constexpr (std::is_same_v<Object, VkCommandBuffer>) {
+        // Keep the untouched application viewport for CameraInputs. The
+        // scene offset is applied only when a depth-tested draw follows.
+        using Entry = Result(VKAPI_PTR*)(Object, Args...);
+        if constexpr (std::is_same_v<Entry, PFN_vkCmdSetViewport>) {
+          if (auto* recording = RasterRecording(object)) recording->Viewports(args..., original, nullptr);
+        } else if constexpr (std::is_same_v<Entry, PFN_vkCmdSetViewportWithCountEXT>) {
+          if (auto* recording = RasterRecording(object)) recording->Viewports(0, args..., nullptr, original);
+        }
         if constexpr (Rendering) {
-          if (!scene_feed::Enabled()) return;
+          if constexpr (std::string_view(Name) != "vkCmdEndRendering" && std::string_view(Name) != "vkCmdEndRenderingKHR") {
+            if (!scene_feed::Enabled()) return;
+          }
         } else if (!WatchCamera() || !CameraRecording(object)) return;
       }
       (scene_events.*Event)(object, args...);
@@ -92,6 +122,13 @@ struct SceneEntry<Result(VKAPI_PTR*)(Object, Args...), Event, Name, Before, Rend
   X(CmdBindDescriptorSets, Sets, false, false) \
   X(CmdBindDescriptorSets2, Sets2, false, false) \
   X(CmdBindDescriptorSets2KHR, Sets2, false, false) \
+  X(CreateGraphicsPipelines, Graphics, false, true) \
+  X(DestroyPipeline, PipelineGone, false, true) \
+  X(CmdBindPipeline, GraphicsBound, false, true) \
+  X(CmdSetDepthTestEnable, DepthTest, false, true) \
+  X(CmdSetDepthTestEnableEXT, DepthTest, false, true) \
+  X(CmdSetDepthCompareOp, DepthCompare, false, true) \
+  X(CmdSetDepthCompareOpEXT, DepthCompare, false, true) \
   X(CmdSetViewport, Viewport, false, false) \
   X(CmdSetViewportWithCount, Viewports, false, false) \
   X(CmdSetViewportWithCountEXT, Viewports, false, false) \

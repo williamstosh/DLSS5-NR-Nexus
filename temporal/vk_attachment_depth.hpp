@@ -1,7 +1,8 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
-#include "../third_party/mfg-unlocker/source/native/scene_feed/vulkan_observer_policy.h"
+#include "scene_render_policy.hpp"
+#include "vk_raster_policy.hpp"
 #include "scene_depth_direction.hpp"
 
 #include <algorithm>
@@ -102,6 +103,8 @@ struct AttachmentDepthUse {
   VkExtent2D extent{};
   uint32_t draws = 0;
   std::optional<float> clear;
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  ::scene_feed::vulkan_observer::JitterUse jitter;
 };
 
 // Uses made visible to Advance must belong to successful submissions on the
@@ -122,10 +125,36 @@ class AttachmentDepthCensus {
     return Ready() && ::scene_feed::live_policy::SceneSized(extent.width, extent.height, output_.width, output_.height);
   }
 
+  // Keep real image keys for direction, destruction and submitted copies.
+  // A rotating group shares only the logical scene and history generation.
+  bool Selected(uint64_t key) const noexcept { return key && (key == selected_ || turns_.Has(key)); }
+  uint64_t Identity(uint64_t key) const noexcept { return turns_.Has(key) ? turns_.Name() : key; }
+
+  void PlanRaster(bool delivered, bool game_jitter, bool mixed) noexcept {
+    raster_ = jitter_.Next({.delivered = delivered, .game_jitter = game_jitter}, mixed);
+    if (!raster_) {
+      frame_step_ = {};
+      offset_ = 0;
+    }
+  }
+
+  bool Moving() const noexcept { return raster_ && Ready(); }
+  void Back() noexcept { frame_step_.Back(); }
+
+  uint32_t BeginRaster(uint64_t key) noexcept {
+    if (!Moving() || !Selected(key)) return 0;
+    if (frame_step_.Take()) {
+      offset_ = cycle_++ % ::scene_feed::vulkan_observer::kJitterSteps + 1;
+      for (auto& target : targets_) target.jitter = {};
+    }
+    return offset_;
+  }
+
   struct Copy {
     bool wanted = false;
     std::optional<bool> reversed;
     uint32_t draws = 0;
+    ::scene_feed::vulkan_observer::JitterUse jitter;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint32_t expected = 0, ordinal = 0, segment = 0;
 #endif
@@ -141,6 +170,7 @@ class AttachmentDepthCensus {
     if (!target) return {};
     if (use.clear) {
       target->copy.Clear();
+      target->jitter = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
       target->ordinal = 0;
       ++target->segment;
@@ -150,10 +180,11 @@ class AttachmentDepthCensus {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (use.draws) ++target->ordinal;
 #endif
+    target->jitter.Add(use.jitter.moved, use.jitter.still, use.jitter.step);
     const bool due = target->copy.End(use.draws);
-    if (!due || use.key != selected_) return {};
+    if (!due || !Selected(use.key)) return {};
     return {.wanted = true, .reversed = use.clear ? scene_depth::FromClear(*use.clear, target->reversed) : target->reversed,
-            .draws = target->copy.Draws(),
+            .draws = target->copy.Draws(), .jitter = target->jitter,
 #if defined(NR_NEXUS_DEV_CONTROL)
             .expected = target->copy.Expected(), .ordinal = target->ordinal, .segment = target->segment,
 #endif
@@ -169,6 +200,9 @@ class AttachmentDepthCensus {
     if (sdk_depth_fed) {
       sdk_silence_ = kSdkSilence;
       picker_ = {};
+      turns_ = {};
+      jitter_.Reset();
+      PlanRaster(false, false, false);
       selected_ = 0;
       targets_.clear();
       return;
@@ -185,6 +219,8 @@ class AttachmentDepthCensus {
       auto* target = FindOrAdd(use.key);
       if (!target) continue;
       target->last_submitted = present_;
+      target->extent = use.extent;
+      if (use.format != VK_FORMAT_UNDEFINED) target->format = use.format;
       if (use.clear) target->reversed = scene_depth::FromClear(*use.clear, target->reversed);
       if (!use.draws) continue;
       const auto previous = std::ranges::find(uses, use.key, &::scene_feed::live_policy::DepthUse::key);
@@ -195,6 +231,16 @@ class AttachmentDepthCensus {
       }
     }
     selected_ = picker_.Update(uses.data(), uses.size());
+    frame_step_.Present();
+    // RenoDX follows alternating depth targets only within the picked
+    // scene's dimensions and format. They keep separate copy plans.
+    const auto main = std::ranges::find(targets_, selected_, &Target::key);
+    std::erase_if(uses, [&](const auto& use) {
+      const auto own = std::ranges::find(targets_, use.key, &Target::key);
+      return main == targets_.end() || own == targets_.end() || own->extent.width != main->extent.width
+          || own->extent.height != main->extent.height || own->format != main->format;
+    });
+    turns_.Update(uses.data(), uses.size(), selected_);
     for (auto& target : targets_) {
       target.copy.Present();
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -207,13 +253,16 @@ class AttachmentDepthCensus {
 #endif
     }
     std::erase_if(targets_, [&](const Target& target) {
-      return target.key != selected_ && target.last_submitted + kSdkSilence < present_;
+      if (target.key == selected_ || target.last_submitted + kSdkSilence >= present_) return false;
+      turns_.Forget(target.key);
+      return true;
     });
   }
 
   void Forget(uint64_t key) {
     std::erase_if(targets_, [&](const Target& target) { return target.key == key; });
     picker_.Forget(key);
+    turns_.Forget(key);
     if (selected_ == key) {
       selected_ = 0;
     }
@@ -223,6 +272,9 @@ class AttachmentDepthCensus {
   struct Target {
     uint64_t key = 0;
     ::scene_feed::vulkan_observer::CopyPlan copy{};
+    ::scene_feed::vulkan_observer::JitterUse jitter;
+    VkExtent2D extent{};
+    VkFormat format = VK_FORMAT_UNDEFINED;
     std::optional<bool> reversed;
     uint64_t last_submitted = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -243,6 +295,11 @@ class AttachmentDepthCensus {
   uint32_t sdk_silence_ = 0;
   uint64_t selected_ = 0, present_ = 0;
   ::scene_feed::live_policy::DepthPicker picker_;
+  ::scene_feed::vulkan_observer::TargetsInTurn turns_;
+  ::scene_feed::vulkan_observer::FrameStep frame_step_;
+  scene_feed::render::JitterPlanner jitter_;
+  bool raster_ = false;
+  uint32_t cycle_ = 0, offset_ = 0;
   std::vector<Target> targets_;
 };
 
