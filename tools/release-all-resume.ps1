@@ -213,8 +213,10 @@ function Test-ReleaseAllRunEvidence {
             $identity.softwareOnly -ne $true -or (Get-FileHash -LiteralPath $manifest).Hash -cne $identity.inputsSha256) {
             return $false
         }
-        if ($identity['harness'] -and (Get-FileHash -LiteralPath (Join-Path $Directory 'harness-inputs.json')).Hash -cne
-            $identity.harness.inputsSha256) { return $false }
+        foreach ($component in 'harness','mock') {
+            if ($identity[$component] -and (Get-FileHash -LiteralPath (Join-Path $Directory "$component-inputs.json")).Hash -cne
+                $identity[$component].inputsSha256) { return $false }
+        }
     }
     if ($Suite -ceq 'vulkan-control-mask') {
         return ($record['run'] -ceq 'not_run' -and $record['skip_reason'] -ceq 'software_only_native_gpu_required')

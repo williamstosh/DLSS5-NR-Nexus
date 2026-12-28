@@ -72,6 +72,7 @@ For a local build without a ZIP, the wheel is optional at compile time. To stage
 The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. If the lock changes, run setup with a fresh `-WorkDirectory` and pass its `stage` subfolder to `tools/package.ps1` via `-ReShadePackageDirectory`. Keep companion files in their package layout when testing. The package includes the FG provider. The [DA2 research archive](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/archive/depth-estimation/docs/DEPTH_ESTIMATION_ARCHIVE.md) preserves the retired depth-estimation source and measurements. Current builds do not require the model.
 
 Run software regressions with `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`.
+For controller input isolation and return, use `pwsh ./tools/run-tests.ps1 -Suite ui-controller-input -SoftwareOnly -UiPreview None`. It uses real Win32 Detours with deterministic mock XInput devices, without launching a game or attaching a physical controller. Core CI compares ordinary and DEV results.
 Vulkan tests prepare pinned, SHA-256-checked public headers under `.local/`.
 `SoftwareOnly` compiles this native GPU case without running it; omit that switch
 to execute it. Software tests need no NGX SDK library; explicit native NGX cases
@@ -195,6 +196,7 @@ pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive -NvidiaVfgWheelPath $whee
 准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。锁定输入变化时，可用 `-WorkDirectory` 指定新目录运行准备命令，再通过 `-ReShadePackageDirectory` 将其 `stage` 子目录传给 `tools/package.ps1`。测试时保持包内伴随文件布局。包内含 FG 组件。已退役的 DA2 深度估算源码和实测数据见[研究归档](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/archive/depth-estimation/docs/DEPTH_ESTIMATION_ARCHIVE.md)，当前构建无需准备该模型。
 
 软件回归入口为 `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`。
+手柄输入隔离及归还使用 `pwsh ./tools/run-tests.ps1 -Suite ui-controller-input -SoftwareOnly -UiPreview None`。该离屏测试使用真实 Win32 Detours 及合成 XInput 数据，不启动游戏或连接实体手柄。Core CI 对照普通／DEV 结果。
 Vulkan 测试会在 `.local/` 准备固定且校验 SHA-256 的公开头文件；`SoftwareOnly`
 只编译该原生 GPU 用例，省略此开关才能运行。软件测试不需要 NGX SDK 库，
 显式原生 NGX 用例才需要指定 SDK 库及 Runtime。D3D11 最终 Present 画面回归用例

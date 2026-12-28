@@ -38,7 +38,7 @@ function Get-ReleaseParityBuildContext([string]$SourceRoot, [string]$HostRoot) {
         $dependencies[$dependency.path] = $commit
     }
     $patterns = @('*.hpp','*.h','*.cpp','shaders/*.hlsl','shaders/*.hlsli','shaders/*.slang','shaders/*.cu',
-        'tools/*.ps1','tools/release-experiment-parity.json','tests/run-ui-layout-tests.ps1','tests/cross_api/parity.ps1',
+        'tools/*.ps1','tools/release-experiment-parity.json','tests/run-ui-layout-tests.ps1','tests/run-ui-controller-input-tests.ps1','tests/cross_api/parity.ps1',
         'tests/run-scene-feed-*.ps1','third_party/mfg-unlocker/upstream.lock.json','third_party/mfg-unlocker/source/native/scene_feed/shaders/*',
         'tests/cross_api/pipeline*.ps1','tests/cross_api/legacy-pipeline.ps1','tests/cross_api/stage.ps1','tests/cross_api/official_dx*.ps1',
         'tests/cross_api/embedded_dx9.ps1','tests/cross_api/wgl_host.ps1','tests/cross_api/vulkan_wsi.ps1','bridge/*.def','bridge/*.rc',
@@ -118,25 +118,27 @@ function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [s
                 $currentInputs.Add("embed/$shader.h", $currentInputs[$header])
             }
         }
-        if ($Suite -ceq 'update-lifecycle') {
-            $harness = $identity.harness
-            if (-not $harness) { throw 'Update lifecycle evidence requires its actual loader harness.' }
+        $fixtureComponents = if ($Suite -ceq 'update-lifecycle') { @('harness') }
+            elseif ($Suite -ceq 'ui-controller-input') { @('harness','mock') }
+        foreach ($component in $fixtureComponents) {
+            $fixture = $identity[$component]
+            if (-not $fixture) { throw "$Suite evidence requires its $component fixture." }
             foreach ($file in @{
-                    $harness.executable=$harness.sha256; 'harness-inputs.json'=$harness.inputsSha256;
-                    'harness-arguments.json'=$harness.argumentsSha256; 'harness-dependencies.json'=$harness.dependenciesSha256
+                    $fixture.executable=$fixture.sha256; "$component-inputs.json"=$fixture.inputsSha256;
+                    "$component-arguments.json"=$fixture.argumentsSha256; "$component-dependencies.json"=$fixture.dependenciesSha256
                 }.GetEnumerator()) {
                 if ((Get-FileHash -LiteralPath (Join-Path $directory $file.Key)).Hash -cne $file.Value) {
-                    throw "$Suite $mode harness evidence changed: $($file.Key)"
+                    throw "$Suite $mode $component evidence changed: $($file.Key)"
                 }
             }
-            $harnessInputs = @{}
-            foreach ($input in @(Get-Content -LiteralPath (Join-Path $directory 'harness-inputs.json') -Raw | ConvertFrom-Json)) {
-                if ((Get-FileHash -LiteralPath $input.path).Hash -cne $input.sha256) { throw "Harness input changed: $($input.path)" }
-                $harnessInputs[$input.path] = $input.sha256
+            $fixtureInputs = @{}
+            foreach ($input in @(Get-Content -LiteralPath (Join-Path $directory "$component-inputs.json") -Raw | ConvertFrom-Json)) {
+                if ((Get-FileHash -LiteralPath $input.path).Hash -cne $input.sha256) { throw "$component input changed: $($input.path)" }
+                $fixtureInputs[$input.path] = $input.sha256
             }
-            $harnessClosure = (Get-Content -LiteralPath (Join-Path $directory 'harness-dependencies.json') -Raw | ConvertFrom-Json).Data
-            foreach ($file in @($harnessClosure.Source) + @($harnessClosure.Includes)) {
-                if (-not $harnessInputs.ContainsKey($file)) { throw "Harness compiler input has no hash: $file" }
+            $fixtureClosure = (Get-Content -LiteralPath (Join-Path $directory "$component-dependencies.json") -Raw | ConvertFrom-Json).Data
+            foreach ($file in @($fixtureClosure.Source) + @($fixtureClosure.Includes)) {
+                if (-not $fixtureInputs.ContainsKey($file)) { throw "$component compiler input has no hash: $file" }
             }
         }
         $expectedContext = if ($mode -ceq 'Off' -and $OrdinaryContext) { $OrdinaryContext } else { $BuildContext }
@@ -578,7 +580,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     $requiredRows = @('cross-api-bridge','cross-api-color','carrier-present-sr','cross-api-fullscreen','cross-api-source-tuning',
         'scene-feed','scene-legacy','scene-engine','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-discovery-dx11','scene-taa-dx11','pipeline-preset','unified-dlss-sr','native-rr-observation',
         'bridge-adaptive','native-prefg-present-x2','dx12-upscaled-adaptive-x2',
-        'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation','temporal-dlss-mfg','layer-view')
+        'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation','temporal-dlss-mfg','layer-view','ui-controller-input')
     $rows = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $settings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $globalSettings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -607,7 +609,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         }
         $caseNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($case in $row.cases) {
-            if ($case.suite -cnotin $crossApiSuites -and $case.suite -cnotin $sceneSuites -and $case.suite -cnotin @('layer-view','layer-view-native','layer-view-consumed','layer-view-fg-observation','fg-native','bridge-motion','adaptive-resolution','update','update-lifecycle','ui','look-motion-ring','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk') -or
+            if ($case.suite -cnotin $crossApiSuites -and $case.suite -cnotin $sceneSuites -and $case.suite -cnotin @('layer-view','layer-view-native','layer-view-consumed','layer-view-fg-observation','fg-native','bridge-motion','adaptive-resolution','update','update-lifecycle','ui','ui-controller-input','look-motion-ring','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk') -or
                 -not $caseNames.Add("$($case.suite)/$($case.name)") -or $case.log -cnotmatch '^[a-z0-9-]+$' -or
                 -not $case.receipt.StartsWith('^') -or @($case.scenarios).Count -eq 0 -or
                 @($case.scenarios | Sort-Object -Unique).Count -ne $case.scenarios.Count -or
