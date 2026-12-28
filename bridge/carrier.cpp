@@ -745,7 +745,9 @@ int Run(Session* session) {
                               selected, now, depth_support, depth_report)) {
         decoded = audit.Record(device.Get(), copy.list.Get(), input.texture.Get(),
                                input.depth.motion[plane].Get(), raw.key,
-                               frame.sequence, raw.reference, selected, completed, output.submitted + 1, raw.width, raw.height);
+                               frame.sequence, raw.reference, selected, completed, output.submitted + 1, raw.width, raw.height,
+                               D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, raw.format,
+                               static_cast<::scene_feed::engine_motion::Family>(frame.motion_family));
       } else {
         audit.Discontinuity();
       }

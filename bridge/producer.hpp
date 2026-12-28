@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "../temporal/scene_engine.hpp"
 #include "depth_normalized_exports.hpp"
 #include "identity.hpp"
 #include "launcher.hpp"
@@ -53,6 +54,7 @@ class Producer {
   SourceInput input_;
   std::shared_ptr<Channel> channel_;
   std::shared_ptr<DepthSend11> depth11_;
+  scene_feed::engine::Cache motion_engine_;
   ScenePlaneExports normalized_;
   // Each format is allocated lazily, only when selected by the source.
   std::array<ScenePlaneExports, MOTION_FORMATS.size()> motion_planes_;
@@ -76,6 +78,7 @@ class Producer {
       channel_.reset();
     }
     depth11_.reset();
+    motion_engine_.Reset();
     normalized_ = {};
     motion_planes_ = {};
     exports_ = {};
@@ -253,6 +256,11 @@ class Producer {
       if (!source_qpc) {
         frame.scene = scene;
         frame.candidate = candidate;
+        if (candidate.texture && session.RequestedMotion()) {
+          const auto engine = motion_engine_.Get(reinterpret_cast<uintptr_t>(device12_.Get()),
+                                                  reinterpret_cast<HWND>(route_.source_window));
+          frame.motion_family = static_cast<uint32_t>(engine.VerifiedFamily());
+        }
       }
     }
     frame.ready_value = target.value;
@@ -304,6 +312,9 @@ class Producer {
       route_.color = color;
       route_.depth_enabled = depth_enabled;
       input_.Attach(window);
+    }
+    if (SceneDepthApi(api) && !RequestedScene()) {
+      motion_engine_.Reset();
     }
     const auto observed = input_.Latest(now);
     current_ = {.sequence = current_.sequence + 1, .source_qpc = now, .input_qpc = observed.input_qpc,

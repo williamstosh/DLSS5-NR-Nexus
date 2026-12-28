@@ -217,7 +217,7 @@ class MotionAudit {
       }
       return false;
     };
-    const auto& graph = pass.graph;
+    auto graph = pass.graph;
     if ((!want_motion && !independent_depth)
         || !context || !output || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE
         || !pass.frame.sequence || !pass.frame.epoch || !pass.frame.width || !pass.frame.height
@@ -227,10 +227,20 @@ class MotionAudit {
         || graph.motion == graph.color) return invalidate();
     const auto& color = pass.inputs[graph.color];
     const auto& motion = pass.inputs[graph.motion];
-    if (!color.id || !motion.id || color.id == motion.id || motion.width != graph.width || motion.height != graph.height
-        || color.width != graph.width || color.height != graph.height || !graph.width || !graph.height) return invalidate();
+    if (!color.id || !motion.id || color.id == motion.id || !graph.width || !graph.height
+        || (!graph.part && (color.width != graph.width || color.height != graph.height))) return invalidate();
 
-    const auto profile = internal::ReadMotionProfile(pass, resources);
+    internal::phase_policy::Pass offset;
+    const auto profile = internal::ReadMotionProfile(pass, resources, &offset);
+    if (offset.found) {
+      graph.width = offset.partWidth;
+      graph.height = offset.partHeight;
+    }
+    // Compose's Matching maps the output to each source, and Drawn clamps
+    // the two cut edges in Creation. Luma UVs always use the allocation size.
+    const bool shared_size = motion.width == color.width && motion.height == color.height;
+    const UINT motion_width = shared_size ? graph.width : motion.width;
+    const UINT motion_height = shared_size ? graph.height : motion.height;
     want_motion = want_motion && profile.valid;
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
@@ -365,7 +375,7 @@ class MotionAudit {
         || (graph.motion_previous != UINT32_MAX && (graph.motion_previous >= pass.input_count
             || !binding(graph.motion_previous, &partner)))) return invalidate();
     const bool depth_bound = z && z->kind == Kind::DEPTH && z->id != motion.id && z->id != color.id
-                             && z->width == graph.width && z->height == graph.height && binding(graph.depth, &depth);
+                             && z->width == color.width && z->height == color.height && binding(graph.depth, &depth);
     if (!want_motion && !depth_bound) return invalidate();
     // A depth-only consumer may still depend on the proven row order.
     // Keep only the periodic watch until independent edges settle. A
@@ -408,7 +418,7 @@ class MotionAudit {
       output->width = graph.width;
       output->height = graph.height;
     }
-    const auto reading = (proven ? profile.Decode(hypotheses_[audit_.Best()], motion.width, motion.height)
+    const auto reading = (proven ? profile.Decode(hypotheses_[audit_.Best()], motion_width, motion_height)
                                  : policy::Decode{});
     const auto edges = orientation_.Verdict();
     const auto flip = policy::DecideFlip(policy::Flip::eAuto, proven, reading.flipped != 0, edges);
@@ -478,7 +488,8 @@ class MotionAudit {
     };
     Constants cb{};
     cb.sizes = {graph.width, graph.height};
-    cb.sources = {motion.width, motion.height};
+    cb.picture_scale = {1.f / color.width, 1.f / color.height, 0.f, graph.cut ? 1.f : 0.f};
+    cb.sources = {motion_width, motion_height};
     if ((publish || use_depth) && !decode_
         && FAILED(device->CreateComputeShader(__scene_audit_decode.data(), __scene_audit_decode.size(),
                                               nullptr, &decode_))) return invalidate();
@@ -494,18 +505,18 @@ class MotionAudit {
       cb.truth[3] = receipts_.Ticket();
     }
     if (publish || compare_phase) {
-      cb.decode = {reading.biasX, reading.biasY, reading.scaleX / motion.width, reading.scaleY / motion.height};
+      cb.decode = {reading.biasX, reading.biasY, reading.scaleX / motion_width, reading.scaleY / motion_height};
       cb.modes[2] = reading.marker | (reading.curve << 1u);
       cb.flips[1] = reading.flipped;
-      cb.jitter_uv[0] = dx / motion.width;
-      cb.jitter_uv[1] = dy / motion.height;
+      cb.jitter_uv[0] = dx / graph.width;
+      cb.jitter_uv[1] = dy / graph.height;
       cb.truth[2] = (compare_phase ? 1u : 0u) | (output->raw_includes_jitter ? 2u : 0u);
     }
     if (use_depth) {
       if (!target(graph.width, graph.height, DXGI_FORMAT_R32_FLOAT, false, &depth_)) return invalidate();
       cb.modes[0] = 1;
-      cb.sizes[2] = pass.inputs[graph.depth].width;
-      cb.sizes[3] = pass.inputs[graph.depth].height;
+      cb.sizes[2] = graph.width;
+      cb.sizes[3] = graph.height;
       cb.flips[0] = flip.flipped;
       cb.flips[2] = orient;
       cb.flips[3] = scene_depth::RawInverted(reversed);
@@ -538,9 +549,8 @@ class MotionAudit {
             || !target(width, height, DXGI_FORMAT_R8_UNORM, true, &work.current)
             || !target(width, height, DXGI_FORMAT_R8_UNORM, true, &work.previous)) return invalidate();
       }
-      cb.sources = {motion.width, motion.height, width, height};
+      cb.sources = {motion_width, motion_height, width, height};
       cb.picture_rect = {0, 0, graph.width, graph.height};
-      cb.picture_scale = {1.f / graph.width, 1.f / graph.height};
       cb.fill_tuning[0] = std::max(.25f, float(std::max(graph.width, graph.height)) / 3840.f);
       if (output->convention_known && !output->raw_includes_jitter) {
         cb.fill_tuning[2] = dx;
@@ -549,9 +559,9 @@ class MotionAudit {
       cb.grid = {width / spacing, height / spacing, spacing};
       cb.modes[3] = (compare ? count_ : 0u);
       for (UINT i = 0; i < cb.modes[3]; ++i) {
-        const auto candidate = profile.Decode(hypotheses_[i], motion.width, motion.height);
-        cb.hypothesis[i] = {candidate.biasX, candidate.biasY, candidate.scaleX * width / motion.width,
-                            candidate.scaleY * height / motion.height};
+        const auto candidate = profile.Decode(hypotheses_[i], motion_width, motion_height);
+        cb.hypothesis[i] = {candidate.biasX, candidate.biasY, candidate.scaleX * width / motion_width,
+                            candidate.scaleY * height / motion_height};
         cb.flags[i] = {candidate.marker, candidate.flipped, candidate.curve};
         cb.grid[3] |= candidate.marker;
       }

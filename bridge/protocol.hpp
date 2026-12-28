@@ -130,7 +130,8 @@ struct Frame {
   int64_t input_qpc = 0;
   int64_t submitted_qpc = 0;
   uint32_t input_ping = 0;
-  uint32_t reserved = 0;
+  // Previously zero (no engine hint). Never evidence of a valid vector.
+  uint32_t motion_family = 0;
   HdrMetadata hdr;
   DepthFrame depth;
   SceneFrame scene;

@@ -14,6 +14,7 @@
 #include "scene_inputs_dx11.hpp"
 #include "scene_depth_dx11.hpp"
 #include "scene_family_dx11.hpp"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/creation_policy.h"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -32,7 +33,7 @@ struct Use {
   graph::Id id = 0;
   uint32_t order = 0, draws = 0, rank = 0;
   uint32_t width = 0, height = 0;
-  bool depth = false, conflicting = false;
+  bool depth = false, conflicting = false, cut = false;
   std::optional<bool> direction;
   bool live_depth = false, with_color = false;
   graph::Id partner = 0;
@@ -398,8 +399,7 @@ class Tracker {
     if (pass->other_views) step.other = true;
     bool adjacent = !temporal_vectors;
     if (step.temporal && temporal_vectors) {
-      const auto partner = motion ? internal::TemporalPartner(*pass, pass->inputs[role.motion].width,
-                                                             pass->inputs[role.motion].height) : UINT32_MAX;
+      const auto partner = motion ? internal::TemporalPartner(*pass, &role.color) : UINT32_MAX;
       if (!motion || multiple || step.clipped || step.other || preserves || clipped || partner == UINT32_MAX) {
         step.other = true;
       } else {
@@ -433,23 +433,24 @@ class Tracker {
 #endif
     const size_t at = scene.trace.Size();
     scene.trace.Record(step);
-    if (motion && !multiple && !step.other && !step.clipped && !preserves && step.temporal && step.pipeline
-        && (!depth || (!depth->conflicting && depth->width && depth->height))) {
-      const auto& vector = pass->inputs[role.motion];
+    if (motion && !multiple && !step.other && !step.clipped && !preserves && step.temporal && step.pipeline) {
+      const auto& picture = pass->inputs[temporal_vectors ? role.color : role.motion];
       const auto* z = depth ? &pass->inputs[role.depth] : nullptr;
       // Discovery votes for the displayed pipeline and motion independently
       // of depth. A pass can carry both color histories and never sample Z.
       // Retain the joint test for publishing Z and for engine substitution.
-      const bool paired = depth && depth->draws >= policy::kMinSceneDraws && scene.Depth() == depth->id
+      const bool paired = z && z->width == picture.width && z->height == picture.height
+                          && !depth->conflicting
+                          && depth->draws >= policy::kMinSceneDraws && scene.Depth() == depth->id
                           && scene.Accepts(step, depth->id, motion->Key());
       const bool traced = paired || (scene.Layout() == step.shape && scene.last.pipeline == step.pipeline
                                      && scene.last.outputs.Feeds(step) && scene.MotionFits(motion->Key()));
       const auto verdict = pass->compute
-          ? policy::JudgeComputeEffect(reads.data(), count, writes.data(), pass->output_count, vector.width, vector.height)
-          : policy::JudgePixelEffect(reads.data(), count, writes.data(), pass->output_count, vector.width, vector.height,
+          ? policy::JudgeComputeEffect(reads.data(), count, writes.data(), pass->output_count, picture.width, picture.height)
+          : policy::JudgePixelEffect(reads.data(), count, writes.data(), pass->output_count, picture.width, picture.height,
                                      traced);
       if (verdict.effect == policy::GameEffect::eTemporalAa && verdict.pictures == 1 && verdict.picture >= 0
-          && (!z || (z->width == vector.width && z->height == vector.height)) && pass->output_count == 1) {
+          && pass->output_count == 1) {
         const auto& threads = pass->shader.threads;
         const ::scene_feed::shader_threads::Group group{threads[0], threads[1], threads[2]};
         const auto outputs = policy::PlaceTaaOutputs(reads[verdict.picture], writes.data(), whole,
@@ -458,8 +459,13 @@ class Tracker {
         role.layout = step.shape;
         role.depth_draws = depth ? depth->draws : 0;
         role.motion_draws = motion->draws;
-        role.width = depth ? depth->width : vector.width;
-        role.height = depth ? depth->height : vector.height;
+        // Respawn's TSAA constants, read with the bound SRVs, supersede
+        // the viewport which can change during the scene's geometry draws.
+        const bool region = paired;
+        role.width = region ? depth->width : picture.width;
+        role.height = region ? depth->height : picture.height;
+        role.part = role.width != picture.width || role.height != picture.height;
+        role.cut = region && depth->cut;
         const auto& out = pass->outputs[0];
         for (uint32_t i = 0; i < count; ++i) {
           const auto& value = reads[i];
@@ -753,10 +759,14 @@ class Tracker {
     use->partner = 0;
     use->depth = depth;
     if (!depth) return;
-    const auto region = policy::RegionOf(viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height,
+    const bool creation = frame.family == MotionFamily::eCreation;
+    const auto width = creation ? ::scene_feed::creation_policy::WholePart(viewport.Width) : viewport.Width;
+    const auto height = creation ? ::scene_feed::creation_policy::WholePart(viewport.Height) : viewport.Height;
+    use->cut = width != viewport.Width && height != viewport.Height;
+    const auto region = policy::RegionOf(viewport.TopLeftX, viewport.TopLeftY, width, height,
                                          target.width, target.height, true);
     if (viewport.TopLeftX != 0 || viewport.TopLeftY != 0 || region.x || region.y
-        || viewport.Width != static_cast<float>(region.width) || viewport.Height != static_cast<float>(region.height)
+        || width != static_cast<float>(region.width) || height != static_cast<float>(region.height)
         || (use->width && (use->width != region.width || use->height != region.height))) {
       use->conflicting = true;
     }

@@ -277,14 +277,17 @@ class SceneCameraHistory {
     const auto& output = pass.outputs[graph.output];
     const auto* depth = graph.depth < pass.input_count ? &pass.inputs[graph.depth] : nullptr;
     const auto& motion = pass.inputs[graph.motion];
+    const auto& picture = pass.inputs[graph.color];
+    const auto offset = internal::RespawnPass(pass, resources);
     if (!history.id || !output.id || history.id == output.id || !motion.id
         || history.width != frame.width || history.height != frame.height
         || output.width != frame.width || output.height != frame.height
-        || (depth && (!depth->id || depth->id == motion.id || depth->width != graph.width || depth->height != graph.height))
-        || motion.width != graph.width || motion.height != graph.height) return invalid();
+        || (depth && (!depth->id || depth->id == motion.id || depth->width != picture.width || depth->height != picture.height))
+        || (!graph.part && (picture.width != graph.width || picture.height != graph.height))) return invalid();
 
     Route route{frame.epoch, shader.generation, graph.layout, depth ? depth->id : 0, internal::MotionIdentity(pass),
-                graph.width, graph.height, frame.width, frame.height, pass.compute, graph.reversed,
+                offset.found ? offset.partWidth : graph.width, offset.found ? offset.partHeight : graph.height,
+                frame.width, frame.height, pass.compute, graph.reversed,
                 ReadRange(shader.buffers[0], shader.globals_registers, resources.globals_bytes,
                           resources.globals_offset, resources.globals_size, resources.globals_valid_bytes, sizeof(resources.globals)),
                 ReadRange(shader.buffers[1], shader.view_registers, resources.view_bytes,
@@ -314,17 +317,16 @@ class SceneCameraHistory {
     qpc_ = pass.qpc;
     if (!readable) return result;
     if (frame.family == MotionFamily::eRespawn) {
-      const auto offset = internal::RespawnPass(pass, resources);
       if (!offset.found || motion.format != DXGI_FORMAT_R16G16_FLOAT) return invalid();
       result.history_frames = count_ = std::min(FRAMES, count_ + 1);
       if (result.continuous && respawn_.found) {
         // The pass samples at location minus offset. Nexus reports raster
         // displacement, not the positive offset passed to the decoder.
         result.phase_known = true;
-        result.jitter_x = -offset.offsetX * graph.width;
-        result.jitter_y = -offset.offsetY * graph.height;
-        result.previous_jitter_x = -respawn_.offsetX * graph.width;
-        result.previous_jitter_y = -respawn_.offsetY * graph.height;
+        result.jitter_x = -offset.offsetX * offset.partWidth;
+        result.jitter_y = -offset.offsetY * offset.partHeight;
+        result.previous_jitter_x = -respawn_.offsetX * respawn_.partWidth;
+        result.previous_jitter_y = -respawn_.offsetY * respawn_.partHeight;
       }
       respawn_ = offset;
       return result;

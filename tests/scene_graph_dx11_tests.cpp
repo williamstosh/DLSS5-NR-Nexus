@@ -25,7 +25,8 @@ Surface Color(uint64_t id) {
 enum class Fault { NONE, REPLACED_PARTNER, OVERWRITTEN_PARTNER, AMBIGUOUS_MOTION, MISSING_OUTPUT, CLIPPED, OUTSIDE_VIEWPORT, UNSIZED_GROUP, CHANGED_SHADER,
                    SWITCH_DISPLAY, LATE_OVERWRITE, LATE_DUPLICATE, LATE_UNKNOWN, AUXILIARY, LOST_IMAGE };
 
-void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily family = MotionFamily::eNone) {
+void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily family = MotionFamily::eNone,
+            bool part = false) {
   const UINT width = scaled ? WIDTH / 2 : WIDTH;
   const UINT height = scaled ? HEIGHT / 2 : HEIGHT;
   discovery::Geometry geometry;
@@ -45,11 +46,19 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily f
     if (family == MotionFamily::eDunia) {
       geometry.colors[1].id = n % 2 ? 4 : 2;
       geometry.colors[1].format = DXGI_FORMAT_R8G8_UNORM;
+      if (part) {
+        geometry.colors[1].width = width / 2;
+        geometry.colors[1].height = height / 2;
+      }
     }
     if (family == MotionFamily::eCreation) {
       geometry.colors[2] = geometry.colors[1];
       geometry.colors[2].id = 4;
       geometry.colors[2].format = DXGI_FORMAT_R16G16_UNORM;
+      if (part) {
+        geometry.viewport.Width = float(width - 1);
+        geometry.viewport.Height = float(height - 1);
+      }
     }
     if (n == 4 && fault == Fault::AMBIGUOUS_MOTION) {
       geometry.colors[2] = geometry.colors[1];
@@ -132,12 +141,18 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily f
             "a different final displayed picture inherited provisional fields");
       return;
     }
+    if (n == 4 && fault == Fault::OUTSIDE_VIEWPORT) {
+      Check(role.accepted && role.depth == UINT32_MAX && role.motion == 2,
+            "a displaced depth viewport cannot invalidate separately traced motion");
+      return;
+    }
     if (n == 4 && fault != Fault::NONE) {
       Check(!role.accepted, "ambiguous, incomplete or changed graph reached consumer");
       return;
     }
     Check(role.accepted == (n >= 4 && n <= 7), "requires a stable uninterrupted displayed history");
     if (role.accepted) {
+      Check(role.cut == (part && family == MotionFamily::eCreation), "Creation cut edges");
       Check(role.temporal && role.layout && role.color == 0 && role.depth == 1 && role.motion == 2
             && role.history == 3 && role.output == 0, "graph selected incorrect resources");
       Check(role.width == width && role.height == height && role.depth_draws == 18 && role.motion_draws == 18,
@@ -506,6 +521,8 @@ int main() {
       }
     }
     Replay(false, false, Fault::NONE, MotionFamily::eCreation);
+    Replay(false, false, Fault::NONE, MotionFamily::eCreation, true);
+    Replay(false, false, Fault::NONE, MotionFamily::eDunia, true);
     for (auto fault : {Fault::NONE, Fault::REPLACED_PARTNER, Fault::OVERWRITTEN_PARTNER}) {
       Replay(false, false, fault, MotionFamily::eDunia);
     }

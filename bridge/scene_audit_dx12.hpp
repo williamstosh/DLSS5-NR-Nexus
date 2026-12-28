@@ -15,6 +15,7 @@
 #include <embed/scene_audit_luma.h>
 #include <embed/scene_audit_motion.h>
 
+#include "../temporal/scene_motion_profile.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 #include "capture.hpp"
 
@@ -23,7 +24,8 @@ namespace renodx::addons::dlss5::bridge {
 // MFG Unlocker live.cpp and live_compose.cpp, Copyright (c) 2026 Michael
 // Robles (MIT). Adapt its audit constants, readback and watch to the one
 // Carrier queue. The existing shader entries call upstream LumaCS/AuditCS.
-class MotionAudit12 {
+template <UINT Slots>
+class MotionAuditRing12 {
   template <typename T>
   using ComPtr = Microsoft::WRL::ComPtr<T>;
   using Resource = ComPtr<ID3D12Resource>;
@@ -60,6 +62,7 @@ class MotionAudit12 {
     uint64_t key = 0;
     UINT width = 0, height = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    ::scene_feed::live_policy::Bias encoding = ::scene_feed::live_policy::Bias::eNone;
     bool operator==(const Candidate&) const = default;
   };
   Candidate candidate_;
@@ -70,7 +73,7 @@ class MotionAudit12 {
   ComPtr<ID3D12RootSignature> signature_;
   std::array<ComPtr<ID3D12PipelineState>, PASSES> pipelines_;
   Resource luma_, previous_, sums_, coverage_;
-  std::array<Slot, SLOT_COUNT> slots_;
+  std::array<Slot, Slots> slots_;
 
   static bool Buffer(ID3D12Device* device, Resource& resource, UINT bytes, D3D12_HEAP_TYPE type) noexcept {
     if (resource) return true;
@@ -201,7 +204,7 @@ class MotionAudit12 {
   }
 
  public:
-  // One instance per Carrier output. Invalidate logical history immediately;
+  // One instance per source queue and output. Invalidate logical history immediately;
   // allocations and descriptor tables live through the output's queue drain.
   void Discontinuity() noexcept {
     candidate_ = {};
@@ -216,37 +219,47 @@ class MotionAudit12 {
   Verdict State() const noexcept { return audit_.State(); }
   uint32_t Pairs() const noexcept { return audit_.Pairs(); }
   double BestRatio() const noexcept { return audit_.BestRatio(); }
-  UINT PendingCosts(UINT slot) const noexcept { return slot < SLOT_COUNT ? slots_[slot].cost_count : 0u; }
+  UINT PendingCosts(UINT slot) const noexcept { return slot < Slots ? slots_[slot].cost_count : 0u; }
 
-  // Both imports enter and leave in COMMON. The selected source slot is
-  // reusable only after its copy point and the add-on's guide-reader fence.
+  // Carrier imports use COMMON. On the game queue preserve the application's
+  // read masks and use the actual typed view of a typeless velocity target.
   ID3D12Resource* Record(ID3D12Device* device, ID3D12GraphicsCommandList* commands,
                          ID3D12Resource* color, ID3D12Resource* candidate, uint64_t candidate_key,
                          uint64_t sequence, uint64_t reference, uint32_t slot, uint64_t completed,
-                         uint64_t next_signal, uint32_t width, uint32_t height) noexcept {
+                         uint64_t next_signal, uint32_t width, uint32_t height,
+                         D3D12_RESOURCE_STATES color_state = D3D12_RESOURCE_STATE_COMMON,
+                         D3D12_RESOURCE_STATES velocity_state = D3D12_RESOURCE_STATE_COMMON,
+                         DXGI_FORMAT velocity_view = DXGI_FORMAT_UNKNOWN,
+                         ::scene_feed::engine_motion::Family family = ::scene_feed::engine_motion::Family::eNone) noexcept {
     namespace policy = ::scene_feed::live_policy;
     const auto abandon = [&]() -> ID3D12Resource* {
       Discontinuity();
       return nullptr;
     };
     if (!device || !commands || !candidate || !color || !candidate_key || !sequence || !width || !height
-        || slot >= SLOT_COUNT || next_signal <= completed || slots_[slot].submitted > completed) return abandon();
+        || slot >= Slots || next_signal <= completed || slots_[slot].submitted > completed) return abandon();
     const auto image = color->GetDesc();
     const auto velocity = candidate->GetDesc();
+    if (velocity_view == DXGI_FORMAT_UNKNOWN) velocity_view = velocity.Format;
     if (image.Width < 2 || image.Height < 2 || width > image.Width || height > image.Height
         || width > velocity.Width || height > velocity.Height
-        || !policy::VelocityRank(velocity.Format)) return abandon();
+        || !policy::VelocityRank(velocity_view)) return abandon();
     if (!width_) {
       width_ = static_cast<UINT>(image.Width);
       height_ = image.Height;
     }
     if (image.Width != width_ || image.Height != height_) return abandon();
-    const Candidate current{candidate_key, width, height, velocity.Format};
+    const scene_feed::MotionProfile profile{.family = family, .valid = true};
+    const Candidate current{candidate_key, width, height, velocity_view, ::scene_feed::engine_motion::OwnEncoding(family)};
     if (candidate_ != current || sequence <= sequence_) {
       Discontinuity();
       candidate_ = current;
-      count_ = policy::BuildHypotheses(velocity.Format, hypotheses_);
-      audit_.Start(count_, hypotheses_);
+      count_ = profile.Build(velocity_view, hypotheses_);
+      profile.Start(audit_, velocity_view, count_, hypotheses_);
+    } else if (family != ::scene_feed::engine_motion::Family::eNone && !audit_.Hinted() && State() == Verdict::eLearning) {
+      // Directory evidence may arrive after the first scene. Preserve measured
+      // costs and never displace a reading established by the game's images.
+      profile.Hint(&audit_, velocity_view, count_, hypotheses_);
     }
     Collect(completed);
     const bool adjacent = reference && reference == sequence_ && sequence == reference + 1;
@@ -316,7 +329,8 @@ class MotionAudit12 {
     constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     const D3D12_RESOURCE_BARRIER order{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {sums_.Get()}};
-    if (decode || compare) Transition(commands, candidate, common, read);
+    const bool change_motion = (decode || compare) && !(velocity_state & read);
+    if (change_motion) Transition(commands, candidate, velocity_state, read);
     Transition(commands, sums_.Get(), common, write);
     if (decode) {
       Transition(commands, entry.decoded.Get(), common, write);
@@ -329,10 +343,10 @@ class MotionAudit12 {
       if (measure) commands->ResourceBarrier(1, &order);
     }
     if (measure) {
-      Transition(commands, color, common, read);
+      if (!(color_state & read)) Transition(commands, color, color_state, read);
       Transition(commands, luma_.Get(), common, write);
       Dispatch(device, commands, entry, color, candidate, LUMA, (half_width + 7) / 8, (half_height + 7) / 8);
-      Transition(commands, color, read, common);
+      if (!(color_state & read)) Transition(commands, color, read, color_state);
       if (compare) {
         commands->ResourceBarrier(1, &order);
         Transition(commands, luma_.Get(), write, read);
@@ -347,11 +361,13 @@ class MotionAudit12 {
       history_ = sequence;
     }
     Transition(commands, sums_.Get(), compare ? D3D12_RESOURCE_STATE_COPY_SOURCE : write, common);
-    if (decode || compare) Transition(commands, candidate, read, common);
+    if (change_motion) Transition(commands, candidate, read, velocity_state);
     entry.cost_count = cb.modes[3];
     entry.submitted = next_signal;
     return decode ? entry.decoded.Get() : nullptr;
   }
 };
+
+using MotionAudit12 = MotionAuditRing12<SLOT_COUNT>;
 
 }  // namespace renodx::addons::dlss5::bridge

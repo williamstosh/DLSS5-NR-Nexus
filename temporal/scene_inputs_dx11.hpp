@@ -69,6 +69,7 @@ struct GraphEvidence {
   uint32_t width = 0, height = 0, depth_draws = 0, motion_draws = 0;
   std::optional<bool> reversed;
   uint32_t motion_previous = UINT32_MAX;
+  bool part = false, cut = false;
 };
 
 // A format and a binding identify candidates only. Neither proves how the shader

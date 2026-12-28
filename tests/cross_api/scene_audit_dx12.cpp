@@ -21,11 +21,11 @@ using DirectX::PackedVector::XMConvertFloatToHalf;
 using DirectX::PackedVector::XMConvertHalfToFloat;
 constexpr UINT WIDTH = 640, HEIGHT = 360;
 
-void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format) {
+void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
   const bool half = format == DXGI_FORMAT_R16G16_FLOAT;
   const bool snorm = format == DXGI_FORMAT_R16G16B16A16_SNORM;
   auto color = gpu.Texture(WIDTH, HEIGHT);
-  auto velocity = gpu.Texture(WIDTH, HEIGHT, format);
+  auto velocity = gpu.Texture(WIDTH, HEIGHT, snorm ? DXGI_FORMAT_R16G16B16A16_TYPELESS : format);
   auto picture = gpu.CreateTextureTransfer(color.Get());
   auto vectors = gpu.CreateTextureTransfer(velocity.Get());
   const UINT width = half ? WIDTH / 2 : WIDTH, height = half ? HEIGHT / 2 : HEIGHT;
@@ -39,7 +39,8 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format) {
     const float dy = y < height / 2 ? 2.f : 4.f;
     for (UINT x = 0; x < width; ++x) {
       if (half) {
-        const std::array pair{XMConvertFloatToHalf(-dx / 2), XMConvertFloatToHalf(dy / 2)};
+        const std::array pair{XMConvertFloatToHalf(unity ? -dx / WIDTH : -dx / 2),
+                              XMConvertFloatToHalf(unity ? dy / HEIGHT : dy / 2)};
         std::memcpy(raw.data() + ((height - 1 - y) * WIDTH + x) * stride, pair.data(), stride);
       } else if (snorm) {
         // The XY channels are signed UVs. BA must not affect the reading.
@@ -61,8 +62,25 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format) {
 
   bridge::MotionAudit12 audit;
   const auto record = [&](uint64_t key, uint64_t sequence, uint64_t reference, uint64_t completed) {
-    return audit.Record(gpu.device.Get(), gpu.list.Get(), color.Get(), velocity.Get(), key, sequence, reference,
-                        static_cast<UINT>(sequence % bridge::SLOT_COUNT), completed, gpu.serial + 1, width, height);
+    // Exercise the in-process typeless MRT and a shared compute read without
+    // changing the known motion or the existing Carrier control.
+    constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+    const auto color_state = snorm ? D3D12_RESOURCE_STATE_COPY_DEST : common;
+    const auto motion_state = snorm ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : common;
+    if (snorm) {
+      gpu.Transition(color.Get(), common, color_state);
+      gpu.Transition(velocity.Get(), common, motion_state);
+    }
+    auto* result = audit.Record(gpu.device.Get(), gpu.list.Get(), color.Get(), velocity.Get(), key, sequence, reference,
+                                static_cast<UINT>(sequence % bridge::SLOT_COUNT), completed, gpu.serial + 1, width, height,
+                                color_state, motion_state, snorm ? format : DXGI_FORMAT_UNKNOWN,
+                                half && sequence >= 2 ? ::scene_feed::engine_motion::Family::eUnityBuiltIn
+                                                      : ::scene_feed::engine_motion::Family::eNone);
+    if (snorm) {
+      gpu.Transition(velocity.Get(), motion_state, common);
+      gpu.Transition(color.Get(), color_state, common);
+    }
+    return result;
   };
   const auto draw = [&](UINT frame, bool invert = false) {
     // Same translating noise as the production DX11 audit regression.
@@ -79,7 +97,10 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format) {
     upload(color.Get(), picture, pixels, WIDTH * 4);
   };
   const auto start = gpu.serial;
-  constexpr UINT LAST = policy::kMinAuditPairs + 1;
+  // A late Unity hint agrees with the mirrored UV case, but must lose to
+  // the measured pixel reading on the other RG16F attachment.
+  const UINT expected_pairs = (unity ? policy::kHintPairs : policy::kMinAuditPairs);
+  const UINT LAST = expected_pairs + 1;
   for (UINT frame = 0; frame <= LAST; ++frame) {
     draw(frame);
     // Hide the first completion for one extra iteration. Collect must wait
@@ -93,7 +114,7 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format) {
       gpu.Submit();
       continue;
     }
-    Check(output && audit.State() == policy::AuditState::eProven && audit.Pairs() == policy::kMinAuditPairs
+    Check(output && audit.State() == policy::AuditState::eProven && audit.Pairs() == expected_pairs
               && audit.BestRatio() < .1, "upstream reprojection proof");
     Check(output->GetDesc().Format == DXGI_FORMAT_R16G16_FLOAT && output->GetDesc().Width == WIDTH,
           "decoded Carrier plane");
@@ -121,6 +142,7 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format) {
   gpu.Submit();
   UINT sequence = LAST + 3;
   if (half) {
+    if (unity) return;
     // The mirrored pixel reading has a nonzero index. Invert the translated
     // picture as in the DX11 test so the winning reading loses both windows.
     constexpr UINT LOSS = policy::kWatchWindowPairs * policy::kLostWindows;
@@ -174,6 +196,7 @@ int main(int argc, char** argv) {
     }
     d3d12_test::Gpu gpu(false, WIDTH, HEIGHT);
     Exercise(gpu, DXGI_FORMAT_R16G16_FLOAT);
+    Exercise(gpu, DXGI_FORMAT_R16G16_FLOAT, true);
     Exercise(gpu, DXGI_FORMAT_R32G32_FLOAT);
     Exercise(gpu, DXGI_FORMAT_R16G16B16A16_SNORM);
     if (debug) {

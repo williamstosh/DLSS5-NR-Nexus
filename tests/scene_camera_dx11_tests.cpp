@@ -260,7 +260,10 @@ void CheckFamilyProfiles() {
   previous.id = 500;
   previous.width = vectors.width = WIDTH / 2;
   previous.height = vectors.height = HEIGHT / 2;
-  Check(!internal::ReadMotionProfile(pass, f.resources).valid, "half-size vectors need a different coordinate mapping");
+  Check(internal::ReadMotionProfile(pass, f.resources).valid, "Dunia maps the half-size pair to t2");
+  vectors.width += 2;
+  previous.width = vectors.width;
+  Check(!internal::ReadMotionProfile(pass, f.resources).valid, "unrelated vector dimensions");
 }
 
 void CheckRespawn() {
@@ -302,7 +305,12 @@ void CheckRespawn() {
   Check(!observe(3).phase_known, "missing offset breaks adjacency");
   values[14] -= .5f;
   values[15] -= .5f;
-  Check(!observe(4).phase_known && !internal::ReadMotionProfile(pass, f.resources).valid, "smaller active area");
+  Check(!observe(4).phase_known && internal::ReadMotionProfile(pass, f.resources).valid, "new TSAA area resets history");
+  const auto smaller = observe(5);
+  Check(smaller.phase_known && std::abs(smaller.jitter_x - .125f) < 1.e-6f
+            && std::abs(smaller.jitter_y - .0625f) < 1.e-6f, "TSAA offset uses the active part");
+  values[14] += .125f;
+  Check(!internal::ReadMotionProfile(pass, f.resources).valid, "incompatible TSAA aspect");
 }
 
 void CheckUnrealView() {
