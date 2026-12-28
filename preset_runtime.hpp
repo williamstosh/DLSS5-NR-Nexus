@@ -2014,11 +2014,12 @@ inline void DrawManager() {
 }
 
 inline void DrawEntry(bool multipass = false, bool management_only = false,
-                      reshade::api::effect_runtime* runtime = nullptr, float quick_width = 0.f) {
+                      reshade::api::effect_runtime* runtime = nullptr, float quick_width = 0.f,
+                      bool show_current_association = true) {
   ImGui::PushID("presets");
   bool open = false;
   if (!multipass && !management_only) {
-    open = profile_ui::DrawQuick(runtime, quick_width);
+    open = profile_ui::DrawQuick(runtime, quick_width, show_current_association);
   }
   if (multipass && profile_ui::active >= 0) {
     ImGui::TextWrapped("%s: %s", ui::Tr("Pipeline profiles"), profile_ui::Name(profile_ui::active).c_str());

@@ -2967,6 +2967,7 @@ inline constexpr Translation kIt[] = {
     {"Legacy", "Precedente"},
     {"Inherited: legacy SDR behavior; HDR at final Present only.", "Ereditato: comportamento SDR precedente; HDR solo al Present finale."},
     {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "Disattivato omette la precedente sottrazione a blocchi SDR; eredita usa la modalità globale."},
+    {"Core features", "Funzioni principali"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

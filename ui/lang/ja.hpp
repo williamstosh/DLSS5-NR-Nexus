@@ -2967,6 +2967,7 @@ inline constexpr Translation kJa[] = {
     {"Legacy", "従来方式"},
     {"Inherited: legacy SDR behavior; HDR at final Present only.", "継承：SDR は従来動作、HDR は最終 Present のみ。"},
     {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "オフは従来の SDR ブロック減算を省略し、継承は全体設定を使用します。"},
+    {"Core features", "主要機能"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

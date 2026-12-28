@@ -1528,7 +1528,8 @@ inline void DrawSlotContext(int index, const std::string& unavailable) {
   }
 }
 
-inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float width_limit = 0.f) {
+inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float width_limit = 0.f,
+                      bool show_current_association = true) {
   Initialize();
   ImGui::PushID("nr_profiles");
   const float font = ImGui::GetFontSize();
@@ -1715,7 +1716,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
     ImGui::PopTextWrapPos();
     ImGui::EndPopup();
   }
-  if (active < 0 && loaded) {
+  if (show_current_association && active < 0 && loaded) {
     if (width_limit <= 0.f) ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Current game settings")).x);
     ImGui::TextDisabled("%s", ui::Tr("Current game settings"));
   }

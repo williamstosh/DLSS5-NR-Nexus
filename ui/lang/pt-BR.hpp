@@ -2967,6 +2967,7 @@ inline constexpr Translation kPtBr[] = {
     {"Legacy", "Legado"},
     {"Inherited: legacy SDR behavior; HDR at final Present only.", "Herdado: comportamento SDR legado; HDR apenas no Present final."},
     {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "Desligado ignora a subtração SDR legada por bloco; herdar usa o modo global."},
+    {"Core features", "Funções principais"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

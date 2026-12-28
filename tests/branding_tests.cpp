@@ -495,6 +495,7 @@ int main() {
       "Restore NR Balanced settings on this page. Keep saved profiles and other features.",
       "FG input (advanced)",
       "Present restoration",
+      "Core features",
       "Final Present only",
       "Final Present and pre-FG",
       "Legacy (inherit SDR restore)",

@@ -2967,6 +2967,7 @@ inline constexpr Translation kBg[] = {
     {"Legacy", "Стар"},
     {"Inherited: legacy SDR behavior; HDR at final Present only.", "Наследено: старо поведение на SDR; HDR само във финалния Present."},
     {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "Изкл. пропуска старото блоково изваждане на SDR; наследяването използва глобалния режим."},
+    {"Core features", "Основни функции"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

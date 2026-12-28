@@ -44933,7 +44933,7 @@ inline void DrawHealthIssues() {
   }
 }
 
-inline void DrawRuntimeStatus(const ui::StatusCard& card) {
+inline void DrawRuntimeStatus(const ui::StatusCard& card, bool overview = false) {
   if (card.tone == ui::CardTone::kWarn || card.tone == ui::CardTone::kBad || card.fix_count != 0) {
     ui::StatusCard conclusion = card;
     if (conclusion.action == ui::CardAction::kOpenDiagnostics) {
@@ -44943,9 +44943,11 @@ inline void DrawRuntimeStatus(const ui::StatusCard& card) {
       SetNrEnabledFromUi(true);
     }
   } else {
-    char title[256];
-    ui::FormatCardTitle(title, sizeof(title), card);
-    ImGui::TextColored(ui::ToneColor(card.tone), "%s", title);
+    if (!overview) {
+      char title[256];
+      ui::FormatCardTitle(title, sizeof(title), card);
+      ImGui::TextColored(ui::ToneColor(card.tone), "%s", title);
+    }
     if (card.tone != ui::CardTone::kGood) {
       ImGui::TextWrapped("%s", ui::Tr(card.body));
     }
@@ -44954,7 +44956,7 @@ inline void DrawRuntimeStatus(const ui::StatusCard& card) {
     }
   }
   DrawHealthIssues();
-  if (streamline_hooks_enabled.load() && hooks_enabled.load()) {
+  if (!overview && streamline_hooks_enabled.load() && hooks_enabled.load()) {
     ui::StyleScope warning;
     warning.Color(ImGuiCol_Text, ui::CurrentTheme().warn);
     ImGui::TextWrapped("%s", ui::Tr("Streamline hooks are on (EnableHooks=1). If the game crashes at boot,"
@@ -45169,7 +45171,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       const float profile_width = (split ? (available - gap) * .58f : available);
       const auto top = ImGui::GetCursorPos();
       ImGui::BeginGroup();
-      preset_ui::DrawEntry(false, false, runtime, split ? profile_width : 0.f);
+      preset_ui::DrawEntry(false, false, runtime, split ? profile_width : 0.f, false);
       ImGui::EndGroup();
       const float profiles_end = ImGui::GetCursorPosY();
       if (split) {
@@ -45182,7 +45184,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       ImGui::SetCursorPos(ImVec2(top.x, (std::max)(profiles_end, ImGui::GetCursorPosY())));
       ImGui::Dummy(ImVec2(0.f, 0.f));
       if (monitor) ToggleMonitor();
-      ui::SectionCaption("Current game settings", nullptr, false, true);
+      ui::SectionCaption("Core features", nullptr, false, true);
       char nr_title[256];
       ui::FormatCardTitle(nr_title, sizeof(nr_title), card);
       ui::OverviewFeature nr{.icon = ui::MenuGlyph::NEURAL_RENDERING, .detail = nr_title, .tone = card.tone};
@@ -45224,7 +45226,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       ToggleSetting(text, kSetSceneFeed, "Scene Feed",
           "Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.",
           true, 1u, {}, {}, &scene);
-      DrawRuntimeStatus(card);
+      DrawRuntimeStatus(card, true);
     } else if (ui_menu_page == static_cast<int>(PanelPage::UPSCALING)) {
       DrawUnifiedDlssSr(text, runtime);
       DrawVideoSr(text, runtime);
