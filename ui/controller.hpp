@@ -222,16 +222,18 @@ inline void Capture(std::optional<DWORD> index, uint64_t now) {
         if (!address) continue;
         const size_t index = module * 3 + slot;
         auto& target = targets[index];
-        if (target.address == address) continue;
+        if (target.real) continue;
         // One forwarded export may be shared by several DLLs.
         if (std::ranges::any_of(targets, [&](const Target& t) { return t.address == address && t.real; })) continue;
-        if (target.real) continue;
-        target.address = address;
         target.real = address;
         const detour_guard::Hook hook{.name = "Nexus controller input", .real = &target.real,
             .detour = replacements[index], .record = &target.record};
         size_t failed = 0;
-        detour_guard::AttachAll(std::span(&hook, 1), &failed);
+        // AttachAll clears the trampoline on failure or transaction contention.
+        // Only remember the installed address after commit so the next refresh can retry.
+        if (detour_guard::AttachAll(std::span(&hook, 1), &failed) == 1u) {
+          target.address = address;
+        }
       }
     }
   }

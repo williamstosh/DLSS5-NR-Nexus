@@ -40,6 +40,16 @@ __declspec(dllexport) BOOL MenuCapture(int slot) {
   pad::xinput::Capture(slot < 0 ? std::nullopt : std::optional<DWORD>(static_cast<DWORD>(slot)), GetTickCount64());
   return pad::xinput::Captured();
 }
+__declspec(dllexport) BOOL MenuCaptureAt(int slot, uint64_t now) {
+  pad::xinput::Capture(slot < 0 ? std::nullopt : std::optional<DWORD>(static_cast<DWORD>(slot)), now);
+  return pad::xinput::Captured();
+}
+__declspec(dllexport) BOOL FixtureTransactionBegin() {
+  return DetourTransactionBegin() == NO_ERROR;
+}
+__declspec(dllexport) BOOL FixtureTransactionAbort() {
+  return DetourTransactionAbort() == NO_ERROR;
+}
 __declspec(dllexport) int Shutdown() {
   int failed = 0;
   pad::xinput::Shutdown(false, [&](guard::Removal r) {
