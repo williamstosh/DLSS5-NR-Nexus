@@ -4662,6 +4662,25 @@ class CarrierTests(unittest.TestCase):
         self.assertEqual(scene["api"], scene["expected_api"])
         self.assertEqual(session.status["carrier"]["pid"], self.row["ProcessId"])
 
+    def test_carrier_startup_retries_one_invalid_module_handle_without_skipping_verification(self):
+        for errors in ([ctypes.WinError(6), ctypes.WinError(6)], [ctypes.WinError(5)]):
+            with (patch.object(desktop, "modules", side_effect=[self.source_paths, *errors]),
+                  ExitStack() as lifetime, self.assertRaises(OSError) as failure):
+                self.watch._bind_announced((308, 9), lifetime)
+            self.assertIs(failure.exception, errors[-1])
+
+        with (patch.object(desktop, "modules", side_effect=[self.source_paths, ctypes.WinError(6),
+                                                           [*self.child_paths, self.front]]),
+              ExitStack() as lifetime, self.assertRaisesRegex(RuntimeError, "wrong process")):
+            self.watch._bind_announced((308, 9), lifetime)
+
+        with patch.object(desktop, "modules", side_effect=[self.source_paths, ctypes.WinError(6),
+                                                          self.child_paths]) as modules:
+            self.watch.bind()
+        self.assertEqual(modules.call_args_list[1], modules.call_args_list[2])
+        self.assertEqual(self.watch.identity["pid"], 308)
+        self.assertTrue((self.out / "carrier-process.json").is_file())
+
     def test_startup_retires_original_child_only_when_its_handle_signals_exit(self):
         self.times.side_effect = [(101 + self.source["created"], 0), (101 + self.source["created"], 123)]
         with (patch.object(desktop, "modules", side_effect=[self.source_paths, OSError("unloaded")]),

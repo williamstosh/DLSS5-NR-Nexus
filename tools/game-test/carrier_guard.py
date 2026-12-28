@@ -469,12 +469,17 @@ class Carrier:
             source_paths = [host if Path(path) == alias else path for path in source_paths]
         game = mapped_images(source_paths, [frontend, Path(policy["source_host"]), *runtime],
                              [], hashes, {policy["addon"].casefold(), "nexus-temporal.dll"})
-        try:
-            paths = desktop.modules(identity)
-        except (OSError, RuntimeError):
-            if times()[1]:
-                return False
-            raise
+        for attempt in range(2):
+            try:
+                paths = desktop.modules(identity)
+                break
+            except (OSError, RuntimeError) as error:
+                if times()[1]:
+                    return False
+                # A DLL can unload between listing modules and resolving its
+                # path. Retry the whole snapshot once on the same live child.
+                if attempt or getattr(error, "winerror", None) != 6:  # ERROR_INVALID_HANDLE
+                    raise
         child = mapped_images(paths,
                               [processor, processor.parent / "dxgi.dll", processor.parent / policy["addon"]],
                               [Path(name) for name in policy["optional"]], hashes,
