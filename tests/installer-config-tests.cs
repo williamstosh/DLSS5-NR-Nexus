@@ -77,6 +77,12 @@ class NnmConfigHarness {
     Check(svc.Save(fresh,imported).Status=="Saved","imported known values save");
     var outFile=Path.Combine(root,"export.nrnexus.json");svc.ExportPreset(fresh,outFile,"quality");Check(File.ReadAllText(outFile).Contains("UnknownFuture"),"preserve unknown preset field");
     Check(File.ReadAllText(outFile).Contains("NRIntensity"),"preset scope export");
+    var beforeExport=File.ReadAllBytes(ini);
+    var previewFile=Path.Combine(root,"preview.nrnexus.json");
+    svc.ExportPreset(svc.Open(exe,"2.3.0",ini),previewFile,"quality-multipass",new Dictionary<string,string>{{"NRIntensity","1.875"},{"NRPasses","1"},{"NRPass2Intensity","0.25"}});
+    var preview=NnmConfigService.Obj(NnmConfigService.Obj(new JavaScriptSerializer().DeserializeObject(File.ReadAllText(previewFile)))["settings"]);
+    Check(Convert.ToDouble(preview["NRIntensity"])==1.875&&Convert.ToInt32(preview["NRPasses"])==1&&!preview.ContainsKey("NRPass2Intensity"),"preset export uses unsaved preview values and effective pass count");
+    Check(beforeExport.SequenceEqual(File.ReadAllBytes(ini)),"preview export leaves the live INI unchanged");
     var previewDraft=svc.PreviewDraft(svc.Open(bexe,"2.3.0",null,src,carrier));Check(previewDraft.Count==0,"applied draft removed");
     var pre=File.ReadAllBytes(carrier);var after=Encoding.UTF8.GetBytes(File.ReadAllText(carrier)+"\nInterrupted=1\n");File.WriteAllBytes(carrier,after);
     var pending=Path.Combine(state,"config-pending",NnmConfigService.Hash(Encoding.Unicode.GetBytes(bexe.ToLowerInvariant()))+".json");Directory.CreateDirectory(Path.GetDirectoryName(pending));

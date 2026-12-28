@@ -991,7 +991,7 @@ namespace NexusSetup
         public void ExportPreset(NnmConfigDocument d,string path,string scope,IDictionary<string,string> pending=null,string slotId=null)
         {
             if(!(new[]{"quality","quality-multipass","full"}.Contains(scope)))throw new InvalidDataException("Unsupported preset scope.");
-            int passes=4;var pass=d.Fields.FirstOrDefault(f=>f.Key=="NRPasses");if(pass!=null)Int32.TryParse(pass.Value,out passes);
+            int passes=4;var pass=d.Fields.FirstOrDefault(f=>f.Key=="NRPasses");if(pass!=null){string proposed;Int32.TryParse(pending!=null&&pending.TryGetValue(pass.Key,out proposed)?Validate(pass,proposed):pass.Value,out passes);}
             var values=new Dictionary<string,object>(StringComparer.Ordinal);
             var creator=d.Version;
             var name=Path.GetFileNameWithoutExtension(path);
@@ -1016,11 +1016,13 @@ namespace NexusSetup
                 };
                 bool sparse=d.SingleProfiles&&scope=="full";
                 bool automatic=sparse&&ImplicitMfgRate(d,read);
-            foreach(var f in d.Fields.Where(f=>f.Availability=="Available"&&Scope(f,scope,passes)&&f.Value!=null)){
+            foreach(var f in d.Fields.Where(f=>f.Availability=="Available"&&Scope(f,scope,passes))){
+                string proposed;var rawValue=pending!=null&&pending.TryGetValue(f.Key,out proposed)?proposed:f.Value;
+                if(rawValue==null)continue;
                 if(d.UnifiedScene&&f.Key=="NRFrameGenerationInput"&&!f.Explicit&&(pending==null||!pending.ContainsKey(f.Key)))continue;
                 if(sparse&&read(f.Key)==null&&(SparseFgKeys.Contains(f.Key)||RateKeys(d,"localRateKeys").Contains(f.Key)))continue;
                 if(automatic&&RateKeys(d,"mfgRateKeys").Contains(f.Key))continue;
-                var raw=Validate(f,sparse&&f.Key=="NRDLSSMFGDynamic"&&read(f.Key)==null?"0":f.Value);
+                var raw=Validate(f,sparse&&f.Key=="NRDLSSMFGDynamic"&&read(f.Key)==null?"0":rawValue);
                 values[f.Key]=f.Kind=="boolean"?(object)(raw=="1"):f.Kind=="integer"?(object)Int64.Parse(raw,Inv):f.Kind=="number"?(object)Double.Parse(raw,Inv):raw;
             }
             }
