@@ -8367,6 +8367,19 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         delivery.discovered_depth = true;
         Check(delivery.HasGameMotion() && !stamp(4, {.25f, -.125f}) && !delivery.HasNativePair(7, 4),
               "a discovered depth texture cannot borrow the SR pair receipt");
+        {
+          const auto known = delivery.native_depth_convention_known;
+          const auto reversed = delivery.native_depth_inverted;
+          delivery.native_depth_inverted = false;
+          delivery.native_depth_convention_known = false;
+          const auto observed = resolve();
+          Check(native::StandaloneDepthSource(delivery) == renodx::addons::dlss5::scene_feed::Source::DISCOVERED
+                    && observed.camera.available && observed.motion.texture == motion.Get()
+                    && observed.depth.texture == depth.Get() && !delivery.HasNativePair(7, 4),
+                "a fenced observed D needs neither the original DSV nor a reverse-Z source to complete SDK M");
+          delivery.native_depth_inverted = reversed;
+          delivery.native_depth_convention_known = known;
+        }
         auto mixed = delivery;
         mixed.native_depth_inverted = true;
         const auto stamp_phase = [&](uintptr_t depth_source, uint64_t sequence, float phase) {
