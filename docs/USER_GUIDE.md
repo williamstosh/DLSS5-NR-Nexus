@@ -100,12 +100,14 @@ Bridge sends the final image with the HUD to Carrier and leaves the game EXE unc
 | Change NR order | **NR passes before DLSS SR** and **NR passes before VSR** share one setting. With two Present passes, **0** runs both after upscaling, **1** runs one on each side and **2** runs both first. |
 | Frame generation | Bridge receives the final image. Use **Nexus FG**, or leave **Auto** in the development build. In v2.3.0 turn on optical flow for motion-based models. VFG and Frayxel-FG can use color alone. |
 
-**Game depth in Carrier.** In the development build, use **General → Scene data → [Scene Feed](#en-scene-feed)**. It starts on. NR and compatible frame generation algorithms can use game depth with SR off. Carrier can combine it with motion from a different source.
+**Scene data in Carrier.** In the development build, use **General → Scene data → [Scene Feed](#en-scene-feed)**. It starts on. NR and compatible frame generation algorithms can use game depth with SR off. Carrier can combine it with motion from a different source.
 
 | Scene Feed | What happens in the development build |
 | --- | --- |
-| **On** | Carrier requests only the missing inputs. Compatible DX9Ex, DX10/10.1, DX11, DX12, Vulkan and OpenGL paths can supply depth. Some games also provide camera data for motion reconstruction. |
+| **On** | Carrier requests missing inputs as needed. Compatible DX9Ex, 9On12, DX10/10.1, DX11, DX12, Vulkan and OpenGL paths can send game depth. Motion and camera data depend on which resources the game exposes. |
 | **Off** | Bridge stops looking for game depth and motion. Color transfer, direct SDK inputs and supported motion estimation remain available. |
+
+DX9 and DX9Ex share scene detection. When a game uses 9On12, Bridge can transfer compatible textures over the DX12 connection. The ordinary DX9 readback path keeps its color fallback without copying extra full-resolution images to the CPU each frame. Check **Scene data** in gameplay to see what reached each feature. Coverage on older APIs is still being tested.
 
 On DX9Ex, DX10/10.1, DX11 and OpenGL, **General → Source compatibility (experimental) → Depth precision** changes the transfer format on the next launch. **Auto** prefers FP16 and can use FP32. **FP32** requests 32-bit depth. An old **Off** setting migrates to automatic precision. Only **Scene Feed** controls discovery.
 
@@ -371,7 +373,14 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 | 2. Fill only what the algorithm needs | Missing motion can use optical flow. Choose **Motion estimator** to adjust it. Usable depth stays available. A flat depth plane is used only where the algorithm accepts one. Color-only paths need no extra motion or depth estimation. |
 | 3. Check the result | Open the [runtime monitor](#en-capture) in gameplay and look at **Scene data** for the source and validity of each input. Use your assigned key, including **F11** on older bindings. If estimated motion is still unavailable, Nexus keeps a supported fallback or skips that operation. |
 
-NR, SR and FG can use different sources in the same frame. Moving an NR pass leaves source selection automatic.
+NR, SR and FG can use different sources in the same frame. Moving an NR pass leaves source selection automatic. When DX11 provides motion for only part of a scene, Nexus can keep those pixels, including stationary ones, and fill gaps using available scene data.
+
+Two optional controls under **Scene data** start off. Try one at a time in the same scene. Turning off **Scene Feed** suspends both and keeps your choices.
+
+| Control | When to try it |
+| --- | --- |
+| **Picture motion layers** | When motion is reconstructed from images and foreground objects move differently from the background. Check object edges as you pan. This can cost extra GPU time. |
+| **Detect stationary UI** | When fixed HUD elements smear during movement. On paths that can separate the scene and HUD, compare the reticle and menus while turning the camera. |
 
 | Game and API tested in development | Inputs observed during gameplay |
 | --- | --- |
@@ -1296,12 +1305,14 @@ Bridge 保留游戏 EXE，把最终画面交给 Carrier 处理。HUD 包含在�
 | 调整 NR 顺序 | **DLSS 超分前的 NR 次数**和 **VSR 前的 NR 次数**共用同一设置。使用两次 Present NR 时，选 **0** 在超分后执行两次，选 **1** 在超分前后各执行一次，选 **2** 在超分前执行两次。 |
 | 补帧 | Bridge 接收最终画面。选择 **Nexus FG**，开发版可保留**自动**。v2.3.0 的运动模型需开启光流估算。VFG 和 Frayxel-FG 可只用颜色帧。 |
 
-**Carrier 游戏深度。** 开发版可在**通用 → 场景数据 → [场景输入](#zh-scene-feed)**中控制，默认开启。即使关闭超分，NR 和需要深度的补帧算法也能使用游戏深度。Carrier 可以把它与其他来源的运动组合。
+**Carrier 场景数据。** 开发版可在**通用 → 场景数据 → [场景输入](#zh-scene-feed)**中控制，默认开启。即使关闭超分，NR 和需要深度的补帧算法也能使用游戏深度。Carrier 可以把它与其他来源的运动组合。
 
 | 场景输入 | 开发版行为 |
 | --- | --- |
-| **开** | 只请求缺失的场景数据。兼容的 DX9Ex、DX10/10.1、DX11、DX12、Vulkan 和 OpenGL 路径可提供深度。部分游戏还可结合相机数据与深度重建运动。 |
+| **开** | 按需请求缺失的场景数据。兼容的 DX9Ex、9On12、DX10/10.1、DX11、DX12、Vulkan 和 OpenGL 路径可传输游戏深度。运动和相机数据取决于游戏提供的资源。 |
 | **关** | Bridge 停止搜索游戏深度和运动，仍可传输颜色，使用 SDK 直接输入和受支持的运动估算。 |
+
+DX9 和 DX9Ex 共用场景发现。游戏使用 9On12 时，Bridge 可沿 DX12 通道传输兼容纹理。普通 DX9 读回路径保留颜色兜底，不逐帧向 CPU 额外复制全分辨率图像。进入关卡后可在**场景数据**中查看各功能实际使用的输入。旧 API 的覆盖范围仍在实测。
 
 使用 DX9Ex、DX10/10.1、DX11 和 OpenGL 时，可在**通用 → 源端兼容选项（实验性）→ 深度精度**调整下次启动时的传输格式。**自动**优先 FP16，也可用 FP32。**FP32** 请求 32 位深度。旧版的**关闭**会迁移为自动精度，是否采集统一由**场景输入**控制。
 
@@ -1568,7 +1579,14 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 2. 只补足算法所需的数据 | 缺少运动时可用光流估算，参数在**运动估算器**中调整。已有可用深度会保留，仅当算法允许时才用固定深度平面兜底。只用颜色帧的路径不会额外估算运动或深度。 |
 | 3. 检查实际结果 | 进入游玩场景，按[运行监视器快捷键](#zh-capture)查看**场景数据**中各项来源及有效性。沿用旧绑定时可按 **F11**。估算运动尚未就绪时，Nexus 会沿用可用的回退路径或跳过该项处理。 |
 
-同一帧中，NR、超分和补帧使用的数据来源可以不同。改变 NR 的介入点后仍会自动选源。
+同一帧中，NR、超分和补帧使用的数据来源可以不同。改变 NR 的介入点后仍会自动选源。DX11 游戏只提供局部运动时，Nexus 可保留这些像素的运动信息，包括真实静止的像素，再根据可用的场景数据补全空缺。
+
+**场景数据**下的两项可选功能默认关闭。建议在同一场景中每次只开启一项做对照。关闭**场景输入**会暂停两项功能，并保留你的选择。
+
+| 设置 | 何时尝试 |
+| --- | --- |
+| **画面运动分层** | 通过画面重建运动时，如果前景物体与背景运动不同，可开启后转动镜头，观察物体边缘。这会增加一些 GPU 开销。 |
+| **检测静止界面元素** | 如果转镜时固定的 HUD 出现拖影，可在支持分离场景和 HUD 的路径下试用，对比准星和菜单的稳定性。 |
 
 | 开发版实测游戏与 API | 游玩时实际使用的数据 |
 | --- | --- |

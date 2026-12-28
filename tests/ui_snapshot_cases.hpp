@@ -1619,8 +1619,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fit_settings_page();
       }
       check_scene_data(settings);
-      check(shows_temporal_text(ui::Tr("Scene Feed")) && shows_temporal_text(ui::Tr("Motion estimator")),
-            "Scene data shows the discovery switch and estimator");
+      check(shows_temporal_text(ui::Tr("Scene Feed")) && shows_temporal_text(ui::Tr("Motion estimator"))
+                && shows_temporal_text(ui::Tr("Picture motion layers")) && shows_temporal_text(ui::Tr("Detect stationary UI")),
+            "Scene data shows the discovery switch, optional refinements and estimator");
     };
     const auto setting_value_id = [](const ImGuiWindow* window, const runtime::Setting& setting) {
       return ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID));

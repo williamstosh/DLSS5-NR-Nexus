@@ -2880,6 +2880,11 @@ int main() {
       const auto control = [&](const char* key) { return ImHashStr("##value", 0, ImHashStr(key, 0, window->ID)); };
       const auto toggle = control(runtime::kSetSceneFeed.key);
       check(items.contains(toggle) && !items.at(toggle).disabled, "Scene Feed remains available at every Hook Point");
+      for (const auto* option : {&runtime::kSetScenePictureLayers, &runtime::kSetSceneInterfaceStands}) {
+        const auto id = control(option->key);
+        check(items.contains(id) && items.at(id).disabled == (runtime::kSetSceneFeed.Get() == 0.f),
+              "Only the discovery switch suspends the optional picture and UI controls");
+      }
       for (const char* key : {"NRPresentGuides", "NRSceneMotionPolicy", "NRTemporalGuideEstimation", "NRNativeDlaa", "NRSceneTAA"}) {
         const auto* archived = std::string_view(key) == runtime::kSetPresentGuides.key ? &runtime::kSetPresentGuides : nullptr;
         check(runtime::preset_ui::FindSetting(key) == archived && !items.contains(control(key))
