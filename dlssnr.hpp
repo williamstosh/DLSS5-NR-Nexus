@@ -45358,11 +45358,11 @@ inline void DrawSectionMonitorSettings() {
   const auto mode_hotkey = monitor_mode_key.load();
   if (hotkey && !MonitorKeyConflict(hotkey)) {
     const auto toggle = VirtualKeyName(hotkey);
-    ImGui::TextDisabled("%s: %s", ui::Tr("Runtime monitor"), toggle.c_str());
+    ImGui::TextWrapped("%s: %s", ui::Tr("Runtime monitor"), toggle.c_str());
   }
   if (mode_hotkey && !MonitorModeKeyConflict(mode_hotkey)) {
     const auto cycle = VirtualKeyName(mode_hotkey);
-    ImGui::TextDisabled("%s: %s", ui::Tr("Monitor display mode"), cycle.c_str());
+    ImGui::TextWrapped("%s: %s", ui::Tr("Monitor display mode"), cycle.c_str());
   }
   if (ui::ActionButton(ui::Tr(ui_monitor_edit_requested ? "Done" : "Edit monitor layout"), "layout_edit")) {
     ui_monitor_edit_requested = !ui_monitor_edit_requested;
@@ -45425,7 +45425,8 @@ inline void DrawSectionMonitorSettings() {
     state.background_opacity = opacity / 100.f;
     changed = true;
   }
-  ui::RowLabel("Quick position", "Edit the monitor layout to save a custom position.");
+  ImGui::TextWrapped("%s", ui::Tr("Quick position"));
+  ui::ItemTooltip("%s", ui::Tr("Edit the monitor layout to save a custom position."));
   ImGui::PushID("monitor_placement");
   changed |= ui::DrawMonitorPlacement(&state);
   ImGui::PopID();

@@ -1634,6 +1634,7 @@ inline bool DrawPositionGrid(int* anchor) {
         *anchor = index;
         changed = true;
       }
+      controller::Track(id);
       const auto lo = ImGui::GetItemRectMin();
       const auto hi = ImGui::GetItemRectMax();
       const ImU32 ink = ToU32(*anchor == index ? CurrentTheme().on_accent : CurrentTheme().text_secondary);
