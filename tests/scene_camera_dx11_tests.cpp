@@ -311,7 +311,8 @@ void CheckFamilyProfiles() {
   previous.id = 500;
   previous.width = vectors.width = WIDTH / 2;
   previous.height = vectors.height = HEIGHT / 2;
-  Check(internal::ReadMotionProfile(pass, f.resources).valid, "Dunia maps the half-size pair to t2");
+  pass.other_views = true;
+  Check(internal::ReadMotionProfile(pass, f.resources).valid, "Dunia maps t0/t1 to t2 with an auxiliary view");
   vectors.width += 2;
   previous.width = vectors.width;
   Check(!internal::ReadMotionProfile(pass, f.resources).valid, "unrelated vector dimensions");
@@ -335,6 +336,7 @@ void CheckRespawn() {
     std::memcpy(f.resources.view.data(), values.data(), sizeof(values));
     return f.history.Observe(pass, f.resources);
   };
+  pass.other_views = true;
   Check(!observe(0).phase_known, "Respawn needs an adjacent phase");
   values[0] *= -1;
   const auto e = observe(1);

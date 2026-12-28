@@ -194,9 +194,10 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   if (window.tracing) {
     discovery::Record(context, &pass, reader);
     if (indirect) return false;
-    if (pass.graph.accepted && window.observer) match = true;
+    if ((pass.graph.accepted || pass.graph.stretch_input < pass.input_count) && window.observer) match = true;
   }
-  if (!pass.graph.accepted && (pass.colors == 0 || (pass.depths == 0 && pass.motions == 0))) return false;
+  if (!pass.graph.accepted && pass.graph.stretch_input >= pass.input_count
+      && (pass.colors == 0 || (pass.depths == 0 && pass.motions == 0))) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (!match && !window.capture) return false;
 #else

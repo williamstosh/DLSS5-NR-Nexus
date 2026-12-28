@@ -35,8 +35,11 @@ Nexus tracks the render area and resource state in submission order. The [Bridge
 offers raw RG16F, RG32F and RGBA16 SNORM candidates for the Carrier color audit.
 
 The [DX11 temporal writer](sr/scene_taa_dx11.hpp), [graph](temporal/scene_graph_dx11.hpp) and [SR handoff](sr/scene_dx11.hpp)
-adapt MFG Unlocker's [GameEffectDraw, GameEffectDispatch and ApplyEffect](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d11.cpp#L4908-L5456),
-[CopySquares, ReadTone and WatchTone](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d11.cpp#L5547-L5707)
+adapt MFG Unlocker's [NoteTemporalVectors](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d11.cpp#L3438-L3501),
+[GameEffectDraw, GameEffectDispatch and ApplyEffect](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d11.cpp#L4908-L5456),
+[CopySquares, ReadTone and WatchTone](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d11.cpp#L5547-L5707),
+[HoldStretch and StretchReads](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d11.cpp#L6732-L6826),
+[StretchBinding](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d11.cpp#L9312-L9352)
 and [FrameJitterLocked](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live.cpp#L2394-L2416).
 Nexus uses its ReShade callback arguments, shared depth picker, private D3D11 evaluation textures and native output writer
 to preserve auxiliary game outputs and to leave failed edits to the original call.

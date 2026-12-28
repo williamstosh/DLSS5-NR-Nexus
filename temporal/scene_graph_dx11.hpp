@@ -321,6 +321,7 @@ class Tracker {
     writes_[current_].table.fill({});
     order_ = peer_order_ = 0;
     accepted = finished = false;
+    stretch_ = Stretch::NONE;
     proof = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
     summary = {.frame = next};
@@ -370,6 +371,7 @@ class Tracker {
 
   void Transfer(graph::Id dst, graph::Id src, graph::Kind kind, const float* clear_depth = nullptr) noexcept {
     if (!dst || dst == src) return;
+    if (dst == proof.output_id) stretch_ = Stretch::NONE;
     scene.trace.Transfer(dst, src, kind);
     auto* use = writes_[current_].Find(dst);
     if (!use) return scene.trace.Invalidate("write_capacity");
@@ -394,9 +396,16 @@ class Tracker {
     bool clipped = missing || unknown_shader;
     auto& role = pass->graph;
     role = {};
+    const auto& viewport = pass->viewport;
+    const auto& first = pass->outputs[0];
+    const bool fill = stretch_ != Stretch::NONE && !pass->compute && !first.slot && !first.mip
+                      && first.width == frame.width && first.height == frame.height
+                      && viewport.TopLeftX == 0 && viewport.TopLeftY == 0
+                      && viewport.Width == float(frame.width) && viewport.Height == float(frame.height);
     const Use* depth = nullptr;
     Use* motion = nullptr;
     const bool temporal_vectors = ::scene_feed::engine_motion::FromTemporalPass(frame.family);
+    const auto partner = temporal_vectors ? internal::TemporalPartner(*pass, &role.color) : UINT32_MAX;
     bool multiple = false;
     for (uint32_t i = 0; i < pass->input_count; ++i) {
       const auto& input = pass->inputs[i];
@@ -404,8 +413,20 @@ class Tracker {
         clipped = true;
         continue;
       }
+      if (fill && input.id == proof.output_id && role.stretch_input == UINT32_MAX) {
+        role.stretch_input = i;
+        role.stretch = stretch_;
+      }
       auto* current = writes_[current_].Find(input.id);
       auto* previous = writes_[current_ ^ 1].Find(input.id);
+      // NoteTemporalVectors uses the actual pair read by the PS. Its
+      // compute writer can be smaller than the graph's picture range
+      // (half of a low-resolution scene). Do not invent a geometry edge.
+      if (partner != UINT32_MAX && !input.slot && current && !current->id) {
+        current->id = input.id;
+        current->draws = 1;
+        current->rank = policy::VelocityRank(input.format);
+      }
       const bool written = current && current->id == input.id;
       const bool vectors = written && current->rank && current->draws && policy::VelocityRank(input.format)
           && !::scene_feed::engine_motion::NeverVelocity(frame.family, input.format)
@@ -448,7 +469,6 @@ class Tracker {
     if (missing) step.other = true;
     bool adjacent = !temporal_vectors;
     if (step.temporal && temporal_vectors) {
-      const auto partner = motion ? internal::TemporalPartner(*pass, &role.color) : UINT32_MAX;
       if (!motion || multiple || step.clipped || step.other || preserves || clipped || partner == UINT32_MAX) {
         step.other = true;
       } else {
@@ -461,6 +481,15 @@ class Tracker {
           scene.trace.Invalidate("ambiguous_vector_pair");
           step.other = true;
         } else {
+          // Dunia binds four or five textures on different frames.
+          // Keep every edge for display and history, but identify the
+          // layout by its stable vector pair and picture, as in GameEffectDraw.
+          policy::EffectRead primary[3]{};
+          for (UINT r = 0; r < count; ++r) {
+            const auto slot = pass->inputs[indices[r]].slot;
+            if (slot < std::size(primary)) primary[slot] = reads[r];
+          }
+          step.shape = graph::Describe(false, step.pipeline, primary, 3, writes.data(), pass->output_count, true).shape;
           role.motion_previous = partner;
           motion->partner = id;
           adjacent = prior && prior->id == id && prior->partner == motion->id;
@@ -539,11 +568,29 @@ class Tracker {
             break;
           }
         }
-        if ((outputs.dlss == 0 || screen) && out.width == frame.width && out.height == frame.height
+        const bool scaled = temporal_vectors && !role.part && out.width < frame.width && out.height < frame.height;
+        const bool partial = frame.family == MotionFamily::eCreation && !pass->compute && pass->output_count == 2
+                             && viewport.TopLeftX == 0 && viewport.TopLeftY == 0
+                             && viewport.Width < float(frame.width) && viewport.Height < float(frame.height)
+                             && viewport.Width > 0 && viewport.Height > 0;
+        // A direct output (or its whole copy) reaches the screen already.
+        // Only an intermediate first MRT waits for a stretching draw.
+        const bool corner = partial && !slot && out.id != displayed_ && !scene.last.outputs.Has(displayed_);
+        if (partial && !paired) {
+          const auto width = ::scene_feed::creation_policy::WholePart(viewport.Width);
+          const auto height = ::scene_feed::creation_policy::WholePart(viewport.Height);
+          const auto area = policy::RegionOf(0, 0, width, height, picture.width, picture.height, true);
+          role.part = area.part;
+          role.cut = width != viewport.Width && height != viewport.Height;
+          role.width = area.width;
+          role.height = area.height;
+        }
+        if ((outputs.dlss == 0 || screen) && (scaled || (out.width == frame.width && out.height == frame.height))
             && (!pass->compute || (pass->groups[2] == 1 && group.Valid()
                 && policy::CoversImage(pass->groups[0], pass->groups[1], out.width, out.height, group)))) {
           role.temporal = true;
           role.output = slot;
+          role.stretch = scaled ? Stretch::RESAMPLE : (corner ? Stretch::CORNER : Stretch::NONE);
           role.accepted = !accepted && !multiple && role.layout && role.history != UINT32_MAX && !scene.trace.Incomplete()
                           && adjacent && scene.Motion() == motion->Key() && scene.last.displayedSlot == role.output && traced;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -585,6 +632,7 @@ class Tracker {
       const auto& out = pass->outputs[i];
       if (out.id && !out.mip && Sized(out)) Written(out, 1, false, pass->viewport);
     }
+    if (role.accepted) stretch_ = role.stretch;
   }
 
   DisplayProof Finish(graph::Id displayed, ID3D11DeviceContext* context = nullptr,
@@ -670,6 +718,7 @@ class Tracker {
   uint32_t current_ = 0, order_ = 0, peer_order_ = 0;
   uint64_t displayed_ = 0, depth_ = 0, motion_ = 0;
   uint32_t slot_ = UINT32_MAX;
+  Stretch stretch_ = Stretch::NONE;
 
   void Remember(const Pass& pass, const graph::Step& step, size_t at, const policy::EffectRead* reads,
                 uint32_t count, uint64_t depth, uint64_t motion) noexcept {
@@ -814,6 +863,7 @@ class Tracker {
   }
 
   void Written(const Surface& target, uint32_t draws, bool depth, const D3D11_VIEWPORT& viewport) noexcept {
+    if (target.id == proof.output_id) stretch_ = Stretch::NONE;
     auto* use = writes_[current_].Find(target.id);
     if (!use) return scene.trace.Invalidate("write_capacity");
     use->id = target.id;
@@ -1000,9 +1050,14 @@ inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& r
     const auto slot = (selected.pipeline == pass->shader.generation && selected.displayedSlot < pass->output_count
                            ? selected.displayedSlot : 0u);
     const auto& target = pass->outputs[slot];
+    // Creation can write its scene into a corner, keeping the other
+    // target for history. This draw still runs and writes both targets.
+    const bool corner = pass->frame.family == MotionFamily::eCreation && pass->output_count == 2
+                        && target.width == pass->frame.width && target.height == pass->frame.height
+                        && viewport.Width < float(target.width) && viewport.Height < float(target.height);
     preserves = viewport.TopLeftX != 0 || viewport.TopLeftY != 0
-                || viewport.Width != static_cast<float>(target.width)
-                || viewport.Height != static_cast<float>(target.height);
+                || (!corner && (viewport.Width != static_cast<float>(target.width)
+                                || viewport.Height != static_cast<float>(target.height)));
     ComPtr<ID3D11BlendState> blend;
     context->OMGetBlendState(&blend, nullptr, nullptr);
     if (blend) {

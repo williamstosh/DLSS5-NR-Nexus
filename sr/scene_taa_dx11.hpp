@@ -156,11 +156,12 @@ struct TemporalPicture {
   ToneWatch tone;
   ComPtr<ID3D11Texture2D> input, packed;
   ComPtr<ID3D11RenderTargetView> input_view, packed_view;
+  ComPtr<ID3D11ShaderResourceView> packed_read, scratch_read;
   ComPtr<ID3D11VertexShader> vertex;
   std::array<ComPtr<ID3D11PixelShader>, 3> pixel;
   ComPtr<ID3DDeviceContextState> state;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-  UINT width = 0, height = 0;
+  UINT width = 0, height = 0, packed_width = 0, packed_height = 0;
 
   enum Transfer : UINT { COPY, DECODE, ENCODE };
 
@@ -249,11 +250,16 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
           UINT count = 1;
           D3D11_RECT rect{};
           context->RSGetScissorRects(&count, &rect);
-          if (!count || rect.left > 0 || rect.top > 0 || rect.right < LONG(target.width)
-              || rect.bottom < LONG(target.height)) return false;
+          if (!count || rect.left > 0 || rect.top > 0 || float(rect.right) < pass.viewport.Width - 2.f
+              || float(rect.bottom) < pass.viewport.Height - 2.f) return false;
         }
       }
     }
+    // DirectPassRefusal: the viewport and active image are rounded independently.
+    if (pass.frame.family == frame11::MotionFamily::eCreation && !pass.compute
+        && pass.viewport.Width < float(pass.frame.width) && pass.viewport.Height < float(pass.frame.height)
+        && (std::abs(pass.viewport.Width - float(render_width)) > 2.f
+            || std::abs(pass.viewport.Height - float(render_height)) > 2.f)) return false;
     Transfer mode = COPY;
     if (policy::ToneOutput(picture.format, target.format)) {
       const auto encoding = tone.Observe(context, pass, resources);
@@ -263,16 +269,13 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
       if (encoding == policy::PassTone::eDecoded && !srgb) mode = DECODE;
       if (encoding == policy::PassTone::ePlain && srgb) mode = ENCODE;
     }
-    if (width != render_width || height != render_height || format != target.format) {
+    if (width != render_width || height != render_height) {
       input.Reset();
-      packed.Reset();
       input_view.Reset();
-      packed_view.Reset();
       width = render_width;
       height = render_height;
-      format = target.format;
     }
-    if (!input || (format != DXGI_FORMAT_R16G16B16A16_FLOAT && !packed_view)) {
+    if (!input) {
       ComPtr<ID3D11Device> device;
       context->GetDevice(&device);
       D3D11_TEXTURE2D_DESC desc{
@@ -283,16 +286,6 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
           || FAILED(device->CreateRenderTargetView(input.Get(), nullptr, input_view.ReleaseAndGetAddressOf()))) {
         input.Reset();
         return false;
-      }
-      if (format != desc.Format) {
-        desc.Width = target.width;
-        desc.Height = target.height;
-        desc.Format = format;
-        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-        if (FAILED(device->CreateTexture2D(&desc, nullptr, packed.ReleaseAndGetAddressOf()))
-            || FAILED(device->CreateRenderTargetView(packed.Get(), nullptr, packed_view.ReleaseAndGetAddressOf()))) {
-          return false;
-        }
       }
     }
     if (picture.format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
@@ -310,16 +303,65 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     return view && Convert(context, view.Get(), input_view.Get(), width, height, mode);
   }
 
+  // The stretching draw can use a different typed view (notably sRGB).
+  // Resolve that view here rather than guessing its format at TAA.
+  bool Pack(ID3D11DeviceContext* context, ID3D11Texture2D* result, DXGI_FORMAT target,
+            UINT x, UINT y, bool readable) noexcept {
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    if (!scratch_read && FAILED(device->CreateShaderResourceView(result, nullptr, &scratch_read))) return false;
+    if (target == DXGI_FORMAT_R16G16B16A16_FLOAT) return true;
+    if (!packed_view || format != target || packed_width != x || packed_height != y) {
+      packed_view.Reset();
+      packed_read.Reset();
+      const D3D11_TEXTURE2D_DESC desc{
+          .Width = x, .Height = y, .MipLevels = 1, .ArraySize = 1,
+          .Format = target, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, packed.ReleaseAndGetAddressOf()))
+          || FAILED(device->CreateRenderTargetView(packed.Get(), nullptr, &packed_view))) return false;
+      format = target;
+      packed_width = x;
+      packed_height = y;
+    }
+    if (readable && !packed_read && FAILED(device->CreateShaderResourceView(packed.Get(), nullptr, &packed_read))) return false;
+    return Convert(context, scratch_read.Get(), packed_view.Get(), x, y, COPY);
+  }
+
+  static void Replay(ID3D11DeviceContext* context, const frame11::Pass& pass) noexcept {
+    if (pass.compute) {
+      context->Dispatch(pass.groups[0], pass.groups[1], pass.groups[2]);
+    } else if (pass.draw.indexed) {
+      const auto& draw = pass.draw;
+      context->DrawIndexedInstanced(draw.count, 1, draw.first, draw.base_vertex, draw.instance);
+    } else {
+      context->DrawInstanced(pass.draw.count, 1, pass.draw.first, pass.draw.instance);
+    }
+  }
+
   bool Commit(ID3D11DeviceContext* context, const frame11::Pass& pass, const frame11::Resources& resources,
               ID3D11Texture2D* result) noexcept {
-    const auto slot = pass.graph.output;
+    const bool stretch = pass.graph.stretch_input < pass.input_count;
+    const auto slot = stretch ? 0u : pass.graph.output;
     const auto& target = pass.outputs[slot];
-    if (packed_view) {
-      ComPtr<ID3D11Device> device;
-      context->GetDevice(&device);
-      ComPtr<ID3D11ShaderResourceView> view;
-      if (FAILED(device->CreateShaderResourceView(result, nullptr, &view))
-          || !Convert(context, view.Get(), packed_view.Get(), target.width, target.height, COPY)) return false;
+    // live_d3d11.cpp, StretchBinding. The TAA itself has already run. In
+    // Dunia the game samples its smaller picture; temporarily bind the
+    // full-size result in that slot. A corner pass instead samples only a
+    // region, so preserve the draw and replace the picture it produces.
+    if (stretch && pass.graph.stretch == frame11::Stretch::RESAMPLE) {
+      const auto& read = pass.inputs[pass.graph.stretch_input];
+      if (!Pack(context, result, read.format, target.width, target.height, true)) return false;
+      auto* replacement = read.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? scratch_read.Get() : packed_read.Get();
+      ComPtr<ID3D11ShaderResourceView> original;
+      context->PSGetShaderResources(read.slot, 1, &original);
+      context->PSSetShaderResources(read.slot, 1, &replacement);
+      Replay(context, pass);
+      context->PSSetShaderResources(read.slot, 1, original.GetAddressOf());
+      return true;
+    }
+    // D3D11 CopySubresourceRegion does not resolve multisampled targets.
+    if (target.samples != 1) return false;
+    if (target.format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+      if (!Pack(context, result, target.format, target.width, target.height, false)) return false;
       result = packed.Get();
     }
 
@@ -327,7 +369,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     // immediate context replays the original only once, with its own bindings.
     // No fallible work follows a game write. On any earlier failure ReShade
     // calls the original unchanged, including the game's history and masks.
-    bool replay = pass.output_count > 1 || pass.other_views;
+    bool replay = stretch || pass.output_count > 1 || pass.other_views;
     if (!replay) {
       // PlainDispatch checks the extra UAV registers and stream outputs.
       // Retain the writing command when they are present.
@@ -357,19 +399,8 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         replay = true;
       }
     }
-    if (replay) {
-      if (pass.compute) {
-        context->Dispatch(pass.groups[0], pass.groups[1], pass.groups[2]);
-      } else {
-        const auto& draw = pass.draw;
-        if (draw.indexed) {
-          context->DrawIndexedInstanced(draw.count, 1, draw.first, draw.base_vertex, draw.instance);
-        } else {
-          context->DrawInstanced(draw.count, 1, draw.first, draw.instance);
-        }
-      }
-    }
-    context->CopySubresourceRegion(resources.outputs[slot].Get(), target.mip, 0, 0, 0, result, 0, nullptr);
+    if (replay) Replay(context, pass);
+    context->CopySubresourceRegion(resources.outputs[slot].Get(), target.subresource, 0, 0, 0, result, 0, nullptr);
     return true;
   }
 };

@@ -84,6 +84,7 @@ struct Stream {
   ue4::Fields fields;
   Gate gate;
   Receipts receipts;
+  std::optional<Receipt> stretch;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> scratch;
   uint64_t qpc = 0;
   uint64_t last_reset = 0;
@@ -191,6 +192,12 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
       }
     }
     window.counts.audit_active = window.stream != nullptr;
+  }
+  // EndStretch: only a draw consuming this frame's original may
+  // publish its replacement. A missed stretch leaves the game in charge.
+  if (window.stream && window.stream->stretch) {
+    window.stream->stretch.reset();
+    if (!window.stream->committed) ++window.counts.undelivered;
   }
   window.counts.engine = engine;
   ++window.generation;
@@ -483,7 +490,8 @@ inline std::optional<Receipt> Poll(ID3D11DeviceContext* context, uint64_t epoch)
 
 inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const feed::Resources& resources) noexcept {
   const bool known = pass.compute && ue4::KnownShader(pass.shader.crc32);
-  if (!context || (!known && !pass.graph.accepted)) {
+  const bool stretch = pass.graph.stretch_input < pass.input_count;
+  if (!context || (!known && !pass.graph.accepted && !stretch)) {
     return false;
   }
   auto& window = internal::window;
@@ -495,6 +503,13 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   bool engine_layout = false;
   bool needs_motion = false;
   uint64_t generation = 0, scene_generation = 0;
+  const auto current_output = [&] {
+    // The owner inspects live SDK state. Do not hold the observer lock
+    // while asking it, either before evaluation or before publication.
+    return enabled.load(std::memory_order_relaxed) && scene_feed::Enabled() && scene_generation == scene_feed::Generation()
+        && (!output || (output.generation == pass.frame.epoch && output_framerate::IsCurrentOutput(output)
+                        && !(fg_owner ? fg_owner(output) : output_framerate::NativeMode(output).value_or(0) != 0)));
+  };
   // Only recheck the view on a collision or failed decode. The same UE4
   // shader also runs on subviews with a separate history and output UAV.
   const auto other_view = [&](const internal::Stream* current) noexcept {
@@ -509,6 +524,30 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       return false;
     }
     const bool upstream = window.blocked || window.upstream_ns != 0;
+    if (stretch) {
+      // The original TAA wrote its own history and never saw the SDK
+      // image. Its downstream draw receives that image only when it runs.
+      if (upstream || !window.stream || !window.stream->stretch || !pass.draw.count) return false;
+      generation = window.generation;
+      scene_generation = window.scene_generation;
+      output = window.output;
+      fg_owner = window.fg_owner;
+      stream.reset(std::exchange(window.stream, nullptr));
+      lock.unlock();
+      const bool committed = current_output()
+                             && stream->picture.Commit(context, pass, resources, stream->scratch.Get());
+      lock.lock();
+      if (window.generation == generation && window.Current()) {
+        if (committed && !stream->committed) {
+          // Additional reads of the same image share the replacement.
+          window.counts.Delivered(*stream->stretch);
+          stream->reset = false;
+          stream->committed = true;
+        }
+        window.stream = stream.release();
+      }
+      return committed;
+    }
     if (upstream && !window.needs_fields) return false;
     const auto& engine = window.counts.engine;
     engine_layout = pass.compute && !engine.ContradictsUe4() && ue4::Matches(pass);
@@ -628,13 +667,6 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     counts.native_pixels = counts.reconstructed_pixels = counts.unknown_pixels = 0;
   }
 
-  const auto current_output = [&] {
-    // The owner inspects live SDK state. Do not hold the observer lock
-    // while asking it, either before evaluation or before publication.
-    return enabled.load(std::memory_order_relaxed) && scene_feed::Enabled() && scene_generation == scene_feed::Generation()
-        && (!output || (output.generation == pass.frame.epoch && output_framerate::IsCurrentOutput(output)
-                        && !(fg_owner ? fg_owner(output) : output_framerate::NativeMode(output).value_or(0) != 0)));
-  };
   const bool translate = dispatch && current_output();
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto decode_start = output_framerate::NowNs();
@@ -784,7 +816,9 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
 #if defined(NR_NEXUS_DEV_CONTROL)
         const auto write_start = output_framerate::NowNs();
 #endif
-        if (!stale && use_audit) {
+        if (!stale && use_audit && pass.graph.stretch != feed::Stretch::NONE) {
+          stream->stretch = submission;
+        } else if (!stale && use_audit) {
           committed = stream->picture.Commit(context, pass, resources, stream->scratch.Get());
         } else if (!stale && direct) {
           committed = stream->decoder.Commit(context, pass, resources, stream->scratch.Get());
@@ -812,7 +846,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   stream->committed = committed;
   stream->continuous = motion_history;
   stream->reset = !committed && !conditional;
-  if (reset && !stream->reset) stream->last_reset = pass.frame.sequence;
+  if (reset && (!stream->reset || stream->stretch)) stream->last_reset = pass.frame.sequence;
   {
     std::unique_lock lock(window.mutex);
     if (use_audit) {
@@ -838,7 +872,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
             window.counts.Delivered(submission);
           } else if (conditional) {
             ++window.counts.conditional;
-          } else {
+          } else if (!stream->stretch) {
             ++window.counts.undelivered;
             if (stale) {
               ++window.counts.stale_generation;

@@ -21,7 +21,7 @@ namespace phase_policy = ::scene_feed::respawn_policy;
 // Dunia's paired t0/t1 vectors can be full or half resolution. The current
 // picture at t2 determines the scene size, even when the draw never reads Z.
 inline uint32_t TemporalPartner(const Pass& pass, uint32_t* picture = nullptr) noexcept {
-  if (pass.compute || pass.other_views || !pass.shader.reflected || pass.input_count > pass.inputs.size()) return UINT32_MAX;
+  if (pass.compute || !pass.shader.reflected || pass.input_count > pass.inputs.size()) return UINT32_MAX;
   uint32_t partner = UINT32_MAX;
   motion_policy::PassRead reads[3]{};
   for (uint32_t i = 0; i < pass.input_count; ++i) {
@@ -51,7 +51,7 @@ inline phase_policy::Pass RespawnPass(const Pass& pass, const Resources& resourc
   std::array<float, phase_policy::kPassFloats> values{};
   const auto& graph = pass.graph;
   if (pass.frame.family != MotionFamily::eRespawn || pass.compute || resources.constants_compute
-      || pass.other_views || !pass.shader.reflected || !pass.shader.buffers[phase_policy::kPassSlot]
+      || !pass.shader.reflected || !pass.shader.buffers[phase_policy::kPassSlot]
       || pass.shader.view_registers < values.size() / 4
       || pass.shader.view_registers > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT
       || graph.color >= pass.input_count || graph.color >= pass.inputs.size()

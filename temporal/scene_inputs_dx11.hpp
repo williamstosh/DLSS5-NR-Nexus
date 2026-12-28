@@ -61,6 +61,10 @@ struct Frame {
   MotionFamily family = MotionFamily::eNone;
 };
 
+// MFG Unlocker live_d3d11.cpp, HoldStretch / StretchReads. The source
+// TAA may be a smaller image, or occupy a corner of a display-size image.
+enum class Stretch : uint8_t { NONE, RESAMPLE, CORNER };
+
 // Indices address the compact arrays in Pass and Resources, not register
 // numbers. A graph match identifies roles, never the motion encoding.
 struct GraphEvidence {
@@ -73,6 +77,8 @@ struct GraphEvidence {
   uint32_t motion_previous = UINT32_MAX;
   bool part = false, cut = false;
   bool traced_history = false;
+  Stretch stretch = Stretch::NONE;
+  uint32_t stretch_input = UINT32_MAX;
 };
 
 struct Draw {

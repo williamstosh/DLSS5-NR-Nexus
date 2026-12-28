@@ -358,6 +358,48 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     };
     Check(pixel_at(color.Get()) == 0xff004080 && pixel_at(other.Get()) == 0xff0000ff,
           "original auxiliary retained and selected picture converted");
+    // The game reads green from a smaller texture; DLSS produced red.
+    // A resample must actually sample the red image and restore t3. The
+    // corner draw must run with green and keep it in the secondary MRT.
+    constexpr char STRETCH[] = R"(
+      Texture2D<float4> image : register(t3);
+      void main(out float4 shown : SV_Target0, out float4 other : SV_Target1) {
+        shown = other = image.Load(int3(0,0,0));
+      })";
+    ComPtr<ID3DBlob> copy;
+    ComPtr<ID3D11PixelShader> read;
+    ComPtr<ID3D11Texture2D> reduced;
+    ComPtr<ID3D11ShaderResourceView> binding;
+    const UINT green = 0xff00ff00;
+    const D3D11_SUBRESOURCE_DATA data{&green, sizeof(green), 0};
+    shape.Usage = D3D11_USAGE_DEFAULT;
+    shape.CPUAccessFlags = 0;
+    shape.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    Check(SUCCEEDED(D3DCompile(STRETCH, sizeof(STRETCH) - 1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &copy, nullptr))
+          && SUCCEEDED(device->CreatePixelShader(copy->GetBufferPointer(), copy->GetBufferSize(), nullptr, &read))
+          && SUCCEEDED(device->CreateTexture2D(&shape, &data, &reduced))
+          && SUCCEEDED(device->CreateShaderResourceView(reduced.Get(), nullptr, &binding)), "game stretch resources");
+    context->PSSetShader(read.Get(), nullptr, 0);
+    context->PSSetShaderResources(3, 1, binding.GetAddressOf());
+    auto later = pass;
+    later.inputs[0] = {.id = 4, .slot = 3, .width = 1, .height = 1, .format = shape.Format};
+    later.graph.stretch_input = 0;
+    for (const auto kind : {feed::Stretch::RESAMPLE, feed::Stretch::CORNER}) {
+      later.graph.stretch = kind;
+      context->ClearRenderTargetView(target.Get(), black);
+      context->ClearRenderTargetView(screen.Get(), black);
+      context->OMSetRenderTargets(2, targets, nullptr);
+      Check(edit.Commit(context, later, images, edit.input.Get()), "late image handoff");
+      context->OMSetRenderTargets(0, nullptr, nullptr);
+      ComPtr<ID3D11ShaderResourceView> after;
+      context->PSGetShaderResources(3, 1, &after);
+      Check(after == binding && pixel_at(color.Get()) == 0xff0000ff
+            && pixel_at(other.Get()) == (kind == feed::Stretch::RESAMPLE ? 0xff0000ffu : green),
+            "stretch image, auxiliary output and binding restored");
+    }
+    ID3D11ShaderResourceView* empty = nullptr;
+    context->PSSetShaderResources(3, 1, &empty);
+    context->PSSetShader(pixel.Get(), nullptr, 0);
     // A known sRGB pass must be measured on the original history before
     // it can be replaced. Deliberately present dissimilar luminance tiles.
     std::vector<uint32_t> stored(WIDTH * HEIGHT);
@@ -1112,7 +1154,7 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
     scene::OnPresent(context, pass.frame.sequence - 1, pass.frame.epoch, true, takeover || !with_depth, Evaluate, Retire,
                      {}, 0, false, nullptr, {}, needs_motion);
     const bool replaced = scene::OnPass(context, pass, resources);
-    const bool expected = takeover && next_result == sr::DispatchResult::SUCCESS;
+    const bool expected = takeover && next_result == sr::DispatchResult::SUCCESS && pass.graph.stretch == feed::Stretch::NONE;
     Check(replaced == expected && calls == original_calls + unsigned(takeover),
           "only a successful generic edit replaces the game call");
     Check(scene::QualifyDisplay(context, pass.frame.sequence, pass.frame.epoch, {}, DisplayOf(pass))
@@ -1196,6 +1238,14 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
   next_result = sr::DispatchResult::SUCCESS;
   draw(n++, false, true);
   Check(reset && scene::Snapshot().commits == committed + 2, "resume after a failed edit with a reset");
+  const auto misses = scene::Snapshot().undelivered;
+  pass.graph.stretch = feed::Stretch::RESAMPLE;
+  draw(n++, false, true);
+  Check(!reset && scene::Snapshot().commits == committed + 2, "the original TAA owns its smaller output");
+  pass.graph.stretch = feed::Stretch::NONE;
+  draw(n++, false, true);
+  Check(reset && scene::Snapshot().commits == committed + 3 && scene::Snapshot().undelivered == misses + 1,
+        "missing stretch expires at Present, never vetoes or carries a stale image into the next frame");
   render_width = saved_width;
   render_height = saved_height;
   takeover = false;

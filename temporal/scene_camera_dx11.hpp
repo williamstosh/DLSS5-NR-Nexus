@@ -281,8 +281,8 @@ class SceneCameraHistory {
     const auto& picture = pass.inputs[graph.color];
     const auto offset = internal::RespawnPass(pass, resources);
     if (!history.id || !output.id || history.id == output.id || !motion.id
-        || history.width != frame.width || history.height != frame.height
-        || output.width != frame.width || output.height != frame.height
+        || history.width != output.width || history.height != output.height
+        || (graph.stretch != Stretch::RESAMPLE && (output.width != frame.width || output.height != frame.height))
         || (depth && (!depth->id || depth->id == motion.id || depth->width != picture.width || depth->height != picture.height))
         || (!graph.part && (picture.width != graph.width || picture.height != graph.height))) return invalid();
 

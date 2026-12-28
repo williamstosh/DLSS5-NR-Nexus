@@ -26,7 +26,7 @@ enum class Fault { NONE, REPLACED_PARTNER, OVERWRITTEN_PARTNER, AMBIGUOUS_MOTION
                    SWITCH_DISPLAY, LATE_OVERWRITE, LATE_DUPLICATE, LATE_UNKNOWN, AUXILIARY, LOST_IMAGE };
 
 void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily family = MotionFamily::eNone,
-            bool part = false, bool side = false) {
+            bool part = false, bool side = false, Stretch stretch = Stretch::NONE) {
   const UINT width = scaled ? WIDTH / 2 : WIDTH;
   const UINT height = scaled ? HEIGHT / 2 : HEIGHT;
   discovery::Geometry geometry;
@@ -56,8 +56,8 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily f
       geometry.colors[2].id = 4;
       geometry.colors[2].format = DXGI_FORMAT_R16G16_UNORM;
       if (part) {
-        geometry.viewport.Width = float(width - 1);
-        geometry.viewport.Height = float(height - 1);
+        geometry.viewport.Width = float((stretch == Stretch::CORNER ? width / 2 : width) - 1);
+        geometry.viewport.Height = float((stretch == Stretch::CORNER ? height / 2 : height) - 1);
       }
     }
     if (n == 4 && fault == Fault::AMBIGUOUS_MOTION) {
@@ -65,7 +65,11 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily f
       geometry.colors[2].id = 4;
     }
     if (n == 4 && fault == Fault::OUTSIDE_VIEWPORT) geometry.viewport.TopLeftX = 7;
-    tracker.Draw(geometry, 18);
+    auto observed = geometry;
+    // Half-size vectors can come from a compute pass below the graph's
+    // size range. The first three PS inputs still identify the pair.
+    if (stretch == Stretch::RESAMPLE) observed.colors[1] = {};
+    tracker.Draw(observed, 18);
     Pass pass{.frame = frame, .index = 1, .compute = compute,
               .shader = {.crc32 = 12345, .size = 1024, .threads = {8, 8, 1}, .textures = 15,
                          .reflected = true, .generation = 10},
@@ -91,6 +95,18 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily f
       if (n == 4 && fault == Fault::OVERWRITTEN_PARTNER) tracker.Transfer(previous.id, 0, Operation::Clear);
     }
     pass.outputs[0] = Color(10 + n % 2);
+    if (stretch == Stretch::RESAMPLE) {
+      if (n % 2) {
+        pass.shader.textures.set(5);
+        pass.inputs[pass.input_count++] = {.id = 87, .slot = 5, .width = 32, .height = 32, .format = DXGI_FORMAT_R8_UNORM};
+      }
+      pass.inputs[3].width = pass.outputs[0].width = width;
+      pass.inputs[3].height = pass.outputs[0].height = height;
+    } else if (stretch == Stretch::CORNER) {
+      pass.viewport = geometry.viewport;
+      pass.outputs[1] = Color(41);
+      pass.output_count = 2;
+    }
     if (side) {
       pass.output_count = 2;
       if (compute) {
@@ -167,7 +183,9 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily f
       Check(role.temporal && role.layout && role.color == 0 && role.depth == 1 && role.motion == 2
             && role.history == 3 && role.traced_history && role.output == (side ? 1u : 0u),
             "graph selected incorrect resources");
-      Check(role.width == width && role.height == height && role.depth_draws == 18 && role.motion_draws == 18,
+      Check(role.stretch == stretch && role.width == (stretch == Stretch::CORNER ? width / 2 : width)
+            && role.height == (stretch == Stretch::CORNER ? height / 2 : height)
+            && role.depth_draws == 18 && role.motion_draws == (stretch == Stretch::RESAMPLE ? 1 : 18),
             "wrong active area or usage");
       if (family == MotionFamily::eDunia) {
         Check(role.motion_previous == 4 && internal::MotionIdentity(pass) == std::array<uint64_t, 2>{2, 4},
@@ -176,7 +194,22 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily f
       if (n <= 6) Check(role.reversed == (n == 4), "the last full clear starts a new depth segment");
       else Check(!role.reversed.has_value(), "missing direction stays unknown");
     }
-    tracker.Transfer(20, pass.outputs[side ? 1 : 0].id, Operation::Copy);
+    if (stretch != Stretch::NONE) {
+      Pass upscale{.frame = frame, .index = 2, .shader = {.reflected = true, .generation = 20},
+                   .viewport = {.Width = float(WIDTH), .Height = float(HEIGHT)},
+                   .input_count = 1, .output_count = 1, .draw = {.count = 3}};
+      upscale.inputs[0] = Color(51);
+      upscale.outputs[0] = Color(52);
+      tracker.Record(&upscale);
+      Check(upscale.graph.stretch_input == UINT32_MAX, "a different fullscreen draw cannot consume the held image");
+      upscale.inputs[0] = pass.outputs[0];
+      upscale.outputs[0] = Color(20);
+      tracker.Record(&upscale);
+      Check((upscale.graph.stretch_input == 0 && upscale.graph.stretch == stretch) == role.accepted,
+            "only the draw reading this TAA receives its held image");
+    } else {
+      tracker.Transfer(20, pass.outputs[side ? 1 : 0].id, Operation::Copy);
+    }
     const auto proof = tracker.Finish(n == 3 && fault == Fault::MISSING_OUTPUT ? 21 : 20);
     Check(proof.confirmed == role.accepted, "valid copied display lost its selected pass");
     if (proof.confirmed) {
@@ -536,6 +569,8 @@ int main() {
     Replay(false, false, Fault::NONE, MotionFamily::eCreation);
     Replay(false, false, Fault::NONE, MotionFamily::eCreation, true);
     Replay(false, false, Fault::NONE, MotionFamily::eDunia, true);
+    Replay(false, true, Fault::NONE, MotionFamily::eDunia, true, false, Stretch::RESAMPLE);
+    Replay(false, false, Fault::NONE, MotionFamily::eCreation, true, false, Stretch::CORNER);
     for (auto fault : {Fault::NONE, Fault::REPLACED_PARTNER, Fault::OVERWRITTEN_PARTNER}) {
       Replay(false, false, fault, MotionFamily::eDunia);
     }
