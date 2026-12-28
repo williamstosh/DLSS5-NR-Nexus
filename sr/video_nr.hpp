@@ -557,8 +557,9 @@ class NrStages {
     if (stage.source.generation && !present_frame_policy::SameSource(stage.source, target.base_frame)) stage.Retire();
     const bool input_changed = !stage.source.sequence || stage.input_passes != input_passes
         || (after && stage.video_signature != video_signature);
-    if (present_frame_policy::NeedsReset(stage.source, target.base_frame, stage.source.sequence,
-            delivery && delivery->reset, input_changed)) {
+    target.temporal_reset = present_frame_policy::NeedsReset(stage.source, target.base_frame, stage.source.sequence,
+        delivery && delivery->reset, input_changed);
+    if (target.temporal_reset) {
       ResetPresentStreamHistory(&stream, kResetSourceChange);
     }
     stage.source = target.base_frame;

@@ -9679,6 +9679,15 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
     Check(record(false, 0, other_source).output_ready && model_resets.back() == 1,
           "changing the motion producer still resets actual Present NR History");
     submit();
+    const auto sdk_epoch = native::history_reset_epoch.load();
+    for (const bool cut : {false, true, false}) {
+      target.temporal_reset = cut;
+      Check(record(false, 0, other_source).output_ready && model_resets.back() == int(cut)
+                && native::history_reset_epoch.load() == sdk_epoch
+                && native::GetInt(&owner.parameters, NVSDK_NGX_Parameter_Reset, -1) == 0,
+            "a Present source cut resets the active NR history once without changing SDK parameters or other outputs");
+      submit();
+    }
     std::cout << "PASS equivalent depth-only transitions preserve Present NR History\n";
 
     for (uint32_t round = 0; round < 6; ++round) {

@@ -18044,6 +18044,9 @@ inline bool RecordInline(
       && (present == nullptr || !present->game_frame_observed)) {
     ObserveGameFrame(current);
   }
+  // A cut in the presented base is local to this NR stream. Apply it to
+  // the model and its temporal helpers without advancing the SDK reset epoch.
+  if (present && present->temporal_reset) current.frame_reset = 1;
   // KCD2 (and most titles) send the full DLSS subrect/size contract only at
   // CreateFeature, not on every EvaluateFeature.  Trust the create-captured
   // contract stored in `feature` for the guide (input) dimensions and subrects;
