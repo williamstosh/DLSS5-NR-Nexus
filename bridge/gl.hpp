@@ -35,8 +35,8 @@ class GlSource {
   ~GlSource() { Reset(); }
 
   Route GetRoute() const { return route_; }
-#if defined(NR_NEXUS_DEV_CONTROL)
   bool DepthSupported() const noexcept { return depth_.Supported(); }
+#if defined(NR_NEXUS_DEV_CONTROL)
   enum class DepthResult { NONE, MISSING_SOURCE, MISSING_PLANE, CONVERSION_FAILED, PAIRED };
   DepthResult LastDepthResult() const noexcept { return depth_result_; }
 #endif
