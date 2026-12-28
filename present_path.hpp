@@ -926,15 +926,23 @@ struct CarrierDepth12 {
       const bool follows = reference && prior_base == reference && prior.generation == current.generation;
       const bool skipped = follows && scene->fields.reference && prior.sequence != scene->fields.reference;
       scene->have_motion = scene->motion && !skipped;
-      if (scene->have_motion && scene->fields.camera_known && follows
-          && prior.display_epoch == current.display_epoch && prior.sequence == scene->fields.reference) {
-        clip_to_previous = scene->fields.clip_to_previous;
-      }
       scene->camera_requested = need_depth;
       temporal_backend::SceneMotionDx12 next{};
       if (cameras.Advance(scene->camera, offer->history.reversed != 0, pair->current.source.sequence,
                           pair->continuous ? pair->previous.source.sequence : 0, next.camera)) {
         motion = next;
+      }
+      if (scene->fields.camera_known && follows && prior.display_epoch == current.display_epoch
+          && prior.sequence == scene->fields.reference) {
+        if (scene->have_motion) {
+          clip_to_previous = scene->fields.clip_to_previous;
+        } else if (scene->have_depth && scene->fields.has_depth && scene_feed::Enabled()
+                   && ::scene_feed::live_policy::UnrealCamera(scene->fields.clip_to_previous.data(), next.camera)) {
+          // The UE view and its exported depth are both near-one. A missing
+          // velocity texture does not invalidate the source's relative camera.
+          clip_to_previous = scene->fields.clip_to_previous;
+          motion = next;
+        }
       }
     } else {
       cameras = {};
@@ -944,7 +952,7 @@ struct CarrierDepth12 {
   }
 
   const temporal_backend::SceneMotionDx12* Motion(bool selected) const {
-    return selected && motion ? &*motion : nullptr;
+    return selected && motion && scene_feed::Enabled() ? &*motion : nullptr;
   }
 
   bridge::DepthDelivery* Current(bridge::SceneDelivery** scene) const {
@@ -7169,7 +7177,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   bool adaptive_delivered = false;
   bool source_flushed = false;
   std::optional<temporal_backend::FrameDx12> staged_motion_source;
-  bool recorded_picture = false, inline_picture = false;
+  bool recorded_picture = false, inline_reconstructed = false;
   temporal_backend::NvofOutcomeDx12 nvof_outcome;
   temporal_backend::NvofSettingsReceiptDx12 nvof_settings;
   NrRecording recording;
@@ -7483,7 +7491,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     }
     // The NR block keeps the original tagged M. Let the depth producer use
     // that same view and phase instead of running a second motion pass.
-    if (sl_guides && (target.temporal_fg_consumer
+    if (sl_guides && (target.temporal_fg_consumer || (missing_motion && target.ordinary_sl_depth)
         || (!guides && target.ordinary_sl_motion && !needs_motion && !target.temporal_native_depth))) {
       BindApplicationTagsDx12(source_frame, *sl_guides, target.scene_force_flow, guides ? &guides->contract : nullptr);
       temporal_native_depth = source_frame.native_depth != nullptr;
@@ -7592,14 +7600,17 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         // Use its existing lifetime and submission, without an extra copy.
         copied_tag_depth = shader_read_states.depth_copy.Prepare(source_frame.commands, source_frame.native_depth);
         const temporal_backend::client::GuideSubmission::NativeRead read(source_frame, raw_tags ? &shader_read_states : nullptr);
+        const auto* relative = shader_read_states.DepthCamera(source_frame);
+        if (relative && (!slot->temporal->module->record_scene_guides || !relative->Matches(source_frame))) relative = nullptr;
         if (!source_frame.native_motion && !target.scene_force_flow && !stream.temporal_media_source.associated
             && slot->temporal->CanComposePicture()) {
           temporal_backend::SceneCompositionDx12 picture;
           recorded_picture = slot->temporal->module->record_scene_compose(
-              slot->temporal->native, &source_frame, nullptr, scene_feed::Generation(), &picture);
-          inline_picture = recorded_picture && picture.Bind(source_frame);
+              slot->temporal->native, &source_frame, relative, scene_feed::Generation(), &picture);
+          inline_reconstructed = recorded_picture && picture.Bind(source_frame);
+          if (inline_reconstructed) relative = nullptr;
         }
-        if (nvof && !inline_picture) {
+        if (nvof && !inline_reconstructed && !relative) {
           using temporal_backend::Result;
           if (source_frame.native_motion != nullptr
               && (!source_frame.motion_includes_jitter || source_frame.native_jitter_known)) {
@@ -7621,7 +7632,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         }
         temporal_backend::AmdFlowReceiptDx12 amd_flow;
         const auto estimated = slot->temporal->Record(source_frame, &slot->temporal_output, nullptr, &used_motion_source,
-                                                      amd_settings.refinement, &amd_flow, nullptr, depth_policy);
+                                                      amd_settings.refinement, &amd_flow, nullptr, depth_policy, relative);
+        if (relative && used_motion_source == temporal_backend::MotionSourceDx12::NATIVE) inline_reconstructed = true;
         amd_analysis = temporal_backend::ObserveAmdAnalysis(
             slot->temporal->analysis, {.width = slot->temporal->width, .height = slot->temporal->height},
             source_frame, used_motion_source, slot->temporal_output, amd_flow);
@@ -7759,7 +7771,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       if (used_motion_source == MotionSource::NATIVE && !guide_delivery && discovered_sr.motion) {
         recording_target.scene_motion = scene_feed::Source::DISCOVERED;
       }
-      if (inline_picture) {
+      if (inline_reconstructed) {
         recording_target.scene_motion = scene_feed::Source::RECONSTRUCTED;
         recording_target.nr_motion_source = MotionSource::UNAVAILABLE;
       }
@@ -7964,7 +7976,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       published.nvof_settings = nvof_settings;
       published.motion_source = used_motion_source;
       published.picture_motion = published.reconstructed_motion =
-          inline_picture && published.guides.motion_ready && published.guides.motion;
+          inline_reconstructed && published.guides.motion_ready && published.guides.motion;
       published.amd_analysis = amd_analysis;
       published.fence = present_ring.fence;
       published.value = slot->value;

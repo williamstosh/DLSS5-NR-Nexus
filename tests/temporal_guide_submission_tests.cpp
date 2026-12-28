@@ -1055,6 +1055,26 @@ int wmain(int argc, wchar_t** argv) try {
         const auto complete = delivered.value;
         Check(send(&scene) && !read && delivered.value == complete, "a complete delivery requires no re-read");
 
+        ++source.source_sequence;
+        auto sdk = states;
+        sdk.depth_camera = scene;
+        Check(producer.Submit(gpu.queue.Get(), source, create_info.guides_shader, &delivered,
+                  nullptr, 0, nullptr, {}, nullptr, nullptr, {}, nullptr, &read, false, false,
+                  DepthPolicy::FIXED_PLANE, false, false, true, &sdk)
+                  && read && delivered.reconstructed_motion && !delivered.discovered_depth && delivered.SuppliedDepth(),
+              "an SDK depth and its transform keep separate M and D origins");
+        Wait(read);
+        const auto sdk_depth = delivered.guides.depth;
+        const auto projected = read_field(delivered.guides.motion);
+        Check(half(projected, 0) == .03125f && half(projected, 1) == .0625f && half(read_field(sdk_depth), 0) == .75f,
+              "the SDK camera consumes the original raw depth, exactly once before near-one normalization");
+        source.native_motion = native_motion.Get();
+        Check(send(nullptr) && read && delivered.HasGameMotion() && delivered.guides.depth == sdk_depth,
+              "an actual SDK vector supersedes same-frame camera motion without replacing its depth");
+        Wait(read);
+        Check(half(read_field(delivered.guides.motion), 0) == .5f, "the late SDK vector wins over projected motion");
+        source.native_motion = nullptr;
+
         auto depth = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_STATE_COPY_DEST);
         std::vector<float> values(WIDTH * HEIGHT, .25f);
         values[1] = values[3] = 2.f;

@@ -1701,7 +1701,7 @@ struct Context {
       amd_flow.fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
     }
     previous_motion_source = output.motion_source;
-    previous_picture_motion = picture_input;
+    previous_picture_motion = picture_input || (scene && !native_motion);
     output.amd_flow = amd_flow;
     if (motion_source != nullptr && (ready || (amd_requested && flow_receipt != nullptr))) {
       *motion_source = output.motion_source;

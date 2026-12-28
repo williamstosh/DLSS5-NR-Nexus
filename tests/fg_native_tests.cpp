@@ -7564,14 +7564,14 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         const auto& identity = backend::standalone_xefg_camera::VirtualCamera::VIEW;
         auto transform = identity;
         transform[8] = .25f;
-        const auto resolve_clip = [&](uint64_t prior_sequence) {
+        const auto resolve_clip = [&](uint64_t prior_sequence, bool motion_ready = true) {
           auto& carrier = window.carrier_depth12;
           carrier.previous_source = {9, prior_sequence, 3};
           carrier.previous_base = pair.previous.source.sequence;
           carrier_test::SourceIdentity id{.generation = 9, .sequence = 23, .display_epoch = 3,
               .publisher_thread = GetCurrentThreadId()};
           carrier_test::SceneDelivery incoming{};
-          incoming.motion = motion.Get();
+          incoming.motion = motion_ready ? motion.Get() : nullptr;
           incoming.fields = {.reference = 22, .width = width, .height = height,
               .kind = carrier_test::MotionKind::RECONSTRUCTED, .camera_known = 1, .has_depth = 1,
               .clip_to_previous = transform, .view_to_clip = *early.carrier_projection};
@@ -7584,8 +7584,13 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                                                 gpu.device.Get(), width, height, &pair);
           current_carrier_scene = nullptr;
           current_carrier_offer = nullptr;
-          Check(accepted && incoming.have_motion == (prior_sequence == 22),
+          Check(accepted && incoming.have_motion == (motion_ready && prior_sequence == 22),
                 "Carrier distinguishes the exact source reference from a skipped game frame");
+          if (!motion_ready) {
+            const auto* camera = carrier.Motion(true);
+            Check(incoming.have_depth && (prior_sequence == 22 ? camera && camera->camera[2] == .25f : !camera),
+                  "the exported UE depth retains its relative transform only for the referenced base");
+          }
           const auto inputs = resolve();
           Check(inputs.camera.available && std::ranges::equal(inputs.camera.projection, *early.carrier_projection),
                 "the optional relative transform leaves the Intel camera and existing guide admission unchanged");
@@ -7594,6 +7599,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         const bool old_scene = scene::Enabled();
         scene::SetEnabled(true);
         backend::standalone_xefg::streamline::Frame sl_frame{};
+        Check(resolve_clip(22, false) == transform && !resolve_clip(21, false),
+              "a missing velocity texture leaves a matched clip transform available to NR, SR and FG");
         sl_frame.clip_to_previous = resolve_clip(22);
         sl::float4x4 unit{};
         std::memcpy(&unit, identity.data(), sizeof(unit));
@@ -7990,7 +7997,20 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                 .width = input->visible_width, .height = input->visible_height, .motion_ready = true, .depth_ready = true};
             return output->result;
           };
-          const auto partial = [&](uint32_t sequence, bool tagged_motion, bool tagged_depth, bool jittered, float phase) {
+          companion->record_scene_guides = +[](void*, const backend::FrameDx12* input, backend::OutputDx12* output,
+              Motion* origin, const backend::SceneMotionDx12* camera) noexcept {
+            if (!camera || camera->camera[2] != .25f || !input->native_depth || input->native_motion || input->reset)
+              return backend::Result::INVALID_INPUT;
+            recorded_input = *input;
+            *origin = Motion::NATIVE;
+            *output = {.result = backend::Result::READY, .motion = video_motion, .depth = input->native_depth,
+                .source_generation = input->source_generation, .source_sequence = input->source_sequence,
+                .width = input->visible_width, .height = input->visible_height, .motion_ready = true, .depth_ready = true};
+            return output->result;
+          };
+          const auto partial = [&](uint32_t sequence, bool tagged_motion, bool tagged_depth, bool jittered, float phase,
+                                   bool relative = false, bool reset = false,
+                                   const std::optional<native::StreamlineCameraConstants>& camera = {}) {
             auto& packet = game::batch.For(lease, sequence);
             constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             if (tagged_motion) packet.motion = game::Capture(game::Role::MOTION, motion.Get(), read,
@@ -8006,7 +8026,13 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             constants.motionVectorsJittered = jittered ? sl::eTrue : sl::eFalse;
             constants.cameraMotionIncluded = sl::eTrue;
             constants.motionVectors3D = sl::eFalse;
-            game::ObserveConstants(0, sequence, constants, {}, true);
+            if (relative) {
+              auto transform = backend::standalone_xefg_camera::VirtualCamera::VIEW;
+              transform[8] = .25f;
+              constants.clipToPrevClip = std::bit_cast<sl::float4x4>(transform);
+              constants.reset = reset ? sl::eTrue : sl::eFalse;
+            }
+            game::ObserveConstants(0, sequence, constants, camera, true);
             source.source_sequence = sequence;
             Check(native::HasApplicationDepth12(converted, source.color, gpu.queue.Get()) == tagged_depth
                       && !game::batch.frames.empty(),
@@ -8036,15 +8062,41 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           Check(!recorded_input.native_motion && fields.motion_source == Motion::AMD_ESTIMATED
                     && fields.guides.depth == depth.Get() && fields.native_depth_inverted,
                 "Unresolvable jitter drops the jittered motion alone.");
-          partial(9, true, true, false, sl::INVALID_FLOAT);
+          namespace discovery = renodx::addons::dlss5::scene_feed;
+          const bool old_discovery = discovery::Enabled();
+          discovery::SetEnabled(true);
+          partial(9, true, true, false, sl::INVALID_FLOAT, true);
           Check(fields.HasGameMotion() && fields.guides.motion == motion.Get() && fields.guides.depth == depth.Get()
                     && !fields.game_motion_phase_known && !fields.raster_jitter_uv,
                 "Unjittered motion remains usable without a fabricated camera phase.");
+          partial(10, false, true, false, sl::INVALID_FLOAT, true);
+          Check(fields.reconstructed_motion && !fields.HasGameMotion() && !fields.discovered_depth
+                    && fields.native_depth && fields.guides.depth == depth.Get() && fields.native_depth_source,
+                "the SDK depth stays native when its independent clip transform supplies the missing motion");
+          partial(11, false, true, false, sl::INVALID_FLOAT, true, true);
+          Check(fields.reset && !fields.reconstructed_motion && fields.native_depth,
+                "a reset retains native depth without reprojecting the previous camera");
+          discovery::SetEnabled(false);
+          partial(12, false, true, false, sl::INVALID_FLOAT, true);
+          Check(fields.motion_source == Motion::AMD_ESTIMATED && fields.native_depth && !fields.discovered_depth,
+                "Scene Feed off retains the SDK depth and leaves the motion request to the existing estimator");
+          discovery::SetEnabled(true);
+          native::StreamlineCameraConstants absolute{.view = backend::standalone_xefg_camera::VirtualCamera::VIEW,
+              .projection = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, .125f, 0}, .depth_inverted = true};
+          partial(13, false, true, false, sl::INVALID_FLOAT, false, false, absolute);
+          Check(!fields.reconstructed_motion && fields.native_depth, "an absolute camera needs a previous view");
+          absolute.view[12] = -.03125f;
+          std::swap(absolute.view, absolute.projection);
+          partial(14, false, true, false, sl::INVALID_FLOAT, false, false, absolute);
+          Check(fields.reconstructed_motion && fields.native_depth && !fields.discovered_depth,
+                "the native packet's absolute view pair supplies the same raw-Z transform, even with swapped matrices");
+          discovery::SetEnabled(old_discovery);
+          companion->record_scene_guides = nullptr;
           shared_plane = video_motion = nullptr;
           recorded_input = {};
           native::temporal_guide_estimation_enabled.store(false);
           input::route.Complete(lease, false, true);
-          Check(!converted.native_input.Matches(frontend, 7, 9), "an SDK off edge revokes the ready token immediately");
+          Check(!converted.native_input.Matches(frontend, 7, 14), "an SDK off edge revokes the ready token immediately");
           const auto color_lease = input::route.Begin(input::Source::DLSS_G, 0);
           input::route.Complete(color_lease, true, true);
           converted.standalone_source.application_color = reinterpret_cast<uintptr_t>(

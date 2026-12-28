@@ -2995,6 +2995,7 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   out = {.lease = lease, .epoch = frame.source_generation, .sequence = frame.source_sequence,
          .token = *packet->token, .ready = true};
   const auto params = packet->parameters.value_or(Parameters{});
+  out.camera = params.camera;
   frame.reset |= params.reset || lease != previous.lease || previous.epoch != out.epoch
       || previous.sequence + 1 != out.sequence;
   stream.temporal_game_reset |= frame.reset;
@@ -3083,7 +3084,10 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   GuideSubmission::ReadPoint read;
   GuideSubmission::NativeStates states;
   if (game_motion) states.motion = motion.state;
-  if (game_depth) BindDepthState(states, depth, depth_copy);
+  if (game_depth) {
+    BindDepthState(states, depth, depth_copy);
+    if (!frame.native_motion && !frame.reset) params.BindCamera(states, previous.camera);
+  }
   if (tags) tags->BindStates(states, frame.native_motion, frame.native_depth);
   if (!frame.native_motion && !PreferEstimatedMotion()) depth_turn.BindVelocity(stream, queue, frame, states);
   const auto* reconstructed = confirmed_scene_depth && !PreferEstimatedMotion() && stream.scene_camera_motion12

@@ -320,6 +320,28 @@ struct Parameters {
   std::optional<StreamlineCameraConstants> camera;
   bool motion_compatible = true;
   bool depth_known = true;
+  std::array<float, 16> clip_to_previous{};
+
+  void BindCamera(GuideSubmission::NativeStates& states,
+                  const std::optional<StreamlineCameraConstants>& previous = {}) const noexcept {
+    if (reset || !scene_feed::Enabled() || PreferEstimatedMotion()) return;
+    // SL supplies an unjittered row-vector transform in the tagged depth's
+    // original Z domain. No M encoding or jitter phase is needed to project it.
+    temporal_backend::SceneMotionDx12 relative;
+    if (std::ranges::find(clip_to_previous, sl::INVALID_FLOAT) == clip_to_previous.end()
+        && ::scene_feed::live_policy::UnrealCamera(clip_to_previous.data(), relative.camera)) {
+      states.depth_camera = relative;
+    } else if (camera && previous) {
+      // XeFG provides absolute cameras. As in game_inputs::TakeCamera,
+      // project between the two application frames, including swapped pairs.
+      ::game_inputs::Camera now, before;
+      if (::game_inputs::CameraFromMatrices(camera->view.data(), camera->projection.data(), now)
+          && ::game_inputs::CameraFromMatrices(previous->view.data(), previous->projection.data(), before)
+          && ::game_inputs::ClipToPrevClip(now, before, relative.camera)) {
+        states.depth_camera = relative;
+      }
+    }
+  }
 };
 
 struct Frame {
@@ -337,6 +359,7 @@ struct Receipt {
   uint64_t epoch = 0, sequence = 0, token = 0;
   bool ready = false;  // Protocol ownership only. Each reader checks the delivered fields.
   Image hudless, ui, edited_hudless, edited_ui;
+  std::optional<StreamlineCameraConstants> camera;
 
   bool Matches(uintptr_t frontend, uint64_t generation, uint64_t frame) const {
     return ready && lease.frontend == frontend && epoch == generation && frame == sequence
@@ -503,7 +526,8 @@ inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants&
       .reset = values.reset == sl::eTrue, .camera = camera,
       .motion_compatible = values.motionVectors3D != sl::eTrue && values.cameraMotionIncluded != sl::eFalse
           && values.motionVectorsJittered != sl::eInvalid,
-      .depth_known = values.depthInverted != sl::eInvalid};
+      .depth_known = values.depthInverted != sl::eInvalid,
+      .clip_to_previous = std::bit_cast<std::array<float, 16>>(values.clipToPrevClip)};
   frame.prepared = true;
 }
 

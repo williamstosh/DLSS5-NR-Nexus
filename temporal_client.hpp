@@ -515,8 +515,8 @@ struct Delivery {
   // The companion ABI labels every supplied motion texture NATIVE. Keep
   // the origin of decoded fields on the client that submitted them.
   bool reconstructed_motion = false;
-  // A normalized picture fit is reusable by all readers. A late SDK
-  // vector can still supersede it on the same frame's supplement slot.
+  // A normalized picture fit or camera-only field is reusable by all readers.
+  // A late SDK vector can still supersede it on the same frame's supplement slot.
   bool picture_motion = false;
   bool discovered_motion = false;
   bool discovered_depth = false;
@@ -678,6 +678,15 @@ struct GuideSubmission {
         return true;
       }
     } depth_copy;
+
+    // Optional transform from the same SDK receipt as the selected depth.
+    std::optional<SceneMotionDx12> depth_camera;
+
+    const SceneMotionDx12* DepthCamera(const FrameDx12& frame) const noexcept {
+      return depth_camera && frame.native_depth && !frame.native_motion && !frame.reset && scene_feed::Enabled()
+          ? &*depth_camera : nullptr;
+    }
+
     // Owned by the Carrier's synchronous application Present. Not retained by a slot.
     bridge::DepthDelivery* carrier = nullptr;
 
@@ -1285,6 +1294,8 @@ struct GuideSubmission {
     }
     // A camera-only producer cannot displace an independently supplied game M.
     if (scene && frame.native_motion && scene->velocity_format == DXGI_FORMAT_UNKNOWN) scene = nullptr;
+    const bool discovered_depth = scene != nullptr;
+    if (!scene && native_states) scene = native_states->DepthCamera(frame);
     const bool scene_input = scene != nullptr;
     if (scene) {
       depth_policy = DepthPolicy::FIXED_PLANE;
@@ -1374,7 +1385,8 @@ struct GuideSubmission {
       if (source == claimed_source && !recover_native_fields) {
         if (!delivery->HasGuides(source.generation, source.sequence) || delivery->fence.Get() != fence.Get()
             || delivery->context == nullptr) return false;
-        if ((delivery->SuppliedMotion() && !delivery->picture_motion) || delivery->reset || frame.reset
+        const bool replace_picture = delivery->picture_motion && (frame.native_motion || !delivery->SuppliedDepth());
+        if ((delivery->SuppliedMotion() && !replace_picture) || delivery->reset || frame.reset
             || (frame.motion_includes_jitter && (!frame.native_jitter_known
                 || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v)))) {
           frame.native_motion = nullptr;
@@ -1843,7 +1855,9 @@ struct GuideSubmission {
       delivery->native_motion_source = 0;
       delivery->discovered_sr_motion = false;
       const bool supplied = output.motion_ready && output.motion && motion_source == MotionSourceDx12::NATIVE;
-      delivery->picture_motion = supplied && composed_motion && !composition.filled;
+      // A camera-only field, like a picture fit, may yield to a later
+      // native vector on the same base frame.
+      delivery->picture_motion = supplied && ((composed_motion && !composition.filled) || (scene && !motion_input));
       delivery->reconstructed_motion = supplied && (scene || composed_motion
           || (carrier.motion && carrier.fields->kind == bridge::MotionKind::RECONSTRUCTED));
       delivery->discovered_motion = supplied && (decoded_motion
@@ -1863,7 +1877,7 @@ struct GuideSubmission {
       delivery->carrier_depth = carrier.depth && output.depth_ready && output.depth
           ? carrier.view->history : bridge::DepthHistory{};
       delivery->discovered_depth = delivery->carrier_depth.resource_generation != 0
-          || (scene_input && frame.native_depth && output.depth_ready && output.depth);
+          || (discovered_depth && frame.native_depth && output.depth_ready && output.depth);
       delivery->native_depth = frame.native_depth != nullptr;
       delivery->native_depth_inverted = frame.native_depth_inverted;
       delivery->native_depth_convention_known = frame.native_depth != nullptr;

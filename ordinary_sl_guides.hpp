@@ -78,10 +78,12 @@ struct Receipt {
   bool BindStates(temporal_backend::client::GuideSubmission::NativeStates& states,
                   ID3D12Resource* selected_motion, ID3D12Resource* selected_depth) const {
     const bool raw_motion = selected_motion && selected_motion == motion.texture.Get() && !motion.snapshot;
-    const bool raw_depth = selected_depth && selected_depth == BoundDepth() && !depth.snapshot;
+    const bool use_depth = selected_depth && selected_depth == BoundDepth();
+    const bool raw_depth = use_depth && !depth.snapshot;
     if (raw_motion) states.motion = motion.state;
     if (raw_depth) native_fg_input::BindDepthState(states, depth, depth_copy);
-    return raw_motion || raw_depth;
+    if (use_depth && !selected_motion && parameters) parameters->BindCamera(states);
+    return raw_motion || raw_depth || states.depth_camera.has_value();
   }
 };
 
@@ -306,7 +308,8 @@ inline void FinishConstants(ConstantsWrite write, const sl::Constants& values, b
     entry->parameters = Parameters{.scale_x = values.mvecScale.x, .scale_y = values.mvecScale.y,
         .jitter_x = values.jitterOffset.x, .jitter_y = values.jitterOffset.y,
         .inverted = values.depthInverted == sl::eTrue, .jittered = values.motionVectorsJittered == sl::eTrue,
-        .reset = values.reset == sl::eTrue};
+        .reset = values.reset == sl::eTrue,
+        .clip_to_previous = std::bit_cast<std::array<float, 16>>(values.clipToPrevClip)};
   }
 }
 
