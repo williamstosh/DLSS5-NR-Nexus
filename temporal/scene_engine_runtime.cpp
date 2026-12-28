@@ -55,6 +55,7 @@ struct Control {
   policy::ResolutionInputs resolution;
 #if defined(_WIN64)
   internal::UnrealRatio unreal_scale;
+  internal::UnrealOutput unreal_output;
   policy::ScaleWhileTaken direct;
   ::scene_feed::dunia_policy::ScaleLatch stretch;
   bool ue3_size = false;
@@ -257,7 +258,7 @@ struct Control {
     const bool scene = frame.width && frame.height;
     const bool asked = frame.sr && scale > 0.f && scale < 1.f;
     if (frame.engine == Id::UNREAL) {
-      if (asked && (scene || frame.delivered)) unreal::Find();
+      if ((asked && (scene || frame.delivered)) || frame.taa_at_scene_size) unreal::Find();
       const auto current = unreal::Snapshot();
       if (!current.found) return;
       const bool fits = policy::ScreenPercentageFits(current.screenPercentage, frame.width, frame.output_width)
@@ -266,9 +267,10 @@ struct Control {
       // 100%, is authoritative in automatic mode. Engine defaults (<= 0)
       // leave the preset free to make a recommendation.
       if (frame.automatic && !current.on && current.screenPercentage > 0.f) own_size = true;
+      const bool upsample = unreal_output.Update(frame, current.screenPercentage);
       const bool on = unreal_scale.Update(frame, asked && !own_size, fits);
-      unreal::Want(on, on ? scale * 100.f : 100.f);
-      state.scaled = unreal::Snapshot().on;
+      unreal::Want(on || upsample, on ? scale * 100.f : upsample ? unreal::kGamesOwn : 100.f);
+      state.scaled = on && unreal::Snapshot().on;
     } else if (frame.family == Family::eCreation) {
       creation::Start();
       if (!creation::Found()) return;

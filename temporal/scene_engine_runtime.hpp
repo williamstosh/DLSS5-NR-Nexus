@@ -21,6 +21,7 @@ struct ScreenFrame {
   uint32_t ratio = 0;  // Basis points. Zero leaves the engine's choice alone.
   bool automatic = false, vectors = false, sr = false, delivered = false;
   bool d3d12 = false, independent = false;
+  bool taa_at_scene_size = false, scene_depth = false;
   // The Unity render callback has no arguments. Identify the application
   // interval which armed it, even when several outputs share one device.
   void (*scene)(uintptr_t owner, uint64_t sequence) noexcept = nullptr;
@@ -42,6 +43,22 @@ struct ScreenFrame {
 };
 
 namespace internal {
+
+// MFG Unlocker live.cpp, unrealup.1. A small TAA followed by a stretch
+// has no window-sized target for DLSS. First request just the game's
+// temporal upsampling and keep its own screen percentage.
+struct UnrealOutput {
+  ::scene_feed::live_policy::UnrealUpsample activation;
+  uint32_t scene_width = 0;
+
+  bool Update(const ScreenFrame& frame, float percent) noexcept {
+    if (frame.delivered && !frame.taa_at_scene_size) activation.Taken();
+    else activation.Frame(frame.scene_depth, frame.taa_at_scene_size);
+    if (frame.taa_at_scene_size) scene_width = frame.width;
+    const bool fits = ::scene_feed::live_policy::ScreenPercentageFits(percent, scene_width, frame.output_width);
+    return activation.Update(frame.d3d12 && frame.sr, fits);
+  }
+};
 
 // UE4's DX11 pass can be waiting specifically for the selected render
 // extent. Give that first setting the same bounded recovery as DX12, then

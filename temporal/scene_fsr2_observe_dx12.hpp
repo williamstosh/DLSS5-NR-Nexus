@@ -747,14 +747,14 @@ inline void Submit(api::command_queue*, api::command_list* commands) {
 }
 
 template <typename Family>
-inline void Finish(api::device* host, uintptr_t displayed, Family family) {
+inline void Finish(api::device* host, uintptr_t displayed, Family family, taa::PassSize* size = nullptr) {
   if (!EmbeddedFsr2Requested()) return;
   if (auto owner = Owner(host)) {
     const auto generation = scene_feed::Generation();
     {
       const std::lock_guard lock(owner->taa.mutex);
       owner->taa.path.Begin(generation);
-      if (!owner->taa.path.Finish(displayed)) return;
+      if (!owner->taa.path.Finish(displayed, size)) return;
     }
     // Reuse the owning output's existing engine cache. No filesystem or
     // adapter work under the command-recording lock.

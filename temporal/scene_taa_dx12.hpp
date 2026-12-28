@@ -43,6 +43,17 @@ struct Offer {
   Family family = Family::eNone;
 };
 
+// Only an executed, displayed TAA can describe the game's own working
+// resolution. A successful replacement is not required for this observation.
+struct PassSize {
+  uint32_t width = 0, height = 0, output_width = 0, output_height = 0;
+  bool depth = false;
+};
+struct RecordedSize {
+  graph::Id pipeline, target;
+  PassSize size;
+};
+
 struct Production {
   uint32_t order = 0;
   policy::WindowVotes views;
@@ -56,12 +67,16 @@ struct Batch {
   graph::Trace trace;
   std::unordered_map<graph::Id, Production> produced;
   std::vector<graph::Candidate> candidates;
+  std::vector<RecordedSize> sizes;
+  bool drew_depth = false;
   uint32_t order = 0;
 
   void Reset() noexcept {
     trace.Reset();
     produced.clear();
     candidates.clear();
+    sizes.clear();
+    drew_depth = false;
     order = 0;
   }
 
@@ -81,6 +96,7 @@ struct Batch {
     target.order = ++order;
     target.allocation = allocation;
     target.depth |= depth;
+    drew_depth |= depth;
     if (window) target.views.Add(window, 1);
   }
 
@@ -140,12 +156,22 @@ class DisplayPath {
       }
     }
     submitted_.order += recording.order;
+    submitted_.drew_depth |= recording.drew_depth;
+    submitted_.sizes.insert(submitted_.sizes.end(), recording.sizes.begin(), recording.sizes.end());
     for (const auto& candidate : recording.candidates) submitted_.Candidate(candidate);
   }
 
-  bool Finish(graph::Id displayed) {
+  bool Finish(graph::Id displayed, PassSize* size = nullptr) {
+    if (size) *size = {};
     if (!displayed || !submitted_.produced.contains(displayed)) return false;
     discovery_.Finish(displayed, submitted_.candidates.data(), submitted_.candidates.size(), frame_++);
+    if (size) {
+      const auto& path = discovery_.last;
+      for (const auto& item : submitted_.sizes) {
+        if (item.pipeline == path.pipeline && path.outputs.Has(item.target)) *size = item.size;
+      }
+      size->depth |= submitted_.drew_depth;
+    }
     previous_.swap(submitted_.produced);
     submitted_.Reset();
     return discovery_.last.pipeline != 0;
@@ -229,6 +255,8 @@ class DisplayPath {
     // game wrote them, including buffer UAVs with no corresponding texture.
     offer.auxiliary = wc > 1 || pass.unknown_writes;
     offer.family = family_;
+    list.sizes.push_back({pipeline, Identity(output.resource),
+        {offer.region.width, offer.region.height, output.width, output.height, d < rc}});
     return offer;
   }
 };

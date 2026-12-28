@@ -309,6 +309,7 @@ void CheckTemporalPath() {
   Recording resources;
   resources.depth.depth_target = true;
   taa::DisplayPath path;
+  taa::PassSize seen;
   path.Begin(1);
   const auto run = [&](uint32_t index, bool auxiliary, bool show, bool submit = true, bool recreate = false) {
     taa::Batch recording;
@@ -335,17 +336,20 @@ void CheckTemporalPath() {
     recording.Write(displayed);
     if (submit) {
       path.Submit(recording);
-      path.Finish(displayed);
+      path.Finish(displayed, &seen);
     }
     return current;
   };
   for (uint32_t i = 0; i < 5; ++i) {
-    Check(!run(i, true, false), "off-screen temporal pass offered");
+    Check(!run(i, true, false) && !seen.width, "off-screen temporal pass offered");
   }
   Check(!run(5, true, true, false), "unsubmitted list unexpectedly acquired the display");
   run(5, true, true);
   run(6, true, true);
   auto offer = run(7, true, true);
+  Check(seen.width == resources.color.width && seen.height == resources.color.height && seen.depth
+            && seen.output_width == resources.output.width && seen.output_height == resources.output.height,
+        "executed displayed pass exposes both extents before replacement");
   Check(offer && offer->replaceable && offer->auxiliary && !offer->phase
             && offer->output.resource == resources.output.resource && offer->depth.resource == resources.depth.resource
             && offer->motion.resource == resources.vectors.resource,

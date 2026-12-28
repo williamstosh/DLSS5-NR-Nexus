@@ -1565,12 +1565,13 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           && owner->second.output == output && SdkPhysicalColorTurn(owner->second, frontend);
     }
     const bool advanced = AdvanceApplicationInterval(stream, sdk_physical, now);
+    scene_feed::taa_dx12::PassSize taa_size;
     if (advanced && api == reshade::api::device_api::d3d12) {
       embedded_fsr2::Finish(queue->get_device(), static_cast<uintptr_t>(color.handle), [&] {
         // Finish calls this only for a temporal pass linked to this output.
         stream.scene_render.game_taa = true;
         return stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd())).VerifiedFamily();
-      });
+      }, &taa_size);
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (sdk_physical) {
@@ -2186,17 +2187,24 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       }
       if (eligible && !video_output && api == reshade::api::device_api::d3d12) {
         const bool taken = embedded_write && embedded.observation.scene_taa;
-        if (taken || (stream.screen_owned && !stream.screen_unity12)) {
+        const bool at_scene = ::scene_feed::live_policy::TaaAtSceneSize(taa_size.width, taa_size.height,
+            taa_size.output_width, taa_size.output_height, application->region.width, application->region.height);
+        if (taken || at_scene || (stream.screen_owned && !stream.screen_unity12)) {
           const bool available = discovery_enabled && ordinary_sr && !foreign && !external_native
               && (taken || stream.present_sr != PresentSrChoice::GAME_SR);
-          const auto size = taken ? embedded.observation.size : scene_feed::SrSize{};
+          const auto size = taken && !at_scene ? embedded.observation.size
+              : scene_feed::SrSize{taa_size.width, taa_size.height, taa_size.output_width, taa_size.output_height};
           const auto engine = available
               ? stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))
               : scene_feed::engine::Result{};
+          const bool unreal = engine.id == scene_feed::engine::Id::UNREAL;
           unity_taa12 = taken && engine.id == scene_feed::engine::Id::UNITY;
-          update_engine({.width = size.render_width, .height = size.render_height,
-                         .output_width = application->region.width, .output_height = application->region.height,
-                         .sr = available, .delivered = taken, .d3d12 = true}, engine);
+          if (taken || unreal || stream.screen_owned) {
+            update_engine({.width = size.render_width, .height = size.render_height,
+                           .output_width = application->region.width, .output_height = application->region.height,
+                           .sr = available, .delivered = taken && !(unreal && at_scene), .d3d12 = true,
+                           .taa_at_scene_size = unreal && at_scene, .scene_depth = taa_size.depth}, engine);
+          }
         }
       }
       if (!application || (!scene_requested && !embedded_write)) {
