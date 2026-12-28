@@ -64,6 +64,20 @@ inline bool UsePictureMotion() noexcept {
   return Enabled();
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// Process totals. Binding a field and publishing a clean image are
+// different observations from SDK evaluation or a displayed frame.
+struct RefinementCounts {
+  std::atomic_uint64_t picture_requests{0}, layered_bindings{0};
+  std::atomic_uint64_t hudless_submissions{0}, standing_submissions{0};
+
+  void Bound(bool used, const temporal_backend::SceneCompositionDx12& result) noexcept {
+    if (used && result.layered) layered_bindings.fetch_add(1, std::memory_order_relaxed);
+  }
+};
+inline RefinementCounts refinements;
+#endif
+
 // Resolve the player's setting in the add-on. The companion has its own
 // module statics. Never retry a failed recording through a second export.
 template <typename Api>
@@ -73,6 +87,11 @@ inline bool RecordSceneComposition(const Api& api, void* owner, const temporal_b
     temporal_backend::CompositionSourceDx12 source, uint32_t source_flags = 0) noexcept {
   if (api.record_scene_compose_options) {
     const uint32_t flags = source_flags | (PictureLayers() ? temporal_backend::SCENE_COMPOSE_PICTURE_LAYERS : 0u);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (flags & temporal_backend::SCENE_COMPOSE_PICTURE_LAYERS) {
+      refinements.picture_requests.fetch_add(1, std::memory_order_relaxed);
+    }
+#endif
     return api.record_scene_compose_options(owner, frame, scene, discovery_generation, output, sparse, source, flags);
   }
   return api.record_scene_compose && api.record_scene_compose(owner, frame, scene, discovery_generation, output, sparse, source);

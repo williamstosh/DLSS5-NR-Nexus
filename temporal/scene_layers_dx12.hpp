@@ -335,10 +335,11 @@ struct Stream {
     if (FAILED(opened)) return false;
     slot.layer_detector = detector;
     slot.inputs[1] = staged;
+    const bool standing = scene_feed::InterfaceStands();
     auto* clean = detector->Record(work.device.Get(), slot.commands.Get(), index, sequence, done,
                                    {.picture = color, .candidate = staged ? staged : copy->image.Get(),
                                     .state = staged ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                    .standing = scene_feed::InterfaceStands()});
+                                    .standing = standing});
     // The detector rotates two scratch images. An asynchronous SDK read
     // can outlive either one. Reuse the DX12 candidate for the handoff.
     // A DX11 candidate belongs to the frontend; lease a separate image
@@ -367,6 +368,10 @@ struct Stream {
     if (!slot.SignalTail(queue, work.fence.Get())) return true;
     work.signaled = work.submitted;
     if (clean && copy) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      scene_feed::refinements.hudless_submissions.fetch_add(1, std::memory_order_relaxed);
+      if (standing) scene_feed::refinements.standing_submissions.fetch_add(1, std::memory_order_relaxed);
+#endif
       const auto desc = copy->image->GetDesc();
       images = {.epoch = epoch, .sequence = sequence};
       images.hudless = {.texture = copy->image, .state = read, .identity = reinterpret_cast<uintptr_t>(copy->image.Get()),

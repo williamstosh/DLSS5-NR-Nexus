@@ -1688,6 +1688,9 @@ struct GuideSubmission {
       if (!masked) packed_read.Restore();
     }
     const bool composed_motion = recorded_composition && composition.Bind(frame);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    scene_feed::refinements.Bound(composed_motion, composition);
+#endif
     // Do not ask the legacy projector to reconstruct with the camera
     // the composer just put to rest. Direct vectors and D stay intact.
     if (composed_motion || (recorded_composition && composition.camera_resting && !motion_input)) scene = nullptr;

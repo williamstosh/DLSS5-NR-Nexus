@@ -285,6 +285,10 @@ void Compose() {
     discovery::picture_layers.store(enabled);
     auto api = dispatch;
     if (legacy) api.record_scene_compose_options = nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto requests = discovery::refinements.picture_requests.load();
+    const auto bindings = discovery::refinements.layered_bindings.load();
+#endif
     const auto before = dispatch.extended;
     Check(discovery::RecordSceneComposition(api, &dispatch, &frame, sparse && !audited ? &scene : nullptr, generation,
               &result, audited ? &packed : nullptr, {with_depth || sparse ? 73u : 0u}, source_flags), "record composition");
@@ -294,6 +298,12 @@ void Compose() {
           "client honors the selected entry and sends the current preference");
     if (!bands) Check(!result.layered, "disabled layers and real depth or M never claim the layered result");
     const bool bound = result.Bind(frame);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    discovery::refinements.Bound(bound, result);
+    Check(discovery::refinements.picture_requests.load() == requests + (enabled && !legacy)
+              && discovery::refinements.layered_bindings.load() == bindings + (bound && result.layered),
+          "count layer requests separately from bindings");
+#endif
     if (step == 0) Check(!bound, "stale picture history");
     if (!sparse && (step == 1 || (step && with_depth))) {
       Check(bound && frame.native_depth == (with_depth ? depth.Get() : nullptr), "first picture pair precedes any CPU fit");

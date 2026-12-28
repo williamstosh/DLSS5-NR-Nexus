@@ -7698,6 +7698,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               stream.CompositionSource(carrier_bound && source_frame.native_depth && source_frame.native_depth == carrier->image
                                            ? carrier->history.resource_generation : 0));
           inline_reconstructed = recorded_picture && picture.Bind(source_frame);
+#if defined(NR_NEXUS_DEV_CONTROL)
+          scene_feed::refinements.Bound(inline_reconstructed, picture);
+#endif
           if (inline_reconstructed || (recorded_picture && picture.camera_resting)) relative = nullptr;
         }
         if (nvof && !inline_reconstructed && !relative) {

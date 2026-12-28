@@ -669,6 +669,9 @@ struct Estimator {
           native_depth && !native->depth.reversed_known ? SCENE_COMPOSE_DEPTH_DIRECTION_UNKNOWN : 0u);
     }
     const bool composed = recorded_composition && composition.Bind(input);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    scene_feed::refinements.Bound(composed, composition);
+#endif
     const bool reconstruct = !input.native_motion && camera_ready && api.record_scene_guides
         && !(recorded_composition && composition.camera_resting);
     auto estimate_input = input;
