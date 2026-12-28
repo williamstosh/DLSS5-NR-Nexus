@@ -164,9 +164,7 @@ bool ClearDepth11(api::command_list* list, api::resource_view view, const float*
                   uint32_t count, const api::rect* rects) noexcept {
   if (!depth) return false;
   auto saved = bridge::depth11::SnapshotClear(list, view, depth, count, rects);
-  auto* dsv = reinterpret_cast<ID3D11DepthStencilView*>(static_cast<uintptr_t>(view.handle));
-  namespace graph = bridge::scene11::feed::discovery;
-  graph::EndDepthSegment(graph::Current(list), dsv, count ? nullptr : depth, false, saved.Get());
+  bridge::scene11::feed::discovery::ClearDepth(list, view, depth, count, saved.Get());
   return false;
 }
 

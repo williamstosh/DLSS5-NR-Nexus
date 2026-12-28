@@ -135,7 +135,7 @@
         ["temporal/scene_feed_dx11.hpp", "discovery::Record(context, &pass, reader);"],
         ["temporal/scene_feed_dx11.hpp", "Event(bind_pipeline, discovery::OnDepthState)"],
         ["temporal/scene_depth_dx11.hpp", "picker_.Update(uses, count, displayed_depth)"],
-        ["temporal/scene_depth_dx11.hpp", "if (segments_.EndSegment()) copied_ = current_copy_ || CopyDepth(context, true, shared);"],
+        ["temporal/scene_depth_dx11.hpp", "if (segments_.EndSegment()) copied_ = current_copy_ || (context && CopyDepth(context, true, shared));"],
         ["temporal/scene_graph_dx11.hpp", "proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible,"],
         ["temporal/scene_depth_dx11.hpp", "const auto direct = displayed_depth ? displayed_depth : isolated_depth;"],
         ["temporal/scene_graph_dx11.hpp", "if (!displayed || local_depths != 1 || last.HasLinks(false)) standalone = 0;"],

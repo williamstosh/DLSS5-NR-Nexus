@@ -362,14 +362,15 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
 }
 
 inline bool ObserveDraw(reshade::api::command_list* list, Draw draw, uint32_t instances) noexcept {
-  if (!internal::active_draws.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return false;
-  if (list != nullptr && instances == 1 && draw.count >= 3 && draw.count <= 6) {
-    return internal::Observe(reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native())),
-                             false, {}, draw);
+  if (!list || !draw.count || !instances || !internal::active_draws.load(std::memory_order_relaxed)
+      || !scene_feed::Enabled()) return false;
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
+  if (context != internal::active_context.load(std::memory_order_acquire)) {
+    if (auto* notes = discovery::Recording(list)) notes->Draw(context);
+    return false;
   }
-  if (draw.count && instances) {
-    discovery::GeometryDraw(discovery::Current(list));
-  }
+  if (instances == 1 && draw.count >= 3 && draw.count <= 6) return internal::Observe(context, false, {}, draw);
+  discovery::GeometryDraw(context);
   return false;
 }
 
@@ -385,9 +386,13 @@ inline bool OnDrawIndexed(reshade::api::command_list* list, uint32_t indices, ui
 }
 
 inline bool OnDispatch(reshade::api::command_list* list, uint32_t x, uint32_t y, uint32_t z) noexcept {
-  if (internal::active_context.load(std::memory_order_relaxed) == nullptr) return false;
-  if (list != nullptr && x > 1 && y > 1 && z == 1) {
-    return internal::Observe(reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native())), true, {x, y, z});
+  auto* active = internal::active_context.load(std::memory_order_acquire);
+  if (!list || !active || !x || !y || !z) return false;
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
+  if (context != active) {
+    if (auto* notes = discovery::Recording(list)) notes->Dispatch(context);
+  } else if (x > 1 && y > 1 && z == 1) {
+    return internal::Observe(context, true, {x, y, z});
   }
   return false;
 }
@@ -413,7 +418,8 @@ inline void OnTargets(api::command_list* list, uint32_t, const api::resource_vie
     auto* resume = window.resume_depth.load(std::memory_order_acquire);
     if (resume && list && list->get_native() == reinterpret_cast<uintptr_t>(resume)) ResumeDepth(resume);
   }
-  if (Current(list)) window.dirty.fetch_or(Window::TARGETS, std::memory_order_relaxed);
+  if (!Current(list)) return ListDirty(list);
+  window.dirty.fetch_or(Window::TARGETS, std::memory_order_relaxed);
 }
 
 // Adapted from MFG Unlocker v1.8.2 live_d3d11.cpp, HookDraw*Indirect
@@ -432,7 +438,16 @@ inline bool Indirect(ID3D11DeviceContext* context, api::indirect_command type) n
 }
 
 inline bool OnIndirect(api::command_list* list, api::indirect_command type, api::resource, uint64_t, uint32_t, uint32_t) noexcept {
-  return Indirect(Current(list), type);
+  if (auto* context = Current(list)) return Indirect(context, type);
+  if (auto* notes = Recording(list)) {
+    auto* deferred = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
+    if (type == api::indirect_command::draw || type == api::indirect_command::draw_indexed) {
+      notes->Draw(deferred);
+    } else if (type == api::indirect_command::dispatch) {
+      notes->Dispatch(deferred);
+    }
+  }
+  return false;
 }
 
 }  // namespace discovery
@@ -450,6 +465,9 @@ inline bool OnIndirect(api::command_list* list, api::indirect_command type, api:
   Event(clear_unordered_access_view_float, discovery::OnClearColor)       \
   Event(clear_unordered_access_view_uint, discovery::OnClearUint)         \
   Event(draw_or_dispatch_indirect, discovery::OnIndirect)                 \
+  Event(close_command_list, discovery::CloseList)                         \
+  Event(reset_command_list, discovery::ResetList)                         \
+  Event(destroy_command_list, discovery::DestroyList)                     \
   Event(execute_secondary_command_list, discovery::OnExecute)
 
 inline void InstallGraphEvents(decltype(&discovery::OnClearDepth) clear) {

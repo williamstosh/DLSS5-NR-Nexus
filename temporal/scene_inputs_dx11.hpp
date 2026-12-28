@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <optional>
 
 #include <include/reshade.hpp>
@@ -218,6 +219,12 @@ inline uintptr_t SurfaceId(ID3D11Resource* resource, UINT subresource = 0) noexc
   uintptr_t id = 0;
   UINT bytes = sizeof(id);
   if (FAILED(resource->GetPrivateData(key, &bytes, &id)) || bytes != sizeof(id)) {
+    // Immediate and deferred contexts can encounter a new allocation
+    // simultaneously. Only serialize first publication, never a cache hit.
+    static std::mutex publish;
+    std::lock_guard lock(publish);
+    bytes = sizeof(id);
+    if (SUCCEEDED(resource->GetPrivateData(key, &bytes, &id)) && bytes == sizeof(id)) return id;
     id = next_id.fetch_add(1, std::memory_order_relaxed);
     if (FAILED(resource->SetPrivateData(key, sizeof(id), &id))) id = 0;
   }

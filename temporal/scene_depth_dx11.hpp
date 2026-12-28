@@ -66,6 +66,26 @@ inline std::optional<bool> DepthWriteDirection(ID3D11DeviceContext* context, boo
   return std::nullopt;
 }
 
+// MFG Unlocker v1.8.2, State::CopyWhole and State::CopyDepth. A deferred
+// context must record the same operation before its own clear.
+inline D3D11_TEXTURE2D_DESC DepthCopyDesc(ID3D11Texture2D* texture, const Surface& surface) noexcept {
+  D3D11_TEXTURE2D_DESC desc{};
+  texture->GetDesc(&desc);
+  return {.Width = surface.width, .Height = surface.height, .MipLevels = 1, .ArraySize = 1,
+          .Format = depth_policy::DepthCopyFormat(surface.format), .SampleDesc = desc.SampleDesc,
+          .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+}
+
+inline void CopyWhole(ID3D11DeviceContext* context, ID3D11Texture2D* destination,
+                      ID3D11Texture2D* source, UINT subresource) noexcept {
+  ComPtr<ID3D11Predicate> predicate;
+  BOOL expected = FALSE;
+  context->GetPredication(&predicate, &expected);
+  if (predicate) context->SetPredication(nullptr, FALSE);
+  context->CopySubresourceRegion(destination, 0, 0, 0, 0, source, subresource, nullptr);
+  if (predicate) context->SetPredication(predicate.Get(), expected);
+}
+
 class DepthSource {
   depth_policy::DepthPicker picker_;
   depth_policy::DepthTurns turns_;
@@ -80,16 +100,18 @@ class DepthSource {
   // MFG Unlocker live_d3d11.cpp, CopyDepth/CopyWhole. A copy already
   // recorded for this exact clear is also a suitable private depth plane.
   bool CopyDepth(ID3D11DeviceContext* context, bool pre_clear = false, ID3D11Texture2D* shared = nullptr) noexcept {
-    const auto format = depth_policy::DepthCopyFormat(surface_.format);
-    if (!source_ || invalid_ || format == DXGI_FORMAT_UNKNOWN) return false;
-    D3D11_TEXTURE2D_DESC desc{};
-    source_->GetDesc(&desc);
-    if (!image.plane || image.width != surface_.width || image.height != surface_.height || image.format != format
-        || image.samples.Count != desc.SampleDesc.Count || image.samples.Quality != desc.SampleDesc.Quality
+    if (!source_ || invalid_) return false;
+    const auto copy = DepthCopyDesc(source_.Get(), surface_);
+    if (copy.Format == DXGI_FORMAT_UNKNOWN) return false;
+    if (!image.plane || image.width != copy.Width || image.height != copy.Height || image.format != copy.Format
+        || image.samples.Count != copy.SampleDesc.Count || image.samples.Quality != copy.SampleDesc.Quality
         || (shared ? shared != image.copy.Get() : image.borrowed)) {
-      image = {};
-      D3D11_TEXTURE2D_DESC copy{.Width = surface_.width, .Height = surface_.height, .MipLevels = 1, .ArraySize = 1,
-                                .Format = format, .SampleDesc = desc.SampleDesc, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+      // List-private copies change address on every new recording. The
+      // normalization resources belong to this device and output extent.
+      if ((copy.SampleDesc.Count > 1) != (image.samples.Count > 1)) image.decode.Reset();
+      image.copy.Reset();
+      image.plane.Reset();
+      image.borrowed = false;
       D3D11_SHADER_RESOURCE_VIEW_DESC view{.Format = depth_policy::DepthReadFormat(surface_.format),
                                            .ViewDimension = copy.SampleDesc.Count > 1
                                                ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D};
@@ -105,17 +127,10 @@ class DepthSource {
       if (FAILED(device->CreateShaderResourceView(image.copy.Get(), &view, &image.plane))) return false;
       image.width = copy.Width;
       image.height = copy.Height;
-      image.format = format;
+      image.format = copy.Format;
       image.samples = copy.SampleDesc;
     }
-    if (!shared) {
-      ComPtr<ID3D11Predicate> predicate;
-      BOOL expected = FALSE;
-      context->GetPredication(&predicate, &expected);
-      if (predicate) context->SetPredication(nullptr, FALSE);
-      context->CopySubresourceRegion(image.copy.Get(), 0, 0, 0, 0, source_.Get(), surface_.subresource, nullptr);
-      if (predicate) context->SetPredication(predicate.Get(), expected);
-    }
+    if (!shared) CopyWhole(context, image.copy.Get(), source_.Get(), surface_.subresource);
     image.active = region_;
     image.reversed = direction_;
     image.camera = vertex ? vertex->buffers.Pick(vertex->draws) : bridge::SceneProjection{};
@@ -205,6 +220,14 @@ class DepthSource {
     vertex->looks.Draw(context, vertex->buffers, vertex->draws, depth.width, depth.height);
   }
 
+  // A deferred writer has its own constant bindings. The previous
+  // immediate draw's VS sample does not describe that writer's pose.
+  void ListDraw(const Surface& depth) noexcept {
+    if (!vertex || depth.id != selected_) return;
+    vertex->draws = {};
+    vertex->looks.Begin();
+  }
+
   bool NeedsResource() const noexcept { return enabled && !selected_; }
 
   // At most one game resource is held, only until this frame closes.
@@ -251,7 +274,7 @@ class DepthSource {
     // A shorter, later segment must not destroy the best pre-clear image.
     // The clear value identifies the next segment, not the saved segment.
     if (!clear && !discard) invalid_ = true;
-    if (segments_.EndSegment()) copied_ = current_copy_ || CopyDepth(context, true, shared);
+    if (segments_.EndSegment()) copied_ = current_copy_ || (context && CopyDepth(context, true, shared));
     current_copy_ = false;
     direction_ = clear ? scene_depth::FromClear(*clear, direction_) : std::nullopt;
     invalid_ = !clear && !discard;

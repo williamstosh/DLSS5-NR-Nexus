@@ -386,6 +386,58 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     Check(edit.tone.proof.Tone() == graph::policy::PassTone::eDecoded, "typed sRGB history learned");
   }
   CheckDepthSnapshots(context, staging.Get());
+  for (bool clear_in_list : {false, true}) {
+    // Replay the same native command list twice. Before either execution
+    // the immediate DSV is empty, as it is afterwards in the clear case.
+    feed::Reset(context);
+    ComPtr<ID3D11DeviceContext> deferred;
+    Check(SUCCEEDED(device->CreateDeferredContext(0, &deferred)), "record a depth-only command list");
+    graph::DepthList recording, finished;
+    recording.frame = {.sequence = 1, .epoch = EPOCH, .width = WIDTH, .height = HEIGHT};
+    recording.generation = discovery_gate::Generation();
+    deferred->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    deferred->VSSetShader(vertex.Get(), nullptr, 0);
+    deferred->PSSetShader(pixel.Get(), nullptr, 0);
+    const D3D11_VIEWPORT viewport{.Width = float(WIDTH), .Height = float(HEIGHT), .MaxDepth = 1};
+    deferred->RSSetViewports(1, &viewport);
+    constexpr float FAR_Z = 1;
+    recording.Clear(deferred.Get(), dsv.Get(), &FAR_Z);
+    deferred->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, FAR_Z, 0);
+    deferred->OMSetRenderTargets(1, target.GetAddressOf(), dsv.Get());
+    for (UINT i = 0; i < graph::policy::kMinSceneDraws; ++i) {
+      recording.Draw(deferred.Get());
+      deferred->Draw(3, 0);
+    }
+    if (clear_in_list) {
+      recording.Clear(deferred.Get(), dsv.Get(), &FAR_Z);
+      deferred->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, FAR_Z, 0);
+    }
+    ComPtr<ID3D11CommandList> commands;
+    Check(SUCCEEDED(deferred->FinishCommandList(FALSE, &commands)), "finish depth commands");
+    recording.Finish(finished);
+    Check(recording.notes.empty() && finished.closed && finished.notes.size() == (clear_in_list ? 3 : 2)
+          && finished.notes[1].draws == graph::policy::kMinSceneDraws
+          && (finished.bytes != 0) == clear_in_list, "coalesced draws save only before an in-list clear");
+    for (UINT replay = 0; replay < 2; ++replay) {
+      feed::OnPresent(context, replay, WIDTH, HEIGHT, true, EPOCH, color.Get(), true, feed::MotionFamily::eNone, true);
+      context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, FAR_Z, 0);
+      graph::NoteCommand(context, reshade::api::indirect_command::unknown, true, &finished);
+      context->ExecuteCommandList(commands.Get(), TRUE);
+      const auto proof = feed::FinishGraph(context, replay + 1, EPOCH, WIDTH, HEIGHT, color.Get());
+      Check(proof.independent_depth == feed::internal::SurfaceId(depth.Get()), "executed list owns the displayed scene depth");
+      auto& image = graph::window.tracker->depth_source.image;
+      Check((!clear_in_list || image.copy == finished.notes.back().texture)
+            && feed::MotionAudit::DecodeDepth(context, image), "read deferred depth without another pre-clear copy");
+      context->CopyResource(staging.Get(), image.normalized.Get());
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "map recorded depth");
+      const float z = *static_cast<const float*>(mapped.pData);
+      context->Unmap(staging.Get(), 0);
+      Check(z == .75f, "the deferred draw survives the clear and the list can execute again");
+    }
+  }
+  feed::Reset(context);
+  Check(!graph::DepthList::allocated.load(), "retire command list depth saves");
   const auto baseline = scene::Snapshot();
   enum class Mode { REVERSED, NORMAL, PRECLEAR, DISABLED, LOAD, UNKNOWN, NO_WRITES, OTHER_OUTPUT, PARTIAL, CONFLICT, OPPOSITE };
   uint64_t sequence = 0;
