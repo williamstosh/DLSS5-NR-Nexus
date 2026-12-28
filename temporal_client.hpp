@@ -1616,7 +1616,7 @@ struct GuideSubmission {
       auto* decoded = audit->Record(device.Get(), slot.commands.Get(), frame.color,
           audit_motion ? static_cast<ID3D12Resource*>(raw.owner.get()) : nullptr, audit_motion ? raw.key : 0,
           sequence, frame.reset ? 0 : raw.reference, index, completed, submitted + 1, width, height, frame.color_state,
-          raw.state, raw.format, raw.family, &sparse, &inputs);
+          raw.state, raw.format, raw.family, audit_motion ? &sparse : nullptr, &inputs);
       if (decoded && audit_motion) {
         scene = nullptr;
         nvof = {};

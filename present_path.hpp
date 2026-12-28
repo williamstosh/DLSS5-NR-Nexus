@@ -1816,10 +1816,9 @@ struct SceneDepthTurn12 {
     namespace source = temporal_backend::standalone_camera_source;
     const auto& input = stream.velocity12;
     const auto& fields = stream.candidates12;
-    const auto& selected = stream.standalone_depth12;
-    const bool local_depth = selected && selected.source.field_key && frame.native_depth == selected.Input();
+    const bool other_depth = states.candidates.views.depth.resource && fields.depth.token;
     const bool local_motion = motion && !frame.native_motion && input.owner;
-    if ((!local_motion && !local_depth) || !scene_feed::Enabled() || stream.scene_generation != scene_feed::Generation()
+    if ((!local_motion && !other_depth) || !scene_feed::Enabled() || stream.scene_generation != scene_feed::Generation()
         || !stream.standalone_source.Matches(stream.standalone_source.frontend,
             reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.color)),
             stream.standalone_source.buffer_generation, stream.standalone_source.application_attempt,
@@ -1838,16 +1837,10 @@ struct SceneDepthTurn12 {
       source::observer.Feedback({device_id, queue_id}, epoch, answer);
     };
     const auto& pair = stream.temporal_source.pair;
-    states.velocity.reference = pair.continuous ? pair.previous.source.sequence : 0;
-    if (local_depth) {
-      candidates.depth_phase = depth_phase;
-      const auto& main = selected.source;
-      views.depth = {.resource = frame.native_depth, .key = main.field_key,
-                     .format = temporal_backend::dx12::NativeDepthSrvFormat(frame.native_depth->GetDesc()),
-                     .width = main.width, .height = main.height, .state = states.depth,
-                     .reversed = frame.native_depth_inverted};
+    if (other_depth) {
+      const auto& main = stream.standalone_depth12.source;
       const auto& extra = fields.depth;
-      if (extra.token && extra.frame == main.frame && extra.source == main.source
+      if (extra.frame == main.frame && extra.source == main.source
           && extra.surface.depth_resource != main.surface.depth_resource && source::observer.CurrentBorrow(extra)) {
         candidates.owners[1] = extra.surface.depth_owner;
         auto* depth = static_cast<ID3D12Resource*>(extra.surface.depth_owner.get());
@@ -1873,11 +1866,22 @@ struct SceneDepthTurn12 {
     return true;
   }
 
-  bool depth_phase = false;
-
-  void BindPhase(const PresentStream& stream, temporal_backend::FrameDx12& frame) {
+  // Only the resolved Scene Feed plane reaches this point. A private copy
+  // may have no graph entry or live attachment left to borrow.
+  static void BindDepth(const PresentStream& stream, temporal_backend::FrameDx12& frame,
+                        temporal_backend::client::GuideSubmission::NativeStates& states) {
+    const auto& main = stream.standalone_depth12.source;
+    const auto graph_key = main.field_key ? main.field_key : stream.candidates12.watched_depth_key;
+    // Resource generations and observer keys use independent counters.
+    const auto key = graph_key ? graph_key : (main.generation | (uint64_t{1} << 63));
+    states.candidates.views.depth = {
+        .resource = frame.native_depth, .key = key,
+        .format = temporal_backend::dx12::NativeDepthSrvFormat(frame.native_depth->GetDesc()),
+        .width = main.width, .height = main.height, .state = states.depth, .reversed = frame.native_depth_inverted};
+    const auto& pair = stream.temporal_source.pair;
+    states.velocity.reference = pair.continuous ? pair.previous.source.sequence : 0;
     if (!stream.scene_phase12 || frame.native_jitter_known || frame.native_motion) return;
-    depth_phase = true;
+    states.candidates.depth_phase = true;
     frame.native_jitter_known = true;
     frame.native_jitter_u = (*stream.scene_phase12)[0];
     frame.native_jitter_v = (*stream.scene_phase12)[1];
@@ -1896,6 +1900,7 @@ struct SceneDepthTurn12 {
 
   std::shared_ptr<ID3D12Resource> Bind(PresentStream& stream, ID3D12CommandQueue* queue,
                                       temporal_backend::FrameDx12& frame,
+                                      temporal_backend::client::GuideSubmission::NativeStates& states,
                                       const OrdinaryPresentOwnerState* attempt = nullptr) {
     auto* input = attempt && stream.ordinary_depth_owner
         ? ResolveOrdinaryDepth12(stream, *attempt, queue, frame) : ResolveSceneDepth12(stream, queue, frame);
@@ -1905,7 +1910,7 @@ struct SceneDepthTurn12 {
     frame.native_depth_inverted = depth.source.reversed;
     frame.depth_view_scale_x = frame.depth_view_scale_y = 1.f;
     frame.depth_view_offset_x = frame.depth_view_offset_y = 0.f;
-    BindPhase(stream, frame);
+    BindDepth(stream, frame, states);
     return depth.Retain();
   }
 
@@ -7616,7 +7621,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       SceneDepthTurn12 depth_turn;
       std::shared_ptr<ID3D12Resource> depth_input;
       if (can_fill_depth) {
-        depth_input = depth_turn.Bind(stream, native_queue, source_frame, &owner->second);
+        depth_input = depth_turn.Bind(stream, native_queue, source_frame, shader_read_states, &owner->second);
         if (depth_input) stream.ordinary_depth_read_pending = true;
       }
       const bool local_motion = depth_turn.BindVelocity(stream, native_queue, source_frame, shader_read_states,

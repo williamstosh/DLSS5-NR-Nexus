@@ -583,15 +583,23 @@ inline void Run(d3d12_test::Gpu& gpu) {
           .source_sequence = frame.source_sequence, .visible_width = 8, .visible_height = 8};
       partial.native_motion = wrong_color.Get();
       runtime::SceneDepthTurn12 turn;
-      auto held = turn.Bind(stream, gpu.queue.Get(), partial);
+      client::GuideSubmission::NativeStates scene_states;
+      auto held = turn.Bind(stream, gpu.queue.Get(), partial, scene_states);
       Check(held.get() == snapshot && partial.native_depth == snapshot && partial.native_depth_inverted
                 && partial.native_motion == wrong_color.Get(), "FG can retain its motion and fill just the missing depth");
+      const auto& plane = scene_states.candidates.views.depth;
+      Check(!confirmed.source.field_key && plane.resource == snapshot && plane.key && plane.Readable()
+                && !scene_states.candidates.depth_phase,
+            "the confirmed private D keeps its own row identity without an attachment or a motion probe");
       partial.native_depth = sdk_depth.Get();
-      Check(!turn.Bind(stream, gpu.queue.Get(), partial) && partial.native_depth == sdk_depth.Get(),
-            "a supplied FG depth wins over a discovered candidate");
+      client::GuideSubmission::NativeStates sdk_states;
+      Check(!turn.Bind(stream, gpu.queue.Get(), partial, sdk_states) && partial.native_depth == sdk_depth.Get()
+                && !sdk_states.candidates.views.depth.resource,
+            "a supplied FG depth wins without entering the scene audit");
       partial.native_depth = nullptr;
       ++partial.source_sequence;
-      Check(!turn.Bind(stream, gpu.queue.Get(), partial) && !partial.native_depth, "FG cannot borrow the wrong frame");
+      Check(!turn.Bind(stream, gpu.queue.Get(), partial, sdk_states) && !partial.native_depth,
+            "FG cannot borrow the wrong frame");
       stream.temporal_fg_owner = false;
     }
     // Exercise the ordinary lease without granting FG ownership. This is

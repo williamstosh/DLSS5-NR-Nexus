@@ -3102,11 +3102,11 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   const InjectedCommandScope injected;
   SceneDepthTurn12 depth_turn;
   std::shared_ptr<ID3D12Resource> confirmed_scene_depth;
-  if (!frame.native_depth) confirmed_scene_depth = depth_turn.Bind(stream, queue, frame);
+  GuideSubmission::NativeStates states;
+  if (!frame.native_depth) confirmed_scene_depth = depth_turn.Bind(stream, queue, frame, states);
   const bool allow_estimation = TemporalGuideEstimationEnabled();
   if (!frame.native_motion && !frame.native_depth && (color_only || !allow_estimation)) return;
   GuideSubmission::ReadPoint read;
-  GuideSubmission::NativeStates states;
   if (game_motion) states.motion = motion.state;
   if (game_depth) {
     BindDepthState(states, depth, depth_copy);
@@ -3835,7 +3835,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
               frame.source_generation, frame.source_sequence}
           || observed_depth.Input() != frame.native_depth) return false;
       confirmed_scene_depth = observed_depth.Retain();
-      depth_turn.BindPhase(stream, frame);
+      depth_turn.BindDepth(stream, frame, shader_read_states);
     }
     // Preserve motion history for the estimator. Only the DLAA edit needs
     // to forget its prior depth convention when switching to/from a plane.
