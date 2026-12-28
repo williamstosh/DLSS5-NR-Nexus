@@ -243,7 +243,7 @@ Follow the [installation instructions for your version](#en-install). Open **Qua
 | --- | --- | --- |
 | Game or [mod](COMMUNITY_UPSCALERS.md#english) offers DLSS, FSR or XeSS | Keep the game's upscaler selected. Nexus can reuse DLSS or replace a compatible FSR/XeSS call. | Check the successful call and the game input → output. When Nexus detects active in-game upscaling, it skips a second temporal pass at Present. |
 | Embedded FSR 2 on DX12, experimental | Enable FSR 2 in the game and keep [Scene Feed](#en-scene-feed) on. Set the rendering resolution with the game’s quality option. | Nexus can use the game’s motion and depth even without a separate FSR 2 DLL. With unified SR on, a successful DLSS evaluation replaces the final FSR 2 image before post-processing. Otherwise the game keeps its FSR 2 output. |
-| Verified DX11 TAA pass, experimental | Keep [Scene Feed](#en-scene-feed) on. In *Stray*, try the game’s resolution scale at 100%, then 67% or 50%. | Equal scene and output sizes give in-engine DLAA. A lower scene resolution can give in-engine SR. If the pass or its inputs cannot be verified, the game keeps its own TAA. |
+| Verified DX11 TAA pass, experimental | Keep [Scene Feed](#en-scene-feed) on. In the development build of Nexus, try a manual 67% render ratio in *Stray* with the game set to 100%. After loading, check **Actual render ratio**. You can also set the scale in the game. | Equal scene and output sizes give in-engine DLAA. A lower scene resolution can give in-engine SR. If the pass or its inputs cannot be verified, the game keeps its own TAA. |
 | Finished image only | Use matching input and output sizes for DLAA on a supported path. On [Bridge](#en-bridge-preview), turn off VSR. To upscale, set both game dimensions below the output. | Present uses the actual sizes and processes the image including the HUD. It cannot lower the game’s internal rendering resolution. |
 
 ```mermaid
@@ -1449,7 +1449,7 @@ v2.3.0 现代布局有**画质、叠层、补帧、诊断、高级**五个页签
 | --- | --- | --- |
 | 游戏或[模组](COMMUNITY_UPSCALERS.md#简体中文)提供 DLSS、FSR 或 XeSS | 保留游戏内超分选项。Nexus 可复用 DLSS 或替换兼容的 FSR／XeSS 调用。 | 核对成功调用及游戏输入 → 输出。确认游戏内超分已生效时，Nexus 不再于呈现阶段追加时域处理。 |
 | DX12 内嵌 FSR 2，实验性 | 在游戏中开启 FSR 2，保持[场景输入](#zh-scene-feed)开启。用游戏内的画质档位调节渲染分辨率。 | 即使游戏没有单独的 FSR 2 DLL，Nexus 也可以取得游戏运动与深度。开启统一超分后，DLSS 评估成功才会在游戏后处理前替换 FSR 2 的最终输出，否则保留游戏原有输出。 |
-| 已验证的 DX11 TAA 阶段，实验性 | 保持[场景输入](#zh-scene-feed)开启。在《迷失》（Stray）中，先把游戏渲染比例设为 100%，再试 67% 或 50%。 | 场景和输出等尺寸时为引擎内 DLAA。场景较小时可做游戏内超分。渲染阶段或输入无法确认时，保留游戏原有 TAA。 |
+| 已验证的 DX11 TAA 阶段，实验性 | 保持[场景输入](#zh-scene-feed)开启。开发版可将《迷失》（Stray）的游戏渲染比例保持在 100%，在 Nexus 手动指定 67%，进档后查看**实际渲染比例**。也可直接在游戏中调整比例。 | 场景和输出等尺寸时为引擎内 DLAA。场景较小时可做游戏内超分。渲染阶段或输入无法确认时，保留游戏原有 TAA。 |
 | 只有最终画面 | 支持的路径在输入与输出尺寸相同时可用 DLAA。[Bridge](#zh-bridge-preview) 需关闭 VSR。要放大画面，游戏的宽和高都要小于输出。 | 呈现阶段按实际尺寸处理含 HUD 的画面，无法降低游戏的内部渲染分辨率。 |
 
 ```mermaid
