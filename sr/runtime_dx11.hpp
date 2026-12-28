@@ -28,6 +28,7 @@
 #include "../fg_frame.hpp"
 #include "../ngx_serial.hpp"
 #include "../runtime_lock.hpp"
+#include "../ui/layer_view_capture_dx.hpp"
 #include "frame_dx11.hpp"
 #include "ngx_report.hpp"
 #include "original_dx11.hpp"
@@ -76,6 +77,7 @@ struct StreamDx11 {
   NVSDK_NGX_Parameter* parameters = nullptr;
   NVSDK_NGX_Handle* handle = nullptr;
   Microsoft::WRL::ComPtr<ID3D11Buffer> scratch;
+  ui::layer_view::CaptureDx11 layer_view;
   uint64_t token = 0;
   uint64_t completion = 0;
   int64_t retry_after_ns = 0;
@@ -750,6 +752,53 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       return DispatchResult::FAILED;
     }
     recording.success = true;
+    namespace lv = ui::layer_view;
+    if (lv::ObserveWanted(lv::Reader::SR)) {
+      try {
+        // These are the planes just bound to the successful SDK call, not
+        // candidates or the later Present estimate. The private context is
+        // still current and its existing completion Signal follows this turn.
+        const auto plane = [](const ResourceDx11& resource, uint32_t w, uint32_t h, lv::Origin origin) {
+          uint32_t format = 0;
+          Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+          if (resource.resource && SUCCEEDED(resource.resource->QueryInterface(IID_PPV_ARGS(&tex)))) {
+            D3D11_TEXTURE2D_DESC desc{};
+            tex->GetDesc(&desc);
+            format = static_cast<uint32_t>(desc.Format);
+          }
+          return lv::PlaneDetails{reinterpret_cast<uintptr_t>(resource.resource), format,
+              {.x = resource.x, .y = resource.y, .width = w, .height = h}, origin};
+        };
+        const uint32_t mw = frame.motion_low_res ? frame.render_width : frame.output_width;
+        const uint32_t mh = frame.motion_low_res ? frame.render_height : frame.output_height;
+        const auto motion_origin = frame.source != Source::TEMPORAL ? lv::Origin::GAME
+            : frame.discovered_motion ? lv::Origin::DISCOVERED : lv::Origin::RECONSTRUCTED;
+        lv::Details details{.api = lv::Api::DX11, .consumer = lv::Reader::SR,
+            .device = reinterpret_cast<uintptr_t>(owner->device.Get()), .context = frame.context,
+            .color = reinterpret_cast<uintptr_t>(frame.color.resource),
+            .motion = plane(frame.motion, mw, mh, motion_origin),
+            .depth = plane(frame.depth, frame.render_width, frame.render_height,
+                           frame.source == Source::TEMPORAL ? lv::Origin::DISCOVERED : lv::Origin::GAME),
+            .motion_scale_x = frame.mv_scale_x, .motion_scale_y = frame.mv_scale_y,
+            .jitter_x = frame.jitter_x, .jitter_y = frame.jitter_y, .jitter_known = true,
+            .reset = frame.reset || stream->reset, .depth_direction_known = true, .depth_near_one = frame.depth_inverted,
+            .render_width = frame.render_width, .render_height = frame.render_height,
+            .output_width = frame.output_width, .output_height = frame.output_height};
+        lv::StampDetails(details);
+        lv::PublishDetails(details);
+        if (lv::Wanted(lv::Reader::SR)) {
+          lv::Inputs view{.depth = details.depth.region, .motion = details.motion.region,
+              .current = {.x = frame.color.x, .y = frame.color.y,
+                          .width = frame.render_width, .height = frame.render_height},
+              .motion_to_uv_x = frame.mv_scale_x / mw, .motion_to_uv_y = frame.mv_scale_y / mh,
+              .depth_direction_known = true, .depth_near_one = frame.depth_inverted};
+          stream->layer_view.Record(context, details, view, frame.depth.resource, frame.motion.resource,
+                                    frame.color.resource, owner->fence.Get(), owner->serial + 1u);
+        }
+      } catch (...) {
+        // Debug presentation never changes a successful model evaluation.
+      }
+    }
     scene_dx11::ObserveUpstream(context, frame.source, frame.output.resource);
     return DispatchResult::SUCCESS;
   } catch (...) {

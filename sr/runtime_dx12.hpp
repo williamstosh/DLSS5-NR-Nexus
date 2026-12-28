@@ -23,6 +23,7 @@
 #include "../direct_call.hpp"
 #include "../fg_frame.hpp"
 #include "../submission_tracker.hpp"
+#include "../ui/layer_view_capture_submission.hpp"
 #include "../temporal/native_dlaa_session.hpp"
 #include "frame_dx12.hpp"
 #include "ngx_report.hpp"
@@ -63,6 +64,7 @@ struct StreamDx12 {
   Microsoft::WRL::ComPtr<ID3D12Resource> scene_result;
   // Only allocated for a typeless FSR motion image read as RG/RGBA SNORM.
   std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> scene_motion;
+  ui::layer_view::CaptureDx12 layer_view;
   uint64_t binding = 0;
   std::shared_ptr<submission::RecordingStatus> creation;
   std::shared_ptr<submission::RecordingStatus> last_recording;
@@ -815,6 +817,54 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
       nexus::Transition(commands, evaluated, D3D12_RESOURCE_STATE_COPY_SOURCE, uav, 0);
     }
     recording.success = true;
+    namespace lv = ui::layer_view;
+    if (lv::ObserveWanted(lv::Reader::SR)) {
+      try {
+        const uint32_t mw = frame.motion_low_res ? frame.render_width : frame.output_width;
+        const uint32_t mh = frame.motion_low_res ? frame.render_height : frame.output_height;
+        const auto plane = [](const ResourceDx12& resource, uint32_t w, uint32_t h, lv::Origin origin) {
+          return lv::PlaneDetails{reinterpret_cast<uintptr_t>(resource.resource),
+              resource.resource ? static_cast<uint32_t>(resource.resource->GetDesc().Format) : 0u,
+              {.x = resource.x, .y = resource.y, .width = w, .height = h}, origin};
+        };
+        lv::Details details{.api = lv::Api::DX12, .consumer = lv::Reader::SR,
+            .device = reinterpret_cast<uintptr_t>(runtime->device.Get()), .context = frame.context,
+            .color = reinterpret_cast<uintptr_t>(frame.color.resource),
+            .motion = plane(frame.motion, mw, mh, frame.source == Source::TEMPORAL ? lv::Origin::UNKNOWN : lv::Origin::GAME),
+            .depth = plane(frame.depth, frame.render_width, frame.render_height,
+                           frame.source == Source::TEMPORAL ? lv::Origin::DISCOVERED : lv::Origin::GAME),
+            .motion_scale_x = frame.mv_scale_x, .motion_scale_y = frame.mv_scale_y,
+            .jitter_x = frame.jitter_x, .jitter_y = frame.jitter_y, .jitter_known = true,
+            .reset = reset, .depth_direction_known = true, .depth_near_one = frame.depth_inverted,
+            .render_width = frame.render_width, .render_height = frame.render_height,
+            .output_width = frame.output_width, .output_height = frame.output_height};
+        lv::StampDetails(details);
+        lv::PublishDetails(details);
+        if (lv::Wanted(lv::Reader::SR)) {
+          const nexus::InjectedCommandScope injected;
+          // Capture the actual typed/rebased inputs (including typed_motion
+          // above) while their successful SDK read state is still live.
+          constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+          const auto actual_state = [read](const ResourceDx12& r) { return (r.state & read) ? r.state : read; };
+          lv::Inputs view{.depth = details.depth.region, .motion = details.motion.region,
+              .current = {.x = frame.color.x, .y = frame.color.y,
+                          .width = frame.render_width, .height = frame.render_height},
+              .motion_to_uv_x = frame.mv_scale_x / mw, .motion_to_uv_y = frame.mv_scale_y / mh,
+              .depth_direction_known = true, .depth_near_one = frame.depth_inverted,
+              .picture_encoding = frame.hdr ? lv::Encoding::SCRGB : lv::Encoding::SDR};
+          lv::NativeBindingsDx12 actual{
+              .depth = {frame.depth.resource, lv::FloatView(frame.depth.resource->GetDesc().Format, true)},
+              .motion = {frame.motion.resource, lv::FloatView(frame.motion.resource->GetDesc().Format)},
+              .current = {frame.color.resource, lv::FloatView(frame.color.resource->GetDesc().Format)}};
+          auto [ready, retired] = lv::RecordingProof(current);
+          stream->layer_view.Record(commands, details, view, actual,
+              {actual_state(frame.depth), actual_state(frame.motion), actual_state(frame.color)},
+              std::move(ready), std::move(retired));
+        }
+      } catch (...) {
+        // The accepted output and original restoration remain authoritative.
+      }
+    }
     return accepted;
   } catch (...) {
     return (evaluating ? DispatchResult::FAILED : DispatchResult::BYPASS);

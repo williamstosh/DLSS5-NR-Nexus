@@ -39,6 +39,7 @@
 #include "standalone_xefg_compatibility.hpp"
 #include "standalone_xefg_direct.hpp"
 #include "standalone_xefg_guides.hpp"
+#include "../ui/layer_view_capture_dx.hpp"
 #include "standalone_xefg_dynamic.hpp"
 #include "standalone_xefg_output.hpp"
 #include "xefg_streamline_output.hpp"
@@ -766,6 +767,7 @@ struct Slot : GuideSlot {
   uint64_t ingress_value = 0;
   std::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> producer_fences;
   std::shared_ptr<const EarlyGuides> early_guides;
+  std::shared_ptr<std::atomic_uint64_t> layer_view_signal;
 #if defined(NR_NEXUS_DEV_CONTROL)
   xefg_stage_timing::Sample timing;
   xefg_stage_timing::GuideSample guide_sample;
@@ -1874,6 +1876,71 @@ class Window {
         }
       }
       prepared.resources_tagged = result >= 0;
+      namespace lv = renodx::addons::dlss5::ui::layer_view;
+      if (prepared.resources_tagged && lv::ObserveWanted(lv::Reader::FG)) {
+        try {
+          // sdk_motion/sdk_depth are the exact final tags, possibly
+          // rebased/dilated after the shared delivery. Do not substitute
+          // the upstream original textures for this consumer's read.
+          const auto plane = [](const Resource& resource) {
+            const auto size = Extent(resource);
+            return lv::PlaneDetails{reinterpret_cast<uintptr_t>(resource.texture),
+                resource.texture ? static_cast<uint32_t>(resource.texture->GetDesc().Format) : 0u,
+                {.x = resource.offset.x, .y = resource.offset.y, .width = size.x, .height = size.y}};
+          };
+          const auto md = plane(sdk_motion);
+          auto dd = plane(sdk_depth);
+          if (frame.shared_depth_policy == DepthPolicy::FIXED_PLANE) dd.origin = lv::Origin::PLANE;
+          const auto& color = frame.hudless.texture ? frame.hudless : frame.base;
+          const auto cv = plane(color);
+          lv::Details details{.api = lv::Api::DX12, .consumer = lv::Reader::FG,
+              .device = reinterpret_cast<uintptr_t>(device_.Get()), .context = reinterpret_cast<uintptr_t>(context_),
+              .color = reinterpret_cast<uintptr_t>(color.texture), .epoch = frame.source_epoch,
+              .sequence = frame.source_sequence, .motion = md, .depth = dd,
+              .motion_scale_x = constants.motionVectorScaleX, .motion_scale_y = constants.motionVectorScaleY,
+              .jitter_x = constants.jitterOffsetX, .jitter_y = constants.jitterOffsetY, .jitter_known = true,
+              .reset = prepared.reset_history, .depth_direction_known = true, .depth_near_one = inverted_depth_,
+              .camera_known = frame.camera_valid,
+              .render_width = motion_extent.x, .render_height = motion_extent.y,
+              .output_width = base_extent.x, .output_height = base_extent.y};
+          if (frame.camera_valid) std::copy(std::begin(constants.projectionMatrix), std::end(constants.projectionMatrix), details.camera.begin());
+          lv::StampDetails(details);
+          lv::PublishDetails(details);
+          if (lv::Wanted(lv::Reader::FG)) {
+            lv::Inputs view{.depth = dd.region, .motion = md.region, .current = cv.region,
+                .motion_to_uv_x = constants.motionVectorScaleX / motion_extent.x,
+                .motion_to_uv_y = constants.motionVectorScaleY / motion_extent.y,
+                .depth_direction_known = true, .depth_near_one = inverted_depth_};
+            if (physical_output_) {
+              const auto color_space = physical_output_->color_space.load(std::memory_order_acquire);
+              if (color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) view.picture_encoding = lv::Encoding::HDR10;
+              else if (color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) view.picture_encoding = lv::Encoding::SCRGB;
+            }
+            lv::NativeBindingsDx12 actual{
+                .depth = {sdk_depth.texture, lv::FloatView(sdk_depth.texture->GetDesc().Format, true)},
+                .motion = {sdk_motion.texture, lv::FloatView(sdk_motion.texture->GetDesc().Format)},
+                .current = {color.texture, color.texture ? lv::FloatView(color.texture->GetDesc().Format) : DXGI_FORMAT_UNKNOWN}};
+            // Reuse this slot's existing submitted fence value. A failed
+            // Signal cannot publish a ready preview or change interpolation.
+            const auto token = std::make_shared<std::atomic_uint64_t>(0);
+            slot.layer_view_signal = token;
+            const auto fence = fence_;
+            lv::Ready ready = [token, fence](uintptr_t) {
+              const auto value = token->load(std::memory_order_acquire);
+              const auto done = fence->GetCompletedValue();
+              return value && done != UINT64_MAX && done >= value;
+            };
+            lv::Retired retired = [token, fence] {
+              const auto value = token->load(std::memory_order_acquire);
+              return value && fence->GetCompletedValue() >= value;
+            };
+            layer_view_.Record(slot.commands.Get(), details, view, actual,
+                {sdk_depth.state, sdk_motion.state, color.state}, std::move(ready), std::move(retired), true);
+          }
+        } catch (...) {
+          // Keep original tagging, enablement and delivery unchanged.
+        }
+      }
     }
     prepared.interpolation_enabled = interpolate && result >= 0;
     const auto observe = [&](ID3D12GraphicsCommandList* commands) {
@@ -2888,6 +2955,9 @@ class Window {
     if (SUCCEEDED(signal)) {
       submitted_ = value;
       slots_[index].fence_value = value;
+      if (auto token = std::exchange(slots_[index].layer_view_signal, {})) {
+        token->store(value, std::memory_order_release);
+      }
       unfenced_slot_.reset();
     }
     return signal;
@@ -2993,6 +3063,7 @@ class Window {
   xefg_swapchain_properties_t properties_{};
   xefg_swapchain_d3d12_init_params_t initialization_{};
   std::vector<Slot> slots_;
+  renodx::addons::dlss5::ui::layer_view::CaptureDx12 layer_view_;
   uint64_t submitted_ = 0;
   std::optional<UINT> unfenced_slot_;
   std::optional<bool> sdk_enabled_;

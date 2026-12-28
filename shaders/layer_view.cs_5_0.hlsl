@@ -7,16 +7,18 @@
 #ifdef RENODX_VULKAN
 #define LV_BIND(n) [[vk::binding(n,0)]]
 #define LV_CONSTANTS [[vk::push_constant]] cbuffer ViewConstants
+#define LV_OUTPUT_FORMAT [[vk::image_format("rgba16f")]]
 #else
 #define LV_BIND(n)
 #define LV_CONSTANTS cbuffer ViewConstants : register(b0)
+#define LV_OUTPUT_FORMAT
 #endif
 LV_BIND(0) Texture2D<float> feedDepth : register(t0);
 LV_BIND(1) Texture2D<float2> feedMotion : register(t1);
 LV_BIND(2) Texture2D<float4> pictureNow : register(t2);
 LV_BIND(3) Texture2D<float4> picturePrev : register(t3);
 LV_BIND(4) SamplerState linearClamp : register(s0);
-LV_BIND(5) RWTexture2D<float4> viewOutput : register(u0);
+LV_BIND(5) LV_OUTPUT_FORMAT RWTexture2D<float4> viewOutput : register(u0);
 
 LV_CONSTANTS {
   float2 outSize;

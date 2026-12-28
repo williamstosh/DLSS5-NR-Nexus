@@ -11,6 +11,7 @@
 #include "frame_vk.hpp"
 #include "policy.hpp"
 #include "../temporal/native_dlaa_vulkan.hpp"
+#include "../ui/layer_view_capture_vk.hpp"
 
 namespace renodx::addons::dlss5::sr {
 namespace vk_runtime {
@@ -345,6 +346,7 @@ struct Stream {
   Context* dlss = nullptr;
   uint64_t binding = 0;
   std::list<std::unique_ptr<Recording>> recordings;
+  ui::layer_view::CaptureVk layer_view;
   std::shared_ptr<Proof> creation;
   std::shared_ptr<Proof> last;
   std::atomic_bool retired = false;
@@ -402,6 +404,7 @@ inline void Collect(bool shutting_down = false, VkDevice device = VK_NULL_HANDLE
     }
     if (shutting_down) stream.retired = true;
     if (shutting_down && destroying) {
+      stream.layer_view.ReleaseDevice();
       stream.recordings.clear();
     } else {
       std::erase_if(stream.recordings, [](const auto& use) {
@@ -624,6 +627,55 @@ inline DispatchResult RecordVk(const FrameVk& input, const std::shared_ptr<nativ
       return runtime->api.evaluate(input.command_buffer, dlss->feature, dlss->parameters, nullptr);
     });
     if (NVSDK_NGX_FAILED(result)) return DispatchResult::FAILED;
+    namespace lv = ui::layer_view;
+    if (lv::ObserveWanted(lv::Reader::SR)) {
+      try {
+        // The same VkCommandBuffer and the SDK's temporary read layout
+        // are still held by Images/Recording. Use their actual resolved
+        // image views and active extents, not guessed Present resources.
+        const auto plane = [](const native_dlaa::ImageVk& image, uint32_t x, uint32_t y, uint32_t w, uint32_t h, lv::Origin origin) {
+          return lv::PlaneDetails{reinterpret_cast<uintptr_t>(image.image), static_cast<uint32_t>(image.format),
+              {.x = x, .y = y, .width = w, .height = h}, origin};
+        };
+        const uint32_t mw = input.motion_low_res ? input.render_width : input.output_width;
+        const uint32_t mh = input.motion_low_res ? input.render_height : input.output_height;
+        const auto& actual = images.frame;
+        lv::Details details{.api = lv::Api::VULKAN, .consumer = lv::Reader::SR,
+            .device = reinterpret_cast<uintptr_t>(input.device), .context = input.context,
+            .color = reinterpret_cast<uintptr_t>(actual.color.image),
+            .motion = plane(actual.motion, input.motion.x, input.motion.y, mw, mh,
+                            input.source == Source::TEMPORAL ? lv::Origin::UNKNOWN : lv::Origin::GAME),
+            .depth = plane(actual.depth, input.depth.x, input.depth.y, input.render_width, input.render_height,
+                           input.source == Source::TEMPORAL ? lv::Origin::DISCOVERED : lv::Origin::GAME),
+            .motion_scale_x = actual.motion_scale_x, .motion_scale_y = actual.motion_scale_y,
+            .jitter_x = actual.jitter_x, .jitter_y = actual.jitter_y, .jitter_known = true,
+            .reset = reset || input.reset, .depth_direction_known = true, .depth_near_one = input.depth_inverted,
+            .render_width = input.render_width, .render_height = input.render_height,
+            .output_width = input.output_width, .output_height = input.output_height};
+        lv::StampDetails(details);
+        lv::PublishDetails(details);
+        if (lv::Wanted(lv::Reader::SR)) {
+          lv::Inputs view{.depth = details.depth.region, .motion = details.motion.region,
+              .current = {.x = input.color.x, .y = input.color.y, .width = input.render_width, .height = input.render_height},
+              .motion_to_uv_x = actual.motion_scale_x / mw, .motion_to_uv_y = actual.motion_scale_y / mh,
+              .depth_direction_known = true, .depth_near_one = input.depth_inverted,
+              .picture_encoding = input.hdr ? lv::Encoding::SCRGB : lv::Encoding::SDR};
+          const auto proof = current.proof;
+          lv::Ready ready = [proof](uintptr_t queue) {
+            return proof->latest.load(std::memory_order_acquire) != 0
+                && queue && queue == reinterpret_cast<uintptr_t>(proof->expected);
+          };
+          lv::Retired retired = [proof] { return proof->recording_ended.load(std::memory_order_acquire); };
+          stream->layer_view.Record(images.list, details, view,
+              {{{reinterpret_cast<uintptr_t>(actual.depth.image)},
+                {reinterpret_cast<uintptr_t>(actual.motion.image)},
+                {reinterpret_cast<uintptr_t>(actual.color.image)}}},
+              std::move(ready), std::move(retired), reinterpret_cast<uintptr_t>(proof->expected));
+        }
+      } catch (...) {
+        // No diagnostic allocation changes the accepted SDK result.
+      }
+    }
     stream->failed = false;
     stream->reset = false;
     return DispatchResult::SUCCESS;
