@@ -31,6 +31,16 @@ class Source {
 
   static Source& Owner(void* context) noexcept { return *static_cast<Source*>(context); }
 
+  void DiscardInterval() noexcept {
+    controls_.Reset();
+    layers_.Reset();
+    saved_.Reset();
+    camera_.Reset();
+    demand_ = {};
+    generation_ = 0;
+    temporal_ = upscale_ = false;
+  }
+
   Sink Connect(api::device_api type) noexcept {
     Sink callbacks{
         .context = this,
@@ -90,7 +100,8 @@ class Source {
           // No result has been written back into the source game's targets.
           return false;
         },
-        .edit = [](void* context, const Draw& draw) noexcept { return Owner(context).controls_.Edit(draw); }};
+        .edit = [](void* context, const Draw& draw) noexcept { return Owner(context).controls_.Edit(draw); },
+        .skip = [](void* context) noexcept { Owner(context).DiscardInterval(); }};
     if (type == api::device_api::opengl) callbacks.clip = &gl_scene::ReadClip<Clip>;
     return callbacks;
   }
@@ -103,13 +114,7 @@ class Source {
   void Reset() noexcept {
     observer_.Reset();
     const ScopedIgnore ignore;
-    controls_.Reset();
-    layers_.Reset();
-    saved_.Reset();
-    camera_.Reset();
-    demand_ = {};
-    generation_ = 0;
-    temporal_ = upscale_ = false;
+    DiscardInterval();
   }
 
   void Open(api::command_queue* queue, api::swapchain* owner, const Producer& producer, HWND window,

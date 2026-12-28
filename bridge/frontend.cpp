@@ -419,12 +419,17 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
   } else if (bridge::depth10::enabled && chain->get_device()->get_api() == api::device_api::d3d10) {
     depth = depth10_scope.Seal(queue, chain);
   }
+  const auto missed = [&] {
+    if (bridge::legacy::events::attached.load(std::memory_order_acquire)) {
+      bridge::legacy::events::Skip(queue->get_immediate_command_list(), chain);
+    }
+  };
   std::unique_lock gate(registry, std::try_to_lock);
-  if (!gate || !accepting) return;
+  if (!gate || !accepting) return missed();
   auto* output = chain->get_private_data<Output>();
-  if (!output) return;
+  if (!output) return missed();
   std::unique_lock lock(output->mutex, std::try_to_lock);
-  if (!lock.owns_lock()) return;
+  if (!lock.owns_lock()) return missed();
   output->finish_vk = false;
   output->camera11 = {};
   const auto api = chain->get_device()->get_api();
@@ -435,7 +440,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
   DXGI_SWAP_CHAIN_DESC desc10{};
   if (api == api::device_api::d3d10) {
     dx10 = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(chain->get_native()));
-    if (!dx10 || FAILED(dx10->GetDesc(&desc10))) return;
+    if (!dx10 || FAILED(dx10->GetDesc(&desc10))) return missed();
   }
   // Only withdraw a request this output made. A busy callback or a
   // temporary visibility change must not reset the selected output's census.

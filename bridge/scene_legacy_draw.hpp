@@ -135,6 +135,7 @@ struct Sink {
   void (*update)(void*, api::device*, const void*, api::resource, uint64_t, uint64_t) noexcept = nullptr;
   bool (*temporal)(void*, const Draw&, const Pass&) noexcept = nullptr;
   bool (*edit)(void*, const Draw&) noexcept = nullptr;
+  void (*skip)(void*) noexcept = nullptr;
   Clip (*clip)() noexcept = nullptr;
 };
 

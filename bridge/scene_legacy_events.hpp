@@ -542,6 +542,17 @@ inline void Visit(api::device* device, api::command_list* list, F&& callback, bo
   }
 }
 
+// Even an unsubmitted Present ends this swap chain's interval. Another
+// window may use the same immediate list, with its own pending frame.
+inline void Skip(api::command_list* list, api::swapchain* owner) noexcept {
+  Visit(nullptr, list, [&](State& state) {
+    if (state.owner != owner) return;
+    state.active = false;
+    if (state.sink.skip) state.sink.skip(state.sink.context);
+    state.sink = {};
+  });
+}
+
 inline void Targets(api::command_list* list, uint32_t count, const api::resource_view* colors, api::resource_view depth) {
   Visit(nullptr, list, [&](State& state) { state.Targets(count, colors, depth); });
 }

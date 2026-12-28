@@ -233,7 +233,13 @@ void SourceEvents() {
   ev::StreamOutput(nullptr, 0, 1, &output, nullptr, nullptr, nullptr, nullptr);
   CHECK(!ev::DrawVertices(nullptr, 0, 0, 0, 0));
   CHECK(result.draws == 21 && result.edits == 19 && result.depth_write);
-  state.active = false;
+  bool discarded = false;
+  state.sink.context = &discarded;
+  state.sink.skip = [](void* data) noexcept { *static_cast<bool*>(data) = true; };
+  ev::Skip(nullptr, reinterpret_cast<api::swapchain*>(uintptr_t{17}));
+  CHECK(!discarded && state.active);
+  ev::Skip(nullptr, state.owner);
+  CHECK(discarded && !state.active && !state.sink.context);
   CHECK(!ev::DrawVertices(nullptr, 3, 1, 0, 0));
   CHECK(result.draws == 21);
   ev::observers.clear();
