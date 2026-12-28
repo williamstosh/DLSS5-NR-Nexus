@@ -32,7 +32,7 @@ $policySuites = @('edit-reuse-policy','present-frame-policy','capability-policy'
 $sceneSuites = @(Get-SceneFeedParitySuites)
 $srSuites = @('sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
 $crossApiSuites = @(Get-CrossApiParitySuites)
-$layerViewSuites = @('layer-view','layer-view-native','layer-view-consumed')
+$layerViewSuites = @('layer-view','layer-view-native','layer-view-consumed','layer-view-fg-observation')
 $suites = $layerViewSuites + $crossApiSuites + $sceneSuites + @('scene-upstream','native','sdr-policy','hdr-policy','scope','config','constants','stage-plan') +
     $policySuites + $srSuites + @('driver-limiter-policy','copy-slots','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','host-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','lifecycle','fg-native','look-motion-ring','update','update-lifecycle')
 $explicitOffSuites = $layerViewSuites + $crossApiSuites + $sceneSuites + $srSuites + @('fg-native','look-motion-ring','adaptive-resolution','update','update-lifecycle','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')

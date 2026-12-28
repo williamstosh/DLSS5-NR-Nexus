@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('all','scene-legacy','scene-legacy-graph','scene-legacy-camera','scene-legacy-controls','scene-legacy-snapshot','scene-legacy-layers','scene-legacy-dx10','scene-legacy-dx9','scene-legacy-gl',
-        'scene-upstream','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-vulkan-cpu','scene-vulkan-estimator','scene-engine','scene-camera-dx11','scene-graph-dx11','scene-audit-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11','cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-source-tuning','cross-api-fullscreen','cross-api-borderless','cross-api-vk-fullscreen','cross-api-wgl-fullscreen','update','update-lifecycle','report','branding','ui','layer-view','layer-view-native','layer-view-consumed','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','driver-limiter-policy','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
+        'scene-upstream','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-vulkan-cpu','scene-vulkan-estimator','scene-engine','scene-camera-dx11','scene-graph-dx11','scene-audit-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11','cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-source-tuning','cross-api-fullscreen','cross-api-borderless','cross-api-vk-fullscreen','cross-api-wgl-fullscreen','update','update-lifecycle','report','branding','ui','layer-view','layer-view-native','layer-view-consumed','layer-view-fg-observation','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','driver-limiter-policy','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -143,6 +143,7 @@ $sources = [ordered]@{
     'layer-view'='layer_view_tests'
     'layer-view-native'='layer_view_native_tests'
     'layer-view-consumed'='layer_view_consumed_tests'
+    'layer-view-fg-observation'='layer_view_fg_observation_tests'
     'cross-api-bridge'='parity'
     'cross-api-color'='color'
     'cross-api-sr'='sr'
@@ -193,7 +194,7 @@ $vulkanEstimatorCases = [ordered]@{
 }
 $sceneLiveSuites = @('scene-layers-dx12','scene-composition-dx12')
 $sceneSuites = $sceneLiveSuites + @($legacyScene.Keys) + @('scene-engine','scene-fsr2-dx12') + @($sources.Keys -clike 'scene-*-dx11') + $vulkanSceneSuites
-$layerViewSuites = @('layer-view','layer-view-native','layer-view-consumed')
+$layerViewSuites = @('layer-view','layer-view-native','layer-view-consumed','layer-view-fg-observation')
 $macroSuites = $layerViewSuites + $crossApiSuites + $sceneSuites + @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
 $isAllRequest = $Suite.Count -eq 1 -and $Suite[0] -ceq 'all'
 if ($SceneHardware -and ($SoftwareOnly -or @($Suite | Where-Object { $_ -notin ($sceneLiveSuites + @('temporal-submission')) }).Count)) {

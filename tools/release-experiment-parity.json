@@ -212,7 +212,7 @@
         ["temporal/scene_family_dx11.hpp", "motion_policy::NeverVelocity(family, motion.format)"],
         ["temporal/scene_audit_dx11.hpp", "profile.Decode(trial.readings[best], motion_width, motion_height)"],
         ["temporal/scene_feed_dx11.hpp", "graph.tracker->unity->overlay.Open("],
-        ["temporal/scene_graph_dx11.hpp", "source->overlay.Mirror(context,"],
+        ["temporal/scene_graph_dx11.hpp", "image.Mirror(context, target, draw, instances)"],
         ["sr/scene_unity_ui_dx11.hpp", "context->OMSetRenderTargets(1, game.GetAddressOf(), depth.Get());"],
         ["temporal/scene_graph_dx11.hpp", "scene.Accepts(step, depth->id, motion->Key())"],
         ["temporal/scene_graph_dx11.hpp", "scene.Finish(displayed, pool.data(), candidates, frame.sequence);"],
@@ -2848,7 +2848,10 @@
         ["sr/runtime_vk.hpp", "if (lv::ObserveWanted(lv::Reader::SR))"],
         ["temporal/standalone_xefg_dx12.hpp", "prepared.resources_tagged && lv::ObserveWanted(lv::Reader::FG)"],
         ["ui/layer_view_gui.hpp", "inline void FinishGui("],
-        ["dlssnr.hpp", "DrawLayerViewDiagnostics("]
+        ["dlssnr.hpp", "DrawLayerViewDiagnostics("],
+        ["dlssnr.hpp", "ObserveAcceptedGameNgxLayer("],
+        ["d3d11_bridge.hpp", "lv::ObserveWanted(lv::Reader::SR)"],
+        ["vulkan_path.hpp", "const auto real_and_observe = [&]()"]
       ],
       "cases": [
         {
@@ -2868,6 +2871,12 @@
           "receipt": "^PASS layer-view-consumed evidence=CPU dev={dev}$",
           "scenarios": ["consumer-receipts"],
           "expect": { "consumer-receipts": "^(?<trace>PASS layer-view-consumed evidence=CPU) dev={dev}$" }
+        },
+        {
+          "suite": "layer-view-fg-observation", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS layer-view-fg-observation evidence=CPU dev={dev}$",
+          "scenarios": ["fg-color-only-receipt"],
+          "expect": { "fg-color-only-receipt": "^(?<trace>PASS layer-view-fg-observation evidence=CPU) dev={dev}$" }
         }
       ]
     },
