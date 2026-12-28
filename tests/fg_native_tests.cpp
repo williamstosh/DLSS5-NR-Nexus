@@ -7593,6 +7593,9 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             constants.motionVectors3D = sl::eFalse;
             game::ObserveConstants(0, sequence, constants, {}, true);
             source.source_sequence = sequence;
+            Check(native::HasApplicationDepth12(converted, source.color, gpu.queue.Get()) == tagged_depth
+                      && !game::batch.frames.empty(),
+                  "Only consumable D suppresses discovery; inspecting the current token leaves it for the real reader.");
             native::SubmitGameFgGuides(converted, gpu.queue.Get(), source, false);
             const auto& output = converted.standalone_guides;
             Check(converted.native_input.Matches(frontend, 7, sequence) && output.HasGuides(7, sequence)

@@ -1622,7 +1622,7 @@ inline ID3D12Resource* ResolveOrdinaryDepth12(const PresentStream& stream, const
   const auto& lease = stream.ordinary_depth_owner;
   const auto& proof = stream.standalone_depth12;
   const auto configuration = configuration_generation.load(std::memory_order_relaxed);
-  if (!lease || !proof || !queue || !owner.pre_effects_full_color || owner.effects_may_have_written
+  if (!lease || !proof || !queue || !owner.pre_effects_full_color
       || owner.monitor_configuration != configuration || owner.output != stream.application_output
       || owner.swapchain != lease->frontend || owner.output.generation != lease->generation || proof.Owner() != lease
       || owner.queue != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(queue))
@@ -7276,7 +7276,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     const bool ordered_source = !mixed && !base_frame && queue != nullptr && same_attempt
         && owner->second.pre_effects_full_color && owner->second.backbuffer == backbuffer_identity
         && owner->second.queue == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue));
-    if ((allow_estimate_source || source_frame.native_motion || source_frame.native_depth)
+    const bool can_fill_depth = !separate_flow && needs_depth && !source_frame.native_depth && stream.standalone_depth12;
+    if ((allow_estimate_source || source_frame.native_motion || source_frame.native_depth || can_fill_depth)
         && depth_policy.has_value() && ordered_source) {
       // Finish the source writer's turn before queuing model work. The
       // NR list is still private and contains no Evaluate at this point.
@@ -7286,11 +7287,12 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       const InjectedCommandScope injected;
       SceneDepthTurn12 depth_turn;
       std::shared_ptr<ID3D12Resource> depth_input;
-      if (!separate_flow && needs_depth && !source_frame.native_depth && !owner->second.effects_may_have_written) {
+      if (can_fill_depth) {
         depth_input = depth_turn.Bind(stream, native_queue, source_frame, &owner->second);
         if (depth_input) stream.ordinary_depth_read_pending = true;
       }
-      if (EnqueueWarmPresentQueueWaits(native_queue, handoff_waits) && EnqueueWarmPresentQueueWaits(native_queue, waits)
+      if ((allow_estimate_source || source_frame.native_motion || source_frame.native_depth)
+          && EnqueueWarmPresentQueueWaits(native_queue, handoff_waits) && EnqueueWarmPresentQueueWaits(native_queue, waits)
           && stream.temporal_nr_submission.Submit(native_queue, source_frame,
               {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.temporal_nr_guides,
               nullptr, 0, nullptr, nvof, target.temporal_xefg_camera && !separate_flow ? &kStandaloneCameraShader : nullptr,

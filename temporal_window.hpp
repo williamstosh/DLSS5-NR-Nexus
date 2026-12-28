@@ -1091,15 +1091,62 @@ inline const OrdinaryPresentOwnerState* OrdinarySrTurn12(
   return captured || warm ? &turn : nullptr;
 }
 
-// Ordinary Present has its own turn serial and output generation. Only
-// authorize a watch for an unedited, fully registered application surface.
+inline bool GameDepthReady12(const native_fg_input::Image& depth, uintptr_t motion, uintptr_t color,
+                             const std::optional<native_fg_input::Parameters>& params, ID3D12CommandQueue* queue,
+                             ID3D12Device* device, bool enqueue) {
+  return params && params->depth_known && depth.identity && depth.identity != motion && depth.identity != color
+      && depth.width && depth.height && depth.Ready(queue, device, enqueue)
+      && temporal_backend::dx12::NativeDepthSrvFormat(depth.texture->GetDesc()) != DXGI_FORMAT_UNKNOWN;
+}
+
+inline ID3D12Resource* CapturedDepth12(const PresentGuideSet& set) {
+  if (set.dx12_guide_read && set.dx12_ordered_sr_output && !set.native_copy_tail.sealed
+      && !set.NrSnapshots().depth) return nullptr;
+  auto* depth = set.dx12_guide_read ? set.dx12_guide_read->depth.Get() : set.depth;
+  return depth && temporal_backend::dx12::NativeDepthSrvFormat(depth->GetDesc()) != DXGI_FORMAT_UNKNOWN ? depth : nullptr;
+}
+
+inline bool HasApplicationDepth12(const PresentStream& stream, ID3D12Resource* color, ID3D12CommandQueue* queue) {
+  const auto buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
+  const auto lease = fg::input::route.Current();
+  if (lease && stream.temporal_fg_owner && lease.frontend == stream.temporal_frontend) {
+    const auto packet = native_fg_input::batch.Peek(lease, buffer);
+    if (packet.frame) {
+      using native_fg_input::Frame;
+      Microsoft::WRL::ComPtr<ID3D12Device> device;
+      if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device)))
+          && GameDepthReady12(packet.Field(&Frame::depth), packet.Field(&Frame::motion).identity,
+                              buffer, packet.frame->parameters, queue, device.Get(), false)) return true;
+    }
+  }
+  const auto* capture = SelectStandaloneNativeGuides(stream, color, queue, false,
+      !stream.temporal_fg_owner && !stream.OrdinarySrReader());
+  if (!capture && !stream.temporal_fg_owner) {
+    // Direct NR clones already belong to the submitted application recording.
+    // They do not have a second, private FG reader.
+    for (const auto& set : present_guide_sets) {
+      if (!set.dx12_direct_nr_guides || set.dx12_guide_read_required || set.output != stream.application_output
+          || set.sr_source.resource != buffer || set.captured_ns <= stream.standalone_source_begin_ns
+          || set.captured_ns > stream.application_time_ns || (capture && set.serial <= capture->serial)
+          || !set.sr_recording || !set.sr_recording->commands_closed.load() || !set.sr_recording->submitted.load()
+          || set.sr_configuration != configuration_generation.load(std::memory_order_relaxed)
+          || !set.CurrentSrSource() || set.sr_source.resource_generation != AdaptiveResourceGeneration(color)) continue;
+      capture = &set;
+    }
+  }
+  if (capture && CapturedDepth12(*capture)) return true;
+  const auto tags = ordinary_sl_guides::ReadMissing(stream.application_output, queue, stream.standalone_source_begin_ns,
+      stream.application_time_ns, capture ? &capture->sr_source : nullptr, true, false, false);
+  return tags && tags->depth.texture;
+}
+
+// This lease follows the application's queue and output. The availability of
+// DLAA color access or a particular FG algorithm is unrelated to depth.
 inline ID3D12CommandQueue* BeginOrdinaryDepth12(PresentStream& stream, reshade::api::swapchain* swapchain,
                                               reshade::api::command_queue* queue, ID3D12Resource* color,
                                               uint32_t width, uint32_t height) {
   const auto& current = stream.temporal_source.pair.current;
-  if (!stream.temporal_source_new || stream.temporal_source_pending || !stream.temporal_source.pair.continuous
-      || stream.temporal_media_source.associated || stream.temporal_game_reset || stream.fg_multiplier != 1
-      || stream.temporal_activity || stream.temporal_fg_owner || stream.temporal_provider_consumer
+  if (!stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_media_source.associated
       || current.output != stream.application_output || current.output.view || current.content != temporal_guides::Content::APPLICATION
       || current.source.kind != present_frame_policy::SourceKind::APPLICATION
       || current.source.generation != current.output.generation || current.source.sequence != stream.application_sequence
@@ -1114,9 +1161,8 @@ inline ID3D12CommandQueue* BeginOrdinaryDepth12(PresentStream& stream, reshade::
   const auto entry = ordinary_present_attempts.find(swapchain);
   if (!attempt || entry == ordinary_present_attempts.end() || entry->second.attempt != attempt) return nullptr;
   const auto& owner = entry->second;
-  if (!owner.AdmitsNativeDlaa() || owner.effects_may_have_written || owner.output != current.output || !owner.swapchain
-      || owner.monitor_configuration != configuration_generation.load(std::memory_order_relaxed)
-      || fg::xefg::InProxyPresent() || HasPresentSrActivity(stream, false, color)) return nullptr;
+  if (!owner.pre_effects_full_color || owner.producer_conflict || owner.output != current.output || !owner.swapchain
+      || owner.monitor_configuration != configuration_generation.load(std::memory_order_relaxed)) return nullptr;
 
   auto* direct = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
   renodx::utils::directx::NativeFromReShadeProxy(&direct);
@@ -1124,11 +1170,6 @@ inline ID3D12CommandQueue* BeginOrdinaryDepth12(PresentStream& stream, reshade::
       || owner.queue != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(direct))
       || owner.backbuffer != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color))
       || output_framerate::MatchPresentColorOwner(current.output, owner.backbuffer) != current.output) return nullptr;
-  // real_guides describes the previous NR turn and includes motion-only
-  // tags. Only a current, readable depth tag can fill this role.
-  const auto tags = ordinary_sl_guides::ReadApplicationTags(current.output, direct,
-      stream.standalone_source_begin_ns, stream.application_time_ns);
-  if (tags && tags->depth.texture) return nullptr;
   const auto order = standalone_camera_queue_order.load(std::memory_order_acquire);
   if (order && (!stream.ordinary_depth_owner || order->queue != direct)) return nullptr;
   if (!order && stream.ordinary_depth_owner) return nullptr;
@@ -1276,7 +1317,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   bool capture_pre_effects = false;
   bool camera_hooks_ready = api != reshade::api::device_api::d3d12;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> dx12_guide_queue;
-  const bool independent_reader = own_window && requested && !color_only;
+  const bool independent_reader = own_window && requested && (!color_only || NeedsPresentNrGroup()
+      || video_guides || (!video_output && PresentSrRequested() && sr::AllowPresentDlaa()));
   const bool nr_reader = api == reshade::api::device_api::d3d12 && !has_frontend && !provider_consumer
       && NeedsPresentNrGroup()
       && (ngx_dlss_evaluate_seen.load(std::memory_order_relaxed)
@@ -1287,7 +1329,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
     const bool guide_hooks_ready = InstallQueueCompletionHooks(native_queue);
-    camera_hooks_ready = independent_reader && (installed_engine == 1 || installed_engine == kDlssMfgEngine) && guide_hooks_ready;
+    camera_hooks_ready = independent_reader && guide_hooks_ready;
     if (guide_hooks_ready && (nr_reader || application_identity.buffer_generation != 0) && TracksNativeGuideQueue(native_queue)) {
       dx12_guide_queue = native_queue;
     }
@@ -1623,7 +1665,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         guide_frontend = std::make_shared<native_guide_queue::GuideFrontend>(reader, generation, ordinary != nullptr, independent_reader);
       }
     }
-    if (stream.temporal_fg_owner && stream.ordinary_depth_owner) stream.RetireOrdinaryDepth12();
+    const bool frontend_depth_reader = stream.temporal_fg_owner && guide_frontend && !guide_frontend->ordinary_nr;
+    if (frontend_depth_reader && stream.ordinary_depth_owner) stream.RetireOrdinaryDepth12();
     struct OrdinaryWatch {
       PresentStream& stream;
       bool retained = false;
@@ -2047,24 +2090,29 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool fg_source = stream.temporal_fg_owner && !vfg_window;
     if (fg_source) set_source();
     observe_scene(stream.temporal_source_new ? &stream.temporal_source.pair.current : nullptr);
-    if (!fg_source && (stream.present_sr == PresentSrChoice::DLAA || video_guides)) set_source();
+    if (!fg_source && (stream.present_sr == PresentSrChoice::DLAA || video_guides || frontend_depth_reader)) set_source();
     namespace camera_source = temporal_backend::standalone_camera_source;
     const auto camera_queue = camera_source::SourceIdentity(queue);
     ID3D12CommandQueue* ordinary_queue = nullptr;
-    // A requested FG frontend may never attach. The ordinary reader yields
-    // to the actual output owner, not the saved preference.
-    if (api == reshade::api::device_api::d3d12 && discovery_enabled && demand.allow_estimation
-        && !has_frontend && !foreign && !external_native && !provider_active && !shared_dlss_mfg
-        && (nr_present || stream.present_sr == PresentSrChoice::DLAA)
-        && stream.present_sr != PresentSrChoice::GAME_SR && module->record_shared_guides) {
+    bool discover_depth12 = api == reshade::api::device_api::d3d12 && discovery_enabled && stream.temporal_source_new
+        && !stream.temporal_source_pending && !stream.temporal_media_source.associated
+        && (demand.nr || demand.fg || demand.sr_at_present || video_guides);
+    if (discover_depth12) {
+      auto* direct = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+      renodx::utils::directx::NativeFromReShadeProxy(&direct);
+      discover_depth12 = direct && !HasApplicationDepth12(stream, reinterpret_cast<ID3D12Resource*>(color.handle), direct);
+    }
+    if (discover_depth12 && !frontend_depth_reader) {
       ordinary_queue = BeginOrdinaryDepth12(stream, swapchain, queue, reinterpret_cast<ID3D12Resource*>(color.handle), width, height);
 #if defined(NR_NEXUS_DEV_CONTROL)
       ++stream.present_work.depth.attempts;
       if (ordinary_queue) ++stream.present_work.depth.admitted;
 #endif
     }
-    if (ordinary_queue || (stream.temporal_fg_owner && !color_only && (installed_engine == 1 || installed_engine == kDlssMfgEngine)
-        && stream.temporal_source_new && !stream.temporal_media_source.associated)) {
+    const bool camera_reader = stream.temporal_fg_owner && !color_only
+        && (installed_engine == 1 || installed_engine == kDlssMfgEngine)
+        && stream.temporal_source_new && !stream.temporal_media_source.associated;
+    if (ordinary_queue || (discover_depth12 && frontend_depth_reader) || camera_reader) {
       std::shared_ptr<StandaloneCameraQueueOrder> camera_order;
       std::unique_lock<std::mutex> camera_submission;
       std::unique_lock<std::shared_mutex> camera_registration;
@@ -2134,7 +2182,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                              -2.f * native_guides->contract.jitter_y / native_guides->contract.input_height};
         }
         native_jitter_known = jitter && std::ranges::all_of(*jitter, [](float value) { return std::isfinite(value); });
-        if (native_guides != nullptr && (!native_guides->dx11_ordered_sr_output || native_guides->dx11_ordered_depth)) {
+        if (native_guides && (api == reshade::api::device_api::d3d12 ? CapturedDepth12(*native_guides) != nullptr
+                : native_guides->Dx11Fields().depth)) {
           native_depth_source = native_guides->native_depth_source;
         }
         camera_source::FrameTarget target{.source = camera_queue, .frame = {stream.temporal_epoch, sequence},
@@ -2166,14 +2215,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                                : std::optional<camera_source::FrameView>{};
         stream.standalone_camera_frames[sequence % stream.standalone_camera_frames.size()] = view;
         if (view) stream.standalone_camera = camera_source::observer.FreezeSnapshot(*view);
-        if (discovery_enabled && discovery_generation == scene_feed::Generation()
-            && view && api == reshade::api::device_api::d3d12 && (ordinary_queue || installed_engine == 1)
-            && demand.allow_estimation && native_guides == nullptr && !foreign && !external_native
-            && (ordinary_queue || fg::input::route.ForFrontend(frontend_id) == fg::input::Source::NEXUS)
-            && !stream.temporal_game_reset
-            && stream.temporal_source.pair.current.content == temporal_guides::Content::APPLICATION
-            && (ordinary_queue || CanEstimateStandaloneFrame(stream, renodx::utils::directx::NativeIdentity(
-                reinterpret_cast<IUnknown*>(camera_queue.device)), false))) {
+        if (discover_depth12 && discovery_generation == scene_feed::Generation() && view
+            && stream.temporal_source.pair.current.content == temporal_guides::Content::APPLICATION) {
           auto* depth = reinterpret_cast<ID3D12Resource*>(view->surface.depth_resource);
           if (depth && depth == view->surface.depth_owner.get()) {
             watched_generation = AdaptiveResourceGeneration(depth);
@@ -2205,7 +2248,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       const auto turn_end = ordinary_queue && camera_turn ? camera_order->turn_end : camera_source::SubmitSite{};
 #endif
       if (camera_turn && (!ordinary_queue || !stream.ordinary_depth_pause)) {
-        bool observe_matrices = !ordinary_queue;
+        bool observe_matrices = camera_reader;
         const void* device11_identity = nullptr;
         if (api == reshade::api::device_api::d3d11) {
           device11_identity = renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(camera_queue.device));
@@ -2618,8 +2661,8 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   };
   const bool game_motion = params.motion_compatible && finite(params.scale_x) && finite(params.scale_y)
       && params.scale_x && params.scale_y && (!params.jittered || jitter) && usable(motion);
-  const bool game_depth = packet->parameters && params.depth_known && usable(depth)
-      && temporal_backend::dx12::NativeDepthSrvFormat(depth.texture->GetDesc()) != DXGI_FORMAT_UNKNOWN;
+  const bool game_depth = GameDepthReady12(depth, motion.identity, stream.standalone_source.application_color,
+                                           packet->parameters, queue, device.Get(), true);
   frame.native_motion = frame.native_depth = nullptr;
   frame.motion_includes_jitter = frame.native_jitter_known = false;
   BindGameGuidesDx12(frame, game_motion ? &motion : nullptr, game_depth ? &depth : nullptr, params, jitter);

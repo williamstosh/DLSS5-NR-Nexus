@@ -100,7 +100,7 @@ struct Copy {
         && submission::ResourceReleasable(image.Get());
   }
 
-  bool Order(ID3D12CommandQueue* queue) const {
+  bool Order(ID3D12CommandQueue* queue, bool enqueue = true) const {
     if (!recording || !recording->submitted.load() || !recording->commands_closed.load()) return false;
     std::vector<std::pair<FenceRef, uint64_t>> tokens;
     const auto use = submission::UseSubmissionTokens(image.Get(), &tokens, recording.get(), true);
@@ -109,7 +109,7 @@ struct Copy {
     const auto& [fence, value] = tokens.front();
     if (!value || fence.empty()) return false;
     const auto completed = fence->GetCompletedValue();
-    return completed != UINT64_MAX && (completed >= value || SUCCEEDED(queue->Wait(fence.fence, value)));
+    return completed != UINT64_MAX && (completed >= value || !enqueue || SUCCEEDED(queue->Wait(fence.fence, value)));
   }
 };
 
@@ -121,11 +121,11 @@ struct Image {
   uint32_t x = 0, y = 0, width = 0, height = 0;
   std::shared_ptr<Copy> snapshot;
 
-  bool Ready(ID3D12CommandQueue* queue, ID3D12Device* device) const {
+  bool Ready(ID3D12CommandQueue* queue, ID3D12Device* device, bool enqueue = true) const {
     ComPtr<ID3D12Device> owner;
     return texture && SUCCEEDED(texture->GetDevice(IID_PPV_ARGS(&owner)))
         && renodx::utils::directx::SameNativeObject(owner.Get(), device)
-        && (!snapshot || snapshot->Order(queue));
+        && (!snapshot || snapshot->Order(queue, enqueue));
   }
 
   // The optional XeFG inputs share the base's color and texel domain.
@@ -291,31 +291,47 @@ struct Batch {
     return frames.emplace_back(Frame{.token = token});
   }
 
-  std::optional<Frame> Take(const Lease& owner, uintptr_t color) {
-    if (owner != lease) return std::nullopt;
-    auto recorded = std::exchange(frames, {});
-    const auto target = std::exchange(present_id, {});
+  struct Match {
+    Frame* frame = nullptr;
+    Frame* legacy = nullptr;
+
+    const Image& Field(Image Frame::*role) const {
+      return legacy && !(frame->*role).texture ? legacy->*role : frame->*role;
+    }
+  };
+
+  // A discovery query must not advance the game's token or order any GPU work.
+  Match Peek(const Lease& owner, uintptr_t color) {
+    if (owner != lease) return {};
     Frame* match = nullptr;
     Frame* legacy = nullptr;
-    for (auto& frame : recorded) {
+    for (auto& frame : frames) {
       if (!frame.token) {
         legacy = &frame;
         continue;
       }
-      if ((target && frame.token != target) || (frame.backbuffer && frame.backbuffer != color)) continue;
-      if (match) return std::nullopt;
+      if ((present_id && frame.token != present_id) || (frame.backbuffer && frame.backbuffer != color)) continue;
+      if (match) return {};
       match = &frame;
     }
-    if (!match || match->token == last || (owner.source == Source::XESS_FG && !target)) return std::nullopt;
-    if (legacy && recorded.size() == 2 && (!legacy->backbuffer || legacy->backbuffer == color)) {
+    if (!match || match->token == last || (owner.source == Source::XESS_FG && !present_id)) return {};
+    if (!match->prepared && !present_id && (!color || match->backbuffer != color)) return {};
+    if (legacy && (frames.size() != 2 || (legacy->backbuffer && legacy->backbuffer != color))) legacy = nullptr;
+    return {match, legacy};
+  }
+
+  std::optional<Frame> Take(const Lease& owner, uintptr_t color) {
+    if (owner != lease) return std::nullopt;
+    const auto [match, legacy] = Peek(owner, color);
+    auto recorded = std::exchange(frames, {});
+    present_id.reset();
+    if (!match) return std::nullopt;
+    if (legacy) {
       if (!match->motion.texture) match->motion = std::move(legacy->motion);
       if (!match->depth.texture) match->depth = std::move(legacy->depth);
       if (!match->hudless.texture) match->hudless = std::move(legacy->hudless);
       if (!match->ui.texture) match->ui = std::move(legacy->ui);
     }
-    // Token ownership requires a submitted frame, an explicit Present ID
-    // or the matching application buffer, independently of the guide payload.
-    if (!match->prepared && !target && (!color || match->backbuffer != color)) return std::nullopt;
     last = match->token;
     return std::move(*match);
   }

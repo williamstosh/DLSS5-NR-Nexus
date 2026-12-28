@@ -480,7 +480,7 @@ inline void Run(d3d12_test::Gpu& gpu) {
     Check(!resolve(), "a cropped read requires its own depth mapping");
     source.visible_x = 0;
     ordinary.effects_may_have_written = true;
-    Check(!resolve(), "effects may replace the displayed color");
+    Check(resolve() == snapshot, "color effects do not invalidate the saved application depth");
     ordinary.effects_may_have_written = false;
     source.native_depth = sdk_depth.Get();
     Check(!resolve(), "a supplied native depth takes priority");
