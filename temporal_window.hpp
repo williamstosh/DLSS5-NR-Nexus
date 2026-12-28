@@ -1222,6 +1222,7 @@ inline ID3D12CommandQueue* BeginOrdinaryDepth12(PresentStream& stream, reshade::
              || stream.standalone_camera_source != temporal_backend::standalone_camera_source::SourceIdentity(queue)) {
     return nullptr;
   }
+  if (stream.temporal_video_input.width) stream.video_source = stream.standalone_source;
   stream.standalone_source = {.frontend = owner.swapchain, .application_color = owner.backbuffer,
       .buffer_generation = current.output.generation, .application_attempt = attempt.serial,
       .source_epoch = stream.temporal_epoch, .source_sequence = current.source.sequence, .complete_scene = true};
@@ -1718,6 +1719,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_source_pending = false;
     stream.standalone_submission.CancelStaged();
     stream.standalone_source = {};
+    stream.video_source = {};
     auto depth_request = std::move(stream.standalone_depth_request);
     stream.standalone_depth12 = {};
     // A disabled watch may still own a submitted snapshot. Reap only after
@@ -3317,7 +3319,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     }
     // Preserve motion history for the estimator. Only the DLAA edit needs
     // to forget its prior depth convention when switching to/from a plane.
-    const bool ordinary_input = ordinary_dlaa && confirmed_scene_depth;
+    const bool ordinary_input = stream.ordinary_depth_owner && confirmed_scene_depth;
     if (ordinary_input) stream.ordinary_depth_read_pending = true;
     if (before_nr) {
       edit_turn.ordinary_depth = ordinary_input;

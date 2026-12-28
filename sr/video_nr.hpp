@@ -16,6 +16,7 @@ inline bool UsesGuides() {
 struct SceneBase {
   output_framerate::OutputIdentity output;
   uint64_t sequence = 0;
+  uint64_t ordinary_depth_attempt = 0;
 
   static SceneBase Current(const PresentStream& stream) {
     const auto& current = stream.temporal_source.pair.current;
@@ -31,6 +32,17 @@ struct SceneBase {
         || (motion == scene_feed::Source::NONE && depth == scene_feed::Source::NONE)
         || !output_framerate::IsCurrentOutput(output)) return;
     scene_feed::Record(output, output.generation, sequence, consumer, motion, depth, size);
+    if (!ordinary_depth_attempt || depth != scene_feed::Source::DISCOVERED) return;
+    // Renew only after the video NR/SR consumer reports this borrowed D.
+    std::optional<RuntimeLock> lock;
+    if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
+    const auto found = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
+    if (found == present_streams.end()) return;
+    auto& stream = found->second;
+    if (stream.application_output == output && stream.application_sequence == sequence
+        && stream.ordinary_depth_owner && stream.standalone_source.application_attempt == ordinary_depth_attempt) {
+      stream.ordinary_depth_delivered = true;
+    }
   }
 };
 
@@ -50,13 +62,13 @@ class D3DGuides {
       RuntimeLock lock(runtime_mutex);
       const auto entry = std::ranges::find_if(present_streams, [&](const auto& item) {
         const auto& stream = item.second;
-        const auto& source = stream.standalone_source;
+        const auto& source = stream.VideoSource();
         return source.Matches(frontend, application_color, frame.buffer_generation, frame.application_attempt,
                               stream.temporal_epoch, stream.temporal_source.pair.current.source.sequence);
       });
       if (entry == present_streams.end()) return;
       auto& stream = entry->second;
-      const auto& source = stream.standalone_source;
+      const auto& source = stream.VideoSource();
       auto& delivery = stream.standalone_guides;
       auto& producer = stream.standalone_submission;
       if (!stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_media_source.associated
@@ -92,6 +104,9 @@ class D3DGuides {
       reader_ = producer.ReserveReader(delivery);
       if (reader_) {
         delivery_ = delivery;
+        if (stream.ordinary_depth_owner && delivery.discovered_depth && delivery.SuppliedDepth()) {
+          scene_.ordinary_depth_attempt = stream.standalone_source.application_attempt;
+        }
         if (delivery.HasNativeMotion() && PreferEstimatedMotion()) {
           estimated_motion_ = producer.EstimatedMotion(delivery);
         }

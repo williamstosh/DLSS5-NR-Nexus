@@ -704,6 +704,66 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
   Check(host_flushed, "ordinary WARMING included the host flush before DXGI");
   reach(Mode::READY, "ordinary NR must consume scene depth after warmup");
   Check(present(Mode::READY), "the next backbuffer must receive a distinct current receipt");
+  {
+    // A video transform owns its DXGI clock, not the application DSV watch.
+    funnel_accounting_tests::Restore video;
+    video.Atomic(&addon::sr::video::mode);
+    video.Value(&companion->owns_frontend12);
+    companion->owns_frontend12 = +[](const IDXGISwapChain4*) noexcept { return true; };
+    addon::sr::video::mode = static_cast<uint32_t>(addon::sr::video::Mode::ENHANCE);
+    const UINT attached = 1;
+    const backend::ApplicationFrameIdentityDxgi id{735, 1309};
+    ComPtr<IDXGISwapChain4> frontend;
+    Check(SUCCEEDED(output.swapchain.As(&frontend))
+              && SUCCEEDED(frontend->SetPrivateData(backend::VIDEO_OUTPUT_DXGI, sizeof(attached), &attached))
+              && SUCCEEDED(frontend->SetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, sizeof(id), &id))
+              && native::video::OwnsNr(), "video NR attached to the game output");
+    auto* color = back();
+    probe.normalized = normalized[frame & 1].Get();
+    geometry.Submit(gpu, color, frame++ & 1u);
+    finish();
+    const auto attempt = native::BeginOrdinaryPresentAttempt(&output.queue, &output);
+    native::ObserveTemporalApplication(&output.queue, &output);
+    native::RecordStandaloneD3DSource(&output.queue, &output, native::StandaloneSourceTurn::EARLY_GUIDES);
+    const auto& stream = native::present_streams.at(&output);
+    Check(attempt && stream.ordinary_depth_owner && !stream.temporal_fg_owner && !stream.temporal_media_source.associated
+              && stream.standalone_source.application_attempt == attempt.serial && attempt.serial != id.application_attempt
+              && stream.standalone_guides.discovered_depth && !stream.ordinary_depth_delivered,
+          "normalizing a game D for the transform is not a video consumer receipt");
+    native::video::D3DGuides reader;
+    backend::VideoFrameDx12 input{.application = frontend.Get(), .application_color = color,
+        .queue = gpu.queue.Get(), .input = color, .buffer_generation = id.buffer_generation,
+        .application_attempt = id.application_attempt - 1};
+    Check(!reader.Acquire(input, false), "a different video attempt cannot take the current guides");
+    ++input.application_attempt;
+    const auto* fields = reader.Acquire(input, false);
+    Check(fields && fields->SuppliedDepth() && fields->guides.depth == probe.normalized
+              && native::StandaloneDepthSource(*fields) == scene::Source::DISCOVERED, "the video attempt reads current game D");
+    const auto receipt = reader.Scene();
+    const auto motion_source = native::StandaloneMotionSource(*fields);
+    receipt.Record(nullptr, 0, scene::Consumer::NR, motion_source, scene::Source::DISCOVERED);
+    Check(!stream.ordinary_depth_delivered, "a discarded video list does not renew D");
+    {
+      // The mock consumer actually reads the normalized plane on this queue.
+      const native::InjectedCommandScope injected;
+      Check(SUCCEEDED(gpu.allocator->Reset()) && SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)),
+            "open video reader list");
+      auto* depth = fields->guides.depth;
+      auto sampled = gpu.CreateTextureTransfer(depth);
+      gpu.Transition(depth, NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(depth, sampled);
+      gpu.Transition(depth, D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
+      submit();
+      Check(gpu.ReadTexture(sampled).size() == size * size * sizeof(uint16_t), "video read completed");
+    }
+    reader.Submitted(gpu.fence.Get(), gpu.serial);
+    receipt.Record(gpu.fence.Get(), gpu.serial, scene::Consumer::NR, motion_source, scene::Source::DISCOVERED);
+    Check(stream.ordinary_depth_delivered, "video consumption renews this ordinary watch");
+    native::OnFinishPresent(&output.queue, &output);
+    swap();
+    frontend->SetPrivateData(backend::VIDEO_OUTPUT_DXGI, 0, nullptr);
+    frontend->SetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, 0, nullptr);
+  }
   funnel_accounting_tests::Restore settings;
   settings.Atomic(&native::independent_fg_enabled);
   native::independent_fg_enabled.store(1);

@@ -946,6 +946,13 @@ struct PresentStream {
   bool temporal_source_new = false;
   bool temporal_source_pending = false;
   temporal_backend::StandaloneSourceFrame standalone_source;
+  // A video transform and the ordinary depth watch share the application
+  // image, but the transform numbers its own DXGI buffers and attempts.
+  temporal_backend::StandaloneSourceFrame video_source;
+  const temporal_backend::StandaloneSourceFrame& VideoSource() const {
+    return video_source.frontend ? video_source : standalone_source;
+  }
+
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> standalone_dx12_queue;
   uint64_t standalone_dx12_buffer_generation = 0;
   std::shared_ptr<native_guide_queue::GuideFrontend> standalone_dx12_guide_frontend;
