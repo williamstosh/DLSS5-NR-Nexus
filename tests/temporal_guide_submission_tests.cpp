@@ -746,8 +746,12 @@ int wmain(int argc, wchar_t** argv) try {
       send(2, true, true);
       Check(delivered.HasSuppliedGuides(7, 2), "prime two continuous native frames");
       send(3, false, true);
-      Check(delivered.SuppliedDepth() && (delivered.nvof.result == backend::Result::WARMING
-                || delivered.nvof.result == backend::Result::READY), "enter real NVOF on the depth-only turn");
+      const auto flow_ready = [&] {
+        return delivered.SuppliedDepth() && delivered.nvof.result == backend::Result::READY
+            && delivered.motion_source == backend::MotionSourceDx12::NV_ESTIMATED && delivered.guides.motion_ready
+            && delivered.guides.motion && !delivered.SuppliedMotion();
+      };
+      Check(flow_ready(), "the committed native color supplies the first NVOF reference on a depth-only turn");
       const auto early = delivered;
       send(3, true, false);
       Check(delivered.HasSuppliedGuides(7, 3) && delivered.guides.depth == early.guides.depth
@@ -765,6 +769,26 @@ int wmain(int argc, wchar_t** argv) try {
       Check(delivered.HasSuppliedGuides(7, 4), "native motion survives NVOF shutdown");
       send(5, true, true, true);
       Check(!delivered.SuppliedMotion() && delivered.SuppliedDepth(), "a real game reset still invalidates motion");
+      const auto warming = [&] {
+        return delivered.SuppliedDepth() && delivered.nvof.result == backend::Result::WARMING
+            && !delivered.guides.motion_ready;
+      };
+      send(6, true, true);
+      send(7, false, true, true);
+      Check(warming(), "a reset does not inherit the previous color");
+      send(8, true, true);
+      send(10, false, true);
+      Check(warming(), "a skipped application source does not synthesize S-1");
+      const auto commit = std::exchange(api->commit, +[](void*, const backend::SubmittedDx12*) noexcept {});
+      send(11, true, true);
+      api->commit = commit;
+      send(12, false, true);
+      Check(warming(), "a recording without its producer receipt cannot seed optical flow");
+      send(13, true, true);
+      send(14, false, true);
+      Check(flow_ready(), "native to NVOF recovery also works after a reset and slot rotation");
+      send(15, false, true);
+      Check(flow_ready(), "the next NVOF turn retains its real adjacent luma history");
       backend::client::modules.current = saved;
       std::cout << "PASS NATIVE_GPU NVOF startup, same-frame native completion and continuous native recovery\n";
       return 0;

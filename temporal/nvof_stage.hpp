@@ -18,10 +18,16 @@ struct NvofMotionStage {
     float visible_x, visible_y, offset_x, offset_y;
   };
 
+  struct Reference {
+    ComResource color;
+    nvof::FencePoint ready;
+  };
+
   struct Upload {
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
     ComResource source;
+    Reference reference;
     Microsoft::WRL::ComPtr<ID3D12Fence> source_fence;
     uint64_t value = 0;
 
@@ -108,7 +114,7 @@ struct NvofMotionStage {
     const D3D12_COMPUTE_PIPELINE_STATE_DESC desc{.pRootSignature = root.Get(),
         .CS = {.pShaderBytecode = shader.data, .BytecodeLength = shader.size}};
     const D3D12_DESCRIPTOR_HEAP_DESC descriptor_heap{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        .NumDescriptors = (nvof::Context::SLOT_COUNT + RING_SIZE) * 9, .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+        .NumDescriptors = (2 * nvof::Context::SLOT_COUNT + RING_SIZE) * 9, .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)))
         || FAILED(device->CreateDescriptorHeap(&descriptor_heap, IID_PPV_ARGS(&heap)))
         || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&upload_fence)))) return false;
@@ -133,6 +139,7 @@ struct NvofMotionStage {
     for (auto& upload : conversions) {
       if (upload.value != 0 && completed >= upload.value) {
         upload.source.Reset();
+        upload.reference = {};
         upload.source_fence.Reset();
       }
     }
@@ -197,7 +204,8 @@ struct NvofMotionStage {
   }
 
   Result Stage(const StageNvofDx12& stage, const Constants& constants, DXGI_FORMAT format,
-               ID3D12Resource* captured_color, D3D12_RESOURCE_STATES* capture_state, bool defer_wait = false) {
+               ID3D12Resource* captured_color, D3D12_RESOURCE_STATES* capture_state, bool defer_wait = false,
+               const Reference* reference = nullptr) {
     const auto& frame = *stage.source;
     auto& product = products[frame.slot];
     if (product.Matches(frame)) {
@@ -218,7 +226,25 @@ struct NvofMotionStage {
     if (completed == UINT64_MAX || completed < upload.value) return product.result;
     if (!optical_flow.EnqueueInputWait(queue, next_input) || !upload.Open(device.Get())) return product.result;
     auto* commands = upload.commands.Get();
-    auto* const luma = optical_flow.inputs[next_input].texture.Get();
+    const auto convert = [&](uint32_t index, uint32_t page, ID3D12Resource* color) {
+      auto* luma = optical_flow.inputs[index].texture.Get();
+      Transition(commands, luma, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      Bind(commands, page, constants, format, {color}, {luma});
+      commands->Dispatch((constants.analysis_width + 7) / 8, (constants.analysis_height + 7) / 8, 1);
+      Transition(commands, luma, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    };
+    // The normal guide recording left its private color in SRV state.
+    // Convert both lumas on this upload, with distinct descriptor pages.
+    const auto prior = next_input ^ 1u;
+    if (reference) {
+      const auto& ready = reference->ready;
+      if (optical_flow.EnqueueInputWait(queue, prior)
+          && (ready.Complete() || SUCCEEDED(queue->Wait(ready.fence.Get(), ready.value)))) {
+        convert(prior, nvof::Context::SLOT_COUNT + RING_SIZE + upload_slot, reference->color.Get());
+      } else {
+        reference = nullptr;
+      }
+    }
     // Reuse the ordinary estimator snapshot; the main estimator must not
     // repeat this copy. The source need not support an SRV (e.g. DXGI B).
     constexpr auto sr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -227,14 +253,12 @@ struct NvofMotionStage {
     commands->CopyResource(captured_color, frame.color);
     Transition(commands, frame.color, D3D12_RESOURCE_STATE_COPY_SOURCE, frame.color_state);
     Transition(commands, captured_color, D3D12_RESOURCE_STATE_COPY_DEST, sr);
-    Transition(commands, luma, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    Bind(commands, upload_slot, constants, format, {captured_color}, {luma});
-    commands->Dispatch((constants.analysis_width + 7) / 8, (constants.analysis_height + 7) / 8, 1);
-    Transition(commands, luma, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    convert(next_input, upload_slot, captured_color);
     if (!upload.Close() || (stage.source_fence != nullptr
         && FAILED(queue->Wait(stage.source_fence, stage.source_value)))) return product.result;
     // Retain the source only after all pre-submit failure points have passed.
     upload.source = frame.color;
+    upload.reference = reference ? *reference : Reference{};
     upload.source_fence = stage.source_fence;
     ID3D12CommandList* lists[]{commands};
     queue->ExecuteCommandLists(1, lists);
@@ -244,6 +268,13 @@ struct NvofMotionStage {
     if (FAILED(queue->Signal(upload_fence.Get(), upload.value))) {
       failed = true;
       return product.result;
+    }
+    if (reference) {
+      // A reset registers S-1 and invalidates old hints without executing a flow job.
+      nvof::Receipt warmup;
+      if (optical_flow.Execute({.generation = frame.source_generation, .sequence = frame.source_sequence - 1,
+              .current_input = prior, .output_slot = upload_slot, .producer_fence = upload_fence.Get(),
+              .producer_value = upload.value, .reset = true}, &warmup) != nvof::Result::WARMING) return product.result;
     }
     const auto receipt_status = optical_flow.Execute({.generation = frame.source_generation, .sequence = frame.source_sequence,
         .current_input = next_input, .output_slot = upload_slot, .producer_fence = upload_fence.Get(),

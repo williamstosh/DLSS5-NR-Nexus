@@ -566,6 +566,7 @@ struct Context {
   std::optional<std::array<float, 2>> prior_jitter;
   bool previous_source_reset = false, previous_native_depth = false;
   MotionSourceDx12 previous_motion_source = MotionSourceDx12::UNAVAILABLE;
+  NvofMotionStage::Reference native_reference;
   struct Supplement {
     uint32_t slot = RING_SIZE;
     OutputDx12 guides;
@@ -800,8 +801,13 @@ struct Context {
     }
     if (settings != nullptr) *settings = read_settings(*nvof_motion);
     auto& captured = source_color[1u - previous_source];
-    const auto result = nvof_motion->Stage(request, NvofConstants(input, SourceVisible(input)),
-                                           format, captured.texture.Get(), &captured.state, defer_wait);
+    const auto visible = SourceVisible(input);
+    // Use the exact previous application color, never the frame skipped by
+    // the Carrier. A cut or an uncommitted recording still needs warmup.
+    const bool adjacent = native_reference.color && !input.reset && generation == input.source_generation
+        && input.source_sequence == sequence + 1 && previous_visible == visible && previous_color_space == input.color_space;
+    const auto result = nvof_motion->Stage(request, NvofConstants(input, visible), format,
+                                           captured.texture.Get(), &captured.state, defer_wait, adjacent ? &native_reference : nullptr);
     return finish(result, result == Result::FAILED ? "nvof_submission_unavailable" : nullptr);
   }
 
@@ -998,6 +1004,11 @@ struct Context {
       receipt = supplement.guides;
       supplement = {};
       return;
+    }
+    if (submitted.slot == previous_slot && submitted.source_generation == generation && submitted.source_sequence == sequence
+        && !native_guides_only && previous_motion_source == MotionSourceDx12::NATIVE && !nvof_was_used
+        && submitted.fence && submitted.value && submitted.value != UINT64_MAX) {
+      native_reference = {source_color[previous_source].texture, {submitted.fence, submitted.value}};
     }
     const camera::FrameId frame_id{submitted.source_generation, submitted.source_sequence};
     if (amd_workspace != nullptr && amd_workspace->recording == frame_id) {
@@ -1665,6 +1676,7 @@ struct Context {
       nvof_was_used = use_nvof;
     }
     previous_native_only = !allow_estimation;
+    native_reference = {};
     previous_source = current_source;
     previous_slot = input.slot;
     previous_visible = visible;

@@ -2460,6 +2460,8 @@
         ["temporal_dxgi.hpp", "bool PublishHostGui("],
         ["temporal_backend_api.hpp", "MotionAnalysisExtentAtScale("],
         ["temporal/backend.cpp", "NexusTemporalStageNvofWithAnalysisDx12("],
+        ["temporal/dx12.hpp", "adjacent ? &native_reference : nullptr);"],
+        ["temporal/nvof_stage.hpp", "convert(prior, nvof::Context::SLOT_COUNT + RING_SIZE + upload_slot, reference->color.Get());"],
         ["temporal/backend.cpp", "NexusTemporalReadCameraWithDeviceDepthDx12("],
         ["temporal/dx12.hpp", ".relative_inverse_depth = estimated"],
         ["temporal/standalone_xefg_dx12.hpp", "processor->RecordDeviceDepth("],

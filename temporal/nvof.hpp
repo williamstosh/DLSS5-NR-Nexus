@@ -687,7 +687,9 @@ struct Context {
     uint32_t count = 0;
     waits[count++] = {completion.Get(), signaled};
     waits[count++] = {frame.producer_fence, frame.producer_value};
-    waits[count++] = {prior.producer.fence.Get(), prior.producer.value};
+    if (prior.producer.fence.Get() != frame.producer_fence || prior.producer.value != frame.producer_value) {
+      waits[count++] = {prior.producer.fence.Get(), prior.producer.value};
+    }
     if (output.consumer.fence != nullptr && output.consumer.value != 0) {
       waits[count++] = {output.consumer.fence.Get(), output.consumer.value};
     }
