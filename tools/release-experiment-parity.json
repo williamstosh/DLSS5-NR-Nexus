@@ -385,7 +385,7 @@
         ["addon.cpp", "reshade::unregister_event<reshade::addon_event::dispatch>(nr::scene_feed::dx11::OnDispatch);"],
         ["temporal_window.hpp", "const bool temporal_pass = api == reshade::api::device_api::d3d11 && ordinary_sr && scene_feed::Enabled()"],
         ["sr/scene_dx11.hpp", "const bool requested = takeover && needs_motion && dispatch && retire && enabled.load(std::memory_order_relaxed);"],
-        ["temporal_window.hpp", "const auto receipt = sr::scene_dx11::Poll(context, output.generation);"],
+        ["temporal_window.hpp", "const auto receipt = sr::scene_dx11::Poll(context, output.generation,"],
         ["temporal_window.hpp", "if (!receipt->valid || receipt->display_rejected) continue;"],
         ["temporal_window.hpp", "stream.dx11_sr_delivered |= committed;"],
         ["temporal_window.hpp", "complete(saved ? saved->Dx11Fields() : PresentGuideSet::NrFields{});"],
@@ -2832,6 +2832,46 @@
       ]
     },
     {
+      "id": "layer-view",
+      "state": "ready",
+      "intent": [],
+      "commands": [],
+      "producer": "Actual input receipts published where NR, SR or FG accepts its final resources. Off does not schedule diagnostic captures.",
+      "consumer": "The selected reader supplies an optional private visualization surface; the overlay retains its lease until its real GUI read fence retires.",
+      "success": "Depth and motion each retain actual source and geometry; preview constants match the native and portable renderer. Frame, request generation and GPU completion determine diagnostic display.",
+      "refusal": "Missing data, unsupported formats, an unmatched device or unfinished producer work remain diagnostic unavailable; they never reject a production model input.",
+      "fallback": "No synthetic production data or renderer output is used as consumed M/D. CPU fixtures verify metadata and lease semantics; real GPU and visual acceptance remain separate.",
+      "sources": [
+        ["dlssnr.hpp", "if (!lv::ObserveWanted(lv::Reader::NR)) return;"],
+        ["sr/runtime_dx11.hpp", "if (lv::ObserveWanted(lv::Reader::SR))"],
+        ["sr/runtime_dx12.hpp", "if (lv::ObserveWanted(lv::Reader::SR))"],
+        ["sr/runtime_vk.hpp", "if (lv::ObserveWanted(lv::Reader::SR))"],
+        ["temporal/standalone_xefg_dx12.hpp", "prepared.resources_tagged && lv::ObserveWanted(lv::Reader::FG)"],
+        ["ui/layer_view_gui.hpp", "inline void FinishGui("],
+        ["dlssnr.hpp", "DrawLayerViewDiagnostics("]
+      ],
+      "cases": [
+        {
+          "suite": "layer-view", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS layer-view evidence=CPU dev={dev}$",
+          "scenarios": ["constants"],
+          "expect": { "constants": "^(?<trace>PASS layer-view evidence=CPU) dev={dev}$" }
+        },
+        {
+          "suite": "layer-view-native", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS layer-view-native evidence=CPU dev={dev}$",
+          "scenarios": ["native-metadata"],
+          "expect": { "native-metadata": "^(?<trace>PASS layer-view-native evidence=CPU) dev={dev}$" }
+        },
+        {
+          "suite": "layer-view-consumed", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS layer-view-consumed evidence=CPU dev={dev}$",
+          "scenarios": ["consumer-receipts"],
+          "expect": { "consumer-receipts": "^(?<trace>PASS layer-view-consumed evidence=CPU) dev={dev}$" }
+        }
+      ]
+    },
+    {
       "id": "runtime-monitor-startup",
       "state": "ready",
       "intent": [],
@@ -2843,6 +2883,7 @@
       "fallback": "The existing labeled game/submitted sources remain available without displaying them as confirmed display rates. The CPU metric contract is tested independently; physical display and latency accuracy require live evidence.",
       "sources": [
         ["monitor_runtime.hpp", "inline void DrawIndependentMonitor("],
+        ["monitor_runtime.hpp", "ui_monitor_edit_requested && (menu || MenuOpen())"],
         ["monitor_runtime.hpp", "IsWindow(window) && !IsWindowVisible(window)"],
         ["monitor_runtime.hpp", "presentmon::client::Observe("],
         ["presentmon_client.hpp", "inline Reading Observe("],
@@ -3420,6 +3461,9 @@
     "ini": { "count": 162, "sha256": "2F612BF1A7D90E7FC288BBD1B1B7ECFE80352297B9368DA16D68583A12640A4E" }
   },
   "nonGameplaySettings": {
+    "UiFloatingMenuKey": { "catalogs": ["settings", "presets", "ini"], "purpose": "Open or close the in-game Nexus floating settings window." },
+    "UiGamepadMenuChord": { "catalogs": ["settings", "presets", "ini"], "purpose": "Assign the physical controller shortcut for the Nexus window." },
+    "UiGamepadIcons": { "catalogs": ["settings", "presets", "ini"], "purpose": "Choose controller button glyphs without changing game inputs or rendering." },
     "NRSceneMotionPolicy": { "catalogs": ["presets"], "purpose": "Recognize retired motion preferences for import only. They never restrict live sources." },
     "NRSceneTAA": { "catalogs": ["presets"], "purpose": "Recognize the retired takeover switch without changing the unified SR request." },
     "NRTemporalGuideEstimation": { "catalogs": ["presets", "ini"], "purpose": "Identify historically enabled Present DLAA during migration only. No runtime estimation switch." },

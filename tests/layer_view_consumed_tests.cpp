@@ -3,6 +3,7 @@
 #include "../ui/layer_view_capture_vk.hpp"
 
 #include <cassert>
+#include <cstdio>
 
 namespace lv = renodx::addons::dlss5::ui::layer_view;
 
@@ -63,4 +64,10 @@ int main() {
       == reshade::api::format::r16g16_snorm);
   lv::SetRequest({});
   assert(!lv::Wanted(lv::Reader::FG));
+#if defined(NR_NEXUS_DEV_CONTROL)
+  constexpr int dev = 1;
+#else
+  constexpr int dev = 0;
+#endif
+  std::printf("PASS layer-view-consumed evidence=CPU dev=%d\n", dev);
 }

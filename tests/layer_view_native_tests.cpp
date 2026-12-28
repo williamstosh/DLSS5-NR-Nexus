@@ -3,6 +3,7 @@
 #include "../ui/layer_view_native.hpp"
 
 #include <cassert>
+#include <cstdio>
 
 namespace lv = renodx::addons::dlss5::ui::layer_view;
 
@@ -25,4 +26,10 @@ int main() {
   assert(a.flags == (lv::HAS_DEPTH | lv::REVERSED_KNOWN | lv::REVERSED | lv::HAS_MOTION));
   assert(a.flags == b.flags && a.depth_rect == b.depth_rect && a.motion_rect == b.motion_rect
          && a.motion_to_uv_y == b.motion_to_uv_y);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  constexpr int dev = 1;
+#else
+  constexpr int dev = 0;
+#endif
+  std::printf("PASS layer-view-native evidence=CPU dev=%d\n", dev);
 }

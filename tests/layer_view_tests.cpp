@@ -3,6 +3,7 @@
 #include "../ui/layer_view.hpp"
 
 #include <cassert>
+#include <cstdio>
 #include <cmath>
 #include <limits>
 
@@ -41,4 +42,10 @@ int main() {
   assert(!(missing.flags & (lv::HAS_MOTION | lv::HISTORY)) && (missing.flags & lv::HAS_PICTURE));
   in.mode = lv::Mode::OFF;
   assert(lv::MakeConstants(in).flags == 0);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  constexpr int dev = 1;
+#else
+  constexpr int dev = 0;
+#endif
+  std::printf("PASS layer-view evidence=CPU dev=%d\n", dev);
 }

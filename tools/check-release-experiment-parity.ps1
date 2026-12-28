@@ -578,7 +578,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     $requiredRows = @('cross-api-bridge','cross-api-color','carrier-present-sr','cross-api-fullscreen','cross-api-source-tuning',
         'scene-feed','scene-legacy','scene-engine','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-discovery-dx11','scene-taa-dx11','pipeline-preset','unified-dlss-sr','native-rr-observation',
         'bridge-adaptive','native-prefg-present-x2','dx12-upscaled-adaptive-x2',
-        'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation','temporal-dlss-mfg')
+        'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation','temporal-dlss-mfg','layer-view')
     $rows = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $settings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $globalSettings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -607,7 +607,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         }
         $caseNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($case in $row.cases) {
-            if ($case.suite -cnotin $crossApiSuites -and $case.suite -cnotin $sceneSuites -and $case.suite -cnotin @('fg-native','bridge-motion','adaptive-resolution','update','update-lifecycle','ui','look-motion-ring','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk') -or
+            if ($case.suite -cnotin $crossApiSuites -and $case.suite -cnotin $sceneSuites -and $case.suite -cnotin @('layer-view','layer-view-native','layer-view-consumed','fg-native','bridge-motion','adaptive-resolution','update','update-lifecycle','ui','look-motion-ring','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk') -or
                 -not $caseNames.Add("$($case.suite)/$($case.name)") -or $case.log -cnotmatch '^[a-z0-9-]+$' -or
                 -not $case.receipt.StartsWith('^') -or @($case.scenarios).Count -eq 0 -or
                 @($case.scenarios | Sort-Object -Unique).Count -ne $case.scenarios.Count -or
