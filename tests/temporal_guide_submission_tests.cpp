@@ -737,6 +737,130 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
   std::cout << "PASS " << evidence << " Carrier R16/R32 near-one normalization, source release and same-frame motion supplement\n";
 }
 
+// Run the same three-band picture input as scene_composition_dx12_tests
+// through the real companion and final shared guide shader, not just the
+// composer field. Make covered UVs deliberately disagree with the picture.
+void CheckMaskedPictureNormalization(d3d12_test::Gpu& gpu, backend::Shader shader,
+                                     const auto& read_field, const char* evidence) {
+  namespace discovery = renodx::addons::dlss5::scene_feed;
+  using namespace DirectX::PackedVector;
+  constexpr UINT width = 512, height = 384;
+  constexpr int moves[] = {0, 4, 12};
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  using Vector = std::array<HALF, 2>;
+  auto color = gpu.Texture(width, height);
+  auto motion = gpu.Texture(width, height, DXGI_FORMAT_R16G16_FLOAT);
+  auto coverage = gpu.Texture(width, height, DXGI_FORMAT_R8_UINT);
+  auto color_transfer = gpu.CreateTextureTransfer(color.Get());
+  auto motion_transfer = gpu.CreateTextureTransfer(motion.Get());
+  auto coverage_transfer = gpu.CreateTextureTransfer(coverage.Get());
+  std::vector<uint32_t> picture(width * height);
+  std::vector<Vector> original(picture.size());
+  std::vector<uint8_t> mask(picture.size());
+  const Vector moving{XMConvertFloatToHalf(.125f), 0};
+  for (UINT y = 0; y < height; ++y) {
+    for (UINT x = 0; x < width / 2; ++x) {
+      const auto i = y * width + x;
+      // Both game(2) and reconstructed(1) can carry a stationary zero.
+      mask[i] = x < width / 4 ? 2 : 1;
+      original[i] = x < width / 4 ? moving : Vector{};
+    }
+  }
+  gpu.Transition(motion.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+  gpu.UploadTexture(motion.Get(), motion_transfer, reinterpret_cast<const uint8_t*>(original.data()),
+                    original.size() * sizeof(Vector), width * sizeof(Vector));
+  gpu.Transition(motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+  gpu.Transition(coverage.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+  gpu.UploadTexture(coverage.Get(), coverage_transfer, mask.data(), mask.size(), width);
+  gpu.Transition(coverage.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+  gpu.Submit();
+
+  GuideSubmission producer;
+  backend::client::Delivery delivered;
+  GuideSubmission::ReadPoint completion;
+  GuideSubmission::NativeStates states;
+  states.coverage = coverage.Get();
+  const bool initial_layers = discovery::picture_layers.exchange(true);
+  Check(discovery::Enabled(), "fixture uses the active Scene Feed consumer");
+  const auto send = [&](uint64_t sequence, int step, bool reset, bool layers) {
+    discovery::picture_layers.store(layers);
+    for (UINT y = 0; y < height; ++y) {
+      for (UINT x = 0; x < width; ++x) {
+        const uint32_t column = uint32_t(int(x) - moves[y / (height / 3)] * step + (1 << 20)) / 10;
+        const uint32_t row = uint32_t(int(y) + (1 << 20)) / 10;
+        uint32_t hash = (column * 0x9E3779B1u) ^ (row * 0x85EBCA77u);
+        hash ^= hash >> 15;
+        hash *= 0x2C1B3C6Du;
+        hash ^= hash >> 12;
+        hash *= 0x297A2D39u;
+        hash ^= hash >> 15;
+        picture[y * width + x] = 0xFF000000u | (uint32_t(24u + hash % 208u) * 0x010101u);
+      }
+    }
+    gpu.Transition(color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.UploadTexture(color.Get(), color_transfer, reinterpret_cast<const uint8_t*>(picture.data()),
+                      picture.size() * sizeof(uint32_t), width * sizeof(uint32_t));
+    gpu.Transition(color.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    gpu.Submit();
+    backend::FrameDx12 frame{.color = color.Get(), .source_generation = 45, .source_sequence = sequence,
+        .reset = reset, .native_motion = motion.Get(), .want_estimated_depth = false};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto requests = discovery::refinements.masked_compositions.load();
+    const auto bindings = discovery::refinements.layered_bindings.load();
+#endif
+    Check(producer.Submit(gpu.queue.Get(), frame, shader, &delivered, nullptr, 0, nullptr, {}, nullptr, nullptr,
+              {}, nullptr, &completion, false, false, backend::DepthPolicy::FIXED_PLANE, false, false, true, &states)
+              && completion && delivered.HasGuides(frame.source_generation, sequence) && delivered.SuppliedMotion()
+              && !delivered.SuppliedDepth() && !delivered.guides.depth_ready && !delivered.guides.depth,
+          "same-frame real masked guide consumer without a manufactured depth plane");
+    Wait(completion);
+    const bool filled = layers && !reset && sequence > 1;
+    Check(delivered.reconstructed_motion == filled && !delivered.picture_motion,
+          "retain the hybrid motion origin instead of classifying covered pixels as pure picture");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(discovery::refinements.masked_compositions.load() == requests + filled,
+          "final masked composition counter advances only when usable");
+    if (step == 3 && filled) {
+      Check(discovery::refinements.layered_bindings.load() == bindings + 1,
+            "actual PictureLayers reaches the consumer");
+    }
+#endif
+    const auto m = read_field(delivered.guides.motion);
+    const auto confidence = read_field(delivered.guides.confidence);
+    Check(m.size() == original.size() * sizeof(Vector) && confidence.size() == original.size() * sizeof(HALF),
+          "full final motion and confidence textures");
+    for (const UINT y : {64u, 192u, 320u}) {
+      for (const UINT x : {64u, 192u, 448u}) {
+        const size_t i = size_t(y) * width + x;
+        Vector uv{};
+        HALF trusted{};
+        std::memcpy(uv.data(), m.data() + i * sizeof(Vector), sizeof(Vector));
+        std::memcpy(&trusted, confidence.data() + i * sizeof(HALF), sizeof(HALF));
+        if (x < width / 2) {
+          Check(uv == original[i] && trusted == XMConvertFloatToHalf(1.f),
+                "final RT retains original current moving and stationary covered bits");
+        } else if (!filled) {
+          Check(uv == Vector{} && !trusted, "disabled or reset uses no invented hole motion");
+        } else if (step == 3) {
+          const float dx = XMConvertHalfToFloat(uv[0]), dy = XMConvertHalfToFloat(uv[1]);
+          Check(std::abs(dx * width + float(moves[y / (height / 3)])) < .1f
+                    && std::abs(dy * height) < .1f,
+                "final merged hole receives the actual layered picture field in UV");
+          Check(trusted == XMConvertFloatToHalf((dx != 0.f || dy != 0.f) ? 1.f : 0.f),
+                "confidence follows the actual fitted hole rather than an absent game sample");
+        }
+      }
+    }
+  };
+  for (int step = 0; step < 4; ++step) send(1 + step, step, step == 0, true);
+  send(5, 4, false, false);
+  send(6, 0, true, true);
+  discovery::picture_layers.store(initial_layers);
+  producer.WaitForRetirement();
+  gpu.Submit();
+  std::cout << "PASS " << evidence << " final masked PictureLayers (M/no D) covered and hole pixels, off and reset\n";
+}
+
 void CheckCompletedSourceRetirement() {
   d3d12_test::Gpu gpu;
   CheckDeferredNvof(gpu);
@@ -1435,6 +1559,7 @@ int wmain(int argc, wchar_t** argv) try {
       Check(api->record_scene_compose_options && api->submit_scene_compose && api->record_current_guides,
             "require Carrier mask and current-motion capable companion");
       CheckCarrierNormalization(gpu, create_info, color.Get(), native_motion.Get(), native_depth.Get(), read_field, evidence);
+      CheckMaskedPictureNormalization(gpu, create_info.guides_shader, read_field, evidence);
       backend::client::modules.current = saved;
       std::cout << "PASS " << evidence << " same-source native guide completion and independent reader retirement\n";
     }
