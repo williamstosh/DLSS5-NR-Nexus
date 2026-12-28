@@ -72,7 +72,11 @@ void Compose() {
     for (UINT x = 0; x < kWidth; ++x) {
       z[y * kWidth + x] = DirectX::PackedVector::XMConvertFloatToHalf(
           0.25f + 0.5f * float((x * 7u + y * 13u) % 1024u) / 1024.f);
-      if (x >= kWidth / 4) {
+      // The active vectors use half the allocation width. A stationary
+      // game vector in the middle must survive conflicting picture motion.
+      if (x == kWidth / 4) {
+        vectors[y * kWidth + x] = 0x7FFF7FFFu;
+      } else if (x >= kWidth / 8 && x < kWidth / 2) {
         vectors[y * kWidth + x] = UnrealStored(kMoveX / (0.5f * kWidth))
             | (uint32_t(UnrealStored(-kMoveY / (0.5f * kHeight))) << 16);
       }
@@ -85,7 +89,7 @@ void Compose() {
       .camera = {1.f, 0.f, 0.f, -2.f * kMoveX / kWidth, 0.f, 1.f, 0.f, 2.f * kMoveY / kHeight, 0.f, 0.f, 0.f},
       .velocity_format = DXGI_FORMAT_R16G16_UNORM};
   uint64_t sequence = 0;
-  const auto record = [&](int step, bool bands, uint64_t generation, bool reset, bool sparse, bool verify) {
+  const auto record = [&](int step, bool bands, uint64_t generation, bool reset, bool sparse, bool verify, bool with_depth = false) {
     for (UINT y = 0; y < kHeight; ++y) {
       for (UINT x = 0; x < kWidth; ++x) {
         const int dx = bands ? kMoves[y / (kHeight / 3)] : kMoveX;
@@ -96,7 +100,8 @@ void Compose() {
     Upload(gpu, image.Get(), color_transfer, color);
     backend::FrameDx12 frame{.commands = gpu.list.Get(), .color = image.Get(), .color_state = kRead,
         .source_generation = 1, .source_sequence = ++sequence, .reset = reset,
-        .native_motion = sparse ? velocity.Get() : nullptr, .native_depth = sparse ? depth.Get() : nullptr};
+        .native_motion = sparse ? velocity.Get() : nullptr, .native_depth = sparse || with_depth ? depth.Get() : nullptr,
+        .motion_view_scale_x = sparse ? 0.5f : 1.f};
     backend::SceneCompositionDx12 result;
     if (sparse) {
       Check(!producer.Record(gpu.device.Get(), frame, nullptr, generation, &result) && !result.Bind(frame),
@@ -105,6 +110,9 @@ void Compose() {
     Check(producer.Record(gpu.device.Get(), frame, sparse ? &scene : nullptr, generation, &result), "record composition");
     const bool bound = result.Bind(frame);
     if (step == 0) Check(!bound, "stale picture history");
+    if (step == 1 && !sparse) {
+      Check(bound && frame.native_depth == (with_depth ? depth.Get() : nullptr), "first picture pair precedes any CPU fit");
+    }
     TextureTransfer readback{};
     if (verify) {
       Check(bound && frame.native_motion == result.motion && frame.native_depth == (sparse ? depth.Get() : nullptr),
@@ -130,15 +138,17 @@ void Compose() {
       const auto bytes = gpu.ReadTexture(readback);
       for (UINT y : {64u, 192u, 320u}) {
         for (UINT x : {64u, 256u, 448u}) {
-          CheckMotion(bytes, x, y, bands ? -float(kMoves[y / (kHeight / 3)]) : -float(kMoveX), bands ? 0.f : -float(kMoveY));
+          if (sparse && x == kWidth / 2) CheckMotion(bytes, x, y, 0.f, 0.f);
+          else CheckMotion(bytes, x, y, bands ? -float(kMoves[y / (kHeight / 3)]) : -float(kMoveX), bands ? 0.f : -float(kMoveY));
         }
       }
     }
   };
   for (int step = 0; step < 4; ++step) record(step, false, 1, step == 0, false, step == 3);
   for (int step = 0; step < 4; ++step) record(step, true, 2, false, false, step == 3);
-  record(0, false, 2, true, false, false);
-  record(1, false, 2, false, true, true);
+  record(0, false, 2, true, false, false, true);
+  record(1, false, 2, false, false, false, true);
+  record(2, false, 2, false, true, true);
 }
 
 }  // namespace

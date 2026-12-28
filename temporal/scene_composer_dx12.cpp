@@ -65,7 +65,7 @@ struct SceneComposer::State {
   feed::compose::Composer engine;
   Picture previous, pending;
   ID3D12Resource* pending_picture = nullptr;
-  bool recorded = false, layers = false, fit = false;
+  bool recorded = false, layers = false;
   float lens_fov = 0.f;
 
   ~State() { engine.Destroy(); }
@@ -103,14 +103,13 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   if (!follows) {
     state.engine.ResetHistory(true);
     state.engine.ForgetLens();
-    state.layers = state.fit = false;
+    state.layers = false;
     state.lens_fov = 0.f;
   }
   // Collect only retired fits. The current commands never wait on readback.
   feed::compose::FillReport report;
   if (state.engine.CollectFill(report)) {
     state.layers = report.layerTexels != 0;
-    state.fit = report.fitted || report.held || report.game;
     state.lens_fov = report.lensFov;
   }
   const auto decision = policy::Decide({.attached = true, .depth = capture.depthFresh, .candidate = capture.velocityFresh,
@@ -127,13 +126,14 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   inputs.motion = decision.motion;
   if (capture.velocityFresh) {
     inputs.decode = policy::DecodeOf({policy::Bias::eUnreal, policy::Units::eNdc, -1, 1},
-                                     capture.depthWidth, capture.depthHeight);
+                                     capture.velocityWidth, capture.velocityHeight);
     inputs.fill = inputs.fillPicture = true;
   }
   inputs.gameCamera = capture.gameCameraKnown;
   inputs.layers = inputs.light = true;
-  // Keep the broad search sparse until there is a camera to refine.
-  inputs.movers = inputs.gameCamera || state.fit;
+  // The upstream stage keeps its first depth/luma pair even before a
+  // camera fit. It skips missing depth and solves local motion on the GPU.
+  inputs.movers = true;
   const auto width = capture.depth ? capture.depthWidth : current.width;
   const auto height = capture.depth ? capture.depthHeight : current.height;
   if (state.lens_fov > 0.f && width && height) {
@@ -149,11 +149,10 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   if (!state.recorded) return false;
   state.pending = current;
   state.pending_picture = nullptr;
-  // Keep the picture route's own fit lifetime. A 2D layer can also
-  // explain motion without a global camera. Never publish warm-up zeros.
+  // As in live.cpp's shared feed, pictureMotion excludes warm-up and
+  // unreadable images. Delayed camera/layer reports describe older frames.
   const bool layered = product.pictureMotion && !product.sceneDepth && state.layers;
-  const auto source = policy::DlssMotionFor(true, product.sceneMotion, product.pictureFit, true, layered);
-  if (source != policy::DlssMotion::eNone && !frame.reset) {
+  if ((product.sceneMotion || product.pictureMotion) && !frame.reset) {
     *output = {.motion = product.motion, .width = product.width, .height = product.height,
                .filled = product.sceneMotion, .fitted = product.pictureFit, .layered = layered};
     if (product.pictureMotion) state.pending_picture = product.motion;
