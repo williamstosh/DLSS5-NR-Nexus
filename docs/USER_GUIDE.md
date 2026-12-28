@@ -2,7 +2,7 @@
 
 [English](#english) · [简体中文](#简体中文) · [Wiki Home](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
 
-**This guide describes v2.3.0.** For the unreleased changes, see [Unified DLSS SR](#en-unified-sr), [Scene Feed](#en-scene-feed) and [automatic FG input](#en-frame-generation). Older menu names and screenshots refer to v2.3.0. [Bridge and fullscreen modes](#en-bridge-preview) require that version and its matching Bridge package. See the [v2.2.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.2.0/docs/USER_GUIDE.md) for the prior version. Experimental features and hardware still needing community verification are marked in the relevant sections. [Previous v2.1.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md).
+**This guide describes v2.3.0.** For the unreleased changes, see [new settings center](#en-uiux), [Unified DLSS SR](#en-unified-sr), [Scene Feed](#en-scene-feed) and [automatic FG input](#en-frame-generation). Older menu names and screenshots refer to v2.3.0. [Bridge and fullscreen modes](#en-bridge-preview) require that version and its matching Bridge package. See the [v2.2.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.2.0/docs/USER_GUIDE.md) for the prior version. Experimental features and hardware still needing community verification are marked in the relevant sections. [Previous v2.1.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md).
 
 ## English
 
@@ -15,7 +15,7 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="contents"></a>
 ### Contents
 
-- [Install, upgrade and uninstall](#en-install) · [Quick start and common goals](#en-start) · [SDR to HDR](#en-sdr-hdr) · [Estimated guides and independent FG](#en-estimated-guides-and-fg)
+- [New settings center (development)](#en-uiux) · [Install, upgrade and uninstall](#en-install) · [Quick start and common goals](#en-start) · [SDR to HDR](#en-sdr-hdr) · [Estimated guides and independent FG](#en-estimated-guides-and-fg)
 - [Quality](#en-quality) · [Frame generation](#en-frame-generation) · [Multi-Pass and two-pass example](#en-multipass) · [Profiles](#en-presets) · [Diagnostics and monitor](#en-diagnostics) · [Advanced page](#en-advanced)
 - [Parameter reference](#en-parameters)
 - [Troubleshooting and reset](#en-status)
@@ -185,6 +185,28 @@ Bridge looks for matching renderer modules beside the EXE, in `bin` and, for 64-
 **ReShade builds.** The installer reuses a matching official ReShade 6.9.1 full Add-on DLL already at the proxy path and leaves it in place on uninstall. RHI also checks its cache. To supply official prebuilt files for manual `Install` or `Update`, add `-OfficialSetupPath` with the full path to [the official full Add-on setup](https://reshade.me/) (`ReShade_Setup_6.9.1_Addon.exe`). The script verifies the file's hash and extracts it without running it. Alternatively, use `-OfficialInputDirectory` with both ReShade32 and ReShade64 DLL/JSON pairs. The bundled fallback displays `UNOFFICIAL` because it is built separately from unmodified ReShade source. Nexus supplies Bridge in separate files. Keep older custom Bridge DLLs out of this installation.
 
 **Update and recovery.** Close the game and Carrier. Run `./Bridge/Manage.ps1 Update $game` from a new matching Full + Bridge folder. Updates preserve the installed route and settings. Replace `Update` with `Uninstall` to remove matching files owned by this installation or `Recover` after an interrupted transaction. With the upcoming one-command setup, a converter installed exclusively by this operation is removed when still verified and unshared; borrowed, shared or externally changed converter files are kept. Resolve reported conflicts using the original installer before switching installers.
+
+<a id="en-uiux"></a>
+### New settings center · development version
+
+The next version reorganizes NR Nexus into six pages. It keeps the same saved settings in the ReShade Add-ons panel and the new in-game floating window; open either view to adjust them.
+
+| Page | Main settings |
+| --- | --- |
+| **Overview** | Lite / Balanced / Max, Custom 1–3, quick feature switches and current status |
+| **Neural Rendering** | Models, passes, insertion points, working resolutions and picture controls |
+| **Upscaling** | Unified DLSS SR / DLAA, actual and requested render ratios, model presets and RTX VSR |
+| **Frame Gen** | Algorithm, multiplier, pacing, HUD protection, limits and low latency |
+| **General** | Scene Feed, motion estimation, HDR, display mode, driver, interface, shortcuts and monitor |
+| **Diagnostics** | Actual input sources, processing chain, compatibility, Layer View, feedback and updates |
+
+- **Open:** press Ctrl+F12 (floating window) or Home → Add-ons → NR Nexus (ReShade). Controller default: hold Start+Back. Edit the bindings, controller symbols, window size and interface in General. The same six pages automatically wrap onto two rows in a narrow panel.
+- **Controller:** LB/RB switches pages, D-pad or left stick moves and adjusts controls, A confirms, B goes back or closes, and the right stick scrolls with the focused control. When the Nexus menu has control, its inputs stay in the menu; closing it returns control to the game.
+- **Runtime monitor:** F10 on a new installation; existing custom bindings remain intact. It is passive during gameplay. Choose minimal, compact, details or trends in General, and use **Edit monitor layout** to move or resize it. The PCL number measures latency; the Reflex or XeLL mode is shown separately in Frame Gen. Private Streamline pacing keeps Reflex On, with optional Boost; a game-owned mode is preserved.
+- **Fullscreen:** Auto, the new-install default, converts detected exclusive fullscreen to borderless. Ordinary windowed and already-borderless games keep their original mode. Follow game and Force borderless remain available, and an explicit old choice keeps its value.
+- **Layer View:** choose NR, SR or FG under Diagnostics, then Depth, Motion, Vector Check or All. The visualization reads that consumer's actual accepted input, not a fabricated scene buffer. Yellow/warm depth is near, blue/cool is far, stripes mean missing data; motion hue and brightness encode direction and magnitude. Vector Check compares current and previous color when matching history is available. A color-only model has no motion/depth input. Open **Actual input details** for the observed source, dimensions, scale and jitter. Choose Off to stop the diagnostic overlay.
+
+This settings center, its controller interaction, Auto fullscreen and Layer View are implemented in the development branch. The full in-game input, visual and performance acceptance is still pending. The released v2.3.0 uses the interface and fullscreen choices documented below.
 
 <a id="en-start"></a>
 ### Quick start
@@ -1211,7 +1233,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 [玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki) 是现行在线手册。本文件是其版本化发布来源。
 
-**本指南适用于 v2.3.0。** 尚未发布的变化见[统一 DLSS 超分](#zh-unified-sr)、[场景输入](#zh-scene-feed)和[自动选择补帧入口](#zh-frame-generation)。旧菜单名称和截图对应 v2.3.0。 [Bridge 与全屏模式](#zh-bridge-preview)要求该版本及匹配的 Bridge 包；上一版请参考 [v2.2.0 手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.2.0/docs/USER_GUIDE.md)。实验性能力及待社区实机验证的硬件在相应章节标注。[v2.1.0 原版手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md)。
+**本指南适用于 v2.3.0。** 尚未发布的变化见[新版设置中心](#zh-uiux)、[统一 DLSS 超分](#zh-unified-sr)、[场景输入](#zh-scene-feed)和[自动选择补帧入口](#zh-frame-generation)。旧菜单名称和截图对应 v2.3.0。 [Bridge 与全屏模式](#zh-bridge-preview)要求该版本及匹配的 Bridge 包；上一版请参考 [v2.2.0 手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.2.0/docs/USER_GUIDE.md)。实验性能力及待社区实机验证的硬件在相应章节标注。[v2.1.0 原版手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md)。
 
 从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[最新正式版下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)
 
@@ -1220,7 +1242,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-contents"></a>
 ### 目录
 
-- [安装、升级与卸载](#zh-install) · [快速上手与常用场景](#zh-start) · [SDR 转 HDR](#zh-sdr-hdr) · [输入估算与独立补帧](#zh-estimated-guides-and-fg)
+- [新版设置中心（开发版）](#zh-uiux) · [安装、升级与卸载](#zh-install) · [快速上手与常用场景](#zh-start) · [SDR 转 HDR](#zh-sdr-hdr) · [输入估算与独立补帧](#zh-estimated-guides-and-fg)
 - [画质](#zh-quality) · [补帧设置](#zh-frame-generation) · [叠层与两层实例](#zh-multipass) · [方案管理](#zh-presets) · [诊断与监视器](#zh-diagnostics) · [高级页](#zh-advanced)
 - [参数参考](#zh-parameters)
 - [常见问题与恢复默认](#zh-status)
@@ -1391,6 +1413,28 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 **ReShade 版本。** 如果代理位置已有匹配的官方 ReShade 6.9.1 完整 Add-on 版 DLL，脚本会复用它并在卸载时保留。RHI 还会检查自身缓存。手动 `Install` 或 `Update` 时，可用 `-OfficialSetupPath` 指定[官方完整 Add-on 安装器](https://reshade.me/)（`ReShade_Setup_6.9.1_Addon.exe`）的完整路径。脚本核对哈希后直接提取文件，不运行安装器。也可改用 `-OfficialInputDirectory` 指定包含 ReShade32、ReShade64 两套 DLL 和 JSON 的目录。随包备用版由项目自行编译，使用未修改的 ReShade 源码，显示 `UNOFFICIAL`。Bridge 功能由独立的 Nexus 文件提供，请勿混用旧版 Bridge 定制 DLL。
 
 **更新与恢复。** 退出游戏和 Carrier，在新的配套 Full + Bridge 文件夹运行 `./Bridge/Manage.ps1 Update $game`，更新保留原有路线和玩家设置。将 `Update` 换成 `Uninstall` 可移除本次管理且哈希匹配的文件，安装事务意外中断后换成 `Recover` 恢复。待发布的一键安装中，独占安装且仍校验通过的兼容层会随 Bridge 卸载；借用、共享或外部修改的兼容层文件会保留。更换安装方式前通过原工具卸载受管文件，按提示处理冲突。
+
+<a id="zh-uiux"></a>
+### 新版设置中心 · 开发版
+
+下一版 NR Nexus 收敛为六个页签。ReShade 内嵌面板和新游戏内悬浮窗口使用同一套已保存的设置，任何一个入口都可以调整。
+
+| 页签 | 主要内容 |
+| --- | --- |
+| **概览** | 轻量／均衡／极致、自定义 1–3、功能快捷启停及实际状态 |
+| **神经渲染** | 模型、Pass、介入位置、工作分辨率和画质调整 |
+| **超分** | 统一 DLSS SR / DLAA、实际与请求渲染比例、模型预设、RTX VSR |
+| **帧生成** | 算法、倍率、送显、HUD 保护、限帧及低延迟 |
+| **通用** | Scene Feed、运动估算、HDR、显示模式、驱动、界面、快捷键和监视器 |
+| **诊断** | 实际输入来源、处理链、兼容回退、图层查看、问题反馈及更新 |
+
+- **打开：** Ctrl+F12 打开悬浮窗口，Home → Add-ons → NR Nexus 打开 ReShade 内嵌界面；手柄默认 Start+Back。通用页可调整快捷键、手柄图标、窗口尺寸及界面设置，窄版自动将相同的六个页签重排为两行。
+- **手柄：** LB/RB 切换页签，方向键或左摇杆导航与调值，A 确认、B 返回或关闭，右摇杆滚动时焦点同步。Nexus 菜单取得控制时菜单输入留在界面内，关闭后将控制归还游戏。
+- **运行监视器：** 新安装默认 F10，已保存的自定义快捷键保持不变。游戏时默认被动显示。在通用页选择精简、紧凑、详情或趋势，通过**编辑监视器布局**调整位置和尺寸。PCL 是延迟指标，Reflex／XeLL 实际模式在帧生成页另外显示。私有 Streamline 送显默认 Reflex On，可选 Boost，保留游戏自身的模式。
+- **全屏：** 新安装默认自动，仅将检测到的独占全屏转换为无边框；普通窗口和已经无边框的游戏保持原状。仍可选择跟随游戏或强制无边框，旧版明确保存的选择不变。
+- **图层查看：** 在诊断选择 NR、SR 或 FG，再选择深度、运动、矢量检查或全部。直接查看所选消费者实际已接受的输入，不将假数据显示成原生数据。深度暖色为近、冷色为远，条纹为缺失；运动颜色和亮度表示方向和大小。矢量检查在获得匹配的连续颜色画面时对比当前帧和上一帧。仅使用颜色的模型没有 M/D 输入。展开**实际输入详情**可核对来源、尺寸、缩放、Jitter；选择关闭停止诊断图层。
+
+新版设置中心、手柄交互、自动全屏和图层查看已经进入开发分支，完整实机操作、视觉及性能验收仍待完成。已发布的 v2.3.0 请仍参照下文对应菜单及全屏选项。
 
 <a id="zh-start"></a>
 ### 快速上手
