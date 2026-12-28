@@ -409,6 +409,13 @@ void TestSegments(bool pure) {
   Clear();
   Draw();
   Present(false);  // No full clear repairs overlapping ownership.
+  Clear();
+  Draw();
+  std::thread partial([] { Clear(1.f, 1); });
+  partial.join();
+  Clear();
+  Draw();
+  Present(false);  // A foreign clear is reported before the native command.
   Present(false, false, false);
 }
 }  // namespace

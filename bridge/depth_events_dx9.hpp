@@ -730,6 +730,12 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
 #if defined(NR_NEXUS_DEV_CONTROL)
     frame->clear_seen = true;
 #endif
+    // The callback precedes the native clear. Even a partial clear from
+    // another thread can reach this surface after our next full clear.
+    if (frame->view && frame->view == view.handle && frame->thread != GetCurrentThreadId()) {
+      frame->Invalidate(Cause::THREAD);
+      return;
+    }
     auto texture = Bound(native, frame->target, view.handle
 #if defined(NR_NEXUS_DEV_CONTROL)
                          , &probe
