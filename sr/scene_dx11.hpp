@@ -627,7 +627,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       if (stream->phase_flipped && (!known_orientation || *stream->phase_flipped != flipped)) {
         stream->camera.Reset();
       }
-      camera = stream->camera.Observe(pass, resources);
+      camera = stream->camera.Observe(pass, resources, context);
       return camera;
     };
     const bool proven = audit.Observe(context, pass, resources, &candidate, pass.graph.reversed, true, observe, needs_motion);

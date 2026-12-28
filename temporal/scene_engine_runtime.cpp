@@ -400,7 +400,12 @@ struct RegisterDriver {
     driver.release = &Stop;
     driver.applied = &Inspect;
 #if defined(_WIN64)
-    driver.offset = &creation::Offset;
+    driver.offset = +[](uint32_t width, uint32_t height, float& x, float& y) noexcept {
+      // A Bridge can observe the engine's existing offset without asking
+      // the game to change its scale.
+      creation::Start();
+      return creation::Offset(width, height, x, y);
+    };
 #endif
   }
 } registration;

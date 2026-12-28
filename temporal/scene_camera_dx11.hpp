@@ -17,6 +17,8 @@
 #include <utility>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
+#include "scene_dunia_dx11.hpp"
+#include "scene_engine_runtime.hpp"
 #include "scene_inputs_dx11.hpp"
 #include "scene_family_dx11.hpp"
 
@@ -76,6 +78,42 @@ class SceneCameraHistory {
   Jitter jitter_, remembered_;
   ::scene_feed::live_policy::UnrealView unreal_;
   ::scene_feed::respawn_policy::Pass respawn_;
+  internal::DuniaPhase dunia_;
+  std::optional<std::array<float, 2>> creation_;
+
+  // Engine offsets are independent of the generic matrix mirror. Preserve
+  // a learned camera alongside them and use the active scene's pixel grid.
+  void EnginePhase(ID3D11DeviceContext* context, const Pass& pass, const Resources& resources,
+                   SceneCameraEvidence& result) noexcept {
+    const auto family = pass.frame.family;
+    if (!result.image_history) {
+      creation_.reset();
+      dunia_ = {};
+    }
+    if (family == MotionFamily::eCreation) {
+      float x = 0.f, y = 0.f;
+      const auto previous = std::exchange(creation_, std::nullopt);
+      const auto read = engine::driver.offset;
+      if (!read || !read(pass.frame.width, pass.frame.height, x, y)) return;
+      // Upstream's sample location is opposite to raster displacement.
+      creation_ = std::array{x * route_.width * .5f, -y * route_.height * .5f};
+      if (!previous) return;
+      result.jitter_x = (*creation_)[0];
+      result.jitter_y = (*creation_)[1];
+      result.previous_jitter_x = (*previous)[0];
+      result.previous_jitter_y = (*previous)[1];
+    } else if (family == MotionFamily::eDunia && internal::ReadMotionProfile(pass, resources).valid) {
+      float x = 0.f, y = 0.f, before_x = 0.f, before_y = 0.f;
+      if (!dunia_.Observe(context, pass, resources, route_.globals.floats, x, y, before_x, before_y)) return;
+      result.jitter_x = x;
+      result.jitter_y = y;
+      result.previous_jitter_x = before_x;
+      result.previous_jitter_y = before_y;
+    } else {
+      return;
+    }
+    result.continuous = result.phase_known = result.image_history;
+  }
 
   static Range ReadRange(bool declared, uint32_t registers, uint32_t bytes, uint32_t offset,
                          uint32_t size, uint32_t available, uint32_t capacity) noexcept {
@@ -260,7 +298,8 @@ class SceneCameraHistory {
  public:
   void Reset() noexcept { *this = {}; }
 
-  SceneCameraEvidence Observe(const Pass& pass, const Resources& resources) noexcept {
+  SceneCameraEvidence Observe(const Pass& pass, const Resources& resources,
+                              ID3D11DeviceContext* context = nullptr) noexcept {
     const auto& frame = pass.frame;
     const auto& graph = pass.graph;
     const auto& shader = pass.shader;
@@ -319,7 +358,10 @@ class SceneCameraHistory {
     sequence_ = frame.sequence;
     output_ = output.id;
     qpc_ = pass.qpc;
-    if (!readable) return result;
+    if (!readable) {
+      EnginePhase(context, pass, resources, result);
+      return result;
+    }
     if (frame.family == MotionFamily::eRespawn) {
       if (!offset.found || motion.format != DXGI_FORMAT_R16G16_FLOAT) return invalid();
       result.history_frames = count_ = std::min(FRAMES, count_ + 1);
@@ -357,6 +399,7 @@ class SceneCameraHistory {
     Learn(row);
     result.jitter = jitter_;
     if (jitter_.found) Resolve(&result);
+    EnginePhase(context, pass, resources, result);
     return result;
   }
 };

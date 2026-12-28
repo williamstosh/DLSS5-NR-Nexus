@@ -183,7 +183,7 @@
         ["temporal/scene_audit_dx11.hpp", "vertex->history.Advance(camera, cb.flips[3] != 0, sequence, sequence - 1, transform)"],
         ["temporal/scene_depth_direction.hpp", "direction.Cleared(value);"],
         ["sr/scene_dx11.hpp", "feed::SceneCameraEvidence camera;"],
-        ["sr/scene_dx11.hpp", "camera = stream->camera.Observe(pass, resources);"],
+        ["sr/scene_dx11.hpp", "camera = stream->camera.Observe(pass, resources, context);"],
         ["sr/scene_dx11.hpp", "const bool proven = audit.Observe(context, pass, resources, &candidate, pass.graph.reversed, true, observe, needs_motion);"],
         ["sr/scene_dx11.hpp", "if (candidate.depth_orientation_known) fields.depth = std::move(candidate.depth);"],
         ["sr/scene_dx11.hpp", "if (camera.phase_known && orientation) {"],

@@ -367,6 +367,60 @@ void CheckRespawn() {
   Check(!internal::ReadMotionProfile(pass, f.resources).valid, "incompatible TSAA aspect");
 }
 
+void CheckEnginePhase() {
+  namespace engine = renodx::addons::dlss5::scene_feed::engine;
+  Fixture creation(false);
+  creation.pass.frame.family = MotionFamily::eCreation;
+  creation.resources.globals_valid_bytes = creation.resources.view_valid_bytes = 0;
+  auto& read = engine::driver.offset;
+  read = +[](uint32_t w, uint32_t h, float& x, float& y) noexcept {
+    x = .5f / WIDTH;
+    y = .25f / HEIGHT;
+    return w == WIDTH * 2 && h == HEIGHT * 2;
+  };
+  creation.Frame(0);
+  Check(!creation.history.Observe(creation.pass, creation.resources).phase_known, "one Creation offset");
+  creation.Frame(1);
+  const auto phase = creation.history.Observe(creation.pass, creation.resources);
+  read = nullptr;
+  Check(phase.continuous && phase.phase_known && std::abs(phase.jitter_x - .25f) < 1.e-6f
+        && std::abs(phase.jitter_y + .125f) < 1.e-6f && !phase.camera_pair, "Creation clip to active pixels");
+  creation.Frame(2);
+  Check(!creation.history.Observe(creation.pass, creation.resources).phase_known, "missing Creation offset");
+
+  Fixture dunia(false);
+  auto& pass = dunia.pass;
+  pass.frame.family = MotionFamily::eDunia;
+  pass.shader.globals_registers = 6;
+  pass.shader.textures.set(0).set(1).set(2);
+  pass.inputs[0].slot = 2;
+  pass.inputs[0].format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  pass.inputs[1].slot = 3;
+  pass.inputs[3].slot = 4;
+  pass.inputs[2].slot = 0;
+  pass.inputs[2].format = DXGI_FORMAT_R8G8_UNORM;
+  pass.graph.motion_previous = pass.input_count;
+  auto& previous = pass.inputs[pass.input_count++];
+  previous = pass.inputs[2];
+  previous.slot = 1;
+  previous.id = 500;
+  dunia.resources.globals_size = dunia.resources.globals_valid_bytes = 96;
+  for (uint32_t i = 0; i < 5; ++i) {
+    dunia.Frame(i);
+    std::swap(previous.id, pass.inputs[2].id);
+    const bool right = (i & 1) != 0;
+    const std::array constants{right ? .75f : .25f, right ? .25f : .75f, right ? 1.f : 0.f};
+    std::memcpy(dunia.resources.globals.data() + 80, constants.data(), sizeof(constants));
+    if (i == 4) dunia.resources.globals_valid_bytes = 0;
+    const auto e = dunia.history.Observe(pass, dunia.resources);
+    if (!i) Check(!e.phase_known, "one Dunia sample");
+    else Check(e.phase_known && e.continuous && e.jitter_x == (right ? -.25f : .25f)
+               && e.previous_jitter_x == -e.jitter_x, "Dunia temporal offset and four-frame recall");
+  }
+  dunia.Frame(8);
+  Check(!dunia.history.Observe(pass, dunia.resources).phase_known, "Dunia history break");
+}
+
 void CheckUnrealView() {
   Fixture f;
   f.pass.frame.family = MotionFamily::eUnreal4;
@@ -442,6 +496,7 @@ int main() {
     CheckFamilyProfiles();
     CheckLearnedMotion();
     CheckRespawn();
+    CheckEnginePhase();
     CheckUnrealView();
     CheckShortConstants();
     CheckTransform(true, false);
