@@ -1730,7 +1730,7 @@ struct ClassicAttachmentPass {
   vk_test::VulkanContext& context;
   VkExtent2D extent;
   VkImageView view = VK_NULL_HANDLE;
-  VkRenderPass pass = VK_NULL_HANDLE;
+  VkRenderPass pass = VK_NULL_HANDLE, load_pass = VK_NULL_HANDLE;
   VkFramebuffer framebuffer = VK_NULL_HANDLE;
   VkShaderModule module = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -1794,7 +1794,7 @@ struct ClassicAttachmentPass {
     const VkImageViewCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
         .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format, .subresourceRange = range};
     vk_test::Require(addon::vk::HookedNativeCreateImageView<0>(device, &info, nullptr, &view), "depth target view");
-    const VkAttachmentDescription depth{.format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
+    VkAttachmentDescription depth{.format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = target};
@@ -1804,6 +1804,11 @@ struct ClassicAttachmentPass {
     const VkRenderPassCreateInfo render{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
         .attachmentCount = 1, .pAttachments = &depth, .subpassCount = 1, .pSubpasses = &subpass};
     vk_test::Require(addon::vk::HookedNativeCreateRenderPass<0>(device, &render, nullptr, &pass), "classic depth pass");
+    if (format == VK_FORMAT_D24_UNORM_S8_UINT) {
+      depth.initialLayout = target;
+      depth.loadOp = depth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      vk_test::Require(addon::vk::HookedNativeCreateRenderPass<0>(device, &render, nullptr, &load_pass), "load cleared depth");
+    }
     const VkFramebufferCreateInfo frame{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass,
         .attachmentCount = 1, .pAttachments = &view, .width = extent.width, .height = extent.height, .layers = 1};
     vk_test::Require(addon::vk::HookedNativeCreateFramebuffer<0>(device, &frame, nullptr, &framebuffer), "depth framebuffer");
@@ -1841,12 +1846,25 @@ struct ClassicAttachmentPass {
         device, VK_NULL_HANDLE, 1, &graphics, nullptr, &pipeline), "depth-only graphics pipeline");
   }
 
-  void Draw(vk_test::CommandList& list, uint32_t stencil) const {
-    const VkClearValue clear{.depthStencil = {0.f, stencil}};
-    const VkRenderPassBeginInfo begin{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass,
+  void Draw(vk_test::CommandList& list, uint32_t stencil, bool learn, bool split) const {
+    // Learn the target with no usable direction. On the next frame only
+    // the CLEAR pass establishes the direction for the LOAD pass.
+    const VkClearValue clear{.depthStencil = {learn ? .5f : 0.f, stencil}};
+    VkRenderPassBeginInfo begin{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass,
         .framebuffer = framebuffer, .renderArea = {.extent = extent}, .clearValueCount = 1, .pClearValues = &clear};
     const auto commands = context.command_buffer;
     begin_pass(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    if (split) {
+      end_pass(commands);
+      constexpr auto tests = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+      const VkMemoryBarrier ready{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+          .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+      context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, tests, tests, 0,
+          1, &ready, 0, nullptr, 0, nullptr);
+      begin.renderPass = load_pass;
+      begin_pass(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    }
     context.DeviceProc<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     const auto draw = context.DeviceProc<PFN_vkCmdDraw>("vkCmdDraw");
     for (uint32_t i = 0; i < ::scene_feed::live_policy::kMinSceneDraws; ++i) {
@@ -1863,6 +1881,7 @@ struct ClassicAttachmentPass {
     if (layout) context.DeviceProc<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(device, layout, nullptr);
     if (module) context.DeviceProc<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(device, module, nullptr);
     if (framebuffer) addon::vk::HookedNativeDestroyFramebuffer<0>(device, framebuffer, nullptr);
+    if (load_pass) addon::vk::HookedNativeDestroyRenderPass<0>(device, load_pass, nullptr);
     if (pass) addon::vk::HookedNativeDestroyRenderPass<0>(device, pass, nullptr);
     if (view) addon::vk::HookedNativeDestroyImageView<0>(device, view, nullptr);
     std::unique_lock lock(addon::vk::native_wsi_mutex);
@@ -2434,7 +2453,7 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     const bool check_stencil = state == Attachment::DRAWN && expected_format == DXGI_FORMAT_R24G8_TYPELESS;
     const uint32_t stencil = check_stencil ? static_cast<uint8_t>(frame_id) : 7u;
     if (draw_pass) {
-      renderer->Draw(list, stencil);
+      renderer->Draw(list, stencil, state == Attachment::LEARN, check_stencil);
     } else {
       Check(record_attachment() == scene::Enabled(), "the discovery switch controls attachment recording");
     }
@@ -2463,6 +2482,14 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     queue.flush_immediate_command_list();
     if (observing) {
       Check(shadow->attachment_depth_recording->latest.load() != 0, "native submission accepts the observed depth pass");
+    }
+    if (check_stencil) {
+      const auto saved = addon::vk::SubmittedPresentGuides(acquired, exact);
+      Check(saved.depth.buffer && saved.depth_inverted, "the prior clear identifies a reversed LOAD pass");
+      begin();
+      queue.flush_immediate_command_list();
+      Check(addon::vk::SubmittedPresentGuides(acquired, exact).depth.buffer == saved.depth.buffer,
+            "an unrelated later submission cannot revoke the private depth snapshot");
     }
     if (state == Attachment::REOPENED) {
       Check(addon::vk::SubmittedPresentGuides(acquired, exact).depth.buffer, "attachment submitted before toggle");

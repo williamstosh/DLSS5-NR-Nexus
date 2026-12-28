@@ -64,8 +64,15 @@ class AttachmentDepthCensus {
     uint32_t draws = 0;
   };
 
+  static std::optional<bool> ReversedFromClear(float clear) noexcept {
+    if (clear != 0.f && clear != 1.f) return std::nullopt;
+    ::scene_feed::live_policy::DepthDirection direction;
+    direction.Cleared(clear);
+    return direction.reversed;
+  }
+
   Copy End(const AttachmentDepthUse& use) {
-    if (!use.key || !use.draws || !Covers(use.extent)) return {};
+    if (!use.key || (!use.draws && !use.clear) || !Covers(use.extent)) return {};
     auto* target = FindOrAdd(use.key);
     if (!target) return {};
     if (use.clear) {
@@ -73,12 +80,8 @@ class AttachmentDepthCensus {
     }
     const bool due = target->copy.End(use.draws);
     if (!due || use.key != selected_) return {};
-    auto direction = target->direction;
-    if (use.clear) {
-      direction = Direction(*use.clear);
-    }
-    return {.wanted = true, .reversed = direction.known ? std::optional{direction.reversed} : std::nullopt,
-        .draws = target->copy.Draws()};
+    return {.wanted = true, .reversed = use.clear ? ReversedFromClear(*use.clear) : target->reversed,
+            .draws = target->copy.Draws()};
   }
 
   void Advance(VkExtent2D output, bool sdk_depth_fed, std::span<const AttachmentDepthUse> submitted = {}) {
@@ -102,13 +105,12 @@ class AttachmentDepthCensus {
     std::vector<::scene_feed::live_policy::DepthUse> uses;
     uses.reserve(targets_.size());
     for (const auto& use : submitted) {
-      if (!use.key || !use.draws || !Covers(use.extent)) continue;
+      if (!use.key || (!use.draws && !use.clear) || !Covers(use.extent)) continue;
       auto* target = FindOrAdd(use.key);
       if (!target) continue;
       target->last_submitted = present_;
-      if (use.clear) {
-        target->direction = Direction(*use.clear);
-      }
+      if (use.clear) target->reversed = ReversedFromClear(*use.clear);
+      if (!use.draws) continue;
       const auto previous = std::ranges::find(uses, use.key, &::scene_feed::live_policy::DepthUse::key);
       if (previous == uses.end()) {
         uses.push_back({use.key, use.draws, use.extent.width, use.extent.height});
@@ -137,17 +139,9 @@ class AttachmentDepthCensus {
   struct Target {
     uint64_t key = 0;
     ::scene_feed::vulkan_observer::CopyPlan copy{};
-    ::scene_feed::live_policy::DepthDirection direction;
+    std::optional<bool> reversed;
     uint64_t last_submitted = 0;
   };
-
-  static ::scene_feed::live_policy::DepthDirection Direction(float clear) noexcept {
-    ::scene_feed::live_policy::DepthDirection direction;
-    if (clear == 0.f || clear == 1.f) {
-      direction.Cleared(clear);
-    }
-    return direction;
-  }
 
   Target* FindOrAdd(uint64_t key) {
     const auto existing = std::ranges::find(targets_, key, &Target::key);

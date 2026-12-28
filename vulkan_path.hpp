@@ -2059,7 +2059,7 @@ inline void EndNativeDepthPass(VkCommandBuffer commands) try {
     pass = std::exchange(shadow->attachment_depth_pass, {});
     if (!pass.image || !WantsAttachmentDepth()) return;
     const auto draws = shadow->attachment_depth_draws - pass.first_draw;
-    if (!draws) return;
+    if (!draws && !pass.clear) return;
     use = {.key = reinterpret_cast<uint64_t>(pass.image), .extent = pass.area.extent, .draws = draws, .clear = pass.clear};
   }
   RecordAttachmentDepth(commands, pass.image, pass.format, pass.range, pass.layout, pass.area, std::nullopt, 0, &use);

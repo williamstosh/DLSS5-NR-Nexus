@@ -57,6 +57,17 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
       state.dev_direction_known = copy.reversed.has_value();
 #endif
       reversed = copy.reversed;
+      if (!observation->clear) {
+        // A CLEAR-only pass can precede the scene draws. Only this recording
+        // establishes order here. Other commands train direction on submission.
+        for (auto prior = state.pending.rbegin(); prior != state.pending.rend(); ++prior) {
+          if (prior->acquire == slot->acquire_id && prior->recording == recording
+              && prior->use.key == observation->key && prior->use.clear) {
+            reversed = AttachmentDepthCensus::ReversedFromClear(*prior->use.clear);
+            break;
+          }
+        }
+      }
       draws = copy.draws;
     }
   }
