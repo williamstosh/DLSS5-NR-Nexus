@@ -260,9 +260,11 @@ flowchart TD
 **Choose a size in the development build**
 
 - Start with **Follows the game** or **Auto**. A label such as **Auto · Quality** shows the accepted profile suggestion. When **Render resolution** is available, open it to choose a quality mode or drag **Custom ratio** to an exact percentage. Your latest choice replaces the previous size request. Legacy per-mode values remain saved. Reselect the upscaler in the game or restart if the game caches size queries.
-- **Actual render ratio** is read-only when the game owns the size. On [Bridge](#en-bridge-preview), change the game's source size. For dynamic resolution, check the two percentages in gameplay. They are the input width and height divided by the corresponding output dimensions. For example, 1920×1080 → 3840×2160 is 50% on both axes.
+- **Actual render ratio** is read-only when the game owns the size. If the ratio is read-only on [Bridge](#en-bridge-preview), adjust the source resolution in the game. For dynamic resolution, check the two percentages in gameplay. They are the input width and height divided by the corresponding output dimensions. For example, 1920×1080 → 3840×2160 is 50% on both axes.
 - **Render ratio at last call** is read-only. Both sizes came from the last successful DLSS SR call. Nexus has yet to confirm that the output belongs to this window.
 - **Manual override** shows a saved request. Check **Actual render ratio** for the measured value. **Waiting for first valid frame** means the size is still unknown. **Waiting for motion and depth** means the required inputs are not ready. If the sizes do not match, experimental TAA replacement can leave the game’s TAA in place.
+
+**Experimental engine control.** Some games first run at their original size while Nexus checks the in-game path. Look at the dimensions during gameplay. If the lower-resolution scene never reaches SR, Nexus requests the original size again. Turning off Scene Feed also releases this control. With 1:1 DLAA, the game still renders the scene at full resolution.
 
 **Read the model feedback**
 
@@ -365,7 +367,7 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 
 | Step | What Nexus uses |
 | --- | --- |
-| 1. Check motion and depth separately | For each input, matching data supplied directly by the game or mod takes priority over resources found by Scene Feed. Scene Feed can reconstruct missing motion from the camera, depth and object movement. |
+| 1. Check motion and depth separately | For each input, matching data supplied directly by the game or mod takes priority over resources found by Scene Feed. Scene Feed can reconstruct missing motion by comparing consecutive game frames. When available, the camera and depth help it follow the scene and moving objects. |
 | 2. Fill only what the algorithm needs | Missing motion can use optical flow. Choose **Motion estimator** to adjust it. Usable depth stays available. A flat depth plane is used only where the algorithm accepts one. Color-only paths need no extra motion or depth estimation. |
 | 3. Check the result | Open the [runtime monitor](#en-capture) in gameplay and look at **Scene data** for the source and validity of each input. Use your assigned key, including **F11** on older bindings. If estimated motion is still unavailable, Nexus keeps a supported fallback or skips that operation. |
 
@@ -1455,9 +1457,11 @@ flowchart TD
 **在开发版中选择渲染尺寸**
 
 - 先用**跟随游戏**或**自动**。看到**自动 · 画质**，表示方案建议的画质档已获接受。出现**渲染分辨率**时，展开后选画质档，或拖动**自定义比例**到精确百分比。最后一次操作替换当前尺寸请求，旧版分档值仍保留。游戏缓存了查询结果时，可在游戏里重新选择超分或重启。
-- 游戏自行控制尺寸时，**实际渲染比例**只读。使用 [Bridge](#zh-bridge-preview) 时请调整游戏源分辨率。动态分辨率要看游玩时的两个百分比，分别是输入宽、高与对应输出尺寸之比。例如 1920×1080 → 3840×2160 的两轴均为 50%。
+- 游戏自行控制尺寸时，**实际渲染比例**只读。使用 [Bridge](#zh-bridge-preview) 时，若比例只读，请在游戏里调整源分辨率。动态分辨率要看游玩时的两个百分比，分别是输入宽、高与对应输出尺寸之比。例如 1920×1080 → 3840×2160 的两轴均为 50%。
 - **上次调用渲染比例**只供查看。输入和输出尺寸来自上次成功的 DLSS 超分调用，尚未确认该次输出对应当前窗口。
 - **手动指定**显示已保存的请求，实测比例请看**实际渲染比例**。**等待首个有效帧**表示尺寸尚未确认，**等待运动与深度**表示所需输入尚未就绪。尺寸不匹配时，游戏可能继续使用自己的 TAA。
+
+**实验性引擎控制。** 有些游戏会先按原尺寸运行，等 Nexus 确认游戏内接入路径。请在关卡中查看实际尺寸。低分辨率场景一直未能交给超分时，Nexus 会重新请求原尺寸。关闭场景输入也会交还尺寸控制权。1:1 DLAA 仍需按原尺寸渲染场景。
 
 **核对模型反馈**
 
@@ -1560,7 +1564,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 | 步骤 | Nexus 如何处理 |
 | --- | --- |
-| 1. 分别检查运动与深度 | 每项都优先用游戏或模组直接提供的当帧有效数据，再用场景输入找到的匹配资源。缺少运动时，场景输入还可结合相机、深度和物体移动重建运动。 |
+| 1. 分别检查运动与深度 | 每项都优先用游戏或模组直接提供的当帧有效数据，再用场景输入找到的匹配资源。运动缺失时，场景输入可对比连续的游戏帧来重建运动。有可用的相机和深度时，还会结合这些信息跟踪场景和移动物体。 |
 | 2. 只补足算法所需的数据 | 缺少运动时可用光流估算，参数在**运动估算器**中调整。已有可用深度会保留，仅当算法允许时才用固定深度平面兜底。只用颜色帧的路径不会额外估算运动或深度。 |
 | 3. 检查实际结果 | 进入游玩场景，按[运行监视器快捷键](#zh-capture)查看**场景数据**中各项来源及有效性。沿用旧绑定时可按 **F11**。估算运动尚未就绪时，Nexus 会沿用可用的回退路径或跳过该项处理。 |
 
