@@ -43,6 +43,10 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
     static std::atomic_uint64_t image_keys{0};
     if (!velocity.key) velocity.key = ++image_keys;
     if (observation->clear) velocity.copy.Clear();
+    if (observation->suspended) {
+      velocity.copy.Add(observation->draws);
+      return false;
+    }
     if (!velocity.copy.End(observation->draws)) return false;
     candidate_key = velocity.key;
     velocity_rank = state.Priority(observation->key, velocity_rank);

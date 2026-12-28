@@ -117,6 +117,16 @@ void VKAPI_CALL CmdBeginRenderPass(VkCommandBuffer, const VkRenderPassBeginInfo*
   MsaaBegin(info);
   ended = false;
 }
+VkAttachmentStoreOp dynamic_store{};
+void VKAPI_CALL CmdBeginRendering(VkCommandBuffer, const VkRenderingInfo* info) {
+  ended = false;
+  dynamic_store = info->pDepthAttachment->storeOp;
+}
+void VKAPI_CALL CmdEndRendering(VkCommandBuffer) { ended = true; }
+void VKAPI_CALL CmdBeginRenderingKHR(VkCommandBuffer cmd_buffer, const VkRenderingInfo* info) {
+  CmdBeginRendering(cmd_buffer, info);
+}
+void VKAPI_CALL CmdEndRenderingKHR(VkCommandBuffer cmd_buffer) { CmdEndRendering(cmd_buffer); }
 void VKAPI_CALL CmdDraw(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) {}
 uint32_t cleared_inside = 0, cleared_image = 0;
 void VKAPI_CALL CmdClearAttachments(VkCommandBuffer command, uint32_t count, const VkClearAttachment* attachments,
@@ -243,6 +253,10 @@ PFN_vkVoidFunction Resolve(const char* name) {
   ENTRY_MOCK(ResetCommandBuffer);
   ENTRY_MOCK(CmdBeginRenderPass);
   ENTRY_MOCK(CmdEndRenderPass);
+  ENTRY_MOCK(CmdBeginRendering);
+  ENTRY_MOCK(CmdEndRendering);
+  ENTRY_MOCK(CmdBeginRenderingKHR);
+  ENTRY_MOCK(CmdEndRenderingKHR);
   ENTRY_MOCK(CmdDraw);
   ENTRY_MOCK(CmdClearAttachments);
   ENTRY_MOCK(CmdClearDepthStencilImage);
@@ -615,6 +629,7 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   // and leave the same submitted recording/lease rules in force.
   pool = VK_NULL_HANDLE;
   select_family(0);
+  VkImageView dynamic_motion{};
   const auto make_motion = [&](VkFormat format, bool depth, VkAttachmentStoreOp store = VK_ATTACHMENT_STORE_OP_STORE) {
     constexpr auto color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     auto motion_image_info = create;
@@ -628,6 +643,7 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageView mv_view{};
     DEPTH_D(CreateImageView)(device1, &view_info, nullptr, &mv_view);
+    dynamic_motion = mv_view;
     const VkAttachmentDescription color{.format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = store, .finalLayout = color_layout};
     const VkAttachmentDescription declarations[]{color, desc};
@@ -701,6 +717,39 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     if (both.depth.lease) release_snapshot(both.depth);
     release_motion(both.motion);
   }
+  const auto draw_dynamic = [&](bool observe_depth) {
+    const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    const VkRenderingAttachmentInfo depth{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view,
+        .imageLayout = layout, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .clearValue = {.depthStencil = {0.f, 42}}};
+    const VkRenderingAttachmentInfo mv{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dynamic_motion,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo rendering{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = VK_RENDERING_SUSPENDING_BIT,
+        .renderArea = full, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &mv, .pDepthAttachment = &depth};
+    const auto before = copies, vectors_before = motion_copies;
+    DEPTH_D(BeginCommandBuffer)(command, &begin);
+    DEPTH_D(CmdBeginRendering)(command, &rendering);
+    Check(dynamic_store == (observe_depth ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE)
+              && depth.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE, "only an active reader retains the stored depth");
+    for (unsigned i = 0; i < 127; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+    DEPTH_D(CmdEndRendering)(command);
+    Check(copies == before && motion_copies == vectors_before, "suspended rendering records no transfers");
+    rendering.flags = VK_RENDERING_RESUMING_BIT;
+    DEPTH_D(CmdBeginRenderingKHR)(command, &rendering);
+    DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+    DEPTH_D(CmdEndRenderingKHR)(command);
+    DEPTH_D(EndCommandBuffer)(command);
+    execute(queue1);
+    acquire(chain);
+  };
+  draw_dynamic(true);
+  const auto dynamic_pair = seal_scene(true, true);
+  Check(dynamic_pair.motion.lease && dynamic_pair.depth.lease && dynamic_pair.depth.reversed && valid,
+        "core and KHR dynamic rendering keep one submitted depth/motion run across resume");
+  release_snapshot(dynamic_pair.depth);
+  release_motion(dynamic_pair.motion);
   select_family(1);
   const auto prior_seals = extra;
   draw_motion(pair, full, queue1, 0);
@@ -760,6 +809,12 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   const auto discarded = make_motion(VK_FORMAT_R32G32_SFLOAT, false, VK_ATTACHMENT_STORE_OP_DONT_CARE);
   constexpr VkRect2D cropped{{3, 5}, {1901, 1069}};
   seal_scene(false, true);
+  motion_area = full;
+  draw_dynamic(false);
+  const auto dynamic_motion_only = seal_scene(false, true);
+  Check(!dynamic_motion_only.depth.lease && dynamic_motion_only.motion.lease && valid,
+        "motion-only demand leaves the game's dynamic depth store untouched");
+  release_motion(dynamic_motion_only.motion);
   draw_motion(vectors, cropped);
   const auto motion_only = seal_scene(false, true);
   Check(!motion_only.depth.lease && motion_only.motion.lease && motion_only.motion.format == VK_FORMAT_R32G32_SFLOAT

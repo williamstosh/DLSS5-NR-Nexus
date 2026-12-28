@@ -25,8 +25,8 @@ struct NativeSceneEvents : bridge::vulkan_wsi::CameraInputs {
   void DepthCompare(VkCommandBuffer command, VkCompareOp op) {
     if (auto* recording = RasterRecording(command)) recording->any_depth = ::scene_feed::vulkan_observer::AnyDepth(op);
   }
-  void Dynamic(VkCommandBuffer command, const VkRenderingInfo* info) {
-    BeginDynamicAttachments(command, info);
+  bool Dynamic(VkCommandBuffer command, const VkRenderingInfo* info) {
+    return BeginDynamicAttachments(command, info);
   }
   void DynamicEnd(VkCommandBuffer command) { EndNativeDepthPass(command); }
   void Push(VkCommandBuffer command, VkPipelineLayout, VkShaderStageFlags stages, uint32_t offset,
@@ -77,7 +77,10 @@ struct SceneEntry<Result(VKAPI_PTR*)(Object, Args...), Event, Name, Before, Rend
       (scene_events.*Event)(object, args...);
     };
     if constexpr (Before) notify();  // Retire borrowed mapped bytes before the driver.
-    if constexpr (std::is_void_v<Result>) {
+    if constexpr (std::is_same_v<Result(VKAPI_PTR*)(Object, Args...), PFN_vkCmdBeginRendering>) {
+      const bool keep = scene_feed::Enabled() && (scene_events.*Event)(object, args...);
+      return temporal_backend::vulkan::ForwardRendering(original, object, args..., keep);
+    } else if constexpr (std::is_void_v<Result>) {
       original(object, args...);
       if constexpr (!Before) notify();
     } else {

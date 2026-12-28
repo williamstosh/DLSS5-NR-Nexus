@@ -448,8 +448,10 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
         default: break;
       }
     } else if (index == 1 && input->Format == VK_FORMAT_D24_UNORM_S8_UINT) {
-      const auto packed = vulkan_backend::D24S8Transfer(
-          subresource.aspectMask, state->aspects, state->layout);
+      // Dynamic rendering can identify a separately laid-out depth aspect.
+      // The SDK path still needs the original joint transition proof.
+      const auto packed = attachment && depth_only_layout ? VK_IMAGE_ASPECT_DEPTH_BIT
+          : vulkan_backend::D24S8Transfer(subresource.aspectMask, state->aspects, state->layout);
       if (!packed) return vulkan_backend::NativeGuidePlane{};
       copy_aspects = packed;
       format = DXGI_FORMAT_R24G8_TYPELESS;
@@ -473,7 +475,7 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
     const uint32_t pitch = (width * bytes + (pitch_alignment - 1u)) & ~(pitch_alignment - 1u);
     auto transition_range = subresource;
     if (format == DXGI_FORMAT_R24G8_TYPELESS) {
-      transition_range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      transition_range.aspectMask = state->aspects;
     }
     const uint64_t required = uint64_t{pitch} * height;
     auto& memory = record.buffers[index];

@@ -81,6 +81,8 @@ struct Swapchain {
   X(DestroyRenderPass, PassDestroyed) X(CreateFramebuffer, FramebufferCreated) X(DestroyFramebuffer, FramebufferDestroyed) \
   X(CreateCommandPool, PoolCreated) X(AllocateCommandBuffers, Allocate) X(FreeCommandBuffers, Release) X(DestroyCommandPool, DestroyPool) \
   X(ResetCommandPool, ResetPool) X(ResetCommandBuffer, Reset) X(BeginCommandBuffer, Begin) \
+  X(CmdBeginRendering, BeginDynamic) X(CmdBeginRenderingKHR, BeginDynamic) \
+  X(CmdEndRendering, EndPass) X(CmdEndRenderingKHR, EndPass) \
   X(CmdBeginRenderPass, BeginPass) X(CmdBeginRenderPass2, BeginPass) X(CmdBeginRenderPass2KHR, BeginPass) \
   X(CmdEndRenderPass, EndPass) X(CmdEndRenderPass2, EndPass) X(CmdEndRenderPass2KHR, EndPass) \
   X(CmdClearAttachments, ClearedInside) X(CmdClearDepthStencilImage, ClearedDepth) \
@@ -219,7 +221,10 @@ struct DepthHook<R(VKAPI_PTR*)(T, Args...), Entry, Event> {
         } catch (...) {}
       }
     };
-    if constexpr (std::is_same_v<T, VkQueue>) {
+    if constexpr (std::is_same_v<R(VKAPI_PTR*)(T, Args...), PFN_vkCmdBeginRendering>) {
+      const bool keep = device.depth.attached.load(std::memory_order_acquire) && device.depth.BeginDynamic(object, args...);
+      return scene::ForwardRendering(device.dispatch.*Entry, object, args..., keep);
+    } else if constexpr (std::is_same_v<T, VkQueue>) {
       return device.depth.Submit(object, args..., device.dispatch.*Entry);
     } else if constexpr (std::is_void_v<R>) {
       if constexpr (release_before_dispatch<Entry>) notify();

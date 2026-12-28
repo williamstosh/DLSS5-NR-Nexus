@@ -98,6 +98,46 @@ constexpr bool AttachmentDepthLayout(VkFormat format, VkImageLayout layout, VkIm
   }
 }
 
+// MFG Unlocker 1f02ce2 vulkan_observer.cpp, EditRendering. Copyright
+// (c) 2026 Michael Robles, MIT. Only the requested, copyable depth changes
+// store operation. All original attachment descriptors stay caller-owned.
+inline void ForwardRendering(PFN_vkCmdBeginRendering original, VkCommandBuffer command, const VkRenderingInfo* info,
+                             bool keep_depth) {
+  if (!keep_depth || !info || !info->pDepthAttachment
+      || info->pDepthAttachment->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) return original(command, info);
+  auto edited = *info;
+  auto depth = *info->pDepthAttachment;
+  depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  edited.pDepthAttachment = &depth;
+  original(command, &edited);
+}
+
+inline bool SeparateDepthLayouts(const VkDeviceCreateInfo& info) noexcept {
+  for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node; node = node->pNext) {
+    if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES) {
+      return reinterpret_cast<const VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures*>(node)->separateDepthStencilLayouts;
+    }
+    if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+      return reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(node)->separateDepthStencilLayouts;
+    }
+  }
+  return false;
+}
+
+// VkRenderingAttachmentInfo names the active aspect. Without separate
+// layouts a D24S8 barrier must cover both even for a depth-only view.
+constexpr VkImageAspectFlags DynamicDepthAspects(VkFormat format, VkImageLayout layout, bool separate) {
+  constexpr auto depth = VK_IMAGE_ASPECT_DEPTH_BIT;
+  if (format == VK_FORMAT_D24_UNORM_S8_UINT && separate) {
+    if (layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL || layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL
+        || layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL
+        || layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL) return depth;
+    return AttachmentDepthLayout(format, layout, depth | VK_IMAGE_ASPECT_STENCIL_BIT) ? depth : 0u;
+  }
+  const VkImageAspectFlags aspects = format == VK_FORMAT_D24_UNORM_S8_UINT ? depth | VK_IMAGE_ASPECT_STENCIL_BIT : depth;
+  return AttachmentDepthLayout(format, layout, aspects) ? aspects : 0u;
+}
+
 struct AttachmentDepthUse {
   uint64_t key = 0;
   VkExtent2D extent{};
@@ -105,6 +145,7 @@ struct AttachmentDepthUse {
   std::optional<float> clear;
   VkFormat format = VK_FORMAT_UNDEFINED;
   ::scene_feed::vulkan_observer::JitterUse jitter;
+  bool suspended = false;
 };
 
 // Uses made visible to Advance must belong to successful submissions on the
@@ -179,6 +220,10 @@ class AttachmentDepthCensus {
     if (use.draws) ++target->ordinal;
 #endif
     target->jitter.Add(use.jitter.moved, use.jitter.still, use.jitter.step);
+    if (use.suspended) {
+      target->copy.Add(use.draws);
+      return {};
+    }
     const bool due = target->copy.End(use.draws);
     if (!due || !Selected(use.key)) return {};
     return {.wanted = true, .reversed = use.clear ? scene_depth::FromClear(*use.clear, target->reversed) : target->reversed,

@@ -925,6 +925,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   }
   const auto& creation = (pending.native != nullptr ? *pending.native : unadjusted);
   auto owner = std::make_shared<NativeWsiDevice>();
+  owner->separate_depth_layouts = temporal_backend::vulkan::SeparateDepthLayouts(original);
   owner->dispatch.instance = instance;
   owner->dispatch.physical = physical;
   owner->dispatch.device = *out;
@@ -1698,6 +1699,7 @@ struct __declspec(uuid("6a3f1e52-8c1d-4b7e-9f2a-5d0c3b4e7a91")) ComputeShadow {
     bool camera = false;
     uint32_t offset = 0;
     ::scene_feed::vulkan_observer::JitterUse jitter;
+    bool suspended = false;
   } attachment_depth_pass, attachment_motion_pass;
   uint32_t attachment_depth_draws = 0;
   std::shared_ptr<GuideSubmitProof> attachment_depth_recording;
@@ -2062,30 +2064,51 @@ inline void StartDepthObservation(VkDevice device, VkCommandBuffer commands, Com
 
 // MFG Unlocker RenderingBegins, adapted to the device-local view registry.
 // A suspended region can only be copied at the final end after resuming.
-inline void BeginDynamicAttachments(VkCommandBuffer commands, const VkRenderingInfo* info) try {
-  if (!info || !attachment_depth_observing.load(std::memory_order_relaxed) || !WantsAttachmentDepth()) return;
+inline bool BeginDynamicAttachments(VkCommandBuffer commands, const VkRenderingInfo* info) try {
+  if (!info || !attachment_depth_observing.load(std::memory_order_relaxed) || !WantsAttachmentDepth()) return false;
   std::shared_lock lists(command_lists_mutex);
   const auto found = command_lists.find(commands);
-  if (found == command_lists.end()) return;
+  if (found == command_lists.end()) return false;
   auto* shadow = Shadow(found->second.list);
-  if (!shadow) return;
+  if (!shadow) return false;
   shadow->attachment_depth_pass = {};
   shadow->attachment_motion_pass = {};
-  if (info->viewMask || info->layerCount != 1) return;
+  if (info->viewMask || info->layerCount != 1) return false;
   const auto device = reinterpret_cast<VkDevice>(found->second.device->get_native());
   const auto& area = info->renderArea;
   const bool resumed = (info->flags & VK_RENDERING_RESUMING_BIT) != 0;
   const bool suspend = (info->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
+  bool retain = false;
+  const auto owner = NativeWsiDeviceFor(device);
   std::shared_lock meta(native_depth_pass.mutex);
-  if (const auto* z = info->pDepthAttachment; z && z->imageView && (suspend || z->storeOp == VK_ATTACHMENT_STORE_OP_STORE)) {
+  if (const auto* z = info->pDepthAttachment; z && z->imageView
+      && (z->storeOp == VK_ATTACHMENT_STORE_OP_STORE || z->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE)) {
     const auto view = native_depth_pass.views.find({device, z->imageView});
     if (view != native_depth_pass.views.end()) {
       const auto& v = view->second;
-      if (temporal_backend::vulkan::AttachmentDepthLayout(v.format, z->imageLayout, v.range.aspectMask)
-          && !v.range.baseMipLevel && !v.range.baseArrayLayer) {
+      const auto aspects = temporal_backend::vulkan::DynamicDepthAspects(v.format, z->imageLayout,
+                                                                         owner && owner->separate_depth_layouts);
+      if (aspects && !v.range.baseMipLevel && !v.range.baseArrayLayer && z->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+        {
+          std::scoped_lock lock(attachment_depth_mutex);
+          retain = std::ranges::any_of(attachment_depth_windows, [&](const auto& entry) {
+            const auto& state = entry.second;
+            return entry.first.first == device && state.discovery_generation == scene_feed::Generation()
+                && state.configuration == configuration_generation.load() && state.census.Covers(area.extent);
+          });
+        }
+        if (retain) {
+          const auto desc = found->second.device->get_resource_desc({reinterpret_cast<uint64_t>(v.image)});
+          retain = desc.texture.samples == 1 && (desc.usage & reshade::api::resource_usage::copy_source) != 0;
+        }
+      }
+      if (aspects && !v.range.baseMipLevel && !v.range.baseArrayLayer && (retain || z->storeOp == VK_ATTACHMENT_STORE_OP_STORE)) {
         auto& pass = shadow->attachment_depth_pass;
+        // Single-layer dynamic rendering addresses only the first layer
+        // of the view, even if the backing image contains other subresources.
         pass = {.image = v.image, .view = {reinterpret_cast<uint64_t>(z->imageView)}, .format = v.format,
-                .range = v.range, .layout = z->imageLayout, .area = area, .first_draw = shadow->attachment_depth_draws};
+                .range = {aspects, 0, 1, 0, 1}, .layout = z->imageLayout, .area = area,
+                .first_draw = shadow->attachment_depth_draws};
         if (!resumed && z->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) pass.clear = z->clearValue.depthStencil.depth;
         StartDepthObservation(device, commands, pass);
       }
@@ -2100,10 +2123,11 @@ inline void BeginDynamicAttachments(VkCommandBuffer commands, const VkRenderingI
     }
   }
   if (suspend) {
-    shadow->attachment_depth_pass.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    shadow->attachment_motion_pass.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    shadow->attachment_depth_pass.suspended = true;
+    shadow->attachment_motion_pass.suspended = true;
   }
-} catch (...) {}
+  return retain;
+} catch (...) { return false; }
 
 inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo& info) try {
   std::shared_lock lists(command_lists_mutex);
@@ -2296,7 +2320,8 @@ inline void EndNativeDepthPass(VkCommandBuffer commands) try {
     const auto draws = total - field->first_draw;
     if (!draws && !field->clear) continue;
     const AttachmentDepthUse use{.key = reinterpret_cast<uint64_t>(field->image), .extent = field->area.extent,
-                                 .draws = draws, .clear = field->clear, .format = field->format, .jitter = field->jitter};
+                                 .draws = draws, .clear = field->clear, .format = field->format, .jitter = field->jitter,
+                                 .suspended = field->suspended};
     RecordAttachmentDepth(commands, field->image, field->format, field->range, field->layout, field->area, std::nullopt, 0, &use);
   }
 } catch (...) {

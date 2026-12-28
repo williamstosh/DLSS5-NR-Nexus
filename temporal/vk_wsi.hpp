@@ -96,7 +96,7 @@ namespace raster = temporal_backend::vulkan::raster;
 inline std::atomic_bool raster_observing{false};
 inline raster::Recording* RasterRecording(VkCommandBuffer commands, VkPipeline pipeline = VK_NULL_HANDLE) noexcept;
 inline bool CameraRecording(VkCommandBuffer commands);
-inline void BeginDynamicAttachments(VkCommandBuffer commands, const VkRenderingInfo* info);
+inline bool BeginDynamicAttachments(VkCommandBuffer commands, const VkRenderingInfo* info);
 inline void EndNativeDepthPass(VkCommandBuffer commands);
 
 inline bool WatchCamera() noexcept {
@@ -120,6 +120,7 @@ struct NativeWsiDevice {
   bool negotiate_mfg_present_capabilities = false;
   std::atomic_bool present_wait2_failed{false};
   bool native_depth_layout_observed = false;
+  bool separate_depth_layouts = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   // Begin has a device, not yet an unambiguous output. Stamp a configuration
   // once instead of counting every pass on every command buffer.

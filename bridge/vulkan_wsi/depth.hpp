@@ -253,6 +253,7 @@ class DepthSource {
   uint64_t target_ = 0, queue_ = 0, serial_ = 0;
   VkExtent2D extent_{};
   bool want_depth_ = false, want_motion_ = false;
+  bool separate_depth_layouts_ = false;
   uint64_t motion_key_ = 0, motion_frame_ = 0;
   VkDevice device_{};
   VkPhysicalDevice physical_{};
@@ -451,6 +452,7 @@ class DepthSource {
     device_ = device;
     physical_ = physical;
     gdpa_ = proc;
+    separate_depth_layouts_ = scene::SeparateDepthLayouts(info);
     for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node; node = node->pNext) {
       if (node->sType != VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) continue;
       const auto* data = reinterpret_cast<const VkLayerDeviceCreateInfo*>(node);
@@ -1057,21 +1059,7 @@ class DepthSource {
         if (a.index >= attachments.size()) continue;
         const auto view = motion_views_.find(attachments[a.index]);
         if (view == motion_views_.end() || view->second.format != a.format) continue;
-        const auto& v = view->second;
-        const auto resource = motion_images_.find(v.image);
-        if (resource == motion_images_.end() || resource->second.format != a.format) continue;
-        const auto& image = resource->second;
-        if (v.range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || v.range.baseMipLevel || v.range.baseArrayLayer
-            || area.offset.x < 0 || area.offset.y < 0
-            || uint64_t(area.offset.x) + area.extent.width > image.extent.width
-            || uint64_t(area.offset.y) + area.extent.height > image.extent.height) continue;
-        if (motion.image && image.key != motion_key_
-            && VelocityRank(motion.format) >= VelocityRank(a.format)) continue;
-        motion = {.use = {.key = image.key, .extent = area.extent}, .image = v.image, .format = a.format,
-            .layout = a.layout, .aspects = VK_IMAGE_ASPECT_COLOR_BIT, .origin = area.offset, .frame = interval};
-        // CopyPlan uses the clear boundary for this color attachment too.
-        if (a.load == VK_ATTACHMENT_LOAD_OP_CLEAR) motion.use.clear = 0.f;
-        if (image.key == motion_key_) break;
+        if (ChooseMotion(motion, view->second, area, interval, a.layout, a.load)) break;
       }
     }
     if (!want_depth_ || entry == passes_.end()) return;
@@ -1079,17 +1067,51 @@ class DepthSource {
     if (a.index >= attachments.size()) return;
     const auto view = views_.find(attachments[a.index]);
     if (view == views_.end() || view->second.format != a.format) return;
-    const auto& v = view->second;
+    ChooseDepth(command, *record->second, view->second, area, interval, a);
+    if (pass.image && a.load == VK_ATTACHMENT_LOAD_OP_CLEAR && info->pClearValues && a.index < info->clearValueCount)
+      pass.use.clear = info->pClearValues[a.index].depthStencil.depth;
+  }
+
+  bool ChooseMotion(Pass& motion, const View& v, VkRect2D area, uint64_t interval,
+                    VkImageLayout layout, VkAttachmentLoadOp load) {
+    const auto resource = motion_images_.find(v.image);
+    if (resource == motion_images_.end() || resource->second.format != v.format) return false;
+    const auto& image = resource->second;
+    if (v.range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || v.range.baseMipLevel || v.range.baseArrayLayer
+        || area.offset.x < 0 || area.offset.y < 0
+        || uint64_t(area.offset.x) + area.extent.width > image.extent.width
+        || uint64_t(area.offset.y) + area.extent.height > image.extent.height) return false;
+    if (motion.image && image.key != motion_key_
+        && VelocityRank(motion.format) >= VelocityRank(v.format)) return false;
+    motion = {.use = {.key = image.key, .extent = area.extent}, .image = v.image, .format = v.format,
+        .layout = layout, .aspects = VK_IMAGE_ASPECT_COLOR_BIT, .origin = area.offset, .frame = interval};
+    // CopyPlan uses the clear boundary for this color attachment too.
+    if (load == VK_ATTACHMENT_LOAD_OP_CLEAR) motion.use.clear = 0.f;
+    return image.key == motion_key_;
+  }
+
+  void ChooseDepth(VkCommandBuffer command, Recording& recording, const View& v, VkRect2D area, uint64_t interval,
+                   const scene::ClassicDepthAttachment& a, bool dynamic = false, bool same_stencil = false) {
     const auto resource = images_.find(v.image);
-    if (resource == images_.end() || resource->second.format != a.format || resource->second.samples != a.samples) return;
+    if (resource == images_.end() || resource->second.format != a.format || (!dynamic && resource->second.samples != a.samples)) return;
     const auto& image = resource->second;
     if (area.offset.x < 0 || area.offset.y < 0
         || uint64_t(area.offset.x) + area.extent.width > image.extent.width
         || uint64_t(area.offset.y) + area.extent.height > image.extent.height) return;
-    const auto aspects = a.format == VK_FORMAT_D24_UNORM_S8_UINT
-        ? scene::NativeDepthAttachmentFinal(a.format, v.format, a.final_layout, v.range, a.separate_stencil, true).aspects
-        : v.range.aspectMask;
-    if (!scene::AttachmentDepthLayout(a.format, a.final_layout, aspects)) return;
+    VkImageAspectFlags aspects = v.range.aspectMask;
+    if (dynamic) {
+      const bool packed_msaa = a.format == VK_FORMAT_D24_UNORM_S8_UINT && image.samples != VK_SAMPLE_COUNT_1_BIT;
+      // The existing MSAA resolver loads both aspects of a packed image.
+      if (packed_msaa && separate_depth_layouts_ && !same_stencil) return;
+      aspects = scene::DynamicDepthAspects(a.format, a.final_layout, separate_depth_layouts_ && !packed_msaa);
+      if (!aspects) return;
+    } else {
+      if (a.format == VK_FORMAT_D24_UNORM_S8_UINT) {
+        aspects = scene::NativeDepthAttachmentFinal(a.format, v.format, a.final_layout, v.range, a.separate_stencil, true).aspects;
+      }
+      if (!scene::AttachmentDepthLayout(a.format, a.final_layout, aspects)) return;
+    }
+    auto& pass = recording.pass;
     pass = {.use = {.key = image.key, .extent = area.extent, .format = a.format}, .image = v.image, .format = a.format,
         .layout = a.final_layout, .aspects = aspects, .origin = area.offset, .frame = interval,
         .samples = image.samples, .image_extent = {image.extent.width, image.extent.height},
@@ -1098,14 +1120,59 @@ class DepthSource {
 #endif
     };
     pass.offset = census_.BeginRaster(pass.use.key);
-    if (watching) {
-      auto& segment = segments[pass.use.key];
+    if (recording.camera_epoch && recording.camera_epoch == camera.Epoch()) {
+      auto& segment = recording.camera_segments[pass.use.key];
       segment = vk_camera::PassBegins(command, pass.image, area.extent.width, area.extent.height,
                                      a.load == VK_ATTACHMENT_LOAD_OP_LOAD ? segment : 0);
     }
-    if (a.load == VK_ATTACHMENT_LOAD_OP_CLEAR && info->pClearValues && a.index < info->clearValueCount)
-      pass.use.clear = info->pClearValues[a.index].depthStencil.depth;
   }
+
+  // MFG Unlocker 1f02ce2 vulkan_observer.cpp, RenderingBegins. Copyright
+  // (c) 2026 Michael Robles, MIT. A resumed pass continues the stored run.
+  bool BeginDynamic(VkCommandBuffer command, const VkRenderingInfo* info) noexcept try {
+    if (!info || !active_.load(std::memory_order_acquire)) return false;
+    std::lock_guard lock(mutex_);
+    const auto at = recordings_.find(command);
+    if (at == recordings_.end()) return false;
+    auto& recording = *at->second;
+    recording.pass = {};
+    recording.motion = {};
+    const auto interval = Interval();
+    const auto area = info->renderArea;
+    if (!interval || info->viewMask || info->layerCount != 1 || !census_.Covers(area.extent)) return false;
+    const bool resumed = (info->flags & VK_RENDERING_RESUMING_BIT) != 0;
+    const bool suspended = (info->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
+    auto& motion = recording.motion;
+    if (want_motion_ && info->pColorAttachments) {
+      for (const auto& color : std::span(info->pColorAttachments, info->colorAttachmentCount)) {
+        if (!color.imageView || (!suspended && color.storeOp != VK_ATTACHMENT_STORE_OP_STORE)) continue;
+        const auto view = motion_views_.find(color.imageView);
+        if (view == motion_views_.end()) continue;
+        if (ChooseMotion(motion, view->second, area, interval, color.imageLayout,
+                         resumed ? VK_ATTACHMENT_LOAD_OP_LOAD : color.loadOp)) break;
+      }
+      motion.use.suspended = suspended;
+    }
+    const auto* z = info->pDepthAttachment;
+    if (!want_depth_ || !z || !z->imageView) return false;
+    const auto view = views_.find(z->imageView);
+    if (view == views_.end()) return false;
+    if (z->storeOp != VK_ATTACHMENT_STORE_OP_STORE && z->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+      if (const auto image = images_.find(view->second.image); image != images_.end())
+        recording.camera_segments.erase(image->second.key);
+      return false;
+    }
+    const auto* stencil = info->pStencilAttachment;
+    const bool joint = stencil && stencil->imageView == z->imageView && stencil->imageLayout == z->imageLayout;
+    ChooseDepth(command, recording, view->second, area, interval,
+                {.format = view->second.format, .final_layout = z->imageLayout,
+                 .load = resumed ? VK_ATTACHMENT_LOAD_OP_LOAD : z->loadOp}, true, joint);
+    auto& pass = recording.pass;
+    if (!pass.image) return false;
+    pass.use.suspended = suspended;
+    if (!resumed && z->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) pass.use.clear = z->clearValue.depthStencil.depth;
+    return true;
+  } catch (...) { return false; }
 
   // Adapted from MFG Unlocker vulkan_observer.cpp, ClearedInside/ClearedDepth
   // (Copyright (c) 2026 Michael Robles, MIT). Keep the image identity and
@@ -1300,7 +1367,8 @@ class DepthSource {
         plan.frame = motion_frame_;
       }
       if (motion.use.clear) plan.plan.Clear();
-      const bool copy = plan.plan.End(motion.use.draws);
+      if (motion.use.suspended) plan.plan.Add(motion.use.draws);
+      const bool copy = !motion.use.suspended && plan.plan.End(motion.use.draws);
       if (copy) {
         auto& observed = Observe(recording, motion.frame,
             {.use = motion.use, .format = motion.format, .draws = plan.plan.Draws(), .motion = true});
