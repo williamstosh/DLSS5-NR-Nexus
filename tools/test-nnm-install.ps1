@@ -1,6 +1,7 @@
 #Requires -Version 7.1
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$OfflineAssets,
+ [ValidatePattern('^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Version='2.3.0',
  [string]$OutputDirectory="tmp/nnm/install/$([guid]::NewGuid().ToString('N'))",
  [switch]$PrivateRuntimeOnly,[switch]$AmbiguousOnly)
 $ErrorActionPreference='Stop'
@@ -44,5 +45,5 @@ $files=@('NnmAssets.cs','NnmInstallService.cs','GameManager.cs','OfficialSetup.c
 $env:TEMP=$output;$env:TMP=$output;$env:TMPDIR=$output
 & $csc /nologo /target:exe /platform:x64 "/out:$exe" /r:System.Web.Extensions.dll /r:System.Net.Http.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Windows.Forms.dll @files $testFile
 if($LASTEXITCODE){throw 'Manager installation test compilation failed.'}
-& $exe $cache $store $engine $inputRoot ([int][bool]$PrivateRuntimeOnly).ToString() ([int][bool]$AmbiguousOnly).ToString() 2>&1|Tee-Object -FilePath (Join-Path $output 'result.log')
+& $exe $cache $store $engine $inputRoot ([int][bool]$PrivateRuntimeOnly).ToString() ([int][bool]$AmbiguousOnly).ToString() $Version 2>&1|Tee-Object -FilePath (Join-Path $output 'result.log')
 if($LASTEXITCODE){throw 'Manager installation acceptance failed.'}

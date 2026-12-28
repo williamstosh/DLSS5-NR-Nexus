@@ -7,6 +7,7 @@ using System.Diagnostics;
 namespace NexusSetup {
     class InstallAcceptance {
         static int tests;
+        static string version="2.3.0";
         static void Check(bool condition,string name) {
             if(!condition)throw new Exception("FAILED "+name);
             tests++;Console.WriteLine("PASS "+name);
@@ -20,7 +21,7 @@ namespace NexusSetup {
         static void Test(NnmInstallService manager,string exe,bool native,bool vulkan=false) {
             string dir=Path.GetDirectoryName(exe);var before=Snapshot(dir);
             var status=manager.Status(exe);Check(status.Success&&status.Status=="NotInstalled","clean status");
-            var plan=manager.Plan(exe,"2.3.0");Check(plan.State=="NotInstalled"&&plan.Native==native,"correct route");
+            var plan=manager.Plan(exe,version);Check(plan.State=="NotInstalled"&&plan.Native==native,"correct route");
             Check(Equal(before,Snapshot(dir)),"preview zero game changes");
             if(vulkan)Check(plan.Route=="NativeVulkan"&&plan.Startup=="LaunchNativeVulkan"&&plan.NeedsHost,"private Vulkan route and startup");
             var stop=new CancellationTokenSource();stop.Cancel();
@@ -31,8 +32,8 @@ namespace NexusSetup {
             Check(File.Exists(Path.Combine(dir,native?"renodx-dlss5.addon64":"renodx-dlss5-bridge.addon32")),"correct addon");
             Check(native?!Directory.Exists(Path.Combine(dir,"NR-Nexus-Carrier")):File.Exists(Path.Combine(dir,"ddraw.dll")),"correct direct or converter route");
             if(vulkan)Check(File.Exists(Path.Combine(dir,"NR-Nexus-Vulkan","ReShade64.dll"))&&File.Exists(Path.Combine(dir,"NR-Nexus-Vulkan","ReShade64.json")),"official private Vulkan layer");
-            var installed=Snapshot(dir);var again=manager.Plan(exe,"2.3.0");
-            Check(again.State=="Installed"&&again.Raw.Str("installedVersion")=="2.3.0"&&again.Raw.Str("installedAddonSha256").Length==64,"actual owned version metadata");
+            var installed=Snapshot(dir);var again=manager.Plan(exe,version);
+            Check(again.State=="Installed"&&again.Raw.Str("installedVersion")==version&&again.Raw.Str("installedAddonSha256").Length==64,"actual owned version metadata");
             var noop=manager.Execute(again,"Update");
             Check(noop.Success&&Equal(installed,Snapshot(dir)),"same-version update zero game changes");
             var remove=manager.Execute(again,"Uninstall");
@@ -53,7 +54,7 @@ namespace NexusSetup {
             string exe=Path.Combine(args[1],"native","game.exe"),dir=Path.GetDirectoryName(exe);
             var before=Snapshot(dir);var assets=new NnmAssets(args[0],args[3],true);
             string shell=assets.PrivateShell(null,CancellationToken.None);
-            var release=assets.Release("2.3.0",CancellationToken.None);
+            var release=assets.Release(version,CancellationToken.None);
             string package=assets.PreparePackage(release,false,args[2],null,CancellationToken.None);
             string setup=assets.Acquire(NnmAssets.Official,null,CancellationToken.None);
             string script=Path.Combine(args[2],"Vulkan","Manage.ps1");
@@ -64,21 +65,22 @@ namespace NexusSetup {
             baseArgs[1]="Apply";
             Run(shell,script,baseArgs.Concat(new[]{"-ExpectedPlan",preview.Str("token"),"-Yes","-TestInterruptAfter","2"}).ToArray(),temp,73);
             Check(!Equal(before,Snapshot(dir)),"real interrupted deployment changed files");
-            var pending=manager.Plan(exe,"2.3.0");
+            var pending=manager.Plan(exe,version);
             Check(pending.State=="Pending","manager identifies actual pending journal");
             var recovered=manager.Execute(pending,"Recover");
             Check(recovered.Success&&recovered.Status=="NotInstalled"&&Equal(before,Snapshot(dir)),"manager recovers all preimage");
         }
         static void TestAmbiguous(NnmInstallService manager,string[] args) {
                 var ambiguous=Path.Combine(args[1],"ambiguous","game.exe");var ambiguousDir=Path.GetDirectoryName(ambiguous);var ambiguousBefore=Snapshot(ambiguousDir);
-                var noRenderer=manager.Plan(ambiguous,"2.3.0");Check(noRenderer.State=="NeedsChoice","delayed renderer requires explicit selection");
-                var selected=manager.Plan(ambiguous,"2.3.0","D3D11");Check(manager.Execute(selected,"Install").Success,"delayed renderer explicit bridge installation");
-                var existing=manager.Plan(ambiguous,"2.3.0");Check(existing.State=="Installed"&&existing.EffectiveApi=="D3D11"&&String.IsNullOrEmpty(existing.Reason),"owned bridge supplies renderer on another Manager launch");
+                var noRenderer=manager.Plan(ambiguous,version);Check(noRenderer.State=="NeedsChoice","delayed renderer requires explicit selection");
+                var selected=manager.Plan(ambiguous,version,"D3D11");Check(manager.Execute(selected,"Install").Success,"delayed renderer explicit bridge installation");
+                var existing=manager.Plan(ambiguous,version);Check(existing.State=="Installed"&&existing.EffectiveApi=="D3D11"&&String.IsNullOrEmpty(existing.Reason),"owned bridge supplies renderer on another Manager launch");
                 var removed=manager.Execute(existing,"Uninstall");Check(removed.Success&&removed.Status=="NotInstalled"&&removed.Plan.State=="NeedsChoice","uninstall success despite renewed renderer choice");
                 Check(Equal(ambiguousBefore,Snapshot(ambiguousDir)),"delayed import preimage restored");
         }
         static int Main(string[] args) {
             try {
+                if(args.Length>6)version=args[6];
                 var manager=new NnmInstallService(args[0],args[1],args[2],args[4]=="1",args[3]);
                 if(args.Length>5&&args[5]=="1"){TestAmbiguous(manager,args);Console.WriteLine("PASSED "+tests);return 0;}
                 Test(manager,Path.Combine(args[1],"native","game.exe"),true);
