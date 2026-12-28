@@ -1920,11 +1920,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         settle();
       };
       check(!lv::Wanted(lv::Reader::NR) && !lv::Wanted(lv::Reader::FG), "default layer view is truly Off");
-      select("layer_consumer", "FG");
-      select("layer_view_mode", "Depth");
+      select("##layer_consumer", "FG");
+      select("##layer_view_mode", "Depth");
       check(lv::Wanted(lv::Reader::FG) && !lv::Wanted(lv::Reader::NR),
             "the live layer view is requested only for the selected consumer");
-      select("layer_view_mode", "All");
+      select("##layer_view_mode", "All");
       check(lv::GetRequest().mode == lv::Mode::ALL, "the combined view has its own mode");
       const auto detail = find("Actual input details");
       if (!(detail.status & ImGuiItemStatusFlags_Opened)) click(detail);
@@ -1941,13 +1941,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(shows_temporal_text(std::string(ui::Tr("Motion")) + ": " + ui::Tr("NVIDIA Optical Flow"))
                 && shows_temporal_text(std::string(ui::Tr("Depth")) + ": " + ui::Tr("Depth plane")),
             "the diagnostics readout reflects the actual reported source tags, not the selected label");
-      select("layer_view_mode", "Off");
+      select("##layer_view_mode", "Off");
       check(!lv::Wanted(lv::Reader::FG), "Off stops the extra GPU view request even when details remain open");
       click(find("Actual input details"));
       check(!lv::DetailsWanted(), "collapsing the details stops their metadata demand");
       // The evidence image deliberately shows the genuine unavailable state:
       // no game resources or rendered diagnostics image are fabricated.
-      select("layer_view_mode", "All");
+      select("##layer_view_mode", "All");
       interaction = "production Diagnostics controls, synthetic metadata receipt only; no GPU layer capture";
       restore_floating_fixture = [previous, detail_previous] {
         lv::SetRequest(previous);

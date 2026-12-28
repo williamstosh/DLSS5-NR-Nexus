@@ -44841,12 +44841,12 @@ inline void DrawLayerViewDiagnostics(reshade::api::effect_runtime* runtime) {
   constexpr const char* readers[] = {"NR", "SR", "FG"};
   ui::SectionCaption("Layer View", nullptr, false);
   ui::RowLabel("Consumer", nullptr, true);
-  if (const int choice = ui::Segmented("layer_consumer", readers, 3, static_cast<int>(request.consumer), nullptr);
+  if (const int choice = ui::Segmented("##layer_consumer", readers, 3, static_cast<int>(request.consumer), nullptr);
       choice >= 0) {
     request.consumer = static_cast<lv::Reader>(choice);
   }
   ui::RowLabel("Layer View", nullptr, true);
-  if (const int choice = ui::Segmented("layer_view_mode", modes, 5, static_cast<int>(request.mode), nullptr);
+  if (const int choice = ui::Segmented("##layer_view_mode", modes, 5, static_cast<int>(request.mode), nullptr);
       choice >= 0) {
     request.mode = static_cast<lv::Mode>(choice);
   }
@@ -45417,7 +45417,7 @@ inline void DrawSectionControllerSettings(const ui::PanelText& text) {
   if (floating_menu_open.load()) {
     ui::RowLabel("Window size");
     constexpr const char* sizes[] = {"Compact", "Standard", "Large"};
-    const int clicked = ui::Segmented("controller_window_size", sizes, 3, -1, nullptr);
+    const int clicked = ui::Segmented("##controller_window_size", sizes, 3, -1, nullptr);
     if (clicked >= 0) menu_host.resize_request = static_cast<unsigned>(clicked + 1);
   }
 }
@@ -45430,7 +45430,7 @@ inline void DrawSectionMonitorSettings() {
   const auto current_mode = ui::MonitorModeIndex(state);
   const int selected = static_cast<int>(std::ranges::find(mode_ids, current_mode) - std::begin(mode_ids));
   ui::RowLabel("Monitor display mode", nullptr, true);
-  if (const int clicked = ui::Segmented("monitor_mode", modes, 5, selected, nullptr); clicked >= 0) {
+  if (const int clicked = ui::Segmented("##monitor_mode", modes, 5, selected, nullptr); clicked >= 0) {
     const auto mode = mode_ids[clicked];
     if (mode != current_mode) {
       ui::SetMonitorMode(&state, mode);
@@ -45486,7 +45486,7 @@ inline void DrawSectionMonitorSettings() {
     constexpr int seconds[] = {10,30,60};
     int duration = state.history_seconds == 10 ? 0 : state.history_seconds == 60 ? 2 : 1;
     ui::RowLabel("Show performance history");
-    if (const int next = ui::Segmented("history_seconds", durations, 3, duration, nullptr); next >= 0 && next != duration) {
+    if (const int next = ui::Segmented("##history_seconds", durations, 3, duration, nullptr); next >= 0 && next != duration) {
       state.history_seconds = seconds[next];
       changed = true;
     }
