@@ -1,0 +1,36 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <utility>
+
+#include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
+#include "scene_camera.hpp"
+
+namespace renodx::addons::dlss5::bridge {
+
+// One history per application output. The caller supplies the actual pair
+// observed by Temporal Guides, not the preceding mailbox or generated Present.
+struct CameraHistory {
+  SceneProjection previous;
+  uint64_t sequence = 0;
+
+  bool Advance(const SceneProjection& camera, bool reversed, uint64_t current, uint64_t reference,
+               float (&coefficients)[11]) noexcept {
+    const auto last = std::exchange(previous, camera);
+    const auto prior = std::exchange(sequence, current);
+    if (!reference || reference != prior || !camera || !last) return false;
+
+    namespace policy = ::scene_feed::live_policy;
+    policy::SceneCamera before{.found = true}, now{.found = true};
+    std::ranges::copy(last.world_to_clip, before.viewProjection);
+    std::ranges::copy(camera.world_to_clip, now.viewProjection);
+    // The shared texture already contains near-one Z. Adapt the transform
+    // for forward-Z sources instead of flipping the image a second time.
+    return policy::CameraClipToPrevClip(before, now, coefficients)
+        && (reversed || policy::MirrorCameraDepth(coefficients, coefficients));
+  }
+};
+
+}  // namespace renodx::addons::dlss5::bridge

@@ -274,10 +274,10 @@ struct Owner {
     return sample;
   }
 
-  core::Candidate Take(api::swapchain* chain, core::Sample& sample) {
+  core::Candidate Take(api::swapchain* chain, core::Sample& sample, bool motion = false) {
     if (!source_enabled || !ticket || sample.claimed || active != chain || !Owns(chain)) return {};
     if (sealed_handoff && overlap) sample.activity.ambiguous = true;
-    auto result = events.Take(chain, sample);
+    auto result = events.Take(chain, sample, nullptr, 0, motion);
     // A cold frame or a rejected candidate may still arm the next clear.
     if (sample.claimed) ticket = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -324,6 +324,12 @@ void Observe(api::device* device, api::command_list* list, F callback) noexcept 
     ++it->second.events.current.missing;
   }
 }
+
+inline constexpr auto CAMERA_OWNER = [](api::device* device, api::command_list* list, auto visit) {
+  if (device->get_api() == api::device_api::d3d10) {
+    Observe(device, list, [&](Owner& owner) { visit(owner.events); });
+  }
+};
 
 // A new queue at a reused device address must never inherit a demand,
 // a pending receipt, or an old reference. Destroy extracted nodes unlocked.
@@ -426,7 +432,10 @@ inline void Pipeline(api::command_list* list, api::pipeline_stage stage, api::pi
   if (pipeline.handle) {
     reinterpret_cast<ID3D10DepthStencilState*>(static_cast<uintptr_t>(pipeline.handle))->GetDesc(&desc);
   }
-  Observe(device, list, [&](Owner& owner) { owner.Depth(desc); });
+  Observe(device, list, [&](Owner& owner) {
+    if (stage == api::pipeline_stage::all) owner.events.camera.Unbind();
+    owner.Depth(desc);
+  });
 }
 
 inline void Viewport(api::command_list* list, uint32_t first, uint32_t count, const api::viewport* views) noexcept {
@@ -542,11 +551,12 @@ class PresentScope {
   }
 };
 
-inline core::Candidate GetCandidate(api::command_queue* queue, api::swapchain* chain, core::Sample& sample) noexcept {
+inline core::Candidate GetCandidate(api::command_queue* queue, api::swapchain* chain, core::Sample& sample,
+                                    bool motion = false) noexcept {
   core::Candidate result;
   if (!source_enabled || !queue || !chain || chain->get_device() != queue->get_device()) return result;
   internal::Observe(queue->get_device(), queue->get_immediate_command_list(), [&](internal::Owner& owner) {
-    if (owner.queue == queue) result = owner.Take(chain, sample);
+    if (owner.queue == queue) result = owner.Take(chain, sample, motion);
   });
   return result;
 }
@@ -571,6 +581,7 @@ inline void Events(bool install, bool source = false, [[maybe_unused]] bool diag
 #else
   if (install && !source) return;
 #endif
+  if (install ? source : source_enabled) core::CameraEvents<internal::CAMERA_OWNER>::Events(install);
   enabled = install;
   source_enabled = install && source;
 #define NR_DEPTH10_EVENT(event, callback) \

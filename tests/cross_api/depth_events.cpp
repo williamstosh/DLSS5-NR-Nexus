@@ -1,5 +1,6 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include "../../bridge/official_dx11/depth_events.hpp"
+#include "../../bridge/scene_camera_vs.hpp"
 #pragma warning(push)
 #pragma warning(disable : 4100)  // Shared device stubs name their unused arguments.
 #include "../vulkan_test_api_stubs.hpp"
@@ -311,9 +312,68 @@ void Takeover(HMODULE host) {
             && !a.context.notified && a.context.calls == 2 && !a.input.reads && a.Balanced() && b.Balanced()
             && detail::owner_lease && detail::host_lease, "early unload keeps only pass-through");
 }
+void SceneCamera() {
+  namespace camera = renodx::addons::dlss5::bridge::camera_vs;
+  camera::Observer observer;
+  const api::resource cb{0x1000};
+  std::array<float, 128> bytes{};
+  const api::resource_desc desc{sizeof(bytes), api::memory_heap::gpu_only, api::resource_usage::constant_buffer};
+  const api::subresource_data initial{.data = bytes.data()};
+  api::buffer_range range{cb, 256, 256};
+  const api::descriptor_table_update vs{
+      .binding = 1, .count = 1, .type = api::descriptor_type::constant_buffer, .descriptors = &range};
+  const auto draw = [&] {
+    camera::Tally draws{};
+    observer.Draw(draws, 640, 360);
+    return draws;
+  };
+  const auto empty = [&](const camera::Tally& draws) {
+    return observer.Pick(draws).world_to_clip == std::array<double, 16>{};
+  };
+
+  // A different valid camera before the D3D11.1 bound range must not participate.
+  constexpr float fx = 0.5625f;
+  constexpr float jitter = 0.5f / 640;
+  const std::array<float, 16> vp{fx, 0, jitter, -fx - jitter * 0.5f,
+                                 0, 1, 0, 0, 0, 0, 0, 0.125f, 0, 0, 1, -0.5f};
+  std::copy(vp.begin(), vp.end(), bytes.begin());
+  bytes[3] -= fx;
+  std::copy(vp.begin(), vp.end(), bytes.begin() + 64);
+  observer.Init(cb, desc, &initial);
+  Check(empty(draw()), "an uploaded camera alone did not draw");
+  observer.Bind(vs);
+  const auto first = draw();
+  const auto sealed = observer.Pick(first);
+  const auto& a = sealed.world_to_clip;
+  Check(a[0] == fx && a[2] == 0 && std::abs(a[3] + fx) < 1e-6 && a[11] == 0.125 && a[14] == 1,
+        "de-jittered row-major device-depth camera in the bound range");
+  bytes[64 + 3] -= fx;
+  observer.Update(cb, 256, 256, bytes.data() + 64);
+  Check(empty(first) && std::abs(observer.Pick(draw()).world_to_clip[3] + 2 * fx) < 1e-6
+            && std::abs(a[3] + fx) < 1e-6,
+        "new upload updates the learned position without changing a pre-clear seal");
+  const auto mapped = draw();
+  observer.Invalidate(cb);
+  Check(empty(mapped) && empty(draw()), "write mapping invalidates even a previously bound camera");
+
+  // DX10/11 whole-buffer bindings and adjacent V + P in a single CPU upload.
+  observer.Unknown();
+  const std::array<float, 32> pair{1, 0, 0, 2, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+                                  fx, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1.1f, -0.9f, 0, 0, 1, 0};
+  observer.Update(cb, 0, sizeof(pair), pair.data());
+  Check(empty(draw()), "lost context clears bindings");
+  range = {cb};
+  observer.Bind(vs);
+  const auto current = draw();
+  Check(observer.Pick(current).world_to_clip[3] == 2 * fx, "known size survives context loss, V then P");
+  observer.Destroy(cb);
+  observer.Init(cb, desc, &initial);
+  Check(empty(current) && empty(draw()), "reused resource identity cannot revive a binding or a draw");
+}
 }  // namespace
 
 int main() {
+  SceneCamera();
   const auto host = GetModuleHandleW(nullptr);
   Refusal(host);
   Lifecycle(host);

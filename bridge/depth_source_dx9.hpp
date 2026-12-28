@@ -12,12 +12,15 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <cstring>
 #include <iterator>
 #include <memory>
 #include <new>
 #include <span>
 #include <utility>
+
+#include "scene_camera.hpp"
 
 namespace renodx::addons::dlss5::bridge::depth9 {
 
@@ -29,6 +32,7 @@ struct Ready {
   uint64_t generation = 0;
   bool reversed = false;
   float min_depth = 0.f, max_depth = 1.f;
+  std::optional<SceneCamera> camera;
   int64_t source_qpc = 0;
   uint64_t route_generation = 0, sequence = 0;
 };
@@ -299,7 +303,8 @@ class Converter {
     if (FAILED(restored) || FAILED(hr)) return fail(FAILED(restored) ? restored : hr);
     error_ = S_OK;
     return {.texture = plane.opened_.Get(), .format = plane.format_, .generation = source.generation,
-            .reversed = source.reversed, .min_depth = source.min_depth, .max_depth = source.max_depth};
+            .reversed = source.reversed, .min_depth = source.min_depth, .max_depth = source.max_depth,
+            .camera = source.camera};
   }
 };
 

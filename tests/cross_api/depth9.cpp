@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string_view>
 
 namespace {
@@ -23,6 +24,7 @@ struct Candidate {
   uint64_t generation = 0;
   bool reversed = false;
   float min_depth = 0, max_depth = 1;
+  std::optional<SceneCamera> camera;
   explicit operator bool() const { return texture && generation; }
 };
 

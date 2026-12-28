@@ -9,15 +9,20 @@
 #include <wrl/client.h>
 #include <reshade.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+
+#include "scene_camera.hpp"
 
 namespace renodx::addons::dlss5::bridge::depth9 {
 namespace api = reshade::api;
@@ -29,6 +34,7 @@ struct Candidate {
   bool reversed = false;
   float min_depth = 0.f;
   float max_depth = 1.f;
+  std::optional<SceneCamera> camera;
   explicit operator bool() const noexcept { return texture && generation; }
 };
 
@@ -56,6 +62,7 @@ struct Target {
   uint64_t color = 0;
   UINT width = 0;
   UINT height = 0;
+  bool motion = false;
 };
 
 enum class Write { NONE, FORWARD, REVERSED, UNKNOWN };
@@ -264,6 +271,39 @@ inline ComPtr<IDirect3DTexture9> Bound(IDirect3DDevice9* native, Target target, 
   return texture;
 }
 
+struct CameraSample {
+  SceneCamera camera;
+  uint32_t vertices = 0;
+};
+
+struct FrameCameras {
+  std::array<CameraSample, 6> samples{};
+  uint32_t count = 0;
+
+  std::optional<SceneCamera> Main() const noexcept {
+    const auto same_matrix = [](const auto& a, const auto& b) {
+      for (size_t i = 0; i < a.size(); ++i) {
+        if (std::abs(a[i] - b[i]) > 1.e-6f * (1.f + std::abs(a[i]))) return false;
+      }
+      return true;
+    };
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < count; ++i) total += samples[i].vertices;
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto& candidate = samples[i].camera;
+      uint64_t support = 0;
+      for (uint32_t j = 0; j < count; ++j) {
+        const auto& other = samples[j].camera;
+        if (same_matrix(candidate.view, other.view) && same_matrix(candidate.projection, other.projection)) {
+          support += samples[j].vertices;
+        }
+      }
+      if (support > total - support) return candidate;
+    }
+    return {};
+  }
+};
+
 struct Frame {
   Target target;
   uint64_t view = 0;
@@ -272,6 +312,7 @@ struct Frame {
   bool reversed = false;
   bool written = false;
   bool invalid = false;
+  uint32_t camera_draws = 0, largest_camera_sample = 0, extra_camera_samples = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool clear_seen = false;
 #endif
@@ -294,6 +335,18 @@ struct Frame {
     if (thread != GetCurrentThreadId() || state != (reversed ? Write::REVERSED : Write::FORWARD)) invalid = true;
     else written = true;
   }
+  bool ProbeCamera(uint32_t vertices) noexcept {
+    ++camera_draws;
+    // Sample early and across the scene. Reserve two extra samples for
+    // unusually large later draws, with no shader or matrix reads otherwise.
+    const bool scheduled = camera_draws == 1 || camera_draws == 8 || camera_draws == 64 || camera_draws == 512;
+    if (!scheduled) {
+      if (extra_camera_samples == 2 || vertices / 2 <= largest_camera_sample) return false;
+      ++extra_camera_samples;
+    }
+    largest_camera_sample = std::max(largest_camera_sample, vertices);
+    return true;
+  }
   void Bind(uint64_t rt, uint64_t ds) noexcept {
     if (view && (rt != target.color || ds != view)) invalid = true;
   }
@@ -309,6 +362,7 @@ struct Owner {
   api::command_list* list = nullptr;
   std::unordered_set<api::swapchain*> chains;
   Frame frame;
+  FrameCameras cameras;
 #if defined(NR_NEXUS_DEV_CONTROL)
   BoundReport bound_report;
 #endif
@@ -324,6 +378,7 @@ struct Owner {
   void Stop() noexcept {
     ticket = texture = generation = 0;
     frame = {};
+    cameras = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
     bound_report = {};
 #endif
@@ -342,6 +397,7 @@ struct Owner {
       return;
     }
     frame = {next};
+    cameras = {};
     next = {};
     active = true;
   }
@@ -479,14 +535,18 @@ void Sample(api::command_list* list, bool clear, Read read
     owner.reading = true;
   });
   if (!ticket) return;
+  std::optional<CameraSample> camera;
   auto* native = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
-  if (native) read(native, &frame);
+  if (native) read(native, &frame, &camera);
   else frame.invalid = true;
   With(device, [&](Owner& owner) {
     if (owner.ticket != ticket || !owner.reading) return;
     owner.reading = false;
     if (!owner.frame.invalid) {
       owner.frame = frame;
+      if (camera && owner.cameras.count < owner.cameras.samples.size()) {
+        owner.cameras.samples[owner.cameras.count++] = *camera;
+      }
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (probe) {
         owner.bound_report.Add(*probe, ticket, GetTickCount64());
@@ -502,7 +562,7 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
 #if defined(NR_NEXUS_DEV_CONTROL)
   BoundProbe probe;
 #endif
-  Sample(list, true, [&](IDirect3DDevice9* native, Frame* frame) {
+  Sample(list, true, [&](IDirect3DDevice9* native, Frame* frame, std::optional<CameraSample>*) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     frame->clear_seen = true;
 #endif
@@ -529,8 +589,59 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
 
 inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) noexcept {
   if (vertices && instances) {
-    Sample(list, false, [](IDirect3DDevice9* native, Frame* frame) {
-      frame->Draw(ObserveWrite(native, frame->target));
+    Sample(list, false, [vertices](IDirect3DDevice9* native, Frame* frame, std::optional<CameraSample>* camera) {
+      const auto state = ObserveWrite(native, frame->target);
+      frame->Draw(state);
+      if (!frame->target.motion || frame->invalid || state == Write::NONE || !frame->ProbeCamera(vertices)) return;
+
+      ComPtr<IDirect3DVertexShader9> shader;
+      if (FAILED(native->GetVertexShader(&shader)) || shader) return;
+      DWORD fvf = 0;
+      if (SUCCEEDED(native->GetFVF(&fvf)) && fvf) {
+        switch (fvf & D3DFVF_POSITION_MASK) {
+          case D3DFVF_XYZ:
+          case D3DFVF_XYZB1:
+          case D3DFVF_XYZB2:
+          case D3DFVF_XYZB3:
+          case D3DFVF_XYZB4:
+          case D3DFVF_XYZB5: break;
+          default: return;  // XYZRHW is already transformed.
+        }
+      } else {
+        ComPtr<IDirect3DVertexDeclaration9> declaration;
+        std::array<D3DVERTEXELEMENT9, MAXD3DDECLLENGTH + 1> elements{};
+        UINT count = static_cast<UINT>(elements.size());
+        if (FAILED(native->GetVertexDeclaration(&declaration)) || !declaration
+            || FAILED(declaration->GetDeclaration(elements.data(), &count))
+            || count == 0 || count > elements.size() || elements[count - 1].Stream != 0xff) return;
+        bool object_position = false;
+        for (UINT i = 0; i + 1 < count; ++i) {
+          const auto& element = elements[i];
+          if (element.Usage == D3DDECLUSAGE_POSITIONT) return;
+          object_position |= element.Usage == D3DDECLUSAGE_POSITION && element.UsageIndex == 0
+              && element.Type == D3DDECLTYPE_FLOAT3 && element.Method == D3DDECLMETHOD_DEFAULT;
+        }
+        if (!object_position) return;
+      }
+
+      D3DMATRIX view{}, projection{};
+      if (FAILED(native->GetTransform(D3DTS_VIEW, &view))
+          || FAILED(native->GetTransform(D3DTS_PROJECTION, &projection))) return;
+      // A perspective scene camera has depth that changes with clip W.
+      // The sign of P43 is the near-one convention of the original depth.
+      if (view._14 != 0.f || view._24 != 0.f || view._34 != 0.f || view._44 != 1.f
+          || projection._34 == 0.f || projection._44 != 0.f || projection._43 == 0.f
+          || (projection._43 > 0.f) != frame->reversed
+          || projection._11 == 0.f || projection._22 == 0.f) return;
+      CameraSample measured{.vertices = vertices};
+      static_assert(sizeof(view) == sizeof(measured.camera.view));
+      std::memcpy(measured.camera.view.data(), &view, sizeof(view));
+      std::memcpy(measured.camera.projection.data(), &projection, sizeof(projection));
+      const auto finite = [](float value) { return std::isfinite(value); };
+      if (std::ranges::all_of(measured.camera.view, finite)
+          && std::ranges::all_of(measured.camera.projection, finite)) {
+        *camera = measured;
+      }
     });
   }
   return false;
@@ -605,7 +716,7 @@ class PresentScope {
     });
   }
 
-  Candidate GetCandidate(UINT width, UINT height) noexcept {
+  Candidate GetCandidate(UINT width, UINT height, bool motion = false) noexcept {
     const auto reject = [&](SelectionResult reason) -> Candidate {
 #if defined(NR_NEXUS_DEV_CONTROL)
       selection_ = reason;
@@ -622,7 +733,7 @@ class PresentScope {
     if (!native || FAILED(native->QueryInterface(IID_PPV_ARGS(&ex))) || !ex
         || FAILED(native->GetCreationParameters(&params)) || (params.BehaviorFlags & D3DCREATE_PUREDEVICE))
       return reject(SelectionResult::UNSUPPORTED_DEVICE);
-    const internal::Target next{chain_->get_current_back_buffer().handle, width, height};
+    const internal::Target next{chain_->get_current_back_buffer().handle, width, height, motion};
     if (!next.color) return reject(SelectionResult::SOURCE_CHANGED);
     internal::Frame frame;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -657,6 +768,7 @@ class PresentScope {
     auto texture = internal::Bound(native, next, frame.view);
     if (!texture || reinterpret_cast<uintptr_t>(texture.Get()) != frame.texture) return reject(SelectionResult::BORROW_FAILED);
     uint64_t generation = 0;
+    std::optional<SceneCamera> camera;
     internal::With(device_, [&](internal::Owner& owner) {
       if (owner.ticket != ticket || !owner.frame.Ready(next)) return;
       if (owner.texture != frame.texture) {
@@ -664,12 +776,13 @@ class PresentScope {
         owner.generation = internal::Next();
       }
       generation = owner.generation;
+      camera = owner.cameras.Main();
     });
     if (!generation) return reject(SelectionResult::BORROW_FAILED);
 #if defined(NR_NEXUS_DEV_CONTROL)
     selection_ = SelectionResult::BORROWED;
 #endif
-    return {std::move(texture), generation, frame.reversed};
+    return {.texture = std::move(texture), .generation = generation, .reversed = frame.reversed, .camera = camera};
   }
 };
 

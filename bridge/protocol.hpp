@@ -19,12 +19,13 @@
 #include "capture.hpp"
 #include "fullscreen_mode.hpp"
 #include "memory.hpp"
+#include "scene_camera.hpp"
 #include "source_tuning.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
 inline constexpr uint32_t WIRE_MAGIC = 0x4258524e;  // NRXB
-inline constexpr uint32_t WIRE_VERSION = 8;
+inline constexpr uint32_t WIRE_VERSION = 9;
 
 enum class DepthDemand : LONG { NONE = 0, AUTO = 1, FLOAT32 = 2 };
 
@@ -79,6 +80,7 @@ struct DepthFrame {
   uint8_t reversed = 0;
   uint8_t before_clear = 0;
   uint16_t reserved = 0;
+  SceneProjection camera;
 };
 
 struct Frame {
@@ -156,7 +158,8 @@ struct alignas(64) Session {
   // slot. An older asynchronous copy must never count as the latest image.
   alignas(8) volatile LONG64 source_sequence = 0;
   volatile LONG depth_requested = 0;
-  std::array<uint32_t, 3> padding{};
+  volatile LONG camera_requested = 0;
+  std::array<uint32_t, 2> padding{};
   volatile LONG attempted = 0;
   volatile LONG submitted = 0;
   volatile LONG busy = 0;
@@ -188,13 +191,13 @@ struct alignas(64) Session {
 
 static_assert(sizeof(NR_NEXUS_VERSION) <= sizeof(Route::product));
 static_assert(sizeof(HdrMetadata) == 32 && offsetof(HdrMetadata, value) == 4);
-static_assert(sizeof(DepthFrame) == 24 && offsetof(DepthFrame, before_clear) == 21 && offsetof(Frame, depth) == 80);
-static_assert(sizeof(Frame) == 104 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 128);
+static_assert(sizeof(DepthFrame) == 152 && offsetof(DepthFrame, camera) == 24 && offsetof(DepthFrame, before_clear) == 21 && offsetof(Frame, depth) == 80);
+static_assert(sizeof(Frame) == 232 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 256);
 static_assert(std::is_standard_layout_v<Session> && std::is_trivially_copyable_v<Session>);
 static_assert(sizeof(Route) == 256 && offsetof(Session, status) == 264 && offsetof(Session, attempted) == 320);
 static_assert(offsetof(Session, fullscreen) == 256);
 static_assert(offsetof(Session, source_sequence) == 296 && offsetof(Session, depth_requested) == 304);
-static_assert(offsetof(Session, slots) == 384 && offsetof(Session, source_tuning) == 768 && sizeof(Session) == 960);
+static_assert(offsetof(Session, slots) == 384 && offsetof(Session, source_tuning) == 1152 && sizeof(Session) == 1344);
 
 inline int64_t Counter() {
   LARGE_INTEGER now{};

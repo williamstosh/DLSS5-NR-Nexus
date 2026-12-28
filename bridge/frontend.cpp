@@ -417,7 +417,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               }
             }
             auto frame = writer->Record(channel, index, device, immediate, candidate, mode, demand);
-            if (!frame.texture) output->depth_transfer.Failed(channel.session->route.generation);
+            if (frame.texture) frame.camera = candidate.camera;
+            else output->depth_transfer.Failed(channel.session->route.generation);
             return frame;
           });
     };
@@ -442,7 +443,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               const auto ticket = sink.GetDepthTicket(captured_qpc);
               if (!ticket.sequence) return {};
               const auto* page = sink.State();
-              const auto candidate = depth9_scope.GetCandidate(page->route.width, page->route.height);
+              const auto candidate = depth9_scope.GetCandidate(page->route.width, page->route.height, sink.RequestedCamera());
               auto result = output->dx9.Depth().Convert(device, relay, plane, candidate,
                   source_depth_dx9 == 2 || sink.RequestedDepth() == bridge::DepthDemand::FLOAT32, __bridge_depth_sm3_ps);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -475,7 +476,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               bridge::depth11::Candidate candidate;
               if (depth && sink.RequestedDepth() != bridge::DepthDemand::NONE
                   && output->depth_transfer.Ready(sink.State()->route.generation, depth->plan)) {
-                candidate = bridge::depth10::GetCandidate(queue, chain, *depth);
+                candidate = bridge::depth10::GetCandidate(queue, chain, *depth, sink.RequestedCamera());
               }
               return submit_current(immediate, image, candidate, source_depth_dx10);
             });
@@ -511,7 +512,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
           }
           if (observing) {
             candidate = bridge::depth11::GetCandidate(queue, chain, *depth, bridge::DepthSend11::Capture,
-                                                       sink.State()->route.generation);
+                                                       sink.State()->route.generation, sink.RequestedCamera());
           }
         }
         accepted = submit_current(immediate, static_cast<ID3D11Texture2D*>(resource), candidate, source_depth_dx11);

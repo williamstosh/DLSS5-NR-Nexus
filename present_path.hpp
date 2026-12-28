@@ -881,23 +881,42 @@ struct OrdinaryRecordingFace {
 enum class PresentSrChoice : uint8_t { OFF, UNSUPPORTED_RATIO, GAME_SR, GAME_TEMPORAL, COLOR_UNAVAILABLE, DLAA };
 
 // The Bridge publishes one optional depth offer for the application
-// Present. Keep only its key here. The actual read is ordered by the
-// existing guide submission, independently of any SR or FG feature.
+// Present. Keep the key and copied camera data, never a borrowed image.
+// The shared guide submission owns GPU ordering and the release point.
 struct CarrierDepth12 {
   bridge::DepthKey key;
+  bridge::CameraHistory cameras;
+  std::optional<temporal_backend::SceneMotionDx12> motion;
 
   bool Request(const bridge::SourceIdentity& source, IUnknown* chain, IUnknown* color,
-               ID3D12CommandQueue* queue, ID3D12Device* device, uint32_t width, uint32_t height) {
+               ID3D12CommandQueue* queue, ID3D12Device* device, uint32_t width, uint32_t height,
+               const temporal_guides::Pair* pair = nullptr) {
     const bridge::DepthKey current{source.generation, source.sequence, source.display_epoch};
-    auto* offer = bridge::CurrentDepth(current);
+    bridge::SceneDelivery* scene = nullptr;
+    auto* offer = bridge::CurrentDepth(current, pair ? &scene : nullptr);
     if (!offer || !offer->Request(source, chain, color, queue, device, width, height,
                                    renodx::utils::directx::SameNativeObject)) return false;
     key = current;
+    motion.reset();
+    if (scene && pair) {
+      scene->camera_requested = true;
+      temporal_backend::SceneMotionDx12 next{};
+      if (cameras.Advance(scene->camera, offer->history.reversed != 0, pair->current.source.sequence,
+                          pair->continuous ? pair->previous.source.sequence : 0, next.camera)) {
+        motion = next;
+      }
+    } else {
+      cameras = {};
+    }
     return true;
   }
 
+  const temporal_backend::SceneMotionDx12* Motion(bool selected) const {
+    return selected && motion ? &*motion : nullptr;
+  }
+
   bridge::DepthDelivery* Current() const {
-    return key.sequence && scene_feed::Enabled() ? bridge::CurrentDepth(key) : nullptr;
+    return key.sequence ? bridge::CurrentDepth(key) : nullptr;
   }
 };
 
@@ -7332,7 +7351,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     const bool allow_estimate_source = mixed || !same_attempt || owner->second.AllowsSceneEstimation();
     const bool normalize_only = native_only || !allow_estimate_source || !estimation;
     temporal_backend::client::GuideSubmission::NativeStates shader_read_states;
-    if (!separate_flow) shader_read_states.BindCarrier(carrier, source_frame);
+    const bool carrier_bound = !separate_flow && shader_read_states.BindCarrier(carrier, source_frame);
     const bool raw_tags = sl_guides && sl_guides->BindStates(shader_read_states, source_frame.native_motion,
                                                            source_frame.native_depth);
     const bool ordered_source = !mixed && !base_frame && queue != nullptr && same_attempt
@@ -7360,7 +7379,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               nullptr, 0, nullptr, nvof, target.temporal_xefg_camera && !separate_flow ? &kStandaloneCameraShader : nullptr,
               nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy,
               false, false, normalize_only, (normalize_only || raw_tags || shader_read_states.carrier) ? &shader_read_states : nullptr,
-              nullptr, false, depth_input)) {
+              nullptr, false, depth_input, false, stream.carrier_depth12.Motion(carrier_bound))) {
         depth_turn.Release();
         if (depth_input) {
           if (stream.ordinary_depth_owner) stream.PublishOrdinaryDepth12(stream.temporal_nr_guides);

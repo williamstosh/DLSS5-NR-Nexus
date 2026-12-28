@@ -106,8 +106,7 @@ struct DepthImport {
     view.history = {frame.resource_generation, frame.format, frame.reversed, frame.before_clear};
   }
 
-  // A discarded list has no reader. The normal path reuses VideoOutput's
-  // submission fence. Only a missing/failed receipt needs another queue point.
+  // Only a missing or failed guide submission receipt needs a separate queue point.
   void Submitted(DepthDelivery& view) noexcept {
     if (!view.value) return;
     point = view.value;
@@ -766,20 +765,23 @@ int Run(Session* session) {
       return result;
     };
     if (route.depth_enabled && !redraw) {
-      DepthDelivery view{
+      SceneDelivery scene{.depth = {
           .key = {identity.generation, identity.sequence, identity.display_epoch},
           .application = chain.Get(), .application_color = copy.back_buffer.Get(),
-          .queue = queue.Get(), .device = device.Get(), .width = route.width, .height = route.height};
+          .queue = queue.Get(), .device = device.Get(), .width = route.width, .height = route.height}};
+      auto& view = scene.depth;
       // A queued image may predate a hot disable or a failed import.
       if (!editing && frame.depth.texture && session->depth_requested != static_cast<LONG>(DepthDemand::NONE)) {
         input.depth.Offer(device.Get(), route, frame.depth, view, depth_plan, selected, now, depth_support, depth_report);
+        if (view.image) scene.camera = frame.depth.camera;
       }
       hr = direct_writer.Submit(addon, chain.Get(), identity, [&] {
-        const DepthScope scope(view);
+        const DepthScope scope(scene);
         return present();
       });
       input.depth.Submitted(view);
       const auto demand = depth_plan.Demand(view.requested, now, depth_support, depth_report);
+      InterlockedExchange(&session->camera_requested, scene.camera_requested && demand != DepthDemand::NONE);
       InterlockedExchange(&session->depth_requested, static_cast<LONG>(demand));
     } else {
       hr = direct_writer.Submit(addon, chain.Get(), identity, present);

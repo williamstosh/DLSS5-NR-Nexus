@@ -9,12 +9,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 #include <thread>
 
 namespace {
-namespace depth = renodx::addons::dlss5::bridge::depth9;
+namespace bridge = renodx::addons::dlss5::bridge;
+namespace depth = bridge::depth9;
 namespace api = reshade::api;
 using Event = reshade::addon_event;
 std::map<Event, void*> callbacks;
@@ -40,11 +42,12 @@ struct Face {
   ULONG references = 1;
   uint64_t Id() const { return reinterpret_cast<uintptr_t>(this); }
 };
-void* device_table[77]{};
+void* device_table[94]{};
+void* declaration_table[5]{};
 void* surface_table[13]{};
 void* texture_table[19]{};
 Face native_face{device_table}, foreign_face{device_table}, color{surface_table}, offscreen{surface_table},
-    surface{surface_table}, texture{texture_table};
+    surface{surface_table}, texture{texture_table}, declaration{declaration_table}, vertex_shader{declaration_table};
 
 struct Scene {
   D3DSURFACE_DESC desc{depth::internal::INTZ, D3DRTYPE_SURFACE, D3DUSAGE_DEPTHSTENCIL,
@@ -57,6 +60,10 @@ struct Scene {
   unsigned color_desc_reads = 0;
   UINT levels = 1;
   unsigned reads = 0;
+  unsigned camera_queries = 0, transform_queries = 0;
+  DWORD fvf = D3DFVF_XYZ;
+  bool programmable = false, transformed_declaration = false;
+  float view_x = 1.25f, projection_z = -.5f;
 } scene;
 
 ULONG STDMETHODCALLTYPE Add(Face* face) { return ++face->references; }
@@ -115,6 +122,44 @@ HRESULT STDMETHODCALLTYPE State(Face*, D3DRENDERSTATETYPE state, DWORD* value) {
   }
   return S_OK;
 }
+HRESULT STDMETHODCALLTYPE VertexShader(Face*, Face** shader) {
+  ++scene.camera_queries;
+  *shader = nullptr;
+  return scene.programmable ? Borrow(&vertex_shader, shader) : S_OK;
+}
+HRESULT STDMETHODCALLTYPE VertexFormat(Face*, DWORD* fvf) {
+  *fvf = scene.fvf;
+  return S_OK;
+}
+HRESULT STDMETHODCALLTYPE VertexDeclaration(Face*, Face** value) {
+  return Borrow(&declaration, value);
+}
+HRESULT STDMETHODCALLTYPE GetDeclaration(Face*, D3DVERTEXELEMENT9* elements, UINT* count) {
+  if (!elements || *count < 2) return D3DERR_INVALIDCALL;
+  elements[0] = {0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT,
+                 static_cast<BYTE>(scene.transformed_declaration ? D3DDECLUSAGE_POSITIONT : D3DDECLUSAGE_POSITION), 0};
+  elements[1] = D3DDECL_END();
+  *count = 2;
+  return S_OK;
+}
+HRESULT STDMETHODCALLTYPE Transform(Face*, D3DTRANSFORMSTATETYPE kind, D3DMATRIX* matrix) {
+  ++scene.transform_queries;
+  *matrix = {};
+  if (kind == D3DTS_VIEW) {
+    matrix->_11 = matrix->_22 = matrix->_33 = matrix->_44 = 1.f;
+    matrix->_41 = scene.view_x;
+    return S_OK;
+  }
+  if (kind == D3DTS_PROJECTION) {
+    matrix->_11 = 1.25f;
+    matrix->_22 = 2.5f;
+    matrix->_33 = matrix->_34 = 1.f;
+    matrix->_43 = scene.projection_z;
+    return S_OK;
+  }
+  return D3DERR_INVALIDCALL;
+}
+
 HRESULT STDMETHODCALLTYPE Describe(Face* face, D3DSURFACE_DESC* desc) {
   *desc = scene.desc;
   if (face == &surface && scene.depth_desc_fails) return D3DERR_INVALIDCALL;
@@ -139,7 +184,7 @@ HRESULT STDMETHODCALLTYPE Level(Face*, UINT level, Face** result) {
 }
 
 void Methods() {
-  for (auto* table : {device_table, texture_table, surface_table}) {
+  for (auto* table : {device_table, texture_table, surface_table, declaration_table}) {
     table[0] = reinterpret_cast<void*>(&Query);
     table[1] = reinterpret_cast<void*>(&Add);
     table[2] = reinterpret_cast<void*>(&Release);
@@ -149,9 +194,14 @@ void Methods() {
   device_table[9] = reinterpret_cast<void*>(&Creation);
   device_table[38] = reinterpret_cast<void*>(&Target);
   device_table[40] = reinterpret_cast<void*>(&Bound);
+  device_table[45] = reinterpret_cast<void*>(&Transform);
   device_table[48] = reinterpret_cast<void*>(&Viewport);
   device_table[58] = reinterpret_cast<void*>(&State);
   device_table[76] = reinterpret_cast<void*>(&Scissor);
+  device_table[88] = reinterpret_cast<void*>(&VertexDeclaration);
+  device_table[90] = reinterpret_cast<void*>(&VertexFormat);
+  device_table[93] = reinterpret_cast<void*>(&VertexShader);
+  declaration_table[4] = reinterpret_cast<void*>(&GetDeclaration);
   surface_table[11] = reinterpret_cast<void*>(&Container);
   surface_table[12] = reinterpret_cast<void*>(&Describe);
   texture_table[13] = reinterpret_cast<void*>(&Levels);
@@ -201,16 +251,18 @@ void Clear(float value = 1.f, uint32_t count = 0) {
   Check(!Callback<Event::clear_depth_stencil_view>()(&commands, {surface.Id()}, &value, nullptr, count, nullptr),
         "never consume clear");
 }
-void Draw() {
-  Check(!Callback<Event::draw>()(&commands, 3, 1, 0, 0), "never consume draw");
+void Draw(uint32_t vertices = 3) {
+  Check(!Callback<Event::draw>()(&commands, vertices, 1, 0, 0), "never consume draw");
 }
-uint64_t Present(bool expect, bool reversed = false, bool demand = true) {
+uint64_t Present(bool expect, bool reversed = false, bool demand = true,
+                 std::optional<bridge::SceneCamera>* camera = nullptr) {
   uint64_t generation = 0;
   {
     depth::PresentScope scope;
     scope.Begin(&queue, &chain);
-    const auto candidate = demand ? scope.GetCandidate(1280, 720) : depth::Candidate{};
+    const auto candidate = demand ? scope.GetCandidate(1280, 720, camera != nullptr) : depth::Candidate{};
     Check(bool(candidate) == expect, "unexpected depth selection");
+    if (camera) *camera = candidate.camera;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (demand) {
       Check((scope.Selection() == depth::SelectionResult::BORROWED) == expect,
@@ -226,7 +278,8 @@ uint64_t Present(bool expect, bool reversed = false, bool demand = true) {
   }
   Callback<Event::finish_present>()(&queue, &chain);
   Check(native_face.references == 1 && foreign_face.references == 1 && color.references == 1
-            && offscreen.references == 1 && surface.references == 1 && texture.references == 1, "references escaped the frame");
+            && offscreen.references == 1 && surface.references == 1 && texture.references == 1
+            && declaration.references == 1 && vertex_shader.references == 1, "references escaped the frame");
   return generation;
 }
 }  // namespace
@@ -341,7 +394,73 @@ int main() {
   Clear(0.f);
   scene.compare = D3DCMP_GREATER;
   Check(!Callback<Event::draw_indexed>()(&commands, 3, 1, 0, 0, 0), "never consume indexed draw");
-  Check(Present(true, true) == generation, "stable generation");
+  std::optional<bridge::SceneCamera> camera;
+  Check(Present(true, true, true, &camera) == generation && !scene.camera_queries && !camera,
+        "depth-only generation is stable without probing transforms");
+
+  // SetTransform and StateBlock changes can be invisible to the public events.
+  // Vary the mock's effective values directly, as the live getters would see them.
+  scene = {};
+  Clear();
+  for (uint32_t i = 0; i < 128; ++i) Draw(600);
+  Present(true, false, true, &camera);
+  Check(camera && camera->view[12] == 1.25f && camera->projection[14] == -.5f
+            && scene.camera_queries == 3 && scene.transform_queries == 6,
+        "same camera on many depth draws is available with bounded native queries");
+
+  scene = {};
+  Clear();
+  Draw(600);
+  scene.view_x = 9.f;
+  for (uint32_t i = 1; i < 8; ++i) Draw(600);
+  Present(true, false, true, &camera);
+  Check(!camera && scene.camera_queries == 2, "equal conflicting camera samples leave depth available");
+
+  scene = {};
+  Clear();
+  Draw(80);
+  scene.view_x = 9.f;
+  Draw(1200);
+  Present(true, false, true, &camera);
+  Check(camera && camera->view[12] == 9.f, "larger sampled depth geometry identifies the primary camera");
+
+  scene = {};
+  scene.programmable = true;
+  Clear();
+  Draw();
+  Present(true, false, true, &camera);
+  Check(!camera && !scene.transform_queries, "programmable geometry cannot lend fixed transforms");
+
+  scene = {};
+  scene.fvf = D3DFVF_XYZRHW;
+  Clear();
+  Draw();
+  Present(true, false, true, &camera);
+  Check(!camera && !scene.transform_queries, "pre-transformed FVF cannot lend fixed transforms");
+
+  scene = {};
+  scene.fvf = 0;
+  scene.transformed_declaration = true;
+  Clear();
+  Draw();
+  Present(true, false, true, &camera);
+  Check(!camera && !scene.transform_queries, "POSITIONT declaration cannot lend fixed transforms");
+
+  scene = {};
+  scene.fvf = 0;
+  scene.compare = D3DCMP_GREATER;
+  scene.projection_z = .5f;
+  Clear(0.f);
+  Draw();
+  Present(true, true, true, &camera);
+  Check(camera && camera->projection[14] == .5f, "custom object-space declaration retains original reversed projection");
+
+  scene = {};
+  scene.projection_z = .5f;
+  Clear();
+  Draw();
+  Present(true, false, true, &camera);
+  Check(!camera && scene.transform_queries == 2, "projection with the wrong Z convention leaves depth available");
   Present(false);
   Draw();
   Present(false);

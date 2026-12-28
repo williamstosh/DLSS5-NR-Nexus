@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "host_shutdown.hpp"
+#include "scene_camera_vs.hpp"
 
 namespace renodx::addons::dlss5::bridge::depth11 {
 struct Raster {
@@ -196,6 +197,7 @@ struct Candidate {
   bool reversed = false;
   float min_depth = 0, max_depth = 1;
   bool snapshot = false;
+  SceneProjection camera;
   explicit operator bool() const noexcept { return texture != nullptr; }
 };
 
@@ -224,6 +226,7 @@ struct SnapshotPlan {
   uint64_t route = 0, generation = 0, view_generation = 0;
   bool attempted = false, recorded = false, failed = false;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> image;
+  SceneProjection camera;
 };
 
 // Pause the entire source path, including the copy scheduled one frame
@@ -323,6 +326,22 @@ class Observer {
   Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
   bool interrupted_ = false;
   Raster viewport_;
+  // Just one interval can own a native depth reference on this context.
+  bool sample_camera_ = false;
+  camera_vs::Tally camera_draws_;
+
+  void RequestCamera(bool enable) noexcept {
+    if (enable == sample_camera_) return;
+    sample_camera_ = enable;
+    if (enable) {
+      camera_users.fetch_add(1, std::memory_order_release);
+    } else {
+      camera.Unknown();
+      camera_draws_ = {};
+      camera_users.fetch_sub(1, std::memory_order_release);
+    }
+  }
+
   D3D11_DEPTH_STENCIL_DESC test_{TRUE, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_LESS};
 
   Target* Find(uint64_t view, bool writing) {
@@ -347,6 +366,16 @@ class Observer {
  public:
   api::command_list* immediate = nullptr;
   Observation current;
+  camera_vs::Observer camera;
+  inline static std::atomic<uint32_t> camera_users = 0;
+
+  // A skipped Present never renews the lease. Drop the shadow before the
+  // next upload, even if another device still has an active request.
+  bool ObservingCamera() noexcept {
+    if (!demand_thread_) RequestCamera(false);
+    return sample_camera_;
+  }
+
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool diagnostics = true;
 #endif
@@ -356,6 +385,7 @@ class Observer {
   Observer(const Observer&) = delete;
   Observer& operator=(const Observer&) = delete;
   ~Observer() {
+    RequestCamera(false);
     if (HostTerminating()) {
       texture_.Detach();
       plan_.image.Detach();
@@ -387,6 +417,7 @@ class Observer {
   }
 
   void DestroyResource(uint64_t id) {
+    camera.Destroy({id});
     if (auto entry = targets_.find(id); entry != targets_.end()) {
       if (entry->second.activity.writes) ++current.retired;
       if (cached_ == &entry->second) cached_ = nullptr;
@@ -399,6 +430,7 @@ class Observer {
     cached_ = nullptr;
   }
   void Overwrite(uint64_t resource, [[maybe_unused]] bool discarded = false) {
+    if (sample_camera_) camera.Invalidate({resource});
     if (const auto it = targets_.find(resource); it != targets_.end()) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       current.discards += discarded;
@@ -416,6 +448,7 @@ class Observer {
     // evidence. Require fresh bindings before trusting any later draws.
     ++current.missing;
     interrupted_ = true;
+    camera.Unknown();
     Bind(0);
     viewport_ = {};
     test_ = {};
@@ -485,6 +518,9 @@ class Observer {
       }
     }
 #endif
+    if (sample_camera_ && xy && held_.generation == target->surface.birth) {
+      camera.Draw(camera_draws_, target->surface.width, target->surface.height);
+    }
     if (xy && range) {
       activity.full = true;
     } else {
@@ -590,10 +626,14 @@ class Observer {
         }
         if (!other) {
           plan_.attempted = true;
+          // Pin the matrix with the before-clear image. Later uploads may
+          // reuse the same buffer. Two depth ranges have no single inverse.
+          if (sample_camera_ && !activity.partitioned) plan_.camera = camera.Pick(camera_draws_);
           *copy = {plan_.capture, plan_.route, held_, std::move(texture_), std::move(plan_.image)};
         }
       }
     }
+    if (sample_camera_ && held_.generation == surface.birth) camera_draws_ = {};
     const bool reset_local = bits && !rect_count && !binding.read_only && !wrong_thread
         && activity.DiscardablePrefix(binding.serial);
     activity = {.writes = activity.writes, .late_clear = activity.writes != 0, .partial = rect_count != 0,
@@ -645,6 +685,7 @@ class Observer {
   [[nodiscard]] Retired Retire(api::swapchain* chain) noexcept {
     if (!chain || chain != sealed_chain_) return {};
     sealed_chain_ = nullptr;
+    RequestCamera(false);
     demand_thread_ = 0;
     held_ = {};
     Retired old{std::move(texture_), std::move(plan_.image)};
@@ -662,6 +703,7 @@ class Observer {
     sample.texture = std::move(texture_);
     sample.plan = std::exchange(plan_, {});
     if (sealed_chain_ == chain && demand_thread_ == sample.thread) sample.receipt = held_;
+    if (!demand_thread_ || sealed_chain_ != chain) RequestCamera(false);
     sealed_chain_ = chain;
     held_ = {};
     demand_thread_ = 0;
@@ -709,17 +751,25 @@ class Observer {
         sample.activity = activity;
       }
     }
+    if (sample_camera_) {
+      if (sample.receipt.resource && sample.texture && sample.Eligible()) {
+        sample.plan.camera = camera.Pick(camera_draws_);
+      }
+      camera_draws_ = {};
+    }
     return sample;
   }
 
   // GetCandidate is the one-frame demand signal. A skipped Present does not
   // renew it, so the device never holds an unrequested source across frames.
-  Candidate Take(api::swapchain* chain, Sample& sample, Snapshot capture = nullptr, uint64_t route = 0) {
+  Candidate Take(api::swapchain* chain, Sample& sample, Snapshot capture = nullptr, uint64_t route = 0,
+                 bool motion = false) {
     if (!chain || chain != sealed_chain_ || demand_thread_ || sample.chain != chain
         || sample.context != immediate || sample.ordinal != sealed
         || sample.thread != GetCurrentThreadId() || sample.shared || sample.claimed) return {};
     sample.claimed = true;
     demand_thread_ = sample.thread;
+    RequestCamera(motion);
     plan_.route = route;
     if (capture && route && sample.Cleared() && !interrupted_ && !current.draws && current.Complete()) {
       plan_.capture = capture;
@@ -739,11 +789,76 @@ class Observer {
       plan_.image = sample.plan.image;
       sample.borrowed = true;
       return {std::move(sample.plan.image), receipt.generation, sample.cleared.reversed,
-              sample.cleared.min_depth, sample.cleared.max_depth, true};
+              sample.cleared.min_depth, sample.cleared.max_depth, true,
+              motion ? sample.plan.camera : SceneProjection{}};
     }
     if (!sample.texture || !sample.Eligible()) return {};
     sample.borrowed = true;
-    return {std::move(sample.texture), receipt.generation, sample.activity.clears == 2};
+    return {std::move(sample.texture), receipt.generation, sample.activity.clears == 2,
+            0, 1, false, motion ? sample.plan.camera : SceneProjection{}};
+  }
+};
+
+// D3D10 installs its Map callbacks at buffer creation. Register once with
+// depth export, retain only buffer extents until a consumer requests motion.
+template <auto Visit>
+struct CameraEvents {
+  static void Init(api::device* device, const api::resource_desc& desc, const api::subresource_data* data,
+                   api::resource_usage, api::resource resource) noexcept {
+    if (desc.type != api::resource_type::buffer || (desc.usage & api::resource_usage::constant_buffer) == 0) return;
+    Visit(device, nullptr, [&](Observer& owner) {
+      owner.camera.Init(resource, desc, owner.ObservingCamera() ? data : nullptr);
+    });
+  }
+
+  static bool Update(api::device* device, const void* data, api::resource dest,
+                     uint64_t offset, uint64_t size) noexcept {
+    if (!Observer::camera_users.load(std::memory_order_acquire)) return false;
+    Visit(device, nullptr, [&](Observer& owner) {
+      if (owner.ObservingCamera()) owner.camera.Update(dest, offset, size, data);
+    });
+    return false;
+  }
+
+  static void Map(api::device* device, api::resource buffer, uint64_t, uint64_t,
+                  api::map_access access, void**) noexcept {
+    if (access == api::map_access::read_only || !Observer::camera_users.load(std::memory_order_acquire)) return;
+    Visit(device, nullptr, [&](Observer& owner) {
+      if (owner.ObservingCamera()) owner.camera.Invalidate(buffer);
+    });
+  }
+
+  static bool Copy(api::command_list* list, api::resource, uint64_t, api::resource dest, uint64_t, uint64_t) noexcept {
+    if (!Observer::camera_users.load(std::memory_order_acquire)) return false;
+    Visit(list->get_device(), list, [&](Observer& owner) {
+      if (owner.ObservingCamera()) owner.camera.Invalidate(dest);
+    });
+    return false;
+  }
+
+  static void Bind(api::command_list* list, api::shader_stage stages, api::pipeline_layout, uint32_t,
+                   const api::descriptor_table_update& update) noexcept {
+    if (update.type != api::descriptor_type::constant_buffer || (stages & api::shader_stage::vertex) == 0
+        || !Observer::camera_users.load(std::memory_order_acquire)) return;
+    Visit(list->get_device(), list, [&](Observer& owner) {
+      if (owner.ObservingCamera()) owner.camera.Bind(update);
+    });
+  }
+
+  static void Events(bool install) {
+    if (install) {
+      reshade::register_event<reshade::addon_event::init_resource>(&Init);
+      reshade::register_event<reshade::addon_event::update_buffer_region>(&Update);
+      reshade::register_event<reshade::addon_event::map_buffer_region>(&Map);
+      reshade::register_event<reshade::addon_event::copy_buffer_region>(&Copy);
+      reshade::register_event<reshade::addon_event::push_descriptors>(&Bind);
+    } else {
+      reshade::unregister_event<reshade::addon_event::init_resource>(&Init);
+      reshade::unregister_event<reshade::addon_event::update_buffer_region>(&Update);
+      reshade::unregister_event<reshade::addon_event::map_buffer_region>(&Map);
+      reshade::unregister_event<reshade::addon_event::copy_buffer_region>(&Copy);
+      reshade::unregister_event<reshade::addon_event::push_descriptors>(&Bind);
+    }
   }
 };
 
@@ -783,6 +898,10 @@ void Observe(api::device* device, api::command_list* list, Callback callback) no
     ++found->second.current.missing;
   }
 }
+
+inline constexpr auto CAMERA_OWNER = [](api::device* device, api::command_list* list, auto visit) {
+  if (device->get_api() == api::device_api::d3d11) Observe(device, list, visit);
+};
 
 inline void InitQueue(api::command_queue* queue) noexcept {
   auto* device = queue->get_device();
@@ -919,7 +1038,10 @@ inline void Pipeline(api::command_list* list, api::pipeline_stage stage, api::pi
   if (pipeline.handle) {
     reinterpret_cast<ID3D11DepthStencilState*>(static_cast<uintptr_t>(pipeline.handle))->GetDesc(&state);
   }
-  Observe(device, list, [&](Observer& owner) { owner.DepthTest(state); });
+  Observe(device, list, [&](Observer& owner) {
+    if (stage == api::pipeline_stage::all) owner.camera.Unbind();
+    owner.DepthTest(state);
+  });
 }
 
 inline bool Clear(api::command_list* list, api::resource_view view, const float* depth, const uint8_t*,
@@ -968,7 +1090,10 @@ inline bool CopyRegion(api::command_list* list, api::resource source, uint32_t, 
 }
 
 inline void Secondary(api::command_list* list, api::command_list*) noexcept {
-  Observe(list->get_device(), list, [](Observer& owner) { ++owner.current.deferred; });
+  Observe(list->get_device(), list, [](Observer& owner) {
+    ++owner.current.deferred;
+    owner.camera.Unknown();
+  });
 }
 }  // namespace internal
 
@@ -982,6 +1107,7 @@ inline void Events(bool install, [[maybe_unused]] bool dev_gpu_sample = false,
 #else
   if (install && !source) return;
 #endif
+  if (install ? source : source_enabled) CameraEvents<internal::CAMERA_OWNER>::Events(install);
   enabled = install;
   source_enabled = install && source;
 #define NR_DEPTH_EVENT(event, callback)                                                       \
@@ -1066,11 +1192,11 @@ inline Sample Seal(api::command_queue* queue, api::swapchain* chain) noexcept {
 // Only call this for an explicit, active source request. It renews demand
 // for the next frame even when the current one could not be borrowed.
 inline Candidate GetCandidate(api::command_queue* queue, api::swapchain* chain, Sample& sample,
-                              Snapshot capture = nullptr, uint64_t route = 0) noexcept {
+                              Snapshot capture = nullptr, uint64_t route = 0, bool motion = false) noexcept {
   Candidate result;
   if (!source_enabled || !queue || !chain || !sample.ordinal) return result;
   internal::Observe(queue->get_device(), queue->get_immediate_command_list(), [&](Observer& owner) {
-    result = owner.Take(chain, sample, capture, route);
+    result = owner.Take(chain, sample, capture, route, motion);
   });
   return result;
 }

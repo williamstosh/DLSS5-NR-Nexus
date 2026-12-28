@@ -1734,7 +1734,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_source_pending = false;
     stream.standalone_submission.CancelStaged();
     stream.standalone_source = {};
-    stream.carrier_depth12 = {};
+    stream.carrier_depth12.key = {};
+    stream.carrier_depth12.motion.reset();
     stream.video_source = {};
     auto depth_request = std::move(stream.standalone_depth_request);
     stream.standalone_depth12 = {};
@@ -1753,6 +1754,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool discovery_changed = stream.scene_generation != discovery_generation;
     stream.scene_generation = discovery_generation;
     if (discovery_changed) {
+      stream.carrier_depth12.cameras = {};
       stream.RetireOrdinaryDepth12();
       stream.ordinary_depth_pause = 0;
       depth_request.reset();
@@ -2142,7 +2144,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     namespace camera_source = temporal_backend::standalone_camera_source;
     const auto camera_queue = camera_source::SourceIdentity(queue);
     ID3D12CommandQueue* ordinary_queue = nullptr;
-    bool discover_depth12 = api == reshade::api::device_api::d3d12 && discovery_enabled && stream.temporal_source_new
+    // Opted-in SourceDepth providers remain available without discovery.
+    const bool carrier_source = api == reshade::api::device_api::d3d12 && bridge::IsCarrierProcess();
+    bool discover_depth12 = api == reshade::api::device_api::d3d12 && (discovery_enabled || carrier_source)
+        && stream.temporal_source_new
         && !stream.temporal_source_pending && !stream.temporal_media_source.associated
         && (demand.nr || demand.fg || demand.sr_at_present || video_guides);
     if (discover_depth12) {
@@ -2150,12 +2155,15 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       renodx::utils::directx::NativeFromReShadeProxy(&direct);
       auto* image = reinterpret_cast<ID3D12Resource*>(color.handle);
       discover_depth12 = direct && !HasApplicationDepth12(stream, image, direct);
-      if (discover_depth12 && bridge::IsCarrierProcess()) {
+      if (discover_depth12 && carrier_source) {
         // The game DSV lives in the source process. Its depth travels with
         // this exact application color, including when no SR frontend exists.
         const auto source = bridge::ReadSourceIdentity();
         auto* device = reinterpret_cast<ID3D12Device*>(queue->get_device()->get_native());
-        if (source && stream.carrier_depth12.Request(*source, frontend, image, direct, device, width, height)) {
+        const bool want_camera = discovery_enabled
+            && (demand.WantsGameMotion() || (video_guides && !PreferEstimatedMotion()));
+        if (source && stream.carrier_depth12.Request(*source, frontend, image, direct, device, width, height,
+                                                    want_camera ? &stream.temporal_source.pair : nullptr)) {
           set_source();
         }
         discover_depth12 = false;
@@ -3388,7 +3396,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point,
         false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only || edited_scene || depth_only,
         carrier_depth || raw_tags || ((native_only || edited_scene || depth_only) && guide_turn) ? &shader_read_states : nullptr,
-        nullptr, false, confirmed_scene_depth, video_nr);
+        nullptr, false, confirmed_scene_depth, video_nr,
+        stream.carrier_depth12.Motion(carrier_depth && !have.motion && !force_flow));
     depth_turn.Release();
     if (sl_tags && read_point) {
       FinishApplicationTagsDx12(*sl_tags, frame, read_capture && !have.Any() ? native_guides : nullptr,

@@ -22,7 +22,7 @@
 #include <native_guide_read.hpp>
 #include <temporal_client.hpp>
 #include <temporal/nvof_stage.hpp>
-#include <third_party/mfg-unlocker/source/native/scene_feed/live_policy.h>
+#include <bridge/scene_reprojection.hpp>
 
 #include "d3d12_test_gpu.hpp"
 
@@ -357,17 +357,22 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
   backend::client::Delivery delivered;
   GuideSubmission::ReadPoint read;
   backend::FrameDx12 frame{.color = color, .source_generation = 19, .motion_to_uv_x = .5f};
-  namespace policy = ::scene_feed::live_policy;
-  policy::SceneCamera previous{}, current{};
-  previous.found = current.found = true;
-  for (unsigned i = 0; i < 16; i += 5) previous.viewProjection[i] = current.viewProjection[i] = 1.0;
-  previous.viewProjection[2] = .5;
-  previous.viewProjection[6] = -.25;
-  float original[11]{};
+  bridge::SceneProjection previous{}, current{};
+  for (unsigned i = 0; i < 16; i += 5) previous.world_to_clip[i] = current.world_to_clip[i] = 1.0;
+  previous.world_to_clip[2] = .5;
+  previous.world_to_clip[6] = -.25;
+  bridge::CameraHistory history;
   backend::SceneMotionDx12 camera;
-  Check(policy::CameraClipToPrevClip(previous, current, original)
-            && policy::MirrorCameraDepth(original, camera.camera),
-        "the owner matches a conventional projection to the near-one import");
+  Check(!history.Advance(previous, false, 7, 0, camera.camera)
+            && !history.Advance(previous, false, 10, 8, camera.camera)
+            && history.Advance(current, false, 15, 10, camera.camera),
+        "use the actual preceding base, not the preceding mailbox or a stale view");
+  backend::SceneMotionDx12 reversed;
+  Check(!history.Advance({}, true, 16, 15, reversed.camera)
+            && !history.Advance(previous, true, 17, 16, reversed.camera)
+            && history.Advance(current, true, 18, 17, reversed.camera)
+            && reversed.camera[2] == .5f && reversed.camera[6] == -.25f,
+        "missing camera interrupts only reconstruction, reverse depth is not mirrored");
   const auto send = [&](const GuideSubmission::NativeStates& inputs, const backend::SceneMotionDx12* scene = nullptr) {
     return producer.Submit(gpu.queue.Get(), frame, info.guides_shader, &delivered,
         nullptr, 0, nullptr, {}, nullptr, nullptr, {}, nullptr, &read, false, false,

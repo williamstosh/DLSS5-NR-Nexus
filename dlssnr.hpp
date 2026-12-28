@@ -195,6 +195,7 @@
 #include "hdr/truehdr.hpp"
 #include "temporal/native_dlaa_present_vulkan.hpp"
 #include "temporal_guides.hpp"
+#include "bridge/scene_reprojection.hpp"
 #include "scene_feed.hpp"
 #include "temporal/scene_depth_request_dx12.hpp"
 #include "temporal/nr_inline_dx12.hpp"

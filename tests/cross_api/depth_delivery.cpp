@@ -132,10 +132,21 @@ int main() {
                         offer.width, offer.height, SAME);
   };
   Check(!CurrentDepth(key), "outside Present");
+  {
+    SceneDelivery pair{.depth = offer};
+    pair.camera.world_to_clip[12] = .25;
+    const DepthScope scope(pair);
+    SceneDelivery* scene = nullptr;
+    Check(CurrentDepth(key, &scene) == &pair.depth && scene == &pair && scene->camera.world_to_clip[12] == .25
+              && CurrentDepth(key) == &pair.depth, "camera extension and depth-only reader share the exact offer");
+    Check(request(scene->depth, source) && !request(pair.depth, source), "one request across both ABI sizes");
+  }
   auto view = offer;
   {
     const DepthScope scope(view);
-    Check(CurrentDepth(key) == &view, "current frame lookup");
+    SceneDelivery* scene = nullptr;
+    Check(CurrentDepth(key) == &view && CurrentDepth(key, &scene) == &view && !scene,
+          "a depth-only publisher remains usable without a camera");
     Check(!NexusQueryCarrierDepthV1(sizeof(DepthDelivery) - 1, &key), "ABI size");
     Check(!CurrentDepth({14, 45, 7}) && !CurrentDepth({13, 46, 7}) && !CurrentDepth({13, 45, 8}),
           "source generation, sequence and display epoch");

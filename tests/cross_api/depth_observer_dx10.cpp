@@ -2,6 +2,7 @@
 #include "../../bridge/depth_source_dx10.hpp"
 #include "parity_receipt.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -333,8 +334,8 @@ struct Stream {
   api::swapchain* chain = reinterpret_cast<api::swapchain*>(&view.slice);
   uint64_t ticket = 0;
 
-  Stream() {
-    d::Attach(device, queue, list, 0xa100);
+  explicit Stream(bool threaded = false) {
+    d::Attach(device, queue, list, 0xa100, threaded);
     c::Retired retired;
     auto& owner = State();
     owner.Chain(chain, true, retired);
@@ -438,6 +439,61 @@ void CheckActivation() {
   }
   Require(!d::recording.load(), "destruction of last active queue closes draw gate");
   CheckUnlockedDraw(a.list);
+}
+
+void CheckCameraHandoff() {
+  Stream stream(true);
+  auto& owner = stream.State();
+  // The mock device and list are opaque identities. Exercise the same
+  // producer upload and Map callbacks without dispatching a device vtable.
+  using Events = c::CameraEvents<[](api::device* device, api::command_list* list, auto visit) {
+    d::Observe(device, list, [&](d::Owner& entry) { visit(entry.events); });
+  }>;
+  const api::resource buffer{77};
+  constexpr float FX = 1080.f / 1920.f;
+  std::array<float, 16> rows{FX, 0, 0, -FX, 0, 1, 0, 0, 0, 0, 0, .125f, 0, 0, 1, -.5f};
+  const api::resource_desc desc(sizeof(rows), api::memory_heap::gpu_only, api::resource_usage::constant_buffer);
+  const api::subresource_data initial{rows.data()};
+  Events::Init(stream.device, desc, &initial, api::resource_usage::general, buffer);
+  const auto upload = [&] {
+    Require(!Events::Update(stream.device, rows.data(), buffer, 0, UINT64_MAX), "CB upload is never replaced");
+  };
+  upload();
+  auto cold = stream.Begin();
+  Require(!owner.Take(stream.chain, cold, true) && cold.claimed, "request the next camera with depth");
+  stream.End();
+
+  const api::buffer_range range{buffer, 0, UINT64_MAX};
+  const auto render = [&] {
+    owner.Bind(stream.view.Id());
+    Hold(owner, stream.view);
+    owner.events.camera.Bind({{}, 1, 0, 1, api::descriptor_type::constant_buffer, &range});
+    stream.Draw();
+    owner.Bind(0);
+  };
+  const auto consume = [&](bool motion) {
+    std::thread(render).join();
+    auto sample = stream.Begin();
+    auto depth = owner.Take(stream.chain, sample, motion);
+    stream.End();
+    Require(depth && depth.reversed && depth.texture.Get() == &stream.view.resource.texture,
+            "worker-produced MSAA depth remains independent of camera availability");
+    return depth.camera.world_to_clip;
+  };
+
+  const std::array<double, 16> none{};
+  Require(consume(true) == none, "idle uploads do not seed an active camera");
+  upload();
+  Require(consume(true)[3] == -FX, "VS upload follows the retained worker interval");
+  rows[3] = -FX * 1.25f;
+  upload();
+  Events::Map(stream.device, buffer, 0, UINT64_MAX, api::map_access::write_discard, nullptr);
+  Require(consume(true) == none, "write-only Map invalidates the preceding CPU camera");
+  upload();
+  Require(consume(true)[3] == rows[3], "a new upload restores camera motion");
+  Require(consume(false) == none && !c::Observer::camera_users.load(), "depth-only demand retires camera reads");
+  upload();
+  Require(consume(true) == none && consume(true) == none, "resuming cannot resurrect an old camera");
 }
 
 void CheckImmediateHandoff() {
@@ -722,6 +778,7 @@ int main() {
   }
   CheckRetirement();
   CheckActivation();
+  CheckCameraHandoff();
   CheckImmediateHandoff();
   dx::source_enabled = false;
 #if defined(NR_NEXUS_DEV_CONTROL)

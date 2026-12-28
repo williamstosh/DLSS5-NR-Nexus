@@ -309,6 +309,9 @@ class Producer {
     if (request == DepthDemand::AUTO && normalized_.FullPrecision()) return DepthDemand::FLOAT32;
     return request == DepthDemand::AUTO || request == DepthDemand::FLOAT32 ? request : DepthDemand::NONE;
   }
+  bool RequestedCamera() const noexcept {
+    return channel_ && channel_->session->camera_requested != 0;
+  }
   struct DepthTicket {
     uint64_t generation = 0, sequence = 0;
   };
@@ -398,7 +401,9 @@ class Producer {
     return Submit11(immediate, color, source_qpc, [&](auto&, const Channel& channel, uint32_t index,
                                                       ID3D11Device* device, DepthDemand demand) -> DepthFrame {
       if (demand == DepthDemand::NONE || (demand == DepthDemand::FLOAT32 && depth.format != DXGI_FORMAT_R32_FLOAT)) return {};
-      return normalized_.Copy11(channel, index, device, immediate, depth.texture, depth.format, depth.generation, depth.reversed);
+      auto frame = normalized_.Copy11(channel, index, device, immediate, depth.texture, depth.format, depth.generation, depth.reversed);
+      if (frame.texture && depth.camera) frame.camera = SceneProjection::From(*depth.camera);
+      return frame;
     }, {.generation = depth.route_generation, .sequence = depth.sequence});
   }
 

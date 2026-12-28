@@ -1,0 +1,223 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <reshade_api.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <utility>
+
+#include "../third_party/mfg-unlocker/source/native/scene_feed/constant_copies.h"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
+#include "scene_camera.hpp"
+
+namespace renodx::addons::dlss5::bridge::camera_vs {
+namespace api = reshade::api;
+namespace policy = ::scene_feed::live_policy;
+
+// Adapted from MFG Unlocker 1.8.2 ReadSceneCamera/ChooseCamera (Michael
+// Robles, MIT). Only CPU uploads are readable here. Count actual VS bindings
+// in the chosen depth interval, never a pointer into the game's mapped data.
+inline constexpr uint32_t kSlots = 14;  // D3D10/11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT
+struct Tally {
+  struct Run {
+    uint64_t resource = 0, written = 0;
+    uint32_t first = 0, count = 0, draws = 0;
+  };
+  struct Slot {
+    Run current, longest;
+  };
+  std::array<Slot, kSlots> slots{};
+  uint32_t width = 0, height = 0;
+};
+
+// Per source device. All calls run under the existing depth observer lock.
+class Observer {
+  struct Buffer {
+    uint32_t bytes = 0, first = 0, end = 0;
+    uint64_t written = 0;
+  };
+  struct Binding {
+    uint64_t resource = 0;
+    const Buffer* buffer = nullptr;
+    uint32_t first = 0, end = 0;
+  };
+  struct Store {
+    ::scene_feed::ConstantCopies copies;
+    std::unordered_map<uint64_t, Buffer> buffers;
+    uint64_t invalid_through = 0;
+  };
+  std::unique_ptr<Store> store_;
+  std::array<Binding, kSlots> slots_{};
+  struct Location {
+    uint32_t slot = 0, count = 0, width = 0, height = 0;
+    policy::SceneCamera camera;
+  };
+  mutable Location known_;
+
+  static const void* Key(uint64_t id) noexcept {
+    return reinterpret_cast<const void*>(static_cast<uintptr_t>(id));
+  }
+
+  const float* Read(const Tally::Run& run) const noexcept {
+    if (!run.draws || run.written <= store_->invalid_through) return nullptr;
+    const auto it = store_->buffers.find(run.resource);
+    if (it == store_->buffers.end() || it->second.written != run.written) return nullptr;
+    const auto* copy = store_->copies.Find(Key(run.resource));
+    return copy && copy->written == run.written ? copy->values + run.first : nullptr;
+  }
+
+  const float* ReadSlot(const Tally::Slot& slot, const Tally::Run*& best) const noexcept {
+    best = &slot.current;
+    const auto* other = &slot.longest;
+    if (other->draws > best->draws) std::swap(best, other);
+    if (const auto* values = Read(*best)) return values;
+    best = other;
+    return Read(*best);
+  }
+
+  static SceneProjection Projection(const policy::SceneCamera& camera) noexcept {
+    SceneProjection result{};
+    std::copy_n(camera.viewProjection, result.world_to_clip.size(), result.world_to_clip.begin());
+    return result;
+  }
+
+ public:
+  void Unbind() noexcept { slots_ = {}; }
+
+  void Unknown() noexcept {
+    Unbind();
+    known_ = {};
+    if (store_) store_->invalid_through = store_->copies.Writes();
+  }
+
+  void Destroy(api::resource resource) noexcept {
+    if (!store_ || !store_->buffers.erase(resource.handle)) return;
+    for (auto& slot : slots_) {
+      if (slot.resource == resource.handle) slot = {};
+    }
+  }
+
+  void Init(api::resource resource, const api::resource_desc& desc, const api::subresource_data* initial) noexcept {
+    if (!resource.handle || desc.type != api::resource_type::buffer
+        || (desc.usage & api::resource_usage::constant_buffer) == api::resource_usage::undefined
+        || desc.buffer.size < 64 || desc.buffer.size > UINT32_MAX) return;
+    Destroy(resource);
+    try {
+      if (!store_) store_ = std::make_unique<Store>();
+      store_->buffers.emplace(resource.handle, Buffer{static_cast<uint32_t>(desc.buffer.size)});
+    } catch (...) {
+      return;
+    }
+    if (initial) Update(resource, 0, desc.buffer.size, initial->data);
+  }
+
+  void Invalidate(api::resource resource) noexcept {
+    if (!store_) return;
+    if (const auto it = store_->buffers.find(resource.handle); it != store_->buffers.end()) it->second.written = 0;
+  }
+
+  void Update(api::resource resource, uint64_t offset, uint64_t size, const void* data) noexcept {
+    if (!store_) return;
+    const auto it = store_->buffers.find(resource.handle);
+    if (it == store_->buffers.end()) return;
+    auto& b = it->second;
+    b.written = 0;
+    if (!data || offset >= b.bytes) return;
+    if (size == UINT64_MAX) size = b.bytes - offset;
+    if (size < 64 || size > b.bytes - offset || (offset | size) % 16) return;
+    // D3D11.1 may discard the rest. Never search an old or zero-filled
+    // prefix. Store the observed interval relative to its own start.
+    const auto floats = static_cast<uint32_t>(size / sizeof(float));
+    if (!store_->copies.Write(Key(resource.handle), floats, 0, data, floats, true)) return;
+    b.first = static_cast<uint32_t>(offset / sizeof(float));
+    b.end = b.first + (std::min)(floats, ::scene_feed::ConstantCopies::kMostFloats);
+    b.written = store_->copies.Writes();
+  }
+
+  void Bind(const api::descriptor_table_update& update) noexcept {
+    if (!store_ || update.type != api::descriptor_type::constant_buffer || update.binding >= slots_.size()) return;
+    const auto* ranges = static_cast<const api::buffer_range*>(update.descriptors);
+    for (uint32_t i = 0; i < update.count && update.binding + i < slots_.size(); ++i) {
+      auto& slot = slots_[update.binding + i];
+      slot = {};
+      if (!ranges) continue;
+      const auto& r = ranges[i];
+      const auto it = store_->buffers.find(r.buffer.handle);
+      if (it == store_->buffers.end() || r.offset >= it->second.bytes || r.offset % 16) continue;
+      const uint64_t size = (std::min)(r.size, it->second.bytes - r.offset);
+      if (size < 64 || size % 16) continue;
+      slot = {r.buffer.handle, &it->second, static_cast<uint32_t>(r.offset / 4),
+              static_cast<uint32_t>((r.offset + size) / 4)};
+    }
+  }
+
+  void Draw(Tally& tally, uint32_t width, uint32_t height) const noexcept {
+    if (!store_) return;
+    tally.width = width;
+    tally.height = height;
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+      const auto& s = slots_[i];
+      if (!s.buffer || s.buffer->written <= store_->invalid_through) continue;
+      const auto& b = *s.buffer;
+      const auto first = (std::max)(s.first, b.first);
+      const auto end = (std::min)(s.end, b.end);
+      if (end < first + 16) continue;
+      auto& slot = tally.slots[i];
+      auto& run = slot.current;
+      if (run.written != b.written || run.first != first - b.first || run.count != end - first) {
+        if (run.draws > slot.longest.draws) slot.longest = run;
+        run = {s.resource, b.written, first - b.first, end - first, 0};
+      }
+      ++run.draws;
+    }
+  }
+
+  // Search only at the same point at which the depth image is sealed.
+  SceneProjection Pick(const Tally& tally) const noexcept {
+    if (!store_ || !tally.width || !tally.height) return {};
+    const auto& held = known_.camera;
+    const Tally::Run* best = nullptr;
+    if (held.found && known_.width == tally.width && known_.height == tally.height) {
+      const auto* values = ReadSlot(tally.slots[known_.slot], best);
+      if (values && known_.count == best->count) {
+        const auto next = policy::SceneCameraAt(values, best->count, held.offset, held.columns,
+                                                tally.width, tally.height, held.form);
+        if (next.found && !next.turnOnly && (!policy::SquarePixels(held) || policy::SquarePixels(next))) {
+          known_.camera = next;
+          return Projection(next);
+        }
+      }
+    }
+    struct Seen {
+      policy::SceneCamera camera;
+      uint32_t slot, count, draws;
+    };
+    std::array<Seen, kSlots * 4> seen;
+    uint32_t n = 0;
+    for (uint32_t slot = 0; slot < kSlots; ++slot) {
+      const auto* values = ReadSlot(tally.slots[slot], best);
+      if (!values) continue;
+      policy::SceneCamera cameras[4];
+      const auto found = policy::FindSceneCameras(values, best->count, tally.width, tally.height, cameras, 4);
+      for (uint32_t i = 0; i < found; ++i) {
+        if (!cameras[i].turnOnly) seen[n++] = {cameras[i], slot, best->count, best->draws};
+      }
+    }
+    const int choice = policy::ChooseSceneCamera(n, policy::SquarePixels(held),
+        [&](uint32_t i) -> const auto& { return seen[i].camera; },
+        [&](uint32_t i) { return seen[i].draws; },
+        [&](uint32_t i) { return held.found && known_.slot == seen[i].slot && held.offset == seen[i].camera.offset
+                               && held.columns == seen[i].camera.columns && held.form == seen[i].camera.form; });
+    if (choice < 0) return {};
+    const auto& pick = seen[static_cast<uint32_t>(choice)];
+    known_ = {pick.slot, pick.count, tally.width, tally.height, pick.camera};
+    return Projection(pick.camera);
+  }
+};
+
+}  // namespace renodx::addons::dlss5::bridge::camera_vs
