@@ -118,7 +118,7 @@ void CheckOrientation(ID3D11DeviceContext* context, bool flipped) {
   context->ClearState();
 }
 
-void CheckReading(ID3D11DeviceContext* context, bool encoded) {
+void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera = false) {
   namespace policy = ::scene_feed::live_policy;
   // The second fixture exercises both partially covered edges of a group.
   const UINT WIDTH = (encoded ? 640u : 642u), HEIGHT = (encoded ? 360u : 362u);
@@ -304,7 +304,7 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
     const float y = (flipped ? -j : j);
     return SceneCameraEvidence{.continuous = true, .phase_known = known && flipped == !encoded,
                                .jitter_x = j, .jitter_y = y, .previous_jitter_x = -j, .previous_jitter_y = -y,
-                               .camera_pair = true};
+                               .camera_pair = false};
   };
   const auto active_frame = [&]() {
     ++pass.frame.sequence;
@@ -329,7 +329,7 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
   const UINT missing = HEIGHT * (encoded ? 32u : 34u);
   Check(sparse && !sparse->motion && !sparse->coverage && !sparse->discovered_motion
             && sparse->unknown_pixels == missing && sparse->native_pixels == WIDTH * HEIGHT - missing
-            && !sparse->reconstructed_pixels, "a mathematical camera cannot fill holes");
+            && !sparse->reconstructed_pixels, "phase alone cannot fill holes");
   Check(Sample<uint8_t>(context, out.coverage.Get(), 8, 32) == 0, "unwritten marker");
   if (encoded) {
     Check(Sample<uint8_t>(context, out.coverage.Get(), 64, 32) == 2, "explicit encoded zero is valid");
@@ -356,6 +356,7 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
   D3D11_QUERY_DESC stats_desc{D3D11_QUERY_PIPELINE_STATISTICS, 0};
   ComPtr<ID3D11Query> stats;
   Check(SUCCEEDED(device->CreateQuery(&stats_desc, &stats)), "compute statistics");
+  std::array<uint32_t, 2> native{}, packed_zero{};
   for (const bool reversed : {true, false}) {
     active_frame();
     if (!reversed) {
@@ -375,6 +376,11 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
     Check(context->GetData(stats.Get(), &result, sizeof(result), 0) == S_OK && result.CSInvocations == threads,
           "one combined pass for proven motion and depth");
     Check(audit.Pairs() == policy::kMinAuditPairs, "locked reading");
+    if (with_camera) {
+      const auto row = encoded ? 23u : HEIGHT - 24u;
+      native[reversed] = Sample<uint32_t>(context, out.motion.Get(), 128, row);
+      if (encoded) packed_zero[reversed] = Sample<uint32_t>(context, out.motion.Get(), 64, row);
+    }
     const auto sequence = pass.frame.sequence;
     const auto epoch = pass.frame.epoch;
     Check(!audit.Poll(wrong_context.Get(), sequence, epoch) && !audit.Poll(context, sequence, epoch + 1)
@@ -393,6 +399,49 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
                 && receipt->native_pixels == WIDTH * HEIGHT - 1, "single new hole rejects delivery");
     }
     check_state();
+  }
+  if (with_camera) {
+    // A supplied ClipToPrevClip is expressed in stored rows and raw Z.
+    // A one-pixel motion hole is filled on the GPU while all other UVs
+    // retain their decoded value. The normal probe below loses the pair.
+    const auto game_camera = [&](bool known, bool flipped) noexcept {
+      auto result = camera(known, flipped);
+      result.camera_pair = true;
+      result.clip_to_previous = {1, 0, .25f, 0, 0, 1, 0, .25f, 0, 0, 0};
+      return result;
+    };
+    for (const bool reversed : {true, false}) {
+      active_frame();
+      context->Begin(stats.Get());
+      Check(audit.Observe(context, pass, resources, &out, reversed, true, game_camera, true)
+                && out.camera_fill && out.motion && out.coverage && out.depth,
+            "real game camera completes sparse velocities before polling");
+      context->End(stats.Get());
+      const auto y = encoded ? 23u : HEIGHT - 24u;
+      Check(Sample<uint32_t>(context, out.motion.Get(), 128, y) == native[reversed]
+                && (!encoded || (Sample<uint8_t>(context, out.coverage.Get(), 64, y) == 2
+                    && Sample<uint32_t>(context, out.motion.Get(), 64, y) == packed_zero[reversed])),
+            "camera fill preserves decoded motion and explicit packed zero bit for bit");
+      const auto uv = Sample<std::array<uint16_t, 2>>(context, out.motion.Get(), 19, y);
+      using DirectX::PackedVector::XMConvertHalfToFloat;
+      Check(Sample<uint8_t>(context, out.coverage.Get(), 19, y) == 1
+                && Sample<uint8_t>(context, out.coverage.Get(), 128, y) == 2
+                && std::abs(XMConvertHalfToFloat(uv[0]) - .03125f) < 1.e-4f
+                && std::abs(XMConvertHalfToFloat(uv[1]) - (encoded ? -.125f : .125f)) < 1.e-4f,
+            "camera UV applies depth direction and mirrored rows exactly once");
+      const auto receipt = audit.Poll(context, pass.frame.sequence, pass.frame.epoch);
+      Check(receipt && !receipt->discovered_motion && receipt->reconstructed_pixels == 1
+                && receipt->native_pixels == WIDTH * HEIGHT - 1 && !receipt->unknown_pixels
+                && receipt->motion == out.motion && receipt->coverage == out.coverage, "mixed motion accounting");
+      D3D11_QUERY_DATA_PIPELINE_STATISTICS result{};
+      const auto watch = pass.frame.sequence % policy::kWatchEveryFrames == 0;
+      const UINT luma = ((WIDTH / 2 + 7) / 8) * ((HEIGHT / 2 + 7) / 8) * 64;
+      Check(context->GetData(stats.Get(), &result, sizeof(result), 0) == S_OK
+                && result.CSInvocations == threads + (watch ? luma : 0),
+            "camera fill uses the decode dispatch and retains the scheduled luma watch");
+      check_state();
+    }
+    return;
   }
   const auto images = [](bool, bool) noexcept { return SceneCameraEvidence{.image_history = true}; };
   active_frame();
@@ -539,6 +588,8 @@ int main() try {
   CheckOrientation(context.Get(), true);
   CheckReading(context.Get(), true);
   CheckReading(context.Get(), false);
+  CheckReading(context.Get(), true, true);
+  CheckReading(context.Get(), false, true);
   for (uint64_t i = 0; i < queue->GetNumStoredMessages(); ++i) {
     SIZE_T size = 0;
     Check(SUCCEEDED(queue->GetMessage(i, nullptr, &size)), "debug size");

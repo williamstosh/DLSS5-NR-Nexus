@@ -45,10 +45,11 @@ struct AuditedMotion {
   bool phase_orientation_known = false, phase_flipped = false;
   bool convention_known = false, raw_includes_jitter = false, receipt_queued = false;
   double no_data_share = 0;  // Audit grid during learning, not this frame's coverage.
-  // The decoder also masks invalid texels on the GPU. A marker or evidence
-  // of sparse writes still requires a current complete coverage receipt.
+  // A known camera can complete the GPU field even before the split
+  // between native and reconstructed texels is available for telemetry.
+  bool camera_fill = false;
   ComPtr<ID3D11Texture2D> motion;    // RG16F previous UV minus current UV.
-  ComPtr<ID3D11Texture2D> coverage;  // R8_UINT, 2 game velocity, 0 unknown.
+  ComPtr<ID3D11Texture2D> coverage;  // R8_UINT, 2 game velocity, 1 camera, 0 unknown.
   ComPtr<ID3D11Texture2D> depth;     // R32F reversed Z. Evidence only until row order is known.
 };
 
@@ -540,8 +541,16 @@ class MotionAudit {
     // jitter. Still require the image audit to establish encoding and axis.
     output->convention_known = (unity && proven) || convention_.IncludesJitter().has_value();
     output->raw_includes_jitter = convention_.IncludesJitter().value_or(false);
+    // live_compose.cpp converts the game's camera from the stored
+    // rows and Z to the display orientation and near-one convention.
+    // Predict from the same coefficients in the existing decode dispatch.
+    auto& camera_rows = camera.clip_to_previous;
+    const bool fill = output->coverage_insufficient && use_depth && oriented && camera.camera_pair
+                      && (scene_depth::RawInverted(reversed)
+                          || policy::MirrorCameraDepth(camera_rows.data(), camera_rows.data(), true));
+    if (fill && flip.flipped) policy::TurnCameraRows(camera_rows.data());
     bool publish = output->convention_known && (!output->raw_includes_jitter || phase_pair)
-                   && receipts_.Prepare(device.Get(), context, pass.frame, !output->coverage_insufficient);
+                   && receipts_.Prepare(device.Get(), context, pass.frame, fill || !output->coverage_insufficient);
     // Do not start an edge-only readback while seeding a motion pair.
     const bool orient = !work.pending && use_depth && points >= policy::kMinOrientEdges && (!check_motion || compare)
                         && ((!proven && edges == policy::Orient::eUnknown) || phase == 1);
@@ -586,7 +595,8 @@ class MotionAudit {
     }
     if (use_depth) {
       if (!target(graph.width, graph.height, DXGI_FORMAT_R32_FLOAT, false, &depth_)) return invalidate();
-      cb.modes[0] = 1;
+      cb.modes[0] = fill && publish ? 3u : 1u;
+      if (fill && publish) std::memcpy(cb.game_camera, camera_rows.data(), sizeof(camera_rows));
       cb.sizes[2] = graph.width;
       cb.sizes[3] = graph.height;
       cb.flips[0] = flip.flipped;
@@ -707,6 +717,7 @@ class MotionAudit {
       output->depth_flipped = oriented && flip.flipped;
     }
     if (publish) {
+      output->camera_fill = fill;
       output->receipt_queued = true;
       output->motion = motion_.texture;
       output->coverage = coverage_.texture;

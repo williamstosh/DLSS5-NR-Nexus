@@ -95,6 +95,7 @@ class MotionReadback {
  protected:
   Frame frame_;
   uint32_t ticket_ = 0;
+  uint32_t third_word_ = 0;
 
  public:
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -213,6 +214,7 @@ class MotionReadback {
       }
       const auto* words = static_cast<const uint32_t*>(mapped.pData);
       completed_ = std::array{words[0], words[1]};
+      third_word_ = words[2];
       context->Unmap(slot.staging.Get(), 0);
       slot.busy = false;
     }
@@ -220,8 +222,8 @@ class MotionReadback {
   }
 };
 
-// Count only positively identified native pixels. Every other pixel stays
-// unknown; a camera check alone never identifies native velocity.
+// Keep camera-filled pixels distinct from positive native observations.
+// The decoder writes both counts into the same frame's 16-byte receipt.
 class MotionCoverage : public MotionReadback {
  public:
   std::optional<MotionReceipt> Poll(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
@@ -233,11 +235,12 @@ class MotionCoverage : public MotionReadback {
     if (!words) return std::nullopt;
     const auto [native, ticket] = *words;
     const auto total = width * height;
-    if (ticket != ticket_ || native > total) return std::nullopt;
+    if (ticket != ticket_ || native > total || third_word_ > total - native) return std::nullopt;
     MotionReceipt result{.frame = frame_, .width = width, .height = height,
-                         .native_pixels = native, .unknown_pixels = total - native};
+                         .native_pixels = native, .reconstructed_pixels = third_word_,
+                         .unknown_pixels = total - native - third_word_};
     if (!result.unknown_pixels) {
-      result.discovered_motion = true;
+      result.discovered_motion = native == total;
       result.motion = motion;
       result.coverage = coverage;
     }

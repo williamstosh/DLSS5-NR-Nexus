@@ -640,8 +640,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     stream->continuous = camera.image_history && orientation && stream->phase_flipped == orientation
         && stream->fields.frame.sequence + 1 == pass.frame.sequence;
     stream->phase_flipped = orientation;
-    // A learned marker or evidence of holes requires current coverage.
-    // Dense velocities are normalized and masked by this frame's dispatch.
+    // The same dispatch supplies the validity mask for both native
+    // velocities and empty locations completed by the scene camera.
     fields.jitter_known = false;
     stream->motion_pending = false;
     if (candidate.sample_observed) {
@@ -670,10 +670,11 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         }
       }
       stream->motion_pending = needs_motion && proven && candidate.convention_known && candidate.receipt_queued;
-      if (stream->motion_pending && stream->continuous && !candidate.coverage_insufficient) {
+      if (stream->motion_pending && stream->continuous && (!candidate.coverage_insufficient || candidate.camera_fill)) {
         fields.motion = std::move(candidate.motion);
         fields.coverage = std::move(candidate.coverage);
-        fields.discovered_motion = true;
+        // Keep the conservative mixed label until the pixel counts arrive.
+        fields.discovered_motion = !candidate.camera_fill;
       }
     }
     std::unique_lock lock(window.mutex);
