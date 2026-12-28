@@ -334,11 +334,16 @@ void FailedReadAndReuse(std::span<const std::byte> shader) {
   const auto dsv = fixture.Dsv(source.Get(), DXGI_FORMAT_D32_FLOAT, 0.75f);
   const auto motion = fixture.Texture(DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE);
   const auto motion_bytes = FillMotion(fixture.context11.Get(), motion.Get(), 11);
+  const auto coverage = fixture.Texture(DXGI_FORMAT_R8_UINT, D3D11_BIND_SHADER_RESOURCE);
+  std::vector<uint8_t> tags(13 * 9);
+  for (size_t i = 0; i < tags.size(); ++i) tags[i] = static_cast<uint8_t>(i % 3);
+  fixture.context11->UpdateSubresource(coverage.Get(), 0, nullptr, tags.data(), 13, 0);
   const auto array = fixture.Texture(DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL, 2);
   uint64_t sequence = 0;
-  const auto capture = [&](bool with_motion = true) {
+  const auto capture = [&](bool with_motion = true, bool with_tags = true) {
     return depth_copy.Capture(fixture.device11.Get(), fixture.context11.Get(), fixture.gpu.device.Get(), &faults,
-                              source.Get(), 1, ++sequence, (with_motion ? motion.Get() : nullptr));
+                              source.Get(), 1, ++sequence, (with_motion ? motion.Get() : nullptr), false,
+                              (with_tags ? coverage.Get() : nullptr));
   };
   Check(!depth_copy.Capture(fixture.device11.Get(), fixture.context11.Get(), fixture.gpu.device.Get(), &faults,
                             array.Get(), 1, 1), "reject depth with ambiguous subresource");
@@ -347,7 +352,9 @@ void FailedReadAndReuse(std::span<const std::byte> shader) {
   Wait(lease.ReadyFence(), lease.ReadyValue());
   auto* const first = lease.Resource12();
   auto* const first_motion = lease.Motion12();
-  Check(first_motion != nullptr, "first motion twin");
+  auto* const first_coverage = lease.Coverage12();
+  Check(first_motion && first_coverage && first_coverage->GetDesc().Format == DXGI_FORMAT_R8_UINT,
+        "first paired motion and R8 coverage twins");
   faults.fail_wait = true;
   bool invoked = false;
   Check(FAILED(lease.SubmitRead([&](ID3D12Resource*) { invoked = true; })) && !invoked && faults.signals == 0,
@@ -360,18 +367,22 @@ void FailedReadAndReuse(std::span<const std::byte> shader) {
   Check(SUCCEEDED(fixture.gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))), "reader gate fence");
   const auto transfer = fixture.gpu.CreateTextureTransfer(lease.Resource12());
   const auto motion_transfer = fixture.gpu.CreateTextureTransfer(first_motion);
+  const auto coverage_transfer = fixture.gpu.CreateTextureTransfer(first_coverage);
   Check(SUCCEEDED(faults.native->Wait(gate.Get(), 1)), "block reader queue");
   const OpenGate open{gate.Get()};
   faults.fail_signal = true;
   Check(FAILED(lease.SubmitRead([&](ID3D12Resource* resource) {
     fixture.gpu.RecordTextureReadback(resource, transfer);
     fixture.gpu.RecordTextureReadback(first_motion, motion_transfer);
+    fixture.gpu.RecordTextureReadback(first_coverage, coverage_transfer);
     Check(SUCCEEDED(fixture.gpu.list->Close()), "close readback list");
     ID3D12CommandList* const lists[]{fixture.gpu.list.Get()};
     faults.ExecuteCommandLists(1, lists);
   })), "real queued read followed by injected Signal failure");
   fixture.context11->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 0.125f, 0);
   FillMotion(fixture.context11.Get(), motion.Get(), 27);
+  const std::array<uint8_t, 13 * 9> cleared{};
+  fixture.context11->UpdateSubresource(coverage.Get(), 0, nullptr, cleared.data(), 13, 0);
   auto second = capture();
   auto third = capture();
   Check(second && third && second.Resource12() != first && third.Resource12() != first
@@ -388,15 +399,19 @@ void FailedReadAndReuse(std::span<const std::byte> shader) {
   CheckDepth(&fixture, transfer, 0.75f);
   Check(fixture.gpu.ReadTexture(motion_transfer) == motion_bytes, "blocked reader observes the original motion bytes");
   lease = capture();
-  Check(lease.Resource12() == first && lease.Motion12() == first_motion, "both twins reused after recovered queue tail");
+  Check(fixture.gpu.ReadTexture(coverage_transfer) == tags, "R8 tags and UVs survive the same blocked reader");
+  Check(lease.Resource12() == first && lease.Motion12() == first_motion && lease.Coverage12() == first_coverage,
+        "all twins reused after recovered queue tail");
   Wait(lease.ReadyFence(), lease.ReadyValue());
   lease = {};
   lease = capture(false);
-  Check(lease.Resource12() == first && lease.Motion12() == nullptr, "cached motion is absent on a depth-only frame");
+  Check(lease.Resource12() == first && !lease.Motion12() && !lease.Coverage12(),
+        "a cached mask cannot outlive the motion it describes");
   Wait(lease.ReadyFence(), lease.ReadyValue());
   lease = {};
-  lease = capture();
-  Check(lease.Resource12() == first && lease.Motion12() == first_motion, "depth-only frame preserves the reusable motion twin");
+  lease = capture(true, false);
+  Check(lease.Resource12() == first && lease.Motion12() == first_motion && !lease.Coverage12(),
+        "SDK motion reuses the twin without inheriting scene coverage");
   Wait(lease.ReadyFence(), lease.ReadyValue());
   Wait(second.ReadyFence(), second.ReadyValue());
   Wait(third.ReadyFence(), third.ReadyValue());

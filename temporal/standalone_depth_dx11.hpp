@@ -30,12 +30,13 @@ class StandaloneDepthDx11 {
     Microsoft::WRL::ComPtr<ID3D11Fence> ready11;
     Microsoft::WRL::ComPtr<ID3D12Fence> ready12, done12;
     Texture11 source, stage, shared11, motion_source, motion11, motion_stage;
+    Texture11 coverage_source, coverage11;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> motion_shader;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_srv;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motion_uav;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> stage_srv;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> shared_uav;
-    Microsoft::WRL::ComPtr<ID3D12Resource> shared12, motion12;
+    Microsoft::WRL::ComPtr<ID3D12Resource> shared12, motion12, coverage12;
     D3D11_TEXTURE2D_DESC motion_desc{};
     UINT width = 0, height = 0;
     DXGI_FORMAT stage_format = DXGI_FORMAT_UNKNOWN;
@@ -78,6 +79,7 @@ class StandaloneDepthDx11 {
             || FAILED(device11->GetDeviceRemovedReason())) {
           source.Reset();
           motion_source.Reset();
+          coverage_source.Reset();
         }
       }
       if (source != nullptr || motion_source != nullptr) return false;
@@ -128,10 +130,13 @@ class StandaloneDepthDx11 {
     ID3D12Resource* Motion12() const noexcept {
       return (slot_ != nullptr && slot_->motion_source != nullptr ? slot_->motion12.Get() : nullptr);
     }
+    ID3D12Resource* Coverage12() const noexcept {
+      return (slot_ && slot_->coverage_source ? slot_->coverage12.Get() : nullptr);
+    }
     ID3D12Fence* ReadyFence() const noexcept { return (slot_ != nullptr ? slot_->ready12.Get() : nullptr); }
     uint64_t ReadyValue() const noexcept { return (slot_ != nullptr ? slot_->ready_value : 0); }
 
-    // Fetch Motion12 before consuming the lease. The closure submits both textures' reads on
+    // Fetch Motion12 and Coverage12 before consuming the lease. The closure submits all reads on
     // the capture queue and leaves them in COMMON (implicit read promotion/decay also works).
     // The slot is sealed even if it only queued a wait.
     template <typename Submit>
@@ -192,7 +197,8 @@ class StandaloneDepthDx11 {
   [[nodiscard]] Lease Capture(ID3D11Device* device11, ID3D11DeviceContext* context11,
                               ID3D12Device* device12, ID3D12CommandQueue* queue12,
                               ID3D11Texture2D* depth, uint64_t epoch, uint64_t sequence,
-                              ID3D11Texture2D* motion = nullptr, bool keep_motion_on_invalid_depth = false) {
+                              ID3D11Texture2D* motion = nullptr, bool keep_motion_on_invalid_depth = false,
+                              ID3D11Texture2D* coverage = nullptr) {
     using Microsoft::WRL::ComPtr;
     if (device11 == nullptr || context11 == nullptr || device12 == nullptr || queue12 == nullptr
         || (depth == nullptr && motion == nullptr) || epoch == 0 || sequence == 0
@@ -381,6 +387,8 @@ class StandaloneDepthDx11 {
         if (slot->motion_desc.Format != motion_desc.Format || slot->motion_desc.Width != motion_desc.Width
             || slot->motion_desc.Height != motion_desc.Height) {
           slot->motion_desc = {};
+          slot->coverage11.Reset();
+          slot->coverage12.Reset();
           slot->motion11.Reset();
           slot->motion12.Reset();
           slot->motion_stage.Reset();
@@ -461,6 +469,22 @@ class StandaloneDepthDx11 {
         }
         if (slot->motion12 != nullptr) {
           slot->motion_source = motion;
+          // The decoder writes an R8_UINT tag for every UV texel. Keep it on
+          // this same slot and signal, without coupling the lifetime of D to M.
+          if (coverage) {
+            if (!slot->coverage12) {
+              D3D11_TEXTURE2D_DESC tags{
+                  .Width = motion_desc.Width, .Height = motion_desc.Height, .MipLevels = 1, .ArraySize = 1,
+                  .Format = DXGI_FORMAT_R8_UINT, .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT,
+                  .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+                  .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
+              if (FAILED(open_shared_texture(tags, &slot->coverage11, &slot->coverage12))) {
+                slot->coverage11.Reset();
+                slot->coverage12.Reset();
+              }
+            }
+            if (slot->coverage12) slot->coverage_source = coverage;
+          }
         }
       }
     }
@@ -477,6 +501,7 @@ class StandaloneDepthDx11 {
     if (slot->motion_source != nullptr) {
       context11->CopyResource(slot->motion_stage != nullptr ? slot->motion_stage.Get() : slot->motion11.Get(),
                               slot->motion_source.Get());
+      if (slot->coverage_source) context11->CopyResource(slot->coverage11.Get(), slot->coverage_source.Get());
     }
     if (depth != nullptr) {
       // The private textures cannot alias application bindings. The copy
