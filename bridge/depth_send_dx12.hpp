@@ -14,8 +14,7 @@
 #include <embed/bridge_sr_depth.h>
 #include <embed/bridge_sr_range.h>
 
-#include "../temporal_backend_api.hpp"
-#include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
+#include "depth_format_dx12.hpp"
 #include "depth_normalized_exports.hpp"
 
 namespace renodx::addons::dlss5::bridge {
@@ -24,6 +23,7 @@ struct DepthArea12 {
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   uint32_t x = 0, y = 0, width = 0, height = 0, subresource = 0;
   bool secondary = false, normalized = false;
+  DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;
 };
 
 struct PlaneArea12 {
@@ -142,17 +142,11 @@ class DepthSend12 {
     const bool msaa = desc.SampleDesc.Count > 1;
     const bool offset = area.x || area.y;
     const bool near_one = reversed || area.normalized;
-    auto view = desc;
-    view.SampleDesc.Count = 1;  // The MSAA shader uses the same typed depth plane.
-    auto format = temporal_backend::dx12::NativeDepthSrvFormat(view);
-    const bool copy = format == DXGI_FORMAT_UNKNOWN;
+    const auto format = ReadDepth12(desc, area.view);
+    if (!format) return {};
+    const bool copy = format.copy != DXGI_FORMAT_UNKNOWN;
     if (copy) {
-      namespace policy = ::scene_feed::live_policy;
-      const auto storage = policy::DepthCopyFormat(policy::HandedDepthFormat(desc.Format));
-      format = policy::DepthReadFormat(storage);
-      if (desc.Format == DXGI_FORMAT_R16_FLOAT) format = desc.Format;
-      if (format == DXGI_FORMAT_UNKNOWN || !Scratch(slot, device, desc, mip,
-          storage == DXGI_FORMAT_UNKNOWN ? format : storage)) return {};
+      if (!Scratch(slot, device, desc, mip, format.copy)) return {};
     } else {
       slot.scratch.Reset();
     }
@@ -165,7 +159,7 @@ class DepthSend12 {
     slot.source = source;
     slot.target = dst.image;
     auto handle = slot.views->GetCPUDescriptorHandleForHeapStart();
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv{.Format = format,
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{.Format = format.srv,
         .ViewDimension = msaa ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D,
         .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
     if (!msaa) srv.Texture2D = {.MostDetailedMip = copy ? 0u : mip, .MipLevels = 1};

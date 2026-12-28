@@ -186,7 +186,7 @@ class Checkout9On12 {
               auto depth = writer->Record(channel, secondary ? other_planes : planes, device, list, index,
                   demand, src, image.key, image.reversed, {.state = STATE, .x = image.x, .y = image.y,
                   .width = image.width, .height = image.height, .subresource = image.subresource,
-                  .secondary = secondary, .normalized = saved});
+                  .secondary = secondary, .normalized = saved, .view = image.format});
               if (depth.texture) {
                 depth.camera = fields.camera;
                 depth.before_clear = saved;
