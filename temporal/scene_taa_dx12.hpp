@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -32,6 +33,11 @@ inline graph::Id Identity(ID3D12Resource* resource) noexcept {
   return reinterpret_cast<graph::Id>(resource);
 }
 
+struct ConstantWindow {
+  uint64_t address = 0;
+  uint32_t bytes = 0;
+};
+
 struct Offer {
   Binding color, motion, depth, output;
   policy::SceneRegion region;
@@ -41,6 +47,7 @@ struct Offer {
   float jitter_x = 0, jitter_y = 0;
   bool phase = false, replaceable = false, auxiliary = false;
   Family family = Family::eNone;
+  std::array<ConstantWindow, 4> unreadable{};
 };
 
 // Only an executed, displayed TAA can describe the game's own working
@@ -273,7 +280,7 @@ class Sampling {
 
  public:
   template <typename Read>
-  void Observe(Offer& offer, size_t sources, Read read) {
+  void Observe(Offer& offer, size_t sources, Read read, bool deferred = false) {
     if (!sources) return;
     if (!rows_) rows_ = std::make_unique_for_overwrite<float[]>(FRAMES * STRIDE);
     const bool changed = generation_ != offer.generation || shape_ != offer.shape || pipeline_ != offer.pipeline;
@@ -288,17 +295,19 @@ class Sampling {
     }
     last_ = offer.frame;
     auto row = std::span<float>(rows_.get() + next_ * STRIDE, STRIDE);
-    std::ranges::fill(row, 0.f);
+    std::ranges::fill(row, std::numeric_limits<float>::quiet_NaN());
     std::array<uint32_t, STRIDE / BLOCK> sizes{};
     for (size_t i = 0; i < (std::min)(sizes.size(), sources); ++i) {
       auto values = row.subspan(i * BLOCK, BLOCK);
       sizes[i] = static_cast<uint32_t>(read(i, values));
-      if (sizes[i] && !offer.region.part) {
+      if (!deferred && sizes[i] && !offer.region.part) {
         policy::UnrealViewRegion(values.data(), sizes[i], offer.color.width, offer.color.height, offer.region);
       }
     }
     const auto width = offer.region.width, height = offer.region.height;
-    for (size_t i = 0; i < sizes.size(); ++i) {
+    // UE's view is an immediate measurement only when read at this
+    // dispatch. Older GPU rows train the periodic finder exclusively.
+    for (size_t i = 0; !deferred && i < sizes.size(); ++i) {
       if (!sizes[i]) continue;
       const auto view = policy::ReadUnrealView(row.data() + i * BLOCK, sizes[i], width, height);
       if (!view.found) continue;
@@ -340,9 +349,28 @@ class Sampling {
       }
     }
     if (!known_.found || known_.index % BLOCK + 1 >= sizes[known_.index / BLOCK]) return;
-    offer.jitter_x = row[known_.index] * known_.scaleX;
-    offer.jitter_y = row[known_.index + 1] * known_.scaleY;
-    offer.phase = true;
+    if (!deferred) {
+      offer.jitter_x = row[known_.index] * known_.scaleX;
+      offer.jitter_y = row[known_.index + 1] * known_.scaleY;
+      offer.phase = true;
+    }
+  }
+
+  // live_d3d12.cpp PredictLocked. Match the application frame modulo
+  // the learned period, never use the newest readback as today's offset.
+  std::optional<policy::JitterOffset> Predict(const Offer& current) const noexcept {
+    if (!known_.found || !known_.period || current.frame <= last_ || generation_ != current.generation
+        || pipeline_ != current.pipeline || shape_ != current.shape
+        || width_ != current.region.width || height_ != current.region.height) return {};
+    const auto i = known_.index;
+    if (i % BLOCK + 1 >= current.unreadable[i / BLOCK].bytes / sizeof(float)) return {};
+    const auto elapsed = current.frame - last_;
+    const auto back = static_cast<uint32_t>((known_.period - elapsed % known_.period) % known_.period);
+    if (back >= count_ || elapsed >= FRAMES) return {};
+    const auto* before = rows_.get() + ((next_ + FRAMES - 1 - back) % FRAMES) * STRIDE;
+    const float x = before[i] * known_.scaleX, y = before[i + 1] * known_.scaleY;
+    if (!(std::abs(x) < 1.f && std::abs(y) < 1.f)) return {};
+    return policy::JitterOffset{x, y};
   }
 };
 

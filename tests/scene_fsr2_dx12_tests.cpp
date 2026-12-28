@@ -365,11 +365,45 @@ void CheckTemporalPath() {
   Check(!run(12, false, true, true, true), "reallocated feedback reused its previous address");
 }
 
+// Adapted from MFG Unlocker JitterRows and TestGameJitter. Completion
+// occurs several frames after recording, including more than one period.
+void CheckDeferredPhase() {
+  namespace taa = renodx::addons::dlss5::scene_feed::taa_dx12;
+  taa::Sampling history;
+  taa::Offer sample{.region = {1920, 1080}, .generation = 4, .shape = 15, .pipeline = 27};
+  sample.unreadable[1] = {0x1000, 256};
+  const auto jitter = [](uint64_t frame, uint32_t base) {
+    return (fsr::policy::Halton(static_cast<uint32_t>((frame + 2) % 8 + 1), base) - .5f) * .75f;
+  };
+  const auto record = [&](bool changed = false) {
+    history.Observe(sample, 2, [&](size_t index, std::span<float> values) {
+      if (!index) return 0u;
+      values[0] = static_cast<float>(sample.frame);
+      values[12] = changed ? .22f : jitter(sample.frame, 2) / 1920.f;
+      values[13] = jitter(sample.frame, 3) / 1080.f;
+      return 64u;
+    }, true);
+  };
+  for (sample.frame = 1; sample.frame <= 160; ++sample.frame) record();
+  auto current = sample;
+  current.frame = 170;
+  const auto offset = history.Predict(current);
+  Check(offset && std::abs(offset->x - jitter(current.frame, 2)) < 1.e-6f
+            && std::abs(offset->y - jitter(current.frame, 3)) < 1.e-6f,
+        "late constants applied to their readback frame instead of the current phase");
+  ++current.generation;
+  Check(!history.Predict(current), "crossed a Scene Feed cycle with stale phase");
+  --current.generation;
+  record(true);
+  Check(!history.Predict(current), "a changed periodic signal kept its prediction");
+}
+
 }  // namespace
 
 int main() try {
   CheckRecognition();
   CheckTemporalPath();
+  CheckDeferredPhase();
   std::puts("NR_RELEASE_PARITY scene-fsr2-dx12 recognition layouts=20,21,custom viewport=dynamic history=1 overwrite=1 recovery=1");
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::puts("PASS scene-fsr2-dx12 dev=1");

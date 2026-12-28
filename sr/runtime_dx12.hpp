@@ -17,6 +17,8 @@
 #include <string>
 #include <utility>
 
+#include <embed/scene_taa_copy.h>
+
 #include "../bridge/scene_audit_dx12.hpp"
 #include "../direct_call.hpp"
 #include "../fg_frame.hpp"
@@ -101,6 +103,102 @@ struct StreamDx12 {
   }
 };
 
+// MFG Unlocker live_d3d12.cpp (EnsureCopierLocked, RecordConstantsLocked,
+// PushConstantsLocked). Copyright (c) 2026 Michael Robles. MIT.
+// Borrow the motion slot's existing recording and completion point. Never
+// map a game's DEFAULT buffer or wait for a readback at its dispatch.
+class TaaConstants12 {
+  using Offer = scene_feed::taa_dx12::Offer;
+  using Buffer = Microsoft::WRL::ComPtr<ID3D12Resource>;
+  static constexpr UINT BLOCK = 4096;
+  static constexpr UINT BYTES = BLOCK * std::tuple_size_v<decltype(Offer::unreadable)>;
+  Microsoft::WRL::ComPtr<ID3D12RootSignature> signature_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> program_;
+  scene_feed::taa_dx12::Sampling history_;
+
+  bool Prepare(ID3D12Device* device) {
+    if (!signature_) {
+      const D3D12_ROOT_PARAMETER inputs[]{
+          {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, .Descriptor = {0, 0}},
+          {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {1, 0, 2}},
+          {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, .Descriptor = {0, 0}}};
+      const D3D12_ROOT_SIGNATURE_DESC desc{.NumParameters = 3, .pParameters = inputs};
+      Microsoft::WRL::ComPtr<ID3DBlob> blob;
+      if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr))
+          || FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                IID_PPV_ARGS(&signature_)))) return false;
+    }
+    if (program_) return true;
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC desc{.pRootSignature = signature_.Get(),
+        .CS = {__scene_taa_copy.data(), __scene_taa_copy.size()}};
+    return SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&program_)));
+  }
+
+ public:
+  struct Pending {
+    Buffer storage, readback;
+    Offer sample;
+  };
+
+  void Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, Pending& result, const Offer& current) {
+    if (!Prepare(device)) return;
+    const auto allocate = [&](Buffer& target, D3D12_HEAP_TYPE type) {
+      if (target) return true;
+      const bool write = type == D3D12_HEAP_TYPE_DEFAULT;
+      const D3D12_HEAP_PROPERTIES heap{.Type = type};
+      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = BYTES, .Height = 1,
+          .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+          .Flags = write ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
+      return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+          write ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&target)));
+    };
+    if (!allocate(result.storage, D3D12_HEAP_TYPE_DEFAULT) || !allocate(result.readback, D3D12_HEAP_TYPE_READBACK)) return;
+    list->SetComputeRootSignature(signature_.Get());
+    list->SetPipelineState(program_.Get());
+    list->SetComputeRootUnorderedAccessView(2, result.storage->GetGPUVirtualAddress());
+    // Only retain layout and clocks. The application buffers and VAs are
+    // borrowed for the command above, never dereferenced after this recording.
+    result.sample = {.region = current.region, .frame = current.frame, .generation = current.generation,
+                     .shape = current.shape, .pipeline = current.pipeline};
+    for (UINT i = 0; i < current.unreadable.size(); ++i) {
+      const auto& source = current.unreadable[i];
+      if (!source.bytes) continue;
+      const UINT copy[]{source.bytes / 16, i * (BLOCK / 16)};
+      list->SetComputeRootConstantBufferView(0, source.address);
+      list->SetComputeRoot32BitConstants(1, 2, copy, 0);
+      list->Dispatch((copy[0] + 63) / 64, 1, 1);
+      result.sample.unreadable[i].bytes = source.bytes;
+    }
+    // Buffers promote from COMMON and decay after ExecuteCommandLists.
+    const D3D12_RESOURCE_BARRIER leaving{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        .Transition = {result.storage.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+    list->ResourceBarrier(1, &leaving);
+    list->CopyBufferRegion(result.readback.Get(), 0, result.storage.Get(), 0, BYTES);
+  }
+
+  void Complete(Pending& pending) {
+    const D3D12_RANGE read{0, BYTES};
+    void* data = nullptr;
+    if (FAILED(pending.readback->Map(0, &read, &data))) return;
+    struct Unmap {
+      ID3D12Resource* buffer;
+      ~Unmap() {
+        const D3D12_RANGE written{};
+        buffer->Unmap(0, &written);
+      }
+    } unmap{pending.readback.Get()};
+    if (!data) return;
+    auto& sample = pending.sample;
+    history_.Observe(sample, sample.unreadable.size(), [&](size_t i, std::span<float> row) {
+      const auto bytes = sample.unreadable[i].bytes;
+      std::memcpy(row.data(), static_cast<const std::byte*>(data) + i * BLOCK, bytes);
+      return bytes / sizeof(float);
+    }, true);
+  }
+
+  auto Predict(const Offer& current) const noexcept { return history_.Predict(current); }
+};
+
 // The same upstream GPU verification and decoder as Carrier and DX12
 // presentation. Here its descriptors and readback retire with the exact
 // game recording instead of the Carrier queue's copy point.
@@ -108,11 +206,13 @@ struct TaaMotion12 {
   struct Slot {
     std::shared_ptr<submission::RecordingStatus> recording;
     uint64_t signal = 0;
+    TaaConstants12::Pending constants;
   };
   static constexpr UINT SLOTS = 8;
   std::mutex mutex;
   std::array<Slot, SLOTS> slots;
   bridge::MotionAuditRing12<SLOTS> audit;
+  TaaConstants12 constants;
   uintptr_t context = 0;
   uint64_t generation = 0, signal = 0;
   UINT width = 0, height = 0;
@@ -122,7 +222,8 @@ struct TaaMotion12 {
     return std::ranges::all_of(slots, [](const Slot& slot) { return submission::ResourceReleasable(&slot); });
   }
 
-  ID3D12Resource* Decode(ID3D12GraphicsCommandList* list, const scene_feed::taa_dx12::Offer& offer) {
+  ID3D12Resource* Decode(ID3D12GraphicsCommandList* list, const scene_feed::taa_dx12::Offer& offer,
+                          std::optional<::scene_feed::live_policy::JitterOffset>* prediction) {
     if (!nexus::queue_tracking_active.load(std::memory_order_relaxed)) return nullptr;
     nexus::ComputeStateEnvelope state(list);
     state.StopCapture();
@@ -145,7 +246,28 @@ struct TaaMotion12 {
     UINT index = 0;
     while (index < SLOTS && slots[index].signal > completed) ++index;
     if (index == SLOTS) return nullptr;
+    const bool learn = prediction && std::ranges::any_of(offer.unreadable,
+        [](const auto& source) { return source.bytes != 0; });
+    if (learn) {
+      // The native tracker supplies completion. Retire only submitted
+      // samples, in recording order, before recycling a slot.
+      std::array<Slot*, SLOTS> ready{};
+      UINT count = 0;
+      for (auto& prior : slots) {
+        if (prior.signal <= completed && prior.constants.sample.frame) ready[count++] = &prior;
+      }
+      auto pending = std::span(ready).first(count);
+      std::ranges::sort(pending, {}, &Slot::signal);
+      for (auto* prior : pending) {
+        if (prior->recording && prior->recording->submitted.load(std::memory_order_acquire)) {
+          nexus::GuardHook([&] { constants.Complete(prior->constants); });
+        }
+        prior->constants.sample.frame = 0;
+      }
+      *prediction = constants.Predict(offer);
+    }
     auto& slot = slots[index];
+    slot.constants.sample.frame = 0;
     submission::TrackUse(list, &slot, submission::UseKind::kProvider);
     slot.recording = submission::ObserveRecording(list);
     slot.signal = ++signal;
@@ -153,6 +275,7 @@ struct TaaMotion12 {
     const auto key = scene_feed::taa_dx12::graph::Mix(offer.pipeline, offer.shape);
     state.MarkInjectionCommandsRecorded();
     const nexus::InjectedCommandScope inside;
+    if (learn) nexus::GuardHook([&] { constants.Record(device.Get(), list, slot.constants, offer); });
     audit.SetReadingLayout({.route = scene_feed::ReadingLayout::Route::TAA_DX12, .pass = offer.shape,
         .depth = offer.depth.format,
         .same_grid = offer.depth.width == offer.motion.width && offer.depth.height == offer.motion.height,

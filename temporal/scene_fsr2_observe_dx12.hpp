@@ -272,6 +272,7 @@ struct Source {
     if (constants) {
       uint32_t first = 0, count = 0;
       if (!constants->NextConstantRun(0, &first, &count) || first != 0) return 0;
+      count = (std::min)(count, static_cast<uint32_t>(values.size()));
       std::memcpy(values.data(), constants->constants, count * sizeof(float));
       return count;
     }
@@ -864,7 +865,14 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
             match ? 0 : reinterpret_cast<uintptr_t>(state.pipeline_state), observed);
         if (offer) {
           owner->taa.sampling.Observe(*offer, pass.source_count, [&](size_t i, std::span<float> values) {
-            return pass.sources[i].Read(*owner, values);
+            const auto& source = pass.sources[i];
+            const auto count = source.Read(*owner, values);
+            if (!count && source.address) {
+              const auto declared = source.bytes == UINT64_MAX ? 0u : static_cast<uint32_t>(source.bytes);
+              offer->unreadable[i] = {source.address, taa::policy::ConstantWindow(source.address, declared,
+                                                                                static_cast<uint32_t>(values.size_bytes()))};
+            }
+            return count;
           });
         }
       }

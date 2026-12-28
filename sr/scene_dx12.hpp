@@ -157,6 +157,7 @@ inline bool OnSceneTaa12(reshade::api::command_list* commands, const scene_feed:
       .reset = reset, .motion_view = DXGI_FORMAT_R16G16_FLOAT, .output_view = offer.output.format, .scene_taa = true};
 
   const bool sr_requested = UnifiedSrDx12Requested() && !PreferEstimatedMotion() && offer.replaceable;
+  std::optional<::scene_feed::live_policy::JitterOffset> prediction;
   const auto contains = [&](const auto& view) {
     return uint64_t{region.x} + region.width <= view.width && uint64_t{region.y} + region.height <= view.height;
   };
@@ -189,12 +190,16 @@ inline bool OnSceneTaa12(reshade::api::command_list* commands, const scene_feed:
           pools.push_back(motion);
         }
       }
-      frame.motion.resource = motion->Decode(list, offer);
+      frame.motion.resource = motion->Decode(list, offer, sr_requested && !offer.phase ? &prediction : nullptr);
     });
   }
 
   bool replaced = false;
-  if (sr_requested && offer.phase && frame.depth.resource && frame.motion.resource
+  if (prediction) {
+    frame.jitter_x = prediction->x;
+    frame.jitter_y = prediction->y;
+  }
+  if (sr_requested && (offer.phase || prediction) && frame.depth.resource && frame.motion.resource
       && offer.output.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && scene_feed::Enabled()) {
     if (offer.auxiliary) {
       // The game's other UAVs, including its own history, must still be
@@ -217,7 +222,8 @@ inline bool OnSceneTaa12(reshade::api::command_list* commands, const scene_feed:
          << " motion=" << (frame.motion.resource ? "decoded" : "learning")
          << " depth=" << (!frame.depth.resource ? "missing" : !offer.reversed ? "unknown"
                             : *offer.reversed ? "reversed" : "normal")
-         << " phase=" << offer.phase << " jitter=" << frame.jitter_x << ',' << frame.jitter_y
+         << " phase=" << (offer.phase ? "measured" : prediction ? "periodic" : "waiting")
+         << " jitter=" << frame.jitter_x << ',' << frame.jitter_y
          << " auxiliary=" << original_recorded << " writer=" << (replaced ? "DLSS" : "game");
     Log(reshade::log::level::info, note.str());
   });
