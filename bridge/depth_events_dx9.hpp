@@ -68,6 +68,23 @@ struct Target {
 
 enum class Write { NONE, FORWARD, REVERSED, UNKNOWN, ATTACHED_DRAW };
 
+enum class Cause : uint8_t {
+  NONE, STATE, Z_MODE, COMPARE, DIRECTION, VIEWPORT, SCISSOR, THREAD, COLOR, REBIND, CLEAR, CLEAR_BIND,
+  COPY, RETIRED, BUSY, DEVICE, NO_DRAW, OTHER_DEPTH, STREAM, TEST_OFF, MASK_OFF, TEST_REJECT, COUNT
+};
+
+struct DrawEvidence {
+  Write state;
+  Cause detail = Cause::NONE;
+};
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct Failure {
+  Cause cause = Cause::NONE;
+  bool previous_draw = false, other_color = false, pure_unset = false;
+};
+#endif
+
 inline bool Full(const D3DVIEWPORT9& view, const Target& target) noexcept {
   return !view.X && !view.Y && view.Width == target.width && view.Height == target.height
       && view.MinZ == 0.f && view.MaxZ == 1.f;
@@ -89,22 +106,24 @@ bool FullScissor(Device* native, const Target& target) noexcept {
 // StateBlock::Apply can change depth state and viewport without a public
 // bind event. Read the effective state only for draws after a matching clear.
 template <class Device>
-Write ObserveWrite(Device* native, const Target& target) noexcept {
+DrawEvidence ObserveWrite(Device* native, const Target& target) noexcept {
   DWORD test = 0, write = 0, compare = 0, scissor = 0;
   D3DVIEWPORT9 view{};
   if (FAILED(native->GetRenderState(D3DRS_ZENABLE, &test))
-      || FAILED(native->GetRenderState(D3DRS_ZWRITEENABLE, &write))) return Write::UNKNOWN;
-  if (!write || test == D3DZB_FALSE) return Write::NONE;
-  if (test != D3DZB_TRUE || write != TRUE || FAILED(native->GetRenderState(D3DRS_ZFUNC, &compare))
-      || FAILED(native->GetViewport(&view)) || !Full(view, target)
-      || FAILED(native->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor))) return Write::UNKNOWN;
-  if (scissor && !FullScissor(native, target)) return Write::UNKNOWN;
+      || FAILED(native->GetRenderState(D3DRS_ZWRITEENABLE, &write))) return {Write::UNKNOWN, Cause::STATE};
+  if (!write) return {Write::NONE, Cause::MASK_OFF};
+  if (test == D3DZB_FALSE) return {Write::NONE, Cause::TEST_OFF};
+  if (test != D3DZB_TRUE || write != TRUE) return {Write::UNKNOWN, Cause::Z_MODE};
+  if (FAILED(native->GetRenderState(D3DRS_ZFUNC, &compare))) return {Write::UNKNOWN, Cause::STATE};
+  if (FAILED(native->GetViewport(&view)) || !Full(view, target)) return {Write::UNKNOWN, Cause::VIEWPORT};
+  if (FAILED(native->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor))
+      || (scissor && !FullScissor(native, target))) return {Write::UNKNOWN, Cause::SCISSOR};
   switch (compare) {
     case D3DCMP_LESS:
-    case D3DCMP_LESSEQUAL: return Write::FORWARD;
+    case D3DCMP_LESSEQUAL: return {Write::FORWARD};
     case D3DCMP_GREATER:
-    case D3DCMP_GREATEREQUAL: return Write::REVERSED;
-    default: return Write::UNKNOWN;
+    case D3DCMP_GREATEREQUAL: return {Write::REVERSED};
+    default: return {Write::UNKNOWN, Cause::COMPARE};
   }
 }
 
@@ -117,19 +136,22 @@ struct PureState {
   std::optional<api::compare_op> compare;
   bool scissor = false;
 
-  Write Observe(IDirect3DDevice9* native, const Target& target, bool reversed) const noexcept {
-    if (test == D3DZB_FALSE || write == 0u || compare == api::compare_op::never
-        || compare == api::compare_op::equal) return Write::NONE;
-    if ((test && *test != D3DZB_TRUE) || (write && *write != TRUE)) return Write::UNKNOWN;
+  DrawEvidence Observe(IDirect3DDevice9* native, const Target& target, bool reversed) const noexcept {
+    if (test == D3DZB_FALSE) return {Write::NONE, Cause::TEST_OFF};
+    if (write == 0u) return {Write::NONE, Cause::MASK_OFF};
+    if (compare == api::compare_op::never || compare == api::compare_op::equal) return {Write::NONE, Cause::TEST_REJECT};
+    if ((test && *test != D3DZB_TRUE) || (write && *write != TRUE)) return {Write::UNKNOWN, Cause::Z_MODE};
     if (compare) {
       const bool forward = *compare == api::compare_op::less || *compare == api::compare_op::less_equal;
       const bool reverse = *compare == api::compare_op::greater || *compare == api::compare_op::greater_equal;
-      if (reversed ? !reverse : !forward) return Write::UNKNOWN;
+      if (reversed ? !reverse : !forward) {
+        return {Write::UNKNOWN, forward || reverse ? Cause::DIRECTION : Cause::COMPARE};
+      }
     }
     D3DVIEWPORT9 view{};
-    if (FAILED(native->GetViewport(&view)) || !Full(view, target)) return Write::UNKNOWN;
-    if (scissor && !FullScissor(native, target)) return Write::UNKNOWN;
-    return Write::ATTACHED_DRAW;
+    if (FAILED(native->GetViewport(&view)) || !Full(view, target)) return {Write::UNKNOWN, Cause::VIEWPORT};
+    if (scissor && !FullScissor(native, target)) return {Write::UNKNOWN, Cause::SCISSOR};
+    return {Write::ATTACHED_DRAW};
   }
 };
 
@@ -368,21 +390,44 @@ struct Frame {
   uint32_t camera_draws = 0, largest_camera_sample = 0, extra_camera_samples = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool clear_seen = false;
+  Failure conflict, skipped;
+
+  void Remember(Failure& first, Cause cause) const noexcept {
+    if (first.cause == Cause::NONE) {
+      first = {cause, HasDraw(), other_color, target.pure && (!states.test || !states.write || !states.compare)};
+    }
+  }
 #endif
+
+  void Contaminate([[maybe_unused]] Cause cause) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Remember(conflict, cause);
+#endif
+    contaminated = true;
+  }
+  void Invalidate([[maybe_unused]] Cause cause) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Remember(conflict, cause);
+#endif
+    invalid = true;
+  }
 
   void Clear(uint64_t surface, uint64_t resource, float depth, bool full) noexcept {
     if (!full || !surface || !resource || (depth != 0.f && depth != 1.f)) {
       if (view && view != surface) Bind(0, surface);
-      else contaminated = true;
+      else Contaminate(Cause::CLEAR);
       return;
     }
     if (view && thread != GetCurrentThreadId()) {
-      invalid = true;
+      Invalidate(Cause::THREAD);
       return;
     }
     // A new full clear replaces the depth contents, including any earlier
     // incompatible writes. Thread/lifetime failures remain frame-wide.
     ++segment;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    conflict = skipped = {};
+#endif
     camera_draws = largest_camera_sample = extra_camera_samples = 0;
     written = attached_draw = contaminated = false;
     other_depth = other_color = recheck = false;
@@ -394,13 +439,20 @@ struct Frame {
     thread = GetCurrentThreadId();
     reversed = depth == 0.f;
   }
-  void Draw(Write state) noexcept {
-    if (!view || other_depth || state == Write::NONE) return;
-    if (thread != GetCurrentThreadId()) invalid = true;
-    else if (other_color) contaminated = true;
-    else if (state == Write::ATTACHED_DRAW) attached_draw = true;
-    else if (state != (reversed ? Write::REVERSED : Write::FORWARD)) contaminated = true;
-    else written = true;
+  void Draw(DrawEvidence draw) noexcept {
+    if (!view || other_depth) return;
+    if (draw.state == Write::NONE) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      Remember(skipped, draw.detail);
+#endif
+      return;
+    }
+    if (thread != GetCurrentThreadId()) Invalidate(Cause::THREAD);
+    else if (other_color) Contaminate(draw.state == Write::UNKNOWN ? draw.detail : Cause::COLOR);
+    else if (draw.state == Write::ATTACHED_DRAW) attached_draw = true;
+    else if (draw.state != (reversed ? Write::REVERSED : Write::FORWARD)) {
+      Contaminate(draw.state == Write::UNKNOWN ? draw.detail : Cause::DIRECTION);
+    } else written = true;
   }
   bool ProbeCamera(uint32_t vertices) noexcept {
     ++camera_draws;
@@ -478,7 +530,9 @@ struct Owner {
   }
   void Retire(uint64_t handle) noexcept {
     if (!handle) return;
-    if (frame.texture == handle || frame.view == handle || frame.target.color == handle || reading) frame.invalid = true;
+    if (frame.texture == handle || frame.view == handle || frame.target.color == handle || reading) {
+      frame.Invalidate(Cause::RETIRED);
+    }
     if (texture == handle || frame.view == handle) texture = generation = 0;
     if (next.color == handle) next = {};
   }
@@ -569,7 +623,7 @@ void Observe(api::command_list* list, Callback callback) noexcept {
   if (!recording.load(std::memory_order_acquire)) return;
   With(list->get_device(), [&](Owner& owner) {
     if (owner.active && owner.list == list) {
-      if (owner.reading) owner.frame.invalid = true;
+      if (owner.reading) owner.frame.Invalidate(Cause::BUSY);
       else callback(owner);
     }
   });
@@ -587,7 +641,7 @@ inline void States(api::command_list* list, uint32_t count, const api::dynamic_s
     auto& frame = owner.frame;
     if (!owner.active || owner.list != list || !frame.target.pure || frame.invalid) return;
     if (owner.reading || (frame.view && frame.thread != GetCurrentThreadId())) {
-      frame.invalid = true;
+      frame.Invalidate(owner.reading ? Cause::BUSY : Cause::THREAD);
       return;
     }
     for (uint32_t i = first; i < count; ++i) {
@@ -628,10 +682,17 @@ void Sample(api::command_list* list, bool clear, Read read
   With(device, [&](Owner& owner) {
     if (!owner.active || owner.list != list || owner.frame.invalid) return;
     if (owner.reading) {
-      owner.frame.invalid = true;
+      owner.frame.Invalidate(Cause::BUSY);
       return;
     }
-    if (!clear && (!owner.frame.view || owner.frame.other_depth || owner.frame.contaminated || owner.stream)) return;
+    if (!clear && (!owner.frame.view || owner.frame.other_depth || owner.frame.contaminated || owner.stream)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (owner.frame.view && !owner.frame.contaminated) {
+        owner.frame.Remember(owner.frame.skipped, owner.frame.other_depth ? Cause::OTHER_DEPTH : Cause::STREAM);
+      }
+#endif
+      return;
+    }
     ticket = owner.ticket;
     frame = owner.frame;
     owner.reading = true;
@@ -640,7 +701,7 @@ void Sample(api::command_list* list, bool clear, Read read
   std::optional<CameraSample> camera;
   auto* native = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
   if (native) read(native, &frame, &camera);
-  else frame.invalid = true;
+  else frame.Invalidate(Cause::DEVICE);
   With(device, [&](Owner& owner) {
     if (owner.ticket != ticket || !owner.reading) return;
     owner.reading = false;
@@ -675,7 +736,7 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
 #endif
                          );
     if (!texture) {
-      if (frame->view && frame->view == view.handle) frame->contaminated = true;
+      if (frame->view && frame->view == view.handle) frame->Contaminate(Cause::CLEAR_BIND);
       else frame->Bind(0, view.handle);
       return;
     }
@@ -698,7 +759,7 @@ inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances,
       if (frame->recheck && !frame->other_color) {
         const auto texture = Bound(native, frame->target, frame->view);
         if (!texture || reinterpret_cast<uintptr_t>(texture.Get()) != frame->texture) {
-          frame->contaminated = true;
+          frame->Contaminate(Cause::REBIND);
           return;
         }
         frame->recheck = false;
@@ -707,9 +768,9 @@ inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances,
         frame->Draw(frame->states.Observe(native, frame->target, frame->reversed));
         return;  // GetTransform also cannot supply a PURE camera.
       }
-      const auto state = ObserveWrite(native, frame->target);
-      frame->Draw(state);
-      if (!frame->target.motion || frame->invalid || frame->contaminated || state == Write::NONE
+      const auto draw = ObserveWrite(native, frame->target);
+      frame->Draw(draw);
+      if (!frame->target.motion || frame->invalid || frame->contaminated || draw.state == Write::NONE
           || !frame->ProbeCamera(vertices)) return;
 
       ComPtr<IDirect3DVertexShader9> shader;
@@ -773,8 +834,8 @@ inline bool Indexed(api::command_list* list, uint32_t vertices, uint32_t instanc
 inline bool Copy(api::command_list* list, api::resource, api::resource dest) noexcept {
   Observe(list, [&](Owner& owner) {
     if (dest.handle && (dest.handle == owner.frame.texture || dest.handle == owner.frame.view)) {
-      if (owner.frame.thread != GetCurrentThreadId()) owner.frame.invalid = true;
-      else owner.frame.contaminated = true;
+      if (owner.frame.thread != GetCurrentThreadId()) owner.frame.Invalidate(Cause::THREAD);
+      else owner.frame.Contaminate(Cause::COPY);
     }
   });
   return false;
@@ -799,6 +860,46 @@ inline void Finish(api::command_queue* queue, api::swapchain* chain) noexcept {
 }
 }  // namespace internal
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// One first rejection for each conflicting or unwritten depth request.
+// A PURE state that was not observed is context, never itself a rejection.
+struct FailureReport {
+  struct Bucket {
+    uint32_t count = 0, previous_draw = 0, other_color = 0, pure_unset = 0;
+    SelectionResult reason = SelectionResult::NO_SCOPE;
+  };
+  std::array<Bucket, static_cast<size_t>(internal::Cause::COUNT)> buckets{};
+
+  void Add(SelectionResult reason, const internal::Failure& failure) noexcept {
+    if (reason != SelectionResult::CONFLICT && reason != SelectionResult::NO_WRITE) return;
+    auto& bucket = buckets[static_cast<size_t>(failure.cause)];
+    bucket.reason = reason;
+    ++bucket.count;
+    bucket.previous_draw += failure.previous_draw;
+    bucket.other_color += failure.other_color;
+    bucket.pure_unset += failure.pure_unset;
+  }
+
+  void Report(uint64_t generation, uint64_t first, uint64_t last) const noexcept {
+    constexpr std::array names = {"unknown", "state_query", "z_mode", "compare", "direction", "viewport",
+        "scissor", "thread", "other_color", "rebind", "clear", "clear_bind", "copy", "retired", "busy",
+        "device", "no_draw", "other_depth", "stream", "test_off", "mask_off", "test_reject"};
+    static_assert(names.size() == static_cast<size_t>(internal::Cause::COUNT));
+    for (size_t i = 0; i != buckets.size(); ++i) {
+      const auto& bucket = buckets[i];
+      if (!bucket.count) continue;
+      char text[320];
+      std::snprintf(text, sizeof(text),
+          "NR-BRIDGE depth9_cause evidence=cpu_events generation=%llu first=%llu last=%llu "
+          "reason=%s cause=%s count=%u previous_draw=%u other_color=%u pure_unset=%u",
+          generation, first, last, bucket.reason == SelectionResult::CONFLICT ? "conflict" : "no_write",
+          names[i], bucket.count, bucket.previous_draw, bucket.other_color, bucket.pure_unset);
+      reshade::log::message(reshade::log::level::info, text);
+    }
+  }
+};
+#endif
+
 // Begin at the top of the source Present callback, before any try-lock or
 // early return. Only a demanded, selected source can arm a new interval.
 // Recording resumes at finish_present, after other add-ons have rendered.
@@ -808,11 +909,13 @@ class PresentScope {
   uint64_t ticket_ = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   SelectionResult selection_ = SelectionResult::NO_SCOPE;
+  internal::Failure failure_;
 #endif
 
  public:
 #if defined(NR_NEXUS_DEV_CONTROL)
   SelectionResult Selection() const noexcept { return selection_; }
+  void ReportFailure(FailureReport& report) const noexcept { report.Add(selection_, failure_); }
 #endif
   PresentScope() = default;
   PresentScope(const PresentScope&) = delete;
@@ -891,9 +994,16 @@ class PresentScope {
     if (!frame.Ready(next)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (!frame.target.color) return reject(SelectionResult::UNARMED);
-      if (frame.invalid || frame.contaminated) return reject(SelectionResult::CONFLICT);
+      if (frame.invalid || frame.contaminated) {
+        failure_ = frame.conflict;
+        return reject(SelectionResult::CONFLICT);
+      }
       if (!frame.view) return reject(frame.clear_seen ? SelectionResult::UNMATCHED_CLEAR : SelectionResult::NO_CLEAR);
-      if (!frame.HasDraw()) return reject(SelectionResult::NO_WRITE);
+      if (!frame.HasDraw()) {
+        frame.Remember(frame.skipped, internal::Cause::NO_DRAW);
+        failure_ = frame.skipped;
+        return reject(SelectionResult::NO_WRITE);
+      }
       if (frame.thread != GetCurrentThreadId()) return reject(SelectionResult::WRONG_THREAD);
 #endif
       return reject(SelectionResult::SOURCE_CHANGED);

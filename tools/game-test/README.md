@@ -168,6 +168,12 @@
 
 DEV 源端的 `NR-BRIDGE depth9_bound` 按清除事件记录首个拒绝条件（如 `depth_unsupported`、`color_not_backbuffer`、`extra_rt`）；同一帧可多次发生，不是帧数或成功使用深度的次数。`color_known=0` 表示在核验资源身份时已返回，没有额外查询颜色描述。
 
+DEV 的 `NR-BRIDGE depth9_cause` 与 `depth9` 共用 `generation/first/last` 窗口。按 `reason` 分别累加非零 `count`，应与主行的 `conflict`、`no_write` 对应。每次请求只计一次，完整清除重置此前可恢复的内容冲突，跨线程或资源销毁仍使整帧失效。
+
+- `conflict` 记录首个冲突。`direction` 为深度比较方向与清除值相反，`compare` 为不支持的比较，`z_mode/state_query` 为深度模式或状态读取异常，`viewport/scissor` 为覆盖不足或查询失败。`other_color` 表示同一深度附着于其他颜色时出现可能写入的绘制，`rebind` 为回到原目标后校验失败。`clear/clear_bind` 为清除范围、值或绑定不符，`copy/retired/thread/busy/device` 分别指覆盖、销毁、线程、重叠采样或设备问题。
+- `no_write` 记录首个被跳过的绘制。`test_off/mask_off/test_reject` 表示深度测试或写入关闭、已知比较不产生新深度，`other_depth/stream` 为其他深度或仅处理顶点。没有观察到这类绘制时记 `no_draw`。
+- `previous_draw`、`other_color`、`pure_unset` 是同一原因下可重叠的子计数，分别表示此前已有合格绘制、首因发生时绑定其他颜色、纯设备未观察到全部测试开关、写掩码和比较状态。状态缺失本身不阻止交付。日志记录 CPU 观察结果，无法证明像素实际写入。
+
 纯设备或设备检查未通过时，DEV 源端每队列每秒至多记录一条 `NR-BRIDGE depth9_device`。其中 `pure_present` 用于核对纯设备的当前表面，`unsupported_present` 记录设备检查失败。先查看 `ex_hr` 和 `creation_hr`，两者成功时 `pure=1` 表示纯设备。`dsv_hr`、`desc_hr`、`texture_hr` 分别对应 Present 时的深度绑定、原生表面描述和纹理容器查询，`8000000a` 表示未查询。仅在描述查询成功时解读 `depth_format`，其中 `5a544e49` 是 INTZ，`0000004b` 是 D24S8。该样本只反映 Present 时的绑定，无法确认更早绘制所用的深度。
 
 传入 `-AdapterDirectory`、对应目标 `-Api` 及适用的 `-AdapterConfig`。开启处理时同时指定 `-CandidateDirectory` 和 `-ReShadeBridgeDirectory`。核对原始分辨率、实际源纹理、物理目标和已加载模块，避免把转换层或桌面缩放计为 Nexus 超分。

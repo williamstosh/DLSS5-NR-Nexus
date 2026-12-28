@@ -101,6 +101,7 @@ struct __declspec(uuid("7509c2cc-48cc-4207-9bdf-7cd3d114bef2")) Output {
   bridge::depth11::Window depth;
   struct {
     using Reason = bridge::depth9::SelectionResult;
+    bridge::depth9::FailureReport failures;
     std::array<uint32_t, static_cast<size_t>(Reason::COUNT)> reasons{};
     uint64_t since = 0, generation = 0, first = 0;
     uint64_t forwarded = 0, color_accepted = 0;
@@ -497,6 +498,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               auto& stats = output->depth9;
               ++stats.requested;
               ++stats.reasons[static_cast<size_t>(depth9_scope.Selection())];
+              depth9_scope.ReportFailure(stats.failures);
               if (result.texture) ++stats.converted;
 #endif
               result.route_generation = ticket.generation;
@@ -671,6 +673,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
           n(R::NO_SCOPE), n(R::UNSUPPORTED_DEVICE), n(R::UNARMED), n(R::NO_CLEAR), n(R::UNMATCHED_CLEAR),
           n(R::CONFLICT), n(R::NO_WRITE), n(R::WRONG_THREAD), n(R::SOURCE_CHANGED), n(R::BORROW_FAILED), output->dx9.Depth().Error());
         reshade::log::message(Level::info, text);
+        stats.failures.Report(stats.generation, stats.first, source_seq);
         stats = {.since = now, .generation = page->route.generation, .first = source_seq + 1,
                  .forwarded = route_status.depth_pairs_forwarded, .color_accepted = route_status.depth_pairs_color_accepted};
       }

@@ -22,6 +22,8 @@ using Event = reshade::addon_event;
 std::map<Event, void*> callbacks;
 #if defined(NR_NEXUS_DEV_CONTROL)
 std::vector<std::string> bound_logs;
+depth::FailureReport failures;
+using Cause = depth::internal::Cause;
 #endif
 
 void Check(bool pass, const char* reason) {
@@ -29,6 +31,14 @@ void Check(bool pass, const char* reason) {
   std::fprintf(stderr, "FAIL %s\n", reason);
   std::exit(1);
 }
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+const depth::FailureReport::Bucket& Failure(Cause cause, depth::SelectionResult reason = depth::SelectionResult::CONFLICT) {
+  const auto& bucket = failures.buckets[static_cast<size_t>(cause)];
+  Check(bucket.count == 1 && bucket.reason == reason, "wrong first rejection for this request");
+  return bucket;
+}
+#endif
 
 template <Event event>
 auto Callback() {
@@ -275,6 +285,14 @@ uint64_t Present(bool expect, bool reversed = false, bool demand = true,
     if (demand) {
       Check((scope.Selection() == depth::SelectionResult::BORROWED) == expect,
             "selection result must describe actual candidate ownership");
+      failures = {};
+      scope.ReportFailure(failures);
+      uint32_t total = 0;
+      for (const auto& bucket : failures.buckets) total += bucket.count;
+      const bool rejected = scope.Selection() == depth::SelectionResult::CONFLICT
+          || scope.Selection() == depth::SelectionResult::NO_WRITE;
+      Check(total == static_cast<uint32_t>(rejected) && !failures.buckets[0].count,
+            "account once per conflict/no-write and never on accepted or unrelated outcomes");
     }
 #endif
     if (candidate) {
@@ -319,6 +337,9 @@ void TestSegments(bool pure) {
   Draw();
   Clear();
   Present(false);  // A full clear cannot inherit earlier draws.
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Failure(Cause::NO_DRAW, depth::SelectionResult::NO_WRITE);
+#endif
 
   for (const bool written : {false, true}) {
     Clear();
@@ -330,6 +351,9 @@ void TestSegments(bool pure) {
     Check(reads == scene.reads, "unrelated depth draws skip the main attachment");
     bind(false, &surface);
     Present(written);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (!written) Failure(Cause::OTHER_DEPTH, depth::SelectionResult::NO_WRITE);
+#endif
   }
 
   Clear();
@@ -347,6 +371,9 @@ void TestSegments(bool pure) {
   Draw();
   scene.foreign = false;
   Present(false);  // Event handles cannot replace a successful native rebind check.
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Failure(Cause::REBIND);
+#endif
 
   for (const bool reclear : {false, true}) {
     Clear();
@@ -357,6 +384,19 @@ void TestSegments(bool pure) {
     if (reclear) Clear();
     Draw();
     Present(reclear);  // Same depth with an unrelated color was written.
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (!reclear) {
+      const auto& rejected = Failure(Cause::COLOR);
+      Check(rejected.other_color == 1 && rejected.previous_draw == 1 && rejected.pure_unset == static_cast<uint32_t>(pure),
+            "record draw context before the original target is rebound");
+      const auto lines = bound_logs.size();
+      failures.Report(3, 101, 220);
+      Check(bound_logs.size() == lines + 1
+                && bound_logs.back().find("depth9_cause evidence=cpu_events generation=3 first=101 last=220 "
+                                          "reason=conflict cause=other_color count=1 previous_draw=1 other_color=1")
+                    != std::string::npos, "only nonempty causes accompany the matching window");
+    }
+#endif
   }
   Clear();
   Draw();
@@ -569,6 +609,9 @@ int main() {
   reject([] { scene.z = D3DZB_USEW; });
   reject([] { scene.getters = false; });
   reject([] { scene.compare = D3DCMP_ALWAYS; });
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Failure(Cause::COMPARE);
+#endif
   reject([] { scene.compare = D3DCMP_GREATER; });
   reject([] { scene.scissor = TRUE; });
   reject([] { --scene.viewport.Width; });
@@ -581,6 +624,9 @@ int main() {
   reject([] { scene.levels = 2; });
   reject([] { Draw(); Clear(.5f); });
   reject([] { Draw(); scene.compare = D3DCMP_GREATER; });
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(Failure(Cause::DIRECTION).previous_draw == 1, "preserve an earlier accepted draw on conflict");
+#endif
   reject([] { Callback<Event::destroy_resource_view>()(&fixture_device, {surface.Id()}); });
   reject([] { Callback<Event::destroy_resource>()(&fixture_device, {texture.Id()}); });
   reject([] { Callback<Event::copy_resource>()(&commands, {}, {texture.Id()}); });
@@ -682,23 +728,38 @@ int main() {
   state(Dynamic::depth_enable, FALSE);
   Draw();
   Present(false);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Failure(Cause::TEST_OFF, depth::SelectionResult::NO_WRITE);
+#endif
   Clear();
   state(Dynamic::depth_write_mask, FALSE);
   Draw();
   Present(false);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Failure(Cause::MASK_OFF, depth::SelectionResult::NO_WRITE);
+#endif
   Clear();
   state(Dynamic::depth_func, static_cast<uint32_t>(api::compare_op::greater));
   Draw();
   Present(false);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(Failure(Cause::DIRECTION).pure_unset == 1, "observed comparison wins even with unobserved test and mask");
+#endif
   Clear();
   state(Dynamic::scissor_enable, TRUE);
   Draw();
   Present(false);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Failure(Cause::SCISSOR);
+#endif
   Clear();
   --scene.viewport.Width;
   Draw();
   ++scene.viewport.Width;
   Present(false);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Failure(Cause::VIEWPORT);
+#endif
   scene.desc.Format = D3DFMT_D24S8;
   Clear();
   Draw();
@@ -714,6 +775,9 @@ int main() {
   foreign_state.join();
   Draw();
   Present(false);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Failure(Cause::THREAD);
+#endif
   Clear();
   scene.during_viewport = [] { Present(false); };
   Draw();
