@@ -14,6 +14,8 @@ using census_policy::DumpKind;
 
 struct Op { const char* kind = ""; uint32_t destination = 0, source = 0; };
 
+struct ConstantBinding { const char* stage; UINT slot, buffer, offset, bytes; };
+
 struct Pass
 {
     uint32_t rtv[8]{};                 // resource ids by slot, 0 = empty
@@ -28,6 +30,7 @@ struct Pass
     std::vector<std::pair<uint32_t, uint32_t>> psrv, csrv;
     std::vector<uint32_t> uav;
     std::vector<Op> ops;
+    std::vector<ConstantBinding> constants;
 };
 
 class SrwExclusive
@@ -315,6 +318,39 @@ inline void NoteShaderResources(ID3D11DeviceContext* context, std::vector<std::p
     }
 }
 
+// Snapshot actual shader slots with the first draw/dispatch whose shaders we
+// already record. Like Looks11::ReadBindings, preserve D3D11.1 subranges.
+inline void NoteConstantBuffers(ID3D11DeviceContext* context, Pass& pass)
+{
+    constexpr UINT kSlots = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+    ComPtr<ID3D11DeviceContext1> ranged;
+    context->QueryInterface(IID_PPV_ARGS(&ranged));
+    const auto capture = [&](const char* stage, auto get, auto getRange) {
+        ID3D11Buffer* bound[kSlots]{};
+        UINT first[kSlots]{}, count[kSlots]{};
+        if (ranged) (ranged.Get()->*getRange)(0, kSlots, bound, first, count);
+        else (context->*get)(0, kSlots, bound);
+        ComPtr<ID3D11Buffer> buffers[kSlots];
+        for (UINT i = 0; i < kSlots; ++i) buffers[i].Attach(bound[i]);
+        for (UINT i = 0; i < kSlots; ++i) {
+            if (!buffers[i]) continue;
+            D3D11_BUFFER_DESC desc{};
+            buffers[i]->GetDesc(&desc);
+            const UINT offset = first[i] * 16;
+            const UINT available = desc.ByteWidth - (std::min)(offset, desc.ByteWidth);
+            const UINT bytes = ranged ? (std::min)(count[i] * 16, available) : available;
+            std::lock_guard lock(gMutex);
+            pass.constants.push_back({stage, i, ResourceIdLocked(buffers[i].Get()), offset, bytes});
+        }
+    };
+    if (pass.compute) {
+        capture("cs", &ID3D11DeviceContext::CSGetConstantBuffers, &ID3D11DeviceContext1::CSGetConstantBuffers1);
+    } else {
+        capture("vs", &ID3D11DeviceContext::VSGetConstantBuffers, &ID3D11DeviceContext1::VSGetConstantBuffers1);
+        capture("ps", &ID3D11DeviceContext::PSGetConstantBuffers, &ID3D11DeviceContext1::PSGetConstantBuffers1);
+    }
+}
+
 inline void OnWork(ID3D11DeviceContext* context, bool compute, UINT count, UINT instances, bool indirect) noexcept
 try
 {
@@ -355,6 +391,7 @@ try
     }
     if (first)
     {
+        NoteConstantBuffers(context, *pass);
         if (compute)
         {
             ID3D11ComputeShader* shader = nullptr;
@@ -696,6 +733,14 @@ inline void WriteTimeline(uint64_t frame, int burst, int burstIndex, const std::
         WritePairs(out, pass.csrv);
         out += ",\"uav\":";
         WriteIdList(out, pass.uav);
+        out += ",\"first_work_cbv\":[";
+        for (size_t i = 0; i < pass.constants.size(); ++i)
+        {
+            const auto& binding = pass.constants[i];
+            Append(out, "%s{\"stage\":\"%s\",\"slot\":%u,\"buffer\":%u,\"offset\":%u,\"bytes\":%u}",
+                i ? "," : "", binding.stage, binding.slot, binding.buffer, binding.offset, binding.bytes);
+        }
+        out += ']';
         Append(out, ",\"fullscreen\":%s,\"deferred\":%s,\"ops\":[", pass.fullscreen && pass.draws ? "true" : "false", pass.deferred ? "true" : "false");
         for (size_t opIndex = 0; opIndex < pass.ops.size(); ++opIndex)
         {

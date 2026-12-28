@@ -73,6 +73,7 @@ class Layers:
         self.out = out
         self.frame = frame
         self.rows = []
+        self.constants = []
 
     def _save(self, image, mode, info):
         name = f"layer-{self.frame}-{len(self.rows):04d}.png"
@@ -108,6 +109,34 @@ class Layers:
         else:
             self._save(_image(pixels[..., :3]), "rgb_clipped", info)
 
+    def _bindings(self, dash, timeline):
+        # A range overlaps recorded matrix bytes. That does not prove which shader read them.
+        offsets = {}
+        for matrix in timeline.get("matrices") or []:
+            buffer = dash.int_field(matrix, "buffer", 0)
+            offset = dash.int_field(matrix, "offset", 0)
+            if buffer is not None and offset is not None:
+                offsets.setdefault(buffer, set()).add(offset)
+        for event in timeline.get("passes") or []:
+            if not isinstance(event, dict):
+                continue
+            for source in ("first_work_cbv", "root_cbv_updates"):
+                for cb in event.get(source) or []:
+                    buffer = dash.int_field(cb, "buffer", 0)
+                    base = dash.int_field(cb, "offset", 0)
+                    size = dash.int_field(cb, "bytes", 0)
+                    if buffer is None or base is None or size is None:
+                        continue
+                    record = dict(source=source, pass_index=dash.int_field(event, "i", 0), buffer=buffer,
+                                  offset=base, bytes=size, matrix_offsets=sorted(
+                                      off for off in offsets.get(buffer, ()) if base <= off and off + 64 <= base + size))
+                    if source == "first_work_cbv":
+                        record.update(stage=cb.get("stage"), slot=dash.int_field(cb, "slot", 0))
+                    else:
+                        fields = ("before_work", "stages", "parameter", "heap", "cpu_page", "scanned")
+                        record.update({key: dash.int_field(cb, key, 0) for key in fields})
+                    self.constants.append(record)
+
     def census(self, dash, folder, census, audit):
         seen = set()
         for ref in audit.refs:
@@ -133,7 +162,8 @@ class Layers:
         for timeline in census.timelines:
             if timeline.get("frame") != self.frame:
                 continue
-            for resource in timeline.get("resources", []):
+            self._bindings(dash, timeline)
+            for resource in timeline.get("resources") or []:
                 rid = dash.int_field(resource, "id", 0)
                 if rid is not None and rid not in seen:
                     self.rows.append(dict(resource=rid, status="metadata_only"))
@@ -143,6 +173,9 @@ class Layers:
         for index, frame in enumerate(frames):
             if frame["frame"] != self.frame:
                 continue
+            for cb in frame.get("constant_buffers", []):
+                self.constants.append(dict(source="captured_range", manifest_index=index, slot=cb.get("slot"),
+                                           offset=cb.get("offset"), bytes=cb.get("size")))
             textures = ([frame["color"]] if frame["color"] else []) + frame["candidates"]
             for texture in textures:
                 info = dict(manifest_index=index, binding=texture.get("binding"), resource=texture.get("id"),
@@ -163,5 +196,5 @@ class Layers:
         self._save(_check(previous, current, x, y, delta), "reprojection_check", info)
 
     def report(self):
-        return dict(frame=self.frame, scope="saved_pixels_only", planes=self.rows,
+        return dict(frame=self.frame, scope="offline_observations_only", planes=self.rows, constants=self.constants,
                     saved=sum(row["status"] == "saved" for row in self.rows))

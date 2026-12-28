@@ -107,6 +107,20 @@ An unobserved field, a refused session or a short sample cannot establish that a
 Exit 0 means analysis completed. Use the separate dispatch capture for `--rules` validation and live
 receipts to establish runtime consumption.
 
+For an offline Layer View, choose a source frame number from the timeline. The command below uses
+`$frame` for that number and a fresh output directory. The same option works with a regular dispatch capture.
+
+```powershell
+python -B tools/scene-feed/analyze.py "$run/capture-review/01-turn" --layers $frame --out "$run/layers-$frame"
+```
+
+`report.json` lists saved PNGs and per-plane results under `layers.planes`. A timeline-only resource
+appears as `metadata_only`. The RG preview scales channels separately until the encoding is known.
+Use the decoded motion and reprojection views for direction checks. `layers.constants` relates
+64-byte matrix candidates to recorded binding ranges. DX11 samples the first work's slots. DX12
+records root CBV updates and how many bytes were readable. An empty list can mean that the capture
+predates this metadata. These images and binding records stay with the local test artifacts.
+
 ### MFG-Unlocker cross-check
 
 For a recognized UE4 camera track the same command also runs the
@@ -217,6 +231,13 @@ TAAU 的场景色、深度、速度及抖动按有效渲染尺寸计算，历史
 按资源保留跳过原因。DX12 着色器读取次数记为未知。`sessions[0]` 分别保留时序、深度、速度、矩阵和相机测量，综合结论
 仅适用于本次观察到的运动与深度组合。未观察到、采集被拒或短样本均无法断定游戏缺少该字段。退出码 0 表示分析完成。
 冻结规则 `--rules` 仍走原调用采集回放，实际消费另查运行回执。
+
+离线 Layer View 以时间线中的源帧号为准。把帧号赋给 `$frame`，按[英文示例](#d3d11-and-d3d12-resource-census)
+使用 `--layers $frame` 和新的输出目录。普通调用采集也可沿用该参数。查看 `report.json` 中的 `layers.planes`
+了解每个平面保存的 PNG 和读取结果。只有时间线记录时显示 `metadata_only`。未知编码的 RG 预览按通道分别拉伸，
+判断方向时查看已解码运动和重投影图。`layers.constants` 将完整落在绑定范围内的 64 字节矩阵候选关联到常量缓冲。
+DX11 记录首个绘制或计算的槽位，DX12 记录根 CBV 更新和实际可读字节数，旧样本可能没有这些记录。
+图片和绑定信息随本地测试产物一同保护和收尾。
 
 ### MFG-Unlocker 交叉核验
 

@@ -370,6 +370,17 @@ int RunNativeMenuGuideTest() {
       c12::BeginRun(true, 1);
       c12::OpenWindow();
       c12::OnReset(gpu.list.Get());
+      auto upload = gpu.Buffer(512, D3D12_HEAP_TYPE_UPLOAD);
+      const float matrix[]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+      void* mapped = nullptr;
+      const D3D12_RANGE empty{}, written{256, 256 + sizeof(matrix)};
+      Check(SUCCEEDED(upload->Map(0, &empty, &mapped)), "census upload");
+      std::memcpy(static_cast<uint8_t*>(mapped) + written.Begin, matrix, sizeof(matrix));
+      upload->Unmap(0, &written);
+      const auto stages = static_cast<uint32_t>(reshade::api::shader_stage::compute);
+      c12::OnRootCbv(gpu.list.Get(), stages, 2, upload.Get(), 256, sizeof(matrix));
+      c12::OnRootCbv(gpu.list.Get(), stages, 3, upload.Get(), 256, sizeof(matrix));
+      c12::OnWork(gpu.list.Get(), c12::Work::eDispatch, 0, 1, 1);
       const float expected[]{0.125f, -0.25f, 0.f, 0.f};
       gpu.list->ClearRenderTargetView(target, expected, 0, nullptr);
       c12::OnOp(gpu.list.Get(), "clear_rtv", rg.Get(), nullptr);
@@ -386,6 +397,13 @@ int RunNativeMenuGuideTest() {
       c12::gBurstNumber = 1;
       c12::FinishSample(chain.Get(), 23, passes);
       c12::StopRecording();
+      Check(!passes.empty() && passes[0].constants.size() == 2
+                && passes[0].constants[0].parameter == 2 && passes[0].constants[1].parameter == 3
+                && passes[0].constants[0].offset == 256 && passes[0].constants[0].scanned == sizeof(matrix)
+                && passes[0].constants[1].scanned == 0 && passes[0].constants[1].stages == stages
+                && writer.current.lines.find("\"root_cbv_updates\":[{") != std::string::npos
+                && writer.current.lines.find("\"offset\":256,\"class\":\"near_identity\"") != std::string::npos,
+            "census retains both root slots and scans an already bound upload range once");
       const auto& outputs = writer.current.dumps;
       const auto found = std::ranges::find_if(outputs, [](const auto& dump) {
         return dump.first.find(L"-rg-") != std::wstring::npos;

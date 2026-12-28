@@ -314,15 +314,16 @@ inline bool UpdateList(api::command_list* list, const void* data, api::resource 
   if (Available()) Update(list->get_device(), data, target, offset, bytes);
   return false;
 }
-inline void Cbv(api::command_list* list, api::shader_stage, api::pipeline_layout, uint32_t,
+inline void Cbv(api::command_list* list, api::shader_stage stages, api::pipeline_layout, uint32_t parameter,
                 const api::descriptor_table_update& update) {
   if (update.type != api::descriptor_type::constant_buffer || !update.descriptors) return;
   Observe([&] {
     if (!Uses12(list)) return;
-    const auto owner = embedded_fsr2::Owner(device);
-    if (!owner) return;
     for (const auto& range : std::span(static_cast<const api::buffer_range*>(update.descriptors), update.count)) {
-      if (range.buffer.handle) dx12::OnRootCbv(List(list), *owner, Object<ID3D12Resource>(range.buffer.handle), range.offset, range.size);
+      if (range.buffer.handle) {
+        dx12::OnRootCbv(List(list), static_cast<uint32_t>(stages), parameter,
+                        Object<ID3D12Resource>(range.buffer.handle), range.offset, range.size);
+      }
     }
   });
 }

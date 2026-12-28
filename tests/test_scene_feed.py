@@ -343,7 +343,19 @@ class SceneFeedTests(unittest.TestCase):
                               backbuffer=size, depth_src=size, velocity_src=size, velocity="uv_negative_x",
                               depth_skipped="unsupported", decoys=False)
         folder, _ = dash.write_synth_census(self.root, case)
+        manifest = folder / dash.CENSUS_FILE
+        rows = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()]
+        timeline = next(r for r in rows if r["type"] == "timeline" and r["frame"] == 1001)
+        timeline["passes"][1]["root_cbv_updates"] = [
+            dict(buffer=20001, parameter=parameter, offset=256, bytes=size, stages=32, scanned=64 if parameter == 2 else 0)
+            for parameter, size in ((2, 64), (3, 32))]
+        timeline["matrices"].append({"buffer": 20001, "offset": 256, "class": "near_identity",
+                                     "m": np.eye(4).ravel().tolist()})
+        manifest.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         report = analyze(folder, self.out, layer_frame=1001)
+        cb, short = report["layers"]["constants"]
+        self.assertEqual((cb["pass_index"], cb["parameter"], cb["matrix_offsets"]), (1, 2, [256]))
+        self.assertEqual((short["parameter"], short["matrix_offsets"]), (3, []))
         self.assertEqual(report["mode"], "census")
         self.assertEqual(report["layers"]["saved"], 2)
         planes = {p["resource"]: p for p in report["layers"]["planes"]}
@@ -364,7 +376,6 @@ class SceneFeedTests(unittest.TestCase):
         self.assertIsNone(inventory[dash.SYNTH_RES_HISTORY]["passes_reading"])
         self.assertFalse((self.out / "rules.json").exists())
 
-        manifest = folder / dash.CENSUS_FILE
         rows = manifest.read_text(encoding="utf-8").splitlines()
         rows[0] = json.dumps(dict(json.loads(rows[0]), session=12, schema=dash_census.CENSUS_SCHEMA))
         manifest.write_text("\n".join(rows), encoding="utf-8")

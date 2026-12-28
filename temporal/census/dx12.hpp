@@ -24,6 +24,13 @@ inline constexpr size_t kMaxListStates = 8192;
 struct Op { const char* kind = ""; uint32_t destination = 0, source = 0; };
 struct ViewInfo { ID3D12Resource* resource = nullptr; DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; };   // identity only
 
+struct RootUpdate
+{
+    uint32_t stages, parameter, buffer;
+    uint64_t offset, bytes;
+    uint32_t heap, cpuPage, scanned = 0, beforeWork = 0;
+};
+
 struct Pass
 {
     uint32_t rtv[8]{};                 // resource ids by slot, 0 = empty
@@ -38,6 +45,7 @@ struct Pass
     std::vector<std::pair<uint32_t, uint32_t>> csrv;
     std::vector<uint32_t> uav;
     std::vector<Op> ops;
+    std::vector<RootUpdate> constants;
 };
 
 struct Binding
@@ -100,6 +108,7 @@ struct ListState
     bool bindingCurrent = false;      // the newest pass was made from `bound`
     bool predicated = false;
     D3D12_GPU_VIRTUAL_ADDRESS lastRootCbv = 0;
+    std::vector<RootUpdate> pendingConstants;
     Counters counts;
     std::vector<Pass> passes;
     std::vector<MatrixRecord> matrices;
@@ -540,6 +549,7 @@ try
     state->bindingCurrent = false;
     state->predicated = false;
     state->lastRootCbv = 0;
+    state->pendingConstants.clear();
     state->closed = false;
     state->open = armed;
     state->type = type;
@@ -600,6 +610,16 @@ try
     InsideScope inside;
     SrwExclusive guard(state->lock);
     if (!state->open) return;
+    // The root updates precede this work item, even if a different stage
+    // uses them later. Keep the event order; don't infer shader consumption.
+    const auto bindings = [&](Pass& pass) {
+        for (RootUpdate& binding : state->pendingConstants)
+        {
+            binding.beforeWork = pass.draws + pass.dispatches;
+            pass.constants.push_back(binding);
+        }
+        state->pendingConstants.clear();
+    };
     bool compute = work == Work::eDispatch;
     if (work == Work::eIndirect)
     {
@@ -620,6 +640,7 @@ try
             pass->compute = true;
             pass->fullscreen = false;
         }
+        bindings(*pass);
         pass->dispatches += calls;
         return;
     }
@@ -629,6 +650,7 @@ try
         FillBinding(*pass, state->bound);
         state->bindingCurrent = true;
     }
+    bindings(*pass);
     pass->draws += calls;
     pass->indices += uint64_t(count) * instances;
     if (work != Work::eDraw || !census_policy::FullscreenDraw(count, instances)) pass->fullscreen = false;
@@ -680,32 +702,42 @@ inline size_t ScanMatrices(const uint8_t* data, size_t bytes, MatrixHit* hits, s
     return count;
 }
 
-inline void OnRootCbv(ID3D12GraphicsCommandList* list, embedded_fsr2::Device& device, ID3D12Resource* owner,
-    uint64_t offset, uint64_t length) noexcept
+inline void OnRootCbv(ID3D12GraphicsCommandList* list, uint32_t stages, uint32_t parameter,
+    ID3D12Resource* owner, uint64_t offset, uint64_t length) noexcept
 try
 {
     ListState* const state = StateOf(list);
     if (!state || !owner) return;
-    const auto address = owner->GetGPUVirtualAddress() + offset;
     InsideScope inside;
     SrwExclusive guard(state->lock);
-    if (!state->open || address == state->lastRootCbv || state->matrices.size() >= kMatricesPerList) return;
-    state->lastRootCbv = address;
-    const uint64_t budget = (std::min<uint64_t>)(length, kScanBytesPerBinding);
-    if (budget < 64 || gScanBudget.fetch_sub(int64_t(budget), std::memory_order_relaxed) < int64_t(budget)) return;
-    // The existing UPLOAD reader owns Map/Unmap; never retain game mappings.
-    const embedded_fsr2::Source source{.address = address, .bytes = budget};
-    thread_local std::array<float, kScanBytesPerBinding / sizeof(float)> values;
-    const size_t bytes = source.Read(device, values) * sizeof(float);
-    if (!bytes) { ++state->counts.unmappedRootCbvs; return; }
-    thread_local MatrixHit hits[64];
-    const size_t count = ScanMatrices(reinterpret_cast<const uint8_t*>(values.data()), bytes, hits, std::size(hits));
-    if (!count) return;
-    uint32_t id = 0;
+    if (!state->open) return;
+    D3D12_RESOURCE_DESC desc{};
+    D3D12_HEAP_PROPERTIES heap{};
+    if (!SafeDescribe(owner, desc, &heap) || desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || offset >= desc.Width) return;
+    const uint64_t available = (std::min)(length, desc.Width - offset);
+    uint32_t id;
     {
         std::lock_guard lock(gCore->mutex);
         id = ResourceIdLocked(owner);
     }
+    state->pendingConstants.push_back({stages, parameter, id, offset, available, uint32_t(heap.Type), uint32_t(heap.CPUPageProperty)});
+    // GPU_UPLOAD has ABI value 5. The symbol isn't present in older Windows SDKs.
+    // A CUSTOM heap may be CPU-visible and still receive GPU writes. Describe
+    // that binding without racing the GPU or borrowing the game's write pointer.
+    constexpr auto kGpuUpload = static_cast<D3D12_HEAP_TYPE>(5);
+    if (heap.Type != D3D12_HEAP_TYPE_UPLOAD && heap.Type != kGpuUpload) { ++state->counts.unmappedRootCbvs; return; }
+    const auto address = owner->GetGPUVirtualAddress() + offset;
+    if (address == state->lastRootCbv || state->matrices.size() >= kMatricesPerList) return;
+    state->lastRootCbv = address;
+    const uint64_t budget = (std::min<uint64_t>)(available, kScanBytesPerBinding);
+    if (budget < 64 || gScanBudget.fetch_sub(int64_t(budget), std::memory_order_relaxed) < int64_t(budget)) return;
+    thread_local std::array<float, kScanBytesPerBinding / sizeof(float)> values;
+    const size_t bytes = embedded_fsr2::Source::ReadUpload(owner, offset, budget, values) * sizeof(float);
+    if (!bytes) { ++state->counts.unmappedRootCbvs; return; }
+    state->pendingConstants.back().scanned = uint32_t(bytes);
+    thread_local MatrixHit hits[64];
+    const size_t count = ScanMatrices(reinterpret_cast<const uint8_t*>(values.data()), bytes, hits, std::size(hits));
+    if (!count) return;
     const uint32_t offsetInMap = uint32_t(offset);
     for (size_t index = 0; index < count && state->matrices.size() < kMatricesPerList; ++index)
     {
@@ -1057,7 +1089,16 @@ inline void WriteTimeline(uint64_t frame, int burst, int burstIndex, FrameLog& l
         dx11::WritePairs(out, pass.csrv);
         out += ",\"uav\":";
         dx11::WriteIdList(out, pass.uav);
-        out += ',';
+        out += ",\"root_cbv_updates\":[";
+        for (size_t i = 0; i < pass.constants.size(); ++i)
+        {
+            const RootUpdate& cb = pass.constants[i];
+            Append(out, "%s{\"before_work\":%u,\"stages\":%u,\"parameter\":%u,\"buffer\":%u,\"offset\":%llu,"
+                "\"bytes\":%llu,\"heap\":%u,\"cpu_page\":%u,\"scanned\":%u}", i ? "," : "", cb.beforeWork, cb.stages,
+                cb.parameter, cb.buffer, static_cast<unsigned long long>(cb.offset), static_cast<unsigned long long>(cb.bytes),
+                cb.heap, cb.cpuPage, cb.scanned);
+        }
+        out += "],";
         Append(out, "\"fullscreen\":%s,\"deferred\":false,\"ops\":[", pass.fullscreen && pass.draws ? "true" : "false");
         for (size_t opIndex = 0; opIndex < pass.ops.size(); ++opIndex)
         {
