@@ -324,6 +324,7 @@ inline std::shared_ptr<Device> FindDevice(ID3D12Device* device) {
   return {};
 }
 
+using scene_feed::placement_dx12::kPlacement;
 using scene_feed::placement_dx12::NotePlaced;
 using scene_feed::placement_dx12::PlacementOf;
 
