@@ -36,7 +36,8 @@ class EmbeddedFsr2 {
   struct Sample {
     Resource buffer;
     uint32_t frame = 0;
-    uint32_t segment = 0;
+    uint32_t segment = 0, frame_index = 0, cut_source_frame = 0;
+    bool reset_probe = false;
     float green = 0, jitter_x = 0, jitter_y = 0, motion_x = 0;
     bool pending = false, wrong_groups = false, wrong_constants = false, resumed = false;
   };
@@ -52,13 +53,17 @@ class EmbeddedFsr2 {
   Size output_size_;
   DXGI_FORMAT output_format_;
   uint32_t generation_frame_ = 0;
-  uint32_t segment_ = 0;
-  bool faults_ = false, snorm_ = false;
+  uint32_t segment_ = 0, cut_source_frame_ = 0;
+  bool faults_ = false, snorm_ = false, explicit_cut_ = false;
+  bool known_depth_ = false, reversed_depth_ = false;
 
  public:
+  enum class DepthDirection { UNKNOWN, FORWARD, REVERSED };
   struct Mode {
     bool enabled = false, faults = false, source_switch = false;
     DXGI_FORMAT motion_resource = XY, motion_view = XY;
+    DepthDirection depth_direction = DepthDirection::UNKNOWN;
+    bool cut_probe = false;
   };
 
   struct Counts {
@@ -66,13 +71,15 @@ class EmbeddedFsr2 {
       uint32_t frames = 0, changed = 0;
     };
     std::array<Segment, 3> segments{};
-    uint32_t snorm_frames = 0;
+    uint32_t snorm_frames = 0, depth_frames = 0, cut_probe_frames = 0;
     uint32_t frames = 0, original = 0, changed = 0, wrong_groups = 0, wrong_constants = 0, resumed = 0, resumed_changed = 0;
   };
 
   EmbeddedFsr2(ID3D12Device* device, Size size, Mode mode, DXGI_FORMAT output_format)
       : render_{(size.width * 2 + 1) / 3, (size.height * 2 + 1) / 3}, output_size_(size),
-        output_format_(output_format), faults_(mode.faults), snorm_(mode.motion_view != XY) {
+        output_format_(output_format), faults_(mode.faults), snorm_(mode.motion_view != XY),
+        known_depth_(mode.depth_direction != DepthDirection::UNKNOWN),
+        reversed_depth_(mode.depth_direction == DepthDirection::REVERSED) {
     Check(render_.width >= 320 && render_.height >= 180, "embedded FSR2 needs at least 480 x 270 output");
     const D3D12_DESCRIPTOR_RANGE ranges[] = {
         {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4, 0, 0, 5}};
@@ -89,6 +96,8 @@ class EmbeddedFsr2 {
         int2 renderSize; int2 maxRenderSize; int2 displaySize; int2 colourSize;
         int2 lumaSize; int lumaMip; int frameIndex;
         float4 deviceToView; float2 jitter; float2 vectorScale; float2 downscale;
+        float2 jitterCancellation; float4 padding0; float4 padding1;
+        uint2 probePoint; uint resetProbe;
       };
       Texture2D<float> depth : register(t0);
       Texture2D<float2> vectors : register(t1);
@@ -108,17 +117,24 @@ class EmbeddedFsr2 {
       [numthreads(8, 8, 1)] void AccumulateCS(uint3 id : SV_DispatchThreadID) {
         const uint2 at = id.xy * uint2(renderSize) / uint2(displaySize);
         float4 prior = frameIndex ? accumulatedIn[id.xy] : float4(0, 0, 0, 0);
-        accumulated[id.xy] = colour[at] + (prior + dilatedIn[at].x + depth[at]) * 1e-30;
+        float4 value = colour[at] + (prior + dilatedIn[at].x + depth[at]) * 1e-30;
+        // A reserved history pixel observes the same prior-read branch as the ordinary accumulation.
+        if (resetProbe && all(id.xy == uint2(33, 0)))
+          value.a = frameIndex ? accumulatedIn[uint2(16, 16)].a : 0;
+        accumulated[id.xy] = value;
       }
       [numthreads(8, 8, 1)] void SpatialCS(uint3 id : SV_DispatchThreadID) {
         accumulated[id.xy] = colour[id.xy * uint2(renderSize) / uint2(displaySize)];
       }
       [numthreads(16, 16, 1)] void SharpenCS(uint3 id : SV_DispatchThreadID) {
         float4 value = accumulatedIn[id.xy];
+        if (resetProbe && all(id.xy == uint2(33, 0))) value.a = 1;
         output[id.xy] = all(id.xy < 32) ? value.bgra : value;
       }
       [numthreads(1, 1, 1)] void AfterCS(uint3 id : SV_DispatchThreadID) {
         dilated[id.xy] = jitter + float2(accumulatedIn[id.xy].g, 0);
+        if (deviceToView.z > 0) dilated[uint2(1, 0)] = float2(depth[uint2(0, 0)], depth[probePoint]);
+        if (resetProbe) dilated[uint2(2, 0)] = float2(frameIndex ? 1 : 0, accumulatedIn[uint2(33, 0)].a);
       }
     )";
     constexpr const char* ENTRIES[COUNT] = {"MeasureCS", "DilateCS", "AccumulateCS", "SharpenCS", "AfterCS", "SpatialCS"};
@@ -202,7 +218,7 @@ class EmbeddedFsr2 {
       device->CreateUnorderedAccessView(exposure_.Get(), nullptr, nullptr, at(8));
     }
     const D3D12_HEAP_PROPERTIES read_heap{.Type = D3D12_HEAP_TYPE_READBACK};
-    const D3D12_RESOURCE_DESC read_info{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 4 * BLOCK, .Height = 1,
+    const D3D12_RESOURCE_DESC read_info{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = (mode.cut_probe || known_depth_ ? 6 : 4) * BLOCK, .Height = 1,
         .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {.Count = 1}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     for (auto& sample : samples_) {
       CheckHr(device->CreateCommittedResource(&read_heap, D3D12_HEAP_FLAG_NONE, &read_info,
@@ -216,16 +232,24 @@ class EmbeddedFsr2 {
     Check(segment <= 2 && restored_output_, "invalid FSR2 switch segment");
     segment_ = segment;
     generation_frame_ = 0;
+    explicit_cut_ = false;
+  }
+
+  void CutHistory(uint32_t source_frame) {
+    generation_frame_ = 0;
+    explicit_cut_ = true;
+    cut_source_frame_ = source_frame;
   }
 
   // Called only after the source slot's fence or the final queue fence.
   void Read(UINT slot, Counts* counts) {
     auto& sample = samples_.at(slot);
     if (!sample.pending) return;
-    const D3D12_RANGE read_range{0, (snorm_ ? 3u : 2u) * BLOCK + 4}, no_write{0, 0};
+    const UINT last_probe = sample.reset_probe ? 5u : known_depth_ ? 4u : snorm_ ? 3u : 2u;
+    const D3D12_RANGE read_range{0, last_probe * BLOCK + 4}, no_write{0, 0};
     void* mapped = nullptr;
     CheckHr(sample.buffer->Map(0, &read_range, &mapped), "FSR2 readback");
-    uint16_t before[4]{}, shown[4]{}, after[2]{}, motion[2]{};
+    uint16_t before[4]{}, shown[4]{}, after[2]{}, motion[2]{}, depth[2]{}, reset_probe[2]{};
     const auto* bytes = static_cast<const uint8_t*>(mapped);
     std::memcpy(before, bytes, sizeof(before));
     if (output_format_ == RGBA) {
@@ -236,17 +260,37 @@ class EmbeddedFsr2 {
       }
     }
     std::memcpy(after, bytes + 2 * BLOCK, sizeof(after));
-    if (snorm_) {
+    if (snorm_ || sample.reset_probe) {
       std::memcpy(motion, bytes + 3 * BLOCK, sizeof(motion));
     }
+    if (known_depth_) std::memcpy(depth, bytes + 4 * BLOCK, sizeof(depth));
+    if (sample.reset_probe) std::memcpy(reset_probe, bytes + 5 * BLOCK, sizeof(reset_probe));
     sample.buffer->Unmap(0, &no_write);
     sample.pending = false;
     using DirectX::PackedVector::XMConvertHalfToFloat;
-    if (snorm_) {
-      // The signed texture is quantized to 16 bits and its sampled XY is stored in RG16F.
+    if (known_depth_) {
+      const float distant = XMConvertHalfToFloat(depth[0]), near_depth = XMConvertHalfToFloat(depth[1]);
+      Check(distant == (reversed_depth_ ? 0.f : 1.f) && near_depth == (reversed_depth_ ? .75f : .25f),
+            "FSR2 sampled real depth plane direction");
+      if (!counts->depth_frames) {
+        std::printf("{\"event\":\"fsr2_depth_sample\",\"frame\":%u,\"distant\":%.2f,\"near\":%.2f}\n",
+                    sample.frame, distant, near_depth);
+      }
+      ++counts->depth_frames;
+    }
+    if (sample.reset_probe) {
+      const float expected = sample.frame_index ? 1.f : 0.f;
+      Check(XMConvertHalfToFloat(reset_probe[0]) == expected && XMConvertHalfToFloat(reset_probe[1]) == expected,
+            "FSR2 history read after explicit reset");
+      std::printf("{\"event\":\"fsr2_reset_probe\",\"frame\":%u,\"frame_index\":%u,\"prior_read\":%u}\n",
+                  sample.cut_source_frame, sample.frame_index, unsigned(expected));
+      ++counts->cut_probe_frames;
+    }
+    if (snorm_ || sample.reset_probe) {
+      // Stored vectors (FP16 or signed normalized) are sampled into the RG16F dilation target.
       Check(std::fabs(XMConvertHalfToFloat(motion[0]) - sample.motion_x) <= 2.f / 32767.f
-                && XMConvertHalfToFloat(motion[1]) == 0.f, "FSR2 signed foreground motion");
-      ++counts->snorm_frames;
+                && XMConvertHalfToFloat(motion[1]) == 0.f, "FSR2 sampled foreground motion");
+      if (snorm_) ++counts->snorm_frames;
     }
     const auto decode = [&](uint16_t code) {
       return (output_format_ == RGBA ? XMConvertHalfToFloat(code) : (static_cast<float>(code) / 255.f));
@@ -293,6 +337,9 @@ class EmbeddedFsr2 {
     sample.frame = frame;
     sample.segment = segment_;
     const bool spatial = segment_ == 1;
+    sample.frame_index = generation_frame_;
+    sample.reset_probe = explicit_cut_ && generation_frame_ <= 1 && !spatial;
+    sample.cut_source_frame = cut_source_frame_ + generation_frame_;
     sample.wrong_groups = !spatial && faults_ && frame % 64 == 45;
     sample.wrong_constants = !spatial && faults_ && frame % 64 == 46;
     sample.resumed = !spatial && faults_ && frame % 64 == 47;
@@ -311,6 +358,18 @@ class EmbeddedFsr2 {
     const uint32_t sizes[12]{x, y, x, y, width + sample.wrong_constants, height, x, y, 0, 0, 0, generation_frame_};
     float values[64]{};
     std::memcpy(values, sizes, sizeof(sizes));
+    // AMD FSR2 setupDeviceDepthToViewSpaceDepthParams, finite projection and 90-degree vertical FOV.
+    if (known_depth_) {
+      const float near_plane = reversed_depth_ ? 1000.f : .1f, far_plane = reversed_depth_ ? .1f : 1000.f;
+      const float q = far_plane / (near_plane - far_plane);
+      values[12] = -q;
+      values[13] = q * near_plane;
+      values[14] = float(x) / float(y);
+      values[15] = 1.f;
+    }
+    const auto box = Pattern::Foreground(render_, frame);
+    const uint32_t probe[3]{box.left + 1, box.top + 1, unsigned(sample.reset_probe)};
+    std::memcpy(values + 32, probe, sizeof(probe));
     values[16] = sample.jitter_x;
     values[17] = sample.jitter_y;
     values[18] = 1.f;
@@ -323,8 +382,8 @@ class EmbeddedFsr2 {
     std::memcpy(mapped, values, sizeof(values));
     constants->Unmap(0, &written);
 
-    const auto box = Pattern::Foreground(render_, frame);
-    const auto prior = Pattern::Foreground(render_, (generation_frame_ ? frame - 1 : frame));
+    // The explicit temporal reset does not change the game object motion or the source frame identity.
+    const auto prior = Pattern::Foreground(render_, ((generation_frame_ || sample.reset_probe) && frame ? frame - 1 : frame));
     const D3D12_RECT rect{LONG(box.left), LONG(box.top), LONG(box.right), LONG(box.bottom)};
     const float sky[]{.25f, sample.green, .75f, 1.f}, moving[]{.875f, .625f, .125f, 1.f}, still[4]{};
     const float delta[]{(float(prior.left) - float(box.left)) / float(x), 0.f, 0.f, 0.f};
@@ -333,8 +392,8 @@ class EmbeddedFsr2 {
     list->ClearRenderTargetView(color_rtv_, moving, 1, &rect);
     list->ClearRenderTargetView(motion_rtv_, still, 0, nullptr);
     list->ClearRenderTargetView(motion_rtv_, delta, 1, &rect);
-    list->ClearDepthStencilView(dsv_, D3D12_CLEAR_FLAG_DEPTH, 1.f, 0, 0, nullptr);
-    list->ClearDepthStencilView(dsv_, D3D12_CLEAR_FLAG_DEPTH, .25f, 0, 1, &rect);
+    list->ClearDepthStencilView(dsv_, D3D12_CLEAR_FLAG_DEPTH, reversed_depth_ ? 0.f : 1.f, 0, 0, nullptr);
+    list->ClearDepthStencilView(dsv_, D3D12_CLEAR_FLAG_DEPTH, reversed_depth_ ? .75f : .25f, 0, 1, &rect);
     const auto move = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
       const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                                            .Transition = {resource, 0, from, to}};
@@ -391,9 +450,11 @@ class EmbeddedFsr2 {
     pixel(accumulated, READ, 0, 16, 16, RGBA);
     pixel(back, D3D12_RESOURCE_STATE_COPY_DEST, BLOCK, 16, 16, output_format_);
     pixel(dilated_.Get(), WRITE, 2 * BLOCK, 0, 0, XY);
-    if (snorm_) {
+    if (snorm_ || sample.reset_probe) {
       pixel(dilated_.Get(), WRITE, 3 * BLOCK, box.left + 1, box.top + 1, XY);
     }
+    if (known_depth_) pixel(dilated_.Get(), WRITE, 4 * BLOCK, 1, 0, XY);
+    if (sample.reset_probe) pixel(dilated_.Get(), WRITE, 5 * BLOCK, 2, 0, XY);
     move(dilated_.Get(), WRITE, READ);
     move(color_.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
     move(motion_.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET);

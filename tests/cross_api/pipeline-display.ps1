@@ -112,8 +112,14 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
         $options += '--scene-fields'
     }
     if ($SceneCutAt) {
-        if (!$SceneFields -or $FixtureApi -ne 'dx11') { throw 'SceneCutAt uses the DX11 temporal fixture.' }
+        if ((!$SceneFields -or $FixtureApi -ne 'dx11') -and (!$EmbeddedFsr2 -or $FixtureApi -ne 'dx12')) {
+            throw 'SceneCutAt uses DX11 SceneFields or DX12 EmbeddedFsr2.'
+        }
         $options += @('--scene-cut-at',$SceneCutAt)
+    }
+    if ($Fsr2DepthDirection) {
+        if (!$EmbeddedFsr2 -or $FixtureApi -ne 'dx12') { throw 'Fsr2DepthDirection uses DX12 EmbeddedFsr2.' }
+        $options += @('--fsr2-depth-direction', $Fsr2DepthDirection.ToLowerInvariant())
     }
     if ($BridgeSource -and $SceneMotionSnorm) {
         if (!$SceneFields -or $FixtureApi -ne 'dx12') { throw 'SceneMotionSnorm requires DX12 SceneFields.' }
@@ -390,6 +396,36 @@ function Get-PipelineSceneName([string]$FixtureApi) {
 }
 
 # Source submissions only. Discovery, transport and actual consumption require the separate Bridge/Carrier receipts.
+# The shader records an actual prior-history read marker after the scheduled
+# camera cut; direction samples are independent and derive from the DSV SRV.
+function Assert-PipelineFsr2Probes($Events, [int]$CutAt = 0, [string]$DepthDirection = '') {
+    $start = $Events[0]
+    $end = $Events[-1]
+    if ($CutAt) {
+        $cut = @($Events | Where-Object event -ceq 'scene_cut')
+        $probe = @($Events | Where-Object event -ceq 'fsr2_reset_probe' | Sort-Object frame)
+        if ($start.fsr2_cut_at -ne $CutAt -or $cut.Count -ne 1 -or $cut[0].frame -ne $CutAt -or
+            $cut[0].return_qpc -lt $cut[0].present_qpc -or $probe.Count -ne 2 -or $end.fsr2_cut_probe_frames -ne 2 -or
+            $probe[0].frame -ne $CutAt -or $probe[1].frame -ne ($CutAt + 1) -or
+            $probe[0].frame_index -ne 0 -or $probe[1].frame_index -ne 1 -or
+            $probe[0].prior_read -ne 0 -or $probe[1].prior_read -ne 1) {
+            throw 'Missing scheduled FSR2 cut and GPU history recovery proof.'
+        }
+    }
+    if ($DepthDirection -and $start.fsr2_depth_direction -cne $DepthDirection.ToLowerInvariant()) {
+        throw 'FSR2 source depth direction differs from the requested fixture.'
+    }
+    if ($DepthDirection -in 'Forward','Reversed') {
+        $sample = @($Events | Where-Object event -ceq 'fsr2_depth_sample')
+        $far = if ($DepthDirection -eq 'Reversed') {0} else {1}
+        $near = if ($DepthDirection -eq 'Reversed') {0.75} else {0.25}
+        if ($sample.Count -ne 1 -or $sample[0].distant -ne $far -or $sample[0].near -ne $near -or
+            $end.fsr2_depth_frames -ne $end.frames) {
+            throw 'Missing FSR2 real depth plane probe.'
+        }
+    }
+}
+
 function Assert-PipelineSceneFields($Events, [string]$FixtureApi = 'dx11', [bool]$Snorm = $false, [int]$CutAt = 0) {
     $start = $Events[0]
     $end = $Events[-1]

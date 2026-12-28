@@ -174,6 +174,40 @@ try {
     $cut = & $inspect -OutputDirectory $directory -Api dx11 -SceneFields -SceneCutAt 5
     if (($cut.arguments -join ' ') -cne '--scene-fields --scene-cut-at 5') { throw 'Missing deterministic camera cut.' }
     Assert-PipelineSceneFields @($events[0],@{event='scene_cut';frame=5;present_qpc=11;return_qpc=12},$events[-1]) dx11 -CutAt 5
+    # FSR2 cut and depth direction are independent source fixture options.
+    $cutFsr2 = & $inspect -OutputDirectory $directory -Api dx12 -EmbeddedFsr2 -SceneCutAt 5
+    if (($cutFsr2.arguments -join ' ') -cne '--scene-cut-at 5') { throw 'Missing embedded FSR2 reset argument.' }
+    foreach ($direction in 'Forward','Reversed') {
+        $plan = & $inspect -OutputDirectory $directory -Api dx12 -EmbeddedFsr2 -Fsr2DepthDirection $direction
+        if (($plan.arguments -join ' ') -cne "--fsr2-depth-direction $($direction.ToLowerInvariant())") {
+            throw 'Missing independent FSR2 depth direction argument.'
+        }
+        $far = if ($direction -eq 'Forward') {1} else {0}
+        $near = if ($direction -eq 'Forward') {.25} else {.75}
+        $source = @(@{event='started';fsr2_depth_direction=$direction.ToLowerInvariant()},
+                    @{event='fsr2_depth_sample';frame=0;distant=$far;near=$near},
+                    @{event='finished';frames=8;fsr2_depth_frames=8})
+        Assert-PipelineFsr2Probes $source 0 $direction
+        $source[1].near = 1 - $near
+        $rejected = $false
+        try { Assert-PipelineFsr2Probes $source 0 $direction } catch { $rejected = $true }
+        if (!$rejected) { throw 'Accepted incorrect FSR2 depth pixel.' }
+    }
+    $reset = @(@{event='started';fsr2_cut_at=5},
+               @{event='scene_cut';frame=5;present_qpc=11;return_qpc=12},
+               @{event='fsr2_reset_probe';frame=5;frame_index=0;prior_read=0},
+               @{event='fsr2_reset_probe';frame=6;frame_index=1;prior_read=1},
+               @{event='finished';frames=8;fsr2_cut_probe_frames=2})
+    Assert-PipelineFsr2Probes $reset 5
+    $reset[2].prior_read = 1
+    $rejected = $false
+    try { Assert-PipelineFsr2Probes $reset 5 } catch { $rejected = $true }
+    if (!$rejected) { throw 'Accepted FSR2 history read on camera cut.' }
+    foreach ($bad in @(@{Api='dx12';SceneCutAt=5}, @{Api='dx12';Fsr2DepthDirection='Forward'})) {
+        $rejected = $false
+        try { & $inspect -OutputDirectory $directory @bad | Out-Null } catch { $rejected = $true }
+        if (!$rejected) { throw 'Accepted FSR2 option outside applicable fixture.' }
+    }
     foreach ($key in 'scene_fields_frames','scene_fields_resets') {
         $events[-1][$key] = if ($key -eq 'scene_fields_frames') { 7 } else { 8 }
         $rejected = $false

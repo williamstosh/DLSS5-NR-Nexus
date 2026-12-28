@@ -10,6 +10,7 @@ param(
     [switch]$SceneFields,
     [ValidateRange(1,1000000)][int]$SceneCutAt,
     [switch]$EmbeddedFsr2,
+    [ValidateSet('Unknown','Forward','Reversed')][string]$Fsr2DepthDirection,
     [switch]$Fsr2Faults,
     # Timed thirds: FSR2, spatial-only with the same sharpening PSO and UAV,
     # then FSR2 with a fresh output allocation. See capture.json/fsr2_samples.
@@ -323,6 +324,7 @@ try {
         $last.api -cne $Api -or $last.quit -or $last.frames -lt 2) { throw 'Inconsistent direct fixture identity or lifetime.' }
     if ($SceneFields) { Assert-PipelineSceneFields $events $Api -CutAt $SceneCutAt }
     if ($EmbeddedFsr2) {
+        Assert-PipelineFsr2Probes $events $SceneCutAt $Fsr2DepthDirection
         $outputDxgi = if ($Signal -eq 'sdr8') { 28 } else { 10 } # RGBA8_UNORM or RGBA16_FLOAT
         if (!$first.embedded_fsr2 -or $first.fsr2_output_dxgi -ne $outputDxgi -or
             [bool]$first.fsr2_faults -ne $Fsr2Faults.IsPresent -or

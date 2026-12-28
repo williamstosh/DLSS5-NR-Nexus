@@ -543,7 +543,7 @@ int RunSource(int argc, wchar_t** argv) {
     uint32_t requested = 0;
     uint32_t seconds = 15;
     EmbeddedFsr2::Mode fsr2;
-    std::wstring_view fsr2_snorm;
+    std::wstring_view fsr2_snorm, fsr2_direction;
     uint32_t frame_limit = 0;
     uint32_t camera_phase = UINT32_MAX;
     uint32_t switch_at = 0;
@@ -591,6 +591,13 @@ int RunSource(int argc, wchar_t** argv) {
         fsr2.faults = option == L"--fsr2-faults";
       } else if (option == L"--fsr2-source-switch") {
         fsr2.source_switch = true;
+      } else if (option == L"--fsr2-depth-direction" && i + 1 < argc) {
+        Check(fsr2_direction.empty(), "duplicate FSR2 depth direction");
+        fsr2_direction = argv[++i];
+        Check(fsr2_direction == L"unknown" || fsr2_direction == L"forward" || fsr2_direction == L"reversed",
+              "unknown FSR2 depth direction");
+        if (fsr2_direction == L"forward") fsr2.depth_direction = EmbeddedFsr2::DepthDirection::FORWARD;
+        if (fsr2_direction == L"reversed") fsr2.depth_direction = EmbeddedFsr2::DepthDirection::REVERSED;
       } else if (option == L"--fsr2-snorm" && i + 1 < argc) {
         Check(fsr2_snorm.empty(), "duplicate FSR2 motion layout");
         fsr2_snorm = argv[++i];
@@ -758,7 +765,9 @@ int RunSource(int argc, wchar_t** argv) {
                             && (!depth.enabled || dx10 || api == L"dx12") && (!depth.camera || dx10)
                             && !switch_at && abrupt_at == UINT32_MAX),
           "--scene-fields requires one DXGI/Vulkan SDR8 window and clean exit, with optional DX10/12 depth or DX10 camera");
-    Check(scene_cut_at == UINT32_MAX || (scene_fields && api == L"dx11"), "--scene-cut-at needs DX11 --scene-fields");
+    Check(scene_cut_at == UINT32_MAX || (scene_fields && api == L"dx11") || (fsr2.enabled && api == L"dx12"),
+          "--scene-cut-at needs DX11 --scene-fields or DX12 --embedded-fsr2");
+    fsr2.cut_probe = fsr2.enabled && scene_cut_at != UINT32_MAX;
     Check(!scene_fields || !dx10 || depth.SampleCount() == 1,
           "DX10 scene fields share a single-sample color, motion and optional depth pass");
     Check(!depth.snorm_motion || (scene_fields && api == L"dx12"),
@@ -824,6 +833,7 @@ int RunSource(int argc, wchar_t** argv) {
     Check(!fsr2.source_switch || (embedded_fsr2 && !frame_limit),
           "--fsr2-source-switch requires timed embedded FSR2");
     Check(fsr2_snorm.empty() || embedded_fsr2, "--fsr2-snorm requires an embedded FSR2 fixture");
+    Check(fsr2_direction.empty() || embedded_fsr2, "--fsr2-depth-direction requires an embedded FSR2 fixture");
     Check(!embedded_fsr2 || (api == L"dx12" && (signal == Signal::SCRGB || signal == Signal::SDR8)
                              && !depth.enabled && !scene_fields && !still && !switch_at && abrupt_at == UINT32_MAX),
           "embedded FSR2 requires one animated DX12 scRGB or SDR8 window with its own scene and a clean exit");
@@ -1152,6 +1162,8 @@ int RunSource(int argc, wchar_t** argv) {
       if (fsr2.source_switch) std::printf(",\"fsr2_source_switch\":true");
       std::printf(",\"embedded_fsr2\":true,\"fsr2_faults\":%u,\"fsr2_output_dxgi\":%u", unsigned(fsr2.faults),
                   unsigned(static_cast<Dx12*>(renderer.get())->Description(size).BufferDesc.Format));
+      if (!fsr2_direction.empty()) std::printf(",\"fsr2_depth_direction\":\"%ls\"", fsr2_direction.data());
+      if (fsr2.cut_probe) std::printf(",\"fsr2_cut_at\":%u", scene_cut_at);
       if (!fsr2_snorm.empty()) {
         std::printf(",\"fsr2_snorm\":\"%ls\",\"fsr2_resource_dxgi\":%u,\"fsr2_view_dxgi\":%u",
                     fsr2_snorm.data(), unsigned(fsr2.motion_resource), unsigned(fsr2.motion_view));
@@ -1634,7 +1646,7 @@ int RunSource(int argc, wchar_t** argv) {
       }
       const bool use_secondary = alternate && (phase != 1 || (frame - switch_at) % 2 == 0);
       auto* active = use_secondary ? alternate.get() : renderer.get();
-      if (frame == scene_cut_at) static_cast<DxgiSource*>(active)->CutScene();
+      if (frame == scene_cut_at && !embedded_fsr2) static_cast<DxgiSource*>(active)->CutScene();
       // Color, camera and depth must advance together. Keep the source Present index independent.
       const auto stamp = camera_phase != UINT32_MAX ? 2U * frame + camera_phase
                                                     : (use_secondary ? (frame | 0x800000U) : frame);
@@ -1643,6 +1655,7 @@ int RunSource(int argc, wchar_t** argv) {
         if (!fsr2_begin[segment]) fsr2_begin[segment] = begin;
         static_cast<Dx12*>(active)->SetFsr2Segment(segment);
       }
+      if (frame == scene_cut_at && embedded_fsr2) static_cast<Dx12*>(active)->CutFsr2History(frame);
       const auto [presenting, done, result, rebuilt] = RenderFrame(*active, pattern, stamp, still, [&](const auto& change) {
         Check(api == L"vk", "unexpected Vulkan surface event");
         if (vk_application) verify_vk_window();
@@ -1867,6 +1880,10 @@ int RunSource(int argc, wchar_t** argv) {
                   "\"fsr2_wrong_constants\":%u,\"fsr2_resumed\":%u,\"fsr2_resumed_changed\":%u",
                   fsr2_counts.frames, fsr2_counts.original, fsr2_counts.changed, fsr2_counts.wrong_groups,
                   fsr2_counts.wrong_constants, fsr2_counts.resumed, fsr2_counts.resumed_changed);
+      if (fsr2.depth_direction != EmbeddedFsr2::DepthDirection::UNKNOWN) {
+        std::printf(",\"fsr2_depth_frames\":%u", fsr2_counts.depth_frames);
+      }
+      if (fsr2.cut_probe) std::printf(",\"fsr2_cut_probe_frames\":%u", fsr2_counts.cut_probe_frames);
       if (!fsr2_snorm.empty()) {
         std::printf(",\"fsr2_snorm_frames\":%u", fsr2_counts.snorm_frames);
       }

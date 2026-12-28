@@ -38,6 +38,7 @@ param(
     [switch]$SceneFields,
     [ValidateRange(1,1000000)][int]$SceneCutAt,
     [switch]$EmbeddedFsr2,
+    [ValidateSet('Unknown','Forward','Reversed')][string]$Fsr2DepthDirection,
     [switch]$SceneMotionSnorm,
     [switch]$DepthCamera,
     [switch]$MappedDepthCamera,
@@ -456,6 +457,7 @@ try {
             $ResizeAt $ResizeRestoreAt $UseStartupResizeStyle.IsPresent
     }
     if ($EmbeddedFsr2) {
+        Assert-PipelineFsr2Probes $events $SceneCutAt $Fsr2DepthDirection
         $last = $events[-1]
         if (!$started.embedded_fsr2 -or $last.event -ne 'finished' -or !$last.fsr2_frames -or
             $last.fsr2_frames -ne $last.frames -or $last.fsr2_original -ne $last.frames -or $last.fsr2_changed) {
