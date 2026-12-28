@@ -971,6 +971,7 @@ struct PresentStream {
   scene_feed::render::Control scene_render;
   bool screen_owned = false, screen_unity12 = false;
   float scene_vertical_focal = 0.f;
+  bool scene_orthographic = false;
   bool scene_observing = false;
   bool scene_active = false;
   uint64_t scene_generation = scene_feed::Generation();
@@ -1051,6 +1052,24 @@ struct PresentStream {
   std::optional<std::array<float, 2>> scene_phase12;
   std::optional<temporal_backend::SceneMotionDx12> scene_camera_motion12;
   CarrierDepth12 carrier_depth12;
+
+  temporal_backend::CompositionSourceDx12 CompositionSource(uint64_t observed_depth = 0) const noexcept {
+    temporal_backend::CompositionSourceDx12 source{.observed_depth = observed_depth};
+    if (carrier_depth12.key.sequence) {
+      if (const auto* extra = bridge::CurrentSceneEx(carrier_depth12.key)) {
+        if (extra->projection == bridge::SceneLens::Kind::PERSPECTIVE) source.vertical_focal = extra->vertical_focal;
+        source.orthographic = extra->projection == bridge::SceneLens::Kind::ORTHOGRAPHIC;
+        if (extra->scene.fields.camera_known) {
+          source.lens = {extra->scene.fields.view_to_clip[0], extra->scene.fields.view_to_clip[5]};
+        }
+      }
+    } else if (scene_generation == scene_feed::Generation()) {
+      source.vertical_focal = scene_vertical_focal;
+      source.orthographic = scene_orthographic;
+    }
+    return source;
+  }
+
   bool standalone_depth_hooks = false;
   // The ordinary output owns neither an FG frontend nor an SDK SR capture.
   std::shared_ptr<native_guide_queue::GuideFrontend> ordinary_depth_owner;
@@ -7545,7 +7564,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy,
               false, false, normalize_only, (normalize_only || raw_tags || shader_read_states.carrier || local_motion) ? &shader_read_states : nullptr,
               nullptr, false, depth_input, false, reconstructed,
-              discovered_sr)) {
+              discovered_sr, stream.CompositionSource(depth_input ? stream.standalone_depth12.source.generation : 0))) {
         depth_turn.Release();
         if (depth_input) {
           if (stream.ordinary_depth_owner) stream.PublishOrdinaryDepth12(stream.temporal_nr_guides);
@@ -7606,9 +7625,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
             && slot->temporal->CanComposePicture()) {
           temporal_backend::SceneCompositionDx12 picture;
           recorded_picture = slot->temporal->module->record_scene_compose(
-              slot->temporal->native, &source_frame, relative, scene_feed::Generation(), &picture, nullptr);
+              slot->temporal->native, &source_frame, relative, scene_feed::Generation(), &picture, nullptr,
+              stream.CompositionSource(carrier_bound && source_frame.native_depth && source_frame.native_depth == carrier->image
+                                           ? carrier->history.resource_generation : 0));
           inline_reconstructed = recorded_picture && picture.Bind(source_frame);
-          if (inline_reconstructed) relative = nullptr;
+          if (inline_reconstructed || (recorded_picture && picture.camera_resting)) relative = nullptr;
         }
         if (nvof && !inline_reconstructed && !relative) {
           using temporal_backend::Result;
@@ -11160,6 +11181,10 @@ inline void RunPresentPath(
       : (native_depth_present ? guides->native_depth_source
           : (sl_guides && sl_guides->depth.texture ? sl_guides->depth.identity
               : (scene_depth ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(scene_depth.Get())) : 0)));
+  if (d3d11) {
+    target.composition_source = stream.CompositionSource(scene_depth ? fields->depth_id : 0);
+    if (aligned && fields->camera_known) target.composition_source.lens = {fields->view_to_clip[0], fields->view_to_clip[5]};
+  }
   if (scene_depth || scene_motion) target.temporal_native_current = true;
   if (scene_motion && fields->jitter_known && std::isfinite(fields->jitter_x) && std::isfinite(fields->jitter_y)) {
     target.temporal_native_jitter_uv = std::array{fields->jitter_x / fields->width, fields->jitter_y / fields->height};

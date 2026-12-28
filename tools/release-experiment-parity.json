@@ -99,11 +99,15 @@
       "commands": [],
       "producer": "The guide queue records the upstream scene composer against the game image and any usable depth, camera or sparse vectors.",
       "consumer": "NR, SR and guided FG share the reconstructed field through the existing motion normalizer.",
-      "success": "The fitted camera, independently scrolling layers and filled UE4 vectors are read as current-to-previous motion in the active viewport.",
+      "success": "The fitted camera and filled UE4 vectors use the active viewport. Layer fitting is disabled by default and exercised only as an explicit comparison.",
       "refusal": "An intact native field bypasses composition. A reset or a new discovery session cannot publish stale picture motion.",
-      "fallback": "Use the existing camera recorder or optical flow when no fitted or layered field is available. Disable picture discovery with Scene Feed.",
+      "fallback": "When a camera rests, keep usable vectors and depth. Missing motion can use optical flow. Scene Feed off stops reconstruction.",
       "sources": [
         ["temporal/scene_composer_dx12.cpp", "feed::compose::Composer engine;"],
+        ["temporal/scene_composer_dx12.cpp", "inputs.layers = settings.pictureLayers;"],
+        ["temporal/scene_composer_dx12.cpp", "inputs.movers = settings.measuredMotion && !flat;"],
+        ["temporal/scene_composer_dx12.cpp", "inputs.worldNear = policy::WorldNear(used, camera.distrusts);"],
+        ["temporal/scene_composer_dx12.cpp", "policy::CameraThroughMiss(step, sources, next, reset, changed)"],
         ["temporal/scene_composer_dx12.cpp", "state.engine.Record(frame.commands, inputs, product);"],
         ["temporal/scene_composer_dx12.cpp", "state_->engine.Submitted(queue);"],
         ["temporal_client.hpp", "scene_feed::UsePictureMotion()"],
@@ -115,7 +119,7 @@
           "suite": "scene-composition-dx12", "name": "test", "log": "test",
           "receipt": "^PASS scene-composition-dx12 dev={dev}$",
           "scenarios": ["motion"],
-          "expect": {"motion": "^picture=1 layers=3 sparse=1 native=1 reset=1$"}
+          "expect": {"motion": "^picture=1 default_layers=0 opt_in_layers=3 sparse=1 native=1 reset=1 depth_resume=1$"}
         }
       ]
     },

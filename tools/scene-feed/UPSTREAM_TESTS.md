@@ -36,7 +36,7 @@ The script records the supplied identity and hashes the original and adapted fil
 | --- | --- |
 | Vendor | Verifies the complete pinned subset. No download or staging. |
 | Upstream CPU | Runs the original census, constant-copy, D3D12 binding, engine fingerprint, game input, live policy, mip bias, scene graph and Vulkan observer tests, along with UE3, Unreal variables, FromSoftware, Unity camera and managed URP cases. The Vulkan observer fixture checks formats and when to copy attachments on the CPU and needs no Vulkan SDK or device. Checks original test bytes, imported headers, exit codes and per-test receipts. |
-| Composition and HUD WARP | Reads back picture motion, layered movement, sparse motion fill and preserved game vectors. Checks layer ordering, DX11 color layout and the original application image. |
+| Composition and HUD WARP | Checks the default picture fit, explicit three-band layer comparison, sparse fill, a stationary object, a conflicting camera and recovery after measured empty depth. PictureLayers stays off by default. Checks HUD layer ordering, DX11 color layout and the original application image. |
 | Nexus engine | Checks identification and veto decisions. Local core CI compares the two builds and their business results. |
 | DX11 camera CPU | Select `-Suite scene-camera-dx11` to check camera history, jitter phase and conflicting views without a device or embedded shaders. |
 | DX11 WARP | Checks graph selection and motion decoding. Requires the D3D11 debug layer. The audit, TAA, FSR2 (DX11, DX12, Vulkan) and FSR3 DX11 tests compile current audit HLSL with `.local/shader-tools/fxc.exe` and embed it with the host's `build/Release/embed_file.exe`. Both builds must consume identical generated headers. |
@@ -82,7 +82,7 @@ WSI 检查在 x86 与 x64 上使用模拟 ICD，覆盖传统渲染、动态渲�
 | --- | --- |
 | 上游锁 | 验证全部固定文件，不下载或暂存更新。 |
 | 上游 CPU | 原样运行资源普查、常量复制、D3D12 绑定、引擎识别、游戏输入、运行策略、纹理 mip 偏移、场景图和 Vulkan 观察器测试，并覆盖 UE3、Unreal 变量、FromSoftware、Unity 相机与托管 URP。Vulkan 观察器夹具在 CPU 上验证格式和附件复制时机，无需 Vulkan SDK 或设备。检查测试原始字节、引入的头文件、退出码与各组回执。 |
-| 运动合成与 HUD（WARP） | 构建后按[英文命令](#english)选用对应着色器头。回读图像运动、分层运动、稀疏补全和原有游戏矢量，核对图层顺序、DX11 颜色布局和游戏原图。 |
+| 运动合成与 HUD（WARP） | 构建后按[英文命令](#english)选用对应着色器头。核对默认图像拟合、显式开启的三层对照、稀疏补全、静止物体、相机冲突及实测空深度后恢复。PictureLayers 默认关闭。另检查 HUD 图层顺序、DX11 颜色布局和游戏原图。 |
 | Nexus 引擎识别 | 验证识别与否决条件。本地核心 CI 比对普通与 DEV 构建凭据和业务结果。 |
 | DX11 相机 CPU | 选用 `-Suite scene-camera-dx11` 验证相机历史、抖动相位与冲突视图，无需图形设备或着色器生成头。 |
 | DX11 WARP | 验证场景图筛选与运动解码，需要 D3D11 调试层。运动审计、TAA、FSR2（DX11、DX12、Vulkan）及 FSR3 DX11 测试使用 `.local/shader-tools/fxc.exe` 编译当前审计 HLSL，并调用宿主的 `build/Release/embed_file.exe` 嵌入。两种构建必须使用内容一致的生成头。 |

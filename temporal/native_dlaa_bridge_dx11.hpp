@@ -48,6 +48,7 @@ struct BridgeInputDx11 {
   const bool* edit_committed = nullptr;
   std::optional<temporal_backend::DepthPolicy> depth_policy;
   bool native_only = false;
+  temporal_backend::CompositionSourceDx12 composition;
 };
 
 struct BridgeResultDx11 {
@@ -194,7 +195,8 @@ class BridgeDx11 {
     try {
       result.guides_submitted = input.submission->Submit(endpoint.queue, frame, input.guides_shader, input.delivery,
           endpoint.input12, endpoint.value, nullptr, input.nvof, nullptr, input.edit, input.amd_settings,
-          nullptr, nullptr, false, false, input.depth_policy, false, false, input.native_only);
+          nullptr, nullptr, false, false, input.depth_policy, false, false, input.native_only,
+          nullptr, nullptr, false, {}, false, nullptr, {}, input.composition);
     } catch (...) {
       // The D11 write already exists. Retire its true input fence before
       // reusing the twin even when preparation or its split NVOF copy fails.

@@ -170,7 +170,8 @@ void CheckDeferredNvof(d3d12_test::Gpu& gpu) {
     return result->result = Result::READY;
   };
   module.record_scene_compose = +[](void*, const backend::FrameDx12*, const backend::SceneMotionDx12*, uint64_t,
-                                     backend::SceneCompositionDx12*, const backend::SparseMotionDx12*) noexcept { return false; };
+                                     backend::SceneCompositionDx12*, const backend::SparseMotionDx12*,
+                                     backend::CompositionSourceDx12) noexcept { return false; };
   module.submit_scene_compose = +[](void*, ID3D12CommandQueue*) noexcept {};
   Check(!stage() && !fixture.stages, "the picture route gets the application frame before deferred optical flow");
   module.record_scene_compose = nullptr;

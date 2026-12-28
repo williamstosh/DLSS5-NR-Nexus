@@ -638,10 +638,13 @@ struct Estimator {
       auto observed = input;
       observed.commands = capture;
       recorded_composition = api.record_scene_compose(context, &observed, camera_ready ? &camera : nullptr,
-                                                      scene_feed::Generation(), &composition, fill_sparse ? &sparse : nullptr);
+          scene_feed::Generation(), &composition, fill_sparse ? &sparse : nullptr,
+          {.observed_depth = native_depth ? native->depth.observed_depth : 0,
+           .lens = native->depth.lens});
     }
     const bool composed = recorded_composition && composition.Bind(input);
-    const bool reconstruct = !input.native_motion && camera_ready && api.record_scene_guides;
+    const bool reconstruct = !input.native_motion && camera_ready && api.record_scene_guides
+        && !(recorded_composition && composition.camera_resting);
     auto estimate_input = input;
     estimate_input.native_motion = nullptr;
     estimate_input.native_depth = nullptr;

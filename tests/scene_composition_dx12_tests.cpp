@@ -56,6 +56,76 @@ void CheckMotion(const std::vector<uint8_t>& values, UINT x, UINT y, float vx, f
   }
 }
 
+void Scheduling() {
+  namespace policy = ::scene_feed::live_policy;
+  using Inputs = ::scene_feed::compose::Inputs;
+  policy::Settings defaults;
+  ::scene_feed::compose::Composer engine;
+  backend::dx12::CompositionSchedule state;
+  backend::dx12::Picture image{.width = kWidth, .height = kHeight};
+  ::scene_feed::live::SceneCapture capture;
+  capture.depthWidth = kWidth;
+  capture.depthHeight = kHeight;
+  capture.reversedKnown = capture.reversed = true;
+  const auto schedule = [&](bool present, uint64_t key = 5, bool ortho = false) {
+    capture.depthFresh = present;
+    capture.depthKey = present ? key : 0;
+    ++image.sequence;
+    Inputs inputs;
+    state.Prepare(engine, capture, {capture.depthKey, 0.f, ortho}, defaults, image, DXGI_FORMAT_R8G8B8A8_UNORM,
+                  false, inputs);
+    return inputs;
+  };
+  auto plan = schedule(true);
+  Check(!plan.layers && plan.orient && plan.movers, "upstream picture defaults and depth sampling");
+  plan = schedule(false);
+  Check(plan.depthMissed, "single depth miss keeps luma but cannot publish an old fit");
+  Check(!schedule(true).depthMissed, "the returning depth solves against the picture kept during the miss");
+  Check(schedule(false).depthMissed && !schedule(false).depthMissed, "second depth miss forgets the old fit");
+  plan = schedule(true);
+  for (uint32_t i = 0; i < policy::kFlatDepthFrames; ++i) state.contents.Add(5, 128, 0);
+  capture.gameCameraKnown = true;
+  plan = schedule(true);
+  Check(plan.orient && plan.depthEmpty && !plan.gameCamera && !plan.movers && !plan.layers
+      && plan.motion == policy::MotionSource::eZero, "confirmed empty depth stops only the scene fit and keeps measuring");
+  capture.velocityFresh = true;
+  Check(schedule(true).motion == policy::MotionSource::eVelocity, "empty observed D cannot cancel a game vector");
+  plan = schedule(true, 0, true);
+  Check(!plan.depthEmpty && !plan.orient && plan.gameCamera && plan.motion == policy::MotionSource::eVelocity,
+        "supplied depth and M do not inherit a flat observation");
+  plan = schedule(true, 6);
+  // FlatPicture remembers the picture across target rotations, while
+  // DepthContents starts measuring the new target independently.
+  Check(!state.contents.Empty(6) && plan.orient && plan.motion == policy::MotionSource::eVelocity,
+        "new targets relearn contents without pausing game motion");
+  for (uint32_t i = 0; i < policy::kFlatDepthFrames; ++i) state.contents.Add(6, 128, 128);
+  plan = schedule(true, 6);
+  Check(!plan.depthEmpty && !plan.orient && plan.movers, "a real scene ends content learning");
+
+  state = {};
+  for (uint32_t i = 0; i < 60; ++i) plan = schedule(true);
+  Check(plan.worldNear && plan.cameraMotion == policy::CameraMotion::eJudged, "game camera auto policy and WorldNear");
+  ::scene_feed::compose::FillReport bad;
+  bad.game = bad.frames = bad.judged = policy::CameraTrust::kVotes;
+  bad.texels = bad.off = 30000;
+  state.TrustCamera(bad, image.sequence);
+  plan = schedule(true);
+  Check(!plan.gameCamera && !plan.worldNear && plan.motion == policy::MotionSource::eVelocity
+      && plan.cameraMotion == policy::CameraMotion::eGame, "a conflicting camera rests without hiding M");
+  image.sequence = state.camera.restUntil - 1;
+  Check(schedule(true).gameCamera, "the camera returns on the upstream clock");
+  Check(!schedule(true, 7, true).movers, "orthographic picture without measured scene");
+  backend::CompositionSourceDx12 source{.vertical_focal = 1.5f, .lens = {1.f, 2.f, true, {0.1f, 0.2f, 0.3f}}};
+  const auto n = image.sequence;
+  Inputs turn, retained, expired;
+  state.PickLens(source, n, kWidth, kHeight, turn);
+  source.lens = {};
+  state.PickLens(source, n + 1, kWidth, kHeight, retained);
+  state.PickLens(source, n + 121, kWidth, kHeight, expired);
+  Check(turn.turnKnown && turn.turn[2] == 0.3f && turn.lensX == 1.f && !retained.turnKnown
+      && retained.lensY == 2.f && expired.lensY == 1.5f, "game turn is per-frame, game lens precedes Unity while recent");
+}
+
 void Compose() {
   Gpu gpu;
   backend::dx12::SceneComposer producer;
@@ -72,9 +142,9 @@ void Compose() {
     for (UINT x = 0; x < kWidth; ++x) {
       z[y * kWidth + x] = DirectX::PackedVector::XMConvertFloatToHalf(
           0.25f + 0.5f * float((x * 7u + y * 13u) % 1024u) / 1024.f);
-      // The active vectors use half the allocation width. A stationary
-      // game vector in the middle must survive conflicting picture motion.
-      if (x == kWidth / 4) {
+      // Half-width marked vectors. A static object and a moving patch
+      // report the same zero. Only the second disagrees with the image.
+      if (x >= 116 && x < 140 && y < 224) {
         vectors[y * kWidth + x] = 0x7FFF7FFFu;
       } else if (x >= kWidth / 8 && x < kWidth / 2) {
         vectors[y * kWidth + x] = UnrealStored(kMoveX / (0.5f * kWidth))
@@ -92,8 +162,9 @@ void Compose() {
   const auto record = [&](int step, bool bands, uint64_t generation, bool reset, bool sparse, bool verify, bool with_depth = false, bool audited = false) {
     for (UINT y = 0; y < kHeight; ++y) {
       for (UINT x = 0; x < kWidth; ++x) {
-        const int dx = bands ? kMoves[y / (kHeight / 3)] : kMoveX;
-        const int dy = bands ? 0 : kMoveY;
+        const bool stationary = (with_depth || sparse) && x >= 232 && x < 280 && y >= 160 && y < 224;
+        const int dx = bands ? kMoves[y / (kHeight / 3)] : stationary ? 0 : kMoveX;
+        const int dy = bands || stationary ? 0 : kMoveY;
         color[y * kWidth + x] = 0xFF000000u | (uint32_t(Shade(int(x) - dx * step, int(y) - dy * step)) * 0x010101u);
       }
     }
@@ -117,8 +188,13 @@ void Compose() {
       Check(!producer.Record(gpu.device.Get(), missing_depth, nullptr, generation, &result, &packed)
           && !result.Bind(missing_depth) && missing_depth.native_motion == frame.native_motion, "keep sparse M without depth");
     }
+    // Keep the upstream opt-in layer experiment separate from the default route.
+    ::scene_feed::live_policy::Settings controls;
+    controls.pictureLayers = bands;
     Check(producer.Record(gpu.device.Get(), frame, sparse && !audited ? &scene : nullptr, generation, &result,
-                          audited ? &packed : nullptr), "record composition");
+                          audited ? &packed : nullptr, {with_depth || sparse ? 73u : 0u}, bands ? &controls : nullptr),
+          "record composition");
+    if (!bands) Check(!result.layered, "ordinary scheduling cannot enable PictureLayers");
     const bool bound = result.Bind(frame);
     if (step == 0) Check(!bound, "stale picture history");
     if (step == 1 && !sparse) {
@@ -149,7 +225,7 @@ void Compose() {
       const auto bytes = gpu.ReadTexture(readback);
       for (UINT y : {64u, 192u, 320u}) {
         for (UINT x : {64u, 256u, 448u}) {
-          if (sparse && x == kWidth / 2) CheckMotion(bytes, x, y, 0.f, 0.f);
+          if (sparse && x == kWidth / 2 && (y == 192 || (audited && y == 64))) CheckMotion(bytes, x, y, 0.f, 0.f);
           else CheckMotion(bytes, x, y, bands ? -float(kMoves[y / (kHeight / 3)]) : -float(kMoveX), bands ? 0.f : -float(kMoveY));
         }
       }
@@ -161,13 +237,41 @@ void Compose() {
   record(1, false, 2, false, false, false, true);
   record(2, false, 2, false, true, true);
   record(3, false, 2, false, true, true, true, true);
+
+  // Feed the composer's own delayed depth sums back into FlatPicture.
+  // A cleared game target is measured even while its camera rests.
+  using ::scene_feed::live_policy::kFlatDepthFrames;
+  auto empty = gpu.Texture(kWidth, kHeight, DXGI_FORMAT_R16_FLOAT);
+  auto cleared = gpu.CreateTextureTransfer(empty.Get());
+  Upload(gpu, empty.Get(), cleared, std::vector<uint16_t>(z.size()));
+  gpu.Transition(image.Get(), D3D12_RESOURCE_STATE_COMMON, kRead);
+  const auto observed = [&](ID3D12Resource* plane, uint64_t key, bool reset = false) {
+    backend::FrameDx12 input{.commands = gpu.list.Get(), .color = image.Get(), .color_state = kRead,
+        .source_generation = 2, .source_sequence = ++sequence, .reset = reset, .native_depth = plane};
+    backend::SceneCompositionDx12 result{};
+    Check(producer.Record(gpu.device.Get(), input, &scene, 3, &result, nullptr, {key}), "record depth observation");
+    gpu.Submit();
+    producer.Submitted(gpu.queue.Get());
+    gpu.Submit();
+    Check(input.native_depth == plane, "reconstruction cannot replace selected depth");
+    return result;
+  };
+  for (uint32_t i = 0; i < kFlatDepthFrames; ++i) {
+    Check(!observed(empty.Get(), 91, !i).camera_resting, "pending depth samples are not evidence of an empty target");
+  }
+  const auto resting = observed(empty.Get(), 91);
+  Check(resting.camera_resting && !resting.motion, "flat picture ignores a stationary depth camera");
+  observed(depth.Get(), 91);
+  Check(observed(depth.Get(), 91).motion, "real depth restores reconstruction from the same target");
+  Check(observed(empty.Get(), 0).motion, "directly supplied depth stays out of flat target learning");
 }
 
 }  // namespace
 
 int main() try {
+  Scheduling();
   Compose();
-  std::puts("NR_RELEASE_PARITY scene-composition-dx12 motion picture=1 layers=3 sparse=1 native=1 reset=1");
+  std::puts("NR_RELEASE_PARITY scene-composition-dx12 motion picture=1 default_layers=0 opt_in_layers=3 sparse=1 native=1 reset=1 depth_resume=1");
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::puts("PASS scene-composition-dx12 dev=1");
 #else

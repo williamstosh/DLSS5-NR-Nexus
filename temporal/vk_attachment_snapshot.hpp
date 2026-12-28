@@ -29,7 +29,7 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
   auto* slot = UniqueSrAcquisition(*window);
   if (!slot || !AttachmentDepthConsumers(*window, *slot, demand).Any()) return false;
   auto velocity_rank = VelocityRankVk(format);
-  uint64_t candidate_key = 0;
+  uint64_t candidate_key = 0, depth_key = 0;
   ::scene_feed::vulkan_observer::JitterUse raster_use;
   if (observation && velocity_rank) {
     std::scoped_lock census_lock(attachment_depth_mutex);
@@ -79,6 +79,7 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
       state.dev_copy_requested_acquire = slot->acquire_id;
 #endif
       reversed = copy.reversed;
+      depth_key = state.census.Identity(observation->key);
       raster_use = copy.jitter;
       if (!observation->clear || !AttachmentDepthCensus::ReversedFromClear(*observation->clear)) {
         // A CLEAR-only pass can precede the scene draws. Only this recording
@@ -137,6 +138,7 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
   guides.depth = snapshot(&input, 1, static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y),
                            area.extent.width, area.extent.height);
   if (!guides.depth.buffer) return false;
+  guides.depth.observed_depth = depth_key;
   record->raster_mixed = raster_use.Mixed();
   if (raster_use.step && !record->raster_mixed) {
     const auto offset = ::scene_feed::vulkan_observer::JitterOf(raster_use.step);

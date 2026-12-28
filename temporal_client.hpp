@@ -173,7 +173,7 @@ inline void Load() {
   candidate->create_native_guides = reinterpret_cast<CreateDx12Fn>(symbol("NexusTemporalCreateNativeGuidesDx12"));
   candidate->record_native_guides = reinterpret_cast<RecordWithMotionSourceDx12Fn>(symbol("NexusTemporalRecordNativeGuidesDx12"));
   candidate->record_scene_guides = reinterpret_cast<RecordSceneGuidesDx12Fn>(symbol("NexusTemporalRecordSceneGuidesDx12"));
-  candidate->record_scene_compose = reinterpret_cast<RecordSceneComposeDx12Fn>(symbol("NexusTemporalRecordSceneComposeDx12"));
+  candidate->record_scene_compose = reinterpret_cast<RecordSceneComposeDx12Fn>(symbol("NexusTemporalRecordSceneComposeSourceDx12"));
   candidate->submit_scene_compose = reinterpret_cast<SubmitSceneComposeDx12Fn>(symbol("NexusTemporalSubmitSceneComposeDx12"));
   candidate->enable_camera_with_device_identity = reinterpret_cast<EnableCameraWithDeviceIdentityDx12Fn>(
       symbol("NexusTemporalEnableCameraWithDeviceIdentityDx12"));
@@ -1284,7 +1284,8 @@ struct GuideSubmission {
               bool early_camera_completion = false, bool native_only = false,
               const NativeStates* native_states = nullptr, const StagedNvof* staged = nullptr,
               bool separate_flow = false, const std::shared_ptr<ID3D12Resource>& confirmed_scene_depth = {},
-              bool video_nr = false, const SceneMotionDx12* scene = nullptr, DiscoveredSr12 discovered_sr = {}) {
+              bool video_nr = false, const SceneMotionDx12* scene = nullptr, DiscoveredSr12 discovered_sr = {},
+              CompositionSourceDx12 composition_source = {}) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     if (staged_.context && !staged) {
@@ -1537,10 +1538,7 @@ struct GuideSubmission {
         return earlier != nullptr;
       }
     }
-    if (scene) {
-      nvof = {};
-      camera = nullptr;
-    }
+    if (scene) camera = nullptr;
     if (camera != nullptr && !body_only) producer->EnableCamera(*camera, camera_depth_domain);
     const auto value = submitted + 1;
     frame.commands = slot.commands.Get();
@@ -1563,15 +1561,17 @@ struct GuideSubmission {
           fill_sparse && !(packed_states.motion & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ? &packed_states : nullptr);
       const auto* camera_for_fill = carrier.motion ? offered_camera : scene_input_camera;
       if (fill_sparse && camera_for_fill && !camera_for_fill->MatchesCamera(frame)) camera_for_fill = nullptr;
+      if (!frame.native_depth) composition_source.observed_depth = 0;
+      else if (carrier.depth) composition_source.observed_depth = carrier.view->history.resource_generation;
       recorded_composition = producer->module->record_scene_compose(
           producer->native, &frame, fill_sparse ? camera_for_fill : scene, scene_feed::Generation(), &composition,
-          fill_sparse ? &sparse : nullptr);
+          fill_sparse ? &sparse : nullptr, composition_source);
     }
     const bool composed_motion = recorded_composition && composition.Bind(frame);
-    if (composed_motion) {
-      scene = nullptr;
-      nvof = {};
-    }
+    // Do not ask the legacy projector to reconstruct with the camera
+    // the composer just put to rest. Direct vectors and D stay intact.
+    if (composed_motion || (recorded_composition && composition.camera_resting && !motion_input)) scene = nullptr;
+    if (composed_motion || scene) nvof = {};
     NvofSettingsReceiptDx12 nvof_settings;
     NvofOutcomeDx12 nvof_outcome;
     if (staged) {

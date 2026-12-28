@@ -22,6 +22,8 @@ struct NativeGuidePlane {
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   VkExtent2D extent{};
   uint32_t row_bytes = 0, pixel_bytes = 0;
+  uint64_t observed_depth = 0;
+  SceneLensDx12 lens;
 };
 
 struct NativeGuides {

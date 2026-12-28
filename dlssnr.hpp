@@ -1514,6 +1514,7 @@ struct PresentTarget {
   // Publish an intermediate SR reader's evidence only after queue ordering.
   scene_feed::Evidence ordered_scene;
   uintptr_t temporal_native_depth_source = 0;
+  temporal_backend::CompositionSourceDx12 composition_source;
   std::optional<std::array<float, 2>> temporal_native_jitter_uv;
   bool temporal_native_depth_inverted = true;
   bool temporal_reset = false, temporal_fg_consumer = false;

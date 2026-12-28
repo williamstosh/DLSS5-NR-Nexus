@@ -2463,7 +2463,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                   bridge.fence_in12, value, nullptr, nvof,
                   present->temporal_xefg_camera ? &kStandaloneCameraShader : nullptr,
                   nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, true, depth_policy,
-                  false, false, native_only)) {
+                  false, false, native_only, nullptr, nullptr, false, {}, false, nullptr, {}, present->composition_source)) {
             if (native_depth && source_frame.native_depth == set->depth12
                 && present->temporal_native_depth_source != 0
                 && set->temporal_nr_guides.native_depth && set->temporal_nr_guides.guides.depth_ready) {

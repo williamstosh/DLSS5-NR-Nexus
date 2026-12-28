@@ -455,6 +455,24 @@ struct SparseMotionDx12 {
   uint32_t curve = 0, flipped = 0;
 };
 
+// Upstream game camera intrinsics and its view rotation, when available.
+// A rotation-only camera can inform a solve without claiming translation.
+struct SceneLensDx12 {
+  float x = 0.f, y = 0.f;
+  bool turn_known = false;
+  float turn[3]{};
+};
+
+// Source facts for the optional Scene Feed composer. The key belongs to the
+// observed depth target, never to a rotating import or normalization slot.
+// Zero leaves SDK inputs and directly supplied pass data out of depth learning.
+struct CompositionSourceDx12 {
+  uint64_t observed_depth = 0;
+  float vertical_focal = 0.f;
+  bool orthographic = false;
+  SceneLensDx12 lens;
+};
+
 // Optional ABI 4 companion entry points. Record also returns true for a
 // history-only frame. Submit exactly once after executing a recorded list.
 // The output is sampled on that list by the existing guide normalizer.
@@ -462,6 +480,7 @@ struct SceneCompositionDx12 {
   ID3D12Resource* motion = nullptr;
   uint32_t width = 0, height = 0;
   bool filled = false, fitted = false, layered = false;
+  bool camera_resting = false;  // Applies to the reconstruction, not to input M/D.
 
   bool Bind(FrameDx12& frame) const noexcept {
     if (!motion || !width || !height || frame.reset || (frame.native_motion && !filled)) return false;
@@ -477,7 +496,8 @@ struct SceneCompositionDx12 {
 };
 
 using RecordSceneComposeDx12Fn = bool (*)(
-    void*, const FrameDx12*, const SceneMotionDx12*, uint64_t, SceneCompositionDx12*, const SparseMotionDx12*) noexcept;
+    void*, const FrameDx12*, const SceneMotionDx12*, uint64_t, SceneCompositionDx12*, const SparseMotionDx12*,
+    CompositionSourceDx12) noexcept;
 using SubmitSceneComposeDx12Fn = void (*)(void*, ID3D12CommandQueue*) noexcept;
 
 struct StandaloneEstimatedGuidesDx12 {

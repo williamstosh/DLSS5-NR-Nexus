@@ -5,6 +5,10 @@
 
 #include "../temporal_backend_api.hpp"
 
+namespace scene_feed::live_policy {
+struct Settings;
+}
+
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
 // Kept with the guide stream. The host may record several windows on
@@ -12,7 +16,8 @@ namespace renodx::addons::dlss5::temporal_backend::dx12 {
 class SceneComposer {
  public:
   bool Record(ID3D12Device* device, const FrameDx12& frame, const SceneMotionDx12* scene,
-              uint64_t discovery_generation, SceneCompositionDx12* output, const SparseMotionDx12* sparse = nullptr) noexcept;
+              uint64_t discovery_generation, SceneCompositionDx12* output, const SparseMotionDx12* sparse = nullptr,
+              CompositionSourceDx12 source = {}, const ::scene_feed::live_policy::Settings* options = nullptr) noexcept;
   void Submitted(ID3D12CommandQueue* queue) noexcept;
   bool IsPictureInput(const FrameDx12& frame) const noexcept;
 

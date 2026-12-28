@@ -1633,6 +1633,11 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
     if (slot.acquire_id != slot.presented_acquire && slot.camera_acquire != slot.acquire_id) {
       slot.camera_acquire = slot.acquire_id;
       auto* z = SubmittedAttachment(slot, false);
+      const auto lens = [](const camera_vk::Frame& frame) {
+        SceneLensDx12 value{frame.lens[0], frame.lens[1], frame.turnKnown};
+        if (frame.turnKnown) std::copy_n(frame.turn, 3, value.turn);
+        return value;
+      };
       bool camera_fed = false;
       // An original SDK can supply D but no usable M. A camera read is
       // optional; it never decides whether to publish the SDK's planes.
@@ -1641,8 +1646,10 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
             || !sdk->proof->latest.load(std::memory_order_acquire) || !sdk->SubmittedGuides().depth.buffer) continue;
         camera_fed = true;
         camera_vk::Frame frame{};
-        if (camera_vk::Of(sdk->camera_call, frame) && frame.placed)
-          sdk->guides.camera = bridge::vulkan_wsi::DepthProjection(frame, sdk->camera_origin, sdk->guides.depth.extent);
+        if (camera_vk::Of(sdk->camera_call, frame)) {
+          sdk->guides.depth.lens = lens(frame);
+          if (frame.placed) sdk->guides.camera = bridge::vulkan_wsi::DepthProjection(frame, sdk->camera_origin, sdk->guides.depth.extent);
+        }
       }
       if (camera_fed) {
         // CallSubmitted closed this frame at the upscaler. Closing it
@@ -1653,8 +1660,10 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
                                    z ? z->camera_depth : VK_NULL_HANDLE, z ? z->camera_pass : 0);
       }
       camera_vk::Frame frame{};
-      if (z && z->camera_call && camera_vk::Of(z->camera_call, frame) && frame.placed)
-        z->guides.camera = bridge::vulkan_wsi::DepthProjection(frame, z->camera_origin, z->guides.depth.extent);
+      if (z && z->camera_call && camera_vk::Of(z->camera_call, frame)) {
+        z->guides.depth.lens = lens(frame);
+        if (frame.placed) z->guides.camera = bridge::vulkan_wsi::DepthProjection(frame, z->camera_origin, z->guides.depth.extent);
+      }
     }
   }
   const bool before_effects = effects_output != nullptr;
