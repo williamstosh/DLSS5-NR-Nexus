@@ -11,12 +11,50 @@ class NnmConfigHarness {
  static void Check(bool value,string name){if(!value)throw new Exception("FAILED: "+name);++count;Console.WriteLine("PASS "+name);}
  static Dictionary<string,string> Change(string key,string value){return new Dictionary<string,string>{{key,value}};}
  static NnmConfigField Field(NnmConfigDocument d,string key){return d.Fields.Single(f=>f.Key==key);}
+ static void TestRestoreAdapters(NnmConfigService svc,string exe,string version,string root){
+    var ini=Path.Combine(root,"restore-adapters-"+version+".ini");
+    const string scope="NRPresentRestoreScope",sdr="NRPresentSdrRestorePolicy",hdr="NRPresentHdrPedestalPolicy";
+    const string hook="EnableHooks";
+    File.WriteAllText(ini,"[RenoDX.DLSS5]\n");
+    Func<NnmConfigDocument> open=()=>svc.Open(exe,version,ini);
+    var d=open();
+    Check(Field(d,scope).Value=="1"&&!Field(d,scope).Explicit&&Field(d,hdr).Value=="1"&&Field(d,sdr).Value=="1","new restore defaults "+version);
+    Check(Field(d,hook).AllowAbsent&&Field(d,hook).Value==null&&Field(d,hook).Choices[""]=="Auto","startup absence remains Auto "+version);
+    File.WriteAllText(ini,"[RenoDX.DLSS5]\nNRIntensity=0.5\n");
+    d=open();Check(Field(d,scope).Value==null,"existing missing restore scope remains inherited "+version);
+    var full=Path.Combine(root,"restore-adapters-"+version+".nrnexus.json");
+    svc.ExportPreset(d,full,"full");Check(!File.ReadAllText(full).Contains("\""+scope+"\"")&&!File.ReadAllText(full).Contains("\""+hook+"\""),"shared Full does not invent inherited scope or startup override "+version);
+    var requested=new Dictionary<string,string>{{scope,"1"},{sdr,"2"},{hdr,"2"}};
+    Check(svc.Save(d,requested).Status=="Saved","save actual restore policies "+version);
+    var saved=File.ReadAllText(ini);
+    Check(saved.Contains("NRPresentRestoreScopeConfigVersion=1")&&saved.Contains("NRPresentSdrRestoreConfigVersion=1")&&saved.Contains("NRPresentHdrPedestalConfigVersion=1")
+        &&requested.All(x=>Field(open(),x.Key).Value==x.Value),"actual policy version pairs and round trip "+version);
+    File.WriteAllText(ini,"[RenoDX.DLSS5]\nNRPresentRestoreScope=0\n");
+    d=open();Check(Field(d,scope).Value==null&&Field(d,scope).Availability=="Available","incomplete pair remains inherited and is editable "+version);
+    Check(svc.Save(d,Change(scope,"0")).Status=="Saved"&&Field(open(),scope).Value=="0"&&File.ReadAllText(ini).Contains("NRPresentRestoreScopeConfigVersion=1"),"explicit final-only repairs actual incomplete pair "+version);
+    foreach(var versionKey in new[]{"NRPresentRestoreScopeConfigVersion","NRPresentSdrRestoreConfigVersion","NRPresentHdrPedestalConfigVersion"}){
+        File.WriteAllText(ini,"[RenoDX.DLSS5]\n"+versionKey+"=2\nNRIntensity=0.5\n");
+        d=open();string key=versionKey.Contains("Scope")?scope:versionKey.Contains("Sdr")?sdr:hdr;
+        Check(Field(d,key).Availability=="FutureConfiguration"&&svc.Save(d,Change(key,"1")).Status=="Error","future actual version read-only "+versionKey+" "+version);
+        Check(svc.Save(d,Change("NRIntensity","1.25")).Status=="Saved"&&File.ReadAllText(ini).Contains(versionKey+"=2"),"unrelated settings remain editable "+versionKey+" "+version);
+    }
+    File.WriteAllText(ini,"[RenoDX.DLSS5]\nConfigVersion=1\nNRSdrBlackRestore=2\n");
+    Check(Field(open(),sdr).Value=="0","old explicit SDR restore policy remains legacy "+version);
+    foreach(var raw in new[]{"0","1","2",""}){
+        d=open();Check(svc.Save(d,Change(hook,raw)).Status=="Saved"&&Field(open(),hook).Value==(raw==""?null:raw),"explicit or absent startup hook round trip "+raw+" "+version);
+    }
+    foreach(var key in new[]{"DX11Source","ForeignNr"}){
+        d=open();var raw=key=="DX11Source"?"native":"yield";
+        Check(svc.Save(d,Change(key,raw)).Status=="Saved"&&Field(open(),key).Value==raw&&svc.Save(open(),Change(key,"")).Status=="Saved"&&Field(open(),key).Value==null,"startup override returns to actual auto absence: "+key+" "+version);
+    }
+ }
  static void Main(string[] a){
     var root=a[0];var state=Path.Combine(root,"state");var profiles=Path.Combine(root,"profiles");
     var svc=new NnmConfigService(state,profiles);
     var dir=Path.Combine(root,"native");Directory.CreateDirectory(dir);var exe=Path.Combine(dir,"nnmfixture-native.exe");File.WriteAllBytes(exe,new byte[]{1});
     var ini=Path.Combine(dir,"ReShade.ini");
     File.WriteAllText(ini,"; preserved\r\n[RenoDX.DLSS5]\r\nNRIntensity=0.75\r\nNRHdrBackend=2\r\nFutureUnknown=42\r\n[Other]\r\nfoo=bar\r\n",new UTF8Encoding(true));
+    TestRestoreAdapters(svc,exe,"2.3.0",root);
     var d=svc.Open(exe,"2.3.0",ini);
     Check(d.Fields.Count>200,"historical field contract");
     Check(Field(d,"NRIndependentFGBackend").Choices["3"]=="NVIDIA DLSS-MFG"&&Field(d,"NRDLSSMFGModel").Choices.Count==0,
@@ -249,6 +287,7 @@ class NnmConfigHarness {
     backup[estimation]=true;backup[mode]=0;
     Check(import(d,"full",backup).Count==1&&import(d,"full",backup)[mode]=="0","Full explicit follow-game prevents migration");
     if(d.SingleProfiles){
+        TestRestoreAdapters(svc,exe,version,root);
         if(d.Fields.Any(f=>f.Key=="UiGamepadMenuChord")){
             var modernIni=Path.Combine(root,"uiux-native.ini");
             File.WriteAllText(modernIni,"[RenoDX.DLSS5]\n");

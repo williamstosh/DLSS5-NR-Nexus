@@ -21,7 +21,8 @@ namespace NexusSetup
         public List<double> Allowed = new List<double>();
         public Dictionary<string,string> Choices = new Dictionary<string,string>();
         public string BindingKind; public int MinimumButtons;
-        public bool PresetShareable=true;
+        public bool PresetShareable=true, AllowAbsent;
+        internal string VersionKey; internal int VersionValue;
         public Dictionary<int,string[]> ControllerButtons = new Dictionary<int,string[]>();
     }
     public sealed class NnmConfigPreset
@@ -91,6 +92,15 @@ namespace NexusSetup
         static Match KeyLine(string line)
         {
             return Regex.Match(line,@"^([ \t]*)([^=;\#\[\r\n]+?)([ \t]*=[ \t]*)([^\r\n]*)(\r\n|\r|\n|$)");
+        }
+        internal bool HasSettings(string section)
+        {
+            string active="";
+            foreach(var line in lines){
+                var name=Section(line);if(name!=null){active=name;continue;}
+                if(String.Equals(active,section,StringComparison.OrdinalIgnoreCase)&&KeyLine(line).Success)return true;
+            }
+            return false;
         }
         internal string Read(string section,string key)
         {
@@ -209,6 +219,8 @@ namespace NexusSetup
                 var choices=Obj(Get(f,"choices"));if(choices!=null)foreach(var choice in choices)field.Choices[choice.Key]=Str(choice.Value);
                 field.BindingKind=Str(Get(f,"bindingKind"));
                 field.PresetShareable=!Object.Equals(Get(f,"shareable"),false);
+                field.AllowAbsent=Object.Equals(Get(f,"allowAbsent"),true);
+                field.VersionKey=Str(Get(f,"versionKey"));field.VersionValue=Convert.ToInt32(Get(f,"versionValue"),Inv);
                 var buttons=Obj(Get(f,"controllerButtons"));
                 if(buttons!=null){
                     field.MinimumButtons=Convert.ToInt32(Get(f,"minimumButtons"),Inv);
@@ -229,6 +241,10 @@ namespace NexusSetup
                     var current=ini.Read(OwnerSection(field),OwnerKey(field));
                     d.Baseline[field.Key]=current;
                     field.Value=current??field.Default;
+                    if(field.VersionKey!=null){
+                        if(!PolicyWritable(field,ini))field.Availability="FutureConfiguration";
+                        field.Value=PolicyValue(field,ini,current,Convert.ToInt32(supported,Inv));
+                    }
                     field.Explicit=current!=null;
                 }
                 else{d.Baseline[field.Key]=null;field.Value=field.Default;}
@@ -523,9 +539,38 @@ namespace NexusSetup
             }
             return d.Fields.Where(f=>f.Availability=="Available"&&f.Default!=null&&(scope=="full"||f.Scope==scope)).ToDictionary(f=>f.Key,f=>f.Default,StringComparer.Ordinal);
         }
+        // Mirror the runtime's per-policy version ownership. Old or absent
+        // versions remain writable for SDR/HDR; the restore-scope pair is stricter.
+        static bool PolicyWritable(NnmConfigField f,NnmIni ini)
+        {
+            var raw=ini.Read(RuntimeSection,f.VersionKey);uint version;
+            if(raw!=null&&(!UInt32.TryParse(raw,NumberStyles.None,Inv,out version)||version>f.VersionValue
+                    ||f.Key=="NRPresentRestoreScope"&&version!=f.VersionValue))return false;
+            if(f.Key=="NRPresentRestoreScope"){
+                uint scope;var current=ini.Read(RuntimeSection,f.Key);
+                if(current!=null&&UInt32.TryParse(current,NumberStyles.None,Inv,out scope)&&scope>1)return false;
+            }
+            return true;
+        }
+        static string PolicyValue(NnmConfigField f,NnmIni ini,string current,int configVersion)
+        {
+            var version=ini.Read(RuntimeSection,f.VersionKey);
+            uint value;
+            if(f.Key=="NRPresentRestoreScope"){
+                if(current==null&&version==null&&!ini.HasSettings(RuntimeSection))return f.Default;
+                if(!PolicyWritable(f,ini)||version==null||current==null||!UInt32.TryParse(current,NumberStyles.None,Inv,out value)||value>1)return null;
+                return value.ToString(Inv);
+            }
+            if(!PolicyWritable(f,ini))return "0";
+            if(current!=null)return UInt32.TryParse(current,NumberStyles.None,Inv,out value)&&value<=f.Maximum?value.ToString(Inv):"0";
+            if(f.Key=="NRPresentSdrRestorePolicy"&&ini.Read(RuntimeSection,"NRSdrBlackRestore")!=null
+                 &&ini.Read(RuntimeSection,"ConfigVersion")!=configVersion.ToString(Inv))return "0";
+            return f.Default;
+        }
         static string Validate(NnmConfigField f,string raw)
         {
             if(f.Availability!="Available")throw new InvalidOperationException("Unavailable field: "+f.Key);
+            if(f.AllowAbsent&&String.IsNullOrEmpty(raw))return null;
             if(raw==null)throw new InvalidDataException("Missing value: "+f.Key);
             raw=raw.Trim();
             if(f.Kind=="string"&&f.Choices.Count>0&&!f.Choices.ContainsKey(raw))throw new InvalidDataException("Unsupported choice: "+f.Key);
@@ -665,10 +710,11 @@ namespace NexusSetup
                 var ini=docs[path];var current=ini.Read(OwnerSection(f),OwnerKey(f));string before;d.Baseline.TryGetValue(f.Key,out before);
                 int configVersion;var savedVersion=ini.Read(RuntimeSection,"ConfigVersion");
                 if(savedVersion!=null&&(!Int32.TryParse(savedVersion,out configVersion)||configVersion>Convert.ToInt32(Get(d.Contract,"configVersion"),Inv)))throw new InvalidOperationException("The game configuration now belongs to a newer or invalid schema; reload before saving.");
+                if(f.VersionKey!=null&&!PolicyWritable(f,ini))throw new InvalidOperationException("Newer or invalid game configuration is read-only: "+f.Key);
                 if(!preferEdits&&!Equal(before,current)&&!Equal(current,pair.Value))conflicts.Add(new NnmConfigConflict{Key=f.Key,Baseline=before,Current=current,Proposed=pair.Value});
             }
             if(conflicts.Count>0)return new NnmConfigResult{Status="Conflict",Reason="Game configuration changed. Review the conflicting settings.",Conflicts=conflicts};
-            foreach(var pair in changes){var f=d.Fields.First(x=>x.Key==pair.Key);docs[OwnerPath(d,f)].Edit(OwnerSection(f),OwnerKey(f),pair.Value);}
+            foreach(var pair in changes){var f=d.Fields.First(x=>x.Key==pair.Key);var ini=docs[OwnerPath(d,f)];ini.Edit(OwnerSection(f),OwnerKey(f),pair.Value);if(f.VersionKey!=null)ini.Edit(RuntimeSection,f.VersionKey,f.VersionValue.ToString(Inv));}
             // The native runtime independently validates cross-field requests. Catch
             // the common pair here using the current merged values, not stale inputs.
             foreach(var ini in docs.Values)for(int p=1;p<=4;p++){
@@ -718,7 +764,7 @@ namespace NexusSetup
             foreach(var pair in changes){
                 d.Baseline[pair.Key]=pair.Value;
                 var field=d.Fields.First(x=>x.Key==pair.Key);
-                field.Value=pair.Value;field.Explicit=true;
+                field.Value=pair.Value;field.Explicit=pair.Value!=null;
             }
             if(changes.ContainsKey("NRDLSSSRMode")||changes.ContainsKey("NRSceneFeed"))d.LegacyDlaa=false;
             if(changes.ContainsKey("NNMPipelinePresetRequest"))d.PipelineStatus=String.IsNullOrEmpty(changes["NNMPipelinePresetRequest"])?null:"pending";
@@ -977,6 +1023,7 @@ namespace NexusSetup
                     // applied as a live source preference or a per-pass option.
                     ValidateArchivedGuide(pair.Value);
                 }else if(!Scope(f,scope,passes))continue;
+                if(f.AllowAbsent&&pair.Value==null){changes[pair.Key]=null;continue;}
                 if(f.Kind=="boolean"&&!(pair.Value is bool))throw new InvalidDataException("Expected boolean preset field: "+pair.Key);
                 if((f.Kind=="number"||f.Kind=="integer")&&(pair.Value is string||pair.Value is bool||pair.Value==null))throw new InvalidDataException("Expected numeric preset field: "+pair.Key);
                 changes[pair.Key]=Validate(f,ValueString(pair.Value,f.Kind));
@@ -1027,6 +1074,7 @@ namespace NexusSetup
                 if(sparse&&read(f.Key)==null&&(SparseFgKeys.Contains(f.Key)||RateKeys(d,"localRateKeys").Contains(f.Key)))continue;
                 if(automatic&&RateKeys(d,"mfgRateKeys").Contains(f.Key))continue;
                 var raw=Validate(f,sparse&&f.Key=="NRDLSSMFGDynamic"&&read(f.Key)==null?"0":rawValue);
+                if(raw==null)continue;
                 values[f.Key]=f.Kind=="boolean"?(object)(raw=="1"):f.Kind=="integer"?(object)Int64.Parse(raw,Inv):f.Kind=="number"?(object)Double.Parse(raw,Inv):raw;
             }
             }

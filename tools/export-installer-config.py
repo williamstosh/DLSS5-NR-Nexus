@@ -196,9 +196,9 @@ def export(ref,version):
             if atom:
                 at=atom[1] or atom[2]
                 kind={"bool":"boolean","uint32_t":"integer","float":"number"}[at]
-        adapters={"UiLanguage":("string","auto"),"UiMode":("string","modern"),"UiTheme":("string","cyber_neon"),"UiHudAnchor":("integer",-1),"UiHudOffsetX":("number",0.0),"UiHudOffsetY":("number",0.0),"DedupeMode":("integer",resolve("defaults::kDedupeMode",maps)),"ListStateMode":("integer",resolve("defaults::kListStateMode",maps)),"NRIndependentXeFGStreamline":("unknown",None),"NRIndependentVFGPreferDriverPacing":("unknown",None),"DX11Source":("string",None),"ForeignNr":("string",None)}
+        adapters={"UiLanguage":("string","auto"),"UiMode":("string","modern"),"UiTheme":("string","cyber_neon"),"UiHudAnchor":("integer",-1),"UiHudOffsetX":("number",0.0),"UiHudOffsetY":("number",0.0),"DedupeMode":("integer",resolve("defaults::kDedupeMode",maps)),"ListStateMode":("integer",resolve("defaults::kListStateMode",maps)),"NRIndependentXeFGStreamline":("unknown",None),"NRIndependentVFGPreferDriverPacing":("unknown",None),"EnableHooks":("integer",None),"DX11Source":("string",None),"ForeignNr":("string",None),"NRPresentHdrPedestalPolicy":("integer",resolve("DEFAULT_POLICY",maps,"present_hdr_pedestal_policy.hpp")),"NRPresentRestoreScope":("integer",resolve("Scope::FINAL_PRESENT_AND_PRE_FG",maps,"present_restore_scope.hpp"))}
         if key in adapters:kind,default=adapters[key]
-        if kind=="unknown" or default is None: issues.append(key+" "+expr)
+        if kind=="unknown" or (default is None and key not in ("EnableHooks","DX11Source","ForeignNr")): issues.append(key+" "+expr)
         owner="source" if key=="NRFullscreenMode" else "runtime"
         result.append(dict(key=key,label=label,group=group,scope=category.lower(),stage=int(stage or 0),kind=kind,default=default,min=low,max=high,owner=owner))
         if local_only: result[-1]["shareable"]=False
@@ -250,8 +250,12 @@ def export(ref,version):
         "NRVideoSRMode":{"0":"Off","1":"Fit window or screen","2":"Deblur only"},
         "UiMode":{"modern":"Modern","classic":"Classic"},
         "UiGamepadIcons":{"0":"Auto","1":"Xbox","2":"PlayStation","3":"Switch"},
-        "DX11Source":{a:a for a in ("auto","native","foreign","off")},
-        "ForeignNr":{a:a for a in ("yield","observe")},
+        "EnableHooks":{"":"Auto","0":"Off","1":"NGX + Streamline","2":"NGX only"},
+        "NRPresentHdrPedestalPolicy":{"0":"Legacy","1":"Off (recommended)","2":"Legacy Smooth"},
+        "NRPresentSdrRestorePolicy":{"0":"Legacy (inherit SDR restore)","1":"Off (recommended)","2":"Legacy Auto","3":"Legacy Every block","4":"Legacy Smooth"},
+        "NRPresentRestoreScope":{"0":"Final Present only","1":"Final Present and pre-FG"},
+        "DX11Source":{"":"Auto",**{a:a for a in ("auto","native","foreign","off")}},
+        "ForeignNr":{"":"Auto",**{a:a for a in ("yield","observe")}},
         "UiLanguage":dict([("auto","Auto")]+re.findall(r'\{"([\w-]+)",\s*"([^"]+)",\s*(?:lang::\w+|\{\})\}',texts["ui/i18n.hpp"])),
         "UiTheme":dict(re.findall(r'\.slug\s*=\s*"([\w-]+)",\s*\.name\s*=\s*"([^"]+)"',texts["ui/theme.hpp"]))}
     fields={f["key"]:f for f in result}
@@ -276,6 +280,18 @@ def export(ref,version):
         minimum = re.search(r'std::popcount\(buttons\)\s*>=\s*(\d+)', controller)
         if not minimum: raise ValueError("Missing Controller chord minimum")
         fields["UiGamepadMenuChord"].update(bindingKind="controller",controllerButtons=labels,minimumButtons=int(minimum[1]))
+    for key in ("EnableHooks","DX11Source","ForeignNr"):
+        if key in fields: fields[key]["allowAbsent"]=True
+    policy_versions = {
+        "NRPresentSdrRestorePolicy":("NRPresentSdrRestoreConfigVersion","present_sdr_restore_policy.hpp"),
+        "NRPresentHdrPedestalPolicy":("NRPresentHdrPedestalConfigVersion","present_hdr_pedestal_policy.hpp"),
+        "NRPresentRestoreScope":("NRPresentRestoreScopeConfigVersion","present_restore_scope.hpp"),
+    }
+    for key,(version_key,path) in policy_versions.items():
+        if key in fields:
+            version_number=resolve("CONFIG_VERSION",maps,path)
+            if version_number is None: raise ValueError("Unresolved restore version: "+key)
+            fields[key].update(versionKey=version_key,versionValue=version_number)
     unified="NRSceneFeed" in fields and "NRDLSSSRMode" in fields
     if unified:
         modes=["Performance","Balanced","Quality","Ultra Performance","Ultra Quality","Native AA / DLAA","Ultra Quality+"]
