@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "depth_events_dx12.hpp"
+#include "protocol.hpp"
 #include "scene_camera.hpp"
 #include "scene_feedback.hpp"
 
@@ -398,6 +399,8 @@ inline void Observe(bool enabled) {
     reshade::unregister_event<reshade::addon_event::event>(&callback);                     \
   }
   NR_BRIDGE_DEPTH_EVENT(init_resource, embedded12::InitResource)
+  NR_BRIDGE_DEPTH_EVENT(init_resource_view, embedded12::InitView)
+  NR_BRIDGE_DEPTH_EVENT(destroy_resource_view, embedded12::DestroyView)
   NR_BRIDGE_DEPTH_EVENT(destroy_resource, embedded12::DestroyResource)
   NR_BRIDGE_DEPTH_EVENT(init_pipeline_layout, embedded12::InitLayout)
   NR_BRIDGE_DEPTH_EVENT(destroy_pipeline_layout, embedded12::DestroyLayout)

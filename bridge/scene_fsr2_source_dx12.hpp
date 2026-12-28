@@ -30,15 +30,55 @@ struct Shader {
   std::array<bind::ShaderRegisters, 64> ranges{};
 };
 
+struct Pipeline {
+  // ReShade's creation callback is the only source of the application's
+  // compute bytecode. Store it without reflection; one actual active bind
+  // resolves these immutable declarations and releases the raw copy.
+  std::vector<std::byte> code;
+  std::optional<Shader> shader;
+
+  const Shader& Resolve() {
+    if (!shader) {
+      auto& parsed = shader.emplace();
+      parsed.threads = ::scene_feed::shader_threads::Read(code.data(), code.size());
+      parsed.reflected = bind::ReadShader(code.data(), code.size(), parsed.ranges.data(),
+                                          static_cast<uint32_t>(parsed.ranges.size()), parsed.count);
+      std::vector<std::byte>().swap(code);
+    }
+    return *shader;
+  }
+};
+
+struct RawView {
+  Resource* resource = nullptr;
+  uint64_t allocation = 0;
+  api::format format = api::format::unknown;
+  uint32_t level = 0, layer = 0;
+
+  bool operator==(const RawView&) const = default;
+};
+
+struct Buffer {
+  api::buffer_range range{};
+  uint64_t allocation = 0;
+
+  bool operator==(const Buffer& other) const noexcept {
+    return range.buffer == other.range.buffer && range.offset == other.range.offset
+        && range.size == other.range.size && allocation == other.allocation;
+  }
+};
+
 struct Descriptor {
-  fsr::Binding image;
-  api::buffer_range buffer{};
+  RawView view;
+  Buffer buffer;
   api::descriptor_type type = api::descriptor_type::sampler;
+
+  bool operator==(const Descriptor&) const = default;
 };
 
 struct Argument {
   api::descriptor_table table{};
-  api::buffer_range buffer{};
+  Buffer buffer{};
   std::array<float, 64> constants{};
   uint64_t words = 0;
 };
@@ -55,15 +95,22 @@ struct Recording {
   std::vector<Resource*> render_targets;
 };
 
+struct ResourceFact {
+  uint64_t generation = 0;
+  std::optional<D3D12_RESOURCE_DESC> description;
+};
+
 struct Device {
-  std::unordered_map<Resource*, uint64_t> allocations;
+  std::unordered_map<Resource*, ResourceFact> allocations;
+  std::unordered_map<uint64_t, RawView> views;
   std::map<std::pair<uint64_t, uint32_t>, Descriptor> descriptors;
   std::unordered_map<uint64_t, std::vector<std::vector<api::descriptor_range>>> layouts;
-  std::unordered_map<uint64_t, Shader> shaders;
+  std::unordered_map<uint64_t, Pipeline> shaders;
 };
 
 inline std::mutex mutex;
 inline std::atomic_bool active{false};
+inline std::atomic_bool armed{false};
 inline std::unordered_map<api::device*, Device> devices;
 inline std::unordered_map<List*, Recording> lists;
 inline uint64_t allocation = 0;
@@ -83,10 +130,12 @@ inline void Begin(uintptr_t queue) {
   const std::lock_guard lock(mutex);
   receipt = {};
   queue_identity = queue;
+  armed.store(true, std::memory_order_release);
   active.store(true, std::memory_order_release);
 }
 
 inline void Reset() {
+  armed.store(false, std::memory_order_release);
   active.store(false, std::memory_order_release);
   const std::lock_guard lock(mutex);
   receipt = {};
@@ -96,6 +145,7 @@ inline void Reset() {
 }
 
 inline void Invalidate() {
+  if (!active.load(std::memory_order_acquire)) return;
   const std::lock_guard lock(mutex);
   receipt = {};
 }
@@ -116,7 +166,7 @@ inline void InitResource(api::device* device, const api::resource_desc&, const a
                          api::resource_usage, api::resource resource) {
   if (!Dx12(device) || !resource.handle) return;
   const std::lock_guard lock(mutex);
-  devices[device].allocations[reinterpret_cast<Resource*>(resource.handle)] = ++allocation;
+  devices[device].allocations[reinterpret_cast<Resource*>(resource.handle)] = {.generation = ++allocation};
 }
 
 inline void DestroyResource(api::device* device, api::resource resource) {
@@ -124,16 +174,33 @@ inline void DestroyResource(api::device* device, api::resource resource) {
   const std::lock_guard lock(mutex);
   if (auto it = devices.find(device); it != devices.end()) {
     it->second.allocations.erase(reinterpret_cast<Resource*>(resource.handle));
-    std::erase_if(it->second.descriptors, [&](const auto& entry) {
-      return entry.second.buffer.buffer == resource;
-    });
-    for (auto& [key, recorded] : lists) {
-      if (recorded.device != device) continue;
-      for (auto& arg : recorded.arguments) {
-        if (arg.buffer.buffer == resource) arg.buffer = {};
-      }
-    }
   }
+}
+
+// Native D3D12 only exposes a resource view's description at creation. The
+// host supplies its raw fields with the creation event; do not query or
+// classify each resource when a descriptor is written while inactive.
+inline void InitView(api::device* device, api::resource resource, api::resource_usage usage,
+                     const api::resource_view_desc& desc, api::resource_view view) {
+  if (!Dx12(device) || !view.handle
+      || (usage & (api::resource_usage::shader_resource | api::resource_usage::unordered_access)) == api::resource_usage{}) return;
+  const std::lock_guard lock(mutex);
+  auto& state = devices[device];
+  auto* texture = reinterpret_cast<Resource*>(resource.handle);
+  const auto found = state.allocations.find(texture);
+  const bool image = desc.type != api::resource_view_type::buffer;
+  if (image && found != state.allocations.end()) {
+    state.views.insert_or_assign(view.handle, RawView{texture, found->second.generation, desc.format,
+                                                      desc.texture.first_level, desc.texture.first_layer});
+  } else {
+    state.views.erase(view.handle);
+  }
+}
+
+inline void DestroyView(api::device* device, api::resource_view view) {
+  if (!Dx12(device)) return;
+  const std::lock_guard lock(mutex);
+  if (auto it = devices.find(device); it != devices.end()) it->second.views.erase(view.handle);
 }
 
 inline void InitLayout(api::device* device, uint32_t count, const api::pipeline_layout_param* params,
@@ -162,12 +229,10 @@ inline void InitPipeline(api::device* device, api::pipeline_layout, uint32_t cou
     if (part.type != api::pipeline_subobject_type::compute_shader || !part.count || !part.data) continue;
     const auto& code = *static_cast<const api::shader_desc*>(part.data);
     if (!code.code || !code.code_size) return;
-    Shader shader;
-    shader.threads = ::scene_feed::shader_threads::Read(code.code, code.code_size);
-    shader.reflected = bind::ReadShader(code.code, code.code_size, shader.ranges.data(),
-                                       static_cast<uint32_t>(shader.ranges.size()), shader.count);
+    const auto* bytes = static_cast<const std::byte*>(code.code);
+    Pipeline source{.code = {bytes, bytes + code.code_size}};
     const std::lock_guard lock(mutex);
-    devices[device].shaders.insert_or_assign(pipeline.handle, shader);
+    devices[device].shaders.insert_or_assign(pipeline.handle, std::move(source));
     return;
   }
 }
@@ -186,44 +251,59 @@ inline std::pair<uint64_t, uint32_t> HeapOffset(api::device* device, api::descri
   return {heap.handle, offset};
 }
 
-// Resolve the original view at descriptor creation, not at a later copy:
-// a CPU descriptor may be reused after copying to a GPU-visible heap.
+// ReShade's D3D12 host does not retain CBV/SRV/UAV copy metadata in its
+// view registry. Native D3D12 cannot enumerate a previously written table.
+// Keep only raw slot facts, not recognized images, while Scene Feed is off.
 inline bool Update(api::device* device, uint32_t count, const api::descriptor_table_update* updates) {
-  if (!Dx12(device) || !updates) return false;
+  if (!Dx12(device) || !updates || std::ranges::all_of(std::span(updates, count), [](const auto& update) {
+        return update.type == api::descriptor_type::sampler;
+      })) return false;
   const std::lock_guard lock(mutex);
   auto& state = devices[device];
   for (const auto& update : std::span(updates, count)) {
-    if (!update.descriptors) continue;
+    if (!update.descriptors || update.type == api::descriptor_type::sampler) continue;
     const auto [heap, offset] = HeapOffset(device, update.table, update.binding, update.array_offset);
     if (!heap) continue;
     for (uint32_t i = 0; i < update.count; ++i) {
       Descriptor descriptor{.type = update.type};
+      bool keep = false;
       if (update.type == api::descriptor_type::constant_buffer) {
-        descriptor.buffer = static_cast<const api::buffer_range*>(update.descriptors)[i];
+        const auto& range = static_cast<const api::buffer_range*>(update.descriptors)[i];
+        const auto found = state.allocations.find(reinterpret_cast<Resource*>(range.buffer.handle));
+        if (found != state.allocations.end()) {
+          descriptor.buffer = {range, found->second.generation};
+          keep = true;
+        }
       } else if (update.type == api::descriptor_type::texture_shader_resource_view
                  || update.type == api::descriptor_type::texture_unordered_access_view) {
         const auto view = static_cast<const api::resource_view*>(update.descriptors)[i];
-        if (view.handle) {
-          auto* texture = reinterpret_cast<Resource*>(device->get_resource_from_view(view).handle);
-          const auto found = state.allocations.find(texture);
-          if (found != state.allocations.end()) {
-            const auto desc = texture->GetDesc();
-            const auto info = device->get_resource_view_desc(view);
-            if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
-                && desc.SampleDesc.Count == 1 && desc.Width <= UINT32_MAX) {
-              descriptor.image = {.resource = texture,
-                                  .width = static_cast<uint32_t>(desc.Width), .height = desc.Height,
-                                  .format = info.format == api::format::unknown ? desc.Format : static_cast<DXGI_FORMAT>(info.format),
-                                  .whole = info.texture.first_level == 0 && info.texture.first_layer == 0,
-                                  .simultaneous = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0,
-                                  .state = update.type == api::descriptor_type::texture_unordered_access_view
-                                      ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                  .allocation = found->second};
-            }
+        if (const auto found = state.views.find(view.handle); found != state.views.end()) {
+          descriptor.view = found->second;
+          keep = true;
+        } else if (view.handle && active.load(std::memory_order_acquire)) {
+          // ReShade internal views may be bound without an init view event.
+          // Query only while the observer actually needs scene data.
+          auto* resource = reinterpret_cast<Resource*>(device->get_resource_from_view(view).handle);
+          if (const auto live = state.allocations.find(resource); live != state.allocations.end()) {
+            const auto desc = device->get_resource_view_desc(view);
+            descriptor.view = {resource, live->second.generation, desc.format, desc.texture.first_level, desc.texture.first_layer};
+            keep = true;
           }
         }
+      } else {
+        // The matcher distinguishes an actual buffer UAV from an empty
+        // image slot. Other view types need no persistent scene metadata.
+        keep = update.type == api::descriptor_type::buffer_unordered_access_view;
       }
-      state.descriptors.insert_or_assign({heap, offset + i}, descriptor);
+      const auto key = std::pair{heap, offset + i};
+      const auto previous = state.descriptors.find(key);
+      if (!keep) {
+        if (previous != state.descriptors.end()) state.descriptors.erase(previous);
+      } else if (previous == state.descriptors.end()) {
+        state.descriptors.emplace(key, descriptor);
+      } else if (previous->second != descriptor) {
+        previous->second = descriptor;
+      }
     }
   }
   return false;
@@ -232,21 +312,38 @@ inline bool Update(api::device* device, uint32_t count, const api::descriptor_ta
 inline bool CopyDescriptors(api::device* device, uint32_t count, const api::descriptor_table_copy* copies) {
   if (!Dx12(device) || !copies) return false;
   const std::lock_guard lock(mutex);
-  auto& descriptors = devices[device].descriptors;
+  auto state = devices.find(device);
+  if (state == devices.end() || state->second.descriptors.empty()) return false;
+  auto& descriptors = state->second.descriptors;
   for (const auto& copy : std::span(copies, count)) {
     const auto [src_heap, src] = HeapOffset(device, copy.source_table, copy.source_binding, copy.source_array_offset);
     const auto [dst_heap, dst] = HeapOffset(device, copy.dest_table, copy.dest_binding, copy.dest_array_offset);
-    if (!dst_heap) continue;
+    if (!dst_heap || (src_heap == dst_heap && src == dst)) continue;
+    // Empty source and destination ranges are common for sampler or unrelated
+    // descriptor heaps. Avoid walking every slot in those copies.
+    const auto in_range = [&](uint64_t heap, uint32_t offset) {
+      const auto at = descriptors.lower_bound({heap, offset});
+      return at != descriptors.end() && at->first.first == heap
+          && uint64_t{at->first.second} < uint64_t{offset} + copy.count;
+    };
+    if (!in_range(src_heap, src) && !in_range(dst_heap, dst)) continue;
     for (uint32_t i = 0; i < copy.count; ++i) {
       const auto found = descriptors.find({src_heap, src + i});
-      if (found == descriptors.end()) descriptors.erase({dst_heap, dst + i});
-      else descriptors.insert_or_assign({dst_heap, dst + i}, found->second);
+      const auto previous = descriptors.find({dst_heap, dst + i});
+      if (found == descriptors.end()) {
+        if (previous != descriptors.end()) descriptors.erase(previous);
+      } else if (previous == descriptors.end()) {
+        descriptors.emplace(std::pair{dst_heap, dst + i}, found->second);
+      } else if (previous->second != found->second) {
+        previous->second = found->second;
+      }
     }
   }
   return false;
 }
 
 inline void ResetList(api::command_list* list) {
+  if (!armed.load(std::memory_order_acquire)) return;
   const std::lock_guard lock(mutex);
   lists.erase(Native(list));
 }
@@ -261,6 +358,7 @@ inline void BindPipeline(api::command_list* list, api::pipeline_stage stages, ap
   if (!active.load(std::memory_order_acquire) || !Dx12(list->get_device())
       || (stages & api::pipeline_stage::compute_shader) == api::pipeline_stage{}) return;
   const std::lock_guard lock(mutex);
+  if (!active.load(std::memory_order_relaxed)) return;
   State(list).pipeline = pipeline.handle;
 }
 
@@ -278,6 +376,7 @@ inline void Tables(api::command_list* list, api::shader_stage stages, api::pipel
   if (!active.load(std::memory_order_acquire) || !Dx12(list->get_device())
       || (stages & api::shader_stage::all_compute) == api::shader_stage{}) return;
   const std::lock_guard lock(mutex);
+  if (!active.load(std::memory_order_relaxed)) return;
   auto& state = Layout(list, layout);
   for (uint32_t i = 0; tables && i < count && first + i < state.arguments.size(); ++i) {
     state.arguments[first + i] = {.table = tables[i]};
@@ -290,8 +389,14 @@ inline void RootCBV(api::command_list* list, api::shader_stage stages, api::pipe
       || (stages & api::shader_stage::all_compute) == api::shader_stage{}
       || update.type != api::descriptor_type::constant_buffer || !update.descriptors || !update.count) return;
   const std::lock_guard lock(mutex);
+  if (!active.load(std::memory_order_relaxed)) return;
   auto& state = Layout(list, layout);
-  if (parameter < state.arguments.size()) state.arguments[parameter] = {.buffer = *static_cast<const api::buffer_range*>(update.descriptors)};
+  if (parameter < state.arguments.size()) {
+    const auto& range = *static_cast<const api::buffer_range*>(update.descriptors);
+    const auto& allocations = devices[state.device].allocations;
+    const auto found = allocations.find(reinterpret_cast<Resource*>(range.buffer.handle));
+    state.arguments[parameter] = found != allocations.end() ? Argument{.buffer = {range, found->second.generation}} : Argument{};
+  }
 }
 
 inline void Constants(api::command_list* list, api::shader_stage stages, api::pipeline_layout layout,
@@ -299,6 +404,7 @@ inline void Constants(api::command_list* list, api::shader_stage stages, api::pi
   if (!active.load(std::memory_order_acquire) || !Dx12(list->get_device()) || !values
       || (stages & api::shader_stage::all_compute) == api::shader_stage{}) return;
   const std::lock_guard lock(mutex);
+  if (!active.load(std::memory_order_relaxed)) return;
   auto& state = Layout(list, layout);
   if (parameter >= state.arguments.size()) return;
   auto& arg = state.arguments[parameter];
@@ -313,6 +419,7 @@ inline void Constants(api::command_list* list, api::shader_stage stages, api::pi
 inline void Apply(List* list, Operation op) {
   if (!active.load(std::memory_order_acquire) || !op.resource) return;
   const std::lock_guard lock(mutex);
+  if (!active.load(std::memory_order_relaxed)) return;
   auto& found = lists[list];
   if (op.kind == Operation::TRANSITION) {
     found.upscaler.Transition(op.resource, op.state);
@@ -325,6 +432,7 @@ inline void Apply(List* list, Operation op) {
 inline void RenderTargets(api::command_list* list, uint32_t count, const api::resource_view* views, api::resource_view) {
   if (!active.load(std::memory_order_acquire) || !Dx12(list->get_device())) return;
   const std::lock_guard lock(mutex);
+  if (!active.load(std::memory_order_relaxed)) return;
   auto& targets = State(list).render_targets;
   targets.clear();
   for (uint32_t i = 0; views && i < count; ++i) {
@@ -335,6 +443,7 @@ inline void RenderTargets(api::command_list* list, uint32_t count, const api::re
 inline void Draw(List* list) {
   if (!active.load(std::memory_order_acquire)) return;
   const std::lock_guard lock(mutex);
+  if (!active.load(std::memory_order_relaxed)) return;
   const auto found = lists.find(list);
   if (found == lists.end()) return;
   for (auto* target : found->second.render_targets) {
@@ -347,6 +456,7 @@ inline void Draw(List* list) {
 inline void Clear(List* list, D3D12_CPU_DESCRIPTOR_HANDLE view) {
   if (!active.load(std::memory_order_acquire) || !view.ptr) return;
   const std::lock_guard lock(mutex);
+  if (!active.load(std::memory_order_relaxed)) return;
   const auto found = lists.find(list);
   if (found == lists.end() || !found->second.device) return;
   auto* target = reinterpret_cast<Resource*>(found->second.device->get_resource_from_view({view.ptr}).handle);
@@ -358,6 +468,7 @@ inline void Clear(List* list, D3D12_CPU_DESCRIPTOR_HANDLE view) {
 inline void Dispatch(List* list, UINT x, UINT y, UINT z) {
   if (!active.load(std::memory_order_acquire)) return;
   const std::lock_guard lock(mutex);
+  if (!active.load(std::memory_order_relaxed)) return;
   auto at = lists.find(list);
   if (at == lists.end()) return;
   auto& rec = at->second;
@@ -365,17 +476,18 @@ inline void Dispatch(List* list, UINT x, UINT y, UINT z) {
   if (host == devices.end()) return;
   auto& device = host->second;
   const auto layout = device.layouts.find(rec.layout);
-  const auto shader = device.shaders.find(rec.pipeline);
-  if (layout == device.layouts.end() || shader == device.shaders.end()) return;
+  const auto pipeline = device.shaders.find(rec.pipeline);
+  if (layout == device.layouts.end() || pipeline == device.shaders.end()) return;
+  const auto& shader = pipeline->second.Resolve();
   std::vector<fsr::Binding> reads, writes;
-  std::vector<api::buffer_range> cbvs;
+  std::vector<Buffer> cbvs;
   bool unknown_writes = false;
   const auto append = [&](auto& fields, const fsr::Binding& image) {
     if (std::ranges::none_of(fields, [&](const auto& field) { return field.resource == image.resource; })) fields.push_back(image);
   };
   for (size_t i = 0; i < layout->second.size() && i < rec.arguments.size(); ++i) {
     const auto& arg = rec.arguments[i];
-    if (arg.buffer.buffer.handle) cbvs.push_back(arg.buffer);
+    if (arg.buffer.range.buffer.handle) cbvs.push_back(arg.buffer);
     if (!arg.table.handle) continue;
     const auto [heap, offset] = HeapOffset(rec.device, arg.table, 0, 0);
     if (!heap) continue;
@@ -389,7 +501,7 @@ inline void Dispatch(List* list, UINT x, UINT y, UINT z) {
             || range.type == api::descriptor_type::buffer_unordered_access_view;
         const bool constant = range.type == api::descriptor_type::constant_buffer;
         const auto kind = write ? bind::Register::eWrite : constant ? bind::Register::eConstants : bind::Register::eRead;
-        if (shader->second.reflected && std::ranges::none_of(std::span(shader->second.ranges).first(shader->second.count),
+        if (shader.reflected && std::ranges::none_of(std::span(shader.ranges).first(shader.count),
             [&](const auto& declared) {
               const auto reg = range.dx_register_index + slot;
               return declared.kind == kind && declared.space == range.dx_register_space
@@ -398,29 +510,44 @@ inline void Dispatch(List* list, UINT x, UINT y, UINT z) {
         const auto descriptor = device.descriptors.find({heap, offset + range.binding + slot});
         if (descriptor == device.descriptors.end()) continue;
         const auto& value = descriptor->second;
-        if (constant && value.buffer.buffer.handle) cbvs.push_back(value.buffer);
-        const auto& image = value.image;
-        const auto found = device.allocations.find(image.resource);
-        if (!image.resource || found == device.allocations.end() || found->second != image.allocation) {
+        if (constant && value.buffer.range.buffer.handle) cbvs.push_back(value.buffer);
+        const auto& view = value.view;
+        const auto found = device.allocations.find(view.resource);
+        if (!view.resource || found == device.allocations.end() || found->second.generation != view.allocation) {
           unknown_writes |= write && value.type == api::descriptor_type::buffer_unordered_access_view;
           continue;
         }
+        // This is the first actual image classification: only an active
+        // dispatch with matching shader declarations reaches this path.
+        if (!found->second.description) found->second.description = view.resource->GetDesc();
+        const auto& desc = *found->second.description;
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+            || desc.SampleDesc.Count != 1 || desc.Width > UINT32_MAX) continue;
+        const fsr::Binding image{.resource = view.resource,
+            .width = static_cast<uint32_t>(desc.Width), .height = desc.Height,
+            .format = view.format == api::format::unknown ? desc.Format : static_cast<DXGI_FORMAT>(view.format),
+            .whole = view.level == 0 && view.layer == 0,
+            .simultaneous = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0,
+            .state = write ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            .allocation = view.allocation};
         if (write) append(writes, image);
         else if (!constant) append(reads, image);
       }
     }
   }
   for (const auto& write : writes) rec.operations.push_back({.resource = write.resource});
-  const auto match = rec.upscaler.Dispatch(1, {reads, writes, x, y, z, shader->second.threads, unknown_writes},
+  const auto match = rec.upscaler.Dispatch(1, {reads, writes, x, y, z, shader.threads, unknown_writes},
       [&](auto accept) {
         for (const auto& arg : rec.arguments) {
           const auto words = std::countr_one(arg.words);
           if (words && accept(std::span(arg.constants).first(words))) return;
         }
         std::array<float, 128> values{};
-        for (const auto& cbv : cbvs) {
+        for (const auto& source : cbvs) {
+          const auto& cbv = source.range;
           auto* buffer = reinterpret_cast<Resource*>(cbv.buffer.handle);
-          if (!device.allocations.contains(buffer)) continue;
+          const auto live = device.allocations.find(buffer);
+          if (live == device.allocations.end() || live->second.generation != source.allocation) continue;
           D3D12_HEAP_PROPERTIES heap{};
           if (FAILED(buffer->GetHeapProperties(&heap, nullptr)) || !fsr::CpuUploadHeap(heap.Type)) continue;
           const auto desc = buffer->GetDesc();
@@ -436,6 +563,7 @@ inline void Dispatch(List* list, UINT x, UINT y, UINT z) {
 inline void Submit(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* submitted) {
   if (!active.load(std::memory_order_acquire)) return;
   const std::lock_guard lock(mutex);
+  if (!active.load(std::memory_order_relaxed)) return;
   const bool selected = reinterpret_cast<uintptr_t>(queue) == queue_identity;
   for (UINT i = 0; i < count; ++i) {
     const auto found = lists.find(static_cast<List*>(submitted[i]));
@@ -459,7 +587,7 @@ struct FrameMatch {
 };
 
 inline std::optional<FrameMatch> Seal(uintptr_t displayed, uint64_t sequence) {
-  active.store(false, std::memory_order_release);
+  if (!active.exchange(false, std::memory_order_acq_rel)) return {};
   const std::lock_guard lock(mutex);
   if (receipt.picture != reinterpret_cast<Resource*>(displayed)) return {};
   auto result = receipt.match;
@@ -470,7 +598,7 @@ inline std::optional<FrameMatch> Seal(uintptr_t displayed, uint64_t sequence) {
     if (!binding->resource) continue;
     const bool live = std::ranges::any_of(devices, [&](const auto& device) {
       const auto found = device.second.allocations.find(binding->resource);
-      return found != device.second.allocations.end() && found->second == binding->allocation;
+      return found != device.second.allocations.end() && found->second.generation == binding->allocation;
     });
     if (!live) binding->resource = nullptr;
   }

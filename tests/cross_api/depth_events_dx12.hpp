@@ -21,12 +21,13 @@ struct Child : Interface {
 };
 
 struct Texture final : Child<ID3D12Resource> {
+  unsigned descriptions = 0;
   D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
       .Width = 1280, .Height = 720, .DepthOrArraySize = 1, .MipLevels = 1,
       .Format = DXGI_FORMAT_R24G8_TYPELESS, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
   HRESULT STDMETHODCALLTYPE Map(UINT, const D3D12_RANGE*, void**) override { return E_NOTIMPL; }
   void STDMETHODCALLTYPE Unmap(UINT, const D3D12_RANGE*) override {}
-  D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() override { return desc; }
+  D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() override { ++descriptions; return desc; }
   D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override { return 0; }
   HRESULT STDMETHODCALLTYPE WriteToSubresource(UINT, const D3D12_BOX*, const void*, UINT, UINT) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE ReadFromSubresource(void*, UINT, UINT, UINT, const D3D12_BOX*) override { return E_NOTIMPL; }
@@ -231,4 +232,138 @@ inline void Exercise() {
   std::printf("MOCK arch=%zu D3D12 depth source ownership, current submission and state passed\n", sizeof(void*) * 8);
 }
 
+inline void EmbeddedHotToggle() {
+  namespace embedded = renodx::addons::dlss5::bridge::embedded12;
+  // No resource query method is implemented by this ReShade device. A
+  // successful OFF creation/copy/hot-enable case therefore proves that
+  // only the raw event payload survived, not a hidden resource scan.
+  struct StaticDevice final : nr::test::vk::DeviceApiStubs {
+    api::device_api get_api() const override { return api::device_api::d3d12; }
+    void get_descriptor_heap_offset(api::descriptor_table table, uint32_t binding, uint32_t,
+                                    api::descriptor_heap* heap, uint32_t* offset) const override {
+      *heap = {table.handle >> 16};
+      *offset = static_cast<uint32_t>(table.handle & 0xffff) + binding;
+    }
+  } device;
+  Direct direct;
+  Commands list(&device);
+  std::array<Texture, 9> images;
+  const auto resource = [&](unsigned i) { return api::resource{reinterpret_cast<uintptr_t>(&images[i])}; };
+  constexpr unsigned color = 0, depth = 1, motion = 2, exposure = 3, dilated = 4, history = 5, accum = 6, output = 7, display = 8;
+  for (auto& image : images) {
+    image.desc.Width = 640;
+    image.desc.Height = 360;
+    image.desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    image.desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+  }
+  images[depth].desc.Format = DXGI_FORMAT_R32_FLOAT;
+  images[motion].desc.Format = images[dilated].desc.Format = DXGI_FORMAT_R16G16_FLOAT;
+  images[exposure].desc.Width = images[exposure].desc.Height = 1;
+  images[exposure].desc.Format = DXGI_FORMAT_R32G32_FLOAT;
+  for (auto i : {history, accum, output, display}) {
+    images[i].desc.Width = 960;
+    images[i].desc.Height = 540;
+  }
+  embedded::Reset();
+  for (unsigned i = 0; i < images.size(); ++i) embedded::InitResource(&device, {}, nullptr, {}, resource(i));
+  constexpr api::pipeline_layout layout{12};
+  constexpr api::pipeline pipeline{17};
+  const api::descriptor_range ranges[] = {
+      {.binding = 0, .dx_register_index = 0, .count = 4, .type = api::descriptor_type::shader_resource_view},
+      {.binding = 4, .dx_register_index = 0, .count = 1, .type = api::descriptor_type::unordered_access_view}};
+  const api::pipeline_layout_param params[]{api::pipeline_layout_param{2, ranges}, {}};
+  embedded::InitLayout(&device, 2, params, layout);
+  // An opaque compute shader with no reflected registers exercises the
+  // upstream fallback table walk. The PSO is created only once, while OFF.
+  const uint32_t shader_bytes[] = {0x12345678};
+  api::shader_desc shader{.code = shader_bytes, .code_size = sizeof(shader_bytes)};
+  const api::pipeline_subobject compute{api::pipeline_subobject_type::compute_shader, 1, &shader};
+  embedded::InitPipeline(&device, layout, 1, &compute, pipeline);
+  const auto descriptor = [&](unsigned table, unsigned slot, unsigned i, bool write) {
+    const api::resource_view view{100 + table * 5 + slot};
+    const auto type = write ? api::descriptor_type::texture_unordered_access_view : api::descriptor_type::texture_shader_resource_view;
+    const auto usage = write ? api::resource_usage::unordered_access : api::resource_usage::shader_resource;
+    const api::resource_view_desc view_desc{static_cast<api::format>(images[i].desc.Format)};
+    embedded::InitView(&device, resource(i), usage, view_desc, view);
+    const api::descriptor_table_update update{{0x10000 + table * 5}, slot, 0, 1, type, &view};
+    embedded::Update(&device, 1, &update);
+  };
+  descriptor(0, 0, color, false);
+  descriptor(0, 4, exposure, true);
+  descriptor(1, 0, depth, false);
+  descriptor(1, 1, motion, false);
+  descriptor(1, 4, dilated, true);
+  descriptor(2, 0, color, false);
+  descriptor(2, 1, depth, false);
+  descriptor(2, 2, dilated, false);
+  descriptor(2, 3, history, false);
+  descriptor(2, 4, accum, true);
+  descriptor(3, 0, accum, false);
+  descriptor(3, 4, output, true);
+  const api::descriptor_table_copy copies{.source_table = {0x10000}, .dest_table = {0x20000}, .count = 20};
+  embedded::CopyDescriptors(&device, 1, &copies);
+  // Reusing the CPU staging descriptor must not alter the GPU-visible copy.
+  descriptor(1, 1, color, false);
+  const auto& raw_pipeline = embedded::devices.at(&device).shaders.at(pipeline.handle);
+  Check(!raw_pipeline.shader && !raw_pipeline.code.empty(), "OFF stores raw PSO bytes without reflection");
+  Check(embedded::lists.empty() && std::ranges::all_of(images, [](const Texture& image) { return !image.descriptions; }),
+        "OFF creation and descriptor copy do not query or record scene images");
+  const auto frame = [&](unsigned index) {
+    embedded::Begin(reinterpret_cast<uintptr_t>(&direct));
+    embedded::ResetList(&list);
+    embedded::BindPipeline(&list, api::pipeline_stage::compute_shader, pipeline);
+    const auto pass = [&](unsigned table, UINT x, UINT y) {
+      const api::descriptor_table descriptors{0x20000 + table * 5};
+      embedded::Tables(&list, api::shader_stage::all_compute, layout, 0, 1, &descriptors);
+      embedded::Dispatch(list.Native(), x, y, 1);
+    };
+    std::array<float, 26> values{};
+    values[0] = std::bit_cast<float>(640u);
+    values[1] = std::bit_cast<float>(360u);
+    values[2] = std::bit_cast<float>(960u);
+    values[3] = std::bit_cast<float>(540u);
+    values[7] = std::bit_cast<float>(index);
+    values[10] = .25f;
+    values[11] = .1f;
+    values[12] = -1.0001f;
+    values[13] = -1.f;
+    values[14] = -.2f;
+    values[22] = .5f;
+    values[23] = -.5f;
+    values[24] = 640.f / 960;
+    values[25] = 360.f / 540;
+    embedded::Constants(&list, api::shader_stage::all_compute, layout, 1, 0,
+                        static_cast<uint32_t>(values.size()), values.data());
+    pass(0, 1, 1);
+    pass(1, 80, 45);
+    pass(2, 120, 68);
+    pass(3, 60, 34);
+    embedded::Apply(list.Native(), {.kind = embedded::Operation::TRANSITION, .resource = &images[motion],
+                                   .state = D3D12_RESOURCE_STATE_RENDER_TARGET});
+    embedded::Apply(list.Native(), {.kind = embedded::Operation::TRANSITION, .resource = &images[depth],
+                                   .state = D3D12_RESOURCE_STATE_DEPTH_WRITE});
+    embedded::Apply(list.Native(), {.kind = embedded::Operation::COPY, .resource = &images[display], .source = &images[output]});
+    ID3D12CommandList* submitted[]{list.Native()};
+    embedded::Submit(&direct, 1, submitted);
+    const auto selected = embedded::Seal(reinterpret_cast<uintptr_t>(&images[display]), index);
+    Check(selected && selected->fields.motion.resource == &images[motion]
+          && selected->fields.depth.resource == &images[depth]
+          && selected->fields.numbers.frame_index == index && selected->fields.numbers.jitterX == .25f,
+          "same pre-existing PSO and GPU-visible copied table recover actual embedded FSR2 inputs on hot enable");
+  };
+  frame(5);
+  Check(raw_pipeline.shader.has_value() && raw_pipeline.code.empty(), "only active dispatch decodes the PSO");
+  unsigned queries = 0;
+  for (const auto& image : images) queries += image.descriptions;
+  embedded::Reset();
+  embedded::BindPipeline(&list, api::pipeline_stage::compute_shader, pipeline);
+  embedded::Dispatch(list.Native(), 1, 1, 1);
+  embedded::ResetList(&list);
+  unsigned after = 0;
+  for (const auto& image : images) after += image.descriptions;
+  Check(queries && queries == after && embedded::lists.empty(), "OFF runs no active classification or recording");
+  frame(6);
+  embedded::Reset();
+  embedded::DestroyDevice(&device);
+}
 }  // namespace depth_events_dx12

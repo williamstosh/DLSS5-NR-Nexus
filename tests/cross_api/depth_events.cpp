@@ -457,6 +457,7 @@ void SceneCamera() {
 int main() {
   SceneCamera();
   depth_events_dx12::Exercise();
+  depth_events_dx12::EmbeddedHotToggle();
   const auto host = GetModuleHandleW(nullptr);
   Refusal(host);
   Lifecycle(host);
