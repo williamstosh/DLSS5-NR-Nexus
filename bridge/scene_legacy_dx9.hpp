@@ -81,15 +81,15 @@ class Slot9 {
   Relay11 ready;
 
   void Capture(IDirect3DDevice9* device, ID3D11Device* relay, const Frame& fields, uint64_t generation,
-               uint64_t sequence, D3DFORMAT format9, DXGI_FORMAT format11, bool converted_depth) noexcept {
+               uint64_t sequence, D3DFORMAT format9, DXGI_FORMAT format11) noexcept {
     auto captured = fields;
     auto* motion = Copy(device, relay, motion_, captured.motion, Field::MOTION);
     if (!motion) captured.motion = {};
     auto* before_ui = Copy(device, relay, before_ui_, captured.before_ui, Field::BEFORE_UI, format9, format11);
     if (!before_ui) captured.before_ui = {};
-    // Existing INTZ conversion and its pre-clear snapshot own normalized D.
-    auto* depth = converted_depth ? nullptr
-        : Copy(device, relay, depth_, captured.depth, Field::DEPTH);
+    // A graph-selected R16F/R32F surface can coexist with the INTZ slot.
+    // Copy keeps native INTZ in the converter and never draws it twice.
+    auto* depth = Copy(device, relay, depth_, captured.depth, Field::DEPTH);
     if (!depth) captured.depth = {};
     if (motion || before_ui || depth || captured.camera || captured.jitter_known || captured.raster_shifted) {
       ready = {.fields = captured, .motion = motion, .before_ui = before_ui, .depth = depth,

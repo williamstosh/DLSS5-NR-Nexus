@@ -144,9 +144,11 @@ class DrawState {
 
  public:
   HRESULT Save(IDirect3DDevice9* device, IDirect3DSurface9* expected, UINT targets, bool pure) noexcept {
+    // A tracked input texture may already be unbound by post-processing.
+    // Restore whatever DSV the game has now, including an empty binding.
     auto hr = device->GetDepthStencilSurface(&depth_);
-    if (FAILED(hr)) return hr;
-    if (!depth_ || depth_.Get() != expected) return E_INVALIDARG;
+    if (FAILED(hr) && hr != D3DERR_NOTFOUND) return hr;
+    if (expected && depth_.Get() != expected) return E_INVALIDARG;
     for (UINT i = 0; i < targets; ++i) {
       hr = device->GetRenderTarget(i, &colors_[i]);
       if (FAILED(hr) && (!i || hr != D3DERR_NOTFOUND)) return hr;
@@ -265,6 +267,23 @@ class DrawState {
     return result;
   }
 };
+
+// Keep a direct event's camera and depth convention if both routes found
+// the same INTZ. After a clear, the saved copy is the original scene.
+inline auto Choose(const auto& source, const auto& graph, bool linked, uint64_t captured,
+                   uintptr_t saved_texture, const auto& convert) noexcept {
+  if (!graph) return convert(source, false);
+  if (!source) return convert(graph, true);
+  const auto* texture = graph.texture.Get();
+  if (texture == source.texture.Get()) return convert(source, false);
+  if constexpr (requires { source.snapshot_ticket; }) {
+    if (!source.texture && captured && captured == source.snapshot_ticket
+        && saved_texture == reinterpret_cast<uintptr_t>(texture)) return convert(source, false);
+  }
+  auto result = linked ? convert(graph, true) : convert(source, false);
+  if (result.texture) return result;
+  return linked ? convert(source, false) : convert(graph, true);
+}
 }  // namespace internal
 
 // One instance per DX9Ex relay generation. No game surface or application
@@ -274,7 +293,7 @@ class Converter {
   UINT width_ = 0, height_ = 0, targets_ = 0;
   bool half_unsupported_ = false, pure_ = false;
   HRESULT error_ = S_OK;
-  ULONGLONG retry_ = 0;
+  ULONGLONG retry_ = 0, graph_retry_ = 0;
 
   // Private, device-local color RT. The relay only sees a copy in the
   // matching slot, so subsequent clears can reuse this RT in D3D9 order.
@@ -282,7 +301,7 @@ class Converter {
     Microsoft::WRL::ComPtr<IDirect3DSurface9> target;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     uint64_t ticket = 0;
-    uintptr_t device_id = 0;
+    uintptr_t device_id = 0, texture_id = 0;
     bool reversed = false, float_only = false;
     ULONGLONG retry = 0;
 
@@ -324,7 +343,7 @@ class Converter {
 
   HRESULT Normalize(IDirect3DDevice9* device, IDirect3DTexture9* texture, bool reversed,
                     bool full_precision, bool& float_only, std::span<const uint8_t> bytes,
-                    const auto& allocate) noexcept {
+                    const auto& allocate, bool graph = false) noexcept {
     Microsoft::WRL::ComPtr<IDirect3DDevice9> owner;
     Microsoft::WRL::ComPtr<IDirect3DSurface9> surface;
     D3DSURFACE_DESC desc{};
@@ -334,7 +353,7 @@ class Converter {
     HRESULT hr = S_OK;
     if (!shader_ && FAILED(hr = Initialize(device, bytes))) return hr;
     internal::DrawState state;
-    if (FAILED(hr = state.Save(device, surface.Get(), targets_, pure_))) return hr;
+    if (FAILED(hr = state.Save(device, graph ? nullptr : surface.Get(), targets_, pure_))) return hr;
     IDirect3DSurface9* target = nullptr;
     if (!full_precision && !float_only) {
       hr = allocate(DXGI_FORMAT_R16_FLOAT, &target);
@@ -373,28 +392,43 @@ class Converter {
     }
     snapshot_.ticket = ticket;
     snapshot_.device_id = reinterpret_cast<uintptr_t>(device);
+    snapshot_.texture_id = reinterpret_cast<uintptr_t>(texture);
     snapshot_.reversed = reversed;
     error_ = S_OK;
     return true;
   }
 
-  Ready Convert(IDirect3DDevice9* device, ID3D11Device* relay, Plane& plane, const auto& source,
-                bool full_precision, std::span<const uint8_t> bytes) noexcept {
+  template <class Candidate>
+  Ready Convert(IDirect3DDevice9* device, ID3D11Device* relay, Plane& plane, const Candidate& source,
+                bool full_precision, std::span<const uint8_t> bytes,
+                const Candidate& graph = {}, bool linked = false) noexcept {
+    // One color capture owns both attempts. The first failed draw must not
+    // consume the other candidate's one-shot pre-clear copy.
+    const auto captured = std::exchange(snapshot_.ticket, 0);
+    return internal::Choose(source, graph, linked, captured, snapshot_.texture_id,
+        [&](const Candidate& candidate, bool from_graph) {
+          return ConvertOne(device, relay, plane, candidate, full_precision, bytes, captured, from_graph);
+        });
+  }
+
+ private:
+  Ready ConvertOne(IDirect3DDevice9* device, ID3D11Device* relay, Plane& plane, const auto& source,
+                   bool full_precision, std::span<const uint8_t> bytes, uint64_t captured, bool graph) noexcept {
     const auto now = GetTickCount64();
-    [[maybe_unused]] const auto captured = std::exchange(snapshot_.ticket, 0);
     if (!device || !relay || !source || !source.generation || source.min_depth != 0 || source.max_depth != 1
         || !width_ || !height_) return {};
     if (auto* texture = source.texture.Get()) {
-      if (now < retry_) return {};
+      auto& retry = graph ? graph_retry_ : retry_;
+      if (now < retry) return {};
       const auto hr = Normalize(device, texture, source.reversed, full_precision, half_unsupported_, bytes,
           [&](DXGI_FORMAT format, IDirect3DSurface9** target) {
             const auto result = plane.Allocate(device, relay, width_, height_, format);
             if (SUCCEEDED(result)) *target = plane.target_.Get();
             return result;
-          });
+          }, graph);
       if (FAILED(hr)) {
         error_ = hr;
-        retry_ = now + 2000;
+        retry = now + 2000;
       }
       if (hr != S_OK) return {};
     } else if constexpr (requires { source.snapshot_ticket; }) {
@@ -418,7 +452,7 @@ class Converter {
     error_ = S_OK;
     return {.texture = plane.opened_.Get(), .format = plane.format_, .generation = source.generation,
             .reversed = source.reversed, .min_depth = source.min_depth, .max_depth = source.max_depth,
-            .camera = source.camera};
+            .camera = source.camera, .before_clear = !source.texture};
   }
 };
 

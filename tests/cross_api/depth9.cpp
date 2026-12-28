@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -30,7 +31,39 @@ struct Candidate {
   explicit operator bool() const { return (texture || snapshot_ticket) && generation; }
 };
 
+void CheckChoice() {
+  struct Texture {
+    const void* id;
+    const void* Get() const { return id; }
+    explicit operator bool() const { return id != nullptr; }
+  };
+  struct Input {
+    Texture texture;
+    uint64_t snapshot_ticket = 0;
+    explicit operator bool() const { return texture || snapshot_ticket; }
+  };
+  struct Result { bool texture = false; };
+  int saved = 0, other = 0;
+  const Input copy{{nullptr}, 8}, direct{{&saved}}, alternate{{&other}};
+  const auto choose = [&](Input source, Input graph, bool linked, bool fail_first, uint64_t ticket = 8) {
+    std::string order;
+    const auto result = depth9::internal::Choose(source, graph, linked, ticket, reinterpret_cast<uintptr_t>(&saved),
+        [&](const Input&, bool from_graph) {
+          order += from_graph ? 'G' : 'S';
+          return Result{!fail_first || order.size() > 1};
+        });
+    CHECK(result.texture);
+    return order;
+  };
+  CHECK(choose(copy, alternate, true, true) == "GS");
+  CHECK(choose(direct, alternate, false, true) == "SG");
+  CHECK(choose(copy, direct, true, false) == "S");
+  CHECK(choose(copy, direct, true, false, 9) == "G");
+  CHECK(choose(direct, direct, true, false) == "S");
+}
+
 void Cpu() {
+  CheckChoice();
   D3DSURFACE_DESC desc{depth9::internal::INTZ_FORMAT, D3DRTYPE_SURFACE, D3DUSAGE_DEPTHSTENCIL,
                        D3DPOOL_DEFAULT, D3DMULTISAMPLE_NONE, 0, WIDTH, HEIGHT};
   CHECK(depth9::internal::Supported(desc, WIDTH, HEIGHT));
@@ -65,6 +98,12 @@ float Value(UINT index, bool near_plane) { return (near_plane ? .75f : .25f) + i
 struct Sink {
   UINT sequence = 0, posted = 0;
   std::array<int64_t, FRAMES + 1> qpc{};
+
+  struct Ticket { uint64_t generation, sequence; };
+  Ticket GetSceneTicket(int64_t stamp) const {
+    CHECK(stamp == qpc[sequence]);
+    return {ROUTE, sequence};
+  }
 
   static void Verify(ID3D11DeviceContext* ctx, ID3D11Texture2D* image, UINT index, bool is_depth) {
     D3D11_TEXTURE2D_DESC desc{};
@@ -107,11 +146,20 @@ struct Sink {
     std::printf("COLOR seq=%u now=%u\n", posted, sequence);
     return true;
   }
-  bool Submit9(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, int64_t stamp, const depth9::Ready& depth) {
+  bool Submit9(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, int64_t stamp, const depth9::Ready& depth,
+               const legacy::Relay11& fields) {
     ++posted;
     CHECK(posted <= sequence && WithDepth(posted) && stamp == qpc[posted]);
     CHECK(depth.sequence == posted && depth.source_qpc == stamp && depth.route_generation == ROUTE);
     CHECK(depth.generation == 10 + posted && depth.reversed == Reversed(posted));
+    CHECK(depth.before_clear == (posted >= SNAPSHOT && posted != LIVE));
+    if (posted == SNAPSHOT || posted == SNAPSHOT + 1) {
+      CHECK(depth.camera && depth.camera->projection[0] == static_cast<float>(posted));
+    }
+    if (posted == SNAPSHOT + 2) {
+      CHECK(fields.sequence == posted && fields.generation == ROUTE && fields.fields.linked_depth);
+      CHECK(fields.depth && fields.depth != depth.texture && fields.fields.depth.format == DXGI_FORMAT_R32_FLOAT);
+    }
     CHECK(depth.format == (FullPrecision(posted) ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT));
     Verify(ctx, color, posted, false);
     Verify(ctx, depth.texture, posted, true);
@@ -223,13 +271,14 @@ void Native(UINT vendor, bool pure) {
   CHECK(((creation.BehaviorFlags & D3DCREATE_PUREDEVICE) != 0) == pure);
   std::printf("DX9Ex creation_flags=%08lx pure=%d\n", creation.BehaviorFlags, pure);
   ComPtr<IDirect3DSurface9> back, aux, ds;
-  ComPtr<IDirect3DTexture9> texture;
+  ComPtr<IDirect3DTexture9> texture, raw;
   ComPtr<IDirect3DQuery9> event;
   HR(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back));
   HR(device->CreateRenderTarget(WIDTH, HEIGHT, pp.BackBufferFormat, D3DMULTISAMPLE_NONE, 0, FALSE, &aux, nullptr));
   HR(device->CreateTexture(WIDTH, HEIGHT, 1, D3DUSAGE_DEPTHSTENCIL, depth9::internal::INTZ_FORMAT,
                            D3DPOOL_DEFAULT, &texture, nullptr));
   HR(texture->GetSurfaceLevel(0, &ds));
+  HR(device->CreateTexture(WIDTH, HEIGHT, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &raw, nullptr));
   HR(device->SetDepthStencilSurface(ds.Get()));
   HR(device->SetRenderTarget(1, aux.Get()));
   HR(device->CreateQuery(D3DQUERYTYPE_EVENT, &event));
@@ -295,7 +344,17 @@ void Native(UINT vendor, bool pure) {
         candidate.snapshot_ticket = frame == STALE ? ticket - 1 : ticket;
         if (frame != LIVE) candidate.texture.Reset();
       }
-      auto depth = source.Depth().Convert(d, relay, plane, candidate, FullPrecision(frame), __bridge_depth_sm3_ps);
+      Candidate graph;
+      if (frame == SNAPSHOT || frame == SNAPSHOT + 1) {
+        candidate.camera.emplace().projection[0] = static_cast<float>(frame);
+        // First, the very same texture after a destructive clear. Next,
+        // force Normalize to refuse a distinct, non-INTZ graph candidate.
+        graph = {.texture = frame == SNAPSHOT ? texture : raw, .generation = 300, .reversed = !Reversed(frame)};
+      } else if (frame == 2) {
+        graph = std::exchange(candidate, {});
+      }
+      auto depth = source.Depth().Convert(d, relay, plane, candidate, FullPrecision(frame),
+                                          __bridge_depth_sm3_ps, graph, true);
       if (frame >= SNAPSHOT) {
         candidate.texture.Reset();
         candidate.snapshot_ticket = ticket;
@@ -307,7 +366,20 @@ void Native(UINT vendor, bool pure) {
       depth.sequence = frame;
       return depth;
     };
-    source.Present(back.Get(), &sink, begin, capture);
+    legacy::Frame fields;
+    if (frame == SNAPSHOT + 2) {
+      fields.depth = {.handle = reinterpret_cast<uintptr_t>(raw.Get()), .key = 77, .width = WIDTH, .height = HEIGHT,
+                      .format = DXGI_FORMAT_R32_FLOAT};
+      fields.linked_depth = true;
+    }
+    if (frame == 2) HR(device->SetDepthStencilSurface(nullptr));
+    source.Present(back.Get(), &sink, begin, capture, fields);
+    if (frame == 2) {
+      ComPtr<IDirect3DSurface9> bound;
+      const auto current = device->GetDepthStencilSurface(&bound);
+      CHECK((current == D3DERR_NOTFOUND || SUCCEEDED(current)) && !bound);
+      HR(device->SetDepthStencilSurface(ds.Get()));
+    }
     HR(source.GetStatus().error);
     if (pure) {
       ComPtr<IDirect3DSurface9> color, depth, second;
@@ -365,6 +437,7 @@ void Native(UINT vendor, bool pure) {
   back.Reset();
   aux.Reset();
   ds.Reset();
+  raw.Reset();
   texture.Reset();
   event.Reset();
   HR(device->ResetEx(&pp, nullptr));

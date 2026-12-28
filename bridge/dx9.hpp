@@ -321,7 +321,7 @@ class Dx9Source {
           if constexpr (requires { sink->GetSceneTicket(capture.QuadPart); }) {
             if (const auto ticket = sink->GetSceneTicket(capture.QuadPart); ticket.sequence) {
               next->scene.Capture(device.Get(), relay_.Get(), fields, ticket.generation, ticket.sequence,
-                                  format9_, format11_, next->depth.texture != nullptr);
+                                  format9_, format11_);
             }
           }
           hr = next->ready->Issue(D3DISSUE_END);
