@@ -315,9 +315,15 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   // As in live.cpp's shared feed, pictureMotion excludes warm-up and
   // unreadable images. Delayed camera/layer reports describe older frames.
   const bool layered = inputs.layers && product.pictureMotion && !product.sceneDepth && state.schedule.layers;
-  if ((product.sceneMotion || product.pictureMotion) && !frame.reset) {
+  // sceneMotion says the game supplied vectors. cameraSolved reports
+  // whether the GPU fill ran, independently of any delayed statistics.
+  // A sparse audit already has a decoded texture in its original grid.
+  const bool decoded_only = product.sceneMotion && !product.cameraSolved;
+  const bool already_decoded = decoded_only && sparse && frame.native_motion;
+  if ((product.sceneMotion || product.pictureMotion) && !frame.reset && !already_decoded) {
     *output = {.motion = product.motion, .width = product.width, .height = product.height,
-               .filled = product.sceneMotion, .fitted = product.pictureFit, .layered = layered};
+               .with_vectors = product.sceneMotion, .fitted = product.pictureFit, .layered = layered,
+               .decoded_only = decoded_only};
     if (product.pictureMotion) state.pending_picture = product.motion;
   }
   output->camera_resting = capture.gameCameraKnown && !inputs.gameCamera;

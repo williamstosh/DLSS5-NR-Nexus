@@ -1879,11 +1879,11 @@ struct GuideSubmission {
       const bool supplied = output.motion_ready && output.motion && motion_source == MotionSourceDx12::NATIVE;
       // A camera-only field, like a picture fit, may yield to a later
       // native vector on the same base frame.
-      delivery->picture_motion = supplied && ((composed_motion && !composition.filled) || (scene && !motion_input));
-      delivery->reconstructed_motion = supplied && (scene || composed_motion
-          || (carrier.motion && carrier.fields->kind == bridge::MotionKind::RECONSTRUCTED));
-      delivery->discovered_motion = supplied && !composed_motion && (decoded_motion
-          || (carrier.motion && carrier.fields->kind == bridge::MotionKind::DISCOVERED));
+      delivery->picture_motion = supplied && ((composed_motion && !composition.with_vectors) || (scene && !motion_input));
+      delivery->reconstructed_motion = supplied && (composed_motion ? !composition.decoded_only
+          : scene || (carrier.motion && carrier.fields->kind == bridge::MotionKind::RECONSTRUCTED));
+      delivery->discovered_motion = supplied && (composed_motion ? composition.decoded_only
+          : decoded_motion || (carrier.motion && carrier.fields->kind == bridge::MotionKind::DISCOVERED));
       delivery->game_motion_phase_known = false;
       delivery->raster_jitter_uv = motion_source == MotionSourceDx12::NATIVE ? phase : std::nullopt;
       delivery->nvof = nvof_outcome;

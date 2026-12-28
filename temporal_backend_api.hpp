@@ -479,11 +479,12 @@ struct CompositionSourceDx12 {
 struct SceneCompositionDx12 {
   ID3D12Resource* motion = nullptr;
   uint32_t width = 0, height = 0;
-  bool filled = false, fitted = false, layered = false;
+  bool with_vectors = false, fitted = false, layered = false;
   bool camera_resting = false;  // Applies to the reconstruction, not to input M/D.
+  bool decoded_only = false;  // The composer only converted game M. No camera fill ran.
 
   bool Bind(FrameDx12& frame) const noexcept {
-    if (!motion || !width || !height || frame.reset || (frame.native_motion && !filled)) return false;
+    if (!motion || !width || !height || frame.reset || (frame.native_motion && !with_vectors)) return false;
     frame.native_motion = motion;
     frame.motion_view_scale_x = frame.motion_view_scale_y = 1.f;
     frame.motion_view_offset_x = frame.motion_view_offset_y = 0.f;

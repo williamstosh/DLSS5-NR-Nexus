@@ -831,7 +831,7 @@ struct Estimator {
       receipt.dlaa.amd_analysis = ObserveAmdAnalysis(grid, full, estimate_input, estimate_source, estimated, dlaa_amd_flow);
     }
     if (receipt.dx12.motion_ready && receipt.motion_source == MotionSourceDx12::NATIVE) {
-      receipt.scene_motion = (reconstruct || composed) ? scene_feed::Source::RECONSTRUCTED
+      receipt.scene_motion = (reconstruct || (composed && !composition.decoded_only)) ? scene_feed::Source::RECONSTRUCTED
           : native_motion ? scene_feed::Source::GAME : scene_feed::Source::DISCOVERED;
       receipt.native_motion = scene_feed::Native(receipt.scene_motion);
     }

@@ -112,7 +112,7 @@
         ["temporal/scene_composer_dx12.cpp", "state_->engine.Submitted(queue);"],
         ["temporal_client.hpp", "scene_feed::UsePictureMotion()"],
         ["temporal_client.hpp", "recorded_composition && composition.Bind(frame);"],
-        ["temporal_client.hpp", "delivery->reconstructed_motion = supplied && (scene || composed_motion"]
+        ["temporal_client.hpp", "delivery->reconstructed_motion = supplied && (composed_motion ? !composition.decoded_only"]
       ],
       "cases": [
         {

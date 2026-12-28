@@ -206,7 +206,7 @@ void Compose() {
             "motion and depth ownership");
       Check(result.width == kWidth && result.height == kHeight && !frame.motion_includes_jitter
           && frame.motion_to_uv_x == 1.f / kWidth && frame.motion_to_uv_y == 1.f / kHeight, "motion view mapping");
-      Check(sparse ? result.filled : (bands ? result.layered : result.fitted), "picture, layer or fill delivery");
+      Check(sparse ? result.with_vectors && !result.decoded_only : (bands ? result.layered : result.fitted), "picture, layer or fill delivery");
       readback = gpu.CreateTextureTransfer(result.motion);
       gpu.Transition(result.motion, kRead, D3D12_RESOURCE_STATE_COPY_SOURCE);
       gpu.RecordTextureReadback(result.motion, readback);
@@ -245,11 +245,19 @@ void Compose() {
   auto cleared = gpu.CreateTextureTransfer(empty.Get());
   Upload(gpu, empty.Get(), cleared, std::vector<uint16_t>(z.size()));
   gpu.Transition(image.Get(), D3D12_RESOURCE_STATE_COMMON, kRead);
-  const auto observed = [&](ID3D12Resource* plane, uint64_t key, bool reset = false) {
+  const auto observed = [&](ID3D12Resource* plane, uint64_t key, bool reset = false, bool packed = false) {
     backend::FrameDx12 input{.commands = gpu.list.Get(), .color = image.Get(), .color_state = kRead,
         .source_generation = 2, .source_sequence = ++sequence, .reset = reset, .native_depth = plane};
     backend::SceneCompositionDx12 result{};
+    if (packed) {
+      input.native_motion = velocity.Get();
+      input.motion_view_scale_x = 0.5f;
+    }
     Check(producer.Record(gpu.device.Get(), input, &scene, 3, &result, nullptr, {key}), "record depth observation");
+    if (packed) {
+      Check(result.decoded_only && result.with_vectors && result.Bind(input) && input.native_motion == result.motion,
+            "a flat observed D keeps the decoded velocity without claiming a camera fill");
+    }
     gpu.Submit();
     producer.Submitted(gpu.queue.Get());
     gpu.Submit();
@@ -261,6 +269,7 @@ void Compose() {
   }
   const auto resting = observed(empty.Get(), 91);
   Check(resting.camera_resting && !resting.motion, "flat picture ignores a stationary depth camera");
+  observed(empty.Get(), 91, false, true);
   observed(depth.Get(), 91);
   Check(observed(depth.Get(), 91).motion, "real depth restores reconstruction from the same target");
   Check(observed(empty.Get(), 0).motion, "directly supplied depth stays out of flat target learning");
