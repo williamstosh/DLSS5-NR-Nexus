@@ -37,7 +37,8 @@ int wmain(int count, wchar_t** arguments) {
     Check(std::fread(header.data(), sizeof(header), 1, stdin) == 1, "missing stream header");
     const auto [width, height, dxgi, depth, vendor] = header;
     Check(width >= 64 && height >= 64 && width <= 8192 && height <= 8192 && depth <= 1
-              && (dxgi == DXGI_FORMAT_R8G8B8A8_UNORM || dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT),
+              && (dxgi == DXGI_FORMAT_R8G8B8A8_UNORM || dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT
+                  || dxgi == DXGI_FORMAT_R10G10B10A2_UNORM),
           "unsupported stream layout");
     const auto shader = [&](const wchar_t* name) {
       std::ifstream file(std::filesystem::path(arguments[2]) / name, std::ios::binary);
@@ -110,8 +111,9 @@ int wmain(int count, wchar_t** arguments) {
       }
       const backend::FrameDx12 input{
           .commands = gpu.list.Get(), .color = color.Get(), .color_state = D3D12_RESOURCE_STATE_COPY_DEST,
-          .color_space = (dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
-                                                                  : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709),
+          .color_space = (dxgi == DXGI_FORMAT_R10G10B10A2_UNORM ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                          : dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                                                   : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709),
           .source_generation = 1, .source_sequence = sequence, .slot = (sequence - 1) % backend::RING_SIZE,
           .reset = reset != 0, .native_depth = surface.Get(), .want_estimated_depth = false};
       backend::NvofSettingsReceiptDx12 settings{.input = analysis};

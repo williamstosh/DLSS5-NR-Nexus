@@ -89,9 +89,9 @@ def replay(args, width, height, encoding, report):
     if args.estimator == "captured":
         yield None
         return
-    if encoding not in (0, 1):
-        raise ValueError("GPU replay requires explicit SDR (0) or linear FP16 (1) color")
-    dxgi = 10 if encoding else 28
+    if encoding not in (0, 1, 2):
+        raise ValueError("GPU replay requires SDR (0), linear FP16 (1) or packed PQ RGB10A2 (2)")
+    dxgi = (28, 10, 24)[encoding]
     exe = args.gpu.resolve(strict=True)
     companion = (args.build / "Release/NR-Nexus/nexus-temporal.dll").resolve(strict=True)
     shaders = (args.build / "dlss5.include/embed").resolve(strict=True)
@@ -109,11 +109,17 @@ def replay(args, width, height, encoding, report):
             def run(color, depth, reset):
                 nonlocal sequence
                 sequence += 1
-                if color.shape != (height, width, 4) or depth.shape != (height, width):
+                shape = (height, width) if encoding == 2 else (height, width, 4)
+                if color.shape != shape or depth.shape != (height, width):
                     raise ValueError("inconsistent GPU dimensions")
                 if not encoding and (color.min() < 0 or color.max() > 1):
                     raise ValueError("out-of-range SDR")
-                data = color.astype("<f2") if encoding else np.rint(color * 255).astype("u1")
+                if encoding == 2:
+                    if color.dtype != np.dtype("<u4"):
+                        raise ValueError("PQ replay requires packed RGB10A2 words")
+                    data = color
+                else:
+                    data = color.astype("<f2") if encoding else np.rint(color * 255).astype("u1")
                 if not np.isfinite(data).all():
                     raise ValueError("invalid GPU color")
                 worker.stdin.write(struct.pack("<I", int(reset)))
