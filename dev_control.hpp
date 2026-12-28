@@ -972,6 +972,9 @@ struct NativeSrSnapshot12 {
         auto& result = depth["last_armed"];
         result["impact"] = impact(armed.impact);
         result["borrowed"] = armed.borrowed;
+        result["tail"] = {{"draws", armed.tail_draws}, {"directions", armed.tail_directions},
+                          {"written", armed.tail_written}, {"foreign_depth", armed.foreign_depth}};
+        if (armed.tail_state) result["tail"]["state"] = static_cast<uint32_t>(*armed.tail_state);
         if (armed.impact.indirect) result["same_surface"] = armed.same_surface;
         const auto& submitted = armed.queue;
         const auto& events = submitted.events;

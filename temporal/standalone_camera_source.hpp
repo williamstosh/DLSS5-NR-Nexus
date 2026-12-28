@@ -195,6 +195,9 @@ struct ArmedDepthDiagnostics {
   DepthImpact impact;
   SubmittedDepth queue;
   bool same_surface = false, borrowed = false;
+  uint32_t tail_draws = 0, tail_directions = 0;
+  std::optional<D3D12_RESOURCE_STATES> tail_state;
+  bool tail_written = false, foreign_depth = false;
   std::array<uint32_t, 4> rtvs{};
   uint32_t unmatched_size = 0, paired_clears = 0, draws = 0, qualified = 0;
   uint32_t closed = 0, invalid = 0, transitioned = 0, direct = 0, copied = 0;
@@ -964,6 +967,11 @@ class Observer {
       armed.producer = window.source.recording != 0;
       armed.submitted = window.submitted;
       armed.invalid_window = window.invalid;
+      armed.tail_draws = window.pass.draws;
+      armed.tail_directions = window.pass.directions;
+      armed.tail_state = window.pass.state;
+      armed.tail_written = window.pass.written;
+      armed.foreign_depth = window.foreign_depth;
     }
 #endif
     const auto reject = [&queue](CaptureStatus status) -> std::optional<FrameView> {

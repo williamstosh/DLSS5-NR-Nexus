@@ -793,6 +793,10 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
 #if defined(NR_NEXUS_DEV_CONTROL)
   {
     const auto& receipt = native::present_streams.at(&output).present_work.depth.last_armed;
+    Check(receipt.tail_draws == ::scene_feed::live_policy::kMinSceneDraws && receipt.tail_directions == 2
+              && receipt.tail_written && !receipt.foreign_depth
+              && receipt.tail_state == (D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+          "the submitted depth tail joins geometry and state from different recordings");
     Check(receipt.borrowed && receipt.confirmed && !receipt.producer && !receipt.registered && !receipt.forwarded,
           "the borrowed DSV is never counted as a private copy");
   }
