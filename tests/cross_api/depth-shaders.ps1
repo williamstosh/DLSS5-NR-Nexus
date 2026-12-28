@@ -25,7 +25,7 @@ function New-CrossApiDepthShaders {
     [void][IO.Directory]::CreateDirectory($headers)
     $targets = [ordered]@{}
     if ($Sm5) {
-        foreach ($name in 'bridge_depth','bridge_sr_depth','bridge_sr_range','bridge_depth_ms') { $targets[$name] = 'cs_5_0' }
+        foreach ($name in 'bridge_depth','bridge_sr_depth','bridge_sr_range','bridge_depth_ms','bridge_scene_motion') { $targets[$name] = 'cs_5_0' }
     }
     if ($Scene) {
         foreach ($name in 'scene_audit_decode','scene_audit_luma','scene_audit_motion','scene_depth_ms') { $targets[$name] = 'cs_5_0' }

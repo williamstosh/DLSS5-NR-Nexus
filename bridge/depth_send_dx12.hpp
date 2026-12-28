@@ -6,11 +6,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <memory>
 #include <utility>
 
 #include <embed/bridge_depth.h>
 #include <embed/bridge_depth_ms.h>
+#include <embed/bridge_scene_motion.h>
 #include <embed/bridge_sr_depth.h>
 #include <embed/bridge_sr_range.h>
 
@@ -38,16 +41,17 @@ class DepthSend12 {
   using ComPtr = Microsoft::WRL::ComPtr<T>;
 
   struct Slot {
-    ComPtr<ID3D12DescriptorHeap> views;
+    ComPtr<ID3D12DescriptorHeap> views, motion_views;
     ComPtr<ID3D12Resource> source, target, scratch;
     ComPtr<ID3D12Resource> velocity, shared_velocity;
     ComPtr<ID3D12Resource> before_ui, shared_ui;
   };
   std::array<std::array<Slot, 2>, SLOT_COUNT> slots_;
   ComPtr<ID3D12RootSignature> layout_;
-  ComPtr<ID3D12PipelineState> reverse_, forward_, ranged_, multisampled_;
+  ComPtr<ID3D12PipelineState> reverse_, forward_, ranged_, multisampled_, known_motion_;
+  ScenePlaneExports decoded_motion_;
 
-  bool Prepare(ID3D12Device* device, Slot& slot, bool reversed, bool offset, bool msaa) noexcept {
+  bool PrepareLayout(ID3D12Device* device) noexcept {
     if (!layout_) {
       const D3D12_DESCRIPTOR_RANGE ranges[]{
           {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 1},
@@ -61,18 +65,25 @@ class DepthSend12 {
           || FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                  IID_PPV_ARGS(&layout_)))) return false;
     }
+    return true;
+  }
+
+  static bool PrepareViews(ID3D12Device* device, ComPtr<ID3D12DescriptorHeap>& views) noexcept {
+    if (views) return true;
+    const D3D12_DESCRIPTOR_HEAP_DESC desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 2,
+                                           .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    return SUCCEEDED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&views)));
+  }
+
+  bool Prepare(ID3D12Device* device, Slot& slot, bool reversed, bool offset, bool msaa) noexcept {
+    if (!PrepareLayout(device)) return false;
     auto& pipeline = msaa ? multisampled_ : offset ? ranged_ : reversed ? reverse_ : forward_;
     if (!pipeline) {
       const auto bytes = msaa ? __bridge_depth_ms : offset ? __bridge_sr_range : reversed ? __bridge_depth : __bridge_sr_depth;
       const D3D12_COMPUTE_PIPELINE_STATE_DESC desc{.pRootSignature = layout_.Get(), .CS = {bytes.data(), bytes.size()}};
       if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)))) return false;
     }
-    if (!slot.views) {
-      const D3D12_DESCRIPTOR_HEAP_DESC desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 2,
-                                             .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-      if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&slot.views)))) return false;
-    }
-    return true;
+    return PrepareViews(device, slot.views);
   }
 
   static void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, UINT subresource,
@@ -210,6 +221,60 @@ class DepthSend12 {
     return planes.Candidate12(index, key, reference, width, height);
   }
 
+  // #267 already identified this vector's encoding. It is not an unknown
+  // raw candidate. Normalize into the same UV, no-jitter plane that the
+  // DX11 source publishes, preserving the source queue and slot lifetime.
+  uint64_t RecordKnownMotion(const Channel& channel, ID3D12Device* device,
+                             ID3D12GraphicsCommandList* list, uint32_t index, ID3D12Resource* source,
+                             D3D12_RESOURCE_STATES state, DXGI_FORMAT format, uint32_t width, uint32_t height,
+                             const std::array<float, 2>& scale, const std::array<float, 2>& cancellation,
+                             uint64_t key, uint64_t reference, PlaneArea12 area = {}) noexcept {
+    if (!source || index >= SLOT_COUNT || !MotionFormat(format)
+        || !std::isfinite(scale[0]) || !std::isfinite(scale[1]) || !scale[0] || !scale[1]
+        || !std::isfinite(cancellation[0]) || !std::isfinite(cancellation[1])) return 0;
+    const auto desc = source->GetDesc();
+    const auto storage = format == DXGI_FORMAT_R32G32_FLOAT ? DXGI_FORMAT_R32G32_TYPELESS
+        : (format == DXGI_FORMAT_R16G16B16A16_SNORM || format == DXGI_FORMAT_R16G16B16A16_UNORM)
+        ? DXGI_FORMAT_R16G16B16A16_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS;
+    if (desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        || (desc.Format != format && desc.Format != storage)
+        || !Fits(desc, channel.session->route, area.x, area.y, width, height, area.subresource)) return 0;
+    auto& slot = slots_[index][area.secondary];
+    // Distinct views are needed even when M and D are recorded together:
+    // descriptor writes happen on the CPU before either GPU dispatch runs.
+    if (!PrepareLayout(device) || !PrepareViews(device, slot.motion_views)) return 0;
+    if (!known_motion_) {
+      const D3D12_COMPUTE_PIPELINE_STATE_DESC pso{.pRootSignature = layout_.Get(),
+                                                .CS = {__bridge_scene_motion.data(), __bridge_scene_motion.size()}};
+      if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&known_motion_)))) return 0;
+    }
+    const auto dst = decoded_motion_.Get12(channel, device, index, DXGI_FORMAT_R16G16_FLOAT, true);
+    if (!dst.image) return 0;
+    slot.velocity = source;
+    slot.shared_velocity = dst.image;
+    auto handle = slot.motion_views->GetCPUDescriptorHandleForHeapStart();
+    const D3D12_SHADER_RESOURCE_VIEW_DESC srv{.Format = format, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        .Texture2D = {.MostDetailedMip = area.subresource, .MipLevels = 1}};
+    device->CreateShaderResourceView(source, &srv, handle);
+    handle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    device->CreateUnorderedAccessView(dst.image, nullptr, nullptr, handle);
+    const auto read = state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE ? state : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    Transition(list, source, area.subresource, state, read);
+    Transition(list, dst.image, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12DescriptorHeap* heaps[]{slot.motion_views.Get()};
+    const uint32_t constants[]{width, height, area.x, area.y, std::bit_cast<uint32_t>(scale[0]),
+        std::bit_cast<uint32_t>(scale[1]), std::bit_cast<uint32_t>(cancellation[0]), std::bit_cast<uint32_t>(cancellation[1])};
+    list->SetDescriptorHeaps(1, heaps);
+    list->SetComputeRootSignature(layout_.Get());
+    list->SetPipelineState(known_motion_.Get());
+    list->SetComputeRootDescriptorTable(0, slot.motion_views->GetGPUDescriptorHandleForHeapStart());
+    list->SetComputeRoot32BitConstants(1, 8, constants, 0);
+    list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+    Transition(list, dst.image, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    Transition(list, source, area.subresource, read, state);
+    return decoded_motion_.Candidate12(index, key, reference, width, height).texture;
+  }
   uint64_t RecordHudless(const Channel& channel, ScenePlaneExports& planes, ID3D12Device* device,
                          ID3D12GraphicsCommandList* list, uint32_t index, ID3D12Resource* source,
                          D3D12_RESOURCE_STATES state, PlaneArea12 area = {}) noexcept {

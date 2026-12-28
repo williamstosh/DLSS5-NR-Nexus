@@ -144,12 +144,6 @@ inline void Reset() {
   lists.clear();
 }
 
-inline void Invalidate() {
-  if (!active.load(std::memory_order_acquire)) return;
-  const std::lock_guard lock(mutex);
-  receipt = {};
-}
-
 inline void Shutdown() {
   Reset();
   const std::lock_guard lock(mutex);

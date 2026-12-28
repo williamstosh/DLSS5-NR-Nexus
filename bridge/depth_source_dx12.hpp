@@ -51,6 +51,8 @@ struct Candidate {
   D3D12_RESOURCE_STATES motion_state = D3D12_RESOURCE_STATE_COMMON;
   DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
   uint64_t motion_key = 0;
+  std::array<float, 2> motion_scale{}, motion_cancellation{};
+  bool motion_encoding_known = false;
   uint32_t motion_width = 0, motion_height = 0;
   bool direction_known = false;
   uint32_t x = 0, y = 0, width = 0, height = 0;
@@ -99,7 +101,7 @@ inline void Begin(std::span<const uintptr_t> buffers) {
       {.epoch = window.route, .sequence = window.sequence}, *window.candidate, window.generation, buffers);
   capture_roots.store(watched && window.camera, std::memory_order_release);
   recording = window.token != 0;
-  if (recording && Dispatch::entry.slot.installed_address && CopyResource::entry.slot.installed_address
+  if (recording && Dispatch::entry.slot.installed_address
       && (window.depth || window.motion || window.camera)) embedded12::Begin(static_cast<uintptr_t>(owner.queue));
 }
 
@@ -241,18 +243,23 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
     result.motion = plane.resource;
     result.motion_state = plane.state;
     result.motion_format = plane.format;
-    result.motion_width = plane.width;
-    result.motion_height = plane.height;
+    result.motion_width = match.numbers.renderWidth <= plane.width ? match.numbers.renderWidth : plane.width;
+    result.motion_height = match.numbers.renderHeight <= plane.height ? match.numbers.renderHeight : plane.height;
+    result.motion_scale = {match.numbers.scaleX, match.numbers.scaleY};
+    result.motion_cancellation = match.numbers.jitter_cancellation.value_or(std::array<float, 2>{});
+    result.motion_encoding_known = true;
     if (!same_motion || !result.motion_key) result.motion_key = plane.allocation | (uint64_t{1} << 63);
     result.motion_x = result.motion_y = 0;
   }
   if (window.depth && match.depth.resource && ReadDepth12(match.depth.resource->GetDesc(), match.depth.format)) {
     const auto& plane = match.depth;
+    const auto width = (std::min)(plane.width, match.numbers.renderWidth);
+    const auto height = (std::min)(plane.height, match.numbers.renderHeight);
     // Preserve the independently observed camera and its direction. Only
     // replace a different scene plane as an alternate when that camera owns D.
     if (result.camera && result.texture && result.texture.Get() != plane.resource) {
       result.other_depth = {.texture = plane.resource, .state = plane.state, .format = plane.format,
-                            .width = plane.width, .height = plane.height, .key = plane.allocation | (uint64_t{1} << 63),
+                            .width = width, .height = height, .key = plane.allocation | (uint64_t{1} << 63),
                             .reversed = match.reversed.value_or(false), .direction_known = match.reversed.has_value()};
     } else {
       if (result.texture && result.texture.Get() != plane.resource) {
@@ -266,8 +273,8 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
       result.state = plane.state;
       result.format = plane.format;
       if (!same_depth || !result.generation) result.generation = plane.allocation | (uint64_t{1} << 63);
-      result.width = plane.width;
-      result.height = plane.height;
+      result.width = width;
+      result.height = height;
       result.x = result.y = 0;
       if (!same_depth) result.direction_known = false;
       if (match.reversed) {
@@ -281,8 +288,9 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
   result.jitter = {match.numbers.jitterX / result.jitter_width, match.numbers.jitterY / result.jitter_height};
   result.jitter_known = true;
   // An FSR jitter constant is directly declared in the game's raster
-  // convention. Its motion-cancellation flag is not the protocol's
-  // mixed-raster indicator; the existing motion audit decodes raw vectors.
+  // convention. Motion-cancellation is handled on the source normalized
+  // plane, not the protocol's mixed-raster indicator. Pre-exposure belongs
+  // to the pre-FSR render color, not the final back buffer we transport.
   result.jitter_declared = true;
   result.reset = identified->reset;
   if ((result.motion || result.texture || result.other_depth.texture) && !result.submission.owns_lock()) {

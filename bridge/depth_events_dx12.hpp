@@ -217,26 +217,15 @@ inline void STDMETHODCALLTYPE Forward(Queue* queue, UINT count, ID3D12CommandLis
   const std::lock_guard guard(order);
   original(queue, count, lists);
   if (!recording || !count || !lists) return;
+  // The embedded observer only publishes a positively matched dispatch and
+  // actual picture ancestry. An unobserved optional copy or unrelated
+  // command list cannot veto a match that the submitted picture proves.
+  embedded12::Submit(queue, count, lists);
   if (reinterpret_cast<uintptr_t>(queue) == owner.queue) {
     for (UINT i = 0; i < count; ++i) {
-      if (!Covered(lists[i])) {
-        embedded12::Invalidate();
-        return source::observer.InvalidateNativeSubmission(owner);
-      }
+      if (!Covered(lists[i])) return source::observer.InvalidateNativeSubmission(owner);
     }
   }
-  bool embedded_covered = true;
-  if (reinterpret_cast<uintptr_t>(queue) == owner.queue) {
-    for (UINT i = 0; i < count; ++i) {
-      if (!Dispatch::entry.Covered(lists[i]) || !CopyResource::entry.Covered(lists[i])
-          || !NativeCopyTexture::entry.Covered(lists[i]) || !NativeClearColor::entry.Covered(lists[i])) {
-        embedded12::Invalidate();
-        embedded_covered = false;
-        break;
-      }
-    }
-  }
-  if (embedded_covered) embedded12::Submit(queue, count, lists);
   source::NativeSubmit(queue, count, lists);
 }
 
@@ -275,19 +264,17 @@ inline bool Install(Queue* queue, List* list) noexcept {
         && submit.Install(queue, 10, &Forward)) {
       // Embedded FSR2 adds only a passive observer. A failed optional hook
       // must not affect the existing draw/velocity observer.
-      try {
-        if (!Dispatch::Install(list) || !CopyResource::Install(list) || !NativeCopyTexture::Install(list) || !NativeClearColor::Install(list)) {
-          NativeClearColor::entry.Remove();
-          NativeCopyTexture::entry.Remove();
-          Dispatch::entry.Remove();
-          CopyResource::entry.Remove();
+      const auto observe = [&]<typename Hook>() {
+        try {
+          Hook::Install(list);
+        } catch (...) {
+          Hook::entry.Remove();
         }
-      } catch (...) {
-        NativeClearColor::entry.Remove();
-        NativeCopyTexture::entry.Remove();
-        Dispatch::entry.Remove();
-        CopyResource::entry.Remove();
-      }
+      };
+      observe.operator()<Dispatch>();
+      observe.operator()<CopyResource>();
+      observe.operator()<NativeCopyTexture>();
+      observe.operator()<NativeClearColor>();
       watching.store(true, std::memory_order_release);
       return true;
     }

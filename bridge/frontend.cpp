@@ -868,15 +868,32 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                 }
               }
               if (copy_motion) {
+                // FSR's confirmed raw scale/cancellation is sufficient;
+                // only unknown raw candidates need the color audit.
+                const bool same_depth_extent = (!candidate || (candidate.width == candidate.motion_width
+                    && candidate.height == candidate.motion_height)) && (!candidate.other_depth.texture
+                    || (candidate.other_depth.width == candidate.motion_width && candidate.other_depth.height == candidate.motion_height));
+                if (candidate.motion && candidate.motion_encoding_known && (!copy_depth || channel.extra || same_depth_extent)) {
+                  scene.motion = writer->RecordKnownMotion(channel, device, list, slot, candidate.motion.Get(),
+                      candidate.motion_state, candidate.motion_format, candidate.motion_width, candidate.motion_height,
+                      candidate.motion_scale, candidate.motion_cancellation, candidate.motion_key, facts.reference,
+                      {.x = candidate.motion_x, .y = candidate.motion_y});
+                  if (scene.motion) {
+                    scene.kind = bridge::MotionKind::DISCOVERED;
+                    scene.reference = facts.reference;
+                    scene.width = candidate.motion_width;
+                    scene.height = candidate.motion_height;
+                  }
+                }
                 const auto plane = bridge::MotionFormatIndex(candidate.motion_format);
-                if (candidate.motion && plane < velocities.size()) {
+                if (!scene.motion && candidate.motion && plane < velocities.size()) {
                   motion = writer->RecordMotion(channel, velocities[plane], device, list, slot, candidate.motion.Get(),
                       candidate.motion_state, candidate.motion_format, candidate.motion_width, candidate.motion_height,
                       candidate.motion_key, facts.reference, {.x = candidate.motion_x, .y = candidate.motion_y});
                 }
                 const auto& spare = candidate.other_motion;
                 const auto index = bridge::MotionFormatIndex(spare.format);
-                if (spare.texture && index < velocities.size() && (channel.extra || !motion.texture)) {
+                if (!scene.motion && spare.texture && index < velocities.size() && (channel.extra || !motion.texture)) {
                   const bool secondary = motion.texture != 0;
                   auto& sent = secondary ? other.motion : motion;
                   sent = writer->RecordMotion(channel, secondary ? other_velocities[index] : velocities[index],
@@ -893,11 +910,21 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               }
               if (copy_depth) {
                 if (candidate) {
-                  frame = writer->Record(channel, planes, device, list, slot, demand, candidate.texture.Get(),
-                      candidate.generation, candidate.reversed, {.state = candidate.state, .x = candidate.x,
-                      .y = candidate.y, .width = candidate.width, .height = candidate.height, .view = candidate.format});
-                  frame.camera = candidate.camera;
-                  if (frame.texture) {
+                  const bool separate = scene.motion && (candidate.width != scene.width || candidate.height != scene.height);
+                  auto sent = writer->Record(channel, separate ? other_planes : planes, device, list, slot, demand,
+                      candidate.texture.Get(), candidate.generation, candidate.reversed, {.state = candidate.state,
+                      .x = candidate.x, .y = candidate.y, .width = candidate.width, .height = candidate.height,
+                      .secondary = separate, .view = candidate.format});
+                  if (sent.texture && separate) {
+                    other.depth = sent;
+                    facts.other_depth_key = candidate.generation;
+                    facts.other_depth_width = candidate.width;
+                    facts.other_depth_height = candidate.height;
+                    facts.other_reversed = candidate.reversed;
+                    facts.other_reversed_known = candidate.direction_known;
+                  } else if (sent.texture) {
+                    frame = sent;
+                    frame.camera = candidate.camera;
                     facts.depth_key = candidate.generation;
                     facts.reversed_known = candidate.direction_known;
                     scene.width = candidate.width;
@@ -906,8 +933,9 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                   }
                 }
                 const auto& spare = candidate.other_depth;
-                if (spare.texture && (channel.extra || !frame.texture)) {
-                  const bool secondary = frame.texture != 0;
+                const bool spare_primary = !frame.texture && (!scene.motion || (spare.width == scene.width && spare.height == scene.height));
+                if (spare.texture && (spare_primary || (channel.extra && !other.depth.texture))) {
+                  const bool secondary = !spare_primary;
                   auto sent = writer->Record(channel, secondary ? other_planes : planes, device, list, slot, demand,
                       spare.texture.Get(), spare.key, spare.reversed, {.state = spare.state, .x = spare.x,
                       .y = spare.y, .width = spare.width, .height = spare.height, .secondary = secondary, .view = spare.format});

@@ -6,11 +6,13 @@ param(
     [string]$EmbedTool = (Join-Path $PSScriptRoot '../../build/Release/embed_file.exe'),
     [switch]$CpuOnly,
     [switch]$Warp,
+    [switch]$Dx12Only,
     [switch]$DebugLayer,
     [ValidateRange(1,65535)][int]$VendorId = 0x10de
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Dx12Only -and (!$Warp -or $CpuOnly)) { throw 'Dx12Only requires WARP.' }
 if ($CpuOnly -and ($Warp -or $DebugLayer)) { throw 'CPU tests do not create D3D devices.' }
 $buildMissingTool = !$PSBoundParameters.ContainsKey('EmbedTool')
 . (Join-Path $PSScriptRoot '../test-support.ps1')
@@ -24,7 +26,7 @@ $saved = @{}
 foreach ($name in 'PATH','INCLUDE','LIB','LIBPATH','WindowsSdkDir','WindowsSDKVersion','VCToolsInstallDir','TEMP','TMP','TMPDIR') {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name)
 }
-$mode = if ($CpuOnly) { 'CPU' } elseif ($Warp) { 'WARP' } else { 'NATIVE_GPU' }
+$mode = if ($CpuOnly) { 'CPU' } elseif ($Dx12Only) { 'WARP_DX12' } elseif ($Warp) { 'WARP' } else { 'NATIVE_GPU' }
 $outcome = 'Failed'
 $output = Initialize-TestOutput $OutputDirectory
 try {

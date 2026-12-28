@@ -25,6 +25,7 @@ class ScenePlaneExports {
     uint64_t recipient = 0;
     uint64_t generation = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    bool writable_motion = false;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture11;
     Microsoft::WRL::ComPtr<ID3D12Resource> texture12;
   };
@@ -36,13 +37,13 @@ class ScenePlaneExports {
   bool compact_motion_ = false;
 
   Plane* Prepare(const Channel& channel, uint32_t slot, DXGI_FORMAT format,
-                 ID3D11Device* device11, ID3D12Device* device12) noexcept {
+                 ID3D11Device* device11, ID3D12Device* device12, bool writable_motion = false) noexcept {
     const bool color = format != DXGI_FORMAT_UNKNOWN && format == channel.session->route.format;
     if (slot >= SLOT_COUNT || (!color && format != DXGI_FORMAT_R16_FLOAT && format != DXGI_FORMAT_R32_FLOAT
                                && !MotionFormat(format)) || (full_ && format != DXGI_FORMAT_R32_FLOAT)) return nullptr;
     if (format == DXGI_FORMAT_R32_FLOAT) full_ = true;
     auto& plane = planes_[slot];
-    if (plane.format == format && plane.recipient) return &plane;
+    if (plane.format == format && plane.recipient && (!writable_motion || plane.writable_motion)) return &plane;
     if (GetTickCount64() < retry_at_) return nullptr;
     const auto& route = channel.session->route;
     Plane next{};
@@ -53,7 +54,7 @@ class ScenePlaneExports {
       const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = route.width,
           .Height = route.height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = {1, 0},
           .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
-          .Flags = (route.api == Api::D3D12 || route.api == Api::D3D9) && !color && !MotionFormat(format) ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+          .Flags = writable_motion || ((route.api == Api::D3D12 || route.api == Api::D3D9) && !color && !MotionFormat(format)) ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
               : route.api == Api::OPENGL ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE};
       hr = device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON,
                                              nullptr, IID_PPV_ARGS(&next.texture12));
@@ -87,6 +88,7 @@ class ScenePlaneExports {
       return nullptr;
     }
     next.format = format;
+    next.writable_motion = writable_motion;
     next.generation = ++generation_;
     // Only the slot just acquired can be replaced. Imports still in flight
     // for other slots retain their own allocation and handle.
@@ -108,8 +110,9 @@ class ScenePlaneExports {
     return Get12(channel, device, slot, full_precision || full_ ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT);
   }
 
-  External Get12(const Channel& channel, ID3D12Device* device, uint32_t slot, DXGI_FORMAT format) noexcept {
-    if (auto* plane = Prepare(channel, slot, format, nullptr, device)) {
+  External Get12(const Channel& channel, ID3D12Device* device, uint32_t slot, DXGI_FORMAT format,
+                 bool writable_motion = false) noexcept {
+    if (auto* plane = Prepare(channel, slot, format, nullptr, device, writable_motion)) {
       return {.texture_handle = plane->texture_handle.get(), .format = format, .generation = plane->generation, .image = plane->texture12.Get()};
     }
     return {};

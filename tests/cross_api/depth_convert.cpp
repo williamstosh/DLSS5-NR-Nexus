@@ -394,13 +394,16 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
   uint64_t generation = 0;
   std::array<bridge::OwnedHandle, 2> recipients;
   std::array<bridge::ScenePlaneExports, bridge::MOTION_FORMATS.size()> velocities;
+  bridge::OwnedHandle known_recipient;
+  ComPtr<ID3D12Resource> known_image;
   for (const auto motion_format : bridge::MOTION_FORMATS) {
     const bool full = motion_format == DXGI_FORMAT_R32G32_FLOAT;
     const bool wide = motion_format == DXGI_FORMAT_R16G16B16A16_SNORM || motion_format == DXGI_FORMAT_R16G16B16A16_UNORM;
     const bool packed_motion = !full && motion_format != DXGI_FORMAT_R16G16_FLOAT;
-    const auto format = full ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT;
+    const bool depth_full = full || planes.FullPrecision();
+    const auto format = depth_full ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT;
     const auto demand = full ? bridge::DepthDemand::FLOAT32 : bridge::DepthDemand::AUTO;
-    auto& recipient = recipients[full ? 1 : 0];
+    auto& recipient = recipients[depth_full ? 1 : 0];
     ComPtr<ID3D12Resource> imported, imported_motion;
     auto& motion_planes = velocities.at(bridge::MotionFormatIndex(motion_format));
     bridge::OwnedHandle motion_recipient;
@@ -436,7 +439,7 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
       Check(bridge::ValidDepth(route, frame) && frame.format == format && frame.reversed == static_cast<uint8_t>(reversed)
                 && frame.resource_generation == generation, "valid DX12 export for the actual source");
       if (!recipient) recipient.reset(bridge::Inherited(frame.texture));
-      Check(planes.FullPrecision() == full && (!full || recipient != recipients[0]), "in-slot precision promotion");
+      Check(planes.FullPrecision() == depth_full && (!depth_full || recipient != recipients[0]), "in-slot precision promotion");
       Check(recipient.get() == bridge::Inherited(frame.texture), "slot reuses the shared plane across source changes");
       d3d12_test::TextureTransfer parallel;
       if (concurrent) {
@@ -479,12 +482,12 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
       std::vector<uint8_t> vectors(width * height * pixel_bytes);
       for (UINT y = 0; y < height; ++y) {
         for (UINT x = 0; x < width; ++x) {
-          const float u = static_cast<float>(x + generation) / 256.f;
-          const float v = -static_cast<float>(y + generation) / 128.f;
+          const float u = x || y ? static_cast<float>(x + generation) / 256.f : 0.f;
+          const float v = x || y ? -static_cast<float>(y + generation) / 128.f : 0.f;
           auto* pixel = vectors.data() + (y * width + x) * pixel_bytes;
           if (packed_motion) {
             const std::array<int16_t, 4> packed{static_cast<int16_t>(x),
-                                                static_cast<int16_t>(-1 - static_cast<int>(y)), -32768, 32767};
+                                                static_cast<int16_t>(x || y ? -1 - static_cast<int>(y) : 0), -32768, 32767};
             std::memcpy(pixel, packed.data(), pixel_bytes);
           } else if (full) {
             const std::array pair{u, v};
@@ -507,6 +510,15 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
                 && field.texture != frame.texture, "independent motion and depth in a single DX12 slot");
       if (!motion_recipient) motion_recipient.reset(bridge::Inherited(field.texture));
       Check(motion_recipient.get() == bridge::Inherited(field.texture), "reuse same-format motion plane");
+      // Same production queue, slot and source as raw copy and depth.
+      // No audit is needed for a declared FSR scale and UV cancellation.
+      constexpr std::array<float, 2> scale{.5f, -.25f};
+      const std::array<float, 2> cancellation = reversed ? std::array<float, 2>{} : std::array{.03125f, -.0625f};
+      const auto known = writer.RecordKnownMotion(channel, gpu.device.Get(), gpu.list.Get(), SLOT,
+          motion.Get(), STATE, motion_format, width, height, scale, cancellation, generation + 10, generation + 20);
+      Check(known && known != field.texture && known != frame.texture, "separate decoded UV handle");
+      if (!known_recipient) known_recipient.reset(bridge::Inherited(known));
+      Check(known_recipient.get() == bridge::Inherited(known), "normalized plane reuses the fence-protected slot");
       // The debug layer verifies the writer restored the exact game state.
       gpu.Transition(motion.Get(), STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
       gpu.RecordTextureReadback(motion.Get(), borrowed);
@@ -532,6 +544,12 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
       gpu.Transition(imported_motion.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
       gpu.RecordTextureReadback(imported_motion.Get(), motion_transfer);
       gpu.Transition(imported_motion.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      if (!known_image) Require(gpu.device->OpenSharedHandle(known_recipient.get(), IID_PPV_ARGS(&known_image)), "open decoded FSR vectors");
+      Check(known_image->GetDesc().Format == DXGI_FORMAT_R16G16_FLOAT, "normalized Bridge wire format");
+      const auto known_transfer = gpu.CreateTextureTransfer(known_image.Get());
+      gpu.Transition(known_image.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(known_image.Get(), known_transfer);
+      gpu.Transition(known_image.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
       const auto transfer = gpu.CreateTextureTransfer(imported.Get());
       gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
       gpu.RecordTextureReadback(imported.Get(), transfer);
@@ -548,6 +566,37 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
         Check(!std::memcmp(vectors.data() + y * width * pixel_bytes, delivered.data() + y * WIDTH * pixel_bytes,
                            width * pixel_bytes), "exact raw motion pixels in the active top-left region");
       }
+      const auto normalized = gpu.ReadTexture(known_transfer);
+      Check(normalized.size() == WIDTH * HEIGHT * 4, "decoded UV output size");
+      for (UINT y = 0; y < height; ++y) {
+        for (UINT x = 0; x < width; ++x) {
+          const auto* source = vectors.data() + (y * width + x) * pixel_bytes;
+          std::array<float, 2> raw{};
+          if (full) {
+            std::memcpy(raw.data(), source, sizeof(raw));
+          } else if (packed_motion) {
+            const bool snorm = motion_format == DXGI_FORMAT_R16G16_SNORM || motion_format == DXGI_FORMAT_R16G16B16A16_SNORM;
+            for (size_t axis = 0; axis < 2; ++axis) {
+              uint16_t packed = 0;
+              std::memcpy(&packed, source + axis * 2, 2);
+              raw[axis] = snorm ? (std::max)(-1.f, static_cast<float>(std::bit_cast<int16_t>(packed)) / 32767.f)
+                                : static_cast<float>(packed) / 65535.f;
+            }
+          } else {
+            for (size_t axis = 0; axis < 2; ++axis) {
+              uint16_t packed = 0;
+              std::memcpy(&packed, source + axis * 2, 2);
+              raw[axis] = XMConvertHalfToFloat(packed);
+            }
+          }
+          std::array<uint16_t, 2> actual{};
+          std::memcpy(actual.data(), normalized.data() + (y * WIDTH + x) * 4, 4);
+          for (size_t axis = 0; axis < 2; ++axis) {
+            const float expected = raw[axis] * scale[axis] - cancellation[axis];
+            Check(std::abs(XMConvertHalfToFloat(actual[axis]) - expected) < .0005f, "FSR UV scale and cancellation");
+          }
+        }
+      }
       const auto original = gpu.ReadTexture(before[0]);
       const auto remaining = gpu.ReadTexture(after[0]);
       std::vector<uint8_t> stencil;
@@ -555,7 +604,7 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
         stencil = gpu.ReadTexture(before[1]);
         Check(stencil == gpu.ReadTexture(after[1]), "borrowed D24 stencil unchanged");
       }
-      const size_t stride = full ? 4 : 2;
+      const size_t stride = depth_full ? 4 : 2;
       Check(shared.size() == WIDTH * HEIGHT * stride, "DX12 readback size");
       for (size_t p = 0; p < WIDTH * HEIGHT; ++p) {
         const auto band = std::min<size_t>((p % WIDTH) / 3, 3);
@@ -571,7 +620,7 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
           Check((a & MASK) == code && (b & MASK) == code && stencil[p] == 0x17 + band, "borrowed D24S8 unchanged");
         }
         const float reference = Range{}.Reference(z[band], reversed);
-        if (full) {
+        if (depth_full) {
           const auto tolerance = reversed ? 0.f : 1.f / 16777215.f;
           Check(std::abs(std::bit_cast<float>(pixel) - reference) <= tolerance, "shared DX12 near=1 FP32 depth");
         } else {
@@ -580,14 +629,14 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
       }
       writer.Release(SLOT);
       std::cout << "DX12 motion format=" << motion_format << " active=" << width << 'x' << height
-                << " shared slot, source and signed pixels passed\n";
+                << " shared slot, raw and normalized FSR UV pixels passed\n";
       std::cout << "DX12 depth source=" << depth.source << " reversed=" << reversed << " format=" << format
                 << " generation=" << generation << " borrowed planes unchanged, shared near=1 pixels passed\n";
     }
   }
 }
 
-void Gpu(bool hardware, UINT vendor, bool debug) {
+void Gpu(bool hardware, UINT vendor, bool debug, bool dx12_only = false) {
   if (debug) {
     ComPtr<ID3D12Debug> layer;
     Require(D3D12GetDebugInterface(IID_PPV_ARGS(&layer)), "D3D12 debug layer");
@@ -595,6 +644,15 @@ void Gpu(bool hardware, UINT vendor, bool debug) {
   }
   d3d12_test::Gpu gpu(hardware, WIDTH, HEIGHT, &D3D12CreateDevice, D3D12_COMMAND_LIST_TYPE_DIRECT, vendor);
   SharedDepth12(gpu);
+  if (dx12_only) {
+    if (debug) {
+      ComPtr<ID3D12InfoQueue> info;
+      Require(gpu.device.As(&info), "D3D12 debug messages");
+      CheckDebug(info.Get(), D3D12_MESSAGE{});
+    }
+    std::cout << "WARP DX12 normalized and raw motion plus depth passed arch=" << sizeof(void*) * 8 << '\n';
+    return;
+  }
   ComPtr<IDXGIAdapter1> adapter;
   const auto luid = gpu.device->GetAdapterLuid();
   Require(gpu.factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)), "match D3D11 adapter");
@@ -811,8 +869,8 @@ int main(int argc, char** argv) try {
   Cpu();
   const std::string_view mode(argv[1]);
   if (mode == "CPU") return 0;
-  Check(mode == "NATIVE_GPU" || mode == "WARP", "invalid test mode");
-  Gpu(mode == "NATIVE_GPU", static_cast<UINT>(std::stoul(argv[2])), std::string_view(argv[3]) == "1");
+  Check(mode == "NATIVE_GPU" || mode == "WARP" || mode == "WARP_DX12", "invalid test mode");
+  Gpu(mode == "NATIVE_GPU", static_cast<UINT>(std::stoul(argv[2])), std::string_view(argv[3]) == "1", mode == "WARP_DX12");
   return 0;
 } catch (const std::exception& error) {
   std::cerr << "Depth conversion failed: " << error.what() << '\n';

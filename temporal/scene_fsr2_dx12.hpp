@@ -67,6 +67,7 @@ struct Pass {
 struct Constants : policy::Fsr2Constants {
   std::optional<bool> inverted;
   float pre_exposure = 1.f;
+  std::optional<std::array<float, 2>> jitter_cancellation;
   std::optional<uint32_t> frame_index;
   bool jittered_motion = false;
 };
@@ -116,7 +117,12 @@ inline Constants Decode(std::span<const float> values, const Binding& color, con
   const size_t cancel = modern ? 22 : 28;
   if (values.size() > cancel + 1) {
     const float x = values[cancel], y = values[cancel + 1];
-    out.jittered_motion = std::isfinite(x) && std::isfinite(y) && (x != 0.f || y != 0.f);
+    if (std::isfinite(x) && std::isfinite(y)) {
+      // FSR's shader scales the stored vectors to UV and then subtracts
+      // these UV offsets. Zero is also a valid observed cancellation.
+      out.jitter_cancellation = std::array{x, y};
+      out.jittered_motion = x != 0.f || y != 0.f;
+    }
   }
   return out;
 }

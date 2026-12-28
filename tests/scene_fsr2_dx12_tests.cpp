@@ -152,6 +152,8 @@ void CheckRecognition() {
     Check(numbers.layout == 21 && numbers.renderWidth == 1280 && numbers.renderHeight == 720
           && numbers.jitterX == modern[16] && numbers.jitterY == modern[17] && numbers.scaleY == -1.0f
           && numbers.frame_index == 5 && numbers.jittered_motion && numbers.pre_exposure == 2.f && match->reversed == true
+          && numbers.jitter_cancellation && (*numbers.jitter_cancellation)[0] == modern[22]
+          && (*numbers.jitter_cancellation)[1] == modern[23]
           && match->color.width == 1706 && match->output.width == 2560, "2.1+ viewport and cached constants");
     ++list.serial;
   }
@@ -166,6 +168,7 @@ void CheckRecognition() {
   auto match = list.Sharpen(legacy);
   Check(match && match->numbers.layout == 20 && match->numbers.jitterX == 0.25f
         && match->numbers.frame_index == 0 && !match->numbers.jittered_motion && match->reversed == false
+        && match->numbers.jitter_cancellation == std::array<float, 2>{}
         && match->numbers.scaleX == 0.5f, "prefer FSR 2.0 constants bound at sharpening");
 
   // An aligned 2.0 header. Clip jitter is immediately followed by a pair
