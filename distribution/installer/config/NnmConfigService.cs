@@ -20,6 +20,8 @@ namespace NexusSetup
         public double? MinimumNonzero;
         public List<double> Allowed = new List<double>();
         public Dictionary<string,string> Choices = new Dictionary<string,string>();
+        public string BindingKind; public int MinimumButtons;
+        public Dictionary<int,string[]> ControllerButtons = new Dictionary<int,string[]>();
     }
     public sealed class NnmConfigPreset
     {
@@ -161,7 +163,7 @@ namespace NexusSetup
         internal static object Get(IDictionary<string,object> d,string k){object o;return d!=null&&d.TryGetValue(k,out o)?o:null;}
         static JavaScriptSerializer Json(){return new JavaScriptSerializer{MaxJsonLength=4*1024*1024,RecursionLimit=32};}
         static string NormalizeVersion(string v){if(v==null)return "";v=v.Trim().TrimStart('v');if(Regex.IsMatch(v,@"^\d+\.\d+\.\d+\.0$"))v=v.Substring(0,v.Length-2);return v;}
-        static string OwnerPath(NnmConfigDocument d,NnmConfigField f){return f.Owner=="source" && !String.IsNullOrEmpty(d.SourceIni)?d.SourceIni:!String.IsNullOrEmpty(d.CarrierIni)?d.CarrierIni:d.NativeIni;}
+        static string OwnerPath(NnmConfigDocument d,NnmConfigField f){return f.Owner=="source"?d.SourceIni:!String.IsNullOrEmpty(d.CarrierIni)?d.CarrierIni:d.NativeIni;}
         static string OwnerSection(NnmConfigField f){return f.Key.StartsWith("Bridge.",StringComparison.Ordinal)?BridgeSection:RuntimeSection;}
         static string OwnerKey(NnmConfigField f){return f.Key.StartsWith("Bridge.",StringComparison.Ordinal)?f.Key.Substring(7):f.Key;}
         static string ValueString(object x,string kind){if(x is bool)return (bool)x?"1":"0";return Str(x);}
@@ -204,6 +206,13 @@ namespace NexusSetup
                 var allowed=Get(f,"allowed") as System.Collections.IEnumerable;
                 if(allowed!=null)foreach(var item in allowed)field.Allowed.Add(Convert.ToDouble(item,Inv));
                 var choices=Obj(Get(f,"choices"));if(choices!=null)foreach(var choice in choices)field.Choices[choice.Key]=Str(choice.Value);
+                field.BindingKind=Str(Get(f,"bindingKind"));
+                var buttons=Obj(Get(f,"controllerButtons"));
+                if(buttons!=null){
+                    field.MinimumButtons=Convert.ToInt32(Get(f,"minimumButtons"),Inv);
+                    foreach(var button in buttons)field.ControllerButtons[Int32.Parse(button.Key,Inv)]=((System.Collections.IEnumerable)button.Value).Cast<object>().Select(Str).ToArray();
+                }
+                if(field.Owner=="source-or-native"&&!d.IsDraft)field.Owner=d.CarrierIni!=null||d.SourceIni!=null?"source":"runtime";
                 field.Availability=field.Kind=="unknown"?"RuntimeOnly":"Available";
                 if(!d.IsDraft&&field.Owner=="source"&&d.SourceIni==null)field.Availability="NotApplicable";
                 var path=OwnerPath(d,field);
@@ -532,13 +541,23 @@ namespace NexusSetup
             if(!Double.TryParse(raw,NumberStyles.Float,Inv,out value)||Double.IsNaN(value)||Double.IsInfinity(value)||(f.Minimum.HasValue&&value<f.Minimum)||(f.Maximum.HasValue&&value>f.Maximum)||(f.Kind=="integer"&&Math.Floor(value)!=value))throw new InvalidDataException("Invalid range or type: "+f.Key);
             if(f.MinimumNonzero.HasValue&&value!=0&&value<f.MinimumNonzero)throw new InvalidDataException("Invalid nonzero range: "+f.Key);
             if(f.Allowed.Count>0&&!f.Allowed.Contains(value))throw new InvalidDataException("Unsupported value: "+f.Key);
-            if(f.Group=="Hotkeys"&&value!=0){
+            if(f.BindingKind=="controller"){
+                if(!IsControllerChordValid(f,(int)value))throw new InvalidDataException("Invalid controller button combination: "+f.Key);
+            }else if(f.Group=="Hotkeys"&&value!=0){
                 var binding=(int)value;var vk=binding&255;var modifiers=binding&~255;
                 bool modifier=vk==0x10||vk==0x11||vk==0x12||vk==0x5b||vk==0x5c||(vk>=0xa0&&vk<=0xa5);
                 if(!((vk>=8&&vk<=254&&!modifier&&(modifiers&~0x700)==0)||(modifier&&modifiers==0)))throw new InvalidDataException("Invalid key binding: "+f.Key);
             }
             if(f.Key=="NRHdrPeakNits"&&value!=0&&(value<400||value>4000))throw new InvalidDataException("Peak brightness must be automatic or 400–4000 nits.");
             return f.Kind=="integer"?value.ToString("0",Inv):value.ToString("G",Inv);
+        }
+        public static bool IsControllerChordValid(NnmConfigField field,int buttons)
+        {
+            if(field==null||field.BindingKind!="controller")return false;
+            var mask=field.ControllerButtons.Keys.Aggregate(0,(m,b)=>m|b);
+            if(buttons==0)return true;
+            if(buttons<0||(buttons&~mask)!=0)return false;
+            return field.ControllerButtons.Keys.Count(b=>(buttons&b)!=0)>=field.MinimumButtons;
         }
         static bool Equal(string a,string b)
         {

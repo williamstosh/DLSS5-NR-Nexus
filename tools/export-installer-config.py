@@ -231,9 +231,9 @@ def export(ref,version):
     # source ownership is expressly declared in bridge/fullscreen_mode.hpp.
     if "NRFullscreenMode" in texts["bridge/fullscreen_mode.hpp"]:
         mode_default = 2 if "FULLSCREEN_AUTO" in texts["bridge/fullscreen_mode.hpp"] else 0
-        mode_choices = {"0":"Follow game","1":"Force borderless fullscreen"}
+        mode_choices = {"0":"Follow the game","1":"Force borderless fullscreen"}
         if mode_default == 2: mode_choices["2"] = "Auto"
-        result.append(dict(key="NRFullscreenMode",label="Window mode",group="Display",scope="compatibility",stage=0,kind="integer",default=mode_default,min=0,max=max(1,mode_default),owner="source",choices=mode_choices))
+        result.append(dict(key="NRFullscreenMode",label="Fullscreen mode",group="Display",scope="compatibility",stage=0,kind="integer",default=mode_default,min=0,max=max(1,mode_default),owner="source-or-native",choices=mode_choices))
         result.append(dict(key="Bridge.Enabled",label="Bridge enabled",group="Display",scope="compatibility",stage=0,kind="boolean",default=True,min=0,max=1,owner="source"))
         result.append(dict(key="Bridge.UpgradeD3D9",label="Prefer Direct3D 9Ex",group="Display",scope="compatibility",stage=0,kind="boolean",default=False,min=0,max=1,owner="source"))
     # Stable presentation labels; the underlying numeric identities are checked
@@ -253,6 +253,27 @@ def export(ref,version):
         "UiLanguage":dict([("auto","Auto")]+re.findall(r'\{"([\w-]+)",\s*"([^"]+)",\s*(?:lang::\w+|\{\})\}',texts["ui/i18n.hpp"])),
         "UiTheme":dict(re.findall(r'\.slug\s*=\s*"([\w-]+)",\s*\.name\s*=\s*"([^"]+)"',texts["ui/theme.hpp"]))}
     fields={f["key"]:f for f in result}
+    if "UiGamepadMenuChord" in fields:
+        # XInput button values are fixed by the Windows SDK; use the actual
+        # production kButtons and ButtonName mapping, not the keyboard VK domain.
+        bit_names = dict(zip(("DPAD_UP","DPAD_DOWN","DPAD_LEFT","DPAD_RIGHT","START","BACK",
+                              "LEFT_THUMB","RIGHT_THUMB","LEFT_SHOULDER","RIGHT_SHOULDER"),
+                             (1 << n for n in range(10))))
+        bit_names.update(A=0x1000,B=0x2000,X=0x4000,Y=0x8000)
+        controller = texts["ui/controller.hpp"]
+        valid_bits = re.search(r'\bkButtons\s*=([^;]+);', controller)
+        symbols = re.findall(r'XINPUT_GAMEPAD_(\w+)',valid_bits[1]) if valid_bits else []
+        labels = {}
+        for symbol, expression in re.findall(r'case XINPUT_GAMEPAD_(\w+): return (.*?);',controller):
+            strings = re.findall(r'"([^"]*)"', expression)
+            if symbol not in symbols or not strings: continue
+            a,b,c = (strings[2],strings[0],strings[1]) if len(strings)==3 else (strings[0],)*3
+            labels[bit_names[symbol]] = [a,a,b,c]
+        if len(labels) != len(symbols) or not labels:
+            raise ValueError("Controller button declarations are incomplete")
+        minimum = re.search(r'std::popcount\(buttons\)\s*>=\s*(\d+)', controller)
+        if not minimum: raise ValueError("Missing Controller chord minimum")
+        fields["UiGamepadMenuChord"].update(bindingKind="controller",controllerButtons=labels,minimumButtons=int(minimum[1]))
     unified="NRSceneFeed" in fields and "NRDLSSSRMode" in fields
     if unified:
         modes=["Performance","Balanced","Quality","Ultra Performance","Ultra Quality","Native AA / DLAA","Ultra Quality+"]

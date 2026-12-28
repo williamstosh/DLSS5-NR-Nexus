@@ -31,7 +31,8 @@ class NnmConfigHarness {
         Check(new[]{"Optional","Required","Never"}.All(k=>!String.IsNullOrEmpty(NnmConfigService.Translate(d,locale,k))),"historical guide translation "+locale);
     Check(NnmConfigService.Translate(d,"en","Optional")==null&&NnmConfigService.Translate(d,"zh-Hans","not-a-real-label")==null,"versioned label fallback");
     Check(Field(d,"NRIntensity").Value=="0.75","read live native value");
-    Check(Field(d,"NRFullscreenMode").Availability=="NotApplicable","native no source-only fullscreen");
+    Check(Field(d,"NRFullscreenMode").Availability=="Available"&&Field(d,"NRFullscreenMode").Owner=="runtime"&&Field(d,"NRFullscreenMode").Default=="0","2.3 native fullscreen uses native INI");
+    Check(svc.Save(d,Change("NRFullscreenMode","1")).Status=="Saved"&&File.ReadAllText(ini).Contains("NRFullscreenMode=1")&&svc.Save(d,Change("NRFullscreenMode","2")).Status=="Error","2.3 native fullscreen preserves its original two modes");
     Check(!d.Fields.Any(x=>x.Key=="NRSceneMotionPolicy"),"historical no unreleased scene policy");
     Check(svc.Open(exe,"99.9.9",ini).Fields.Count==0,"unknown version no editable controls");
     File.AppendAllText(ini,"newer=other\r\n");
@@ -242,6 +243,50 @@ class NnmConfigHarness {
     backup[estimation]=true;backup[mode]=0;
     Check(import(d,"full",backup).Count==1&&import(d,"full",backup)[mode]=="0","Full explicit follow-game prevents migration");
     if(d.SingleProfiles){
+        if(d.Fields.Any(f=>f.Key=="UiGamepadMenuChord")){
+            var modernIni=Path.Combine(root,"uiux-native.ini");
+            File.WriteAllText(modernIni,"[RenoDX.DLSS5]\n");
+            var modern=svc.Open(exe,version,modernIni);
+            var fullscreen=Field(modern,"NRFullscreenMode");
+            Check(fullscreen.Availability=="Available"&&fullscreen.Owner=="runtime"&&fullscreen.Value=="2"&&fullscreen.Choices["2"]=="Auto"&&!fullscreen.Explicit,"current native missing fullscreen means Auto, not an explicit write");
+            foreach(var fullMode in new[]{"0","1","2"}){
+                Check(svc.Save(modern,Change("NRFullscreenMode",fullMode)).Status=="Saved"&&Field(svc.Open(exe,version,modernIni),"NRFullscreenMode").Value==fullMode,"current native fullscreen round trip "+fullMode);
+            }
+            var chord=Field(modern,"UiGamepadMenuChord");
+            Check(chord.Value=="48"&&chord.BindingKind=="controller"&&chord.MinimumButtons==2&&chord.ControllerButtons.Count==14
+                &&chord.ControllerButtons.Keys.Aggregate(0,(a,b)=>a|b)==0xF3FF&&chord.ControllerButtons[16][1]=="Menu"&&chord.ControllerButtons[32][2]=="Share"
+                &&chord.ControllerButtons[0x1000][2]=="Cross","actual controller default, allowed bits, and style labels");
+            foreach(var buttons in new[]{0,48,0x300,0x3000,0xC000,0xF3FF}){
+                Check(NnmConfigService.IsControllerChordValid(chord,buttons)&&svc.Save(modern,Change(chord.Key,buttons.ToString())).Status=="Saved"
+                    &&Field(svc.Open(exe,version,modernIni),chord.Key).Value==buttons.ToString(),"valid controller chord saves "+buttons);
+            }
+            foreach(var buttons in new[]{1,16,0x400,0xC00,0x8000,0x10000,0x401}){
+                Check(!NnmConfigService.IsControllerChordValid(chord,buttons)&&svc.Save(modern,Change(chord.Key,buttons.ToString())).Status=="Error","invalid controller chord rejected "+buttons);
+            }
+            var newSettings=new Dictionary<string,string>{{"UiFloatingMenuKey","379"},{"UiGamepadIcons","2"},{"UiAnimations","0"},
+                {"NRReflexBoost","1"},{"NRScenePictureLayers","1"},{"NRSceneInterfaceStands","1"}};
+            Check(svc.Save(modern,newSettings).Status=="Saved","save current UI, Boost and scene feature requests");
+            modern=svc.Open(exe,version,modernIni);
+            Check(newSettings.All(pair=>Field(modern,pair.Key).Value==pair.Value),"read actual current UI, Boost and scene requests back");
+            Check(!Field(modern,"NRReflexBoost").SlotManaged&&!Field(modern,"UiAnimations").SlotManaged&&Field(modern,"NRScenePictureLayers").SlotManaged&&Field(modern,"NRSceneInterfaceStands").SlotManaged,"actual non-Slot UI/Boost and managed Scene ownership");
+            var recipe=svc.PresetValues(modern,"official_balanced");
+            Check(!recipe.ContainsKey("UiAnimations")&&!recipe.ContainsKey("UiGamepadMenuChord")&&!recipe.ContainsKey("NRReflexBoost"),"official slot leaves independent UI and Boost untouched");
+            Check(svc.Save(modern,recipe).Status=="Saved"&&Field(svc.Open(exe,version,modernIni),"NRReflexBoost").Value=="1","profile apply retains private Boost intent");
+            var uiBridge=Path.Combine(root,"uiux-bridge");Directory.CreateDirectory(uiBridge);
+            var uiExe=Path.Combine(uiBridge,"source.exe");File.WriteAllBytes(uiExe,new byte[]{1});
+            var uiSource=Path.Combine(uiBridge,"ReShade.ini");File.WriteAllText(uiSource,"[RenoDX.DLSS5]\nNRFullscreenMode=0\n");
+            var uiCarrierDir=Path.Combine(uiBridge,"NR-Nexus-Carrier");Directory.CreateDirectory(uiCarrierDir);
+            File.WriteAllBytes(Path.Combine(uiCarrierDir,"nexus-carrier.exe"),new byte[]{1});
+            var uiCarrier=Path.Combine(uiCarrierDir,"ReShade.ini");File.WriteAllText(uiCarrier,"[RenoDX.DLSS5]\n");
+            var incomplete=svc.Open(uiExe,version,null,null,uiCarrier);
+            Check(Field(incomplete,"NRFullscreenMode").Availability=="NotApplicable"&&svc.Save(incomplete,Change("NRFullscreenMode","1")).Status=="Error","Bridge fullscreen cannot redirect a missing source owner into Carrier");
+            var bridge=svc.Open(uiExe,version,null,uiSource,uiCarrier);
+            Check(Field(bridge,"NRFullscreenMode").Owner=="source"&&Field(bridge,"NRFullscreenMode").Value=="0","historical Bridge explicit Follow unchanged");
+            Check(svc.Save(bridge,new Dictionary<string,string>{{"NRFullscreenMode","2"},{"UiAnimations","0"},{"UiGamepadMenuChord","12288"},{"NRReflexBoost","1"}}).Status=="Saved","Bridge Auto and runtime UI/Boost settings save together");
+            Check(File.ReadAllText(uiSource).Contains("NRFullscreenMode=2")&&!File.ReadAllText(uiSource).Contains("UiAnimations")
+                &&!File.ReadAllText(uiCarrier).Contains("NRFullscreenMode")&&File.ReadAllText(uiCarrier).Contains("UiGamepadMenuChord=12288")
+                &&File.ReadAllText(uiCarrier).Contains("NRReflexBoost=1"),"Bridge source and Carrier ownership remain separate");
+        }
         Check(d.Presets.Count==6&&!d.Presets.Any(p=>p.Id.StartsWith("pipeline_")||p.Id=="restore_sources"),"single profile set");
         Check(Field(d,"NRDLSSSRPreset").Choices["100"]=="Recommended"&&Field(d,"NRDLSSSRPreset").Choices["0"]=="Auto","preserve Auto and add Recommended");
         var draft=svc.Open(exe,version,null);
