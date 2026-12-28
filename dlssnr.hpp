@@ -17178,6 +17178,8 @@ struct NrRecording {
   uint32_t model_reset_mask = 0;
   std::array<uint32_t, kMaxNrPasses> model_reset_reasons{};
   uint32_t model_pass_mask = 0;
+  ID3D12Resource* mixed_scene = nullptr;  // Borrowed from this recording's workset.
+  D3D12_RESOURCE_STATES mixed_scene_state = D3D12_RESOURCE_STATE_COMMON;
   AdaptiveDelivery adaptive_delivery;
   std::shared_ptr<look::ColorDelivery> look_delivery;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -17255,15 +17257,17 @@ inline bool EditReuseSourceConfirmed(const NVSDK_NGX_Handle* handle, const Featu
       && created->second.source_generation == feature.source_generation;
 }
 
-// A missing depth field is recoverable only for an SR we actually created.
-// Do not weaken the general NGX feature recognizer for unrelated evaluations.
-inline bool CanFillInlineDepth(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
-                               const NVSDK_NGX_Parameter* parameters, const BridgeAdaptiveSource* bridge) {
+// Resolve partial inputs on the registered SR instance. A mixed chain's
+// first pass may precede the motion estimate made from its saved source.
+inline bool CanFillInlineGuides(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
+                                const NVSDK_NGX_Parameter* parameters, const BridgeAdaptiveSource* bridge,
+                                bool mixed_predecessor = false) {
   auto* const color = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Color);
   auto* const output = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Output);
   auto* const motion = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_MotionVectors);
-  if (GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Depth) != nullptr
-      || !color || !output || !motion || motion == color || motion == output) return false;
+  auto* const depth = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Depth);
+  if (!color || !output || (!motion && !mixed_predecessor)
+      || motion == color || motion == output || depth == color || depth == output) return false;
   const auto registered = created_feature_ids.find(handle);
   const auto source = features.find(handle);
   if (registered == created_feature_ids.end() || source == features.end()
@@ -17275,7 +17279,8 @@ inline bool CanFillInlineDepth(ID3D12GraphicsCommandList* list, const NVSDK_NGX_
   if (list == nullptr || FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !device) return false;
   const auto list_identity = renodx::utils::directx::NativeIdentity(device.Get());
   if (!list_identity) return false;
-  for (auto* texture : {color, output, motion}) {
+  for (auto* texture : {color, output, motion, depth}) {
+    if (!texture) continue;
     Microsoft::WRL::ComPtr<ID3D12Device> owner;
     if (FAILED(texture->GetDevice(IID_PPV_ARGS(&owner))) || !owner
         || renodx::utils::directx::NativeIdentity(owner.Get()) != list_identity) return false;
@@ -17899,8 +17904,9 @@ inline bool RecordInline(
   // The path's name in the failure and success lines, the frame contract and
   // the capture meta (log_verdict.py reads the first two).
   const char* const path_name = present != nullptr ? "present" : "inline";
+  const bool mixed_predecessor = present == nullptr && plan.mixed && plan.At(stage_plan::Stage::PRESENT).count;
   if (!IsDlssEvaluation(game_parameters)
-      && (present != nullptr || !CanFillInlineDepth(command_list, handle, game_parameters, bridge_source))) {
+      && (present != nullptr || !CanFillInlineGuides(command_list, handle, game_parameters, bridge_source, mixed_predecessor))) {
     if (!logged_native_decline.exchange(true)) {
       LogNonDlssEvaluation(game_parameters);
     }
@@ -17914,7 +17920,7 @@ inline bool RecordInline(
   auto* depth = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Depth);
   auto* exposure =
       GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_ExposureTexture);
-  if (output == nullptr || motion == nullptr) {
+  if (output == nullptr || (motion == nullptr && !mixed_predecessor)) {
     CountNrDecline(NrDeclineReason::kNgxMissingGuides);
     streamline_escalation_deficits.fetch_add(1, std::memory_order_relaxed);
     if (!logged_ngx_missing_guides.exchange(true)) {
@@ -17927,8 +17933,10 @@ inline bool RecordInline(
   }
 
   // Present carries already selected fields from the output owner.
-  const auto inline_inputs = present == nullptr ? InlineNrInputs(bridge_source, depth != nullptr)
-                                                : scene_feed::Inputs{true};
+  const auto inline_inputs = present != nullptr ? scene_feed::Inputs{true}
+      : motion == nullptr ? scene_feed::Select(scene_feed::Consumer::NR, scene_feed::Source::NONE,
+                                              depth ? scene_feed::Source::GAME : scene_feed::Source::NONE)
+                          : InlineNrInputs(bridge_source, depth != nullptr);
   if (!inline_inputs.usable) {
     CountNrDecline(NrDeclineReason::kNgxMissingGuides);
     return false;
@@ -17942,7 +17950,7 @@ inline bool RecordInline(
   if (preparing_adaptive_frame == nullptr && !prepare_models_only && !AdmitOutputPass(output, handle)) return false;
 
   const D3D12_RESOURCE_DESC output_desc = output->GetDesc();
-  auto motion_desc = motion->GetDesc();
+  auto motion_desc = (motion ? motion->GetDesc() : D3D12_RESOURCE_DESC{});
   auto depth_desc = depth != nullptr ? depth->GetDesc() : output_desc;
   if (output_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
       || output_desc.DepthOrArraySize != 1
@@ -21688,6 +21696,10 @@ inline bool RecordInline(
     recording->output_ready = true;
     recording->group_complete = stage_scope.complete;
     if (stage_scope.complete) recording->look_delivery = look_chain.delivery;
+    if (present == nullptr && plan.mixed && plan.At(stage_plan::Stage::PRESENT).count && stage_scope.complete) {
+      recording->mixed_scene = res.original;
+      recording->mixed_scene_state = res.original_state;
+    }
   }
   if (present != nullptr && recording == nullptr) {
     PublishPresentRestoreOwner(present->domain, present->restore_decision.reason,
@@ -22004,7 +22016,7 @@ inline bool RecordInlinePreSR(
   auto* motion = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_MotionVectors);
   if (color != nullptr) CountMotionPresence(motion != nullptr);
   if (!IsDlssEvaluation(game_parameters)
-      && !CanFillInlineDepth(command_list, handle, game_parameters, swap.look_bridge_source)) {
+      && !CanFillInlineGuides(command_list, handle, game_parameters, swap.look_bridge_source)) {
     CountNrDecline(NrDeclineReason::kNgxMissingGuides);
     return false;
   }

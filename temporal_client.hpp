@@ -601,6 +601,7 @@ struct GuideSubmission {
   };
 
   SourceVersion claimed_source;
+  bool may_normalize_failed_claim = false;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
   Microsoft::WRL::ComPtr<ID3D12Fence> fence;
@@ -1053,6 +1054,7 @@ struct GuideSubmission {
       video_source_tail_ = 0;
       next_guide_slot = tail_slot = 0;
       claimed_source = {};
+      may_normalize_failed_claim = false;
     }
     if (queue == nullptr) {
       if (FAILED(owner->GetDevice(IID_PPV_ARGS(&device)))) return false;
@@ -1074,7 +1076,10 @@ struct GuideSubmission {
           .color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.color)),
           .writer = reinterpret_cast<uintptr_t>(input_fence), .write_value = input_value, .color_space = frame.color_space,
           .x = frame.visible_x, .y = frame.visible_y, .width = frame.visible_width, .height = frame.visible_height};
-      if (source == claimed_source) {
+      // An early producer that never executed cannot block a later read of
+      // the same frame's already captured native fields.
+      const bool recover_native_fields = may_normalize_failed_claim && native_only && native_states != nullptr && !edit;
+      if (source == claimed_source && !recover_native_fields) {
         if (!delivery->HasGuides(source.generation, source.sequence) || delivery->fence.Get() != fence.Get()
             || delivery->context == nullptr || delivery->context->native_only != native_only) return false;
         if (edit == nullptr || delivery->depth_binding == DepthBindingDx12::UNAVAILABLE) return true;
@@ -1088,6 +1093,7 @@ struct GuideSubmission {
         frame.reset = true;
       }
       claimed_source = source;
+      may_normalize_failed_claim = !native_only && !edit;
     }
     const auto index = next_guide_slot;
     auto& ring_slot = slots[index];
@@ -1272,6 +1278,7 @@ struct GuideSubmission {
         && frame.native_motion != nullptr && frame.native_depth != nullptr && camera_fence == nullptr) {
       device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&camera_fence));
     }
+    if (depth_policy.has_value() && !body_only) may_normalize_failed_claim = false;
     queue->ExecuteCommandLists(1, lists);
     // From Execute onward only the actual queue tail may release this read.
     if (staged) staged_ = {};
@@ -1497,6 +1504,7 @@ struct GuideSubmission {
     std::swap(staged_, other.staged_);
     std::swap(video_source_tail_, other.video_source_tail_);
     std::swap(claimed_source, other.claimed_source);
+    std::swap(may_normalize_failed_claim, other.may_normalize_failed_claim);
     device.Swap(other.device);
     queue.Swap(other.queue);
     fence.Swap(other.fence);

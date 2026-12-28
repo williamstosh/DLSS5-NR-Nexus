@@ -6812,6 +6812,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           d3d12_test::TextureTransfer* readback;
           backend::FrameDx12 observed;
           unsigned records;
+          unsigned native_records;
           bool reject;
         };
         static Probe probe;
@@ -6834,6 +6835,20 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           *origin = frame->native_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::AMD_ESTIMATED;
           *output = {.result = backend::Result::READY, .motion = frame->native_motion, .depth = frame->native_depth,
                      .source_generation = frame->source_generation, .source_sequence = frame->source_sequence};
+          return output->result;
+        };
+        companion->create_native_guides = companion->create;
+        companion->record_native_guides = +[](void*, const backend::FrameDx12* frame, backend::OutputDx12* output,
+            backend::MotionSourceDx12* origin) noexcept {
+          if (frame->want_estimated_depth || (!frame->native_motion && !frame->native_depth)) {
+            return backend::Result::INVALID_INPUT;
+          }
+          ++probe.native_records;
+          probe.observed = *frame;
+          *origin = frame->native_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::UNAVAILABLE;
+          *output = {.result = backend::Result::READY, .motion = frame->native_motion, .depth = frame->native_depth,
+                     .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+                     .motion_ready = frame->native_motion != nullptr, .depth_ready = frame->native_depth != nullptr};
           return output->result;
         };
         companion->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
@@ -6910,8 +6925,17 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             event.effects_may_have_written = true;
             probe.reject = false;
             native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::NORMAL);
-            Check(probe.records == 1 && !direct.standalone_guides.HasGuides(7, sequence),
-                  "DX12 XeFG cannot retry the failed estimate using a preceding effect's color");
+            const auto& received = direct.standalone_guides;
+            Check(probe.records == 1 && probe.native_records == 1 && received.HasGuides(7, sequence),
+                  "DX12 keeps the current raw fields without retrying a scene estimate from edited color");
+            Check(received.guides.motion == set.dx12_guide_read->motion.Get()
+                      && received.guides.depth == set.dx12_guide_read->depth.Get()
+                      && received.HasGameMotion() == have_motion && received.native_depth == have_depth
+                      && !received.HasNativePair(7, sequence),
+                "DX12 normalizes only the supplied SDK fields after the effect");
+            native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::NORMAL);
+            Check(probe.records == 1 && probe.native_records == 1,
+                  "DX12 does not repeat native normalization for the same successful source");
           } else if (have_motion && have_depth) {
             Check(flushes == 0 && probe.records == 0 && !direct.standalone_guides.HasGuides(7, sequence),
                   "DX12 complete native pair keeps the deferred XeFG path");
@@ -6923,6 +6947,10 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             Check(direct.standalone_guides.HasGuides(7, sequence), "DX12 early guides retain the source identity");
             Check(std::ranges::all_of(gpu.ReadTexture(readback), [before](uint8_t pixel) { return pixel == before; }),
                 "DX12 partial native XeFG guides sample the application color before a preceding effect");
+            event.effects_may_have_written = true;
+            native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::NORMAL);
+            Check(probe.records == 1 && probe.native_records == 0 && direct.standalone_guides.HasGuides(7, sequence),
+                  "DX12 does not replace a submitted early guide read with late normalization");
           }
           native::EndOrdinaryPresentAttempt(attempt);
           Check(SUCCEEDED(producer_list->Reset(producer_allocator.Get(), nullptr)) && SUCCEEDED(producer_list->Close()),
@@ -6939,6 +6967,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         check_direct(true, false);
         check_direct(false, true);
         check_direct(true, false, true);
+        check_direct(false, true, true);
         {
           namespace tags = native::ordinary_sl_guides;
           constexpr uint32_t viewport = 77;

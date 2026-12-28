@@ -94,7 +94,8 @@ int Run(bool hardware, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
     native::core_allocate_parameters = addon::bridge::AllocateOwnedParameters;
     native::core_destroy_parameters = addon::bridge::DestroyOwnedParameters;
     Check(native::InstallQueueCompletionHooks(gpu.queue.Get()), "B1 queue hooks");
-    Check(native::InstallCommandListStateHooks(gpu.list.Get()), "B1 list hooks");
+    Check(native::InstallCommandListStateHooks(gpu.list.Get()) && native::InstallPresentSourceHooks(gpu.list.Get()),
+          "B1 list and source hooks");
     Check(native::EnsurePresentRing(gpu.device.Get()), "B1 production Present ring");
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = desc.Height = 8;
@@ -190,6 +191,7 @@ int Run(bool hardware, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
     const auto begin = [&](bool copy = true, bool region = false, bool partial = false, bool post_process = true) {
       stages::evaluations.clear();
       present_original.reset();
+      gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
       gpu.Write(output.Get(), 48);
       gpu.Transition(output.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       {
@@ -336,9 +338,11 @@ int Run(bool hardware, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
           Check(std::memcmp(bytes.data() + i, &pixel, sizeof(pixel)) == 0, "B1 Present guide readback");
         }
       };
-      const auto check_guides = [&](bool force_flow, bool game_depth) {
+      const auto check_guides = [&](bool force_flow, bool game_depth, bool game_motion = true,
+                                   ID3D12Resource* estimated_motion = nullptr) {
         native::scene_motion_comparison.store(force_flow ? 1u : 0u);
         parameters.Set(NVSDK_NGX_Parameter_Depth, game_depth ? depth.Get() : nullptr);
+        parameters.Set(NVSDK_NGX_Parameter_MotionVectors, game_motion ? motion.Get() : nullptr);
         {
           // The fixture's successful SR stand-in writes Output in begin().
           // Use the same device identity as the successful native SR wrapper.
@@ -353,18 +357,30 @@ int Run(bool hardware, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
                   && stream.mixed_recording == submission::RecordingIdentity(gpu.list.Get())
                   && stages::evaluations.size() == 1,
             "B1 records the current predecessor identity even without game guides");
-        Check((force_flow || (capture->motion && capture->native_motion_source))
+        Check((force_flow || (capture->motion != nullptr) == game_motion)
                   && (capture->depth != nullptr) == game_depth && (capture->native_depth_source != 0) == game_depth,
             "B1 retains current game depth independently of the motion override");
         auto* const captured_motion = capture->motion;
         auto* const captured_depth = capture->depth;
+        stages::Snapshot clean;
+        if (estimated_motion) {
+          Check(capture->mixed_scene && capture->mixed_scene != back.Get(),
+                "B1 tracks the clean scene in the current predecessor capture");
+          clean = stages::Capture(gpu, capture->mixed_scene, NATIVE_INPUT_STATE);
+        }
         submit();
+        if (estimated_motion) {
+          Check(std::ranges::all_of(clean.Pixels(), [](uint8_t pixel) { return pixel == 48; }),
+                "B1 estimator color predates A and the subsequent FX");
+        }
         stages::Snapshot vectors, z;
         auto saved_observer = std::move(model_parameter_observer);
         model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* block) {
           auto* mv = native::GetD3D12Resource(block, "DLSSNR.MVec");
           auto* d = native::GetD3D12Resource(block, "DLSSNR.Depth");
-          if (mv && mv == (force_flow ? stream.fixed_guides.motion : captured_motion)) {
+          auto* expected_motion = estimated_motion ? estimated_motion
+              : (force_flow || !game_motion ? stream.fixed_guides.motion : captured_motion);
+          if (mv && mv == expected_motion) {
             vectors = stages::Capture(gpu, mv, NATIVE_INPUT_STATE);
           }
           if (d && d == (game_depth ? captured_depth : stream.fixed_guides.depth)) {
@@ -373,6 +389,7 @@ int Run(bool hardware, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
         };
         const auto previous = native::present_ring.submitted;
         const auto real_before = native::present_guides_real.load();
+        const auto estimated_before = native::present_guides_estimated.load();
         const auto neutral_before = native::present_guides_neutral.load();
         const bool applied = tail();
         model_parameter_observer = std::move(saved_observer);
@@ -388,11 +405,13 @@ int Run(bool hardware, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
                   && stream.mixed_consumed_generation == stream.mixed_source_generation
                   && stages::evaluations.size() == 2,
             "B1 Present consumes exactly the submitted source once");
-        const bool fallback = force_flow && !game_depth;
-        Check(native::present_guides_real.load() == real_before + !fallback
-                  && native::present_guides_neutral.load() == neutral_before + fallback,
+        const bool fallback = (force_flow || !game_motion) && !game_depth;
+        Check(native::present_guides_real.load() == real_before + (!estimated_motion && !fallback)
+                  && native::present_guides_neutral.load() == neutral_before + (!estimated_motion && fallback)
+                  && native::present_guides_estimated.load() == estimated_before + (estimated_motion != nullptr),
             "B1 counts the actual Present fields independently of the submission marker");
-        verify(vectors, DXGI_FORMAT_R16G16_FLOAT, force_flow ? 0u : 0x34343434u);
+        verify(vectors, DXGI_FORMAT_R16G16_FLOAT, estimated_motion ? 0x39393939u
+            : (force_flow || !game_motion ? 0u : 0x34343434u));
         verify(z, DXGI_FORMAT_R32_FLOAT, game_depth ? 0x3e3e3e3eu : 0x3f000000u);
       };
       check_guides(true, true);
@@ -403,6 +422,52 @@ int Run(bool hardware, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
       recover();
       check_guides(false, false);
       check_guides(true, false);
+      if (!hdr) {
+        check_guides(false, true, false);
+        auto predicted = guide_texture(DXGI_FORMAT_R16G16_FLOAT);
+        gpu.Write(predicted.Get(), 0x39);
+        gpu.Transition(predicted.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+        submit();
+        namespace backend = addon::temporal_backend;
+        struct Probe {
+          ID3D12Resource* predicted;
+          ID3D12Resource* source;
+          ID3D12Resource* native_depth;
+        };
+        static Probe probe;
+        probe = {.predicted = predicted.Get()};
+        auto companion = std::make_shared<backend::client::Module>();
+        const auto previous_module = std::exchange(backend::client::modules.current, companion);
+        stream.temporal.reset();
+        companion->create = +[](const backend::CreateDx12* frame, void** context) noexcept {
+          *context = frame->device;
+          return backend::Result::READY;
+        };
+        companion->record_shared_guides = +[](void*, const backend::FrameDx12* frame, backend::AmdFlowRefinement,
+            backend::OutputDx12* output, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
+            backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+          if (frame->native_motion || !frame->native_depth) return backend::Result::INVALID_INPUT;
+          probe.source = frame->color;
+          probe.native_depth = frame->native_depth;
+          *output = {.result = backend::Result::READY, .motion = probe.predicted, .depth = frame->native_depth,
+                     .source_color = frame->color, .source_generation = frame->source_generation,
+                     .source_sequence = frame->source_sequence, .width = frame->visible_width,
+                     .height = frame->visible_height, .motion_ready = true, .depth_ready = true};
+          *origin = backend::MotionSourceDx12::AMD_ESTIMATED;
+          return output->result;
+        };
+        companion->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
+        companion->destroy = +[](void*) noexcept {};
+        check_guides(false, true, false, predicted.Get());
+        const auto found = std::ranges::find(native::present_guide_sets, stream.consumed_serial,
+                                             &native::PresentGuideSet::serial);
+        Check(found != std::end(native::present_guide_sets) && probe.source == found->mixed_scene
+                  && probe.native_depth == found->depth,
+            "B1 binds produced motion and independently retains the game depth on the same saved source");
+        stream.temporal.reset();
+        backend::client::modules.current = previous_module;
+        probe = {};
+      }
       check_guides(false, true);
       Check(stages::evaluations.back().reset == 1, "B1 restoring game motion resets the Present model");
       write(motion.Get(), 0);

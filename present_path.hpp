@@ -478,6 +478,7 @@ inline void RetirePresentResource(T** resource);
 
 struct PresentGuideSet {
   bool mixed_predecessor = false;
+  ID3D12Resource* mixed_scene = nullptr;
   ID3D12Resource* motion = nullptr;
   ID3D12Resource* depth = nullptr;
   const void* device_identity = nullptr;
@@ -1586,9 +1587,7 @@ struct OrdinaryPresentOwnerState {
   bool off_recording = false;
   bool producer_conflict = false;
 
-  bool AllowsGuideSource(const temporal_backend::FrameDx12& frame) const noexcept {
-    return !effects_may_have_written || (frame.native_motion != nullptr && frame.native_depth != nullptr);
-  }
+  bool AllowsSceneEstimation() const noexcept { return !effects_may_have_written; }
 
   bool AdmitsNativeDlaa() const noexcept {
     return pre_effects_full_color && output && queue != 0 && backbuffer != 0
@@ -2902,6 +2901,7 @@ inline bool RetireIdlePresentPath(bool keep_source_observation = false) {
     }
     RetirePresentResource(&set.motion);
     RetirePresentResource(&set.depth);
+    RetirePresentResource(&set.mixed_scene);
     ReleaseCom(set.motion11);
     ReleaseCom(set.depth11);
     if (source_only) {
@@ -2952,6 +2952,7 @@ inline bool ReleasePresentPath() {
     ClearStandaloneCopy(&set);
     ReleaseCom(set.motion);
     ReleaseCom(set.depth);
+    ReleaseCom(set.mixed_scene);
     ReleaseCom(set.motion11);
     ReleaseCom(set.depth11);
     set = {};
@@ -4117,7 +4118,7 @@ inline void CapturePresentGuides12(
     const NVSDK_NGX_Parameter* parameters,
     D3D12_RESOURCE_STATES motion_state,
     D3D12_RESOURCE_STATES depth_state, bool mixed_predecessor, bool successful_dlss_sr, bool standalone_camera_only,
-    const ProviderCapture12* provider) {
+    const ProviderCapture12* provider, const NrRecording* predecessor = nullptr) {
   ID3D12Resource* const output = provider ? provider->frame.output.resource : GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Output);
   const bool nr_enabled = enabled.load(std::memory_order_relaxed) && !standalone_camera_only;
   const bool standalone_only = !nr_enabled;
@@ -4219,13 +4220,12 @@ inline void CapturePresentGuides12(
   ID3D12Resource* motion = depth_only ? nullptr : provider ? provider->frame.motion.resource
                                                            : GetD3D12Resource(parameters, NVSDK_NGX_Parameter_MotionVectors);
   ID3D12Resource* depth = provider ? provider->frame.depth.resource : GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Depth);
-  if (output == nullptr || (mixed_predecessor && motion == nullptr)
-      || (!standalone_only && motion == nullptr && depth == nullptr)) return;
+  if (output == nullptr || (!mixed_predecessor && !standalone_only && motion == nullptr && depth == nullptr)) return;
   const D3D12_RESOURCE_DESC motion_desc = (motion != nullptr ? motion->GetDesc() : D3D12_RESOURCE_DESC{});
   const D3D12_RESOURCE_DESC depth_desc = (depth != nullptr ? depth->GetDesc() : D3D12_RESOURCE_DESC{});
   const D3D12_RESOURCE_DESC output_desc = output->GetDesc();
   const bool independent_inputs = (standalone_only || owner_stream != nullptr) && !mixed_predecessor;
-  const bool allow_partial_guides = independent_inputs || (!mixed_predecessor && !screenshot::WantsFinalPresent());
+  const bool allow_partial_guides = mixed_predecessor || independent_inputs || !screenshot::WantsFinalPresent();
   for (const auto& [resource, desc] : {std::pair{&motion, &motion_desc}, std::pair{&depth, &depth_desc}}) {
     if (*resource != nullptr && (desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
                                 || desc->DepthOrArraySize != 1 || desc->SampleDesc.Count != 1)) {
@@ -4265,7 +4265,7 @@ inline void CapturePresentGuides12(
       }
     }
   }
-  if ((owner_stream != nullptr || nr_enabled) && full_sr_output) {
+  if (mixed_predecessor || ((owner_stream != nullptr || nr_enabled) && full_sr_output)) {
     const bool low_res_motion = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
     const auto motion_width = (low_res_motion ? contract.input_width : static_cast<uint32_t>(output_desc.Width));
     const auto motion_height = (low_res_motion ? contract.input_height : output_desc.Height);
@@ -4439,9 +4439,26 @@ inline void CapturePresentGuides12(
   }
   if (!motion_cloned) motion = nullptr;
   if (!depth_cloned) depth = nullptr;
-  if (allow_partial_guides && motion == nullptr && depth == nullptr) {
+  if (!mixed_predecessor && allow_partial_guides && motion == nullptr && depth == nullptr) {
     device->Release();
     return;
+  }
+  // Pass A saved the untouched SR image in its workset. Retain that exact
+  // image before later game writes and never estimate from the displayed B.
+  ID3D12Resource* mixed_image = nullptr;
+  if (predecessor && predecessor->mixed_scene && TemporalGuideEstimationEnabled()
+      && (motion == nullptr || PreferEstimatedMotion())) {
+    const auto scene = predecessor->mixed_scene->GetDesc();
+    renodx::utils::directx::NativeFromReShadeProxy(&native_list);
+    if (scene.Width == output_desc.Width && scene.Height == output_desc.Height && scene.Format == output_desc.Format
+        && InstallCommandListStateHooks(native_list) && InstallNativeCmdReset(native_list)
+        && InstallPresentSourceHooks(native_list) && PresentSourceUnpredicated(native_list)
+        && ensure_clone(&target->mixed_scene, scene, L"" NR_NEXUS_NAME " mixed scene capture")) {
+      mixed_image = predecessor->mixed_scene;
+    }
+  }
+  if (!mixed_image) {
+    RetirePresentResource(&target->mixed_scene);
   }
   target->device_identity = device_identity;
   target->source_handle = handle;
@@ -4453,9 +4470,10 @@ inline void CapturePresentGuides12(
     // Subresource 0 only, as the after path treats the output.
     const InjectedCommandScope injected;
     const std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES> sources[] = {
-        {motion, motion_state}, {depth, depth_state}};
-    ID3D12Resource* const clones[] = {target->motion, target->depth};
-    for (size_t i = 0; i < 2; ++i) {
+        {motion, motion_state}, {depth, depth_state},
+        {mixed_image, mixed_image ? predecessor->mixed_scene_state : D3D12_RESOURCE_STATE_COMMON}};
+    ID3D12Resource* const clones[] = {target->motion, target->depth, target->mixed_scene};
+    for (size_t i = 0; i < std::size(sources); ++i) {
       if (sources[i].first == nullptr) continue;
       Transition(command_list, sources[i].first, sources[i].second,
                  D3D12_RESOURCE_STATE_COPY_SOURCE, 0u);
@@ -4522,6 +4540,9 @@ inline void CapturePresentGuides12(
   submission::SetRecordingOwner(command_list, submission::RecordingOwner::kBorrowedGame);
   if (target->motion != nullptr) submission::TrackUse(command_list, target->motion, submission::UseKind::kIndependentGuide);
   if (target->depth != nullptr) submission::TrackUse(command_list, target->depth, submission::UseKind::kIndependentGuide);
+  if (target->mixed_scene != nullptr) {
+    submission::TrackUse(command_list, target->mixed_scene, submission::UseKind::kIndependentGuide);
+  }
   submission::TrackUse(command_list, target->marker, submission::UseKind::kIndependentGuide);
   if (unpredicated_clones && copy_owner && target->sr_recording
       && (copy_owner->OrdinarySrReader() || target->observes_scene_writes)) {
@@ -4991,6 +5012,7 @@ inline bool CapturePresentGuides11(
   if (suspend_predication) {
     native->SetPredication(predicate.Get(), predicate_value);
   }
+  RetirePresentResource(&target->mixed_scene);
   StampPresentCapture(target, contract, guide_width, guide_height, true, standalone_only);
   target->dx11_full_sr_output = full_sr_output;
   if (ordered_output && full_sr_output) {
@@ -7091,7 +7113,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     target.temporal_native_depth = guides != nullptr && guides->depth != nullptr;
   }
   const bool estimation = TemporalGuideEstimationEnabled();
-  const bool estimate_nr = !mixed && estimation;
+  auto* const estimator_color = mixed ? (guides ? guides->mixed_scene : nullptr) : backbuffer;
+  const bool estimate_nr = estimation && estimator_color != nullptr;
   const bool shared_policy_source = target.temporal_source_generation != 0
       && target.temporal_source_sequence != 0;
   const std::optional<DepthPolicy> depth_policy = (shared_policy_source
@@ -7158,19 +7181,19 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       && (converted || (normalized_depth && (shared_source.motion_source == temporal_backend::MotionSourceDx12::NATIVE
           || !shared_source.guides.motion_ready)));
   if ((!shared_guides || separate_flow) && produce_guides
-      && !mixed && target.domain == present_restore_scope::Domain::FINAL_PRESENT
-      && stream.fg_multiplier == 1 && stream.application_output == target.adaptive_output
-      && source_sequence != 0 && backbuffer != nullptr
-      && !stream.temporal_source_pending
-      && (stream.temporal_source_new || !temporal_guides::Known(stream.temporal_source.pair.current))) {
-    const auto source = backbuffer->GetDesc();
+      && target.domain == present_restore_scope::Domain::FINAL_PRESENT && source_sequence != 0
+      && estimator_color != nullptr
+      && (mixed || (stream.fg_multiplier == 1 && stream.application_output == target.adaptive_output
+          && !stream.temporal_source_pending
+          && (stream.temporal_source_new || !temporal_guides::Known(stream.temporal_source.pair.current))))) {
+    const auto source = estimator_color->GetDesc();
     const auto color_space = (target.hdr_color_space == reshade::api::color_space::hdr10_pq
         ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : target.hdr_color_space == reshade::api::color_space::scrgb
         ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     auto* estimator_commands = slot->list;
     renodx::utils::directx::NativeFromReShadeProxy(&estimator_commands);
-    temporal_backend::FrameDx12 source_frame{.commands = estimator_commands, .color = backbuffer,
-        .color_state = target.output_state, .color_space = color_space,
+    temporal_backend::FrameDx12 source_frame{.commands = estimator_commands, .color = estimator_color,
+        .color_state = mixed ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : target.output_state, .color_space = color_space,
         .source_generation = source_generation, .source_sequence = source_sequence,
         .slot = static_cast<uint32_t>(slot - present_ring.slots),
         .reset = target.temporal_reset,
@@ -7245,13 +7268,16 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(target.ordinary_attempt.owner));
     const bool same_attempt = target.ordinary_attempt && owner != ordinary_present_attempts.end()
         && owner->second.attempt == target.ordinary_attempt;
-    // A failed early guide capture does not make the edited image a scene
-    // source. Both the queued and inline estimators would read this image.
-    const bool allow_source = !target.temporal_fg_consumer || !same_attempt || owner->second.AllowsGuideSource(source_frame);
-    const bool ordered_source = !base_frame && queue != nullptr && same_attempt
+    // The actual SR fields can still be normalized after effects. Estimation
+    // requires either the exact earlier mixed scene or an unedited source.
+    const bool allow_estimate_source = mixed || !same_attempt || owner->second.AllowsSceneEstimation();
+    const bool normalize_only = native_only || !allow_estimate_source;
+    const temporal_backend::client::GuideSubmission::NativeStates shader_read_states;
+    const bool ordered_source = !mixed && !base_frame && queue != nullptr && same_attempt
         && owner->second.pre_effects_full_color && owner->second.backbuffer == backbuffer_identity
         && owner->second.queue == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue));
-    if (allow_source && depth_policy.has_value() && ordered_source) {
+    if ((allow_estimate_source || source_frame.native_motion || source_frame.native_depth)
+        && depth_policy.has_value() && ordered_source) {
       // Finish the source writer's turn before queuing model work. The
       // NR list is still private and contains no Evaluate at this point.
       queue->flush_immediate_command_list();
@@ -7269,7 +7295,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.temporal_nr_guides,
               nullptr, 0, nullptr, nvof, target.temporal_xefg_camera && !separate_flow ? &kStandaloneCameraShader : nullptr,
               nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy,
-              false, false, native_only, nullptr, nullptr, false, depth_input)) {
+              false, false, normalize_only, normalize_only ? &shader_read_states : nullptr,
+              nullptr, false, depth_input)) {
         depth_turn.Release();
         if (depth_input) {
           if (stream.ordinary_depth_owner) stream.PublishOrdinaryDepth12(stream.temporal_nr_guides);
@@ -7296,7 +7323,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       if (native_guides_match && read_point) {
         guides->standalone_readers.emplace_back(std::move(read_point.fence), read_point.value);
       }
-    } else if (allow_source && estimation && !separate_flow) {
+    } else if (allow_estimate_source && estimation && !separate_flow) {
       // The SDK and its asynchronous worker use the native device. ReShade's
       // application face remains the authority for the existing NR runtime.
       const auto analysis_source = temporal_backend::AnalysisSourceExtent(
@@ -8893,8 +8920,8 @@ inline bool ProcessMixedPresentPredecessor(ID3D12GraphicsCommandList* list,
   // Capture after A on its actual list. This marker proves submission of A
   // and its guides together; it does not claim the GPU has finished them.
   const auto before = present_capture_serial;
-  CapturePresentGuides(list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+  CapturePresentGuides12(list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true, false, false, nullptr, &recording);
   if (present_capture_serial != before) target->mixed_capture = present_capture_serial;
   target->mixed_history_epoch = history_reset_epoch.load();
   mixed_present_status = target->mixed_capture != 0 ? "predecessor_recorded_not_submission_proof" : "guides_unavailable";
@@ -8974,8 +9001,7 @@ inline bool RunMixedPresent(ID3D12CommandQueue* queue, reshade::api::command_que
   for (auto& set : present_guide_sets) {
     if (set.serial == serial && set.mixed_predecessor && set.source_handle == handle) guides = &set;
   }
-  if (guides == nullptr || guides->motion == nullptr
-      || guides->captured_at != stream.mixed_source_tick || guides->completed_multiple_queues) {
+  if (guides == nullptr || guides->captured_at != stream.mixed_source_tick || guides->completed_multiple_queues) {
     return reject("guide_contract_or_sequence_changed");
   }
   FenceRef own_fence;
@@ -9054,6 +9080,11 @@ inline bool RunMixedPresent(ID3D12CommandQueue* queue, reshade::api::command_que
   target.diagnostic_source_feature = guides->contract.source_feature;
   target.scene_motion = selected.motion;
   target.scene_depth = selected.depth;
+  target.scene_force_flow = PreferEstimatedMotion();
+  target.temporal_source_generation = stream.mixed_source_generation;
+  target.temporal_source_sequence = present_generation;
+  target.temporal_reset |= contract.frame_reset != 0;
+  target.temporal_native_current = true;
   target.temporal_native_motion = scene_feed::Native(selected.motion);
   target.temporal_native_depth = scene_feed::Native(selected.depth);
   target.pass_transfer_strength[0] = target.pass_transfer_strength[1];

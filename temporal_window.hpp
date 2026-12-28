@@ -2970,10 +2970,11 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         : ResolveSceneDepth12(stream, native_queue, frame);
     if (frame.native_depth) frame.native_depth_inverted = observed_depth.source.reversed;
   }
-  // A private reader can preserve just one SR component. Estimate the missing
-  // one before earlier effects in the user's list can change the source color.
-  if (turn == StandaloneSourceTurn::NORMAL && owner != ordinary_present_attempts.end()
-      && owner->second.attempt == application_attempt && !owner->second.AllowsGuideSource(frame)) return;
+  // A partial SDK read remains usable after effects, but the edited color
+  // cannot supply a missing motion field.
+  const bool edited_scene = turn == StandaloneSourceTurn::NORMAL && owner != ordinary_present_attempts.end()
+      && owner->second.attempt == application_attempt && !owner->second.AllowsSceneEstimation();
+  if (edited_scene && !frame.native_motion && !frame.native_depth) return;
   const bool partial_native = (frame.native_motion != nullptr) != (frame.native_depth != nullptr);
   if (early_guides && !video_guides && !native_only && xefg && !virtual_view && !partial_native && !sl_tags
       && enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent) return;
@@ -3253,13 +3254,14 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
             nullptr, 0, RequestedTemporalNvof(), RequestedAmdAnalysisSettings(), RequestedTemporalDepthPolicy())) return true;
     const bool supplied_motion = sl_tags && frame.native_motion
         && (!frame.motion_includes_jitter || frame.native_jitter_known);
+    const temporal_backend::client::GuideSubmission::NativeStates shader_read_states;
     const bool submitted = stream.standalone_submission.Submit(native_queue, frame,
         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
         nullptr, 0, nullptr, supplied_motion ? temporal_backend::NvofOptionDx12{} : RequestedTemporalNvof(),
         (xefg && !virtual_view && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point,
-        false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only,
-        nullptr, nullptr, false, confirmed_scene_depth, video_nr);
+        false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only || edited_scene,
+        edited_scene ? &shader_read_states : nullptr, nullptr, false, confirmed_scene_depth, video_nr);
     depth_turn.Release();
     if (sl_tags && read_point) {
       FinishApplicationTagsDx12(*sl_tags, frame, native_guides, depth_supplied, stream.application_output, read_point,
