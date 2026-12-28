@@ -418,6 +418,14 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   bool engine_layout = false;
   bool needs_motion = false;
   uint64_t generation = 0, scene_generation = 0;
+  // Only recheck the view on a collision or failed decode. The same UE4
+  // shader also runs on subviews with a separate history and output UAV.
+  const auto other_view = [&](const internal::Stream* current) noexcept {
+    if (!known || !engine_layout || !current || current->audit || current->fields.layout
+        || current->fields.output_id == pass.outputs[0].id) return false;
+    ue4::Fields view;
+    return !ue4::ReadView(pass, resources, &view);
+  };
   {
     std::unique_lock lock(window.mutex);
     if (!window.Current() || window.context != context || window.epoch != pass.frame.epoch || window.sequence != pass.frame.sequence) {
@@ -432,6 +440,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     needs_motion = window.needs_motion;
     if (!known && engine_layout) ++window.counts.engine_matches;
     ++window.counts.matches;
+    if (window.seen && other_view(window.stream)) return false;
     stream.reset(std::exchange(window.stream, nullptr));
     if (window.seen) {
       ++window.counts.ambiguous;
@@ -557,12 +566,19 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto decode_us = (output_framerate::NowNs() - decode_start) / 1000;
   uint64_t evaluate_us = 0, write_us = 0;
-  if (!decoded) {
-    std::unique_lock lock(window.mutex);
-    window.counts.decode_us += decode_us;
-  }
 #endif
-  if (!decoded) return false;
+  if (!decoded) {
+    const bool preserve = other_view(stream.get());
+    std::unique_lock lock(window.mutex);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    window.counts.decode_us += decode_us;
+#endif
+    if (preserve && window.generation == generation && window.Current()) {
+      window.stream = stream.release();
+      window.seen = false;
+    }
+    return false;
+  }
   const auto& previous = stream->fields;
   // b0 still establishes the current raster phase, cut flag and history
   // scale when the game uploads b1 through a write-only mapping. A known

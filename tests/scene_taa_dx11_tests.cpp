@@ -425,8 +425,29 @@ int main() try {
   advance();
   observe(false);
   Check(!calls, "first takeover frame learns history");
+  scene::ue4::test::Fixture auxiliary;
+  Check(auxiliary.Setup(immediate.Get()), "independent cropped UE4 target");
+  const float origin = 1.f;
+  std::memcpy(auxiliary.resources.globals.data() + 24 * 16, &origin, sizeof(origin));
+  const auto cropped = [&](uint32_t index) {
+    auto& other = auxiliary.pass;
+    other.frame = pass.frame;
+    other.qpc = pass.qpc + (index < pass.index ? -1 : 1);
+    other.index = index;
+    auxiliary.Bind();
+    scene::ue4::Fields fields;
+    Check(other.outputs[0].id != pass.outputs[0].id && scene::ue4::Matches(other)
+          && !scene::ue4::ReadView(other, auxiliary.resources, &fields)
+          && !scene::OnPass(immediate.Get(), other, auxiliary.resources),
+          "matching shader on a separate cropped view stays with the game");
+    fixture.Bind();
+  };
   advance();
+  pass.index = 2;
+  cropped(1);
   observe(true);
+  cropped(3);
+  pass.index = 1;
   Check(calls == 1 && reset && private_request
         && scene::Read(immediate.Get(), 3, 1, &delivered, &continuous) && delivered && continuous,
         "isolated DLAA request and initial reset");
@@ -577,6 +598,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
   fixture.UseGpuView();
   advance();
   observe(true, red());
+  cropped(2);
   Check(read() && !delivered && continuous && calls == 7 && reset && private_request
         && scene::Snapshot().commits == counts.commits + 1, "GPU submission alone never counts as delivery");
   receipt(pass.frame.sequence, true);
