@@ -14,7 +14,7 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kTh[] = {
     {"Source compatibility (experimental)", "ความเข้ากันได้ของต้นทาง (ทดลอง)"},
     {"Game settings are saved for the next launch.", "บันทึกการตั้งค่าเกมสำหรับการเปิดเกมครั้งถัดไป"},
-    {"With Scene Feed on, NR, SR and frame generation can use game depth as needed. Auto prefers FP16.", "เมื่อเปิด Scene Feed ระบบ NR, SR และการสร้างเฟรมจะใช้ความลึกจากเกมได้ตามต้องการ โหมดอัตโนมัติเลือก FP16 ก่อน"},
+    {"NR, SR and frame generation can use game depth even with Scene Feed off. Auto prefers FP16.", "NR, SR และการสร้างเฟรมใช้ความลึกจากเกมได้แม้ปิด Scene Feed โหมดอัตโนมัติเลือก FP16 ก่อน"},
     {"Preserve source resolution", "รักษาความละเอียดต้นทาง"},
     {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "คงความละเอียดเรนเดอร์ที่ต่ำกว่าของเกมไว้เมื่อบังคับเต็มจอไร้ขอบ หากทำได้"},
     {"Game queue limit (frames)", "ขีดจำกัดคิวเกม (เฟรม)"},

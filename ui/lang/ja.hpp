@@ -14,7 +14,7 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kJa[] = {
     {"Source compatibility (experimental)", "ソース互換設定（実験的）"},
     {"Game settings are saved for the next launch.", "ゲームの設定は保存され、次回起動時に適用されます。"},
-    {"With Scene Feed on, NR, SR and frame generation can use game depth as needed. Auto prefers FP16.", "Scene Feed がオンのとき、NR、SR、フレーム生成は必要に応じてゲームの深度を使用できます。自動では FP16 を優先します。"},
+    {"NR, SR and frame generation can use game depth even with Scene Feed off. Auto prefers FP16.", "Scene Feed がオフでも、NR、SR、フレーム生成でゲームの深度を使用できます。自動では FP16 を優先します。"},
     {"Preserve source resolution", "ソース解像度を維持"},
     {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "ボーダーレス全画面を強制するとき、可能な限りゲームの低い描画解像度を維持します。"},
     {"Game queue limit (frames)", "ゲームのキュー上限（フレーム）"},

@@ -14,7 +14,7 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kKo[] = {
     {"Source compatibility (experimental)", "소스 호환성 (실험적)"},
     {"Game settings are saved for the next launch.", "게임 설정은 저장되며 다음 실행 시 적용됩니다."},
-    {"With Scene Feed on, NR, SR and frame generation can use game depth as needed. Auto prefers FP16.", "Scene Feed를 켜면 NR, SR, 프레임 생성에 필요할 때 게임 깊이를 사용할 수 있습니다. 자동은 FP16을 우선합니다."},
+    {"NR, SR and frame generation can use game depth even with Scene Feed off. Auto prefers FP16.", "Scene Feed를 꺼도 NR, SR, 프레임 생성에 게임 깊이를 사용할 수 있습니다. 자동은 FP16을 우선합니다."},
     {"Preserve source resolution", "소스 해상도 유지"},
     {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "테두리 없는 전체 화면을 강제할 때 가능한 한 게임의 낮은 렌더링 해상도를 유지합니다."},
     {"Game queue limit (frames)", "게임 대기열 제한 (프레임)"},

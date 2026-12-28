@@ -14,7 +14,7 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kZhHant[] = {
     {"Source compatibility (experimental)", "來源端相容選項（實驗性）"},
     {"Game settings are saved for the next launch.", "變更儲存在遊戲設定中，下次啟動生效。"},
-    {"With Scene Feed on, NR, SR and frame generation can use game depth as needed. Auto prefers FP16.", "開啟場景輸入（Scene Feed）後，NR、超解析度和補幀可依需要使用遊戲深度。自動模式優先使用 FP16。"},
+    {"NR, SR and frame generation can use game depth even with Scene Feed off. Auto prefers FP16.", "即使關閉場景輸入（Scene Feed），NR、超解析度和補幀仍可使用遊戲深度。自動模式優先使用 FP16。"},
     {"Preserve source resolution", "保留遊戲渲染解析度"},
     {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "強制無邊框全螢幕時，盡可能保留遊戲較低的渲染解析度。"},
     {"Game queue limit (frames)", "遊戲佇列上限（影格）"},

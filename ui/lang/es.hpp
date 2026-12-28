@@ -14,7 +14,7 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kEs[] = {
     {"Source compatibility (experimental)", "Compatibilidad de origen (experimental)"},
     {"Game settings are saved for the next launch.", "Los ajustes del juego se guardan para el próximo inicio."},
-    {"With Scene Feed on, NR, SR and frame generation can use game depth as needed. Auto prefers FP16.", "Con Scene Feed activo, NR, SR y la generación de fotogramas pueden usar la profundidad del juego cuando la necesiten. Auto prioriza FP16."},
+    {"NR, SR and frame generation can use game depth even with Scene Feed off. Auto prefers FP16.", "NR, SR y la generación de fotogramas pueden usar la profundidad del juego incluso con Scene Feed desactivado. Auto prioriza FP16."},
     {"Preserve source resolution", "Conservar resolución de origen"},
     {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "Conserva, si es posible, la resolución de renderizado inferior del juego al forzar pantalla completa sin bordes."},
     {"Game queue limit (frames)", "Límite de cola del juego (fotogramas)"},
