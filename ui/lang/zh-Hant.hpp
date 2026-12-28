@@ -3026,6 +3026,13 @@ inline constexpr Translation kZhHant[] = {
     {"Near = 0", "近端 = 0"},
     {"Reset history", "重設歷史"},
     {"Camera", "相機"},
+    {"On + Boost", "開＋增強"},
+    {"Game mode", "遊戲模式"},
+    {"Nexus mode", "Nexus 模式"},
+    {"Reflex Boost", "Reflex 增強"},
+    {"Private Streamline pacing keeps Reflex enabled. Boost is optional; game-owned Reflex settings are preserved.", "獨立 Streamline 排幀保持 Reflex 開啟。增強可選；保留遊戲自己的 Reflex 設定。"},
+    {"Boost not applied; Reflex remains On.", "增強未生效；Reflex 保持開啟。"},
+    {"Intel XeLL", "Intel XeLL"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

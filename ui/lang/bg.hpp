@@ -3025,6 +3025,13 @@ inline constexpr Translation kBg[] = {
     {"Near = 0", "Близо = 0"},
     {"Reset history", "Нулиране на историята"},
     {"Camera", "Камера"},
+    {"On + Boost", "Вкл. + Boost"},
+    {"Game mode", "Режим на играта"},
+    {"Nexus mode", "Режим Nexus"},
+    {"Reflex Boost", "Reflex Boost"},
+    {"Private Streamline pacing keeps Reflex enabled. Boost is optional; game-owned Reflex settings are preserved.", "Самостоятелният Streamline поддържа Reflex включен. Boost е по избор; настройките на играта се запазват."},
+    {"Boost not applied; Reflex remains On.", "Boost не е приложен; Reflex остава включен."},
+    {"Intel XeLL", "Intel XeLL"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

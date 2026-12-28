@@ -3025,6 +3025,13 @@ inline constexpr Translation kJa[] = {
     {"Near = 0", "近端 = 0"},
     {"Reset history", "履歴リセット"},
     {"Camera", "カメラ"},
+    {"On + Boost", "オン＋ブースト"},
+    {"Game mode", "ゲームのモード"},
+    {"Nexus mode", "Nexus のモード"},
+    {"Reflex Boost", "Reflex ブースト"},
+    {"Private Streamline pacing keeps Reflex enabled. Boost is optional; game-owned Reflex settings are preserved.", "独立 Streamline は Reflex を有効に保ちます。ブーストは任意で、ゲーム側の設定は維持されます。"},
+    {"Boost not applied; Reflex remains On.", "ブースト未適用、Reflex はオンのままです。"},
+    {"Intel XeLL", "Intel XeLL"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

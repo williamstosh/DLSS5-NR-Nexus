@@ -3025,6 +3025,13 @@ inline constexpr Translation kEs[] = {
     {"Near = 0", "Cerca = 0"},
     {"Reset history", "Reiniciar historial"},
     {"Camera", "Cámara"},
+    {"On + Boost", "Activado + Boost"},
+    {"Game mode", "Modo del juego"},
+    {"Nexus mode", "Modo de Nexus"},
+    {"Reflex Boost", "Reflex Boost"},
+    {"Private Streamline pacing keeps Reflex enabled. Boost is optional; game-owned Reflex settings are preserved.", "El ritmo de Streamline privado mantiene Reflex activo. Boost es opcional y se conservan los ajustes del juego."},
+    {"Boost not applied; Reflex remains On.", "Boost no aplicado; Reflex sigue activado."},
+    {"Intel XeLL", "Intel XeLL"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

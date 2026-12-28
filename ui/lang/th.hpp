@@ -3025,6 +3025,13 @@ inline constexpr Translation kTh[] = {
     {"Near = 0", "ใกล้ = 0"},
     {"Reset history", "รีเซ็ตประวัติ"},
     {"Camera", "กล้อง"},
+    {"On + Boost", "เปิด + Boost"},
+    {"Game mode", "โหมดของเกม"},
+    {"Nexus mode", "โหมด Nexus"},
+    {"Reflex Boost", "Reflex Boost"},
+    {"Private Streamline pacing keeps Reflex enabled. Boost is optional; game-owned Reflex settings are preserved.", "Streamline แบบอิสระจะเปิด Reflex ไว้ Boost เป็นตัวเลือก และคงการตั้งค่าของเกม"},
+    {"Boost not applied; Reflex remains On.", "ไม่ได้ใช้ Boost แต่ Reflex ยังคงเปิดอยู่"},
+    {"Intel XeLL", "Intel XeLL"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

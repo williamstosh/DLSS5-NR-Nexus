@@ -3025,6 +3025,13 @@ inline constexpr Translation kTr[] = {
     {"Near = 0", "Yakın = 0"},
     {"Reset history", "Geçmişi sıfırla"},
     {"Camera", "Kamera"},
+    {"On + Boost", "Açık + Boost"},
+    {"Game mode", "Oyun modu"},
+    {"Nexus mode", "Nexus modu"},
+    {"Reflex Boost", "Reflex Boost"},
+    {"Private Streamline pacing keeps Reflex enabled. Boost is optional; game-owned Reflex settings are preserved.", "Bağımsız Streamline, Reflex açık tutar. Boost isteğe bağlıdır; oyun ayarları korunur."},
+    {"Boost not applied; Reflex remains On.", "Boost uygulanmadı; Reflex açık kalır."},
+    {"Intel XeLL", "Intel XeLL"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -3025,6 +3025,13 @@ inline constexpr Translation kKo[] = {
     {"Near = 0", "근거리 = 0"},
     {"Reset history", "기록 초기화"},
     {"Camera", "카메라"},
+    {"On + Boost", "켜기 + 부스트"},
+    {"Game mode", "게임 모드"},
+    {"Nexus mode", "Nexus 모드"},
+    {"Reflex Boost", "Reflex 부스트"},
+    {"Private Streamline pacing keeps Reflex enabled. Boost is optional; game-owned Reflex settings are preserved.", "독립 Streamline 페이싱은 Reflex를 유지합니다. 부스트는 선택 사항이며 게임의 설정은 보존됩니다."},
+    {"Boost not applied; Reflex remains On.", "부스트 미적용, Reflex는 켜져 있습니다."},
+    {"Intel XeLL", "Intel XeLL"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
