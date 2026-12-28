@@ -5,6 +5,7 @@ param(
     [string]$VulkanIncludeDirectory,
     [switch]$LargeAddressAware,
     [switch]$VulkanSceneFields,
+    [switch]$VulkanDepthCamera,
     [string]$ToolRoot = (Join-Path $PSScriptRoot '../../.local/shader-tools')
 )
 
@@ -39,15 +40,22 @@ try {
     Register-TestDisposable $output $textHeader
     [IO.File]::WriteAllText($textHeader, 'R"SCENE(' + [IO.File]::ReadAllText($source) + ')SCENE"', [Text.Encoding]::UTF8)
     $shaderArgs = @("/I$output")
+    # Keep the regular source fixture independent of a shader toolchain.
+    $shaders = @()
     if ($VulkanSceneFields) {
-        # Keep the regular source fixture independent of a shader toolchain.
+        $shaders += @{ name = 'scene_fields'; source = $source; stage = 'fragment' }
+    }
+    if ($VulkanDepthCamera) {
+        $shaders += @{ name = 'depth_camera'; source = Join-Path $PSScriptRoot 'source_depth_camera.vert.slang'; stage = 'vertex' }
+    }
+    foreach ($shader in $shaders) {
         $slang = (Resolve-Path -LiteralPath (Join-Path $ToolRoot 'slangc.exe')).Path
-        $binary = Join-Path $output 'scene_fields.spv'
-        $header = Join-Path $output 'scene_fields_spv.inc'
+        $binary = Join-Path $output ($shader.name + '.spv')
+        $header = Join-Path $output ($shader.name + '_spv.inc')
         Register-TestDisposable $output $binary
         Register-TestDisposable $output $header
-        & $slang $source -stage fragment -O3 -g0 -entry main -Wno-30056 -Wno-15205 -target spirv -o $binary | Out-Host
-        if ($LASTEXITCODE) { throw 'Vulkan scene fragment shader compilation failed.' }
+        & $slang $shader.source -stage $shader.stage -O3 -g0 -entry main -Wno-30056 -Wno-15205 -target spirv -o $binary | Out-Host
+        if ($LASTEXITCODE) { throw "Vulkan $($shader.name) shader compilation failed." }
         $bytes = [IO.File]::ReadAllBytes($binary)
         if ($bytes.Length -lt 20 -or $bytes.Length % 4 -or [BitConverter]::ToUInt32($bytes, 0) -ne 0x07230203) {
             throw 'Invalid SPIR-V for the Vulkan source.'
@@ -55,7 +63,7 @@ try {
         $words = [uint32[]]::new($bytes.Length / 4)
         [Buffer]::BlockCopy($bytes, 0, $words, 0, $bytes.Length)
         [IO.File]::WriteAllText($header, ($words -join "u,`n") + 'u', [Text.Encoding]::ASCII)
-        $shaderArgs += '/DNR_TEST_VULKAN_SCENE_FIELDS'
+        $shaderArgs += '/DNR_TEST_VULKAN_' + $shader.name.ToUpperInvariant()
     }
     $arguments = $shaderArgs + @(
         '/nologo','/std:c++20','/EHsc','/W3','/WX','/utf-8','/O2','/MT',

@@ -16,6 +16,12 @@ class VulkanDepthScene : public DepthScene {
   explicit VulkanDepthScene(vk::VulkanContext& gpu) : gpu_(gpu) {}
   ~VulkanDepthScene() { Reset(); }
 
+  struct CameraInput {
+    Camera matrices;
+    std::array<float, 4> foreground;
+  };
+  static_assert(sizeof(CameraInput) == 144);
+
   void Reset() {
     bound = false;
     if (!image_) return;
@@ -33,12 +39,20 @@ class VulkanDepthScene : public DepthScene {
     }
     gpu_.DeviceProc<PFN_vkDestroyPipeline>("vkDestroyPipeline")(gpu_.device, std::exchange(pipeline_, VK_NULL_HANDLE), nullptr);
     gpu_.DeviceProc<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(gpu_.device, std::exchange(layout_, VK_NULL_HANDLE), nullptr);
+    if (camera_layout_) {
+      gpu_.DeviceProc<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool")(
+          gpu_.device, std::exchange(camera_pool_, VK_NULL_HANDLE), nullptr);
+      gpu_.DeviceProc<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(
+          gpu_.device, std::exchange(camera_layout_, VK_NULL_HANDLE), nullptr);
+      camera_set_ = VK_NULL_HANDLE;
+    }
     gpu_.DeviceProc<PFN_vkDestroyRenderPass>("vkDestroyRenderPass")(gpu_.device, std::exchange(pass_, VK_NULL_HANDLE), nullptr);
     gpu_.DeviceProc<PFN_vkDestroyImage>("vkDestroyImage")(gpu_.device, std::exchange(image_, VK_NULL_HANDLE), nullptr);
     gpu_.DeviceProc<PFN_vkFreeMemory>("vkFreeMemory")(gpu_.device, std::exchange(memory_, VK_NULL_HANDLE), nullptr);
   }
 
-  void Create(Size size, VkFormat color_format, std::span<const VkImage> colors, bool reversed, bool fields) {
+  void Create(Size size, VkFormat color_format, std::span<const VkImage> colors, bool reversed, bool fields, VkBuffer camera) {
+    Check(!camera || !CameraVertex().empty(), "Build the source fixture with -VulkanDepthCamera for --api vk --depth-camera");
     Check(!fields || !Fragment().empty(), "Build the source fixture with -VulkanSceneFields for --api vk --scene-fields");
     constexpr VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
     CreateImage(size, depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, image_, memory_);
@@ -48,6 +62,7 @@ class VulkanDepthScene : public DepthScene {
     }
     depth_view_ = CreateView(image_, depth_format, VK_IMAGE_ASPECT_DEPTH_BIT);
     CreatePass(color_format, depth_format);
+    if (camera) CreateCamera(camera);
     CreatePipeline(reversed);
     color_views_.reserve(colors.size());
     framebuffers_.reserve(colors.size());
@@ -77,6 +92,10 @@ class VulkanDepthScene : public DepthScene {
     };
     gpu_.DeviceProc<PFN_vkCmdBeginRenderPass>("vkCmdBeginRenderPass")(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
     gpu_.DeviceProc<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+    if (camera_set_) {
+      gpu_.DeviceProc<PFN_vkCmdBindDescriptorSets>("vkCmdBindDescriptorSets")(
+          cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &camera_set_, 0, nullptr);
+    }
     if (motion_) {
       const auto previous = Pattern::Foreground(size, pan ? pan - 1 : 0);
       const Push push{size.width, size.height, pan, box.left, previous.left, (pan && consecutive) ? 1u : 0u};
@@ -88,33 +107,75 @@ class VulkanDepthScene : public DepthScene {
     const auto draw = gpu_.DeviceProc<PFN_vkCmdDraw>("vkCmdDraw");
     VkViewport viewport{
         0.f, 0.f, static_cast<float>(size.width), static_cast<float>(size.height),
-        static_cast<float>(schedule.FarDepth()), 1.f,
+        camera_set_ ? 0.f : static_cast<float>(schedule.FarDepth()), 1.f,
     };
     set_viewport(cmd, 0, 1, &viewport);
 
-    // Each draw writes a disjoint band of the background. Together with the
-    // foreground draw this forms a full-size scene for the native attachment observer.
-    constexpr uint32_t bands = 11;
+    // Each draw covers a disjoint band. With a camera both objects use
+    // the projection in each band; otherwise the foreground is drawn last.
+    const uint32_t bands = camera_set_ ? 12u : 11u;
     for (uint32_t band = 0; band < bands; ++band) {
       const uint32_t top = size.height * band / bands;
       const uint32_t bottom = size.height * (band + 1) / bands;
       const VkRect2D scissor{{0, static_cast<int32_t>(top)}, {size.width, bottom - top}};
       set_scissor(cmd, 0, 1, &scissor);
-      draw(cmd, 3, 1, 0, 0);
+      if (camera_set_) draw(cmd, 4, 2, 0, 0);
+      else draw(cmd, 3, 1, 0, 0);
     }
 
-    viewport.minDepth = static_cast<float>(schedule.NearDepth());
-    set_viewport(cmd, 0, 1, &viewport);
-    const VkRect2D foreground{
-        {static_cast<int32_t>(box.left), static_cast<int32_t>(box.top)},
-        {box.right - box.left, box.bottom - box.top},
-    };
-    set_scissor(cmd, 0, 1, &foreground);
-    draw(cmd, 3, 1, 0, 0);
+    if (!camera_set_) {
+      viewport.minDepth = static_cast<float>(schedule.NearDepth());
+      set_viewport(cmd, 0, 1, &viewport);
+      const VkRect2D foreground{
+          {static_cast<int32_t>(box.left), static_cast<int32_t>(box.top)},
+          {box.right - box.left, box.bottom - box.top},
+      };
+      set_scissor(cmd, 0, 1, &foreground);
+      draw(cmd, 3, 1, 0, 0);
+    }
     gpu_.DeviceProc<PFN_vkCmdEndRenderPass>("vkCmdEndRenderPass")(cmd);
   }
 
  private:
+  static std::span<const uint32_t> CameraVertex() {
+#if defined(NR_TEST_VULKAN_DEPTH_CAMERA)
+    static constexpr uint32_t code[]{
+#include "depth_camera_spv.inc"
+    };
+    return code;
+#else
+    return {};
+#endif
+  }
+
+  void CreateCamera(VkBuffer upload) {
+    constexpr auto type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    const VkDescriptorSetLayoutBinding binding{0, type, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    const VkDescriptorSetLayoutCreateInfo layout{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding,
+    };
+    vk::Require(gpu_.DeviceProc<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(
+                    gpu_.device, &layout, nullptr, &camera_layout_), "camera descriptor layout");
+    const VkDescriptorPoolSize capacity{type, 1};
+    const VkDescriptorPoolCreateInfo pool{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &capacity,
+    };
+    vk::Require(gpu_.DeviceProc<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(
+                    gpu_.device, &pool, nullptr, &camera_pool_), "camera descriptor pool");
+    const VkDescriptorSetAllocateInfo allocate{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = camera_pool_,
+        .descriptorSetCount = 1, .pSetLayouts = &camera_layout_,
+    };
+    vk::Require(gpu_.DeviceProc<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets")(
+                    gpu_.device, &allocate, &camera_set_), "camera descriptor set");
+    const VkDescriptorBufferInfo buffer{upload, 0, sizeof(CameraInput)};
+    const VkWriteDescriptorSet write{
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = camera_set_,
+        .descriptorCount = 1, .descriptorType = type, .pBufferInfo = &buffer,
+    };
+    gpu_.DeviceProc<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(gpu_.device, 1, &write, 0, nullptr);
+  }
+
   static std::span<const uint32_t> Fragment() {
 #if defined(NR_TEST_VULKAN_SCENE_FIELDS)
     static constexpr uint32_t code[]{
@@ -216,12 +277,14 @@ class VulkanDepthScene : public DepthScene {
         0x0000001f, 0x00000020, 0x0000000f, 0x0000000d, 0x0003003e, 0x00000003, 0x00000021, 0x000100fd,
         0x00010038,
     };
+    const auto program = camera_set_ ? CameraVertex() : std::span<const uint32_t>(vertex);
     const VkShaderModuleCreateInfo shader{
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof(vertex), .pCode = vertex.data(),
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = program.size_bytes(), .pCode = program.data(),
     };
     const VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
     const VkPipelineLayoutCreateInfo layout{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = camera_set_ ? 1u : 0u, .pSetLayouts = &camera_layout_,
         .pushConstantRangeCount = motion_ ? 1u : 0u, .pPushConstantRanges = &range,
     };
     vk::Require(gpu_.DeviceProc<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(gpu_.device, &layout, nullptr, &layout_), "scene layout");
@@ -248,7 +311,8 @@ class VulkanDepthScene : public DepthScene {
     };
     const VkPipelineVertexInputStateCreateInfo vertex_input{.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     const VkPipelineInputAssemblyStateCreateInfo assembly{
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = camera_set_ ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
     };
     const VkPipelineViewportStateCreateInfo viewport{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1,
@@ -298,6 +362,9 @@ class VulkanDepthScene : public DepthScene {
   static constexpr VkFormat MOTION_FORMAT = VK_FORMAT_R16G16_SFLOAT;
   struct Push { uint32_t width, height, pan, left, previous_left, moving; };
   vk::VulkanContext& gpu_;
+  VkDescriptorSetLayout camera_layout_ = VK_NULL_HANDLE;
+  VkDescriptorPool camera_pool_ = VK_NULL_HANDLE;
+  VkDescriptorSet camera_set_ = VK_NULL_HANDLE;
   VkImage motion_ = VK_NULL_HANDLE;
   VkDeviceMemory motion_memory_ = VK_NULL_HANDLE;
   VkImageView motion_view_ = VK_NULL_HANDLE;

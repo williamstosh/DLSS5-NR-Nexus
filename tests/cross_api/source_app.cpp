@@ -728,9 +728,9 @@ int RunSource(int argc, wchar_t** argv) {
     const bool single_depth = depth9 || depth_gl || api == L"dx12" || api == L"vk";
     Check(!depth.enabled || ((dx10 || api == L"dx11" || single_depth) && !switch_at && abrupt_at == UINT32_MAX),
           "--depth-scene requires a single supported source and a clean exit");
-    Check(!depth.camera || (depth.enabled && (dx10 || api == L"dx11" || api == L"dx12")
+    Check(!depth.camera || (depth.enabled && (dx10 || api == L"dx11" || api == L"dx12" || api == L"vk")
                             && signal == Signal::SDR8 && !depth.complementary),
-          "--depth-camera requires DX10/10.1, DX11 or DX12 --depth-scene with the moving SDR8 pattern");
+          "--depth-camera requires DX10/10.1, DX11, DX12 or Vulkan --depth-scene with the moving SDR8 pattern");
     Check(!depth.samples || (depth.enabled && (dx10 || (single_depth && depth.samples == 1))),
           "this source supports only its own depth sample counts");
     Check(!depth.reversed || (depth.enabled && (dx10 || single_depth)),

@@ -63,7 +63,7 @@ try {
                        @{ Api='dx10'; DepthScene=$true; DepthClearBeforePresent=$true },
                        @{ Api='dx10.1'; DepthScene=$true; DepthViewportMax=0.98 },
                        @{ Api='dx10.1'; DepthScene=$true; DepthGapAt=3; DepthGapFrames=2; DepthGapAction='swap-state' },
-                       @{ Api='vk'; DepthScene=$true; DepthCamera=$true }, @{ Api='gl'; SourceDepthDX10=1 },
+                       @{ Api='dx9ex'; DepthScene=$true; DepthCamera=$true }, @{ Api='gl'; SourceDepthDX10=1 },
                        @{ SourceDepthDX10=1 }, @{ DevControl=$true; DevDepthDX10=$true },
                        @{ DepthScene=$true; DepthReversed=$true }, @{ DepthScene=$true; DepthSamples=1 },
                        @{ SourceDepthDX11=3 }, @{ DevDepthDX11=$true }, @{ DevDepthDX11Gpu=$true },
@@ -139,7 +139,7 @@ try {
     if (($scene.arguments -join ' ') -cne '--depth-scene' -or $scene.source -match 'Depth') {
         throw 'Depth geometry without source depth must remain a control.'
     }
-    foreach ($apiName in 'dx10','dx10.1','dx11','dx12') {
+    foreach ($apiName in 'dx10','dx10.1','dx11','dx12','vk') {
         $camera = & $inspect -OutputDirectory $directory -Api $apiName -DepthScene -DepthCamera -DepthGapAt 3 -DepthGapFrames 2
         if (($camera.arguments -join ' ') -cne '--depth-scene --depth-camera --depth-gap-at 3 --depth-gap-frames 2' -or
                 $camera.source -match 'Depth|Camera') { throw 'Camera motion must only change the source scene.' }

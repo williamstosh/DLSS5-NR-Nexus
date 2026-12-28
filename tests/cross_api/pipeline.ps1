@@ -146,6 +146,7 @@ if (-not $Fixture) {
         Architecture = $(if ($arch32) {'x86'} else {'x64'})
         LargeAddressAware = $Architecture -eq 'x86-laa'
         VulkanSceneFields = $SceneFields -and $sourceApi -eq 'vk'
+        VulkanDepthCamera = $DepthCamera -and $sourceApi -eq 'vk'
     }
     $Fixture = & (Join-Path $PSScriptRoot 'source_build.ps1') @buildSource
 }
