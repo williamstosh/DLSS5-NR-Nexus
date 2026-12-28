@@ -40,6 +40,26 @@ namespace NexusSetup {
             Check(remove.Success&&remove.Status=="NotInstalled","actual uninstall "+remove.Reason);
             Check(Equal(before,Snapshot(dir)),"byte-identical baseline restored");
         }
+        static void TestPublishedUpgrade(NnmInstallService manager,string exe) {
+            string dir=Path.GetDirectoryName(exe),ini=Path.Combine(dir,"ReShade.ini");
+            var original="[RenoDX.DLSS5]\r\nNRIntensity=0.43\r\nNNMTestUnknown=retained\r\n";
+            File.WriteAllText(ini,original);var before=Snapshot(dir);
+            var oldPlan=manager.Plan(exe,"2.3.0");
+            Check(oldPlan.State=="NotInstalled"&&manager.Execute(oldPlan,"Install").Success,"published version installation before upgrade");
+            var installed=manager.Plan(exe,"2.3.0");
+            var oldHash=installed.Raw.Str("installedAddonSha256");
+            Check(installed.Raw.Str("installedVersion")=="2.3.0"&&oldHash.Length==64,"published version identity");
+            var candidate=manager.Plan(exe,version);
+            Check(candidate.State=="UpdateAvailable"&&candidate.Version==version,"explicit newer candidate is update available");
+            var upgraded=manager.Execute(candidate,"Update");
+            Check(upgraded.Success&&upgraded.Status=="Installed","actual cross-version update "+upgraded.Reason);
+            var after=manager.Plan(exe,version);
+            Check(after.Raw.Str("installedVersion")==version&&after.Raw.Str("installedAddonSha256").Length==64&&after.Raw.Str("installedAddonSha256")!=oldHash,"actual new addon version and digest");
+            var text=File.ReadAllText(ini);
+            Check(text.Contains("NRIntensity=0.43")&&text.Contains("NNMTestUnknown=retained"),"upgrade preserves existing settings and unknown keys");
+            var remove=manager.Execute(after,"Uninstall");
+            Check(remove.Success&&remove.Status=="NotInstalled"&&Equal(before,Snapshot(dir)),"cross-version uninstall restores original file hashes");
+        }
         static string Run(string shell,string script,string[] args,string temp,int expected) {
             var command=new[]{"-NoLogo","-NoProfile","-NonInteractive","-File",script}.Concat(args).Concat(new[]{"-Json"});
             var start=new ProcessStartInfo(shell,String.Join(" ",command.Select(GameManager.Quote))) {UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
@@ -88,7 +108,9 @@ namespace NexusSetup {
                 TestAmbiguous(manager,args);
                 var privateVulkan=new NnmInstallService(args[0],args[1],args[2],args[4]=="1",args[3],true);
                 Test(privateVulkan,Path.Combine(args[1],"native-vulkan","game.exe"),true,true);
-                if(args[4]=="1")RecoverNative(manager,args);Console.WriteLine("PASSED "+tests);return 0;
+                if(args[4]=="1")RecoverNative(manager,args);
+                if(version!="2.3.0")TestPublishedUpgrade(manager,Path.Combine(args[1],"native","game.exe"));
+                Console.WriteLine("PASSED "+tests);return 0;
             }catch(Exception e){Console.Error.WriteLine(e);return 1;}
         }
     }
