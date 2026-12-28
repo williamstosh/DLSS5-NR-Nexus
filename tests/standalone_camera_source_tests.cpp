@@ -1659,6 +1659,50 @@ void TestD12BorrowWatch() {
   draw(false, true, ::scene_feed::live_policy::kMinSceneDraws, OUTPUT + 1, true);
   const auto workload = seal();
   Check(workload && observe.BorrowDepth(*workload, 9, OUTPUT), "the normal offscreen picker remains available");
+  // The cross-API DX12 source uploads adjacent V and P at VS b1. A missing
+  // DWORD here is zero in the real matrix, but must not be manufactured.
+  constexpr camera::Matrix view{1, 0, 0, .5f, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  constexpr camera::Matrix projection{
+      .5625f, 0, .5f / 1280, 0, 0, 1, 0, 0, 0, 0, -.1f, .9f, 0, 0, 1, 0};
+  const auto roots = [&](bool complete) {
+    observe.BindLayout(LIST, ROOT_LAYOUT, 0, 0, true);
+    observe.PushConstants(LIST, 1, ROOT_LAYOUT, 3, 0, complete ? 8 : 7, view.data());
+    observe.PushConstants(LIST, 1, ROOT_LAYOUT, 3, 8, 8, view.data() + 8);
+    observe.PushConstants(LIST, 1, ROOT_LAYOUT, 3, 16, 16, projection.data());
+  };
+  std::array<double, 16> matrix{};
+  const std::array<double, 16> missing{};
+  const auto borrow = [&] {
+    const auto current = seal();
+    const auto source = current ? observe.BorrowDepth(*current, 9, OUTPUT, &matrix) : std::nullopt;
+    return source && source->reversed && observe.CurrentBorrow(*source);
+  };
+  begin();
+  roots(true);
+  draw(false, true, 1, OUTPUT, true);
+  const float later = 1.f;
+  observe.PushConstants(LIST, 1, ROOT_LAYOUT, 3, 3, 1, &later);
+  Check(borrow() && matrix[2] == 0 && matrix[3] == .28125 && matrix[10] == -.1f && matrix[11] == .9f
+            && matrix[14] == 1, "borrowed root camera is unjittered, in raw Z, and frozen at the forwarded draw");
+  begin();
+  roots(true);
+  draw(false, true, 3, OUTPUT, false);
+  observe.CloseList(LIST);
+  NativeBatch(&observe, SOURCE, true, NATIVE);
+  observe.ResetList(LIST);
+  roots(false);
+  draw(false, true, 1, OUTPUT, true);
+  Check(borrow() && matrix == missing, "second submitted clear cuts previous camera, incomplete roots preserve D");
+  begin();
+  roots(true);
+  observe.BindLayout(LIST, ROOT_LAYOUT + 1, 0, 0, true);
+  draw(false, true, 1, OUTPUT, true);
+  Check(borrow() && matrix == missing, "root layout replacement stops old values reaching the next draw");
+  begin();
+  draw(false, true, 1, OUTPUT, true);
+  roots(true);
+  observe.DepthDraw(NATIVE, false);
+  Check(borrow() && matrix == missing, "a predicated draw cannot supply the camera for a prior depth write");
   begin();
   draw(true, true, 1, OUTPUT, true);
   const auto changed = seal();

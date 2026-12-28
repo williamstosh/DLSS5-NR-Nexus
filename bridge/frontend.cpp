@@ -575,7 +575,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         name = "dx12";
         const auto* page = sink.State();
         const auto candidate = bridge::depth12::Present(queue, chain, sink.RequestedDepth() != bridge::DepthDemand::NONE,
-                                                       page ? page->route.generation : 0);
+                                                       page ? page->route.generation : 0, sink.RequestedCamera());
         accepted = sink.Submit12(reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native())),
             reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(buffer.handle)), D3D12_RESOURCE_STATE_PRESENT, 0,
             [&](bridge::Channel& channel, bridge::ScenePlaneExports& planes, ID3D12Device* device,
@@ -590,8 +590,10 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                   return {};
                 }
               }
-              return writer->Record(channel, planes, device, list, slot, demand, candidate.texture.Get(),
-                                    candidate.generation, candidate.reversed);
+              auto frame = writer->Record(channel, planes, device, list, slot, demand, candidate.texture.Get(),
+                                          candidate.generation, candidate.reversed);
+              if (frame.texture) frame.camera = candidate.camera;
+              return frame;
             });
         break;
       }

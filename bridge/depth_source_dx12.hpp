@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "depth_events_dx12.hpp"
+#include "scene_camera.hpp"
 
 namespace renodx::addons::dlss5::bridge::depth12 {
 
@@ -21,6 +22,7 @@ struct Candidate {
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   uint64_t generation = 0;
   bool reversed = false;
+  SceneProjection camera;
 
   explicit operator bool() const { return texture && submission.owns_lock(); }
 };
@@ -32,14 +34,16 @@ struct Interval {
   uint64_t route = 0, sequence = 0, token = 0, generation = 0;
   source::Viewport viewport;
   std::optional<source::Surface> candidate;
-  bool pending = false;
+  bool pending = false, camera = false;
 };
 inline Interval window;
+inline std::atomic_bool capture_roots{false};
 inline uint64_t serial = 0;
 
 // The bridge has exactly one selected output. This observer is local to
 // its source DLL and does not share state with the receiver or main add-on.
 inline bool Reset() noexcept {
+  capture_roots.store(false, std::memory_order_release);
   recording = false;
   owner = {};
   window = {};
@@ -51,14 +55,14 @@ inline void Begin(std::span<const uintptr_t> buffers) {
   window.pending = false;
   window.token = source::observer.Activate(owner, false);
   ++window.sequence;
-  if (window.candidate) {
-    source::observer.WatchDepth(window.token, owner, {.epoch = window.route, .sequence = window.sequence},
-                                *window.candidate, window.generation, buffers);
-  }
+  const bool watched = window.candidate && source::observer.WatchDepth(window.token, owner,
+      {.epoch = window.route, .sequence = window.sequence}, *window.candidate, window.generation, buffers);
+  capture_roots.store(watched && window.camera, std::memory_order_release);
   recording = window.token != 0;
 }
 
 inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t displayed) {
+  capture_roots.store(false, std::memory_order_release);
   recording = false;
   window.pending = true;
   if (!window.token) return {};
@@ -83,9 +87,10 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
     window.generation = ++serial;
   }
   window.candidate = frame->surface;
-  const auto proof = source::observer.BorrowDepth(*frame, window.generation, displayed);
-  if (!proof || !source::observer.CurrentBorrow(*proof)) return {};
   Candidate result;
+  const auto proof = source::observer.BorrowDepth(*frame, window.generation, displayed,
+      window.camera ? &result.camera.world_to_clip : nullptr);
+  if (!proof || !source::observer.CurrentBorrow(*proof)) return {};
   result.submission = std::move(guard);
   result.texture = texture;
   result.state = proof->state;
@@ -137,9 +142,24 @@ inline void EndPass(api::command_list* list) noexcept {
   events::OnEndRenderPass(list);
 }
 
-// Enable the public observations only on hosts with a D3D12 device. Register
-// PSO metadata before the first graphics pipeline is created. No CB/mapping,
-// descriptor-table, private immediate-list or additional Present callbacks.
+// ReShade reports SetGraphicsRootSignature and ClearState with zero
+// descriptor tables. A table update cannot change a root-constant parameter.
+inline void RootSignature(api::command_list* list, api::shader_stage stages, api::pipeline_layout layout,
+                          uint32_t, uint32_t count, const api::descriptor_table*) noexcept {
+  if (count || !capture_roots.load(std::memory_order_acquire)
+      || (stages & api::shader_stage::all_graphics) == api::shader_stage{}) return;
+  events::Observe([&] { source::observer.BindLayout(events::ListKey(list), layout.handle, 0, 0, true); });
+}
+
+inline void RootConstants(api::command_list* list, api::shader_stage stages, api::pipeline_layout layout,
+                          uint32_t parameter, uint32_t first, uint32_t count, const void* values) noexcept {
+  if (capture_roots.load(std::memory_order_acquire)) {
+    events::OnConstants(list, stages, layout, parameter, first, count, values);
+  }
+}
+
+// Enable observations only on hosts with a D3D12 device. Register PSO
+// metadata before the first graphics pipeline. No CB maps or readbacks.
 inline std::atomic_bool installed{false};
 inline void Observe(bool enabled) {
   if (installed.exchange(enabled) == enabled) return;
@@ -159,6 +179,9 @@ inline void Observe(bool enabled) {
   NR_BRIDGE_DEPTH_EVENT(destroy_resource_view, events::OnDestroyView)
   NR_BRIDGE_DEPTH_EVENT(init_pipeline, events::OnInitDepthPipeline)
   NR_BRIDGE_DEPTH_EVENT(bind_pipeline, events::OnBindDepthPipeline)
+  NR_BRIDGE_DEPTH_EVENT(bind_descriptor_tables, RootSignature)
+  NR_BRIDGE_DEPTH_EVENT(destroy_pipeline_layout, events::OnDestroyLayout)
+  NR_BRIDGE_DEPTH_EVENT(push_constants, RootConstants)
   NR_BRIDGE_DEPTH_EVENT(bind_viewports, events::OnViewports)
   NR_BRIDGE_DEPTH_EVENT(bind_scissor_rects, events::OnScissors)
   NR_BRIDGE_DEPTH_EVENT(bind_render_targets_and_depth_stencil, events::OnRenderTargets)
@@ -197,7 +220,7 @@ inline void Forget(reshade::api::swapchain* chain) noexcept {
 }
 
 inline Candidate Present(reshade::api::command_queue* queue, reshade::api::swapchain* chain,
-                         bool demand, uint64_t route) noexcept {
+                         bool demand, uint64_t route, bool camera = false) noexcept {
   using namespace detail;
   if (!chain || !queue || !demand || !route || queue->get_device()->get_api() != api::device_api::d3d12
       || chain->get_device() != queue->get_device()) {
@@ -219,6 +242,7 @@ inline Candidate Present(reshade::api::command_queue* queue, reshade::api::swapc
       owner = id;
       window = {.chain = chain, .route = route, .viewport = viewport};
     }
+    window.camera = camera;
     return Seal(std::move(guard), static_cast<uintptr_t>(displayed));
   } catch (...) {
     Forget(chain);

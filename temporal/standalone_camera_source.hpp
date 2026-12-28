@@ -529,10 +529,96 @@ struct Resource {
   }
 };
 
+// Adapted from MFG Unlocker 1.8.2 live_d3d12.cpp (Michael Robles, MIT).
+// Retain the most-used root payload per parameter in the submitted depth
+// segment. PushConstants already keeps immutable versions across rewrites.
+struct DepthRoots {
+  struct Run {
+    uint64_t layout = 0;
+    uint32_t parameter = 0;
+    uint64_t current = 0;
+    uint32_t draws = 0, best = 0;
+    std::shared_ptr<const Bytes> bytes;
+  };
+  std::vector<Run> runs;
+
+  Run* At(uint64_t layout, uint32_t parameter) {
+    for (auto& run : runs) {
+      if (run.layout == layout && run.parameter == parameter) return &run;
+    }
+    if (runs.size() == 24) return nullptr;  // Upstream kCameraCandidates.
+    return &runs.emplace_back(Run{.layout = layout, .parameter = parameter});
+  }
+
+  void Draw(const std::vector<BoundBytes>& bindings) {
+    for (const auto& binding : bindings) {
+      if (binding.location.type != BindingType::ROOT_CONSTANTS || !binding.bytes) continue;
+      // A contiguous matrix crosses at least one 16-float boundary. Skip
+      // scalar and short roots here. Check every word at the seal.
+      const auto& known = binding.bytes->known;
+      size_t end = sizeof(Matrix);
+      while (end <= known.size() && !known[end - 1]) end += sizeof(Matrix);
+      if (end > known.size()) continue;
+      auto* run = At(binding.location.layout_generation, binding.location.parameter);
+      if (!run) continue;
+      if (run->current != binding.bytes->version) {
+        run->current = binding.bytes->version;
+        run->draws = 0;
+      }
+      if (++run->draws > run->best) {
+        run->best = run->draws;
+        run->bytes = binding.bytes;
+      }
+    }
+  }
+
+  void Append(const DepthRoots& next) {
+    for (const auto& run : next.runs) {
+      if (auto* held = At(run.layout, run.parameter); held && run.best > held->best) *held = run;
+    }
+  }
+
+  std::array<double, 16> Projection(uint32_t width, uint32_t height) const noexcept {
+    namespace policy = ::scene_feed::live_policy;
+    // ChooseSceneCamera compares the strongest overall and square-pixel
+    // candidates. Keep only the strongest member of each class.
+    std::array<policy::SceneCamera, 2> best;
+    uint32_t weights[2]{};
+    uint32_t count = 0;
+    for (const auto& run : runs) {
+      const auto& bytes = *run.bytes;
+      std::array<float, ROOT_CONSTANT_BYTES / sizeof(float)> values;
+      std::memcpy(values.data(), bytes.data.data(), sizeof(values));
+      // Root writes are whole DWORDs. SceneCameraAt rejects non-finite words,
+      // including unwritten zeroes that would otherwise complete a matrix.
+      for (size_t i = 0; i < values.size(); ++i) {
+        if (!bytes.known[i * sizeof(float)]) values[i] = std::numeric_limits<float>::quiet_NaN();
+      }
+      policy::SceneCamera found[4];
+      const auto n = policy::FindSceneCameras(values.data(), static_cast<uint32_t>(values.size()),
+                                               width, height, found, 4);
+      for (uint32_t i = 0; i < n; ++i) {
+        if (found[i].turnOnly) continue;
+        const uint32_t slot = count && policy::SquarePixels(best[0]) != policy::SquarePixels(found[i]) ? 1u : 0u;
+        if (weights[slot] >= run.best) continue;
+        best[slot] = found[i];
+        weights[slot] = run.best;
+        count = (std::max)(count, slot + 1);
+      }
+    }
+    const auto pick = policy::ChooseSceneCamera(count, false, [&](uint32_t i) -> const auto& { return best[i]; },
+        [&](uint32_t i) { return weights[i]; }, [](uint32_t) { return false; });
+    std::array<double, 16> matrix{};
+    if (pick >= 0) std::copy_n(best[static_cast<size_t>(pick)].viewProjection, matrix.size(), matrix.begin());
+    return matrix;
+  }
+};
+
 // Present can sample a selected DSV without a transition. Fold
 // native list tails at Execute, never in the order in which workers Close.
 // A destructive operation cuts the prefix, including earlier state evidence.
 struct DepthPass {
+  DepthRoots roots;
   uint64_t direct_color = 0;
   uint32_t draws = 0;
   uint32_t directions = 0;
@@ -563,6 +649,7 @@ struct DepthPass {
 
   void Append(const DepthPass& next) {
     if (next.restart) Cut();
+    roots.Append(next.roots);
     if (next.state) state = next.state;
     if (next.draws) direct_color = next.direct_color;
     touched |= next.touched;
@@ -590,6 +677,7 @@ struct DepthRecording {
   uint64_t pending_clear = 0, unrelated_clear = 0;
   std::optional<bool> pipeline, clear, writer;
   DepthPass pass;
+  bool root_camera = false;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   bool full_scissor = false, drawn = false, invalid = false;
   DepthColorPath copy;
@@ -857,7 +945,9 @@ class Observer {
   // Called under the application's queue lock after the current frame is
   // sealed. The camera's matrix and indirect-work verdicts do not classify
   // this texture. Identity, writes and the final SRV state are independent.
-  std::optional<DepthSource> BorrowDepth(const FrameView& view, uint64_t generation, uint64_t displayed) {
+  std::optional<DepthSource> BorrowDepth(const FrameView& view, uint64_t generation, uint64_t displayed,
+                                         std::array<double, 16>* camera = nullptr) {
+    if (camera) *camera = {};
     const internal::ObservationLock lock(mutex_);
     const auto found = queues_.find(view.source.queue);
     if (found == queues_.end() || found->second.token || !MatchesSealedDepthView(found->second, view)) return {};
@@ -888,6 +978,7 @@ class Observer {
     result.producer = result.recording = result.copied_generation = 0;
     result.state = *pass.state;
     result.reversed = queue.convention == 2;
+    if (camera && !pass.roots.runs.empty()) *camera = pass.roots.Projection(source.width, source.height);
     queue.borrowed_token = source.token;
     return result;
   }
@@ -1433,6 +1524,7 @@ class Observer {
     if (unpredicated && target.surface.MatchesDepthSurface(state->surface)
         && state->surface.depth_owner == target.surface.depth_owner) {
       depth.pass.Draw(depth.writer ? depth.writer : depth.pipeline_mrt, depth.pipeline ? depth.target : 0);
+      if (depth.root_camera) depth.pass.roots.Draw(state->bindings);
     }
     const auto& attachments = depth.attachments;
     const bool known_attachments = !attachments.unresolved
@@ -1757,12 +1849,16 @@ class Observer {
       entry->second.surface.viewport = viewport;
     }
   }
-  void BindLayout(uint64_t list, uint64_t layout, uint32_t first, uint32_t count) {
+  void BindLayout(uint64_t list, uint64_t layout, uint32_t first, uint32_t count, bool depth_roots = false) {
     const internal::ObservationLock lock(mutex_);
     const auto entry = lists_.find(list);
     if (entry == lists_.end()) return;
     auto& state = entry->second;
     if (state.kind != internal::ListKind::D12_DIRECT && state.kind != internal::ListKind::D12_OTHER) return;
+    if (depth_roots) {
+      if (state.kind != internal::ListKind::D12_DIRECT || !DepthList(list)) return;
+      state.depth.root_camera = true;
+    }
     if (state.layout != layout) {
       state.layout = layout;
       state.layout_generation = (layout == 0 ? 0 : devices_[state.source.device].layouts.try_emplace(layout, ++serial_).first->second);
@@ -1859,7 +1955,10 @@ class Observer {
     const auto entry = lists_.find(list);
     if (entry == lists_.end()) return;
     auto& state = entry->second;
-    bool observe_matrices = true;
+    // Root camera votes live on the native depth tail. Keep draw deduplication
+    // independent of them, and never replay those draws as FG matrix evidence.
+    bool observe_matrices = !state.depth.root_camera;
+    bindings_unproven |= state.depth.root_camera;
     if (state.kind == internal::ListKind::D11_IMMEDIATE) {
       const auto queue = queues_.find(state.native);
       if (queue == queues_.end() || queue->second.source.device != state.source.device || queue->second.token == 0) return;
