@@ -499,6 +499,39 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
       Check(tagged_fields && tagged_fields->key.viewport == viewport && tagged_fields->key.frame == frame
                 && tagged_fields->motion.snapshot && tagged_fields->motion.texture.Get() != tag_motion.Get()
                 && !!tagged_fields->depth.texture == (tags == Tags::PAIR), "current application owns this exact private tag");
+      if (tags == Tags::PAIR) {
+        namespace protocol = addon::fg::input;
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        auto receiver = std::make_unique<native::PresentStream>();
+        receiver->application_output = addon::output_framerate::MatchPresentOutput(key,
+            reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color)));
+        receiver->standalone_source_begin_ns = tag_begin;
+        receiver->application_time_ns = tag_end;
+        receiver->temporal_frontend = output.get_native();
+        receiver->temporal_fg_owner = true;
+        auto& route = protocol::route;
+        const auto previous_request = route.Requested();
+        route.Configure(protocol::Source::DLSS_G);
+        route.Attach(receiver->temporal_frontend);
+        const auto lease = route.Begin(protocol::Source::DLSS_G, viewport);
+        route.Complete(lease, true, true);
+        auto& batch = native::native_fg_input::batch;
+        auto& packet = batch.For(lease, frame + 1);
+        packet.backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
+        const auto has_depth = [&] { return native::HasApplicationDepth12(*receiver, color, gpu.queue.Get()); };
+        Check(lease && !has_depth() && batch.Peek(lease, packet.backbuffer).frame == &packet,
+              "another DLSS-G token cannot suppress discovery or consume the game packet");
+        receiver->temporal_fg_owner = false;
+        Check(has_depth(), "the ordinary reader keeps the current SL depth independently of any game token");
+        receiver->temporal_fg_owner = true;
+        packet.token = frame;
+        auto other = lease;
+        ++other.context;
+        Check(has_depth() && !native::MatchesGameTags12(*tagged_fields, other, frame),
+              "the matching game token and viewport can supply D");
+        batch = {};
+        route.Configure(previous_request);
+      }
     }
     const auto recorded_views = camera::observer.ObservedViews(observed_queue, token);
     const bool matching_view = recorded_views.size() == 1 && recorded_views.front().depth_owner.get() == geometry.depth.Get();

@@ -1136,12 +1136,20 @@ inline ID3D12Resource* CapturedDepth12(const PresentGuideSet& set) {
   return depth && temporal_backend::dx12::NativeDepthSrvFormat(depth->GetDesc()) != DXGI_FORMAT_UNKNOWN ? depth : nullptr;
 }
 
+inline bool MatchesGameTags12(const ordinary_sl_guides::Receipt& tags, const fg::input::Lease& lease,
+                              std::optional<uint64_t> game_token) {
+  return !game_token || lease.source != fg::input::Source::DLSS_G
+      || (tags.key.viewport == lease.context && (!tags.key.frame || *tags.key.frame == *game_token));
+}
+
 inline bool HasApplicationDepth12(const PresentStream& stream, ID3D12Resource* color, ID3D12CommandQueue* queue) {
   const auto buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
   const auto lease = fg::input::route.Current();
+  std::optional<uint64_t> game_token;
   if (lease && stream.temporal_fg_owner && lease.frontend == stream.temporal_frontend) {
     const auto packet = native_fg_input::batch.Peek(lease, buffer);
     if (packet.frame) {
+      game_token = packet.frame->token;
       using native_fg_input::Frame;
       Microsoft::WRL::ComPtr<ID3D12Device> device;
       if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device)))
@@ -1167,7 +1175,7 @@ inline bool HasApplicationDepth12(const PresentStream& stream, ID3D12Resource* c
   if (capture && CapturedDepth12(*capture)) return true;
   const auto tags = ordinary_sl_guides::ReadMissing(stream.application_output, queue, stream.standalone_source_begin_ns,
       stream.application_time_ns, capture ? &capture->sr_source : nullptr, true, false, false);
-  return tags && tags->depth.texture;
+  return tags && tags->depth.texture && MatchesGameTags12(*tags, lease, game_token);
 }
 
 // This lease follows the application's queue and output. The availability of
@@ -2728,8 +2736,7 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
     }
     tags = ordinary_sl_guides::ReadMissing(stream.application_output, queue, stream.standalone_source_begin_ns,
         stream.application_time_ns, capture ? &capture->sr_source : nullptr, frame.native_motion, frame.native_depth, false);
-    if (tags && lease.source == Source::DLSS_G && (tags->key.viewport != lease.context
-        || (tags->key.frame && *tags->key.frame != out.token))) tags.reset();
+    if (tags && !MatchesGameTags12(*tags, lease, out.token)) tags.reset();
     if (tags) {
       const auto phase = std::array{frame.native_jitter_u, frame.native_jitter_v};
       const bool keep_phase = frame.native_motion && frame.native_jitter_known;
