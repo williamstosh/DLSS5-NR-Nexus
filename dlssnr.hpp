@@ -45966,6 +45966,12 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
   }
   if (!hud_overlay_open.load(std::memory_order_relaxed)
       || (menu_host.active == Surface::EMBEDDED && menu_host.embedded_seen_frame != ImGui::GetFrameCount())) {
+    if (menu_host.active == Surface::EMBEDDED) {
+      // The embedded owner just vanished. Returning its existing panel to the
+      // visible floating host also returns mouse/controller focus.
+      ImGui::SetNextWindowFocus();
+      menu_host.transfer = true;
+    }
     menu_host.active = Surface::FLOATING;
   }
   ui::StyleScope theme;

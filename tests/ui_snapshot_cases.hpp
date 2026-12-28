@@ -1742,8 +1742,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "floating surface continues when ReShade overlay closes");
       click(find(ui::Tr("Overview")));
       settle();
-      check(runtime::ui_menu_page == static_cast<int>(Page::OVERVIEW) && profile::Snapshot() == before,
-            "standalone Overview still consumes the shared real getters and actions");
+      if (runtime::ui_menu_page != static_cast<int>(Page::OVERVIEW)) {
+        const auto* hovered = ImGui::GetCurrentContext()->HoveredWindow;
+        std::printf("standalone tab actual=%d hovered=%s\n", runtime::ui_menu_page, hovered ? hovered->Name : "none");
+      }
+      check(runtime::ui_menu_page == static_cast<int>(Page::OVERVIEW),
+            "standalone Overview uses the shared navigation on reclaim");
+      if (profile::Snapshot() != before) {
+        std::printf("navigation configuration changes: %s\n", profile::Json::diff(before, profile::Snapshot()).dump().c_str());
+      }
+      check(profile::Snapshot() == before, "standalone navigation leaves profile settings untouched");
       interaction = "production independent ImGui floating host; transfer and navigation exercised without game";
       press_window(true);
       settle();
