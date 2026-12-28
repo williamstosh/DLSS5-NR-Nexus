@@ -181,6 +181,7 @@ struct Route {
   uint64_t wake = 0;
   std::array<uint64_t, SLOT_COUNT> textures{};
   std::array<uint64_t, SLOT_COUNT> fences{};
+  // Transport capability. Per-frame demand comes from the live session.
   uint32_t depth_enabled = 0;
 };
 
@@ -211,6 +212,17 @@ struct alignas(64) Session {
   GpuMemory source_gpu;
   std::array<Mailbox, SLOT_COUNT> slots{};
   SourceTuningControl source_tuning;
+
+  // The carrier withdraws discovery before clearing the individual requests.
+  // A legacy precision preference cannot keep an observer running on its own.
+  bool RequestedScene() const noexcept { return discover_requested != 0; }
+  bool RequestedMotion() const noexcept { return RequestedScene() && motion_requested != 0; }
+  bool RequestedCamera() const noexcept { return RequestedScene() && camera_requested != 0; }
+  DepthDemand RequestedDepth() const noexcept {
+    if (!RequestedScene()) return DepthDemand::NONE;
+    const auto request = static_cast<DepthDemand>(depth_requested);
+    return request == DepthDemand::AUTO || request == DepthDemand::FLOAT32 ? request : DepthDemand::NONE;
+  }
 
   bool ReadBudget(GpuMemory* result) const {
     if (!result || InterlockedCompareExchange(&budget_lock, 1, 0)) return false;
@@ -291,8 +303,7 @@ inline bool ValidFrameMetadata(const Route& route, const Frame& frame) noexcept 
   return std::memcmp(&frame.hdr.value, &empty, sizeof(empty)) == 0;
 }
 
-// The original SourceDepth* producers are separately opted into. The
-// modern backends discover depth on a live request from Scene Feed.
+// These APIs use the direct D3D12 and Vulkan scene discovery paths.
 inline bool SceneDepthApi(Api api) noexcept {
   return api == Api::D3D12 || api == Api::VULKAN;
 }
@@ -301,8 +312,8 @@ inline bool SourceDepthApi(Api api) noexcept {
   return api == Api::D3D9 || api == Api::D3D10 || api == Api::D3D11 || api == Api::OPENGL || SceneDepthApi(api);
 }
 
-// D3D11 can supply decoded TAA fields even without a separately opted-in
-// SourceDepthDX11 observer. Other producers use their existing D capability.
+// Older D3D11 producers can supply decoded TAA fields even when the
+// dedicated DSV transport is not advertised.
 inline bool SceneChannel(const Route& route) noexcept {
   return route.depth_enabled == 1 || route.api == Api::D3D11;
 }

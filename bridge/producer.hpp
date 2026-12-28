@@ -248,10 +248,12 @@ class Producer {
     }
     // Direct capture uses the current frame; a relay must have submitted an
     // exact source sequence from its own completed color slot.
-    if (!source_qpc || (depth_sequence && frame.sequence == depth_sequence)) frame.depth = depth;
-    if (!source_qpc) {
-      frame.scene = scene;
-      frame.candidate = candidate;
+    if (session.RequestedScene()) {
+      if (!source_qpc || (depth_sequence && frame.sequence == depth_sequence)) frame.depth = depth;
+      if (!source_qpc) {
+        frame.scene = scene;
+        frame.candidate = candidate;
+      }
     }
     frame.ready_value = target.value;
     frame.submitted_qpc = Counter();
@@ -312,20 +314,19 @@ class Producer {
 
   const Session* State() const { return channel_ ? channel_->session.get() : nullptr; }
   DepthDemand RequestedDepth() const noexcept {
-    if (!channel_ || (!route_.depth_enabled && !RequestedScene())) return DepthDemand::NONE;
-    const auto request = static_cast<DepthDemand>(channel_->session->depth_requested);
-    if (request == DepthDemand::AUTO && normalized_.FullPrecision()) return DepthDemand::FLOAT32;
-    return request == DepthDemand::AUTO || request == DepthDemand::FLOAT32 ? request : DepthDemand::NONE;
+    if (!channel_) return DepthDemand::NONE;
+    const auto request = channel_->session->RequestedDepth();
+    return request == DepthDemand::AUTO && normalized_.FullPrecision() ? DepthDemand::FLOAT32 : request;
   }
   uint64_t CurrentSequence() const noexcept { return current_.sequence; }
   bool RequestedMotion() const noexcept {
-    return channel_ && channel_->session->motion_requested != 0;
+    return channel_ && channel_->session->RequestedMotion();
   }
   bool RequestedScene() const noexcept {
-    return channel_ && channel_->session->discover_requested != 0;
+    return channel_ && channel_->session->RequestedScene();
   }
   bool RequestedCamera() const noexcept {
-    return channel_ && channel_->session->camera_requested != 0;
+    return channel_ && channel_->session->RequestedCamera();
   }
   struct DepthTicket {
     uint64_t generation = 0, sequence = 0;
@@ -352,7 +353,7 @@ class Producer {
   // A write-discard camera may become readable during the game's real
   // Present. Only publish it into the unclaimed slot of this same submission.
   bool CompleteCamera11(const SceneProjection& camera) const noexcept {
-    if (!channel_ || last11_ >= SLOT_COUNT) return false;
+    if (!RequestedCamera() || last11_ >= SLOT_COUNT) return false;
     auto& box = channel_->session->slots[last11_];
     if (!box.Claim(Owner::POSTED, Owner::SOURCE)) return false;
     box.frame.depth.camera = camera;

@@ -902,21 +902,20 @@ struct CarrierDepth12 {
   bool Request(const bridge::SourceIdentity& source, IUnknown* chain, IUnknown* color,
                ID3D12CommandQueue* queue, ID3D12Device* device, uint32_t width, uint32_t height,
                const temporal_guides::Pair* pair = nullptr, bool need_depth = true) {
+    if (!need_depth && !pair) return false;
     const bridge::DepthKey current{source.generation, source.sequence, source.display_epoch};
     bridge::SceneDelivery* scene = nullptr;
     auto* offer = bridge::CurrentDepth(current, &scene);
-    const bool discover = scene_feed::Enabled();
-    if (scene && scene->discovery_depth && !discover) need_depth = false;
-    if ((!need_depth && !pair) || !offer || !offer->Request(source, chain, color, queue, device, width, height,
-                                   renodx::utils::directx::SameNativeObject)) return false;
+    if (!offer || !offer->Request(source, chain, color, queue, device, width, height,
+                                  renodx::utils::directx::SameNativeObject)) return false;
     key = current;
     motion.reset();
     clip_to_previous.reset();
     if (scene) {
       scene->need_depth = need_depth;
-      scene->discover_requested = discover;
-      scene->have_depth = need_depth && offer->image && (discover || !scene->fields.has_depth);
-      scene->motion_requested = pair != nullptr && discover;
+      scene->discover_requested = true;
+      scene->have_depth = need_depth && offer->image;
+      scene->motion_requested = pair != nullptr;
     }
     if (scene && pair) {
       const auto reference = pair->continuous ? pair->previous.source.sequence : 0;
@@ -926,12 +925,12 @@ struct CarrierDepth12 {
       // posted frames. Absolute camera history still spans the actual pair.
       const bool follows = reference && prior_base == reference && prior.generation == current.generation;
       const bool skipped = follows && scene->fields.reference && prior.sequence != scene->fields.reference;
-      scene->have_motion = discover && scene->motion && !skipped;
+      scene->have_motion = scene->motion && !skipped;
       if (scene->have_motion && scene->fields.camera_known && follows
           && prior.display_epoch == current.display_epoch && prior.sequence == scene->fields.reference) {
         clip_to_previous = scene->fields.clip_to_previous;
       }
-      scene->camera_requested = discover && need_depth;
+      scene->camera_requested = need_depth;
       temporal_backend::SceneMotionDx12 next{};
       if (cameras.Advance(scene->camera, offer->history.reversed != 0, pair->current.source.sequence,
                           pair->continuous ? pair->previous.source.sequence : 0, next.camera)) {

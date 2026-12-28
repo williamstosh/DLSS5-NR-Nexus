@@ -114,17 +114,13 @@ struct Owner {
   }
 #endif
 
-  bool Recording() const noexcept {
-#if defined(NR_NEXUS_DEV_CONTROL)
-    if (trace) return true;
-#endif
-    return active != nullptr;
-  }
+  bool Recording() const noexcept { return active != nullptr; }
 
   void Close(uint64_t pending) noexcept {
     if (pending && pending == ticket) {
       ticket = 0;
       active = nullptr;
+      events.ObservingCamera();
     }
   }
 

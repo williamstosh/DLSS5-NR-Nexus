@@ -40,6 +40,8 @@ inline constexpr const char* SourceTuningKey(SourceTuningField field) noexcept {
 }
 
 inline constexpr uint32_t SourceTuningDefault(SourceTuningField field) noexcept {
+  // Legacy 0 (opt-out) and 1 both use automatic precision under Scene Feed.
+  if (field <= SourceTuningField::DEPTH_GL) return 1;
   return field == SourceTuningField::SYNC_INTERVAL ? SOURCE_TUNING_INHERIT : 0;
 }
 
@@ -48,7 +50,7 @@ inline constexpr bool SourceTuningValueAllowed(SourceTuningField field, uint32_t
     case SourceTuningField::DEPTH_DX9:
     case SourceTuningField::DEPTH_DX10:
     case SourceTuningField::DEPTH_DX11:
-    case SourceTuningField::DEPTH_GL: return value <= 2;
+    case SourceTuningField::DEPTH_GL: return value == 1 || value == 2;
     case SourceTuningField::PRESERVE_SIZE:
     case SourceTuningField::UPGRADE_D3D9: return value <= 1;
     case SourceTuningField::MAX_FRAME_LATENCY: return value <= 16;
@@ -110,7 +112,8 @@ struct SourceTuningControl {
     for (size_t i = 0; i < entries.size(); ++i) {
       const auto field = static_cast<SourceTuningField>(i);
       const uint32_t current = (SourceTuningValueAllowed(field, active[i]) ? active[i] : SourceTuningDefault(field));
-      const uint32_t preference = (SourceTuningValueAllowed(field, saved[i]) ? saved[i] : current);
+      const auto preference = field <= SourceTuningField::DEPTH_GL && !saved[i] ? SourceTuningDefault(field)
+          : SourceTuningValueAllowed(field, saved[i]) ? saved[i] : current;
       entries[i].active = current;
       entries[i].saved = std::bit_cast<LONG>(preference);
       entries[i].request = std::bit_cast<LONG>(SOURCE_TUNING_NO_REQUEST);

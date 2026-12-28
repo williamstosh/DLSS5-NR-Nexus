@@ -435,6 +435,20 @@ void CheckRoute() {
 
 void CheckMailbox() {
   bridge::Session session;
+  session.route.depth_enabled = 1;
+  session.depth_requested = static_cast<LONG>(bridge::DepthDemand::FLOAT32);
+  session.motion_requested = 1;
+  session.camera_requested = 1;
+  for (const LONG discover : {0L, 1L, 0L, 1L}) {
+    session.discover_requested = discover;
+    Check(session.RequestedDepth() == (discover ? bridge::DepthDemand::FLOAT32 : bridge::DepthDemand::NONE)
+              && session.RequestedMotion() == (discover != 0) && session.RequestedCamera() == (discover != 0),
+          "discovery controls every request even with legacy depth capability and pending field bits");
+  }
+  session.depth_requested = 0;
+  session.camera_requested = 0;
+  Check(session.RequestedMotion() && !session.RequestedCamera() && session.RequestedDepth() == bridge::DepthDemand::NONE,
+        "motion can be requested independently");
   auto& box = session.slots.back();
   Check(box.Claim(Owner::FREE, Owner::SOURCE), "first lease");
   box.frame = {.sequence = 0x100000000, .ready_value = 0x200000000};

@@ -327,6 +327,7 @@ class Observer {
   api::swapchain* sealed_chain_ = nullptr;
   uint32_t width_ = 0, height_ = 0;
   DWORD demand_thread_ = 0;
+  bool recording_ = false;
   Receipt held_;
   SnapshotPlan plan_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
@@ -383,6 +384,17 @@ class Observer {
   Observation current;
   camera_vs::Observer camera;
   inline static std::atomic<uint32_t> camera_users = 0;
+  inline static std::atomic<uint32_t> depth_users = 0;
+
+  // Keep the previous interval armed through Seal/Take. An intervening
+  // draw or overwrite must still invalidate the pending receipt.
+  bool Recording() const noexcept { return recording_; }
+  void Record(bool enable) noexcept {
+    if (enable == recording_) return;
+    recording_ = enable;
+    if (enable) depth_users.fetch_add(1, std::memory_order_release);
+    else depth_users.fetch_sub(1, std::memory_order_release);
+  }
 
   // A skipped Present never renews the lease. Drop the shadow before the
   // next upload, even if another device still has an active request.
@@ -414,6 +426,7 @@ class Observer {
       plan_.sample.values.Detach();
       if (looks_) looks_->Abandon();
     }
+    Record(false);
     RequestCamera(false);
   }
 
@@ -718,6 +731,7 @@ class Observer {
   [[nodiscard]] Retired Retire(api::swapchain* chain) noexcept {
     if (!chain || chain != sealed_chain_) return {};
     sealed_chain_ = nullptr;
+    Record(false);
     RequestCamera(false);
     demand_thread_ = 0;
     held_ = {};
@@ -1031,6 +1045,7 @@ inline void ObserveView(api::command_list* list, api::resource_view view, const 
 #endif
   auto* device = list->get_device();
   Observe(device, list, [&](Observer& owner) {
+    if (depth && !owner.Recording()) return;
     bool written = false;
     [[maybe_unused]] const bool before = depth && owner.Clear(view.handle, *depth, count, rects, &written, &request, &copy);
     if (!depth) owner.Bind(view.handle);
@@ -1085,20 +1100,21 @@ inline void Pipeline(api::command_list* list, api::pipeline_stage stage, api::pi
 
 inline bool Clear(api::command_list* list, api::resource_view view, const float* depth, const uint8_t*,
                   uint32_t count, const api::rect* rects) noexcept {
-  if (depth) ObserveView(list, view, depth, count, rects);
+  if (depth && Observer::depth_users.load(std::memory_order_acquire)) ObserveView(list, view, depth, count, rects);
   return false;
 }
 
 inline bool Draw(api::command_list* list, uint32_t count, uint32_t instances, uint32_t, uint32_t) noexcept {
+  if (!Observer::depth_users.load(std::memory_order_acquire)) return false;
   // The usual immediate context needs neither a COM call nor a hash lookup.
   std::lock_guard lock(mutex);
   if (recent && recent->immediate == list) {
-    recent->Draw(count, instances, nullptr, list);
+    if (recent->Recording()) recent->Draw(count, instances, nullptr, list);
   } else {
     for (auto& [device, owner] : devices) {
       if (owner.immediate != list) continue;
       recent = &owner;
-      owner.Draw(count, instances, nullptr, list);
+      if (owner.Recording()) owner.Draw(count, instances, nullptr, list);
       break;
     }
   }
@@ -1113,13 +1129,17 @@ inline bool Indexed(api::command_list* list, uint32_t count, uint32_t instances,
 inline bool Indirect(api::command_list* list, api::indirect_command type, api::resource, uint64_t,
                      uint32_t, uint32_t) noexcept {
   if (type == api::indirect_command::draw || type == api::indirect_command::draw_indexed) {
-    Observe(list->get_device(), list, [](Observer& owner) { ++owner.current.indirect; });
+    Observe(list->get_device(), list, [](Observer& owner) {
+      if (owner.Recording()) ++owner.current.indirect;
+    });
   }
   return false;
 }
 
 inline bool Copy(api::command_list* list, api::resource, api::resource dest) noexcept {
-  Observe(list->get_device(), list, [&](Observer& owner) { owner.Overwrite(dest.handle); });
+  Observe(list->get_device(), list, [&](Observer& owner) {
+    if (owner.Recording()) owner.Overwrite(dest.handle);
+  });
   return false;
 }
 
@@ -1130,6 +1150,7 @@ inline bool CopyRegion(api::command_list* list, api::resource source, uint32_t, 
 
 inline void Secondary(api::command_list* list, api::command_list*) noexcept {
   Observe(list->get_device(), list, [](Observer& owner) {
+    if (!owner.Recording()) return;
     ++owner.current.deferred;
     owner.camera.Unknown();
   });
@@ -1188,24 +1209,36 @@ inline void Events(bool install, [[maybe_unused]] bool dev_gpu_sample = false,
 inline void Invalidate(api::command_queue* queue, ID3D11Resource* resource) noexcept {
   if (!source_enabled || !queue) return;
   internal::Observe(queue->get_device(), queue->get_immediate_command_list(), [&](Observer& owner) {
-    if (resource) owner.Overwrite(reinterpret_cast<uintptr_t>(resource), true);
-    else owner.StateChanged();
+    if (!resource) owner.StateChanged();
+    else if (owner.Recording()) owner.Overwrite(reinterpret_cast<uintptr_t>(resource), true);
   });
 }
 
-inline void Retire(api::swapchain* chain) noexcept {
+inline void Retire(api::swapchain* chain, uint64_t ordinal = 0) noexcept {
   if (!enabled || !chain) return;
   Retired retired;
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::shared_ptr<internal::Probe> probe;
 #endif
   internal::Observe(chain->get_device(), nullptr, [&](Observer& owner) {
+    if (ordinal && owner.sealed != ordinal) return;
     retired = owner.Retire(chain);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (internal::active && internal::active->chain == chain) probe = std::move(internal::active);
 #endif
   });
 }
+
+// An unclaimed Present closes this context, including early exits on a
+// skipped output. Leave view registrations and current bindings intact.
+struct PresentScope {
+  const Sample* sample = nullptr;
+  ~PresentScope() {
+    if (sample && !sample->claimed && sample->ordinal && Observer::depth_users.load(std::memory_order_acquire)) {
+      Retire(sample->chain, sample->ordinal);
+    }
+  }
+};
 
 inline Sample Seal(api::command_queue* queue, api::swapchain* chain) noexcept {
   Sample result;
@@ -1237,6 +1270,7 @@ inline Candidate GetCandidate(api::command_queue* queue, api::swapchain* chain, 
   if (!source_enabled || !queue || !chain || !sample.ordinal) return result;
   internal::Observe(queue->get_device(), queue->get_immediate_command_list(), [&](Observer& owner) {
     result = owner.Take(chain, sample, capture, route, motion, relearn_camera);
+    if (sample.claimed) owner.Record(true);
   });
   return result;
 }

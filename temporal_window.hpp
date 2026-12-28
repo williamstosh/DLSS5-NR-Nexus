@@ -1805,7 +1805,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool discovery_changed = stream.scene_generation != discovery_generation;
     stream.scene_generation = discovery_generation;
     if (discovery_changed) {
-      stream.carrier_depth12.cameras = {};
+      stream.carrier_depth12 = {};
       stream.RetireOrdinaryDepth12();
       stream.ordinary_depth_pause = 0;
       depth_request.reset();
@@ -2215,9 +2215,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     namespace camera_source = temporal_backend::standalone_camera_source;
     const auto camera_queue = camera_source::SourceIdentity(queue);
     ID3D12CommandQueue* ordinary_queue = nullptr;
-    // Opted-in SourceDepth providers remain available without discovery.
     const bool carrier_source = api == reshade::api::device_api::d3d12 && bridge::IsCarrierProcess();
-    bool discover_depth12 = api == reshade::api::device_api::d3d12 && (discovery_enabled || carrier_source)
+    bool discover_depth12 = api == reshade::api::device_api::d3d12 && discovery_enabled
         && stream.temporal_source_new
         && !stream.temporal_source_pending && !stream.temporal_media_source.associated
         && (demand.nr || demand.fg || demand.sr_at_present || video_guides);
@@ -2248,7 +2247,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       if (ordinary_queue) ++stream.present_work.depth.admitted;
 #endif
     }
-    const bool camera_reader = stream.temporal_fg_owner && !color_only
+    // Carrier receives the game's camera on the source slot, never from
+    // draw calls made by its own presentation window.
+    const bool camera_reader = discovery_enabled && !carrier_source && stream.temporal_fg_owner && !color_only
         && (installed_engine == 1 || installed_engine == kDlssMfgEngine)
         && stream.temporal_source_new && !stream.temporal_media_source.associated;
     if (ordinary_queue || (discover_depth12 && frontend_depth_reader) || camera_reader) {

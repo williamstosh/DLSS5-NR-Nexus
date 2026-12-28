@@ -630,6 +630,7 @@ void CheckThreadTrace() {
     return owner.Seal(chain, 1920, 1080);
   };
   const auto current = [&]() -> const dx::dev::Frame& { return owner.trace->chains.at(chain).current; };
+  (void)owner.Seal(chain, 1920, 1080);  // Pending claim, no prior writer thread.
   auto idle = frame();
   Require(worker != present && current().present_tid == present && !current().demand_tid
               && current().resource.clear.first == worker && !current().resource.clear.wrong
@@ -668,8 +669,8 @@ void CheckDiagnostics() {
     (void)idle.Begin();
     idle.End();
     idle.Draw();
-    Require(d::recording.load() && idle.State().events.current.draws == 1,
-            "diagnostic collection survives an idle Present");
+    Require(!d::recording.load() && !idle.State().events.current.draws,
+            "diagnostics cannot renew a scene request");
   }
   Require(!d::recording.load(), "diagnostic queue removed");
   namespace log = b::depth10::dev;
@@ -682,11 +683,13 @@ void CheckDiagnostics() {
   view.Samples(1);
   view.desc.BindFlags |= D3D10_BIND_SHADER_RESOURCE;
   owner.AddView(100, 1, view.desc, view.slice, true);
+  auto cold = owner.Seal(chain, 1920, 1080);
+  Require(!owner.Take(chain, cold) && cold.claimed, "request a depth interval with diagnostics");
   owner.Bind(100);
   owner.events.Viewport(FULL);
   const auto seal = [&] {
     auto sample = owner.Seal(chain, 1920, 1080);
-    Require(!owner.Take(chain, sample) && !sample.claimed && !sample.texture, "diagnostics do not arm source");
+    Require(!owner.Take(chain, sample) && sample.claimed && !sample.texture, "diagnostics cannot supply a missing texture");
     return owner.trace->chains.at(chain).current;
   };
   owner.Clear(100, 1, 0, nullptr);
@@ -803,8 +806,8 @@ int main() {
   dx::source_enabled = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   dx::cpu_enabled = true;
-  CheckDiagnostics();
   dx::source_enabled = true;
+  CheckDiagnostics();
   CheckThreadTrace();
   CheckCameraHandoff();
   CheckImmediateHandoff();

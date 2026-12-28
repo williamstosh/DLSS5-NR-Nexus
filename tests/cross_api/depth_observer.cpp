@@ -113,7 +113,25 @@ void CheckRetirement() {
     observer.Hold(ticket, texture);
     Check(!texture && view.texture.references == 2, "source has an outstanding texture before Present");
   };
+  const auto draw = [&] { internal::Draw(observer.immediate, 3, 1, 0, 0); };
+  draw();
+  Check(!observer.current.draws, "no DSV draw evidence before any scene demand");
   arm();
+  observer.Record(true);
+  draw();
+  Check(observer.current.draws == 1, "armed source observes real draw events");
+  {
+    auto pending = seal();
+    PresentScope scope{&pending};
+    draw();
+    Check(observer.current.draws == 1, "intervening draw before a claim is still visible");
+  }
+  Check(!observer.Recording() && !Observer::depth_users.load(), "an unclaimed Present closes the draw interval");
+  (void)seal();
+  draw();
+  Check(!observer.current.draws, "stop collecting while inactive");
+  arm();
+  observer.Record(true);
   hold();
 #if defined(NR_NEXUS_DEV_CONTROL)
   internal::active = std::make_shared<internal::Probe>(observer.immediate, &source);
@@ -157,6 +175,7 @@ void CheckRetirement() {
         "same device and DSV remain usable by the rebuilt chain");
   Check(view.texture.references == 1, "rebuilt chain has no leaked lease");
   Retire(&source);
+  internal::recent = nullptr;
   internal::devices.erase(key);
   enabled = false;
 }

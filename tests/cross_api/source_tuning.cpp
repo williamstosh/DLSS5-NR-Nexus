@@ -29,6 +29,17 @@ int main() {
   auto active = Defaults();
   auto saved = active;
   SourceTuningControl source;
+  for (const auto field : {Field::DEPTH_DX9, Field::DEPTH_DX10, Field::DEPTH_DX11, Field::DEPTH_GL}) {
+    const auto index = static_cast<size_t>(field);
+    Check(active[index] == 1 && !SourceTuningValueAllowed(field, 0), "default automatic precision, no off switch");
+    active[index] = saved[index] = 0;
+    source.Initialize(0xa000, active, saved);
+    Check(source.Read().Get(field).active == 1 && source.Read().Get(field).saved == 1, "legacy zero maps to automatic");
+    active[index] = 2;
+    source.Initialize(0xa000, active, saved);
+    Check(source.Read().Get(field).active == 2 && source.Read().Get(field).saved == 1, "preserve 32-bit preference");
+    active[index] = saved[index] = 1;
+  }
   source.Initialize(0xa000, active, saved);
   Check(source.Read().Get(Field::SYNC_INTERVAL).active == SOURCE_TUNING_INHERIT, "sync follows game by default");
   Check(source.Read().Get(Field::MAX_FRAME_LATENCY).active == 0, "latency default does not alter game");
@@ -43,17 +54,17 @@ int main() {
   {
     SourceTuningBinding binding(source);
     Check(!SourceTuningBinding::Exchange(sizeof(snapshot) - 1, UINT32_MAX, 0, &snapshot), "size mismatch rejected");
-    Check(SourceTuningBinding::Exchange(sizeof(snapshot), static_cast<uint32_t>(Field::DEPTH_DX10), 1, &snapshot),
+    Check(SourceTuningBinding::Exchange(sizeof(snapshot), static_cast<uint32_t>(Field::DEPTH_DX10), 2, &snapshot),
           "accepted source request");
-    Check(snapshot.Get(Field::DEPTH_DX10).requested == 1 && snapshot.Get(Field::DEPTH_DX10).saved == 0
-              && snapshot.Get(Field::DEPTH_DX10).active == 0,
+    Check(snapshot.Get(Field::DEPTH_DX10).requested == 2 && snapshot.Get(Field::DEPTH_DX10).saved == 1
+              && snapshot.Get(Field::DEPTH_DX10).active == 1,
           "request does not imply saved or active");
-    Check(!SourceTuningBinding::Exchange(sizeof(snapshot), static_cast<uint32_t>(Field::DEPTH_DX10), 2, &snapshot),
+    Check(!SourceTuningBinding::Exchange(sizeof(snapshot), static_cast<uint32_t>(Field::DEPTH_DX10), 1, &snapshot),
           "pending request cannot be overwritten");
     unsigned calls = 0;
     source.Receive([&](Field field, uint32_t value) {
       ++calls;
-      Check(field == Field::DEPTH_DX10 && value == 1, "one original request on source");
+      Check(field == Field::DEPTH_DX10 && value == 2, "one original request on source");
       saved[static_cast<size_t>(field)] = value;
       return true;
     });
@@ -61,8 +72,8 @@ int main() {
       ++calls;
       return false;
     });
-    Check(calls == 1 && source.Read().Get(Field::DEPTH_DX10).saved == 1
-              && source.Read().Get(Field::DEPTH_DX10).active == 0,
+    Check(calls == 1 && source.Read().Get(Field::DEPTH_DX10).saved == 2
+              && source.Read().Get(Field::DEPTH_DX10).active == 1,
           "save acknowledged, startup unchanged");
     Check(source.Request(Field::SYNC_INTERVAL, 1), "valid V-Sync request");
     source.Receive([](Field, uint32_t) { return false; });
@@ -79,12 +90,12 @@ int main() {
   Check(!SourceTuningBinding::Exchange(sizeof(snapshot), UINT32_MAX, 0, &snapshot), "retired session unavailable");
   SourceTuningControl recreated;
   recreated.Initialize(0xa000, active, saved);
-  Check(recreated.Read().Get(Field::DEPTH_DX10).saved == 1 && recreated.Read().Get(Field::DEPTH_DX10).active == 0
+  Check(recreated.Read().Get(Field::DEPTH_DX10).saved == 2 && recreated.Read().Get(Field::DEPTH_DX10).active == 1
             && recreated.Read().Get(Field::MAX_FRAME_LATENCY).requested == SOURCE_TUNING_NO_REQUEST
             && recreated.Read().Get(Field::MAX_FRAME_LATENCY).saved == 0,
         "generation keeps persisted settings, no phantom save of abandoned request");
   recreated.Initialize(0xa000, saved, saved);
-  Check(recreated.Read().Get(Field::DEPTH_DX10).active == 1, "next launch uses saved settings");
+  Check(recreated.Read().Get(Field::DEPTH_DX10).active == 2, "next launch uses saved settings");
 
   for (const uint32_t api : {0x9000u, 0xa000u, 0xb000u, 0xc000u, 0x10000u, 0x20000u}) {
     recreated.Initialize(api, active, saved);
