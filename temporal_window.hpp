@@ -3180,6 +3180,9 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       if (frame.native_motion) sl_tags->motion.MarkRead(read_point);
       if (depth_supplied) sl_tags->depth.MarkRead(read_point);
       if (submitted) {
+        if (depth_supplied || (frame.native_motion && stream.standalone_guides.HasGameMotion())) {
+          ordinary_sl_guides::ConfirmRead(*sl_tags, stream.application_output, reinterpret_cast<uintptr_t>(NativeIdentity(color)));
+        }
         if (frame.native_motion) stream.standalone_guides.native_motion_source = sl_tags->motion.identity;
         if (depth_supplied) stream.standalone_guides.native_depth_source = sl_tags->depth.identity;
         if (frame.native_motion && depth_supplied && sl_tags->parameters && sl_tags->jitter_known) {

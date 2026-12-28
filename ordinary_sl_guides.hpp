@@ -37,6 +37,8 @@ struct Tag {
   sl::ResourceLifecycle lifecycle = sl::ResourceLifecycle::eOnlyValidNow;
   uint64_t revision = 0;
   int64_t accepted_ns = 0;
+  // A legacy viewport has no frame key. A replacement tag starts a new lifetime.
+  output_framerate::OutputIdentity legacy_owner;
 };
 
 struct Frame {
@@ -391,10 +393,35 @@ inline std::optional<Receipt> Read(uint32_t viewport, std::optional<uint32_t> fr
       .motion_parameters = entry->motion_parameters, .depth_parameters = entry->depth_parameters,
       .jitter_known = entry->jitter_known, .motion_compatible = entry->motion_compatible, .evaluated = entry->evaluated};
   if (motion.identity && motion.identity == depth.identity) return std::nullopt;
-  if (Ready(motion, queue)) receipt.motion = motion;
-  if (Ready(depth, queue)) receipt.depth = depth;
+  const auto readable = [&](const Tag& tag) {
+    return (!tag.legacy_owner || tag.legacy_owner == owner) && Ready(tag.image, queue);
+  };
+  if (readable(entry->tags[0])) receipt.motion = motion;
+  if (readable(entry->tags[1])) receipt.depth = depth;
   if (!receipt.motion.texture && !receipt.depth.texture) return std::nullopt;
   return receipt;
+}
+
+inline bool SameTag(const Image& a, const Image& b) {
+  return a.identity == b.identity && a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+      && (!a.texture || (a.snapshot && b.snapshot && a.snapshot->recording == b.snapshot->recording));
+}
+
+// The first submitted read fixes the physical output for all readers of this tag.
+// A read-only lookup must not reserve it for a consumer that may never submit.
+inline void ConfirmRead(const Receipt& receipt, output_framerate::OutputIdentity route, uintptr_t buffer) {
+  auto* frame = Find(receipt.key);
+  if (!frame || frame->owner || frame->ambiguous) return;
+  const auto owner = output_framerate::MatchPresentColorOwner(route, buffer);
+  if (!owner) return;
+  if (receipt.key.frame) frame->owner = owner;
+  auto* legacy = receipt.key.frame ? Find(CurrentKey(receipt.key.viewport, std::nullopt)) : frame;
+  if (!legacy) return;
+  const auto confirm = [&](Tag& tag, const Image& image) {
+    if (image.snapshot && !tag.legacy_owner && SameTag(tag.image, image)) tag.legacy_owner = owner;
+  };
+  confirm(legacy->tags[0], receipt.motion);
+  confirm(legacy->tags[1], receipt.depth);
 }
 
 inline std::optional<Receipt> ReadApplication(output_framerate::OutputIdentity owner, ID3D12CommandQueue* queue,
@@ -436,15 +463,11 @@ inline std::optional<Receipt> ReadApplication(output_framerate::OutputIdentity o
       receipt->motion_compatible = true;
     }
     if (result) {
-      const auto same_tag = [](const Image& a, const Image& b) {
-        return a.identity == b.identity && a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
-            && (!a.texture || (a.snapshot && b.snapshot && a.snapshot->recording == b.snapshot->recording));
-      };
       // A legacy alias can mirror the framed call on the same recording.
       // Distinct frame tokens and different roles/views are separate inputs.
       if (result->key.viewport != receipt->key.viewport
           || (result->key.frame && receipt->key.frame)
-          || !same_tag(result->motion, receipt->motion) || !same_tag(result->depth, receipt->depth)) return std::nullopt;
+          || !SameTag(result->motion, receipt->motion) || !SameTag(result->depth, receipt->depth)) return std::nullopt;
       if (result->key.frame) continue;
     }
     result = std::move(receipt);

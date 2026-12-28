@@ -7154,6 +7154,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy,
               false, false, native_only, nullptr, nullptr, false, depth_input)) {
         if (tagged_motion && stream.temporal_nr_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE) {
+          ordinary_sl_guides::ConfirmRead(*sl_guides, target.adaptive_output, backbuffer_identity);
           stream.temporal_nr_guides.native_motion_source = sl_guides->motion.identity;
         }
         if (depth_input) stream.PublishOrdinaryDepth12(stream.temporal_nr_guides);
@@ -7670,11 +7671,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     RememberOrdinaryMonitorColor(target.ordinary_attempt, target.adaptive_output, written_color, amd_analysis);
     if (frame_ordered && target.temporal_source_generation == stream.temporal_epoch
         && target.temporal_source_sequence == stream.application_sequence) {
-      if (sl_guides && frame_ordered && (target.ordinary_sl_motion || target.ordinary_sl_depth)) {
-        auto* frame = ordinary_sl_guides::Find(sl_guides->key);
-        if (frame && !frame->owner) {
-          frame->owner = output_framerate::MatchPresentColorOwner(target.adaptive_output, backbuffer_identity);
-        }
+      if (sl_guides && (target.ordinary_sl_motion || target.ordinary_sl_depth)) {
+        ordinary_sl_guides::ConfirmRead(*sl_guides, target.adaptive_output, backbuffer_identity);
       }
       if ((ordered_read || sl_guides) && (target.ordered_scene.motion || target.ordered_scene.depth)) {
         scene_feed::Refine(target.adaptive_output, target.adaptive_output.generation,

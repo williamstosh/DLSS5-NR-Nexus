@@ -6920,35 +6920,61 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           const sl::ResourceTag images[]{
               {&m, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &rect},
               {&z, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &rect}};
-          const auto check_tags = [&](uint32_t count) {
+          auto other_color = gpu.Texture();
+          const auto other_key = reinterpret_cast<uintptr_t>(std::addressof(other_color));
+          const auto other_buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(other_color.Get()));
+          rate::RegisterPresentOutput(other_key, direct.application_output.device, other_key, std::array{other_buffer});
+          const auto other_output = rate::MatchPresentOutput(other_key, other_buffer);
+          Check(other_output && other_output != direct.application_output && !rate::NativeViewportOutput(viewport),
+                "two physical outputs share a Direct queue without an SL viewport binding");
+          const auto check_tags = [&](uint32_t count, bool reject = false, bool legacy = false) {
             const auto sequence = ++sr.sr_sequence;
             direct.temporal_source.pair.current.source.sequence = direct.standalone_source.source_sequence = sequence;
             direct.standalone_source_begin_ns = direct.application_time_ns;
             Check(native::InstallPresentSourceHooks(gpu.list.Get()), "track tag copy predication");
             gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-            tags::FinishTag(tags::SaveBeforeTag(viewport, static_cast<uint32_t>(sequence), images, count, gpu.list.Get()), true);
+            if (legacy || count == 2) {
+              tags::FinishTag(tags::SaveBeforeTag(viewport, std::nullopt, images, count, gpu.list.Get()), true);
+            }
+            if (!legacy) {
+              tags::FinishTag(tags::SaveBeforeTag(viewport, static_cast<uint32_t>(sequence), images, count, gpu.list.Get()), true);
+            }
             submit();
             direct.application_time_ns = native::SteadyNowNs();
-            const auto accepted = [&] {
+            const auto read_tags = [&](const rate::OutputIdentity& output) {
               const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
-              return tags::ReadApplicationTags(direct.application_output, gpu.queue.Get(),
-                  direct.standalone_source_begin_ns, direct.application_time_ns);
-            }();
+              return tags::ReadApplicationTags(output, gpu.queue.Get(), direct.standalone_source_begin_ns, direct.application_time_ns);
+            };
+            const auto accepted = read_tags(direct.application_output);
+            Check(read_tags(other_output).has_value(), "an observation alone does not reserve a new tag");
             Check(accepted && accepted->motion.snapshot && !accepted->parameters
                       && static_cast<bool>(accepted->depth.snapshot) == (count == 2),
                   "standalone ordered tags are independent of constants and SR evaluation");
             const auto attempt = native::BeginOrdinaryPresentAttempt(&face.queue, &face);
-            probe = {.readback = &readback};
+            probe = {.readback = &readback, .reject = reject};
             native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::EARLY_GUIDES);
             native::EndOrdinaryPresentAttempt(attempt);
             submit();
+            if (reject) {
+              Check(probe.records == 1 && !direct.standalone_guides.HasGuides(7, sequence) && read_tags(other_output),
+                    "a rejected early recording does not take ownership of the tags");
+              return;
+            }
             Check(probe.records == 1 && probe.observed.native_motion == accepted->motion.texture.Get()
                       && probe.observed.native_depth == accepted->depth.texture.Get()
                       && direct.standalone_guides.HasGameMotion() && direct.standalone_guides.HasGuides(7, sequence),
                   "early FG keeps the submitted motion tag even when only depth needs a fallback");
+            const auto shared = read_tags(direct.application_output);
+            Check(shared && shared->motion.snapshot == accepted->motion.snapshot && shared->depth.snapshot == accepted->depth.snapshot
+                      && !read_tags(other_output),
+                  "submitted guides remain shareable on the consuming output only, including legacy aliases");
           };
+          check_tags(1, true);
           check_tags(1);
           check_tags(2);
+          check_tags(1, false, true);
+          check_tags(1, false, true);
+          rate::DestroyPresentOutput(other_key);
           const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
           tags::Retire(viewport);
         }
