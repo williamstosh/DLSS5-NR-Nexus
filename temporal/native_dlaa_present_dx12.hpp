@@ -354,13 +354,12 @@ class PresentDx12 {
     // No write to the displayed image until both the overlay and its
     // untouched source are available. Missing material uses the usual SR.
     const auto& layer = input.layer;
-    const bool full_image = !shape.x && !shape.y && shape.width == desc.Width && shape.height == desc.Height;
-    const bool restore = full_image && layer.clean && layer.clean != source->color && layer.clean != destination
+    const bool restore = layer.clean && layer.clean != source->color && layer.clean != destination
         && Matches(runtime, layer.clean, desc)
         && Interface(runtime->device.Get(), layer, desc, !input.upscale_target && !layer.ui);
     const auto clean_format = restore ? layer.clean->GetDesc().Format : srv_format;
     const bool pack = layer.exported && PackedLayer(target.Format, layer.exported->GetDesc().Format);
-    const bool export_layer = (restore || (full_image && layer.quiet)) && layer.exported
+    const bool export_layer = (restore || layer.quiet) && layer.exported
         && layer.exported != layer.clean && layer.exported != source->color && layer.exported != destination
         && Matches(runtime, layer.exported, target)
         && (!pack || Packing(runtime->device.Get(), layer));
@@ -485,6 +484,12 @@ class PresentDx12 {
     if (use_conflict) {
       Transition(commands, guides->confidence, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    if ((restore || (export_layer && pack)) && !input.upscale_target && !whole) {
+      // The layer textures are full images. Map their UVs over the whole
+      // raster and keep the existing scissor for the actual SR rectangle.
+      const D3D12_VIEWPORT raster{0.f, 0.f, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0.f, 1.f};
+      commands->RSSetViewports(1, &raster);
     }
     if (export_layer && pack) {
       // CopyResource cannot exchange red and blue. Reuse the upstream

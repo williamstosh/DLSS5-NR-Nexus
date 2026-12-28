@@ -319,6 +319,14 @@ inline void CheckDelivery(d3d12_test::Gpu* gpu) {
   delivery.motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
   delivery.fence = gpu->fence;
   delivery.value = gpu->serial;
+  runtime::scene_layers::SrTurn layers;
+  auto clean = std::make_shared<runtime::native_fg_input::Copy>();
+  clean->image = gpu->Texture(16, 8);
+  layers.after.epoch = 5;
+  layers.after.sequence = 3;
+  layers.after.hudless = {.texture = clean->image, .width = 16, .height = 8, .snapshot = clean};
+  layers.exported = true;
+  layers.Deliver(stream, gpu->fence.Get(), gpu->serial);
   for (const UINT width : {8u, 6u}) {
     pair.current.region = {0, 0, width, 4};
     backend::WindowFrameDx12 frame{.motion = motion.Get(), .depth = depth.Get(), .source_epoch = 5, .source_sequence = 3};
@@ -330,6 +338,18 @@ inline void CheckDelivery(d3d12_test::Gpu* gpu) {
               && inputs.complete_base.extent.x == width * 2 && inputs.complete_base.extent.y == 8
               && inputs.motion_scale_x == 8.f && inputs.motion_scale_y == 4.f,
           "XeFG uses full guide pixels for both cropped and full-frame 2x output");
+    Check(inputs.hudless.texture == clean->image.Get() && inputs.hudless.extent.x == width * 2
+              && inputs.hudless.extent.y == 8 && inputs.hudless.producer_fence == gpu->fence.Get()
+              && inputs.hudless.producer_value == gpu->serial && !inputs.ui.texture,
+          "XeFG receives the restored SR frame's clean layer, mapped view and producer fence");
+    auto& edited = stream.sr_layers.edited_hudless;
+    edited = {.texture = gpu->Texture(16, 8), .width = 16, .height = 8};
+    frame.nr_edited = true;
+    inputs.hudless = {};
+    runtime::ResolveStandaloneXeFGInputs(&frame, nullptr, &inputs, nullptr);
+    Check(inputs.hudless.texture == edited.texture.Get() && inputs.hudless.extent.x == width * 2,
+          "the Post-SR NR edit supersedes the unedited SR layer");
+    edited = {};
   }
   runtime::present_streams.erase(gpu);
   runtime::standalone_xefg_frontend = old;

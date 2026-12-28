@@ -6140,7 +6140,7 @@ void UnregisterOutputSampling() {
 // The SDK double validates its real parameter map and writes black into
 // the private inference surface. WARP then runs the actual RGB-only draw.
 static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delivery, bool native_size, bool hud = false,
-                                bool packed = false) {
+                                bool packed = false, bool crop = false) {
   namespace nr = renodx::addons::dlss5;
   namespace dlss = nr::native_dlaa;
   namespace backend = nr::temporal_backend;
@@ -6148,6 +6148,7 @@ static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delive
   const UINT width = guides.width, height = guides.height;
   const UINT scale = native_size ? 1u : 2u;
   const bool in_place = native_size && hud;
+  const UINT left = crop ? width / 4 : 0;
   const bool current_only = hud && delivery.motion_source == backend::MotionSourceDx12::AMD_ESTIMATED;
   ComPtr<ID3D12Resource> confidence;
   auto selected = guides;
@@ -6199,7 +6200,7 @@ static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delive
               },
               .create = +[](ID3D12GraphicsCommandList*, NVSDK_NGX_Feature feature,
                             NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** handle) {
-                const bool same = model.color->GetDesc().Width == model.width;
+                const bool same = model.color->GetDesc().Width >= model.width;
                 const auto flags = native::GetInt(params, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, -1);
                 if (feature != NVSDK_NGX_Feature_SuperSampling
                     || (flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0
@@ -6234,7 +6235,7 @@ static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delive
               .release = +[](NVSDK_NGX_Handle*) { return NVSDK_NGX_Result_Success; }},
       .device = gpu.device};
   runtime.device_identity = runtime.Identity(gpu.device.Get());
-  const backend::FrameDx12 source{.commands = gpu.list.Get(), .color = color.Get(),
+  backend::FrameDx12 source{.commands = gpu.list.Get(), .color = color.Get(),
       .color_state = D3D12_RESOURCE_STATE_COMMON, .color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
       .source_generation = guides.source_generation, .source_sequence = guides.source_sequence};
   dlss::PresentInputDx12 input{
@@ -6259,6 +6260,12 @@ static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delive
   bad.source = &alias;
   Check(edit.Record(&runtime, bad).status.result == dlss::Result::INVALID_INPUT && model.calls == 0,
         "reject using the source itself as the Carrier destination");
+  if (crop) {
+    source.visible_x = left;
+    source.visible_width = width - left;
+    source.visible_height = height;
+    model.width = source.visible_width;
+  }
   if (hud) {
     input.guides = &selected;
     if (in_place) input.upscale_target = nullptr;
@@ -6292,17 +6299,22 @@ static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delive
   const auto pixels = gpu.ReadTexture(output);
   const auto scene = hud ? gpu.ReadTexture(clean_output) : std::vector<uint8_t>{};
   for (size_t pixel = 0; pixel < pixels.size(); pixel += 4) {
-    const auto x = (pixel / 4) % model.width;
+    const auto x = (pixel / 4) % (width * scale);
+    if (x < left) {
+      Check(pixels[pixel] == 0x53 && pixels[pixel + 1] == 0x53 && pixels[pixel + 2] == 0x53,
+            "pixels outside the active view stay in the original image");
+      continue;
+    }
     const auto alpha = in_place ? 0x53 : 0x97;
     Check(pixels[pixel + 3] == alpha, "the final draw preserves the prefilled alpha");
     if (hud) {
-      if (x + 1 == model.width / 2 || x == model.width / 2) continue;  // Bilinear edge coverage.
-      const auto red = current_only ? (x > model.width / 2 ? 0x08 : 0x53) : 0;
+      if (x + 1 == width * scale / 2 || x == width * scale / 2) continue;  // Bilinear edge coverage.
+      const auto red = current_only ? (x > width * scale / 2 ? 0x08 : 0x53) : 0;
       const auto channel = current_only ? 0x53 : 0;
       Check(scene[pixel] == red && scene[pixel + 1] == channel && scene[pixel + 2] == channel,
             "FG receives resolved or current-only scene without UI");
     }
-    const auto code = current_only || (hud && x > model.width / 2) ? 0x53 : 0;
+    const auto code = current_only || (hud && x > width * scale / 2) ? 0x53 : 0;
     Check(pixels[pixel] == code && pixels[pixel + 1] == code && pixels[pixel + 2] == code,
           "SR modifies the scene and restores only game-composited pixels");
   }
@@ -7921,6 +7933,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                 CheckCarrierResolve(gpu, submit, delivery, true, true);
                 CheckCarrierResolve(gpu, submit, delivery, false, true);
                 if (!use_motion) CheckCarrierResolve(gpu, submit, delivery, true, true, true);
+                CheckCarrierResolve(gpu, submit, delivery, true, true, false, true);
                 std::cout << "CARRIER_PRESENT_SR motion=" << status.sr_motion << " depth=" << status.sr_depth
                           << " dlaa=1 upscale=2 original=preserved alpha=preserved model=mock\n";
               }
