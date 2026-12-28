@@ -35,7 +35,7 @@
   {
     const std::array hotkeys = {&runtime::kSetToggleKey, &runtime::kSetScreenshotKey, &runtime::kSetOfficialCycleKey,
                                 &runtime::kSetCustomCycleKey, &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey,
-                                &runtime::kSetFgToggleKey};
+                                &runtime::kSetFgToggleKey, &runtime::kSetFloatingMenuKey};
     Json clear = Json::object(), prior = Json::object();
     for (const auto* setting : hotkeys) {
       clear[setting->key] = 0;
@@ -45,7 +45,7 @@
           "Full profiles accept an explicitly unbound value for every keyboard action.");
     Check(adapter::Undo(&error) && std::ranges::all_of(hotkeys, [&](const auto* setting) {
             return prior[setting->key] == static_cast<unsigned>(setting->Get());
-          }), "Undo restores the seven previous single/chord/unbound assignments.");
+          }), "Undo restores the previous single/chord/unbound assignments.");
     Check(adapter::Apply({.scope = presets::Scope::FULL, .settings = clear}, true, false, &error),
           "Persist an explicit zero through each existing key.");
     runtime::LoadConfiguration();

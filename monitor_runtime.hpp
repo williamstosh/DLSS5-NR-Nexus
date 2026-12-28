@@ -886,7 +886,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     pacing_owner = cadence.pacing.owner;
   }
   presentmon::client::Reading external;
-  if (need_monitor && (monitor_requested.load(std::memory_order_relaxed) || hud_overlay_open.load(std::memory_order_relaxed)) && owner != nullptr
+  if (need_monitor && (monitor_requested.load(std::memory_order_relaxed) || MenuOpen()) && owner != nullptr
       && cadence.owner == owner && cadence.epoch == epoch) {
     const auto hwnd = reinterpret_cast<uintptr_t>(owner->get_hwnd());
     // App proxy addresses and Vulkan handles do not identify the native DXGI writer.

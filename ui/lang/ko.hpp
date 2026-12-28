@@ -2972,6 +2972,9 @@ inline constexpr Translation kKo[] = {
     {"Inherited: legacy SDR behavior; HDR at final Present only.", "상속: 레거시 SDR 동작, HDR은 최종 Present만."},
     {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "끄기는 기존 SDR 블록 차감을 생략하고, 상속은 전역 모드를 사용합니다."},
     {"Core features", "핵심 기능"},
+    {"Open / close Nexus window", "Nexus 창 열기 / 닫기"},
+    {"Open Nexus window", "Nexus 창 열기"},
+    {"Continue here", "여기서 계속"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

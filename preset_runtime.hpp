@@ -141,7 +141,7 @@ inline bool StoredInScope(const presets::FieldRule& rule, presets::Scope scope, 
 
 inline bool IsHotkeyBindingField(std::string_view key) {
   return key == "NRToggleKey" || key == "NRScreenshotKey" || key == "NROfficialCycleKey" || key == "NRCustomCycleKey"
-      || key == "NRMonitorKey" || key == "NRMonitorModeKey" || key == "NRToggleFGKey";
+      || key == "NRMonitorKey" || key == "NRMonitorModeKey" || key == "NRToggleFGKey" || key == "UiFloatingMenuKey";
 }
 
 inline bool PreserveKeyPresence(std::string_view key) {

@@ -2972,6 +2972,9 @@ inline constexpr Translation kTr[] = {
     {"Inherited: legacy SDR behavior; HDR at final Present only.", "Devralınan: eski SDR davranışı; HDR yalnızca son Present'ta."},
     {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "Kapalı, eski SDR blok çıkarmasını atlar; devral seçeneği genel modu kullanır."},
     {"Core features", "Temel özellikler"},
+    {"Open / close Nexus window", "Nexus penceresini aç / kapat"},
+    {"Open Nexus window", "Nexus penceresini aç"},
+    {"Continue here", "Burada devam et"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -2132,8 +2132,9 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
     };
     const std::array hotkey_settings = {&runtime::kSetToggleKey, &runtime::kSetScreenshotKey,
                                         &runtime::kSetOfficialCycleKey, &runtime::kSetCustomCycleKey,
-                                        &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey, &runtime::kSetFgToggleKey};
-    const std::array<unsigned, 7> default_keys = {VK_F6, VK_F3, 0, 0, VK_F10, VK_F8, VK_F7};
+                                        &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey, &runtime::kSetFgToggleKey,
+                                        &runtime::kSetFloatingMenuKey};
+    const std::array<unsigned, 8> default_keys = {VK_F6, VK_F3, 0, 0, VK_F10, VK_F8, VK_F7, 0x100u | VK_F12};
     const auto keys_match = [&](const auto& expected) {
       for (size_t i = 0; i < expected.size(); ++i) {
         if (hotkey_settings[i]->Get() != expected[i]) return false;
@@ -2143,7 +2144,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
     for (const char* ini : std::array<const char*, 2>{nullptr, "[INPUT]\nKeyOverlay=36,0,0,0\n"}) {
       load_theme_case(ini, ui::ThemeId::CYBER_NEON);
       check(keys_match(default_keys),
-            "fresh and host-only INIs start with the new seven shortcuts and both cycles off");
+            "fresh and host-only INIs keep the previous shortcuts and a non-conflicting window chord");
       check(runtime::ui_runtime_monitor_state.minimal && !runtime::ui_runtime_monitor_state.detailed
                 && !runtime::ui_runtime_monitor_state.trends
                 && runtime::ui_runtime_monitor_state.background_opacity == 0.f,
@@ -2179,7 +2180,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           "explicit monitor reset selects and persists transparent minimal defaults");
     load_monitor_session("NRToggleKey=0\nNRCustomCycleKey=121\nNRMonitorModeKey=843\n"
                          "NROfficialCycleEnabled=0\nNRCustomCycleEnabled=1\n");
-    const std::array<unsigned, 7> partial_old = {0, VK_F3, 0, VK_F10, VK_F11, 843, VK_F7};
+    const std::array<unsigned, 8> partial_old = {0, VK_F3, 0, VK_F10, VK_F11, 843, VK_F7, 0x100u | VK_F12};
     check(keys_match(partial_old),
           "partial INI preserves Clear, an enabled F10 cycle and a chord; missing FG receives F7");
     {
@@ -2194,6 +2195,12 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
               "an omitted shortcut in a legacy full preset leaves the existing binding alone");
       }
     }
+    load_monitor_session("NRToggleKey=379\n");
+    check(runtime::toggle_hotkey == (0x100u | VK_F12) && runtime::floating_menu_key == 0,
+          "an existing explicit Ctrl+F12 binding wins over the newly introduced default");
+    load_monitor_session("UiFloatingMenuKey=0\n");
+    check(runtime::floating_menu_key == 0 && renodx::addons::dlss5::presets::FindRule("UiFloatingMenuKey"),
+          "explicitly cleared window binding remains unbound and is exported");
     runtime::ResetSettings({runtime::kHotkeySettings});
     runtime::LoadConfiguration();
     check(keys_match(default_keys),
@@ -2563,6 +2570,8 @@ int main() {
                 && pacing->text_color == ImGui::GetColorU32(theme.text_primary),
             "actual rendered measurements use the theme-tinted value color, not labels or algorithm text");
     };
+    bool floating_menu_fixture = false;
+    bool embedded_menu_fixture = true;
     const auto frame = [&](const ui::StatusCard* diagnostic_case = nullptr) {
       items.clear();
       overflow_origins.clear();
@@ -2723,7 +2732,7 @@ int main() {
         ui::PushPanelTheme(theme);
         runtime::DrawRuntimeStatus(*diagnostic_case);
       } else {
-        runtime::OnOverlay(overlay_runtime_fixture);
+        if (embedded_menu_fixture) runtime::OnOverlay(overlay_runtime_fixture);
         if (hud_fixture) {
           // Font/mesh preparation can exceed a real Toast's lifetime. Capture
           // its initial visible phase without changing production timing.
@@ -2745,6 +2754,11 @@ int main() {
       panel_total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - panel_start).count();
       ++panel_frames;
       ImGui::End();
+      if (floating_menu_fixture) runtime::OnFloatingMenuOverlay(nullptr);
+      check(std::memcmp(&style_before, &ImGui::GetStyle(), sizeof(style_before)) == 0
+                && context.ColorStack.Size == color_depth && context.StyleVarStack.Size == var_depth
+                && context.FontStack.Size == font_depth,
+            "floating host restores host style and stacks");
       ImGui::Render();
       check(ui::style_depth == 0, "production menu leaks a style scope");
       for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
@@ -2764,6 +2778,7 @@ int main() {
         }
         if (window->Active && (window->Flags & ImGuiWindowFlags_ChildWindow) != 0
             && (std::strstr(window->Name, "NR Nexus menu fixture") != nullptr
+                || std::strstr(window->Name, "nr_nexus_floating") != nullptr
                 || std::strstr(window->Name, "nr_preset_manager") != nullptr)) {
           const float content_right = window->Pos.x + window->Size.x - window->WindowPadding.x - window->ScrollbarSizes.x;
           const float overflow = window->DC.CursorMaxPos.x - content_right;

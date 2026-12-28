@@ -63,6 +63,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     for (int language : {1, 14}) {
       const std::string suffix = (language == 14 ? "-zh" : "-en");
+      scenarios.push_back({.id = "floating-host" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+                           .action = "floating-host", .language = language, .width = 1280.f, .font = 20.f});
       scenarios.push_back({.id = "carrier-controls" + suffix, .action = "carrier-controls", .language = language,
                            .width = (language == 14 ? 480.f : 760.f), .font = 22.f});
       scenarios.push_back({.id = "dlss-sr" + suffix, .action = "r7-dlss-sr", .language = language,
@@ -559,6 +561,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     namespace temporal_client = renodx::addons::dlss5::temporal_backend::client;
     std::shared_ptr<temporal_client::Module> saved_amd_flow_module;
     std::function<void()> restore_hotkey_fixture;
+    std::function<void()> restore_floating_fixture;
     update::Snapshot update_evidence;
     std::optional<ui::driver_settings::State> saved_carrier_state;
     if (carrier_snapshot) {
@@ -1673,6 +1676,100 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!choice.disabled, "the production option is enabled");
       click(choice);
     };
+    if (scenario.action == "floating-host") {
+      using Page = ui::menu_navigation::Page;
+      using Surface = runtime::MenuHostState::Surface;
+      const auto saved_page = runtime::ui_menu_page;
+      const auto saved_overlay = runtime::hud_overlay_open.load();
+      const auto saved_key = runtime::floating_menu_key.load();
+      const auto saved_monitor = runtime::monitor_requested.load();
+      const auto original_display = io.DisplaySize;
+      const auto width = panel_width;
+      const auto height = panel_height;
+      runtime::monitor_requested = false;
+      runtime::floating_menu_key = ui::hotkey::Chord(VK_F12, ui::hotkey::kCtrl);
+      runtime::floating_menu_open = false;
+      runtime::hud_overlay_open = true;
+      runtime::menu_host = {};
+      runtime::ui_menu_page = static_cast<int>(Page::GENERAL);
+      floating_menu_fixture = true;
+      panel_width = 380.f;
+      panel_height = 760.f;
+      io.DisplaySize = ImVec2(1280.f, 800.f);
+      frame(); frame();
+      const auto* embedded = menu_settings_window();
+      const auto scene_id = ImHashStr("scene_data", 0, embedded->ID);
+      check(items.contains(scene_id), "the actual narrow General page has Scene data");
+      if (!(items.at(scene_id).status & ImGuiItemStatusFlags_Opened)) click(items.at(scene_id));
+      check(items.at(scene_id).status & ImGuiItemStatusFlags_Opened, "embedded host opens the real Scene data group");
+      const auto before = profile::Snapshot();
+      const auto press_window = [&](bool overlay) {
+        runtime::floating_menu_key_edge = {};
+        for (bool down : {false, false, true, true, false}) {
+          runtime::PollBoundHotkeys([&](uint32_t vk) { return down && (vk == VK_CONTROL || vk == VK_F12); },
+              true, overlay, false);
+        }
+      };
+      press_window(true);
+      check(runtime::floating_menu_open, "Ctrl+F12 edge opens independent host once");
+      settle();
+      check(runtime::menu_host.drawn == Surface::FLOATING && runtime::ui_menu_page == static_cast<int>(Page::GENERAL)
+                && std::string_view(menu_settings_window()->Name).find("nr_nexus_floating") != std::string_view::npos,
+            "one actual floating body keeps the General page, the inactive embedded host has a transfer action");
+      const auto* floating = menu_settings_window();
+      const auto floating_scene = ImHashStr("scene_data", 0, floating->ID);
+      check(items.contains(floating_scene) && (items.at(floating_scene).status & ImGuiItemStatusFlags_Opened),
+            "the floating host retains the actual open Scene data disclosure");
+      check(profile::Snapshot() == before, "host navigation alone leaves player configuration untouched");
+      const auto* floating_window = ImGui::FindWindowByName(NR_NEXUS_ADDON_NAME "###nr_nexus_floating");
+      check(floating_window && floating_window->Active && floating_window->Size.x > 700.f,
+            "the real independent window uses wide geometry");
+      click(find(ui::Tr("Neural Rendering")));
+      settle();
+      check(runtime::ui_menu_page == static_cast<int>(Page::NEURAL_RENDERING), "floating host uses real shared navigation");
+      const auto transfer = find("take_nexus_menu");
+      click(transfer);
+      settle();
+      check(runtime::menu_host.drawn == Surface::EMBEDDED && runtime::ui_menu_page == static_cast<int>(Page::NEURAL_RENDERING)
+                && std::string_view(menu_settings_window()->Name).find("NR Nexus menu fixture") != std::string_view::npos,
+            "transfer uses the same settings and navigation, not a second body");
+      runtime::hud_overlay_open = false;
+      embedded_menu_fixture = false;
+      settle();
+      check(runtime::menu_host.drawn == Surface::FLOATING && runtime::ui_menu_page == static_cast<int>(Page::NEURAL_RENDERING),
+            "floating surface continues when ReShade overlay closes");
+      click(find(ui::Tr("Overview")));
+      settle();
+      check(runtime::ui_menu_page == static_cast<int>(Page::OVERVIEW) && profile::Snapshot() == before,
+            "standalone Overview still consumes the shared real getters and actions");
+      interaction = "production independent ImGui floating host; transfer and navigation exercised without game";
+      press_window(true);
+      settle();
+      check(!runtime::floating_menu_open && !runtime::MenuOpen(), "toggle closes the last menu surface");
+      check(!floating_window->Active && !runtime::menu_host.floating_seen, "closed floating menu does not render a settings body");
+      // Reopen from the gameplay reader for the actual standalone screenshot.
+      press_window(false);
+      settle();
+      check(runtime::floating_menu_open && runtime::menu_host.drawn == Surface::FLOATING,
+            "standalone hotkey reopens the same production surface");
+      panel_width = 1280.f;
+      panel_height = 800.f;
+      settle();
+      restore_floating_fixture = [&, saved_overlay, saved_key, saved_monitor, width, height, original_display, saved_page] {
+        runtime::floating_menu_open = false;
+        runtime::CloseFloatingMenu();
+        floating_menu_fixture = false;
+        embedded_menu_fixture = true;
+        runtime::hud_overlay_open = saved_overlay;
+        runtime::floating_menu_key = saved_key;
+        runtime::monitor_requested = saved_monitor;
+        panel_width = width;
+        panel_height = height;
+        io.DisplaySize = original_display;
+        runtime::ui_menu_page = saved_page;
+        runtime::menu_host = {};
+      };
+    }
     if (scenario.action == "six-page") {
       using Page = ui::menu_navigation::Page;
       const auto baseline = profile::Snapshot();
@@ -5133,9 +5230,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     } else if (scenario.action == "r3-hotkey") {
       const std::array settings = {&runtime::kSetToggleKey, &runtime::kSetScreenshotKey, &runtime::kSetOfficialCycleKey,
                                    &runtime::kSetCustomCycleKey, &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey,
-                                   &runtime::kSetFgToggleKey, &runtime::kSetIndependentFg};
-      std::array<float, 8> original{};
-      std::array<std::array<char, 24>, 8> ini{};
+                                   &runtime::kSetFgToggleKey, &runtime::kSetIndependentFg, &runtime::kSetFloatingMenuKey};
+      std::array<float, 9> original{};
+      std::array<std::array<char, 24>, 9> ini{};
       for (size_t i = 0; i < settings.size(); ++i) {
         original[i] = settings[i]->Get();
         GetPrivateProfileStringA(runtime::kConfigSection, settings[i]->key, "", ini[i].data(),
@@ -5260,6 +5357,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
       };
       check_factory_keys(false);
+      check(settings[8]->Get() == (0x100u | VK_F12) && find(settings[8]->key).label.starts_with("Ctrl+F12"),
+            "the window shortcut displays its actual new binding");
       float previous_bottom = find(settings[0]->key).rect.Max.y;
       for (const auto* setting : {settings[6], settings[4], settings[5], settings[2], settings[3], settings[1]}) {
         const Item row = find(setting->key);
@@ -6646,6 +6745,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       hdr::published.latest = saved_hdr;
     }
     if (restore_hotkey_fixture) restore_hotkey_fixture();
+    if (restore_floating_fixture) restore_floating_fixture();
     runtime::nr_adaptive_enabled = saved_adaptive_enabled;
     runtime::nr_adaptive_target_fps = saved_adaptive_target;
     runtime::nr_adaptive_min_scale = saved_adaptive_minimum;

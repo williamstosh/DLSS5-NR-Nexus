@@ -2973,6 +2973,9 @@ inline constexpr Translation kZhHant[] = {
     {"Inherited: legacy SDR behavior; HDR at final Present only.", "繼承舊行為：SDR 沿用舊版，HDR 僅最終 Present。"},
     {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "關閉將略過 SDR 的舊版分塊扣除；繼承則沿用全域模式。"},
     {"Core features", "核心功能"},
+    {"Open / close Nexus window", "開啟／關閉 Nexus 浮動視窗"},
+    {"Open Nexus window", "開啟 Nexus 浮動視窗"},
+    {"Continue here", "在此繼續"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

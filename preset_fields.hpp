@@ -292,6 +292,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRToggleKey", .label = "Toggle NR", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},
       {.key = "NRMonitorKey", .label = "Show / hide runtime monitor", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},
       {.key = "NRMonitorModeKey", .label = "Cycle runtime monitor mode", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},
+      {.key = "UiFloatingMenuKey", .label = "Open / close Nexus window", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},
       {.key = "UiMonitorKeepVisible", .label = "Keep monitor visible after closing the menu", .group = "Interface", .minimum = 0, .maximum = 1, .category = FieldRule::GENERAL},
       {.key = "NROfficialCycleKey", .label = "Cycle official profiles", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},
       {.key = "NRCustomCycleKey", .label = "Cycle custom profiles", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},

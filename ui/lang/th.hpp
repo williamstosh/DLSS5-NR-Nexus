@@ -2972,6 +2972,9 @@ inline constexpr Translation kTh[] = {
     {"Inherited: legacy SDR behavior; HDR at final Present only.", "สืบทอด: พฤติกรรม SDR แบบเดิม; HDR เฉพาะ Present สุดท้าย"},
     {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "ปิดจะข้ามการลบค่าต่อบล็อก SDR แบบเดิม ส่วนสืบทอดจะใช้โหมดส่วนกลาง"},
     {"Core features", "คุณสมบัติหลัก"},
+    {"Open / close Nexus window", "เปิด / ปิดหน้าต่าง Nexus"},
+    {"Open Nexus window", "เปิดหน้าต่าง Nexus"},
+    {"Continue here", "ดำเนินการต่อที่นี่"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

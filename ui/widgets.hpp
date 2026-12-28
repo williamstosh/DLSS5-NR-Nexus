@@ -28,6 +28,7 @@
 #include <format>
 #include <optional>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -885,37 +886,56 @@ struct FoldState {
   unsigned epoch = 0;
   bool seen = false;
 };
+struct SharedFold {
+  ImGuiID widget = 0;
+  unsigned epoch = 0;
+  bool open = false;
+};
 struct FoldScope {
   unsigned epoch = 0;
   bool target = false;
   std::unordered_map<ImGuiID, FoldState> nodes;
+  // Stable English keys in one page/pass. ImGui's own widget ID includes
+  // the host window, so it cannot carry a disclosure across host transfer.
+  std::map<std::string, SharedFold, std::less<>> shared;
 };
 inline std::array<FoldScope, menu_navigation::kPageOrder.size() * 8> fold_scopes;
 inline int fold_scope = -1;
-inline void PrepareFold(const char* id, bool changed = false) {
+inline SharedFold* PrepareFold(const char* id, bool changed = false) {
   if (expand_all_sections) {
     ImGui::SetNextItemOpen(true);
-    return;
+    return nullptr;
   }
-  if (fold_scope < 0) return;
+  if (fold_scope < 0) return nullptr;
   FoldScope& scope = fold_scopes[fold_scope];
-  FoldState& state = scope.nodes[ImGui::GetID(id)];
-  if (state.epoch != scope.epoch) {
+  const auto widget = ImGui::GetID(id);
+  FoldState& state = scope.nodes[widget];
+  auto found = scope.shared.find(id);
+  if (found == scope.shared.end()) found = scope.shared.try_emplace(id).first;
+  auto& shared = found->second;
+  if (shared.widget && shared.widget != widget && shared.epoch == scope.epoch) {
+    ImGui::SetNextItemOpen(shared.open);
+    state.epoch = scope.epoch;
+  } else if (state.epoch != scope.epoch) {
     ImGui::SetNextItemOpen(scope.target);
     state.epoch = scope.epoch;
   } else if (!state.seen && changed && scope.epoch == 0) {
     ImGui::SetNextItemOpen(true, ImGuiCond_Once);
   }
   state.seen = true;
+  shared.widget = widget;
+  shared.epoch = scope.epoch;
+  return &shared;
 }
 inline bool TreeNode(const char* id, const char* title, ImGuiTreeNodeFlags flags = 0, bool changed = false) {
-  PrepareFold(id, changed);
+  auto* shared = PrepareFold(id, changed);
   const float width = (std::max)(0.f, ImGui::GetContentRegionAvail().x
                                           - ImGui::GetFontSize() - ImGui::GetStyle().FramePadding.x * 3.f);
   const std::string caption = std::string(title) + (changed ? std::string(" (") + Tr(text::kChanged) + ")" : "");
   const std::string shown = Ellipsize(caption.c_str(), width);
   const bool open = ImGui::TreeNodeEx(id, flags | ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_SpanAvailWidth,
                                       "%s", shown.c_str());
+  if (shared) shared->open = open;
   if (open) {
     const ImVec2 begin = ImGui::GetItemRectMin();
     const ImVec2 end = ImGui::GetItemRectMax();
@@ -1144,13 +1164,14 @@ inline bool SectionHeader(const char* english, const char* hint, const char* res
   const std::string shown_title = Ellipsize(title, (std::max)(0.f, right - at.x - font - pad * 3.f - reserved));
   const float title_end = at.x + font + pad * 3.f + ImGui::CalcTextSize(shown_title.c_str()).x;
   bool open = false;
-  PrepareFold((std::string("###") + english).c_str(), modified);
+  auto* shared = PrepareFold((std::string("###") + english).c_str(), modified);
   {
     StyleScope tall;
     tall.Var(ImGuiStyleVar_FramePadding, ImVec2(pad, kPadY));
     open = ImGui::CollapsingHeader((shown_title + "###" + english).c_str(),
                                    ImGuiTreeNodeFlags_AllowOverlap);
   }
+  if (shared) shared->open = open;
   if (shown_title != title) {
     ItemTooltip("%s", title);
   }

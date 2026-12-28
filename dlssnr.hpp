@@ -3376,6 +3376,13 @@ inline std::shared_mutex profile_keys_mutex;
 inline std::array<ui::ProfileKeyEdge, 2> profile_key_edges;
 // Shared by the gameplay and ReShade input readers.
 inline std::atomic_bool hud_overlay_open{false};
+inline std::atomic_bool floating_menu_open{false};
+inline std::atomic_uint32_t floating_menu_key{ui::hotkey::Chord(VK_F12, ui::hotkey::kCtrl)};
+inline ui::hotkey::Edge floating_menu_key_edge;
+
+inline bool MenuOpen() {
+  return hud_overlay_open.load(std::memory_order_relaxed) || floating_menu_open.load(std::memory_order_relaxed);
+}
 inline std::atomic_uint32_t monitor_hotkey{defaults::kMonitorHotkey};
 inline std::atomic_uint32_t monitor_mode_key{defaults::kMonitorModeHotkey};
 inline std::atomic_uint32_t host_overlay_hotkey{VK_HOME};
@@ -3430,16 +3437,16 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
 inline ui::StatusCard CurrentOutputCard(reshade::api::effect_runtime* runtime,
     const std::optional<fg::xefg::StatusSnapshot>& xefg);
 
-inline std::array<uint32_t, 7> HotkeyBindings() {
+inline std::array<uint32_t, 8> HotkeyBindings() {
   return {toggle_hotkey.load(), screenshot_hotkey.load(), official_cycle_key.load(), custom_cycle_key.load(),
-          monitor_hotkey.load(), monitor_mode_key.load(), fg_toggle_hotkey.load()};
+          monitor_hotkey.load(), monitor_mode_key.load(), fg_toggle_hotkey.load(), floating_menu_key.load()};
 }
 
 inline const char* ConflictingHotkeyAction(uint32_t candidate, std::size_t action) {
   if (candidate == 0) return nullptr;
   if (HostOverlayBindingConflicts(candidate)) return "ReShade overlay";
   constexpr const char* labels[] = {"Toggle NR", "Screenshot", "Cycle official profiles", "Cycle custom profiles",
-                                   "Show / hide runtime monitor", "Cycle runtime monitor mode", "Toggle frame generation"};
+                                   "Show / hide runtime monitor", "Cycle runtime monitor mode", "Toggle frame generation", "Open / close Nexus window"};
   const auto keys = HotkeyBindings();
   static_assert(std::size(labels) == std::tuple_size_v<decltype(keys)>);
   for (std::size_t i = 0; i < keys.size(); ++i) {
@@ -3463,7 +3470,7 @@ inline void ToggleMonitor() {
   monitor_visibility_dirty = true;
   if (previous) {
     gpu_timers::monitor_events.enabled = false;
-    if (!hud_overlay_open.load(std::memory_order_relaxed)) presentmon::client::Stop();
+    if (!MenuOpen()) presentmon::client::Stop();
   }
   monitor_observation_epoch.fetch_add(1);
   monitor_history_epoch.fetch_add(1);
@@ -3492,7 +3499,7 @@ inline bool ProfileKeyConflict(std::size_t action) {
   const auto keys = HotkeyBindings();
   if (keys[action] == 0) return false;
   return HostOverlayBindingConflicts(keys[action])
-      || ui::HotkeyConflict(keys, {true, true, true, true, true, true, true}, action);
+      || ui::HotkeyConflict(keys, {true, true, true, true, true, true, true, true}, action);
 }
 
 inline void PollProfileKeys(bool official_down, bool custom_down, bool permitted, uint32_t modifiers = 0, bool other_down = false) {
@@ -3500,7 +3507,7 @@ inline void PollProfileKeys(bool official_down, bool custom_down, bool permitted
   const bool downs[] = {official_down, custom_down};
   const uint32_t keys[] = {official_cycle_key.load(), custom_cycle_key.load()};
   for (std::size_t i = 0; i < profile_key_edges.size(); ++i) {
-    if (profile_key_edges[i].Poll(keys[i], keys[i] != 0, downs[i], permitted && !ProfileKeyConflict(i + 2), hud_overlay_open.load(), modifiers, other_down)) {
+    if (profile_key_edges[i].Poll(keys[i], keys[i] != 0, downs[i], permitted && !ProfileKeyConflict(i + 2), MenuOpen(), modifiers, other_down)) {
       uint32_t empty = 0;
       profile_cycle_request.compare_exchange_strong(empty, static_cast<uint32_t>(i + 1));
     }
@@ -32196,6 +32203,10 @@ inline void PollBoundHotkeys(IsDown read_down, bool permitted, bool overlay, boo
                                 permitted && !ProfileKeyConflict(6), overlay, other_down)) {
       fg_toggle_key_request = bindings[6];
     }
+    if (floating_menu_key_edge.Poll(bindings[7], base_down(bindings[7]), modifiers, bindings[7] != 0,
+                                    permitted && !ProfileKeyConflict(7), overlay, other_down)) {
+      floating_menu_open.store(!floating_menu_open.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    }
   }
   if (fire[0]) ToggleNrFromHotkey(bindings[0], overlay);
   if (fire[1]) screenshot::RequestCapture();
@@ -32204,7 +32215,7 @@ inline void PollBoundHotkeys(IsDown read_down, bool permitted, bool overlay, boo
 inline void PollHotkeys() {
   const FgRenderScope render_scope;
   const uint32_t toggle_key = toggle_hotkey.load(std::memory_order_relaxed);
-  if (!hud_overlay_open.load()) {
+  if (!MenuOpen()) {
     PollBoundHotkeys([](uint32_t vk) { return (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0; },
         bridge::HotkeyForeground() && hotkey_capture_target.load() == 0, false, true);
   }
@@ -32258,7 +32269,7 @@ inline void PollHotkeys() {
 // ReShade's own input remains available when the overlay blocks the game's Win32 keyboard state.
 inline void OnOverlayHotkeys(reshade::api::effect_runtime* runtime) {
   const FgRenderScope render_scope;
-  if (!hud_overlay_open.load()) return;
+  if (!MenuOpen()) return;
   // ReShade saves KeyOverlay when its active shortcut field receives a key (Backspace clears it).
   if (ImGui::IsAnyItemActive() && runtime->last_key_pressed() != 0) RefreshHostOverlayHotkey(runtime);
   const HWND hwnd = static_cast<HWND>(runtime->get_hwnd());
@@ -33590,19 +33601,19 @@ inline bool OnReshadeOpenOverlay(reshade::api::effect_runtime* runtime,
     if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0)) {
       ui::SetInteractionMotionAllowed(animations != FALSE);
     }
-  } else {
+  } else if (!floating_menu_open.load()) {
     ui::ResetInteractionMotion();
   }
   if (open && monitor_visible_preference.load()) {
     monitor_requested = true;
   }
-  if (!open && !monitor_keep_visible.load()) {
+  if (!open && !floating_menu_open.load() && !monitor_keep_visible.load()) {
     presentmon::client::Stop();
     monitor_requested = false;
     gpu_timers::monitor_events.enabled = false;
     monitor_history_epoch.fetch_add(1);
   }
-  if (!open) {
+  if (!open && !floating_menu_open.load()) {
     nr_adaptive_editing.store(false, std::memory_order_relaxed);
     const auto target = hotkey_capture_target.exchange(0);
     if (target && runtime != nullptr
@@ -33812,7 +33823,7 @@ inline void OnHudOverlay(reshade::api::effect_runtime* runtime) {
     }
     return;
   }
-  if (hud_overlay_open.load(std::memory_order_relaxed)) return;
+  if (MenuOpen()) return;
   const bool selected_runtime = (runtime != nullptr && monitor_runtime.load() == runtime);
   const auto xefg = (selected_runtime ? ReadSelectedXefgStatus(runtime) : std::nullopt);
   int64_t toast_ns = 0;
@@ -35271,6 +35282,7 @@ inline void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
   host_gui_dx12::Forget(runtime);
   std::scoped_lock lock(overlay_listener_mutex);
   std::erase(live_effect_runtimes, runtime);
+  if (live_effect_runtimes.empty()) floating_menu_open = false;
   effect_runtime_generations.erase(runtime);
   CancelLateBridgePresent(nullptr, runtime);
   CancelDx12HostColor(nullptr, runtime);
@@ -35565,11 +35577,24 @@ inline void OnOrdinaryRenderTechnique(reshade::api::effect_runtime* runtime, res
   });
 }
 
+// The host callback is registered before the shared settings renderer is defined.
+inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime);
+
 inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime) {
   // Loading, no techniques or globally disabled effects can skip begin.
   // An already consumed turn cannot run again or include the host UI.
   GuardHook([&] { RunHostEffectsColor(runtime, nullptr); });
   OnHostGuiOverlay(runtime);
+  OnFloatingMenuOverlay(runtime);
+  if (floating_menu_open.load(std::memory_order_relaxed) && runtime != nullptr
+      && (monitor_runtime.load() == nullptr || monitor_runtime.load() == runtime)) {
+    bool listening = false;
+    {
+      std::scoped_lock lock(overlay_listener_mutex);
+      listening = overlay_listeners.hotkeys;
+    }
+    if (!listening) OnOverlayHotkeys(runtime);
+  }
 }
 
 inline void OnFinishPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
@@ -35820,12 +35845,12 @@ inline void OnPresent(
     listen(&overlay_listeners.hud,
            monitor_requested.load(std::memory_order_relaxed)
            || (hud_enabled.load(std::memory_order_relaxed)
-               && ((!overlay_open && (hud_pill.load(std::memory_order_relaxed)
+               && ((!MenuOpen() && (hud_pill.load(std::memory_order_relaxed)
                    || present_ns < hud_toast_until_ns.load(std::memory_order_relaxed)
                    || present_ns < health_notice_until_ns.load(std::memory_order_relaxed)))
                    || present_ns < profile_feedback_until_ns.load(std::memory_order_relaxed))),
            OnHudOverlay);
-    listen(&overlay_listeners.hotkeys, overlay_open, OnOverlayHotkeys);
+    listen(&overlay_listeners.hotkeys, MenuOpen(), OnOverlayHotkeys);
 
     // A dock whose tab-select frame never came (the overlay closed first)
     // is done: the next open must not pull this tab to the front.
@@ -37382,6 +37407,8 @@ inline constexpr Setting kSetOfficialCycleKey{"NROfficialCycleKey", &official_cy
 inline constexpr Setting kSetCustomCycleKey{"NRCustomCycleKey", &custom_cycle_key, defaults::kProfileCycleHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetMonitorKey{"NRMonitorKey", &monitor_hotkey, defaults::kMonitorHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetMonitorModeKey{"NRMonitorModeKey", &monitor_mode_key, defaults::kMonitorModeHotkey, SettingEffect::kNone};
+inline constexpr Setting kSetFloatingMenuKey{"UiFloatingMenuKey", &floating_menu_key,
+    ui::hotkey::Chord(VK_F12, ui::hotkey::kCtrl), SettingEffect::kNone};
 inline constexpr Setting kSetMonitorKeepVisible{"UiMonitorKeepVisible", &monitor_keep_visible, true, SettingEffect::kNone};
 inline constexpr Setting kSetScreenshotSource{
     "NRScreenshotSource", &screenshot::source_mode, 0u, SettingEffect::kNone};
@@ -37793,7 +37820,7 @@ inline constexpr const Setting* kStackingSettings[] = {
     &kSetPassAutoMask[2], &kSetPassUiCorrection[0], &kSetPassUiCorrection[1],
     &kSetPassUiCorrection[2]};
 inline constexpr const Setting* kHotkeySettings[] = {
-    &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey,
+    &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey, &kSetFloatingMenuKey,
     &kSetOfficialCycleKey, &kSetCustomCycleKey,
     &kSetToggleKey,        &kSetScreenshotKey,         &kSetScreenshotSource,
     &kSetScreenshotFormat, &kSetScreenshotLayout,      &kSetScreenshotJpegQuality,
@@ -38318,6 +38345,18 @@ inline std::atomic_int ui_panel_resets{0};
 // Set by the card's "Open Diagnostics" button; consumed by that section.
 inline bool ui_open_diagnostics = false;
 inline int ui_menu_page = 0;
+struct MenuHostState {
+  enum class Surface : uint8_t { EMBEDDED, FLOATING };
+  Surface active = Surface::EMBEDDED;
+  Surface drawn = Surface::EMBEDDED;
+  int frame = -1;
+  bool floating_seen = false;
+  ImGuiContext* context = nullptr;
+  std::array<float, ui::menu_navigation::kPageOrder.size()> scroll{};
+  std::optional<int> scroll_page;
+  bool transfer = false;
+};
+inline MenuHostState menu_host;
 inline thread_local ui::FgRouteObserver ui_fg_route;
 inline int ui_selected_pass = 0;
 inline bool ui_open_present_settings = false;
@@ -43723,7 +43762,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   // ReShade's own input pipeline. Escape or a second click cancels; a key
   // already in use leaves the recorder open with the owner's name and original binding.
   const std::array settings = {&kSetToggleKey, &kSetScreenshotKey, &kSetOfficialCycleKey,
-                               &kSetCustomCycleKey, &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey};
+                               &kSetCustomCycleKey, &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey, &kSetFloatingMenuKey};
   ImGui::TextWrapped("%s", ui::Tr("Game and overlay shortcuts can still trigger. If both respond, choose another base key."));
   static uint32_t rejected_key = 0;
   if (const auto interrupted = capture_closed_by_host.exchange(0); interrupted && hotkey_capture_target.load() == 0) {
@@ -43752,9 +43791,11 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
       if (ui::ActionButton(clear_label, (std::string("clear_") + setting.key).c_str())) {
         setting.Commit(0.f);
         hotkey_capture_target = 0;
-        if (target == 7 || target <= 2) {
+        if (target == 8 || target == 7 || target <= 2) {
           std::scoped_lock lock(primary_keys_mutex);
-          if (target == 7) {
+          if (target == 8) {
+            floating_menu_key_edge.SuppressUntilRelease();
+          } else if (target == 7) {
             fg_toggle_key_edge.SuppressUntilRelease();
             fg_toggle_key_request = 0;
           } else {
@@ -43797,10 +43838,14 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
           hotkey_capture_target = target;
         } else {
           setting.Commit(setting.fallback);
-          if (target == 7) {
+          if (target == 7 || target == 8) {
             std::scoped_lock lock(primary_keys_mutex);
-            fg_toggle_key_edge.SuppressUntilRelease();
-            fg_toggle_key_request = 0;
+            if (target == 8) {
+              floating_menu_key_edge.SuppressUntilRelease();
+            } else {
+              fg_toggle_key_edge.SuppressUntilRelease();
+              fg_toggle_key_request = 0;
+            }
           }
         }
       }
@@ -43824,6 +43869,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   };
   hotkey_button(text.Pick("NR Toggle Key", "Toggle NR"), kSetToggleKey, 1);
   hotkey_button("Toggle frame generation", kSetFgToggleKey, 7);
+  hotkey_button("Open / close Nexus window", kSetFloatingMenuKey, 8);
   hotkey_button("Show / hide runtime monitor", kSetMonitorKey, 5);
   hotkey_button("Cycle runtime monitor mode", kSetMonitorModeKey, 6,
                 CurrentShortcutTip(text, "Shortcut: %s. Cycle through monitor modes.", kSetMonitorModeKey).c_str());
@@ -43874,9 +43920,11 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
       rejected_key = vk;
     } else if (vk != 0) {
       const auto* setting = settings[capture_target - 1];
-      if (capture_target <= 2 || capture_target == 7) {
+      if (capture_target <= 2 || capture_target == 7 || capture_target == 8) {
         std::scoped_lock lock(primary_keys_mutex);
-        if (capture_target == 7) {
+        if (capture_target == 8) {
+          floating_menu_key_edge.SuppressUntilRelease();
+        } else if (capture_target == 7) {
           fg_toggle_key_edge.SuppressUntilRelease();
           fg_toggle_key_request = 0;
         } else {
@@ -45324,9 +45372,15 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
   if (ImGui::BeginChild("##nr_settings", ImVec2(0.f, 0.f), ImGuiChildFlags_None,
                         ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
     ImGui::PushTextWrapPos(0.f);
+    const bool new_page = menu_host.scroll_page != ui_menu_page;
+    const bool restore_scroll = menu_host.scroll_page && (new_page || menu_host.transfer);
     if (jump_to_diagnostics) {
       ImGui::SetScrollY(0.f);
+    } else if (restore_scroll) {
+      ImGui::SetScrollY(menu_host.scroll[ui_menu_page]);
     }
+    menu_host.scroll_page = ui_menu_page;
+    menu_host.transfer = false;
     bool reset = false;
     if (ui_menu_page == static_cast<int>(PanelPage::OVERVIEW)) {
       ui::SectionCaption("Overview", nullptr, false, true);
@@ -45351,6 +45405,13 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       ImGui::SetCursorPos(ImVec2(top.x, (std::max)(profiles_end, ImGui::GetCursorPosY())));
       ImGui::Dummy(ImVec2(0.f, 0.f));
       if (monitor) ToggleMonitor();
+      if (menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load()) {
+        const auto binding = floating_menu_key.load();
+        const auto shortcut = (!binding || HotkeyBindingConflict(binding, 7) ? std::string{} : VirtualKeyName(binding));
+        const auto label = (shortcut.empty() ? std::string(ui::Tr("Open Nexus window"))
+            : std::string(ui::Tr("Open Nexus window")) + " (" + shortcut + ")");
+        if (ui::ActionButton(label.c_str(), "open_nexus_window")) floating_menu_open = true;
+      }
       ui::SectionCaption("Core features", nullptr, false, true);
       char nr_title[256];
       ui::FormatCardTitle(nr_title, sizeof(nr_title), card);
@@ -45496,6 +45557,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         ImGui::PopID();
       }
     }
+    if (!restore_scroll && !jump_to_diagnostics) menu_host.scroll[*menu_host.scroll_page] = ImGui::GetScrollY();
     ImGui::PopTextWrapPos();
   }
   ImGui::EndChild();
@@ -45618,21 +45680,24 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
 // or another add-on's window; ui::style_depth is back to zero here or the
 // capture lane fails. The modern layout uses the available width and keeps
 // its settings scroller separate from the summary and category navigation.
-inline void OnOverlay(reshade::api::effect_runtime* runtime) {
+inline void DrawSharedMenuHost(reshade::api::effect_runtime* runtime, MenuHostState::Surface surface) {
+  if (menu_host.context != ImGui::GetCurrentContext()) {
+    menu_host.context = ImGui::GetCurrentContext();
+    menu_host.frame = -1;
+    menu_host.scroll_page.reset();
+  }
+  if (menu_host.frame == ImGui::GetFrameCount()) return;
+  menu_host.transfer |= menu_host.drawn != surface;
+  menu_host.drawn = surface;
+  menu_host.frame = ImGui::GetFrameCount();
   const FgRenderScope render_scope;
+  const int style_depth = ui::style_depth;
   const int64_t started = ui_capture_dir.empty() ? 0 : SteadyNowNs();
   // One palette for the whole callback, including its popups and custom draws.
   // A clicked preference is visible on the next frame without rebuilding NR.
   ui::SetTheme(ui_theme_choice.load(std::memory_order_relaxed));
   RefreshUiLanguage();
   ui::reset_buttons_drawn = 0;
-  overlay_window_stranded.store(
-      !ImGui::IsWindowDocked()
-              && (std::min)(ImGui::GetWindowWidth(), ImGui::GetWindowHeight())
-                     < ImGui::GetFontSize() * 8.f
-          ? ImGui::GetFrameCount()
-          : -1,
-      std::memory_order_relaxed);
   {
     ui::StyleScope theme;
     ui::PushPanelTheme(theme);
@@ -45665,10 +45730,114 @@ inline void OnOverlay(reshade::api::effect_runtime* runtime) {
     ui_panel_ns.fetch_add(static_cast<uint64_t>(SteadyNowNs() - started),
                           std::memory_order_relaxed);
     ui_panel_resets.store(ui::reset_buttons_drawn, std::memory_order_relaxed);
-    if (ui::style_depth != 0) {
-      ui_style_depth_worst.store(ui::style_depth, std::memory_order_relaxed);
+    if (ui::style_depth != style_depth) {
+      ui_style_depth_worst.store(ui::style_depth - style_depth, std::memory_order_relaxed);
     }
   }
+}
+
+inline void DrawHostTransfer(MenuHostState::Surface surface) {
+  // A single owner avoids running profile transactions or editing one setting twice in one ImGui frame.
+  ui::SetTheme(ui_theme_choice.load(std::memory_order_relaxed));
+  RefreshUiLanguage();
+  ui::StyleScope theme;
+  ui::PushPanelTheme(theme);
+  if (ui::ActionButton(ui::Tr("Continue here"), "take_nexus_menu")) {
+    menu_host.active = surface;
+    menu_host.transfer = true;
+  }
+}
+
+inline void OnOverlay(reshade::api::effect_runtime* runtime) {
+  overlay_window_stranded.store(
+      !ImGui::IsWindowDocked()
+              && (std::min)(ImGui::GetWindowWidth(), ImGui::GetWindowHeight())
+                     < ImGui::GetFontSize() * 8.f
+          ? ImGui::GetFrameCount()
+          : -1,
+      std::memory_order_relaxed);
+  using Surface = MenuHostState::Surface;
+  if (!floating_menu_open.load(std::memory_order_relaxed)) {
+    menu_host.active = Surface::EMBEDDED;
+  } else if (!menu_host.floating_seen) {
+    menu_host.active = Surface::FLOATING;
+  }
+  if (menu_host.active == Surface::FLOATING) {
+    DrawHostTransfer(Surface::EMBEDDED);
+    return;
+  }
+  DrawSharedMenuHost(runtime, Surface::EMBEDDED);
+}
+
+inline void CloseFloatingMenu() {
+  floating_menu_open = false;
+  menu_host.active = MenuHostState::Surface::EMBEDDED;
+  menu_host.floating_seen = false;
+  if (!hud_overlay_open.load()) {
+    ui::ResetInteractionMotion();
+    nr_adaptive_editing = false;
+    hotkey_capture_target = 0;
+    ui::overlay_modifiers::Track(nullptr);
+    if (!monitor_keep_visible.load()) {
+      presentmon::client::Stop();
+      monitor_requested = false;
+      gpu_timers::monitor_events.enabled = false;
+      monitor_history_epoch.fetch_add(1);
+    }
+    if (flush_profile_storage != nullptr) flush_profile_storage();
+  }
+}
+
+inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
+  using Surface = MenuHostState::Surface;
+  if (!floating_menu_open.load(std::memory_order_relaxed)) {
+    if (menu_host.floating_seen) CloseFloatingMenu();
+    return;
+  }
+  if (runtime != nullptr && monitor_runtime.load() != nullptr && monitor_runtime.load() != runtime) return;
+  const bool opening = !menu_host.floating_seen;
+  if (opening) {
+    menu_host.active = Surface::FLOATING;
+    if (monitor_visible_preference.load()) monitor_requested = true;
+    monitor_observation_epoch.fetch_add(1);
+    menu_host.floating_seen = true;
+    RefreshUiLanguage();
+    ui::SetTheme(ui_theme_choice.load(std::memory_order_relaxed));
+    ImGui::SetNextWindowFocus();
+    BOOL animations = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0)) {
+      ui::SetInteractionMotionAllowed(animations != FALSE);
+    }
+  }
+  if (!hud_overlay_open.load(std::memory_order_relaxed)
+      || (menu_host.active == Surface::EMBEDDED && menu_host.frame != ImGui::GetFrameCount())) {
+    menu_host.active = Surface::FLOATING;
+  }
+  ui::StyleScope theme;
+  ui::PushPanelTheme(theme);
+  const auto viewport = ImGui::GetIO().DisplaySize;
+  const float font = ImGui::GetFontSize();
+  const ImVec2 size((std::min)(font * 56.f, viewport.x * .88f),
+                    (std::min)(font * 39.f, viewport.y * .88f));
+  ImGui::SetNextWindowSize(size, ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowPos(ImVec2(viewport.x * .5f, viewport.y * .5f), ImGuiCond_FirstUseEver, ImVec2(.5f, .5f));
+  ImGui::SetNextWindowSizeConstraints(ImVec2((std::min)(font * 24.f, viewport.x),
+      (std::min)(font * 18.f, viewport.y)), viewport);
+  bool open = true;
+  if (ImGui::Begin(NR_NEXUS_ADDON_NAME "###nr_nexus_floating", &open, ImGuiWindowFlags_NoDocking)) {
+    if (menu_host.active == Surface::FLOATING) {
+      const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+      DrawSharedMenuHost(runtime, Surface::FLOATING);
+      if (runtime != nullptr && focused && open && bridge::HotkeyForeground()) {
+        runtime->block_input_next_frame();
+        ImGui::GetIO().MouseDrawCursor = true;
+      }
+    } else {
+      DrawHostTransfer(Surface::FLOATING);
+    }
+  }
+  ImGui::End();
+  if (!open) CloseFloatingMenu();
 }
 
 // ---------------------------------------------------------------------------
@@ -46224,7 +46393,7 @@ inline void LoadConfiguration() {
   ui_monitor_saved_minimal = ui_runtime_monitor_state.minimal;
   RefreshHostOverlayHotkey(nullptr);
   const std::array binding_settings = {&kSetToggleKey, &kSetScreenshotKey, &kSetOfficialCycleKey,
-      &kSetCustomCycleKey, &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey};
+      &kSetCustomCycleKey, &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey, &kSetFloatingMenuKey};
   std::array<bool, binding_settings.size()> missing{};
   for (size_t i = 0; i < binding_settings.size(); ++i) {
     const auto& setting = *binding_settings[i];
@@ -48679,6 +48848,8 @@ inline void RegisterReShadeCallbacks() {
       temporal_backend::opti_ffx::Retire, temporal_backend::opti_ffx::Ready, temporal_backend::opti_ffx::Finish);
   internal::overlay_listeners = {};
   internal::hud_overlay_open.store(false, std::memory_order_relaxed);
+  internal::floating_menu_open.store(false, std::memory_order_relaxed);
+  internal::menu_host = {};
 
   temporal_backend::standalone_camera_source::Install();
   reshade::register_event<reshade::addon_event::create_device>(internal::OnCreateTemporalDevice);

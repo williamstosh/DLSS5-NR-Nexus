@@ -2972,6 +2972,9 @@ inline constexpr Translation kBg[] = {
     {"Inherited: legacy SDR behavior; HDR at final Present only.", "Наследено: старо поведение на SDR; HDR само във финалния Present."},
     {"Off skips legacy SDR block subtraction; inherit uses the global mode.", "Изкл. пропуска старото блоково изваждане на SDR; наследяването използва глобалния режим."},
     {"Core features", "Основни функции"},
+    {"Open / close Nexus window", "Отваряне / затваряне на прозореца на Nexus"},
+    {"Open Nexus window", "Отвори прозореца на Nexus"},
+    {"Continue here", "Продължи тук"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
