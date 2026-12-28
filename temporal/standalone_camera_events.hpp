@@ -312,12 +312,20 @@ inline void OnScissors(api::command_list* list, uint32_t first, uint32_t count, 
 // table could incorrectly transfer a write mask to a recycled PSO address.
 inline constexpr GUID DEPTH_PIPELINE_TAG = {0xec29ae2a, 0xd053, 0x46b7, {0xab, 0xdc, 0xe9, 0x6b, 0xc9, 0x23, 0xbe, 0x0f}};
 
-inline std::optional<bool> DepthWriteDirection(std::span<const api::pipeline_subobject> parts, bool require_color = true) {
+inline std::optional<bool> DepthWriteDirection(std::span<const api::pipeline_subobject> parts,
+                                               bool require_color = true, uint8_t* mrt_rgb = nullptr) {
   const api::depth_stencil_desc* state = nullptr;
+  const api::blend_desc* blend = nullptr;
+  std::span<const api::format> outputs;
+  if (mrt_rgb) *mrt_rgb = 0;
   bool has_depth_format = false, color = false, rgb = false, pixel_shader = false;
   for (const auto& part : parts) {
-    if (!part.data || part.count != 1) continue;
     using Type = api::pipeline_subobject_type;
+    if (mrt_rgb && part.type == Type::render_target_formats && part.data && part.count > 1
+        && part.count <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
+      outputs = {static_cast<const api::format*>(part.data), part.count};
+    }
+    if (!part.data || part.count != 1) continue;
     switch (part.type) {
       case Type::pixel_shader: {
         const auto& shader = *static_cast<const api::shader_desc*>(part.data);
@@ -329,7 +337,10 @@ inline std::optional<bool> DepthWriteDirection(std::span<const api::pipeline_sub
         has_depth_format = scene_feed::dx12::SceneDepthView(static_cast<DXGI_FORMAT>(*static_cast<const api::format*>(part.data)));
         break;
       case Type::render_target_formats: color = *static_cast<const api::format*>(part.data) != api::format::unknown; break;
-      case Type::blend_state: rgb = (static_cast<const api::blend_desc*>(part.data)->render_target_write_mask[0] & 7) == 7; break;
+      case Type::blend_state:
+        blend = static_cast<const api::blend_desc*>(part.data);
+        rgb = (blend->render_target_write_mask[0] & 7) == 7;
+        break;
       case Type::sample_mask:
         if ((*static_cast<const uint32_t*>(part.data) & 1) == 0) return {};
         break;
@@ -338,6 +349,13 @@ inline std::optional<bool> DepthWriteDirection(std::span<const api::pipeline_sub
   }
   if (!has_depth_format || !state || !state->depth_enable || !state->depth_write_mask
       || (require_color && (!pixel_shader || !color || !rgb))) return {};
+  if (mrt_rgb && pixel_shader && blend) {
+    for (size_t slot = 0; slot < outputs.size(); ++slot) {
+      if (outputs[slot] != api::format::unknown && (blend->render_target_write_mask[slot] & 7) == 7) {
+        *mrt_rgb |= static_cast<uint8_t>(1u << slot);
+      }
+    }
+  }
   switch (state->depth_func) {
     case api::compare_op::greater:
     case api::compare_op::greater_equal: return true;
@@ -353,14 +371,16 @@ inline void OnInitDepthPipeline(api::device* device, api::pipeline_layout, uint3
                                 const api::pipeline_subobject* parts, api::pipeline pipeline) noexcept {
   if (device->get_api() != api::device_api::d3d12 || !pipeline.handle || !parts) return;
   const auto reversed = DepthWriteDirection({parts, count});
-  const auto writer = reversed ? reversed : DepthWriteDirection({parts, count}, false);
+  uint8_t mrt_rgb = 0;
+  const auto writer = reversed ? reversed : DepthWriteDirection({parts, count}, false, &mrt_rgb);
   if (!writer) return;
   auto* pso = reinterpret_cast<ID3D12Object*>(static_cast<uintptr_t>(pipeline.handle));
   UINT size = 0;
   if (pso->GetPrivateData(DEPTH_PIPELINE_TAG, &size, nullptr) != DXGI_ERROR_NOT_FOUND) return;
   // 1/2 retain the original color writer contract. 3/4 also cover a
   // depth-only prepass or MRT writer, never evidence for a color copy.
-  const uint32_t value = (*writer ? 2u : 1u) + (reversed ? 0u : 2u);
+  // High bits describe only the slot matching a borrowed display buffer.
+  const uint32_t value = ((*writer ? 2u : 1u) + (reversed ? 0u : 2u)) | (uint32_t{mrt_rgb} << 8);
   pso->SetPrivateData(DEPTH_PIPELINE_TAG, sizeof(value), &value);
 }
 
@@ -368,17 +388,20 @@ inline void OnBindDepthPipeline(api::command_list* list, api::pipeline_stage sta
   if (!SceneDepthArmed() || list->get_device()->get_api() != api::device_api::d3d12) return;
   Observe([&] {
     std::optional<bool> reversed, writer;
+    uint8_t mrt_rgb = 0;
     if (pipeline.handle && (stages & api::pipeline_stage::depth_stencil) != api::pipeline_stage{}) {
       uint32_t value = 0;
       UINT size = sizeof(value);
       auto* pso = reinterpret_cast<ID3D12Object*>(static_cast<uintptr_t>(pipeline.handle));
       if (SUCCEEDED(pso->GetPrivateData(DEPTH_PIPELINE_TAG, &size, &value))
-          && size == sizeof(value) && value >= 1 && value <= 4) {
-        writer = value == 2 || value == 4;
-        if (value <= 2) reversed = writer;
+          && size == sizeof(value) && (value & 0xffu) >= 1 && (value & 0xffu) <= 4) {
+        const auto kind = value & 0xffu;
+        writer = kind == 2 || kind == 4;
+        if (kind <= 2) reversed = writer;
+        else mrt_rgb = static_cast<uint8_t>(value >> 8);
       }
     }
-    observer.DepthPipeline(ListKey(list), reversed, writer);
+    observer.DepthPipeline(ListKey(list), reversed, writer, mrt_rgb);
   });
 }
 
@@ -413,7 +436,8 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     auto* device = list->get_device();
     const uint64_t resource = (depth.handle == 0 ? 0 : device->get_resource_from_view(depth).handle);
     uint64_t watched = 0;
-    const auto cached = observer.DepthBinding(id, depth.handle, &watched);
+    bool watch_only = false;
+    const auto cached = observer.DepthBinding(id, depth.handle, &watched, &watch_only);
     const bool dx12 = device->get_api() == api::device_api::d3d12;
     // A CPU descriptor slot can be overwritten while keeping the same resource.
     const auto dsv12 = (dx12 && resource ? device->get_resource_view_desc(depth) : api::resource_view_desc{});
@@ -484,7 +508,18 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
           }
         }
       }
-      observer.DepthTargets(id, resource, depth.handle, color, width, height, allocation, attachments, subresource);
+      // Borrowing needs no private-copy attachment contract. Resolve all
+      // bound RTVs now, then match the actual displayed buffer at Present.
+      std::array<uint64_t, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> outputs;
+      if (watch_only && resource == watched && colors && count > 1 && count <= outputs.size()) {
+        for (uint32_t i = 0; i < count; ++i) {
+          outputs[i] = colors[i].handle ? device->get_resource_from_view(colors[i]).handle : 0;
+        }
+        observer.DepthTargets(id, resource, depth.handle, color, width, height, allocation, attachments,
+                              subresource, {outputs.data(), count});
+      } else {
+        observer.DepthTargets(id, resource, depth.handle, color, width, height, allocation, attachments, subresource);
+      }
     }
     if (cached && cached->depth_resource == resource && (!dx12 || cached->depth_subresource == subresource)) return;
     if (device->get_api() == api::device_api::d3d11) {

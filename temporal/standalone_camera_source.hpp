@@ -640,7 +640,7 @@ struct DepthRoots {
 // A destructive operation cuts the prefix, including earlier state evidence.
 struct DepthPass {
   DepthRoots roots;
-  uint64_t direct_color = 0;
+  uint32_t direct_buffers = 0;
   uint32_t draws = 0;
   uint32_t directions = 0;
   std::optional<D3D12_RESOURCE_STATES> state;
@@ -657,11 +657,11 @@ struct DepthPass {
     state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
   }
 
-  void Draw(std::optional<bool> writer, uint64_t color) {
+  void Draw(std::optional<bool> writer, uint32_t buffers) {
     touched = true;
     ++draws;
     if (writer) {
-      direct_color = color;
+      direct_buffers = buffers;
       directions |= *writer ? 2u : 1u;
       written = true;
       state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
@@ -672,7 +672,7 @@ struct DepthPass {
     if (next.restart) Cut();
     roots.Append(next.roots);
     if (next.state) state = next.state;
-    if (next.draws) direct_color = next.direct_color;
+    if (next.draws) direct_buffers = next.direct_buffers;
     touched |= next.touched;
     written |= next.written;
     directions |= next.directions;
@@ -698,7 +698,11 @@ struct DepthRecording {
   uint64_t pending_clear = 0, unrelated_clear = 0;
   std::optional<bool> pipeline, clear, writer;
   DepthPass pass;
-  bool root_camera = false;
+  // The RTV binding and the PSO can change in either order. Keep the
+  // watched swap-chain buffer bit at each slot separate from its write mask.
+  std::array<uint32_t, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> displays{};
+  uint8_t rgb_slots = 0;
+  bool watch_only = false, root_camera = false;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   bool full_scissor = false, drawn = false, invalid = false;
   DepthColorPath copy;
@@ -730,7 +734,14 @@ struct DepthWindow {
   ArmedDepthDiagnostics audit;
 #endif
 
-  bool HasBuffer(uint64_t id) const { return id && std::ranges::find(buffers, id) != buffers.end(); }
+  uint32_t BufferBit(uint64_t id) const {
+    static_assert(2 * DXGI_MAX_SWAP_CHAIN_BUFFERS <= 32);
+    if (!id) return 0;
+    const auto it = std::ranges::find(buffers, id);
+    return it == buffers.end() ? 0u : 1u << (it - buffers.begin());
+  }
+
+  bool HasBuffer(uint64_t id) const { return BufferBit(id) != 0; }
 };
 
 // Adapted from MFG Unlocker 1.8.2 live_d3d12.cpp (Michael Robles, MIT).
@@ -1159,7 +1170,8 @@ class Observer {
     // A submitted RGB + depth draw to this back buffer identifies the
     // bridge's unique full-size DSV directly. Other targets still need
     // the upstream workload-based selection.
-    if (queue.picker.Update(&use, 1, generation) != generation && !(window.watch_only && pass.direct_color == displayed)) {
+    if (queue.picker.Update(&use, 1, generation) != generation
+        && !(window.watch_only && (pass.direct_buffers & window.BufferBit(displayed)))) {
       return {};
     }
     auto result = source;
@@ -1559,15 +1571,18 @@ class Observer {
     if (auto* window = ActiveDepth(state.source.device); window
         && (state.kind == internal::ListKind::D12_DIRECT || state.kind == internal::ListKind::D12_OTHER)) {
       state.depth.token = window->source.token;
+      state.depth.watch_only = window->watch_only;
       state.depth.resource = window->source.surface.depth_resource;
     }
   }
 
-  void DepthPipeline(uint64_t list, std::optional<bool> reversed, std::optional<bool> writer = {}) {
+  void DepthPipeline(uint64_t list, std::optional<bool> reversed, std::optional<bool> writer = {},
+                     uint8_t mrt_rgb = 0) {
     const internal::ObservationLock lock(mutex_);
     if (auto* state = DepthList(list)) {
       state->depth.pipeline = reversed;
       state->depth.writer = writer ? writer : reversed;
+      if (state->depth.watch_only) state->depth.rgb_slots = reversed ? uint8_t{1} : mrt_rgb;
     }
   }
 
@@ -1607,7 +1622,8 @@ class Observer {
 
   void DepthTargets(uint64_t list, uint64_t resource, uint64_t view, uint64_t color, uint32_t width, uint32_t height,
                     uint64_t allocation = 0, internal::DepthRecording::Attachments attachments = {},
-                    const std::optional<DepthSubresource>& subresource = {}) {
+                    const std::optional<DepthSubresource>& subresource = {},
+                    std::span<const uint64_t> outputs = {}) {
     const internal::ObservationLock lock(mutex_);
     auto* state = DepthList(list);
     if (!state) return;
@@ -1622,6 +1638,14 @@ class Observer {
     }
 #endif
     depth.target = color;
+    if (depth.watch_only) {
+      const auto& window = *ActiveDepth(state->source.device);
+      depth.displays = {};
+      depth.displays[0] = window.BufferBit(color);
+      for (size_t i = 0; i < outputs.size() && i < depth.displays.size(); ++i) {
+        depth.displays[i] = window.BufferBit(outputs[i]);
+      }
+    }
     depth.attachments = attachments;
     if (!ActiveDepth(state->source.device)->allow_mrt && (attachments.auxiliary || attachments.unresolved)) depth.invalid = true;
     depth.copy.target_generation = allocation;
@@ -1750,7 +1774,11 @@ class Observer {
     depth.pass.touched = true;
     if (unpredicated && target.surface.MatchesDepthSurface(state->surface)
         && state->surface.depth_owner == target.surface.depth_owner) {
-      depth.pass.Draw(depth.writer ? depth.writer : depth.pipeline_mrt, depth.pipeline ? depth.target : 0);
+      uint32_t displays = 0;
+      for (uint32_t mask = depth.rgb_slots, slot = 0; mask; mask >>= 1, ++slot) {
+        if (mask & 1u) displays |= depth.displays[slot];
+      }
+      depth.pass.Draw(depth.writer ? depth.writer : depth.pipeline_mrt, displays);
       if (depth.root_camera) depth.pass.roots.Draw(state->bindings);
     }
     const auto& attachments = depth.attachments;
@@ -2056,10 +2084,12 @@ class Observer {
       entry->second.mapped_for_write = false;
     }
   }
-  std::optional<Surface> DepthBinding(uint64_t list, uint64_t depth_view, uint64_t* watched_resource = nullptr) const {
+  std::optional<Surface> DepthBinding(uint64_t list, uint64_t depth_view, uint64_t* watched_resource = nullptr,
+                                      bool* watch_only = nullptr) const {
     const std::shared_lock lock(mutex_);
     const auto entry = lists_.find(list);
     if (watched_resource) *watched_resource = entry != lists_.end() ? entry->second.depth.resource : 0;
+    if (watch_only) *watch_only = entry != lists_.end() && entry->second.depth.watch_only;
     if (entry == lists_.end() || entry->second.surface.depth_view != depth_view
         || !entry->second.surface.depth_owner) return {};
     return entry->second.surface;

@@ -1579,7 +1579,7 @@ void TestD12DepthViewAliases() {
 void TestD12BorrowWatch() {
   camera::Observer observe;
   constexpr uintptr_t NATIVE = 1300, OUTPUT = 2400;
-  constexpr std::array<uintptr_t, 1> BUFFERS{OUTPUT};
+  constexpr std::array<uintptr_t, 2> BUFFERS{OUTPUT, OUTPUT + 2};
   constexpr camera::Viewport FULL{.width = 1280.f, .height = 720.f};
   const auto identity = [](uintptr_t id) { return std::shared_ptr<void>(reinterpret_cast<void*>(id), [](void*) {}); };
   const auto main_depth = identity(MAIN_DEPTH);
@@ -1587,13 +1587,19 @@ void TestD12BorrowWatch() {
   camera::FrameTarget frame{.source = SOURCE, .frame = {.epoch = 7, .sequence = 1}, .viewport = FULL};
   auto token = observe.Activate(SOURCE, false);
   observe.AddList(LIST, NATIVE, SOURCE.device, ListKind::D12_DIRECT);
-  const auto draw = [&](bool changed, bool reversed, uint32_t draws, uint64_t color, bool readable) {
+  const auto draw = [&](bool changed, bool reversed, uint32_t draws, uint64_t color, bool readable,
+                        std::span<const uint64_t> outputs = {}, uint8_t slots = 0) {
     const auto resource = changed ? ALT_DEPTH : MAIN_DEPTH;
     observe.BindViewport(LIST, FULL);
     observe.BindDepth(LIST, MAIN_DSV, resource, changed ? other_depth : main_depth, D12_DEPTH_SUBRESOURCE);
-    observe.DepthTargets(LIST, resource, MAIN_DSV, color, 1280, 720, 0, {}, D12_DEPTH_SUBRESOURCE);
+    if (outputs.empty()) {
+      observe.DepthTargets(LIST, resource, MAIN_DSV, color, 1280, 720, 0, {}, D12_DEPTH_SUBRESOURCE);
+      observe.DepthPipeline(LIST, reversed);
+    } else {
+      observe.DepthPipeline(LIST, {}, reversed, slots);
+      observe.DepthTargets(LIST, resource, MAIN_DSV, 0, 0, 0, 0, {}, D12_DEPTH_SUBRESOURCE, outputs);
+    }
     observe.DepthScissor(LIST, 1280, 720);
-    observe.DepthPipeline(LIST, reversed);
     observe.DepthClearView(LIST, resource, MAIN_DSV);
     observe.DepthClear(NATIVE, MAIN_DSV, reversed);
     for (uint32_t i = 0; i < draws; ++i) {
@@ -1608,28 +1614,54 @@ void TestD12BorrowWatch() {
       observe.DepthBarriers(NATIVE, {&barrier, 1});
     }
   };
-  const auto seal = [&] {
+  const auto seal = [&](camera::VelocityTarget* motion = nullptr) {
     observe.CloseList(LIST);
     NativeBatch(&observe, SOURCE, true, NATIVE);
-    return observe.SealFrame(token, frame);
+    return observe.SealFrame(token, frame, motion);
   };
   draw(false, false, 1, OUTPUT, true);
   const auto initial = seal();
   Check(initial && !observe.BorrowDepth(*initial, 9, OUTPUT), "new depth identity alone is not current evidence");
   if (!initial) return;
-  const auto begin = [&] {
+  const auto begin = [&](bool motion = false) {
     token = observe.Activate(SOURCE, false);
     ++frame.frame.sequence;
     if (frame.frame.sequence > 2) {
       Check(!observe.ArmDepth(token, *initial, 9, BUFFERS), "stale view cannot arm an ordinary private copy");
     }
     Check(observe.WatchDepth(token, SOURCE, frame.frame, initial->surface, 9, BUFFERS), "watch one pinned DX12 allocation");
+    if (motion) Check(observe.WatchVelocity(token, SOURCE, BUFFERS), "independent velocity watch with a DSV");
     observe.ResetList(LIST);
   };
   begin();
   draw(false, false, 1, OUTPUT + 1, true);
   const auto offscreen = seal();
   Check(offscreen && !observe.BorrowDepth(*offscreen, 9, OUTPUT), "one unrelated draw cannot establish scene depth");
+  const auto mrt = [&](uintptr_t display, bool swapped, uint8_t slots, bool motion) {
+    begin(motion);
+    const camera::VelocityTarget rg{identity(OUTPUT + 1), DXGI_FORMAT_R16G16_FLOAT, 1280, 720};
+    if (motion) observe.BindVelocity(LIST, {&rg, 1});
+    std::array<uint64_t, 2> outputs{display, OUTPUT + 1};
+    if (swapped) std::swap(outputs[0], outputs[1]);
+    draw(false, true, 1, 0, true, outputs, slots);
+    if (motion) {
+      D3D12_RESOURCE_BARRIER barrier{};
+      barrier.Transition = {static_cast<ID3D12Resource*>(rg.owner.get()), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+      observe.DepthBarriers(NATIVE, {&barrier, 1});
+    }
+    camera::VelocityTarget candidate;
+    const auto current = seal(&candidate);
+    Check(current.has_value(), "the MRT depth draw was submitted");
+    Check(motion ? candidate.owner == rg.owner && candidate.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                 : !candidate.owner, "RG submission is independent of the displayed RGB slot");
+    const auto depth = current ? observe.BorrowDepth(*current, 9, OUTPUT) : std::nullopt;
+    return depth && depth->frame == frame.frame && depth->reversed && observe.CurrentBorrow(*depth);
+  };
+  Check(mrt(OUTPUT, false, 3, true), "one submitted display + RG draw delivers both M and reversed D");
+  Check(!mrt(OUTPUT, false, 2, true), "the bound but masked display slot does not identify D");
+  Check(!mrt(OUTPUT + 2, false, 3, true), "writing another watched back buffer does not identify this display");
+  Check(mrt(OUTPUT, true, 2, false), "the display can be in RTV1 even without velocity observation");
   begin();
   draw(false, false, 1, OUTPUT, true);
   const auto first = seal();
@@ -1929,6 +1961,22 @@ void TestD12DepthObserver() {
       {api::pipeline_subobject_type::render_target_formats, 1, &rgba},
       {api::pipeline_subobject_type::blend_state, 1, &blend}};
   Check(camera::internal::DepthWriteDirection(parts) == true, "D12 immutable PSO establishes reverse depth");
+  {
+    auto mrt = std::to_array(parts);
+    api::format formats[]{rgba, api::format::r16g16_float};
+    mrt[3] = {api::pipeline_subobject_type::render_target_formats, 2, formats};
+    uint8_t slots = 0;
+    Check(!camera::internal::DepthWriteDirection(mrt)
+              && camera::internal::DepthWriteDirection(mrt, false, &slots) == true && slots == 3,
+          "MRT can identify RGB slots without enabling the single-color private copy");
+    std::swap(formats[0], formats[1]);
+    blend.render_target_write_mask[0] = 0;
+    Check(camera::internal::DepthWriteDirection(mrt, false, &slots) == true && slots == 2,
+          "only writable RTV slots can identify the displayed buffer");
+    Check(camera::internal::DepthWriteDirection(std::span{mrt}.subspan(1), false, &slots) == true && slots == 0,
+          "MRT without a pixel shader provides direction only");
+    blend = {};
+  }
   for (const auto format : {api::format::d32_float_s8_uint, api::format::d24_unorm_s8_uint, api::format::d16_unorm}) {
     depth_format = format;
     Check(camera::internal::DepthWriteDirection(parts) == true, "typed DSV writers preserve the depth convention");
