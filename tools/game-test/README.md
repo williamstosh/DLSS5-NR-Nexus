@@ -232,7 +232,7 @@ python tests/cross_api/source_idle.py <上一步输出目录>
 
 Steam 受保护采集可在 `bridge_deploy.ps1` 增加 `-DevControl -CaptureScript tools/game-test/carrier_capture.py -CaptureSeconds 60`。[carrier_capture.py](carrier_capture.py) 启动时要求剩余保护时长至少 25 秒，启动前预检要求本脚本的保护预算至少 30 秒，预热 30 个不同源帧后采集 10 秒，同步采集 DEV 状态、PresentMon 和 Reflex。这里的 60 秒是 runner 保护预算。只有同一轮 `capture-complete.json` 与采集器零退出码同时成立，才放行后续退出。
 
-**Carrier 首次补帧未交付。** DEV 下检查 Carrier 的 `ReShade.log`。首次 `HOST_GUI_FAILED` 会留下 `Carrier DX12 host GUI failed`。`generation/attempt` 标明对应的交换链缓冲代次与尝试，`engine` 为实际入口，`frontend` 为接收阶段，`capture` 为同一前端的图层采集阶段。`capture_missing` 表示有票据却没有收到图层，`no_precision_pso` 表示已绑定管线缺少精度副本。`last_clone` 只描述最近一次处理管线的进度。按该帧实际消费和后续生成回执区分首次等待、场景数据回退与持续故障。
+**Carrier 首次补帧未交付。** DEV 下检查 Carrier 的 `ReShade.log`。首次 `HOST_GUI_FAILED` 会留下 `Carrier DX12 host GUI failed`。首次发布图层及首次排入生成帧时记录 `Carrier DX12 host GUI published`。`generation/attempt` 标明对应的交换链缓冲代次与尝试，`engine` 为实际入口，`frontend` 为接收阶段，`capture` 为同一前端的图层采集阶段。`capture_missing` 表示有票据却没有收到图层，`no_precision_pso` 表示已绑定管线缺少精度副本。`last_clone`、`last_caller`、`host_ps` 分别记录最近一次管线处理进度、调用方及宿主 GUI 像素着色器匹配结果。`first_read` 与 `scheduled` 是这次尝试的颜色读取提交和生成排程状态，最终送显查同帧 B/G 回执。
 
 **Carrier 场景数据。** 需使用同一套构建中的源端、对应位宽的 Vulkan WSI（如适用）、Carrier、主插件和时域组件。示例在关闭超分时切换场景输入。
 

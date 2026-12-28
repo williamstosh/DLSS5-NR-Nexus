@@ -170,6 +170,23 @@ inline bool AddStockGuiCoverage(D3D12_SHADER_BYTECODE shader, std::array<uint32_
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 static std::atomic<const char*> gui_clone{"no_hook"};
+static std::atomic<const char*> gui_caller{"unknown"};
+static std::atomic_bool gui_host_shader{false};
+
+// Record categories only. No path or borrowed module reference survives here.
+static const char* GuiCaller(HMODULE caller) noexcept {
+  if (!caller) return "unmapped";
+  if (caller == pipeline_host) return "host";
+  MEMORY_BASIC_INFORMATION image{};
+  if (VirtualQuery(&pipeline_host, &image, sizeof(image)) && image.AllocationBase == caller) return "addon";
+  if (caller == GetModuleHandleW(L"nexus-temporal.dll")) return "temporal";
+  if (caller == GetModuleHandleW(L"sl.interposer.dll")) return "sl.interposer";
+  if (caller == GetModuleHandleW(L"sl.common.dll")) return "sl.common";
+  if (caller == GetModuleHandleW(L"sl.dlss_g.dll")) return "sl.dlss_g";
+  if (caller == GetModuleHandleW(L"d3d12.dll")) return "d3d12";
+  if (caller == GetModuleHandleW(L"d3d12core.dll")) return "d3d12core";
+  return "other";
+}
 #endif
 static HRESULT STDMETHODCALLTYPE OnCreateGraphicsPipeline(
     ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* description, REFIID iid, void** output) noexcept {
@@ -179,12 +196,16 @@ static HRESULT STDMETHODCALLTYPE OnCreateGraphicsPipeline(
   // A stranded detour must only forward after the host has disconnected.
   if (!pipeline_host || FAILED(result) || output == nullptr || *output == nullptr || description == nullptr
       || iid != __uuidof(ID3D12PipelineState) || !IsStockGui(*description)) return result;
-#if defined(NR_NEXUS_DEV_CONTROL)
-  gui_clone.store("module", std::memory_order_relaxed);
-#endif
   HMODULE caller = nullptr;
   const bool direct = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                          reinterpret_cast<LPCWSTR>(caller_address), &caller) && caller == pipeline_host;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  MEMORY_BASIC_INFORMATION shader{};
+  gui_caller.store(GuiCaller(caller), std::memory_order_relaxed);
+  gui_host_shader.store(VirtualQuery(description->PS.pShaderBytecode, &shader, sizeof(shader)) && shader.AllocationBase == pipeline_host,
+                        std::memory_order_relaxed);
+  gui_clone.store("module", std::memory_order_relaxed);
+#endif
   auto precision = *description;
   std::array<uint32_t, 611> sdr_shader;
   if (precision.RTVFormats[0] == DXGI_FORMAT_R10G10B10A2_UNORM) {
@@ -205,7 +226,12 @@ static HRESULT STDMETHODCALLTYPE OnCreateGraphicsPipeline(
   }
   auto* original = static_cast<ID3D12PipelineState*>(*output);
   UINT existing = 0;
-  if (SUCCEEDED(original->GetPrivateData(PRECISION_GUI_PSO, &existing, nullptr))) return result;
+  if (SUCCEEDED(original->GetPrivateData(PRECISION_GUI_PSO, &existing, nullptr))) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    gui_clone.store("reused", std::memory_order_relaxed);
+#endif
+    return result;
+  }
   // A cached blob is tied to the original descriptor, including RTV format.
   precision.CachedPSO = {};
   ComPtr<ID3D12PipelineState> clone;

@@ -4627,21 +4627,34 @@ inline void AfterIndependentWindowFrame(
     namespace trace = temporal_backend::xefg_stage_timing;
     namespace gui = host_gui_dx12::internal;
     auto& capture = gui::gui_progress;
-    if (matched && receipt->result == temporal_backend::WindowResult::HOST_GUI_FAILED && bridge::IsCarrierProcess()) {
-      static std::atomic_flag reported{};
-      if (!reported.test_and_set(std::memory_order_relaxed)) {
+    const bool failed = receipt->result == temporal_backend::WindowResult::HOST_GUI_FAILED;
+    const bool published = capture.frontend == source->application && std::string_view(capture.stage) == "published";
+    if (matched && (failed || published) && bridge::IsCarrierProcess()) {
+      static std::atomic_flag failure_logged{}, publication_logged{}, generation_logged{};
+      const bool scheduled = result == S_OK && receipt->first_color_read_submitted && receipt->generation_scheduled;
+      auto& reported = failed ? failure_logged : publication_logged;
+      const bool first = !reported.test(std::memory_order_relaxed) && !reported.test_and_set(std::memory_order_relaxed);
+      const bool first_group = !failed && scheduled && !generation_logged.test(std::memory_order_relaxed)
+          && !generation_logged.test_and_set(std::memory_order_relaxed);
+      if (first || first_group) {
         GuardHook([&] {
           temporal_dxgi::DevHostGuiFailure failure{};
           UINT bytes = sizeof(failure);
-          const bool known = SUCCEEDED(source->application->GetPrivateData(temporal_dxgi::DEV_HOST_GUI_FAILURE, &bytes, &failure))
+          const bool known = failed
+              && SUCCEEDED(source->application->GetPrivateData(temporal_dxgi::DEV_HOST_GUI_FAILURE, &bytes, &failure))
               && bytes == sizeof(failure);
           failure.stage[sizeof(failure.stage) - 1] = 0;
           std::ostringstream message;
-          message << "Carrier DX12 host GUI failed: generation=" << source->buffer_generation
+          message << "Carrier DX12 host GUI " << (failed ? "failed" : "published") << ": generation=" << source->buffer_generation
                   << " attempt=" << source->application_attempt << " engine=" << engine
-                  << " frontend=" << (known ? failure.stage : "unknown")
+                  << " frontend=" << (failed ? (known ? failure.stage : "unknown") : "accepted")
                   << " capture=" << (capture.frontend == source->application ? capture.stage : "unobserved")
-                  << " last_clone=" << gui::gui_clone.load(std::memory_order_relaxed);
+                  << " last_clone=" << gui::gui_clone.load(std::memory_order_relaxed)
+                  << " last_caller=" << gui::gui_caller.load(std::memory_order_relaxed)
+                  << " host_ps=" << gui::gui_host_shader.load(std::memory_order_relaxed)
+                  << " window_result=" << static_cast<uint32_t>(receipt->result)
+                  << " present_hr=" << result << " first_read=" << receipt->first_color_read_submitted
+                  << " scheduled=" << receipt->generation_scheduled;
           Log(reshade::log::level::info, message.str());
         });
       }
