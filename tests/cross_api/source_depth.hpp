@@ -85,7 +85,8 @@ struct DepthScene {
     ++camera_frames;
   }
 
-  static Microsoft::WRL::ComPtr<ID3DBlob> Compile(bool complementary = false, bool reversed = false, bool camera = false) {
+  static Microsoft::WRL::ComPtr<ID3DBlob> Compile(bool complementary = false, bool reversed = false,
+                                                 bool camera = false, const char* profile = "vs_4_0") {
     static constexpr char SHADER[] = R"(
       cbuffer Bounds : register(b0) { float4 foreground; }
       #if USE_CAMERA
@@ -117,7 +118,7 @@ struct DepthScene {
         {"NEAR_Z", reversed ? "0.8" : "0.2"}, {"FAR_Z", reversed ? "0.2" : "0.8"}, {nullptr, nullptr}};
     Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
     const auto hr = D3DCompile(complementary ? PARTITION : SHADER, (complementary ? sizeof(PARTITION) : sizeof(SHADER)) - 1,
-                               "depth_scene", planes, nullptr, "main", "vs_4_0",
+                               "depth_scene", planes, nullptr, "main", profile,
                                D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors);
     if (FAILED(hr) && errors) std::fputs(static_cast<const char*>(errors->GetBufferPointer()), stderr);
     CheckHr(hr, "Compile depth scene");

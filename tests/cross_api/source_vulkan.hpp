@@ -17,6 +17,7 @@
 
 #include "../../bridge/vulkan_wsi/contract.hpp"
 #include "../vulkan_test_device.hpp"
+#include "source_depth_vulkan.hpp"
 #include "source_frame.hpp"
 #include "source_signal.hpp"
 
@@ -160,8 +161,8 @@ class Vulkan final : public Renderer {
 
  public:
   Vulkan(HWND window, bool external_semaphore, uint32_t requested, Vsync sync, Signal signal, bool metadata,
-         VulkanFullscreenRequest fse = VulkanFullscreenRequest::OFF)
-      : Renderer(sync), window_(window), signal_(signal), image_(signal), fse_(fse),
+         VulkanFullscreenRequest fse = VulkanFullscreenRequest::OFF, DepthSchedule depth = {})
+      : Renderer(sync), window_(window), signal_(signal), image_(signal), fse_(fse), depth_schedule_(depth),
         gpu_(false, [signal, metadata, fse](VkInstance instance, VkPhysicalDevice) -> std::vector<std::string> {
           if (!instance) {
             std::vector<std::string> required{VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
@@ -240,6 +241,7 @@ class Vulkan final : public Renderer {
 
   void Resize(Size size) override { Rebuild(size, fse_ != Fse::OFF); }
   Size Extent() const { return size_; }
+  const DepthScene& Depth() const { return depth_; }
 
   Size ResizeWindow(Size requested, uint32_t frame, int64_t before) {
     // SetWindowPos can succeed while WM_WINDOWPOSCHANGING keeps the existing
@@ -436,6 +438,8 @@ class Vulkan final : public Renderer {
     Require(images(gpu_.device, chain_, &count, nullptr), "image count");
     images_.resize(count);
     Require(images(gpu_.device, chain_, &count, images_.data()), "images");
+    images_.resize(count);
+    if (depth_schedule_.enabled) depth_.Create(size, format_.format, images_, depth_schedule_.reversed);
     const VkSemaphoreCreateInfo semaphore{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     auto create = gpu_.DeviceProc<PFN_vkCreateSemaphore>("vkCreateSemaphore");
     Require(create(gpu_.device, &semaphore, nullptr, &acquired_), "acquire semaphore");
@@ -548,11 +552,23 @@ class Vulkan final : public Renderer {
         .imageExtent = {size_.width, size_.height, 1}};
     gpu_.DeviceProc<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(
         cmd, upload_, barrier.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    const bool draw_depth = depth_schedule_.DrawAt(frame);
+    VkPipelineStageFlags color_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (draw_depth) {
+      // The RenderPass loads the color uploaded into this acquired image.
+      color_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+      barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      transition(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, color_stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+      depth_.Draw(cmd, index_, size_, DepthScene::Foreground(signal_, size_, still ? 0 : frame), depth_schedule_);
+      barrier.srcAccessMask = barrier.dstAccessMask;
+    }
     barrier.dstAccessMask = 0;
-    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.oldLayout = barrier.newLayout;
     barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    transition(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    transition(cmd, color_stage, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     Require(gpu_.DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cmd), "end upload");
     Require(gpu_.DeviceProc<PFN_vkResetFences>("vkResetFences")(gpu_.device, 1, &done_), "reset upload");
     const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -561,6 +577,7 @@ class Vulkan final : public Renderer {
         .pWaitSemaphores = &acquired_, .pWaitDstStageMask = &stage, .commandBufferCount = 1, .pCommandBuffers = &cmd,
         .signalSemaphoreCount = 1, .pSignalSemaphores = &rendered_[index_]};
     Require(gpu_.DeviceProc<PFN_vkQueueSubmit>("vkQueueSubmit")(gpu_.queue, 1, &submit, done_), "submit upload");
+    depth_.bound = draw_depth;
   }
 
   HRESULT Present() override {
@@ -628,6 +645,7 @@ class Vulkan final : public Renderer {
     if (!chain_) return VK_NULL_HANDLE;
     const auto idle = gpu_.DeviceProc<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(gpu_.device);
     if (replace) Require(idle, "wait for retired Vulkan swapchain");
+    depth_.Reset();
     if (exclusive_) {
       const auto result = release_exclusive_(gpu_.device, chain_);
       if (result == VK_SUCCESS) exclusive_ = false;
@@ -666,6 +684,7 @@ class Vulkan final : public Renderer {
   Signal signal_;
   SignalPattern image_;
   Fse fse_ = Fse::OFF;
+  DepthSchedule depth_schedule_;
   Fse attempt_ = Fse::OFF;
   bool exclusive_ = false;
   bool supported_ = false;
@@ -675,6 +694,7 @@ class Vulkan final : public Renderer {
   PFN_vkAcquireFullScreenExclusiveModeEXT acquire_exclusive_ = nullptr;
   PFN_vkReleaseFullScreenExclusiveModeEXT release_exclusive_ = nullptr;
   vk::VulkanContext gpu_;
+  VulkanDepthScene depth_{gpu_};
   PFN_vkSetHdrMetadataEXT set_device_ = nullptr;
   PFN_vkSetHdrMetadataEXT set_instance_ = nullptr;
   VkSurfaceFormatKHR format_{};

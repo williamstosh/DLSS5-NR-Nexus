@@ -32,7 +32,7 @@ try {
                        @{ Api='gl'; WglCdsProbe='A'; FullscreenMode='Borderless'; NoWglProxy=$true },
                        @{ Api='gl'; WglCdsProbe='W'; FullscreenMode='Borderless'; SwitchAt=10 },
                        @{ Api='gl'; WglCdsProbe='W'; FullscreenMode='Borderless'; AbruptAt=10 },
-                       @{ Api='dx12'; SourceDepthDX11=1 }, @{ Api='dx12'; DepthScene=$true },
+                       @{ Api='dx12'; SourceDepthDX11=1 }, @{ Api='dx12'; DepthScene=$true; DepthSamples=4 },
                        @{ DepthCamera=$true }, @{ Api='gl'; DepthScene=$true; DepthCamera=$true },
                        @{ Signal='hdr10'; DepthScene=$true; DepthCamera=$true },
                        @{ Api='dx12'; AutoResizeClient=$true }, @{ Api='dx9'; AutoResizeClient=$true },
@@ -60,7 +60,7 @@ try {
                        @{ Api='dx10'; DepthScene=$true; DepthClearBeforePresent=$true },
                        @{ Api='dx10.1'; DepthScene=$true; DepthViewportMax=0.98 },
                        @{ Api='dx10.1'; DepthScene=$true; DepthGapAt=3; DepthGapFrames=2; DepthGapAction='swap-state' },
-                       @{ Api='vk'; DepthScene=$true }, @{ Api='gl'; SourceDepthDX10=1 },
+                       @{ Api='vk'; DepthScene=$true; DepthCamera=$true }, @{ Api='gl'; SourceDepthDX10=1 },
                        @{ SourceDepthDX10=1 }, @{ DevControl=$true; DevDepthDX10=$true },
                        @{ DepthScene=$true; DepthReversed=$true }, @{ DepthScene=$true; DepthSamples=1 },
                        @{ SourceDepthDX11=3 }, @{ DevDepthDX11=$true }, @{ DevDepthDX11Gpu=$true },
@@ -105,6 +105,12 @@ try {
         $camera = & $inspect -OutputDirectory $directory -Api $apiName -DepthScene -DepthCamera -DepthGapAt 3 -DepthGapFrames 2
         if (($camera.arguments -join ' ') -cne '--depth-scene --depth-camera --depth-gap-at 3 --depth-gap-frames 2' -or
                 $camera.source -match 'Depth|Camera') { throw 'Camera motion must only change the source scene.' }
+    }
+    foreach ($apiName in 'dx12','vk') {
+        $plan = & $inspect -OutputDirectory $directory -Api $apiName -DepthScene -DepthSamples 1 -DepthReversed -DepthGapAt 3 -DepthGapFrames 2
+        if (($plan.arguments -join ' ') -cne '--depth-scene --depth-samples 1 --depth-reversed --depth-gap-at 3 --depth-gap-frames 2') {
+            throw "Incorrect $apiName depth scene parameters."
+        }
     }
     $depth = & $inspect -OutputDirectory $directory -SourceDepthDX11 2 -DevControl -DevDepthDX11Gpu -FullscreenMode Follow -DepthScene -DepthGapAt 3 -DepthGapFrames 2
     if (($depth.arguments -join ' ') -cne '--depth-scene --depth-gap-at 3 --depth-gap-frames 2' -or

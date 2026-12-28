@@ -94,11 +94,11 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
             $SourceDepthDX11 -or $DepthScene -or $DepthCamera -or $DepthGapAt -or $DepthGapFrames -or $DepthGapAction -or
             $DepthClearBeforePresent -or $null -ne $DepthViewportMax -or $DepthComplementary -or $DevDepthDX11 -or $DevDepthDX11Gpu)) {
         $dx10 = $FixtureApi -in 'dx10','dx10.1'
-        $old = $FixtureApi -in 'dx9ex','gl'
-        if (!$dx10 -and !$old -and $FixtureApi -ne 'dx11') { throw 'Depth controls require a DX9Ex, DX10/10.1, DX11 or OpenGL source.' }
+        $singleDepth = $FixtureApi -in 'dx9ex','gl','dx12','vk'
+        if (!$dx10 -and !$singleDepth -and $FixtureApi -ne 'dx11') { throw 'Depth controls require a supported Bridge source.' }
         if (($SourceDepthDX9 -and $FixtureApi -ne 'dx9ex') -or ($SourceDepthGL -and $FixtureApi -ne 'gl') -or
             (($SourceDepthDX10 -or $DevDepthDX10) -and !$dx10)) { throw 'Source depth settings must match the fixture API.' }
-        if (!$dx10 -and (($DepthSamples -and (!$old -or $DepthSamples -ne 1)) -or ($DepthReversed -and !$old))) {
+        if (!$dx10 -and (($DepthSamples -and (!$singleDepth -or $DepthSamples -ne 1)) -or ($DepthReversed -and !$singleDepth))) {
             throw 'This source does not support the requested depth samples/direction.'
         }
         if ($FixtureApi -ne 'dx11' -and ($SourceDepthDX11 -or $DevDepthDX11 -or $DevDepthDX11Gpu -or $DepthGapAction -or
@@ -106,7 +106,7 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
             throw 'Viewport, partition, gap action and DX11 diagnostics require DX11; a closing clear requires DX11 or OpenGL.'
         }
         if (($DepthSamples -or $DepthReversed) -and !$DepthScene) { throw 'DepthSamples and DepthReversed require DepthScene.' }
-        if ($DepthCamera -and (!$DepthScene -or $old -or $DepthComplementary -or ($Signal -and $Signal -ne 'sdr8'))) {
+        if ($DepthCamera -and (!$DepthScene -or $singleDepth -or $DepthComplementary -or ($Signal -and $Signal -ne 'sdr8'))) {
             throw 'DepthCamera requires DX10/10.1 or DX11 DepthScene with the moving SDR8 pattern.'
         }
         if (($DevDepthDX10 -or $DevDepthDX11 -or $DevDepthDX11Gpu) -and !$DevControl) { throw 'Depth diagnostics require DevControl.' }
@@ -364,7 +364,7 @@ function Assert-PipelineDepthScene($Events, [int]$GapAt, [int]$GapFrames, [int]$
     $dx10 = $FixtureApi -in 'dx10','dx10.1'
     $expectedSamples = if ($DepthSamples) { $DepthSamples } else { 1 }
     $compare = if ($Reversed) { 'GREATER' } else { 'LESS' }
-    $sampleReceipt = $dx10 -or $FixtureApi -in 'dx9ex','gl'
+    $sampleReceipt = $dx10 -or $FixtureApi -in 'dx9ex','gl','dx12','vk'
     if ($sampleReceipt -and ($first.depth_samples -ne $expectedSamples -or
             $first.depth_near -ne $(if ($Reversed) { 0.8 } else { 0.2 }) -or
             $first.depth_far -ne $(if ($Reversed) { 0.2 } else { 0.8 }))) {
@@ -388,7 +388,8 @@ function Assert-PipelineDepthScene($Events, [int]$GapAt, [int]$GapFrames, [int]$
             throw 'Unexpected DX11 viewport depth range or closing clear count.'
         }
     }
-    if ($first.api -cne $FixtureApi -or $first.depth_scene -cne 'D24S8' -or $first.depth_compare -cne $compare -or
+    $depthFormat = if ($FixtureApi -eq 'vk') { 'D32_SFLOAT' } else { 'D24S8' }
+    if ($first.api -cne $FixtureApi -or $first.depth_scene -cne $depthFormat -or $first.depth_compare -cne $compare -or
         $first.depth_clear -ne [int](!$Reversed) -or $first.depth_gap_at -ne $GapAt -or $first.depth_gap_frames -ne $GapFrames -or
         $last.event -cne 'finished' -or $last.quit -or $last.frames -le ($GapAt + $GapFrames) -or
         $last.depth_draw_frames -ne $expectedDraws -or !$samples.Count) {
@@ -439,7 +440,7 @@ function Assert-PipelineDepthScene($Events, [int]$GapAt, [int]$GapFrames, [int]$
                 throw 'Missing DX11 viewport readback or invalid closing clear timeline.'
             }
         }
-        if (($dx10 -and $row.depth_samples -ne $expectedSamples) -or
+        if (($sampleReceipt -and $row.depth_samples -ne $expectedSamples) -or
             $row.hwnd -ne $first.hwnd -or $row.frame -le $previous -or $row.frame -ge $last.frames -or
             $row.present_qpc -le 0 -or $row.return_qpc -lt $row.present_qpc -or $row.hr -lt 0 -or
             $row.bound -ne $expected -or $row.generation -notin @($generation, ($generation + 1)) -or

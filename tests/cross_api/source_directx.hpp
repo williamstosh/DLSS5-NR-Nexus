@@ -21,6 +21,7 @@
 #include "source_depth_dx9.hpp"
 #include "source_depth_dx10.hpp"
 #include "source_depth_dx11.hpp"
+#include "source_depth_dx12.hpp"
 #include "source_display.hpp"
 #include "source_frame.hpp"
 #include "source_signal.hpp"
@@ -597,8 +598,9 @@ class DxgiSource final : public DxgiRenderer {
 
 class Dx12 final : public DxgiRenderer {
  public:
-  Dx12(HWND window, Size dimensions, uint32_t requested, Vsync sync, Signal signal, const DesktopMode* initial = nullptr)
-      : DxgiRenderer(sync, signal) {
+  Dx12(HWND window, Size dimensions, uint32_t requested, Vsync sync, Signal signal,
+       const DesktopMode* initial = nullptr, DepthSchedule depth = {})
+      : DxgiRenderer(sync, signal), schedule_(depth) {
     ComPtr<IDXGIFactory4> factory;
     CheckHr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
     const auto adapter = FindAdapter(factory.Get(), requested);
@@ -664,6 +666,7 @@ class Dx12 final : public DxgiRenderer {
                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&slot.upload)),
               "CreateCommittedResource(upload)");
     }
+    if (schedule_.enabled) depth_.Resize(device_.Get(), size, signal_, schedule_.reversed);
     size_ = size;
     image_.Resize(size.width);
   }
@@ -682,13 +685,21 @@ class Dx12 final : public DxgiRenderer {
     CheckHr(slot.allocator->Reset(), "Reset(allocator)");
     CheckHr(list_->Reset(slot.allocator.Get(), nullptr), "Reset(list)");
     D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
-    barrier.Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST};
+    const bool draw_depth = schedule_.DrawAt(frame);
+    barrier.Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_PRESENT,
+                          draw_depth ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST};
     list_->ResourceBarrier(1, &barrier);
-    const D3D12_TEXTURE_COPY_LOCATION source{.pResource = slot.upload.Get(),
-        .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = layout_};
-    const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = target.Get(),
-        .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
-    list_->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+    if (draw_depth) {
+      depth_.Draw(device_.Get(), list_.Get(), target.Get(), slot.upload.Get(), layout_.Footprint.RowPitch, size_,
+                  DepthScene::Foreground(signal_, size_, still ? 0 : frame), schedule_.reversed);
+    } else {
+      // Reset starts this list without a DSV, including in a depth gap.
+      const D3D12_TEXTURE_COPY_LOCATION source{.pResource = slot.upload.Get(),
+          .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = layout_};
+      const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = target.Get(),
+          .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
+      list_->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+    }
     std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     list_->ResourceBarrier(1, &barrier);
     CheckHr(list_->Close(), "Close(upload)");
@@ -696,7 +707,10 @@ class Dx12 final : public DxgiRenderer {
     queue_->ExecuteCommandLists(1, commands);
     CheckHr(queue_->Signal(fence_.Get(), serial_ + 1), "Signal(upload)");
     slot.value = ++serial_;
+    depth_.bound = draw_depth;
   }
+
+  const DepthScene& Depth() const { return depth_; }
 
   HRESULT Present() override { return chain_->Present(Interval(), 0); }
 
@@ -727,6 +741,8 @@ class Dx12 final : public DxgiRenderer {
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout_{};
   HANDLE event_ = nullptr;
   uint64_t serial_ = 0;
+  DepthSchedule schedule_;
+  Dx12DepthScene depth_;
 
  public:
   DxgiMode mode;
