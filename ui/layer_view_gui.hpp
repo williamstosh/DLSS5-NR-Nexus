@@ -2,6 +2,7 @@
 #pragma once
 
 #include "layer_view_consumed.hpp"
+#include "i18n.hpp"
 #include <d3d11_1.h>
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -22,6 +23,7 @@ inline std::atomic_int details_frame{-1};
 struct GuiRead {
   std::shared_ptr<const Preview> preview;
   reshade::api::resource_view view{};
+  reshade::api::resource owned_resource{};
   Microsoft::WRL::ComPtr<ID3D11Resource> opened;
   bool owns_view = false;
   bool pending = false;
@@ -36,6 +38,7 @@ struct GuiSurface {
   uint64_t next_value = 0;
   std::vector<GuiRead> reads;
   const Preview* current = nullptr;
+  bool current_stale = false;
 };
 
 inline std::mutex gui_mutex;
@@ -54,6 +57,7 @@ inline void CollectGui(GuiSurface& surface, bool all = false, const Preview* kee
     if (read.owns_view) {
       surface.device->destroy_resource_view(read.view);
     }
+    if (read.owned_resource.handle) surface.device->destroy_resource(read.owned_resource);
     return true;
   });
 }
@@ -68,6 +72,13 @@ inline bool CreateGuiRead(GuiSurface& surface, std::shared_ptr<const Preview> pr
   }
   uint64_t resource = frame.resource;
   if (frame.details.device != NativeDevice(device)) {
+    if (device->get_api() == reshade::api::device_api::vulkan && frame.vk_import) {
+      // Vulkan receives an explicit copy through the producer's existing
+      // cross-API transport. The GUI owns the target image and its view.
+      if (!frame.vk_import(device, surface.queue, &read->owned_resource, &read->view)) return false;
+      read->owns_view = true;
+      return read->owned_resource.handle && read->view.handle;
+    }
     if (device->get_api() != reshade::api::device_api::d3d11 || !frame.shared_handle) return false;
     auto* native = reinterpret_cast<ID3D11Device*>(device->get_native());
     Microsoft::WRL::ComPtr<ID3D11Device1> device1;
@@ -101,6 +112,7 @@ inline void DrawGui(reshade::api::effect_runtime* runtime) {
     // Its diagnostic output, not a game texture, owns the explicit NT handle.
     auto shared = ReadPreview(request.consumer, 0, queue->get_native());
     if (shared && shared->shared_handle) preview = std::move(shared);
+
   }
   if (!preview) {
     display.store(Display::WAITING, std::memory_order_relaxed);
@@ -108,10 +120,10 @@ inline void DrawGui(reshade::api::effect_runtime* runtime) {
   }
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
-  if (preview->details.observed_ns && now - preview->details.observed_ns > 250'000'000LL) {
-    display.store(Display::STALE, std::memory_order_relaxed);
-    return;
-  }
+  // The last real accepted frame is still useful in a paused or very
+  // slow game. Its age is drawn with the image rather than mislabeling it
+  // as a current model evaluation.
+  const bool stale = preview->details.observed_ns && now - preview->details.observed_ns > 250'000'000LL;
   std::lock_guard lock(gui_mutex);
   auto& surface = gui_surfaces[runtime];
   if (!surface.fence.handle) {
@@ -143,6 +155,7 @@ inline void DrawGui(reshade::api::effect_runtime* runtime) {
   if (display_size.x <= 0.f || display_size.y <= 0.f) return;
   gui_work.store(true, std::memory_order_release);
   surface.current = read->preview.get();
+  surface.current_stale = stale;
   read->pending = true;
   auto* draw = ImGui::GetBackgroundDrawList(nullptr);
   // This draw is performed with the ordinary ReShade GUI after the model and
@@ -152,6 +165,15 @@ inline void DrawGui(reshade::api::effect_runtime* runtime) {
   draw->AddImage(ImTextureRef(static_cast<ImTextureID>(read->view.handle)), ImVec2(0.f, 0.f),
       display_size,
       ImVec2(0.f,0.f), ImVec2(1.f,1.f), tint);
+  if (stale) {
+    const char* label = Tr("Last accepted input is stale");
+    const ImVec2 text = ImGui::CalcTextSize(label);
+    const float pad = ImGui::GetFontSize() * .4f;
+    const ImVec2 at(pad, pad);
+    draw->AddRectFilled(at, ImVec2(at.x + text.x + pad * 2.f, at.y + text.y + pad * 2.f),
+                        IM_COL32(15, 17, 20, 225), pad);
+    draw->AddText(ImVec2(at.x + pad, at.y + pad), IM_COL32(255, 220, 165, 255), label);
+  }
 }
 
 inline void FinishGui(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
@@ -169,7 +191,7 @@ inline void FinishGui(reshade::api::command_queue* queue, reshade::api::swapchai
               read.pending = false;
             }
           }
-          display.store(Display::SHOWN, std::memory_order_relaxed);
+          display.store(surface.current_stale ? Display::STALE : Display::SHOWN, std::memory_order_relaxed);
         } else {
           // The caller does not know that a submitted GPU read has finished.
           // Keep its lease and recover on the next real submission/teardown.
