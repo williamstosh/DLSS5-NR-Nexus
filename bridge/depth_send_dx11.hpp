@@ -66,7 +66,7 @@ class DepthSend11 {
     const auto& route = channel.session->route;
     HANDLE handle = nullptr;
     auto create = [&](DXGI_FORMAT format) {
-      if (route.api == Api::D3D10) {
+      if (route.api != Api::D3D11) {
         return DepthSm4::CreateOutput(device, route.width, route.height, format, &plane.texture, &handle);
       }
       return DepthConvert11::CreateOutput(device, route.width, route.height, format, &plane.texture, &handle);
@@ -153,6 +153,24 @@ class DepthSend11 {
     return DepthConvert11::SnapshotBeforeClear(immediate, depth, reusable);
   }
 
+  // The source capture already owns the selected subresource and the
+  // color relay's completion point. Render the active D into this slot.
+  static DepthFrame RecordLegacy(std::shared_ptr<DepthSend11>& writer, const Channel& channel, uint32_t index,
+                                 ID3D11Device* device, ID3D11DeviceContext* context, const legacy::Relay11& relay,
+                                 DepthDemand demand) noexcept {
+    if (!writer) {
+      try {
+        writer = std::make_shared<DepthSend11>();
+      } catch (const std::bad_alloc&) {
+        return {};
+      }
+    }
+    const auto& image = relay.fields.depth;
+    const depth11::Candidate source{
+        .texture = relay.depth, .generation = image.key, .reversed = image.reversed};
+    return writer->Record(channel, index, device, context, source, demand == DepthDemand::FLOAT32 ? 2 : 1, demand, image);
+  }
+
   // Drop the private snapshot on sustained inactivity. Keep the three
   // exports until session retirement so toggling SR cannot leak handles.
   void Idle() noexcept {
@@ -167,18 +185,21 @@ class DepthSend11 {
   }
 
   DepthFrame Record(const Channel& channel, uint32_t index, ID3D11Device* device, ID3D11DeviceContext* context,
-                    const depth11::Candidate& source, UINT mode, DepthDemand demand) noexcept {
+                    const depth11::Candidate& source, UINT mode, DepthDemand demand,
+                    const legacy::Image& region = {}) noexcept {
     if (!source || !source.generation || index >= SLOT_COUNT) return {};
-    const bool from_dx10 = channel.session->route.api == Api::D3D10;
-    if (from_dx10 && source.snapshot) return {};
+    const auto api = channel.session->route.api;
+    const bool isolated = api != Api::D3D11;
+    if (isolated && source.snapshot) return {};
     idle_since_ = 0;
     if (demand == DepthDemand::FLOAT32) UpgradeDepth();
     auto& plane = planes_[index];
     const bool first = !plane.texture;
     HRESULT hr = first ? Allocate(channel, plane, device, mode) : S_OK;
     if (SUCCEEDED(hr)) {
-      hr = from_dx10
-          ? sm4_.Record(context, source.texture.Get(), source.reversed, plane.texture.Get())
+      hr = isolated
+          ? sm4_.Record(context, source.texture.Get(), source.reversed, plane.texture.Get(), false,
+                        source.min_depth, source.max_depth, region)
           : convert_.Record(context, source.texture.Get(), source.reversed, plane.texture.Get(),
                             source.snapshot, source.min_depth, source.max_depth);
     }
@@ -189,7 +210,7 @@ class DepthSend11 {
       std::snprintf(text, sizeof(text),
                     "NR-BRIDGE SourceDepth%s=%u generation=%llu slot=%u format=%u record_hr=%08lx"
                     " point=%s min_z=%.6g max_z=%.6g source_generation=%llu plane_generation=%llu",
-                    from_dx10 ? "DX10" : "DX11", mode, channel.session->route.generation, index, static_cast<UINT>(format_), hr,
+                    api == Api::D3D10 ? "DX10" : api == Api::D3D9 ? "DX9" : api == Api::OPENGL ? "GL" : "DX11", mode, channel.session->route.generation, index, static_cast<UINT>(format_), hr,
                     source.snapshot ? "before_clear" : "at_present", source.min_depth, source.max_depth,
                     source.generation, generation_.epoch);
       reshade::log::message(FAILED(hr) ? reshade::log::level::warning : reshade::log::level::info, text);

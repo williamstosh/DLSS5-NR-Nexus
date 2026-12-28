@@ -6,11 +6,13 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <utility>
 
 #include "launcher.hpp"
+#include "scene_legacy_types.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
@@ -34,7 +36,7 @@ class ScenePlaneExports {
 
   Plane* Prepare(const Channel& channel, uint32_t slot, DXGI_FORMAT format,
                  ID3D11Device* device11, ID3D12Device* device12) noexcept {
-    const bool color = device11 && format != DXGI_FORMAT_UNKNOWN && format == channel.session->route.format;
+    const bool color = format != DXGI_FORMAT_UNKNOWN && format == channel.session->route.format;
     if (slot >= SLOT_COUNT || (!color && format != DXGI_FORMAT_R16_FLOAT && format != DXGI_FORMAT_R32_FLOAT
                                && !MotionFormat(format)) || (full_ && format != DXGI_FORMAT_R32_FLOAT)) return nullptr;
     if (format == DXGI_FORMAT_R32_FLOAT) full_ = true;
@@ -111,13 +113,49 @@ class ScenePlaneExports {
     return {plane.recipient, key, reference, width, height, plane.format};
   }
 
+  uint64_t Hudless12(uint32_t slot) const noexcept {
+    return slot < SLOT_COUNT && planes_[slot].texture12 ? planes_[slot].recipient : 0;
+  }
+
+  // The D3D9Ex and GL relays expose a typed plane. A D3D10 device can
+  // expose the original typeless allocation and a typed shader view.
+  MotionCandidate CopyMotion11(const Channel& channel, uint32_t slot, ID3D11Device* device,
+                               ID3D11DeviceContext* immediate, ID3D11Texture2D* texture,
+                               const legacy::Image& image, uint64_t reference) noexcept {
+    if (!texture || !MotionFormat(image.format)) return {};
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    const auto& route = channel.session->route;
+    if (desc.SampleDesc.Count != 1 || image.subresource >= desc.MipLevels * desc.ArraySize
+        || !image.width || !image.height || image.width > route.width || image.height > route.height) return {};
+    const UINT mip = image.subresource % desc.MipLevels;
+    const UINT width = (std::max)(1u, desc.Width >> mip), height = (std::max)(1u, desc.Height >> mip);
+    if (image.x >= width || image.y >= height || image.width > width - image.x || image.height > height - image.y) return {};
+    if (desc.Format != image.format) {
+      const auto storage = image.format == DXGI_FORMAT_R32G32_FLOAT ? DXGI_FORMAT_R32G32_TYPELESS
+          : (image.format == DXGI_FORMAT_R16G16B16A16_SNORM || image.format == DXGI_FORMAT_R16G16B16A16_UNORM)
+          ? DXGI_FORMAT_R16G16B16A16_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS;
+      if (desc.Format != storage) return {};
+    }
+    auto* plane = Prepare(channel, slot, image.format, device, nullptr);
+    if (!plane) return {};
+    const D3D11_BOX region{image.x, image.y, 0, image.x + image.width, image.y + image.height, 1};
+    immediate->CopySubresourceRegion(plane->texture11.Get(), 0, 0, 0, 0, texture, image.subresource, &region);
+    return {plane->recipient, image.key, reference, image.width, image.height, image.format};
+  }
+
   DepthFrame Frame12(uint32_t slot, uint64_t source_generation, bool reversed,
                      const SceneProjection& camera = {}) const noexcept {
-    if (slot >= SLOT_COUNT || !source_generation) return {};
-    const auto& plane = planes_[slot];
-    if (!plane.texture12 || !plane.recipient) return {};
-    return {.texture = plane.recipient, .resource_generation = source_generation, .format = plane.format,
-            .reversed = static_cast<uint8_t>(reversed), .camera = camera};
+    DepthFrame result{.reversed = static_cast<uint8_t>(reversed), .camera = camera};
+    if (slot < SLOT_COUNT && source_generation) {
+      const auto& plane = planes_[slot];
+      if (plane.texture12 && plane.recipient) {
+        result.texture = plane.recipient;
+        result.resource_generation = source_generation;
+        result.format = plane.format;
+      }
+    }
+    return result;
   }
 
   DepthFrame Copy11(const Channel& channel, uint32_t slot, ID3D11Device* device, ID3D11DeviceContext* immediate,

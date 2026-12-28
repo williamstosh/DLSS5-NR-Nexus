@@ -318,6 +318,7 @@ void Init(api::swapchain* chain, bool resize) {
     }
     auto state = std::make_unique<Output>();
     state->producer.SetTuningInitializer(InitializeSourceTuning);
+    state->producer.SetLegacyDepth(bridge::DepthSend11::RecordLegacy);
     if (shared) state->latency.SharedDevice();
     active_chains.push_back(chain);
     try {
