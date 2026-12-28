@@ -5710,12 +5710,13 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
           temporal_backend::nvidia_unlock::Initialize();
           temporal_backend::nvidia_unlock::FlushLog();
         }
+        // SL initializes the shared NGX core once. Include the bundled SR
+        // runtime even when the first user is FG and SR is enabled later.
         const auto result = !creating
             ? host.Recreate(factory, queue, window, description, fullscreen, restrict_output, &proxy)
             : host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,
                   report, std::move(game), recording.Get(), allow_game_ ? &fg::native_options::PrepareOutputReflex : nullptr,
-                  (bridge::IsCarrierProcess() || video::OutputRequested() || hdr::Requested())
-                      ? directory_.parent_path() : std::filesystem::path{}, maximum,
+                  directory_.parent_path(), maximum,
                   &fg::native_options::PrepareStreamlineSettings, initial.get());
         if (initial && initial->excluded == InitialXeSSAdmission::Reason::NONE) {
           initial_admission.reset();
