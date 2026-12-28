@@ -93,11 +93,17 @@ namespace NexusSetup
                     return new NnmRelease{Version=v,Full=read("full"),Core=read("core"),Manifest=read("manifest"),Bridge=read("bridge")};
                 }
             }
-            if(requested=="2.3.0"||(requested=="latest"&&offline!=null))return Published230();
+            if(requested=="2.3.0")return Published230();
             NnmRelease result;
             if(releases.TryGetValue(requested,out result))return result;
             if(requested!="latest" && !System.Text.RegularExpressions.Regex.IsMatch(requested,@"^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$"))
                 throw new ArgumentException("Invalid release version.");
+            cancellation.ThrowIfCancellationRequested();
+            if(offline!=null){
+                result=CachedRelease(requested);
+                if(result==null&&requested!="latest")throw new FileNotFoundException("Missing verified release metadata for offline version: "+requested);
+                return Remember(requested,result??Published230());
+            }
             try {
                 string endpoint="https://api.github.com/repos/williamstosh/DLSS5-NR-Nexus/releases/"+
                     (requested=="latest"?"latest":"tags/v"+Uri.EscapeDataString(requested));
@@ -106,29 +112,67 @@ namespace NexusSetup
                     using(var response=Web.GetAsync(endpoint,timeout.Token).GetAwaiter().GetResult()){
                         response.EnsureSuccessStatusCode();
                         var data=Json().DeserializeObject(response.Content.ReadAsStringAsync().GetAwaiter().GetResult()) as IDictionary<string,object>;
-                        string actual=data.Str("tag_name").TrimStart('v');
-                        if(data.Flag("draft")||data.Flag("prerelease")||String.IsNullOrEmpty(actual)||(requested!="latest"&&requested!=actual))
-                            throw new InvalidDataException("Unexpected published release identity.");
-                        if(actual=="2.3.0")result=Published230();
-                        else {
-                            // The selected release must provide the same verified package contract.
-                            // A different schema is explicitly rejected rather than mixing assets.
-                            var rows=data.Rows("assets").ToList();
-                            result=new NnmRelease{Version=actual};
-                            result.Manifest=SelectAsset(rows,actual,n=>n=="RHI-Nexus-v"+actual+"-manifest.json");
-                            result.Core=SelectAsset(rows,actual,n=>n=="RHI-Nexus-v"+actual+"-core.zip");
-                            result.Full=SelectAsset(rows,actual,n=>n.StartsWith("NR-Nexus-v"+actual+"-",StringComparison.Ordinal)&&n.EndsWith("-windows-x64.zip",StringComparison.Ordinal));
-                            result.Bridge=SelectAsset(rows,actual,n=>n.StartsWith("Bridge-Nexus-v"+actual+"-",StringComparison.Ordinal)&&n.EndsWith(".zip",StringComparison.Ordinal),false);
-                        }
+                        result=CachePublishedRelease(data,requested);
                     }
                 }
             } catch {
                 cancellation.ThrowIfCancellationRequested();
-                if(requested!="latest")throw;
-                result=Published230();
+                result=CachedRelease(requested);
+                if(result==null&&requested!="latest")throw;
+                result=result??Published230();
             }
-            releases[requested]=result; releases[result.Version]=result;
-            return result;
+            return Remember(requested,result);
+        }
+        private NnmRelease Remember(string requested,NnmRelease release)
+        {
+            releases[requested]=release;releases[release.Version]=release;return release;
+        }
+        private static bool StableVersion(string version)
+        {
+            Version parsed;
+            return version!=null&&System.Text.RegularExpressions.Regex.IsMatch(version,@"^\d+\.\d+\.\d+$")&&Version.TryParse(version,out parsed);
+        }
+        private static NnmRelease ParsePublishedRelease(IDictionary<string,object> data,string requested)
+        {
+            if(data==null)throw new InvalidDataException("Invalid official Release metadata.");
+            string actual=data.Str("tag_name").TrimStart('v');
+            if(data.Flag("draft")||data.Flag("prerelease")||!StableVersion(actual)||(requested!="latest"&&requested!=actual))
+                throw new InvalidDataException("Unexpected published release identity.");
+            if(actual=="2.3.0")return Published230();
+            // Reuse the official asset selection contract for both online and cached metadata.
+            var rows=data.Rows("assets").ToList();
+            return new NnmRelease{Version=actual,
+                Manifest=SelectAsset(rows,actual,n=>n=="RHI-Nexus-v"+actual+"-manifest.json"),
+                Core=SelectAsset(rows,actual,n=>n=="RHI-Nexus-v"+actual+"-core.zip"),
+                Full=SelectAsset(rows,actual,n=>n.StartsWith("NR-Nexus-v"+actual+"-",StringComparison.Ordinal)&&n.EndsWith("-windows-x64.zip",StringComparison.Ordinal)),
+                Bridge=SelectAsset(rows,actual,n=>n.StartsWith("Bridge-Nexus-v"+actual+"-",StringComparison.Ordinal)&&n.EndsWith(".zip",StringComparison.Ordinal),false)};
+        }
+        internal NnmRelease CachePublishedRelease(IDictionary<string,object> data,string requested)
+        {
+            var release=ParsePublishedRelease(data,requested);
+            // Only metadata obtained from the official endpoint enters this cache. Asset
+            // length and SHA-256 still have to match before reuse/extraction.
+            if(release.Version!="2.3.0")try{
+                string directory=Inside(root,"releases");Directory.CreateDirectory(directory);
+                WriteJson(Inside(directory,release.Version+".json"),data);
+            }catch(InvalidDataException){}catch(IOException){}catch(UnauthorizedAccessException){}
+            return release;
+        }
+        private NnmRelease CachedRelease(string requested)
+        {
+            try{
+                string directory=Inside(root,"releases");if(!Directory.Exists(directory))return null;
+                IEnumerable<string> versions=requested=="latest"?
+                    (IEnumerable<string>)Directory.GetFiles(directory,"*.json").Select(Path.GetFileNameWithoutExtension).Where(StableVersion).OrderByDescending(v=>new Version(v)):
+                    (StableVersion(requested)?new[]{requested}:new string[0]);
+                foreach(string version in versions)try{
+                    // The permanent historical receipt remains the baseline for latest.
+                    if(requested=="latest"&&new Version(version)<new Version(2,3,0))continue;
+                    string path=Inside(directory,version+".json");
+                    if(File.Exists(path))return ParsePublishedRelease(ReadJson(path),version);
+                }catch(InvalidDataException){}catch(IOException){}catch(UnauthorizedAccessException){}catch(ArgumentException){}catch(InvalidOperationException){}catch(FormatException){}catch(OverflowException){}
+            }catch(InvalidDataException){}catch(IOException){}catch(UnauthorizedAccessException){}
+            return null;
         }
         internal NnmAsset ManagerUpdate(string runningVersion,CancellationToken cancellation)
         {
