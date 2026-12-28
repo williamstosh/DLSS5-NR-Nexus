@@ -1062,7 +1062,7 @@ struct Context {
                 StandaloneDepthPrefixDx12* = nullptr,
                 std::optional<DepthPolicy> depth_policy = std::nullopt, bool = false,
                 GuideWork guide_work = GuideWork::ESTIMATION_ALLOWED,
-                const SceneMotionDx12* scene = nullptr) {
+                const SceneMotionDx12* scene = nullptr, bool known_current_motion = false) {
     const auto masked = picture.TakeVelocity(input);
     const bool allow_estimation = guide_work == GuideWork::ESTIMATION_ALLOWED;
     if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
@@ -1150,8 +1150,8 @@ struct Context {
       if (!allow_estimation && !previous_native_only && !scene) return Result::UNSUPPORTED;
       const auto& receipt = receipts[previous_slot];
       if (receipt.source_generation != generation || receipt.source_sequence != sequence) return Result::INVALID_INPUT;
-      const bool covered_motion = native_motion && masked.coverage && !input.motion_includes_jitter;
-      if (((previous_source_reset || input.reset) && !covered_motion) || (input.motion_includes_jitter && !prior_jitter)
+      const bool current_motion = native_motion && (masked.coverage || known_current_motion) && !input.motion_includes_jitter;
+      if (((previous_source_reset || input.reset) && !current_motion) || (input.motion_includes_jitter && !prior_jitter)
           || (receipt.motion_ready && previous_motion_source == MotionSourceDx12::NATIVE && !previous_picture_motion)) {
         native_motion = nullptr;
         scene = nullptr;
@@ -1270,10 +1270,10 @@ struct Context {
           || ((plane_ready || depth_policy.has_value() || scene) && (visible != previous_visible || input.color_space != previous_color_space));
     const bool reset = source_reset || (!same_source && allow_estimation && nvof_was_used != use_nvof);
     const auto& phase = same_source ? prior_jitter : previous_jitter;
-    // A decoded coverage plane is current-frame evidence, including valid
+    // A decoded source contract or coverage plane is current-frame evidence, including valid
     // stationary pixels. A cold history only invalidates its hole fill.
-    const bool covered_motion = native_motion && masked.coverage && !input.motion_includes_jitter;
-    const bool native_ready = (!source_reset || covered_motion) && (!input.motion_includes_jitter || phase.has_value());
+    const bool current_motion = native_motion && (masked.coverage || known_current_motion) && !input.motion_includes_jitter;
+    const bool native_ready = (!source_reset || current_motion) && (!input.motion_includes_jitter || phase.has_value());
     const std::array<float, 2> jitter_delta{
         (native_ready && input.motion_includes_jitter ? input.native_jitter_u - (*phase)[0] : 0.f),
         (native_ready && input.motion_includes_jitter ? input.native_jitter_v - (*phase)[1] : 0.f)};

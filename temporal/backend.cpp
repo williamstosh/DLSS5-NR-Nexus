@@ -88,6 +88,23 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordNativeGuides
   return RecordGuidesWithMotionSourceDx12(context, input, output, origin, backend::dx12::Context::GuideWork::NATIVE_ONLY);
 }
 
+extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordCurrentGuidesDx12(
+    void* context, const backend::FrameDx12* input, backend::OutputDx12* output,
+    backend::MotionSourceDx12* origin, bool shared_depth) noexcept {
+  if (output) *output = {};
+  if (origin) *origin = backend::MotionSourceDx12::UNAVAILABLE;
+  if (!context || !input || !output || !origin) return backend::Result::INVALID_INPUT;
+  auto* owner = static_cast<backend::dx12::Context*>(context);
+  using Work = backend::dx12::Context::GuideWork;
+  try {
+    return owner->Record(*input, output, nullptr, origin, backend::AmdFlowRefinement::STANDARD, nullptr,
+        false, nullptr, shared_depth ? std::optional{backend::DepthPolicy::FIXED_PLANE} : std::nullopt,
+        false, owner->native_guides_only ? Work::NATIVE_ONLY : Work::ESTIMATION_ALLOWED, nullptr, true);
+  } catch (...) {
+    return backend::Result::FAILED;
+  }
+}
+
 extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordSceneGuidesDx12(
     void* context, const backend::FrameDx12* input, backend::OutputDx12* output,
     backend::MotionSourceDx12* origin, const backend::SceneMotionDx12* scene) noexcept {

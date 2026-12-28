@@ -76,6 +76,7 @@ struct Module {
   DestroyDx12Fn destroy = nullptr;
   CreateDx12Fn create_native_guides = nullptr;
   RecordWithMotionSourceDx12Fn record_native_guides = nullptr;
+  RecordCurrentGuidesDx12Fn record_current_guides = nullptr;
   RecordSceneGuidesDx12Fn record_scene_guides = nullptr;
   RecordSceneComposeDx12Fn record_scene_compose = nullptr;
   RecordSceneComposeOptionsDx12Fn record_scene_compose_options = nullptr;
@@ -175,6 +176,7 @@ inline void Load() {
   const auto symbol = [&](const char* name) { return GetProcAddress(candidate->image, name); };
   candidate->create_native_guides = reinterpret_cast<CreateDx12Fn>(symbol("NexusTemporalCreateNativeGuidesDx12"));
   candidate->record_native_guides = reinterpret_cast<RecordWithMotionSourceDx12Fn>(symbol("NexusTemporalRecordNativeGuidesDx12"));
+  candidate->record_current_guides = reinterpret_cast<RecordCurrentGuidesDx12Fn>(symbol("NexusTemporalRecordCurrentGuidesDx12"));
   candidate->record_scene_guides = reinterpret_cast<RecordSceneGuidesDx12Fn>(symbol("NexusTemporalRecordSceneGuidesDx12"));
   candidate->record_scene_compose = reinterpret_cast<RecordSceneComposeDx12Fn>(symbol("NexusTemporalRecordSceneComposeSourceDx12"));
   candidate->record_scene_compose_options = reinterpret_cast<RecordSceneComposeOptionsDx12Fn>(
@@ -402,7 +404,7 @@ struct Dx12Context {
                 MotionSourceDx12* motion_source = nullptr, AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
                 AmdFlowReceiptDx12* receipt = nullptr, StandaloneDepthPrefixDx12* = nullptr,
                 std::optional<DepthPolicy> depth_policy = std::nullopt,
-                const SceneMotionDx12* scene = nullptr) {
+                const SceneMotionDx12* scene = nullptr, bool known_current_motion = false) {
     if (motion_source != nullptr) {
       *motion_source = MotionSourceDx12::UNAVAILABLE;
     }
@@ -410,6 +412,11 @@ struct Dx12Context {
       *receipt = {};
     }
     if (native == nullptr) return Result::UNSUPPORTED;
+    if (known_current_motion && module->record_current_guides) {
+      MotionSourceDx12 local_source;
+      return module->record_current_guides(native, &frame, output,
+          motion_source != nullptr ? motion_source : &local_source, depth_policy.has_value());
+    }
     if (scene) {
       if (!module->record_scene_guides) return Result::UNSUPPORTED;
       MotionSourceDx12 local_source;
@@ -703,6 +710,7 @@ struct GuideSubmission {
     // R8_UINT uses the same active rectangle at (0,0) as decoded UV.
     // Ordinary DX11 and Carrier lend both until the guide signal.
     ID3D12Resource* coverage = nullptr;
+    bool current_motion = false;
     D3D12_RESOURCE_STATES coverage_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
     // The command queue turn owns the raw attachment until Execute. The
@@ -736,8 +744,12 @@ struct GuideSubmission {
       // The source's coverage identifies actual current object vectors even
       // on a camera cut. Reset history, not those covered pixels.
       const bool readable = !view->reading && !view->value;
+      // A recognized dense FSR motion contract is valid without a mask.
+      // A local raw audit does not supply the source's wire motion handle.
+      const bool source_current = facts && facts->reset && facts->jitter_declared && incoming->fields.motion
+          && incoming->fields.kind == bridge::MotionKind::DISCOVERED;
       const bool take_motion = readable && need_motion && !frame.native_motion && incoming && incoming->have_motion
-          && (!frame.reset || (sample && sample->coverage));
+          && (!frame.reset || source_current || (sample && sample->coverage));
       const bool take_depth = readable && need_depth && !frame.native_depth && view->image && (!incoming || incoming->have_depth);
       // The phase belongs to this source frame even when no imported plane
       // was consumable. Keep any existing SDK phase unless M itself changed.
@@ -754,6 +766,7 @@ struct GuideSubmission {
         motion = D3D12_RESOURCE_STATE_COMMON;
         frame.native_motion = incoming->motion;
         coverage = sample ? sample->coverage : nullptr;
+        current_motion = source_current;
         coverage_state = D3D12_RESOURCE_STATE_COMMON;
         frame.motion_to_uv_x = frame.motion_to_uv_y = 1.f;
         frame.motion_view_scale_x = static_cast<float>(incoming->fields.width) / view->width;
@@ -1442,10 +1455,11 @@ struct GuideSubmission {
         if (!delivery->HasGuides(source.generation, source.sequence) || delivery->fence.Get() != fence.Get()
             || delivery->context == nullptr) return false;
         const bool replace_picture = delivery->picture_motion && (frame.native_motion || !delivery->SuppliedDepth());
-        const bool covered_motion = frame.native_motion && native_states && native_states->coverage && !frame.motion_includes_jitter;
-        if (covered_motion && delivery->reset) frame.reset = true;
+        const bool current_motion = frame.native_motion && native_states
+            && (native_states->coverage || native_states->current_motion) && !frame.motion_includes_jitter;
+        if (current_motion && delivery->reset) frame.reset = true;
         if (frame.reset) scene = nullptr;
-        if ((delivery->SuppliedMotion() && !replace_picture) || ((delivery->reset || frame.reset) && !covered_motion)
+        if ((delivery->SuppliedMotion() && !replace_picture) || ((delivery->reset || frame.reset) && !current_motion)
             || (frame.motion_includes_jitter && (!frame.native_jitter_known
                 || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v)))) {
           frame.native_motion = nullptr;
@@ -1720,7 +1734,7 @@ struct GuideSubmission {
     MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
     AmdFlowReceiptDx12 amd_flow;
     const auto result = producer->Record(frame, &output, nullptr, &motion_source, settings.refinement, &amd_flow,
-                                         nullptr, depth_policy, scene);
+                                         nullptr, depth_policy, scene, carrier.motion && native_states && native_states->current_motion);
     packed_read.Restore();
     guide_read.Restore();
     // A late fallback would copy the application's post-effects colour.

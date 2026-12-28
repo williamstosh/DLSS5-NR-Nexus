@@ -444,6 +444,9 @@ inline AmdAnalysisUse ObserveAmdAnalysis(AnalysisExtent grid, AnalysisExtent ful
 
 using RecordWithMotionSourceDx12Fn = Result (*)(
     void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*) noexcept;
+// Optional v4 recorder for the source's explicitly decoded current motion.
+// Reset still invalidates history; the normalizer keeps this current vector.
+using RecordCurrentGuidesDx12Fn = Result (*)(void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*, bool) noexcept;
 using RecordSceneGuidesDx12Fn = Result (*)(
     void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*, const SceneMotionDx12*) noexcept;
 

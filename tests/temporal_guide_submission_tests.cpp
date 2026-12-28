@@ -641,10 +641,13 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
   gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
   gpu.Transition(mask.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
   gpu.Submit();
-  for (const unsigned turn : {0u, 1u, 2u}) {
-    const bool cut = turn == 2;
+  for (const unsigned turn : {0u, 1u, 2u, 3u, 4u}) {
+    const bool cut = turn >= 2;
+    const bool masked = turn <= 2;
+    const bool dense_contract = turn == 3;
+    const bool unproven = turn == 4;
     const bool with_depth = turn != 0;
-    if (cut) {
+    if (cut && masked) {
       // A source cut contains only actual current object pixels.
       std::replace(tags.begin(), tags.end(), uint8_t{1}, uint8_t{0});
       gpu.Transition(mask.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -668,8 +671,15 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
     scene.motion = imported.Get();
     scene.have_motion = true;
     scene.have_depth = cut;
-    sample.coverage = mask.Get();
+    sample.coverage = masked ? mask.Get() : nullptr;
     sample.facts.reset = cut;
+    if (dense_contract) {
+      scene.fields.motion = 1;  // Recognized source-wire normalized vector.
+      scene.fields.jitter_known = 1;
+      scene.fields.jitter_u = .125f;
+      sample.facts.jitter_declared = true;
+      sample.facts.jitter_known = true;
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto masked_before = renodx::addons::dlss5::scene_feed::refinements.masked_submissions.load();
 #endif
@@ -678,31 +688,38 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
     Check(view.Request(source, view.application, color, gpu.queue.Get(), gpu.device.Get(),
                        info.width, info.height, renodx::utils::directx::SameNativeObject)
               && inputs.BindCarrier(&view, frame, &scene) && frame.reset == cut
-               && frame.native_motion == imported.Get() && inputs.coverage == mask.Get()
+               && frame.native_motion == (unproven ? nullptr : imported.Get())
+               && inputs.coverage == sample.coverage && inputs.current_motion == dense_contract
                && send(inputs) && read && view.value == read.value,
           "an R8 plane travels with the decoded UV read and does not require D");
 #if defined(NR_NEXUS_DEV_CONTROL)
-    Check(renodx::addons::dlss5::scene_feed::refinements.masked_submissions.load() == masked_before + 1,
+    Check(renodx::addons::dlss5::scene_feed::refinements.masked_submissions.load() == masked_before + (masked ? 1 : 0),
           "report the submitted motion and coverage together");
 #endif
     ComPtr<ID3D12Fence> returned;
     returned.Attach(view.completion);
     Wait(read);
-    Check(returned == read.fence && delivered.SuppliedMotion() && delivered.SuppliedDepth() == with_depth
+    Check(returned == read.fence && delivered.SuppliedMotion() != unproven && delivered.SuppliedDepth() == with_depth
               && (!debug || debug->AssertResourceState(mask.Get(), 0, D3D12_RESOURCE_STATE_COMMON)),
           "the borrowed mask returns to COMMON with the same queue signal");
+    if (unproven) {
+      Check(delivered.reset && delivered.discovered_depth && !delivered.guides.motion_ready,
+            "an unproven dense plane on a source cut remains unavailable");
+      continue;
+    }
     const auto m = read_field(delivered.guides.motion), confidence = read_field(delivered.guides.confidence);
     const auto point = [&](UINT x, Vector displacement, bool trusted) {
       const size_t i = size_t(row) * info.width + x;
       return !std::memcmp(m.data() + i * sizeof(Vector), displacement.data(), sizeof(Vector))
           && confidence[i * 2] == 0 && confidence[i * 2 + 1] == (trusted ? 0x3c : 0);
     };
-    Check(delivered.reset == cut && point(48, {}, true) && point(80, cut ? Vector{} : UV, !cut) && point(112, UV, true)
-              && ((with_depth && !cut) || point(16, {}, false)),
+    Check(delivered.reset == cut && point(48, {}, true) && point(80, cut && masked ? Vector{} : UV, !cut || !masked) && point(112, UV, true)
+              && ((with_depth && !cut) || point(16, {}, !masked)),
           "mask distinguishes static from blank and preserves reconstructed and real motion without re-decoding");
     if (cut) {
       const auto d = read_field(delivered.guides.depth);
       Check(delivered.discovered_motion && delivered.discovered_depth
+                && (!dense_contract || delivered.raster_jitter_uv == std::array{.125f, 0.f})
                 && d.size() == vectors.size() * 2 && d[0] == 0 && d[1] == 0x39,
             "a source cut keeps current object guides and actual depth without carrying the previous camera");
     }
@@ -1402,7 +1419,10 @@ int wmain(int argc, wchar_t** argv) try {
           GetProcAddress(module.get(), "NexusTemporalRecordSceneComposeOptionsDx12"));
       api->submit_scene_compose = reinterpret_cast<backend::SubmitSceneComposeDx12Fn>(
           GetProcAddress(module.get(), "NexusTemporalSubmitSceneComposeDx12"));
-      Check(api->record_scene_compose_options && api->submit_scene_compose, "require Carrier mask-capable companion");
+      api->record_current_guides = reinterpret_cast<backend::RecordCurrentGuidesDx12Fn>(
+          GetProcAddress(module.get(), "NexusTemporalRecordCurrentGuidesDx12"));
+      Check(api->record_scene_compose_options && api->submit_scene_compose && api->record_current_guides,
+            "require Carrier mask and current-motion capable companion");
       CheckCarrierNormalization(gpu, create_info, color.Get(), native_motion.Get(), native_depth.Get(), read_field);
       backend::client::modules.current = saved;
       std::cout << "PASS " << evidence << " same-source native guide completion and independent reader retirement\n";
