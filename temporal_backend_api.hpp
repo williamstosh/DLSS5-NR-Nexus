@@ -505,6 +505,12 @@ struct SceneCompositionDx12 {
 using RecordSceneComposeDx12Fn = bool (*)(
     void*, const FrameDx12*, const SceneMotionDx12*, uint64_t, SceneCompositionDx12*, const SparseMotionDx12*,
     CompositionSourceDx12) noexcept;
+// An optional v4 entry point carries explicit flags. Older callers pass
+// CompositionSourceDx12 by value, so its size and padding must not change.
+inline constexpr uint32_t SCENE_COMPOSE_PICTURE_LAYERS = 1u;
+using RecordSceneComposeOptionsDx12Fn = bool (*)(
+    void*, const FrameDx12*, const SceneMotionDx12*, uint64_t, SceneCompositionDx12*, const SparseMotionDx12*,
+    CompositionSourceDx12, uint32_t) noexcept;
 using SubmitSceneComposeDx12Fn = void (*)(void*, ID3D12CommandQueue*) noexcept;
 
 // Optional companion extension. The base v4 result stays the same size.

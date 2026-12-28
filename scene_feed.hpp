@@ -64,6 +64,20 @@ inline bool UsePictureMotion() noexcept {
   return Enabled();
 }
 
+// Resolve the player's setting in the add-on. The companion has its own
+// module statics. Never retry a failed recording through a second export.
+template <typename Api>
+inline bool RecordSceneComposition(const Api& api, void* owner, const temporal_backend::FrameDx12* frame,
+    const temporal_backend::SceneMotionDx12* scene, uint64_t discovery_generation,
+    temporal_backend::SceneCompositionDx12* output, const temporal_backend::SparseMotionDx12* sparse,
+    temporal_backend::CompositionSourceDx12 source) noexcept {
+  if (api.record_scene_compose_options) {
+    const uint32_t flags = PictureLayers() ? temporal_backend::SCENE_COMPOSE_PICTURE_LAYERS : 0u;
+    return api.record_scene_compose_options(owner, frame, scene, discovery_generation, output, sparse, source, flags);
+  }
+  return api.record_scene_compose && api.record_scene_compose(owner, frame, scene, discovery_generation, output, sparse, source);
+}
+
 inline void SetEnabled(bool value) noexcept {
   if (enabled.exchange(value, std::memory_order_acq_rel) != value) {
     discovery_generation.fetch_add(1, std::memory_order_release);

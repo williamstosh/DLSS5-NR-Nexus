@@ -99,12 +99,20 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordSceneGuidesD
   return RecordGuidesWithMotionSourceDx12(context, input, output, origin, backend::dx12::Context::GuideWork::NATIVE_ONLY, scene);
 }
 
+extern "C" __declspec(dllexport) bool NexusTemporalRecordSceneComposeOptionsDx12(
+    void* context, const backend::FrameDx12* input, const backend::SceneMotionDx12* scene,
+    uint64_t discovery_generation, backend::SceneCompositionDx12* output, const backend::SparseMotionDx12* sparse,
+    backend::CompositionSourceDx12 source, uint32_t flags) noexcept {
+  auto* owner = static_cast<backend::dx12::Context*>(context);
+  return owner && input && owner->picture.Record(owner->device.Get(), *input, scene, discovery_generation,
+                                                 output, sparse, source, nullptr, flags);
+}
+
 extern "C" __declspec(dllexport) bool NexusTemporalRecordSceneComposeSourceDx12(
     void* context, const backend::FrameDx12* input, const backend::SceneMotionDx12* scene,
     uint64_t discovery_generation, backend::SceneCompositionDx12* output, const backend::SparseMotionDx12* sparse,
     backend::CompositionSourceDx12 source) noexcept {
-  auto* owner = static_cast<backend::dx12::Context*>(context);
-  return owner && input && owner->picture.Record(owner->device.Get(), *input, scene, discovery_generation, output, sparse, source);
+  return NexusTemporalRecordSceneComposeOptionsDx12(context, input, scene, discovery_generation, output, sparse, source, 0);
 }
 
 // Keep the original ABI for callers without the source identity extension.

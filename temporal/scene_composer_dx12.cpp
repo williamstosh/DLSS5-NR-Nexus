@@ -290,6 +290,9 @@ struct CompositionSchedule {
     inputs.light = settings.carriedLight;
     inputs.movers = settings.measuredMotion && !flat;
     inputs.layers = settings.pictureLayers;
+    // Layer tiles live in the upstream solver's shared workspace. Disabling
+    // them stops the optional layer passes and drops only their report.
+    if (!inputs.layers) layers = false;
     const uint32_t width = used_depth ? capture.depthWidth : capture.velocityFresh ? capture.velocityWidth : current.width;
     const uint32_t height = used_depth ? capture.depthHeight : capture.velocityFresh ? capture.velocityHeight : current.height;
 
@@ -336,7 +339,7 @@ struct SceneComposer::State {
 
 bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const SceneMotionDx12* scene,
                            uint64_t discovery_generation, SceneCompositionDx12* output, const SparseMotionDx12* sparse,
-                           CompositionSourceDx12 source, const policy::Settings* options) noexcept {
+                           CompositionSourceDx12 source, const policy::Settings* options, uint32_t flags) noexcept {
   if (!output) return false;
   *output = {};
   if (!device || !frame.color || !frame.commands || frame.media_body.sample || (frame.native_motion && !scene && !sparse)) return false;
@@ -373,6 +376,8 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
     state.schedule.Collect(state.engine, current.sequence);
   }
   static const policy::Settings defaults;
+  static const policy::Settings with_layers{.pictureLayers = true};
+  const auto& settings = options ? *options : (flags & SCENE_COMPOSE_PICTURE_LAYERS) ? with_layers : defaults;
   feed::compose::Inputs inputs;
   inputs.scene = &capture;
   inputs.color = frame.color;
@@ -381,7 +386,7 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   inputs.colorTop = current.top;
   inputs.colorWidth = current.width;
   inputs.colorHeight = current.height;
-  state.schedule.Prepare(state.engine, capture, source, options ? *options : defaults, current, desc.Format,
+  state.schedule.Prepare(state.engine, capture, source, settings, current, desc.Format,
                          frame.reset, inputs);
   if (capture.velocityFresh) {
     inputs.decode = sparse
@@ -403,7 +408,7 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   const float focal = state.schedule.lens_source == policy::LensSource::eEstimate ? 0.f : inputs.lensY;
   // A reset can carry fresh intrinsics, never a step from the old view.
   if (!follows) product.cameraKnown = false;
-  state.generator_camera = state.schedule.generator.Resolve(product, current, options ? *options : defaults,
+  state.generator_camera = state.schedule.generator.Resolve(product, current, settings,
       inputs.gameCamera && !product.cameraAge, inputs.depthEmpty || source.orthographic,
       focal > 0.f ? focal : source.vertical_focal, state.schedule.estimated_fov);
   state.pending_picture = nullptr;

@@ -7629,7 +7629,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         if (!source_frame.native_motion && !target.scene_force_flow && !stream.temporal_media_source.associated
             && slot->temporal->CanComposePicture()) {
           temporal_backend::SceneCompositionDx12 picture;
-          recorded_picture = slot->temporal->module->record_scene_compose(
+          recorded_picture = scene_feed::RecordSceneComposition(*slot->temporal->module,
               slot->temporal->native, &source_frame, relative, scene_feed::Generation(), &picture, nullptr,
               stream.CompositionSource(carrier_bound && source_frame.native_depth && source_frame.native_depth == carrier->image
                                            ? carrier->history.resource_generation : 0));

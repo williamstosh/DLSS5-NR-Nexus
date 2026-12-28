@@ -32,6 +32,7 @@ struct EstimatorApi {
   RecordWithMotionSourceDx12Fn record_native_guides = nullptr;
   RecordSceneGuidesDx12Fn record_scene_guides = nullptr;
   RecordSceneComposeDx12Fn record_scene_compose = nullptr;
+  RecordSceneComposeOptionsDx12Fn record_scene_compose_options = nullptr;
   SubmitSceneComposeDx12Fn submit_scene_compose = nullptr;
   ReadSceneGeneratorCameraDx12Fn read_generator_camera = nullptr;
   ID3D12Resource* (*decode)(std::shared_ptr<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>&, ID3D12Device*, const FrameDx12&,
@@ -651,10 +652,11 @@ struct Estimator {
     SceneCompositionDx12 composition{};
     bool recorded_composition = false;
     if ((!input.native_motion || fill_sparse) && native && native->want_reconstruction && !source.media_identified
-        && api.record_scene_compose && api.submit_scene_compose && scene_feed::UsePictureMotion()) {
+        && (api.record_scene_compose_options || api.record_scene_compose) && api.submit_scene_compose
+        && scene_feed::UsePictureMotion()) {
       auto observed = input;
       observed.commands = capture;
-      recorded_composition = api.record_scene_compose(context, &observed, camera_ready ? &camera : nullptr,
+      recorded_composition = scene_feed::RecordSceneComposition(api, context, &observed, camera_ready ? &camera : nullptr,
           scene_feed::Generation(), &composition, fill_sparse ? &sparse : nullptr,
           {.observed_depth = native_depth ? native->depth.observed_depth : 0,
            .lens = native->depth.lens});

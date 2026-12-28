@@ -77,6 +77,7 @@ struct Module {
   RecordWithMotionSourceDx12Fn record_native_guides = nullptr;
   RecordSceneGuidesDx12Fn record_scene_guides = nullptr;
   RecordSceneComposeDx12Fn record_scene_compose = nullptr;
+  RecordSceneComposeOptionsDx12Fn record_scene_compose_options = nullptr;
   SubmitSceneComposeDx12Fn submit_scene_compose = nullptr;
   ReadSceneGeneratorCameraDx12Fn read_generator_camera = nullptr;
   temporal_dxgi::WindowFunctions window;
@@ -175,6 +176,8 @@ inline void Load() {
   candidate->record_native_guides = reinterpret_cast<RecordWithMotionSourceDx12Fn>(symbol("NexusTemporalRecordNativeGuidesDx12"));
   candidate->record_scene_guides = reinterpret_cast<RecordSceneGuidesDx12Fn>(symbol("NexusTemporalRecordSceneGuidesDx12"));
   candidate->record_scene_compose = reinterpret_cast<RecordSceneComposeDx12Fn>(symbol("NexusTemporalRecordSceneComposeSourceDx12"));
+  candidate->record_scene_compose_options = reinterpret_cast<RecordSceneComposeOptionsDx12Fn>(
+      symbol("NexusTemporalRecordSceneComposeOptionsDx12"));
   candidate->submit_scene_compose = reinterpret_cast<SubmitSceneComposeDx12Fn>(symbol("NexusTemporalSubmitSceneComposeDx12"));
   candidate->read_generator_camera = reinterpret_cast<ReadSceneGeneratorCameraDx12Fn>(symbol("NexusTemporalReadSceneGeneratorCameraDx12"));
   candidate->enable_camera_with_device_identity = reinterpret_cast<EnableCameraWithDeviceIdentityDx12Fn>(
@@ -356,7 +359,8 @@ struct Dx12Context {
   }
 
   bool CanComposePicture() const noexcept {
-    return native && module && module->record_scene_compose && module->submit_scene_compose
+    return native && module && (module->record_scene_compose_options || module->record_scene_compose)
+        && module->submit_scene_compose
         && scene_feed::UsePictureMotion();
   }
 
@@ -1567,7 +1571,7 @@ struct GuideSubmission {
       if (fill_sparse && camera_for_fill && !camera_for_fill->MatchesCamera(frame)) camera_for_fill = nullptr;
       if (!frame.native_depth) composition_source.observed_depth = 0;
       else if (carrier.depth) composition_source.observed_depth = carrier.view->history.resource_generation;
-      recorded_composition = producer->module->record_scene_compose(
+      recorded_composition = scene_feed::RecordSceneComposition(*producer->module,
           producer->native, &frame, fill_sparse ? camera_for_fill : scene, scene_feed::Generation(), &composition,
           fill_sparse ? &sparse : nullptr, composition_source);
     }

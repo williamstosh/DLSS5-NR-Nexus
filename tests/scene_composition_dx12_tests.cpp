@@ -9,11 +9,13 @@
 #include <cstdio>
 
 #include "d3d12_test_gpu.hpp"
+#include "../scene_feed.hpp"
 #include "../temporal/scene_composer_dx12.cpp"
 
 namespace {
 
 namespace backend = renodx::addons::dlss5::temporal_backend;
+namespace discovery = renodx::addons::dlss5::scene_feed;
 using d3d12_test::Check;
 using d3d12_test::Gpu;
 using d3d12_test::TextureTransfer;
@@ -134,8 +136,13 @@ void Scheduling() {
   plan = schedule(true);
   Check(plan.orient && plan.depthEmpty && !plan.gameCamera && !plan.movers && !plan.layers
       && plan.motion == policy::MotionSource::eZero, "confirmed empty depth stops only the scene fit and keeps measuring");
+  defaults.pictureLayers = true;
+  plan = schedule(true);
+  Check(plan.layers && plan.depthEmpty && !plan.movers && !plan.gameCamera && plan.motion == policy::MotionSource::ePicture,
+        "opt-in permits layer voting on a flat scene without turning on 3D movers");
   capture.velocityFresh = true;
   Check(schedule(true).motion == policy::MotionSource::eVelocity, "empty observed D cannot cancel a game vector");
+  defaults.pictureLayers = false;
   plan = schedule(true, 0, true);
   Check(!plan.depthEmpty && !plan.orient && plan.gameCamera && plan.motion == policy::MotionSource::eVelocity,
         "supplied depth and M do not inherit a flat observation");
@@ -172,9 +179,37 @@ void Scheduling() {
       && retained.lensY == 2.f && expired.lensY == 1.5f, "game turn is per-frame, game lens precedes Unity while recent");
 }
 
+// Both client paths below call the same producer as the ABI 4 exports.
+// Only the new entry can pass a user preference between the two modules.
+struct Dispatch {
+  backend::dx12::SceneComposer* composer;
+  ID3D12Device* device;
+  unsigned legacy = 0, extended = 0;
+  uint32_t flags = 0;
+
+  backend::RecordSceneComposeDx12Fn record_scene_compose = +[](void* owner, const backend::FrameDx12* input,
+      const backend::SceneMotionDx12* scene, uint64_t generation, backend::SceneCompositionDx12* output,
+      const backend::SparseMotionDx12* sparse, backend::CompositionSourceDx12 source) noexcept {
+    auto& call = *static_cast<Dispatch*>(owner);
+    ++call.legacy;
+    return call.composer->Record(call.device, *input, scene, generation, output, sparse, source);
+  };
+
+  backend::RecordSceneComposeOptionsDx12Fn record_scene_compose_options = +[](void* owner, const backend::FrameDx12* input,
+      const backend::SceneMotionDx12* scene, uint64_t generation, backend::SceneCompositionDx12* output,
+      const backend::SparseMotionDx12* sparse, backend::CompositionSourceDx12 source, uint32_t flags) noexcept {
+    auto& call = *static_cast<Dispatch*>(owner);
+    ++call.extended;
+    call.flags = flags;
+    return call.composer->Record(call.device, *input, scene, generation, output, sparse, source, nullptr, flags);
+  };
+};
+
 void Compose() {
   Gpu gpu;
   backend::dx12::SceneComposer producer;
+  Check(!discovery::PictureLayers(), "PictureLayers starts disabled");
+  Dispatch dispatch{&producer, gpu.device.Get()};
   auto image = gpu.Texture(kWidth, kHeight);
   auto depth = gpu.Texture(kWidth, kHeight, DXGI_FORMAT_R16_FLOAT);
   auto velocity = gpu.Texture(kWidth, kHeight, DXGI_FORMAT_R16G16_UNORM);
@@ -234,13 +269,18 @@ void Compose() {
       Check(!producer.Record(gpu.device.Get(), missing_depth, nullptr, generation, &result, &packed)
           && !result.Bind(missing_depth) && missing_depth.native_motion == frame.native_motion, "keep sparse M without depth");
     }
-    // Keep the upstream opt-in layer experiment separate from the default route.
-    ::scene_feed::live_policy::Settings controls;
-    controls.pictureLayers = bands;
-    Check(producer.Record(gpu.device.Get(), frame, sparse && !audited ? &scene : nullptr, generation, &result,
-                          audited ? &packed : nullptr, {with_depth || sparse ? 73u : 0u}, bands ? &controls : nullptr),
-          "record composition");
-    if (!bands) Check(!result.layered, "ordinary scheduling cannot enable PictureLayers");
+    const bool legacy = generation == 1 && step == 2;
+    const bool enabled = legacy || bands || with_depth || sparse;
+    discovery::picture_layers.store(enabled);
+    auto api = dispatch;
+    if (legacy) api.record_scene_compose_options = nullptr;
+    const auto before = dispatch.extended;
+    Check(discovery::RecordSceneComposition(api, &dispatch, &frame, sparse && !audited ? &scene : nullptr, generation,
+              &result, audited ? &packed : nullptr, {with_depth || sparse ? 73u : 0u}), "record composition");
+    Check(legacy ? dispatch.extended == before && dispatch.legacy == 1
+                 : dispatch.extended == before + 1 && dispatch.flags == (enabled ? backend::SCENE_COMPOSE_PICTURE_LAYERS : 0u),
+          "client honors the selected entry and sends the current preference");
+    if (!bands) Check(!result.layered, "disabled layers and real depth or M never claim the layered result");
     const bool bound = result.Bind(frame);
     if (step == 0) Check(!bound, "stale picture history");
     if (step == 1 && !sparse) {
@@ -290,11 +330,49 @@ void Compose() {
   };
   for (int step = 0; step < 4; ++step) record(step, false, 1, step == 0, false, step == 3);
   for (int step = 0; step < 4; ++step) record(step, true, 2, false, false, step == 3);
+  record(4, false, 2, false, false, false);  // Disable in place, without a generation or source reset.
   record(0, false, 2, true, false, false, true);
   record(1, false, 2, false, false, false, true);
   record(2, false, 2, false, true, true);
   record(3, false, 2, false, true, true, true, true);
 
+  // A motion target with no X sentinel can carry a real vertical vector.
+  // Preserve it through composition while the game camera fills an empty pair.
+  auto vertical = gpu.Texture(kWidth, kHeight, DXGI_FORMAT_R16G16_FLOAT);
+  auto upload = gpu.CreateTextureTransfer(vertical.Get());
+  std::fill(vectors.begin(), vectors.end(), 0u);
+  const auto value = uint32_t(DirectX::PackedVector::XMConvertFloatToHalf(4.f / kHeight)) << 16;
+  for (UINT row = 0; row < kHeight; ++row) std::fill_n(&vectors[row * kWidth + 64], 96, value);
+  Upload(gpu, vertical.Get(), upload, vectors);
+  for (UINT y = 0; y < kHeight; ++y) {
+    for (UINT x = 0; x < kWidth; ++x) {
+      const int moved = (x >= 64 && x < 160 ? 3 : 4) * kMoveX;
+      color[y * kWidth + x] = 0xFF000000u | (uint32_t(Shade(int(x) - moved, int(y) - kMoveY * 4)) * 0x010101u);
+    }
+  }
+  Upload(gpu, image.Get(), color_transfer, color);
+  backend::FrameDx12 vertical_input{.commands = gpu.list.Get(), .color = image.Get(), .color_state = kRead,
+      .source_generation = 1, .source_sequence = ++sequence, .native_motion = vertical.Get(), .native_depth = depth.Get()};
+  const backend::SparseMotionDx12 measured{vertical.Get(), DXGI_FORMAT_R16G16_FLOAT, kWidth, kHeight,
+      0.f, 0.f, float(kWidth), float(kHeight), 0, 0, backend::SparseMotionDx12::Empty::XY_ZERO};
+  backend::SceneCompositionDx12 output;
+  Check(producer.Record(gpu.device.Get(), vertical_input, &scene, 2, &output, &measured, {73})
+            && output.Bind(vertical_input) && output.with_vectors && !output.decoded_only
+            && vertical_input.native_depth == depth.Get(),
+        "sparse output with game camera and independent depth");
+  auto read = gpu.CreateTextureTransfer(vertical_input.native_motion);
+  gpu.Transition(vertical_input.native_motion, kRead, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(vertical_input.native_motion, read);
+  gpu.Transition(vertical_input.native_motion, D3D12_RESOURCE_STATE_COPY_SOURCE, kRead);
+  gpu.Transition(image.Get(), kRead, D3D12_RESOURCE_STATE_COMMON);
+  gpu.Submit();
+  producer.Submitted(gpu.queue.Get());
+  gpu.Submit();
+  const auto pixels = gpu.ReadTexture(read);
+  CheckMotion(pixels, 96, 64, 0.f, 4.f);
+  CheckMotion(pixels, 448, 64, -float(kMoveX), -float(kMoveY));
+
+  discovery::picture_layers.store(false);
   // Feed the composer's own delayed depth sums back into FlatPicture.
   // A cleared game target is measured even while its camera rests.
   using ::scene_feed::live_policy::kFlatDepthFrames;
