@@ -76,6 +76,13 @@ $directory = Initialize-TestOutput $OutputDirectory
 $compiled = [Collections.Generic.List[object]]::new()
 $runs = [Collections.Generic.List[object]]::new()
 try {
+    $shaderInputs = [ordered]@{}
+    if ('vk' -in $Api) {
+        $env:TEMP = $env:TMP = $env:TMPDIR = $directory
+        . (Join-Path $PSScriptRoot 'depth-shaders.ps1')
+        New-CrossApiDepthShaders $directory (Join-Path $root '.local/renodx/src') (Join-Path $root '.local/shader-tools') `
+            (Join-Path $root 'build/Release/embed_file.exe') $shaderInputs -BuildMissingTool -Vulkan
+    }
     $targets = $Architecture
     if ($Transfer) {
         $targets = @('x64') + @($targets | Where-Object { $_ -ne 'x64' })
@@ -106,7 +113,7 @@ try {
             $options = @('/nologo','/std:c++20','/EHsc','/O2','/MT','/utf-8','/permissive-','/WX',
                 '/DUNICODE','/D_UNICODE','/DNOMINMAX','/DWIN32_LEAN_AND_MEAN',"/I$root",'/sourceDependencies',$deps)
             if ($probe -eq 'vulkan') {
-                $options += @('/W3',"/I$VulkanIncludeDirectory","/I$root/.local/renodx/external/reshade/include")
+                $options += @('/W3',"/I$directory","/I$VulkanIncludeDirectory","/I$root/.local/renodx/external/reshade/include")
             } else { $options += '/W4' }
             $source = Join-Path $PSScriptRoot "$probe.cpp"
             $options += @($source,"/Fo$obj","/Fe$exe",'/link','/INCREMENTAL:NO',$laa,
@@ -146,6 +153,7 @@ try {
                     'gl' { $required += 'pixels=exact orientation=top-left state=preserved reset=pass' }
                     'vulkan' {
                         $arguments = @('--vendor',$VulkanVendor.ToLowerInvariant())
+                        $required += @('^NATIVE_GPU VulkanDepth sync=external target=R16 ', '^NATIVE_GPU VulkanDepth sync=local target=R32 ')
                         $required += @(' sync=external ',' sync=local ',$(if ($VulkanVendor -eq 'amd') {' vendor=1002 '} else {' vendor=10de '}))
                     }
                     'dx9_transfer' {
@@ -188,7 +196,7 @@ try {
     try {
         $summary = if ($outcome -eq 'Passed' -and 'PassedWithSkips' -in $runs.status) { 'PassedWithSkips' } else { $outcome }
         [ordered]@{evidence='NATIVE_GPU'; outcome=$summary; runnerSha256=$runnerHash
-            compiled=$compiled; runs=$runs} |
+            compiled=$compiled; runs=$runs; shaders=$shaderInputs} |
             ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $directory 'result.json') -Encoding utf8NoBOM
     } finally {
         Complete-TestOutput $directory -Outcome $outcome

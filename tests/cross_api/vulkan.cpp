@@ -3,10 +3,16 @@
 #include "../../bridge/vulkan.hpp"
 #include "../vulkan_test_device.hpp"
 
+#include <DirectXPackedVector.h>
+#include <embed/vk_bridge_depth.h>
+
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -129,9 +135,77 @@ struct Window final : swapchain {
   color_space get_color_space() const override { return color_space::unknown; }
 };
 
+// Inject the depth-only transfer bytes at the same boundary as depth_vk::Seal.
+// The Vulkan conversion, shared-image import, color receipt and D3D12 readback are real.
+struct DepthPattern {
+  VulkanDepth input;
+  std::vector<float> samples;
+
+  void Record(vk::VulkanContext& gpu, VkCommandBuffer cmd, resource snapshot, uint32_t frame, bool half) {
+    const bool d16 = frame == 0;
+    const bool d24 = frame == 1 || frame == 2;
+    const VkExtent2D extent = d24 ? VkExtent2D{61, 33} : VkExtent2D{WIDTH, HEIGHT};
+    const uint32_t stride = d16 ? 2u : 4u;
+    input = {.buffer = vk::NativeHandle<VkBuffer>(snapshot.handle),
+        .format = d16 ? VK_FORMAT_D16_UNORM : d24 ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT,
+        .extent = extent, .row_bytes = (extent.width * stride + 3u) & ~3u,
+        .reversed = d16 ? half : d24 ? !half : frame == 4, .generation = 100u + frame};
+
+    // Poison the odd D16 tail and D24's unused X8. For forward D32,
+    // rounding 1 - 2^-14 to half before inversion would lose the final 2^-14.
+    constexpr float values[]{0.f, 1.f, .25f, .75f, .125f, .5f, .625f, 1.f - 1.f / 16384.f};
+    std::vector<uint32_t> words(input.row_bytes / 4 * extent.height, 0xababababu);
+    for (uint32_t y = 0; y < extent.height; ++y) {
+      auto* row = reinterpret_cast<uint8_t*>(words.data()) + y * input.row_bytes;
+      for (uint32_t x = 0; x < extent.width; ++x) {
+        const uint32_t index = (x + 3 * y + frame) % 8;
+        float z = values[index];
+        uint32_t code = std::bit_cast<uint32_t>(z);
+        if (d16 || d24) {
+          const uint32_t maximum = d16 ? 65535u : 16777215u;
+          code = index == 7 ? (d16 ? 0x1234u : 0x123456u)
+                            : static_cast<uint32_t>(std::lround(static_cast<double>(z) * maximum));
+          z = static_cast<float>(code) / static_cast<float>(maximum);
+          if (d24) code |= 0xa5000000u;
+        }
+        std::memcpy(row + x * stride, &code, stride);
+        samples.push_back(input.reversed ? z : 1.f - z);
+      }
+    }
+    static_assert(WIDTH * HEIGHT * 4 <= 65536);  // vkCmdUpdateBuffer limit
+    gpu.DeviceProc<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer")(
+        cmd, input.buffer, 0, words.size() * sizeof(uint32_t), words.data());
+  }
+
+  void Verify(const uint8_t* row, uint32_t y, bool half) const {
+    const auto sy = static_cast<uint32_t>((y + 0.5) * input.extent.height / HEIGHT);
+    for (uint32_t x = 0; x < WIDTH; ++x) {
+      const auto sx = static_cast<uint32_t>((x + 0.5) * input.extent.width / WIDTH);
+      const float z = samples[sy * input.extent.width + sx];
+      if (half) {
+        uint16_t actual;
+        std::memcpy(&actual, row + x * 2, sizeof(actual));
+        if (actual == DirectX::PackedVector::XMConvertFloatToHalf(z)) continue;
+      } else {
+        float actual;
+        std::memcpy(&actual, row + x * 4, sizeof(actual));
+        if (std::abs(actual - z) <= 1.5e-7f) continue;
+      }
+      std::fprintf(stderr, "Depth format=%u reversed=%d target=R%u at (%u,%u) expected=%.9g\n",
+          static_cast<uint32_t>(input.format), input.reversed, half ? 16u : 32u, x, y, z);
+      throw std::runtime_error("depth readback mismatch");
+    }
+  }
+};
+
 struct Sink {
   ComPtr<ID3D12Resource> texture;
   ComPtr<ID3D12Fence> ready;
+  ComPtr<ID3D12Resource> depth;
+  HANDLE depth_handle = nullptr;
+  DXGI_FORMAT depth_format{};
+  uint64_t published_depth = 0;
+  bool published_reversed = false;
   CaptureSlot slot;
   bool busy = false;
   uint32_t published = 0;
@@ -140,6 +214,7 @@ struct Sink {
   LUID luid{};
   bool failed_handle = false;
   ~Sink() {
+    if (depth_handle) CloseHandle(depth_handle);
     if (slot.texture_handle) {
       CloseHandle(slot.texture_handle);
     }
@@ -147,21 +222,41 @@ struct Sink {
       CloseHandle(slot.ready_handle);
     }
   }
+  static ComPtr<ID3D12Resource> Share(ID3D12Device* owner, DXGI_FORMAT dx, HANDLE* handle) {
+    ComPtr<ID3D12Resource> image;
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = WIDTH, .Height = HEIGHT, .DepthOrArraySize = 1, .MipLevels = 1, .Format = dx, .SampleDesc = {1, 0}};
+    Check(SUCCEEDED(owner->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&image))), "shared texture");
+    Check(SUCCEEDED(owner->CreateSharedHandle(image.Get(), nullptr, GENERIC_ALL, nullptr, handle)), "NT texture handle");
+    return image;
+  }
+  struct Plane {
+    HANDLE texture_handle;
+    DXGI_FORMAT format;
+    uint64_t generation;
+  };
+  Plane Depth12(const CaptureSlot& color, UINT mode) {
+    Check(color.index == slot.index && color.value == slot.value && color.texture == texture.Get(), "wrong depth slot");
+    Check(mode == 1 || (mode == 2 && depth_format == DXGI_FORMAT_R32_FLOAT), "R16 depth unavailable");
+    if (!depth) {
+      ComPtr<ID3D12Device> owner;
+      Check(SUCCEEDED(texture->GetDevice(IID_PPV_ARGS(&owner))), "depth device");
+      depth = Share(owner.Get(), depth_format, &depth_handle);
+    }
+    return {depth_handle, depth_format, slot.generation};
+  }
   bool Acquire12(ID3D12Device* owner, uint32_t width, uint32_t height, DXGI_FORMAT dx, CaptureSlot* result) {
     if (busy) return false;
     const auto adapter = owner->GetAdapterLuid();
     Check(!std::memcmp(&luid, &adapter, sizeof(luid)), "wrong adapter");
     Check(width == WIDTH && height == HEIGHT && dx == expected, "wrong layout");
     if (!texture) {
-      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-          .Width = width, .Height = height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = dx, .SampleDesc = {1, 0}};
-      Check(SUCCEEDED(owner->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc,
-          D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture))), "shared texture");
+      texture = Share(owner, dx, &slot.texture_handle);
       Check(SUCCEEDED(owner->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&ready))), "shared fence");
-      Check(SUCCEEDED(owner->CreateSharedHandle(texture.Get(), nullptr, GENERIC_ALL, nullptr, &slot.texture_handle))
-          && SUCCEEDED(owner->CreateSharedHandle(ready.Get(), nullptr, GENERIC_ALL, nullptr, &slot.ready_handle)),
-          "NT handles");
+      Check(SUCCEEDED(owner->CreateSharedHandle(ready.Get(), nullptr, GENERIC_ALL, nullptr, &slot.ready_handle)),
+          "NT fence handle");
       slot.texture = texture.Get();
       slot.ready = ready.Get();
       slot.generation = 1;
@@ -177,14 +272,22 @@ struct Sink {
   void Cancel12(const CaptureSlot&) { ++cancelled; }
   bool Publish12(const CaptureSlot& completed) {
     Check(completed.value == slot.value && completed.texture == texture.Get(), "bad receipt");
+    published_depth = 0;
     ++published;
     return true;
   }
 
-  void Readback(const std::vector<uint8_t>& bytes) const {
+  bool Publish12(const CaptureSlot& completed, uint64_t generation, bool reversed) {
+    if (!Publish12(completed)) return false;
+    published_depth = generation;
+    published_reversed = reversed;
+    return true;
+  }
+
+  static void Readback(ID3D12Resource* image, const auto& verify) {
     ComPtr<ID3D12Device> owner;
-    Check(SUCCEEDED(texture->GetDevice(IID_PPV_ARGS(&owner))), "texture owner");
-    const auto desc = texture->GetDesc();
+    Check(SUCCEEDED(image->GetDevice(IID_PPV_ARGS(&owner))), "texture owner");
+    const auto desc = image->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
     uint64_t size = 0;
     owner->GetCopyableFootprints(&desc, 0, 1, 0, &layout, nullptr, nullptr, &size);
@@ -204,7 +307,7 @@ struct Sink {
         && SUCCEEDED(owner->CreateCommandAllocator(type.Type, IID_PPV_ARGS(&allocator)))
         && SUCCEEDED(owner->CreateCommandList(0, type.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))
         && SUCCEEDED(owner->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done))), "D3D12 reader");
-    const D3D12_TEXTURE_COPY_LOCATION src{.pResource = texture.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    const D3D12_TEXTURE_COPY_LOCATION src{.pResource = image, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         .SubresourceIndex = 0};
     const D3D12_TEXTURE_COPY_LOCATION dst{.pResource = readback.Get(),
         .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = layout};
@@ -220,10 +323,8 @@ struct Sink {
     Check(wait == WAIT_OBJECT_0 && done->GetCompletedValue() == 1, "readback timeout");
     void* data = nullptr;
     Check(SUCCEEDED(readback->Map(0, nullptr, &data)), "readback map");
-    const auto stride = bytes.size() / HEIGHT;
     for (uint32_t y = 0; y < HEIGHT; ++y) {
-      Check(!std::memcmp(static_cast<const uint8_t*>(data) + y * layout.Footprint.RowPitch,
-          bytes.data() + y * stride, stride), "pixel mismatch");
+      verify(static_cast<const uint8_t*>(data) + y * layout.Footprint.RowPitch, y);
     }
     readback->Unmap(0, nullptr);
   }
@@ -314,6 +415,16 @@ int main(int argc, char** argv) {
         gpu.DeviceProc<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(gpu.device, upload, &requirements);
         const auto host = memory(requirements, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         vk::Require(gpu.DeviceProc<PFN_vkBindBufferMemory>("vkBindBufferMemory")(gpu.device, upload, host, 0), "bind upload");
+        vk::Device storage(&gpu);
+        resource snapshot{};
+        uint32_t depth_frames = 0;
+        if (test.api == format::r8g8b8a8_unorm) {
+          // Reuse the two synchronization runs to exercise both export precisions.
+          sink.depth_format = semaphore ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R32_FLOAT;
+          constexpr auto usage = resource_usage::copy_source | resource_usage::copy_dest | resource_usage::unordered_access;
+          Check(storage.create_resource({WIDTH * HEIGHT * 4, memory_heap::gpu_only, usage}, nullptr,
+              resource_usage::copy_dest, &snapshot), "depth snapshot");
+        }
         for (uint32_t frame = 0; frame < 7; ++frame) {
           const auto expected_frames = (frame > 2 ? frame - 1 : frame);
           if (frame == 3) {
@@ -367,7 +478,13 @@ int main(int argc, char** argv) {
             Check(!source.Present(&queue, &window, &sink) && sink.cancelled == 1, "missing handle");
             sink.failed_handle = false;
           }
-          Check(source.Present(&queue, &window, &sink), "record transfer");
+          DepthPattern pattern;
+          const bool half = sink.depth_format == DXGI_FORMAT_R16_FLOAT;
+          if (snapshot.handle && frame != 5) pattern.Record(gpu, cmd, snapshot, frame, half);
+          // With no shader the R32 reversed, matching-size case must take the direct path.
+          std::span<const uint8_t> shader = __vk_bridge_depth;
+          if (!half && frame == 4) shader = {};
+          Check(source.Present(&queue, &window, &sink, pattern.input, shader), "record transfer");
           Check(!source.FinishPresent(&queue, &window, &sink), "published before host submit");
           Check(sink.published == expected_frames, "unexpected early publication");
           if (frame == 2) {
@@ -417,9 +534,29 @@ int main(int argc, char** argv) {
             SwitchToThread();
           }
           Check(sink.ready->GetCompletedValue() == sink.slot.value, "D3D12 ready value");
-          sink.Readback(data);
+          const auto stride = data.size() / HEIGHT;
+          Sink::Readback(sink.texture.Get(), [&](const uint8_t* row, uint32_t y) {
+            Check(!std::memcmp(row, data.data() + y * stride, stride), "pixel mismatch");
+          });
+          Check(sink.published_depth == pattern.input.generation, "missing or stale depth receipt");
+          if (pattern.input.buffer) {
+            Check(sink.depth && sink.published_reversed == pattern.input.reversed, "wrong depth direction");
+            Sink::Readback(sink.depth.Get(), [&](const uint8_t* row, uint32_t y) {
+              pattern.Verify(row, y, half);
+            });
+            ++depth_frames;
+          }
         }
         source.Reset();
+        if (snapshot.handle) {
+          storage.destroy_resource(snapshot);
+          Check(depth_frames == 4, "depth frame coverage");
+          std::printf("NATIVE_GPU VulkanDepth sync=%s target=%s D16=%s D24=%s D32=forward+%s "
+                      "size=%ux%u verified_pixels=%u\n",
+              semaphore ? "external" : "local", semaphore ? "R16" : "R32",
+              semaphore ? "reversed" : "forward", semaphore ? "forward" : "reversed",
+              semaphore ? "reversed" : "direct-reversed", WIDTH, HEIGHT, depth_frames * WIDTH * HEIGHT);
+        }
         gpu.DeviceProc<PFN_vkDestroyBuffer>("vkDestroyBuffer")(gpu.device, upload, nullptr);
         gpu.DeviceProc<PFN_vkDestroyImage>("vkDestroyImage")(gpu.device, image, nullptr);
         const auto release = gpu.DeviceProc<PFN_vkFreeMemory>("vkFreeMemory");

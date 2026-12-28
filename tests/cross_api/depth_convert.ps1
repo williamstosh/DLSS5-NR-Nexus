@@ -30,6 +30,8 @@ $output = Initialize-TestOutput $OutputDirectory
 try {
     $env:TEMP = $env:TMP = $env:TMPDIR = $output
     $inputs = [ordered]@{ mode=$mode; debug=[bool]$DebugLayer; converter=(Get-FileHash -LiteralPath (Join-Path $root 'bridge/depth_convert_dx11.hpp')).Hash }
+    $inputs.sender12 = (Get-FileHash -LiteralPath (Join-Path $root 'bridge/depth_send_dx12.hpp')).Hash
+    $inputs.planes = (Get-FileHash -LiteralPath (Join-Path $root 'bridge/depth_normalized_exports.hpp')).Hash
     New-CrossApiDepthShaders $output $hostSrc $ToolRoot $EmbedTool $inputs -BuildMissingTool:$buildMissingTool -Sm5
     $inputs | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'inputs.json') -Encoding utf8
     foreach ($arch in 'x86','x64') {

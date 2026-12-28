@@ -1,5 +1,6 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include "../../bridge/depth_convert_dx11.hpp"
+#include "../../bridge/depth_send_dx12.hpp"
 
 #include <d3d11sdklayers.h>
 #include <d3d12sdklayers.h>
@@ -346,6 +347,133 @@ void RejectInvalid(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Tex
   }
 }
 
+// A local recipient exercises the actual duplicated NT handle. Only the
+// producer and recipient processes are collapsed into this test executable.
+void SharedDepth12(d3d12_test::Gpu& gpu) {
+  namespace bridge = renodx::addons::dlss5::bridge;
+  bridge::Channel channel;
+  auto* address = MapViewOfFile(channel.mapping.get(), FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, sizeof(bridge::Session));
+  Check(address != nullptr, "map DX12 producer session");
+  channel.session.reset(::new (address) bridge::Session{});
+  auto& route = channel.session->route;
+  route.api = bridge::Api::D3D12;
+  route.depth_enabled = 1;
+  route.width = WIDTH;
+  route.height = HEIGHT;
+  channel.depth_recipient.store(GetCurrentProcess());
+  bridge::NormalizedDepthExports planes;
+  bridge::DepthSend12 writer;
+  const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1};
+  ComPtr<ID3D12DescriptorHeap> views;
+  Require(gpu.device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&views)), "DX12 depth views");
+  const auto dsv = views->GetCPUDescriptorHandleForHeapStart();
+
+  // Copy both planes explicitly. The D24 stencil subresource is a separate
+  // byte plane, not the high byte of the depth readback's typeless footprint.
+  const auto snapshot = [&](ID3D12Resource* image, bool stencil, D3D12_RESOURCE_STATES initial) {
+    const auto desc = image->GetDesc();
+    std::array<d3d12_test::TextureTransfer, 2> result;
+    gpu.Transition(image, initial, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    for (UINT plane = 0; plane < (stencil ? 2u : 1u); ++plane) {
+      auto& copy = result[plane];
+      gpu.device->GetCopyableFootprints(&desc, plane, 1, 0, &copy.footprint, &copy.rows, &copy.row_bytes,
+                                        &copy.allocation_bytes);
+      Check(copy.rows == HEIGHT && copy.row_bytes == WIDTH * (plane ? 1u : 4u), "DX12 source plane footprint");
+      copy.readback = gpu.Buffer(copy.allocation_bytes, D3D12_HEAP_TYPE_READBACK);
+      const D3D12_TEXTURE_COPY_LOCATION src{.pResource = image,
+          .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = plane};
+      const D3D12_TEXTURE_COPY_LOCATION dst{.pResource = copy.readback.Get(),
+          .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = copy.footprint};
+      gpu.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    gpu.Transition(image, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    return result;
+  };
+
+  constexpr UINT SLOT = 1;
+  uint64_t generation = 0;
+  std::array<bridge::OwnedHandle, 2> recipients;
+  for (const bool full : {false, true}) {
+    const auto format = full ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT;
+    const auto demand = full ? bridge::DepthDemand::FLOAT32 : bridge::DepthDemand::AUTO;
+    auto& recipient = recipients[full ? 1 : 0];
+    ComPtr<ID3D12Resource> imported;
+    for (const bool reversed : {false, true}) {
+      const auto depth = reversed ? FORMATS[4] : FORMATS[0];  // R32/D32 or R24G8/D24S8
+      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = WIDTH, .Height = HEIGHT,
+          .DepthOrArraySize = 1, .MipLevels = 1, .Format = depth.source, .SampleDesc = {1, 0},
+          .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      ComPtr<ID3D12Resource> image;
+      Require(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                                   nullptr, IID_PPV_ARGS(&image)), "create borrowed depth");
+      const D3D12_DEPTH_STENCIL_VIEW_DESC view{.Format = depth.dsv, .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D};
+      gpu.device->CreateDepthStencilView(image.Get(), &view, dsv);
+      const auto flags = reversed ? D3D12_CLEAR_FLAG_DEPTH : D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
+      const auto z = reversed ? std::array{1.f, 1.f - FAR_DELTA, FAR_DELTA, 0.f} : std::array{0.f, 0.2f, 0.8f, 1.f};
+      for (UINT i = 0; i < 4; ++i) {
+        const D3D12_RECT rect{static_cast<LONG>(i * 3), 0, static_cast<LONG>(i == 3 ? WIDTH : (i + 1) * 3), HEIGHT};
+        const auto stencil = static_cast<uint8_t>(reversed ? 0u : 0x17u + i);
+        gpu.list->ClearDepthStencilView(dsv, flags, z[i], stencil, 1, &rect);
+      }
+      const auto before = snapshot(image.Get(), !reversed, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+      const auto frame = writer.Record(channel, planes, gpu.device.Get(), gpu.list.Get(), SLOT, demand,
+                                       image.Get(), ++generation, reversed);
+      Check(bridge::ValidDepth(route, frame) && frame.format == format && frame.reversed == static_cast<uint8_t>(reversed)
+                && frame.resource_generation == generation, "valid DX12 export for the actual source");
+      if (!recipient) recipient.reset(bridge::Inherited(frame.texture));
+      Check(planes.FullPrecision() == full && (!full || recipient != recipients[0]), "in-slot precision promotion");
+      Check(recipient.get() == bridge::Inherited(frame.texture), "slot reuses the shared plane across source changes");
+      const auto after = snapshot(image.Get(), !reversed, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      gpu.Submit();
+
+      if (!imported) Require(gpu.device->OpenSharedHandle(recipient.get(), IID_PPV_ARGS(&imported)), "open DX12 depth");
+      const auto output = imported->GetDesc();
+      Check(output.Width == WIDTH && output.Height == HEIGHT && output.Format == format
+                && !(output.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE), "imported DX12 plane layout");
+      const auto transfer = gpu.CreateTextureTransfer(imported.Get());
+      gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(imported.Get(), transfer);
+      gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      gpu.Submit();
+      const auto shared = gpu.ReadTexture(transfer);
+      const auto original = gpu.ReadTexture(before[0]);
+      const auto remaining = gpu.ReadTexture(after[0]);
+      std::vector<uint8_t> stencil;
+      if (!reversed) {
+        stencil = gpu.ReadTexture(before[1]);
+        Check(stencil == gpu.ReadTexture(after[1]), "borrowed D24 stencil unchanged");
+      }
+      const size_t stride = full ? 4 : 2;
+      Check(shared.size() == WIDTH * HEIGHT * stride, "DX12 readback size");
+      for (size_t p = 0; p < WIDTH * HEIGHT; ++p) {
+        const auto band = std::min<size_t>((p % WIDTH) / 3, 3);
+        uint32_t a = 0, b = 0, pixel = 0;
+        std::memcpy(&a, original.data() + 4 * p, 4);
+        std::memcpy(&b, remaining.data() + 4 * p, 4);
+        std::memcpy(&pixel, shared.data() + stride * p, stride);
+        if (reversed) {
+          Check(a == std::bit_cast<uint32_t>(z[band]) && b == a, "borrowed D32 unchanged");
+        } else {
+          constexpr uint32_t MASK = 0xffffff;
+          const auto code = static_cast<uint32_t>(std::lround(static_cast<double>(z[band]) * MASK));
+          Check((a & MASK) == code && (b & MASK) == code && stencil[p] == 0x17 + band, "borrowed D24S8 unchanged");
+        }
+        const float reference = Range{}.Reference(z[band], reversed);
+        if (full) {
+          const auto tolerance = reversed ? 0.f : 1.f / 16777215.f;
+          Check(std::abs(std::bit_cast<float>(pixel) - reference) <= tolerance, "shared DX12 near=1 FP32 depth");
+        } else {
+          Check(pixel == StoreHalf(reference), "shared DX12 near=1 FP16 depth");
+        }
+      }
+      writer.Release(SLOT);
+      std::cout << "DX12 depth source=" << depth.source << " reversed=" << reversed << " format=" << format
+                << " generation=" << generation << " borrowed planes unchanged, shared near=1 pixels passed\n";
+    }
+  }
+}
+
 void Gpu(bool hardware, UINT vendor, bool debug) {
   if (debug) {
     ComPtr<ID3D12Debug> layer;
@@ -353,6 +481,7 @@ void Gpu(bool hardware, UINT vendor, bool debug) {
     layer->EnableDebugLayer();
   }
   d3d12_test::Gpu gpu(hardware, WIDTH, HEIGHT, &D3D12CreateDevice, D3D12_COMMAND_LIST_TYPE_DIRECT, vendor);
+  SharedDepth12(gpu);
   ComPtr<IDXGIAdapter1> adapter;
   const auto luid = gpu.device->GetAdapterLuid();
   Require(gpu.factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)), "match D3D11 adapter");
