@@ -813,7 +813,10 @@ int Run(Session* session) {
 #endif
       return result;
     };
-    if (SceneChannel(route) && !redraw) {
+    if (!redraw) {
+      // A color-only source may still control its own resolution. Share
+      // the same frame-local request without asking it for GPU handles.
+      const bool transfer = SceneChannel(route);
       SceneDeliveryEx extra{};
       const auto lens = scene_requests.Lens(*session, selected);
       extra.projection = lens.kind;
@@ -822,10 +825,10 @@ int Run(Session* session) {
       scene.depth = {.key = {identity.generation, identity.sequence, identity.display_epoch},
                      .application = chain.Get(), .application_color = copy.back_buffer.Get(),
                      .queue = queue.Get(), .device = device.Get(), .width = route.width, .height = route.height};
-      if (ActiveSceneRegion(route, frame.scene)) scene.fields = frame.scene;
+      if (transfer && ActiveSceneRegion(route, frame.scene)) scene.fields = frame.scene;
       auto& view = scene.depth;
       // A queued image may predate a hot disable or a failed import.
-      if (!editing && frame.depth.texture && session->RequestedDepth() != DepthDemand::NONE
+      if (transfer && !editing && frame.depth.texture && session->RequestedDepth() != DepthDemand::NONE
           && (!frame.scene.has_depth || scene.fields.has_depth)) {
         input.depth.Offer(device.Get(), route, frame.depth, scene, depth_plan, selected, now, depth_support, depth_report);
         if (view.image) scene.camera = frame.depth.camera;
@@ -837,7 +840,7 @@ int Run(Session* session) {
         scene.fields.height = frame.candidate.height;
         scene.fields.reference = frame.candidate.reference;
         scene.fields.kind = MotionKind::DISCOVERED;
-      } else if (!editing && session->RequestedMotion() && ValidMotion(route, frame.scene)) {
+      } else if (transfer && !editing && session->RequestedMotion() && ValidMotion(route, frame.scene)) {
         struct MotionPlane {
           uint64_t texture;
           DXGI_FORMAT format = DXGI_FORMAT_R16G16_FLOAT;
@@ -865,8 +868,8 @@ int Run(Session* session) {
       });
       input.depth.guides.Submitted(view);
       input.depth.layer.Submitted(extra);
-      const auto demand = depth_plan.Demand(view.requested && scene.need_depth, now, depth_support, depth_report);
-      const bool motion = scene.motion_requested && (route.api == Api::D3D11
+      const auto demand = depth_plan.Demand(transfer && view.requested && scene.need_depth, now, depth_support, depth_report);
+      const bool motion = transfer && scene.motion_requested && (route.api == Api::D3D11
           ? motion_plans[DECODED_PLANE].MotionDemand(now, depth_support, depth_report)
           : SceneDepthApi(route.api) && std::ranges::any_of(MOTION_FORMATS, [&](DXGI_FORMAT format) {
               return motion_plans[MotionFormatIndex(format)].MotionDemand(now, depth_support, depth_report, format);
@@ -877,10 +880,12 @@ int Run(Session* session) {
       const bool hudless = extra.hudless_requested && route.api == Api::D3D11
           && hudless_plan.MotionDemand(now, depth_support, depth_report, route.format);
       const bool discover = motion || demand != DepthDemand::NONE || screen || hudless;
-      if (!discover && scene_requests.Withdraw(*session)) audit.Discontinuity();
-      InterlockedExchange(&session->motion_requested, motion);
-      InterlockedExchange(&session->camera_requested, scene.camera_requested && demand != DepthDemand::NONE);
-      InterlockedExchange(&session->depth_requested, static_cast<LONG>(demand));
+      if (!discover && session->RequestedScene() && scene_requests.Withdraw(*session)) audit.Discontinuity();
+      if (transfer) {
+        InterlockedExchange(&session->motion_requested, motion);
+        InterlockedExchange(&session->camera_requested, scene.camera_requested && demand != DepthDemand::NONE);
+        InterlockedExchange(&session->depth_requested, static_cast<LONG>(demand));
+      }
       if (discover) {
         const bool move = route.api == Api::VULKAN && demand != DepthDemand::NONE && scene.raster_requested;
         if (screen) InterlockedExchange64(&session->screen_request, scene.screen.Pack());
