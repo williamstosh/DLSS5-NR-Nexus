@@ -28,6 +28,27 @@ std::array<float, 16> Projection(float x = 0, float y = 0) {
   return {FX, 0, u, -FX - .5f * u, 0, 1, v, -.5f * v, 0, 0, 0, .125f, 0, 0, 1, -.5f};
 }
 
+void EngineOffset() {
+  legacy::CameraObserver observer;
+  const auto offset = +[](uint32_t w, uint32_t h, float& x, float& y) noexcept {
+    if (h != HEIGHT) return false;
+    x = w == WIDTH ? .5f / WIDTH : 0.f;
+    y = w == WIDTH ? .25f / HEIGHT : 0.f;
+    return true;
+  };
+  observer.Begin(api::device_api::d3d10, 1, 1, WIDTH, HEIGHT, CAMERA, offset);
+  const auto phase = observer.Finish();
+  Check(phase.jitter_known && phase.jitter[0] == .25f / WIDTH && phase.jitter[1] == -.125f / HEIGHT,
+        "engine clip phase to source UV");
+  observer.Begin(api::device_api::d3d10, 1, 2, WIDTH / 2, HEIGHT, CAMERA, offset);
+  const auto zero = observer.Finish();
+  Check(zero.jitter_known && zero.jitter[0] == 0.f && zero.jitter[1] == 0.f, "engine reported zero phase");
+  observer.Begin(api::device_api::d3d10, 1, 3, WIDTH, HEIGHT / 2, CAMERA, offset);
+  Check(!observer.Finish().jitter_known, "engine did not report an offset");
+  observer.Begin(api::device_api::d3d10, 1, 4, WIDTH, HEIGHT, CAMERA);
+  Check(!observer.Finish().jitter_known, "engine changed");
+}
+
 void VertexRegisters() {
   legacy::CameraObserver observer;
   legacy::Draw draw{.colors = {&COLOR, 1}};
@@ -151,6 +172,7 @@ void PixelPhase() {
 }  // namespace
 
 int main() try {
+  EngineOffset();
   VertexRegisters();
   BufferUploads();
   GlUniforms();

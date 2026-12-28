@@ -71,6 +71,18 @@ void TestSampling() {
   frame.jitter = {.0001f, .0002f};
   controls.Finish(frame);
   Check(frame.jitter_known && !frame.raster_shifted && frame.jitter[0] == .0001f);
+
+  legacy::Frame measured;
+  raster::PublishPhase(measured, {}, true, false);
+  Check(measured.jitter_known && measured.raster_shifted && !measured.jitter_declared && !measured.jitter_mixed);
+  legacy::Frame partial;
+  raster::PublishPhase(partial, {.001f, .002f}, true, true);
+  Check(partial.jitter_mixed && !partial.jitter_known && !partial.raster_shifted);
+  legacy::Frame declared;
+  declared.jitter_known = declared.jitter_declared = declared.reset = true;
+  raster::PublishPhase(declared, {.001f, .002f}, true, true);
+  Check(declared.jitter_known && declared.jitter[0] == 0.f && declared.jitter[1] == 0.f && declared.jitter_mixed);
+  Check(declared.reset && declared.jitter_declared && !declared.raster_shifted);
 }
 
 void TestProjection(bool columns, live::CameraForm form) {

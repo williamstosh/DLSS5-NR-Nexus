@@ -25,6 +25,7 @@ struct CameraReading {
 // Register uploads have no underlying API resource. Expose them to the
 // existing VS picker through a private buffer, never through a game handle.
 class CameraObserver {
+  using Offset = bool (*)(uint32_t, uint32_t, float&, float&) noexcept;
   struct Registers {
     std::array<float, 1024> values;
     uint32_t extent = 0;
@@ -57,6 +58,7 @@ class CameraObserver {
     api::device_api api_type{};
     uint64_t generation = 0, sequence = 0;
     uint32_t width = 0, height = 0;
+    Offset offset = nullptr;
     camera_vs::Observer buffers, registers;
     camera_vs::Tally bound, pushed;
     std::array<api::buffer_range, camera_vs::kSlots> pixel{};
@@ -133,7 +135,7 @@ class CameraObserver {
   void Reset() noexcept { state_.reset(); }
 
   void Begin(api::device_api api_type, uint64_t generation, uint64_t sequence, uint32_t width, uint32_t height,
-             const Demand& demand) noexcept {
+             const Demand& demand, Offset offset = nullptr) noexcept {
     if (!demand.camera && !demand.temporal && !demand.motion) return Reset();
     if (state_ && (state_->api_type != api_type || state_->generation != generation || sequence < state_->sequence)) Reset();
     if (!state_) state_.reset(new (std::nothrow) State{});
@@ -142,6 +144,7 @@ class CameraObserver {
     s.api_type = api_type;
     s.generation = generation;
     s.sequence = sequence;
+    s.offset = offset;
     s.width = width;
     s.height = height;
     s.bound = {};
@@ -299,13 +302,23 @@ class CameraObserver {
 
   CameraReading Finish(const Pass* selected = nullptr) noexcept {
     if (!state_) return {};
+    const auto complete = [&](CameraReading reading) {
+      // The engine's own sample is in clip space, including genuine
+      // zero. Map to top-down UV just as in DX11's EnginePhase.
+      float x = 0.f, y = 0.f;
+      if (!reading.jitter_known && state_->offset && state_->offset(state_->width, state_->height, x, y)) {
+        reading.jitter = {.5f * x, -.5f * y};
+        reading.jitter_known = true;
+      }
+      return reading;
+    };
     if (selected) {
       for (const auto& h : state_->histories) {
         if (h.last == state_->sequence && h.order == selected->order && h.pipeline == selected->pipeline
-            && h.shape == selected->layout) return h.reading;
+            && h.shape == selected->layout) return complete(h.reading);
       }
     }
-    return state_->Read();
+    return complete(state_->Read());
   }
 };
 

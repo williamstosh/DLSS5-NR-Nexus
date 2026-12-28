@@ -49,6 +49,16 @@ inline render::Request Request(ScreenRequest output, uint32_t width, uint32_t he
           .render_width = width, .render_height = height, .output_width = output.width, .output_height = output.height};
 }
 
+// A single offset can describe the sampled raster only if every affected
+// draw used it. Mixed coverage does not discard the game's own measurements.
+inline void PublishPhase(Frame& frame, std::array<float, 2> phase, bool moved, bool mixed) noexcept {
+  frame.jitter_mixed |= mixed;
+  if (moved && !frame.jitter_mixed && !frame.jitter_known) {
+    frame.jitter = phase;
+    frame.jitter_known = frame.raster_shifted = true;
+  }
+}
+
 // Several views can share the same depth allocation. Use the actual
 // region observed by the scene graph, including the original game origin.
 inline bool Target(const Image& image, const Draw& draw) noexcept {
@@ -349,10 +359,7 @@ class Controls {
     gl_.Restore();
     materials_.Restore(false);
     mixed_ |= moved_ && missed_;
-    if (moved_ && !mixed_ && !frame.jitter_known) {
-      frame.jitter = phase_;
-      frame.jitter_known = frame.raster_shifted = true;
-    }
+    raster::PublishPhase(frame, phase_, moved_, mixed_);
     moved_ = missed_ = false;
     plan_ = {};
   }
@@ -369,7 +376,7 @@ class Controls {
     target_ = frame.depth;
     const auto enabled = scene_feed::engine::Applied(window);
     const auto request = raster::Request(screen, page->route.width, page->route.height, family, enabled,
-        bool(target_), frame.jitter_known && !frame.raster_shifted, game_taa, game_upscaler);
+        bool(target_), frame.jitter_declared || (frame.jitter_known && !frame.raster_shifted), game_taa, game_upscaler);
     plan_ = planner_.Next(request, std::exchange(mixed_, false));
     camera_.Begin();
   }

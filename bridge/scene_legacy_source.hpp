@@ -134,7 +134,8 @@ class Source {
     const auto type = device->get_api();
     const ScopedIgnore ignore;
     controls_.Next(page, window, previous, temporal_, upscale_, family);
-    camera_.Begin(type, generation_, sequence, route.width, route.height, demand_);
+    const auto offset = family == scene_feed::engine::Family::eCreation ? scene_feed::engine::driver.offset : nullptr;
+    camera_.Begin(type, generation_, sequence, route.width, route.height, demand_, offset);
     layers_.Open(device, owner->get_current_back_buffer(), route.width, route.height, demand_.layers);
     saved_.Open(list, demand_);
     const auto report = producer.TakeMotionFeedback();
@@ -157,6 +158,9 @@ class Source {
     saved_.Close(pass);
     const auto camera = camera_.Finish(pass.temporal ? &pass : nullptr);
     Frame frame;
+    // Graph accepts a history read only from the preceding contiguous
+    // source interval. Close runs before BeginFrame advances this output.
+    if (pass.temporal && pass.history.id) frame.reference = producer.CurrentSequence();
     if (page->RequestedMotion()) {
       frame.motion = ToImage(pass.motion);
       if (pass.alternate_motion.image) frame.alternate_motion = ToImage(pass.alternate_motion.image);
