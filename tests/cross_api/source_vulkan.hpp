@@ -161,8 +161,9 @@ class Vulkan final : public Renderer {
 
  public:
   Vulkan(HWND window, bool external_semaphore, uint32_t requested, Vsync sync, Signal signal, bool metadata,
-         VulkanFullscreenRequest fse = VulkanFullscreenRequest::OFF, DepthSchedule depth = {})
+         VulkanFullscreenRequest fse = VulkanFullscreenRequest::OFF, DepthSchedule depth = {}, bool scene_fields = false)
       : Renderer(sync), window_(window), signal_(signal), image_(signal), fse_(fse), depth_schedule_(depth),
+        scene_fields_(scene_fields),
         gpu_(false, [signal, metadata, fse](VkInstance instance, VkPhysicalDevice) -> std::vector<std::string> {
           if (!instance) {
             std::vector<std::string> required{VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
@@ -242,6 +243,7 @@ class Vulkan final : public Renderer {
   void Resize(Size size) override { Rebuild(size, fse_ != Fse::OFF); }
   Size Extent() const { return size_; }
   const DepthScene& Depth() const { return depth_; }
+  SceneFieldCounts SceneCounts() const { return fields_; }
 
   Size ResizeWindow(Size requested, uint32_t frame, int64_t before) {
     // SetWindowPos can succeed while WM_WINDOWPOSCHANGING keeps the existing
@@ -439,7 +441,10 @@ class Vulkan final : public Renderer {
     images_.resize(count);
     Require(images(gpu_.device, chain_, &count, images_.data()), "images");
     images_.resize(count);
-    if (depth_schedule_.enabled) depth_.Create(size, format_.format, images_, depth_schedule_.reversed);
+    if (depth_schedule_.enabled || scene_fields_) {
+      depth_.Create(size, format_.format, images_, depth_schedule_.reversed, scene_fields_);
+      consecutive_ = false;
+    }
     const VkSemaphoreCreateInfo semaphore{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     auto create = gpu_.DeviceProc<PFN_vkCreateSemaphore>("vkCreateSemaphore");
     Require(create(gpu_.device, &semaphore, nullptr, &acquired_), "acquire semaphore");
@@ -552,7 +557,7 @@ class Vulkan final : public Renderer {
         .imageExtent = {size_.width, size_.height, 1}};
     gpu_.DeviceProc<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(
         cmd, upload_, barrier.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    const bool draw_depth = depth_schedule_.DrawAt(frame);
+    const bool draw_depth = scene_fields_ || depth_schedule_.DrawAt(frame);
     VkPipelineStageFlags color_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     if (draw_depth) {
@@ -562,7 +567,8 @@ class Vulkan final : public Renderer {
       barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
       barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
       transition(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, color_stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-      depth_.Draw(cmd, index_, size_, DepthScene::Foreground(signal_, size_, still ? 0 : frame), depth_schedule_);
+      const auto pan = still ? 0u : frame;
+      depth_.Draw(cmd, index_, size_, DepthScene::Foreground(signal_, size_, pan), depth_schedule_, pan, consecutive_);
       barrier.srcAccessMask = barrier.dstAccessMask;
     }
     barrier.dstAccessMask = 0;
@@ -592,6 +598,12 @@ class Vulkan final : public Renderer {
       TraceFse("present_lost", result);
     }
     if (result != VK_SUBOPTIMAL_KHR) Require(result, "present");
+    // A failed Present can retry the same stamp after a swapchain rebuild.
+    if (scene_fields_ && depth_.bound) {
+      ++fields_.frames;
+      fields_.resets += !consecutive_;
+      consecutive_ = true;
+    }
     return (result == VK_SUCCESS ? S_OK : S_FALSE);
   }
 
@@ -685,6 +697,8 @@ class Vulkan final : public Renderer {
   SignalPattern image_;
   Fse fse_ = Fse::OFF;
   DepthSchedule depth_schedule_;
+  bool scene_fields_ = false, consecutive_ = false;
+  SceneFieldCounts fields_;
   Fse attempt_ = Fse::OFF;
   bool exclusive_ = false;
   bool supported_ = false;

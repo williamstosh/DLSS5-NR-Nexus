@@ -716,8 +716,9 @@ int RunSource(int argc, wchar_t** argv) {
     const bool dxgi_api = api == L"dx10" || api == L"dx10.1" || api == L"dx11" || api == L"dx12";
     const bool vk_application = vk_fse == Fse::APPLICATION;
     const bool dx10 = api == L"dx10" || api == L"dx10.1";
-    Check(!scene_fields || (api == L"dx11" && signal == Signal::SDR8 && !depth.enabled && !switch_at && abrupt_at == UINT32_MAX),
-          "--scene-fields requires one DX11 SDR8 window, clean exit and no --depth-scene");
+    Check(!scene_fields || ((api == L"dx11" || api == L"vk") && signal == Signal::SDR8
+                            && !depth.enabled && !switch_at && abrupt_at == UINT32_MAX),
+          "--scene-fields requires one DX11 or Vulkan SDR8 window, clean exit and no --depth-scene");
     Check(!level10 || api == L"dx10.1", "--dx10-feature-level requires --api dx10.1");
     Check(!auto_resize_client || ((dx10 || api == L"dx11") && !switch_at && !idle_probe),
           "--auto-resize-client requires one DX10, DX10.1 or DX11 window without an idle probe");
@@ -967,7 +968,7 @@ int RunSource(int argc, wchar_t** argv) {
       if (api == L"gl") return std::make_unique<Gl>(hwnd, sync, depth);
       if (api == L"vk") {
         return std::make_unique<Vulkan>(hwnd, vk_semaphore, requested, sync, signal,
-                                        signal == Signal::HDR10 && !metadata.disabled, vk_fse, depth);
+                                        signal == Signal::HDR10 && !metadata.disabled, vk_fse, depth, scene_fields);
       }
       Check(dxgi_api, "unsupported API");
       // Load the selected local DXGI proxy before d3d10/11's device constructor.
@@ -1072,7 +1073,7 @@ int RunSource(int argc, wchar_t** argv) {
     }
     if (api == L"dx9on12") std::printf(",\"on12_device_visible\":%u", static_cast<unsigned>(on12));
     if (api == L"dx10.1") static_cast<DxgiSource*>(renderer.get())->PrintFeatureLevel();
-    if (scene_fields) std::printf(",\"scene_fields\":\"ue4-taa\"");
+    if (scene_fields) std::printf(",\"scene_fields\":\"%s\"", api == L"vk" ? "vk-mrt" : "ue4-taa");
     if (switch_at) std::printf(",\"switch_at\":%u", switch_at);
     if (auto_resize_client) {
       std::printf(",\"auto_resize_client\":true,\"wm_size_count\":%u,\"resize_window_style\":\"%s\"",
@@ -1676,7 +1677,11 @@ int RunSource(int argc, wchar_t** argv) {
       Check(std::fflush(csv.get()) == 0, "flush CSV");
     }
     const auto last_rendered = size;
-    const auto fields = scene_fields ? static_cast<DxgiSource*>(renderer.get())->SceneCounts() : Dx11SceneFields::Counts{};
+    SceneFieldCounts fields;
+    if (scene_fields) {
+      fields = api == L"vk" ? static_cast<Vulkan*>(renderer.get())->SceneCounts()
+                            : static_cast<DxgiSource*>(renderer.get())->SceneCounts();
+    }
     const auto camera_frames = depth.camera ? scene_depth(renderer.get()).camera_frames : 0U;
     if (auto_resize_client) {
       follow.owner = nullptr;

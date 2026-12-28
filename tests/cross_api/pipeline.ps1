@@ -142,7 +142,12 @@ $arch32 = $Architecture -ne 'x64'
 $bits = if ($arch32) { 32 } else { 64 }
 $build = Join-Path $root $(if ($DevControl) { 'build/dev-control/Release' } else { 'build/Release' })
 if (-not $Fixture) {
-    $Fixture = & (Join-Path $PSScriptRoot 'source_build.ps1') -Architecture $(if ($arch32) {'x86'} else {'x64'}) -LargeAddressAware:($Architecture -eq 'x86-laa')
+    $buildSource = @{
+        Architecture = $(if ($arch32) {'x86'} else {'x64'})
+        LargeAddressAware = $Architecture -eq 'x86-laa'
+        VulkanSceneFields = $SceneFields -and $sourceApi -eq 'vk'
+    }
+    $Fixture = & (Join-Path $PSScriptRoot 'source_build.ps1') @buildSource
 }
 $fixturePath = (Resolve-Path -LiteralPath $Fixture).Path
 $pe = [IO.File]::ReadAllBytes($fixturePath)
@@ -364,7 +369,7 @@ try {
     if ($SourceDepthDX10) { $request.source_depth_dx10 = $SourceDepthDX10 }
     if ($DevDepthDX10) { $request.dev_depth_dx10 = 'cpu' }
     if ($SourceDepthDX11) { $request.source_depth_dx11 = $SourceDepthDX11 }
-    if ($SceneFields) { $request.scene_fields = 'ue4-taa' }
+    if ($SceneFields) { $request.scene_fields = Get-PipelineSceneName $sourceApi }
     if ($DevDepthDX11 -or $DevDepthDX11Gpu) { $request.dev_depth_dx11 = $(if ($DevDepthDX11Gpu) { 'gpu' } else { 'cpu' }) }
     if ($hotArgs.Count) { $request.hot_settings = $HotSettings }
     if ($ObserveRebind) { $request.observe_rebind = $true }
@@ -427,7 +432,7 @@ try {
         Assert-PipelineAutoResize $events ([IO.File]::ReadLines((Join-Path $directory 'source.csv'))) $AbruptAt `
             $ResizeAt $ResizeRestoreAt $UseStartupResizeStyle.IsPresent
     }
-    if ($SceneFields) { Assert-PipelineSceneFields $events }
+    if ($SceneFields) { Assert-PipelineSceneFields $events $sourceApi }
     if ($DepthScene) {
         Assert-PipelineDepthScene $events $DepthGapAt $DepthGapFrames $ResizeAt $DepthGapAction `
             $DepthClearBeforePresent.IsPresent $DepthViewportMax $DepthComplementary.IsPresent `

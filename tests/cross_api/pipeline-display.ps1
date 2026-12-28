@@ -91,9 +91,9 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
     if (!$FullscreenMode) { $source += "SourceWindowed=$([int]$SourceWindowed.IsPresent)" }
     if ($SourceSyncInterval -ge 0) { $source += "SourceSyncInterval=$SourceSyncInterval" }
     if ($BridgeSource -and $SceneFields) {
-        if ($FixtureApi -ne 'dx11' -or $LegacyApi -or $DepthScene -or $SwitchAt -or $AbruptAt -or
+        if ($FixtureApi -notin 'dx11','vk' -or $LegacyApi -or $DepthScene -or $SwitchAt -or $AbruptAt -or
                 ($Signal -and $Signal -ne 'sdr8')) {
-            throw 'SceneFields requires one DX11 SDR8 window, clean exit and no DepthScene.'
+            throw 'SceneFields requires one DX11 or Vulkan SDR8 window, clean exit and no DepthScene.'
         }
         $options += '--scene-fields'
     }
@@ -355,14 +355,21 @@ function Assert-PipelineDx10MsaaFallback($Started, [string]$SourceLog, $Records)
     throw 'Missing FL10_0 multisample depth demand or correlated visible Carrier color Present.'
 }
 
+function Get-PipelineSceneName([string]$FixtureApi) {
+    if ($FixtureApi -eq 'vk') { return 'vk-mrt' }
+    if ($FixtureApi -eq 'dx11') { return 'ue4-taa' }
+    throw 'Unknown scene field API.'
+}
+
 # Source submissions only. Discovery, transport and actual consumption require the separate Bridge/Carrier receipts.
-function Assert-PipelineSceneFields($Events) {
+function Assert-PipelineSceneFields($Events, [string]$FixtureApi = 'dx11') {
     $start = $Events[0]
     $end = $Events[-1]
-    if ($start.event -ne 'started' -or $start.api -ne 'dx11' -or $start.scene_fields -ne 'ue4-taa' -or
-            $end.event -ne 'finished' -or $end.api -ne 'dx11' -or $end.scene_fields_frames -ne $end.frames -or
+    if ($start.event -ne 'started' -or $start.api -ne $FixtureApi -or
+            $start.scene_fields -ne (Get-PipelineSceneName $FixtureApi) -or
+            $end.event -ne 'finished' -or $end.api -ne $FixtureApi -or $end.scene_fields_frames -ne $end.frames -or
             $end.scene_fields_resets -lt 1 -or $end.frames -le $end.scene_fields_resets) {
-        throw 'Missing DX11 temporal scene submissions or consecutive history.'
+        throw 'Missing scene submissions or consecutive frames.'
     }
 }
 

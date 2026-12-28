@@ -99,6 +99,17 @@ try {
     if ($without.arguments.Count -or ($without.source -join ',') -cne 'SourceMaxFrameLatency=0,SourceWindowed=0,SourceDepthDX11=1') {
         throw 'Requesting source depth must not inject drawings or DEV sampling.'
     }
+    $vkFields = & $inspect -OutputDirectory $directory -Api vk -Architecture x86 -SceneFields
+    if (($vkFields.arguments -join ' ') -cne '--scene-fields' -or $vkFields.source -match 'Depth|Scene') {
+        throw 'Vulkan MRT scene must only change the source application.'
+    }
+    $vkEvents = @(@{event='started';api='vk';scene_fields='vk-mrt'},
+                  @{event='finished';api='vk';frames=60;scene_fields_frames=60;scene_fields_resets=1})
+    Assert-PipelineSceneFields $vkEvents vk
+    $vkEvents[0].scene_fields = 'ue4-taa'
+    $rejected = $false
+    try { Assert-PipelineSceneFields $vkEvents vk } catch { $rejected = $true }
+    if (!$rejected) { throw 'Accepted a mismatched scene field pass.' }
     $taa = & $inspect -OutputDirectory $directory -Api dx11 -Architecture x86 -SceneFields
     if (($taa.arguments -join ' ') -cne '--scene-fields' -or $taa.source -match 'Depth|Scene') {
         throw 'Temporal fixture must only change the source scene.'

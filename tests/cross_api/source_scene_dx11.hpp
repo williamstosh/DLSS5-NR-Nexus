@@ -87,7 +87,7 @@ class Dx11SceneFields {
   }
 
  public:
-  struct Counts { uint32_t frames = 0, resets = 0; };
+  using Counts = SceneFieldCounts;
   Counts Submitted() const { return counts_; }
 
   static void CheckShaders() {

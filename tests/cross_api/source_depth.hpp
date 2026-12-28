@@ -24,6 +24,8 @@ inline const char* DepthActionName(DepthAction action) {
   }
 }
 
+struct SceneFieldCounts { uint32_t frames = 0, resets = 0; };
+
 struct DepthSchedule {
   bool enabled = false;
   uint32_t gap_at = 0, gap_frames = 0;

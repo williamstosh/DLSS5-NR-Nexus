@@ -26,6 +26,11 @@ class VulkanDepthScene : public DepthScene {
     for (const auto view : color_views_) destroy_view(gpu_.device, view, nullptr);
     color_views_.clear();
     destroy_view(gpu_.device, std::exchange(depth_view_, VK_NULL_HANDLE), nullptr);
+    if (motion_) {
+      destroy_view(gpu_.device, std::exchange(motion_view_, VK_NULL_HANDLE), nullptr);
+      gpu_.DeviceProc<PFN_vkDestroyImage>("vkDestroyImage")(gpu_.device, std::exchange(motion_, VK_NULL_HANDLE), nullptr);
+      gpu_.DeviceProc<PFN_vkFreeMemory>("vkFreeMemory")(gpu_.device, std::exchange(motion_memory_, VK_NULL_HANDLE), nullptr);
+    }
     gpu_.DeviceProc<PFN_vkDestroyPipeline>("vkDestroyPipeline")(gpu_.device, std::exchange(pipeline_, VK_NULL_HANDLE), nullptr);
     gpu_.DeviceProc<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(gpu_.device, std::exchange(layout_, VK_NULL_HANDLE), nullptr);
     gpu_.DeviceProc<PFN_vkDestroyRenderPass>("vkDestroyRenderPass")(gpu_.device, std::exchange(pass_, VK_NULL_HANDLE), nullptr);
@@ -33,27 +38,14 @@ class VulkanDepthScene : public DepthScene {
     gpu_.DeviceProc<PFN_vkFreeMemory>("vkFreeMemory")(gpu_.device, std::exchange(memory_, VK_NULL_HANDLE), nullptr);
   }
 
-  void Create(Size size, VkFormat color_format, std::span<const VkImage> colors, bool reversed) {
+  void Create(Size size, VkFormat color_format, std::span<const VkImage> colors, bool reversed, bool fields) {
+    Check(!fields || !Fragment().empty(), "Build the source fixture with -VulkanSceneFields for --api vk --scene-fields");
     constexpr VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
-    const VkImageCreateInfo image{
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType = VK_IMAGE_TYPE_2D, .format = depth_format,
-        .extent = {size.width, size.height, 1}, .mipLevels = 1, .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-    };
-    vk::Require(gpu_.DeviceProc<PFN_vkCreateImage>("vkCreateImage")(gpu_.device, &image, nullptr, &image_), "create scene depth");
-    VkMemoryRequirements need{};
-    gpu_.DeviceProc<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(gpu_.device, image_, &need);
-    const VkMemoryAllocateInfo allocate{
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = need.size,
-        .memoryTypeIndex = gpu_.MemoryType(need.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
-    };
-    vk::Require(gpu_.DeviceProc<PFN_vkAllocateMemory>("vkAllocateMemory")(gpu_.device, &allocate, nullptr, &memory_), "allocate scene depth");
-    vk::Require(gpu_.DeviceProc<PFN_vkBindImageMemory>("vkBindImageMemory")(gpu_.device, image_, memory_, 0), "bind scene depth");
-
+    CreateImage(size, depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, image_, memory_);
+    if (fields) {
+      CreateImage(size, MOTION_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, motion_, motion_memory_);
+      motion_view_ = CreateView(motion_, MOTION_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
     depth_view_ = CreateView(image_, depth_format, VK_IMAGE_ASPECT_DEPTH_BIT);
     CreatePass(color_format, depth_format);
     CreatePipeline(reversed);
@@ -61,10 +53,10 @@ class VulkanDepthScene : public DepthScene {
     framebuffers_.reserve(colors.size());
     for (const auto color : colors) {
       color_views_.push_back(CreateView(color, color_format, VK_IMAGE_ASPECT_COLOR_BIT));
-      const std::array<VkImageView, 2> views{color_views_.back(), depth_view_};
+      const std::array<VkImageView, 3> views{color_views_.back(), depth_view_, motion_view_};
       const VkFramebufferCreateInfo framebuffer{
           .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-          .renderPass = pass_, .attachmentCount = static_cast<uint32_t>(views.size()), .pAttachments = views.data(),
+          .renderPass = pass_, .attachmentCount = fields ? 3u : 2u, .pAttachments = views.data(),
           .width = size.width, .height = size.height, .layers = 1,
       };
       framebuffers_.push_back(VK_NULL_HANDLE);
@@ -74,16 +66,23 @@ class VulkanDepthScene : public DepthScene {
     ++generation;
   }
 
-  void Draw(VkCommandBuffer cmd, uint32_t index, Size size, Pattern::Box box, const DepthSchedule& schedule) const {
-    std::array<VkClearValue, 2> clears{};
+  void Draw(VkCommandBuffer cmd, uint32_t index, Size size, Pattern::Box box, const DepthSchedule& schedule,
+            uint32_t pan, bool consecutive) const {
+    std::array<VkClearValue, 3> clears{};
     clears[1].depthStencil = {schedule.reversed ? 0.f : 1.f, 0};
     const VkRenderPassBeginInfo begin{
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = pass_, .framebuffer = framebuffers_.at(index), .renderArea = {{0, 0}, {size.width, size.height}},
-        .clearValueCount = static_cast<uint32_t>(clears.size()), .pClearValues = clears.data(),
+        .clearValueCount = motion_ ? 3u : 2u, .pClearValues = clears.data(),
     };
     gpu_.DeviceProc<PFN_vkCmdBeginRenderPass>("vkCmdBeginRenderPass")(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
     gpu_.DeviceProc<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+    if (motion_) {
+      const auto previous = Pattern::Foreground(size, pan ? pan - 1 : 0);
+      const Push push{size.width, size.height, pan, box.left, previous.left, (pan && consecutive) ? 1u : 0u};
+      gpu_.DeviceProc<PFN_vkCmdPushConstants>("vkCmdPushConstants")(
+          cmd, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    }
     const auto set_viewport = gpu_.DeviceProc<PFN_vkCmdSetViewport>("vkCmdSetViewport");
     const auto set_scissor = gpu_.DeviceProc<PFN_vkCmdSetScissor>("vkCmdSetScissor");
     const auto draw = gpu_.DeviceProc<PFN_vkCmdDraw>("vkCmdDraw");
@@ -116,6 +115,38 @@ class VulkanDepthScene : public DepthScene {
   }
 
  private:
+  static std::span<const uint32_t> Fragment() {
+#if defined(NR_TEST_VULKAN_SCENE_FIELDS)
+    static constexpr uint32_t code[]{
+#include "scene_fields_spv.inc"
+    };
+    return code;
+#else
+    return {};
+#endif
+  }
+
+  void CreateImage(Size size, VkFormat format, VkImageUsageFlags usage, VkImage& target, VkDeviceMemory& memory) {
+    const VkImageCreateInfo image{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D, .format = format,
+        .extent = {size.width, size.height, 1}, .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    vk::Require(gpu_.DeviceProc<PFN_vkCreateImage>("vkCreateImage")(gpu_.device, &image, nullptr, &target), "create scene image");
+    VkMemoryRequirements need{};
+    gpu_.DeviceProc<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(gpu_.device, target, &need);
+    const VkMemoryAllocateInfo allocate{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = need.size,
+        .memoryTypeIndex = gpu_.MemoryType(need.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+    };
+    vk::Require(gpu_.DeviceProc<PFN_vkAllocateMemory>("vkAllocateMemory")(gpu_.device, &allocate, nullptr, &memory), "allocate scene image");
+    vk::Require(gpu_.DeviceProc<PFN_vkBindImageMemory>("vkBindImageMemory")(gpu_.device, target, memory, 0), "bind scene image");
+  }
+
   VkImageView CreateView(VkImage image, VkFormat format, VkImageAspectFlags aspect) const {
     const VkImageViewCreateInfo info{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -128,7 +159,7 @@ class VulkanDepthScene : public DepthScene {
   }
 
   void CreatePass(VkFormat color, VkFormat depth) {
-    const std::array<VkAttachmentDescription, 2> attachments{{
+    const std::array<VkAttachmentDescription, 3> attachments{{
         {.format = color, .samples = VK_SAMPLE_COUNT_1_BIT,
          .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
@@ -137,16 +168,21 @@ class VulkanDepthScene : public DepthScene {
          .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
          .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL},
+        {.format = MOTION_FORMAT, .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
     }};
-    const VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference color_refs[]{{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+                                             {2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
     const VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     const VkSubpassDescription subpass{
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-        .colorAttachmentCount = 1, .pColorAttachments = &color_ref, .pDepthStencilAttachment = &depth_ref,
+        .colorAttachmentCount = motion_ ? 2u : 1u, .pColorAttachments = color_refs, .pDepthStencilAttachment = &depth_ref,
     };
     const VkRenderPassCreateInfo info{
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-        .attachmentCount = static_cast<uint32_t>(attachments.size()), .pAttachments = attachments.data(),
+        .attachmentCount = motion_ ? 3u : 2u, .pAttachments = attachments.data(),
         .subpassCount = 1, .pSubpasses = &subpass,
     };
     vk::Require(gpu_.DeviceProc<PFN_vkCreateRenderPass>("vkCreateRenderPass")(gpu_.device, &info, nullptr, &pass_), "create scene pass");
@@ -183,13 +219,32 @@ class VulkanDepthScene : public DepthScene {
     const VkShaderModuleCreateInfo shader{
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof(vertex), .pCode = vertex.data(),
     };
-    const VkPipelineLayoutCreateInfo layout{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    const VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
+    const VkPipelineLayoutCreateInfo layout{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .pushConstantRangeCount = motion_ ? 1u : 0u, .pPushConstantRanges = &range,
+    };
     vk::Require(gpu_.DeviceProc<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(gpu_.device, &layout, nullptr, &layout_), "scene layout");
-    VkShaderModule module = VK_NULL_HANDLE;
-    vk::Require(gpu_.DeviceProc<PFN_vkCreateShaderModule>("vkCreateShaderModule")(gpu_.device, &shader, nullptr, &module), "scene vertex shader");
-    const VkPipelineShaderStageCreateInfo stage{
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = module, .pName = "main",
+    const auto create_shader = gpu_.DeviceProc<PFN_vkCreateShaderModule>("vkCreateShaderModule");
+    const auto destroy_shader = gpu_.DeviceProc<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
+    VkShaderModule module = VK_NULL_HANDLE, fragment = VK_NULL_HANDLE;
+    vk::Require(create_shader(gpu_.device, &shader, nullptr, &module), "create scene vertex shader");
+    if (motion_) {
+      const auto code = Fragment();
+      const VkShaderModuleCreateInfo pixel{
+          .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = code.size_bytes(), .pCode = code.data(),
+      };
+      const auto created = create_shader(gpu_.device, &pixel, nullptr, &fragment);
+      if (created != VK_SUCCESS) {
+        destroy_shader(gpu_.device, module, nullptr);
+        vk::Require(created, "create scene fragment shader");
+      }
+    }
+    const VkPipelineShaderStageCreateInfo stages[]{
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = module, .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fragment, .pName = "main"},
     };
     const VkPipelineVertexInputStateCreateInfo vertex_input{.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     const VkPipelineInputAssemblyStateCreateInfo assembly{
@@ -209,11 +264,17 @@ class VulkanDepthScene : public DepthScene {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = reversed ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_LESS,
     };
-    // Keep the exact uploaded color. The attachment still identifies the real
-    // application output associated with these depth draws.
-    constexpr VkPipelineColorBlendAttachmentState color{};
+    // The depth-only control keeps the uploaded image. The MRT scene writes
+    // both outputs with identical blend state (no independentBlend feature).
+    VkPipelineColorBlendAttachmentState color[2]{};
+    if (motion_) {
+      for (auto& entry : color) {
+        entry.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+                               | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+      }
+    }
     const VkPipelineColorBlendStateCreateInfo blend{
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &color,
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = motion_ ? 2u : 1u, .pAttachments = color,
     };
     constexpr std::array<VkDynamicState, 2> dynamic_states{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     const VkPipelineDynamicStateCreateInfo dynamic{
@@ -222,18 +283,24 @@ class VulkanDepthScene : public DepthScene {
     };
     const VkGraphicsPipelineCreateInfo info{
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .stageCount = 1, .pStages = &stage, .pVertexInputState = &vertex_input, .pInputAssemblyState = &assembly,
+        .stageCount = motion_ ? 2u : 1u, .pStages = stages, .pVertexInputState = &vertex_input, .pInputAssemblyState = &assembly,
         .pViewportState = &viewport, .pRasterizationState = &raster, .pMultisampleState = &multisample,
         .pDepthStencilState = &depth, .pColorBlendState = &blend, .pDynamicState = &dynamic,
         .layout = layout_, .renderPass = pass_,
     };
     const auto result = gpu_.DeviceProc<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(
         gpu_.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline_);
-    gpu_.DeviceProc<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(gpu_.device, module, nullptr);
+    if (fragment) destroy_shader(gpu_.device, fragment, nullptr);
+    destroy_shader(gpu_.device, module, nullptr);
     vk::Require(result, "create scene depth pipeline");
   }
 
+  static constexpr VkFormat MOTION_FORMAT = VK_FORMAT_R16G16_SFLOAT;
+  struct Push { uint32_t width, height, pan, left, previous_left, moving; };
   vk::VulkanContext& gpu_;
+  VkImage motion_ = VK_NULL_HANDLE;
+  VkDeviceMemory motion_memory_ = VK_NULL_HANDLE;
+  VkImageView motion_view_ = VK_NULL_HANDLE;
   VkImage image_ = VK_NULL_HANDLE;
   VkDeviceMemory memory_ = VK_NULL_HANDLE;
   VkImageView depth_view_ = VK_NULL_HANDLE;
