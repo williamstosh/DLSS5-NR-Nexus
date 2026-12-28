@@ -2,6 +2,28 @@
 
 [English](#offline-replay) · [简体中文](#离线回放)
 
+## DX11 scene GPU fixtures
+
+The UE4 decoder and TAA/Unity scene suites run on WARP by default. The same executables accept an
+explicit `--hardware` argument to run the existing assertions on an enumerated NVIDIA adapter.
+Both modes print the device's actual adapter identity. This is offscreen GPU evidence; TAA/SR uses
+a mock SR evaluator, not game or DLSS runtime validation.
+
+两个 DX11 场景测试默认使用 WARP；显式传入 `--hardware` 后在实际 NVIDIA GPU 上执行相同的
+像素、状态和回退检查。日志记录实际设备身份；离屏 TAA/SR 使用替身评估器，不替代游戏或 DLSS 实测。
+
+From the repository root, use PowerShell 7 and a dedicated D-drive test directory:
+
+```powershell
+$out = Join-Path $PWD.Path ('tmp/scene-tests/' + [guid]::NewGuid().ToString('N'))
+./tools/run-tests.ps1 -Suite scene-ue4-dx11,scene-taa-dx11 -DevControlMode Off -BuildOnly -OutputDirectory $out -UiPreview None
+& "$out/scene-ue4-dx11/scene_ue4_dx11_tests.exe" --hardware
+& "$out/scene-taa-dx11/scene_taa_dx11_tests.exe" --hardware
+```
+
+Repeat with `-DevControlMode On` and a new output directory for DEV. Omitting `--hardware` runs WARP.
+The build-only receipt identifies the compiled inputs; record each executable's output and exit code separately.
+
 ## Offline replay
 
 Use Python 3.10+ with NumPy and Pillow. Point the analyzer at **one** sample directory, such as the

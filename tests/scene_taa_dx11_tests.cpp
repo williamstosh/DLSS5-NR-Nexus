@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "bridge/scene_source_dx11.hpp"
+#include "dx11_scene_test_gpu.hpp"
 #include "scene_camera_fixture.hpp"
 #include "scene_ue4_fixture.hpp"
 #include "sr/scene_dx11.hpp"
@@ -303,7 +304,8 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
       float2 uv = float2((i << 1) & 2, i & 2);
       return float4(uv * float2(2, -2) + float2(-1, 1), .25, 1);
     }
-    float4 PS() : SV_Target { return float4(.5, .25, 0, 1); }
+    // Express RGBA8 code values rather than testing a driver-specific UNORM tie.
+    float4 PS() : SV_Target { return float4(128.0 / 255.0, 64.0 / 255.0, 0, 1); }
   )";
   ComPtr<ID3DBlob> vs, ps;
   ComPtr<ID3D11VertexShader> vertex;
@@ -365,7 +367,11 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
       context->Unmap(sample.Get(), 0);
       return value;
     };
-    Check(pixel_at(color.Get()) == 0xff004080 && pixel_at(other.Get()) == 0xff0000ff,
+    const uint32_t original_pixel = pixel_at(color.Get()), selected_pixel = pixel_at(other.Get());
+    if (original_pixel != 0xff004080u || selected_pixel != 0xff0000ffu) {
+      std::printf("MRT pixels: original=%08x selected=%08x\n", original_pixel, selected_pixel);
+    }
+    Check(original_pixel == 0xff004080u && selected_pixel == 0xff0000ffu,
           "original auxiliary retained and selected picture converted");
     // The game reads green from a smaller texture; DLSS produced red.
     // A resample must actually sample the red image and restore t3. The
@@ -1396,7 +1402,7 @@ void CheckBridgeSource(ID3D11DeviceContext* context) {
     Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &staging)), "bridge field staging");
     context->CopyResource(staging.Get(), texture);
     D3D11_MAPPED_SUBRESOURCE map{};
-    Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map)), "bridge WARP readback");
+    Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map)), "bridge GPU readback");
     const bool valid = verify(map.pData);
     context->Unmap(staging.Get(), 0);
     Check(valid, "camera hole and packed velocity use their own sources");
@@ -1888,10 +1894,9 @@ void CheckDisplayProof(ID3D11DeviceContext* context) {
 
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
   ComPtr<ID3D11DeviceContext> immediate;
-  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
-                                    D3D11_SDK_VERSION, &device, nullptr, &immediate)), "WARP device");
+  const bool hardware = dx11_scene_test::CreateDevice(argc, argv, 0, &device, &immediate);
   Check(fixture.Setup(immediate.Get()), "create synthetic temporal pass");
   auto& pass = fixture.pass;
   auto& resources = fixture.resources;
@@ -2618,7 +2623,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
   std::printf("NR_RELEASE_PARITY scene-taa-dx11 upstream calls=%llu commits=%llu yielded=%llu skipped=%llu\n",
               static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(commits),
               static_cast<unsigned long long>(yielded), static_cast<unsigned long long>(skipped));
-  std::puts("PASS WARP DX11 scene DLAA + TAAU, private output, GPU readback and retirement (mock SR)");
+  std::printf("PASS %s DX11 scene DLAA + TAAU, private output, GPU readback and retirement (mock SR)\n",
+              hardware ? "NATIVE_GPU" : "WARP");
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::puts("PASS scene-taa-dx11 dev=1");
 #else

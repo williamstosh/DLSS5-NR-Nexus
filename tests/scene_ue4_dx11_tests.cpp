@@ -21,6 +21,7 @@ static unsigned shader_compiles = 0;
 #undef D3DCompile
 #include "../temporal/scene_constants_dx11.hpp"
 #include "../sr/scene_gate_dx11.hpp"
+#include "dx11_scene_test_gpu.hpp"
 #include "scene_ue4_fixture.hpp"
 
 namespace {
@@ -47,7 +48,7 @@ std::vector<Pixel> Read(ID3D11DeviceContext* context, ID3D11Texture2D* texture) 
   context->CopyResource(staging.Get(), texture);
   std::vector<Pixel> pixels(static_cast<size_t>(desc.Width) * desc.Height);
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "WARP completion");
+  Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "GPU completion");
   for (UINT y = 0; y < desc.Height; ++y) {
     std::memcpy(pixels.data() + y * desc.Width, static_cast<std::byte*>(mapped.pData) + y * mapped.RowPitch,
                 desc.Width * sizeof(Pixel));
@@ -712,11 +713,10 @@ void CheckEngine(ID3D11DeviceContext* context, bool stencil, bool upscale) {
 
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
-  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_DEBUG,
-                                    nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)), "debug WARP");
+  const bool hardware = dx11_scene_test::CreateDevice(argc, argv, D3D11_CREATE_DEVICE_DEBUG, &device, &context);
   ComPtr<ID3D11InfoQueue> queue;
   Check(SUCCEEDED(device.As(&queue)), "debug messages");
   CheckDispatch(context.Get());
@@ -738,7 +738,7 @@ int main() try {
     Check(SUCCEEDED(queue->GetMessage(i, message, &size)), "read debug message");
     Check(message->Severity > D3D11_MESSAGE_SEVERITY_WARNING, message->pDescription);
   }
-  std::cout << "WARP UE4 pass, constants, motion, depth, state and history write OK\n";
+  std::cout << (hardware ? "NATIVE_GPU" : "WARP") << " UE4 pass, constants, motion, depth, state and history write OK\n";
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::cout << "PASS scene-ue4-dx11 dev=1\n";
 #else
