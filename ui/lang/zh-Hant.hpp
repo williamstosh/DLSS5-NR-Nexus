@@ -180,7 +180,6 @@ inline constexpr Translation kZhHant[] = {
     {"Game upscaling", "遊戲內超解析度"},
     {"Output size controlled by the game", "由遊戲控制輸出尺寸"},
     {"Present cannot lower the game's rendering resolution.", "Present 無法降低遊戲的內部算繪解析度。"},
-    {"Temporal pass unconfirmed", "尚未確認時域處理"},
     {"No lower-resolution input", "沒有較低解析度的輸入"},
     {"VSR uses this output.", "VSR 正在使用此輸出。"},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "使用遊戲或模組的超解析度功能，取代已驗證的遊戲 TAA 算繪階段，或在支援時處理最終畫面。"},

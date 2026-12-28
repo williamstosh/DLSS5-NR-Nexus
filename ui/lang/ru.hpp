@@ -180,7 +180,6 @@ inline constexpr Translation kRu[] = {
     {"Game upscaling", "Масштабирование в игре"},
     {"Output size controlled by the game", "Размер вывода задаёт игра"},
     {"Present cannot lower the game's rendering resolution.", "На этапе вывода нельзя снизить внутреннее разрешение рендеринга игры."},
-    {"Temporal pass unconfirmed", "Временной проход не подтверждён"},
     {"No lower-resolution input", "Нет входа с меньшим разрешением"},
     {"VSR uses this output.", "Этот выход использует VSR."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Используйте масштабирование игры или мода, замените проверенный проход TAA игры или обработайте итоговое изображение, если это поддерживается."},

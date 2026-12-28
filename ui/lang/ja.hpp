@@ -180,7 +180,6 @@ inline constexpr Translation kJa[] = {
     {"Game upscaling", "ゲーム内アップスケーリング"},
     {"Output size controlled by the game", "出力サイズはゲーム側で制御"},
     {"Present cannot lower the game's rendering resolution.", "表示時の処理ではゲームの内部描画解像度を下げられません。"},
-    {"Temporal pass unconfirmed", "時間方向の処理パスは未確認"},
     {"No lower-resolution input", "低解像度の入力なし"},
     {"VSR uses this output.", "この出力は VSR が使用中です。"},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "ゲームや MOD のアップスケーリングを利用するか、検証済みのゲーム内 TAA パスを置き換えます。対応環境では最終映像も処理できます。"},

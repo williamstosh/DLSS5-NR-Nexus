@@ -180,7 +180,6 @@ inline constexpr Translation kTr[] = {
     {"Game upscaling", "Oyun içi çözünürlük yükseltme"},
     {"Output size controlled by the game", "Çıkış boyutunu oyun belirler"},
     {"Present cannot lower the game's rendering resolution.", "Sunum aşamasında oyunun dahili işleme çözünürlüğü düşürülemez."},
-    {"Temporal pass unconfirmed", "Zamansal geçiş doğrulanmadı"},
     {"No lower-resolution input", "Daha düşük çözünürlüklü girdi yok"},
     {"VSR uses this output.", "Bu çıkışı VSR kullanıyor."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Oyunun veya modun çözünürlük yükseltmesini kullanın, oyunun doğrulanmış bir TAA geçişini değiştirin veya destekleniyorsa nihai görüntüyü işleyin."},

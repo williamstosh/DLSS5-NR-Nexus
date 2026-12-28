@@ -180,7 +180,6 @@ inline constexpr Translation kPtBr[] = {
     {"Game upscaling", "Aumento de resolução do jogo"},
     {"Output size controlled by the game", "O jogo controla o tamanho da saída"},
     {"Present cannot lower the game's rendering resolution.", "Na apresentação, não é possível reduzir a resolução de renderização interna do jogo."},
-    {"Temporal pass unconfirmed", "Etapa temporal não confirmada"},
     {"No lower-resolution input", "Sem entrada de resolução inferior"},
     {"VSR uses this output.", "O VSR usa esta saída."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Use o aumento de resolução do jogo ou de um mod, substitua uma etapa de TAA verificada do jogo ou processe a imagem final quando houver suporte."},

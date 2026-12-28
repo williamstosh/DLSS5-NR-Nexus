@@ -180,7 +180,6 @@ inline constexpr Translation kEs[] = {
     {"Game upscaling", "Reescalado del juego"},
     {"Output size controlled by the game", "El juego controla el tamaño de salida"},
     {"Present cannot lower the game's rendering resolution.", "En la presentación no se puede reducir la resolución de renderizado interna del juego."},
-    {"Temporal pass unconfirmed", "Pasada temporal sin confirmar"},
     {"No lower-resolution input", "Sin entrada de menor resolución"},
     {"VSR uses this output.", "VSR usa esta salida."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Usa el reescalado del juego o de un mod, sustituye una pasada de TAA verificada del juego o procesa la imagen final si es compatible."},

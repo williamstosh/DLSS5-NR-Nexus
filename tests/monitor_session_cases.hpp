@@ -174,7 +174,6 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     auto stream = std::make_unique<r::PresentStream>();
     stream->application_output = output_a;
     stream->application_time_ns = 44;
-    stream->present_sr = r::PresentSrChoice::GAME_TEMPORAL;
     feed::Snapshot sample;
     sample.frame.output = output_a;
     sample.frame.source.sequence = 9;

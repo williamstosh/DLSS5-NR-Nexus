@@ -3534,10 +3534,10 @@ int main(int argc, char** argv) {
             "game SR blocks Present DLAA without FG, preserving the independent NR inputs");
       }
       stream.standalone_source_begin_ns = stream.application_time_ns;
-      stream.temporal_activity = true;
-      Check(native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::GAME_TEMPORAL,
-          "retained game TAA or a pending conditional resolve prevents a second temporal pass");
-      stream.temporal_activity = false;
+      stream.dx11_sr_delivered = true;
+      Check(native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::GAME_SR,
+          "a delivered in-engine SR image prevents another edit at Present");
+      stream.dx11_sr_delivered = false;
       Check(native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::DLAA,
           "the next unclaimed application image can use the same-size edit");
       const auto fg_activity = stream.standalone_sr_activity.size();

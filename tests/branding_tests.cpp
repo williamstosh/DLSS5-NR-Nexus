@@ -266,7 +266,6 @@ int main() {
       "Game upscaling",
       "Output size controlled by the game",
       "Present cannot lower the game's rendering resolution.",
-      "Temporal pass unconfirmed",
       "No lower-resolution input",
       "VSR uses this output.",
       "Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.",

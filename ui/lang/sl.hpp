@@ -180,7 +180,6 @@ inline constexpr Translation kSl[] = {
     {"Game upscaling", "Povečava ločljivosti v igri"},
     {"Output size controlled by the game", "Igra določa izhodno velikost"},
     {"Present cannot lower the game's rendering resolution.", "Ob prikazu ni mogoče znižati notranje ločljivosti izrisa igre."},
-    {"Temporal pass unconfirmed", "Časovni prehod ni potrjen"},
     {"No lower-resolution input", "Ni vhoda z nižjo ločljivostjo"},
     {"VSR uses this output.", "VSR uporablja ta izhod."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Uporabite povečavo ločljivosti iz igre ali moda, zamenjajte preverjeni prehod TAA igre ali obdelajte končno sliko, če je to podprto."},

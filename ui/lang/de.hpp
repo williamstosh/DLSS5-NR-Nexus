@@ -180,7 +180,6 @@ inline constexpr Translation kDe[] = {
     {"Game upscaling", "Hochskalierung im Spiel"},
     {"Output size controlled by the game", "Spiel bestimmt die Ausgabegröße"},
     {"Present cannot lower the game's rendering resolution.", "Bei der Ausgabe lässt sich die interne Renderauflösung des Spiels nicht senken."},
-    {"Temporal pass unconfirmed", "Temporaler Durchgang unbestätigt"},
     {"No lower-resolution input", "Keine Eingabe mit geringerer Auflösung"},
     {"VSR uses this output.", "VSR verwendet diese Ausgabe."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Nutze die Hochskalierung des Spiels oder einer Mod, ersetze einen geprüften TAA-Durchgang des Spiels oder verarbeite das fertige Bild, sofern unterstützt."},

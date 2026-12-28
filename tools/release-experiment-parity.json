@@ -259,7 +259,7 @@
       "consumer": "The SR adapter evaluates private textures. A direct write or an exclusive conditional dispatch owns the output and history.",
       "success": "Count a committed write only after direct delivery or a valid conditional receipt. The WARP test uses mock SR and checks actual output bytes.",
       "refusal": "An incompatible layout, stale generation, incomplete dispatch, prior upstream evaluation or failed private evaluation cannot authorize replacement.",
-      "fallback": "Leave the original dispatch in place on refusal. A conditional handoff can select the original shader and must report that outcome.",
+      "fallback": "Keep the original game dispatch on refusal. Without an upstream SR delivery to this image, Present SR stays available even if the game kept TAA.",
       "sources": [
         ["dlssnr.hpp", "scene_feed::dx11::SetObserver(sr::scene_dx11::OnPass, sr::scene_dx11::SHADER_CRC32, sr::scene_dx11::TAAU_SHADER_CRC32, true);"],
         ["dlssnr.hpp", "reshade::register_event<reshade::addon_event::dispatch>(scene_feed::dx11::OnDispatch);"],
@@ -268,6 +268,7 @@
         ["sr/scene_dx11.hpp", "const bool requested = takeover && needs_motion && dispatch && retire && enabled.load(std::memory_order_relaxed);"],
         ["temporal_window.hpp", "const auto receipt = sr::scene_dx11::Poll(context, output.generation);"],
         ["temporal_window.hpp", "if (!receipt->valid || receipt->display_rejected) continue;"],
+        ["temporal_window.hpp", "stream.dx11_sr_delivered |= committed;"],
         ["temporal_window.hpp", "complete(saved ? saved->Dx11Fields() : PresentGuideSet::NrFields{});"],
         ["temporal_window.hpp", "complete(saved && saved->dx11_full_sr_output ? saved->Dx11NormalizedFields() : PresentGuideSet::NrFields{});"],
         ["temporal_window.hpp", "discover_depth = need_depth && !competing;"],

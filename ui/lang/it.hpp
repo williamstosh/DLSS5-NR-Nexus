@@ -180,7 +180,6 @@ inline constexpr Translation kIt[] = {
     {"Game upscaling", "Upscaling del gioco"},
     {"Output size controlled by the game", "Dimensioni di uscita gestite dal gioco"},
     {"Present cannot lower the game's rendering resolution.", "In fase di presentazione non è possibile ridurre la risoluzione di rendering interna del gioco."},
-    {"Temporal pass unconfirmed", "Passaggio temporale non confermato"},
     {"No lower-resolution input", "Nessun ingresso a risoluzione inferiore"},
     {"VSR uses this output.", "VSR usa questa uscita."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Usa l’upscaling del gioco o di una mod, sostituisci un passaggio TAA verificato del gioco o elabora l’immagine finale se supportato."},

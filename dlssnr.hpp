@@ -39729,7 +39729,6 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
               detail, sample.size, false, 0, 0, sample.rr_generation != 0, true};
     }
     if (upstream) return {"Game or mod", "Waiting for evidence"};
-    if (stream->present_sr == PresentSrChoice::GAME_TEMPORAL) return {"Temporal pass unconfirmed"};
   }
   if (vulkan) {
     const std::string_view reason = vulkan->status.reason ? vulkan->status.reason : "";

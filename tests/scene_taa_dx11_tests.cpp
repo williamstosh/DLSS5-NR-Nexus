@@ -706,6 +706,12 @@ void CheckCurrentMotion(ID3D11DeviceContext* context) {
   scene::Reset();
 }
 
+scene::feed::discovery::DisplayProof DisplayOf(const scene::feed::Pass& pass) {
+  return {.frame = pass.frame, .pass_index = pass.index, .shader_generation = pass.shader.generation, .layout = pass.graph.layout,
+          .color_id = pass.inputs[pass.graph.color].id, .history_id = pass.inputs[pass.graph.history].id,
+          .output_id = pass.outputs[0].id, .confirmed = true};
+}
+
 // Exercise the real owner and its single-consumption GPU ticket. The shader
 // has no game-specific identity. Independent motion in two bands disambiguates
 // a row reflection from a sign change. All samples initially have game MV.
@@ -770,6 +776,10 @@ void CheckAuditedMotion(ID3D11DeviceContext* context) {
     scene::OnPresent(context, pass.frame.sequence - 1, pass.frame.epoch, true, true, Evaluate, Retire,
                      {}, 0, false, nullptr, {}, needs_motion);
     Check(!scene::OnPass(context, pass, resources) && calls == original_calls, "generic evidence preserves original TAA");
+    Check(scene::QualifyDisplay(context, pass.frame.sequence, pass.frame.epoch, {}, DisplayOf(pass))
+              != scene::DisplayStatus::UNRELATED
+          && !scene::TemporalActivity(context, pass.frame.sequence, pass.frame.epoch, {}),
+          "motion learning and guide delivery leave Present SR available");
     if (immediate) {
       auto fields = scene::Read(context, pass.frame.sequence, pass.frame.epoch);
       Check(fields && fields->motion && fields->discovered_motion && fields->coverage,
@@ -820,12 +830,6 @@ void CheckAuditedMotion(ID3D11DeviceContext* context) {
   std::puts("PASS DX11 graph, motion convention, full coverage, sparse rejection and recovery");
 }
 
-scene::feed::discovery::DisplayProof DisplayOf(const scene::feed::Pass& pass) {
-  return {.frame = pass.frame, .pass_index = pass.index, .shader_generation = pass.shader.generation, .layout = pass.graph.layout,
-          .color_id = pass.inputs[pass.graph.color].id, .history_id = pass.inputs[pass.graph.history].id,
-          .output_id = pass.outputs[0].id, .confirmed = true};
-}
-
 void CheckDisplayProof(ID3D11DeviceContext* context) {
   using Status = scene::DisplayStatus;
   scene::ue4::test::Fixture source;
@@ -847,11 +851,11 @@ void CheckDisplayProof(ID3D11DeviceContext* context) {
       continue;
     }
     bool continuous = false;
-    Check(status == Status::READY && scene::Read(context, frame.sequence, frame.epoch, nullptr, &continuous)
+    bool delivered = true;
+    Check(status == Status::READY && scene::Read(context, frame.sequence, frame.epoch, &delivered, &continuous)
           && continuous == (n == 2 || n == 5), "display rejection must reseed adjacent history");
-    Check(scene::TemporalActivity(context, frame.sequence, frame.epoch, {})
-          && !scene::TemporalActivity(context, frame.sequence + 1, frame.epoch, {}),
-          "verified game TAA blocks Present SR only for the matching application frame");
+    Check(!delivered && !scene::TemporalActivity(context, frame.sequence, frame.epoch, {}),
+          "displayed game TAA does not deliver SR");
   }
   scene::Reset();
   source = {};
@@ -859,8 +863,8 @@ void CheckDisplayProof(ID3D11DeviceContext* context) {
   scene::OnPresent(context, pass.frame.sequence - 1, pass.frame.epoch, true, false, nullptr, nullptr);
   Check(!scene::OnPass(context, pass, source.resources)
         && scene::QualifyDisplay(context, pass.frame.sequence, pass.frame.epoch, {}, {}) == Status::READY
-        && scene::TemporalActivity(context, pass.frame.sequence, pass.frame.epoch, {}),
-        "known permutation keeps its independent validation");
+        && !scene::TemporalActivity(context, pass.frame.sequence, pass.frame.epoch, {}),
+        "a known game pass can deliver guides without delivering SR");
   Check(source.Advance(.5f), "advance to an unrelated cropped pass");
   const float origin = 1.f;
   std::memcpy(source.resources.globals.data() + 24 * 16, &origin, sizeof(origin));
@@ -956,18 +960,21 @@ int main() try {
   cropped(3);
   pass.index = 1;
   Check(calls == 1 && reset && private_request
-        && scene::Read(immediate.Get(), 3, 1, &delivered, &continuous) && delivered && continuous,
-        "isolated DLAA request and initial reset");
+        && scene::QualifyDisplay(immediate.Get(), 3, 1, {}, {}) == scene::DisplayStatus::READY
+        && scene::Read(immediate.Get(), 3, 1, &delivered, &continuous) && delivered && continuous
+        && !scene::Poll(immediate.Get(), 1), "direct DLAA delivery needs no GPU receipt");
   advance();
   next_result = sr::DispatchResult::FAILED;
   observe(false);
   Check(calls == 2 && !reset && private_request
-        && scene::Read(immediate.Get(), 4, 1, &delivered, &continuous) && !delivered && continuous,
+        && scene::Read(immediate.Get(), 4, 1, &delivered, &continuous) && !delivered && continuous
+        && !scene::TemporalActivity(immediate.Get(), 4, 1, {}),
         "failed SDK writes stay private while the guides remain continuous");
   advance();
   next_result = sr::DispatchResult::BYPASS;
   observe(false);
-  Check(calls == 3 && reset, "reset after failed dispatch");
+  Check(calls == 3 && reset && scene::Read(immediate.Get(), 5, 1, &delivered) && !delivered
+        && !scene::TemporalActivity(immediate.Get(), 5, 1, {}), "bypass preserves the reset without claiming SR");
   advance();
   next_result = sr::DispatchResult::SUCCESS;
   observe(true);
@@ -1281,6 +1288,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
   scoped_present();
   scene::ObserveUpstream(immediate.Get(), sr::Source::NATIVE, resources.inputs[0].Get());
   Check(scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, output)
+        && !scene::TemporalActivity(immediate.Get(), pass.frame.sequence + 1, pass.frame.epoch, output)
+        && !scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch + 1, output)
         && !scene::TemporalActivity(other.Get(), pass.frame.sequence, pass.frame.epoch, output)
         && !scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
         "SDK activity belongs to the current output and immediate context");
@@ -1288,7 +1297,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
   Check(read() && !delivered && continuous && calls == 27, "native SR wins, missing guides still decoded");
   scoped_present();
   observe(false);
-  Check(calls == 27, "last application interval guards providers that run after TAA");
+  Check(calls == 27 && !scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, output),
+        "the previous provider interval protects takeover without claiming the current Present");
   scoped_present();
   observe(true);
   Check(calls == 28 && reset, "stopped upstream expires and resets SR history");
@@ -1349,8 +1359,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
     discovery_gate::SetEnabled(true);
     advance();
     observe(false);
-    Check(read() && !continuous && scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
-          "known game TAA is active while history is still warming");
+    Check(read() && !continuous && !delivered
+          && !scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
+          "known game TAA leaves Present SR available while history warms");
     advance();
     toggle_during_evaluate = true;
     observe(false);
@@ -1469,8 +1480,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
     const auto mismatch = read();
     Check(mismatch && mismatch->color_size_rejected && !mismatch->color && mismatch->depth
               && !delivered && calls == start + 4 && !scene::Poll(immediate.Get(), pass.frame.epoch)
-              && scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
-          "a different input size keeps the game pass, skips private SR and retains compatible depth");
+              && !scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
+          "a different input size keeps game TAA and depth without claiming SR");
     sr::requested_mode = 0;
     step(unreal);
     observe(false);
@@ -1528,15 +1539,17 @@ void main(uint3 tid : SV_DispatchThreadID) {
     Check(scene::OnPass(immediate.Get(), pass, resources), "conditional game writer was not submitted");
     Check(scene::QualifyDisplay(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}, DisplayOf(pass))
               == scene::DisplayStatus::READY
-          && scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
-          "the confirmed output blocks a second SR edit while the GPU chooses its writer");
+          && !scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
+          "a pending conditional writer cannot claim an SR delivery");
     immediate->CopyResource(readback.Get(), resources.outputs[0].Get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     Check(SUCCEEDED(immediate->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "finish original packed TAA");
     immediate->Unmap(readback.Get(), 0);
     receipt(pass.frame.sequence, false);
     const auto rejected = read();
-    Check(rejected && rejected->depth && !rejected->motion, "GPU phase mismatch must retain only the valid depth");
+    Check(rejected && rejected->depth && !rejected->motion && !delivered
+          && !scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
+          "a GPU rejection retains valid depth without claiming SR");
     step(true, 2.f);
     observe(false);
     Check(!read() && calls == start + 2, "unverified filter must leave native TAA alone");

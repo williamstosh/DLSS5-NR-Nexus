@@ -180,7 +180,6 @@ inline constexpr Translation kFr[] = {
     {"Game upscaling", "Mise à l’échelle du jeu"},
     {"Output size controlled by the game", "Taille de sortie contrôlée par le jeu"},
     {"Present cannot lower the game's rendering resolution.", "La présentation ne peut pas réduire la résolution de rendu interne du jeu."},
-    {"Temporal pass unconfirmed", "Passe temporelle non confirmée"},
     {"No lower-resolution input", "Aucune entrée de résolution inférieure"},
     {"VSR uses this output.", "VSR utilise cette sortie."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Utilisez la mise à l’échelle du jeu ou d’un mod, remplacez une passe TAA vérifiée du jeu ou traitez l’image finale si cette option est prise en charge."},

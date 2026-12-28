@@ -109,7 +109,7 @@ struct Window {
   FgOwnerFn fg_owner = nullptr;
   int64_t started_ns = 0, upstream_ns = 0;
   bool blocked = false, needs_fields = false, needs_motion = false;
-  bool seen = false, temporal_activity = false;
+  bool seen = false;
   DispatchFnDx11 dispatch = nullptr;
   RetireFn retire = nullptr;
   Stream* stream = nullptr;
@@ -135,7 +135,6 @@ inline void Reset() noexcept {
     std::unique_lock lock(window.mutex);
     ++window.generation;
     window.context = nullptr;
-    window.temporal_activity = false;
     window.counts.audit_active = false;
     window.counts.engine = {};
     window.dispatch = nullptr;
@@ -182,7 +181,6 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
   window.counts.engine = engine;
   ++window.generation;
   window.scene_generation = scene_generation;
-  window.temporal_activity = false;
   window.context = context;
   window.sequence = sequence + 1;
   window.epoch = epoch;
@@ -213,14 +211,14 @@ inline void ObserveUpstream(const ID3D11DeviceContext* native, Source source, ID
   window.upstream_ns = now;
 }
 
-// The presenting fallback must not run a second temporal edit when the game
-// retained its own pass or an indirect write is still awaiting a receipt.
+// Only ObserveUpstream establishes an SDK delivery on this output. The
+// presenting owner obtains our own direct and GPU commits from Read and Poll.
 inline bool TemporalActivity(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
                              const output_framerate::OutputIdentity& output) noexcept {
   auto& window = internal::window;
   std::shared_lock lock(window.mutex);
   return context && window.context == context && window.sequence == sequence && window.epoch == epoch
-      && window.output == output && window.Current() && (window.temporal_activity || window.upstream_ns > window.started_ns);
+      && window.output == output && window.Current() && window.upstream_ns > window.started_ns;
 }
 
 enum class PairCamera { NONE, STREAMLINE };
@@ -264,23 +262,17 @@ inline DisplayStatus QualifyDisplay(ID3D11DeviceContext* context, uint64_t seque
   std::unique_lock lock(window.mutex);
   if (!context || !window.Current() || window.context != context || window.sequence != sequence || window.epoch != epoch
       || window.output != output) return DisplayStatus::UNRELATED;
-  const bool displayed = window.seen && proof.confirmed && proof.frame.sequence == sequence && proof.frame.epoch == epoch;
-  if (!window.seen || !window.stream) {
-    window.temporal_activity = displayed;
-    return DisplayStatus::UNAVAILABLE;
-  }
+  if (!window.seen || !window.stream) return DisplayStatus::UNAVAILABLE;
   auto& stream = *window.stream;
   const auto& fields = stream.fields;
   // An established UE4 permutation is independently certified at the pass.
   if (fields.frame.sequence == sequence && fields.frame.epoch == epoch
       && ((!stream.audit && !fields.layout) || proof.Matches(fields))) {
-    window.temporal_activity = true;
     return DisplayStatus::READY;
   }
-  // The final graph can confirm game TAA without a usable motion sample.
-  // A displaced pass cannot claim this display, even after GPU completion.
-  window.temporal_activity = displayed && stream.audit && !fields.frame.sequence;
-  if (window.temporal_activity) return DisplayStatus::UNAVAILABLE;
+  // Preserve learning for a displayed pass still awaiting usable guides.
+  if (stream.audit && !fields.frame.sequence && proof.confirmed && proof.frame.sequence == sequence
+      && proof.frame.epoch == epoch) return DisplayStatus::UNAVAILABLE;
   stream.receipts.RejectDisplay(sequence, epoch);
   stream.reset = true;
   stream.continuous = stream.motion_pending = false;
@@ -499,7 +491,6 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     if (window.seen && other_view(window.stream)) return false;
     stream.reset(std::exchange(window.stream, nullptr));
     if (window.seen) {
-      window.temporal_activity = false;
       ++window.counts.ambiguous;
       ++window.generation;
       return false;
@@ -796,8 +787,6 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       }
     }
     if (window.generation == generation && window.Current()) {
-      // Only the validated UE4 permutation is independent of the final graph.
-      window.temporal_activity = known;
       window.stream = stream.release();
     }
   }

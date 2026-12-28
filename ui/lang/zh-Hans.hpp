@@ -180,7 +180,6 @@ inline constexpr Translation kZhHans[] = {
     {"Game upscaling", "游戏内超分"},
     {"Output size controlled by the game", "由游戏控制输出尺寸"},
     {"Present cannot lower the game's rendering resolution.", "Present 无法降低游戏的内部渲染分辨率。"},
-    {"Temporal pass unconfirmed", "时域处理尚未确认"},
     {"No lower-resolution input", "没有更低分辨率的输入"},
     {"VSR uses this output.", "VSR 正在使用此输出。"},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "使用游戏或模组的超分功能，替换已验证的游戏 TAA 渲染阶段，或在支持时处理最终画面。"},

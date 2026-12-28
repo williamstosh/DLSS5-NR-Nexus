@@ -549,13 +549,14 @@ inline bool HasPresentSrActivity(const PresentStream& stream, bool d3d11,
   return selected != nullptr;
 }
 
-// Decide before producing shared guides. A retained game pass can require
-// skipping the color edit even when it supplied no readable motion or depth.
+// Delivery belongs to the current image. A retained TAA pass or usable
+// guide texture does not by itself establish an SR write.
 inline PresentSrChoice ChoosePresentSr(const PresentStream& stream, bool d3d11, bool color_access,
                                        IUnknown* color = nullptr, IUnknown* context11 = nullptr,
                                        const PresentGuideSet** matched = nullptr) {
-  if (HasPresentSrActivity(stream, d3d11, color, context11, matched)) return PresentSrChoice::GAME_SR;
-  if (stream.temporal_activity) return PresentSrChoice::GAME_TEMPORAL;
+  if ((d3d11 && stream.dx11_sr_delivered) || HasPresentSrActivity(stream, d3d11, color, context11, matched)) {
+    return PresentSrChoice::GAME_SR;
+  }
   if (!color_access) return PresentSrChoice::COLOR_UNAVAILABLE;
   return PresentSrChoice::DLAA;
 }
@@ -1466,7 +1467,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       if (advanced) ++stream.present_work.sdk_base;
     }
 #endif
-    stream.temporal_activity = false;
+    stream.dx11_sr_delivered = false;
     stream.nr_scene_view = false;
     stream.present_sr_attempt = 0;
     stream.present_sr = PresentSrChoice::OFF;
@@ -1819,7 +1820,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool scene_requested = demand.Any();
     const PresentGuideSet* selected_sr = nullptr;
     const auto select_present_sr = [&](bool eligible) {
-      if (!dlaa_consumer && !(ordinary_sr && stream.temporal_activity)) return;
+      if (!dlaa_consumer && !(ordinary_sr && stream.dx11_sr_delivered)) return;
       const auto attempt = CurrentOrdinaryPresentAttempt(swapchain);
       const auto owner = ordinary_present_attempts.find(swapchain);
       const bool full = dlaa_consumer && eligible && module && !foreign && !external_native && !stream.temporal_source_pending
@@ -1843,7 +1844,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       auto& dlaa = stream.dlaa;
       dlaa.status = {.result = native_dlaa::Result::UNSUPPORTED, .reason = "output_has_no_color_access"};
       if (stream.present_sr == PresentSrChoice::GAME_SR) dlaa.status.reason = "upstream_sr";
-      if (stream.present_sr == PresentSrChoice::GAME_TEMPORAL) dlaa.status.reason = "upstream_temporal";
       RetirePresentSrEdit(stream);
     };
     const auto observe_scene = [&](const temporal_guides::Frame* application) {
@@ -1921,7 +1921,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               if (competing) proof.confirmed = false;
               const auto display = sr::scene_dx11::QualifyDisplay(
                   context, stream.application_sequence, output.generation, output, proof);
-              stream.temporal_activity = sr::scene_dx11::TemporalActivity(
+              stream.dx11_sr_delivered = sr::scene_dx11::TemporalActivity(
                   context, stream.application_sequence, output.generation, output);
               auto fields = display == sr::scene_dx11::DisplayStatus::READY
                   ? sr::scene_dx11::Read(context, stream.application_sequence, output.generation, &committed, &continuous)
@@ -1948,6 +1948,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                      scene_feed::Source::NONE, scene_feed::Source::NONE);
                 }
               }
+              stream.dx11_sr_delivered |= committed;
               if (fields && scene_feed::Enabled() && discovery_generation == scene_feed::Generation()
                   && SceneFieldsMatchDx11(*fields, output.generation, stream.application_sequence,
                                           application->region.width, application->region.height)) {

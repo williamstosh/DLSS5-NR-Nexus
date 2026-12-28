@@ -887,7 +887,7 @@ struct OrdinaryRecordingFace {
 
 // A choice belongs to this application turn. It is not a receipt for a
 // successful feature evaluation or for the physical Present.
-enum class PresentSrChoice : uint8_t { OFF, UNSUPPORTED_RATIO, GAME_SR, GAME_TEMPORAL, COLOR_UNAVAILABLE, DLAA };
+enum class PresentSrChoice : uint8_t { OFF, UNSUPPORTED_RATIO, GAME_SR, COLOR_UNAVAILABLE, DLAA };
 
 // The Bridge publishes one optional depth offer for the application
 // Present. Keep the key and copied camera data, never a borrowed image.
@@ -964,7 +964,7 @@ struct PresentStream {
   bool scene_observing = false;
   bool scene_active = false;
   uint64_t scene_generation = scene_feed::Generation();
-  bool temporal_activity = false;
+  bool dx11_sr_delivered = false;
   bool nr_scene_view = false;
   PresentSrChoice present_sr = PresentSrChoice::OFF;
   uint64_t present_sr_attempt = 0;

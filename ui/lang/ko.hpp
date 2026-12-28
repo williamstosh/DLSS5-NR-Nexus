@@ -180,7 +180,6 @@ inline constexpr Translation kKo[] = {
     {"Game upscaling", "게임 내 업스케일링"},
     {"Output size controlled by the game", "게임에서 출력 크기 제어"},
     {"Present cannot lower the game's rendering resolution.", "표시 시점에는 게임의 내부 렌더링 해상도를 낮출 수 없습니다."},
-    {"Temporal pass unconfirmed", "시간적 처리 패스 미확인"},
     {"No lower-resolution input", "더 낮은 해상도의 입력 없음"},
     {"VSR uses this output.", "VSR이 이 출력을 사용 중입니다."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "게임이나 모드의 업스케일링을 사용하거나 검증된 게임 TAA 패스를 대체합니다. 지원되는 경우 최종 이미지를 처리할 수도 있습니다."},

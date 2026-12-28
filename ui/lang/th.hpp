@@ -180,7 +180,6 @@ inline constexpr Translation kTh[] = {
     {"Game upscaling", "การเพิ่มความละเอียดในเกม"},
     {"Output size controlled by the game", "เกมควบคุมขนาดเอาต์พุต"},
     {"Present cannot lower the game's rendering resolution.", "ขั้นตอนการแสดงผลไม่สามารถลดความละเอียดในการเรนเดอร์ภายในเกมได้"},
-    {"Temporal pass unconfirmed", "ยังไม่ยืนยันขั้นตอนการประมวลผลเชิงเวลา"},
     {"No lower-resolution input", "ไม่มีอินพุตที่มีความละเอียดต่ำกว่า"},
     {"VSR uses this output.", "VSR กำลังใช้เอาต์พุตนี้"},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "ใช้การเพิ่มความละเอียดของเกมหรือม็อด แทนที่ขั้นตอน TAA ของเกมที่ผ่านการตรวจสอบแล้ว หรือประมวลผลภาพสุดท้ายหากรองรับ"},

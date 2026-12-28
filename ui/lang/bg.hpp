@@ -180,7 +180,6 @@ inline constexpr Translation kBg[] = {
     {"Game upscaling", "Мащабиране в играта"},
     {"Output size controlled by the game", "Играта определя изходния размер"},
     {"Present cannot lower the game's rendering resolution.", "При извеждане не може да се намали вътрешната разделителна способност на рендиране на играта."},
-    {"Temporal pass unconfirmed", "Времевият проход не е потвърден"},
     {"No lower-resolution input", "Няма вход с по-ниска разделителна способност"},
     {"VSR uses this output.", "VSR използва този изход."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Използвайте мащабирането на играта или мод, заменете проверен TAA проход на играта или обработете крайното изображение, ако се поддържа."},
