@@ -8,11 +8,10 @@
 
 // Included inside dlss5::internal, after the shared SR dispatcher. Never
 // rediscover the work performed inside a game SDK call or our own evaluation.
-inline bool EmbeddedFsr2Requested(bool output_only) {
-  if ((!output_only && !scene_feed::Enabled()) || !hooks_enabled.load(std::memory_order_acquire)
+inline bool EmbeddedFsr2Requested() {
+  if (!scene_feed::Enabled() || !hooks_enabled.load(std::memory_order_acquire)
       || sr::ProviderCallScope::inside || sr::SourceScope::current || SuppressCommandStateObservation()
       || shutting_down.load(std::memory_order_acquire) || bridge::IsCarrierProcess()) return false;
-  if (output_only) return PresentSrRequested();
   return sr::enabled.load(std::memory_order_relaxed) || OriginalGuidesRequested12() != 0;
 }
 

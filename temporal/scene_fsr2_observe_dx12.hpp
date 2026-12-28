@@ -60,7 +60,6 @@ inline void DestroyLayout(api::device* host, api::pipeline_layout layout) {
 
 struct Shader {
   ::scene_feed::shader_threads::Group threads;
-  bind::Place final_uav;
   bool reflected = false;
   uint32_t count = 0;
   std::array<bind::ShaderRegisters, 64> ranges;
@@ -125,9 +124,6 @@ struct Recording {
   std::vector<Transition> transitions;
   uint64_t generation = 0, serial = 0;
   bool predicated = false, observing = false;
-  // A hint across resets, never a receipt. Only the PSO and UAV bound
-  // during this dispatch can identify a returning game writer.
-  uint32_t final_x = 0, final_y = 0;
 
   void Reset() {
     built.Reset();
@@ -271,10 +267,9 @@ struct Gather {
   bool unknown_writes = false;
   uint64_t heap_gpu = 0, heap_cpu = 0;
   uint32_t heap_size = 0, stride = 0;
-  bind::Place target_slot;
 
   void Read(const Device& owner, const ComputeStateFields& state, const Shader& shader,
-            const bind::RootLayout& layout, bool output_only) {
+            const bind::RootLayout& layout) {
     const auto constant = [&](uint64_t address, uint64_t size) {
       if (!address || source_count == sources.size()) return;
       sources[source_count++] = {.address = address, .bytes = size};
@@ -324,17 +319,12 @@ struct Gather {
         else unknown_writes |= write;
       };
       if (write) {
-        target_slot = slot;
         binding.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         append(writes, write_count);
       } else {
         append(reads, read_count);
       }
     };
-    if (output_only) {
-      place(bind::Register::eWrite, shader.final_uav, true);
-      return;
-    }
     constexpr uint32_t RANGE_CAP = 16;
     if (shader.reflected) {
       for (const auto& range : std::span(shader.ranges).first(shader.count)) {
@@ -365,8 +355,7 @@ struct Gather {
 
 inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32_t z) {
   if (!commands || !x || !y || !z || commands->get_device()->get_api() != api::device_api::d3d12) return false;
-  const bool output_only = !scene_feed::Enabled();
-  if ((output_only && z != 1) || !EmbeddedFsr2Requested(output_only)) return false;
+  if (!EmbeddedFsr2Requested()) return false;
   const CallbackScope callback;
   if (!callback) return false;
   bool replaced = false;
@@ -374,48 +363,48 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(commands->get_native());
     auto* recording = Find(list);
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (!output_only) diagnostics::dispatches.fetch_add(1, std::memory_order_relaxed);
+    diagnostics::dispatches.fetch_add(1, std::memory_order_relaxed);
 #endif
-    if (!recording || (output_only && (recording->final_x != x || recording->final_y != y))) return;
+    if (!recording) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (!output_only) diagnostics::listed.fetch_add(1, std::memory_order_relaxed);
+    diagnostics::listed.fetch_add(1, std::memory_order_relaxed);
 #endif
     const auto owner = Owner(commands->get_device());
     if (!owner) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (!output_only) diagnostics::owned.fetch_add(1, std::memory_order_relaxed);
+    diagnostics::owned.fetch_add(1, std::memory_order_relaxed);
 #endif
     if (!recording->observing) {
       Arm(list);
       if (!recording->observing) return;
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (!output_only) diagnostics::armed.fetch_add(1, std::memory_order_relaxed);
+    diagnostics::armed.fetch_add(1, std::memory_order_relaxed);
 #endif
     // A second window can present in the middle of this recording.
     // Only reset/re-record or a provider change ends this list's chain.
     const auto generation = scene_feed::Generation();
     if (recording->generation != generation) {
       recording->built.Reset();
+      recording->transitions.clear();
       recording->final_image = nullptr;
     }
     recording->generation = generation;
     if (recording->predicated || (z != 1 && !recording->built.Active() && !recording->final_image)) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (!output_only) diagnostics::eligible.fetch_add(1, std::memory_order_relaxed);
+    diagnostics::eligible.fetch_add(1, std::memory_order_relaxed);
 #endif
     const auto observe = [&](const ComputeStateFields& state) {
 #if defined(NR_NEXUS_DEV_CONTROL)
-      if (!output_only) diagnostics::shadows.fetch_add(1, std::memory_order_relaxed);
+      diagnostics::shadows.fetch_add(1, std::memory_order_relaxed);
 #endif
       if (!state.pipeline_state || !state.compute_root_signature) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
-      if (!output_only) diagnostics::rooted.fetch_add(1, std::memory_order_relaxed);
+      diagnostics::rooted.fetch_add(1, std::memory_order_relaxed);
 #endif
       Shader shader{};
       UINT bytes = sizeof(shader);
       if (FAILED(state.pipeline_state->GetPrivateData(kShader, &bytes, &shader))) shader = {};
-      if (output_only && !shader.final_uav.table) return;
       Gather pass;
       for (UINT i = 0; i < state.heap_count; ++i) {
         auto* heap = state.heaps[i];
@@ -429,21 +418,13 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
       }
       if (!pass.heap_size) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
-      if (!output_only) diagnostics::heaps.fetch_add(1, std::memory_order_relaxed);
+      diagnostics::heaps.fetch_add(1, std::memory_order_relaxed);
 #endif
       {
         std::shared_lock lock(owner->mutex);
         const auto layout = owner->scene_layouts.find(state.compute_root_signature);
         if (layout == owner->scene_layouts.end()) return;
-        pass.Read(*owner, state, shader, layout->second, output_only);
-      }
-      if (output_only) {
-        // Scene Feed is off. No input reads, candidate search, constants or
-        // takeover. Report the game's known writer to ordinary Present SR.
-        if (pass.write_count == 1 && pass.writes[0].whole) {
-          ObserveKnownTemporalOutput12(list, pass.writes[0].resource);
-        }
-        return;
+        pass.Read(*owner, state, shader, layout->second);
       }
       // An unrelated write loses the old output association. A pass
       // that reads it in place is still processing that same image.
@@ -484,14 +465,6 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
       if (match) diagnostics::matches.fetch_add(1, std::memory_order_relaxed);
 #endif
       if (!match) return;
-      recording->final_x = x;
-      recording->final_y = y;
-      if (pass.target_slot.table && (!shader.final_uav.table || shader.final_uav.parameter != pass.target_slot.parameter
-                                   || shader.final_uav.offset != pass.target_slot.offset)) {
-        shader.final_uav = pass.target_slot;
-        const auto size = offsetof(Shader, ranges) + shader.count * sizeof(bind::ShaderRegisters);
-        state.pipeline_state->SetPrivateData(kShader, static_cast<UINT>(size), &shader);
-      }
       for (auto* image : {&match->color, &match->motion, &match->depth, &match->accumulated, &match->output}) {
         if (image->resource) recording->Resolve(image);
       }
@@ -510,7 +483,7 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (replaced) diagnostics::replacements.fetch_add(1, std::memory_order_relaxed);
 #endif
-      recording->final_image = match->output.resource;
+      if (replaced) recording->final_image = match->output.resource;
     };
     if (list_state_mode.load(std::memory_order_relaxed) == kListStateObjectAttached) {
       Microsoft::WRL::ComPtr<ListStateObject> object;

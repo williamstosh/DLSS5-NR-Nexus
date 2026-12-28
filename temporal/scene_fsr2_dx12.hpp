@@ -99,30 +99,6 @@ struct Match {
   std::optional<bool> reversed;
 };
 
-// Only allocation identities survive a Scene Feed toggle. They have no
-// resource ownership, timing, motion, depth or authority over another output.
-template <size_t Slots>
-struct OutputHistory {
-  uint64_t output = 0;
-  std::array<uint64_t, Slots> allocations{};
-  size_t next = 0;
-
-  bool Matches(uint64_t generation, uint64_t allocation) const noexcept {
-    return generation && generation == output && allocation
-        && std::find(allocations.begin(), allocations.end(), allocation) != allocations.end();
-  }
-
-  void Remember(uint64_t generation, uint64_t allocation) noexcept {
-    if (!generation || !allocation || Matches(generation, allocation)) return;
-    if (generation != output) {
-      *this = {};
-      output = generation;
-    }
-    allocations[next] = allocation;
-    next = (next + 1) % Slots;
-  }
-};
-
 // A standard FSR counter belongs to the temporal pass. A custom layout
 // may have only an associated application-output sequence, or no clock yet.
 struct History {

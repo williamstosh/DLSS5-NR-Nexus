@@ -1188,7 +1188,6 @@ struct PresentStream {
   // Retain the latest call for diagnostics and later frame matching. Only
   // a match to this output can veto another temporal pass.
   StandaloneSrActivity present_sr_activity;
-  scene_feed::fsr2_dx12::OutputHistory<temporal_backend::RING_SIZE> temporal_writers;
   PendingNativeOutput12 pending_native12;
   NativeOutput12 last_native12;
   PendingNativeOutput12 deferred_view12;
@@ -3137,29 +3136,6 @@ inline void ObservePresentSrActivity(StandaloneSrObservation observation, const 
   }
 }
 
-// Remembering an output alone cannot veto a Present pass. This callback
-// runs only on the game's actual final dispatch to its current bound UAV.
-inline void ObserveKnownTemporalOutput12(ID3D12GraphicsCommandList* list, ID3D12Resource* target) {
-  uint64_t allocation = 0;
-  UINT bytes = sizeof(allocation);
-  if (!target || FAILED(target->GetPrivateData(kAdaptiveOutputIdentityGuid, &bytes, &allocation))
-      || !allocation || bytes != sizeof(allocation)) return;
-  std::optional<RuntimeLock> lock;
-  if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
-  for (const auto& [_, stream] : present_streams) {
-    const auto output = stream.application_output;
-    if (!stream.temporal_writers.Matches(output.generation, allocation)) continue;
-    const auto physical = output_framerate::FindPresentColorOwnerForRoute(output);
-    if (!physical) continue;
-    const auto recording = submission::ObserveRecording(list);
-    if (!recording) return;
-    ObservePresentSrActivity({.configuration = configuration_generation.load(std::memory_order_relaxed),
-        .returned_ns = SteadyNowNs(), .source = sr::Source::TEMPORAL, .original_sdk = true,
-        .temporal_recording12 = recording}, reinterpret_cast<const void*>(output.device), physical, false, false);
-    return;
-  }
-}
-
 // FSR/XeSS completed in the original SDK. Its output can veto a duplicate
 // Present edit, but is not evidence of an NGX evaluation or a submission.
 template <typename Frame>
@@ -3175,7 +3151,6 @@ inline void ObserveProviderSrOutput(const Frame& frame, const void* device, bool
   if constexpr (std::is_same_v<Frame, sr::FrameDx12>) {
     if (observation.temporal_output12) {
       observation.temporal_recording12 = submission::ObserveRecording(frame.command_list);
-      observation.temporal_allocation12 = AdaptiveResourceGeneration(frame.output.resource);
     }
   }
   const auto color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.output.resource));

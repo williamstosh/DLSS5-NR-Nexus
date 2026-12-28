@@ -88,15 +88,6 @@ struct Recording {
 };
 
 void CheckRecognition() {
-  fsr::OutputHistory<2> outputs;
-  outputs.Remember(1, 9);
-  outputs.Remember(1, 10);
-  Check(outputs.Matches(1, 9) && outputs.Matches(1, 10)
-        && !outputs.Matches(2, 9) && !outputs.Matches(1, 11) && !outputs.Matches(1, 0),
-        "known FSR output is local to this rotation and live allocation");
-  outputs.Remember(2, 11);
-  Check(outputs.Matches(2, 11) && !outputs.Matches(2, 9) && !outputs.Matches(1, 9),
-        "output recreation forgets old FSR allocations");
   Recording list;
   std::array<float, 64> modern{};
   modern[0] = std::bit_cast<float>(1280u);

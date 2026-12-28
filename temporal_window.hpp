@@ -1998,7 +1998,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           && (embedded.MatchesOutput() || (selected_sr && selected_sr->contract.sr_binding.source == sr::Source::TEMPORAL
               && selected_sr->sr_recording == embedded.observation.temporal_recording12
               && selected_sr->sr_source.resource == embedded.observation.temporal_output12));
-      if (embedded_output) stream.temporal_writers.Remember(output.generation, embedded.observation.temporal_allocation12);
       const bool embedded_write = embedded_output && !embedded.observation.original_sdk;
       if (embedded_write) {
         demand.sr = true;

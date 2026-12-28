@@ -24742,7 +24742,6 @@ struct StandaloneSrObservation {
   sr::Source source = sr::Source::NATIVE;
   bool exact_output = false, original_sdk = false;
   uintptr_t temporal_output12 = 0;
-  uint64_t temporal_allocation12 = 0;
   std::shared_ptr<submission::RecordingStatus> temporal_recording12;
   uint64_t rr_generation = 0, sr_token = 0;
   sr::RrRequest rr_request;
@@ -25704,8 +25703,7 @@ inline bool RendererWritesCovered(ID3D12GraphicsCommandList* list);
 
 inline bool InstallCommandListStateHooks(ID3D12GraphicsCommandList* command_list);
 inline bool InstallPresentSourceHooks(ID3D12GraphicsCommandList* list);
-inline bool EmbeddedFsr2Requested(bool output_only = false);
-inline void ObserveKnownTemporalOutput12(ID3D12GraphicsCommandList* list, ID3D12Resource* target);
+inline bool EmbeddedFsr2Requested();
 inline bool OnEmbeddedFsr2(reshade::api::command_list* commands, const scene_feed::fsr2_dx12::Match& match);
 
 namespace embedded_fsr2 {
