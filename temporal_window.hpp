@@ -1807,7 +1807,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               if (competing) proof.confirmed = false;
               const auto display = sr::scene_dx11::QualifyDisplay(
                   context, stream.application_sequence, output.generation, output, proof);
-              stream.temporal_activity |= sr::scene_dx11::TemporalActivity(
+              stream.temporal_activity = sr::scene_dx11::TemporalActivity(
                   context, stream.application_sequence, output.generation, output);
               auto fields = display == sr::scene_dx11::DisplayStatus::READY
                   ? sr::scene_dx11::Read(context, stream.application_sequence, output.generation, &committed, &continuous)

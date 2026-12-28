@@ -462,6 +462,12 @@ void CheckAuditedMotion(ID3D11DeviceContext* context) {
   std::puts("PASS DX11 graph, motion convention, full coverage, sparse rejection and recovery");
 }
 
+scene::feed::discovery::DisplayProof DisplayOf(const scene::feed::Pass& pass) {
+  return {.frame = pass.frame, .pass_index = pass.index, .shader_generation = pass.shader.generation, .layout = pass.graph.layout,
+          .color_id = pass.inputs[pass.graph.color].id, .history_id = pass.inputs[pass.graph.history].id,
+          .output_id = pass.outputs[0].id, .confirmed = true};
+}
+
 void CheckDisplayProof(ID3D11DeviceContext* context) {
   using Status = scene::DisplayStatus;
   scene::ue4::test::Fixture source;
@@ -472,10 +478,7 @@ void CheckDisplayProof(ID3D11DeviceContext* context) {
     const auto& frame = pass.frame;
     scene::OnPresent(context, frame.sequence - 1, frame.epoch, true, false, nullptr, nullptr);
     Check(!scene::OnPass(context, pass, source.resources), "guide-only pass cannot replace TAA");
-    scene::feed::discovery::DisplayProof proof{
-        .frame = frame, .pass_index = pass.index, .shader_generation = pass.shader.generation, .layout = pass.graph.layout,
-        .color_id = pass.inputs[pass.graph.color].id, .history_id = pass.inputs[pass.graph.history].id,
-        .output_id = pass.outputs[0].id, .confirmed = true};
+    auto proof = DisplayOf(pass);
     Check(scene::QualifyDisplay(context, frame.sequence, frame.epoch, {.generation = frame.epoch + 1}, proof)
               == Status::UNRELATED, "another output cannot close or reset this stream");
     if (n == 3) ++proof.output_id;
@@ -497,8 +500,18 @@ void CheckDisplayProof(ID3D11DeviceContext* context) {
   Check(source.Setup(context), "create known pass");
   scene::OnPresent(context, pass.frame.sequence - 1, pass.frame.epoch, true, false, nullptr, nullptr);
   Check(!scene::OnPass(context, pass, source.resources)
-        && scene::QualifyDisplay(context, pass.frame.sequence, pass.frame.epoch, {}, {}) == Status::READY,
+        && scene::QualifyDisplay(context, pass.frame.sequence, pass.frame.epoch, {}, {}) == Status::READY
+        && scene::TemporalActivity(context, pass.frame.sequence, pass.frame.epoch, {}),
         "known permutation keeps its independent validation");
+  Check(source.Advance(.5f), "advance to an unrelated cropped pass");
+  const float origin = 1.f;
+  std::memcpy(source.resources.globals.data() + 24 * 16, &origin, sizeof(origin));
+  source.Bind();
+  scene::OnPresent(context, pass.frame.sequence - 1, pass.frame.epoch, true, false, nullptr, nullptr);
+  Check(scene::ue4::Matches(pass) && !scene::OnPass(context, pass, source.resources)
+        && scene::QualifyDisplay(context, pass.frame.sequence, pass.frame.epoch, {}, {}) == Status::UNAVAILABLE
+        && !scene::TemporalActivity(context, pass.frame.sequence, pass.frame.epoch, {}),
+        "an unrelated cropped pass with a known shader cannot suppress Present SR");
   scene::Reset();
 }
 
@@ -722,14 +735,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
   ranged->CSSetConstantBuffers1(2, 1, fixture.view.GetAddressOf(), &offset, &count);
   constexpr uint64_t GREEN = 0x3c000000ULL;
   const auto red = [&] { return pass.frame.sequence % 2 ? 0x3400ULL : 0x3800ULL; };
-  const auto receipt = [&](uint64_t sequence, bool accepted) {
+  const auto receipt = [&](uint64_t sequence, bool accepted, bool displaced = false) {
     // observe() has synchronized a downstream copy, including the event.
     Check(!scene::Poll(immediate.Get(), pass.frame.epoch + 1), "foreign epoch cannot take a receipt");
     const auto item = scene::Poll(immediate.Get(), pass.frame.epoch);
     Check(item && item->valid && item->epoch == pass.frame.epoch && item->sequence == sequence
           && item->render_width == render_width && item->render_height == render_height
           && item->output_width == desc.Width && item->output_height == desc.Height
-          && item->committed == accepted, "GPU decision belongs to the recorded frame");
+          && item->committed == accepted && item->display_rejected == displaced,
+          "GPU writer and final display are separate facts about the recorded frame");
   };
   fixture.UseGpuView();
   advance();
@@ -1091,6 +1105,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
     sr::requested_mode = static_cast<uint32_t>(target) + 1;
     step(unreal);
     observe(false);
+    Check(!scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {})
+          && scene::QualifyDisplay(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}, DisplayOf(pass))
+                 == scene::DisplayStatus::READY, "a size rejection alone cannot identify the displayed pass");
     const auto mismatch = read();
     Check(mismatch && mismatch->color_size_rejected && !mismatch->color && mismatch->depth
               && !delivered && calls == start + 4 && !scene::Poll(immediate.Get(), pass.frame.epoch)
@@ -1104,7 +1121,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
     step(unreal);
     observe(true, red());
     Check(reset && calls == start + 5, "following game size resumes takeover with fresh history");
-    receipt(pass.frame.sequence, true);
+    auto displaced = DisplayOf(pass);
+    ++displaced.output_id;
+    Check(scene::QualifyDisplay(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}, displaced)
+              == scene::DisplayStatus::UNAVAILABLE
+          && !scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
+          "a displaced conditional write cannot veto Present SR");
+    receipt(pass.frame.sequence, true, true);
+    Check(!scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
+          "a delayed writer receipt cannot reclaim the rejected display");
     scene::Reset();
   }
   CheckIndependentDepth(immediate.Get());
@@ -1142,8 +1167,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
     for (auto i : {30, 126}) std::memcpy(resources.view.data() + 16 * i, &conflicting, sizeof(conflicting));
     fixture.Bind();
     Check(scene::OnPass(immediate.Get(), pass, resources), "conditional game writer was not submitted");
-    Check(scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
-          "a pending GPU writer blocks a second SR edit without claiming delivery");
+    Check(scene::QualifyDisplay(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}, DisplayOf(pass))
+              == scene::DisplayStatus::READY
+          && scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
+          "the confirmed output blocks a second SR edit while the GPU chooses its writer");
     immediate->CopyResource(readback.Get(), resources.outputs[0].Get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     Check(SUCCEEDED(immediate->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "finish original packed TAA");

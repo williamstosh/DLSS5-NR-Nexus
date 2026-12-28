@@ -264,17 +264,23 @@ inline DisplayStatus QualifyDisplay(ID3D11DeviceContext* context, uint64_t seque
   std::unique_lock lock(window.mutex);
   if (!context || !window.Current() || window.context != context || window.sequence != sequence || window.epoch != epoch
       || window.output != output) return DisplayStatus::UNRELATED;
-  if (window.seen && proof.confirmed && proof.frame.sequence == sequence && proof.frame.epoch == epoch
-      && (!window.stream || !window.stream->fields.frame.sequence || proof.Matches(window.stream->fields))) {
-    window.temporal_activity = true;
+  const bool displayed = window.seen && proof.confirmed && proof.frame.sequence == sequence && proof.frame.epoch == epoch;
+  if (!window.seen || !window.stream) {
+    window.temporal_activity = displayed;
+    return DisplayStatus::UNAVAILABLE;
   }
-  if (!window.seen || !window.stream) return DisplayStatus::UNAVAILABLE;
   auto& stream = *window.stream;
   const auto& fields = stream.fields;
   // An established UE4 permutation is independently certified at the pass.
   if (fields.frame.sequence == sequence && fields.frame.epoch == epoch
-      && ((!stream.audit && !fields.layout) || proof.Matches(fields))) return DisplayStatus::READY;
-  if (stream.audit && !fields.frame.sequence && proof.confirmed) return DisplayStatus::UNAVAILABLE;
+      && ((!stream.audit && !fields.layout) || proof.Matches(fields))) {
+    window.temporal_activity = true;
+    return DisplayStatus::READY;
+  }
+  // The final graph can confirm game TAA without a usable motion sample.
+  // A displaced pass cannot claim this display, even after GPU completion.
+  window.temporal_activity = displayed && stream.audit && !fields.frame.sequence;
+  if (window.temporal_activity) return DisplayStatus::UNAVAILABLE;
   stream.receipts.RejectDisplay(sequence, epoch);
   stream.reset = true;
   stream.continuous = stream.motion_pending = false;
@@ -483,13 +489,13 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     const auto& engine = window.counts.engine;
     engine_layout = pass.compute && !engine.ContradictsUe4() && ue4::Matches(pass);
     if (!engine_layout && (!pass.graph.accepted || !window.needs_fields)) return false;
-    if (engine_layout && known) window.temporal_activity = true;
     needs_motion = window.needs_motion;
     if (!known && engine_layout) ++window.counts.engine_matches;
     ++window.counts.matches;
     if (window.seen && other_view(window.stream)) return false;
     stream.reset(std::exchange(window.stream, nullptr));
     if (window.seen) {
+      window.temporal_activity = false;
       ++window.counts.ambiguous;
       ++window.generation;
       return false;
@@ -786,7 +792,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       }
     }
     if (window.generation == generation && window.Current()) {
-      window.temporal_activity |= result.has_value() || stream->fields.color_size_rejected;
+      // Only the validated UE4 permutation is independent of the final graph.
+      window.temporal_activity = known;
       window.stream = stream.release();
     }
   }
