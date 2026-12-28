@@ -1938,7 +1938,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           .depth_direction_known=true,.depth_near_one=true,.render_width=1280,.render_height=720,
           .output_width=1920,.output_height=1080});
       settle();
-      check(shows_temporal_text(ui::Tr("NVIDIA Optical Flow")) && shows_temporal_text(ui::Tr("Depth plane")),
+      check(shows_temporal_text(std::string(ui::Tr("Motion")) + ": " + ui::Tr("NVIDIA Optical Flow"))
+                && shows_temporal_text(std::string(ui::Tr("Depth")) + ": " + ui::Tr("Depth plane")),
             "the diagnostics readout reflects the actual reported source tags, not the selected label");
       select("layer_view_mode", "Off");
       check(!lv::Wanted(lv::Reader::FG), "Off stops the extra GPU view request even when details remain open");
