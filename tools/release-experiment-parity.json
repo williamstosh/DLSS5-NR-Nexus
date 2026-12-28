@@ -2592,7 +2592,7 @@
         ["native_fg_input_dx12.hpp", "if (listless_sl_tag && through_present && role == Role::DEPTH"],
         ["temporal_window.hpp", "BindDepthState(states, depth, depth_copy);"],
         ["temporal_window.hpp", "if (!frame.native_motion && !frame.reset) params.BindCamera(states, previous.camera);"],
-        ["temporal_client.hpp", "native_states->depth_copy.Prepare(frame.commands, frame.native_depth)"],
+        ["temporal_client.hpp", "native_states->depth_copy.Prepare(slot.commands.Get(), frame.native_depth)"],
         ["present_path.hpp", "states.depth_copy.Prepare(slot->list, depth);"],
         ["temporal_client.hpp", "const NativeRead read(scene_frame, native_states);"],
         ["temporal/media_mf.hpp", "static void STDMETHODCALLTYPE MediaCopyRegion1("],

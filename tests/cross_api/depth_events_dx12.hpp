@@ -138,25 +138,40 @@ inline void Exercise() {
   };
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   Check(!bridge::Present(&queue, &output, false, 1) && !raw::watching, "idle source installs no native callbacks");
-  Check(!bridge::Present(&queue, &output, true, 1) && !frame(depth, read), "first observed DSV only seeds discovery");
+  Check(!bridge::Present(&queue, &output, true, 1), "request alone has no DSV");
   uint64_t generation = 0;
+  {
+    const auto first = frame(depth, read);
+    Check(first && first.texture.Get() == &depth && first.direction_known && first.reversed
+              && first.width == 1280 && first.height == 720 && !first.other_depth.texture,
+          "the first actual full workload can supply a readable DSV independently of a camera");
+    generation = first.generation;
+  }
   {
     const auto shared = read | D3D12_RESOURCE_STATE_COPY_SOURCE;
     const auto candidate = frame(depth, shared);
     Check(candidate && candidate.reversed && candidate.texture.Get() == &depth && candidate.state == shared,
           "submitted D24S8 plane is readable and carries its actual direction");
-    generation = candidate.generation;
+    Check(generation && candidate.generation == generation, "a subsequent camera watch keeps the same depth identity");
     execute();
     Check(direct.executed == 3 && list.face.calls == 2 * ::scene_feed::live_policy::kMinSceneDraws,
           "private submission during the lease and all draws forward exactly once");
   }
   Check(!frame(depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), "pixel-only state cannot feed a compute read");
-  Check(!frame(replacement, read), "a new allocation cannot inherit the old surface evidence");
+  Check(!frame(replacement, read, false), "an unsubmitted replacement cannot inherit old surface evidence");
   {
     const auto candidate = frame(replacement, read);
     Check(candidate && candidate.generation != generation, "replacement DSV has its own generation");
   }
   Check(!frame(replacement, read, false), "a public pre-execute event cannot certify submission");
+  replacement.desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+  replacement.desc.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+  camera::observer.RemoveResource(raw::owner.device, reinterpret_cast<uintptr_t>(&replacement));
+  {
+    const auto copied = frame(replacement, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Check(copied && copied.state == D3D12_RESOURCE_STATE_COPY_SOURCE && copied.texture.Get() == &replacement,
+          "typed DSV can use the ordered snapshot when only a copy is legal");
+  }
   bridge::Forget(&output);
   Check(!raw::watching && Commands::slots == start && depth.references == 1 && replacement.references == 1,
         "source retirement restores native slots and releases both DSVs");

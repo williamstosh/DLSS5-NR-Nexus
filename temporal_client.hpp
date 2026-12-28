@@ -19,6 +19,7 @@
 
 #include "bridge/depth_delivery.hpp"
 #include "bridge/scene_audit_dx12.hpp"
+#include "bridge/scene_feedback.hpp"
 #include "third_party/mfg-unlocker/source/native/scene_feed/engine_motion.h"
 #include "output_framerate.hpp"
 #include "scene_feed.hpp"
@@ -710,6 +711,13 @@ struct GuideSubmission {
       ::scene_feed::engine_motion::Family family = ::scene_feed::engine_motion::Family::eNone;
     } velocity;
 
+    struct Candidates {
+      bridge::MotionAlternates12 views;
+      std::array<std::shared_ptr<void>, 2> owners;
+      uint64_t device = 0, queue = 0;
+      void (*feedback)(uint64_t, uint64_t, uint64_t, const bridge::MotionFeedback&) = nullptr;
+    } candidates;
+
     bool BindCarrier(bridge::DepthDelivery* view, FrameDx12& frame, bridge::SceneDelivery* incoming = nullptr,
                      bool need_motion = true, bool need_depth = true) {
       if (!view || view->reading || view->value) return false;
@@ -873,6 +881,7 @@ struct GuideSubmission {
     // writing the same private storage while this submission still reads it.
     std::shared_ptr<ID3D12Resource> scene_depth_input;
     std::shared_ptr<void> velocity_input;
+    std::array<std::shared_ptr<void>, 2> alternate_inputs;
     std::shared_ptr<Dx12Context::VelocityAudit> velocity_audit;
     std::shared_ptr<ID3D12Resource> tagged_depth_copy;
     // Keep the probe's shared graphics objects alive through an outstanding Signal.
@@ -1196,6 +1205,7 @@ struct GuideSubmission {
         if (slot->scene_depth_input) slot->inputs[2].Reset();
         slot->scene_depth_input.reset();
         slot->velocity_input.reset();
+        slot->alternate_inputs = {};
         slot->velocity_audit.reset();
       }
     }
@@ -1239,6 +1249,7 @@ struct GuideSubmission {
         slot->inputs = {};
         slot->scene_depth_input.reset();
         slot->velocity_input.reset();
+        slot->alternate_inputs = {};
         slot->velocity_audit.reset();
         slot->tagged_depth_copy.reset();
         slot->input_fence.Reset();
@@ -1511,19 +1522,49 @@ struct GuideSubmission {
       // texture. An older Carrier simply offers no additional raw view.
       if (const auto* extra = bridge::CurrentSceneEx(carrier.view->key)) sparse = extra->sparse;
     }
-    if (!frame.native_motion && !earlier && !staged && native_states && native_states->velocity.owner) {
+    // Audit, decode and compose the same selected DSV. A through-Present
+    // snapshot is populated once, before any of these readers run.
+    const bool copied_depth = native_states && native_states->depth_copy.Prepare(slot.commands.Get(), frame.native_depth);
+    const bool audit_motion = !frame.native_motion && native_states && native_states->velocity.owner;
+    const bool audit_depth = native_states && frame.native_depth && native_states->candidates.views.depth.key
+        && native_states->candidates.views.depth.resource == frame.native_depth
+        && (native_states->candidates.views.other_depth.resource || producer->velocity_audit);
+    if (!earlier && !staged && (audit_motion || audit_depth)) {
       const auto& raw = native_states->velocity;
       audit = std::move(producer->velocity_audit);
       if (!audit) audit = std::make_shared<Dx12Context::VelocityAudit>();
       if (frame.reset || producer->velocity_epoch != frame.source_generation) audit->Discontinuity();
+      auto inputs = native_states->candidates.views;
       const auto depth_view = frame.native_depth ? frame.native_depth->GetDesc() : D3D12_RESOURCE_DESC{};
+      if (!audit_motion) inputs.motion = {};
+      if (!audit_depth) inputs.other_depth = {};
+      if (frame.native_depth != inputs.depth.resource) {
+        inputs.depth = {};
+        if (frame.native_depth) {
+          const auto pixels = [](float fraction, UINT64 size) {
+            return std::isfinite(fraction) && fraction >= 0 && fraction <= 1
+                       ? static_cast<UINT>(std::lround(fraction * static_cast<float>(size))) : 0u;
+          };
+          inputs.depth = {.resource = frame.native_depth,
+                          .format = dx12::NativeDepthSrvFormat(depth_view),
+                          .width = pixels(frame.depth_view_scale_x, depth_view.Width),
+                          .height = pixels(frame.depth_view_scale_y, depth_view.Height),
+                          .state = native_states->depth, .reversed = frame.native_depth_inverted,
+                          .x = pixels(frame.depth_view_offset_x, depth_view.Width),
+                          .y = pixels(frame.depth_view_offset_y, depth_view.Height)};
+        }
+      }
+      inputs.camera = scene_input_camera;
+      const auto width = audit_motion ? raw.width : inputs.depth.width;
+      const auto height = audit_motion ? raw.height : inputs.depth.height;
       audit->SetReadingLayout({.depth = depth_view.Format,
-          .same_grid = depth_view.Width == raw.width && depth_view.Height == raw.height});
+          .same_grid = inputs.depth.width == width && inputs.depth.height == height});
       const auto sequence = frame.source_sequence;
-      auto* decoded = audit->Record(device.Get(), slot.commands.Get(), frame.color, static_cast<ID3D12Resource*>(raw.owner.get()),
-          raw.key, sequence, frame.reset ? 0 : raw.reference, index, completed, submitted + 1,
-          raw.width, raw.height, frame.color_state, raw.state, raw.format, raw.family, &sparse);
-      if (decoded) {
+      auto* decoded = audit->Record(device.Get(), slot.commands.Get(), frame.color,
+          audit_motion ? static_cast<ID3D12Resource*>(raw.owner.get()) : nullptr, audit_motion ? raw.key : 0,
+          sequence, frame.reset ? 0 : raw.reference, index, completed, submitted + 1, width, height, frame.color_state,
+          raw.state, raw.format, raw.family, &sparse, &inputs);
+      if (decoded && audit_motion) {
         scene = nullptr;
         nvof = {};
         frame.native_motion = decoded;
@@ -1551,9 +1592,6 @@ struct GuideSubmission {
     const auto value = submitted + 1;
     frame.commands = slot.commands.Get();
     frame.slot = index;
-    // The same-frame supplement may have dropped depth. Only the main
-    // list prepares a selected DSV; auxiliary reads follow it on this queue.
-    const bool copied_depth = native_states && native_states->depth_copy.Prepare(frame.commands, frame.native_depth);
     NativeRead guide_read(frame, native_states);
     auto* const motion_input = frame.native_motion;
     SceneCompositionDx12 composition;
@@ -1703,7 +1741,9 @@ struct GuideSubmission {
       discard_pending();
       return false;
     }
-    slot.velocity_input = audit ? native_states->velocity.owner : nullptr;
+    slot.velocity_input = audit && audit_motion ? native_states->velocity.owner : nullptr;
+    if (audit) slot.alternate_inputs = native_states->candidates.owners;
+    else slot.alternate_inputs = {};
     slot.velocity_audit = audit;
     slot.source = std::move(producer);
     slot.inputs = {frame.color, motion_input, copied_depth ? native_states->depth_copy.source : frame.native_depth};
@@ -1721,6 +1761,12 @@ struct GuideSubmission {
     carrier.executed = true;
     if (recorded_composition) slot.source->module->submit_scene_compose(slot.source->native, queue.Get());
     if (audit) {
+      // Report only to the stream whose submitted views supplied the pair.
+      const auto& candidates = native_states->candidates;
+      bridge::MotionFeedback feedback;
+      if (candidates.feedback && audit->TakeFeedback(feedback)) {
+        candidates.feedback(candidates.device, candidates.queue, frame.source_generation, feedback);
+      }
       slot.source->velocity_epoch = frame.source_generation;
       slot.source->velocity_audit = std::move(audit);
     }

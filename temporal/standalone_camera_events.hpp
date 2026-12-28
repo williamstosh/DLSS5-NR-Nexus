@@ -294,7 +294,7 @@ inline bool OnResolveTexture(api::command_list* list, api::resource, uint32_t, c
 
 inline bool OnDepthClear(api::command_list* list, api::resource_view view, const float* depth, const uint8_t*,
                          uint32_t, const api::rect*) noexcept {
-  if (depth && SceneDepthArmed()) Observe([&] {
+  if (depth && (SceneDepthArmed() || observer.WatchDepthTargets())) Observe([&] {
     observer.DepthClearView(ListKey(list), list->get_device()->get_resource_from_view(view).handle, view.handle);
   });
   return false;
@@ -392,7 +392,7 @@ inline void OnInitDepthPipeline(api::device* device, api::pipeline_layout, uint3
 }
 
 inline void OnBindDepthPipeline(api::command_list* list, api::pipeline_stage stages, api::pipeline pipeline) noexcept {
-  if (!SceneDepthArmed() || list->get_device()->get_api() != api::device_api::d3d12) return;
+  if ((!SceneDepthArmed() && !observer.WatchDepthTargets()) || list->get_device()->get_api() != api::device_api::d3d12) return;
   Observe([&] {
     std::optional<bool> reversed, writer;
     uint8_t mrt_rgb = 0;
@@ -443,7 +443,7 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     auto* device = list->get_device();
     // ReShade has expanded contiguous RTV ranges and resolved default
     // views. Retain the live resource at bind, never the CPU handle.
-    if (observer.VelocityArmed() && device->get_api() == api::device_api::d3d12) {
+    if (observer.WatchMotionTargets() && device->get_api() == api::device_api::d3d12) {
       std::array<VelocityTarget, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> targets{};
       uint32_t n = 0;
       for (uint32_t i = 0; colors && i < count && i < targets.size(); ++i) {
@@ -475,6 +475,11 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     // A CPU descriptor slot can be overwritten while keeping the same resource.
     const auto dsv12 = (dx12 && resource ? device->get_resource_view_desc(depth) : api::resource_view_desc{});
     std::optional<DepthSubresource> subresource;
+    if (observer.WatchDepthTargets() && dsv12.type == api::resource_view_type::texture_2d_multisample
+        && scene_feed::dx12::SceneDepthView(static_cast<DXGI_FORMAT>(dsv12.format))) {
+      subresource = DepthSubresource{.format = static_cast<uint32_t>(dsv12.format),
+                                     .dimension = static_cast<uint32_t>(dsv12.type), .dx12 = true};
+    }
     if (dsv12.type == api::resource_view_type::texture_2d || dsv12.type == api::resource_view_type::texture_2d_array) {
       const auto slices = (dsv12.type == api::resource_view_type::texture_2d_array ? dsv12.texture.layer_count : 1u);
       if (dsv12.texture.level_count == 1 && slices && slices != UINT32_MAX
@@ -558,13 +563,20 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     if (device->get_api() == api::device_api::d3d11) {
       subresource = ReadDx11DepthSubresource(reinterpret_cast<ID3D11DepthStencilView*>(static_cast<uintptr_t>(depth.handle)));
     }
+    D3D12_RESOURCE_DESC allocation_desc;
+    const D3D12_RESOURCE_DESC* candidate = nullptr;
+    if (dx12 && resource && subresource && observer.WatchDepthTargets()) {
+      allocation_desc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(resource))->GetDesc();
+      candidate = &allocation_desc;
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (resource && !layout.width && dx12) {
+    if (resource && !layout.width && dx12 && !candidate) {
       layout = describe(dsv12.format, reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(resource))->GetDesc());
     }
-    observer.BindDepth(id, depth.handle, resource, HoldDepth(resource), subresource, layout);
+    if (candidate) layout = describe(dsv12.format, *candidate);
+    observer.BindDepth(id, depth.handle, resource, HoldDepth(resource), subresource, layout, candidate);
 #else
-    observer.BindDepth(id, depth.handle, resource, HoldDepth(resource), subresource);
+    observer.BindDepth(id, depth.handle, resource, HoldDepth(resource), subresource, candidate);
 #endif
   });
 }
@@ -583,6 +595,12 @@ inline void OnBeginRenderPass(api::command_list* list, uint32_t count, const api
       }
       if (target.store_op == api::render_pass_store_op::store) stored[n] = target.view;
     }
+  }
+  if (depth && depth->view.handle && observer.WatchDepthTargets()) {
+    if (depth->depth_load_op != api::render_pass_load_op::load || depth->depth_store_op != api::render_pass_store_op::store) {
+      Observe([&] { observer.DepthOverwrite(ListKey(list), list->get_device()->get_resource_from_view(depth->view).handle); });
+    }
+    if (depth->depth_store_op != api::render_pass_store_op::store) depth = nullptr;
   }
   OnRenderTargets(list, n, n ? stored.data() : nullptr, depth != nullptr ? depth->view : api::resource_view{});
 }
@@ -835,7 +853,7 @@ inline void NativeDepthDraw(ID3D12GraphicsCommandList* list, UINT count, UINT in
 
 inline void NativeDepthClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
                              D3D12_CLEAR_FLAGS flags, float depth, UINT rect_count) noexcept {
-  if (!SceneDepthArmed() || !(flags & D3D12_CLEAR_FLAG_DEPTH)) return;
+  if ((!SceneDepthArmed() && !observer.WatchDepthTargets()) || !(flags & D3D12_CLEAR_FLAG_DEPTH)) return;
   internal::Observe([&] {
     const auto reversed = rect_count ? std::nullopt : scene_depth::FromClear(depth);
     observer.DepthClear(reinterpret_cast<uintptr_t>(list), dsv.ptr, reversed, !rect_count);

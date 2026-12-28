@@ -819,6 +819,10 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
       case api::device_api::d3d12: {
         name = "dx12";
         const auto* page = sink.State();
+        if (page && sink.RequestedScene()) {
+          const auto feedback = sink.TakeMotionFeedback();
+          if (feedback.sequence) bridge::depth12::Feedback(chain, page->route.generation, feedback);
+        }
         const auto candidate = bridge::depth12::Present(queue, chain, sink.RequestedDepth() != bridge::DepthDemand::NONE,
                                                        page ? page->route.generation : 0, sink.RequestedCamera(),
                                                        sink.RequestedMotion());
@@ -826,29 +830,87 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
             reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(buffer.handle)), D3D12_RESOURCE_STATE_PRESENT, 0,
             [&](bridge::Channel& channel, bridge::ScenePlaneExports& planes, auto& velocities, ID3D12Device* device,
                 ID3D12GraphicsCommandList* list, uint32_t slot, bridge::DepthDemand demand,
-                bridge::MotionCandidate& motion) noexcept -> bridge::DepthFrame {
+                bridge::MotionCandidate& motion, bridge::SceneFrame& scene, bridge::ScenePlaneExports&,
+                uint64_t&, bridge::ScenePlaneExports& other_planes, auto& other_velocities,
+                bridge::SceneSample& other) noexcept -> bridge::DepthFrame {
               auto& writer = channel.depth12;
-              if (writer) writer->Release(slot);
-              const bool copy_depth = candidate && demand != bridge::DepthDemand::NONE;
-              const auto plane = bridge::MotionFormatIndex(candidate.motion_format);
-              const bool copy_motion = candidate.motion && plane < velocities.size() && sink.RequestedMotion();
-              if (!copy_depth && !copy_motion) return {};
+              if (writer) writer->Release(slot, demand == bridge::DepthDemand::NONE);
+              if (!sink.RequestedScene()) return {};
+              auto& facts = other.facts;
+              facts.reference = sink.CurrentSequence() - 1;
+              const bool copy_depth = demand != bridge::DepthDemand::NONE && (candidate || candidate.other_depth.texture);
+              const bool copy_motion = sink.RequestedMotion() && (candidate.motion || candidate.other_motion.texture);
+              bridge::DepthFrame frame{.camera = candidate.camera};
+              if (!copy_depth && !copy_motion) return frame;
               if (!writer) {
                 try {
                   writer = std::make_shared<bridge::DepthSend12>();
                 } catch (...) {
-                  return {};
+                  return frame;
                 }
               }
               if (copy_motion) {
-                motion = writer->RecordMotion(channel, velocities[plane], device, list, slot, candidate.motion.Get(),
-                    candidate.motion_state, candidate.motion_format, candidate.motion_width, candidate.motion_height,
-                    candidate.motion_key, sink.CurrentSequence() - 1);
+                const auto plane = bridge::MotionFormatIndex(candidate.motion_format);
+                if (candidate.motion && plane < velocities.size()) {
+                  motion = writer->RecordMotion(channel, velocities[plane], device, list, slot, candidate.motion.Get(),
+                      candidate.motion_state, candidate.motion_format, candidate.motion_width, candidate.motion_height,
+                      candidate.motion_key, facts.reference, {.x = candidate.motion_x, .y = candidate.motion_y});
+                }
+                const auto& spare = candidate.other_motion;
+                const auto index = bridge::MotionFormatIndex(spare.format);
+                if (spare.texture && index < velocities.size() && (channel.extra || !motion.texture)) {
+                  const bool secondary = motion.texture != 0;
+                  auto& sent = secondary ? other.motion : motion;
+                  sent = writer->RecordMotion(channel, secondary ? other_velocities[index] : velocities[index],
+                      device, list, slot, spare.texture.Get(), spare.state, spare.format, spare.width, spare.height,
+                      spare.key, facts.reference, {.x = spare.x, .y = spare.y, .secondary = secondary});
+                  if (secondary && sent.texture) {
+                    facts.other_motion_key = sent.key;
+                    facts.other_width = sent.width;
+                    facts.other_height = sent.height;
+                    facts.other_motion_format = sent.format;
+                    facts.other_reference = sent.reference;
+                  }
+                }
               }
-              if (!copy_depth) return {};
-              auto frame = writer->Record(channel, planes, device, list, slot, demand, candidate.texture.Get(),
-                                          candidate.generation, candidate.reversed);
-              if (frame.texture) frame.camera = candidate.camera;
+              if (copy_depth) {
+                if (candidate) {
+                  frame = writer->Record(channel, planes, device, list, slot, demand, candidate.texture.Get(),
+                      candidate.generation, candidate.reversed, {.state = candidate.state, .x = candidate.x,
+                      .y = candidate.y, .width = candidate.width, .height = candidate.height});
+                  frame.camera = candidate.camera;
+                  if (frame.texture) {
+                    facts.depth_key = candidate.generation;
+                    facts.reversed_known = candidate.direction_known;
+                    scene.width = candidate.width;
+                    scene.height = candidate.height;
+                    scene.has_depth = scene.width && scene.height;
+                  }
+                }
+                const auto& spare = candidate.other_depth;
+                if (spare.texture && (channel.extra || !frame.texture)) {
+                  const bool secondary = frame.texture != 0;
+                  auto sent = writer->Record(channel, secondary ? other_planes : planes, device, list, slot, demand,
+                      spare.texture.Get(), spare.key, spare.reversed, {.state = spare.state, .x = spare.x,
+                      .y = spare.y, .width = spare.width, .height = spare.height, .secondary = secondary, .view = spare.format});
+                  if (sent.texture && secondary) {
+                    other.depth = sent;
+                    facts.other_depth_key = spare.key;
+                    facts.other_depth_width = spare.width;
+                    facts.other_depth_height = spare.height;
+                    facts.other_reversed = spare.reversed;
+                    facts.other_reversed_known = spare.direction_known;
+                  } else if (sent.texture) {
+                    frame = sent;
+                    frame.camera = candidate.camera;
+                    facts.depth_key = spare.key;
+                    facts.reversed_known = spare.direction_known;
+                    scene.width = spare.width;
+                    scene.height = spare.height;
+                    scene.has_depth = scene.width && scene.height;
+                  }
+                }
+              }
               return frame;
             });
         break;

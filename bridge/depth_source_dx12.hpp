@@ -11,8 +11,19 @@
 
 #include "depth_events_dx12.hpp"
 #include "scene_camera.hpp"
+#include "scene_feedback.hpp"
 
 namespace renodx::addons::dlss5::bridge::depth12 {
+
+struct CandidatePlane {
+  Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  uint32_t width = 0, height = 0;
+  uint64_t key = 0;
+  bool reversed = false, direction_known = false;
+  uint32_t x = 0, y = 0;
+};
 
 // Submit on this same thread, before dropping the lease. The producer
 // retains its own texture reference until its existing slot fence retires.
@@ -31,6 +42,10 @@ struct Candidate {
   DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
   uint64_t motion_key = 0;
   uint32_t motion_width = 0, motion_height = 0;
+  bool direction_known = false;
+  uint32_t x = 0, y = 0, width = 0, height = 0;
+  uint32_t motion_x = 0, motion_y = 0;
+  CandidatePlane other_motion, other_depth;
 
   explicit operator bool() const { return texture && submission.owns_lock(); }
 };
@@ -64,7 +79,7 @@ inline void Begin(std::span<const uintptr_t> buffers) {
   window.pending = false;
   window.token = source::observer.Activate(owner, false);
   ++window.sequence;
-  capture_velocity.store(window.motion && source::observer.WatchVelocity(window.token, owner, buffers),
+  capture_velocity.store(source::observer.WatchVelocity(window.token, owner, buffers, false, window.depth, window.motion),
                          std::memory_order_release);
   const bool watched = window.depth && window.candidate && source::observer.WatchDepth(window.token, owner,
       {.epoch = window.route, .sequence = window.sequence}, *window.candidate, window.generation, buffers);
@@ -80,9 +95,10 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
   if (!window.token) return {};
   Candidate result;
   source::VelocityTarget velocity;
+  source::SceneAlternates fields;
   const auto frame = source::observer.SealFrame(std::exchange(window.token, 0),
       {.source = owner, .frame = {.epoch = window.route, .sequence = window.sequence}, .viewport = window.viewport},
-      window.motion ? &velocity : nullptr);
+      window.motion ? &velocity : nullptr, nullptr, &fields);
   if (velocity.owner) {
     result.motion = static_cast<ID3D12Resource*>(velocity.owner.get());
     result.motion_key = velocity.key;
@@ -90,7 +106,40 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
     result.motion_height = velocity.height;
     result.motion_format = velocity.format;
     result.motion_state = velocity.state;
+    result.motion_x = velocity.x;
+    result.motion_y = velocity.y;
+    const auto& other = fields.motion;
+    if (other.owner) {
+      result.other_motion = {.texture = static_cast<ID3D12Resource*>(other.owner.get()), .state = other.state,
+                             .format = other.format, .width = other.width, .height = other.height,
+                             .key = other.key, .x = other.x, .y = other.y};
+    }
     result.submission = std::move(guard);
+  }
+  // The submitted, readable scene planes are independent of camera
+  // uniqueness. A second DSV never lends its optics to the first one.
+  const auto& primary = fields.primary_depth;
+  if (window.depth && primary.token && source::observer.CurrentBorrow(primary)) {
+    if (!result.submission.owns_lock()) result.submission = std::move(guard);
+    result.texture = static_cast<ID3D12Resource*>(primary.surface.depth_owner.get());
+    result.state = primary.state;
+    result.generation = primary.field_key;
+    result.reversed = primary.reversed;
+    result.direction_known = primary.direction_known;
+    result.x = static_cast<uint32_t>(primary.surface.viewport.x);
+    result.y = static_cast<uint32_t>(primary.surface.viewport.y);
+    result.width = primary.width;
+    result.height = primary.height;
+    const auto& other = fields.depth;
+    if (other.token && source::observer.CurrentBorrow(other)) {
+      auto* texture = static_cast<ID3D12Resource*>(other.surface.depth_owner.get());
+      result.other_depth = {.texture = texture, .state = other.state,
+                            .format = ReadDepth12(texture->GetDesc()).srv,
+                            .width = other.width, .height = other.height, .key = other.field_key,
+                            .reversed = other.reversed, .direction_known = other.direction_known,
+                            .x = static_cast<uint32_t>(other.surface.viewport.x),
+                            .y = static_cast<uint32_t>(other.surface.viewport.y)};
+    }
   }
   // A missing draw has no usable depth. Keep only the allocation to watch
   // again when the scene returns, never its last pass or frame identity.
@@ -112,14 +161,18 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
     window.generation = ++serial;
   }
   window.candidate = frame->surface;
+  if (result.texture && !primary.surface.MatchesDepthSurface(frame->surface)) return result;
   const auto proof = source::observer.BorrowDepth(*frame, window.generation, displayed,
       window.camera ? &result.camera.world_to_clip : nullptr);
   if (!proof || !source::observer.CurrentBorrow(*proof)) return result;
-  if (!result.motion) result.submission = std::move(guard);
+  if (!result.submission.owns_lock()) result.submission = std::move(guard);
   result.texture = texture;
   result.state = proof->state;
-  result.generation = proof->generation;
+  if (!result.generation) result.generation = fields.watched_depth_key ? fields.watched_depth_key : proof->generation;
+  result.width = proof->width;
+  result.height = proof->height;
   result.reversed = proof->reversed;
+  result.direction_known = proof->direction_known;
   return result;
 }
 
@@ -276,6 +329,13 @@ inline void Shutdown() {
 inline void Forget(reshade::api::swapchain* chain) noexcept {
   const std::lock_guard guard(detail::order);
   if (detail::window.chain == chain) detail::Reset();
+}
+
+inline void Feedback(reshade::api::swapchain* chain, uint64_t route, const MotionFeedback& result) noexcept {
+  const std::lock_guard guard(detail::order);
+  if (chain && detail::window.chain == chain && route && detail::window.route == route) {
+    detail::source::observer.Feedback(detail::owner, route, result);
+  }
 }
 
 inline Candidate Present(reshade::api::command_queue* queue, reshade::api::swapchain* chain,

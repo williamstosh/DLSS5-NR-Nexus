@@ -651,7 +651,7 @@ inline bool CanEstimateStandaloneFrame(const PresentStream& stream, const void* 
 inline void ArmStandaloneSceneDx12(PresentStream& stream, reshade::api::command_list* immediate,
                                    const std::optional<temporal_backend::standalone_camera_source::FrameView>& view,
                                    uint64_t generation, const std::shared_ptr<scene_feed::dx12::DepthRequest>& previous,
-                                   ID3D12CommandQueue* ordinary_queue, bool motion) {
+                                   ID3D12CommandQueue* ordinary_queue, bool motion, bool depth) {
   auto* queue = ordinary_queue ? ordinary_queue : stream.standalone_dx12_queue.Get();
   const auto& owner = ordinary_queue ? stream.ordinary_depth_owner : stream.standalone_dx12_guide_frontend;
   if (!scene_feed::Enabled() || stream.scene_generation != scene_feed::Generation()
@@ -666,9 +666,9 @@ inline void ArmStandaloneSceneDx12(PresentStream& stream, reshade::api::command_
     if (!list || !InstallCommandListStateHooks(list) || !InstallNativeCmdReset(list) || !InstallPresentSourceHooks(list)) return;
     stream.standalone_depth_hooks = true;
   }
-  if (motion) {
+  if (motion || depth) {
     temporal_backend::standalone_camera_source::observer.WatchVelocity(
-        stream.standalone_camera_token, stream.standalone_camera_source, std::span(buffers).first(count), true);
+        stream.standalone_camera_token, stream.standalone_camera_source, std::span(buffers).first(count), true, depth, motion);
   }
   if (!generation || !view) return;
   auto request = std::make_shared<scene_feed::dx12::DepthRequest>();
@@ -1817,6 +1817,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     auto depth_request = std::move(stream.standalone_depth_request);
     stream.standalone_depth12 = {};
     stream.velocity12 = {};
+    stream.candidates12 = {};
     stream.scene_camera_motion12.reset();
     stream.scene_phase12.reset();
     // A disabled watch may still own a submitted snapshot. Reap only after
@@ -2502,13 +2503,14 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           }
         }
         // No matched DSV is required for the independent MRT selector.
-        if (!matching_native_view && discover_motion12) {
+        if (!matching_native_view && (discover_motion12 || discover_depth12)) {
           target.viewport = color_viewport;
           target.jitter_ndc.reset();
         }
-        auto view = matching_native_view || discover_motion12
+        auto view = matching_native_view || discover_motion12 || discover_depth12
             ? camera_source::observer.SealFrame(stream.standalone_camera_token, target,
-                                                discover_motion12 ? &stream.velocity12 : nullptr, &color_viewport)
+                                                discover_motion12 ? &stream.velocity12 : nullptr, &color_viewport,
+                                                discover_motion12 || discover_depth12 ? &stream.candidates12 : nullptr)
             : std::optional<camera_source::FrameView>{};
         if (!matching_native_view) view.reset();
         if (stream.velocity12.owner) {
@@ -2558,6 +2560,35 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             }
           }
         }
+        // A complete submission can have multiple scene-sized DSVs and
+        // therefore no unique camera. Use the picker's live image without
+        // inheriting a pose from another target or minting a copy receipt.
+        auto& fields = stream.candidates12;
+        auto& picked = fields.primary_depth;
+        auto& picked_depth = stream.standalone_depth12;
+        if (picked_depth && picked.token && picked_depth.source.surface.MatchesDepthSurface(picked.surface)) {
+          picked_depth.source.field_key = picked.field_key;
+        } else if (!picked_depth && discover_depth12 && discovery_generation == scene_feed::Generation()
+                   && stream.temporal_source.pair.continuous && picked.token && camera_source::observer.CurrentBorrow(picked)
+                   && stream.temporal_source.pair.current.content == temporal_guides::Content::APPLICATION) {
+          auto* displayed = reinterpret_cast<ID3D12Resource*>(color.handle);
+          renodx::utils::directx::NativeFromReShadeProxy(&displayed);
+          auto* selected = static_cast<ID3D12Resource*>(picked.surface.depth_owner.get());
+          picked.generation = AdaptiveResourceGeneration(selected);
+          const auto& frontend_owner = ordinary_queue ? stream.ordinary_depth_owner : stream.standalone_dx12_guide_frontend;
+          auto* direct = ordinary_queue ? ordinary_queue : stream.standalone_dx12_queue.Get();
+          const auto configuration = configuration_generation.load(std::memory_order_relaxed);
+          scene_feed::dx12::FrameDepth available{.source = picked, .frame = stream.standalone_source,
+              .borrowed = frontend_owner, .configuration_id = configuration, .scene_generation = discovery_generation};
+          if (picked.generation && frontend_owner && direct
+              && available.Resolve(direct, displayed, configuration, stream.standalone_source)) {
+            picked_depth = std::move(available);
+            scene_feed::Refine(output, output.generation, sequence,
+                {.depth = true, .depth_source = scene_feed::Source::DISCOVERED});
+          }
+        }
+        picked = {};
+        if (!picked_depth || !picked_depth.source.field_key) fields.depth = {};
       }
       // Use the DX11 discovery retry cadence. A confirmed snapshot
       // that no consumer actually read must not keep the watch running.
@@ -2603,9 +2634,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           auto* immediate = queue->get_immediate_command_list();
           camera_source::RegisterPrivateImmediateList(queue, immediate);
           const auto& watched = stream.standalone_camera_frames[sequence % stream.standalone_camera_frames.size()];
-          if (discover_motion12 || (watched_generation && watched)) {
+          if (discover_motion12 || discover_depth12) {
             GuardHook([&] {
-              ArmStandaloneSceneDx12(stream, immediate, watched, watched_generation, depth_request, ordinary_queue, discover_motion12);
+              ArmStandaloneSceneDx12(stream, immediate, watched, watched_generation, depth_request, ordinary_queue,
+                                      discover_motion12, discover_depth12);
             });
           }
         }
@@ -3078,7 +3110,7 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
     if (!frame.native_motion && !frame.reset) params.BindCamera(states, previous.camera);
   }
   if (tags) tags->BindStates(states, frame.native_motion, frame.native_depth);
-  if (!frame.native_motion && !PreferEstimatedMotion()) depth_turn.BindVelocity(stream, queue, frame, states);
+  depth_turn.BindVelocity(stream, queue, frame, states, !PreferEstimatedMotion());
   const auto* reconstructed = confirmed_scene_depth && !PreferEstimatedMotion() && stream.scene_camera_motion12
       ? &*stream.scene_camera_motion12 : nullptr;
   auto& delivery = stream.standalone_guides;
@@ -3819,12 +3851,13 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     }
     const bool read_capture = sr_fields12.Any();
     if (read_capture && private_guides && !OrderStandaloneDx12GuideRead(*native_guides, native_queue)) return false;
-    const bool local_motion = need_motion && !edited_scene && !carrier_bound
-        && depth_turn.BindVelocity(stream, native_queue, frame, shader_read_states);
+    const bool local_motion = !edited_scene && !carrier_bound
+        && depth_turn.BindVelocity(stream, native_queue, frame, shader_read_states, need_motion);
+    const bool local_depth_pair = shader_read_states.candidates.views.other_depth.resource != nullptr;
     const auto* reconstructed = confirmed_scene_depth && need_motion && stream.scene_camera_motion12
         ? &*stream.scene_camera_motion12 : stream.carrier_depth12.Motion(carrier_depth && !have.motion && !force_flow);
     if (video_guides && !fg_requested && !native_only && !native_guides && !dlaa_requested
-        && !local_motion && !reconstructed && sr::video::passes_before.load() == 0
+        && !local_motion && !local_depth_pair && !reconstructed && sr::video::passes_before.load() == 0
         && stream.standalone_submission.TryStage(native_queue, frame,
             {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
             nullptr, 0, RequestedTemporalNvof(), RequestedAmdAnalysisSettings(), RequestedTemporalDepthPolicy())) return true;
@@ -3837,7 +3870,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         (xefg && !virtual_view && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point,
         false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only || edited_scene || depth_only,
-        carrier_bound || raw_tags || local_motion || ((native_only || edited_scene || depth_only) && guide_turn) ? &shader_read_states : nullptr,
+        carrier_bound || raw_tags || local_motion || shader_read_states.candidates.views.depth.resource || ((native_only || edited_scene || depth_only) && guide_turn) ? &shader_read_states : nullptr,
         nullptr, false, confirmed_scene_depth, video_nr, reconstructed,
         (read_capture ? native_guides->DiscoveredInputs12(frame) : temporal_backend::client::DiscoveredSr12{}),
         stream.CompositionSource(confirmed_scene_depth ? observed_depth.source.generation : 0));

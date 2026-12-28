@@ -1789,6 +1789,98 @@ void TestD12BorrowWatch() {
         "replacement allocation needs its own observed writes");
 }
 
+void TestD12SceneAlternates() {
+  camera::Observer observe;
+  constexpr uintptr_t OUTPUT = 5700, NATIVE = 5800, DEPTH = 5900, MOTION = 6000;
+  constexpr camera::Viewport area{.width = 1280, .height = 720};
+  const auto hold = [](uintptr_t id) { return std::shared_ptr<void>(reinterpret_cast<void*>(id), [](void*) {}); };
+  const std::array<uintptr_t, 1> buffers{OUTPUT};
+  const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 1280,
+      .Height = 720, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R32_TYPELESS,
+      .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+  const camera::DepthSubresource dsv{.format = DXGI_FORMAT_D32_FLOAT, .dx12 = true};
+  camera::FrameTarget target{.source = SOURCE, .frame = {.epoch = 17}, .viewport = area};
+  camera::VelocityTarget motion;
+  camera::SceneAlternates fields;
+  const auto frame = [&](bool want_motion, bool want_depth, uintptr_t overwrite = 0) {
+    const auto token = observe.Activate(SOURCE, false);
+    ++target.frame.sequence;
+    Check(observe.WatchVelocity(token, SOURCE, buffers, true, want_depth, want_motion),
+          "one opt-in interval covers the requested attachments");
+    if (target.frame.sequence == 1) observe.AddList(LIST, NATIVE, SOURCE.device, ListKind::D12_DIRECT);
+    observe.ResetList(LIST);
+    observe.BindViewport(LIST, area);
+    for (uintptr_t i = 0; i < 2; ++i) {
+      const camera::VelocityTarget rg{hold(MOTION + i), DXGI_FORMAT_R16G16_FLOAT, 1280, 720};
+      if (want_motion) observe.BindVelocity(LIST, {&rg, 1});
+      if (want_depth) {
+        observe.BindDepth(LIST, DEPTH + i + 10, DEPTH + i, hold(DEPTH + i), dsv,
+#if defined(NR_NEXUS_DEV_CONTROL)
+                          {},
+#endif
+                          &desc);
+        observe.DepthPipeline(LIST, {}, i ? std::nullopt : std::optional{true});
+      }
+      const size_t draws = i ? 12 : camera::internal::MAX_LIST_OPERATIONS + 1;
+      for (size_t n = 0; n < draws; ++n) observe.DepthDraw(NATIVE, true);
+      if (want_depth) {
+        D3D12_RESOURCE_BARRIER transition{};
+        transition.Transition = {reinterpret_cast<ID3D12Resource*>(DEPTH + i), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        observe.DepthBarriers(NATIVE, {&transition, 1});
+      }
+    }
+    if (overwrite) observe.NativeDepthOverwrite(NATIVE, overwrite);
+    observe.CloseList(LIST);
+    NativeBatch(&observe, SOURCE, true, NATIVE);
+    motion = {};
+    observe.SealFrame(token, target, want_motion ? &motion : nullptr, nullptr, &fields);
+  };
+  frame(true, true);
+  const auto first = fields.primary_depth;
+  const auto second = fields.depth;
+  const auto first_motion = motion;
+  const auto second_motion = fields.motion;
+  Check(first.surface.depth_resource == DEPTH && first.direction_known && first.reversed
+            && second.surface.depth_resource == DEPTH + 1 && !second.direction_known,
+        "independent D candidates retain their own known or unknown direction");
+  Check(first_motion.owner.get() == hold(MOTION).get() && second_motion.owner.get() == hold(MOTION + 1).get()
+            && first_motion.key != second_motion.key && first.generation != second.generation,
+        "both submitted velocity and depth candidates have distinct allocation keys");
+  Check(observe.CurrentBorrow(first) && observe.CurrentBorrow(second), "both live D reads share the same queue turn");
+  const auto interim = observe.Activate(SOURCE, false);
+  Check(observe.WatchVelocity(interim, SOURCE, buffers, true, true), "observe the gap before the Direct reader");
+  observe.ResetList(LIST);
+  observe.NativeDepthOverwrite(NATIVE, second.surface.depth_resource);
+  observe.CloseList(LIST);
+  NativeBatch(&observe, SOURCE, true, NATIVE);
+  D3D12_RESOURCE_STATES current{};
+  Check(observe.CurrentBorrow(first) && !observe.CurrentBorrow(second)
+            && observe.CurrentVelocity(second_motion.token, current), "late write retires only the second depth");
+  observe.SealFrame(interim, target);
+  observe.Feedback(SOURCE, 16, {.accepted_motion = second_motion.key, .accepted_depth = second.generation});
+  frame(true, true);
+  Check(motion.key == first_motion.key && fields.primary_depth.generation == first.generation
+            && !observe.CurrentBorrow(first), "feedback cannot cross a source epoch and old D does not stay leased");
+  observe.Feedback(SOURCE, 17, {.accepted_motion = second_motion.key, .accepted_depth = second.generation});
+  frame(true, true);
+  Check(motion.key == second_motion.key && fields.primary_depth.generation == second.generation
+            && !fields.motion.owner && !fields.depth.token, "pictures choose both winners and pause the alternatives");
+  frame(true, true, DEPTH + 1);
+  Check(motion.key == second_motion.key && fields.primary_depth.generation == first.generation,
+        "post-draw overwrite removes only that depth, even if preferred");
+  frame(false, true);
+  Check(!motion.owner && fields.primary_depth.generation == second.generation, "two DSVs work without motion");
+  frame(true, false);
+  Check(!fields.primary_depth.token && motion.key == second_motion.key, "motion does not require any depth");
+  observe.Feedback(SOURCE, 17, {.key = second_motion.key});
+  frame(true, false);
+  Check(motion.key == first_motion.key && !fields.motion.owner, "rejected allocation does not return as its own backup");
+  observe.RemoveResource(SOURCE.device, MOTION + 1);
+  frame(true, false);
+  Check(fields.motion.key && fields.motion.key != second_motion.key, "a recycled address has no old rejection");
+}
+
 void TestD12SubmittedVelocity() {
   D3D12_RESOURCE_DESC image{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
       .Width = 1024, .Height = 576, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R16G16_TYPELESS,
@@ -2437,6 +2529,7 @@ int main() {
   TestD12BorrowWatch();
   TestD12SubmittedDepth();
   TestD12SubmittedVelocity();
+  TestD12SceneAlternates();
   TestD12DepthColorCopy();
   TestD12FiniteBufferProvenance();
   TestD12UnwrittenRangeProvenance();
