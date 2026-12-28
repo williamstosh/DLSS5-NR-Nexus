@@ -1243,19 +1243,6 @@ void CheckBridgeSource(ID3D11DeviceContext* context) {
     Check(!feed::internal::Observe(context, true, source.pass.groups), "bridge never replaces the game dispatch");
   };
 
-  Check(!present(), "bridge arms on demand");
-  dispatch();
-  Check(!present(), "learn the actual bound constant ranges first");
-  dispatch();
-  const auto first = present();
-  Check(first && first->depth && !first->motion && first->jitter_known, "depth before a continuous pair");
-  dispatch();
-  const auto next = present();
-  Check(next && next->frame.epoch == route && next->frame.sequence == sequence && next->width == W && next->height == H
-        && next->frame.width == W * 2 && next->frame.height == H * 2 && next->motion && next->depth && next->coverage
-        && !next->discovered_motion && next->jitter_known && next->previous_jitter_known && next->camera_known
-        && next->previous_jitter_x == first->jitter_x && next->jitter_x == -.25f && next->jitter_y == -.5f
-        && !next->color && scene::Snapshot().attempts == attempts, "source temporal fields without a depth observer or SR");
   const auto pixel_pair = [&](ID3D11Texture2D* texture, DXGI_FORMAT format, auto verify) {
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
@@ -1272,6 +1259,25 @@ void CheckBridgeSource(ID3D11DeviceContext* context) {
     context->Unmap(staging.Get(), 0);
     Check(valid, "camera hole and packed velocity use their own sources");
   };
+
+  Check(!present(), "bridge arms on demand");
+  dispatch();
+  Check(!present(), "learn the actual bound constant ranges first");
+  dispatch();
+  const auto first = present();
+  Check(first && first->depth && first->jitter_known && first->motion && first->discovered_motion
+            && first->coverage && !first->camera_known, "keep the object's own M before camera history is available");
+  pixel_pair(first->coverage.Get(), DXGI_FORMAT_R8_UINT, [](const void* raw) {
+    const auto* src = static_cast<const uint8_t*>(raw);
+    return src[0] == 0 && src[1] == 2;
+  });
+  dispatch();
+  const auto next = present();
+  Check(next && next->frame.epoch == route && next->frame.sequence == sequence && next->width == W && next->height == H
+        && next->frame.width == W * 2 && next->frame.height == H * 2 && next->motion && next->depth && next->coverage
+        && !next->discovered_motion && next->jitter_known && next->previous_jitter_known && next->camera_known
+        && next->previous_jitter_x == first->jitter_x && next->jitter_x == -.25f && next->jitter_y == -.5f
+        && !next->color && scene::Snapshot().attempts == attempts, "source temporal fields without a depth observer or SR");
   pixel_pair(next->coverage.Get(), DXGI_FORMAT_R8_UINT, [](const void* raw) {
     const auto* src = static_cast<const uint8_t*>(raw);
     return src[0] == 1 && src[1] == 2;
