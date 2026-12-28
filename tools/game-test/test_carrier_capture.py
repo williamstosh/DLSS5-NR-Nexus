@@ -1035,6 +1035,10 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual([s["identity"]["display_epoch"] for s in split["segments"]], [4, 7])
         self.assertEqual([s["counts"]["linked"] for s in split["segments"]], [1, 0])
         self.assertEqual(split["counts"]["linked"], 1)
+        first, second = (s["streamline_receipts"] for s in split["segments"])
+        self.assertEqual((first["available"], first["confirmed"], first["guide_samples"]), (True, 1, 0))
+        self.assertIsNone(first["states"][0]["Tagged"])
+        self.assertFalse(second["available"])
         self.assertNotIn("periods", split)
         self.assertEqual((result["counts"]["linked"], result["hardware_dxgi"]), (1, 3))
         self.assertEqual(result["samples"][0]["input_to_base"], 43)
@@ -1053,6 +1057,45 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual((result["receipt_mismatches"], result["samples"]), (1, []))
         with self.assertRaisesRegex(ValueError, "loss"):
             capture.decode(xml_trace(lost=2)[0], receipt, 123)
+
+    def test_streamline_receipts_distinguish_tags_and_phases_from_confirmation(self):
+        def host(tick, token, **changes):
+            props = dict(Epoch=2, Sequence=token + 9, Token=token, NativeDLSSG=True, Tagged=True,
+                         ColorOnly=False, Confirmed=True, Result=0, Reported=2, RecordedMask=1,
+                         GuideJitterX4096=-1024, GuideJitterY4096=0, GuideMotionJittered=True,
+                         GuideClipToPrevious=True, GuideClip8Q=-23)
+            props.update(changes)
+            return dict(name="StandaloneXeFGStreamline", pid=123, tid=6, qpc=tick, properties=props)
+
+        zeros = dict.fromkeys(capture.SL_GUIDES, 0)
+        xml, packets = xml_trace(host_fields=dict(NativeDLSSG=False, Tagged=True, ColorOnly=False,
+            Confirmed=False, Reset=True, Disabled=1, DisabledBy="SourceReset", RecordedMask=0,
+            GuideJitterX4096=0, GuideJitterY4096="bad", GuideMotionJittered=False,
+            GuideClipToPrevious=False, GuideClip8Q=999), extra=[
+                host(2, 42), host(3, 43), host(18, 44), host(19, 45, ColorOnly=True, **zeros),
+                host(20, 46, Tagged=False, Confirmed=False, Result=-1, Rejected=1, RejectedBy="PhaseIdentity", **zeros),
+                host(60, 47)])
+        events, pcl = capture.decode(xml, dict(qpc_frequency=1000, session="test"), 123)
+        rows = [dict(sequence=149, source_qpc=1, submitted_qpc=3, display_epoch=4),
+                dict(sequence=150, source_qpc=3, input_ping=811, display_epoch=4),
+                dict(sequence=151, presented_qpc=60)]
+        result = capture.analyze_reflex(dict(CARRIER, processor_pid=123, frequency=1000), rows, packets, events, pcl)
+        self.assertEqual(sum(g["samples"] for g in result["policy"]["streamline"]), 4)
+        self.assertEqual(len(result["groups"][0]["screens"]), 3)
+        summary = result["streamline_receipts"]
+        self.assertEqual((summary["events"], summary["confirmed"], summary["guide_samples"]), (5, 3, 3))
+        xefg, native, color, rejected = summary["states"]
+        self.assertEqual(xefg["unconfirmed"], [dict(Epoch=2, Sequence=50, Token=41)])
+        self.assertEqual((xefg["Reset"], xefg["DisabledBy"], xefg["RecordedMask"]), (1, "SourceReset", 0))
+        self.assertEqual(xefg["guides"], [dict(GuideJitterX4096=0, GuideJitterY4096=None,
+            GuideMotionJittered=0, GuideClipToPrevious=0, GuideClip8Q=None, samples=1)])
+        self.assertEqual((native["NativeDLSSG"], native["Tagged"], native["samples"]), (1, 1, 2))
+        self.assertEqual(native["guides"], [dict(GuideJitterX4096=-1024, GuideJitterY4096=0,
+            GuideMotionJittered=1, GuideClipToPrevious=1, GuideClip8Q=-23, samples=2)])
+        self.assertNotIn("unconfirmed", native)
+        self.assertNotIn("guides", color)
+        self.assertNotIn("guides", rejected)
+        self.assertEqual((rejected["RejectedBy"], rejected["unconfirmed"][0]["Token"]), ("PhaseIdentity", 46))
 
     def test_scene_consumers_keep_inputs_separate(self):
         def event(qpc, sequence, pid=123, **changes):

@@ -114,6 +114,9 @@ struct Receipt {
   standalone_vfg::DriverSleepStatus driver;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t submitted_token = 0;
+  sl::float2 guide_jitter{0.f, 0.f};
+  bool guide_motion_jittered = false, guide_clip_to_previous = false;
+  float guide_clip_8 = 0.f;
   bool vsync_supported = false;
   UINT proxy_interval = 0, proxy_flags = 0;
   int64_t sleep_begin_qpc = 0, sleep_end_qpc = 0, submit_start_qpc = 0;
@@ -816,6 +819,13 @@ class Host {
           || frame.color_space != previous_color_space_;
       constants.reset = (receipt->reset ? sl::eTrue : sl::eFalse);
       frame.SetReprojection(constants, camera_world, previous_world_, previous_projection_);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      // The trace also records whether the constants and resources were accepted.
+      receipt->guide_jitter = constants.jitterOffset;
+      receipt->guide_motion_jittered = constants.motionVectorsJittered == sl::eTrue;
+      receipt->guide_clip_to_previous = !receipt->reset && frame.clip_to_previous.has_value();
+      if (receipt->guide_clip_to_previous) receipt->guide_clip_8 = constants.clipToPrevClip[2].x;
+#endif
       sl::Resource depth_resource{sl::ResourceType::eTex2d, depth_input.texture, static_cast<uint32_t>(depth_input.state)};
       sl::Resource motion_resource{sl::ResourceType::eTex2d, motion_input.texture, static_cast<uint32_t>(motion_input.state)};
       sl::Resource hudless{sl::ResourceType::eTex2d, frame.hudless.texture, static_cast<uint32_t>(frame.hudless.state)};

@@ -55,6 +55,11 @@ MONITOR = Path("NR-Nexus/monitor/nexus-presentmon.exe")
 SL_POLICY = ("NativeDLSSG", "ReflexLimitUs", "ReflexLimitRefused", "DriverTargetFps", "DriverIntervalUs",
              "DriverTargetUs", "DriverVSync", "VSyncSupported", "SourceSync", "SourceFlags", "ProxySync",
              "ProxyFlags", "DriverVRR", "DriverIFlip")
+SL_TEXT = ("Stage", "DisabledBy", "RejectedBy")
+SL_RECEIPT = ("NativeDLSSG", "ColorOnly", "Tagged", "Enabled", "Confirmed", "Result", "Status", "SlResult",
+              "Reset", "Reported", "FeatureBound", "RequestedPhases", "Evaluations", "RecordedMask",
+              "Incomplete", "CallbackTimeout", "Disabled", "Rejected", *SL_TEXT)
+SL_GUIDES = ("GuideJitterX4096", "GuideJitterY4096", "GuideMotionJittered", "GuideClipToPrevious", "GuideClip8Q")
 VFG_POLICY = ("OutputGeneration", "Multiplier", "SyncInterval", "PresentFlags", "OutputLimitFps", "OutputLimitOwner")
 
 # The development pipe distinguishes JSON booleans from numeric choices.
@@ -1111,9 +1116,9 @@ def decode(path, receipt, pid, *, source_pid=None, phase_sample=False):
               "Relay", "Owner", "SourceThread", "RemovalQpc",
               "pIDXGISwapChain", "Flags", "PhysicalSwapChain", "OutputLimitWaitCount", "HResult",
               *SL_POLICY, *VFG_POLICY, *reflex_timing._HOST}
-    if phase_sample:
-        fields.update(("ColorOnly", "FeatureBound", "RecordedMask", "RequestedPhases", "Evaluations",
-                       "Rejected", "Incomplete", "Disabled", "Reset"))
+    # The extra submission details are diagnostic, independent of the
+    # optional image sample and of the PCL / DXGI join.
+    details = set(SL_RECEIPT + SL_GUIDES) - fields - frayxel_trace.FIELDS
     xml = ET.iterparse(path, events=("start", "end"))
     _, root = next(xml)
     for action, element in xml:
@@ -1166,13 +1171,18 @@ def decode(path, receipt, pid, *, source_pid=None, phase_sample=False):
         properties = {}
         for entry in element.findall(f"{tag}EventData/{tag}Data"):
             key = entry.get("Name")
-            if phase_sample and name == "StandaloneXeFGStreamline" and key == "Stage":
-                properties[key] = (entry.text or "").strip()
-                continue
-            if key in fields or (key in frayxel_trace.FIELDS and (
+            detail = name == "StandaloneXeFGStreamline" and key in details
+            if detail or key in fields or (key in frayxel_trace.FIELDS and (
                     name in frayxel_trace.EVENTS or name == "StandaloneXeFGStreamline")):
                 value = (entry.text or "").strip()
-                properties[key] = int(value.lower() == "true") if value.lower() in ("true", "false") else integer(value)
+                if detail and key in SL_TEXT:
+                    properties[key] = value
+                    continue
+                try:
+                    properties[key] = int(value.lower() == "true") if value.lower() in ("true", "false") else integer(value)
+                except ValueError:
+                    if not detail:
+                        raise
         if provider == PCL and name != "PCLStatsInput" and not {"Marker", "FrameID"} <= properties.keys():
             raise ValueError("Unrecognized PCL event")
         if name == "StandaloneXeFGStreamline" and "Token" not in properties:
@@ -1444,16 +1454,45 @@ def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
 
     physical = packets[0].chain
     sdk, vfg, presents = [], [], []
+    submissions = defaultdict(list)
     for event in inputs:
         p = event["properties"]
-        if event["name"] == "StandaloneXeFGStreamline" and p.get("Result") == 0 and p.get("Confirmed"):
-            sdk.append(p)
+        if event["name"] == "StandaloneXeFGStreamline":
+            if event["qpc"] >= first:
+                submissions[tuple(p.get(k) for k in SL_RECEIPT)].append(p)
+            if p.get("Result") == 0 and p.get("Confirmed"):
+                sdk.append(p)
         elif (event["name"] == "StandaloneVfgDx12Present" and p.get("HResult") == 0
               and p.get("PhysicalSwapChain") == physical):
             vfg.append(p)
         elif (event["provider"] == "DXGI" and event["id"] == 42 and event["qpc"] in matched
               and p.get("pIDXGISwapChain") == physical):
             presents.append(p)
+    # Only these diagnostics share the SceneConsumer window. The existing
+    # SDK policy and marker correlation keep the earlier input boundary.
+    states = []
+    total = confirmed = guided = 0
+    for key, calls in submissions.items():
+        state = dict(zip(SL_RECEIPT, key), samples=len(calls))
+        total += len(calls)
+        if state["Result"] == 0 and state["Confirmed"] == 1:
+            confirmed += len(calls)
+        else:
+            state["unconfirmed"] = [{k: p.get(k) for k in ("Epoch", "Sequence", "Token")} for p in calls]
+        if state["Tagged"] == 1 and state["ColorOnly"] == 0:
+            guides = []
+            for p in calls:
+                values = {k: p.get(k) for k in SL_GUIDES}
+                if values["GuideClipToPrevious"] != 1:
+                    values["GuideClip8Q"] = None
+                if any(v is not None for v in values.values()):
+                    guides.append(values)
+            if guides:
+                state["guides"] = policies(guides, SL_GUIDES)
+                guided += len(guides)
+        states.append(state)
+    result["streamline_receipts"] = dict(available=bool(total), events=total, confirmed=confirmed,
+                                         guide_samples=guided, states=states)
     waits = [p["OutputLimitWaitCount"] for p in vfg if p.get("OutputLimitWaitCount") is not None]
     # Diagnostic stages only. None of them can substitute for a PCL echo or
     # prove that the source thread removed the forwarded window message.

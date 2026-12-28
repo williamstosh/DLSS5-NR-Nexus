@@ -281,6 +281,8 @@ Xonotic 和早期 API 的桥接测试指定 `-CaptureSeconds` 后也会自动调
 
 **Carrier 逐帧消费。** Xonotic 用 `-CaptureSeconds 10 -Reflex` 复用现有 ETW 跟踪。查看 `capture.json` 的 `reflex.scene_consumers`，分段时看 `reflex.segments[].scene_consumers`。`reflex.json` 同样保留该节。仅统计各段从首次提交至末次呈现前输出进程的 `SceneConsumer`。按输出、设备、视图、代际、epoch 和消费者分组，`sources[]` 按运动和深度来源列出连续序号闭区间 `sequence_ranges`。`events` 保留每次消费，`unique_frames` 按场景基础帧序号去重。同帧多个来源的帧数可能重叠，不能相加当作显示帧数。`rejected` 记录无效数据，`available=false` 表示缺少有效事件，不影响原采集判定。
 
+**Carrier 插帧回执。** 同一 DEV `-Reflex` 采集在 `reflex.json` 的 `streamline_receipts`（分段时在 `segments[]` 内）使用上述时间窗。`available` 和 `events` 对应宿主事件，`confirmed` 仅计 `Result=0` 且 `Confirmed=1`。`states[]` 按实际标签、原生推理、重置、SDK 报告及录制结果分组，`unconfirmed[]` 保留宿主 `Epoch/Sequence/Token`，可按令牌核对 `groups` 的实际显示时相。两次显示仍可能包含重复的基础图。`guide_samples` 和组内 `guides[]` 仅统计 `Tagged=1` 且 `ColorOnly=0` 的有效观测，标签成功与插帧确认分别统计。`GuideJitterX4096/Y4096` 除以 4096 得到像素偏移，`GuideMotionJittered` 表示运动是否带抖动，`GuideClipToPrevious=1` 时 `GuideClip8Q` 除以 4096 为实际相对矩阵的第 8 号元素（从 0 计）。缺失或不适用的量为 `null`，旧事件可能没有 `guides`。该摘要不影响原采集判定。
+
 | 角色 | 必须核验的证据 |
 | --- | --- |
 | 游戏源端 | 实际 EXE、PID、创建时间、前台窗口、回调帧序号。`source_callback_fps` 是源回调速率，`retained_sources` 统计处理端接收的有效源帧 |
