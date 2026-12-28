@@ -5027,6 +5027,9 @@ def carrier_output_order(source, output):
     return "unresolved"
 
 
+PORTAL_NO_MSAA_ARGS = ("+mat_antialias", "1", "+mat_aaquality", "0")
+PORTAL_LASER_ARGS = ("+save_disable", "1", "+sv_autosave", "0", "+save_screenshot", "0",
+                     "+map", "sp_a2_laser_intro")
 PORTAL_PAUSE_ROWS = ("返回游戏", "保存游戏", "读取最近一次的存档", "选项", "退出到主菜单")
 PORTAL_MAIN_ROWS = ("进行单人游戏", "进行双人合作", "社区实验室", "选项", "附加内容", "退出")
 
@@ -5036,11 +5039,12 @@ def verify_portal_leave_scope(cfg, out):
     args = cfg["steam_args"]
     pending = json.loads((out / "startup-pending.json").read_text(encoding="utf-8"))
     level = Path(cfg["install"]) / "portal2/maps/sp_a2_laser_intro.bsp"
+    first = next((i for i, arg in enumerate(args) if arg.startswith("+")), len(args))
+    commands = tuple(args[first:])
+    protected = commands == PORTAL_LASER_ARGS or (
+        cfg["game"] == "portal2" and commands == PORTAL_NO_MSAA_ARGS + PORTAL_LASER_ARGS)
     if (cfg["steam_scene"] != "laser-intro" or pending.get("direct_child") is not True
-            or pending.get("command") != [cfg["executable"], *args]
-            or args[-8:] != ["+save_disable", "1", "+sv_autosave", "0", "+save_screenshot", "0",
-                             "+map", "sp_a2_laser_intro"]
-            or any(arg.startswith("+") for arg in args[:-8])
+            or pending.get("command") != [cfg["executable"], *args] or not protected
             or Path(cfg["portal_map"]["path"]) != level or runner.sha(level) != cfg["portal_map"]["sha256"]):
         raise RuntimeError("Portal 2 leave request is outside the protected map launch")
     verify_portal_configs(cfg, out, for_pause=True)
@@ -5439,7 +5443,7 @@ def configure_portal(cfg, args, install):
         # Source applies these game-local console variables before the map
         # command. The ordinary video configuration is protected above.
         # Device creation/reset and its actual sample count remain evidence.
-        cfg["steam_args"] += ["+mat_antialias", "1", "+mat_aaquality", "0"]
+        cfg["steam_args"].extend(PORTAL_NO_MSAA_ARGS)
     if args.scene == "laser-intro":
         if not cfg.get("portal_profile"):
             raise ValueError("Portal 2 map requires the active Steam profile")
@@ -5456,8 +5460,7 @@ def configure_portal(cfg, args, install):
                 path = slot / (stem + suffix)
                 if not path.exists():
                     cfg["restorable_files"].append(str(path))
-        cfg["steam_args"] += ["+save_disable", "1", "+sv_autosave", "0", "+save_screenshot", "0",
-                              "+map", "sp_a2_laser_intro"]
+        cfg["steam_args"].extend(PORTAL_LASER_ARGS)
 
 
 def configure_legacy(cfg, profile, args):

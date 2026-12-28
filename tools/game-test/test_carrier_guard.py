@@ -4061,6 +4061,28 @@ class CarrierTests(unittest.TestCase):
         session.event.assert_any_call("portal_return_observed", verified=False)
         self.assertEqual(self.dda.call_count, 3)
 
+    def test_portal_leave_accepts_only_the_dx9_no_msaa_prefix_on_the_protected_map(self):
+        session = self.portal_leave_fixture()
+        args = session.cfg["steam_args"]
+        split = args.index("+save_disable")
+        no_msaa = ["+mat_antialias", "1", "+mat_aaquality", "0"]
+
+        def launch(prefix, game="portal2"):
+            command = args[:split] + prefix + args[split:]
+            runner.dump(self.out / "startup-pending.json", dict(direct_child=True, command=[str(self.exe), *command]))
+            return dict(session.cfg, game=game, steam_args=command)
+
+        for variant in (no_msaa[:-1] + ["1"], no_msaa[2:] + no_msaa[:2], no_msaa * 2, ["+load", "quick"] + no_msaa):
+            with self.assertRaisesRegex(RuntimeError, "protected map launch"):
+                steam_game.verify_portal_leave_scope(launch(variant), self.out)
+        with self.assertRaisesRegex(RuntimeError, "protected map launch"):
+            steam_game.verify_portal_leave_scope(launch(no_msaa, "portal2-vulkan"), self.out)
+
+        session.cfg = launch(no_msaa)
+        session.shutdown_game()
+        session.event.assert_any_call("portal_leave_requested", pid=self.source["pid"], hwnd=self.source["hwnd"])
+        steam_game.verify_portal_configs.assert_called_with(session.cfg, self.out, for_pause=True)
+
     def test_portal_leave_refuses_changed_save_policy_even_for_matching_launch_command(self):
         session = self.portal_leave_fixture()
         args = session.cfg["steam_args"]
