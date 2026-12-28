@@ -54,7 +54,7 @@ class MotionAudit12 {
     ComPtr<ID3D12DescriptorHeap> descriptors;
     Resource constants, readback, decoded;
     uint64_t submitted = 0;
-    bool pending = false;
+    UINT first_hypothesis = 0, cost_count = 0;
   };
   struct Candidate {
     uint64_t key = 0;
@@ -137,11 +137,11 @@ class MotionAudit12 {
     for (;;) {
       Slot* oldest = nullptr;
       for (auto& slot : slots_) {
-        if (slot.pending && (!oldest || slot.submitted < oldest->submitted)) oldest = &slot;
+        if (slot.cost_count && (!oldest || slot.submitted < oldest->submitted)) oldest = &slot;
       }
       if (!oldest || oldest->submitted > completed) return;
-      oldest->pending = false;
-      const D3D12_RANGE range{0, (FIRST_COST + count_) * sizeof(UINT)};
+      const UINT costs = std::exchange(oldest->cost_count, 0u);
+      const D3D12_RANGE range{0, (FIRST_COST + costs) * sizeof(UINT)};
       void* data = nullptr;
       if (FAILED(oldest->readback->Map(0, &range, &data))) continue;
       const auto* words = static_cast<const UINT*>(data);
@@ -149,7 +149,9 @@ class MotionAudit12 {
       pair.samples = words[0];
       pair.noData = words[1];
       pair.still = words[2];
-      for (UINT i = 0; i < count_; ++i) pair.warped[i] = words[FIRST_COST + i];
+      for (UINT i = 0; i < costs; ++i) {
+        pair.warped[oldest->first_hypothesis + i] = words[FIRST_COST + i];
+      }
       const D3D12_RANGE none{};
       oldest->readback->Unmap(0, &none);
       if (pair.samples <= MAX_POINTS && pair.noData <= MAX_POINTS - pair.samples) audit_.Add(pair);
@@ -206,12 +208,15 @@ class MotionAudit12 {
     sequence_ = history_ = 0;
     audit_ = {};
     count_ = 0;
-    for (auto& slot : slots_) slot.pending = false;
+    for (auto& slot : slots_) {
+      slot.cost_count = 0;
+    }
   }
 
   Verdict State() const noexcept { return audit_.State(); }
   uint32_t Pairs() const noexcept { return audit_.Pairs(); }
   double BestRatio() const noexcept { return audit_.BestRatio(); }
+  UINT PendingCosts(UINT slot) const noexcept { return slot < SLOT_COUNT ? slots_[slot].cost_count : 0u; }
 
   // Both imports enter and leave in COMMON. The selected source slot is
   // reusable only after its copy point and the add-on's guide-reader fence.
@@ -273,9 +278,17 @@ class MotionAudit12 {
       while (uint64_t{half_width / stride} * (half_height / stride) > MAX_POINTS) ++stride;
       cb.grid = {half_width / stride, half_height / stride, stride};
       if (uint64_t{cb.grid[0]} * cb.grid[1] < policy::kMinAuditSamples) return abandon();
-      cb.modes[3] = compare ? count_ : 0u;
+      // Once row order is settled, Audit::Watch only compares the winning
+      // reading with still. An earlier pending pair can reopen learning, so
+      // keep the full set in that case and never feed partial costs to it.
+      if (compare) {
+        const bool watch = !learning && !audit_.ByMovers()
+            && std::ranges::none_of(slots_, [](const Slot& item) { return item.cost_count != 0; });
+        entry.first_hypothesis = (watch ? audit_.Best() : 0u);
+        cb.modes[3] = (watch ? 1u : count_);
+      }
       for (UINT i = 0; i < cb.modes[3]; ++i) {
-        const auto reading = policy::DecodeOf(hypotheses_[i], width, height);
+        const auto reading = policy::DecodeOf(hypotheses_[entry.first_hypothesis + i], width, height);
         cb.hypothesis[i] = {reading.biasX, reading.biasY, reading.scaleX * half_width / width,
                             reading.scaleY * half_height / height};
         cb.flags[i] = {reading.marker, reading.flipped, reading.curve};
@@ -329,7 +342,7 @@ class MotionAudit12 {
                  (cb.grid[0] + span - 1) / span, (cb.grid[1] + span - 1) / span);
         Transition(commands, previous_.Get(), read, common);
         Transition(commands, sums_.Get(), write, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        commands->CopyBufferRegion(entry.readback.Get(), 0, sums_.Get(), 0, (FIRST_COST + count_) * sizeof(UINT));
+        commands->CopyBufferRegion(entry.readback.Get(), 0, sums_.Get(), 0, (FIRST_COST + cb.modes[3]) * sizeof(UINT));
       }
       Transition(commands, luma_.Get(), compare ? read : write, common);
       std::swap(luma_, previous_);
@@ -337,7 +350,7 @@ class MotionAudit12 {
     }
     Transition(commands, sums_.Get(), compare ? D3D12_RESOURCE_STATE_COPY_SOURCE : write, common);
     if (decode || compare) Transition(commands, candidate, read, common);
-    entry.pending = compare;
+    entry.cost_count = cb.modes[3];
     entry.submitted = next_signal;
     return decode ? entry.decoded.Get() : nullptr;
   }

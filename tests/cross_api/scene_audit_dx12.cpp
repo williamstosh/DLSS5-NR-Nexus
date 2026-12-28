@@ -57,9 +57,7 @@ void Exercise(d3d12_test::Gpu& gpu, bool half) {
     return audit.Record(gpu.device.Get(), gpu.list.Get(), color.Get(), velocity.Get(), key, sequence, reference,
                         static_cast<UINT>(sequence % bridge::SLOT_COUNT), completed, gpu.serial + 1, width, height);
   };
-  const auto start = gpu.serial;
-  constexpr UINT LAST = policy::kMinAuditPairs + 1;
-  for (UINT frame = 0; frame <= LAST; ++frame) {
+  const auto draw = [&](UINT frame, bool invert = false) {
     // Same translating noise as the production DX11 audit regression.
     for (UINT y = 0; y < HEIGHT; ++y) {
       for (UINT x = 0; x < WIDTH; ++x) {
@@ -68,10 +66,15 @@ void Exercise(d3d12_test::Gpu& gpu, bool half) {
         UINT noise = a * 0x219C8975u ^ b * 0xF32119DBu;
         noise ^= noise >> 13;
         noise *= 0x85EBCA6Bu;
-        pixels[y * WIDTH + x] = (noise >> 31) ? 0xffffffffu : 0xff000000u;
+        pixels[y * WIDTH + x] = (((noise >> 31) != 0) != invert ? 0xffffffffu : 0xff000000u);
       }
     }
     upload(color.Get(), picture, pixels, WIDTH * 4);
+  };
+  const auto start = gpu.serial;
+  constexpr UINT LAST = policy::kMinAuditPairs + 1;
+  for (UINT frame = 0; frame <= LAST; ++frame) {
+    draw(frame);
     // Hide the first completion for one extra iteration. Collect must wait
     // for the supplied copy point, then ingest both receipts in order.
     const auto done = frame == 2 ? start : gpu.fence->GetCompletedValue();
@@ -108,10 +111,47 @@ void Exercise(d3d12_test::Gpu& gpu, bool half) {
   }
   Check(!record(17, LAST + 3, LAST + 2, gpu.serial), "skipped source used an unrelated reference");
   gpu.Submit();
-  Check(!record(18, LAST + 4, LAST + 3, gpu.serial) && !audit.Pairs(), "changed attachment inherited proof");
+  UINT sequence = LAST + 3;
+  if (half) {
+    // The mirrored pixel reading has a nonzero index. Invert the translated
+    // picture as in the DX11 test so the winning reading loses both windows.
+    constexpr UINT LOSS = policy::kWatchWindowPairs * policy::kLostWindows;
+    for (UINT pair = 1; pair <= LOSS; ++pair) {
+      sequence = policy::kWatchEveryFrames * pair;
+      draw(0);
+      Check(!record(17, sequence, sequence - 1, gpu.serial), "watch crossed a reference gap");
+      gpu.Submit();
+      ++sequence;
+      draw(1, true);
+      Check(record(17, sequence, sequence - 1, gpu.serial) && audit.PendingCosts(sequence % bridge::SLOT_COUNT) == 1,
+            "settled watch did not compare just the proven reading");
+      gpu.Submit();
+    }
+
+    // Hold the last loss in flight across the next watch. Its two frames use
+    // the two other slots. Their full comparison starts the new learning run.
+    const auto completed = gpu.serial - 1;
+    sequence += policy::kWatchEveryFrames - 1;
+    draw(0);
+    Check(!record(17, sequence, sequence - 1, completed), "watch reference gap with delayed completion");
+    gpu.Submit();
+    ++sequence;
+    draw(1);
+    Check(record(17, sequence, sequence - 1, completed)
+              && audit.PendingCosts(sequence % bridge::SLOT_COUNT) == policy::kMaxHypotheses,
+          "in-flight loss requires all readings for possible relearning");
+    gpu.Submit();
+    ++sequence;
+    Check(!record(17, sequence, sequence - 1, gpu.serial) && audit.State() == policy::AuditState::eLearning
+              && audit.Pairs() == 1 && audit.BestRatio() < .1, "watch loss and ordered full-cost relearning");
+    gpu.Submit();
+  }
+  ++sequence;
+  Check(!record(18, sequence, sequence - 1, gpu.serial) && !audit.Pairs(), "changed attachment inherited proof");
   gpu.Submit();
   audit.Discontinuity();
-  Check(!record(18, LAST + 5, LAST + 4, gpu.serial) && !audit.Pairs(), "resumed with stale luminance history");
+  ++sequence;
+  Check(!record(18, sequence, sequence - 1, gpu.serial) && !audit.Pairs(), "resumed with stale luminance history");
   gpu.Submit();
 }
 }  // namespace
