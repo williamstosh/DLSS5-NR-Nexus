@@ -39,7 +39,7 @@ inline constexpr DXGI_FORMAT MotionFormat9(D3DFORMAT format) noexcept {
 
 class Slot9 {
   enum class Field { MOTION, DEPTH, BEFORE_UI };
-  depth9::Plane motion_, depth_, before_ui_;
+  depth9::Plane motion_, depth_, before_ui_, alternate_motion_, alternate_depth_;
 
   static ID3D11Texture2D* Copy(IDirect3DDevice9* device, ID3D11Device* relay, depth9::Plane& plane,
                              Image& image, Field field, D3DFORMAT format9 = D3DFMT_UNKNOWN,
@@ -71,29 +71,61 @@ class Slot9 {
     auto* texture = plane.Copy(device, relay, source.Get(), desc.Width, desc.Height, format9, format11,
                                full ? nullptr : &area, full ? nullptr : &target);
     if (texture) {
-      image = {.key = image.key, .width = width, .height = height, .format = format11,
-               .reversed = image.reversed, .reversed_known = image.reversed_known};
+      image.handle = image.view = 0;
+      image.width = width;
+      image.height = height;
+      image.format = format11;
+      image.x = image.y = image.subresource = 0;
+      image.samples = 1;
+      image.storage_height = desc.Height;
     }
     return texture;
   }
 
  public:
   Relay11 ready;
+  depth9::Alternate spare;
 
   void Capture(IDirect3DDevice9* device, ID3D11Device* relay, const Frame& fields, uint64_t generation,
-               uint64_t sequence, D3DFORMAT format9, DXGI_FORMAT format11) noexcept {
+               uint64_t sequence, D3DFORMAT format9, DXGI_FORMAT format11, const depth9::Ready& main) noexcept {
     auto captured = fields;
+    if (SameRegion(fields.motion, fields.alternate_motion)) captured.alternate_motion = {};
+    if (SameRegion(fields.depth, fields.alternate_depth)) captured.alternate_depth = {};
     auto* motion = Copy(device, relay, motion_, captured.motion, Field::MOTION);
     if (!motion) captured.motion = {};
+    auto* other_motion = Copy(device, relay, alternate_motion_, captured.alternate_motion, Field::MOTION);
+    if (!other_motion) captured.alternate_motion = {};
     auto* before_ui = Copy(device, relay, before_ui_, captured.before_ui, Field::BEFORE_UI, format9, format11);
     if (!before_ui) captured.before_ui = {};
-    // A graph-selected R16F/R32F surface can coexist with the INTZ slot.
-    // Copy keeps native INTZ in the converter and never draws it twice.
-    auto* depth = Copy(device, relay, depth_, captured.depth, Field::DEPTH);
-    if (!depth) captured.depth = {};
-    if (motion || before_ui || depth || captured.camera || captured.jitter_known || captured.raster_shifted) {
-      ready = {.fields = captured, .motion = motion, .before_ui = before_ui, .depth = depth,
-               .generation = generation, .sequence = sequence};
+
+    // The event/primary INTZ is already carried by Ready, with its own
+    // generation and camera. Keep the graph key but never copy its D twice.
+    const auto depth = [&](depth9::Plane& plane, Image& image, bool& normalized) -> ID3D11Texture2D* {
+      if (!image) return nullptr;
+      const bool primary = main.texture && main.graph_key && main.graph_key == image.key;
+      const auto& mapped = primary ? main : spare.depth;
+      if (mapped.texture && mapped.graph_key && mapped.graph_key == image.key) {
+        image.handle = image.view = 0;
+        image.format = mapped.format;
+        image.reversed = mapped.reversed;
+        image.subresource = 0;
+        image.samples = 1;
+        normalized = true;
+        return primary ? nullptr : mapped.texture;
+      }
+      auto* texture = Copy(device, relay, plane, image, Field::DEPTH);
+      if (!texture) image = {};
+      return texture;
+    };
+    bool normalized = false, other_normalized = false;
+    auto* first = depth(depth_, captured.depth, normalized);
+    auto* second = depth(alternate_depth_, captured.alternate_depth, other_normalized);
+    if (motion || other_motion || before_ui || first || second || main.graph_key || captured.camera
+        || captured.jitter_known || captured.raster_shifted || captured.jitter_declared || captured.jitter_mixed
+        || captured.reset) {
+      ready = {.fields = captured, .motion = motion, .before_ui = before_ui, .depth = first,
+               .generation = generation, .sequence = sequence, .normalized_depth = normalized,
+               .alternate_motion = other_motion, .alternate_depth = second, .alternate_normalized_depth = other_normalized};
     }
   }
 
@@ -103,6 +135,10 @@ class Slot9 {
     motion_.ReleaseIfIdle();
     depth_.ReleaseIfIdle();
     before_ui_.ReleaseIfIdle();
+    alternate_motion_.ReleaseIfIdle();
+    alternate_depth_.ReleaseIfIdle();
+    spare.depth = {};
+    spare.plane.ReleaseIfIdle();
   }
 };
 

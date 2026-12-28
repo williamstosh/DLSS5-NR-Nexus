@@ -23,6 +23,7 @@
 
 #include "depth_source_dx9.hpp"
 #include "scene_legacy_dx9.hpp"
+#include "scene_legacy_on12.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
@@ -274,6 +275,7 @@ class Dx9Source {
         if (SUCCEEDED(hr) && SUCCEEDED(hr = underlying->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue_)))
             && SUCCEEDED(hr = underlying->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&returned_)))) {
           status_.path = Path::ON12;
+          depth_ = depth9::Converter(desc.Width, desc.Height);
           status_.luid = underlying->GetAdapterLuid();
         } else {
           status_.interop_error = hr;
@@ -312,7 +314,13 @@ class Dx9Source {
         hr = device->StretchRect(back_buffer, nullptr, next->surface.Get(), nullptr, D3DTEXF_NONE);
         if (SUCCEEDED(hr)) {
           if constexpr (!std::is_same_v<Capture, std::nullptr_t>) {
-            auto depth = capture_depth(device.Get(), relay_.Get(), next->plane);
+            auto depth = [&] {
+              if constexpr (requires { capture_depth(device.Get(), relay_.Get(), next->plane, next->scene.spare); }) {
+                return capture_depth(device.Get(), relay_.Get(), next->plane, next->scene.spare);
+              } else {
+                return capture_depth(device.Get(), relay_.Get(), next->plane);
+              }
+            }();
             if (next->plane.Owns(depth)) {
               depth.source_qpc = capture.QuadPart;
               next->depth = depth;
@@ -321,7 +329,7 @@ class Dx9Source {
           if constexpr (requires { sink->GetSceneTicket(capture.QuadPart); }) {
             if (const auto ticket = sink->GetSceneTicket(capture.QuadPart); ticket.sequence) {
               next->scene.Capture(device.Get(), relay_.Get(), fields, ticket.generation, ticket.sequence,
-                                  format9_, format11_);
+                                  format9_, format11_, next->depth);
             }
           }
           hr = next->ready->Issue(D3DISSUE_END);
@@ -390,29 +398,18 @@ class Dx9Source {
       source = converted_.Get();
     }
     if (status_.path == Path::ON12) {
-      Ptr<ID3D12Resource> color;
-      hr = on12_->UnwrapUnderlyingResource(source, queue_.Get(), IID_PPV_ARGS(&color));
+      auto frame = resolve_.PrepareFrame(*sink, device.Get(), format9_, desc.Width, desc.Height, fields);
+      bool accepted = false;
+      {
+        legacy::Checkout9On12 checkout(on12_.Get(), queue_.Get(), returned_.Get(), value_, status_.error);
+        hr = checkout.Open(source);
+        if (SUCCEEDED(hr)) accepted = checkout.Submit(*sink, capture.QuadPart, frame, depth_);
+      }
       if (SUCCEEDED(hr)) {
-        // The translation layer orders prior D3D9 writes on our queue. Check
-        // the resource back in even if the sink refuses the frame or throws.
-        bool accepted = false;
-        {
-          struct Checkout {
-            Dx9Source* owner;
-            IDirect3DSurface9* surface;
-            ~Checkout() {
-              auto* fence = owner->returned_.Get();
-              const auto signal = owner->queue_->Signal(fence, ++owner->value_);
-              const auto result = owner->on12_->ReturnUnderlyingResource(
-                  surface, (SUCCEEDED(signal) ? 1u : 0u), &owner->value_, &fence);
-              owner->status_.error = (FAILED(signal) ? signal : result);
-            }
-          } checkout{this, source};
-          accepted = sink->Submit12(queue_.Get(), color.Get(), D3D12_RESOURCE_STATE_COMMON, capture.QuadPart);
-        }
         if (FAILED(status_.error)) return Fail(status_.error);
         return accepted;
       }
+      resolve_ = {};
       status_.interop_error = hr;
       hr = OpenRelay(device.Get());
       if (FAILED(hr)) return Fail(hr);
@@ -622,6 +619,7 @@ class Dx9Source {
   uint64_t retry_at_ = 0;
   Ptr<IDirect3DSurface9> converted_;
 
+  legacy::Resolve9On12 resolve_;
   Ptr<IDirect3DDevice9On12> on12_;
   Ptr<ID3D12CommandQueue> queue_;
   Ptr<ID3D12Fence> returned_;

@@ -333,37 +333,70 @@ class GlSource {
       return copied;
     };
 
-    const bool motion = scene::Attachable(fields.motion) && fields.motion.width <= width && fields.motion.height <= height;
+    const auto usable_motion = [&](const legacy::Image& image) {
+      return scene::Attachable(image) && image.width <= width && image.height <= height && scene::InternalFormat(image.format);
+    };
+    const bool motion = usable_motion(fields.motion);
+    const bool other_motion = usable_motion(fields.alternate_motion)
+        && !(motion && legacy::SameRegion(fields.motion, fields.alternate_motion));
     const bool hudless = scene::Attachable(fields.before_ui) && fields.before_ui.width == width && fields.before_ui.height == height;
     const bool native = depth_gl::Matches(source, context, dc, width, height);
+    const auto same_binding = [&](const legacy::Image& image) {
+      return native && source.object && source.object == static_cast<GLuint>(image.handle)
+          && ((source.kind == depth_gl::Kind::RENDERBUFFER_D24S8) == (scene::Target(image) == scene::RENDERBUFFER));
+    };
     const bool observed = scene::Attachable(fields.depth);
-    const bool same = native && observed && source.object && source.object == static_cast<GLuint>(fields.depth.handle)
-        && ((source.kind == depth_gl::Kind::RENDERBUFFER_D24S8) == (scene::Target(fields.depth) == scene::RENDERBUFFER));
-    depth_gl::Source chosen{};
-    // A traced input belongs to this output. An unlinked geometry pick
-    // can fill a missing or failed attachment, but does not displace one.
-    // For the same binding use the graph's active region and the existing
-    // clear evidence in a single conversion.
-    const bool graph_first = observed && (fields.linked_depth || same || !native);
-    const auto convert = [&](auto write) -> GLuint {
-      const auto capture = [&] {
-        chosen = source;
-        return write(chosen, legacy::Image{});
+    const bool other_depth = scene::Attachable(fields.alternate_depth)
+        && !(observed && legacy::SameRegion(fields.depth, fields.alternate_depth));
+    // A captured attachment already scheduled for the second plane only
+    // contributes its direction/identity there. Do not copy it twice.
+    const bool primary_capture = native && !(other_depth && same_binding(fields.alternate_depth));
+    const bool primary_depth = observed || primary_capture;
+    const auto metadata = [&] {
+      auto sent = fields;
+      sent.motion = sent.before_ui = sent.depth = {};
+      sent.alternate_motion = sent.alternate_depth = {};
+      sent.linked_depth = sent.alternate_linked_depth = false;
+      return sent;
+    };
+    const auto copied_image = [&](legacy::Image image, uint64_t handle, DXGI_FORMAT format, bool before_ui) {
+      image.handle = handle;
+      image.format = format;
+      image.view = image.subresource = 0;
+      image.samples = 1;
+      image.x = image.y = 0;
+      image.storage_height = height;
+      image.bottom_up = !before_ui;
+      return image;
+    };
+    const auto convert = [&](legacy::Frame& sent, bool alternate, DXGI_FORMAT format, auto write) -> GLuint {
+      const auto& image = alternate ? fields.alternate_depth : fields.depth;
+      const bool linked = alternate ? fields.alternate_linked_depth : fields.linked_depth;
+      const bool same = (alternate || observed) && same_binding(image);
+      const auto record = [&](const depth_gl::Source& input, const legacy::Image& region) {
+        const auto texture = write(input, region);
+        if (texture) {
+          auto& output = alternate ? sent.alternate_depth : sent.depth;
+          output = {.handle = (uint64_t{GL_TEXTURE_2D} << 40) | texture, .key = input.generation,
+                    .width = width, .height = height, .format = format, .reversed = input.reversed,
+                    .reversed_known = !region || same || region.reversed_known, .storage_height = height, .bottom_up = true};
+          (alternate ? sent.alternate_linked_depth : sent.linked_depth) = region && linked;
+        }
+        return texture;
       };
-      if (native && !graph_first) {
-        if (const auto texture = capture()) return texture;
+      // Keep the original attachment if the graph has no output link.
+      // A failed preferred conversion can still use the other binding.
+      const bool use_capture = !alternate && primary_capture && !same;
+      if (use_capture && !linked) {
+        if (const auto texture = record(source, {})) return texture;
       }
-      if (observed) {
-        chosen = {.context = context, .dc = dc, .width = width, .height = height,
-                  .generation = same ? source.generation : fields.depth.key,
-                  .reversed = same && !fields.depth.reversed_known ? source.reversed : scene::RawReversed(fields.depth)};
-        if (const auto texture = write(chosen, fields.depth)) return texture;
+      if (alternate || observed) {
+        const depth_gl::Source input{.context = context, .dc = dc, .width = width, .height = height,
+                                    .generation = same ? source.generation : image.key,
+                                    .reversed = same && !image.reversed_known ? source.reversed : scene::RawReversed(image)};
+        if (const auto texture = record(input, image)) return texture;
       }
-      if (native && graph_first && !same) {
-        if (const auto texture = capture()) return texture;
-      }
-      chosen = {};
-      return 0;
+      return use_capture && linked ? record(source, {}) : 0u;
     };
 
     if (route_ == Route::EXTERNAL_D3D12) {
@@ -396,55 +429,68 @@ class GlSource {
           sink->Depth12(slot, depth_mode);
           sink->Publish12(slot, source.generation, source.reversed);
         };
-        [[maybe_unused]] legacy::Frame sent = fields;
-        sent.motion = sent.before_ui = sent.depth = {};
-        std::array<GLuint, 4> textures{target.texture};
-        std::array<GLenum, 4> layouts{};
+        [[maybe_unused]] auto sent = metadata();
+        std::array<GLuint, PLANE_COUNT + 1> textures{target.texture};
+        std::array<GLenum, PLANE_COUNT + 1> layouts{};
         layouts.fill(gl::LAYOUT_GENERAL);
-        GLuint count = 1, depth = 0;
+        GLuint count = 1;
         if constexpr (depth_capable) {
           const auto mode = requested_depth();
 #if defined(NR_NEXUS_DEV_CONTROL)
           if (mode) depth_result_ = DepthResult::MISSING_SOURCE;
 #endif
-          if (mode && depth_.Supported() && (native || observed)) {
-            const auto record = [&](const auto& plane) {
-              depth = convert([&](const depth_gl::Source& input, const legacy::Image& image) {
-                return depth_.Record(api_, input, slot, plane.texture_handle, plane.format, plane.generation, image);
-              });
+          if (mode && depth_.Supported() && (primary_depth || other_depth)) {
+            const auto transfer = [&](bool alternate, auto acquire) {
+              const auto record = [&](const auto& plane) {
+                return convert(sent, alternate, plane.format, [&](const depth_gl::Source& input, const legacy::Image& image) {
+                  return depth_.Record(api_, input, slot, plane.texture_handle, plane.format, plane.generation, image, alternate);
+                });
+              };
+              const auto plane = acquire(mode);
+              auto texture = record(plane);
+              if (!texture && plane.format == DXGI_FORMAT_R16_FLOAT && depth_.ImportFailed()) texture = record(acquire(2u));
+              if (texture) textures[count++] = texture;
 #if defined(NR_NEXUS_DEV_CONTROL)
-              depth_result_ = depth ? DepthResult::PAIRED
-                  : plane.texture_handle ? DepthResult::CONVERSION_FAILED : DepthResult::MISSING_PLANE;
+              if (texture) depth_result_ = DepthResult::PAIRED;
+              else if (!sent.depth) depth_result_ = plane.texture_handle ? DepthResult::CONVERSION_FAILED : DepthResult::MISSING_PLANE;
 #endif
             };
-            const auto plane = sink->Depth12(slot, mode);
-            record(plane);
-            if (!depth && plane.format == DXGI_FORMAT_R16_FLOAT && depth_.ImportFailed()) record(sink->Depth12(slot, 2));
+            if (primary_depth) transfer(false, [&](UINT precision) { return sink->Depth12(slot, precision); });
+            if constexpr (requires { sink->Depth12(slot, mode, true); }) {
+              if (other_depth) transfer(true, [&](UINT precision) { return sink->Depth12(slot, precision, true); });
+            }
           }
-          if (depth) textures[count++] = depth;
-          else depth_.OnColorOnly(api_);
+          if (!sent.depth && !sent.alternate_depth) depth_.OnColorOnly(api_);
         }
         constexpr bool legacy_sink = requires {
           sink->Motion12(slot, fields.motion.format);
           sink->Hudless12(slot);
-          sink->PublishLegacy12(slot, chosen.generation, chosen.reversed, sent);
+          sink->PublishLegacy12(slot, sent.depth.key, sent.depth.reversed, sent);
         };
         if constexpr (legacy_sink) {
           const auto write = [&](Plane& plane, const auto& external, GLenum internal,
                                  const legacy::Image& image, bool before_ui) -> legacy::Image {
             if (!external.texture_handle || !internal) return {};
-            if (plane.handle != external.texture_handle || plane.generation != external.generation) {
+            if (plane.handle != external.texture_handle || plane.generation != external.generation || plane.format != external.format) {
               ReleasePlane(plane);
               plane.handle = external.texture_handle;
+              plane.format = external.format;
               plane.generation = external.generation;
               plane.failed = !import_texture(&plane, gl::D3D12_RESOURCE, plane.handle, internal);
             }
             if (plane.failed || !blit(&plane, &image, before_ui)) return {};
             textures[count++] = plane.texture;
-            return image;
+            return copied_image(image, (uint64_t{GL_TEXTURE_2D} << 40) | plane.texture, plane.format, before_ui);
           };
           if (motion) sent.motion = write(target.planes[MOTION], sink->Motion12(slot, fields.motion.format),
                                           scene::InternalFormat(fields.motion.format), fields.motion, false);
+          if constexpr (requires { sink->Motion12(slot, fields.alternate_motion.format, true); }) {
+            if (other_motion) {
+              const auto& image = fields.alternate_motion;
+              sent.alternate_motion = write(target.planes[OTHER_MOTION], sink->Motion12(slot, image.format, true),
+                                            scene::InternalFormat(image.format), image, false);
+            }
+          }
           if (hudless) sent.before_ui = write(target.planes[HUDLESS], sink->Hudless12(slot), internal_format_, fields.before_ui, true);
         }
         // A signal is irrevocable. Publish this exact batch once, even when the
@@ -452,11 +498,10 @@ class GlSource {
         api_.signal(target.semaphore, 0, nullptr, count, textures.data(), layouts.data());
         glFlush();
         if constexpr (legacy_sink) {
-          sent.linked_depth = fields.linked_depth && depth && chosen.kind == depth_gl::Kind::NONE;
-          return sink->PublishLegacy12(slot, chosen.generation, chosen.reversed, sent);
+          return sink->PublishLegacy12(slot, sent.depth.key, sent.depth.reversed, sent);
         }
         if constexpr (depth_capable) {
-          if (depth) return sink->Publish12(slot, chosen.generation, chosen.reversed);
+          if (sent.depth) return sink->Publish12(slot, sent.depth.key, sent.depth.reversed);
         }
         return sink->Publish12(slot);
       }
@@ -564,11 +609,11 @@ class GlSource {
         }
         if (!prepare(target, format_, internal_format_)) break;
         if (keyed && !api_.acquire_key(target.memory, 0, 0)) continue;
-        std::array<HANDLE, 4> objects{target.object};
+        std::array<HANDLE, PLANE_COUNT + 1> objects{target.object};
         GLint count = 1;
-        std::array<bool, 3> writing{};
+        std::array<bool, PLANE_COUNT> writing{};
         if constexpr (relay_capable) {
-          target.relay = {.fields = fields};
+          target.relay = {.fields = metadata()};
           if (keyed) {
             const auto ticket = sink->GetSceneTicket(stamp.QuadPart);
             target.relay.generation = ticket.generation;
@@ -585,27 +630,34 @@ class GlSource {
             writing[field] = true;
             return true;
           };
-          if (motion && sink->RequestedMotion()) {
-            auto& plane = target.planes[MOTION];
-            const auto format = fields.motion.format;
-            // Some D3D11 devices expose RG32F for local rendering only.
-            // Convert with the same blit when that shared allocation failed.
-            if (format == DXGI_FORMAT_R32G32_FLOAT && plane.substitute) {
-              open(MOTION, DXGI_FORMAT_R16G16_FLOAT, scene::InternalFormat(DXGI_FORMAT_R16G16_FLOAT));
-            } else if (!open(MOTION, format, scene::InternalFormat(format)) && plane.failed
-                       && format == DXGI_FORMAT_R32G32_FLOAT) {
-              open(MOTION, DXGI_FORMAT_R16G16_FLOAT, scene::InternalFormat(DXGI_FORMAT_R16G16_FLOAT));
-              plane.substitute = true;
-            }
+          if ((motion || other_motion) && sink->RequestedMotion()) {
+            const auto open_motion = [&](size_t field, DXGI_FORMAT format) {
+              auto& plane = target.planes[field];
+              // Some D3D11 devices expose RG32F for local rendering only.
+              // Convert with the same blit when that shared allocation failed.
+              if (format == DXGI_FORMAT_R32G32_FLOAT && plane.substitute) {
+                open(field, DXGI_FORMAT_R16G16_FLOAT, scene::InternalFormat(DXGI_FORMAT_R16G16_FLOAT));
+              } else if (!open(field, format, scene::InternalFormat(format)) && plane.failed
+                         && format == DXGI_FORMAT_R32G32_FLOAT) {
+                open(field, DXGI_FORMAT_R16G16_FLOAT, scene::InternalFormat(DXGI_FORMAT_R16G16_FLOAT));
+                plane.substitute = true;
+              }
+            };
+            if (motion) open_motion(MOTION, fields.motion.format);
+            if (other_motion) open_motion(OTHER_MOTION, fields.alternate_motion.format);
           }
           if (hudless && sink->RequestedHudless()) open(HUDLESS, format_, internal_format_);
-          if (const auto mode = requested_depth(); mode && depth_.Supported() && (native || observed)) {
-            auto& plane = target.planes[DEPTH];
-            const auto format = mode == 2 || plane.substitute ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT;
-            if (!open(DEPTH, format, scene::InternalFormat(format)) && format == DXGI_FORMAT_R16_FLOAT && plane.failed) {
-              open(DEPTH, DXGI_FORMAT_R32_FLOAT, scene::InternalFormat(DXGI_FORMAT_R32_FLOAT));
-              plane.substitute = true;
-            }
+          if (const auto mode = requested_depth(); mode && depth_.Supported()) {
+            const auto open_depth = [&](size_t field) {
+              auto& plane = target.planes[field];
+              const auto format = mode == 2 || plane.substitute ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT;
+              if (!open(field, format, scene::InternalFormat(format)) && format == DXGI_FORMAT_R16_FLOAT && plane.failed) {
+                open(field, DXGI_FORMAT_R32_FLOAT, scene::InternalFormat(DXGI_FORMAT_R32_FLOAT));
+                plane.substitute = true;
+              }
+            };
+            if (primary_depth) open_depth(DEPTH);
+            if (other_depth) open_depth(OTHER_DEPTH);
           }
         }
         if (!keyed && !api_.lock(interop_device_, count, objects.data())) {
@@ -624,49 +676,37 @@ class GlSource {
         if constexpr (relay_capable) {
           auto& relay = target.relay;
           auto& sent = relay.fields;
-          sent.motion = sent.depth = sent.before_ui = {};
-          const auto publish = [&](size_t field, legacy::Image image) {
-            auto* texture = target.planes[field].color.Get();
-            image.handle = reinterpret_cast<uintptr_t>(texture);
-            image.format = target.planes[field].format;
-            image.view = image.subresource = 0;
-            image.samples = 1;
-            image.x = image.y = 0;
-            image.storage_height = height;
-            if (field == MOTION) {
-              relay.motion = texture;
-              sent.motion = image;
-            } else if (field == HUDLESS) {
-              relay.before_ui = texture;
-              sent.before_ui = image;
-            } else {
-              relay.depth = texture;
-              relay.normalized_depth = true;
-              sent.depth = image;
-            }
+          const auto copy_image = [&](size_t field, const legacy::Image& image, legacy::Image& output, ID3D11Texture2D*& texture) {
+            auto& plane = target.planes[field];
+            if (!copied || !writing[field] || !blit(&plane, &image, field == HUDLESS)) return;
+            texture = plane.color.Get();
+            output = copied_image(image, reinterpret_cast<uintptr_t>(texture), plane.format, field == HUDLESS);
           };
-          if (copied && writing[MOTION] && blit(&target.planes[MOTION], &fields.motion)) publish(MOTION, fields.motion);
-          if (copied && writing[HUDLESS] && blit(&target.planes[HUDLESS], &fields.before_ui, true)) publish(HUDLESS, fields.before_ui);
-          if (copied && writing[DEPTH]) {
-            auto& plane = target.planes[DEPTH];
+          copy_image(MOTION, fields.motion, sent.motion, relay.motion);
+          copy_image(OTHER_MOTION, fields.alternate_motion, sent.alternate_motion, relay.alternate_motion);
+          copy_image(HUDLESS, fields.before_ui, sent.before_ui, relay.before_ui);
+          const auto copy_depth = [&](size_t field, legacy::Image& image, ID3D11Texture2D*& texture, bool& normalized) {
+            if (!copied || !writing[field]) return;
+            auto& plane = target.planes[field];
             GLint draw = 0;
             glGetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &draw);
             const bool bound = bind_output(&plane);
             api_.bind_framebuffer(gl::DRAW_FRAMEBUFFER, draw);
-            if (bound && convert([&](const depth_gl::Source& input, const legacy::Image& image) {
-                  return depth_.Record11(api_, input, image, plane.framebuffer) ? plane.texture : 0u;
+            if (bound && convert(sent, field == OTHER_DEPTH, plane.format, [&](const depth_gl::Source& input, const legacy::Image& region) {
+                  return depth_.Record11(api_, input, region, plane.framebuffer, field == OTHER_DEPTH) ? plane.texture : 0u;
                 })) {
-              publish(DEPTH, {.key = chosen.generation, .width = width, .height = height,
-                              .format = plane.format, .reversed = chosen.reversed,
-                              .reversed_known = chosen.kind != depth_gl::Kind::NONE || same || fields.depth.reversed_known});
+              texture = plane.color.Get();
+              image.handle = reinterpret_cast<uintptr_t>(texture);
+              normalized = true;
             }
-          }
-          sent.linked_depth = fields.linked_depth && relay.depth && chosen.kind == depth_gl::Kind::NONE;
-          if (!relay.depth) depth_.OnColorOnly(api_);
+          };
+          copy_depth(DEPTH, sent.depth, relay.depth, relay.normalized_depth);
+          copy_depth(OTHER_DEPTH, sent.alternate_depth, relay.alternate_depth, relay.alternate_normalized_depth);
+          if (!relay.depth && !relay.alternate_depth) depth_.OnColorOnly(api_);
 #if defined(NR_NEXUS_DEV_CONTROL)
-          if (requested_depth()) depth_result_ = relay.depth ? DepthResult::PAIRED
-              : !native && !observed ? DepthResult::MISSING_SOURCE
-              : writing[DEPTH] ? DepthResult::CONVERSION_FAILED : DepthResult::MISSING_PLANE;
+          if (requested_depth()) depth_result_ = relay.depth || relay.alternate_depth ? DepthResult::PAIRED
+              : !primary_depth && !other_depth ? DepthResult::MISSING_SOURCE
+              : writing[DEPTH] || writing[OTHER_DEPTH] ? DepthResult::CONVERSION_FAILED : DepthResult::MISSING_PLANE;
 #endif
         }
         if (keyed) {
@@ -748,6 +788,14 @@ class GlSource {
           if (i == MOTION) {
             relay.motion = nullptr;
             relay.fields.motion = {};
+          } else if (i == OTHER_MOTION) {
+            relay.alternate_motion = nullptr;
+            relay.fields.alternate_motion = {};
+          } else if (i == OTHER_DEPTH) {
+            relay.alternate_depth = nullptr;
+            relay.fields.alternate_depth = {};
+            relay.fields.alternate_linked_depth = false;
+            relay.alternate_normalized_depth = false;
           } else if (i == HUDLESS) {
             relay.before_ui = nullptr;
             relay.fields.before_ui = {};
@@ -782,7 +830,7 @@ class GlSource {
   }
 
  private:
-  static constexpr size_t MOTION = 0, HUDLESS = 1, DEPTH = 2;
+  static constexpr size_t MOTION = 0, HUDLESS = 1, DEPTH = 2, OTHER_MOTION = 3, OTHER_DEPTH = 4, PLANE_COUNT = 5;
 
   struct Plane {
     GLuint framebuffer = 0;
@@ -800,7 +848,7 @@ class GlSource {
 
   struct Target : Plane {
     GLuint semaphore = 0;
-    std::array<Plane, 3> planes{};
+    std::array<Plane, PLANE_COUNT> planes{};
     legacy::Relay11 relay;
     Microsoft::WRL::ComPtr<ID3D11Fence> copy_fence;
     uint64_t copy_value = 0;

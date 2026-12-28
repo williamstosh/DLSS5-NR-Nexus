@@ -105,6 +105,21 @@ struct Sink {
     CHECK(fields.reference == posted - 1 && fields.jitter_known && fields.jitter[1] == -.125f * posted);
     CHECK(fields.camera.world_to_clip[15] == posted && !fields.motion.handle && !fields.before_ui.handle);
     CheckPixels(ctx, color, DXGI_FORMAT_B8G8R8A8_UNORM, WIDTH, HEIGHT, [&](UINT, UINT) { return Color(posted); });
+    CHECK(fields.jitter_declared == (posted == 1) && fields.jitter_mixed == (posted == 3) && fields.reset == (posted == 6));
+    if (posted == 1 || posted == 3) {
+      CHECK(fields.alternate_motion.key == 401 && !fields.alternate_motion.handle);
+      CheckPixels(ctx, planes.alternate_motion, DXGI_FORMAT_R32G32_FLOAT, WIDTH, HEIGHT, FloatMotion);
+    } else {
+      CHECK(!planes.alternate_motion);
+    }
+    if (posted == 2) {
+      CHECK(fields.alternate_depth.key == 402 && fields.alternate_depth.reversed_known
+            && fields.alternate_depth.reversed && !planes.alternate_normalized_depth);
+      CheckPixels(ctx, planes.alternate_depth, DXGI_FORMAT_R32_FLOAT, WIDTH, HEIGHT,
+                  [](UINT x, UINT y) { return 1.f - Depth(x, y); });
+    } else {
+      CHECK(!planes.alternate_depth);
+    }
     if (posted == 1 || posted == 6) {
       CHECK(fields.motion.key == 100 + posted && !fields.motion.x && !fields.motion.y);
       CHECK(fields.motion.width == 24 && fields.motion.height == 12 && fields.motion.format == DXGI_FORMAT_R16G16_FLOAT);
@@ -160,7 +175,7 @@ void Native(UINT vendor) {
   {
     Dx9Source source;
     Sink sink;
-    ComPtr<IDirect3DSurface9> back, layer, rg16, rg32, depth;
+    ComPtr<IDirect3DSurface9> back, layer, rg16, rg32, depth, inverted;
     ComPtr<IDirect3DTexture9> texture;
     ComPtr<IDirect3DQuery9> event;
     HR(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back));
@@ -173,6 +188,8 @@ void Native(UINT vendor) {
     target(D3DFMT_A8R8G8B8, &layer);
     target(D3DFMT_G32R32F, &rg32);
     target(D3DFMT_R32F, &depth);
+    target(D3DFMT_R32F, &inverted);
+    Upload(device.Get(), inverted.Get(), D3DFMT_R32F, [](UINT x, UINT y) { return 1.f - Depth(x, y); });
     Upload(device.Get(), rg32.Get(), D3DFMT_G32R32F, FloatMotion);
     Upload(device.Get(), depth.Get(), D3DFMT_R32F, Depth);
     for (UINT frame = 1; frame <= FRAMES; ++frame) {
@@ -196,7 +213,19 @@ void Native(UINT vendor) {
         fields.depth = Image(depth.Get(), 200);
         fields.depth.reversed_known = true;
       }
-      if (frame == 1 || frame == 3) fields.before_ui = Image(layer.Get(), 300);
+      if (frame == 1 || frame == 3) {
+        fields.before_ui = Image(layer.Get(), 300);
+        fields.alternate_motion = Image(rg32.Get(), 401);
+      }
+      if (frame == 2) {
+        fields.alternate_motion = fields.motion;
+        fields.alternate_depth = Image(inverted.Get(), 402);
+        fields.alternate_depth.reversed = fields.alternate_depth.reversed_known = true;
+      }
+      if (frame == 3) fields.alternate_depth = fields.depth;
+      fields.jitter_declared = frame == 1;
+      fields.jitter_mixed = frame == 3;
+      fields.reset = frame == 6;
       HR(device->ColorFill(layer.Get(), nullptr, Layer(frame)));
       HR(device->ColorFill(back.Get(), nullptr, Color(frame)));
       HR(device->BeginScene());

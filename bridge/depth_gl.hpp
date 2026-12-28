@@ -278,7 +278,7 @@ class Converter {
 
   void ReleaseImages(const gl::Api& api) noexcept {
     for (auto& image : outputs_) image.Release(api);
-    scratch_.Release(api);
+    for (auto& image : scratch_) image.Release(api);
     reader_.Release(api);
     idle_tick_ = 0;
   }
@@ -302,12 +302,12 @@ class Converter {
   // scene. Return a local texture name for the caller's *one* semaphore signal.
   GLuint Record(const gl::Api& api, const Source& source, const CaptureSlot& slot,
                 HANDLE handle, DXGI_FORMAT format, uint64_t generation,
-                const legacy::Image& observed = {}) noexcept {
+                const legacy::Image& observed = {}, bool alternate = false) noexcept {
     import_failed_ = false;
     const auto internal = format == DXGI_FORMAT_R16_FLOAT || format == DXGI_FORMAT_R32_FLOAT
         ? legacy::gl_scene::InternalFormat(format) : 0u;
     if (!supported_ || !internal || !handle || !generation || !slot.generation || !slot.value
-        || slot.index >= outputs_.size() || slot.texture_handle == handle
+        || slot.index >= SLOT_COUNT || slot.texture_handle == handle
         || wglGetCurrentContext() != source.context || wglGetCurrentDC() != source.dc
         || (api.read_dc && api.read_dc() != source.dc)) return 0;
     if (!program_ && !Initialize(api)) return 0;
@@ -315,7 +315,7 @@ class Converter {
     if (!restore.Begin(compatibility_, clip_control_)) return 0;
     const GLsizei w = static_cast<GLsizei>(source.width);
     const GLsizei h = static_cast<GLsizei>(source.height);
-    auto& output = outputs_[slot.index];
+    auto& output = outputs_[slot.index + (alternate ? SLOT_COUNT : 0)];
     if (output.handle != handle || output.generation != generation || output.format != internal) {
       output.Release(api);
       // Do not continuously re-import a failed resource of this generation.
@@ -328,19 +328,21 @@ class Converter {
       import_failed_ = true;
       return 0;
     }
-    return Draw(api, source, observed, output.framebuffer) ? output.texture : 0;
+    return Draw(api, source, observed, output.framebuffer, alternate) ? output.texture : 0;
   }
 
   // The D3D11 relay already owns and locks its target. Use the same
   // conversion as external memory, without a second import or signal.
-  bool Record11(const gl::Api& api, const Source& source, const legacy::Image& observed, GLuint framebuffer) noexcept {
+  bool Record11(const gl::Api& api, const Source& source, const legacy::Image& observed,
+                GLuint framebuffer, bool alternate = false) noexcept {
     if (!supported_ || !framebuffer || (!program_ && !Initialize(api))) return false;
     State restore(api, f_);
-    return restore.Begin(compatibility_, clip_control_) && Draw(api, source, observed, framebuffer);
+    return restore.Begin(compatibility_, clip_control_) && Draw(api, source, observed, framebuffer, alternate);
   }
 
  private:
-  bool Draw(const gl::Api& api, const Source& source, const legacy::Image& observed, GLuint framebuffer) noexcept {
+  bool Draw(const gl::Api& api, const Source& source, const legacy::Image& observed,
+            GLuint framebuffer, bool alternate) noexcept {
     namespace scene = legacy::gl_scene;
     const GLsizei w = static_cast<GLsizei>(observed ? observed.width : source.width);
     const GLsizei h = static_cast<GLsizei>(observed ? observed.height : source.height);
@@ -389,12 +391,16 @@ class Converter {
     }
     if (blit) {
       const auto attachment = Attachment(internal);
-      if (scratch_.width != w || scratch_.height != h || scratch_.format != internal) scratch_.Release(api);
-      if (!scratch_.framebuffer && !scratch_.Create(api, f_, w, h, internal, nullptr)) {
-        scratch_.Release(api);
+      // GL orders the two transfers. Only keep a second resolve texture
+      // when the other view would otherwise force a reallocation per draw.
+      const auto fits = [&](const Image& image) { return image.width == w && image.height == h && image.format == internal; };
+      auto& scratch = scratch_[alternate && !fits(scratch_[0]) ? 1 : 0];
+      if (!fits(scratch)) scratch.Release(api);
+      if (!scratch.framebuffer && !scratch.Create(api, f_, w, h, internal, nullptr)) {
+        scratch.Release(api);
         return false;
       }
-      api.bind_framebuffer(gl::DRAW_FRAMEBUFFER, scratch_.framebuffer);
+      api.bind_framebuffer(gl::DRAW_FRAMEBUFFER, scratch.framebuffer);
       const auto transfer = [&] {
         api.blit(x, y, x + w, y + h, 0, 0, w, h,
                  attachment == gl::COLOR_ATTACHMENT ? GL_COLOR_BUFFER_BIT : GL_DEPTH_BUFFER_BIT, GL_NEAREST);
@@ -406,7 +412,7 @@ class Converter {
         transfer();
       }
       x = y = 0;
-      texture = scratch_.texture;
+      texture = scratch.texture;
     }
     api.bind_framebuffer(gl::DRAW_FRAMEBUFFER, framebuffer);
     glBindTexture(GL_TEXTURE_2D, texture);
@@ -596,8 +602,9 @@ class Converter {
   bool legacy_compatibility_ = false;
   GLuint program_ = 0, sampler_ = 0, vao_ = 0;
   legacy::gl_scene::Reader reader_;
-  Image scratch_;
-  std::array<Image, SLOT_COUNT> outputs_{};
+  std::array<Image, 2> scratch_{};
+  // Both imports must remain live until the slot's single batch signal.
+  std::array<Image, SLOT_COUNT * 2> outputs_{};
   uint64_t idle_tick_ = 0;
 };
 }  // namespace renodx::addons::dlss5::bridge::depth_gl

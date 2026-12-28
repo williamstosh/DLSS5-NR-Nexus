@@ -596,7 +596,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         name = "dx9";
         auto* resource = reinterpret_cast<IDirect3DResource9*>(static_cast<uintptr_t>(buffer.handle));
         bridge::Producer::DepthTicket ticket;
-        bridge::depth9::Candidate candidate, graph;
+        bridge::depth9::Candidate candidate, graph, other;
         accepted = output->dx9.Present(static_cast<IDirect3DSurface9*>(resource), &sink,
             [&](bridge::Dx9Source::Path path, int64_t qpc) {
               sink.BeginFrame(window, source_api, color, metadata,
@@ -614,16 +614,18 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               // this frame's color, but the game still renders the next frame.
               const auto* page = sink.State();
               candidate = depth9_scope.GetCandidate(page->route.width, page->route.height, sink.RequestedCamera());
-              if (legacy_frame.depth) {
-                auto surface = bridge::legacy::Surface9(legacy_frame.depth);
+              const auto intz = [&](const bridge::legacy::Image& image) -> bridge::depth9::Candidate {
+                auto surface = bridge::legacy::Surface9(image);
                 D3DSURFACE_DESC desc{};
                 Microsoft::WRL::ComPtr<IDirect3DTexture9> texture;
-                if (surface && SUCCEEDED(surface->GetDesc(&desc))
-                    && bridge::depth9::internal::Supported(desc, page->route.width, page->route.height)
-                    && SUCCEEDED(surface->GetContainer(IID_PPV_ARGS(&texture)))) {
-                  graph = {.texture = std::move(texture), .generation = legacy_frame.depth.key,
-                           .reversed = legacy_frame.depth.reversed};
-                }
+                if (!surface || FAILED(surface->GetDesc(&desc))
+                    || !bridge::depth9::internal::Supported(desc, page->route.width, page->route.height)
+                    || FAILED(surface->GetContainer(IID_PPV_ARGS(&texture)))) return {};
+                return {.texture = std::move(texture), .generation = image.key, .reversed = image.reversed};
+              };
+              graph = intz(legacy_frame.depth);
+              if (!bridge::legacy::SameRegion(legacy_frame.depth, legacy_frame.alternate_depth)) {
+                other = intz(legacy_frame.alternate_depth);
               }
 #if defined(NR_NEXUS_DEV_CONTROL)
               auto& stats = output->depth9;
@@ -632,13 +634,15 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               depth9_scope.ReportFailure(stats.failures);
 #endif
             },
-            [&](IDirect3DDevice9* device, ID3D11Device* relay, bridge::depth9::Plane& plane) -> bridge::depth9::Ready {
+            [&](IDirect3DDevice9* device, ID3D11Device* relay, bridge::depth9::Plane& plane,
+                bridge::depth9::Alternate& spare) -> bridge::depth9::Ready {
               if (!ticket.sequence || sink.RequestedDepth() == bridge::DepthDemand::NONE) return {};
               auto result = output->dx9.Depth().Convert(device, relay, plane, candidate,
                   source_depth_dx9 == 2 || sink.RequestedDepth() == bridge::DepthDemand::FLOAT32,
-                  __bridge_depth_sm3_ps, graph, legacy_frame.linked_depth);
+                  __bridge_depth_sm3_ps, graph, legacy_frame.linked_depth || legacy_frame.alternate_linked_depth,
+                  other, &spare);
 #if defined(NR_NEXUS_DEV_CONTROL)
-              if (result.texture) ++output->depth9.converted;
+              if (result.texture || spare.depth.texture) ++output->depth9.converted;
 #endif
               result.route_generation = ticket.generation;
               result.sequence = ticket.sequence;

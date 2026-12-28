@@ -4,50 +4,66 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <utility>
 
 #include <embed/bridge_depth.h>
+#include <embed/bridge_depth_ms.h>
 #include <embed/bridge_sr_depth.h>
+#include <embed/bridge_sr_range.h>
 
 #include "../temporal_backend_api.hpp"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 #include "depth_normalized_exports.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
-// The capture borrows a readable DSV plane on the same Direct queue.
-// Reuse the DX11 Z converters. Only the exported plane changes state.
+struct DepthArea12 {
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  uint32_t x = 0, y = 0, width = 0, height = 0, subresource = 0;
+  bool secondary = false, normalized = false;
+};
+
+struct PlaneArea12 {
+  uint32_t x = 0, y = 0, subresource = 0;
+  bool secondary = false;
+};
+
+// Native read-only depth stays in place. 9On12 checks resources out in
+// COMMON and expects them back there on the same queue as the color.
 class DepthSend12 {
   template <typename T>
   using ComPtr = Microsoft::WRL::ComPtr<T>;
 
   struct Slot {
     ComPtr<ID3D12DescriptorHeap> views;
-    ComPtr<ID3D12Resource> source;
-    ComPtr<ID3D12Resource> target;
+    ComPtr<ID3D12Resource> source, target, scratch;
     ComPtr<ID3D12Resource> velocity, shared_velocity;
+    ComPtr<ID3D12Resource> before_ui, shared_ui;
   };
-  std::array<Slot, SLOT_COUNT> slots_;
+  std::array<std::array<Slot, 2>, SLOT_COUNT> slots_;
   ComPtr<ID3D12RootSignature> layout_;
-  ComPtr<ID3D12PipelineState> reverse_, forward_;
+  ComPtr<ID3D12PipelineState> reverse_, forward_, ranged_, multisampled_;
 
-  bool Prepare(ID3D12Device* device, Slot& slot, bool reversed) noexcept {
+  bool Prepare(ID3D12Device* device, Slot& slot, bool reversed, bool offset, bool msaa) noexcept {
     if (!layout_) {
       const D3D12_DESCRIPTOR_RANGE ranges[]{
           {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 1},
           {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = 1, .OffsetInDescriptorsFromTableStart = 1}};
-      const D3D12_ROOT_PARAMETER table{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                                       .DescriptorTable = {2, ranges}};
-      const D3D12_ROOT_SIGNATURE_DESC signature{.NumParameters = 1, .pParameters = &table};
+      const D3D12_ROOT_PARAMETER params[]{
+          {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {2, ranges}},
+          {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {.Num32BitValues = 8}}};
+      const D3D12_ROOT_SIGNATURE_DESC signature{.NumParameters = 2, .pParameters = params};
       ComPtr<ID3DBlob> blob;
       if (FAILED(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr))
           || FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                  IID_PPV_ARGS(&layout_)))) return false;
     }
-    auto& pipeline = reversed ? reverse_ : forward_;
+    auto& pipeline = msaa ? multisampled_ : offset ? ranged_ : reversed ? reverse_ : forward_;
     if (!pipeline) {
-      const auto bytes = reversed ? __bridge_depth : __bridge_sr_depth;
+      const auto bytes = msaa ? __bridge_depth_ms : offset ? __bridge_sr_range : reversed ? __bridge_depth : __bridge_sr_depth;
       const D3D12_COMPUTE_PIPELINE_STATE_DESC desc{.pRootSignature = layout_.Get(), .CS = {bytes.data(), bytes.size()}};
       if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)))) return false;
     }
@@ -59,14 +75,88 @@ class DepthSend12 {
     return true;
   }
 
+  static void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, UINT subresource,
+                         D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) noexcept {
+    if (from == to) return;
+    const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                         .Transition = {texture, subresource, from, to}};
+    list->ResourceBarrier(1, &barrier);
+  }
+
+  static bool Fits(const D3D12_RESOURCE_DESC& desc, const Route& route, uint32_t x, uint32_t y,
+                   uint32_t width, uint32_t height, UINT mip) noexcept {
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1 && mip < desc.MipLevels
+        && width && height && width <= route.width && height <= route.height
+        && uint64_t(x) + width <= (std::max)(UINT64{1}, desc.Width >> mip)
+        && uint64_t(y) + height <= (std::max)(1u, desc.Height >> mip);
+  }
+
+  // A typed or DENY_SHADER_RESOURCE depth surface cannot be sampled
+  // directly. Copy only plane zero, keeping the full subresource required
+  // for DSV and MSAA copies. The shader selects the active viewport.
+  static bool Scratch(Slot& slot, ID3D12Device* device, D3D12_RESOURCE_DESC desc, UINT mip,
+                      DXGI_FORMAT format) noexcept {
+    desc.Width = (std::max)(UINT64{1}, desc.Width >> mip);
+    desc.Height = (std::max)(1u, desc.Height >> mip);
+    desc.MipLevels = 1;
+    desc.Format = format;
+    desc.Flags = desc.SampleDesc.Count > 1 ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Alignment = 0;
+    if (slot.scratch) {
+      const auto current = slot.scratch->GetDesc();
+      if (current.Format == desc.Format && current.Width == desc.Width && current.Height == desc.Height
+          && current.SampleDesc.Count == desc.SampleDesc.Count && current.SampleDesc.Quality == desc.SampleDesc.Quality)
+        return true;
+    }
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+    return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(slot.scratch.ReleaseAndGetAddressOf())));
+  }
+
+  static void Copy(ID3D12GraphicsCommandList* list, ID3D12Resource* source, D3D12_RESOURCE_STATES state,
+                   ID3D12Resource* target, D3D12_RESOURCE_STATES restore, UINT mip, const D3D12_BOX* box) noexcept {
+    const auto read = (state & D3D12_RESOURCE_STATE_COPY_SOURCE) ? state : D3D12_RESOURCE_STATE_COPY_SOURCE;
+    Transition(list, source, mip, state, read);
+    Transition(list, target, 0, restore, D3D12_RESOURCE_STATE_COPY_DEST);
+    const D3D12_TEXTURE_COPY_LOCATION from{.pResource = source, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                           .SubresourceIndex = mip};
+    const D3D12_TEXTURE_COPY_LOCATION to{.pResource = target, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    list->CopyTextureRegion(&to, 0, 0, 0, &from, box);
+    Transition(list, target, 0, D3D12_RESOURCE_STATE_COPY_DEST, restore);
+    Transition(list, source, mip, read, state);
+  }
+
  public:
   DepthFrame Record(const Channel& channel, ScenePlaneExports& planes, ID3D12Device* device,
                     ID3D12GraphicsCommandList* list, uint32_t index, DepthDemand demand,
-                    ID3D12Resource* source, uint64_t generation, bool reversed) noexcept {
-    auto& slot = slots_[index];
+                    ID3D12Resource* source, uint64_t generation, bool reversed, DepthArea12 area = {}) noexcept {
+    auto& slot = slots_[index][area.secondary];
     const auto desc = source->GetDesc();
-    const auto format = temporal_backend::dx12::NativeDepthSrvFormat(desc);
-    if (format == DXGI_FORMAT_UNKNOWN || !Prepare(device, slot, reversed)) return {};
+    const auto mip = area.subresource;
+    if (mip >= desc.MipLevels) return {};
+    if (!area.width) area.width = static_cast<UINT>((std::max)(UINT64{1}, desc.Width >> mip)) - area.x;
+    if (!area.height) area.height = (std::max)(1u, desc.Height >> mip) - area.y;
+    if (!Fits(desc, channel.session->route, area.x, area.y, area.width, area.height, mip)) return {};
+
+    const bool msaa = desc.SampleDesc.Count > 1;
+    const bool offset = area.x || area.y;
+    const bool near_one = reversed || area.normalized;
+    auto view = desc;
+    view.SampleDesc.Count = 1;  // The MSAA shader uses the same typed depth plane.
+    auto format = temporal_backend::dx12::NativeDepthSrvFormat(view);
+    const bool copy = format == DXGI_FORMAT_UNKNOWN;
+    if (copy) {
+      namespace policy = ::scene_feed::live_policy;
+      const auto storage = policy::DepthCopyFormat(policy::HandedDepthFormat(desc.Format));
+      format = policy::DepthReadFormat(storage);
+      if (desc.Format == DXGI_FORMAT_R16_FLOAT) format = desc.Format;
+      if (format == DXGI_FORMAT_UNKNOWN || !Scratch(slot, device, desc, mip,
+          storage == DXGI_FORMAT_UNKNOWN ? format : storage)) return {};
+    } else {
+      slot.scratch.Reset();
+    }
+    if (!Prepare(device, slot, near_one, offset, msaa)) return {};
     const auto dst = planes.Get12(channel, device, index, demand == DepthDemand::FLOAT32);
     if (!dst.image) return {};
 
@@ -75,23 +165,32 @@ class DepthSend12 {
     slot.source = source;
     slot.target = dst.image;
     auto handle = slot.views->GetCPUDescriptorHandleForHeapStart();
-    const D3D12_SHADER_RESOURCE_VIEW_DESC srv{.Format = format, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
-                                              .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                              .Texture2D = {.MipLevels = 1}};
-    device->CreateShaderResourceView(source, &srv, handle);
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{.Format = format,
+        .ViewDimension = msaa ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D,
+        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+    if (!msaa) srv.Texture2D = {.MostDetailedMip = copy ? 0u : mip, .MipLevels = 1};
+    device->CreateShaderResourceView(copy ? slot.scratch.Get() : source, &srv, handle);
     handle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     device->CreateUnorderedAccessView(dst.image, nullptr, nullptr, handle);
-    D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        .Transition = {dst.image, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS}};
-    list->ResourceBarrier(1, &barrier);
+    const auto read = (area.state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+        ? area.state : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (copy) Copy(list, source, area.state, slot.scratch.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mip, nullptr);
+    else Transition(list, source, mip, area.state, read);
+    Transition(list, dst.image, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     ID3D12DescriptorHeap* heaps[]{slot.views.Get()};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(layout_.Get());
-    list->SetPipelineState((reversed ? reverse_ : forward_).Get());
+    list->SetPipelineState((msaa ? multisampled_ : offset ? ranged_ : near_one ? reverse_ : forward_).Get());
     list->SetComputeRootDescriptorTable(0, slot.views->GetGPUDescriptorHandleForHeapStart());
-    list->Dispatch((static_cast<uint32_t>(desc.Width) + 7) / 8, (desc.Height + 7) / 8, 1);
-    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    list->ResourceBarrier(1, &barrier);
+    if (offset || msaa) {
+      const float x = static_cast<float>(area.x), y = static_cast<float>(area.y);
+      const float viewport[8]{near_one ? 0.f : 1.f, near_one ? 1.f : -1.f,
+          msaa ? static_cast<float>(desc.SampleDesc.Count) : x, y, x, y};
+      list->SetComputeRoot32BitConstants(1, 8, viewport, 0);
+    }
+    list->Dispatch((area.width + 7) / 8, (area.height + 7) / 8, 1);
+    Transition(list, dst.image, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    if (!copy) Transition(list, source, mip, read, area.state);
     return planes.Frame12(index, generation, reversed);
   }
 
@@ -100,34 +199,49 @@ class DepthSend12 {
   MotionCandidate RecordMotion(const Channel& channel, ScenePlaneExports& planes, ID3D12Device* device,
                                ID3D12GraphicsCommandList* list, uint32_t index, ID3D12Resource* source,
                                D3D12_RESOURCE_STATES state, DXGI_FORMAT format, uint32_t width,
-                               uint32_t height, uint64_t key, uint64_t reference) noexcept {
+                               uint32_t height, uint64_t key, uint64_t reference, PlaneArea12 area = {}) noexcept {
+    const auto desc = source->GetDesc();
+    const auto storage = format == DXGI_FORMAT_R32G32_FLOAT ? DXGI_FORMAT_R32G32_TYPELESS
+        : (format == DXGI_FORMAT_R16G16B16A16_SNORM || format == DXGI_FORMAT_R16G16B16A16_UNORM)
+        ? DXGI_FORMAT_R16G16B16A16_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS;
+    if (desc.SampleDesc.Count != 1 || (desc.Format != format && desc.Format != storage)
+        || !Fits(desc, channel.session->route, area.x, area.y, width, height, area.subresource)) return {};
     const auto dst = planes.Get12(channel, device, index, format);
     if (!dst.image) return {};
-    auto& slot = slots_[index];
+    auto& slot = slots_[index][area.secondary];
     slot.velocity = source;
     slot.shared_velocity = dst.image;
-    D3D12_RESOURCE_BARRIER barriers[] = {
-        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-         .Transition = {source, 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE}},
-        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-         .Transition = {dst.image, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST}},
-    };
-    const auto first = (state & D3D12_RESOURCE_STATE_COPY_SOURCE) ? 1u : 0u;
-    list->ResourceBarrier(2 - first, barriers + first);
-    const D3D12_TEXTURE_COPY_LOCATION from{.pResource = source, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-    const D3D12_TEXTURE_COPY_LOCATION to{.pResource = dst.image, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-    const D3D12_BOX box{0, 0, 0, width, height, 1};
-    list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
-    for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    list->ResourceBarrier(2 - first, barriers + first);
+    const D3D12_BOX box{area.x, area.y, 0, area.x + width, area.y + height, 1};
+    Copy(list, source, state, dst.image, D3D12_RESOURCE_STATE_COMMON, area.subresource, &box);
     return planes.Candidate12(index, key, reference, width, height);
   }
 
+  uint64_t RecordHudless(const Channel& channel, ScenePlaneExports& planes, ID3D12Device* device,
+                         ID3D12GraphicsCommandList* list, uint32_t index, ID3D12Resource* source,
+                         D3D12_RESOURCE_STATES state, PlaneArea12 area = {}) noexcept {
+    const auto desc = source->GetDesc();
+    const auto& route = channel.session->route;
+    if (desc.SampleDesc.Count != 1 || ShareFormat(desc.Format) != route.format
+        || !Fits(desc, route, area.x, area.y, route.width, route.height, area.subresource)) return 0;
+    const auto dst = planes.Get12(channel, device, index, route.format);
+    if (!dst.image) return 0;
+    auto& slot = slots_[index][0];
+    slot.before_ui = source;
+    slot.shared_ui = dst.image;
+    const D3D12_BOX box{area.x, area.y, 0, area.x + route.width, area.y + route.height, 1};
+    Copy(list, source, state, dst.image, D3D12_RESOURCE_STATE_COMMON, area.subresource, &box);
+    return planes.Hudless12(index);
+  }
+
   void Release(uint32_t index) noexcept {
-    slots_[index].source.Reset();
-    slots_[index].target.Reset();
-    slots_[index].velocity.Reset();
-    slots_[index].shared_velocity.Reset();
+    for (auto& slot : slots_[index]) {
+      slot.source.Reset();
+      slot.target.Reset();
+      slot.velocity.Reset();
+      slot.shared_velocity.Reset();
+      slot.before_ui.Reset();
+      slot.shared_ui.Reset();
+    }
   }
 };
 

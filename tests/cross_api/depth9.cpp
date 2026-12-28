@@ -105,7 +105,7 @@ struct Sink {
     return {ROUTE, sequence};
   }
 
-  static void Verify(ID3D11DeviceContext* ctx, ID3D11Texture2D* image, UINT index, bool is_depth) {
+  static void Verify(ID3D11DeviceContext* ctx, ID3D11Texture2D* image, UINT index, bool is_depth, bool swap_rows = false) {
     D3D11_TEXTURE2D_DESC desc{};
     image->GetDesc(&desc);
     CHECK(desc.Width == WIDTH && desc.Height == HEIGHT && desc.SampleDesc.Count == 1);
@@ -131,7 +131,7 @@ struct Sink {
           const auto value = format == DXGI_FORMAT_R16_FLOAT
               ? DirectX::PackedVector::XMConvertHalfToFloat(reinterpret_cast<const DirectX::PackedVector::HALF*>(row)[x])
               : reinterpret_cast<const float*>(row)[x];
-          CHECK(std::abs(value - Value(index, y < HEIGHT / 2)) <= (FullPrecision(index) ? .000002f : .0006f));
+          CHECK(std::abs(value - Value(index, (y < HEIGHT / 2) != swap_rows)) <= (FullPrecision(index) ? .000002f : .0006f));
         }
       }
     }
@@ -155,6 +155,12 @@ struct Sink {
     CHECK(depth.before_clear == (posted >= SNAPSHOT && posted != LIVE));
     if (posted == SNAPSHOT || posted == SNAPSHOT + 1) {
       CHECK(depth.camera && depth.camera->projection[0] == static_cast<float>(posted));
+    }
+    if (posted == SNAPSHOT) {
+      CHECK(depth.graph_key == 300 && fields.fields.alternate_depth.key == 300 && !fields.alternate_depth);
+      CHECK(fields.normalized_depth && fields.fields.depth.key == 301 && fields.fields.depth.reversed != depth.reversed);
+      CHECK(fields.depth && fields.depth != depth.texture);
+      Verify(ctx, fields.depth, posted, true, true);
     }
     if (posted == SNAPSHOT + 2) {
       CHECK(fields.sequence == posted && fields.generation == ROUTE && fields.fields.linked_depth);
@@ -271,13 +277,17 @@ void Native(UINT vendor, bool pure) {
   CHECK(((creation.BehaviorFlags & D3DCREATE_PUREDEVICE) != 0) == pure);
   std::printf("DX9Ex creation_flags=%08lx pure=%d\n", creation.BehaviorFlags, pure);
   ComPtr<IDirect3DSurface9> back, aux, ds;
-  ComPtr<IDirect3DTexture9> texture, raw;
+  ComPtr<IDirect3DTexture9> texture, raw, second_intz;
+  ComPtr<IDirect3DSurface9> other_ds;
   ComPtr<IDirect3DQuery9> event;
   HR(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back));
   HR(device->CreateRenderTarget(WIDTH, HEIGHT, pp.BackBufferFormat, D3DMULTISAMPLE_NONE, 0, FALSE, &aux, nullptr));
   HR(device->CreateTexture(WIDTH, HEIGHT, 1, D3DUSAGE_DEPTHSTENCIL, depth9::internal::INTZ_FORMAT,
                            D3DPOOL_DEFAULT, &texture, nullptr));
   HR(texture->GetSurfaceLevel(0, &ds));
+  HR(device->CreateTexture(WIDTH, HEIGHT, 1, D3DUSAGE_DEPTHSTENCIL, depth9::internal::INTZ_FORMAT,
+                           D3DPOOL_DEFAULT, &second_intz, nullptr));
+  HR(second_intz->GetSurfaceLevel(0, &other_ds));
   HR(device->CreateTexture(WIDTH, HEIGHT, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &raw, nullptr));
   HR(device->SetDepthStencilSurface(ds.Get()));
   HR(device->SetRenderTarget(1, aux.Get()));
@@ -326,6 +336,13 @@ void Native(UINT vendor, bool pure) {
         if (frame == DROPPED) converter.DropSnapshot();
       }
     }
+    if (frame == SNAPSHOT) {
+      // Opposite raw Z direction and opposite row values to expose swaps.
+      HR(device->SetDepthStencilSurface(other_ds.Get()));
+      HR(device->Clear(0, nullptr, D3DCLEAR_ZBUFFER, 0, 1.f - z(true), 0));
+      HR(device->Clear(1, &top, D3DCLEAR_ZBUFFER, 0, 1.f - z(false), 0));
+      HR(device->SetDepthStencilSurface(ds.Get()));
+    }
     HR(device->SetViewport(&partial));
     if (pure) {
       HR(device->SetScissorRect(&PureDraw::CLIP));
@@ -336,7 +353,7 @@ void Native(UINT vendor, bool pure) {
       sink.sequence = frame;
       sink.qpc[frame] = qpc;
     };
-    const auto capture = [&](IDirect3DDevice9* d, ID3D11Device* relay, depth9::Plane& plane) {
+    const auto capture = [&](IDirect3DDevice9* d, ID3D11Device* relay, depth9::Plane& plane, depth9::Alternate& spare) {
       Candidate candidate{.texture = texture, .generation = 10 + frame, .reversed = Reversed(frame)};
       if (frame == 3) candidate.generation = 0;
       if (frame == 6) candidate.min_depth = .25f;
@@ -344,17 +361,21 @@ void Native(UINT vendor, bool pure) {
         candidate.snapshot_ticket = frame == STALE ? ticket - 1 : ticket;
         if (frame != LIVE) candidate.texture.Reset();
       }
-      Candidate graph;
+      Candidate graph, other;
       if (frame == SNAPSHOT || frame == SNAPSHOT + 1) {
         candidate.camera.emplace().projection[0] = static_cast<float>(frame);
-        // First, the very same texture after a destructive clear. Next,
-        // force Normalize to refuse a distinct, non-INTZ graph candidate.
-        graph = {.texture = frame == SNAPSHOT ? texture : raw, .generation = 300, .reversed = !Reversed(frame)};
+        if (frame == SNAPSHOT) {
+          graph = {.texture = second_intz, .generation = 301, .reversed = !Reversed(frame)};
+          other = {.texture = texture, .generation = 300, .reversed = Reversed(frame)};
+        } else {
+          // Force Normalize to refuse a distinct, non-INTZ graph candidate.
+          graph = {.texture = raw, .generation = 300, .reversed = !Reversed(frame)};
+        }
       } else if (frame == 2) {
         graph = std::exchange(candidate, {});
       }
       auto depth = source.Depth().Convert(d, relay, plane, candidate, FullPrecision(frame),
-                                          __bridge_depth_sm3_ps, graph, true);
+                                          __bridge_depth_sm3_ps, graph, true, other, &spare);
       if (frame >= SNAPSHOT) {
         candidate.texture.Reset();
         candidate.snapshot_ticket = ticket;
@@ -367,6 +388,13 @@ void Native(UINT vendor, bool pure) {
       return depth;
     };
     legacy::Frame fields;
+    if (frame == SNAPSHOT) {
+      fields.depth = {.handle = reinterpret_cast<uintptr_t>(second_intz.Get()), .key = 301, .width = WIDTH, .height = HEIGHT,
+                      .reversed = !Reversed(frame), .reversed_known = true};
+      fields.alternate_depth = {.handle = reinterpret_cast<uintptr_t>(texture.Get()), .key = 300,
+                                .width = WIDTH, .height = HEIGHT, .reversed = Reversed(frame), .reversed_known = true};
+      fields.linked_depth = true;
+    }
     if (frame == SNAPSHOT + 2) {
       fields.depth = {.handle = reinterpret_cast<uintptr_t>(raw.Get()), .key = 77, .width = WIDTH, .height = HEIGHT,
                       .format = DXGI_FORMAT_R32_FLOAT};
@@ -437,6 +465,8 @@ void Native(UINT vendor, bool pure) {
   back.Reset();
   aux.Reset();
   ds.Reset();
+  other_ds.Reset();
+  second_intz.Reset();
   raw.Reset();
   texture.Reset();
   event.Reset();

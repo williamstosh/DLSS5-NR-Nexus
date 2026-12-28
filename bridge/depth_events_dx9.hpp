@@ -1084,10 +1084,10 @@ class PresentScope {
     const auto ticket = std::exchange(ticket_, 0);
     if (!ticket || !width || !height) return reject(SelectionResult::NO_SCOPE);
     auto* native = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device_->get_native()));
-    ComPtr<IDirect3DDevice9Ex> ex;
+    // INTZ discovery uses the base D3D9 interface. The selected relay
+    // decides how to export it, including non-Ex 9On12 devices.
     D3DDEVICE_CREATION_PARAMETERS params{};
-    const HRESULT query = native ? native->QueryInterface(IID_PPV_ARGS(&ex)) : E_POINTER;
-    const HRESULT creation = SUCCEEDED(query) && ex ? native->GetCreationParameters(&params) : E_PENDING;
+    const HRESULT creation = native ? native->GetCreationParameters(&params) : E_POINTER;
     const bool pure = (params.BehaviorFlags & D3DCREATE_PUREDEVICE) != 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (FAILED(creation) || pure) {
@@ -1099,7 +1099,11 @@ class PresentScope {
           sample = true;
         }
       });
-      if (sample) internal::ReportDevice(native, ticket, query, creation, params.BehaviorFlags);
+      if (sample) {
+        ComPtr<IDirect3DDevice9Ex> ex;
+        const auto query = native ? native->QueryInterface(IID_PPV_ARGS(&ex)) : E_POINTER;
+        internal::ReportDevice(native, ticket, query, creation, params.BehaviorFlags);
+      }
     }
 #endif
     if (FAILED(creation)) return reject(SelectionResult::UNSUPPORTED_DEVICE);

@@ -923,20 +923,18 @@ int main() {
   Present(true);
   Present(false, false, false);
   Check(!depth::internal::pure_recording, "PURE recording stops with demand");
-  scene.pure = false;
+  scene = {};
   scene.extended = false;
-#if defined(NR_NEXUS_DEV_CONTROL)
-  next = 0;
-#endif
   Present(false);
-#if defined(NR_NEXUS_DEV_CONTROL)
-  Check(has("ex_hr=80004002", "creation_hr=8000000a"), "non-Ex and unevaluated creation state");
-#endif
-  scene.extended = true;
+  Clear();
+  Draw();
+  Present(true);
+  Check(scene.reads != 0, "a non-Ex 9On12 source can discover INTZ");
+  Present(false, false, false);
   scene.reads = 0;
   Clear();
   Draw();
-  Check(!scene.reads, "non-Ex devices never arm");
+  Check(!scene.reads, "a source with no transport request stays idle");
   TestSegments(false);
   TestSegments(true);
   Callback<Event::destroy_swapchain>()(&chain, false);

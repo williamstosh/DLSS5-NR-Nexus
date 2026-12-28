@@ -36,6 +36,7 @@ struct Ready {
   int64_t source_qpc = 0;
   uint64_t route_generation = 0, sequence = 0;
   bool before_clear = false;
+  uint64_t graph_key = 0;  // Source fingerprint, independent of the event generation.
 };
 
 class Plane {
@@ -94,6 +95,11 @@ class Plane {
       *this = {};
     }
   }
+};
+
+struct Alternate {
+  Plane plane;
+  Ready depth;
 };
 
 namespace internal {
@@ -270,16 +276,20 @@ class DrawState {
 
 // Keep a direct event's camera and depth convention if both routes found
 // the same INTZ. After a clear, the saved copy is the original scene.
+inline bool SameIntz(const auto& source, const auto& graph, uint64_t captured, uintptr_t saved_texture) noexcept {
+  if (!source || !graph) return false;
+  if (source.texture) return graph.texture.Get() == source.texture.Get();
+  if constexpr (requires { source.snapshot_ticket; }) {
+    return captured && captured == source.snapshot_ticket && saved_texture == reinterpret_cast<uintptr_t>(graph.texture.Get());
+  } else {
+    return false;
+  }
+}
+
 inline auto Choose(const auto& source, const auto& graph, bool linked, uint64_t captured,
                    uintptr_t saved_texture, const auto& convert) noexcept {
-  if (!graph) return convert(source, false);
+  if (!graph || SameIntz(source, graph, captured, saved_texture)) return convert(source, false);
   if (!source) return convert(graph, true);
-  const auto* texture = graph.texture.Get();
-  if (texture == source.texture.Get()) return convert(source, false);
-  if constexpr (requires { source.snapshot_ticket; }) {
-    if (!source.texture && captured && captured == source.snapshot_ticket
-        && saved_texture == reinterpret_cast<uintptr_t>(texture)) return convert(source, false);
-  }
   auto result = linked ? convert(graph, true) : convert(source, false);
   if (result.texture) return result;
   return linked ? convert(source, false) : convert(graph, true);
@@ -293,7 +303,7 @@ class Converter {
   UINT width_ = 0, height_ = 0, targets_ = 0;
   bool half_unsupported_ = false, pure_ = false;
   HRESULT error_ = S_OK;
-  ULONGLONG retry_ = 0, graph_retry_ = 0;
+  ULONGLONG retry_ = 0, graph_retry_ = 0, alternate_retry_ = 0;
 
   // Private, device-local color RT. The relay only sees a copy in the
   // matching slot, so subsequent clears can reuse this RT in D3D9 order.
@@ -416,24 +426,42 @@ class Converter {
   template <class Candidate>
   Ready Convert(IDirect3DDevice9* device, ID3D11Device* relay, Plane& plane, const Candidate& source,
                 bool full_precision, std::span<const uint8_t> bytes,
-                const Candidate& graph = {}, bool linked = false) noexcept {
-    // One color capture owns both attempts. The first failed draw must not
-    // consume the other candidate's one-shot pre-clear copy.
+                const Candidate& graph = {}, bool linked = false,
+                const Candidate& other = {}, Alternate* spare = nullptr) noexcept {
+    // Consume one ticket for the whole source picture. Keep the event's
+    // camera and generation with it even when it matches the second read.
     const auto captured = std::exchange(snapshot_.ticket, 0);
-    return internal::Choose(source, graph, linked, captured, snapshot_.texture_id,
+    const auto saved = snapshot_.texture_id;
+    if (spare) spare->depth = {};
+    const bool pair = spare && graph && other && graph.texture.Get() != other.texture.Get();
+    const bool swap = other && (!graph || (pair && internal::SameIntz(source, other, captured, saved)));
+    const auto& first = swap ? other : graph;
+    auto primary = internal::Choose(source, first, linked || pair, captured, saved,
         [&](const Candidate& candidate, bool from_graph) {
-          return ConvertOne(device, relay, plane, candidate, full_precision, bytes, captured, from_graph);
+          auto result = ConvertOne(device, relay, plane, candidate, full_precision, bytes, captured,
+                                   from_graph, from_graph ? graph_retry_ : retry_);
+          if (result.texture && (from_graph || internal::SameIntz(source, first, captured, saved))) {
+            result.graph_key = first.generation;
+          }
+          return result;
         });
+    if (pair) {
+      const auto& second = swap ? graph : other;
+      spare->depth = ConvertOne(device, relay, spare->plane, second, full_precision, bytes,
+                                captured, true, alternate_retry_);
+      if (spare->depth.texture) spare->depth.graph_key = second.generation;
+    }
+    return primary;
   }
 
  private:
   Ready ConvertOne(IDirect3DDevice9* device, ID3D11Device* relay, Plane& plane, const auto& source,
-                   bool full_precision, std::span<const uint8_t> bytes, uint64_t captured, bool graph) noexcept {
+                   bool full_precision, std::span<const uint8_t> bytes, uint64_t captured, bool graph,
+                   ULONGLONG& retry) noexcept {
     const auto now = GetTickCount64();
     if (!device || !relay || !source || !source.generation || source.min_depth != 0 || source.max_depth != 1
         || !width_ || !height_) return {};
     if (auto* texture = source.texture.Get()) {
-      auto& retry = graph ? graph_retry_ : retry_;
       if (now < retry) return {};
       const auto hr = Normalize(device, texture, source.reversed, full_precision, half_unsupported_, bytes,
           [&](DXGI_FORMAT format, IDirect3DSurface9** target) {
