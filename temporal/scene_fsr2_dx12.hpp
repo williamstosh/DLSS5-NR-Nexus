@@ -21,6 +21,13 @@ namespace renodx::addons::dlss5::scene_feed::fsr2_dx12 {
 
 namespace policy = ::scene_feed::live_policy;
 
+// Same CPU-written heap contract as the D3D12 Census. GPU_UPLOAD's
+// ABI value is 5, including builds against SDKs without the enumerator.
+inline constexpr bool CpuUploadHeap(D3D12_HEAP_TYPE type) noexcept {
+  constexpr auto GPU_UPLOAD = static_cast<D3D12_HEAP_TYPE>(5);
+  return type == D3D12_HEAP_TYPE_UPLOAD || type == GPU_UPLOAD;
+}
+
 struct Binding {
   ID3D12Resource* resource = nullptr;
   uint32_t width = 0, height = 0;

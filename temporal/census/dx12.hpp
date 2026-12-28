@@ -721,11 +721,9 @@ try
         id = ResourceIdLocked(owner);
     }
     state->pendingConstants.push_back({stages, parameter, id, offset, available, uint32_t(heap.Type), uint32_t(heap.CPUPageProperty)});
-    // GPU_UPLOAD has ABI value 5. The symbol isn't present in older Windows SDKs.
     // A CUSTOM heap may be CPU-visible and still receive GPU writes. Describe
     // that binding without racing the GPU or borrowing the game's write pointer.
-    constexpr auto kGpuUpload = static_cast<D3D12_HEAP_TYPE>(5);
-    if (heap.Type != D3D12_HEAP_TYPE_UPLOAD && heap.Type != kGpuUpload) { ++state->counts.unmappedRootCbvs; return; }
+    if (!embedded_fsr2::chain::CpuUploadHeap(heap.Type)) { ++state->counts.unmappedRootCbvs; return; }
     const auto address = owner->GetGPUVirtualAddress() + offset;
     if (address == state->lastRootCbv || state->matrices.size() >= kMatricesPerList) return;
     state->lastRootCbv = address;

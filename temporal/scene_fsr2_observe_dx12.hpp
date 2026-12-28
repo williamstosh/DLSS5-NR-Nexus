@@ -89,11 +89,19 @@ inline void InitPipeline(api::device* host, api::pipeline_layout, uint32_t count
 
 inline void InitResource(api::device* host, const api::resource_desc& desc, const api::subresource_data*,
                          api::resource_usage, api::resource resource) {
-  if (desc.type != api::resource_type::buffer || desc.heap != api::memory_heap::cpu_to_gpu || !resource.handle) return;
+  if (desc.type != api::resource_type::buffer || !resource.handle || desc.heap == api::memory_heap::gpu_only
+      || desc.heap == api::memory_heap::gpu_to_cpu) return;
   GuardHook([&] {
     const auto owner = Owner(host);
     if (!owner) return;
     auto* buffer = reinterpret_cast<ID3D12Resource*>(resource.handle);
+    // A newer ReShade host can distinguish GPU_UPLOAD even when the
+    // headers used for the add-on do not expose that heap name.
+    if (desc.heap != api::memory_heap::cpu_to_gpu) {
+      D3D12_HEAP_PROPERTIES heap{};
+      D3D12_HEAP_FLAGS flags{};
+      if (FAILED(buffer->GetHeapProperties(&heap, &flags)) || !chain::CpuUploadHeap(heap.Type)) return;
+    }
     const auto address = buffer->GetGPUVirtualAddress();
     if (!address) return;
     std::unique_lock lock(owner->mutex);

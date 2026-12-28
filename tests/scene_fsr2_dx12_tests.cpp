@@ -89,6 +89,8 @@ struct Recording {
 };
 
 void CheckRecognition() {
+  static_assert(fsr::CpuUploadHeap(D3D12_HEAP_TYPE_UPLOAD) && fsr::CpuUploadHeap(static_cast<D3D12_HEAP_TYPE>(5)));
+  static_assert(!fsr::CpuUploadHeap(D3D12_HEAP_TYPE_DEFAULT) && !fsr::CpuUploadHeap(D3D12_HEAP_TYPE_READBACK));
   Recording list;
   std::array<float, 64> modern{};
   modern[0] = std::bit_cast<float>(1280u);
