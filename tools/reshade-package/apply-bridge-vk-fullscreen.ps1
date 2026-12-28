@@ -14,7 +14,7 @@ if ($Revision -cne '564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a' -or !$run.PSIsCont
     throw 'Expected the fresh staging directory of the pinned ReShade build.'
 }
 
-$receipt = [ordered]@{rule='bridge-vulkan-fullscreen/1'}
+$receipt = [ordered]@{rule='bridge-vulkan-fullscreen/2'}
 function Read-VkFullscreenInput([string]$Name, [string]$Relative, [string]$Expected) {
     $file = Get-Item -LiteralPath (Join-Path $run.FullName "source/$Relative")
     $item = $file

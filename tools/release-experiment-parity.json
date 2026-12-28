@@ -3580,7 +3580,7 @@
     },
     "ReShade Vulkan fullscreen dispatch": {
       "file": "tools/reshade-package/apply-bridge-vk-fullscreen.ps1",
-      "start": "$receipt = [ordered]@{rule='bridge-vulkan-fullscreen/1'}",
+      "start": "$receipt = [ordered]@{rule='bridge-vulkan-fullscreen/2'}",
       "anchors": [
         "../../bridge/vk_fullscreen.hpp", "nr_request.Apply(vk, device_impl->_physical_device, device, create_info);",
         "nr_vk_fullscreen::Block(nr_chain)", "nr_vk_fullscreen::Record(nr_chain, $acquire, nr_result, false)",

@@ -32,7 +32,7 @@ try {
         $patch = Join-Path $PSScriptRoot '../../tools/reshade-package/apply-bridge-wgl-fullscreen.ps1'
         $argsForPatch = @{ RunDirectory=$run; Revision='564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a' }
         $receipt = & $patch @argsForPatch
-        if ($receipt.rule -cne 'bridge-wgl-fullscreen/4' -or $receipt.files.Count -ne 5) { throw 'Missing staging receipt.' }
+        if ($receipt.rule -cne 'bridge-wgl-fullscreen/5' -or $receipt.files.Count -ne 5) { throw 'Missing staging receipt.' }
         $receipt | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $output 'wgl-receipt.json') -Encoding utf8
         $rejected = $false
         try { & $patch @argsForPatch | Out-Null } catch { $rejected = $true }

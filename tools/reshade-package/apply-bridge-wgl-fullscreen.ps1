@@ -207,4 +207,4 @@ $files = foreach ($name in $inputs.Keys) {
     }
     [ordered]@{ file = "source/$name"; beforeSha256 = $inputs[$name]; afterSha256 = (Get-FileHash -LiteralPath $path).Hash }
 }
-[pscustomobject]@{ rule = 'bridge-wgl-fullscreen/4'; files = @($files) }
+[pscustomobject]@{ rule = 'bridge-wgl-fullscreen/5'; files = @($files) }
