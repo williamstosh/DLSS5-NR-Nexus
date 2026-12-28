@@ -3691,8 +3691,11 @@ int main() {
     }
     check(status_found, "status navigation entry missing");
     click(status_entry);
-    check(runtime::ui_menu_page == 0 && !find("status_open_diagnostics").disabled,
-          "nonmodal monitor preserves the page and exposes diagnostics");
+    check(runtime::ui_menu_page == 0 && !runtime::ui_monitor_was_interactive
+              && std::ranges::none_of(items, [](const auto& entry) {
+                   return entry.second.label.find("###status_open_diagnostics") != std::string::npos;
+                 }),
+          "opening the nonmodal monitor preserves the page and leaves its toolbar passive");
     {
       const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
       check(monitor != nullptr && monitor->Active
@@ -3707,11 +3710,21 @@ int main() {
       click(find("##nr_enable"));
       check(runtime::enabled.load() == previous_enabled && monitor->Active,
             "main switch can be restored without closing the monitor");
-      click(find("status_close"));
+      click(find("status_details"));
       frame();
-      check(!monitor->Active, "explicit close stops monitor submission");
+      check(!monitor->Active, "the real monitor toggle stops passive submission");
       click(find("status_details"));
       check(monitor->Active, "summary entry reopens the nonmodal monitor");
+    }
+    click(find("General"));
+    {
+      const auto header_id = ImHashStr("###Runtime monitor", 0, menu_settings_window()->ID);
+      check(items.contains(header_id), "General owns the monitor layout controls");
+      if ((items.at(header_id).status & ImGuiItemStatusFlags_Opened) == 0) click(items.at(header_id));
+      click(find("layout_edit"));
+      check(runtime::ui_monitor_edit_requested && runtime::ui_monitor_was_interactive
+                && !find("status_open_diagnostics").disabled,
+            "explicit General layout editing enables monitor toolbar and diagnostics");
     }
     {
       namespace timers = renodx::addons::dlss5::gpu_timers;
@@ -3771,8 +3784,9 @@ int main() {
     }
     click(find("status_open_diagnostics"));
     check(runtime::ui_menu_page == 2, "status details did not navigate to Diagnostics");
-    if (runtime::ui_runtime_monitor_state.open) click(find("status_close"));
+    check(!runtime::ui_monitor_edit_requested, "the diagnostics action returns the monitor to passive display");
     click(find("Overview"));
+    if (runtime::monitor_requested.load()) click(find("status_details"));
     const bool enabled_before = runtime::enabled.load();
     click(find("##nr_enable"));
     check(runtime::enabled.load() != enabled_before, "NR switch failed");

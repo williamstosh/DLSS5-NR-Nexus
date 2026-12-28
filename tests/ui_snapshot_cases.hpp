@@ -259,7 +259,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     scenarios.push_back({.id = "a-stage-narrow", .page = 1, .action = "a-stage-preview", .width = 600.f, .font = 24.f});
     for (const int language : {1, 14}) {
       const std::string suffix = language == 1 ? "-en" : "-zh";
-      for (const char* action : {"b-hud-compact", "b-hud-detailed", "b-hud-edit", "b-hud-hidden", "b-hud-keep", "b-hud-menuclose"}) {
+      for (const char* action : {"b-hud-minimal", "b-hud-compact", "b-hud-detailed", "b-hud-trends", "b-hud-edit", "b-hud-hidden", "b-hud-keep", "b-hud-menuclose"}) {
         scenarios.push_back({.id = std::string(action) + suffix, .action = action, .language = language, .width = 1500.f});
       }
     }
@@ -5227,7 +5227,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if (scenario.action == "c-hud-pair") { runtime::stack_passes = 2; }
       const bool edit = scenario.action == "b-hud-edit";
       const bool closing = scenario.action == "b-hud-keep" || scenario.action == "b-hud-menuclose";
-      runtime::ui_runtime_monitor_state = {.detailed = scenario.action == "b-hud-detailed"};
+      runtime::ui_runtime_monitor_state = {.detailed = scenario.action == "b-hud-detailed",
+          .minimal = scenario.action == "b-hud-minimal", .trends = scenario.action == "b-hud-trends"};
+      runtime::ui_monitor_edit_requested = edit;
       runtime::ui_monitor_saved_detailed = runtime::ui_runtime_monitor_state.detailed;
       const auto saved_monitor_key = runtime::monitor_hotkey.exchange(VK_F11);
       restore_hotkey_fixture = [saved_monitor_key] { runtime::monitor_hotkey = saved_monitor_key; };
@@ -5745,6 +5747,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       interaction = "real reset-page command; confirmation only, no persistence or reset";
     } else if (scenario.action == "status-details") {
       click(find("status_details"));
+      check(!runtime::ui_monitor_was_interactive, "opening from Overview leaves the monitor passive");
+      click(find(ui::Tr("General")));
+      const auto section = ImHashStr("###Runtime monitor", 0, menu_settings_window()->ID);
+      check(items.contains(section), "General exposes the monitor layout controls");
+      if ((items.at(section).status & ImGuiItemStatusFlags_Opened) == 0) click(items.at(section));
+      click(find("layout_edit"));
       if (!runtime::ui_runtime_monitor_state.detailed) click(find("monitor_details"));
       const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
       check(monitor != nullptr && monitor->Active && (monitor->Flags & ImGuiWindowFlags_ChildWindow) == 0,
@@ -5756,7 +5764,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(action.rect.Min.y >= action.window->InnerRect.Min.y && action.rect.Max.y <= action.window->InnerRect.Max.y,
               "runtime detail navigation must remain visible outside the scrolling status body");
       }
-      interaction = "click real independent monitor entry and detailed view; GPU-complete data is synthetic";
+      interaction = "real Overview monitor toggle, General layout editor and detailed view; GPU-complete data is synthetic";
     } else if (scenario.action.starts_with("diagnostics-")) {
       diagnostic = &card;
       frame(diagnostic); frame(diagnostic); frame(diagnostic);
