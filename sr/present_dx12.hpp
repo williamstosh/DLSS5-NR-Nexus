@@ -70,7 +70,8 @@ class PresentSr {
   }
 
   Status Record(const temporal_backend::VideoFrameDx12& frame, ID3D12Device* device, ID3D12Resource* color,
-                const Delivery* delivery, float interval_ms, bool reset, sr::video::Observation& observation) {
+                const Delivery* delivery, float interval_ms, bool reset, sr::video::Observation& observation,
+                scene_layers::SrTurn* layers = nullptr) {
     if (!sr::video::CanPresentSr(observation.input_width, observation.input_height,
                                 observation.output_width, observation.output_height, sr::AllowPresentDlaa())) {
       return {.result = Result::UNSUPPORTED, .reason = "no_larger_client_area"};
@@ -186,7 +187,9 @@ class PresentSr {
     input.prepared_source_generation = source.source_generation;
     input.upscale_target = target;
     input.upscale_preset = observation.preset;
+    if (layers) input.layer = layers->Input(observation.before != 0);
     const auto recorded = output.edit.Record(runtime, input);
+    if (layers) layers->exported = recorded.exported_layer;
     if (output.preparation.AcknowledgeTransfer()) output.prepare_needed = false;
     if (recorded.status.reason && std::string_view(recorded.status.reason) == "feature_preparation_pending") {
       output.prepare_needed = true;

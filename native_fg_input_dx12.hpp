@@ -117,7 +117,7 @@ struct Copy {
   }
 };
 
-enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI, EDITED_HUDLESS, EDITED_UI, COUNT };
+enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI, EDITED_HUDLESS, EDITED_UI, PACKED_HUDLESS, COUNT };
 struct Image {
   ComPtr<ID3D12Resource> texture;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
@@ -179,7 +179,7 @@ inline D3D12_RESOURCE_DESC GuideCopyShape(D3D12_RESOURCE_DESC source, bool depth
 // the recorded identity is compared against the actual application color.
 inline std::array<std::vector<std::shared_ptr<Copy>>, static_cast<size_t>(Role::COUNT)> pools;
 inline std::shared_ptr<Copy> AcquireFromPool(std::vector<std::shared_ptr<Copy>>& pool, ID3D12Device* device,
-                                             D3D12_RESOURCE_DESC shape, bool edited) {
+                                             D3D12_RESOURCE_DESC shape, bool edited, bool target = false) {
   auto entry = std::ranges::find_if(pool, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
   if (entry == pool.end()) {
     if (pool.size() >= StreamlineViewportState::kFrames) return {};
@@ -200,7 +200,8 @@ inline std::shared_ptr<Copy> AcquireFromPool(std::vector<std::shared_ptr<Copy>>&
   if (!copy.image) {
     if (edited && !SupportsCodecFormat(device, shape.Format)) return {};
     D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-    shape.Flags = edited ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+    shape.Flags = edited ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        : target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
     shape.Alignment = 0;
     shape.MipLevels = 1;
     shape.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -213,7 +214,7 @@ inline std::shared_ptr<Copy> AcquireFromPool(std::vector<std::shared_ptr<Copy>>&
 
 inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESOURCE_DESC shape) {
   return AcquireFromPool(pools[static_cast<size_t>(role)], device, shape,
-                         role == Role::EDITED_HUDLESS || role == Role::EDITED_UI);
+                         role == Role::EDITED_HUDLESS || role == Role::EDITED_UI, role == Role::PACKED_HUDLESS);
 }
 
 // A depth-stencil source must be copied as a whole subresource. Keep the

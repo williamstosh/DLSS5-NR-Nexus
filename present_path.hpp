@@ -990,6 +990,10 @@ struct PresentStream {
     return attempt && present_sr == PresentSrChoice::DLAA && present_sr_attempt == attempt.serial;
   }
   native_fg_input::Receipt native_input;
+  native_fg_input::Receipt sr_layers;
+  native_fg_input::Receipt* SrLayers(uint64_t epoch, uint64_t sequence) noexcept {
+    return sr_layers.hudless.texture && sr_layers.epoch == epoch && sr_layers.sequence == sequence ? &sr_layers : nullptr;
+  }
   std::unique_ptr<scene_layers::Stream> discovered_layers;
   uint64_t application_sequence = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -7784,8 +7788,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     }
     if (!mixed && target.domain == present_restore_scope::Domain::FINAL_PRESENT && !recording_target.source_color
         && stream.temporal_frontend && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)) {
-      recording_target.native_layers = current_protocol && stream.native_input.hudless.texture
-          ? &stream.native_input : scene_layers::Current(stream.discovered_layers, source_generation, source_sequence);
+      recording_target.native_layers = stream.SrLayers(source_generation, source_sequence);
+      if (!recording_target.native_layers && !stream.dlaa.written) {
+        recording_target.native_layers = current_protocol && stream.native_input.hudless.texture
+            ? &stream.native_input : scene_layers::Current(stream.discovered_layers, source_generation, source_sequence);
+      }
     }
     if (bound_motion || bound_depth) recording_target.spatial_frame = {};
     if (bound_motion) {
@@ -11269,8 +11276,9 @@ inline void RunPresentPath(
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> early_queue;
     const auto& early = stream.standalone_dx11_early;
     native_fg_input::Receipt layers;
-    if (const auto* input = scene_layers::Current(stream.discovered_layers,
-            target.temporal_source_generation, target.temporal_source_sequence)) {
+    const auto* adjusted = stream.SrLayers(target.temporal_source_generation, target.temporal_source_sequence);
+    if (const auto* input = adjusted ? adjusted : (stream.dlaa.written ? nullptr : scene_layers::Current(
+            stream.discovered_layers, target.temporal_source_generation, target.temporal_source_sequence))) {
       // RunBridge releases the stream lock while recording. Keep the
       // source lease and transfer only the completed edit back below.
       layers = *input;
@@ -11377,8 +11385,11 @@ inline void RunPresentPath(
     if (!delivered) return;
     lock.emplace(runtime_mutex);
     if (layers.edited_hudless.texture) {
-      if (auto* input = scene_layers::Current(stream.discovered_layers, layers.epoch, layers.sequence)) {
+      auto* input = adjusted ? stream.SrLayers(layers.epoch, layers.sequence)
+                             : scene_layers::Current(stream.discovered_layers, layers.epoch, layers.sequence);
+      if (input) {
         input->edited_hudless = std::move(layers.edited_hudless);
+        input->edited_ui = std::move(layers.edited_ui);
       }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)

@@ -1498,6 +1498,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           && owner->second.output == output && SdkPhysicalColorTurn(owner->second, frontend);
     }
     const bool advanced = AdvanceApplicationInterval(stream, sdk_physical, now);
+    if (advanced) stream.sr_layers = {};
     scene_feed::taa_dx12::PassSize taa_size;
     if (advanced && api == reshade::api::device_api::d3d12) {
       embedded_fsr2::Finish(queue->get_device(), static_cast<uintptr_t>(color.handle), [&] {
@@ -1733,10 +1734,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_hdr_output = hdr_enabled;
     if (api == reshade::api::device_api::d3d11) {
       auto& layers = stream.discovered_layers;
-      const bool layer_fg = stream.temporal_fg_owner && !color_only
+      const bool layer_fg = stream.temporal_fg_owner && !color_only && !hdr_enabled
           && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
       const bool layer_sr = has_frontend && PresentSrRequested() && sr::AllowPresentDlaa();
-      const bool wants_layer = (layer_fg || layer_sr) && !video_output && !hdr_enabled
+      const bool wants_layer = (layer_fg || layer_sr) && !video_output
           && module && module->capture_pre_effects_with_layer11 && scene_feed::Enabled();
       if (layers && (!wants_layer || layers->generation != scene_feed::Generation())) layers.reset();
       if (wants_layer) GuardHook([&] {
@@ -3191,13 +3192,14 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
   const auto epoch = stream.temporal_epoch;
   const auto sequence = stream.temporal_source.pair.current.source.sequence;
   const auto& native = stream.native_input;
-  const bool layer_fg = independent && stream.temporal_fg_owner && !WriterUsesColorOnly(stream.temporal_fg_ui)
+  // Present SR consumes the original layers before HDR changes their color space.
+  const bool layer_fg = independent && stream.temporal_fg_owner && !stream.temporal_hdr_output
+      && !WriterUsesColorOnly(stream.temporal_fg_ui)
       && stream.temporal_frontend && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
       && !(stream.temporal_video_input.width && video::OutputRequested());
   const bool layer_sr = stream.present_sr == PresentSrChoice::DLAA
       || (stream.temporal_video_input.width && video::CarrierSrRequested());
-  if (!scene_feed::Enabled() || (!layer_fg && !layer_sr)
-      || stream.temporal_hdr_output || stream.temporal_media_source.associated) {
+  if (!scene_feed::Enabled() || (!layer_fg && !layer_sr) || stream.temporal_media_source.associated) {
     layers.reset();
     return;
   }
@@ -3519,6 +3521,9 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     bool recorded = false;
     bool reset_ordinary_depth = false;
     bool ordinary_depth = false;
+    scene_layers::SrTurn layers;
+    Microsoft::WRL::ComPtr<ID3D12Fence> layer_fence;
+    uint64_t layer_value = 0;
   };
   EditTurn edit_turn;
   temporal_backend::client::SceneEditDx12 edit;
@@ -3661,6 +3666,17 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
                  .previous = stream.scene_render.Previous(raster_target.depth), .game_jitter = game_jitter,
                  .runtime = runtime, .id = application_attempt.serial,
                  .interval_ms = stream.application_interval_ms, .color_space = dlaa_color_space, .preset = preset};
+    if (color) {
+      const auto shape = color->GetDesc();
+      edit_turn.layers.Begin(stream, actual_device.Get(), native_queue, shape, shape);
+    } else if (color11) {
+      D3D11_TEXTURE2D_DESC shape{};
+      color11->GetDesc(&shape);
+      const D3D12_RESOURCE_DESC target{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+          .Width = shape.Width, .Height = shape.Height, .DepthOrArraySize = 1, .MipLevels = 1,
+          .Format = native_dlaa::internal::RawColorFormat(shape.Format), .SampleDesc = {1, 0}};
+      edit_turn.layers.Begin(stream, actual_device.Get(), native_queue, target, target);
+    }
     edit = {.context = &edit_turn, .recording_device = runtime->device.Get(),
         .record = +[](void* context, ID3D12CommandQueue* owner, const temporal_backend::FrameDx12& source,
                       const temporal_backend::OutputDx12& guides, temporal_backend::MotionSourceDx12 provenance,
@@ -3696,7 +3712,9 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
                .raster_delta = {own && !native_motion ? phase_u - turn.previous.u : 0.f,
                                 own && !native_motion ? phase_v - turn.previous.v : 0.f},
                .prepared_feature = (ready_feature != nullptr ? ready_feature : &pending_feature),
-               .prepared_source_generation = source.source_generation, .upscale_preset = turn.preset});
+               .prepared_source_generation = source.source_generation, .upscale_preset = turn.preset,
+               .layer = turn.layers.Input()});
+          turn.layers.exported = record.exported_layer;
           if (stream.output->preparation.AcknowledgeTransfer()) {
             stream.output->prepare_needed = false;
           }
@@ -3717,6 +3735,10 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
             const bool proof = stream.output->edit.Commit(turn.id, fence, value);
             stream.output->unproven_submission = !proof;
             stream.written = proof && turn.recorded;
+            if (stream.written && turn.layers.exported) {
+              turn.layer_fence = fence;
+              turn.layer_value = value;
+            }
           } else {
             const auto discarded = stream.output->edit.Discard(turn.id);
             if (discarded.result == native_dlaa::Result::RELEASE_FAILED) {
@@ -3731,6 +3753,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         }};
   }
   const auto record_dlaa = [&] {
+    edit_turn.layers.Deliver(stream, edit_turn.layer_fence.Get(), edit_turn.layer_value);
     if (raster_target.depth) {
       PlanSceneRaster(stream, queue, static_cast<HWND>(swapchain->get_hwnd()),
                       {frame.visible_width, frame.visible_height, frame.visible_width, frame.visible_height},
@@ -4990,6 +5013,12 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
     }
     if (same_source && receipt.first_read_fence && receipt.first_read_value) {
       const temporal_backend::client::GuideSubmission::ReadPoint read{receipt.first_read_fence, receipt.first_read_value};
+      if (auto* adjusted = entry->second.SrLayers(receipt.source_epoch, receipt.source_sequence)) {
+        adjusted->hudless.MarkRead(read);
+        adjusted->edited_hudless.MarkRead(read);
+        adjusted->ui.MarkRead(read);
+        adjusted->edited_ui.MarkRead(read);
+      }
       if (native.lease) {
         native.hudless.MarkRead(read);
         native.edited_hudless.MarkRead(read);
@@ -5344,7 +5373,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     // verbatim. A resize, active color filter or HDR changes its domain.
     const bool unchanged = !raster.width
         || (!video::OutputRequested() && raster.width == color.Width && raster.height == color.Height);
-    if (unchanged && !state.temporal_hdr_output) {
+    const auto* adjusted = state.SrLayers(frame->source_epoch, frame->source_sequence);
+    if ((unchanged || adjusted) && !state.temporal_hdr_output) {
       // A mismatched optional layer would invalidate the complete SDK
       // submission, including an otherwise valid native motion/depth pair.
       const auto use = [&](const native_fg_input::Image& image, auto* resource) {
@@ -5355,11 +5385,23 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       };
       // Keep the scene and premultiplied game UI in the same color edit.
       // A separate overlay already supplied by the presenter owns its own UI.
-      if (converted && !inputs->ui.texture) {
+      if (adjusted && !inputs->ui.texture) {
+        const bool edited = adjusted->edited_hudless.texture != nullptr;
+        const auto& h = edited ? adjusted->edited_hudless : adjusted->hudless;
+        use(h, &inputs->hudless);
+        if (inputs->hudless.texture) {
+          use(edited ? adjusted->edited_ui : adjusted->ui, &inputs->ui);
+          if (!edited && h.snapshot) {
+            const auto& ready = h.snapshot->read;
+            inputs->hudless.producer_fence = ready.fence.Get();
+            inputs->hudless.producer_value = ready.value;
+          }
+        }
+      } else if (converted && !inputs->ui.texture) {
         use(frame->nr_edited ? input.edited_hudless : input.hudless, &inputs->hudless);
         use(frame->nr_edited && inputs->hudless.texture ? input.edited_ui : input.ui, &inputs->ui);
       }
-      if (!inputs->hudless.texture && !inputs->ui.texture && !state.dlaa.written) {
+      if (!adjusted && !inputs->hudless.texture && !inputs->ui.texture && !state.dlaa.written) {
         if (auto* layers = scene_layers::Current(state.discovered_layers, frame->source_epoch, frame->source_sequence)) {
           const auto& image = frame->nr_edited ? layers->edited_hudless : layers->hudless;
           use(image, &inputs->hudless);

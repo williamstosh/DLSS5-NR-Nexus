@@ -6139,15 +6139,42 @@ void UnregisterOutputSampling() {
 
 // The SDK double validates its real parameter map and writes black into
 // the private inference surface. WARP then runs the actual RGB-only draw.
-static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delivery, bool native_size) {
+static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delivery, bool native_size, bool hud = false,
+                                bool packed = false) {
   namespace nr = renodx::addons::dlss5;
   namespace dlss = nr::native_dlaa;
   namespace backend = nr::temporal_backend;
   const auto& guides = delivery.guides;
   const UINT width = guides.width, height = guides.height;
   const UINT scale = native_size ? 1u : 2u;
-  const auto color = gpu.Texture(width, height);
-  ComPtr<ID3D12Resource> target;
+  const bool in_place = native_size && hud;
+  const bool current_only = hud && delivery.motion_source == backend::MotionSourceDx12::AMD_ESTIMATED;
+  ComPtr<ID3D12Resource> confidence;
+  auto selected = guides;
+  if (current_only) {
+    confidence = gpu.Texture(width, height, DXGI_FORMAT_R16_FLOAT);
+    gpu.Write(confidence.Get(), 0xbc);  // Every half is negative.
+    gpu.Transition(confidence.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    selected.confidence = confidence.Get();
+  }
+  ComPtr<ID3D12Resource> color, target, clean, exported;
+  const auto format = packed ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+  Check(SUCCEEDED(backend::AllocateVideoColor(gpu.device.Get(), {width, height}, format, &color)),
+        "allocate a renderable full image");
+  if (hud) {
+    clean = gpu.Texture(width, height);
+    Check(SUCCEEDED(backend::AllocateVideoColor(gpu.device.Get(), {width * scale, height * scale},
+        DXGI_FORMAT_R8G8B8A8_UNORM, &exported)), "exportable FG scene");
+    auto transfer = gpu.CreateTextureTransfer(clean.Get());
+    std::vector<uint8_t> pixels(size_t(width) * height * 4, 0x53);
+    for (UINT row = 0; row < height; ++row) {
+      for (UINT x = width / 2; x < width; ++x) pixels[(size_t(row) * width + x) * 4] = 0x08;
+    }
+    gpu.Transition(clean.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.UploadTexture(clean.Get(), transfer, pixels.data(), pixels.size(), width * 4);
+    gpu.Transition(clean.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    gpu.Transition(exported.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  }
   Check(SUCCEEDED(backend::AllocateVideoColor(gpu.device.Get(), {width * scale, height * scale},
       DXGI_FORMAT_R8G8B8A8_UNORM, &target)), "allocate a separate Carrier output");
   gpu.Write(color.Get(), 0x53);
@@ -6162,7 +6189,7 @@ static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delive
     unsigned calls;
   } model;
   const bool supplied = delivery.motion_source == backend::MotionSourceDx12::NATIVE;
-  model = {&gpu, color.Get(), guides.motion, guides.depth, width * scale, height * scale,
+  model = {&gpu, hud ? clean.Get() : color.Get(), guides.motion, guides.depth, width * scale, height * scale,
            supplied ? .25f : 0.f, supplied ? -.125f : 0.f};
   dlss::RuntimeDx12 runtime{
       .api = {.allocate = nr::bridge::AllocateOwnedParameters, .destroy_parameters = nr::bridge::DestroyOwnedParameters,
@@ -6232,7 +6259,15 @@ static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delive
   bad.source = &alias;
   Check(edit.Record(&runtime, bad).status.result == dlss::Result::INVALID_INPUT && model.calls == 0,
         "reject using the source itself as the Carrier destination");
+  if (hud) {
+    input.guides = &selected;
+    if (in_place) input.upscale_target = nullptr;
+    input.layer = {.clean = clean.Get(), .exported = exported.Get(),
+                   .vertex = ::scene_feed::dxbc::EnlargeVS, .overlay = ::scene_feed::dxbc::InterfacePS,
+                   .pack = ::scene_feed::dxbc::EnlargePS};
+  }
   const auto result = edit.Record(&runtime, input);
+  Check(result.restored_ui == hud && result.exported_layer == hud, "only a real layer triggers the overlay");
   Check(result.status.result == dlss::Result::READY && result.recorded_rgb && result.needs_resolution
             && result.bound_depth == guides.depth && model.calls == 1,
         "the Carrier model receives the real color and selected M/D exactly once");
@@ -6244,16 +6279,32 @@ static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delive
     return copy;
   };
   const auto original = read(color.Get());
-  const auto output = read(target.Get());
+  const auto output = read(in_place ? color.Get() : target.Get());
+  if (hud) gpu.Transition(exported.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+  const auto clean_output = hud ? read(exported.Get()) : decltype(read(color.Get())){};
   submit();
   Check(edit.Commit(1, gpu.fence.Get(), gpu.serial) && edit.Destroy().RetirementComplete() && runtime.outputs == 0,
         "retire the Carrier edit on its real fence");
-  Check(std::ranges::all_of(gpu.ReadTexture(original), [](uint8_t b) { return b == 0x53; }),
-        "a separate render target preserves the source image");
+  if (!in_place) {
+    Check(std::ranges::all_of(gpu.ReadTexture(original), [](uint8_t b) { return b == 0x53; }),
+          "a separate render target preserves the source image");
+  }
   const auto pixels = gpu.ReadTexture(output);
+  const auto scene = hud ? gpu.ReadTexture(clean_output) : std::vector<uint8_t>{};
   for (size_t pixel = 0; pixel < pixels.size(); pixel += 4) {
-    Check(!pixels[pixel] && !pixels[pixel + 1] && !pixels[pixel + 2] && pixels[pixel + 3] == 0x97,
-          "the Carrier draw covers the destination and preserves the prefilled alpha");
+    const auto x = (pixel / 4) % model.width;
+    const auto alpha = in_place ? 0x53 : 0x97;
+    Check(pixels[pixel + 3] == alpha, "the final draw preserves the prefilled alpha");
+    if (hud) {
+      if (x + 1 == model.width / 2 || x == model.width / 2) continue;  // Bilinear edge coverage.
+      const auto red = current_only ? (x > model.width / 2 ? 0x08 : 0x53) : 0;
+      const auto channel = current_only ? 0x53 : 0;
+      Check(scene[pixel] == red && scene[pixel + 1] == channel && scene[pixel + 2] == channel,
+            "FG receives resolved or current-only scene without UI");
+    }
+    const auto code = current_only || (hud && x > model.width / 2) ? 0x53 : 0;
+    Check(pixels[pixel] == code && pixels[pixel + 1] == code && pixels[pixel + 2] == code,
+          "SR modifies the scene and restores only game-composited pixels");
   }
   model = {};
 }
@@ -7867,6 +7918,9 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
               if (!native_only && use_depth) {
                 CheckCarrierResolve(gpu, submit, delivery, true);
                 CheckCarrierResolve(gpu, submit, delivery, false);
+                CheckCarrierResolve(gpu, submit, delivery, true, true);
+                CheckCarrierResolve(gpu, submit, delivery, false, true);
+                if (!use_motion) CheckCarrierResolve(gpu, submit, delivery, true, true, true);
                 std::cout << "CARRIER_PRESENT_SR motion=" << status.sr_motion << " depth=" << status.sr_depth
                           << " dlaa=1 upscale=2 original=preserved alpha=preserved model=mock\n";
               }

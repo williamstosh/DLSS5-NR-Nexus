@@ -110,6 +110,10 @@ class D3DGuides {
         if (delivery.HasNativeMotion() && PreferEstimatedMotion()) {
           estimated_motion_ = producer.EstimatedMotion(delivery);
         }
+        if (CarrierSrRequested()) {
+          layers_ = {};
+          layers_.Begin(stream, producer.device.Get(), frame.queue, image, frame.output->GetDesc());
+        }
         interval_ms_ = stream.application_interval_ms;
         queue_ = frame.queue;
       }
@@ -119,6 +123,16 @@ class D3DGuides {
   }
 
   float IntervalMs() const noexcept { return interval_ms_; }
+  scene_layers::SrTurn& Layers() noexcept { return layers_; }
+  void DeliverLayers(const SceneBase& scene, ID3D12Fence* fence, uint64_t value) noexcept {
+    auto turn = std::exchange(layers_, {});
+    if (!turn.exported || !scene.output || !fence || !value || value == UINT64_MAX) return;
+    std::optional<RuntimeLock> lock;
+    if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
+    const auto found = present_streams.find(reinterpret_cast<const void*>(scene.output.swapchain));
+    if (found != present_streams.end() && found->second.application_output == scene.output
+        && found->second.application_sequence == scene.sequence) turn.Deliver(found->second, fence, value);
+  }
   SceneBase Scene() const noexcept { return scene_; }
 
   void Submitted(ID3D12Fence* fence, uint64_t value) noexcept {
@@ -152,6 +166,7 @@ class D3DGuides {
   Delivery delivery_;
   std::optional<Delivery> estimated_motion_;
   SceneBase scene_;
+  scene_layers::SrTurn layers_;
   ID3D12CommandQueue* queue_ = nullptr;  // Borrowed through Submitted.
   float interval_ms_ = 0.f;
   bool awaiting_queue_tail_ = false;
@@ -270,7 +285,8 @@ class NrStages {
   // The caller has matched the guide delivery to this application image,
   // ordered the producer waits, and will retain its slot through submission.
   uint32_t Record(const Frame& frame, ID3D12Resource* color, stage_plan::Group group,
-                  const Delivery* guides, bool after, uint32_t video_signature = 0, bool vulkan_lite = false) noexcept {
+                  const Delivery* guides, bool after, uint32_t video_signature = 0, bool vulkan_lite = false,
+                  native_fg_input::Receipt* layers = nullptr) noexcept {
     if (HoldingRuntimeLock() || frame.commands == nullptr || frame.queue == nullptr
         || frame.input == nullptr || color == nullptr || group.stage != stage_plan::Stage::PRESENT
         || group.begin >= kMaxNrPasses || group.count == 0 || group.count > kMaxNrPasses - group.begin) return 0;
@@ -293,7 +309,7 @@ class NrStages {
       const SourceStageScope source(this, true);
       // The VSR call between the two groups must not inherit an NR terminal.
       mixed_stage_terminal = terminal_;
-      ready = RecordGroup(frame, color, group, guides, after, video_signature, &write);
+      ready = RecordGroup(frame, color, group, guides, after, video_signature, &write, layers);
       terminal_ = std::exchange(mixed_stage_terminal, {});
     });
     if (!ready || !write.pass_count) return 0;
@@ -435,7 +451,8 @@ class NrStages {
   }
 
   bool RecordGroup(const Frame& frame, ID3D12Resource* color, stage_plan::Group group,
-                   const Delivery* delivery, bool after, uint32_t video_signature, PresentNrColorWrite* write) {
+                   const Delivery* delivery, bool after, uint32_t video_signature, PresentNrColorWrite* write,
+                   native_fg_input::Receipt* layers) {
     if (!enabled.load()) {
       CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
       return false;
@@ -550,6 +567,7 @@ class NrStages {
     target.stage_execution_plan = &plan_;
     target.video_group = group;
     target.nr_color_write = write;
+    if (layers && layers->hudless.texture) target.native_layers = layers;
     target.domain = present_restore_scope::Domain::FINAL_PRESENT;
     target.original_signed_runtime = true;
     target.output_state = D3D12_RESOURCE_STATE_COMMON;

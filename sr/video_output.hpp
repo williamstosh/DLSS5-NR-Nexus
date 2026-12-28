@@ -423,6 +423,10 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     guides_.Submitted(fence, value);
     const bool resolved = !present_sr_ || upscale_.Submitted(fence, value, latest_, scene);
     submitted_ = resolved && fence && value != 0 && value != UINT64_MAX;
+    if (present_sr_) {
+      const bool applied = submitted_ && latest_.state == sr::video::State::ACTIVE;
+      guides_.DeliverLayers(scene, applied ? fence : nullptr, value);
+    }
     if (direct_) direct_->Submitted(fence, value);
     if (!submitted_) {
       latest_.state = State::FAILED;
@@ -557,6 +561,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
       return api_ == sr::Api::VULKAN ? GuideScope::For(frame.application) : guides_.Acquire(frame, after_video);
     };
     const auto* guides = split || (present_sr_ && active) ? acquire(false) : nullptr;
+    auto* layers = present_sr_ && active && guides ? &guides_.Layers() : nullptr;
     if (!owns_nr) nr_.Reset();
     if (split) {
       // Never edit the retained complete base: a later dirty update may
@@ -570,7 +575,8 @@ class Output final : public temporal_backend::VideoOutputDx12 {
         if (FAILED(allocated)) CountNrDecline(NrDeclineReason::kWorksetSetupFailed);
       }
       if (pre_color_) {
-        latest_.before = nr_.Record(frame, pre_color_.Get(), {stage_plan::Stage::PRESENT, 0, split}, guides, false, 0, lite_vk);
+        latest_.before = nr_.Record(frame, pre_color_.Get(), {stage_plan::Stage::PRESENT, 0, split}, guides, false, 0,
+                                    lite_vk, layers ? &layers->before : nullptr);
         if (latest_.before != 0) source = pre_color_.Get();
       }
     }
@@ -579,7 +585,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
       // RGB resolve intentionally leaves untouched. Never scale the NGX input.
       if (const auto hr = colors_.Fallback(frame, source); FAILED(hr)) return hr;
       status = upscale_.Record(frame, device_.Get(), source, guides, guides_.IntervalMs(),
-          !accepted_signature_ || previous.before != latest_.before, latest_);
+          !accepted_signature_ || previous.before != latest_.before, latest_, layers);
       latest_.reason = status.reason ? status.reason : "recorded";
       if (status.result == Result::READY) {
         latest_.state = State::ACTIVE;
@@ -620,7 +626,8 @@ class Output final : public temporal_backend::VideoOutputDx12 {
         if (frame.prefix && FAILED(frame.prefix->result)) return frame.prefix->result;
       }
       latest_.after = nr_.Record(frame, frame.output, {stage_plan::Stage::PRESENT, split, passes - split},
-                                 guides, true, signature_, lite_vk);
+                                 guides, true, signature_, lite_vk, layers && layers->exported ? &layers->after : nullptr);
+      if (layers && latest_.after && !layers->after.edited_hudless.texture) layers->exported = false;
     }
     ObserveNrGuides(latest_, nr_.Written(), present_sr_ ? VideoExtent{} : nr_.GuideSize(),
                     frame.prefix && frame.prefix->submitted);

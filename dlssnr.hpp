@@ -20926,8 +20926,13 @@ inline bool RecordInline(
       if (present && present->native_layers && !x && !y) {
         // A direct Bridge HDR commit has already replaced the destination.
         // Its untouched encoded input is still in the NR workset.
+        // Before Carrier SR the output is a separate scratch target. Its
+        // old contents do not describe the original full picture.
+        auto* base = present->source_color ? present->source_color : (source == output ? res.original : output);
+        const auto base_state = present->source_color ? present->source_color_state
+            : (source == output ? res.original_state : output_rest);
         native_fg_input::TransferEdit(present->native_layers, device, command_list, source,
-            source == output ? res.original : output, source == output ? res.original_state : output_rest, present->d3d11_bridge);
+                                     base, base_state, present->d3d11_bridge);
       }
       if (source == output && !capture_receiver) return;
       const auto previous = source == output ? D3D12_RESOURCE_STATE_COPY_SOURCE : output_rest;
@@ -29954,6 +29959,7 @@ inline bool OwnsNr() noexcept {
 
 #include "present_fx.hpp"
 #include "present_path.hpp"
+#include "temporal/scene_sr_layers.hpp"
 #include "sr/video_nr.hpp"
 #include "sr/video_color.hpp"
 #include "sr/video_output.hpp"
@@ -48054,6 +48060,7 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
       }
     }
     if (stream != present_streams.end()) {
+      stream->second.sr_layers = {};
       if (!resize && stream->second.standalone_depth11 != nullptr) {
         stream->second.standalone_depth11->Retire(depth_section && depth_section->OwnsSection() ? bridge.context_native : nullptr);
       }

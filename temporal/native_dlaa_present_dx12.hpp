@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <memory>
 #include <utility>
 
 #include "../temporal_backend_api.hpp"
@@ -23,6 +24,19 @@ enum class FrameJitterDx12 : uint8_t { UNAVAILABLE,
 
 struct PresentShadersDx12 {
   temporal_backend::Shader prepare, vertex, pixel;
+};
+
+// The caller owns selection. The edit slot holds both pool leases until
+// its real queue completion. Export is optional and always in display codes.
+struct PresentLayerDx12 {
+  ID3D12Resource* clean = nullptr;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  ID3D12Resource* exported = nullptr;
+  ID3D12Resource* ui = nullptr;  // SDK premultiplied UI, if supplied.
+  D3D12_RESOURCE_STATES ui_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  std::shared_ptr<void> clean_owner, export_owner, ui_owner;
+  D3D12_SHADER_BYTECODE vertex{}, overlay{}, pack{};
+  bool quiet = false;
 };
 
 struct PresentInputDx12 {
@@ -55,6 +69,7 @@ struct PresentInputDx12 {
   // The original image remains untouched, including its alpha.
   ID3D12Resource* upscale_target = nullptr;
   int upscale_preset = 0;
+  PresentLayerDx12 layer;
 };
 
 struct PresentRecordDx12 {
@@ -64,6 +79,7 @@ struct PresentRecordDx12 {
   bool experimental_zero_jitter = false;
   ID3D12Resource* bound_depth = nullptr;
   uint32_t depth_x = 0, depth_y = 0;
+  bool restored_ui = false, exported_layer = false;
 };
 
 namespace internal {
@@ -77,6 +93,7 @@ enum PresentFlagDx12 : uint32_t {
   AMD_CURRENT_ONLY = 32u,
   LDR = 64u,
   VIEWPORT_SHIFTED = 128u,
+  LAYERED_COLOR = 256u,
 };
 
 struct PresentConstantsDx12 {
@@ -88,6 +105,12 @@ struct PresentConstantsDx12 {
   std::array<float, 2> raster_delta{};
 };
 static_assert(sizeof(PresentConstantsDx12) == 14 * sizeof(uint32_t));
+
+// DX11's pre-effects handoff reorders BGRA display codes for the RGBA
+// interpolation surface. The Bridge's DLAA twin stays in game order.
+inline bool PackedLayer(DXGI_FORMAT color, DXGI_FORMAT layer) noexcept {
+  return color == DXGI_FORMAT_B8G8R8A8_UNORM && layer == DXGI_FORMAT_R8G8B8A8_UNORM;
+}
 
 inline bool IsSrgb(DXGI_FORMAT format) {
   return format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
@@ -328,10 +351,37 @@ class PresentDx12 {
     auto& slot = *free;
     slot = {.recording = input.recording, .generation = source->source_generation, .sequence = source->source_sequence, .motion_source = input.motion_source, .jitter = input.jitter, .resources = {source->color, guides->motion, guides->depth, (use_conflict ? guides->confidence : nullptr), input.upscale_target}};
     pending_recording_ = input.recording;
+    // No write to the displayed image until both the overlay and its
+    // untouched source are available. Missing material uses the usual SR.
+    const auto& layer = input.layer;
+    const bool full_image = !shape.x && !shape.y && shape.width == desc.Width && shape.height == desc.Height;
+    const bool restore = full_image && layer.clean && layer.clean != source->color && layer.clean != destination
+        && Matches(runtime, layer.clean, desc)
+        && Interface(runtime->device.Get(), layer, desc, !input.upscale_target && !layer.ui);
+    const auto clean_format = restore ? layer.clean->GetDesc().Format : srv_format;
+    const bool pack = layer.exported && PackedLayer(target.Format, layer.exported->GetDesc().Format);
+    const bool export_layer = (restore || (full_image && layer.quiet)) && layer.exported
+        && layer.exported != layer.clean && layer.exported != source->color && layer.exported != destination
+        && Matches(runtime, layer.exported, target)
+        && (!pack || Packing(runtime->device.Get(), layer));
+    auto clean = *source;
+    if (restore) {
+      slot.layers[0] = layer.clean;
+      slot.leases[0] = layer.clean_owner;
+      slot.layers[2] = layer.ui;
+      slot.leases[2] = layer.ui_owner;
+      clean.color = layer.clean;
+      clean.color_state = layer.state;
+      source = &clean;
+    }
+    if (export_layer) {
+      slot.layers[1] = layer.exported;
+      slot.leases[1] = layer.export_owner;
+    }
     ID3D12DescriptorHeap* heaps[]{views_.Get()};
     Transition(commands, source->color, source->color_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (prepare_color || expand_guides) {
-      make_srv(source->color, srv_format, 0);
+      make_srv(source->color, clean_format, 0);
       make_srv(guides->motion, motion_desc.Format, 1);
       make_srv(guides->depth, depth_desc.Format, 2);
       make_uav(color_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, 3);
@@ -355,7 +405,7 @@ class PresentDx12 {
     auto* bound_depth = (expand_guides ? depth_.Get() : guides->depth);
     const auto depth_x = (expand_guides ? 0u : shape.x);
     const auto depth_y = (expand_guides ? 0u : shape.y);
-    const auto evaluated = context_->Record({.commands = commands, .queue = input.queue, .color = (prepare_color ? color_.Get() : source->color), .motion = (expand_guides ? motion_.Get() : guides->motion), .depth = bound_depth, .output = output_.Get(), .generation = slot.generation, .sequence = slot.sequence, .recording = input.recording, .color_x = (prepare_color ? 0u : shape.x), .color_y = (prepare_color ? 0u : shape.y), .motion_x = (expand_guides ? 0u : shape.x), .motion_y = (expand_guides ? 0u : shape.y), .depth_x = depth_x, .depth_y = depth_y, .motion_scale_x = static_cast<float>(source_width), .motion_scale_y = static_cast<float>(desc.Height), .jitter_x = (measured_jitter ? input.jitter_x : 0.f), .jitter_y = (measured_jitter ? input.jitter_y : 0.f), .delta_ms = input.delta_ms, .reset = source->reset || input.motion_source != last_motion_source_ || input.jitter != last_jitter_});
+    const auto evaluated = context_->Record({.commands = commands, .queue = input.queue, .color = (prepare_color ? color_.Get() : source->color), .motion = (expand_guides ? motion_.Get() : guides->motion), .depth = bound_depth, .output = output_.Get(), .generation = slot.generation, .sequence = slot.sequence, .recording = input.recording, .color_x = (prepare_color ? 0u : shape.x), .color_y = (prepare_color ? 0u : shape.y), .motion_x = (expand_guides ? 0u : shape.x), .motion_y = (expand_guides ? 0u : shape.y), .depth_x = depth_x, .depth_y = depth_y, .motion_scale_x = static_cast<float>(source_width), .motion_scale_y = static_cast<float>(desc.Height), .jitter_x = (measured_jitter ? input.jitter_x : 0.f), .jitter_y = (measured_jitter ? input.jitter_y : 0.f), .delta_ms = input.delta_ms, .reset = source->reset || (!layer.quiet && restore != layered_) || input.motion_source != last_motion_source_ || input.jitter != last_jitter_});
     slot.sdk_recorded = context_->pending == input.recording;
     const std::array prepared{color_.Get(), motion_.Get(), depth_.Get()};
     for (auto* image : prepared) Transition(commands, image, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -368,7 +418,10 @@ class PresentDx12 {
 
     make_srv(output_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, 6);
     make_srv((use_conflict ? guides->confidence : nullptr), DXGI_FORMAT_R16_FLOAT, 7);
-    make_srv(nullptr, DXGI_FORMAT_R16_FLOAT, 8);
+    // Rejected samples must keep the current clean color, not the
+    // composited HUD already present in the fallback target.
+    if (restore) constants.flags |= LAYERED_COLOR;
+    make_srv(restore ? layer.clean : nullptr, restore ? clean_format : DXGI_FORMAT_R16_FLOAT, 8);
     const D3D12_RENDER_TARGET_VIEW_DESC rtv{.Format = rtv_format, .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D, .Texture2D = {}};
     const D3D12_CPU_DESCRIPTOR_HANDLE render_view{targets_->GetCPUDescriptorHandleForHeapStart().ptr
                                                   + SIZE_T(index) * target_increment_};
@@ -378,15 +431,41 @@ class PresentDx12 {
       Transition(commands, guides->confidence, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
+    constexpr auto pixel = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    const auto rest = input.upscale_target ? D3D12_RESOURCE_STATE_COMMON : input.source->color_state;
+    auto* shown = input.upscale_target ? input.source->color : original_.Get();
+    if (restore) {
+      // The Carrier's input stays unchanged. Only an in-place DLAA needs
+      // a private copy of the composited game image for the overlay draw.
+      Transition(commands, layer.clean, read, pixel);
+      if (layer.ui) {
+        Transition(commands, layer.ui, layer.ui_state, pixel);
+        if (!input.upscale_target) Transition(commands, destination, rest, rt);
+      }
+      if (!layer.ui && !input.upscale_target) {
+        Transition(commands, destination, rest, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Transition(commands, shown, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        commands->CopyResource(shown, destination);
+        Transition(commands, shown, D3D12_RESOURCE_STATE_COPY_DEST, pixel);
+        Transition(commands, destination, D3D12_RESOURCE_STATE_COPY_SOURCE, rt);
+      } else if (!layer.ui) {
+        Transition(commands, shown, input.source->color_state, pixel);
+      }
+      make_srv(layer.ui ? layer.ui : layer.clean, layer.ui ? layer.ui->GetDesc().Format : clean_format, 9);
+      make_srv(layer.ui ? nullptr : shown, srv_format, 10);
+      make_srv(nullptr, DXGI_FORMAT_R16_FLOAT, 11);
+    }
     if (input.upscale_target) {
-      Transition(commands, source->color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, source->color_state);
+      if (!restore) Transition(commands, source->color, read, source->color_state);
       Transition(commands, destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
       // The pixel shader maps confidence in the output grid. The prepare
       // dispatch above used the original image grid for motion and depth.
       constants.width = constants.source_width = static_cast<uint32_t>(target.Width);
       constants.height = constants.source_height = target.Height;
-    } else {
-      Transition(commands, destination, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    } else if (!restore) {
+      Transition(commands, destination, read, rt);
     }
     commands->SetDescriptorHeaps(1, heaps);
     commands->SetGraphicsRootSignature(root_.Get());
@@ -407,12 +486,48 @@ class PresentDx12 {
       Transition(commands, guides->confidence, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
-    Transition(commands, destination, D3D12_RESOURCE_STATE_RENDER_TARGET,
-               input.upscale_target ? D3D12_RESOURCE_STATE_COMMON : source->color_state);
+    if (export_layer && pack) {
+      // CopyResource cannot exchange red and blue. Reuse the upstream
+      // stretch draw at 1:1 with the two native typed views instead.
+      make_srv(destination, rtv_format, 12);
+      make_srv(nullptr, DXGI_FORMAT_R16_FLOAT, 13);
+      make_srv(nullptr, DXGI_FORMAT_R16_FLOAT, 14);
+      const D3D12_CPU_DESCRIPTOR_HANDLE packed{render_view.ptr + SIZE_T(slots_.size()) * target_increment_};
+      runtime->device->CreateRenderTargetView(layer.exported, nullptr, packed);
+      Transition(commands, destination, rt, pixel);
+      Transition(commands, layer.exported, read, rt);
+      commands->SetPipelineState(pack_.Get());
+      commands->SetGraphicsRootDescriptorTable(1, gpu(12));
+      commands->OMSetRenderTargets(1, &packed, FALSE, nullptr);
+      commands->DrawInstanced(3, 1, 0, 0);
+      commands->OMSetRenderTargets(1, &render_view, FALSE, nullptr);
+      Transition(commands, layer.exported, rt, read);
+      Transition(commands, destination, pixel, rt);
+    } else if (export_layer) {
+      Transition(commands, destination, rt, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      Transition(commands, layer.exported, read, D3D12_RESOURCE_STATE_COPY_DEST);
+      commands->CopyResource(layer.exported, destination);
+      Transition(commands, layer.exported, D3D12_RESOURCE_STATE_COPY_DEST, read);
+      Transition(commands, destination, D3D12_RESOURCE_STATE_COPY_SOURCE, rt);
+    }
+    if (restore) {
+      commands->SetPipelineState(interface_[layer.ui != nullptr].Get());
+      commands->SetGraphicsRootDescriptorTable(1, gpu(9));
+      commands->DrawInstanced(3, 1, 0, 0);
+      if (layer.ui) {
+        Transition(commands, layer.ui, pixel, layer.ui_state);
+      } else {
+        Transition(commands, shown, pixel, input.upscale_target ? input.source->color_state : D3D12_RESOURCE_STATE_COMMON);
+      }
+      Transition(commands, layer.clean, pixel, layer.state);
+    }
+    slot.layered = restore || layer.quiet;
+    Transition(commands, destination, rt, rest);
     slot.rgb_recorded = true;
     return {.status = evaluated, .needs_resolution = true, .recorded_rgb = true,
             .experimental_zero_jitter = input.jitter == FrameJitterDx12::EXPERIMENTAL_ZERO,
-            .bound_depth = bound_depth, .depth_x = depth_x, .depth_y = depth_y};
+            .bound_depth = bound_depth, .depth_x = depth_x, .depth_y = depth_y,
+            .restored_ui = restore, .exported_layer = export_layer};
   }
 
   // Feed the actual owner Signal after ExecuteCommandLists. This private
@@ -430,6 +545,7 @@ class PresentDx12 {
       last_sequence_ = slot->sequence;
       last_motion_source_ = slot->motion_source;
       last_jitter_ = slot->jitter;
+      layered_ = slot->layered;
     }
     pending_recording_ = 0;
     return true;
@@ -482,6 +598,10 @@ class PresentDx12 {
     targets_.Reset();
     prepare_.Reset();
     present_.Reset();
+    interface_ = {};
+    pack_.Reset();
+    original_.Reset();
+    layered_ = false;
     root_.Reset();
     return retired;
   }
@@ -503,9 +623,59 @@ class PresentDx12 {
     std::array<Resource, 5> resources;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     uint64_t value = 0;
-    bool sdk_recorded = false, rgb_recorded = false;
+    bool sdk_recorded = false, rgb_recorded = false, layered = false;
+    std::array<Resource, 3> layers;
+    std::array<std::shared_ptr<void>, 3> leases;
   };
-  static constexpr uint32_t VIEWS_PER_SLOT = 9;
+  static constexpr uint32_t VIEWS_PER_SLOT = 15;
+
+  static bool Matches(RuntimeDx12* runtime, ID3D12Resource* resource, const D3D12_RESOURCE_DESC& image) {
+    const auto desc = resource->GetDesc();
+    return (desc.Format == image.Format || internal::PackedLayer(image.Format, desc.Format))
+        && desc.Width == image.Width && desc.Height == image.Height
+        && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1 && desc.DepthOrArraySize == 1
+        && !(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && runtime->Owns(resource);
+  }
+
+  bool Packing(ID3D12Device* device, const PresentLayerDx12& layer) {
+    if (!(layer.exported->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) return false;
+    if (pack_) return true;
+    if (!layer.vertex.pShaderBytecode || !layer.pack.pShaderBytecode) return false;
+    auto pso = graphics_;
+    pso.VS = layer.vertex;
+    pso.PS = layer.pack;
+    pso.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    return SUCCEEDED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pack_)));
+  }
+
+  // MFG Unlocker layer_probe.h::CanEnlarge / Enlarge. The source detector
+  // already applied its GPU verdict to clean. Reuse its exact InterfacePS
+  // on this later list without reading the detector's rotating descriptors.
+  bool Interface(ID3D12Device* device, const PresentLayerDx12& layer, D3D12_RESOURCE_DESC image, bool in_place) {
+    auto& pipeline = interface_[layer.ui != nullptr];
+    if (!pipeline) {
+      if (!layer.vertex.pShaderBytecode || !layer.overlay.pShaderBytecode) return false;
+      auto pso = graphics_;
+      pso.VS = layer.vertex;
+      pso.PS = layer.overlay;
+      auto& blend = pso.BlendState.RenderTarget[0];
+      blend.BlendEnable = TRUE;
+      blend.SrcBlend = layer.ui ? D3D12_BLEND_ONE : D3D12_BLEND_SRC_ALPHA;
+      blend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+      if (FAILED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipeline)))) return false;
+    }
+    if (in_place && !original_) {
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      image.Alignment = 0;
+      image.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+      image.Flags = D3D12_RESOURCE_FLAG_NONE;
+      if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &image, D3D12_RESOURCE_STATE_COMMON,
+                                                  nullptr, IID_PPV_ARGS(&original_)))) return false;
+    }
+    return true;
+  }
 
   static HRESULT MakeTexture(ID3D12Device* device, const Shape& shape, DXGI_FORMAT format, Resource* image, bool target = false) {
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
@@ -558,7 +728,13 @@ class PresentDx12 {
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
          .DescriptorTable = {1, &ranges[1]},
          .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL}};
-    const D3D12_ROOT_SIGNATURE_DESC root{.NumParameters = static_cast<UINT>(std::size(parameters)), .pParameters = parameters};
+    const D3D12_STATIC_SAMPLER_DESC sampler{
+        .Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        .ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER, .MaxLOD = D3D12_FLOAT32_MAX,
+        .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL};
+    const D3D12_ROOT_SIGNATURE_DESC root{.NumParameters = static_cast<UINT>(std::size(parameters)), .pParameters = parameters,
+                                         .NumStaticSamplers = 1, .pStaticSamplers = &sampler};
     Microsoft::WRL::ComPtr<ID3DBlob> serialized;
     auto hr = D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1_0, &serialized, nullptr);
     if (FAILED(hr)) return {.hresult = hr, .reason = "dlaa_color_root_signature_failed"};
@@ -580,13 +756,15 @@ class PresentDx12 {
                                                 .RTVFormats = {shape.rtv_format},
                                                 .SampleDesc = {1, 0}};
     graphics.BlendState.RenderTarget[0] = {.SrcBlend = D3D12_BLEND_ONE, .DestBlend = D3D12_BLEND_ZERO, .BlendOp = D3D12_BLEND_OP_ADD, .SrcBlendAlpha = D3D12_BLEND_ONE, .DestBlendAlpha = D3D12_BLEND_ZERO, .BlendOpAlpha = D3D12_BLEND_OP_ADD, .LogicOp = D3D12_LOGIC_OP_NOOP, .RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE};
+    graphics_ = graphics;
+    graphics_.VS = graphics_.PS = {};
     hr = device->CreateGraphicsPipelineState(&graphics, IID_PPV_ARGS(&present_));
     if (FAILED(hr)) return {.hresult = hr, .reason = "dlaa_color_pipeline_failed"};
     const auto slot_count = static_cast<uint32_t>(slots_.size());
     const D3D12_DESCRIPTOR_HEAP_DESC views{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                                            .NumDescriptors = slot_count * VIEWS_PER_SLOT,
                                            .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-    const D3D12_DESCRIPTOR_HEAP_DESC targets{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = slot_count};
+    const D3D12_DESCRIPTOR_HEAP_DESC targets{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = slot_count * 2};
     hr = device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&views_));
     if (SUCCEEDED(hr)) hr = device->CreateDescriptorHeap(&targets, IID_PPV_ARGS(&targets_));
     if (FAILED(hr)) return {.hresult = hr, .reason = "dlaa_color_descriptors_failed"};
@@ -608,9 +786,12 @@ class PresentDx12 {
   ContextDx12* context_ = nullptr;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
   Shape shape_{};
-  Resource color_, motion_, depth_, output_;
+  Resource color_, motion_, depth_, output_, original_;
+  bool layered_ = false;
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics_{};
+  std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, 2> interface_;
   Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
-  Microsoft::WRL::ComPtr<ID3D12PipelineState> prepare_, present_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> prepare_, present_, pack_;
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> views_, targets_;
   uint32_t view_increment_ = 0, target_increment_ = 0;
   std::array<Slot, temporal_backend::RING_SIZE> slots_{};
