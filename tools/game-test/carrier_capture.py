@@ -1608,7 +1608,7 @@ def collect(args, directory, report):
                             NRIndependentFG=1, NRMotionEstimator=1)
             stages = settings.get("NeuralUplift"), settings.get("NRUnifiedDLSSSR")
             state = report["dev_before"]
-            if ("--camera-phase" not in request["arguments"] or request.get("source_depth_dx11") != 1
+            if ("--camera-phase" not in request["arguments"]
                     or stages not in ((1, 1), (0, 0)) or settings.get("NRVideoSRMode", 0) != 0
                     or any(settings.get(k) != v for k, v in required.items())
                     or state["scene_feed"]["requested"]["NRSceneFeed"] != settings["NRSceneFeed"]

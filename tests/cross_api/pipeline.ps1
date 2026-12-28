@@ -115,11 +115,11 @@ if ($legacy) {
     }
 }
 if ($CameraPhase -ge 0 -and (!$DevControl -or !$Reflex -or !$DepthScene -or !$DepthCamera -or
-        $SourceDepthDX11 -ne 1 -or $sourceApi -ne 'dx11' -or $Architecture -ne 'x86' -or
+        $sourceApi -ne 'dx11' -or $Architecture -ne 'x86' -or
         $Width -ne 960 -or $Height -ne 540 -or $Fps -ne 60 -or $CaptureSeconds -ne 12 -or
         $VisibleProbe -or $HotSettings.Count -or $DepthGapAt -or $ResizeAt -or $ClientResizeAt -or
         $StageOnly -or $ObserveRebind -or $legacy -or $SceneFields)) {
-    throw 'CameraPhase requires a fixed 960x540 60 Hz x86 DX11 DEV depth camera with SourceDepthDX11 1 and a 12 s Reflex capture.'
+    throw 'CameraPhase requires a fixed 960x540 60 Hz x86 DX11 DEV depth camera and a 12 s Reflex capture.'
 }
 if ($StageOnly -and !$Fixture) { throw 'StageOnly requires an existing Fixture.' }
 if (($VisibleProbe -or $CaptureSeconds) -and !$DevControl) { throw 'The observers require DEV frame diagnostics.' }

@@ -255,6 +255,7 @@ foreach ($i in 0..3) {
 python -B tools/game-test/carrier_phase_quality.py @runs --output $score
 ```
 
+- 示例四组都使用独立深度。要比较自动发现与独立深度两条完整路径，在循环内调用脚本前加 `if ($i % 2) { $options.SourceDepthDX11 = 2 } else { $options.Remove('SourceDepthDX11') }`。A、C 不开独立深度，B、D 关闭 Scene Feed 并请求独立 R32 深度。核对每组的 `requested_source_depth_dx11`（0 表示未指定）和实际深度消费。报告中 `different_source_depth_settings=true` 时，两组深度采集路径有差异，不能把结果只归因于运动算法。
 - 采集保持 12 秒。示例让测试源运行 28 秒，给设备初始化、采集结束和核验窗口留出时间。评分记录各组的 `fixture_seconds`，以相同图案编号、实际消费者、提交和送显时序核对样本。
 - `$nrSr=0` 单测 FG。两组前后基础帧都要在采样区 RGB 字节一致，C、D 同时存在时还要求两幅参考基础帧完全一致。也可只采 A、B、C 并按该顺序向[评分器](carrier_phase_quality.py)传三个目录。将 `$nrSr` 改为 1，换新目录重测 NR、Present SR 等尺寸和 FG 整链。整链的基础帧可能不同，两套参考各有独立历史，应并列报告同一时相交集的两组结果。
 - 每次最多 12 组。按源端 `source.csv` 的 `stamp` 对齐颜色、相机和深度，核验两端 Present 的 QPC 嵌套、实际消费者、SDK 记录和同一 Token 的硬件 G→B 顺序。读回顺序为右 B、G。跳号、缺失和歧义不插补。对照 `common_midpoints`、`arm[].rejected`、`excluded` 与源端和 Carrier 实际间隔。图案的中点不等于显示时间中点，帧率及调度差异也会影响时域处理。

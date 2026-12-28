@@ -16,7 +16,7 @@ def sample(offset, fg_only=True):
                               scan=[10 * i, 10 * i + 5], source_qpc=i * 60, submitted_qpc=i * 60 + 1)
         # Storage order: B then G. Even G has a one-code offset from the odd reference B.
         frames.extend(np.full((1, 192, 3), value, np.uint8) for value in (10 + offset * 4, 15))
-    return quality.Sample(("same inputs",), {"hz": 3600}, records, frames, fg_only)
+    return quality.Sample(("same inputs",), {"hz": 3600, "requested_source_depth_dx11": 1}, records, frames, fg_only)
 
 
 class PhaseQualityTests(unittest.TestCase):
@@ -70,6 +70,18 @@ class PhaseQualityTests(unittest.TestCase):
         self.assertEqual(quality.analyze(a, b, c)["common_midpoints"], [1605])
         d.base(1605)[0, 0, 0] += 1
         self.assertEqual(quality.analyze(a, b, c, d)["n"], 0)
+
+    def test_depth_requests_are_per_path_and_stable_across_phases(self):
+        a, b, c, d = [sample(i) for i in (0, 0, 1, 1)]
+        self.assertFalse(quality.analyze(a, b, c, d)["different_source_depth_settings"])
+        for arm, mode in zip((a, b, c, d), (0, 2, 0, 2)):
+            arm.summary["requested_source_depth_dx11"] = mode
+        result = quality.analyze(a, b, c, d)
+        self.assertTrue(result["different_source_depth_settings"])
+        self.assertEqual(result["n"], 2)
+        d.summary["requested_source_depth_dx11"] = 1
+        with self.assertRaisesRegex(ValueError, "depth settings"):
+            quality.analyze(a, b, c, d)
 
     def test_two_distinct_full_chain_references_and_gaps(self):
         a, b, c, d = [sample(i, False) for i in (0, 0, 1, 1)]

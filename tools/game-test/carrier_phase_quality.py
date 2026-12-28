@@ -111,12 +111,11 @@ class Timing:
                         and r["display_epoch"] == capture["display_epoch"]):
                     self.rows.append(r)
 
-    def verify(self, feed, phase, meta):
+    def verify(self, feed, phase, meta, request):
         capture = self.capture
-        request = read(self.run / "request.json")
         settings, args = request["configuration"], request["arguments"].copy()
         require(args[args.index("--camera-phase") + 1] == phase and args[args.index("--fps") + 1] == 60
-                and "--depth-scene" in args and "--depth-camera" in args and request.get("source_depth_dx11") == 1
+                and "--depth-scene" in args and "--depth-camera" in args
                 and request["dev"] and not request.get("hot_settings") and settings["NRSceneFeed"] == feed,
                 "unexpected fixture mode")
         stages = settings.get("NeuralUplift"), settings.get("NRUnifiedDLSSSR")
@@ -148,7 +147,8 @@ class Timing:
     def sample(self, feed, phase):
         path = self.path
         meta, proof = read(path / "carrier_phases.json"), read(path / "phase_events.json")
-        signature, fg_only = self.verify(feed, phase, meta)
+        request = read(self.run / "request.json")
+        signature, fg_only = self.verify(feed, phase, meta, request)
         require(proof["capture_id"] == meta["capture_id"], "wrong phase trace")
         host, screens = defaultdict(list), defaultdict(list)
         for event in proof["events"]:
@@ -188,8 +188,9 @@ class Timing:
         files = [self.bridge, self.run / "source.csv", self.run / "request.json", self.run / "inputs.json",
                  path / "capture.json", path / "reflex.json", path / "phase_events.json", path / "carrier_phases.json",
                  path / "presentmon.npm1", raw]
-        source_args = read(self.run / "request.json")["arguments"]
+        source_args = request["arguments"]
         summary = dict(run=self.run.name, motion=motion, depth="discovered", offset=phase,
+                       requested_source_depth_dx11=request.get("source_depth_dx11", 0),
                        fixture_seconds=source_args[source_args.index("--seconds") + 1],
                        accepted=list(accepted.values()), rejected=rejected, etl_sha256=proof["etl_sha256"],
                        hz=self.hz, sha256={p.name: sha(p) for p in files})
@@ -250,6 +251,9 @@ def analyze(a, b, c, d=None):
     arms = (a, b, c, d) if d else (a, b, c)
     require(all(a.signature == arm.signature and a.fg_only == arm.fg_only for arm in arms),
             "different inputs, runtime, adapter, geometry, timing or settings")
+    depth_modes = [arm.summary["requested_source_depth_dx11"] for arm in arms]
+    require(depth_modes[0] == depth_modes[2] and (not d or depth_modes[1] == depth_modes[3]),
+            "different source depth settings across phases of the same path")
     pairs = [arm.pairs() for arm in arms]
     rows, exclusions = [], []
     for right in sorted(pairs[0].keys() & pairs[1].keys()):
@@ -287,6 +291,7 @@ def analyze(a, b, c, d=None):
                   scope="DX11 x86 camera to Carrier XeSS-FG 2x, 192x96 SDR8 RGB",
                   reference="Odd rendered B. C reconstructed, D optional NVOF. Separate temporal histories.",
                   phase="Nominal 1/2 by exact pattern stamp, not wall-clock or display midpoint",
+                  different_source_depth_settings=depth_modes[0] != depth_modes[1],
                   arm=[arm.summary for arm in arms], pairs=rows, excluded=exclusions,
                   per_arm_pair_midpoints={k: [stamp - int(k in 'AB') for stamp in sorted(p)]
                                           for k, p in zip("ABCD", pairs)},
