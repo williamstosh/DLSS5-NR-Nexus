@@ -100,7 +100,7 @@ Bridge sends the finished image, including the HUD, to a separate process withou
 | Change NR order | **NR passes before DLSS SR** and **NR passes before VSR** share one setting. With two Present passes, **0** runs both after upscaling, **1** runs one on each side and **2** runs both first. |
 | Frame generation | Bridge receives the final image. Use **Nexus FG**, or leave **Auto** in the development build. In v2.3.0 turn on optical flow for motion-based models. VFG and Frayxel-FG can use color alone. |
 
-**Game depth for Present DLSS SR (experimental).** In the Carrier menu, open **Quality → Source compatibility (experimental) → Game depth**, choose **Auto**, then restart the game. Use the **DLSS SR at Present** settings in the table above. In the development build, check **DLSS SR depth and motion**. If SR would otherwise use a flat plane, it can use depth matched to this frame instead. This does not change the inputs for NR or frame generation. This control is shown on DX9, DX10/10.1, DX11 and OpenGL source routes; a menu entry alone does not establish game compatibility.
+**Game depth (experimental).** On DX9, DX10/10.1, DX11 and OpenGL, open **Quality → Source compatibility (experimental) → Game depth** in Carrier. This setting defaults to **Off** for each API. Choose **Auto** (FP16 preferred) and restart the game. In v2.3.0 this option serves Present DLSS SR. In the development build, leave [Scene Feed](#en-scene-feed) on. NR, SR and supported frame generation algorithms can share depth from the same frame. NR and frame generation can still use depth with SR off. Check each feature’s input in the runtime monitor. Availability varies by game.
 
 **Auto** prefers FP16 and can fall back to FP32; **FP32** uses only 32-bit depth and **Off** (default) avoids the extra transfer and VRAM. DX9 needs the accelerated 9Ex path and a readable single-sample depth surface. DX10 requires the shared-context route; feature level 10.1 or higher can also read 2×, 4× or 8× MSAA at quality level 0. DX11 can retain matching single-sample depth before a game clears it. Check the actual SR status for each game.
 
@@ -347,7 +347,7 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 <a id="en-scene-feed"></a>
 #### Use game motion and depth with Nexus Scene Feed
 
-**In development after v2.3.0.** Open **General → Scene data**. **Scene Feed** starts on. It searches for usable game resources, can reconstruct motion and allows [verified in-game TAA replacement](#en-unified-sr). Turning it off stops those steps and returns the TAA pass to the game. It leaves direct game and mod inputs and supported estimation available.
+**In development after v2.3.0.** Open **General → Scene data**. **Scene Feed** starts on. It searches for usable game resources, can reconstruct motion and allows [verified in-game TAA replacement](#en-unified-sr). Turning it off stops discovery, motion reconstruction and [Bridge](#en-bridge-preview) depth requests. The game resumes its own TAA. Direct game and mod inputs and supported estimation remain available.
 
 | Step | What Nexus uses |
 | --- | --- |
@@ -1275,7 +1275,7 @@ Bridge 把含 HUD 的最终画面交给独立进程处理，游戏 EXE 保持不
 | 调整 NR 顺序 | **DLSS 超分前的 NR 次数**和 **VSR 前的 NR 次数**共用同一设置。使用两次 Present NR 时，选 **0** 在超分后执行两次，选 **1** 在超分前后各执行一次，选 **2** 在超分前执行两次。 |
 | 补帧 | Bridge 接收最终画面。选择 **Nexus FG**，开发版可保留**自动**。v2.3.0 的运动模型需开启光流估算。VFG 和 Frayxel-FG 可只用颜色帧。 |
 
-**Present 阶段的 DLSS 超分使用游戏深度（实验性）。** 在 Carrier 菜单打开**画质 → 源端兼容选项（实验性）→ 游戏深度**，选**自动**，再重启游戏。按上表设置尺寸。开发版可查看 **DLSS SR 深度与运动**。如果超分原本要用平面深度，可改用与当前帧匹配的游戏深度，不影响 NR 或补帧的输入。DX9、DX10/10.1、DX11 和 OpenGL 源会显示此项；具体游戏以实际读回为准。
+**游戏深度（实验性）。** 使用 DX9、DX10/10.1、DX11 或 OpenGL 时，在 Carrier 菜单打开**画质 → 源端兼容选项（实验性）→ 游戏深度**。各 API 分别设置，默认**关闭**。选**自动**（优先 FP16）后重启游戏。v2.3.0 中该选项用于 Present 阶段的 DLSS 超分。开发版请保持[场景输入](#zh-scene-feed)开启。NR、超分和需要深度的补帧算法可共享与当前帧匹配的深度图。关闭超分后，NR 和补帧仍可使用。不同游戏支持情况各异，可在运行监视器中核对各功能的实际输入。
 
 **自动**优先 FP16，可回退到 FP32；**FP32** 只用 32 位；**关**（默认）免去额外传输和显存占用。DX9 需要 9Ex 加速路径和可读的单采样深度图。DX10 需要共用设备上下文，功能级别 10.1 及以上还支持质量级别为 0 的 2×、4×、8× MSAA。DX11 可在游戏清除单采样深度图前保留匹配数据。每款游戏以 SR 状态为准。
 
@@ -1522,7 +1522,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 <a id="zh-scene-feed"></a>
 #### 使用 Nexus Scene Feed 获取游戏运动与深度
 
-**开发中，尚未随 v2.3.0 发布。** 打开**通用 → 场景数据**。**场景输入（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管已验证的游戏内 TAA](#zh-unified-sr)。关闭后停止这些操作，TAA 交回游戏处理。游戏和模组直接提供的输入以及受支持的估算仍可用。
+**开发中，尚未随 v2.3.0 发布。** 打开**通用 → 场景数据**。**场景输入（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管已验证的游戏内 TAA](#zh-unified-sr)。关闭后停止这些操作，也停止从 [Bridge](#zh-bridge-preview) 获取深度，TAA 交回游戏处理。游戏和模组直接提供的输入以及受支持的估算仍可用。
 
 | 步骤 | Nexus 如何处理 |
 | --- | --- |
