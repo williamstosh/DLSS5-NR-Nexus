@@ -107,6 +107,7 @@ using KeyFn = DWORD(WINAPI*)(DWORD, DWORD, PXINPUT_KEYSTROKE);
 inline constexpr std::array modules{L"xinput1_4.dll", L"xinput1_3.dll", L"xinput1_2.dll",
                                    L"xinput1_1.dll", L"xinput9_1_0.dll", L"xinputuap.dll"};
 inline std::atomic_int captured_slot{-1};
+inline std::array<std::atomic_uint32_t, XUSER_MAX_COUNT> capture_epochs{};
 inline HMODULE reader_module = nullptr;
 inline bool attempted_reader = false;
 inline StateFn read_state = nullptr;
@@ -120,6 +121,16 @@ struct Target {
 };
 inline std::array<Target, modules.size() * 3> targets;
 inline thread_local bool forwarding = false;
+
+inline void SetCapturedSlot(int slot) {
+  const int previous = captured_slot.exchange(slot, std::memory_order_acq_rel);
+  if (previous == slot) return;
+  // Preserve the game-visible XInput packet sequence across neutralization
+  // and restoration. A stationary controller can keep the same real packet
+  // number; games may legally cache its state until that packet changes.
+  if (previous >= 0) capture_epochs[previous].fetch_add(1u, std::memory_order_release);
+  if (slot >= 0) capture_epochs[slot].fetch_add(1u, std::memory_order_release);
+}
 
 inline bool PhysicalCaller(const void* address) noexcept {
   static thread_local const void* previous = nullptr;
@@ -139,10 +150,16 @@ DWORD WINAPI ReadState(DWORD index, XINPUT_STATE* state) {
   forwarding = true;
   const auto result = reinterpret_cast<StateFn>(targets[I].real)(index, state);
   forwarding = nested;
-  if (!nested && result == ERROR_SUCCESS && state != nullptr
-      && captured_slot.load(std::memory_order_relaxed) == static_cast<int>(index)
-      && !PhysicalCaller(_ReturnAddress())) {
-    state->Gamepad = {};
+  if (!nested && result == ERROR_SUCCESS && state != nullptr && index < XUSER_MAX_COUNT) {
+    const auto epoch = capture_epochs[index].load(std::memory_order_acquire);
+    if (epoch != 0 && !PhysicalCaller(_ReturnAddress())) {
+      // Each capture transition contributes a packet change independently
+      // of real hardware events. Keep the offset after closing the menu.
+      state->dwPacketNumber += epoch;
+      if (epoch & 1u) {
+        state->Gamepad = {};
+      }
+    }
   }
   return result;
 }
@@ -153,9 +170,9 @@ DWORD WINAPI ReadKey(DWORD index, DWORD reserved, PXINPUT_KEYSTROKE key) {
   forwarding = true;
   const auto result = reinterpret_cast<KeyFn>(targets[I].real)(index, reserved, key);
   forwarding = nested;
-  const int captured = captured_slot.load(std::memory_order_relaxed);
-  if (!nested && result == ERROR_SUCCESS && key != nullptr && captured >= 0
-      && static_cast<int>(key->UserIndex) == captured && !PhysicalCaller(_ReturnAddress())) {
+  if (!nested && result == ERROR_SUCCESS && key != nullptr && key->UserIndex < XUSER_MAX_COUNT
+      && (capture_epochs[key->UserIndex].load(std::memory_order_acquire) & 1u)
+      && !PhysicalCaller(_ReturnAddress())) {
     *key = {};
     return ERROR_EMPTY;
   }
@@ -188,8 +205,8 @@ inline Sample Read(HMODULE addon, HMODULE host, DWORD preferred) {
 }
 
 inline void Capture(std::optional<DWORD> index, uint64_t now) {
-  if (!index) {
-    captured_slot.store(-1, std::memory_order_release);
+  if (!index || *index >= XUSER_MAX_COUNT) {
+    SetCapturedSlot(-1);
     next_refresh = 0;
     return;
   }
@@ -218,12 +235,12 @@ inline void Capture(std::optional<DWORD> index, uint64_t now) {
       }
     }
   }
-  captured_slot.store(static_cast<int>(*index), std::memory_order_release);
+  SetCapturedSlot(static_cast<int>(*index));
 }
 
 template <class OnRemoval>
 void Shutdown(bool terminating, OnRemoval on_removal) {
-  captured_slot = -1;
+  SetCapturedSlot(-1);
   if (terminating) return;
   for (size_t index = 0; index < targets.size(); ++index) {
     auto& target = targets[index];
@@ -231,6 +248,7 @@ void Shutdown(bool terminating, OnRemoval on_removal) {
         .detour = replacements[index], .record = &target.record}));
     target = {};
   }
+  for (auto& epoch : capture_epochs) epoch.store(0u, std::memory_order_relaxed);
   if (reader_module) FreeLibrary(reader_module);
   reader_module = nullptr;
   attempted_reader = false;
