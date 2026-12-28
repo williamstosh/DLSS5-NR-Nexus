@@ -66,7 +66,7 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 
 可追加 `-NativeReShadeHostPath $hostDll`，指定项目内的完整 ReShade Add-on 宿主。测试在隔离目录内用只读硬链接加载宿主，记录 `sr-host-input.json`，结束后移除链接。省略此参数时沿用原生设备测试。宿主模式另核对两类回执。
 
-- `SR proxy native_first=passed proxy_first=passed guides=MOCK` 覆盖同一设备上光流估算用的 DLAA 和译入的 DLSS SR 分别先启动。二者共用一个运行时，使用不同的 Feature 句柄。引导输入使用替身。
+- `SR proxy native_first=passed proxy_first=passed guides=MOCK` 检查同一设备上 Present DLAA 和转译的 DLSS SR 两种启动顺序。两者共用运行时，分别使用独立的 Feature 句柄。`SR Present DLAA` 的 `motion=flow|supplied` 和 `depth=plane|supplied` 记录四种模拟输入组合。NGX 执行和 GPU 读回使用真实设备。
 - `SR proxy_image` 的 `session=owned|borrowed` 表示会话由谁初始化。`source=private|game|driver|unknown` 按公开回调所在模块区分插件目录、调用方目录、驱动模型缓存或未知来源。`version` 汇总可用的运行时版本证据。分别查看 `sr_callback`、`dlaa_callback` 和 `capability_callback`，只有会话能力回调时，无法逐个确认两个 Feature 的版本。证据冲突时 `conflict=1`，来源与版本均为 `unknown`。
 
 ### Present NR 与 ReShade 特效顺序

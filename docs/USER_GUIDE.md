@@ -262,7 +262,7 @@ flowchart TD
 
 ![DLSS SR settings and model feedback](images/ui/dlss-sr.webp)
 
-- **DLSS SR version** identifies the runtime used by the last successful super resolution call. For FSR/XeSS replacement and optical flow DLAA, Nexus looks in `NR-Nexus/` first when starting its own NGX session. A game that has already initialized NGX can keep its runtime. The NVIDIA driver may prioritize an over-the-air (OTA) update. **Not reported** means Nexus could not confirm the active version.
+- **DLSS SR version** identifies the runtime used by the last successful super resolution call. For FSR/XeSS replacement and DLAA at Present, Nexus looks in `NR-Nexus/` first when starting its own NGX session. A game that has already initialized NGX can keep its runtime. The NVIDIA driver may prioritize an over-the-air (OTA) update. **Not reported** means Nexus could not confirm the active version.
 
 **FSR 2 compatibility.** Nexus supports recognized public DX11 and DX12 interfaces for standalone FSR 2.0, 2.1 and 2.2. Starting with v1.4.1, the Unreal Engine-specific DX11 path is retired. For DLSS replacement in **The Bridge Curse: Road to Salvation**, use DX12.
 
@@ -362,7 +362,7 @@ NR, SR and FG can use different sources in the same frame. Moving an NR pass lea
 | *The Witcher 3* · DX12, native DLSS | Both Max passes used game motion and depth with DLSS Frame Generation on and off. |
 | *The Bridge Curse* · DX12, FSR 2 replaced with DLSS | NR received game motion and depth before SR and at Present. |
 | *Baldur's Gate 3* · Vulkan, native DLSS | Both Present and Lite's Before SR pass used game motion and depth. |
-| *Stray* · DX11 | With Luma's FSR integration, NR used game motion and depth. With Scene Feed replacing TAA, SR used reconstructed motion and game depth. NR and FG could use optical flow with that depth when the motion check was still pending. |
+| *Stray* · DX11 | With Luma's FSR integration, NR used game motion and depth. In the 4K TAA replacement test, in-game DLAA, NR and XeSS-FG all used reconstructed motion and depth found by Scene Feed, both with the camera still and while turning. |
 
 These checks cover the listed inputs and paths. Check image quality in motion for your own settings.
 
@@ -490,8 +490,8 @@ Turn on **Frame generation** in Nexus, then restart after changing its input, al
 **Use the game’s native FG inputs (DX12).** The input selects the game protocol or Nexus FG. The algorithm generates the extra frames, and the output method schedules them. With **Nexus FG** input, leave the game’s own FG off.
 
 1. Enable FG in the game. In the development build, start with **Auto**. For a manual setup, choose **XeSS-FG** or **DLSS-G** under **FG algorithm** first. Then select the matching detected **FG input** from DLSS-G (Streamline 2), FSR FG (FidelityFX API), FSR 3.0 FG (older SDK) or XeSS-FG.
-2. Turn on **Frame generation**, set **FG multiplier** and restart to apply the selected engine and input. The two multipliers do not stack, and optical flow estimation is unnecessary for this input. With **NVIDIA Streamline** output and compatible **DLSS-G** input, either algorithm can use the game's own Streamline output and retain game-controlled Reflex. The DLSS-G model keeps the game's original generation and lets Nexus control the multiplier; the XeSS-FG model uses Intel to generate the extra frames. With other supported inputs, Nexus uses its bundled Streamline output. With **standalone Intel XeSS-FG** and DLSS-G input, the game keeps its Streamline session and Nexus uses another pacing mode.
-3. Check **This window** for the input and engine in use. For models that need motion and depth, Nexus shows base frames only if those inputs are missing after handover. To switch back, choose **Nexus FG**, turn off the game's frame generation and restart.
+2. Turn on **Frame generation**, set **FG multiplier** and restart to apply the selected engine and input. The two multipliers do not stack. When the game supplies valid motion, Nexus can use it directly. With **NVIDIA Streamline** output and compatible **DLSS-G** input, either algorithm can use the game's own Streamline output and retain game-controlled Reflex. The DLSS-G model keeps the game's original generation and lets Nexus control the multiplier. The XeSS-FG model uses Intel to generate the extra frames. With other supported inputs, Nexus uses its bundled Streamline output. With **standalone Intel XeSS-FG** and DLSS-G input, the game keeps its Streamline session and Nexus uses another pacing mode.
+3. Check **This window** for the input and engine in use. If the selected model still lacks a required input after handover, only base frames are shown. To switch back, choose **Nexus FG**, turn off the game's frame generation and restart.
 
 All four game inputs have been tested with Intel XeSS-FG at 3× on DX12. DX11 and Vulkan accept only **Nexus FG** as input. AMD FSR and NVIDIA VFG engines also require **Nexus FG**.
 
@@ -501,7 +501,7 @@ For **DLSS-G → Intel XeSS-FG**, **Use XeLL instead of Reflex (experimental)** 
 
 **Using the game’s motion and depth.** In the development build, **XeSS-FG** and **AMD FSR FG** on DirectX can use matching game inputs. Nexus checks motion and depth separately and can estimate missing motion automatically. Check [Scene data](#en-scene-feed) to see the sources in use. NVIDIA VFG uses two consecutive color frames and needs neither motion nor depth.
 
-On DX12, Nexus automatically matches the game’s motion and depth to the main view. If post-processing hides the connection, Nexus checks whether the scene images match. It can briefly reuse a recent match for the same source, rather than compare every frame. If required inputs are still missing, only the original game frame is shown.
+On DX12, Nexus checks which scene matches the main view. If post-processing obscures the connection, it can compare the images and briefly reuse the match for the same source. Motion and depth still need to match the current frame.
 
 In **The Bridge Curse: Road to Salvation** on DX12, DLSS replaced FSR 2, NR used the game’s motion and depth, and independent Intel XeSS-FG (XeMFG) displayed generated frames using those inputs. Independent XeSS-FG also displayed generated frames using game motion and depth in **Sword and Fairy 7** on DX12 and **Stray** with Luma on DX11.
 
@@ -1437,7 +1437,7 @@ flowchart TD
 
 ![DLSS 超分设置和模型反馈](images/ui/dlss-sr-zh.webp)
 
-- **DLSS 超分版本**显示上次成功执行超分时使用的运行库版本。接管 FSR／XeSS 和使用光流 DLAA 时，Nexus 自行初始化 NGX 会优先在 `NR-Nexus/` 中查找。游戏已初始化 NGX 时可能沿用游戏的运行库，NVIDIA 驱动也可能优先使用在线更新（OTA）的版本。显示**未报告**表示 Nexus 无法确认实际运行版本。
+- **DLSS 超分版本**显示上次成功执行超分时使用的运行库版本。接管 FSR／XeSS 或在呈现阶段运行 DLAA 时，Nexus 自行初始化 NGX 会优先在 `NR-Nexus/` 中查找。游戏已初始化 NGX 时可能沿用游戏的运行库，NVIDIA 驱动也可能优先使用在线更新（OTA）的版本。显示**未报告**表示 Nexus 无法确认实际运行版本。
 
 **FSR 2 兼容范围。** 支持独立版 FSR 2.0、2.1 和 2.2 已适配的公开 DX11、DX12 接口。v1.4.1 移除了虚幻引擎专用的 DX11 接法。《女鬼桥：开魂路》要用 DLSS 替换 FSR 2，请选 DX12。
 
@@ -1537,7 +1537,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 《巫师 3》· DX12，原生 DLSS | 开启和关闭 DLSS 帧生成时，Max 的两次处理都使用了游戏运动与深度。 |
 | 《女鬼桥》· DX12，用 DLSS 替换 FSR 2 | NR 在超分前和呈现阶段都收到了游戏运动与深度。 |
 | 《博德之门 3》· Vulkan，原生 DLSS | 呈现阶段和 Lite 的超分前处理都使用了游戏运动与深度。 |
-| 《迷失》· DX11 | 使用 Luma 的 FSR 入口时，NR 使用了游戏运动与深度。改由场景输入接管 TAA 时，超分使用了重建运动和游戏深度。运动校验尚未完成时，NR 和补帧可用光流搭配这份深度。 |
+| 《迷失》· DX11 | 使用 Luma 的 FSR 入口时，NR 使用了游戏运动与深度。4K 接管 TAA 测试中，镜头静止和转动时，引擎内 DLAA、NR 和 XeSS-FG 都使用了重建运动和 Scene Feed 发现的游戏深度。 |
 
 上述实测覆盖表中的输入和路径。建议用自己的设置转动视角，检查实际画质。
 
@@ -1665,8 +1665,8 @@ VFG 无需额外估算运动或深度，两种输出方式共用 VFG 画质选�
 **使用游戏的原生补帧输入（DX12）。** 输入用于选择游戏补帧协议或 Nexus 独立入口，算法生成插帧，输出方式负责排帧。选择 **Nexus FG** 输入时，关闭游戏自带补帧。
 
 1. 在游戏内开启补帧。开发版先用**自动**。需要手动设置时，先在**补帧算法**中选 **XeSS-FG** 或 **DLSS-G**，再到**补帧输入**选检测到的对应游戏入口，可选 DLSS-G（Streamline 2）、FSR FG（FidelityFX API）、FSR 3.0 FG（旧版 SDK）或 XeSS-FG。
-2. 开启**补帧**、选择**补帧倍率**，重启以应用所选引擎与输入。两边的倍率不叠加，此类输入无需光流估算。选择 **NVIDIA Streamline** 输出并接兼容的游戏原生 **DLSS-G** 时，两种算法均可沿用游戏的 Streamline 和由游戏控制的 Reflex。选 DLSS-G 模型会保留游戏原有生成，倍率由 Nexus 控制；选 XeSS-FG 模型才改用 Intel 生成插帧。其他已支持输入使用 Nexus 自带的 Streamline 输出。**独立 Intel XeSS-FG** 接 DLSS-G 时，Streamline 保持由游戏使用，Nexus 走其他排帧方式。
-3. 查看**本局**显示的实际输入和引擎。对于需要运动与深度的算法，接管后如果当帧缺少匹配的输入，就只显示基础帧。要换回原来的模式，选择 **Nexus FG**，关闭游戏内补帧并重启。
+2. 开启**补帧**、选择**补帧倍率**，重启以应用所选引擎与输入。两边的倍率不叠加。游戏提供有效运动时，Nexus 可直接使用。选择 **NVIDIA Streamline** 输出并接兼容的游戏原生 **DLSS-G** 时，两种算法均可沿用游戏的 Streamline 和由游戏控制的 Reflex。选 DLSS-G 模型会保留游戏原有生成，倍率由 Nexus 控制。选 XeSS-FG 模型时由 Intel 生成插帧。其他已支持输入使用 Nexus 自带的 Streamline 输出。**独立 Intel XeSS-FG** 接 DLSS-G 时，Streamline 保持由游戏使用，Nexus 走其他排帧方式。
+3. 查看**本局**显示的实际输入和引擎。如果接管后仍缺少所选算法需要的输入，就只显示基础帧。要换回原来的模式，选择 **Nexus FG**，关闭游戏内补帧并重启。
 
 DX12 下，四种游戏原生输入均已实测 Intel XeSS-FG 3×。DX11 和 Vulkan 仅支持 **Nexus FG** 输入；使用 AMD FSR 或 NVIDIA VFG 引擎时，输入也只能是 **Nexus FG**。
 
@@ -1676,7 +1676,7 @@ DX12 下，四种游戏原生输入均已实测 Intel XeSS-FG 3×。DX11 和 Vul
 
 **使用游戏的运动矢量和深度。** 开发版在 DirectX 上使用 **XeSS-FG** 或 **AMD FSR FG** 时，可利用与画面匹配的游戏输入。Nexus 分别检查运动和深度，缺少运动时可自动估算。在[场景数据](#zh-scene-feed)中核对实际来源。NVIDIA VFG 使用前后两帧画面，无需运动矢量和深度。
 
-DX12 下，Nexus 会自动将游戏提供的运动矢量和深度与主画面匹配。如果后处理让对应关系难以追踪，Nexus 会核对场景画面是否匹配。对同一来源，近期的匹配结果可短时间复用，无需逐帧比图。仍缺少必要输入时，只显示游戏原帧。
+DX12 下，Nexus 会检查哪个场景对应主画面。后处理让来源难以追踪时，可通过比对画面确认，对同一来源短暂复用匹配结果。运动和深度仍须与当前帧对应。
 
 《女鬼桥：开魂路》在 DX12 下已由 DLSS 接管 FSR 2，NR 使用了游戏提供的运动矢量和深度，独立 Intel XeSS-FG（XeMFG）也用这两项输入生成并显示了插帧。在 DX12 的《仙剑奇侠传七》和 DX11 使用 Luma 的《迷失》中，独立 XeSS-FG 也已用游戏的运动矢量和深度生成并显示插帧。
 
