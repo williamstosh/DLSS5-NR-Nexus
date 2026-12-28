@@ -60,7 +60,8 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordDx12(
 
 static backend::Result RecordGuidesWithMotionSourceDx12(
     void* context, const backend::FrameDx12* input, backend::OutputDx12* output,
-    backend::MotionSourceDx12* origin, backend::dx12::Context::GuideWork guide_work) noexcept {
+    backend::MotionSourceDx12* origin, backend::dx12::Context::GuideWork guide_work,
+    const backend::SceneMotionDx12* scene = nullptr) noexcept {
   if (output != nullptr) *output = {};
   if (origin != nullptr) *origin = backend::MotionSourceDx12::UNAVAILABLE;
   if (context == nullptr || input == nullptr || output == nullptr || origin == nullptr) {
@@ -69,7 +70,7 @@ static backend::Result RecordGuidesWithMotionSourceDx12(
   try {
     return static_cast<backend::dx12::Context*>(context)->Record(
         *input, output, nullptr, origin, backend::AmdFlowRefinement::STANDARD, nullptr,
-        false, nullptr, std::nullopt, false, guide_work);
+        false, nullptr, std::nullopt, false, guide_work, scene);
   } catch (...) {
     return backend::Result::FAILED;
   }
@@ -85,6 +86,17 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordNativeGuides
     void* context, const backend::FrameDx12* input, backend::OutputDx12* output,
     backend::MotionSourceDx12* origin) noexcept {
   return RecordGuidesWithMotionSourceDx12(context, input, output, origin, backend::dx12::Context::GuideWork::NATIVE_ONLY);
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordSceneGuidesDx12(
+    void* context, const backend::FrameDx12* input, backend::OutputDx12* output,
+    backend::MotionSourceDx12* origin, const backend::SceneMotionDx12* scene) noexcept {
+  if (!scene) {
+    if (output) *output = {};
+    if (origin) *origin = backend::MotionSourceDx12::UNAVAILABLE;
+    return backend::Result::INVALID_INPUT;
+  }
+  return RecordGuidesWithMotionSourceDx12(context, input, output, origin, backend::dx12::Context::GuideWork::NATIVE_ONLY, scene);
 }
 
 // Retired model-only ABI; the shared guide recorder continues to produce native depth or a plane.

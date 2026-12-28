@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../temporal_backend_api.hpp"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 #include "amd_flow_guides.h"
 #include "amd_flow_guides_plan.h"
 #include "amd_flow_guides_retry.h"
@@ -1040,10 +1041,12 @@ struct Context {
                 AmdFlowReceiptDx12* flow_receipt = nullptr, bool asynchronous_receipt = false,
                 StandaloneDepthPrefixDx12* = nullptr,
                 std::optional<DepthPolicy> depth_policy = std::nullopt, bool = false,
-                GuideWork guide_work = GuideWork::ESTIMATION_ALLOWED) {
+                GuideWork guide_work = GuideWork::ESTIMATION_ALLOWED,
+                const SceneMotionDx12* scene = nullptr) {
     const bool allow_estimation = guide_work == GuideWork::ESTIMATION_ALLOWED;
     if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
     if (input.commands == nullptr || input.color == nullptr || input.slot >= RING_SIZE) return Result::INVALID_INPUT;
+    if (scene && (allow_estimation || body_only || !scene->Matches(input))) return Result::INVALID_INPUT;
     if (allow_estimation && native_guides_only && !body_only) return Result::UNSUPPORTED;
     const auto color_description = input.color->GetDesc();
     if (color_description.Width != width || color_description.Height != height || color_description.Format != format) return Result::INVALID_INPUT;
@@ -1109,23 +1112,30 @@ struct Context {
       *result = {.result = Result::READY, .body_readback = output.body_readback.Get(), .media_body = input.media_body};
       return Result::READY;
     }
-    const auto native_depth_view = input.native_depth == nullptr
-        ? DXGI_FORMAT_R32_FLOAT : NativeDepthSrvFormat(input.native_depth->GetDesc());
+    const bool same_source = input.source_generation == generation && input.source_sequence == sequence;
+    const bool retained_depth = scene && !input.native_depth;
+    if (retained_depth && (!same_source || !previous_native_depth || !receipts[previous_slot].depth_ready
+        || !receipts[previous_slot].depth)) return Result::INVALID_INPUT;
+    auto* const sampled_depth = retained_depth ? receipts[previous_slot].depth : input.native_depth;
+    const auto native_depth_view = sampled_depth == nullptr
+        ? DXGI_FORMAT_R32_FLOAT : NativeDepthSrvFormat(sampled_depth->GetDesc());
     if (native_depth_view == DXGI_FORMAT_UNKNOWN) return Result::INVALID_INPUT;
     if (input.source_generation == 0 || input.source_sequence == 0) return Result::INVALID_INPUT;
     const bool jitter_known = input.native_jitter_known && std::isfinite(input.native_jitter_u)
                               && std::isfinite(input.native_jitter_v);
     auto* native_motion = (!input.motion_includes_jitter || jitter_known ? input.native_motion : nullptr);
     auto* native_depth = input.native_depth;
-    const bool same_source = input.source_generation == generation && input.source_sequence == sequence;
     if (same_source) {
-      if (!allow_estimation && !previous_native_only) return Result::UNSUPPORTED;
+      if (!allow_estimation && !previous_native_only && !scene) return Result::UNSUPPORTED;
       const auto& receipt = receipts[previous_slot];
       if (receipt.source_generation != generation || receipt.source_sequence != sequence) return Result::INVALID_INPUT;
       if (previous_source_reset || input.reset || (input.motion_includes_jitter && !prior_jitter)
-          || (receipt.motion_ready && previous_motion_source == MotionSourceDx12::NATIVE)) native_motion = nullptr;
+          || (receipt.motion_ready && previous_motion_source == MotionSourceDx12::NATIVE)) {
+        native_motion = nullptr;
+        scene = nullptr;
+      }
       if (previous_native_depth || !normalize_native_depth) native_depth = nullptr;
-      if (!native_motion && !native_depth) {
+      if (!native_motion && !native_depth && !scene) {
         *result = receipt;
         const auto& cached = outputs[previous_slot];
         if (motion_source != nullptr && (receipt.motion_ready || (flow_receipt != nullptr
@@ -1147,7 +1157,9 @@ struct Context {
           || (receipt.depth && receipt.depth == outputs[input.slot].depth.texture.Get())) return Result::INVALID_INPUT;
     }
     supplement = {};
-    if (!allow_estimation && native_motion == nullptr && input.native_depth == nullptr) return Result::UNSUPPORTED;
+    const bool supplied_motion = native_motion != nullptr || scene != nullptr;
+    const bool compose_depth = scene && native_depth && normalize_native_depth;
+    if (!allow_estimation && !supplied_motion && input.native_depth == nullptr) return Result::UNSUPPORTED;
     const bool plane_ready = !same_source && allow_estimation && estimate_depth && input.want_estimated_depth && input.native_depth == nullptr;
     auto& output = outputs[input.slot];
     const auto* staged_nvof = (!same_source && allow_estimation && nvof_motion != nullptr && nvof_motion->products[input.slot].Matches(input)
@@ -1232,7 +1244,7 @@ struct Context {
     // but does not break a game's continuous S-1 -> S sampling history.
     const bool source_reset = same_source ? previous_source_reset
         : input.reset || generation != input.source_generation || sequence == 0 || input.source_sequence != sequence + 1
-          || ((plane_ready || depth_policy.has_value()) && (visible != previous_visible || input.color_space != previous_color_space));
+          || ((plane_ready || depth_policy.has_value() || scene) && (visible != previous_visible || input.color_space != previous_color_space));
     const bool reset = source_reset || (!same_source && allow_estimation && nvof_was_used != use_nvof);
     const auto& phase = same_source ? prior_jitter : previous_jitter;
     const bool native_ready = !source_reset && (!input.motion_includes_jitter || phase.has_value());
@@ -1266,7 +1278,7 @@ struct Context {
                         0, 0, 0, 0, 1.f, 1.f, 0.f, 0.f,
                         {input.motion_view_scale_x, input.motion_view_scale_y, input.motion_view_offset_x, input.motion_view_offset_y},
                         {input.motion_to_uv_x, input.motion_to_uv_y},
-                        native_motion != nullptr ? 1u : 0u, native_depth != nullptr ? 1u : 0u,
+                        supplied_motion ? 1u : 0u, native_depth != nullptr ? 1u : 0u,
                         {input.depth_view_scale_x, input.depth_view_scale_y, input.depth_view_offset_x, input.depth_view_offset_y},
                         {input.native_depth_inverted ? 1u : 0u, std::bit_cast<uint32_t>(jitter_delta[0]), std::bit_cast<uint32_t>(jitter_delta[1]), 0u},
                         {visible[0], visible[1], visible[2], visible[3]}};
@@ -1280,6 +1292,34 @@ struct Context {
       pass.warmed = constants.warmed;
       pass.width = depth_width;
       pass.height = depth_height;
+      if (scene && mode == 6) {
+        // The motion pass has no color analysis. Reuse its unused constants
+        // for the source's camera and a single simultaneous depth write.
+        pass.has_native_depth = compose_depth ? 1u : 0u;
+        pass.transfer_function = input.native_depth_inverted ? 1u : 0u;
+        if (retained_depth) {
+          pass.depth_view[0] = pass.depth_view[1] = 1.f;
+          pass.depth_view[2] = pass.depth_view[3] = 0.f;
+        }
+        if (native_motion) {
+          namespace policy = ::scene_feed::live_policy;
+          const auto decode = policy::DecodeOf({policy::Bias::eUnreal, policy::Units::eNdc, -1, 1}, 1, 1);
+          pass.motion_to_uv[0] = decode.scaleX;
+          pass.motion_to_uv[1] = decode.scaleY;
+          pass.history_ready = std::bit_cast<uint32_t>(decode.biasX);
+        }
+        const auto* c = scene->camera;
+        pass.anchor_width = std::bit_cast<uint32_t>(c[0]);
+        pass.anchor_height = std::bit_cast<uint32_t>(c[1]);
+        pass.chain_count = std::bit_cast<uint32_t>(c[2]);
+        pass.anchor_ready = std::bit_cast<uint32_t>(c[3]);
+        pass.scale_x = c[4];
+        pass.scale_y = c[5];
+        pass.offset_x = c[6];
+        pass.offset_y = c[7];
+        for (unsigned i = 0; i < 3; ++i) pass.padding[i] = std::bit_cast<uint32_t>(c[i + 8]);
+        pass.padding[3] = native_motion ? 2u : 1u;
+      }
       const bool high_quality = (mode == 1 && active_amd_workspace != nullptr);
       if (high_quality) {
         pass.padding[0] = active_amd_workspace->plan.levels[0].step;
@@ -1314,7 +1354,9 @@ struct Context {
         sources[2] = (use_amd_motion ? output.vectors.texture.Get() : nullptr);
         sources[3] = (use_amd_motion ? scene_change.texture.Get() : nullptr);
         sources[16] = native_motion;
-        sources[17] = native_depth;
+        // The owner can supply a new raw t2 alongside an earlier D, or
+        // project directly from that same frame's submitted near-one copy.
+        sources[17] = scene && mode == 6 ? sampled_depth : native_depth;
       }
       for (uint32_t index = 0; index < sources.size(); ++index) {
         DXGI_FORMAT source_format = DXGI_FORMAT_R16_FLOAT;
@@ -1324,7 +1366,8 @@ struct Context {
         if (index == 2) source_format = DXGI_FORMAT_R16G16_SINT;
         if (index == 3) source_format = DXGI_FORMAT_R32_UINT;
         if (index == 16) {
-          source_format = sources[index] ? sources[index]->GetDesc().Format : DXGI_FORMAT_R16G16_FLOAT;
+          source_format = !sources[index] ? DXGI_FORMAT_R16G16_FLOAT
+              : scene ? scene->velocity_format : sources[index]->GetDesc().Format;
           if (source_format == DXGI_FORMAT_R16G16_TYPELESS) source_format = DXGI_FORMAT_R16G16_FLOAT;
           if (source_format == DXGI_FORMAT_R32G32_TYPELESS) source_format = DXGI_FORMAT_R32G32_FLOAT;
         }
@@ -1361,7 +1404,7 @@ struct Context {
         destinations[1] = output.motion.texture.Get();
         destinations[2] = output.confidence.texture.Get();
       }
-      if (mode == 9 || mode == 13) destinations[4] = output.depth.texture.Get();
+      if (mode == 9 || mode == 13 || (mode == 6 && compose_depth)) destinations[4] = output.depth.texture.Get();
       const std::array<DXGI_FORMAT, 6> formats{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
                                                DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_UNKNOWN};
       for (uint32_t index = 0; index < destinations.size(); ++index) {
@@ -1405,7 +1448,7 @@ struct Context {
     if (allow_estimation && !same_source) {
       ++dispatched_sources;
     }
-    if (!same_source || native_motion) {
+    if (!same_source || supplied_motion) {
       output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       output.confidence.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
@@ -1413,8 +1456,8 @@ struct Context {
     if (use_nvof) {
       if (!nvof_motion->Record(input, NvofConstants(input, visible), format,
                                output.motion.texture.Get(), output.confidence.texture.Get(), &ready)) return Result::FAILED;
-    } else if (native_motion != nullptr || use_amd_motion) {
-      ready = (native_motion != nullptr ? native_ready : flow_sources > 6);
+    } else if (supplied_motion || use_amd_motion) {
+      ready = (supplied_motion ? native_ready : flow_sources > 6);
       constants.warmed = ready ? 1u : 0u;
       if (amd_requested && ready) {
         const bool resources_ready = AmdFlowResourcesReady(input);
@@ -1487,7 +1530,8 @@ struct Context {
           amd_flow.fallback = AmdFlowFallback::RESOURCES_UNAVAILABLE;
         }
       }
-      bind(native_motion != nullptr ? 6u : 1u, 1);
+      if (compose_depth) output.depth.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      bind(supplied_motion ? 6u : 1u, 1);
       if (active_amd_workspace != nullptr && asynchronous_receipt) {
         active_amd_workspace->DispatchPlannedGuides(input.commands, {depth_width, depth_height},
                                                     output.motion.texture.Get(), output.confidence.texture.Get(),
@@ -1519,12 +1563,14 @@ struct Context {
       }
     }
     constants.warmed = ready ? 1u : 0u;
-    if (!same_source || native_motion) {
+    if (!same_source || supplied_motion) {
       output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       output.confidence.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     const bool native_depth_ready = normalize_native_depth && native_depth != nullptr;
-    if (plane_ready || native_depth_ready) {
+    if (compose_depth) {
+      output.depth.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    } else if (plane_ready || native_depth_ready) {
       output.depth.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       bind(plane_ready ? 13u : 9u, 5);
       input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
@@ -1623,7 +1669,7 @@ struct Context {
     previous_slot = input.slot;
     previous_visible = visible;
     previous_color_space = input.color_space;
-    output.motion_source = (native_motion != nullptr ? MotionSourceDx12::NATIVE
+    output.motion_source = (supplied_motion ? MotionSourceDx12::NATIVE
         : use_nvof ? MotionSourceDx12::NV_ESTIMATED
         : use_amd_motion ? MotionSourceDx12::AMD_ESTIMATED : MotionSourceDx12::UNAVAILABLE);
     if (use_amd_motion && standard_analysis_fallback && amd_flow.fallback == AmdFlowFallback::NONE) {

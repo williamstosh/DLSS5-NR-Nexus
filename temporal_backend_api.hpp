@@ -8,6 +8,7 @@
 #include <dxgi1_4.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -174,6 +175,34 @@ struct FrameDx12 {
   float native_jitter_u = 0.f, native_jitter_v = 0.f;
 };
 
+
+// Optional ABI 4 recorder. The source owns view correspondence, continuity,
+// and the unjittered current-to-previous transform (CameraClipToPrevClip).
+// Its X, Y and W coefficients, with W.w = 1 implicit, must match the depth
+// as sampled. Omit D only for this frame's retained near-one depth.
+// velocity_format names a UE4 packed SRV. No SRV means camera-only motion.
+struct SceneMotionDx12 {
+  float camera[11]{};
+  DXGI_FORMAT velocity_format = DXGI_FORMAT_UNKNOWN;
+
+  bool Matches(const FrameDx12& frame) const noexcept {
+    if (frame.motion_includes_jitter || frame.media_body.sample) return false;
+    for (const auto value : camera) {
+      if (!std::isfinite(value)) return false;
+    }
+    if ((camera[0] == 0.f && camera[1] == 0.f && camera[2] == 0.f && camera[3] == 0.f)
+        || (camera[4] == 0.f && camera[5] == 0.f && camera[6] == 0.f && camera[7] == 0.f)) return false;
+    if (!frame.native_motion) return velocity_format == DXGI_FORMAT_UNKNOWN;
+    const auto desc = frame.native_motion->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) return false;
+    if (velocity_format == DXGI_FORMAT_R16G16_UNORM) {
+      return desc.Format == velocity_format || desc.Format == DXGI_FORMAT_R16G16_TYPELESS;
+    }
+    return velocity_format == DXGI_FORMAT_R16G16B16A16_UNORM
+        && (desc.Format == velocity_format || desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS);
+  }
+};
 
 // The source owner stages this after its real color writer has submitted.
 enum class NvofQuality : uint8_t { QUALITY, BALANCED, SPEED };
@@ -407,6 +436,8 @@ inline AmdAnalysisUse ObserveAmdAnalysis(AnalysisExtent grid, AnalysisExtent ful
 
 using RecordWithMotionSourceDx12Fn = Result (*)(
     void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*) noexcept;
+using RecordSceneGuidesDx12Fn = Result (*)(
+    void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*, const SceneMotionDx12*) noexcept;
 
 struct StandaloneEstimatedGuidesDx12 {
   ID3D12Resource* motion = nullptr;

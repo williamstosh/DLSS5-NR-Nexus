@@ -1,9 +1,12 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include <DirectXPackedVector.h>
 #include <d3dcompiler.h>
 #include <d3d12sdklayers.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,6 +22,7 @@
 #include <native_guide_read.hpp>
 #include <temporal_client.hpp>
 #include <temporal/nvof_stage.hpp>
+#include <third_party/mfg-unlocker/source/native/scene_feed/live_policy.h>
 
 #include "d3d12_test_gpu.hpp"
 
@@ -353,14 +357,30 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
   backend::client::Delivery delivered;
   GuideSubmission::ReadPoint read;
   backend::FrameDx12 frame{.color = color, .source_generation = 19, .motion_to_uv_x = .5f};
-  const auto send = [&](const GuideSubmission::NativeStates& inputs) {
+  namespace policy = ::scene_feed::live_policy;
+  policy::SceneCamera previous{}, current{};
+  previous.found = current.found = true;
+  for (unsigned i = 0; i < 16; i += 5) previous.viewProjection[i] = current.viewProjection[i] = 1.0;
+  previous.viewProjection[2] = .5;
+  previous.viewProjection[6] = -.25;
+  float original[11]{};
+  backend::SceneMotionDx12 camera;
+  Check(policy::CameraClipToPrevClip(previous, current, original)
+            && policy::MirrorCameraDepth(original, camera.camera),
+        "the owner matches a conventional projection to the near-one import");
+  const auto send = [&](const GuideSubmission::NativeStates& inputs, const backend::SceneMotionDx12* scene = nullptr) {
     return producer.Submit(gpu.queue.Get(), frame, info.guides_shader, &delivered,
         nullptr, 0, nullptr, {}, nullptr, nullptr, {}, nullptr, &read, false, false,
-        backend::DepthPolicy::FIXED_PLANE, false, false, true, &inputs);
+        backend::DepthPolicy::FIXED_PLANE, false, false, true, &inputs, nullptr, false, {}, false, scene);
   };
   ComPtr<ID3D12DebugCommandQueue> debug;
   gpu.queue.As(&debug);
-  const auto check_depth = [&](DXGI_FORMAT format, auto value, uint8_t half_high, bool supplement) {
+  enum class Turn { DEPTH, DENSE, PRIME, EARLY, LATE };
+  const auto check_depth = [&](DXGI_FORMAT format, auto value, uint8_t half_high, Turn turn) {
+    const bool supplement = turn == Turn::DENSE;
+    const bool early = turn == Turn::EARLY;
+    const bool late = turn == Turn::LATE;
+    frame.native_motion = nullptr;
     auto image = gpu.Texture(info.width, info.height, format, D3D12_RESOURCE_STATE_COPY_DEST);
     auto transfer = gpu.CreateTextureTransfer(image.Get());
     const std::vector<decltype(value)> pixels(info.width * info.height, value);
@@ -379,7 +399,8 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
     bridge::DepthDelivery view{.key = {source.generation, source.sequence, source.display_epoch},
         .application = gpu.allocator.Get(), .application_color = color, .queue = gpu.queue.Get(),
         .device = gpu.device.Get(), .image = image.Get(),
-        .history = {.resource_generation = 40 + source.sequence, .format = format,
+        .history = {.resource_generation = (early || late || turn == Turn::PRIME) ? 61u : 40 + source.sequence,
+                    .format = format,
                     .reversed = supplement ? 1u : 0u, .before_clear = supplement ? 0u : 1u},
         .width = info.width, .height = info.height};
     GuideSubmission::NativeStates inputs;
@@ -389,13 +410,13 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
               && frame.native_depth == image.Get() && frame.native_depth_inverted
               && inputs.depth == D3D12_RESOURCE_STATE_COMMON,
           "binding a current near-one Carrier depth does not begin a GPU read");
-    const bool submitted = send(inputs);
+    const bool submitted = send(inputs, early ? &camera : nullptr);
     ComPtr<ID3D12Fence> returned;
     returned.Attach(view.completion);  // Resolve transfers one reference to the import.
     Check(submitted && read && !view.reading && returned == read.fence && view.value == read.value
               && delivered.fence == returned && delivered.value == view.value
               && delivered.HasGuides(source.generation, source.sequence) && delivered.SuppliedDepth()
-              && !delivered.SuppliedMotion() && delivered.discovered_depth && delivered.carrier_depth == view.history
+              && delivered.SuppliedMotion() == early && delivered.discovered_depth && delivered.carrier_depth == view.history
               && delivered.depth_binding == backend::client::DepthBindingDx12::NATIVE
               && delivered.guides.depth != image.Get() && delivered.guides.depth->GetDesc().Format == DXGI_FORMAT_R16_FLOAT,
           "the Carrier receives the exact normalized depth submission and its original history");
@@ -425,20 +446,60 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
       Check(m[0] == 0 && m[1] == 0x34 && m[2] == 0 && m[3] == 0xb8,
             "the real companion normalizes the independent motion field");
     }
+    if (early || late) {
+      const auto* normalized = delivered.guides.depth;
+      const auto* source_color = delivered.guides.source_color;
+      if (late) {
+        // The imported image has already been resolved. No second reservation,
+        // transition or lifetime extension on the rotating IPC slot is legal.
+        frame.native_depth = nullptr;
+        frame.visible_x = 1;
+        Check(!send({}, &camera) && !read && delivered.value == view.value,
+              "another source rectangle cannot borrow a retained guide");
+        frame.visible_x = 0;
+        frame.depth_view_scale_x = .5f;
+        Check(send({}, &camera) && read && read.fence == returned && read.value > view.value
+                  && !producer.slots[producer.tail_slot]->inputs[2] && !view.reading
+                  && view.completion == returned.Get() && delivered.guides.depth == normalized
+                  && delivered.guides.source_color == source_color,
+              "late scene camera borrows only the same frame's private guide");
+        Wait(read);
+        frame.depth_view_scale_x = 1.f;
+      }
+      Check(delivered.HasSuppliedGuides(source.generation, source.sequence)
+                && delivered.reconstructed_motion && !delivered.HasNativeMotion() && !delivered.HasGameMotion()
+                && delivered.discovered_depth && delivered.carrier_depth == view.history && !delivered.raster_jitter_uv,
+            "a camera-derived field never claims native game motion or an unknown phase");
+      const auto motion_bytes = read_field(delivered.guides.motion);
+      uint16_t bits[2]{};
+      std::memcpy(bits, motion_bytes.data(), sizeof(bits));
+      const float z = 1.f - static_cast<float>(value);
+      Check(DirectX::PackedVector::XMConvertHalfToFloat(bits[0]) == z * .25f
+                && DirectX::PackedVector::XMConvertHalfToFloat(bits[1]) == z * .125f,
+            "early and late cameras use this frame's actual Z, with one depth-domain conversion");
+    }
     const auto actual = read_field(delivered.guides.depth);
     Check(actual.size() == pixels.size() * 2, "full normalized Carrier depth extent");
     for (size_t i = 0; i < actual.size(); i += 2) {
       Check(actual[i] == 0 && actual[i + 1] == half_high, "preserve near-one Carrier Z without double inversion");
     }
   };
-  check_depth(DXGI_FORMAT_R16_FLOAT, uint16_t{0x3600}, 0x36, false);  // 0.375
-  check_depth(DXGI_FORMAT_R32_FLOAT, .625f, 0x39, true);
+  check_depth(DXGI_FORMAT_R16_FLOAT, uint16_t{0x3600}, 0x36, Turn::DEPTH);  // 0.375
+  check_depth(DXGI_FORMAT_R32_FLOAT, .625f, 0x39, Turn::DENSE);
+  check_depth(DXGI_FORMAT_R32_FLOAT, .5f, 0x38, Turn::PRIME);
+  check_depth(DXGI_FORMAT_R32_FLOAT, .75f, 0x3a, Turn::EARLY);
+  check_depth(DXGI_FORMAT_R32_FLOAT, .25f, 0x34, Turn::LATE);
+  const auto last = delivered.value;
   ++frame.source_sequence;
+  Check(!send({}, &camera) && !read && delivered.value == last,
+        "a camera cannot borrow a previous-frame depth even with the same resource generation");
+  frame.native_motion = motion;
   frame.native_depth = game_depth;
   Check(send({}) && read && delivered.SuppliedDepth() && !delivered.discovered_depth
             && delivered.carrier_depth == bridge::DepthHistory{},
         "a subsequent game depth replaces the Carrier history");
   Wait(read);
+  std::cout << "PASS WARP Carrier early and late scene reprojection from a single depth read\n";
   std::cout << "PASS WARP Carrier R16/R32 near-one normalization, source release and same-frame motion supplement\n";
 }
 
@@ -801,6 +862,145 @@ int wmain(int argc, wchar_t** argv) try {
         gpu.Submit();
         return gpu.ReadTexture(copy);
       };
+      api->record_scene_guides = reinterpret_cast<backend::RecordSceneGuidesDx12Fn>(
+          GetProcAddress(module.get(), "NexusTemporalRecordSceneGuidesDx12"));
+      Check(api->record_scene_guides != nullptr, "require the optional scene companion export for this test");
+      {
+        GuideSubmission producer;
+        backend::client::Delivery delivered;
+        GuideSubmission::ReadPoint read;
+        backend::FrameDx12 source{.color = color.Get(), .source_generation = 8, .source_sequence = 1,
+            .native_depth = native_depth.Get(), .native_depth_inverted = false};
+        const auto send = [&](const backend::SceneMotionDx12* scene, bool only_native = true) {
+          return producer.Submit(gpu.queue.Get(), source, create_info.guides_shader, &delivered,
+              nullptr, 0, nullptr, {}, nullptr, nullptr, {}, nullptr, &read, false, false,
+              DepthPolicy::FIXED_PLANE, false, false, only_native, &states, nullptr, false, {}, false, scene);
+        };
+        const auto half = [](const std::vector<uint8_t>& data, size_t index) {
+          uint16_t bits;
+          std::memcpy(&bits, data.data() + index * sizeof(bits), sizeof(bits));
+          return DirectX::PackedVector::XMConvertHalfToFloat(bits);
+        };
+        backend::SceneMotionDx12 scene;
+        // Positive homogeneous scale, with depth-dependent X and Y displacement.
+        const float clip_to_previous[16]{2, 0, 0, 0, 0, 2, 0, 0, .5f, -1, 2, 0, 0, 0, 0, 2};
+        Check(::scene_feed::live_policy::UnrealCamera(clip_to_previous, scene.camera), "normalize UE4 clip columns");
+        Check(send(&scene) && read && delivered.discovered_depth && !delivered.reconstructed_motion
+                  && delivered.SuppliedDepth() && !delivered.SuppliedMotion(),
+              "a camera without a predecessor supplies only D");
+        Wait(read);
+        ++source.source_sequence;
+        Check(send(nullptr) && read && delivered.SuppliedDepth() && !delivered.SuppliedMotion(), "submit native D first");
+        const auto early = delivered;
+        Check(send(&scene) && read && read.value > early.value && delivered.HasSuppliedGuides(8, 2)
+                  && delivered.reconstructed_motion && !delivered.HasNativeMotion() && !delivered.discovered_depth
+                  && delivered.guides.depth == early.guides.depth && delivered.guides.source_color == early.guides.source_color
+                  && !delivered.raster_jitter_uv && !delivered.guides.dispatched_sources,
+              "camera-only motion completes the same frame without replacing native D or inventing phase");
+        Wait(read);
+        const auto camera = read_field(delivered.guides.motion);
+        Check(half(camera, 0) == .03125f && half(camera, 1) == .0625f && half(read_field(early.guides.depth), 0) == .75f,
+              "reproject raw t17 Z=0.25 and retain near-one normalized D=0.75");
+        const auto complete = delivered.value;
+        Check(send(&scene) && !read && delivered.value == complete, "a complete delivery requires no re-read");
+
+        auto depth = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        std::vector<float> values(WIDTH * HEIGHT, .25f);
+        values[1] = values[3] = 2.f;
+        auto upload = gpu.CreateTextureTransfer(depth.Get());
+        gpu.UploadTexture(depth.Get(), upload, reinterpret_cast<const uint8_t*>(values.data()),
+                          values.size() * sizeof(float), WIDTH * sizeof(float));
+        gpu.Transition(depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        gpu.Submit();
+        source.native_depth = depth.Get();
+        source.motion_view_scale_x = .5f;
+        source.motion_view_offset_x = .5f;
+        for (const auto [storage, view] : {
+                 std::pair{DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_UNORM},
+                 std::pair{DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_UNORM},
+                 std::pair{DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM},
+                 std::pair{DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_UNORM}}) {
+          const unsigned channels = view == DXGI_FORMAT_R16G16_UNORM ? 2u : 4u;
+          auto velocity = gpu.Texture(2 * WIDTH, HEIGHT, storage, D3D12_RESOURCE_STATE_COPY_DEST);
+          std::vector<uint16_t> pixels(2 * WIDTH * HEIGHT * channels);
+          pixels[(WIDTH + 1) * channels] = 49118;
+          pixels[(WIDTH + 1) * channels + 1] = 40943;
+          pixels[(WIDTH + 2) * channels] = pixels[(WIDTH + 2) * channels + 1] = 32767;
+          auto transfer = gpu.CreateTextureTransfer(velocity.Get());
+          gpu.UploadTexture(velocity.Get(), transfer, reinterpret_cast<const uint8_t*>(pixels.data()),
+                            pixels.size() * sizeof(uint16_t), 2 * WIDTH * channels * sizeof(uint16_t));
+          gpu.Transition(velocity.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+          gpu.Submit();
+          ++source.source_sequence;
+          source.native_motion = velocity.Get();
+          scene.velocity_format = view;
+          Check(send(&scene) && read && delivered.HasSuppliedGuides(8, source.source_sequence)
+                    && delivered.discovered_depth && delivered.reconstructed_motion && !delivered.HasNativePair(8, source.source_sequence),
+                "typed or typeless packed velocity and raw D produce a reconstructed pair");
+          Wait(read);
+          const auto m = read_field(delivered.guides.motion);
+          Check(half(m, 0) == .03125f && half(m, 1) == .0625f
+                    && std::abs(half(m, 2) + .5f) < .001f && std::abs(half(m, 3) - .25f) < .001f
+                    && std::abs(half(m, 4)) < .00001f && std::abs(half(m, 5)) < .00001f
+                    && half(m, 6) == 0.f && half(m, 7) == 0.f,
+                "camera fills holes only, invalid Z preserves packed M, encoded zero stays still, bad holes are neutral");
+        }
+
+        ++source.source_sequence;
+        source.native_motion = native_motion.Get();
+        source.native_depth = nullptr;
+        source.motion_view_scale_x = 1.f;
+        source.motion_view_offset_x = 0.f;
+        scene.velocity_format = DXGI_FORMAT_UNKNOWN;
+        Check(send(&scene) && read && delivered.HasNativeMotion(), "an independent dense game M takes precedence");
+        const auto supplied = delivered.guides.motion;
+        source.native_motion = nullptr;
+        source.native_depth = depth.Get();
+        scene.velocity_format = DXGI_FORMAT_UNKNOWN;
+        Check(send(&scene) && read && delivered.guides.motion == supplied && delivered.HasNativeMotion()
+                  && !delivered.reconstructed_motion && delivered.discovered_depth,
+              "the independent D read must preserve native M and its provenance");
+        Wait(read);
+        Check(half(read_field(supplied), 0) == .5f, "the original native motion texture remains untouched");
+
+        ++source.source_sequence;
+        source.native_motion = native_motion.Get();
+        scene.velocity_format = DXGI_FORMAT_R16G16_UNORM;
+        Check(send(&scene) && read && delivered.SuppliedDepth() && !delivered.SuppliedMotion(),
+              "a mismatched typed view cannot turn packed input into a dense field");
+        Wait(read);
+        ++source.source_sequence;
+        source.native_motion = nullptr;
+        scene.velocity_format = DXGI_FORMAT_UNKNOWN;
+        const auto entry = std::exchange(api->record_scene_guides, nullptr);
+        Check(send(&scene) && read && delivered.SuppliedDepth() && !delivered.SuppliedMotion(),
+              "older ABI 4 companion keeps independent D without decoding UE4 motion");
+        Wait(read);
+        api->record_scene_guides = entry;
+
+        ++source.source_sequence;
+        source.native_motion = native_motion.Get();
+        Check(send(nullptr, false) && read, "prime a shared recording context");
+        Wait(read);
+        source.native_motion = nullptr;
+        const backend::SceneMotionDx12 unavailable{};
+        for (unsigned i = 0; i < 7; ++i) {
+          ++source.source_sequence;
+          Check(send(&unavailable, false) && read && delivered.SuppliedDepth() && !delivered.SuppliedMotion()
+                    && !delivered.reconstructed_motion, "unavailable camera preserves independent D and flow fallback");
+          Wait(read);
+        }
+        Check(delivered.guides.motion_ready && delivered.motion_source == backend::MotionSourceDx12::AMD_ESTIMATED,
+              "the shared recorder still warms optical flow");
+        const auto shared = delivered;
+        Check(send(&scene) && read && delivered.context == shared.context
+                  && delivered.reconstructed_motion && delivered.guides.depth == shared.guides.depth
+                  && delivered.guides.dispatched_sources == shared.guides.dispatched_sources,
+              "the supplemental native pass reuses the shared recorder without restarting its estimator");
+        Wait(read);
+        Check(half(read_field(delivered.guides.motion), 0) == .03125f, "the shared turn reads the original t17");
+        std::cout << "PASS WARP UE4 packed velocity and raw-depth camera supplements preserve independent native fields\n";
+      }
       for (const bool first_motion : {false, true}) {
         GuideSubmission producer;
         backend::client::Delivery delivered;

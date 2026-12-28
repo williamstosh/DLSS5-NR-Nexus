@@ -71,6 +71,7 @@ struct Module {
   DestroyDx12Fn destroy = nullptr;
   CreateDx12Fn create_native_guides = nullptr;
   RecordWithMotionSourceDx12Fn record_native_guides = nullptr;
+  RecordSceneGuidesDx12Fn record_scene_guides = nullptr;
   temporal_dxgi::WindowFunctions window;
   bool (*accepted_output_dxgi)(IDXGISwapChain4*, HWND, uint64_t, bool, double*) noexcept = nullptr;
   void (*read_display_intervals_dxgi)(IDXGISwapChain4*, HWND, uint64_t, output_framerate::DisplayIntervals*) noexcept = nullptr;
@@ -164,6 +165,7 @@ inline void Load() {
   const auto symbol = [&](const char* name) { return GetProcAddress(candidate->image, name); };
   candidate->create_native_guides = reinterpret_cast<CreateDx12Fn>(symbol("NexusTemporalCreateNativeGuidesDx12"));
   candidate->record_native_guides = reinterpret_cast<RecordWithMotionSourceDx12Fn>(symbol("NexusTemporalRecordNativeGuidesDx12"));
+  candidate->record_scene_guides = reinterpret_cast<RecordSceneGuidesDx12Fn>(symbol("NexusTemporalRecordSceneGuidesDx12"));
   candidate->enable_camera_with_device_identity = reinterpret_cast<EnableCameraWithDeviceIdentityDx12Fn>(
       symbol("NexusTemporalEnableCameraWithDeviceIdentityDx12"));
   candidate->enable_camera_with_depth_domain = reinterpret_cast<EnableCameraWithDepthDomainDx12Fn>(
@@ -373,7 +375,8 @@ struct Dx12Context {
   Result Record(FrameDx12 frame, OutputDx12* output, const MediaTicketDx12* = nullptr,
                 MotionSourceDx12* motion_source = nullptr, AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
                 AmdFlowReceiptDx12* receipt = nullptr, StandaloneDepthPrefixDx12* = nullptr,
-                std::optional<DepthPolicy> depth_policy = std::nullopt) {
+                std::optional<DepthPolicy> depth_policy = std::nullopt,
+                const SceneMotionDx12* scene = nullptr) {
     if (motion_source != nullptr) {
       *motion_source = MotionSourceDx12::UNAVAILABLE;
     }
@@ -381,6 +384,12 @@ struct Dx12Context {
       *receipt = {};
     }
     if (native == nullptr) return Result::UNSUPPORTED;
+    if (scene) {
+      if (!module->record_scene_guides) return Result::UNSUPPORTED;
+      MotionSourceDx12 local_source;
+      return module->record_scene_guides(native, &frame, output,
+          motion_source != nullptr ? motion_source : &local_source, scene);
+    }
     if (native_only) {
       MotionSourceDx12 local_source;
       return module->record_native_guides(native, &frame, output,
@@ -1154,7 +1163,7 @@ struct GuideSubmission {
               bool early_camera_completion = false, bool native_only = false,
               const NativeStates* native_states = nullptr, const StagedNvof* staged = nullptr,
               bool separate_flow = false, const std::shared_ptr<ID3D12Resource>& confirmed_scene_depth = {},
-              bool video_nr = false) {
+              bool video_nr = false, const SceneMotionDx12* scene = nullptr) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     if (staged_.context && !staged) {
@@ -1162,7 +1171,18 @@ struct GuideSubmission {
           && frame.source_sequence == staged_.frame.source_sequence) return false;
       CancelStaged();
     }
-    const bool video_flow = native_only && video_nr && separate_flow && native_states != nullptr;
+    // A camera-only producer cannot displace an independently supplied game M.
+    if (scene && frame.native_motion && scene->velocity_format == DXGI_FORMAT_UNKNOWN) scene = nullptr;
+    const bool scene_input = scene != nullptr;
+    if (scene) {
+      depth_policy = DepthPolicy::FIXED_PLANE;
+      if (!frame.native_motion) frame.motion_includes_jitter = false;
+      if (staged || frame.reset) {
+        frame.native_motion = nullptr;
+        scene = nullptr;
+      }
+    }
+    const bool video_flow = !scene && native_only && video_nr && separate_flow && native_states != nullptr;
     const auto flow_nvof = nvof;
     // The dedicated native recorder also supports a single supplied
     // field. Consumers decide whether that result is sufficient.
@@ -1172,13 +1192,13 @@ struct GuideSubmission {
         frame.native_motion = nullptr;
       }
       if (frame.media_body.sample != 0
-          || (partial ? !frame.native_motion && !frame.native_depth : !frame.native_motion || !frame.native_depth)) return false;
+          || (partial ? !frame.native_motion && !frame.native_depth && !scene : !frame.native_motion || !frame.native_depth)) return false;
       frame.want_estimated_depth = false;
       nvof = {};
       camera = nullptr;
       return true;
     };
-    if (native_only && !normalize_only(!edit && (video_nr || native_states != nullptr))) return false;
+    if (native_only && !normalize_only(scene_input || (!edit && (video_nr || native_states != nullptr)))) return false;
     CollectRetired();
     if (queue != nullptr && queue.Get() != owner) {
       RetireCompleted(delivery);
@@ -1226,6 +1246,13 @@ struct GuideSubmission {
       // the same frame's already captured native fields.
       const bool recover_native_fields = source == claimed_source && may_normalize_failed_claim && !edit && !staged
           && (!native_only || native_states != nullptr);
+      // Only this exact writer and frame can lend its normalized depth.
+      // A plane or another frame never supplies a camera reconstruction.
+      if (scene && !frame.native_depth && (source != claimed_source || recover_native_fields || !delivery->SuppliedDepth())) {
+        if (native_only) return false;
+        scene = nullptr;
+        frame.native_motion = nullptr;
+      }
       if (recover_native_fields && !native_only) {
         // The host may reach Present without any effects. Reclaim only the
         // current raw fields, never a second optical-flow attempt on S.
@@ -1237,9 +1264,19 @@ struct GuideSubmission {
             || delivery->context == nullptr) return false;
         if (delivery->SuppliedMotion() || delivery->reset || frame.reset
             || (frame.motion_includes_jitter && (!frame.native_jitter_known
-                || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v)))) frame.native_motion = nullptr;
-        if (delivery->SuppliedDepth()) frame.native_depth = nullptr;
-        if (!frame.native_motion && !frame.native_depth) {
+                || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v)))) {
+          frame.native_motion = nullptr;
+          scene = nullptr;
+        }
+        // A Carrier import can be resolved only once. Project from its
+        // private guide when S already read it. A separate raw t2 is legal.
+        if (delivery->SuppliedDepth() && (!scene || (native_states && native_states->carrier
+            && frame.native_depth == native_states->carrier->image
+            && delivery->carrier_depth == native_states->carrier->history
+            && delivery->native_depth_source == reinterpret_cast<uintptr_t>(frame.native_depth)))) {
+          frame.native_depth = nullptr;
+        }
+        if (!frame.native_motion && !frame.native_depth && !scene) {
           if (edit == nullptr || delivery->depth_binding == DepthBindingDx12::UNAVAILABLE) return true;
           return EditSubmitted(owner, frame, *delivery, *edit, read_point);
         }
@@ -1290,6 +1327,7 @@ struct GuideSubmission {
     }
     // Reserve only after same-frame supplements have dropped any depth
     // already provided by a prior reader. Both inputs have a fenced owner.
+    const bool retained_depth = scene && earlier && !frame.native_depth && delivery->SuppliedDepth();
     CarrierRead carrier(frame, native_states);
     const bool scene_depth = frame.native_depth && !frame.reset
         && (carrier.view || frame.native_depth == confirmed_scene_depth.get());
@@ -1326,6 +1364,21 @@ struct GuideSubmission {
                                                         desc.Height, desc.Format, shader, 0, 0, !body_only, !body_only, body_only, settings, active, native_only);
     }
     auto producer = delivery->context;
+    if (scene && ((!frame.native_depth && !retained_depth) || !producer->module
+        || !producer->module->record_scene_guides || !scene->Matches(frame))) {
+      // Keep the ordinary estimation choice and independent D. Never feed
+      // packed velocity to an older companion as dense floating-point M.
+      scene = nullptr;
+      frame.native_motion = nullptr;
+      if ((native_only && !frame.native_depth) || (earlier && (!frame.native_depth || delivery->SuppliedDepth()))) {
+        if (FAILED(slot.commands->Close())) slot.commands.Reset();
+        return earlier != nullptr;
+      }
+    }
+    if (scene) {
+      nvof = {};
+      camera = nullptr;
+    }
     if (camera != nullptr && !body_only) producer->EnableCamera(*camera, camera_depth_domain);
     const auto value = submitted + 1;
     frame.commands = slot.commands.Get();
@@ -1358,7 +1411,7 @@ struct GuideSubmission {
     const auto result = [&] {
       const NativeRead read(frame, native_states);
       return producer->Record(frame, &output, nullptr, &motion_source, settings.refinement, &amd_flow,
-                              nullptr, depth_policy);
+                              nullptr, depth_policy, scene);
     }();
     // A late fallback would copy the application's post-effects colour.
     // Only submit a recording that consumed the exact staged NVOF product.
@@ -1370,7 +1423,7 @@ struct GuideSubmission {
     const auto guide_close = slot.commands->Close();
     // Older companions can replay the earlier receipt unchanged. Never
     // relabel such a replay as a new SDK read or a real depth plane.
-    const bool new_motion = earlier && frame.native_motion && motion_source == MotionSourceDx12::NATIVE
+    const bool new_motion = earlier && (frame.native_motion || scene) && motion_source == MotionSourceDx12::NATIVE
         && output.motion_ready && output.motion && output.motion != delivery->guides.motion;
     const bool new_depth = earlier && frame.native_depth && output.depth_ready
         && output.depth && output.depth != delivery->guides.depth;
@@ -1397,7 +1450,7 @@ struct GuideSubmission {
       output.dispatched_sources = delivery->guides.dispatched_sources;
     }
     bool ordered_by_nvof = (nvof_outcome.result == Result::READY || nvof_outcome.result == Result::WARMING);
-    const bool use_native_motion = frame.native_motion != nullptr
+    const bool use_native_motion = !scene && frame.native_motion != nullptr
         && (!frame.motion_includes_jitter || (frame.native_jitter_known && std::isfinite(frame.native_jitter_u)
                                               && std::isfinite(frame.native_jitter_v)));
     if (!earlier && use_native_motion && (video_flow || (separate_flow && !native_only && motion_source == MotionSourceDx12::NATIVE))) {
@@ -1631,7 +1684,8 @@ struct GuideSubmission {
     if (!earlier || new_motion) {
       delivery->motion_tag.reset();
       delivery->native_motion_source = 0;
-      delivery->reconstructed_motion = false;
+      delivery->reconstructed_motion = scene && output.motion_ready && output.motion
+          && motion_source == MotionSourceDx12::NATIVE;
       delivery->discovered_motion = false;
       delivery->game_motion_phase_known = false;
       delivery->raster_jitter_uv = motion_source == MotionSourceDx12::NATIVE ? phase : std::nullopt;
@@ -1646,7 +1700,8 @@ struct GuideSubmission {
       delivery->depth_jitter_uv = frame.native_depth && !frame.native_motion ? phase : std::nullopt;
       delivery->carrier_depth = carrier.view && output.depth_ready && output.depth
           ? carrier.view->history : bridge::DepthHistory{};
-      delivery->discovered_depth = delivery->carrier_depth.resource_generation != 0;
+      delivery->discovered_depth = delivery->carrier_depth.resource_generation != 0
+          || (scene_input && frame.native_depth && output.depth_ready && output.depth);
       delivery->native_depth = frame.native_depth != nullptr;
       delivery->native_depth_inverted = frame.native_depth_inverted;
       delivery->native_depth_convention_known = frame.native_depth != nullptr;

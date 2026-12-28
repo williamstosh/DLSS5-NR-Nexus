@@ -622,6 +622,41 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     Depth[pixel] = saturate(padding.x != 0 ? value : 1.0 - value);
     return;
   }
+  if (mode == 6 && padding.w != 0u) {
+    // UE4 writes sparse, non-jittered object velocities. Point-load the
+    // marker before subtracting the bias. An encoded zero is still valid.
+    float2 vector = 0.0;
+    bool valid = false;
+    if (padding.w == 2u) {
+      uint2 size;
+      NativeMotion.GetDimensions(size.x, size.y);
+      const float2 packed = NativeMotion.Load(int3((uv * motion_view.xy + motion_view.zw) * size, 0));
+      if (packed.x > 0.0) {
+        vector = (packed - asfloat(reserved_history)) * motion_to_uv;
+        valid = true;
+      }
+    }
+    // Sample the supplied depth once. Only the guide's output uses near-one
+    // normalization. The source matched its camera to the sampled Z domain.
+    const float z = NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0);
+    if (has_native_depth != 0u) Depth[pixel] = saturate(transfer_function != 0u ? z : 1.0 - z);
+    if (!valid) {
+      const float2 ndc = uv * float2(2.0, -2.0) + float2(-1.0, 1.0);
+      const float4 here = float4(ndc, z, 1.0);
+      const float w = dot(asfloat(padding.xyz), here.xyz) + 1.0;
+      if (z >= 0.0 && z <= 1.0 && w > 0.0 && isfinite(w)) {
+        const float2 previous = float2(dot(asfloat(reserved_0), here), dot(reserved_1, here)) / w;
+        vector = (previous - ndc) * float2(0.5, -0.5);
+        valid = true;
+      }
+    }
+    valid = valid && all(abs(vector) <= 65504.0);
+    const float2 old_uv = uv + vector;
+    const bool covered = all(old_uv >= 0.0) && all(old_uv <= 1.0);
+    Motion[pixel] = valid ? vector : 0.0;
+    Confidence[pixel] = warmed != 0 && valid && covered ? 1.0 : 0.0;
+    return;
+  }
   if (mode == 6) {
     const float2 vector = NativeMotion.SampleLevel(LinearClamp, uv * motion_view.xy + motion_view.zw, 0) * motion_to_uv
         + asfloat(padding.yz);
