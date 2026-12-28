@@ -247,8 +247,14 @@ inline bool ValidFrameMetadata(const Route& route, const Frame& frame) noexcept 
   return std::memcmp(&frame.hdr.value, &empty, sizeof(empty)) == 0;
 }
 
+// The original SourceDepth* producers are separately opted into. The
+// modern backends discover depth on a live request from Scene Feed.
+inline bool SceneDepthApi(Api api) noexcept {
+  return api == Api::D3D12 || api == Api::VULKAN;
+}
+
 inline bool SourceDepthApi(Api api) noexcept {
-  return api == Api::D3D9 || api == Api::D3D10 || api == Api::D3D11 || api == Api::OPENGL;
+  return api == Api::D3D9 || api == Api::D3D10 || api == Api::D3D11 || api == Api::OPENGL || SceneDepthApi(api);
 }
 
 // An absent or malformed optional guide must not disqualify valid color.

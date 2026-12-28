@@ -48,7 +48,9 @@ class NormalizedDepthExports {
       const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
       const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = route.width,
           .Height = route.height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = {1, 0},
-          .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+          .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+          .Flags = route.api == Api::D3D12 ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+              : route.api == Api::OPENGL ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE};
       hr = device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON,
                                              nullptr, IID_PPV_ARGS(&next.texture12));
       if (SUCCEEDED(hr)) hr = device12->CreateSharedHandle(next.texture12.Get(), nullptr, GENERIC_ALL, nullptr, &handle);

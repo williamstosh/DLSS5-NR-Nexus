@@ -1,0 +1,509 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include "../../temporal/vk_attachment_depth.hpp"
+#include "../../temporal/vk_native_render_pass_depth.hpp"
+#include "contract.hpp"
+
+#include <array>
+#include <atomic>
+#include <bit>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+
+namespace renodx::addons::dlss5::bridge::vulkan_wsi {
+namespace scene = temporal_backend::vulkan;
+
+// One per VkDevice. Static object metadata survives toggles: Vulkan cannot
+// enumerate the descriptions of existing render passes when demand resumes.
+class DepthSource {
+  struct Image {
+    uint64_t key;
+    VkFormat format;
+    VkExtent3D extent;
+  };
+  struct View {
+    VkImage image;
+    VkFormat format;
+    VkImageSubresourceRange range;
+  };
+  struct Pass {
+    scene::AttachmentDepthUse use;
+    VkImage image{};
+    VkFormat format{};
+    VkImageLayout layout{};
+    VkImageAspectFlags aspects{};
+    VkOffset2D origin{};
+    uint64_t frame = 0;
+  };
+  struct Plane {
+    VkDeviceMemory memory{};
+    VkBuffer buffer{};
+    VkDeviceSize bytes = 0;
+    uint64_t lease = 0;
+  };
+  struct Observation {
+    scene::AttachmentDepthUse use;
+    std::shared_ptr<Plane> plane;
+    VkFormat format{};
+    uint32_t pitch = 0, draws = 0;
+    bool reversed = false;
+  };
+  struct Batch {
+    uint64_t frame = 0, submitted = 0;
+    std::vector<Observation> uses;
+  };
+  struct Recording {
+    VkCommandPool pool{};
+    bool foreign_replay = false;
+    Pass pass{};
+    std::vector<std::shared_ptr<Batch>> batches;
+  };
+  struct Frame {
+    uint64_t serial = 0;
+    std::vector<std::pair<uint64_t, std::shared_ptr<Batch>>> submitted;
+  };
+  using Acquisition = std::pair<uint64_t, uint32_t>;
+  using Census = scene::AttachmentDepthCensus;
+  std::mutex mutex_;
+  std::atomic_bool active_{false};
+  std::unordered_map<VkImage, Image> images_;
+  std::unordered_map<VkImageView, View> views_;
+  std::unordered_map<VkRenderPass, scene::ClassicDepthAttachment> passes_;
+  std::unordered_map<VkFramebuffer, std::vector<VkImageView>> framebuffers_;
+  std::unordered_map<VkCommandPool, uint32_t> families_by_pool_;
+  std::unordered_map<VkCommandBuffer, std::shared_ptr<Recording>> recordings_;
+  std::map<Acquisition, Frame> acquisitions_;
+  Census census_;
+  uint64_t target_ = 0, queue_ = 0, serial_ = 0;
+  VkExtent2D extent_{};
+  VkDevice device_{};
+  VkPhysicalDevice physical_{};
+  std::vector<uint32_t> families_, multi_queue_;
+  PFN_vkGetDeviceProcAddr gdpa_{};
+  PFN_vkGetPhysicalDeviceMemoryProperties memory_{};
+  // The recording owns the destination through resets and replays. A
+  // separate lease protects an input still used by the source export slot.
+  std::array<std::shared_ptr<Plane>, 8> planes_;
+  inline static std::atomic_uint64_t next_id_{1};
+
+  template <typename T>
+  T Proc(const char* name) const { return std::bit_cast<T>(gdpa_(device_, name)); }
+
+  void Free(Plane& p) const {
+    if (p.buffer) Proc<PFN_vkDestroyBuffer>("vkDestroyBuffer")(device_, p.buffer, nullptr);
+    if (p.memory) Proc<PFN_vkFreeMemory>("vkFreeMemory")(device_, p.memory, nullptr);
+    p = {};
+  }
+
+  std::shared_ptr<Plane> Reserve(VkDeviceSize bytes) {
+    for (const auto& p : planes_) {
+      if (p && p.use_count() == 1 && !p->lease && p->bytes >= bytes) return p;
+    }
+    auto slot = std::ranges::find_if(planes_, [](const auto& p) {
+      return !p || (p.use_count() == 1 && !p->lease);
+    });
+    if (slot == planes_.end() || !memory_) return {};
+    if (!*slot) *slot = std::make_shared<Plane>();
+    auto& p = **slot;
+    Free(p);
+    const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        .sharingMode = families_.size() > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = static_cast<uint32_t>(families_.size()), .pQueueFamilyIndices = families_.data()};
+    if (Proc<PFN_vkCreateBuffer>("vkCreateBuffer")(device_, &info, nullptr, &p.buffer) != VK_SUCCESS) return {};
+    VkMemoryRequirements req{};
+    Proc<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(device_, p.buffer, &req);
+    VkPhysicalDeviceMemoryProperties properties{};
+    memory_(physical_, &properties);
+    uint32_t type = UINT32_MAX;
+    for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
+      const auto flags = properties.memoryTypes[i].propertyFlags;
+      if (!(req.memoryTypeBits & (1u << i)) || (flags & VK_MEMORY_PROPERTY_PROTECTED_BIT)) continue;
+      type = i;
+      if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) break;
+    }
+    const VkMemoryAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = type};
+    if (type == UINT32_MAX
+        || Proc<PFN_vkAllocateMemory>("vkAllocateMemory")(device_, &allocation, nullptr, &p.memory) != VK_SUCCESS
+        || Proc<PFN_vkBindBufferMemory>("vkBindBufferMemory")(device_, p.buffer, p.memory, 0) != VK_SUCCESS) {
+      Free(p);
+      return {};
+    }
+    p.bytes = bytes;
+    return *slot;
+  }
+
+  void Snapshot(VkCommandBuffer command, const Pass& pass, Observation& observation) {
+    const auto bytes = pass.format == VK_FORMAT_D16_UNORM ? 2u : 4u;
+    const auto size = pass.use.extent;
+    if (size.width > (UINT32_MAX - 3u) / bytes) return;
+    observation.pitch = (size.width * bytes + 3u) & ~3u;
+    const auto required = uint64_t{observation.pitch} * size.height;
+    observation.plane = Reserve(required);
+    if (!observation.plane) return;
+    const auto buffer = observation.plane->buffer;
+    const auto barrier = Proc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    const auto copy = Proc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer");
+    VkImageMemoryBarrier image{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = pass.layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = pass.image, .subresourceRange = {pass.aspects, 0, 1, 0, 1}};
+    VkBufferMemoryBarrier data{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = buffer, .size = required};
+    barrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 1, &data, 1, &image);
+    const VkBufferImageCopy region{.bufferRowLength = observation.pitch / bytes,
+        .imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+        .imageOffset = {pass.origin.x, pass.origin.y, 0}, .imageExtent = {size.width, size.height, 1}};
+    copy(command, pass.image, image.newLayout, buffer, 1, &region);
+    std::swap(image.oldLayout, image.newLayout);
+    std::swap(image.srcAccessMask, image.dstAccessMask);
+    std::swap(data.srcAccessMask, data.dstAccessMask);
+    barrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            0, 0, nullptr, 1, &data, 1, &image);
+  }
+
+  void Stop() {
+    active_.store(false, std::memory_order_release);
+    target_ = queue_ = 0;
+    acquisitions_.clear();
+    census_ = {};
+  }
+
+ public:
+  std::atomic_bool attached{false};
+
+  void Bind(VkDevice device, VkPhysicalDevice physical, const VkDeviceCreateInfo& info, PFN_vkGetDeviceProcAddr proc,
+            PFN_vkGetPhysicalDeviceMemoryProperties memory) {
+    device_ = device;
+    physical_ = physical;
+    gdpa_ = proc;
+    // Reuse can span recordings from different families, even if a
+    // foreign submission was rejected as input for the current output.
+    try {
+      for (uint32_t i = 0; i < info.queueCreateInfoCount; ++i) {
+        const auto family = info.pQueueCreateInfos[i].queueFamilyIndex;
+        const bool seen = std::ranges::find(families_, family) != families_.end();
+        if (!seen) families_.push_back(family);
+        // A protected-capable queue can also run ordinary submissions.
+        // 02802 permits a second create-info for it within the same family.
+        if (seen || info.pQueueCreateInfos[i].queueCount > 1) multi_queue_.push_back(family);
+      }
+      memory_ = memory;
+    } catch (...) { memory_ = nullptr; }
+  }
+
+  void Destroy() {
+    for (const auto& plane : planes_) if (plane) Free(*plane);
+  }
+
+  void Acquire(uint64_t chain, uint32_t index) noexcept try {
+    if (!active_.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(mutex_);
+    if (target_) acquisitions_[{chain, index}] = Frame{.serial = ++serial_};
+  } catch (...) {}
+
+  void Presented(const VkPresentInfoKHR& info) {
+    if (!active_.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(mutex_);
+    for (uint32_t i = 0; i < info.swapchainCount; ++i)
+      acquisitions_.erase({std::bit_cast<uint64_t>(info.pSwapchains[i]), info.pImageIndices[i]});
+  }
+
+  void Retire(uint64_t chain) {
+    if (!chain || !active_.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(mutex_);
+    if (target_ == chain) Stop();
+    else std::erase_if(acquisitions_, [chain](const auto& entry) { return entry.first.first == chain; });
+  }
+
+  bool Request(DepthRequest& request) noexcept try {
+    std::lock_guard lock(mutex_);
+    if (request.action == DepthRequest::Action::RELEASE) {
+      for (const auto& plane : planes_) {
+        if (plane && plane->lease == request.lease && request.lease) {
+          plane->lease = 0;
+          return true;
+        }
+      }
+      return false;
+    }
+    if (!attached.load() || request.action != DepthRequest::Action::SEAL || !request.chain || !request.queue) return false;
+    auto frame = acquisitions_.extract({request.chain, request.index});
+    if (!request.needed || !request.width || !request.height) {
+      if (request.chain == target_) Stop();
+      return false;
+    }
+    if (request.chain != target_ || request.queue != queue_
+        || request.width != extent_.width || request.height != extent_.height) {
+      Stop();
+      target_ = request.chain;
+      queue_ = request.queue;
+      extent_ = {request.width, request.height};
+      census_.Advance(extent_, false);
+      active_.store(true, std::memory_order_release);
+      return false;
+    }
+    if (frame.empty()) return false;
+    std::vector<scene::AttachmentDepthUse> uses;
+    const Observation* best = nullptr;
+    for (const auto& [order, batch] : frame.mapped().submitted) {
+      if (batch->submitted != order) continue;
+      for (const auto& observation : batch->uses) {
+        uses.push_back(observation.use);
+        if (observation.plane && !observation.plane->lease && (!best || best->draws <= observation.draws)) {
+          best = &observation;
+        }
+      }
+    }
+    census_.Advance(extent_, false, uses);
+    if (!best) return false;
+    request.width = best->use.extent.width;
+    request.height = best->use.extent.height;
+    request.format = static_cast<uint32_t>(best->format);
+    request.row_bytes = best->pitch;
+    request.reversed = best->reversed;
+    request.buffer = std::bit_cast<uint64_t>(best->plane->buffer);
+    request.generation = best->use.key;
+    request.lease = best->plane->lease = next_id_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  } catch (...) { return false; }
+
+  void ImageCreated(VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*, VkImage* image) {
+    if (info->imageType != VK_IMAGE_TYPE_2D || info->arrayLayers != 1 || info->mipLevels != 1
+        || info->samples != VK_SAMPLE_COUNT_1_BIT || !scene::NativeDepthPassFormat(info->format)
+        || !(info->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+        || (info->flags & VK_IMAGE_CREATE_PROTECTED_BIT)) return;
+    std::lock_guard lock(mutex_);
+    images_.insert_or_assign(*image, Image{next_id_.fetch_add(1, std::memory_order_relaxed), info->format, info->extent});
+  }
+
+  void ImageDestroyed(VkDevice, VkImage image, const VkAllocationCallbacks*) {
+    std::lock_guard lock(mutex_);
+    auto previous = images_.extract(image);
+    if (previous) census_.Forget(previous.mapped().key);
+  }
+
+  void ViewCreated(VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*, VkImageView* view) {
+    if (!scene::NativeDepthPassFormat(info->format)) return;
+    std::lock_guard lock(mutex_);
+    if (images_.contains(info->image)) views_[*view] = {info->image, info->format, info->subresourceRange};
+  }
+
+  void ViewDestroyed(VkDevice, VkImageView view, const VkAllocationCallbacks*) {
+    std::lock_guard lock(mutex_);
+    views_.erase(view);
+  }
+
+  template <typename Info>
+  void PassCreated(VkDevice, const Info* info, const VkAllocationCallbacks*, VkRenderPass* pass) {
+    const auto declared = scene::ClassicDepthPass(*info);
+    if (declared.size() != 1 || !declared.front().writable || declared.front().separate_stencil
+        || declared.front().samples != VK_SAMPLE_COUNT_1_BIT) return;
+    std::lock_guard lock(mutex_);
+    passes_.insert_or_assign(*pass, declared.front());
+  }
+
+  void PassDestroyed(VkDevice, VkRenderPass pass, const VkAllocationCallbacks*) {
+    std::lock_guard lock(mutex_);
+    passes_.erase(pass);
+  }
+
+  void FramebufferCreated(VkDevice, const VkFramebufferCreateInfo* info, const VkAllocationCallbacks*, VkFramebuffer* fb) {
+    if (!info->pAttachments || (info->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT)) return;
+    std::lock_guard lock(mutex_);
+    const auto views = std::span(info->pAttachments, info->attachmentCount);
+    if (std::ranges::any_of(views, [&](auto view) { return views_.contains(view); }))
+      framebuffers_[*fb].assign(views.begin(), views.end());
+  }
+
+  void FramebufferDestroyed(VkDevice, VkFramebuffer fb, const VkAllocationCallbacks*) {
+    std::lock_guard lock(mutex_);
+    framebuffers_.erase(fb);
+  }
+
+  void PoolCreated(VkDevice, const VkCommandPoolCreateInfo* info, const VkAllocationCallbacks*, VkCommandPool* pool) {
+    if (info->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) return;
+    std::lock_guard lock(mutex_);
+    families_by_pool_[*pool] = info->queueFamilyIndex;
+  }
+
+  void Allocate(VkDevice, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* commands) {
+    if (info->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) return;
+    std::lock_guard lock(mutex_);
+    if (!families_by_pool_.contains(info->commandPool)) return;
+    for (uint32_t i = 0; i < info->commandBufferCount; ++i) {
+      auto entry = std::make_shared<Recording>();
+      entry->pool = info->commandPool;
+      recordings_[commands[i]] = std::move(entry);
+    }
+  }
+
+  void Release(VkDevice, VkCommandPool, uint32_t count, const VkCommandBuffer* commands) {
+    std::lock_guard lock(mutex_);
+    for (uint32_t i = 0; i < count; ++i) recordings_.erase(commands[i]);
+  }
+
+  void DestroyPool(VkDevice, VkCommandPool pool, const VkAllocationCallbacks*) {
+    std::lock_guard lock(mutex_);
+    families_by_pool_.erase(pool);
+    std::erase_if(recordings_, [pool](const auto& item) { return item.second->pool == pool; });
+  }
+
+  void ResetPool(VkDevice, VkCommandPool pool, VkCommandPoolResetFlags) {
+    std::lock_guard lock(mutex_);
+    for (const auto& [_, recording] : recordings_) {
+      if (recording->pool == pool) *recording = Recording{.pool = pool};
+    }
+  }
+
+  void Reset(VkCommandBuffer command, VkCommandBufferResetFlags) {
+    std::lock_guard lock(mutex_);
+    if (const auto it = recordings_.find(command); it != recordings_.end())
+      *it->second = Recording{.pool = it->second->pool};
+  }
+
+  void Begin(VkCommandBuffer command, const VkCommandBufferBeginInfo* info) {
+    std::lock_guard lock(mutex_);
+    if (const auto it = recordings_.find(command); it != recordings_.end()) {
+      auto& recording = *it->second;
+      // VUIDs 00071/00074 and 03875/03878 constrain the production
+      // recording, not the later export read. Only its own pool family
+      // can replay it on another queue while that read is outstanding.
+      const auto family = families_by_pool_.at(recording.pool);
+      recording = Recording{.pool = recording.pool,
+          .foreign_replay = !(info->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+              && std::ranges::find(multi_queue_, family) != multi_queue_.end()};
+    }
+  }
+
+  template <typename T>
+  void BeginPass(VkCommandBuffer command, const VkRenderPassBeginInfo* info, T) {
+    if (!active_.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(mutex_);
+    const auto record = recordings_.find(command);
+    if (record == recordings_.end()) return;
+    auto& pass = record->second->pass;
+    pass = {};
+    const auto& area = info->renderArea;
+    if (acquisitions_.size() != 1 || acquisitions_.begin()->first.first != target_ || !census_.Covers(area.extent)) return;
+    const auto entry = passes_.find(info->renderPass);
+    if (entry == passes_.end()) return;
+    const auto& a = entry->second;
+    std::span<const VkImageView> attachments;
+    if (const auto fb = framebuffers_.find(info->framebuffer); fb != framebuffers_.end()) {
+      attachments = fb->second;
+    } else {
+      for (auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next; next = next->pNext) {
+        if (next->sType != VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) continue;
+        const auto* named = reinterpret_cast<const VkRenderPassAttachmentBeginInfo*>(next);
+        if (named->pAttachments) attachments = {named->pAttachments, named->attachmentCount};
+        break;
+      }
+    }
+    if (a.index >= attachments.size()) return;
+    const auto view = views_.find(attachments[a.index]);
+    if (view == views_.end() || view->second.format != a.format) return;
+    const auto& v = view->second;
+    const auto resource = images_.find(v.image);
+    if (resource == images_.end() || resource->second.format != a.format) return;
+    const auto& image = resource->second;
+    if (area.offset.x < 0 || area.offset.y < 0
+        || uint64_t(area.offset.x) + area.extent.width > image.extent.width
+        || uint64_t(area.offset.y) + area.extent.height > image.extent.height) return;
+    const auto aspects = a.format == VK_FORMAT_D24_UNORM_S8_UINT
+        ? scene::NativeDepthAttachmentFinal(a.format, v.format, a.final_layout, v.range, a.separate_stencil, true).aspects
+        : v.range.aspectMask;
+    if (!scene::AttachmentDepthLayout(a.format, a.final_layout, aspects)) return;
+    pass = {.use = {.key = image.key, .extent = area.extent}, .image = v.image, .format = a.format,
+        .layout = a.final_layout, .aspects = aspects, .origin = area.offset, .frame = acquisitions_.begin()->second.serial};
+    if (a.load == VK_ATTACHMENT_LOAD_OP_CLEAR && info->pClearValues && a.index < info->clearValueCount)
+      pass.use.clear = info->pClearValues[a.index].depthStencil.depth;
+  }
+
+  // Recording itself has Vulkan's external command-buffer synchronization.
+  // Hold only a weak TLS cache so free and pool reset can retire every use.
+  void Count(VkCommandBuffer command, uint32_t draws) {
+    if (!active_.load(std::memory_order_acquire) || !draws) return;
+    thread_local VkCommandBuffer previous{};
+    thread_local std::weak_ptr<Recording> cached;
+    auto record = command == previous ? cached.lock() : nullptr;
+    if (!record) {
+      std::lock_guard lock(mutex_);
+      const auto it = recordings_.find(command);
+      if (it == recordings_.end()) return;
+      record = it->second;
+      cached = record;
+      previous = command;
+    }
+    if (record->pass.image) record->pass.use.draws += draws;
+  }
+
+  template <typename... Rest>
+  void Draw(VkCommandBuffer command, uint32_t vertices, uint32_t instances, Rest...) {
+    Count(command, vertices && instances ? 1u : 0u);
+  }
+
+  void Indirect(VkCommandBuffer command, VkBuffer, VkDeviceSize, uint32_t draws, uint32_t) {
+    Count(command, draws);
+  }
+
+  template <typename... Rest>
+  void EndPass(VkCommandBuffer command, Rest...) {
+    if (!active_.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(mutex_);
+    const auto it = recordings_.find(command);
+    if (it == recordings_.end()) return;
+    auto& recording = *it->second;
+    const auto pass = std::exchange(recording.pass, Pass{});
+    if (!pass.image || acquisitions_.size() != 1 || acquisitions_.begin()->second.serial != pass.frame) return;
+    const auto copy = census_.End(pass.use);
+    auto& batches = recording.batches;
+    if (batches.empty() || batches.back()->frame != pass.frame) {
+      auto batch = std::make_shared<Batch>();
+      batch->frame = pass.frame;
+      batches.push_back(std::move(batch));
+    }
+    auto& observed = batches.back()->uses.emplace_back(Observation{.use = pass.use, .format = pass.format,
+        .draws = copy.draws, .reversed = copy.reversed.value_or(false)});
+    // Same-queue executions, including simultaneous-use recordings, are
+    // ordered by the destination barrier. Do not expose a mutable cross-queue buffer.
+    if (copy.wanted && copy.reversed && !recording.foreign_replay) Snapshot(command, pass, observed);
+  }
+
+  template <typename Submit>
+  void Submitted(VkQueue queue, uint32_t count, const Submit* submits, VkFence) {
+    if (!active_.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(mutex_);
+    if (acquisitions_.empty()) return;
+    const auto command = [&](VkCommandBuffer cmd) {
+      const auto record = recordings_.find(cmd);
+      if (record == recordings_.end()) return;
+      for (const auto& batch : record->second->batches) {
+        // An actual replay on another queue invalidates the earlier write.
+        batch->submitted = ++serial_;
+        if (reinterpret_cast<uintptr_t>(queue) != queue_) continue;
+        for (auto& [_, frame] : acquisitions_) {
+          if (frame.serial == batch->frame) frame.submitted.emplace_back(batch->submitted, batch);
+        }
+      }
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto& submit = submits[i];
+      if constexpr (requires { submit.pCommandBuffers; }) {
+        for (uint32_t j = 0; j < submit.commandBufferCount; ++j) command(submit.pCommandBuffers[j]);
+      } else {
+        for (uint32_t j = 0; j < submit.commandBufferInfoCount; ++j) command(submit.pCommandBufferInfos[j].commandBuffer);
+      }
+    }
+  }
+};
+}  // namespace renodx::addons::dlss5::bridge::vulkan_wsi

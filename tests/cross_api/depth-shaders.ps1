@@ -3,7 +3,7 @@ function New-CrossApiDepthShaders {
     param(
         [string]$Output, [string]$HostSrc, [string]$ToolRoot, [string]$EmbedTool,
         [System.Collections.IDictionary]$Inputs,
-        [switch]$BuildMissingTool, [switch]$Sm3, [switch]$Sm4, [switch]$Sm5
+        [switch]$BuildMissingTool, [switch]$Sm3, [switch]$Sm4, [switch]$Sm5, [switch]$Vulkan
     )
     $fxc = (Resolve-Path -LiteralPath (Join-Path $ToolRoot 'fxc.exe')).Path
     if ($BuildMissingTool -and !(Test-Path -LiteralPath $EmbedTool -PathType Leaf)) {
@@ -35,19 +35,31 @@ function New-CrossApiDepthShaders {
         $targets.bridge_depth_sm4_ps = 'ps_4_0'
         $targets.bridge_depth_sm4_ms = 'ps_4_1'
     }
+    if ($Vulkan) {
+        $targets.vk_bridge_depth = 'comp'
+        $slang = (Resolve-Path -LiteralPath (Join-Path $ToolRoot 'slangc.exe')).Path
+        $Inputs.slangc = (Get-FileHash -LiteralPath $slang).Hash
+        $Inputs.vk_binding = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot '../../shaders/vk_binding.hlsli')).Hash
+    }
     foreach ($name in $targets.Keys) {
         $target = $targets[$name]
-        $source = Join-Path $PSScriptRoot "../../shaders/$name.$target.hlsl"
-        $cso = Join-Path $headers "$name.cso"
+        $extension = if ($target -eq 'comp') { 'slang' } else { 'hlsl' }
+        $kind = if ($target -eq 'comp') { 'spv' } else { 'cso' }
+        $source = Join-Path $PSScriptRoot "../../shaders/$name.$target.$extension"
+        $binary = Join-Path $headers "$name.$kind"
         $header = Join-Path $headers "$name.h"
-        Register-TestDisposable $Output $cso
+        Register-TestDisposable $Output $binary
         Register-TestDisposable $Output $header
-        & $fxc $source -T $target /D "__SHADER_TARGET_MAJOR=$($target[3])" /D "__SHADER_TARGET_MINOR=$($target[5])" /Gec /nologo /O3 /Qstrip_reflect -E main -Fo $cso
+        if ($target -eq 'comp') {
+            & $slang $source -stage compute -O3 -g0 -entry main -Wno-30056 -Wno-15205 -target spirv -o $binary
+        } else {
+            & $fxc $source -T $target /D "__SHADER_TARGET_MAJOR=$($target[3])" /D "__SHADER_TARGET_MINOR=$($target[5])" /Gec /nologo /O3 /Qstrip_reflect -E main -Fo $binary
+        }
         if ($LASTEXITCODE) { throw "Shader compilation failed for $name." }
-        & $embed $cso $header
+        & $embed $binary $header
         if ($LASTEXITCODE -or !(Test-Path -LiteralPath $header -PathType Leaf)) { throw "Shader embedding failed for $name." }
         $Inputs[$name] = @{
-            source=(Get-FileHash -LiteralPath $source).Hash; cso=(Get-FileHash -LiteralPath $cso).Hash
+            source=(Get-FileHash -LiteralPath $source).Hash; $kind=(Get-FileHash -LiteralPath $binary).Hash
             header=(Get-FileHash -LiteralPath $header).Hash
         }
     }

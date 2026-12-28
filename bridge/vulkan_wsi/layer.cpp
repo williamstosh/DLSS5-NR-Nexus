@@ -15,6 +15,7 @@
 #include <unordered_map>
 
 #include "contract.hpp"
+#include "depth.hpp"
 #define NR_NEXUS_VK_WSI_LAYER 1
 #include "../vk_fullscreen.hpp"
 
@@ -54,7 +55,34 @@ struct Swapchain {
   VkHdrMetadataEXT metadata{};
 };
 
+// Included inside the existing WSI device dispatcher. Forward to the next
+// layer first: only successful calls and actually ended passes are evidence.
+#define NR_DEPTH_ENTRIES(X) \
+  X(CreateImage, ImageCreated) X(DestroyImage, ImageDestroyed) \
+  X(CreateImageView, ViewCreated) X(DestroyImageView, ViewDestroyed) \
+  X(CreateRenderPass, PassCreated) X(CreateRenderPass2, PassCreated) X(CreateRenderPass2KHR, PassCreated) \
+  X(DestroyRenderPass, PassDestroyed) X(CreateFramebuffer, FramebufferCreated) X(DestroyFramebuffer, FramebufferDestroyed) \
+  X(CreateCommandPool, PoolCreated) X(AllocateCommandBuffers, Allocate) X(FreeCommandBuffers, Release) X(DestroyCommandPool, DestroyPool) \
+  X(ResetCommandPool, ResetPool) X(ResetCommandBuffer, Reset) X(BeginCommandBuffer, Begin) \
+  X(CmdBeginRenderPass, BeginPass) X(CmdBeginRenderPass2, BeginPass) X(CmdBeginRenderPass2KHR, BeginPass) \
+  X(CmdEndRenderPass, EndPass) X(CmdEndRenderPass2, EndPass) X(CmdEndRenderPass2KHR, EndPass) \
+  X(CmdDraw, Draw) X(CmdDrawIndexed, Draw) X(CmdDrawIndirect, Indirect) X(CmdDrawIndexedIndirect, Indirect) \
+  X(QueueSubmit, Submitted) X(QueueSubmit2, Submitted) X(QueueSubmit2KHR, Submitted)
+
+struct DepthDispatch {
+#define NR_DEPTH_MEMBER(fn, event) PFN_vk##fn fn{};
+  NR_DEPTH_ENTRIES(NR_DEPTH_MEMBER)
+#undef NR_DEPTH_MEMBER
+  void Load(VkDevice device, PFN_vkGetDeviceProcAddr resolve) {
+#define NR_DEPTH_LOAD(fn, event) fn = std::bit_cast<PFN_vk##fn>(resolve(device, "vk" #fn));
+    NR_DEPTH_ENTRIES(NR_DEPTH_LOAD)
+#undef NR_DEPTH_LOAD
+  }
+};
+
 struct Device {
+  DepthDispatch dispatch;
+  DepthSource depth;
   std::shared_ptr<Instance> instance;
   VkPhysicalDevice physical{};
   VkDevice native{};
@@ -101,6 +129,58 @@ std::shared_ptr<T> Find(const std::unordered_map<void*, std::shared_ptr<T>>& obj
   std::lock_guard lock(registry);
   const auto it = objects.find(Key(object));
   return it != objects.end() ? it->second : nullptr;
+}
+
+// Device destruction is externally synchronized with every command on it.
+// Avoid a registry lock on each draw, including when observation is disabled.
+std::atomic_uint64_t dispatch_epoch{0};
+template <typename T>
+Device& DepthDevice(T handle) {
+  thread_local void* previous = nullptr;
+  thread_local Device* current = nullptr;
+  thread_local uint64_t epoch = 0;
+  const auto now = dispatch_epoch.load(std::memory_order_acquire);
+  const auto key = Key(handle);
+  if (!current || previous != key || epoch != now) {
+    current = Find(devices, handle).get();
+    previous = key;
+    epoch = now;
+  }
+  return *current;
+}
+
+template <typename Signature, auto Entry, auto Event>
+struct DepthHook;
+
+template <auto Entry, auto Event, typename R, typename T, typename... Args>
+struct DepthHook<R(VKAPI_PTR*)(T, Args...), Entry, Event> {
+  static R VKAPI_CALL Invoke(T object, Args... args) {
+    auto& device = DepthDevice(object);
+    const auto after = [&] {
+      if (!device.depth.attached.load(std::memory_order_acquire)) return;
+      try { Event(device.depth, object, args...); } catch (...) {}
+    };
+    if constexpr (std::is_void_v<R>) {
+      (device.dispatch.*Entry)(object, args...);
+      after();
+    } else {
+      const auto result = (device.dispatch.*Entry)(object, args...);
+      if (result == VK_SUCCESS) after();
+      return result;
+    }
+  }
+};
+
+PFN_vkVoidFunction DepthEntry(const char* name, PFN_vkVoidFunction next) {
+#define NR_DEPTH_ENTRY(fn, event) \
+  if (std::strcmp(name, "vk" #fn) == 0) { \
+    using Hook = DepthHook<PFN_vk##fn, &DepthDispatch::fn, [](DepthSource& depth, auto... args) { depth.event(args...); }>; \
+    return std::bit_cast<PFN_vkVoidFunction>(&Hook::Invoke); \
+  }
+  NR_DEPTH_ENTRIES(NR_DEPTH_ENTRY)
+#undef NR_DEPTH_ENTRY
+#undef NR_DEPTH_ENTRIES
+  return next;
 }
 
 template <typename Link>
@@ -197,6 +277,9 @@ VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkDeviceCreate
     state->physical = physical;
     state->native = *out;
     state->gdpa = gdpa;
+    state->dispatch.Load(*out, gdpa);
+    state->depth.Bind(*out, physical, *info, gdpa, std::bit_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        gipa(parent->native, "vkGetPhysicalDeviceMemoryProperties")));
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
       const auto* name = info->ppEnabledExtensionNames[i];
       state->fse |= std::strcmp(name, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME) == 0;
@@ -239,7 +322,9 @@ void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCallbacks* allo
   {
     std::lock_guard lock(registry);
     devices.erase(Key(device));
+    dispatch_epoch.fetch_add(1, std::memory_order_release);
   }
+  state->depth.Destroy();
   destroy(device, allocator);
 }
 
@@ -287,6 +372,7 @@ VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
   const auto state = Find(devices, device);
   const auto create = std::bit_cast<PFN_vkCreateSwapchainKHR>(state->gdpa(device, "vkCreateSwapchainKHR"));
   Swapchain chain{};
+  state->depth.Retire(Id(info->oldSwapchain));
   bool force = false;
   {
     std::lock_guard lock(registry);
@@ -329,6 +415,7 @@ void VKAPI_CALL DestroySwapchainKHR(VkDevice device, VkSwapchainKHR chain, const
     std::lock_guard lock(registry);
     state->chains.erase(Id(chain));
   }
+  state->depth.Retire(Id(chain));
   destroy(device, chain, allocator);
 }
 
@@ -397,12 +484,16 @@ VkResult Observe(Device& state, VkSwapchainKHR chain, VkResult result) {
 VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice device, VkSwapchainKHR chain, uint64_t timeout, VkSemaphore semaphore,
                                        VkFence fence, uint32_t* index) {
   const auto state = Find(devices, device);
-  return Observe(*state, chain, state->acquire(device, chain, timeout, semaphore, fence, index));
+  const auto result = state->acquire(device, chain, timeout, semaphore, fence, index);
+  if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) state->depth.Acquire(Id(chain), *index);
+  return Observe(*state, chain, result);
 }
 
 VkResult VKAPI_CALL AcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR* info, uint32_t* index) {
   const auto state = Find(devices, device);
-  return Observe(*state, info->swapchain, state->acquire2(device, info, index));
+  const auto result = state->acquire2(device, info, index);
+  if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) state->depth.Acquire(Id(info->swapchain), *index);
+  return Observe(*state, info->swapchain, result);
 }
 
 VkResult VKAPI_CALL GetSwapchainStatusKHR(VkDevice device, VkSwapchainKHR chain) {
@@ -423,6 +514,7 @@ VkResult VKAPI_CALL WaitForPresent2KHR(VkDevice device, VkSwapchainKHR chain, co
 VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
   const auto state = Find(devices, queue);
   const auto result = state->present(queue, info);
+  state->depth.Presented(*info);
   // A surface loss or out-of-date image outranks an exclusive loss in the
   // aggregate. Never read pResults after failures to enqueue (e.g. OOM).
   if (!state->fse || (result != VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
@@ -465,7 +557,7 @@ PFN_vkVoidFunction DeviceEntry(const char* name, PFN_vkVoidFunction next) {
   NR_WSI_ENTRY(GetSwapchainStatusKHR);
   NR_WSI_ENTRY(WaitForPresentKHR);
   NR_WSI_ENTRY(WaitForPresent2KHR);
-  return next;
+  return DepthEntry(name, next);
 }
 
 PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* name) {
@@ -513,6 +605,7 @@ extern "C" BOOL WINAPI NRNexusVulkanWsiV1(Request* request, uint32_t size) {
     if (request->action == Request::Action::POLICY) {
       if (request->frontend > 1 || request->mode > 1) return FALSE;
       device->attached = true;
+      if (request->frontend) device->depth.attached.store(true, std::memory_order_release);
       device->owners[request->frontend] = {request->mode != 0, request->window};
       return TRUE;
     }
@@ -547,6 +640,21 @@ extern "C" BOOL WINAPI NRNexusVulkanWsiV1(Request* request, uint32_t size) {
   return FALSE;
 }
 
+extern "C" BOOL WINAPI NRNexusVulkanDepthV1(DepthRequest* request, uint32_t size) {
+  if (!request || size != sizeof(DepthRequest)) return FALSE;
+  std::shared_ptr<Device> owner;
+  {
+    std::lock_guard lock(registry);
+    for (const auto& [_, device] : devices) {
+      if (Id(device->native) == request->device) {
+        owner = device;
+        break;
+      }
+    }
+  }
+  return owner && owner->depth.Request(*request);
+}
+
 }  // namespace renodx::addons::dlss5::bridge::vulkan_wsi
 
 extern "C" VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* version) {
@@ -564,7 +672,9 @@ extern "C" VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiat
 #ifdef _WIN64
 #pragma comment(linker, "/EXPORT:vkNegotiateLoaderLayerInterfaceVersion")
 #pragma comment(linker, "/EXPORT:NRNexusVulkanWsiV1")
+#pragma comment(linker, "/EXPORT:NRNexusVulkanDepthV1")
 #else
 #pragma comment(linker, "/EXPORT:vkNegotiateLoaderLayerInterfaceVersion=_vkNegotiateLoaderLayerInterfaceVersion@4")
 #pragma comment(linker, "/EXPORT:NRNexusVulkanWsiV1=_NRNexusVulkanWsiV1@8")
+#pragma comment(linker, "/EXPORT:NRNexusVulkanDepthV1=_NRNexusVulkanDepthV1@8")
 #endif

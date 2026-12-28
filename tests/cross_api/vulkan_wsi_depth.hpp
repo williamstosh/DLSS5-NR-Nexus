@@ -1,0 +1,230 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+// Included in vulkan_wsi.cpp. The real x86/x64 layer owns the dispatch,
+// selection and lifetime. The fake ICD only records the commands it saw.
+namespace depth_mock {
+void* cmd_key = &device_key;
+void* peer_key = &device_key;
+const auto cmd = reinterpret_cast<VkCommandBuffer>(&cmd_key);
+const auto peer = reinterpret_cast<VkQueue>(&peer_key);
+constexpr auto layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+constexpr auto storage = VK_FORMAT_D24_UNORM_S8_UINT;
+constexpr auto joint = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+uint64_t next = 101;
+uint32_t copies = 0, restores = 0;
+bool ended = false, valid = true;
+VkResult submitted = VK_SUCCESS;
+
+template <typename T>
+T Make() { return std::bit_cast<T>(++next); }
+
+VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t* index) {
+  *index = 1;
+  return VK_SUCCESS;
+}
+
+#define MOCK_CREATE(name) \
+  VkResult VKAPI_CALL Create##name(VkDevice, const Vk##name##CreateInfo*, const VkAllocationCallbacks*, Vk##name* out) { \
+    *out = Make<Vk##name>(); \
+    return VK_SUCCESS; \
+  }
+MOCK_CREATE(Image)
+MOCK_CREATE(ImageView)
+MOCK_CREATE(RenderPass)
+MOCK_CREATE(Framebuffer)
+MOCK_CREATE(Buffer)
+MOCK_CREATE(CommandPool)
+#undef MOCK_CREATE
+void VKAPI_CALL DestroyCommandPool(VkDevice, VkCommandPool, const VkAllocationCallbacks*) {}
+void VKAPI_CALL DestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) {}
+void VKAPI_CALL GetPhysicalDeviceMemoryProperties(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* p) {
+  p->memoryTypeCount = 1;
+  p->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+}
+void VKAPI_CALL GetBufferMemoryRequirements(VkDevice, VkBuffer, VkMemoryRequirements* p) {
+  *p = {1920 * 1080 * 4, 4, 1};
+}
+VkResult VKAPI_CALL AllocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* out) {
+  *out = Make<VkDeviceMemory>();
+  return VK_SUCCESS;
+}
+void VKAPI_CALL FreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {}
+VkResult VKAPI_CALL BindBufferMemory(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) { return VK_SUCCESS; }
+VkResult VKAPI_CALL AllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* out) {
+  *out = cmd;
+  return VK_SUCCESS;
+}
+VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; }
+VkResult VKAPI_CALL ResetCommandBuffer(VkCommandBuffer, VkCommandBufferResetFlags) { return VK_SUCCESS; }
+void VKAPI_CALL CmdBeginRenderPass(VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents) { ended = false; }
+void VKAPI_CALL CmdDraw(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void VKAPI_CALL CmdEndRenderPass(VkCommandBuffer) { ended = true; }
+void VKAPI_CALL CmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+    uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t count, const VkImageMemoryBarrier* image) {
+  valid &= ended && count == 1 && image->subresourceRange.aspectMask == joint;
+  if (image->oldLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && image->newLayout == layout) ++restores;
+}
+void VKAPI_CALL CmdCopyImageToBuffer(VkCommandBuffer, VkImage, VkImageLayout source, VkBuffer, uint32_t count,
+                                       const VkBufferImageCopy* region) {
+  valid &= ended && source == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && count == 1
+      && region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && region->bufferRowLength == 1920;
+  ++copies;
+}
+VkResult VKAPI_CALL QueueSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) { return submitted; }
+VkResult VKAPI_CALL QueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2*, VkFence) { return submitted; }
+
+PFN_vkVoidFunction Resolve(const char* name) {
+#define ENTRY_MOCK(fn) if (!std::strcmp(name, "vk" #fn)) return std::bit_cast<PFN_vkVoidFunction>(&fn)
+  ENTRY_MOCK(GetPhysicalDeviceMemoryProperties);
+  ENTRY_MOCK(AcquireNextImageKHR);
+  ENTRY_MOCK(CreateImage);
+  ENTRY_MOCK(CreateImageView);
+  ENTRY_MOCK(CreateRenderPass);
+  ENTRY_MOCK(CreateFramebuffer);
+  ENTRY_MOCK(CreateBuffer);
+  ENTRY_MOCK(CreateCommandPool);
+  ENTRY_MOCK(DestroyCommandPool);
+  ENTRY_MOCK(DestroyBuffer);
+  ENTRY_MOCK(GetBufferMemoryRequirements);
+  ENTRY_MOCK(AllocateMemory);
+  ENTRY_MOCK(FreeMemory);
+  ENTRY_MOCK(BindBufferMemory);
+  ENTRY_MOCK(AllocateCommandBuffers);
+  ENTRY_MOCK(BeginCommandBuffer);
+  ENTRY_MOCK(ResetCommandBuffer);
+  ENTRY_MOCK(CmdBeginRenderPass);
+  ENTRY_MOCK(CmdEndRenderPass);
+  ENTRY_MOCK(CmdDraw);
+  ENTRY_MOCK(CmdPipelineBarrier);
+  ENTRY_MOCK(CmdCopyImageToBuffer);
+  ENTRY_MOCK(QueueSubmit);
+  ENTRY_MOCK(QueueSubmit2);
+#undef ENTRY_MOCK
+  return nullptr;
+}
+
+void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcAddr gi, VkSwapchainKHR chain) {
+#define DEPTH_D(fn) std::bit_cast<PFN_vk##fn>(gd(device1, "vk" #fn))
+#define DEPTH_I(fn) std::bit_cast<PFN_vk##fn>(gi(instance, "vk" #fn))
+  const auto query = std::bit_cast<wsi::DepthQuery>(GetProcAddress(module, "NRNexusVulkanDepthV1"));
+  Check(query && DEPTH_D(CmdEndRenderPass) != &CmdEndRenderPass && DEPTH_I(CmdDraw) == DEPTH_D(CmdDraw), "depth dispatch");
+  VkImage image{};
+  const VkImageCreateInfo create{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+      .format = storage, .extent = {1920, 1080, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+      .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+  DEPTH_D(CreateImage)(device1, &create, nullptr, &image);
+  VkImageView view{};
+  const VkImageViewCreateInfo named{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = storage, .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+  DEPTH_D(CreateImageView)(device1, &named, nullptr, &view);
+  VkRenderPass pass{};
+  const VkAttachmentDescription desc{.format = storage, .samples = VK_SAMPLE_COUNT_1_BIT,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .finalLayout = layout};
+  const VkAttachmentReference reference{0, layout};
+  const VkSubpassDescription subpass{.pDepthStencilAttachment = &reference};
+  const VkRenderPassCreateInfo render{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1,
+      .pAttachments = &desc, .subpassCount = 1, .pSubpasses = &subpass};
+  DEPTH_D(CreateRenderPass)(device1, &render, nullptr, &pass);
+  VkFramebuffer fb{};
+  const VkFramebufferCreateInfo framebuffer{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass,
+      .attachmentCount = 1, .pAttachments = &view, .width = 1920, .height = 1080, .layers = 1};
+  DEPTH_D(CreateFramebuffer)(device1, &framebuffer, nullptr, &fb);
+  VkCommandBuffer command{};
+  VkCommandPool pool{};
+  const auto select_family = [&](uint32_t family, VkCommandPoolCreateFlags flags = 0) {
+    if (pool) DEPTH_D(DestroyCommandPool)(device1, pool, nullptr);
+    const VkCommandPoolCreateInfo info{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = flags | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = family};
+    DEPTH_D(CreateCommandPool)(device1, &info, nullptr, &pool);
+    const VkCommandBufferAllocateInfo allocate{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool, .commandBufferCount = 1};
+    DEPTH_D(AllocateCommandBuffers)(device1, &allocate, &command);
+  };
+  select_family(0);
+  const auto seal = [&](bool wanted = true) {
+    wsi::DepthRequest request{.needed = wanted, .device = reinterpret_cast<uintptr_t>(device1),
+        .chain = std::bit_cast<uint64_t>(chain), .queue = reinterpret_cast<uintptr_t>(queue1),
+        .index = 1, .width = 1920, .height = 1080};
+    query(&request, sizeof(request));
+    return request;
+  };
+  const auto execute = [&](VkQueue target) {
+    const VkSubmitInfo info{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command};
+    Check(DEPTH_D(QueueSubmit)(target, 1, &info, VK_NULL_HANDLE) == submitted, "forward Vulkan submit result");
+  };
+  const auto record = [&](VkCommandBufferUsageFlags flags = 0) {
+    uint32_t index = 0;
+    DEPTH_D(AcquireNextImageKHR)(device1, chain, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &index);
+    const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
+    DEPTH_D(BeginCommandBuffer)(command, &begin);
+    const VkClearValue clear{.depthStencil = {0.f, 42}};
+    const VkRenderPassBeginInfo start{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass,
+        .framebuffer = fb, .renderArea = {.extent = {1920, 1080}}, .clearValueCount = 1, .pClearValues = &clear};
+    DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
+    for (unsigned i = 0; i < 128; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+    DEPTH_D(CmdEndRenderPass)(command);
+    execute(queue1);
+  };
+  Check(!seal().lease, "arm only");
+  record();
+  Check(!seal().lease && !copies, "learn only from submitted work");
+  record();
+  DEPTH_D(ResetCommandBuffer)(command, 0);
+  auto first = seal();
+  Check(first.lease && first.buffer && first.reversed && first.format == storage && first.row_bytes == 1920 * 4
+            && first.generation && first.width == 1920 && first.height == 1080 && !seal().lease,
+        "copy survives command reset until the exact source consumes it once");
+  record();
+  execute(peer);
+  Check(!seal().lease, "actual foreign replay withdraws the earlier queue proof");
+  record();
+  execute(peer);
+  const VkCommandBufferSubmitInfo cb{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd};
+  const VkSubmitInfo2 batch{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cb};
+  DEPTH_I(QueueSubmit2)(queue1, 1, &batch, VK_NULL_HANDLE);
+  auto second = seal();
+  Check(second.lease && second.generation == first.generation && second.buffer != first.buffer,
+        "later submit2 recovers the owner without overwriting the first leased snapshot");
+  first.action = second.action = wsi::DepthRequest::Action::RELEASE;
+  Check(query(&first, sizeof(first)) && !query(&first, sizeof(first)) && query(&second, sizeof(second)), "exact lease retirement");
+  submitted = VK_ERROR_OUT_OF_HOST_MEMORY;
+  record();
+  Check(!seal().lease, "failed submission does not publish");
+  submitted = VK_SUCCESS;
+  record();
+  Check(!seal(false).lease, "disabling discards the current image");
+  const auto stopped = copies;
+  record();
+  Check(!seal().lease && copies == stopped && valid && restores == copies, "no disabled copies and all joint layouts restored");
+  record();
+  Check(!seal().lease, "resume learns a fresh frame");
+  record();
+  auto recovered = seal();
+  Check(recovered.lease && recovered.buffer == first.buffer, "retired allocation available for reuse");
+  recovered.action = wsi::DepthRequest::Action::RELEASE;
+  Check(query(&recovered, sizeof(recovered)), "release recovered lease");
+  const auto release_snapshot = [&](wsi::DepthRequest snapshot) {
+    snapshot.action = wsi::DepthRequest::Action::RELEASE;
+    Check(snapshot.lease && query(&snapshot, sizeof(snapshot)), "release ordinary snapshot");
+  };
+  record(VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+  release_snapshot(seal());
+  for (const auto family : {1u, 2u}) {
+    select_family(family);
+    const auto before = copies;
+    record();
+    Check(!seal().lease && copies == before, "a reusable cross-queue destination is not exposed to a later reader");
+    record(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    release_snapshot(seal());
+  }
+  select_family(2, VK_COMMAND_POOL_CREATE_PROTECTED_BIT);
+  const auto before_protected = copies;
+  record(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+  Check(!seal().lease && copies == before_protected, "protected command pools stay outside ordinary capture");
+  DEPTH_D(DestroyCommandPool)(device1, pool, nullptr);
+  Check(!seal(false).lease, "cleanly disarm");
+#undef DEPTH_D
+#undef DEPTH_I
+}
+}  // namespace depth_mock

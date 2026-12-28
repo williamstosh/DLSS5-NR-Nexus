@@ -19,11 +19,13 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <vector>
 
 #include "../temporal/vk_completion.hpp"
 #include "capture.hpp"
 #include "protocol.hpp"
+#include "vulkan_depth_export.hpp"
 #include "vulkan_wsi/client.hpp"
 
 #pragma comment(lib, "dxguid.lib")
@@ -116,6 +118,7 @@ class VulkanSource {
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent3D limit{};
     bool semaphore = false;
+    VulkanDepthExport::Support depth;
   };
 
   struct Import {
@@ -133,6 +136,7 @@ class VulkanSource {
     Microsoft::WRL::ComPtr<ID3D12Resource> texture;
     uint64_t generation = 0;
     uint64_t inflight = 0;
+    VulkanDepthExport::Slot depth;
   };
 
   VkDevice device_ = VK_NULL_HANDLE;
@@ -148,6 +152,8 @@ class VulkanSource {
   uint32_t family_ = VK_QUEUE_FAMILY_IGNORED;
   VkCommandPool pool_ = VK_NULL_HANDLE;
   std::array<Import, SLOT_COUNT> imports_;
+  VulkanDepthExport depth_;
+  VulkanDepthExport::Support depth_support_;
   CaptureSlot pending_{};
   uint64_t immediate_ = 0;
   Route route_ = Route::NONE;
@@ -246,6 +252,7 @@ class VulkanSource {
     if (imported->memory) {
       Proc<PFN_vkFreeMemory>("vkFreeMemory")(device_, imported->memory, nullptr);
     }
+    depth_.Release(&imported->depth);
     *imported = {};
   }
 
@@ -298,6 +305,7 @@ class VulkanSource {
         }
         Free(discarded);
       }
+      depth_.Reset();
       Proc<PFN_vkDestroyCommandPool>("vkDestroyCommandPool")(device_, pool_, nullptr);
     }
     device_ = VK_NULL_HANDLE;
@@ -323,6 +331,7 @@ class VulkanSource {
         if (!state) continue;
         if (state == 1) {
           entry.inflight = 0;
+          entry.depth.source = {};
           continue;
         }
       }
@@ -333,12 +342,14 @@ class VulkanSource {
         return false;
       }
       entry.inflight = 0;
+      entry.depth.source = {};
     }
     return true;
   }
 
   template <class Sink>
-  bool Present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, Sink* sink) {
+  bool Present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, Sink* sink,
+               const VulkanDepth& depth = {}, std::span<const uint8_t> shader = {}) {
     using namespace reshade::api;
     if (!queue || !swapchain || !sink || !Poll()
         || (queue->get_type() & command_queue_type::graphics) == 0
@@ -480,17 +491,33 @@ class VulkanSource {
           const VkPhysicalDeviceExternalImageFormatInfo external{
               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
               .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT};
-          const VkPhysicalDeviceImageFormatInfo2 input{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
-              .pNext = &external, .format = format_vk, .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_OPTIMAL,
-              .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT};
-          VkExternalImageFormatProperties caps{.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
-          VkImageFormatProperties2 output{.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &caps};
-          if (formats(devices[i], &input, &output) != VK_SUCCESS
-              || !(caps.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
-              || !(caps.externalMemoryProperties.compatibleHandleTypes & external.handleType)
-              || desc.texture.width > output.imageFormatProperties.maxExtent.width
-              || desc.texture.height > output.imageFormatProperties.maxExtent.height) return false;
-          state->limit = output.imageFormatProperties.maxExtent;
+          const auto import_limit = [&](VkFormat format) {
+            const VkPhysicalDeviceImageFormatInfo2 input{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                .pNext = &external, .format = format, .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+            VkExternalImageFormatProperties caps{.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+            VkImageFormatProperties2 output{.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &caps};
+            if (formats(devices[i], &input, &output) != VK_SUCCESS
+                || !(caps.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
+                || !(caps.externalMemoryProperties.compatibleHandleTypes & external.handleType)) return VkExtent3D{};
+            return output.imageFormatProperties.maxExtent;
+          };
+          const auto limit = import_limit(format_vk);
+          if (desc.texture.width > limit.width || desc.texture.height > limit.height) return false;
+          state->limit = limit;
+          state->depth = {.half = import_limit(VK_FORMAT_R16_SFLOAT), .full = import_limit(VK_FORMAT_R32_SFLOAT)};
+          if (family_ < size && (entries[family_].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+            state->depth.storage_range = props.properties.limits.maxStorageBufferRange;
+            const auto get_memory = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+                instance_proc(query.instance, "vkGetPhysicalDeviceMemoryProperties"));
+            VkPhysicalDeviceMemoryProperties memory{};
+            get_memory(devices[i], &memory);
+            for (uint32_t j = 0; j < memory.memoryTypeCount; ++j) {
+              if (memory.memoryTypes[j].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+                state->depth.local_types |= 1u << j;
+              }
+            }
+          }
           if (import_semaphore_) {
             const auto get_caps = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
                 instance_proc(query.instance, "vkGetPhysicalDeviceExternalSemaphoreProperties"));
@@ -518,6 +545,7 @@ class VulkanSource {
         }
       }
 
+      depth_support_ = state->depth;
       if (!state->owner) {
         Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
@@ -553,6 +581,7 @@ class VulkanSource {
         failed_ = true;
         return false;
       }
+      abandoned.depth.source = {};
       sink->Cancel12(pending_);
       pending_ = {};
       phase_ = CopyPhase::IDLE;
@@ -564,6 +593,34 @@ class VulkanSource {
       sink->Cancel12(slot);
       return false;
     }
+    const auto import_image = [&](HANDLE handle, VkFormat format, VkImage* image, VkDeviceMemory* memory) {
+      constexpr auto handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+      const VkExternalMemoryImageCreateInfo external{.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+          .handleTypes = handle_type};
+      const VkImageCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &external,
+          .imageType = VK_IMAGE_TYPE_2D, .format = format, .extent = {desc.texture.width, desc.texture.height, 1},
+          .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+          .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+      if (Proc<PFN_vkCreateImage>("vkCreateImage")(device_, &info, nullptr, image) != VK_SUCCESS) return false;
+      VkMemoryRequirements requirements{};
+      Proc<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(device_, *image, &requirements);
+      VkMemoryWin32HandlePropertiesKHR properties{.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
+      if (memory_properties_(device_, handle_type, handle, &properties) != VK_SUCCESS) return false;
+      const auto compatible = requirements.memoryTypeBits & properties.memoryTypeBits;
+      if (!compatible) return false;
+      const VkMemoryDedicatedAllocateInfo dedicated{.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+          .image = *image};
+      const VkImportMemoryWin32HandleInfoKHR imported{.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
+          .pNext = &dedicated, .handleType = handle_type, .handle = handle};
+      const VkMemoryAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+          .pNext = &imported, .allocationSize = requirements.size,
+          .memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(compatible))};
+      if (Proc<PFN_vkAllocateMemory>("vkAllocateMemory")(device_, &allocation, nullptr, memory) != VK_SUCCESS
+          || Proc<PFN_vkBindImageMemory>("vkBindImageMemory")(device_, *image, *memory, 0) != VK_SUCCESS) {
+        return false;
+      }
+      return true;
+    };
     auto& entry = imports_[slot.index];
     if (entry.generation != slot.generation || entry.texture.Get() != slot.texture || entry.ready.Get() != slot.ready) {
       Free(&entry);
@@ -572,31 +629,7 @@ class VulkanSource {
         sink->Cancel12(slot);
         return false;
       };
-      constexpr auto handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
-      const VkExternalMemoryImageCreateInfo external{.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-          .handleTypes = handle_type};
-      const VkImageCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &external,
-          .imageType = VK_IMAGE_TYPE_2D, .format = format_vk, .extent = {desc.texture.width, desc.texture.height, 1},
-          .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-          .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
-      if (Proc<PFN_vkCreateImage>("vkCreateImage")(device_, &info, nullptr, &entry.image) != VK_SUCCESS) return cancel();
-      VkMemoryRequirements requirements{};
-      Proc<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(device_, entry.image, &requirements);
-      VkMemoryWin32HandlePropertiesKHR properties{.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
-      if (memory_properties_(device_, handle_type, slot.texture_handle, &properties) != VK_SUCCESS) return cancel();
-      const auto compatible = requirements.memoryTypeBits & properties.memoryTypeBits;
-      if (!compatible) return cancel();
-      const VkMemoryDedicatedAllocateInfo dedicated{.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-          .image = entry.image};
-      const VkImportMemoryWin32HandleInfoKHR imported{.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
-          .pNext = &dedicated, .handleType = handle_type, .handle = slot.texture_handle};
-      const VkMemoryAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-          .pNext = &imported, .allocationSize = requirements.size,
-          .memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(compatible))};
-      if (Proc<PFN_vkAllocateMemory>("vkAllocateMemory")(device_, &allocation, nullptr, &entry.memory) != VK_SUCCESS
-          || Proc<PFN_vkBindImageMemory>("vkBindImageMemory")(device_, entry.image, entry.memory, 0) != VK_SUCCESS) {
-        return cancel();
-      }
+      if (!import_image(slot.texture_handle, format_vk, &entry.image, &entry.memory)) return cancel();
       if (import_semaphore_ && slot.ready_handle) {
         const VkSemaphoreCreateInfo semaphore{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         if (Proc<PFN_vkCreateSemaphore>("vkCreateSemaphore")(device_, &semaphore, nullptr, &entry.signal) == VK_SUCCESS) {
@@ -653,6 +686,13 @@ class VulkanSource {
     commands->copy_texture_region(source, 0, nullptr, destination, 0, swizzle ? &full : nullptr,
                                   filter_mode::min_mag_mip_point);
     commands->barrier(source, resource_usage::copy_source, resource_usage::present);
+    if constexpr (requires { sink->Depth12(slot, 1u); sink->Publish12(slot, uint64_t{}, false); }) {
+      // The host submits this same immediate list with the game's waits.
+      // FinishPresent signals the single existing color fence after both releases.
+      depth_.Record(device_, resolve_, family_, depth_support_,
+          reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(commands->get_native())),
+          slot, {desc.texture.width, desc.texture.height}, depth, shader, sink, import_image, &entry.depth);
+    }
     pending_ = slot;
     immediate_ = commands->get_native();
     phase_ = CopyPhase::RECORDED;
@@ -689,7 +729,13 @@ class VulkanSource {
     const auto slot = pending_;
     pending_ = {};
     phase_ = CopyPhase::IDLE;
-    return (route_ != Route::POLLED_FENCE || Poll()) && sink->Publish12(slot);
+    const auto generation = entry.depth.source.generation;
+    const bool reversed = entry.depth.source.reversed;
+    if (route_ == Route::POLLED_FENCE && !Poll()) return false;
+    if constexpr (requires { sink->Publish12(slot, generation, reversed); }) {
+      if (generation) return sink->Publish12(slot, generation, reversed);
+    }
+    return sink->Publish12(slot);
   }
 };
 

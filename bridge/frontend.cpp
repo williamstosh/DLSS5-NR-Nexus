@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <embed/bridge_depth_sm3_ps.h>
+#include <embed/vk_bridge_depth.h>
 
 #include "../brand.h"
 #include "color.hpp"
@@ -36,6 +37,7 @@
 #include "official_dx11/depth_events.hpp"
 #include "source_latency.hpp"
 #include "vulkan.hpp"
+#include "depth_source_vk.hpp"
 #include "wgl_presentation.hpp"
 
 namespace {
@@ -387,7 +389,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
     const auto metadata = source_api == bridge::Api::VULKAN ? output->vk_hdr.Read(color)
                                                            : bridge::SourceMetadata(source_api, color, chain->get_native());
     if (source_api != bridge::Api::D3D10 && source_api != bridge::Api::D3D9 && source_api != bridge::Api::OPENGL) {
-      sink.BeginFrame(window, source_api, color, metadata, source_api == bridge::Api::D3D11 && source_depth_dx11);
+      sink.BeginFrame(window, source_api, color, metadata,
+                      bridge::SceneDepthApi(source_api) || (source_api == bridge::Api::D3D11 && source_depth_dx11));
     }
     auto submit_current = [&](ID3D11DeviceContext* immediate, ID3D11Texture2D* image,
                               const bridge::depth11::Candidate& candidate, UINT mode) {
@@ -562,7 +565,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
       }
       case api::device_api::vulkan:
         name = "vulkan";
-        accepted = output->vk.Present(queue, chain, &sink);
+        accepted = output->vk.Present(queue, chain, &sink,
+            bridge::depth_vk::Seal(queue, chain, sink.RequestedDepth() != bridge::DepthDemand::NONE), __vk_bridge_depth);
         output->finish_vk = accepted;
         switch (output->vk.GetRoute()) {
           case bridge::VulkanSource::Route::D3D12_FENCE: route = "semaphore"; break;

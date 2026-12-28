@@ -158,6 +158,8 @@ VkResult VKAPI_CALL WaitForPresentKHR(VkDevice, VkSwapchainKHR, uint64_t, uint64
 void VKAPI_CALL SetHdrMetadataEXT(VkDevice, uint32_t, const VkSwapchainKHR*, const VkHdrMetadataEXT*) { ++hdr_calls; }
 void VKAPI_CALL OtherCommand() {}
 
+#include "vulkan_wsi_depth.hpp"
+
 PFN_vkVoidFunction VKAPI_CALL NextDevice(VkDevice, const char* name) {
 #define ENTRY(fn) if (!std::strcmp(name, "vk" #fn)) return std::bit_cast<PFN_vkVoidFunction>(&fn)
   ENTRY(DestroyDevice);
@@ -169,7 +171,7 @@ PFN_vkVoidFunction VKAPI_CALL NextDevice(VkDevice, const char* name) {
   ENTRY(SetHdrMetadataEXT);
   ENTRY(WaitForPresentKHR);
   ENTRY(OtherCommand);
-  return nullptr;
+  return depth_mock::Resolve(name);
 }
 
 PFN_vkVoidFunction VKAPI_CALL NextInstance(VkInstance, const char* name) {
@@ -214,7 +216,15 @@ void Exercise(HMODULE module, bool mock_window) {
     VkLayerDeviceLink next{&device_tail, NextInstance, NextDevice};
     VkLayerDeviceCreateInfo dl{.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, .function = VK_LAYER_LINK_INFO};
     dl.u.pLayerInfo = &next;
-    VkDeviceCreateInfo di{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &dl, .enabledExtensionCount = 3,
+    constexpr float priorities[]{1.f, 1.f};
+    const VkDeviceQueueCreateInfo families[]{
+        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = priorities},
+        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 1, .queueCount = 2, .pQueuePriorities = priorities},
+        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 2, .queueCount = 1, .pQueuePriorities = priorities},
+        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT,
+         .queueFamilyIndex = 2, .queueCount = 1, .pQueuePriorities = priorities}};
+    VkDeviceCreateInfo di{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &dl,
+                          .queueCreateInfoCount = 4, .pQueueCreateInfos = families, .enabledExtensionCount = 3,
                           .ppEnabledExtensionNames = extensions};
     VkDevice created{};
     Check(I(CreateDevice)(physical, &di, nullptr, &created) == VK_SUCCESS && created == device, "device create");
@@ -270,6 +280,7 @@ void Exercise(HMODULE module, bool mock_window) {
   VkSwapchainKHR first{}, second{};
   next_chain = std::bit_cast<VkSwapchainKHR>(FIRST);
   Check(D(CreateSwapchainKHR)(device1, &ci, nullptr, &first) == VK_SUCCESS, "first create");
+  depth_mock::Exercise(module, gd, gi, first);
   Check(observed == (mock_window ? VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT : VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT)
             && fse.fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT && latency.pNext == &fse,
         "DXVK typed pNext copied only on override");

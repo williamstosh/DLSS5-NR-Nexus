@@ -18,9 +18,12 @@ inline void UseOfficialHost(HMODULE host) noexcept {
 // The Vulkan loader owns this DLL until after the live device and its
 // swapchains are destroyed. Resolve only inside that interval. Do not load a
 // DLL from disk or keep a process-wide function pointer past instance teardown.
+inline HMODULE Module() noexcept {
+  return official_host ? GetModuleHandleW(sizeof(void*) == 8 ? L"nexus-vulkan-wsi64.dll" : L"nexus-vulkan-wsi32.dll") : nullptr;
+}
+
 inline Query Resolve() noexcept {
-  if (!official_host) return nullptr;
-  const auto module = GetModuleHandleW(sizeof(void*) == 8 ? L"nexus-vulkan-wsi64.dll" : L"nexus-vulkan-wsi32.dll");
+  const auto module = Module();
   return module ? std::bit_cast<Query>(GetProcAddress(module, "NRNexusVulkanWsiV1")) : nullptr;
 }
 

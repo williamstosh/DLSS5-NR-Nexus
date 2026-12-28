@@ -419,7 +419,8 @@ class Producer {
 
   NormalizedDepthExports::External Depth12(const CaptureSlot& slot, UINT mode) noexcept {
     const auto demand = RequestedDepth();
-    if (!channel_ || route_.api != Api::OPENGL || !device12_ || slot.generation != route_.generation
+    if (!channel_ || (route_.api != Api::OPENGL && route_.api != Api::VULKAN)
+        || !device12_ || slot.generation != route_.generation
         || slot.index >= SLOT_COUNT || slot.value != next_value_ || mode < 1 || mode > 2 || demand == DepthDemand::NONE
         || channel_->session->slots[slot.index].owner != static_cast<LONG>(Owner::SOURCE)) return {};
     return normalized_.Get12(*channel_, device12_.Get(), slot.index, mode == 2 || demand == DepthDemand::FLOAT32);
@@ -428,7 +429,7 @@ class Producer {
   bool Publish12(const CaptureSlot& slot) { return Post(slot, 0); }
 
   bool Publish12(const CaptureSlot& slot, uint64_t source_generation, bool reversed) {
-    if (route_.api != Api::OPENGL) return Post(slot, 0);
+    if (route_.api != Api::OPENGL && route_.api != Api::VULKAN) return Post(slot, 0);
     return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed));
   }
 

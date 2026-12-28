@@ -350,6 +350,7 @@ void CheckRoute() {
     Check(!bridge::ValidRoute(invalid), reason);
   };
   refuse([](auto& r) { ++r.version; }, "wire version");
+  refuse([](auto& r) { r.version = 8; }, "previous wire has no camera payload");
   refuse([](auto& r) { r.version = 7; }, "previous wire lacks source preferences and additional depth routes");
   refuse([](auto& r) { r.version = 6; }, "previous wire lacks DX10 depth negotiation");
   refuse([](auto& r) { r.version = 5; }, "previous wire lacks pre-clear and format renegotiation");
@@ -366,16 +367,17 @@ void CheckRoute() {
   refuse([](auto& r) { r.textures.front() = 0; }, "texture");
   refuse([](auto& r) { r.output_width = 0; }, "output extent");
   refuse([](auto& r) { r.format = DXGI_FORMAT_R16G16B16A16_FLOAT; }, "incompatible SDR format");
-  refuse([](auto& r) { r.depth_enabled = 1; }, "wrong depth API");
   route.api = bridge::Api::D3D11;
   refuse([](auto& r) { r.depth_enabled = 2; }, "unknown depth capability");
   bridge::DepthFrame depth{.texture = 100, .resource_generation = 0x200000001, .format = DXGI_FORMAT_R16_FLOAT};
   Check(!bridge::ValidDepth(route, depth), "no depth opt-in");
   route.depth_enabled = 1;
   Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "FP16 depth");
-  for (const auto api : {bridge::Api::D3D9, bridge::Api::OPENGL}) {
+  for (const auto api : {bridge::Api::D3D9, bridge::Api::OPENGL, bridge::Api::D3D12, bridge::Api::VULKAN}) {
     route.api = api;
     Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "normalized source-native depth");
+    Check(bridge::SceneDepthApi(api) == (api == bridge::Api::D3D12 || api == bridge::Api::VULKAN),
+          "independent providers do not inherit discovery demand");
     depth.before_clear = 1;
     Check(!bridge::ValidDepth(route, depth) && bridge::ValidRoute(route), "unsupported pre-clear retains color");
     depth.before_clear = 0;

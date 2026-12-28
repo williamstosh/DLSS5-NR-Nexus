@@ -17,15 +17,7 @@ struct RenderPassAlternates {
 inline RenderPassAlternates render_pass_alternates;
 
 struct NativeDepthPassMetadata {
-  struct Attachment {
-    uint32_t index;
-    VkFormat format;
-    VkImageLayout final_layout;
-    bool separate_stencil;
-    VkAttachmentLoadOp load;
-    VkSampleCountFlagBits samples;
-    bool writable;
-  };
+  using Attachment = temporal_backend::vulkan::ClassicDepthAttachment;
   struct View { VkImage image; VkFormat format; VkImageSubresourceRange range; };
   std::shared_mutex mutex;
   std::map<std::pair<VkDevice,VkRenderPass>,std::vector<Attachment>> passes;
@@ -56,57 +48,12 @@ inline void ForgetNativeDepthDevice(VkDevice device) {
   std::erase_if(native_depth_pass.views,same);
 }
 
-constexpr bool NativeDepthPassFormat(VkFormat format) noexcept {
-  return format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT;
-}
+using temporal_backend::vulkan::NativeDepthPassFormat;
 
 template <typename Info>
 inline void RememberNativeDepthPass(VkDevice device,VkRenderPass pass,const Info& source) {
-  std::vector<NativeDepthPassMetadata::Attachment> stored;
-  // No claimed proof for multiview or separate depth/stencil layouts.
-  if (source.pNext || !source.pAttachments || !source.attachmentCount || source.attachmentCount>32 || !source.pSubpasses)
-    return;
-  uint32_t depth_index = VK_ATTACHMENT_UNUSED;
-  bool single_depth = true;
-  for(uint32_t sub=0;sub<source.subpassCount;++sub) {
-    if constexpr (requires { source.pSubpasses[sub].viewMask; }) {
-      if (source.pSubpasses[sub].viewMask || source.pSubpasses[sub].pNext) return;
-    }
-    const auto* ref=source.pSubpasses[sub].pDepthStencilAttachment;
-    if (!ref || ref->attachment==VK_ATTACHMENT_UNUSED || ref->attachment>=source.attachmentCount) continue;
-    const auto& a = source.pAttachments[ref->attachment];
-    single_depth &= depth_index == VK_ATTACHMENT_UNUSED || depth_index == ref->attachment;
-    depth_index = ref->attachment;
-    if (!NativeDepthPassFormat(a.format)) continue;
-    const bool packed = a.format == VK_FORMAT_D24_UNORM_S8_UINT;
-    if constexpr (requires { ref->aspectMask; }) {
-      const auto aspects = (packed ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
-      if (ref->pNext || (ref->aspectMask && ref->aspectMask != aspects)) continue;
-    }
-    if (a.storeOp != VK_ATTACHMENT_STORE_OP_STORE || (a.flags & VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT)) {
-      if (packed) return;
-      continue;
-    }
-    bool separate = false;
-    if constexpr (requires { a.pNext; }) separate = a.pNext != nullptr;
-    const bool writable = ref->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-        || ref->layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL || ref->layout == VK_IMAGE_LAYOUT_GENERAL
-        || ref->layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
-    const auto previous = std::ranges::find(stored, ref->attachment, &NativeDepthPassMetadata::Attachment::index);
-    if (previous == stored.end()) {
-      stored.push_back({ref->attachment, a.format, a.finalLayout, separate, a.loadOp, a.samples, writable});
-    } else {
-      previous->writable |= writable;
-    }
-  }
-  if (!single_depth) {
-    // The existing SDK reader knows its D24S8 image. Discovery cannot pick
-    // a depth role across a pass with more than one actual attachment.
-    std::erase_if(stored, [](const auto& attachment) { return attachment.format != VK_FORMAT_D24_UNORM_S8_UINT; });
-    if (stored.size() == 1) {
-      stored.front().writable = false;
-    }
-  }
+  auto stored = temporal_backend::vulkan::ClassicDepthPass(source);
+  if (stored.empty()) return;
   std::unique_lock lock(native_depth_pass.mutex);
   if (stored.size()==1 && native_depth_pass.passes.size()<4096)
     native_depth_pass.passes.insert_or_assign({device,pass},std::move(stored));

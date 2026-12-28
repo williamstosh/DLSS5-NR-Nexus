@@ -769,6 +769,7 @@ int Run(Session* session) {
           .key = {identity.generation, identity.sequence, identity.display_epoch},
           .application = chain.Get(), .application_color = copy.back_buffer.Get(),
           .queue = queue.Get(), .device = device.Get(), .width = route.width, .height = route.height}};
+      scene.discovery_depth = SceneDepthApi(route.api);
       auto& view = scene.depth;
       // A queued image may predate a hot disable or a failed import.
       if (!editing && frame.depth.texture && session->depth_requested != static_cast<LONG>(DepthDemand::NONE)) {

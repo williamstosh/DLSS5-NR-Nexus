@@ -91,6 +91,7 @@ struct SceneDelivery {
   DepthDelivery depth;
   SceneProjection camera;
   bool camera_requested = false;
+  bool discovery_depth = false;
 };
 static_assert(std::is_standard_layout_v<SceneDelivery> && offsetof(SceneDelivery, depth) == 0);
 

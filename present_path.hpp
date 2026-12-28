@@ -893,7 +893,8 @@ struct CarrierDepth12 {
                const temporal_guides::Pair* pair = nullptr) {
     const bridge::DepthKey current{source.generation, source.sequence, source.display_epoch};
     bridge::SceneDelivery* scene = nullptr;
-    auto* offer = bridge::CurrentDepth(current, pair ? &scene : nullptr);
+    auto* offer = bridge::CurrentDepth(current, &scene);
+    if (scene && scene->discovery_depth && !scene_feed::Enabled()) return false;
     if (!offer || !offer->Request(source, chain, color, queue, device, width, height,
                                    renodx::utils::directx::SameNativeObject)) return false;
     key = current;
