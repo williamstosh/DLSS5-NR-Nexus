@@ -12,6 +12,7 @@
 #include <bit>
 #include <set>
 #include <memory>
+#include <ranges>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -314,14 +315,28 @@ class DepthSource {
     return *slot;
   }
 
-  void Snapshot(VkCommandBuffer command, const Pass& pass, Observation& observation) {
+  void Snapshot(VkCommandBuffer command, const Pass& pass, Observation& observation,
+                const Batch* direct = nullptr) {
     const uint32_t bytes = (pass.format == VK_FORMAT_D16_UNORM ? 2u
                           : pass.format == VK_FORMAT_R32G32_SFLOAT ? 8u : 4u);
     const auto size = pass.use.extent;
     if (size.width > (UINT32_MAX - 3u) / bytes) return;
     observation.pitch = (size.width * bytes + 3u) & ~3u;
     const auto required = uint64_t{observation.pitch} * size.height;
-    observation.plane = Reserve(required, observation.motion);
+    // A single recording submits these writes together. Its last equally
+    // or better ranked snapshot wins at SEAL. Keep both recording points
+    // but reuse the same private resolve and buffer, never a leased plane.
+    if (direct && pass.samples != VK_SAMPLE_COUNT_1_BIT) {
+      for (const auto& prior : std::views::reverse(direct->uses)) {
+        if (!prior.plane || prior.motion || prior.use.key != pass.use.key) continue;
+        if (prior.draws <= observation.draws && !prior.plane->lease && prior.plane->bytes >= required
+            && prior.plane->resolve.Matches(pass.image, pass.format, pass.samples, pass.layout, pass.image_extent)) {
+          observation.plane = prior.plane;
+        }
+        break;
+      }
+    }
+    if (!observation.plane) observation.plane = Reserve(required, observation.motion);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (!observation.plane && pass.samples != VK_SAMPLE_COUNT_1_BIT) ++stats_.msaa_no_buffer;
 #endif
@@ -1150,7 +1165,7 @@ class DepthSource {
     const auto interval = Interval();
     const auto record_snapshot = [&](const Pass& input, Observation& observed) {
       if (!recording.foreign_replay) {
-        Snapshot(command, input, observed);
+        Snapshot(command, input, observed, recording.batches.back().get());
         return;
       }
       if (recording.simultaneous || !set_loader_data_) return;

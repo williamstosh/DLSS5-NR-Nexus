@@ -27,6 +27,12 @@ class DepthResolve {
     VkImageView source_view = VK_NULL_HANDLE, view = VK_NULL_HANDLE;
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
+
+    bool Matches(VkImage input, VkFormat type, VkSampleCountFlagBits count,
+                 VkImageLayout layout, VkExtent2D size) const noexcept {
+      return source == input && format == type && samples == count && source_layout == layout
+          && extent.width == size.width && extent.height == size.height;
+    }
   };
 
   void Bind(VkDevice device, VkPhysicalDevice physical, PFN_vkGetDeviceProcAddr gdpa,
@@ -115,8 +121,7 @@ class DepthResolve {
         break;
       default: return VK_NULL_HANDLE;
     }
-    if (slot.source != source || slot.format != format || slot.samples != samples || slot.source_layout != layout
-        || slot.extent.width != extent.width || slot.extent.height != extent.height) {
+    if (!slot.Matches(source, format, samples, layout, extent)) {
       Release(slot);
       slot = {.source = source, .format = format, .samples = samples, .source_layout = layout, .extent = extent};
       if (!Create(slot, packed)) {

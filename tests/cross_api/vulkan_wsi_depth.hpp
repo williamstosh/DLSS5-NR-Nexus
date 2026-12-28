@@ -20,6 +20,8 @@ void* private_key = &device_key;
 const auto private_cmd = reinterpret_cast<VkCommandBuffer>(&private_key);
 VkCommandPool private_pool{};
 VkBuffer mutable_plane{}, frozen_plane{};
+VkBuffer prior_msaa_plane{}, last_msaa_plane{};
+VkImage prior_msaa_resolve{}, last_msaa_resolve{};
 const auto app_fence = std::bit_cast<VkFence>(uint64_t{33});
 uint32_t extra = 0, markers = 0, modern = 0, grouped = 0;
 VkResult VKAPI_CALL LoaderData(VkDevice device, void* child) {
@@ -142,7 +144,7 @@ void VKAPI_CALL CmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipe
   valid &= image->subresourceRange.aspectMask == joint;
   if (image->oldLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && image->newLayout == layout) ++restores;
 }
-void VKAPI_CALL CmdCopyImageToBuffer(VkCommandBuffer, VkImage image, VkImageLayout source, VkBuffer, uint32_t count,
+void VKAPI_CALL CmdCopyImageToBuffer(VkCommandBuffer, VkImage image, VkImageLayout source, VkBuffer target, uint32_t count,
                                        const VkBufferImageCopy* region) {
   valid &= ended && source == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && count == 1;
   if (region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
@@ -153,7 +155,13 @@ void VKAPI_CALL CmdCopyImageToBuffer(VkCommandBuffer, VkImage image, VkImageLayo
     return;
   }
   valid &= region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && region->bufferRowLength == 1920;
-  if (MsaaCopy(image)) return;
+  if (MsaaCopy(image)) {
+    prior_msaa_plane = last_msaa_plane;
+    last_msaa_plane = target;
+    prior_msaa_resolve = last_msaa_resolve;
+    last_msaa_resolve = image;
+    return;
+  }
   ++copies;
 }
 VkResult VKAPI_CALL QueueSubmit(VkQueue, uint32_t count, const VkSubmitInfo* info, VkFence fence) {
@@ -1014,7 +1022,9 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   DEPTH_D(DestroyDescriptorSetLayout)(device1, set_layout, nullptr);
   ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_NULL_HANDLE, true);
   const auto repeated_ms = seal();
-  Check(repeated_ms.lease && valid, "a later clear does not displace a busier scene in the same recording");
+  Check(repeated_ms.lease && valid && prior_msaa_plane != last_msaa_plane
+            && prior_msaa_resolve != last_msaa_resolve && repeated_ms.buffer == std::bit_cast<uint64_t>(prior_msaa_plane),
+        "a later clear does not overwrite a busier scene in the same recording");
 #if defined(NR_NEXUS_DEV_CONTROL)
   Check(query(&probe.request, sizeof(probe)) && probe.attempts.count == 2 && probe.attempts.same_batch
             && probe.attempts.same_key && !probe.attempts.same_segment && probe.attempts.winner == 1
@@ -1050,6 +1060,9 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     execute(queue1);
     acquire(chain);
     const auto delayed = seal();
+    Check(delayed.lease && prior_msaa_plane == last_msaa_plane && prior_msaa_resolve == last_msaa_resolve
+              && delayed.buffer == std::bit_cast<uint64_t>(last_msaa_plane),
+          "a winning later snapshot in one recording reuses its own resolve and buffer");
     Check(delayed.lease && query(&probe.request, sizeof(probe)) && probe.attempts.count == 2
               && probe.attempts.same_batch && probe.attempts.same_key && !probe.attempts.same_segment
               && probe.attempts.first.total == first_draws && probe.attempts.second.total == 128
