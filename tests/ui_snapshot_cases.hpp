@@ -1901,11 +1901,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(profile::Snapshot() == baseline, "navigation and scrolling do not rewrite player settings");
       // Position focus on the real visible control for this targeted fixture;
       // activation, text entry, apply and cancellation all use physical sample A/B.
-      const auto focus_item = [&](const Item& item) {
+      const auto focus_item = [&](Item item) {
         pad::focus.requested.reset();
         ImGui::FocusWindow(item.window);
         ImGui::SetFocusID(item.id, item.window);
         frame(); frame();
+        if (nav_context->NavId != item.id) {
+          std::printf("text focus actual=%08x expected=%08x label=%s mode=%d focused=%d\n",
+                      nav_context->NavId, item.id, item.label.c_str(), pad::gamepad_mode, runtime::menu_host.focused);
+        }
         check(nav_context->NavId == item.id, "controller fixture focuses the selected real widget");
       };
       focus_item(find("open_presets"));
