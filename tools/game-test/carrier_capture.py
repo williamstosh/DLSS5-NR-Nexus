@@ -666,14 +666,18 @@ def status(output, mode):
     result["fg"]["settings"] = {k: v for k, v in state.get("settings", {}).items()
                                 if re.search("FG|VSync|Limiter|LimitFps|OutputFps", k, re.I)}
     result["observations"] = {}
-    for action, fields in (("status", ("video_sr", "present_sr", "sr", "driver")), ("hdr_status", ("hdr",))):
+    for action, fields in (("status", ("video_sr", "present_sr", "sr", "driver")),
+                           ("hdr_status", ("hdr",)), ("scene_feed", ("scene_feed",))):
         try:
-            reply = client.sr_output_marker(action)
+            reply = client.scene_feed("read") if action == "scene_feed" else client.sr_output_marker(action)
         except (TimeoutError, OSError) as error:
             result["observations"][action] = dict(ok=False, reason=str(error))
             continue
         result["observations"][action] = {k: reply.get(k) for k in ("ok", "code", "reason")}
         if reply.get("ok") is True:
+            if action == "scene_feed" and not isinstance(reply.get("scene_feed"), dict):
+                result["observations"][action].update(ok=False, reason="missing_scene_feed")
+                continue
             result.update({k: reply.get(k) for k in fields})
             if action == "status" and "settings" in reply:
                 result["sr_settings"] = reply["settings"]

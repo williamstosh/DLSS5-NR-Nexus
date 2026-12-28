@@ -476,7 +476,15 @@ class CaptureTests(unittest.TestCase):
                 dict(ok=True, video_sr=dict(accepted=4), present_sr=dict(accepted=7, carrier=carrier),
                      sr=dict(successes=5), driver=dict(available=True), settings=dict(NRDLSSSRGlobalRatio=6667)),
                 dict(ok=True, hdr=dict(accepted=12))]
+            scene = dict(requested=dict(NRUnifiedDLSSSR=0), outputs=[
+                dict(generation=3, sequence=91, consumers=dict(
+                    nr=dict(count=24, sequence=91, recent=True, motion="nvof", depth="game"),
+                    fg=dict(count=4, sequence=10, recent=False, motion="amd", depth="plane")))])
+            client.return_value.scene_feed.return_value = dict(ok=True, scene_feed=scene)
             result = capture.status(output, "required")
+            client.assert_called_once_with(20, 124, timeout=1)
+            self.assertEqual(result["scene_feed"], scene)
+            self.assertTrue(result["observations"]["scene_feed"]["ok"])
             self.assertTrue(result["available"])
             self.assertEqual((result["video_sr"]["accepted"], result["sr"]["successes"],
                               result["hdr"]["accepted"], result["driver"]["available"]), (4, 5, 12, True))
@@ -485,17 +493,40 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(result["present_sr"]["carrier"], carrier)
             self.assertEqual(result["fg"]["output_framerate"]["observed_multiplier"], 2.91)
             self.assertEqual([(name, args) for name, args, _ in client.return_value.method_calls], [
-                ("status", ()), ("sr_output_marker", ("status",)), ("sr_output_marker", ("hdr_status",))])
+                ("status", ()), ("sr_output_marker", ("status",)), ("sr_output_marker", ("hdr_status",)),
+                ("scene_feed", ("read",))])
             client.return_value.sr_output_marker.side_effect = [dict(ok=True, video_sr={"accepted": 3}), dict(ok=True)]
+            client.return_value.scene_feed.return_value = dict(ok=False, code="unknown_operation")
             legacy = capture.status(output, "required")
             self.assertEqual(legacy["video_sr"]["accepted"], 3)
             self.assertIsNone(legacy["present_sr"])
             self.assertNotIn("sr_settings", legacy)
+            self.assertNotIn("scene_feed", legacy)
+            self.assertEqual(legacy["observations"]["scene_feed"]["code"], "unknown_operation")
             client.return_value.status.side_effect = TimeoutError()
             self.assertFalse(capture.status(output, "optional")["available"])
             with self.assertRaises(TimeoutError):
                 capture.status(output, "required")
             client.return_value.status.side_effect = capture.ProtocolError()
+            with self.assertRaises(capture.ProtocolError):
+                capture.status(output, "optional")
+
+    def test_scene_feed_is_optional_and_preserves_process_checks(self):
+        output = dict(pid=20, created=124)
+        with patch.object(capture, "Client") as client:
+            self.assertIsNone(capture.status(output, "off"))
+            client.assert_not_called()
+            api = client.return_value
+            api.status.return_value = dict(ok=True, state=dict(available=True))
+            api.sr_output_marker.return_value = dict(ok=True)
+            api.scene_feed.side_effect = [TimeoutError("late"), dict(ok=True), capture.ProtocolError()]
+            for reason in ("late", "missing_scene_feed"):
+                result = capture.status(output, "required")
+                self.assertTrue(result["available"])
+                self.assertNotIn("scene_feed", result)
+                observation = result["observations"]["scene_feed"]
+                self.assertFalse(observation["ok"])
+                self.assertEqual(observation["reason"], reason)
             with self.assertRaises(capture.ProtocolError):
                 capture.status(output, "optional")
 

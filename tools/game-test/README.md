@@ -213,6 +213,8 @@ python tests/cross_api/source_idle.py <上一步输出目录>
 
 Steam 受保护采集可在 `bridge_deploy.ps1` 增加 `-DevControl -CaptureScript tools/game-test/carrier_capture.py -CaptureSeconds 60`。[carrier_capture.py](carrier_capture.py) 启动时要求剩余保护时长至少 25 秒，启动前预检要求本脚本的保护预算至少 30 秒，预热 30 个不同源帧后采集 10 秒，同步采集 DEV 状态、PresentMon 和 Reflex。这里的 60 秒是 runner 保护预算。只有同一轮 `capture-complete.json` 与采集器零退出码同时成立，才放行后续退出。
 
+**Carrier 场景数据。** Xonotic 和早期 API 的桥接测试指定 `-CaptureSeconds` 后也会自动调用同一采集器。查看 `carrier-capture/capture.json` 的 `dev_before.scene_feed` 和 `dev_after.scene_feed`。核对 `requested` 中的统一 SR 开关，再对照同一输出和代际的 `outputs[].consumers.nr`、`fg`、`sr` 的 `sequence`、`count`、`recent`、`motion` 和 `depth`。源端导出只说明已发送。两次只读快照可核查消费进展，不能推算区间内每种深度的占比或显示帧数。旧版不支持或超时可查同级 `observations.scene_feed`，缺测不按零次计。
+
 | 角色 | 必须核验的证据 |
 | --- | --- |
 | 游戏源端 | 实际 EXE、PID、创建时间、前台窗口、回调帧序号。`source_callback_fps` 是源回调速率，`retained_sources` 统计处理端接收的有效源帧 |
