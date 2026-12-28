@@ -67,6 +67,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .action = "floating-host", .language = language, .width = 1280.f, .font = 20.f});
       scenarios.push_back({.id = "gamepad-host" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
                            .action = "gamepad-host", .language = language, .width = 1280.f, .font = 20.f});
+      scenarios.push_back({.id = "gamepad-embedded" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+                           .action = "gamepad-host", .language = language, .width = 450.f, .font = 20.f});
+      scenarios.push_back({.id = "floating-host-violet" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+                           .action = "floating-host", .theme = ui::ThemeId::NEON_VIOLET, .language = language,
+                           .width = 1280.f, .font = 20.f});
       scenarios.push_back({.id = "layer-view" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS),
                            .action = "layer-view", .language = language, .width = language == 14 ? 450.f : 1080.f, .font = 20.f});
       scenarios.push_back({.id = "carrier-controls" + suffix, .action = "carrier-controls", .language = language,
@@ -1791,7 +1796,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto old_icons = pad::icon_style.load();
       const float old_width = panel_width, old_height = panel_height;
       const auto old_display = io.DisplaySize;
-      runtime::hud_overlay_open = runtime::floating_menu_open = false;
+      const bool embedded = scenario.id.starts_with("gamepad-embedded");
+      runtime::hud_overlay_open = embedded;
+      runtime::floating_menu_open = false;
       runtime::monitor_requested = false;
       runtime::menu_host = {};
       pad::state = {};
@@ -1800,9 +1807,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       pad::icon_style = scenario.language == 14 ? 2u : 1u;
       pad::gamepad_mode = false;
       const auto baseline = profile::Snapshot();
-      floating_menu_fixture = true;
-      embedded_menu_fixture = false;
-      panel_width = 1280.f;
+      floating_menu_fixture = !embedded;
+      embedded_menu_fixture = embedded;
+      panel_width = embedded ? 450.f : 1280.f;
       panel_height = 800.f;
       io.DisplaySize = ImVec2(panel_width, panel_height);
       // The real product consumes a physical input sample. This fixture feeds
@@ -1814,11 +1821,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         controller_fixture->buttons = 0;
         frame(); frame();
       };
-      frame(); frame();
-      press(pad::kDefaultChord);
-      check(runtime::floating_menu_open && pad::gamepad_mode
-                && runtime::menu_host.drawn == runtime::MenuHostState::Surface::FLOATING,
-            "real gamepad chord opens floating Nexus without the ReShade overlay");
+      if (embedded) {
+        // The ReShade host supplies its initially focused Add-ons surface.
+        ImGui::SetNextWindowFocus();
+        frame(); frame();
+        check(runtime::menu_host.drawn == runtime::MenuHostState::Surface::EMBEDDED
+                  && runtime::menu_host.focused && !runtime::floating_menu_open,
+              "the real narrow embedded surface has control before controller navigation");
+      } else {
+        frame(); frame();
+        press(pad::kDefaultChord);
+        check(runtime::floating_menu_open && pad::gamepad_mode
+                  && runtime::menu_host.drawn == runtime::MenuHostState::Surface::FLOATING,
+              "real gamepad chord opens floating Nexus without the ReShade overlay");
+      }
       press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
       if (runtime::ui_menu_page != static_cast<int>(Page::NEURAL_RENDERING)) {
         std::printf("controller page=%d mode=%d focused=%d nav=%08x\n", runtime::ui_menu_page,
@@ -1860,18 +1876,21 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       for (int n = 0; n < 24; ++n) frame();
       controller_fixture->ry = 0.f;
       frame(); frame();
-      check(content->Scroll.y >= scroll_before && content->Scroll.y <= content->ScrollMax.y,
-            "the right stick scrolls the actual content without leaving its bounds");
+      check(content->Scroll.y >= scroll_before && content->Scroll.y <= content->ScrollMax.y
+                && (content->ScrollMax.y <= scroll_before + 1.f || content->Scroll.y > scroll_before),
+            "the right stick actually moves scrollable content without leaving its bounds");
       if (nav_context->NavWindow == content && content->Scroll.y > scroll_before) {
         const auto active = nav_context->NavWindow->NavRectRel[nav_context->NavLayer];
         check(active.Min.y + content->Pos.y >= content->InnerClipRect.Min.y - 1.f
                   && active.Max.y + content->Pos.y <= content->InnerClipRect.Max.y + 1.f,
               "right-stick scrolling retains a visible actual focus target");
       }
-      press(XINPUT_GAMEPAD_B);
-      check(!runtime::floating_menu_open, "B closes the last focused menu surface");
-      press(pad::kDefaultChord);
-      check(runtime::floating_menu_open, "controller chord reopens without a mouse");
+      if (!embedded) {
+        press(XINPUT_GAMEPAD_B);
+        check(!runtime::floating_menu_open, "B closes the last focused menu surface");
+        press(pad::kDefaultChord);
+        check(runtime::floating_menu_open, "controller chord reopens without a mouse");
+      }
       const auto navigate = [&](Page page) {
         const auto current = static_cast<Page>(runtime::ui_menu_page);
         const int steps = (ui::menu_navigation::PagePosition(page) - ui::menu_navigation::PagePosition(current) + 6) % 6;
