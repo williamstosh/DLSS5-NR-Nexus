@@ -56,7 +56,7 @@ inline bool OriginalPlane(reshade::api::device* api, const owner::ComputeShadow&
   const auto desc = api->get_resource_desc(handle);
   if (desc.type != resource_type::texture_2d || desc.texture.samples != 1 || desc.texture.depth_or_layers != 1
       || desc.texture.levels != 1 || ((desc.usage & resource_usage::copy_source) == 0
-          && !(kind == Input::DEPTH && view && layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+          && (desc.usage & resource_usage::shader_resource) == 0)
       || !nexus::SubrectFits(sdk.x, sdk.y, width, height, desc.texture.width, desc.texture.height)) return false;
   if (view) {
     const resource_view id{reinterpret_cast<uint64_t>(view)};
@@ -67,7 +67,8 @@ inline bool OriginalPlane(reshade::api::device* api, const owner::ComputeShadow&
     if (actual.type != resource_view_type::texture_2d || actual.texture.first_level || actual.texture.first_layer
         || NativeFormat(actual.format) != format) return false;
   }
-  if (!Accepts(kind, format) || NativeFormat(desc.texture.format) != format
+  const bool readable = kind == Input::MOTION ? owner::SdkMotionFormat(format) : Accepts(kind, format);
+  if (!readable || NativeFormat(desc.texture.format) != format
       || (sdk.format != VK_FORMAT_UNDEFINED && sdk.format != format)) return false;
   const auto state = shadow.image_states.find(handle.handle);
   const auto aspects = (format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT
@@ -130,7 +131,7 @@ inline provider_activity::FinishVk PrepareOriginalGuides(const FrameVk& frame, c
   if (!current.received) return {};
   const bool jitter = std::isfinite(input.jitterX) && std::isfinite(input.jitterY);
   NVSDK_NGX_ImageViewInfo_VK motion{}, depth{};
-  const bool want_motion = input.motion != color.image && !input.reset && !nexus::PreferEstimatedMotion()
+  const bool want_motion = input.motion != color.image && !nexus::PreferEstimatedMotion()
       && (!input.motionJittered || jitter) && game_inputs::UsableScale(input.motionScaleX, input.motionScaleY)
       && OriginalPlane(api, *shadow, frame.motion, input.motion, input.motionView, input.motionFormat, input.motionLayout,
                        Input::MOTION, input.motionWidth, input.motionHeight, motion);

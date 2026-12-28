@@ -330,6 +330,7 @@ inline PresentNativeRecording* TrackSrWrite(const PresentSrTarget& target, resha
     reuse = recordings.emplace(recordings.end(), std::make_shared<PresentNativeRecording>());
   }
   auto& record = **reuse;
+  record.ReleaseViews();
   record.api = api;
   record.acquire = slot->acquire_id;
   record.intermediate = !target.slot;
@@ -410,21 +411,31 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
         && state->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
         && (state->aspects & subresource.aspectMask) == subresource.aspectMask
         && (ControlMaskDepthFormat(input->Format) || input->Format == VK_FORMAT_R16_UNORM);
-    // Another recording may have prepared the exact sampled depth view
-    // just consumed by NGX. Reuse it without guessing a transfer layout.
-    const bool sdk_depth = !state && (subresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
-    const bool sample_depth = index == 1 && (sampled_only || sdk_depth) && input->ImageView
+    // NGX can read a view prepared by another recording. FFX also hands
+    // over plain images, and can leave its incoming SRVs in GENERAL.
+    const bool sdk_depth = !state && input->ImageView && (subresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    const bool wide = input->Format == VK_FORMAT_R16G16B16A16_SFLOAT || input->Format == VK_FORMAT_R32G32B32A32_SFLOAT;
+    const bool general = state && state->layout == VK_IMAGE_LAYOUT_GENERAL;
+    const bool sample_motion = index == 0 && !attachment && subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT
+        && SdkMotionFormat(input->Format) && (!transferable || !state || wide)
+        && ((!state && input->ImageView) || (state && (state->aspects & VK_IMAGE_ASPECT_COLOR_BIT)
+            && (general || state->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)));
+    const bool sample_general_depth = index == 1 && general && !transferable && !attachment
+        && (subresource.aspectMask & state->aspects) == subresource.aspectMask
+        && input->Format != VK_FORMAT_D24_UNORM_S8_UINT && input->Format != VK_FORMAT_D32_SFLOAT_S8_UINT
+        && (ControlMaskDepthFormat(input->Format) || input->Format == VK_FORMAT_R16_UNORM);
+    const bool sample = (sample_motion || (index == 1 && (sampled_only || sdk_depth || sample_general_depth)))
         && desc.type == resource_type::texture_2d && desc.texture.samples == 1
         && (desc.usage & resource_usage::shader_resource) != 0
         && state_restore.load(std::memory_order_relaxed) != 0 && owner->sr_depth.Ensure(api);
-    if (!sample_depth && (!state || !transferable)) return vulkan_backend::NativeGuidePlane{};
+    if (!sample && (!state || !transferable)) return vulkan_backend::NativeGuidePlane{};
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     uint32_t bytes = 0;
     VkImageAspectFlags copy_aspects = subresource.aspectMask;
     uint32_t pitch_alignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-    if (sample_depth) {
-      format = DXGI_FORMAT_R32_FLOAT;
-      bytes = 4;
+    if (sample) {
+      format = sample_motion ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R32_FLOAT;
+      bytes = sample_motion ? 8u : 4u;
     } else if (index == 0 && subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
       switch (input->Format) {
         case VK_FORMAT_R16G16_SFLOAT: format = DXGI_FORMAT_R16G16_FLOAT; bytes = 4; break;
@@ -433,6 +444,7 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
           if (attachment) { format = DXGI_FORMAT_R16G16B16A16_SNORM; bytes = 8; }
           break;
         case VK_FORMAT_R16G16_SNORM: format = DXGI_FORMAT_R16G16_SNORM; bytes = 4; break;
+        case VK_FORMAT_R16G16_UNORM: format = DXGI_FORMAT_R16G16_UNORM; bytes = 4; break;
         default: break;
       }
     } else if (index == 1 && input->Format == VK_FORMAT_D24_UNORM_S8_UINT) {
@@ -466,10 +478,10 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
     const uint64_t required = uint64_t{pitch} * height;
     auto& memory = record.buffers[index];
     if (memory.handle == 0 || record.capacity[index] < required
-        || (sample_depth && (api->get_resource_desc(memory).usage & resource_usage::unordered_access) == 0)) {
+        || (sample && (api->get_resource_desc(memory).usage & resource_usage::unordered_access) == 0)) {
       reshade::api::resource replacement;
       resource_desc allocation(required, memory_heap::gpu_only, resource_usage::copy_source | resource_usage::copy_dest);
-      if (sample_depth || (index == 1 && owner->mfg)) {
+      if (sample || (index == 1 && owner->mfg)) {
         allocation.usage |= resource_usage::unordered_access;
         allocation.buffer.stride = sizeof(float);
       }
@@ -481,24 +493,41 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
       record.capacity[index] = required;
     }
     const auto buffer = reinterpret_cast<VkBuffer>(memory.handle);
-    if (sample_depth) {
+    if (sample) {
       const auto& sampler = owner->sr_depth;
-      const resource_view sampled{reinterpret_cast<uint64_t>(input->ImageView)};
+      resource_view sampled{reinterpret_cast<uint64_t>(input->ImageView)};
+      if (!sampled.handle) {
+        const resource_view_desc view(desc.texture.format, subresource.baseMipLevel, 1, subresource.baseArrayLayer, 1);
+        if (!api->create_resource_view(image, resource_usage::shader_resource, view, &sampled)) return vulkan_backend::NativeGuidePlane{};
+        record.owned_views[index] = sampled;
+      }
       const buffer_range destination{memory, 0, required};
-      const uint32_t constants[]{x, y, width, height, pitch / bytes};
+      const uint32_t constants[]{x, y, width, height, pitch / 4u, bytes / 4u};
+      VkImageMemoryBarrier readable{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+          .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .image = input->Image, .subresourceRange = subresource};
       const VkBufferMemoryBarrier writable{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
           .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
           .buffer = buffer, .size = required};
       barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-          0, nullptr, 1, &writable, 0, nullptr);
+          0, nullptr, 1, &writable, general ? 1u : 0u, general ? &readable : nullptr);
       list->bind_pipeline(pipeline_stage::all_compute, sampler.program);
       list->push_descriptors(shader_stage::all_compute, sampler.layout, 0,
           {{}, 0, 0, 1, descriptor_type::texture_shader_resource_view, &sampled});
       list->push_descriptors(shader_stage::all_compute, sampler.layout, 0,
           {{}, 1, 0, 1, descriptor_type::shader_storage_buffer, &destination});
-      list->push_constants(shader_stage::all_compute, sampler.layout, 1, 0, 5, constants);
+      list->push_constants(shader_stage::all_compute, sampler.layout, 1, 0, 6, constants);
       list->dispatch((width + 15u) / 16u, (height + 15u) / 16u, 1);
+      if (general) {
+        std::swap(readable.oldLayout, readable.newLayout);
+        readable.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        readable.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                0, nullptr, 0, nullptr, 1, &readable);
+      }
       RestoreComputeState(list);
       return vulkan_backend::NativeGuidePlane{.buffer = buffer, .format = format, .extent = {width, height},
           .row_bytes = pitch, .pixel_bytes = bytes};

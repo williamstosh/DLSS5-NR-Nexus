@@ -1800,6 +1800,12 @@ inline bool PresentNrRequested() noexcept {
   return plan.valid && plan.At(stage_plan::Stage::PRESENT).count != 0;
 }
 
+inline bool SdkMotionFormat(VkFormat format) noexcept {
+  return format == VK_FORMAT_R16G16_SFLOAT || format == VK_FORMAT_R32G32_SFLOAT
+      || format == VK_FORMAT_R16G16_SNORM || format == VK_FORMAT_R16G16_UNORM
+      || format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R32G32B32A32_SFLOAT;
+}
+
 inline bool WantsPresentNrGuides() noexcept {
   return temporal_vulkan_present_ready.load(std::memory_order_relaxed) && PresentNrRequested();
 }
@@ -3839,12 +3845,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const bool spatial_requested = nr_foveated_enabled.load(std::memory_order_relaxed) && !input.vulkan_present_route;
   const bool jittered = (feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
   const auto jitter = (spatial_requested || jittered ? read_jitter() : std::nullopt);
-  const bool motion_format = motion_info.Format == VK_FORMAT_R16G16_SFLOAT
-      || motion_info.Format == VK_FORMAT_R32G32_SFLOAT
-      || motion_info.Format == VK_FORMAT_R16G16_SNORM
-      || motion_info.Format == VK_FORMAT_R16G16_UNORM
-      || motion_info.Format == VK_FORMAT_R16G16B16A16_SFLOAT
-      || motion_info.Format == VK_FORMAT_R32G32B32A32_SFLOAT;
+  const bool motion_format = SdkMotionFormat(motion_info.Format);
   const auto* shadow = cmd->get_private_data<ComputeShadow>();
   const auto current_view = [&](const NVSDK_NGX_ImageViewInfo_VK& view) {
     const auto& range = view.SubresourceRange;

@@ -2291,6 +2291,36 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
               "a depth-only layout permits sampling a D24S8 copy source without transitioning stencil");
         read_sample(plane.buffer);
       }
+      // FFX can supply only the image. A sampled motion target need not be
+      // a transfer source, and its incoming GENERAL layout belongs to FFX.
+      resource velocity{};
+      resource_view velocity_view{};
+      const auto writable = resource_usage::unordered_access;
+      Check(device.create_resource({extent.width, extent.height, 1, 1, format::r32g32_float, 1,
+                memory_heap::gpu_only, sampled | clear | writable}, nullptr, resource_usage::undefined, &velocity)
+                && device.create_resource_view(velocity, sampled, resource_view_desc(format::r32g32_float), &velocity_view),
+            "create sampled game motion without transfer source usage");
+      const auto initial = resource_usage::undefined;
+      const float expected_motion[]{.375f, -.625f, 0.f, 0.f};
+      list.barrier(1, &velocity, &initial, &clear);
+      list.clear_unordered_access_view_float(velocity_view, expected_motion, 0, nullptr);
+      list.barrier(1, &velocity, &clear, &writable);
+      auto motion_resource = addon::vk::ImageResource(velocity_view, velocity, extent.width, extent.height, false, VK_FORMAT_R32G32_SFLOAT);
+      auto& mv = motion_resource.Resource.ImageViewInfo;
+      mv.ImageView = VK_NULL_HANDLE;
+      const auto sampled_motion = snapshot(&mv, 0, 1, 1, render.width, render.height, VK_IMAGE_LAYOUT_GENERAL);
+      Check(sampled_motion.buffer && sampled_motion.format == DXGI_FORMAT_R32G32_FLOAT && scratch.owned_views[0].handle,
+            "the same SDK recording owns the image-only motion view");
+      const VkBufferMemoryBarrier readable_motion{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .buffer = sampled_motion.buffer, .size = sizeof(float) * 2};
+      barrier(context.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              0, 0, nullptr, 1, &readable_motion, 0, nullptr);
+      const VkBufferCopy motion_sample{.dstOffset = sample_count * sizeof(float), .size = sizeof(float) * 2};
+      context.DeviceProc<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(
+          context.command_buffer, sampled_motion.buffer, output.buffer, 1, &motion_sample);
+      list.barrier(1, &velocity, &writable, &sampled);
       const VkMemoryBarrier host{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
           .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
       barrier(context.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -2300,6 +2330,11 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
         Check(std::abs(static_cast<const float*>(output_bytes_cpu)[i] - depth_value.depth) < 1e-5f,
               "GPU snapshot contains the SDK depth sample");
       }
+      Check(std::memcmp(static_cast<const float*>(output_bytes_cpu) + sample_count, expected_motion, sizeof(float) * 2) == 0,
+            "GPU snapshot retains signed XY from sampled SDK motion");
+      scratch.ReleaseViews();
+      device.destroy_resource_view(velocity_view);
+      device.destroy_resource(velocity);
     }
     const auto identity = vk_test::ApiHandle(mock.game_output);
     window.timeline.Observe({.output = {identity, vk_test::ApiHandle(context.device), 0, 1},
@@ -3957,7 +3992,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           addon::hooks_enabled = hooks;
           return finish;
         };
-        enum class FieldCase { PAIR, NO_SCALE, NO_MOTION, NO_DEPTH, BAD_JITTER, NOT_JITTERED, FG_ONLY, TWO_OUTPUTS };
+        enum class FieldCase { PAIR, RESET, NO_SCALE, NO_MOTION, NO_DEPTH, BAD_JITTER, NOT_JITTERED, FG_ONLY, TWO_OUTPUTS };
         struct SdkCase { bool success, intermediate, xess = false; FieldCase fields = FieldCase::PAIR; };
         addon::vk::PresentTexture padded(&device, {width + 8, height + 8}, format::r8g8b8a8_unorm, true);
         const auto prior_lite = addon::lite_automatic_requested.load();
@@ -3966,7 +4001,8 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         const auto prior_follow = addon::nr_follow_input_res.load();
         for (const auto [success, intermediate, xess, fields] : {SdkCase{false, false}, SdkCase{true, false},
             SdkCase{true, false, false, FieldCase::FG_ONLY}, SdkCase{true, true, false, FieldCase::FG_ONLY},
-            SdkCase{false, true}, SdkCase{true, true}, SdkCase{true, true, false, FieldCase::NO_SCALE},
+            SdkCase{false, true}, SdkCase{true, true}, SdkCase{true, true, false, FieldCase::RESET},
+            SdkCase{true, true, false, FieldCase::NO_SCALE},
             SdkCase{true, true, false, FieldCase::NO_MOTION}, SdkCase{true, true, false, FieldCase::NO_DEPTH},
             SdkCase{true, true, false, FieldCase::BAD_JITTER}, SdkCase{true, true, false, FieldCase::NOT_JITTERED},
             SdkCase{true, true, false, FieldCase::TWO_OUTPUTS}, SdkCase{true, true, true}}) {
@@ -4064,6 +4100,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           auto alias = inputs;
           alias.depth.image = alias.motion.image = vk_test::ApiHandle(fallback.output.image);
           Check(!prepare(alias), "the destination cannot supply either input");
+          if (fields == FieldCase::RESET) request.reset = true;
           if (fields == FieldCase::NO_SCALE) request.motionScaleX = 0.f;
           if (fields == FieldCase::NO_MOTION) {
             request.motion = {};
@@ -4187,6 +4224,10 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           }
           bool exact = false;
           const auto guides = addon::vk::SubmittedPresentGuides(transferred, exact);
+          if (fields == FieldCase::RESET) {
+            Check(guides.game_reset && guides.HasMotion() && guides.depth.buffer,
+                  "an SDK reset invalidates history while preserving this frame's motion and depth");
+          }
           const bool has_motion = success && fields != FieldCase::NO_SCALE && fields != FieldCase::NO_MOTION
               && fields != FieldCase::BAD_JITTER;
           const bool has_depth = success && fields != FieldCase::NO_DEPTH;

@@ -67,7 +67,7 @@ struct PresentDepthSampler {
     pipeline_layout_param params[2];
     params[0].type = pipeline_layout_param_type::push_descriptors_with_ranges;
     params[0].descriptor_table = {2, bindings};
-    params[1] = constant_range{0, 0, 0, 5, shader_stage::all_compute};
+    params[1] = constant_range{0, 0, 0, 6, shader_stage::all_compute};
     if (!device->create_pipeline_layout(2, params, &layout)) return false;
     shader_desc shader{std::data(__vk_sr_depth), std::size(__vk_sr_depth), "main"};
     const pipeline_subobject subobject{pipeline_subobject_type::compute_shader, 1, &shader};
@@ -112,6 +112,7 @@ struct PresentNativeRecording {
   VkImage prefix_color = VK_NULL_HANDLE;
   std::shared_ptr<std::atomic_bool> prefix_color_live;
   std::array<reshade::api::resource, 2> buffers{};
+  std::array<reshade::api::resource_view, 2> owned_views{};
   std::array<uint64_t, 2> capacity{};
   vulkan_backend::NativeGuides guides;
   uint64_t discovery_generation = 0;
@@ -140,7 +141,14 @@ struct PresentNativeRecording {
     return guides;
   }
 
+  void ReleaseViews() noexcept {
+    for (auto& view : owned_views) {
+      if (view.handle) api->destroy_resource_view(std::exchange(view, {}));
+    }
+  }
+
   ~PresentNativeRecording() {
+    ReleaseViews();
     for (const auto buffer : buffers) {
       if (buffer.handle != 0) {
         api->destroy_resource(buffer);
@@ -234,7 +242,7 @@ inline const PresentNativeRecording* SubmittedSrOutput(const PresentSlot& slot) 
 // write to the same output does not overwrite earlier private buffers.
 inline vulkan_backend::NativeGuides SubmittedOutputGuides(const PresentSlot& slot, const PresentNativeRecording& output) {
   auto native = output.SubmittedGuides();
-  if (native.HasMotion() && native.depth.buffer) return native;
+  // Reset applies to this output even when a later pass supplies both fields.
   const auto last = output.proof->latest.load(std::memory_order_acquire);
   uint64_t motion = native.HasMotion() ? last : 0;
   uint64_t depth = native.depth.buffer ? last : 0;
