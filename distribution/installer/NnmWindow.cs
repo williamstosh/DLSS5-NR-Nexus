@@ -417,7 +417,14 @@ namespace NexusSetup
             bool completed=false;lastError="";busy=true;if(inventoryCancel!=null)inventoryCancel.Cancel();cancel=new CancellationTokenSource();int n=++generation;cancelButton.Visibility=Visibility.Visible;ShowSelection();
             try{
                 NnmInstallResult result=await Task.Run(()=>operation=="Launch"?service.Launch(approved,p=>Progress(n,p),cancel.Token):service.Execute(approved,operation,p=>Progress(n,p),cancel.Token));
-                if(!result.Success)Error(operation,result.Reason??result.Status);else {completed=true;activity.Text=T(result.Status??"Ready");}
+                if(result.Status=="NeedsConfirmation"){
+                    string detail=T("This add-on directory may be shared with other games. Continue?")+"\n"+Value(result.Raw,"addonDir")+"\n"+Value(result.Raw,"config");
+                    string shared=Value(result.Raw,"token");
+                    if(!String.IsNullOrEmpty(shared)&&MessageBox.Show(this,detail,T("Confirm"),MessageBoxButton.OKCancel,MessageBoxImage.Question,MessageBoxResult.Cancel)==MessageBoxResult.OK)
+                        result=await Task.Run(()=>service.Execute(approved,operation,p=>Progress(n,p),cancel.Token,shared));
+                    else result=null;
+                }
+                if(result==null)activity.Text=T("Cancel");else if(!result.Success)Error(operation,result.Reason??result.Status);else {completed=true;activity.Text=T(result.Status??"Ready");}
             }catch(OperationCanceledException){activity.Text=T("Cancel");}catch(Exception ex){Error(operation,ex.Message);}
             finally{busy=false;cancelButton.Visibility=Visibility.Collapsed;progress.Visibility=Visibility.Collapsed;} await RefreshPlan(false); if(!completed&&!String.IsNullOrWhiteSpace(lastError))activity.Text=T("Error")+": "+lastError;else if(completed&&operation=="Launch")activity.Text=T("Launched");else if(completed&&operation=="Uninstall")activity.Text=T("Not installed"); if(completed&&(operation=="Install"||operation=="Update"))await ReviewPendingConfig();
         }

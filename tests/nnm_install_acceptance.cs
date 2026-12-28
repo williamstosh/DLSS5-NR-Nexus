@@ -98,10 +98,29 @@ namespace NexusSetup {
                 var removed=manager.Execute(existing,"Uninstall");Check(removed.Success&&removed.Status=="NotInstalled"&&removed.Plan.State=="NeedsChoice","uninstall success despite renewed renderer choice");
                 Check(Equal(ambiguousBefore,Snapshot(ambiguousDir)),"delayed import preimage restored");
         }
+        static void TestSharedAndOffline(NnmInstallService manager,string[] args){
+            string dir=Path.Combine(args[1],"native"),exe=Path.Combine(dir,"game.exe"),shared=Path.Combine(args[1],"shared-addons");
+            Directory.CreateDirectory(shared);
+            string ini=Path.Combine(dir,"ReShade.ini");File.WriteAllText(ini,"[ADDON]\r\nAddonPath=..\\shared-addons\r\n");
+            var original=Snapshot(dir);var originalShared=Snapshot(shared);
+            var preview=manager.Plan(exe,version);Check(preview.State=="NotInstalled","shared original plan");
+            var first=manager.Execute(preview,"Install");Check(!first.Success&&first.Status=="NeedsConfirmation"&&first.Raw.Str("addonDir")==shared&&first.Raw.Str("token").Length==64,"real shared path preview/token: "+first.Reason);
+            Check(Equal(original,Snapshot(dir))&&Equal(originalShared,Snapshot(shared)),"no approval leaves all actual files unchanged");
+            var wrong=manager.Execute(preview,"Install",null,CancellationToken.None,new string('0',64));Check(!wrong.Success&&wrong.Status=="PlanChanged"&&Equal(original,Snapshot(dir))&&Equal(originalShared,Snapshot(shared)),"wrong shared preview token leaves files unchanged");
+            var accepted=manager.Execute(preview,"Install",null,CancellationToken.None,first.Raw.Str("token"));Check(accepted.Success&&File.Exists(Path.Combine(shared,"renodx-dlss5.addon64")),"exact shared token permits actual native installation: "+accepted.Reason);
+            string empty=Path.Combine(args[1],"empty-offline");Directory.CreateDirectory(empty);
+            var restarted=new NnmInstallService(args[0],args[1],args[2],true,empty);
+            var status=restarted.Status(exe);Check(status.Success&&status.Status=="Installed"&&status.Plan.InstalledVersion==version,"offline restart retains actual installed identity: "+status.Status+" "+status.Reason);
+            var plan=restarted.Plan(exe);Check(plan.State=="Installed"&&plan.Version==version,"offline owner plan with newer installed version unsupported by metadata");
+            var missing=restarted.Plan(exe,"99.0.0");Check(missing.State=="Installed"&&missing.Version==version&&missing.Release==null&&!String.IsNullOrEmpty(missing.Reason),"explicit missing version preserves actual owner operations with error detail");
+            var remove=restarted.Execute(missing,"Uninstall");Check(remove.Success&&remove.Status=="NotInstalled","offline uninstall from actual owner: "+remove.Reason);
+            Check(Equal(original,Snapshot(dir))&&Equal(originalShared,Snapshot(shared)),"shared game and outside destination restored byte-identically");
+        }
         static int Main(string[] args) {
             try {
                 if(args.Length>6)version=args[6];
                 var manager=new NnmInstallService(args[0],args[1],args[2],args[4]=="1",args[3]);
+                if(args.Length>7&&args[7]=="1"){TestSharedAndOffline(manager,args);Console.WriteLine("PASSED "+tests);return 0;}
                 if(args.Length>5&&args[5]=="1"){TestAmbiguous(manager,args);Console.WriteLine("PASSED "+tests);return 0;}
                 Test(manager,Path.Combine(args[1],"native","game.exe"),true);
                 Test(manager,Path.Combine(args[1],"bridge","game.exe"),false);

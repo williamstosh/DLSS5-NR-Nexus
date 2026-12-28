@@ -15,7 +15,7 @@ namespace NexusSetup {
  internal long RequiredBytes;
  internal List<NnmAssetPlan> Assets=new List<NnmAssetPlan>();
  internal IDictionary<string,object> Raw=new Dictionary<string,object>();
- internal string RequestedApi,GraphicsRoute,InstalledVersion;
+ internal string RequestedApi,GraphicsRoute,InstalledVersion,OwnerConfirmation;
  internal bool Native,NeedsHost;
  internal NnmRelease Release;
  internal NnmAsset Converter;
@@ -89,31 +89,40 @@ namespace NexusSetup {
  else if(bs=="External"||ns=="External"){p.State="External";p.Reason="Existing unmanaged Nexus files.";}}
  if(p.Native&&!new[]{"RhiManaged","Conflict","Unsupported","External","Pending"}.Contains(p.State)){var host=Run(true,NativeArgs("HostPlan",exe,p.Route=="NativeVulkan"?"Vulkan":"DX",null),progress,ct);p.Raw["hostPlan"]=host;if(host.Str("status")!="Ready"){p.State="Conflict";p.Reason=host.Str("reason");}p.Startup=Or(host.Str("startup"),p.Startup);p.NeedsHost=Same(host.Obj("host").Str("action"),"Install");}
  var c=g.Obj("asset");if(g.Str("action")=="install"&&c!=null)p.Converter=new NnmAsset(c.Str("name"),c.Str("version"),c.Str("url"),c.Str("sha256"),Long(c.Str("bytes")));
- p.Raw["installedVersion"]=p.InstalledVersion; p.Confirmation=NnmAssets.HashText(String.Join("|",new[]{b.Str("targetToken"),n.Str("targetToken"),p.Raw.Obj("hostPlan").Str("targetToken"),p.State,p.Route,p.InstalledVersion,p.EffectiveApi}));return p;
+ p.Raw["installedVersion"]=p.InstalledVersion; p.Confirmation=NnmAssets.HashText(String.Join("|",new[]{b.Str("targetToken"),n.Str("targetToken"),p.Raw.Obj("hostPlan").Str("targetToken"),p.State,p.Route,p.InstalledVersion,p.EffectiveApi}));p.OwnerConfirmation=p.Confirmation;return p;
  }
  internal NnmInstallResult Status(string exe,Action<NnmInstallProgress> progress=null,CancellationToken cancellation=default(CancellationToken)){
- try{var p=Inspect(exe,"Auto",null,progress,cancellation);if(p.State=="Installed"){lock(gate){p.Release=assets.Release(null,cancellation);}p.Version=p.Release.Version;if(Newer(p.Version,p.InstalledVersion))p.State="UpdateAvailable";}return Result(p,true,p.State,p.Reason,p.Raw);}catch(Exception e){return Result(null,false,"Error",e.Message,null);}}
+ try{var p=Inspect(exe,"Auto",null,progress,cancellation);if(p.State=="Installed"){lock(gate){p.Release=assets.Release(null,cancellation);}p.Version=p.Release.Version;if(Newer(p.Version,p.InstalledVersion))p.State="UpdateAvailable";else if(Newer(p.InstalledVersion,p.Version))p.Version=p.InstalledVersion;}return Result(p,true,p.State,p.Reason,p.Raw);}catch(Exception e){return Result(null,false,"Error",e.Message,null);}}
  internal NnmInstallPlan Plan(string exe,string version=null,string api="Auto",string graphicsRoute=null,Action<NnmInstallProgress> progress=null,CancellationToken cancellation=default(CancellationToken)){
- var p=Inspect(exe,api,graphicsRoute,progress,cancellation);lock(gate){p.Release=assets.Release(version,cancellation);}p.Version=p.Release.Version;
+  var p=Inspect(exe,api,graphicsRoute,progress,cancellation);
+ bool latest=String.IsNullOrWhiteSpace(version)||Same(version,"latest");
+ if(p.State=="Pending"){p.Version=p.InstalledVersion;return p;}
+ try{lock(gate){p.Release=assets.Release(version,cancellation);}}
+ catch(OperationCanceledException){throw;}
+ catch(Exception e){if(!(p.State=="Installed"||p.State=="Incomplete"))throw;p.Version=p.InstalledVersion;p.Reason=e.Message;return p;}
+ p.Version=p.Release.Version;
+ if(latest&&Newer(p.InstalledVersion,p.Version)&&(p.State=="Installed"||p.State=="Incomplete")){
+     p.Version=p.InstalledVersion;p.Release=null;p.Reason="No verified release metadata for this installed version.";return p;
+ }
  if(p.State=="Installed"&&(Newer(p.Version,p.InstalledVersion)||(!String.IsNullOrWhiteSpace(version)&&!Same(version,"latest")&&!Same(p.InstalledVersion,p.Version))))p.State="UpdateAvailable";
  if(new[]{"NotInstalled","Incomplete","UpdateAvailable"}.Contains(p.State)){Asset(p,p.Release.Manifest);Asset(p,assets.ChooseBase(p.Release,!p.Native));if(!p.Native)Asset(p,p.Release.Bridge);if(p.NeedsHost||!p.Native)Asset(p,NnmAssets.Official);Asset(p,p.Converter);p.RequiredBytes=p.Assets.Sum(a=>a.DownloadBytes);}
  p.Confirmation=NnmAssets.HashText(p.Confirmation+"|"+p.Release.Identity);return p;
  }
  static NnmInstallResult Result(NnmInstallPlan p,bool success,string status,string reason,IDictionary<string,object> raw){return new NnmInstallResult{Plan=p,Success=success,Status=status,Reason=reason,Raw=raw??new Dictionary<string,object>()};}
- internal NnmInstallResult Execute(NnmInstallPlan plan,string operation,Action<NnmInstallProgress> progress=null,CancellationToken cancellation=default(CancellationToken)){
+ internal NnmInstallResult Execute(NnmInstallPlan plan,string operation,Action<NnmInstallProgress> progress=null,CancellationToken cancellation=default(CancellationToken),string sharedToken=null){
  try{if(plan==null)throw new ArgumentNullException("plan");bool install=Same(operation,"Install")||Same(operation,"Update"),recover=Same(operation,"Recover"),uninstall=Same(operation,"Uninstall");if(!install&&!recover&&!uninstall)throw new ArgumentException("Unknown operation.");
- var p=Plan(plan.Exe,plan.Version,plan.RequestedApi,plan.GraphicsRoute,progress,cancellation);
- if(p.Confirmation!=plan.Confirmation)return Result(p,false,"PlanChanged","Review changed installation state.",p.Raw);
+ var p=install?Plan(plan.Exe,plan.Version,plan.RequestedApi,plan.GraphicsRoute,progress,cancellation):Inspect(plan.Exe,plan.RequestedApi,plan.GraphicsRoute,progress,cancellation);
+ if((install?p.Confirmation!=plan.Confirmation:p.OwnerConfirmation!=plan.OwnerConfirmation))return Result(p,false,"PlanChanged","Review changed installation state.",p.Raw);
  if(new[]{"RhiManaged","External","Conflict","NeedsChoice","Unsupported"}.Contains(p.State))return Result(p,false,p.State,p.Reason,p.Raw);
  if(p.State=="Pending"&&!recover)return Result(p,false,"Pending","Recover this installation first.",p.Raw);
  if(install&&p.State=="Installed"||uninstall&&p.State=="NotInstalled"||recover&&p.State!="Pending")return Result(p,true,p.State,"No change needed.",p.Raw);
  string package=null,setup=null,archive=null;
- if(install){package=assets.PreparePackage(p.Release,!p.Native,EnsureEngine(),progress,cancellation);if(p.NeedsHost||!p.Native)setup=assets.Acquire(NnmAssets.Official,progress,cancellation);if(p.Converter!=null)archive=assets.Acquire(p.Converter,progress,cancellation);}
- var confirmed=Plan(plan.Exe,plan.Version,plan.RequestedApi,plan.GraphicsRoute,progress,cancellation);if(confirmed.Confirmation!=plan.Confirmation)return Result(confirmed,false,"PlanChanged","Game changed during preparation.",confirmed.Raw);
+ if(install){if(p.Release==null)return Result(p,false,"Error","No verified release metadata for this installed version.",p.Raw);package=assets.PreparePackage(p.Release,!p.Native,EnsureEngine(),progress,cancellation);if(p.NeedsHost||!p.Native)setup=assets.Acquire(NnmAssets.Official,progress,cancellation);if(p.Converter!=null)archive=assets.Acquire(p.Converter,progress,cancellation);}
+ var confirmed=install?Plan(plan.Exe,plan.Version,plan.RequestedApi,plan.GraphicsRoute,progress,cancellation):Inspect(plan.Exe,plan.RequestedApi,plan.GraphicsRoute,progress,cancellation);if(install?confirmed.Confirmation!=plan.Confirmation:confirmed.OwnerConfirmation!=plan.OwnerConfirmation)return Result(confirmed,false,"PlanChanged","Game changed during preparation.",confirmed.Raw);
  NnmAssets.Report(progress,"Install",operation);cancellation.ThrowIfCancellationRequested();IDictionary<string,object> raw;
  if(p.Native){string mode=p.Route=="NativeVulkan"?"Vulkan":"DX",op=install?"Install":"Uninstall";
  if(recover)raw=Run(true,NativeArgs("Recover",p.Exe,mode,package),progress,cancellation);
- else{var a=NativeArgs("Plan",p.Exe,mode,package);a.AddRange(new[]{"-Operation",op});if(setup!=null)a.AddRange(new[]{"-OfficialSetupPath",setup});var preview=Run(true,a,progress,cancellation);if(String.IsNullOrEmpty(preview.Str("token")))return Result(p,false,Or(preview.Str("status"),"Conflict"),preview.Str("reason"),preview);if(preview.Flag("requiresSharedConfirmation"))return Result(p,false,"NeedsConfirmation","The selected path is shared.",preview);a[1]="Apply";a.AddRange(new[]{"-ExpectedPlan",preview.Str("token"),"-Yes","-UpgradeExisting"});raw=Run(true,a,progress,cancellation);}}
+ else{var a=NativeArgs("Plan",p.Exe,mode,package);a.AddRange(new[]{"-Operation",op});if(setup!=null)a.AddRange(new[]{"-OfficialSetupPath",setup});var preview=Run(true,a,progress,cancellation);if(String.IsNullOrEmpty(preview.Str("token")))return Result(p,false,Or(preview.Str("status"),"Conflict"),preview.Str("reason"),preview);if(preview.Flag("requiresSharedConfirmation")){if(String.IsNullOrEmpty(sharedToken))return Result(p,false,"NeedsConfirmation","The selected path is shared.",preview);if(sharedToken!=preview.Str("token"))return Result(p,false,"PlanChanged","The shared destination changed; review it again.",preview);a.Add("-ConfirmSharedPath");}a[1]="Apply";a.AddRange(new[]{"-ExpectedPlan",preview.Str("token"),"-Yes","-UpgradeExisting"});raw=Run(true,a,progress,cancellation);}}
  else{string action=recover?"Recover":uninstall?"Uninstall":p.State=="NotInstalled"?"Install":"Update";var a=BridgeArgs(action,p.Exe,p.RequestedApi,p.GraphicsRoute,package);if(setup!=null)a.AddRange(new[]{"-OfficialSetupPath",setup});if(archive!=null)a.AddRange(new[]{"-ConverterArchive",archive});a.Add("-AcceptDependencies");if(recover)raw=Run(false,a,progress,cancellation);else{var preview=Run(false,a.Concat(new[]{"-WhatIf"}),progress,cancellation);if(String.IsNullOrEmpty(preview.Str("token")))return Result(p,false,Or(preview.Str("action"),"Conflict"),preview.Str("message"),preview);a.AddRange(new[]{"-ExpectedPlan",preview.Str("token")});raw=Run(false,a,progress,cancellation);}}
  var s=Inspect(p.Exe,p.RequestedApi,p.GraphicsRoute,progress,CancellationToken.None);s.Raw["operationResult"]=raw;
  // A removed bridge no longer supplies a renderer hint for a delayed-import game.
