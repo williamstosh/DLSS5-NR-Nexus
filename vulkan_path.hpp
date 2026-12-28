@@ -5522,10 +5522,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     ++recorded_passes;
     slot.fail_count = 0;
     namespace lv = ui::layer_view;
-    if (pass + 1u == passes && lv::ObserveWanted(lv::Reader::NR)) {
+    if (group.begin + pass == 0u && lv::ObserveWanted(lv::Reader::NR)) {
       try {
-        // Only the final evaluated pass is the selected NR reader. Its
-        // actual bound inputs can differ from the captured source planes
+        // Observe logical pass 1 consistently with DX12, not the last group pass.
+        // Its actual bound inputs can differ from the captured source planes
         // (foveated guides, zero motion/flat depth, per-pass resolution).
         const auto* mv = spatial ? &compact_motion : fallback_motion ? &zero_motion : motion;
         const auto* dv = spatial ? &compact_depth : fallback_depth ? &flat_depth : depth;
@@ -5570,7 +5570,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
             .motion_scale_x = sx, .motion_scale_y = sy, .jitter_x = jx, .jitter_y = jy,
             .jitter_known = jitter_bound, .reset = slot.model_reset != 0, .depth_direction_known = true,
             .depth_near_one = near_one, .render_width = model_size.width, .render_height = model_size.height,
-            .output_width = model_size.width, .output_height = model_size.height};
+            .output_width = model_size.width, .output_height = model_size.height,
+            .nr_pass = group.begin + pass + 1u};
         lv::StampDetails(details);
         lv::PublishDetails(details);
         if (lv::Wanted(lv::Reader::NR)) {

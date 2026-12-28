@@ -3011,6 +3011,8 @@ inline constexpr Translation kBg[] = {
     {"Layer view displayed", "Слоят се показва"},
     {"Layer view unavailable on this output", "Слоят не е достъпен за този изход"},
     {"Layer view synchronization unavailable", "Синхронизацията на слоя не е достъпна"},
+    {"Preview input", "Вход на визуализацията"},
+    {"Latest accepted input (all outputs)", "Последен приет вход (всички изходи)"},
     {"Last accepted input is stale", "Последният приет вход е остарял"},
     {"Selected model uses color only; no motion or depth input.", "Избраният модел използва само цвят, без движение или дълбочина."},
     {"Waiting for the selected consumer", "Изчакване на избрания потребител"},

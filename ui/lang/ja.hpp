@@ -3011,6 +3011,8 @@ inline constexpr Translation kJa[] = {
     {"Layer view displayed", "レイヤー表示中"},
     {"Layer view unavailable on this output", "この出力では表示できません"},
     {"Layer view synchronization unavailable", "レイヤーの同期を利用できません"},
+    {"Preview input", "プレビュー入力"},
+    {"Latest accepted input (all outputs)", "最後に受理された入力（すべての出力）"},
     {"Last accepted input is stale", "最後の入力が古くなりました"},
     {"Selected model uses color only; no motion or depth input.", "選択したモデルはカラーのみを使用し、モーションや深度入力はありません。"},
     {"Waiting for the selected consumer", "選択した機能の入力を待機中"},

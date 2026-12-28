@@ -11615,7 +11615,8 @@ inline void RecordAcceptedNrLayerView(ID3D12Device* device, ID3D12GraphicsComman
         .motion_scale_x=scale_x,.motion_scale_y=scale_y,
         .jitter_x=frame.jitter_x,.jitter_y=frame.jitter_y,.jitter_known=frame.has_jitter,
         .reset=slot.model_reset,.depth_direction_known=true,.depth_near_one=near_one,
-        .render_width=input_width,.render_height=input_height,.output_width=output_width,.output_height=output_height};
+        .render_width=input_width,.render_height=input_height,.output_width=output_width,.output_height=output_height,
+        .nr_pass=1u};
     // NGX feature 18 consumes these rects, scale, depth convention and jitter,
     // not a camera matrix; a reconstructed field still reports its real source.
     lv::StampDetails(details);
@@ -44850,7 +44851,9 @@ inline void DrawLayerViewDiagnostics(reshade::api::effect_runtime* runtime) {
       choice >= 0) {
     request.mode = static_cast<lv::Mode>(choice);
   }
-  const auto actual = lv::ReadDetails(request.consumer);
+  const auto preview_input = (request.consumer == previous_request.consumer && request.mode == previous_request.mode
+      ? lv::CurrentGuiInput(runtime, previous_request) : std::optional<lv::Details>{});
+  const auto actual = preview_input ? preview_input : lv::ReadDetails(request.consumer);
   const int64_t now = SteadyNowNs();
   const bool fresh = actual && now >= actual->observed_ns
       && now - actual->observed_ns <= scene_feed::MAX_AGE_NS;
@@ -44860,6 +44863,9 @@ inline void DrawLayerViewDiagnostics(reshade::api::effect_runtime* runtime) {
     if (ui::Slider("##layer_view_opacity", &opacity, 0.f, 100.f, "%.0f%%", nullptr)) request.opacity = opacity / 100.f;
     const bool changed = request.mode != previous_request.mode || request.consumer != previous_request.consumer
         || request.opacity != previous_request.opacity;
+    if (request.consumer == lv::Reader::NR) {
+      ImGui::TextWrapped("NR · %s 1", ui::Tr("Pass"));
+    }
     if (fresh && actual->color_only) {
       ImGui::TextWrapped("%s", ui::Tr("Selected model uses color only; no motion or depth input."));
     } else {
@@ -44920,8 +44926,10 @@ inline void DrawLayerViewDiagnostics(reshade::api::effect_runtime* runtime) {
   if (!fresh) {
     ImGui::TextColored(ui::CurrentTheme().warn, "%s", ui::Tr("Last accepted input is stale"));
   }
+  ImGui::TextWrapped("%s", ui::Tr(preview_input ? "Preview input" : "Latest accepted input (all outputs)"));
   const char* api = (actual->api == lv::Api::DX11 ? "DX11" : actual->api == lv::Api::DX12 ? "DX12" : "Vulkan");
   ImGui::TextWrapped("%s · %s #%llu", api, ui::Tr("Accepted frame"), static_cast<unsigned long long>(actual->frame_serial));
+  if (actual->nr_pass) ImGui::TextWrapped("NR · %s %u", ui::Tr("Pass"), actual->nr_pass);
   ImGui::TextWrapped("%s: %ux%u → %ux%u", ui::Tr("Input / output"), actual->render_width,
       actual->render_height, actual->output_width, actual->output_height);
   if (actual->color_only) {

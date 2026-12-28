@@ -3011,6 +3011,8 @@ inline constexpr Translation kPtBr[] = {
     {"Layer view displayed", "Visualização de camadas exibida"},
     {"Layer view unavailable on this output", "Visualização indisponível nesta saída"},
     {"Layer view synchronization unavailable", "Sincronização da visualização indisponível"},
+    {"Preview input", "Entrada da prévia"},
+    {"Latest accepted input (all outputs)", "Última entrada aceita (todas as saídas)"},
     {"Last accepted input is stale", "Última entrada aceita desatualizada"},
     {"Selected model uses color only; no motion or depth input.", "O modelo selecionado usa apenas cor, sem movimento ou profundidade."},
     {"Waiting for the selected consumer", "Aguardando o consumidor selecionado"},

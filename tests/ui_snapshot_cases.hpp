@@ -1961,6 +1961,40 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(shows_temporal_text(std::string(ui::Tr("Motion")) + ": " + ui::Tr("NVIDIA Optical Flow"))
                 && shows_temporal_text(std::string(ui::Tr("Depth")) + ": " + ui::Tr("Depth plane")),
             "the diagnostics readout reflects the actual reported source tags, not the selected label");
+      check(shows_temporal_text(ui::Tr("Latest accepted input (all outputs)")),
+            "unassociated metadata is explicitly a session-wide receipt");
+      // The exact GPU preview lease would carry its own Details even when
+      // another output has published a newer session-wide observation.
+      {
+        auto original_request = lv::GetRequest();
+        auto selected = std::make_shared<lv::Preview>();
+        selected->request = original_request;
+        selected->details = {.consumer=lv::Reader::FG, .context=11, .frame_serial=73};
+        auto* owner = reinterpret_cast<reshade::api::effect_runtime*>(uintptr_t{1});
+        auto* another = reinterpret_cast<reshade::api::effect_runtime*>(uintptr_t{2});
+        {
+          std::lock_guard lock(lv::gui_mutex);
+          auto& surface = lv::gui_surfaces[owner];
+          surface.current = selected.get();
+          surface.reads.push_back({.preview=selected});
+        }
+        const auto bound = lv::CurrentGuiInput(owner, original_request);
+        check(bound && bound->context == 11 && bound->frame_serial == 73
+                  && !lv::CurrentGuiInput(another, original_request),
+              "shown preview readout retains exact output lease rather than global metadata");
+        ++original_request.generation;
+        check(!lv::CurrentGuiInput(owner, original_request), "request change invalidates the old preview readout");
+        {
+          std::lock_guard lock(lv::gui_mutex);
+          lv::gui_surfaces.erase(owner);
+        }
+      }
+      select("##layer_consumer", "NR");
+      lv::PublishDetails(lv::Details{.consumer=lv::Reader::NR,.nr_pass=1});
+      settle();
+      check(shows_temporal_text(std::string("NR · ") + ui::Tr("Pass") + " 1"),
+            "NR image and receipt identify the first logical pass consistently");
+      select("##layer_consumer", "FG");
       select("##layer_view_mode", "Off");
       check(!lv::Wanted(lv::Reader::FG), "Off stops the extra GPU view request even when details remain open");
       click(find("Actual input details"));

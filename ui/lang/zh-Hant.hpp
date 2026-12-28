@@ -3012,6 +3012,8 @@ inline constexpr Translation kZhHant[] = {
     {"Layer view displayed", "已顯示圖層"},
     {"Layer view unavailable on this output", "目前輸出無法顯示圖層"},
     {"Layer view synchronization unavailable", "圖層顯示同步不可用"},
+    {"Preview input", "圖層預覽的實際輸入"},
+    {"Latest accepted input (all outputs)", "最近一次已接受的輸入（所有輸出）"},
     {"Last accepted input is stale", "上次接收的輸入已過期"},
     {"Selected model uses color only; no motion or depth input.", "所選模型僅使用顏色，不使用動態或深度資料。"},
     {"Waiting for the selected consumer", "等待所選消費者的實際輸入"},

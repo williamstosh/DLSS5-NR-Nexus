@@ -3011,6 +3011,8 @@ inline constexpr Translation kSl[] = {
     {"Layer view displayed", "Plast je prikazana"},
     {"Layer view unavailable on this output", "Pogled plasti na tem izhodu ni na voljo"},
     {"Layer view synchronization unavailable", "Sinhronizacija plasti ni na voljo"},
+    {"Preview input", "Vhod predogleda"},
+    {"Latest accepted input (all outputs)", "Zadnji sprejeti vhod (vsi izhodi)"},
     {"Last accepted input is stale", "Zadnji sprejeti vhod je zastarel"},
     {"Selected model uses color only; no motion or depth input.", "Izbrani model uporablja samo barvo, brez gibanja ali globine."},
     {"Waiting for the selected consumer", "Čakanje na izbranega porabnika"},

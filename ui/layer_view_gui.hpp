@@ -92,6 +92,18 @@ inline bool CreateGuiRead(GuiSurface& surface, std::shared_ptr<const Preview> pr
   return read->owns_view && read->view.handle != 0;
 }
 
+// A shown preview carries the exact Details published with its immutable GPU lease.
+// The session-wide latest receipt can belong to a different output or context.
+inline std::optional<Details> CurrentGuiInput(reshade::api::effect_runtime* runtime, const Request& request) {
+  if (!runtime || request.mode == Mode::OFF) return {};
+  std::lock_guard lock(gui_mutex);
+  const auto entry = gui_surfaces.find(runtime);
+  if (entry == gui_surfaces.end() || !entry->second.current) return {};
+  const auto* current = entry->second.current;
+  if (current->request.generation != request.generation || current->details.consumer != request.consumer) return {};
+  return current->details;
+}
+
 inline void DrawGui(reshade::api::effect_runtime* runtime) {
   const auto request = GetRequest();
   if (request.mode == Mode::OFF) {
@@ -115,6 +127,14 @@ inline void DrawGui(reshade::api::effect_runtime* runtime) {
 
   }
   if (!preview) {
+    // No image is drawn on this output now; retain GPU leases until their fence,
+    // but do not describe a previous image as the currently selected view.
+    if (gui_work.load(std::memory_order_acquire)) {
+      std::lock_guard lock(gui_mutex);
+      if (auto entry = gui_surfaces.find(runtime); entry != gui_surfaces.end()) {
+        entry->second.current = nullptr;
+      }
+    }
     display.store(Display::WAITING, std::memory_order_relaxed);
     return;
   }
@@ -145,6 +165,7 @@ inline void DrawGui(reshade::api::effect_runtime* runtime) {
   if (read == surface.reads.end()) {
     GuiRead next;
     if (!CreateGuiRead(surface, std::move(preview), &next)) {
+      surface.current = nullptr;
       display.store(Display::NO_VIEW, std::memory_order_relaxed);
       return;
     }
@@ -165,14 +186,21 @@ inline void DrawGui(reshade::api::effect_runtime* runtime) {
   draw->AddImage(ImTextureRef(static_cast<ImTextureID>(read->view.handle)), ImVec2(0.f, 0.f),
       display_size,
       ImVec2(0.f,0.f), ImVec2(1.f,1.f), tint);
-  if (stale) {
-    const char* label = Tr("Last accepted input is stale");
-    const ImVec2 text = ImGui::CalcTextSize(label);
+  if (stale || read->preview->details.nr_pass) {
+    std::string label;
+    if (read->preview->details.nr_pass) {
+      label = std::string("NR · ") + Tr("Pass") + " " + std::to_string(read->preview->details.nr_pass);
+    }
+    if (stale) {
+      if (!label.empty()) label += " · ";
+      label += Tr("Last accepted input is stale");
+    }
+    const ImVec2 text = ImGui::CalcTextSize(label.c_str());
     const float pad = ImGui::GetFontSize() * .4f;
     const ImVec2 at(pad, pad);
     draw->AddRectFilled(at, ImVec2(at.x + text.x + pad * 2.f, at.y + text.y + pad * 2.f),
                         IM_COL32(15, 17, 20, 225), pad);
-    draw->AddText(ImVec2(at.x + pad, at.y + pad), IM_COL32(255, 220, 165, 255), label);
+    draw->AddText(ImVec2(at.x + pad, at.y + pad), stale ? IM_COL32(255, 220, 165, 255) : IM_COL32(230, 236, 244, 255), label.c_str());
   }
 }
 

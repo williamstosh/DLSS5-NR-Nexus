@@ -3011,6 +3011,8 @@ inline constexpr Translation kFr[] = {
     {"Layer view displayed", "Vue des calques affichée"},
     {"Layer view unavailable on this output", "Vue indisponible sur cette sortie"},
     {"Layer view synchronization unavailable", "Synchronisation de la vue indisponible"},
+    {"Preview input", "Entrée de l’aperçu"},
+    {"Latest accepted input (all outputs)", "Dernière entrée acceptée (toutes les sorties)"},
     {"Last accepted input is stale", "Dernière entrée acceptée obsolète"},
     {"Selected model uses color only; no motion or depth input.", "Le modèle sélectionné utilise uniquement la couleur, sans mouvement ni profondeur."},
     {"Waiting for the selected consumer", "En attente du consommateur sélectionné"},

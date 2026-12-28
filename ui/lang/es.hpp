@@ -3011,6 +3011,8 @@ inline constexpr Translation kEs[] = {
     {"Layer view displayed", "Vista de capas mostrada"},
     {"Layer view unavailable on this output", "Vista no disponible en esta salida"},
     {"Layer view synchronization unavailable", "Sincronización de la vista no disponible"},
+    {"Preview input", "Entrada de vista previa"},
+    {"Latest accepted input (all outputs)", "Última entrada aceptada (todas las salidas)"},
     {"Last accepted input is stale", "La última entrada aceptada ha caducado"},
     {"Selected model uses color only; no motion or depth input.", "El modelo seleccionado solo utiliza color, sin movimiento ni profundidad."},
     {"Waiting for the selected consumer", "Esperando al consumidor seleccionado"},

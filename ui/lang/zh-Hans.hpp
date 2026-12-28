@@ -3021,6 +3021,8 @@ inline constexpr Translation kZhHans[] = {
     {"Layer view displayed", "图层已显示"},
     {"Layer view unavailable on this output", "当前输出无法显示图层"},
     {"Layer view synchronization unavailable", "图层显示同步不可用"},
+    {"Preview input", "图层预览的实际输入"},
+    {"Latest accepted input (all outputs)", "最近一次已接受的输入（所有输出）"},
     {"Last accepted input is stale", "上次接收的输入已过期"},
     {"Selected model uses color only; no motion or depth input.", "所选模型仅使用颜色，不消费运动或深度数据。"},
     {"Waiting for the selected consumer", "等待所选消费者的实际输入"},

@@ -3011,6 +3011,8 @@ inline constexpr Translation kTr[] = {
     {"Layer view displayed", "Katman görünümü gösteriliyor"},
     {"Layer view unavailable on this output", "Bu çıkışta katman görünümü kullanılamıyor"},
     {"Layer view synchronization unavailable", "Katman eşzamanlaması kullanılamıyor"},
+    {"Preview input", "Önizleme girdisi"},
+    {"Latest accepted input (all outputs)", "Son kabul edilen girdi (tüm çıkışlar)"},
     {"Last accepted input is stale", "Son kabul edilen girdi güncel değil"},
     {"Selected model uses color only; no motion or depth input.", "Seçili model yalnızca renk kullanır; hareket veya derinlik girdisi yoktur."},
     {"Waiting for the selected consumer", "Seçilen tüketici bekleniyor"},

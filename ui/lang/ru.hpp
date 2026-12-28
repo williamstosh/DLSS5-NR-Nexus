@@ -3011,6 +3011,8 @@ inline constexpr Translation kRu[] = {
     {"Layer view displayed", "Слой отображается"},
     {"Layer view unavailable on this output", "Слой недоступен для этого вывода"},
     {"Layer view synchronization unavailable", "Синхронизация слоя недоступна"},
+    {"Preview input", "Вход предпросмотра"},
+    {"Latest accepted input (all outputs)", "Последний принятый вход (все выводы)"},
     {"Last accepted input is stale", "Последний принятый ввод устарел"},
     {"Selected model uses color only; no motion or depth input.", "Выбранная модель использует только цвет, без движения и глубины."},
     {"Waiting for the selected consumer", "Ожидание выбранного потребителя"},

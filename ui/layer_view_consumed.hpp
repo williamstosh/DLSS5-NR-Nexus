@@ -42,6 +42,7 @@ struct Details {
   std::array<float, 16> camera{};
   uint32_t render_width = 0, render_height = 0, output_width = 0, output_height = 0;
   bool color_only = false; // consumer actually accepted color without M/D
+  uint32_t nr_pass = 0; // one-based logical NR pass, zero if not applicable
 };
 
 // Control state is only in the add-on that owns the actual NR/SR/XeFG SDK

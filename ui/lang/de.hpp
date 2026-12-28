@@ -3011,6 +3011,8 @@ inline constexpr Translation kDe[] = {
     {"Layer view displayed", "Ebenenansicht angezeigt"},
     {"Layer view unavailable on this output", "Ebenenansicht für diese Ausgabe nicht verfügbar"},
     {"Layer view synchronization unavailable", "Synchronisierung der Ansicht nicht verfügbar"},
+    {"Preview input", "Vorschaueingabe"},
+    {"Latest accepted input (all outputs)", "Zuletzt angenommene Eingabe (alle Ausgaben)"},
     {"Last accepted input is stale", "Zuletzt angenommene Eingabe ist veraltet"},
     {"Selected model uses color only; no motion or depth input.", "Das ausgewählte Modell nutzt nur Farbdaten, keine Bewegungs- oder Tiefendaten."},
     {"Waiting for the selected consumer", "Warte auf Eingabe des gewählten Verbrauchers"},

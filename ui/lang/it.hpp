@@ -3011,6 +3011,8 @@ inline constexpr Translation kIt[] = {
     {"Layer view displayed", "Vista livelli visualizzata"},
     {"Layer view unavailable on this output", "Vista non disponibile su questa uscita"},
     {"Layer view synchronization unavailable", "Sincronizzazione della vista non disponibile"},
+    {"Preview input", "Input dell’anteprima"},
+    {"Latest accepted input (all outputs)", "Ultimo input accettato (tutte le uscite)"},
     {"Last accepted input is stale", "Ultimo input accettato non attuale"},
     {"Selected model uses color only; no motion or depth input.", "Il modello selezionato usa solo il colore, senza movimento o profondità."},
     {"Waiting for the selected consumer", "In attesa del consumatore selezionato"},

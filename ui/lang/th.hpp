@@ -3011,6 +3011,8 @@ inline constexpr Translation kTh[] = {
     {"Layer view displayed", "กำลังแสดงเลเยอร์"},
     {"Layer view unavailable on this output", "ไม่สามารถแสดงเลเยอร์ในเอาต์พุตนี้"},
     {"Layer view synchronization unavailable", "ไม่สามารถซิงโครไนซ์เลเยอร์ได้"},
+    {"Preview input", "อินพุตการแสดงตัวอย่าง"},
+    {"Latest accepted input (all outputs)", "อินพุตล่าสุดที่ยอมรับ (ทุกเอาต์พุต)"},
     {"Last accepted input is stale", "อินพุตล่าสุดหมดอายุ"},
     {"Selected model uses color only; no motion or depth input.", "โมเดลที่เลือกใช้เฉพาะสี ไม่มีข้อมูลการเคลื่อนไหวหรือความลึก"},
     {"Waiting for the selected consumer", "กำลังรอผู้ใช้งานข้อมูลที่เลือก"},
