@@ -6,6 +6,7 @@
 // One translation unit gives each Nexus guide stream its own upstream
 // Composer, without the singleton used by the upstream swap-chain host.
 #include <scene_feed/live_compose.cpp>
+#include <scene_feed/camera_matrix.h>
 
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
 namespace {
@@ -68,6 +69,87 @@ feed::live::SceneCapture Capture(const FrameDx12& frame, const SceneMotionDx12* 
   return capture;
 }
 
+// Adapted from MFG Unlocker seat_dlssg.cpp SetConstants (Michael Robles,
+// MIT). Nexus already has one Composer per source. Keep the lens and pose
+// with that stream, independent of the FG model and the presentation API.
+struct GeneratorCamera {
+  policy::LensEstimate lens;
+  policy::Pose pose;
+  std::array<float, 11> last{};
+  bool sampled = false, placed = false;
+
+  SceneGeneratorCameraDx12 Resolve(const feed::live::FeedFrame& frame, const Picture& current,
+      const policy::Settings& settings, bool game, bool flat, float focal, float estimate) noexcept {
+    namespace matrix = feed::camera_matrix;
+    using Source = GeneratorCameraSourceDx12;
+    SceneGeneratorCameraDx12 out{.discovery_generation = current.discovery};
+    if (flat) {
+      *this = {};
+      return out;
+    }
+    const float aspect = static_cast<float>(current.width) / static_cast<float>(current.height);
+    const bool camera = settings.generatorCamera && frame.cameraKnown;
+    // A readback can serve several source frames. Count a distinct turn
+    // once for the lens; the pose still advances on each accepted base.
+    if (camera && (!sampled || std::memcmp(last.data(), frame.camera, sizeof(frame.camera)) != 0)) {
+      std::copy_n(frame.camera, last.size(), last.begin());
+      sampled = true;
+      lens.Add(policy::SampleLens(frame.camera, frame.reversed, aspect));
+    }
+    if (settings.generatorFov > 0.f) {
+      out.vertical_fov = settings.generatorFov;
+      out.lens = Source::CONFIGURED;
+    } else if (settings.generatorFov < 0.f) {
+      if (focal > 0.f && std::isfinite(focal)) {
+        out.vertical_fov = 2.f * std::atan(1.f / focal);
+        out.lens = Source::GAME;
+      } else if (lens.Known() || estimate > 0.f) {
+        out.vertical_fov = lens.Known() ? static_cast<float>(lens.FovY()) : estimate;
+        out.lens = Source::FIT;
+      }
+    }
+
+    // Composer returns the fit in original device Z. The normalized guide
+    // and the SDK projection use near-one, including on forward-Z games.
+    float fit[11]{}, inverse[16]{};
+    if (camera && frame.reversed) std::copy_n(frame.camera, 11, fit);
+    const bool normalized = camera && (frame.reversed || policy::MirrorCameraDepth(frame.camera, fit, game));
+    if (normalized && matrix::FittedCamera(fit, true, false, out.clip_to_previous.data(), inverse)) {
+      out.matrix = game ? Source::GAME : Source::FIT;
+      out.age = frame.cameraAge;
+      float projection[16]{};
+      const float fov = out.vertical_fov > 0.f ? out.vertical_fov : matrix::kVerticalFov;
+      double turn[3][3]{}, move[3]{};
+      if (settings.generatorPose && matrix::Projection(aspect, fov, true, projection, inverse)
+          && policy::CameraStep(fit, true, projection[0], projection[5], matrix::kNear, turn, move)) {
+        // The seat skips just a spurious pose step, not its other inputs.
+        constexpr double kMaxMove = 10.0 * matrix::kNear, kMaxTurn = .5;
+        const double moved = std::sqrt(move[0] * move[0] + move[1] * move[1] + move[2] * move[2]);
+        const double cosine = .5 * (turn[0][0] + turn[1][1] + turn[2][2] - 1.);
+        if (moved <= kMaxMove && cosine >= std::cos(kMaxTurn)) {
+          pose.Step(turn, move);
+          placed = true;
+        }
+      }
+    }
+    // Pose is world-from-view with column vectors. The SDK takes the
+    // inverse as a row-vector view. Translation is -position * rotation.
+    if (placed && settings.generatorPose && settings.generatorCamera) {
+      for (int j = 0; j < 3; ++j) {
+        double offset = 0.;
+        for (int i = 0; i < 3; ++i) {
+          out.view[4 * i + j] = static_cast<float>(pose.r[i][j]);
+          offset -= pose.p[i] * pose.r[i][j];
+        }
+        out.view[12 + j] = static_cast<float>(offset);
+      }
+      out.view[15] = 1.f;
+      out.pose = true;
+    }
+    return out;
+  }
+};
+
 // Keep the host decisions with their owning Composer. The imported
 // policies only choose how to fill holes or reconstruct missing motion.
 struct CompositionSchedule {
@@ -85,6 +167,7 @@ struct CompositionSchedule {
   float game_x = 0.f, game_y = 0.f;
   float estimated_fov = 0.f;
   bool layers = false;
+  GeneratorCamera generator;
 
   // CollectFill adds to its argument. A fresh report is the delta that
   // live.cpp obtains by subtracting two consecutive accumulated reports.
@@ -228,7 +311,10 @@ struct CompositionSchedule {
     if (through_miss && !used_depth) engine.ForgetCamera();
     through_miss = inputs.depthMissed = bridge && !used_depth;
     if (bridge) engine.ResetHistory(false);
-    else if ((sources && sources != next && !handover) || step.reset || step.hold) engine.ResetHistory(true);
+    else if ((sources && sources != next && !handover) || step.reset || step.hold) {
+      engine.ResetHistory(true);
+      generator = {};
+    }
     sources = next;
 
     TrackCamera(capture, settings, number, flat, inputs);
@@ -243,6 +329,7 @@ struct SceneComposer::State {
   ID3D12Resource* pending_picture = nullptr;
   bool recorded = false;
   CompositionSchedule schedule;
+  SceneGeneratorCameraDx12 generator_camera;
 
   ~State() { engine.Destroy(); }
 };
@@ -313,6 +400,12 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   state.recorded = state.engine.Record(frame.commands, inputs, product);
   if (!state.recorded) return false;
   state.pending = current;
+  const float focal = state.schedule.lens_source == policy::LensSource::eEstimate ? 0.f : inputs.lensY;
+  // A reset can carry fresh intrinsics, never a step from the old view.
+  if (!follows) product.cameraKnown = false;
+  state.generator_camera = state.schedule.generator.Resolve(product, current, options ? *options : defaults,
+      inputs.gameCamera && !product.cameraAge, inputs.depthEmpty || source.orthographic,
+      focal > 0.f ? focal : source.vertical_focal, state.schedule.estimated_fov);
   state.pending_picture = nullptr;
   // As in live.cpp's shared feed, pictureMotion excludes warm-up and
   // unreadable images. Delayed camera/layer reports describe older frames.
@@ -336,6 +429,14 @@ bool SceneComposer::IsPictureInput(const FrameDx12& frame) const noexcept {
   // Vulkan can execute the capture list before guide normalization.
   return frame.native_motion && state_ && state_->pending_picture == frame.native_motion
       && state_->pending.generation == frame.source_generation && state_->pending.sequence == frame.source_sequence;
+}
+
+bool SceneComposer::ReadGeneratorCamera(uint64_t generation, uint64_t sequence,
+                                       SceneGeneratorCameraDx12* output) const noexcept {
+  if (!state_ || !output || state_->recorded || state_->previous.generation != generation
+      || state_->previous.sequence != sequence || !state_->generator_camera.Available()) return false;
+  *output = state_->generator_camera;
+  return true;
 }
 
 void SceneComposer::Submitted(ID3D12CommandQueue* queue) noexcept {

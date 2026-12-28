@@ -53,6 +53,20 @@ struct FrameCamera {
   bool available = false;
   bool reset_history = false;
   std::optional<std::array<float, 16>> clip_to_previous;
+  GeneratorCameraSourceDx12 feed_clip{}, feed_lens{};
+  uint32_t feed_age = 0;
+  bool feed_pose = false;
+
+  // Leave a supplied game projection and reprojection in place. The SDK
+  // view and ClipToPrevClip refer to different spaces.
+  void ApplyGeneratorCamera(const SceneGeneratorCameraDx12& source, bool reset, bool use_lens) noexcept {
+    if (use_lens) feed_lens = source.lens;
+    if (reset) return;
+    if (!clip_to_previous) feed_clip = source.matrix;
+    feed_age = source.age;
+    feed_pose = source.pose;
+    source.Apply(view, clip_to_previous, false);
+  }
 };
 
 struct FrameInputs {
@@ -1476,6 +1490,10 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
           TraceLoggingUInt32(static_cast<uint32_t>(inputs.camera_read.stage), "ReadStage"),
           TraceLoggingUInt32(static_cast<uint32_t>(inputs.camera_read.fit_code), "FitCode"),
           TraceLoggingBool(native.camera_valid, "CameraValid"),
+          TraceLoggingUInt32(static_cast<uint32_t>(inputs.camera.feed_clip), "FeedClipSource"),
+          TraceLoggingUInt32(static_cast<uint32_t>(inputs.camera.feed_lens), "FeedLensSource"),
+          TraceLoggingUInt32(inputs.camera.feed_age, "FeedFitAgeFrames"),
+          TraceLoggingBool(inputs.camera.feed_pose, "FeedPoseApplied"),
           TraceLoggingUInt32(static_cast<uint32_t>(native.camera_domain), "CameraDomain"));
     }
 #endif

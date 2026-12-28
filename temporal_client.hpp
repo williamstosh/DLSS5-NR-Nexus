@@ -78,6 +78,7 @@ struct Module {
   RecordSceneGuidesDx12Fn record_scene_guides = nullptr;
   RecordSceneComposeDx12Fn record_scene_compose = nullptr;
   SubmitSceneComposeDx12Fn submit_scene_compose = nullptr;
+  ReadSceneGeneratorCameraDx12Fn read_generator_camera = nullptr;
   temporal_dxgi::WindowFunctions window;
   bool (*accepted_output_dxgi)(IDXGISwapChain4*, HWND, uint64_t, bool, double*) noexcept = nullptr;
   void (*read_display_intervals_dxgi)(IDXGISwapChain4*, HWND, uint64_t, output_framerate::DisplayIntervals*) noexcept = nullptr;
@@ -175,6 +176,7 @@ inline void Load() {
   candidate->record_scene_guides = reinterpret_cast<RecordSceneGuidesDx12Fn>(symbol("NexusTemporalRecordSceneGuidesDx12"));
   candidate->record_scene_compose = reinterpret_cast<RecordSceneComposeDx12Fn>(symbol("NexusTemporalRecordSceneComposeSourceDx12"));
   candidate->submit_scene_compose = reinterpret_cast<SubmitSceneComposeDx12Fn>(symbol("NexusTemporalSubmitSceneComposeDx12"));
+  candidate->read_generator_camera = reinterpret_cast<ReadSceneGeneratorCameraDx12Fn>(symbol("NexusTemporalReadSceneGeneratorCameraDx12"));
   candidate->enable_camera_with_device_identity = reinterpret_cast<EnableCameraWithDeviceIdentityDx12Fn>(
       symbol("NexusTemporalEnableCameraWithDeviceIdentityDx12"));
   candidate->enable_camera_with_depth_domain = reinterpret_cast<EnableCameraWithDepthDomainDx12Fn>(
@@ -525,6 +527,7 @@ struct Delivery {
   // Metadata of the imported source, never a loan on the rotating IPC slot.
   bridge::DepthHistory carrier_depth{};
   std::optional<std::array<float, 16>> carrier_projection;
+  SceneGeneratorCameraDx12 generator_camera;
   bool game_motion_phase_known = false;
   // Keep the measured raster phase with the normalized view. A missing
   // depth field does not invalidate the motion field's sampling phase.
@@ -1916,9 +1919,22 @@ struct GuideSubmission {
       discovered_sr.depth = 0;
     }
     delivery->AttributeDiscoveredSr12(discovered_sr);
-    if (!earlier) delivery->carrier_projection.reset();
+    if (!earlier) {
+      delivery->carrier_projection.reset();
+      delivery->generator_camera = {};
+    }
+    if (recorded_composition && slot.source->module->read_generator_camera) {
+      slot.source->module->read_generator_camera(slot.source->native, frame.source_generation, frame.source_sequence,
+                                                 &delivery->generator_camera);
+    }
+    if (!composition_source.orthographic && !recorded_composition) {
+      // Dense motion skips composition. Keep any game lens independently.
+      scene_feed::SupplyGeneratorLens(delivery->generator_camera, composition_source.lens.y > 0.f
+          ? composition_source.lens.y : composition_source.vertical_focal);
+    }
     if (carrier.fields && carrier.fields->camera_known) {
       delivery->carrier_projection = carrier.fields->view_to_clip;
+      scene_feed::SupplyGeneratorLens(delivery->generator_camera, carrier.fields->view_to_clip[5]);
     }
     delivery->UseDepthPhase();
     delivery->reset = frame.reset || (earlier && delivery->reset);

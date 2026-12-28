@@ -7589,6 +7589,45 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                   && history(rebuilt, 4).Follows(history(estimated, 3)) && history(estimated, 5).Follows(history(rebuilt, 4))
                   && !history(estimated, 6).Follows(history(rebuilt, 4)),
               "the Carrier virtual camera stays continuous across both motion switches but not a skipped frame");
+        {
+          // No jitter receipt accompanies this fit. Verify the existing
+          // XeFG/SL and FSR consumers, including a discovery off/on.
+          const bool previous = scene::Enabled();
+          scene::SetEnabled(true);
+          auto& fit = early.generator_camera;
+          fit.discovery_generation = scene::Generation();
+          fit.matrix = fit.lens = backend::GeneratorCameraSourceDx12::FIT;
+          fit.pose = true;
+          fit.age = 2;
+          fit.vertical_fov = .9f;
+          fit.view = fit.clip_to_previous = backend::standalone_xefg_camera::VirtualCamera::VIEW;
+          fit.view[12] = -.05f;
+          fit.clip_to_previous[8] = .75f;
+          const auto phase = early.raster_jitter_uv;
+          early.raster_jitter_uv.reset();
+          const auto sdk = check_carrier(false, scene::Source::RECONSTRUCTED);
+          const auto inputs = resolve();
+          backend::WindowFrameDx12 ffx{.enabled = false};
+          Check(native::FillTemporalWindowFrame(&window, early, &ffx, false, true)
+                    && ffx.vertical_fov == fit.vertical_fov && sdk.constants.viewMatrix[12] == fit.view[12]
+                    && std::abs(sdk.constants.projectionMatrix[5] - fit.Focal()) < 1.e-5f
+                    && inputs.camera.clip_to_previous == fit.clip_to_previous && inputs.camera.feed_age == fit.age
+                    && !sdk.constants.jitterOffsetX && !sdk.constants.jitterOffsetY,
+                "the FG SDKs use the fitted pose, FOV and relative clip on unjittered M");
+          early.reset = true;
+          const auto reset = resolve();
+          Check(reset.camera.available && reset.camera.reset_history && !reset.camera.clip_to_previous
+                    && !reset.camera.feed_pose, "reset clears fitted motion without dropping the guides");
+          early.reset = false;
+          scene::SetEnabled(false);
+          scene::SetEnabled(true);
+          const auto expired = resolve();
+          Check(expired.camera.available && !expired.camera.clip_to_previous && !expired.camera.feed_pose,
+                "an old scene camera cannot survive discovery restart");
+          fit = {};
+          early.raster_jitter_uv = phase;
+          scene::SetEnabled(previous);
+        }
         early.carrier_projection = proof->constants->projection;
         const auto projected = check_carrier(false, scene::Source::RECONSTRUCTED);
         const auto& identity = backend::standalone_xefg_camera::VirtualCamera::VIEW;

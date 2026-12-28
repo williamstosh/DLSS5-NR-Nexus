@@ -1837,6 +1837,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
                    .create_native_guides = module.create_native_guides, .record_native_guides = module.record_native_guides,
                    .record_scene_guides = module.record_scene_guides,
                    .record_scene_compose = module.record_scene_compose, .submit_scene_compose = module.submit_scene_compose,
+                   .read_generator_camera = module.read_generator_camera,
                    .decode = DecodeVelocityVk},
                native_queue, window->extent, window->format,
                temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()}, module.assets.c_str(),

@@ -114,6 +114,11 @@ extern "C" __declspec(dllexport) bool NexusTemporalRecordSceneComposeDx12(
   return NexusTemporalRecordSceneComposeSourceDx12(context, input, scene, discovery_generation, output, sparse, {});
 }
 
+extern "C" __declspec(dllexport) bool NexusTemporalReadSceneGeneratorCameraDx12(
+    void* context, uint64_t generation, uint64_t sequence, backend::SceneGeneratorCameraDx12* output) noexcept {
+  return context && static_cast<backend::dx12::Context*>(context)->picture.ReadGeneratorCamera(generation, sequence, output);
+}
+
 extern "C" __declspec(dllexport) void NexusTemporalSubmitSceneComposeDx12(
     void* context, ID3D12CommandQueue* queue) noexcept {
   if (context) static_cast<backend::dx12::Context*>(context)->picture.Submitted(queue);

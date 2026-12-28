@@ -225,11 +225,13 @@ struct Generator {
       depth = fallback_depth.Record(slot.commands.Get());
     }
     const auto phase = fsr_prepare::JitterPixels(guides.raster_jitter_uv, input_guides.width, input_guides.height);
+    const auto& camera = scene_feed::GeneratorCamera(guides.generator_camera);
     const WindowFrameDx12 frame{.final_color = color, .color_state = state,
         .motion = input_guides.motion, .depth = depth,
         .source_epoch = source.source_epoch, .source_sequence = source.source_sequence, .color_version = color_version,
         .source_time_ns = source.observed_ns, .frame_time_ms = frame_time_ms,
         .motion_scale_x = static_cast<float>(input_guides.width), .motion_scale_y = static_cast<float>(input_guides.height),
+        .vertical_fov = camera.vertical_fov > 0.f ? camera.vertical_fov : WindowFrameDx12{}.vertical_fov,
         .jitter_x = phase[0], .jitter_y = phase[1],
         .minimum_luminance = source.minimum_luminance, .maximum_luminance = source.maximum_luminance,
         .color_space = color_space, .discontinuity = source.reset, .nr_edited = edited,

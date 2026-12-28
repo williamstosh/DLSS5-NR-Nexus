@@ -66,6 +66,8 @@ class VulkanMfg {
       output.motion = data->motion;
       output.motion_scale_x = static_cast<float>(data->width);
       output.motion_scale_y = static_cast<float>(data->height);
+      const auto& camera = scene_feed::GeneratorCamera(guides.generator_camera);
+      if (camera.vertical_fov > 0.f) output.vertical_fov = camera.vertical_fov;
       const auto phase = temporal_backend::fsr_prepare::JitterPixels(guides.raster_jitter_uv, data->width, data->height);
       output.jitter_x = phase[0];
       output.jitter_y = phase[1];
@@ -869,8 +871,10 @@ class VulkanMfg {
         || !inputs->complete_base.texture || !self->current_->ResolveGuides(*frame, *inputs)) return;
     const auto size = inputs->complete_base.texture->GetDesc();
     std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, inputs->camera.view);
-    std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(static_cast<uint32_t>(size.Width), size.Height),
-        inputs->camera.projection);
+    const auto& camera = scene_feed::GeneratorCamera(self->current_->guides.generator_camera);
+    std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(static_cast<uint32_t>(size.Width), size.Height,
+        camera.Focal()), inputs->camera.projection);
+    inputs->camera.ApplyGeneratorCamera(camera, frame->discontinuity || self->current_->source.reset, true);
     if (self->installed_model_ == 0 && self->current_->guides.raster_jitter_uv) {
       const auto& guides = self->current_->guides;
       const auto& phase = *guides.raster_jitter_uv;

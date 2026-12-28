@@ -38,6 +38,24 @@ inline std::atomic_uint64_t discovery_generation{1};
 inline bool Enabled() noexcept { return enabled.load(std::memory_order_acquire); }
 inline uint64_t Generation() noexcept { return discovery_generation.load(std::memory_order_acquire); }
 
+// Optional Scene Feed metadata accompanies a delivered base. Toggling
+// discovery invalidates this estimate only, never the application's guides.
+inline const temporal_backend::SceneGeneratorCameraDx12& GeneratorCamera(
+    const temporal_backend::SceneGeneratorCameraDx12& value) noexcept {
+  static const temporal_backend::SceneGeneratorCameraDx12 empty{};
+  return Enabled() && value.discovery_generation == Generation() ? value : empty;
+}
+
+inline void SupplyGeneratorLens(temporal_backend::SceneGeneratorCameraDx12& camera, float focal) noexcept {
+  using Source = temporal_backend::GeneratorCameraSourceDx12;
+  if (!(focal > 0.f) || !std::isfinite(focal) || !Enabled()) return;
+  if (camera.discovery_generation && camera.discovery_generation != Generation()) camera = {};
+  if (camera.lens == Source::CONFIGURED) return;
+  camera.discovery_generation = Generation();
+  camera.vertical_fov = 2.f * std::atan(1.f / focal);
+  camera.lens = Source::GAME;
+}
+
 inline bool UsePictureMotion() noexcept {
 #if defined(NR_NEXUS_DEV_CONTROL) || defined(NR_NEXUS_TEST_SCENE_INPUTS)
   if (internal::scene_motion_comparison.load(std::memory_order_relaxed) != 0) return false;

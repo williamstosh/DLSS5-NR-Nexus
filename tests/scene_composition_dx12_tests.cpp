@@ -56,6 +56,52 @@ void CheckMotion(const std::vector<uint8_t>& values, UINT x, UINT y, float vx, f
   }
 }
 
+// MFG Unlocker's LensFit and TestGameLens, reduced to one translated
+// view and a yaw sequence. Exercise the actual FG projection and pose.
+void GeneratorCamera() {
+  namespace policy = ::scene_feed::live_policy;
+  using Source = backend::GeneratorCameraSourceDx12;
+  policy::Settings settings;
+  backend::dx12::Picture image{.discovery = 7, .generation = 12, .sequence = 3, .width = kWidth, .height = kHeight};
+  constexpr float fx = 1.5f, fy = 2.f;
+  ::scene_feed::live::FeedFrame frame;
+  frame.cameraKnown = true;
+  frame.reversed = frame.reversedKnown = true;
+  frame.camera[0] = frame.camera[5] = 1.f;
+  frame.camera[2] = .5f * fx;
+  backend::dx12::GeneratorCamera track;
+  const auto current = track.Resolve(frame, image, settings, true, false, fy, 0.f);
+  Check(current.matrix == Source::GAME && current.lens == Source::GAME && current.pose && !current.age
+            && std::abs(current.view[12] + .05f) < 1.e-5f && current.clip_to_previous[8] == .5f * fx
+            && std::abs(current.Focal() - fy) < 1.e-5f, "game camera to row-vector view, clip and lens");
+  frame.reversed = false;
+  Check(policy::MirrorCameraDepth(frame.camera, frame.camera), "express test fit in forward Z");
+  frame.cameraAge = 2;
+  auto previous = track.Resolve(frame, image, settings, false, false, fy, 0.f);
+  Check(previous.matrix == Source::FIT && previous.age == 2 && previous.clip_to_previous == current.clip_to_previous
+            && std::abs(previous.view[12] + .10f) < 1.e-5f, "forward Z fit was not normalized or lost its age");
+  Check(!track.Resolve(frame, image, settings, false, true, 0.f, 0.f).Available(),
+        "flat content must not accumulate a scrolling camera");
+  frame.reversed = true;
+  for (unsigned i = 0; i < policy::kLensMinSamples; ++i) {
+    const double turn = .012 + .001 * i;
+    frame.camera[2] = 0.f;
+    frame.camera[3] = static_cast<float>(std::tan(turn) * fx);
+    frame.camera[5] = static_cast<float>(1. / std::cos(turn));
+    frame.camera[8] = static_cast<float>(-std::tan(turn) / fx);
+    previous = track.Resolve(frame, image, settings, false, false, 0.f, 0.f);
+    if (i == 0) {
+      const auto duplicate = track.Resolve(frame, image, settings, false, false, 0.f, 0.f);
+      Check(track.lens.Total() == 1 && duplicate.pose, "held fits add only one lens observation");
+    }
+  }
+  Check(previous.lens == Source::FIT && previous.pose && std::abs(previous.Focal() - fy) < 1.e-5f
+            && previous.Focal(1.4f) == 1.4f && std::abs(previous.view[2]) > .05f, "fit turns calibrate the automatic lens");
+  settings.generatorCamera = false;
+  const auto off = track.Resolve(frame, image, settings, false, false, 1.8f, 0.f);
+  Check(off.matrix == Source::NONE && !off.pose && off.lens == Source::GAME, "camera and lens are independent");
+}
+
 void Scheduling() {
   namespace policy = ::scene_feed::live_policy;
   using Inputs = ::scene_feed::compose::Inputs;
@@ -214,7 +260,18 @@ void Compose() {
     }
     gpu.Transition(image.Get(), kRead, D3D12_RESOURCE_STATE_COMMON);
     gpu.Submit();
+    backend::SceneGeneratorCameraDx12 delivered;
+    Check(!producer.ReadGeneratorCamera(frame.source_generation, sequence, &delivered), "unsubmitted camera");
     producer.Submitted(gpu.queue.Get());
+    if (verify && !bands && (!sparse || !audited)) {
+      const auto origin = sparse ? backend::GeneratorCameraSourceDx12::GAME : backend::GeneratorCameraSourceDx12::FIT;
+      Check(producer.ReadGeneratorCamera(frame.source_generation, sequence, &delivered)
+                && delivered.discovery_generation == generation && delivered.matrix == origin
+                && (sparse ? delivered.age == 0 : delivered.age > 0), "actual composer camera and age");
+      Check(!producer.ReadGeneratorCamera(frame.source_generation, sequence + 1, &delivered)
+                && !producer.ReadGeneratorCamera(frame.source_generation + 1, sequence, &delivered),
+            "camera crossed base frames or epochs");
+    }
     if (verify) {
       Check(producer.IsPictureInput(frame) == !sparse, "motion ownership across capture and guide lists");
       ++frame.source_sequence;
@@ -278,6 +335,7 @@ void Compose() {
 }  // namespace
 
 int main() try {
+  GeneratorCamera();
   Scheduling();
   Compose();
   std::puts("NR_RELEASE_PARITY scene-composition-dx12 motion picture=1 default_layers=0 opt_in_layers=3 sparse=1 native=1 reset=1 depth_resume=1");

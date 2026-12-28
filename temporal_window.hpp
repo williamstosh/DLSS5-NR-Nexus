@@ -4009,6 +4009,8 @@ inline bool FillTemporalWindowFrame(
     frame->motion_scale_x = static_cast<float>(guides.width);
     frame->motion_scale_y = static_cast<float>(guides.height);
     if (!standalone_xefg) {
+      const auto& camera = scene_feed::GeneratorCamera(delivery.generator_camera);
+      if (camera.vertical_fov > 0.f) frame->vertical_fov = camera.vertical_fov;
       const auto phase = temporal_backend::fsr_prepare::JitterPixels(delivery.raster_jitter_uv, guides.width, guides.height);
       frame->jitter_x = phase[0];
       frame->jitter_y = phase[1];
@@ -4063,6 +4065,7 @@ inline void BindStandaloneFgDepth(temporal_backend::client::Delivery& packet, co
   packet.discovered_sr_depth = depth.discovered_sr_depth;
   packet.carrier_depth = depth.carrier_depth;
   if (!packet.carrier_projection) packet.carrier_projection = depth.carrier_projection;
+  if (!packet.generator_camera.Available()) packet.generator_camera = depth.generator_camera;
   packet.depth_binding = depth.depth_binding;
   packet.depth_policy = depth.depth_policy;
   // Each producer marks the fields it can deliver. A reader's history
@@ -5373,6 +5376,9 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     const auto flow = (!converted && !matches(*selected) && selected->HasNativeMotion()
         ? state.standalone_submission.EstimatedMotion(*selected) : std::nullopt);
     const auto& delivery = (flow && matches(*flow) ? *flow : *selected);
+    const auto& generator_camera = scene_feed::GeneratorCamera(delivery.generator_camera);
+    const float focal = generator_camera.Focal(game_focal);
+    const bool feed_lens = generator_camera.lens != GeneratorCameraSourceDx12::FIT || !(game_focal > 0.f);
     const bool shared_estimate = matches(delivery) && delivery.depth_policy && !delivery.native_depth;
     const auto& pair = state.temporal_source.pair;
     const bool scene_depth12 = state.MatchesSceneDepth12(delivery, frame->source_epoch, frame->source_sequence);
@@ -5401,7 +5407,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       const auto reference_sequence = pair.previous.source.sequence;
       if (delivery.motion_source != MotionSourceDx12::AMD_ESTIMATED
           && delivery.motion_source != MotionSourceDx12::NV_ESTIMATED) return;
-      const auto projection = standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height, game_focal);
+      const auto projection = standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height, focal);
       if (has_pair) {
         const auto motion = frame->motion->GetDesc();
         const auto depth = frame->depth->GetDesc();
@@ -5416,6 +5422,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       }
       std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, inputs->camera.view);
       std::ranges::copy(projection, inputs->camera.projection);
+      inputs->camera.ApplyGeneratorCamera(generator_camera, frame->discontinuity || delivery.reset, feed_lens);
       // Use zero SDK offsets for estimates on the presented scene raster.
       // Native motion keeps its own phase contract.
       inputs->camera.jitter_pixels = std::array{0.f, 0.f};
@@ -5496,7 +5503,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       state.standalone_camera = camera_source::observer.FreezeSnapshot(*current_view);
     }
     CameraEstimateDx12 camera;
-    bool camera_ready = false;
+    bool camera_ready = false, feed_approximation = false, feed_projection = false;
     const bool observed_camera = !explicit_camera && state.standalone_camera
         && state.standalone_camera->frame.frame == standalone_xefg_camera::FrameId{frame->source_epoch, frame->source_sequence}
         && (shared_depth_with_supplied_motion
@@ -5541,6 +5548,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       // Clip-to-previous is a reprojection, not a world-to-view matrix.
       const auto* projection = scene && scene->camera_known ? &scene->view_to_clip : nullptr;
       if (!projection && delivery.carrier_projection) projection = &*delivery.carrier_projection;
+      feed_approximation = true;
+      feed_projection = !projection && feed_lens;
       if (projection) {
         std::ranges::copy(*projection, camera.projection);
         if (delivery.HasSceneMotion()) {
@@ -5548,7 +5557,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
               ? std::optional{scene->clip_to_previous} : state.carrier_depth12.clip_to_previous;
         }
       } else {
-        std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height, game_focal),
+        std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height, focal),
                           camera.projection);
       }
       camera.epoch = frame->source_epoch;
@@ -5624,6 +5633,9 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     }
     std::copy(std::begin(camera.view), std::end(camera.view), std::begin(inputs->camera.view));
     std::copy(std::begin(camera.projection), std::end(camera.projection), std::begin(inputs->camera.projection));
+    if (feed_approximation) {
+      inputs->camera.ApplyGeneratorCamera(generator_camera, frame->discontinuity || camera.reset_history, feed_projection);
+    }
     inputs->camera.jitter_pixels = jitter;
     inputs->camera.available = true;
     inputs->camera.reset_history = camera.reset_history;

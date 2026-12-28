@@ -19,6 +19,7 @@ class SceneComposer {
               uint64_t discovery_generation, SceneCompositionDx12* output, const SparseMotionDx12* sparse = nullptr,
               CompositionSourceDx12 source = {}, const ::scene_feed::live_policy::Settings* options = nullptr) noexcept;
   void Submitted(ID3D12CommandQueue* queue) noexcept;
+  bool ReadGeneratorCamera(uint64_t generation, uint64_t sequence, SceneGeneratorCameraDx12* output) const noexcept;
   bool IsPictureInput(const FrameDx12& frame) const noexcept;
 
  private:

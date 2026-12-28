@@ -8,6 +8,7 @@
 #include <dxgi1_4.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -505,6 +506,35 @@ using RecordSceneComposeDx12Fn = bool (*)(
     void*, const FrameDx12*, const SceneMotionDx12*, uint64_t, SceneCompositionDx12*, const SparseMotionDx12*,
     CompositionSourceDx12) noexcept;
 using SubmitSceneComposeDx12Fn = void (*)(void*, ID3D12CommandQueue*) noexcept;
+
+// Optional companion extension. The base v4 result stays the same size.
+// Values below already use the near-one Z of the normalized FG inputs.
+// A fit can be several frames old. Its age is not a new frame identity.
+enum class GeneratorCameraSourceDx12 : uint8_t { NONE, GAME, FIT, CONFIGURED };
+struct SceneGeneratorCameraDx12 {
+  using Source = GeneratorCameraSourceDx12;
+  std::array<float, 16> view{}, clip_to_previous{};
+  uint64_t discovery_generation = 0;
+  float vertical_fov = 0.f;
+  uint32_t age = 0;
+  Source matrix = Source::NONE, lens = Source::NONE;
+  bool pose = false;
+
+  bool Available() const noexcept { return matrix != Source::NONE || lens != Source::NONE || pose; }
+
+  float Focal(float fallback = 0.f) const noexcept {
+    if (!vertical_fov || (fallback > 0.f && lens == Source::FIT)) return fallback;
+    return 1.f / std::tan(.5f * vertical_fov);
+  }
+
+  template <typename Clip>
+  void Apply(float* destination, Clip& clip, bool reset) const noexcept {
+    if (reset) return;
+    if (pose) std::copy(view.begin(), view.end(), destination);
+    if (matrix != Source::NONE && !clip) clip = clip_to_previous;
+  }
+};
+using ReadSceneGeneratorCameraDx12Fn = bool (*)(void*, uint64_t, uint64_t, SceneGeneratorCameraDx12*) noexcept;
 
 struct StandaloneEstimatedGuidesDx12 {
   ID3D12Resource* motion = nullptr;

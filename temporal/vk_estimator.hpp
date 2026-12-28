@@ -33,6 +33,7 @@ struct EstimatorApi {
   RecordSceneGuidesDx12Fn record_scene_guides = nullptr;
   RecordSceneComposeDx12Fn record_scene_compose = nullptr;
   SubmitSceneComposeDx12Fn submit_scene_compose = nullptr;
+  ReadSceneGeneratorCameraDx12Fn read_generator_camera = nullptr;
   ID3D12Resource* (*decode)(std::shared_ptr<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>&, ID3D12Device*, const FrameDx12&,
                            ID3D12Resource*, const NativeGuides&, uint64_t, uint64_t, SparseMotionDx12*) noexcept = nullptr;
 };
@@ -77,6 +78,7 @@ struct EstimateReceipt {
   EstimatedMotionReceipt dlaa;
   DepthUse depth;
   std::optional<std::array<float, 2>> raster_jitter_uv;
+  SceneGeneratorCameraDx12 generator_camera;
 };
 
 struct EstimatorSlot {
@@ -822,6 +824,11 @@ struct Estimator {
       RetireDlaaMotion();
     }
     receipt.completion_value = value;
+    if (recorded_composition && api.read_generator_camera) {
+      api.read_generator_camera(context, source.source_epoch, source.source_sequence, &receipt.generator_camera);
+    } else if (discovery && native) {
+      scene_feed::SupplyGeneratorLens(receipt.generator_camera, native->depth.lens.y);
+    }
     receipt.depth.source = depth_source;
     if (depth_source == DepthSource::NATIVE) receipt.depth.native_source = native->depth_source;
     receipt.depth.unavailable_reason = (!receipt.dx12.depth_ready ? depth_unavailable : nullptr);

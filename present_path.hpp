@@ -7997,6 +7997,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       published.nvof = nvof_outcome;
       published.nvof_settings = nvof_settings;
       published.motion_source = used_motion_source;
+      if (recorded_picture && slot->temporal->module->read_generator_camera) {
+        slot->temporal->module->read_generator_camera(slot->temporal->native, source_generation, source_sequence,
+                                                      &published.generator_camera);
+      }
       published.picture_motion = published.reconstructed_motion =
           inline_reconstructed && published.guides.motion_ready && published.guides.motion;
       published.amd_analysis = amd_analysis;
