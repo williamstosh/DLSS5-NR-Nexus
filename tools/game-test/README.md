@@ -218,6 +218,8 @@ Steam 受保护采集可在 `bridge_deploy.ps1` 增加 `-DevControl -CaptureScri
 
 **Carrier 场景数据。** Xonotic 和早期 API 的桥接测试指定 `-CaptureSeconds` 后也会自动调用同一采集器。查看 `carrier-capture/capture.json` 的 `dev_before.scene_feed` 和 `dev_after.scene_feed`。核对 `requested` 中的统一 SR 开关，再对照同一输出和代际的 `outputs[].consumers.nr`、`fg`、`sr` 的 `sequence`、`count`、`recent`、`motion` 和 `depth`。源端导出只说明已发送。两次只读快照可核查消费进展，不能推算区间内每种深度的占比或显示帧数。旧版不支持或超时可查同级 `observations.scene_feed`，缺测不按零次计。
 
+**Carrier 逐帧消费。** Xonotic 用 `-CaptureSeconds 10 -Reflex` 复用现有 ETW 跟踪。查看 `capture.json` 的 `reflex.scene_consumers`，分段时看 `reflex.segments[].scene_consumers`。`reflex.json` 同样保留该节。仅统计各段从首次提交至末次呈现前输出进程的 `SceneConsumer`。按输出、设备、视图、代际、epoch 和消费者分组，`sources[]` 按运动和深度来源列出连续序号闭区间 `sequence_ranges`。`events` 保留每次消费，`unique_frames` 按场景基础帧序号去重。同帧多个来源的帧数可能重叠，不能相加当作显示帧数。`rejected` 记录无效数据，`available=false` 表示缺少有效事件，不影响原采集判定。
+
 | 角色 | 必须核验的证据 |
 | --- | --- |
 | 游戏源端 | 实际 EXE、PID、创建时间、前台窗口、回调帧序号。`source_callback_fps` 是源回调速率，`retained_sources` 统计处理端接收的有效源帧 |

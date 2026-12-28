@@ -1035,6 +1035,38 @@ class CaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "loss"):
             capture.decode(xml_trace(lost=2)[0], receipt, 123)
 
+    def test_scene_consumers_keep_inputs_separate(self):
+        def event(qpc, sequence, pid=123, **changes):
+            fields = dict(Output="0x18", OutputDevice=7, OutputView=0, OutputGeneration=3,
+                          Epoch=2, Sequence=sequence, Consumer="nr", Motion="nvof", Depth="game")
+            fields.update(changes)
+            return dict(name="SceneConsumer", pid=pid, tid=8, qpc=qpc, properties=fields)
+
+        xml, packets = xml_trace(extra=[
+            event(2, 41), event(3, 42), event(4, 42), event(5, 43), event(6, 44, Depth="plane"), event(7, 45),
+            event(8, 45, Depth="plane"), event(9, 45, Consumer="fg", Motion="amd"), event(10, 42, Epoch=3),
+            event(11, 42, OutputView=1), event(12, 42, OutputGeneration=4),
+            event(13, 42, pid=456), event(14, 42, pid=999), event(15, "bad"), event(60, 46)])
+        events, pcl = capture.decode(xml, dict(qpc_frequency=1000, session="test"), 123, source_pid=456)
+        rows = [dict(sequence=149, source_qpc=1, submitted_qpc=3, display_epoch=4),
+                dict(sequence=150, source_qpc=3, input_ping=811, display_epoch=4),
+                dict(sequence=151, presented_qpc=60, display_epoch=4)]
+        result = capture.analyze_reflex(dict(CARRIER, processor_pid=123, frequency=1000), rows, packets, events, pcl)
+        scene = result["scene_consumers"]
+        self.assertTrue(scene["available"])
+        self.assertEqual(scene["rejected"], 1)
+        self.assertEqual(len(scene["groups"]), 5)
+        group = next(g for g in scene["groups"] if g["consumer"] == "nr" and g["epoch"] == 2
+                     and g["view"] == 0 and g["generation"] == 3)
+        self.assertEqual((group["output"], group["device"], group["events"], group["unique_frames"]), (24, 7, 6, 4))
+        game, plane = group["sources"]
+        self.assertEqual(game, dict(motion="nvof", depth="game", events=4, unique_frames=3,
+                                    sequence_ranges=[[42, 43], [45, 45]]))
+        self.assertEqual(plane, dict(motion="nvof", depth="plane", events=2, unique_frames=2,
+                                     sequence_ranges=[[44, 45]]))
+        fg = next(g for g in scene["groups"] if g["consumer"] == "fg")
+        self.assertEqual(fg["sources"][0]["motion"], "amd")
+
     def test_exact_qpc_needs_independent_carrier_roles_when_npm1_has_no_token(self):
         xml, packets = xml_trace()
         events, pcl = capture.decode(xml, dict(qpc_frequency=1000, session="test"), 123)
@@ -1112,6 +1144,7 @@ class CaptureTests(unittest.TestCase):
 
         accepted = check()
         self.assertFalse(accepted["frayxel"]["available"])
+        self.assertFalse(accepted["scene_consumers"]["available"])
         self.assertEqual(accepted["dxgi_join"], dict(exact_qpc=0, phase_cross_session=3, unmatched=0,
                                                      etl_minus_npm1_ticks=[1, 1]))
         self.assertEqual(accepted["policy"]["dxgi"], [dict(SyncInterval=None, Flags=512, samples=3)])

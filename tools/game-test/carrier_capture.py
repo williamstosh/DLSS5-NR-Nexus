@@ -1129,6 +1129,18 @@ def decode(path, receipt, pid, *, source_pid=None):
             name = name.replace("ReflexStats", "PCLStats")
             if name not in ("PCLStatsInput", "PCLStatsEvent", "PCLStatsEventV3"):
                 continue
+        elif provider == fg_timing.VFG_PROVIDER and name == "SceneConsumer":
+            # Diagnostic only. Keep names as text and validate the sequence
+            # and output together, independently of the PCL/DXGI join.
+            timestamp = system.find(tag + "TimeCreated")
+            try:
+                qpc = integer(timestamp.get("RawTime")) if timestamp is not None else None
+            except ValueError:
+                continue
+            if positive(qpc):
+                props = {e.get("Name"): (e.text or "").strip() for e in element.findall(f"{tag}EventData/{tag}Data")}
+                events.append(dict(name=name, provider=provider, pid=event_pid, qpc=qpc, properties=props))
+            continue
         elif provider == fg_timing.VFG_PROVIDER:
             if name not in frayxel_trace.EVENTS and name not in (
                     "StreamlineCarrierPing", "StreamlineLatencyPing", "StandaloneXeFGStreamline",
@@ -1301,6 +1313,45 @@ def software_probe_timings(result, events, source, roles):
                              for name in names})
 
 
+def scene_consumers(records):
+    """Count committed reads and distinct base frames in each consumer's own sequence domain."""
+    groups = defaultdict(lambda: defaultdict(Counter))
+    rejected = 0
+    for fields in records:
+        try:
+            output, device, view, generation, epoch, sequence = (
+                fg_timing.etw_int(fields.get(key)) for key in
+                ("Output", "OutputDevice", "OutputView", "OutputGeneration", "Epoch", "Sequence"))
+        except ValueError:
+            rejected += 1
+            continue
+        consumer, motion, depth = (fields.get(key) for key in ("Consumer", "Motion", "Depth"))
+        if (not all(n == 0 or positive(n) for n in (output, device, view))
+                or not all(positive(n) for n in (generation, epoch, sequence)) or not (consumer and motion and depth)):
+            rejected += 1
+            continue
+        groups[output, device, view, generation, epoch, consumer][motion, depth][sequence] += 1
+
+    readers = []
+    for (output, device, view, generation, epoch, consumer), sources in sorted(groups.items()):
+        pairs = []
+        seen = set()
+        for (motion, depth), counts in sorted(sources.items()):
+            seen.update(counts)
+            ranges = []
+            for sequence in sorted(counts):
+                if ranges and sequence == ranges[-1][1] + 1:
+                    ranges[-1][1] = sequence
+                else:
+                    ranges.append([sequence, sequence])
+            pairs.append(dict(motion=motion, depth=depth, events=sum(counts.values()), unique_frames=len(counts),
+                              sequence_ranges=ranges))
+        readers.append(dict(output=output, device=device, view=view, generation=generation, epoch=epoch,
+                            consumer=consumer, events=sum(p["events"] for p in pairs), unique_frames=len(seen),
+                            sources=pairs))
+    return dict(available=bool(readers), rejected=rejected, groups=readers)
+
+
 def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
     """Require one successful DXGI call and its unambiguous NPM1 whole-refresh receipt."""
     if isinstance(packets, dict):
@@ -1324,7 +1375,13 @@ def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
     if any(e["pid"] != identity["output_pid"] for e in pcl):
         raise ValueError("Unexpected PCL process")
     inputs, dxgi, source, missing = [], [], [], 0
+    scene = []
     for event in events:
+        if event["name"] == "SceneConsumer":
+            if (event["pid"] == identity["output_pid"] and event["provider"] == fg_timing.VFG_PROVIDER
+                    and first <= event["qpc"] < last):
+                scene.append(event["properties"])
+            continue
         if not rows[0]["source_qpc"] <= event["qpc"] < last:
             continue
         if event["name"] in SOURCE_PROBES:
@@ -1366,6 +1423,7 @@ def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
     result["frayxel"] = frayxel_trace.analyze(events, pid=identity["output_pid"], provider=fg_timing.VFG_PROVIDER,
                                               start=first, end=last, display_groups=result["groups"],
                                               hot_settings=hot_settings)
+    result["scene_consumers"] = scene_consumers(scene)
     result["software_probe"] = software_probe_timings(result, inputs, source, roles)
     # DXGI arguments, SDK policy and actual scans are independent observations.
     def policies(records, keys):
@@ -1551,12 +1609,13 @@ def collect(args, directory, report):
         if "segments" in analysis:
             report["reflex"] = dict(scope=analysis["scope"], steady_state=False, counts=analysis["counts"],
                                     segments=[{k: part[k] for k in ("identity", "chain", "start_qpc", "end_qpc",
-                                                                    "counts", "receipt_mismatches", "hardware_dxgi")}
+                                                                    "counts", "receipt_mismatches", "hardware_dxgi",
+                                                                    "scene_consumers")}
                                               for part in analysis["segments"]])
         else:
             report["reflex"] = {key: analysis[key] for key in ("counts", "events", "rejected", "hardware_dxgi", "dxgi_join",
                                                               "receipt_mismatches", "periods", "policy", "probe_route",
-                                                              "software_probe", "frayxel")}
+                                                              "software_probe", "frayxel", "scene_consumers")}
         observed = analysis["counts"]["linked"] > 0
         report["reflex"].update(available=observed, status="observed_samples" if observed else "insufficient_evidence")
 
