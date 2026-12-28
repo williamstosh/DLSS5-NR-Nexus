@@ -3010,6 +3010,7 @@ inline constexpr Translation kKo[] = {
     {"Layer view unavailable on this output", "이 출력에서 레이어를 사용할 수 없음"},
     {"Layer view synchronization unavailable", "레이어 동기화 불가"},
     {"Last accepted input is stale", "마지막 입력이 오래됨"},
+    {"Selected model uses color only; no motion or depth input.", "선택한 모델은 색상만 사용하며 모션 및 깊이 입력은 없습니다."},
     {"Waiting for the selected consumer", "선택한 기능의 실제 입력 대기 중"},
     {"All: image / depth / motion / check.", "모두: 이미지 / 깊이 / 움직임 / 확인."},
     {"Depth: warm near, cool far; stripes mean missing.", "깊이: 따뜻한 색은 가까움, 차가운 색은 멂, 줄무늬는 입력 없음."},

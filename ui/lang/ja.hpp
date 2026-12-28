@@ -3010,6 +3010,7 @@ inline constexpr Translation kJa[] = {
     {"Layer view unavailable on this output", "この出力では表示できません"},
     {"Layer view synchronization unavailable", "レイヤーの同期を利用できません"},
     {"Last accepted input is stale", "最後の入力が古くなりました"},
+    {"Selected model uses color only; no motion or depth input.", "選択したモデルはカラーのみを使用し、モーションや深度入力はありません。"},
     {"Waiting for the selected consumer", "選択した機能の入力を待機中"},
     {"All: image / depth / motion / check.", "すべて: 画像／深度／動き／確認。"},
     {"Depth: warm near, cool far; stripes mean missing.", "深度: 暖色は近く、寒色は遠く、縞はデータなし。"},

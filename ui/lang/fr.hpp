@@ -3010,6 +3010,7 @@ inline constexpr Translation kFr[] = {
     {"Layer view unavailable on this output", "Vue indisponible sur cette sortie"},
     {"Layer view synchronization unavailable", "Synchronisation de la vue indisponible"},
     {"Last accepted input is stale", "Dernière entrée acceptée obsolète"},
+    {"Selected model uses color only; no motion or depth input.", "Le modèle sélectionné utilise uniquement la couleur, sans mouvement ni profondeur."},
     {"Waiting for the selected consumer", "En attente du consommateur sélectionné"},
     {"All: image / depth / motion / check.", "Tout : image / profondeur / mouvement / contrôle."},
     {"Depth: warm near, cool far; stripes mean missing.", "Profondeur : chaud = proche, froid = loin, rayures = absent."},

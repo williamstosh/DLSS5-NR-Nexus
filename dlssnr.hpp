@@ -44840,28 +44840,36 @@ inline void DrawLayerViewDiagnostics(reshade::api::effect_runtime* runtime) {
       choice >= 0) {
     request.mode = static_cast<lv::Mode>(choice);
   }
+  const auto actual = lv::ReadDetails(request.consumer);
+  const int64_t now = SteadyNowNs();
+  const bool fresh = actual && now >= actual->observed_ns
+      && now - actual->observed_ns <= scene_feed::MAX_AGE_NS;
   if (request.mode != lv::Mode::OFF) {
     float opacity = request.opacity * 100.f;
     ui::RowLabel("Overlay opacity");
     if (ui::Slider("##layer_view_opacity", &opacity, 0.f, 100.f, "%.0f%%", nullptr)) request.opacity = opacity / 100.f;
     const bool changed = request.mode != previous_request.mode || request.consumer != previous_request.consumer
         || request.opacity != previous_request.opacity;
-    switch (changed ? lv::Display::WAITING : lv::display.load(std::memory_order_relaxed)) {
-      case lv::Display::SHOWN:
-        ImGui::TextColored(ui::CurrentTheme().good, "%s", ui::Tr("Layer view displayed"));
-        break;
-      case lv::Display::NO_VIEW:
-        ImGui::TextWrapped("%s", ui::Tr("Layer view unavailable on this output"));
-        break;
-      case lv::Display::NO_FENCE:
-        ImGui::TextWrapped("%s", ui::Tr("Layer view synchronization unavailable"));
-        break;
-      case lv::Display::STALE:
-        ImGui::TextWrapped("%s", ui::Tr("Last accepted input is stale"));
-        break;
-      default:
-        ImGui::TextWrapped("%s", ui::Tr("Waiting for the selected consumer"));
-        break;
+    if (fresh && actual->color_only) {
+      ImGui::TextWrapped("%s", ui::Tr("Selected model uses color only; no motion or depth input."));
+    } else {
+      switch (changed ? lv::Display::WAITING : lv::display.load(std::memory_order_relaxed)) {
+        case lv::Display::SHOWN:
+          ImGui::TextColored(ui::CurrentTheme().good, "%s", ui::Tr("Layer view displayed"));
+          break;
+        case lv::Display::NO_VIEW:
+          ImGui::TextWrapped("%s", ui::Tr("Layer view unavailable on this output"));
+          break;
+        case lv::Display::NO_FENCE:
+          ImGui::TextWrapped("%s", ui::Tr("Layer view synchronization unavailable"));
+          break;
+        case lv::Display::STALE:
+          ImGui::TextWrapped("%s", ui::Tr("Last accepted input is stale"));
+          break;
+        default:
+          ImGui::TextWrapped("%s", ui::Tr("Waiting for the selected consumer"));
+          break;
+      }
     }
     if (request.mode == lv::Mode::ALL) {
       ImGui::TextWrapped("%s", ui::Tr("All: image / depth / motion / check."));
@@ -44895,19 +44903,21 @@ inline void DrawLayerViewDiagnostics(reshade::api::effect_runtime* runtime) {
       default: return SceneSourceLabel(scene_feed::Source::NONE);
     }
   };
-  const auto actual = lv::ReadDetails(request.consumer);
   if (!actual) {
     ImGui::TextWrapped("%s", ui::Tr("Waiting for the selected consumer"));
     return;
   }
-  const int64_t now = SteadyNowNs();
-  if (now < actual->observed_ns || now - actual->observed_ns > scene_feed::MAX_AGE_NS) {
+  if (!fresh) {
     ImGui::TextColored(ui::CurrentTheme().warn, "%s", ui::Tr("Last accepted input is stale"));
   }
   const char* api = (actual->api == lv::Api::DX11 ? "DX11" : actual->api == lv::Api::DX12 ? "DX12" : "Vulkan");
   ImGui::TextWrapped("%s · %s #%llu", api, ui::Tr("Accepted frame"), static_cast<unsigned long long>(actual->frame_serial));
   ImGui::TextWrapped("%s: %ux%u → %ux%u", ui::Tr("Input / output"), actual->render_width,
       actual->render_height, actual->output_width, actual->output_height);
+  if (actual->color_only) {
+    ImGui::TextWrapped("%s", ui::Tr("Selected model uses color only; no motion or depth input."));
+    return;
+  }
   const auto plane = [&](const char* label, const lv::PlaneDetails& value) {
     ImGui::TextWrapped("%s: %s", ui::Tr(label), source_label(value.origin));
     if (!value.resource || !value.region.width || !value.region.height) {
