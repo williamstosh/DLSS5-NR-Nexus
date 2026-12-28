@@ -232,14 +232,14 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     const auto& picture = pass.inputs[graph.color];
     const auto& target = pass.outputs[graph.output];
     auto* source = resources.inputs[graph.color].Get();
-    if (!source || !resources.outputs[graph.output] || (!pass.compute && !pass.draw.count)) return false;
+    if (!source || !resources.outputs[graph.output] || (!graph.camera_event && !pass.compute && !pass.draw.count)) return false;
     // As in PlainDispatch, a predicated command may perform no writes.
     // This constrains substitution only. The pass still supplies its guides.
     ComPtr<ID3D11Predicate> predicate;
     BOOL value = FALSE;
     context->GetPredication(&predicate, &value);
     if (predicate) return false;
-    if (!pass.compute) {
+    if (!pass.compute && !graph.camera_event) {
       ComPtr<ID3D11RasterizerState> raster;
       context->RSGetState(&raster);
       if (raster) {
@@ -263,7 +263,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     Transfer mode = COPY;
     // A scale draw still runs its own shader and consumes a view of
     // the same format. The transfer to its RTV is the game's.
-    if (!graph.scale_draw && policy::ToneOutput(picture.format, target.format)) {
+    if (!graph.scale_draw && !graph.camera_event && policy::ToneOutput(picture.format, target.format)) {
       const auto encoding = tone.Observe(context, pass, resources);
       if (!tone.proof.Known()) return false;
       const bool srgb = picture.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
@@ -297,7 +297,9 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     }
     // Use the game's typed SRV, including its sRGB and typeless mappings.
     ComPtr<ID3D11ShaderResourceView> view;
-    if (pass.compute) {
+    if (graph.camera_event) {
+      view = resources.camera_view;
+    } else if (pass.compute) {
       context->CSGetShaderResources(picture.slot, 1, &view);
     } else {
       context->PSGetShaderResources(picture.slot, 1, &view);
@@ -365,6 +367,13 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     if (target.format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
       if (!Pack(context, result, target.format, target.width, target.height, false)) return false;
       result = packed.Get();
+    }
+
+    // AfterEverything has no pending game command. The camera and its
+    // auxiliary targets already ran. Copy only the successful private result.
+    if (pass.graph.camera_event) {
+      context->CopySubresourceRegion(resources.outputs[slot].Get(), target.subresource, 0, 0, 0, result, 0, nullptr);
+      return true;
     }
 
     // ApplyEffect's side-output rule at the last reversible point. The native

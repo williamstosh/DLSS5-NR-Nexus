@@ -203,7 +203,7 @@ struct DisplayProof {
   uint64_t other_depth = 0, motion = 0, other_motion = 0;
   ComPtr<ID3D11Texture2D> before_ui;
   bool unity_motion = false;
-  uint32_t scale_pass = 0, scene_width = 0, scene_height = 0;
+  uint32_t scale_pass = 0, scene_width = 0, scene_height = 0, camera_event = 0;
 
   template <class Fields>
   bool Matches(const Fields& fields) const noexcept {
@@ -338,7 +338,7 @@ class Tracker {
     if (!unity || unity->seen || finished) return;
     unity->Capture(context, frame, writes_[current_], scene.trace.Size());
     if (unity->seen) {
-      depth_source.EndCamera(context);
+      unity->scale_depth = depth_source.EndCamera(context);
       unity->ReleaseTargets();
     }
   }
@@ -698,7 +698,9 @@ class Tracker {
   }
 
   void ScaleDraw(ID3D11DeviceContext* context, Pass& pass, const Resources& resources) noexcept {
-    if (unity && unity->request.Scale() && !pass.compute) {
+    if (unity && unity->camera_event && !pass.compute) {
+      unity->Redirect(context, pass, scene.trace);
+    } else if (unity && unity->request.Scale() && !pass.compute) {
       unity->ScaleDraw(context, pass, resources, writes_[current_], scene.trace.Size(), depth_source, accepted);
     }
   }
@@ -744,8 +746,11 @@ class Tracker {
       } else if (unity->visible && unity->saved) {
         proof.frame = frame;
         proof.unity_motion = unity->paired;
+        proof.camera_event = unity->camera_event;
         const auto& color = unity->color.source;
-        if (unity->request.layer && !unity->turned && color.width == frame.width && color.height == frame.height) {
+        if (unity->scaled_layer) {
+          proof.before_ui = unity->after_scale.image;
+        } else if (unity->request.layer && !unity->turned && color.width == frame.width && color.height == frame.height) {
           proof.before_ui = unity->color.image;
         }
       }

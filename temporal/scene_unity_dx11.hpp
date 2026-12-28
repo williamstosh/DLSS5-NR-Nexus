@@ -19,7 +19,7 @@ struct UnityRequest {
   uintptr_t owner = 0;
   bool motion = false, layer = false;
   uint32_t draw_width = 0, draw_height = 0;
-  bool urp = false;
+  bool urp = false, scene_sr = false;
 
   bool Scale() const noexcept { return draw_width && draw_height; }
 };
@@ -174,12 +174,15 @@ struct UnitySceneSource {
   UnityRequest request;
   UrpBlit path;
   uint64_t scale_depth = 0;
-  uint32_t scale_pass = 0;
+  uint32_t scale_pass = 0, camera_event = 0;
   Written last;
   std::array<Written, ::scene_feed::graph::kFrontier> vectors{};
   uint32_t count = 0;
   ::scene_feed::live_policy::DepthPicker picker;
-  SceneCopy color, velocity;
+  SceneCopy color, velocity, after_scale;
+  bool scaled_layer = false;
+  uintptr_t redirected = 0;
+  size_t redirected_at = 0;
   std::shared_ptr<MotionAudit> audit;
   size_t at = 0;
   uintptr_t output = 0;
@@ -196,11 +199,12 @@ struct UnitySceneSource {
     else path.Next();
     path.screen = screen;
     scale_depth = 0;
-    scale_pass = 0;
+    scale_pass = camera_event = 0;
     ReleaseTargets();
     request = next;
-    output = 0;
-    seen = saved = paired = visible = turned = false;
+    output = redirected = 0;
+    seen = saved = paired = visible = turned = scaled_layer = false;
+    if (!request.scene_sr || !request.layer) after_scale = {};
     if (!next.motion) {
       velocity = {};
       picker = {};
@@ -241,7 +245,7 @@ struct UnitySceneSource {
       uses[used++] = {surface.id, (use->rank << 24) | (std::min)(use->draws, 0x00ffffffu)};
     }
     const auto velocity_key = picker.Update(uses.data(), used);
-    if (!request.layer && !velocity_key) return;
+    if (!request.layer && !request.scene_sr && !velocity_key) return;
     saved = color.Save(context, target, last.texture.Get());
     if (!saved || !velocity_key) return;
     for (uint32_t i = 0; i < count; ++i) {
@@ -251,6 +255,46 @@ struct UnitySceneSource {
         if (uses[j].key == velocity_key) paired = velocity.Save(context, candidate.surface, candidate.texture.Get());
       }
       break;
+    }
+  }
+
+  // MFG Unlocker Chain::SceneEvent. The camera has already drawn its
+  // picture. This is a write-back opportunity, never a synthetic draw.
+  bool CameraPass(Pass& pass, Resources& resources) noexcept {
+    if (!saved || !request.scene_sr || !resources.outputs[0]) return false;
+    const auto& picture = color.source;
+    camera_event = pass.index;
+    pass.inputs[0] = pass.outputs[0] = picture;
+    pass.colors = pass.input_count = pass.output_count = 1;
+    resources.camera_view = color.view;
+    resources.inputs[0] = color.image;
+    pass.graph = {.color = 0, .output = 0, .width = picture.width, .height = picture.height, .camera_event = true};
+    if (picture.width != pass.frame.width || picture.height != pass.frame.height) {
+      pass.graph.stretch = Stretch::RESAMPLE;
+    }
+    return true;
+  }
+
+  // OpenRedirect / RedirectReads: borrow the game's own final blit so
+  // Unity still applies its UV orientation, transfer and alpha. Never
+  // replace a later write into a recycled camera target with an old copy.
+  void Redirect(ID3D11DeviceContext* context, Pass& pass, const ::scene_feed::graph::Trace& trace) const noexcept {
+    if (!camera_event || !pass.draw.count || pass.output_count != 1) return;
+    const auto& target = pass.outputs[0];
+    if (target.width != pass.frame.width || target.height != pass.frame.height || target.subresource || target.samples != 1
+        || (color.source.width == pass.frame.width && color.source.height == pass.frame.height)) return;
+    for (uint32_t i = 0; i < pass.input_count; ++i) {
+      const auto& read = pass.inputs[i];
+      if (read.id != output || read.subresource || read.mip) continue;
+      for (size_t j = at; j < trace.Size(); ++j) {
+        const auto& step = trace.At(j);
+        for (uint32_t k = 0; k < step.writes; ++k) if (step.write[k] == output) return;
+      }
+      if (!PlainScaleTarget(context, pass.frame.width, pass.frame.height, true)) return;
+      pass.graph.camera_redirect = true;
+      pass.graph.stretch_input = i;
+      pass.graph.stretch = Stretch::RESAMPLE;
+      return;
     }
   }
 
@@ -330,8 +374,10 @@ struct UnitySceneSource {
     if (!seen || !displayed || !linked) return;
     namespace graph = ::scene_feed::graph;
     graph::Outputs follows;
-    follows.textures[follows.count++] = output;
-    for (size_t i = at; i < trace.Size() && follows.count; ++i) {
+    // A game's stretch can target an intermediate followed by a copy.
+    // Follow the actual replacement, independent of the previous buffer.
+    follows.textures[follows.count++] = redirected ? redirected : output;
+    for (size_t i = redirected ? redirected_at : at; i < trace.Size() && follows.count; ++i) {
       const auto& step = trace.At(i);
       bool stretch = false;
       if (step.kind == graph::Kind::Pixel && !step.preserves && step.writes == 1 && step.write[0] == displayed) {

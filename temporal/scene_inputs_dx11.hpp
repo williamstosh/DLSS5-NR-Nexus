@@ -76,7 +76,7 @@ struct GraphEvidence {
   std::optional<bool> reversed;
   uint32_t motion_previous = UINT32_MAX;
   bool part = false, cut = false;
-  bool traced_history = false, scale_draw = false;
+  bool traced_history = false, scale_draw = false, camera_event = false, camera_redirect = false;
   Stretch stretch = Stretch::NONE;
   uint32_t stretch_input = UINT32_MAX;
 };
@@ -122,6 +122,9 @@ struct Resources {
   ComPtr<ID3D11Buffer> view_buffer;
   uint32_t globals_bytes = 0, globals_offset = 0, globals_size = 0;
   ComPtr<ID3D11Buffer> globals_buffer;
+  // The camera event has no bound PS slot. Its view is a private
+  // typed snapshot of what was rendered before the interface.
+  ComPtr<ID3D11ShaderResourceView> camera_view;
   // Compact arrays follow Pass::inputs and Pass::outputs, not register numbers.
   std::array<ComPtr<ID3D11Texture2D>, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> inputs;
   std::array<ComPtr<ID3D11Texture2D>, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> outputs;

@@ -1069,10 +1069,14 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     ComPtr<ID3D11Buffer> camera_buffer;
     const D3D11_BUFFER_DESC cb_desc{.ByteWidth = 128, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
     Check(SUCCEEDED(device->CreateBuffer(&cb_desc, nullptr, &camera_buffer)), "scale camera CB");
+    static bool native_picture = false;
+    static unsigned evaluations = 0;
     const auto dispatch = [](const sr::FrameDx11& frame) noexcept {
+      ++evaluations;
       Check(frame.color.resource && frame.depth.resource && frame.motion.resource
             && frame.render_width == WIDTH && frame.render_height == HEIGHT
-            && frame.output_width == W && frame.output_height == H && !frame.discovered_motion
+            && frame.output_width == (native_picture ? WIDTH : W) && frame.output_height == (native_picture ? HEIGHT : H)
+            && !frame.discovered_motion
             && frame.depth_inverted && frame.jitter_x == 0.f && frame.jitter_y == 0.f, "scale uses scene guides");
       ComPtr<ID3D11UnorderedAccessView> view;
       Check(SUCCEEDED(device->CreateUnorderedAccessView(frame.output.resource, nullptr, &view)), "private upscale result");
@@ -1083,14 +1087,22 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     const auto restore = target;
     target = camera_target;
     uint64_t number = 0;
-    for (unsigned step = 0; step < 9; ++step) {
-      const bool indirect = step >= 4;
+    for (unsigned step = 0; step < 20; ++step) {
+      const bool camera = step >= 9;
+      const bool overwritten = step == 14;
+      native_picture = step >= 15;
+      const auto epoch = SCALE + camera + native_picture;
+      const auto w = native_picture ? WIDTH : W, h = native_picture ? HEIGHT : H;
+      auto* shown = native_picture ? low.Get() : screen.Get();
+      const bool indirect = (!camera && step >= 4) || step == 13;
       const bool lost = step == 7;
-      const bool blocked = step == 3;
-      const bool written = step == 1 || step == 6 || lost;
-      scene::OnPresent(context, number, SCALE, true, true, dispatch, Retire, {}, 0, blocked);
-      feed::OnPresent(context, number, W, H, true, SCALE, screen.Get(), true, feed::MotionFamily::eNone,
-                      true, 1, nullptr, {773, true, false, WIDTH, HEIGHT, true});
+      const bool blocked = step == 3 || step == 12 || step == 18;
+      const bool written = step == 1 || step == 6 || lost || step == 10 || step == 13 || step == 16 || step == 19;
+      scene::OnPresent(context, number, epoch, true, true, dispatch, Retire, {}, 0, blocked);
+      const feed::UnityRequest request = camera
+          ? feed::UnityRequest{.owner = 773, .motion = true, .layer = true, .scene_sr = true}
+          : feed::UnityRequest{773, true, false, WIDTH, HEIGHT, true};
+      feed::OnPresent(context, number, w, h, true, epoch, shown, true, feed::MotionFamily::eNone, true, 1, nullptr, request);
       ++number;
       namespace api = reshade::api;
       auto& buffers = graph::window.tracker->depth_source.vertex->buffers;
@@ -1103,13 +1115,45 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
       context->VSSetConstantBuffers(1, 1, camera_buffer.GetAddressOf());
       context->PSSetShader(pixel.Get(), nullptr, 0);
       draw_view(Mode::NORMAL);
+      const bool failure = step == 2 || step == 11 || step == 17;
+      next_result = failure ? sr::DispatchResult::FAILED : sr::DispatchResult::SUCCESS;
+      if (camera) {
+        const auto prior = evaluations;
+        feed::UnityScene(773, number - 1);
+        feed::UnityScene(773, number - 1);
+        Check(evaluations == prior + (written || failure || overwritten), "evaluate once at AfterEverything, before the next game draw");
+        if (overwritten) {
+          graph::Transfer(context, low.Get(), nullptr, graph::graph::Kind::Clear);
+          const float green[]{0, .75f, 0, 1};
+          context->ClearRenderTargetView(camera_target.Get(), green);
+        }
+        if (native_picture) {
+          const auto proof = feed::FinishGraph(context, number, epoch, w, h, shown);
+          bool committed = false;
+          if (scene::QualifyDisplay(context, number, epoch, {}, proof) == scene::DisplayStatus::READY)
+            scene::Read(context, number, epoch, &committed);
+          Check(!proof.confirmed && !proof.scale_pass && committed == written, "camera event is not a TAA or scale draw");
+          context->CopySubresourceRegion(readback.Get(), 0, 0, 0, 0, shown, 0, nullptr);
+          D3D11_MAPPED_SUBRESOURCE camera_readback{};
+          Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &camera_readback)), "read Unity camera");
+          const auto rgba = *static_cast<const uint32_t*>(camera_readback.pData);
+          context->Unmap(readback.Get(), 0);
+          Check(rgba == (written ? 0xff0000ffu : 0xff004080u), "only successful DLAA can update the camera");
+          Check(proof.before_ui && proof.before_ui.Get() != shown, "camera layer has its own lifetime");
+          context->CopySubresourceRegion(readback.Get(), 0, 0, 0, 0, proof.before_ui.Get(), 0, nullptr);
+          Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &camera_readback)), "read updated camera layer");
+          const auto layer = *static_cast<const uint32_t*>(camera_readback.pData);
+          context->Unmap(readback.Get(), 0);
+          Check(layer == rgba, "HUD-less color must follow the successful writer");
+          continue;
+        }
+      }
       context->PSSetShader(stretch.Get(), nullptr, 0);
       context->PSSetShaderResources(3, 1, input.GetAddressOf());
       const D3D11_VIEWPORT area{.Width = float(W), .Height = float(H), .MaxDepth = 1};
       context->RSSetViewports(1, &area);
       context->OMSetRenderTargets(1, indirect ? temporary.GetAddressOf() : destination.GetAddressOf(), nullptr);
       graph::window.dirty.store(graph::Window::ALL);
-      next_result = step == 2 ? sr::DispatchResult::FAILED : sr::DispatchResult::SUCCESS;
       const auto took = feed::internal::Observe(context, false, {}, {.count = 3});
       Check(took == written, "only an evaluated, routed camera replaces the stretch input");
       if (!took) context->Draw(3, 0);
@@ -1123,10 +1167,10 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
         graph::Transfer(context, screen.Get(), larger.Get(), graph::graph::Kind::Copy);
         context->CopyResource(screen.Get(), larger.Get());
       }
-      const auto proof = feed::FinishGraph(context, number, SCALE, W, H, screen.Get());
+      const auto proof = feed::FinishGraph(context, number, epoch, W, H, screen.Get());
       bool committed = false;
-      const auto state = scene::QualifyDisplay(context, number, SCALE, {}, proof);
-      auto recovered = state == scene::DisplayStatus::READY ? scene::Read(context, number, SCALE, &committed) : std::nullopt;
+      const auto state = scene::QualifyDisplay(context, number, epoch, {}, proof);
+      auto recovered = state == scene::DisplayStatus::READY ? scene::Read(context, number, epoch, &committed) : std::nullopt;
       bool reconstructed = false;
       scene::CompleteDepth(context, proof, recovered, nullptr, false, false, &reconstructed);
       Check(committed == (written && !lost) && !proof.confirmed, "a missing final blit cannot claim SR or TAA");
@@ -1135,8 +1179,18 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
       Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &result)), "read processed stretch");
       const auto rgba = *static_cast<const uint32_t*>(result.pData);
       context->Unmap(readback.Get(), 0);
-      Check(rgba == (written ? 0xffffff00u : 0xffff8040u), "the original game shader keeps its color transform");
+      Check(rgba == (written ? 0xffffff00u : overwritten ? 0xffff00bfu : 0xffff8040u),
+            "the original game shader keeps its color transform and later writes");
+      if (camera && committed) {
+        Check(proof.before_ui && proof.before_ui != screen, "post-blit layer was not saved");
+        context->CopyResource(readback.Get(), proof.before_ui.Get());
+        Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &result)), "read post-blit scene layer");
+        const auto layer = *static_cast<const uint32_t*>(result.pData);
+        context->Unmap(readback.Get(), 0);
+        Check(layer == rgba, "the SR layer includes the game's display transform");
+      }
     }
+    std::puts("PASS Unity AfterEverything in-place, stretch to screen or intermediate, later writes, HUD-less and SDK recovery");
     scene::Reset();
     feed::Reset(context);
     ID3D11Buffer* unbound = nullptr;

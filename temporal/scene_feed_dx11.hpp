@@ -58,16 +58,18 @@ inline State state;
 inline std::atomic<ID3D11DeviceContext*> active_context{nullptr};
 inline std::atomic_bool active_draws{false};
 
+inline thread_local bool observing_pass = false;
+
+struct ObservationScope {
+  ObservationScope() { observing_pass = true; }
+  ~ObservationScope() { observing_pass = false; }
+};
+
 inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint32_t, 3> groups = {},
                     Draw draw = {}) noexcept {
   if (context == nullptr || active_context.load(std::memory_order_acquire) != context || !scene_feed::Enabled()) return false;
-  static thread_local bool inside = false;
-  if (inside) return false;
-  struct Guard {
-    bool* flag;
-    ~Guard() { *flag = false; }
-  } guard{&inside};
-  inside = true;
+  if (observing_pass) return false;
+  const ObservationScope guard;
 #if defined(NR_NEXUS_DEV_CONTROL)
   CpuSample lookup(compute ? &cpu_trace.dispatch : &cpu_trace.draw, 17);
 #endif
@@ -197,7 +199,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
     if (surface.kind == Kind::MOTION) ++pass.motions;
   }
   if (window.tracing) {
-    discovery::Record(context, &pass, reader, window.unity.Scale() ? &resources : nullptr);
+    discovery::Record(context, &pass, reader, window.unity.Scale() || window.unity.scene_sr ? &resources : nullptr);
     if (indirect) return false;
     if ((pass.graph.accepted || pass.graph.stretch_input < pass.input_count) && window.observer) match = true;
   }
@@ -225,7 +227,21 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   CpuSample observer(&cpu_trace.observer);
 #endif
   if (!scene_feed::Enabled() || window.scene_generation != scene_feed::Generation()) return false;
-  return window.observer(context, pass, resources) && (compute || draw.count);
+  const bool replaced = window.observer(context, pass, resources) && (compute || draw.count);
+  if (replaced && pass.graph.camera_redirect) {
+    // Before UI means the actual scene delivered to the screen. Keep the
+    // matching full-size post-blit image, not the low camera texture.
+    auto& graph = discovery::window;
+    std::lock_guard lock(graph.mutex);
+    if (graph.tracker && graph.tracker->unity && !graph.tracker->finished
+        && graph.tracker->frame.epoch == pass.frame.epoch && graph.tracker->frame.sequence == pass.frame.sequence) {
+      auto& source = *graph.tracker->unity;
+      source.redirected = pass.outputs[0].id;
+      source.redirected_at = graph.tracker->scene.trace.Size();
+      source.scaled_layer = window.unity.layer && source.after_scale.Save(context, pass.outputs[0], resources.outputs[0].Get());
+    }
+  }
+  return replaced;
 }
 
 }  // namespace internal
@@ -285,17 +301,48 @@ inline void Reset(ID3D11DeviceContext* context = nullptr, reshade::api::command_
 // Unity CameraEvent.AfterEverything. Keep the same state -> graph lock
 // order as FinishGraph. Off, a new owner or a late callback is a no-op.
 inline void UnityScene(uintptr_t owner, uint64_t base) noexcept {
-  if (!owner || !scene_feed::Enabled()) return;
-  const auto& state = internal::state;
-  std::lock_guard state_lock(internal::state.mutex);
+  if (!owner || !scene_feed::Enabled() || internal::observing_pass) return;
+  const internal::ObservationScope observing;
+  auto& state = internal::state;
+  std::unique_lock state_lock(state.mutex);
   const auto& current = state.current;
   if (!state.context || current.unity.owner != owner || current.frame.sequence != base + 1
       || !current.tracing || current.scene_generation != scene_feed::Generation()) return;
   auto& graph = discovery::window;
-  std::lock_guard graph_lock(graph.mutex);
+  std::unique_lock graph_lock(graph.mutex);
   if (!graph.tracker || graph.active.load(std::memory_order_relaxed) != state.context) return;
   graph.Flush();
-  graph.tracker->CaptureUnity(state.context);
+  auto* source = graph.tracker->unity.get();
+  if (!source || source->seen || graph.tracker->finished) return;
+  auto* context = state.context;
+  if (!current.unity.scene_sr || !current.observer) {
+    graph.tracker->CaptureUnity(context);
+    return;
+  }
+  Resources resources;
+  resources.outputs[0] = source->last.texture;
+  graph.tracker->CaptureUnity(context);
+  Pass pass{.frame = current.frame, .index = ++state.index};
+  if (!source->CameraPass(pass, resources)) return;
+  const auto observer = current.observer;
+  const bool layer = current.unity.layer;
+  graph_lock.unlock();
+  state_lock.unlock();
+
+  // Evaluating or retiring a feature may call the SDK observer itself.
+  // Do not enter either with an acquisition lock or Unity's lease held.
+  LARGE_INTEGER now{};
+  QueryPerformanceCounter(&now);
+  pass.qpc = now.QuadPart;
+  ComPtr<ID3D11Predicate> predicate;
+  BOOL expected = FALSE;
+  context->GetPredication(&predicate, &expected);
+  if (predicate) context->SetPredication(nullptr, FALSE);
+  if (observer(context, pass, resources) && layer) {
+    // The in-place result now precedes Unity's UI. Reuse the saved plane.
+    discovery::CopyWhole(context, resources.inputs[0].Get(), resources.outputs[0].Get(), 0);
+  }
+  if (predicate) context->SetPredication(predicate.Get(), expected);
 }
 
 // Seal before consumers read the current frame. OnPresent opens the next

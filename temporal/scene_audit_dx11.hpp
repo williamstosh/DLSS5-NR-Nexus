@@ -254,7 +254,7 @@ class MotionAudit {
   // inputs here are private copies from a single Unity camera marker.
   bool ObserveScene(ID3D11DeviceContext* context, Frame frame, const discovery::UnitySceneSource& source,
                     AuditedMotion* output) noexcept {
-    if ((!source.visible && !source.scale_pass) || !source.paired || !source.color.view || !source.velocity.view) return false;
+    if ((!source.visible && !source.scale_pass && !source.camera_event) || !source.paired || !source.color.view || !source.velocity.view) return false;
     // The upstream Unity reading is for Built-in only. Scriptable
     // pipelines use the full image comparison without an engine hint.
     frame.family = source.request.urp ? MotionFamily::eNone : MotionFamily::eUnityBuiltIn;
