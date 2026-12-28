@@ -91,9 +91,9 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
     if (!$FullscreenMode) { $source += "SourceWindowed=$([int]$SourceWindowed.IsPresent)" }
     if ($SourceSyncInterval -ge 0) { $source += "SourceSyncInterval=$SourceSyncInterval" }
     if ($BridgeSource -and $SceneFields) {
-        if ($FixtureApi -notin 'dx11','vk' -or $LegacyApi -or $DepthScene -or $SwitchAt -or $AbruptAt -or
-                ($Signal -and $Signal -ne 'sdr8')) {
-            throw 'SceneFields requires one DX11 or Vulkan SDR8 window, clean exit and no DepthScene.'
+        if ($FixtureApi -notin 'dx11','dx12','vk' -or $LegacyApi -or $SwitchAt -or $AbruptAt -or
+                ($DepthScene -and $FixtureApi -ne 'dx12') -or $DepthCamera -or ($Signal -and $Signal -ne 'sdr8')) {
+            throw 'SceneFields needs one DX11/DX12/Vulkan SDR8 window and clean exit. Only DX12 allows optional depth without camera.'
         }
         $options += '--scene-fields'
     }
@@ -357,6 +357,7 @@ function Assert-PipelineDx10MsaaFallback($Started, [string]$SourceLog, $Records)
 
 function Get-PipelineSceneName([string]$FixtureApi) {
     if ($FixtureApi -eq 'vk') { return 'vk-mrt' }
+    if ($FixtureApi -eq 'dx12') { return 'dx12-mrt' }
     if ($FixtureApi -eq 'dx11') { return 'ue4-taa' }
     throw 'Unknown scene field API.'
 }

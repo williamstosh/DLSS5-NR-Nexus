@@ -88,7 +88,8 @@ struct DepthScene {
   }
 
   static Microsoft::WRL::ComPtr<ID3DBlob> Compile(bool complementary = false, bool reversed = false,
-                                                 bool camera = false, const char* profile = "vs_4_0", bool tiled = false) {
+                                                 bool camera = false, const char* profile = "vs_4_0", bool tiled = false,
+                                                 bool background_first = false) {
     static constexpr char SHADER[] = R"(
       cbuffer Bounds : register(b0) {
         float4 foreground;
@@ -108,6 +109,10 @@ struct DepthScene {
         float4 world = float4(x * z / projection[0][0], y * z, z, 1);
         return mul(projection, mul(view, world));
         #else
+        // Motion-only DX12 uses the same two instances without a depth test.
+        #if BACKGROUND_FIRST
+        instance ^= 1u;
+        #endif
         float4 box = instance == 0 ? foreground : float4(-1, 1, 1, -1);
         #if TILED
         box.xz = clamp(box.xz, tile.x, tile.y);
@@ -125,6 +130,7 @@ struct DepthScene {
     )";
     const D3D_SHADER_MACRO planes[] = {
         {"USE_CAMERA", camera ? "1" : "0"}, {"TILED", tiled ? "1" : "0"},
+        {"BACKGROUND_FIRST", background_first ? "1" : "0"},
         {"NEAR_Z", reversed ? "0.8" : "0.2"}, {"FAR_Z", reversed ? "0.2" : "0.8"}, {nullptr, nullptr}};
     Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
     const auto hr = D3DCompile(complementary ? PARTITION : SHADER, (complementary ? sizeof(PARTITION) : sizeof(SHADER)) - 1,

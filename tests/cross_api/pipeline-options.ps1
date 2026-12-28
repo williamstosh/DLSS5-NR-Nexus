@@ -33,7 +33,8 @@ try {
                        @{ Api='gl'; WglCdsProbe='W'; FullscreenMode='Borderless'; SwitchAt=10 },
                        @{ Api='gl'; WglCdsProbe='W'; FullscreenMode='Borderless'; AbruptAt=10 },
                        @{ Api='dx12'; SourceDepthDX11=1 }, @{ Api='dx12'; DepthScene=$true; DepthSamples=4 },
-                       @{ Api='dx12'; SceneFields=$true }, @{ SceneFields=$true; DepthScene=$true },
+                       @{ Api='dx10'; SceneFields=$true }, @{ SceneFields=$true; DepthScene=$true },
+                       @{ Api='dx12'; SceneFields=$true; DepthScene=$true; DepthCamera=$true },
                        @{ Signal='hdr10'; SceneFields=$true }, @{ SceneFields=$true; SwitchAt=10 },
                        @{ DepthCamera=$true }, @{ Api='gl'; DepthScene=$true; DepthCamera=$true },
                        @{ Signal='hdr10'; DepthScene=$true; DepthCamera=$true },
@@ -99,6 +100,16 @@ try {
     if ($without.arguments.Count -or ($without.source -join ',') -cne 'SourceMaxFrameLatency=0,SourceWindowed=0,SourceDepthDX11=1') {
         throw 'Requesting source depth must not inject drawings or DEV sampling.'
     }
+    $mrt = & $inspect -OutputDirectory $directory -Api dx12 -Architecture x86 -SceneFields
+    if (($mrt.arguments -join ' ') -cne '--scene-fields' -or $mrt.source -match 'Depth|Scene') {
+        throw 'DX12 motion fixture must run without a depth observer setting.'
+    }
+    $mrtDepth = & $inspect -OutputDirectory $directory -Api dx12 -SceneFields -DepthScene -DepthGapAt 3 -DepthGapFrames 2
+    if (($mrtDepth.arguments -join ' ') -cne '--scene-fields --depth-scene --depth-gap-at 3 --depth-gap-frames 2') {
+        throw 'DX12 depth gap must retain the motion scene.'
+    }
+    Assert-PipelineSceneFields @(@{event='started';api='dx12';scene_fields='dx12-mrt'},
+        @{event='finished';api='dx12';frames=42;scene_fields_frames=42;scene_fields_resets=2}) dx12
     $vkFields = & $inspect -OutputDirectory $directory -Api vk -Architecture x86 -SceneFields
     if (($vkFields.arguments -join ' ') -cne '--scene-fields' -or $vkFields.source -match 'Depth|Scene') {
         throw 'Vulkan MRT scene must only change the source application.'
