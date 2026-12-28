@@ -733,6 +733,14 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
       const sl::ResourceTag complement(&image, supply_motion ? sl::kBufferTypeMotionVectors : sl::kBufferTypeDepth,
                                        sl::ResourceLifecycle::eOnlyValidNow, &rect);
       tags::FinishTag(tags::SaveBeforeTag(viewport, token, &complement, 1, gpu.list.Get()), true);
+      // This unrelated view only supplies the role already saved by NGX.
+      sl::Resource other(sl::ResourceType::eTex2d, supply_motion ? game_depth : game_motion);
+      other.state = NATIVE_INPUT_STATE;
+      const auto extent = (supply_motion ? game_depth : game_motion)->GetDesc();
+      const sl::Extent region{.width = static_cast<uint32_t>(extent.Width), .height = extent.Height};
+      const sl::ResourceTag unused(&other, supply_motion ? sl::kBufferTypeDepth : sl::kBufferTypeMotionVectors,
+                                   sl::ResourceLifecycle::eOnlyValidNow, &region);
+      tags::FinishTag(tags::SaveBeforeTag(viewport + 1, token, &unused, 1, gpu.list.Get()), true);
     }
     capture_sr(gpu.list.Get(), fields);
     submit();
@@ -764,7 +772,10 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
                               capture->sr_recording, {true, false}, capture->sr_configuration, true);
       }
       const addon::RuntimeLock lock(native::runtime_mutex);
-      extra = tags::ReadApplication(key, gpu.queue.Get(), stream.standalone_source_begin_ns, now, &capture->sr_source);
+      Check(!tags::ReadApplicationTags(key, gpu.queue.Get(), stream.standalone_source_begin_ns, now),
+            "a complete SL-only read cannot merge different views");
+      extra = tags::ReadMissing(key, gpu.queue.Get(), stream.standalone_source_begin_ns, now, &capture->sr_source,
+                                packet->motion != nullptr, packet->depth != nullptr, false);
       Check(extra && extra->evaluated == (fields == Inputs::MOTION)
                 && static_cast<bool>(extra->motion.snapshot) == !packet->motion
                 && static_cast<bool>(extra->depth.snapshot) == !packet->depth,
@@ -820,6 +831,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
                 && !capture->standalone_readers.empty(), "SL and NGX retain the same submitted guide read");
       const addon::RuntimeLock lock(native::runtime_mutex);
       tags::Retire(viewport);
+      tags::Retire(viewport + 1);
     }
     stream.RetireDx12GuideFrontend();
     stream.temporal_fg_owner = false;

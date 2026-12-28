@@ -380,7 +380,7 @@ inline bool Ready(const Image& image, ID3D12CommandQueue* queue) {
 // the fields the established NR selector still needs and retain each Image
 // through the consumer's receipt.
 inline std::optional<Receipt> Read(uint32_t viewport, std::optional<uint32_t> frame, output_framerate::OutputIdentity owner,
-                                   ID3D12CommandQueue* queue) {
+                                   ID3D12CommandQueue* queue, bool want_motion = true, bool want_depth = true) {
   auto* entry = Find(CurrentKey(viewport, frame));
   if (!entry || !owner || entry->ambiguous || (entry->owner && entry->owner != owner)) return std::nullopt;
   const auto assigned = output_framerate::NativeViewportOutput(viewport);
@@ -392,12 +392,12 @@ inline std::optional<Receipt> Read(uint32_t viewport, std::optional<uint32_t> fr
       .parameters = entry->parameters,
       .motion_parameters = entry->motion_parameters, .depth_parameters = entry->depth_parameters,
       .jitter_known = entry->jitter_known, .motion_compatible = entry->motion_compatible, .evaluated = entry->evaluated};
-  if (motion.identity && motion.identity == depth.identity) return std::nullopt;
+  if (want_motion && want_depth && motion.identity && motion.identity == depth.identity) return std::nullopt;
   const auto readable = [&](const Tag& tag) {
     return (!tag.legacy_owner || tag.legacy_owner == owner) && Ready(tag.image, queue);
   };
-  if (readable(entry->tags[0])) receipt.motion = motion;
-  if (readable(entry->tags[1])) receipt.depth = depth;
+  if (want_motion && readable(entry->tags[0])) receipt.motion = motion;
+  if (want_depth && readable(entry->tags[1])) receipt.depth = depth;
   if (!receipt.motion.texture && !receipt.depth.texture) return std::nullopt;
   return receipt;
 }
@@ -426,7 +426,8 @@ inline void ConfirmRead(const Receipt& receipt, output_framerate::OutputIdentity
 
 inline std::optional<Receipt> ReadApplication(output_framerate::OutputIdentity owner, ID3D12CommandQueue* queue,
                                               int64_t begin, int64_t end,
-                                              const output_framerate::SourceIdentity* native_source = nullptr) {
+                                              const output_framerate::SourceIdentity* native_source = nullptr,
+                                              bool want_motion = true, bool want_depth = true) {
   if (frames.empty() || !owner || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return std::nullopt;
   const auto physical = output_framerate::FindPresentColorOwnerForRoute(owner);
   if (!physical) return std::nullopt;
@@ -434,27 +435,26 @@ inline std::optional<Receipt> ReadApplication(output_framerate::OutputIdentity o
   const auto configuration = configuration_generation.load(std::memory_order_relaxed);
   std::optional<Receipt> result;
   for (const auto& entry : frames) {
-    if (entry.key.configuration != configuration
-        || (!in_turn(entry.tags[0].accepted_ns) && !in_turn(entry.tags[1].accepted_ns))) continue;
+    if (entry.key.configuration != configuration) continue;
+    // Exclude roles already supplied by NGX before comparing views, tokens
+    // or recordings. Their tags never participate in this read.
+    const bool motion = want_motion && in_turn(entry.tags[0].accepted_ns);
+    const bool depth = want_depth && in_turn(entry.tags[1].accepted_ns);
+    if (!motion && !depth) continue;
     const auto bound = output_framerate::NativeViewportOutput(entry.key.viewport);
     if (bound && bound != physical && bound != owner) continue;
     if (entry.owner && entry.owner != physical && entry.owner != owner) continue;
     if (entry.ambiguous) {
-      if ((in_turn(entry.tags[0].accepted_ns) && Ready(entry.tags[0].image, queue))
-          || (in_turn(entry.tags[1].accepted_ns) && Ready(entry.tags[1].image, queue))) return std::nullopt;
+      if ((motion && Ready(entry.tags[0].image, queue)) || (depth && Ready(entry.tags[1].image, queue))) return std::nullopt;
       continue;
     }
-    auto receipt = Read(entry.key.viewport, entry.key.frame, physical, queue);
+    auto receipt = Read(entry.key.viewport, entry.key.frame, physical, queue, motion, depth);
     if (!receipt) continue;
     // The guide's private copy, not a subsequent SR command, proves it is on
     // this application's ordered Direct queue. Tag lifetime and frame age
     // are checked independently of SL's optional feature Evaluate.
-    if (!in_turn(entry.tags[0].accepted_ns) || !receipt->motion.snapshot) {
-      receipt->motion = {};
-    }
-    if (!in_turn(entry.tags[1].accepted_ns) || !receipt->depth.snapshot) {
-      receipt->depth = {};
-    }
+    if (!receipt->motion.snapshot) receipt->motion = {};
+    if (!receipt->depth.snapshot) receipt->depth = {};
     if (!receipt->motion.texture && !receipt->depth.texture) continue;
     if (native_source && entry.source && *native_source != *entry.source) return std::nullopt;
     if (!in_turn(entry.constants_ns)) {
@@ -481,10 +481,9 @@ inline std::optional<Receipt> ReadMissing(output_framerate::OutputIdentity owner
                                           int64_t begin, int64_t end, const output_framerate::SourceIdentity* source,
                                           bool have_motion, bool have_depth, bool force_flow) {
   if ((have_motion || force_flow) && have_depth) return std::nullopt;
-  auto tags = ReadApplication(owner, queue, begin, end, source);
+  auto tags = ReadApplication(owner, queue, begin, end, source, !have_motion && !force_flow, !have_depth);
   if (!tags) return std::nullopt;
-  if (have_motion || force_flow || !tags->motion_compatible) tags->motion = {};
-  if (have_depth) tags->depth = {};
+  if (!tags->motion_compatible) tags->motion = {};
   if (!tags->motion.texture && !tags->depth.texture) return std::nullopt;
   return tags;
 }
