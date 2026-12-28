@@ -39206,7 +39206,37 @@ inline void DrawTemporalParameterSaveStatus(std::span<const TemporalParameterSav
   }
 }
 
+inline const char* SceneSourceLabel(scene_feed::Source source) {
+  using scene_feed::Source;
+  switch (source) {
+    case Source::GAME: return ui::Tr("Game or mod");
+    case Source::DISCOVERED: return ui::Tr("Discovered");
+    case Source::RECONSTRUCTED: return ui::Tr("Reconstructed");
+    case Source::AMD: return ui::Tr("AMD FidelityFX");
+    case Source::NVOF: return ui::Tr("NVIDIA Optical Flow");
+    case Source::PLANE: return ui::Tr("Depth plane");
+    case Source::NEUTRAL: return ui::Tr("Neutral input");
+    default: return ui::Tr("No current input");
+  }
+}
+
+// Both the settings page and F11 describe the last real reader of this
+// output. Conditional SR delivery can complete later than NR or FG.
+inline const scene_feed::Receipt* SceneReaderReceipt(const scene_feed::Snapshot& snapshot,
+                                                     scene_feed::Consumer reader, int64_t now) {
+  using scene_feed::Consumer;
+  using scene_feed::Source;
+  if (!snapshot.frame.output || !snapshot.Recent(reader, now)) return nullptr;
+  if (reader == Consumer::SR && snapshot.LatestGameTaa() && snapshot.Recent(Consumer::GAME_TAA, now)) return nullptr;
+  const auto& receipt = snapshot.consumers[static_cast<size_t>(reader)];
+  if (!receipt.count || receipt.sequence > snapshot.frame.source.sequence
+      || (reader != Consumer::SR && snapshot.frame.source.sequence - receipt.sequence > 1)
+      || (receipt.motion == Source::NONE && receipt.depth == Source::NONE)) return nullptr;
+  return &receipt;
+}
+
 struct MotionEstimatorObservation {
+  std::optional<scene_feed::Source> nr_motion, sr_motion, fg_motion;
   temporal_backend::MotionSourceDx12 produced_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
   std::optional<temporal_backend::MotionSourceDx12> nr_source;
   std::optional<temporal_backend::MotionSourceDx12> fg_source;
@@ -39221,6 +39251,7 @@ struct MotionEstimatorObservation {
 inline MotionEstimatorObservation ObserveMotionEstimator(reshade::api::effect_runtime* runtime) {
   using temporal_backend::MotionSourceDx12;
   MotionEstimatorObservation observation;
+  output_framerate::OutputIdentity scene_output{};
   const auto read_nvof = [&](const temporal_backend::NvofOutcomeDx12& outcome,
                              const temporal_backend::NvofSettingsReceiptDx12& settings) {
     observation.nvof = settings;
@@ -39232,6 +39263,7 @@ inline MotionEstimatorObservation ObserveMotionEstimator(reshade::api::effect_ru
       && runtime->get_back_buffer_count() != 0) {
     const auto present = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
         reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle));
+    scene_output = present.output_identity;
     observation.produced_source = present.motion_source;
     observation.nr_source = present.nr_motion_source;
     observation.fg_source = present.fg_motion_source;
@@ -39244,6 +39276,7 @@ inline MotionEstimatorObservation ObserveMotionEstimator(reshade::api::effect_ru
       read_nvof(present.nvof->outcome, present.nvof->settings);
     }
   } else if (const auto output = MatchRuntimeOutput(runtime); output) {
+    scene_output = output;
     RuntimeTryLock lock(runtime_mutex);
     if (lock.owns_lock()) {
       const auto stream = std::ranges::find_if(present_streams, [&](const auto& entry) {
@@ -39294,6 +39327,17 @@ inline MotionEstimatorObservation ObserveMotionEstimator(reshade::api::effect_ru
         }
       }
     }
+  }
+  if (scene_output) {
+    const auto snapshot = scene_feed::Read(scene_output);
+    const auto now = SteadyNowNs();
+    const auto motion = [&](scene_feed::Consumer reader) -> std::optional<scene_feed::Source> {
+      if (const auto* used = SceneReaderReceipt(snapshot, reader, now)) return used->motion;
+      return std::nullopt;
+    };
+    observation.nr_motion = motion(scene_feed::Consumer::NR);
+    observation.sr_motion = motion(scene_feed::Consumer::SR);
+    observation.fg_motion = motion(scene_feed::Consumer::FG);
   }
   return observation;
 }
@@ -39395,43 +39439,47 @@ inline bool DrawMotionEstimatorObservation(const MotionEstimatorObservation& obs
     }
   };
   bool shown_amd_refinement = false;
-  const auto draw_source = [&](const char* consumer, std::optional<MotionSourceDx12> motion,
-                               const temporal_backend::AmdAnalysisUse& amd) {
-    if (motion == MotionSourceDx12::AMD_ESTIMATED && amd.grid.width != 0
+  using scene_feed::Source;
+  const auto draw_source = [&](const char* consumer, std::optional<Source> actual,
+                               std::optional<MotionSourceDx12> motion, const temporal_backend::AmdAnalysisUse& amd) {
+    if ((actual ? *actual == Source::AMD : motion == MotionSourceDx12::AMD_ESTIMATED) && amd.grid.width != 0
         && amd.refinement.requested == AmdFlowRefinement::HIGH) {
       DrawAmdFlowReceipt(amd.refinement, consumer);
       shown_amd_refinement = true;
     } else {
-      ImGui::TextWrapped("%s: %s", ui::Tr(consumer), ui::Tr(source_label(motion)));
+      ImGui::TextWrapped("%s: %s", ui::Tr(consumer), actual ? SceneSourceLabel(*actual) : ui::Tr(source_label(motion)));
     }
   };
   const bool nr = enabled.load(std::memory_order_relaxed);
   const bool independent = EffectiveIndependentFgEnabled();
-  const bool dlaa = EffectiveNativeDlaaEnabled();
+  const bool sr_requested = sr::enabled.load(std::memory_order_relaxed);
   const auto& external = observation.external_ffx_amd;
   const bool external_hq = external.grid.width != 0 && external.refinement.requested == AmdFlowRefinement::HIGH;
   ui::RowLabel("Motion vectors");
   ImGui::BeginGroup();
   if (nr) {
-    draw_source("Neural Rendering", observation.nr_source, observation.nr_amd);
+    draw_source("Neural Rendering", observation.nr_motion, observation.nr_source, observation.nr_amd);
   }
   if (independent) {
-    draw_source("Frame generation", observation.fg_source, observation.fg_amd);
+    draw_source("Frame generation", observation.fg_motion, observation.fg_source, observation.fg_amd);
   }
   if (external_hq) {
     // This receipt describes the submitted motion input for the external provider.
     DrawAmdFlowReceipt(external.refinement, "External FFX input");
     shown_amd_refinement = true;
   }
-  if (dlaa && observation.dlaa_amd.grid.width != 0) {
-    draw_source("Present DLAA", MotionSourceDx12::AMD_ESTIMATED, observation.dlaa_amd);
+  if (sr_requested && (observation.sr_motion || observation.dlaa_amd.grid.width != 0)) {
+    draw_source("Unified DLSS SR", observation.sr_motion, MotionSourceDx12::AMD_ESTIMATED, observation.dlaa_amd);
   } else if (!nr && !independent && !external_hq) {
-    ImGui::TextUnformatted(ui::Tr(dlaa ? "Unconfirmed" : "Not used"));
+    ImGui::TextUnformatted(ui::Tr(sr_requested ? "Unconfirmed" : "Not used"));
   }
   ImGui::EndGroup();
   if (nvof_selected && !observation.nvof_reason.empty() && observation.nvof_reason != "native_motion_preferred"
-      && ((nr && observation.nr_source != MotionSourceDx12::NV_ESTIMATED)
-          || (independent && observation.fg_source != MotionSourceDx12::NV_ESTIMATED))) {
+      && ((nr && (observation.nr_motion ? *observation.nr_motion == Source::AMD
+                                        : observation.nr_source != MotionSourceDx12::NV_ESTIMATED))
+          || (independent && (observation.fg_motion ? *observation.fg_motion == Source::AMD
+                                                   : observation.fg_source != MotionSourceDx12::NV_ESTIMATED))
+          || (sr_requested && observation.sr_motion == Source::AMD))) {
     const char* fallback = (observation.nvof_status == temporal_backend::Result::WARMING
         ? "Waiting for NVIDIA Optical Flow" : "NVIDIA Optical Flow unavailable");
     ui::ItemTooltip("%s\n%s", ui::Tr(fallback), observation.nvof_reason.c_str());

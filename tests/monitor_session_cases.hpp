@@ -189,6 +189,10 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     const auto current = [&] { return r::DescribeSrOutput(sample, 44, stream.get(), nullptr); };
     check(!current().in_game_write, "temporal activity alone cannot confirm an in-game replacement");
     sample.consumers[sr_index] = {8, 1, feed::Source::RECONSTRUCTED, feed::Source::DISCOVERED};
+    check(r::SceneReaderReceipt(sample, feed::Consumer::SR, 44) == &sample.consumers[sr_index]
+              && !r::SceneReaderReceipt(sample, feed::Consumer::SR, 44 + feed::MAX_AGE_NS)
+              && !r::SceneReaderReceipt(sample, feed::Consumer::NR, 44),
+          "settings and F11 keep reconstructed SR motion with discovered depth scoped to its active reader");
     sample.sr_size = {1280, 720, 1920, 1080};
     check(current().in_game_write && std::string_view(current().path) == "In-game DLSS SR"
               && current().FormatLine().find("1280x720 -> 1920x1080") != std::string::npos,
@@ -200,6 +204,8 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     check(!current().in_game_write, "the other output cannot reuse a successful SR call");
     sample.frame.output = output_a;
     sample.consumers[taa_index] = {9, 1};
+    check(!r::SceneReaderReceipt(sample, feed::Consumer::SR, 44),
+          "settings and F11 retire SR motion on a later game TAA delivery");
     check(!current().in_game_write && std::string_view(current().path) == "Using game TAA",
           "a newer game fallback supersedes SDK success");
     sample.rejected_input = {1280, 720, 1920, 1080};

@@ -581,41 +581,24 @@ inline ui::MonitorOutputRates ReadIndependentMonitorRates(const output_framerate
 
 inline std::string SceneUsage(const scene_feed::Snapshot& snapshot, int64_t now) {
   if (!snapshot.frame.output || now < snapshot.observed_ns || now - snapshot.observed_ns > kPresentGuideMaxAgeNs) return {};
-  using scene_feed::Source;
-  const auto source_name = [](Source source) {
-    switch (source) {
-      case Source::GAME: return ui::Tr("Game or mod");
-      case Source::DISCOVERED: return ui::Tr("Discovered");
-      case Source::RECONSTRUCTED: return ui::Tr("Reconstructed");
-      case Source::AMD: return ui::Tr("AMD FidelityFX");
-      case Source::NVOF: return ui::Tr("NVIDIA Optical Flow");
-      case Source::PLANE: return ui::Tr("Depth plane");
-      case Source::NEUTRAL: return ui::Tr("Neutral input");
-      default: return ui::Tr("No current input");
-    }
-  };
   // Only actual readers belong in the monitor. An earlier completed base
   // can still be the most recent delivery when this frame begins.
   constexpr std::array readers{"NR", "SR", "FG"};
   std::string usage;
   for (size_t index = 0; index < readers.size(); ++index) {
     const auto reader = static_cast<scene_feed::Consumer>(index);
-    if (reader == scene_feed::Consumer::SR && snapshot.LatestGameTaa()
-        && snapshot.Recent(scene_feed::Consumer::GAME_TAA, now)) continue;
-    const auto& receipt = snapshot.consumers[index];
-    if (!receipt.count || !snapshot.Recent(reader, now) || receipt.sequence > snapshot.frame.source.sequence
-        || (reader != scene_feed::Consumer::SR && snapshot.frame.source.sequence - receipt.sequence > 1)
-        || (receipt.motion == Source::NONE && receipt.depth == Source::NONE)) continue;
+    const auto* receipt = SceneReaderReceipt(snapshot, reader, now);
+    if (!receipt) continue;
     if (!usage.empty()) usage += "\n";
     usage += readers[index];
     usage += "  ";
     usage += ui::Tr("Motion");
     usage += " ";
-    usage += source_name(receipt.motion);
+    usage += SceneSourceLabel(receipt->motion);
     usage += " · ";
     usage += ui::Tr("Depth");
     usage += " ";
-    usage += source_name(receipt.depth);
+    usage += SceneSourceLabel(receipt->depth);
   }
   if (snapshot.plan.availability == scene_feed::Availability::LOST) {
     if (!usage.empty()) usage += "\n";
