@@ -882,7 +882,8 @@ int Run(Session* session, SceneSlot* extension) {
       input.depth.layer.Submitted(extra);
       const bool can_depth = route.depth_enabled || route.api == Api::D3D11;
       const auto demand = depth_plan.Demand(can_depth && view.requested && scene.need_depth, now, depth_support, depth_report);
-      const bool motion = transfer && scene.motion_requested && (route.api == Api::D3D11
+      const bool shared_planes = route.api != Api::D3D9 || route.depth_enabled;
+      const bool motion = transfer && shared_planes && scene.motion_requested && (route.api == Api::D3D11
           ? decoded_plan.PlaneDemand(now, depth_support, depth_report)
           : SceneCandidates(route) && std::ranges::any_of(MOTION_FORMATS, [&](DXGI_FORMAT format) {
               return motion_plans[MotionFormatIndex(format)].PlaneDemand(now, depth_support, depth_report, format);
@@ -891,7 +892,7 @@ int Run(Session* session, SceneSlot* extension) {
       // The source reads the common request before its field requests. Stop
       // publishing first on exit, and expose a new request only when complete.
       const bool screen = scene.screen.Ratio() != 0;
-      const bool hudless = extra.hudless_requested && SceneLayers(route)
+      const bool hudless = shared_planes && extra.hudless_requested && SceneLayers(route)
           && hudless_plan.PlaneDemand(now, depth_support, depth_report, route.format);
       const bool discover = motion || demand != DepthDemand::NONE || camera || screen || hudless;
       if (!discover && session->RequestedScene() && scene_requests.Withdraw(*session)) audit.Discontinuity();

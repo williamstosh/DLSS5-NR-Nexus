@@ -461,6 +461,18 @@ class Dx9Source {
     QueryPerformanceCounter(&end);
     status_.readback_qpc += end.QuadPart - begin.QuadPart;
     status_.readback_bytes += static_cast<uint64_t>(row_bytes) * desc.Height;
+    // A plain D3D9 readback already synchronized the base color. Preserve
+    // its observed camera and raster facts without reading back more planes.
+    if constexpr (requires(legacy::Relay11 relay) {
+      sink->GetSceneTicket(capture.QuadPart);
+      sink->SubmitLegacy11(context_.Get(), upload_.Get(), capture.QuadPart, relay);
+    }) {
+      const auto ticket = sink->GetSceneTicket(capture.QuadPart);
+      if (ticket.sequence) {
+        const legacy::Relay11 relay{.fields = fields, .generation = ticket.generation, .sequence = ticket.sequence};
+        return sink->SubmitLegacy11(context_.Get(), upload_.Get(), capture.QuadPart, relay);
+      }
+    }
     return sink->Submit11(context_.Get(), upload_.Get(), capture.QuadPart);
   }
 

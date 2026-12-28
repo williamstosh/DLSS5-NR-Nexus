@@ -604,7 +604,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         accepted = output->dx9.Present(static_cast<IDirect3DSurface9*>(resource), &sink,
             [&](bridge::Dx9Source::Path path, int64_t qpc) {
               const bool shared = path == bridge::Dx9Source::Path::SHARED || path == bridge::Dx9Source::Path::ON12;
-              sink.BeginFrame(window, source_api, color, metadata, shared, qpc, shared);
+              sink.BeginFrame(window, source_api, color, metadata, shared, qpc,
+                              shared || path == bridge::Dx9Source::Path::READBACK);
               sink.NothingOver(legacy_frame.nothing_over);
               ticket = sink.GetDepthTicket(qpc);
               if (!ticket.sequence) {
