@@ -7423,26 +7423,50 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         early.depth_binding = Binding::NATIVE;
         early.carrier_depth = {.resource_generation = 12, .format = DXGI_FORMAT_R32_FLOAT, .reversed = 0};
         delivery = {};
-        const auto check_carrier = [&](bool split) {
+        const auto check_carrier = [&](bool split, scene::Source expected_motion) {
           backend::WindowFrameDx12 prepared{.final_color = application_color.Get(), .enabled = false,
                                            .complete_base = application_color.Get()};
           Check(native::PrepareIndependentWindow(source.application, nullptr, &prepared, &source)
                     && prepared.motion == motion.Get() && prepared.depth == depth.Get() && prepared.discontinuity == split
-                    && window.prepared_fg_motion.scene_motion == (split ? scene::Source::AMD : scene::Source::NVOF)
+                    && window.prepared_fg_motion.scene_motion == expected_motion
                     && window.prepared_fg_motion.scene_depth == scene::Source::DISCOVERED,
                 "independent FG selects the current Carrier depth and preserves motion and history");
           const auto inputs = resolve();
           const auto sdk = adapter::BuildGuidedFrame(&prepared, inputs, {}, 1,
               {.last_source_epoch = 7, .last_source_sequence = 3}, true);
           Check(sdk.enabled && sdk.camera_valid && sdk.motion.texture == motion.Get() && sdk.depth.texture == depth.Get()
-                    && inputs.estimate_reference_sequence == 3 && !sdk.shared_depth_policy
+                    && inputs.estimate_reference_sequence == (expected_motion == scene::Source::RECONSTRUCTED ? 0u : 3u)
+                    && !sdk.shared_depth_policy
                     && !sdk.relative_depth_device_scale && !sdk.device_depth.Needed()
                     && sdk.guides_fence == early.fence.Get() && sdk.guides_value == early.value
                     && sdk.depth.producer_fence == delivery.fence.Get() && sdk.depth.producer_value == delivery.value
                     && sdk.constants.resetHistory == static_cast<uint32_t>(split),
                 "XeFG and DLSS-G keep the selected guide dependencies without remapping Carrier device depth");
+          return sdk;
         };
-        check_carrier(false);
+        const auto estimated = check_carrier(false, scene::Source::NVOF);
+        early.motion_source = Motion::NATIVE;
+        early.reconstructed_motion = true;
+        const auto rebuilt = check_carrier(false, scene::Source::RECONSTRUCTED);
+        const auto history = [](const auto& sdk, uint64_t sequence) {
+          return backend::standalone_xefg::FrameHistory{.epoch = sdk.source_epoch, .sequence = sequence,
+              .nr_edited = sdk.nr_edited, .camera_domain = sdk.camera_domain, .shared_depth_policy = sdk.shared_depth_policy};
+        };
+        Check(std::ranges::equal(estimated.constants.viewMatrix, rebuilt.constants.viewMatrix)
+                  && std::ranges::equal(estimated.constants.projectionMatrix, rebuilt.constants.projectionMatrix)
+                  && history(rebuilt, 4).Follows(history(estimated, 3)) && history(estimated, 5).Follows(history(rebuilt, 4))
+                  && !history(estimated, 6).Follows(history(rebuilt, 4)),
+              "the Carrier virtual camera stays continuous across both motion switches but not a skipped frame");
+        early.carrier_projection = proof->constants->projection;
+        const auto projected = check_carrier(false, scene::Source::RECONSTRUCTED);
+        early.reconstructed_motion = false;
+        early.motion_source = Motion::NV_ESTIMATED;
+        const auto flow = check_carrier(false, scene::Source::NVOF);
+        Check(std::ranges::equal(flow.constants.projectionMatrix, *early.carrier_projection)
+                  && std::ranges::equal(projected.constants.projectionMatrix, *early.carrier_projection)
+                  && history(flow, 5).Follows(history(projected, 4)) && !history(projected, 4).Follows(history(estimated, 3)),
+              "a supplied Carrier projection survives fallback and remains separate from the virtual projection");
+        early.carrier_projection.reset();
         delivery = early;
         delivery.guides.motion = nullptr;
         delivery.guides.motion_ready = false;
@@ -7455,7 +7479,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                  .motion_source = Motion::AMD_ESTIMATED, .depth_policy = backend::DepthPolicy::FIXED_PLANE,
                  .depth_binding = Binding::FIXED_PLANE};
         early.guides.depth = flat.Get();
-        check_carrier(true);
+        check_carrier(true, scene::Source::AMD);
         auto mixed = early;
         native::BindStandaloneFgDepth(mixed, delivery);
         backend::WindowFrameDx12 fsr{.enabled = false};

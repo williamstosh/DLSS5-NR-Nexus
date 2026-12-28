@@ -5121,12 +5121,12 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       // The matched guide output is already in screen space. Keep the
       // approximation independent of camera fitting and SDK pair ownership.
       std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, camera.view);
-      if (scene && scene->camera_known) {
-        // The validated UE4 projection is already reverse-Z and unjittered.
-        // Clip-to-previous is a reprojection, not a world-to-view matrix.
-        std::ranges::copy(scene->view_to_clip, camera.projection);
-      } else if (delivery.carrier_projection) {
-        std::ranges::copy(*delivery.carrier_projection, camera.projection);
+      // The validated UE4 projection is already reverse-Z and unjittered.
+      // Clip-to-previous is a reprojection, not a world-to-view matrix.
+      const auto* projection = scene && scene->camera_known ? &scene->view_to_clip : nullptr;
+      if (!projection && delivery.carrier_projection) projection = &*delivery.carrier_projection;
+      if (projection) {
+        std::ranges::copy(*projection, camera.projection);
       } else {
         std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height),
                           camera.projection);
@@ -5139,7 +5139,11 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       camera.visible_height = visible.height;
       camera.reset_history = delivery.reset;
       inputs->camera_read.stage = CameraReadStageDx12::DISABLED;
-      inputs->camera.domain = (estimated_motion ? standalone_xefg::CameraDomain::ESTIMATED_GUIDES
+      // Carrier can switch between reconstructed vectors and optical flow
+      // without changing the camera used by the interpolation history.
+      const bool carrier = delivery.carrier_depth.resource_generation != 0 || delivery.carrier_projection.has_value();
+      const bool estimated_domain = carrier ? projection == nullptr : estimated_motion;
+      inputs->camera.domain = (estimated_domain ? standalone_xefg::CameraDomain::ESTIMATED_GUIDES
                                                : standalone_xefg::CameraDomain::SR_APPROXIMATION);
       camera_ready = true;
     } else if (delivery.native_depth && !delivery.native_depth_convention_known) {
