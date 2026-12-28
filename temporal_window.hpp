@@ -3509,7 +3509,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       && (fg_guides || before_nr || video_guides);
   bridge::SceneDelivery* carrier_scene = nullptr;
   auto* carrier = need_depth || need_motion ? stream.carrier_depth12.Current(&carrier_scene) : nullptr;
-  const bool carrier_bound = shader_read_states.BindCarrier(carrier, frame, carrier_scene, need_motion, need_depth);
+  const bool carrier_bound = shader_read_states.BindCarrier(carrier, frame, carrier_scene, need_motion, need_depth, have.motion);
   const bool carrier_depth = carrier_bound && frame.native_depth == carrier->image && frame.native_depth;
   if (native_only && !before_nr) {
     if ((!stream.temporal_fg_owner && !video_guides) || stream.temporal_media_source.associated) return;

@@ -7499,6 +7499,13 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   bool copied_tag_depth = false;
   std::optional<DepthPolicy> recorded_depth_policy;
   if (converted && !shared_guides) return false;
+  // An early normalized vector carries its own continuity, just like an
+  // SDK texture supplied directly. A late Carrier D cannot change it.
+  if (shared_guides && normalized_motion) {
+    target.temporal_reset |= shared_source.reset;
+  } else if (carrier && shared_policy_source && !target.temporal_native_motion) {
+    target.temporal_reset |= stream.carrier_depth12.Reset();
+  }
   // A game FG protocol owns its normalized pair. An NR-only motion override
   // can reuse that depth but must not change the FG publication or its fence.
   const bool separate_flow = shared_guides && target.scene_force_flow
@@ -11260,7 +11267,6 @@ inline void RunPresentPath(
   }
   target.temporal_native_motion = (game_pair && !target.scene_force_flow) || native_motion_present
       || (sl_guides && sl_guides->motion.texture) || target.scene_motion == SceneSource::DISCOVERED;
-  if (present_temporal_source && !target.temporal_native_motion && stream.carrier_depth12.Reset()) target.temporal_reset = true;
   target.temporal_native_depth = game_pair || native_depth_present || (sl_guides && sl_guides->depth.texture) || scene_depth;
   target.temporal_native_depth_source = game_pair ? stream.standalone_guides.native_depth_source
       : (native_depth_present ? guides->native_depth_source

@@ -989,7 +989,7 @@
         ["bridge/depth_events_dx9.hpp", "native->GetTransform(D3DTS_VIEW, &view)"],
         ["temporal_client.hpp", "module->record_scene_guides(native, &frame, output,"],
         ["temporal_window.hpp", "stream.carrier_depth12.Motion(carrier_depth && !have.motion && !force_flow)"],
-        ["temporal_window.hpp", "shader_read_states.BindCarrier(carrier, frame, carrier_scene, need_motion, need_depth)"],
+        ["temporal_window.hpp", "shader_read_states.BindCarrier(carrier, frame, carrier_scene, need_motion, need_depth, have.motion)"],
         ["present_path.hpp", "carrier, source_frame, scene, incoming_motion, incoming_depth);"],
         ["present_path.hpp", "stream.carrier_depth12.Motion(carrier_bound && incoming_depth && missing_motion)"],
         ["temporal_client.hpp", "CarrierRead carrier(frame, native_states);"],

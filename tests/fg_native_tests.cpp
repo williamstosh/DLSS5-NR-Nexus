@@ -7740,6 +7740,17 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                       && sdk.native_motion == motion.Get() && sdk.native_depth == input.Get()
                       && sdk.native_jitter_u == .125f && sdk.depth_view_scale_y == -1.f,
                   "the SDK keeps its own phase and continuity when only Carrier D is added");
+            backend::FrameDx12 late{};
+            backend::client::GuideSubmission::NativeStates supplement;
+            Check(supplement.BindCarrier(&incoming.depth, late, &incoming, false, true, true)
+                      && !late.reset && !late.native_motion && late.native_depth == input.Get(),
+                  "a late Carrier D keeps the earlier normalized motion's continuity");
+            incoming.depth.value = 1;
+            backend::FrameDx12 reused{};
+            Check(!supplement.BindCarrier(&incoming.depth, reused, &incoming)
+                      && reused.reset && reused.native_jitter_known && !reused.native_depth && !reused.native_motion,
+                  "the import is single-use but its cut and measured zero phase belong to this whole Present");
+            incoming.depth.value = 0;
           }
           current_carrier_sample = nullptr;
           current_carrier_scene = nullptr;
@@ -8123,6 +8134,17 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                     && probe.frame.native_jitter_v == -.125f / height && original.HasNativePair(7, 5)
                     && video_records == 2,
                 "a current FG pair keeps its motion and phase even with an independent video flow reader");
+          wait_present_fence(probe.fence, probe.value);
+          auto learned = original;
+          learned.native_pair_capture = 0;
+          learned.game_motion_phase_known = false;
+          learned.discovered_motion = true;
+          learned.raster_jitter_uv = std::array{0.f, -.125f / height};
+          probe = {};
+          Check(converted.standalone_submission.EditSubmitted(gpu.queue.Get(), current, learned, edit)
+                    && probe.fence && probe.frame.native_jitter_known && probe.frame.native_jitter_u == 0.f
+                    && probe.frame.native_jitter_v == -.125f / height && original.HasNativePair(7, 5),
+                "a shared normalized vector carries measured phase to Present SR without an SDK pair stamp");
           wait_present_fence(probe.fence, probe.value);
           native::scene_motion_comparison.store(previous_policy);
           native::temporal_guide_estimation_enabled.store(false);

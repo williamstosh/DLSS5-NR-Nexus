@@ -725,15 +725,17 @@ struct GuideSubmission {
     } candidates;
 
     bool BindCarrier(bridge::DepthDelivery* view, FrameDx12& frame, bridge::SceneDelivery* incoming = nullptr,
-                     bool need_motion = true, bool need_depth = true) {
-      if (!view || view->reading || view->value) return false;
+                     bool need_motion = true, bool need_depth = true, bool retained_motion = false) {
+      if (!view) return false;
       const auto* sample = incoming && scene_feed::Enabled() ? bridge::CurrentSceneSample(view->key) : nullptr;
       const auto* facts = sample ? &sample->facts : nullptr;
       // A source cut breaks the link to the previous Carrier colour.
       // The current D stays readable and an SDK vector keeps its own reset.
-      if (facts && facts->reset && !frame.native_motion) frame.reset = true;
-      const bool take_motion = need_motion && !frame.native_motion && !frame.reset && incoming && incoming->have_motion;
-      const bool take_depth = need_depth && !frame.native_depth && view->image && (!incoming || incoming->have_depth);
+      if (facts && facts->reset && !frame.native_motion && !retained_motion) frame.reset = true;
+      // The fence retires the imported planes, not this Present's metadata.
+      const bool readable = !view->reading && !view->value;
+      const bool take_motion = readable && need_motion && !frame.native_motion && !frame.reset && incoming && incoming->have_motion;
+      const bool take_depth = readable && need_depth && !frame.native_depth && view->image && (!incoming || incoming->have_depth);
       // The phase belongs to this source frame even when no imported plane
       // was consumable. Keep any existing SDK phase unless M itself changed.
       if (incoming && (take_motion || !frame.native_jitter_known)
@@ -1309,14 +1311,8 @@ struct GuideSubmission {
       if (!slot || slot->guide_value != delivery.value || slot->source != delivery.context) continue;
       if (!renodx::utils::directx::SameNativeObject(slot->inputs[0].Get(), frame.color)) return false;
       frame.slot = index;
-      frame.reset |= delivery.reset;
-      if (delivery.game_motion_phase_known && delivery.raster_jitter_uv) {
-        frame.native_jitter_known = true;
-        frame.native_jitter_u = (*delivery.raster_jitter_uv)[0];
-        frame.native_jitter_v = (*delivery.raster_jitter_uv)[1];
-      }
       if (!QueueSceneEdit(slot, frame, delivery.guides, delivery.motion_source, delivery.depth_binding,
-                          edit, fence->GetCompletedValue())) return true;
+                          edit, fence->GetCompletedValue(), &delivery)) return true;
       tail_slot = index;
       slot->fence_value = slot->edit_value = ++submitted;
       if (slot->reader && slot->reader->producer) slot->reader->producer.value = submitted;
@@ -1968,7 +1964,7 @@ struct GuideSubmission {
     }
     // The SDK reads the ordered guide pair, including the fixed plane when needed.
     const bool claimed_edit = edit != nullptr && (!depth_policy.has_value() || depth_binding != DepthBindingDx12::UNAVAILABLE)
-        && QueueSceneEdit(&slot, frame, output, motion_source, depth_binding, *edit, completed);
+        && QueueSceneEdit(&slot, frame, output, motion_source, depth_binding, *edit, completed, earlier ? delivery : nullptr);
     tail_slot = index;
     next_guide_slot = (index + 1) % RING_SIZE;
     slot.fence_value = slot.guide_value = ++submitted;
@@ -2104,7 +2100,7 @@ struct GuideSubmission {
  private:
   bool QueueSceneEdit(Slot* slot, FrameDx12 frame, const OutputDx12& guides, MotionSourceDx12 motion_source,
                       DepthBindingDx12 depth_binding, const SceneEditDx12& edit,
-                      uint64_t completed) {
+                      uint64_t completed, const Delivery* prior) {
     if (edit.record == nullptr || edit.settle == nullptr || completed == UINT64_MAX || completed < slot->edit_value) return false;
     auto* recording_device = (edit.recording_device != nullptr ? edit.recording_device : device.Get());
     if (slot->edit_commands == nullptr || slot->edit_device != recording_device) {
@@ -2120,6 +2116,18 @@ struct GuideSubmission {
       slot->edit_device = recording_device;
     }
     if (FAILED(slot->edit_allocator->Reset()) || FAILED(slot->edit_commands->Reset(slot->edit_allocator.Get(), nullptr))) return false;
+    if (prior) {
+      // A replay or a one-field supplement keeps the selected vector's
+      // phase. A late replacement M can also use an earlier D's phase.
+      frame.reset |= prior->reset;
+      const bool retained = guides.motion == prior->guides.motion;
+      const auto& phase = retained ? prior->raster_jitter_uv : prior->depth_jitter_uv;
+      if (motion_source == MotionSourceDx12::NATIVE && phase && (retained || !frame.native_jitter_known)) {
+        frame.native_jitter_known = true;
+        frame.native_jitter_u = (*phase)[0];
+        frame.native_jitter_v = (*phase)[1];
+      }
+    }
     frame.commands = slot->edit_commands.Get();
     const bool recorded = edit.record(edit.context, queue.Get(), frame, guides, motion_source, depth_binding);
     const auto closed = frame.commands->Close();
