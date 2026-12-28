@@ -382,8 +382,10 @@ class Collection {
 
   void Draw(const legacy::Draw& draw) noexcept {
     if (!count_ || draw.list != list_) return;
-    if (draw.compute || !draw.mask_known || draw.color_mask) {
-      for (const auto& color : draw.colors) BeforeWrite(color.id);
+    for (const auto& color : draw.colors) {
+      // color_mask describes RT0. The binding adapter has already
+      // filtered independently disabled targets from the other slots.
+      if (color.slot || draw.compute || !draw.mask_known || draw.color_mask) BeforeWrite(color.id);
     }
     if (draw.depth_write) BeforeWrite(draw.depth.id);
   }

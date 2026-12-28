@@ -62,7 +62,10 @@ void CheckVersions() {
   saves.Transfer(other);
   saves.Draw({.list = list, .color_mask = 0, .colors = std::span(&motion, 1), .depth = depth, .mask_known = true});
   Check(!Store::copies, "unrelated subresource and read-only bindings do not start a copy");
-  saves.Draw({.list = list, .colors = std::span(&motion, 1)});
+  auto second = motion;
+  second.slot = 1;
+  saves.Draw({.list = list, .color_mask = 0, .colors = std::span(&second, 1), .mask_known = true});
+  Check(Store::copies == 1, "a disabled RT0 does not mask an overwritten RT1");
   saves.Clear(motion);
   auto later = original;
   later.order = 7;

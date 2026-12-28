@@ -13,7 +13,7 @@
       "sources": [
         ["bridge/frontend.cpp", "output->legacy->Close(queue, buffer, sink)"],
         ["bridge/frontend.cpp", "output->legacy->Open(queue, chain, sink, window, legacy_frame, family);"],
-        ["bridge/scene_legacy_source.hpp", "auto pass = observer_.Close(queue->get_immediate_command_list(), displayed);"],
+        ["bridge/scene_legacy_source.hpp", "auto interval = observer_.Close(queue->get_immediate_command_list(), displayed);"],
         ["bridge/scene_legacy_source.hpp", "saved_.Close(pass);"],
         ["bridge/scene_legacy_source.hpp", "const auto camera = camera_.Finish(pass.temporal ? &pass : nullptr);"],
         ["bridge/scene_legacy_source.hpp", "if (page->RequestedHudless()) frame.before_ui = layers_.Take(displayed);"],

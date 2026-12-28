@@ -147,7 +147,12 @@ class Source {
       return {};
     }
     const ScopedIgnore ignore;
-    auto pass = observer_.Close(queue->get_immediate_command_list(), displayed);
+    auto interval = observer_.Close(queue->get_immediate_command_list(), displayed);
+    if (!interval) {
+      Reset();
+      return {};
+    }
+    auto& pass = *interval;
     saved_.Close(pass);
     const auto camera = camera_.Finish(pass.temporal ? &pass : nullptr);
     Frame frame;

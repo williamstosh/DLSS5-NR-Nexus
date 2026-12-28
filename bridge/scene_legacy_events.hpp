@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <unordered_map>
@@ -805,7 +806,9 @@ class Observer {
     }
   }
 
-  Pass Close(api::command_list* list, api::resource displayed) noexcept {
+  // An empty pass still has an interval and may carry an independent
+  // camera or UI layer. A switched GL context has no such interval.
+  std::optional<Pass> Close(api::command_list* list, api::resource displayed) noexcept {
     ScopedIgnore ignore;
     std::unique_lock lock(events::registry);
     if (!state_ || !state_->active || state_->list != list) return {};
