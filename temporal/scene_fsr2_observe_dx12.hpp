@@ -758,6 +758,7 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
         }
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
+      dev_census::Compute(list, pass);
       diagnostics::bindings.fetch_add(1, std::memory_order_relaxed);
       if (shader.reflected) diagnostics::reflected.fetch_add(1, std::memory_order_relaxed);
       if (pass.read_count && pass.write_count) diagnostics::input_views.fetch_add(1, std::memory_order_relaxed);

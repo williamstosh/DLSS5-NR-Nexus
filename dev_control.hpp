@@ -1112,7 +1112,34 @@ inline Json SceneCapture(const Json& request) {
   bool accepted = false;
   Json result;
   constexpr std::array<std::string_view, 3> comparisons{"auto", "estimated", "native"};
-  if (action == "compare") {
+  if (action == "census_arm" || action == "census_status" || action == "census_cancel") {
+    static std::filesystem::path census_directory;
+    if (action == "census_arm") {
+      if (!scene_feed::Enabled()) return {{"ok", false}, {"reason", "scene_feed_disabled"}};
+      const auto path = request.find("output_directory");
+      const auto frames = request.value("frames", Json(3u));
+      if (path != request.end() && path->is_string() && frames.is_number_unsigned() && frames <= 48u
+          && !scene_capture_active.load(std::memory_order_acquire)) {
+        const auto& utf8 = path->get_ref<const std::string&>();
+        std::filesystem::path resolved;
+        std::error_code ec;
+        if (screenshot::ResolveCaptureParent(std::filesystem::path(std::u8string(utf8.begin(), utf8.end())), &resolved)
+            && std::filesystem::is_empty(resolved, ec) && !ec && dev_census::Arm(frames.get<uint32_t>())) {
+          census_directory = std::move(resolved);
+          accepted = true;
+        }
+      }
+    } else if (action == "census_cancel") {
+      dev_census::Cancel();
+      census_directory.clear();
+      accepted = true;
+    } else {
+      std::filesystem::path resolved;
+      accepted = census_directory.empty() || (screenshot::ResolveCaptureParent(census_directory, &resolved)
+          && resolved == census_directory && dev_census::Save(census_directory));
+    }
+    result = dev_census::Status();
+  } else if (action == "compare") {
     const auto source = request.find("source");
     if (source == request.end() || !source->is_string()) return {{"ok", false}, {"reason", "invalid_comparison"}};
     const auto match = std::ranges::find(comparisons, source->get_ref<const std::string&>());
@@ -1359,6 +1386,7 @@ inline Json SceneCapture(const Json& request) {
         std::error_code ec;
         if (screenshot::ResolveCaptureParent(std::filesystem::path(std::u8string(utf8.begin(), utf8.end())), &resolved)
             && std::filesystem::is_empty(resolved, ec) && !ec
+            && !dev_census::active.load(std::memory_order_acquire)
             && capture::ArmCapture(frames.get<uint32_t>(), shader.get<uint32_t>(), width.get<uint32_t>(),
                                    height.get<uint32_t>())) {
           directory = std::move(resolved);

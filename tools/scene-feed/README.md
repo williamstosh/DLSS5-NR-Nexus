@@ -81,6 +81,32 @@ other filter kernels and conflicting phase evidence cannot establish an independ
 The motion test covers the empty-red camera region. The game-written velocity encoding remains
 a hypothesis until it has separate evidence.
 
+### D3D11 and D3D12 resource census
+
+Use a DEV candidate with the census recorder and the [protected runner](../game-test/README.md).
+This mode records a bounded sample without requiring an engine match or a shader filter.
+Prepare the plan, then pass its directory to the runner for a verified gameplay scene. RE4 uses
+`-Scene checkpoint -CapturePlan $plan` with the existing reference and isolated deployment.
+
+```powershell
+$plan = python -B tools/game-test/scene_feed_capture.py prepare --mode census --samples turn --frames 27 --output-root tmp/scene-feed/census
+# After capture, set $run to the protected run directory.
+python -B tools/scene-feed/analyze.py "$run/capture-review/01-turn" --out "$run/census-report"
+```
+
+The default 3 frames check the observation path. Choose a multiple of 3 through 48. Each group has
+two frame pairs, so the upstream motion check needs at least 24 frames and 16 informative moving
+pairs in one sample. Inspect `scene-feed.json` for the session, transfer and skip counts. Keep the raw
+`census.jsonl` and SFDUMP1 files local under `capture-review/` until review and cleanup.
+
+`analyze.py` accepts a sample directory or its `census.jsonl`. It runs the pinned upstream analyzer.
+In `report.json`, `inventory` includes observed resources without dumps and records skipped reads by
+resource. D3D12 shader read counts remain unknown. Inspect `sessions[0]` for timing, depth, velocity,
+matrix and camera tests. Its verdict concerns the observed motion and depth combination only.
+An unobserved field, a refused session or a short sample cannot establish that a game lacks guides.
+Exit 0 means analysis completed. Use the separate dispatch capture for `--rules` validation and live
+receipts to establish runtime consumption.
+
 ### MFG-Unlocker cross-check
 
 For a recognized UE4 camera track the same command also runs the
@@ -176,6 +202,21 @@ TAAU 的场景色、深度、速度及抖动按有效渲染尺寸计算，历史
 `ue4-native-gaussian5-camera/1` 固定实际着色器、绑定及尺寸。与上一帧运动、仅抖动、忽略抖动和反向抖动分别对照，
 每项至少要有两对能区分的样本，误差改善中位数至少 5%。历史色还应更符合前一帧的无抖动变换（`history_lag`）。
 短窗口、历史缺失、其他滤波器及相位矛盾均无法通过独立验证。相机评估限于红通道为零的区域，游戏写入的速度编码仍需另证。
+
+### D3D11 与 D3D12 资源普查
+
+使用支持普查的 DEV 候选和[受保护执行器](../game-test/README.md)。按[英文示例](#d3d11-and-d3d12-resource-census)
+生成计划，在已核实的关卡录制。无需预先指定 Shader、引擎或已命中的 UE4 Pass。《生化危机 4》沿用已核验参考图及
+隔离部署，传入 `-Scene checkpoint -CapturePlan $plan`。
+
+默认 3 帧用于探查采集链路，可选 3 至 48 帧的整组三帧。每组只有两对相邻帧，上游完整运动判断需要同一样本至少
+24 帧且有 16 对有效运动帧。用 `scene-feed.json` 核对会话、传输及跳过数量。原始 `census.jsonl` 和 SFDUMP1 文件
+仅留在本次 `capture-review/` 内，复核后按执行器规程收尾。
+
+`analyze.py` 从样本目录或其 `census.jsonl` 调用锁定的上游分析器。`report.json` 的 `inventory` 包含只在时间线出现的资源，
+按资源保留跳过原因。DX12 着色器读取次数记为未知。`sessions[0]` 分别保留时序、深度、速度、矩阵和相机测量，综合结论
+仅适用于本次观察到的运动与深度组合。未观察到、采集被拒或短样本均无法断定游戏缺少该字段。退出码 0 表示分析完成。
+冻结规则 `--rules` 仍走原调用采集回放，实际消费另查运行回执。
 
 ### MFG-Unlocker 交叉核验
 

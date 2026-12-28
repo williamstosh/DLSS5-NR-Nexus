@@ -57,6 +57,9 @@ struct Command {
       forward(list, args...);
       // NGX and addon-injected calls can also change inherited predication.
       ObservePredication(list, std::get<0>(std::tie(args...)));
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (callback && scope.outermost) dev_census::Predicate(list, std::get<0>(std::tie(args...)));
+#endif
       if (callback && !SuppressCommandStateObservation()) {
         if (auto* recording = embedded_fsr2::Find(list)) recording->predicated = std::get<0>(std::tie(args...)) != nullptr;
       }
@@ -95,6 +98,10 @@ struct Command {
     }
     forward(list, args...);
     if (callback && scope.outermost && !SuppressCommandStateObservation()) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if constexpr (Slot == 26) dev_census::Barriers(list, args...);
+      if constexpr (Slot == 80) dev_census::Enhanced(list, args...);
+#endif
       const bool renderer = native_renderer::has_renderer.load(std::memory_order_relaxed);
       const bool velocity = depth_source::observer.VelocityArmed() && scene_feed::Enabled();
       if (!renderer && !velocity && !depth_source::observer.DepthArmed()) return;

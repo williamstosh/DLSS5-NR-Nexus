@@ -13,7 +13,8 @@ import sys
 import numpy as np
 from PIL import Image, ImageDraw
 
-from dash_census import audit_camera, load_analyzer
+from dash_census import CENSUS_FILE, analyze_census, audit_camera, load_analyzer
+from layer_view import Layers
 from scene_feed import REPLAY, bilinear, extent, format_id, load_frames, read_texture, sample_guide, ue4_project, ue4_velocity
 from temporal_passes import FIVE_TAP_PROFILE, assess_temporal_passes
 
@@ -334,7 +335,7 @@ def _inventory(frames):
     return groups, issues
 
 
-def _scan(groups, issues, frozen):
+def _scan(groups, issues, frozen, layers=None):
     samples, depths = {}, []
     for observations in groups.values():
         by_frame = defaultdict(list)
@@ -406,6 +407,8 @@ def _scan(groups, issues, frozen):
                 track["observations"].append((old, prev_color, f, color, t))
                 for option in options:
                     delta = _decode(raw, option, old, f)
+                    if layers and layers.frame == frame and option["encoding"] == "declared":
+                        layers.motion(prior, image, x, y, delta, dict(match=json.loads(match), decode=option))
                     stats = _measure(prior, image, x, y, delta)
                     if option in CAMERA_DECODES:
                         movement = np.linalg.norm(f["_ue4"]["field"], axis=-1)
@@ -459,7 +462,7 @@ def _preview(path, prev, curr, x, y, delta):
     canvas.save(path)
 
 
-def _audit(best, observations, preview):
+def _audit(best, observations, preview, layers=None):
     """Use different displacements on identical pixels to expose timing and direction ambiguity."""
     controls = defaultdict(list)
     option = best["decode"]
@@ -475,6 +478,8 @@ def _audit(best, observations, preview):
             t, color, x, y, f["jitter"] if f["schema"] == REPLAY else None)
         delta = _decode(raw, option, old, f)
         offset = old["_ue4"]["jitter"] - f["_ue4"]["jitter"] if option in CAMERA_DECODES else 0
+        if layers and layers.frame == f["frame"] and option["encoding"] != "declared":
+            layers.motion(prev, curr, x, y, delta, dict(match=best["match"], decode=option, inferred=True))
         if preview and not best["preview"] and np.isfinite(delta).all(-1).sum() >= MIN_POINTS:
             _preview(preview, prev, curr, x, y, delta)
             best["preview"] = {"file": preview.name, "frame": f["frame"]}
@@ -632,16 +637,27 @@ def _describe(f):
     return info
 
 
-def analyze(path, out, rules_path=None):
+def analyze(path, out, rules_path=None, layer_frame=None):
     """Write discovery or independent-validation receipts. Never enable a runtime input."""
     out.mkdir(parents=True, exist_ok=True)
+    path = Path(path)
+    layers = Layers(out, layer_frame) if layer_frame is not None else None
+    census = path / CENSUS_FILE if path.is_dir() else path
+    if census.name.lower() == CENSUS_FILE and census.is_file():
+        if rules_path:
+            raise ValueError("Census samples do not contain Nexus frozen dispatch bindings")
+        report = analyze_census(census.parent, layers)
+        _write(out / "report.json", report)
+        return report
     frames = load_frames(path)
+    if layers:
+        layers.capture(frames)
     temporal = assess_temporal_passes(frames)
     for row in temporal:
         _attach_camera(frames[row["manifest_index"]], row)
     frozen = _read_rules(rules_path) if rules_path else None
     groups, issues = _inventory(frames)
-    samples, depths = _scan(groups, issues, frozen)
+    samples, depths = _scan(groups, issues, frozen, layers)
     dash, source = load_analyzer()
     census = dict(source=source, scope="observed_ue4_dispatches_only", status="unavailable",
                   reason=source.get("reason", "no_matching_camera_window"))
@@ -674,7 +690,7 @@ def analyze(path, out, rules_path=None):
                 entry["status"] = "rejected"
                 entry["reasons"].append("training_samples_reused")
         if entry["status"] == "pass":
-            _audit(entry, track["observations"], out / f"guide-{len(entries)}.png" if len(entries) < 8 else None)
+            _audit(entry, track["observations"], out / f"guide-{len(entries)}.png" if len(entries) < 8 else None, layers)
         if entry["status"] == "pass" and not _bindings_known(entry["match"]):
             entry["status"] = "insufficient"
             entry["reasons"].append("missing_stable_binding")
@@ -713,6 +729,8 @@ def analyze(path, out, rules_path=None):
                   thresholds=dict(min_points=MIN_POINTS, min_pairs=MIN_PAIRS, long_window=LONG_WINDOW),
                   frames=[_describe(f) for f in frames], issues=issues, motion=entries, depth=depths,
                   constant_buffers=_cb_hints(frames), temporal_passes=temporal, dash=census)
+    if layers:
+        report["layers"] = layers.report()
     if frozen is None:
         _write(out / "rules.json", dict(schema=RULES, rules=rules))
     _write(out / "report.json", report)
@@ -728,16 +746,24 @@ def main():
     parser.add_argument("capture", type=Path, help="capture directory, JSON manifest or JSONL")
     parser.add_argument("--out", type=Path, required=True, help="separate output directory")
     parser.add_argument("--rules", type=Path, help="evaluate frozen rules on disjoint samples without refitting")
+    parser.add_argument("--layers", type=int, metavar="FRAME", help="preview saved planes for one source frame number")
     args = parser.parse_args()
     if args.out.resolve() in (args.capture.resolve(), args.capture.resolve().parent):
         parser.error("use an output directory separate from the capture")
     try:
-        report = analyze(args.capture, args.out, args.rules)
+        report = analyze(args.capture, args.out, args.rules, args.layers)
     except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
         print(f"Scene Feed input error: {exc}", file=sys.stderr)
         if args.out.is_dir():
             _write(args.out / "report.json", dict(schema=REPORT, status="invalid", error=str(exc)))
         return 2
+    if args.layers is not None:
+        print(f"frame {args.layers}: {report['layers']['saved']} saved layer previews")
+    if report["mode"] == "census":
+        session = report["sessions"][0]
+        print(f"census: {report['status']}, {session['verdict']['overall']}, "
+              f"{session['bursts']['complete']} complete bursts, {session['dumps']['ok']} readable dumps")
+        return 0 if report["status"] == "analyzed" else 2
     print(f"{report['mode']}: {report['status']}, {len(report['frames'])} observations, "
           f"{len(report['motion'])} motion bindings, {len(report['depth'])} depth observations")
     return 0 if not args.rules or report["status"] == "pass" else 1

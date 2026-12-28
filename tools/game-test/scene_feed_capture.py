@@ -16,17 +16,21 @@ from static_capture import ROOT, context, development_client, integer, read
 from vfg_capture import clock
 
 CAPTURE_DRIVE = 'D:'
+CAPTURE_MODES = ('dx11', 'replay', 'read', 'census')
 TOGGLE_KEYS = {'feed': 'NRSceneFeed', 'sr': 'NRUnifiedDLSSSR', 'motion': 'comparison', 'taa': 'NRSceneFeed'}
 SCENE_SETTINGS = ('NRSceneFeed', 'NRUnifiedDLSSSR', 'NRDLSSSRMode', 'NRMotionEstimator', 'NRIndependentFG',
                   'NRFrameGenerationInput', 'NRIndependentFGBackend', 'NRDLSSMFGModel')
 
 
 def validate_plan(mode, samples, options):
-    if mode not in ('dx11', 'replay', 'read') or not isinstance(samples, list) or not samples:
+    if mode not in CAPTURE_MODES or not isinstance(samples, list) or not samples:
         raise ValueError('Specify a capture mode and at least one sample')
     if any(sample not in ('static', 'turn') for sample in samples):
         raise ValueError('Expected static or turn samples')
-    if mode == 'dx11':
+    if mode == 'census':
+        if set(options) != {'frames'} or integer(options['frames'], 'frames', 3, 48) % 3:
+            raise ValueError('A census takes only frames in groups of three')
+    elif mode == 'dx11':
         if set(options) != {'frames', 'shader', 'crop_width', 'crop_height'}:
             raise ValueError('Missing or unexpected D3D11 arm options')
         integer(options['frames'], 'frames', 1, 32)
@@ -78,7 +82,7 @@ def validate_plan(mode, samples, options):
 def prepare(argv):
     parser = argparse.ArgumentParser(description='Prepare a protected capture. Prints the runner -OutputRoot.')
     parser.add_argument('--output-root', type=Path, required=True)
-    parser.add_argument('--mode', choices=('dx11', 'replay', 'read'), required=True)
+    parser.add_argument('--mode', choices=CAPTURE_MODES, required=True)
     parser.add_argument('--samples', choices=('static', 'turn'), nargs='+', default=['static'])
     read_action = parser.add_mutually_exclusive_group()
     read_action.add_argument('--measure', action='store_true', help='Measure protected read stages with one bounded ETL')
@@ -129,6 +133,8 @@ def prepare(argv):
             options.update(crop_width=1280, crop_height=720)
     elif args.mode == 'replay':
         options.setdefault('frames', 24)
+    elif args.mode == 'census':
+        options.setdefault('frames', 3)
     plan = validate_plan(args.mode, args.samples, options)
     base = Path(os.path.abspath(args.output_root))
     if base.drive.upper() != CAPTURE_DRIVE or not base.is_relative_to(ROOT / 'tmp'):
@@ -159,6 +165,11 @@ def load_plan(run, game, *, steam_scene=None):
     if folder.name != 'plan-' + hashlib.sha256(data).hexdigest()[:16]:
         raise ValueError('Expected the original Scene Feed plan for this run')
     plan = validate_plan(**json.loads(data))
+    if plan['mode'] == 'census':
+        if (game in ('stray', 'bridge-curse-dx11', 'bridge-curse-dx12', 'witcher3')
+                or (game == 're4-dx12' and steam_scene == 'checkpoint')):
+            return plan
+        raise ValueError('Expected a protected D3D11 or D3D12 gameplay scene for a census')
     if plan['options'].get('native_view') and not witcher_run:
         raise ValueError('Native view requires a protected Witcher 3 acceptance run')
     if (witcher_run and plan['mode'] == 'read' and plan['options'].keys() == {'measure', 'sampler_sha256'}):
@@ -557,6 +568,8 @@ def capture(run):
         # Leave a bounded interval for retiring an accepted recorder on our own timeout.
         limit = stop + 2 if action == 'cancel' else stop
         check(limit)
+        if mode == 'census' and action in ('arm', 'status', 'cancel'):
+            action = 'census_' + action
         response = recorder(action, deadline=min(limit, time.monotonic() + client.timeout), **args)
         if not response['ok']:
             sample['rejected'] = {k: v for k, v in response.items() if k != 'state'}
@@ -573,7 +586,7 @@ def capture(run):
             sample[label + '_busy'] = feed
             feed = command('read')
         sample[label] = feed
-        if not isinstance(feed.get('outputs'), list):
+        if mode != 'census' and not isinstance(feed.get('outputs'), list):
             raise RuntimeError('Missing Scene Feed outputs')
         if options.get('sr_status'):
             from scene_feed_performance import preset_evidence
@@ -659,12 +672,23 @@ def capture(run):
                     collect(sample, folder, mode, options, command, turn if motion == 'turn' else None)
                 except Exception:
                     # Cancel only an acknowledged arm. Never replay a lost command.
-                    try:
-                        sample['cancel'] = command('cancel')
-                    except Exception as error:
-                        sample['cancel_error'] = str(error)
+                    latest = sample.get('status', sample['arm'])
+                    session = sample['arm'].get('session')
+                    if mode != 'census' or (session and latest.get('session') == session):
+                        try:
+                            sample['cancel'] = command('cancel')
+                        except Exception as error:
+                            sample['cancel_error'] = str(error)
                     raise
-                if mode == 'dx11':
+                if mode == 'census':
+                    tools = str(ROOT / 'tools' / 'scene-feed')
+                    if tools not in sys.path:
+                        sys.path.insert(0, tools)
+                    from dash_census import verify_capture
+                    census = sample['census'] = verify_capture(folder, sample['status'], owner['pid'])
+                    census['sha256'] = runner.sha(folder / census['file'])
+                    sample['frames'] = census.pop('frames')
+                if mode in ('dx11', 'census'):
                     observe('after')
             check()
             if actions:
@@ -711,6 +735,11 @@ def capture(run):
 
 def collect(sample, folder, mode, options, command, turn):
     count = options['frames']
+    if mode == 'census':
+        arm = sample['arm']
+        integer(arm['session'], 'census session', 1, 2**64 - 1)
+        if arm['requested'] != count or arm['error']:
+            raise RuntimeError('Unexpected census arm receipt')
     if mode == 'replay':
         parent = folder
         folder = Path(sample['arm']['directory']).resolve(strict=True)
@@ -721,7 +750,7 @@ def collect(sample, folder, mode, options, command, turn):
         sample['first_passes'] = sample['arm']['passes']
     progress = sample['progress'] = []
     last_turn_count = 0
-    if turn and (mode == 'dx11' or options.get('enable_nr_after_entry')):
+    if turn and (mode in ('dx11', 'census') or options.get('enable_nr_after_entry')):
         # Short captures can finish inside the first status/download round trip.
         turn(6)
     while True:
@@ -739,7 +768,12 @@ def collect(sample, folder, mode, options, command, turn):
             if data['error']:
                 raise RuntimeError(f"Scene Feed recorder failed: {data['error']}")
             recorded = data['captured']
-            done = data['saved'] == count and data['ready'] == data['pending'] == 0
+            if mode == 'census':
+                if data['session'] != arm['session'] or data['schema'] != arm['schema']:
+                    raise RuntimeError('Census session changed')
+                done = not data['armed'] and data['pending'] == 0
+            else:
+                done = data['saved'] == count and data['ready'] == data['pending'] == 0
         point = dict(recorded=recorded, saved=data['saved'])
         if not progress or any(progress[-1][key] != value for key, value in point.items()):
             progress.append(dict(qpc=clock(), **point))
@@ -750,12 +784,16 @@ def collect(sample, folder, mode, options, command, turn):
                 raise RuntimeError('Recorder finished before the first camera movement')
             break
         # A missing shader or stalled copy must not keep the camera turning for the whole hold.
-        if turn and last_turn_count < recorded < count and (mode == 'dx11' or recorded >= 4):
-            turn()
+        if turn and last_turn_count < recorded < count and (mode != 'replay' or recorded >= 4):
+            if mode == 'census':
+                turn(12)  # Keep polling the bounded download queue during longer camera sweeps.
+            else:
+                turn()
             last_turn_count = recorded
         else:
-            time.sleep(.025)
-    sample['frames'] = verify_replay(folder, count) if mode == 'replay' else verify_dx11(folder, options)
+            time.sleep(.1 if mode == 'census' else .025)
+    if mode != 'census':
+        sample['frames'] = verify_replay(folder, count) if mode == 'replay' else verify_dx11(folder, options)
 
 
 if __name__ == '__main__':

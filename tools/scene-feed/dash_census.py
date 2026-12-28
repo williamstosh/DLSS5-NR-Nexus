@@ -1,4 +1,4 @@
-"""Run the pinned MFG-Unlocker census analyses on an observed UE4 dispatch window."""
+"""Run the pinned MFG-Unlocker analyzer on a raw census or an observed UE4 dispatch window."""
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ from scene_feed import extent, read_texture, ue4_project, ue4_velocity
 VENDOR = Path(__file__).resolve().parents[2] / "third_party" / "mfg-unlocker"
 SCRIPT = "tests/analyze_scenefeed_census.py"
 FIELDS = ("camera", "game", "game_residual_gt_half_px")
+CENSUS_FILE = "census.jsonl"
+CENSUS_SCHEMA = "nr-nexus.scene-census.v1"
 
 
 def load_analyzer():
@@ -50,6 +52,84 @@ def load_analyzer():
             raise
     source["verified"] = True
     return sys.modules[name], source
+
+
+def _census_reader(folder):
+    dash, source = load_analyzer()
+    if dash is None:
+        raise ValueError(f"Census analyzer unavailable: {source['reason']}")
+    # Upstream checks plain dump names. Also keep local replay inside the selected capture.
+    for path in folder.iterdir():
+        if (path.name.lower() == CENSUS_FILE or path.suffix.lower() == ".bin") and path.resolve() != path:
+            raise ValueError("Census file points outside the sample")
+    return dash, source
+
+
+def verify_capture(folder, status, pid):
+    """Check the completed DEV transfer using the original JSONL and SFDUMP1 readers, without fitting."""
+    dash, source = _census_reader(folder)
+    census = dash.read_census(folder)
+    header = census.session or {}
+    if (header.get("schema") != CENSUS_SCHEMA or status["schema"] != CENSUS_SCHEMA
+            or header.get("version") != dash.FORMAT_VERSION
+            or header.get("api") != status["api"] or header.get("pid") != pid
+            or header.get("session") != status["session"]):
+        raise ValueError("Census metadata does not belong to this session")
+    records = dash.records_report(census)
+    if (records["session"] != 1 or records["bad_lines"] or records["refused"]
+            or records["burst"] != status["saved"] or len(census.bursts) * 3 != status["saved"]
+            or any(len(frames) != 3 for frames in census.bursts.values())):
+        raise ValueError("Incomplete census frame records")
+    dumps = dash.dump_counts(census, dash.audit_dumps(census))
+    if dumps["missing"] or dumps["corrupt"] or dumps["invalid_record"]:
+        raise ValueError("Incomplete census dump transfer")
+    # A skipped or unobserved field is a valid capture result. The analyzer reports its scope.
+    return dict(records=records, dumps=dumps, analyzer=source, file=CENSUS_FILE,
+                frames=[dict(burst=burst, index=index, frame=row["frame"])
+                        for burst, frames in sorted(census.bursts.items()) for index, row in sorted(frames.items())])
+
+
+def _inventory(dash, folder, session, layers=None):
+    """List timeline resources too, including ones with no readable dump or recognized velocity binding."""
+    census = dash.read_census(folder)
+    audit = dash.audit_dumps(census)
+    if layers:
+        layers.census(dash, folder, census, audit)
+    layouts = defaultdict(list)
+    for timeline in census.timelines:
+        resources = timeline.get("resources")
+        for row in resources if isinstance(resources, list) else []:
+            rid = dash.int_field(row, "id", 0)
+            if rid is not None:
+                layout = {key: dash.int_field(row, key) for key in ("w", "h", "format", "samples")}
+                if layout not in layouts[rid]:
+                    layouts[rid].append(layout)
+    dumps = defaultdict(Counter)
+    for ref in audit.refs:
+        dumps[ref.resource][ref.kind if ref.status == "ok" else ref.status] += 1
+    ids = sorted(layouts.keys() | dumps.keys() | audit.skipped_resources.keys())
+    structure = dash.resource_structure(census, session["depth"]["resource"], session["session"]["api"] == "d3d12", ids)
+    return [dict(resource=rid, layouts=layouts[rid], dumps=dict(dumps[rid]),
+                 skipped=dict(audit.skipped_resources.get(rid, {})), **structure[rid]) for rid in ids]
+
+
+def analyze_census(folder, layers=None):
+    """Keep upstream source checks, candidate fits and negative controls, independent of any game profile."""
+    folder = folder.resolve(strict=True)
+    dash, source = _census_reader(folder)
+    report = dash.build_report([folder])
+    session = report["sessions"][0]
+    if session["status"] == "analyzed":
+        report["inventory"] = _inventory(dash, folder, session, layers)
+    if layers:
+        report["layers"] = layers.report()
+    # A joint frame-generation feasibility verdict is not an inventory of individual usable fields.
+    observed = dict(velocity_candidates=len(session["velocity"]["candidates"]),
+                    depth=session["depth"]["status"], matrices=session["matrices"]["records_total"],
+                    passes=session["passes"]["passes_total"], motion_pairs=session["pairs"]["real_motion"])
+    report.update(schema="nr-nexus.scene-census-analysis.v1", mode="census", scope="offline_observations_only", source=source,
+                  status=session["status"], observed=observed)
+    return report
 
 
 def roi_transform(matrix, origin, roi, size, jitter):

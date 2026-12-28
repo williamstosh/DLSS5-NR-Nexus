@@ -208,6 +208,9 @@
 #include "temporal_media_commands.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "nr_fg_output_marker.hpp"
+#include "third_party/mfg-unlocker/source/native/scene_feed/census_policy.h"
+#include <cstdarg>
+#include <unordered_set>
 #endif
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
 #include "nr_fg_output_probe.hpp"
@@ -25743,7 +25746,16 @@ inline HRESULT STDMETHODCALLTYPE HookedNativeCmdClose(ID3D12GraphicsCommandList*
 }
 
 #include "present_renderer_bindings.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+namespace dev_census {
+template<class Gather>
+inline void Compute(ID3D12GraphicsCommandList* list, const Gather& pass);
+}
+#endif
 #include "temporal/scene_fsr2_observe_dx12.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "temporal/census/events.hpp"
+#endif
 #include "present_renderer.hpp"
 #include "present_renderer_hooks.hpp"
 
@@ -35545,6 +35557,9 @@ inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime)
 }
 
 inline void OnFinishPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  dev_census::AfterPresent(swapchain);
+#endif
   hdr_output::existing_surface::Finish(queue, swapchain);
   CancelDx12HostColor(swapchain);
   CancelLateBridgePresent(swapchain);
@@ -35575,6 +35590,7 @@ inline void OnPresent(
         && size == sizeof(retry) && retry.application_attempt != 0) return;
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
+  dev_census::BeforePresent(queue, swapchain);
   if (const auto generation = native_ui_alpha_observation::Active();
       generation && !enabled.load() && api == reshade::api::device_api::d3d12) {
     GuardHook([&] {
@@ -48641,6 +48657,9 @@ inline void RegisterReShadeCallbacks() {
         });
       });
   reshade::register_event<reshade::addon_event::init_pipeline>(internal::native_renderer::OnHostPipeline);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  internal::dev_census::Install();
+#endif
   internal::embedded_fsr2::Events(true);
   internal::scene_layers::Events(true);
   reshade::register_event<reshade::addon_event::init_pipeline>(scene_feed::dx11::OnInitPipeline);

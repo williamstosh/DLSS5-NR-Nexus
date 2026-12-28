@@ -951,6 +951,29 @@
       check(!initial_scene.contains(key) && set(key, 1u)["reason"] == "invalid_setting",
             "retired toggles do not affect delivery");
     }
+    {
+      namespace census = runtime::dev_census;
+      const auto status = [] {
+        return control::SceneCapture({{"id", "census-runtime"}, {"action", "census_status"}}).at("scene_feed");
+      };
+      const auto idle = status();
+      check(idle.at("schema") == "nr-nexus.scene-census.v1" && !idle.at("armed").get<bool>()
+                && idle.at("session") == 0 && !census::Arm(1) && !census::Arm(51),
+            "census idles independently of the selected-pass recorder and requests complete triplets");
+      census::Writer cpu;
+      cpu.requested = 3;
+      cpu.armed = true;
+      cpu.Line("{}");
+      cpu.Seal(false);
+      cpu.File(L"b0001-f0-depth-r1-first_read.bin", {1u, 2u});
+      cpu.Line("{}");
+      cpu.Seal(true);
+      const auto sampled = cpu.Status();
+      check(sampled.at("captured") == 1 && sampled.at("saved") == 0 && sampled.at("pending") == 1
+                && !cpu.Reserve(renodx::addons::dlss5::scene_feed::dx11::internal::QUEUE_LIMIT)
+                && !cpu.armed && *cpu.error,
+            "learning timelines do not count as sampled frames and queued bytes never count as saved output");
+    }
     const auto compare = [](const Json& source) {
       return control::SceneCapture({{"id", "scene-ab"}, {"action", "compare"}, {"source", source}});
     };

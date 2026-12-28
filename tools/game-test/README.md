@@ -504,7 +504,7 @@ phase_report.attach_guides(report, trace, receipt)
 
 ## Scene Feed 采集（DEV）
 
-[scene_feed_capture.py](scene_feed_capture.py) 在 Stray 的 `dead-city`／`inside-wall-slot-2` 和《女鬼桥》的 `continue` 进档后采集。先按上文核对 DEV 候选、游戏配置、参考图和存档。默认沿用现有画质、NR 和超分设置。
+[scene_feed_capture.py](scene_feed_capture.py) 复用受保护的游戏进场、采集和恢复流程。可用模式随游戏和场景变化。先按上文核对 DEV 候选、游戏配置、参考图和存档。默认沿用现有画质、NR 和超分设置。
 
 用已核验的 Python 生成计划。下例在同一受保护窗口内分别录制静止与持续转镜，`prepare` 只返回绑定计划内容的输出目录。先执行预检，核对后去掉 `-Preflight` 运行。
 
@@ -517,6 +517,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 | 模式 | 用途与条件 |
 | --- | --- |
+| `--mode census` | 在 Stray、《女鬼桥》DX11／DX12、《巫师 3》或 RE4 DX12 的 `checkpoint` 普查同帧资源与 Pass。每段取 3 的倍数，3–48 帧。默认 3 帧用于核对采集，运动分析建议连续转镜 27 帧。RE4 将计划目录传给 `re4_deploy.ps1 -DevControl -Scene checkpoint -CapturePlan $out`，沿用其候选核验与 Mod 隔离。 |
 | `--mode dx11` | 调用 [Client.scene_feed](../dev_control.py) 的 `arm`、`status` 与 `read`。每次 1–32 帧，默认 8 帧。`--shader` 接收十进制或 `0x` 开头的 CRC32，默认 0 自动选择。`--crop-width` 和 `--crop-height` 默认 1280×720，同时传 0 取全帧。 |
 | `--mode replay` | 《女鬼桥》DX12 用 `-Game bridge-curse-dx12 -Scene continue -ReferenceDirectory $refs`，按需加 `-BridgeCurseFsr2`。复用 `Client.upscaled_replay_capture`，需已配置两个 1:1 Upscaled Pass、原生运动与 jitter，物理面至多 1920×1080。每次 24–48 帧，默认 24 帧，详见[回放条件](../offline/README.md#时域稳定逐-pass链尾-ab)。 |
 | `--mode read` | DX11、DX12 默认只读 `scene_feed.outputs`，对比每段开始和结束时的来源、选择与消费状态，不保存逐帧原件。 |

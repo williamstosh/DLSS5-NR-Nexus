@@ -205,6 +205,31 @@ class SceneFeedTests(unittest.TestCase):
                                output_width=3840, output_height=2160, create_preset=11)
             return json.dumps(reply).encode()
         action = request['action']
+        if action.startswith('census_'):
+            if action == 'census_arm':
+                self.folder = Path(request['output_directory'])
+                self.assertEqual(list(self.folder.iterdir()), [])
+                self.polls = 0
+            if action == 'census_status':
+                self.polls += 1
+            done = self.polls == 2
+            status = dict(schema='nr-nexus.scene-census.v1', session=7, api='d3d12' if self.polls else 'pending',
+                          requested=3, captured=3 if self.polls else 0, saved=3 if done else 0,
+                          pending=3 if self.polls == 1 else 0, armed=not self.polls, error='')
+            if self.polls and self.fault == 'new-session':
+                status['session'] += 1
+            if self.fault == 'gpu' and self.polls:
+                status['error'] = 'census copy failed'
+            if done:
+                rows = [dict(type='session', version=1, schema=status['schema'], session=7, api='d3d12', pid=42)]
+                for index in range(3):
+                    rows.append(dict(type='timeline', frame=8 + index, passes=[]))
+                    rows.append(dict(type='burst', frame=8 + index, index=index, burst=1,
+                                     dumps=[dict(resource=12, skipped='unsupported')]))
+                if self.fault == 'missing':
+                    rows.pop()
+                (self.folder / 'census.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+            return json.dumps(dict(reply, scene_feed=status)).encode()
         if action == 'compare':
             if self.fault == 'toggle-denied':
                 reply.update(ok=False, reason='denied')
@@ -300,6 +325,50 @@ class SceneFeedTests(unittest.TestCase):
             capture.capture(self.out)
         self.assertTrue(capture.runner.capture_complete(self.out, 42))
         return read(self.out / 'scene-feed.json')
+
+    def test_census_drains_without_shader_or_crop_and_keeps_skipped_evidence(self):
+        self.start('census', game='bridge-curse-dx12', samples=('turn',))
+        sample = self.run_capture()['samples'][0]
+        self.assertEqual([r.get('action') for r in self.requests],
+                         [None, 'read', 'census_arm', 'census_status', 'census_status', 'read'])
+        arm = self.requests[2]
+        self.assertEqual(set(arm), {'id', 'op', 'action', 'output_directory', 'frames'})
+        self.assertEqual([row['frame'] for row in sample['frames']], [8, 9, 10])
+        self.assertEqual(sample['census']['dumps']['skipped_reasons'], {'unsupported': 3})
+        self.assertTrue(sample['census']['analyzer']['verified'])
+        self.assertTrue(self.move.called)
+
+    def test_census_does_not_cancel_replaced_session(self):
+        self.start('census')
+        self.fault = 'new-session'
+        with self.assertRaisesRegex(RuntimeError, 'session changed'):
+            self.run_capture()
+        self.assertEqual(self.requests[-1]['action'], 'census_status')
+
+    def test_census_cancels_own_failed_recorder(self):
+        self.start('census')
+        self.fault = 'gpu'
+        with self.assertRaisesRegex(RuntimeError, 'census copy failed'):
+            self.run_capture()
+        self.assertEqual(self.requests[-1]['action'], 'census_cancel')
+
+    def test_census_missing_burst_fails_capture_despite_saved_count(self):
+        self.start('census')
+        self.fault = 'missing'
+        with self.assertRaisesRegex(ValueError, 'Incomplete census frame records'):
+            self.run_capture()
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_census_requires_triplets_and_verified_re4_checkpoint(self):
+        self.start('census', game='re4-dx12')
+        with self.assertRaisesRegex(ValueError, 'gameplay scene'):
+            capture.load_plan(self.out, 're4-dx12', steam_scene='window')
+        plan = capture.load_plan(self.out, 're4-dx12', steam_scene='checkpoint')
+        self.assertEqual(plan['options'], {'frames': 3})
+        capture.validate_plan('census', ['turn'], dict(frames=48))
+        for args in (dict(frames=1), dict(frames=10), dict(frames=51), dict(frames=3, shader=0)):
+            with self.assertRaises(ValueError):
+                capture.validate_plan('census', ['turn'], args)
 
     def test_dx11_waits_for_cpu_drain_and_keeps_independent_samples_and_first_passes(self):
         self.start(samples=['static', 'turn', 'turn'])
@@ -983,7 +1052,10 @@ class SceneFeedTests(unittest.TestCase):
                        dict(crop_width=0, crop_height=1), dict(crop_width=17), dict(crop_width=4, crop_height=False)):
             with self.subTest(params=params), self.assertRaises(ValueError):
                 client.scene_feed('arm', **(dict(output_directory='test', frames=8) | params))
-        for action in ('status', 'read', 'cancel', 'unknown'):
+        for params in (dict(frames=4), dict(frames=51), dict(shader=0), dict(crop_width=1), dict(source='auto')):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                client.scene_feed('census_arm', **(dict(output_directory='test', frames=3) | params))
+        for action in ('status', 'read', 'cancel', 'census_status', 'census_cancel', 'unknown'):
             with self.assertRaises(ValueError):
                 client.scene_feed(action, shader=0)
         self.assertEqual(self.requests, [])

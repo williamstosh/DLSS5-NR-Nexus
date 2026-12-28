@@ -73,8 +73,13 @@ class SceneFeedTests(unittest.TestCase):
 
     def test_signed_motion_depth_and_independent_replay(self):
         burst(self.src, "training")
-        report = analyze(self.src, self.out)
+        report = analyze(self.src, self.out, layer_frame=101)
         self.assertEqual(report["status"], "candidate")
+        layers = report["layers"]
+        self.assertEqual(layers["frame"], 101)
+        self.assertEqual({p["mode"] for p in layers["planes"]},
+                         {"rgb_clipped", "depth", "raw_rg", "motion", "reprojection_check"})
+        self.assertTrue(all((self.out / p["file"]).is_file() for p in layers["planes"]))
         self.assertEqual(report["dash"]["reason"], "no_matching_camera_window")
         best = report["motion"][0]
         self.assertEqual(best["decode"]["scale"], [-1, -1])
@@ -329,6 +334,57 @@ class SceneFeedTests(unittest.TestCase):
                 rejected = analyze(self.src, self.root / case)
                 self.assertEqual(rejected["status"], "insufficient")
                 self.assertEqual(rejected["dash"]["status"], "unavailable")
+
+    def test_raw_census_reports_unclassified_resources_and_independent_dump_states(self):
+        dash, source = dash_census.load_analyzer()
+        self.assertTrue(source["verified"])
+        size = (256, 432)
+        case = dash.SynthCase("generic", api="d3d12", width=size[0], height=size[1], bursts=1,
+                              backbuffer=size, depth_src=size, velocity_src=size, velocity="uv_negative_x",
+                              depth_skipped="unsupported", decoys=False)
+        folder, _ = dash.write_synth_census(self.root, case)
+        report = analyze(folder, self.out, layer_frame=1001)
+        self.assertEqual(report["mode"], "census")
+        self.assertEqual(report["layers"]["saved"], 2)
+        planes = {p["resource"]: p for p in report["layers"]["planes"]}
+        self.assertEqual(planes[dash.SYNTH_RES_HISTORY]["status"], "metadata_only")
+        self.assertEqual(planes[dash.SYNTH_RES_DEPTH]["reason"], "unsupported")
+        self.assertEqual(planes[dash.SYNTH_RES_VELOCITY]["mode"], "raw_rg")
+        self.assertTrue((self.out / planes[dash.SYNTH_RES_VELOCITY]["file"]).is_file())
+        self.assertEqual(report["source"], source)
+        self.assertEqual(report["observed"]["velocity_candidates"], 1)
+        # One burst predates the synthetic stats record. Individual skipped IDs are still retained.
+        self.assertEqual(report["observed"]["depth"], "missing")
+        self.assertEqual(report["sessions"][0]["verdict"]["overall"], "inconclusive")
+        self.assertEqual(report["sessions"][0]["records"]["burst"], 3)
+        inventory = {row["resource"]: row for row in report["inventory"]}
+        self.assertEqual(inventory[dash.SYNTH_RES_VELOCITY]["dumps"], {"rg": 3})
+        self.assertEqual(inventory[dash.SYNTH_RES_DEPTH]["skipped"], {"unsupported": 3})
+        self.assertEqual(inventory[dash.SYNTH_RES_HISTORY]["dumps"], {})
+        self.assertIsNone(inventory[dash.SYNTH_RES_HISTORY]["passes_reading"])
+        self.assertFalse((self.out / "rules.json").exists())
+
+        manifest = folder / dash.CENSUS_FILE
+        rows = manifest.read_text(encoding="utf-8").splitlines()
+        rows[0] = json.dumps(dict(json.loads(rows[0]), session=12, schema=dash_census.CENSUS_SCHEMA))
+        manifest.write_text("\n".join(rows), encoding="utf-8")
+        state = dict(session=12, schema=dash_census.CENSUS_SCHEMA, api="d3d12", saved=3)
+        self.assertEqual(dash_census.verify_capture(folder, state, 4242)["dumps"]["ok"], 6)
+        with self.assertRaisesRegex(ValueError, "session"):
+            dash_census.verify_capture(folder, state, 42)
+        next(folder.glob("*.bin")).write_bytes(b"broken")
+        with self.assertRaisesRegex(ValueError, "dump transfer"):
+            dash_census.verify_capture(folder, state, 4242)
+
+    def test_refused_census_never_becomes_a_game_capability_verdict(self):
+        self.src.mkdir()
+        manifest = self.src / "census.jsonl"
+        manifest.write_text(json.dumps(dict(type="refused", reason="blocked")), encoding="utf-8")
+        report = analyze(manifest, self.out)
+        self.assertEqual(report["status"], "refused")
+        self.assertEqual(report["sessions"][0]["verdict"]["overall"], "inconclusive")
+        with self.assertRaisesRegex(ValueError, "frozen dispatch"):
+            analyze(manifest, self.out, self.root / "rules.json")
 
     def test_dash_lock_checked_before_loading(self):
         vendor = self.root / "vendor"

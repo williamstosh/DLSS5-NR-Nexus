@@ -335,6 +335,71 @@ int RunNativeMenuGuideTest() {
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     Gpu gpu;
     model_gpu = &gpu;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // Exercise the transported MFG-Unlocker observer with real WARP resources.
+    // The host events are supplied directly. No DSV, shader fingerprint or
+    // successful temporal evaluation is present in this sample.
+    [&]() {
+      namespace census = native::dev_census;
+      namespace c12 = census::dx12;
+      auto chain = gpu.Swapchain();
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 8, .Height = 8,
+          .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R32G32_FLOAT, .SampleDesc = {1, 0},
+          .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+      ComPtr<ID3D12Resource> rg;
+      ComPtr<ID3D12DescriptorHeap> views;
+      const D3D12_DESCRIPTOR_HEAP_DESC table{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
+      Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rg)))
+                && SUCCEEDED(gpu.device->CreateDescriptorHeap(&table, IID_PPV_ARGS(&views))), "census RG target");
+      const auto target = views->GetCPUDescriptorHandleForHeapStart();
+      gpu.device->CreateRenderTargetView(rg.Get(), nullptr, target);
+      census::Writer writer;
+      c12::gWriter = &writer;
+      c12::gDevice.store(gpu.device.Get());
+      c12::gQueue.store(gpu.queue.Get());
+      Check(c12::CreateOwnObjects(gpu.device.Get()), "census queue and list");
+      c12::Pass learn;
+      learn.rtv[0] = c12::IdOf(rg.Get());
+      learn.rtvResource[0] = rg.Get();
+      learn.rtvFormat[0] = desc.Format;
+      learn.draws = 1;
+      c12::UpdateCandidates(chain.Get(), {learn});
+      Check(c12::gMainDepth.load() == nullptr && c12::gVelocity[0].load() == rg.Get(), "D is optional in census");
+      c12::BeginRun(true, 1);
+      c12::OpenWindow();
+      c12::OnReset(gpu.list.Get());
+      const float expected[]{0.125f, -0.25f, 0.f, 0.f};
+      gpu.list->ClearRenderTargetView(target, expected, 0, nullptr);
+      c12::OnOp(gpu.list.Get(), "clear_rtv", rg.Get(), nullptr);
+      D3D12_RESOURCE_BARRIER to_read{};
+      to_read.Transition = {rg.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+      gpu.list->ResourceBarrier(1, &to_read);
+      c12::OnBarriers(gpu.list.Get(), 1, &to_read);
+      gpu.Transition(rg.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      c12::OnClose(gpu.list.Get());
+      ID3D12CommandList* lists[]{gpu.list.Get()};
+      c12::OnSubmit(gpu.queue.Get(), 1, lists);
+      gpu.Submit();
+      std::vector<c12::Pass> passes;
+      c12::gBurstNumber = 1;
+      c12::FinishSample(chain.Get(), 23, passes);
+      c12::StopRecording();
+      const auto& outputs = writer.current.dumps;
+      const auto found = std::ranges::find_if(outputs, [](const auto& dump) {
+        return dump.first.find(L"-rg-") != std::wstring::npos;
+      });
+      constexpr size_t header = ::scene_feed::census_policy::kDumpHeaderBytes;
+      Check(found != outputs.end() && found->second.size() == header + 8 * 8 * 2 * sizeof(float)
+                && !std::memcmp(found->second.data(), "SFDUMP1", 8)
+                && !std::memcmp(found->second.data() + header, expected, 2 * sizeof(float))
+                && writer.current.lines.find("\"when\":\"first_read\"") != std::string::npos,
+            "census preserves signed RG values without requiring depth or a recognized pass");
+      census::Detach(true);
+      c12::gWriter = nullptr;
+    }();
+#endif
     {
       namespace shot = renodx::addons::dlss5::screenshot;
       Check(!shot::internal::pending, "planar depth fixture starts without pending capture");

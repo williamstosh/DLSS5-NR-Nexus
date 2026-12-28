@@ -472,9 +472,9 @@ class Client:
 
     def scene_feed(self, action, *, output_directory=None, frames=None, shader=None,
                    crop_width=None, crop_height=None, source=None, deadline=None):
-        """Inspect Scene Feed, select a process-local DEV comparison, or capture a D3D11 sample."""
-        if action not in ('arm', 'status', 'cancel', 'read', 'compare'):
-            raise ValueError('scene_feed requires arm, status, cancel, read, or compare')
+        """Inspect Scene Feed, select a DEV comparison, or record a dispatch or resource census."""
+        if action not in ('arm', 'status', 'cancel', 'read', 'compare', 'census_arm', 'census_status', 'census_cancel'):
+            raise ValueError('Unknown scene_feed action')
         request = dict(id=str(uuid.uuid4()), op='scene_feed', action=action)
         if action == 'compare':
             if source not in ('auto', 'estimated', 'native'):
@@ -482,7 +482,15 @@ class Client:
             request['source'] = source
         elif source is not None:
             raise ValueError('source applies only to compare')
-        if action == 'arm':
+        if action == 'census_arm':
+            if not isinstance(output_directory, str) or not output_directory or '\0' in output_directory:
+                raise ValueError('census_arm requires an output_directory')
+            if type(frames) is not int or not 3 <= frames <= 48 or frames % 3:
+                raise ValueError('census_arm requires 3 to 48 frames in groups of three')
+            if any(v is not None for v in (shader, crop_width, crop_height)):
+                raise ValueError('A census takes no shader or crop filter')
+            request.update(output_directory=output_directory, frames=frames)
+        elif action == 'arm':
             if not isinstance(output_directory, str) or not output_directory or '\0' in output_directory:
                 raise ValueError('arm requires an output_directory')
             if type(frames) is not int or not 1 <= frames <= 32:
@@ -501,7 +509,7 @@ class Client:
         elif any(v is not None for v in (output_directory, frames, shader, crop_width, crop_height)):
             raise ValueError('scene_feed capture options apply only to arm')
         deadline = deadline if deadline is not None else time.monotonic() + self.timeout
-        if action in ('status', 'read'):
+        if action in ('status', 'read', 'census_status'):
             return self._request(request, deadline)
         return self._mutation(request, deadline)
 
