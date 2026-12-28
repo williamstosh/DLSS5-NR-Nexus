@@ -294,9 +294,9 @@ SealJob* PrepareJob(VkQueue queue, uint32_t count, const Info* submits, Choice& 
     if (job.motion_output) job.motion_source = motion.scratch;
   }
   for (size_t i = 0; i < choice.others.size(); ++i) {
-    const auto& extra = choice.others[i];
-    if (!extra.batch) continue;
-    const auto& entry = extra.batch->uses[extra.use];
+    const auto& alternative = choice.others[i];
+    if (!alternative.batch) continue;
+    const auto& entry = alternative.batch->uses[alternative.use];
     const auto size = uint64_t{entry.pitch} * entry.use.extent.height;
     if (auto output = Reserve(size, entry.motion)) job.others[i] = {entry.scratch, std::move(output), size};
   }
