@@ -147,12 +147,33 @@ class PresentSr {
     const auto& selected = delivery->carrier_depth;
     const auto motion_source = StandaloneMotionSource(*delivery);
     const auto depth_source = StandaloneDepthSource(*delivery);
+    Raster raster{};
+    if (scene_feed::Enabled()) {
+      bridge::SceneDelivery* scene = nullptr;
+      bridge::CurrentDepth({identity->generation, identity->sequence, identity->display_epoch}, &scene);
+      if (scene && scene->fields.jitter_known == 2) {
+        raster = {guides.source_generation, guides.source_sequence, {scene->fields.jitter_u, scene->fields.jitter_v}};
+        observation.measured_jitter = true;
+        input.viewport_shifted = true;
+        input.jitter = native_dlaa::FrameJitterDx12::MEASURED;
+        input.jitter_x = raster.uv[0] * observation.input_width;
+        input.jitter_y = raster.uv[1] * observation.input_height;
+        // Camera gather reads raw raster flow. Only the local SR preparation
+        // converts it to the game's unjittered UV convention. A supplied M
+        // (including reconstruction) already follows that convention.
+        if (delivery->motion_source != temporal_backend::MotionSourceDx12::NATIVE
+            && raster_history_.generation == raster.generation && raster_history_.sequence + 1 == raster.sequence) {
+          input.raster_delta = {raster.uv[0] - raster_history_.uv[0], raster.uv[1] - raster_history_.uv[1]};
+        }
+      }
+    }
     const temporal_backend::FrameDx12 source{
         .commands = list, .color = color, .color_state = D3D12_RESOURCE_STATE_COMMON,
         .color_space = frame.color_space, .source_generation = guides.source_generation,
         .source_sequence = guides.source_sequence,
         .reset = reset || delivery->reset || display_epoch_ != identity->display_epoch || selected != depth_history_
-            || motion_source != motion_history_ || depth_source != depth_source_history_};
+            || motion_source != motion_history_ || depth_source != depth_source_history_
+            || bool(raster.sequence) != bool(raster_history_.sequence)};
     input.commands = list;
     input.queue = frame.queue;
     input.source = &source;
@@ -175,6 +196,7 @@ class PresentSr {
       observation.carrier = CarrierFrameFor(*identity);
       recorded_epoch_ = identity->display_epoch;
       recorded_depth_ = selected;
+      recorded_raster_ = raster;
       recorded_motion_source_ = motion_source;
       recorded_depth_source_ = depth_source;
     }
@@ -210,6 +232,7 @@ class PresentSr {
     if (epoch) {
       display_epoch_ = epoch;
       depth_history_ = history;
+      raster_history_ = recorded_raster_;
       motion_history_ = motion;
       depth_source_history_ = depth_source;
       if (submitted && observation.state == sr::video::State::ACTIVE) {
@@ -231,6 +254,7 @@ class PresentSr {
     queue_ = nullptr;
     display_epoch_ = 0;
     depth_history_ = {};
+    raster_history_ = {};
     motion_history_ = depth_source_history_ = scene_feed::Source::NONE;
   }
 
@@ -244,6 +268,11 @@ class PresentSr {
   std::shared_ptr<Output> output_;
   native_dlaa::ConfigurationDx12 configuration_;
   ID3D12CommandQueue* queue_ = nullptr;  // Borrowed from the serializing frontend.
+  struct Raster {
+    uint64_t generation = 0, sequence = 0;
+    std::array<float, 2> uv{};
+  };
+  Raster raster_history_, recorded_raster_;
   bridge::DepthHistory depth_history_, recorded_depth_;
   scene_feed::Source motion_history_ = scene_feed::Source::NONE, depth_source_history_ = scene_feed::Source::NONE;
   scene_feed::Source recorded_motion_source_ = scene_feed::Source::NONE;
