@@ -220,12 +220,7 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   enum class Mode { REVERSED, NORMAL, PRECLEAR, DISABLED, LOAD, UNKNOWN, NO_WRITES, OTHER_OUTPUT, PARTIAL, CONFLICT, OPPOSITE };
   uint64_t sequence = 0;
   graph::DisplayProof stale;
-  for (auto mode : {Mode::REVERSED, Mode::NORMAL, Mode::PRECLEAR, Mode::DISABLED, Mode::LOAD, Mode::UNKNOWN, Mode::NO_WRITES,
-                    Mode::OTHER_OUTPUT, Mode::PARTIAL, Mode::CONFLICT, Mode::OPPOSITE, Mode::REVERSED}) {
-    scene::OnPresent(context, sequence, EPOCH, true, false, nullptr, nullptr);
-    feed::OnPresent(context, sequence, WIDTH, HEIGHT, true, EPOCH, color.Get(), true, feed::MotionFamily::eNone,
-                    mode != Mode::DISABLED);
-    ++sequence;
+  const auto draw_view = [&](Mode mode) {
     const bool reversed = mode != Mode::NORMAL;
     const float far_depth = reversed ? 0.f : 1.f;
     const auto clear = [&](float value, bool recognized) {
@@ -252,6 +247,15 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     context->OMSetRenderTargets(0, nullptr, nullptr);
     if (mode == Mode::PRECLEAR) clear(far_depth, true);
     if (mode == Mode::CONFLICT) clear(1.f - far_depth, true);
+    return reversed;
+  };
+  for (auto mode : {Mode::REVERSED, Mode::NORMAL, Mode::PRECLEAR, Mode::DISABLED, Mode::LOAD, Mode::UNKNOWN, Mode::NO_WRITES,
+                    Mode::OTHER_OUTPUT, Mode::PARTIAL, Mode::CONFLICT, Mode::OPPOSITE, Mode::REVERSED}) {
+    scene::OnPresent(context, sequence, EPOCH, true, false, nullptr, nullptr);
+    feed::OnPresent(context, sequence, WIDTH, HEIGHT, true, EPOCH, color.Get(), true, feed::MotionFamily::eNone,
+                    mode != Mode::DISABLED);
+    ++sequence;
+    const bool reversed = draw_view(mode);
     const auto proof = feed::FinishGraph(context, sequence, EPOCH, WIDTH, HEIGHT,
                                          mode == Mode::OTHER_OUTPUT ? other.Get() : color.Get());
     const auto status = scene::QualifyDisplay(context, sequence, EPOCH, {}, proof);
@@ -301,6 +305,27 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   const auto after = scene::Snapshot();
   Check(after.attempts == baseline.attempts && after.matches == baseline.matches
         && after.depth_deliveries == baseline.depth_deliveries + 6, "independent depth did not evaluate SR");
+
+  namespace bridge = renodx::addons::dlss5::bridge::scene11;
+  const auto present = [&](bool motion, bool need_depth) {
+    bridge::Interval frame(context, color.Get());
+    return frame.Take(color.Get(), nullptr, EPOCH, ++sequence, motion, need_depth);
+  };
+  Check(!present(false, true), "arm depth-only Bridge observation");
+  draw_view(Mode::NORMAL);
+  const auto delivered = present(true, true);
+  Check(delivered && delivered->depth && !delivered->motion && delivered->frame.sequence == sequence
+        && delivered->depth_id == feed::internal::SurfaceId(depth.Get()), "Bridge completes D without a temporal pass");
+  draw_view(Mode::REVERSED);
+  const auto next = present(true, true);
+  Check(next && next->depth && !next->motion && next->frame.sequence == sequence,
+        "independent Bridge D keeps its own observation armed");
+  draw_view(Mode::REVERSED);
+  Check(!present(true, false) && graph::window.tracker && !graph::window.tracker->depth_source.enabled,
+        "a legacy depth leaves only the Bridge motion request");
+  draw_view(Mode::REVERSED);
+  Check(!present(false, false) && !graph::window.tracker && scene::Snapshot().attempts == after.attempts,
+        "closing Bridge discovery drops its interval without an SR evaluation");
   feed::SetObserver(nullptr);
   feed::Reset();
   scene::Reset();
@@ -324,7 +349,7 @@ void CheckBridgeSource(ID3D11DeviceContext* context) {
   uint64_t route = 27, sequence = 0;
   const auto present = [&](bool request = true) {
     bridge::Interval frame(context, &source);
-    return frame.Take(data.outputs[0].Get(), nullptr, route, ++sequence, request);
+    return frame.Take(data.outputs[0].Get(), nullptr, route, ++sequence, request, request);
   };
   const auto dispatch = [&] {
     Check(source.Advance(), "bridge TAAU history swap");

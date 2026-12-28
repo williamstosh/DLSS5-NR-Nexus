@@ -597,8 +597,10 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         }
         auto* displayed = static_cast<ID3D11Texture2D*>(resource);
         const auto* state = sink.State();
+        const bool discover = sink.RequestedScene();
         const auto fields = scene_interval.Take(displayed, window, state ? state->route.generation : 0,
-            sink.CurrentSequence(), sink.RequestedScene() && (sink.RequestedMotion() || !candidate));
+            sink.CurrentSequence(), discover && sink.RequestedMotion(),
+            discover && !candidate && sink.RequestedDepth() != bridge::DepthDemand::NONE);
         accepted = submit_current(immediate, displayed, candidate, source_depth_dx11, fields ? &*fields : nullptr);
         break;
       }

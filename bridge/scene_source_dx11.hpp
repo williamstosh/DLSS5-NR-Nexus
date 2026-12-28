@@ -92,12 +92,12 @@ class Interval {
   // R8 coverage is 0 unknown, 1 reconstructed, 2 game. Only a dense game
   // field reports discovered_motion. Depth is already near-one R32F.
   std::optional<Fields> Take(ID3D11Texture2D* displayed, HWND window, uint64_t generation,
-                             uint64_t sequence, bool requested) noexcept {
+                             uint64_t sequence, bool need_motion, bool need_depth) noexcept {
     auto* context = std::exchange(context_, nullptr);
     if (!context) return {};
     auto& state = internal::selected;
     std::lock_guard lock(state.mutex);
-    if (!requested || !displayed || !generation || !sequence || !scene_feed::Enabled()) {
+    if ((!need_motion && !need_depth) || !displayed || !generation || !sequence || !scene_feed::Enabled()) {
       state.Clear();
       return {};
     }
@@ -110,9 +110,11 @@ class Interval {
         .generation = generation};
     if (state.output != output) state.Clear();
     std::optional<Fields> fields;
+    bool discover_depth = need_depth;
     if (state.output) {
       const auto proof = feed::FinishGraph(context, sequence, generation, desc.Width, desc.Height, displayed);
-      if (scene::QualifyDisplay(context, sequence, generation, output, proof) == scene::DisplayStatus::READY) {
+      const auto display = scene::QualifyDisplay(context, sequence, generation, output, proof);
+      if (display == scene::DisplayStatus::READY) {
         bool continuous = false;
         fields = scene::Read(context, sequence, generation, nullptr, &continuous);
         if (fields && (fields->frame.width != desc.Width || fields->frame.height != desc.Height)) fields.reset();
@@ -121,15 +123,22 @@ class Interval {
           fields->coverage.Reset();
         }
       }
+      // An independent D needs a fresh capture next frame. Decide before
+      // completion so it cannot turn its own observation off.
+      discover_depth = need_depth && (!fields || !fields->depth);
+      if (discover_depth && display != scene::DisplayStatus::UNRELATED) {
+        scene::CompleteDepth(context, proof, fields);
+      }
     }
     state.output = output;
     const auto engine = state.engine.Get(output.device, window);
-    // Observation only. No SR writer, standalone DSV request or second
-    // consumer of the motion receipt. Known permutations need no graph.
-    scene::OnPresent(context, sequence, generation, true, false, nullptr, nullptr, output, 0, false, nullptr, engine);
-    const bool discover = !fields || fields->layout || !fields->shader_generation;
+    // Known permutations can supply the fields without a graph. A missing
+    // depth can also come from the displayed DSV without a temporal pass.
+    scene::OnPresent(context, sequence, generation, true, false, nullptr, nullptr, output, 0, false, nullptr,
+                     engine, need_motion);
+    const bool discover = !fields || fields->layout || !fields->shader_generation || discover_depth;
     feed::OnPresent(context, sequence, desc.Width, desc.Height, true, generation, displayed, discover,
-                    discover ? engine.VerifiedFamily() : feed::MotionFamily::eNone);
+                    discover ? engine.VerifiedFamily() : feed::MotionFamily::eNone, discover_depth);
     return fields;
   }
 };
