@@ -43,6 +43,7 @@
 #include "../../utils/directx.hpp"
 #include "temporal/vk_device.hpp"
 #include "ui/layer_view_capture_vk.hpp"
+#include "ui/layer_view_vk_bridge.hpp"
 #include "temporal/vk_present_wait.hpp"
 #include "temporal/vk_window_teardown.hpp"
 #include "temporal/vk_borrowed_primary.hpp"
@@ -5815,6 +5816,7 @@ inline void OnDestroyGameDevice() {
   if (device) {
     ui::layer_view::ForgetConsumed(device->get_native());
     ui::layer_view::ForgetVkDevice(device);
+    ui::layer_view::ForgetVkThumbnailDevice(reinterpret_cast<VkDevice>(device->get_native()));
   }
   if (runtime.device != nullptr && runtime.present_owned) {
     // No-SR games never initialize or shut down NGX. This add-on owns the

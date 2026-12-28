@@ -83,7 +83,16 @@ int main() {
   lv::PublishDetails(details); // subsequent actual guided consumer can display again
   lv::PublishPreview(std::make_shared<lv::Preview>(lv::Preview{.details = details, .request = lv::GetRequest(), .resource = 23}));
   assert(lv::ReadPreview(lv::Reader::FG, 5)->resource == 23);
+  // A Dx12 consumer may deliver an independently owned preview to the
+  // actual Vulkan presentation device, never to an unrelated Vulkan device.
+  lv::PublishPreview(std::make_shared<lv::Preview>(lv::Preview{.details = details, .request = lv::GetRequest(), .resource = 24,
+      .vk_device = 99, .vk_import = [](reshade::api::device*, reshade::api::command_queue*,
+          reshade::api::resource*, reshade::api::resource_view*) { return true; }}));
+  assert(!lv::ReadPreview(lv::Reader::FG, 100));
+  const auto vk = lv::ReadPreview(lv::Reader::FG, 99);
+  assert(vk && vk->resource == 24 && vk->vk_import(nullptr, nullptr, nullptr, nullptr));
   lv::ForgetConsumed(5);
+  assert(!lv::ReadPreview(lv::Reader::FG, 99));
   lv::SetDetailsWanted(false);
   lv::SetRequest({});
 #if defined(NR_NEXUS_DEV_CONTROL)

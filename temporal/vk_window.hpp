@@ -2392,7 +2392,8 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
         const vulkan_backend::GeneratorApi functions{
             .create = reinterpret_cast<temporal_backend::CreateGeneratorDx12Fn>(GetProcAddress(module.image, "NexusTemporalCreateGeneratorDx12")),
             .record = reinterpret_cast<temporal_backend::RecordGeneratorDx12Fn>(GetProcAddress(module.image, "NexusTemporalRecordGeneratorDx12")),
-            .destroy = reinterpret_cast<temporal_backend::DestroyGeneratorDx12Fn>(GetProcAddress(module.image, "NexusTemporalDestroyGeneratorDx12"))};
+            .destroy = reinterpret_cast<temporal_backend::DestroyGeneratorDx12Fn>(GetProcAddress(module.image, "NexusTemporalDestroyGeneratorDx12")),
+            .thumbnail = &ui::layer_view::AttachVulkanThumbnail};
         const auto library = module.assets / temporal_backend::INDEPENDENT_FFX_DX12_DLL;
         window->generator = std::make_unique<vulkan_backend::Generator>(window->estimator.get(), functions,
             window->color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
@@ -2408,7 +2409,8 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     }
     if (window->generator != nullptr) {
       generated = window->generator->Record(source, receipt, ++window->color_version, prepared.frame_ms,
-          prepared.nr_edited, finalized_after_estimate);
+          prepared.nr_edited, finalized_after_estimate,
+          host_queue ? reinterpret_cast<VkQueue>(host_queue->get_native()) : native_queue);
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (generated.status == temporal_backend::WindowResult::READY || generated.status == temporal_backend::WindowResult::WARMING) {
         static std::array<std::atomic_int64_t, 4> next_observation{};

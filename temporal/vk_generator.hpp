@@ -16,6 +16,7 @@ struct GeneratorApi {
   CreateGeneratorDx12Fn create = nullptr;
   RecordGeneratorDx12Fn record = nullptr;
   DestroyGeneratorDx12Fn destroy = nullptr;
+  void (*thumbnail)(void*, InteropDevice*, ID3D12GraphicsCommandList*, ID3D12Fence*, uint64_t, VkQueue) noexcept = nullptr;
 };
 
 struct GenerationSlot {
@@ -158,7 +159,7 @@ struct Generator {
   }
 
   Generated Record(const Source& source, const EstimateReceipt& guides, uint64_t color_version,
-      float frame_time_ms, bool edited, bool finalized_after_estimate = false) {
+      float frame_time_ms, bool edited, bool finalized_after_estimate = false, VkQueue gui_queue = VK_NULL_HANDLE) {
     pending = {};
     if (!std::isfinite(frame_time_ms) || frame_time_ms <= 0.f) return pending;
     const auto& input_guides = guides.dx12;
@@ -269,6 +270,10 @@ struct Generator {
           .scale_x = frame.motion_scale_x, .scale_y = frame.motion_scale_y, .jitter_x = frame.jitter_x,
           .jitter_y = frame.jitter_y, .color_space = frame.color_space, .inverted_depth = frame.inverted_depth,
           .reset = request.reset, .fixed_depth = depth != guides.dx12.depth || guides.depth.source == DepthSource::FIXED_PLANE});
+      if (api.thumbnail && layer_view.cookie) {
+        api.thumbnail(layer_view.cookie, &estimator->device, slot.commands.Get(), output_available->dx12.Get(), value,
+            gui_queue ? gui_queue : estimator->graphics_queue);
+      }
     }
     if (FAILED(slot.commands->Close())) return pending;
     commands_closed = true;

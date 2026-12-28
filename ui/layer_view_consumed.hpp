@@ -88,6 +88,11 @@ struct Preview {
   uintptr_t shared_handle = 0; // process-local DX12 -> DX11 handle, owned by lease
   std::shared_ptr<void> lease;
   std::function<bool(uintptr_t)> ready;
+  // Optional upload into a Vulkan GUI-owned SRV. Retains the actual
+  // producer's diagnostic-only transport until that GUI read retires.
+  uintptr_t vk_device = 0; // exact native Vulkan GUI device for this transport
+  std::function<bool(reshade::api::device*, reshade::api::command_queue*,
+                     reshade::api::resource*, reshade::api::resource_view*)> vk_import;
 };
 
 struct ConsumedState {
@@ -147,7 +152,7 @@ inline std::shared_ptr<const Preview> ReadPreview(Reader reader, uintptr_t devic
   for (auto it = frames.rbegin(); it != frames.rend(); ++it) {
     const auto& preview = *it;
     if (preview->request.generation != request.generation || preview->request.mode != request.mode
-        || (device && preview->details.device != device)) continue;
+        || (device && preview->details.device != device && preview->vk_device != device)) continue;
     if (!preview->ready || preview->ready(queue)) return preview;
   }
   return {};
