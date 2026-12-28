@@ -107,7 +107,7 @@ In v2.3.0 this option serves Present DLSS SR. In the development build, NR and c
 | Development build | What Carrier can use |
 | --- | --- |
 | **Game depth** enabled | The selected DX9Ex, DX10/10.1, DX11 or OpenGL path can still supply depth with Scene Feed off. |
-| **Scene Feed** enabled | Compatible DX11, DX12 and Vulkan games can provide motion and depth automatically. Some DX9Ex, DX10/10.1, DX11, DX12 and Vulkan games can also supply camera data for motion reconstruction with depth. |
+| **Scene Feed** enabled | Compatible DX11, DX12 and Vulkan games can provide motion and depth automatically. On DX11, Scene Feed can also find depth without a temporal anti-aliasing pass. Some DX9Ex, DX10/10.1, DX11, DX12 and Vulkan games can also supply camera data for motion reconstruction with depth. |
 
 Support is experimental and varies by game. Open the [runtime monitor](#en-capture) to check motion and depth for each feature. Resolving multisampled depth can increase GPU load.
 
@@ -373,7 +373,7 @@ NR, SR and FG can use different sources in the same frame. Moving an NR pass lea
 | *Baldur's Gate 3* · Vulkan, native DLSS | Both Present and Lite's Before SR pass used game motion and depth. |
 | *Portal 2* · 32-bit Bridge | With SR off, NR and XeSS-FG used game depth in both tests. DX9Ex used NVIDIA Optical Flow with **Game depth** on and MSAA off. Vulkan used camera-based motion reconstruction with **Scene Feed** on and 4× MSAA. |
 | *Just Cause 2* · 32-bit DX10.1 Bridge | With SR off and **Game depth** on, NR and XeSS-FG used depth throughout the sample. Motion came from NVIDIA Optical Flow or camera reconstruction. The benchmark did not exit normally. |
-| *Tomb Raider* (2013) · 32-bit DX11 Bridge | With **Game depth** on and SR off, NR and XeSS-FG both used NVIDIA Optical Flow and game depth in the 4K benchmark. |
+| *Tomb Raider* (2013) · 32-bit DX11 Bridge | With SR off, NR and XeSS-FG used NVIDIA Optical Flow and game depth in the 4K benchmark. Both **Scene Feed** alone and the separate **Game depth** option supplied depth in testing. |
 | *Xonotic* · 32-bit OpenGL Bridge | With **Game depth** enabled and SR off, NR and XeSS-FG kept using depth when Scene Feed was turned off. |
 | *Stray* · DX11 | With Luma's FSR integration, NR used game motion and depth. In the 4K TAA replacement test, in-game DLAA, NR and XeSS-FG all used reconstructed motion and depth found by Scene Feed, both with the camera still and while turning. |
 
@@ -1295,7 +1295,7 @@ v2.3.0 中该选项用于 Present 阶段的 DLSS 超分。开发版即使关闭�
 | 开发版设置 | Carrier 可用的场景数据 |
 | --- | --- |
 | 开启**游戏深度** | 即使关闭场景输入，所选的 DX9Ex、DX10/10.1、DX11 或 OpenGL 路径仍可提供深度。 |
-| 开启**场景输入** | 在兼容的 DX11、DX12 和 Vulkan 游戏中可自动取得运动和深度。部分 DX9Ex、DX10/10.1、DX11、DX12 和 Vulkan 游戏还可结合相机数据与深度重建运动。 |
+| 开启**场景输入** | 在兼容的 DX11、DX12 和 Vulkan 游戏中可自动取得运动和深度。DX11 游戏即使没有时域抗锯齿，也可单独发现深度。部分 DX9Ex、DX10/10.1、DX11、DX12 和 Vulkan 游戏还可结合相机数据与深度重建运动。 |
 
 这些路径仍在实验中，兼容性因游戏而异。打开[运行监视器](#zh-capture)，查看各项功能实际使用的运动和深度。解析多重采样深度可能增加 GPU 负载。
 
@@ -1561,7 +1561,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 《博德之门 3》· Vulkan，原生 DLSS | 呈现阶段和 Lite 的超分前处理都使用了游戏运动与深度。 |
 | 《传送门 2》· 32 位 Bridge | 关闭超分后，两次测试中 NR 和 XeSS-FG 都用到了游戏深度。DX9Ex 开启**游戏深度**、关闭 MSAA，运动来自 NVIDIA 光流。Vulkan 开启**场景输入**、使用 4× MSAA，运动由相机和深度重建。 |
 | 《正当防卫 2》· 32 位 DX10.1 Bridge | 关闭超分并开启**游戏深度**后，采样期间 NR 和 XeSS-FG 全程使用游戏深度，运动来自 NVIDIA 光流或相机重建。基准测试未能正常退出。 |
-| 《古墓丽影》（2013）· 32 位 DX11 Bridge | 开启**游戏深度**并关闭超分后，4K 基准场景中的 NR 和 XeSS-FG 都使用了 NVIDIA 光流和游戏深度。 |
+| 《古墓丽影》（2013）· 32 位 DX11 Bridge | 关闭超分后，4K 基准场景中的 NR 和 XeSS-FG 都使用了 NVIDIA 光流和游戏深度。仅开启**场景输入**即可取得深度，也已验证独立的**游戏深度**选项。 |
 | Xonotic · 32 位 OpenGL Bridge | 开启**游戏深度**并关闭超分后，即使再关闭场景输入，NR 和 XeSS-FG 仍能使用游戏深度。 |
 | 《迷失》· DX11 | 使用 Luma 的 FSR 入口时，NR 使用了游戏运动与深度。4K 接管 TAA 测试中，镜头静止和转动时，引擎内 DLAA、NR 和 XeSS-FG 都使用了重建运动和 Scene Feed 发现的游戏深度。 |
 
