@@ -3458,7 +3458,7 @@
       "commands": [],
       "producer": "The focused Nexus menu reads the physical XInput state and records which controller slot it owns.",
       "consumer": "The process-local detours isolate the captured slot from game callers while the Nexus and ReShade modules continue receiving physical input.",
-      "success": "The real Win32 Detours fixture returns neutral state and suppresses keystrokes for the captured game slot, preserves other slots and original plugin/host input, reports consistent packet transitions, and restores the game's original calls on release and unload.",
+      "success": "The real Win32 Detours fixture returns neutral state and suppresses keystrokes for the captured game slot, preserves other slots and original plugin/host input, reports consistent packet transitions, retries uninstalled exports after transaction contention, and restores the game's original calls on release and unload.",
       "refusal": "A disconnected controller retains the original XInput result.",
       "fallback": "No system device changes or game input rewriting outside the captured slot.",
       "sources": [
@@ -3495,11 +3495,13 @@
           "receipt": "^PASS case=ui-controller-input evidence=NATIVE_WIN32_DETOURS\\+MOCK_INPUT dev={dev}$",
           "scenarios": [
             "isolation",
-            "packets"
+            "packets",
+            "retry"
           ],
           "expect": {
             "isolation": "^game=neutral addon=physical host=physical other-slot=preserved disconnected=preserved key=filtered close=restored unload=original$",
-            "packets": "^transitions=1 stable=1 cache_neutral=1 cache_restore=1$"
+            "packets": "^transitions=1 stable=1 cache_neutral=1 cache_restore=1$",
+            "retry": "^busy=uninstalled refresh=attached$"
           }
         }
       ]
