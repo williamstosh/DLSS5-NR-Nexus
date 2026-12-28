@@ -73,8 +73,8 @@ struct Choice {
 template <typename Info>
 Choice FindJob(uint32_t count, const Info* submits) {
   Choice best;
-  if (acquisitions_.size() != 1) return best;
-  const auto frame = acquisitions_.begin()->second.serial;
+  const auto frame = Interval();
+  if (!frame) return best;
   uint32_t draws = 0;
   for (uint32_t i = 0; i < count; ++i) {
     const auto& info = submits[i];

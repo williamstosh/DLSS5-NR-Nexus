@@ -8,7 +8,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -81,7 +81,8 @@ class DepthSource {
   std::unordered_map<VkFramebuffer, std::vector<VkImageView>> framebuffers_;
   std::unordered_map<VkCommandPool, uint32_t> families_by_pool_;
   std::unordered_map<VkCommandBuffer, std::shared_ptr<Recording>> recordings_;
-  std::map<Acquisition, Frame> acquisitions_;
+  std::set<Acquisition> acquisitions_;
+  Frame interval_;
   Census census_;
 #if defined(NR_NEXUS_DEV_CONTROL)
   DepthProbe stats_{};
@@ -192,11 +193,20 @@ class DepthSource {
 
 #include "depth_seal.hpp"
 
+  // A game can record and submit offscreen work before WSI acquires the
+  // output. Keep its recording bound to this activation, not an image index.
+  uint64_t Interval() const noexcept {
+    if (!acquisitions_.empty() && (acquisitions_.begin()->first != target_ || acquisitions_.rbegin()->first != target_))
+      return 0;
+    return interval_.serial;
+  }
+
   void Stop() {
     need_seal_.store(false, std::memory_order_release);
     active_.store(false, std::memory_order_release);
     target_ = queue_ = 0;
     acquisitions_.clear();
+    interval_ = {};
     census_ = {};
   }
 
@@ -239,22 +249,29 @@ class DepthSource {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (chain == target_) ++stats_.acquisitions;
 #endif
-    if (target_) acquisitions_[{chain, index}] = Frame{.serial = ++serial_};
+    if (target_) {
+      acquisitions_.emplace(chain, index);
+      if (chain != target_) interval_.submitted.clear();
+    }
   } catch (...) {}
 
-  void Presented(const VkPresentInfoKHR& info) {
+  void Presented(VkQueue queue, const VkPresentInfoKHR& info) {
     if (!active_.load(std::memory_order_acquire)) return;
     std::lock_guard lock(mutex_);
-    for (uint32_t i = 0; i < info.swapchainCount; ++i)
-      acquisitions_.erase({std::bit_cast<uint64_t>(info.pSwapchains[i]), info.pImageIndices[i]});
-    if (acquisitions_.empty()) need_seal_.store(false, std::memory_order_release);
+    // A skipped frontend callback is still a frame boundary on this queue.
+    if (reinterpret_cast<uintptr_t>(queue) == queue_) interval_.submitted.clear();
+    for (uint32_t i = 0; i < info.swapchainCount; ++i) {
+      const auto chain = std::bit_cast<uint64_t>(info.pSwapchains[i]);
+      acquisitions_.erase({chain, info.pImageIndices[i]});
+      if (chain == target_) interval_.submitted.clear();
+    }
   }
 
   void Retire(uint64_t chain) {
     if (!chain || !active_.load(std::memory_order_acquire)) return;
     std::lock_guard lock(mutex_);
     if (target_ == chain) Stop();
-    else std::erase_if(acquisitions_, [chain](const auto& entry) { return entry.first.first == chain; });
+    else std::erase_if(acquisitions_, [chain](const auto& entry) { return entry.first == chain; });
   }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -286,8 +303,8 @@ class DepthSource {
       return false;
     }
     if (!attached.load() || request.action != DepthRequest::Action::SEAL || !request.chain || !request.queue) return false;
-    auto frame = acquisitions_.extract({request.chain, request.index});
-    if (acquisitions_.empty()) need_seal_.store(false, std::memory_order_release);
+    const bool unambiguous = Interval() != 0;
+    const bool acquired = acquisitions_.erase({request.chain, request.index}) != 0;
     if (!request.needed || !request.width || !request.height) {
       if (request.chain == target_) Stop();
       return false;
@@ -297,18 +314,20 @@ class DepthSource {
       Stop();
       target_ = request.chain;
       queue_ = request.queue;
+      interval_.serial = ++serial_;
       extent_ = {request.width, request.height};
       census_.Advance(extent_, false);
       active_.store(true, std::memory_order_release);
       return false;
     }
-    if (frame.empty()) return false;
+    auto submitted = std::exchange(interval_.submitted, {});
+    if (!unambiguous || (!acquired && (!acquisitions_.empty() || submitted.empty()))) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    ++stats_.matched;
+    if (acquired) ++stats_.matched;
 #endif
     std::vector<scene::AttachmentDepthUse> uses;
     const Observation* best = nullptr;
-    for (const auto& [order, batch] : frame.mapped().submitted) {
+    for (const auto& [order, batch] : submitted) {
       if (batch->submitted != order) continue;
       for (const auto& observation : batch->uses) {
         uses.push_back(observation.use);
@@ -501,7 +520,8 @@ class DepthSource {
       }
     }
 #endif
-    if (acquisitions_.size() != 1 || acquisitions_.begin()->first.first != target_ || !census_.Covers(area.extent)) return;
+    const auto interval = Interval();
+    if (!interval || !census_.Covers(area.extent)) return;
     const auto entry = passes_.find(info->renderPass);
     if (entry == passes_.end()) return;
     const auto& a = entry->second;
@@ -531,7 +551,11 @@ class DepthSource {
         : v.range.aspectMask;
     if (!scene::AttachmentDepthLayout(a.format, a.final_layout, aspects)) return;
     pass = {.use = {.key = image.key, .extent = area.extent}, .image = v.image, .format = a.format,
-        .layout = a.final_layout, .aspects = aspects, .origin = area.offset, .frame = acquisitions_.begin()->second.serial};
+        .layout = a.final_layout, .aspects = aspects, .origin = area.offset, .frame = interval,
+#if defined(NR_NEXUS_DEV_CONTROL)
+        .before = pass.before,
+#endif
+    };
     if (a.load == VK_ATTACHMENT_LOAD_OP_CLEAR && info->pClearValues && a.index < info->clearValueCount)
       pass.use.clear = info->pClearValues[a.index].depthStencil.depth;
   }
@@ -577,7 +601,7 @@ class DepthSource {
 #if defined(NR_NEXUS_DEV_CONTROL)
     stats_.before_draws += pass.before_draws;
 #endif
-    if (!pass.image || acquisitions_.size() != 1 || acquisitions_.begin()->second.serial != pass.frame) return;
+    if (!pass.image || pass.frame != Interval()) return;
     const auto copy = census_.End(pass.use);
 #if defined(NR_NEXUS_DEV_CONTROL)
     ++stats_.eligible;
@@ -630,11 +654,13 @@ class DepthSource {
 
   template <typename Info>
   void SubmittedLocked(VkQueue queue, uint32_t count, const Info* submits, const SealJob* job, const Choice& choice) {
-    if (acquisitions_.empty()) return;
+    const auto interval = Interval();
+    if (!interval) return;
     const auto command = [&](VkCommandBuffer cmd) {
       const auto record = recordings_.find(cmd);
       if (record == recordings_.end()) return;
       for (const auto& batch : record->second->batches) {
+        if (batch->frame != interval) continue;
         // An actual replay on another queue invalidates the earlier write.
         batch->submitted = ++serial_;
         if (record->second->foreign_replay) {
@@ -645,9 +671,7 @@ class DepthSource {
         if (reinterpret_cast<uintptr_t>(queue) != queue_) ++stats_.foreign;
 #endif
         if (reinterpret_cast<uintptr_t>(queue) != queue_) continue;
-        for (auto& [_, frame] : acquisitions_) {
-          if (frame.serial == batch->frame) frame.submitted.emplace_back(batch->submitted, batch);
-        }
+        interval_.submitted.emplace_back(batch->submitted, batch);
       }
     };
     for (uint32_t i = 0; i < count; ++i) {

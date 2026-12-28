@@ -212,10 +212,14 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     const VkSubmitInfo info{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command};
     Check(DEPTH_D(QueueSubmit)(target, 1, &info, VK_NULL_HANDLE) == submitted, "forward Vulkan submit result");
   };
-  enum class Route { NORMAL, GROUP, MODERN, EARLY };
-  const auto record = [&](VkCommandBufferUsageFlags flags = 0, Route route = Route::NORMAL, VkPipelineStageFlags2 signal = 0) {
+  enum class Route { NORMAL, GROUP, MODERN, EARLY, LATE, DEFER };
+  const auto acquire = [&](VkSwapchainKHR target) {
     uint32_t index = 0;
-    DEPTH_D(AcquireNextImageKHR)(device1, chain, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &index);
+    Check(DEPTH_D(AcquireNextImageKHR)(device1, target, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &index) == VK_SUCCESS && index == 1,
+          "acquire expected output");
+  };
+  const auto record = [&](VkCommandBufferUsageFlags flags = 0, Route route = Route::NORMAL, VkPipelineStageFlags2 signal = 0) {
+    if (route != Route::LATE) acquire(chain);
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
     DEPTH_D(BeginCommandBuffer)(command, &begin);
     const VkClearValue clear{.depthStencil = {0.f, 42}};
@@ -225,6 +229,7 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     for (unsigned i = 0; i < 128; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
     DEPTH_D(CmdEndRenderPass)(command);
     if (route == Route::EARLY) DEPTH_D(CmdSetEvent)(command, Make<VkEvent>(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    if (route == Route::DEFER) return;
     if (route == Route::GROUP) {
       constexpr uint32_t mask = 1;
       const VkDeviceGroupSubmitInfo group{.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
@@ -244,30 +249,21 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
       Check(DEPTH_D(QueueSubmit2)(queue1, 1, &info, VK_NULL_HANDLE) == submitted && done.stageMask == signal, "submit2 seal");
     } else {
       execute(queue1);
+      if (route == Route::LATE) acquire(chain);
     }
   };
   Check(!seal().lease, "arm only");
+  record(0, Route::LATE);
 #if defined(NR_NEXUS_DEV_CONTROL)
-  // Submit a scene pass before acquiring a swapchain image. A probe may see its draws but never publish it.
-  const VkCommandBufferBeginInfo begin_probe{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-  DEPTH_D(BeginCommandBuffer)(command, &begin_probe);
-  const VkClearValue probe_clear{.depthStencil = {0.f, 1}};
-  const VkRenderPassBeginInfo before_acquire{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass,
-      .framebuffer = fb, .renderArea = {.extent = {1920, 1080}}, .clearValueCount = 1, .pClearValues = &probe_clear};
-  DEPTH_D(CmdBeginRenderPass)(command, &before_acquire, VK_SUBPASS_CONTENTS_INLINE);
-  DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
-  DEPTH_D(CmdEndRenderPass)(command);
-  execute(queue1);
   wsi::DepthProbe probe;
   probe.request.device = reinterpret_cast<uintptr_t>(device1);
   probe.request.chain = std::bit_cast<uint64_t>(chain);
   probe.request.queue = reinterpret_cast<uintptr_t>(queue1);
-  Check(query(&probe.request, sizeof(probe)) && probe.active && probe.before == 1 && probe.before_draws == 1
-            && probe.before_clears == 1 && !probe.leased && !probe.eligible, "observe pre-acquire passes without changing admission");
+  Check(query(&probe.request, sizeof(probe)) && probe.active && probe.before == 1 && probe.before_draws == 128
+            && probe.before_clears == 1 && !probe.leased && probe.eligible == 1, "observe a complete pass before acquire");
 #endif
-  record();
-  Check(!seal().lease && !copies, "learn only from submitted work");
-  record();
+  Check(!seal().lease && !copies, "learn only from work submitted before acquire");
+  record(0, Route::LATE);
   DEPTH_D(ResetCommandBuffer)(command, 0);
   auto first = seal();
   Check(first.lease && first.buffer && first.reversed && first.format == storage && first.row_bytes == 1920 * 4
@@ -314,6 +310,25 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   record(VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
   release_snapshot(seal());
   Check(!extra && !markers, "ordinary single-queue submissions stay untouched");
+  const auto present_without_frontend = [&](VkSwapchainKHR target) {
+    const uint32_t index = 1;
+    const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .swapchainCount = 1, .pSwapchains = &target, .pImageIndices = &index};
+    Check(DEPTH_D(QueuePresentKHR)(queue1, &info) == VK_SUCCESS, "present at actual source queue boundary");
+  };
+  record(0, Route::LATE);
+  present_without_frontend(chain);
+  Check(!seal().lease, "skipped frontend cannot leak the preceding submission");
+  record(0, Route::DEFER);
+  Check(!seal().lease, "unsubmitted recording cannot claim a frame");
+  execute(queue1);
+  release_snapshot(seal());
+  Check(!seal().lease, "submission after the previous present belongs only to the current interval");
+  record(0, Route::LATE);
+  const auto other = Make<VkSwapchainKHR>();
+  acquire(other);
+  Check(!seal().lease, "explicitly competing swapchain disqualifies an unbound submission");
+  present_without_frontend(other);
   for (const auto family : {1u, 2u}) {
     select_family(family);
     const auto before = copies;
@@ -338,6 +353,11 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     record();
     Check(!seal().lease, "failed augmented submit is not retried or published");
     submitted = VK_SUCCESS;
+    record(0, Route::LATE);
+    const auto late = seal();
+    Check(late.lease && late.buffer == std::bit_cast<uint64_t>(frozen_plane),
+          "pre-acquire mutable submission uses the existing private seal");
+    release_snapshot(late);
   }
   Check(valid && modern == 2 && grouped == 2 && markers == 2, "preserved group prefix, command masks and caller fences");
   record(0, Route::MODERN, VK_PIPELINE_STAGE_2_COPY_BIT);

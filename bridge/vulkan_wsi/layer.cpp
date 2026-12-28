@@ -522,7 +522,7 @@ VkResult VKAPI_CALL WaitForPresent2KHR(VkDevice device, VkSwapchainKHR chain, co
 VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
   const auto state = Find(devices, queue);
   const auto result = state->present(queue, info);
-  state->depth.Presented(*info);
+  state->depth.Presented(queue, *info);
   // A surface loss or out-of-date image outranks an exclusive loss in the
   // aggregate. Never read pResults after failures to enqueue (e.g. OOM).
   if (!state->fse || (result != VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
