@@ -246,22 +246,26 @@ inline vulkan_backend::NativeGuides SubmittedOutputGuides(const PresentSlot& slo
   const auto last = output.proof->latest.load(std::memory_order_acquire);
   uint64_t motion = native.HasMotion() ? last : 0;
   uint64_t depth = native.depth.buffer ? last : 0;
+  const auto* jitter = native.jitter_known ? &output.guides : nullptr;
+  uint64_t jitter_serial = jitter ? last : 0;
   for (const auto& record : slot.native_guides) {
     if (record->acquire != slot.acquire_id || record.get() == &output || !record->SameOutput(output)) continue;
     const auto submitted = record->proof->latest.load(std::memory_order_acquire);
     if (!submitted || submitted >= last) continue;
     const auto fields = record->SubmittedGuides();
     native.game_reset |= fields.game_reset;
+    if (fields.jitter_known && submitted > jitter_serial) {
+      jitter = &record->guides;
+      jitter_serial = submitted;
+    }
     if (submitted > motion && fields.HasMotion()) {
       native.motion = fields.motion;
       native.motion_to_uv_x = fields.motion_to_uv_x;
       native.motion_to_uv_y = fields.motion_to_uv_y;
       native.motion_jittered = fields.motion_jittered;
-      if (fields.jitter_known) {
-        native.jitter_known = true;
-        native.jitter_u = fields.jitter_u;
-        native.jitter_v = fields.jitter_v;
-      }
+      native.jitter_known = fields.jitter_known;
+      native.jitter_u = fields.jitter_u;
+      native.jitter_v = fields.jitter_v;
       motion = submitted;
     }
     if (submitted > depth && fields.depth.buffer) {
@@ -271,6 +275,13 @@ inline vulkan_backend::NativeGuides SubmittedOutputGuides(const PresentSlot& slo
       native.depth_inverted = fields.depth_inverted;
       depth = submitted;
     }
+  }
+  // Prefer the motion snapshot's own phase, then a sibling SDK pass
+  // for the same region, including depth-only calls.
+  if (!native.jitter_known && jitter) {
+    native.jitter_known = true;
+    native.jitter_u = jitter->jitter_u;
+    native.jitter_v = jitter->jitter_v;
   }
   return native;
 }
@@ -1622,17 +1633,25 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
     if (slot.acquire_id != slot.presented_acquire && slot.camera_acquire != slot.acquire_id) {
       slot.camera_acquire = slot.acquire_id;
       auto* z = SubmittedAttachment(slot, false);
+      bool camera_fed = false;
       // An original SDK can supply D but no usable M. A camera read is
       // optional; it never decides whether to publish the SDK's planes.
       for (const auto& sdk : slot.native_guides) {
         if (sdk->acquire != slot.acquire_id || !sdk->camera_call || !sdk->sr_success
             || !sdk->proof->latest.load(std::memory_order_acquire) || !sdk->SubmittedGuides().depth.buffer) continue;
+        camera_fed = true;
         camera_vk::Frame frame{};
         if (camera_vk::Of(sdk->camera_call, frame) && frame.placed)
           sdk->guides.camera = bridge::vulkan_wsi::DepthProjection(frame, sdk->camera_origin, sdk->guides.depth.extent);
       }
-      camera_vk::PresentObserved(window->extent.width, window->extent.height,
-                                 z ? z->camera_depth : VK_NULL_HANDLE, z ? z->camera_pass : 0);
+      if (camera_fed) {
+        // CallSubmitted closed this frame at the upscaler. Closing it
+        // again with no observed D discards the camera's previous view.
+        camera_vk::Present(window->extent.width, window->extent.height, true);
+      } else {
+        camera_vk::PresentObserved(window->extent.width, window->extent.height,
+                                   z ? z->camera_depth : VK_NULL_HANDLE, z ? z->camera_pass : 0);
+      }
       camera_vk::Frame frame{};
       if (z && z->camera_call && camera_vk::Of(z->camera_call, frame) && frame.placed)
         z->guides.camera = bridge::vulkan_wsi::DepthProjection(frame, z->camera_origin, z->guides.depth.extent);

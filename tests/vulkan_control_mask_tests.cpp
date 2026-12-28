@@ -4268,6 +4268,15 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
             const auto saved_inputs = addon::vk::SubmittedOutputGuides(mixed_slot, *chosen);
             Check(saved_inputs.motion.buffer == guides.motion.buffer && saved_inputs.depth.buffer == guides.depth.buffer,
                   "the mixed suffix reuses the original SDK snapshot on the same output");
+            first->guides = guides;
+            first->guides.motion = {};
+            first->guides.jitter_u = .125f;
+            second->guides = guides;
+            second->guides.jitter_known = false;
+            second->guides.motion_jittered = false;
+            const auto phase = addon::vk::SubmittedOutputGuides(mixed_slot, *chosen);
+            Check(phase.HasMotion() && phase.jitter_known && phase.jitter_u == .125f,
+                  "a depth-only sibling supplies the missing phase of an unjittered motion writer");
             first->game_sr.output_y = 1;
             Check(!addon::vk::SubmittedMixedPrefix(mixed_slot, configuration, 1), "two atlas regions still compete");
             first->game_sr.output_y = 0;

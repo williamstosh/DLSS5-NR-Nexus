@@ -167,11 +167,12 @@ inline provider_activity::FinishVk PrepareOriginalGuides(const FrameVk& frame, c
     guides.jitter_u = input.jitterX / input.renderWidth;
     guides.jitter_v = input.jitterY / input.renderHeight;
   }
-  if (owner::WatchCamera() && owner::camera_vk::Owns(frame.device) && !guides.HasMotion() && guides.depth.buffer && jitter) {
+  if (owner::WatchCamera() && owner::camera_vk::Owns(frame.device) && !guides.HasMotion() && guides.depth.buffer) {
     record->camera_call = ++owner::camera_calls;
     record->camera_origin = {static_cast<int32_t>(frame.depth.x), static_cast<int32_t>(frame.depth.y)};
     owner::camera_vk::Called(commands, record->camera_call, {.upscaler = true, .depth = input.depth, .width = input.renderWidth,
-        .height = input.renderHeight, .jitterX = input.jitterX, .jitterY = input.jitterY, .reset = input.reset});
+        .height = input.renderHeight, .jitterX = jitter ? input.jitterX : 0.f, .jitterY = jitter ? input.jitterY : 0.f,
+        .reset = input.reset});
   }
   if (!guides.HasMotion() && !guides.depth.buffer) return {};
   record->game_sr = {.source = frame.source, .game_mode = frame.game_mode, .original_sdk = true,

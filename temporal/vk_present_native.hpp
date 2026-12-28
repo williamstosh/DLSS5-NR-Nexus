@@ -811,13 +811,13 @@ inline uint32_t RecordNativePresentGuides(
     guides.jitter_u = jitter_x / render_width;
     guides.jitter_v = jitter_y / render_height;
   }
-  if (WatchCamera() && camera_vk::Owns(native) && !guides.HasMotion() && depth && guides.depth.buffer
-      && guides.jitter_known) {
+  if (WatchCamera() && camera_vk::Owns(native) && !guides.HasMotion() && depth && guides.depth.buffer) {
     record.camera_call = ++camera_calls;
     record.camera_origin = {static_cast<int32_t>(GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X)),
                             static_cast<int32_t>(GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y))};
     camera_vk::Called(commands, record.camera_call, {.upscaler = true, .depth = depth->Image, .width = render_width,
-        .height = render_height, .jitterX = jitter_x, .jitterY = jitter_y, .reset = guides.game_reset});
+        .height = render_height, .jitterX = guides.jitter_known ? jitter_x : 0.f,
+        .jitterY = guides.jitter_known ? jitter_y : 0.f, .reset = guides.game_reset});
   }
   return (guides.HasMotion() ? 1u : 0u)
       | (guides.depth.buffer != VK_NULL_HANDLE ? 2u : 0u);
