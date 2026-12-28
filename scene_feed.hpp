@@ -180,8 +180,10 @@ inline Plan Resolve(const Frame& frame, Demand demand, Evidence evidence) {
   const bool guided = demand.Any();
   plan.forced_flow = guided && demand.allow_estimation && demand.prefer_estimated_motion;
   plan.native_motion = motion && demand.WantsGameMotion();
+  // The producer already matched the game's history. A reader can reset
+  // its own history without replacing that frame's de-jittered motion.
   plan.reconstructed_motion = evidence.motion && evidence.motion_source == Source::RECONSTRUCTED
-      && demand.WantsGameMotion() && !frame.discontinuity;
+      && demand.WantsGameMotion();
   plan.native_depth = depth && guided;
   // An in-engine SR call has already read its inputs by Present. A missing
   // motion proof for later readers cannot trigger flow for that call.

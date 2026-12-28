@@ -376,6 +376,11 @@ int main() {
     plan = feed::Resolve(first, guided, untrusted);
     check(plan.reconstructed_motion && !plan.estimate_motion && !plan.native_motion && !plan.reliable_pair,
           "reconstruction supplies optional guides without a fake native pair");
+    auto reset_consumer = first;
+    reset_consumer.discontinuity = true;
+    plan = feed::Resolve(reset_consumer, guided, untrusted);
+    check(plan.reconstructed_motion && plan.native_depth && !plan.estimate_motion && !plan.reliable_pair,
+          "resetting a consumer does not replace a current producer's reconstruction with flow");
     plan = feed::Resolve(first, {.nr = true}, untrusted);
     check(plan.nr_usable && plan.reconstructed_motion && !plan.reliable_pair,
           "valid reconstruction can supply NR without becoming native FG evidence");
