@@ -529,6 +529,9 @@ inline void Dispatch(List* list, UINT x, UINT y, UINT z) {
       }
     }
   }
+  for (const auto& read : reads) {
+    rec.operations.push_back({.kind = Operation::READ, .resource = read.resource, .state = read.state});
+  }
   for (const auto& write : writes) rec.operations.push_back({.resource = write.resource});
   const auto match = rec.upscaler.Dispatch(1, {reads, writes, x, y, z, shader.threads, unknown_writes},
       [&](auto accept) {

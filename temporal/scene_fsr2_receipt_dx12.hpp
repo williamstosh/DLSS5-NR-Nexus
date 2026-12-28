@@ -7,7 +7,7 @@
 
 namespace renodx::addons::dlss5::scene_feed::fsr2_dx12 {
 struct Operation {
-  enum Kind { WRITE, DRAW, TRANSITION, UNKNOWN_STATE, COPY, MATCH } kind = WRITE;
+  enum Kind { WRITE, DRAW, READ, TRANSITION, UNKNOWN_STATE, COPY, MATCH } kind = WRITE;
   ID3D12Resource* resource = nullptr;
   ID3D12Resource* source = nullptr;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
@@ -38,14 +38,23 @@ struct Receipt {
       if (match.depth.resource == op.resource) depth_state_known = false;
       return;
     }
-    if (op.kind == Operation::TRANSITION) {
-      states.insert_or_assign(op.resource, op.state);
+    if (op.kind == Operation::TRANSITION || op.kind == Operation::READ) {
+      auto state = op.state;
+      if (op.kind == Operation::READ) {
+        // A compute SRV actually used by the game establishes readability,
+        // even if promotion or an earlier recording supplied the state.
+        const auto known = states.find(op.resource);
+        if (known != states.end() && (known->second & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) {
+          state = known->second;
+        }
+      }
+      states.insert_or_assign(op.resource, state);
       if (match.motion.resource == op.resource) {
-        match.motion.state = op.state;
+        match.motion.state = state;
         motion_state_known = true;
       }
       if (match.depth.resource == op.resource) {
-        match.depth.state = op.state;
+        match.depth.state = state;
         depth_state_known = true;
       }
       return;

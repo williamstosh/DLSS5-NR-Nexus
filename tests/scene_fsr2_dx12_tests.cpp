@@ -420,9 +420,13 @@ void CheckSubmittedReceipt() {
                          .accumulated = fixture.accumulated, .output = fixture.output};
   receipt.Apply({.kind = fsr::Operation::TRANSITION, .resource = fixture.depth.resource,
                  .state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE});
+  receipt.Apply({.kind = fsr::Operation::READ, .resource = fixture.vectors.resource,
+                 .state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE});
   receipt.Apply({.kind = fsr::Operation::MATCH, .match = std::make_shared<fsr::Match>(match)});
   Check(receipt.picture != display, "RCAS recorded output is not yet the displayed image");
-  Check(receipt.depth_state_known && !receipt.motion_state_known, "field states must follow actual submitted transitions");
+  Check(receipt.depth_state_known && receipt.motion_state_known
+            && receipt.match.motion.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        "actual compute SRV read establishes the field state without a transition");
   receipt.Apply({.kind = fsr::Operation::COPY, .resource = display, .source = fixture.output.resource});
   receipt.Apply({.kind = fsr::Operation::TRANSITION, .resource = fixture.vectors.resource,
                  .state = D3D12_RESOURCE_STATE_RENDER_TARGET});
@@ -435,6 +439,11 @@ void CheckSubmittedReceipt() {
                  .state = D3D12_RESOURCE_STATE_DEPTH_WRITE});
   Check(receipt.depth_state_known && receipt.match.depth.state == D3D12_RESOURCE_STATE_DEPTH_WRITE,
         "later actual layout recovers the same field");
+  const auto combined = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  receipt.Apply({.kind = fsr::Operation::TRANSITION, .resource = fixture.depth.resource, .state = combined});
+  receipt.Apply({.kind = fsr::Operation::READ, .resource = fixture.depth.resource,
+                 .state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE});
+  Check(receipt.match.depth.state == combined, "actual read preserves a compatible explicit combined state");
   receipt.Apply({.kind = fsr::Operation::DRAW, .resource = display});
   Check(receipt.picture == display, "overlay does not discard established base picture lineage");
   receipt.Apply({.resource = fixture.vectors.resource});
