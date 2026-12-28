@@ -39,6 +39,7 @@ struct Surface {
   DXGI_FORMAT storage = DXGI_FORMAT_UNKNOWN;
   Kind kind = Kind::OTHER;
   bool depth_stencil = false;
+  uint32_t subresource = 0, samples = 1;
 };
 
 struct Shader {
@@ -197,32 +198,40 @@ inline bool SceneSize(const Frame& frame, uint32_t width, uint32_t height) {
   return std::max(x, y) * 95 <= std::min(x, y) * 100;
 }
 
-inline uintptr_t SurfaceId(ID3D11Resource* resource) noexcept {
+inline uintptr_t SurfaceId(ID3D11Resource* resource, UINT subresource = 0) noexcept {
   if (!resource) return 0;
   // Attach the generation to the texture itself. Recycled COM addresses must
   // not link a previous history output to an unrelated allocation.
+  // A mip or an array slice can hold a different view of the scene. Keep
+  // each generation on its own allocation, including on 32-bit clients.
+  auto key = SURFACE_KEY;
+  key.Data1 ^= subresource;
   static std::atomic_uintptr_t next_id{1};
   uintptr_t id = 0;
   UINT bytes = sizeof(id);
-  if (FAILED(resource->GetPrivateData(SURFACE_KEY, &bytes, &id)) || bytes != sizeof(id)) {
+  if (FAILED(resource->GetPrivateData(key, &bytes, &id)) || bytes != sizeof(id)) {
     id = next_id.fetch_add(1, std::memory_order_relaxed);
-    if (FAILED(resource->SetPrivateData(SURFACE_KEY, sizeof(id), &id))) id = 0;
+    if (FAILED(resource->SetPrivateData(key, sizeof(id), &id))) id = 0;
   }
   return id;
 }
 
 inline bool ReadSurface(ID3D11View* view, const Frame& frame, uint32_t slot, uint32_t mip, DXGI_FORMAT format,
-                        Surface* surface, ComPtr<ID3D11Texture2D>* texture) {
+                        Surface* surface, ComPtr<ID3D11Texture2D>* texture,
+                        bool attachment = false, UINT slice = 0) {
   ComPtr<ID3D11Resource> resource;
   view->GetResource(&resource);
   if (resource == nullptr || FAILED(resource.As(texture))) return false;
   D3D11_TEXTURE2D_DESC desc{};
   (*texture)->GetDesc(&desc);
-  if (desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || mip >= desc.MipLevels) return false;
-  const auto id = SurfaceId(resource.Get());
+  if (mip >= desc.MipLevels || slice >= desc.ArraySize
+      || (!attachment && (desc.SampleDesc.Count != 1 || desc.ArraySize != 1))) return false;
+  const auto subresource = D3D11CalcSubresource(mip, slice, desc.MipLevels);
+  const auto id = SurfaceId(resource.Get(), subresource);
   *surface = {.id = id, .slot = slot, .mip = mip, .width = std::max(1u, desc.Width >> mip),
               .height = std::max(1u, desc.Height >> mip), .format = format, .storage = desc.Format,
-              .depth_stencil = (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0};
+              .depth_stencil = (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0,
+              .subresource = subresource, .samples = desc.SampleDesc.Count};
   if (!SceneSize(frame, surface->width, surface->height)) return true;
   switch (format) {
     case DXGI_FORMAT_R16G16_FLOAT:

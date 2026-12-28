@@ -195,7 +195,7 @@ struct Queue final : api::command_queue {
   uint64_t get_timestamp_frequency() const override { return 0; }
 };
 
-void Notify(api::command_queue* queue, ID3D11Resource* resource) noexcept {
+void Notify(api::command_queue* queue, ID3D11Resource* resource, ID3D11View*) noexcept {
   auto& q = *static_cast<Queue*>(queue);
   Check(events::Attached(queue), "observer callback is reentrant");
   q.last = resource;

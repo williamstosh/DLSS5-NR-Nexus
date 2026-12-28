@@ -208,7 +208,7 @@ struct Constants {
              [[maybe_unused]] ConstantSource source = ConstantSource::UPDATE) {
     if (device == 0 || resource == 0 || active_device.load(std::memory_order_acquire) != device) return;
     std::unique_lock lock(mutex);
-    if (active_device.load(std::memory_order_relaxed) != device) return;
+    if (active_device.load(std::memory_order_relaxed) != device || !scene_feed::Enabled()) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
     trace.Record(resource, source);
 #endif
@@ -219,7 +219,7 @@ struct Constants {
   }
 
   void Invalidate(uint64_t resource, [[maybe_unused]] ConstantSource source = ConstantSource::UNKNOWN) {
-    if (resource == 0 || active_device.load(std::memory_order_acquire) == 0) return;
+    if (resource == 0 || active_device.load(std::memory_order_acquire) == 0 || !scene_feed::Enabled()) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
     CpuSample sample(source == ConstantSource::MAP ? &cpu_trace.map
                      : source == ConstantSource::COPY ? &cpu_trace.copy : &cpu_trace.destroy, 127);
@@ -316,7 +316,7 @@ template <class F>
 inline void VisitCamera(reshade::api::device* device, reshade::api::command_list* list, F visit) noexcept {
   auto& graph = discovery::window;
   const auto id = graph.camera_device.load(std::memory_order_acquire);
-  if (!id || device->get_native() != id) return;
+  if (!id || !scene_feed::Enabled() || device->get_native() != id) return;
   std::lock_guard lock(graph.mutex);
   if (graph.camera_device.load(std::memory_order_relaxed) != id || (list && !discovery::Current(list))) return;
   visit(*graph.tracker->depth_source.vertex);
@@ -354,7 +354,7 @@ inline bool OnConstantUpdate(reshade::api::device* device, const void* data, res
     vertex.buffers.Update(resource, offset, size, data, &vertex.draws);
   });
   const auto watched = constants.active_device.load(std::memory_order_acquire);
-  if (watched == 0 || watched != device->get_native() || resource.handle == 0) return false;
+  if (watched == 0 || !scene_feed::Enabled() || watched != device->get_native() || resource.handle == 0) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   CpuSample sample(&cpu_trace.update, 127);
 #endif
@@ -396,7 +396,7 @@ inline bool OnConstantRegionCopy(reshade::api::command_list* list, reshade::api:
 }
 
 inline void OnConstantExecute(reshade::api::command_list* primary, reshade::api::command_list*) noexcept {
-  if (constants.active_device.load(std::memory_order_acquire) == 0 || primary == nullptr) return;
+  if (constants.active_device.load(std::memory_order_acquire) == 0 || !scene_feed::Enabled() || !primary) return;
   const auto context = primary->get_native();
   std::unique_lock lock(constants.mutex);
   if (reinterpret_cast<uintptr_t>(constants.immediate) != context) return;

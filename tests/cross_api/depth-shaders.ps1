@@ -28,7 +28,7 @@ function New-CrossApiDepthShaders {
         foreach ($name in 'bridge_depth','bridge_sr_depth','bridge_sr_range') { $targets[$name] = 'cs_5_0' }
     }
     if ($Scene) {
-        foreach ($name in 'scene_audit_decode','scene_audit_luma','scene_audit_motion') { $targets[$name] = 'cs_5_0' }
+        foreach ($name in 'scene_audit_decode','scene_audit_luma','scene_audit_motion','scene_depth_ms') { $targets[$name] = 'cs_5_0' }
     }
     if ($Sm3) {
         $targets.bridge_depth_sm3_ps = 'ps_3_0'

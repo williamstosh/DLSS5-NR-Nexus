@@ -527,7 +527,7 @@ foreach ($item in $Suite) {
                          (Join-Path $SourceRoot 'shaders/scene_audit_phase.hlsli'))
         $headers = Join-Path $directory 'embed'
         [void][IO.Directory]::CreateDirectory($headers)
-        foreach ($shader in 'scene_audit_decode','scene_audit_luma','scene_audit_motion') {
+        foreach ($shader in 'scene_audit_decode','scene_audit_luma','scene_audit_motion','scene_depth_ms') {
             $hlsl = Join-Path $SourceRoot "shaders/$shader.cs_5_0.hlsl"
             $cso = Join-Path $directory "$shader.cso"
             $header = Join-Path $headers "$shader.h"

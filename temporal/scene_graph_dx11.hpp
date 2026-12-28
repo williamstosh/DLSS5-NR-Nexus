@@ -32,7 +32,7 @@ namespace policy = ::scene_feed::live_policy;
 struct Use {
   graph::Id id = 0;
   uint32_t order = 0, draws = 0, rank = 0;
-  uint32_t width = 0, height = 0;
+  uint32_t width = 0, height = 0, x = 0, y = 0;
   bool depth = false, conflicting = false, cut = false;
   std::optional<bool> direction;
   bool live_depth = false, with_color = false;
@@ -62,6 +62,48 @@ struct Geometry {
   std::optional<bool> depth_reversed;
   bool color_bound = false;
   bool depth_writable = false;
+};
+
+// MFG Unlocker live_d3d11.cpp, DepthOf and VelocityOf. Array views
+// name their first slice. A clear can cover further slices of the same mip.
+struct TargetView {
+  UINT mip = 0, slice = 0, count = 1;
+
+  bool Read(const D3D11_DEPTH_STENCIL_VIEW_DESC& desc) noexcept {
+    switch (desc.ViewDimension) {
+      case D3D11_DSV_DIMENSION_TEXTURE2D:
+        mip = desc.Texture2D.MipSlice;
+        return true;
+      case D3D11_DSV_DIMENSION_TEXTURE2DARRAY:
+        mip = desc.Texture2DArray.MipSlice;
+        slice = desc.Texture2DArray.FirstArraySlice;
+        count = desc.Texture2DArray.ArraySize;
+        return true;
+      case D3D11_DSV_DIMENSION_TEXTURE2DMS: return true;
+      case D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY:
+        slice = desc.Texture2DMSArray.FirstArraySlice;
+        count = desc.Texture2DMSArray.ArraySize;
+        return true;
+      default: return false;
+    }
+  }
+
+  bool Read(const D3D11_RENDER_TARGET_VIEW_DESC& desc) noexcept {
+    switch (desc.ViewDimension) {
+      case D3D11_RTV_DIMENSION_TEXTURE2D:
+        mip = desc.Texture2D.MipSlice;
+        return true;
+      case D3D11_RTV_DIMENSION_TEXTURE2DARRAY:
+        mip = desc.Texture2DArray.MipSlice;
+        slice = desc.Texture2DArray.FirstArraySlice;
+        return true;
+      case D3D11_RTV_DIMENSION_TEXTURE2DMS: return true;
+      case D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY:
+        slice = desc.Texture2DMSArray.FirstArraySlice;
+        return true;
+      default: return false;
+    }
+  }
 };
 
 // A D3D11 view and its resource description are immutable. The view owns the
@@ -105,7 +147,14 @@ struct ViewReader {
     }
     Desc desc{};
     view->GetDesc(&desc);
-    if (desc.ViewDimension != dimension) {
+    constexpr bool depth = std::is_same_v<Desc, D3D11_DEPTH_STENCIL_VIEW_DESC>;
+    constexpr bool color = std::is_same_v<Desc, D3D11_RENDER_TARGET_VIEW_DESC>;
+    TargetView selection;
+    if constexpr (depth) {
+      if ((desc.Flags & D3D11_DSV_READ_ONLY_DEPTH) || !selection.Read(desc)) return false;
+    } else if constexpr (color) {
+      if (!selection.Read(desc)) return false;
+    } else if (desc.ViewDimension != dimension) {
       if constexpr (std::is_same_v<Desc, D3D11_SHADER_RESOURCE_VIEW_DESC>) {
         switch (desc.ViewDimension) {
           case D3D11_SRV_DIMENSION_BUFFER:
@@ -121,18 +170,15 @@ struct ViewReader {
       }
       return false;
     }
-    if constexpr (std::is_same_v<Desc, D3D11_DEPTH_STENCIL_VIEW_DESC>) {
-      if (desc.Flags & D3D11_DSV_READ_ONLY_DEPTH) return false;
-    }
-    UINT mip = 0;
     if constexpr (std::is_same_v<Desc, D3D11_SHADER_RESOURCE_VIEW_DESC>) {
-      mip = desc.Texture2D.MostDetailedMip;
-    } else {
-      mip = desc.Texture2D.MipSlice;
+      selection.mip = desc.Texture2D.MostDetailedMip;
+    } else if constexpr (!depth && !color) {
+      selection.mip = desc.Texture2D.MipSlice;
     }
     ComPtr<ID3D11Texture2D> temporary;
     if (!texture) texture = std::addressof(temporary);
-    if (!internal::ReadSurface(view, frame, slot, mip, desc.Format, surface, texture)) return false;
+    if (!internal::ReadSurface(view, frame, slot, selection.mip, desc.Format, surface, texture,
+                               depth || color, selection.slice)) return false;
     if (absent && surface->id) {
       const Saved saved{frame.width, frame.height, *surface};
       view->SetPrivateData(KEY, sizeof(saved), &saved);
@@ -289,12 +335,13 @@ class Tracker {
     graph::Step step;
     step.preserves = true;
     for (const auto& color : bindings.colors) {
-      if (!color.id || !Sized(color)) continue;
+      if (!color.id || !policy::SceneSized(color.width, color.height, frame.width, frame.height)) continue;
       step.Write(color.id);
       Written(color, count, false, bindings.viewport);
     }
     const auto& depth = bindings.depth;
-    if (depth.id && Sized(depth) && policy::DepthFormat(depth.format)) {
+    if (depth.id && policy::DepthFormat(depth.format)
+        && policy::SceneSized(depth.width, depth.height, frame.width, frame.height)) {
       step.depth = depth.id;
       step.Write(depth.id);
       Written(depth, count, true, bindings.viewport);
@@ -307,13 +354,14 @@ class Tracker {
           if (use->direction && use->direction != bindings.depth_reversed) use->conflicting = true;
           else use->direction = bindings.depth_reversed;
         }
-        const bool full = !use->conflicting && use->width == depth.width && use->height == depth.height;
-        if (full) {
-          use->attachment = {depth.id, use->attachment.draws + count, depth.width, depth.height};
+        if (!use->conflicting) {
+          use->attachment = {depth.id, use->attachment.draws + count, use->width, use->height};
           use->live_depth = true;
           use->with_color |= bindings.color_bound || step.writes > 1;
         }
-        depth_source.Draw(depth, count, use->direction, full);
+        depth_source.Draw(depth, count, use->direction, !use->conflicting,
+                          {.width = use->width, .height = use->height,
+                           .part = use->width != depth.width || use->height != depth.height, .x = use->x, .y = use->y});
       }
     }
     scene.trace.Record(step);
@@ -523,7 +571,8 @@ class Tracker {
     }
   }
 
-  DisplayProof Finish(graph::Id displayed, ID3D11DeviceContext* context = nullptr) noexcept {
+  DisplayProof Finish(graph::Id displayed, ID3D11DeviceContext* context = nullptr,
+                      ID3D11Texture2D* available = nullptr) noexcept {
     if (finished) return displayed == displayed_ ? proof : DisplayProof{};
     finished = true;
     displayed_ = displayed;
@@ -568,8 +617,8 @@ class Tracker {
       // pass without any color binding has no edge into the color graph.
       if (!displayed || local_depths != 1 || last.HasLinks(false)) standalone = 0;
       proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible,
-                                                    displayed && last.incomplete, standalone);
-      depth_visible = proof.independent_depth || depth_source.following;
+                                                    displayed && last.incomplete, standalone, available);
+      depth_visible = proof.independent_depth || depth_source.following || available;
       if (proof.independent_depth) proof.frame = frame;
     }
     proof.confirmed = accepted && displayed && !last.incomplete && last.temporal == 1
@@ -754,7 +803,10 @@ class Tracker {
     use->id = target.id;
     use->order = ++order_;
     use->draws += draws;
-    use->rank = depth || ::scene_feed::engine_motion::NeverVelocity(frame.family, target.format)
+    // An MSAA color attachment can connect a resolve to its depth, even
+    // though the velocity decoder reads single-sample fields.
+    use->rank = depth || target.samples > 1
+        || ::scene_feed::engine_motion::NeverVelocity(frame.family, target.format)
         ? 0 : policy::VelocityRank(target.format);
     use->partner = 0;
     use->depth = depth;
@@ -765,11 +817,14 @@ class Tracker {
     use->cut = width != viewport.Width && height != viewport.Height;
     const auto region = policy::RegionOf(viewport.TopLeftX, viewport.TopLeftY, width, height,
                                          target.width, target.height, true);
-    if (viewport.TopLeftX != 0 || viewport.TopLeftY != 0 || region.x || region.y
-        || width != static_cast<float>(region.width) || height != static_cast<float>(region.height)
-        || (use->width && (use->width != region.width || use->height != region.height))) {
+    if (std::abs(viewport.TopLeftX - region.x) > .5f || std::abs(viewport.TopLeftY - region.y) > .5f
+        || std::abs(width - region.width) > .5f || std::abs(height - region.height) > .5f
+        || (use->width && (use->width != region.width || use->height != region.height
+                          || use->x != region.x || use->y != region.y))) {
       use->conflicting = true;
     }
+    use->x = region.x;
+    use->y = region.y;
     use->width = region.width;
     use->height = region.height;
   }
@@ -803,14 +858,14 @@ struct Window {
     draws = 0;
   }
 
-  DisplayProof Finish(ID3D11Texture2D* displayed) noexcept {
+  DisplayProof Finish(ID3D11Texture2D* displayed, ID3D11Texture2D* available = nullptr) noexcept {
     const auto id = internal::SurfaceId(displayed);
     if (tracker->finished) return tracker->Finish(id);
     const auto context = active.exchange(nullptr, std::memory_order_acq_rel);
     watch_depth.store(false, std::memory_order_relaxed);
     camera_device.store(0, std::memory_order_release);
     Flush();
-    const auto proof = tracker->Finish(id, context);
+    const auto proof = tracker->Finish(id, context, available);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (tracker->summary.probes) last_probe = tracker->summary;
 #endif
@@ -943,7 +998,8 @@ inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& r
 
 inline ID3D11DeviceContext* Current(reshade::api::command_list* list) noexcept {
   auto* context = window.active.load(std::memory_order_acquire);
-  return context && list && reinterpret_cast<uintptr_t>(context) == list->get_native() ? context : nullptr;
+  return context && list && scene_feed::Enabled() && reinterpret_cast<uintptr_t>(context) == list->get_native()
+      ? context : nullptr;
 }
 
 // Geometry does not need per-draw state queries. Read the actual targets once
@@ -1022,45 +1078,67 @@ inline void OnViewports(api::command_list* list, uint32_t, uint32_t, const api::
   if (Current(list)) window.dirty.fetch_or(Window::VIEWPORT, std::memory_order_relaxed);
 }
 
+struct TransferRegion {
+  UINT source = 0, target = 0, slices = 1;
+  bool whole = false, discard = false;
+  ID3D11Texture2D* saved = nullptr;
+};
+
 inline void Transfer(ID3D11DeviceContext* context, ID3D11Resource* dst, ID3D11Resource* src, graph::Kind kind,
-                     const float* clear_depth = nullptr) noexcept {
-  if (!context || !dst) return;
+                     const float* clear_depth = nullptr, TransferRegion region = {}) noexcept {
+  if (!context || !dst || !scene_feed::Enabled()) return;
   D3D11_RESOURCE_DIMENSION type{};
   dst->GetType(&type);
   if (type != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return;
   D3D11_TEXTURE2D_DESC target{};
   static_cast<ID3D11Texture2D*>(dst)->GetDesc(&target);
+  if (region.discard && !(target.BindFlags & D3D11_BIND_DEPTH_STENCIL)) return;
   std::lock_guard lock(window.mutex);
   if (!window.tracker || context != window.active.load(std::memory_order_relaxed)) return;
   const auto& frame = window.tracker->frame;
-  if (!policy::SceneSized(target.Width, target.Height, frame.width, frame.height)) return;
+  auto& depth = window.tracker->depth_source;
+  if (region.whole) region.source = region.target = depth.Subresource(dst);
+  const auto mip = region.target % target.MipLevels;
+  if (region.slices > 1) {
+    const auto selected = depth.Subresource(dst);
+    if (selected >= region.target && selected % target.MipLevels == mip
+        && (selected - region.target) / target.MipLevels < region.slices) {
+      region.target = selected;
+    }
+  }
+  const auto width = std::max(1u, target.Width >> mip);
+  const auto height = std::max(1u, target.Height >> mip);
+  if (!policy::SceneSized(width, height, frame.width, frame.height)) return;
   window.Flush();
   if (src) {
     src->GetType(&type);
     D3D11_TEXTURE2D_DESC input{};
     if (type == D3D11_RESOURCE_DIMENSION_TEXTURE2D) static_cast<ID3D11Texture2D*>(src)->GetDesc(&input);
-    if (target.Width != input.Width || target.Height != input.Height || input.ArraySize != 1 || target.ArraySize != 1) src = nullptr;
+    if (!input.MipLevels || width != std::max(1u, input.Width >> (region.source % input.MipLevels))
+        || height != std::max(1u, input.Height >> (region.source % input.MipLevels))) src = nullptr;
   }
-  const auto destination = internal::SurfaceId(dst);
-  window.tracker->depth_source.Overwrite(context, destination, clear_depth);
-  window.tracker->Transfer(destination, internal::SurfaceId(src), src ? kind : graph::Kind::Clear, clear_depth);
+  const auto destination = internal::SurfaceId(dst, region.target);
+  depth.Overwrite(context, destination, clear_depth, region.discard, region.saved);
+  window.tracker->Transfer(destination, internal::SurfaceId(src, region.source), src ? kind : graph::Kind::Clear, clear_depth);
 }
 inline bool OnCopy(api::command_list* list, api::resource src, api::resource dst) noexcept {
   Transfer(Current(list), reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(dst.handle)),
-           reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(src.handle)), graph::Kind::Copy);
+           reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(src.handle)), graph::Kind::Copy, nullptr, {.whole = true});
   return false;
 }
 inline bool OnCopyRegion(api::command_list* list, api::resource src, uint32_t source, const api::subresource_box* box,
                          api::resource dst, uint32_t target, const api::subresource_box* region, api::filter_mode) noexcept {
-  if (target) return false;
-  return OnCopy(list, !source && !box && !region ? src : api::resource{}, dst);
+  Transfer(Current(list), reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(dst.handle)),
+           !box && !region ? reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(src.handle)) : nullptr,
+           graph::Kind::Copy, nullptr, {.source = source, .target = target});
+  return false;
 }
 inline bool OnResolve(api::command_list* list, api::resource src, uint32_t source, const api::subresource_box* box,
                       api::resource dst, uint32_t target, uint32_t x, uint32_t y, uint32_t z, api::format) noexcept {
-  if (target) return false;
-  const bool whole = !source && !box && !x && !y && !z;
+  const bool whole = !box && !x && !y && !z;
   Transfer(Current(list), reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(dst.handle)),
-           whole ? reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(src.handle)) : nullptr, graph::Kind::Resolve);
+           whole ? reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(src.handle)) : nullptr,
+           graph::Kind::Resolve, nullptr, {.source = source, .target = target});
   return false;
 }
 inline bool Clear(api::command_list* list, api::resource_view view) noexcept {
@@ -1072,19 +1150,47 @@ inline bool Clear(api::command_list* list, api::resource_view view) noexcept {
   }
   return false;
 }
-inline bool OnClearDepth(api::command_list* list, api::resource_view view, const float* depth, const uint8_t*,
-                         uint32_t rects, const api::rect*) noexcept {
-  auto* context = Current(list);
-  if (!context || !view.handle || !depth) return false;
-  auto* dsv = reinterpret_cast<ID3D11DepthStencilView*>(static_cast<uintptr_t>(view.handle));
+inline void EndDepthSegment(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv, const float* clear,
+                            bool discard, ID3D11Texture2D* saved = nullptr) noexcept {
+  if (!context || !dsv) return;
   D3D11_DEPTH_STENCIL_VIEW_DESC desc{};
   dsv->GetDesc(&desc);
-  if (desc.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D || desc.Texture2D.MipSlice) return false;
+  TargetView selection;
+  if (!selection.Read(desc)) return;
   ComPtr<ID3D11Resource> resource;
   dsv->GetResource(&resource);
-  Transfer(context, resource.Get(), nullptr, graph::Kind::Clear, rects ? nullptr : depth);
+  D3D11_TEXTURE2D_DESC texture{};
+  static_cast<ID3D11Texture2D*>(resource.Get())->GetDesc(&texture);
+  const auto index = D3D11CalcSubresource(selection.mip, selection.slice, texture.MipLevels);
+  Transfer(context, resource.Get(), nullptr, graph::Kind::Clear, clear,
+           {.target = index, .slices = selection.count, .discard = discard, .saved = saved});
+}
+
+inline bool OnClearDepth(api::command_list* list, api::resource_view view, const float* depth, const uint8_t*,
+                         uint32_t rects, const api::rect*) noexcept {
+  if (depth) {
+    auto* dsv = reinterpret_cast<ID3D11DepthStencilView*>(static_cast<uintptr_t>(view.handle));
+    EndDepthSegment(Current(list), dsv, rects ? nullptr : depth, false);
+  }
   return false;
 }
+
+inline void OnDiscard(api::command_queue* queue, ID3D11Resource* resource, ID3D11View* view) noexcept {
+  if (!window.watch_depth.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return;
+  auto* context = Current(queue->get_immediate_command_list());
+  if (!context) return;
+  if (!resource) {
+    window.dirty.fetch_or(Window::ALL, std::memory_order_relaxed);
+    return;
+  }
+  if (!view) {
+    Transfer(context, resource, nullptr, graph::Kind::Clear, nullptr, {.whole = true, .discard = true});
+    return;
+  }
+  ComPtr<ID3D11DepthStencilView> dsv;
+  if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&dsv)))) EndDepthSegment(context, dsv.Get(), nullptr, true);
+}
+
 inline bool OnClearColor(api::command_list* list, api::resource_view view, const float*, uint32_t, const api::rect*) noexcept {
   return Clear(list, view);
 }

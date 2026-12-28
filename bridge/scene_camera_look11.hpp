@@ -49,8 +49,8 @@ class Looks11 {
   uint32_t captured_ = 0, pending_ = 0, age_ = 0;
   uint32_t width_ = 0, height_ = 0;
   Observer::Layout known_;
-  ComPtr<ID3D11Buffer> constants_;
-  uint32_t floats_ = 0;
+  ComPtr<ID3D11Buffer> constants_, saved_;
+  uint32_t floats_ = 0, saved_floats_ = 0;
   bool drawn_ = false;
 
   // A VS can stay bound across Present and across a period without
@@ -185,6 +185,7 @@ class Looks11 {
   void Abandon() noexcept {
     for (auto& look : looks_) look.staging.Detach();
     constants_.Detach();
+    saved_.Detach();
   }
 
   void Relearn() noexcept { known_ = {}; }
@@ -206,14 +207,21 @@ class Looks11 {
     });
   }
 
-  Sample11 Finish(const Observer& observer, uint32_t width, uint32_t height, bool cpu) noexcept {
+  Sample11 Finish(const Observer& observer, uint32_t width, uint32_t height, bool cpu,
+                  bool pre_clear = false) noexcept {
     if (cpu) {
       known_ = observer.Learned();
       pending_ = 0;
       return {};
     }
     if (drawn_) {
-      return {constants_, width, height, known_.form, known_.columns};
+      // A second draw segment may use the same VS slot before Present.
+      // Keep the saved depth's pose without another GPU copy or readback.
+      if (pre_clear) {
+        std::swap(saved_, constants_);
+        std::swap(saved_floats_, floats_);
+      }
+      return {pre_clear ? saved_ : constants_, width, height, known_.form, known_.columns};
     }
     if (!pending_ && captured_) {
       pending_ = captured_;

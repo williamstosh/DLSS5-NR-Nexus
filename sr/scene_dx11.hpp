@@ -289,19 +289,22 @@ inline DisplayStatus QualifyDisplay(ID3D11DeviceContext* context, uint64_t seque
 // Independent depth neither identifies a TAA pass nor grants a color write.
 inline bool CompleteDepth(ID3D11DeviceContext* context, const feed::discovery::DisplayProof& proof,
                           std::optional<ue4::Fields>& fields, feed::discovery::DepthProjection* projection = nullptr,
-                          bool relearn_camera = false) noexcept {
+                          bool relearn_camera = false, bool align_to_fields = false, bool* reconstructed = nullptr) noexcept {
+  if (reconstructed) *reconstructed = false;
   if (!context || !proof.independent_depth || (fields && fields->depth)) return false;
   auto& window = internal::window;
   const auto& frame = proof.frame;
+  bool recover = false;
   uint64_t generation;
   {
     std::shared_lock lock(window.mutex);
     if (!window.Current() || window.context != context || !window.needs_fields
         || window.sequence != frame.sequence || window.epoch != frame.epoch) return false;
+    recover = reconstructed && window.needs_motion && (!fields || !fields->motion);
     generation = window.generation;
   }
   auto& graph = feed::discovery::window;
-  feed::ComPtr<ID3D11Texture2D> normalized;
+  feed::ComPtr<ID3D11Texture2D> normalized, motion, coverage;
   uint32_t width, height;
   {
     std::lock_guard lock(graph.mutex);
@@ -310,15 +313,20 @@ inline bool CompleteDepth(ID3D11DeviceContext* context, const feed::discovery::D
         || graph.tracker->frame.sequence != frame.sequence || graph.tracker->frame.epoch != frame.epoch
         || graph.tracker->frame.width != frame.width || graph.tracker->frame.height != frame.height) return false;
     auto& image = graph.tracker->depth_source.image;
-    width = image.width;
-    height = image.height;
+    width = align_to_fields && fields && fields->width ? fields->width : (std::min)(image.active.width, frame.width);
+    height = align_to_fields && fields && fields->height ? fields->height : (std::min)(image.active.height, frame.height);
     if (fields && (fields->frame.sequence != frame.sequence || fields->frame.epoch != frame.epoch
                    || fields->frame.width != frame.width || fields->frame.height != frame.height
                    || (fields->depth_id && fields->depth_id != proof.independent_depth))) return false;
-    if (!feed::MotionAudit::DecodeDepth(context, image)) return false;
-    normalized = image.normalized;
-    if (projection) *projection = {image.camera, scene_depth::RawInverted(image.reversed), image.sample};
     auto& vertex = graph.tracker->depth_source.vertex;
+    auto* camera = recover ? vertex.get() : nullptr;
+    if (!feed::MotionAudit::DecodeDepth(context, image, width, height, camera, frame.sequence)) return false;
+    normalized = image.normalized;
+    if (camera && camera->published == frame.sequence) {
+      motion = camera->motion;
+      coverage = camera->coverage;
+    }
+    if (projection) *projection = {image.camera, scene_depth::RawInverted(image.reversed), image.sample};
     if (relearn_camera && vertex) vertex->looks.Relearn();
   }
   std::unique_lock lock(window.mutex);
@@ -333,6 +341,12 @@ inline bool CompleteDepth(ID3D11DeviceContext* context, const feed::discovery::D
   }
   fields->depth_id = proof.independent_depth;
   fields->depth = std::move(normalized);
+  if (motion && coverage && reconstructed) {
+    fields->motion = std::move(motion);
+    fields->coverage = std::move(coverage);
+    fields->discovered_motion = false;
+    *reconstructed = true;
+  }
   ++window.counts.depth_deliveries;
   return true;
 }

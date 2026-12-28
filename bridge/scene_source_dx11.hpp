@@ -54,7 +54,7 @@ inline void Retire(const void* chain, ID3D11DeviceContext* skipped = nullptr) no
 
 // The TAA pass may already exist when a carrier first requests fields.
 // Keep shader declarations, and arm the expensive observations only on demand.
-inline void Events(bool install) {
+inline void Events(bool install, decltype(&feed::discovery::OnClearDepth) clear) {
   using Event = reshade::addon_event;
   if (install) {
     reshade::register_event<Event::init_pipeline>(feed::OnInitPipeline);
@@ -62,13 +62,13 @@ inline void Events(bool install) {
     reshade::register_event<Event::push_descriptors>(feed::internal::OnVertexBind);
     feed::SetObserver(scene::OnPass, scene::SHADER_CRC32, scene::TAAU_SHADER_CRC32, true);
     reshade::register_event<Event::dispatch>(feed::OnDispatch);
-    feed::InstallGraphEvents();
+    feed::InstallGraphEvents(clear);
   } else {
     reshade::unregister_event<Event::init_pipeline>(feed::OnInitPipeline);
     reshade::unregister_event<Event::push_descriptors>(feed::internal::OnVertexBind);
     feed::UninstallConstantEvents();
     reshade::unregister_event<Event::dispatch>(feed::OnDispatch);
-    feed::UninstallGraphEvents();
+    feed::UninstallGraphEvents(clear);
     feed::SetObserver(nullptr);
     Reset();
   }
@@ -109,7 +109,7 @@ class Interval {
   // field reports discovered_motion. Depth is already near-one R32F.
   std::optional<Fields> Take(ID3D11Texture2D* displayed, HWND window, uint64_t generation,
                              uint64_t sequence, bool need_motion, bool need_depth, bool need_camera = false,
-                             bool relearn_camera = false) noexcept {
+                             bool relearn_camera = false, ID3D11Texture2D* available = nullptr) noexcept {
     auto* context = std::exchange(context_, nullptr);
     if (!context) return {};
     auto& state = internal::selected;
@@ -129,7 +129,7 @@ class Interval {
     std::optional<Fields> fields;
     bool discover_depth = need_depth;
     if (state.output) {
-      const auto proof = feed::FinishGraph(context, sequence, generation, desc.Width, desc.Height, displayed);
+      const auto proof = feed::FinishGraph(context, sequence, generation, desc.Width, desc.Height, displayed, available);
       const auto display = scene::QualifyDisplay(context, sequence, generation, output, proof);
       if (display == scene::DisplayStatus::READY) {
         bool continuous = false;
@@ -144,7 +144,8 @@ class Interval {
       // completion so it cannot turn its own observation off.
       discover_depth = need_depth && (!fields || !fields->depth);
       if (discover_depth && display != scene::DisplayStatus::UNRELATED) {
-        scene::CompleteDepth(context, proof, fields, &projection, relearn_camera);
+        // Decoded fields have one active extent in the Bridge protocol.
+        scene::CompleteDepth(context, proof, fields, &projection, relearn_camera, true);
 #if defined(NR_NEXUS_DEV_CONTROL)
         auto& graph = feed::discovery::window;
         std::lock_guard graph_lock(graph.mutex);

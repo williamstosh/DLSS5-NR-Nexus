@@ -1,4 +1,5 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include <DirectXPackedVector.h>
 #include <d3d11_1.h>
 #include <wrl/client.h>
 
@@ -174,6 +175,94 @@ sr::DispatchResult Evaluate(const sr::FrameDx11& frame) noexcept {
   return next_result;
 }
 
+// Uses the same .25-depth triangle as the application path below. The
+// active viewport occupies only the middle of mip one or the MSAA slice.
+void CheckDepthSnapshots(ID3D11DeviceContext* context, ID3D11Texture2D* staging) {
+  namespace feed = scene::feed;
+  namespace graph = feed::discovery;
+  D3D11_TEXTURE2D_DESC result{};
+  staging->GetDesc(&result);
+  const feed::Frame frame{.sequence = 1, .epoch = 1, .width = result.Width, .height = result.Height};
+  const auto active = graph::policy::RegionOf(frame.width * .25f, frame.height * .25f,
+                                              frame.width * .5f, frame.height * .5f, frame.width, frame.height, true);
+  Check(active.part && active.x && active.y, "selected viewport in a larger target");
+  const D3D11_VIEWPORT viewport{.TopLeftX = float(active.x), .TopLeftY = float(active.y),
+                                .Width = float(active.width), .Height = float(active.height), .MaxDepth = 1};
+  context->RSSetViewports(1, &viewport);
+  for (const UINT samples : {1u, 4u}) {
+    const bool ms = samples > 1;
+    const UINT mip = ms ? 0u : 1u;
+    D3D11_TEXTURE2D_DESC desc{.Width = frame.width << mip, .Height = frame.height << mip,
+                              .MipLevels = mip + 1, .ArraySize = 2, .Format = DXGI_FORMAT_D32_FLOAT,
+                              .SampleDesc = {samples, 0}, .BindFlags = D3D11_BIND_DEPTH_STENCIL};
+    ComPtr<ID3D11Texture2D> source;
+    ComPtr<ID3D11DepthStencilView> view;
+    D3D11_DEPTH_STENCIL_VIEW_DESC plane{.Format = desc.Format,
+        .ViewDimension = ms ? D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D11_DSV_DIMENSION_TEXTURE2DARRAY};
+    if (ms) {
+      plane.Texture2DMSArray = {1, 1};
+    } else {
+      plane.Texture2DArray = {mip, 1, 1};
+    }
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &source))
+          && SUCCEEDED(device->CreateDepthStencilView(source.Get(), &plane, &view)), "single-slice depth target");
+    graph::ViewReader reader;
+    feed::Surface surface;
+    ComPtr<ID3D11Texture2D> retained;
+    Check(reader.Read<D3D11_DEPTH_STENCIL_VIEW_DESC>(view.Get(), D3D11_DSV_DIMENSION_TEXTURE2D,
+                                                      frame, 0, &surface, &retained)
+          && surface.subresource == D3D11CalcSubresource(mip, 1, desc.MipLevels)
+          && surface.width == frame.width && surface.height == frame.height
+          && surface.id != feed::internal::SurfaceId(source.Get()), "DSV selects one distinct subresource");
+    const graph::policy::DepthUse use{surface.id, graph::policy::kMinSceneDraws, active.width, active.height};
+    graph::DepthSource capture;
+    for (bool reversed : {false, true}) {
+      const float far_z = reversed ? 0.f : 1.f;
+      D3D11_DEPTH_STENCIL_DESC test = CD3D11_DEPTH_STENCIL_DESC(D3D11_DEFAULT);
+      test.DepthFunc = reversed ? D3D11_COMPARISON_GREATER_EQUAL : D3D11_COMPARISON_LESS_EQUAL;
+      ComPtr<ID3D11DepthStencilState> state;
+      Check(SUCCEEDED(device->CreateDepthStencilState(&test, &state)), "snapshot depth test");
+      context->OMSetDepthStencilState(state.Get(), 0);
+      context->ClearDepthStencilView(view.Get(), D3D11_CLEAR_DEPTH, far_z, 0);
+      context->OMSetRenderTargets(0, nullptr, view.Get());
+      // Only the last sample is covered. Reading sample zero would give far Z.
+      context->OMSetBlendState(nullptr, nullptr, 1u << (samples - 1));
+      context->Draw(3, 0);
+      context->OMSetBlendState(nullptr, nullptr, UINT_MAX);
+      context->OMSetRenderTargets(0, nullptr, nullptr);
+      capture.Begin(true);
+      capture.Bind(surface, retained, frame);
+      capture.Draw(surface, use.draws, reversed, true, active);
+      const D3D11_QUERY_DESC query{D3D11_QUERY_OCCLUSION_PREDICATE};
+      ComPtr<ID3D11Predicate> predicate, restored;
+      Check(SUCCEEDED(device->CreatePredicate(&query, &predicate)), "snapshot predicate");
+      context->Begin(predicate.Get());
+      context->End(predicate.Get());
+      context->SetPredication(predicate.Get(), FALSE);
+      capture.Overwrite(context, surface.id, nullptr, true);
+      BOOL expected = TRUE;
+      context->GetPredication(&restored, &expected);
+      context->SetPredication(nullptr, FALSE);
+      Check(restored == predicate && !expected, "restore predicate after pre-discard snapshot");
+      context->ClearDepthStencilView(view.Get(), D3D11_CLEAR_DEPTH, far_z, 0);
+      capture.Draw(surface, 1, !reversed, true, active);
+      Check(capture.Finish(context, &use, 1, surface.id, false) == surface.id
+            && capture.image.reversed == reversed && capture.image.samples.Count == samples
+            && feed::MotionAudit::DecodeDepth(context, capture.image, frame.width, frame.height),
+            "a smaller second segment retains the selected slice and its depth convention");
+      context->CopyResource(staging, capture.image.normalized.Get());
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      Check(SUCCEEDED(context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)), "read pre-discard output");
+      const auto* last = reinterpret_cast<const float*>(static_cast<const uint8_t*>(mapped.pData)
+                                                         + (frame.height - 1) * mapped.RowPitch);
+      const float z = reversed ? .25f : .75f;
+      const bool correct = *static_cast<const float*>(mapped.pData) == z && last[frame.width - 1] == z;
+      context->Unmap(staging, 0);
+      Check(correct, "active rect mapped to both output corners with nearest MSAA depth");
+    }
+  }
+}
+
 void CheckIndependentDepth(ID3D11DeviceContext* context) {
   namespace feed = scene::feed;
   namespace graph = feed::discovery;
@@ -217,6 +306,7 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   context->VSSetShader(vertex.Get(), nullptr, 0);
   context->PSSetShader(pixel.Get(), nullptr, 0);
+  CheckDepthSnapshots(context, staging.Get());
   const auto baseline = scene::Snapshot();
   enum class Mode { REVERSED, NORMAL, PRECLEAR, DISABLED, LOAD, UNKNOWN, NO_WRITES, OTHER_OUTPUT, PARTIAL, CONFLICT, OPPOSITE };
   uint64_t sequence = 0;
@@ -310,11 +400,82 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   Check(after.attempts == baseline.attempts && after.matches == baseline.matches
         && after.depth_deliveries == baseline.depth_deliveries + 8, "independent depth did not evaluate SR");
 
+  // The in-process path uses the same selected draw and depth conversion
+  // as Bridge, but its reference is the preceding application frame.
+  {
+    namespace api = reshade::api;
+    constexpr float focal = float(HEIGHT) / WIDTH;
+    std::array<float, 32> matrices{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+                                   focal, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1.1f, -.9f, 0, 0, 1, 0};
+    ComPtr<ID3D11Buffer> constant;
+    D3D11_BUFFER_DESC cb_desc{.ByteWidth = sizeof(matrices), .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+    Check(SUCCEEDED(device->CreateBuffer(&cb_desc, nullptr, &constant)), "local camera constants");
+    context->VSSetConstantBuffers(1, 1, constant.GetAddressOf());
+    const api::resource cb{reinterpret_cast<uintptr_t>(constant.Get())};
+    const api::resource_desc buffer{sizeof(matrices), api::memory_heap::gpu_only, api::resource_usage::constant_buffer};
+    auto readback = desc;
+    readback.Format = DXGI_FORMAT_R16G16_FLOAT;
+    ComPtr<ID3D11Texture2D> vectors;
+    Check(SUCCEEDED(device->CreateTexture2D(&readback, nullptr, &vectors)), "reprojected motion readback");
+    for (UINT n = 0; n < 7; ++n) {
+      const bool armed = n != 5;
+      scene::OnPresent(context, sequence, EPOCH, true, false, nullptr, nullptr);
+      feed::OnPresent(context, sequence, WIDTH, HEIGHT, true, EPOCH, color.Get(), true, feed::MotionFamily::eNone,
+                      true, armed ? reinterpret_cast<uintptr_t>(device.Get()) : 0);
+      ++sequence;
+      auto* vertex_camera = graph::window.tracker->depth_source.vertex.get();
+      Check((vertex_camera != nullptr) == armed, "no VS observations after the motion request retires");
+      // A projection at the origin with no rotation cannot identify the scene camera.
+      matrices[3] = 2.f + .125f * n;
+      context->UpdateSubresource(constant.Get(), 0, nullptr, matrices.data(), 0, 0);
+      if (vertex_camera) {
+        if (!vertex_camera->buffers.Known(cb)) vertex_camera->buffers.Init(cb, buffer, nullptr);
+        vertex_camera->buffers.Update(cb, 0, sizeof(matrices), matrices.data(), &vertex_camera->draws);
+      }
+      draw_view(Mode::NORMAL);
+      const auto proof = feed::FinishGraph(context, sequence, EPOCH, WIDTH, HEIGHT, color.Get());
+      std::optional<scene::ue4::Fields> fields;
+      if (n == 2) {
+        auto& supplied = fields.emplace();
+        supplied.frame = proof.frame;
+        supplied.motion = color;
+        supplied.discovered_motion = true;
+      }
+      bool reconstructed = false;
+      Check(scene::CompleteDepth(context, proof, fields, nullptr, false, false, &reconstructed)
+            && fields && fields->depth && reconstructed == (n == 1 || n == 4),
+            "missing, competing or nonadjacent poses keep the depth plane");
+      if (n == 2) {
+        Check(fields->motion == color && fields->discovered_motion, "the game retains its own motion");
+      } else if (!reconstructed) {
+        Check(!fields->motion && !fields->coverage, "no stale motion after a source or demand gap");
+      } else {
+        Check(fields->motion && fields->coverage && !fields->discovered_motion && !fields->jitter_known,
+              "camera reconstruction does not claim native velocity or raster jitter");
+        context->CopyResource(vectors.Get(), fields->motion.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        Check(SUCCEEDED(context->Map(vectors.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "read local UVs");
+        const auto* uv = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(mapped.pData)
+                                                         + HEIGHT / 2 * mapped.RowPitch) + WIDTH;
+        const float dx = DirectX::PackedVector::XMConvertHalfToFloat(uv[0]);
+        const float dy = DirectX::PackedVector::XMConvertHalfToFloat(uv[1]);
+        context->Unmap(vectors.Get(), 0);
+        const float expected = -.125f * focal * (1.1f - .25f) / (.9f * 2.f);
+        Check(std::abs(dx - expected) < 1.e-4f && std::abs(dy) < 1.e-5f,
+              "previous minus current, forward Z mirrored exactly once");
+      }
+    }
+    ID3D11Buffer* empty = nullptr;
+    context->VSSetConstantBuffers(1, 1, &empty);
+    feed::Reset(context);
+    scene::Reset();
+  }
+
   namespace bridge = renodx::addons::dlss5::bridge::scene11;
   const auto present = [&](bool motion, bool need_depth, [[maybe_unused]] uint32_t draws = graph::policy::kMinSceneDraws,
-                           [[maybe_unused]] bool isolated = false) {
+                           [[maybe_unused]] bool isolated = false, ID3D11Texture2D* available = nullptr) {
     bridge::Interval frame(context, color.Get());
-    auto fields = frame.Take(color.Get(), nullptr, EPOCH, ++sequence, motion, need_depth, motion && need_depth);
+    auto fields = frame.Take(color.Get(), nullptr, EPOCH, ++sequence, motion, need_depth, motion && need_depth, false, available);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (fields) {
       const auto& trace = frame.trace;
@@ -529,6 +690,28 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   const auto next = present(true, true);
   Check(next && next->depth && !next->motion && next->frame.sequence == sequence,
         "independent Bridge D keeps its own observation armed");
+  const auto draws = graph::policy::kMinSceneDraws;
+  draw_view(Mode::NORMAL);
+  const auto linked = present(false, true, draws, false, another.Get());
+  Check(linked && linked->depth && linked->depth_id == feed::internal::SurfaceId(depth.Get()),
+        "a displayed DSV supersedes an unrelated export without needing M or SR");
+  draw_view(Mode::NORMAL);
+  Check(!present(false, true, draws, false, depth.Get()) && graph::window.tracker->depth_source.enabled,
+        "a live export of that same DSV avoids a second depth copy and preserves tracking");
+  draw_view(Mode::NORMAL);
+  D3D11_TEXTURE2D_DESC raw_desc{};
+  depth->GetDesc(&raw_desc);
+  raw_desc.Format = DXGI_FORMAT_R32_TYPELESS;
+  raw_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  ComPtr<ID3D11Texture2D> saved;
+  Check(SUCCEEDED(device->CreateTexture2D(&raw_desc, nullptr, &saved)), "pre-clear depth image");
+  context->CopyResource(saved.Get(), depth.Get());
+  graph::EndDepthSegment(context, dsv.Get(), &clear_depth, false, saved.Get());
+  Check(graph::window.tracker->depth_source.image.copy == saved, "share one copy for this clear");
+  context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, clear_depth, 0);
+  const auto rescued = present(true, true);
+  Check(rescued && rescued->depth && rescued->depth_id == feed::internal::SurfaceId(depth.Get()),
+        "a saved segment survives retirement of another observer's candidate");
   // The application can clear the DSV and then draw the final picture
   // through a shader whose color inputs are not fully visible to the host.
   draw_view(Mode::PRECLEAR);
@@ -545,7 +728,7 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
         "an absent DSV cannot keep a previous pick alive as a current observation");
   draw_view(Mode::CONFLICT);
   graph::window.tracker->scene.trace.Record(late);
-  Check(!present(true, true), "a conflicting depth clear still discards the copy");
+  Check(present(true, true).has_value(), "the next clear does not relabel an earlier depth segment");
   for (const auto mode : {Mode::REVERSED, Mode::NORMAL}) {
     draw_view(mode);
     // A small, depth-only draw uses the fullscreen observer. The D3D11

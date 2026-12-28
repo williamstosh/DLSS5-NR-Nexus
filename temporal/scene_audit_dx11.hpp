@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -17,6 +18,7 @@
 #include <embed/scene_audit_decode.h>
 #include <embed/scene_audit_luma.h>
 #include <embed/scene_audit_motion.h>
+#include <embed/scene_depth_ms.h>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 #include "scene_camera_dx11.hpp"
@@ -66,7 +68,8 @@ class MotionAudit {
     std::array<float, 4> decode;
     UINT unused_blank_and_fill[2][4];
     float fill_tuning[4];
-    UINT unused_flow_and_camera[4][4];
+    UINT unused_flow[4];
+    float game_camera[3][4];
     UINT origins[4];
     std::array<UINT, 4> picture_rect;
     std::array<float, 4> picture_scale;
@@ -142,42 +145,77 @@ class MotionAudit {
   }
 
  public:
-  // A displayed, full-viewport DSV is already in application row order.
-  // Use the same reverse-Z kernel without compiling or running motion audit.
-  static bool DecodeDepth(ID3D11DeviceContext* context, discovery::DepthImage& image) noexcept {
-    if (!image.plane || !image.width || !image.height) return false;
-    if (image.decoded) return true;
+  // The game viewport can occupy part of a pooled allocation. Use its
+  // own dimensions independently of the resolution of the motion field.
+  static bool DecodeDepth(ID3D11DeviceContext* context, discovery::DepthImage& image,
+                          uint32_t width = 0, uint32_t height = 0,
+                          discovery::DepthSource::VertexCamera* vertex = nullptr, uint64_t sequence = 0) noexcept {
+    if (!width) width = image.active.width;
+    if (!height) height = image.active.height;
+    if (!image.plane || !width || !height) return false;
+    const bool resized = width != image.output_width || height != image.output_height;
+    if (image.decoded && !resized) return true;
+    image.decoded = false;
     ComPtr<ID3D11DeviceContext1> immediate;
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
     if (FAILED(context->QueryInterface(IID_PPV_ARGS(&immediate)))
         || !PrepareContext(device, image.state, image.constants)) return false;
-    if (!image.decode && FAILED(device->CreateComputeShader(__scene_audit_decode.data(), __scene_audit_decode.size(),
-                                                            nullptr, &image.decode))) return false;
-    if (!image.output) {
-      D3D11_TEXTURE2D_DESC desc{.Width = image.width, .Height = image.height, .MipLevels = 1, .ArraySize = 1,
+    const bool multisampled = image.samples.Count > 1;
+    if (!image.decode) {
+      const auto create = [&](const auto& bytes) {
+        return device->CreateComputeShader(bytes.data(), bytes.size(), nullptr, &image.decode);
+      };
+      if (FAILED(multisampled ? create(__scene_depth_ms) : create(__scene_audit_decode))) return false;
+    }
+    if (!image.output || resized) {
+      D3D11_TEXTURE2D_DESC desc{.Width = width, .Height = height, .MipLevels = 1, .ArraySize = 1,
                                 .Format = DXGI_FORMAT_R32_FLOAT, .SampleDesc = {1, 0},
                                 .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS};
       if (FAILED(device->CreateTexture2D(&desc, nullptr, image.normalized.ReleaseAndGetAddressOf()))
-          || FAILED(device->CreateUnorderedAccessView(image.normalized.Get(), nullptr, &image.output))) return false;
+          || FAILED(device->CreateUnorderedAccessView(image.normalized.Get(), nullptr,
+                                                       image.output.ReleaseAndGetAddressOf()))) return false;
+      image.output_width = width;
+      image.output_height = height;
     }
     Constants cb{};
-    cb.sizes = {image.width, image.height, image.width, image.height};
+    cb.sizes = {width, height, image.active.width, image.active.height};
+    cb.origins[0] = image.active.x;
+    cb.origins[1] = image.active.y;
     cb.modes[0] = 1;
     cb.flips[3] = scene_depth::RawInverted(image.reversed);
+    ID3D11UnorderedAccessView* writes[]{image.output.Get(), nullptr, nullptr};
+    UINT outputs = 1;
+    if (vertex && sequence) {
+      // Only this depth segment's VS mirror or completed copy can supply
+      // its pose. Never wait for Map and never borrow another frame's pose.
+      auto camera = image.camera;
+      if (!camera && image.sample.values && image.sample.Read(context, camera) == S_FALSE) vertex->looks.Relearn();
+      float transform[11];
+      if (vertex->history.Advance(camera, cb.flips[3] != 0, sequence, sequence - 1, transform)
+          && vertex->Prepare(device.Get(), width, height)) {
+        std::memcpy(cb.game_camera, transform, sizeof(transform));
+        cb.modes[0] = 2;
+        writes[1] = vertex->vectors.Get();
+        writes[2] = vertex->mask.Get();
+        outputs = 3;
+      }
+    }
     ComPtr<ID3DDeviceContextState> saved;
     immediate->SwapDeviceContextState(image.state.Get(), &saved);
     context->UpdateSubresource(image.constants.Get(), 0, nullptr, &cb, 0, 0);
     context->CSSetConstantBuffers(0, 1, image.constants.GetAddressOf());
-    context->CSSetShaderResources(0, 1, image.plane.GetAddressOf());
-    context->CSSetUnorderedAccessViews(0, 1, image.output.GetAddressOf(), nullptr);
+    const UINT plane_slot = multisampled ? 9 : 0;
+    context->CSSetShaderResources(plane_slot, 1, image.plane.GetAddressOf());
+    context->CSSetUnorderedAccessViews(0, outputs, writes, nullptr);
     context->CSSetShader(image.decode.Get(), nullptr, 0);
-    context->Dispatch((image.width + 7) / 8, (image.height + 7) / 8, 1);
+    context->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
     ID3D11ShaderResourceView* empty = nullptr;
-    ID3D11UnorderedAccessView* unused = nullptr;
-    context->CSSetShaderResources(0, 1, &empty);
-    context->CSSetUnorderedAccessViews(0, 1, &unused, nullptr);
+    ID3D11UnorderedAccessView* unused[3]{};
+    context->CSSetShaderResources(plane_slot, 1, &empty);
+    context->CSSetUnorderedAccessViews(0, outputs, unused, nullptr);
     immediate->SwapDeviceContextState(saved.Get(), nullptr);
+    if (vertex) vertex->published = outputs == 3 ? sequence : 0;
     image.decoded = true;
     return true;
   }

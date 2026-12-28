@@ -5,6 +5,8 @@
 #include <shared_mutex>
 #include <utility>
 
+#include "../bridge/host_shutdown.hpp"
+#include "../bridge/official_dx11/depth_events.hpp"
 #include "scene_inputs_dx11.hpp"
 #include "scene_constants_dx11.hpp"
 #include "scene_graph_dx11.hpp"
@@ -37,7 +39,7 @@ struct Observation {
   uint64_t scene_generation = 0, camera_device = 0;
   PassObserver observer = nullptr;
   ShaderFilter filter;
-  bool discover = false, tracing = false, reuse_views = false;
+  bool discover = false, tracing = false, reuse_views = false, discard = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t capture = 0;
 #endif
@@ -250,10 +252,11 @@ inline void CancelCapture() {
 }
 #endif
 
-inline void Reset(ID3D11DeviceContext* context = nullptr) {
+inline void Reset(ID3D11DeviceContext* context = nullptr, reshade::api::command_queue* queue = nullptr) {
   auto& state = internal::state;
   std::unique_lock lock(state.mutex);
   if (context != nullptr && state.context != context) return;
+  const bool detach = queue && state.current.discard;
   internal::active_draws.store(false, std::memory_order_release);
   internal::active_context.store(nullptr, std::memory_order_release);
   state.context = nullptr;
@@ -263,12 +266,15 @@ inline void Reset(ID3D11DeviceContext* context = nullptr) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   internal::InterruptCapture("source_reset");
 #endif
+  lock.unlock();
+  if (detach) bridge::official_dx11::Detach(queue);
 }
 
 // Seal before consumers read the current frame. OnPresent opens the next
 // interval only after the owner has resolved demand and higher-priority input.
 inline discovery::DisplayProof FinishGraph(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
-                                          uint32_t width, uint32_t height, ID3D11Texture2D* displayed) noexcept {
+                                          uint32_t width, uint32_t height, ID3D11Texture2D* displayed,
+                                          ID3D11Texture2D* available = nullptr) noexcept {
   if (!context || !displayed || !sequence || !epoch) return {};
   const auto& state = internal::state;
   std::lock_guard state_lock(internal::state.mutex);
@@ -279,18 +285,19 @@ inline discovery::DisplayProof FinishGraph(ID3D11DeviceContext* context, uint64_
   if (!graph.tracker) return {};
   const auto& frame = graph.tracker->frame;
   if (frame.sequence != sequence || frame.epoch != epoch || frame.width != width || frame.height != height) return {};
-  return graph.Finish(displayed);
+  return graph.Finish(displayed, available);
 }
 
 // Called at the end of an actual application frame. A generated image or a
 // repeat must not open another observation window.
 inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t width, uint32_t height,
                       bool observe, uint64_t epoch = 0, ID3D11Texture2D* displayed = nullptr, bool discover = false,
-                      MotionFamily family = MotionFamily::eNone, bool discover_depth = false, uint64_t camera_device = 0) {
+                      MotionFamily family = MotionFamily::eNone, bool discover_depth = false, uint64_t camera_device = 0,
+                      reshade::api::command_queue* queue = nullptr) {
   const auto generation = scene_feed::Generation();
   if (!scene_feed::Enabled() || context == nullptr || width == 0 || height == 0 || frame == UINT64_MAX
       || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
-    Reset(context);
+    Reset(context, queue);
     return;
   }
   auto& state = internal::state;
@@ -322,6 +329,11 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
   }
 #endif
   internal::constants.Begin(track_constants ? context : nullptr, keep_ranges);
+  // Bridge already owns its context callback. Only the in-process DX11
+  // path supplies a queue, and only while it needs missing scene depth.
+  next.discard = queue && next.discover && discover_depth;
+  const bool attach = next.discard && (!continuous || !state.current.discard);
+  const bool detach = queue && !next.discard && state.current.discard;
   state.current = next;
   state.index = 0;
   state.context = context;
@@ -334,6 +346,13 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
 #endif
   internal::active_draws.store(draws, std::memory_order_release);
   if (needed) internal::active_context.store(context, std::memory_order_release);
+  lock.unlock();
+  if (attach) {
+    // Missing pre-discard notifications cannot invalidate a live DSV.
+    bridge::official_dx11::Attach(reshade::internal::get_reshade_module_handle(), queue, discovery::OnDiscard);
+  } else if (detach) {
+    bridge::official_dx11::Detach(queue);
+  }
 }
 
 inline bool OnDraw(reshade::api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) noexcept {
@@ -413,25 +432,36 @@ inline bool OnIndirect(api::command_list* list, api::indirect_command type, api:
   Event(copy_resource, discovery::OnCopy)                                \
   Event(copy_texture_region, discovery::OnCopyRegion)                     \
   Event(resolve_texture_region, discovery::OnResolve)                     \
-  Event(clear_depth_stencil_view, discovery::OnClearDepth)                 \
   Event(clear_render_target_view, discovery::OnClearColor)                 \
   Event(clear_unordered_access_view_float, discovery::OnClearColor)       \
   Event(clear_unordered_access_view_uint, discovery::OnClearUint)         \
   Event(draw_or_dispatch_indirect, discovery::OnIndirect)                 \
   Event(execute_secondary_command_list, discovery::OnExecute)
 
-inline void InstallGraphEvents() {
+inline void InstallGraphEvents(decltype(&discovery::OnClearDepth) clear) {
+  reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(clear);
 #define NR_NEXUS_GRAPH_REGISTER(event, callback) reshade::register_event<reshade::addon_event::event>(&callback);
   NR_NEXUS_GRAPH_EVENTS(NR_NEXUS_GRAPH_REGISTER)
 #undef NR_NEXUS_GRAPH_REGISTER
 }
-inline void UninstallGraphEvents() {
+inline void UninstallGraphEvents(decltype(&discovery::OnClearDepth) clear) {
+  reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(clear);
 #define NR_NEXUS_GRAPH_UNREGISTER(event, callback) reshade::unregister_event<reshade::addon_event::event>(&callback);
   NR_NEXUS_GRAPH_EVENTS(NR_NEXUS_GRAPH_UNREGISTER)
 #undef NR_NEXUS_GRAPH_UNREGISTER
   discovery::Reset();
 }
 #undef NR_NEXUS_GRAPH_EVENTS
+
+inline void InstallGraphEvents() {
+  reshade::register_event<reshade::addon_event::destroy_command_queue>(bridge::official_dx11::Detach);
+  InstallGraphEvents(discovery::OnClearDepth);
+}
+inline void UninstallGraphEvents() {
+  if (!bridge::HostTerminating()) bridge::official_dx11::Shutdown();
+  reshade::unregister_event<reshade::addon_event::destroy_command_queue>(bridge::official_dx11::Detach);
+  UninstallGraphEvents(discovery::OnClearDepth);
+}
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 inline nlohmann::json GraphStatus() {

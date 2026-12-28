@@ -341,10 +341,10 @@ class Observer {
   camera_vs::Tally camera_draws_;
   std::unique_ptr<camera_vs::Looks11> looks_;
 
-  void CaptureCamera(SnapshotPlan& plan) noexcept {
+  void CaptureCamera(SnapshotPlan& plan, bool pre_clear = false) noexcept {
     plan.camera = camera.Pick(camera_draws_);
     if (looks_ && camera_draws_.width) {
-      plan.sample = looks_->Finish(camera, camera_draws_.width, camera_draws_.height, static_cast<bool>(plan.camera));
+      plan.sample = looks_->Finish(camera, camera_draws_.width, camera_draws_.height, static_cast<bool>(plan.camera), pre_clear);
     }
   }
 
@@ -680,7 +680,7 @@ class Observer {
           plan_.attempted = true;
           // Pin the matrix with the before-clear image. Later uploads may
           // reuse the same buffer. Two depth ranges have no single inverse.
-          if (sample_camera_ && !activity.partitioned) CaptureCamera(plan_);
+          if (sample_camera_ && !activity.partitioned) CaptureCamera(plan_, true);
           *copy = {plan_.capture, plan_.route, held_, std::move(texture_), std::move(plan_.image)};
         }
       }
@@ -1042,7 +1042,7 @@ inline Microsoft::WRL::ComPtr<ID3D11Texture2D> Retain(ID3D11DepthStencilView* vi
 }
 
 inline void ObserveView(api::command_list* list, api::resource_view view, const float* depth, uint32_t count,
-                        const api::rect* rects) noexcept {
+                        const api::rect* rects, Microsoft::WRL::ComPtr<ID3D11Texture2D>* saved = nullptr) noexcept {
   Receipt request;
   PendingCopy copy;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1065,6 +1065,7 @@ inline void ObserveView(api::command_list* list, api::resource_view view, const 
     // This callback still precedes the application's native depth clear.
     // Never hold the observer lock while issuing commands or releasing COM.
     auto image = copy.Run(list);
+    if (saved) *saved = image;
     Observe(device, list, [&](Observer& owner) { owner.Copied(copy, image); });
   }
   if (request.resource) {
@@ -1102,12 +1103,6 @@ inline void Pipeline(api::command_list* list, api::pipeline_stage stage, api::pi
     if (stage == api::pipeline_stage::all) owner.camera.Unbind();
     owner.DepthTest(state);
   });
-}
-
-inline bool Clear(api::command_list* list, api::resource_view view, const float* depth, const uint8_t*,
-                  uint32_t count, const api::rect* rects) noexcept {
-  if (depth && Observer::depth_users.load(std::memory_order_acquire)) ObserveView(list, view, depth, count, rects);
-  return false;
 }
 
 inline bool Draw(api::command_list* list, uint32_t count, uint32_t instances, uint32_t, uint32_t) noexcept {
@@ -1190,7 +1185,6 @@ inline void Events(bool install, [[maybe_unused]] bool dev_gpu_sample = false,
   NR_DEPTH_EVENT(bind_render_targets_and_depth_stencil, Bind)
   NR_DEPTH_EVENT(bind_viewports, Viewport)
   NR_DEPTH_EVENT(bind_pipeline, Pipeline)
-  NR_DEPTH_EVENT(clear_depth_stencil_view, Clear)
   NR_DEPTH_EVENT(draw, Draw)
   NR_DEPTH_EVENT(draw_indexed, Indexed)
   NR_DEPTH_EVENT(draw_or_dispatch_indirect, Indirect)
@@ -1210,6 +1204,18 @@ inline void Events(bool install, [[maybe_unused]] bool dev_gpu_sample = false,
     internal::recent = nullptr;
     removed.swap(internal::devices);
   }
+}
+
+// The shared pre-clear callback hands off the exact snapshot recorded in
+// this call, before either observer can move on to the next segment.
+inline Microsoft::WRL::ComPtr<ID3D11Texture2D> SnapshotClear(api::command_list* list, api::resource_view view,
+                                                          const float* depth, uint32_t count,
+                                                          const api::rect* rects) noexcept {
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> saved;
+  if (Observer::depth_users.load(std::memory_order_acquire)) {
+    internal::ObserveView(list, view, depth, count, rects, &saved);
+  }
+  return saved;
 }
 
 inline void Invalidate(api::command_queue* queue, ID3D11Resource* resource) noexcept {

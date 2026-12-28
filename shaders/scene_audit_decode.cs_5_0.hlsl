@@ -2,8 +2,8 @@
 // Adapted from MFG Unlocker, Copyright (c) 2026 Michael Robles.
 #include "../third_party/mfg-unlocker/source/native/scene_feed/shaders/compose.hlsl"
 #include "scene_audit_phase.hlsli"
+#include "scene_depth_camera.hlsli"
 
-RWTexture2D<uint> coverageOut : register(u2);
 groupshared uint nativeCount;
 
 // ComposeCS writes pixel displacements and optionally fills holes with a
@@ -31,7 +31,6 @@ void main(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
     }
   }
   if (modes.x != 0u && all(id.xy < sizes.xy)) {
-    float depth = SceneDepthAt(id.xy);
-    depthOut[id.xy] = (depth >= 0 && depth <= 1) ? (flips.w != 0u ? depth : 1.0 - depth) : 0;
+    StoreSceneDepth(id.xy, SceneDepthAt(id.xy));
   }
 }

@@ -1929,6 +1929,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             && hooks_enabled.load(std::memory_order_acquire) && Dx11NativeRoute() && D3D11OnlySession();
         bool discover = false;
         bool discover_depth = false;
+        bool discover_camera = false;
         auto motion_family = scene_feed::engine::Family::eNone;
         if (interested || stream.scene_observing || capture) {
           auto* context = reinterpret_cast<ID3D11DeviceContext*>(queue->get_native());
@@ -1936,7 +1937,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           if (discovery_changed && stream.scene_observing) {
             stream.scene_engine.Reset();
             sr::scene_dx11::Reset();
-            scene_feed::dx11::Reset(context);
+            scene_feed::dx11::Reset(context, queue);
             stream.scene_observing = false;
           }
           if (interested) {
@@ -1960,7 +1961,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             bool need_motion = takeover;
             bool need_depth = takeover;
             const auto complete = [&](PresentGuideSet::NrFields supplied) {
-              need_motion |= demand.WantsGameMotion() && !supplied.motion;
+              discover_camera |= demand.WantsGameMotion() && !supplied.motion;
+              need_motion |= discover_camera;
               need_depth |= !supplied.depth;
             };
             if (demand.nr) {
@@ -1982,6 +1984,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               complete(saved && saved->dx11_full_sr_output ? saved->Dx11NormalizedFields() : PresentGuideSet::NrFields{});
             }
             discover_depth = need_depth && !competing;
+            discover_camera &= discover_depth;
             if (stream.scene_observing) {
               auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,
                   application->region.width, application->region.height, reinterpret_cast<ID3D11Texture2D*>(color.handle));
@@ -1994,7 +1997,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                   ? sr::scene_dx11::Read(context, stream.application_sequence, output.generation, &committed, &continuous)
                   : std::nullopt;
               if (discover_depth && display != sr::scene_dx11::DisplayStatus::UNRELATED) {
-                sr::scene_dx11::CompleteDepth(context, proof, fields);
+                bool reconstructed = false;
+                sr::scene_dx11::CompleteDepth(context, proof, fields, nullptr, false, false,
+                                               discover_camera ? &reconstructed : nullptr);
+                continuous |= reconstructed;
               }
               while (display != sr::scene_dx11::DisplayStatus::UNRELATED) {
                 const auto receipt = sr::scene_dx11::Poll(context, output.generation);
@@ -2040,6 +2046,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             // A standalone depth winner has no verified temporal permutation.
             discover = inspect && (!stream.scene_fields || stream.scene_fields->layout || !stream.scene_fields->shader_generation);
             if (discover) motion_family = engine.VerifiedFamily();
+            // A verified temporal pass supplies its own fields. Independent
+            // depth has no shader generation and still needs the next pose.
+            if (stream.scene_fields && stream.scene_fields->shader_generation) discover_camera = false;
           } else if (stream.scene_observing) {
             sr::scene_dx11::Reset();
             stream.scene_engine.Reset();
@@ -2048,9 +2057,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           if (full && discovery_enabled && discovery_generation == scene_feed::Generation()) {
             scene_feed::dx11::OnPresent(context, stream.application_sequence, application->region.width,
                                         application->region.height, stream.scene_observing, output.generation,
-                                        reinterpret_cast<ID3D11Texture2D*>(color.handle), discover, motion_family, discover_depth);
+                                        reinterpret_cast<ID3D11Texture2D*>(color.handle), discover, motion_family, discover_depth,
+                                        discover_camera ? output.device : 0, queue);
           } else {
-            scene_feed::dx11::Reset(context);
+            scene_feed::dx11::Reset(context, queue);
           }
         }
       }

@@ -69,7 +69,19 @@ void CheckKnownPassContinuity(ID3D11Device* device, ID3D11DeviceContext* context
   const auto status = CaptureStatus();
   Check(status["error"] == "" && status["armed"] && status["captured"] == 3, "family hints do not interrupt capture");
 #endif
+  // Toggle in the middle of a still-armed interval, before OnPresent
+  // retires its graph. A clear must not capture the old segment.
+  auto& tracker = discovery::window.tracker;
+  Check(!!tracker && internal::constants.globals.count, "armed graph and constant mirror");
+  const auto edges = tracker->scene.trace.Size();
+  const auto next = internal::constants.globals.next;
   renodx::addons::dlss5::scene_feed::SetEnabled(false);
+  const auto& globals = taau.resources.globals;
+  internal::constants.Write(reinterpret_cast<uintptr_t>(device), reinterpret_cast<uintptr_t>(taau.globals.Get()),
+                            sizeof(globals), 0, UINT64_MAX, globals.data());
+  discovery::Transfer(context, taau.resources.outputs[0].Get(), nullptr, discovery::graph::Kind::Clear);
+  Check(next == internal::constants.globals.next && edges == tracker->scene.trace.Size(),
+        "disabled discovery cannot record writes before Present");
   renodx::addons::dlss5::scene_feed::SetEnabled(true);
   Check(!observe(true), "a new discovery generation must relearn the same bindings");
 #if defined(NR_NEXUS_DEV_CONTROL)

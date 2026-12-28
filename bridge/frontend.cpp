@@ -160,10 +160,25 @@ bool accepting = false;
 std::vector<api::swapchain*> active_chains;
 std::vector<api::device*> active_devices;
 
+bool ClearDepth11(api::command_list* list, api::resource_view view, const float* depth, const uint8_t*,
+                  uint32_t count, const api::rect* rects) noexcept {
+  if (!depth) return false;
+  auto saved = bridge::depth11::SnapshotClear(list, view, depth, count, rects);
+  auto* dsv = reinterpret_cast<ID3D11DepthStencilView*>(static_cast<uintptr_t>(view.handle));
+  namespace graph = bridge::scene11::feed::discovery;
+  graph::EndDepthSegment(graph::Current(list), dsv, count ? nullptr : depth, false, saved.Get());
+  return false;
+}
+
+void Discard11(api::command_queue* queue, ID3D11Resource* resource, ID3D11View* view) noexcept {
+  bridge::depth11::Invalidate(queue, resource);
+  bridge::scene11::feed::discovery::OnDiscard(queue, resource, view);
+}
+
 void InitDevice(api::device* device) {
   if (!device) return;
   if (device->get_api() == api::device_api::d3d11 && !scene11_installed.exchange(true)) {
-    bridge::scene11::Events(true);
+    bridge::scene11::Events(true, ClearDepth11);
     return;
   }
   if (device->get_api() == api::device_api::d3d12) return bridge::depth12::InitDevice();
@@ -528,24 +543,26 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               if (!sample.values || target.camera || scene.motion || !sink.RequestedCamera()) return;
               output->camera11 = sample;
             };
-            if (candidate) {
-              auto frame = writer->Record(channel, index, device, immediate, candidate, mode, demand);
+            // A decoded temporal input or a depth linked to this output wins
+            // over an unlinked attachment. A failed export can still use the
+            // other valid candidate without losing already recorded motion.
+            if (decoded && fields->depth) {
+              auto frame = writer->RecordNormalized(channel, index, device, immediate, fields->depth.Get(), fields->depth_id);
               if (frame.texture) {
-                frame.camera = candidate.camera;
-                sample_camera(frame, candidate.sample);
+                scene.has_depth = 1;
+                frame.camera = scene_interval.projection.camera;
+                frame.reversed = scene_interval.projection.reversed;
+                sample_camera(frame, scene_interval.projection.sample);
                 return frame;
               }
-              output->depth_transfer.Failed(channel.session->route.generation);
             }
-            if (!decoded || !fields->depth) return {};
-            auto frame = writer->RecordNormalized(channel, index, device, immediate, fields->depth.Get(), fields->depth_id);
-            scene.has_depth = frame.texture != 0;
+            if (!candidate) return {};
+            auto frame = writer->Record(channel, index, device, immediate, candidate, mode, demand);
             if (frame.texture) {
-              // The shared depth is already near-one. Reproject with the
-              // original DSV convention and the matrix from the copied draw.
-              frame.camera = scene_interval.projection.camera;
-              frame.reversed = scene_interval.projection.reversed;
-              sample_camera(frame, scene_interval.projection.sample);
+              frame.camera = candidate.camera;
+              sample_camera(frame, candidate.sample);
+            } else {
+              output->depth_transfer.Failed(channel.session->route.generation);
             }
             return frame;
           }, {}, [&](bridge::SceneProjection& projection) { output->ReadCamera11(immediate, &projection); });
@@ -644,7 +661,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
             // Calls made before the first attachment have no discard evidence.
             // Renew the request, but never consume that preceding interval.
             ++depth->missing;
-            observing = bridge::official_dx11::Attach(depth_host, queue, bridge::depth11::Invalidate);
+            observing = bridge::official_dx11::Attach(depth_host, queue, Discard11);
             if (!observing && !output->depth_retry) {
               reshade::log::message(Level::warning,
                   "NR-BRIDGE SourceDepthDX11 discard events unavailable, skipping game depth until attached");
@@ -662,8 +679,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         const bool discover = sink.RequestedScene();
         const auto fields = scene_interval.Take(displayed, window, state ? state->route.generation : 0,
             sink.CurrentSequence(), discover && sink.RequestedMotion(),
-            discover && !candidate && sink.RequestedDepth() != bridge::DepthDemand::NONE,
-            sink.RequestedCamera(), output->relearn_camera);
+            discover && sink.RequestedDepth() != bridge::DepthDemand::NONE,
+            sink.RequestedCamera(), output->relearn_camera, candidate.texture.Get());
         output->relearn_camera = false;
         accepted = submit_current(immediate, displayed, candidate, source_depth_dx11, fields ? &*fields : nullptr);
         if (!accepted) output->camera11 = {};
@@ -1026,7 +1043,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE host) 
     bridge::official_dx11::Shutdown();
     reshade::unregister_event<Event::destroy_command_queue>(bridge::official_dx11::Detach);
     depth_host = nullptr;
-    if (scene11_installed.exchange(false)) bridge::scene11::Events(false);
+    if (scene11_installed.exchange(false)) bridge::scene11::Events(false, ClearDepth11);
     bridge::depth12::Shutdown();
     if (bridge::depth11::enabled) bridge::depth11::Events(false);
     if (bridge::depth10::enabled) bridge::depth10::Events(false);
