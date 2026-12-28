@@ -2135,10 +2135,12 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--native-present-decision") == 0) {
     return run_edit_reuse_case(RunNativePresentDecisionTest);
   }
-  const bool video_only = argc == 2 && std::strcmp(argv[1], "--video-sr") == 0;
-  const bool hdr_only = argc == 2 && std::strcmp(argv[1], "--sdr-hdr") == 0;
+  const bool video_hardware = argc == 2 && std::strcmp(argv[1], "--video-sr-hardware") == 0;
+  const bool hdr_hardware = argc == 2 && std::strcmp(argv[1], "--sdr-hdr-hardware") == 0;
+  const bool video_only = video_hardware || (argc == 2 && std::strcmp(argv[1], "--video-sr") == 0);
+  const bool hdr_only = hdr_hardware || (argc == 2 && std::strcmp(argv[1], "--sdr-hdr") == 0);
   const bool trace_metadata_only = argc == 2 && std::strcmp(argv[1], "--trace-metadata") == 0;
-  const bool hardware = argc == 2 && std::strcmp(argv[1], "--native-full-hardware") == 0;
+  const bool hardware = video_hardware || hdr_hardware || (argc == 2 && std::strcmp(argv[1], "--native-full-hardware") == 0);
   const bool software = argc == 2 && std::strcmp(argv[1], "--native-full") == 0;
   if (argc != 1 && !trace_metadata_only && !video_only && !hdr_only && !hardware && !software) {
     std::cerr << "FAIL unavailable or unrecognized FG test case: " << argv[1] << '\n';
@@ -2224,9 +2226,9 @@ int main(int argc, char** argv) {
         }
       }
       if (hdr_only) {
-        std::cout << "PASS case=sdr-hdr evidence=WARP+MOCK\n";
+        std::cout << "PASS case=sdr-hdr evidence=" << (hardware ? "NATIVE_GPU+MOCK" : "WARP+MOCK") << '\n';
       } else {
-        std::cout << "PASS NVIDIA VSR color and delivery evidence=WARP+MOCK\n";
+        std::cout << "PASS NVIDIA VSR color and delivery evidence=" << (hardware ? "NATIVE_GPU+MOCK" : "WARP+MOCK") << '\n';
       }
       return 0;
     }

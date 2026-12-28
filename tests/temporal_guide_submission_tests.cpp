@@ -763,8 +763,9 @@ int wmain(int argc, wchar_t** argv) try {
   frontend_lease = std::make_shared<GuideFrontend>(7, 3);
   Check(!frontend_packet.HasCurrentFrontend(), "recycled handle and generation cannot revive an old packet");
   const bool nvof_case = argc == 5 && std::wstring_view(argv[1]) == L"--nvof-supplement";
-  if (!nvof_case && argc != 1 && (argc != 4 || std::wstring_view(argv[1]) != L"--resolved-depth")) {
-    std::cerr << "usage: temporal_guide_submission_tests [--resolved-depth <companion.dll> <guides.cso>"
+  const bool resolved_hardware = argc == 4 && std::wstring_view(argv[1]) == L"--resolved-depth-hardware";
+  if (!nvof_case && !resolved_hardware && argc != 1 && (argc != 4 || std::wstring_view(argv[1]) != L"--resolved-depth")) {
+    std::cerr << "usage: temporal_guide_submission_tests [--resolved-depth[-hardware] <companion.dll> <guides.cso>"
                  " | --nvof-supplement <companion.dll> <guides.cso> <nvof.cso>]\n";
     return 2;
   }
@@ -779,7 +780,8 @@ int wmain(int argc, wchar_t** argv) try {
   }
   if (argc == 1) CheckCompletedSourceRetirement();
   if (argc == 4 || nvof_case) {
-    d3d12_test::Gpu gpu(nvof_case);
+    d3d12_test::Gpu gpu(nvof_case || resolved_hardware);
+    const char* const evidence = resolved_hardware ? "NATIVE_GPU" : "WARP";
     std::ifstream shader_file(std::filesystem::path(argv[3]), std::ios::binary);
     const std::vector<uint8_t> shader((std::istreambuf_iterator<char>(shader_file)), {});
     Check(!shader.empty(), "read production guide shader");
@@ -991,7 +993,7 @@ int wmain(int argc, wchar_t** argv) try {
         }
       }
     }
-    std::cout << "PASS WARP requested and declined plane fallback on both guide exports, with native motion preserved\n";
+    std::cout << "PASS " << evidence << " requested and declined plane fallback on both guide exports, with native motion preserved\n";
 
     const auto create_native = reinterpret_cast<backend::CreateDx12Fn>(
         GetProcAddress(module.get(), "NexusTemporalCreateNativeGuidesDx12"));
@@ -1075,7 +1077,7 @@ int wmain(int argc, wchar_t** argv) try {
         }
       }
     }
-    std::cout << "PASS WARP native-only capture adaptation for D only, M only and both\n";
+    std::cout << "PASS " << evidence << " native-only capture adaptation for D only, M only and both\n";
 
     // Exercise the ordinary shared-guide entry with an estimated motion field,
     // a private depth input, both conventions and a return to the plane.
@@ -1127,7 +1129,7 @@ int wmain(int argc, wchar_t** argv) try {
                   && pixels[pixels.size() - 2] == 0 && pixels.back() == (reversed ? 0x30 : 0x3b),
               "the active rows turn exactly once, independently of Z");
       }
-      std::cout << "PASS WARP mirrored depth viewport and independent native motion\n";
+      std::cout << "PASS " << evidence << " mirrored depth viewport and independent native motion\n";
       api->record_scene_guides = reinterpret_cast<backend::RecordSceneGuidesDx12Fn>(
           GetProcAddress(module.get(), "NexusTemporalRecordSceneGuidesDx12"));
       Check(api->record_scene_guides != nullptr, "require the optional scene companion export for this test");
@@ -1285,7 +1287,7 @@ int wmain(int argc, wchar_t** argv) try {
               "the supplemental native pass reuses the shared recorder without restarting its estimator");
         Wait(read);
         Check(half(read_field(delivered.guides.motion), 0) == .03125f, "the shared turn reads the original t17");
-        std::cout << "PASS WARP UE4 packed velocity and raw-depth camera supplements preserve independent native fields\n";
+        std::cout << "PASS " << evidence << " UE4 packed velocity and raw-depth camera supplements preserve independent native fields\n";
       }
       for (const bool first_motion : {false, true}) {
         GuideSubmission producer;
@@ -1381,7 +1383,7 @@ int wmain(int argc, wchar_t** argv) try {
       Check(api->record_scene_compose_options && api->submit_scene_compose, "require Carrier mask-capable companion");
       CheckCarrierNormalization(gpu, create_info, color.Get(), native_motion.Get(), native_depth.Get(), read_field);
       backend::client::modules.current = saved;
-      std::cout << "PASS WARP same-source native guide completion and independent reader retirement\n";
+      std::cout << "PASS " << evidence << " same-source native guide completion and independent reader retirement\n";
     }
     {
       backend::OutputDx12 rejected;
@@ -1443,7 +1445,7 @@ int wmain(int argc, wchar_t** argv) try {
         Check(pixels[index] == 0 && pixels[index + 1] == high, "expected device Z, inverted Z or fallback plane");
       }
     }
-    std::cout << "PASS WARP ordinary normalized depth and estimated motion through the shared companion\n";
+    std::cout << "PASS " << evidence << " ordinary normalized depth and estimated motion through the shared companion\n";
 
     // No D3D12 device can allocate the requested analysis texture. Native guides must work
     // without it, and only a real request for motion estimation may use the standard grid.
@@ -1518,11 +1520,12 @@ int wmain(int argc, wchar_t** argv) try {
       resources->PopStorageFilter();
     }
     if (native_allocations) {
-      std::cout << "PASS WARP deferred flow resource creation, native and shared cold count=" << native_allocations << '\n';
+      std::cout << "PASS " << evidence << " deferred flow resource creation, native and shared cold count=" << native_allocations << '\n';
     } else {
       std::cout << "SKIP resource creation count: D3D12 debug allocation messages unavailable\n";
     }
-    std::cout << "PASS WARP native guides, deferred flow fallback and native recovery\n";
+    std::cout << "PASS " << evidence << " native guides, deferred flow fallback and native recovery\n";
+    if (resolved_hardware) return 0;  // The following queue tests use WARP.
   }
   d3d12_test::Gpu gpu;
   Probe observation{.outputs = {gpu.Texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST),

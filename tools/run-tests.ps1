@@ -15,7 +15,7 @@ param(
     [string]$PythonExecutable,
     [ValidateSet('Auto','Quick','Full','None')][string]$UiPreview = 'Auto',
     [ValidateSet('Auto','Off','On')][string]$DevControlMode = 'Auto',
-    [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','nr-evaluate-cadence','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','temporal-guides-native','sr-runtime-dx12','video-sr','sdr-hdr','video-runtime-dx12','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-reflex-shared-sleep','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','lifecycle-log-routing','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-renderer-source','native-mfg-ordering','private-streamline-retirement','trace-metadata','stage-chain','stage-resolution','foveated-stage-resolution','foveated-stage-hdr-relative','foveated-stage-hdr-scrgb','foveated-stage-hdr10','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','hdr-brightness-protection','hdr-brightness-protection-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','look-chain-exit','look-chain-exit-replay','look-chain-replay-capture','nr-edit-reuse-present-contracts','ordinary-scene-depth','ordinary-sr-guides','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','foveated-native-prefg','foveated-xefg-prefg','foveated-xefg-prefg-hdr10','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe','dlss-mfg-phase-probe','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')]
+    [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','nr-evaluate-cadence','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','temporal-guides-native','sr-runtime-dx12','video-sr','video-sr-hardware','sdr-hdr','sdr-hdr-hardware','video-runtime-dx12','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-reflex-shared-sleep','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','lifecycle-log-routing','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-renderer-source','native-mfg-ordering','private-streamline-retirement','trace-metadata','stage-chain','stage-resolution','foveated-stage-resolution','foveated-stage-hdr-relative','foveated-stage-hdr-scrgb','foveated-stage-hdr10','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','hdr-brightness-protection','hdr-brightness-protection-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','look-chain-exit','look-chain-exit-replay','look-chain-replay-capture','nr-edit-reuse-present-contracts','ordinary-scene-depth','ordinary-sr-guides','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','foveated-native-prefg','foveated-xefg-prefg','foveated-xefg-prefg-hdr10','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe','dlss-mfg-phase-probe','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')]
     [string[]]$NativeCase = @(),
     [ValidateSet('45','60')][string]$NativeNrCadenceHz = '60',
     [string]$LookChainReplayInput,
@@ -192,8 +192,14 @@ $sceneLiveSuites = @('scene-layers-dx12','scene-composition-dx12')
 $sceneSuites = $sceneLiveSuites + @($legacyScene.Keys) + @('scene-engine','scene-fsr2-dx12') + @($sources.Keys -clike 'scene-*-dx11') + $vulkanSceneSuites
 $macroSuites = $crossApiSuites + $sceneSuites + @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
 $isAllRequest = $Suite.Count -eq 1 -and $Suite[0] -ceq 'all'
-if ($SceneHardware -and ($SoftwareOnly -or @($Suite | Where-Object { $_ -notin $sceneLiveSuites }).Count)) {
-    throw '-SceneHardware requires explicitly selecting scene-composition-dx12 and/or scene-layers-dx12, without -SoftwareOnly.'
+if ($SceneHardware -and ($SoftwareOnly -or @($Suite | Where-Object { $_ -notin ($sceneLiveSuites + @('temporal-submission')) }).Count)) {
+    throw '-SceneHardware requires explicitly selecting scene-composition-dx12, scene-layers-dx12 or temporal-submission, without -SoftwareOnly.'
+}
+if ($SceneHardware -and $Suite -contains 'temporal-submission' -and !$TemporalCompanionPath -and !$BuildOnly) {
+    throw 'Native resolved depth requires the matching -TemporalCompanionPath and -ShaderIncludeDirectory.'
+}
+if ($SoftwareOnly -and @($NativeCase | Where-Object { $_ -in @('video-sr-hardware','sdr-hdr-hardware') }).Count) {
+    throw 'The selected HDR color/delivery cases require a hardware D3D12 device.'
 }
 if ($Suite -contains 'all') {
     $optIn = @('vulkan-look-accumulation','dx11-present-native') + $vulkanSceneSuites + $legacyNative
@@ -1185,15 +1191,12 @@ foreach ($item in $Suite) {
                 } else {
                     $timeout = if ($case -eq 'output-framerate-sdk') { 180000 } else { 45000 }
                     Invoke-TestProcess $exe $directory $case @("--$case") -TimeoutMilliseconds $timeout
-                    if ($case -eq 'video-sr') {
+                    if ($case -in @('video-sr','video-sr-hardware','sdr-hdr','sdr-hdr-hardware')) {
                         $lines = @(Get-Content -LiteralPath (Join-Path $directory "$case.stdout.log"))
-                        if (@($lines -ceq 'PASS NVIDIA VSR color and delivery evidence=WARP+MOCK').Count -ne 1) {
-                            throw 'Missing or ambiguous VSR color and delivery receipt.'
-                        }
-                    } elseif ($case -eq 'sdr-hdr') {
-                        $lines = @(Get-Content -LiteralPath (Join-Path $directory "$case.stdout.log"))
-                        if (@($lines -ceq 'PASS case=sdr-hdr evidence=WARP+MOCK').Count -ne 1) {
-                            throw 'Missing or ambiguous SDR to HDR delivery receipt.'
+                        $label = if ($case -like 'video-sr*') { 'PASS NVIDIA VSR color and delivery' } else { 'PASS case=sdr-hdr' }
+                        $evidence = if ($case -like '*-hardware') { 'NATIVE_GPU+MOCK' } else { 'WARP+MOCK' }
+                        if (@($lines -ceq "$label evidence=$evidence").Count -ne 1) {
+                            throw "Missing or ambiguous HDR/VSR receipt for $case."
                         }
                     }
                 }
@@ -1215,8 +1218,15 @@ foreach ($item in $Suite) {
                 }
             }
         } elseif ($item -eq 'temporal-submission' -and $TemporalCompanionPath) {
-            Invoke-TestProcess $exe $directory 'test'
-            Invoke-TestProcess $exe $directory 'resolved-depth' @('--resolved-depth', $TemporalCompanionPath, $temporalGuidesShader)
+            if (!$SceneHardware) { Invoke-TestProcess $exe $directory 'test' }
+            $resolvedCase = if ($SceneHardware) { 'resolved-depth-hardware' } else { 'resolved-depth' }
+            Invoke-TestProcess $exe $directory $resolvedCase @("--$resolvedCase", $TemporalCompanionPath, $temporalGuidesShader)
+            if ($SceneHardware) {
+                $lines = @(Get-Content -LiteralPath (Join-Path $directory "$resolvedCase.stdout.log"))
+                if (@($lines -ceq 'PASS NATIVE_GPU mirrored depth viewport and independent native motion').Count -ne 1) {
+                    throw 'Missing or ambiguous native resolved-depth receipt.'
+                }
+            }
             if ($NvofSupplement) {
                 $inputs = @($TemporalCompanionPath, $temporalGuidesShader, $nvofShader) | ForEach-Object { '"' + $_ + '"' }
                 Invoke-TestProcess $exe $directory 'nvof-supplement' (@('--nvof-supplement') + $inputs)
@@ -1343,8 +1353,10 @@ foreach ($item in $Suite) {
                 else { 'test', 'f5-mixed', 'control-mask', 'adaptive-fg-service', 'adaptive-inline', 'present-guide-models', 'late-bridge-ownership' }
             }
             'temporal-submission' {
-                'test'
-                if ($TemporalCompanionPath) { 'resolved-depth' }
+                if (!$SceneHardware) { 'test' }
+                if ($TemporalCompanionPath) {
+                    if ($SceneHardware) { 'resolved-depth-hardware' } else { 'resolved-depth' }
+                }
                 if ($NvofSupplement) { 'nvof-supplement' }
             }
             'scene-vulkan-estimator' { $vulkanEstimatorCases.Keys }
@@ -1391,7 +1403,7 @@ foreach ($item in $Suite) {
         $result.evidence = $legacyScene[$item].evidence
         if ($item -eq 'scene-legacy-dx9') { $result.vendor = $LegacyDx9Vendor.ToLowerInvariant() }
     }
-    if ($item -in $sceneLiveSuites) {
+    if ($item -in $sceneLiveSuites -or ($item -eq 'temporal-submission' -and $SceneHardware)) {
         $result.sceneHardware = [bool]$SceneHardware
         if ($result.run -eq 'passed') { $result.evidence = if ($SceneHardware) { 'NATIVE_GPU' } else { 'WARP' } }
     }

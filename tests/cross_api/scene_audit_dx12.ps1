@@ -4,7 +4,8 @@ param(
     [string]$RenodxRoot = (Join-Path $PSScriptRoot '../../.local/renodx'),
     [string]$ToolRoot = (Join-Path $PSScriptRoot '../../.local/shader-tools'),
     [string]$EmbedTool = (Join-Path $PSScriptRoot '../../build/Release/embed_file.exe'),
-    [switch]$DebugLayer
+    [switch]$DebugLayer,
+    [switch]$Hardware
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,7 +23,8 @@ $output = Initialize-TestOutput $OutputDirectory
 try {
     $env:TEMP = $env:TMP = $env:TMPDIR = $output
     Initialize-TestBuild
-    $inputs = [ordered]@{ mode='WARP'; debug=[bool]$DebugLayer }
+    $evidence = if ($Hardware) { 'NATIVE_GPU' } else { 'WARP' }
+    $inputs = [ordered]@{ mode=$evidence; debug=[bool]$DebugLayer }
     foreach ($file in 'bridge/scene_audit_dx12.hpp','tests/cross_api/scene_audit_dx12.cpp','shaders/scene_audit_phase.hlsli',
              'temporal/scene_motion_profile.hpp','shaders/scene_depth_camera.hlsli',
              'third_party/mfg-unlocker/source/native/scene_feed/live_policy.h',
@@ -37,17 +39,19 @@ try {
     Register-TestCompilerOutput $output $obj $exe
     Register-TestDisposable $output $exe 'fixture'
     $flags = @('/nologo','/std:c++20','/EHsc','/permissive-','/W4','/WX','/utf-8','/O2','/MT','/DNDEBUG',
-        '/Zc:__cplusplus','/DUNICODE','/D_UNICODE','/DNOMINMAX','/DNR_NEXUS_TEST_WARP_ONLY',
+        '/Zc:__cplusplus','/DUNICODE','/D_UNICODE','/DNOMINMAX',
         '/external:W0','/external:anglebrackets',"/I$output","/I$root","/external:I$hostSrc","/external:I$hostSrc/addons/dlss5")
+    if (!$Hardware) { $flags += '/DNR_NEXUS_TEST_WARP_ONLY' }
     & cl.exe @flags (Join-Path $PSScriptRoot 'scene_audit_dx12.cpp') "/Fo$obj" "/Fe$exe" /link /INCREMENTAL:NO d3d12.lib dxgi.lib dxguid.lib
     if ($LASTEXITCODE) { throw 'Carrier motion audit compilation failed.' }
     $inputs.binary = (Get-FileHash -LiteralPath $exe).Hash
     $inputs | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $output 'inputs.json') -Encoding utf8NoBOM
     $arguments = @()
     if ($DebugLayer) { $arguments += '--debug' }
+    if ($Hardware) { $arguments += '--hardware' }
     $lines = @(Invoke-TestProcess -Executable $exe -Directory $output -Name 'audit' -Arguments $arguments)
     foreach ($format in 'RG16F','RG32F','RGBA16_SNORM') {
-        if (!($lines -match "^WARP BridgeMotion raw=$format ")) { throw "Missing $format readback." }
+        if (!($lines -match "^$evidence BridgeMotion raw=$format ")) { throw "Missing $format readback." }
     }
     $lines | Write-Host
     $outcome = 'Passed'

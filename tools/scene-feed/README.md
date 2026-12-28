@@ -103,6 +103,18 @@ other filter kernels and conflicting phase evidence cannot establish an independ
 The motion test covers the empty-red camera region. The game-written velocity encoding remains
 a hypothesis until it has separate evidence.
 
+### Hardware HDR and depth-row checks
+
+From the repository root, use the existing test runner with the matching shader include directory and companion DLL from the candidate build. Set `$out` to this run's project temporary directory.
+
+```powershell
+./tools/run-tests.ps1 -Suite fg-native -NativeCase video-sr-hardware,sdr-hdr-hardware -OutputDirectory "$out/hdr"
+./tools/run-tests.ps1 -Suite temporal-submission -SceneHardware -TemporalCompanionPath $companion -ShaderIncludeDirectory $includes -OutputDirectory "$out/rows"
+./tests/cross_api/scene_audit_dx12.ps1 -Hardware -OutputDirectory "$out/audit"
+```
+
+The HDR cases report `NATIVE_GPU+MOCK`: actual shader/color checks and mocked SDK delivery. The two depth cases report `NATIVE_GPU` and check decoded row orientation, independent Z convention and motion. Default WARP cases remain unchanged. These tests are not game or display validation.
+
 ### D3D11 and D3D12 resource census
 
 Use a DEV candidate with the census recorder and the [protected runner](../game-test/README.md).
@@ -238,6 +250,12 @@ TAAU 的场景色、深度、速度及抖动按有效渲染尺寸计算，历史
 `ue4-native-gaussian5-camera/1` 固定实际着色器、绑定及尺寸。与上一帧运动、仅抖动、忽略抖动和反向抖动分别对照，
 每项至少要有两对能区分的样本，误差改善中位数至少 5%。历史色还应更符合前一帧的无抖动变换（`history_lag`）。
 短窗口、历史缺失、其他滤波器及相位矛盾均无法通过独立验证。相机评估限于红通道为零的区域，游戏写入的速度编码仍需另证。
+
+### 物理 GPU HDR 与深度行序验证
+
+使用[硬件测试入口](#hardware-hdr-and-depth-row-checks)及候选构建匹配的着色器和 companion DLL。
+HDR 输出 `NATIVE_GPU+MOCK`，区分实际 GPU 像素处理与模拟 SDK 交付；两个深度入口输出 `NATIVE_GPU`，
+检查解码行序、独立 Z 方向与运动数据。原 WARP 入口不变，这些用例不代替实机和送显验收。
 
 ### D3D11 与 D3D12 资源普查
 

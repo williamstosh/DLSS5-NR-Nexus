@@ -22,7 +22,7 @@ using DirectX::PackedVector::XMConvertFloatToHalf;
 using DirectX::PackedVector::XMConvertHalfToFloat;
 constexpr UINT WIDTH = 640, HEIGHT = 360;
 
-void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
+void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, const char* evidence, bool unity = false) {
   const bool half = format == DXGI_FORMAT_R16G16_FLOAT;
   const bool marker = format == DXGI_FORMAT_R16G16_UNORM;
   const bool snorm = format == DXGI_FORMAT_R16G16B16A16_SNORM;
@@ -163,7 +163,7 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
     Check(output->GetDesc().Format == DXGI_FORMAT_R16G16_FLOAT && output->GetDesc().Width == WIDTH,
           "decoded Carrier plane");
     verify(output);
-    std::printf("WARP BridgeMotion raw=%s active=%ux%u pairs=%u ratio=%.6f pixels=%u\n",
+    std::printf("%s BridgeMotion raw=%s active=%ux%u pairs=%u ratio=%.6f pixels=%u\n", evidence,
                 marker ? "RG16_UNORM" : half ? "RG16F" : snorm ? "RGBA16_SNORM" : rgba ? "RGBA16F" : "RG32F",
                 width, height, audit.Pairs(), audit.BestRatio(), width * height);
   }
@@ -284,7 +284,7 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
     }
     Check(key == 101 && rejected == policy::kRejectAuditPairs + 1 && !audit.TakeRejection(key, rejected),
           "rejection did not identify its input exactly once");
-    std::printf("WARP BridgeMotion rotation=opposite-sign normalized=both late-rejection=original\n");
+    std::printf("%s BridgeMotion rotation=opposite-sign normalized=both late-rejection=original\n", evidence);
     audit = {};
     std::swap(velocity, alternate);
     bridge::MotionAlternates12 fields{.motion = {alternate.Get(), 102, format, WIDTH, HEIGHT}};
@@ -377,13 +377,13 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
     Check(!audit.HasPending() && audit.DepthRows(203).flipped, "stable rows avoid a continuous readback");
     audit.Discontinuity();
     Check(audit.DepthRows(203).source == policy::FlipSource::eNone, "new generation forgets retired rows");
-    std::printf("WARP BridgeMotion dual=1 motion=promoted depth=edges-only rows=upright+mirrored\n");
+    std::printf("%s BridgeMotion dual=1 motion=promoted depth=edges-only rows=upright+mirrored\n", evidence);
   }
 }
 // Upstream live_compose_warp_test.cpp: a follower agrees with still
 // and disagrees with the moving camera. Neither a whole-image proof nor
 // treating X == 0 as an Unreal marker could recover these vertical vectors.
-void CheckMovers(d3d12_test::Gpu& gpu) {
+void CheckMovers(d3d12_test::Gpu& gpu, const char* evidence) {
   namespace backend = renodx::addons::dlss5::temporal_backend;
   auto color = gpu.Texture(WIDTH, HEIGHT);
   auto motion = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R16G16_FLOAT);
@@ -490,26 +490,33 @@ void CheckMovers(d3d12_test::Gpu& gpu) {
     if (n > 1) Check(audit.CollectPending(gpu.serial), "audit pair completed");
     Check(audit.Pairs() == (n >= 4 ? 1u : 0u), "camera movement belongs only to its own pair");
   }
-  std::printf("WARP BridgeMotion movers=proven watch=1 vertical=preserved depth=offset neutral=one-moving-pair\n");
+  std::printf("%s BridgeMotion movers=proven watch=1 vertical=preserved depth=offset neutral=one-moving-pair\n", evidence);
 }
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
-    const bool debug = argc == 2 && std::string_view(argv[1]) == "--debug";
+    bool debug = false, hardware = false;
+    for (int i = 1; i < argc; ++i) {
+      const std::string_view option(argv[i]);
+      if (option == "--debug" && !debug) debug = true;
+      else if (option == "--hardware" && !hardware) hardware = true;
+      else throw std::runtime_error("Usage: fixture [--debug] [--hardware]");
+    }
+    const char* const evidence = hardware ? "NATIVE_GPU" : "WARP";
     if (debug) {
       Microsoft::WRL::ComPtr<ID3D12Debug> layer;
       Check(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&layer))), "D3D12 debug layer");
       layer->EnableDebugLayer();
     }
-    d3d12_test::Gpu gpu(false, WIDTH, HEIGHT);
-    CheckMovers(gpu);
-    Exercise(gpu, DXGI_FORMAT_R16G16_FLOAT);
-    Exercise(gpu, DXGI_FORMAT_R16G16_FLOAT, true);
-    Exercise(gpu, DXGI_FORMAT_R32G32_FLOAT);
-    Exercise(gpu, DXGI_FORMAT_R16G16_UNORM);
-    Exercise(gpu, DXGI_FORMAT_R16G16B16A16_SNORM);
-    Exercise(gpu, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    d3d12_test::Gpu gpu(hardware, WIDTH, HEIGHT);
+    CheckMovers(gpu, evidence);
+    Exercise(gpu, DXGI_FORMAT_R16G16_FLOAT, evidence);
+    Exercise(gpu, DXGI_FORMAT_R16G16_FLOAT, evidence, true);
+    Exercise(gpu, DXGI_FORMAT_R32G32_FLOAT, evidence);
+    Exercise(gpu, DXGI_FORMAT_R16G16_UNORM, evidence);
+    Exercise(gpu, DXGI_FORMAT_R16G16B16A16_SNORM, evidence);
+    Exercise(gpu, DXGI_FORMAT_R16G16B16A16_FLOAT, evidence);
     if (debug) {
       Microsoft::WRL::ComPtr<ID3D12InfoQueue> messages;
       Check(SUCCEEDED(gpu.device.As(&messages)), "D3D12 message queue");
