@@ -461,7 +461,8 @@ class Output final : public temporal_backend::VideoOutputDx12 {
               bridge::SceneDelivery* scene = nullptr;
               bridge::CurrentDepth({source->generation, source->sequence, source->display_epoch}, &scene);
               if (scene) {
-                scene->raster_requested = true;
+                const auto* facts = bridge::CurrentSceneFacts(scene->depth.key);
+                scene->raster_requested = !bridge::ResolveCarrierPhase(scene->fields, facts).game;
                 if (scene->screen.Ratio()) scene->screen.selection |= bridge::ScreenRequest::DELIVERED;
               }
             }

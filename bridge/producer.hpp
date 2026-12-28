@@ -781,7 +781,9 @@ class Producer {
       fields.height = route_.height;
       fields.jitter_u = raster[0];
       fields.jitter_v = raster[1];
-      fields.jitter_known = 1;
+      // The WSI fills a nonzero raster only for an actual shifted draw.
+      // Its explicitly observed still view carries a valid zero instead.
+      fields.jitter_known = raster[0] || raster[1] ? 2 : 1;
     }
     return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed, camera), 0, fields, candidate,
                 0, Other(slot, facts));

@@ -4248,7 +4248,7 @@ inline bool PrepareIndependentWindow(
     frame->color_version = source.application_attempt;
     frame->source_time_ns = stream.application_time_ns;
     frame->frame_time_ms = stream.application_interval_ms;
-    frame->discontinuity = stream.temporal_game_reset;
+    frame->discontinuity = stream.temporal_game_reset || (!game_input && stream.carrier_depth12.Reset());
     frame->nr_edited = stream.temporal_delivery.edited;
     apply_video_edit();
     const auto& media = stream.temporal_media_source;
@@ -4317,7 +4317,7 @@ inline bool PrepareIndependentWindow(
     BindTemporalWindowBase(&stream, frame);
     frame->source_time_ns = stream.application_time_ns;
     frame->frame_time_ms = stream.application_interval_ms;
-    frame->discontinuity = stream.temporal_game_reset || !pair.continuous;
+    frame->discontinuity = stream.temporal_game_reset || !pair.continuous || (!game_input && stream.carrier_depth12.Reset());
     frame->media.identified = stream.temporal_media_source.associated;
     apply_video_edit();
     frame->enabled = true;

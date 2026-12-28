@@ -151,18 +151,22 @@ class PresentSr {
     Raster raster{};
     if (scene_feed::Enabled()) {
       bridge::SceneDelivery* scene = nullptr;
-      bridge::CurrentDepth({identity->generation, identity->sequence, identity->display_epoch}, &scene);
-      if (scene && scene->fields.jitter_known == 2) {
-        raster = {guides.source_generation, guides.source_sequence, {scene->fields.jitter_u, scene->fields.jitter_v}};
+      const bridge::DepthKey key{identity->generation, identity->sequence, identity->display_epoch};
+      bridge::CurrentDepth(key, &scene);
+      const auto phase = scene ? bridge::ResolveCarrierPhase(scene->fields, bridge::CurrentSceneFacts(key)) : bridge::CarrierPhase{};
+      if (phase.known && (phase.shifted || !observation.measured_jitter)) {
         observation.measured_jitter = true;
-        input.viewport_shifted = true;
         input.jitter = native_dlaa::FrameJitterDx12::MEASURED;
-        input.jitter_x = raster.uv[0] * observation.input_width;
-        input.jitter_y = raster.uv[1] * observation.input_height;
+        input.jitter_x = scene->fields.jitter_u * observation.input_width;
+        input.jitter_y = scene->fields.jitter_v * observation.input_height;
+      }
+      if (phase.shifted) {
+        raster = {guides.source_generation, guides.source_sequence, {scene->fields.jitter_u, scene->fields.jitter_v}};
+        input.viewport_shifted = true;
         // Camera gather reads raw raster flow. Only the local SR preparation
         // converts it to the game's unjittered UV convention. A supplied M
         // (including reconstruction) already follows that convention.
-        if (delivery->motion_source != temporal_backend::MotionSourceDx12::NATIVE
+        if (!reset && !delivery->reset && delivery->motion_source != temporal_backend::MotionSourceDx12::NATIVE
             && raster_history_.generation == raster.generation && raster_history_.sequence + 1 == raster.sequence) {
           input.raster_delta = {raster.uv[0] - raster_history_.uv[0], raster.uv[1] - raster_history_.uv[1]};
         }

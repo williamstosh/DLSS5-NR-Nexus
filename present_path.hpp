@@ -895,6 +895,7 @@ enum class PresentSrChoice : uint8_t { OFF, UNSUPPORTED_RATIO, GAME_SR, COLOR_UN
 struct CarrierDepth12 {
   bridge::DepthKey key, previous_source;
   uint64_t previous_base = 0;
+  bool source_reset = false;
   bridge::CameraHistory cameras;
   std::optional<temporal_backend::SceneMotionDx12> motion;
   std::optional<std::array<float, 16>> clip_to_previous;
@@ -909,6 +910,8 @@ struct CarrierDepth12 {
     if (!offer || !offer->Request(source, chain, color, queue, device, width, height,
                                   renodx::utils::directx::SameNativeObject)) return false;
     key = current;
+    const auto* facts = scene && scene_feed::Enabled() ? bridge::CurrentSceneFacts(key) : nullptr;
+    source_reset = facts && facts->reset;
     motion.reset();
     clip_to_previous.reset();
     if (scene) {
@@ -918,22 +921,23 @@ struct CarrierDepth12 {
       scene->motion_requested = pair != nullptr;
     }
     if (scene && pair) {
-      const auto reference = pair->continuous ? pair->previous.source.sequence : 0;
+      const auto reference = pair->continuous && !source_reset ? pair->previous.source.sequence : 0;
+      const auto game_reference = scene->fields.reference ? scene->fields.reference : facts ? facts->reference : 0;
       const auto prior = std::exchange(previous_source, current);
       const auto prior_base = std::exchange(previous_base, pair->current.source.sequence);
       // A source velocity points to a particular base. Carrier can skip
       // posted frames. Absolute camera history still spans the actual pair.
       const bool follows = reference && prior_base == reference && prior.generation == current.generation;
-      const bool skipped = follows && scene->fields.reference && prior.sequence != scene->fields.reference;
+      const bool skipped = follows && game_reference && prior.sequence != game_reference;
       scene->have_motion = scene->motion && !skipped;
       scene->camera_requested = true;
       temporal_backend::SceneMotionDx12 next{};
       if (cameras.Advance(scene->camera, offer->history.reversed != 0, pair->current.source.sequence,
-                          pair->continuous ? pair->previous.source.sequence : 0, next.camera)) {
+                          reference, next.camera)) {
         motion = next;
       }
       if (scene->fields.camera_known && follows && prior.display_epoch == current.display_epoch
-          && prior.sequence == scene->fields.reference) {
+          && prior.sequence == game_reference) {
         if (scene->have_motion) {
           clip_to_previous = scene->fields.clip_to_previous;
         } else if (scene->have_depth && scene->fields.has_depth && scene_feed::Enabled()
@@ -950,6 +954,8 @@ struct CarrierDepth12 {
     }
     return true;
   }
+
+  bool Reset() const noexcept { return key.sequence && source_reset && scene_feed::Enabled(); }
 
   const temporal_backend::SceneMotionDx12* Motion(bool selected) const {
     return selected && motion && scene_feed::Enabled() ? &*motion : nullptr;
@@ -11230,6 +11236,7 @@ inline void RunPresentPath(
   }
   target.temporal_native_motion = (game_pair && !target.scene_force_flow) || native_motion_present
       || (sl_guides && sl_guides->motion.texture) || target.scene_motion == SceneSource::DISCOVERED;
+  if (present_temporal_source && !target.temporal_native_motion && stream.carrier_depth12.Reset()) target.temporal_reset = true;
   target.temporal_native_depth = game_pair || native_depth_present || (sl_guides && sl_guides->depth.texture) || scene_depth;
   target.temporal_native_depth_source = game_pair ? stream.standalone_guides.native_depth_source
       : (native_depth_present ? guides->native_depth_source

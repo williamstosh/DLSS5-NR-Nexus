@@ -6,6 +6,7 @@
 #include <dxgi1_6.h>
 
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <type_traits>
 #include <utility>
@@ -158,6 +159,21 @@ struct SceneDeliverySample {
   SceneSupplement facts;
 };
 static_assert(std::is_standard_layout_v<SceneDeliverySample> && offsetof(SceneDeliverySample, delivery) == 0);
+
+struct CarrierPhase {
+  bool known = false, shifted = false, game = false;
+};
+
+// Declaration prevents adding a second raster offset but cannot supply a
+// missing value. A mixed raster has no single phase for the whole picture.
+inline CarrierPhase ResolveCarrierPhase(const SceneFrame& fields, const SceneSupplement* facts) noexcept {
+  const bool measured = fields.jitter_known || (facts && facts->jitter_known);
+  const bool known = measured && !(facts && facts->jitter_mixed)
+      && std::isfinite(fields.jitter_u) && std::isfinite(fields.jitter_v);
+  const bool shifted = fields.jitter_known == 2;
+  return {.known = known, .shifted = known && shifted,
+          .game = (facts && facts->jitter_declared) || (known && !shifted && (fields.jitter_u || fields.jitter_v))};
+}
 
 using QueryDepthDelivery = DepthDelivery*(WINAPI*)(uint32_t, const DepthKey*) noexcept;
 

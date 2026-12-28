@@ -197,6 +197,20 @@ int main() {
     sample.facts = {.reference = 44, .bottom_up = true, .jitter_known = true, .reset = true};
     const DepthScope scope(sample);
     SceneDelivery* scene = nullptr;
+    const auto phase = [&] { return ResolveCarrierPhase(sample.delivery.scene.fields, CurrentSceneFacts(key)); };
+    Check(phase().known && !phase().shifted, "known zero phase without a raster offset");
+    sample.facts.jitter_known = false;
+    sample.facts.jitter_declared = true;
+    Check(phase().game && !phase().known, "a declaration protects the game but does not fabricate a measured phase");
+    sample.facts.jitter_declared = false;
+    auto& fields = sample.delivery.scene.fields;
+    fields.jitter_known = 2;
+    fields.jitter_u = .0001f;
+    Check(phase().known && phase().shifted && !phase().game, "Nexus raster is not a game jitter declaration");
+    sample.facts.jitter_mixed = true;
+    Check(!phase().known && !phase().shifted, "a mixed raster has no whole-frame offset");
+    fields.jitter_known = 1;
+    Check(ResolveCarrierPhase(fields, nullptr).game, "old measured game phase remains available");
     Check(CurrentSceneFacts(key) == &sample.facts && CurrentSceneEx(key) == &sample.delivery
               && CurrentDepth(key, &scene) == &sample.delivery.scene.depth && scene == &sample.delivery.scene
               && CurrentDepth(key) == &scene->depth, "new source facts preserve every existing delivery prefix");

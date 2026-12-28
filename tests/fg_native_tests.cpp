@@ -23,9 +23,11 @@
 namespace carrier_test = renodx::addons::dlss5::bridge;
 static thread_local carrier_test::DepthDelivery* current_carrier_offer = nullptr;
 static thread_local carrier_test::SceneDelivery* current_carrier_scene = nullptr;
+static thread_local carrier_test::SceneDeliverySample* current_carrier_sample = nullptr;
 extern "C" __declspec(dllexport) carrier_test::DepthDelivery* WINAPI NexusQueryCarrierDepthV1(
     uint32_t size, const carrier_test::DepthKey* key) noexcept {
   if (!current_carrier_offer || !key || *key != current_carrier_offer->key) return nullptr;
+  if (size == sizeof(carrier_test::SceneDeliverySample) && current_carrier_sample) return &current_carrier_sample->delivery.scene.depth;
   if (size == sizeof(carrier_test::SceneDelivery) && current_carrier_scene) return &current_carrier_scene->depth;
   return size == sizeof(carrier_test::DepthDelivery) ? current_carrier_offer : nullptr;
 }
@@ -7696,13 +7698,14 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         const auto& identity = backend::standalone_xefg_camera::VirtualCamera::VIEW;
         auto transform = identity;
         transform[8] = .25f;
-        const auto resolve_clip = [&](uint64_t prior_sequence, bool motion_ready = true) {
+        const auto resolve_clip = [&](uint64_t prior_sequence, bool motion_ready = true, bool cut = false) {
           auto& carrier = window.carrier_depth12;
           carrier.previous_source = {9, prior_sequence, 3};
           carrier.previous_base = pair.previous.source.sequence;
           carrier_test::SourceIdentity id{.generation = 9, .sequence = 23, .display_epoch = 3,
               .publisher_thread = GetCurrentThreadId()};
-          carrier_test::SceneDelivery incoming{};
+          carrier_test::SceneDeliverySample sample{};
+          auto& incoming = sample.delivery.scene;
           incoming.motion = motion_ready ? motion.Get() : nullptr;
           incoming.fields = {.reference = 22, .width = width, .height = height,
               .kind = carrier_test::MotionKind::RECONSTRUCTED, .camera_known = 1, .has_depth = 1,
@@ -7710,17 +7713,39 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           incoming.depth = {.key = {9, 23, 3}, .application = gpu.queue.Get(), .application_color = application_color.Get(),
               .queue = gpu.queue.Get(), .device = gpu.device.Get(), .image = input.Get(), .history = early.carrier_depth,
               .width = width, .height = height};
+          if (!motion_ready) {
+            // New publishers can identify the reference even when only D
+            // was available. The older motion-bearing prefix remains usable.
+            incoming.fields.reference = 0;
+            sample.facts = {.reference = 22, .reversed_known = true, .bottom_up = true, .jitter_known = true, .reset = cut};
+            current_carrier_sample = &sample;
+          }
           current_carrier_scene = &incoming;
           current_carrier_offer = &incoming.depth;
           const bool accepted = carrier.Request(id, gpu.queue.Get(), application_color.Get(), gpu.queue.Get(),
                                                 gpu.device.Get(), width, height, &pair);
+          if (cut) {
+            backend::FrameDx12 bound{};
+            bound.native_depth_inverted = false;
+            backend::client::GuideSubmission::NativeStates states;
+            Check(carrier.Reset() && states.BindCarrier(&incoming.depth, bound, &incoming)
+                      && bound.reset && !bound.native_motion && bound.native_depth == input.Get()
+                      && bound.native_depth_inverted && bound.native_jitter_known && !bound.native_jitter_u && !bound.native_jitter_v,
+                  "a cut preserves current near-one Carrier D and known zero phase, without reusing camera motion");
+            backend::FrameDx12 sdk{.native_motion = motion.Get(), .native_jitter_known = true, .native_jitter_u = .125f};
+            backend::client::GuideSubmission::NativeStates mixed;
+            Check(mixed.BindCarrier(&incoming.depth, sdk, &incoming) && !sdk.reset
+                      && sdk.native_motion == motion.Get() && sdk.native_depth == input.Get() && sdk.native_jitter_u == .125f,
+                  "the SDK keeps its own phase and continuity when only Carrier D is added");
+          }
+          current_carrier_sample = nullptr;
           current_carrier_scene = nullptr;
           current_carrier_offer = nullptr;
           Check(accepted && incoming.have_motion == (motion_ready && prior_sequence == 22),
                 "Carrier distinguishes the exact source reference from a skipped game frame");
           if (!motion_ready) {
             const auto* camera = carrier.Motion(true);
-            Check(incoming.have_depth && (prior_sequence == 22 ? camera && camera->camera[2] == .25f : !camera),
+            Check(incoming.have_depth && (prior_sequence == 22 && !cut ? camera && camera->camera[2] == .25f : !camera),
                   "the exported UE depth retains its relative transform only for the referenced base");
           }
           const auto inputs = resolve();
@@ -7731,7 +7756,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         const bool old_scene = scene::Enabled();
         scene::SetEnabled(true);
         backend::standalone_xefg::streamline::Frame sl_frame{};
-        Check(resolve_clip(22, false) == transform && !resolve_clip(21, false),
+        Check(!resolve_clip(22, false, true) && resolve_clip(22, false) == transform && !resolve_clip(21, false),
               "a missing velocity texture leaves a matched clip transform available to NR, SR and FG");
         sl_frame.clip_to_previous = resolve_clip(22);
         sl::float4x4 unit{};

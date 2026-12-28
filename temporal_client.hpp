@@ -721,11 +721,16 @@ struct GuideSubmission {
     bool BindCarrier(bridge::DepthDelivery* view, FrameDx12& frame, bridge::SceneDelivery* incoming = nullptr,
                      bool need_motion = true, bool need_depth = true) {
       if (!view || view->reading || view->value) return false;
+      const auto* facts = incoming && scene_feed::Enabled() ? bridge::CurrentSceneFacts(view->key) : nullptr;
+      // A source cut breaks the link to the previous Carrier colour.
+      // The current D stays readable and an SDK vector keeps its own reset.
+      if (facts && facts->reset && !frame.native_motion) frame.reset = true;
       const bool take_motion = need_motion && !frame.native_motion && !frame.reset && incoming && incoming->have_motion;
       const bool take_depth = need_depth && !frame.native_depth && view->image && (!incoming || incoming->have_depth);
       // The phase belongs to this source frame even when no imported plane
       // was consumable. Keep any existing SDK phase unless M itself changed.
-      if (incoming && incoming->fields.jitter_known && (take_motion || !frame.native_jitter_known)) {
+      if (incoming && (take_motion || !frame.native_jitter_known)
+          && bridge::ResolveCarrierPhase(incoming->fields, facts).known) {
         frame.native_jitter_known = true;
         frame.native_jitter_u = incoming->fields.jitter_u;
         frame.native_jitter_v = incoming->fields.jitter_v;
