@@ -354,6 +354,87 @@ void Compose(bool hardware) {
   for (int step = 0; step < 4; ++step) record(step, false, 1, step == 0, false, step == 3);
   for (int step = 0; step < 4; ++step) record(step, true, 2, false, false, step == 3);
   record(4, false, 2, false, false, false);  // Disable in place, without a generation or source reset.
+
+  // A current R8 audit is usable independently of D. The picture solve
+  // supplies holes, while game and reconstructed pixels retain their UVs.
+  auto decoded = gpu.Texture(kWidth, kHeight, DXGI_FORMAT_R16G16_FLOAT);
+  auto coverage = gpu.Texture(kWidth, kHeight, DXGI_FORMAT_R8_UINT);
+  auto decoded_transfer = gpu.CreateTextureTransfer(decoded.Get());
+  auto coverage_transfer = gpu.CreateTextureTransfer(coverage.Get());
+  const uint32_t covered_uv = DirectX::PackedVector::XMConvertFloatToHalf(1.f / 8.f);
+  std::vector<uint32_t> current_uv(color.size());
+  std::vector<uint8_t> covered(color.size());
+  for (UINT y = 0; y < kHeight; ++y) {
+    for (UINT x = 0; x < kWidth / 2; ++x) {
+      covered[y * kWidth + x] = x < kWidth / 4 ? 2 : 1;
+      current_uv[y * kWidth + x] = x < kWidth / 4 ? covered_uv : 0;
+    }
+  }
+  Upload(gpu, decoded.Get(), decoded_transfer, current_uv);
+  Upload(gpu, coverage.Get(), coverage_transfer, covered);
+  const backend::SparseMotionDx12 masked{.packed = coverage.Get(), .format = DXGI_FORMAT_R8_UINT,
+      .width = kWidth, .height = kHeight, .empty = backend::SparseMotionDx12::Empty::COVERAGE_R8};
+  backend::dx12::SceneComposer mixed;
+  const auto masked_picture = [&](int step, bool reset, bool enabled) {
+    for (UINT y = 0; y < kHeight; ++y) {
+      for (UINT x = 0; x < kWidth; ++x) {
+        color[y * kWidth + x] = 0xFF000000u
+            | (uint32_t(Shade(int(x) - kMoves[y / (kHeight / 3)] * step, int(y))) * 0x010101u);
+      }
+    }
+    Upload(gpu, image.Get(), color_transfer, color);
+    backend::FrameDx12 input{.commands = gpu.list.Get(), .color = image.Get(), .color_state = kRead,
+        .source_generation = 1, .source_sequence = ++sequence, .reset = reset, .native_motion = decoded.Get()};
+    backend::SceneCompositionDx12 result;
+    const auto flags = enabled ? backend::SCENE_COMPOSE_PICTURE_LAYERS : 0u;
+    const bool recorded = mixed.Record(gpu.device.Get(), input, nullptr, 7, &result, &masked, {}, nullptr, flags);
+    Check(recorded == enabled, "no-depth layered request reaches the upstream picture-only route");
+    const bool bound = recorded && result.Bind(input);
+    Check(!input.native_depth && bound == (enabled && !reset && step > 0), "preserve independent D and picture history");
+    const auto receipt = mixed.TakeVelocity(input);
+    Check(receipt.original == decoded.Get() && receipt.coverage == coverage.Get()
+              && receipt.width == kWidth && receipt.height == kHeight
+              && receipt.composed == (bound ? result.motion : nullptr),
+          "masked normalization retains the original UV and coverage alongside the picture fill");
+    Check(!mixed.IsPictureInput(input), "a hybrid masked field must not be classified as pure picture motion");
+    TextureTransfer holes{};
+    if (step == 3 && enabled) {
+      Check(bound && result.with_vectors && !result.decoded_only && result.layered && result.width == kWidth
+                && result.height == kHeight && input.motion_to_uv_x == 1.f / kWidth,
+            "actual picture layers bind as hole fill, not as a replacement for audited M");
+      holes = gpu.CreateTextureTransfer(result.motion);
+      gpu.Transition(result.motion, kRead, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(result.motion, holes);
+      gpu.Transition(result.motion, D3D12_RESOURCE_STATE_COPY_SOURCE, kRead);
+      gpu.Transition(decoded.Get(), kRead, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(decoded.Get(), decoded_transfer);
+      gpu.Transition(decoded.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kRead);
+      gpu.Transition(coverage.Get(), kRead, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(coverage.Get(), coverage_transfer);
+      gpu.Transition(coverage.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kRead);
+    }
+    gpu.Transition(image.Get(), kRead, D3D12_RESOURCE_STATE_COMMON);
+    gpu.Submit();
+    if (recorded) {
+      mixed.Submitted(gpu.queue.Get());
+      gpu.Submit();
+    }
+    if (step == 3 && enabled) {
+      const auto picture_pixels = gpu.ReadTexture(holes);
+      for (const UINT y : {64u, 192u, 320u}) {
+        CheckMotion(picture_pixels, 448, y, -float(kMoves[y / (kHeight / 3)]), 0.f);
+      }
+      const auto raw_pixels = gpu.ReadTexture(decoded_transfer);
+      Check(raw_pixels.size() == current_uv.size() * sizeof(uint32_t)
+                && !std::memcmp(raw_pixels.data(), current_uv.data(), raw_pixels.size()),
+            "native stationary and moving UVs are unmodified even when the picture disagrees");
+      Check(gpu.ReadTexture(coverage_transfer) == covered, "the same real R8 remains available for mode 5");
+    }
+  };
+  for (int step = 0; step < 4; ++step) masked_picture(step, step == 0, true);
+  masked_picture(4, false, false);
+  masked_picture(0, true, true);
+
   record(0, false, 2, true, false, false, true);
   record(1, false, 2, false, false, false, true);
   record(2, false, 2, false, true, true);

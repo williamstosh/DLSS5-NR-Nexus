@@ -364,11 +364,16 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
                .empty = SparseMotionDx12::Empty::XY_ZERO};
     sparse = &decoded;
   }
+  static const policy::Settings defaults;
+  static const policy::Settings with_layers{.pictureLayers = true};
+  const auto& settings = options ? *options : (flags & SCENE_COMPOSE_PICTURE_LAYERS) ? with_layers : defaults;
   auto capture = Capture(frame, scene, sparse, flags);
   if (capture.depthFresh) capture.depthKey = source.observed_depth;
-  // Leave the existing packed-vector/retained-depth reader in charge when
-  // the view cannot be expressed as an upstream capture.
-  if ((scene || sparse) && (!capture.depth || (frame.native_motion && !capture.velocity))) return false;
+  // Only the already decoded, covered source can combine a picture-only
+  // fit with real M without asking the upstream solver to invent scene depth.
+  const bool masked_picture = masked_.coverage && !frame.native_depth && settings.pictureLayers;
+  // Leave packed vectors and other unrepresentable views with their original reader.
+  if ((scene || sparse) && !masked_picture && (!capture.depth || (frame.native_motion && !capture.velocity))) return false;
   if (!state_) {
     try {
       auto state = std::make_shared<State>();
@@ -397,9 +402,6 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   } else {
     state.schedule.Collect(state.engine, current.sequence);
   }
-  static const policy::Settings defaults;
-  static const policy::Settings with_layers{.pictureLayers = true};
-  const auto& settings = options ? *options : (flags & SCENE_COMPOSE_PICTURE_LAYERS) ? with_layers : defaults;
   feed::compose::Inputs inputs;
   inputs.scene = &capture;
   inputs.depthFlipped = capture.depth && current.mirrored;
@@ -444,12 +446,15 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   // A sparse audit already has a decoded texture in its original grid.
   const bool decoded_only = product.sceneMotion && !product.cameraSolved;
   const bool already_decoded = decoded_only && sparse && frame.native_motion;
+  const bool picture_fill = masked_picture && product.pictureMotion;
   if ((product.sceneMotion || product.pictureMotion) && !frame.reset && !already_decoded) {
     *output = {.motion = product.motion, .width = product.width, .height = product.height,
-               .with_vectors = product.sceneMotion, .fitted = product.pictureFit, .layered = layered,
+               .with_vectors = product.sceneMotion || picture_fill, .fitted = product.pictureFit, .layered = layered,
                .decoded_only = decoded_only};
-    if (product.pictureMotion) state.pending_picture = product.motion;
-    if (masked_.coverage && product.sceneMotion) masked_.composed = product.motion;
+    // The guide recorder uses the original UV where R8 declares a sample
+    // and this fit only for holes. It is not a replaceable pure-picture field.
+    if (product.pictureMotion && !picture_fill) state.pending_picture = product.motion;
+    if (masked_.coverage && (product.sceneMotion || picture_fill)) masked_.composed = product.motion;
   }
   output->camera_resting = capture.gameCameraKnown && !inputs.gameCamera;
   return true;
