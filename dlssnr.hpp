@@ -178,6 +178,7 @@
 #include "temporal/nvidia_pre_ada_admission.hpp"
 #include "temporal/standalone_vfg_async_window.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"
+#include "temporal/fsr_prepare_depth_dx12.hpp"
 #include "temporal/standalone_dlss_mfg.hpp"
 #include "temporal/xefg_streamline_provider.hpp"
 #include "temporal/game_xefg_recording_dx12.hpp"

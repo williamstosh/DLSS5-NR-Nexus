@@ -3560,6 +3560,11 @@ inline bool FillTemporalWindowFrame(
     frame->depth = (guides.depth_ready ? guides.depth : nullptr);
     frame->motion_scale_x = static_cast<float>(guides.width);
     frame->motion_scale_y = static_cast<float>(guides.height);
+    if (!standalone_xefg) {
+      const auto phase = temporal_backend::fsr_prepare::JitterPixels(delivery.raster_jitter_uv, guides.width, guides.height);
+      frame->jitter_x = phase[0];
+      frame->jitter_y = phase[1];
+    }
     frame->enabled = standalone_xefg || frame->frame_time_ms > 0.f;
   }
   return frame->enabled || observed_media;

@@ -963,6 +963,7 @@ int Run(bool hardware, bool brightness_only = false) {
         delivery.guides.motion = mv.Get();
         delivery.guides.depth = z.Get();
         delivery.guides.motion_ready = delivery.guides.depth_ready = true;
+        delivery.raster_jitter_uv = std::array{.25f / width, -.375f / height};
         backend::WindowFrameDx12 input{.final_color = color.Get(),
             .color_state = D3D12_RESOURCE_STATE_COMMON, .producer_fence = delivery.fence.Get(),
             .producer_value = delivery.value, .enabled = false};
@@ -971,6 +972,9 @@ int Run(bool hardware, bool brightness_only = false) {
                   && input.source_epoch == stream.temporal_epoch && input.source_sequence == attempt
                   && input.color_version == 1 && input.motion == mv.Get() && input.depth == z.Get(),
               "the independent input carries exact source identity and full native guides with edited B");
+        Check(std::abs(input.jitter_x - .25f) < .00001f && std::abs(input.jitter_y + .375f) < .00001f
+                  && backend::fsr_prepare::JitterPixels({}, width, height) == std::array{0.f, 0.f},
+              "the current FSR Prepare raster receives real phase and unavailable phase has a zero fallback");
         Check(SUCCEEDED(gpu.queue->Wait(input.producer_fence, input.producer_value)),
               "mock independent consumer orders its first read after the genuine color writer");
         gpu.Transition(input.final_color, input.color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -61,6 +62,7 @@ struct EstimateReceipt {
   bool native_motion = false, native_depth = false;
   EstimatedMotionReceipt dlaa;
   DepthUse depth;
+  std::optional<std::array<float, 2>> raster_jitter_uv;
 };
 
 struct EstimatorSlot {
@@ -763,6 +765,10 @@ struct Estimator {
     }
     receipt.native_motion = native_motion && receipt.dx12.motion_ready && receipt.motion_source == MotionSourceDx12::NATIVE;
     receipt.native_depth = depth_source == DepthSource::NATIVE;
+    if (receipt.native_motion && input.native_jitter_known
+        && std::isfinite(input.native_jitter_u) && std::isfinite(input.native_jitter_v)) {
+      receipt.raster_jitter_uv = std::array{input.native_jitter_u, input.native_jitter_v};
+    }
     // Video and independent FG consume these textures on the same D3D12
     // queue. No import or extra wait is needed on the game's graphics queue.
     if (!import_guides) return receipt;

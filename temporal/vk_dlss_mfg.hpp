@@ -65,6 +65,9 @@ class VulkanMfg {
       output.motion = data->motion;
       output.motion_scale_x = static_cast<float>(data->width);
       output.motion_scale_y = static_cast<float>(data->height);
+      const auto phase = temporal_backend::fsr_prepare::JitterPixels(guides.raster_jitter_uv, data->width, data->height);
+      output.jitter_x = phase[0];
+      output.jitter_y = phase[1];
       output.inverted_depth = true;
       output.media = {.identified = source.media_identified, .observed_timing = source.media_base_due_qpc <= 0,
                       .base_due_qpc = source.media_base_due_qpc, .clock = source.media_clock};
