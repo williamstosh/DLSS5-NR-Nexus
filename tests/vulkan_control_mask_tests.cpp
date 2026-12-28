@@ -3889,10 +3889,12 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           if (fg_only || xess) {
             if (fg_only) command_list.barrier(1, &depth.image, &sampled, &storage);
             SubmitAndWait(context);
+            if (xess) addon::vk::ForgetCommandList(&command_list);
             begin_frame();
-            const auto& states = addon::vk::Shadow(&command_list)->image_states;
-            Check(!states.contains(depth.image.handle) && !states.contains(motion.image.handle),
-                  "the game prepared both SDK inputs in a previous recording");
+            const auto* shadow = static_cast<reshade::api::command_list&>(command_list).get_private_data<addon::vk::ComputeShadow>();
+            Check(xess ? !shadow : shadow && !shadow->image_states.contains(depth.image.handle)
+                                       && !shadow->image_states.contains(motion.image.handle),
+                  "inputs prepared earlier can be the first SDK use of a fresh command list");
           }
           auto alias = inputs;
           alias.depth.image = alias.motion.image = vk_test::ApiHandle(fallback.output.image);

@@ -575,7 +575,6 @@ inline uint32_t RecordNativePresentGuides(
   }
   if (list == nullptr || api == nullptr) return 0;
   const auto* shadow = list->get_private_data<ComputeShadow>();
-  if (shadow == nullptr && !observe_sr) return 0;
   const auto native = reinterpret_cast<VkDevice>(api->get_native());
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto diagnose_depth = [&](bool has_owner) {
@@ -651,7 +650,9 @@ inline uint32_t RecordNativePresentGuides(
       || (feature.declared_output_width != 0 && feature.declared_output_width != extent.width)
       || (feature.declared_output_height != 0 && feature.declared_output_height != extent.height)) return 0;
 
-  const bool want_fields = sr_success && target.copy_guides && demand.Any() && shadow != nullptr;
+  // Inputs prepared on another recording can be the first use of this
+  // command list. The snapshot checks known layouts and SDK view access.
+  const bool want_fields = sr_success && target.copy_guides && demand.Any();
   const auto barrier = want_fields ? reinterpret_cast<PFN_vkCmdPipelineBarrier>(
       owner->device.device_proc(native, "vkCmdPipelineBarrier")) : nullptr;
   const auto copy = want_fields ? reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(

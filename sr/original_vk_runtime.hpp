@@ -122,7 +122,8 @@ inline provider_activity::FinishVk PrepareOriginalGuides(const FrameVk& frame, c
   }
   if (!list || list->get_device()->get_native() != reinterpret_cast<uint64_t>(frame.device)) return {};
   auto* api = list->get_device();
-  const auto* shadow = list->get_private_data<owner::ComputeShadow>();
+  // The SDK may supply the first layout on a newly begun command list.
+  const auto* shadow = owner::Shadow(list);
   if (!shadow) return {};
   front::OriginalCall current{commands, static_cast<uint32_t>(call.runtime)};
   front::active_call = &current;
