@@ -379,7 +379,6 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
   PresentGuideSet* selected = nullptr;
   PresentGuideSet* ordered = nullptr;
   bool ordered_ambiguous = false;
-  bool saw_intermediate = false;
   for (auto& candidate : present_guide_sets) {
     const bool ordered_candidate = d3d11 && !dlaa_source && candidate.dx11_ordered_sr_output;
     const bool ordered_dx12 = !d3d11 && !dlaa_source && !candidate.native_copy_tail.sealed
@@ -398,13 +397,9 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
       if (candidate.dx12_direct_nr_guides && candidate.sr_recording && candidate.sr_recording->submitted.load()) return nullptr;
       continue;
     }
-    if (ordered_dx12) {
-      if (!ordinary && (candidate.output_width != stream.temporal_source.pair.current.region.width
-          || candidate.output_height != stream.temporal_source.pair.current.region.height)) continue;
-      if (saw_intermediate) ordered_ambiguous = true;
-      saw_intermediate = true;
-    }
     if (!candidate.CurrentSrSource()) continue;
+    if (ordered_dx12 && !ordinary && (candidate.output_width != stream.temporal_source.pair.current.region.width
+        || candidate.output_height != stream.temporal_source.pair.current.region.height)) continue;
     if (d3d11) {
       if (candidate.sr_context != queue) continue;
       if (ordered_candidate) {
@@ -444,7 +439,10 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
       const auto producer = queue_completions.find(native_queue);
       if (producer == queue_completions.end() || fence.fence != producer->second.fence) continue;
       if (ordered_dx12) {
-        ordered = &candidate;
+        // A superseded private copy is not another view. Compare only
+        // current SR outputs whose readers actually reached this queue.
+        if (ordered && ordered->sr_source != candidate.sr_source) ordered_ambiguous = true;
+        else if (!ordered || ordered->serial < candidate.serial) ordered = &candidate;
         continue;
       }
     }

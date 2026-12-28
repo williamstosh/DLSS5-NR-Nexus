@@ -556,8 +556,8 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     Check(candidate != std::end(native::present_guide_sets) && candidate->serial > before
               && candidate->source_handle == source && candidate->dx12_guide_read,
           "ordinary SR prepares an exact private packet on the application Direct list");
-    const auto packet = candidate->dx12_guide_read;
-    const auto serial = candidate->serial;
+    auto packet = candidate->dx12_guide_read;
+    auto serial = candidate->serial;
     const auto output_owner = candidate->dx12_ordered_sr_output;
     const auto foreign = reinterpret_cast<uintptr_t>(&turn);
     if (turn == SameQueueTurn::OTHER_OUTPUT) {
@@ -598,12 +598,16 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
       Check(packet->forwarded_with_receipt.load() && packet->producer_queue.Get() == gpu.queue.Get(),
             "the private read actually follows one application Direct submission");
       if (turn == SameQueueTurn::TWO_EVALUATES) {
-        // A second SR before Present is a conflict even across two completed lists.
-        // Do not require the observer to mint two packets for one recording.
+        // The game updates the same view again before presenting it.
         reopen();
         gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
         capture_sr(gpu.list.Get(), Inputs::PAIR);
         submit();
+        const auto last = std::ranges::max_element(native::present_guide_sets, {}, &native::PresentGuideSet::serial);
+        Check(last->serial > serial && last->dx12_guide_read && last->dx12_guide_read->forwarded_with_receipt.load(),
+              "the second evaluation submitted its own current private inputs");
+        packet = last->dx12_guide_read;
+        serial = last->serial;
       }
     }
     if (turn == SameQueueTurn::CURRENT) {
@@ -628,13 +632,13 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
       native::independent_fg_enabled.store(0);
     }
     const bool expected = auto_tag || turn == SameQueueTurn::CURRENT || turn == SameQueueTurn::FULL_CLEAR
-        || turn == SameQueueTurn::OTHER_OUTPUT
+        || turn == SameQueueTurn::OTHER_OUTPUT || turn == SameQueueTurn::TWO_EVALUATES
         || turn == SameQueueTurn::SDK_NO_MARKER || turn == SameQueueTurn::BOUND_VIEW || turn == SameQueueTurn::POST_PROCESS;
     const auto plan = scene::Read(stream.application_output).plan;
     Check((stream.consumed_serial == serial) == expected
               && (nr_motion == packet->motion.Get()) == expected && (nr_depth == packet->depth.Get()) == expected
               && plan.native_motion == expected && plan.native_depth == expected,
-          "ordinary NR binds the current pair only for a sole unopposed same-queue SR submission");
+          "ordinary NR binds the current pair from the latest unopposed same-queue SR submission");
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto& edge = stream.present_work.nr_reader;
     Check(edge.single_view_submit == expected && (!expected || (edge.selected == serial && edge.picked
