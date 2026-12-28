@@ -141,22 +141,31 @@ class DepthSource {
   }
 
   uint64_t Finish(ID3D11DeviceContext* context, const depth_policy::DepthUse* uses, size_t count,
-                  uint64_t displayed_depth, bool incomplete) noexcept {
+                  uint64_t displayed_depth, bool incomplete, uint64_t isolated_depth = 0) noexcept {
     // CloseStats uses the graph as a preference for the depth picker. An
     // opaque post-process can hide the color path after a valid DSV copy.
     const bool predicted = turns_.Turns() && selected_ && picker_.Main();
     const auto turn = turns_.Update(uses, count, displayed_depth);
     const bool on_turn = predicted && turn;
     const auto main = on_turn ? picker_.Main() : picker_.Update(uses, count, displayed_depth);
-    const auto picked = on_turn ? selected_ : main;
-    const auto depth = incomplete && !displayed_depth ? picked : displayed_depth;
+    const auto direct = displayed_depth ? displayed_depth : isolated_depth;
+    const auto picked = direct ? direct : (on_turn ? selected_ : main);
+    const auto depth = direct || incomplete ? picked : 0;
     // The picker retains the last target through gaps. Only a live
     // alternative should keep the discovery window out of cooldown.
     following = depth && selected_ != depth && std::any_of(uses, uses + count, [depth](const auto& use) {
       return use.key == depth;
     });
-    expected_ = turn ? turn : main;
-    if (segments_.EndSegment(true)) copied_ = selected_ && selected_ == depth && CopyDepth(context);
+    expected_ = turn ? turn : (direct ? direct : main);
+    // The draw threshold ranks likely scene targets. A live, directly
+    // identified depth can also come from one instanced geometry draw.
+    bool capture = segments_.EndSegment(true);
+    if (!capture && direct && selected_ == direct) {
+      capture = std::any_of(uses, uses + count, [direct](const auto& use) {
+        return use.key == direct && use.draws < depth_policy::kMinSceneDraws;
+      });
+    }
+    if (capture) copied_ = selected_ && selected_ == depth && CopyDepth(context);
     segments_.EndFrame();
     source_.Reset();
     owner = context;

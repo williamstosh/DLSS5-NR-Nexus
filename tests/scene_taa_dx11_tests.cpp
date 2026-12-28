@@ -308,14 +308,16 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
         && after.depth_deliveries == baseline.depth_deliveries + 6, "independent depth did not evaluate SR");
 
   namespace bridge = renodx::addons::dlss5::bridge::scene11;
-  const auto present = [&](bool motion, bool need_depth, [[maybe_unused]] uint32_t draws = graph::policy::kMinSceneDraws) {
+  const auto present = [&](bool motion, bool need_depth, [[maybe_unused]] uint32_t draws = graph::policy::kMinSceneDraws,
+                           [[maybe_unused]] bool isolated = false) {
     bridge::Interval frame(context, color.Get());
     auto fields = frame.Take(color.Get(), nullptr, EPOCH, ++sequence, motion, need_depth);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (fields) {
       const auto& trace = frame.trace;
       Check(trace.observation && trace.matched && trace.depth.picked && trace.depth.copied
-            && (trace.depth.visible || std::string_view(trace.reason) == "unreadable_pass")
+            && (isolated ? !trace.depth.visible && trace.depth.targets == 1
+                         : trace.depth.visible || std::string_view(trace.reason) == "unreadable_pass")
             && !trace.depth.invalid && trace.depth.draws == draws,
             "Bridge D diagnostic describes the completed interval");
     }
@@ -323,6 +325,61 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     return fields;
   };
   Check(!present(false, true), "arm depth-only Bridge observation");
+  // CPU-uploaded color and a separate depth pass, as in the DX11 source
+  // fixture. The application may unbind the DSV before Present.
+  const std::vector<uint32_t> pixels(WIDTH * HEIGHT, 0xff002244u);
+  const auto upload = [&] { context->UpdateSubresource(color.Get(), 0, nullptr, pixels.data(), WIDTH * 4, 0); };
+  const auto single = [&](ID3D11DepthStencilView* view, ID3D11RenderTargetView* rtv = nullptr) {
+    ComPtr<ID3D11Resource> resource;
+    view->GetResource(&resource);
+    const float far_depth = 1.f;
+    graph::Transfer(context, resource.Get(), nullptr, graph::graph::Kind::Clear, &far_depth);
+    context->ClearDepthStencilView(view, D3D11_CLEAR_DEPTH, far_depth, 0);
+    context->OMSetRenderTargets(rtv ? 1u : 0u, rtv ? &rtv : nullptr, view);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->PSSetShader(rtv ? pixel.Get() : nullptr, nullptr, 0);
+    const D3D11_VIEWPORT viewport{.Width = float(WIDTH), .Height = float(HEIGHT), .MaxDepth = 1};
+    context->RSSetViewports(1, &viewport);
+    graph::window.dirty.store(graph::Window::ALL);
+    graph::GeometryDraw(context);
+    context->DrawInstanced(3, 2, 0, 0);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    context->PSSetShader(pixel.Get(), nullptr, 0);
+  };
+  upload();
+  single(dsv.Get());
+  const auto isolated = present(true, true, 1, true);
+  Check(isolated && isolated->depth && !isolated->motion && isolated->frame.sequence == sequence
+        && isolated->depth_id == feed::internal::SurfaceId(depth.Get()), "single independent depth draw");
+  context->CopyResource(staging.Get(), isolated->depth.Get());
+  D3D11_MAPPED_SUBRESOURCE result{};
+  Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &result)), "read single depth draw");
+  const float near_one = *static_cast<const float*>(result.pData);
+  context->Unmap(staging.Get(), 0);
+  Check(near_one == .75f, "single depth draw uses the current near-one value");
+  upload();
+  Check(!present(true, true), "a color-only interval has no previous depth");
+  single(dsv.Get());
+  const float clear_depth = 1.f;
+  graph::Transfer(context, depth.Get(), nullptr, graph::graph::Kind::Clear, &clear_depth);
+  context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, clear_depth, 0);
+  Check(!present(true, true), "a cleared sparse segment has no live depth at Present");
+  single(dsv.Get(), target.Get());
+  Check(present(true, true, 1).has_value(), "one draw linked to the displayed output");
+  ComPtr<ID3D11RenderTargetView> secondary;
+  Check(SUCCEEDED(device->CreateRenderTargetView(other.Get(), nullptr, &secondary)), "secondary output view");
+  upload();
+  single(dsv.Get(), secondary.Get());
+  Check(!present(true, true), "a draw into another output is not a standalone DSV");
+  ComPtr<ID3D11Texture2D> another;
+  ComPtr<ID3D11DepthStencilView> alternate;
+  depth->GetDesc(&desc);
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &another))
+        && SUCCEEDED(device->CreateDepthStencilView(another.Get(), nullptr, &alternate)), "secondary depth");
+  upload();
+  single(dsv.Get());
+  single(alternate.Get());
+  Check(!present(true, true), "a previous pick cannot disambiguate two independent depth draws");
   draw_view(Mode::NORMAL);
   const auto delivered = present(true, true);
   Check(delivered && delivered->depth && !delivered->motion && delivered->frame.sequence == sequence

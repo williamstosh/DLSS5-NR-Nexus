@@ -34,7 +34,7 @@ struct Use {
   uint32_t width = 0, height = 0;
   bool depth = false, conflicting = false;
   policy::DepthDirection direction;
-  bool unclear = false;
+  bool unclear = false, live_depth = false, with_color = false;
   graph::Id partner = 0;
   policy::DepthUse attachment;
 
@@ -59,6 +59,7 @@ struct Geometry {
   Surface depth;
   D3D11_VIEWPORT viewport{};
   std::optional<bool> depth_reversed;
+  bool color_bound = false;
 };
 
 // A D3D11 view and its resource description are immutable. The view owns the
@@ -299,7 +300,11 @@ class Tracker {
         // convention even without a clear. A contrary clear is a conflict.
         const bool full = !use->conflicting && use->width == depth.width && use->height == depth.height
             && !use->unclear && (!use->direction.known || use->direction.reversed == direction.reversed);
-        if (full) use->attachment = {depth.id, use->attachment.draws + count, depth.width, depth.height};
+        if (full) {
+          use->attachment = {depth.id, use->attachment.draws + count, depth.width, depth.height};
+          use->live_depth = true;
+          use->with_color |= bindings.color_bound || step.writes > 1;
+        }
         depth_source.Draw(depth, count, direction, full);
       }
     }
@@ -315,6 +320,7 @@ class Tracker {
     // A later clear removes the active binding history. An earlier saved
     // segment can still be linked to the color the application displayed.
     next.attachment = use->attachment;
+    next.with_color = use->with_color;
     if (clear_depth) {
       next.direction.Cleared(*clear_depth);
       next.unclear = use->unclear || !next.direction.known
@@ -504,16 +510,23 @@ class Tracker {
     std::array<graph::Candidate, graph::kFrontier> pool{};
     std::array<policy::DepthUse, graph::kFrontier> depths;
     size_t depth_count = 0;
+    uint64_t standalone = 0;
     candidates = 0;
     for (const auto& use : writes_[current_].table) {
-      const bool attachment = use.attachment.draws >= policy::kMinSceneDraws;
+      const bool attachment = use.live_depth || use.attachment.draws >= policy::kMinSceneDraws;
       if (!attachment && (!use.id || !use.draws || (!use.depth && !use.rank))) continue;
       if (!attachment && !use.depth && ::scene_feed::engine_motion::FromTemporalPass(frame.family) && !use.partner) continue;
       if (candidates == pool.size()) {
+        standalone = 0;
         scene.trace.Invalidate("candidate_capacity");
         break;
       }
-      if (attachment) depths[depth_count++] = use.attachment;
+      if (attachment) {
+        depths[depth_count++] = use.attachment;
+        if (use.live_depth && !use.with_color && use.attachment.width == frame.width && use.attachment.height == frame.height) {
+          standalone = use.id;
+        }
+      }
       pool[candidates++] = {use.id, use.Key(), !use.depth && !attachment, std::max(use.draws, use.attachment.draws), use.rank};
     }
     FollowHistories(displayed, pool.data());
@@ -528,8 +541,11 @@ class Tracker {
           if (depths[i].key == last.depth.Winner()) visible = depths[i].key;
         }
       }
+      // Color can be uploaded independently. A single full-size depth
+      // pass without any color binding has no edge into the color graph.
+      if (!displayed || depth_count != 1 || last.HasLinks(false)) standalone = 0;
       proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible,
-                                                    displayed && last.incomplete);
+                                                    displayed && last.incomplete, standalone);
       depth_visible = proof.independent_depth || depth_source.following;
       if (proof.independent_depth) proof.frame = frame;
     }
@@ -883,6 +899,7 @@ inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) 
     if (dirty & Window::TARGETS) {
       binding.colors = {};
       binding.depth = {};
+      binding.color_bound = false;
       ID3D11RenderTargetView* colors[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
       ComPtr<ID3D11DepthStencilView> depth;
       context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, colors, &depth);
@@ -892,6 +909,7 @@ inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) 
         ComPtr<ID3D11RenderTargetView> view;
         view.Attach(colors[i]);
         if (!view) continue;
+        binding.color_bound = true;
         window.reader.Read<D3D11_RENDER_TARGET_VIEW_DESC>(view.Get(), D3D11_RTV_DIMENSION_TEXTURE2D, frame, i,
                                                           &binding.colors[i]);
       }
@@ -923,7 +941,7 @@ inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) 
     window.Flush();
     const auto& binding = window.bindings;
     window.tracker->Draw({.depth = binding.depth, .viewport = binding.viewport,
-                           .depth_reversed = binding.depth_reversed}, 1);
+                           .depth_reversed = binding.depth_reversed, .color_bound = binding.color_bound}, 1);
   }
 }
 
