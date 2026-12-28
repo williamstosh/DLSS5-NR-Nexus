@@ -621,6 +621,40 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 - `pass` 已有声明，`depth` 已有深度引用，`registered` 已通过通道登记，`framebuffer` 已取得对应附件，`view` 已取得视图与资源描述，`copyable` 已通过复制条件。
 - `area` 依次为 x、y、宽、高。`depth` 给出首个深度引用及附件的 Vulkan 原值，`*_next` 记录对应扩展链首个 sType，缺失为 -1。`view.layout_ok` 按附件格式、最终布局与视图的 aspect 掩码检查。`resource.usage` 为 ReShade 的资源用途掩码，`copy_source` 表示含复制源用途。
 
+
+<a id="the-forest-unity"></a>
+
+### The Forest (2018) Steam / non-VR DX11, passive Scene Feed
+
+This is the original Steam game [242760](https://store.steampowered.com/app/242760/The_Forest/), not [Sons of the Forest](FOREST.md).
+The [upstream Scene Feed example](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/docs/scene-feed.md)
+and its engine fingerprint tests identify the original game as Unity Built-in. Verify the actual loaded game and render API.
+The protected profile currently has a passive window only, with no save or game-menu input required.
+
+Install the game normally with Steam and install the selected candidate through the normal Nexus installation process.
+Check the candidate before running; this runner verifies an existing installation, it does not install one.
+
+```powershell
+$pythonPath = (Resolve-Path .local/game-compare-venv/Scripts/python.exe).Path
+$script = (Resolve-Path tools/game-test/scene_feed_capture.py).Path
+./tools/game-test/run-steam-game.ps1 -Game the-forest -Scene window -CandidateDirectory build/dev-control/Release -Preflight
+$plan = & $pythonPath -B $script prepare --mode read --sr-status --samples static static --output-root tmp/scene-feed/the-forest
+./tools/game-test/run-steam-game.ps1 -Game the-forest -Scene window -CandidateDirectory build/dev-control/Release -OutputRoot $plan -CaptureScript $script -CaptureSeconds 60
+```
+
+For a separate static resource census, use `prepare --mode census --samples static --frames 27`, a fresh plan and the same protected runner.
+Repeat `static` in the plan for observations over a longer interval. This entry does not inject camera input, select a save,
+or change game settings; if manually observing a single-player scene during the protected window, do not save.
+It protects existing original-game save files and the candidate/configuration using the runner's existing lifecycle.
+
+The receipt is labelled `scene_evidence: window_only`. Check actual Unity identification (`dx11.engine`),
+temporal attempts/commits (`dx11`), actual SR evaluation/success/selected dimensions (`before_dlss`/`after_dlss`),
+and an actual submitted output. The independent low-resolution UI screen requires a separate traced scene graph:
+camera color to a different low-resolution UI target, UI writes there, then the actual screen texture sampled into the displayed backbuffer.
+A window-only receipt or a generic SR count is not that validation. The DEV Unity event log is emitted through
+OutputDebugString; actual registration/callback and manual gameplay/visual verification remain to be established in the game.
+Runner/profile and static capture tests are synthetic only.
+
 <a id="re4-scene-feed"></a>
 
 #### RE4 Steam DX12 的临时隔离部署

@@ -60,7 +60,7 @@ class SceneFeedTests(unittest.TestCase):
             output = output / 'acceptance-20261227T093000Z' / 'game-runs'
             output.mkdir(parents=True)
         self.out = capture.runner.output_lifecycle.open_game_capture(capture.ROOT, output / 'run')
-        scene = {'stray': 'dead-city', 're4-dx12': 'window'}.get(game, 'continue')
+        scene = {'stray': 'dead-city', 're4-dx12': 'window', 'the-forest': 'window'}.get(game, 'continue')
         script = Path(capture.__file__)
         target = dict(game=game, steam_scene=scene, executable=self.owner['path'],
                       capture_script=str(script), capture_script_sha256=capture.runner.sha(script),
@@ -721,6 +721,29 @@ class SceneFeedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'graphics API'):
             self.run_capture()
         self.assertFalse(self.requests)
+
+    def test_the_forest_passive_window_reports_no_gameplay_claim(self):
+        self.start('read', game='the-forest', sr_status=True)
+        self.fault = 'busy'
+        with patch.object(capture.camera_sweep, 'verify_scene') as scene:
+            report = self.run_capture()
+        self.assertEqual(report['scene_evidence'], 'window_only')
+        self.assertEqual(report['scene'], 'window')
+        self.assertIn('after_dlss', report['samples'][0])
+        scene.assert_not_called()
+        self.move.assert_not_called()
+
+    def test_the_forest_passive_census_reports_no_gameplay_claim(self):
+        self.start('census', game='the-forest')
+        report = self.run_capture()
+        self.assertEqual(report['scene_evidence'], 'window_only')
+        self.assertTrue(report['samples'][0]['census']['analyzer']['verified'])
+        self.move.assert_not_called()
+
+    def test_the_forest_rejects_unverified_camera_input(self):
+        self.start('read', game='the-forest', samples=('turn',), sr_status=True)
+        with self.assertRaisesRegex(ValueError, 'passive'):
+            capture.load_plan(self.out, 'the-forest', steam_scene='window')
 
     def test_re4_window_uses_only_passive_sr_observations(self):
         self.start('read', game='re4-dx12', sr_status=True)

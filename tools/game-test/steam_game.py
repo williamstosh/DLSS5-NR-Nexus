@@ -136,6 +136,10 @@ PROFILES = {
         "app_id": "1326470", "install_dir": "Sons Of The Forest", "exe": "SonsOfTheForest.exe",
         "scenes": ("window", "day-00"),
     },
+    "the-forest": {
+        "app_id": "242760", "install_dir": "The Forest", "exe": "TheForest.exe",
+        "scenes": ("window",),
+    },
     "pal7": {
         "app_id": "1543030", "install_dir": "仙剑奇侠传七",
         "exe": "Pal7/Binaries/Win64/Pal7-Win64-Shipping.exe",
@@ -5971,6 +5975,13 @@ def resolve_target(args, *, location=None, preview_host=None):
         cfg["restorable_files"].extend(str(path) for path in saves if path.suffix.casefold() == ".cfg")
         cfg["lock_files"].extend(str(path) for path in [*saves, *modules] if path.suffix.casefold() != ".cfg")
         cfg.update(startup_timeout=55, run_timeout=90 + args.capture_seconds)
+    if args.game == "the-forest":
+        # The original game has its own save tree, distinct from the sequel.
+        # A passive window probe needs no save and makes no gameplay changes.
+        source = Path(os.environ["USERPROFILE"]) / "AppData/LocalLow/SKS/TheForest"
+        cfg["lock_files"].extend(str(path) for path in sorted(source.glob("*/SinglePlayer/**/*")) if path.is_file())
+        cfg["lock_files"].extend(str(path) for path in sorted(source.glob("*/Multiplayer/**/*")) if path.is_file())
+        cfg["lock_files"].extend(str(path) for path in sorted(source.glob("PlayerPrefsFile*.dat")) if path.is_file())
     if args.game == "forest":
         import forest_scene
 

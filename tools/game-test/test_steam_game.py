@@ -125,6 +125,35 @@ class SteamLaunchTests(unittest.TestCase):
                 fresh = steam_game.resolve_target(args)
                 self.assertIn(str(settings), fresh["restorable_files"])
 
+    def test_the_forest_original_passive_window_protects_existing_files(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            steam = root / "Steam"
+            binary = steam / "steamapps/common/The Forest"
+            source = root / "AppData/LocalLow/SKS/TheForest"
+            original = source / "123/SinglePlayer/Slot1/__RESUME__"
+            sequel = root / "AppData/LocalLow/Endnight/SonsOfTheForest/Saves/unrelated"
+            ini = binary / "ReShade.ini"
+            addon = binary / steam_game.MODULES[0]
+            exe = binary / "TheForest.exe"
+            for path in (steam / "steam.exe", exe, ini, addon, original, sequel):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"original")
+            (steam / "steamapps/appmanifest_242760.acf").write_text(
+                '"appid" "242760" "installdir" "The Forest" "buildid" "123"', encoding="utf-8")
+            args = SimpleNamespace(game="the-forest", scene="window", launch_arg=[], candidate_dir=None,
+                                   capture_seconds=0, capture_script=None)
+            location = (steam, *steam_game.discover_install(steam, steam_game.PROFILES[args.game]))
+            with patch.dict(steam_game.os.environ, USERPROFILE=str(root), LOCALAPPDATA=str(root / "Local")):
+                cfg = steam_game.resolve_target(args, location=location)
+                self.assertEqual(cfg["app_id"], "242760")
+                self.assertEqual(cfg["executable"], str(exe))
+                self.assertCountEqual(cfg["lock_files"], [str(original), str(addon)])
+                self.assertEqual(cfg["restorable_files"], [str(ini)])
+                original.unlink()
+                fresh = steam_game.resolve_target(args, location=location)
+                self.assertEqual(fresh["lock_files"], [str(addon)])
+
     def test_re4_external_window_protects_saves_and_restores_configuration(self):
         with project_temporary_directory() as temporary:
             root = Path(temporary)

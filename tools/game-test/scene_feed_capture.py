@@ -166,6 +166,13 @@ def load_plan(run, game, *, steam_scene=None):
     if folder.name != 'plan-' + hashlib.sha256(data).hexdigest()[:16]:
         raise ValueError('Expected the original Scene Feed plan for this run')
     plan = validate_plan(**json.loads(data))
+    if game == 'the-forest' and steam_scene == 'window':
+        # No confirmed in-game save or navigation yet. Passive observations
+        # can run on the owned window, without a synthetic camera input.
+        if set(plan['samples']) == {'static'} and (plan['mode'] == 'census'
+                or (plan['mode'] == 'read' and set(plan['options']) == {'sr_status', 'sampler_sha256'})):
+            return plan
+        raise ValueError('The Forest window supports passive SR status or static census samples')
     if plan['mode'] == 'census':
         if (game in ('stray', 'bridge-curse-dx11', 'bridge-curse-dx12', 'witcher3')
                 or (game == 're4-dx12' and steam_scene == 'checkpoint')):
@@ -496,7 +503,10 @@ def capture(run):
     target = read(out / 'target.json')
     plan = load_plan(out, target['game'], steam_scene=target.get('steam_scene'))
     # A passive window probe has no camera input or gameplay claim.
-    if target['game'] != 're4-dx12' or target.get('steam_scene') not in ('window', 'title-probe', 'story-probe', 'continue-probe'):
+    forest_window = target['game'] == 'the-forest' and target.get('steam_scene') == 'window'
+    re4_passive = target['game'] == 're4-dx12' and target.get('steam_scene') in (
+        'window', 'title-probe', 'story-probe', 'continue-probe')
+    if not forest_window and not re4_passive:
         camera_sweep.verify_scene(out, owner)
     mode, options = plan['mode'], plan['options']
     enable_nr = options.get('enable_nr_after_entry', False)
@@ -514,6 +524,8 @@ def capture(run):
     meta = dict(identity=owner, game=target['game'], scene=scene, plan=plan,
                 script_sha256=target['capture_script_sha256'], qpc_frequency=clock('QueryPerformanceFrequency'),
                 commands=[], samples=[], complete=False)
+    if forest_window:
+        meta['scene_evidence'] = 'window_only'
     if target['game'] == 'witcher3':
         if scene != 'smoke' or not target.get('save_sha256'):
             raise ValueError('Witcher SR observations require the protected smoke save')
