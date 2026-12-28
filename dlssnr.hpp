@@ -44729,6 +44729,146 @@ inline void DrawHdrSignalDiagnostics(const hdr::Status& signal) {
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
 // Diagnostics, translated (U3): what the counters mean, one row each, then
 // the report buttons; the alpha44 counters stay one click down.
+inline void DrawLayerViewDiagnostics(reshade::api::effect_runtime* runtime) {
+  namespace lv = ui::layer_view;
+  const auto previous_request = lv::GetRequest();
+  auto request = previous_request;
+  constexpr const char* modes[] = {"Off", "Depth", "Motion", "Vector Check", "All"};
+  constexpr const char* readers[] = {"NR", "SR", "FG"};
+  ui::SectionCaption("Layer View", nullptr, false);
+  ui::RowLabel("Consumer", nullptr, true);
+  if (const int choice = ui::Segmented("layer_consumer", readers, 3, static_cast<int>(request.consumer), nullptr);
+      choice >= 0) {
+    request.consumer = static_cast<lv::Reader>(choice);
+  }
+  ui::RowLabel("Layer View", nullptr, true);
+  if (const int choice = ui::Segmented("layer_view_mode", modes, 5, static_cast<int>(request.mode), nullptr);
+      choice >= 0) {
+    request.mode = static_cast<lv::Mode>(choice);
+  }
+  if (request.mode != lv::Mode::OFF) {
+    float opacity = request.opacity * 100.f;
+    ui::RowLabel("Overlay opacity");
+    if (ui::Slider("##layer_view_opacity", &opacity, 0.f, 100.f, "%.0f%%", nullptr)) request.opacity = opacity / 100.f;
+    const bool changed = request.mode != previous_request.mode || request.consumer != previous_request.consumer
+        || request.opacity != previous_request.opacity;
+    switch (changed ? lv::Display::WAITING : lv::display.load(std::memory_order_relaxed)) {
+      case lv::Display::SHOWN:
+        ImGui::TextColored(ui::CurrentTheme().good, "%s", ui::Tr("Layer view displayed"));
+        break;
+      case lv::Display::NO_VIEW:
+        ImGui::TextWrapped("%s", ui::Tr("Layer view unavailable on this output"));
+        break;
+      case lv::Display::NO_FENCE:
+        ImGui::TextWrapped("%s", ui::Tr("Layer view synchronization unavailable"));
+        break;
+      case lv::Display::STALE:
+        ImGui::TextWrapped("%s", ui::Tr("Last accepted input is stale"));
+        break;
+      default:
+        ImGui::TextWrapped("%s", ui::Tr("Waiting for the selected consumer"));
+        break;
+    }
+    if (request.mode == lv::Mode::ALL) {
+      ImGui::TextWrapped("%s", ui::Tr("All: image / depth / motion / check."));
+    }
+    if (request.mode == lv::Mode::ALL || request.mode == lv::Mode::DEPTH) {
+      ImGui::TextWrapped("%s", ui::Tr("Depth: warm near, cool far; stripes mean missing."));
+    }
+    if (request.mode == lv::Mode::ALL || request.mode == lv::Mode::MOTION) {
+      ImGui::TextWrapped("%s", ui::Tr("Motion: hue = direction; brightness = magnitude."));
+    }
+    if (request.mode == lv::Mode::ALL || request.mode == lv::Mode::VECTOR_CHECK) {
+      ImGui::TextWrapped("%s", ui::Tr("Vector Check: green improves alignment, red worsens it."));
+    }
+    ImGui::TextWrapped("%s", ui::Tr("Off stops the diagnostic overlay."));
+  }
+  lv::SetRequest(request);
+  lv::details_frame.store(ImGui::GetFrameCount(), std::memory_order_relaxed);
+  bool reset = false;
+  const bool detail = ui::SectionHeader("Actual input details", nullptr, nullptr, false, &reset);
+  lv::SetDetailsWanted(detail);
+  if (!detail) return;
+  const auto source_label = [](lv::Origin value) {
+    switch (value) {
+      case lv::Origin::GAME: return SceneSourceLabel(scene_feed::Source::GAME);
+      case lv::Origin::DISCOVERED: return SceneSourceLabel(scene_feed::Source::DISCOVERED);
+      case lv::Origin::RECONSTRUCTED: return SceneSourceLabel(scene_feed::Source::RECONSTRUCTED);
+      case lv::Origin::NVOF: return SceneSourceLabel(scene_feed::Source::NVOF);
+      case lv::Origin::AMD: return SceneSourceLabel(scene_feed::Source::AMD);
+      case lv::Origin::PLANE: return SceneSourceLabel(scene_feed::Source::PLANE);
+      case lv::Origin::NEUTRAL: return SceneSourceLabel(scene_feed::Source::NEUTRAL);
+      default: return SceneSourceLabel(scene_feed::Source::NONE);
+    }
+  };
+  const auto actual = lv::ReadDetails(request.consumer);
+  if (!actual) {
+    ImGui::TextWrapped("%s", ui::Tr("Waiting for the selected consumer"));
+    return;
+  }
+  const int64_t now = SteadyNowNs();
+  if (now < actual->observed_ns || now - actual->observed_ns > scene_feed::MAX_AGE_NS) {
+    ImGui::TextColored(ui::CurrentTheme().warn, "%s", ui::Tr("Last accepted input is stale"));
+  }
+  const char* api = (actual->api == lv::Api::DX11 ? "DX11" : actual->api == lv::Api::DX12 ? "DX12" : "Vulkan");
+  ImGui::TextWrapped("%s · %s #%llu", api, ui::Tr("Accepted frame"), static_cast<unsigned long long>(actual->frame_serial));
+  ImGui::TextWrapped("%s: %ux%u → %ux%u", ui::Tr("Input / output"), actual->render_width,
+      actual->render_height, actual->output_width, actual->output_height);
+  const auto plane = [&](const char* label, const lv::PlaneDetails& value) {
+    ImGui::TextWrapped("%s: %s", ui::Tr(label), source_label(value.origin));
+    if (!value.resource || !value.region.width || !value.region.height) {
+      ImGui::TextWrapped("%s", ui::Tr("No current input"));
+      return;
+    }
+    const auto& rect = value.region;
+    if (actual->api == lv::Api::VULKAN) {
+      ImGui::TextWrapped("VkFormat %u · %ux%u @ %u,%u", value.format, rect.width, rect.height, rect.x, rect.y);
+    } else {
+      const char* format = nullptr;
+      switch (static_cast<DXGI_FORMAT>(value.format)) {
+        case DXGI_FORMAT_R16G16_FLOAT: format = "RG16F"; break;
+        case DXGI_FORMAT_R32G32_FLOAT: format = "RG32F"; break;
+        case DXGI_FORMAT_R16_FLOAT: format = "R16F"; break;
+        case DXGI_FORMAT_R32_FLOAT: format = "R32F"; break;
+        case DXGI_FORMAT_R16G16_SNORM: format = "RG16 SNORM"; break;
+        case DXGI_FORMAT_R16G16_UNORM: format = "RG16 UNORM"; break;
+        case DXGI_FORMAT_R16_UNORM: format = "R16 UNORM"; break;
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: format = "D24"; break;
+        default: format = HdrSignalTextureName(value.format); break;
+      }
+      if (format) {
+        ImGui::TextWrapped("%s · %ux%u @ %u,%u", format, rect.width, rect.height, rect.x, rect.y);
+      } else {
+        ImGui::TextWrapped("DXGI %u · %ux%u @ %u,%u", value.format, rect.width, rect.height, rect.x, rect.y);
+      }
+    }
+  };
+  plane("Motion", actual->motion);
+  if (actual->motion.resource) {
+    ImGui::TextWrapped("%s XY: %.4g / %.4g", ui::Tr("Motion scale"), actual->motion_scale_x, actual->motion_scale_y);
+  }
+  plane("Depth", actual->depth);
+  if (actual->depth.resource) {
+    ImGui::TextWrapped("%s: %s", ui::Tr("Depth direction"), ui::Tr(actual->depth_direction_known
+        ? (actual->depth_near_one ? "Near = 1" : "Near = 0") : "Pending confirmation"));
+  }
+  if (actual->jitter_known) {
+    ImGui::TextWrapped("Jitter XY: %.4g / %.4g", actual->jitter_x, actual->jitter_y);
+  } else {
+    ImGui::TextWrapped("Jitter: %s", ui::Tr("No current input"));
+  }
+  ImGui::TextWrapped("%s: %s", ui::Tr("Reset history"), ui::Tr(actual->reset ? "On" : "Off"));
+  if (actual->camera_known) {
+    ImGui::TextUnformatted(ui::Tr("Camera"));
+    for (unsigned row = 0; row < 4; ++row) {
+      const auto* v = actual->camera.data() + 4u * row;
+      ImGui::TextWrapped("%.4g  %.4g  %.4g  %.4g", v[0], v[1], v[2], v[3]);
+    }
+  } else {
+    ImGui::TextWrapped("%s: %s", ui::Tr("Camera"), ui::Tr("No current input"));
+  }
+}
+
 inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runtime* runtime) {
   if (ui_monitor_view != nullptr) {
     const auto& rates = ui_monitor_view->output_rates;
@@ -44742,13 +44882,20 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
   }
   ui::SectionCaption(ui::text::kResources, nullptr, false);
   DrawHdrSignalDiagnostics(hdr::Snapshot());
-  if (const auto output = SceneOutput(runtime)) {
-    const auto snapshot = scene_feed::Read(output);
-    if (const auto usage = SceneUsage(snapshot, SteadyNowNs()); !usage.empty()) {
-      ui::RowLabel("Scene data");
-      ImGui::TextWrapped("%s", usage.c_str());
+  const auto output = SceneOutput(runtime);
+  const auto snapshot = output ? scene_feed::Read(output) : scene_feed::Snapshot{};
+  const auto now = SteadyNowNs();
+  constexpr const char* consumer_names[] = {"NR", "SR", "FG"};
+  ui::RowLabel("Scene data", nullptr, true);
+  for (size_t i = 0; i < std::size(consumer_names); ++i) {
+    if (const auto* used = SceneReaderReceipt(snapshot, static_cast<scene_feed::Consumer>(i), now)) {
+      ImGui::TextWrapped("%s · %s: %s · %s: %s", consumer_names[i], ui::Tr("Motion"),
+          SceneSourceLabel(used->motion), ui::Tr("Depth"), SceneSourceLabel(used->depth));
+    } else {
+      ImGui::TextWrapped("%s · %s", consumer_names[i], ui::Tr("No current input"));
     }
   }
+  DrawLayerViewDiagnostics(runtime);
   if (TemporalGuideEstimationEnabled()) {
     DrawAmdMotionAnalysis(ObserveMotionEstimator(runtime).amd, /*show_status=*/true, /*diagnostics=*/true);
   }
@@ -45562,6 +45709,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
     DrawIssueReport(runtime);
     DrawSectionGuideOverrides(text);
     DrawChainedHistory(text);
+    DrawLayerViewDiagnostics(runtime);
     ImGui::Separator();
     DrawSectionDiagnosticsRaw();
     DrawSectionRestoreDefaults(runtime, text);

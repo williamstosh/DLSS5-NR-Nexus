@@ -67,6 +67,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .action = "floating-host", .language = language, .width = 1280.f, .font = 20.f});
       scenarios.push_back({.id = "gamepad-host" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
                            .action = "gamepad-host", .language = language, .width = 1280.f, .font = 20.f});
+      scenarios.push_back({.id = "layer-view" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS),
+                           .action = "layer-view", .language = language, .width = language == 14 ? 450.f : 1080.f, .font = 20.f});
       scenarios.push_back({.id = "carrier-controls" + suffix, .action = "carrier-controls", .language = language,
                            .width = (language == 14 ? 480.f : 760.f), .font = 22.f});
       scenarios.push_back({.id = "dlss-sr" + suffix, .action = "r7-dlss-sr", .language = language,
@@ -1889,6 +1891,59 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         panel_width = old_width;
         panel_height = old_height;
         io.DisplaySize = old_display;
+      };
+    }
+    if (scenario.action == "layer-view") {
+      namespace lv = ui::layer_view;
+      const auto previous = lv::GetRequest();
+      const auto detail_previous = lv::DetailsWanted();
+      lv::SetRequest({.consumer=lv::Reader::NR,.mode=lv::Mode::OFF});
+      settle();
+      const auto select = [&](const char* id, const char* option) {
+        const auto combo = ImHashStr(id, 0, menu_settings_window()->ID);
+        const auto button = ImHashStr(ui::Tr(option), 0, combo);
+        if (items.contains(button)) {
+          click(items.at(button));
+        } else {
+          check(items.contains(combo), "layer view exposes the actual choice control");
+          click(items.at(combo));
+          click(find(ui::Tr(option)));
+        }
+        settle();
+      };
+      check(!lv::Wanted(lv::Reader::NR) && !lv::Wanted(lv::Reader::FG), "default layer view is truly Off");
+      select("layer_consumer", "FG");
+      select("layer_view_mode", "Depth");
+      check(lv::Wanted(lv::Reader::FG) && !lv::Wanted(lv::Reader::NR),
+            "the live layer view is requested only for the selected consumer");
+      select("layer_view_mode", "All");
+      check(lv::GetRequest().mode == lv::Mode::ALL, "the combined view has its own mode");
+      const auto detail = find("Actual input details");
+      if (!(detail.status & ImGuiItemStatusFlags_Opened)) click(detail);
+      check(lv::DetailsWanted(), "the actual metadata sampler follows its advanced disclosure");
+      lv::PublishDetails(lv::Details{.api=lv::Api::DX12,.consumer=lv::Reader::FG,
+          .motion={.resource=1,.format=DXGI_FORMAT_R16G16_FLOAT,
+              .region={.width=1280,.height=720},.origin=lv::Origin::NVOF},
+          .depth={.resource=2,.format=DXGI_FORMAT_R32_FLOAT,
+              .region={.width=1280,.height=720},.origin=lv::Origin::PLANE},
+          .motion_scale_x=1280.f,.motion_scale_y=720.f,.jitter_known=true,
+          .depth_direction_known=true,.depth_near_one=true,.render_width=1280,.render_height=720,
+          .output_width=1920,.output_height=1080});
+      settle();
+      check(shows_temporal_text(ui::Tr("NVIDIA Optical Flow")) && shows_temporal_text(ui::Tr("Depth plane")),
+            "the diagnostics readout reflects the actual reported source tags, not the selected label");
+      select("layer_view_mode", "Off");
+      check(!lv::Wanted(lv::Reader::FG), "Off stops the extra GPU view request even when details remain open");
+      click(find("Actual input details"));
+      check(!lv::DetailsWanted(), "collapsing the details stops their metadata demand");
+      // The evidence image deliberately shows the genuine unavailable state:
+      // no game resources or rendered diagnostics image are fabricated.
+      select("layer_view_mode", "All");
+      interaction = "production Diagnostics controls, synthetic metadata receipt only; no GPU layer capture";
+      restore_floating_fixture = [previous, detail_previous] {
+        lv::SetRequest(previous);
+        lv::SetDetailsWanted(detail_previous);
+        lv::ForgetConsumed(0);
       };
     }
     if (scenario.action == "six-page") {

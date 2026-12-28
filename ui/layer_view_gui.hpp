@@ -147,9 +147,11 @@ inline void DrawGui(reshade::api::effect_runtime* runtime) {
   auto* draw = ImGui::GetBackgroundDrawList(ImGui::GetMainViewport());
   // This draw is performed with the ordinary ReShade GUI after the model and
   // presentation color work. It never writes its diagnostic texture back.
+  const ImU32 tint = request.mode == Mode::ALL
+      ? IM_COL32(255, 255, 255, static_cast<int>(request.opacity * 255.f + .5f)) : IM_COL32_WHITE;
   draw->AddImage(ImTextureRef(static_cast<ImTextureID>(read->view.handle)), viewport->Pos,
       ImVec2(viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y),
-      ImVec2(0.f,0.f), ImVec2(1.f,1.f), IM_COL32_WHITE);
+      ImVec2(0.f,0.f), ImVec2(1.f,1.f), tint);
 }
 
 inline void FinishGui(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
