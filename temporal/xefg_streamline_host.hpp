@@ -30,9 +30,11 @@
 #include <vector>
 
 #include "../driver_game_settings.hpp"
+#include "../ngx_serial.hpp"
 #include "../version.h"
 #include "dlss_mfg_live_rate.hpp"
 #include "dlss_mfg_reflex_sync.hpp"
+#include "ngx_dx12_lease.hpp"
 #include "reflex_input.hpp"
 #include "standalone_camera_geometry.hpp"
 #include "standalone_vfg_display_vrr.hpp"
@@ -132,7 +134,7 @@ struct Receipt {
 
 // Reserve a single Nexus-owned Streamline instance. The window owner
 // serializes Present, resize and teardown, and releases the proxy before Close.
-class Host {
+class Host : public ngx_serial::Dx12CoreLease::Streamline {
  public:
   Host() = default;
   Host(const Host&) = delete;
@@ -146,8 +148,9 @@ class Host {
   // slSetD3DDevice initializes NGX on this exact D3D12 interface. Only
   // compare pointers here: the session, not a caller, owns this reference.
   static bool UsesNgxDevice(ID3D12Device* device) noexcept {
-    return device != nullptr && ngx_device_.load(std::memory_order_acquire) == device;
+    return ngx_serial::Dx12CoreLease::UsesStreamline(device);
   }
+  ID3D12Device* RecordingDevice() const noexcept { return device_.Get(); }
   bool Initialized() const noexcept { return initialized_; }
 #if defined(NR_NEXUS_DEV_CONTROL)
   using CarrierTiming = void (*)(const char*, uint64_t, uint64_t, int32_t) noexcept;
@@ -261,7 +264,7 @@ class Host {
       // NGX retains the first device's descriptor-heap ABI. A game that
       // initialized its core on a wrapped D3D12 device needs SL to create
       // its internal lists on that same face, including the async worker.
-      if (interposer != nullptr && game_recording_device != nullptr) device_ = game_recording_device;
+      if (game_recording_device != nullptr) device_ = game_recording_device;
       stage_ = "streamline_runtime";
       // Pin the entry DLL to the signed build in host/xefg-streamline-lock.json.
       // The interposer verifies its own feature plugins, including driver updates.
@@ -343,8 +346,12 @@ class Host {
       sl::Result device_result{};
       const void* consumer = nullptr;
       {
+        // Serialize the SDK's NGX binding and publication with an older
+        // device session's async Shutdown1 (a forced NGX turn).
+        const ngx_serial::Call binding;
         const driver_game_settings::StreamlineStartupScope startup(startup_maximum);
         device_result = Measure("slSetD3DDevice", [&] { return set_device(device_.Get()); });
+        if (device_result == sl::Result::eOk) ngx_serial::Dx12CoreLease::BindStreamline(device_.Get());
         consumer = startup.Consumer();
       }
       if (!Check("slSetD3DDevice", device_result)) {
@@ -352,7 +359,6 @@ class Host {
           return initial->Exclude(InitialXeSSAdmission::Reason::DEVICE_OR_RUNTIME);
         return fail(E_FAIL);
       }
-      ngx_device_.store(device_.Get(), std::memory_order_release);
       for (const auto feature : features) {
         bool active = false;
         const auto result = loaded(feature, active);
@@ -972,14 +978,17 @@ class Host {
     return hr;
   }
 
-  HRESULT Close() noexcept {
+  HRESULT Close() noexcept override {
     std::unique_lock lifetime(lifetime_);
     if (!reserved_) return S_OK;
     input_.Detach();
     const auto hr = ReleasePacing();
     factory_.Reset();
     if (initialized_) {
+      if (!BeginShutdown()) return hr;
       const auto result = Measure("slShutdown", [&] { return shutdown_(); });
+      if (result == sl::Result::eOk) ngx_serial::Dx12CoreLease::BindStreamline(nullptr);
+      EndShutdown();
       if (result != sl::Result::eOk) {
         Check("slShutdown", result);
         return E_FAIL;
@@ -989,7 +998,6 @@ class Host {
     input_.StopReceiver();
     pcl_options_ = nullptr;
     attempted_receiver_ = 0;
-    ngx_device_.store(nullptr, std::memory_order_release);
     color_tags_.Reset();
     tag_motion_.Reset();
     tag_depth_.Reset();
@@ -1420,7 +1428,6 @@ class Host {
     bool dynamic = false, can_enter = false;
   };
   std::atomic<VrrPolicy> vrr_{};
-  static inline std::atomic<ID3D12Device*> ngx_device_{nullptr};
   HMODULE module_ = nullptr;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12Resource> tag_motion_, tag_depth_;

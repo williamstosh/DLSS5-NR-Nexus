@@ -215,6 +215,34 @@ struct PacingRetirementTest {
           "only the next accepted source gets a private late wait");
   }
 
+  static void RunLateGameLease() {
+    namespace runtime = renodx::addons::dlss5::internal;
+    static unsigned shutdowns = 0;
+    auto session = std::make_shared<runtime::NexusStreamlineSession>(std::filesystem::path{}, true, false, true,
+        dlss_mfg::WindowRead<dlss_mfg::DynamicOptions>{}, 0, nullptr);
+    auto& host = session->host;
+    Check(!Host::Owned() && !sl_game::game.load(), "fresh standalone host");
+    Host::owned_.store(true);
+    host.reserved_ = host.initialized_ = true;
+    host.shutdown_ = +[] {
+      ++shutdowns;
+      return sl::Result::eOk;
+    };
+    host.BindOwner(session);
+    ngx_serial::Dx12CoreLease video;
+    Check(video.Acquire() && SUCCEEDED(session->Close()) && Host::Owned() && !shutdowns,
+          "video lease defers the global Streamline shutdown");
+    session.reset();
+    {
+      renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+      ++runtime::game_dlss_releases_in_flight;
+    }
+    video.Release();
+    Check(Host::Owned() && !shutdowns, "an intervening game release still owns the Core");
+    runtime::FinishStreamlineGameRelease(true);
+    Check(!Host::Owned() && shutdowns == 1, "last consumer releases the private Core once");
+  }
+
   static void Run(Failure reject) {
     namespace runtime = renodx::addons::dlss5::internal;
     namespace game = renodx::addons::dlss5::fg::native_options::internal;
@@ -433,6 +461,7 @@ inline int Run() {
     for (const auto reject : {Test::Failure::FG, Test::Failure::FREE, Test::Failure::REFLEX}) {
       Test::Run(reject);
     }
+    Test::RunLateGameLease();
     Test::RunAutomaticVrr();
     Test::RunReflexStartFailure(true);
     Test::RunReflexStartFailure(false);

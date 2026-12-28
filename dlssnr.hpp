@@ -29290,7 +29290,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeatureSlot(NVSDK_NGX_Handle* ha
       if (create_contracts.contains(handle)) {
         const auto game = temporal_backend::sl_game::game.load(std::memory_order_acquire);
         if ((game && game->images[temporal_backend::sl_game::COMMON])
-            || temporal_backend::standalone_xefg::streamline::Host::PrivateOnly()) {
+            || temporal_backend::standalone_xefg::streamline::Host::Owned()) {
           ++game_dlss_releases_in_flight;
           game_dlss_release = true;
         }

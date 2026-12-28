@@ -23,6 +23,7 @@
 #include "../sr/frame_dx12.hpp"
 #include "../sr/ngx_report.hpp"
 #include "../sr/policy.hpp"
+#include "ngx_dx12_lease.hpp"
 
 namespace renodx::addons::dlss5::native_dlaa {
 
@@ -251,7 +252,7 @@ struct RuntimeDx12 {
       } else {
         if (runtime->initialized_here) {
           progress("official_sr_releasing_failed_startup");
-          api.shutdown_device(input.device);
+          if (!ngx_serial::Dx12CoreLease::UsesStreamline(input.device)) api.shutdown_device(input.device);
         }
         delete runtime;
       }
@@ -268,8 +269,8 @@ struct RuntimeDx12 {
     if (!turn.owns()) return {.result = Result::BUSY, .reason = "ngx_busy"};
     const DirectCallScope direct;
     if (runtime->outputs != 0) return {.result = Result::BUSY, .reason = "outputs_still_owned"};
-    const auto result = (runtime->initialized_here ? runtime->api.shutdown_device(runtime->device.Get())
-                                                   : NVSDK_NGX_Result_Success);
+    const bool shutdown = runtime->initialized_here && !ngx_serial::Dx12CoreLease::UsesStreamline(runtime->device.Get());
+    const auto result = shutdown ? runtime->api.shutdown_device(runtime->device.Get()) : NVSDK_NGX_Result_Success;
     if (NVSDK_NGX_FAILED(result)) return {.sdk = result, .reason = "device_shutdown_failed"};
     delete runtime;
     *value = nullptr;

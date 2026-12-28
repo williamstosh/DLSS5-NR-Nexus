@@ -1797,8 +1797,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool carrier_sr = video_output && video::CarrierSrRequested();
     if (ordinary_sr) {
       stream.present_sr = dlaa_consumer ? PresentSrChoice::COLOR_UNAVAILABLE : PresentSrChoice::UNSUPPORTED_RATIO;
-      stream.dlaa.status = {.result = native_dlaa::Result::UNSUPPORTED,
-                            .reason = dlaa_consumer ? "output_has_no_color_access" : "present_scale_unavailable"};
+      if (!dlaa_consumer) {
+        stream.dlaa.status = {.result = native_dlaa::Result::UNSUPPORTED, .reason = "present_scale_unavailable"};
+      }
     }
     // Present flow arrives too late for the game's temporal pass.
     const bool estimated_only = PreferEstimatedMotion();
@@ -1836,6 +1837,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         return;
       }
       auto& dlaa = stream.dlaa;
+      dlaa.status = {.result = native_dlaa::Result::UNSUPPORTED, .reason = "output_has_no_color_access"};
       if (stream.present_sr == PresentSrChoice::GAME_SR) dlaa.status.reason = "upstream_sr";
       if (stream.present_sr == PresentSrChoice::GAME_TEMPORAL) dlaa.status.reason = "upstream_temporal";
       RetirePresentSrEdit(stream);
@@ -3242,9 +3244,12 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       const auto identity = renodx::utils::directx::NativeIdentity(actual_device.Get());
       const auto& symbols = NgxLoaderView();
       auto* recording_device = actual_device.Get();
-      bool verified_game_core = false;
+      // A private SL device is an independent NGX producer. It may be
+      // running without any game SR calls (including a DX11 bridge).
+      const bool hosted = temporal_backend::standalone_xefg::streamline::Host::UsesNgxDevice(recording_device);
+      bool verified_core = hosted && symbols.core;
       bool waiting_for_proxy = false;
-      if (!bridged && symbols.core != nullptr) {
+      if (!hosted && !bridged && symbols.core != nullptr) {
         for (auto& [handle, contract] : create_contracts) {
           if (!contract.source_type_confirmed || contract.source_generation == 0
               || contract.source_device12_identity.Get() != identity || contract.source_recording_device12 == nullptr) continue;
@@ -3256,19 +3261,20 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
             }
             recording_device = dlaa.output->recording_device.Get();
           }
-          verified_game_core = true;
+          verified_core = true;
           break;
         }
       }
       // The bridge D12 device is ours even if an unrelated game D11 NGX
       // session exists. Only an observed initialization of this device is borrowed.
       const bool cold_device = bridged || symbols.core == nullptr;
-      if (verified_game_core || cold_device) {
-        session.Start({.device = recording_device, .game_core = (verified_game_core ? symbols.core : nullptr),
-                       .owns_device_startup = cold_device && !verified_game_core, .application_data = AddonDirectory(),
+      if (verified_core || cold_device) {
+        session.Start({.device = recording_device, .game_core = (verified_core ? symbols.core : nullptr),
+                       .owns_device_startup = cold_device && !verified_core, .application_data = AddonDirectory(),
                        .identify_device = +[](IUnknown* device) noexcept -> const void* { return NativeIdentity(device); },
                        .may_initialize = (bridged ? nullptr : +[] { return FindNgxCoreModule() == nullptr; }),
-                       .keep_initialized_device = bridged, .owned_log = (bridged ? nullptr : &sr::ReceiveNgxLog)});
+                       .keep_initialized_device = bridged, .initialize_if_missing = cold_device && !verified_core,
+                       .owned_log = (bridged ? nullptr : &sr::ReceiveNgxLog)});
       } else if (waiting_for_proxy) {
         state = {.result = native_dlaa::Result::BUSY, .reason = "game_sr_recording_device_pending"};
       } else {
@@ -5530,7 +5536,8 @@ struct DxgiMfgCreation {
 };
 
 class NexusStreamlineSession final : public temporal_backend::standalone_xefg::streamline::Session,
-                                     public std::enable_shared_from_this<NexusStreamlineSession> {
+                                     public std::enable_shared_from_this<NexusStreamlineSession>,
+                                     public ngx_serial::Dx12CoreLease::Streamline {
  public:
   std::shared_ptr<InitialXeSSAdmission> initial_admission;
 
@@ -5571,7 +5578,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
             }
           }
           const auto matches = [&](const NexusStreamlineSession* session) {
-            return session && session->host.UsesNgxDevice(device.Get())
+            return session && session->physical_device_ == device.Get()
                 && directory == session->directory_ && allow_game == session->allow_game_ && dynamic == session->dynamic_source_
                 && startup_maximum == session->requested_startup_maximum_ && legacy == session->legacy_;
           };
@@ -5591,9 +5598,18 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
             }
             ReleaseCarrierReservation();
           }
+          const auto reopen = [&](const NexusStreamlineSession* session) {
+            return matches(session) && session->can_reopen_ && native_inference == session->native_inference_
+                && (!carrier || (target.queue && target == session->carrier_output_));
+          };
+          if (auto pending = Reclaim<NexusStreamlineSession>([&](const auto* session) {
+                return session->deferred_reuse_ && reopen(session);
+              })) {
+            pending->deferred_reuse_ = false;
+            return pending;
+          }
           std::lock_guard lock(idle_mutex_);
-          if (matches(idle_) && idle_->can_reopen_ && native_inference == idle_->native_inference_
-              && (!carrier || (target.queue && target == idle_->carrier_output_))) {
+          if (reopen(idle_)) {
             return std::static_pointer_cast<NexusStreamlineSession>(std::move(std::exchange(idle_, nullptr)->keep_alive_));
           }
         }
@@ -5615,11 +5631,11 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
   }
 
   static void EndDevice(ID3D12Device* device) noexcept {
-    if (!temporal_backend::standalone_xefg::streamline::Host::UsesNgxDevice(device) || HoldingRuntimeLock()) return;
+    if (!device || HoldingRuntimeLock()) return;
     std::shared_ptr<Session> retired;
     {
       std::lock_guard lock(idle_mutex_);
-      if (!idle_ || !idle_->host.UsesNgxDevice(device)) return;
+      if (!idle_ || (idle_->physical_device_ != device && !idle_->host.UsesNgxDevice(device))) return;
       retired = std::move(std::exchange(idle_, nullptr)->keep_alive_);
     }
     if (FAILED(retired->Session::Close())) Log(reshade::log::level::error, "Streamline device shutdown failed");
@@ -5674,6 +5690,18 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
           auto* actual = view;
           if (renodx::utils::directx::NativeFromReShadeProxy(&actual) && actual == device.Get()) recording = view;
         }
+      }
+      if (creating) {
+        host.BindOwner(weak_from_this().lock());
+        physical_device_ = device.Get();
+        if (!recording) {
+          auto prior = native_dlaa::SessionDx12::OwnedRecordingDevice(renodx::utils::directx::NativeIdentity(device.Get()));
+          if (prior && prior.Get() != device.Get()) recording = std::move(prior);
+        }
+      } else if (host.RecordingDevice() != device.Get()) {
+        recording = host.RecordingDevice();
+      } else {
+        recording.Reset();
       }
       if (!provider.Initialize(recording ? recording.Get() : device.Get(), +[](IUnknown* object) noexcept -> const void* {
                return renodx::utils::directx::NativeIdentity(object);
@@ -5805,9 +5833,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
   // runtime_mutex protects this lease. Private slShutdown tears down the
   // process NGX core, including DLSS handles still held by the game's SL.
   static bool NeedsGameCoreLocked() noexcept {
-    const auto game = temporal_backend::sl_game::game.load(std::memory_order_acquire);
-    return game_dlss_releases_in_flight != 0
-        || (game && game->images[temporal_backend::sl_game::COMMON] && !create_contracts.empty());
+    return game_dlss_releases_in_flight != 0 || !create_contracts.empty();
   }
 
   static std::shared_ptr<Session> TakeRetiring() noexcept {
@@ -5844,11 +5870,12 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
     // Its raw-device lease cannot keep the ReShade device wrapper alive.
     // Wrapped game SL sessions and private D3D11 bridges shut down below.
     const bool canceled = std::exchange(reserved_for_carrier_, false);
-    const bool reuse = !legacy_ && (attached_ || canceled) && device_scoped_ && host.PrivateOnly() && !Unavailable();
+    const bool retry = std::exchange(deferred_reuse_, false);
+    const bool reuse = !legacy_ && (attached_ || canceled || retry) && device_scoped_ && host.PrivateOnly() && !Unavailable();
     // Provider::Close clears its binding even if a callback is outstanding.
     // Inspect the actual NGX release before that reset, never after it.
     const bool carrier = bridge::IsCarrierProcess();
-    if (!canceled && carrier) {
+    if (!canceled && !retry && carrier) {
       can_reopen_ = inputs_retired && SUCCEEDED(result) && provider.BindingRetired() && !initial_admission;
     }
     auto& transfer = carrier_output_rebind;
@@ -5867,7 +5894,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       });
     }
 #endif
-    if (reuse) {
+    if (reuse && !retry) {
       provider.Close();
       attached_ = false;
     }
@@ -5894,7 +5921,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       // from ReShade's D3D12 device destructor. Keep reuse only while an
       // existing NGX consumer still needs the initialized core.
       early_close = reuse && !nr_drain && close_turn && close_turn->owns()
-          && !nr_core_in_use && create_contracts.empty() && game_dlss_releases_in_flight == 0;
+          && !nr_core_in_use && !NeedsGameCoreLocked();
       // A replayable NR list may still lease the core. A transfer keeps
       // that same core alive without claiming NR retirement or shutting SL
       // down. An unconsumed transfer rechecks the ordinary leases in Close.
@@ -5928,6 +5955,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       close_turn.reset();
       if (source_admission.owns_lock()) source_admission.unlock();
     }
+    deferred_reuse_ = reuse;
     const auto closed = Session::Close();
     if (initial_admission) {
       initial_admission->ObserveShutdown(closed);
@@ -5936,7 +5964,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       close_turn.reset();
       source_admission.unlock();
       Log(SUCCEEDED(closed) ? reshade::log::level::info : reshade::log::level::error,
-          SUCCEEDED(closed) ? "Private Streamline closed at output retirement"
+          SUCCEEDED(closed) ? "Private Streamline output retired"
                             : "Private Streamline shutdown failed at output retirement");
     }
     return closed;
@@ -5971,7 +5999,10 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
   }
   const uint32_t requested_startup_maximum_;
   const std::shared_ptr<LegacyMfgWindow> legacy_;
-  bool attached_ = false;
+  // The queue exposes the physical device even when NGX was initialized
+  // on a ReShade interface. Retain the original face across Recreate.
+  ID3D12Device* physical_device_ = nullptr;
+  bool attached_ = false, deferred_reuse_ = false;
   bridge::StreamlineOutput carrier_output_;
   bool can_reopen_ = true, reserved_for_carrier_ = false;
 };
@@ -6012,7 +6043,7 @@ inline void FinishStreamlineGameRelease(bool released) noexcept {
   if (retiring) {
     const auto result = retiring->Session::Close();
     Log(SUCCEEDED(result) ? reshade::log::level::info : reshade::log::level::error,
-        SUCCEEDED(result) ? "Streamline output closed after game DLSS" : "Streamline shutdown failed after game DLSS");
+        SUCCEEDED(result) ? "Streamline output retired after game DLSS" : "Streamline shutdown failed after game DLSS");
   }
 }
 

@@ -43,7 +43,7 @@ struct SessionStartupDx12 {
 };
 
 class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
-  struct DeviceLease {};
+  using DeviceLease = ngx_serial::Dx12CoreLease;
   std::mutex mutex_;
   std::shared_ptr<DeviceLease> device_lease_;
   RuntimeDx12* runtime_ = nullptr;
@@ -154,11 +154,19 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
     started_ = true;
     startup_progress_.store("official_sr_preparing", std::memory_order_relaxed);
     try {
-      std::thread worker([session = shared_from_this(),
+      // Bridge devices have an explicit owner outside ForDevice. They still
+      // use the same DX12 NGX API during private Streamline shutdown.
+      if (!device_lease_) device_lease_ = std::make_shared<DeviceLease>();
+      std::thread worker([session = shared_from_this(), lease = device_lease_,
                           device = Microsoft::WRL::ComPtr<ID3D12Device>(input.device),
-                          core = input.game_core, data = input.application_data, identify = input.identify_device,
+                          candidate = input.game_core, data = input.application_data, identify = input.identify_device,
                           may_initialize = input.may_initialize, keep_initialized_device = input.keep_initialized_device,
                           initialize_if_missing = input.initialize_if_missing, owned_log = input.owned_log] {
+        if (!lease->Acquire()) {
+          std::lock_guard ticket(session->mutex_);
+          session->started_ = false;
+          return;
+        }
         RuntimeDx12* opened = nullptr;
         HMODULE retained_core = nullptr;
         Status status{.result = Result::FAILED, .reason = "official_sr_initialization_failed"};
@@ -167,6 +175,14 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
         try {
           const auto sdk = ApiDx12::Sdk();
           auto api = sdk;
+          auto core = candidate;
+          // Private SL may have initialized this exact bridge or application
+          // device before the loader census saw the Core. Resolve it here,
+          // outside the render lock, and keep the existing borrowed API.
+          if (!core && ngx_serial::Dx12CoreLease::UsesStreamline(device.Get())) {
+            core = GetModuleHandleW(L"_nvngx.dll");
+            if (!core) core = GetModuleHandleW(L"nvngx.dll");
+          }
           if (core != nullptr) {
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                                    reinterpret_cast<LPCWSTR>(core), &retained_core) || retained_core != core) {
@@ -202,6 +218,7 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
         } catch (...) {
           // Keep the original frames and publish the failed startup.
         }
+        if (!opened) lease->Release();
         {
           std::unique_lock ticket(session->mutex_);
           if (!session->retired_) {
@@ -214,6 +231,7 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
           }
         }
         Close(opened, retained_core);
+        if (opened) lease->Release();
       });
       worker.detach();
       return true;
@@ -243,6 +261,7 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
     try {
       std::thread worker([runtime = runtime_, image = retained_game_core_, lease = device_lease_] {
         Close(runtime, image);
+        lease->Release();
       });
       runtime_ = nullptr;
       retained_game_core_ = nullptr;
