@@ -31,7 +31,7 @@ void Draw(const PanelText& text, const bridge::SourceTuningSnapshot& settings, R
       case Field::DEPTH_DX11:
       case Field::DEPTH_GL:
         label = "Game depth";
-        tip = "Use game depth for Present DLSS SR when available. Motion stays estimated. Auto prefers FP16.";
+        tip = "With Scene Feed on, NR, SR and frame generation can use game depth as needed. Auto prefers FP16.";
         values = {0, 1, 2};
         count = 3;
         break;

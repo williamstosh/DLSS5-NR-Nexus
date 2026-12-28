@@ -14,7 +14,7 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kTr[] = {
     {"Source compatibility (experimental)", "Kaynak uyumluluğu (deneysel)"},
     {"Game settings are saved for the next launch.", "Oyun ayarları bir sonraki başlatma için kaydedilir."},
-    {"Use game depth for Present DLSS SR when available. Motion stays estimated. Auto prefers FP16.", "Varsa Present DLSS SR için oyun derinliğini kullanır. Hareket tahmini kalır. Otomatik FP16'yı tercih eder."},
+    {"With Scene Feed on, NR, SR and frame generation can use game depth as needed. Auto prefers FP16.", "Scene Feed açıkken NR, SR ve kare oluşturma gerektiğinde oyun derinliğini kullanabilir. Otomatik mod FP16'yı tercih eder."},
     {"Preserve source resolution", "Kaynak çözünürlüğünü koru"},
     {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "Kenarlıksız tam ekran zorlandığında mümkünse oyunun düşük işleme çözünürlüğünü korur."},
     {"Game queue limit (frames)", "Oyun kuyruk sınırı (kare)"},

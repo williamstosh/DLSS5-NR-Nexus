@@ -14,7 +14,7 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kSl[] = {
     {"Source compatibility (experimental)", "Združljivost vira (poskusno)"},
     {"Game settings are saved for the next launch.", "Nastavitve igre se shranijo za naslednji zagon."},
-    {"Use game depth for Present DLSS SR when available. Motion stays estimated. Auto prefers FP16.", "Če je na voljo, uporabi globino igre za Present DLSS SR. Gibanje ostane ocenjeno. Samodejno daje prednost FP16."},
+    {"With Scene Feed on, NR, SR and frame generation can use game depth as needed. Auto prefers FP16.", "Ko je Scene Feed vklopljen, lahko NR, SR in ustvarjanje sličic po potrebi uporabijo globino iz igre. Samodejno daje prednost FP16."},
     {"Preserve source resolution", "Ohrani ločljivost vira"},
     {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "Če je mogoče, ohrani nižjo ločljivost upodabljanja igre pri vsiljenem celozaslonskem načinu brez robov."},
     {"Game queue limit (frames)", "Omejitev čakalne vrste igre (sličice)"},

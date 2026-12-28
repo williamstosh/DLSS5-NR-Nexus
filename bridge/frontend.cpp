@@ -504,7 +504,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
             observing = bridge::official_dx11::Attach(depth_host, queue, bridge::depth11::Invalidate);
             if (!observing && !output->depth_retry) {
               reshade::log::message(Level::warning,
-                  "NR-BRIDGE SourceDepthDX11 discard events unavailable, using SR depth fallback");
+                  "NR-BRIDGE SourceDepthDX11 discard events unavailable, skipping game depth until attached");
             }
             output->depth_retry = observing ? 0 : GetTickCount64() + 2000;
             if (observing) reshade::log::message(Level::info, "NR-BRIDGE SourceDepthDX11 discard events attached");
@@ -587,7 +587,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
       } else if (now - stats.since >= 1000) {
         const auto n = [&](auto reason) { return stats.reasons[static_cast<size_t>(reason)]; };
         using R = bridge::depth9::SelectionResult;
-        // 'accepted' refers to the accompanying color, not to consumer SR execution.
+        // 'accepted' refers to the accompanying color, not to depth use by the Carrier.
         char text[640];
         std::snprintf(text, sizeof(text),
           "NR-BRIDGE depth9 evidence=cpu_events generation=%llu first=%llu last=%llu requested=%u "

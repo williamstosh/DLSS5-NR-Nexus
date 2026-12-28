@@ -14,7 +14,7 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kPtBr[] = {
     {"Source compatibility (experimental)", "Compatibilidade da origem (experimental)"},
     {"Game settings are saved for the next launch.", "Os ajustes do jogo são salvos para a próxima inicialização."},
-    {"Use game depth for Present DLSS SR when available. Motion stays estimated. Auto prefers FP16.", "Usa a profundidade do jogo no Present DLSS SR quando disponível. O movimento continua estimado. Auto dá preferência a FP16."},
+    {"With Scene Feed on, NR, SR and frame generation can use game depth as needed. Auto prefers FP16.", "Com o Scene Feed ativo, NR, SR e a geração de quadros podem usar a profundidade do jogo quando necessário. Auto dá preferência a FP16."},
     {"Preserve source resolution", "Preservar resolução de origem"},
     {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "Mantém, quando possível, a resolução de renderização mais baixa do jogo ao forçar tela cheia sem bordas."},
     {"Game queue limit (frames)", "Limite de fila do jogo (quadros)"},
