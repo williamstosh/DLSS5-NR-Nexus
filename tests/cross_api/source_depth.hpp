@@ -86,9 +86,14 @@ struct DepthScene {
   }
 
   static Microsoft::WRL::ComPtr<ID3DBlob> Compile(bool complementary = false, bool reversed = false,
-                                                 bool camera = false, const char* profile = "vs_4_0") {
+                                                 bool camera = false, const char* profile = "vs_4_0", bool tiled = false) {
     static constexpr char SHADER[] = R"(
-      cbuffer Bounds : register(b0) { float4 foreground; }
+      cbuffer Bounds : register(b0) {
+        float4 foreground;
+        #if TILED
+        float2 tile;
+        #endif
+      }
       #if USE_CAMERA
       cbuffer Camera : register(b1) { row_major float4x4 view; row_major float4x4 projection; }
       #endif
@@ -102,6 +107,9 @@ struct DepthScene {
         return mul(projection, mul(view, world));
         #else
         float4 box = instance == 0 ? foreground : float4(-1, 1, 1, -1);
+        #if TILED
+        box.xz = clamp(box.xz, tile.x, tile.y);
+        #endif
         return float4((vertex & 1) ? box.z : box.x, (vertex & 2) ? box.w : box.y,
                       instance == 0 ? NEAR_Z : FAR_Z, 1);
         #endif
@@ -114,7 +122,7 @@ struct DepthScene {
       }
     )";
     const D3D_SHADER_MACRO planes[] = {
-        {"USE_CAMERA", camera ? "1" : "0"},
+        {"USE_CAMERA", camera ? "1" : "0"}, {"TILED", tiled ? "1" : "0"},
         {"NEAR_Z", reversed ? "0.8" : "0.2"}, {"FAR_Z", reversed ? "0.2" : "0.8"}, {nullptr, nullptr}};
     Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
     const auto hr = D3DCompile(complementary ? PARTITION : SHADER, (complementary ? sizeof(PARTITION) : sizeof(SHADER)) - 1,

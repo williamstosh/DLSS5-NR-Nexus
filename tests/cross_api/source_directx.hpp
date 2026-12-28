@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +25,7 @@
 #include "source_depth_dx12.hpp"
 #include "source_display.hpp"
 #include "source_frame.hpp"
+#include "source_scene_dx11.hpp"
 #include "source_signal.hpp"
 
 namespace nr::test::source {
@@ -424,10 +426,12 @@ class DxgiSource final : public DxgiRenderer {
   enum class Api { DX10, DX10_1, DX11 };
 
   DxgiSource(HWND window, Api api, uint32_t requested, Vsync sync, Signal signal, const DesktopMode* initial = nullptr,
-             DepthSchedule depth = {}, D3D10_FEATURE_LEVEL1 level = D3D10_FEATURE_LEVEL_10_1, bool follow_client = false)
+             DepthSchedule depth = {}, D3D10_FEATURE_LEVEL1 level = D3D10_FEATURE_LEVEL_10_1, bool follow_client = false,
+             bool scene_fields = false)
       : DxgiRenderer(sync, signal), api_(api), window_(window), requested_(requested),
         refresh_(initial ? initial->refresh : DXGI_RATIONAL{}), requested_level_(level), schedule_(depth),
         follow_client_(follow_client) {
+    if (scene_fields) scene_.emplace();
     mode.requested = initial != nullptr;
   }
 
@@ -534,6 +538,7 @@ class DxgiSource final : public DxgiRenderer {
       else check_buffer.template operator()<ID3D11Texture2D, D3D11_TEXTURE2D_DESC>();
     }
     size_ = size;
+    if (scene_) scene_->Resize(device11_.Get(), size);
     if (schedule_.enabled) {
       if (device10_) depth10_.Resize(device10_.Get(), size, schedule_, actual_level_);
       else depth_.Resize(device11_.Get(), size, schedule_);
@@ -553,7 +558,11 @@ class DxgiSource final : public DxgiRenderer {
     } else {
       ComPtr<ID3D11Texture2D> target;
       CheckHr(chain_->GetBuffer(0, IID_PPV_ARGS(&target)), "GetBuffer(DX11)");
-      context11_->UpdateSubresource(target.Get(), 0, nullptr, pixels_.data(), pitch, 0);
+      if (scene_) {
+        scene_->Draw(device11_.Get(), context11_.Get(), target.Get(), size_, pixels_.data(), pitch, still ? 0 : frame);
+      } else {
+        context11_->UpdateSubresource(target.Get(), 0, nullptr, pixels_.data(), pitch, 0);
+      }
     }
     if (schedule_.enabled) {
       const auto box = schedule_.camera ? Pattern::Foreground(size_, still ? 0 : frame, true)
@@ -569,6 +578,7 @@ class DxgiSource final : public DxgiRenderer {
                 static_cast<unsigned>(requested_level_), static_cast<unsigned>(actual_level_));
     if (schedule_.enabled) std::printf(",\"depth_bind_flags\":%u", depth10_.bind_flags);
   }
+  Dx11SceneFields::Counts SceneCounts() const { return scene_->Submitted(); }
   const DepthScene& Depth() const {
     if (device10_) return depth10_;
     return depth_;
@@ -591,6 +601,7 @@ class DxgiSource final : public DxgiRenderer {
   bool follow_client_;
   Dx10DepthScene depth10_;
   Dx11DepthScene depth_;
+  std::optional<Dx11SceneFields> scene_;
 
  public:
   DxgiMode mode;

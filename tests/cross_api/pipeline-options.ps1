@@ -33,6 +33,8 @@ try {
                        @{ Api='gl'; WglCdsProbe='W'; FullscreenMode='Borderless'; SwitchAt=10 },
                        @{ Api='gl'; WglCdsProbe='W'; FullscreenMode='Borderless'; AbruptAt=10 },
                        @{ Api='dx12'; SourceDepthDX11=1 }, @{ Api='dx12'; DepthScene=$true; DepthSamples=4 },
+                       @{ Api='dx12'; SceneFields=$true }, @{ SceneFields=$true; DepthScene=$true },
+                       @{ Signal='hdr10'; SceneFields=$true }, @{ SceneFields=$true; SwitchAt=10 },
                        @{ DepthCamera=$true }, @{ Api='gl'; DepthScene=$true; DepthCamera=$true },
                        @{ Signal='hdr10'; DepthScene=$true; DepthCamera=$true },
                        @{ Api='dx12'; AutoResizeClient=$true }, @{ Api='dx9'; AutoResizeClient=$true },
@@ -96,6 +98,20 @@ try {
     $without = & $inspect -OutputDirectory $directory -SourceDepthDX11 1
     if ($without.arguments.Count -or ($without.source -join ',') -cne 'SourceMaxFrameLatency=0,SourceWindowed=0,SourceDepthDX11=1') {
         throw 'Requesting source depth must not inject drawings or DEV sampling.'
+    }
+    $taa = & $inspect -OutputDirectory $directory -Api dx11 -Architecture x86 -SceneFields
+    if (($taa.arguments -join ' ') -cne '--scene-fields' -or $taa.source -match 'Depth|Scene') {
+        throw 'Temporal fixture must only change the source scene.'
+    }
+    $events = @(@{event='started';api='dx11';scene_fields='ue4-taa'},
+                @{event='finished';api='dx11';frames=8;scene_fields_frames=8;scene_fields_resets=2})
+    Assert-PipelineSceneFields $events
+    foreach ($key in 'scene_fields_frames','scene_fields_resets') {
+        $events[-1][$key] = if ($key -eq 'scene_fields_frames') { 7 } else { 8 }
+        $rejected = $false
+        try { Assert-PipelineSceneFields $events } catch { $rejected = $true }
+        if (!$rejected) { throw "Accepted invalid scene field count $key" }
+        $events[-1].scene_fields_frames = 8
     }
     $scene = & $inspect -OutputDirectory $directory -DepthScene
     if (($scene.arguments -join ' ') -cne '--depth-scene' -or $scene.source -match 'Depth') {

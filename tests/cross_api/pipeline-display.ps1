@@ -90,6 +90,13 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
     }
     if (!$FullscreenMode) { $source += "SourceWindowed=$([int]$SourceWindowed.IsPresent)" }
     if ($SourceSyncInterval -ge 0) { $source += "SourceSyncInterval=$SourceSyncInterval" }
+    if ($BridgeSource -and $SceneFields) {
+        if ($FixtureApi -ne 'dx11' -or $LegacyApi -or $DepthScene -or $SwitchAt -or $AbruptAt -or
+                ($Signal -and $Signal -ne 'sdr8')) {
+            throw 'SceneFields requires one DX11 SDR8 window, clean exit and no DepthScene.'
+        }
+        $options += '--scene-fields'
+    }
     if ($BridgeSource -and ($SourceDepthDX9 -or $SourceDepthGL -or $SourceDepthDX10 -or $DevDepthDX10 -or $DepthSamples -or $DepthReversed -or
             $SourceDepthDX11 -or $DepthScene -or $DepthCamera -or $DepthGapAt -or $DepthGapFrames -or $DepthGapAction -or
             $DepthClearBeforePresent -or $null -ne $DepthViewportMax -or $DepthComplementary -or $DevDepthDX11 -or $DevDepthDX11Gpu)) {
@@ -345,6 +352,17 @@ function Assert-PipelineDx10MsaaFallback($Started, [string]$SourceLog, $Records)
         if ($frame.Count -eq 1) { return }
     }
     throw 'Missing FL10_0 multisample depth demand or correlated visible Carrier color Present.'
+}
+
+# Source submissions only. Discovery, transport and actual consumption require the separate Bridge/Carrier receipts.
+function Assert-PipelineSceneFields($Events) {
+    $start = $Events[0]
+    $end = $Events[-1]
+    if ($start.event -ne 'started' -or $start.api -ne 'dx11' -or $start.scene_fields -ne 'ue4-taa' -or
+            $end.event -ne 'finished' -or $end.api -ne 'dx11' -or $end.scene_fields_frames -ne $end.frames -or
+            $end.scene_fields_resets -lt 1 -or $end.frames -le $end.scene_fields_resets) {
+        throw 'Missing DX11 temporal scene submissions or consecutive history.'
+    }
 }
 
 # Source-side binding only. Actual sampled/transported depth needs independent

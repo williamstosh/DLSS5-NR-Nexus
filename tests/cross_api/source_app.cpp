@@ -275,6 +275,7 @@ D3D10_FEATURE_LEVEL1 ParseDx10FeatureLevel(std::wstring_view value) {
 }
 
 void CheckDepthScene() {
+  Dx11SceneFields::CheckShaders();
   const auto level10 = ParseDx10FeatureLevel(L"10.0");
   const auto level101 = ParseDx10FeatureLevel(L"10.1");
   Check(level10 == D3D10_FEATURE_LEVEL_10_0 && level101 == D3D10_FEATURE_LEVEL_10_1
@@ -522,6 +523,7 @@ int RunSource(int argc, wchar_t** argv) {
     Signal signal = Signal::SDR8;
     MetadataSchedule metadata;
     DepthSchedule depth;
+    bool scene_fields = false;
     ModeSchedule modes;
     Size exclusive_size{};
     Size size{1280, 720};
@@ -592,6 +594,9 @@ int RunSource(int argc, wchar_t** argv) {
       } else if (option == L"--use-startup-resize-style") {
         Check(!startup_resize_style, "duplicate --use-startup-resize-style");
         startup_resize_style = true;
+      } else if (option == L"--scene-fields") {
+        Check(!scene_fields, "duplicate --scene-fields");
+        scene_fields = true;
       } else if (option == L"--depth-scene") {
         Check(!depth.enabled, "duplicate --depth-scene");
         depth.enabled = true;
@@ -710,6 +715,8 @@ int RunSource(int argc, wchar_t** argv) {
     const bool dxgi_api = api == L"dx10" || api == L"dx10.1" || api == L"dx11" || api == L"dx12";
     const bool vk_application = vk_fse == Fse::APPLICATION;
     const bool dx10 = api == L"dx10" || api == L"dx10.1";
+    Check(!scene_fields || (api == L"dx11" && signal == Signal::SDR8 && !depth.enabled && !switch_at && abrupt_at == UINT32_MAX),
+          "--scene-fields requires one DX11 SDR8 window, clean exit and no --depth-scene");
     Check(!level10 || api == L"dx10.1", "--dx10-feature-level requires --api dx10.1");
     Check(!auto_resize_client || ((dx10 || api == L"dx11") && !switch_at && !idle_probe),
           "--auto-resize-client requires one DX10, DX10.1 or DX11 window without an idle probe");
@@ -971,7 +978,7 @@ int RunSource(int argc, wchar_t** argv) {
       if (api == L"dx10.1") version = DxgiSource::Api::DX10_1;
       if (api == L"dx11") version = DxgiSource::Api::DX11;
       return std::make_unique<DxgiSource>(hwnd, version, requested, sync, signal, initial, depth,
-                                          level10 ? level10 : D3D10_FEATURE_LEVEL_10_1, auto_resize_client);
+                                          level10 ? level10 : D3D10_FEATURE_LEVEL_10_1, auto_resize_client, scene_fields);
     };
     const auto create_start = Qpc();
     const auto scene_depth = [&](Renderer* source) -> const DepthScene& {
@@ -1063,6 +1070,7 @@ int RunSource(int argc, wchar_t** argv) {
     }
     if (api == L"dx9on12") std::printf(",\"on12_device_visible\":%u", static_cast<unsigned>(on12));
     if (api == L"dx10.1") static_cast<DxgiSource*>(renderer.get())->PrintFeatureLevel();
+    if (scene_fields) std::printf(",\"scene_fields\":\"ue4-taa\"");
     if (switch_at) std::printf(",\"switch_at\":%u", switch_at);
     if (auto_resize_client) {
       std::printf(",\"auto_resize_client\":true,\"wm_size_count\":%u,\"resize_window_style\":\"%s\"",
@@ -1666,6 +1674,7 @@ int RunSource(int argc, wchar_t** argv) {
       Check(std::fflush(csv.get()) == 0, "flush CSV");
     }
     const auto last_rendered = size;
+    const auto fields = scene_fields ? static_cast<DxgiSource*>(renderer.get())->SceneCounts() : Dx11SceneFields::Counts{};
     const auto camera_frames = depth.camera ? scene_depth(renderer.get()).camera_frames : 0U;
     if (auto_resize_client) {
       follow.owner = nullptr;
@@ -1724,6 +1733,9 @@ int RunSource(int argc, wchar_t** argv) {
     print_resize_counts();
     if (renderer) {
       renderer->PrintSync();
+    }
+    if (scene_fields) {
+      std::printf(",\"scene_fields_frames\":%u,\"scene_fields_resets\":%u", fields.frames, fields.resets);
     }
     if (depth.enabled) {
       std::printf(",\"depth_draw_frames\":%u,\"depth_generations\":%u", depth_draws, depth_generation);
