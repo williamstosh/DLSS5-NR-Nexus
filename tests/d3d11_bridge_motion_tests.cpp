@@ -3058,6 +3058,14 @@ int main(int argc, char** argv) {
                     && mixed.guides.depth_ready && mixed.guides.source_color == scene.color
                     && mixed.guides.source_color != source.shared_color && mixed.native_pair_capture == 0,
               "the shared HDR guide producer reads the pre-effects scene for this partial capture");
+          auto incomplete = mixed;
+          incomplete.guides.motion_ready = false;
+          Check(!fallback.Needed(&mixed) && fallback.Needed(&incomplete),
+                "a queue receipt without usable motion cannot suppress the pre-effects scene reader");
+          const auto existing = native::SubmittedStandaloneFields(stream, fallback.sequence, false);
+          Check(existing.motion == native_motion && existing.depth != native_motion
+                    && !native::SubmittedStandaloneFields(stream, fallback.sequence + 1, false).Any(),
+                "only an actual supplied field suppresses its own same-frame read");
           WaitForGpu(mixed.fence.Get(), mixed.value);
           if (native_motion) {
             Check(mixed.motion_source == backend::MotionSourceDx12::NATIVE && mixed.guides.motion

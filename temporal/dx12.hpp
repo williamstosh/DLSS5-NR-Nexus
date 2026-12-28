@@ -561,6 +561,16 @@ struct Context {
   uint32_t previous_camera_transfer = 0;
   camera::FrameId camera_resource_mismatch;
   std::optional<std::array<float, 2>> previous_jitter;
+  // A late field uses the original S-1 phase, not S's own raster phase.
+  std::optional<std::array<float, 2>> prior_jitter;
+  bool previous_reset = false, previous_native_depth = false;
+  MotionSourceDx12 previous_motion_source = MotionSourceDx12::UNAVAILABLE;
+  struct Supplement {
+    uint32_t slot = RING_SIZE;
+    OutputDx12 guides;
+    std::optional<std::array<float, 2>> jitter;
+    bool depth = false;
+  } supplement;
   std::array<float, 4> previous_visible{};
   DXGI_COLOR_SPACE_TYPE previous_color_space = DXGI_COLOR_SPACE_CUSTOM;
   std::array<OutputDx12, RING_SIZE> receipts{};
@@ -975,6 +985,18 @@ struct Context {
   }
 
   void Commit(const SubmittedDx12& submitted) {
+    if (supplement.slot == submitted.slot && submitted.source_generation == generation && submitted.source_sequence == sequence) {
+      // A rejected recording cannot replace the last submitted product.
+      auto& receipt = receipts[previous_slot];
+      if (supplement.guides.motion != receipt.motion) {
+        previous_motion_source = MotionSourceDx12::NATIVE;
+        previous_jitter = supplement.jitter;
+      }
+      previous_native_depth |= supplement.depth;
+      receipt = supplement.guides;
+      supplement = {};
+      return;
+    }
     const camera::FrameId frame_id{submitted.source_generation, submitted.source_sequence};
     if (amd_workspace != nullptr && amd_workspace->recording == frame_id) {
       amd_workspace->last_use_fence = submitted.fence;
@@ -1090,17 +1112,26 @@ struct Context {
         ? DXGI_FORMAT_R32_FLOAT : NativeDepthSrvFormat(input.native_depth->GetDesc());
     if (native_depth_view == DXGI_FORMAT_UNKNOWN) return Result::INVALID_INPUT;
     if (input.source_generation == 0 || input.source_sequence == 0) return Result::INVALID_INPUT;
-    if (input.source_generation == generation && input.source_sequence == sequence) {
+    const bool jitter_known = input.native_jitter_known && std::isfinite(input.native_jitter_u)
+                              && std::isfinite(input.native_jitter_v);
+    auto* native_motion = (!input.motion_includes_jitter || jitter_known ? input.native_motion : nullptr);
+    auto* native_depth = input.native_depth;
+    const bool same_source = input.source_generation == generation && input.source_sequence == sequence;
+    if (same_source) {
       if (!allow_estimation && !previous_native_only) return Result::UNSUPPORTED;
       const auto& receipt = receipts[previous_slot];
-      if (receipt.source_generation == generation && receipt.source_sequence == sequence) {
+      if (receipt.source_generation != generation || receipt.source_sequence != sequence) return Result::INVALID_INPUT;
+      if (previous_reset || input.reset || (input.motion_includes_jitter && !prior_jitter)
+          || (receipt.motion_ready && previous_motion_source == MotionSourceDx12::NATIVE)) native_motion = nullptr;
+      if (previous_native_depth || !normalize_native_depth) native_depth = nullptr;
+      if (!native_motion && !native_depth) {
         *result = receipt;
         const auto& cached = outputs[previous_slot];
         if (motion_source != nullptr && (receipt.motion_ready || (flow_receipt != nullptr
             && cached.amd_flow.write_status == AmdFlowWriteStatus::WARMING))) {
-          *motion_source = cached.motion_source;
+          *motion_source = previous_motion_source;
         }
-        if (flow_receipt != nullptr) {
+        if (flow_receipt != nullptr && previous_motion_source == MotionSourceDx12::AMD_ESTIMATED) {
           *flow_receipt = cached.amd_flow;
           AmdFlowCompletionDx12 completion;
           const auto state = QueryAmdFlowCompletion(flow_receipt->product_id, &completion);
@@ -1108,22 +1139,21 @@ struct Context {
         }
         return receipt.result;
       }
-      return Result::INVALID_INPUT;
+      // Descriptors and targets already promised to an earlier reader
+      // remain immutable, including an estimated motion or fixed plane.
+      if (input.slot == previous_slot || visible != previous_visible || input.color_space != previous_color_space
+          || (receipt.motion && receipt.motion == outputs[input.slot].motion.texture.Get())
+          || (receipt.depth && receipt.depth == outputs[input.slot].depth.texture.Get())) return Result::INVALID_INPUT;
     }
-    // A jittered motion field needs both offsets before it becomes an
-    // unjittered source guide. When metadata is absent, use the visible
-    // color pair for this consumer; NR retains its own raw native contract.
-    const bool jitter_known = input.native_jitter_known && std::isfinite(input.native_jitter_u)
-                              && std::isfinite(input.native_jitter_v);
-    auto* native_motion = (!input.motion_includes_jitter || jitter_known ? input.native_motion : nullptr);
+    supplement = {};
     if (!allow_estimation && native_motion == nullptr && input.native_depth == nullptr) return Result::UNSUPPORTED;
-    const bool plane_ready = allow_estimation && estimate_depth && input.want_estimated_depth && input.native_depth == nullptr;
+    const bool plane_ready = !same_source && allow_estimation && estimate_depth && input.want_estimated_depth && input.native_depth == nullptr;
     auto& output = outputs[input.slot];
-    const auto* staged_nvof = (allow_estimation && nvof_motion != nullptr && nvof_motion->products[input.slot].Matches(input)
+    const auto* staged_nvof = (!same_source && allow_estimation && nvof_motion != nullptr && nvof_motion->products[input.slot].Matches(input)
         ? &nvof_motion->products[input.slot] : nullptr);
     const bool use_nvof = (native_motion == nullptr && staged_nvof != nullptr
         && (staged_nvof->result == Result::READY || staged_nvof->result == Result::WARMING));
-    const bool use_amd_motion = allow_estimation && native_motion == nullptr && !use_nvof;
+    const bool use_amd_motion = !same_source && allow_estimation && native_motion == nullptr && !use_nvof;
     const bool amd_requested = use_amd_motion && refinement == AmdFlowRefinement::HIGH;
     AmdFlowReceiptDx12 amd_flow;
     if (use_amd_motion) {
@@ -1197,23 +1227,24 @@ struct Context {
     if (!amd_requested && amd_preparation != nullptr && amd_preparation->complete.load(std::memory_order_acquire)) {
       amd_preparation.reset();
     }
-    const bool reset = input.reset || generation != input.source_generation || sequence == 0
+    const bool reset = same_source ? previous_reset : input.reset || generation != input.source_generation || sequence == 0
                        || input.source_sequence != sequence + 1 || (allow_estimation && nvof_was_used != use_nvof)
                        || ((plane_ready || depth_policy.has_value()) && (visible != previous_visible || input.color_space != previous_color_space));
-    const bool native_ready = !reset && (!input.motion_includes_jitter || previous_jitter.has_value());
+    const auto& phase = same_source ? prior_jitter : previous_jitter;
+    const bool native_ready = !reset && (!input.motion_includes_jitter || phase.has_value());
     const std::array<float, 2> jitter_delta{
-        (native_ready && input.motion_includes_jitter ? input.native_jitter_u - (*previous_jitter)[0] : 0.f),
-        (native_ready && input.motion_includes_jitter ? input.native_jitter_v - (*previous_jitter)[1] : 0.f)};
-    if (reset) {
+        (native_ready && input.motion_includes_jitter ? input.native_jitter_u - (*phase)[0] : 0.f),
+        (native_ready && input.motion_includes_jitter ? input.native_jitter_v - (*phase)[1] : 0.f)};
+    if (!same_source && reset) {
       dispatched_sources = flow_sequence = flow_sources = 0;
     }
-    const auto current_source = 1u - previous_source;
+    const auto current_source = same_source ? previous_source : 1u - previous_source;
     auto& current = source_color[current_source];
-    auto& previous = source_color[previous_source];
+    auto& previous = source_color[1u - current_source];
     auto& analyzed = analysis_color[current_source];
     auto& analyzed_previous = analysis_color[previous_source];
     auto* const source_copy = input.commands;
-    if (staged_nvof == nullptr || !staged_nvof->copied) {
+    if (!same_source && (staged_nvof == nullptr || !staged_nvof->copied)) {
       current.Transition(source_copy, D3D12_RESOURCE_STATE_COPY_DEST);
       const auto transition_input = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
         if (before == after) return;
@@ -1231,7 +1262,7 @@ struct Context {
                         0, 0, 0, 0, 1.f, 1.f, 0.f, 0.f,
                         {input.motion_view_scale_x, input.motion_view_scale_y, input.motion_view_offset_x, input.motion_view_offset_y},
                         {input.motion_to_uv_x, input.motion_to_uv_y},
-                        native_motion != nullptr ? 1u : 0u, input.native_depth != nullptr ? 1u : 0u,
+                        native_motion != nullptr ? 1u : 0u, native_depth != nullptr ? 1u : 0u,
                         {input.depth_view_scale_x, input.depth_view_scale_y, input.depth_view_offset_x, input.depth_view_offset_y},
                         {input.native_depth_inverted ? 1u : 0u, std::bit_cast<uint32_t>(jitter_delta[0]), std::bit_cast<uint32_t>(jitter_delta[1]), 0u},
                         {visible[0], visible[1], visible[2], visible[3]}};
@@ -1279,7 +1310,7 @@ struct Context {
         sources[2] = (use_amd_motion ? output.vectors.texture.Get() : nullptr);
         sources[3] = (use_amd_motion ? scene_change.texture.Get() : nullptr);
         sources[16] = native_motion;
-        sources[17] = input.native_depth;
+        sources[17] = native_depth;
       }
       for (uint32_t index = 0; index < sources.size(); ++index) {
         DXGI_FORMAT source_format = DXGI_FORMAT_R16_FLOAT;
@@ -1363,11 +1394,13 @@ struct Context {
       output.vectors.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       scene_change.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
-    if (allow_estimation) {
+    if (allow_estimation && !same_source) {
       ++dispatched_sources;
     }
-    output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    output.confidence.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (!same_source || native_motion) {
+      output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      output.confidence.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
     bool ready = false;
     if (use_nvof) {
       if (!nvof_motion->Record(input, NvofConstants(input, visible), format,
@@ -1478,9 +1511,11 @@ struct Context {
       }
     }
     constants.warmed = ready ? 1u : 0u;
-    output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    output.confidence.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    const bool native_depth_ready = normalize_native_depth && input.native_depth != nullptr;
+    if (!same_source || native_motion) {
+      output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      output.confidence.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    const bool native_depth_ready = normalize_native_depth && native_depth != nullptr;
     if (plane_ready || native_depth_ready) {
       output.depth.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       bind(plane_ready ? 13u : 9u, 5);
@@ -1488,6 +1523,27 @@ struct Context {
       output.depth.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     const bool depth_ready = native_depth_ready || plane_ready;
+    if (same_source) {
+      // Merge the two submitted views without copying the retained field
+      // or advancing the color, flow and camera histories a second time.
+      *result = receipts[previous_slot];
+      if (ready) {
+        result->result = Result::READY;
+        result->motion_ready = true;
+        result->motion = output.motion.texture.Get();
+        result->confidence = output.confidence.texture.Get();
+      }
+      if (depth_ready) {
+        result->depth_ready = true;
+        result->depth = output.depth.texture.Get();
+      }
+      if (motion_source && result->motion_ready) *motion_source = ready ? MotionSourceDx12::NATIVE : previous_motion_source;
+      if (flow_receipt && !ready) *flow_receipt = outputs[previous_slot].amd_flow;
+      supplement = {.slot = input.slot, .guides = *result,
+          .jitter = jitter_known ? std::optional(std::array{input.native_jitter_u, input.native_jitter_v}) : std::nullopt,
+          .depth = depth_ready};
+      return result->result;
+    }
     if (allow_estimation && camera_gather != nullptr) {
       const auto index = input.slot % camera::D3D12Gather::SLOT_COUNT;
       auto& sample = camera_samples[index];
@@ -1545,6 +1601,9 @@ struct Context {
       previous_camera_input = current_camera_input;
       previous_camera_transfer = transfer_function;
     }
+    prior_jitter = previous_jitter;
+    previous_reset = reset;
+    previous_native_depth = native_depth_ready;
     previous_jitter = (jitter_known ? std::optional(std::array{input.native_jitter_u, input.native_jitter_v}) : std::nullopt);
     generation = input.source_generation;
     sequence = input.source_sequence;
@@ -1562,6 +1621,7 @@ struct Context {
     if (use_amd_motion && standard_analysis_fallback && amd_flow.fallback == AmdFlowFallback::NONE) {
       amd_flow.fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
     }
+    previous_motion_source = output.motion_source;
     output.amd_flow = amd_flow;
     if (motion_source != nullptr && (ready || (amd_requested && flow_receipt != nullptr))) {
       *motion_source = output.motion_source;

@@ -618,6 +618,89 @@ int wmain(int argc, wchar_t** argv) try {
         GetProcAddress(module.get(), "NexusTemporalCommitDx12"));
     Check(commit_mixed != nullptr, "real mixed guides require the companion submission receipt");
     {
+      auto api = std::make_shared<backend::client::Module>();
+      api->create = create;
+      api->create_native_guides = create_native;
+      api->record_shared_guides = resolved;
+      api->record_native_guides = record_native;
+      api->commit = commit_mixed;
+      api->destroy = destroy;
+      const auto saved = std::exchange(backend::client::modules.current, api);
+      const GuideSubmission::NativeStates states;
+      const auto read_field = [&](ID3D12Resource* field) {
+        auto copy = gpu.CreateTextureTransfer(field);
+        gpu.Transition(field, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(field, copy);
+        gpu.Transition(field, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        gpu.Submit();
+        return gpu.ReadTexture(copy);
+      };
+      for (const bool first_motion : {false, true}) {
+        GuideSubmission producer;
+        backend::client::Delivery delivered;
+        GuideSubmission::ReadPoint read;
+        backend::FrameDx12 frame{.color = color.Get(), .source_generation = 7, .source_sequence = 1,
+            .native_motion = first_motion ? native_motion.Get() : nullptr,
+            .native_depth = first_motion ? nullptr : native_depth.Get(), .motion_to_uv_x = .5f,
+            .native_depth_inverted = false, .native_jitter_known = true, .native_jitter_u = .125f};
+        const auto send = [&](bool only_native) {
+          return producer.Submit(gpu.queue.Get(), frame, create_info.guides_shader, &delivered,
+              nullptr, 0, nullptr, {}, nullptr, nullptr, {}, nullptr, &read, false, false,
+              DepthPolicy::FIXED_PLANE, false, false, only_native, &states);
+        };
+        Check(send(!first_motion) && read, "prime the native or shared producer and previous jitter");
+        ++frame.source_sequence;
+        frame.native_jitter_u = .25f;
+        frame.motion_includes_jitter = true;
+        Check(send(!first_motion) && read && delivered.HasGuides(7, 2) && !delivered.HasSuppliedGuides(7, 2)
+                  && delivered.SuppliedMotion() == first_motion && delivered.SuppliedDepth() != first_motion,
+              "a source receipt is not proof of a complete native pair");
+        const auto early = delivered;
+        const auto first_slot = producer.tail_slot;
+        const auto old_reader = producer.ReserveReader(early);
+        Check(old_reader != nullptr, "acquire the original guide reader");
+        frame.native_motion = native_motion.Get();
+        frame.native_depth = native_depth.Get();
+        Check(send(true) && read && read.fence == early.fence && read.value > early.value
+                  && delivered.HasSuppliedGuides(7, 2) && !delivered.HasNativePair(7, 2)
+                  && delivered.guides.source_color == early.guides.source_color
+                  && delivered.guides.dispatched_sources == early.guides.dispatched_sources
+                  && (first_motion ? delivered.guides.motion == early.guides.motion
+                                      && delivered.guides.confidence == early.guides.confidence
+                                   : delivered.guides.depth == early.guides.depth),
+              "normalize just the late field on a new tail without advancing color or claiming a game pair");
+        const auto& slot = *producer.slots[producer.tail_slot];
+        Check(slot.inputs[1].Get() == (first_motion ? nullptr : native_motion.Get())
+                  && slot.inputs[2].Get() == (first_motion ? native_depth.Get() : nullptr),
+              "the old field is absent from the new GPU work");
+        const auto new_reader = producer.ReserveReader(delivered);
+        Check(new_reader != nullptr, "reserve a distinct reader while the old one still owns its view");
+        Wait(read);
+        old_reader->Submitted(early.fence.Get(), early.value);
+        Check(!producer.slots[first_slot]->ReaderRetired(), "the later consumer still pins the original field");
+        const auto m = read_field(delivered.guides.motion);
+        const auto d = read_field(delivered.guides.depth);
+        Check(m[0] == 0 && m[1] == 0x36 && m[2] == 0 && m[3] == 0xb8 && d[0] == 0 && d[1] == 0x3a,
+              "real normalized GPU fields preserve S-1 jitter and reverse depth");
+        if (first_motion) {
+          const auto plane = read_field(early.guides.depth);
+          Check(plane[0] == 0 && plane[1] == 0x38, "the already submitted plane is immutable");
+        }
+        new_reader->Submitted(gpu.fence.Get(), gpu.serial);
+        Check(producer.slots[first_slot]->ReaderRetired(), "retire the inherited field with its final reader");
+        const auto value = delivered.value;
+        Check(send(true) && !read && delivered.value == value, "a complete replay submits no commands");
+        ++frame.source_sequence;
+        frame.native_jitter_u = .375f;
+        Check(send(!first_motion) && read && delivered.HasSuppliedGuides(7, 3),
+              "a supplement does not reset the next real frame");
+        Wait(read);
+        Check(read_field(delivered.guides.motion)[1] == 0x36, "the next frame sees one jitter advance");
+      }
+      backend::client::modules.current = saved;
+      std::cout << "PASS WARP same-source native guide completion and independent reader retirement\n";
+    }
+    {
       backend::OutputDx12 rejected;
       backend::MotionSourceDx12 source;
       backend::AmdFlowReceiptDx12 receipt{};

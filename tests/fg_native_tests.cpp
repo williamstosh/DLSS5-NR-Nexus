@@ -6826,6 +6826,13 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           probe.observed = *frame;
           ++probe.records;
           if (probe.reject) return backend::Result::INVALID_INPUT;
+          if (!frame->want_estimated_depth && !frame->native_motion && frame->native_depth) {
+            *origin = backend::MotionSourceDx12::UNAVAILABLE;
+            *output = {.result = backend::Result::WARMING, .depth = frame->native_depth,
+                .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+                .depth_ready = true};
+            return output->result;
+          }
           const D3D12_TEXTURE_COPY_LOCATION from{.pResource = frame->color, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
           const D3D12_TEXTURE_COPY_LOCATION to{.pResource = probe.readback->readback.Get(),
               .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = probe.readback->footprint};
@@ -6834,7 +6841,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           native::Transition(frame->commands, frame->color, D3D12_RESOURCE_STATE_COPY_SOURCE, frame->color_state);
           *origin = frame->native_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::AMD_ESTIMATED;
           *output = {.result = backend::Result::READY, .motion = frame->native_motion, .depth = frame->native_depth,
-                     .source_generation = frame->source_generation, .source_sequence = frame->source_sequence};
+                     .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+                     .motion_ready = frame->native_motion != nullptr, .depth_ready = frame->native_depth != nullptr};
           return output->result;
         };
         companion->create_native_guides = companion->create;
@@ -6984,7 +6992,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           const auto other_output = rate::MatchPresentOutput(other_key, other_buffer);
           Check(other_output && other_output != direct.application_output && !rate::NativeViewportOutput(viewport),
                 "two physical outputs share a Direct queue without an SL viewport binding");
-          const auto check_tags = [&](uint32_t count, bool reject = false, bool legacy = false) {
+          const auto check_tags = [&](uint32_t count, bool reject = false, bool legacy = false, bool late_depth = false) {
             const auto sequence = ++sr.sr_sequence;
             direct.temporal_source.pair.current.source.sequence = direct.standalone_source.source_sequence = sequence;
             direct.standalone_source_begin_ns = direct.application_time_ns;
@@ -6997,6 +7005,12 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
               tags::FinishTag(tags::SaveBeforeTag(viewport, static_cast<uint32_t>(sequence), images, count, gpu.list.Get()), true);
             }
             submit();
+            // Accept D in the very same application interval. Its own
+            // command list has not yet executed when M first becomes usable.
+            if (late_depth) {
+              gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+              tags::FinishTag(tags::SaveBeforeTag(viewport, static_cast<uint32_t>(sequence), images + 1, 1, gpu.list.Get()), true);
+            }
             direct.application_time_ns = native::SteadyNowNs();
             const auto read_tags = [&](const rate::OutputIdentity& output) {
               const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
@@ -7010,8 +7024,29 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             const auto attempt = native::BeginOrdinaryPresentAttempt(&face.queue, &face);
             probe = {.readback = &readback, .reject = reject};
             native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::EARLY_GUIDES);
-            native::EndOrdinaryPresentAttempt(attempt);
+            const auto early = direct.standalone_guides;
+            if (!late_depth) native::EndOrdinaryPresentAttempt(attempt);
             submit();
+            if (late_depth) {
+              const auto both = read_tags(direct.application_output);
+              Check(early.HasGuides(7, sequence) && early.SuppliedMotion() && !early.SuppliedDepth()
+                        && both && both->depth.snapshot && both->motion.snapshot == accepted->motion.snapshot,
+                    "the second SDK submission completes the same token after the first FG read");
+              native::ordinary_present_attempts.at(&face).effects_may_have_written = true;
+              native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::NORMAL);
+              const auto& joined = direct.standalone_guides;
+              Check(probe.records == 2 && !probe.native_records && !probe.observed.native_motion
+                        && !probe.observed.want_estimated_depth && probe.observed.native_depth == both->depth.texture.Get()
+                        && joined.HasSuppliedGuides(7, sequence) && joined.guides.motion == early.guides.motion
+                        && joined.native_motion_source == both->motion.identity && joined.native_depth_source == both->depth.identity
+                        && joined.value > early.value && joined.fence == early.fence && !joined.HasNativePair(7, sequence),
+                    "only the newly submitted SL depth is read after effects, preserving motion and both identities");
+              native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::NORMAL);
+              Check(probe.records == 2 && !probe.native_records, "a complete pair causes no repeat read");
+              native::EndOrdinaryPresentAttempt(attempt);
+              submit();
+              return;
+            }
             if (reject) {
               Check(probe.records == 1 && !direct.standalone_guides.HasGuides(7, sequence) && read_tags(other_output),
                     "a rejected early recording does not take ownership of the tags");
@@ -7028,6 +7063,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           };
           check_tags(1, true);
           check_tags(1);
+          check_tags(1, false, false, true);
           check_tags(2);
           check_tags(1, false, true);
           check_tags(1, false, true);

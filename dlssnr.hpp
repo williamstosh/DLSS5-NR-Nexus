@@ -1387,7 +1387,7 @@ struct Dx11PreEffectsFallback {
 
   bool Needed(const temporal_backend::client::Delivery* delivery) const noexcept {
     return !attempted && frontend != nullptr && module != nullptr && module->capture_pre_effects11 != nullptr
-           && (delivery == nullptr || !delivery->HasGuides(generation, sequence));
+           && (delivery == nullptr || !delivery->HasReadyGuides(generation, sequence));
   }
 
   void Capture() noexcept {

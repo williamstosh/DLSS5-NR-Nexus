@@ -501,6 +501,24 @@ struct Delivery {
            && guides.source_sequence == sequence;
   }
 
+  bool SuppliedMotion() const {
+    return guides.motion_ready && guides.motion && motion_source == MotionSourceDx12::NATIVE;
+  }
+
+  bool SuppliedDepth() const {
+    return guides.depth_ready && guides.depth && native_depth && native_depth_convention_known;
+  }
+
+  bool HasReadyGuides(uint64_t generation, uint64_t sequence) const {
+    return HasGuides(generation, sequence) && guides.motion_ready && guides.motion
+        && motion_source != MotionSourceDx12::UNAVAILABLE && guides.depth_ready && guides.depth;
+  }
+
+  // A receipt proves the queue turn, not that both fields were supplied.
+  bool HasSuppliedGuides(uint64_t generation, uint64_t sequence) const {
+    return HasGuides(generation, sequence) && SuppliedMotion() && SuppliedDepth();
+  }
+
   bool HasNativePair(uint64_t generation, uint64_t sequence) const {
     return native_pair_capture != 0 && native_motion_source != 0 && native_depth_source != 0
         && native_depth && native_depth_convention_known && HasGameMotion() && !discovered_depth
@@ -579,9 +597,15 @@ struct GuideSubmission {
   struct Reader {
     ReadPoint completion;
     std::atomic_bool recording{false};
+    // A supplement publishes a fresh view of one of this slot's textures.
+    // Its edit and its independent downstream reader both keep that field alive.
+    std::shared_ptr<Reader> supplement;
+    ReadPoint producer;
 
-    bool Retired() const noexcept {
+    bool Retired(bool include_supplement = true) const noexcept {
       if (recording.load(std::memory_order_acquire)) return false;
+      if (include_supplement && supplement && (!supplement->Retired()
+          || supplement->producer.fence->GetCompletedValue() < supplement->producer.value)) return false;
       return completion.value == 0 || (completion.fence && completion.fence->GetCompletedValue() >= completion.value);
     }
 
@@ -790,7 +814,7 @@ struct GuideSubmission {
     if (!delivery.context || !delivery.value || delivery.fence.Get() != fence.Get()) return {};
     for (auto& slot : slots) {
       if (!slot || slot->guide_value != delivery.value || slot->source != delivery.context) continue;
-      if (!slot->ReaderRetired()) return {};
+      if (slot->reader && !slot->reader->Retired(false)) return {};
       if (!slot->reader) slot->reader = std::make_shared<Reader>();
       slot->reader->recording.store(true, std::memory_order_release);
       return slot->reader;
@@ -802,9 +826,18 @@ struct GuideSubmission {
   // delivery (and its reader) for callers that require game motion.
   std::optional<Delivery> EstimatedMotion(const Delivery& original) const {
     if (!original.HasNativeMotion() || !original.context || !original.value || original.fence != fence) return {};
+    // A later depth normalization can retain both original motion views.
+    const Reader* shared_reader = nullptr;
     for (const auto& slot : slots) {
-      if (!slot || slot->guide_value != original.value || slot->source != original.context
-          || !slot->scene_motion_source) continue;
+      if (slot && slot->guide_value == original.value && slot->source == original.context) {
+        if (slot->reader && slot->reader->producer) shared_reader = slot->reader.get();
+        break;
+      }
+    }
+    for (const auto& slot : slots) {
+      if (!slot || slot->source != original.context || !slot->scene_motion_source) continue;
+      if (slot->guide_value != original.value
+          && (!shared_reader || !slot->reader || slot->reader->supplement.get() != shared_reader)) continue;
       const auto& flow = slot->scene_motion;
       if (flow.result != Result::READY || !flow.motion_ready || !flow.motion
           || !original.HasGuides(flow.source_generation, flow.source_sequence)
@@ -992,6 +1025,7 @@ struct GuideSubmission {
                           edit, fence->GetCompletedValue())) return true;
       tail_slot = index;
       slot->fence_value = slot->edit_value = ++submitted;
+      if (slot->reader && slot->reader->producer) slot->reader->producer.value = submitted;
       if (read_point != nullptr) *read_point = {.fence = fence, .value = submitted};
       const bool sealed = SealTail() || (SUCCEEDED(device->GetDeviceRemovedReason()) && SealTail());
       edit.settle(edit.context, true, sealed ? fence.Get() : nullptr, sealed ? submitted : 0);
@@ -1071,6 +1105,7 @@ struct GuideSubmission {
     if (depth_policy.has_value()) {
       depth_policy = DepthPolicy::FIXED_PLANE;
     }
+    Slot* earlier = nullptr;
     if (depth_policy.has_value() && !body_only) {
       const SourceVersion source{.generation = frame.source_generation, .sequence = frame.source_sequence,
           .color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.color)),
@@ -1081,19 +1116,36 @@ struct GuideSubmission {
       const bool recover_native_fields = may_normalize_failed_claim && native_only && native_states != nullptr && !edit;
       if (source == claimed_source && !recover_native_fields) {
         if (!delivery->HasGuides(source.generation, source.sequence) || delivery->fence.Get() != fence.Get()
-            || delivery->context == nullptr || delivery->context->native_only != native_only) return false;
-        if (edit == nullptr || delivery->depth_binding == DepthBindingDx12::UNAVAILABLE) return true;
-        return EditSubmitted(owner, frame, *delivery, *edit, read_point);
+            || delivery->context == nullptr) return false;
+        if (delivery->SuppliedMotion() || delivery->reset || frame.reset
+            || (frame.motion_includes_jitter && (!frame.native_jitter_known
+                || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v)))) frame.native_motion = nullptr;
+        if (delivery->SuppliedDepth()) frame.native_depth = nullptr;
+        if (!frame.native_motion && !frame.native_depth) {
+          if (edit == nullptr || delivery->depth_binding == DepthBindingDx12::UNAVAILABLE) return true;
+          return EditSubmitted(owner, frame, *delivery, *edit, read_point);
+        }
+        for (const auto& prior : slots) {
+          if (prior && prior->guide_value == delivery->value && prior->source == delivery->context) earlier = prior.get();
+        }
+        if (!earlier || (earlier->reader && earlier->reader->supplement)
+            || (edit && (delivery->edited || earlier->edit_value)) || staged) return false;
+        // Record only the newly supplied fields on the same color history.
+        // A late native-only read can safely use an existing shared recorder.
+        nvof = {};
+        camera = nullptr;
+        snapshot_for_xefg = false;
+        frame.want_estimated_depth = false;
       }
       if (source.generation == claimed_source.generation && source.sequence < claimed_source.sequence) return false;
-      if (source.generation == claimed_source.generation && source.sequence == claimed_source.sequence) {
+      if (!earlier && source.generation == claimed_source.generation && source.sequence == claimed_source.sequence) {
         // A newly written S with the same source clock cannot reuse the
         // previous product or its history on the companion.
         *delivery = {};
         frame.reset = true;
       }
       claimed_source = source;
-      may_normalize_failed_claim = !native_only && !edit;
+      may_normalize_failed_claim = !earlier && !native_only && !edit;
     }
     const auto index = next_guide_slot;
     auto& ring_slot = slots[index];
@@ -1105,6 +1157,12 @@ struct GuideSubmission {
       ring_slot = std::move(created);
     }
     auto& slot = *ring_slot;
+    if (earlier == &slot) return false;
+    if (slot.reader && (slot.reader->supplement || slot.reader->producer)) slot.reader.reset();
+    if (earlier) {
+      if (!earlier->reader) earlier->reader = std::make_shared<Reader>();
+      if (!slot.reader) slot.reader = std::make_shared<Reader>();
+    }
     slot.guide_value = slot.edit_value = 0;
     if (edit == nullptr && slot.edit_device != nullptr) slot.ReleaseEdit();
     slot.scene_motion_source.reset();
@@ -1137,9 +1195,9 @@ struct GuideSubmission {
     const auto active = AnalysisSourceExtent(static_cast<uint32_t>(desc.Width), desc.Height,
         frame.visible_x, frame.visible_y, frame.visible_width, frame.visible_height);
     const auto analysis = AmdAnalysisExtent(static_cast<uint32_t>(desc.Width), desc.Height, settings, active);
-    if (current == nullptr || current->width != desc.Width || current->height != desc.Height
+    if (!earlier && (current == nullptr || current->width != desc.Width || current->height != desc.Height
         || current->format != desc.Format || current->device != device.Get() || current->requested_analysis != analysis
-        || current->native_only != native_only) {
+        || current->native_only != native_only)) {
       if (staged) {
         if (FAILED(slot.commands->Close())) slot.commands.Reset();
         return false;
@@ -1169,7 +1227,7 @@ struct GuideSubmission {
         // list was rejected. Leave its owner to drain the actual GPU use.
         producer->DiscardNvof(frame);
       }
-      delivery->context.reset();
+      if (!earlier) delivery->context.reset();
     };
     OutputDx12 output;
     MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
@@ -1204,16 +1262,39 @@ struct GuideSubmission {
             && output.source_sequence == frame.source_sequence
         : (result == Result::READY || result == Result::WARMING);
     const auto guide_close = slot.commands->Close();
-    if (FAILED(guide_close) || !valid_record) {
+    // Older companions can replay the earlier receipt unchanged. Never
+    // relabel such a replay as a new SDK read or a real depth plane.
+    const bool new_motion = earlier && frame.native_motion && motion_source == MotionSourceDx12::NATIVE
+        && output.motion_ready && output.motion && output.motion != delivery->guides.motion;
+    const bool new_depth = earlier && frame.native_depth && output.depth_ready
+        && output.depth && output.depth != delivery->guides.depth;
+    if (FAILED(guide_close) || !valid_record || (earlier && ((!new_motion && !new_depth)
+        || output.source_generation != frame.source_generation || output.source_sequence != frame.source_sequence
+        || output.width != delivery->guides.width || output.height != delivery->guides.height))) {
       discard_pending();
       if (FAILED(guide_close)) slot.commands.Reset();
       return false;
+    }
+    if (earlier) {
+      if (!new_motion) {
+        output.motion = delivery->guides.motion;
+        output.motion_ready = delivery->guides.motion_ready;
+        output.confidence = delivery->guides.confidence;
+        motion_source = delivery->motion_source;
+        output.result = delivery->guides.result;
+      }
+      if (!new_depth) {
+        output.depth = delivery->guides.depth;
+        output.depth_ready = delivery->guides.depth_ready;
+      }
+      output.source_color = delivery->guides.source_color;
+      output.dispatched_sources = delivery->guides.dispatched_sources;
     }
     bool ordered_by_nvof = (nvof_outcome.result == Result::READY || nvof_outcome.result == Result::WARMING);
     const bool use_native_motion = frame.native_motion != nullptr
         && (!frame.motion_includes_jitter || (frame.native_jitter_known && std::isfinite(frame.native_jitter_u)
                                               && std::isfinite(frame.native_jitter_v)));
-    if (use_native_motion && (video_flow || (separate_flow && !native_only && motion_source == MotionSourceDx12::NATIVE))) {
+    if (!earlier && use_native_motion && (video_flow || (separate_flow && !native_only && motion_source == MotionSourceDx12::NATIVE))) {
       // Only an explicit second flow reader needs a separate estimate.
       const auto flow_analysis = video_flow
           ? AmdAnalysisExtent(producer->width, producer->height, amd_settings, active) : analysis;
@@ -1298,7 +1379,9 @@ struct GuideSubmission {
     }
     const auto adopted_policy = (slot.source->module->record_shared_guides != nullptr ? depth_policy : std::nullopt);
     auto depth_binding = DepthBindingDx12::UNAVAILABLE;
-    if (output.depth_ready && frame.native_depth != nullptr) {
+    if (earlier && !new_depth) {
+      depth_binding = delivery->depth_binding;
+    } else if (output.depth_ready && frame.native_depth != nullptr) {
       depth_binding = DepthBindingDx12::NATIVE;
     } else if (output.depth_ready && adopted_policy.has_value()) {
       depth_binding = DepthBindingDx12::FIXED_PLANE;
@@ -1397,6 +1480,10 @@ struct GuideSubmission {
     tail_slot = index;
     next_guide_slot = (index + 1) % RING_SIZE;
     slot.fence_value = slot.guide_value = ++submitted;
+    if (earlier) {
+      slot.reader->producer = {.fence = fence, .value = submitted};
+      earlier->reader->supplement = slot.reader;
+    }
     if (claimed_edit) slot.edit_value = submitted;
     if (read_point != nullptr) {
       // This receipt covers the exact Execute even if its first Signal fails.
@@ -1416,7 +1503,7 @@ struct GuideSubmission {
         edit->settle(edit->context, true, nullptr, 0);
       }
       if (!recovered) {
-        delivery->context.reset();
+        if (!earlier) delivery->context.reset();
         return false;
       }
     }
@@ -1425,28 +1512,32 @@ struct GuideSubmission {
     // The delivery (including its context) may be reused. Only the owner
     // of this SR capture can associate native identity and phase with it.
     delivery->native_pair_capture = 0;
-    delivery->native_motion_source = 0;
-    delivery->reconstructed_motion = false;
-    delivery->discovered_motion = false;
-    delivery->discovered_depth = false;
-    delivery->game_motion_phase_known = false;
-    delivery->raster_jitter_uv.reset();
-    if (motion_source == MotionSourceDx12::NATIVE && frame.native_jitter_known
-        && std::isfinite(frame.native_jitter_u) && std::isfinite(frame.native_jitter_v)) {
-      delivery->raster_jitter_uv = std::array{frame.native_jitter_u, frame.native_jitter_v};
+    if (!earlier || new_motion) {
+      delivery->native_motion_source = 0;
+      delivery->reconstructed_motion = false;
+      delivery->discovered_motion = false;
+      delivery->game_motion_phase_known = false;
+      delivery->raster_jitter_uv.reset();
+      if (motion_source == MotionSourceDx12::NATIVE && frame.native_jitter_known
+          && std::isfinite(frame.native_jitter_u) && std::isfinite(frame.native_jitter_v)) {
+        delivery->raster_jitter_uv = std::array{frame.native_jitter_u, frame.native_jitter_v};
+      }
+      delivery->nvof = nvof_outcome;
+      delivery->nvof_settings = nvof_settings;
+      delivery->motion_source = motion_source;
+      delivery->amd_analysis = ObserveAmdAnalysis(slot.source->analysis, {.width = slot.source->width, .height = slot.source->height},
+                                                  frame, motion_source, output, amd_flow);
     }
-    delivery->native_depth = frame.native_depth != nullptr;
-    delivery->native_depth_inverted = frame.native_depth_inverted;
-    delivery->native_depth_convention_known = frame.native_depth != nullptr;
-    delivery->native_depth_source = reinterpret_cast<uintptr_t>(frame.native_depth);
-    delivery->reset = frame.reset;
-    delivery->nvof = nvof_outcome;
-    delivery->nvof_settings = nvof_settings;
-    delivery->motion_source = motion_source;
-    delivery->depth_policy = adopted_policy;
-    delivery->depth_binding = depth_binding;
-    delivery->amd_analysis = ObserveAmdAnalysis(slot.source->analysis, {.width = slot.source->width, .height = slot.source->height},
-                                                frame, motion_source, output, amd_flow);
+    if (!earlier || new_depth) {
+      delivery->discovered_depth = false;
+      delivery->native_depth = frame.native_depth != nullptr;
+      delivery->native_depth_inverted = frame.native_depth_inverted;
+      delivery->native_depth_convention_known = frame.native_depth != nullptr;
+      delivery->native_depth_source = reinterpret_cast<uintptr_t>(frame.native_depth);
+      delivery->depth_policy = adopted_policy;
+      delivery->depth_binding = depth_binding;
+    }
+    delivery->reset = frame.reset || (earlier && delivery->reset);
     delivery->fence = fence;
     delivery->value = submitted;
 #if defined(NR_NEXUS_DEV_CONTROL)

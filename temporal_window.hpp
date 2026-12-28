@@ -701,16 +701,31 @@ inline void ObserveStandaloneGuides(PresentStream& stream) {
   scene_feed::Record(output, output.generation, sequence, scene_feed::Consumer::GUIDES, motion, depth);
 }
 
+// The queue receipt and the two normalized fields have independent
+// lifetimes. Let the late reader acquire only genuinely missing inputs.
+inline PresentGuideSet::NrFields SubmittedStandaloneFields(const PresentStream& stream, uint64_t sequence,
+                                                         bool include_nr, bool include_early = true) {
+  PresentGuideSet::NrFields fields;
+  const auto add = [&](const temporal_backend::client::Delivery& delivery) {
+    if (!delivery.HasGuides(stream.temporal_epoch, sequence)) return;
+    fields.motion |= delivery.SuppliedMotion();
+    fields.depth |= delivery.SuppliedDepth();
+  };
+  if (include_early) add(stream.standalone_guides);
+  if (include_nr) add(stream.temporal_delivery);
+  return fields;
+}
+
 // DX11 pre-effects FG and the DLAA color writer share the same lease. A
 // failed submitted read cannot be retried from an unfenced texture.
 template <typename Submit>
 inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::FrameDx12* frame,
     const PresentGuideSet* capture, const scene_feed::dx11::ue4::Fields* scene,
-    bool allow_scene_motion, bool force_flow, const Submit& submit) {
+    bool allow_scene_motion, bool force_flow, const Submit& submit, PresentGuideSet::NrFields have = {}) {
   if (bridge.context_native == nullptr) return false;
   const auto saved = capture ? capture->Dx11NormalizedFields() : PresentGuideSet::NrFields{};
-  auto* motion = saved.motion ? capture->motion11 : nullptr;
-  auto* depth = saved.depth ? capture->depth11 : nullptr;
+  auto* motion = !have.motion && saved.motion ? capture->motion11 : nullptr;
+  auto* depth = !have.depth && saved.depth ? capture->depth11 : nullptr;
   if (capture) {
     const auto& contract = capture->contract;
     frame->reset |= contract.frame_reset != 0;
@@ -724,9 +739,9 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
   if (force_flow) {
     motion = nullptr;
   }
-  const bool scene_motion = !motion && allow_scene_motion && !force_flow && scene && scene->motion
+  const bool scene_motion = !have.motion && !motion && allow_scene_motion && !force_flow && scene && scene->motion
       && !frame->reset && !stream->temporal_game_reset && stream->temporal_source.pair.continuous;
-  const bool discovered = !depth && scene && scene->depth;
+  const bool discovered = !have.depth && !depth && scene && scene->depth;
   if (scene_motion) {
     motion = scene->motion.Get();
   }
@@ -751,6 +766,8 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
   if (!lease) return false;
   auto* motion12 = lease.Motion12();
   bool submitted = false;
+  const auto prior_value = stream->standalone_guides.value;
+  const auto* prior_fence = stream->standalone_guides.fence.Get();
   const auto status = lease.SubmitRead([&](ID3D12Resource* depth12) {
     if (motion12 && scene_motion) {
       // Decoded fields already use current-to-previous UV over the visible image.
@@ -786,19 +803,21 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
   }
   const auto epoch = frame->source_generation;
   const auto sequence = frame->source_sequence;
-  if (!submitted || !delivery.HasGuides(epoch, sequence)) return true;
+  if (!submitted || !delivery.HasGuides(epoch, sequence)
+      || (delivery.value == prior_value && delivery.fence.Get() == prior_fence)) return true;
   const bool used_scene_motion = scene_motion && frame->native_motion
       && delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
-  delivery.reconstructed_motion = used_scene_motion && !scene->discovered_motion;
-  delivery.discovered_motion = used_scene_motion && scene->discovered_motion;
-  delivery.discovered_depth = discovered && delivery.native_depth;
-  if (delivery.discovered_depth) {
-    delivery.native_depth_source = StandaloneDepthIdentity(reinterpret_cast<uint64_t>(depth));
-  } else if (capture && delivery.native_depth) {
-    delivery.native_depth_source = capture->native_depth_source;
+  if (frame->native_motion) {
+    delivery.reconstructed_motion = used_scene_motion && !scene->discovered_motion;
+    delivery.discovered_motion = used_scene_motion && scene->discovered_motion;
+  }
+  if (frame->native_depth && delivery.native_depth) {
+    delivery.discovered_depth = discovered;
+    delivery.native_depth_source = discovered ? StandaloneDepthIdentity(reinterpret_cast<uint64_t>(depth))
+                                              : capture->native_depth_source;
   }
   if (capture) {
-    if (delivery.HasGameMotion()) {
+    if (frame->native_motion && delivery.HasGameMotion()) {
       delivery.native_motion_source = capture->native_motion_source;
       if (delivery.discovered_depth && capture->contract.has_jitter && capture->contract.input_width
           && capture->contract.input_height) {
@@ -806,7 +825,8 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
                                       {capture->contract.jitter_x, capture->contract.jitter_y});
       }
     }
-    if (capture->dx11_full_sr_output && frame->native_jitter_known && capture->contract.has_jitter) {
+    if (frame->native_motion && frame->native_depth && capture->dx11_full_sr_output
+        && frame->native_jitter_known && capture->contract.has_jitter) {
       delivery.StampNativePair(capture->serial, capture->native_motion_source, capture->native_depth_source,
                                epoch, sequence, {capture->contract.jitter_x, capture->contract.jitter_y});
     }
@@ -855,8 +875,13 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     if ((!fg_guides && !video_guides)
         || stream.temporal_epoch != request.epoch || pair.current.source.sequence != request.sequence
         || !stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_media_source.associated
-        || stream.temporal_delivery.edited || stream.temporal_delivery.HasGuides(request.epoch, request.sequence)
-        || stream.standalone_guides.HasGuides(request.epoch, request.sequence)) return;
+        || stream.temporal_delivery.edited) return;
+    const auto& prior = stream.standalone_dx11_early;
+    const bool same_capture = prior.color == captured.color && prior.producer_fence == captured.producer_fence
+        && prior.producer_value == captured.producer_value && prior.buffer_generation == captured.buffer_generation
+        && prior.application_attempt == captured.application_attempt && prior.color_space == captured.color_space;
+    const auto have = SubmittedStandaloneFields(stream, request.sequence, fg_guides && !video_guides, same_capture);
+    if (have.motion && have.depth) return;
     auto* native_guides = SelectStandaloneNativeGuides(stream, captured.application_color,
         renodx::utils::directx::NativeIdentity(bridge.context_native), true, !fg_guides);
     if (request.partial_capture != 0
@@ -889,13 +914,18 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
               {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
               captured.producer_fence, captured.producer_value, RequestedTemporalNvof(),
               RequestedAmdAnalysisSettings(), RequestedTemporalDepthPolicy())) return true;
+      const bool depth_only = have.motion && !frame.native_motion;
+      if (!frame.native_motion && !frame.native_depth
+          && (depth_only || (same_capture && stream.standalone_guides.HasGuides(request.epoch, request.sequence)))) return false;
+      if (have.depth) frame.want_estimated_depth = false;
+      const temporal_backend::client::GuideSubmission::NativeStates states;
       return stream.standalone_submission.Submit(captured.queue, frame,
           {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
           captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(),
           (virtual_view ? nullptr : &kStandaloneCameraShader), nullptr, RequestedAmdAnalysisSettings(),
           &kStandaloneSdkDepthShader, nullptr, false, share_with_nr || video_guides, RequestedTemporalDepthPolicy(),
-          /*snapshot_for_xefg=*/false, /*early_camera_completion=*/!virtual_view, native_only,
-          nullptr, nullptr, false, {}, video_nr);
+          /*snapshot_for_xefg=*/false, /*early_camera_completion=*/!virtual_view, native_only || depth_only,
+          &states, nullptr, false, {}, video_nr);
     };
     const auto bind_motion = [&](ID3D12Resource* motion, const FeatureState& contract) {
       if (motion == nullptr) return;
@@ -917,13 +947,13 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     const bool ordered = native_guides != nullptr && native_guides->dx11_ordered_sr_output;
     ApplyOrderedDx11Reset(stream, native_guides, frame);
     const auto saved = native_guides ? native_guides->Dx11NormalizedFields() : PresentGuideSet::NrFields{};
-    auto* native_motion11 = saved.motion ? native_guides->motion11 : nullptr;
-    auto* native_depth11 = saved.depth ? native_guides->depth11 : nullptr;
+    auto* native_motion11 = !have.motion && saved.motion ? native_guides->motion11 : nullptr;
+    auto* native_depth11 = !have.depth && saved.depth ? native_guides->depth11 : nullptr;
     const bool captured_pair = native_motion11 != nullptr && native_depth11 != nullptr
         && native_guides->dx11_full_sr_output;
     const bool sr_fields = native_guides && native_guides->dx11_full_sr_output && (native_motion11 || native_depth11);
     const auto& observed = stream.standalone_camera_frames[request.sequence % stream.standalone_camera_frames.size()];
-    const bool current_depth_view = observed && observed->frame
+    const bool current_depth_view = !have.depth && observed && observed->frame
         == temporal_backend::standalone_xefg_camera::FrameId{request.epoch, request.sequence}
         && observed->surface.depth_resource != 0;
     // A motion-only SR capture can still use the matching observed DSV.
@@ -931,7 +961,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         || (sr_fields && (native_depth11 || !current_depth_view))) {
       const auto* capture = (sr_fields ? native_guides : nullptr);
       if (!ReadStandaloneFieldsDx11(&stream, &frame, capture, scene, fg_guides || video_nr,
-                                    force_flow, submit)
+                                    force_flow, submit, have)
           && !native_only && submit()) {
         ObserveStandaloneGuides(stream);
       }
@@ -996,7 +1026,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           return;
         }
         if (submitted) {
-          if (stream.standalone_guides.native_depth) {
+          if (frame.native_depth && stream.standalone_guides.native_depth) {
             stream.standalone_guides.native_depth_source = native_depth_identity;
             stream.standalone_guides.native_depth_convention_known =
                 native_depth_known || stream.standalone_camera.has_value();
@@ -2369,10 +2399,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool fg_guides = stream.temporal_fg_owner && !color_only;
     capture_pre_effects = (fg_guides || video_guides) && stream.temporal_source_new
                           && api == reshade::api::device_api::d3d11
-                          && !stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence);
+                          && !stream.temporal_delivery.HasSuppliedGuides(stream.temporal_epoch, sequence);
     if (capture_pre_effects && full_dx11_pre_effects_event && !stream.temporal_source_pending
         && !stream.temporal_media_source.associated && stream.present_sr != PresentSrChoice::DLAA
-        && !stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) {
+        && !stream.standalone_guides.HasSuppliedGuides(stream.temporal_epoch, sequence)) {
       const auto* device = renodx::utils::directx::NativeIdentity(
           reinterpret_cast<IUnknown*>(queue->get_device()->get_native()));
       const bool nr_reader_ready = nr_present && !video_guides && dx11_pre_effects && bridge.queue
@@ -2911,7 +2941,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     stream.prepared_dlaa_amd_analysis = {};
     stream.dlaa.status = {.result = native_dlaa::Result::UNSUPPORTED, .reason = "output_has_no_color_access"};
   }
-  if (!stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_delivery.edited) {
+  if (!stream.temporal_source_new || stream.temporal_source_pending
+      || (turn != StandaloneSourceTurn::NORMAL && stream.temporal_delivery.edited)) {
     if (before_nr) {
       stream.dlaa.status = {.result = native_dlaa::Result::BUSY, .reason = "current_source_unconfirmed"};
     }
@@ -2923,8 +2954,10 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const bool game_guides = before_nr && !bridged && game_input
       && stream.native_input.Matches(stream.temporal_frontend, stream.temporal_epoch, sequence)
       && stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence);
-  if (!native_color && (stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence)
-      || (!game_guides && stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)))) return;
+  const bool game_packet = game_input && stream.native_input.Matches(stream.temporal_frontend, stream.temporal_epoch, sequence);
+  if (!native_color && !game_guides && (!game_input || game_packet)
+      && (stream.standalone_guides.HasSuppliedGuides(stream.temporal_epoch, sequence)
+          || (!video_guides && !game_input && stream.temporal_delivery.HasSuppliedGuides(stream.temporal_epoch, sequence)))) return;
   const auto space = (pair.current.encoding == temporal_guides::Encoding::PQ      ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                       : pair.current.encoding == temporal_guides::Encoding::SCRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                                                                                   : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
@@ -2956,7 +2989,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
       .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
   const bool video_nr = video_guides && video::OwnsNr();
-  if (game_input && early_guides && (fg_guides || native_color)) {
+  if (game_input && early_guides && !game_packet && (fg_guides || native_color)) {
     queue->flush_immediate_command_list();
     fg::xefg::WithOrdinaryPresentCommit(owner->second.event_access, [&]() {
       SubmitGameFgGuides(stream, native_queue, frame, native_color, video_guides, application_attempt);
@@ -2964,8 +2997,13 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     });
     // A Frayxel token authorizes color only. An attached video reader
     // still needs its own inputs if the game supplied no usable pair.
-    if (!video_guides || stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) return;
+    if (!video_guides || stream.standalone_guides.HasSuppliedGuides(stream.temporal_epoch, sequence)) return;
   }
+  if (game_packet && early_guides && !video_guides) return;
+  const bool guide_turn = !before_nr;
+  const auto have = guide_turn ? SubmittedStandaloneFields(stream, sequence, !game_input && !video_guides)
+                               : PresentGuideSet::NrFields{};
+  if (have.motion && have.depth) return;
   auto* native_guides = bridged || game_guides ? nullptr
       : before_nr ? SelectDlaaGuides(stream, color, native_queue, false)
                   : SelectStandaloneNativeGuides(stream, color, native_queue, false, video_guides && !fg_guides);
@@ -2989,9 +3027,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       if (!available.motion) frame.native_motion = nullptr;
       if (!available.depth) frame.native_depth = nullptr;
     }
-    if (force_flow) {
-      frame.native_motion = nullptr;
-    }
+    if (force_flow || have.motion) frame.native_motion = nullptr;
+    if (have.depth) frame.native_depth = nullptr;
   }
   const auto& observed_depth = stream.standalone_depth12;
   const bool ordinary_dlaa = before_nr && dlaa_requested && stream.ordinary_depth_owner
@@ -3000,24 +3037,29 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   if (!bridged && !game_guides) {
     sl_tags = ordinary_sl_guides::ReadMissing(stream.application_output, native_queue, stream.standalone_source_begin_ns,
         stream.application_time_ns, native_guides ? &native_guides->sr_source : nullptr,
-        frame.native_motion != nullptr, frame.native_depth != nullptr, force_flow);
+        have.motion || frame.native_motion, have.depth || frame.native_depth, force_flow);
     if (sl_tags) BindApplicationTagsDx12(frame, *sl_tags, force_flow, native_guides ? &native_guides->contract : nullptr);
   }
   if (native_only && !before_nr) {
     if ((!stream.temporal_fg_owner && !video_guides) || stream.temporal_media_source.associated) return;
-    if (!sl_tags && (!native_guides || !native_guides->dx12_full_sr_output)) return;
+    if (!have.motion && !sl_tags && (!native_guides || !native_guides->dx12_full_sr_output)) return;
   }
   const bool depth_supplied = frame.native_depth != nullptr;
-  if (!depth_supplied && !game_guides && !bridged && observed_depth && (fg_guides || ordinary_dlaa || video_guides)) {
+  if (!depth_supplied && !have.depth && !game_guides && !bridged && observed_depth && (fg_guides || ordinary_dlaa || video_guides)) {
     frame.native_depth = ordinary_dlaa ? ResolveOrdinaryDepth12(stream, owner->second, native_queue, frame)
         : ResolveSceneDepth12(stream, native_queue, frame);
     if (frame.native_depth) frame.native_depth_inverted = observed_depth.source.reversed;
   }
   // A partial SDK read remains usable after effects, but the edited color
   // cannot supply a missing motion field.
-  const bool edited_scene = turn == StandaloneSourceTurn::NORMAL && owner != ordinary_present_attempts.end()
-      && owner->second.attempt == application_attempt && !owner->second.AllowsSceneEstimation();
-  if (edited_scene && !frame.native_motion && !frame.native_depth) return;
+  const bool edited_scene = turn == StandaloneSourceTurn::NORMAL && (stream.temporal_delivery.edited
+      || (owner != ordinary_present_attempts.end() && owner->second.attempt == application_attempt
+          && !owner->second.AllowsSceneEstimation()));
+  const bool depth_only = have.motion && !frame.native_motion;
+  if (!frame.native_motion && !frame.native_depth
+      && (edited_scene || depth_only || (guide_turn && (stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)
+          || (!game_input && !video_guides && stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence)))))) return;
+  if (have.depth) frame.want_estimated_depth = false;
   const bool partial_native = (frame.native_motion != nullptr) != (frame.native_depth != nullptr);
   if (early_guides && !video_guides && !native_only && xefg && !virtual_view && !partial_native && !sl_tags
       && enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent) return;
@@ -3289,7 +3331,9 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       }
       return submitted;
     }
-    if (private_guides && !OrderStandaloneDx12GuideRead(*native_guides, native_queue)) return false;
+    const bool read_capture = native_guides && ((frame.native_motion && !(sl_tags && sl_tags->motion.texture))
+        || (depth_supplied && !(sl_tags && sl_tags->depth.texture)));
+    if (read_capture && private_guides && !OrderStandaloneDx12GuideRead(*native_guides, native_queue)) return false;
     if (video_guides && !fg_requested && !native_only && !native_guides && !dlaa_requested
         && sr::video::passes_before.load() == 0
         && stream.standalone_submission.TryStage(native_queue, frame,
@@ -3303,19 +3347,22 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         nullptr, 0, nullptr, supplied_motion ? temporal_backend::NvofOptionDx12{} : RequestedTemporalNvof(),
         (xefg && !virtual_view && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point,
-        false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only || edited_scene,
-        edited_scene ? &shader_read_states : nullptr, nullptr, false, confirmed_scene_depth, video_nr);
+        false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only || edited_scene || depth_only,
+        (native_only || edited_scene || depth_only) && guide_turn ? &shader_read_states : nullptr,
+        nullptr, false, confirmed_scene_depth, video_nr);
     depth_turn.Release();
     if (sl_tags && read_point) {
-      FinishApplicationTagsDx12(*sl_tags, frame, native_guides, depth_supplied, stream.application_output, read_point,
+      FinishApplicationTagsDx12(*sl_tags, frame, read_capture && !have.Any() ? native_guides : nullptr,
+                                depth_supplied, stream.application_output, read_point,
                                 submitted ? &stream.standalone_guides : nullptr);
-      if (submitted && !native_guides && frame.native_motion && depth_supplied && sl_tags->parameters && sl_tags->jitter_known) {
+      if (submitted && !have.Any() && !native_guides && frame.native_motion && depth_supplied
+          && sl_tags->parameters && sl_tags->jitter_known) {
         stream.standalone_guides.StampNativePair(sl_tags->motion_revision, sl_tags->motion.identity,
             sl_tags->depth.identity, stream.temporal_epoch, sequence,
             {sl_tags->parameters->jitter_x, sl_tags->parameters->jitter_y});
       }
     }
-    if (native_guides != nullptr && read_point) {
+    if (read_capture && read_point) {
       native_guides->standalone_readers.emplace_back(std::move(read_point.fence), read_point.value);
     }
     if (submitted && confirmed_scene_depth) {
@@ -3325,12 +3372,15 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         stream.AttributeSceneDepth12(stream.standalone_guides);
       }
     }
-    if (submitted && native_guides != nullptr) {
+    if (submitted && read_capture && read_point.value) {
+      if (frame.native_motion && !sl_tags && stream.standalone_guides.HasGameMotion()) {
+        stream.standalone_guides.native_motion_source = native_guides->native_motion_source;
+      }
       if (depth_supplied && !sl_tags) stream.standalone_guides.native_depth_source = native_guides->native_depth_source;
       if (private_guides != nullptr) {
         stream.standalone_dx12_guides = {.frame = {stream.temporal_epoch, sequence}, .read = native_guides->dx12_guide_read};
       }
-      if (!sl_tags && frame.native_jitter_known && depth_supplied && native_guides->dx12_full_sr_output) {
+      if (!sl_tags && frame.native_motion && frame.native_jitter_known && depth_supplied && native_guides->dx12_full_sr_output) {
         stream.standalone_guides.StampNativePair(native_guides->serial, native_guides->native_motion_source,
             native_guides->native_depth_source, stream.temporal_epoch, sequence,
             {native_guides->contract.jitter_x, native_guides->contract.jitter_y});
@@ -3455,7 +3505,7 @@ inline void OnDx11PresentColor(
           || frame.temporal_source.pair.current.source.sequence != fallback.sequence
           || frame.temporal_delivery.edited
           || !fallback.Needed(&frame.temporal_delivery)
-          || frame.standalone_guides.HasGuides(fallback.generation, fallback.sequence)) return;
+          || frame.standalone_guides.HasReadyGuides(fallback.generation, fallback.sequence)) return;
     }
     // A deferred color turn still needs its original guide source now.
     // This is the last point before ReShade effects can change the image.
