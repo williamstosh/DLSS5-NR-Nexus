@@ -41348,26 +41348,26 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     EditTemporalIntegerSetting(id, setting, 0, panel::kMaxOutputFps, false, shown);
   };
   const bool streamline_owner = actual.owner == panel::Owner::NEXUS_DLSS_MFG;
-  namespace reflex = temporal_backend::standalone_xefg::streamline;
+  namespace sl_reflex = temporal_backend::standalone_xefg::streamline;
   if (streamline_owner || actual.dlss_game_streamline) {
     uint32_t receipt = 0;
-    if (reflex::Host::Owned() && !actual.dlss_game_streamline) {
-      receipt = reflex::reflex_receipt.load(std::memory_order_acquire);
+    if (sl_reflex::Host::Owned() && !actual.dlss_game_streamline) {
+      receipt = sl_reflex::reflex_receipt.load(std::memory_order_acquire);
     } else if (actual.dlss_game_streamline) {
       const auto game = temporal_backend::sl_game::device_sleep.load(std::memory_order_acquire);
-      if (game.known) receipt = (game.enabled ? (game.boost ? reflex::REFLEX_BOOST : reflex::REFLEX_ON)
-                                             : reflex::REFLEX_OFF) | reflex::REFLEX_GAME_MODE;
+      if (game.known) receipt = (game.enabled ? (game.boost ? sl_reflex::REFLEX_BOOST : sl_reflex::REFLEX_ON)
+                                             : sl_reflex::REFLEX_OFF) | sl_reflex::REFLEX_GAME_MODE;
     }
-    const auto mode = receipt & ~reflex::REFLEX_GAME_MODE;
-    const bool inherited = (receipt & reflex::REFLEX_GAME_MODE) != 0 || actual.dlss_game_streamline;
+    const auto mode = receipt & ~sl_reflex::REFLEX_GAME_MODE;
+    const bool inherited = (receipt & sl_reflex::REFLEX_GAME_MODE) != 0 || actual.dlss_game_streamline;
     ui::RowLabel("NVIDIA Reflex", nullptr, true);
-    const char* applied = (mode == reflex::REFLEX_BOOST ? "On + Boost" : mode == reflex::REFLEX_ON ? "On"
-        : mode == reflex::REFLEX_OFF ? "Off" : "Pending confirmation");
+    const char* applied = (mode == sl_reflex::REFLEX_BOOST ? "On + Boost" : mode == sl_reflex::REFLEX_ON ? "On"
+        : mode == sl_reflex::REFLEX_OFF ? "Off" : "Pending confirmation");
     ImGui::TextWrapped("%s · %s", ui::Tr(applied), ui::Tr(inherited ? "Game mode" : "Nexus mode"));
     if (streamline_owner && !inherited) {
       ToggleSetting(text, kSetReflexBoost, "Reflex Boost",
           "Private Streamline pacing keeps Reflex enabled. Boost is optional; game-owned Reflex settings are preserved.", true);
-      if (kSetReflexBoost.Get() != 0.f && mode == reflex::REFLEX_ON) {
+      if (kSetReflexBoost.Get() != 0.f && mode == sl_reflex::REFLEX_ON) {
         ImGui::TextWrapped("%s", ui::Tr("Boost not applied; Reflex remains On."));
       }
     }
