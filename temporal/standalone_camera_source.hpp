@@ -22,6 +22,7 @@
 #include <variant>
 #include <vector>
 
+#include "../third_party/mfg-unlocker/source/native/scene_feed/capture_order.h"
 #include "scene_depth_copy_dx12.hpp"
 #include "standalone_camera_geometry.hpp"
 
@@ -312,7 +313,12 @@ enum class ListKind { D11_IMMEDIATE,
                       D11_DEFERRED,
                       D11_FINISHED,
                       D12_DIRECT,
+                      D12_COMPUTE,
                       D12_OTHER };
+
+inline bool IsD12(ListKind kind) {
+  return kind == ListKind::D12_DIRECT || kind == ListKind::D12_COMPUTE || kind == ListKind::D12_OTHER;
+}
 
 inline constexpr uint32_t MAX_BUFFER_BYTES = 64 * 1024;
 inline constexpr uint32_t ROOT_CONSTANT_BYTES = 64 * sizeof(uint32_t);
@@ -1163,8 +1169,10 @@ class Observer {
       queue.convention_generation = generation;
       queue.convention = pass.directions;
     }
-    constexpr UINT readable = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-                            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    // MFG Unlocker ReadableNow: another queue can keep sampling the same
+    // plane. Both readers leave the full read mask (including COPY_SOURCE) intact.
+    constexpr UINT readable = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_GENERIC_READ
+                            | D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
     if (!pass.draws || !pass.written || !pass.state || (*pass.state & ~readable)
         || !(*pass.state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         || (queue.convention != 1 && queue.convention != 2)) return {};
@@ -1536,7 +1544,7 @@ class Observer {
       entry->second.velocity = std::make_unique<internal::VelocityRecording>();
       entry->second.velocity->token = velocity_->token;
     }
-    if (kind == internal::ListKind::D12_DIRECT || kind == internal::ListKind::D12_OTHER) {
+    if (internal::IsD12(kind)) {
       native_lists_.insert_or_assign(native, list);
     }
   }
@@ -1570,8 +1578,7 @@ class Observer {
       recording->overflow.reset();
       state.velocity = std::move(recording);
     }
-    if (auto* window = ActiveDepth(state.source.device); window
-        && (state.kind == internal::ListKind::D12_DIRECT || state.kind == internal::ListKind::D12_OTHER)) {
+    if (auto* window = ActiveDepth(state.source.device); window && internal::IsD12(state.kind)) {
       state.depth.token = window->source.token;
       state.depth.watch_only = window->watch_only;
       state.depth.resource = window->source.surface.depth_resource;
@@ -1840,7 +1847,18 @@ class Observer {
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
         const auto before = reinterpret_cast<uintptr_t>(barrier.Aliasing.pResourceBefore);
         const auto after = reinterpret_cast<uintptr_t>(barrier.Aliasing.pResourceAfter);
-        if (!before || !after || before == resource || after == resource) depth.pass.Cut();
+        // MFG Unlocker #266: DLSS-G's asynchronous compute lists can
+        // contain nameless barriers while the game renders on Direct.
+        if (!before && !after && state->kind == internal::ListKind::D12_COMPUTE) continue;
+        if (!before) {
+          // No outgoing identity or heap placement to exclude an overlap.
+          depth.pass.Cut();
+          depth.invalid = true;
+        } else {
+          depth.Overwrite(before);
+          if (after) depth.Overwrite(after);
+        }
+        continue;
       }
       if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
       const auto& change = barrier.Transition;
@@ -1866,8 +1884,8 @@ class Observer {
         if (reinterpret_cast<uintptr_t>(barrier.UAV.pResource) == resource) depth.invalid = true;
         continue;
       }
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) continue;
       if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
-        // Aliasing, including wildcard barriers, breaks resource provenance.
         depth.invalid = true;
         return;
       }
@@ -1889,6 +1907,43 @@ class Observer {
         return;
       }
       depth.state = transition.StateAfter;
+    }
+  }
+
+  // Adapted from MFG Unlocker's OnEnhancedBarrier and ReadableNow
+  // (Michael Robles, MIT). Only plane zero feeds the existing compute SRV.
+  void DepthLayouts(uint64_t native, std::span<const D3D12_BARRIER_GROUP> groups) {
+    const internal::ObservationLock lock(mutex_);
+    auto* state = NativeDepthList(native);
+    auto* motion = velocity_ ? NativeVelocityList(native) : nullptr;
+    if (!state && !motion) return;
+    for (const auto& group : groups) {
+      if (group.Type != D3D12_BARRIER_TYPE_TEXTURE || !group.pTextureBarriers) continue;
+      for (const auto& barrier : std::span{group.pTextureBarriers, group.NumBarriers}) {
+        if (!barrier.pResource || !::scene_feed::order::IncludesBase(barrier.Subresources)) continue;
+        const auto id = reinterpret_cast<uintptr_t>(barrier.pResource);
+        const auto layout = ::scene_feed::order::Layout::Read(barrier);
+        // The Bridge still uses a legacy transition for its motion copy.
+        if (motion && (layout.before != layout.after || layout.discard)) motion->velocity->Cut(id);
+        if (!state) continue;
+        auto& depth = state->depth;
+        if (layout.discard || layout.before == D3D12_BARRIER_LAYOUT_UNDEFINED) {
+          depth.Overwrite(id);
+          continue;
+        }
+        if (id != depth.resource) continue;
+        // Never issue a legacy COPY_SOURCE transition against an enhanced
+        // layout. The mask below describes the in-place SRV only.
+        depth.invalid = true;
+        const bool readable = layout.Complete()
+            && (layout.after == D3D12_BARRIER_LAYOUT_GENERIC_READ || layout.after == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE
+                || layout.after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ
+                || layout.after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE);
+        if (readable && layout.before == layout.after && state->kind == internal::ListKind::D12_COMPUTE) continue;
+        depth.pass.touched = true;
+        depth.pass.written |= layout.before == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE;
+        depth.pass.state = readable ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COMMON;
+      }
     }
   }
 
@@ -2125,7 +2180,7 @@ class Observer {
     const auto entry = lists_.find(list);
     if (entry == lists_.end()) return;
     auto& state = entry->second;
-    if (state.kind != internal::ListKind::D12_DIRECT && state.kind != internal::ListKind::D12_OTHER) return;
+    if (!internal::IsD12(state.kind)) return;
     if (depth_roots) {
       if (state.kind != internal::ListKind::D12_DIRECT || !DepthList(list)) return;
       state.depth.root_camera = true;
@@ -2161,7 +2216,7 @@ class Observer {
     const auto entry = lists_.find(list);
     if (entry == lists_.end()) return;
     auto& state = entry->second;
-    const bool d12 = state.kind == internal::ListKind::D12_DIRECT || state.kind == internal::ListKind::D12_OTHER;
+    const bool d12 = internal::IsD12(state.kind);
     std::erase_if(state.bindings, [d12, stages, parameter, slot](const internal::BoundBytes& binding) {
       return (binding.location.stages & stages) != 0 && binding.location.parameter == parameter
              && (d12 || binding.location.slot == slot);

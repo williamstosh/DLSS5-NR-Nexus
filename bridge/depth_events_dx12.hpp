@@ -128,21 +128,7 @@ struct Command {
     } else if constexpr (Index == 55) {
       Predicate(list, std::get<0>(values) != nullptr);
     } else {
-      source::InvalidateDepthRecording(list);
-      // An enhanced layout change makes just the named texture unsuitable
-      // for a copy recorded with the classic state tracked by the Bridge.
-      if (!velocity) return;
-      const auto groups = std::get<1>(values);
-      for (UINT i = 0; groups && i < std::get<0>(values); ++i) {
-        const auto& group = groups[i];
-        if (group.Type != D3D12_BARRIER_TYPE_TEXTURE) continue;
-        for (UINT j = 0; group.pTextureBarriers && j < group.NumBarriers; ++j) {
-          const auto& barrier = group.pTextureBarriers[j];
-          if (barrier.LayoutBefore != barrier.LayoutAfter || (barrier.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD)) {
-            source::NativeDepthOverwrite(list, barrier.pResource, true);
-          }
-        }
-      }
+      source::NativeDepthLayouts(list, args..., velocity);
     }
   }
 

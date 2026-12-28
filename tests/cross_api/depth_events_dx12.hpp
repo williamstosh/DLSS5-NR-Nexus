@@ -141,8 +141,9 @@ inline void Exercise() {
   Check(!bridge::Present(&queue, &output, true, 1) && !frame(depth, read), "first observed DSV only seeds discovery");
   uint64_t generation = 0;
   {
-    const auto candidate = frame(depth, read);
-    Check(candidate && candidate.reversed && candidate.texture.Get() == &depth && candidate.state == read,
+    const auto shared = read | D3D12_RESOURCE_STATE_COPY_SOURCE;
+    const auto candidate = frame(depth, shared);
+    Check(candidate && candidate.reversed && candidate.texture.Get() == &depth && candidate.state == shared,
           "submitted D24S8 plane is readable and carries its actual direction");
     generation = candidate.generation;
     execute();

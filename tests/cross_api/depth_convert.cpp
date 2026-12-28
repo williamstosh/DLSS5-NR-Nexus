@@ -425,6 +425,12 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
         gpu.list->ClearDepthStencilView(dsv, flags, z[i], stencil, 1, &rect);
       }
       const auto before = snapshot(image.Get(), !reversed, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+      const bool concurrent = full && reversed;
+      const auto read_mask = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+      if (concurrent) {
+        gpu.Transition(image.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, read_mask);
+        gpu.Submit();
+      }
       const auto frame = writer.Record(channel, planes, gpu.device.Get(), gpu.list.Get(), SLOT, demand,
                                        image.Get(), ++generation, reversed);
       Check(bridge::ValidDepth(route, frame) && frame.format == format && frame.reversed == static_cast<uint8_t>(reversed)
@@ -432,8 +438,42 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
       if (!recipient) recipient.reset(bridge::Inherited(frame.texture));
       Check(planes.FullPrecision() == full && (!full || recipient != recipients[0]), "in-slot precision promotion");
       Check(recipient.get() == bridge::Inherited(frame.texture), "slot reuses the shared plane across source changes");
-      // Reuse this exact Direct list and color slot. The second submission
-      // has a smaller, typed motion image with a different row stride.
+      d3d12_test::TextureTransfer parallel;
+      if (concurrent) {
+        // As in MFG Unlocker's readDepthTwice: order both readers after
+        // the draw, but never put a wait between the two SRV dispatches.
+        const D3D12_COMMAND_QUEUE_DESC queue_desc{.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE};
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> compute;
+        ComPtr<ID3D12Fence> done;
+        Require(gpu.device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue)), "async queue");
+        Require(gpu.device->CreateCommandAllocator(queue_desc.Type, IID_PPV_ARGS(&allocator)), "async allocator");
+        Require(gpu.device->CreateCommandList(0, queue_desc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&compute)), "async list");
+        Require(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done)), "async fence");
+        const D3D12_RESOURCE_BARRIER wildcard{.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
+        compute->ResourceBarrier(1, &wildcard);
+        const auto second = writer.Record(channel, planes, gpu.device.Get(), compute.Get(), 0, demand,
+                                          image.Get(), generation, reversed);
+        const bridge::OwnedHandle handle(bridge::Inherited(second.texture));
+        Check(bridge::ValidDepth(route, second) && second.texture != frame.texture, "independent async output");
+        Require(compute->Close(), "close async read");
+        Require(queue->Wait(gpu.fence.Get(), gpu.serial), "order async read after draw");
+        ID3D12CommandList* lists[]{compute.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        Require(queue->Signal(done.Get(), 1), "signal async read");
+        gpu.Submit();
+        Require(gpu.queue->Wait(done.Get(), 1), "join readers before changing source state");
+        auto* plane = planes.Get12(channel, gpu.device.Get(), 0, full).image;
+        parallel = gpu.CreateTextureTransfer(plane);
+        gpu.Transition(plane, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(plane, parallel);
+        gpu.Transition(plane, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        gpu.Transition(image.Get(), read_mask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        gpu.Submit();
+        writer.Release(0);
+      }
+      // The motion image uses the same color slot and can have a smaller row stride.
       const UINT width = reversed ? WIDTH - 3 : WIDTH, height = reversed ? HEIGHT - 2 : HEIGHT;
       const size_t pixel_bytes = (full || snorm) ? 8 : 4;
       std::vector<uint8_t> vectors(width * height * pixel_bytes);
@@ -498,6 +538,10 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
       gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
       gpu.Submit();
       const auto shared = gpu.ReadTexture(transfer);
+      if (concurrent) {
+        Check(gpu.ReadTexture(parallel) == shared, "async and Direct reads of the same D32 produce identical FP32 pixels");
+        std::cout << "DX12 depth async compute + Direct, nameless alias and combined read mask passed\n";
+      }
       const auto delivered = gpu.ReadTexture(motion_transfer);
       Check(delivered.size() == WIDTH * HEIGHT * pixel_bytes, "shared DX12 motion plane size");
       for (UINT y = 0; y < height; ++y) {

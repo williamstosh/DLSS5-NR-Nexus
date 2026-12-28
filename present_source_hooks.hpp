@@ -93,7 +93,8 @@ struct Command {
           depth_source::NativeDepthBarriers(list, args...);
           if (renderer) native_renderer::Barrier(list, args...);
         } else if constexpr (UnknownLayout || Slot == 79) {
-          depth_source::InvalidateDepthRecording(list, Slot == 59);
+          if constexpr (Slot == 80) depth_source::NativeDepthLayouts(list, args...);
+          else depth_source::InvalidateDepthRecording(list, Slot == 59);
           if (!renderer) return;
           using Effect = native_renderer::BoundaryEffect;
           constexpr bool may_draw = Slot == 27 || Slot == 59 || Slot == 79;

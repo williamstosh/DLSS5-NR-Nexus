@@ -128,7 +128,8 @@ inline uint64_t ObserveList(api::command_list* list) {
   if (device->get_api() == api::device_api::d3d12) {
     const auto type = reinterpret_cast<ID3D12CommandList*>(static_cast<uintptr_t>(native))->GetType();
     observer.AddList(id, native, native_device,
-                     type == D3D12_COMMAND_LIST_TYPE_DIRECT ? ListKind::D12_DIRECT : ListKind::D12_OTHER);
+                     type == D3D12_COMMAND_LIST_TYPE_DIRECT ? ListKind::D12_DIRECT
+                     : type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? ListKind::D12_COMPUTE : ListKind::D12_OTHER);
     return id;
   }
   return 0;
@@ -761,6 +762,13 @@ inline void NativeDepthBarriers(ID3D12GraphicsCommandList* list, UINT count,
   if ((!velocity && !SceneDepthArmed()) || count == 0) return;
   if (!barriers) return InvalidateDepthRecording(list);
   internal::Observe([&] { observer.DepthBarriers(reinterpret_cast<uintptr_t>(list), {barriers, count}); });
+}
+
+inline void NativeDepthLayouts(ID3D12GraphicsCommandList* list, UINT count,
+                               const D3D12_BARRIER_GROUP* groups, bool velocity = false) noexcept {
+  if ((!velocity && !SceneDepthArmed()) || !count) return;
+  if (!groups) return InvalidateDepthRecording(list);
+  internal::Observe([&] { observer.DepthLayouts(reinterpret_cast<uintptr_t>(list), {groups, count}); });
 }
 
 inline void NativeDepthMrtPipeline(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pipeline, bool clear_state = false) noexcept {

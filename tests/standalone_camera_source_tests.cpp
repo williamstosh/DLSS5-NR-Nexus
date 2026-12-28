@@ -1650,6 +1650,15 @@ void TestD12BorrowWatch() {
                             D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
       observe.DepthBarriers(NATIVE, {&barrier, 1});
     }
+    if (motion) {
+      // The Bridge uses NativeSubmit for both the game and its async queue.
+      observe.AddList(LIST + 1, NATIVE + 1, SOURCE.device, ListKind::D12_COMPUTE);
+      observe.ResetList(LIST + 1);
+      const D3D12_RESOURCE_BARRIER wildcard{.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
+      observe.DepthBarriers(NATIVE + 1, {&wildcard, 1});
+      observe.CloseList(LIST + 1);
+      NativeBatch(&observe, OTHER_QUEUE, false, NATIVE + 1);
+    }
     camera::VelocityTarget candidate;
     const auto current = seal(&candidate);
     Check(current.has_value(), "the MRT depth draw was submitted");
@@ -1860,7 +1869,8 @@ void TestD12SubmittedVelocity() {
 
 void TestD12SubmittedDepth() {
   enum class Fault { NONE, UNKNOWN_DIRECTION, DIRECTION_CONFLICT, LATE_CLEAR, REVERSE_ORDER, WRONG_QUEUE,
-                     FOREIGN, OTHER_WRITE, DISCARD, ALIAS, SPLIT, PIXEL_ONLY, OTHER_BUFFER, REPLACED };
+                     FOREIGN, OTHER_WRITE, DISCARD, ALIAS, SPLIT, PIXEL_ONLY, OTHER_BUFFER, REPLACED,
+                     COMPUTE_READ, COMPUTE_ALIAS, ENHANCED, ENHANCED_DISCARD, ENHANCED_SPLIT, COMPUTE_LAYOUT };
   const auto capture = [](Fault fault) {
     camera::Observer observe;
     auto token = observe.Activate(SOURCE, false);
@@ -1888,7 +1898,25 @@ void TestD12SubmittedDepth() {
     barrier.Transition = {reinterpret_cast<ID3D12Resource*>(MAIN_DEPTH), 0, D3D12_RESOURCE_STATE_DEPTH_WRITE, read};
     if (fault == Fault::PIXEL_ONLY) barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     if (fault == Fault::SPLIT) barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
-    observe.DepthBarriers(1001, {&barrier, 1});
+    if (fault == Fault::COMPUTE_READ) barrier.Transition.StateAfter |= D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if (fault == Fault::ENHANCED || fault == Fault::ENHANCED_DISCARD || fault == Fault::ENHANCED_SPLIT
+        || fault == Fault::COMPUTE_LAYOUT) {
+      D3D12_TEXTURE_BARRIER texture{.SyncBefore = D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+          .SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING, .AccessBefore = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+          .AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE, .LayoutBefore = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+          .LayoutAfter = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, .pResource = barrier.Transition.pResource};
+      if (fault == Fault::ENHANCED_DISCARD) texture.Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD;
+      if (fault == Fault::ENHANCED_SPLIT) texture.SyncAfter = D3D12_BARRIER_SYNC_SPLIT;
+      if (fault == Fault::COMPUTE_LAYOUT) texture.LayoutAfter = D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE;
+      D3D12_BARRIER_GROUP group{.Type = D3D12_BARRIER_TYPE_TEXTURE, .NumBarriers = 1};
+      group.pTextureBarriers = &texture;
+      observe.DepthLayouts(1001, {&group, 1});
+      texture.Subresources.IndexOrFirstMipLevel = 1;
+      texture.Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD;
+      observe.DepthLayouts(1001, {&group, 1});  // Stencil only.
+    } else {
+      observe.DepthBarriers(1001, {&barrier, 1});
+    }
     observe.CloseList(LIST + 1);
     // The first pass only writes depth. The late indirect draw neither
     // supplies orientation nor changes the last declared resource state.
@@ -1920,8 +1948,11 @@ void TestD12SubmittedDepth() {
     else if (fault != Fault::REVERSE_ORDER) NativeBatch(&observe, SOURCE, true, 1001);
     NativeBatch(&observe, SOURCE, true, 1002);
     if (fault == Fault::FOREIGN) ForeignBatch(&observe, OTHER_QUEUE, 1000);
-    observe.AddList(LIST + 3, 1003, SOURCE.device, ListKind::D12_OTHER);
+    observe.AddList(LIST + 3, 1003, SOURCE.device, ListKind::D12_COMPUTE);
     observe.ResetList(LIST + 3);
+    D3D12_RESOURCE_BARRIER alias{.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
+    if (fault == Fault::COMPUTE_ALIAS) alias.Aliasing.pResourceBefore = reinterpret_cast<ID3D12Resource*>(MAIN_DEPTH);
+    observe.DepthBarriers(1003, {&alias, 1});
     observe.NativeDepthOverwrite(1003, fault == Fault::OTHER_WRITE ? MAIN_DEPTH : ALT_DEPTH);
     observe.CloseList(LIST + 3);
     ForeignBatch(&observe, OTHER_QUEUE, 1003);
@@ -1931,6 +1962,8 @@ void TestD12SubmittedDepth() {
     const auto selected = observe.BorrowDepth(*current, fault == Fault::REPLACED ? 13 : 12,
                                              fault == Fault::OTHER_BUFFER ? output + 1 : output);
     if (!selected) return false;
+    if (fault == Fault::COMPUTE_READ) return selected->state == (read | D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (fault == Fault::ENHANCED) return selected->state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (fault != Fault::NONE) return true;
     if (selected->state != read || !selected->reversed || !observe.CurrentBorrow(*selected)) return false;
     token = observe.Activate(SOURCE, false);
@@ -1947,7 +1980,10 @@ void TestD12SubmittedDepth() {
     return !observe.CurrentBorrow(*selected);
   };
   Check(capture(Fault::NONE), "ordinary depth follows the submitted lists and expires on a subsequent resource write");
+  Check(capture(Fault::COMPUTE_READ), "a nameless compute alias preserves the entire concurrent read mask");
+  Check(capture(Fault::ENHANCED), "an enhanced SRV layout supports reading in place without touching stencil");
   for (auto fault : {Fault::UNKNOWN_DIRECTION, Fault::DIRECTION_CONFLICT, Fault::LATE_CLEAR, Fault::REVERSE_ORDER,
+                     Fault::COMPUTE_ALIAS, Fault::ENHANCED_DISCARD, Fault::ENHANCED_SPLIT, Fault::COMPUTE_LAYOUT,
                      Fault::WRONG_QUEUE, Fault::FOREIGN, Fault::DISCARD, Fault::ALIAS, Fault::SPLIT,
                      Fault::OTHER_WRITE, Fault::PIXEL_ONLY, Fault::OTHER_BUFFER, Fault::REPLACED}) {
     Check(!capture(fault), "invalid direction, state, ownership or submission cannot authorize a borrowed DSV");
