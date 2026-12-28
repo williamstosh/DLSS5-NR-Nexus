@@ -3236,9 +3236,9 @@ int main(int argc, char** argv) {
               D3D11_BIND_SHADER_RESOURCE, tags.data(), fields.width);
           static bool fill_mask = false;
           static uint32_t tag_reads = 0;
-          auto& module = *companion::modules.current;
-          module.submit_scene_compose = +[](void*, ID3D12CommandQueue*) noexcept {};
-          module.record_scene_compose_options = +[](void*, const backend::FrameDx12* frame, const backend::SceneMotionDx12*,
+          auto& scene_module = *companion::modules.current;
+          scene_module.submit_scene_compose = +[](void*, ID3D12CommandQueue*) noexcept {};
+          scene_module.record_scene_compose_options = +[](void*, const backend::FrameDx12* frame, const backend::SceneMotionDx12*,
               uint64_t, backend::SceneCompositionDx12* result, const backend::SparseMotionDx12* sparse,
               backend::CompositionSourceDx12, uint32_t) noexcept {
             if (!sparse || !sparse->Masked() || !frame->native_motion || sparse->width != frame->visible_width
@@ -3342,8 +3342,8 @@ int main(int argc, char** argv) {
               }
             }
           }
-          module.record_scene_compose_options = nullptr;
-          module.submit_scene_compose = nullptr;
+          scene_module.record_scene_compose_options = nullptr;
+          scene_module.submit_scene_compose = nullptr;
           native::standalone_xefg_frontend.store(previous_writer);
           native::present_streams.erase(fixture);
           std::cout << "PASS DX11 scene FG reconstructed and forced motion over discovered depth\n";
