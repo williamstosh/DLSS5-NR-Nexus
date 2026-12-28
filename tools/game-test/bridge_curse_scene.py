@@ -177,7 +177,7 @@ def _owned_foreground(owner, desktop, foreground):
     return windows[0] if len(windows) == 1 else None
 
 
-def _require_save_warning(window, desktop):
+def _require_save_warning(window, desktop, *, allow_pending=False):
     captions = []
     # GetWindowTextW cannot reliably read a control owned by another
     # process. Only query this game's visible dialog children, with a
@@ -202,8 +202,12 @@ def _require_save_warning(window, desktop):
         return True
 
     desktop.u.EnumChildWindows(window["hwnd"], read_caption, 0)
+    # A game dialog can become foreground before its static text is visible.
+    if not captions and allow_pending:
+        return False
     if not any("储存设定档时发生异常" in caption for caption in captions):
-        raise RuntimeError("Foreground dialog does not match the Bridge Curse protected-save warning")
+        raise RuntimeError(f"Foreground dialog does not match the Bridge Curse protected-save warning ({len(captions)} captions)")
+    return True
 
 
 def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=time.monotonic, sleep=time.sleep):
@@ -219,6 +223,7 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
     last, consecutive = "unknown", 0
     scores = {}
     acknowledged_warnings = set()
+    pending_warning = None
     scene_focus_restored = False
     step = None
     receipt = {}
@@ -237,10 +242,15 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
             if active["hwnd"] not in acknowledged_warnings:
                 dialog = output / "bridge-curse-dialog.png"
                 desktop.capture(active, dialog, activate=False)
-                _require_save_warning(active, desktop)
+                if not _require_save_warning(active, desktop, allow_pending=pending_warning is None):
+                    pending_warning = active["hwnd"]
+                    event("bridge_curse_navigation", state="dialog-text-pending", hwnd=pending_warning)
+                    sleep(min(POLL_SECONDS, max(0, until - tick())))
+                    continue
                 dialog.replace(output / "bridge-curse-save-warning.png")
                 desktop.key(active, "ENTER", seconds=.20, activate=False)
                 acknowledged_warnings.add(active["hwnd"])
+                pending_warning = None
                 event("bridge_curse_navigation", state="protected-save-warning", hwnd=active["hwnd"])
             sleep(min(POLL_SECONDS, max(0, until - tick())))
             continue

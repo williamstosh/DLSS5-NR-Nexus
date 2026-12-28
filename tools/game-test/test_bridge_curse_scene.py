@@ -296,12 +296,14 @@ class BridgeCurseSceneTests(unittest.TestCase):
         desktop.u.SendMessageTimeoutW.side_effect = read
         with self.assertRaisesRegex(RuntimeError, "does not match"):
             scene._require_save_warning(warning, desktop)
+        caption = ""
+        self.assertFalse(scene._require_save_warning(warning, desktop, allow_pending=True))
         caption = "储存设定档时发生异常"
-        scene._require_save_warning(warning, desktop)
+        self.assertTrue(scene._require_save_warning(warning, desktop))
         desktop.u.GetWindowThreadProcessId.side_effect = lambda _, pid: setattr(pid._obj, "value", 41)
         with self.assertRaisesRegex(RuntimeError, "does not match"):
             scene._require_save_warning(warning, desktop)
-        self.assertEqual(desktop.u.SendMessageTimeoutW.call_count, 2)
+        self.assertEqual(desktop.u.SendMessageTimeoutW.call_count, 3)
         desktop.u.GetWindowThreadProcessId.side_effect = lambda _, pid: setattr(pid._obj, "value", warning["pid"])
         desktop.u.SendMessageTimeoutW.side_effect = lambda *_: 0
         with self.assertRaisesRegex(RuntimeError, "does not match"):
