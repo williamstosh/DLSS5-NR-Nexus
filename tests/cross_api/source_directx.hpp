@@ -535,7 +535,7 @@ class DxgiSource final : public DxgiRenderer {
     size_ = size;
     if (schedule_.enabled) {
       if (device10_) depth10_.Resize(device10_.Get(), size, schedule_, actual_level_);
-      else depth_.Resize(device11_.Get(), size, schedule_.complementary);
+      else depth_.Resize(device11_.Get(), size, schedule_);
     }
     image_.Resize(size.width);
     pixels_.resize(size.width * size.height * image_.Bytes() / sizeof(uint32_t));
@@ -543,7 +543,8 @@ class DxgiSource final : public DxgiRenderer {
 
   void Draw(const Pattern& pattern, uint32_t frame, bool still) override {
     const auto pitch = size_.width * image_.Bytes();
-    image_.Draw(pattern, pixels_.data(), pitch, size_, frame, still);
+    if (schedule_.camera) pattern.Draw(pixels_.data(), pitch, size_, frame, still, true);
+    else image_.Draw(pattern, pixels_.data(), pitch, size_, frame, still);
     if (device10_) {
       ComPtr<ID3D10Texture2D> target;
       CheckHr(chain_->GetBuffer(0, IID_PPV_ARGS(&target)), "GetBuffer(DX10)");
@@ -554,7 +555,8 @@ class DxgiSource final : public DxgiRenderer {
       context11_->UpdateSubresource(target.Get(), 0, nullptr, pixels_.data(), pitch, 0);
     }
     if (schedule_.enabled) {
-      const auto box = DepthScene::Foreground(signal_, size_, still ? 0 : frame);
+      const auto box = schedule_.camera ? Pattern::Foreground(size_, still ? 0 : frame, true)
+                                        : DepthScene::Foreground(signal_, size_, still ? 0 : frame);
       if (device10_) depth10_.Draw(device10_.Get(), size_, box, schedule_, frame);
       else depth_.Draw(context11_.Get(), size_, box, schedule_, frame);
     }

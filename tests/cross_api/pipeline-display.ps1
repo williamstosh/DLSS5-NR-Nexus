@@ -91,7 +91,7 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
     if (!$FullscreenMode) { $source += "SourceWindowed=$([int]$SourceWindowed.IsPresent)" }
     if ($SourceSyncInterval -ge 0) { $source += "SourceSyncInterval=$SourceSyncInterval" }
     if ($BridgeSource -and ($SourceDepthDX9 -or $SourceDepthGL -or $SourceDepthDX10 -or $DevDepthDX10 -or $DepthSamples -or $DepthReversed -or
-            $SourceDepthDX11 -or $DepthScene -or $DepthGapAt -or $DepthGapFrames -or $DepthGapAction -or
+            $SourceDepthDX11 -or $DepthScene -or $DepthCamera -or $DepthGapAt -or $DepthGapFrames -or $DepthGapAction -or
             $DepthClearBeforePresent -or $null -ne $DepthViewportMax -or $DepthComplementary -or $DevDepthDX11 -or $DevDepthDX11Gpu)) {
         $dx10 = $FixtureApi -in 'dx10','dx10.1'
         $old = $FixtureApi -in 'dx9ex','gl'
@@ -106,6 +106,9 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
             throw 'Viewport, partition, gap action and DX11 diagnostics require DX11; a closing clear requires DX11 or OpenGL.'
         }
         if (($DepthSamples -or $DepthReversed) -and !$DepthScene) { throw 'DepthSamples and DepthReversed require DepthScene.' }
+        if ($DepthCamera -and (!$DepthScene -or $old -or $DepthComplementary -or ($Signal -and $Signal -ne 'sdr8'))) {
+            throw 'DepthCamera requires DX10/10.1 or DX11 DepthScene with the moving SDR8 pattern.'
+        }
         if (($DevDepthDX10 -or $DevDepthDX11 -or $DevDepthDX11Gpu) -and !$DevControl) { throw 'Depth diagnostics require DevControl.' }
         if ($DepthScene -and ($SwitchAt -or $AbruptAt)) { throw 'DepthScene requires one window and a clean exit.' }
         if (($DepthClearBeforePresent -or $null -ne $DepthViewportMax) -and !$DepthScene) {
@@ -128,6 +131,7 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
         if ($DevDepthDX11 -or $DevDepthDX11Gpu) { $source += 'DevDepthDX11=1' }
         if ($DevDepthDX11Gpu) { $source += 'DevDepthDX11Gpu=1' }
         if ($DepthScene) { $options += '--depth-scene' }
+        if ($DepthCamera) { $options += '--depth-camera' }
         if ($DepthSamples) { $options += @('--depth-samples',$DepthSamples) }
         if ($DepthReversed) { $options += '--depth-reversed' }
         if ($DepthClearBeforePresent) { $options += '--depth-clear-before-present' }
@@ -347,11 +351,16 @@ function Assert-PipelineDx10MsaaFallback($Started, [string]$SourceLog, $Records)
 # evidence from the bridge. A retained texture is not a valid frame in the gap.
 function Assert-PipelineDepthScene($Events, [int]$GapAt, [int]$GapFrames, [int]$ResizeAt, [string]$GapAction,
                                    [bool]$ClosingClear, [Nullable[double]]$ViewportMax, [bool]$Complementary,
-                                   [string]$FixtureApi = 'dx11', [int]$DepthSamples, [bool]$Reversed, [int]$RestoreAt) {
+                                   [string]$FixtureApi = 'dx11', [int]$DepthSamples, [bool]$Reversed, [int]$RestoreAt,
+                                   [bool]$Camera) {
     $first = $Events[0]
     $last = $Events[-1]
     $samples = @($Events | Where-Object event -CEQ 'depth_scene')
     $expectedDraws = if ($GapAction) { $last.frames } else { $last.frames - $GapFrames }
+    if ($Camera -and ($first.depth_camera -isnot [bool] -or !$first.depth_camera -or
+            $last.depth_camera_frames -ne $expectedDraws)) {
+        throw 'Missing VS camera binding on a depth scene frame.'
+    }
     $dx10 = $FixtureApi -in 'dx10','dx10.1'
     $expectedSamples = if ($DepthSamples) { $DepthSamples } else { 1 }
     $compare = if ($Reversed) { 'GREATER' } else { 'LESS' }

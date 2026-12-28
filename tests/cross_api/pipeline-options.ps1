@@ -33,6 +33,8 @@ try {
                        @{ Api='gl'; WglCdsProbe='W'; FullscreenMode='Borderless'; SwitchAt=10 },
                        @{ Api='gl'; WglCdsProbe='W'; FullscreenMode='Borderless'; AbruptAt=10 },
                        @{ Api='dx12'; SourceDepthDX11=1 }, @{ Api='dx12'; DepthScene=$true },
+                       @{ DepthCamera=$true }, @{ Api='gl'; DepthScene=$true; DepthCamera=$true },
+                       @{ Signal='hdr10'; DepthScene=$true; DepthCamera=$true },
                        @{ Api='dx12'; AutoResizeClient=$true }, @{ Api='dx9'; AutoResizeClient=$true },
                        @{ AutoResizeClient=$true; SwitchAt=10 }, @{ IdleProbe=$true; AutoResizeClient=$true },
                        @{ Api='vk'; SourceBorderless=$true }, @{ Api='dx9'; SourceBorderless=$true },
@@ -99,6 +101,11 @@ try {
     if (($scene.arguments -join ' ') -cne '--depth-scene' -or $scene.source -match 'Depth') {
         throw 'Depth geometry without source depth must remain a control.'
     }
+    foreach ($apiName in 'dx10','dx10.1','dx11') {
+        $camera = & $inspect -OutputDirectory $directory -Api $apiName -DepthScene -DepthCamera -DepthGapAt 3 -DepthGapFrames 2
+        if (($camera.arguments -join ' ') -cne '--depth-scene --depth-camera --depth-gap-at 3 --depth-gap-frames 2' -or
+                $camera.source -match 'Depth|Camera') { throw 'Camera motion must only change the source scene.' }
+    }
     $depth = & $inspect -OutputDirectory $directory -SourceDepthDX11 2 -DevControl -DevDepthDX11Gpu -FullscreenMode Follow -DepthScene -DepthGapAt 3 -DepthGapFrames 2
     if (($depth.arguments -join ' ') -cne '--depth-scene --depth-gap-at 3 --depth-gap-frames 2' -or
         ($depth.source -join ',') -cne 'SourceMaxFrameLatency=0,SourceDepthDX11=2,DevDepthDX11=1,DevDepthDX11Gpu=1,[RenoDX.DLSS5],NRFullscreenMode=0') {
@@ -125,6 +132,14 @@ try {
         @{event='finished'; quit=0; depth_draw_frames=5; depth_generations=2; frames=7}
     ) | ForEach-Object { [pscustomobject]$_ }
     Assert-PipelineDepthScene $depthRows 3 2 4
+    $cameraRows = @($depthRows | ForEach-Object { $_.PSObject.Copy() })
+    $cameraRows[0] | Add-Member -NotePropertyName depth_camera -NotePropertyValue $true
+    $cameraRows[-1] | Add-Member -NotePropertyName depth_camera_frames -NotePropertyValue 5
+    Assert-PipelineDepthScene $cameraRows 3 2 4 -Camera $true
+    $cameraRows[-1].depth_camera_frames = 4
+    $rejected = $false
+    try { Assert-PipelineDepthScene $cameraRows 3 2 4 -Camera $true } catch { $rejected = $true }
+    if (!$rejected) { throw 'Accepted a missing camera binding.' }
     foreach ($backend in 'dx10','dx10.1','dx11','dx12') {
         $follow = $backend -ne 'dx12'
         $resize = & $inspect -OutputDirectory $directory -Api $backend -AutoResizeClient:$follow -PreserveSourceSize -FullscreenMode Borderless

@@ -24,12 +24,17 @@ class Dx10DepthScene : public DepthScene {
 
   void Resize(ID3D10Device* device, Size size, const DepthSchedule& schedule, D3D10_FEATURE_LEVEL1 level) {
     if (!shader_) {
-      const auto code = Compile(false, schedule.reversed);
+      const auto code = Compile(false, schedule.reversed, schedule.camera);
       CheckHr(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), &shader_),
               "CreateVertexShader(DX10 depth)");
       const D3D10_BUFFER_DESC buffer{.ByteWidth = 16, .Usage = D3D10_USAGE_DEFAULT,
                                      .BindFlags = D3D10_BIND_CONSTANT_BUFFER};
       CheckHr(device->CreateBuffer(&buffer, nullptr, &bounds_), "CreateBuffer(DX10 depth)");
+      if (schedule.camera) {
+        auto camera_desc = buffer;
+        camera_desc.ByteWidth = static_cast<UINT>(sizeof(Camera));
+        CheckHr(device->CreateBuffer(&camera_desc, nullptr, &camera_), "CreateBuffer(depth camera)");
+      }
       constexpr D3D10_DEPTH_STENCILOP_DESC keep{D3D10_STENCIL_OP_KEEP, D3D10_STENCIL_OP_KEEP,
                                                 D3D10_STENCIL_OP_KEEP, D3D10_COMPARISON_ALWAYS};
       const D3D10_DEPTH_STENCIL_DESC state{
@@ -77,12 +82,13 @@ class Dx10DepthScene : public DepthScene {
     device->OMSetRenderTargets(0, nullptr, expected);
     if (expected) {
       const D3D10_VIEWPORT viewport{0, 0, size.width, size.height, 0.f, 1.f};
-      const auto bounds = Bounds(size, box);
+      const auto bounds = Bounds(size, box, schedule.camera);
       device->UpdateSubresource(bounds_.Get(), 0, nullptr, bounds.data(), 0, 0);
       device->IASetInputLayout(nullptr);
       device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
       device->VSSetShader(shader_.Get());
       device->VSSetConstantBuffers(0, 1, bounds_.GetAddressOf());
+      if (camera_) BindCamera(device, camera_.Get(), size, box, schedule.reversed);
       device->PSSetShader(nullptr);
       device->RSSetState(raster_.Get());
       device->RSSetViewports(1, &viewport);
@@ -104,6 +110,7 @@ class Dx10DepthScene : public DepthScene {
   Microsoft::WRL::ComPtr<ID3D10RasterizerState> raster_;
   Microsoft::WRL::ComPtr<ID3D10VertexShader> shader_;
   Microsoft::WRL::ComPtr<ID3D10Buffer> bounds_;
+  Microsoft::WRL::ComPtr<ID3D10Buffer> camera_;
 };
 
 }  // namespace nr::test::source

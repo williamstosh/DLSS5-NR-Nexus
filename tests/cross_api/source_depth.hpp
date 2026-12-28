@@ -34,6 +34,7 @@ struct DepthSchedule {
   bool complementary = false;
   uint32_t samples = 0;
   bool reversed = false;
+  bool camera = false;
 
   uint32_t SampleCount() const { return samples ? samples : 1; }
   double NearDepth() const { return (reversed ? 0.8 : 0.2) * viewport_max; }
@@ -56,16 +57,53 @@ struct DepthSchedule {
   }
 };
 
-// The color upload remains identical to the control run. A depth-only pass
-// draws the foreground first, then the occluded full-screen background.
+// Draw the same foreground as the color upload, then the occluded background.
 struct DepthScene {
-  static Microsoft::WRL::ComPtr<ID3DBlob> Compile(bool complementary = false, bool reversed = false) {
+  struct Camera {
+    std::array<float, 16> view, projection;
+  };
+  static_assert(sizeof(Camera) == 128);
+
+  // Left-handed, column vectors. At z = 1 and 3 these project to 0.2 and 0.8
+  // (or the reverse). The rigid translation moves the near box by three
+  // pixels for each pixel of the distant texture, including on the return leg.
+  static Camera Matrices(Size size, Pattern::Box box, bool reversed) {
+    const float tx = 2.f * static_cast<float>(box.left) / static_cast<float>(size.height);
+    const float sx = static_cast<float>(size.height) / static_cast<float>(size.width);
+    return {.view = {1, 0, 0, tx, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+            .projection = {sx, 0, 0, 0, 0, 1, 0, 0, 0, 0, reversed ? -.1f : 1.1f, reversed ? .9f : -.9f, 0, 0, 1, 0}};
+  }
+
+  template <typename Buffer>
+  void BindCamera(auto* context, Buffer* buffer, Size size, Pattern::Box box, bool reversed) {
+    const auto camera = Matrices(size, box, reversed);
+    context->UpdateSubresource(buffer, 0, nullptr, &camera, 0, 0);
+    context->VSSetConstantBuffers(1, 1, &buffer);
+    Microsoft::WRL::ComPtr<Buffer> bound_camera;
+    context->VSGetConstantBuffers(1, 1, &bound_camera);
+    Check(bound_camera.Get() == buffer, "unexpected VS camera binding");
+    ++camera_frames;
+  }
+
+  static Microsoft::WRL::ComPtr<ID3DBlob> Compile(bool complementary = false, bool reversed = false, bool camera = false) {
     static constexpr char SHADER[] = R"(
       cbuffer Bounds : register(b0) { float4 foreground; }
+      #if USE_CAMERA
+      cbuffer Camera : register(b1) { row_major float4x4 view; row_major float4x4 projection; }
+      #endif
       float4 main(uint vertex : SV_VertexID, uint instance : SV_InstanceID) : SV_Position {
+        #if USE_CAMERA
+        float4 box = instance == 0 ? foreground : float4(-2, 1, 2, -1);
+        float z = instance == 0 ? 1.0 : 3.0;
+        float x = (vertex & 1) ? box.z : box.x;
+        float y = (vertex & 2) ? box.w : box.y;
+        float4 world = float4(x * z / projection[0][0], y * z, z, 1);
+        return mul(projection, mul(view, world));
+        #else
         float4 box = instance == 0 ? foreground : float4(-1, 1, 1, -1);
         return float4((vertex & 1) ? box.z : box.x, (vertex & 2) ? box.w : box.y,
                       instance == 0 ? NEAR_Z : FAR_Z, 1);
+        #endif
       }
     )";
     static constexpr char PARTITION[] = R"(
@@ -75,6 +113,7 @@ struct DepthScene {
       }
     )";
     const D3D_SHADER_MACRO planes[] = {
+        {"USE_CAMERA", camera ? "1" : "0"},
         {"NEAR_Z", reversed ? "0.8" : "0.2"}, {"FAR_Z", reversed ? "0.2" : "0.8"}, {nullptr, nullptr}};
     Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
     const auto hr = D3DCompile(complementary ? PARTITION : SHADER, (complementary ? sizeof(PARTITION) : sizeof(SHADER)) - 1,
@@ -91,12 +130,18 @@ struct DepthScene {
     return {0, size.height * 3 / 8, size.width, size.height * 5 / 8};
   }
 
-  static std::array<float, 4> Bounds(Size size, Pattern::Box box) {
+  static std::array<float, 4> Bounds(Size size, Pattern::Box box, bool camera = false) {
+    if (camera) {
+      // The geometry is fixed in world space. Only the view supplies its X displacement.
+      box.right -= box.left;
+      box.left = 0;
+    }
     return {2.f * box.left / size.width - 1, 1 - 2.f * box.top / size.height,
             2.f * box.right / size.width - 1, 1 - 2.f * box.bottom / size.height};
   }
 
   uint32_t generation = 0;
+  uint32_t camera_frames = 0;
   uint32_t samples = 1;
   bool bound = false;
   DepthAction performed = DepthAction::NONE;

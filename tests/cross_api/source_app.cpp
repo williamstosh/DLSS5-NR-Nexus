@@ -293,6 +293,30 @@ void CheckDepthScene() {
   Check(split.FarDepth() > .995999 && split.FarDepth() < .996001, "complementary far depth");
   constexpr Size SIZE{1280, 720};
   const auto moving = DepthScene::Foreground(Signal::SDR8, SIZE, 100);
+  Check(DepthScene::Compile(false, false, true)->GetBufferSize() != 0, "camera depth vertex shader bytecode");
+  const auto next = DepthScene::Matrices(SIZE, Pattern::Foreground(SIZE, 101, true), false);
+  for (const bool reverse_z : {false, true}) {
+    const auto camera = DepthScene::Matrices(SIZE, moving, reverse_z);
+    const auto z = [&](float distance) { return camera.projection[10] + camera.projection[11] / distance; };
+    const auto shift = (next.view[3] - camera.view[3]) * camera.projection[0] * static_cast<float>(SIZE.width) * .5f;
+    Check(camera.view[3] > 0 && std::abs(shift - 3.f) < .001f
+              && std::abs(z(1.f) - (reverse_z ? .8f : .2f)) < .0001f
+              && std::abs(z(3.f) - (reverse_z ? .2f : .8f)) < .0001f,
+          "camera translation and device depth");
+  }
+  constexpr Size PAN{350, 144};
+  const Pattern pattern;
+  std::vector<uint32_t> a(PAN.width * PAN.height), b(a.size());
+  pattern.Draw(a.data(), PAN.width * 4, PAN, 0, false, true);
+  pattern.Draw(b.data(), PAN.width * 4, PAN, 1, false, true);
+  const auto row = PAN.width * (PAN.height / 2);
+  Check(a[row + 32] == b[row + 35] && a[row + 32] != b[row + 34]
+            && std::equal(a.begin() + row + 120, a.begin() + row + 240, b.begin() + row + 121, b.begin() + row + 241),
+        "camera color near and far displacement");
+  pattern.Draw(a.data(), PAN.width * 4, PAN, 1, false);
+  constexpr auto MARKER = PAN.width * (PAN.height - 20) + (PAN.width - 192) / 2;
+  Check(std::equal(a.begin() + MARKER, a.begin() + MARKER + 192, b.begin() + MARKER, b.begin() + MARKER + 192),
+        "camera frame stamp witness");
   const auto steps = DepthScene::Foreground(Signal::HDR10, SIZE, 100);
   Check(moving.left == 332 && moving.right == 545 && moving.top == 240 && moving.bottom == 480
             && !steps.left && steps.right == 1280 && steps.top == 270 && steps.bottom == 450,
@@ -567,6 +591,9 @@ int RunSource(int argc, wchar_t** argv) {
       } else if (option == L"--depth-scene") {
         Check(!depth.enabled, "duplicate --depth-scene");
         depth.enabled = true;
+      } else if (option == L"--depth-camera") {
+        Check(!depth.camera, "duplicate --depth-camera");
+        depth.camera = true;
       } else if (option == L"--depth-samples") {
         Check(!depth.samples, "duplicate --depth-samples");
         depth.samples = number(1, 8);
@@ -685,6 +712,8 @@ int RunSource(int argc, wchar_t** argv) {
     const bool depth9 = api == L"dx9ex", depth_gl = api == L"gl";
     Check(!depth.enabled || ((dx10 || api == L"dx11" || depth9 || depth_gl) && !switch_at && abrupt_at == UINT32_MAX),
           "--depth-scene requires one DX9Ex, DX10/10.1, DX11 or OpenGL source and a clean exit");
+    Check(!depth.camera || (depth.enabled && (dx10 || api == L"dx11") && signal == Signal::SDR8 && !depth.complementary),
+          "--depth-camera requires DX10/10.1 or DX11 --depth-scene with the moving SDR8 pattern");
     Check(!depth.samples || (depth.enabled && (dx10 || ((depth9 || depth_gl) && depth.samples == 1))),
           "this source supports only its own depth sample counts");
     Check(!depth.reversed || (depth.enabled && (dx10 || depth9 || depth_gl)),
@@ -1041,6 +1070,7 @@ int RunSource(int argc, wchar_t** argv) {
                   "\"depth_near\":%.9g,\"depth_far\":%.9g,\"depth_gap_at\":%u,\"depth_gap_frames\":%u",
                   depth.reversed ? "GREATER" : "LESS", depth.reversed ? 0u : 1u,
                   depth.NearDepth(), depth.FarDepth(), depth.gap_at, depth.gap_frames);
+      if (depth.camera) std::printf(",\"depth_camera\":true");
       if (dx10 || depth9 || depth_gl) std::printf(",\"depth_samples\":%u", scene_depth(renderer.get()).samples);
       if (depth.complementary) std::printf(",\"depth_complementary\":true");
       if (depth.ObserveViewport()) {
@@ -1628,6 +1658,7 @@ int RunSource(int argc, wchar_t** argv) {
       Check(std::fflush(csv.get()) == 0, "flush CSV");
     }
     const auto last_rendered = size;
+    const auto camera_frames = depth.camera ? scene_depth(renderer.get()).camera_frames : 0U;
     if (auto_resize_client) {
       follow.owner = nullptr;
       if (!quit && !IsIconic(window.get())) client = WindowView::Read(window.get()).Dimensions();
@@ -1688,6 +1719,7 @@ int RunSource(int argc, wchar_t** argv) {
     }
     if (depth.enabled) {
       std::printf(",\"depth_draw_frames\":%u,\"depth_generations\":%u", depth_draws, depth_generation);
+      if (depth.camera) std::printf(",\"depth_camera_frames\":%u", camera_frames);
       if (depth.action != DepthAction::NONE) std::printf(",\"depth_action_frames\":%u", depth_actions);
       if (depth.ObserveViewport()) std::printf(",\"depth_closing_clears\":%u", closing_clears);
       if (depth.complementary) std::printf(",\"depth_complementary_frames\":%u", complementary_frames);
