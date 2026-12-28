@@ -1,5 +1,5 @@
 #Requires -Version 7.1
-param([switch]$RealInventory,[switch]$ArtworkOnly)
+param([switch]$RealInventory,[switch]$ArtworkOnly,[switch]$ManifestNetwork)
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot -Parent
 Set-Location $repo
@@ -52,6 +52,13 @@ class Harness {
         Check(manifest.Engine(g1)=="Example Engine","engine hint");Check(manifest.CandidateHints(g1).Count==1,"safe manifest path");
         var bad=NnmManifest.Parse("{\"version\":1,\"installPathOverrides\":{\"Steam Game\":\"..\"},\"launchExeOverrides\":{\"Steam Game\":\"game.exe\"}}");
         Check(bad.CandidateHints(g1).Count==0,"reject escaping manifest path");
+        Write(Path.Combine(gameDir,@"bin\preferred.exe"),"exe");Write(Path.Combine(gameDir,@"bin\uninstall.exe"),"exe");
+        var pathOnly=NnmManifest.Parse("{\"version\":2,\"installPathMigrations\":{\"Steam Game\":\"missing\"},\"installPathOverrides\":{\"Steam Game\":\"bin\"},\"graphicsApiOverrides\":{\"Steam Game\":\"DX11, DX12\"},\"thirtyTwoBitGames\":[\"Steam Game\"]}");
+        Check(pathOnly.CandidateHints(g1).Count==1&&pathOnly.CandidateHints(g1)[0].Exe.EndsWith("preferred.exe"),"path only existing candidate and migration fallback");
+        var ranked=NnmLibrary.Candidates(g1,pathOnly);Check(ranked.Count==3&&ranked[0].Exe.EndsWith("preferred.exe")&&ranked.All(x=>x.Api=="Auto"),"rank existing candidates, leave real API auto");
+        Check(pathOnly.SourceHint(g1).Contains("RHI manifest 2")&&pathOnly.SourceHint(g1).Contains("DX11, DX12")&&pathOnly.BitnessHint(g1)=="x86","source-labelled API and architecture hints");
+        var both=NnmManifest.Parse("{\"version\":2,\"thirtyTwoBitGames\":[\"Steam Game\"],\"sixtyFourBitGames\":[\"Steam Game\"]}");Check(both.BitnessHint(g1)==null,"conflicting architecture remains unknown");
+        string cache=Path.Combine(root,"manifest-cache");Directory.CreateDirectory(cache);Check(NnmManifest.Load(cache,false)==null,"cold offline cache optional");Write(Path.Combine(cache,"rhi-public-manifest.json"),"{\"version\":2}");Check(NnmManifest.Load(cache,false).Version=="2","warm offline cache");
         var contract=(IDictionary<string,object>)new System.Web.Script.Serialization.JavaScriptSerializer{MaxJsonLength=8000000}.DeserializeObject(NnmGeneratedContract.Get("2.3.0"));
         var historical=new NnmConfigDocument{Contract=contract};
         var labels=new HashSet<string>();
@@ -61,7 +68,8 @@ class Harness {
         var report=NnmFeedback.Preview(privacy);
         Check(!report.Contains("private")&&!report.Contains("ab123")&&!report.Contains("not-public"),"redaction and allowlist");
         Check(NnmFeedback.Redact("authorization: bearer SOME_SECRET")=="<redacted>","authorization redaction");
-        if(a.Length>1){var real=NnmLibrary.Scan();Console.WriteLine("REAL_STORE_COUNTS "+String.Join(", ",real.GroupBy(x=>x.Store).Select(g=>g.Key+"="+g.Count())));var stray=real.FirstOrDefault(g=>g.Store=="Steam"&&g.Id=="1332010");if(stray!=null)Console.WriteLine("REAL_STEAM_ARTWORK cover="+(NnmLibrary.Artwork(stray,false,320)!=null)+" hero="+(NnmLibrary.Artwork(stray,true,1280)!=null));}
+        if(a.Length>1&&a[1]=="manifest-network"){System.Net.ServicePointManager.SecurityProtocol=System.Net.SecurityProtocolType.Tls12;var fresh=Path.Combine(root,"official-manifest");var live=NnmManifest.Load(fresh,true);Check(live!=null&&File.Exists(Path.Combine(fresh,"rhi-public-manifest.json")),"actual public manifest download and cache");Check(NnmManifest.Load(fresh,false).Version==live.Version,"offline cache re-read");Console.WriteLine("RHI_MANIFEST_VERSION "+live.Version);}
+        if(a.Length>1&&a[1]=="real"){var real=NnmLibrary.Scan();Console.WriteLine("REAL_STORE_COUNTS "+String.Join(", ",real.GroupBy(x=>x.Store).Select(g=>g.Key+"="+g.Count())));var stray=real.FirstOrDefault(g=>g.Store=="Steam"&&g.Id=="1332010");if(stray!=null)Console.WriteLine("REAL_STEAM_ARTWORK cover="+(NnmLibrary.Artwork(stray,false,320)!=null)+" hero="+(NnmLibrary.Artwork(stray,true,1280)!=null));}
         Console.WriteLine("PASS "+n);return 0;
     }
 }
@@ -75,6 +83,6 @@ class Harness {
     foreach($lang in Get-ChildItem (Join-Path $repo 'ui/lang') -Filter '*.hpp'){$arguments+=('/resource:'+$lang.FullName+',NNM.Lang.'+$lang.BaseName)}
     & $csc @arguments @files $harness
     if($LASTEXITCODE){throw 'Compilation failed'}
-    if($ArtworkOnly){& $exe $out 'artwork'}elseif($RealInventory){& $exe $out 'real'}else{& $exe $out}
+    if($ArtworkOnly){& $exe $out 'artwork'}elseif($RealInventory){& $exe $out 'real'}elseif($ManifestNetwork){& $exe $out 'manifest-network'}else{& $exe $out}
     if($LASTEXITCODE){throw 'Manager library test failed'}
 }finally{$env:TEMP=$old[0];$env:TMP=$old[1];$env:TMPDIR=$old[2]}

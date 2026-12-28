@@ -48,7 +48,7 @@ namespace NexusSetup
                     }
                 } catch(WebException){} catch(IOException){} catch(UnauthorizedAccessException){} catch(ArgumentException){} catch(InvalidOperationException){}
             }
-            try{return File.Exists(path)?Parse(File.ReadAllText(path)):null;}catch(IOException){return null;}catch(ArgumentException){return null;}catch(InvalidOperationException){return null;}
+            try{return File.Exists(path)?Parse(File.ReadAllText(path)):null;}catch(IOException){return null;}catch(UnauthorizedAccessException){return null;}catch(ArgumentException){return null;}catch(InvalidOperationException){return null;}
         }
         private string Hint(string section,GameEntry game)
         {
@@ -64,22 +64,47 @@ namespace NexusSetup
         }
         public string Engine(GameEntry game){return Hint("engineHintOverrides",game)??Hint("engineOverrides",game);}
         public string ApiHint(GameEntry game){return Hint("graphicsApiOverrides",game);}
+        public string BitnessHint(GameEntry game)
+        {
+            if(game==null)return null;
+            Func<string,bool> listed=key=>{
+                object value;
+                return document.TryGetValue(key,out value)&&value is object[]&&((object[])value).OfType<string>().Any(x=>String.Equals(x,game.Name,StringComparison.OrdinalIgnoreCase));
+            };
+            bool x86=listed("thirtyTwoBitGames"),x64=listed("sixtyFourBitGames");
+            return x86==x64?null:x86?"x86":"x64";
+        }
+        public string SourceHint(GameEntry game)
+        {
+            var parts=new[]{ApiHint(game),BitnessHint(game),Engine(game)}.Where(x=>!String.IsNullOrEmpty(x)).ToArray();
+            return parts.Length==0?null:"RHI manifest "+Version+" (hint): "+String.Join(" · ",parts);
+        }
         public List<NnmGameTarget> CandidateHints(GameEntry game)
         {
             var results=new List<NnmGameTarget>();
+            if(game==null||!Directory.Exists(game.Root))return results;
             string exeName=Hint("launchExeOverrides",game);
-            if(String.IsNullOrEmpty(exeName)||Path.GetFileName(exeName)!=exeName||!exeName.EndsWith(".exe",StringComparison.OrdinalIgnoreCase))return results;
-            string paths=Hint("installPathMigrations",game)??Hint("installPathOverrides",game)??"";
-            foreach(string relative in paths.Split('|')){
+            bool named=!String.IsNullOrEmpty(exeName);
+            if(named&&(Path.GetFileName(exeName)!=exeName||!exeName.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)))return results;
+            string paths=String.Join("|",new[]{Hint("installPathMigrations",game),Hint("installPathOverrides",game)}.Where(x=>x!=null));
+            if(String.IsNullOrEmpty(paths)&&!named)return results;
+            foreach(string raw in paths.Split('|')){
                 try{
+                    string relative=raw.Trim();
                     if(Path.IsPathRooted(relative)||relative.Contains(":")||relative.Split('\\','/').Any(x=>x==".."||x=="."))continue;
                     string root=Path.GetFullPath(game.Root).TrimEnd('\\');
-                    string exe=Path.GetFullPath(Path.Combine(root,relative.Trim(),exeName));
-                    if(!exe.StartsWith(root+"\\",StringComparison.OrdinalIgnoreCase)||!File.Exists(exe))continue;
-                    bool link=false;for(string p=exe;!String.Equals(p,root,StringComparison.OrdinalIgnoreCase);p=Path.GetDirectoryName(p)){
+                    string directory=Path.GetFullPath(Path.Combine(root,relative));
+                    if(!String.Equals(directory,root,StringComparison.OrdinalIgnoreCase)&&!directory.StartsWith(root+"\\",StringComparison.OrdinalIgnoreCase))continue;
+                    if(!Directory.Exists(directory))continue;
+                    bool link=false;for(string p=directory;!String.Equals(p,root,StringComparison.OrdinalIgnoreCase);p=Path.GetDirectoryName(p)){
                         if(p==null||(File.GetAttributes(p)&FileAttributes.ReparsePoint)!=0){link=true;break;}
                     }
-                    if(!link)results.Add(new NnmGameTarget{Game=game,Exe=exe,Api="Auto",Evidence="RHI manifest "+Version+" (hint)"});
+                    if(link)continue;
+                    IEnumerable<string> files=named?new[]{Path.Combine(directory,exeName)}:NnmLibrary.EnumerateExecutables(directory,0);
+                    foreach(var exe in files){
+                        if(!File.Exists(exe)||(File.GetAttributes(exe)&FileAttributes.ReparsePoint)!=0||results.Any(x=>String.Equals(x.Exe,exe,StringComparison.OrdinalIgnoreCase)))continue;
+                        results.Add(new NnmGameTarget{Game=game,Exe=exe,Api="Auto",Evidence="RHI manifest "+Version+" (hint)"});
+                    }
                 }catch(ArgumentException){}catch(IOException){}catch(UnauthorizedAccessException){}
             }
             return results;

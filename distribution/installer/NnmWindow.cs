@@ -69,7 +69,7 @@ namespace NexusSetup
         List<GameEntry> games=new List<GameEntry>();
         readonly Dictionary<GameEntry,NnmGameTarget> targets=new Dictionary<GameEntry,NnmGameTarget>();
         readonly Dictionary<GameEntry,NnmInstallPlan> plans=new Dictionary<GameEntry,NnmInstallPlan>(); readonly Dictionary<GameEntry,TextBlock> wallStatus=new Dictionary<GameEntry,TextBlock>();
-        NnmManifest manifest;
+        NnmManifest manifest; bool manifestStartupAttempted;
         GameEntry selected;
         NnmGameTarget target;
         NnmInstallPlan plan;
@@ -259,8 +259,17 @@ namespace NexusSetup
                     targets[m.Game]=m;selected=m.Game;target=m;
                 }
                 page=0;RenderWall();activity.Text=games.Count+" "+T("My games");
-                if(selected==null&&games.Count>0)await Select(games[0]);else if(selected!=null)await Select(selected); StartInventoryStatus();
+                if(selected==null&&games.Count>0)await Select(games[0]);else if(selected!=null)await Select(selected); StartInventoryStatus(); if(manifest==null&&!manifestStartupAttempted&&fixture==null&&offlineAssets==null){manifestStartupAttempted=true;RefreshStartupManifest();}
             }catch(Exception ex){Error("Scanning libraries…",ex.Message);}
+        }
+        async void RefreshStartupManifest()
+        {
+            var refreshed=await Task.Run(()=>NnmManifest.Load(stateRoot,true));
+            if(refreshed==null)return;
+            manifest=refreshed;
+            if(!busy&&!loadingPlan&&selected!=null){
+                if(target==null)await Select(selected);else ShowSelection();
+            }
         }
         string State(NnmInstallPlan p){return p==null?"Unknown":(p.State??"Unknown");}
         bool Installed(NnmInstallPlan p){var s=State(p).ToLowerInvariant();return s=="installed"||s=="current"||s=="updateavailable"||s=="update available"||s=="owned";}
@@ -303,9 +312,7 @@ namespace NexusSetup
             List<NnmGameTarget> choices;
             if(targets.TryGetValue(game,out manual))choices=new List<NnmGameTarget>{manual};
             else choices=await Task.Run(()=>{
-                var local=NnmLibrary.Candidates(game);
-                if(manifest!=null)foreach(var h in manifest.CandidateHints(game))if(!local.Any(x=>String.Equals(x.Exe,h.Exe,StringComparison.OrdinalIgnoreCase)))local.Add(h);
-                return local;
+                return NnmLibrary.Candidates(game,manifest);
             });
             if(n!=generation)return;
             renderer.ItemsSource=choices;renderer.Visibility=choices.Count>1?Visibility.Visible:Visibility.Collapsed;
@@ -319,7 +326,7 @@ namespace NexusSetup
         }
         async void StartInventoryStatus(){
             if(inventoryCancel!=null)inventoryCancel.Cancel();inventoryCancel=new CancellationTokenSource();var token=inventoryCancel.Token;var list=games.Where(g=>g!=selected).ToArray();
-            foreach(var g in list){if(token.IsCancellationRequested||busy)return;try{var candidates=await Task.Run(()=>NnmLibrary.Candidates(g),token);if(token.IsCancellationRequested||busy)return;if(candidates.Count!=1)continue;var row=await Task.Run(()=>service.Status(candidates[0].Exe,null,token),token);if(token.IsCancellationRequested||busy)return;if(row.Plan!=null){plans[g]=row.Plan;if(filterIndex>0)RenderWall();else{TextBlock badge;if(wallStatus.TryGetValue(g,out badge))badge.Text=CardStatus(row.Plan);}}}catch(OperationCanceledException){return;}catch(Exception){/* No verified status for this game; selection can retry. */}}
+            foreach(var g in list){if(token.IsCancellationRequested||busy)return;try{var candidates=await Task.Run(()=>NnmLibrary.Candidates(g,manifest),token);if(token.IsCancellationRequested||busy)return;if(candidates.Count!=1)continue;var row=await Task.Run(()=>service.Status(candidates[0].Exe,null,token),token);if(token.IsCancellationRequested||busy)return;if(row.Plan!=null){plans[g]=row.Plan;if(filterIndex>0)RenderWall();else{TextBlock badge;if(wallStatus.TryGetValue(g,out badge))badge.Text=CardStatus(row.Plan);}}}catch(OperationCanceledException){return;}catch(Exception){/* No verified status for this game; selection can retry. */}}
         }
         void Browse()
         {
@@ -336,6 +343,7 @@ namespace NexusSetup
             heading.Text=selected.Name;sourceLabel.Text=selected.Store;
             metadata.Text=plan==null?(target==null?T("Choose renderer"):T("Preparing…")):
                 T("Original API")+": "+Known(plan.OriginalApi)+"   →   "+T("Effective API")+": "+Known(plan.EffectiveApi)+"\n"+plan.Architecture+"  ·  "+T("Engine")+": "+(manifest==null?T("Unknown"):(manifest.Engine(selected)??T("Unknown")));
+            metadata.ToolTip=manifest==null?null:manifest.SourceHint(selected);
             bool gameRunning=target!=null&&IsRunning(target.Exe,Value(plan==null?null:plan.Raw,"carrierConfig"));stateLabel.Text=(plan==null?T("Unknown"):StateText(plan)+"  "+plan.Version)+(gameRunning?"  ·  "+T("Running"):"");
             components.Children.Clear();
             if(plan!=null){

@@ -30,7 +30,7 @@ namespace NexusSetup
                 .OrderBy(x => x.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
         }
 
-        public static List<NnmGameTarget> Candidates(GameEntry game)
+        public static List<NnmGameTarget> Candidates(GameEntry game, NnmManifest manifest = null)
         {
             var list = new List<NnmGameTarget>();
             if (game == null || !Directory.Exists(game.Root)) return list;
@@ -61,12 +61,17 @@ namespace NexusSetup
             if (list.Count==0)
                 foreach(string p in EnumerateExecutables(game.Root,4))
                     add(p,"Auto","Local EXE candidate");
+            if(manifest!=null){
+                var hints=manifest.CandidateHints(game);
+                foreach(var hint in hints)if(!list.Any(x=>String.Equals(x.Exe,hint.Exe,StringComparison.OrdinalIgnoreCase)))list.Add(hint);
+                list=list.OrderByDescending(x=>hints.Any(h=>String.Equals(h.Exe,x.Exe,StringComparison.OrdinalIgnoreCase))).ToList();
+            }
             return list;
         }
 
         // A bounded inventory under the game folder, not a disk-wide executable
         // search. Multiple candidates stay visible for explicit player selection.
-        private static IEnumerable<string> EnumerateExecutables(string root,int depth)
+        internal static IEnumerable<string> EnumerateExecutables(string root,int depth)
         {
             var queue=new Queue<Tuple<string,int>>();
             queue.Enqueue(Tuple.Create(root,0));
