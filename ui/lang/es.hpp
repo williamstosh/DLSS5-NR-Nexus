@@ -2975,6 +2975,21 @@ inline constexpr Translation kEs[] = {
     {"Open / close Nexus window", "Abrir / cerrar la ventana de Nexus"},
     {"Open Nexus window", "Abrir ventana de Nexus"},
     {"Continue here", "Continuar aquí"},
+    {"Controller", "Mando"},
+    {"Controller button style", "Estilo de botones del mando"},
+    {"Choose the button symbols that match your controller.", "Elige los símbolos de tu mando."},
+    {"Open / close Nexus with controller", "Abrir / cerrar Nexus con el mando"},
+    {"Release the buttons, then hold your new combination and release again.", "Suelta los botones, mantén la nueva combinación y suéltala de nuevo."},
+    {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Botones superiores: cambiar de página. Cruceta o stick izquierdo: foco y ajuste. Stick derecho: desplazar."},
+    {"Bottom face button: confirm. Right face button: back. Only while Nexus has control.", "Botón inferior: confirmar. Botón derecho: volver. Solo mientras Nexus controla la entrada."},
+    {"Controller connected; XInput isolation active", "Mando conectado; aislamiento XInput activo"},
+    {"Controller connected", "Mando conectado"},
+    {"No controller connected", "Ningún mando conectado"},
+    {"Window size", "Tamaño de ventana"},
+    {"Large", "Grande"},
+    {"Xbox", "Xbox"},
+    {"PlayStation", "PlayStation"},
+    {"Switch", "Switch"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

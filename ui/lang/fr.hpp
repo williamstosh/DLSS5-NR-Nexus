@@ -2975,6 +2975,21 @@ inline constexpr Translation kFr[] = {
     {"Open / close Nexus window", "Ouvrir / fermer la fenêtre Nexus"},
     {"Open Nexus window", "Ouvrir la fenêtre Nexus"},
     {"Continue here", "Continuer ici"},
+    {"Controller", "Manette"},
+    {"Controller button style", "Style des boutons"},
+    {"Choose the button symbols that match your controller.", "Choisissez les symboles correspondant à votre manette."},
+    {"Open / close Nexus with controller", "Ouvrir / fermer Nexus avec la manette"},
+    {"Release the buttons, then hold your new combination and release again.", "Relâchez les boutons, maintenez la nouvelle combinaison puis relâchez."},
+    {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Gâchettes hautes : changer de page. Croix ou stick gauche : focus et réglage. Stick droit : défilement."},
+    {"Bottom face button: confirm. Right face button: back. Only while Nexus has control.", "Bouton du bas : confirmer. Bouton de droite : retour. Uniquement si Nexus a le contrôle."},
+    {"Controller connected; XInput isolation active", "Manette connectée ; isolation XInput active"},
+    {"Controller connected", "Manette connectée"},
+    {"No controller connected", "Aucune manette connectée"},
+    {"Window size", "Taille de la fenêtre"},
+    {"Large", "Grande"},
+    {"Xbox", "Xbox"},
+    {"PlayStation", "PlayStation"},
+    {"Switch", "Switch"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

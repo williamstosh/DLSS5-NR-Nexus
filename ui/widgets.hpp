@@ -17,6 +17,7 @@
 #pragma once
 
 #include "menu_navigation.hpp"
+#include "controller_focus.hpp"
 
 #include <algorithm>
 #include <array>
@@ -51,7 +52,8 @@ inline const char* StageDisplayName(stage_plan::Stage stage) {
 // ImGui::SetItemTooltip, with the text wrapped at kTooltipEm.  The one way
 // the add-on shows a tooltip.
 inline void ItemTooltip(const char* fmt, ...) {
-  if (!ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled)) return;
+  if (!ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled)
+      && !(ImGui::IsItemFocused() && ImGui::GetIO().NavVisible)) return;
   StyleScope tooltip;
   tooltip.Color(ImGuiCol_Text, CurrentTheme().text_primary);
   ImGui::BeginTooltip();
@@ -872,6 +874,7 @@ inline bool ActionButton(const char* label, const char* id = nullptr) {
   const ImVec2 text_size = ImGui::CalcTextSize(label, nullptr, false, wrap_width);
   const bool clicked = ImGui::Button((std::string("###") + (id != nullptr ? id : label)).c_str(),
                                      ImVec2(width, text_size.y + padding.y * 2.f));
+  controller::Track(id != nullptr ? id : label);
   const ImVec2 origin = ImGui::GetItemRectMin();
   ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
                                       ImVec2(origin.x + (width - text_size.x) * 0.5f, origin.y + padding.y),
@@ -935,6 +938,7 @@ inline bool TreeNode(const char* id, const char* title, ImGuiTreeNodeFlags flags
   const std::string shown = Ellipsize(caption.c_str(), width);
   const bool open = ImGui::TreeNodeEx(id, flags | ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_SpanAvailWidth,
                                       "%s", shown.c_str());
+  controller::Track(id);
   if (shared) shared->open = open;
   if (open) {
     const ImVec2 begin = ImGui::GetItemRectMin();
@@ -963,6 +967,7 @@ inline bool ResetButton(const char* id, const char* default_text) {
         .Var(ImGuiStyleVar_FramePadding, ImVec2(0.f, ImGui::GetStyle().FramePadding.y));
     ImGui::PushID(id);
     clicked = ImGui::Button(icons::kUndo, ImVec2(ImGui::GetFrameHeight(), 0.f));
+    controller::Track(id, 1);
     ImGui::PopID();
   }
   ItemTooltip(Tr("Reset to default (%s)"), Tr(default_text));
@@ -1013,6 +1018,7 @@ inline bool Slider(const char* id, float* value, float min, float max,
     ImGui::SetNextItemWidth(was_typing ? width : (std::max)(width - value_width, height * 2.f));
     changed = ImGui::SliderFloat(id, value, min, max, format);
   }
+  controller::Track(id);
   if (tooltip != nullptr) ItemTooltip("%s", tooltip);
   const bool active = ImGui::IsItemActive();
   // A Ctrl+click turns ImGui's slider into a text field; the text field
@@ -1171,6 +1177,7 @@ inline bool SectionHeader(const char* english, const char* hint, const char* res
     open = ImGui::CollapsingHeader((shown_title + "###" + english).c_str(),
                                    ImGuiTreeNodeFlags_AllowOverlap);
   }
+  controller::Track(english);
   if (shared) shared->open = open;
   if (shown_title != title) {
     ItemTooltip("%s", title);
@@ -1411,6 +1418,7 @@ inline bool Switch(const char* id, bool* value) {
   const ImVec2 at = ImGui::GetCursorScreenPos();
   const bool before = *value;
   const bool pressed = ImGui::InvisibleButton(id, ImVec2(width, height), ImGuiButtonFlags_EnableNav);
+  controller::Track(id);
   if (pressed) *value = !*value;
   if (!ImGui::IsItemVisible()) return pressed;
   const bool hovered = ImGui::IsItemHovered();
@@ -1455,10 +1463,12 @@ inline int Segmented(const char* id, const char* const* english, int count,
   int clicked = -1;
   if (compact_combo || widest + ImGui::GetStyle().FramePadding.x * 2.f > width) {
     const bool open = ImGui::BeginCombo(id, current >= 0 && current < count ? labels[current] : Tr("Custom"));
+    if (!open) controller::Track(id, current >= 0 ? static_cast<unsigned>(current + 1) : 0u);
     if (open) {
       for (int i = 0; i < count; ++i) {
         ImGui::BeginDisabled(disabled != nullptr && disabled[i]);
         if (ImGui::Selectable(labels[i], i == current)) clicked = i;
+        controller::Track(id, static_cast<unsigned>(i + 1));
         ImGui::EndDisabled();
         ItemTooltip("%s", option_tips != nullptr ? Tr(option_tips[i]) : labels[i]);
       }
@@ -1483,6 +1493,7 @@ inline int Segmented(const char* id, const char* const* english, int count,
       }
       ImGui::BeginDisabled(disabled != nullptr && disabled[i]);
       if (ImGui::Button(labels[i], ImVec2(width, 0.f))) clicked = i;
+      controller::Track(id, static_cast<unsigned>(i + 1));
       ImGui::EndDisabled();
     }
     // After the segment's colours pop: a tooltip draws its text in the
@@ -1567,7 +1578,9 @@ inline int NavigationTabs(const char* id, const char* const* english, int count,
       if (length < 0 || length >= static_cast<int>(sizeof(button_id))) {
         std::snprintf(button_id, sizeof(button_id), "###%s", english[index]);
       }
+      ImGui::PushItemFlag(ImGuiItemFlags_NoNav, controller::gamepad_mode);
       if (ImGui::Button(button_id, ImVec2(width, row_height))) clicked = index;
+      ImGui::PopItemFlag();
     }
     const auto begin = ImGui::GetItemRectMin();
     const auto end = ImGui::GetItemRectMax();

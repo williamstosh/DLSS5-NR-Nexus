@@ -2975,6 +2975,21 @@ inline constexpr Translation kPtBr[] = {
     {"Open / close Nexus window", "Abrir / fechar a janela do Nexus"},
     {"Open Nexus window", "Abrir janela do Nexus"},
     {"Continue here", "Continuar aqui"},
+    {"Controller", "Controle"},
+    {"Controller button style", "Estilo dos botões"},
+    {"Choose the button symbols that match your controller.", "Escolha os símbolos correspondentes ao seu controle."},
+    {"Open / close Nexus with controller", "Abrir / fechar Nexus com o controle"},
+    {"Release the buttons, then hold your new combination and release again.", "Solte os botões, segure a nova combinação e solte novamente."},
+    {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Botões superiores: trocar página. Direcional ou analógico esquerdo: foco e ajuste. Analógico direito: rolar."},
+    {"Bottom face button: confirm. Right face button: back. Only while Nexus has control.", "Botão inferior: confirmar. Botão direito: voltar. Apenas enquanto o Nexus controla a entrada."},
+    {"Controller connected; XInput isolation active", "Controle conectado; isolamento XInput ativo"},
+    {"Controller connected", "Controle conectado"},
+    {"No controller connected", "Nenhum controle conectado"},
+    {"Window size", "Tamanho da janela"},
+    {"Large", "Grande"},
+    {"Xbox", "Xbox"},
+    {"PlayStation", "PlayStation"},
+    {"Switch", "Switch"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

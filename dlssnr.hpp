@@ -94,6 +94,7 @@
 #include "../../utils/vtable.hpp"
 #include "arg_plausibility.hpp"
 #include "bridge/fullscreen.hpp"
+#include "ui/controller.hpp"
 #include "bridge/identity.hpp"
 #include "bridge/depth_delivery.hpp"
 #include "bridge/output_request.hpp"
@@ -35579,6 +35580,7 @@ inline void OnOrdinaryRenderTechnique(reshade::api::effect_runtime* runtime, res
 
 // The host callback is registered before the shared settings renderer is defined.
 inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime);
+inline void OnControllerOverlay(reshade::api::effect_runtime* runtime);
 
 inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime) {
   // Loading, no techniques or globally disabled effects can skip begin.
@@ -35586,6 +35588,7 @@ inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime)
   GuardHook([&] { RunHostEffectsColor(runtime, nullptr); });
   OnHostGuiOverlay(runtime);
   OnFloatingMenuOverlay(runtime);
+  OnControllerOverlay(runtime);
   if (floating_menu_open.load(std::memory_order_relaxed) && runtime != nullptr
       && (monitor_runtime.load() == nullptr || monitor_runtime.load() == runtime)) {
     bool listening = false;
@@ -36856,6 +36859,9 @@ struct Setting {
   bool AcceptsValue(float value) const noexcept {
     if (u == &bridge::fullscreen_mode) return value == 0.f || value == 1.f;
     if (u == &carrier_queue_limit) return value == 1.f || value == 2.f;
+    if (u == &ui::controller::menu_chord) return value >= 0.f && value <= 65535.f
+        && value == std::floor(value) && ui::controller::ValidChord(static_cast<uint32_t>(value));
+    if (u == &ui::controller::icon_style) return value >= 0.f && value <= 3.f && value == std::floor(value);
     if (f == &hdr_brightness_protection || f == &ffx_safety_margin || f == &ffx_variance) return value >= 0.f && value <= 1.f;
     if (spatial_field != nullptr) {
       const auto range = foveated_nr::RangeFor(ReadFoveatedLayout(), spatial_field);
@@ -37409,6 +37415,9 @@ inline constexpr Setting kSetMonitorKey{"NRMonitorKey", &monitor_hotkey, default
 inline constexpr Setting kSetMonitorModeKey{"NRMonitorModeKey", &monitor_mode_key, defaults::kMonitorModeHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetFloatingMenuKey{"UiFloatingMenuKey", &floating_menu_key,
     ui::hotkey::Chord(VK_F12, ui::hotkey::kCtrl), SettingEffect::kNone};
+inline constexpr Setting kSetControllerChord{"UiGamepadMenuChord", &ui::controller::menu_chord,
+    ui::controller::kDefaultChord, SettingEffect::kNone};
+inline constexpr Setting kSetControllerIcons{"UiGamepadIcons", &ui::controller::icon_style, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetMonitorKeepVisible{"UiMonitorKeepVisible", &monitor_keep_visible, true, SettingEffect::kNone};
 inline constexpr Setting kSetScreenshotSource{
     "NRScreenshotSource", &screenshot::source_mode, 0u, SettingEffect::kNone};
@@ -37821,6 +37830,7 @@ inline constexpr const Setting* kStackingSettings[] = {
     &kSetPassUiCorrection[2]};
 inline constexpr const Setting* kHotkeySettings[] = {
     &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey, &kSetFloatingMenuKey,
+    &kSetControllerChord, &kSetControllerIcons,
     &kSetOfficialCycleKey, &kSetCustomCycleKey,
     &kSetToggleKey,        &kSetScreenshotKey,         &kSetScreenshotSource,
     &kSetScreenshotFormat, &kSetScreenshotLayout,      &kSetScreenshotJpegQuality,
@@ -38352,6 +38362,8 @@ struct MenuHostState {
   int frame = -1;
   int embedded_seen_frame = -1;
   bool floating_seen = false;
+  bool focused = false;
+  unsigned resize_request = 0;
   const ImGuiIO* context = nullptr;
   std::array<float, ui::menu_navigation::kPageOrder.size()> scroll{};
   std::optional<int> scroll_page;
@@ -38433,6 +38445,7 @@ inline void SliderSetting(const ui::PanelText& text, const Setting& setting,
                           const char* label, float min, float max, const char* format,
                           const char* tooltip, const char* sentinel_format = nullptr,
                           float sentinel_shown = 0.f) {
+  ui::controller::SettingScope focus_scope(setting.key);
   ImGui::PushID(setting.key);
   float value = setting.Displayed();
   const char* shown_format = format;
@@ -38473,6 +38486,7 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
                           const char* tooltip, std::span<const char* const> option_tips = {},
                           std::span<const uint32_t> stored_values = {}, bool wrap_label = false,
                           std::optional<uint32_t> presented = {}, const ui::OverviewFeature* overview = nullptr) {
+  ui::controller::SettingScope focus_scope(setting.key);
   ImGui::PushID(setting.key);
   const int selected = (presented ? static_cast<int>(*presented) : static_cast<int>(setting.Displayed()));
   int index = selected;
@@ -38553,6 +38567,7 @@ inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
                           const char* label, const char* tooltip, bool wrap_label = false,
                           uint32_t enabled_value = 1, std::optional<uint32_t> shortcut = std::nullopt,
                           const std::function<void()>& on_enable = {}, const ui::OverviewFeature* overview = nullptr) {
+  ui::controller::SettingScope focus_scope(setting.key);
   ImGui::PushID(setting.key);
   bool value = enabled_value == 1 ? setting.Displayed() != 0.f : setting.Displayed() == static_cast<float>(enabled_value);
   bool changed = false;
@@ -39250,6 +39265,7 @@ inline void SettleDeferredSlider(bool force) {
 inline void DeferredSliderSetting(const ui::PanelText& text, const Setting& setting,
                                   const char* label, float minimum, float maximum,
                                   const char* format, const char* tooltip, bool wrap_label = false) {
+  ui::controller::SettingScope focus_scope(setting.key);
   ImGui::PushID(setting.key);
   float value = (deferred_slider_edit.setting == &setting ? deferred_slider_edit.preview : setting.Get());
   bool changed = false;
@@ -43771,6 +43787,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     hotkey_capture_target = interrupted >> 16;
   }
   const auto hotkey_button = [&text](const char* label, const Setting& setting, uint32_t target, const char* tip = nullptr) {
+    ui::controller::SettingScope focus_scope(setting.key);
     const bool capturing =
         hotkey_capture_target.load(std::memory_order_relaxed) == target;
     const uint32_t binding = static_cast<uint32_t>(setting.Get());
@@ -43829,6 +43846,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
         rejected_key = 0;
         hotkey_capture_target = capturing ? 0 : target;
       }
+      ui::controller::Track(setting.key);
       ui::ItemTooltip("%s", tip ? tip : ui::Tr(ui::text::kRebindTip));
       ImGui::SameLine();
       clear_button();
@@ -44928,6 +44946,114 @@ inline void CycleMonitorMode() {
 }
 
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
+inline void DrawSectionControllerSettings(const ui::PanelText& text) {
+  namespace pad = ui::controller;
+  static constexpr const char* styles[] = {"Auto", "Xbox", "PlayStation", "Switch"};
+  ChoiceSetting(text, kSetControllerIcons, "Controller button style", styles,
+      "Choose the button symbols that match your controller.");
+  if (const auto binding = std::exchange(pad::state.binding_ready, std::nullopt)) {
+    kSetControllerChord.Commit(static_cast<float>(*binding));
+  }
+  ui::RowLabel("Open / close Nexus with controller");
+  const auto binding = pad::menu_chord.load();
+  const auto style = pad::icon_style.load();
+  const auto chord = (binding != 0 ? pad::ChordName(binding, style) : std::string(ui::Tr("Unbound")));
+  if (ui::ActionButton(chord.c_str(), "controller_chord")) {
+    pad::state.binding_capture = !pad::state.binding_capture;
+    pad::state.capture_released = false;
+    pad::state.captured = 0;
+  }
+  ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Clear")).x + ImGui::GetStyle().FramePadding.x * 2.f);
+  if (ui::ActionButton(ui::Tr("Clear"), "controller_chord_clear")) {
+    kSetControllerChord.Commit(0.f);
+    pad::state.binding_capture = false;
+  }
+  if (pad::state.binding_capture) {
+    const auto captured = pad::ChordName(pad::state.captured, style);
+    ImGui::TextWrapped("%s", ui::Tr("Release the buttons, then hold your new combination and release again."));
+    if (!captured.empty()) ImGui::TextWrapped("%s", captured.c_str());
+  }
+
+  const float font = ImGui::GetFontSize();
+  const float width = (std::min)(ImGui::GetContentRegionAvail().x, font * 21.f);
+  const float height = font * 8.6f;
+  const auto origin = ImGui::GetCursorScreenPos();
+  const auto point = [&](float x, float y) { return ImVec2(origin.x + x * width, origin.y + y * height); };
+  auto* draw = ImGui::GetWindowDrawList();
+  const auto stroke = ui::ToU32(ui::CurrentTheme().stroke);
+  const auto ink = ui::ToU32(ui::CurrentTheme().text_primary);
+  const auto surface = ui::ToU32(ui::CurrentTheme().bg_control);
+  const auto accent = ui::ToU32(ui::CurrentTheme().accent);
+  draw->AddRectFilled(point(.08f, .15f), point(.92f, .81f), surface, font * 1.4f);
+  draw->AddRect(point(.08f, .15f), point(.92f, .81f), stroke, font * 1.4f);
+  const auto shoulder = [&](float x, uint32_t bit, const char* trigger) {
+    draw->AddRectFilled(point(x - .12f, .06f), point(x + .12f, .19f), surface, font * .35f);
+    draw->AddRect(point(x - .12f, .06f), point(x + .12f, .19f), stroke, font * .35f);
+    const auto name = pad::ButtonName(bit, style);
+    const auto text_size = ImGui::CalcTextSize(name.data());
+    const auto pos = point(x, .125f);
+    draw->AddText(ImVec2(pos.x - text_size.x * .5f, pos.y - font * .5f), ink, name.data());
+    const auto t = ImGui::CalcTextSize(trigger);
+    const auto at = point(x, .0f);
+    draw->AddText(ImVec2(at.x - t.x * .5f, at.y), accent, trigger);
+  };
+  shoulder(.26f, XINPUT_GAMEPAD_LEFT_SHOULDER, style == 2 ? "L2" : style == 3 ? "ZL" : "LT");
+  shoulder(.74f, XINPUT_GAMEPAD_RIGHT_SHOULDER, style == 2 ? "R2" : style == 3 ? "ZR" : "RT");
+  const auto face = [&](float x, float y, uint32_t bit) {
+    const auto center = point(x, y);
+    const float radius = font * .65f;
+    draw->AddCircleFilled(center, radius, ui::ToU32(ui::CurrentTheme().bg_card));
+    draw->AddCircle(center, radius, stroke);
+    if (style == 2) {
+      const float r = radius * .62f;
+      switch (bit) {
+        case XINPUT_GAMEPAD_A:
+          draw->AddLine(ImVec2(center.x-r, center.y-r), ImVec2(center.x+r, center.y+r), ink, 1.6f);
+          draw->AddLine(ImVec2(center.x-r, center.y+r), ImVec2(center.x+r, center.y-r), ink, 1.6f);
+          break;
+        case XINPUT_GAMEPAD_B: draw->AddCircle(center, r, ink, 16, 1.6f); break;
+        case XINPUT_GAMEPAD_X:
+          draw->AddRect(ImVec2(center.x-r, center.y-r), ImVec2(center.x+r, center.y+r), ink, 0.f, 0, 1.6f);
+          break;
+        case XINPUT_GAMEPAD_Y:
+          draw->AddTriangle(ImVec2(center.x, center.y-r), ImVec2(center.x-r, center.y+r),
+              ImVec2(center.x+r, center.y+r), ink, 1.6f);
+          break;
+        default: break;
+      }
+    } else {
+      const auto name = pad::ButtonName(bit, style);
+      const auto text_size = ImGui::CalcTextSize(name.data());
+      draw->AddText(ImVec2(center.x-text_size.x*.5f, center.y-font*.5f), ink, name.data());
+    }
+  };
+  face(.78f, .32f, XINPUT_GAMEPAD_Y);
+  face(.71f, .47f, XINPUT_GAMEPAD_X);
+  face(.85f, .47f, XINPUT_GAMEPAD_B);
+  face(.78f, .62f, XINPUT_GAMEPAD_A);
+  const auto left = point(.25f, .42f);
+  draw->AddRectFilled(ImVec2(left.x-font*.92f, left.y-font*.28f), ImVec2(left.x+font*.92f, left.y+font*.28f), accent, 2.f);
+  draw->AddRectFilled(ImVec2(left.x-font*.28f, left.y-font*.92f), ImVec2(left.x+font*.28f, left.y+font*.92f), accent, 2.f);
+  for (const auto& pos : {point(.41f,.64f), point(.59f,.64f)}) {
+    draw->AddCircleFilled(pos, font*.75f, ui::ToU32(ui::CurrentTheme().bg_card));
+    draw->AddCircle(pos, font*.75f, stroke);
+  }
+  ImGui::Dummy(ImVec2(width, height));
+  ImGui::TextWrapped("%s", ui::Tr("Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll."));
+  ImGui::TextWrapped("%s", ui::Tr("Bottom face button: confirm. Right face button: back. Only while Nexus has control."));
+  if (pad::state.input.last.connected) {
+    ImGui::TextWrapped("%s", ui::Tr(pad::xinput::Captured() ? "Controller connected; XInput isolation active" : "Controller connected"));
+  } else {
+    ImGui::TextDisabled("%s", ui::Tr("No controller connected"));
+  }
+  if (floating_menu_open.load()) {
+    ui::RowLabel("Window size");
+    constexpr const char* sizes[] = {"Compact", "Standard", "Large"};
+    const int clicked = ui::Segmented("controller_window_size", sizes, 3, -1, nullptr);
+    if (clicked >= 0) menu_host.resize_request = static_cast<unsigned>(clicked + 1);
+  }
+}
+
 inline void DrawSectionMonitorSettings() {
   auto& state = ui_runtime_monitor_state;
   bool changed = false;
@@ -45258,6 +45384,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   }
   if (ui::TreeNode("Hotkeys", "Hotkeys", kSectionFlags)) {
     DrawSectionHotkeys(text);
+    DrawSectionControllerSettings(text);
     DrawSectionMonitorSettings();
   }
   ImGui::Separator();
@@ -45311,6 +45438,14 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       ImGui::TextWrapped("%s", slot.c_str());
     }
   }
+  if (ui::controller::gamepad_mode) {
+    const auto left = ui::controller::ButtonName(XINPUT_GAMEPAD_LEFT_SHOULDER, ui::controller::icon_style.load());
+    const auto right = ui::controller::ButtonName(XINPUT_GAMEPAD_RIGHT_SHOULDER, ui::controller::icon_style.load());
+    ImGui::TextDisabled("[%.*s]", static_cast<int>(left.size()), left.data());
+    const float width = ImGui::CalcTextSize(right.data()).x + ImGui::CalcTextSize("[]").x;
+    ImGui::SameLine(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - width);
+    ImGui::TextDisabled("[%.*s]", static_cast<int>(right.size()), right.data());
+  }
   ImGui::SetNextItemWidth(-1.f);
   using PanelPage = ui::menu_navigation::Page;
   const int page = ui::NavigationTabs("##nr_pages", ui::menu_navigation::kPageNames,
@@ -45327,6 +45462,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
   if (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING))
     ui_selected_pass = std::clamp(ui_selected_pass, 0, static_cast<int>(stack_passes.load()) - 1);
   ui::fold_scope = ui_menu_page * 8 + (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING) ? ui_selected_pass : 0);
+  ui::controller::BeginFocus(ui::fold_scope, menu_host.transfer);
   ImGui::PushID(ui_menu_page);
   // Only settings pages have expand/collapse commands.
   if (ui_menu_page != static_cast<int>(PanelPage::OVERVIEW)) {
@@ -45382,6 +45518,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
     }
     menu_host.scroll_page = ui_menu_page;
     menu_host.transfer = false;
+    if (!restore_scroll && !jump_to_diagnostics) ui::controller::Scroll();
     bool reset = false;
     if (ui_menu_page == static_cast<int>(PanelPage::OVERVIEW)) {
       ui::SectionCaption("Overview", nullptr, false, true);
@@ -45513,6 +45650,10 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       }
       if (reset) ResetSettings({kHotkeySettings});
 
+      if (ui::SectionHeader("Controller", nullptr, nullptr, false, &reset)) {
+        DrawSectionControllerSettings(text);
+      }
+
       if (ui::SectionHeader("Runtime monitor", nullptr, "Restore monitor defaults",
                             AnyModified({kMonitorSettings}) || !ui_runtime_monitor_state.minimal
                                 || ui_runtime_monitor_state.detailed || ui_runtime_monitor_state.trends
@@ -45558,6 +45699,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         ImGui::PopID();
       }
     }
+    ui::controller::FinishScroll();
     if (!restore_scroll && !jump_to_diagnostics) menu_host.scroll[*menu_host.scroll_page] = ImGui::GetScrollY();
     ImGui::PopTextWrapPos();
   }
@@ -45691,6 +45833,8 @@ inline void DrawSharedMenuHost(reshade::api::effect_runtime* runtime, MenuHostSt
   menu_host.transfer |= menu_host.drawn != surface;
   menu_host.drawn = surface;
   menu_host.frame = ImGui::GetFrameCount();
+  menu_host.focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+  if (ui_classic_layout.load()) ui::controller::BeginFocus(-1, menu_host.transfer);
   const FgRenderScope render_scope;
   const int style_depth = ui::style_depth;
   const int64_t started = ui_capture_dir.empty() ? 0 : SteadyNowNs();
@@ -45821,7 +45965,14 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
   const float font = ImGui::GetFontSize();
   const ImVec2 size((std::min)(font * 56.f, viewport.x * .88f),
                     (std::min)(font * 39.f, viewport.y * .88f));
-  ImGui::SetNextWindowSize(size, ImGuiCond_FirstUseEver);
+  if (menu_host.resize_request) {
+    constexpr std::array proportions{.55f, .74f, .90f};
+    const float scale = proportions[(std::min)(menu_host.resize_request, 3u) - 1];
+    ImGui::SetNextWindowSize(ImVec2(viewport.x * scale, viewport.y * scale), ImGuiCond_Always);
+    menu_host.resize_request = 0;
+  } else {
+    ImGui::SetNextWindowSize(size, ImGuiCond_FirstUseEver);
+  }
   ImGui::SetNextWindowPos(ImVec2(viewport.x * .5f, viewport.y * .5f), ImGuiCond_FirstUseEver, ImVec2(.5f, .5f));
   ImGui::SetNextWindowSizeConstraints(ImVec2((std::min)(font * 24.f, viewport.x),
       (std::min)(font * 18.f, viewport.y)), viewport);
@@ -45832,7 +45983,7 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
       DrawSharedMenuHost(runtime, Surface::FLOATING);
       if (runtime != nullptr && focused && open && bridge::HotkeyForeground()) {
         runtime->block_input_next_frame();
-        ImGui::GetIO().MouseDrawCursor = true;
+        ImGui::GetIO().MouseDrawCursor = !ui::controller::gamepad_mode;
       }
     } else {
       DrawHostTransfer(Surface::FLOATING);
@@ -45840,6 +45991,95 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
   }
   ImGui::End();
   if (!open) CloseFloatingMenu();
+}
+
+inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const ui::controller::Sample& sample,
+                                  bool focused, uint64_t now) {
+  namespace pad = ui::controller;
+  auto& controller = pad::state;
+  auto& io = ImGui::GetIO();
+  const auto edges = controller.input.Update(sample, pad::menu_chord.load());
+  if (edges.used) pad::gamepad_mode = true;
+  else if (focused && (std::abs(io.MouseDelta.x) + std::abs(io.MouseDelta.y) > 1.f
+      || ImGui::IsAnyMouseDown() || ImGui::GetIO().MouseWheel != 0.f)) pad::gamepad_mode = false;
+  if (focused && io.Ctx) {
+    for (const auto& event : io.Ctx->InputEventsTrail) {
+      if (event.Type == ImGuiInputEventType_Key && event.Source == ImGuiInputSource_Keyboard && event.Key.Down) {
+        pad::gamepad_mode = false;
+        break;
+      }
+    }
+  }
+  if (!controller.binding_capture && edges.toggle) {
+    floating_menu_open.store(!floating_menu_open.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    pad::gamepad_mode = true;
+  }
+  const bool active = focused && sample.connected;
+  if (runtime != nullptr) {
+    pad::xinput::Capture(active ? std::optional(sample.index) : std::nullopt, now);
+  }
+  if (!active) {
+    pad::right_stick_y = 0.f;
+    controller.ReleaseNavigation(io);
+    if (!sample.connected) pad::gamepad_mode = false;
+    return;
+  }
+  controller.RecordBinding(sample);
+  if (!pad::gamepad_mode || controller.binding_capture) {
+    pad::right_stick_y = 0.f;
+    controller.ReleaseNavigation(io);
+    return;
+  }
+  controller.ActivateNavigation(io);
+  ImGui::SetNavCursorVisible(true);
+  io.MouseDrawCursor = false;
+  pad::right_stick_y = sample.ry;
+  const bool modal = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+  const bool editing = ImGui::IsAnyItemActive() || io.WantTextInput || hotkey_capture_target != 0;
+  bool back_to_widget = modal || editing;
+  if (!modal && !editing) {
+    using Nav = ui::menu_navigation::Page;
+    const int current = ui::menu_navigation::PagePosition(static_cast<Nav>(ui_menu_page));
+    const int count = static_cast<int>(ui::menu_navigation::kPageOrder.size());
+    const int direction = (edges.pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER ? 1 : 0)
+        - (edges.pressed & XINPUT_GAMEPAD_LEFT_SHOULDER ? 1 : 0);
+    if (direction != 0 && !ui_classic_layout.load()) {
+      ui_menu_page = static_cast<int>(ui::menu_navigation::PageAt((current + direction + count) % count));
+      ui_return_page.reset();
+    }
+    if (edges.pressed & XINPUT_GAMEPAD_B) {
+      if (ui_return_page) {
+        ui_menu_page = *ui_return_page;
+        ui_return_page.reset();
+      } else if (menu_host.active == MenuHostState::Surface::FLOATING) {
+        CloseFloatingMenu();
+        controller.ReleaseNavigation(io);
+        if (runtime != nullptr) pad::xinput::Capture(std::nullopt, now);
+        return;
+      } else if (runtime != nullptr) {
+        runtime->open_overlay(false, reshade::api::input_source::gamepad);
+        controller.ReleaseNavigation(io);
+        pad::xinput::Capture(std::nullopt, now);
+        return;
+      }
+    }
+  }
+  // Right-stick scrolling can place the previous native focus off-screen.
+  // Until the visible replacement has landed, never activate a hidden item.
+  pad::QueueNavigation(io, sample, !pad::focus.requested.has_value(), back_to_widget);
+}
+
+inline void OnControllerOverlay(reshade::api::effect_runtime* runtime) {
+  if (!runtime || (monitor_runtime.load() && monitor_runtime.load() != runtime)) return;
+  namespace pad = ui::controller;
+  const auto now = GetTickCount64();
+  const bool focused = menu_host.frame == ImGui::GetFrameCount() && menu_host.focused && bridge::HotkeyForeground();
+  const bool foreground = bridge::HotkeyForeground();
+  if (!focused && now < pad::state.next_poll && foreground && !pad::state.owns_nav) return;
+  pad::state.next_poll = now + (focused ? 0 : 16);
+  const auto sample = foreground ? pad::xinput::Read(addon_module, reshade::internal::get_reshade_module_handle(),
+      pad::state.input.last.index) : pad::Sample{};
+  ApplyControllerSample(runtime, sample, focused, now);
 }
 
 // ---------------------------------------------------------------------------
@@ -46423,6 +46663,12 @@ inline void LoadConfiguration() {
       setting.u->store(VK_F11);
     }
   }
+  uint32_t gamepad_chord = ui::controller::kDefaultChord;
+  configuration::Get(nullptr, kConfigSection, kSetControllerChord.key, gamepad_chord);
+  ui::controller::menu_chord = ui::controller::ValidChord(gamepad_chord) ? gamepad_chord : ui::controller::kDefaultChord;
+  uint32_t gamepad_icons = 0;
+  configuration::Get(nullptr, kConfigSection, kSetControllerIcons.key, gamepad_icons);
+  ui::controller::icon_style = gamepad_icons <= 3 ? gamepad_icons : 0;
   bool saved_monitor_keep = true;
   configuration::Get(nullptr, kConfigSection, "UiMonitorKeepVisible", saved_monitor_keep);
   monitor_keep_visible = saved_monitor_keep;

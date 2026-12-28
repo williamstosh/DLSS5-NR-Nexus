@@ -2975,6 +2975,21 @@ inline constexpr Translation kTh[] = {
     {"Open / close Nexus window", "เปิด / ปิดหน้าต่าง Nexus"},
     {"Open Nexus window", "เปิดหน้าต่าง Nexus"},
     {"Continue here", "ดำเนินการต่อที่นี่"},
+    {"Controller", "คอนโทรลเลอร์"},
+    {"Controller button style", "รูปแบบปุ่มคอนโทรลเลอร์"},
+    {"Choose the button symbols that match your controller.", "เลือกสัญลักษณ์ปุ่มให้ตรงกับคอนโทรลเลอร์ของคุณ"},
+    {"Open / close Nexus with controller", "เปิด / ปิด Nexus ด้วยคอนโทรลเลอร์"},
+    {"Release the buttons, then hold your new combination and release again.", "ปล่อยปุ่ม กดชุดปุ่มใหม่ค้างไว้ แล้วปล่อยอีกครั้ง"},
+    {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "ปุ่มไหล่: เปลี่ยนหน้า ปุ่มทิศทางหรือสติกซ้าย: เลือกและปรับ สติกขวา: เลื่อน"},
+    {"Bottom face button: confirm. Right face button: back. Only while Nexus has control.", "ปุ่มล่าง: ยืนยัน ปุ่มขวา: ย้อนกลับ เฉพาะเมื่อ Nexus รับการควบคุม"},
+    {"Controller connected; XInput isolation active", "เชื่อมต่อคอนโทรลเลอร์แล้ว; แยกอินพุต XInput อยู่"},
+    {"Controller connected", "เชื่อมต่อคอนโทรลเลอร์แล้ว"},
+    {"No controller connected", "ไม่มีคอนโทรลเลอร์เชื่อมต่อ"},
+    {"Window size", "ขนาดหน้าต่าง"},
+    {"Large", "ใหญ่"},
+    {"Xbox", "Xbox"},
+    {"PlayStation", "PlayStation"},
+    {"Switch", "Switch"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

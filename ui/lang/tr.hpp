@@ -2975,6 +2975,21 @@ inline constexpr Translation kTr[] = {
     {"Open / close Nexus window", "Nexus penceresini aç / kapat"},
     {"Open Nexus window", "Nexus penceresini aç"},
     {"Continue here", "Burada devam et"},
+    {"Controller", "Kontrolcü"},
+    {"Controller button style", "Kontrolcü düğme simgeleri"},
+    {"Choose the button symbols that match your controller.", "Kontrolcünüze uygun simgeleri seçin."},
+    {"Open / close Nexus with controller", "Kontrolcüyle Nexus'u aç / kapat"},
+    {"Release the buttons, then hold your new combination and release again.", "Düğmeleri bırakın, yeni birleşimi basılı tutup tekrar bırakın."},
+    {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Omuz düğmeleri: sayfa değiştir. D-pad veya sol çubuk: seç ve ayarla. Sağ çubuk: kaydır."},
+    {"Bottom face button: confirm. Right face button: back. Only while Nexus has control.", "Alt ön düğme: onayla. Sağ ön düğme: geri. Yalnızca Nexus denetimi aldığında."},
+    {"Controller connected; XInput isolation active", "Kontrolcü bağlı; XInput yalıtımı etkin"},
+    {"Controller connected", "Kontrolcü bağlı"},
+    {"No controller connected", "Kontrolcü bağlı değil"},
+    {"Window size", "Pencere boyutu"},
+    {"Large", "Büyük"},
+    {"Xbox", "Xbox"},
+    {"PlayStation", "PlayStation"},
+    {"Switch", "Switch"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -2572,6 +2572,7 @@ int main() {
     };
     bool floating_menu_fixture = false;
     bool embedded_menu_fixture = true;
+    std::optional<ui::controller::Sample> controller_fixture;
     const auto frame = [&](const ui::StatusCard* diagnostic_case = nullptr) {
       items.clear();
       overflow_origins.clear();
@@ -2755,6 +2756,10 @@ int main() {
       ++panel_frames;
       ImGui::End();
       if (floating_menu_fixture) runtime::OnFloatingMenuOverlay(nullptr);
+      if (controller_fixture) {
+        runtime::ApplyControllerSample(nullptr, *controller_fixture,
+            runtime::menu_host.frame == ImGui::GetFrameCount() && runtime::menu_host.focused, GetTickCount64());
+      }
       check(std::memcmp(&style_before, &ImGui::GetStyle(), sizeof(style_before)) == 0
                 && context.ColorStack.Size == color_depth && context.StyleVarStack.Size == var_depth
                 && context.FontStack.Size == font_depth,

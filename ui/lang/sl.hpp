@@ -2975,6 +2975,21 @@ inline constexpr Translation kSl[] = {
     {"Open / close Nexus window", "Odpri / zapri okno Nexus"},
     {"Open Nexus window", "Odpri okno Nexus"},
     {"Continue here", "Nadaljuj tukaj"},
+    {"Controller", "Igralni plošček"},
+    {"Controller button style", "Slog gumbov"},
+    {"Choose the button symbols that match your controller.", "Izberite simbole svojega igralnega ploščka."},
+    {"Open / close Nexus with controller", "Odpri / zapri Nexus s ploščkom"},
+    {"Release the buttons, then hold your new combination and release again.", "Spustite gumbe, držite novo kombinacijo in jih spet spustite."},
+    {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Ramenski gumbi: strani. Smerni gumbi ali leva palica: izbor in nastavitev. Desna palica: drsenje."},
+    {"Bottom face button: confirm. Right face button: back. Only while Nexus has control.", "Spodnji gumb: potrdi. Desni gumb: nazaj. Samo ko Nexus upravlja vnos."},
+    {"Controller connected; XInput isolation active", "Plošček povezan; izolacija XInput aktivna"},
+    {"Controller connected", "Plošček povezan"},
+    {"No controller connected", "Ni povezanega ploščka"},
+    {"Window size", "Velikost okna"},
+    {"Large", "Velika"},
+    {"Xbox", "Xbox"},
+    {"PlayStation", "PlayStation"},
+    {"Switch", "Switch"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -65,6 +65,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const std::string suffix = (language == 14 ? "-zh" : "-en");
       scenarios.push_back({.id = "floating-host" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
                            .action = "floating-host", .language = language, .width = 1280.f, .font = 20.f});
+      scenarios.push_back({.id = "gamepad-host" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+                           .action = "gamepad-host", .language = language, .width = 1280.f, .font = 20.f});
       scenarios.push_back({.id = "carrier-controls" + suffix, .action = "carrier-controls", .language = language,
                            .width = (language == 14 ? 480.f : 760.f), .font = 22.f});
       scenarios.push_back({.id = "dlss-sr" + suffix, .action = "r7-dlss-sr", .language = language,
@@ -1768,6 +1770,95 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         io.DisplaySize = original_display;
         runtime::ui_menu_page = saved_page;
         runtime::menu_host = {};
+      };
+    }
+    if (scenario.action == "gamepad-host") {
+      namespace pad = ui::controller;
+      using Page = ui::menu_navigation::Page;
+      const auto old_overlay = runtime::hud_overlay_open.load();
+      const auto old_monitor = runtime::monitor_requested.load();
+      const auto old_chord = pad::menu_chord.load();
+      const auto old_icons = pad::icon_style.load();
+      const float old_width = panel_width, old_height = panel_height;
+      const auto old_display = io.DisplaySize;
+      runtime::hud_overlay_open = runtime::floating_menu_open = false;
+      runtime::monitor_requested = false;
+      runtime::menu_host = {};
+      pad::state = {};
+      pad::focus = {};
+      pad::menu_chord = pad::kDefaultChord;
+      pad::icon_style = scenario.language == 14 ? 2u : 1u;
+      pad::gamepad_mode = false;
+      const auto baseline = profile::Snapshot();
+      floating_menu_fixture = true;
+      embedded_menu_fixture = false;
+      panel_width = 1280.f;
+      panel_height = 800.f;
+      io.DisplaySize = ImVec2(panel_width, panel_height);
+      // The real product consumes a physical input sample. This fixture feeds
+      // that same entry without taking the user's controller or installing hooks.
+      controller_fixture = pad::Sample{.connected = true};
+      const auto press = [&](uint32_t buttons) {
+        controller_fixture->buttons = buttons;
+        frame(); frame();
+        controller_fixture->buttons = 0;
+        frame(); frame();
+      };
+      frame(); frame();
+      press(pad::kDefaultChord);
+      check(runtime::floating_menu_open && pad::gamepad_mode
+                && runtime::menu_host.drawn == runtime::MenuHostState::Surface::FLOATING,
+            "real gamepad chord opens floating Nexus without the ReShade overlay");
+      press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+      check(runtime::ui_menu_page == static_cast<int>(Page::NEURAL_RENDERING), "RB reaches the next actual page");
+      press(XINPUT_GAMEPAD_LEFT_SHOULDER);
+      check(runtime::ui_menu_page == static_cast<int>(Page::OVERVIEW), "LB returns to the previous actual page");
+      press(XINPUT_GAMEPAD_LEFT_SHOULDER);
+      check(runtime::ui_menu_page == static_cast<int>(Page::DIAGNOSTICS), "six primary pages wrap around");
+      press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+      press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+      check(runtime::ui_menu_page == static_cast<int>(Page::NEURAL_RENDERING), "two RB edges advance two pages, not four");
+      for (int n = 0; n < 4; ++n) press(XINPUT_GAMEPAD_DPAD_DOWN);
+      check(ImGui::GetCurrentContext()->NavId != 0, "native ImGui gamepad navigation focuses real controls");
+      auto* content = menu_settings_window();
+      const float scroll_before = content->Scroll.y;
+      controller_fixture->ry = -1.f;
+      for (int n = 0; n < 24; ++n) frame();
+      controller_fixture->ry = 0.f;
+      frame(); frame();
+      check(content->Scroll.y >= scroll_before && content->Scroll.y <= content->ScrollMax.y,
+            "the right stick scrolls the actual content without leaving its bounds");
+      press(XINPUT_GAMEPAD_B);
+      check(!runtime::floating_menu_open, "B closes the last focused menu surface");
+      press(pad::kDefaultChord);
+      check(runtime::floating_menu_open, "controller chord reopens without a mouse");
+      const auto navigate = [&](Page page) {
+        const auto current = static_cast<Page>(runtime::ui_menu_page);
+        const int steps = (ui::menu_navigation::PagePosition(page) - ui::menu_navigation::PagePosition(current) + 6) % 6;
+        for (int step = 0; step < steps; ++step) press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+      };
+      navigate(Page::OVERVIEW);
+      check(profile::Snapshot() == baseline, "navigation and scrolling do not rewrite player settings");
+      interaction = "native ImGui gamepad events through the production controller adapter (synthetic physical samples)";
+      restore_floating_fixture = [&, old_overlay, old_monitor, old_chord, old_icons, old_width, old_height, old_display] {
+        runtime::floating_menu_open = false;
+        runtime::CloseFloatingMenu();
+        pad::state.ReleaseNavigation(io);
+        pad::state = {};
+        pad::gamepad_mode = false;
+        pad::right_stick_y = 0.f;
+        pad::focus = {};
+        pad::menu_chord = old_chord;
+        pad::icon_style = old_icons;
+        controller_fixture.reset();
+        floating_menu_fixture = false;
+        embedded_menu_fixture = true;
+        runtime::hud_overlay_open = old_overlay;
+        runtime::monitor_requested = old_monitor;
+        runtime::menu_host = {};
+        panel_width = old_width;
+        panel_height = old_height;
+        io.DisplaySize = old_display;
       };
     }
     if (scenario.action == "six-page") {

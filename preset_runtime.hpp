@@ -205,6 +205,9 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
     return number == 0
         || (std::floor(number) == number && ui::hotkey::ValidBinding(static_cast<uint32_t>(number)));
   }
+  if (key == kSetControllerChord.key || key == kSetControllerIcons.key) {
+    return setting != nullptr && setting->AcceptsValue(static_cast<float>(number));
+  }
   if (key == "NRIndependentXeFGHighMultiplierPacing") {
     return std::floor(number) == number && fg_route_config::ValidPacing(static_cast<uint32_t>(number));
   }
@@ -1466,6 +1469,10 @@ inline std::string PreviewValue(const presets::FieldRule* rule, const Json& valu
     }
     if (IsHotkeyBindingField(key) && ValidateValue(*rule, value)) {
       return VirtualKeyName(value.get<uint32_t>());
+    }
+    if (key == kSetControllerChord.key && ValidateValue(*rule, value)) {
+      const auto buttons = value.get<uint32_t>();
+      return buttons ? ui::controller::ChordName(buttons, ui::controller::icon_style.load()) : ui::Tr("Unbound");
     }
     if ((key == kSetVideoSrMode.key || key == kSetVideoSrStrength.key || key == kSetVideoSrVulkanInput.key)
         && ValidateValue(*rule, value)) {

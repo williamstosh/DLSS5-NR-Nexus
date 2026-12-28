@@ -2975,6 +2975,21 @@ inline constexpr Translation kBg[] = {
     {"Open / close Nexus window", "Отваряне / затваряне на прозореца на Nexus"},
     {"Open Nexus window", "Отвори прозореца на Nexus"},
     {"Continue here", "Продължи тук"},
+    {"Controller", "Контролер"},
+    {"Controller button style", "Стил на бутоните"},
+    {"Choose the button symbols that match your controller.", "Изберете символите за вашия контролер."},
+    {"Open / close Nexus with controller", "Отваряне / затваряне на Nexus с контролер"},
+    {"Release the buttons, then hold your new combination and release again.", "Освободете бутоните, задръжте новата комбинация и отново освободете."},
+    {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Раменни бутони: страници. Кръстачка или ляв стик: фокус и настройка. Десен стик: превъртане."},
+    {"Bottom face button: confirm. Right face button: back. Only while Nexus has control.", "Долен преден бутон: потвърди. Десен преден бутон: назад. Само когато Nexus управлява."},
+    {"Controller connected; XInput isolation active", "Контролерът е свързан; изолацията XInput е активна"},
+    {"Controller connected", "Контролерът е свързан"},
+    {"No controller connected", "Няма свързан контролер"},
+    {"Window size", "Размер на прозореца"},
+    {"Large", "Голям"},
+    {"Xbox", "Xbox"},
+    {"PlayStation", "PlayStation"},
+    {"Switch", "Switch"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -2975,6 +2975,21 @@ inline constexpr Translation kKo[] = {
     {"Open / close Nexus window", "Nexus 창 열기 / 닫기"},
     {"Open Nexus window", "Nexus 창 열기"},
     {"Continue here", "여기서 계속"},
+    {"Controller", "컨트롤러"},
+    {"Controller button style", "컨트롤러 버튼 표시"},
+    {"Choose the button symbols that match your controller.", "컨트롤러에 맞는 버튼 표시를 선택하세요."},
+    {"Open / close Nexus with controller", "컨트롤러로 Nexus 열기 / 닫기"},
+    {"Release the buttons, then hold your new combination and release again.", "버튼에서 손을 뗀 뒤 새 조합을 길게 누르고 다시 떼세요."},
+    {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "숄더: 페이지 전환. 방향키 또는 왼쪽 스틱: 선택 및 조절. 오른쪽 스틱: 스크롤."},
+    {"Bottom face button: confirm. Right face button: back. Only while Nexus has control.", "아래 버튼: 확인. 오른쪽 버튼: 뒤로. Nexus 조작 중에만 적용됩니다."},
+    {"Controller connected; XInput isolation active", "컨트롤러 연결됨; XInput 입력 분리 활성"},
+    {"Controller connected", "컨트롤러 연결됨"},
+    {"No controller connected", "연결된 컨트롤러 없음"},
+    {"Window size", "창 크기"},
+    {"Large", "크게"},
+    {"Xbox", "Xbox"},
+    {"PlayStation", "PlayStation"},
+    {"Switch", "Switch"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

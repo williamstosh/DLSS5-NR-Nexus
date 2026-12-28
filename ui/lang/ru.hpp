@@ -2975,6 +2975,21 @@ inline constexpr Translation kRu[] = {
     {"Open / close Nexus window", "Открыть / закрыть окно Nexus"},
     {"Open Nexus window", "Открыть окно Nexus"},
     {"Continue here", "Продолжить здесь"},
+    {"Controller", "Геймпад"},
+    {"Controller button style", "Стиль значков кнопок"},
+    {"Choose the button symbols that match your controller.", "Выберите обозначения кнопок своего геймпада."},
+    {"Open / close Nexus with controller", "Открыть / закрыть Nexus геймпадом"},
+    {"Release the buttons, then hold your new combination and release again.", "Отпустите кнопки, удержите новую комбинацию и снова отпустите."},
+    {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Бамперы: страницы. Крестовина или левый стик: выбор и настройка. Правый стик: прокрутка."},
+    {"Bottom face button: confirm. Right face button: back. Only while Nexus has control.", "Нижняя кнопка: подтвердить. Правая: назад. Только пока Nexus управляет вводом."},
+    {"Controller connected; XInput isolation active", "Геймпад подключён; изоляция XInput активна"},
+    {"Controller connected", "Геймпад подключён"},
+    {"No controller connected", "Геймпад не подключён"},
+    {"Window size", "Размер окна"},
+    {"Large", "Большой"},
+    {"Xbox", "Xbox"},
+    {"PlayStation", "PlayStation"},
+    {"Switch", "Switch"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

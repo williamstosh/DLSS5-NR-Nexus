@@ -2985,6 +2985,21 @@ inline constexpr Translation kZhHans[] = {
     {"Open / close Nexus window", "打开／关闭 Nexus 悬浮窗"},
     {"Open Nexus window", "打开 Nexus 悬浮窗"},
     {"Continue here", "在此继续"},
+    {"Controller", "手柄"},
+    {"Controller button style", "手柄按键图标"},
+    {"Choose the button symbols that match your controller.", "选择与你的手柄匹配的按键标识。"},
+    {"Open / close Nexus with controller", "用手柄打开／关闭 Nexus"},
+    {"Release the buttons, then hold your new combination and release again.", "松开按键，按住新组合后再次松开。"},
+    {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "肩键：切换页签。方向键或左摇杆：移动焦点与调值。右摇杆：滚动。"},
+    {"Bottom face button: confirm. Right face button: back. Only while Nexus has control.", "下方动作键：确认。右侧动作键：返回。仅 Nexus 获取控制时有效。"},
+    {"Controller connected; XInput isolation active", "手柄已连接；XInput 输入隔离已启用"},
+    {"Controller connected", "手柄已连接"},
+    {"No controller connected", "未连接手柄"},
+    {"Window size", "窗口大小"},
+    {"Large", "大"},
+    {"Xbox", "Xbox"},
+    {"PlayStation", "PlayStation"},
+    {"Switch", "Switch"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

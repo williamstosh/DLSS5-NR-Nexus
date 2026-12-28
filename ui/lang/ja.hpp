@@ -2975,6 +2975,21 @@ inline constexpr Translation kJa[] = {
     {"Open / close Nexus window", "Nexus ウィンドウの開閉"},
     {"Open Nexus window", "Nexus ウィンドウを開く"},
     {"Continue here", "ここで続ける"},
+    {"Controller", "コントローラー"},
+    {"Controller button style", "ボタン表記"},
+    {"Choose the button symbols that match your controller.", "コントローラーに合った表記を選びます。"},
+    {"Open / close Nexus with controller", "コントローラーで Nexus を開閉"},
+    {"Release the buttons, then hold your new combination and release again.", "ボタンを離し、新しい組み合わせを押したままにしてから離します。"},
+    {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "ショルダー：ページ切替。方向キー／左スティック：選択と調整。右スティック：スクロール。"},
+    {"Bottom face button: confirm. Right face button: back. Only while Nexus has control.", "下ボタン：決定。右ボタン：戻る。Nexus が操作中のみ有効。"},
+    {"Controller connected; XInput isolation active", "コントローラー接続済み、XInput 入力分離中"},
+    {"Controller connected", "コントローラー接続済み"},
+    {"No controller connected", "コントローラー未接続"},
+    {"Window size", "ウィンドウサイズ"},
+    {"Large", "大"},
+    {"Xbox", "Xbox"},
+    {"PlayStation", "PlayStation"},
+    {"Switch", "Switch"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

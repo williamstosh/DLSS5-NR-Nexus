@@ -207,6 +207,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
   // ReShade still owns its callbacks during termination, but the dynamically
   // loaded companion may already have destroyed both frontend registries.
   const bool terminating = nr::bridge::HostTerminating();
+  nr::ui::controller::xinput::Shutdown(terminating, nr::internal::NoteDetourRemoval);
   reshade::unregister_event<reshade::addon_event::init_pipeline>(nr::scene_feed::dx11::OnInitPipeline);
   nr::internal::scene_layers::Events(false);
   nr::internal::embedded_fsr2::Events(false);
