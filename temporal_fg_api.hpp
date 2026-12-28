@@ -719,6 +719,13 @@ struct Dx11PreEffectsSource {
 };
 using Dx11PreEffectsReader = void (*)(const Dx11PreEffectsSource&, void*) noexcept;
 using CapturePreEffectsWithReaderDx11Fn = bool (*)(IDXGISwapChain4*, Dx11PreEffectsReader, void*) noexcept;
+// Optional extension. The source is a same-format snapshot from the application
+// context. The converted layer is borrowed only during the synchronous reader.
+struct Dx11PreEffectsLayer {
+  ID3D11Texture2D* source = nullptr;
+  ID3D12Resource* converted = nullptr;
+};
+using CapturePreEffectsWithLayerDx11Fn = bool (*)(IDXGISwapChain4*, Dx11PreEffectsReader, void*, Dx11PreEffectsLayer*) noexcept;
 // Both inputs belong to the actual stock GUI draw on this exact frontend.
 // The application buffer must still have its complete FX color without GUI.
 using CaptureHostGuiFrontendDx11Fn = bool (*)(IDXGISwapChain4*, ID3D11Texture2D*, ID3D11Texture2D*) noexcept;

@@ -978,6 +978,7 @@ struct PresentStream {
     return attempt && present_sr == PresentSrChoice::DLAA && present_sr_attempt == attempt.serial;
   }
   native_fg_input::Receipt native_input;
+  std::unique_ptr<scene_layers::Stream> discovered_layers;
   uint64_t application_sequence = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   // Per-output totals survive Scene Feed retirement. No scene record is
@@ -6700,13 +6701,20 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
 // Reusing the game's original H with the enhanced B would classify the NR
 // delta as HUD. Never evaluate NR again, or combine different color spaces.
 inline void native_fg_input::TransferEdit(Receipt* receipt, ID3D12Device* device, ID3D12GraphicsCommandList* commands,
-                                          ID3D12Resource* source, ID3D12Resource* base, D3D12_RESOURCE_STATES base_state) {
-  const auto shape = base->GetDesc();
+                                          ID3D12Resource* source, ID3D12Resource* base, D3D12_RESOURCE_STATES base_state,
+                                          bool bridge11) {
+  auto shape = base->GetDesc();
   const auto result = source->GetDesc();
-  if (!receipt->hudless.FitsLayer(shape) || source == base || result.Width != shape.Width || result.Height != shape.Height
-      || CodecViewFormat(ConcreteResourceFormat(result.Format)) != shape.Format
-      || ((shape.Flags | result.Flags) & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return;
   const auto& h = receipt->hudless;
+  // The DX11 frontend packs the same display codes as RGBA. Each source
+  // gets its own typed SRV, while the edited layer targets the FG format.
+  const bool packed = bridge11 && shape.Format == DXGI_FORMAT_B8G8R8A8_UNORM && h.texture
+      && h.texture->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+  const auto encoded = CodecViewFormat(ConcreteResourceFormat(result.Format));
+  if (encoded != shape.Format && !(packed && encoded == DXGI_FORMAT_R8G8B8A8_UNORM)) return;
+  if (packed) shape.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  if (!h.FitsLayer(shape) || source == base || result.Width != shape.Width || result.Height != shape.Height
+      || ((shape.Flags | result.Flags) & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return;
   const auto& ui = receipt->ui;
   if (h.texture.Get() == source || h.texture.Get() == base
       || (h.texture->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return;
@@ -7729,9 +7737,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         && target.domain == present_restore_scope::Domain::FINAL_PRESENT)) {
       recording_target.nr_color_write = &written_color;
     }
-    if (converted && shared_guides && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
-        && stream.native_input.hudless.texture && !recording_target.source_color) {
-      recording_target.native_layers = &stream.native_input;
+    if (!mixed && target.domain == present_restore_scope::Domain::FINAL_PRESENT && !recording_target.source_color
+        && stream.temporal_frontend && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)) {
+      recording_target.native_layers = current_protocol && stream.native_input.hudless.texture
+          ? &stream.native_input : scene_layers::Current(stream.discovered_layers, source_generation, source_sequence);
     }
     if (bound_motion || bound_depth) recording_target.spatial_frame = {};
     if (bound_motion) {
@@ -11199,6 +11208,14 @@ inline void RunPresentPath(
     temporal_backend::client::Delivery early_guides;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> early_queue;
     const auto& early = stream.standalone_dx11_early;
+    native_fg_input::Receipt layers;
+    if (const auto* input = scene_layers::Current(stream.discovered_layers,
+            target.temporal_source_generation, target.temporal_source_sequence)) {
+      // RunBridge releases the stream lock while recording. Keep the
+      // source lease and transfer only the completed edit back below.
+      layers = *input;
+      target.native_layers = &layers;
+    }
     // A source change suppresses motion on the first early submission, so
     // even a separate Bridge recording of that capture must reset history.
     if (target.temporal_native_current && guides != nullptr && guides->serial != 0
@@ -11299,6 +11316,11 @@ inline void RunPresentPath(
 #endif
     if (!delivered) return;
     lock.emplace(runtime_mutex);
+    if (layers.edited_hudless.texture) {
+      if (auto* input = scene_layers::Current(stream.discovered_layers, layers.epoch, layers.sequence)) {
+        input->edited_hudless = std::move(layers.edited_hudless);
+      }
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     trace_nr_motion_use();
 #endif

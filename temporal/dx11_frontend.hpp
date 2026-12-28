@@ -502,7 +502,7 @@ class Frontend final : public IDXGISwapChain4 {
   ComPtr<IDXGISwapChain1> sdr_storage;
   std::vector<ApplicationBuffer> application_buffers;
   std::array<SharedScene, 2> scenes;
-  SharedScene pre_effects;
+  SharedScene pre_effects, before_ui;
   SharedScene video_bgra, video_return;
   VideoHostRecording host_video;
   SharedScene host_gui_scene, host_gui_layer;
@@ -924,6 +924,7 @@ class Frontend final : public IDXGISwapChain4 {
     if (!retain_shared_scenes) {
       scenes = std::move(next.scenes);
       pre_effects = {};
+      before_ui = {};
       host_gui_scene = {};
       host_gui_layer = {};
       host_clean_pool = {};
@@ -1477,7 +1478,8 @@ class Frontend final : public IDXGISwapChain4 {
     return nvidia_vfg_output || hdr || host_video.source.application_attempt != 0;
   }
 
-  bool CapturePreEffects(Dx11PreEffectsReader reader = nullptr, void* reader_context = nullptr) {
+  bool CapturePreEffects(Dx11PreEffectsReader reader = nullptr, void* reader_context = nullptr,
+                         Dx11PreEffectsLayer* layer = nullptr) {
     // ReShade holds the native immediate-context lock around this event.
     // Do not wait for Present/Resize while holding that host lock.
     std::unique_lock lock(frame_mutex, std::try_to_lock);
@@ -1496,6 +1498,7 @@ class Frontend final : public IDXGISwapChain4 {
     if (pre_effects.image12 == nullptr && FAILED(InitializeSharedScene(description, physical_description.Format, &pre_effects))) return false;
     if (pre_effects.read_completed != 0 && FAILED(context11->Wait(completed11.Get(), pre_effects.read_completed))) return false;
     auto* application_color = application_buffers[0].texture.Get();
+    ID3D12Resource* packed_layer = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
     const bool sample_scene = reader != nullptr && host_gui_reads_end_in_prepare && !host_gui_needs_clean_scene
                               && base_gpu_timing.Begin(device11.Get(), context11.Get(), reinterpret_cast<uintptr_t>(this),
@@ -1503,15 +1506,30 @@ class Frontend final : public IDXGISwapChain4 {
 #endif
     {
       const UnpredicatedCopies copies(context11.Get());
-      if (expand_bgra) {
-        CopyApplicationColor(raw_color.Get(), application_color);
-        DrawColor(pre_effects, raw_view.Get(), 0, nullptr);
-      } else if (description.SampleDesc.Count > 1 && description.Format != physical_description.Format) {
-        CopyApplicationColor(raw_color.Get(), application_color);
-        context11->CopyResource(pre_effects.image11.Get(), raw_color.Get());
-      } else {
-        CopyApplicationColor(pre_effects.image11.Get(), application_color);
+      const auto pack = [&](SharedScene& destination, ID3D11Texture2D* source) {
+        if (expand_bgra) {
+          CopyApplicationColor(raw_color.Get(), source);
+          DrawColor(destination, raw_view.Get(), 0, nullptr);
+        } else if (description.SampleDesc.Count > 1 && description.Format != physical_description.Format) {
+          CopyApplicationColor(raw_color.Get(), source);
+          context11->CopyResource(destination.image11.Get(), raw_color.Get());
+        } else {
+          CopyApplicationColor(destination.image11.Get(), source);
+        }
+      };
+      // Keep H and B in exactly the same RGBA/scRGB domain, including
+      // BGRA conversion and MSAA resolve, under one ready/completed pair.
+      if (layer && layer->source) {
+        D3D11_TEXTURE2D_DESC shape{};
+        layer->source->GetDesc(&shape);
+        if (shape.Width == description.Width && shape.Height == description.Height
+            && shape.Format == description.Format && shape.SampleDesc.Count == description.SampleDesc.Count
+            && (before_ui.image12 || SUCCEEDED(InitializeSharedScene(description, physical_description.Format, &before_ui)))) {
+          pack(before_ui, layer->source);
+          packed_layer = before_ui.image12.Get();
+        }
       }
+      pack(pre_effects, application_color);
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (sample_scene) base_gpu_timing.Mark(context11.Get(), BaseGpuTiming::SceneEnd);
@@ -1540,7 +1558,9 @@ class Frontend final : public IDXGISwapChain4 {
     // into Nexus's runtime lock. Present/Resize may not replace it meanwhile.
     frame_active = true;
     lock.unlock();
+    if (layer) layer->converted = packed_layer;
     reader(source, reader_context);
+    if (layer) layer->converted = nullptr;
     lock.lock();
     // StageNvof can have read the capture even if the main guide pass failed.
     pre_effects_reader_unfenced = true;
@@ -3153,9 +3173,10 @@ extern "C" __declspec(dllexport) bool NexusTemporalCapturePreEffectsFrontendDx11
   }
 }
 
-extern "C" __declspec(dllexport) bool NexusTemporalCapturePreEffectsWithReaderDx11(
+extern "C" __declspec(dllexport) bool NexusTemporalCapturePreEffectsWithLayerDx11(
     IDXGISwapChain4* frontend, renodx::addons::dlss5::temporal_backend::Dx11PreEffectsReader reader,
-    void* context) noexcept {
+    void* context, renodx::addons::dlss5::temporal_backend::Dx11PreEffectsLayer* layer) noexcept {
+  if (layer) layer->converted = nullptr;
   using namespace renodx::addons::dlss5::temporal_backend::dx11_frontend;
   if (frontend == nullptr || reader == nullptr) return false;
   try {
@@ -3165,10 +3186,16 @@ extern "C" __declspec(dllexport) bool NexusTemporalCapturePreEffectsWithReaderDx
       if (!frontends.contains(frontend)) return false;
       owner = static_cast<Frontend*>(frontend);
     }
-    return owner->CapturePreEffects(reader, context);
+    return owner->CapturePreEffects(reader, context, layer);
   } catch (...) {
     return false;
   }
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalCapturePreEffectsWithReaderDx11(
+    IDXGISwapChain4* frontend, renodx::addons::dlss5::temporal_backend::Dx11PreEffectsReader reader,
+    void* context) noexcept {
+  return NexusTemporalCapturePreEffectsWithLayerDx11(frontend, reader, context, nullptr);
 }
 
 extern "C" __declspec(dllexport) bool NexusTemporalObserveHostGuiFrontendDx11(

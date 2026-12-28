@@ -1,0 +1,179 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+#include <reshade_api_pipeline.hpp>
+
+#include "d3d12_test_gpu.hpp"
+#include "../temporal/scene_layer_policy_dx11.hpp"
+#include "../temporal/scene_layer_policy_dx12.hpp"
+
+namespace {
+namespace hud = renodx::addons::dlss5::internal::scene_layers;
+using d3d12_test::Check;
+using hud::layers::Draw;
+
+void TestDx11Snapshot() {
+  using Microsoft::WRL::ComPtr;
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+      D3D11_SDK_VERSION, &device, nullptr, &context)), "DX11 WARP device");
+  D3D11_TEXTURE2D_DESC desc{.Width = 128, .Height = 72, .MipLevels = 1, .ArraySize = 1,
+      .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = D3D11_BIND_RENDER_TARGET};
+  ComPtr<ID3D11Texture2D> color;
+  ComPtr<ID3D11RenderTargetView> view;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &color))
+        && SUCCEEDED(device->CreateRenderTargetView(color.Get(), nullptr, &view)), "DX11 display surface");
+  hud::dx11::Output output{.buffer = reinterpret_cast<uintptr_t>(color.Get()), .shape = desc};
+  const D3D11_VIEWPORT viewport{0, 0, 128, 72, 0, 1};
+  context->RSSetViewports(1, &viewport);
+  context->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
+  constexpr float scene[] = {0, 0, 1, 1}, overlay[] = {1, 0, 0, 1};
+  context->ClearRenderTargetView(view.Get(), scene);
+  hud::dx11::Observe(context.Get(), &output, 3, 1);
+  D3D11_BLEND_DESC blend{};
+  auto& rt = blend.RenderTarget[0];
+  rt.BlendEnable = TRUE;
+  rt.SrcBlend = rt.SrcBlendAlpha = D3D11_BLEND_ONE;
+  rt.DestBlend = rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+  rt.BlendOp = rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+  rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+  ComPtr<ID3D11BlendState> alpha;
+  Check(SUCCEEDED(device->CreateBlendState(&blend, &alpha)), "DX11 alpha PSO");
+  context->OMSetBlendState(alpha.Get(), nullptr, UINT_MAX);
+  hud::dx11::Observe(context.Get(), &output, 6, 1);
+  context->ClearRenderTargetView(view.Get(), overlay);
+  hud::dx11::Observe(context.Get(), &output, 12, 1);
+  Check(output.overlay.Complete(static_cast<uintptr_t>(output.buffer)) && output.before, "DX11 saved first layer");
+  desc.Usage = D3D11_USAGE_STAGING;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  desc.BindFlags = 0;
+  ComPtr<ID3D11Texture2D> read;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &read)), "DX11 readback");
+  context->CopyResource(read.Get(), output.before.Get());
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  Check(SUCCEEDED(context->Map(read.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "DX11 HUD-less map");
+  const auto pixel = *static_cast<const uint32_t*>(mapped.pData);
+  context->Unmap(read.Get(), 0);
+  Check(pixel == 0xff0000ffu, "DX11 BGRA pre-overlay pixels");
+}
+
+void TestDraws() {
+  reshade::api::blend_desc blend{};
+  Check(hud::Classify(blend, false).normal == Draw::Opaque, "opaque scene");
+  blend.blend_enable[0] = true;
+  blend.source_color_blend_factor[0] = reshade::api::blend_factor::source_alpha;
+  blend.dest_color_blend_factor[0] = reshade::api::blend_factor::one_minus_source_alpha;
+  const auto overlay = hud::Classify(blend, true);
+  Check(overlay.flat == Draw::Alpha && overlay.normal == Draw::Unknown, "bound vs unbound DSV");
+  blend.source_color_blend_factor[0] = reshade::api::blend_factor::one;
+  Check(hud::Classify(blend, false).normal == Draw::Alpha, "premultiplied overlay");
+  blend.dest_color_blend_factor[0] = reshade::api::blend_factor::one;
+  Check(hud::Classify(blend, false).flat == Draw::Unknown, "additive pass");
+  hud::Drawing<int> scene, first, second;
+  Check(!scene.Draw(Draw::Opaque, true, 3, 1), "scene draw is not a UI capture");
+  Check(first.Draw(Draw::Alpha, false, 6, 1), "first overlay");
+  first.before = 1;
+  Check(!first.Draw(Draw::Alpha, false, 12, 1), "keep first snapshot");
+  Check(second.Draw(Draw::Alpha, true, 6, 1), "other command list");
+  second.before = 2;
+  hud::Boundary<int> boundary;
+  boundary.Add(scene);
+  boundary.Add(first);
+  boundary.Add(second);
+  Check(boundary.frame.Kept() && boundary.before == 1, "earliest layer in submission order");
+  boundary.Add(scene);
+  Check(!boundary.frame.Kept() && !boundary.before, "new scene replaces the saved layer");
+  boundary.Add(second);
+  Check(boundary.frame.Kept() && boundary.before == 2, "updated candidate");
+  hud::Drawing<int> later;
+  later.Draw(Draw::Unknown, true, 3, 1);
+  boundary.Add(later);
+  Check(!boundary.frame.Kept() && !boundary.before, "unclassified overwrite");
+}
+
+void TestProbe() {
+  constexpr UINT WIDTH = 128, HEIGHT = 72;
+  constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  constexpr auto PRESENT = D3D12_RESOURCE_STATE_PRESENT;
+  constexpr auto SRC = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  constexpr auto DST = D3D12_RESOURCE_STATE_COPY_DEST;
+  d3d12_test::Gpu gpu(false, WIDTH, HEIGHT);
+  auto picture = gpu.Texture(WIDTH, HEIGHT);
+  auto candidate = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R8G8B8A8_UNORM, READ);
+  auto display = gpu.CreateTextureTransfer(picture.Get());
+  auto layer = gpu.CreateTextureTransfer(candidate.Get());
+  hud::layers::Detector detector;
+  bool separated = false;
+  // Moving scene, stationary opaque UI, then a full-screen post-effect.
+  // Exercise the upstream same-frame GPU veto before the CPU sees the cut.
+  for (uint64_t frame = 1; frame <= 9; ++frame) {
+    const bool cut = frame == 9;
+    std::vector<uint32_t> scene(WIDTH * HEIGHT, frame % 2 ? 0xff222222u : 0xff999999u);
+    auto final = scene;
+    std::fill_n(final.begin(), cut ? WIDTH * HEIGHT : 4 * WIDTH, 0xff00ee66u);
+    const auto upload = [&](ID3D12Resource* texture, auto& transfer, const auto& pixels, D3D12_RESOURCE_STATES state) {
+      gpu.Transition(texture, state, DST);
+      gpu.UploadTexture(texture, transfer, reinterpret_cast<const uint8_t*>(pixels.data()), pixels.size() * 4, WIDTH * 4);
+      gpu.Transition(texture, DST, state);
+    };
+    upload(picture.Get(), display, final, PRESENT);
+    upload(candidate.Get(), layer, scene, READ);
+    const auto slot = static_cast<uint32_t>((frame - 1) % hud::layers::Detector::kSlots);
+    auto* clean = detector.Record(gpu.device.Get(), gpu.list.Get(), slot, frame, gpu.fence->GetCompletedValue(),
+                                  {.picture = picture.Get(), .candidate = candidate.Get()});
+    if (clean) {
+      // Exercise the same handoff used by the presenter after the probe:
+      // the source layer stays alive independently of its double buffer.
+      gpu.Transition(clean, READ, SRC);
+      gpu.Transition(candidate.Get(), READ, DST);
+      gpu.list->CopyResource(candidate.Get(), clean);
+      gpu.Transition(clean, SRC, READ);
+      gpu.Transition(candidate.Get(), DST, SRC);
+      gpu.RecordTextureReadback(candidate.Get(), layer);
+      gpu.Transition(candidate.Get(), SRC, READ);
+    }
+    gpu.Transition(picture.Get(), PRESENT, SRC);
+    gpu.RecordTextureReadback(picture.Get(), display);
+    gpu.Transition(picture.Get(), SRC, PRESENT);
+    gpu.Submit();
+    detector.Submitted(slot, gpu.serial);
+    const auto actual = gpu.ReadTexture(display);
+    Check(std::memcmp(actual.data(), final.data(), actual.size()) == 0, "application picture changed");
+    if (cut) Check(clean != nullptr, "missing output on veto frame");
+    if (!clean) continue;
+    const auto result = gpu.ReadTexture(layer);
+    const auto& expected = cut ? final : scene;
+    Check(std::memcmp(result.data(), expected.data(), result.size()) == 0,
+          cut ? "full-screen effect mistaken for UI" : "HUD-less RGB mismatch");
+    separated |= !cut;
+  }
+  Check(separated, "no HUD-less image delivered");
+}
+}  // namespace
+
+int main() {
+  try {
+    TestDx11Snapshot();
+    TestDraws();
+    TestProbe();
+    std::puts("NR_RELEASE_PARITY scene-layers-dx12 boundary dx11=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    std::puts("PASS scene-layers-dx12 dev=1");
+#else
+    std::puts("PASS scene-layers-dx12 dev=0");
+#endif
+    return 0;
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "FAIL scene-layers-dx12: %s\n", error.what());
+    return 1;
+  }
+}

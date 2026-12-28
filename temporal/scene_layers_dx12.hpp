@@ -1,0 +1,368 @@
+/*
+ * Copyright (C) 2026
+ * Copyright (c) 2026 ImDreamt
+ * Portions adapted from MFG Unlocker, Copyright (c) 2026 Michael Robles.
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+// Included inside internal, after native_fg_input_dx12.hpp.
+namespace scene_layers {
+#include "scene_layers_dx11.hpp"
+
+using Snapshot = std::shared_ptr<native_fg_input::Copy>;
+using Submission = temporal_backend::client::GuideSubmission;
+
+struct Output {
+  uint64_t buffer;
+  D3D12_RESOURCE_DESC shape;
+  Boundary<Snapshot> current;
+};
+
+// Only the application swap buffers requested by a guided presenter are
+// watched. No reference to a DXGI buffer survives the application callback.
+inline std::mutex output_mutex;
+inline std::unordered_map<uint64_t, std::weak_ptr<Output>> outputs;
+inline std::atomic_bool watching = false;
+inline std::mutex pool_mutex;
+inline std::vector<Snapshot> snapshots;
+
+inline bool Active() {
+  return watching.load(std::memory_order_acquire) && scene_feed::Enabled() && !SuppressCommandStateObservation();
+}
+
+struct __declspec(uuid("13aeaa78-b378-4b66-98b1-ac3476c4021b")) Recording {
+  uint64_t generation = 0;
+  D3D12_VIEWPORT viewport{};
+  api::pipeline pipeline{};
+  bool depth = false;
+  std::shared_ptr<Output> target;
+  std::unordered_map<std::shared_ptr<Output>, Drawing<Snapshot>> writes;
+};
+
+inline Recording* Find(api::command_list* list, bool create = false) {
+  if (!Active() || list->get_device()->get_api() != api::device_api::d3d12) return nullptr;
+  auto* recording = list->get_private_data<Recording>();
+  if (!recording && create) recording = list->create_private_data<Recording>();
+  if (recording && recording->generation != scene_feed::Generation()) {
+    *recording = {.generation = scene_feed::Generation()};
+  }
+  return recording;
+}
+
+inline void Reset(api::command_list* list) {
+  if (list->get_device()->get_api() != api::device_api::d3d12) return;
+  if (auto* recording = list->get_private_data<Recording>()) *recording = {};
+}
+
+inline void Destroy(api::command_list* list) {
+  if (list->get_device()->get_api() == api::device_api::d3d11 && list->get_private_data<dx11::Bound>()) {
+    list->destroy_private_data<dx11::Bound>();
+  }
+  if (list->get_device()->get_api() == api::device_api::d3d12 && list->get_private_data<Recording>()) {
+    list->destroy_private_data<Recording>();
+  }
+}
+
+inline std::shared_ptr<Output> Lookup(uint64_t buffer) {
+  std::lock_guard lock(output_mutex);
+  const auto it = outputs.find(buffer);
+  return it == outputs.end() ? nullptr : it->second.lock();
+}
+
+inline void Bind(api::command_list* list, uint32_t count, const api::resource_view* views, api::resource_view depth) {
+  if (dx11::Observing(list)) {
+    GuardHook([&] { dx11::Bind(list, count, views); });
+    return;
+  }
+  if (!Active()) return;
+  GuardHook([&] {
+    auto* recording = Find(list, true);
+    if (!recording) return;
+    recording->target.reset();
+    recording->depth = depth.handle != 0;
+    for (uint32_t i = 0; views && i < count; ++i) {
+      if (!views[i].handle) continue;
+      auto output = Lookup(list->get_device()->get_resource_from_view(views[i]).handle);
+      if (!output) continue;
+      if (count == 1) recording->target = std::move(output);
+      else recording->writes[output].part.Lose();
+    }
+  });
+}
+
+inline void BeginPass(api::command_list* list, uint32_t count, const api::render_pass_render_target_desc* colors,
+                      const api::render_pass_depth_stencil_desc*) {
+  if (!Active()) return;
+  GuardHook([&] {
+    auto* recording = Find(list, true);
+    if (!recording) return;
+    // CopyResource and the required RT transition cannot run in a render pass.
+    recording->target.reset();
+    for (uint32_t i = 0; colors && i < count; ++i) {
+      if (const auto output = Lookup(list->get_device()->get_resource_from_view(colors[i].view).handle)) {
+        recording->writes[output].part.Lose();
+      }
+    }
+  });
+}
+
+inline void Viewport(api::command_list* list, uint32_t first, uint32_t count, const api::viewport* views) {
+  if (!Active() || first) return;
+  GuardHook([&] {
+    if (auto* recording = Find(list, true)) {
+      recording->viewport = count == 1 && views ? D3D12_VIEWPORT{views->x, views->y, views->width, views->height,
+          views->min_depth, views->max_depth} : D3D12_VIEWPORT{};
+    }
+  });
+}
+
+inline void BindPipeline(api::command_list* list, api::pipeline_stage stages, api::pipeline pipeline) {
+  if (!Active() || (stages & api::pipeline_stage::output_merger) == api::pipeline_stage{}) return;
+  GuardHook([&] {
+    if (auto* recording = Find(list, true)) recording->pipeline = pipeline;
+  });
+}
+
+inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) {
+  if (dx11::Observing(list)) {
+    dx11::Draw(list, vertices, instances);
+    return false;
+  }
+  auto* recording = Find(list);
+  if (!recording || !recording->target) return false;
+  GuardHook([&] {
+    const auto& target = recording->target;
+    const auto& desc = target->shape;
+    auto& drawing = recording->writes[target];
+    Pipeline tag{};
+    UINT size = sizeof(tag);
+    auto* pso = reinterpret_cast<ID3D12Object*>(recording->pipeline.handle);
+    if (!pso || FAILED(pso->GetPrivateData(PIPELINE_TAG, &size, &tag)) || size != sizeof(tag)) tag = {};
+    if (!drawing.Draw(recording->depth ? tag.normal : tag.flat,
+                      layers::Full(recording->viewport, static_cast<uint32_t>(desc.Width), desc.Height),
+                      vertices, instances)) return;
+    auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
+    renodx::utils::directx::NativeFromReShadeProxy(&commands);
+    if (!commands || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+    auto* buffer = reinterpret_cast<ID3D12Resource*>(target->buffer);
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    if (FAILED(buffer->GetDevice(IID_PPV_ARGS(&device)))) return;
+    Snapshot copy;
+    {
+      std::lock_guard lock(pool_mutex);
+      copy = native_fg_input::AcquireFromPool(snapshots, device.Get(), desc, false);
+    }
+    if (copy && native_fg_input::RecordCopy(*copy, buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, commands,
+                                           submission::ObserveRecording(commands))) drawing.before = std::move(copy);
+  });
+  return false;
+}
+
+inline bool DrawIndexed(api::command_list* list, uint32_t indices, uint32_t instances, uint32_t, int32_t, uint32_t) {
+  return Draw(list, indices, instances, 0, 0);
+}
+
+inline bool Clear(api::command_list* list, api::resource_view view, const float*, uint32_t, const api::rect*) {
+  if (dx11::Observing(list)) {
+    if (auto output = dx11::Find(list->get_device()->get_resource_from_view(view).handle)) {
+      if (reinterpret_cast<ID3D11DeviceContext*>(list->get_native())->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+        output->overlay.Clear();
+      }
+    }
+    return false;
+  }
+  if (!Active()) return false;
+  GuardHook([&] {
+    if (auto* recording = Find(list, true)) {
+      if (auto output = Lookup(list->get_device()->get_resource_from_view(view).handle)) {
+        recording->writes[output].part.Lose();
+      }
+    }
+  });
+  return false;
+}
+
+inline bool CopyRegion(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
+                       api::resource destination, uint32_t, const api::subresource_box* rect, api::filter_mode) {
+  if (dx11::Observing(list)) {
+    dx11::Copy(list, destination.handle, rect);
+    return false;
+  }
+  if (!Active()) return false;
+  GuardHook([&] {
+    if (auto* recording = Find(list, true)) {
+      if (auto output = Lookup(destination.handle)) {
+        auto& drawing = recording->writes[output];
+        drawing.before = {};
+        if (!rect || (!rect->left && !rect->top && rect->right == output->shape.Width
+                      && rect->bottom == output->shape.Height)) drawing.part.Draw(true);
+        else drawing.part.Lose();
+      }
+    }
+  });
+  return false;
+}
+
+inline bool Copy(api::command_list* list, api::resource source, api::resource dest) {
+  return CopyRegion(list, source, 0, nullptr, dest, 0, nullptr, {});
+}
+
+inline void Execute(api::command_queue*, api::command_list* list) {
+  auto* recording = Find(list);
+  if (!recording || recording->writes.empty()) return;
+  std::lock_guard lock(output_mutex);
+  for (const auto& [output, drawing] : recording->writes) output->current.Add(drawing);
+}
+
+inline void Events(bool install) {
+#define NR_SCENE_LAYER_EVENT(event, method) \
+  if (install) reshade::register_event<reshade::addon_event::event>(&method); \
+  else reshade::unregister_event<reshade::addon_event::event>(&method)
+  NR_SCENE_LAYER_EVENT(reset_command_list, Reset);
+  NR_SCENE_LAYER_EVENT(destroy_command_list, Destroy);
+  NR_SCENE_LAYER_EVENT(bind_render_targets_and_depth_stencil, Bind);
+  NR_SCENE_LAYER_EVENT(begin_render_pass, BeginPass);
+  NR_SCENE_LAYER_EVENT(bind_pipeline, BindPipeline);
+  NR_SCENE_LAYER_EVENT(bind_viewports, Viewport);
+  NR_SCENE_LAYER_EVENT(draw, Draw);
+  NR_SCENE_LAYER_EVENT(draw_indexed, DrawIndexed);
+  NR_SCENE_LAYER_EVENT(clear_render_target_view, Clear);
+  NR_SCENE_LAYER_EVENT(copy_resource, Copy);
+  NR_SCENE_LAYER_EVENT(copy_texture_region, CopyRegion);
+  NR_SCENE_LAYER_EVENT(execute_command_list, Execute);
+#undef NR_SCENE_LAYER_EVENT
+}
+
+struct Stream {
+  uint64_t generation = scene_feed::Generation();
+  std::vector<std::shared_ptr<Output>> buffers;
+  dx11::Watch application11;
+  native_fg_input::Receipt images;
+  std::shared_ptr<layers::Detector> detector;
+  Submission work;
+
+  ~Stream() {
+    {
+      std::lock_guard lock(output_mutex);
+      for (const auto& buffer : buffers) {
+        const auto found = outputs.find(buffer->buffer);
+        if (found != outputs.end() && found->second.lock() == buffer) outputs.erase(found);
+        buffer->current = {};
+      }
+      watching.store(!outputs.empty(), std::memory_order_release);
+    }
+    images = {};
+    std::lock_guard lock(pool_mutex);
+    std::erase_if(snapshots, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
+  }
+
+  void Watch(api::swapchain* chain) {
+    for (uint32_t i = 0; i < chain->get_back_buffer_count(); ++i) {
+      const auto buffer = chain->get_back_buffer(i).handle;
+      if (!buffer || std::ranges::any_of(buffers, [=](const auto& entry) { return entry->buffer == buffer; })) continue;
+      const auto desc = reinterpret_cast<ID3D12Resource*>(buffer)->GetDesc();
+      if (desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1 || desc.MipLevels != 1
+          || layers::Storage(desc.Format) == DXGI_FORMAT_UNKNOWN) continue;
+      auto output = std::make_shared<Output>();
+      output->buffer = buffer;
+      output->shape = desc;
+      buffers.emplace_back(output);
+      std::lock_guard lock(output_mutex);
+      outputs[buffer] = output;
+      watching.store(true, std::memory_order_release);
+    }
+  }
+
+  Snapshot Take(uint64_t buffer) {
+    std::lock_guard lock(output_mutex);
+    for (auto& entry : buffers) {
+      if (entry->buffer == buffer) {
+        auto boundary = std::exchange(entry->current, {});
+        if (boundary.frame.Kept()) return std::move(boundary.before);
+      }
+    }
+    return {};
+  }
+
+  // Probe only the application's real source, before NR/ReShade writes.
+  // The private direct list owns all bindings and shares the normal guide
+  // ring's allocator, outstanding Signal recovery and device retirement.
+  bool Record(ID3D12CommandQueue* queue, ID3D12Resource* color, Snapshot copy, uint64_t epoch, uint64_t sequence,
+              ID3D12Resource* staged = nullptr) {
+    if (!work.fence) {
+      if (FAILED(queue->GetDevice(IID_PPV_ARGS(&work.device)))) return false;
+      work.queue = queue;
+      detector = std::make_shared<layers::Detector>();
+      if (FAILED(work.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&work.fence)))) return false;
+    }
+    if (work.submitted != work.signaled) {
+      if (!work.slots[work.tail_slot]->SignalTail(queue, work.fence.Get())) return false;
+      work.signaled = work.submitted;
+    }
+    const auto done = work.fence->GetCompletedValue();
+    if (done == UINT64_MAX) return false;
+    detector->Retire(done, sequence);
+    if (!staged && (!copy || !copy->Order(queue))) return false;
+    const auto index = work.next_guide_slot;
+    static_assert(temporal_backend::RING_SIZE <= layers::Detector::kSlots);
+    auto& item = work.slots[index];
+    if (!item) item = std::make_unique<Submission::Slot>();
+    auto& slot = *item;
+    if (slot.fence_value > done) return false;
+    const InjectedCommandScope injected;
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (!slot.allocator && FAILED(work.device->CreateCommandAllocator(type, IID_PPV_ARGS(&slot.allocator)))) return false;
+    if (FAILED(slot.allocator->Reset())) return false;
+    const auto opened = slot.commands ? slot.commands->Reset(slot.allocator.Get(), nullptr)
+        : work.device->CreateCommandList(0, type, slot.allocator.Get(), nullptr, IID_PPV_ARGS(&slot.commands));
+    if (FAILED(opened)) return false;
+    slot.layer_detector = detector;
+    slot.inputs[1] = staged;
+    auto* clean = detector->Record(work.device.Get(), slot.commands.Get(), index, sequence, done,
+                                   {.picture = color, .candidate = staged ? staged : copy->image.Get(),
+                                    .state = staged ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE});
+    // The detector rotates two scratch images. An asynchronous SDK read
+    // can outlive either one. Reuse the DX12 candidate for the handoff.
+    // A DX11 candidate belongs to the frontend; lease a separate image
+    // only when a clean result actually exists, never during training.
+    if (clean && staged) {
+      GuardHook([&] {
+        copy = native_fg_input::Acquire(native_fg_input::Role::HUDLESS, work.device.Get(), clean->GetDesc());
+        if (copy) copy->recording.reset();
+      });
+    }
+    slot.inputs[0] = copy ? copy->image.Get() : nullptr;
+    constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (clean && copy) native_fg_input::CopyGuideImage(slot.commands.Get(), copy->image.Get(), clean, read);
+    if (FAILED(slot.commands->Close())) {
+      slot.commands.Reset();
+      detector->Reset();
+      return false;
+    }
+    ID3D12CommandList* list = slot.commands.Get();
+    queue->ExecuteCommandLists(1, &list);
+    work.tail_slot = index;
+    work.next_guide_slot = (index + 1) % temporal_backend::RING_SIZE;
+    slot.fence_value = ++work.submitted;
+    detector->Submitted(index, slot.fence_value);
+    if (copy) copy->read = {.fence = work.fence, .value = slot.fence_value};
+    if (!slot.SignalTail(queue, work.fence.Get())) return true;
+    work.signaled = work.submitted;
+    if (clean && copy) {
+      const auto desc = copy->image->GetDesc();
+      images = {.epoch = epoch, .sequence = sequence};
+      images.hudless = {.texture = copy->image, .state = read, .identity = reinterpret_cast<uintptr_t>(copy->image.Get()),
+                        .width = static_cast<uint32_t>(desc.Width), .height = desc.Height, .snapshot = copy};
+    }
+    return true;
+  }
+};
+
+inline native_fg_input::Receipt* Current(const std::unique_ptr<Stream>& stream, uint64_t epoch, uint64_t sequence) {
+  if (!stream || !scene_feed::Enabled() || stream->generation != scene_feed::Generation()) return nullptr;
+  auto& images = stream->images;
+  return images.epoch == epoch && images.sequence == sequence && images.hudless.texture ? &images : nullptr;
+}
+
+}  // namespace scene_layers

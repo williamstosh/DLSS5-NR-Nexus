@@ -172,6 +172,7 @@ inline void OnHostPipeline(reshade::api::device* device, reshade::api::pipeline_
       || pipeline.handle == 0 || objects == nullptr) return;
   using Kind = reshade::api::pipeline_subobject_type;
   D3D12_SHADER_BYTECODE ps{};
+  const reshade::api::blend_desc* layers = nullptr;
   D3D12_RENDER_TARGET_BLEND_DESC blend{};
   D3D12_DEPTH_STENCIL_DESC depth{};
   DXGI_FORMAT target = DXGI_FORMAT_UNKNOWN;
@@ -186,6 +187,7 @@ inline void OnHostPipeline(reshade::api::device* device, reshade::api::pipeline_
       ps = {shader->code, shader->code_size};
     } else if (item.type == Kind::blend_state && item.count == 1) {
       const auto* source = static_cast<const reshade::api::blend_desc*>(item.data);
+      layers = source;
       blend.BlendEnable = source->blend_enable[0];
       blend.LogicOpEnable = source->logic_op_enable[0];
       blend.RenderTargetWriteMask = source->render_target_write_mask[0];
@@ -213,6 +215,10 @@ inline void OnHostPipeline(reshade::api::device* device, reshade::api::pipeline_
       const auto* shader = static_cast<const reshade::api::shader_desc*>(item.data);
       if (shader->code_size != 0) return;
     }
+  }
+  if (layers && samples == 1 && (mask & 1) && topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
+    scene_layers::Remember(reinterpret_cast<ID3D12PipelineState*>(pipeline.handle), *layers,
+                           depth.DepthEnable || depth.StencilEnable);
   }
   if (has_blend && has_depth) {
     // ReShade emits this on the currently accepted PSO, not at create-request

@@ -199,6 +199,8 @@
 #include "temporal_guides.hpp"
 #include "bridge/scene_reprojection.hpp"
 #include "scene_feed.hpp"
+#include "temporal/scene_layer_policy_dx11.hpp"
+#include "temporal/scene_layer_policy_dx12.hpp"
 #include "temporal/scene_depth_request_dx12.hpp"
 #include "temporal/nr_inline_dx12.hpp"
 #include "temporal/opti_ffx.hpp"
@@ -1420,7 +1422,7 @@ struct PresentNrColorWrite {
 namespace native_fg_input {
 struct Receipt;
 inline void TransferEdit(Receipt* receipt, ID3D12Device* device, ID3D12GraphicsCommandList* commands,
-                         ID3D12Resource* source, ID3D12Resource* base, D3D12_RESOURCE_STATES base_state);
+                         ID3D12Resource* source, ID3D12Resource* base, D3D12_RESOURCE_STATES base_state, bool bridge11);
 }  // namespace native_fg_input
 
 // What the Present hook point changes in the after path (ProcessInline's
@@ -20914,12 +20916,13 @@ inline bool RecordInline(
         ++sr_output_marker.copies;
       }
 #endif
-      // The bridge can commit into its own output. Keep the same submission
-      // identity and capture point without copying a resource onto itself.
-      if (source == output && !capture_receiver) return;
       if (present && present->native_layers && !x && !y) {
-        native_fg_input::TransferEdit(present->native_layers, device, command_list, source, output, output_rest);
+        // A direct Bridge HDR commit has already replaced the destination.
+        // Its untouched encoded input is still in the NR workset.
+        native_fg_input::TransferEdit(present->native_layers, device, command_list, source,
+            source == output ? res.original : output, source == output ? res.original_state : output_rest, present->d3d11_bridge);
       }
+      if (source == output && !capture_receiver) return;
       const auto previous = source == output ? D3D12_RESOURCE_STATE_COPY_SOURCE : output_rest;
       Transition(command_list, output, previous, D3D12_RESOURCE_STATE_COPY_DEST, 0u);
       if (source != output) CopyMip0(command_list, output, source, nullptr, x, y);
@@ -29896,6 +29899,7 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
     const stage_plan::Group& group, int64_t now);
 inline std::optional<std::string> ReadPresentRestoreRaw(const char* key);
 #include "native_fg_input_dx12.hpp"
+#include "temporal/scene_layers_dx12.hpp"
 #include "ordinary_sl_guides.hpp"
 #include "native_fg_ffx.hpp"
 #include "native_fg_fsr30.hpp"
@@ -35613,6 +35617,7 @@ inline void OnPresent(
           }
         }
       }
+      ObserveStandaloneLayers(queue, swapchain, independent_fg);
     });
   }
   StartAsyncAutoscalePreparation();
@@ -48019,6 +48024,7 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
       const bool owns_batch = frontend && native_fg_input::batch.lease.frontend == frontend;
       if (owns_batch) native_fg_input::batch = {};
       if (registered) stream->second.native_input = {};
+      if (stream != present_streams.end()) stream->second.discovered_layers.reset();
       if (owns_batch || registered) {
         for (auto& pool : native_fg_input::pools) {
           std::erase_if(pool, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
@@ -48636,6 +48642,7 @@ inline void RegisterReShadeCallbacks() {
       });
   reshade::register_event<reshade::addon_event::init_pipeline>(internal::native_renderer::OnHostPipeline);
   internal::embedded_fsr2::Events(true);
+  internal::scene_layers::Events(true);
   reshade::register_event<reshade::addon_event::init_pipeline>(scene_feed::dx11::OnInitPipeline);
   scene_feed::dx11::InstallConstantEvents();
   scene_feed::dx11::SetObserver(sr::scene_dx11::OnPass, sr::scene_dx11::SHADER_CRC32, sr::scene_dx11::TAAU_SHADER_CRC32, true);

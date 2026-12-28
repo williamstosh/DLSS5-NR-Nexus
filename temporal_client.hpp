@@ -89,6 +89,7 @@ struct Module {
   CreateConfiguredFrontendWithReceiptDx11Fn create_configured_frontend_with_receipt11 = nullptr;
   CapturePreEffectsFrontendDx11Fn capture_pre_effects11 = nullptr;
   CapturePreEffectsWithReaderDx11Fn capture_pre_effects_with_reader11 = nullptr;
+  CapturePreEffectsWithLayerDx11Fn capture_pre_effects_with_layer11 = nullptr;
   CaptureHostGuiFrontendDx11Fn capture_host_gui11 = nullptr;
   CaptureHostGuiWithDeviceIdentityFrontendDx11Fn capture_host_gui_with_device_identity11 = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -227,6 +228,8 @@ inline void Load() {
       symbol("NexusTemporalCapturePreEffectsFrontendDx11"));
   candidate->capture_pre_effects_with_reader11 = reinterpret_cast<CapturePreEffectsWithReaderDx11Fn>(
       symbol("NexusTemporalCapturePreEffectsWithReaderDx11"));
+  candidate->capture_pre_effects_with_layer11 = reinterpret_cast<CapturePreEffectsWithLayerDx11Fn>(
+      symbol("NexusTemporalCapturePreEffectsWithLayerDx11"));
   candidate->capture_host_gui11 = reinterpret_cast<CaptureHostGuiFrontendDx11Fn>(
       symbol("NexusTemporalCaptureHostGuiFrontendDx11"));
   candidate->capture_host_gui_with_device_identity11 = reinterpret_cast<CaptureHostGuiWithDeviceIdentityFrontendDx11Fn>(
@@ -850,6 +853,8 @@ struct GuideSubmission {
     std::shared_ptr<void> velocity_input;
     std::shared_ptr<Dx12Context::VelocityAudit> velocity_audit;
     std::shared_ptr<ID3D12Resource> tagged_depth_copy;
+    // Keep the probe's shared graphics objects alive through an outstanding Signal.
+    std::shared_ptr<void> layer_detector;
     Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
     Microsoft::WRL::ComPtr<ID3D12Fence> submitted_camera_fence;
     SubmittedDx12 pending_commit;

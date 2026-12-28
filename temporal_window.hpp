@@ -196,6 +196,8 @@ struct PreEffectsXeFGDx11Attempt {
   uint64_t epoch = 0, sequence = 0;
   bool share_with_nr = false;
   uint64_t partial_capture = 0;
+  temporal_backend::Dx11PreEffectsLayer layer;
+  bool layer_only = false;
 };
 
 inline uintptr_t StandaloneDepthIdentity(uint64_t resource) {
@@ -927,6 +929,20 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         || stream.temporal_epoch != request.epoch || pair.current.source.sequence != request.sequence
         || !stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_media_source.associated
         || stream.temporal_delivery.edited) return;
+    if (request.layer.converted && fg_guides && scene_feed::Enabled()) {
+      GuardHook([&] {
+        auto& layers = stream.discovered_layers;
+        if (!layers || layers->generation != scene_feed::Generation()) return;
+        if (layers->work.queue && layers->work.queue.Get() != captured.queue) {
+          layers = std::make_unique<scene_layers::Stream>();
+        }
+        if (captured.producer_fence->GetCompletedValue() < captured.producer_value
+            && FAILED(captured.queue->Wait(captured.producer_fence, captured.producer_value))) return;
+        layers->images = {};
+        layers->Record(captured.queue, captured.color, {}, request.epoch, request.sequence, request.layer.converted);
+      });
+    }
+    if (request.layer_only) return;
     const auto& prior = stream.standalone_dx11_early;
     const bool same_capture = prior.color == captured.color && prior.producer_fence == captured.producer_fence
         && prior.producer_value == captured.producer_value && prior.buffer_generation == captured.buffer_generation
@@ -1456,6 +1472,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     }
   }
   PreEffectsXeFGDx11Attempt early_xefg;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> before_ui;
   {
     RuntimeLock lock(runtime_mutex);
     auto& stream = present_streams[swapchain];
@@ -1753,6 +1770,17 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
     stream.temporal_video_input = video_output ? temporal_backend::VideoExtent{width, height} : temporal_backend::VideoExtent{};
     stream.temporal_hdr_output = hdr_enabled;
+    if (api == reshade::api::device_api::d3d11) {
+      auto& layers = stream.discovered_layers;
+      const bool wants_layer = stream.temporal_fg_owner && !color_only && !video_output && !hdr_enabled
+          && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
+          && module && module->capture_pre_effects_with_layer11 && scene_feed::Enabled();
+      if (layers && (!wants_layer || layers->generation != scene_feed::Generation())) layers.reset();
+      if (wants_layer) GuardHook([&] {
+        if (!layers) layers = std::make_unique<scene_layers::Stream>();
+        before_ui = layers->application11.Take(color.handle);
+      });
+    }
     stream.temporal_vfg_source = {};
     if ((!vfg_window || !stream.temporal_fg_owner) && stream.temporal_vfg_status.has_value()) {
       stream.temporal_vfg_status.reset();
@@ -2634,6 +2662,17 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                            .generation = stream.temporal_epoch, .sequence = sequence};
       capture_pre_effects = early_xefg.logical != nullptr;
     }
+    // A valid layer can still need this capture after an earlier producer
+    // has supplied every motion/depth field. Never rerun that producer.
+    if (before_ui && full_dx11_pre_effects_event && stream.temporal_source_new && !stream.temporal_source_pending
+        && !stream.temporal_media_source.associated) {
+      if (!early_xefg.logical) {
+        early_xefg = {.logical = swapchain, .output = output, .application_color = StandaloneDepthIdentity(color.handle),
+                      .epoch = stream.temporal_epoch, .sequence = sequence, .layer_only = true};
+      }
+      early_xefg.layer.source = before_ui.Get();
+      capture_pre_effects = true;
+    }
   }
   if (capture_pre_effects) {
     std::shared_lock module_lock(temporal_backend::client::modules.mutex);
@@ -2641,7 +2680,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     module_lock.unlock();
     if (module != nullptr && module->capture_pre_effects11 != nullptr) {
       const InjectedCommandScope injected;
-      if (early_xefg.logical != nullptr && module->capture_pre_effects_with_reader11 != nullptr) {
+      if (early_xefg.layer.source && module->capture_pre_effects_with_layer11) {
+        module->capture_pre_effects_with_layer11(frontend, &SubmitPreEffectsXeFGDx11, &early_xefg, &early_xefg.layer);
+      } else if (early_xefg.logical != nullptr && module->capture_pre_effects_with_reader11 != nullptr) {
         module->capture_pre_effects_with_reader11(frontend, &SubmitPreEffectsXeFGDx11, &early_xefg);
       } else {
         module->capture_pre_effects11(frontend);
@@ -2883,6 +2924,13 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
 
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   if (!queue || !frame.color || FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))) return;
+  // UI is independent of the result of the M/D submission below.
+  const auto accept_layer = [&](Image& image) {
+    return image.width == frame.visible_width && image.height == frame.visible_height
+        && image.identity != stream.standalone_source.application_color && image.Ready(queue, device.Get());
+  };
+  if (accept_layer(packet->hudless)) out.hudless = std::move(packet->hudless);
+  if (accept_layer(packet->ui)) out.ui = std::move(packet->ui);
   const auto finite = [](float value) { return std::isfinite(value) && value != sl::INVALID_FLOAT; };
   const bool jitter = packet->parameters && finite(params.jitter_x) && finite(params.jitter_y);
   const bool distinct = !motion.identity || motion.identity != depth.identity;
@@ -3033,12 +3081,6 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
         .fence = delivery.fence.Get(), .value = delivery.value, .native_motion = delivery.native_motion_source,
         .native_depth = delivery.native_depth_source};
   }
-  const auto accept_layer = [&](Image& image) {
-    return image.width == frame.visible_width && image.height == frame.visible_height
-        && image.identity != stream.standalone_source.application_color && image.Ready(queue, device.Get());
-  };
-  if (accept_layer(packet->hudless)) out.hudless = std::move(packet->hudless);
-  if (accept_layer(packet->ui)) out.ui = std::move(packet->ui);
   static std::atomic_bool logged = false;
   if (!logged.exchange(true)) {
     Log(reshade::log::level::info, "Native FG input: source=" + std::to_string(static_cast<uint32_t>(lease.source))
@@ -3056,6 +3098,58 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
       TraceLoggingUInt64(reinterpret_cast<uintptr_t>(delivery.guides.depth), "DeliveredDepth"),
       TraceLoggingUInt64(reinterpret_cast<uintptr_t>(read.fence.Get()), "Fence"), TraceLoggingUInt64(read.value, "Value"));
 #endif
+}
+
+// Optional game layers have their own demand and lifetime. Their absence
+// never changes the source protocol or the motion/depth preparation path.
+inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade::api::swapchain* chain, bool independent) {
+  if (!queue || !chain || !queue->get_device() || queue->get_device()->get_api() != reshade::api::device_api::d3d12
+      || (!independent && !scene_layers::watching.load(std::memory_order_relaxed))) return;
+  RuntimeLock lock(runtime_mutex);
+  const auto entry = present_streams.find(chain);
+  if (entry == present_streams.end()) return;
+  auto& stream = entry->second;
+  auto& layers = stream.discovered_layers;
+  const auto epoch = stream.temporal_epoch;
+  const auto sequence = stream.temporal_source.pair.current.source.sequence;
+  const auto& native = stream.native_input;
+  if (!independent || !scene_feed::Enabled() || !stream.temporal_fg_owner || WriterUsesColorOnly(stream.temporal_fg_ui)
+      || !stream.temporal_frontend || stream.temporal_frontend != standalone_xefg_frontend.load(std::memory_order_acquire)
+      || stream.temporal_video_input.width || stream.temporal_hdr_output || stream.temporal_media_source.associated) {
+    layers.reset();
+    return;
+  }
+  auto* commands = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+  renodx::utils::directx::NativeFromReShadeProxy(&commands);
+  const auto buffer = chain->get_current_back_buffer().handle;
+  auto* color = reinterpret_cast<ID3D12Resource*>(buffer);
+  renodx::utils::directx::NativeFromReShadeProxy(&color);
+  if (!commands || !color) return;
+  if (native.Matches(stream.temporal_frontend, epoch, sequence)
+      && (native.hudless.FitsLayer(color->GetDesc()) || native.ui.FitsLayer(color->GetDesc()))) {
+    layers.reset();
+    return;
+  }
+  if (layers && (layers->generation != scene_feed::Generation() || (layers->work.queue && layers->work.queue.Get() != commands))) {
+    layers.reset();
+  }
+  if (!layers) {
+    layers = std::make_unique<scene_layers::Stream>();
+    layers->Watch(chain);
+  }
+  auto copy = layers->Take(buffer);
+  const auto owner = ordinary_present_attempts.find(chain);
+  if (!stream.temporal_source_new || stream.temporal_source_pending || !sequence
+      || owner == ordinary_present_attempts.end() || !owner->second.pre_effects_full_color) return;
+  layers->images = {};
+  if (!copy) {
+    if (layers->detector && layers->work.fence) layers->detector->Retire(layers->work.fence->GetCompletedValue(), sequence);
+    return;
+  }
+  queue->flush_immediate_command_list();
+  fg::xefg::WithOrdinaryPresentCommit(owner->second.event_access, [&] {
+    return layers->Record(commands, color, copy, epoch, sequence);
+  });
 }
 
 inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
@@ -4750,12 +4844,21 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
         actual.consumed_input = native.lease.source;
       }
     }
-    if (same_source && native.lease && receipt.first_read_fence && receipt.first_read_value) {
+    if (same_source && receipt.first_read_fence && receipt.first_read_value) {
       const temporal_backend::client::GuideSubmission::ReadPoint read{receipt.first_read_fence, receipt.first_read_value};
-      native.hudless.MarkRead(read);
-      native.edited_hudless.MarkRead(read);
-      native.edited_ui.MarkRead(read);
-      native.ui.MarkRead(read);
+      if (native.lease) {
+        native.hudless.MarkRead(read);
+        native.edited_hudless.MarkRead(read);
+        native.edited_ui.MarkRead(read);
+        native.ui.MarkRead(read);
+      }
+      // An OFF transition stops new discovery but cannot cancel an already
+      // scheduled read of this exact frame.
+      if (const auto& layers = entry->second.discovered_layers; layers && layers->images.epoch == receipt.source_epoch
+          && layers->images.sequence == receipt.source_sequence) {
+        layers->images.hudless.MarkRead(read);
+        layers->images.edited_hudless.MarkRead(read);
+      }
     }
     const auto prepared = std::exchange(entry->second.prepared_fg_motion, {});
     using MotionSource = temporal_backend::MotionSourceDx12;
@@ -5080,8 +5183,9 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     // The SDK interpolates only the common active region. Each texture's
     // mapping must land on exact texel boundaries.
     const auto map_inputs = [&] {
-      return map_rectangle(&inputs->motion) && map_rectangle(&inputs->depth)
-          && map_rectangle(&inputs->hudless) && map_rectangle(&inputs->ui) && map_rectangle(&inputs->complete_base);
+      if (!map_rectangle(&inputs->hudless)) inputs->hudless = {};
+      if (!map_rectangle(&inputs->ui)) inputs->ui = {};
+      return map_rectangle(&inputs->motion) && map_rectangle(&inputs->depth) && map_rectangle(&inputs->complete_base);
     };
     const auto matches = [&](const client::Delivery& delivery) {
       return delivery.HasGuides(frame->source_epoch, frame->source_sequence) && delivery.context != nullptr
@@ -5092,7 +5196,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     const bool converted = input.Matches(actual_owner, frame->source_epoch, frame->source_sequence);
     // The game's SDR layers no longer match a transformed complete frame,
     // even at 1:1 or with the same 10-bit format. Keep motion and depth.
-    if (converted && !raster.width && !state.temporal_hdr_output) {
+    if (!raster.width && !state.temporal_hdr_output) {
       // A mismatched optional layer would invalidate the complete SDK
       // submission, including an otherwise valid native motion/depth pair.
       const auto use = [&](const native_fg_input::Image& image, auto* resource) {
@@ -5103,9 +5207,20 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       };
       // Keep the scene and premultiplied game UI in the same color edit.
       // A separate overlay already supplied by the presenter owns its own UI.
-      if (!inputs->ui.texture) {
+      if (converted && !inputs->ui.texture) {
         use(frame->nr_edited ? input.edited_hudless : input.hudless, &inputs->hudless);
         use(frame->nr_edited && inputs->hudless.texture ? input.edited_ui : input.ui, &inputs->ui);
+      }
+      if (!inputs->hudless.texture && !inputs->ui.texture && !state.dlaa.written) {
+        if (auto* layers = scene_layers::Current(state.discovered_layers, frame->source_epoch, frame->source_sequence)) {
+          const auto& image = frame->nr_edited ? layers->edited_hudless : layers->hudless;
+          use(image, &inputs->hudless);
+          if (inputs->hudless.texture && !frame->nr_edited) {
+            const auto& producer = image.snapshot->read;
+            inputs->hudless.producer_fence = producer.fence.Get();
+            inputs->hudless.producer_value = producer.value;
+          }
+        }
       }
     }
     const auto& prepared = state.prepared_fg_motion;

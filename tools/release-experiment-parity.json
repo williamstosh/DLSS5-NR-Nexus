@@ -32,6 +32,35 @@
       ]
     },
     {
+      "id": "scene-layers-dx12",
+      "state": "ready",
+      "intent": ["NRSceneFeed"],
+      "commands": [],
+      "producer": "DX11 and DX12 save the picture before the first blended overlay. The DX11 frontend packs the pair together. DX12 uses actual list submission order.",
+      "consumer": "The guided FG presenter takes the optional HUD-less image or its matching NR edit. Game UI and HUD-less tags remain independent of M/D.",
+      "success": "On WARP the learned layer omits a stationary overlay and preserves the original picture.",
+      "refusal": "An intervening write replaces the candidate. A full-screen effect keeps the exact current display pixels.",
+      "fallback": "No new discovery when Scene Feed is off or the game supplies matching layers. No change to FG protocol or algorithm.",
+      "sources": [
+        ["temporal/scene_layer_policy_dx11.hpp", "output->overlay.Observe("],
+        ["temporal/dx11_frontend.hpp", "pack(before_ui, layer->source);"],
+        ["temporal/scene_layer_policy_dx12.hpp", "frame.Add(share);"],
+        ["temporal/scene_layers_dx12.hpp", "if (copy && native_fg_input::RecordCopy("],
+        ["temporal/scene_layers_dx12.hpp", "auto* clean = detector->Record("],
+        ["temporal_window.hpp", "ObserveStandaloneLayers("],
+        ["temporal_window.hpp", "use(image, &inputs->hudless);"],
+        ["present_path.hpp", "scene_layers::Current(stream.discovered_layers,"]
+      ],
+      "cases": [
+        {
+          "suite": "scene-layers-dx12", "name": "test", "log": "test",
+          "receipt": "^PASS scene-layers-dx12 dev={dev}$",
+          "scenarios": ["boundary"],
+          "expect": {"boundary": "^dx11=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged$"}
+        }
+      ]
+    },
+    {
       "id": "scene-fsr2-dx12",
       "state": "ready",
       "intent": ["NRSceneFeed", "NRUnifiedDLSSSR"],
@@ -60,6 +89,33 @@
           "receipt": "^PASS scene-fsr2-dx12 dev={dev}$",
           "scenarios": ["recognition"],
           "expect": {"recognition": "^layouts=20,21,custom viewport=dynamic history=1 overwrite=1 recovery=1$"}
+        }
+      ]
+    },
+    {
+      "id": "scene-composition-dx12",
+      "state": "ready",
+      "intent": ["NRSceneFeed"],
+      "commands": [],
+      "producer": "The guide queue records the upstream scene composer against the game image and any usable depth, camera or sparse vectors.",
+      "consumer": "NR, SR and guided FG share the reconstructed field through the existing motion normalizer.",
+      "success": "The fitted camera, independently scrolling layers and filled UE4 vectors are read as current-to-previous motion in the active viewport.",
+      "refusal": "An intact native field bypasses composition. A reset or a new discovery session cannot publish stale picture motion.",
+      "fallback": "Use the existing camera recorder or optical flow when no fitted or layered field is available. Disable picture discovery with Scene Feed.",
+      "sources": [
+        ["temporal/scene_composer_dx12.cpp", "feed::compose::Composer engine;"],
+        ["temporal/scene_composer_dx12.cpp", "state.engine.Record(frame.commands, inputs, product);"],
+        ["temporal/scene_composer_dx12.cpp", "state_->engine.Submitted(queue);"],
+        ["temporal_client.hpp", "scene_feed::UsePictureMotion()"],
+        ["temporal_client.hpp", "recorded_composition && composition.Bind(frame);"],
+        ["temporal_client.hpp", "delivery->reconstructed_motion = supplied && (scene || composed_motion"]
+      ],
+      "cases": [
+        {
+          "suite": "scene-composition-dx12", "name": "test", "log": "test",
+          "receipt": "^PASS scene-composition-dx12 dev={dev}$",
+          "scenarios": ["motion"],
+          "expect": {"motion": "^picture=1 layers=3 sparse=1 native=1 reset=1$"}
         }
       ]
     },
