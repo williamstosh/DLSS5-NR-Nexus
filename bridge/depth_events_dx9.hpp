@@ -178,6 +178,28 @@ struct BoundReport {
     }
   }
 };
+
+// A game's D24S8 request can be backed by an INTZ texture. Sample only the
+// native surface still bound at Present, independent of any earlier draw.
+inline void ReportDevice(IDirect3DDevice9* native, uint64_t ticket, HRESULT query, HRESULT creation, DWORD flags) noexcept {
+  ComPtr<IDirect3DSurface9> surface;
+  ComPtr<IDirect3DTexture9> texture;
+  D3DSURFACE_DESC desc{};
+  const HRESULT bound = native ? native->GetDepthStencilSurface(&surface) : E_POINTER;
+  const HRESULT description = SUCCEEDED(bound) && surface ? surface->GetDesc(&desc) : E_PENDING;
+  const HRESULT container = SUCCEEDED(bound) && surface ? surface->GetContainer(IID_PPV_ARGS(&texture)) : E_PENDING;
+  char text[448]{};
+  std::snprintf(text, sizeof(text),
+      "NR-BRIDGE depth9_device evidence=unsupported_present ticket=%llu ex_hr=%08lx creation_hr=%08lx "
+      "flags=%08lx pure=%u dsv_hr=%08lx desc_hr=%08lx depth_format=%08x depth_size=%ux%u depth_samples=%u "
+      "texture_hr=%08lx texture_levels=%u",
+      ticket, static_cast<unsigned long>(query), static_cast<unsigned long>(creation), flags,
+      static_cast<unsigned>(SUCCEEDED(creation) && (flags & D3DCREATE_PUREDEVICE)),
+      static_cast<unsigned long>(bound), static_cast<unsigned long>(description), static_cast<unsigned>(desc.Format),
+      desc.Width, desc.Height, static_cast<unsigned>(desc.MultiSampleType), static_cast<unsigned long>(container),
+      SUCCEEDED(container) && texture ? texture->GetLevelCount() : 0u);
+  reshade::log::message(reshade::log::level::info, text);
+}
 #endif
 
 // The public DSV is a surface, not a texture. Reacquire the bound surface
@@ -365,6 +387,9 @@ struct Owner {
   FrameCameras cameras;
 #if defined(NR_NEXUS_DEV_CONTROL)
   BoundReport bound_report;
+  // Unsupported devices never arm a frame. Keep the throttle across those
+  // unarmed Finish calls, for the lifetime of this queue.
+  ULONGLONG next_device_probe = 0;
 #endif
   Target next;
   uint64_t ticket = 0;
@@ -730,9 +755,22 @@ class PresentScope {
     auto* native = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device_->get_native()));
     ComPtr<IDirect3DDevice9Ex> ex;
     D3DDEVICE_CREATION_PARAMETERS params{};
-    if (!native || FAILED(native->QueryInterface(IID_PPV_ARGS(&ex))) || !ex
-        || FAILED(native->GetCreationParameters(&params)) || (params.BehaviorFlags & D3DCREATE_PUREDEVICE))
+    const HRESULT query = native ? native->QueryInterface(IID_PPV_ARGS(&ex)) : E_POINTER;
+    const HRESULT creation = SUCCEEDED(query) && ex ? native->GetCreationParameters(&params) : E_PENDING;
+    if (FAILED(creation) || (params.BehaviorFlags & D3DCREATE_PUREDEVICE)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      bool sample = false;
+      const auto sampled_at = GetTickCount64();
+      internal::With(device_, [&](internal::Owner& owner) {
+        if (owner.ticket == ticket && sampled_at >= owner.next_device_probe) {
+          owner.next_device_probe = sampled_at + 1000;
+          sample = true;
+        }
+      });
+      if (sample) internal::ReportDevice(native, ticket, query, creation, params.BehaviorFlags);
+#endif
       return reject(SelectionResult::UNSUPPORTED_DEVICE);
+    }
     const internal::Target next{chain_->get_current_back_buffer().handle, width, height, motion};
     if (!next.color) return reject(SelectionResult::SOURCE_CHANGED);
     internal::Frame frame;

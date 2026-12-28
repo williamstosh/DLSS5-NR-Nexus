@@ -554,11 +554,31 @@ int main() {
   Callback<Event::destroy_swapchain>()(&chain, true);
   Callback<Event::init_swapchain>()(&chain, true);
   Present(false);
+  scene = {};
   scene.pure = true;
   Present(false);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(has("depth9_device evidence=unsupported_present", "flags=00000010 pure=1")
+            && has("depth_format=5a544e49", "texture_hr=00000000 texture_levels=1"),
+        "pure device must report the actual INTZ texture without arming");
+  const auto lines = bound_logs.size();
+  auto& next = depth::internal::devices.at(&fixture_device).next_device_probe;
+  next = UINT64_MAX;
+  Present(false);
+  Check(bound_logs.size() == lines, "unarmed Finish must not defeat the device probe throttle");
+  next = 0;
+  scene.desc.Format = D3DFMT_D24S8;
+  Present(false);
+  Check(has("depth9_device evidence=unsupported_present", "depth_format=0000004b"),
+        "original D24S8 at Present cannot be identified as INTZ");
+  next = 0;
+#endif
   scene.pure = false;
   scene.extended = false;
   Present(false);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(has("ex_hr=80004002", "creation_hr=8000000a"), "non-Ex and unevaluated creation state");
+#endif
   scene.extended = true;
   scene.reads = 0;
   Clear();
