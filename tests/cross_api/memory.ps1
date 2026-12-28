@@ -81,6 +81,9 @@ try {
             $redraw.carrier_decoded -ne $false -or $redraw.carrier_depth -ne $false -or $redraw.source_game_reset -ne $false -or
             !$direct.source_decoded -or $direct.source_decoded_reference -ne 2 -or !$direct.source_scene_camera -or
             !$direct.source_jitter_known -or !$direct.carrier_depth_loaded -or !$direct.carrier_imported -or
+            !$scene.source_jitter_declared -or $scene.source_jitter_mixed -or !$direct.source_jitter_mixed -or
+            !$scene.carrier_depth_raw_known -or $scene.carrier_depth_raw_reversed -ne $false -or !$scene.carrier_depth_raw_bottom_up -or
+            $null -ne $direct.carrier_depth_raw_reversed -or $null -ne $redraw.carrier_depth_raw_bottom_up -or
             $direct.carrier_depth -or $direct.carrier_decoded) {
             throw 'Source facts, plane imports and Carrier delivery must remain independent per frame.'
         }

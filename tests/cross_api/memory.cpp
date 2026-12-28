@@ -113,7 +113,8 @@ int wmain(int argc, wchar_t** argv) {
       diagnostics.Record(frame, 13, 14, 15, true, false, false, 1.25, 33, S_OK, S_FALSE, false, 0, 0,
                          observation.Times(9, 13, 8), {.source_game_reset = true, .source_other_motion = true,
                              .source_other_depth = true, .motion_loaded = true, .other_depth_loaded = true,
-                             .decoded = true, .depth = true, .hudless = true});
+                             .decoded = true, .depth = true, .hudless = true, .depth_reversed_known = true,
+                             .depth_bottom_up = true, .source_jitter_declared = true});
       observation.Pending(10, 15);
       observation.Observe(12, 16, 17);
       Check(!observation.value, "superseded fence is not completion evidence");
@@ -121,7 +122,8 @@ int wmain(int argc, wchar_t** argv) {
       diagnostics.Record({.sequence = 3, .depth = {.texture = 8321630591874983ull},
                           .scene = {.motion = 8321630591874984ull, .reference = 2, .camera_known = 1}},
                          0, 0, 0, false, false, false, std::numeric_limits<double>::quiet_NaN(), 0, S_OK, S_FALSE,
-                         false, 0, 0, {}, {.source_jitter_known = true, .depth_loaded = true, .imported = true});
+                         false, 0, 0, {}, {.source_jitter_known = true, .depth_loaded = true,
+                                          .imported = true, .source_jitter_mixed = true});
       if (source_space.pointer_bits == 64) {
         // Keep one session live across the low-frequency sampling interval.
         std::this_thread::sleep_for(std::chrono::milliseconds(2250));

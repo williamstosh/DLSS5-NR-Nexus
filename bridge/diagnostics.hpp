@@ -33,6 +33,8 @@ struct SceneDiagnostics {
   bool motion_loaded = false, depth_loaded = false;
   bool other_motion_loaded = false, other_depth_loaded = false;
   bool imported = false, decoded = false, depth = false, hudless = false;
+  bool depth_reversed = false, depth_reversed_known = false, depth_bottom_up = false;
+  bool source_jitter_declared = false, source_jitter_mixed = false;
 };
 
 struct AcquisitionTimes {
@@ -203,10 +205,12 @@ class Diagnostics {
                                   R"("source_motion_candidate":{},"source_motion_key_known":{},"source_motion_format":{},)"
                                   R"("source_motion_width":{},"source_motion_height":{},"source_motion_reference":{},)"
                                   R"("source_decoded":{},"source_decoded_reference":{},"source_jitter_known":{},"source_game_reset":{},)"
+                                  R"("source_jitter_declared":{},"source_jitter_mixed":{},)"
                                   R"("source_other_motion":{},"source_other_depth":{},)"
                                   R"("carrier_motion_loaded":{},"carrier_depth_loaded":{},)"
                                   R"("carrier_other_motion_loaded":{},"carrier_other_depth_loaded":{},)"
                                   R"("carrier_imported":{},"carrier_decoded":{},"carrier_depth":{},"carrier_hudless":{},)"
+                                  R"("carrier_depth_raw_reversed":{},"carrier_depth_raw_known":{},"carrier_depth_raw_bottom_up":{},)"
                                   R"("visible":{},"editing":{},"redraw":{},"gpu_copy_us":{})",
                                   frame.sequence, frame.ready_value, metric(frame.source_qpc > 0, frame.source_qpc),
                                   metric(frame.input_qpc > 0, frame.input_qpc), frame.input_ping,
@@ -230,9 +234,12 @@ class Diagnostics {
                                   metric(candidate, raw.reference), frame.scene.motion != 0,
                                   metric(frame.scene.motion != 0, frame.scene.reference),
                                   frame.scene.jitter_known || scene.source_jitter_known, scene.source_game_reset,
+                                  scene.source_jitter_declared, scene.source_jitter_mixed,
                                   scene.source_other_motion, scene.source_other_depth,
                                   scene.motion_loaded, scene.depth_loaded, scene.other_motion_loaded, scene.other_depth_loaded,
                                   scene.imported, scene.decoded, scene.depth, scene.hudless,
+                                  metric(scene.depth, scene.depth_reversed), scene.depth && scene.depth_reversed_known,
+                                  metric(scene.depth, scene.depth_bottom_up),
                                   sample.visible, sample.editing, sample.redraw,
                                   metric(std::isfinite(sample.gpu_copy_us) && sample.gpu_copy_us >= 0, sample.gpu_copy_us)))) {
             return fail();

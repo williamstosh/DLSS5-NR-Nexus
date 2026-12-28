@@ -950,6 +950,11 @@ int Run(Session* session, SceneSlot* extension) {
       copy.scene_sample.imported = !decoded && imported;
       copy.scene_sample.decoded = decoded != nullptr;
       copy.scene_sample.depth = view.image != nullptr;
+      copy.scene_sample.depth_reversed = view.history.reversed != 0;
+      copy.scene_sample.depth_reversed_known = facts.reversed_known;
+      copy.scene_sample.depth_bottom_up = facts.bottom_up;
+      copy.scene_sample.source_jitter_declared = facts.jitter_declared;
+      copy.scene_sample.source_jitter_mixed = facts.jitter_mixed;
       copy.scene_sample.hudless = extra.hudless != nullptr;
 #endif
       hr = direct_writer.Submit(addon, chain.Get(), identity, [&] {
