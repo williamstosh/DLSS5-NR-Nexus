@@ -47,6 +47,9 @@ class ForegroundActivationDenied(RuntimeError):
         super().__init__(message)
         self.diagnostics = diagnostics
 
+class ClientAreaUnavailable(RuntimeError):
+    """An existing window does not yet have a usable client rectangle."""
+
 class WindowDestroyed(RuntimeError):
     """The target HWND no longer exists, independently of process ownership."""
 
@@ -326,7 +329,7 @@ def client_screen_rect(window):
     if not u.GetClientRect(window['hwnd'], C.byref(rect)) or not u.ClientToScreen(window['hwnd'], C.byref(point)):
         raise _window_failure(window, C.WinError(C.get_last_error()))
     if rect.right < 64 or rect.bottom < 64:
-        raise RuntimeError('Target window is minimized or too small')
+        raise ClientAreaUnavailable('Target window is minimized or too small')
     return point.x, point.y, point.x + rect.right, point.y + rect.bottom
 
 

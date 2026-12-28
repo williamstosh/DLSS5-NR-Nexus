@@ -281,12 +281,19 @@ class Portable(unittest.TestCase):
         proc.poll.return_value = None
         carrier = Mock(source=window, identity=dict(pid=77, generation=2))
         tick = [0]
-        rows = [(small, None), (small, first), (large, first), (large, second), (large, second), (large, second)]
+        rows = [(None, first), (small, first), (large, first), (large, second), (large, second), (large, second)]
+
+        def rect(_):
+            value = rows[tick[0]][0]
+            if value is None:
+                raise lp.desktop.ClientAreaUnavailable("initial resize")
+            return value
+
         with (patch.object(lp.time, "monotonic", side_effect=lambda: tick[0]),
               patch.object(lp.time, "sleep", side_effect=lambda _: tick.__setitem__(0, tick[0] + 1)),
               patch.object(lp.desktop, "_same_handle", return_value=True),
               patch.object(lp.desktop, "require_foreground"),
-              patch.object(lp.desktop, "client_screen_rect", side_effect=lambda _: rows[tick[0]][0]),
+              patch.object(lp.desktop, "client_screen_rect", side_effect=rect),
               patch.object(lp.carrier_guard, "source_marker", side_effect=lambda *_: rows[tick[0]][1]),
               patch.object(lp, "unique_window", return_value=window)):
             lp.bind_stable_carrier(proc, carrier, self.out, 2, 7)
@@ -294,6 +301,7 @@ class Portable(unittest.TestCase):
             self.assertEqual(tick[0], 5)
             receipt = json.loads((self.out / "carrier-prebind.json").read_text("utf-8"))
             self.assertTrue(receipt["stable"])
+            self.assertIsNone(receipt["changes"][0]["client_rect"])
             self.assertEqual([row["marker"] for row in receipt["changes"]], [None, [66, 1], [66, 1], [77, 2]])
             tick[0] = 0
             with self.assertRaises(TimeoutError):

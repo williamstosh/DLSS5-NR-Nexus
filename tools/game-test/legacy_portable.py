@@ -421,8 +421,13 @@ def bind_stable_carrier(proc, carrier, out, warmup, deadline):
             if proc.poll() is not None or proc.pid != window["pid"] or not desktop._same_handle(int(proc._handle), window):
                 raise RuntimeError("Lost source before Carrier binding")
             desktop.require_foreground(window, "Carrier pre-bind")
-            rect = desktop.client_screen_rect(window)
-            marker = carrier_guard.source_marker(carrier.policy, window)
+            try:
+                rect = desktop.client_screen_rect(window)
+            except desktop.ClientAreaUnavailable:
+                # Startup or a borderless resize can temporarily collapse
+                # the client. Restart warmup within the original deadline.
+                rect = None
+            marker = carrier_guard.source_marker(carrier.policy, window) if rect else None
             now = time.monotonic()
             if (rect, marker) != previous:
                 previous, since = (rect, marker), now

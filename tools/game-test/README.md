@@ -151,7 +151,7 @@
 
 #### 早期图形 API
 
-[run-legacy-portable.ps1](run-legacy-portable.ps1) 仅用于核定过文件写入范围的 x86 便携样本。游戏位于项目 `tmp/cross-api/legacy/games/`，先用 `-Preflight` 检查路径、冲突与转换组件，核定外部写入及已有保护后再用 `-PortableVerified`；只有已登记的 TR2 Demo 使用专门的注册表保护。只向 `-MutableFile` 指定的可写文件应用受保护恢复。
+[run-legacy-portable.ps1](run-legacy-portable.ps1) 仅用于核定过文件写入范围的 x86 便携样本。游戏位于项目 `tmp/cross-api/legacy/games/`，先用 `-Preflight` 检查路径、冲突与转换组件，核定外部写入及已有保护后再用 `-PortableVerified`；只有已登记的 TR2 Demo 使用专门的注册表保护。只向 `-MutableFile` 指定的可写文件应用受保护恢复。绑定 Carrier 前若启动缩放导致客户区暂时不可用，执行器在原时限内重新计时，继续核对同一进程、前台窗口和源端代次。
 
 | 样本 | 源 API 与转换层 | 观察点 |
 | --- | --- | --- |
