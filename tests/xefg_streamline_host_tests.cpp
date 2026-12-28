@@ -23,6 +23,11 @@
 #include "../temporal/nvidia_streamline_unlock.hpp"
 #include "../adapter_identity.hpp"
 #include "../temporal/standalone_vfg_display_vrr.hpp"
+#if defined(NEXUS_STREAMLINE_TEST_NGX_FIRST)
+#include <nvsdk_ngx_defs_dlssg.h>
+
+#include "../temporal/native_dlaa_session.hpp"
+#endif
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
 #include "../temporal/nvidia_pre_ada_admission.hpp"
 #include "xefg_streamline_provider_hooks.hpp"
@@ -38,6 +43,88 @@ constexpr UINT WIDTH = 1280;
 constexpr UINT HEIGHT = 720;
 constexpr UINT BUF_COUNT = 3;
 std::atomic_uint32_t sdk_errors{0};
+
+#if defined(NEXUS_STREAMLINE_TEST_NGX_FIRST)
+namespace dlaa = renodx::addons::dlss5::native_dlaa;
+bool retire_ngx_first = false;
+
+struct NgxOwner {
+  std::shared_ptr<dlaa::SessionDx12> session;
+  ID3D12Device* device = nullptr;
+  HMODULE core = nullptr;
+  int vsr = 0, hdr = 0;
+
+  static HMODULE Core() {
+    if (auto module = GetModuleHandleW(L"_nvngx.dll")) return module;
+    return GetModuleHandleW(L"nvngx.dll");
+  }
+
+  bool Open(ID3D12Device* physical, const std::filesystem::path& sl_directory) {
+    const auto assets = sl_directory.parent_path();
+    const auto addon = assets.parent_path();
+    const renodx::addons::dlss5::sr::RuntimePaths paths(addon);
+    const auto search = paths.Info();
+    if (search.Length != 3 || search.Path[0] != assets || search.Path[1] != sl_directory || search.Path[2] != addon) {
+      std::printf("ngx_first invalid_search paths=%u\n", search.Length);
+      return false;
+    }
+    session = dlaa::SessionDx12::ForDevice(physical);
+    if (!session || !session->Start({.device = physical, .owns_device_startup = true, .application_data = addon})) {
+      return false;
+    }
+    dlaa::Status status;
+    dlaa::RuntimeDx12* runtime = nullptr;
+    for (int i = 0; i < 6000; ++i) {
+      runtime = session->Read(&status);
+      if (runtime || status.result != dlaa::Result::BUSY) break;
+      Sleep(5);
+    }
+    if (!runtime || !runtime->initialized_here) return false;
+    std::printf("ngx_first owned=1 paths=%u video=%d hdr=%d\n", search.Length, runtime->video_available, runtime->true_hdr_available);
+    device = physical;
+    core = Core();
+    return Probe("before_sl", sl_directory, true);
+  }
+
+  bool Probe(const char* stage, const std::filesystem::path& directory, bool initial = false) {
+    const bool same_core = core && core == Core();
+    NVSDK_NGX_Parameter* caps = nullptr;
+    const auto query = NVSDK_NGX_D3D12_GetCapabilityParameters(&caps);
+    std::printf("ngx_first stage=%s same_core=%d query=%08X caps=%d\n",
+        stage, same_core, static_cast<unsigned>(query), caps != nullptr);
+    if (!caps || NVSDK_NGX_FAILED(query)) return false;
+    int sr = 0, fg = 0;
+    const auto sr_result = caps->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &sr);
+    const auto fg_result = caps->Get(NVSDK_NGX_Parameter_FrameGeneration_Available, &fg);
+    int video = 0, true_hdr = 0;
+    caps->Get("VSR.Available", &video);
+    caps->Get("TrueHDR.Available", &true_hdr);
+    if (initial) {
+      vsr = video;
+      hdr = true_hdr;
+    }
+    const auto released = NVSDK_NGX_D3D12_DestroyParameters(caps);
+    const bool lost_sr = NVSDK_NGX_FAILED(sr_result) || !sr;
+    // A mapped image need not be the provider selected by NGX.
+    const bool bundled = GetModuleHandleW((directory / L"nvngx_dlssg.dll").c_str()) != nullptr;
+    std::printf("ngx_first stage=%s sr=%08X/%d fg=%08X/%d destroy=%08X lost_sr=%d dlssg_mapped=%d bundled_mapped=%d\n",
+        stage, static_cast<unsigned>(sr_result), sr, static_cast<unsigned>(fg_result), fg,
+        static_cast<unsigned>(released), lost_sr, GetModuleHandleW(L"nvngx_dlssg.dll") != nullptr, bundled);
+    std::printf("ngx_first stage=%s video=%d hdr=%d\n", stage, video, true_hdr);
+    return same_core && NVSDK_NGX_SUCCEED(released) && !lost_sr && video == vsr && true_hdr == hdr;
+  }
+
+  bool Retire() {
+    const auto previous = std::weak_ptr(session);
+    session.reset();
+    for (int i = 0; i < 2000; ++i) {
+      if (previous.expired() && dlaa::SessionDx12::ForDevice(device)) return true;
+      Sleep(5);
+    }
+    return false;
+  }
+};
+#endif
 
 void PrintUnlockStatus(const char* stage, uint32_t maximum, bool dynamic_supported, bool dynamic_known) {
   const auto status = nvidia_unlock::Snapshot();
@@ -166,7 +253,19 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
   constexpr DXGI_SWAP_CHAIN_DESC1 desc{.Width = WIDTH, .Height = HEIGHT, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
       .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = BUF_COUNT,
       .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING};
+  std::filesystem::path ngx_directory;
+#if defined(NEXUS_STREAMLINE_TEST_NGX_FIRST)
+  constexpr uint32_t peak_interpolations = 1;
+  ngx_directory = directory.parent_path();
+  NgxOwner ngx;
+  if (!ngx.Open(device.Get(), directory)) return 25;
+  auto owner = std::make_shared<host::Host>();
+  auto& source = *owner;
+  source.BindOwner(owner);
+#else
+  constexpr uint32_t peak_interpolations = 3;
   host::Host source;
+#endif
   ComPtr<IDXGISwapChain1> swapchain;
   const bool ngx_loaded = GetModuleHandleW(L"_nvngx.dll") != nullptr;
   if (unlock) {
@@ -190,7 +289,7 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
         if (type != sl::LogType::eInfo || std::string_view(message).find("shouldInterpolate") != std::string_view::npos) {
           std::fprintf(stderr, "SL %s\n", message);
         }
-      });
+      }, {}, nullptr, nullptr, ngx_directory);
   std::printf("host hr=%08X stage=%s sl=%d max=%u thread=%lu\n", static_cast<unsigned>(created),
       source.LastStage(), static_cast<int>(source.LastResult()), source.MaximumInterpolations(), GetCurrentThreadId());
   std::printf("ngx_loaded before_create=%d after_create=%d\n", ngx_loaded, GetModuleHandleW(L"_nvngx.dll") != nullptr);
@@ -205,7 +304,12 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
     PrintUnlockStatus("after_create", source.MaximumInterpolations(), source.SupportsDynamic(), source.KnowsDynamicSupport());
     PrintUnlockModules();
   }
-  if (FAILED(created) || !host::Host::Owned() || source.MaximumInterpolations() < 3) return 3;
+  if (FAILED(created) || !host::Host::Owned() || source.MaximumInterpolations() < peak_interpolations) return 3;
+#if defined(NEXUS_STREAMLINE_TEST_NGX_FIRST)
+  const bool same_device = host::Host::UsesNgxDevice(device.Get());
+  std::printf("ngx_first same_device=%d\n", same_device);
+  if (!ngx.Probe("with_sl", directory) || !same_device) return 26;
+#endif
   if (color_only) check(source.PrepareColorOnly(), "PrepareColorOnly");
   const auto luid = device->GetAdapterLuid();
   if (host::Host::KnownMaximum(luid) != source.MaximumInterpolations()
@@ -213,7 +317,7 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
   constexpr auto sdr = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   auto unsupported = desc;
   unsupported.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-  if (!source.Supports(desc, sdr, 3) || source.Supports(desc, sdr, 0)
+  if (!source.Supports(desc, sdr, peak_interpolations) || source.Supports(desc, sdr, 0)
       || source.Supports(desc, sdr, source.MaximumInterpolations() + 1)
       || source.Supports(unsupported, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, 1)) return 12;
   ComPtr<IDXGISwapChain4> chain;
@@ -448,7 +552,7 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
     const bool suspension = i >= 73 && i < 89 && (i - 73) % 4 < 2;
     frame.enabled = (i < 60 || i >= 65) && !suspension;
     const bool triple = color_only && i >= 15 && i < 30;
-    frame.interpolations = (triple ? 2u : (i >= 30 && i < 60 ? 3u : 1u));
+    frame.interpolations = (triple ? 2u : (i >= 30 && i < 60 ? peak_interpolations : 1u));
     frame.constants.resetHistory = (i == 1 || i == 65 ? 1u : 0u);
     if (i == 63 || i == 65) {
       valid &= source.BeginFrame(frame.source_epoch, frame.source_sequence, false) == S_OK;
@@ -625,7 +729,32 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
           && PeekMessageW(&message, window.get(), ping, ping, PM_REMOVE)
           && next.Advance(WindowInput::Stage::SUBMIT, 1, 1, true);
   }
+#if defined(NEXUS_STREAMLINE_TEST_NGX_FIRST)
+  if (retire_ngx_first) {
+    valid &= ngx.Retire();
+    valid &= host::Host::Owned() && ngx.Probe("after_ngx_retired", directory);
+    check(source.Close(), "Host shutdown");
+  } else {
+    check(source.Close(), "Defer host shutdown");
+    valid &= host::Host::Owned() && ngx.Probe("after_output_retired", directory);
+    const auto reclaimed = host::Host::Reclaim<host::Host>([&](auto* prior) {
+      return prior == &source && prior->RecordingDevice() == device.Get();
+    });
+    if (reclaimed != owner) return 27;
+    ComPtr<IDXGISwapChain1> reopened;
+    check(reclaimed->Recreate(factory.Get(), queue.Get(), window.get(), &desc, nullptr, nullptr, &reopened),
+          "Reopen shared Streamline output");
+    valid &= reopened && ngx.Probe("after_reopen", directory);
+    check(reclaimed->Disable(), "Disable reopened output");
+    reopened.Reset();
+    reclaimed->DetachOutput();
+    check(reclaimed->Close(), "Retire reopened output");
+    valid &= ngx.Retire();
+  }
+  std::printf("ngx_first released=%d retire_ngx_first=%d\n", !host::Host::Owned(), retire_ngx_first);
+#else
   check(source.Close(), "Host shutdown");
+#endif
   valid &= source.BeginSubmit(1, 90) == S_FALSE;
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
   if (unlock) {
@@ -674,6 +803,12 @@ int wmain(int argc, wchar_t** argv) {
   bool visible = false, debug = false, color_only = false, rate_sweep = false, unlock = false;
   for (int i = 2; i < argc; ++i) {
     const std::wstring_view option(argv[i]);
+#if defined(NEXUS_STREAMLINE_TEST_NGX_FIRST)
+    if (option == L"--retire-ngx-first") {
+      retire_ngx_first = true;
+      continue;
+    }
+#endif
     if (option == L"--foreground") {
       visible = true;
     } else if (option == L"--debug") {
