@@ -543,6 +543,7 @@ int RunSource(int argc, wchar_t** argv) {
     uint32_t requested = 0;
     uint32_t seconds = 15;
     EmbeddedFsr2::Mode fsr2;
+    std::wstring fsr2_receipt;
     std::wstring_view fsr2_snorm, fsr2_direction;
     uint32_t frame_limit = 0;
     uint32_t camera_phase = UINT32_MAX;
@@ -589,6 +590,13 @@ int RunSource(int argc, wchar_t** argv) {
         Check(!fsr2.enabled, "duplicate embedded FSR2 mode");
         fsr2.enabled = true;
         fsr2.faults = option == L"--fsr2-faults";
+      } else if (option == L"--fsr2-receipt-probe" && i + 1 < argc) {
+        Check(fsr2_receipt.empty(), "duplicate FSR2 receipt probe");
+        fsr2_receipt = argv[++i];
+        if (fsr2_receipt == L"readonly") fsr2.receipt_probe = EmbeddedFsr2::ReceiptProbe::READ_ONLY;
+        else if (fsr2_receipt == L"disjoint") fsr2.receipt_probe = EmbeddedFsr2::ReceiptProbe::DISJOINT;
+        else if (fsr2_receipt == L"overlap") fsr2.receipt_probe = EmbeddedFsr2::ReceiptProbe::OVERLAP;
+        else throw std::runtime_error("--fsr2-receipt-probe readonly|disjoint|overlap required");
       } else if (option == L"--fsr2-source-switch") {
         fsr2.source_switch = true;
       } else if (option == L"--fsr2-depth-direction" && i + 1 < argc) {
@@ -833,6 +841,9 @@ int RunSource(int argc, wchar_t** argv) {
     Check(!fsr2.source_switch || (embedded_fsr2 && !frame_limit),
           "--fsr2-source-switch requires timed embedded FSR2");
     Check(fsr2_snorm.empty() || embedded_fsr2, "--fsr2-snorm requires an embedded FSR2 fixture");
+    Check(fsr2_receipt.empty() || (embedded_fsr2 && fsr2.depth_direction != EmbeddedFsr2::DepthDirection::UNKNOWN
+            && !fsr2.source_switch && !fsr2.faults && scene_cut_at == UINT32_MAX && resize_at == UINT32_MAX),
+          "FSR2 receipt probe uses a fixed, depth-verified embedded FSR2 scene");
     Check(fsr2_direction.empty() || embedded_fsr2, "--fsr2-depth-direction requires an embedded FSR2 fixture");
     Check(!embedded_fsr2 || (api == L"dx12" && (signal == Signal::SCRGB || signal == Signal::SDR8)
                              && !depth.enabled && !scene_fields && !still && !switch_at && abrupt_at == UINT32_MAX),
@@ -1163,6 +1174,7 @@ int RunSource(int argc, wchar_t** argv) {
       std::printf(",\"embedded_fsr2\":true,\"fsr2_faults\":%u,\"fsr2_output_dxgi\":%u", unsigned(fsr2.faults),
                   unsigned(static_cast<Dx12*>(renderer.get())->Description(size).BufferDesc.Format));
       if (!fsr2_direction.empty()) std::printf(",\"fsr2_depth_direction\":\"%ls\"", fsr2_direction.data());
+      if (!fsr2_receipt.empty()) std::printf(",\"fsr2_receipt_probe\":\"%ls\"", fsr2_receipt.c_str());
       if (fsr2.cut_probe) std::printf(",\"fsr2_cut_at\":%u", scene_cut_at);
       if (!fsr2_snorm.empty()) {
         std::printf(",\"fsr2_snorm\":\"%ls\",\"fsr2_resource_dxgi\":%u,\"fsr2_view_dxgi\":%u",
@@ -1884,6 +1896,10 @@ int RunSource(int argc, wchar_t** argv) {
         std::printf(",\"fsr2_depth_frames\":%u", fsr2_counts.depth_frames);
       }
       if (fsr2.cut_probe) std::printf(",\"fsr2_cut_probe_frames\":%u", fsr2_counts.cut_probe_frames);
+      if (!fsr2_receipt.empty()) {
+        std::printf(",\"fsr2_receipt_frames\":%u,\"fsr2_read_only_frames\":%u,\"fsr2_alias_frames\":%u",
+                    fsr2_counts.receipt_frames, fsr2_counts.read_only_frames, fsr2_counts.alias_frames);
+      }
       if (!fsr2_snorm.empty()) {
         std::printf(",\"fsr2_snorm_frames\":%u", fsr2_counts.snorm_frames);
       }

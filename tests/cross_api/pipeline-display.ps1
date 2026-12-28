@@ -10,7 +10,7 @@ function Assert-PipelineSourceSignal([string]$Signal, [string]$Encoding, $Bindin
 }
 
 function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [int]$ResetHeight, [string]$Cds,
-                                 [switch]$BridgeSource) {
+                                 [switch]$BridgeSource, [string]$ReceiptProbe) {
     $options = @()
     $level = $null
     if (($BridgeSource -and $DpiUnaware) -and ($Api -ne 'gl' -or $FullscreenMode -ne 'Follow' -or $LegacyApi -or
@@ -120,6 +120,12 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
     if ($Fsr2DepthDirection) {
         if (!$EmbeddedFsr2 -or $FixtureApi -ne 'dx12') { throw 'Fsr2DepthDirection uses DX12 EmbeddedFsr2.' }
         $options += @('--fsr2-depth-direction', $Fsr2DepthDirection.ToLowerInvariant())
+    }
+    if ($ReceiptProbe) {
+        if (!$EmbeddedFsr2 -or $FixtureApi -ne 'dx12' -or $Fsr2DepthDirection -notin 'Forward','Reversed' -or $SceneCutAt -or $ResizeAt) {
+            throw 'Fsr2ReceiptProbe uses fixed DX12 EmbeddedFsr2 with explicit depth direction.'
+        }
+        $options += @('--fsr2-receipt-probe', $ReceiptProbe.ToLowerInvariant())
     }
     if ($BridgeSource -and $SceneMotionSnorm) {
         if (!$SceneFields -or $FixtureApi -ne 'dx12') { throw 'SceneMotionSnorm requires DX12 SceneFields.' }
@@ -398,9 +404,27 @@ function Get-PipelineSceneName([string]$FixtureApi) {
 # Source submissions only. Discovery, transport and actual consumption require the separate Bridge/Carrier receipts.
 # The shader records an actual prior-history read marker after the scheduled
 # camera cut; direction samples are independent and derive from the DSV SRV.
-function Assert-PipelineFsr2Probes($Events, [int]$CutAt = 0, [string]$DepthDirection = '') {
+function Assert-PipelineFsr2Probes($Events, [int]$CutAt = 0, [string]$DepthDirection = '', [string]$ReceiptProbe) {
     $start = $Events[0]
     $end = $Events[-1]
+    if ($ReceiptProbe) {
+        $sample = @($Events | Where-Object event -ceq 'fsr2_receipt_sample')
+        if ($start.fsr2_receipt_probe -cne $ReceiptProbe.ToLowerInvariant() -or $end.fsr2_receipt_frames -ne $end.frames -or $sample.Count -ne 1) {
+            throw 'Missing actual FSR2 receipt probe source evidence.'
+        }
+        if ($ReceiptProbe -eq 'ReadOnly') {
+            if (!$sample[0].read_only -or $sample[0].alias -or $sample[0].motion_x -ne 0 -or $sample[0].motion_y -ne 0 -or
+                $end.fsr2_read_only_frames -ne ($end.frames - 1) -or $end.fsr2_alias_frames) {
+                throw 'Missing retained SRV reads without current-frame barriers.'
+            }
+        } else {
+            $offset = if ($ReceiptProbe -eq 'Overlap') { 0 } else { $sample[0].allocation_bytes }
+            if (!$sample[0].alias -or !$sample[0].allocation_bytes -or $sample[0].after_offset -ne $offset -or
+                $end.fsr2_alias_frames -ne $end.frames -or $end.fsr2_read_only_frames) {
+                throw 'Missing actual incoming alias allocation interval.'
+            }
+        }
+    }
     if ($CutAt) {
         $cut = @($Events | Where-Object event -ceq 'scene_cut')
         $probe = @($Events | Where-Object event -ceq 'fsr2_reset_probe' | Sort-Object frame)

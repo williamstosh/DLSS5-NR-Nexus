@@ -40,14 +40,18 @@ class EmbeddedFsr2 {
     bool reset_probe = false;
     float green = 0, jitter_x = 0, jitter_y = 0, motion_x = 0;
     bool pending = false, wrong_groups = false, wrong_constants = false, resumed = false;
+    bool read_only = false, aliased = false;
   };
 
   Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
   std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, COUNT> shaders_;
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> views_, colors_, depths_;
   Resource color_, motion_, depth_, dilated_, exposure_, history_[2], output_, restored_output_;
+  Microsoft::WRL::ComPtr<ID3D12Heap> motion_heap_;
+  Resource alias_target_;
+  UINT64 alias_bytes_ = 0, alias_offset_ = 0;
   std::array<Sample, 2> samples_;
-  D3D12_CPU_DESCRIPTOR_HANDLE color_rtv_{}, motion_rtv_{}, dsv_{};
+  D3D12_CPU_DESCRIPTOR_HANDLE color_rtv_{}, motion_rtv_{}, alias_rtv_{}, dsv_{};
   UINT table_stride_ = 0;
   Size render_;
   Size output_size_;
@@ -56,14 +60,18 @@ class EmbeddedFsr2 {
   uint32_t segment_ = 0, cut_source_frame_ = 0;
   bool faults_ = false, snorm_ = false, explicit_cut_ = false;
   bool known_depth_ = false, reversed_depth_ = false;
+  bool retain_fields_ = false, fields_initialized_ = false;
+  bool alias_overlap_ = false, alias_probe_ = false;
 
  public:
   enum class DepthDirection { UNKNOWN, FORWARD, REVERSED };
+  enum class ReceiptProbe { NONE, READ_ONLY, DISJOINT, OVERLAP };
   struct Mode {
     bool enabled = false, faults = false, source_switch = false;
     DXGI_FORMAT motion_resource = XY, motion_view = XY;
     DepthDirection depth_direction = DepthDirection::UNKNOWN;
     bool cut_probe = false;
+    ReceiptProbe receipt_probe = ReceiptProbe::NONE;
   };
 
   struct Counts {
@@ -72,6 +80,7 @@ class EmbeddedFsr2 {
     };
     std::array<Segment, 3> segments{};
     uint32_t snorm_frames = 0, depth_frames = 0, cut_probe_frames = 0;
+    uint32_t receipt_frames = 0, read_only_frames = 0, alias_frames = 0;
     uint32_t frames = 0, original = 0, changed = 0, wrong_groups = 0, wrong_constants = 0, resumed = 0, resumed_changed = 0;
   };
 
@@ -79,7 +88,10 @@ class EmbeddedFsr2 {
       : render_{(size.width * 2 + 1) / 3, (size.height * 2 + 1) / 3}, output_size_(size),
         output_format_(output_format), faults_(mode.faults), snorm_(mode.motion_view != XY),
         known_depth_(mode.depth_direction != DepthDirection::UNKNOWN),
-        reversed_depth_(mode.depth_direction == DepthDirection::REVERSED) {
+        reversed_depth_(mode.depth_direction == DepthDirection::REVERSED),
+        retain_fields_(mode.receipt_probe == ReceiptProbe::READ_ONLY),
+        alias_overlap_(mode.receipt_probe == ReceiptProbe::OVERLAP),
+        alias_probe_(mode.receipt_probe == ReceiptProbe::DISJOINT || alias_overlap_) {
     Check(render_.width >= 320 && render_.height >= 180, "embedded FSR2 needs at least 480 x 270 output");
     const D3D12_DESCRIPTOR_RANGE ranges[] = {
         {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4, 0, 0, 5}};
@@ -163,7 +175,26 @@ class EmbeddedFsr2 {
     };
     constexpr auto UAV = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     color_ = texture(RGBA, render_, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    motion_ = texture(mode.motion_resource, render_, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (alias_probe_) {
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      const D3D12_RESOURCE_DESC motion_info{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = render_.width,
+          .Height = render_.height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = mode.motion_resource,
+          .SampleDesc = {.Count = 1}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+      alias_bytes_ = device->GetResourceAllocationInfo(0, 1, &motion_info).SizeInBytes;
+      Check(alias_bytes_ && alias_bytes_ != UINT64_MAX, "FSR2 placed motion allocation");
+      alias_offset_ = (alias_overlap_ ? 0 : alias_bytes_);
+      const D3D12_HEAP_DESC layout{.SizeInBytes = 2 * alias_bytes_, .Properties = heap,
+                                   .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
+      CheckHr(device->CreateHeap(&layout, IID_PPV_ARGS(&motion_heap_)), "FSR2 motion heap");
+      CheckHr(device->CreatePlacedResource(motion_heap_.Get(), 0, &motion_info, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                           nullptr, IID_PPV_ARGS(&motion_)), "FSR2 placed motion");
+      CheckHr(device->CreatePlacedResource(motion_heap_.Get(), alias_offset_, &motion_info,
+                                           D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&alias_target_)),
+              "FSR2 incoming alias texture");
+    } else {
+      motion_ = texture(mode.motion_resource, render_, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
     Check(motion_->GetDesc().Format == mode.motion_resource, "unexpected FSR2 motion texture format");
     depth_ = texture(DXGI_FORMAT_R32_TYPELESS, render_, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     dilated_ = texture(XY, render_, UAV, READ);
@@ -180,7 +211,7 @@ class EmbeddedFsr2 {
     const UINT tables = mode.source_switch ? 8u : 4u;
     const D3D12_DESCRIPTOR_HEAP_DESC views{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = tables * TABLE,
                                            .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-    const D3D12_DESCRIPTOR_HEAP_DESC colors{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 2};
+    const D3D12_DESCRIPTOR_HEAP_DESC colors{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = alias_probe_ ? 3u : 2u};
     const D3D12_DESCRIPTOR_HEAP_DESC depths{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1};
     CheckHr(device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&views_)), "FSR2 views");
     CheckHr(device->CreateDescriptorHeap(&colors, IID_PPV_ARGS(&colors_)), "FSR2 RTVs");
@@ -191,6 +222,10 @@ class EmbeddedFsr2 {
     device->CreateRenderTargetView(color_.Get(), nullptr, color_rtv_);
     const D3D12_RENDER_TARGET_VIEW_DESC vectors{.Format = mode.motion_view, .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D};
     device->CreateRenderTargetView(motion_.Get(), (snorm_ ? &vectors : nullptr), motion_rtv_);
+    if (alias_probe_) {
+      alias_rtv_ = {motion_rtv_.ptr + device->GetDescriptorHandleIncrementSize(colors.Type)};
+      device->CreateRenderTargetView(alias_target_.Get(), (snorm_ ? &vectors : nullptr), alias_rtv_);
+    }
     const D3D12_DEPTH_STENCIL_VIEW_DESC depth_view{.Format = DXGI_FORMAT_D32_FLOAT,
                                                   .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D};
     device->CreateDepthStencilView(depth_.Get(), &depth_view, dsv_);
@@ -245,7 +280,7 @@ class EmbeddedFsr2 {
   void Read(UINT slot, Counts* counts) {
     auto& sample = samples_.at(slot);
     if (!sample.pending) return;
-    const UINT last_probe = sample.reset_probe ? 5u : known_depth_ ? 4u : snorm_ ? 3u : 2u;
+    const UINT last_probe = sample.reset_probe ? 5u : known_depth_ ? 4u : (snorm_ || retain_fields_ || alias_probe_) ? 3u : 2u;
     const D3D12_RANGE read_range{0, last_probe * BLOCK + 4}, no_write{0, 0};
     void* mapped = nullptr;
     CheckHr(sample.buffer->Map(0, &read_range, &mapped), "FSR2 readback");
@@ -260,7 +295,7 @@ class EmbeddedFsr2 {
       }
     }
     std::memcpy(after, bytes + 2 * BLOCK, sizeof(after));
-    if (snorm_ || sample.reset_probe) {
+    if (snorm_ || sample.reset_probe || retain_fields_ || alias_probe_) {
       std::memcpy(motion, bytes + 3 * BLOCK, sizeof(motion));
     }
     if (known_depth_) std::memcpy(depth, bytes + 4 * BLOCK, sizeof(depth));
@@ -286,7 +321,7 @@ class EmbeddedFsr2 {
                   sample.cut_source_frame, sample.frame_index, unsigned(expected));
       ++counts->cut_probe_frames;
     }
-    if (snorm_ || sample.reset_probe) {
+    if (snorm_ || sample.reset_probe || retain_fields_ || alias_probe_) {
       // Stored vectors (FP16 or signed normalized) are sampled into the RG16F dilation target.
       Check(std::fabs(XMConvertHalfToFloat(motion[0]) - sample.motion_x) <= 2.f / 32767.f
                 && XMConvertHalfToFloat(motion[1]) == 0.f, "FSR2 sampled foreground motion");
@@ -310,6 +345,18 @@ class EmbeddedFsr2 {
       std::fprintf(stderr, "FSR2 frame %u: history %04x %04x %04x shown %04x %04x %04x inherited %04x %04x\n",
                    sample.frame, before[0], before[1], before[2], shown[0], shown[1], shown[2], after[0], after[1]);
       throw std::runtime_error("unexpected FSR2 history, output or inherited bindings");
+    }
+    if (retain_fields_ || alias_probe_) {
+      if ((!counts->read_only_frames && sample.read_only) || (!counts->alias_frames && sample.aliased)) {
+        std::printf("{\"event\":\"fsr2_receipt_sample\",\"frame\":%u,\"read_only\":%u,\"alias\":%u,"
+                    "\"allocation_bytes\":%llu,\"after_offset\":%llu,\"motion_x\":%.9g,\"motion_y\":%.9g}\n",
+                    sample.frame, unsigned(sample.read_only), unsigned(sample.aliased),
+                    static_cast<unsigned long long>(alias_bytes_), static_cast<unsigned long long>(alias_offset_),
+                    XMConvertHalfToFloat(motion[0]), XMConvertHalfToFloat(motion[1]));
+      }
+      ++counts->receipt_frames;
+      counts->read_only_frames += sample.read_only;
+      counts->alias_frames += sample.aliased;
     }
     // Preserve the raw channel codes of each resource without a per-frame log.
     if ((own && !counts->original) || (!own && !counts->changed) || sample.wrong_groups || sample.wrong_constants
@@ -336,6 +383,8 @@ class EmbeddedFsr2 {
     Check(!sample.pending, "FSR2 sample not retired");
     sample.frame = frame;
     sample.segment = segment_;
+    sample.read_only = retain_fields_ && fields_initialized_;
+    sample.aliased = alias_probe_;
     const bool spatial = segment_ == 1;
     sample.frame_index = generation_frame_;
     sample.reset_probe = explicit_cut_ && generation_frame_ <= 1 && !spatial;
@@ -367,7 +416,7 @@ class EmbeddedFsr2 {
       values[14] = float(x) / float(y);
       values[15] = 1.f;
     }
-    const auto box = Pattern::Foreground(render_, frame);
+    const auto box = Pattern::Foreground(render_, retain_fields_ ? 0u : frame);
     const uint32_t probe[3]{box.left + 1, box.top + 1, unsigned(sample.reset_probe)};
     std::memcpy(values + 32, probe, sizeof(probe));
     values[16] = sample.jitter_x;
@@ -383,25 +432,37 @@ class EmbeddedFsr2 {
     constants->Unmap(0, &written);
 
     // The explicit temporal reset does not change the game object motion or the source frame identity.
-    const auto prior = Pattern::Foreground(render_, ((generation_frame_ || sample.reset_probe) && frame ? frame - 1 : frame));
+    const auto prior = Pattern::Foreground(render_,
+        retain_fields_ ? 0u : ((generation_frame_ || sample.reset_probe) && frame ? frame - 1 : frame));
     const D3D12_RECT rect{LONG(box.left), LONG(box.top), LONG(box.right), LONG(box.bottom)};
     const float sky[]{.25f, sample.green, .75f, 1.f}, moving[]{.875f, .625f, .125f, 1.f}, still[4]{};
     const float delta[]{(float(prior.left) - float(box.left)) / float(x), 0.f, 0.f, 0.f};
     sample.motion_x = delta[0];
     list->ClearRenderTargetView(color_rtv_, sky, 0, nullptr);
     list->ClearRenderTargetView(color_rtv_, moving, 1, &rect);
-    list->ClearRenderTargetView(motion_rtv_, still, 0, nullptr);
-    list->ClearRenderTargetView(motion_rtv_, delta, 1, &rect);
-    list->ClearDepthStencilView(dsv_, D3D12_CLEAR_FLAG_DEPTH, reversed_depth_ ? 0.f : 1.f, 0, 0, nullptr);
-    list->ClearDepthStencilView(dsv_, D3D12_CLEAR_FLAG_DEPTH, reversed_depth_ ? .75f : .25f, 0, 1, &rect);
+    // Re-activate the outgoing motion target before initializing it.
+    if (alias_probe_) {
+      const D3D12_RESOURCE_BARRIER alias{.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                                         .Aliasing = {nullptr, motion_.Get()}};
+      list->ResourceBarrier(1, &alias);
+    }
+    if (!sample.read_only) {
+      list->ClearRenderTargetView(motion_rtv_, still, 0, nullptr);
+      list->ClearRenderTargetView(motion_rtv_, delta, 1, &rect);
+      list->ClearDepthStencilView(dsv_, D3D12_CLEAR_FLAG_DEPTH, reversed_depth_ ? 0.f : 1.f, 0, 0, nullptr);
+      list->ClearDepthStencilView(dsv_, D3D12_CLEAR_FLAG_DEPTH, reversed_depth_ ? .75f : .25f, 0, 1, &rect);
+    }
     const auto move = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
       const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                                            .Transition = {resource, 0, from, to}};
       list->ResourceBarrier(1, &barrier);
     };
     move(color_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ);
-    move(motion_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ);
-    move(depth_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, READ);
+    // The initialized static scene stays in the actual READ state across Execute/Present.
+    if (!sample.read_only) {
+      move(motion_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ);
+      move(depth_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, READ);
+    }
     list->SetDescriptorHeaps(1, views_.GetAddressOf());
     list->SetComputeRootSignature(root_.Get());
     list->SetComputeRootConstantBufferView(1, constants->GetGPUVirtualAddress());
@@ -450,15 +511,27 @@ class EmbeddedFsr2 {
     pixel(accumulated, READ, 0, 16, 16, RGBA);
     pixel(back, D3D12_RESOURCE_STATE_COPY_DEST, BLOCK, 16, 16, output_format_);
     pixel(dilated_.Get(), WRITE, 2 * BLOCK, 0, 0, XY);
-    if (snorm_ || sample.reset_probe) {
+    if (snorm_ || sample.reset_probe || retain_fields_ || alias_probe_) {
       pixel(dilated_.Get(), WRITE, 3 * BLOCK, box.left + 1, box.top + 1, XY);
     }
     if (known_depth_) pixel(dilated_.Get(), WRITE, 4 * BLOCK, 1, 0, XY);
     if (sample.reset_probe) pixel(dilated_.Get(), WRITE, 5 * BLOCK, 2, 0, XY);
     move(dilated_.Get(), WRITE, READ);
     move(color_.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    move(motion_.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    move(depth_.Get(), READ, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    if (!retain_fields_) {
+      move(motion_.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      move(depth_.Get(), READ, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    }
+    fields_initialized_ = true;
+    // The produced color and its depth are unrelated to the incoming allocation.
+    // Actually activate and clear the new RT after FSR, rather than merely
+    // calling the observer with synthetic resource identities.
+    if (alias_probe_) {
+      const D3D12_RESOURCE_BARRIER alias{.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                                         .Aliasing = {nullptr, alias_target_.Get()}};
+      list->ResourceBarrier(1, &alias);
+      list->ClearRenderTargetView(alias_rtv_, still, 0, nullptr);
+    }
     ++generation_frame_;
     sample.pending = true;
   }

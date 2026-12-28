@@ -14,7 +14,7 @@ if ($errors.Count) { throw $errors[0] }
 $body = @($ast.ParamBlock.Extent.Text) + @(
     '$legacy = Get-LegacyPipelinePlan'
     '$sourceApi = if ($legacy) { $LegacyApi } else { $Api }'
-    '$plan = Get-PipelineDisplayPlan -BridgeSource -FixtureApi $sourceApi -ResetWidth $ExclusiveWidth -ResetHeight $ExclusiveHeight -Cds $WglCdsProbe'
+    '$plan = Get-PipelineDisplayPlan -BridgeSource -FixtureApi $sourceApi -ResetWidth $ExclusiveWidth -ResetHeight $ExclusiveHeight -Cds $WglCdsProbe -ReceiptProbe $Fsr2ReceiptProbe'
     'if ($observations) { Save-PipelineDisplayEvidence $observations $OutputDirectory }'
     '$plan')
 $inspect = [scriptblock]::Create(($body -join [Environment]::NewLine))
@@ -192,6 +192,19 @@ try {
         $rejected = $false
         try { Assert-PipelineFsr2Probes $source 0 $direction } catch { $rejected = $true }
         if (!$rejected) { throw 'Accepted incorrect FSR2 depth pixel.' }
+    }
+    foreach ($receipt in 'ReadOnly','Disjoint','Overlap') {
+        $plan = & $inspect -OutputDirectory $directory -Api dx12 -EmbeddedFsr2 -Fsr2DepthDirection Forward -Fsr2ReceiptProbe $receipt
+        if (($plan.arguments -join ' ') -cne " --fsr2-depth-direction forward --fsr2-receipt-probe $($receipt.ToLowerInvariant())".Trim()) {
+            throw 'Missing FSR2 receipt fixture option.'
+        }
+        $readOnly = $receipt -eq 'ReadOnly'
+        $offset = if ($receipt -eq 'Disjoint') {65536} else {0}
+        $probe = @{event='fsr2_receipt_sample';frame=1;read_only=[int]$readOnly;alias=[int](!$readOnly);allocation_bytes=65536;after_offset=$offset;motion_x=0;motion_y=0}
+        $source = @(@{event='started';fsr2_receipt_probe=$receipt.ToLowerInvariant();fsr2_depth_direction='forward'},
+                    $probe, @{event='fsr2_depth_sample';frame=0;distant=1;near=.25},
+                    @{event='finished';frames=8;fsr2_depth_frames=8;fsr2_receipt_frames=8;fsr2_read_only_frames=$(if ($readOnly) {7} else {0});fsr2_alias_frames=$(if ($readOnly) {0} else {8})})
+        Assert-PipelineFsr2Probes $source 0 Forward $receipt
     }
     $reset = @(@{event='started';fsr2_cut_at=5},
                @{event='scene_cut';frame=5;present_qpc=11;return_qpc=12},

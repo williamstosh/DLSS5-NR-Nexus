@@ -39,6 +39,7 @@ param(
     [ValidateRange(1,1000000)][int]$SceneCutAt,
     [switch]$EmbeddedFsr2,
     [ValidateSet('Unknown','Forward','Reversed')][string]$Fsr2DepthDirection,
+    [ValidateSet('ReadOnly','Disjoint','Overlap')][string]$Fsr2ReceiptProbe,
     [switch]$SceneMotionSnorm,
     [switch]$DepthCamera,
     [switch]$MappedDepthCamera,
@@ -108,7 +109,7 @@ if ($IdleProbe -and ($sourceApi -ne 'dx11' -or !$ModeProbe -or !$DevControl -or 
         $legacy -or $MetadataChangeAt -or $MetadataClearAt -or $Seconds -lt 10 -or $Seconds -gt 120)) {
     throw 'IdleProbe requires a stable DX11 ModeProbe window with DEV diagnostics, 10-120 seconds and no other capture.'
 }
-$displayPlan = Get-PipelineDisplayPlan -BridgeSource -FixtureApi $sourceApi -ResetWidth $ExclusiveWidth -ResetHeight $ExclusiveHeight -Cds $WglCdsProbe
+$displayPlan = Get-PipelineDisplayPlan -BridgeSource -FixtureApi $sourceApi -ResetWidth $ExclusiveWidth -ResetHeight $ExclusiveHeight -Cds $WglCdsProbe -ReceiptProbe $Fsr2ReceiptProbe
 if ($Seconds -gt 120 -and ($Exclusive -or $ExclusiveAt -or $WglCdsProbe -or $VkFse -eq 'application')) {
     throw 'Long memory trials cannot request exclusive mode or a desktop mode change.'
 }
@@ -390,6 +391,7 @@ try {
     if ($DevDepthDX10) { $request.dev_depth_dx10 = 'cpu' }
     if ($SourceDepthDX11) { $request.source_depth_dx11 = $SourceDepthDX11 }
     if ($EmbeddedFsr2) { $request.embedded_fsr2 = $true }
+    if ($Fsr2ReceiptProbe) { $request.fsr2_receipt_probe = $Fsr2ReceiptProbe.ToLowerInvariant() }
     if ($SceneFields) { $request.scene_fields = Get-PipelineSceneName $sourceApi }
     if ($SceneFields -and $sourceApi -in 'dx10','dx10.1') { $request.scene_motion_format = 'R32G32_FLOAT' }
     if ($SceneMotionSnorm) { $request.scene_motion_format = 'R16G16B16A16_SNORM' }
@@ -457,7 +459,7 @@ try {
             $ResizeAt $ResizeRestoreAt $UseStartupResizeStyle.IsPresent
     }
     if ($EmbeddedFsr2) {
-        Assert-PipelineFsr2Probes $events $SceneCutAt $Fsr2DepthDirection
+        Assert-PipelineFsr2Probes $events $SceneCutAt $Fsr2DepthDirection $Fsr2ReceiptProbe
         $last = $events[-1]
         if (!$started.embedded_fsr2 -or $last.event -ne 'finished' -or !$last.fsr2_frames -or
             $last.fsr2_frames -ne $last.frames -or $last.fsr2_original -ne $last.frames -or $last.fsr2_changed) {
