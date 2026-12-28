@@ -29,6 +29,8 @@ VkResult VKAPI_CALL LoaderData(VkDevice device, void* child) {
 template <typename T>
 T Make() { return std::bit_cast<T>(++next); }
 
+#include "vulkan_wsi_depth_resolve.hpp"
+
 VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t* index) {
   *index = 1;
   return VK_SUCCESS;
@@ -39,10 +41,7 @@ VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice, VkSwapchainKHR, uint64_t, VkSe
     *out = Make<Vk##name>(); \
     return VK_SUCCESS; \
   }
-MOCK_CREATE(Image)
-MOCK_CREATE(ImageView)
 MOCK_CREATE(RenderPass)
-MOCK_CREATE(Framebuffer)
 MOCK_CREATE(Buffer)
 MOCK_CREATE(Fence)
 #undef MOCK_CREATE
@@ -86,7 +85,10 @@ VkResult VKAPI_CALL AllocateCommandBuffers(VkDevice, const VkCommandBufferAlloca
 }
 VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; }
 VkResult VKAPI_CALL ResetCommandBuffer(VkCommandBuffer, VkCommandBufferResetFlags) { return VK_SUCCESS; }
-void VKAPI_CALL CmdBeginRenderPass(VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents) { ended = false; }
+void VKAPI_CALL CmdBeginRenderPass(VkCommandBuffer, const VkRenderPassBeginInfo* info, VkSubpassContents) {
+  MsaaBegin(info);
+  ended = false;
+}
 void VKAPI_CALL CmdDraw(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) {}
 uint32_t cleared_inside = 0, cleared_image = 0;
 void VKAPI_CALL CmdClearAttachments(VkCommandBuffer command, uint32_t count, const VkClearAttachment* attachments,
@@ -100,7 +102,10 @@ void VKAPI_CALL CmdClearDepthStencilImage(VkCommandBuffer command, VkImage image
   valid &= command == cmd && ended && image && state == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && value && count == 1 && ranges;
   ++cleared_image;
 }
-void VKAPI_CALL CmdEndRenderPass(VkCommandBuffer) { ended = true; }
+void VKAPI_CALL CmdEndRenderPass(VkCommandBuffer) {
+  MsaaEnd();
+  ended = true;
+}
 void VKAPI_CALL CmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
     uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t count, const VkImageMemoryBarrier* image) {
   if (!count && !image) return;
@@ -117,7 +122,7 @@ void VKAPI_CALL CmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipe
   valid &= image->subresourceRange.aspectMask == joint;
   if (image->oldLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && image->newLayout == layout) ++restores;
 }
-void VKAPI_CALL CmdCopyImageToBuffer(VkCommandBuffer, VkImage, VkImageLayout source, VkBuffer, uint32_t count,
+void VKAPI_CALL CmdCopyImageToBuffer(VkCommandBuffer, VkImage image, VkImageLayout source, VkBuffer, uint32_t count,
                                        const VkBufferImageCopy* region) {
   valid &= ended && source == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && count == 1;
   if (region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
@@ -128,6 +133,7 @@ void VKAPI_CALL CmdCopyImageToBuffer(VkCommandBuffer, VkImage, VkImageLayout sou
     return;
   }
   valid &= region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && region->bufferRowLength == 1920;
+  if (MsaaCopy(image)) return;
   ++copies;
 }
 VkResult VKAPI_CALL QueueSubmit(VkQueue, uint32_t count, const VkSubmitInfo* info, VkFence fence) {
@@ -156,13 +162,11 @@ VkResult VKAPI_CALL QueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2* info, V
 }
 
 PFN_vkVoidFunction Resolve(const char* name) {
+  if (const auto msaa = ResolveMsaa(name)) return msaa;
 #define ENTRY_MOCK(fn) if (!std::strcmp(name, "vk" #fn)) return std::bit_cast<PFN_vkVoidFunction>(&fn)
   ENTRY_MOCK(GetPhysicalDeviceMemoryProperties);
   ENTRY_MOCK(AcquireNextImageKHR);
-  ENTRY_MOCK(CreateImage);
-  ENTRY_MOCK(CreateImageView);
   ENTRY_MOCK(CreateRenderPass);
-  ENTRY_MOCK(CreateFramebuffer);
   ENTRY_MOCK(CreateBuffer);
   ENTRY_MOCK(CreateFence);
   ENTRY_MOCK(ResetFences);
@@ -317,6 +321,7 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   DEPTH_D(CreateImageView)(device1, &multi_named, nullptr, &multi_view);
   auto multi_attachment = desc;
   multi_attachment.samples = multi.samples;
+  multi_attachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
   auto multi_info = render;
   multi_info.pAttachments = &multi_attachment;
   VkRenderPass multi_pass{};
@@ -339,7 +344,7 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   Check(query(&probe.request, sizeof(probe)) && probe.peak.samples == 4 && probe.peak.usage == multi.usage
             && probe.peak.draws == 256 && probe.peak.covered == 256 && probe.peak.before == 256 && !probe.peak.eligible
             && probe.peak.direction == 1 && probe.peak.clears == 1 && !seal().lease && copies == 1,
-        "MSAA depth without transfer source is recorded only in diagnostics");
+        "discarded MSAA depth is recorded only in diagnostics");
 #endif
   record();
   execute(peer);
@@ -679,6 +684,77 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   Check(!seal_scene(false, true).motion.lease, "failed submission cannot publish motion");
   submitted = VK_SUCCESS;
   Check(valid && motion_copies == motion_restores, "motion uses a color barrier, crop and declared final layout");
+  seal(false);
+  Check(!seal().lease, "arm before MSAA depth");
+  auto ms_image = create;
+  ms_image.samples = VK_SAMPLE_COUNT_4_BIT;
+  // The explicit KHR case carries the observed transfer and sampling flags.
+  // Core 1.2 also exercises a game image with no transfer permission.
+  if (expected_extensions == 3) ms_image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+  else ms_image.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+  DEPTH_D(CreateImage)(device1, &ms_image, nullptr, &msaa_source);
+  auto ms_named = named;
+  ms_named.image = msaa_source;
+  VkImageView ms_view{};
+  DEPTH_D(CreateImageView)(device1, &ms_named, nullptr, &ms_view);
+  auto ms_attachment = desc;
+  ms_attachment.samples = ms_image.samples;
+  ms_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+  ms_attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+  auto ms_render = render;
+  ms_render.pAttachments = &ms_attachment;
+  VkRenderPass ms_pass{};
+  DEPTH_D(CreateRenderPass)(device1, &ms_render, nullptr, &ms_pass);
+  auto ms_framebuffer = framebuffer;
+  ms_framebuffer.renderPass = ms_pass;
+  ms_framebuffer.pAttachments = &ms_view;
+  VkFramebuffer ms_fb{};
+  DEPTH_D(CreateFramebuffer)(device1, &ms_framebuffer, nullptr, &ms_fb);
+  const auto ms_frame = [&](VkQueue queue = queue1, VkCommandBufferUsageFlags flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+    const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
+    DEPTH_D(BeginCommandBuffer)(command, &begin);
+    const VkClearValue clear{.depthStencil = {1.f, 42}};
+    const VkRenderPassBeginInfo start{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = ms_pass, .framebuffer = ms_fb, .renderArea = full, .clearValueCount = 1, .pClearValues = &clear};
+    DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
+    for (unsigned i = 0; i < 128; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+    DEPTH_D(CmdEndRenderPass)(command);
+    DEPTH_D(EndCommandBuffer)(command);
+    execute(queue);
+    acquire(chain);
+    return seal();
+  };
+  const auto direct_copies = copies;
+  Check(!ms_frame().lease && !resolves, "learn prior to any private depth resolve");
+  fail_resolve = true;
+  Check(!ms_frame().lease && !resolves && copies == direct_copies, "failed setup never copies a multisampled image");
+  fail_resolve = false;
+  const auto first_msaa = ms_frame();
+  Check(first_msaa.lease && !first_msaa.reversed && first_msaa.format == storage && first_msaa.row_bytes == 1920 * 4
+            && resolves == 1 && msaa_copies == 1 && valid, "recover with a private single-sample depth copy");
+  release_snapshot(first_msaa);
+  const auto created_images = resolve_images, created_fbs = resolve_framebuffers;
+  const auto reused = ms_frame();
+  Check(reused.lease && reused.buffer == first_msaa.buffer && resolve_images == created_images && resolve_framebuffers == created_fbs,
+        "retired source recording and lease allow the same resolve slot to be reused");
+  release_snapshot(reused);
+  Check(!ms_frame(peer).lease, "foreign queue cannot publish resolved depth");
+  submitted = VK_ERROR_OUT_OF_HOST_MEMORY;
+  Check(!ms_frame().lease, "failed submission cannot publish resolved depth");
+  submitted = VK_SUCCESS;
+  select_family(1);
+  const auto previous_seals = extra;
+  const auto leased = ms_frame(queue1, 0);
+  Check(leased.lease && leased.buffer == std::bit_cast<uint64_t>(frozen_plane) && extra == previous_seals + 1
+            && valid && resolves == msaa_copies && copies == direct_copies, "mutable MSAA work still uses the submit seal");
+  DEPTH_D(ResetCommandBuffer)(command, 0);
+  DEPTH_D(DestroyFramebuffer)(device1, ms_fb, nullptr);
+  DEPTH_D(DestroyRenderPass)(device1, ms_pass, nullptr);
+  DEPTH_D(DestroyImageView)(device1, ms_view, nullptr);
+  DEPTH_D(DestroyImage)(device1, msaa_source, nullptr);
+  Check(valid && source_released && msaa_framebuffers.empty() && !msaa_images.empty(),
+        "only bindings to the source retire before destruction, independently of the reader");
+  release_snapshot(leased);
   DEPTH_D(DestroyCommandPool)(device1, pool, nullptr);
   seal(false);
 #undef DEPTH_D

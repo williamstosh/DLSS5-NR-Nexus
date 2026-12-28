@@ -6,10 +6,13 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan_test_api_stubs.hpp>
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 #include <tuple>
 
 #include "../../bridge/vk_fullscreen.hpp"
@@ -38,6 +41,7 @@ VkDevice device1 = reinterpret_cast<VkDevice>(&device_key);
 VkDevice device2 = reinterpret_cast<VkDevice>(&other_key);
 VkQueue queue1 = reinterpret_cast<VkQueue>(&queue_key);
 VkDevice output_device = device1;
+uint32_t expected_extensions = 0;
 VkLayerInstanceLink instance_tail{};
 VkLayerDeviceLink device_tail{};
 const HWND WINDOW = static_cast<HWND>(ULongToHandle(123));
@@ -84,7 +88,7 @@ VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDeviceCreateInfo*
                                  const VkAllocationCallbacks*, VkDevice* out) {
   Check(gpu == physical && static_cast<const VkLayerDeviceCreateInfo*>(info->pNext)->u.pLayerInfo == &device_tail,
         "device link");
-  Check(info->enabledExtensionCount == 3, "do not force extra extensions");
+  Check(info->enabledExtensionCount == expected_extensions, "do not force extra extensions");
   *out = output_device;
   return VK_SUCCESS;
 }
@@ -203,7 +207,9 @@ void Exercise(HMODULE module, bool mock_window) {
   VkLayerInstanceLink link{&instance_tail, NextInstance, NextInstance};
   VkLayerInstanceCreateInfo il{.sType = VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO, .function = VK_LAYER_LINK_INFO};
   il.u.pLayerInfo = &link;
-  const VkInstanceCreateInfo ii{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pNext = &il};
+  const VkApplicationInfo app{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .apiVersion = mock_window ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1};
+  const VkInstanceCreateInfo ii{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pNext = &il, .pApplicationInfo = &app};
   VkInstance current{};
   Check(std::bit_cast<PFN_vkCreateInstance>(gi(nullptr, "vkCreateInstance"))(&ii, nullptr, &current) == VK_SUCCESS,
         "instance create");
@@ -211,7 +217,9 @@ void Exercise(HMODULE module, bool mock_window) {
 #define I(fn) std::bit_cast<PFN_vk##fn>(gi(instance, "vk" #fn))
 #define D(fn) std::bit_cast<PFN_vk##fn>(gd(device1, "vk" #fn))
   const char* extensions[]{VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME,
-                           VK_EXT_HDR_METADATA_EXTENSION_NAME};
+                           VK_EXT_HDR_METADATA_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
+                           VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME};
+  expected_extensions = mock_window ? 3u : 5u;
   for (auto device : {device1, device2}) {
     output_device = device;
     VkLayerDeviceLink next{&device_tail, NextInstance, NextDevice};
@@ -228,7 +236,7 @@ void Exercise(HMODULE module, bool mock_window) {
         {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT,
          .queueFamilyIndex = 2, .queueCount = 1, .pQueuePriorities = priorities}};
     VkDeviceCreateInfo di{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &dl,
-                          .queueCreateInfoCount = 4, .pQueueCreateInfos = families, .enabledExtensionCount = 3,
+                          .queueCreateInfoCount = 4, .pQueueCreateInfos = families, .enabledExtensionCount = expected_extensions,
                           .ppEnabledExtensionNames = extensions};
     VkDevice created{};
     Check(I(CreateDevice)(physical, &di, nullptr, &created) == VK_SUCCESS && created == device, "device create");
@@ -390,6 +398,9 @@ void Exercise(HMODULE module, bool mock_window) {
   Check(!Fse::Read(&chain).available, "retired");
   D(DestroyDevice)(device2, nullptr);
   D(DestroyDevice)(device1, nullptr);
+  Check(depth_mock::valid && depth_mock::msaa_images.empty() && depth_mock::msaa_views.empty()
+            && depth_mock::msaa_framebuffers.empty() && depth_mock::msaa_passes.empty(),
+        "all private resolve objects retire with the device");
   I(DestroySurfaceKHR)(instance, surface, nullptr);
   I(DestroyInstance)(instance, nullptr);
   Check(destroyed == 7 && !Fse::SetPolicy(&chain.owner, true, 1), "lifetime cleanup");

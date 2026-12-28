@@ -42,6 +42,8 @@ struct Instance {
   VkInstance native{};
   PFN_vkGetInstanceProcAddr gipa{};
   PFN_GetPhysicalDeviceProcAddr gppa{};
+  uint32_t api_version = VK_API_VERSION_1_0;
+  PFN_vkGetPhysicalDeviceProperties2 properties{};
   PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR capabilities{};
   std::unordered_map<Handle, HWND> windows;
 };
@@ -55,8 +57,8 @@ struct Swapchain {
   VkHdrMetadataEXT metadata{};
 };
 
-// Included inside the existing WSI device dispatcher. Forward to the next
-// layer first: only successful calls and actually ended passes are evidence.
+// Only successful calls and actually ended passes are evidence. A private
+// framebuffer referencing an application's image must be released before it.
 #define NR_DEPTH_ENTRIES(X) \
   X(CreateImage, ImageCreated) X(DestroyImage, ImageDestroyed) \
   X(CreateImageView, ViewCreated) X(DestroyImageView, ViewDestroyed) \
@@ -154,6 +156,13 @@ Device& DepthDevice(T handle) {
   return *current;
 }
 
+// Match the dispatch entry itself. Several non-dispatchable handles are
+// the same integer type on Win32 and therefore share a function signature.
+template <auto Entry>
+inline constexpr bool release_before_dispatch = false;
+template <>
+inline constexpr bool release_before_dispatch<&DepthDispatch::DestroyImage> = true;
+
 template <typename Signature, auto Entry, auto Event>
 struct DepthHook;
 
@@ -161,7 +170,7 @@ template <auto Entry, auto Event, typename R, typename T, typename... Args>
 struct DepthHook<R(VKAPI_PTR*)(T, Args...), Entry, Event> {
   static R VKAPI_CALL Invoke(T object, Args... args) {
     auto& device = DepthDevice(object);
-    [[maybe_unused]] const auto after = [&] {
+    [[maybe_unused]] const auto notify = [&] {
       if (!device.depth.attached.load(std::memory_order_acquire)) return;
       if constexpr (!std::is_same_v<T, VkQueue>) {
         try { Event(device.depth, object, args...); } catch (...) {}
@@ -170,11 +179,12 @@ struct DepthHook<R(VKAPI_PTR*)(T, Args...), Entry, Event> {
     if constexpr (std::is_same_v<T, VkQueue>) {
       return device.depth.Submit(object, args..., device.dispatch.*Entry);
     } else if constexpr (std::is_void_v<R>) {
+      if constexpr (release_before_dispatch<Entry>) notify();
       (device.dispatch.*Entry)(object, args...);
-      after();
+      if constexpr (!release_before_dispatch<Entry>) notify();
     } else {
       const auto result = (device.dispatch.*Entry)(object, args...);
-      if (result == VK_SUCCESS) after();
+      if (result == VK_SUCCESS) notify();
       return result;
     }
   }
@@ -219,6 +229,14 @@ VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info, const VkAll
     state->native = *out;
     state->gipa = gipa;
     state->gppa = gppa;
+    if (info->pApplicationInfo && info->pApplicationInfo->apiVersion)
+      state->api_version = info->pApplicationInfo->apiVersion;
+    if (state->api_version >= VK_API_VERSION_1_1)
+      state->properties = std::bit_cast<PFN_vkGetPhysicalDeviceProperties2>(gipa(*out, "vkGetPhysicalDeviceProperties2"));
+    for (uint32_t i = 0; !state->properties && i < info->enabledExtensionCount; ++i) {
+      if (!std::strcmp(info->ppEnabledExtensionNames[i], VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
+        state->properties = std::bit_cast<PFN_vkGetPhysicalDeviceProperties2>(gipa(*out, "vkGetPhysicalDeviceProperties2KHR"));
+    }
     state->capabilities = std::bit_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
         gipa(*out, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
     std::lock_guard lock(registry);
@@ -288,7 +306,8 @@ VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkDeviceCreate
     state->gdpa = gdpa;
     state->dispatch.Load(*out, gdpa);
     state->depth.Bind(*out, physical, *info, gdpa, std::bit_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
-        gipa(parent->native, "vkGetPhysicalDeviceMemoryProperties")));
+        gipa(parent->native, "vkGetPhysicalDeviceMemoryProperties")), parent->properties, parent->api_version,
+        std::bit_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(gipa(parent->native, "vkGetPhysicalDeviceImageFormatProperties")));
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
       const auto* name = info->ppEnabledExtensionNames[i];
       state->fse |= std::strcmp(name, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME) == 0;

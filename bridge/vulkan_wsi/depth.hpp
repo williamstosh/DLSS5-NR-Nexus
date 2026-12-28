@@ -4,6 +4,7 @@
 #include "../../temporal/vk_attachment_depth.hpp"
 #include "../../temporal/vk_native_render_pass_depth.hpp"
 #include "contract.hpp"
+#include "depth_resolve.hpp"
 
 #include <array>
 #include <atomic>
@@ -27,6 +28,7 @@ class DepthSource {
     uint64_t key;
     VkFormat format;
     VkExtent3D extent;
+    VkSampleCountFlagBits samples;
   };
   struct View {
     VkImage image;
@@ -51,6 +53,8 @@ class DepthSource {
     VkImageAspectFlags aspects{};
     VkOffset2D origin{};
     uint64_t frame = 0;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkExtent2D image_extent{};
 #if defined(NR_NEXUS_DEV_CONTROL)
     bool before = false;
     uint32_t before_draws = 0;
@@ -61,6 +65,7 @@ class DepthSource {
     VkBuffer buffer{};
     VkDeviceSize bytes = 0;
     uint64_t lease = 0;
+    DepthResolve::Slot resolve{};
   };
   struct Observation {
     scene::AttachmentDepthUse use;
@@ -175,6 +180,7 @@ class DepthSource {
   std::vector<uint32_t> families_, multi_queue_;
   PFN_vkGetDeviceProcAddr gdpa_{};
   PFN_vkGetPhysicalDeviceMemoryProperties memory_{};
+  DepthResolve resolver_;
   // The recording owns the destination through resets and replays. A
   // separate lease protects an input still used by the source export slot.
   std::array<std::shared_ptr<Plane>, 8> planes_;
@@ -184,7 +190,8 @@ class DepthSource {
   template <typename T>
   T Proc(const char* name) const { return std::bit_cast<T>(gdpa_(device_, name)); }
 
-  void Free(Plane& p) const {
+  void Free(Plane& p) {
+    resolver_.Release(p.resolve);
     if (p.buffer) Proc<PFN_vkDestroyBuffer>("vkDestroyBuffer")(device_, p.buffer, nullptr);
     if (p.memory) Proc<PFN_vkFreeMemory>("vkFreeMemory")(device_, p.memory, nullptr);
     p = {};
@@ -247,6 +254,16 @@ class DepthSource {
     const auto required = uint64_t{observation.pitch} * size.height;
     observation.plane = Reserve(required, observation.motion);
     if (!observation.plane) return;
+    auto source = pass.image;
+    const bool multisampled = pass.samples != VK_SAMPLE_COUNT_1_BIT;
+    if (multisampled) {
+      source = resolver_.Record(observation.plane->resolve, command, source, pass.format, pass.samples, pass.layout,
+                                pass.image_extent, {pass.origin, size});
+      if (!source) {
+        observation.plane.reset();
+        return;
+      }
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (!observation.motion) ++stats_.snapshots;
 #endif
@@ -262,18 +279,21 @@ class DepthSource {
         .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .buffer = buffer, .size = required};
+    // The resolve pass has already restored the game image and made its
+    // private single-sample output available for this transfer.
+    const uint32_t transitions = multisampled ? 0u : 1u;
     barrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0, 0, nullptr, 1, &data, 1, &image);
+            0, 0, nullptr, 1, &data, transitions, transitions ? &image : nullptr);
     const VkImageAspectFlags aspect = observation.motion ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
     const VkBufferImageCopy region{.bufferRowLength = observation.pitch / bytes,
         .imageSubresource = {aspect, 0, 0, 1},
         .imageOffset = {pass.origin.x, pass.origin.y, 0}, .imageExtent = {size.width, size.height, 1}};
-    copy(command, pass.image, image.newLayout, buffer, 1, &region);
+    copy(command, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
     std::swap(image.oldLayout, image.newLayout);
     std::swap(image.srcAccessMask, image.dstAccessMask);
     std::swap(data.srcAccessMask, data.dstAccessMask);
     barrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            0, 0, nullptr, 1, &data, 1, &image);
+            0, 0, nullptr, 1, &data, transitions, transitions ? &image : nullptr);
   }
 
 #include "depth_seal.hpp"
@@ -312,7 +332,8 @@ class DepthSource {
   std::atomic_bool attached{false};
 
   void Bind(VkDevice device, VkPhysicalDevice physical, const VkDeviceCreateInfo& info, PFN_vkGetDeviceProcAddr proc,
-            PFN_vkGetPhysicalDeviceMemoryProperties memory) {
+            PFN_vkGetPhysicalDeviceMemoryProperties memory, PFN_vkGetPhysicalDeviceProperties2 properties,
+            uint32_t api_version, PFN_vkGetPhysicalDeviceImageFormatProperties image_formats) {
     device_ = device;
     physical_ = physical;
     gdpa_ = proc;
@@ -333,6 +354,7 @@ class DepthSource {
         if (seen || info.pQueueCreateInfos[i].queueCount > 1) multi_queue_.push_back(family);
       }
       memory_ = memory;
+      resolver_.Bind(device, physical, proc, memory, properties, api_version, info, families_, image_formats);
     } catch (...) { memory_ = nullptr; }
   }
 
@@ -533,16 +555,23 @@ class DepthSource {
     }
 #endif
     if (info->imageType != VK_IMAGE_TYPE_2D || info->arrayLayers != 1 || info->mipLevels != 1
-        || info->samples != VK_SAMPLE_COUNT_1_BIT || !(info->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
         || (info->flags & VK_IMAGE_CREATE_PROTECTED_BIT)) return;
-    const bool depth = scene::NativeDepthPassFormat(info->format) && (info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
-    const bool motion = motion_policy::VelocityRank(info->format) && (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+    const bool direct = info->samples == VK_SAMPLE_COUNT_1_BIT && (info->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    // A separate pass loads the stored attachment. Only its private 1x
+    // destination needs TRANSFER_SRC. No custom sample locations are replayed.
+    const bool resolve = info->samples != VK_SAMPLE_COUNT_1_BIT && resolver_.Supported()
+        && !(info->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)
+        && !(info->flags & (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT
+                            | VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT | VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT));
+    const bool depth = (direct || resolve) && scene::NativeDepthPassFormat(info->format)
+        && (info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    const bool motion = direct && motion_policy::VelocityRank(info->format) && (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
         && !(info->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)
         && !(info->flags & (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT));
     if (!depth && !motion) return;
     std::lock_guard lock(mutex_);
     auto& images = (depth ? images_ : motion_images_);
-    images.insert_or_assign(*image, Image{next_id_.fetch_add(1, std::memory_order_relaxed), info->format, info->extent});
+    images.insert_or_assign(*image, Image{next_id_.fetch_add(1, std::memory_order_relaxed), info->format, info->extent, info->samples});
   }
 
   void ImageDestroyed(VkDevice, VkImage image, const VkAllocationCallbacks*) {
@@ -551,7 +580,14 @@ class DepthSource {
     trace_images_.erase(image);
 #endif
     auto previous = images_.extract(image);
-    if (previous) census_.Forget(previous.mapped().key);
+    if (previous) {
+      if (previous.mapped().samples != VK_SAMPLE_COUNT_1_BIT) {
+        for (const auto& plane : planes_) {
+          if (plane) resolver_.Forget(plane->resolve, image);
+        }
+      }
+      census_.Forget(previous.mapped().key);
+    }
     if (const auto motion = motion_images_.extract(image)) {
       const auto key = motion.mapped().key;
       motion_plans_.erase(key);
@@ -610,7 +646,7 @@ class DepthSource {
     }
 #endif
     const bool depth = declared.size() == 1 && declared.front().writable && !declared.front().separate_stencil
-        && declared.front().samples == VK_SAMPLE_COUNT_1_BIT;
+        && (declared.front().samples == VK_SAMPLE_COUNT_1_BIT || resolver_.Supported());
     // Adapted from MFG Unlocker vulkan_observer.cpp, ReadPass and Present
     // (Copyright (c) 2026 Michael Robles, MIT). An attachment is only a
     // candidate. The picture audit must establish its encoding and direction.
@@ -822,7 +858,7 @@ class DepthSource {
     if (view == views_.end() || view->second.format != a.format) return;
     const auto& v = view->second;
     const auto resource = images_.find(v.image);
-    if (resource == images_.end() || resource->second.format != a.format) return;
+    if (resource == images_.end() || resource->second.format != a.format || resource->second.samples != a.samples) return;
     const auto& image = resource->second;
     if (area.offset.x < 0 || area.offset.y < 0
         || uint64_t(area.offset.x) + area.extent.width > image.extent.width
@@ -833,6 +869,7 @@ class DepthSource {
     if (!scene::AttachmentDepthLayout(a.format, a.final_layout, aspects)) return;
     pass = {.use = {.key = image.key, .extent = area.extent}, .image = v.image, .format = a.format,
         .layout = a.final_layout, .aspects = aspects, .origin = area.offset, .frame = interval,
+        .samples = image.samples, .image_extent = {image.extent.width, image.extent.height},
 #if defined(NR_NEXUS_DEV_CONTROL)
         .before = pass.before,
 #endif

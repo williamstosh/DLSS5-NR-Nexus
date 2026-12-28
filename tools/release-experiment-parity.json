@@ -779,6 +779,8 @@
         ["bridge/depth_send_dx12.hpp", "const auto bytes = reversed ? __bridge_depth : __bridge_sr_depth;"],
         ["bridge/frontend.cpp", "const auto scene = bridge::depth_vk::SealScene(queue, chain,"],
         ["bridge/vulkan_wsi/depth.hpp", "Snapshot(command, input, observed)"],
+        ["bridge/vulkan_wsi/depth.hpp", "source = resolver_.Record(observation.plane->resolve, command, source,"],
+        ["bridge/vulkan_wsi/depth_resolve.hpp", ".depthResolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,"],
         ["bridge/vulkan.hpp", "const auto target = sink->Motion12(slot, format);"],
         ["bridge/carrier.cpp", "decoded = audit.Record(device.Get(), copy.list.Get(), input.texture.Get(), candidate.Get(), raw.key,"],
         ["bridge/scene_audit_dx12.hpp", "policy::DecodeOf(hypotheses_[audit_.Best()], width, height)"],
