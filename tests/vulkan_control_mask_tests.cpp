@@ -3862,6 +3862,20 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         window->module = std::make_shared<renodx::addons::dlss5::temporal_backend::client::Module>();
         window->dlaa_device = renodx::addons::dlss5::temporal::vulkan::DlaaDeviceAvailability::READY;
         window->dlaa_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        // Both outputs acquired an image. Only one can hot-enable SR, but
+        // that capability says nothing about who owns an SDK intermediate.
+        ++transferred.acquire_id;
+        ++second->images.front().acquire_id;
+        addon::vk::present_windows.windows.emplace(other_chain, second);
+        sr::enabled = false;
+        begin_frame();
+        sr::ObserveUpstreamVk(fallback);
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        sr::enabled = true;
+        Check(!addon::vk::PresentDlaaBlock(*window, transferred) && !addon::vk::SubmittedGameSr(transferred)
+                  && !addon::vk::HasSubmittedSr(second->images.front()), "hot enable cannot claim an ambiguous SDK write");
+        addon::vk::present_windows.windows.erase(other_chain);
         for (const auto source : {sr::Source::NATIVE, sr::Source::FFX, sr::Source::XESS}) {
           ++transferred.acquire_id;
           Check(!addon::vk::PresentDlaaBlock(*window, transferred), "new acquisition releases the previous SR writer");
@@ -3943,7 +3957,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           addon::hooks_enabled = hooks;
           return finish;
         };
-        enum class FieldCase { PAIR, NO_SCALE, NO_MOTION, NO_DEPTH, BAD_JITTER, NOT_JITTERED, FG_ONLY };
+        enum class FieldCase { PAIR, NO_SCALE, NO_MOTION, NO_DEPTH, BAD_JITTER, NOT_JITTERED, FG_ONLY, TWO_OUTPUTS };
         struct SdkCase { bool success, intermediate, xess = false; FieldCase fields = FieldCase::PAIR; };
         addon::vk::PresentTexture padded(&device, {width + 8, height + 8}, format::r8g8b8a8_unorm, true);
         const auto prior_lite = addon::lite_automatic_requested.load();
@@ -3955,7 +3969,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
             SdkCase{false, true}, SdkCase{true, true}, SdkCase{true, true, false, FieldCase::NO_SCALE},
             SdkCase{true, true, false, FieldCase::NO_MOTION}, SdkCase{true, true, false, FieldCase::NO_DEPTH},
             SdkCase{true, true, false, FieldCase::BAD_JITTER}, SdkCase{true, true, false, FieldCase::NOT_JITTERED},
-            SdkCase{true, true, true}}) {
+            SdkCase{true, true, false, FieldCase::TWO_OUTPUTS}, SdkCase{true, true, true}}) {
           auto& sdk_output = intermediate ? output : target;
           if (xess) {
             const auto view = [](const sr::ResourceVk& sdk) {
@@ -3995,6 +4009,15 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           fallback.motion.layout = transfer_motion ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
           auto request = transfer_motion ? sr::provider_activity::IndependentInputsVk(fallback, inputs.runtime) : inputs;
           const bool fg_only = fields == FieldCase::FG_ONLY;
+          const bool two_outputs = fields == FieldCase::TWO_OUTPUTS;
+          if (two_outputs) {
+            second->module = std::make_shared<renodx::addons::dlss5::temporal_backend::client::Module>();
+            second->dlaa_device = window->dlaa_device;
+            second->dlaa_queue_flags = window->dlaa_queue_flags;
+            addon::vk::present_windows.windows.emplace(other_chain, second);
+            const auto nr = addon::vk::FindSrTarget(context.device, fallback.output.image, {width, height}, {.nr = true}, true, false);
+            Check(nr.owner == window && nr.copy_guides, "a hot-capable sibling cannot displace the only NGX guide reader");
+          }
           if (fg_only) {
             auto general = raw;
             general.depth.state = game_inputs::abi::ffx::kStateUnorderedAccess;
@@ -4136,7 +4159,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
                 context.command_buffer, fallback.motion.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &region);
             command_list.barrier(1, &motion.image, &copy_source, &sampled);
           }
-          if (fg_only || xess) {
+          if (fg_only || xess || two_outputs) {
             const auto& pair = record->guides;
             Check(pair.motion.buffer && pair.depth.buffer, "both declared layouts produced real copies");
             const VkMemoryBarrier visible{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -4153,7 +4176,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           vk_test::Require(context.DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(context.command_buffer),
                            "end original SDK copy");
           SubmitRecordedAndWait(context, true);
-          if (fg_only || xess) {
+          if (fg_only || xess || two_outputs) {
             const float expected[] = {.25f, -.5f, .25f};
             Check(std::memcmp(pixels, expected, sizeof(expected)) == 0,
                   "SDK-only layouts preserve actual motion and depth across recordings");
@@ -4167,9 +4190,14 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           const bool has_motion = success && fields != FieldCase::NO_SCALE && fields != FieldCase::NO_MOTION
               && fields != FieldCase::BAD_JITTER;
           const bool has_depth = success && fields != FieldCase::NO_DEPTH;
-          Check(exact == (success && !intermediate) && addon::vk::HasSubmittedSr(transferred) == success
+          Check(exact == (success && !intermediate) && addon::vk::HasSubmittedSr(transferred) == (success && !two_outputs)
                     && guides.HasMotion() == has_motion && (guides.depth.buffer != VK_NULL_HANDLE) == has_depth,
                 "a valid SDK field survives an unavailable or unusable sibling");
+          if (two_outputs) {
+            Check(!addon::vk::SubmittedGameSr(transferred) && !addon::vk::HasSubmittedSr(second->images.front()),
+                  "a single M/D reader does not establish SDK color ownership");
+            addon::vk::present_windows.windows.erase(other_chain);
+          }
           if (mixed_request) {
             Check(!exact && guides.HasMotion() && guides.depth.buffer
                       && !addon::vk::SubmittedMixedPrefix(transferred, configuration, 1),

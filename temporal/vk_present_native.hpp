@@ -235,6 +235,7 @@ struct PresentSrTarget {
   std::shared_ptr<PresentWindow> owner;
   PresentSlot* slot = nullptr;
   bool copy_guides = false;
+  bool ambiguous_output = false;
 };
 
 // A game SR call may write a private image. Present NR and FG can use
@@ -242,9 +243,9 @@ struct PresentSrTarget {
 inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D extent,
                                    const scene_feed::Demand& demand, bool observe_sr, bool mixed, bool lite = false) {
   std::shared_lock lock(present_windows.mutex);
-  PresentSrTarget target, acquired;
+  PresentSrTarget target, acquired, reader;
   const bool fg_only = demand.fg && !demand.nr && !mixed;
-  size_t matching_outputs = 0, acquired_outputs = 0;
+  size_t matching_outputs = 0, acquired_outputs = 0, acquired_readers = 0;
   for (const auto& [identity, window] : present_windows.windows) {
     if (window->device.device != device) continue;
     // A selected attachment has no output color and may be render-sized.
@@ -259,7 +260,7 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
     // A retired window can outlive its borrowed DXGI presenter. Inspect the
     // installed route while the registry still protects that presenter.
     const auto route = window->Output();
-    const bool observe = observe_sr && !route.video && (!color || PresentSrRequested() || window->SupportsPresentDlaa());
+    const bool observe = observe_sr && !route.video;
     const bool copy = ((demand.nr || mixed) && window->CanPresentNr()) || (demand.fg && route.fg);
     if (slot != window->images.end()) {
       if (!copy && !observe) return {};
@@ -269,21 +270,32 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
     const bool associated = (demand.fg && route.fg) || (route.dxgi && demand.nr && route.video)
         || (mixed && window->CanPresentNr()) || (demand.nr && window->nr_capable);
     if (observe || associated) target = {.owner = window, .copy_guides = associated};
-    // An idle swapchain cannot own this write. For an FG-only reader a
-    // second acquired output is ambiguous even if it has no FG proxy.
-    if ((!color || observe || fg_only || (copy && associated)) && present_windows.windows.size() > 1) {
+    // Hot-enable capability and guide demand do not identify the color
+    // destination. Count every acquired output of the matching size.
+    if (present_windows.windows.size() > 1) {
       std::shared_lock slots(window->native_guides_mutex);
       if (std::ranges::any_of(window->images, [](const auto& image) {
             return image.acquire_id && image.acquire_id != image.presented_acquire;
           })) {
         acquired = (observe || associated) ? target : PresentSrTarget{};
         ++acquired_outputs;
+        if (color && !fg_only && copy && associated) {
+          reader = acquired;
+          ++acquired_readers;
+        }
       }
     }
   }
   if (!target.slot && matching_outputs != 1) {
-    if (acquired_outputs != 1) return {};
-    target = acquired;
+    if (acquired_outputs == 1) {
+      target = acquired;
+    } else if (acquired_readers == 1) {
+      // Preserve the sole NR reader without claiming its sibling's SR.
+      target = reader;
+      target.ambiguous_output = true;
+    } else {
+      return {};
+    }
   }
   if (!target.owner || !target.owner->device.game_queue) return {};
   return target;
@@ -321,6 +333,7 @@ inline PresentNativeRecording* TrackSrWrite(const PresentSrTarget& target, resha
   record.api = api;
   record.acquire = slot->acquire_id;
   record.intermediate = !target.slot;
+  record.ambiguous_output = target.ambiguous_output;
   record.guides = {};
   record.mixed_configuration = 0;
   record.sr_success = success;

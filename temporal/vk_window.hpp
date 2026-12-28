@@ -102,6 +102,7 @@ struct PresentNativeRecording {
   std::shared_ptr<GuideSubmitProof> proof;
   uint64_t acquire = 0;
   bool intermediate = false;
+  bool ambiguous_output = false;
   // A source attempt is tracked even without successful NR. Counting only
   // completed prefixes would hide competing or incomplete SR producers.
   uint64_t mixed_configuration = 0;
@@ -121,6 +122,10 @@ struct PresentNativeRecording {
   bool SameOutput(const PresentNativeRecording& other) const noexcept {
     return prefix_color == other.prefix_color && game_sr.output_x == other.game_sr.output_x
         && game_sr.output_y == other.game_sr.output_y;
+  }
+
+  bool OwnsSr(VkImage image) const noexcept {
+    return sr_success && !ambiguous_output && (intermediate || prefix_color == image);
   }
 
   vulkan_backend::NativeGuides SubmittedGuides() const noexcept {
@@ -244,13 +249,12 @@ inline vulkan_backend::NativeGuides SubmittedPresentGuides(const PresentSlot& sl
 }
 
 // A submitted native or translated SR on this acquisition owns the upscale,
-// regardless of whether any of its guide images were readable. Intermediates
-// are registered only for one matching output and one acquired image.
+// regardless of whether any of its guide images were readable. A private
+// image associated with only a guide reader cannot claim the upscale.
 inline bool HasSubmittedSr(const PresentSlot& slot) {
   if (slot.acquire_id == 0 || slot.acquire_id == slot.presented_acquire) return false;
   return std::ranges::any_of(slot.native_guides, [&](const auto& record) {
-    return record->acquire == slot.acquire_id && record->sr_success
-        && (record->intermediate || record->prefix_color == slot.image)
+    return record->acquire == slot.acquire_id && record->OwnsSr(slot.image)
         && record->proof->latest.load(std::memory_order_acquire) != 0;
   });
 }
@@ -260,7 +264,7 @@ inline bool HasSubmittedSr(const PresentSlot& slot) {
 inline std::optional<GameSrOutput> SubmittedGameSr(const PresentSlot& slot) {
   if (!slot.acquire_id || slot.acquire_id == slot.presented_acquire) return {};
   const auto* selected = SubmittedSrOutput(slot);
-  if (!selected || !selected->sr_success || (!selected->intermediate && selected->prefix_color != slot.image)) return {};
+  if (!selected || !selected->OwnsSr(slot.image)) return {};
   return selected->game_sr;
 }
 
