@@ -641,11 +641,11 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
   gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
   gpu.Transition(mask.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
   gpu.Submit();
-  for (const unsigned turn : {0u, 1u, 2u, 3u, 4u}) {
+  for (const unsigned turn : {0u, 1u, 2u, 3u, 4u, 5u}) {
     const bool cut = turn >= 2;
     const bool masked = turn <= 2;
-    const bool dense_contract = turn == 3;
-    const bool unproven = turn == 4;
+    const bool dense_contract = turn == 3 || turn == 4;
+    const bool unproven = turn == 5;
     const bool with_depth = turn != 0;
     if (cut && masked) {
       // A source cut contains only actual current object pixels.
@@ -675,10 +675,12 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
     sample.facts.reset = cut;
     if (dense_contract) {
       scene.fields.motion = 1;  // Recognized source-wire normalized vector.
-      scene.fields.jitter_known = 1;
-      scene.fields.jitter_u = .125f;
-      sample.facts.jitter_declared = true;
-      sample.facts.jitter_known = true;
+      if (turn == 3) {
+        scene.fields.jitter_known = 1;
+        scene.fields.jitter_u = .125f;
+        sample.facts.jitter_declared = true;
+        sample.facts.jitter_known = true;
+      }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto masked_before = renodx::addons::dlss5::scene_feed::refinements.masked_submissions.load();
@@ -719,7 +721,8 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
     if (cut) {
       const auto d = read_field(delivered.guides.depth);
       Check(delivered.discovered_motion && delivered.discovered_depth
-                && (!dense_contract || delivered.raster_jitter_uv == std::array{.125f, 0.f})
+                && (!dense_contract || (turn == 3 ? delivered.raster_jitter_uv == std::array{.125f, 0.f}
+                    : !delivered.raster_jitter_uv))
                 && d.size() == vectors.size() * 2 && d[0] == 0 && d[1] == 0x39,
             "a source cut keeps current object guides and actual depth without carrying the previous camera");
     }

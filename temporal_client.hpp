@@ -744,9 +744,9 @@ struct GuideSubmission {
       // The source's coverage identifies actual current object vectors even
       // on a camera cut. Reset history, not those covered pixels.
       const bool readable = !view->reading && !view->value;
-      // A recognized dense FSR motion contract is valid without a mask.
+      // A recognized direct source motion contract is valid without a mask.
       // A local raw audit does not supply the source's wire motion handle.
-      const bool source_current = facts && facts->reset && facts->jitter_declared && incoming->fields.motion
+      const bool source_current = facts && facts->reset && incoming->fields.motion
           && incoming->fields.kind == bridge::MotionKind::DISCOVERED;
       const bool take_motion = readable && need_motion && !frame.native_motion && incoming && incoming->have_motion
           && (!frame.reset || source_current || (sample && sample->coverage));
