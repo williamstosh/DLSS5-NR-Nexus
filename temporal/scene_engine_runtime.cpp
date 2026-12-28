@@ -9,6 +9,7 @@
 #include <numbers>
 
 #include "../fg_frame.hpp"
+#include "../sr/render_size.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/unity_screen.h"
 #if defined(_WIN64)
 #include "../third_party/mfg-unlocker/source/native/scene_feed/creation_policy.h"
@@ -381,7 +382,10 @@ bool Update(const ScreenFrame& input, ScreenState* applied) noexcept {
     // first smaller frame may precede our next poll of the URP status.
     if (!unity_game || !unity::Last().urp.owned) control.own_size = true;
   }
-  const float scale = control.own_size ? 0.f : static_cast<float>(frame.ratio) / 10000.f;
+  // Unity truncates its scaled camera dimensions. Preserve the same
+  // thirds as SR's size query instead of truncating the rounded UI value.
+  const auto [numerator, denominator] = sr::resolution::Fraction(frame.ratio);
+  const float scale = control.own_size ? 0.f : static_cast<float>(numerator) / static_cast<float>(denominator);
   if (unity_game) {
     control.Unity(scale);
   }
