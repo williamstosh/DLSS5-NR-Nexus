@@ -180,7 +180,7 @@ int main() {
     extra.sparse = {Token<ID3D12Resource>(7), DXGI_FORMAT_R16G16_UNORM, 960, 540};
     const DepthScope scope(extra);
     SceneDelivery* scene = nullptr;
-    Check(CurrentSceneEx(key) == &extra && CurrentDepth(key) == &extra.scene.depth
+    Check(!CurrentSceneFacts(key) && CurrentSceneEx(key) == &extra && CurrentDepth(key) == &extra.scene.depth
               && CurrentDepth(key, &scene) == &extra.scene.depth && scene == &extra.scene,
           "all carrier query sizes borrow the same frame");
     const auto& packed = CurrentSceneEx(key)->sparse;
@@ -191,6 +191,27 @@ int main() {
     Check(extra.hudless_requested && !scene->depth.requested && request(scene->depth, source),
           "a layer reader leaves the guide reader independent");
   }
+  {
+    SceneDeliverySample sample{};
+    sample.delivery.scene.depth = offer;
+    sample.facts = {.reference = 44, .bottom_up = true, .jitter_known = true, .reset = true};
+    const DepthScope scope(sample);
+    SceneDelivery* scene = nullptr;
+    Check(CurrentSceneFacts(key) == &sample.facts && CurrentSceneEx(key) == &sample.delivery
+              && CurrentDepth(key, &scene) == &sample.delivery.scene.depth && scene == &sample.delivery.scene
+              && CurrentDepth(key) == &scene->depth, "new source facts preserve every existing delivery prefix");
+    Check(!CurrentSceneFacts({key.generation, key.sequence + 1, key.display_epoch})
+              && !NexusQueryCarrierDepthV1(sizeof(SceneDeliverySample) - 1, &key), "facts require their own frame and size");
+    {
+      SceneDeliveryEx legacy{};
+      legacy.scene.depth = offer;
+      const DepthScope inner(legacy);
+      Check(!CurrentSceneFacts(key) && CurrentSceneEx(key) == &legacy, "nested old publisher hides the outer facts");
+    }
+    Check(CurrentSceneFacts(key)->reference == 44 && request(scene->depth, source) && !request(sample.delivery.scene.depth, source),
+          "restored source facts leave the original read owner intact");
+  }
+  Check(!CurrentSceneFacts(key), "facts expire with their Present");
   auto view = offer;
   {
     const DepthScope scope(view);

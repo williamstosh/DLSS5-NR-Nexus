@@ -13,6 +13,7 @@
 #include "../temporal_backend_api.hpp"
 #include "identity.hpp"
 #include "protocol.hpp"
+#include "scene_transport.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
@@ -110,7 +111,7 @@ struct SceneDelivery {
   }
 
   void Decoded(ID3D12Resource* vectors, const MotionCandidate& raw) noexcept {
-    if (fields.has_depth && (fields.width != raw.width || fields.height != raw.height)) {
+    if (fields.has_depth == 1 && (fields.width != raw.width || fields.height != raw.height)) {
       fields.depth_width = static_cast<uint16_t>(fields.width);
       fields.depth_height = static_cast<uint16_t>(fields.height);
       fields.has_depth = SceneFrame::SEPARATE_DEPTH;
@@ -150,6 +151,14 @@ struct SceneDeliveryEx {
 static_assert(offsetof(SceneDeliveryEx, completion) == offsetof(SceneDeliveryEx, hudless_requested) + 8);
 static_assert(std::is_standard_layout_v<SceneDeliveryEx> && offsetof(SceneDeliveryEx, scene) == 0);
 
+// Preserve every existing query prefix. The extra source facts are
+// borrowed only inside the same Present as the delivery they describe.
+struct SceneDeliverySample {
+  SceneDeliveryEx delivery;
+  SceneSupplement facts;
+};
+static_assert(std::is_standard_layout_v<SceneDeliverySample> && offsetof(SceneDeliverySample, delivery) == 0);
+
 using QueryDepthDelivery = DepthDelivery*(WINAPI*)(uint32_t, const DepthKey*) noexcept;
 
 #if defined(NR_NEXUS_CARRIER_HOST)
@@ -158,14 +167,15 @@ class DepthScope {
   explicit DepthScope(DepthDelivery& view) noexcept : view_(view), previous_(std::exchange(current_, this)) {}
   explicit DepthScope(SceneDelivery& scene) noexcept : DepthScope(scene.depth) { size_ = sizeof(scene); }
   explicit DepthScope(SceneDeliveryEx& extra) noexcept : DepthScope(extra.scene) { size_ = sizeof(extra); }
+  explicit DepthScope(SceneDeliverySample& sample) noexcept : DepthScope(sample.delivery) { size_ = sizeof(sample); }
   ~DepthScope() { current_ = previous_; }
   DepthScope(const DepthScope&) = delete;
   DepthScope& operator=(const DepthScope&) = delete;
 
   static DepthDelivery* Find(const DepthKey& key, uint32_t size = sizeof(DepthDelivery)) noexcept {
-    if (!current_ || current_->view_.key != key) return nullptr;
-    if (size == sizeof(DepthDelivery) || size == current_->size_
-        || (size == sizeof(SceneDelivery) && current_->size_ == sizeof(SceneDeliveryEx))) return &current_->view_;
+    if (!current_ || current_->view_.key != key || size > current_->size_) return nullptr;
+    if (size == sizeof(DepthDelivery) || size == sizeof(SceneDelivery)
+        || size == sizeof(SceneDeliveryEx) || size == sizeof(SceneDeliverySample)) return &current_->view_;
     return nullptr;
   }
 
@@ -187,6 +197,12 @@ inline QueryDepthDelivery CarrierSceneQuery() noexcept {
   static const auto query = std::bit_cast<QueryDepthDelivery>(
       GetProcAddress(GetModuleHandleW(nullptr), "NexusQueryCarrierDepthV1"));
   return query;
+}
+
+inline const SceneSupplement* CurrentSceneFacts(const DepthKey& key) noexcept {
+  const auto query = CarrierSceneQuery();
+  auto* view = query ? query(sizeof(SceneDeliverySample), &key) : nullptr;
+  return view ? &reinterpret_cast<const SceneDeliverySample*>(view)->facts : nullptr;
 }
 
 inline SceneDeliveryEx* CurrentSceneEx(const DepthKey& key) noexcept {
