@@ -6472,9 +6472,139 @@ inline NVSDK_NGX_Result EvaluateBody(
       }
     });
   }
+  const auto real_and_observe = [&]() {
+    const auto evaluated = real();
+    namespace lv = ui::layer_view;
+    if (NVSDK_NGX_FAILED(evaluated) || sr::SourceScope::current
+        || !lv::ObserveWanted(lv::Reader::SR) || !handle || !parameters) return evaluated;
+    GuardHook([&] {
+      using namespace reshade::api;
+      command_list* cmd = nullptr;
+      {
+        std::shared_lock lock(command_lists_mutex);
+        const auto found = command_lists.find(command_buffer);
+        if (found != command_lists.end()) cmd = found->second.list;
+      }
+      if (!cmd) return;
+      RuntimeLock lock(runtime_mutex);
+      const auto found = features.find(handle);
+      if (found == features.end() || found->second.id != kFeatureDlss) return;
+      auto& feature = found->second;
+      const auto sdk_resource = [&](const char* key) -> NVSDK_NGX_Resource_VK* {
+        void* pointer = nullptr;
+        if (NVSDK_NGX_FAILED(parameters->Get(key,&pointer)) || !pointer) return nullptr;
+        auto* value = static_cast<NVSDK_NGX_Resource_VK*>(pointer);
+        return value->Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW ? value : nullptr;
+      };
+      auto* motion = sdk_resource(NVSDK_NGX_Parameter_MotionVectors);
+      auto* depth = sdk_resource(NVSDK_NGX_Parameter_Depth);
+      auto* color = sdk_resource(NVSDK_NGX_Parameter_Color);
+      auto* output = sdk_resource(NVSDK_NGX_Parameter_Output);
+      const auto [rw,rh] = GameRenderExtent(parameters, feature.ngx.sr_binding,
+          [&] { return color ? &color->Resource.ImageViewInfo : nullptr; });
+      const auto ow = feature.ngx.declared_output_width ? feature.ngx.declared_output_width
+          : (output ? output->Resource.ImageViewInfo.Width : 0u);
+      const auto oh = feature.ngx.declared_output_height ? feature.ngx.declared_output_height
+          : (output ? output->Resource.ImageViewInfo.Height : 0u);
+      const bool low_res = (feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+      const auto plane = [&](const NVSDK_NGX_Resource_VK* value, const char* x, const char* y,
+                             uint32_t w,uint32_t h) {
+        if (!value) return lv::PlaneDetails{};
+        const auto& image = value->Resource.ImageViewInfo;
+        const auto bx = GetUInt(parameters,x), by = GetUInt(parameters,y);
+        if (!w && bx < image.Width) w=image.Width-bx;
+        if (!h && by < image.Height) h=image.Height-by;
+        if (!SubrectFits(bx,by,w,h,image.Width,image.Height)) w=h=0;
+        return lv::PlaneDetails{reinterpret_cast<uintptr_t>(image.Image),static_cast<uint32_t>(image.Format),
+            {.x=bx,.y=by,.width=w,.height=h},lv::Origin::GAME};
+      };
+      const auto m = plane(motion,NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X,
+                           NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y,low_res ? rw : ow,low_res ? rh : oh);
+      const auto d = plane(depth,NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X,
+                           NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y,rw,rh);
+      const auto c = plane(color,NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X,
+                           NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y,rw,rh);
+      float sx=0.f,sy=0.f,jx=0.f,jy=0.f;
+      const bool scale = GetFloatIfPresent(parameters,NVSDK_NGX_Parameter_MV_Scale_X,sx)
+          && GetFloatIfPresent(parameters,NVSDK_NGX_Parameter_MV_Scale_Y,sy);
+      const bool jitter = GetFloatIfPresent(parameters,NVSDK_NGX_Parameter_Jitter_Offset_X,jx)
+          && GetFloatIfPresent(parameters,NVSDK_NGX_Parameter_Jitter_Offset_Y,jy);
+      auto* device=cmd->get_device();
+      lv::Details details{.api=lv::Api::VULKAN,.consumer=lv::Reader::SR,
+          .device=device->get_native(),.context=reinterpret_cast<uintptr_t>(handle),
+          .color=c.resource,.epoch=feature.ngx.source_generation,.sequence=++feature.ngx.layer_view_sequence,
+          .motion=m,.depth=d,.motion_scale_x=sx,.motion_scale_y=sy,.jitter_x=jx,.jitter_y=jy,.jitter_known=jitter,
+          .reset=GetUInt(parameters,NVSDK_NGX_Parameter_Reset)!=0,
+          .depth_direction_known=true,.depth_near_one=ResolveDepthInverted(feature.create_flags),
+          .render_width=rw,.render_height=rh,.output_width=ow,.output_height=oh};
+      lv::StampDetails(details);
+      lv::PublishDetails(details);
+      if (!lv::Wanted(lv::Reader::SR)) return;
+      // Preserve actual model results without dependence on diagnostic
+      // commands. Unlike the model itself we may simply omit the debug
+      // image if a known bind point cannot be restored.
+      const auto* shadow=cmd->get_private_data<ComputeShadow>();
+      if (!shadow || shadow->overflow || !shadow->pipeline.handle || !state_restore.load()) return;
+      {
+        std::lock_guard layouts_lock(layouts_mutex);
+        const auto layouts=layout_dynamic_sets.find(device);
+        for (uint32_t index=0;index<ComputeShadow::kSets;++index) {
+          const auto& set=shadow->sets[index];
+          if (!set.order || !set.table.handle) continue;
+          if (layouts==layout_dynamic_sets.end()) return;
+          const auto layout=layouts->second.find(set.layout.handle);
+          if (layout==layouts->second.end() || (layout->second & (1u<<index))) return;
+        }
+      }
+      const auto queue=BorrowedPrimaryQueue(reinterpret_cast<VkDevice>(device->get_native()),command_buffer);
+      if (!queue) return;
+      const auto request=lv::GetRequest();
+      std::array<resource,3> inputs{};
+      std::array<std::optional<SampledInputScope>,3> layouts;
+      const std::array actual{depth,motion,color};
+      const std::array wanted{request.mode==lv::Mode::DEPTH || request.mode==lv::Mode::ALL,
+          request.mode!=lv::Mode::DEPTH,lv::WantsHistory(request)};
+      for (size_t index=0;index<actual.size();++index) {
+        auto* input=actual[index];
+        if (!wanted[index] || !input) continue;
+        const auto& image=input->Resource.ImageViewInfo;
+        if (!image.Image || image.SubresourceRange.baseMipLevel || image.SubresourceRange.baseArrayLayer
+            || image.SubresourceRange.levelCount!=1 || image.SubresourceRange.layerCount!=1) continue;
+        const auto handle_value=reinterpret_cast<uint64_t>(image.Image);
+        if (const auto state=shadow->image_states.find(handle_value); state!=shadow->image_states.end()) {
+          if (state->second.ownership_transfer) continue;
+          const auto layout=state->second.layout;
+          if (layout!=kLayoutReadOnly && ((layout!=kLayoutGeneral && layout!=kLayoutReadOnlyOptimal)
+              || !native_barrier.load() || !layout_observation_complete.load())) continue;
+        }
+        layouts[index].emplace(cmd,input);
+        inputs[index]={handle_value};
+      }
+      if (!inputs[0].handle && !inputs[1].handle && !inputs[2].handle) return;
+      const auto proof=std::make_shared<GuideSubmitProof>();
+      proof->expected=queue;
+      guide_submissions.Register(command_buffer,proof);
+      lv::Ready ready=[proof](uintptr_t presenting_queue) {
+        return proof->latest.load(std::memory_order_acquire)!=0
+            && presenting_queue==reinterpret_cast<uintptr_t>(proof->expected);
+      };
+      lv::Retired retired=[proof] { return proof->recording_ended.load(std::memory_order_acquire); };
+      lv::Inputs view{.depth=d.region,.motion=m.region,.current=c.region,
+          .motion_to_uv_x=scale && m.region.width ? sx/m.region.width : 0.f,
+          .motion_to_uv_y=scale && m.region.height ? sy/m.region.height : 0.f,
+          .depth_direction_known=true,.depth_near_one=details.depth_near_one,
+          .picture_encoding=(feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR)
+              ? lv::Encoding::SCRGB : lv::Encoding::SDR};
+      const sr::SourceScope diagnostic(sr::Source::NATIVE, sr::ReadSettings());
+      feature.layer_view.Record(cmd,details,view,inputs,std::move(ready),std::move(retired),
+                                reinterpret_cast<uintptr_t>(queue));
+      RestoreComputeState(cmd);
+    });
+    return evaluated;
+  };
   const NVSDK_NGX_Result result = [&] {
     if (!prepared_render || render_receipt.completed_passes == 0
-        || render_receipt.configuration != configuration_generation.load(std::memory_order_relaxed)) return real();
+        || render_receipt.configuration != configuration_generation.load(std::memory_order_relaxed)) return real_and_observe();
     auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
     auto replacement = prepared_render->target.output;
     replacement.ReadWrite = prepared_render->original->ReadWrite;
@@ -6487,9 +6617,9 @@ inline NVSDK_NGX_Result EvaluateBody(
     void* installed = nullptr;
     if (NVSDK_NGX_FAILED(block->Get(NVSDK_NGX_Parameter_Color, &installed)) || installed != &replacement) {
       block->Set(NVSDK_NGX_Parameter_Color, static_cast<void*>(prepared_render->original));
-      return real();
+      return real_and_observe();
     }
-    const auto evaluated = real();
+    const auto evaluated = real_and_observe();
     render_consumed = NVSDK_NGX_SUCCEED(evaluated);
     return evaluated;
   }();
