@@ -110,12 +110,15 @@ inline void Exercise() {
     auto* table = *reinterpret_cast<void***>(queue.direct);
     std::bit_cast<raw::Execute>(table[10])(queue.direct, 1, lists);
   };
+  bool want_camera = false, want_depth = true;
+  float phase = 0.f;
+  uint32_t parameter = 3;
+  api::viewport viewport{0, 0, 1280, 720, 0, 1};
   const auto frame = [&](Texture& target, D3D12_RESOURCE_STATES state, bool submit = true) {
     bridge::Finish(&queue, &output);
     Check(raw::watching && raw::Covered(list.Native()), "selected D3D12 queue and commands are observed");
     queue.device.depth = {reinterpret_cast<uintptr_t>(&target)};
     raw::ResetList(&list);
-    const api::viewport viewport{0, 0, 1280, 720, 0, 1};
     raw::events::OnViewports(&list, 0, 1, &viewport);
     raw::events::OnRenderTargets(&list, 0, nullptr, {17});
     // Supply the same immutable reverse-depth writer that init_pipeline tags.
@@ -123,6 +126,16 @@ inline void Exercise() {
     const float clear = 0.f;
     raw::events::OnDepthClear(&list, {17}, &clear, nullptr, 0, nullptr);
     list.Native()->ClearDepthStencilView({17}, D3D12_CLEAR_FLAG_DEPTH, clear, 0, 0, nullptr);
+    if (want_camera) {
+      // A view and projection in one VS root range, as in the DX12 source.
+      constexpr camera::Matrix view{1, 0, 0, .5f, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+      const camera::Matrix projection{.5625f, 0, 2.f * phase / viewport.width, 0,
+          0, 1, -2.f * phase / viewport.height, 0, 0, 0, -.1f, .9f, 0, 0, 1, 0};
+      constexpr api::shader_stage vs = api::shader_stage::vertex;
+      raw::RootSignature(&list, vs, {91}, 0, 0, nullptr);
+      raw::RootConstants(&list, vs, {91}, parameter, 0, 16, view.data());
+      raw::RootConstants(&list, vs, {91}, parameter, 16, 16, projection.data());
+    }
     for (UINT i = 0; i < ::scene_feed::live_policy::kMinSceneDraws; ++i) {
       raw::events::OnDraw(&list, 3, 1, 0, 0);
       list.Native()->DrawInstanced(3, 1, 0, 0);
@@ -134,7 +147,7 @@ inline void Exercise() {
     raw::events::OnCloseList(&list);
     raw::OnExecute(&queue, &list);
     if (submit) execute();
-    return bridge::Present(&queue, &output, true, 1);
+    return bridge::Present(&queue, &output, want_depth, 1, want_camera);
   };
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   Check(!bridge::Present(&queue, &output, false, 1) && !raw::watching, "idle source installs no native callbacks");
@@ -143,6 +156,7 @@ inline void Exercise() {
   {
     const auto first = frame(depth, read);
     Check(first && first.texture.Get() == &depth && first.direction_known && first.reversed
+              && first.format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS && !first.camera && !first.jitter_known
               && first.width == 1280 && first.height == 720 && !first.other_depth.texture,
           "the first actual full workload can supply a readable DSV independently of a camera");
     generation = first.generation;
@@ -171,6 +185,45 @@ inline void Exercise() {
     const auto copied = frame(replacement, D3D12_RESOURCE_STATE_COPY_SOURCE);
     Check(copied && copied.state == D3D12_RESOURCE_STATE_COPY_SOURCE && copied.texture.Get() == &replacement,
           "typed DSV can use the ordered snapshot when only a copy is legal");
+  }
+  want_camera = true;
+  constexpr auto copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  Check(!frame(replacement, copy).camera, "turning on camera observation cannot claim earlier constants");
+  for (float p : {.25f, .25f, .25f, 0.f, -.25f}) {
+    phase = p;
+    const auto candidate = frame(replacement, copy);
+    Check(candidate && candidate.format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS && candidate.state == copy
+              && candidate.camera && candidate.camera.world_to_clip[2] == 0. && candidate.camera.world_to_clip[3] == .28125,
+          "submitted root camera and typed DSV copy are independent of direct SRV eligibility");
+    Check(candidate.jitter_known == (p != .25f)
+              && (!candidate.jitter_known || (std::abs(candidate.jitter[0] * viewport.width - p) < 1.e-5f
+                  && std::abs(candidate.jitter[1] * viewport.height - p) < 1.e-5f))
+              && !candidate.jitter_declared && !candidate.jitter_mixed && !candidate.reset && !candidate.reference,
+          "a fixed centre stays unknown while measured moving offsets include exact zero and remain in UV units");
+  }
+  ++parameter;
+  {
+    const auto value = frame(replacement, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Check(!value && value.camera && !value.jitter_known,
+          "a new root range starts its own phase evidence and no readable D is required for the submitted pose");
+  }
+  want_depth = false;
+  Check(frame(replacement, copy).camera && !raw::capture_velocity.load(), "camera demand can drop D independently");
+  {
+    const auto pose = frame(replacement, copy);
+    Check(!pose && !pose.motion && !pose.submission.owns_lock() && pose.camera,
+          "a camera-only interval returns a value without a resource lease");
+  }
+  Check(!frame(replacement, copy, false).camera, "a recorded pose without a native submit cannot be published");
+  want_depth = true;
+  viewport = {32, 24, 960, 540, 0, 1};
+  frame(replacement, copy);
+  frame(replacement, copy);
+  {
+    const auto area = frame(replacement, copy);
+    Check(area && area.camera && area.x == 32 && area.y == 24 && area.width == 960 && area.height == 540
+              && area.format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS && area.state == copy && !area.jitter_known,
+          "a padded scene keeps the selected region, state and its own submitted projection");
   }
   bridge::Forget(&output);
   Check(!raw::watching && Commands::slots == start && depth.references == 1 && replacement.references == 1,

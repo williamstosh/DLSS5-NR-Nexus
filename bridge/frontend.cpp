@@ -837,7 +837,22 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               if (writer) writer->Release(slot, demand == bridge::DepthDemand::NONE);
               if (!sink.RequestedScene()) return {};
               auto& facts = other.facts;
-              facts.reference = sink.CurrentSequence() - 1;
+              facts.reference = candidate.reference ? candidate.reference : sink.CurrentSequence() - 1;
+              facts.reset = candidate.reset;
+              facts.jitter_declared = candidate.jitter_declared;
+              facts.jitter_mixed = candidate.jitter_mixed;
+              facts.jitter_known = candidate.jitter_known;
+              if (candidate.jitter_known) {
+                scene.jitter_known = 1;
+                scene.jitter_u = candidate.jitter[0];
+                scene.jitter_v = candidate.jitter[1];
+                scene.width = candidate.width ? candidate.width : channel.session->route.width;
+                scene.height = candidate.height ? candidate.height : channel.session->route.height;
+              }
+              if (candidate.camera && candidate.direction_known) {
+                facts.camera_direction_known = true;
+                facts.camera_reversed = candidate.reversed;
+              }
               const bool copy_depth = demand != bridge::DepthDemand::NONE && (candidate || candidate.other_depth.texture);
               const bool copy_motion = sink.RequestedMotion() && (candidate.motion || candidate.other_motion.texture);
               bridge::DepthFrame frame{.camera = candidate.camera};
@@ -877,7 +892,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                 if (candidate) {
                   frame = writer->Record(channel, planes, device, list, slot, demand, candidate.texture.Get(),
                       candidate.generation, candidate.reversed, {.state = candidate.state, .x = candidate.x,
-                      .y = candidate.y, .width = candidate.width, .height = candidate.height});
+                      .y = candidate.y, .width = candidate.width, .height = candidate.height, .view = candidate.format});
                   frame.camera = candidate.camera;
                   if (frame.texture) {
                     facts.depth_key = candidate.generation;

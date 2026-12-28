@@ -857,7 +857,8 @@ int Run(Session* session, SceneSlot* extension) {
       }
       const auto reference = vectors ? raw.reference : facts.reference;
       renodx::addons::dlss5::temporal_backend::SceneMotionDx12 camera{};
-      const bool absolute = audit_cameras.Advance(scene.camera, view.history.reversed != 0,
+      const bool near_one = facts.camera_direction_known ? facts.camera_reversed : view.history.reversed != 0;
+      const bool absolute = audit_cameras.Advance(scene.camera, near_one,
                                                   frame.sequence, reference, camera.camera);
       if (absolute || (scene.fields.camera_known && scene.fields.reference == reference
                        && ::scene_feed::live_policy::UnrealCamera(scene.fields.clip_to_previous.data(), camera.camera))) {

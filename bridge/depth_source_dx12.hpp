@@ -33,7 +33,14 @@ struct Candidate {
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   uint64_t generation = 0;
   bool reversed = false;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   SceneProjection camera;
+  std::array<float, 2> jitter{};
+  bool jitter_known = false;
+  // A submitted projection describes neither motion encoding nor a game
+  // reset. Only an explicit producer may supply these or a frame reference.
+  bool jitter_declared = false, jitter_mixed = false, reset = false;
+  uint64_t reference = 0;
 
   // Raw candidate for the Carrier color audit. Test this pointer separately
   // from operator bool(), which reports the existing depth lease.
@@ -57,6 +64,8 @@ struct Interval {
   uint64_t route = 0, sequence = 0, token = 0, generation = 0;
   source::Viewport viewport;
   std::optional<source::Surface> candidate;
+  source::ProjectionPlace place;
+  ::scene_feed::live_policy::CameraOffsets offsets;
   bool pending = false, depth = false, camera = false, motion = false;
 };
 inline Interval window;
@@ -79,9 +88,10 @@ inline void Begin(std::span<const uintptr_t> buffers) {
   window.pending = false;
   window.token = source::observer.Activate(owner, false);
   ++window.sequence;
-  capture_velocity.store(source::observer.WatchVelocity(window.token, owner, buffers, false, window.depth, window.motion),
-                         std::memory_order_release);
-  const bool watched = window.depth && window.candidate && source::observer.WatchDepth(window.token, owner,
+  const bool fields = (window.depth || window.motion)
+                      && source::observer.WatchVelocity(window.token, owner, buffers, false, window.depth, window.motion);
+  capture_velocity.store(fields, std::memory_order_release);
+  const bool watched = (window.depth || window.camera) && window.candidate && source::observer.WatchDepth(window.token, owner,
       {.epoch = window.route, .sequence = window.sequence}, *window.candidate, window.generation, buffers);
   capture_roots.store(watched && window.camera, std::memory_order_release);
   recording = window.token != 0;
@@ -97,7 +107,8 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
   source::VelocityTarget velocity;
   source::SceneAlternates fields;
   const auto frame = source::observer.SealFrame(std::exchange(window.token, 0),
-      {.source = owner, .frame = {.epoch = window.route, .sequence = window.sequence}, .viewport = window.viewport},
+      {.source = owner, .frame = {.epoch = window.route, .sequence = window.sequence}, .viewport = window.viewport,
+       .follow_primary = window.camera && window.depth},
       window.motion ? &velocity : nullptr, nullptr, &fields);
   if (velocity.owner) {
     result.motion = static_cast<ID3D12Resource*>(velocity.owner.get());
@@ -123,6 +134,7 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
     if (!result.submission.owns_lock()) result.submission = std::move(guard);
     result.texture = static_cast<ID3D12Resource*>(primary.surface.depth_owner.get());
     result.state = primary.state;
+    result.format = ReadDepth12(result.texture->GetDesc()).srv;
     result.generation = primary.field_key;
     result.reversed = primary.reversed;
     result.direction_known = primary.direction_known;
@@ -143,32 +155,59 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
   }
   // A missing draw has no usable depth. Keep only the allocation to watch
   // again when the scene returns, never its last pass or frame identity.
-  if (!window.depth) window.candidate.reset();
-  if (!window.depth || !frame) return result;
-  if (!frame->surface.depth_owner || !frame->surface.depth_subresource || !frame->surface.depth_subresource->dx12) {
-    window.candidate.reset();
-    return result;
-  }
-  auto* texture = static_cast<ID3D12Resource*>(frame->surface.depth_owner.get());
-  if (!scene_feed::dx12::BorrowableDepth(texture->GetDesc(), static_cast<uint32_t>(window.viewport.width),
-                                         static_cast<uint32_t>(window.viewport.height))) {
+  if (!window.camera) window.offsets = {};
+  if (!window.depth && !window.camera) window.candidate.reset();
+  if ((!window.depth && !window.camera) || !frame) return result;
+  const auto& surface = frame->surface;
+  if (!surface.depth_owner || !surface.depth_subresource || !surface.depth_subresource->dx12) {
     window.candidate.reset();
     return result;
   }
   // The previous COM reference pins this allocation across the comparison.
   // A newly selected surface only seeds the next observation interval.
-  if (!window.candidate || !window.candidate->MatchesDepthSurface(frame->surface)) {
+  if (!window.candidate || !window.candidate->MatchesDepthSurface(surface)) {
     window.generation = ++serial;
+    window.offsets = {};
   }
-  window.candidate = frame->surface;
-  if (result.texture && !primary.surface.MatchesDepthSurface(frame->surface)) return result;
+  window.candidate = surface;
+  if (result.texture && !primary.surface.MatchesDepthSurface(surface)) return result;
+
+  auto* texture = static_cast<ID3D12Resource*>(surface.depth_owner.get());
+  const bool need_depth = window.depth && !result.texture;
+  const auto desc = need_depth ? texture->GetDesc() : D3D12_RESOURCE_DESC{};
+  const auto read = need_depth ? ReadDepth12(desc) : DepthRead12{};
+  source::ProjectionPlace place;
+  std::array<float, 2> pixels{};
   const auto proof = source::observer.BorrowDepth(*frame, window.generation, displayed,
-      window.camera ? &result.camera.world_to_clip : nullptr);
-  if (!proof || !source::observer.CurrentBorrow(*proof)) return result;
+      window.camera ? &result.camera.world_to_clip : nullptr, &pixels, nullptr, &place, read.copy != DXGI_FORMAT_UNKNOWN);
+  if (result.camera) {
+    // MFG Unlocker PickCameraLocked: a fixed optical centre alone does not
+    // identify jitter. A moving sequence can include a genuine zero.
+    if (window.place != place) window.offsets = {};
+    window.place = place;
+    window.offsets.Add(pixels[0], pixels[1]);
+    if (window.offsets.Known()) {
+      result.jitter = {pixels[0] / surface.viewport.width, pixels[1] / surface.viewport.height};
+      result.jitter_known = true;
+    }
+  }
+
+  // Keep a complete selection intact. A sparse displayed draw can also
+  // prove a DSV outside the picker's workload, in its actual read state.
+  const auto& sub = *surface.depth_subresource;
+  if (!need_depth || !proof || !read || !source::observer.CurrentBorrow(*proof)
+      || sub.mip || sub.first_slice || sub.slice_count != 1 || !desc.MipLevels
+      || !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+      || (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))
+      || surface.viewport.x + surface.viewport.width > static_cast<float>(desc.Width)
+      || surface.viewport.y + surface.viewport.height > static_cast<float>(desc.Height)) return result;
   if (!result.submission.owns_lock()) result.submission = std::move(guard);
   result.texture = texture;
   result.state = proof->state;
-  if (!result.generation) result.generation = fields.watched_depth_key ? fields.watched_depth_key : proof->generation;
+  result.format = read.srv;
+  result.generation = fields.watched_depth_key ? fields.watched_depth_key : proof->generation;
+  result.x = static_cast<uint32_t>(surface.viewport.x);
+  result.y = static_cast<uint32_t>(surface.viewport.y);
   result.width = proof->width;
   result.height = proof->height;
   result.reversed = proof->reversed;
@@ -341,7 +380,7 @@ inline void Feedback(reshade::api::swapchain* chain, uint64_t route, const Motio
 inline Candidate Present(reshade::api::command_queue* queue, reshade::api::swapchain* chain,
                          bool demand, uint64_t route, bool camera = false, bool motion = false) noexcept {
   using namespace detail;
-  if (!chain || !queue || (!demand && !motion) || !route || queue->get_device()->get_api() != api::device_api::d3d12
+  if (!chain || !queue || (!demand && !camera && !motion) || !route || queue->get_device()->get_api() != api::device_api::d3d12
       || chain->get_device() != queue->get_device()) {
     Forget(chain);
     return {};

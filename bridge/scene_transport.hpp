@@ -19,6 +19,9 @@ struct SceneSupplement {
   bool reversed_known = false, bottom_up = false;
   bool other_reversed = false, other_reversed_known = false, other_bottom_up = false;
   bool jitter_known = false, jitter_declared = false, jitter_mixed = false, reset = false;
+  // The sampled depth is normalized independently. Selecting another D
+  // cannot change the Z convention of a projection captured with the first.
+  bool camera_direction_known = false, camera_reversed = false;
   uint32_t other_depth_width = 0, other_depth_height = 0;
   uint64_t depth_key = 0;
 };

@@ -932,7 +932,8 @@ struct CarrierDepth12 {
       scene->have_motion = scene->motion && !skipped;
       scene->camera_requested = true;
       temporal_backend::SceneMotionDx12 next{};
-      if (cameras.Advance(scene->camera, offer->history.reversed != 0, pair->current.source.sequence,
+      const bool near_one = facts && facts->camera_direction_known ? facts->camera_reversed : offer->history.reversed != 0;
+      if (cameras.Advance(scene->camera, near_one, pair->current.source.sequence,
                           reference, next.camera)) {
         motion = next;
       }

@@ -126,6 +126,15 @@ struct VelocityTarget {
   uint32_t x = 0, y = 0;
 };
 
+// A lens shift in a different root range is not a change of sample phase.
+struct ProjectionPlace {
+  uint64_t layout = 0;
+  uint32_t parameter = 0, offset = 0;
+  ::scene_feed::live_policy::CameraForm form{};
+  bool columns = false;
+  bool operator==(const ProjectionPlace&) const = default;
+};
+
 struct ProjectionInfo {
   float x = 0.f, y = 0.f;
   bool turn_only = false;
@@ -164,6 +173,7 @@ struct FrameTarget {
   uint64_t depth_resource = 0;
   uint64_t depth_view = 0;
   std::optional<std::array<float, 2>> jitter_ndc;
+  bool follow_primary = false;
 };
 
 enum class CaptureStatus { NO_FRAME,
@@ -676,11 +686,12 @@ struct DepthRoots {
   }
 
   std::array<double, 16> Projection(uint32_t width, uint32_t height, std::array<float, 2>* jitter = nullptr,
-                                    ProjectionInfo* lens = nullptr) const noexcept {
+                                    ProjectionInfo* lens = nullptr, ProjectionPlace* place = nullptr) const noexcept {
     namespace policy = ::scene_feed::live_policy;
     // Keep both pixel shapes and both kinds of camera. The upstream
     // picker prefers one that can describe translation when available.
     std::array<policy::SceneCamera, 4> best;
+    const Run* locations[4]{};
     uint32_t weights[4]{};
     uint32_t count = 0;
     for (const auto& run : runs) {
@@ -702,6 +713,7 @@ struct DepthRoots {
             || policy::SquarePixels(best[slot]) != policy::SquarePixels(found[i]))) ++slot;
         if (weights[slot] >= run.best) continue;
         best[slot] = found[i];
+        locations[slot] = &run;
         weights[slot] = run.best;
         if (slot == count) ++count;
       }
@@ -711,6 +723,10 @@ struct DepthRoots {
     std::array<double, 16> matrix{};
     if (pick >= 0) {
       const auto& camera = best[static_cast<size_t>(pick)];
+      if (place) {
+        const auto& run = *locations[static_cast<size_t>(pick)];
+        *place = {run.layout, run.parameter, camera.offset, camera.form, camera.columns};
+      }
       std::copy_n(camera.viewProjection, matrix.size(), matrix.begin());
       if (jitter) *jitter = {camera.jitterX, camera.jitterY};
       if (lens) *lens = {static_cast<float>(camera.focalX), static_cast<float>(camera.focalY), camera.turnOnly};
@@ -1289,7 +1305,9 @@ class Observer {
         || reinterpret_cast<uintptr_t>(surface.depth_owner.get()) != surface.depth_resource
         || !(viewport.width >= 1 && viewport.width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
              && viewport.height >= 1 && viewport.height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
-        || viewport != Viewport{.width = std::floor(viewport.width), .height = std::floor(viewport.height)}) return false;
+        || !(viewport.x >= 0 && viewport.y >= 0)
+        || viewport != Viewport{.x = previous ? 0.f : std::floor(viewport.x), .y = previous ? 0.f : std::floor(viewport.y),
+                                .width = std::floor(viewport.width), .height = std::floor(viewport.height)}) return false;
     const internal::ObservationLock lock(mutex_);
     auto found = queues_.find(source.queue);
     if (found == queues_.end() || DepthArmed() || found->second.token != token || found->second.dx11_device_identity != 0
@@ -1345,10 +1363,12 @@ class Observer {
   // this texture. Identity, writes and the final SRV state are independent.
   std::optional<DepthSource> BorrowDepth(const FrameView& view, uint64_t generation, uint64_t displayed,
                                          std::array<double, 16>* camera = nullptr, std::array<float, 2>* jitter = nullptr,
-                                         ProjectionInfo* lens = nullptr) {
+                                         ProjectionInfo* lens = nullptr, ProjectionPlace* place = nullptr,
+                                         bool copy_source = false) {
     if (camera) *camera = {};
     if (jitter) *jitter = {};
     if (lens) *lens = {};
+    if (place) *place = {};
     const internal::ObservationLock lock(mutex_);
     const auto found = queues_.find(view.source.queue);
     if (found == queues_.end() || found->second.token || !MatchesSealedDepthView(found->second, view)) return {};
@@ -1367,9 +1387,13 @@ class Observer {
     // plane. Both readers leave the full read mask (including COPY_SOURCE) intact.
     constexpr UINT readable = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_GENERIC_READ
                             | D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
-    if (!pass.draws || !pass.written || !pass.state || (*pass.state & ~readable)
-        || !(*pass.state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-        || queue.convention == 3) return {};
+    const auto read = window.watch_only && copy_source ? D3D12_RESOURCE_STATE_COPY_SOURCE
+                                                       : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const bool readable_now = pass.written && pass.state && !(*pass.state & ~readable)
+                              && (*pass.state & read) && queue.convention != 3;
+    // A root projection is a value from a submitted draw. Reading it does
+    // not access the texture or require a shader-readable final state.
+    if (!pass.draws || (!readable_now && !(window.watch_only && camera))) return {};
     const ::scene_feed::live_policy::DepthUse use{generation, pass.draws, source.width, source.height};
     // A submitted RGB + depth draw to this back buffer identifies the
     // bridge's unique full-size DSV directly. Other targets still need
@@ -1378,6 +1402,10 @@ class Observer {
         && !(window.watch_only && (pass.direct_buffers & window.BufferBit(displayed)))) {
       return {};
     }
+    if (camera && !pass.roots.runs.empty()) {
+      *camera = pass.roots.Projection(source.width, source.height, jitter, lens, place);
+    }
+    if (!readable_now) return {};
     auto result = source;
     result.producer = result.recording = result.copied_generation = 0;
     result.state = *pass.state;
@@ -1385,7 +1413,6 @@ class Observer {
     // writes above still conflict, and a recycled allocation learns anew.
     result.direction_known = queue.convention != 0;
     result.reversed = queue.convention == 2;
-    if (camera && !pass.roots.runs.empty()) *camera = pass.roots.Projection(source.width, source.height, jitter, lens);
     queue.borrowed_token = source.token;
     return result;
   }
@@ -1563,10 +1590,13 @@ class Observer {
       return {};
     };
     if (queue.incomplete || target.frame.epoch == 0 || target.frame.sequence == 0) return reject(CaptureStatus::INCOMPLETE);
+    // The Bridge may have selected a smaller scene inside a padded DSV.
+    // Match the actual draw region, not the dimensions of the display.
+    const auto* primary = target.follow_primary && other && other->primary_depth.token ? &other->primary_depth.surface : nullptr;
     internal::SurfaceSummary* selected = nullptr;
     for (auto& summary : queue.surfaces) {
       const auto& surface = summary.surface;
-      if (surface.viewport != target.viewport
+      if ((primary ? !surface.MatchesDepthSurface(*primary) : surface.viewport != target.viewport)
           || (target.depth_resource != 0 && surface.depth_resource != target.depth_resource)
           || (target.depth_view != 0 && !internal::HasDepthView(summary.depth_views, target.depth_view))) continue;
 #if defined(NR_NEXUS_DEV_CONTROL)
