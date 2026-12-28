@@ -3054,7 +3054,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     if (!have.motion && !sl_tags && (!native_guides || !native_guides->dx12_full_sr_output)) return;
   }
   const bool depth_supplied = frame.native_depth != nullptr;
-  if (!depth_supplied && !have.depth && !game_guides && !bridged && observed_depth && (fg_guides || ordinary_dlaa || video_guides)) {
+  if (!depth_supplied && !have.depth && !game_guides && !bridged && observed_depth && (fg_guides || before_nr || video_guides)) {
     frame.native_depth = ordinary_dlaa ? ResolveOrdinaryDepth12(stream, owner->second, native_queue, frame)
         : ResolveSceneDepth12(stream, native_queue, frame);
     if (frame.native_depth) frame.native_depth_inverted = observed_depth.source.reversed;
