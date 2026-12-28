@@ -44,6 +44,7 @@
 #include "vfg_inference_dx12.hpp"
 #include "vfg_scrgb_codec_dx12.hpp"
 #include "xefg_streamline_output.hpp"
+#include "../ui/layer_view_owned_dx12.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 using Microsoft::WRL::ComPtr;
@@ -3886,6 +3887,8 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
   counters_.last_present_result = result;
   receipt->generation_scheduled = confirmed;
   if (confirmed) {
+    ui::layer_view::PublishColorOnlyDx12(reinterpret_cast<uintptr_t>(worker_->device.Get()), reinterpret_cast<uintptr_t>(this),
+        pending.base.Get(), pending.source.epoch, pending.source.sequence, provider_reset);
     generated_presents_ += submission.host.presented - 1;
     counters_.generated_callbacks += submission.host.presented - 1;
     pending.next_phase = batch->EndPhase();
@@ -4836,6 +4839,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         pending.next_phase = phase + 1;
         pending.generated_copy.reset();
         pending.retry_phase.reset();
+        ui::layer_view::PublishColorOnlyDx12(reinterpret_cast<uintptr_t>(worker_->device.Get()), reinterpret_cast<uintptr_t>(this),
+            pending.base.Get(), pending.source.epoch, pending.source.sequence, false);
         ++generated_presents_;
         ++counters_.generated_callbacks;
 #if defined(NR_NEXUS_DEV_CONTROL)

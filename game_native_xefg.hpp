@@ -1301,6 +1301,42 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   gpu.Mark(3);
 #endif
   ++s.phases_recorded;
+  namespace lv = ui::layer_view;
+  if (phase == 1 && lv::ObserveWanted(lv::Reader::FG)) {
+    try {
+      const auto plane = [](const recording::Image& image) {
+        return lv::Dx12Plane(image.resource, image.x, image.y, image.width, image.height);
+      };
+      const auto m = plane(current.input.motion);
+      const auto d = plane(current.input.depth);
+      const auto c = plane(current.input.hudless.resource ? current.input.hudless : current.input.color);
+      const bool inverted = (s.model.Format().flags & XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH) != 0;
+      lv::Details details{.api = lv::Api::DX12, .consumer = lv::Reader::FG,
+          .device = reinterpret_cast<uintptr_t>(s.device.Get()), .context = reinterpret_cast<uintptr_t>(handle),
+          .color = c.resource, .epoch = history_epoch, .sequence = s.frame_id,
+          .motion = m, .depth = d, .motion_scale_x = current.input.motion_scale[0], .motion_scale_y = current.input.motion_scale[1],
+          .jitter_x = current.input.jitter[0], .jitter_y = current.input.jitter[1], .jitter_known = true,
+          .reset = current.input.reset != 0, .depth_direction_known = true, .depth_near_one = inverted, .camera_known = true,
+          .camera = current.input.projection, .render_width = m.region.width, .render_height = m.region.height,
+          .output_width = c.region.width, .output_height = c.region.height};
+      lv::Inputs view{.depth = d.region, .motion = m.region, .current = c.region,
+          .motion_to_uv_x = m.region.width ? details.motion_scale_x / m.region.width : 0.f,
+          .motion_to_uv_y = m.region.height ? details.motion_scale_y / m.region.height : 0.f,
+          .depth_direction_known = true, .depth_near_one = inverted};
+      if (lv::Wanted(lv::Reader::FG)) {
+        ComputeStateEnvelope state(list);
+        state.StopCapture();
+        const bool restore = state.CanInject();
+        if (restore) state.MarkInjectionCommandsRecorded();
+        const InjectedCommandScope injected;
+        lv::ObserveBorrowedDx12(list, details, view,
+            {.depth = lv::Dx12Read(d, true), .motion = lv::Dx12Read(m), .current = lv::Dx12Read(c)},
+            {read, read, read}, restore);
+      } else {
+        lv::PublishDetails(details);
+      }
+    } catch (...) {}
+  }
   if (phase == count) {
     ++s.groups_recorded;
     CompleteGroup(handle, owner, history_epoch, count + 1, SteadyNowNs());

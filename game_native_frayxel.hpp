@@ -801,6 +801,13 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     list->CopyBufferRegion(flags, 0, s.disable.Get(), image.image ? 0 : 4, sizeof(uint32_t));
   }
   group.generated &= image.image != nullptr;
+  if (delivery == PhaseColourDelivery::Interpolate && image.image && ui::layer_view::ObserveWanted(ui::layer_view::Reader::FG)) {
+    ComPtr<ID3D12Device> view_device;
+    if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&view_device)))) {
+      ui::layer_view::PublishColorOnlyDx12(reinterpret_cast<uintptr_t>(view_device.Get()), reinterpret_cast<uintptr_t>(handle),
+          input, group.epoch, group.sequence, group.reset, window->width, window->height);
+    }
+  }
   return NVSDK_NGX_Result_Success;
 }
 }  // namespace native_game_frayxel
