@@ -304,7 +304,7 @@ class NrStages {
       // Fold both groups in execution order, including partial writeback.
       written_.pass_count += write.pass_count;
       written_.workload = (written_.workload ^ write.workload) * 1099511628211ull;
-      if (write.motion_source) written_.motion_source = write.motion_source;
+      if (write.motion_source || write.scene_motion != scene_feed::Source::NONE) written_.motion_source = write.motion_source;
       if (write.scene_motion != scene_feed::Source::NONE || write.scene_depth != scene_feed::Source::NONE) {
         written_.scene_motion = write.scene_motion;
         written_.scene_depth = write.scene_depth;
@@ -372,8 +372,7 @@ class NrStages {
           }
           scene.Record(fence, value, scene_feed::Consumer::NR, written_.scene_motion, written_.scene_depth);
         }
-        auto& count = estimated_ ? present_guides_estimated : native_ ? present_guides_real : present_guides_neutral;
-        count.fetch_add(1, std::memory_order_relaxed);
+        CountPresentGuideUsage(written_.scene_motion, written_.scene_depth, estimated_, native_);
       }
       const SourceStageScope source(this, true);
       mixed_stage_terminal = terminal_;
@@ -649,7 +648,9 @@ class NrStages {
         split_->colors = {color, nullptr};
       }
     }
-    if (accepted && stage.recording.output_ready && write->motion_source) guide_size_ = {width, height};
+    if (accepted && stage.recording.output_ready && (write->motion_source || write->scene_motion != Source::NONE)) {
+      guide_size_ = {width, height};
+    }
     if (touched) {
       submission::TrackUse(commands_, motion);
       submission::TrackUse(commands_, depth);

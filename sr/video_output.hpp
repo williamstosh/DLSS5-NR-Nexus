@@ -287,6 +287,24 @@ class GuideScope {
   temporal_backend::client::Delivery delivery_;
 };
 
+inline void ObserveNrGuides(sr::video::Observation& observation, const PresentNrColorWrite& written,
+                            VideoExtent grid, bool prefix_submitted) noexcept {
+  using scene_feed::Source;
+  // The older backend enum cannot express a reconstructed motion field.
+  auto motion = written.scene_motion;
+  if (motion == Source::NONE) {
+    if (!written.motion_source) return;
+    motion = scene_feed::MotionSource(*written.motion_source);
+    if (motion == Source::NONE) motion = Source::NEUTRAL;
+  }
+  observation.nr_motion = motion == Source::GAME ? "native" : scene_feed::Name(motion);
+  observation.flow_deferred = motion == Source::NVOF && prefix_submitted;
+  if (grid.width && grid.height) {
+    observation.guide_width = grid.width;
+    observation.guide_height = grid.height;
+  }
+}
+
 class Output final : public temporal_backend::VideoOutputDx12 {
   using State = sr::video::State;
   using Mode = sr::video::Mode;
@@ -572,17 +590,8 @@ class Output final : public temporal_backend::VideoOutputDx12 {
       latest_.after = nr_.Record(frame, frame.output, {stage_plan::Stage::PRESENT, split, passes - split},
                                  guides, true, signature_, lite_vk);
     }
-    if (const auto motion = nr_.Written().motion_source) {
-      using Motion = temporal_backend::MotionSourceDx12;
-      latest_.flow_deferred = *motion == Motion::NV_ESTIMATED && frame.prefix && frame.prefix->submitted;
-      latest_.nr_motion = *motion == Motion::NATIVE ? "native" : *motion == Motion::NV_ESTIMATED ? "nvof"
-          : *motion == Motion::AMD_ESTIMATED ? "amd" : "neutral";
-      const auto grid = nr_.GuideSize();
-      if (!present_sr_) {
-        latest_.guide_width = grid.width;
-        latest_.guide_height = grid.height;
-      }
-    }
+    ObserveNrGuides(latest_, nr_.Written(), present_sr_ ? VideoExtent{} : nr_.GuideSize(),
+                    frame.prefix && frame.prefix->submitted);
     // Report the selected guides as consumed only after the SR queue submission.
     if (present_sr_ && latest_.state == State::ACTIVE) {
       report_ = PendingReport{previous, input.Format, frame.color_space, status};

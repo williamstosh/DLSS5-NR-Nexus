@@ -353,6 +353,47 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
           "a replaced application output cannot inherit a video receipt");
     scene.application_output = output_a;
   }
+  {
+    using addon::scene_feed::Source;
+    using Motion = backend::MotionSourceDx12;
+    const auto observe = [&](Source source, std::optional<Motion> backend_motion, bool sr = false) {
+      auto written = completed;
+      written.scene_motion = source;
+      written.motion_source = backend_motion;
+      addon::sr::video::Observation video{.guide_width = 1280, .guide_height = 720};
+      r::video::ObserveNrGuides(video, written, sr ? backend::VideoExtent{} : backend::VideoExtent{640, 360}, true);
+      return video;
+    };
+    const auto discovered = observe(Source::DISCOVERED, Motion::NATIVE);
+    const auto rebuilt = observe(Source::RECONSTRUCTED, std::nullopt);
+    const auto scaled = observe(Source::RECONSTRUCTED, std::nullopt, true);
+    check(std::string_view(discovered.nr_motion) == "discovered" && std::string_view(rebuilt.nr_motion) == "reconstructed"
+              && rebuilt.guide_width == 640 && rebuilt.guide_height == 360 && !rebuilt.flow_deferred
+              && std::string_view(scaled.nr_motion) == "reconstructed" && scaled.guide_width == 1280 && scaled.guide_height == 720,
+          "video NR preserves discovered and reconstructed motion without replacing the SR guide grid");
+    const auto deferred = observe(Source::NONE, Motion::NV_ESTIMATED);
+    const auto absent = observe(Source::NONE, std::nullopt);
+    check(std::string_view(observe(Source::GAME, Motion::NATIVE).nr_motion) == "native"
+              && std::string_view(observe(Source::NONE, Motion::NATIVE).nr_motion) == "native"
+              && std::string_view(observe(Source::NONE, Motion::AMD_ESTIMATED).nr_motion) == "amd"
+              && std::string_view(observe(Source::NONE, Motion::UNAVAILABLE).nr_motion) == "neutral"
+              && std::string_view(deferred.nr_motion) == "nvof" && deferred.flow_deferred
+              && std::string_view(absent.nr_motion) == "none" && absent.guide_width == 1280,
+          "legacy video motion labels, deferred NVOF and unmeasured fields keep their meaning");
+
+    const auto real = r::present_guides_real.load();
+    const auto estimated = r::present_guides_estimated.load();
+    const auto neutral = r::present_guides_neutral.load();
+    r::CountPresentGuideUsage(Source::DISCOVERED, Source::PLANE, true, false);
+    r::CountPresentGuideUsage(Source::NEUTRAL, Source::DISCOVERED, false, false);
+    r::CountPresentGuideUsage(Source::NVOF, Source::DISCOVERED, false, true);
+    r::CountPresentGuideUsage(Source::RECONSTRUCTED, Source::DISCOVERED, false, true);
+    check(r::present_guides_real.load() == real + 2 && r::present_guides_estimated.load() == estimated + 2
+              && r::present_guides_neutral.load() == neutral,
+          "video and ordinary groups count real single fields and give derived motion precedence over depth");
+    r::present_guides_real.store(real);
+    r::present_guides_estimated.store(estimated);
+  }
   const auto video_color = [&](const r::PresentNrColorWrite& written = {}) {
     const addon::RuntimeLock lock(r::runtime_mutex);
     auto color = r::video::MonitorColor::Match(video_frontend, video_buffer, configuration);
