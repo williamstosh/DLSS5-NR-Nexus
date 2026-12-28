@@ -485,6 +485,12 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
             if (!decoded || !fields->depth) return {};
             auto frame = writer->RecordNormalized(channel, index, device, immediate, fields->depth.Get(), fields->depth_id);
             scene.has_depth = frame.texture != 0;
+            if (frame.texture) {
+              // The shared depth is already near-one. Reproject with the
+              // original DSV convention and the matrix from the copied draw.
+              frame.camera = scene_interval.projection.camera;
+              frame.reversed = scene_interval.projection.reversed;
+            }
             return frame;
           });
     };
@@ -600,7 +606,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         const bool discover = sink.RequestedScene();
         const auto fields = scene_interval.Take(displayed, window, state ? state->route.generation : 0,
             sink.CurrentSequence(), discover && sink.RequestedMotion(),
-            discover && !candidate && sink.RequestedDepth() != bridge::DepthDemand::NONE);
+            discover && !candidate && sink.RequestedDepth() != bridge::DepthDemand::NONE, sink.RequestedCamera());
         accepted = submit_current(immediate, displayed, candidate, source_depth_dx11, fields ? &*fields : nullptr);
 #if defined(NR_NEXUS_DEV_CONTROL)
         const auto& trace = scene_interval.trace;

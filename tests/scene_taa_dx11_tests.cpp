@@ -311,7 +311,7 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   const auto present = [&](bool motion, bool need_depth, [[maybe_unused]] uint32_t draws = graph::policy::kMinSceneDraws,
                            [[maybe_unused]] bool isolated = false) {
     bridge::Interval frame(context, color.Get());
-    auto fields = frame.Take(color.Get(), nullptr, EPOCH, ++sequence, motion, need_depth);
+    auto fields = frame.Take(color.Get(), nullptr, EPOCH, ++sequence, motion, need_depth, motion && need_depth);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (fields) {
       const auto& trace = frame.trace;
@@ -348,6 +348,10 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   };
   upload();
   single(dsv.Get());
+  ComPtr<ID3D11Buffer> bound;
+  const D3D11_BUFFER_DESC constant_desc{.ByteWidth = 128, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+  Check(SUCCEEDED(device->CreateBuffer(&constant_desc, nullptr, &bound)), "persistent VS binding");
+  context->VSSetConstantBuffers(1, 1, bound.GetAddressOf());
   const auto isolated = present(true, true, 1, true);
   Check(isolated && isolated->depth && !isolated->motion && isolated->frame.sequence == sequence
         && isolated->depth_id == feed::internal::SurfaceId(depth.Get()), "single independent depth draw");
@@ -357,6 +361,29 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   const float near_one = *static_cast<const float*>(result.pData);
   context->Unmap(staging.Get(), 0);
   Check(near_one == .75f, "single depth draw uses the current near-one value");
+  {
+    // Reuse the Bridge VS observer with an actual depth draw. A later CPU
+    // upload to the same buffer must not replace the matrix that drew it.
+    namespace api = reshade::api;
+    auto* reader = graph::window.tracker->depth_source.vertex.get();
+    Check(reader != nullptr, "request the camera with independent depth and motion");
+    constexpr float fx = float(HEIGHT) / WIDTH;
+    std::array<float, 32> matrices{1, 0, 0, 2, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+                                   fx, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1.1f, -.9f, 0, 0, 1, 0};
+    const api::resource cb{reinterpret_cast<uintptr_t>(bound.Get())};
+    const api::resource_desc buffer{sizeof(matrices), api::memory_heap::gpu_only, api::resource_usage::constant_buffer};
+    const api::subresource_data data{.data = matrices.data()};
+    reader->buffers.Init(cb, buffer, &data);
+    // The game does not bind this slot again after observation starts.
+    single(dsv.Get());
+    matrices[3] = 4;
+    reader->buffers.Update(cb, 0, sizeof(matrices), matrices.data(), &reader->draws);
+    bridge::Interval frame(context, color.Get());
+    const auto fields = frame.Take(color.Get(), nullptr, EPOCH, ++sequence, true, true);
+    Check(fields && fields->depth && !frame.projection.reversed && frame.projection.camera.world_to_clip[3] == 2 * fx
+              && !graph::window.tracker->depth_source.vertex,
+          "forward-Z projection belongs to the drawn depth and observation stops on demand");
+  }
   upload();
   Check(!present(true, true), "a color-only interval has no previous depth");
   single(dsv.Get());

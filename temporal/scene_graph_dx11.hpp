@@ -258,8 +258,8 @@ class Tracker {
   ProbeSummary summary;
 #endif
 
-  void Begin(Frame next, bool need_depth = false) noexcept {
-    depth_source.Begin(need_depth);
+  void Begin(Frame next, bool need_depth = false, bool need_camera = false) noexcept {
+    depth_source.Begin(need_depth, need_camera);
     depth_visible = false;
     if (!finished || frame.epoch != next.epoch || frame.sequence + 1 != next.sequence
         || frame.width != next.width || frame.height != next.height || scene.last.incomplete) {
@@ -750,6 +750,7 @@ class Tracker {
 struct Window {
   static constexpr uint32_t TARGETS = 1, VIEWPORT = 2, DEPTH_STATE = 4, ALL = TARGETS | VIEWPORT | DEPTH_STATE;
   std::atomic_bool watch_depth{false};
+  std::atomic_uint64_t camera_device{0};
   bool depth_requested = false;
   std::mutex mutex;
   std::unique_ptr<Tracker> tracker;
@@ -778,6 +779,7 @@ struct Window {
     if (tracker->finished) return tracker->Finish(id);
     const auto context = active.exchange(nullptr, std::memory_order_acq_rel);
     watch_depth.store(false, std::memory_order_relaxed);
+    camera_device.store(0, std::memory_order_release);
     Flush();
     const auto proof = tracker->Finish(id, context);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -791,6 +793,7 @@ struct Window {
   void Stop() noexcept {
     active.store(nullptr, std::memory_order_release);
     watch_depth.store(false, std::memory_order_relaxed);
+    camera_device.store(0, std::memory_order_release);
     tracker.reset();
     draws = misses = stable = 0;
     reader.reuse = false;
@@ -807,7 +810,7 @@ inline void Reset() noexcept {
 // Only the consumer knows whether the native route actually provided fields.
 // Unsupported scenes pay for short contiguous runs with a bounded retry.
 inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* displayed,
-                    bool requested, bool continuous, bool* reuse, bool need_depth = false) noexcept {
+                    bool requested, bool continuous, bool* reuse, bool need_depth = false, uint64_t camera_device = 0) noexcept {
   std::lock_guard lock(window.mutex);
   *reuse = false;
   if (!requested || !displayed || !continuous || !next.epoch) {
@@ -844,7 +847,8 @@ inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* d
     window.tracker.reset(new (std::nothrow) Tracker{});
     if (!window.tracker) return false;
   }
-  window.tracker->Begin(next, need_depth);
+  window.tracker->Begin(next, need_depth, camera_device != 0);
+  if (window.tracker->depth_source.vertex) window.camera_device.store(camera_device, std::memory_order_release);
   window.watch_depth.store(need_depth, std::memory_order_relaxed);
   ++window.windows;
   // Continue tracing every displayed image, including the shader, binding
@@ -934,6 +938,7 @@ inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) 
       if (count != 1) binding.viewport = {};
     }
   }
+  if (window.bindings.depth_reversed) window.tracker->depth_source.CameraDraw(context, window.bindings.depth);
   if (!depth_only) {
     ++window.draws;
   } else if (window.bindings.depth_reversed) {
@@ -950,6 +955,10 @@ inline void OnTargets(api::command_list* list, uint32_t, const api::resource_vie
   if (Current(list)) window.dirty.fetch_or(Window::TARGETS, std::memory_order_relaxed);
 }
 inline void OnDepthState(api::command_list* list, api::pipeline_stage stages, api::pipeline) noexcept {
+  if (stages == api::pipeline_stage::all && window.camera_device.load(std::memory_order_relaxed)) {
+    std::lock_guard lock(window.mutex);
+    if (Current(list) && window.tracker->depth_source.vertex) window.tracker->depth_source.vertex->buffers.Unbind();
+  }
   if (window.watch_depth.load(std::memory_order_relaxed) && (stages & api::pipeline_stage::depth_stencil) != api::pipeline_stage{}
       && Current(list)) window.dirty.fetch_or(Window::DEPTH_STATE, std::memory_order_relaxed);
 }
@@ -1046,6 +1055,10 @@ inline void NoteCommand(ID3D11DeviceContext* context, api::indirect_command type
 #endif
     if (unsupported) {
       // ReShade's execute notification alone cannot replay all bindings.
+      if (auto& camera = window.tracker->depth_source.vertex) {
+        camera->buffers.Unknown();
+        camera->initial = true;
+      }
       window.tracker->scene.trace.Invalidate("unobserved_commands");
       window.dirty.store(Window::ALL, std::memory_order_relaxed);
     }

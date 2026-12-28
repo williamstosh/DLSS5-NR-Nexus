@@ -16,6 +16,7 @@
 #endif
 
 #include "scene_inputs_dx11.hpp"
+#include "scene_graph_dx11.hpp"
 #include "scene_ue4_layout_dx11.hpp"
 
 namespace renodx::addons::dlss5::scene_feed::dx11 {
@@ -309,18 +310,49 @@ struct Constants {
 };
 inline Constants constants;
 
+// The depth owner also sees the existing constant events. It is active
+// only for a missing motion field on a source requesting camera recovery.
+template <class F>
+inline void VisitCamera(reshade::api::device* device, reshade::api::command_list* list, F visit) noexcept {
+  auto& graph = discovery::window;
+  const auto id = graph.camera_device.load(std::memory_order_acquire);
+  if (!id || device->get_native() != id) return;
+  std::lock_guard lock(graph.mutex);
+  if (graph.camera_device.load(std::memory_order_relaxed) != id || (list && !discovery::Current(list))) return;
+  visit(*graph.tracker->depth_source.vertex);
+}
+
+inline void OnVertexBind(reshade::api::command_list* list, reshade::api::shader_stage stages,
+                         reshade::api::pipeline_layout, uint32_t, const reshade::api::descriptor_table_update& update) noexcept {
+  if (update.type != reshade::api::descriptor_type::constant_buffer || (stages & reshade::api::shader_stage::vertex) == 0
+      || !discovery::window.camera_device.load(std::memory_order_relaxed)) return;
+  VisitCamera(list->get_device(), list, [&](auto& vertex) {
+    if (const auto* ranges = static_cast<const reshade::api::buffer_range*>(update.descriptors)) {
+      for (uint32_t i = 0; i < update.count && update.binding + i < bridge::camera_vs::kSlots; ++i) {
+        vertex.buffers.Observe(list->get_device(), ranges[i].buffer);
+      }
+    }
+    vertex.buffers.Bind(update);
+  });
+}
+
 inline void OnConstantInit(reshade::api::device* device, const reshade::api::resource_desc& desc,
                            const reshade::api::subresource_data* initial, reshade::api::resource_usage,
                            reshade::api::resource resource) noexcept {
   using Usage = reshade::api::resource_usage;
-  if (constants.active_device.load(std::memory_order_relaxed) == 0
-      || desc.type != reshade::api::resource_type::buffer || (desc.usage & Usage::constant_buffer) == Usage::undefined
+  if (desc.type != reshade::api::resource_type::buffer || (desc.usage & Usage::constant_buffer) == Usage::undefined
       || initial == nullptr || initial->data == nullptr) return;
+  VisitCamera(device, nullptr, [&](auto& vertex) { vertex.buffers.Init(resource, desc, initial); });
+  if (constants.active_device.load(std::memory_order_relaxed) == 0) return;
   constants.Write(device->get_native(), resource.handle, desc.buffer.size, 0, desc.buffer.size, initial->data, ConstantSource::INITIAL);
 }
 
 inline bool OnConstantUpdate(reshade::api::device* device, const void* data, reshade::api::resource resource,
                              uint64_t offset, uint64_t size) noexcept {
+  VisitCamera(device, nullptr, [&](auto& vertex) {
+    vertex.buffers.Observe(device, resource);
+    vertex.buffers.Update(resource, offset, size, data, &vertex.draws);
+  });
   const auto watched = constants.active_device.load(std::memory_order_acquire);
   if (watched == 0 || watched != device->get_native() || resource.handle == 0) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -337,26 +369,30 @@ inline bool OnConstantUpdate(reshade::api::device* device, const void* data, res
   return false;
 }
 
-inline void OnConstantDestroy(reshade::api::device*, reshade::api::resource resource) noexcept {
+inline void OnConstantDestroy(reshade::api::device* device, reshade::api::resource resource) noexcept {
+  VisitCamera(device, nullptr, [&](auto& vertex) { vertex.buffers.Destroy(resource); });
   constants.Invalidate(resource.handle);
 }
 
-inline void OnConstantMap(reshade::api::device*, reshade::api::resource resource, uint64_t, uint64_t,
+inline void OnConstantMap(reshade::api::device* device, reshade::api::resource resource, uint64_t, uint64_t,
                           reshade::api::map_access access, void**) noexcept {
   if (access != reshade::api::map_access::read_only) {
+    VisitCamera(device, nullptr, [&](auto& vertex) { vertex.buffers.Invalidate(resource, &vertex.draws); });
     constants.Invalidate(resource.handle, ConstantSource::MAP);
   }
 }
 
-inline bool OnConstantCopy(reshade::api::command_list*, reshade::api::resource, reshade::api::resource dest) noexcept {
+inline bool OnConstantCopy(reshade::api::command_list* list, reshade::api::resource, reshade::api::resource dest) noexcept {
+  if (discovery::window.camera_device.load(std::memory_order_relaxed)) {
+    VisitCamera(list->get_device(), list, [&](auto& vertex) { vertex.buffers.Invalidate(dest, &vertex.draws); });
+  }
   constants.Invalidate(dest.handle, ConstantSource::COPY);
   return false;
 }
 
-inline bool OnConstantRegionCopy(reshade::api::command_list*, reshade::api::resource, uint64_t,
+inline bool OnConstantRegionCopy(reshade::api::command_list* list, reshade::api::resource source, uint64_t,
                                  reshade::api::resource dest, uint64_t, uint64_t) noexcept {
-  constants.Invalidate(dest.handle, ConstantSource::COPY);
-  return false;
+  return OnConstantCopy(list, source, dest);
 }
 
 inline void OnConstantExecute(reshade::api::command_list* primary, reshade::api::command_list*) noexcept {

@@ -5,13 +5,21 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <new>
 #include <optional>
 #include <utility>
 
 #include "scene_inputs_dx11.hpp"
+#include "../bridge/scene_camera_vs.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 
 namespace renodx::addons::dlss5::scene_feed::dx11::discovery {
+
+struct DepthProjection {
+  bridge::SceneProjection camera;
+  bool reversed = true;  // Decoded temporal inputs already use near-one Z.
+};
 
 // A private copy of this application's depth plane. The native DSV and
 // texture may be cleared or released before a consumer is ready.
@@ -25,6 +33,7 @@ struct DepthImage {
   uint32_t width = 0, height = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   bool reversed = false, decoded = false;
+  bridge::SceneProjection camera;
 };
 
 namespace depth_policy = ::scene_feed::live_policy;
@@ -79,11 +88,48 @@ class DepthSource {
     }
     context->CopySubresourceRegion(image.copy.Get(), 0, 0, 0, 0, source_.Get(), 0, nullptr);
     image.reversed = direction_.reversed;
+    image.camera = vertex ? vertex->buffers.Pick(vertex->draws) : bridge::SceneProjection{};
     image.decoded = false;
     return true;
   }
 
  public:
+  struct VertexCamera {
+    bridge::camera_vs::Observer buffers;
+    bridge::camera_vs::Tally draws;
+    bool initial = true;
+
+    // A VS can stay bound across Present and across a period without
+    // demand. Snapshot bindings once, then follow descriptor updates.
+    void ReadBindings(ID3D11DeviceContext* context) noexcept {
+      namespace api = reshade::api;
+      constexpr UINT slots = bridge::camera_vs::kSlots;
+      ID3D11Buffer* bound[slots]{};
+      UINT first[slots]{}, count[slots]{};
+      ComPtr<ID3D11DeviceContext1> ranged;
+      if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&ranged)))) {
+        ranged->VSGetConstantBuffers1(0, slots, bound, first, count);
+      } else {
+        context->VSGetConstantBuffers(0, slots, bound);
+      }
+      api::buffer_range ranges[slots]{};
+      for (UINT i = 0; i < slots; ++i) {
+        ComPtr<ID3D11Buffer> buffer;
+        buffer.Attach(bound[i]);
+        if (!buffer) continue;
+        const api::resource cb{reinterpret_cast<uintptr_t>(buffer.Get())};
+        if (!buffers.Known(cb)) {
+          D3D11_BUFFER_DESC desc{};
+          buffer->GetDesc(&desc);
+          buffers.Init(cb, {desc.ByteWidth, api::memory_heap::gpu_only, api::resource_usage::constant_buffer}, nullptr);
+        }
+        ranges[i] = {cb, uint64_t{first[i]} * 16, ranged ? uint64_t{count[i]} * 16 : UINT64_MAX};
+      }
+      buffers.Bind({.binding = 0, .count = slots, .type = api::descriptor_type::constant_buffer, .descriptors = ranges});
+      initial = false;
+    }
+  };
+  std::unique_ptr<VertexCamera> vertex;
   DepthImage image;
   ID3D11DeviceContext* owner = nullptr;
   bool enabled = false, following = false;
@@ -94,11 +140,14 @@ class DepthSource {
   } observation;
 #endif
 
-  void Begin(bool requested) noexcept {
+  void Begin(bool requested, bool need_camera = false) noexcept {
     if (!requested) {
       if (enabled) *this = {};
       return;
     }
+    if (!need_camera) vertex.reset();
+    else if (!vertex) vertex.reset(new (std::nothrow) VertexCamera{});
+    else vertex->draws = {};
     enabled = true;
     following = false;
     owner = nullptr;
@@ -106,6 +155,14 @@ class DepthSource {
     source_.Reset();
     direction_ = {};
     copied_ = invalid_ = false;
+  }
+
+  // Geometry records can be coalesced. Sample the actual VS binding at
+  // the draw, before another upload or descriptor change can replace it.
+  void CameraDraw(ID3D11DeviceContext* context, const Surface& depth) noexcept {
+    if (!vertex || depth.id != selected_ || !source_) return;
+    if (vertex->initial) vertex->ReadBindings(context);
+    vertex->buffers.Draw(vertex->draws, depth.width, depth.height);
   }
 
   bool NeedsResource() const noexcept { return enabled && !selected_; }
@@ -138,6 +195,7 @@ class DepthSource {
     if (clear) next.Cleared(*clear);
     if (!next.known || (direction_.known && next.reversed != direction_.reversed)) invalid_ = true;
     if (segments_.EndSegment()) copied_ = CopyDepth(context);
+    if (vertex) vertex->draws = {};
   }
 
   uint64_t Finish(ID3D11DeviceContext* context, const depth_policy::DepthUse* uses, size_t count,

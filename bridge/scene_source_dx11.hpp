@@ -55,11 +55,13 @@ inline void Events(bool install) {
   if (install) {
     reshade::register_event<Event::init_pipeline>(feed::OnInitPipeline);
     feed::InstallConstantEvents();
+    reshade::register_event<Event::push_descriptors>(feed::internal::OnVertexBind);
     feed::SetObserver(scene::OnPass, scene::SHADER_CRC32, scene::TAAU_SHADER_CRC32, true);
     reshade::register_event<Event::dispatch>(feed::OnDispatch);
     feed::InstallGraphEvents();
   } else {
     reshade::unregister_event<Event::init_pipeline>(feed::OnInitPipeline);
+    reshade::unregister_event<Event::push_descriptors>(feed::internal::OnVertexBind);
     feed::UninstallConstantEvents();
     reshade::unregister_event<Event::dispatch>(feed::OnDispatch);
     feed::UninstallGraphEvents();
@@ -75,6 +77,7 @@ class Interval {
   const void* chain_;
 
  public:
+  feed::discovery::DepthProjection projection;
 #if defined(NR_NEXUS_DEV_CONTROL)
   struct Trace {
     feed::discovery::DepthSource::Observation depth;
@@ -101,7 +104,7 @@ class Interval {
   // R8 coverage is 0 unknown, 1 reconstructed, 2 game. Only a dense game
   // field reports discovered_motion. Depth is already near-one R32F.
   std::optional<Fields> Take(ID3D11Texture2D* displayed, HWND window, uint64_t generation,
-                             uint64_t sequence, bool need_motion, bool need_depth) noexcept {
+                             uint64_t sequence, bool need_motion, bool need_depth, bool need_camera = false) noexcept {
     auto* context = std::exchange(context_, nullptr);
     if (!context) return {};
     auto& state = internal::selected;
@@ -136,7 +139,7 @@ class Interval {
       // completion so it cannot turn its own observation off.
       discover_depth = need_depth && (!fields || !fields->depth);
       if (discover_depth && display != scene::DisplayStatus::UNRELATED) {
-        scene::CompleteDepth(context, proof, fields);
+        scene::CompleteDepth(context, proof, fields, &projection);
 #if defined(NR_NEXUS_DEV_CONTROL)
         auto& graph = feed::discovery::window;
         std::lock_guard graph_lock(graph.mutex);
@@ -157,7 +160,8 @@ class Interval {
                      engine, need_motion);
     const bool discover = !fields || fields->layout || !fields->shader_generation || discover_depth;
     feed::OnPresent(context, sequence, desc.Width, desc.Height, true, generation, displayed, discover,
-                    discover ? engine.VerifiedFamily() : feed::MotionFamily::eNone, discover_depth);
+                    discover ? engine.VerifiedFamily() : feed::MotionFamily::eNone, discover_depth,
+                    need_camera && discover_depth && (!fields || !fields->motion) ? output.device : 0);
     return fields;
   }
 };

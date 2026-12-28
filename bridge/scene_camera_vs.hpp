@@ -1,7 +1,11 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#if __has_include(<include/reshade_api.hpp>)
+#include <include/reshade_api.hpp>
+#else
 #include <reshade_api.hpp>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -161,6 +165,17 @@ class Observer {
     }
     for (auto& saved : store_->retained) {
       if (saved.run.resource == resource.handle) saved.run = {};
+    }
+  }
+
+  // A demand-driven reader may start after the game created its buffers.
+  bool Known(api::resource resource) const noexcept {
+    return store_ && store_->buffers.contains(resource.handle);
+  }
+
+  void Observe(api::device* device, api::resource resource) noexcept {
+    if (resource.handle && !Known(resource)) {
+      Init(resource, device->get_resource_desc(resource), nullptr);
     }
   }
 
