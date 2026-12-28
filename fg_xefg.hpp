@@ -460,8 +460,17 @@ struct TaggedResource {
   ComPtr<ID3D12Device> recording_device;
   ComPtr<ID3D12Device> native_recording_device;
 };
+constexpr uint8_t kDepthRole = 1u;
+constexpr uint8_t kMotionRole = 2u;
+constexpr uint8_t kNativeGuideRoles = kDepthRole | kMotionRole;
+
+constexpr uint8_t NativeGuideRole(int32_t type) noexcept {
+  return type == 1 ? kDepthRole : type == 2 ? kMotionRole : 0;
+}
+
 struct Frame {
   std::array<TaggedResource, 4> resources;
+  uint8_t native_guide_roles = 0;
   std::vector<std::shared_ptr<Surface>> captures;
   abi::Constants constants{};
   abi::Resource region{};
@@ -638,8 +647,6 @@ struct Context {
   uint32_t last_id = 0;
   bool fresh_id = false;
   bool last_id_known = false;
-  uint32_t source_native_guide_id = 0;
-  uint8_t source_native_guides = 0;
   bool enabled = false;
   ComPtr<IUnknown> bridge_application_device11;
   ComPtr<IUnknown> bridge_proxy_device11;
@@ -1194,6 +1201,12 @@ inline std::shared_ptr<Frame> GetFrame(Context* context, uint32_t id, bool creat
   return frame;
 }
 
+inline uint8_t CurrentNativeGuideRoles(const Context& context) {
+  if (!context.fresh_id) return 0;
+  const auto frame = context.frames.find(context.present_id);
+  return frame == context.frames.end() ? 0 : frame->second->native_guide_roles;
+}
+
 inline void ReleaseFrames(Context* context, std::map<uint32_t, std::shared_ptr<Frame>>* released_frames = nullptr) {
   output_framerate::ReleaseXeFGOutput(context->output_identity);
   context->output_identity = {};
@@ -1717,10 +1730,11 @@ inline SourceTemporalSnapshot FindSourceTemporal(uintptr_t owner,
       if (snapshot.context != nullptr) return {};
       snapshot.context = candidate;
       snapshot.queue = candidate->queue;
+      const auto native_roles = CurrentNativeGuideRoles(*candidate);
       snapshot.access = {.queue = snapshot.queue.Get(), .output = candidate->output_identity,
           .source_owner = candidate_owner, .source_generation = source->generation,
           .context = reinterpret_cast<uintptr_t>(handle), .epoch = candidate->epoch,
-          .native_guides = candidate->source_native_guides == 3};
+          .native_guides = native_roles == kNativeGuideRoles};
     }
   }
   return snapshot;
@@ -1914,11 +1928,6 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
                 && context->device_identity.Get() == registration->device12.Get() && context->output_identity) {
               registration->temporal_context = context;
               registration->temporal_context_epoch = epoch;
-            }
-            for (const auto& [handle, candidate] : state.contexts) {
-              if (candidate->proxy_identity == registration->identity || candidate == temporal_context) {
-                candidate->source_native_guides = 0;
-              }
             }
           }
         }
@@ -3626,6 +3635,10 @@ struct SdkHooks {
     const abi::Resource* forwarded = data;
     bool omitted = false;
     bool need_tag_device = false;
+    const auto* source = BridgeSourcePresent::current;
+    const bool temporal_tag = source != nullptr && (source->root->temporal_feeding || source->root->temporal_fed)
+        && source->root->temporal_access.context == reinterpret_cast<uintptr_t>(handle);
+    const uint8_t native_role = data != nullptr && !temporal_tag ? NativeGuideRole(data->type) : 0;
     try {
       // Only AUTO without UI composition may omit the optional color. NR Off
       // always forwards it; a frame tagged before NR resumes must remain
@@ -3811,22 +3824,16 @@ struct SdkHooks {
       }
     }
     try {
-      const auto* source = BridgeSourcePresent::current;
-      const bool temporal_tag = source != nullptr && (source->root->temporal_feeding || source->root->temporal_fed)
-          && source->root->temporal_access.context == reinterpret_cast<uintptr_t>(handle);
-      if (!temporal_tag && status == 0 && data != nullptr && data->resource != nullptr
-          && (data->type == 1 || data->type == 2) && data->size.x != 0 && data->size.y != 0) {
-        std::unique_lock lock(state.mutex);
-        if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
-          if (it->second->source_native_guide_id != id) {
-            it->second->source_native_guide_id = id;
-            it->second->source_native_guides = 0;
-          }
-          it->second->source_native_guides |= static_cast<uint8_t>(1u << (data->type - 1));
-        }
-      }
       if (frame != nullptr && data != nullptr) {
         std::unique_lock lock(state.mutex);
+        if (status == 0 && native_role != 0) {
+          // SDK acceptance and NR's ability to retain a private copy are
+          // separate facts. Replacing a tag updates only this ID and role.
+          frame->native_guide_roles &= static_cast<uint8_t>(~native_role);
+          if (data->resource != nullptr && data->size.x != 0 && data->size.y != 0) {
+            frame->native_guide_roles |= native_role;
+          }
+        }
         // A rejected call did not replace the SDK's last tag for this ID.
         // An accepted but unreadable replacement invalidates only that role.
         if (status == 0 && data->type == 4) {
@@ -4426,6 +4433,11 @@ inline bool AcceptOrdinaryPresentReceipt(const FrameInput& input, const Ordinary
   return true;
 }
 
+inline OrdinaryPresentAttempt ServiceGuideAttempt(const FrameInput& input) noexcept {
+  const auto* present = internal::recording_service;
+  return present != nullptr && &present->input == &input ? present->ordinary_attempt : OrdinaryPresentAttempt{};
+}
+
 inline bool ServiceWriteCurrent(const FrameInput& input) {
   const auto* const present = internal::recording_service;
   if (present == nullptr || &present->input != &input) return false;
@@ -4798,9 +4810,10 @@ inline bool RegisterSourceSwapchain(uintptr_t owner, IDXGISwapChain* swapchain, 
             break;
           }
           queue = context->queue;
+          const auto native_roles = CurrentNativeGuideRoles(*context);
           access = {.swapchain = swapchain, .queue = queue.Get(), .output = context->output_identity,
               .source_owner = owner, .context = reinterpret_cast<uintptr_t>(handle), .epoch = context->epoch,
-              .native_guides = context->source_native_guides == 3};
+              .native_guides = native_roles == kNativeGuideRoles};
         }
       }
       temporal_owner = access.context != 0 && callbacks.ready(access);

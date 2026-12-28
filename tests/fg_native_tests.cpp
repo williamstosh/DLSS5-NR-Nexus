@@ -6305,6 +6305,43 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       std::cout << "PASS ordinary DX12 capture reserve protects replayable slots and reclaims retired regular slots\n";
     }
     if (r3_warp) {
+      namespace addon = renodx::addons::dlss5;
+      namespace scene = addon::scene_feed;
+      namespace backend = addon::temporal_backend;
+      auto sdk_depth = gpu.Texture(8, 8, DXGI_FORMAT_R32_FLOAT);
+      auto sdk_motion = gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT);
+      auto motion = gpu.Texture(4, 4, DXGI_FORMAT_R16G16_FLOAT);
+      auto depth = gpu.Texture(4, 4, DXGI_FORMAT_R16_FLOAT);
+      backend::client::Delivery packet;
+      packet.motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
+      packet.discovered_depth = true;
+      packet.native_depth = packet.native_depth_convention_known = true;
+      packet.guides = {.motion = motion.Get(), .depth = depth.Get(), .width = 4, .height = 4,
+                       .motion_ready = true, .depth_ready = true};
+      native::fg_service::Slot slot;
+      addon::fg::FrameInput only_depth{.depth = sdk_depth.Get(), .color_width = 8, .color_height = 8,
+                                      .depth_x = 2, .depth_y = 1, .depth_width = 6, .depth_height = 7};
+      const auto added_motion = native::fg_service::BindServiceGuideSupplement(&slot, &only_depth, packet, false);
+      Check(added_motion.motion == scene::Source::AMD && added_motion.depth == scene::Source::NONE
+                && only_depth.motion == motion.Get() && only_depth.guide_width == 4 && only_depth.guide_height == 4
+                && only_depth.motion_scale_x == 4.f && only_depth.depth == sdk_depth.Get()
+                && only_depth.depth_x == 2 && only_depth.depth_y == 1 && only_depth.DepthWidth() == 6
+                && only_depth.DepthHeight() == 7,
+          "XeFG pre-FG supplements missing motion without changing the SDK depth rect");
+      addon::fg::FrameInput only_motion{.motion = sdk_motion.Get(), .color_width = 8, .color_height = 8,
+                                       .motion_x = 1, .motion_y = 2, .guide_width = 7, .guide_height = 6};
+      const auto added_depth = native::fg_service::BindServiceGuideSupplement(&slot, &only_motion, packet, false);
+      Check(added_depth.depth == scene::Source::DISCOVERED && added_depth.motion == scene::Source::NONE
+                && only_motion.depth == depth.Get() && only_motion.DepthWidth() == 4 && only_motion.DepthHeight() == 4
+                && only_motion.motion == sdk_motion.Get() && only_motion.motion_x == 1 && only_motion.motion_y == 2,
+          "XeFG pre-FG supplements missing depth without changing the SDK motion rect");
+      packet.native_depth = false;
+      only_motion.depth = nullptr;
+      Check(native::fg_service::BindServiceGuideSupplement(&slot, &only_motion, packet, false).depth == scene::Source::NONE,
+          "a producer plane cannot claim a real XeFG depth field");
+      for (auto& guide : slot.supplemental_guides) native::RetirePresentResource(&guide);
+    }
+    if (r3_warp) {
       namespace guide_queue = renodx::addons::dlss5::native_guide_queue;
       namespace rate = renodx::addons::dlss5::output_framerate;
       const auto saved_fg = native::independent_fg_enabled.exchange(1);

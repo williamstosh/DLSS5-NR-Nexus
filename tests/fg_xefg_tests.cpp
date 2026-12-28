@@ -2208,6 +2208,10 @@ int main(int argc, char** argv) {
 
     first.Tag(42, MOTION, motion.Get());
     first.Tag(42, DEPTH, depth.Get());
+    first.Tag(43, MOTION, motion.Get());
+    Check(Hooks::PresentId(first.handle, 42) == 0
+              && adapter::CurrentNativeGuideRoles(*first.context) == adapter::kNativeGuideRoles,
+          "an accepted future tag does not hide the current SDK guide pair");
     sdk_status = -9;
     Check(Hooks::Constants(first.handle, 42, &refused) == -9, "initial constants rejection masked");
     sdk_status = 0;
@@ -2215,6 +2219,11 @@ int main(int argc, char** argv) {
     Check(service_calls.back().present_id == 42 && !service_calls.back().has_constants
               && !service_calls.back().motion && service_calls.back().depth == depth.Get(),
           "a first rejection cannot import motion constants from another Present ID");
+    Check(adapter::CurrentNativeGuideRoles(*first.context) == 0 && !first.context->frames.contains(42),
+          "proxy Present retires the exact SDK ID");
+    Check(Hooks::PresentId(first.handle, 43) == 0
+              && adapter::CurrentNativeGuideRoles(*first.context) == adapter::kMotionRole,
+          "the next SDK ID carries its independently accepted partial role");
 
     sdk_status = -7;
     first.Tag(43, DEPTH, decoy.Get());
@@ -2222,6 +2231,9 @@ int main(int argc, char** argv) {
     Check(Hooks::Constants(first.handle, 43, &refused) == -7, "rejected constants before retry");
     sdk_status = 0;
     first.Tag(43, HUDLESS, color.Get());
+    first.Tag(43, MOTION, nullptr);
+    Check(adapter::CurrentNativeGuideRoles(*first.context) == 0,
+          "an SDK-accepted removal clears only the active motion role");
     first.Guides(43, depth.Get(), motion.Get());
     first.Present(43);
     Check(service_calls.back().present_id == 43 && service_calls.back().hudless == color.Get()
