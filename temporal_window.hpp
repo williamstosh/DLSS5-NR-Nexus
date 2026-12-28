@@ -1737,6 +1737,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.standalone_source = {};
     stream.carrier_depth12.key = {};
     stream.carrier_depth12.motion.reset();
+    stream.carrier_depth12.clip_to_previous.reset();
     stream.video_source = {};
     auto depth_request = std::move(stream.standalone_depth_request);
     stream.standalone_depth12 = {};
@@ -5127,6 +5128,10 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       if (!projection && delivery.carrier_projection) projection = &*delivery.carrier_projection;
       if (projection) {
         std::ranges::copy(*projection, camera.projection);
+        if (delivery.HasSceneMotion()) {
+          inputs->camera.clip_to_previous = scene && scene->camera_known
+              ? std::optional{scene->clip_to_previous} : state.carrier_depth12.clip_to_previous;
+        }
       } else {
         std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height),
                           camera.projection);

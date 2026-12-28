@@ -73,6 +73,26 @@ struct Frame {
   // Only an external provider which owns all generation can opt in.
   bool color_only = false;
   dlss_mfg::DynamicOptions dynamic{};
+  std::optional<std::array<float, 16>> clip_to_previous;
+
+  void SetReprojection(sl::Constants& values, const sl::float4x4& camera_world,
+                       const sl::float4x4& previous_world, const sl::float4x4& previous_projection) const noexcept {
+    constexpr auto& identity = standalone_xefg_camera::VirtualCamera::VIEW;
+    std::memcpy(&values.clipToLensClip, identity.data(), sizeof(values.clipToLensClip));
+    if (values.reset == sl::eTrue) {
+      values.clipToPrevClip = values.prevClipToClip = values.clipToLensClip;
+      return;
+    }
+    if (clip_to_previous) {
+      std::memcpy(&values.clipToPrevClip, clip_to_previous->data(), sizeof(values.clipToPrevClip));
+    } else {
+      sl::float4x4 camera_to_previous{}, clip_to_previous_view{};
+      sl::calcCameraToPrevCamera(camera_to_previous, camera_world, previous_world);
+      sl::matrixMul(clip_to_previous_view, values.clipToCameraView, camera_to_previous);
+      sl::matrixMul(values.clipToPrevClip, clip_to_previous_view, previous_projection);
+    }
+    sl::matrixFullInvert(values.prevClipToClip, values.clipToPrevClip);
+  }
 };
 
 struct Receipt {
@@ -795,17 +815,7 @@ class Host {
           || presented_epoch_ != frame.source_epoch || frame.source_sequence != previous_sequence_ + 1
           || frame.color_space != previous_color_space_;
       constants.reset = (receipt->reset ? sl::eTrue : sl::eFalse);
-      constexpr auto& identity = standalone_xefg_camera::VirtualCamera::VIEW;
-      std::memcpy(&constants.clipToLensClip, identity.data(), sizeof(constants.clipToLensClip));
-      if (receipt->reset) {
-        constants.clipToPrevClip = constants.prevClipToClip = constants.clipToLensClip;
-      } else {
-        sl::float4x4 camera_to_previous{}, clip_to_previous{};
-        sl::calcCameraToPrevCamera(camera_to_previous, camera_world, previous_world_);
-        sl::matrixMul(clip_to_previous, constants.clipToCameraView, camera_to_previous);
-        sl::matrixMul(constants.clipToPrevClip, clip_to_previous, previous_projection_);
-        sl::matrixFullInvert(constants.prevClipToClip, constants.clipToPrevClip);
-      }
+      frame.SetReprojection(constants, camera_world, previous_world_, previous_projection_);
       sl::Resource depth_resource{sl::ResourceType::eTex2d, depth_input.texture, static_cast<uint32_t>(depth_input.state)};
       sl::Resource motion_resource{sl::ResourceType::eTex2d, motion_input.texture, static_cast<uint32_t>(motion_input.state)};
       sl::Resource hudless{sl::ResourceType::eTex2d, frame.hudless.texture, static_cast<uint32_t>(frame.hudless.state)};

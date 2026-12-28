@@ -52,6 +52,7 @@ struct FrameCamera {
   sdk::CameraDomain domain = sdk::CameraDomain::SCENE;
   bool available = false;
   bool reset_history = false;
+  std::optional<std::array<float, 16>> clip_to_previous;
 };
 
 struct FrameInputs {

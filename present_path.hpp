@@ -888,6 +888,7 @@ struct CarrierDepth12 {
   uint64_t previous_base = 0;
   bridge::CameraHistory cameras;
   std::optional<temporal_backend::SceneMotionDx12> motion;
+  std::optional<std::array<float, 16>> clip_to_previous;
 
   bool Request(const bridge::SourceIdentity& source, IUnknown* chain, IUnknown* color,
                ID3D12CommandQueue* queue, ID3D12Device* device, uint32_t width, uint32_t height,
@@ -901,6 +902,7 @@ struct CarrierDepth12 {
                                    renodx::utils::directx::SameNativeObject)) return false;
     key = current;
     motion.reset();
+    clip_to_previous.reset();
     if (scene) {
       scene->need_depth = need_depth;
       scene->discover_requested = discover;
@@ -913,9 +915,13 @@ struct CarrierDepth12 {
       const auto prior_base = std::exchange(previous_base, pair->current.source.sequence);
       // A source velocity points to a particular base. Carrier can skip
       // posted frames. Absolute camera history still spans the actual pair.
-      const bool skipped = reference && prior_base == reference && prior.generation == current.generation
-          && scene->fields.reference && prior.sequence != scene->fields.reference;
+      const bool follows = reference && prior_base == reference && prior.generation == current.generation;
+      const bool skipped = follows && scene->fields.reference && prior.sequence != scene->fields.reference;
       scene->have_motion = discover && scene->motion && !skipped;
+      if (scene->have_motion && scene->fields.camera_known && follows
+          && prior.display_epoch == current.display_epoch && prior.sequence == scene->fields.reference) {
+        clip_to_previous = scene->fields.clip_to_previous;
+      }
       scene->camera_requested = discover && need_depth;
       temporal_backend::SceneMotionDx12 next{};
       if (cameras.Advance(scene->camera, offer->history.reversed != 0, pair->current.source.sequence,

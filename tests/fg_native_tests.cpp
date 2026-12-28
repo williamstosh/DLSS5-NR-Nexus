@@ -7400,6 +7400,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         restore.Value(&window.prepared_fg_motion);
         restore.Value(&window.temporal_color_version);
         restore.Value(&window.standalone_guides);
+        restore.Value(&window.carrier_depth12);
         restore.Value(&delivery);
         native::independent_fg_enabled = 1;
         native::temporal_guide_estimation_enabled = true;
@@ -7477,6 +7478,59 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
               "the Carrier virtual camera stays continuous across both motion switches but not a skipped frame");
         early.carrier_projection = proof->constants->projection;
         const auto projected = check_carrier(false, scene::Source::RECONSTRUCTED);
+        const auto& identity = backend::standalone_xefg_camera::VirtualCamera::VIEW;
+        auto transform = identity;
+        transform[8] = .25f;
+        const auto resolve_clip = [&](uint64_t prior_sequence) {
+          auto& carrier = window.carrier_depth12;
+          carrier.previous_source = {9, prior_sequence, 3};
+          carrier.previous_base = pair.previous.source.sequence;
+          carrier_test::SourceIdentity id{.generation = 9, .sequence = 23, .display_epoch = 3,
+              .publisher_thread = GetCurrentThreadId()};
+          carrier_test::SceneDelivery incoming{};
+          incoming.motion = motion.Get();
+          incoming.fields = {.reference = 22, .width = width, .height = height,
+              .kind = carrier_test::MotionKind::RECONSTRUCTED, .camera_known = 1, .has_depth = 1,
+              .clip_to_previous = transform, .view_to_clip = *early.carrier_projection};
+          incoming.depth = {.key = {9, 23, 3}, .application = gpu.queue.Get(), .application_color = application_color.Get(),
+              .queue = gpu.queue.Get(), .device = gpu.device.Get(), .image = input.Get(), .history = early.carrier_depth,
+              .width = width, .height = height};
+          current_carrier_scene = &incoming;
+          current_carrier_offer = &incoming.depth;
+          const bool accepted = carrier.Request(id, gpu.queue.Get(), application_color.Get(), gpu.queue.Get(),
+                                                gpu.device.Get(), width, height, &pair);
+          current_carrier_scene = nullptr;
+          current_carrier_offer = nullptr;
+          Check(accepted && incoming.have_motion == (prior_sequence == 22),
+                "Carrier distinguishes the exact source reference from a skipped game frame");
+          const auto inputs = resolve();
+          Check(inputs.camera.available && std::ranges::equal(inputs.camera.projection, *early.carrier_projection),
+                "the optional relative transform leaves the Intel camera and existing guide admission unchanged");
+          return inputs.camera.clip_to_previous;
+        };
+        const bool old_scene = scene::Enabled();
+        scene::SetEnabled(true);
+        backend::standalone_xefg::streamline::Frame sl_frame{};
+        sl_frame.clip_to_previous = resolve_clip(22);
+        sl::float4x4 unit{};
+        std::memcpy(&unit, identity.data(), sizeof(unit));
+        sl::Constants values{};
+        values.clipToCameraView = unit;
+        values.reset = sl::eFalse;
+        sl_frame.SetReprojection(values, unit, unit, unit);
+        Check(sl_frame.clip_to_previous == transform && values.clipToPrevClip[2].x == .25f
+              && values.clipToPrevClip[0].z == 0.f && values.prevClipToClip[2].x == -.25f,
+              "Streamline consumes the original row-vector clip transform and its inverse");
+        values.reset = sl::eTrue;
+        sl_frame.SetReprojection(values, unit, unit, unit);
+        Check(values.clipToPrevClip[2].x == 0.f && values.prevClipToClip[2].x == 0.f,
+              "a Streamline reset ignores the relative camera");
+        sl_frame.clip_to_previous = resolve_clip(21);
+        scene::SetEnabled(old_scene);
+        values.reset = sl::eFalse;
+        sl_frame.SetReprojection(values, unit, unit, unit);
+        Check(!sl_frame.clip_to_previous && values.clipToPrevClip[2].x == 0.f && values.prevClipToClip[2].x == 0.f,
+              "a skipped source does not reuse a stale relative camera in the fallback");
         early.reconstructed_motion = false;
         early.motion_source = Motion::NV_ESTIMATED;
         const auto flow = check_carrier(false, scene::Source::NVOF);

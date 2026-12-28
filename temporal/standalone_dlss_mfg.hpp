@@ -329,6 +329,8 @@ class Window {
       pending_.frame.depth.texture = slot.source.depth.resource;
       pending_.frame.motion.state = pending_.frame.depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
       if (!slot.previous) pending_.frame.constants.resetHistory = 1;
+    } else {
+      pending_.frame.clip_to_previous = resolved.camera.clip_to_previous;
     }
     ++status_.prepared_sources;
     // Establish a read point even if the frontend cancels this source before
