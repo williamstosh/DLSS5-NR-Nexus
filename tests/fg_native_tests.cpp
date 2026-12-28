@@ -7034,7 +7034,9 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           const auto other_output = rate::MatchPresentOutput(other_key, other_buffer);
           Check(other_output && other_output != direct.application_output && !rate::NativeViewportOutput(viewport),
                 "two physical outputs share a Direct queue without an SL viewport binding");
-          const auto check_tags = [&](uint32_t count, bool reject = false, bool legacy = false, bool late_depth = false) {
+          enum class LateDepth { NONE, MATCH, OTHER_FRAME, OTHER_VIEW, UNFRAMED };
+          const auto check_tags = [&](uint32_t count, bool reject = false, bool legacy = false, LateDepth late = LateDepth::NONE) {
+            const bool late_depth = late != LateDepth::NONE;
             const auto sequence = ++sr.sr_sequence;
             direct.temporal_source.pair.current.source.sequence = direct.standalone_source.source_sequence = sequence;
             direct.standalone_source_begin_ns = direct.application_time_ns;
@@ -7051,7 +7053,11 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             // command list has not yet executed when M first becomes usable.
             if (late_depth) {
               gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-              tags::FinishTag(tags::SaveBeforeTag(viewport, static_cast<uint32_t>(sequence), images + 1, 1, gpu.list.Get()), true);
+              const auto view = late == LateDepth::OTHER_VIEW ? viewport + 1 : viewport;
+              std::optional<uint32_t> token = static_cast<uint32_t>(sequence);
+              if (late == LateDepth::OTHER_FRAME) ++*token;
+              if (late == LateDepth::UNFRAMED) token.reset();
+              tags::FinishTag(tags::SaveBeforeTag(view, token, images + 1, 1, gpu.list.Get()), true);
             }
             direct.application_time_ns = native::SteadyNowNs();
             const auto read_tags = [&](const rate::OutputIdentity& output) {
@@ -7070,19 +7076,52 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             if (!late_depth) native::EndOrdinaryPresentAttempt(attempt);
             submit();
             if (late_depth) {
-              const auto both = read_tags(direct.application_output);
+              const auto second = [&] {
+                const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+                return tags::ReadMissing(direct.application_output, gpu.queue.Get(), direct.standalone_source_begin_ns,
+                                         direct.application_time_ns, nullptr, true, false, false);
+              }();
               Check(early.HasGuides(7, sequence) && early.SuppliedMotion() && !early.SuppliedDepth()
-                        && both && both->depth.snapshot && both->motion.snapshot == accepted->motion.snapshot,
-                    "the second SDK submission completes the same token after the first FG read");
+                        && second && second->depth.snapshot && !second->motion.snapshot,
+                    "the second SDK submission makes depth readable independently of motion");
               native::ordinary_present_attempts.at(&face).effects_may_have_written = true;
               native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::NORMAL);
               const auto& joined = direct.standalone_guides;
+              if (late == LateDepth::OTHER_FRAME || late == LateDepth::OTHER_VIEW) {
+                Check(probe.records == 1 && joined.value == early.value && joined.guides.motion == early.guides.motion
+                          && joined.native_motion_source == accepted->motion.identity && !joined.SuppliedDepth(),
+                      "a conflicting late tag leaves the submitted motion and its reader intact");
+                native::EndOrdinaryPresentAttempt(attempt);
+                submit();
+                return;
+              }
               Check(probe.records == 2 && !probe.native_records && !probe.observed.native_motion
-                        && !probe.observed.want_estimated_depth && probe.observed.native_depth == both->depth.texture.Get()
+                        && !probe.observed.want_estimated_depth && probe.observed.native_depth == second->depth.texture.Get()
                         && joined.HasSuppliedGuides(7, sequence) && joined.guides.motion == early.guides.motion
-                        && joined.native_motion_source == both->motion.identity && joined.native_depth_source == both->depth.identity
+                        && joined.native_motion_source == accepted->motion.identity && joined.native_depth_source == second->depth.identity
                         && joined.value > early.value && joined.fence == early.fence && !joined.HasNativePair(7, sequence),
                     "only the newly submitted SL depth is read after effects, preserving motion and both identities");
+              if (late == LateDepth::MATCH) {
+                const auto both = read_tags(direct.application_output);
+                Check(both && both->depth.snapshot == second->depth.snapshot && both->motion.snapshot == accepted->motion.snapshot
+                          && early.motion_tag && joined.depth_tag && joined.depth_tag->frame,
+                      "both submitted roles retain their SL identities for independent readers");
+                auto first = early;
+                auto other = joined;
+                other.guides.motion_ready = false;
+                other.motion_tag.reset();
+                const auto mix = [&] {
+                  auto* motion_owner = &first;
+                  auto* depth_owner = &first;
+                  native::SelectStandaloneFgFields(motion_owner, depth_owner, other, 7, sequence, false);
+                  return motion_owner == &first && depth_owner == &other;
+                };
+                Check(mix(), "compatible fields may cross NR and FG receipts");
+                ++*other.depth_tag->frame;
+                Check(!mix(), "separate receipts must not bypass an explicit token conflict");
+                other.depth_tag.reset();
+                Check(mix(), "an independent depth field does not need a Streamline token");
+              }
               native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::NORMAL);
               Check(probe.records == 2 && !probe.native_records, "a complete pair causes no repeat read");
               native::EndOrdinaryPresentAttempt(attempt);
@@ -7105,13 +7144,17 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           };
           check_tags(1, true);
           check_tags(1);
-          check_tags(1, false, false, true);
+          check_tags(1, false, false, LateDepth::MATCH);
+          check_tags(1, false, false, LateDepth::OTHER_FRAME);
+          check_tags(1, false, false, LateDepth::OTHER_VIEW);
+          check_tags(1, false, false, LateDepth::UNFRAMED);
           check_tags(2);
           check_tags(1, false, true);
           check_tags(1, false, true);
           rate::DestroyPresentOutput(other_key);
           const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
           tags::Retire(viewport);
+          tags::Retire(viewport + 1);
         }
         {
           namespace addon = renodx::addons::dlss5;
@@ -7257,6 +7300,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       pair.current.source.sequence = 4;
       pair.current.region = {0, 0, width, height};
       pair.previous.source.sequence = 3;
+      pair.previous.time.ticks = 48'000'000;
+      pair.current.time.ticks = 64'000'000;
       pair.continuous = true;
       auto application_color = gpu.Texture(width, height, color_format);
       auto motion = gpu.Texture(width, height, DXGI_FORMAT_R16G16_FLOAT);
@@ -7692,7 +7737,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           partial(7, false, true, false, .25f);
           Check(!recorded_input.native_motion && fields.motion_source == Motion::AMD_ESTIMATED
                     && fields.guides.motion == video_motion && fields.native_depth && fields.native_depth_source
-                    && fields.guides.depth == depth.Get() && !fields.native_motion_source && !fields.raster_jitter_uv,
+                    && fields.guides.depth == depth.Get() && !fields.native_motion_source && !fields.raster_jitter_uv
+                    && fields.depth_jitter_uv == std::array{.25f / width, -.125f / height},
                 "Depth-only protocol input keeps native depth when the recorder supplies motion.");
           partial(8, true, true, true, sl::INVALID_FLOAT);
           Check(!recorded_input.native_motion && fields.motion_source == Motion::AMD_ESTIMATED
@@ -7884,6 +7930,22 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                   && unphased.motion.texture == motion.Get() && unphased.depth.texture == depth.Get()
                   && unphased.guides_fence == gpu.fence.Get() && unphased.guides_value == 8,
               "normalized game motion and device depth need neither a fitted camera nor an SDK pair stamp");
+        {
+          const auto saved = delivery;
+          auto depth_reader = delivery;
+          depth_reader.motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
+          depth_reader.depth_jitter_uv = std::array{.25f / width, -.125f / height};
+          native::BindStandaloneFgDepth(delivery, depth_reader);
+          const auto phased = resolve();
+          backend::WindowFrameDx12 fsr{};
+          Check(native::FillTemporalWindowFrame(&window, delivery, &fsr, false, true)
+                    && fsr.jitter_x == .25f && fsr.jitter_y == -.125f, "FSR uses the matching depth phase");
+          Check(phased.camera.available && phased.camera.jitter_pixels == std::array{.25f, -.125f}
+                    && !delivery.game_motion_phase_known && !delivery.HasNativePair(7, 4)
+                    && !depth_reader.raster_jitter_uv && !depth_reader.HasGameMotion(),
+                "FSR and XeFG reuse the phase of the matching depth reader only with normalized game motion");
+          delivery = saved;
+        }
         delivery.reconstructed_motion = true;
         const auto reconstructed = resolve();
         Check(!delivery.HasGameMotion() && !stamp(4, {.25f, -.125f}) && !delivery.HasNativePair(7, 4)

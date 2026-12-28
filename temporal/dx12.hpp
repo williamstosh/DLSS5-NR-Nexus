@@ -988,10 +988,11 @@ struct Context {
     if (supplement.slot == submitted.slot && submitted.source_generation == generation && submitted.source_sequence == sequence) {
       // A rejected recording cannot replace the last submitted product.
       auto& receipt = receipts[previous_slot];
-      if (supplement.guides.motion != receipt.motion) {
-        previous_motion_source = MotionSourceDx12::NATIVE;
-        previous_jitter = supplement.jitter;
-      }
+      const bool new_motion = supplement.guides.motion != receipt.motion;
+      if (new_motion) previous_motion_source = MotionSourceDx12::NATIVE;
+      // D may be the sole carrier of S's raster phase. Keep the motion
+      // phase when known, and never advance the S-1 reference on a supplement.
+      if (supplement.jitter && (new_motion || !previous_jitter)) previous_jitter = supplement.jitter;
       previous_native_depth |= supplement.depth;
       receipt = supplement.guides;
       supplement = {};

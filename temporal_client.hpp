@@ -483,6 +483,21 @@ struct Delivery {
   // Keep the measured raster phase with the normalized view. A missing
   // depth field does not invalidate the motion field's sampling phase.
   std::optional<std::array<float, 2>> raster_jitter_uv;
+  // A depth-only submission may carry S's phase before normalized motion
+  // arrives. It must not attach that phase to an optical-flow estimate.
+  std::optional<std::array<float, 2>> depth_jitter_uv;
+  // A single application turn can contain several Streamline viewports or tokens.
+  // Only the fields actually read from a tag inherit its SDK identity.
+  struct StreamlineTag {
+    uint32_t viewport;
+    std::optional<uint32_t> frame;
+
+    bool Conflicts(const StreamlineTag& other) const {
+      return viewport != other.viewport || (frame && other.frame && frame != other.frame);
+    }
+  };
+  std::optional<StreamlineTag> motion_tag;
+  std::optional<StreamlineTag> depth_tag;
 
   bool HasSceneMotion() const {
     return reconstructed_motion || discovered_motion;
@@ -507,6 +522,12 @@ struct Delivery {
 
   bool SuppliedDepth() const {
     return guides.depth_ready && guides.depth && native_depth && native_depth_convention_known;
+  }
+
+  void UseDepthPhase() {
+    if (depth_jitter_uv && !raster_jitter_uv && SuppliedMotion() && SuppliedDepth()) {
+      raster_jitter_uv = depth_jitter_uv;
+    }
   }
 
   bool HasReadyGuides(uint64_t generation, uint64_t sequence) const {
@@ -853,6 +874,7 @@ struct GuideSubmission {
       view.native_pair_capture = 0;
       view.native_jitter_pixels = {};
       view.native_motion_source = 0;
+      view.motion_tag.reset();
       view.discovered_motion = false;
       view.game_motion_phase_known = false;
       view.raster_jitter_uv.reset();
@@ -1512,16 +1534,17 @@ struct GuideSubmission {
     // The delivery (including its context) may be reused. Only the owner
     // of this SR capture can associate native identity and phase with it.
     delivery->native_pair_capture = 0;
+    std::optional<std::array<float, 2>> phase;
+    if (frame.native_jitter_known && std::isfinite(frame.native_jitter_u) && std::isfinite(frame.native_jitter_v)) {
+      phase = std::array{frame.native_jitter_u, frame.native_jitter_v};
+    }
     if (!earlier || new_motion) {
+      delivery->motion_tag.reset();
       delivery->native_motion_source = 0;
       delivery->reconstructed_motion = false;
       delivery->discovered_motion = false;
       delivery->game_motion_phase_known = false;
-      delivery->raster_jitter_uv.reset();
-      if (motion_source == MotionSourceDx12::NATIVE && frame.native_jitter_known
-          && std::isfinite(frame.native_jitter_u) && std::isfinite(frame.native_jitter_v)) {
-        delivery->raster_jitter_uv = std::array{frame.native_jitter_u, frame.native_jitter_v};
-      }
+      delivery->raster_jitter_uv = motion_source == MotionSourceDx12::NATIVE ? phase : std::nullopt;
       delivery->nvof = nvof_outcome;
       delivery->nvof_settings = nvof_settings;
       delivery->motion_source = motion_source;
@@ -1529,6 +1552,8 @@ struct GuideSubmission {
                                                   frame, motion_source, output, amd_flow);
     }
     if (!earlier || new_depth) {
+      delivery->depth_tag.reset();
+      delivery->depth_jitter_uv = frame.native_depth && !frame.native_motion ? phase : std::nullopt;
       delivery->discovered_depth = false;
       delivery->native_depth = frame.native_depth != nullptr;
       delivery->native_depth_inverted = frame.native_depth_inverted;
@@ -1537,6 +1562,7 @@ struct GuideSubmission {
       delivery->depth_policy = adopted_policy;
       delivery->depth_binding = depth_binding;
     }
+    delivery->UseDepthPhase();
     delivery->reset = frame.reset || (earlier && delivery->reset);
     delivery->fence = fence;
     delivery->value = submitted;

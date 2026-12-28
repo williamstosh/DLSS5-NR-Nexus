@@ -696,6 +696,31 @@ int wmain(int argc, wchar_t** argv) try {
               "a supplement does not reset the next real frame");
         Wait(read);
         Check(read_field(delivered.guides.motion)[1] == 0x36, "the next frame sees one jitter advance");
+
+        // Only D carries the measured phase of S. It can arrive first or last.
+        ++frame.source_sequence;
+        frame.native_motion = first_motion ? native_motion.Get() : nullptr;
+        frame.native_depth = first_motion ? nullptr : native_depth.Get();
+        frame.motion_includes_jitter = false;
+        frame.native_jitter_known = !first_motion;
+        frame.native_jitter_u = .25f;
+        Check(send(!first_motion) && read, "submit one role with phase available only on depth");
+        frame.native_motion = native_motion.Get();
+        frame.native_depth = native_depth.Get();
+        frame.native_jitter_known = first_motion;
+        Check(send(true) && read && delivered.HasSuppliedGuides(7, 4) && delivered.HasGameMotion()
+                  && delivered.raster_jitter_uv == std::array{.25f, 0.f}
+                  && !delivered.game_motion_phase_known && !delivered.HasNativePair(7, 4),
+              "the normalized motion reader gets S phase in either order without an SDK pair stamp");
+        Wait(read);
+        ++frame.source_sequence;
+        frame.motion_includes_jitter = true;
+        frame.native_jitter_known = true;
+        frame.native_jitter_u = .375f;
+        Check(send(!first_motion) && read && delivered.HasSuppliedGuides(7, 5),
+              "S+1 jittered motion can use the phase delivered with S depth");
+        Wait(read);
+        Check(read_field(delivered.guides.motion)[1] == 0x36, "subtract the measured phase exactly once in either arrival order");
       }
       backend::client::modules.current = saved;
       std::cout << "PASS WARP same-source native guide completion and independent reader retirement\n";

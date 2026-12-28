@@ -3047,6 +3047,13 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     sl_tags = ordinary_sl_guides::ReadMissing(stream.application_output, native_queue, stream.standalone_source_begin_ns,
         stream.application_time_ns, native_guides ? &native_guides->sr_source : nullptr,
         have.motion || frame.native_motion, have.depth || frame.native_depth, force_flow);
+    const auto& prior = stream.standalone_guides;
+    if (sl_tags && have.Any() && prior.HasGuides(stream.temporal_epoch, sequence)) {
+      // ReadMissing omitted the already submitted role from this lookup.
+      const temporal_backend::client::Delivery::StreamlineTag incoming{sl_tags->key.viewport, sl_tags->key.frame};
+      if ((sl_tags->depth.texture && prior.motion_tag && prior.motion_tag->Conflicts(incoming))
+          || (sl_tags->motion.texture && prior.depth_tag && prior.depth_tag->Conflicts(incoming))) sl_tags.reset();
+    }
     if (sl_tags) BindApplicationTagsDx12(frame, *sl_tags, force_flow, native_guides ? &native_guides->contract : nullptr);
   }
   if (native_only && !before_nr) {
@@ -3604,6 +3611,9 @@ inline void SelectStandaloneFgFields(temporal_backend::client::Delivery*& motion
   const int d = depth_rank(other) - depth_rank(*depth);
   if (m > 0 || (d > 0 && m == 0)) motion = &other;
   if (d > 0 || (m > 0 && d == 0)) depth = &other;
+  if (motion != depth && motion->motion_tag && depth->depth_tag && motion->motion_tag->Conflicts(*depth->depth_tag)) {
+    depth = motion;
+  }
 }
 
 // Only the two selected fields are combined. The original submissions,
@@ -3615,6 +3625,9 @@ inline void BindStandaloneFgDepth(temporal_backend::client::Delivery& packet, co
   packet.native_depth_inverted = depth.native_depth_inverted;
   packet.native_depth_convention_known = depth.native_depth_convention_known;
   packet.native_depth_source = depth.native_depth_source;
+  packet.depth_tag = depth.depth_tag;
+  packet.depth_jitter_uv = depth.depth_jitter_uv;
+  packet.UseDepthPhase();
   packet.discovered_depth = depth.discovered_depth;
   packet.depth_binding = depth.depth_binding;
   packet.depth_policy = depth.depth_policy;
@@ -5081,7 +5094,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       jitter = std::array{scene->jitter_x, scene->jitter_y};
     } else if (delivery.native_pair_capture != 0) {
       jitter = delivery.native_jitter_pixels;
-    } else if (shared_depth_with_supplied_motion && delivery.HasGameMotion() && delivery.raster_jitter_uv) {
+    } else if ((shared_depth_with_supplied_motion || supplied_motion_with_depth)
+             && delivery.HasGameMotion() && delivery.raster_jitter_uv) {
       const auto& phase = *delivery.raster_jitter_uv;
       jitter = std::array{phase[0] * static_cast<float>(width), phase[1] * static_cast<float>(height)};
     } else if (current_view && current_view->frame == standalone_xefg_camera::FrameId{camera.epoch, camera.sequence}

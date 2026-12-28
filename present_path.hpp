@@ -1440,12 +1440,21 @@ inline void FinishApplicationTagsDx12(const ordinary_sl_guides::Receipt& tags, c
   if (depth) tags.depth.MarkRead(point);
   if (!delivery || (!depth && !(motion && delivery->HasGameMotion()))) return;
   ordinary_sl_guides::ConfirmRead(tags, output, reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.color)));
+  const temporal_backend::client::Delivery::StreamlineTag tag{tags.key.viewport, tags.key.frame};
   if (delivery->HasGameMotion()) {
-    if (motion) delivery->native_motion_source = tags.motion.identity;
-    else if (native) delivery->native_motion_source = native->native_motion_source;
+    if (motion) {
+      delivery->motion_tag = tag;
+      delivery->native_motion_source = tags.motion.identity;
+    } else if (native) {
+      delivery->native_motion_source = native->native_motion_source;
+    }
   }
-  if (depth) delivery->native_depth_source = tags.depth.identity;
-  else if (native && supplied_depth) delivery->native_depth_source = native->native_depth_source;
+  if (depth) {
+    delivery->depth_tag = tag;
+    delivery->native_depth_source = tags.depth.identity;
+  } else if (native && supplied_depth) {
+    delivery->native_depth_source = native->native_depth_source;
+  }
   if (!native || !native->dx12_full_sr_output || !supplied_depth || !frame.native_jitter_known) return;
   // The serial identifies the current SR turn. Stamp the original identities
   // actually read from each provider, never the absent sibling in the NGX packet.
