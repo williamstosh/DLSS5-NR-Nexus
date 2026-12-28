@@ -432,7 +432,8 @@ class DxgiSource final : public DxgiRenderer {
       : DxgiRenderer(sync, signal), api_(api), window_(window), requested_(requested),
         refresh_(initial ? initial->refresh : DXGI_RATIONAL{}), requested_level_(level), schedule_(depth),
         follow_client_(follow_client) {
-    if (scene_fields) scene_.emplace();
+    scene10_ = scene_fields && api_ != Api::DX11;
+    if (scene_fields && !scene10_) scene_.emplace();
     mode.requested = initial != nullptr;
   }
 
@@ -540,9 +541,11 @@ class DxgiSource final : public DxgiRenderer {
     }
     size_ = size;
     if (scene_) scene_->Resize(device11_.Get(), size);
-    if (schedule_.enabled) {
-      if (device10_) depth10_.Resize(device10_.Get(), size, schedule_, actual_level_);
-      else depth_.Resize(device11_.Get(), size, schedule_);
+    if (device10_ && (schedule_.enabled || scene10_)) {
+      depth10_.Resize(device10_.Get(), size, schedule_, actual_level_,
+                      scene10_ ? actual.BufferDesc.Format : DXGI_FORMAT_UNKNOWN);
+    } else if (schedule_.enabled) {
+      depth_.Resize(device11_.Get(), size, schedule_);
     }
     image_.Resize(size.width);
     pixels_.resize(size.width * size.height * image_.Bytes() / sizeof(uint32_t));
@@ -555,6 +558,12 @@ class DxgiSource final : public DxgiRenderer {
     if (device10_) {
       ComPtr<ID3D10Texture2D> target;
       CheckHr(chain_->GetBuffer(0, IID_PPV_ARGS(&target)), "GetBuffer(DX10)");
+      if (scene10_) {
+        const auto pan = still ? 0u : frame;
+        depth10_.Draw(device10_.Get(), size_, Pattern::Foreground(size_, pan, schedule_.camera), schedule_, frame,
+                      target.Get(), pixels_.data(), pitch, pan);
+        return;
+      }
       device10_->UpdateSubresource(target.Get(), 0, nullptr, pixels_.data(), pitch, 0);
     } else {
       ComPtr<ID3D11Texture2D> target;
@@ -579,7 +588,7 @@ class DxgiSource final : public DxgiRenderer {
                 static_cast<unsigned>(requested_level_), static_cast<unsigned>(actual_level_));
     if (schedule_.enabled) std::printf(",\"depth_bind_flags\":%u", depth10_.bind_flags);
   }
-  Dx11SceneFields::Counts SceneCounts() const { return scene_->Submitted(); }
+  SceneFieldCounts SceneCounts() const { return scene10_ ? depth10_.counts : scene_->Submitted(); }
   const DepthScene& Depth() const {
     if (device10_) return depth10_;
     return depth_;
@@ -600,6 +609,7 @@ class DxgiSource final : public DxgiRenderer {
   ComPtr<IDXGISwapChain> chain_;
   DepthSchedule schedule_;
   bool follow_client_;
+  bool scene10_ = false;
   Dx10DepthScene depth10_;
   Dx11DepthScene depth_;
   std::optional<Dx11SceneFields> scene_;

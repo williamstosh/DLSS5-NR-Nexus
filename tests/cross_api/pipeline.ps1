@@ -386,6 +386,7 @@ try {
     if ($DevDepthDX10) { $request.dev_depth_dx10 = 'cpu' }
     if ($SourceDepthDX11) { $request.source_depth_dx11 = $SourceDepthDX11 }
     if ($SceneFields) { $request.scene_fields = Get-PipelineSceneName $sourceApi }
+    if ($SceneFields -and $sourceApi -in 'dx10','dx10.1') { $request.scene_motion_format = 'R32G32_FLOAT' }
     if ($SceneMotionSnorm) { $request.scene_motion_format = 'R16G16B16A16_SNORM' }
     if ($DevDepthDX11 -or $DevDepthDX11Gpu) { $request.dev_depth_dx11 = $(if ($DevDepthDX11Gpu) { 'gpu' } else { 'cpu' }) }
     if ($hotArgs.Count) { $request.hot_settings = $HotSettings }

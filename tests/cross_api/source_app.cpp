@@ -278,6 +278,8 @@ D3D10_FEATURE_LEVEL1 ParseDx10FeatureLevel(std::wstring_view value) {
 
 void CheckDepthScene() {
   Dx11SceneFields::CheckShaders();
+  Check(DepthScene::Compile(false, false, false, "vs_4_0", false, true)->GetBufferSize() != 0
+        && Dx10DepthScene::CompileFields()->GetBufferSize() != 0, "DX10 MRT shader bytecode");
   Check(DepthScene::Compile(false, false, false, "vs_5_0", false, true)->GetBufferSize() != 0
         && Dx12DepthScene::CompileColor(Signal::SDR8, true)->GetBufferSize() != 0, "DX12 MRT shader bytecode");
   const auto level10 = ParseDx10FeatureLevel(L"10.0");
@@ -748,9 +750,12 @@ int RunSource(int argc, wchar_t** argv) {
     const bool dxgi_api = api == L"dx10" || api == L"dx10.1" || api == L"dx11" || api == L"dx12";
     const bool vk_application = vk_fse == Fse::APPLICATION;
     const bool dx10 = api == L"dx10" || api == L"dx10.1";
-    Check(!scene_fields || ((api == L"dx11" || api == L"dx12" || api == L"vk") && signal == Signal::SDR8
-                            && (!depth.enabled || api == L"dx12") && !depth.camera && !switch_at && abrupt_at == UINT32_MAX),
-          "--scene-fields requires one DX11/DX12/Vulkan SDR8 window and clean exit; optional DX12 depth without camera");
+    Check(!scene_fields || ((dxgi_api || api == L"vk") && signal == Signal::SDR8
+                            && (!depth.enabled || dx10 || api == L"dx12") && (!depth.camera || dx10)
+                            && !switch_at && abrupt_at == UINT32_MAX),
+          "--scene-fields requires one DXGI/Vulkan SDR8 window and clean exit, with optional DX10/12 depth or DX10 camera");
+    Check(!scene_fields || !dx10 || depth.SampleCount() == 1,
+          "DX10 scene fields share a single-sample color, motion and optional depth pass");
     Check(!depth.snorm_motion || (scene_fields && api == L"dx12"),
           "--scene-motion-snorm requires --api dx12 --scene-fields");
     Check(!level10 || api == L"dx10.1", "--dx10-feature-level requires --api dx10.1");
@@ -1126,9 +1131,9 @@ int RunSource(int argc, wchar_t** argv) {
     if (api == L"dx9on12") std::printf(",\"on12_device_visible\":%u", static_cast<unsigned>(on12));
     if (api == L"dx10.1") static_cast<DxgiSource*>(renderer.get())->PrintFeatureLevel();
     if (scene_fields) {
-      const auto* name = api == L"vk" ? "vk-mrt" : api == L"dx12" ? "dx12-mrt" : "ue4-taa";
+      const auto* name = dx10 ? "dx10-mrt" : api == L"vk" ? "vk-mrt" : api == L"dx12" ? "dx12-mrt" : "ue4-taa";
       std::printf(",\"scene_fields\":\"%s\"", name);
-      if (api == L"dx12") {
+      if (dx10 || api == L"dx12") {
         std::printf(",\"scene_motion_dxgi\":%u", static_cast<unsigned>(scene_depth(renderer.get()).motion_format));
       }
     }

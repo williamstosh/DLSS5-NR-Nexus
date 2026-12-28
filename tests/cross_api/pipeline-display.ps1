@@ -91,10 +91,13 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
     if (!$FullscreenMode) { $source += "SourceWindowed=$([int]$SourceWindowed.IsPresent)" }
     if ($SourceSyncInterval -ge 0) { $source += "SourceSyncInterval=$SourceSyncInterval" }
     if ($BridgeSource -and $SceneFields) {
-        if ($FixtureApi -notin 'dx11','dx12','vk' -or $LegacyApi -or $SwitchAt -or $AbruptAt -or
-                ($DepthScene -and $FixtureApi -ne 'dx12') -or $DepthCamera -or ($Signal -and $Signal -ne 'sdr8')) {
-            throw 'SceneFields needs one DX11/DX12/Vulkan SDR8 window and clean exit. Only DX12 allows optional depth without camera.'
+        $dx10 = $FixtureApi -in 'dx10','dx10.1'
+        if ($FixtureApi -notin 'dx10','dx10.1','dx11','dx12','vk' -or $LegacyApi -or $SwitchAt -or $AbruptAt -or
+                ($DepthScene -and !$dx10 -and $FixtureApi -ne 'dx12') -or ($DepthCamera -and !$dx10) -or
+                ($Signal -and $Signal -ne 'sdr8')) {
+            throw 'SceneFields needs one DXGI/Vulkan SDR8 window with clean exit, optional DX10/12 depth or DX10 camera.'
         }
+        if ($dx10 -and $DepthSamples -gt 1) { throw 'DX10 scene MRTs and the DSV must all be single-sample.' }
         $options += '--scene-fields'
     }
     if ($BridgeSource -and $SceneMotionSnorm) {
@@ -364,6 +367,7 @@ function Assert-PipelineDx10MsaaFallback($Started, [string]$SourceLog, $Records)
 }
 
 function Get-PipelineSceneName([string]$FixtureApi) {
+    if ($FixtureApi -in 'dx10','dx10.1') { return 'dx10-mrt' }
     if ($FixtureApi -eq 'vk') { return 'vk-mrt' }
     if ($FixtureApi -eq 'dx12') { return 'dx12-mrt' }
     if ($FixtureApi -eq 'dx11') { return 'ue4-taa' }
@@ -379,6 +383,9 @@ function Assert-PipelineSceneFields($Events, [string]$FixtureApi = 'dx11', [bool
             $end.event -ne 'finished' -or $end.api -ne $FixtureApi -or $end.scene_fields_frames -ne $end.frames -or
             $end.scene_fields_resets -lt 1 -or $end.frames -le $end.scene_fields_resets) {
         throw 'Missing scene submissions or consecutive frames.'
+    }
+    if ($FixtureApi -in 'dx10','dx10.1' -and $start.scene_motion_dxgi -ne 16) {
+        throw 'DX10 source did not create an R32G32_FLOAT motion target.'
     }
     if ($Snorm -and $start.scene_motion_dxgi -ne 13) {
         throw 'DX12 source did not create an R16G16B16A16_SNORM motion target.'

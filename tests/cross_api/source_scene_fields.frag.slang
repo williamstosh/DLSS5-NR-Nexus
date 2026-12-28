@@ -1,5 +1,8 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
-#if defined(SOURCE_DX12)
+#if defined(SOURCE_DX10)
+#define PUSH_CONSTANTS(name) cbuffer name : register(b1)
+Texture2D<float4> pixels : register(t0);
+#elif defined(SOURCE_DX12)
 #define PUSH_CONSTANTS(name) cbuffer name : register(b1)
 ByteAddressBuffer pixels : register(t0);
 #else
@@ -13,7 +16,10 @@ PUSH_CONSTANTS(Scene) {
   uint left;
   uint previousLeft;
   uint moving;
-#if defined(SOURCE_DX12)
+#if defined(SOURCE_DX10)
+  uint camera;
+  uint reversed;
+#elif defined(SOURCE_DX12)
   uint pitch;
   uint reversed;
 #endif
@@ -21,10 +27,14 @@ PUSH_CONSTANTS(Scene) {
 
 void main(float4 position : SV_Position, out float4 color : SV_Target0, out float2 velocity : SV_Target1) {
   uint2 p = uint2(position.xy);
-  // Both paths preserve the uploaded frame stamp and corner witnesses.
+  // Preserve the uploaded frame stamp and corner witnesses.
   if (((p.x < 32 || p.x >= extent.x - 32) && (p.y < 32 || p.y >= extent.y - 32))
       || (p.x >= 40 && p.x < 232 && p.y >= 8 && p.y < 24)) {
-#if defined(SOURCE_DX12)
+#if defined(SOURCE_DX10)
+    color = pixels.Load(int3(p, 0));
+    velocity = float2(0, 0);
+    return;
+#elif defined(SOURCE_DX12)
     uint code = pixels.Load(p.y * pitch + p.x * 4);
     color = float4(uint4(code >> 16, code >> 8, code, code >> 24) & 255u) / 255.0;
     velocity = float2(0, 0);
@@ -40,8 +50,19 @@ void main(float4 position : SV_Position, out float4 color : SV_Target0, out floa
   int2 delta = p.y < extent.y / 2 ? int2(4, 2) : int2(-6, 4);
   int2 pointOnLayer = int2(p) + int(pan) * delta;
   bool foreground = position.z < 0.5;
-#if defined(SOURCE_DX12)
+#if defined(SOURCE_DX10) || defined(SOURCE_DX12)
   if (reversed != 0) foreground = !foreground;
+#endif
+#if defined(SOURCE_DX10)
+  if (camera != 0) {
+    // Pattern::Draw projects the same translation at z=1 and z=3.
+    color = pixels.Load(int3(p, 0));
+    float dx = float(int(previousLeft) - int(left)) / (foreground ? 1.0 : 3.0);
+    uint marker = (extent.x - 192) / 2;
+    if (p.y >= extent.y - 20 && p.y < extent.y - 12 && p.x >= marker && p.x < marker + 192) dx = 1.0;
+    velocity = float2(moving != 0 ? dx / float(extent.x) : 0.0, 0.0);
+    return;
+  }
 #endif
   if (foreground) {
     pointOnLayer = int2(p.x - left, p.y);

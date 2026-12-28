@@ -33,7 +33,9 @@ try {
                        @{ Api='gl'; WglCdsProbe='W'; FullscreenMode='Borderless'; SwitchAt=10 },
                        @{ Api='gl'; WglCdsProbe='W'; FullscreenMode='Borderless'; AbruptAt=10 },
                        @{ Api='dx12'; SourceDepthDX11=1 }, @{ Api='dx12'; DepthScene=$true; DepthSamples=4 },
-                       @{ Api='dx10'; SceneFields=$true }, @{ SceneFields=$true; DepthScene=$true },
+                       @{ Api='dx10'; SceneFields=$true; DepthScene=$true; DepthSamples=2 },
+                       @{ Api='dx10.1'; SceneFields=$true; DepthCamera=$true },
+                       @{ SceneFields=$true; DepthScene=$true },
                        @{ Api='dx12'; SceneFields=$true; DepthScene=$true; DepthCamera=$true },
                        @{ Api='dx12'; SceneMotionSnorm=$true },
                        @{ Api='vk'; SceneFields=$true; SceneMotionSnorm=$true },
@@ -103,6 +105,23 @@ try {
     $without = & $inspect -OutputDirectory $directory -SourceDepthDX11 1
     if ($without.arguments.Count -or ($without.source -join ',') -cne 'SourceMaxFrameLatency=0,SourceWindowed=0,SourceDepthDX11=1') {
         throw 'Requesting source depth must not inject drawings or DEV sampling.'
+    }
+    foreach ($api10 in 'dx10','dx10.1') {
+        $raw = & $inspect -OutputDirectory $directory -Api $api10 -Architecture x86 -SceneFields
+        if (($raw.arguments -join ' ') -cne '--scene-fields' -or $raw.source -match 'Depth|Scene') {
+            throw 'DX10 motion must not require a depth or SDK setting.'
+        }
+        $camera = & $inspect -OutputDirectory $directory -Api $api10 -SceneFields -DepthScene -DepthCamera -DepthGapAt 3 -DepthGapFrames 2
+        if (($camera.arguments -join ' ') -cne '--scene-fields --depth-scene --depth-camera --depth-gap-at 3 --depth-gap-frames 2') {
+            throw 'DX10 motion and scheduled camera/depth arguments diverged.'
+        }
+        $views = @(@{event='started';api=$api10;scene_fields='dx10-mrt';scene_motion_dxgi=16},
+                   @{event='finished';api=$api10;frames=9;scene_fields_frames=9;scene_fields_resets=1})
+        Assert-PipelineSceneFields $views $api10
+        $views[0].scene_motion_dxgi = 34
+        $rejected = $false
+        try { Assert-PipelineSceneFields $views $api10 } catch { $rejected = $true }
+        if (!$rejected) { throw 'DX10 RG16F was reported as RG32F.' }
     }
     $mrt = & $inspect -OutputDirectory $directory -Api dx12 -Architecture x86 -SceneFields
     if (($mrt.arguments -join ' ') -cne '--scene-fields' -or $mrt.source -match 'Depth|Scene') {
