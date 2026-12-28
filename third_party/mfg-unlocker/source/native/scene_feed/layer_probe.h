@@ -412,6 +412,17 @@ public:
     }
     catch (...) { why_ = "allocation"; return nullptr; }
 
+    // Nexus retains the submitted colour separately. Carry Same's proof
+    // across an uncovered frame without copying or submitting that image.
+    void Quiet(uint64_t frame, uint64_t done) noexcept
+    {
+        if (!last_ || frame <= last_ || writing_ || done == UINT64_MAX) return;
+        Collect(done);
+        if (last_ + 1 != frame) Reset();
+        proof_.Quiet(frame);
+        last_ = frame;
+        why_ = "nothing_over_it";
+    }
     // offscreenhud.2: nothing was drawn over the picture this frame, so it is its own clean one, copied for whoever reads it later.
     // The proof goes on through it: an interface that comes back is told from the picture as before. `restore`: DLSS may write its
     // image into the copy, and Restore then puts that on the screen.

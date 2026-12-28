@@ -153,6 +153,24 @@ def subset(tree):
             if local.count(flags) != 1:
                 raise ValueError('Review upstream XeSS motion jitter flag against the SDK')
             local = local.replace(flags, b'kNdcVelocity = 1u << 4, kJitteredMv = 1u << 7')
+        if name == FEED + 'layer_probe.h':
+            # The source colour is already retained in the Nexus frame ring.
+            anchor = b'    // offscreenhud.2: nothing was drawn over the picture this frame'
+            if local.count(anchor) != 1:
+                raise ValueError('Review the upstream no-overlay path')
+            quiet = b"""    // Nexus retains the submitted colour separately. Carry Same's proof
+    // across an uncovered frame without copying or submitting that image.
+    void Quiet(uint64_t frame, uint64_t done) noexcept
+    {
+        if (!last_ || frame <= last_ || writing_ || done == UINT64_MAX) return;
+        Collect(done);
+        if (last_ + 1 != frame) Reset();
+        proof_.Quiet(frame);
+        last_ = frame;
+        why_ = "nothing_over_it";
+    }
+"""
+            local = local.replace(anchor, quiet + anchor)
         if name == FEED + 'live_compose.cpp':
             # Carrier can already deliver unpacked R16_FLOAT reverse Z.
             formats = b'    case DXGI_FORMAT_R32_FLOAT:\n    case DXGI_FORMAT_R16_UNORM:'
