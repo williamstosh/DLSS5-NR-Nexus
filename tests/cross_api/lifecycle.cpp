@@ -214,7 +214,7 @@ void CheckControl() {
   bridge::FullscreenControl control;
   unsigned applied = 0;
   const auto apply = [&](uint32_t mode) {
-    Check(control.request == -1 && mode <= 1, "valid command consumed before apply");
+    Check(control.request == -1 && mode <= bridge::FULLSCREEN_AUTO, "valid command consumed before apply");
     ++applied;
     return true;
   };
@@ -224,23 +224,26 @@ void CheckControl() {
   control.request = 1;
   control.Receive(apply);
   Check(applied == 1 && control.preference == 1 && control.request == -1, "enable borderless");
-  for (const LONG invalid : {-2L, 2L}) {
+  control.request = 2;
+  control.Receive(apply);
+  Check(applied == 2 && control.preference == 2 && control.request == -1, "source confirms Auto");
+  for (const LONG invalid : {-2L, 3L}) {
     control.request = invalid;
     control.Receive(apply);
-    Check(applied == 1 && control.preference == 1 && control.request == -1, "invalid command discarded");
+    Check(applied == 2 && control.preference == 2 && control.request == -1, "invalid command discarded");
   }
   control.request = 0;
   control.Receive([&](uint32_t mode) {
-    Check(mode == 0 && control.preference == 1, "do not publish before successful application");
+    Check(mode == 0 && control.preference == 2, "do not publish before successful application");
     ++applied;
     return false;
   });
-  Check(applied == 2 && control.preference == 1 && control.request == -1, "failed apply retains preference");
+  Check(applied == 3 && control.preference == 2 && control.request == -1, "failed apply retains preference");
   control.request = 0;
   control.Receive(apply);
-  Check(applied == 3 && !control.preference && control.request == -1, "return to Follow");
+  Check(applied == 4 && !control.preference && control.request == -1, "return to Follow");
   control.Receive(apply);
-  Check(applied == 3 && !control.preference, "idle command is not replayed");
+  Check(applied == 4 && !control.preference, "idle command is not replayed");
   std::printf("NR_RELEASE_PARITY cross-api-fullscreen control applied=%u invalid=discarded failed=retained "
               "final=%ld pending=%ld\n", applied, control.preference, control.request);
 }

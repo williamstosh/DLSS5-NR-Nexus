@@ -640,7 +640,7 @@
       "fallback": "Keep an unverified native state unchanged. Roll back failed positioning and restore ownership on exit. An absent v3 export cannot attest virtual fullscreen.",
       "sources": [
         ["bridge/fullscreen_mode.hpp", "inline constexpr char FULLSCREEN_KEY[] = \"NRFullscreenMode\";"],
-        ["bridge/fullscreen_mode.hpp", "if (mode <= 1 && apply(mode)) InterlockedExchange(&preference,"],
+        ["bridge/fullscreen_mode.hpp", "if (mode <= FULLSCREEN_AUTO && apply(mode)) InterlockedExchange(&preference,"],
         ["bridge/fullscreen_mode.hpp", "return FullscreenBinding::Exchange(request, value);"],
         ["bridge/protocol.hpp", "FullscreenControl fullscreen;"],
         ["bridge/carrier.cpp", "FullscreenBinding fullscreen(session->fullscreen);"],
