@@ -20,7 +20,7 @@ namespace NexusSetup {
         }
         static void Test(NnmInstallService manager,string exe,bool native,bool vulkan=false) {
             string dir=Path.GetDirectoryName(exe);var before=Snapshot(dir);
-            var status=manager.Status(exe);Check(status.Success&&status.Status=="NotInstalled","clean status");
+            var status=manager.Status(exe);Check(status.Success&&status.Status=="NotInstalled","clean status: "+status.Status+" "+status.Reason);
             var plan=manager.Plan(exe,version);Check(plan.State=="NotInstalled"&&plan.Native==native,"correct route");
             Check(Equal(before,Snapshot(dir)),"preview zero game changes");
             if(vulkan)Check(plan.Route=="NativeVulkan"&&plan.Startup=="LaunchNativeVulkan"&&plan.NeedsHost,"private Vulkan route and startup");
