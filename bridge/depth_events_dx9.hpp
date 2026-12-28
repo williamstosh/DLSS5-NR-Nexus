@@ -184,7 +184,37 @@ struct BoundProbe {
   DWORD detail = 0;
 };
 
+inline constexpr std::array CAUSE_NAMES = {"unknown", "state_query", "z_mode", "compare", "direction", "viewport",
+        "scissor", "thread", "other_color", "rebind", "clear", "clear_bind", "copy", "retired", "busy",
+        "device", "no_draw", "other_depth", "stream", "test_off", "mask_off", "test_reject"};
+static_assert(CAUSE_NAMES.size() == static_cast<size_t>(Cause::COUNT));
+
 struct BoundReport {
+  struct Segment {
+    uint64_t vertices = 0;
+    uint32_t count = 0, draws = 0, conflicts = 0, empty = 0, attempts = 0, captured = 0;
+    Cause first = Cause::NONE;
+  };
+  std::array<Segment, 8> segments{};  // Last bucket also counts later passes. Logging only.
+
+  void Close(const auto& frame, bool attempted, bool captured) noexcept {
+    auto& segment = segments[(std::min<size_t>)(frame.segment, segments.size()) - 1];
+    ++segment.count;
+    segment.vertices += frame.geometry;
+    segment.draws += frame.draws;
+    segment.attempts += attempted;
+    segment.captured += captured;
+    if (frame.contaminated || frame.invalid) {
+      ++segment.conflicts;
+      if (segment.first == Cause::NONE) segment.first = frame.conflict.cause;
+    } else if (!frame.HasDraw()) {
+      ++segment.empty;
+      if (segment.first == Cause::NONE) {
+        segment.first = frame.skipped.cause == Cause::NONE ? Cause::NO_DRAW : frame.skipped.cause;
+      }
+    }
+  }
+
   struct Bucket {
     uint32_t count = 0;
     BoundProbe sample;
@@ -204,6 +234,20 @@ struct BoundReport {
   }
 
   void Report() const noexcept {
+    for (size_t i = 0; i < segments.size(); ++i) {
+      const auto& segment = segments[i];
+      if (!segment.count) continue;
+      char text[384];
+      std::snprintf(text, sizeof(text),
+          "NR-BRIDGE depth9_segment evidence=before_clear first_ticket=%llu last_ticket=%llu "
+          "segment=%zu overflow_bucket=%u count=%u draws=%u vertices=%llu conflicts=%u empty=%u "
+          "first_rejection=%s attempts=%u captured=%u",
+          first, last, i + 1, static_cast<unsigned>(i + 1 == segments.size()), segment.count, segment.draws,
+          segment.vertices, segment.conflicts, segment.empty,
+          segment.first == Cause::NONE ? "none" : CAUSE_NAMES[static_cast<size_t>(segment.first)],
+          segment.attempts, segment.captured);
+      reshade::log::message(reshade::log::level::info, text);
+    }
     constexpr std::array names = {"none", "depth_get", "depth_view", "depth_desc", "depth_unsupported",
         "color_get", "color_not_backbuffer", "color_desc", "color_unsupported", "container",
         "levels", "level_zero", "device", "caps", "extra_rt", "matched"};
@@ -406,6 +450,7 @@ struct Frame {
   uint32_t camera_draws = 0, largest_camera_sample = 0, extra_camera_samples = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool clear_seen = false;
+  uint32_t draws = 0;
   Failure conflict, skipped;
 
   void Remember(Failure& first, Cause cause) const noexcept {
@@ -444,6 +489,7 @@ struct Frame {
     geometry = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
     conflict = skipped = {};
+    draws = 0;
 #endif
     camera_draws = largest_camera_sample = extra_camera_samples = 0;
     written = attached_draw = contaminated = false;
@@ -469,7 +515,12 @@ struct Frame {
     else if (draw.state != (reversed ? Write::REVERSED : Write::FORWARD)) {
       Contaminate(draw.state == Write::UNKNOWN ? draw.detail : Cause::DIRECTION);
     } else written = true;
-    if (!invalid && !contaminated) geometry += count;
+    if (!invalid && !contaminated) {
+      geometry += count;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++draws;
+#endif
+    }
   }
   bool ProbeCamera(uint32_t vertices) noexcept {
     ++camera_draws;
@@ -773,6 +824,9 @@ void Sample(api::command_list* list, BeforeClear* clear, Read read
     if (!owner.frame.invalid) {
       if (clear && clear->closing) {
         const auto& prior = owner.frame;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        owner.bound_report.Close(prior, clear->ticket != 0, clear->captured);
+#endif
         if (clear->ticket) owner.plan = {};
         if (prior.Ready(prior.target) && prior.geometry >= owner.best.vertices) {
           owner.best = {prior.texture, prior.segment, prior.geometry};
@@ -968,10 +1022,6 @@ struct FailureReport {
   }
 
   void Report(uint64_t generation, uint64_t first, uint64_t last) const noexcept {
-    constexpr std::array names = {"unknown", "state_query", "z_mode", "compare", "direction", "viewport",
-        "scissor", "thread", "other_color", "rebind", "clear", "clear_bind", "copy", "retired", "busy",
-        "device", "no_draw", "other_depth", "stream", "test_off", "mask_off", "test_reject"};
-    static_assert(names.size() == static_cast<size_t>(internal::Cause::COUNT));
     for (size_t i = 0; i != buckets.size(); ++i) {
       const auto& bucket = buckets[i];
       if (!bucket.count) continue;
@@ -980,7 +1030,7 @@ struct FailureReport {
           "NR-BRIDGE depth9_cause evidence=cpu_events generation=%llu first=%llu last=%llu "
           "reason=%s cause=%s count=%u previous_draw=%u other_color=%u pure_unset=%u",
           generation, first, last, bucket.reason == SelectionResult::CONFLICT ? "conflict" : "no_write",
-          names[i], bucket.count, bucket.previous_draw, bucket.other_color, bucket.pure_unset);
+          internal::CAUSE_NAMES[i], bucket.count, bucket.previous_draw, bucket.other_color, bucket.pure_unset);
       reshade::log::message(reshade::log::level::info, text);
     }
   }

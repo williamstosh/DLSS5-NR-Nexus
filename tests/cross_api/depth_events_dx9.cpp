@@ -473,7 +473,17 @@ void TestBeforeClear(bool pure) {
   passes();
   Present(false, false, true, &camera);
   Check(!capture_probe.count, "learn without copying every pass");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  auto& report = depth::internal::devices.at(&fixture_device).bound_report;
+  report = {};
+#endif
   passes();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto& chosen = report.segments[1];
+  Check(report.segments[0].vertices == 30 && chosen.count == 1 && chosen.draws == 2 && chosen.vertices == 600
+            && chosen.attempts == 1 && chosen.captured == 1 && report.segments[2].vertices == 420,
+        "diagnostics distinguish valid draw totals from copies before clear");
+#endif
   Check(capture_probe.count == 1, "capture only the strongest interval, including all its draws");
   const auto generation = Present(true, true, true, &camera, capture_probe.ticket);
   Check(pure ? !camera : camera && camera->view[12] == 7.f, "the copy owns only its own camera");
