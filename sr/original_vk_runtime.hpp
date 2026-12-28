@@ -159,10 +159,12 @@ inline provider_activity::FinishVk PrepareOriginalGuides(const FrameVk& frame, c
   }
   if (want_depth) {
     guides.depth = snapshot(&depth, 1, frame.depth.x, frame.depth.y, input.renderWidth, input.renderHeight, input.depthLayout);
+    guides.depth.reversed_known = input.flagsKnown;
     guides.depth_inverted = nexus::ResolveDepthInverted(
         input.depthInverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0u);
   }
   if (jitter) {
+    guides.jitter_declared = true;
     guides.jitter_known = true;
     guides.jitter_u = input.jitterX / input.renderWidth;
     guides.jitter_v = input.jitterY / input.renderHeight;

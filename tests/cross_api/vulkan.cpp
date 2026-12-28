@@ -212,6 +212,9 @@ struct Sink {
   ComPtr<ID3D12Resource> motion;
   HANDLE motion_handle = nullptr;
   uint64_t published_motion = 0;
+  ComPtr<ID3D12Resource> other_depth, other_motion;
+  HANDLE other_depth_handle = nullptr, other_motion_handle = nullptr;
+  SceneSupplement facts;
   bool published_reversed = false;
   CaptureSlot slot;
   bool busy = false;
@@ -221,6 +224,8 @@ struct Sink {
   LUID luid{};
   bool failed_handle = false;
   ~Sink() {
+    if (other_depth_handle) CloseHandle(other_depth_handle);
+    if (other_motion_handle) CloseHandle(other_motion_handle);
     if (depth_handle) CloseHandle(depth_handle);
     if (motion_handle) CloseHandle(motion_handle);
     if (slot.texture_handle) {
@@ -245,9 +250,15 @@ struct Sink {
     DXGI_FORMAT format;
     uint64_t generation;
   };
-  Plane Depth12(const CaptureSlot& color, UINT mode) {
+  Plane Depth12(const CaptureSlot& color, UINT mode, bool alternate = false) {
     Check(color.index == slot.index && color.value == slot.value && color.texture == texture.Get(), "wrong depth slot");
     Check(mode == 1 || (mode == 2 && depth_format == DXGI_FORMAT_R32_FLOAT), "R16 depth unavailable");
+    if (alternate) {
+      ComPtr<ID3D12Device> owner;
+      Check(SUCCEEDED(texture->GetDevice(IID_PPV_ARGS(&owner))), "alternate depth device");
+      if (!other_depth) other_depth = Share(owner.Get(), depth_format, &other_depth_handle);
+      return {other_depth_handle, depth_format, slot.generation};
+    }
     if (!depth) {
       ComPtr<ID3D12Device> owner;
       Check(SUCCEEDED(texture->GetDevice(IID_PPV_ARGS(&owner))), "depth device");
@@ -255,9 +266,15 @@ struct Sink {
     }
     return {depth_handle, depth_format, slot.generation};
   }
-  Plane Motion12(const CaptureSlot& color, DXGI_FORMAT dx) {
+  Plane Motion12(const CaptureSlot& color, DXGI_FORMAT dx, bool alternate = false) {
     Check(color.index == slot.index && color.value == slot.value && color.texture == texture.Get(), "wrong motion slot");
     Check(dx == DXGI_FORMAT_R16G16_FLOAT, "unexpected motion format");
+    if (alternate) {
+      ComPtr<ID3D12Device> owner;
+      Check(SUCCEEDED(texture->GetDevice(IID_PPV_ARGS(&owner))), "alternate motion device");
+      if (!other_motion) other_motion = Share(owner.Get(), dx, &other_motion_handle);
+      return {other_motion_handle, dx, slot.generation};
+    }
     if (!motion) {
       ComPtr<ID3D12Device> owner;
       Check(SUCCEEDED(texture->GetDevice(IID_PPV_ARGS(&owner))), "motion device");
@@ -292,6 +309,7 @@ struct Sink {
     Check(completed.value == slot.value && completed.texture == texture.Get(), "bad receipt");
     published_depth = 0;
     published_motion = 0;
+    facts = {};
     ++published;
     return true;
   }
@@ -309,6 +327,16 @@ struct Sink {
     if (!Publish12(completed, generation, reversed)) return false;
     published_motion = key;
     return true;
+  }
+
+  bool Publish12(const CaptureSlot& completed, uint64_t generation, bool reversed, DXGI_FORMAT dx,
+                 uint32_t width, uint32_t height, uint64_t key, const SceneProjection&, std::array<float, 2> phase,
+                 SceneSupplement extra) {
+    const bool ok = key ? Publish12(completed, generation, reversed, dx, width, height, key)
+                        : Publish12(completed, generation, reversed);
+    if (extra.jitter_known) Check(phase[0] == 0.f && phase[1] == 0.f, "known zero phase");
+    facts = extra;
+    return ok;
   }
 
   static void Readback(ID3D12Resource* image, const auto& verify) {
@@ -522,7 +550,22 @@ int main(int argc, char** argv) {
                 .row_bytes = WIDTH * 4, .generation = 200u + frame, .hold = std::make_shared<unsigned>(frame)};
           }
           const std::weak_ptr<void> motion_lease = candidate.hold;
-          Check(source.Present(&queue, &window, &sink, pattern.input, shader, candidate), "record transfer");
+          DepthPattern alternate;
+          VulkanMotionCandidate side;
+          if (candidate.buffer) {
+            pattern.input.key = 91;
+            pattern.input.reversed_known = true;
+            pattern.input.jitter_known = true;
+            alternate = pattern;
+            alternate.input.key = alternate.input.generation = 92;
+            alternate.input.reversed = !pattern.input.reversed;
+            for (auto& sample : alternate.samples) sample = 1.f - sample;
+            side = candidate;
+            side.generation = 93;
+            side.extent.width = WIDTH - 1;
+          }
+          Check(source.Present(&queue, &window, &sink, pattern.input, shader, candidate, alternate.input, side), "record transfer");
+          side.hold.reset();
           candidate.hold.reset();
           if (candidate.buffer) Check(!motion_lease.expired(), "pending transfer owns the observed motion lease");
           Check(!source.FinishPresent(&queue, &window, &sink), "published before host submit");
@@ -582,6 +625,18 @@ int main(int argc, char** argv) {
           Check(sink.published_depth == pattern.input.generation, "missing or stale depth receipt");
           Check(sink.published_motion == candidate.generation, "missing motion or stale candidate after cancellation");
           if (candidate.buffer) {
+            Check(sink.facts.depth_key == 91 && sink.facts.reversed_known && sink.facts.jitter_known
+                      && !sink.facts.jitter_declared && !sink.facts.jitter_mixed && sink.facts.other_depth_key == 92
+                      && sink.facts.other_motion_key == 93 && sink.facts.other_width == WIDTH - 1
+                      && sink.facts.other_depth_width == WIDTH && sink.facts.other_depth_height == HEIGHT
+                      && sink.facts.other_reversed_known && sink.facts.other_reversed == alternate.input.reversed,
+                  "alternate fields, directions and zero phase at the color receipt");
+            Sink::Readback(sink.other_depth.Get(), [&](const uint8_t* row, uint32_t y) {
+              alternate.Verify(row, y, half);
+            });
+            Sink::Readback(sink.other_motion.Get(), [&](const uint8_t* row, uint32_t y) {
+              Check(!std::memcmp(row, data.data() + y * stride, (WIDTH - 1) * 4), "alternate motion grid");
+            });
             Sink::Readback(sink.motion.Get(), [&](const uint8_t* row, uint32_t y) {
               Check(!std::memcmp(row, data.data() + y * stride, stride), "raw motion pixels at the color receipt");
             });

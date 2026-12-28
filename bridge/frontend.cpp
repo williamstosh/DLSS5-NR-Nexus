@@ -852,8 +852,9 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         const bool need_motion = sink.RequestedMotion();
         output->requested_vk = need_depth || need_motion;
         const auto scene = bridge::depth_vk::SealScene(queue, chain, need_depth, need_motion,
-                                                       sink.RequestedCamera(), sink.RequestedRaster());
-        accepted = output->vk.Present(queue, chain, &sink, scene.depth, __vk_bridge_depth, scene.motion);
+                                                       sink.RequestedCamera(), sink.RequestedRaster(), sink.TakeMotionFeedback());
+        accepted = output->vk.Present(queue, chain, &sink, scene.depth, __vk_bridge_depth, scene.motion,
+                                      scene.other_depth, scene.other_motion);
         output->finish_vk = accepted;
         switch (output->vk.GetRoute()) {
           case bridge::VulkanSource::Route::D3D12_FENCE: route = "semaphore"; break;

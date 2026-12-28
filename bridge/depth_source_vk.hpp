@@ -99,11 +99,13 @@ struct Lease {
 // observing on the following acquire, never from an earlier generation.
 inline VulkanScene SealScene(reshade::api::command_queue* queue, reshade::api::swapchain* chain,
                              bool depth_needed, bool motion_needed, bool camera_needed = false,
-                             bool raster_needed = false) noexcept {
+                             bool raster_needed = false, MotionFeedback feedback = {}) noexcept {
   const auto query = Query();
   if (!query || !queue || !chain || queue->get_device() != chain->get_device()
       || queue->get_device()->get_api() != reshade::api::device_api::vulkan) return {};
-  vulkan_wsi::RasterRequest raster{};
+  using Audit = vulkan_wsi::AuditRequest;
+  Audit audit{.feedback = feedback};
+  auto& raster = audit.raster;
   auto& extended = raster.view;
   raster.flags = (camera_needed ? vulkan_wsi::RasterRequest::CAMERA : 0u)
       | (raster_needed ? vulkan_wsi::RasterRequest::MOVE : 0u);
@@ -123,7 +125,8 @@ inline VulkanScene SealScene(reshade::api::command_queue* queue, reshade::api::s
     }
   }
   bool accepted = false;
-  if (depth_needed) accepted = query(&request, sizeof(raster)) != FALSE;
+  if (depth_needed || motion_needed) accepted = query(&request, sizeof(audit)) != FALSE;
+  if (!fields.supported && depth_needed) accepted = query(&request, sizeof(raster)) != FALSE;
   if (!fields.supported && camera_needed && depth_needed) accepted = query(&request, sizeof(extended)) != FALSE;
   if (!fields.supported && motion_needed) accepted = query(&request, sizeof(fields)) != FALSE;
   if (!fields.supported) accepted = query(&request, sizeof(request)) != FALSE;
@@ -149,14 +152,28 @@ inline VulkanScene SealScene(reshade::api::command_queue* queue, reshade::api::s
     scene.depth = {.buffer = std::bit_cast<VkBuffer>(request.buffer), .format = static_cast<VkFormat>(request.format),
         .extent = {request.width, request.height}, .row_bytes = request.row_bytes, .reversed = request.reversed != 0,
         .generation = request.generation, .hold = std::move(lease), .camera = extended.camera,
-        .raster_jitter_uv = {raster.jitter_u, raster.jitter_v}};
+        .raster_jitter_uv = {raster.jitter_u, raster.jitter_v}, .key = audit.depth_key,
+        .reversed_known = (audit.facts & Audit::DIRECTION_KNOWN) != 0,
+        .jitter_known = (audit.facts & Audit::JITTER_KNOWN) != 0 || raster.jitter_u != 0.f || raster.jitter_v != 0.f,
+        .jitter_mixed = (audit.facts & Audit::JITTER_MIXED) != 0};
   }
-  const auto& motion = fields.motion;
-  if (auto lease = hold(motion.lease)) {
-    scene.motion = {.buffer = std::bit_cast<VkBuffer>(motion.buffer), .format = static_cast<VkFormat>(motion.format),
-        .extent = {motion.width, motion.height}, .row_bytes = motion.row_bytes,
-        .generation = motion.generation, .hold = std::move(lease)};
+  const auto& other = audit.other_depth;
+  if (auto lease = hold(other.lease)) {
+    scene.other_depth = {.buffer = std::bit_cast<VkBuffer>(other.buffer), .format = static_cast<VkFormat>(other.format),
+        .extent = {other.width, other.height}, .row_bytes = other.row_bytes,
+        .reversed = (audit.facts & Audit::OTHER_REVERSED) != 0,
+        .generation = other.generation, .hold = std::move(lease), .key = other.generation,
+        .reversed_known = (audit.facts & Audit::OTHER_DIRECTION_KNOWN) != 0};
   }
+  const auto read_motion = [&](const vulkan_wsi::MotionCandidate& motion, VulkanMotionCandidate& result) {
+    if (auto lease = hold(motion.lease)) {
+      result = {.buffer = std::bit_cast<VkBuffer>(motion.buffer), .format = static_cast<VkFormat>(motion.format),
+          .extent = {motion.width, motion.height}, .row_bytes = motion.row_bytes,
+          .generation = motion.generation, .hold = std::move(lease)};
+    }
+  };
+  read_motion(fields.motion, scene.motion);
+  read_motion(audit.other_motion, scene.other_motion);
   return scene;
 }
 

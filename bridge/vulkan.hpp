@@ -145,8 +145,15 @@ class VulkanSource {
     Microsoft::WRL::ComPtr<ID3D12Resource> texture;
     uint64_t generation = 0;
     uint64_t inflight = 0;
-    VulkanDepthExport::Slot depth;
-    MotionImport motion;
+    VulkanDepthExport::Slot depth, other_depth;
+    MotionImport motion, other_motion;
+
+    void ReleaseSources() noexcept {
+      depth.source = {};
+      motion.source = {};
+      other_depth.source = {};
+      other_motion.source = {};
+    }
   };
 
   VkDevice device_ = VK_NULL_HANDLE;
@@ -162,7 +169,9 @@ class VulkanSource {
   uint32_t family_ = VK_QUEUE_FAMILY_IGNORED;
   VkCommandPool pool_ = VK_NULL_HANDLE;
   std::array<Import, SLOT_COUNT> imports_;
-  VulkanDepthExport depth_;
+  // A second conversion on this command buffer needs its own descriptor
+  // set. Both imports remain leased until the same color fence completes.
+  VulkanDepthExport depth_, other_depth_;
   VulkanDepthExport::Support depth_support_;
   CaptureSlot pending_{};
   uint64_t immediate_ = 0;
@@ -269,7 +278,9 @@ class VulkanSource {
       Proc<PFN_vkFreeMemory>("vkFreeMemory")(device_, imported->memory, nullptr);
     }
     depth_.Release(&imported->depth);
+    other_depth_.Release(&imported->other_depth);
     FreeMotion(&imported->motion);
+    FreeMotion(&imported->other_motion);
     *imported = {};
   }
 
@@ -323,6 +334,7 @@ class VulkanSource {
         Free(discarded);
       }
       depth_.Reset();
+      other_depth_.Reset();
       Proc<PFN_vkDestroyCommandPool>("vkDestroyCommandPool")(device_, pool_, nullptr);
     }
     device_ = VK_NULL_HANDLE;
@@ -348,8 +360,7 @@ class VulkanSource {
         if (!state) continue;
         if (state == 1) {
           entry.inflight = 0;
-          entry.depth.source = {};
-          entry.motion.source = {};
+          entry.ReleaseSources();
           continue;
         }
       }
@@ -360,8 +371,7 @@ class VulkanSource {
         return false;
       }
       entry.inflight = 0;
-      entry.depth.source = {};
-      entry.motion.source = {};
+      entry.ReleaseSources();
     }
     return true;
   }
@@ -369,7 +379,8 @@ class VulkanSource {
   template <class Sink>
   bool Present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, Sink* sink,
                const VulkanDepth& depth = {}, std::span<const uint8_t> shader = {},
-               const VulkanMotionCandidate& motion = {}) {
+               const VulkanMotionCandidate& motion = {}, const VulkanDepth& other_depth = {},
+               const VulkanMotionCandidate& other_motion = {}) {
     using namespace reshade::api;
     if (!queue || !swapchain || !sink || !Poll()
         || (queue->get_type() & command_queue_type::graphics) == 0
@@ -601,8 +612,7 @@ class VulkanSource {
         failed_ = true;
         return false;
       }
-      abandoned.depth.source = {};
-      abandoned.motion.source = {};
+      abandoned.ReleaseSources();
       sink->Cancel12(pending_);
       pending_ = {};
       phase_ = CopyPhase::IDLE;
@@ -713,59 +723,77 @@ class VulkanSource {
       depth_.Record(device_, resolve_, family_, depth_support_,
           reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(commands->get_native())),
           slot, {desc.texture.width, desc.texture.height}, depth, shader, sink, import_image, &entry.depth);
+      if constexpr (requires { sink->Depth12(slot, 1u, true); }) {
+        if (other_depth.buffer) {
+          other_depth_.Record(device_, resolve_, family_, depth_support_,
+              reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(commands->get_native())),
+              slot, {desc.texture.width, desc.texture.height}, other_depth, shader, sink, import_image, &entry.other_depth, true);
+        }
+      }
     }
     if constexpr (requires {
       sink->Motion12(slot, DXGI_FORMAT_R16G16_FLOAT);
       sink->Publish12(slot, uint64_t{}, false, DXGI_FORMAT_R16G16_FLOAT, uint32_t{}, uint32_t{}, uint64_t{});
     }) {
-      const auto [format, bytes] = temporal_backend::vulkan::VelocityFormat(motion.format);
-      if (motion.buffer && motion.hold && motion.generation && format != DXGI_FORMAT_UNKNOWN
-          && motion.extent.width && motion.extent.height && motion.row_bytes % bytes == 0
-          && motion.row_bytes / bytes >= motion.extent.width
-          && motion.extent.width <= desc.texture.width && motion.extent.height <= desc.texture.height) {
-        const auto target = sink->Motion12(slot, format);
-        if (target.texture_handle && target.generation && target.format == format) {
-          auto& output = entry.motion;
-          if (output.handle != target.texture_handle || output.generation != target.generation) {
-            FreeMotion(&output);
-            if (import_image(target.texture_handle, motion.format, &output.image, &output.memory)) {
-              output.handle = target.texture_handle;
-              output.generation = target.generation;
+      const auto transfer = [&](const VulkanMotionCandidate& field, MotionImport& output, bool alternate) {
+        const auto [format, bytes] = temporal_backend::vulkan::VelocityFormat(field.format);
+        if (field.buffer && field.hold && field.generation && format != DXGI_FORMAT_UNKNOWN
+            && field.extent.width && field.extent.height && field.row_bytes % bytes == 0
+            && field.row_bytes / bytes >= field.extent.width
+            && field.extent.width <= desc.texture.width && field.extent.height <= desc.texture.height) {
+          const auto target = [&] {
+            if constexpr (requires { sink->Motion12(slot, format, true); }) {
+              return sink->Motion12(slot, format, alternate);
             } else {
+              return sink->Motion12(slot, format);
+            }
+          }();
+          if (target.texture_handle && target.generation && target.format == format) {
+            if (output.handle != target.texture_handle || output.generation != target.generation) {
               FreeMotion(&output);
+              if (import_image(target.texture_handle, field.format, &output.image, &output.memory)) {
+                output.handle = target.texture_handle;
+                output.generation = target.generation;
+              } else {
+                FreeMotion(&output);
+              }
+            }
+            if (output.image) {
+              const auto command = reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(commands->get_native()));
+              const auto barrier = Proc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+              const VkBufferMemoryBarrier input{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                  .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                  .buffer = field.buffer, .size = uint64_t{field.row_bytes} * field.extent.height};
+              VkImageMemoryBarrier image{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                  .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                  .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+                  .dstQueueFamilyIndex = family_, .image = output.image,
+                  .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1}};
+              barrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      0, 0, nullptr, 1, &input, 1, &image);
+              // Keep the game grid, in the upper-left of the color slot.
+              const VkBufferImageCopy copy{.bufferRowLength = field.row_bytes / bytes,
+                  .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
+                  .imageExtent = {field.extent.width, field.extent.height, 1}};
+              Proc<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(command, input.buffer, output.image,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+              image.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+              image.dstAccessMask = 0;
+              image.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+              image.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+              image.srcQueueFamilyIndex = family_;
+              image.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+              barrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                      0, 0, nullptr, 0, nullptr, 1, &image);
+              output.source = field;
             }
           }
-          if (output.image) {
-            const auto command = reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(commands->get_native()));
-            const auto barrier = Proc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
-            const VkBufferMemoryBarrier input{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .buffer = motion.buffer, .size = uint64_t{motion.row_bytes} * motion.extent.height};
-            VkImageMemoryBarrier image{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
-                .dstQueueFamilyIndex = family_, .image = output.image,
-                .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1}};
-            barrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, 0, nullptr, 1, &input, 1, &image);
-            // Keep the game grid, in the upper-left of the color slot.
-            const VkBufferImageCopy copy{.bufferRowLength = motion.row_bytes / bytes,
-                .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
-                .imageExtent = {motion.extent.width, motion.extent.height, 1}};
-            Proc<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(command, input.buffer, output.image,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-            image.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            image.dstAccessMask = 0;
-            image.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            image.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            image.srcQueueFamilyIndex = family_;
-            image.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-            barrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                    0, 0, nullptr, 0, nullptr, 1, &image);
-            output.source = motion;
-          }
         }
+      };
+      transfer(motion, entry.motion, false);
+      if constexpr (requires { sink->Motion12(slot, DXGI_FORMAT_R16G16_FLOAT, true); }) {
+        if (other_motion.buffer) transfer(other_motion, entry.other_motion, true);
       }
     }
     pending_ = slot;
@@ -812,7 +840,40 @@ class VulkanSource {
     const auto motion_key = entry.motion.source.generation;
     const auto motion_format = temporal_backend::vulkan::VelocityFormat(entry.motion.source.format).view;
     const auto motion_extent = entry.motion.source.extent;
+    // The transfer copies image rows verbatim, including negative-height
+    // Vulkan viewports. Both depth exports normalize to the entire color slot.
+    SceneSupplement facts;
+    const auto& z = entry.depth.source;
+    const auto& second_z = entry.other_depth.source;
+    const auto& second_m = entry.other_motion.source;
+    facts.depth_key = z.key;
+    facts.reversed_known = z.reversed_known;
+    facts.jitter_known = z.jitter_known;
+    facts.jitter_mixed = z.jitter_mixed;
+    if (second_z.generation) {
+      facts.other_depth_key = second_z.key;
+      facts.other_reversed = second_z.reversed;
+      facts.other_reversed_known = second_z.reversed_known;
+      const auto normalized = entry.texture->GetDesc();
+      facts.other_depth_width = static_cast<uint32_t>(normalized.Width);
+      facts.other_depth_height = normalized.Height;
+    }
+    if (second_m.generation) {
+      facts.other_motion_key = second_m.generation;
+      facts.other_motion_format = temporal_backend::vulkan::VelocityFormat(second_m.format).view;
+      facts.other_width = second_m.extent.width;
+      facts.other_height = second_m.extent.height;
+    }
     if (route_ == Route::POLLED_FENCE && !Poll()) return false;
+    if constexpr (requires {
+      sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height,
+                      motion_key, camera, raster, facts);
+    }) {
+      if (generation || motion_key || facts.other_depth_key || facts.other_motion_key) {
+        return sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height,
+                               motion_key, camera, raster, facts);
+      }
+    }
     if constexpr (requires {
       sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height, motion_key, camera, raster);
     }) {

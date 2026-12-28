@@ -23,6 +23,8 @@ struct NativeGuidePlane {
   VkExtent2D extent{};
   uint32_t row_bytes = 0, pixel_bytes = 0;
   uint64_t observed_depth = 0;
+  bool reversed_known = false;  // Vulkan transfers keep the source's top-down image rows.
+  bool alternate = false;
   SceneLensDx12 lens;
 };
 
@@ -40,6 +42,11 @@ struct NativeGuides {
   bridge::SceneProjection camera;
   bool want_reconstruction = false;
   bool game_reset = false;
+  bool jitter_declared = false, jitter_mixed = false;
+  uint64_t reference_sequence = 0;
+  NativeGuidePlane other_candidate, other_depth;
+  uint64_t other_candidate_key = 0;
+  bool other_depth_inverted = false;
 
   bool HasMotion() const noexcept {
     return motion.buffer != VK_NULL_HANDLE && (!motion_jittered || jitter_known)
@@ -56,6 +63,8 @@ struct NativeGuides {
     if (!want_reconstruction) {
       candidate = {};
       candidate_key = 0;
+      other_candidate = {};
+      other_candidate_key = 0;
       camera = {};
     }
     if (!plan.native_motion) {
@@ -63,6 +72,7 @@ struct NativeGuides {
     }
     if (!plan.native_depth) {
       depth = {};
+      other_depth = {};
     }
     if (!plan.evidence.jitter) {
       jitter_known = false;

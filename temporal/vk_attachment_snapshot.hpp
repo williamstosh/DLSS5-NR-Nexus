@@ -30,6 +30,7 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
   if (!slot || !AttachmentDepthConsumers(*window, *slot, demand).Any()) return false;
   auto velocity_rank = VelocityRankVk(format);
   uint64_t candidate_key = 0, depth_key = 0;
+  bool other_depth = false, raster_active = false;
   ::scene_feed::vulkan_observer::JitterUse raster_use;
   if (observation && velocity_rank) {
     std::scoped_lock census_lock(attachment_depth_mutex);
@@ -49,6 +50,17 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
     }
     if (!velocity.copy.End(observation->draws)) return false;
     candidate_key = velocity.key;
+    if (state.selected_velocity && state.selected_velocity != candidate_key) {
+      const auto recorded = observation->primary_saved || std::ranges::any_of(slot->attachment_depth, [&](const auto& item) {
+        return item->acquire == slot->acquire_id && item->discovery_generation == generation
+            && item->guides.candidate_key == state.selected_velocity && item->proof->latest.load(std::memory_order_acquire);
+      });
+      if (recorded) {
+        AttachmentDepthCensus::Pool alternatives;
+        alternatives.Add(candidate_key, velocity.copy.Draws(), true);
+        if (!state.census.OtherMotion(alternatives, state.selected_velocity)) return false;
+      }
+    }
     velocity_rank = state.Priority(observation->key, velocity_rank);
     draws = velocity.copy.Draws();
   } else if (observation) {
@@ -80,6 +92,8 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
 #endif
       reversed = copy.reversed;
       depth_key = state.census.Identity(observation->key);
+      other_depth = state.census.OtherDepth(observation->key);
+      raster_active = state.census.Moving();
       raster_use = copy.jitter;
       if (!observation->clear || !AttachmentDepthCensus::ReversedFromClear(*observation->clear)) {
         // A CLEAR-only pass can precede the scene draws. Only this recording
@@ -139,8 +153,10 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
                            area.extent.width, area.extent.height);
   if (!guides.depth.buffer) return false;
   guides.depth.observed_depth = depth_key;
-  record->raster_mixed = raster_use.Mixed();
-  if (raster_use.step && !record->raster_mixed) {
+  guides.depth.reversed_known = reversed.has_value();
+  guides.depth.alternate = other_depth;
+  guides.jitter_mixed = record->raster_mixed = raster_use.Mixed();
+  if ((raster_use.step || (raster_active && raster_use.still)) && !guides.jitter_mixed) {
     const auto offset = ::scene_feed::vulkan_observer::JitterOf(raster_use.step);
     guides.jitter_known = true;
     guides.jitter_u = offset.x / area.extent.width;

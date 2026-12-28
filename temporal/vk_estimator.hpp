@@ -35,7 +35,8 @@ struct EstimatorApi {
   SubmitSceneComposeDx12Fn submit_scene_compose = nullptr;
   ReadSceneGeneratorCameraDx12Fn read_generator_camera = nullptr;
   ID3D12Resource* (*decode)(std::shared_ptr<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>&, ID3D12Device*, const FrameDx12&,
-                           ID3D12Resource*, const NativeGuides&, uint64_t, uint64_t, SparseMotionDx12*) noexcept = nullptr;
+                           ID3D12Resource*, const NativeGuides&, uint64_t, uint64_t, SparseMotionDx12*,
+                           ID3D12Resource*, ID3D12Resource*, const SceneMotionDx12*) noexcept = nullptr;
 };
 
 enum class DepthSource : uint8_t { UNAVAILABLE, NATIVE, FIXED_PLANE };
@@ -71,6 +72,7 @@ struct EstimateReceipt {
   bool native_motion = false, native_depth = false;
   scene_feed::Source scene_motion = scene_feed::Source::NONE;
   uint64_t audited_velocity = 0;
+  bool audited_depth = false;
 
   scene_feed::Source Motion() const noexcept {
     return scene_motion != scene_feed::Source::NONE ? scene_motion : scene_feed::MotionSource(motion_source);
@@ -86,7 +88,7 @@ struct EstimatorSlot {
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands, capture_commands;
   VkCommandBuffer source_commands = VK_NULL_HANDLE, guide_commands = VK_NULL_HANDLE;
   VkFence source_complete = VK_NULL_HANDLE, guides_complete = VK_NULL_HANDLE;
-  NativeGuideTransfer native_motion, native_depth;
+  NativeGuideTransfer native_motion, native_depth, other_motion, other_depth;
   uint64_t dx12_value = 0;
   bool source_submitted = false, guides_submitted = false;
   bool dlaa_motion_imported = false;
@@ -436,6 +438,10 @@ struct Estimator {
     const bool candidate = !native_motion && native && native->candidate_key && api.decode && copy_buffer
         && scene_feed::Enabled() && slot.native_motion.Ensure(&device, native->candidate);
     if (!allow_estimation && !native_motion && !native_depth && !candidate) return receipt;
+    const bool alternate_motion = candidate && native->other_candidate_key
+        && slot.other_motion.Ensure(&device, native->other_candidate);
+    const bool alternate_depth = native_depth && native->depth.observed_depth && native->other_depth.observed_depth
+        && api.decode && scene_feed::Enabled() && slot.other_depth.Ensure(&device, native->other_depth);
     if (import_guides && !motion_buffer) {
       try {
         auto motion = std::make_unique<SharedBuffer>(&device, motion_bytes);
@@ -560,6 +566,8 @@ struct Estimator {
     if (native_depth) {
       export_native(native->depth, slot.native_depth);
     }
+    if (alternate_motion) export_native(native->other_candidate, slot.other_motion);
+    if (alternate_depth) export_native(native->other_depth, slot.other_depth);
     if (end(slot.source_commands) != VK_SUCCESS) return receipt;
     uint64_t value = next_value + 1;
     const VkD3D12FenceSubmitInfoKHR source_values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
@@ -590,6 +598,8 @@ struct Estimator {
     if (native_depth) {
       slot.native_depth.Import(capture);
     }
+    if (alternate_motion) slot.other_motion.Import(capture);
+    if (alternate_depth) slot.other_depth.Import(capture);
     FrameDx12 input{.commands = slot.commands.Get(), .color = color.Get(),
         .color_state = D3D12_RESOURCE_STATE_COPY_DEST, .color_space = color_space,
         .source_generation = source.source_epoch, .source_sequence = source.source_sequence,
@@ -612,25 +622,30 @@ struct Estimator {
     // this frame's depth and the same NVOF/AMD fallback. The raw texture
     // stays private to the queue already importing the application color.
     const bool discovery = scene_feed::Enabled();
+    SceneMotionDx12 camera{};
+    const bool projected = cameras.Advance(
+        discovery && native_depth && !native_motion ? native->camera : bridge::SceneProjection{},
+        input.native_depth_inverted, source.source_sequence,
+        source.reset || !native ? 0 : native->reference_sequence, camera.camera);
     SparseMotionDx12 sparse;
-    if (candidate) {
+    if (candidate || alternate_depth) {
       auto audit_frame = input;
       audit_frame.commands = capture;
-      input.native_motion = api.decode(velocity_audit, device.dx12.Get(), audit_frame, slot.native_motion.texture.Get(),
-                                       *native, complete, value + uint64_t(stage_nvof), &sparse);
-      if (input.native_motion) {
+      auto* decoded = api.decode(velocity_audit, device.dx12.Get(), audit_frame,
+          candidate ? slot.native_motion.texture.Get() : nullptr, *native, complete, value + uint64_t(stage_nvof),
+          &sparse, alternate_motion ? slot.other_motion.texture.Get() : nullptr,
+          alternate_depth ? slot.other_depth.texture.Get() : nullptr, projected ? &camera : nullptr);
+      // A depth comparison is independent of a valid SDK motion plane.
+      if (candidate && decoded) {
+        input.native_motion = decoded;
         // The audit writes UVs at the origin of a color-sized texture.
         // Sample only the portion covered by this frame's velocity pass.
         input.motion_view_scale_x = static_cast<float>(native->candidate.extent.width) / static_cast<float>(extent.width);
         input.motion_view_scale_y = static_cast<float>(native->candidate.extent.height) / static_cast<float>(extent.height);
       }
-      receipt.audited_velocity = native->candidate_key;
+      receipt.audited_velocity = candidate ? native->candidate_key : 0;
+      receipt.audited_depth = alternate_depth;
     }
-    SceneMotionDx12 camera{};
-    const bool projected = cameras.Advance(
-        discovery && native_depth && !native_motion ? native->camera : bridge::SceneProjection{},
-        input.native_depth_inverted, source.source_sequence,
-        source.reset ? 0 : source.source_sequence - 1, camera.camera);
     const bool fill_sparse = sparse.packed && input.native_depth;
     const bool camera_ready = projected && (!input.native_motion || fill_sparse) && camera.MatchesCamera(input);
     SceneCompositionDx12 composition{};

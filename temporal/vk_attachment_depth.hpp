@@ -1,12 +1,15 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include "../bridge/scene_feedback.hpp"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
 #include "scene_render_policy.hpp"
 #include "vk_raster_policy.hpp"
 #include "vk_velocity_format.hpp"
 #include "scene_depth_direction.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -146,7 +149,7 @@ struct AttachmentDepthUse {
   std::optional<float> clear;
   VkFormat format = VK_FORMAT_UNDEFINED;
   ::scene_feed::vulkan_observer::JitterUse jitter;
-  bool suspended = false;
+  bool suspended = false, primary_saved = false;
 };
 
 // Uses made visible to Advance must belong to successful submissions on the
@@ -169,6 +172,40 @@ class AttachmentDepthCensus {
   // A rotating group shares only the logical scene and history generation.
   bool Selected(uint64_t key) const noexcept { return key && (key == selected_ || turns_.Has(key)); }
   uint64_t Identity(uint64_t key) const noexcept { return turns_.Has(key) ? turns_.Name() : key; }
+
+  // Vulkan records attachment uses rather than a D3D pass graph. Supply
+  // the same candidate keys to the upstream bounded alternative schedule.
+  using Candidate = ::scene_feed::graph::Candidate;
+  struct Pool {
+    std::array<Candidate, ::scene_feed::graph::kFrontier> items;
+    size_t count = 0;
+    void Add(uint64_t key, uint32_t draws, bool motion) noexcept {
+      if (!key || !draws) return;
+      for (size_t i = 0; i < count; ++i) {
+        if (items[i].key == key) return;
+      }
+      if (count == items.size()) return;
+      // Resource is an opaque nonzero ID. Do not truncate a VkImage on Win32.
+      items[count] = {count + 1, key, motion, draws};
+      ++count;
+    }
+  };
+
+  void Review(const bridge::MotionFeedback& result) noexcept {
+    auto& feedback = discovery_.feedback;
+    if (result.key) feedback.Observe(result.key, false, review_frame_);
+    if (result.other_rejected) feedback.Observe(result.other_rejected, false, review_frame_);
+    if (result.accepted_motion) feedback.Observe(result.accepted_motion, true, review_frame_);
+    if (result.standing_motion) feedback.Stand(result.standing_motion, review_frame_);
+    if (result.accepted_depth) feedback.Depth(result.accepted_depth, review_frame_);
+  }
+
+  bool RejectedMotion(uint64_t key) const noexcept { return discovery_.feedback.Rejected(key, review_frame_); }
+  uint64_t PreferredMotion() const noexcept { return discovery_.feedback.Standing(review_frame_); }
+  uint64_t OtherMotion(const Pool& pool, uint64_t main) const noexcept {
+    return discovery_.Alternative(pool.items.data(), pool.count, true, main, review_frame_);
+  }
+  bool OtherDepth(uint64_t key) const noexcept { return key && key == alternate_ && !Selected(key); }
 
   void PlanRaster(bool delivered, bool game_jitter, bool mixed) noexcept {
     raster_ = jitter_.Next({.delivered = delivered, .game_jitter = game_jitter}, mixed);
@@ -221,12 +258,13 @@ class AttachmentDepthCensus {
     if (use.draws) ++target->ordinal;
 #endif
     target->jitter.Add(use.jitter.moved, use.jitter.still, use.jitter.step);
+    target->jitter.steps |= use.jitter.steps;
     if (use.suspended) {
       target->copy.Add(use.draws);
       return {};
     }
     const bool due = target->copy.End(use.draws);
-    if (!due || !Selected(use.key)) return {};
+    if (!due || (!Selected(use.key) && !OtherDepth(use.key))) return {};
     return {.wanted = true, .reversed = use.clear ? scene_depth::FromClear(*use.clear, target->reversed) : target->reversed,
             .draws = target->copy.Draws(), .jitter = target->jitter,
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -247,6 +285,8 @@ class AttachmentDepthCensus {
 
   void Advance(VkExtent2D output, bool sdk_depth_fed, std::span<const AttachmentDepthUse> submitted = {}) {
     Prepare(output);
+    ++review_frame_;
+    alternate_ = 0;
     sdk_depth_fed_ = sdk_depth_fed;
     if (sdk_depth_fed) {
       picker_ = {};
@@ -276,7 +316,12 @@ class AttachmentDepthCensus {
         previous->draws += use.draws;
       }
     }
-    selected_ = picker_.Update(uses.data(), uses.size());
+    selected_ = picker_.Update(uses.data(), uses.size(), discovery_.feedback.Verified(false, review_frame_));
+    Pool pool;
+    for (const auto& use : uses) {
+      if (!Selected(use.key)) pool.Add(use.key, use.draws, false);
+    }
+    alternate_ = discovery_.Alternative(pool.items.data(), pool.count, false, selected_, review_frame_);
     frame_step_.Present();
     // RenoDX follows alternating depth targets only within the picked
     // scene's dimensions and format. They keep separate copy plans.
@@ -309,6 +354,7 @@ class AttachmentDepthCensus {
     std::erase_if(targets_, [&](const Target& target) { return target.key == key; });
     picker_.Forget(key);
     turns_.Forget(key);
+    if (alternate_ == key) alternate_ = 0;
     if (selected_ == key) {
       selected_ = 0;
     }
@@ -340,7 +386,8 @@ class AttachmentDepthCensus {
   VkExtent2D output_{};
   static constexpr uint32_t kTargetLifetime = 120;
   bool sdk_depth_fed_ = false;
-  uint64_t selected_ = 0, present_ = 0;
+  uint64_t selected_ = 0, present_ = 0, alternate_ = 0, review_frame_ = 0;
+  ::scene_feed::graph::Discovery discovery_;
   ::scene_feed::live_policy::DepthPicker picker_;
   ::scene_feed::vulkan_observer::TargetsInTurn turns_;
   ::scene_feed::vulkan_observer::FrameStep frame_step_;

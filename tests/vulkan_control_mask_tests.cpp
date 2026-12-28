@@ -4366,6 +4366,19 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, {{0, 0}, window->extent}, std::nullopt, 0, &velocity),
               "an SDK depth does not block the independent motion copy");
         const auto* raw_motion = transferred.attachment_depth.back().get();
+        auto secondary = make_image(format::r32g32_float, VK_FORMAT_R32G32_SFLOAT, false);
+        command_list.barrier(1, &secondary.image, &undefined, &copy_dest);
+        const float second_xy[4]{-.5f, .25f, 0, 0};
+        command_list.clear_unordered_access_view_float(secondary.view, second_xy, 0, nullptr);
+        command_list.barrier(1, &secondary.image, &copy_dest, &sampled);
+        const auto& other_mv = secondary.ngx.Resource.ImageViewInfo;
+        auto runner = velocity;
+        runner.key = reinterpret_cast<uint64_t>(other_mv.Image);
+        --runner.draws;
+        Check(addon::vk::RecordAttachmentDepth(context.command_buffer, other_mv.Image, other_mv.Format,
+                  other_mv.SubresourceRange, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, {{0, 0}, window->extent},
+                  std::nullopt, 0, &runner), "record a second velocity from the same acquisition");
+        const auto* raw_alternate = transferred.attachment_depth.back().get();
         Check(raw_motion->guides.candidate.buffer && !raw_motion->guides.HasMotion(),
               "raw channels stay private until the GPU verifies the encoding");
         const VkMemoryBarrier available{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -4375,7 +4388,12 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         const VkBufferCopy channels{0, 0, sizeof(float) * 2};
         context.DeviceProc<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(context.command_buffer,
             raw_motion->guides.candidate.buffer, readback.buffer, 1, &channels);
+        const VkBufferCopy other_channels{0, sizeof(float) * 2, sizeof(float) * 2};
+        context.DeviceProc<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(context.command_buffer,
+            raw_alternate->guides.candidate.buffer, readback.buffer, 1, &other_channels);
         SubmitAndWait(context);
+        device.destroy_resource_view(secondary.view);
+        device.destroy_resource(secondary.image);
         addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
         const float xy[] = {.25f, -.5f};
         addon::vk::vulkan_backend::NativeGuides mixed_fields;
@@ -4384,6 +4402,10 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         Check(mixed_fields.depth.buffer == readback.buffer && mixed_fields.candidate.buffer
                   && mixed_fields.candidate_key && !mixed_fields.HasMotion() && std::memcmp(pixels, xy, sizeof(xy)) == 0,
               "the SDK D and submitted raw M keep independent storage and source identity");
+        Check(mixed_fields.other_candidate.buffer == raw_alternate->guides.candidate.buffer
+                  && mixed_fields.other_candidate_key != mixed_fields.candidate_key
+                  && std::memcmp(pixels + sizeof(xy), second_xy, sizeof(xy)) == 0,
+              "both velocity images stay attached to this acquired color without overriding SDK depth");
         {
           using Verdict = ::scene_feed::live_policy::AuditState;
           std::scoped_lock lock(addon::vk::attachment_depth_mutex);
@@ -4393,13 +4415,15 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           Check(rank(mv.Format) && rank(mv.Format) < addon::vk::VelocityRankVk(VK_FORMAT_R16G16B16A16_SNORM),
                 "a rejected high-rank candidate yields to an untested attachment without losing its retry");
           state.MotionJudged(mixed_fields.candidate_key, Verdict::eProven);
+          state.MotionJudged(mixed_fields.other_candidate_key, Verdict::eRejected);
           Check(rank(mv.Format) > addon::vk::VelocityRankVk(VK_FORMAT_R16G16_SFLOAT),
                 "a verified motion image stays ahead of higher format ranks");
         }
         scene::SetEnabled(false);
         addon::vk::vulkan_backend::NativeGuides withdrawn;
         addon::vk::FillAttachmentDepth(transferred, withdrawn);
-        Check(!withdrawn.candidate.buffer, "disabling discovery withdraws the submitted candidate");
+        Check(!withdrawn.candidate.buffer && !withdrawn.other_candidate.buffer,
+              "disabling discovery withdraws both submitted candidates");
         addon::vk::ForgetAttachmentDepthWindow(window->identity);
         addon::enabled = false;
         window->nr_capable = previous_nr;

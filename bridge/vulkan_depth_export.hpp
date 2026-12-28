@@ -79,7 +79,7 @@ class VulkanDepthExport {
   template <class Sink, class Import>
   void Record(VkDevice device, PFN_vkGetDeviceProcAddr resolve, uint32_t family, const Support& support,
               VkCommandBuffer commands, const CaptureSlot& color, VkExtent2D extent, const VulkanDepth& source,
-              std::span<const uint8_t> shader, Sink* sink, const Import& import_image, Slot* slot) {
+              std::span<const uint8_t> shader, Sink* sink, const Import& import_image, Slot* slot, bool alternate = false) {
     if (!source.buffer || !source.generation || !source.extent.width || !source.extent.height) return;
     uint32_t bits;
     switch (source.format) {
@@ -101,7 +101,14 @@ class VulkanDepthExport {
     const bool conversion = available <= support.storage_range && !shader.empty();
     const bool prefer_half = conversion && fits(support.half);
     if (!prefer_half && (!(conversion || copyable) || !fits(support.full))) return;
-    const auto target = sink->Depth12(color, prefer_half ? 1u : 2u);
+    const auto acquire = [&](uint32_t mode) {
+      if constexpr (requires { sink->Depth12(color, mode, true); }) {
+        return sink->Depth12(color, mode, alternate);
+      } else {
+        return sink->Depth12(color, mode);
+      }
+    };
+    const auto target = acquire(prefer_half ? 1u : 2u);
     if (!target.texture_handle || !target.generation) return;
 
     device_ = device;
@@ -124,7 +131,7 @@ class VulkanDepthExport {
         // As in the GL bridge, promote this lease before recording any write
         // if the driver's external import rejects a D3D12 half-float plane.
         if (!fits(support.full)) return;
-        const auto fallback = sink->Depth12(color, 2u);
+        const auto fallback = acquire(2u);
         if (!fallback.texture_handle || !fallback.generation || fallback.format != DXGI_FORMAT_R32_FLOAT
             || !attach(fallback, VK_FORMAT_R32_SFLOAT)) return;
         half = false;

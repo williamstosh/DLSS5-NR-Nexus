@@ -801,6 +801,7 @@ inline uint32_t RecordNativePresentGuides(
   if (depth != nullptr) {
     record.guides.depth = snapshot(depth, 1, GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X),
         GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y), render_width, render_height);
+    record.guides.depth.reversed_known = true;
     record.guides.depth_inverted = ResolveDepthInverted(create_flags);
   }
   auto& guides = record.guides;
@@ -811,6 +812,7 @@ inline uint32_t RecordNativePresentGuides(
       && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, jitter_x)
       && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, jitter_y)
       && std::isfinite(jitter_x) && std::isfinite(jitter_y);
+  guides.jitter_declared = guides.jitter_known;
   if (guides.jitter_known) {
     guides.jitter_u = jitter_x / render_width;
     guides.jitter_v = jitter_y / render_height;

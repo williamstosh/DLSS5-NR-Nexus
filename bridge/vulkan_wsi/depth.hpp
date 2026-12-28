@@ -111,7 +111,7 @@ class DepthSource {
   struct Recording {
     VkCommandPool pool{};
     bool foreign_replay = false, simultaneous = false, early_signal = false;
-    Pass pass{}, motion{};
+    Pass pass{}, motion{}, other_motion{};
     std::shared_ptr<scene::raster::Recording> raster;
     uint64_t camera_epoch = 0;
     // A LOAD pass can contribute to the same surviving depth as earlier draws in this recording.
@@ -251,7 +251,7 @@ class DepthSource {
 #endif
   uint64_t target_ = 0, queue_ = 0, serial_ = 0;
   VkExtent2D extent_{};
-  bool want_depth_ = false, want_motion_ = false;
+  bool want_depth_ = false, want_motion_ = false, compare_ = false;
   bool separate_depth_layouts_ = false;
   uint64_t motion_key_ = 0, motion_frame_ = 0;
   VkDevice device_{};
@@ -262,8 +262,10 @@ class DepthSource {
   DepthResolve resolver_;
   // The recording owns the destination through resets and replays. A
   // separate lease protects an input still used by the source export slot.
-  std::array<std::shared_ptr<Plane>, 8> planes_;
-  std::array<std::shared_ptr<Plane>, 4> motion_planes_;
+  // Alternate inputs share the pool. Reserve only handles up front;
+  // actual buffers are allocated on demand by the same lease owner.
+  std::array<std::shared_ptr<Plane>, 16> planes_;
+  std::array<std::shared_ptr<Plane>, 8> motion_planes_;
   inline static std::atomic_uint64_t next_id_{1};
 
   template <typename T>
@@ -277,7 +279,8 @@ class DepthSource {
   }
 
   std::shared_ptr<Plane> Reserve(VkDeviceSize bytes, bool motion = false) {
-    const auto pool = (motion ? std::span<std::shared_ptr<Plane>>(motion_planes_) : std::span<std::shared_ptr<Plane>>(planes_));
+    auto pool = (motion ? std::span<std::shared_ptr<Plane>>(motion_planes_) : std::span<std::shared_ptr<Plane>>(planes_));
+    if (!compare_) pool = pool.first(pool.size() / 2);
     for (const auto& p : pool) {
       if (p && p.use_count() == 1 && !p->lease && p->bytes >= bytes) return p;
     }
@@ -435,7 +438,7 @@ class DepthSource {
     acquisitions_.clear();
     interval_ = {};
     census_ = {};
-    want_depth_ = want_motion_ = false;
+    compare_ = want_depth_ = want_motion_ = false;
     motion_key_ = motion_frame_ = 0;
     motion_plans_.clear();
   }
@@ -553,7 +556,7 @@ class DepthSource {
 #endif
 
   bool Request(DepthRequest& request, MotionCandidate* motion = nullptr, SceneProjection* projection = nullptr,
-               RasterRequest* raster = nullptr) noexcept try {
+               RasterRequest* raster = nullptr, AuditRequest* audit = nullptr) noexcept try {
     std::lock_guard lock(mutex_);
     if (request.action == DepthRequest::Action::RELEASE) {
       if (!request.lease) return false;
@@ -585,6 +588,7 @@ class DepthSource {
     if (request.chain != target_ || request.queue != queue_
         || request.width != extent_.width || request.height != extent_.height) {
       Stop();
+      compare_ = audit != nullptr;
       target_ = request.chain;
       queue_ = request.queue;
       interval_.serial = ++serial_;
@@ -599,6 +603,8 @@ class DepthSource {
       return false;
     }
     want_depth_ = request.needed != 0;
+    compare_ = audit != nullptr;
+    if (audit) census_.Review(audit->feedback);
     if (want_motion_ && !motion) {
       motion_plans_.clear();
       motion_key_ = 0;
@@ -621,16 +627,17 @@ class DepthSource {
     const Observation* best = nullptr;
     size_t best_end = 0;
     const Observation* best_motion = nullptr;
+    Census::Pool motions;
     const auto rank = [&](const Observation& candidate) {
-      return std::make_tuple(candidate.use.key == motion_key_, VelocityRank(candidate.format), candidate.draws);
+      return std::make_tuple(MotionRank(candidate.use.key, candidate.format), candidate.draws);
     };
     for (const auto& [order, batch] : submitted) {
       if (batch->submitted != order) continue;
       for (const auto& observation : batch->uses) {
         if (observation.motion) {
-          if (motion && observation.plane && !observation.plane->lease && observation.draws
-              && (!best_motion || rank(*best_motion) <= rank(observation))) {
-            best_motion = &observation;
+          if (motion && observation.plane && !observation.plane->lease && observation.draws) {
+            if (audit) motions.Add(observation.use.key, observation.draws, true);
+            if (!best_motion || rank(*best_motion) <= rank(observation)) best_motion = &observation;
           }
           continue;
         }
@@ -639,13 +646,63 @@ class DepthSource {
 #if defined(NR_NEXUS_DEV_CONTROL)
         selection.Consider(*batch, observation);
 #endif
-        if (observation.plane && !observation.plane->lease && (!best || best->draws <= observation.draws)) {
+        const auto depth_rank = [&](const Observation& z) {
+          return std::pair{!census_.OtherDepth(z.use.key), z.draws};
+        };
+        if (observation.plane && !observation.plane->lease && (!best || depth_rank(*best) <= depth_rank(observation))) {
 #if defined(NR_NEXUS_DEV_CONTROL)
           selection.Selected(observation);
 #endif
           best = &observation;
           best_end = uses.size();
         }
+      }
+    }
+    const auto lease = [&](const Observation& entry) {
+      entry.plane->lease = next_id_.fetch_add(1, std::memory_order_relaxed);
+      return MotionCandidate{.buffer = std::bit_cast<uint64_t>(entry.plane->buffer),
+          .generation = entry.use.key, .lease = entry.plane->lease,
+          .width = entry.use.extent.width, .height = entry.use.extent.height,
+          .format = static_cast<uint32_t>(entry.format), .row_bytes = entry.pitch};
+    };
+    // A clear may be submitted in another command buffer. Stop at the
+    // snapshot's own position so a later clear never changes its direction.
+    const auto direction = [&](const Observation& z, size_t end) {
+      while (end) {
+        const auto& use = uses[--end];
+        if (use.key == z.use.key && use.clear) {
+          if (const auto value = Census::ReversedFromClear(*use.clear)) return value;
+        }
+      }
+      return z.reversed;
+    };
+    const auto main_direction = best ? direction(*best, best_end) : std::optional<bool>{};
+    const Observation* other_motion = nullptr;
+    const Observation* other_depth = nullptr;
+    size_t other_end = 0;
+    if (audit) {
+      const auto other_key = best_motion ? census_.OtherMotion(motions, best_motion->use.key) : 0;
+      size_t end = 0;
+      for (const auto& [order, batch] : submitted) {
+        if (batch->submitted != order) continue;
+        for (const auto& item : batch->uses) {
+          if (!item.motion && want_depth_) ++end;
+          if (!item.plane || item.plane->lease || !item.draws) continue;
+          if (item.motion) {
+            if (other_key && item.use.key == other_key && (!other_motion || item.draws >= other_motion->draws))
+              other_motion = &item;
+          } else if (best && census_.Identity(item.use.key) != census_.Identity(best->use.key)
+                     && (!other_depth || item.draws >= other_depth->draws)) {
+            other_depth = &item;
+            other_end = end;
+          }
+        }
+      }
+      if (best) {
+        audit->depth_key = best->use.key;
+        if (main_direction) audit->facts |= AuditRequest::DIRECTION_KNOWN;
+        if (best->raster.Mixed()) audit->facts |= AuditRequest::JITTER_MIXED;
+        else if (best->raster.step || (census_.Moving() && best->raster.still)) audit->facts |= AuditRequest::JITTER_KNOWN;
       }
     }
     // A serial is attached only to this exact depth copy. The observer
@@ -687,28 +744,21 @@ class DepthSource {
 #endif
     if (best_motion) {
       motion_key_ = best_motion->use.key;
-      best_motion->plane->lease = next_id_.fetch_add(1, std::memory_order_relaxed);
-      *motion = {.buffer = std::bit_cast<uint64_t>(best_motion->plane->buffer),
-          .generation = motion_key_, .lease = best_motion->plane->lease,
-          .width = best_motion->use.extent.width, .height = best_motion->use.extent.height,
-          .format = static_cast<uint32_t>(best_motion->format), .row_bytes = best_motion->pitch};
+      *motion = lease(*best_motion);
     }
+    if (other_motion) audit->other_motion = lease(*other_motion);
     if (!best) return best_motion != nullptr;
+    if (other_depth) {
+      audit->other_depth = lease(*other_depth);
+      const auto other_direction = direction(*other_depth, other_end);
+      if (other_direction) audit->facts |= AuditRequest::OTHER_DIRECTION_KNOWN;
+      if (scene_depth::RawInverted(other_direction)) audit->facts |= AuditRequest::OTHER_REVERSED;
+    }
     request.width = best->use.extent.width;
     request.height = best->use.extent.height;
     request.format = static_cast<uint32_t>(best->format);
     request.row_bytes = best->pitch;
-    request.reversed = scene_depth::RawInverted(best->reversed);
-    // A clear can be submitted in a different command buffer. Use the last
-    // direction for this image at the snapshot, never a later clear.
-    while (best_end) {
-      const auto& use = uses[--best_end];
-      if (use.key != best->use.key || !use.clear) continue;
-      if (const auto direction = Census::ReversedFromClear(*use.clear)) {
-        request.reversed = *direction;
-        break;
-      }
-    }
+    request.reversed = scene_depth::RawInverted(main_direction);
     request.buffer = std::bit_cast<uint64_t>(best->plane->buffer);
     request.generation = census_.Identity(best->use.key);
     request.lease = best->plane->lease = next_id_.fetch_add(1, std::memory_order_relaxed);
@@ -1000,7 +1050,7 @@ class DepthSource {
     auto& pass = record->second->pass;
     auto& motion = record->second->motion;
     pass = {};
-    motion = {};
+    record->second->other_motion = motion = {};
     const auto& area = info->renderArea;
 #if defined(NR_NEXUS_DEV_CONTROL)
     BeginTrace(record->second->trace, *info);
@@ -1058,7 +1108,7 @@ class DepthSource {
         if (a.index >= attachments.size()) continue;
         const auto view = motion_views_.find(attachments[a.index]);
         if (view == motion_views_.end() || view->second.format != a.format) continue;
-        if (ChooseMotion(motion, view->second, area, interval, a.layout, a.load)) break;
+        ChooseMotion(motion, record->second->other_motion, view->second, area, interval, a.layout, a.load);
       }
     }
     if (!want_depth_ || entry == passes_.end()) return;
@@ -1071,22 +1121,27 @@ class DepthSource {
       pass.use.clear = info->pClearValues[a.index].depthStencil.depth;
   }
 
-  bool ChooseMotion(Pass& motion, const View& v, VkRect2D area, uint64_t interval,
+  std::tuple<bool, bool, bool, uint32_t> MotionRank(uint64_t key, VkFormat format) const noexcept {
+    return std::tuple{!census_.RejectedMotion(key), census_.PreferredMotion() == key,
+                      key == motion_key_, VelocityRank(format)};
+  }
+
+  void ChooseMotion(Pass& motion, Pass& other, const View& v, VkRect2D area, uint64_t interval,
                     VkImageLayout layout, VkAttachmentLoadOp load) {
     const auto resource = motion_images_.find(v.image);
-    if (resource == motion_images_.end() || resource->second.format != v.format) return false;
+    if (resource == motion_images_.end() || resource->second.format != v.format) return;
     const auto& image = resource->second;
     if (v.range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || v.range.baseMipLevel || v.range.baseArrayLayer
         || area.offset.x < 0 || area.offset.y < 0
         || uint64_t(area.offset.x) + area.extent.width > image.extent.width
-        || uint64_t(area.offset.y) + area.extent.height > image.extent.height) return false;
-    if (motion.image && image.key != motion_key_
-        && VelocityRank(motion.format) >= VelocityRank(v.format)) return false;
-    motion = {.use = {.key = image.key, .extent = area.extent}, .image = v.image, .format = v.format,
+        || uint64_t(area.offset.y) + area.extent.height > image.extent.height) return;
+    if (motion.image == v.image || other.image == v.image) return;
+    Pass candidate{.use = {.key = image.key, .extent = area.extent}, .image = v.image, .format = v.format,
         .layout = layout, .aspects = VK_IMAGE_ASPECT_COLOR_BIT, .origin = area.offset, .frame = interval};
-    // CopyPlan uses the clear boundary for this color attachment too.
-    if (load == VK_ATTACHMENT_LOAD_OP_CLEAR) motion.use.clear = 0.f;
-    return image.key == motion_key_;
+    if (load == VK_ATTACHMENT_LOAD_OP_CLEAR) candidate.use.clear = 0.f;
+    const auto rank = [&](const Pass& pass) { return MotionRank(pass.use.key, pass.format); };
+    if (!motion.image || rank(candidate) > rank(motion)) std::swap(candidate, motion);
+    if (compare_ && candidate.image && (!other.image || rank(candidate) > rank(other))) other = candidate;
   }
 
   void ChooseDepth(VkCommandBuffer command, Recording& recording, const View& v, VkRect2D area, uint64_t interval,
@@ -1135,7 +1190,7 @@ class DepthSource {
     if (at == recordings_.end()) return false;
     auto& recording = *at->second;
     recording.pass = {};
-    recording.motion = {};
+    recording.other_motion = recording.motion = {};
     const auto interval = Interval();
     const auto area = info->renderArea;
     if (!interval || info->viewMask || info->layerCount != 1 || !census_.Covers(area.extent)) return false;
@@ -1147,10 +1202,10 @@ class DepthSource {
         if (!color.imageView || (!suspended && color.storeOp != VK_ATTACHMENT_STORE_OP_STORE)) continue;
         const auto view = motion_views_.find(color.imageView);
         if (view == motion_views_.end()) continue;
-        if (ChooseMotion(motion, view->second, area, interval, color.imageLayout,
-                         resumed ? VK_ATTACHMENT_LOAD_OP_LOAD : color.loadOp)) break;
+        ChooseMotion(motion, recording.other_motion, view->second, area, interval, color.imageLayout,
+                     resumed ? VK_ATTACHMENT_LOAD_OP_LOAD : color.loadOp);
       }
-      motion.use.suspended = suspended;
+      recording.other_motion.use.suspended = motion.use.suspended = suspended;
     }
     const auto* z = info->pDepthAttachment;
     if (!want_depth_ || !z || !z->imageView) return false;
@@ -1313,6 +1368,7 @@ class DepthSource {
       if (record->camera_epoch && record->camera_epoch == camera.Epoch()) vk_camera::Drawn(command, draws);
     }
     if (record->motion.image) record->motion.use.draws += draws;
+    if (record->other_motion.image) record->other_motion.use.draws += draws;
   }
 
   template <typename... Rest>
@@ -1358,8 +1414,15 @@ class DepthSource {
         need_seal_.store(true, std::memory_order_release);
       }
     };
-    const auto motion = std::exchange(recording.motion, Pass{});
-    if (want_motion_ && motion.image && motion.frame == interval && motion.use.draws) {
+    uint64_t primary = 0;
+    for (auto* field : {&recording.motion, &recording.other_motion}) {
+      const auto motion = std::exchange(*field, Pass{});
+      if (!want_motion_ || !motion.image || motion.frame != interval || !motion.use.draws) continue;
+      if (primary) {
+        Census::Pool alternatives;
+        alternatives.Add(motion.use.key, motion.use.draws, true);
+        if (!census_.OtherMotion(alternatives, primary)) continue;
+      }
       auto& plan = motion_plans_[motion.use.key];
       if (plan.frame != motion_frame_) {
         plan.plan.Present();
@@ -1372,6 +1435,7 @@ class DepthSource {
         auto& observed = Observe(recording, motion.frame,
             {.use = motion.use, .format = motion.format, .draws = plan.plan.Draws(), .motion = true});
         record_snapshot(motion, observed);
+        if (observed.plane || observed.scratch) primary = motion.use.key;
       }
     }
     if (!want_depth_ || !pass.image || pass.frame != interval) return;
@@ -1386,7 +1450,7 @@ class DepthSource {
 #endif
     auto& observed = Observe(recording, pass.frame, {.use = pass.use, .format = pass.format,
         .draws = copy.draws, .reversed = copy.reversed, .raster = copy.jitter});
-    if (copy.wanted) {
+    if (copy.wanted && (compare_ || !census_.OtherDepth(pass.use.key))) {
       record_snapshot(pass, observed);
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (pass.samples != VK_SAMPLE_COUNT_1_BIT) TraceAttempt(recording, pass, copy, observed);
@@ -1490,6 +1554,12 @@ class DepthSource {
           for (auto& use : batch->uses) use.plane.reset();
           if (job && choice.batch == batch) batch->uses[choice.use].plane = job->output;
           if (job && choice.motion_batch == batch) batch->uses[choice.motion_use].plane = job->motion_output;
+          if (job) {
+            for (size_t i = 0; i < choice.others.size(); ++i) {
+              const auto& extra = choice.others[i];
+              if (extra.batch == batch) batch->uses[extra.use].plane = job->others[i].output;
+            }
+          }
         }
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (reinterpret_cast<uintptr_t>(queue) != queue_) ++stats_.foreign;

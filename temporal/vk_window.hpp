@@ -177,7 +177,7 @@ struct PresentSlot {
   uint64_t lite_acquire = 0, camera_acquire = 0;
 };
 
-inline PresentNativeRecording* SubmittedAttachment(const PresentSlot& slot, bool velocity) {
+inline PresentNativeRecording* SubmittedAttachment(const PresentSlot& slot, bool velocity, uint64_t except = 0) {
   if (slot.attachment_depth.empty() || slot.acquire_id == slot.presented_acquire || !scene_feed::Enabled()) return nullptr;
   const auto generation = scene_feed::Generation();
   PresentNativeRecording* best = nullptr;
@@ -185,9 +185,12 @@ inline PresentNativeRecording* SubmittedAttachment(const PresentSlot& slot, bool
   for (const auto& candidate : slot.attachment_depth) {
     if (candidate->acquire != slot.acquire_id || candidate->discovery_generation != generation
         || (candidate->velocity_rank != 0) != velocity) continue;
+    if (except && (velocity ? candidate->guides.candidate_key : candidate->guides.depth.observed_depth) == except) continue;
     const auto submitted = candidate->proof->latest.load(std::memory_order_acquire);
-    if (!submitted || (best && std::tuple{candidate->velocity_rank, candidate->depth_draws, submitted}
-        <= std::tuple{best->velocity_rank, best->depth_draws, latest})) continue;
+    const auto rank = [velocity](const auto& record, uint64_t order) {
+      return std::tuple{velocity || !record->guides.depth.alternate, record->velocity_rank, record->depth_draws, order};
+    };
+    if (!submitted || (best && rank(candidate, submitted) <= rank(best, latest))) continue;
     best = candidate.get();
     latest = submitted;
   }
@@ -199,6 +202,10 @@ inline void FillAttachmentDepth(const PresentSlot& slot, vulkan_backend::NativeG
     if (const auto* velocity = SubmittedAttachment(slot, true)) {
       native.candidate = velocity->guides.candidate;
       native.candidate_key = velocity->guides.candidate_key;
+      if (const auto* other = SubmittedAttachment(slot, true, native.candidate_key)) {
+        native.other_candidate = other->guides.candidate;
+        native.other_candidate_key = other->guides.candidate_key;
+      }
     }
   }
   if (native.depth.buffer) return;
@@ -207,6 +214,11 @@ inline void FillAttachmentDepth(const PresentSlot& slot, vulkan_backend::NativeG
     native.depth_inverted = best->guides.depth_inverted;
     native.depth_source = scene_feed::Source::DISCOVERED;
     native.camera = best->guides.camera;
+    if (const auto* other = SubmittedAttachment(slot, false, native.depth.observed_depth)) {
+      native.other_depth = other->guides.depth;
+      native.other_depth_inverted = other->guides.depth_inverted;
+    }
+    native.jitter_mixed = best->guides.jitter_mixed;
     if (!native.jitter_known && best->guides.jitter_known) {
       native.jitter_known = true;
       native.jitter_u = best->guides.jitter_u;
@@ -263,6 +275,7 @@ inline vulkan_backend::NativeGuides SubmittedOutputGuides(const PresentSlot& slo
       native.motion_to_uv_x = fields.motion_to_uv_x;
       native.motion_to_uv_y = fields.motion_to_uv_y;
       native.motion_jittered = fields.motion_jittered;
+      native.jitter_declared = fields.jitter_declared;
       native.jitter_known = fields.jitter_known;
       native.jitter_u = fields.jitter_u;
       native.jitter_v = fields.jitter_v;
@@ -279,6 +292,7 @@ inline vulkan_backend::NativeGuides SubmittedOutputGuides(const PresentSlot& slo
   // Prefer the motion snapshot's own phase, then a sibling SDK pass
   // for the same region, including depth-only calls.
   if (!native.jitter_known && jitter) {
+    native.jitter_declared = jitter->jitter_declared;
     native.jitter_known = true;
     native.jitter_u = jitter->jitter_u;
     native.jitter_v = jitter->jitter_v;
@@ -1607,17 +1621,30 @@ struct PreparedPresent {
 inline ID3D12Resource* DecodeVelocityVk(std::shared_ptr<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>& audit, ID3D12Device* device,
                                         const temporal_backend::FrameDx12& frame, ID3D12Resource* velocity,
                                         const vulkan_backend::NativeGuides& native, uint64_t complete, uint64_t signal,
-                                        temporal_backend::SparseMotionDx12* sparse) noexcept try {
+                                        temporal_backend::SparseMotionDx12* sparse,
+                                        ID3D12Resource* other_motion, ID3D12Resource* other_depth,
+                                        const temporal_backend::SceneMotionDx12* camera) noexcept try {
   if (!audit) audit = std::make_shared<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>();
   if (frame.reset || native.game_reset) audit->Discontinuity();
-  const auto& size = native.candidate.extent;
+  const auto& size = velocity ? native.candidate.extent : native.depth.extent;
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  const auto view = [](ID3D12Resource* texture, const vulkan_backend::NativeGuidePlane& plane,
+                       uint64_t key, bool reversed = false) {
+    return bridge::AuditView12{.resource = texture, .key = key, .format = plane.format,
+        .width = plane.extent.width, .height = plane.extent.height,
+        .state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, .reversed = reversed};
+  };
+  const bridge::MotionAlternates12 alternatives{
+      .motion = view(other_motion, native.other_candidate, native.other_candidate_key),
+      .depth = view(frame.native_depth, native.depth, native.depth.observed_depth, native.depth_inverted),
+      .other_depth = view(other_depth, native.other_depth, native.other_depth.observed_depth, native.other_depth_inverted),
+      .camera = camera};
   audit->SetReadingLayout({.route = scene_feed::ReadingLayout::Route::VULKAN, .depth = native.depth.format,
       .same_grid = native.depth.extent.width == size.width && native.depth.extent.height == size.height});
-  return audit->Record(device, frame.commands, frame.color, velocity, native.candidate_key, frame.source_sequence,
-                       frame.reset ? 0 : frame.source_sequence - 1,
-                       frame.slot, complete, signal,
-                       size.width, size.height, frame.color_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                       native.candidate.format, native.family, sparse);
+  return audit->Record(device, frame.commands, frame.color, velocity, velocity ? native.candidate_key : 0, frame.source_sequence,
+                       frame.reset ? 0 : native.reference_sequence, frame.slot, complete, signal,
+                       size.width, size.height, frame.color_state, read,
+                       native.candidate.format, native.family, sparse, &alternatives);
 } catch (...) {
   return nullptr;
 }
@@ -1798,6 +1825,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           && (dlaa_runtime != nullptr || dlaa_status.result == native_dlaa::ResultVk::BUSY);
       auto scene_frame = pair.current;
       scene_frame.discontinuity |= !pair.continuous || native.game_reset;
+      native.reference_sequence = scene_frame.discontinuity ? 0 : pair.previous.source.sequence;
       const auto selection = native.Select(scene_frame, {
           .nr = nr, .sr = dlaa_guides, .fg = fg_guides, .allow_estimation = allow_estimation,
           .prefer_estimated_motion = prefer_flow, .sr_at_present = true}, exact_view);
@@ -1937,11 +1965,21 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         receipt = window->estimator->Record(source, window->targets, request, import_guides, &native,
             (nr || dlaa_ready) ? +confidence_target : nullptr, window, nvof,
             nullptr, amd_settings.refinement, depth_policy, want_depth, estimate);
-        if (receipt.audited_velocity && window->estimator->velocity_audit) {
+        if ((receipt.audited_velocity || receipt.audited_depth) && window->estimator->velocity_audit) {
+          const auto& audit = *window->estimator->velocity_audit;
+          bridge::MotionFeedback feedback;
+          window->estimator->velocity_audit->TakeFeedback(feedback);
           std::scoped_lock lock(attachment_depth_mutex);
           const auto found = attachment_depth_windows.find({window->identity.device, window->identity.generation});
-          if (found != attachment_depth_windows.end())
-            found->second.MotionJudged(receipt.audited_velocity, window->estimator->velocity_audit->State());
+          if (found != attachment_depth_windows.end()) {
+            using Verdict = ::scene_feed::live_policy::AuditState;
+            auto& attachments = found->second;
+            attachments.census.Review(feedback);
+            if (receipt.audited_velocity) attachments.MotionJudged(receipt.audited_velocity, audit.State());
+            if (feedback.key) attachments.MotionJudged(feedback.key, Verdict::eRejected);
+            if (feedback.other_rejected) attachments.MotionJudged(feedback.other_rejected, Verdict::eRejected);
+            if (feedback.accepted_motion) attachments.MotionJudged(feedback.accepted_motion, Verdict::eProven);
+          }
         }
       } else if (need_guides && nvof && window->estimator_unavailable) {
         receipt.nvof = {.result = temporal_backend::Result::UNSUPPORTED, .reason = "nvof_estimator_unavailable"};

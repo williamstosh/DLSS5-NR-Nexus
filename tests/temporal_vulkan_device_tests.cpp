@@ -234,8 +234,19 @@ void CheckAttachmentDepthCensus() {
   }
   census.Advance(output, false, submitted);
   if (!census.End(depth).wanted) throw std::runtime_error("the first new submitted scene can supply depth");
+  auto alternative = depth;
+  ++alternative.key;
+  const std::array candidates{depth, alternative};
+  census.Advance(output, false, candidates);
+  if (!census.End(depth).wanted || !census.OtherDepth(alternative.key) || !census.End(alternative).wanted)
+    throw std::runtime_error("the same acquisition can carry the runner-up depth for comparison");
+  census.Review({.accepted_depth = alternative.key});
+  census.Advance(output, false, candidates);
+  if (!census.Selected(alternative.key) || census.End(depth).wanted)
+    throw std::runtime_error("verified alternate depth wins and suspends duplicate copies");
   census.Advance(output, true, submitted);
-  if (census.Ready() || census.End(depth).wanted) throw std::runtime_error("a returning SDK depth stops redundant copies");
+  if (census.Ready() || census.End(depth).wanted || census.End(alternative).wanted)
+    throw std::runtime_error("a returning SDK depth stops redundant copies");
 }
 
 void CheckNativeDepthBarrierLifetime() {

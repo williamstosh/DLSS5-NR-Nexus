@@ -8,6 +8,7 @@
 #include <memory>
 
 #include "scene_camera.hpp"
+#include "scene_transport.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
@@ -24,6 +25,8 @@ struct VulkanDepth {
   std::shared_ptr<void> hold;
   SceneProjection camera;
   std::array<float, 2> raster_jitter_uv{};
+  uint64_t key = 0;
+  bool reversed_known = false, jitter_known = false, jitter_mixed = false;
 };
 
 // Cropped, unmodified float channels. The consumer must audit the encoding
@@ -40,6 +43,8 @@ struct VulkanMotionCandidate {
 struct VulkanScene {
   VulkanDepth depth;
   VulkanMotionCandidate motion;
+  VulkanDepth other_depth;
+  VulkanMotionCandidate other_motion;
 };
 
 }  // namespace renodx::addons::dlss5::bridge

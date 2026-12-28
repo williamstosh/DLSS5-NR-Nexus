@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "../scene_camera.hpp"
+#include "../scene_feedback.hpp"
 
 namespace renodx::addons::dlss5::bridge::vulkan_wsi {
 
@@ -79,6 +80,22 @@ struct RasterRequest {
 };
 static_assert(sizeof(RasterRequest) == 272 && offsetof(RasterRequest, view) == 0
               && std::is_standard_layout_v<RasterRequest> && std::is_trivially_copyable_v<RasterRequest>);
+
+// Append-only query. An older layer can still answer RasterRequest and
+// release every returned lease through the original DepthRequest.
+struct AuditRequest {
+  RasterRequest raster;
+  MotionFeedback feedback;
+  MotionCandidate other_motion, other_depth;
+  uint64_t depth_key = 0;
+  enum Fact : uint32_t {
+    DIRECTION_KNOWN = 1, OTHER_DIRECTION_KNOWN = 2, OTHER_REVERSED = 4,
+    JITTER_KNOWN = 8, JITTER_MIXED = 16
+  };
+  uint32_t facts = 0, reserved = 0;
+};
+static_assert(sizeof(AuditRequest) == 416 && offsetof(AuditRequest, raster) == 0
+              && std::is_standard_layout_v<AuditRequest> && std::is_trivially_copyable_v<AuditRequest>);
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 // Read-only, opt-in query. The 80-byte source and release calls stay unchanged.
