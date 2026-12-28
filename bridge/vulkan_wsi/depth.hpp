@@ -39,6 +39,10 @@ class DepthSource {
     VkImageAspectFlags aspects{};
     VkOffset2D origin{};
     uint64_t frame = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    bool before = false;
+    uint32_t before_draws = 0;
+#endif
   };
   struct Plane {
     VkDeviceMemory memory{};
@@ -79,6 +83,9 @@ class DepthSource {
   std::unordered_map<VkCommandBuffer, std::shared_ptr<Recording>> recordings_;
   std::map<Acquisition, Frame> acquisitions_;
   Census census_;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  DepthProbe stats_{};
+#endif
   uint64_t target_ = 0, queue_ = 0, serial_ = 0;
   VkExtent2D extent_{};
   VkDevice device_{};
@@ -155,6 +162,9 @@ class DepthSource {
     const auto required = uint64_t{observation.pitch} * size.height;
     observation.plane = Reserve(required);
     if (!observation.plane) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++stats_.snapshots;
+#endif
     const auto buffer = observation.plane->buffer;
     const auto barrier = Proc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
     const auto copy = Proc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer");
@@ -226,6 +236,9 @@ class DepthSource {
   void Acquire(uint64_t chain, uint32_t index) noexcept try {
     if (!active_.load(std::memory_order_acquire)) return;
     std::lock_guard lock(mutex_);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (chain == target_) ++stats_.acquisitions;
+#endif
     if (target_) acquisitions_[{chain, index}] = Frame{.serial = ++serial_};
   } catch (...) {}
 
@@ -243,6 +256,23 @@ class DepthSource {
     if (target_ == chain) Stop();
     else std::erase_if(acquisitions_, [chain](const auto& entry) { return entry.first.first == chain; });
   }
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool ReadProbe(DepthProbe& probe) noexcept try {
+    std::lock_guard lock(mutex_);
+    const auto request = probe.request;
+    probe = stats_;
+    probe.request = request;
+    probe.active = target_ && request.chain == target_ && request.queue == queue_;
+    probe.images = static_cast<uint32_t>(images_.size());
+    probe.views = static_cast<uint32_t>(views_.size());
+    probe.passes = static_cast<uint32_t>(passes_.size());
+    probe.framebuffers = static_cast<uint32_t>(framebuffers_.size());
+    probe.tracked = static_cast<uint32_t>(census_.TrackedTargets());
+    probe.selected = census_.HasSelection();
+    return true;
+  } catch (...) { return false; }
+#endif
 
   bool Request(DepthRequest& request) noexcept try {
     std::lock_guard lock(mutex_);
@@ -273,6 +303,9 @@ class DepthSource {
       return false;
     }
     if (frame.empty()) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++stats_.matched;
+#endif
     std::vector<scene::AttachmentDepthUse> uses;
     const Observation* best = nullptr;
     for (const auto& [order, batch] : frame.mapped().submitted) {
@@ -285,6 +318,10 @@ class DepthSource {
       }
     }
     census_.Advance(extent_, false, uses);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    stats_.submitted += static_cast<uint32_t>(uses.size());
+    if (best) ++stats_.leased;
+#endif
     if (!best) return false;
     request.width = best->use.extent.width;
     request.height = best->use.extent.height;
@@ -298,6 +335,25 @@ class DepthSource {
   } catch (...) { return false; }
 
   void ImageCreated(VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*, VkImage* image) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+      std::lock_guard lock(mutex_);
+      ++stats_.created;
+      if (info->samples != VK_SAMPLE_COUNT_1_BIT) ++stats_.multisampled;
+      if (!(info->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) ++stats_.no_transfer;
+      // Images often predate the output. Prefer a large non-square declaration over a shadow map.
+      const auto width = info->extent.width, height = info->extent.height;
+      if ((width != height && stats_.width == stats_.height)
+          || ((width != height) == (stats_.width != stats_.height)
+              && uint64_t{width} * height >= uint64_t{stats_.width} * stats_.height)) {
+        stats_.width = width;
+        stats_.height = height;
+        stats_.format = static_cast<uint32_t>(info->format);
+        stats_.samples = info->samples;
+        stats_.usage = info->usage;
+      }
+    }
+#endif
     if (info->imageType != VK_IMAGE_TYPE_2D || info->arrayLayers != 1 || info->mipLevels != 1
         || info->samples != VK_SAMPLE_COUNT_1_BIT || !scene::NativeDepthPassFormat(info->format)
         || !(info->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
@@ -326,6 +382,15 @@ class DepthSource {
   template <typename Info>
   void PassCreated(VkDevice, const Info* info, const VkAllocationCallbacks*, VkRenderPass* pass) {
     const auto declared = scene::ClassicDepthPass(*info);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    for (uint32_t i = 0; i < info->attachmentCount; ++i) {
+      const auto& attachment = info->pAttachments[i];
+      if (!scene::NativeDepthPassFormat(attachment.format)) continue;
+      std::lock_guard lock(mutex_);
+      ++stats_.declared;
+      if (attachment.storeOp == VK_ATTACHMENT_STORE_OP_STORE) ++stats_.stored;
+    }
+#endif
     if (declared.size() != 1 || !declared.front().writable || declared.front().separate_stencil
         || declared.front().samples != VK_SAMPLE_COUNT_1_BIT) return;
     std::lock_guard lock(mutex_);
@@ -415,6 +480,27 @@ class DepthSource {
     auto& pass = record->second->pass;
     pass = {};
     const auto& area = info->renderArea;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++stats_.begins;
+    if (census_.Covers(area.extent)) {
+      ++stats_.covered;
+      if (acquisitions_.size() > 1) ++stats_.ambiguous;
+      if (const auto candidate = passes_.find(info->renderPass); candidate != passes_.end()) {
+        ++stats_.declared_uses;
+        const auto& depth = candidate->second;
+        const auto fb = framebuffers_.find(info->framebuffer);
+        if (fb != framebuffers_.end() && depth.index < fb->second.size() && views_.contains(fb->second[depth.index])) {
+          ++stats_.bound;
+          if (acquisitions_.empty()) {
+            pass.before = true;
+            ++stats_.before;
+            if (depth.load == VK_ATTACHMENT_LOAD_OP_CLEAR && depth.index < info->clearValueCount && info->pClearValues)
+              ++stats_.before_clears;
+          }
+        }
+      }
+    }
+#endif
     if (acquisitions_.size() != 1 || acquisitions_.begin()->first.first != target_ || !census_.Covers(area.extent)) return;
     const auto entry = passes_.find(info->renderPass);
     if (entry == passes_.end()) return;
@@ -465,6 +551,9 @@ class DepthSource {
       cached = record;
       previous = command;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (record->pass.before) record->pass.before_draws += draws;
+#endif
     if (record->pass.image) record->pass.use.draws += draws;
   }
 
@@ -485,8 +574,18 @@ class DepthSource {
     if (it == recordings_.end()) return;
     auto& recording = *it->second;
     const auto pass = std::exchange(recording.pass, Pass{});
+#if defined(NR_NEXUS_DEV_CONTROL)
+    stats_.before_draws += pass.before_draws;
+#endif
     if (!pass.image || acquisitions_.size() != 1 || acquisitions_.begin()->second.serial != pass.frame) return;
     const auto copy = census_.End(pass.use);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++stats_.eligible;
+    stats_.draws += pass.use.draws;
+    if (pass.use.clear) ++stats_.clears;
+    if (copy.wanted) ++stats_.wanted;
+    if (copy.wanted && copy.reversed) ++stats_.directed;
+#endif
     auto& batches = recording.batches;
     if (batches.empty() || batches.back()->frame != pass.frame) {
       auto batch = std::make_shared<Batch>();
@@ -542,6 +641,9 @@ class DepthSource {
           for (auto& use : batch->uses) use.plane.reset();
           if (job && choice.batch == batch) batch->uses[choice.use].plane = job->output;
         }
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (reinterpret_cast<uintptr_t>(queue) != queue_) ++stats_.foreign;
+#endif
         if (reinterpret_cast<uintptr_t>(queue) != queue_) continue;
         for (auto& [_, frame] : acquisitions_) {
           if (frame.serial == batch->frame) frame.submitted.emplace_back(batch->submitted, batch);

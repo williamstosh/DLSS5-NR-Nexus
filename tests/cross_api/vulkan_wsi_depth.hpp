@@ -247,6 +247,24 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     }
   };
   Check(!seal().lease, "arm only");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // Submit a scene pass before acquiring a swapchain image. A probe may see its draws but never publish it.
+  const VkCommandBufferBeginInfo begin_probe{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  DEPTH_D(BeginCommandBuffer)(command, &begin_probe);
+  const VkClearValue probe_clear{.depthStencil = {0.f, 1}};
+  const VkRenderPassBeginInfo before_acquire{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass,
+      .framebuffer = fb, .renderArea = {.extent = {1920, 1080}}, .clearValueCount = 1, .pClearValues = &probe_clear};
+  DEPTH_D(CmdBeginRenderPass)(command, &before_acquire, VK_SUBPASS_CONTENTS_INLINE);
+  DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+  DEPTH_D(CmdEndRenderPass)(command);
+  execute(queue1);
+  wsi::DepthProbe probe;
+  probe.request.device = reinterpret_cast<uintptr_t>(device1);
+  probe.request.chain = std::bit_cast<uint64_t>(chain);
+  probe.request.queue = reinterpret_cast<uintptr_t>(queue1);
+  Check(query(&probe.request, sizeof(probe)) && probe.active && probe.before == 1 && probe.before_draws == 1
+            && probe.before_clears == 1 && !probe.leased && !probe.eligible, "observe pre-acquire passes without changing admission");
+#endif
   record();
   Check(!seal().lease && !copies, "learn only from submitted work");
   record();
@@ -255,6 +273,11 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   Check(first.lease && first.buffer && first.reversed && first.format == storage && first.row_bytes == 1920 * 4
             && first.generation && first.width == 1920 && first.height == 1080 && !seal().lease,
         "copy survives command reset until the exact source consumes it once");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(query(&probe.request, sizeof(probe)) && probe.created && probe.samples == 1 && probe.usage == create.usage
+            && probe.matched == 2 && probe.draws == 256 && probe.clears == 2 && probe.snapshots == 1
+            && probe.submitted == 2 && probe.leased == 1, "probe reports only the accepted lease and actual submissions");
+#endif
   record();
   execute(peer);
   Check(!seal().lease, "actual foreign replay withdraws the earlier queue proof");

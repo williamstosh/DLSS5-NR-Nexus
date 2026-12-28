@@ -649,7 +649,12 @@ extern "C" BOOL WINAPI NRNexusVulkanWsiV1(Request* request, uint32_t size) {
 }
 
 extern "C" BOOL WINAPI NRNexusVulkanDepthV1(DepthRequest* request, uint32_t size) {
-  if (!request || size != sizeof(DepthRequest)) return FALSE;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const bool probe = size == sizeof(DepthProbe) && request && request->action == DepthProbe::action;
+#else
+  constexpr bool probe = false;
+#endif
+  if (!request || (size != sizeof(DepthRequest) && !probe)) return FALSE;
   std::shared_ptr<Device> owner;
   {
     std::lock_guard lock(registry);
@@ -660,6 +665,9 @@ extern "C" BOOL WINAPI NRNexusVulkanDepthV1(DepthRequest* request, uint32_t size
       }
     }
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (probe) return owner && owner->depth.ReadProbe(*reinterpret_cast<DepthProbe*>(request));
+#endif
   return owner && owner->depth.Request(*request);
 }
 

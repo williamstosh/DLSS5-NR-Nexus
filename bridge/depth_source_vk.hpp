@@ -4,6 +4,10 @@
 #include <reshade_api.hpp>
 #include <bit>
 #include <memory>
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include <reshade.hpp>
+#include <cstdio>
+#endif
 #include "vulkan_guides.hpp"
 #include "vulkan_wsi/client.hpp"
 
@@ -13,6 +17,33 @@ inline vulkan_wsi::DepthQuery Query() noexcept {
   const auto module = vulkan_wsi::Module();
   return module ? std::bit_cast<vulkan_wsi::DepthQuery>(GetProcAddress(module, "NRNexusVulkanDepthV1")) : nullptr;
 }
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline void Report(vulkan_wsi::DepthQuery query, const Request& request) noexcept {
+  static thread_local uint32_t frame = 0;
+  static thread_local bool received = false;
+  if (!request.needed) return;
+  ++frame;
+  if (frame != 1 && frame % 240 && (!request.lease || received)) return;
+  if (request.lease) received = true;
+  vulkan_wsi::DepthProbe p;
+  p.request.device = request.device;
+  p.request.chain = request.chain;
+  p.request.queue = request.queue;
+  const bool available = query(&p.request, sizeof(p)) != FALSE;
+  char text[1024];
+  std::snprintf(text, sizeof(text),
+      "NR-BRIDGE VulkanDepth frame=%u probe=%u active=%u lease=%u image=%ux%u format=%u samples=%u usage=0x%x"
+      " created=%u msaa=%u no_transfer=%u images=%u views=%u declared=%u stored=%u passes=%u fb=%u"
+      " acquire=%u matched=%u begin=%u covered=%u pass=%u bound=%u before=%u before_draws=%u before_clears=%u ambiguous=%u"
+      " eligible=%u draws=%u clears=%u wanted=%u directed=%u snapshots=%u foreign=%u submitted=%u tracked=%u selected=%u leased=%u",
+      frame, unsigned(available), p.active, unsigned(request.lease != 0), p.width, p.height, p.format, p.samples, p.usage,
+      p.created, p.multisampled, p.no_transfer, p.images, p.views, p.declared, p.stored, p.passes, p.framebuffers,
+      p.acquisitions, p.matched, p.begins, p.covered, p.declared_uses, p.bound, p.before, p.before_draws, p.before_clears, p.ambiguous,
+      p.eligible, p.draws, p.clears, p.wanted, p.directed, p.snapshots, p.foreign, p.submitted, p.tracked, p.selected, p.leased);
+  reshade::log::message(reshade::log::level::info, text);
+}
+#endif
 
 struct Lease {
   uint64_t device = 0, token = 0;
@@ -40,7 +71,11 @@ inline VulkanDepth Seal(reshade::api::command_queue* queue, reshade::api::swapch
       request.height = desc.texture.height;
     }
   }
-  if (!query(&request, sizeof(request)) || !request.lease) return {};
+  const bool accepted = query(&request, sizeof(request)) != FALSE;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Report(query, request);
+#endif
+  if (!accepted || !request.lease) return {};
   try {
     auto hold = std::make_shared<Lease>();
     hold->device = request.device;

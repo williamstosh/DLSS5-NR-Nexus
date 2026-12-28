@@ -43,4 +43,20 @@ struct DepthRequest {
 static_assert(sizeof(DepthRequest) == 80 && std::is_trivially_copyable_v<DepthRequest>);
 using DepthQuery = BOOL(WINAPI*)(DepthRequest*, uint32_t);
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// Read-only, opt-in query. The 80-byte source and release calls stay unchanged.
+struct DepthProbe {
+  static constexpr auto action = static_cast<DepthRequest::Action>(2);
+  DepthRequest request{.action = action};
+  uint32_t active = 0, images = 0, views = 0, passes = 0, framebuffers = 0;
+  uint32_t width = 0, height = 0, format = 0, samples = 0, usage = 0;
+  uint32_t created = 0, multisampled = 0, no_transfer = 0, declared = 0, stored = 0;
+  uint32_t acquisitions = 0, matched = 0, begins = 0, covered = 0, declared_uses = 0, bound = 0;
+  uint32_t before = 0, before_draws = 0, before_clears = 0, ambiguous = 0;
+  uint32_t eligible = 0, draws = 0, clears = 0, wanted = 0, directed = 0, snapshots = 0;
+  uint32_t foreign = 0, submitted = 0, tracked = 0, selected = 0, leased = 0;
+};
+static_assert(std::is_standard_layout_v<DepthProbe> && std::is_trivially_copyable_v<DepthProbe>);
+#endif
+
 }  // namespace renodx::addons::dlss5::bridge::vulkan_wsi
