@@ -242,7 +242,7 @@ bool CreateSourceChain(api::device_api type, api::swapchain_desc& desc, void* wi
   const bool changed = bridge::Fullscreen::Create(type, desc, window);
   if (type == api::device_api::d3d9) bridge::official_dx9::Create(original, window, changed);
 #if defined(NR_NEXUS_DEV_CONTROL)
-  if (original.fullscreen_state && bridge::Fullscreen::Forced()) {
+  if (original.fullscreen_state && bridge::Fullscreen::ConvertsExclusive()) {
     const auto hwnd = static_cast<HWND>(window);
     char message[320];
     std::snprintf(message, sizeof(message),
@@ -482,7 +482,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
       legacy_windowed.store(false);
       bridge::Fullscreen::Mode(mode);
       bridge::official_dx9::Mode(mode != 0);
-      bridge::WglPresentation::Policy(mode != 0);
+      bridge::WglPresentation::Policy(mode);
       return true;
     });
     bridge::Fullscreen::Present(chain, window, bridge::official_dx9::VirtualExclusive);
@@ -1202,13 +1202,16 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE host) {
   source_depth_dx11 = SourceOption("SourceDepthDX11", depth_mode);
   const bool preserve_size = SourceOption("SourcePreserveSize", bridge::SourcePresentation::ParseSwitch) == 1;
   bridge::Fullscreen::Initialize(host, true, preserve_size);
-  if (!bridge::Fullscreen::Configured() && SourceOption("SourceBorderless", bridge::SourcePresentation::ParseSwitch) == 1) {
-    bridge::Fullscreen::Mode(1);
+  const auto old_borderless = SourceOption("SourceBorderless", bridge::SourcePresentation::ParseSwitch);
+  const auto old_windowed = SourceOption("SourceWindowed", bridge::SourcePresentation::ParseSwitch);
+  if (!bridge::Fullscreen::Configured() && (old_borderless <= 1 || old_windowed <= 1)) {
+    bridge::Fullscreen::Mode(old_borderless == 1 ? 1u : 0u);
   }
-  delegate_wgl = bridge::WglPresentation::Bind(module, host, enabled, bridge::Fullscreen::Forced());
-  if (enabled && bridge::official_dx9::Initialize(host)) bridge::official_dx9::Mode(bridge::Fullscreen::Forced());
+  delegate_wgl = bridge::WglPresentation::Bind(module, host, enabled, bridge::fullscreen_mode.load());
+  bridge::Fullscreen::BindWgl(bridge::WglPresentation::Reader());
+  if (enabled && bridge::official_dx9::Initialize(host)) bridge::official_dx9::Mode(bridge::Fullscreen::ConvertsExclusive());
   source_presentation.windowed = !bridge::Fullscreen::Configured() && !bridge::Fullscreen::Forced()
-      && SourceOption("SourceWindowed", bridge::SourcePresentation::ParseSwitch) == 1;
+      && old_windowed == 1;
   legacy_windowed.store(source_presentation.windowed);
   source_presentation.sync_interval = SourceOption("SourceSyncInterval", bridge::SourcePresentation::ParseSwitch);
   {
