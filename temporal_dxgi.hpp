@@ -768,6 +768,15 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     return S_OK;
   }
 
+  bool ConvertsFfxGui() const noexcept {
+#ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
+    return functions.prepare == &NexusTemporalPrepareWindowDx12 && !video && !hdr
+        && application_format == DXGI_FORMAT_B8G8R8A8_UNORM && description.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+#else
+    return false;
+#endif
+  }
+
   uint64_t ObserveHostGui(const backend::HostGuiDrawDx12& draw) noexcept {
     if (native_sl_hdr_transport) return 0;
     std::unique_lock lock(present_mutex);
@@ -801,10 +810,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     if (draw.complete_base == nullptr || draw.queue == nullptr || host_gui_capture.reader != nullptr
         || (!potential_hdr_gui && description.Format != (nvidia_vfg_output ? application_format : PresentationFormat(application_format)))) return 0;
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
-    // FFX direct capture requires matching source buffers. In HDR-only
-    // storage description.Format is the logical application format, not the
-    // physical HDR carrier. The Frayxel SL owner has its own prepare function.
-    if (functions.prepare == &NexusTemporalPrepareWindowDx12 && description.Format != application_format) return 0;
+    if (functions.prepare == &NexusTemporalPrepareWindowDx12 && description.Format != application_format
+        && !ConvertsFfxGui()) return 0;
 #endif
     if (draw.queue != queue.Get()) {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -863,7 +870,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
 #if defined(NR_NEXUS_DEV_CONTROL)
     gui_check = "publish_extent_or_format";
 #endif
-    if (!matches(frame.clean_fx, application_format) || !matches(frame.layer, layer_format)) return false;
+    if (!matches(frame.clean_fx, application_format) || !matches(frame.layer, layer_format)
+        || (ConvertsFfxGui() && (frame.clean_fx->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))) return false;
     host_gui_capture = {.clean_fx = frame.clean_fx, .layer = frame.layer,
         .producer = frame.producer_fence, .reader = frame.reader_fence, .value = frame.value, .ticket = ticket};
     return true;
@@ -1111,7 +1119,8 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         converted.Format = description.Format;
         converted.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         const D3D12_DESCRIPTOR_HEAP_DESC descriptors{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                                                     .NumDescriptors = write_bgra ? 3u + description.BufferCount : 2u,
+                                                     .NumDescriptors = write_bgra ? 3u + description.BufferCount
+                                                                                  : ConvertsFfxGui() ? 3u : 2u,
                                                      .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
         if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &converted,
                                                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.converted_color)))
@@ -1152,28 +1161,45 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
   }
 
   ID3D12Resource* PresentationColor(const FrontendSlot& slot, D3D12_RESOURCE_STATES input_state,
-                                    UINT host_index = UINT_MAX) const noexcept {
+                                    UINT host_index = UINT_MAX, ID3D12Resource* clean_fx = nullptr) const noexcept {
     const bool from_host = host_index != UINT_MAX;
     auto* source = from_host ? application_buffers[host_index].Get() : slot.closed_color.Get();
     if (!slot.converted_color) {
       if (!from_host) slot.Transition(source, D3D12_RESOURCE_STATE_COPY_DEST, input_state);
       return source;
     }
-    slot.Transition(source, from_host ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    UINT index = from_host ? 3u + host_index : 0u;
+    auto before = from_host ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_COPY_DEST;
+    if (clean_fx) {
+      // The closed B still references SRV 0 in this same command list.
+      // SRV 2 is private to this retired FFX slot until its next fence.
+      index = 2;
+      source = clean_fx;
+      before = D3D12_RESOURCE_STATE_COMMON;
+      auto handle = slot.conversion_descriptors->GetCPUDescriptorHandleForHeapStart();
+      handle.ptr += index * stride;
+      device->CreateShaderResourceView(source, nullptr, handle);
+    }
+    slot.Transition(source, before, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     slot.Transition(slot.converted_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     ID3D12DescriptorHeap* heaps[]{slot.conversion_descriptors.Get()};
     slot.commands->SetDescriptorHeaps(1, heaps);
     slot.commands->SetComputeRootSignature(conversion_root.Get());
     slot.commands->SetPipelineState(conversion_pipeline.Get());
     auto handle = slot.conversion_descriptors->GetGPUDescriptorHandleForHeapStart();
-    const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    slot.commands->SetComputeRootDescriptorTable(0, {handle.ptr + (from_host ? (3u + host_index) * stride : 0u)});
+    slot.commands->SetComputeRootDescriptorTable(0, {handle.ptr + index * stride});
     slot.commands->SetComputeRootDescriptorTable(1, {handle.ptr + stride});
     slot.commands->Dispatch((description.Width + 7u) / 8u, (description.Height + 7u) / 8u, 1);
     slot.Transition(source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     slot.Transition(slot.converted_color.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, input_state);
     return slot.converted_color.Get();
+  }
+
+  bool ConvertFfxGui(const FrontendSlot& slot, const HostGuiLeaseDx12& capture) const noexcept {
+    if (!slot.converted_color || FAILED(queue->Wait(capture.producer.Get(), capture.value))) return false;
+    PresentationColor(slot, D3D12_RESOURCE_STATE_COMMON, UINT_MAX, capture.clean_fx.Get());
+    return true;
   }
 
   HRESULT RunHostVideo(backend::ApplicationFrameIdentityDxgi source, IUnknown* application) noexcept {
@@ -1635,6 +1661,16 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         slot.Transition(physical_buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
         slot.Transition(presentation_color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
       }
+      bool current_gui = gui_drawn && gui.ticket != 0 && host_gui_capture.ticket == gui.ticket
+          && slot.host_gui.reader == nullptr && gui.application_color == reinterpret_cast<uintptr_t>(application.Get())
+          && full_source;
+      bool converted_gui = false;
+      if (current_gui && ConvertsFfxGui()) {
+        // The complete B is already in the physical buffer. Reuse only its
+        // conversion scratch, retaining closed_color for dirty/scroll history.
+        converted_gui = physical_buffer && ConvertFfxGui(slot, host_gui_capture);
+        current_gui = converted_gui;
+      }
       const auto resolve_filters = [&](ID3D12Fence* producer, uint64_t value) {
         if (video && !host_recorded) {
           video->Submitted(producer, value);
@@ -1650,7 +1686,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
       }
       ID3D12CommandList* lists[]{slot.commands.Get()};
       queue->ExecuteCommandLists(1, lists);
-      if (separate_hdr_gui) slot.host_gui = std::exchange(host_gui_capture, {});
+      if (separate_hdr_gui || converted_gui) slot.host_gui = std::exchange(host_gui_capture, {});
       unfenced_slot = &slot;
       const auto signal_result = SealCopy();
       if (FAILED(signal_result)) {
@@ -1752,16 +1788,15 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
           functions.prepare(window_owner, &frame, &pending_receipt);
         } else if (video || (hdr && !hdr_gui) || !gui_drawn || vfg_media || host_gui_baked_color) {
           functions.prepare(window_owner, &frame, &pending_receipt);
-        } else if (gui.ticket != 0 && host_gui_capture.ticket == gui.ticket && slot.host_gui.reader == nullptr
-                   && gui.application_color == reinterpret_cast<uintptr_t>(application.Get()) && full_source
-                   && frame.ui == nullptr && !frame.media.identified
-                   && SUCCEEDED(queue->Wait(host_gui_capture.producer.Get(), host_gui_capture.value))) {
-          slot.host_gui = std::exchange(host_gui_capture, {});
+        } else if (current_gui && frame.ui == nullptr && !frame.media.identified
+                   && (converted_gui || SUCCEEDED(queue->Wait(host_gui_capture.producer.Get(), host_gui_capture.value)))) {
+          if (!converted_gui) slot.host_gui = std::exchange(host_gui_capture, {});
           auto& capture = slot.host_gui;
           frame.complete_base = complete_base;
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
           if (functions.prepare == &NexusTemporalPrepareWindowDx12) {
-            PrepareWindowWithHostGuiDx12(window_owner, &frame, &pending_receipt, capture.clean_fx.Get(), capture.layer.Get());
+            auto* clean = converted_gui ? slot.converted_color.Get() : capture.clean_fx.Get();
+            PrepareWindowWithHostGuiDx12(window_owner, &frame, &pending_receipt, clean, capture.layer.Get());
           } else
 #endif
           {
