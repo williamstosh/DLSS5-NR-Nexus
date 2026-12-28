@@ -1896,17 +1896,8 @@ inline void ArmAttachmentDepthFrame(const temporal_backend::vulkan::Window& owne
 } catch (...) {
 }
 
-inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& owner, VkExtent2D extent,
-                                         uint64_t acquire, bool wanted, bool sdk_depth_fed, bool want_motion = false,
-                                         bool delivered_sr = false, bool game_jitter = false, bool mixed = false) noexcept try {
-  if (!owner.device || !owner.generation || !acquire) return;
-  std::scoped_lock lock(attachment_depth_mutex);
-  auto* active = ConfigureAttachments(owner, extent, wanted, want_motion);
-  if (!active) {
-    UpdateAttachmentDepthObservation();
-    return;
-  }
-  auto& state = *active;
+inline std::vector<AttachmentDepthUse> SubmittedAttachmentUses(AttachmentDepthWindow& state,
+                                                            uint64_t acquire, bool sdk_depth_fed) {
   std::vector<AttachmentDepthUse> submitted;
 #if defined(NR_NEXUS_DEV_CONTROL)
   state.dev_recorded_uses = state.dev_foreign_uses = 0;
@@ -1934,6 +1925,36 @@ inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& 
       submitted.push_back(use);
     }
   }
+  return submitted;
+}
+
+// Called only if neither the SDK nor a copied attachment supplied its
+// phase. Do not change the census or consume the pending use records.
+inline temporal_backend::vulkan::SubmittedRaster PendingRaster(
+    const temporal_backend::vulkan::Window& owner, uint64_t acquire) noexcept try {
+  temporal_backend::vulkan::SubmittedRaster raster;
+  std::scoped_lock lock(attachment_depth_mutex);
+  const auto found = attachment_depth_windows.find({owner.device, owner.generation});
+  if (found != attachment_depth_windows.end() && found->second.discovery_generation == scene_feed::Generation()) {
+    for (const auto& use : SubmittedAttachmentUses(found->second, acquire, false)) raster.Observe(use);
+  }
+  return raster;
+} catch (...) {
+  return {};
+}
+
+inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& owner, VkExtent2D extent,
+                                         uint64_t acquire, bool wanted, bool sdk_depth_fed, bool want_motion = false,
+                                         bool delivered_sr = false, bool game_jitter = false, bool mixed = false) noexcept try {
+  if (!owner.device || !owner.generation || !acquire) return;
+  std::scoped_lock lock(attachment_depth_mutex);
+  auto* active = ConfigureAttachments(owner, extent, wanted, want_motion);
+  if (!active) {
+    UpdateAttachmentDepthObservation();
+    return;
+  }
+  auto& state = *active;
+  auto submitted = SubmittedAttachmentUses(state, acquire, sdk_depth_fed);
   std::erase_if(state.pending, [acquire](const auto& entry) { return entry.acquire <= acquire; });
   for (auto& [image, velocity] : state.velocities) velocity.copy.Present();
   state.census.Advance(extent, sdk_depth_fed, submitted);

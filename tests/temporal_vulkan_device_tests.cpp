@@ -185,6 +185,20 @@ void CheckDxvkRaster() {
   recording.any_depth = true;
   recording.Drawing(command, extent, phase, 40, draw.jitter);
   check(trace.sets == 2 && trace.main.x == values[0].x && trace.main.y == values[0].y);
+  SubmittedRaster measured;
+  check(!measured.Known());
+  measured.Observe(draw);
+  check(measured.Known() && measured.Uv() == std::array{jitter.x / extent.width, jitter.y / extent.height});
+  measured.Observe({.key = 80, .extent = extent, .clear = 1.f});
+  check(measured.Known());
+  AttachmentDepthUse still{.key = 2, .extent = extent, .draws = 256};
+  recording.pipeline = eDepthTest;  // No dynamic viewport. These scene draws were not shifted.
+  recording.Drawing(command, extent, phase, still.draws, still.jitter);
+  measured.Observe(still);
+  check(measured.draws.Mixed() && !measured.Known());
+  still.clear = 0.f;
+  measured.Observe(still);
+  check(measured.Known() && !measured.draws.Mixed() && measured.Uv() == std::array<float, 2>{});
   const auto copy = census.End(draw);
   check(copy.wanted && copy.jitter.step == phase && !copy.jitter.Mixed() && copy.jitter.moved == 480);
   census.Back();

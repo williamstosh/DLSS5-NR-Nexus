@@ -628,8 +628,7 @@ class DepthSource {
     const Observation* best_motion = nullptr;
     // A submitted DXVK viewport shift is a property of the scene, not
     // the lease returned by the optional depth copy.
-    motion_policy::JitterUse measured;
-    VkExtent2D raster_extent{};
+    scene::SubmittedRaster measured;
     Census::Pool motions;
     const auto rank = [&](const Observation& candidate) {
       return std::make_tuple(MotionRank(candidate.use.key, candidate.format), candidate.draws);
@@ -644,17 +643,9 @@ class DepthSource {
           }
           continue;
         }
+        if (raster) measured.Observe(observation.use);
         if (!want_depth_) continue;
         uses.push_back(observation.use);
-        if (raster && census_.Selected(observation.use.key)) {
-          const auto& use = observation.use;
-          if (use.clear) measured = {};
-          if (use.jitter.moved || use.jitter.still) {
-            measured.Add(use.jitter.moved, use.jitter.still, use.jitter.step);
-            measured.steps |= use.jitter.steps;
-            raster_extent = use.extent;
-          }
-        }
 #if defined(NR_NEXUS_DEV_CONTROL)
         selection.Consider(*batch, observation);
 #endif
@@ -714,8 +705,8 @@ class DepthSource {
         audit->depth_key = best->use.key;
         if (main_direction) audit->facts |= AuditRequest::DIRECTION_KNOWN;
       }
-      if (measured.Mixed()) audit->facts |= AuditRequest::JITTER_MIXED;
-      else if (measured.step || measured.still) audit->facts |= AuditRequest::JITTER_KNOWN;
+      if (measured.draws.Mixed()) audit->facts |= AuditRequest::JITTER_MIXED;
+      else if (measured.Known()) audit->facts |= AuditRequest::JITTER_KNOWN;
     }
     // A serial is attached only to this exact depth copy. The observer
     // sees the original multisampled image even when the copy used a resolve.
@@ -731,11 +722,11 @@ class DepthSource {
     camera.Finish(extent_, (camera_pass ? best->camera_depth : VK_NULL_HANDLE), camera_pass);
     census_.Advance(extent_, false, uses);
     raster_pipelines.Enable(move);
-    census_.PlanRaster(raster_pipelines.Active(), false, measured.Mixed());
-    if (raster && measured.step && !measured.Mixed()) {
-      const auto offset = motion_policy::JitterOf(measured.step);
-      raster->jitter_u = offset.x / raster_extent.width;
-      raster->jitter_v = offset.y / raster_extent.height;
+    census_.PlanRaster(raster_pipelines.Active(), false, measured.draws.Mixed());
+    if (raster) {
+      const auto offset = measured.Uv();
+      raster->jitter_u = offset[0];
+      raster->jitter_v = offset[1];
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     stats_.submitted += static_cast<uint32_t>(uses.size());
@@ -759,7 +750,7 @@ class DepthSource {
       *motion = lease(*best_motion);
     }
     if (other_motion) audit->other_motion = lease(*other_motion);
-    if (!best) return best_motion || (audit && (measured.moved || measured.still));
+    if (!best) return best_motion || (audit && (measured.draws.moved || measured.draws.still));
     if (other_depth) {
       audit->other_depth = lease(*other_depth);
       const auto other_direction = direction(*other_depth, other_end);

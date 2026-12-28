@@ -152,6 +152,35 @@ struct AttachmentDepthUse {
   bool suspended = false, primary_saved = false;
 };
 
+// The viewport offset is known from submitted draws even when the
+// attachment could not be copied. Accumulate in queue order, just as for
+// the depth picker. A clear of another target does not erase the phase.
+struct SubmittedRaster {
+  ::scene_feed::vulkan_observer::JitterUse draws;
+  uint64_t image = 0;
+  VkExtent2D extent{};
+
+  void Observe(const AttachmentDepthUse& use) noexcept {
+    if (use.clear && image == use.key) draws = {};
+    if (!use.jitter.moved && !use.jitter.still) return;
+    if (draws.moved && use.jitter.moved && (extent.width != use.extent.width || extent.height != use.extent.height))
+      draws.steps = true;
+    draws.Add(use.jitter.moved, use.jitter.still, use.jitter.step);
+    draws.steps |= use.jitter.steps;
+    if (use.jitter.moved || !draws.moved) {
+      image = use.key;
+      extent = use.extent;
+    }
+  }
+
+  bool Known() const noexcept { return (draws.step || draws.still) && !draws.Mixed(); }
+  std::array<float, 2> Uv() const noexcept {
+    if (!Known() || !draws.step) return {};
+    const auto offset = ::scene_feed::vulkan_observer::JitterOf(draws.step);
+    return {offset.x / extent.width, offset.y / extent.height};
+  }
+};
+
 // Uses made visible to Advance must belong to successful submissions on the
 // application's queue. The consumer separately owns the actual snapshot.
 class AttachmentDepthCensus {

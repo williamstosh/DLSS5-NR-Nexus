@@ -1601,7 +1601,7 @@ struct PreparedPresent {
   VkResult status = VK_SUCCESS;
   float frame_ms = 0.f;
   bool nr_edited = false, waits_consumed = false, nvof_requested = false, fg_requested = false;
-  bool lite_video = false;
+  bool lite_video = false, raster_mixed = false;
   std::optional<PresentDlaaWrite> dlaa;
   std::optional<NrRequest> pending_nr;
 
@@ -1815,6 +1815,18 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         std::shared_lock lock(window->native_guides_mutex);
         native = SubmittedPresentGuides(slot, exact_view);
       }
+      if (!native.jitter_known && !native.jitter_mixed && full_view && !resolved.associated
+          && (nr || fg_guides || dlaa_source) && raster_observing.load(std::memory_order_relaxed) && scene_feed::Enabled()) {
+        const auto phase = PendingRaster(window->identity, slot.acquire_id);
+        native.jitter_mixed = phase.draws.Mixed();
+        if (phase.Known()) {
+          const auto offset = phase.Uv();
+          native.jitter_known = true;
+          native.jitter_u = offset[0];
+          native.jitter_v = offset[1];
+        }
+      }
+      prepared.raster_mixed = native.jitter_mixed;
       std::shared_ptr<native_dlaa::RuntimeVk> dlaa_runtime;
       native_dlaa::StatusVk dlaa_status{.result = native_dlaa::ResultVk::BUSY, .reason = "official_sr_preparing"};
       if (dlaa_source) {
@@ -2336,7 +2348,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   const auto& fg_input = receipt.dx12;
   uint64_t depth_acquire = 0;
   bool attachment_depth_wanted = false, sdk_depth_fed = false, seek_motion = false;
-  bool game_jitter = false, raster_mixed = false;
+  bool game_jitter = false, raster_mixed = prepared.raster_mixed;
   const auto accept_look = [&](VkResult result, bool complete_base = true) {
     if (!game_sr && !prepared.look_delivery && !depth_acquire) return result;
     const bool batch_accepted = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
@@ -2448,7 +2460,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
         const auto submitted = active ? SubmittedOutputGuides(slot, *active) : vulkan_backend::NativeGuides{};
         sdk_depth_fed = submitted.depth.buffer && submitted.depth_source == scene_feed::Source::GAME;
         game_jitter = submitted.jitter_declared || submitted.jitter_known;
-        if (const auto* snapshot = SubmittedAttachment(slot, false)) raster_mixed = snapshot->guides.jitter_mixed;
+        if (const auto* snapshot = SubmittedAttachment(slot, false)) raster_mixed |= snapshot->guides.jitter_mixed;
         seek_motion = !submitted.HasMotion() && !PreferEstimatedMotion();
       }
     }
