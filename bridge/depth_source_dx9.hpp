@@ -393,6 +393,10 @@ class Converter {
     return MatchesSnapshot(device, candidate, std::exchange(snapshot_.ticket, 0)) ? snapshot_.target.Get() : nullptr;
   }
 
+  // Match the original INTZ identity after TakeSnapshot9 lends its
+  // pre-clear copy. This value is never an owned or dereferenceable pointer.
+  uintptr_t SnapshotTexture9() const noexcept { return snapshot_.texture_id; }
+
   bool IsSnapshot9(IDirect3DSurface9* surface) const noexcept {
     return surface && snapshot_.target.Get() == surface;
   }

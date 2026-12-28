@@ -896,7 +896,7 @@
         ["bridge/protocol.hpp", "bool RequestedMotion() const noexcept { return RequestedScene() && motion_requested != 0; }"],
         ["bridge/carrier.cpp", "if (!discover && session->RequestedScene() && scene_requests.Withdraw(*session)) audit.Discontinuity();"],
         ["bridge/carrier.cpp", "scene_requests.Filter(frame);"],
-        ["bridge/frontend.cpp", "path == bridge::Dx9Source::Path::SHARED, qpc, path == bridge::Dx9Source::Path::SHARED);"],
+        ["bridge/frontend.cpp", "path == bridge::Dx9Source::Path::SHARED || path == bridge::Dx9Source::Path::ON12;"],
         ["bridge/frontend.cpp", "ticket = sink.GetDepthTicket(qpc);"],
         ["bridge/frontend.cpp", "candidate = depth9_scope.GetCandidate(page->route.width, page->route.height, sink.RequestedCamera());"],
         ["bridge/frontend.cpp", "auto result = output->dx9.Depth().Convert("],

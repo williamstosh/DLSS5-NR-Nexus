@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cwchar>
 #include <iterator>
@@ -20,7 +21,8 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using namespace renodx::addons::dlss5::bridge;
 
-int Receive(Session* session, FILE* report) {
+int Receive(SharedSession* shared, FILE* report) {
+  auto* session = &shared->base;
   auto fail = [&](int line, HRESULT error) {
     std::fprintf(report, "receiver failed at line %d hr=%08lx\n", line, static_cast<unsigned long>(error));
     session->Report(Status::IMPORT_FAILED, error);
@@ -31,6 +33,8 @@ int Receive(Session* session, FILE* report) {
 
   session->Report(Status::OPENING);
   const auto route = session->route;
+  const bool scene = SceneChannel(route);
+  CHECK(!scene || shared->Extended());
   CHECK(ValidRoute(route) && route.api == Api::D3D9 && route.format == DXGI_FORMAT_B8G8R8A8_UNORM);
   CHECK(route.color == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
   DWORD source = 0;
@@ -67,9 +71,17 @@ int Receive(Session* session, FILE* report) {
   // a full-frame readback in the source's timing and memory measurements.
   constexpr UINT STRIDE = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
   ComPtr<ID3D12Resource> readback;
+  // Each source slot exports two motion fields, two depth planes and the
+  // pre-UI layer. Read these at the same fence value as the base color.
+  struct Plane {
+    OwnedHandle handle;
+    ComPtr<ID3D12Resource> texture;
+  };
+  std::array<std::array<Plane, 5>, SLOT_COUNT> images{};
+  UINT received = 0;
   const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK};
   const D3D12_RESOURCE_DESC buffer{
-      .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = STRIDE * 2, .Height = 1, .DepthOrArraySize = 1,
+      .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = STRIDE * (scene ? 7u : 2u), .Height = 1, .DepthOrArraySize = 1,
       .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
   };
   HR(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -81,6 +93,12 @@ int Receive(Session* session, FILE* report) {
   std::vector<double> receive;
   std::vector<double> source_delay;
   std::vector<uint64_t> sequences;
+  if (scene) {
+    InterlockedExchange(&session->depth_requested, static_cast<LONG>(DepthDemand::FLOAT32));
+    InterlockedExchange(&session->motion_requested, 1);
+    InterlockedExchange(&session->camera_requested, 1);
+    InterlockedExchange(&session->discover_requested, 1 | Session::HUDLESS);
+  }
   session->Report(Status::RUNNING);
   for (;;) {
     InterlockedIncrement(&session->heartbeat);
@@ -118,6 +136,44 @@ int Receive(Session* session, FILE* report) {
       }
       std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
       list->ResourceBarrier(1, &barrier);
+      if (scene && frame.sequence > 1) {
+        const auto& next = shared->extra[i].other;
+        CHECK(frame.depth.camera.world_to_clip[15] == frame.sequence && frame.scene.jitter_known == 1);
+        CHECK(frame.scene.jitter_v == (frame.sequence % 2 ? .25f / route.height : 0.f));
+        CHECK(frame.scene.has_depth && frame.scene.width == route.width - 2 && frame.scene.height == route.height - 1);
+        CHECK(ValidCandidate(route, frame.candidate) && ValidCandidate(route, next.motion));
+        CHECK(frame.candidate.key == 101 && frame.candidate.width == route.width - 4
+              && frame.candidate.height == route.height - 3 && frame.candidate.reference == frame.sequence - 1);
+        CHECK(next.motion.key == 201 && next.motion.reference == frame.sequence - 1);
+        CHECK(ValidDepth(route, frame.depth) && !frame.depth.reversed && frame.depth.resource_generation == 102);
+        CHECK(ValidDepth(route, next.depth) && next.depth.reversed && next.depth.resource_generation == 202);
+        CHECK(next.facts.reversed_known && next.facts.other_reversed_known && next.facts.jitter_known);
+        CHECK(box.layer == Mailbox::HUDLESS);
+        const uint64_t handles[]{frame.candidate.texture, next.motion.texture, frame.depth.texture,
+                                 next.depth.texture, session->hudless[i]};
+        const DXGI_FORMAT formats[]{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32_FLOAT,
+                                    DXGI_FORMAT_R32_FLOAT, route.format};
+        for (UINT n = 0; n < std::size(handles); ++n) {
+          auto& plane = images[i][n];
+          auto* handle = Inherited(handles[n]);
+          if (!plane.handle) {
+            plane.handle.reset(handle);
+            HR(device->OpenSharedHandle(handle, IID_PPV_ARGS(&plane.texture)));
+          }
+          CHECK(plane.handle.get() == handle && plane.texture->GetDesc().Format == formats[n]);
+          barrier.Transition = {plane.texture.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+          list->ResourceBarrier(1, &barrier);
+          const D3D12_TEXTURE_COPY_LOCATION src{
+              .pResource = plane.texture.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+          const D3D12_TEXTURE_COPY_LOCATION dst{
+              .pResource = readback.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+              .PlacedFootprint = {STRIDE * (n + 2), {formats[n], 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}}};
+          const D3D12_BOX pixel{0, 0, 0, 1, 1, 1};
+          list->CopyTextureRegion(&dst, 0, 0, 0, &src, &pixel);
+          std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+          list->ResourceBarrier(1, &barrier);
+        }
+      }
       HR(list->Close());
       ID3D12CommandList* submitted = list.Get();
       queue->ExecuteCommandLists(1, &submitted);
@@ -128,6 +184,18 @@ int Receive(Session* session, FILE* report) {
       HR(readback->Map(0, nullptr, &data));
       const auto first = static_cast<const uint32_t*>(data)[0];
       const auto last = static_cast<const uint32_t*>(data)[STRIDE / sizeof(uint32_t)];
+      if (scene && frame.sequence > 1) {
+        const auto* row = static_cast<const uint32_t*>(data);
+        constexpr auto step = STRIDE / sizeof(uint32_t);
+        const bool odd = frame.sequence % 2 != 0;
+        CHECK(row[2 * step] == (odd ? 0x00003c00u : 0x3c000000u));
+        const auto* values = static_cast<const float*>(data);
+        CHECK(values[3 * step] == (odd ? 0.f : 1.f) && values[3 * step + 1] == (odd ? 1.f : 0.f));
+        CHECK(std::abs(values[4 * step] - (odd ? .75f : .5f)) < 1e-6f);
+        CHECK(values[5 * step] == (odd ? 1.f : 0.f));
+        CHECK(row[6 * step] == (0xff920000u | frame.sequence));
+        ++received;
+      }
       readback->Unmap(0, nullptr);
       const auto expected = 0xff400000u | static_cast<unsigned>(frame.sequence);
       if (first != expected || last != (expected ^ 0x00ffffffu)) {
@@ -157,10 +225,10 @@ int Receive(Session* session, FILE* report) {
   const auto n = receive.size();
   std::fprintf(report, "verified=%zu samples=%zu first=%llu last=%llu app=%lu helper=%lu "
                        "source_p50=%.4f source_p95=%.4f receive_p50=%.4f receive_p95=%.4f "
-                       "helper_commit=%llu helper_vram=%llu\n",
+                       "helper_commit=%llu helper_vram=%llu scene_pixels=%u\n",
                sequences.size(), n, sequences.front(), sequences.back(), source, GetCurrentProcessId(),
                source_delay[n / 2], source_delay[n * 95 / 100], receive[n / 2], receive[n * 95 / 100],
-               memory.private_commit_bytes, gpu.local_usage);
+               memory.private_commit_bytes, gpu.local_usage, received);
   CHECK(std::fflush(report) == 0);
   session->Report(Status::STOPPED);
   return 0;
@@ -176,7 +244,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
   if (!value || value > UINT32_MAX || !end || *end) return ERROR_BAD_ARGUMENTS;
   OwnedHandle mapping(Inherited(value));
   MappedSession session(static_cast<Session*>(MapViewOfFile(mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
-                                                            sizeof(Session))));
+                                                            sizeof(SharedSession))));
   if (!session) return ERROR_INVALID_HANDLE;
   // The launcher sets the working directory to the isolated test carrier.
   char name[64]{};
@@ -184,5 +252,5 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
   FILE* file = nullptr;
   if (fopen_s(&file, name, "wx") != 0) return ERROR_OPEN_FAILED;
   std::unique_ptr<FILE, decltype(&std::fclose)> report(file, std::fclose);
-  return Receive(session.get(), file);
+  return Receive(reinterpret_cast<SharedSession*>(session.get()), file);
 }

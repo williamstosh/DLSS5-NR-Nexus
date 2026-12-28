@@ -215,7 +215,9 @@ class DepthSend12 {
                          D3D12_RESOURCE_STATES state, PlaneArea12 area = {}) noexcept {
     const auto desc = source->GetDesc();
     const auto& route = channel.session->route;
-    if (desc.SampleDesc.Count != 1 || ShareFormat(desc.Format) != route.format
+    const bool typeless = (desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS && route.format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+        || (desc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS && route.format == DXGI_FORMAT_R10G10B10A2_UNORM);
+    if (desc.SampleDesc.Count != 1 || (!typeless && ShareFormat(desc.Format) != route.format)
         || !Fits(desc, route, area.x, area.y, route.width, route.height, area.subresource)) return 0;
     const auto dst = planes.Get12(channel, device, index, route.format);
     if (!dst.image) return 0;
@@ -227,8 +229,12 @@ class DepthSend12 {
     return planes.Hudless12(index);
   }
 
-  void Release(uint32_t index) noexcept {
+  void Release(uint32_t index, bool drop_depth = false) noexcept {
     for (auto& slot : slots_[index]) {
+      if (drop_depth) {
+        slot.scratch.Reset();
+        slot.views.Reset();
+      }
       slot.source.Reset();
       slot.target.Reset();
       slot.velocity.Reset();

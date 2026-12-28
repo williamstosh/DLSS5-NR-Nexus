@@ -153,7 +153,7 @@ class Checkout9On12 {
               UINT index, DepthDemand demand, MotionCandidate& motion, SceneFrame& scene, auto& layers,
               uint64_t& before_ui, auto& other_planes, auto& other_vectors, auto& other) noexcept -> DepthFrame {
             auto& writer = channel.depth12;
-            if (writer) writer->Release(index);
+            if (writer) writer->Release(index, demand == DepthDemand::NONE);
             if (!sink.RequestedScene()) return {};
             const auto sequence = sink.CurrentSequence();
             const auto reference = fields.reference ? fields.reference : sequence - 1;
@@ -183,10 +183,14 @@ class Checkout9On12 {
               auto* src = writer ? Get(image) : nullptr;
               if (!src) return {};
               const bool saved = converter.IsSnapshot9(reinterpret_cast<IDirect3DSurface9*>(static_cast<uintptr_t>(image.handle)));
+              // CaptureBeforeClear9 writes R16F or R32F into its own color
+              // target. Disambiguate R16_TYPELESS without changing raw DSV Z.
+              const auto view = saved && src->GetDesc().Format == DXGI_FORMAT_R16_TYPELESS
+                  ? DXGI_FORMAT_R16_FLOAT : image.format;
               auto depth = writer->Record(channel, secondary ? other_planes : planes, device, list, index,
                   demand, src, image.key, image.reversed, {.state = STATE, .x = image.x, .y = image.y,
                   .width = image.width, .height = image.height, .subresource = image.subresource,
-                  .secondary = secondary, .normalized = saved, .view = image.format});
+                  .secondary = secondary, .normalized = saved, .view = view});
               if (depth.texture) {
                 depth.camera = fields.camera;
                 depth.before_clear = saved;

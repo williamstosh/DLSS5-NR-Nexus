@@ -603,8 +603,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         bridge::depth9::Candidate candidate, graph, other;
         accepted = output->dx9.Present(static_cast<IDirect3DSurface9*>(resource), &sink,
             [&](bridge::Dx9Source::Path path, int64_t qpc) {
-              sink.BeginFrame(window, source_api, color, metadata,
-                  path == bridge::Dx9Source::Path::SHARED, qpc, path == bridge::Dx9Source::Path::SHARED);
+              const bool shared = path == bridge::Dx9Source::Path::SHARED || path == bridge::Dx9Source::Path::ON12;
+              sink.BeginFrame(window, source_api, color, metadata, shared, qpc, shared);
               sink.NothingOver(legacy_frame.nothing_over);
               ticket = sink.GetDepthTicket(qpc);
               if (!ticket.sequence) {
@@ -627,6 +627,43 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                     || FAILED(surface->GetContainer(IID_PPV_ARGS(&texture)))) return {};
                 return {.texture = std::move(texture), .generation = image.key, .reversed = image.reversed};
               };
+              if (candidate.camera && !legacy_frame.camera) {
+                legacy_frame.camera = bridge::SceneProjection::From(*candidate.camera);
+              }
+              if (path == bridge::Dx9Source::Path::ON12) {
+                auto* native = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(chain->get_device()->get_native()));
+                auto* saved = candidate.snapshot_ticket ? output->dx9.Depth().TakeSnapshot9(native, candidate) : nullptr;
+                auto* source = saved ? static_cast<IDirect3DResource9*>(saved)
+                                     : static_cast<IDirect3DResource9*>(candidate.texture.Get());
+                if (!source) return;
+                bridge::legacy::Image attachment{
+                    .handle = reinterpret_cast<uintptr_t>(source), .key = candidate.generation,
+                    .width = page->route.width, .height = page->route.height,
+                    .reversed = candidate.reversed, .reversed_known = true};
+                const auto match = [&](bridge::legacy::Image& image) {
+                  const auto texture = saved ? output->dx9.Depth().SnapshotTexture9()
+                                             : reinterpret_cast<uintptr_t>(candidate.texture.Get());
+                  if (!texture || !image) return false;
+                  if (image.handle != texture && !bridge::depth9::internal::SameIntz(
+                          candidate, intz(image), saved ? candidate.snapshot_ticket : 0, texture)) return false;
+                  if (saved) {
+                    attachment.key = image.key;
+                    image = attachment;
+                  } else {
+                    image.reversed = candidate.reversed;
+                    image.reversed_known = true;
+                  }
+                  return true;
+                };
+                if (match(legacy_frame.depth) || match(legacy_frame.alternate_depth)) return;
+                if (!legacy_frame.depth || !legacy_frame.linked_depth) {
+                  if (legacy_frame.depth) legacy_frame.alternate_depth = legacy_frame.depth;
+                  legacy_frame.depth = attachment;
+                } else if (!legacy_frame.alternate_depth) {
+                  legacy_frame.alternate_depth = attachment;
+                }
+                return;
+              }
               graph = intz(legacy_frame.depth);
               if (!bridge::legacy::SameRegion(legacy_frame.depth, legacy_frame.alternate_depth)) {
                 other = intz(legacy_frame.alternate_depth);

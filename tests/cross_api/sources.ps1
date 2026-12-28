@@ -5,6 +5,7 @@ param(
     [ValidateNotNullOrEmpty()][ValidateSet('dx9','dx10','gl','vk')][string[]]$Api = @('dx9','dx10','gl','vk'),
     [ValidateSet('nvidia','amd')][string]$VulkanVendor = 'nvidia',
     [switch]$Transfer,
+    [switch]$Scene,
     [ValidateNotNullOrEmpty()][ValidateSet('9','9ex','9on12')][string[]]$Route = @('9','9ex','9on12'),
     [ValidateRange(64,16384)][int]$TransferWidth = 640,
     [ValidateRange(4,65510)][int]$TransferFrames = 16,
@@ -38,6 +39,9 @@ if (($Dx9Baseline -or $Dx9ABBA -or $BeforePresentUs) -and
 }
 if (!$Transfer -and ($PSBoundParameters.Keys -match '^(Route|TransferWidth|TransferFrames|TransferHz|HoldPresent)$')) {
     throw 'DX9 transfer options require -Transfer.'
+}
+if ($Scene -and (!$Transfer -or $Route.Count -ne 1 -or $Route[0] -ne '9on12')) {
+    throw 'Use -Scene with -Transfer -Route 9on12.'
 }
 if ($Transfer -and 'dx9' -notin $Api) { throw '-Transfer requires dx9.' }
 if ($Measure -and !$Transfer -and 'dx10' -notin $Api) { throw 'Use -Measure with dx10 or -Transfer.' }
@@ -77,11 +81,11 @@ $compiled = [Collections.Generic.List[object]]::new()
 $runs = [Collections.Generic.List[object]]::new()
 try {
     $shaderInputs = [ordered]@{}
-    if ('vk' -in $Api) {
+    if ('vk' -in $Api -or $Transfer) {
         $env:TEMP = $env:TMP = $env:TMPDIR = $directory
         . (Join-Path $PSScriptRoot 'depth-shaders.ps1')
         New-CrossApiDepthShaders $directory (Join-Path $root '.local/renodx/src') (Join-Path $root '.local/shader-tools') `
-            (Join-Path $root 'build/Release/embed_file.exe') $shaderInputs -BuildMissingTool -Vulkan
+            (Join-Path $root 'build/Release/embed_file.exe') $shaderInputs -BuildMissingTool -Vulkan:('vk' -in $Api) -Sm5:$Transfer
     }
     $targets = $Architecture
     if ($Transfer) {
@@ -115,6 +119,7 @@ try {
             if ($probe -eq 'vulkan') {
                 $options += @('/W3',"/I$directory","/I$VulkanIncludeDirectory","/I$root/.local/renodx/external/reshade/include")
             } else { $options += '/W4' }
+            if ($probe -eq 'dx9_transfer') { $options += "/I$directory" }
             $source = Join-Path $PSScriptRoot "$probe.cpp"
             $options += @($source,"/Fo$obj","/Fe$exe",'/link','/INCREMENTAL:NO',$laa,
                 'dxgi.lib','user32.lib','psapi.lib') + $tools[$probe]
@@ -165,6 +170,10 @@ try {
                         if ($BeforePresentUs) { $arguments += @('--before-present-us',$BeforePresentUs) }
                         $required = @("route=$routeName ", "held=$([int]$HoldPresent.IsPresent) ", 'verified=[1-9][0-9]* ', 'app=[1-9][0-9]* helper=[1-9][0-9]*')
                         $required += @("before_present_us=$BeforePresentUs ", 'next_ready=\d+ ', 'recovery_flushes=\d+ ')
+                        if ($Scene) {
+                            $arguments += '--scene'
+                            $required += 'scene_pixels=[1-9][0-9]*'
+                        }
                         $timeout = 180000
                     }
                 }
