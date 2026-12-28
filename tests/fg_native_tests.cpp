@@ -8101,6 +8101,21 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           input::route.Complete(color_lease, true, true);
           converted.standalone_source.application_color = reinterpret_cast<uintptr_t>(
               renodx::utils::directx::NativeIdentity(color.Get()));
+          {
+            auto cropped = source;
+            cropped.color = color.Get();
+            cropped.source_sequence = 10;
+            cropped.visible_width = width - 1;
+            const auto auxiliary = gpu.Texture(width, height, color_format);
+            auto& overlay = game::batch.For(color_lease, 99);
+            overlay.backbuffer = converted.standalone_source.application_color;
+            overlay.hudless = game::Capture(game::Role::HUDLESS, auxiliary.Get(), D3D12_RESOURCE_STATE_COMMON,
+                0, 0, width, height, true, nullptr);
+            native::SubmitGameFgGuides(converted, gpu.queue.Get(), cropped, false);
+            Check(converted.native_input.Matches(frontend, 7, 10)
+                      && converted.native_input.hudless.FitsLayer(color->GetDesc()),
+                  "a full-size game layer survives a cropped viewport without a motion or depth tag");
+          }
           auto& color_packet = game::batch.For(color_lease, 100);
           color_packet.backbuffer = converted.standalone_source.application_color;
           source.source_sequence = 6;

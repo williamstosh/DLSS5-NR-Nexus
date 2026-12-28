@@ -3013,9 +3013,10 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   if (!queue || !frame.color || FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))) return;
   // UI is independent of the result of the M/D submission below.
-  const auto accept_layer = [&](Image& image) {
-    return image.width == frame.visible_width && image.height == frame.visible_height
-        && image.identity != stream.standalone_source.application_color && image.Ready(queue, device.Get());
+  const auto accept_layer = [&](const Image& image) {
+    // A full-size game layer can cover a smaller visible viewport. The
+    // actual consumer maps that viewport after checking the color domain.
+    return image.identity != stream.standalone_source.application_color && image.Ready(queue, device.Get());
   };
   if (accept_layer(packet->hudless)) out.hudless = std::move(packet->hudless);
   if (accept_layer(packet->ui)) out.ui = std::move(packet->ui);
