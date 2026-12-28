@@ -643,7 +643,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     Depth[pixel] = saturate(padding.x != 0 ? value : 1.0 - value);
     return;
   }
-  if (mode == 6 && padding.w != 0u) {
+  if (mode == 6 && (padding.w == 1u || padding.w == 2u)) {
     // UE4 writes sparse, non-jittered object velocities. Point-load the
     // marker before subtracting the bias. An encoded zero is still valid.
     float2 vector = 0.0;
@@ -679,11 +679,14 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     return;
   }
   if (mode == 6) {
-    const float2 vector = NativeMotion.SampleLevel(LinearClamp, MotionSampleUV(uv), 0) * motion_to_uv
+    const bool cropped_picture = padding.w == 3u;
+    const float2 here = cropped_picture ? (uv - source_visible.zw) / source_visible.xy : uv;
+    const bool inside = !cropped_picture || (all(here >= 0.0) && all(here <= 1.0));
+    const float2 vector = NativeMotion.SampleLevel(LinearClamp, MotionSampleUV(here), 0) * motion_to_uv
         + asfloat(padding.yz);
-    const float2 old_uv = uv + vector;
-    const bool covered = all(old_uv >= 0.0) && all(old_uv <= 1.0);
-    Motion[pixel] = vector;
+    const float2 old_uv = here + vector;
+    const bool covered = inside && all(old_uv >= 0.0) && all(old_uv <= 1.0);
+    Motion[pixel] = cropped_picture ? (inside ? vector * source_visible.xy : 0.0) : vector;
     Confidence[pixel] = warmed != 0 && covered ? 1.0 : 0.0;
     return;
   }

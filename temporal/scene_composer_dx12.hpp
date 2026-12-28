@@ -14,7 +14,7 @@ class SceneComposer {
   bool Record(ID3D12Device* device, const FrameDx12& frame, const SceneMotionDx12* scene,
               uint64_t discovery_generation, SceneCompositionDx12* output) noexcept;
   void Submitted(ID3D12CommandQueue* queue) noexcept;
-  bool IsPictureInput(ID3D12Resource* motion) const noexcept;
+  bool IsPictureInput(const FrameDx12& frame) const noexcept;
 
  private:
   struct State;

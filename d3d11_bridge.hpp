@@ -2471,10 +2471,14 @@ inline bool RunBridge(ID3D11DeviceContext* context,
               set->temporal_nr_guides.native_depth_source = present->temporal_native_depth_source;
             }
             set->temporal_nr_guides.discovered_depth = discovered_depth && set->temporal_nr_guides.native_depth;
-            set->temporal_nr_guides.reconstructed_motion = reconstructed
-                && set->temporal_nr_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
-            set->temporal_nr_guides.discovered_motion = discovered_motion
-                && set->temporal_nr_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
+            // A picture fit originates inside Submit. Only an imported
+            // DX11 vector brings motion provenance across this boundary.
+            if (source_frame.native_motion) {
+              set->temporal_nr_guides.reconstructed_motion = reconstructed
+                  && set->temporal_nr_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
+              set->temporal_nr_guides.discovered_motion = discovered_motion
+                  && set->temporal_nr_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
+            }
             early_guides = &set->temporal_nr_guides;
             if (present->temporal_delivery != nullptr) *present->temporal_delivery = *early_guides;
             slot.temporal = early_guides->context;

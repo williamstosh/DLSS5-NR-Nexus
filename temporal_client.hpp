@@ -353,6 +353,11 @@ struct Dx12Context {
     }
   }
 
+  bool CanComposePicture() const noexcept {
+    return native && module && module->record_scene_compose && module->submit_scene_compose
+        && scene_feed::UsePictureMotion();
+  }
+
   NvofOutcomeDx12 StageNvof(const FrameDx12& frame, ID3D12CommandQueue* queue,
                             const NvofOptionDx12& option, ID3D12Fence* available = nullptr, uint64_t value = 0,
                             NvofSettingsReceiptDx12* settings = nullptr) {
@@ -987,6 +992,9 @@ struct GuideSubmission {
         || !frame.source_sequence || !delivery->HasGuides(frame.source_generation, frame.source_sequence - 1)
         || delivery->fence != fence || delivery->value != submitted || submitted != signaled) return false;
     const auto& context = delivery->context;
+    // Carrier and the video frontend can both hold an application frame.
+    // Let Submit try its scene inputs before choosing a deferred OF product.
+    if (context->CanComposePicture()) return false;
     if (!context->native || !context->module->stage_nvof_deferred || !context->module->discard_nvof
         || context->device != device.Get() || context->native_only) return false;
     const auto completed = fence->GetCompletedValue();
@@ -1520,9 +1528,8 @@ struct GuideSubmission {
     auto* const motion_input = frame.native_motion;
     SceneCompositionDx12 composition;
     bool recorded_composition = false;
-    if (!earlier && !staged && !body_only && !video_nr && (!native_only || scene) && (!motion_input || scene)
-        && producer->module && producer->module->record_scene_compose && producer->module->submit_scene_compose
-        && scene_feed::UsePictureMotion()) {
+    if (!earlier && !staged && !body_only && (!native_only || scene) && (!motion_input || scene)
+        && producer->CanComposePicture()) {
       recorded_composition = producer->module->record_scene_compose(
           producer->native, &frame, scene, scene_feed::Generation(), &composition);
     }

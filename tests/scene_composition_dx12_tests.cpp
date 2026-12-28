@@ -120,6 +120,11 @@ void Compose() {
     gpu.Transition(image.Get(), kRead, D3D12_RESOURCE_STATE_COMMON);
     gpu.Submit();
     producer.Submitted(gpu.queue.Get());
+    if (verify) {
+      Check(producer.IsPictureInput(frame) == !sparse, "motion ownership across capture and guide lists");
+      ++frame.source_sequence;
+      Check(!producer.IsPictureInput(frame), "a previous picture cannot change the next frame's normalization");
+    }
     gpu.Submit();  // Include the composer's marker in the fixture's completion.
     if (verify) {
       const auto bytes = gpu.ReadTexture(readback);

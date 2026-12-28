@@ -7168,6 +7168,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   bool adaptive_delivered = false;
   bool source_flushed = false;
   std::optional<temporal_backend::FrameDx12> staged_motion_source;
+  bool recorded_picture = false, inline_picture = false;
   temporal_backend::NvofOutcomeDx12 nvof_outcome;
   temporal_backend::NvofSettingsReceiptDx12 nvof_settings;
   NrRecording recording;
@@ -7586,7 +7587,18 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       }
       slot->temporal = stream.temporal;
       if (slot->temporal->native != nullptr) {
-        if (nvof) {
+        // Mixed passes can own their exact pre-NR color on this list only.
+        // Use its existing lifetime and submission, without an extra copy.
+        copied_tag_depth = shader_read_states.depth_copy.Prepare(source_frame.commands, source_frame.native_depth);
+        const temporal_backend::client::GuideSubmission::NativeRead read(source_frame, raw_tags ? &shader_read_states : nullptr);
+        if (!source_frame.native_motion && !target.scene_force_flow && !stream.temporal_media_source.associated
+            && slot->temporal->CanComposePicture()) {
+          temporal_backend::SceneCompositionDx12 picture;
+          recorded_picture = slot->temporal->module->record_scene_compose(
+              slot->temporal->native, &source_frame, nullptr, scene_feed::Generation(), &picture);
+          inline_picture = recorded_picture && picture.Bind(source_frame);
+        }
+        if (nvof && !inline_picture) {
           using temporal_backend::Result;
           if (source_frame.native_motion != nullptr
               && (!source_frame.motion_includes_jitter || source_frame.native_jitter_known)) {
@@ -7607,12 +7619,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
           slot->temporal->EnableCamera(kStandaloneCameraShader, &kStandaloneSdkDepthShader);
         }
         temporal_backend::AmdFlowReceiptDx12 amd_flow;
-        const auto estimated = [&] {
-          copied_tag_depth = shader_read_states.depth_copy.Prepare(source_frame.commands, source_frame.native_depth);
-          const temporal_backend::client::GuideSubmission::NativeRead read(source_frame, raw_tags ? &shader_read_states : nullptr);
-          return slot->temporal->Record(source_frame, &slot->temporal_output, nullptr, &used_motion_source,
-                                       amd_settings.refinement, &amd_flow, nullptr, depth_policy);
-        }();
+        const auto estimated = slot->temporal->Record(source_frame, &slot->temporal_output, nullptr, &used_motion_source,
+                                                      amd_settings.refinement, &amd_flow, nullptr, depth_policy);
         amd_analysis = temporal_backend::ObserveAmdAnalysis(
             slot->temporal->analysis, {.width = slot->temporal->width, .height = slot->temporal->height},
             source_frame, used_motion_source, slot->temporal_output, amd_flow);
@@ -7749,6 +7757,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       recording_target.scene_motion = scene_feed::MotionSource(used_motion_source);
       if (used_motion_source == MotionSource::NATIVE && !guide_delivery && discovered_sr.motion) {
         recording_target.scene_motion = scene_feed::Source::DISCOVERED;
+      }
+      if (inline_picture) {
+        recording_target.scene_motion = scene_feed::Source::RECONSTRUCTED;
+        recording_target.nr_motion_source = MotionSource::UNAVAILABLE;
       }
       if (used_motion_source == MotionSource::NATIVE && guide_delivery != nullptr) {
         if (guide_delivery->discovered_motion) recording_target.scene_motion = scene_feed::Source::DISCOVERED;
@@ -7907,6 +7919,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       color_order = {.domain = base_order->domain_id, .entry = base_order->entered.load(), .owned_after = true};
     }
     execute_owned(list);
+    if (recorded_picture) slot->temporal->module->submit_scene_compose(slot->temporal->native, native_queue);
     return true;
   };
   const bool write_permitted = (!stock_off || stock_host_turn == fg::xefg::StockOffSourceTurn(
@@ -7949,6 +7962,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       published.nvof = nvof_outcome;
       published.nvof_settings = nvof_settings;
       published.motion_source = used_motion_source;
+      published.picture_motion = published.reconstructed_motion =
+          inline_picture && published.guides.motion_ready && published.guides.motion;
       published.amd_analysis = amd_analysis;
       published.fence = present_ring.fence;
       published.value = slot->value;

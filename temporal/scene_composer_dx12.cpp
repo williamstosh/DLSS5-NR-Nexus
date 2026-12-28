@@ -161,8 +161,10 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   return true;
 }
 
-bool SceneComposer::IsPictureInput(ID3D12Resource* motion) const noexcept {
-  return motion && state_ && state_->recorded && state_->pending_picture == motion;
+bool SceneComposer::IsPictureInput(const FrameDx12& frame) const noexcept {
+  // Vulkan can execute the capture list before guide normalization.
+  return frame.native_motion && state_ && state_->pending_picture == frame.native_motion
+      && state_->pending.generation == frame.source_generation && state_->pending.sequence == frame.source_sequence;
 }
 
 void SceneComposer::Submitted(ID3D12CommandQueue* queue) noexcept {

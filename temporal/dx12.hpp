@@ -1178,6 +1178,7 @@ struct Context {
     }
     supplement = {};
     const bool supplied_motion = native_motion != nullptr || scene != nullptr;
+    const bool picture_input = native_motion && picture.IsPictureInput(input);
     const bool compose_depth = scene && native_depth && normalize_native_depth;
     if (!allow_estimation && !supplied_motion && input.native_depth == nullptr) return Result::UNSUPPORTED;
     const bool plane_ready = !same_source && allow_estimation && estimate_depth && input.want_estimated_depth && input.native_depth == nullptr;
@@ -1339,6 +1340,9 @@ struct Context {
         pass.offset_y = c[7];
         for (unsigned i = 0; i < 3; ++i) pass.padding[i] = std::bit_cast<uint32_t>(c[i + 8]);
         pass.padding[3] = native_motion ? 2u : 1u;
+      } else if (mode == 6 && picture_input && (visible[0] < 1.f || visible[1] < 1.f)) {
+        // The fit covers the active picture, not the allocation around it.
+        pass.padding[3] = 3u;
       }
       const bool high_quality = (mode == 1 && active_amd_workspace != nullptr);
       if (high_quality) {
@@ -1697,7 +1701,7 @@ struct Context {
       amd_flow.fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
     }
     previous_motion_source = output.motion_source;
-    previous_picture_motion = picture.IsPictureInput(native_motion);
+    previous_picture_motion = picture_input;
     output.amd_flow = amd_flow;
     if (motion_source != nullptr && (ready || (amd_requested && flow_receipt != nullptr))) {
       *motion_source = output.motion_source;
