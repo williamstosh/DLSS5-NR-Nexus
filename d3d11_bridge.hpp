@@ -3244,6 +3244,99 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     const NVSDK_NGX_Result result = real();
     sr_observation.Finish(result);
     ObserveGameSrEvaluation(handle, parameters, result, &sr_observation);
+    namespace lv = ui::layer_view;
+    if (NVSDK_NGX_SUCCEED(result) && !sr::SourceScope::current
+        && lv::ObserveWanted(lv::Reader::SR) && handle && parameters) {
+      GuardHook([&] {
+        RuntimeLock lock(runtime_mutex);
+        const auto source = create_contracts.find(handle);
+        if (source == create_contracts.end() || !source->second.source_type_confirmed
+            || source->second.source_feature != kFeatureDlss) return;
+        auto& contract = source->second;
+        auto* native = context;
+        renodx::utils::directx::NativeFromReShadeProxy(&native);
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        native->GetDevice(&device);
+        const auto render_width = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
+                                          contract.create_input_width);
+        const auto render_height = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,
+                                           contract.create_input_height);
+        auto output_width = contract.declared_output_width;
+        auto output_height = contract.declared_output_height;
+        if (auto* output = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Output)) {
+          Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+          if (SUCCEEDED(output->QueryInterface(IID_PPV_ARGS(&texture)))) {
+            D3D11_TEXTURE2D_DESC desc{};
+            texture->GetDesc(&desc);
+            if (!output_width) output_width = desc.Width;
+            if (!output_height) output_height = desc.Height;
+          }
+        }
+        const auto* const block = parameters;
+        const auto plane = [&](ID3D11Resource* resource, const char* x, const char* y,
+                               uint32_t width, uint32_t height) {
+          uint32_t format = 0;
+          const auto base_x = GetUInt(block, x);
+          const auto base_y = GetUInt(block, y);
+          Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+          if (resource && SUCCEEDED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) {
+            D3D11_TEXTURE2D_DESC desc{};
+            texture->GetDesc(&desc);
+            format = static_cast<uint32_t>(desc.Format);
+            if (!width && base_x < desc.Width) width = desc.Width - base_x;
+            if (!height && base_y < desc.Height) height = desc.Height - base_y;
+            if (uint64_t(base_x) + width > desc.Width || uint64_t(base_y) + height > desc.Height) {
+              width = height = 0;
+            }
+          }
+          return lv::PlaneDetails{reinterpret_cast<uintptr_t>(resource), format,
+              {.x=base_x,.y=base_y,.width=width,.height=height}, lv::Origin::GAME};
+        };
+        auto* motion = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_MotionVectors);
+        auto* depth = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Depth);
+        auto* color = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Color);
+        const bool low_res = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+        const auto m = plane(motion, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X,
+            NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y,
+            low_res ? render_width : output_width, low_res ? render_height : output_height);
+        const auto d = plane(depth, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X,
+            NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, render_width, render_height);
+        const auto c = plane(color, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X,
+            NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, render_width, render_height);
+        float sx=0.f, sy=0.f, jx=0.f, jy=0.f;
+        const bool motion_scale = GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_MV_Scale_X, sx)
+            && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_MV_Scale_Y, sy);
+        const bool jitter = GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, jx)
+            && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, jy);
+        lv::Details details{.api=lv::Api::DX11,.consumer=lv::Reader::SR,
+            .device=reinterpret_cast<uintptr_t>(device.Get()), .context=reinterpret_cast<uintptr_t>(handle),
+            .color=c.resource,.epoch=contract.source_generation,.sequence=++contract.layer_view_sequence,
+            .motion=m,.depth=d,.motion_scale_x=sx,.motion_scale_y=sy,.jitter_x=jx,.jitter_y=jy,.jitter_known=jitter,
+            .reset=GetUInt(parameters,NVSDK_NGX_Parameter_Reset)!=0,
+            .depth_direction_known=true,.depth_near_one=ResolveDepthInverted(contract.create_flags),
+            .render_width=render_width,.render_height=render_height,.output_width=output_width,.output_height=output_height};
+        lv::StampDetails(details);
+        lv::PublishDetails(details);
+        if (!lv::Wanted(lv::Reader::SR) || !sr_section->OwnsSection()
+            || native->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+        Microsoft::WRL::ComPtr<ID3D11Device5> device5;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4;
+        if (!device || FAILED(device.As(&device5)) || FAILED(native->QueryInterface(IID_PPV_ARGS(&context4)))) return;
+        // This fence retires only the requested debug surface written onto
+        // the real immediate context; it never waits or changes SR admission.
+        if (!contract.native_sr_layer_view) contract.native_sr_layer_view = std::make_shared<NativeDx11LayerView>();
+        auto& owner = *contract.native_sr_layer_view;
+        if (!owner.fence && FAILED(device5->CreateFence(0,D3D11_FENCE_FLAG_NONE,IID_PPV_ARGS(&owner.fence)))) return;
+        const auto serial = ++owner.serial;
+        lv::Inputs view{.depth=d.region,.motion=m.region,.current=c.region,
+            .motion_to_uv_x=motion_scale && m.region.width ? sx / m.region.width : 0.f,
+            .motion_to_uv_y=motion_scale && m.region.height ? sy / m.region.height : 0.f,
+            .depth_direction_known=true,.depth_near_one=details.depth_near_one,
+            .picture_encoding=static_cast<lv::Encoding>(FrameHdrMode(static_cast<DXGI_FORMAT>(c.format),contract.create_flags))};
+        owner.capture.Record(native, details, view, depth, motion, color, owner.fence.Get(), serial);
+        context4->Signal(owner.fence.Get(),serial);
+      });
+    }
     // Translator-owned calls report their result at DispatchDx11, including
     // runtimes whose evaluate export does not reenter this detour.
     if (sr_attempt.sequence && NVSDK_NGX_SUCCEED(result) && !sr::SourceScope::current

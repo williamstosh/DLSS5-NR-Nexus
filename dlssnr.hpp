@@ -627,7 +627,13 @@ struct EditReuseMonitorFrame {
 // A source owns cached FeatureStates, whose active member retains the cache.
 // This recursive ownership type requires an incomplete shared_ptr target.
 struct AdaptiveFeatureCache;
+struct NativeDx11LayerView {
+  ui::layer_view::CaptureDx11 capture;
+  Microsoft::WRL::ComPtr<ID3D11Fence> fence;
+  uint64_t serial = 0;
+};
 struct FeatureState {
+  std::shared_ptr<NativeDx11LayerView> native_sr_layer_view;
   // Created only by an explicitly requested diagnostics view. Its native
   // allocations are independent of the production workset and slot budget.
   std::shared_ptr<ui::layer_view::CaptureDx12> layer_view;
