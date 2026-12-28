@@ -35,9 +35,12 @@ struct Candidate {
   float min_depth = 0.f;
   float max_depth = 1.f;
   std::optional<SceneCamera> camera;
-  explicit operator bool() const noexcept { return texture && generation; }
+  // The converter owns the normalized copy until this interval's Present.
+  uint64_t snapshot_ticket = 0;
+  explicit operator bool() const noexcept { return (texture || snapshot_ticket) && generation; }
 };
 
+using Capture = bool (*)(api::swapchain*, IDirect3DDevice9*, IDirect3DTexture9*, bool, uint64_t) noexcept;
 inline bool enabled = false;
 
 enum class SelectionResult : uint8_t {
@@ -254,7 +257,8 @@ inline void ReportDevice(IDirect3DDevice9* native, uint64_t ticket, HRESULT quer
 
 // The public DSV is a surface, not a texture. Reacquire the bound surface
 // from the original device, never dereference a saved event handle.
-inline ComPtr<IDirect3DTexture9> Bound(IDirect3DDevice9* native, Target target, uint64_t view
+inline ComPtr<IDirect3DTexture9> Bound(IDirect3DDevice9* native, Target target, uint64_t view,
+                                        uint64_t selected = 0
 #if defined(NR_NEXUS_DEV_CONTROL)
                                         , BoundProbe* probe = nullptr
 #endif
@@ -293,20 +297,24 @@ inline ComPtr<IDirect3DTexture9> Bound(IDirect3DDevice9* native, Target target, 
   }
 #endif
   if (!Supported(desc, target)) return reject(BoundStage::DEPTH_UNSUPPORTED);
-  hr = native->GetRenderTarget(0, &color);
-  if (FAILED(hr) || !color) return reject(BoundStage::COLOR_GET, hr);
-  if (reinterpret_cast<uintptr_t>(color.Get()) != target.color) return reject(BoundStage::COLOR_NOT_BACKBUFFER);
-  hr = color->GetDesc(&desc);
-  if (FAILED(hr)) return reject(BoundStage::COLOR_DESC, hr);
+  // Match the output at initial discovery. Games can subsequently render
+  // the same scene depth into several color targets before compositing.
+  if (!selected) {
+    hr = native->GetRenderTarget(0, &color);
+    if (FAILED(hr) || !color) return reject(BoundStage::COLOR_GET, hr);
+    if (reinterpret_cast<uintptr_t>(color.Get()) != target.color) return reject(BoundStage::COLOR_NOT_BACKBUFFER);
+    hr = color->GetDesc(&desc);
+    if (FAILED(hr)) return reject(BoundStage::COLOR_DESC, hr);
 #if defined(NR_NEXUS_DEV_CONTROL)
-  if (probe) {
-    probe->color_known = true;
-    probe->color = desc;
-  }
+    if (probe) {
+      probe->color_known = true;
+      probe->color = desc;
+    }
 #endif
-  if (desc.Width != target.width || desc.Height != target.height
-      || desc.MultiSampleType != D3DMULTISAMPLE_NONE || desc.MultiSampleQuality)
-    return reject(BoundStage::COLOR_UNSUPPORTED);
+    if (desc.Width != target.width || desc.Height != target.height
+        || desc.MultiSampleType != D3DMULTISAMPLE_NONE || desc.MultiSampleQuality)
+      return reject(BoundStage::COLOR_UNSUPPORTED);
+  }
   hr = depth->GetContainer(IID_PPV_ARGS(&texture));
   if (FAILED(hr) || !texture) return reject(BoundStage::CONTAINER, hr);
   if (const auto levels = texture->GetLevelCount(); levels != 1) {
@@ -319,6 +327,13 @@ inline ComPtr<IDirect3DTexture9> Bound(IDirect3DDevice9* native, Target target, 
   if (FAILED(hr) || !SameObject(level.Get(), depth.Get())) return reject(BoundStage::LEVEL_ZERO, hr);
   hr = texture->GetDevice(&owner);
   if (FAILED(hr) || !SameObject(owner.Get(), native)) return reject(BoundStage::DEVICE, hr);
+  if (selected) {
+    if (reinterpret_cast<uintptr_t>(texture.Get()) != selected) return reject(BoundStage::DEPTH_VIEW);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (probe) probe->stage = BoundStage::MATCHED;
+#endif
+    return texture;
+  }
   D3DCAPS9 caps{};
   hr = native->GetDeviceCaps(&caps);
   if (FAILED(hr) || !caps.NumSimultaneousRTs || caps.NumSimultaneousRTs > 4) {
@@ -386,6 +401,7 @@ struct Frame {
   bool invalid = false, contaminated = false;
   bool other_depth = false, other_color = false, recheck = false;
   uint32_t segment = 0;
+  uint64_t geometry = 0;
   PureState states;
   uint32_t camera_draws = 0, largest_camera_sample = 0, extra_camera_samples = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -425,6 +441,7 @@ struct Frame {
     // A new full clear replaces the depth contents, including any earlier
     // incompatible writes. Thread/lifetime failures remain frame-wide.
     ++segment;
+    geometry = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
     conflict = skipped = {};
 #endif
@@ -439,7 +456,7 @@ struct Frame {
     thread = GetCurrentThreadId();
     reversed = depth == 0.f;
   }
-  void Draw(DrawEvidence draw) noexcept {
+  void Draw(DrawEvidence draw, uint64_t count) noexcept {
     if (!view || other_depth) return;
     if (draw.state == Write::NONE) {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -448,11 +465,11 @@ struct Frame {
       return;
     }
     if (thread != GetCurrentThreadId()) Invalidate(Cause::THREAD);
-    else if (other_color) Contaminate(draw.state == Write::UNKNOWN ? draw.detail : Cause::COLOR);
     else if (draw.state == Write::ATTACHED_DRAW) attached_draw = true;
     else if (draw.state != (reversed ? Write::REVERSED : Write::FORWARD)) {
       Contaminate(draw.state == Write::UNKNOWN ? draw.detail : Cause::DIRECTION);
     } else written = true;
+    if (!invalid && !contaminated) geometry += count;
   }
   bool ProbeCamera(uint32_t vertices) noexcept {
     ++camera_draws;
@@ -475,12 +492,37 @@ struct Frame {
   bool HasDraw() const noexcept { return target.pure ? attached_draw : written; }
 
   bool Ready(const Target& next) const noexcept {
-    return !invalid && !contaminated && HasDraw() && view && texture && thread == GetCurrentThreadId()
-        && target.pure == next.pure
+    return SameTarget(next) && !contaminated && HasDraw() && view && texture && thread == GetCurrentThreadId();
+  }
+  bool SameTarget(const Target& next) const noexcept {
+    return !invalid && target.pure == next.pure
         && target.color && target.color == next.color
         && target.width == next.width && target.height == next.height;
   }
 };
+
+// The previous interval predicts only when to preserve depth. Resources,
+// direction, camera samples and delivery tickets always come from this one.
+struct ClearPoint {
+  uint64_t texture = 0;
+  uint32_t segment = 0;
+  uint64_t vertices = 0;
+};
+
+struct BeforeClear {
+  api::swapchain* chain = nullptr;
+  Capture save = nullptr;
+  uint64_t ticket = 0;
+  bool closing = false, captured = false;
+};
+
+struct Saved {
+  uint64_t ticket = 0, texture = 0, vertices = 0;
+  bool reversed = false;
+  std::optional<SceneCamera> camera;
+};
+
+inline Capture capture = nullptr;
 
 struct Owner {
   api::command_queue* queue = nullptr;
@@ -488,6 +530,8 @@ struct Owner {
   std::unordered_set<api::swapchain*> chains;
   Frame frame;
   FrameCameras cameras;
+  ClearPoint plan, best;
+  Saved saved;
 #if defined(NR_NEXUS_DEV_CONTROL)
   BoundReport bound_report;
   // Keep the device sample throttle across unarmed Finish calls.
@@ -504,6 +548,8 @@ struct Owner {
   bool Single(api::swapchain* chain) const noexcept { return chains.size() == 1 && chains.contains(chain); }
   void Stop() noexcept {
     ticket = texture = generation = 0;
+    plan = best = {};
+    saved = {};
     frame = {};
     cameras = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -513,7 +559,11 @@ struct Owner {
     active = reading = stream = false;
   }
   void Seal(uint64_t serial) noexcept {
-    if (!active || reading) frame = {};
+    if (!active || reading) {
+      frame = {};
+      best = {};
+      saved = {};
+    }
     active = reading = false;
     next = {};
     ticket = serial;
@@ -523,6 +573,12 @@ struct Owner {
       Stop();
       return;
     }
+    // Favor the later interval on ties. Leave a viable final segment in
+    // place when it would win anyway, avoiding a redundant copy next frame.
+    const auto final_vertices = frame.Ready(next) ? frame.geometry : 0;
+    plan = frame.SameTarget(next) && best.vertices > final_vertices ? best : ClearPoint{};
+    best = {};
+    saved = {};
     frame = {next};
     cameras = {};
     next = {};
@@ -534,6 +590,9 @@ struct Owner {
       frame.Invalidate(Cause::RETIRED);
     }
     if (texture == handle || frame.view == handle) texture = generation = 0;
+    if (plan.texture == handle) plan = {};
+    if (best.texture == handle) best = {};
+    if (saved.texture == handle) saved = {};
     if (next.color == handle) next = {};
   }
 };
@@ -670,7 +729,7 @@ inline void Stream(api::command_list* list, uint32_t, uint32_t count, const api:
 // No COM call, lock acquisition by another subsystem, or object release is
 // allowed under the registry lock. An overlapping mutation spoils this frame.
 template <class Read>
-void Sample(api::command_list* list, bool clear, Read read
+void Sample(api::command_list* list, BeforeClear* clear, Read read
 #if defined(NR_NEXUS_DEV_CONTROL)
             , const BoundProbe* probe = nullptr
 #endif
@@ -695,6 +754,12 @@ void Sample(api::command_list* list, bool clear, Read read
     }
     ticket = owner.ticket;
     frame = owner.frame;
+    if (clear && capture && owner.plan.texture && owner.plan.texture == frame.texture
+        && owner.plan.segment == frame.segment && frame.Ready(frame.target)) {
+      clear->chain = *owner.chains.begin();  // Only a single swapchain can arm this interval.
+      clear->save = capture;
+      clear->ticket = ticket;
+    }
     owner.reading = true;
   });
   if (!ticket) return;
@@ -706,6 +771,16 @@ void Sample(api::command_list* list, bool clear, Read read
     if (owner.ticket != ticket || !owner.reading) return;
     owner.reading = false;
     if (!owner.frame.invalid) {
+      if (clear && clear->closing) {
+        const auto& prior = owner.frame;
+        if (clear->ticket) owner.plan = {};
+        if (prior.Ready(prior.target) && prior.geometry >= owner.best.vertices) {
+          owner.best = {prior.texture, prior.segment, prior.geometry};
+        }
+        if (clear->captured) {
+          owner.saved = {ticket, prior.texture, prior.geometry, prior.reversed, owner.cameras.Main()};
+        }
+      }
       if (owner.frame.segment != frame.segment) owner.cameras = {};
       owner.frame = frame;
       if (camera && owner.cameras.count < owner.cameras.samples.size()) {
@@ -726,7 +801,8 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
 #if defined(NR_NEXUS_DEV_CONTROL)
   BoundProbe probe;
 #endif
-  Sample(list, true, [&](IDirect3DDevice9* native, Frame* frame, std::optional<CameraSample>*) {
+  BeforeClear before;
+  Sample(list, &before, [&](IDirect3DDevice9* native, Frame* frame, std::optional<CameraSample>*) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     frame->clear_seen = true;
 #endif
@@ -736,7 +812,8 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
       frame->Invalidate(Cause::THREAD);
       return;
     }
-    auto texture = Bound(native, frame->target, view.handle
+    const auto selected = frame->view == view.handle ? frame->texture : 0;
+    auto texture = Bound(native, frame->target, view.handle, selected
 #if defined(NR_NEXUS_DEV_CONTROL)
                          , &probe
 #endif
@@ -745,6 +822,12 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
       if (frame->view && frame->view == view.handle) frame->Contaminate(Cause::CLEAR_BIND);
       else frame->Bind(0, view.handle);
       return;
+    }
+    if (selected) {
+      before.closing = true;
+      if (before.ticket) {
+        before.captured = before.save(before.chain, native, texture.Get(), frame->reversed, before.ticket);
+      }
     }
     D3DVIEWPORT9 viewport{};
     const bool full = !count && SUCCEEDED(native->GetViewport(&viewport)) && Full(viewport, frame->target);
@@ -759,23 +842,21 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
 
 inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) noexcept {
   if (vertices && instances) {
-    Sample(list, false, [vertices](IDirect3DDevice9* native, Frame* frame, std::optional<CameraSample>* camera) {
-      // A bind alone is not a write. After a detour, verify the actual
-      // surface, texture and back buffer before counting resumed geometry.
-      if (frame->recheck && !frame->other_color) {
-        const auto texture = Bound(native, frame->target, frame->view);
-        if (!texture || reinterpret_cast<uintptr_t>(texture.Get()) != frame->texture) {
+    const uint64_t total = static_cast<uint64_t>(vertices) * instances;
+    Sample(list, nullptr, [vertices, total](IDirect3DDevice9* native, Frame* frame, std::optional<CameraSample>* camera) {
+      if (frame->recheck) {
+        if (!Bound(native, frame->target, frame->view, frame->texture)) {
           frame->Contaminate(Cause::REBIND);
           return;
         }
         frame->recheck = false;
       }
       if (frame->target.pure) {
-        frame->Draw(frame->states.Observe(native, frame->target, frame->reversed));
+        frame->Draw(frame->states.Observe(native, frame->target, frame->reversed), total);
         return;  // GetTransform also cannot supply a PURE camera.
       }
       const auto draw = ObserveWrite(native, frame->target);
-      frame->Draw(draw);
+      frame->Draw(draw, total);
       if (!frame->target.motion || frame->invalid || frame->contaminated || draw.state == Write::NONE
           || !frame->ProbeCamera(vertices)) return;
 
@@ -978,6 +1059,7 @@ class PresentScope {
     const internal::Target next{chain_->get_current_back_buffer().handle, width, height, motion, pure};
     if (!next.color) return reject(SelectionResult::SOURCE_CHANGED);
     internal::Frame frame;
+    internal::Saved saved;
 #if defined(NR_NEXUS_DEV_CONTROL)
     std::optional<internal::BoundReport> report;
     const auto now = GetTickCount64();
@@ -986,6 +1068,7 @@ class PresentScope {
       if (owner.ticket != ticket || !owner.Single(chain_)) return;
       owner.next = next;
       frame = owner.frame;
+      if (frame.SameTarget(next)) saved = owner.saved;
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (owner.bound_report.since && now - owner.bound_report.since >= 1000) {
         report = std::exchange(owner.bound_report, {});
@@ -997,7 +1080,8 @@ class PresentScope {
       report->Report();
     }
 #endif
-    if (!frame.Ready(next)) {
+    const bool direct = frame.Ready(next);
+    if (!direct && !saved.ticket) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (!frame.target.color) return reject(SelectionResult::UNARMED);
       if (frame.invalid || frame.contaminated) {
@@ -1014,30 +1098,39 @@ class PresentScope {
 #endif
       return reject(SelectionResult::SOURCE_CHANGED);
     }
-    auto texture = internal::Bound(native, next, frame.view);
-    if (!texture || reinterpret_cast<uintptr_t>(texture.Get()) != frame.texture) return reject(SelectionResult::BORROW_FAILED);
+    ComPtr<IDirect3DTexture9> texture;
+    if (direct && frame.geometry >= saved.vertices) {
+      texture = internal::Bound(native, next, frame.view, frame.texture);
+    }
+    if (!texture && !saved.ticket) return reject(SelectionResult::BORROW_FAILED);
+    const auto source = texture ? frame.texture : saved.texture;
     uint64_t generation = 0;
     std::optional<SceneCamera> camera;
     internal::With(device_, [&](internal::Owner& owner) {
-      if (owner.ticket != ticket || !owner.frame.Ready(next)) return;
-      if (owner.texture != frame.texture) {
-        owner.texture = frame.texture;
+      if (owner.ticket != ticket || !owner.frame.SameTarget(next)) return;
+      if (!texture && owner.saved.ticket != saved.ticket) return;
+      if (owner.texture != source) {
+        owner.texture = source;
         owner.generation = internal::Next();
       }
       generation = owner.generation;
-      camera = owner.cameras.Main();
+      camera = texture ? owner.cameras.Main() : saved.camera;
     });
     if (!generation) return reject(SelectionResult::BORROW_FAILED);
 #if defined(NR_NEXUS_DEV_CONTROL)
     selection_ = SelectionResult::BORROWED;
 #endif
+    if (!texture) {
+      return {.generation = generation, .reversed = saved.reversed, .camera = camera, .snapshot_ticket = saved.ticket};
+    }
     return {.texture = std::move(texture), .generation = generation, .reversed = frame.reversed, .camera = camera};
   }
 };
 
-inline void Events(bool install) {
+inline void Events(bool install, Capture before_clear = nullptr) {
   if (enabled == install) return;
   enabled = install;
+  if (install) internal::capture = before_clear;
 #define NR_DEPTH9_EVENT(event, callback) \
   if (install) reshade::register_event<reshade::addon_event::event>(&internal::callback); \
   else reshade::unregister_event<reshade::addon_event::event>(&internal::callback)
@@ -1060,6 +1153,7 @@ inline void Events(bool install) {
 #undef NR_DEPTH9_EVENT
   if (!install) {
     std::lock_guard lock(internal::mutex);
+    internal::capture = nullptr;
     internal::devices.clear();
     internal::Refresh();
   }

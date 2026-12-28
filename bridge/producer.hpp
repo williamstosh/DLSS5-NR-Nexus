@@ -420,6 +420,7 @@ class Producer {
       if (demand == DepthDemand::NONE || (demand == DepthDemand::FLOAT32 && depth.format != DXGI_FORMAT_R32_FLOAT)) return {};
       auto frame = normalized_.Copy11(channel, index, device, immediate, depth.texture, depth.format, depth.generation, depth.reversed);
       if (frame.texture && depth.camera) frame.camera = SceneProjection::From(*depth.camera);
+      if (frame.texture) frame.before_clear = depth.before_clear;
       return frame;
     }, {.generation = depth.route_generation, .sequence = depth.sequence});
   }

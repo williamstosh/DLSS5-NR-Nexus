@@ -392,7 +392,8 @@ void CheckRoute() {
     Check(bridge::SceneDepthApi(api) == (api == bridge::Api::D3D12 || api == bridge::Api::VULKAN),
           "independent providers do not inherit discovery demand");
     depth.before_clear = 1;
-    Check(!bridge::ValidDepth(route, depth) && bridge::ValidRoute(route), "unsupported pre-clear retains color");
+    Check(bridge::ValidDepth(route, depth) == (api == bridge::Api::D3D9) && bridge::ValidRoute(route),
+          "DX9 pre-clear and unsupported points retain color");
     depth.before_clear = 0;
   }
   route.api = bridge::Api::D3D10;

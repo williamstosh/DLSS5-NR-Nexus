@@ -69,7 +69,7 @@ struct Scene {
   bool indirect_color = false, missing_color = false, depth_desc_fails = false, color_desc_fails = false,
       color_extent_differs = false;
   Face* depth_surface = &surface;
-  unsigned color_desc_reads = 0;
+  unsigned color_desc_reads = 0, depth_desc_reads = 0;
   void (*during_viewport)() = nullptr;
   UINT levels = 1;
   unsigned reads = 0;
@@ -179,6 +179,7 @@ HRESULT STDMETHODCALLTYPE Transform(Face*, D3DTRANSFORMSTATETYPE kind, D3DMATRIX
 
 HRESULT STDMETHODCALLTYPE Describe(Face* face, D3DSURFACE_DESC* desc) {
   *desc = scene.desc;
+  if (face == &surface) ++scene.depth_desc_reads;
   if (face == &surface && scene.depth_desc_fails) return D3DERR_INVALIDCALL;
   if (face == &shadow_depth) desc->Width = desc->Height = 1024;
   if (face == &color || face == &offscreen) {
@@ -273,7 +274,7 @@ void Draw(uint32_t vertices = 3) {
   Check(!Callback<Event::draw>()(&commands, vertices, 1, 0, 0), "never consume draw");
 }
 uint64_t Present(bool expect, bool reversed = false, bool demand = true,
-                 std::optional<bridge::SceneCamera>* camera = nullptr) {
+                 std::optional<bridge::SceneCamera>* camera = nullptr, uint64_t snapshot_ticket = 0) {
   uint64_t generation = 0;
   {
     depth::PresentScope scope;
@@ -297,7 +298,9 @@ uint64_t Present(bool expect, bool reversed = false, bool demand = true,
 #endif
     if (candidate) {
       Check(candidate.reversed == reversed && candidate.min_depth == 0 && candidate.max_depth == 1
-                && reinterpret_cast<uintptr_t>(candidate.texture.Get()) == texture.Id(), "wrong selected texture/range");
+                && candidate.snapshot_ticket == snapshot_ticket
+                && reinterpret_cast<uintptr_t>(candidate.texture.Get()) == (snapshot_ticket ? 0 : texture.Id()),
+            "wrong selected texture/range or stale pre-clear copy");
       generation = candidate.generation;
       Check(!scope.GetCandidate(1280, 720), "duplicate per-present consumption");
     }
@@ -359,10 +362,10 @@ void TestSegments(bool pure) {
   Clear();
   bind(false, nullptr);
   bind(false, &surface);
-  const auto before = scene.color_desc_reads;
+  const auto before = scene.depth_desc_reads;
   Draw();
   Draw();
-  Check(scene.color_desc_reads == before + 1, "return to the original binding is verified once");
+  Check(scene.depth_desc_reads == before + 1, "return to the original depth binding is verified once");
   Present(true);
   Clear();
   bind(false, nullptr);
@@ -379,21 +382,23 @@ void TestSegments(bool pure) {
     Clear();
     Draw();
     bind(true, &surface);
+    --scene.viewport.Width;
     Draw();
+    ++scene.viewport.Width;
     bind(false, &surface);
     if (reclear) Clear();
     Draw();
-    Present(reclear);  // Same depth with an unrelated color was written.
+    Present(reclear);  // The depth was written with a conflicting viewport.
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (!reclear) {
-      const auto& rejected = Failure(Cause::COLOR);
+      const auto& rejected = Failure(Cause::VIEWPORT);
       Check(rejected.other_color == 1 && rejected.previous_draw == 1 && rejected.pure_unset == static_cast<uint32_t>(pure),
             "record draw context before the original target is rebound");
       const auto lines = bound_logs.size();
       failures.Report(3, 101, 220);
       Check(bound_logs.size() == lines + 1
                 && bound_logs.back().find("depth9_cause evidence=cpu_events generation=3 first=101 last=220 "
-                                          "reason=conflict cause=other_color count=1 previous_draw=1 other_color=1")
+                                          "reason=conflict cause=viewport count=1 previous_draw=1 other_color=1")
                     != std::string::npos, "only nonempty causes accompany the matching window");
     }
 #endif
@@ -416,6 +421,86 @@ void TestSegments(bool pure) {
   Clear();
   Draw();
   Present(false);  // A foreign clear is reported before the native command.
+  Present(false, false, false);
+}
+
+struct CaptureProbe {
+  uint64_t ticket = 0;
+  unsigned count = 0;
+  bool success = true;
+} capture_probe;
+
+bool Capture(api::swapchain* source, IDirect3DDevice9* device, IDirect3DTexture9* input,
+             bool reversed, uint64_t ticket) noexcept {
+  Check(source == &chain && reinterpret_cast<uintptr_t>(device) == native_face.Id()
+            && reinterpret_cast<uintptr_t>(input) == texture.Id() && texture.references > 1
+            && reversed && ticket && ticket != capture_probe.ticket, "wrong pre-clear device, segment, resource or ticket");
+  capture_probe.ticket = ticket;
+  ++capture_probe.count;
+  return capture_probe.success;
+}
+
+void TestBeforeClear(bool pure) {
+  scene = {};
+  scene.pure = pure;
+  capture_probe = {};
+  std::optional<bridge::SceneCamera> camera;
+  Present(false, false, true, &camera);
+  const auto passes = [](bool scene_draw = true) {
+    Clear();
+    Draw(30);
+    scene.compare = D3DCMP_GREATER;
+    scene.projection_z = .5f;
+    scene.view_x = 7.f;
+    Clear(0.f);
+    scene.indirect_color = true;
+    const api::resource_view rt{offscreen.Id()};
+    Callback<Event::bind_render_targets_and_depth_stencil>()(&commands, 1, &rt, {surface.Id()});
+    if (scene_draw) {
+      Draw(360);
+      Draw(240);
+    }
+    scene.compare = D3DCMP_LESSEQUAL;
+    scene.projection_z = -.5f;
+    scene.view_x = 1.f;
+    Clear();
+    scene.indirect_color = false;
+    const api::resource_view back{color.Id()};
+    Callback<Event::bind_render_targets_and_depth_stencil>()(&commands, 1, &back, {surface.Id()});
+    Draw(420);
+    Clear();
+  };
+  passes();
+  Present(false, false, true, &camera);
+  Check(!capture_probe.count, "learn without copying every pass");
+  passes();
+  Check(capture_probe.count == 1, "capture only the strongest interval, including all its draws");
+  const auto generation = Present(true, true, true, &camera, capture_probe.ticket);
+  Check(pure ? !camera : camera && camera->view[12] == 7.f, "the copy owns only its own camera");
+  passes();
+  --scene.viewport.Width;
+  Draw();
+  ++scene.viewport.Width;
+  Check(Present(true, true, true, &camera, capture_probe.ticket) == generation && capture_probe.count == 2,
+        "a later unusable depth interval does not spoil a completed copy");
+  capture_probe.success = false;
+  passes();
+  Present(false, false, true, &camera);
+  Check(capture_probe.count == 3, "failure neither retries a second pass nor reuses the last capture");
+  capture_probe.success = true;
+  passes();
+  Draw(900);
+  Check(Present(true, false, true, &camera) == generation && capture_probe.count == 4,
+        "a larger live final pass overrides a learned copy");
+  passes();
+  Draw(900);
+  Present(true, false, true, &camera);
+  Check(capture_probe.count == 4, "no pre-clear work when the direct route wins");
+  passes();
+  Present(false, false, true, &camera);
+  passes(false);
+  Present(false, false, true, &camera);
+  Check(capture_probe.count == 4, "the learned segment cannot lend a draw to this frame");
   Present(false, false, false);
 }
 }  // namespace
@@ -458,7 +543,7 @@ int main() {
     depth::internal::BoundProbe probe;
 #endif
     const auto view = depth::internal::Bound(reinterpret_cast<IDirect3DDevice9*>(&native_face),
-        {color.Id(), 1280, 720}, surface.Id()
+        {color.Id(), 1280, 720}, surface.Id(), 0
 #if defined(NR_NEXUS_DEV_CONTROL)
         , &probe
 #else
@@ -625,7 +710,11 @@ int main() {
   reject([] { scene.viewport.MinZ = .2f; });
   reject([] { scene.foreign = true; });
   reject([] { scene.bound = false; });
-  reject([] { scene.multi = true; });
+  scene = {};
+  Clear();
+  scene.multi = true;
+  Draw();
+  Present(true);  // The same selected DSV can outlive a color pass.
   reject([] { scene.desc.MultiSampleType = D3DMULTISAMPLE_4_SAMPLES; });
   reject([] { scene.desc.Format = D3DFMT_D24S8; });
   reject([] { scene.levels = 2; });
@@ -810,6 +899,14 @@ int main() {
   Check(!scene.reads, "non-Ex devices never arm");
   TestSegments(false);
   TestSegments(true);
+  Callback<Event::destroy_swapchain>()(&chain, false);
+  Callback<Event::destroy_command_queue>()(&queue);
+  depth::Events(false);
+  depth::Events(true, Capture);
+  Callback<Event::init_command_queue>()(&queue);
+  Callback<Event::init_swapchain>()(&chain, false);
+  TestBeforeClear(false);
+  TestBeforeClear(true);
   Callback<Event::destroy_swapchain>()(&chain, false);
   Callback<Event::destroy_command_queue>()(&queue);
   depth::Events(false);

@@ -35,6 +35,7 @@ struct Ready {
   std::optional<SceneCamera> camera;
   int64_t source_qpc = 0;
   uint64_t route_generation = 0, sequence = 0;
+  bool before_clear = false;
 };
 
 class Plane {
@@ -261,6 +262,28 @@ class Converter {
   HRESULT error_ = S_OK;
   ULONGLONG retry_ = 0;
 
+  // Private, device-local color RT. The relay only sees a copy in the
+  // matching slot, so subsequent clears can reuse this RT in D3D9 order.
+  struct Snapshot {
+    Microsoft::WRL::ComPtr<IDirect3DSurface9> target;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint64_t ticket = 0;
+    uintptr_t device_id = 0;
+    bool reversed = false, float_only = false;
+    ULONGLONG retry = 0;
+
+    HRESULT Allocate(IDirect3DDevice9* device, UINT width, UINT height, DXGI_FORMAT requested) noexcept {
+      if (format == requested) return S_OK;
+      Microsoft::WRL::ComPtr<IDirect3DSurface9> surface;
+      const auto type = requested == DXGI_FORMAT_R16_FLOAT ? D3DFMT_R16F : D3DFMT_R32F;
+      const auto hr = device->CreateRenderTarget(width, height, type, D3DMULTISAMPLE_NONE, 0, FALSE, &surface, nullptr);
+      if (FAILED(hr)) return hr;
+      target = std::move(surface);
+      format = requested;
+      return S_OK;
+    }
+  } snapshot_;
+
   HRESULT Initialize(IDirect3DDevice9* device, std::span<const uint8_t> bytes) noexcept {
     D3DCAPS9 caps{};
     D3DDEVICE_CREATION_PARAMETERS creation{};
@@ -280,47 +303,104 @@ class Converter {
     return device->CreatePixelShader(code.get(), &shader_);
   }
 
- public:
-  Converter() = default;
-  Converter(UINT width, UINT height) noexcept : width_(width), height_(height) {}
-  HRESULT Error() const noexcept { return error_; }
+  static bool Unsupported(HRESULT hr) noexcept {
+    return hr == D3DERR_NOTAVAILABLE || hr == D3DERR_INVALIDCALL || hr == DXGI_ERROR_UNSUPPORTED
+        || hr == DXGI_ERROR_INVALID_CALL || hr == E_INVALIDARG || hr == E_NOINTERFACE;
+  }
 
-  Ready Convert(IDirect3DDevice9* device, ID3D11Device* relay, Plane& plane, const auto& source,
-                bool full_precision, std::span<const uint8_t> bytes) noexcept {
-    const auto now = GetTickCount64();
-    if (!device || !relay || !source || !source.generation || source.min_depth != 0 || source.max_depth != 1
-        || !width_ || !height_ || now < retry_) return {};
-    auto* texture = source.texture.Get();
+  HRESULT Normalize(IDirect3DDevice9* device, IDirect3DTexture9* texture, bool reversed,
+                    bool full_precision, bool& float_only, std::span<const uint8_t> bytes,
+                    const auto& allocate) noexcept {
     Microsoft::WRL::ComPtr<IDirect3DDevice9> owner;
     Microsoft::WRL::ComPtr<IDirect3DSurface9> surface;
     D3DSURFACE_DESC desc{};
     if (!texture || texture->GetLevelCount() != 1 || FAILED(texture->GetLevelDesc(0, &desc))
         || !internal::Supported(desc, width_, height_) || FAILED(texture->GetDevice(&owner))
-        || owner.Get() != device || FAILED(texture->GetSurfaceLevel(0, &surface))) return {};
-    const auto fail = [&](HRESULT hr) {
-      error_ = hr;
-      retry_ = now + 2000;
-      return Ready{};
-    };
+        || owner.Get() != device || FAILED(texture->GetSurfaceLevel(0, &surface))) return S_FALSE;
     HRESULT hr = S_OK;
-    if (!shader_ && FAILED(hr = Initialize(device, bytes))) return fail(hr);
+    if (!shader_ && FAILED(hr = Initialize(device, bytes))) return hr;
     internal::DrawState state;
-    if (FAILED(hr = state.Save(device, surface.Get(), targets_, pure_))) return fail(hr);
-    if (!full_precision && !half_unsupported_) {
-      hr = plane.Allocate(device, relay, width_, height_, DXGI_FORMAT_R16_FLOAT);
-      if (hr == D3DERR_NOTAVAILABLE || hr == D3DERR_INVALIDCALL || hr == DXGI_ERROR_UNSUPPORTED
-          || hr == DXGI_ERROR_INVALID_CALL || hr == E_INVALIDARG || hr == E_NOINTERFACE) {
-        half_unsupported_ = true;
-      }
+    if (FAILED(hr = state.Save(device, surface.Get(), targets_, pure_))) return hr;
+    IDirect3DSurface9* target = nullptr;
+    if (!full_precision && !float_only) {
+      hr = allocate(DXGI_FORMAT_R16_FLOAT, &target);
+      if (Unsupported(hr)) float_only = true;
     }
-    if (full_precision || half_unsupported_) {
-      hr = plane.Allocate(device, relay, width_, height_, DXGI_FORMAT_R32_FLOAT);
-    }
-    if (FAILED(hr)) return fail(hr);
-    plane.used_ = now;
-    hr = state.Draw(device, texture, plane.target_.Get(), shader_.Get(), width_, height_, source.reversed);
+    if (full_precision || float_only) hr = allocate(DXGI_FORMAT_R32_FLOAT, &target);
+    if (FAILED(hr)) return hr;
+    hr = state.Draw(device, texture, target, shader_.Get(), width_, height_, reversed);
     const auto restored = state.Restore(device);
-    if (FAILED(restored) || FAILED(hr)) return fail(FAILED(restored) ? restored : hr);
+    return FAILED(restored) ? restored : hr;
+  }
+
+ public:
+  Converter() = default;
+  Converter(UINT width, UINT height) noexcept : width_(width), height_(height) {}
+  HRESULT Error() const noexcept { return error_; }
+  void DropSnapshot() noexcept { snapshot_ = {}; }
+
+  // Called before the application's destructive Clear. Do not start or
+  // end a scene. A failed attempt cannot authorize an older snapshot.
+  bool Capture(IDirect3DDevice9* device, IDirect3DTexture9* texture, bool reversed, uint64_t ticket,
+               bool full_precision, std::span<const uint8_t> bytes) noexcept {
+    snapshot_.ticket = 0;
+    const auto now = GetTickCount64();
+    if (!ticket || !device || !texture || !width_ || !height_ || now < snapshot_.retry) return false;
+    const auto hr = Normalize(device, texture, reversed, full_precision || half_unsupported_, snapshot_.float_only,
+        bytes, [&](DXGI_FORMAT format, IDirect3DSurface9** target) {
+          const auto result = snapshot_.Allocate(device, width_, height_, format);
+          if (SUCCEEDED(result)) *target = snapshot_.target.Get();
+          return result;
+        });
+    if (hr != S_OK) {
+      error_ = FAILED(hr) ? hr : E_INVALIDARG;
+      if (FAILED(hr)) snapshot_.retry = now + 2000;
+      return false;
+    }
+    snapshot_.ticket = ticket;
+    snapshot_.device_id = reinterpret_cast<uintptr_t>(device);
+    snapshot_.reversed = reversed;
+    error_ = S_OK;
+    return true;
+  }
+
+  Ready Convert(IDirect3DDevice9* device, ID3D11Device* relay, Plane& plane, const auto& source,
+                bool full_precision, std::span<const uint8_t> bytes) noexcept {
+    const auto now = GetTickCount64();
+    [[maybe_unused]] const auto captured = std::exchange(snapshot_.ticket, 0);
+    if (!device || !relay || !source || !source.generation || source.min_depth != 0 || source.max_depth != 1
+        || !width_ || !height_) return {};
+    if (auto* texture = source.texture.Get()) {
+      if (now < retry_) return {};
+      const auto hr = Normalize(device, texture, source.reversed, full_precision, half_unsupported_, bytes,
+          [&](DXGI_FORMAT format, IDirect3DSurface9** target) {
+            const auto result = plane.Allocate(device, relay, width_, height_, format);
+            if (SUCCEEDED(result)) *target = plane.target_.Get();
+            return result;
+          });
+      if (FAILED(hr)) {
+        error_ = hr;
+        retry_ = now + 2000;
+      }
+      if (hr != S_OK) return {};
+    } else if constexpr (requires { source.snapshot_ticket; }) {
+      if (!captured || source.snapshot_ticket != captured || !snapshot_.target
+          || snapshot_.device_id != reinterpret_cast<uintptr_t>(device) || source.reversed != snapshot_.reversed
+          || (full_precision && snapshot_.format != DXGI_FORMAT_R32_FLOAT)) return {};
+      auto hr = plane.Allocate(device, relay, width_, height_, snapshot_.format);
+      if (SUCCEEDED(hr)) {
+        hr = device->StretchRect(snapshot_.target.Get(), nullptr, plane.target_.Get(), nullptr, D3DTEXF_NONE);
+      }
+      if (FAILED(hr)) {
+        error_ = hr;
+        if (snapshot_.format == DXGI_FORMAT_R16_FLOAT && Unsupported(hr)) snapshot_.float_only = true;
+        else snapshot_.retry = now + 2000;
+        return {};
+      }
+    } else {
+      return {};
+    }
+    plane.used_ = now;
     error_ = S_OK;
     return {.texture = plane.opened_.Get(), .format = plane.format_, .generation = source.generation,
             .reversed = source.reversed, .min_depth = source.min_depth, .max_depth = source.max_depth,

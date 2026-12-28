@@ -312,6 +312,24 @@ void Destroy(api::swapchain* chain, bool resize) {
   bridge::depth12::Forget(chain);
 }
 
+// Called on the game's clearing thread, outside the depth observer lock.
+// The converter owns the private target until the matching Present copies
+// it into the normal color slot. No game texture crosses the callback.
+bool CaptureBeforeClear9(api::swapchain* chain, IDirect3DDevice9* device, IDirect3DTexture9* texture,
+                         bool reversed, uint64_t ticket) noexcept {
+  std::shared_lock gate(registry, std::try_to_lock);
+  if (!gate || !accepting || !selected || std::ranges::find(active_chains, chain) == active_chains.end()) return false;
+  auto* output = chain->get_private_data<Output>();
+  if (output != selected) return false;
+  std::unique_lock lock(output->mutex, std::try_to_lock);
+  if (!lock) return false;
+  gate.unlock();
+  const auto demand = output->producer.RequestedDepth();
+  if (demand == bridge::DepthDemand::NONE) return false;
+  return output->dx9.Depth().Capture(device, texture, reversed, ticket,
+      source_depth_dx9 == 2 || demand == bridge::DepthDemand::FLOAT32, __bridge_depth_sm3_ps);
+}
+
 void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*, const api::rect*, uint32_t,
              const api::rect*) {
   if (!chain || !queue || !chain->get_device() || queue->get_device() != chain->get_device()
@@ -501,10 +519,12 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               depth9_scope.ReportFailure(stats.failures);
               if (result.texture) ++stats.converted;
 #endif
+              result.before_clear = candidate.snapshot_ticket != 0;
               result.route_generation = ticket.generation;
               result.sequence = ticket.sequence;
               return result;
             });
+        if (sink.RequestedDepth() == bridge::DepthDemand::NONE) output->dx9.Depth().DropSnapshot();
         switch (output->dx9.GetStatus().path) {
           case bridge::Dx9Source::Path::ON12: route = "9on12"; break;
           case bridge::Dx9Source::Path::SHARED: route = "9ex"; break;
@@ -838,7 +858,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE host) {
     observe = SourceOption("DevDepthDX11", bridge::SourcePresentation::ParseSwitch) == 1;
     sample = observe && SourceOption("DevDepthDX11Gpu", bridge::SourcePresentation::ParseSwitch) == 1;
 #endif
-    if (source_depth_dx9) bridge::depth9::Events(true);
+    if (source_depth_dx9) bridge::depth9::Events(true, CaptureBeforeClear9);
     if (source_depth_gl) bridge::depth_gl::Events(true, true);
     if (source_depth_dx10 || observe10) bridge::depth10::Events(true, source_depth_dx10 != 0, observe10);
     if (source_depth_dx11 || observe) bridge::depth11::Events(true, sample, observe, source_depth_dx11 != 0);

@@ -17,7 +17,8 @@ using namespace renodx::addons::dlss5::bridge;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line=%d expr=%s\n", __LINE__, #x); std::exit(1); } } while (false)
 #define HR(x) do { auto res = (x); if (FAILED(res)) { std::fprintf(stderr, "FAIL line=%d hr=%08lx %s\n", __LINE__, res, #x); std::exit(1); } } while (false)
 
-constexpr UINT WIDTH = 64, HEIGHT = 32, FRAMES = 6;
+constexpr UINT WIDTH = 64, HEIGHT = 32;
+constexpr UINT SNAPSHOT = 7, STALE = 11, DROPPED = 12, LIVE = 13, FRAMES = LIVE;
 constexpr uint64_t ROUTE = 1234;
 struct Candidate {
   ComPtr<IDirect3DTexture9> texture;
@@ -25,7 +26,8 @@ struct Candidate {
   bool reversed = false;
   float min_depth = 0, max_depth = 1;
   std::optional<SceneCamera> camera;
-  explicit operator bool() const { return texture && generation; }
+  uint64_t snapshot_ticket = 0;
+  explicit operator bool() const { return (texture || snapshot_ticket) && generation; }
 };
 
 void Cpu() {
@@ -56,7 +58,8 @@ void Cpu() {
 
 DWORD Marker(UINT index) { return 0xff134400 | index; }
 bool Reversed(UINT index) { return (index & 1) == 0; }
-bool WithDepth(UINT index) { return index != 3 && index != 6; }
+bool WithDepth(UINT index) { return index != 3 && index != 6 && index != STALE && index != DROPPED; }
+bool FullPrecision(UINT index) { return index >= 4 && (index < SNAPSHOT || index >= SNAPSHOT + 2); }
 float Value(UINT index, bool near_plane) { return (near_plane ? .75f : .25f) + index / 64.f; }
 
 struct Sink {
@@ -67,7 +70,7 @@ struct Sink {
     D3D11_TEXTURE2D_DESC desc{};
     image->GetDesc(&desc);
     CHECK(desc.Width == WIDTH && desc.Height == HEIGHT && desc.SampleDesc.Count == 1);
-    const auto format = index < 4 ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R32_FLOAT;
+    const auto format = FullPrecision(index) ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT;
     CHECK(desc.Format == (is_depth ? format : DXGI_FORMAT_B8G8R8A8_UNORM));
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -89,7 +92,7 @@ struct Sink {
           const auto value = format == DXGI_FORMAT_R16_FLOAT
               ? DirectX::PackedVector::XMConvertHalfToFloat(reinterpret_cast<const DirectX::PackedVector::HALF*>(row)[x])
               : reinterpret_cast<const float*>(row)[x];
-          CHECK(std::abs(value - Value(index, y < HEIGHT / 2)) <= (index < 4 ? .0006f : .000002f));
+          CHECK(std::abs(value - Value(index, y < HEIGHT / 2)) <= (FullPrecision(index) ? .000002f : .0006f));
         }
       }
     }
@@ -109,7 +112,7 @@ struct Sink {
     CHECK(posted <= sequence && WithDepth(posted) && stamp == qpc[posted]);
     CHECK(depth.sequence == posted && depth.source_qpc == stamp && depth.route_generation == ROUTE);
     CHECK(depth.generation == 10 + posted && depth.reversed == Reversed(posted));
-    CHECK(depth.format == (posted < 4 ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R32_FLOAT));
+    CHECK(depth.format == (FullPrecision(posted) ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT));
     Verify(ctx, color, posted, false);
     Verify(ctx, depth.texture, posted, true);
     std::printf("PAIRED seq=%u now=%u format=%u reversed=%d\n", posted, sequence, static_cast<UINT>(depth.format), depth.reversed);
@@ -251,7 +254,29 @@ void Native(UINT vendor, bool pure) {
     const auto z = [&](bool near_plane) { return Reversed(frame) ? Value(frame, near_plane) : 1.f - Value(frame, near_plane); };
     HR(device->Clear(0, nullptr, D3DCLEAR_ZBUFFER | D3DCLEAR_TARGET, Marker(frame), z(false), 0));
     const D3DRECT top{0, 0, WIDTH, HEIGHT / 2};
-    HR(device->Clear(1, &top, D3DCLEAR_ZBUFFER, 0, z(true), 0));
+    if (frame != LIVE) HR(device->Clear(1, &top, D3DCLEAR_ZBUFFER, 0, z(true), 0));
+    const uint64_t ticket = 1000 + frame;
+    if (frame >= SNAPSHOT) {
+      // Capture the old segment inside the application's open scene. The
+      // actual depth bound at Present will have different contents.
+      auto& converter = source.Depth();
+      const bool saved = converter.Capture(device.Get(), texture.Get(), Reversed(frame), ticket,
+                                           FullPrecision(frame), __bridge_depth_sm3_ps);
+      HR(converter.Error());
+      CHECK(saved);
+      ComPtr<IDirect3DSurface9> current, current_depth;
+      HR(device->GetDepthStencilSurface(&current_depth));
+      HR(device->GetRenderTarget(0, &current));
+      D3DVIEWPORT9 view{};
+      HR(device->GetViewport(&view));
+      CHECK(current == back && current_depth == ds && !std::memcmp(&view, &full, sizeof(full)));
+      if (frame == LIVE) {
+        HR(device->Clear(1, &top, D3DCLEAR_ZBUFFER, 0, z(true), 0));
+      } else {
+        HR(device->Clear(0, nullptr, D3DCLEAR_ZBUFFER, 0, Reversed(frame) ? 0.f : 1.f, 0));
+        if (frame == DROPPED) converter.DropSnapshot();
+      }
+    }
     HR(device->SetViewport(&partial));
     if (pure) {
       HR(device->SetScissorRect(&PureDraw::CLIP));
@@ -266,7 +291,16 @@ void Native(UINT vendor, bool pure) {
       Candidate candidate{.texture = texture, .generation = 10 + frame, .reversed = Reversed(frame)};
       if (frame == 3) candidate.generation = 0;
       if (frame == 6) candidate.min_depth = .25f;
-      auto depth = source.Depth().Convert(d, relay, plane, candidate, frame >= 4, __bridge_depth_sm3_ps);
+      if (frame >= SNAPSHOT) {
+        candidate.snapshot_ticket = frame == STALE ? ticket - 1 : ticket;
+        if (frame != LIVE) candidate.texture.Reset();
+      }
+      auto depth = source.Depth().Convert(d, relay, plane, candidate, FullPrecision(frame), __bridge_depth_sm3_ps);
+      if (frame >= SNAPSHOT) {
+        candidate.texture.Reset();
+        candidate.snapshot_ticket = ticket;
+        CHECK(!source.Depth().Convert(d, relay, plane, candidate, FullPrecision(frame), __bridge_depth_sm3_ps).texture);
+      }
       HR(source.Depth().Error());
       CHECK((depth.texture != nullptr) == WithDepth(frame));
       depth.route_generation = ROUTE;
@@ -319,7 +353,7 @@ void Native(UINT vendor, bool pure) {
     if (frame != 1) source.FinishPresent(&sink);
     CHECK(sink.posted == (frame == 1 ? 0 : frame));
   }
-  CHECK(source.GetStatus().depth_captured == 4 && source.GetStatus().delayed == 1);
+  CHECK(source.GetStatus().depth_captured == 9 && source.GetStatus().delayed == 1);
   source.Reset();
   if (pure) {
     HR(device->SetTexture(0, nullptr));
@@ -334,8 +368,9 @@ void Native(UINT vendor, bool pure) {
   texture.Reset();
   event.Reset();
   HR(device->ResetEx(&pp, nullptr));
-  std::puts(pure ? "PASS NATIVE_GPU DX9Ex PURE R16F/R32F paired=4 stream=ok texture=ok scissor=ok draw=ok reset=ok"
-                 : "PASS NATIVE_GPU DX9Ex R16F/R32F deferred=1 paired=4 color_only=2 state=ok reset=ok");
+  std::puts(pure ? "PASS NATIVE_GPU DX9Ex PURE R16F/R32F paired=9 stream=ok texture=ok scissor=ok draw=ok reset=ok"
+                 : "PASS NATIVE_GPU DX9Ex R16F/R32F deferred=1 paired=9 color_only=4 state=ok reset=ok");
+  std::puts("PASS NATIVE_GPU DX9Ex pre-clear paired=4 stale=ignored dropped=ignored live=preferred");
 }
 }  // namespace
 

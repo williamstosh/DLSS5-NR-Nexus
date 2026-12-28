@@ -319,7 +319,7 @@ inline bool ValidMotion(const Route& route, const SceneFrame& scene) noexcept {
 
 // An absent or malformed optional guide must not disqualify valid color.
 inline bool ValidDepth(const Route& route, const DepthFrame& depth, bool decoded = false) noexcept {
-  if (!SourceDepthApi(route.api) || (route.api != Api::D3D11 && depth.before_clear)
+  if (!SourceDepthApi(route.api) || (depth.before_clear && route.api != Api::D3D11 && route.api != Api::D3D9)
       || (!route.depth_enabled && !(route.api == Api::D3D11 && decoded)) || !ValidSceneHandle(route, depth.texture)
       || !depth.resource_generation || depth.reversed > 1 || depth.before_clear > 1 || depth.reserved
       || (depth.format != DXGI_FORMAT_R16_FLOAT && depth.format != DXGI_FORMAT_R32_FLOAT)) return false;
