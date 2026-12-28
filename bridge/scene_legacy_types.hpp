@@ -30,6 +30,7 @@ struct Frame {
   SceneProjection camera;
   std::array<float, 2> jitter{};  // UV in the active source view
   bool jitter_known = false, raster_shifted = false;
+  bool linked_depth = false;
   uint32_t width = 0, height = 0;
   uint64_t reference = 0;
 };

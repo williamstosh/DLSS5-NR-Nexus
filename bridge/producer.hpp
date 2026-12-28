@@ -62,7 +62,11 @@ class Producer {
   std::shared_ptr<DepthSend11> depth11_;
   using RecordDepth = DepthFrame (*)(std::shared_ptr<DepthSend11>&, const Channel&, uint32_t,
                                      ID3D11Device*, ID3D11DeviceContext*, const legacy::Relay11&, DepthDemand) noexcept;
+  using RecordMotion = bool (*)(std::shared_ptr<DepthSend11>&, ID3D11DeviceContext*, ID3D11Texture2D*,
+                                const legacy::Image&, ID3D11Texture2D*) noexcept;
   RecordDepth legacy_depth_ = nullptr;
+  RecordMotion legacy_motion_ = nullptr;
+  bool legacy_full_depth_ = false;
   scene_feed::engine::Cache motion_engine_;
   uintptr_t screen_owner_ = 0;
   SceneLens screen_lens_;
@@ -309,7 +313,11 @@ class Producer {
 
  public:
   Producer() = default;
-  void SetLegacyDepth(RecordDepth record) noexcept { legacy_depth_ = record; }
+  void SetLegacyRecorders(RecordDepth depth, RecordMotion motion, bool full_depth) noexcept {
+    legacy_full_depth_ = full_depth;
+    legacy_depth_ = depth;
+    legacy_motion_ = motion;
+  }
   Producer(const Producer&) = delete;
   Producer& operator=(const Producer&) = delete;
   ~Producer() { Reset(); }
@@ -406,7 +414,7 @@ class Producer {
   DepthDemand RequestedDepth() const noexcept {
     if (!channel_) return DepthDemand::NONE;
     const auto request = channel_->session->RequestedDepth();
-    return request == DepthDemand::AUTO && normalized_.FullPrecision() ? DepthDemand::FLOAT32 : request;
+    return request == DepthDemand::AUTO && (legacy_full_depth_ || normalized_.FullPrecision()) ? DepthDemand::FLOAT32 : request;
   }
   uint64_t CurrentSequence() const noexcept { return current_.sequence; }
   bool RequestedMotion() const noexcept {
@@ -513,35 +521,47 @@ class Producer {
     const auto& captured = history_[delayed_depth.sequence % history_.size()].frame;
     const bool same_frame = !source_qpc || (delayed_depth.sequence && captured.sequence == delayed_depth.sequence
         && captured.source_qpc == source_qpc && delayed_depth.generation == route_.generation);
+    const auto demand = RequestedDepth();
+    const bool has_scene = same_frame && relay && RequestedScene();
+    const bool has_depth = has_scene && relay->depth && demand != DepthDemand::NONE;
+    const auto record_plane = [&] {
+      const auto& region = relay->fields.depth;
+      if (relay->normalized_depth) {
+        depth = normalized_.Copy11(*channel_, target.index, device.Get(), immediate, relay->depth,
+                                   region.format, region.key, region.reversed);
+      } else if (legacy_depth_) {
+        depth = legacy_depth_(depth11_, *channel_, target.index, device.Get(), immediate, *relay, demand);
+        if (depth.texture && region.width && region.height) {
+          scene.has_depth = 1;
+          scene.width = region.width;
+          scene.height = region.height;
+        }
+      }
+    };
+    // Prefer a depth read traced back from this output over an unlinked
+    // geometry attachment. Use the other source when either export fails.
+    const bool linked = has_depth && relay->fields.linked_depth;
+    if (linked) record_plane();
     if constexpr (!std::is_same_v<WriteDepth, std::nullptr_t>) {
-      if (const auto demand = RequestedDepth(); same_frame && (depth11_ || demand != DepthDemand::NONE || RequestedMotion())) {
+      if (!depth.texture && same_frame && (depth11_ || demand != DepthDemand::NONE || RequestedMotion())) {
         depth = write_depth(depth11_, *channel_, target.index, device.Get(), demand, scene);
       }
     }
-    if (same_frame && relay && RequestedScene()) {
+    if (!linked && has_depth && !depth.texture) record_plane();
+    if (has_scene) {
       const auto& fields = relay->fields;
       const auto& image = fields.motion;
       if (relay->motion && RequestedMotion() && MotionFormat(image.format)) {
         auto& planes = motion_planes_[MotionFormatIndex(image.format)];
         const auto sequence = source_qpc ? delayed_depth.sequence : current_.sequence;
         motion = planes.CopyMotion11(*channel_, target.index, device.Get(), immediate, relay->motion, image,
-                                     fields.reference ? fields.reference : sequence - 1);
+                                     fields.reference ? fields.reference : sequence - 1,
+                                     motion_planes_[MotionFormatIndex(DXGI_FORMAT_R16G16_FLOAT)],
+                                     [&](ID3D11Texture2D* output) {
+                                       return legacy_motion_ && legacy_motion_(depth11_, immediate, relay->motion, image, output);
+                                     });
       }
       if (relay->before_ui) before_ui = relay->before_ui;
-      if (const auto demand = RequestedDepth(); relay->depth && !depth.texture && demand != DepthDemand::NONE) {
-        const auto& region = fields.depth;
-        if (relay->normalized_depth) {
-          depth = normalized_.Copy11(*channel_, target.index, device.Get(), immediate, relay->depth,
-                                     region.format, region.key, region.reversed);
-        } else if (legacy_depth_) {
-          depth = legacy_depth_(depth11_, *channel_, target.index, device.Get(), immediate, *relay, demand);
-          if (depth.texture && region.width && region.height) {
-            scene.has_depth = 1;
-            scene.width = region.width;
-            scene.height = region.height;
-          }
-        }
-      }
       if (!depth.camera) depth.camera = fields.camera;
       ApplyPhase(fields, route_, scene);
     }
@@ -573,8 +593,16 @@ class Producer {
                                       : DepthTicket{relay.generation, relay.sequence};
     return Submit11(immediate, color, source_qpc, [&](auto&, const Channel& channel, uint32_t index,
                                                       ID3D11Device* device, DepthDemand demand, SceneFrame&) -> DepthFrame {
-      if (!paired || demand == DepthDemand::NONE || (demand == DepthDemand::FLOAT32 && depth.format != DXGI_FORMAT_R32_FLOAT)) return {};
-      auto frame = normalized_.Copy11(channel, index, device, immediate, depth.texture, depth.format, depth.generation, depth.reversed);
+      if (!paired || demand == DepthDemand::NONE) return {};
+      // The delayed INTZ result and a graph-selected float surface must
+      // share one handle per slot, including across a precision upgrade.
+      legacy::Relay11 converted;
+      converted.depth = depth.texture;
+      converted.normalized_depth = true;
+      converted.fields.depth = {.key = depth.generation, .format = depth.format, .reversed = depth.reversed};
+      auto frame = legacy_depth_ ? legacy_depth_(depth11_, channel, index, device, immediate, converted, demand)
+                                 : normalized_.Copy11(channel, index, device, immediate, depth.texture, depth.format,
+                                                      depth.generation, depth.reversed);
       if (frame.texture && depth.camera) frame.camera = SceneProjection::From(*depth.camera);
       if (frame.texture) frame.before_clear = depth.before_clear;
       return frame;

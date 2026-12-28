@@ -33,6 +33,7 @@ class ScenePlaneExports {
   uint64_t generation_ = 0;
   ULONGLONG retry_at_ = 0;
   bool full_ = false;
+  bool compact_motion_ = false;
 
   Plane* Prepare(const Channel& channel, uint32_t slot, DXGI_FORMAT format,
                  ID3D11Device* device11, ID3D12Device* device12) noexcept {
@@ -59,9 +60,17 @@ class ScenePlaneExports {
       if (SUCCEEDED(hr)) hr = device12->CreateSharedHandle(next.texture12.Get(), nullptr, GENERIC_ALL, nullptr, &handle);
     } else if (device11) {
       const D3D11_TEXTURE2D_DESC desc{.Width = route.width, .Height = route.height, .MipLevels = 1, .ArraySize = 1,
-          .Format = format, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+          .Format = format, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+          .BindFlags = D3D11_BIND_SHADER_RESOURCE | (format == DXGI_FORMAT_R16G16_FLOAT ? D3D11_BIND_RENDER_TARGET : 0u),
           .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
       hr = device11->CreateTexture2D(&desc, nullptr, &next.texture11);
+      // Some devices support R32G32_FLOAT on the source relay but not
+      // with SHARED_NTHANDLE. Keep using the same RG16 slot as direct
+      // half-float input so a format change never rebinds a live handle.
+      if (format == DXGI_FORMAT_R32G32_FLOAT && (hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED)) {
+        compact_motion_ = true;
+        return nullptr;
+      }
       Microsoft::WRL::ComPtr<IDXGIResource1> resource;
       if (SUCCEEDED(hr)) hr = next.texture11.As(&resource);
       if (SUCCEEDED(hr)) hr = resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
@@ -121,7 +130,8 @@ class ScenePlaneExports {
   // expose the original typeless allocation and a typed shader view.
   MotionCandidate CopyMotion11(const Channel& channel, uint32_t slot, ID3D11Device* device,
                                ID3D11DeviceContext* immediate, ID3D11Texture2D* texture,
-                               const legacy::Image& image, uint64_t reference) noexcept {
+                               const legacy::Image& image, uint64_t reference,
+                               ScenePlaneExports& half, const auto& convert) noexcept {
     if (!texture || !MotionFormat(image.format)) return {};
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
@@ -137,11 +147,16 @@ class ScenePlaneExports {
           ? DXGI_FORMAT_R16G16B16A16_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS;
       if (desc.Format != storage) return {};
     }
-    auto* plane = Prepare(channel, slot, image.format, device, nullptr);
-    if (!plane) return {};
-    const D3D11_BOX region{image.x, image.y, 0, image.x + image.width, image.y + image.height, 1};
-    immediate->CopySubresourceRegion(plane->texture11.Get(), 0, 0, 0, 0, texture, image.subresource, &region);
-    return {plane->recipient, image.key, reference, image.width, image.height, image.format};
+    auto* plane = compact_motion_ ? nullptr : Prepare(channel, slot, image.format, device, nullptr);
+    if (compact_motion_) {
+      plane = half.Prepare(channel, slot, DXGI_FORMAT_R16G16_FLOAT, device, nullptr);
+      if (!plane || !convert(plane->texture11.Get())) return {};
+    } else {
+      if (!plane) return {};
+      const D3D11_BOX region{image.x, image.y, 0, image.x + image.width, image.y + image.height, 1};
+      immediate->CopySubresourceRegion(plane->texture11.Get(), 0, 0, 0, 0, texture, image.subresource, &region);
+    }
+    return {plane->recipient, image.key, reference, image.width, image.height, plane->format};
   }
 
   DepthFrame Frame12(uint32_t slot, uint64_t source_generation, bool reversed,

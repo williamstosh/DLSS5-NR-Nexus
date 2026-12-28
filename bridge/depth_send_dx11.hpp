@@ -16,6 +16,7 @@
 #include "depth_sm4.hpp"
 #include "depth_source_dx11.hpp"
 #include "launcher.hpp"
+#include "scene_legacy_motion.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
@@ -29,6 +30,7 @@ class DepthSend11 {
 
   DepthConvert11 convert_;
   DepthSm4 sm4_;
+  legacy::MotionCopy11 motion_copy_;
   depth11::PlaneGeneration generation_;
   std::array<Plane, SLOT_COUNT> planes_, motion_;
   bool normalized_ = false;
@@ -132,12 +134,19 @@ class DepthSend11 {
   }
 
   DepthFrame RecordNormalized(const Channel& channel, uint32_t index, ID3D11Device* device, ID3D11DeviceContext* context,
-                              ID3D11Texture2D* depth, uint64_t source_generation) noexcept {
-    if (!source_generation || !Fits(channel, index, device, context, depth, DXGI_FORMAT_R32_FLOAT)) return {};
-    UpgradeDepth();
+                              ID3D11Texture2D* depth, uint64_t source_generation,
+                              DXGI_FORMAT format = DXGI_FORMAT_R32_FLOAT) noexcept {
+    if (!source_generation || !Fits(channel, index, device, context, depth, format)) return {};
+    if (format == DXGI_FORMAT_R32_FLOAT) UpgradeDepth();
     auto& plane = planes_[index];
-    if (!plane.texture && FAILED(Allocate(channel, plane, device, 2))) return {};
-    context->CopySubresourceRegion(plane.texture.Get(), 0, 0, 0, 0, depth, 0, nullptr);
+    if (!plane.texture && FAILED(Allocate(channel, plane, device, format == DXGI_FORMAT_R32_FLOAT ? 2 : 1))) return {};
+    if (format_ == format) {
+      context->CopySubresourceRegion(plane.texture.Get(), 0, 0, 0, 0, depth, 0, nullptr);
+    } else {
+      // A full-precision plane may already have replaced a half-precision
+      // one while a D3D9Ex color ticket was in flight. D is already reverse Z.
+      if (FAILED(sm4_.Record(context, depth, true, plane.texture.Get()))) return {};
+    }
     UpdateGeneration({.generation = source_generation}, true);
     return {.texture = plane.recipient, .resource_generation = generation_.epoch, .format = format_, .reversed = 1};
   }
@@ -153,19 +162,34 @@ class DepthSend11 {
     return DepthConvert11::SnapshotBeforeClear(immediate, depth, reusable);
   }
 
+  static bool Acquire(std::shared_ptr<DepthSend11>& writer) noexcept {
+    if (writer) return true;
+    try {
+      writer = std::make_shared<DepthSend11>();
+      return true;
+    } catch (const std::bad_alloc&) {
+      return false;
+    }
+  }
+
+  static bool ConvertMotion(std::shared_ptr<DepthSend11>& writer, ID3D11DeviceContext* context,
+                            ID3D11Texture2D* texture, const legacy::Image& image, ID3D11Texture2D* target) noexcept {
+    return Acquire(writer) && writer->motion_copy_.Record(context, texture, image, target);
+  }
+
   // The source capture already owns the selected subresource and the
   // color relay's completion point. Render the active D into this slot.
   static DepthFrame RecordLegacy(std::shared_ptr<DepthSend11>& writer, const Channel& channel, uint32_t index,
                                  ID3D11Device* device, ID3D11DeviceContext* context, const legacy::Relay11& relay,
                                  DepthDemand demand) noexcept {
-    if (!writer) {
-      try {
-        writer = std::make_shared<DepthSend11>();
-      } catch (const std::bad_alloc&) {
-        return {};
-      }
-    }
+    if (!Acquire(writer)) return {};
     const auto& image = relay.fields.depth;
+    if (relay.normalized_depth) {
+      if (demand == DepthDemand::FLOAT32) writer->UpgradeDepth();
+      auto frame = writer->RecordNormalized(channel, index, device, context, relay.depth, image.key, image.format);
+      frame.reversed = image.reversed;
+      return frame;
+    }
     const depth11::Candidate source{
         .texture = relay.depth, .generation = image.key, .reversed = image.reversed};
     return writer->Record(channel, index, device, context, source, demand == DepthDemand::FLOAT32 ? 2 : 1, demand, image);
@@ -180,6 +204,7 @@ class DepthSend11 {
     if (now - idle_since_ >= 1000) {
       convert_.Reset();
       sm4_.Reset();
+      motion_copy_.Reset();
       idle_since_ = UINT64_MAX;
     }
   }
