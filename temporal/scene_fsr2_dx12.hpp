@@ -10,6 +10,9 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
+#include <cstring>
+#include <utility>
 #include <initializer_list>
 #include <optional>
 #include <span>
@@ -26,6 +29,22 @@ namespace policy = ::scene_feed::live_policy;
 inline constexpr bool CpuUploadHeap(D3D12_HEAP_TYPE type) noexcept {
   constexpr auto GPU_UPLOAD = static_cast<D3D12_HEAP_TYPE>(5);
   return type == D3D12_HEAP_TYPE_UPLOAD || type == GPU_UPLOAD;
+}
+
+inline size_t ReadCpuUpload(ID3D12Resource* buffer, uint64_t offset, uint64_t bytes, std::span<float> values,
+                            uintptr_t* reading = nullptr) {
+  bytes = (std::min<uint64_t>)(bytes, values.size_bytes());
+  if (!buffer || !bytes || offset > SIZE_MAX - bytes) return 0;
+  const D3D12_RANGE range{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + bytes)}, written{};
+  const auto previous = reading ? std::exchange(*reading, reinterpret_cast<uintptr_t>(buffer)) : 0;
+  void* mapped = nullptr;
+  const bool success = SUCCEEDED(buffer->Map(0, &range, &mapped));
+  if (success) {
+    if (mapped) std::memcpy(values.data(), static_cast<const std::byte*>(mapped) + range.Begin, static_cast<size_t>(bytes));
+    buffer->Unmap(0, &written);
+  }
+  if (reading) *reading = previous;
+  return success && mapped ? static_cast<size_t>(bytes / sizeof(float)) : 0;
 }
 
 struct Binding {

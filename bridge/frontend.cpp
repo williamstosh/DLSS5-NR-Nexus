@@ -849,12 +849,12 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                 scene.jitter_known = 1;
                 scene.jitter_u = candidate.jitter[0];
                 scene.jitter_v = candidate.jitter[1];
-                scene.width = candidate.width ? candidate.width : channel.session->route.width;
-                scene.height = candidate.height ? candidate.height : channel.session->route.height;
+                scene.width = candidate.jitter_width ? candidate.jitter_width : (candidate.width ? candidate.width : channel.session->route.width);
+                scene.height = candidate.jitter_height ? candidate.jitter_height : (candidate.height ? candidate.height : channel.session->route.height);
               }
-              if (candidate.camera && candidate.direction_known) {
+              if (candidate.camera && candidate.camera_direction_known) {
                 facts.camera_direction_known = true;
-                facts.camera_reversed = candidate.reversed;
+                facts.camera_reversed = candidate.camera_reversed;
               }
               const bool copy_depth = demand != bridge::DepthDemand::NONE && (candidate || candidate.other_depth.texture);
               const bool copy_motion = sink.RequestedMotion() && (candidate.motion || candidate.other_motion.texture);

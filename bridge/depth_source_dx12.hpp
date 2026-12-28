@@ -37,9 +37,11 @@ struct Candidate {
   SceneProjection camera;
   std::array<float, 2> jitter{};
   bool jitter_known = false;
+  uint32_t jitter_width = 0, jitter_height = 0;
   // A submitted projection describes neither motion encoding nor a game
   // reset. Only an explicit producer may supply these or a frame reference.
   bool jitter_declared = false, jitter_mixed = false, reset = false;
+  bool camera_direction_known = false, camera_reversed = false;
   uint64_t reference = 0;
 
   // Raw candidate for the Carrier color audit. Test this pointer separately
@@ -81,6 +83,7 @@ inline bool Reset() noexcept {
   owner = {};
   window = {};
   source::observer.Clear();
+  embedded12::Reset();
   return Remove();
 }
 
@@ -95,9 +98,11 @@ inline void Begin(std::span<const uintptr_t> buffers) {
       {.epoch = window.route, .sequence = window.sequence}, *window.candidate, window.generation, buffers);
   capture_roots.store(watched && window.camera, std::memory_order_release);
   recording = window.token != 0;
+  if (recording && Dispatch::entry.slot.installed_address && CopyResource::entry.slot.installed_address
+      && (window.depth || window.motion || window.camera)) embedded12::Begin(static_cast<uintptr_t>(owner.queue));
 }
 
-inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t displayed) {
+inline Candidate SealObserved(std::unique_lock<std::recursive_mutex>& guard, uintptr_t displayed) {
   capture_velocity.store(false, std::memory_order_release);
   capture_roots.store(false, std::memory_order_release);
   recording = false;
@@ -215,7 +220,78 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
   return result;
 }
 
+inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t displayed) {
+  auto result = SealObserved(guard, displayed);
+  result.camera_direction_known = result.camera && result.direction_known;
+  result.camera_reversed = result.reversed;
+  const auto identified = embedded12::Seal(displayed, window.sequence);
+  if (!identified) return result;
+  const auto& match = identified->fields;
+  // A recognized FSR dispatch provides a separate scene-data candidate
+  // even when no DSV/RTV draw produced a candidate for this frame.
+  if (window.motion && match.motion.resource && MotionFormat(match.motion.format)) {
+    const auto& plane = match.motion;
+    if (result.motion && result.motion.Get() != plane.resource) {
+      result.other_motion = {.texture = result.motion, .state = result.motion_state,
+                             .format = result.motion_format, .width = result.motion_width, .height = result.motion_height,
+                             .key = result.motion_key, .x = result.motion_x, .y = result.motion_y};
+    }
+    const bool same_motion = result.motion.Get() == plane.resource;
+    result.motion = plane.resource;
+    result.motion_state = plane.state;
+    result.motion_format = plane.format;
+    result.motion_width = plane.width;
+    result.motion_height = plane.height;
+    if (!same_motion || !result.motion_key) result.motion_key = plane.allocation | (uint64_t{1} << 63);
+    result.motion_x = result.motion_y = 0;
+  }
+  if (window.depth && match.depth.resource && ReadDepth12(match.depth.resource->GetDesc(), match.depth.format)) {
+    const auto& plane = match.depth;
+    // Preserve the independently observed camera and its direction. Only
+    // replace a different scene plane as an alternate when that camera owns D.
+    if (result.camera && result.texture && result.texture.Get() != plane.resource) {
+      result.other_depth = {.texture = plane.resource, .state = plane.state, .format = plane.format,
+                            .width = plane.width, .height = plane.height, .key = plane.allocation | (uint64_t{1} << 63),
+                            .reversed = match.reversed.value_or(false), .direction_known = match.reversed.has_value()};
+    } else {
+      if (result.texture && result.texture.Get() != plane.resource) {
+        result.other_depth = {.texture = result.texture, .state = result.state, .format = result.format,
+                              .width = result.width, .height = result.height, .key = result.generation,
+                              .reversed = result.reversed, .direction_known = result.direction_known,
+                              .x = result.x, .y = result.y};
+      }
+      const bool same_depth = result.texture.Get() == plane.resource;
+      result.texture = plane.resource;
+      result.state = plane.state;
+      result.format = plane.format;
+      if (!same_depth || !result.generation) result.generation = plane.allocation | (uint64_t{1} << 63);
+      result.width = plane.width;
+      result.height = plane.height;
+      result.x = result.y = 0;
+      if (!same_depth) result.direction_known = false;
+      if (match.reversed) {
+        result.reversed = *match.reversed;
+        result.direction_known = true;
+      }
+    }
+  }
+  result.jitter_width = match.numbers.renderWidth;
+  result.jitter_height = match.numbers.renderHeight;
+  result.jitter = {match.numbers.jitterX / result.jitter_width, match.numbers.jitterY / result.jitter_height};
+  result.jitter_known = true;
+  // An FSR jitter constant is directly declared in the game's raster
+  // convention. Its motion-cancellation flag is not the protocol's
+  // mixed-raster indicator; the existing motion audit decodes raw vectors.
+  result.jitter_declared = true;
+  result.reset = identified->reset;
+  if ((result.motion || result.texture || result.other_depth.texture) && !result.submission.owns_lock()) {
+    result.submission = std::move(guard);
+  }
+  return result;
+}
+
 inline void DestroyDevice(api::device* device) noexcept {
+  embedded12::DestroyDevice(device);
   const std::lock_guard guard(order);
   if (owner.device && owner.device == device->get_native()) Reset();
 }
@@ -227,11 +303,13 @@ inline void DestroyQueue(api::command_queue* queue) noexcept {
 
 inline void ResetList(api::command_list* list) noexcept {
   if (any_predication.load(std::memory_order_acquire)) Predicate(reinterpret_cast<List*>(static_cast<uintptr_t>(list->get_native())), false);
+  embedded12::ResetList(list);
   events::OnResetList(list);
 }
 
 inline void DestroyList(api::command_list* list) noexcept {
   if (any_predication.load(std::memory_order_acquire)) Predicate(reinterpret_cast<List*>(static_cast<uintptr_t>(list->get_native())), false);
+  embedded12::ResetList(list);
   events::OnDestroyList(list);
 }
 
@@ -319,6 +397,19 @@ inline void Observe(bool enabled) {
   } else {                                                                                \
     reshade::unregister_event<reshade::addon_event::event>(&callback);                     \
   }
+  NR_BRIDGE_DEPTH_EVENT(init_resource, embedded12::InitResource)
+  NR_BRIDGE_DEPTH_EVENT(destroy_resource, embedded12::DestroyResource)
+  NR_BRIDGE_DEPTH_EVENT(init_pipeline_layout, embedded12::InitLayout)
+  NR_BRIDGE_DEPTH_EVENT(destroy_pipeline_layout, embedded12::DestroyLayout)
+  NR_BRIDGE_DEPTH_EVENT(init_pipeline, embedded12::InitPipeline)
+  NR_BRIDGE_DEPTH_EVENT(destroy_pipeline, embedded12::DestroyPipeline)
+  NR_BRIDGE_DEPTH_EVENT(update_descriptor_tables, embedded12::Update)
+  NR_BRIDGE_DEPTH_EVENT(copy_descriptor_tables, embedded12::CopyDescriptors)
+  NR_BRIDGE_DEPTH_EVENT(bind_pipeline, embedded12::BindPipeline)
+  NR_BRIDGE_DEPTH_EVENT(bind_render_targets_and_depth_stencil, embedded12::RenderTargets)
+  NR_BRIDGE_DEPTH_EVENT(bind_descriptor_tables, embedded12::Tables)
+  NR_BRIDGE_DEPTH_EVENT(push_descriptors, embedded12::RootCBV)
+  NR_BRIDGE_DEPTH_EVENT(push_constants, embedded12::Constants)
   NR_BRIDGE_DEPTH_EVENT(destroy_device, DestroyDevice)
   NR_BRIDGE_DEPTH_EVENT(destroy_command_queue, DestroyQueue)
   NR_BRIDGE_DEPTH_EVENT(init_command_list, events::OnInitList)
@@ -359,6 +450,7 @@ inline void InitDevice() {
 
 inline void Shutdown() {
   detail::Observe(false);
+  embedded12::Shutdown();
   const std::lock_guard guard(detail::order);
   if (detail::Reset() && !detail::calls.load(std::memory_order_acquire) && detail::lease) {
     FreeLibrary(std::exchange(detail::lease, nullptr));

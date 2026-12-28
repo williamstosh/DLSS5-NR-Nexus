@@ -84,6 +84,7 @@ and [unified SR handoff](sr/scene_dx12.hpp) adapt MFG Unlocker [#267](https://gi
 from the pinned [pass reader](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d12.cpp#L4221-L4484)
 and [BuiltUpscaler implementation](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d12.cpp#L5379-L5638).
 The original ReadFsr2 parser in [live_policy.h](third_party/mfg-unlocker/source/native/scene_feed/live_policy.h) supplies the render dimensions, jitter and vector scale.
+The [DX12 Bridge source adapter](bridge/scene_fsr2_source_dx12.hpp) reuses the same BuiltUpscaler, shader binding declarations and CPU upload-range reader; its [submitted receipt](temporal/scene_fsr2_receipt_dx12.hpp) associates the unmodified game pass with the actual source back buffer and retains the observed resource states for transport. It does not take over the game SR pass.
 Nexus also normalizes a vector-aligned layout and reads depth direction and frame metadata using the published
 [FSR 2.0.1](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/blob/v2.0.1/src/ffx-fsr2-api/ffx_fsr2_private.h#L22-L46)
 and [2.2.1](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/blob/v2.2.1/src/ffx-fsr2-api/ffx_fsr2_private.h#L22-L46)

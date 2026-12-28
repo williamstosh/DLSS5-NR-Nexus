@@ -303,19 +303,7 @@ struct Source {
 
   // Also used by the DEV census, which already has the CBV's resource.
   static size_t ReadUpload(ID3D12Resource* buffer, uint64_t offset, uint64_t size, std::span<float> values) {
-    size = (std::min<uint64_t>)(size, values.size_bytes());
-    if (!buffer || !size || offset > SIZE_MAX - size) return 0;
-    const D3D12_RANGE range{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + size)}, written{};
-    auto& reading = temporal_backend::standalone_camera_source::reading_upload;
-    const auto previous = std::exchange(reading, reinterpret_cast<uintptr_t>(buffer));
-    void* mapped = nullptr;
-    const bool success = SUCCEEDED(buffer->Map(0, &range, &mapped));
-    if (success) {
-      if (mapped) std::memcpy(values.data(), static_cast<const std::byte*>(mapped) + range.Begin, static_cast<size_t>(size));
-      buffer->Unmap(0, &written);
-    }
-    reading = previous;
-    return success && mapped ? static_cast<size_t>(size / sizeof(float)) : 0;
+    return chain::ReadCpuUpload(buffer, offset, size, values, &temporal_backend::standalone_camera_source::reading_upload);
   }
 };
 

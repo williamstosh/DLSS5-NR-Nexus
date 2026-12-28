@@ -14,7 +14,7 @@
 #include <span>
 #include <stdexcept>
 
-#include "../temporal/scene_fsr2_dx12.hpp"
+#include "../temporal/scene_fsr2_receipt_dx12.hpp"
 #include "../temporal/scene_taa_dx12.hpp"
 
 namespace {
@@ -408,12 +408,56 @@ void CheckDeferredPhase() {
   Check(!history.Predict(current), "a changed periodic signal kept its prediction");
 }
 
+void CheckSubmittedReceipt() {
+  Recording fixture;
+  const auto display = fixture.Id(10);
+  const auto other = fixture.Id(11);
+  fsr::Receipt receipt;
+  const fsr::Match match{.color = fixture.color, .depth = fixture.depth, .motion = fixture.vectors,
+                         .accumulated = fixture.accumulated, .output = fixture.output};
+  receipt.Apply({.kind = fsr::Operation::TRANSITION, .resource = fixture.depth.resource,
+                 .state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE});
+  receipt.Apply({.kind = fsr::Operation::MATCH, .match = std::make_shared<fsr::Match>(match)});
+  Check(receipt.picture != display, "RCAS recorded output is not yet the displayed image");
+  Check(receipt.depth_state_known && !receipt.motion_state_known, "field states must follow actual submitted transitions");
+  receipt.Apply({.kind = fsr::Operation::COPY, .resource = display, .source = fixture.output.resource});
+  receipt.Apply({.kind = fsr::Operation::TRANSITION, .resource = fixture.vectors.resource,
+                 .state = D3D12_RESOURCE_STATE_RENDER_TARGET});
+  Check(receipt.picture == display && receipt.motion_state_known
+            && receipt.match.motion.state == D3D12_RESOURCE_STATE_RENDER_TARGET,
+        "submitted copy and final source state");
+  receipt.Apply({.kind = fsr::Operation::UNKNOWN_STATE, .resource = fixture.depth.resource});
+  Check(!receipt.depth_state_known && receipt.match.depth.resource, "unknown enhanced layout is not a content overwrite");
+  receipt.Apply({.kind = fsr::Operation::TRANSITION, .resource = fixture.depth.resource,
+                 .state = D3D12_RESOURCE_STATE_DEPTH_WRITE});
+  Check(receipt.depth_state_known && receipt.match.depth.state == D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        "later actual layout recovers the same field");
+  receipt.Apply({.kind = fsr::Operation::DRAW, .resource = display});
+  Check(receipt.picture == display, "overlay does not discard established base picture lineage");
+  receipt.Apply({.resource = fixture.vectors.resource});
+  Check(!receipt.match.motion.resource && receipt.match.depth.resource, "post-FSR overwrite only drops the affected plane");
+  receipt.Apply({.kind = fsr::Operation::COPY, .resource = display, .source = other});
+  Check(!receipt.picture, "replacement by unrelated output invalidates association");
+  fsr::SubmittedClock clock;
+  fsr::Constants values;
+  values.frame_index = 5;
+  Check(!clock.Advance(values, 100), "first observation is not a game reset");
+  values.frame_index = 6;
+  Check(!clock.Advance(values, 101), "consecutive FSR frames");
+  values.frame_index = 10;
+  Check(!clock.Advance(values, 105), "an observation gap is not a reset");
+  values.frame_index = 0;
+  Check(clock.Advance(values, 106), "explicit FSR counter reset");
+  values.frame_index = 3;
+  Check(clock.Advance(values, 107), "continuous app sequence with FSR time discontinuity");
+}
 }  // namespace
 
 int main() try {
   CheckRecognition();
   CheckTemporalPath();
   CheckDeferredPhase();
+  CheckSubmittedReceipt();
   std::puts("NR_RELEASE_PARITY scene-fsr2-dx12 recognition layouts=20,21,custom viewport=dynamic history=1 overwrite=1 recovery=1");
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::puts("PASS scene-fsr2-dx12 dev=1");

@@ -15,6 +15,7 @@
 #include <utils/vtable.hpp>
 
 #include "../temporal/standalone_camera_events.hpp"
+#include "scene_fsr2_source_dx12.hpp"
 
 namespace renodx::addons::dlss5::bridge::depth12::detail {
 
@@ -114,20 +115,72 @@ struct Command {
     const Call call;
     entry.Original()(list, args...);
     const bool velocity = capture_velocity.load(std::memory_order_acquire);
-    if (!velocity && !source::observer.DepthArmed()) return;
+    if (!velocity && !source::observer.DepthArmed() && !embedded12::active.load(std::memory_order_acquire)) return;
     [[maybe_unused]] const auto values = std::tie(args...);
     if constexpr (Index == 12 || Index == 13) {
       source::NativeDepthDraw(list, std::get<0>(values), std::get<1>(values), Unpredicated(list), velocity);
+      if (std::get<0>(values) && std::get<1>(values) && Unpredicated(list)) events::Observe([&] { embedded12::Draw(list); });
+    } else if constexpr (Index == 14) {
+      if (Unpredicated(list)) events::Observe([&] { embedded12::Dispatch(list, args...); });
+    } else if constexpr (Index == 16) {
+      if (Unpredicated(list)) {
+        const auto* dest = std::get<0>(values);
+        const auto* src = std::get<4>(values);
+        const auto* box = std::get<5>(values);
+        if (dest && dest->pResource && dest->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+          bool whole = src && src->pResource && src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+              && src->SubresourceIndex == 0 && dest->SubresourceIndex == 0 && !std::get<1>(values)
+              && !std::get<2>(values) && !std::get<3>(values);
+          if (whole) {
+            const auto a = src->pResource->GetDesc(), b = dest->pResource->GetDesc();
+            whole = a.Width == b.Width && a.Height == b.Height
+                && (!box || (!box->left && !box->top && !box->front && box->right == a.Width
+                              && box->bottom == a.Height && box->back == 1));
+          }
+          events::Observe([&] { embedded12::Apply(list, {.kind = whole ? embedded12::Operation::COPY : embedded12::Operation::WRITE,
+              .resource = dest->pResource, .source = whole ? src->pResource : nullptr}); });
+        }
+      }
+    } else if constexpr (Index == 17) {
+      if (Unpredicated(list)) {
+        events::Observe([&] { embedded12::Apply(list, {.kind = embedded12::Operation::COPY, .resource = std::get<0>(values),
+                                 .source = std::get<1>(values)}); });
+      }
     } else if constexpr (Index == 26) {
+      for (const auto& barrier : std::span(std::get<1>(values), std::get<0>(values))) {
+        if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY
+            && (barrier.Transition.Subresource == 0 || barrier.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) {
+          events::Observe([&] { embedded12::Apply(list, {.kind = embedded12::Operation::TRANSITION, .resource = barrier.Transition.pResource,
+                                   .state = barrier.Transition.StateAfter}); });
+        } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+          events::Observe([&] { embedded12::Apply(list, {.resource = barrier.Aliasing.pResourceBefore}); });
+        }
+      }
       source::NativeDepthBarriers(list, args..., velocity);
     } else if constexpr (Index == 47) {
       source::NativeDepthClear(list, std::get<0>(values), std::get<1>(values),
                                std::get<2>(values), std::get<4>(values));
+      events::Observe([&] { embedded12::Clear(list, std::get<0>(values)); });
+    } else if constexpr (Index == 48) {
+      events::Observe([&] { embedded12::Clear(list, std::get<0>(values)); });
     } else if constexpr (Index == 51) {
       source::NativeDepthOverwrite(list, std::get<0>(values), velocity);
+      events::Observe([&] { embedded12::Apply(list, {.resource = std::get<0>(values)}); });
     } else if constexpr (Index == 55) {
       Predicate(list, std::get<0>(values) != nullptr);
     } else {
+      const auto groups = std::span(std::get<1>(values), std::get<0>(values));
+      for (const auto& group : groups) {
+        if (group.Type != D3D12_BARRIER_TYPE_TEXTURE || !group.pTextureBarriers) continue;
+        for (const auto& barrier : std::span(group.pTextureBarriers, group.NumBarriers)) {
+          const auto layout = ::scene_feed::order::Layout::Read(barrier);
+          if (!::scene_feed::order::IncludesBase(layout.range)) continue;
+          // A field in an enhanced layout cannot be handed to the existing
+          // legacy-state copy unless a later legacy transition re-establishes it.
+          events::Observe([&] { embedded12::Apply(list, {.kind = layout.discard ? embedded12::Operation::WRITE
+              : embedded12::Operation::UNKNOWN_STATE, .resource = barrier.pResource}); });
+        }
+      }
       source::NativeDepthLayouts(list, args..., velocity);
     }
   }
@@ -137,8 +190,13 @@ struct Command {
 
 using Draw = Command<12, UINT, UINT, UINT, UINT>;
 using Indexed = Command<13, UINT, UINT, UINT, INT, UINT>;
+using Dispatch = Command<14, UINT, UINT, UINT>;
+using NativeCopyTexture = Command<16, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+                             const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*>;
+using CopyResource = Command<17, ID3D12Resource*, ID3D12Resource*>;
 using Barriers = Command<26, UINT, const D3D12_RESOURCE_BARRIER*>;
 using Clear = Command<47, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, FLOAT, UINT8, UINT, const D3D12_RECT*>;
+using NativeClearColor = Command<48, D3D12_CPU_DESCRIPTOR_HANDLE, const FLOAT*, UINT, const D3D12_RECT*>;
 using Discard = Command<51, ID3D12Resource*, const D3D12_DISCARD_REGION*>;
 using Predication = Command<55, ID3D12Resource*, UINT64, D3D12_PREDICATION_OP>;
 using Enhanced = Command<80, UINT, const D3D12_BARRIER_GROUP*>;
@@ -161,9 +219,24 @@ inline void STDMETHODCALLTYPE Forward(Queue* queue, UINT count, ID3D12CommandLis
   if (!recording || !count || !lists) return;
   if (reinterpret_cast<uintptr_t>(queue) == owner.queue) {
     for (UINT i = 0; i < count; ++i) {
-      if (!Covered(lists[i])) return source::observer.InvalidateNativeSubmission(owner);
+      if (!Covered(lists[i])) {
+        embedded12::Invalidate();
+        return source::observer.InvalidateNativeSubmission(owner);
+      }
     }
   }
+  bool embedded_covered = true;
+  if (reinterpret_cast<uintptr_t>(queue) == owner.queue) {
+    for (UINT i = 0; i < count; ++i) {
+      if (!Dispatch::entry.Covered(lists[i]) || !CopyResource::entry.Covered(lists[i])
+          || !NativeCopyTexture::entry.Covered(lists[i]) || !NativeClearColor::entry.Covered(lists[i])) {
+        embedded12::Invalidate();
+        embedded_covered = false;
+        break;
+      }
+    }
+  }
+  if (embedded_covered) embedded12::Submit(queue, count, lists);
   source::NativeSubmit(queue, count, lists);
 }
 
@@ -176,6 +249,10 @@ inline bool Remove() noexcept {
   clean &= Discard::entry.Remove();
   clean &= Clear::entry.Remove();
   clean &= Barriers::entry.Remove();
+  clean &= NativeClearColor::entry.Remove();
+  clean &= NativeCopyTexture::entry.Remove();
+  clean &= CopyResource::entry.Remove();
+  clean &= Dispatch::entry.Remove();
   clean &= Indexed::entry.Remove();
   clean &= Draw::entry.Remove();
   predicated.clear();
@@ -196,6 +273,21 @@ inline bool Install(Queue* queue, List* list) noexcept {
     if (Draw::Install(list) && Indexed::Install(list) && Barriers::Install(list) && Clear::Install(list)
         && Discard::Install(list) && Predication::Install(list) && (!enhanced || Enhanced::Install(list))
         && submit.Install(queue, 10, &Forward)) {
+      // Embedded FSR2 adds only a passive observer. A failed optional hook
+      // must not affect the existing draw/velocity observer.
+      try {
+        if (!Dispatch::Install(list) || !CopyResource::Install(list) || !NativeCopyTexture::Install(list) || !NativeClearColor::Install(list)) {
+          NativeClearColor::entry.Remove();
+          NativeCopyTexture::entry.Remove();
+          Dispatch::entry.Remove();
+          CopyResource::entry.Remove();
+        }
+      } catch (...) {
+        NativeClearColor::entry.Remove();
+        NativeCopyTexture::entry.Remove();
+        Dispatch::entry.Remove();
+        CopyResource::entry.Remove();
+      }
       watching.store(true, std::memory_order_release);
       return true;
     }
