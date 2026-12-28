@@ -114,7 +114,9 @@ void CheckMetadata(const Fixture& fixture) {
   Check(!ue4::ReadView(pass, cb, &fields) && !fields.frame.sequence, "missing bytes clear previous fields");
   cb = fixture.resources;
   cb.globals[8] = std::byte{1};
-  Check(!ue4::ReadView(pass, cb, &fields), "integer camera cut");
+  ue4::Fields cut_inputs;
+  Check(!ue4::ReadView(pass, cb, &fields, &cut_inputs) && cut_inputs.game_reset && cut_inputs.frame.sequence == pass.frame.sequence,
+        "integer camera cut invalidates reprojection, not the identified input frame");
   cb = fixture.resources;
   cb.globals[20 * 16] = std::byte{1};
   Check(!ue4::ReadView(pass, cb, &fields), "cropped TAA samples");
@@ -185,6 +187,16 @@ void CheckDispatch(ID3D11DeviceContext* context) {
   Check(vector(1, -.5f, .25f, 2) && vector(2, 0, 0, 2), "dynamic signs and native zero");
   Check(vector(3, 0, 0, 1) && vector(4, 0, 0, 0) && vector(5, .125f, .25f, 1), "sky, invalid and near");
   Check(depth[0] == .25f && depth[1] == .25f && depth[3] == 0 && depth[4] == 0 && depth[5] == 1, "device Z");
+  resources.globals[8] = std::byte{1};
+  fixture.Bind();
+  Check(decoder.Decode(context, pass, resources, &fields, true) && fields.game_reset && fields.discovered_motion
+            && !fields.camera_known && !fields.color && fields.jitter_known && Read<float>(context, fields.depth.Get()) == depth,
+        "a cut without prior CPU history keeps depth and current phase");
+  const auto cut_mask = Read<uint8_t>(context, fields.coverage.Get());
+  Check(cut_mask[0] == 0 && cut_mask[1] == 2 && cut_mask[2] == 2 && cut_mask.back() == 0,
+        "explicit object motion and encoded zero survive; camera pixels stay missing on a cut");
+  resources.globals[8] = std::byte{};
+  fixture.Bind();
   fixture.UseGpuView();
   auto gpu = resources;
   gpu.view.fill(std::byte{0xff});  // No valid CPU bytes. The bound b1 is untouched.

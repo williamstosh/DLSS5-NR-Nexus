@@ -11232,12 +11232,13 @@ inline void RunPresentPath(
       : 1.f;
   target.ordinary_scene_guides = target.ordinary_attempt && output
       && target.domain == present_restore_scope::Domain::FINAL_PRESENT;
-  // The game's Reset rides the first present of its frame only.
+  // Reset belongs to the current game image, not to a generated or repeated present.
+  const int frame_reset = ((new_frame || sl_guides) ? contract.frame_reset : 0) | (aligned && fields->game_reset);
   bridge::OwnedParameters& block = FillPresentBlock(
       &stream, d3d11 ? static_cast<void*>(back11) : back,
       d3d11 ? static_cast<void*>(motion11) : motion,
       d3d11 ? static_cast<void*>(depth11) : depth, contract, back_width, back_height,
-      motion_share, (new_frame || sl_guides) ? contract.frame_reset : 0, neutral_model,
+      motion_share, frame_reset, neutral_model,
       guides != nullptr ? guides->source_handle : nullptr, nullptr, target.ordinary_scene_guides);
   target.workset_key = reinterpret_cast<const ID3D12Resource*>(&stream);
   if (present_temporal_source) {
@@ -11245,7 +11246,7 @@ inline void RunPresentPath(
     target.temporal_source_sequence = temporal_pair.current.source.sequence;
     target.temporal_source_time_ns = stream.application_time_ns;
     target.temporal_visible = temporal_pair.current.region;
-    target.temporal_reset = !temporal_pair.continuous || ((new_frame || sl_guides) && contract.frame_reset != 0);
+    target.temporal_reset = !temporal_pair.continuous || frame_reset != 0;
     stream.temporal_game_reset |= target.temporal_reset;
     target.temporal_fg_consumer = (stream.temporal_fg_owner || stream.temporal_provider_consumer)
         && EffectiveIndependentFgEnabled()

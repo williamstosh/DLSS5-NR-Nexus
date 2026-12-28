@@ -816,6 +816,7 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
   }
   // History resets belong to the consuming model. The source already
   // removed invalid reprojection and tagged the current object vectors.
+  if (scene) frame->reset |= scene->game_reset;
   const bool scene_motion = !have.motion && !motion && allow_scene_motion && !force_flow && scene && scene->motion;
   const bool normalized_depth = !have.depth && !depth && scene && scene->depth;
   if (composition && scene && scene->camera_known) composition->lens = {scene->view_to_clip[0], scene->view_to_clip[5]};
@@ -2069,6 +2070,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               if (fields && scene_feed::Enabled() && discovery_generation == scene_feed::Generation()
                   && SceneFieldsMatchDx11(*fields, output.generation, stream.application_sequence,
                                           application->region.width, application->region.height)) {
+                stream.temporal_game_reset |= fields->game_reset;
                 if (temporal_pass && !proof.camera_event && fields->color_size_rejected && !committed && !upstream) {
                   game_taa = true;
                   rejected_input = {fields->width, fields->height, application->region.width, application->region.height};

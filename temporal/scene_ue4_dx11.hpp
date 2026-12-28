@@ -74,10 +74,10 @@ struct Fields {
   // Generic sources can provide a complete game velocity field without
   // camera reconstruction and may have no independently verified phase.
   bool discovered_motion = false, jitter_known = true;
-  bool color_size_rejected = false;
+  bool color_size_rejected = false, game_reset = false;
 
   bool Follows(const Fields& prior) const noexcept {
-    return prior.frame.sequence + 1 == frame.sequence && prior.frame.epoch == frame.epoch
+    return !game_reset && prior.frame.sequence + 1 == frame.sequence && prior.frame.epoch == frame.epoch
            && prior.width == width && prior.height == height && prior.layout == layout
            && prior.shader_generation == shader_generation && prior.packed_globals == packed_globals
            && prior.output_id && prior.output_id == history_id
@@ -161,7 +161,7 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
   const uint32_t width = input_bounds[2] + 1, height = input_bounds[3] + 1;
   const float w = static_cast<float>(width);
   const float h = static_cast<float>(height);
-  if (cut || !(globals[0][0] > 0) || !std::isfinite(globals[0][0])
+  if (!(globals[0][0] > 0) || !std::isfinite(globals[0][0])
       || !extent(globals[19], static_cast<float>(pass.inputs[1].width), static_cast<float>(pass.inputs[1].height))
       || !extent(globals[23], ow, oh) || globals[24] != std::array{0.f, 0.f, ow, oh}) return false;
   if (engine && (pass.graph.width != width || pass.graph.height != height)) return false;
@@ -202,10 +202,11 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
                 .depth_id = pass.inputs[2].id,
                 .layout = engine ? pass.graph.layout : 0, .shader_generation = pass.shader.generation,
                 .packed_globals = packed, .jitter_x = jitter_x, .jitter_y = jitter_y,
-                .history_pre_exposure_scale = globals[0][0]};
+                .history_pre_exposure_scale = globals[0][0], .game_reset = cut != 0};
   // The active rectangle and typed velocity binding are independent of
   // the camera transform. Keep them when b1 cannot drive reprojection.
   if (inputs) *inputs = result;
+  if (result.game_reset) return false;  // No history transform or TAA replacement on a camera cut.
   if (!resources.view_valid) {
     // A b0 phase alone does not give the CPU a camera or exposure.
     *fields = std::move(result);
@@ -428,9 +429,9 @@ class Decoder {
     *fields = {};
     Fields result, inputs;
     internal::Bindings original;
-    const bool valid_view = ReadView(pass, resources, &result, previous ? &inputs : nullptr);
+    const bool valid_view = ReadView(pass, resources, &result, &inputs);
     if (!valid_view) {
-      if (!inputs.frame.sequence) return false;
+      if (!inputs.frame.sequence || (!previous && !inputs.game_reset)) return false;
       result = std::move(inputs);
       copy_color = false;
     }
@@ -466,11 +467,12 @@ class Decoder {
     };
     const auto* option = copy_color ? "COPY_COLOR" : "GUIDES";
     auto& checked = checked_[result.packed_globals ? 2 : result.layout != 0][copy_color];
-    const bool verify = (game_only || (gpu_view && previous && previous->jitter_known))
+    const bool verify = !result.game_reset && (game_only || (gpu_view && previous && previous->jitter_known))
         && phase_.Prepare(device.Get(), context, pass.frame, true) && compile(option, checked, true);
     // A missing or contradictory history invalidates reprojection only.
     // The existing checked kernel can still return explicit object motion.
-    result.discovered_motion = game_only && verify;
+    // A declared cut selects the GPU object-only decode; its pixel mask is authoritative.
+    result.discovered_motion = result.game_reset || (game_only && verify);
     auto& regular = gpu_view ? gpu_[result.packed_globals][copy_color] : (copy_color ? with_color_ : guides_);
     auto& compute = verify ? checked : regular;
     auto& complete = (gpu_view ? gpu_complete_ : complete_);

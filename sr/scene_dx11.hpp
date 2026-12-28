@@ -768,8 +768,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   const auto other_view = [&](const internal::Stream* current) noexcept {
     if (!known || !engine_layout || !current || current->audit || current->fields.layout
         || current->fields.output_id == pass.outputs[0].id) return false;
-    ue4::Fields view;
-    return !ue4::ReadView(pass, resources, &view);
+    ue4::Fields view, inputs;
+    return !ue4::ReadView(pass, resources, &view, &inputs) && !inputs.game_reset;
   };
   {
     std::unique_lock lock(window.mutex);
@@ -1039,7 +1039,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   const bool exposure_pair = previous.pre_exposure_known && fields.pre_exposure_known;
   const bool motion_history = use_audit ? stream->continuous : fields.Follows(previous);
   // Only a temporal color writer needs to reconcile exposure histories.
-  const bool continuous = motion_history && (use_audit || pass.qpc > stream->qpc)
+  const bool continuous = motion_history && !previous.game_reset && (use_audit || pass.qpc > stream->qpc)
       && (!exposure_pair || std::abs(fields.history_pre_exposure_scale * previous.pre_exposure - fields.pre_exposure)
               <= 1.e-5f * fields.pre_exposure);
 
@@ -1155,7 +1155,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   }
   stream->qpc = pass.qpc;
   if (!use_audit) {
-    stream->motion_pending = needs_motion && (fields.discovered_motion || (motion_history && !fields.camera_known));
+    stream->motion_pending = needs_motion && !fields.game_reset
+        && (fields.discovered_motion || (motion_history && !fields.camera_known));
   }
   if (!needs_motion || (!motion_history && !fields.discovered_motion)) {
     fields.motion.Reset();

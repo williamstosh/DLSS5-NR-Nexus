@@ -581,7 +581,7 @@ class Producer {
         if constexpr (!std::is_same_v<WriteDepth, std::nullptr_t>) {
           if (same_frame && (writer || demand != DepthDemand::NONE || RequestedMotion())) {
             output = write_depth(writer, *channel_, target.index, device.Get(), demand, secondary ? alternate : scene,
-                                 !secondary && channel_->extra ? &other.coverage : nullptr);
+                                 !secondary && channel_->extra ? &other : nullptr);
           }
         }
       } else if (texture && demand != DepthDemand::NONE) {
@@ -684,7 +684,7 @@ class Producer {
     const auto key = paired && depth.texture ? (depth.graph_key ? depth.graph_key : depth.generation) : 0;
     return Submit11(immediate, color, source_qpc, [&](auto& writer, const Channel& channel, uint32_t index,
                                                       ID3D11Device* device, DepthDemand demand, SceneFrame&,
-                                                      uint64_t*) -> DepthFrame {
+                                                      SceneSample*) -> DepthFrame {
       if (!paired || demand == DepthDemand::NONE) return {};
       // The delayed INTZ result and a graph-selected float surface must
       // share one handle per slot, including across a precision upgrade.

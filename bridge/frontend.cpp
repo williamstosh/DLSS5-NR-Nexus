@@ -514,9 +514,10 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
       return sink.Submit11(immediate, image, 0,
           [&](std::shared_ptr<bridge::DepthSend11>& writer, const bridge::Channel& channel, uint32_t index,
               ID3D11Device* device, bridge::DepthDemand demand, bridge::SceneFrame& scene,
-              uint64_t* coverage) noexcept -> bridge::DepthFrame {
+              bridge::SceneSample* supplement) noexcept -> bridge::DepthFrame {
             const bool decoded = fields && sink.RequestedScene()
                 && fields->frame.epoch == channel.session->route.generation;
+            if (decoded && supplement) supplement->facts.reset |= fields->game_reset;
             if (!decoded && (!candidate || demand == bridge::DepthDemand::NONE)) {
               if (writer) writer->Idle();
               return {};
@@ -541,7 +542,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               }
               if (sink.RequestedMotion() && fields->motion) {
                 scene.motion = writer->RecordMotion(channel, index, device, immediate, fields->motion.Get(),
-                                                    fields->coverage.Get(), coverage);
+                                                    fields->coverage.Get(), supplement ? &supplement->coverage : nullptr);
                 if (scene.motion) scene.kind = fields->discovered_motion
                     ? bridge::MotionKind::DISCOVERED : bridge::MotionKind::RECONSTRUCTED;
               }

@@ -2425,11 +2425,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
     resources.globals[8] = std::byte{1};
     fixture.Bind();
     observe(false);
-    Check(!read() && calls == start + 3, "camera cut preserves the original dispatch");
+    const auto cut = read();
+    Check(cut && cut->game_reset && cut->depth && cut->motion && cut->coverage && !cut->camera_known
+              && !continuous && !delivered && calls == start + 3,
+          "explicit cut keeps current object guides and original dispatch without carrying camera history");
     resources.globals[8] = std::byte{};
     step(unreal);
     observe(false);
-    Check(read() && !continuous, "first post-cut frame seeds new history");
+    const auto after_cut = read();
+    Check(after_cut && !after_cut->game_reset && !delivered && calls == start + 3, "first post-cut frame seeds new SR history");
     fixture.UseGpuView();
     step(unreal);
     observe(true, red());
