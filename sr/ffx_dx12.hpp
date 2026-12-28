@@ -76,6 +76,7 @@ struct FrameCallbacks {
   void (*destroyed)(uint64_t, void*);
   uint64_t (*begin_dispatch)(uint64_t, void*, const Header*) = nullptr;
   void (*dispatched)(uint64_t, const Header*, uint32_t) = nullptr;
+  void (*forwarded_prepare)(uint64_t, void*, const Header*, uint32_t) = nullptr;
 };
 inline std::atomic<const FrameCallbacks*> frame_callbacks = nullptr;
 
@@ -360,6 +361,7 @@ uint32_t Dispatch(void** context, const Header* description) {
     const auto ticket = fg && fg->begin_dispatch ? fg->begin_dispatch(slot.generation, *context, description) : 0;
     const auto result = original(context, description);
     if (ticket != 0 && fg && fg->dispatched) fg->dispatched(ticket, description, *context == handle ? result : RUNTIME_ERROR);
+    if (fg && fg->forwarded_prepare && *context == handle) fg->forwarded_prepare(slot.generation, *context, description, result);
     return result;
   }
   hooks.Count(&ProviderCounters::calls);
