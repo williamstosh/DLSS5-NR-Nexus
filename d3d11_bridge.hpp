@@ -302,6 +302,8 @@ struct BridgeSurfaceSet {
   ID3D12Resource* output12 = nullptr;
   ID3D11Texture2D* motion11 = nullptr;
   ID3D12Resource* motion12 = nullptr;
+  ID3D11Texture2D* coverage11 = nullptr;
+  ID3D12Resource* coverage12 = nullptr;
   ID3D11Texture2D* motion_stage = nullptr;
   ID3D11ShaderResourceView* motion_srv = nullptr;
   ID3D11UnorderedAccessView* motion_uav = nullptr;
@@ -462,6 +464,7 @@ inline void RetireBridgeSet(BridgeSurfaceSet&& set) {
   ReleaseCom(set.color11);
   ReleaseCom(set.output11);
   ReleaseCom(set.motion11);
+  ReleaseCom(set.coverage11);
   ReleaseCom(set.motion_stage);
   ReleaseCom(set.motion_srv);
   ReleaseCom(set.motion_uav);
@@ -474,7 +477,7 @@ inline void RetireBridgeSet(BridgeSurfaceSet&& set) {
   retired.temporal = std::move(set.temporal);
   retired.value = set.last_value;
   for (ID3D12Resource* resource :
-       {set.color12, set.output12, set.motion12, set.depth12, set.exposure12}) {
+       {set.color12, set.output12, set.motion12, set.coverage12, set.depth12, set.exposure12}) {
     if (resource != nullptr) retired.resources.push_back(resource);
   }
   if (!retired.resources.empty() || retired.temporal != nullptr) bridge_retired.push_back(std::move(retired));
@@ -1731,6 +1734,20 @@ inline ID3D12GraphicsCommandList* BeginBridgeGuidePrefix(BridgeSlot* slot) {
   return slot->guide_list.Get();
 }
 
+inline std::optional<temporal_backend::SceneMotionDx12> SceneCoverageCameraDx11(
+    const scene_feed::dx11::ue4::Fields& fields) {
+  temporal_backend::SceneMotionDx12 camera;
+  if (fields.camera_known && ::scene_feed::live_policy::UnrealCamera(fields.clip_to_previous.data(), camera.camera)) {
+    return camera;
+  }
+  return std::nullopt;
+}
+
+inline temporal_backend::client::GuideSubmission::NativeStates Dx11SharedStates(ID3D12Resource* coverage) {
+  return {.motion = D3D12_RESOURCE_STATE_COMMON, .depth = D3D12_RESOURCE_STATE_COMMON,
+          .coverage = coverage, .coverage_state = D3D12_RESOURCE_STATE_COMMON};
+}
+
 struct BridgeSrAttempt {
   uint64_t generation = 0;
   uint64_t sequence = 0;
@@ -2185,6 +2202,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       ++cpu.samples;
     }
     bool input_submitted = false;
+    ID3D11Texture2D* copy_coverage = nullptr;
     const auto submit_input = [&] {
       if (input_submitted) return true;
       // The ordinary caller's neutral textures are cleared once and never
@@ -2196,6 +2214,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         set->neutral_guides_seeded = false;
         ctx->CopySubresourceRegion(set->motion_convert ? set->motion_stage : set->motion11, 0, 0, 0, 0,
                                    textures[at(ResourceKey::kMotionVectors)], 0, nullptr);
+        if (copy_coverage) ctx->CopyResource(set->coverage11, copy_coverage);
       }
       if (set->exposure11 != nullptr) {
         ctx->CopySubresourceRegion(set->exposure11, 0, 0, 0, 0,
@@ -2343,6 +2362,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const bool reconstructed = native_current && present->scene_motion == SceneSource::RECONSTRUCTED;
       const bool discovered_motion = native_motion && present->scene_motion == SceneSource::DISCOVERED;
       const bool discovered_depth = native_depth && present->scene_depth == SceneSource::DISCOVERED;
+      const bool masked_motion = (discovered_motion || reconstructed) && present->dx11_motion_coverage;
       const bool native_only = !estimation && shared_policy_source && present->temporal_fg_consumer
           && native_motion && native_depth && !discovered_motion && !discovered_depth && present->temporal_native_jitter_uv.has_value();
       const bool needs_motion = estimation && present != nullptr && !native_motion && !reconstructed;
@@ -2392,9 +2412,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       // composed twin may still supply NR or normalize current game guides.
       const bool analyze_for_fg = present != nullptr && present->temporal_fg_consumer
           && (!late_composed || native_motion || native_depth);
-      if ((estimation || native_only) && early_guides == nullptr && present != nullptr && present->temporal_source_generation != 0
-          && present->temporal_source_sequence != 0
-          && (analyze_for_fg || needs_motion || needs_depth)) {
+      if ((estimation || native_only || masked_motion) && early_guides == nullptr && present != nullptr
+          && present->temporal_source_generation != 0 && present->temporal_source_sequence != 0
+          && (analyze_for_fg || needs_motion || needs_depth || masked_motion)) {
         const auto color = nr_twin->GetDesc();
         const auto amd_settings = RequestedAmdAnalysisSettings();
         const auto analysis_source = temporal_backend::AnalysisSourceExtent(
@@ -2451,19 +2471,35 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         source_frame.want_estimated_depth = needs_depth || present->temporal_fg_consumer;
         const auto nvof = RequestedTemporalNvof();
         if (depth_policy.has_value()) {
+          if (masked_motion) {
+            // This set already follows the motion texture's shape and queue
+            // retirement. A reused early delivery needs no second tag copy.
+            if (!set->coverage12) {
+              D3D11_TEXTURE2D_DESC tags{};
+              present->dx11_motion_coverage->GetDesc(&tags);
+              if (SUCCEEDED(CreateSharedTwin(tags, DXGI_FORMAT_R8_UINT, D3D11_BIND_SHADER_RESOURCE,
+                                             &set->coverage11, &set->coverage12))) {
+                const auto shape = set->coverage12->GetDesc();
+                set->bytes += bridge.device12->GetResourceAllocationInfo(0, 1, &shape).SizeInBytes;
+              }
+            }
+            if (set->coverage12) copy_coverage = present->dx11_motion_coverage;
+          }
           if (!submit_input()) return;
           stage_owned = true;
           independent_guides = true;
           source_frame.color_state = D3D12_RESOURCE_STATE_COMMON;
           temporal_backend::client::GuideSubmission::ReadPoint read_point;
-          // The submitted input twin is in COMMON. Native guides promote
-          // for shader reads and decay before the bridge's NR transitions.
+          auto states = Dx11SharedStates(copy_coverage ? set->coverage12 : nullptr);
+          if (copy_coverage) states.depth_camera = present->dx11_coverage_camera;
+          // Submit returns all shared reads to COMMON before the bridge's NR transitions.
           if (set->temporal_nr_submission.Submit(bridge.queue, source_frame,
                   {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &set->temporal_nr_guides,
                   bridge.fence_in12, value, nullptr, nvof,
                   present->temporal_xefg_camera ? &kStandaloneCameraShader : nullptr,
                   nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, true, depth_policy,
-                  false, false, native_only, nullptr, nullptr, false, {}, false, nullptr, {}, present->composition_source)) {
+                  false, false, native_only, copy_coverage ? &states : nullptr, nullptr,
+                  false, {}, false, nullptr, {}, present->composition_source)) {
             if (native_depth && source_frame.native_depth == set->depth12
                 && present->temporal_native_depth_source != 0
                 && set->temporal_nr_guides.native_depth && set->temporal_nr_guides.guides.depth_ready) {
@@ -2474,10 +2510,10 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             // A picture fit originates inside Submit. Only an imported
             // DX11 vector brings motion provenance across this boundary.
             if (source_frame.native_motion) {
-              set->temporal_nr_guides.reconstructed_motion = reconstructed
-                  && set->temporal_nr_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
-              set->temporal_nr_guides.discovered_motion = discovered_motion
-                  && set->temporal_nr_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
+              auto& delivery = set->temporal_nr_guides;
+              const bool supplied = delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
+              delivery.reconstructed_motion = supplied && (reconstructed || delivery.reconstructed_motion);
+              delivery.discovered_motion = supplied && discovered_motion && !delivery.reconstructed_motion;
             }
             early_guides = &set->temporal_nr_guides;
             if (present->temporal_delivery != nullptr) *present->temporal_delivery = *early_guides;
@@ -2581,7 +2617,12 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           }
         }
       }
-      const bool bound_motion = guides_recorded && !native_motion && !reconstructed && slot.temporal_output.motion_ready
+      // Normalization may have filled only the unknown pixels of this
+      // decoded field. NR must read that result just as the other consumers do.
+      const bool normalized_mask = masked_motion && early_guides && !early_guides->picture_motion
+          && (early_guides->discovered_motion || early_guides->reconstructed_motion);
+      const bool bound_motion = guides_recorded && (normalized_mask || (!native_motion && !reconstructed))
+          && slot.temporal_output.motion_ready
           && slot.temporal_output.motion != nullptr
           && (used_motion_source == temporal_backend::MotionSourceDx12::NATIVE
               ? !present->scene_force_flow : needs_motion && allow_estimate);
@@ -2593,7 +2634,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const auto bound_depth_source = normalized_scene_depth ? SceneSource::DISCOVERED
           : normalized_native_depth ? SceneSource::GAME : bound_plane ? SceneSource::PLANE : SceneSource::NONE;
       const bool uses_reconstructed = reconstructed || (bound_motion && early_guides && early_guides->reconstructed_motion);
-      const bool uses_discovered_motion = discovered_motion || (bound_motion && early_guides && early_guides->discovered_motion);
+      const bool uses_discovered_motion = !uses_reconstructed
+          && (discovered_motion || (bound_motion && early_guides && early_guides->discovered_motion));
       if (present != nullptr) {
         if (bound_motion) {
           twins[at(ResourceKey::kMotionVectors)] = slot.temporal_output.motion;

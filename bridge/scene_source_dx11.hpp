@@ -209,13 +209,8 @@ class Interval {
       if (want_layer) before_ui = proof.before_ui;
       const auto display = scene::QualifyDisplay(context, sequence, generation, output, proof);
       if (display == scene::DisplayStatus::READY) {
-        bool continuous = false;
-        fields = scene::Read(context, sequence, generation, nullptr, &continuous);
+        fields = scene::Read(context, sequence, generation);
         if (fields && (fields->frame.width != desc.Width || fields->frame.height != desc.Height)) fields.reset();
-        if (fields && !continuous) {
-          fields->motion.Reset();
-          fields->coverage.Reset();
-        }
       }
       if (display != scene::DisplayStatus::UNRELATED) {
         if (need_motion) scene::CompleteUnity(context, proof, fields);

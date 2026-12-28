@@ -3230,15 +3230,37 @@ int main(int argc, char** argv) {
           fields.motion = make_texture(fields.width, fields.height, DXGI_FORMAT_R16G16_FLOAT,
               D3D11_BIND_SHADER_RESOURCE, zeros.data(), fields.width * sizeof(uint32_t));
           fields.depth = present_depth;
+          std::vector<uint8_t> tags(size_t{fields.width} * fields.height, 2);
+          tags.front() = 0;
+          fields.coverage = make_texture(fields.width, fields.height, DXGI_FORMAT_R8_UINT,
+              D3D11_BIND_SHADER_RESOURCE, tags.data(), fields.width);
+          static bool fill_mask = false;
+          static uint32_t tag_reads = 0;
+          auto& module = *companion::modules.current;
+          module.submit_scene_compose = +[](void*, ID3D12CommandQueue*) noexcept {};
+          module.record_scene_compose_options = +[](void*, const backend::FrameDx12* frame, const backend::SceneMotionDx12*,
+              uint64_t, backend::SceneCompositionDx12* result, const backend::SparseMotionDx12* sparse,
+              backend::CompositionSourceDx12, uint32_t) noexcept {
+            if (!sparse || !sparse->Masked() || !frame->native_motion || sparse->width != frame->visible_width
+                || sparse->height != frame->visible_height || sparse->packed->GetDesc().Format != DXGI_FORMAT_R8_UINT) return false;
+            ++tag_reads;
+            if (!fill_mask) return false;
+            *result = {.motion = substitute.motion, .width = sparse->width, .height = sparse->height, .with_vectors = true};
+            return true;
+          };
           const native::BridgeDeviceLock section(context.Get());
           Check(section.OwnsSection(), "the fixture owns the immediate context for decoded fields");
           struct SceneCase {
             bool force = false, audited = false, missing_phase = false;
             float phase_x = .25f;
+            bool fill = false;
           };
-          for (const auto& [force, audited, missing_phase, phase_x] : {SceneCase{}, SceneCase{.force = true},
+          for (const auto& [force, audited, missing_phase, phase_x, fill] : {SceneCase{}, SceneCase{.force = true},
                    SceneCase{.missing_phase = true}, SceneCase{.phase_x = .75f},
-                   SceneCase{.audited = true}, SceneCase{.audited = true, .missing_phase = true}}) {
+                   SceneCase{.audited = true}, SceneCase{.audited = true, .missing_phase = true},
+                   SceneCase{.audited = true, .fill = true}}) {
+            fill_mask = fill;
+            const auto prior_reads = tag_reads;
             fields.discovered_motion = audited;
             fields.jitter_known = !missing_phase;
             fields.jitter_x = phase_x;
@@ -3253,7 +3275,7 @@ int main(int argc, char** argv) {
                 .color_space = scene.color_space, .source_generation = sample.temporal_epoch,
                 .source_sequence = sample.application_sequence, .visible_width = fields.width, .visible_height = fields.height};
             auto& scene_delivery = sample.standalone_guides;
-            Check(native::ReadStandaloneFieldsDx11(&sample, &scene_input, nullptr, selected, true, force, [&] {
+            Check(native::ReadStandaloneFieldsDx11(&sample, &scene_input, nullptr, selected, true, force, [&](const auto* states) {
                     Check(scene_input.native_depth && scene_input.native_depth_inverted && scene_input.native_jitter_known == !missing_phase
                               && (missing_phase || (scene_input.native_jitter_u == fields.jitter_x / fields.width
                                   && scene_input.native_jitter_v == fields.jitter_y / fields.height))
@@ -3262,17 +3284,19 @@ int main(int argc, char** argv) {
                         "decoded device depth and unjittered UV vectors keep their field units");
                     return sample.standalone_submission.Submit(native::bridge.queue, scene_input, {}, &scene_delivery,
                         scene.producer_fence, scene.producer_value, nullptr, {}, nullptr, nullptr, {}, nullptr,
-                        nullptr, false, false, backend::DepthPolicy::FIXED_PLANE);
+                        nullptr, false, false, backend::DepthPolicy::FIXED_PLANE, false, false, false, states);
                   }) && scene_delivery.HasGuides(sample.temporal_epoch, sample.application_sequence),
                 "decoded DX11 fields cross the actual fenced bridge");
             WaitForGpu(scene_delivery.fence.Get(), scene_delivery.value);
+            Check(tag_reads == prior_reads + !force && (!fill || scene_delivery.guides.motion == substitute.motion),
+                  "only the selected decoded DX11 vectors reach sparse composition with their R8 tags");
             Check(scene_delivery.discovered_depth && !scene_delivery.HasGameMotion() && !scene_delivery.native_pair_capture
                       && native::StandaloneDepthSource(scene_delivery) == feed::Source::DISCOVERED
                       && secondary_records == previous_secondary
-                      && scene_delivery.HasNativeMotion() == (audited && !force)
-                      && scene_delivery.reconstructed_motion == (!audited && !force)
+                      && scene_delivery.HasNativeMotion() == (audited && !force && !fill)
+                      && scene_delivery.reconstructed_motion == ((!audited || fill) && !force)
                       && native::StandaloneMotionSource(scene_delivery) == (force ? feed::Source::AMD
-                          : (audited ? feed::Source::DISCOVERED : feed::Source::RECONSTRUCTED)),
+                          : (audited && !fill ? feed::Source::DISCOVERED : feed::Source::RECONSTRUCTED)),
                 "forcing optical flow replaces only motion and clears the previous reconstruction receipt");
             const backend::WindowFrameDx12 guided_frame{.motion = scene_delivery.guides.motion, .depth = scene_delivery.guides.depth,
                 .source_epoch = sample.temporal_epoch, .source_sequence = sample.application_sequence};
@@ -3318,6 +3342,8 @@ int main(int argc, char** argv) {
               }
             }
           }
+          module.record_scene_compose_options = nullptr;
+          module.submit_scene_compose = nullptr;
           native::standalone_xefg_frontend.store(previous_writer);
           native::present_streams.erase(fixture);
           std::cout << "PASS DX11 scene FG reconstructed and forced motion over discovered depth\n";

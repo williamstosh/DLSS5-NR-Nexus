@@ -814,8 +814,9 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
   if (force_flow) {
     motion = nullptr;
   }
-  const bool scene_motion = !have.motion && !motion && allow_scene_motion && !force_flow && scene && scene->motion
-      && !frame->reset && !stream->temporal_game_reset && stream->temporal_source.pair.continuous;
+  // History resets belong to the consuming model. The source already
+  // removed invalid reprojection and tagged the current object vectors.
+  const bool scene_motion = !have.motion && !motion && allow_scene_motion && !force_flow && scene && scene->motion;
   const bool normalized_depth = !have.depth && !depth && scene && scene->depth;
   if (composition && scene && scene->camera_known) composition->lens = {scene->view_to_clip[0], scene->view_to_clip[5]};
   if (scene_motion) {
@@ -866,9 +867,10 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
   }
   auto lease = stream->standalone_depth11->Capture(bridge.device11_base, bridge.context_native,
       bridge.device12, bridge.queue, depth, frame->source_generation, frame->source_sequence, motion,
-      /*keep_motion_on_invalid_depth=*/true);
+      /*keep_motion_on_invalid_depth=*/true, scene_motion ? scene->coverage.Get() : nullptr);
   if (!lease) return false;
   auto* motion12 = lease.Motion12();
+  auto* coverage12 = lease.Coverage12();
   bool submitted = false;
   const auto prior_value = stream->standalone_guides.value;
   const auto* prior_fence = stream->standalone_guides.fence.Get();
@@ -910,7 +912,9 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
           .width = static_cast<uint32_t>(extent.Width), .height = extent.Height};
       mapping.BindDepth(frame, depth12, (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0);
     }
-    submitted = submit();
+    auto states = Dx11SharedStates(coverage12);
+    if (coverage12 && normalized_depth && depth12) states.depth_camera = SceneCoverageCameraDx11(*scene);
+    submitted = submit(&states);
   });
   auto& delivery = stream->standalone_guides;
   if (FAILED(status)) {
@@ -924,8 +928,8 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
   const bool used_scene_motion = scene_motion && frame->native_motion
       && delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
   if (frame->native_motion) {
-    delivery.reconstructed_motion = used_scene_motion && !scene->discovered_motion;
-    delivery.discovered_motion = used_scene_motion && scene->discovered_motion;
+    delivery.reconstructed_motion = used_scene_motion && (!scene->discovered_motion || delivery.reconstructed_motion);
+    delivery.discovered_motion = used_scene_motion && !delivery.reconstructed_motion;
   }
   if (frame->native_depth && delivery.native_depth) {
     delivery.discovered_depth = discovered;
@@ -1040,7 +1044,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     const bool force_flow = PreferEstimatedMotion();
     auto composition = stream.CompositionSource();
     uint32_t composition_flags = 0;
-    const auto submit = [&] {
+    const auto submit = [&](const temporal_backend::client::GuideSubmission::NativeStates* states = nullptr) {
       if (video_guides && !fg_guides && !native_only && !native_guides && !share_with_nr
           && sr::video::passes_before.load() == 0
           && stream.standalone_submission.TryStage(captured.queue, frame,
@@ -1051,14 +1055,13 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
       if (!frame.native_motion && !frame.native_depth
           && (depth_only || (same_capture && stream.standalone_guides.HasGuides(request.epoch, request.sequence)))) return false;
       if (have.depth) frame.want_estimated_depth = false;
-      const temporal_backend::client::GuideSubmission::NativeStates states;
       return stream.standalone_submission.Submit(captured.queue, frame,
           {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
           captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(),
           (virtual_view ? nullptr : &kStandaloneCameraShader), nullptr, RequestedAmdAnalysisSettings(),
           &kStandaloneSdkDepthShader, nullptr, false, share_with_nr || video_guides, RequestedTemporalDepthPolicy(),
           /*snapshot_for_xefg=*/false, /*early_camera_completion=*/!virtual_view, native_only || depth_only,
-          &states, nullptr, false, {}, video_nr, nullptr, {}, composition, composition_flags);
+          states, nullptr, false, {}, video_nr, nullptr, {}, composition, composition_flags);
     };
     ApplyOrderedDx11Reset(stream, native_guides, frame);
     if (!ReadStandaloneFieldsDx11(&stream, &frame, native_guides, scene, fg_guides || video_nr,
@@ -2072,7 +2075,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 }
                 stream.nr_scene_view = continuous && !committed && !game_taa && !upstream
                     && demand.nr && !demand.fg && !foreign && !external_native && !stream.temporal_source_pending;
-                if (!continuous) fields->motion.Reset();
                 stream.scene_fields = std::move(fields);
               }
             }
@@ -3958,7 +3960,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   dlaa.output->preparation.Submit(bridge.queue);
   auto composition = stream.CompositionSource();
   uint32_t composition_flags = 0;
-  const auto submit_bridge = [&] { return dlaa.output->bridge_dx11.Submit(
+  const auto submit_bridge = [&](const temporal_backend::client::GuideSubmission::NativeStates* states = nullptr) {
+    return dlaa.output->bridge_dx11.Submit(
       {.bridge = {.context = bridge.context11, .queue = bridge.queue, .input11 = bridge.fence_in11,
                   .input12 = bridge.fence_in12, .done11 = bridge.fence_done11, .done12 = bridge.fence_done12,
                   .value = bridge_submitted_value.load(std::memory_order_relaxed) + 1},
@@ -3971,15 +3974,16 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
        .nvof = RequestedTemporalNvof(), .amd_settings = RequestedAmdAnalysisSettings(),
        .submission = &stream.standalone_submission, .delivery = &stream.standalone_guides,
        .edit = &edit, .edit_committed = &dlaa.written, .depth_policy = RequestedTemporalDepthPolicy(), .native_only = native_only,
-       .composition = composition, .composition_flags = composition_flags},
+       .composition = composition, .composition_flags = composition_flags, .native_states = states},
       CreateSharedTwin,
-      [&](auto&& deliver) { return fg::xefg::WithOrdinaryPresentCommit(access, deliver); }); };
+      [&](auto&& deliver) { return fg::xefg::WithOrdinaryPresentCommit(access, deliver); });
+  };
   native_dlaa::BridgeResultDx11 result;
   const auto* captured = SelectDlaaGuides(stream, color11, NativeIdentity(dx11), true);
   ApplyOrderedDx11Reset(stream, captured, frame);
   if (!ReadStandaloneFieldsDx11(&stream, &frame, captured, StandaloneSceneFieldsDx11(stream), true,
-          PreferEstimatedMotion(), [&] {
-            result = submit_bridge();
+          PreferEstimatedMotion(), [&](const auto* states) {
+            result = submit_bridge(states);
             return result.guides_submitted;
           }, {}, &composition, &composition_flags)) {
     result = submit_bridge();

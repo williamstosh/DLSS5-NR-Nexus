@@ -1152,6 +1152,9 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     fields.motion.Reset();
     fields.coverage.Reset();
   }
+  // The GPU retained object vectors across a conflicting history. Do not
+  // ask a later composer to fill its holes using that same relative camera.
+  if (!motion_history && fields.discovered_motion) fields.camera_known = false;
   stream->fields = std::move(fields);
   stream->committed = committed;
   stream->continuous = motion_history;

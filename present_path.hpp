@@ -11017,7 +11017,7 @@ inline void RunPresentPath(
     return;
   }
   using SceneSource = scene_feed::Source;
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> scene_motion, scene_depth;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> scene_motion, scene_depth, scene_coverage;
   if (application_frame) {
     const bool game_motion = game_pair || native_motion_present || (sl_guides && sl_guides->motion.texture);
     const bool game_depth = game_pair || native_depth_present || (sl_guides && sl_guides->depth.texture);
@@ -11268,6 +11268,11 @@ inline void RunPresentPath(
               : (scene_depth ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(scene_depth.Get())) : 0)));
   if (d3d11) {
     target.composition_source = stream.CompositionSource(scene_depth ? fields->depth_id : 0);
+    if (scene_motion && fields->coverage) {
+      scene_coverage = fields->coverage;
+      target.dx11_motion_coverage = scene_coverage.Get();
+      if (scene_depth) target.dx11_coverage_camera = SceneCoverageCameraDx11(*fields);
+    }
     if (aligned && fields->camera_known) target.composition_source.lens = {fields->view_to_clip[0], fields->view_to_clip[5]};
   }
   if (scene_depth || scene_motion) target.temporal_native_current = true;
