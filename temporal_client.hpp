@@ -1076,10 +1076,9 @@ struct GuideSubmission {
     }
     const bool video_flow = native_only && video_nr && separate_flow && native_states != nullptr;
     const auto flow_nvof = nvof;
-    if (native_only) {
-      // The dedicated native recorder also supports a single supplied
-      // field. Consumers decide whether that result is sufficient.
-      const bool partial = !edit && (video_nr || native_states != nullptr);
+    // The dedicated native recorder also supports a single supplied
+    // field. Consumers decide whether that result is sufficient.
+    const auto normalize_only = [&](bool partial) {
       if (frame.motion_includes_jitter && (!frame.native_jitter_known
           || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v))) {
         frame.native_motion = nullptr;
@@ -1089,7 +1088,9 @@ struct GuideSubmission {
       frame.want_estimated_depth = false;
       nvof = {};
       camera = nullptr;
-    }
+      return true;
+    };
+    if (native_only && !normalize_only(!edit && (video_nr || native_states != nullptr))) return false;
     CollectRetired();
     if (queue != nullptr && queue.Get() != owner) {
       RetireCompleted(delivery);
@@ -1135,7 +1136,14 @@ struct GuideSubmission {
           .x = frame.visible_x, .y = frame.visible_y, .width = frame.visible_width, .height = frame.visible_height};
       // An early producer that never executed cannot block a later read of
       // the same frame's already captured native fields.
-      const bool recover_native_fields = may_normalize_failed_claim && native_only && native_states != nullptr && !edit;
+      const bool recover_native_fields = source == claimed_source && may_normalize_failed_claim && !edit && !staged
+          && (!native_only || native_states != nullptr);
+      if (recover_native_fields && !native_only) {
+        // The host may reach Present without any effects. Reclaim only the
+        // current raw fields, never a second optical-flow attempt on S.
+        if (!normalize_only(true)) return false;
+        native_only = true;
+      }
       if (source == claimed_source && !recover_native_fields) {
         if (!delivery->HasGuides(source.generation, source.sequence) || delivery->fence.Get() != fence.Get()
             || delivery->context == nullptr) return false;

@@ -6903,7 +6903,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         };
         companion->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
         companion->destroy = +[](void*) noexcept {};
-        const auto check_direct = [&](bool have_motion, bool have_depth, bool reject_early = false, bool conflict = false) {
+        const auto check_direct = [&](bool have_motion, bool have_depth, bool reject_early = false,
+                                      bool conflict = false, bool effect_writes = true) {
           const auto sequence = ++sr.sr_sequence;
           direct.temporal_source.pair.current.source.sequence = direct.standalone_source.source_sequence = sequence;
           auto& set = native::present_guide_sets[0];
@@ -6967,22 +6968,22 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           face.queue.flush = [&]() { ++flushes; };
           native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::EARLY_GUIDES);
           face.queue.flush = {};
-          gpu.Write(color.Get(), 219);
+          if (effect_writes) gpu.Write(color.Get(), 219);
           submit();
           if (reject_early) {
             Check(probe.records == 1 && !direct.standalone_guides.HasGuides(7, sequence),
                   "DX12 failed early estimate leaves the source without a receipt");
-            event.effects_may_have_written = true;
+            event.effects_may_have_written = effect_writes;
             probe.reject = false;
             native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::NORMAL);
             const auto& received = direct.standalone_guides;
             Check(probe.records == 1 && probe.native_records == 1 && received.HasGuides(7, sequence),
-                  "DX12 keeps the current raw fields without retrying a scene estimate from edited color");
+                  "DX12 keeps current SDK fields without a second estimate, with or without an effect write");
             Check(received.guides.motion == set.dx12_guide_read->motion.Get()
                       && received.guides.depth == set.dx12_guide_read->depth.Get()
                       && received.HasGameMotion() == have_motion && received.native_depth == have_depth
                       && !received.HasNativePair(7, sequence),
-                "DX12 normalizes only the supplied SDK fields after the effect");
+                "DX12 normalizes only the supplied SDK fields after a failed early recording");
             native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::NORMAL);
             Check(probe.records == 1 && probe.native_records == 1,
                   "DX12 does not repeat native normalization for the same successful source");
@@ -7018,6 +7019,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         check_direct(false, true);
         check_direct(true, false, true);
         check_direct(false, true, true);
+        check_direct(false, true, true, false, false);
+        check_direct(true, false, true, false, false);
         {
           namespace tags = native::ordinary_sl_guides;
           constexpr uint32_t viewport = 77;
