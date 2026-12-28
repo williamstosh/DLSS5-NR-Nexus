@@ -879,7 +879,7 @@
         ["bridge/frontend.cpp", "return submit_current(immediate, image, candidate, source_depth_dx10);"],
         ["bridge/frontend.cpp", "writer->CheckDx10Samples(device, depth->representative.samples)"],
         ["bridge/depth_source_dx10.hpp", "if (sample.claimed) ticket = 0;"],
-        ["bridge/dx10.hpp", "if (stats_.route == Route::CONTEXT) return current(immediate, color);"],
+        ["bridge/dx10.hpp", "return current(immediate, color, planes);"],
         ["bridge/depth_send_dx11.hpp", "sm4_.Record(context, source.texture.Get(), source.reversed, plane.texture.Get())"],
         ["bridge/frontend.cpp", "source_depth_dx11 = SourceOption(\"SourceDepthDX11\""],
         ["bridge/frontend.cpp", "bridge::depth11::GetCandidate(queue, chain, *depth, bridge::DepthSend11::Capture,"],
