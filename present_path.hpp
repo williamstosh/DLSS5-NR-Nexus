@@ -795,6 +795,7 @@ struct PresentSlot {
   ID3D12GraphicsCommandList* list = nullptr;
   std::shared_ptr<const native_guide_queue::GuideReadPacket> temporal_guide_read;
   std::array<native_fg_input::Image, 2> ordinary_sl_images;
+  std::shared_ptr<ID3D12Resource> ordinary_sl_depth_copy;
   uint64_t value = 0;
   ID3D12Resource* control_mask_depth_proof = nullptr;
   uint32_t* control_mask_depth_proof_value = nullptr;
@@ -1435,7 +1436,9 @@ inline void FinishApplicationTagsDx12(const ordinary_sl_guides::Receipt& tags, c
                                       const temporal_backend::client::GuideSubmission::ReadPoint& point,
                                       temporal_backend::client::Delivery* delivery) {
   const bool motion = frame.native_motion && frame.native_motion == tags.motion.texture.Get();
-  const bool depth = frame.native_depth && frame.native_depth == tags.depth.texture.Get();
+  const bool depth = frame.native_depth && frame.native_depth == tags.BoundDepth()
+      && (!tags.depth_copy || (point.copied_depth && delivery
+          && delivery->native_depth_source == reinterpret_cast<uintptr_t>(frame.native_depth)));
   if (motion) tags.motion.MarkRead(point);
   if (depth) tags.depth.MarkRead(point);
   if (!delivery || (!depth && !(motion && delivery->HasGameMotion()))) return;
@@ -1449,6 +1452,9 @@ inline void FinishApplicationTagsDx12(const ordinary_sl_guides::Receipt& tags, c
       delivery->native_motion_source = native->native_motion_source;
     }
   }
+  // A supplement can publish motion while retaining the prior depth.
+  // A recorded copy alone does not replace that field's identity.
+  if (tags.depth_copy && !depth) return;
   if (depth) {
     delivery->depth_tag = tag;
     delivery->native_depth_source = tags.depth.identity;
@@ -6935,9 +6941,13 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   auto* motion = GetD3D12Resource(&block, NVSDK_NGX_Parameter_MotionVectors);
   auto* depth = GetD3D12Resource(&block, NVSDK_NGX_Parameter_Depth);
   slot->ordinary_sl_images = {};
+  slot->ordinary_sl_depth_copy.reset();
   if (sl_guides) {
     if (motion && motion == sl_guides->motion.texture.Get()) slot->ordinary_sl_images[0] = sl_guides->motion;
-    if (depth && depth == sl_guides->depth.texture.Get()) slot->ordinary_sl_images[1] = sl_guides->depth;
+    if (depth && depth == sl_guides->BoundDepth()) {
+      slot->ordinary_sl_images[1] = sl_guides->depth;
+      slot->ordinary_sl_depth_copy = sl_guides->depth_copy;
+    }
   }
   // The exact SR writer already ordered its own guide copies. Its SDK may
   // have released the optional ordinary reader before forwarding Present.
@@ -7195,6 +7205,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   temporal_backend::AmdAnalysisUse amd_analysis;
   const temporal_backend::client::Delivery* guide_delivery = (shared_guides ? &shared_source : nullptr);
   bool captured_sr_pair = false;
+  bool copied_tag_depth = false;
   std::optional<DepthPolicy> recorded_depth_policy;
   if (converted && !shared_guides) return false;
   // A game FG protocol owns its normalized pair. An NR-only motion override
@@ -7340,6 +7351,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         }
       }
       if (sl_guides && read_point) {
+        copied_tag_depth = read_point.copied_depth;
         FinishApplicationTagsDx12(*sl_guides, source_frame, guides, temporal_native_depth, target.adaptive_output, read_point,
                                   guide_delivery == &stream.temporal_nr_guides ? &stream.temporal_nr_guides : nullptr);
       }
@@ -7394,6 +7406,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         }
         temporal_backend::AmdFlowReceiptDx12 amd_flow;
         const auto estimated = [&] {
+          copied_tag_depth = shader_read_states.depth_copy.Prepare(source_frame.commands, source_frame.native_depth);
           const temporal_backend::client::GuideSubmission::NativeRead read(source_frame, raw_tags ? &shader_read_states : nullptr);
           return slot->temporal->Record(source_frame, &slot->temporal_output, nullptr, &used_motion_source,
                                        amd_settings.refinement, &amd_flow, nullptr, depth_policy);
@@ -7545,6 +7558,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     // NR resources, which can differ after normalization or an override.
     temporal_backend::client::GuideSubmission::NativeStates states;
     const bool raw_tags = sl_guides && sl_guides->BindStates(states, motion, depth);
+    // An earlier list on this queue (or this list's companion pass) can
+    // already have populated the same private depth for all NR passes.
+    if (!copied_tag_depth) states.depth_copy.Prepare(slot->list, depth);
     temporal_backend::client::GuideSubmission::NativeRead tag_read(slot->list, motion, depth, raw_tags ? &states : nullptr);
     const bool accepted = ProcessInline(slot->list, handle, &block, &touched, &recording_target, &recording);
     if (target.scene_motion != scene_feed::Source::NONE) {
@@ -10665,7 +10681,7 @@ inline void RunPresentPath(
   }
   if (sl_guides) {
     if (sl_guides->motion.texture) motion = sl_guides->motion.texture.Get();
-    if (sl_guides->depth.texture) depth = sl_guides->depth.texture.Get();
+    if (auto* selected = sl_guides->BoundDepth()) depth = selected;
   }
   if (target.warm_neutral_guides) {
     motion = stream.warm_neutral_guides.motion;

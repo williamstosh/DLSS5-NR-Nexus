@@ -65,15 +65,28 @@ struct Receipt {
   bool jitter_known = false;
   bool motion_compatible = true;
   bool evaluated = false;
+  std::shared_ptr<ID3D12Resource> depth_copy;
+
+  // Keep the SDK image, state and identity for alias checks and receipts.
+  // A reader-only surface is never a submitted producer snapshot.
+  ID3D12Resource* BoundDepth() const {
+    return depth.copy_on_read ? depth_copy.get() : depth.texture.Get();
+  }
 
   // Only the fields actually selected from this receipt borrow SL states.
   // NGX copies, game FG tags and normalized outputs have their own states.
   bool BindStates(temporal_backend::client::GuideSubmission::NativeStates& states,
                   ID3D12Resource* selected_motion, ID3D12Resource* selected_depth) const {
     const bool raw_motion = selected_motion && selected_motion == motion.texture.Get() && !motion.snapshot;
-    const bool raw_depth = selected_depth && selected_depth == depth.texture.Get() && !depth.snapshot;
+    const bool raw_depth = selected_depth && selected_depth == BoundDepth() && !depth.snapshot;
     if (raw_motion) states.motion = motion.state;
-    if (raw_depth) states.depth = depth.state;
+    if (raw_depth && depth_copy) {
+      states.depth = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      states.depth_copy = {.source = depth.texture.Get(), .state = depth.state,
+                           .target = depth_copy, .record = native_fg_input::CopyGuideImage};
+    } else if (raw_depth) {
+      states.depth = depth.state;
+    }
     return raw_motion || raw_depth;
   }
 };
@@ -152,12 +165,12 @@ inline Tag Capture(size_t role, const sl::ResourceTag& tag, ID3D12GraphicsComman
   }
   if (!captured.recording || captured.recording->commands_closed.load() || captured.recording->closed.load()
       || !PresentSourceUnpredicated(list)) {
-    // A through-Present texture need not have the concrete copy format.
-    // The companion reads RG typeless as float and depth through plane zero.
-    if (tag.lifecycle == sl::ResourceLifecycle::eValidUntilPresent
-        && !(shape.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
-        && (role == 0 || temporal_backend::dx12::NativeDepthSrvFormat(shape) != DXGI_FORMAT_UNKNOWN)) return captured;
-    return {};
+    if (tag.lifecycle != sl::ResourceLifecycle::eValidUntilPresent) return {};
+    if (role == 0 && (shape.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return {};
+    // The lifetime permits a later copy on the consuming Direct list.
+    // Readable typeless depths still use the original plane-zero SRV.
+    captured.image.copy_on_read = role == 1 && temporal_backend::dx12::NativeDepthSrvFormat(shape) == DXGI_FORMAT_UNKNOWN;
+    return captured;
   }
   Microsoft::WRL::ComPtr<ID3D12Device> device, source_device;
   if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || FAILED(resource->GetDevice(IID_PPV_ARGS(&source_device)))
@@ -459,6 +472,19 @@ inline std::optional<Receipt> ReadApplication(output_framerate::OutputIdentity o
   return result;
 }
 
+inline std::shared_ptr<ID3D12Resource> ReserveDepthCopy(ID3D12Resource* source) {
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  if (FAILED(source->GetDevice(IID_PPV_ARGS(&device)))) return {};
+  const auto shape = native_fg_input::GuideCopyShape(source->GetDesc(), true);
+  try {
+    const auto copy = native_fg_input::AcquireFromPool(pools[1], device.Get(), shape, false);
+    if (copy) return {copy, copy->image.Get()};
+  } catch (const std::bad_alloc&) {
+    // The other selected field can still be consumed.
+  }
+  return {};
+}
+
 // NGX snapshots take precedence per field. A missing source marker is not
 // a conflict, while ReadApplication rejects an explicitly different source.
 inline std::optional<Receipt> ReadMissing(output_framerate::OutputIdentity owner, ID3D12CommandQueue* queue,
@@ -468,6 +494,10 @@ inline std::optional<Receipt> ReadMissing(output_framerate::OutputIdentity owner
   auto tags = ReadApplication(owner, queue, begin, end, source, !have_motion && !force_flow, !have_depth);
   if (!tags) return std::nullopt;
   if (!tags->motion_compatible) tags->motion = {};
+  if (tags->depth.copy_on_read) {
+    tags->depth_copy = ReserveDepthCopy(tags->depth.texture.Get());
+    if (!tags->depth_copy) tags->depth = {};
+  }
   if (!tags->motion.texture && !tags->depth.texture) return std::nullopt;
   return tags;
 }

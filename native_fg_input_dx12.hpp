@@ -124,6 +124,7 @@ struct Image {
   uintptr_t identity = 0;
   uint32_t x = 0, y = 0, width = 0, height = 0;
   std::shared_ptr<Copy> snapshot;
+  bool copy_on_read = false;
 
   bool Ready(ID3D12CommandQueue* queue, ID3D12Device* device, bool enqueue = true) const {
     ComPtr<ID3D12Device> owner;
@@ -214,18 +215,25 @@ inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESO
                          role == Role::EDITED_HUDLESS || role == Role::EDITED_UI);
 }
 
+// A depth-stencil source must be copied as a whole subresource. Keep the
+// active rectangle on the image; the shader selects it after the copy.
+inline void CopyGuideImage(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
+                           ID3D12Resource* resource, D3D12_RESOURCE_STATES state) {
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  const InjectedCommandScope injected;
+  Transition(commands, resource, state, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
+  Transition(commands, destination, read, D3D12_RESOURCE_STATE_COPY_DEST);
+  CopyMip0(commands, destination, resource);
+  Transition(commands, destination, D3D12_RESOURCE_STATE_COPY_DEST, read);
+  Transition(commands, resource, D3D12_RESOURCE_STATE_COPY_SOURCE, state, 0);
+}
+
 inline bool RecordCopy(Copy& copy, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
                        ID3D12GraphicsCommandList* commands, std::shared_ptr<submission::RecordingStatus> recording) {
   if (!recording) return false;
   copy.recording = std::move(recording);
   submission::TrackUse(commands, copy.image.Get(), submission::UseKind::kIndependentGuide);
-  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  const InjectedCommandScope injected;
-  Transition(commands, resource, state, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
-  Transition(commands, copy.image.Get(), read, D3D12_RESOURCE_STATE_COPY_DEST);
-  CopyMip0(commands, copy.image.Get(), resource);
-  Transition(commands, copy.image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
-  Transition(commands, resource, D3D12_RESOURCE_STATE_COPY_SOURCE, state, 0);
+  CopyGuideImage(commands, copy.image.Get(), resource, state);
   return true;
 }
 

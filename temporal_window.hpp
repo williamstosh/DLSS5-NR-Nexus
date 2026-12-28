@@ -1179,8 +1179,9 @@ inline bool HasApplicationDepth12(const PresentStream& stream, ID3D12Resource* c
     }
   }
   if (capture && CapturedDepth12(*capture)) return true;
-  const auto tags = ordinary_sl_guides::ReadMissing(stream.application_output, queue, stream.standalone_source_begin_ns,
-      stream.application_time_ns, capture ? &capture->sr_source : nullptr, true, false, false);
+  // This probe only suppresses discovery. Reserve a DSV copy at the actual read.
+  const auto tags = ordinary_sl_guides::ReadApplication(stream.application_output, queue, stream.standalone_source_begin_ns,
+      stream.application_time_ns, capture ? &capture->sr_source : nullptr, false, true);
   return tags && tags->depth.texture && MatchesGameTags12(*tags, lease, game_token);
 }
 
@@ -2624,8 +2625,9 @@ inline void BindApplicationTagsDx12(temporal_backend::FrameDx12& frame, const or
   if (!tags.depth_parameters) {
     params.inverted = native && (native->create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
   }
-  BindGameGuidesDx12(frame, motion ? &tags.motion : nullptr, tags.depth.texture ? &tags.depth : nullptr,
-                     params, tags.jitter_known);
+  auto* depth = tags.BoundDepth();
+  BindGameGuidesDx12(frame, motion ? &tags.motion : nullptr, depth ? &tags.depth : nullptr, params, tags.jitter_known);
+  if (depth) frame.native_depth = depth;
   if (phase && (!motion || !tags.jitter_known)) {
     frame.native_jitter_known = true;
     frame.native_jitter_u = (*phase)[0];
@@ -3369,6 +3371,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
                                 depth_supplied, stream.application_output, read_point,
                                 submitted ? &stream.standalone_guides : nullptr);
       if (submitted && !have.Any() && !native_guides && frame.native_motion && depth_supplied
+          && (!sl_tags->depth_copy || (read_point.copied_depth
+              && stream.standalone_guides.native_depth_source == sl_tags->depth.identity))
           && sl_tags->parameters && sl_tags->jitter_known) {
         stream.standalone_guides.StampNativePair(sl_tags->motion_revision, sl_tags->motion.identity,
             sl_tags->depth.identity, stream.temporal_epoch, sequence,

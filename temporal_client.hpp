@@ -604,6 +604,21 @@ struct GuideSubmission {
   struct NativeStates {
     D3D12_RESOURCE_STATES motion = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     D3D12_RESOURCE_STATES depth = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+    // Only a through-Present DSV without a legal SRV needs a copy on the
+    // reader's list. The alias retains the pool lease, not just the texture.
+    struct DepthCopy {
+      ID3D12Resource* source = nullptr;
+      D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+      std::shared_ptr<ID3D12Resource> target;
+      void (*record)(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, D3D12_RESOURCE_STATES) = nullptr;
+
+      bool Prepare(ID3D12GraphicsCommandList* commands, ID3D12Resource* selected) const {
+        if (!selected || selected != target.get()) return false;
+        record(commands, selected, source, state);
+        return true;
+      }
+    } depth_copy;
   };
 
   // Each list borrows the selected game inputs in their declared states.
@@ -643,6 +658,7 @@ struct GuideSubmission {
   struct ReadPoint {
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     uint64_t value = 0;
+    bool copied_depth = false;
 
     explicit operator bool() const { return fence != nullptr && value != 0; }
   };
@@ -694,6 +710,7 @@ struct GuideSubmission {
     // Retaining the texture alone would not prevent another recording from
     // writing the same private storage while this submission still reads it.
     std::shared_ptr<ID3D12Resource> scene_depth_input;
+    std::shared_ptr<ID3D12Resource> tagged_depth_copy;
     Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
     Microsoft::WRL::ComPtr<ID3D12Fence> submitted_camera_fence;
     SubmittedDx12 pending_commit;
@@ -1049,6 +1066,7 @@ struct GuideSubmission {
         slot->xefg_snapshot.reset();
         slot->inputs = {};
         slot->scene_depth_input.reset();
+        slot->tagged_depth_copy.reset();
         slot->input_fence.Reset();
         slot->pending_commit = {};
         slot->fence_value = slot->guide_value = slot->edit_value = 0;
@@ -1296,6 +1314,9 @@ struct GuideSubmission {
     OutputDx12 output;
     MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
     AmdFlowReceiptDx12 amd_flow;
+    // The same-frame supplement may have dropped depth. Only the main
+    // list prepares a selected DSV; auxiliary reads follow it on this queue.
+    const bool copied_depth = native_states && native_states->depth_copy.Prepare(frame.commands, frame.native_depth);
     const auto result = [&] {
       const NativeRead read(frame, native_states);
       return producer->Record(frame, &output, nullptr, &motion_source, settings.refinement, &amd_flow,
@@ -1400,7 +1421,8 @@ struct GuideSubmission {
       return false;
     }
     slot.source = std::move(producer);
-    slot.inputs = {frame.color, frame.native_motion, frame.native_depth};
+    slot.inputs = {frame.color, frame.native_motion, copied_depth ? native_states->depth_copy.source : frame.native_depth};
+    slot.tagged_depth_copy = copied_depth ? native_states->depth_copy.target : nullptr;
     slot.scene_depth_input = frame.native_depth == confirmed_scene_depth.get() ? confirmed_scene_depth : nullptr;
     slot.input_fence = input_fence;
     ID3D12CommandList* lists[]{slot.commands.Get()};
@@ -1537,7 +1559,7 @@ struct GuideSubmission {
     if (claimed_edit) slot.edit_value = submitted;
     if (read_point != nullptr) {
       // This receipt covers the exact Execute even if its first Signal fails.
-      *read_point = {.fence = fence, .value = submitted};
+      *read_point = {.fence = fence, .value = submitted, .copied_depth = copied_depth};
     }
     const SubmittedDx12 commit{.fence = fence.Get(), .value = submitted, .source_generation = frame.source_generation,
                               .source_sequence = frame.source_sequence, .slot = frame.slot};

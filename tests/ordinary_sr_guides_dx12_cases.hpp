@@ -13,6 +13,74 @@ namespace fixture = nr_edit_reuse_present_cases;
 namespace scene = addon::scene_feed;
 namespace rate = addon::output_framerate;
 
+// Streamline owns the lifetime promise. The application only creates and
+// clears a DSV. Check the actual float plane on each consumer's own list.
+struct PresentDepth {
+  ComPtr<ID3D12Resource> image;
+  ComPtr<ID3D12DescriptorHeap> views;
+  sl::Extent area{};
+  d3d12_test::TextureTransfer nr, shared;
+
+  void Clear(Gpu& gpu, UINT width, UINT height, bool deny, bool two_readers = false) {
+    area = {.top = 1, .left = 2, .width = width, .height = height};
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC shape{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width + 2,
+        .Height = height + 1, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_D32_FLOAT,
+        .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+    if (deny) shape.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    const D3D12_DESCRIPTOR_HEAP_DESC dsv{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1};
+    Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shape,
+              D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&image)))
+              && SUCCEEDED(gpu.device->CreateDescriptorHeap(&dsv, IID_PPV_ARGS(&views))), "create through-Present D32");
+    const auto handle = views->GetCPUDescriptorHandleForHeapStart();
+    gpu.device->CreateDepthStencilView(image.Get(), nullptr, handle);
+    gpu.list->ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, .75f, 0, 0, nullptr);
+    const D3D12_RECT rect{2, 1, static_cast<LONG>(width + 2), static_cast<LONG>(height + 1)};
+    gpu.list->ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, .375f, 0, 1, &rect);
+    nr = gpu.CreateTextureTransfer(image.Get());
+    if (two_readers) shared = gpu.CreateTextureTransfer(image.Get());
+  }
+
+  bool Sample(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, const d3d12_test::TextureTransfer& target) const {
+    if (!list || !depth || depth == image.Get()) return false;
+    const auto desc = depth->GetDesc();
+    if (desc.Format != DXGI_FORMAT_R32_FLOAT || desc.Width != area.width + area.left
+        || desc.Height != area.height + area.top || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return false;
+    const D3D12_TEXTURE_COPY_LOCATION from{.pResource = depth, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION to{.pResource = target.readback.Get(),
+        .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = target.footprint};
+    to.PlacedFootprint.Footprint.Format = desc.Format;
+    native::Transition(list, depth, NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    native::Transition(list, depth, D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
+    return true;
+  }
+
+  bool SampleNr(Gpu& gpu, const NVSDK_NGX_Parameter* parameters) const {
+    return native::GetUInt(parameters, "DLSSNR.DepthSubrectBaseX", 0) == area.left
+        && native::GetUInt(parameters, "DLSSNR.DepthSubrectBaseY", 0) == area.top
+        && native::GetUInt(parameters, "DLSSNR.DepthSubrectWidth", 0) == area.width
+        && native::GetUInt(parameters, "DLSSNR.DepthSubrectHeight", 0) == area.height
+        && Sample(gpu.list.Get(), native::GetD3D12Resource(parameters, "DLSSNR.Depth"), nr);
+  }
+
+  void Verify(Gpu& gpu) const {
+    for (const auto* target : {&nr, &shared}) {
+      if (!target->readback) continue;
+      const auto bytes = gpu.ReadTexture(*target);
+      for (size_t i = 0; i < bytes.size() / sizeof(float); ++i) {
+        float value;
+        std::memcpy(&value, bytes.data() + i * sizeof(float), sizeof(value));
+        const auto pitch = area.width + area.left;
+        Check(value == (i / pitch < area.top || i % pitch < area.left ? .75f : .375f),
+              "the consumer copied the cleared D32 plane and kept the tagged origin");
+      }
+    }
+    // Resume game rendering in the original DEPTH_WRITE state.
+    gpu.list->ClearDepthStencilView(views->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, .5f, 0, 0, nullptr);
+  }
+};
+
 void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
          ID3D12Resource* sr_output, ID3D12Resource* game_motion, ID3D12Resource* game_depth,
          const auto& evaluate_sr, const auto& finish, const auto& submit, const auto& swap, const auto& reopen) {
@@ -742,8 +810,11 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
   check_same_queue(SameQueueTurn::AUTO_TAG_NO_NATIVE);
   rate::RegisterPresentOutput(window, identity(gpu.device.Get()), identity(output.swapchain.Get()),
                               output.BackbufferIdentities());
-  for (const auto [fields, direct_d] : {std::pair{Inputs::PAIR, false}, {Inputs::MOTION, false},
-                                        {Inputs::DEPTH, false}, {Inputs::MOTION, true}}) {
+  enum class SlDepth { SNAPSHOT, DIRECT, DSV };
+  for (const auto [fields, depth_kind] : {std::pair{Inputs::PAIR, SlDepth::SNAPSHOT}, {Inputs::MOTION, SlDepth::SNAPSHOT},
+                                          {Inputs::DEPTH, SlDepth::SNAPSHOT}, {Inputs::MOTION, SlDepth::DIRECT},
+                                          {Inputs::MOTION, SlDepth::DSV}}) {
+    const bool through = depth_kind != SlDepth::SNAPSHOT;
     // Use the same physical queue and real wrapped SR call, with an independent
     // guide frontend in place of the ordinary NR-only reader.
     namespace backend = addon::temporal_backend;
@@ -769,14 +840,21 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     records = 0;
     static ID3D12Resource* normalized_depth;
     shared.Value(&normalized_depth);
+    static PresentDepth* sampled_dsv;
+    shared.Value(&sampled_dsv);
+    PresentDepth dsv;
     ComPtr<ID3D12Resource> normalized;
-    if (direct_d) {
-      // The game supplied 0.5f. The companion mock returns its own half-float
+    if (through) {
+      // The companion mock returns the active region on its own half-float
       // plane so FG cannot sample the application image after restoring it.
       const auto shape = game_depth->GetDesc();
       normalized = gpu.Texture(static_cast<UINT>(shape.Width), shape.Height, DXGI_FORMAT_R16_FLOAT,
                                D3D12_RESOURCE_STATE_COPY_DEST);
-      const std::vector<uint16_t> values(shape.Width * shape.Height, 0x3800);
+      if (depth_kind == SlDepth::DSV) {
+        dsv.Clear(gpu, static_cast<UINT>(shape.Width), shape.Height, true, true);
+        sampled_dsv = &dsv;
+      }
+      const std::vector<uint16_t> values(shape.Width * shape.Height, sampled_dsv ? 0x3600 : 0x3800);
       auto transfer = gpu.CreateTextureTransfer(normalized.Get());
       gpu.UploadTexture(normalized.Get(), transfer, reinterpret_cast<const uint8_t*>(values.data()),
                         values.size() * sizeof(uint16_t), shape.Width * sizeof(uint16_t));
@@ -800,6 +878,16 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
         ComPtr<ID3D12DebugCommandList> debug;
         if (!frame->commands || (SUCCEEDED(frame->commands->QueryInterface(IID_PPV_ARGS(&debug)))
             && !debug->AssertResourceState(frame->native_depth, 0, NATIVE_INPUT_STATE))) return backend::Result::INVALID_INPUT;
+        if (sampled_dsv) {
+          const auto& area = sampled_dsv->area;
+          const float width = static_cast<float>(area.left + area.width);
+          const float height = static_cast<float>(area.top + area.height);
+          if (frame->depth_view_offset_x != area.left / width || frame->depth_view_offset_y != area.top / height
+              || frame->depth_view_scale_x != area.width / width || frame->depth_view_scale_y != area.height / height
+              || !sampled_dsv->Sample(frame->commands, frame->native_depth, sampled_dsv->shared)) {
+            return backend::Result::INVALID_INPUT;
+          }
+        }
         guides->depth = normalized_depth;
       }
       *origin = backend::MotionSourceDx12::NATIVE;
@@ -822,7 +910,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
       const sl::Extent rect{.width = static_cast<uint32_t>(shape.Width), .height = shape.Height};
       const sl::ResourceTag complement(&image, supply_motion ? sl::kBufferTypeMotionVectors : sl::kBufferTypeDepth,
                                        sl::ResourceLifecycle::eOnlyValidNow, &rect);
-      if (!direct_d) tags::FinishTag(tags::SaveBeforeTag(viewport, token, &complement, 1, gpu.list.Get()), true);
+      if (!through) tags::FinishTag(tags::SaveBeforeTag(viewport, token, &complement, 1, gpu.list.Get()), true);
       // This unrelated view only supplies the role already saved by NGX.
       sl::Resource other(sl::ResourceType::eTex2d, supply_motion ? game_depth : game_motion);
       other.state = NATIVE_INPUT_STATE;
@@ -833,12 +921,14 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
       tags::FinishTag(tags::SaveBeforeTag(viewport + 1, token, &unused, 1, gpu.list.Get()), true);
     }
     capture_sr(gpu.list.Get(), fields);
-    if (direct_d) {
-      gpu.Transition(game_depth, NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      sl::Resource depth(sl::ResourceType::eTex2d, game_depth);
-      depth.state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    auto* tagged_depth = sampled_dsv ? dsv.image.Get() : game_depth;
+    const auto declared = sampled_dsv ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if (through) {
+      if (!sampled_dsv) gpu.Transition(game_depth, NATIVE_INPUT_STATE, declared);
+      sl::Resource depth(sl::ResourceType::eTex2d, tagged_depth);
+      depth.state = declared;
       const auto size = game_depth->GetDesc();
-      const sl::Extent rect{.width = static_cast<UINT>(size.Width), .height = size.Height};
+      const auto rect = sampled_dsv ? dsv.area : sl::Extent{.width = static_cast<UINT>(size.Width), .height = size.Height};
       const sl::ResourceTag tag(&depth, sl::kBufferTypeDepth, sl::eValidUntilPresent, &rect);
       tags::FinishTag(tags::SaveBeforeTag(viewport, token, &tag, 1, nullptr), true);
     }
@@ -875,8 +965,9 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
                                 packet->motion != nullptr, packet->depth != nullptr, false);
       Check(extra && extra->evaluated == (fields == Inputs::MOTION)
                 && static_cast<bool>(extra->motion.snapshot) == !packet->motion
-                && static_cast<bool>(extra->depth.snapshot) == (!packet->depth && !direct_d)
-                && (!direct_d || (extra->depth.texture.Get() == game_depth && extra->depth.state == D3D12_RESOURCE_STATE_COPY_SOURCE)),
+                && static_cast<bool>(extra->depth.snapshot) == (!packet->depth && !through)
+                && (!through || (extra->depth.texture.Get() == tagged_depth && extra->depth.state == declared
+                    && extra->depth.identity == identity(tagged_depth))),
             "the submitted SL tag fills only the role not saved by NGX, also without an Evaluate marker");
       Check(!tags::ReadApplicationTags(key, gpu.queue.Get(), stream.standalone_source_begin_ns, now),
             "a complete SL-only read cannot merge different views");
@@ -887,12 +978,13 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
                    scene::Resolve(frame, {.nr = true, .fg = true, .allow_estimation = true}, {}), now);
     const auto calls = model_calls;
     model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* parameters) {
+      const bool depth_matches = sampled_dsv ? dsv.SampleNr(gpu, parameters)
+          : native::GetD3D12Resource(parameters, "DLSSNR.Depth") == expected_depth;
       std::cout << "PRESENT_SHARED_NR ngx=" << static_cast<unsigned>(fields)
                 << " actual_motion=" << (native::GetD3D12Resource(parameters, "DLSSNR.MVec") == expected_motion)
-                << " actual_depth=" << (native::GetD3D12Resource(parameters, "DLSSNR.Depth") == expected_depth) << std::endl;
+                << " actual_depth=" << depth_matches << std::endl;
       Check((extra || scene::Read(key).plan.estimate_motion)
-                && native::GetD3D12Resource(parameters, "DLSSNR.MVec") == expected_motion
-                && native::GetD3D12Resource(parameters, "DLSSNR.Depth") == expected_depth,
+                && native::GetD3D12Resource(parameters, "DLSSNR.MVec") == expected_motion && depth_matches,
             "the NR model reads the actual private pair before submission confirms its evidence");
     };
     if (fields == Inputs::MOTION) {
@@ -907,21 +999,22 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     const auto observed = scene::Read(key);
     const auto& nr = observed.consumers[static_cast<size_t>(scene::Consumer::NR)];
     const auto& shared_pair = stream.temporal_delivery;
+    auto* shared_depth = through ? normalized_depth : expected_depth;
     std::cout << "PRESENT_SHARED_FG ngx=" << static_cast<unsigned>(fields)
               << " seq=" << frame.source.sequence << " nr=" << model_calls - calls << " records=" << records
               << " pair=" << shared_pair.HasNativePair(stream.temporal_epoch, frame.source.sequence)
-              << " inputs=" << (shared_pair.guides.motion == expected_motion) << '/' << (shared_pair.guides.depth == expected_depth)
+              << " inputs=" << (shared_pair.guides.motion == expected_motion) << '/' << (shared_pair.guides.depth == shared_depth)
               << " origins=" << (shared_pair.native_motion_source == identity(game_motion))
-              << '/' << (shared_pair.native_depth_source == identity(game_depth))
+              << '/' << (shared_pair.native_depth_source == identity(tagged_depth))
               << " sources=" << static_cast<unsigned>(nr.motion) << '/' << static_cast<unsigned>(nr.depth)
               << " reliable=" << observed.plan.reliable_pair << " flow=" << observed.plan.estimate_motion << std::endl;
     Check(model_calls == calls + 1 && records == 1 && packet->producer_queue.Get() == gpu.queue.Get()
               && stream.temporal_delivery.HasNativePair(stream.temporal_epoch, frame.source.sequence)
               && stream.temporal_delivery.HasGameMotion() && !stream.temporal_delivery.nr_used_estimated_guides
               && stream.temporal_delivery.guides.motion == expected_motion
-              && stream.temporal_delivery.guides.depth == (direct_d ? normalized_depth : expected_depth)
+              && stream.temporal_delivery.guides.depth == shared_depth
               && stream.temporal_delivery.native_motion_source == identity(game_motion)
-              && stream.temporal_delivery.native_depth_source == identity(game_depth)
+              && stream.temporal_delivery.native_depth_source == identity(tagged_depth)
               && nr.sequence == frame.source.sequence && nr.motion == scene::Source::GAME && nr.depth == scene::Source::GAME
               && observed.plan.native_motion && observed.plan.native_depth && observed.plan.reliable_pair
               && !observed.plan.estimate_motion && observed.plan.availability == scene::Availability::VALID,
@@ -930,7 +1023,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
       const auto& snapshot = extra->motion.snapshot ? extra->motion.snapshot : extra->depth.snapshot;
       const auto& delivery = stream.temporal_delivery;
       Check(!capture->standalone_readers.empty()
-                && (direct_d ? !snapshot && delivery.depth_tag && delivery.depth_tag->frame == token
+                && (through ? !snapshot && delivery.depth_tag && delivery.depth_tag->frame == token
                          && delivery.fence && delivery.value && delivery.fence->GetCompletedValue() >= delivery.value
                      : snapshot && snapshot->read.fence == delivery.fence && snapshot->read.value == delivery.value),
             "SL and NGX retain the same submitted guide read");
@@ -947,7 +1040,13 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     native::standalone_sr_watch.Reset();
     swap();
     reopen();
-    if (direct_d) gpu.Transition(game_depth, D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
+    if (sampled_dsv) {
+      dsv.Verify(gpu);
+      submit();
+      reopen();
+    } else if (through) {
+      gpu.Transition(game_depth, declared, NATIVE_INPUT_STATE);
+    }
   }
   // Leave a fresh reader armed for the retirement check below.
   warm();
@@ -1187,18 +1286,6 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
       sl::Resource vectors(sl::ResourceType::eTex2d, raw_m.Get()), depth(sl::ResourceType::eTex2d, raw_d.Get());
       vectors.state = D3D12_RESOURCE_STATE_COPY_DEST;
       depth.state = D3D12_RESOURCE_STATE_COPY_SOURCE;
-      if (fields == Inputs::PAIR) {
-        auto denied = raw_d->GetDesc();
-        denied.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
-        const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-        ComPtr<ID3D12Resource> dsv;
-        Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &denied,
-                  D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&dsv))), "create a DSV-only depth image");
-        sl::Resource image(sl::ResourceType::eTex2d, dsv.Get());
-        image.state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-        const sl::ResourceTag denied_tag(&image, sl::kBufferTypeDepth, sl::eValidUntilPresent, &active);
-        Check(!tags::Capture(1, denied_tag, nullptr).image.texture, "a valid lifetime cannot make a denied SRV readable");
-      }
       const sl::ResourceTag images[]{
           {&vectors, sl::kBufferTypeMotionVectors, use_m ? sl::eValidUntilPresent : sl::eValidUntilEvaluate, &active},
           {&depth, sl::kBufferTypeDepth, use_d ? sl::eValidUntilPresent : sl::eOnlyValidNow, &active}};
@@ -1257,10 +1344,39 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     check_direct(204, Inputs::PAIR);
     check_direct(205, Inputs::MOTION);
     check_direct(206, Inputs::DEPTH);
+    for (bool deny : {false, true}) {
+      PresentDepth dsv;
+      const auto size = application_color()->GetDesc();
+      dsv.Clear(gpu, static_cast<UINT>(size.Width / 2), size.Height / 2, deny);
+      submit();
+      sl::Resource depth(sl::ResourceType::eTex2d, dsv.image.Get());
+      depth.state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+      const sl::ResourceTag tag_d(&depth, sl::kBufferTypeDepth, sl::eValidUntilPresent, &dsv.area);
+      const fixture::OutputFrameToken current(deny ? 208 : 207);
+      Check(native::HookedStreamlineSetTagForFrame(current, view, &tag_d, 1, nullptr) == sl::Result::eOk,
+            "the game tags D32 until Present without lending its list");
+      bool sampled = false;
+      model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* block) {
+        sampled = dsv.SampleNr(gpu, block);
+      };
+      present();
+      model_parameter_observer = {};
+      finish();
+      const auto& stream = native::present_streams.at(&output);
+      const auto observed = scene::Read(stream.application_output);
+      const auto& nr = observed.consumers[static_cast<size_t>(scene::Consumer::NR)];
+      Check(sampled && nr.sequence == stream.application_sequence && nr.depth == scene::Source::GAME
+                && nr.motion == scene::Source::NEUTRAL, "ordinary NR reads private R32 from a through-Present D32 tag");
+      swap();
+      reopen();
+      dsv.Verify(gpu);
+      submit();
+      reopen();
+    }
     {
       const auto begin = native::SteadyNowNs();
       const sl::ViewportHandle other_view(viewport + 1);
-      const fixture::OutputFrameToken competing(207);
+      const fixture::OutputFrameToken competing(209);
       gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
       Check(native::HookedStreamlineSetTagForFrame(competing, view, &tag, 1, gpu.list.Get()) == sl::Result::eOk
                 && native::HookedStreamlineSetTagForFrame(competing, other_view, &tag, 1, gpu.list.Get()) == sl::Result::eOk,
