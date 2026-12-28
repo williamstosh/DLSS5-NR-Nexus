@@ -3531,8 +3531,12 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         const auto was_ready = addon::temporal_vulkan_present_ready.exchange(true);
         const auto was_capable = std::exchange(window->nr_capable, true);
         ++feature.ngx.sr_sequence;
+        // The transfer reads the SDK image directly and does not require
+        // an application view handle.
+        const auto game_view = std::exchange(motion.ngx.Resource.ImageViewInfo.ImageView, VK_NULL_HANDLE);
         const auto early_fields = addon::vk::RecordNativePresentGuides(context.command_buffer, &parameters,
             feature.ngx, feature.create_flags, nullptr, configuration);
+        motion.ngx.Resource.ImageViewInfo.ImageView = game_view;
         window->nr_capable = was_capable;
         addon::temporal_vulkan_present_ready = was_ready;
         Check(early_fields == 3 && !addon::vk::SubmittedMixedPrefix(transferred, configuration, 1),

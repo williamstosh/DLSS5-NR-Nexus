@@ -411,14 +411,17 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
         && state->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
         && (state->aspects & subresource.aspectMask) == subresource.aspectMask
         && (ControlMaskDepthFormat(input->Format) || input->Format == VK_FORMAT_R16_UNORM);
-    // NGX can read a view prepared by another recording. FFX also hands
-    // over plain images, and can leave its incoming SRVs in GENERAL.
-    const bool sdk_depth = !state && input->ImageView && (subresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    // Like the upstream GameView path, sample NGX inputs prepared in
+    // another recording in the SDK's shader-read layout. A depth image
+    // may also be an ordinary single-channel color target.
+    const bool sdk_depth = !state && ((subresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0
+        || (subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT
+            && (ControlMaskDepthFormat(input->Format) || input->Format == VK_FORMAT_R16_UNORM)));
     const bool wide = input->Format == VK_FORMAT_R16G16B16A16_SFLOAT || input->Format == VK_FORMAT_R32G32B32A32_SFLOAT;
     const bool general = state && state->layout == VK_IMAGE_LAYOUT_GENERAL;
     const bool sample_motion = index == 0 && !attachment && subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT
         && SdkMotionFormat(input->Format) && (!transferable || !state || wide)
-        && ((!state && input->ImageView) || (state && (state->aspects & VK_IMAGE_ASPECT_COLOR_BIT)
+        && (!state || ((state->aspects & VK_IMAGE_ASPECT_COLOR_BIT)
             && (general || state->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)));
     const bool sample_general_depth = index == 1 && general && !transferable && !attachment
         && (subresource.aspectMask & state->aspects) == subresource.aspectMask
@@ -607,7 +610,7 @@ inline uint32_t RecordNativePresentGuides(
     const auto& resource = *static_cast<const NVSDK_NGX_Resource_VK*>(pointer);
     if (resource.Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) return nullptr;
     const auto& image = resource.Resource.ImageViewInfo;
-    if (image.Image == VK_NULL_HANDLE || image.ImageView == VK_NULL_HANDLE || image.Width == 0 || image.Height == 0) return nullptr;
+    if (image.Image == VK_NULL_HANDLE || image.Width == 0 || image.Height == 0) return nullptr;
     return &image;
   };
   const auto* output = get_resource(NVSDK_NGX_Parameter_Output);
