@@ -5,6 +5,8 @@
 // selection and lifetime. The fake ICD only records the commands it saw.
 namespace depth_mock {
 void* cmd_key = &device_key;
+void* motion_key = &device_key;
+const auto motion_cmd = reinterpret_cast<VkCommandBuffer>(&motion_key);
 void* peer_key = &device_key;
 const auto cmd = reinterpret_cast<VkCommandBuffer>(&cmd_key);
 const auto peer = reinterpret_cast<VkQueue>(&peer_key);
@@ -20,6 +22,8 @@ void* private_key = &device_key;
 const auto private_cmd = reinterpret_cast<VkCommandBuffer>(&private_key);
 VkCommandPool private_pool{};
 VkBuffer mutable_plane{}, frozen_plane{};
+VkBuffer velocity_scratch{}, velocity_copy{};
+uint32_t split_tails = 0;
 VkBuffer prior_msaa_plane{}, last_msaa_plane{};
 VkImage prior_msaa_resolve{}, last_msaa_resolve{};
 const auto app_fence = std::bit_cast<VkFence>(uint64_t{33});
@@ -82,6 +86,7 @@ VkResult VKAPI_CALL EndCommandBuffer(VkCommandBuffer) { return VK_SUCCESS; }
 void VKAPI_CALL CmdSetEvent(VkCommandBuffer, VkEvent, VkPipelineStageFlags) {}
 void VKAPI_CALL CmdCopyBuffer(VkCommandBuffer command, VkBuffer from, VkBuffer to, uint32_t count, const VkBufferCopy* regions) {
   valid &= command == private_cmd && from != to && count == 1 && regions->size == 1920 * 1080 * 4;
+  if (from == velocity_scratch) velocity_copy = to;
   mutable_plane = from;
   frozen_plane = to;
   ++extra;
@@ -103,6 +108,7 @@ void VKAPI_CALL FreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks
 VkResult VKAPI_CALL BindBufferMemory(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) { return VK_SUCCESS; }
 VkResult VKAPI_CALL AllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* out) {
   *out = info->commandPool == private_pool ? private_cmd : cmd;
+  if (info->commandBufferCount == 2) out[1] = motion_cmd;
   return VK_SUCCESS;
 }
 VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; }
@@ -151,6 +157,8 @@ void VKAPI_CALL CmdCopyImageToBuffer(VkCommandBuffer, VkImage image, VkImageLayo
     valid &= region->imageOffset.x == motion_area.offset.x && region->imageOffset.y == motion_area.offset.y
         && region->imageExtent.width == motion_area.extent.width && region->imageExtent.height == motion_area.extent.height
         && region->bufferRowLength == motion_area.extent.width;
+    velocity_scratch = target;
+    velocity_copy = {};
     ++motion_copies;
     return;
   }
@@ -168,6 +176,10 @@ VkResult VKAPI_CALL QueueSubmit(VkQueue, uint32_t count, const VkSubmitInfo* inf
   if (!count) {
     valid &= !info && fence && fence != app_fence;
     ++markers;
+  } else if (info->commandBufferCount == 3) {
+    valid &= count == 1 && info->pCommandBuffers[0] == cmd && info->pCommandBuffers[1] == motion_cmd
+        && info->pCommandBuffers[2] == private_cmd && fence;
+    ++split_tails;
   } else if (info->commandBufferCount == 2) {
     valid &= info->pCommandBuffers[0] == cmd && info->pCommandBuffers[1] == private_cmd && fence;
     if (info->pNext) {
@@ -181,7 +193,12 @@ VkResult VKAPI_CALL QueueSubmit(VkQueue, uint32_t count, const VkSubmitInfo* inf
   return submitted;
 }
 VkResult VKAPI_CALL QueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2* info, VkFence fence) {
-  if (info->commandBufferInfoCount == 2) {
+  if (info->commandBufferInfoCount == 3) {
+    const auto* commands = info->pCommandBufferInfos;
+    valid &= commands[0].commandBuffer == motion_cmd && commands[1].commandBuffer == cmd
+        && commands[2].commandBuffer == private_cmd && commands[2].deviceMask == 1 && fence;
+    ++split_tails;
+  } else if (info->commandBufferInfoCount == 2) {
     valid &= info->pCommandBufferInfos[0].commandBuffer == cmd && info->pCommandBufferInfos[1].commandBuffer == private_cmd
         && info->pCommandBufferInfos[1].deviceMask == 1 && fence && fence != app_fence;
     ++modern;
@@ -263,7 +280,8 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   const VkFramebufferCreateInfo framebuffer{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass,
       .attachmentCount = 1, .pAttachments = &view, .width = 1920, .height = 1080, .layers = 1};
   DEPTH_D(CreateFramebuffer)(device1, &framebuffer, nullptr, &fb);
-  VkCommandBuffer command{};
+  VkCommandBuffer app_commands[2]{};
+  auto& command = app_commands[0];
   VkCommandPool pool{};
   const auto select_family = [&](uint32_t family, VkCommandPoolCreateFlags flags = 0) {
     if (pool) DEPTH_D(DestroyCommandPool)(device1, pool, nullptr);
@@ -271,8 +289,8 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
         .flags = flags | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = family};
     DEPTH_D(CreateCommandPool)(device1, &info, nullptr, &pool);
     const VkCommandBufferAllocateInfo allocate{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = pool, .commandBufferCount = 1};
-    DEPTH_D(AllocateCommandBuffers)(device1, &allocate, &command);
+        .commandPool = pool, .commandBufferCount = 2};
+    DEPTH_D(AllocateCommandBuffers)(device1, &allocate, app_commands);
   };
   select_family(0);
   const auto seal = [&](bool wanted = true) {
@@ -648,20 +666,23 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
         .device = reinterpret_cast<uintptr_t>(device1), .lease = candidate.lease};
     Check(candidate.lease && query(&release, sizeof(release)), "release independent motion lease");
   };
-  const auto draw_motion = [&](const auto& target, VkRect2D area, VkQueue queue = queue1,
-                               VkCommandBufferUsageFlags flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+  const auto record_motion = [&](VkCommandBuffer list, const auto& target, VkRect2D area, VkCommandBufferUsageFlags flags) {
     motion_area = area;
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
-    DEPTH_D(BeginCommandBuffer)(command, &begin);
+    DEPTH_D(BeginCommandBuffer)(list, &begin);
     VkClearValue clear[2]{};
     clear[1].depthStencil.depth = 0.f;
     const auto [render_pass, target_framebuffer, attachment_count] = target;
     const VkRenderPassBeginInfo start{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = render_pass,
         .framebuffer = target_framebuffer, .renderArea = area, .clearValueCount = attachment_count, .pClearValues = clear};
-    DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
-    for (unsigned i = 0; i < 128; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
-    DEPTH_D(CmdEndRenderPass)(command);
-    DEPTH_D(EndCommandBuffer)(command);
+    DEPTH_D(CmdBeginRenderPass)(list, &start, VK_SUBPASS_CONTENTS_INLINE);
+    for (unsigned i = 0; i < 128; ++i) DEPTH_D(CmdDraw)(list, 3, 1, 0, 0);
+    DEPTH_D(CmdEndRenderPass)(list);
+    DEPTH_D(EndCommandBuffer)(list);
+  };
+  const auto draw_motion = [&](const auto& target, VkRect2D area, VkQueue queue = queue1,
+                               VkCommandBufferUsageFlags flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+    record_motion(command, target, area, flags);
     execute(queue);
     acquire(chain);
   };
@@ -689,6 +710,44 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   execute(peer);
   release_snapshot(paired_seal.depth);
   release_motion(paired_seal.motion);
+
+  const auto velocity = make_motion(VK_FORMAT_R16G16_SFLOAT, false);
+  for (const auto route : {Route::NORMAL, Route::MODERN, Route::EARLY}) {
+    record(0, Route::DEFER);
+    DEPTH_D(EndCommandBuffer)(command);
+    record_motion(app_commands[1], velocity, full, 0);
+    const auto before = extra;
+    const auto tails = split_tails;
+    if (route == Route::NORMAL) {
+      const VkSubmitInfo info{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+          .commandBufferCount = 2, .pCommandBuffers = app_commands};
+      Check(DEPTH_D(QueueSubmit)(queue1, 1, &info, VK_NULL_HANDLE) == VK_SUCCESS, "split depth then motion");
+    } else {
+      const VkCommandBufferSubmitInfo entries[]{
+          {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = app_commands[1], .deviceMask = 1},
+          {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = command, .deviceMask = 1}};
+      const VkSemaphoreSubmitInfo signal{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = Make<VkSemaphore>(), .stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT};
+      const bool early = route == Route::EARLY;
+      const VkSubmitInfo2 infos[]{
+          {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = early ? 1u : 2u, .pCommandBufferInfos = entries,
+           .signalSemaphoreInfoCount = early ? 1u : 0u, .pSignalSemaphoreInfos = early ? &signal : nullptr},
+          {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = entries + 1}};
+      Check(DEPTH_D(QueueSubmit2)(queue1, early ? 2 : 1, infos, VK_NULL_HANDLE) == VK_SUCCESS, "split motion then depth");
+    }
+    const auto result = seal_scene(true, true);
+    Check(valid && result.depth.lease, "split submit retains depth");
+    if (route == Route::EARLY) {
+      Check(!result.motion.lease && extra == before + 1 && !velocity_copy,
+            "depth tail cannot borrow motion across an earlier submit signal");
+    } else {
+      Check(result.motion.lease && result.motion.buffer == std::bit_cast<uint64_t>(velocity_copy)
+                && result.depth.buffer != result.motion.buffer && split_tails == tails + 1 && extra == before + 2,
+            "one tail freezes both replayable command buffers in either order");
+      release_motion(result.motion);
+    }
+    release_snapshot(result.depth);
+  }
   select_family(0);
   Check(!seal_scene(true, false).motion.lease, "withdraw only motion demand");
   const auto motion_stopped = motion_copies;

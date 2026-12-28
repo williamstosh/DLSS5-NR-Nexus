@@ -1355,10 +1355,8 @@ class DepthSource {
         batch->submitted = ++serial_;
         if (record->second->foreign_replay) {
           for (auto& use : batch->uses) use.plane.reset();
-          if (job && choice.batch == batch) {
-            batch->uses[choice.use].plane = job->output;
-            if (job->motion_output) batch->uses[choice.motion_use].plane = job->motion_output;
-          }
+          if (job && choice.batch == batch) batch->uses[choice.use].plane = job->output;
+          if (job && choice.motion_batch == batch) batch->uses[choice.motion_use].plane = job->motion_output;
         }
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (reinterpret_cast<uintptr_t>(queue) != queue_) ++stats_.foreign;

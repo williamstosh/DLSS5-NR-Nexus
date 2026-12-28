@@ -75,8 +75,15 @@ struct Choice {
   std::shared_ptr<Batch> batch;
   size_t use = 0;
   uint32_t submit = 0, index = 0, family = 0;
-  size_t motion_use = SIZE_MAX;
+  std::shared_ptr<Batch> motion_batch;
+  size_t motion_use = 0;
 };
+
+static const VkDeviceGroupSubmitInfo* SubmitGroup(const VkSubmitInfo& info) {
+  auto* node = static_cast<const VkBaseInStructure*>(info.pNext);
+  while (node && node->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO) node = node->pNext;
+  return reinterpret_cast<const VkDeviceGroupSubmitInfo*>(node);
+}
 
 template <typename Info>
 Choice FindJob(uint32_t count, const Info* submits) {
@@ -86,7 +93,11 @@ Choice FindJob(uint32_t count, const Info* submits) {
   uint32_t draws = 0;
   for (uint32_t i = 0; i < count; ++i) {
     const auto& info = submits[i];
-    const auto inspect = [&](VkCommandBuffer command, uint32_t index) {
+    // One appended command protects every eligible scratch in this
+    // submit. A different submit can already have signalled its reader.
+    std::shared_ptr<Batch> motion_batch;
+    size_t motion_use = 0;
+    const auto inspect = [&](VkCommandBuffer command, uint32_t index, bool can_share) {
       const auto it = recordings_.find(command);
       if (it == recordings_.end() || !it->second->foreign_replay || it->second->early_signal) return;
       for (const auto& batch : it->second->batches) {
@@ -94,9 +105,11 @@ Choice FindJob(uint32_t count, const Info* submits) {
         for (size_t u = 0; u < batch->uses.size(); ++u) {
           const auto& use = batch->uses[u];
           if (!use.scratch) continue;
+          if (use.motion && can_share && (!motion_batch || motion_batch->uses[motion_use].draws <= use.draws)) {
+            motion_batch = batch;
+            motion_use = u;
+          }
           const bool previous_motion = best.batch && best.batch->uses[best.use].motion;
-          // Preserve the existing depth choice when a different batch
-          // would need its own appended command.
           if ((!best.batch || previous_motion == use.motion) ? use.draws >= draws : !use.motion) {
             draws = use.draws;
             best = {batch, u, i, index, families_by_pool_.at(it->second->pool)};
@@ -105,18 +118,19 @@ Choice FindJob(uint32_t count, const Info* submits) {
       }
     };
     if constexpr (requires { info.pCommandBuffers; }) {
-      for (uint32_t j = 0; j < info.commandBufferCount; ++j) inspect(info.pCommandBuffers[j], j);
-    } else {
-      for (uint32_t j = 0; j < info.commandBufferInfoCount; ++j) inspect(info.pCommandBufferInfos[j].commandBuffer, j);
-    }
-  }
-  if (best.batch && !best.batch->uses[best.use].motion) {
-    for (size_t i = 0; i < best.batch->uses.size(); ++i) {
-      const auto& use = best.batch->uses[i];
-      if (use.motion && use.scratch
-          && (best.motion_use == SIZE_MAX || best.batch->uses[best.motion_use].draws <= use.draws)) {
-        best.motion_use = i;
+      const auto* group = SubmitGroup(info);
+      for (uint32_t j = 0; j < info.commandBufferCount; ++j) {
+        inspect(info.pCommandBuffers[j], j, !group || group->pCommandBufferDeviceMasks[j] == 1);
       }
+    } else {
+      for (uint32_t j = 0; j < info.commandBufferInfoCount; ++j) {
+        const auto& entry = info.pCommandBufferInfos[j];
+        inspect(entry.commandBuffer, j, entry.deviceMask <= 1);
+      }
+    }
+    if (best.batch && best.submit == i && !best.batch->uses[best.use].motion) {
+      best.motion_batch = std::move(motion_batch);
+      best.motion_use = motion_use;
     }
   }
   return best;
@@ -135,10 +149,8 @@ struct ExtraCommands {
              VkAmigoProfilingSubmitInfoSEC, VkFrameBoundaryTensorsARM> prefix{};
 
   bool Append(VkSubmitInfo& info, uint32_t index, VkCommandBuffer command) {
-    auto* node = static_cast<const VkBaseInStructure*>(info.pNext);
-    while (node && node->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO) node = node->pNext;
-    if (node) {
-      group = *reinterpret_cast<const VkDeviceGroupSubmitInfo*>(node);
+    if (const auto* node = SubmitGroup(info)) {
+      group = *node;
       const auto mask = group.pCommandBufferDeviceMasks[index];
       if (mask != 1) return false;
       masks.assign(group.pCommandBufferDeviceMasks, group.pCommandBufferDeviceMasks + group.commandBufferCount);
@@ -216,8 +228,8 @@ SealJob* PrepareJob(VkQueue queue, uint32_t count, const Info* submits, Choice& 
   if (!job.output) return nullptr;
   job.source = use.scratch;
   VkDeviceSize motion_bytes = 0;
-  if (choice.motion_use != SIZE_MAX) {
-    const auto& motion = choice.batch->uses[choice.motion_use];
+  if (choice.motion_batch) {
+    const auto& motion = choice.motion_batch->uses[choice.motion_use];
     motion_bytes = uint64_t{motion.pitch} * motion.use.extent.height;
     job.motion_output = Reserve(motion_bytes, true);
     if (job.motion_output) job.motion_source = motion.scratch;
