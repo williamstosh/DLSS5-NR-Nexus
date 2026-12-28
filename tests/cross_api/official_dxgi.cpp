@@ -17,8 +17,8 @@ void Check(bool pass, const char* why) {
   std::exit(1);
 }
 
-// No DXGI runtime or HWND is created. The fixture publishes the same public
-// COM surface and association that ReShade creates before init_swapchain.
+// The fixture publishes the public COM surface and association that
+// ReShade creates before init_swapchain, without a DXGI runtime.
 struct Output final : IDXGIOutput {
   ULONG references = 1;
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
@@ -371,6 +371,24 @@ int main() {
   Check(!detail::Verify(module, native.get(), &identity), "reject wrong unwrapped chain");
   proxy->native = native.get();
   Check(detail::Verify(module, native.get(), &identity), "verified proxy");
+
+  // Same dimensions and visibility. Only the overlay's method probe must see
+  // the unmodified host table, even while the add-on is still loaded.
+  for (const bool probe : {false, true}) {
+    WNDCLASSW wc{};
+    wc.hInstance = module;
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpszClassName = probe ? L"EOSOVHDummyWindowClass" : L"NexusHiddenOutput";
+    Check(RegisterClassW(&wc) != 0, "register hidden window");
+    auto window = CreateWindowW(wc.lpszClassName, L"", WS_POPUP, 0, 0, 2, 2, nullptr, nullptr, module, nullptr);
+    Check(window != nullptr, "create hidden window");
+    const bool attached = detail::Attach(module, chain, native.get(), window, {}, false);
+    void** seen = nullptr;
+    Check(detail::Copy(proxy.get(), &seen) && (seen == identity.base) == probe && attached != probe,
+          "overlay probe keeps host methods and a hidden game output still binds");
+    official::Release(chain, false);
+    Check(DestroyWindow(window) && UnregisterClassW(wc.lpszClassName, module), "release hidden window");
+  }
   reshade::api::swapchain_desc desc{};
   desc.fullscreen_state = true;
   desc.fullscreen_refresh_rate = 60000.f / 1001.f;
