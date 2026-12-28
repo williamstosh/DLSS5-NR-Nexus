@@ -308,11 +308,10 @@ void OnUnitySceneEvent() noexcept {
 bool Update(const ScreenFrame& input, ScreenState* applied) noexcept {
   auto frame = input;
   std::lock_guard lock(control_mutex);
-  if (control.frame.owner && frame.owner != control.frame.owner) {
-    if (!control.frame.independent || !frame.independent) return false;
-    // The source's selected output has changed during a resize.
-    control.Restore();
-  }
+  const bool different = control.frame.owner && frame.owner != control.frame.owner;
+  if (different && frame.independent != control.frame.independent) return false;
+  // The Bridge already selected the replacement source on its own turn.
+  if (different && frame.independent) control.Restore();
   if (control.frame.owner && frame.independent && frame.window == control.frame.window) {
     // ResizeBuffers can be the last source event before a hot disable.
     control.frame.width = frame.width;
@@ -347,6 +346,16 @@ bool Update(const ScreenFrame& input, ScreenState* applied) noexcept {
                         || frame.family == Family::eRespawn || frame.family == Family::eCreation));
   }
 #endif
+  if (different && !frame.independent) {
+    // A hidden splash chain may never issue another Present. As in the
+    // Bridge's Select, only compare the two actual outputs. A temporary
+    // minimize leaves the current lease alone.
+    const auto previous = control.frame.window;
+    if (!wanted || !frame.owner || !frame.sequence || !frame.window || previous == frame.window
+        || IsWindowVisible(previous) || IsIconic(GetAncestor(previous, GA_ROOT))
+        || !IsWindowVisible(frame.window) || IsIconic(GetAncestor(frame.window, GA_ROOT))) return false;
+    control.Restore();
+  }
   if (control.frame.owner && (!wanted || frame.window != control.frame.window || frame.engine != control.frame.engine
       || frame.family != control.frame.family || frame.independent != control.frame.independent
       || (control.frame.sr && (!frame.sr || frame.automatic != control.frame.automatic)))) control.Restore();
