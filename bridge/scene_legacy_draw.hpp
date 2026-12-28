@@ -67,6 +67,14 @@ struct Clip {
   float min_depth = 0.f, max_depth = 1.f;
 };
 
+// Sampler bindings include immutable material textures which never
+// appear as targets in the scene graph. Only their view and unit matter.
+struct Material {
+  api::resource_view view{};
+  uint32_t slot = 0;
+  explicit operator bool() const noexcept { return view.handle != 0; }
+};
+
 struct Draw {
   api::command_list* list = nullptr;
   uint64_t sequence = 0, pipeline = 0;
@@ -86,6 +94,7 @@ struct Draw {
   api::blend_op op = api::blend_op::add;
   bool factors_known = false, mask_known = false;
   Clip (*clip)() noexcept = nullptr;
+  std::span<const Material> materials;
 };
 
 struct Pass {

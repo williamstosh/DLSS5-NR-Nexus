@@ -4,6 +4,11 @@
 #include <array>
 #include <cstdio>
 
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#include "vulkan_test_api_stubs.hpp"
+#pragma warning(pop)
+
 namespace {
 
 using namespace renodx::addons::dlss5::bridge::legacy;
@@ -128,6 +133,37 @@ void OutputAssociation() {
   CHECK(!fields.motion && fields.motion.id == motion.id && fields.motion_order == 25);
 }
 
+void MaterialBindings() {
+  struct Device final : nr::test::vk::DeviceApiStubs {
+    api::resource get_resource_from_view(api::resource_view view) const override { return {view.handle}; }
+  } device;
+  for (const auto type : {api::device_api::d3d9, api::device_api::opengl, api::device_api::d3d10}) {
+    events::State state;
+    state.device = &device;
+    state.type = type;
+    state.demand = guides;
+    const auto texture = type == api::device_api::opengl ? (uint64_t{GL_TEXTURE_2D} << 40) | 6u : 6u;
+    api::sampler_with_resource_view binding{{}, {texture}};
+    const api::descriptor_table_update update{{}, 3, 0, 1, api::descriptor_type::sampler_with_resource_view, &binding};
+    state.Descriptors(api::shader_stage::pixel, {}, 0, update);
+    CHECK(state.images.empty() && state.reads.empty());
+    if (type == api::device_api::d3d10) {
+      CHECK(state.materials.empty());
+      continue;
+    }
+    state.sink.edit = [](void*, const Draw& draw) noexcept {
+      return draw.materials.size() == 1 && draw.materials[0].slot == 3 && draw.reads.empty();
+    };
+    CHECK(state.Execute({.vertices = 91, .instances = 1}));
+    state.Destroy({texture}, true);
+    CHECK(state.materials.empty());
+    state.Descriptors(api::shader_stage::pixel, {}, 0, update);
+    binding.view = {};
+    state.Descriptors(api::shader_stage::pixel, {}, 0, update);
+    CHECK(state.materials.empty());
+  }
+}
+
 void SourceEvents() {
   namespace ev = renodx::addons::dlss5::bridge::legacy::events;
   ev::State state;
@@ -185,9 +221,21 @@ void SourceEvents() {
   CHECK(fields.depth.width == 1280 && fields.depth.height == 720 && fields.depth.storage_height == 1080);
   const auto image = ToImage(fields.motion);
   CHECK(image.format == DXGI_FORMAT_R16G16_SNORM && image.width == 1280 && image.height == 720);
+  state.type = api::device_api::d3d9;
+  const api::resource output{10}, unbound{};
+  ev::StreamOutput(nullptr, 0, 1, &output, nullptr, nullptr, nullptr, nullptr);
+  CHECK(!ev::DrawVertices(nullptr, 12, 1, 5, 0));
+  CHECK(result.draws == 19 && result.edits == 18);
+  ev::StreamOutput(nullptr, 0, 1, &unbound, nullptr, nullptr, nullptr, nullptr);
+  CHECK(ev::DrawVertices(nullptr, 12, 1, 5, 0));
+  state.type = api::device_api::d3d10;
+  state.write = true;
+  ev::StreamOutput(nullptr, 0, 1, &output, nullptr, nullptr, nullptr, nullptr);
+  CHECK(!ev::DrawVertices(nullptr, 0, 0, 0, 0));
+  CHECK(result.draws == 21 && result.edits == 19 && result.depth_write);
   state.active = false;
   CHECK(!ev::DrawVertices(nullptr, 3, 1, 0, 0));
-  CHECK(result.draws == 19);
+  CHECK(result.draws == 21);
   ev::observers.clear();
   ev::attached.store(false);
 }
@@ -199,6 +247,7 @@ int main() {
   Temporal(true);
   Independent();
   OutputAssociation();
+  MaterialBindings();
   SourceEvents();
   if (!failures) std::puts("legacy Scene Feed graph and source events (CPU mock) OK");
   return failures ? 1 : 0;

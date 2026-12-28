@@ -108,6 +108,8 @@ struct State {
   std::unordered_map<uint64_t, Surface> views;
   std::unordered_map<uint32_t, uint64_t> gl_textures;
   std::vector<Surface> reads, outputs, image_reads, image_writes;
+  std::vector<Material> materials;
+  bool processing_vertices = false;
   Surface displayed, depth;
   api::viewport viewport{};
   bool test = true, write = true;
@@ -185,9 +187,10 @@ struct State {
     return image;
   }
 
-  static void Bind(std::vector<Surface>& table, Surface image, uint32_t slot) {
+  template <class T>
+  static void Bind(std::vector<T>& table, T image, uint32_t slot) {
     const auto it = std::lower_bound(table.begin(), table.end(), slot,
-        [](const Surface& item, uint32_t index) { return item.slot < index; });
+        [](const T& item, uint32_t index) { return item.slot < index; });
     if (it != table.end() && it->slot == slot) {
       if (image) *it = image;
       else table.erase(it);
@@ -224,6 +227,14 @@ struct State {
           ? static_cast<const api::sampler_with_resource_view*>(update.descriptors)[i].view
           : static_cast<const api::resource_view*>(update.descriptors)[i];
       if (update.type != Type::unordered_access_view) {
+        // DX10 reads the sampler state directly. DX9 and GL report
+        // these bindings even for textures which were never rendered to.
+        if (demand.temporal && type != api::device_api::d3d10) {
+          const auto target = view.handle >> 40;
+          const bool material = type == api::device_api::d3d9
+              || ((target == GL_TEXTURE_2D || target == GL_TEXTURE) && uint32_t(view.handle));
+          Bind(materials, Material{material ? view : api::resource_view{}, slot}, slot);
+        }
         Bind(reads, View(view, slot), slot);
         continue;
       }
@@ -411,7 +422,18 @@ struct State {
     graph.Transfer(dst, src, resolve, full, order);
   }
 
+  void ReleaseMaterial(uint64_t handle) noexcept {
+    if (materials.empty()) return;
+    if (type == api::device_api::opengl) {
+      if ((handle >> 40) != GL_TEXTURE && (handle >> 40) != GL_TEXTURE_2D) return;
+      std::erase_if(materials, [&](const Material& item) { return uint32_t(item.view.handle) == uint32_t(handle); });
+    } else {
+      std::erase_if(materials, [&](const Material& item) { return item.view.handle == handle; });
+    }
+  }
+
   void ReleaseView(api::resource_view view) noexcept {
+    ReleaseMaterial(view.handle);
     view.handle = Canonical(view.handle);
     if (!view.handle) return;
     if (!views.erase(view.handle) && type != api::device_api::opengl) return;
@@ -422,6 +444,7 @@ struct State {
   }
 
   void Destroy(api::resource resource, bool deleting) {
+    ReleaseMaterial(resource.handle);
     resource.handle = Canonical(resource.handle);
     if (!resource.handle) return;
     const auto it = images.find(resource.handle);
@@ -475,6 +498,7 @@ struct State {
       }
       draw.colors = std::span(colors.data(), count);
       draw.reads = reads;
+      draw.materials = materials;
       draw.depth = depth;
       draw.viewport = viewport;
       if (type == api::device_api::opengl && viewport.height > 0) {
@@ -581,20 +605,33 @@ inline bool Update(api::device* device, const void* data, api::resource dest, ui
   return false;
 }
 
+// The D3D9 host brackets ProcessVertices with stream-output binds
+// and a draw event. The operation writes a vertex buffer, not the scene.
+inline void StreamOutput(api::command_list* list, uint32_t first, uint32_t count, const api::resource* buffers,
+                         const uint64_t*, const uint64_t*, const api::resource*, const uint64_t*) {
+  if (first) return;
+  Visit(nullptr, list, [&](State& state) {
+    if (state.type == api::device_api::d3d9) state.processing_vertices = count && buffers && buffers[0].handle;
+  });
+}
 inline bool DrawCall(api::command_list* list, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
                      bool indexed = false, int32_t offset = 0, bool compute = false, bool direct = true) {
   bool replaced = false;
   Visit(nullptr, list, [&](State& state) {
-    if (replaced) return;
+    if (replaced || state.processing_vertices) return;
+    // D3D10 DrawAuto is exposed as draw(0, 0, 0, 0). Observe one
+    // indirect command without replaying or reading the vertex count.
+    const bool automatic = state.type == api::device_api::d3d10 && direct && !indexed && !compute
+        && !count && !instances && !first && !first_instance;
     Draw draw = compute ? Draw{} : state.blend;
-    draw.vertices = count;
-    draw.instances = instances;
+    draw.vertices = automatic ? 1u : count;
+    draw.instances = automatic ? 1u : instances;
     draw.indexed = indexed;
     draw.first = first;
     draw.first_instance = first_instance;
     draw.base_vertex = offset;
     draw.compute = compute;
-    draw.direct = direct;
+    draw.direct = direct && !automatic;
     replaced = state.Execute(draw);
   });
   return replaced;
@@ -738,6 +775,7 @@ class Observer {
       }
       auto& source = *state_;
       source.demand = demand;
+      if (!demand.temporal) source.materials.clear();
       source.sink = sink;
       source.sequence = sequence;
       source.order = 0;
@@ -792,6 +830,7 @@ inline void Events(bool install) {
   NR_LEGACY_EVENT(bind_pipeline_states, States);
   NR_LEGACY_EVENT(push_descriptors, Descriptors);
   NR_LEGACY_EVENT(push_constants, Constants);
+  NR_LEGACY_EVENT(bind_stream_output_buffers, StreamOutput);
   NR_LEGACY_EVENT(draw, DrawVertices);
   NR_LEGACY_EVENT(draw_indexed, DrawIndexed);
   NR_LEGACY_EVENT(dispatch, Dispatch);

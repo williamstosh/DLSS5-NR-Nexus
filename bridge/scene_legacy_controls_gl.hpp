@@ -147,28 +147,30 @@ class GlMaterials {
   void Bind(const Draw& draw, int32_t bias) noexcept {
     if (!bias || !Load()) return;
     GLint saved = 0;
-    for (const auto& image : draw.reads) {
-      if (!image || image.slot >= static_cast<uint32_t>(units_) || image.resource.handle >> 40 != GL_TEXTURE_2D) continue;
+    for (const auto& image : draw.materials) {
+      if (!image || image.slot >= static_cast<uint32_t>(units_)) continue;
       const auto unit = image.slot;
       auto& slot = slots_[unit];
       const auto bound = Binding(unit);
-      if (slot.texture && slot.adjusted == bound && slot.texture == image.resource.handle) {
+      if (slot.texture && slot.adjusted == bound && slot.texture == image.view.handle) {
         slot.used = true;
         continue;
       }
       if (slot.texture) Release(unit, slot);
       slot.game = Binding(unit);
-      if (!slot.game) {
+      // ReShade 6.9 multibind on pre-4.5 GL reports GL_TEXTURE
+      // without a target. Check its 2D binding before adjusting it.
+      if (!slot.game || image.view.handle >> 40 == GL_TEXTURE) {
         if (!saved) glGetIntegerv(ACTIVE, &saved);
         active_(UNIT + unit);
         GLint texture = 0;
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
-        if (!texture || static_cast<GLuint>(texture) != static_cast<GLuint>(image.resource.handle)) continue;
+        if (!texture || static_cast<GLuint>(texture) != static_cast<GLuint>(image.view.handle)) continue;
       }
       if (!Prepare(slot, bias)) continue;
       if (!slot.listed) touched_[count_++] = unit;
       slot.listed = true;
-      slot.texture = image.resource.handle;
+      slot.texture = image.view.handle;
       slot.used = true;
       bind_(unit, slot.adjusted);
     }

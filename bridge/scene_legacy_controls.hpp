@@ -219,7 +219,7 @@ struct D3D9 {
 
   bool Bind(IDirect3DDevice9* device, const Draw& draw, int32_t bias) noexcept {
     if (!bias) return false;
-    for (const auto& read : draw.reads) {
+    for (const auto& read : draw.materials) {
       const auto i = read.slot;
       if (i >= original.size() || (changed & (1u << i))) continue;
       DWORD minify, mag, levels, u, v, w;
