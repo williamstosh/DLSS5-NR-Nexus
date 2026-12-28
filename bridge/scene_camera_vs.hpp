@@ -200,10 +200,11 @@ class Observer {
     }
   }
 
-  void Init(api::resource resource, const api::resource_desc& desc, const api::subresource_data* initial) noexcept {
+  void Init(api::resource resource, const api::resource_desc& desc, const api::subresource_data* initial,
+            bool phase = false) noexcept {
     if (!resource.handle || desc.type != api::resource_type::buffer
         || (desc.usage & api::resource_usage::constant_buffer) == api::resource_usage::undefined
-        || desc.buffer.size < 64 || desc.buffer.size > UINT32_MAX) return;
+        || desc.buffer.size < (phase ? 16u : 64u) || desc.buffer.size > UINT32_MAX) return;
     Destroy(resource);
     try {
       if (!store_) store_ = std::make_unique<Store>();
@@ -242,7 +243,7 @@ class Observer {
 #endif
     if (!data || offset >= b.bytes) return;
     if (size == UINT64_MAX) size = b.bytes - offset;
-    if (size < 64 || size > b.bytes - offset || (offset | size) % 16) return;
+    if (size < (std::min)(b.bytes, 64u) || size > b.bytes - offset || (offset | size) % 16) return;
     // D3D11.1 may discard the rest. Never search an old or zero-filled
     // prefix. Store the observed interval relative to its own start.
     const auto floats = static_cast<uint32_t>(size / sizeof(float));
@@ -306,6 +307,20 @@ class Observer {
     if (s.first < b.first || s.first >= b.end) return {};
     const uint32_t count = (std::min)(s.end, b.end) - s.first;
     const auto* data = Read({s.resource, b.written, s.first - b.first, count, 1});
+    return data ? std::span<const float>(data, count) : std::span<const float>{};
+  }
+
+  // Pixel shader constants and VS constants share the upload store, not
+  // their register namespace. Sample the PS range without rebinding a VS.
+  std::span<const float> BoundRange(const api::buffer_range& range) const noexcept {
+    if (!store_ || !range.buffer.handle || range.offset % sizeof(float)) return {};
+    const auto it = store_->buffers.find(range.buffer.handle);
+    if (it == store_->buffers.end()) return {};
+    const auto& b = it->second;
+    const auto first = range.offset / sizeof(float);
+    if (first < b.first || first >= b.end) return {};
+    const auto count = static_cast<uint32_t>((std::min)(b.end - first, range.size / 4));
+    const auto* data = Read({range.buffer.handle, b.written, static_cast<uint32_t>(first - b.first), count, 1});
     return data ? std::span<const float>(data, count) : std::span<const float>{};
   }
 
