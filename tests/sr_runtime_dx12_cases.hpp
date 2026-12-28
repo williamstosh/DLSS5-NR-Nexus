@@ -35,6 +35,32 @@ inline NVSDK_NGX_Result NVSDK_CONV RejectEvaluation(ID3D12GraphicsCommandList*, 
   return NVSDK_NGX_Result_Fail;
 }
 
+// Preserve the real SDK command recording. Only the result observed by the
+// dispatcher is replaced, after NGX has accepted its private output.
+struct PrivateEvaluation {
+  static inline thread_local PrivateEvaluation* active = nullptr;
+  native::DirectEvaluateFn original = nullptr;
+  bool reject = false;
+  unsigned calls = 0;
+  int reset = -1;
+  Microsoft::WRL::ComPtr<ID3D12Resource> target;
+  Microsoft::WRL::ComPtr<ID3D12Resource> motion;
+  NVSDK_NGX_Result sdk = NVSDK_NGX_Result_Fail;
+
+  static NVSDK_NGX_Result NVSDK_CONV Evaluate(
+      ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params,
+      PFN_NVSDK_NGX_ProgressCallback progress) {
+    auto& call = *active;
+    ++call.calls;
+    call.target = native::GetD3D12Resource(params, NVSDK_NGX_Parameter_Output);
+    call.motion = native::GetD3D12Resource(params, NVSDK_NGX_Parameter_MotionVectors);
+    call.reset = native::GetInt(params, NVSDK_NGX_Parameter_Reset, -1);
+    call.sdk = call.original(list, handle, params, progress);
+    if (call.reject && NVSDK_NGX_SUCCEED(call.sdk)) return RejectEvaluation(list, handle, params, progress);
+    return call.sdk;
+  }
+};
+
 // The caller's Core is still live, but the detours are gone. Invoke the
 // production policy exactly once around each SDK callback, with no feature,
 // game-owned map, or persistent setting involved.
@@ -948,6 +974,120 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     Check(sr::Snapshot().active, "do not release an unsubmitted game's SR feature");
     submit();
     Check(!sr::Snapshot().active, "release after real queue completion and list reset");
+
+    {
+      auto session = dlss::SessionDx12::ForDevice(identity);
+      auto* runtime = session ? session->Read(nullptr) : nullptr;
+      Check(runtime && runtime->api.evaluate, "shared NGX session for embedded FSR2");
+      constexpr auto UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      constexpr auto SRV = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      auto embedded = frame;
+      embedded.source = sr::Source::TEMPORAL;
+      embedded.context = reinterpret_cast<uintptr_t>(&embedded);
+      embedded.color.state = embedded.motion.state = embedded.depth.state = SRV;
+      embedded.output.state = UAV;
+      embedded.output_view = FP16;
+      embedded.motion_view = DXGI_FORMAT_R16G16_FLOAT;
+      embedded.dynamic_resolution = true;
+      embedded.reset = false;
+      const std::vector<uint8_t> sentinel(empty.size(), 0x35);
+      auto scratch = gpu.CreateTextureTransfer(output.Get());
+      const auto run = [&](ID3D12Resource* previous, bool reject, int expected_reset,
+                           const std::vector<uint8_t>& signed_motion = {}) {
+        restore_source(sentinel);
+        if (previous) {
+          // Prove this recording wrote a fresh private image, even though
+          // the preceding successful evaluation used the same scene.
+          gpu.Transition(previous, UAV, INPUT);
+          gpu.UploadTexture(previous, scratch, empty.data(), empty.size(), OUTPUT_WIDTH * sizeof(Pixel));
+          gpu.Transition(previous, INPUT, UAV);
+        }
+        for (auto* input : {color.Get(), embedded.motion.resource, depth.Get()}) {
+          gpu.Transition(input, INPUT, SRV);
+        }
+        gpu.Transition(output.Get(), OUTPUT, UAV);
+        PrivateEvaluation call{.original = runtime->api.evaluate, .reject = reject};
+        PrivateEvaluation::active = &call;
+        runtime->api.evaluate = PrivateEvaluation::Evaluate;
+        const auto result = sr::DispatchDx12(embedded);
+        runtime->api.evaluate = call.original;
+        PrivateEvaluation::active = nullptr;
+        Check(call.calls == 1 && NVSDK_NGX_SUCCEED(call.sdk) && call.reset == expected_reset
+                  && result == (reject ? sr::DispatchResult::FAILED : sr::DispatchResult::SUCCESS),
+              "real embedded NGX call, history reset and outer result");
+        Check(call.target && !renodx::utils::directx::SameNativeObject(call.target.Get(), output.Get())
+                  && (!previous || renodx::utils::directx::SameNativeObject(call.target.Get(), previous)),
+              "NGX writes a distinct private texture for this generation");
+        if (reject) {
+          Check(sr::DispatchDx12(embedded) == sr::DispatchResult::BYPASS,
+                "the failed embedded generation defers to the original pass");
+        }
+        std::optional<d3d12_test::TextureTransfer> copied;
+        const bool direct = renodx::utils::directx::SameNativeObject(call.motion.Get(), embedded.motion.resource);
+        Check(call.motion && direct == signed_motion.empty() && call.motion->GetDesc().Format == embedded.motion_view,
+              "NGX receives the signed motion view or the original typed resource");
+        if (!direct) {
+          copied = gpu.CreateTextureTransfer(call.motion.Get());
+          gpu.Transition(call.motion.Get(), SRV, OUTPUT);
+          gpu.RecordTextureReadback(call.motion.Get(), *copied);
+          gpu.Transition(call.motion.Get(), OUTPUT, SRV);
+        }
+        for (auto* input : {color.Get(), embedded.motion.resource, depth.Get()}) {
+          gpu.Transition(input, SRV, INPUT);
+        }
+        gpu.Transition(output.Get(), UAV, OUTPUT);
+        gpu.RecordTextureReadback(output.Get(), readback);
+        gpu.Transition(call.target.Get(), UAV, OUTPUT);
+        gpu.RecordTextureReadback(call.target.Get(), scratch);
+        gpu.Transition(call.target.Get(), OUTPUT, UAV);
+        submit();
+        if (copied) {
+          const auto bytes = gpu.ReadTexture(*copied);
+          const auto row = signed_motion.size() / HEIGHT;
+          Check(copied->rows >= HEIGHT && copied->row_bytes >= row, "signed motion extent");
+          for (size_t y = 0; y < HEIGHT; ++y) {
+            Check(std::memcmp(bytes.data() + y * copied->row_bytes, signed_motion.data() + y * row, row) == 0,
+                  "entire signed motion region reached the NGX input bit-for-bit");
+          }
+        }
+        const auto private_pixels = gpu.ReadTexture(scratch);
+        Check(red_minus_green(private_pixels, OUTPUT_WIDTH / 4) > 0.f
+                  && red_minus_green(private_pixels, OUTPUT_WIDTH * 3 / 4) < 0.f,
+              "NGX actually wrote the private image before the outer result");
+        if (reject) {
+          Check(gpu.ReadTexture(readback) == sentinel, "a rejected private write left every game output byte intact");
+        } else {
+          Check(image() == private_pixels, "the committed game image matches the accepted private result");
+        }
+        return call.target;
+      };
+
+      const auto first = run(nullptr, false, 1);
+      const auto generation = sr::Snapshot().token;
+      run(first.Get(), true, 0);
+      sr::RetireDx12(embedded.source, embedded.context);
+      run(nullptr, false, 1);
+      Check(sr::Snapshot().token != generation, "new embedded SR feature recovered with fresh history");
+      const auto recovered = sr::Snapshot().token;
+      for (const bool rgba : {false, true}) {
+        auto source = gpu.Texture(WIDTH, HEIGHT,
+            rgba ? DXGI_FORMAT_R16G16B16A16_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS, INPUT);
+        embedded.motion.resource = source.Get();
+        embedded.motion_view = rgba ? DXGI_FORMAT_R16G16B16A16_SNORM : DXGI_FORMAT_R16G16_SNORM;
+        const UINT stride = WIDTH * (rgba ? 8u : 4u);
+        std::vector<uint8_t> bytes(stride * HEIGHT);
+        for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i + i / stride);
+        auto transfer = gpu.CreateTextureTransfer(source.Get());
+        gpu.UploadTexture(source.Get(), transfer, bytes.data(), bytes.size(), stride);
+        run(nullptr, false, 0, bytes);
+        Check(sr::Snapshot().token == recovered, "motion view changes preserve the embedded feature");
+      }
+      std::cout << "SR embedded typeless_to_snorm=RG16,RGBA16 evidence=NATIVE_NGX+NATIVE_GPU bit_exact=1\n";
+      sr::RetireDx12(embedded.source, embedded.context);
+      Check(!sr::Snapshot().active, "retire the isolated embedded SR generation");
+      std::cout << "SR embedded private_output=NATIVE_NGX+NATIVE_GPU post_evaluate_failure=MOCK"
+                   " sentinel=unchanged reset=1,0,1 recovery=new_generation fence=" << gpu.serial << '\n';
+    }
 
     // Optional signed provider DLLs are loaded from the supplied test depot.
     // Enter their public exports after the normal production module scan.

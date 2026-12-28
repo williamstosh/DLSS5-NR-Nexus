@@ -58,6 +58,8 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 
 在 `fg-native/sr-runtime-dx12.stdout.log` 核对 `PASS case=sr-runtime-dx12 evidence=NATIVE_NGX+NATIVE_GPU`。每个指定的库还须有一条 `SR provider=FFX OFF_ON_OFF=passed` 或 `SR provider=XeSS OFF_ON_OFF=passed`，覆盖原算法、DLSS 接管、切回、失败后恢复及下游读取。游戏后处理和最终送显另行验证。
 
+同一用例的 `SR embedded private_output=NATIVE_NGX+NATIVE_GPU` 检查内嵌接管的私有输出。成功时由下游 GPU 读取结果，故障臂在实际 NGX 录制后模拟失败（`post_evaluate_failure=MOCK`），检查原目标未写入（`sentinel=unchanged`）及恢复使用新一代历史（`reset=1,0,1`）。`typeless_to_snorm=RG16,RGBA16` 表示已在真实 NGX 调用中核对两种有符号运动纹理的类型，并由 GPU 回读确认有效区域的字节与源纹理一致。
+
 传入 FFX 库时，`SR FFX Performance=480x270 returned=640x360 ratio=2->1.5` 表示只给性能档设置 66.67% 后，倍率和分辨率查询一致，平衡档维持原值。夹具在固定大小的输入纹理中依次提交 480×270、640×360、480×270 有效区域，输出固定 960×540。三次 `SR FFX readback` 在输出中线 x=560 的红减绿应依次为正、负、正，用于核对应用实际读到的图像区域。原生 `SR NGX query` 分别记录 Performance 的原推荐、原动态范围、返回值和未修改的 Quality。
 
 `SR borrowed_shutdown=passed source=FFX recovered=XeSS owned=1` 检查调用方关闭借用的 NGX Core 后，旧会话仍有持有者时暂停接管，释放后在同一设备上新建自有会话并恢复执行。

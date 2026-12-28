@@ -153,6 +153,44 @@ inline void Run(d3d12_test::Gpu& gpu) {
   Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&depth)))
         && SUCCEEDED(gpu.device->CreateDescriptorHeap(&view_heap, IID_PPV_ARGS(&views))), "scene DSV allocation");
+  {
+    // Exercise the same optional creation hook and private metadata as the
+    // FSR2 observer. No alias is submitted and these resources are never drawn.
+    namespace hooks = runtime::native_renderer_hook;
+    namespace renderer = runtime::native_renderer;
+    const auto size = gpu.device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+    Check(size && size != UINT64_MAX, "DSV heap footprint");
+    D3D12_HEAP_DESC layout{.SizeInBytes = 2 * size, .Properties = heap, .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
+    ComPtr<ID3D12Heap> memory;
+    Check(SUCCEEDED(gpu.device->CreateHeap(&layout, IID_PPV_ARGS(&memory))), "placed DSV heap");
+    std::array<ComPtr<ID3D12Resource>, 3> images;
+    {
+      const std::unique_lock installed(hooks::mutex);
+      const bool existing = hooks::Placed::original != nullptr;
+      hooks::ObservePlacement<hooks::Placed>(gpu.device.Get());
+      bool made = true;
+      for (size_t i = 0; i < images.size(); ++i) {
+        made &= SUCCEEDED(gpu.device->CreatePlacedResource(memory.Get(), i == 1 ? size : 0, &desc,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&images[i])));
+      }
+      if (!existing) hooks::Detach<hooks::Placed>();
+      Check(made, "create two overlapping DSVs and an adjacent allocation");
+    }
+    ::scene_feed::order::Placement data;
+    UINT bytes = sizeof(data);
+    Check(SUCCEEDED(images[0]->GetPrivateData(renderer::kPlacement, &bytes, &data)) && bytes == sizeof(data)
+              && data.heap == memory.Get() && !data.bytes, "creation only stores identity and offset");
+    const auto adjacent = renderer::PlacementOf(images[1].Get());
+    Check(adjacent.offset == size && adjacent.bytes == size && !renderer::PlacementOf(depth.Get()).Known(),
+          "placed range uses the driver size, committed DSV has no placement");
+    runtime::embedded_fsr2::Recording recording;
+    recording.final_image = images[0].Get();
+    recording.built.Alias(nullptr, images[1].Get(), renderer::PlacementOf, &recording.final_image);
+    Check(recording.final_image == images[0].Get(), "adjacent DSV survives incoming alias");
+    recording.built.Alias(nullptr, images[2].Get(), renderer::PlacementOf, &recording.final_image);
+    Check(!recording.final_image && SUCCEEDED(images[0]->GetPrivateData(renderer::kPlacement, &bytes, &data))
+              && data.bytes == size, "overlap retires held image and caches the placed size");
+  }
   const auto dsv = views->GetCPUDescriptorHandleForHeapStart();
   const D3D12_DEPTH_STENCIL_VIEW_DESC view{.Format = DXGI_FORMAT_D32_FLOAT, .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D};
   gpu.device->CreateDepthStencilView(depth.Get(), &view, dsv);
