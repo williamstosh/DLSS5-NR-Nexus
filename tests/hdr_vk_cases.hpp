@@ -46,6 +46,8 @@ inline void Run(const VkDeviceCreateInfo& info, std::array<VkQueueFamilyProperti
   Check(fsr.hdr && fsr.video && fsr.FsrBridge() && fsr.Queues() == Queues::PRESENT_AND_ACQUIRE,
         "Vulkan FSR can fall back to its native SDK if the HDR upgrade fails");
   runtime::vk::PresentWindow window;
+  // The simulated window owns no Vulkan semaphore or native device.
+  window.device.device_proc = +[](VkDevice, const char*) -> PFN_vkVoidFunction { return nullptr; };
   runtime::vk::PresentSlot slot{.acquire_id = 1};
   window.module = std::make_shared<backend::client::Module>();
   window.dlaa_device = device::DlaaDeviceAvailability::READY;
@@ -100,9 +102,20 @@ inline void Run(const VkDeviceCreateInfo& info, std::array<VkQueueFamilyProperti
   source.media_identified = false;
   source.visible = {.offset = {1, 1}, .extent = {6, 6}};
   guides.raster_jitter_uv.reset();
-  Check(frame.PrepareFsr(output) && !output.depth && output.jitter_x == 0.f && output.jitter_y == 0.f
+  Check(frame.PrepareFsr(output) && output.depth == depth.Get() && output.motion == motion.Get()
+            && output.jitter_x == 0.f && output.jitter_y == 0.f
+            && frame.fg_depth == backend::vulkan::DepthSource::NATIVE,
+        "an interior view retains normalized full-raster depth and motion without stale jitter");
+  const auto partial = gpu.Texture(6, 6, DXGI_FORMAT_R16_FLOAT);
+  guides.dx12.depth = partial.Get();
+  Check(frame.PrepareFsr(output) && !output.depth && output.motion == motion.Get()
             && frame.fg_depth == backend::vulkan::DepthSource::FIXED_PLANE,
-        "an interior Vulkan depth view reports the FSR fallback plane without stale jitter");
+        "an unmapped partial depth texture cannot replace full-raster depth or discard motion");
+  guides.dx12.depth = depth.Get();
+  guides.depth.source = backend::vulkan::DepthSource::FIXED_PLANE;
+  Check(frame.PrepareFsr(output) && !output.depth && output.motion == motion.Get()
+            && frame.fg_depth == backend::vulkan::DepthSource::FIXED_PLANE,
+        "a cropped synthetic plane still needs full-raster fallback depth");
   source.visible.extent.width = 8;
   Check(!frame.PrepareFsr(output), "Vulkan HDR rejects out-of-range FSR views");
   source.visible = {};

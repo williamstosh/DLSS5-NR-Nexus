@@ -61,7 +61,7 @@ class VulkanMfg {
     bool PrepareFsr(temporal_backend::WindowFrameDx12& output) noexcept {
       const auto* data = MatchedGuides();
       if (!data || !output.complete_base || !std::isfinite(frame_ms) || frame_ms <= 0.f
-          || !vulkan_backend::ResolveFsrGuides(source, *data, output.depth)) return false;
+          || !vulkan_backend::ResolveFsrGuides(source, guides, output.depth)) return false;
       fg_depth = (output.depth ? guides.depth.source : vulkan_backend::DepthSource::FIXED_PLANE);
       output.motion = data->motion;
       output.motion_scale_x = static_cast<float>(data->width);

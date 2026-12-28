@@ -2551,6 +2551,13 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
                 && shared && shared->depth == receipt.dx12.depth && shared->depth
                 && bridge.DepthBinding() == backend::client::DepthBindingDx12::NATIVE,
             "a VSR bridge can share the application's drawn D24S8 with its active NR and FG readers");
+      auto cropped = source;
+      cropped.visible = {.offset = {1, 1}, .extent = {extent.width - 2, extent.height - 2}};
+      addon::vk::VulkanMfg::Frame fsr{cropped, receipt, 16.f, false};
+      backend::WindowFrameDx12 output{.complete_base = receipt.dx12.source_color};
+      Check(fsr.PrepareFsr(output) && output.motion == receipt.dx12.motion && output.depth == receipt.dx12.depth
+                && fsr.fg_depth == vk::DepthSource::NATIVE,
+            "FSR reuses the same full-raster normalized D24S8 and AMD motion for a visible subrect");
     }
     const auto sr_inputs = scene::Select(scene::Consumer::SR, scene::MotionSource(receipt.motion_source),
                                          addon::vk::SceneDepth(receipt.depth));

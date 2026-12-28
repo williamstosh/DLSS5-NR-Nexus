@@ -69,10 +69,10 @@ inline void ExportPresentedColor(VkCommandBuffer commands, PFN_vkCmdPipelineBarr
       0, 0, nullptr, 1, &memory, 1, &image);
 }
 
-// Both Vulkan WSI and the DXGI presenter consume motion over the original
-// application raster. An interior view limits the usable depth coverage,
+// Vulkan WSI and the DXGI presenter consume the original application raster,
 // even when video scaling changes the size of the final color.
-inline bool ResolveFsrGuides(const Source& source, const OutputDx12& guides, ID3D12Resource*& depth) noexcept {
+inline bool ResolveFsrGuides(const Source& source, const EstimateReceipt& receipt, ID3D12Resource*& depth) noexcept {
+  const auto& guides = receipt.dx12;
   const auto& extent = source.extent;
   if (!guides.motion_ready || guides.width != extent.width || guides.height != extent.height
       || !fsr_prepare::MatchesRaster(guides.motion, extent.width, extent.height)) return false;
@@ -85,7 +85,10 @@ inline bool ResolveFsrGuides(const Source& source, const OutputDx12& guides, ID3
       || visible.extent.width == 0 || visible.extent.height == 0
       || visible.extent.width > extent.width - x || visible.extent.height > extent.height - y)) return false;
   const bool full_view = default_view || (visible.extent.width == extent.width && visible.extent.height == extent.height);
-  depth = full_view && guides.depth_ready && fsr_prepare::MatchesRaster(guides.depth, extent.width, extent.height)
+  // Native normalization writes every texel. The synthetic plane writes zero
+  // outside the visible region, so only that path needs a whole-raster plane.
+  depth = (full_view || receipt.depth.source == DepthSource::NATIVE) && guides.depth_ready
+          && fsr_prepare::MatchesRaster(guides.depth, extent.width, extent.height)
       ? guides.depth : nullptr;
   return true;
 }
@@ -165,7 +168,7 @@ struct Generator {
     ID3D12Resource* depth = nullptr;
     if (source.color == VK_NULL_HANDLE || source.format != estimator->source_format
         || source.extent.width != extent.width || source.extent.height != extent.height
-        || !ResolveFsrGuides(source, input_guides, depth)
+        || !ResolveFsrGuides(source, guides, depth)
         || !fsr_prepare::MatchesRaster(input_guides.source_color, extent.width, extent.height)
         || input_guides.source_color->GetDesc().Format != estimator->dx12_format) return pending;
     const auto value = proposed_value + 1;
