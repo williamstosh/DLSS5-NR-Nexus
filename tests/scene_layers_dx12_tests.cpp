@@ -38,7 +38,9 @@ void TestDx11Snapshot() {
   context->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
   constexpr float scene[] = {0, 0, 1, 1}, overlay[] = {1, 0, 0, 1};
   context->ClearRenderTargetView(view.Get(), scene);
+  Check(!output.NothingOver(), "DX11 missing observations are not clean pictures");
   hud::dx11::Observe(context.Get(), &output, 3, 1);
+  Check(output.NothingOver(), "DX11 complete picture needs no separate copy");
   D3D11_BLEND_DESC blend{};
   auto& rt = blend.RenderTarget[0];
   rt.BlendEnable = TRUE;
@@ -52,7 +54,8 @@ void TestDx11Snapshot() {
   hud::dx11::Observe(context.Get(), &output, 6, 1);
   context->ClearRenderTargetView(view.Get(), overlay);
   hud::dx11::Observe(context.Get(), &output, 12, 1);
-  Check(output.overlay.Complete(static_cast<uintptr_t>(output.buffer)) && output.before, "DX11 saved first layer");
+  Check(!output.NothingOver() && output.overlay.Complete(static_cast<uintptr_t>(output.buffer)) && output.before,
+        "DX11 saved first layer");
   desc.Usage = D3D11_USAGE_STAGING;
   desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
   desc.BindFlags = 0;
@@ -86,10 +89,12 @@ void TestDraws() {
   Check(second.Draw(Draw::Alpha, true, 6, 1), "other command list");
   second.before = 2;
   hud::Boundary<int> boundary;
+  Check(!boundary.NothingOver(), "unseen list does not report a quiet frame");
   boundary.Add(scene);
+  Check(boundary.NothingOver(), "a proved complete picture needs no separate layer");
   boundary.Add(first);
   boundary.Add(second);
-  Check(boundary.frame.Kept() && boundary.before == 1, "earliest layer in submission order");
+  Check(!boundary.NothingOver() && boundary.frame.Kept() && boundary.before == 1, "earliest layer in submission order");
   boundary.Add(scene);
   Check(!boundary.frame.Kept() && !boundary.before, "new scene replaces the saved layer");
   boundary.Add(second);
@@ -97,10 +102,10 @@ void TestDraws() {
   hud::Drawing<int> later;
   later.Draw(Draw::Unknown, true, 3, 1);
   boundary.Add(later);
-  Check(!boundary.frame.Kept() && !boundary.before, "unclassified overwrite");
+  Check(!boundary.NothingOver() && !boundary.frame.Kept() && !boundary.before, "unclassified overwrite");
 }
 
-void TestProbe() {
+void TestProbe(bool standing) {
   constexpr UINT WIDTH = 128, HEIGHT = 72;
   constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   constexpr auto PRESENT = D3D12_RESOURCE_STATE_PRESENT;
@@ -113,13 +118,22 @@ void TestProbe() {
   auto layer = gpu.CreateTextureTransfer(candidate.Get());
   hud::layers::Detector detector;
   bool separated = false;
+  const uint64_t last = standing ? 35 : 9;
   // Moving scene, stationary opaque UI, then a full-screen post-effect.
   // Exercise the upstream same-frame GPU veto before the CPU sees the cut.
-  for (uint64_t frame = 1; frame <= 9; ++frame) {
-    const bool cut = frame == 9;
+  for (uint64_t frame = 1; frame <= last; ++frame) {
+    if (!standing && frame == 7) {
+      detector.Quiet(frame, gpu.fence->GetCompletedValue());
+      continue;
+    }
+    const bool cut = frame == last;
     std::vector<uint32_t> scene(WIDTH * HEIGHT, frame % 2 ? 0xff222222u : 0xff999999u);
     auto final = scene;
     std::fill_n(final.begin(), cut ? WIDTH * HEIGHT : 4 * WIDTH, 0xff00ee66u);
+    // A second moving object is drawn after the same opaque background.
+    // It must stay in the scene, even once the UI has held for 32 frames.
+    const size_t sprite = 20 * WIDTH + 2 * static_cast<size_t>(frame);
+    if (standing && !cut) final[sprite] = 0xff0055ffu;
     const auto upload = [&](ID3D12Resource* texture, auto& transfer, const auto& pixels, D3D12_RESOURCE_STATES state) {
       gpu.Transition(texture, state, DST);
       gpu.UploadTexture(texture, transfer, reinterpret_cast<const uint8_t*>(pixels.data()), pixels.size() * 4, WIDTH * 4);
@@ -129,7 +143,7 @@ void TestProbe() {
     upload(candidate.Get(), layer, scene, READ);
     const auto slot = static_cast<uint32_t>((frame - 1) % hud::layers::Detector::kSlots);
     auto* clean = detector.Record(gpu.device.Get(), gpu.list.Get(), slot, frame, gpu.fence->GetCompletedValue(),
-                                  {.picture = picture.Get(), .candidate = candidate.Get()});
+                                  {.picture = picture.Get(), .candidate = candidate.Get(), .standing = standing});
     if (clean) {
       // Exercise the same handoff used by the presenter after the probe:
       // the source layer stays alive independently of its double buffer.
@@ -148,13 +162,16 @@ void TestProbe() {
     detector.Submitted(slot, gpu.serial);
     const auto actual = gpu.ReadTexture(display);
     Check(std::memcmp(actual.data(), final.data(), actual.size()) == 0, "application picture changed");
+    if (!standing && frame == 8) Check(clean != nullptr, "quiet frame discarded layer continuity");
     if (cut) Check(clean != nullptr, "missing output on veto frame");
     if (!clean) continue;
     const auto result = gpu.ReadTexture(layer);
-    const auto& expected = cut ? final : scene;
+    const bool hold = !cut && (!standing || frame >= 32);
+    auto expected = hold ? scene : final;
+    if (standing && !cut) expected[sprite] = final[sprite];
     Check(std::memcmp(result.data(), expected.data(), result.size()) == 0,
           cut ? "full-screen effect mistaken for UI" : "HUD-less RGB mismatch");
-    separated |= !cut;
+    separated |= hold;
   }
   Check(separated, "no HUD-less image delivered");
 }
@@ -164,7 +181,8 @@ int main() {
   try {
     TestDx11Snapshot();
     TestDraws();
-    TestProbe();
+    TestProbe(false);
+    TestProbe(true);
     std::puts("NR_RELEASE_PARITY scene-layers-dx12 boundary dx11=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged");
 #if defined(NR_NEXUS_DEV_CONTROL)
     std::puts("PASS scene-layers-dx12 dev=1");

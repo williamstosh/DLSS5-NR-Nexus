@@ -154,6 +154,7 @@ class Interval {
  public:
   feed::discovery::DepthProjection projection;
   feed::ComPtr<ID3D11Texture2D> before_ui;
+  bool nothing_over = false;
   std::optional<scene_feed::engine::Result> recognized;
 #if defined(NR_NEXUS_DEV_CONTROL)
   struct Trace {
@@ -242,7 +243,7 @@ class Interval {
     } else {
       try {
         if (!state.layers) state.layers.emplace();
-        before_ui = state.layers->Take(reinterpret_cast<uintptr_t>(displayed));
+        before_ui = state.layers->Take(reinterpret_cast<uintptr_t>(displayed), &nothing_over);
       } catch (const std::bad_alloc&) {
         state.layers.reset();
       }

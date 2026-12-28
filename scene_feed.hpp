@@ -14,6 +14,7 @@
 
 #include "scene_availability.hpp"
 #include "temporal/dev_xefg_stage_timing.hpp"
+#include "temporal/scene_options.hpp"
 #include "temporal_backend_api.hpp"
 #include "temporal_guides.hpp"
 

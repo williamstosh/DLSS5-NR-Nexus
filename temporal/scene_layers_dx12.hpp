@@ -243,6 +243,7 @@ struct Stream {
   std::vector<std::shared_ptr<Output>> buffers;
   dx11::Watch application11;
   native_fg_input::Receipt images;
+  bool nothing_over = false;
   std::shared_ptr<layers::Detector> detector;
   Submission work;
 
@@ -278,15 +279,25 @@ struct Stream {
     }
   }
 
-  Snapshot Take(uint64_t buffer) {
+  Snapshot Take(uint64_t buffer, bool& whole) {
+    whole = false;
     std::lock_guard lock(output_mutex);
     for (auto& entry : buffers) {
       if (entry->buffer == buffer) {
         auto boundary = std::exchange(entry->current, {});
+        whole = boundary.NothingOver();
         if (boundary.frame.Kept()) return std::move(boundary.before);
       }
     }
     return {};
+  }
+
+  // live.cpp BeforeInterfaceLocked: when the displayed colour is already
+  // the clean layer, consumers use their own same-frame colour reference.
+  void Quiet(uint64_t epoch, uint64_t sequence) {
+    images = {.epoch = epoch, .sequence = sequence};
+    nothing_over = true;
+    if (detector && work.fence) detector->Quiet(sequence, work.fence->GetCompletedValue());
   }
 
   // Probe only the application's real source, before NR/ReShade writes.
@@ -294,6 +305,7 @@ struct Stream {
   // ring's allocator, outstanding Signal recovery and device retirement.
   bool Record(ID3D12CommandQueue* queue, ID3D12Resource* color, Snapshot copy, uint64_t epoch, uint64_t sequence,
               ID3D12Resource* staged = nullptr) {
+    nothing_over = false;
     if (!work.fence) {
       if (FAILED(queue->GetDevice(IID_PPV_ARGS(&work.device)))) return false;
       work.queue = queue;
@@ -325,7 +337,8 @@ struct Stream {
     slot.inputs[1] = staged;
     auto* clean = detector->Record(work.device.Get(), slot.commands.Get(), index, sequence, done,
                                    {.picture = color, .candidate = staged ? staged : copy->image.Get(),
-                                    .state = staged ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE});
+                                    .state = staged ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    .standing = scene_feed::InterfaceStands()});
     // The detector rotates two scratch images. An asynchronous SDK read
     // can outlive either one. Reuse the DX12 candidate for the handoff.
     // A DX11 candidate belongs to the frontend; lease a separate image
@@ -362,6 +375,11 @@ struct Stream {
     return true;
   }
 };
+
+inline bool NothingOver(const std::unique_ptr<Stream>& stream, uint64_t epoch, uint64_t sequence) {
+  return stream && stream->nothing_over && scene_feed::Enabled() && stream->generation == scene_feed::Generation()
+      && stream->images.epoch == epoch && stream->images.sequence == sequence;
+}
 
 inline native_fg_input::Receipt* Current(const std::unique_ptr<Stream>& stream, uint64_t epoch, uint64_t sequence) {
   if (!stream || !scene_feed::Enabled() || stream->generation != scene_feed::Generation()) return nullptr;

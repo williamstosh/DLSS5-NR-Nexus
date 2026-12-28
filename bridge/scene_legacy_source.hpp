@@ -168,7 +168,7 @@ class Source {
         frame.alternate_linked_depth = pass.alternate_depth.linked;
       }
     }
-    if (page->RequestedHudless()) frame.before_ui = layers_.Take(displayed);
+    if (page->RequestedHudless()) frame.before_ui = layers_.Take(displayed, &frame.nothing_over);
     frame.camera = camera.camera;
     frame.jitter = camera.jitter;
     frame.jitter_known = camera.jitter_known;

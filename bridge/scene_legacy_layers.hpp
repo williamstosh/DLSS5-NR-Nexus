@@ -154,7 +154,8 @@ class Interval {
       sequence_.saved = static_cast<bool>(image_);
     }
   }
-  Image Take(api::resource displayed) noexcept {
+  Image Take(api::resource displayed, bool* nothing_over = nullptr) noexcept {
+    if (nothing_over) *nothing_over = Matches(displayed) && sequence_.target == Token() && sequence_.scene && !sequence_.draws;
     const bool complete = Matches(displayed) && sequence_.Complete(Token());
     sequence_.Clear();
     output_ = {};
@@ -311,7 +312,9 @@ class Layers {
 
   // The relay borrows the image through this Present. No back buffer
   // reference or GPU readback is needed between uses of the snapshot.
-  Image Take(api::resource displayed) noexcept { return interval_.Take(displayed); }
+  Image Take(api::resource displayed, bool* nothing_over = nullptr) noexcept {
+    return interval_.Take(displayed, nothing_over);
+  }
 
   void Reset() noexcept {
     interval_ = {};

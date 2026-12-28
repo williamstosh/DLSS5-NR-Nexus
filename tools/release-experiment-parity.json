@@ -16,7 +16,7 @@
         ["bridge/scene_legacy_source.hpp", "auto interval = observer_.Close(queue->get_immediate_command_list(), displayed);"],
         ["bridge/scene_legacy_source.hpp", "saved_.Close(pass);"],
         ["bridge/scene_legacy_source.hpp", "const auto camera = camera_.Finish(pass.temporal ? &pass : nullptr);"],
-        ["bridge/scene_legacy_source.hpp", "if (page->RequestedHudless()) frame.before_ui = layers_.Take(displayed);"],
+        ["bridge/scene_legacy_source.hpp", "if (page->RequestedHudless()) frame.before_ui = layers_.Take(displayed, &frame.nothing_over);"],
         ["bridge/scene_legacy_source.hpp", "source.controls_.Before(draw);"],
         ["bridge/scene_legacy_source.hpp", "controls_.Finish(frame);"],
         ["bridge/producer.hpp", "const bool linked = has_depth && relay->fields.linked_depth;"],
@@ -71,11 +71,11 @@
     {
       "id": "scene-layers-dx12",
       "state": "ready",
-      "intent": ["NRSceneFeed"],
+      "intent": ["NRSceneFeed", "NRUnifiedDLSSSR"],
       "commands": [],
       "producer": "DX11 and DX12 save the picture before the first blended overlay. The DX11 frontend packs the pair together. DX12 uses actual list submission order.",
       "consumer": "The guided FG presenter takes the optional HUD-less image or its matching NR edit. Game UI and HUD-less tags remain independent of M/D.",
-      "success": "On WARP the learned layer omits a stationary overlay and preserves the original picture.",
+      "success": "WARP checks that the learned layer omits stationary UI, retains moving sprites when InterfaceStands is enabled and preserves the application picture through a quiet frame.",
       "refusal": "An intervening write replaces the candidate. A full-screen effect keeps the exact current display pixels.",
       "fallback": "No new discovery when Scene Feed is off or the game supplies matching layers. No change to FG protocol or algorithm.",
       "sources": [
@@ -84,6 +84,8 @@
         ["temporal/scene_layer_policy_dx12.hpp", "frame.Add(share);"],
         ["temporal/scene_layers_dx12.hpp", "if (copy && native_fg_input::RecordCopy("],
         ["temporal/scene_layers_dx12.hpp", "auto* clean = detector->Record("],
+        ["temporal/scene_layers_dx12.hpp", ".standing = scene_feed::InterfaceStands()"],
+        ["temporal/scene_layers_dx12.hpp", "detector->Quiet(sequence,"],
         ["temporal_window.hpp", "ObserveStandaloneLayers("],
         ["temporal_window.hpp", "use(image, &inputs->hudless);"],
         ["present_path.hpp", "scene_layers::Current(stream.discovered_layers,"]

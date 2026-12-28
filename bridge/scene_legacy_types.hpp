@@ -39,6 +39,7 @@ struct Frame {
   bool linked_depth = false;
   uint32_t width = 0, height = 0;
   uint64_t reference = 0;
+  bool nothing_over = false;
   Image alternate_motion, alternate_depth;
   bool alternate_linked_depth = false;
   bool jitter_declared = false, jitter_mixed = false, reset = false;

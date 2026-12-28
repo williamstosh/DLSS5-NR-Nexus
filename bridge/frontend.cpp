@@ -601,6 +601,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
             [&](bridge::Dx9Source::Path path, int64_t qpc) {
               sink.BeginFrame(window, source_api, color, metadata,
                   path == bridge::Dx9Source::Path::SHARED, qpc, path == bridge::Dx9Source::Path::SHARED);
+              sink.NothingOver(legacy_frame.nothing_over);
               ticket = sink.GetDepthTicket(qpc);
               if (!ticket.sequence) {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -664,6 +665,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
             [&](bridge::Dx10Source::Route path, int64_t qpc) {
               const bool scene = path != bridge::Dx10Source::Route::NONE;
               sink.BeginFrame(window, source_api, color, metadata, scene, qpc, scene);
+              sink.NothingOver(legacy_frame.nothing_over);
             },
             [&](ID3D11DeviceContext* immediate, ID3D11Texture2D* image, const bridge::legacy::Relay11& staged) {
               auto relay = staged;
@@ -734,6 +736,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
             sink.RequestedCamera(), output->relearn_camera,
             {candidate.texture.Get(), sink.RequestedCamera() ? &candidate.camera : nullptr,
              &candidate.sample, output->relearn_camera}, sink.RequestedHudless());
+        sink.NothingOver(scene_interval.nothing_over);
         output->relearn_camera = false;
         accepted = submit_current(immediate, displayed, candidate, source_depth_dx11, fields ? &*fields : nullptr);
         if (!accepted) output->camera11 = {};
@@ -812,6 +815,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
             [&](bridge::GlSource::Route path, bool can_export_depth, int64_t qpc) {
               sink.BeginFrame(window, source_api, color, metadata, can_export_depth, qpc,
                               path != bridge::GlSource::Route::NONE);
+              sink.NothingOver(legacy_frame.nothing_over);
             }, legacy_frame);
 #if defined(NR_NEXUS_DEV_CONTROL)
         const auto tick = GetTickCount64();

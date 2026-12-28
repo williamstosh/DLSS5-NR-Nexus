@@ -491,7 +491,11 @@ void CheckSceneRestart() {
             && !session.RequestedMotion() && session.RequestedDepth() == bridge::DepthDemand::NONE,
         "an independent H request uses only the selected color slot");
   session.PublishHudless(0, 0);
-  Check(!requests.Hudless(session, 0), "a missing layer does not repeat the previous surface");
+  Check(!requests.Hudless(session, 0) && !requests.NothingOver(session, 0),
+        "a missing layer does not repeat the previous surface or prove a clean picture");
+  session.PublishHudless(0, 0, true);
+  Check(requests.NothingOver(session, 0) && !requests.NothingOver(session, 1) && !requests.Hudless(session, 0),
+        "an observed clean frame reuses only the selected colour without opening a stale layer");
   session.PublishHudless(0, 27);
   auto pending = box.frame;
   pending.sequence = turn;
@@ -503,6 +507,8 @@ void CheckSceneRestart() {
   session.discover_requested = TRUE | bridge::Session::HUDLESS;
   Check(box.Claim(Owner::POSTED, Owner::RECEIVER), "late fence still supplies its color");
   Check(!requests.Hudless(session, 0), "a layer queued before OFF cannot enter a restarted request");
+  session.PublishHudless(0, 0, true);
+  Check(!requests.NothingOver(session, 0), "a quiet frame queued before OFF cannot enter a restarted request");
   auto selected = box.frame;
   requests.Filter(selected);
   requests.Filter(pending);

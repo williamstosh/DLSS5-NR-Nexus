@@ -150,6 +150,7 @@ struct alignas(64) Mailbox {
   // This v11 word was always zero. Only this marker authorizes reading
   // the corresponding optional handle in the session's old padding.
   static constexpr uint32_t HUDLESS = 0x3148524e;  // NRH1
+  static constexpr uint32_t NOTHING_OVER = 0x3151524e;  // NRQ1: the source colour itself, no handle
   uint32_t layer = 0;
   Frame frame;
 
@@ -270,12 +271,14 @@ struct alignas(64) Session {
   bool RequestedHudless() const noexcept { return (discover_requested & HUDLESS) != 0; }
 
   // Published with the frame, while the producer owns this mailbox.
-  void PublishHudless(uint32_t slot, uint64_t texture) noexcept {
+  void PublishHudless(uint32_t slot, uint64_t texture, bool nothing_over = false) noexcept {
     auto& box = slots[slot];
     box.layer = 0;
     if (texture && RequestedHudless()) {
       hudless[slot] = texture;
       box.layer = Mailbox::HUDLESS;
+    } else if (nothing_over && RequestedHudless()) {
+      box.layer = Mailbox::NOTHING_OVER;
     }
   }
 
@@ -376,6 +379,11 @@ struct SceneRequestWindow {
   SceneLens Lens(const Session& session, uint32_t slot) const noexcept {
     return session.RequestedScene() && slot < SLOT_COUNT && session.slots[slot].frame.sequence > retired_through
         ? session.lenses[slot] : SceneLens{};
+  }
+
+  bool NothingOver(const Session& session, uint32_t slot) const noexcept {
+    return session.RequestedHudless() && slot < SLOT_COUNT && session.slots[slot].frame.sequence > retired_through
+        && session.slots[slot].layer == Mailbox::NOTHING_OVER;
   }
 
   uint64_t Hudless(const Session& session, uint32_t slot) const noexcept {

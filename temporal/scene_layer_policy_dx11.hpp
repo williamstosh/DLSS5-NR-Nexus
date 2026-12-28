@@ -20,6 +20,12 @@ struct Output {
   D3D11_TEXTURE2D_DESC shape{};
   layers::Sequence overlay;
   ComPtr<ID3D11Texture2D> before;
+
+  // OutputPresented: a complete picture was actually put there and no
+  // later colour draw covered it. A missed/failed snapshot is not quiet.
+  bool NothingOver() const noexcept {
+    return overlay.scene && overlay.target == static_cast<uintptr_t>(buffer) && !overlay.draws;
+  }
 };
 
 // live_d3d11.cpp DrawKind: a stencil-only mask does not touch RGB.

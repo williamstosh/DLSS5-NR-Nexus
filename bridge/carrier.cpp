@@ -860,6 +860,7 @@ int Run(Session* session, SceneSlot* extension) {
         scene.motion = imported;
       }
       if (!editing && SceneLayers(route)) {
+        if (scene_requests.NothingOver(*session, selected)) extra.layer = SceneDeliveryEx::NOTHING_OVER;
         const auto handle = scene_requests.Hudless(*session, selected);
         struct ColorPlane {
           uint64_t texture;

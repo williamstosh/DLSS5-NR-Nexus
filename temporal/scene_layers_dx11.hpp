@@ -34,10 +34,12 @@ struct Watch {
     active.store(!watched.empty(), std::memory_order_release);
   }
 
-  ComPtr<ID3D11Texture2D> Take(uint64_t color) {
+  ComPtr<ID3D11Texture2D> Take(uint64_t color, bool* nothing_over = nullptr) {
+    if (nothing_over) *nothing_over = false;
     for (const auto& item : buffers) {
       if (item->buffer != color) continue;
       const bool kept = item->overlay.Complete(static_cast<uintptr_t>(color));
+      if (nothing_over) *nothing_over = item->NothingOver();
       item->overlay.Clear();
       if (kept) return item->before;
       return {};

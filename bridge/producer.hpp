@@ -54,6 +54,7 @@ class Producer {
   struct Capture {
     Frame frame;
     SceneLens lens;
+    bool nothing_over = false;
   };
   std::array<Capture, 8> history_{};
   Frame current_;
@@ -326,7 +327,10 @@ class Producer {
     box.frame = frame;
     if (channel_->extra) channel_->extra[target.index] = {.other = deliver ? other : SceneSample{}};
     session.lenses[target.index] = deliver ? history_[frame.sequence % history_.size()].lens : SceneLens{};
-    session.PublishHudless(target.index, deliver ? hudless : 0);
+    const auto& recorded = history_[frame.sequence % history_.size()];
+    session.PublishHudless(target.index, deliver ? hudless : 0,
+                            recorded.nothing_over && recorded.frame.sequence == frame.sequence
+                            && (!source_qpc || recorded.frame.source_qpc == source_qpc));
     box.Publish(Owner::POSTED);
     InterlockedIncrement(&session.submitted);
     InterlockedExchange(&session.source_us, static_cast<LONG>(
@@ -452,6 +456,11 @@ class Producer {
   }
   bool RequestedScene() const noexcept {
     return channel_ && channel_->session->RequestedScene();
+  }
+  // Snapshot the classification with the source frame. Delayed relays
+  // must not borrow the overlay state of the frame now being recorded.
+  void NothingOver(bool known) noexcept {
+    history_[current_.sequence % history_.size()].nothing_over = known && RequestedHudless();
   }
   bool RequestedHudless() const noexcept {
     return channel_ && channel_->session->RequestedHudless();

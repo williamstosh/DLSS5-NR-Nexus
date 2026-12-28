@@ -119,6 +119,11 @@ void Snapshot() {
   legacy::Layers layers;
   layers.Open(&adapter, output.resource, desc.Width, desc.Height, true);
   constexpr float scene[]{0, 0, 1, 1}, overlay[]{1, 0, 0, 1};
+  bool quiet = false;
+  layers.OnDraw(draw);
+  Check(!layers.Take(output.resource, &quiet) && quiet, "complete scene with no overlay");
+  Check(!layers.Take(output.resource, &quiet) && !quiet, "missing interval is not a quiet frame");
+  layers.Open(&adapter, output.resource, desc.Width, desc.Height, true);
   layers.OnDraw(draw);
   device->ClearRenderTargetView(view.Get(), scene);
   D3D10_BLEND_DESC blend{};

@@ -131,6 +131,11 @@ struct SceneDeliveryEx {
   SceneDelivery scene;
   ID3D12Resource* hudless = nullptr;
   bool hudless_requested = false;
+  // The carrier can report that the colour is already the clean image.
+  // An older add-on leaves this former padding byte untouched.
+  uint8_t layer = 0;
+  static constexpr uint8_t NOTHING_OVER = 0x51;
+  bool NothingOver() const noexcept { return layer == NOTHING_OVER; }
   // The x64 query already pads to the next fence pointer.
   SceneLens::Kind projection = SceneLens::Kind::UNKNOWN;
   float vertical_focal = 0.f;

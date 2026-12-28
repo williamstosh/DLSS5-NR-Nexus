@@ -73,6 +73,10 @@ struct Boundary {
   layers::Frame frame;
   Snapshot before;
 
+  // Whole() also accepts a known offscreen source with no draws. A swap
+  // buffer needs a real replacement first; an empty recording proves nothing.
+  bool NothingOver() const noexcept { return frame.drawn && frame.Whole(); }
+
   void Add(const Drawing<Snapshot>& recording) {
     auto share = recording.part;
     share.saved = bool(recording.before);
