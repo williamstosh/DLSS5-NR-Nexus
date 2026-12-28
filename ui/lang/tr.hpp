@@ -2976,6 +2976,8 @@ inline constexpr Translation kTr[] = {
     {"Open Nexus window", "Nexus penceresini aç"},
     {"Continue here", "Burada devam et"},
     {"Controller", "Kontrolcü"},
+    {"Interface animations", "Arayüz animasyonları"},
+    {"Windows animation preferences are also respected.", "Windows animasyon tercihleri de dikkate alınır."},
     {"Controller button style", "Kontrolcü düğme simgeleri"},
     {"Choose the button symbols that match your controller.", "Kontrolcünüze uygun simgeleri seçin."},
     {"Open / close Nexus with controller", "Kontrolcüyle Nexus'u aç / kapat"},

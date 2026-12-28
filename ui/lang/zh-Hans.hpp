@@ -2986,6 +2986,8 @@ inline constexpr Translation kZhHans[] = {
     {"Open Nexus window", "打开 Nexus 悬浮窗"},
     {"Continue here", "在此继续"},
     {"Controller", "手柄"},
+    {"Interface animations", "界面动效"},
+    {"Windows animation preferences are also respected.", "同时遵循 Windows 的动画偏好。"},
     {"Controller button style", "手柄按键图标"},
     {"Choose the button symbols that match your controller.", "选择与你的手柄匹配的按键标识。"},
     {"Open / close Nexus with controller", "用手柄打开／关闭 Nexus"},

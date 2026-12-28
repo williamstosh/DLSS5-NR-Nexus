@@ -1367,6 +1367,7 @@ static thread_local std::unordered_map<ImGuiID, SwitchMotion> switch_motion;
 
 inline void ResetInteractionMotion() { switch_motion.clear(); }
 inline void SetInteractionMotionAllowed(bool allowed) {
+  if (interaction_motion_allowed == allowed) return;
   interaction_motion_allowed = allowed;
   if (!allowed) ResetInteractionMotion();
 }

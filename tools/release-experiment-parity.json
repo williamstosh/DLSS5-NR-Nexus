@@ -3470,6 +3470,7 @@
     "ini": { "count": 162, "sha256": "2F612BF1A7D90E7FC288BBD1B1B7ECFE80352297B9368DA16D68583A12640A4E" }
   },
   "nonGameplaySettings": {
+    "UiAnimations": { "catalogs": ["settings", "presets", "ini"], "purpose": "Enable short interface transitions while respecting Windows reduced motion; no rendering algorithm or input source change." },
     "UiFloatingMenuKey": { "catalogs": ["settings", "presets", "ini"], "purpose": "Open or close the in-game Nexus floating settings window." },
     "UiGamepadMenuChord": { "catalogs": ["settings", "presets", "ini"], "purpose": "Assign the physical controller shortcut for the Nexus window." },
     "UiGamepadIcons": { "catalogs": ["settings", "presets", "ini"], "purpose": "Choose controller button glyphs without changing game inputs or rendering." },

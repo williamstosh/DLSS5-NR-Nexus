@@ -2976,6 +2976,8 @@ inline constexpr Translation kRu[] = {
     {"Open Nexus window", "Открыть окно Nexus"},
     {"Continue here", "Продолжить здесь"},
     {"Controller", "Геймпад"},
+    {"Interface animations", "Анимации интерфейса"},
+    {"Windows animation preferences are also respected.", "Настройки анимации Windows также учитываются."},
     {"Controller button style", "Стиль значков кнопок"},
     {"Choose the button symbols that match your controller.", "Выберите обозначения кнопок своего геймпада."},
     {"Open / close Nexus with controller", "Открыть / закрыть Nexus геймпадом"},

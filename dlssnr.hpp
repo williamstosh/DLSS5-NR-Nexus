@@ -3392,6 +3392,8 @@ inline std::array<ui::ProfileKeyEdge, 2> profile_key_edges;
 // Shared by the gameplay and ReShade input readers.
 inline std::atomic_bool hud_overlay_open{false};
 inline std::atomic_bool floating_menu_open{false};
+inline std::atomic_bool ui_animations{true};
+inline std::atomic_bool ui_system_animations{true};
 inline std::atomic_uint32_t floating_menu_key{defaults::kFloatingMenuHotkey};
 inline ui::hotkey::Edge floating_menu_key_edge;
 
@@ -33762,7 +33764,7 @@ inline bool OnReshadeOpenOverlay(reshade::api::effect_runtime* runtime,
   if (open) {
     BOOL animations = TRUE;
     if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0)) {
-      ui::SetInteractionMotionAllowed(animations != FALSE);
+      ui_system_animations.store(animations != FALSE, std::memory_order_relaxed);
     }
   } else if (!floating_menu_open.load()) {
     ui::ResetInteractionMotion();
@@ -37588,6 +37590,7 @@ inline constexpr Setting kSetFloatingMenuKey{"UiFloatingMenuKey", &floating_menu
 inline constexpr Setting kSetControllerChord{"UiGamepadMenuChord", &ui::controller::menu_chord,
     ui::controller::kDefaultChord, SettingEffect::kNone};
 inline constexpr Setting kSetControllerIcons{"UiGamepadIcons", &ui::controller::icon_style, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetUiAnimations{"UiAnimations", &ui_animations, true, SettingEffect::kNone};
 inline constexpr Setting kSetMonitorKeepVisible{"UiMonitorKeepVisible", &monitor_keep_visible, true, SettingEffect::kNone};
 inline constexpr Setting kSetScreenshotSource{
     "NRScreenshotSource", &screenshot::source_mode, 0u, SettingEffect::kNone};
@@ -38006,6 +38009,7 @@ inline constexpr const Setting* kHotkeySettings[] = {
     &kSetScreenshotFormat, &kSetScreenshotLayout,      &kSetScreenshotJpegQuality,
     &kSetScreenshotMaxMB};
 inline constexpr const Setting* kMonitorSettings[] = {&kSetMonitorKeepVisible};
+inline constexpr const Setting* kUiPreferenceSettings[] = {&kSetUiAnimations};
 inline constexpr const Setting* kDiagnosticsSettings[] = {&kSetGpuTimers, &kSetCostMeter,
     &kSetEditTrace, &kSetDebugRestore, &kSetDebugLook, &kSetPresentModelUi,
     &kSetDebugPlanes};
@@ -38024,7 +38028,7 @@ inline constexpr SettingGroup kSettingSections[] = {
     kCoreSettings,        kStrengthSettings, kLookSettings,
     kLookResultSettings, kPassLookResultSettings, kHookPointSettings, kDlssSrSettings, kHdrSettings,
     kPerformanceSettings, kStackingSettings,
-    kHotkeySettings,      kMonitorSettings, kDiagnosticsSettings, kNrFixesSettings, kSceneCalibrationSettings, kFrameGenerationSettings};
+    kHotkeySettings,      kMonitorSettings, kUiPreferenceSettings, kDiagnosticsSettings, kNrFixesSettings, kSceneCalibrationSettings, kFrameGenerationSettings};
 
 // The same planner and size policy serve controls, profiles and import preview.
 // No saved values are rewritten by a query, including unavailable legacy data.
@@ -45832,6 +45836,8 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   }
   ImGui::Separator();
   DrawSectionTheme();
+  ToggleSetting(text, kSetUiAnimations, "Interface animations",
+      "Windows animation preferences are also respected.", true);
   DrawSectionLanguage(text);
   DrawSectionIssueNotice(text);
   DrawSectionHudPosition(text);
@@ -46112,6 +46118,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
 
       if (ui::SectionHeader("Interface & notifications", nullptr, nullptr, false, &reset)) {
         DrawSectionTheme();
+        ToggleSetting(text, kSetUiAnimations, "Interface animations",
+            "Windows animation preferences are also respected.", true);
         ui::SectionGap();
         DrawSectionLanguage(text);
         DrawSectionIssueNotice(text);
@@ -46288,6 +46296,7 @@ inline void DrawSharedMenuHost(reshade::api::effect_runtime* runtime, MenuHostSt
   // One palette for the whole callback, including its popups and custom draws.
   // A clicked preference is visible on the next frame without rebuilding NR.
   ui::SetTheme(ui_theme_choice.load(std::memory_order_relaxed));
+  ui::SetInteractionMotionAllowed(ui_animations.load(std::memory_order_relaxed) && ui_system_animations.load(std::memory_order_relaxed));
   RefreshUiLanguage();
   ui::reset_buttons_drawn = 0;
   {
@@ -46399,7 +46408,7 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
     ImGui::SetNextWindowFocus();
     BOOL animations = TRUE;
     if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0)) {
-      ui::SetInteractionMotionAllowed(animations != FALSE);
+      ui_system_animations.store(animations != FALSE, std::memory_order_relaxed);
     }
   }
   if (!hud_overlay_open.load(std::memory_order_relaxed)
@@ -47122,6 +47131,9 @@ inline void LoadConfiguration() {
   uint32_t gamepad_icons = 0;
   configuration::Get(nullptr, kConfigSection, kSetControllerIcons.key, gamepad_icons);
   ui::controller::icon_style = gamepad_icons <= 3 ? gamepad_icons : 0;
+  bool saved_animations = true;
+  configuration::Get(nullptr, kConfigSection, kSetUiAnimations.key, saved_animations);
+  ui_animations.store(saved_animations, std::memory_order_relaxed);
   bool saved_monitor_keep = true;
   configuration::Get(nullptr, kConfigSection, "UiMonitorKeepVisible", saved_monitor_keep);
   monitor_keep_visible = saved_monitor_keep;

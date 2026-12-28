@@ -1781,6 +1781,17 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       check(master.Get() == 1.f && runtime::ReadPresentRestoreRaw(master.key) == "1" && !runtime::EffectiveNativeDlaaEnabled(),
             "Scene Feed persists without enabling SR");
       std::puts("PASS production scene data defaults and effective requests");
+      const auto& animations = runtime::kSetUiAnimations;
+      check(animations.Get() == 1.f && !runtime::profile_ui::Managed(animations.key),
+            "interface animations default on and remain outside the game pipeline");
+      animations.Commit(0.f);
+      runtime::LoadConfiguration();
+      check(animations.Get() == 0.f && runtime::ReadPresentRestoreRaw(animations.key) == "0",
+            "the player can persist reduced motion without changing model settings");
+      animations.Commit(1.f);
+      runtime::LoadConfiguration();
+      check(animations.Get() == 1.f, "interface animations can be restored");
+      std::puts("PASS UI-only persisted animation preference");
       runtime::kSetIndependentFg.Commit(2.f);
       runtime::LoadConfiguration();
       check(runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled()

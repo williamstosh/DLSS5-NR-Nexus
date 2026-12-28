@@ -2976,6 +2976,8 @@ inline constexpr Translation kPtBr[] = {
     {"Open Nexus window", "Abrir janela do Nexus"},
     {"Continue here", "Continuar aqui"},
     {"Controller", "Controle"},
+    {"Interface animations", "Animações da interface"},
+    {"Windows animation preferences are also respected.", "As preferências de animação do Windows também são respeitadas."},
     {"Controller button style", "Estilo dos botões"},
     {"Choose the button symbols that match your controller.", "Escolha os símbolos correspondentes ao seu controle."},
     {"Open / close Nexus with controller", "Abrir / fechar Nexus com o controle"},

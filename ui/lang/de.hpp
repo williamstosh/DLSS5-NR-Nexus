@@ -2976,6 +2976,8 @@ inline constexpr Translation kDe[] = {
     {"Open Nexus window", "Nexus-Fenster öffnen"},
     {"Continue here", "Hier fortfahren"},
     {"Controller", "Controller"},
+    {"Interface animations", "Oberflächenanimationen"},
+    {"Windows animation preferences are also respected.", "Die Windows-Animationseinstellungen werden ebenfalls berücksichtigt."},
     {"Controller button style", "Controller-Tastensymbole"},
     {"Choose the button symbols that match your controller.", "Wähle die Symbole passend zu deinem Controller."},
     {"Open / close Nexus with controller", "Nexus mit dem Controller öffnen / schließen"},

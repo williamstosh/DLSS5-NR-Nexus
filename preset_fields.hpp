@@ -310,6 +310,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRCrashDump", .label = "Crash dumps", .group = "Diagnostics", .minimum = 0, .maximum = 1, .category = FieldRule::GENERAL},
       {.key = "UiMode", .label = "Developer view", .group = "UI", .minimum = NONNUMERIC, .maximum = NONNUMERIC, .category = FieldRule::GENERAL},
       {.key = "UiTheme", .label = "Interface theme", .group = "UI", .minimum = NONNUMERIC, .maximum = NONNUMERIC, .category = FieldRule::GENERAL},
+      {.key = "UiAnimations", .label = "Interface animations", .group = "UI", .minimum = 0, .maximum = 1, .category = FieldRule::GENERAL},
       {.key = "UiLanguage", .label = "Language", .group = "UI", .minimum = NONNUMERIC, .maximum = NONNUMERIC, .category = FieldRule::GENERAL},
       {.key = "UiWelcomed", .label = "Welcome dismissed", .group = "UI", .minimum = 0, .maximum = 1, .category = FieldRule::GENERAL},
       {.key = "UiIssueNotice", .label = "On-screen notices", .group = "UI", .minimum = 0, .maximum = 1, .category = FieldRule::GENERAL},

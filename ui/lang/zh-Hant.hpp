@@ -2977,6 +2977,8 @@ inline constexpr Translation kZhHant[] = {
     {"Open Nexus window", "開啟 Nexus 浮動視窗"},
     {"Continue here", "在此繼續"},
     {"Controller", "手把"},
+    {"Interface animations", "介面動畫"},
+    {"Windows animation preferences are also respected.", "同時遵循 Windows 的動畫偏好。"},
     {"Controller button style", "手把按鍵圖示"},
     {"Choose the button symbols that match your controller.", "選擇與手把相符的按鍵標示。"},
     {"Open / close Nexus with controller", "用手把開啟／關閉 Nexus"},

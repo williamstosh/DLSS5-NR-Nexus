@@ -2976,6 +2976,8 @@ inline constexpr Translation kIt[] = {
     {"Open Nexus window", "Apri finestra Nexus"},
     {"Continue here", "Continua qui"},
     {"Controller", "Controller"},
+    {"Interface animations", "Animazioni dell’interfaccia"},
+    {"Windows animation preferences are also respected.", "Vengono rispettate anche le preferenze di animazione di Windows."},
     {"Controller button style", "Stile dei pulsanti"},
     {"Choose the button symbols that match your controller.", "Scegli i simboli del tuo controller."},
     {"Open / close Nexus with controller", "Apri / chiudi Nexus con il controller"},

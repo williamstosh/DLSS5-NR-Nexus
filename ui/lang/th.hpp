@@ -2976,6 +2976,8 @@ inline constexpr Translation kTh[] = {
     {"Open Nexus window", "เปิดหน้าต่าง Nexus"},
     {"Continue here", "ดำเนินการต่อที่นี่"},
     {"Controller", "คอนโทรลเลอร์"},
+    {"Interface animations", "ภาพเคลื่อนไหวของอินเทอร์เฟซ"},
+    {"Windows animation preferences are also respected.", "เคารพการตั้งค่าภาพเคลื่อนไหวของ Windows ด้วย"},
     {"Controller button style", "รูปแบบปุ่มคอนโทรลเลอร์"},
     {"Choose the button symbols that match your controller.", "เลือกสัญลักษณ์ปุ่มให้ตรงกับคอนโทรลเลอร์ของคุณ"},
     {"Open / close Nexus with controller", "เปิด / ปิด Nexus ด้วยคอนโทรลเลอร์"},

@@ -2976,6 +2976,8 @@ inline constexpr Translation kFr[] = {
     {"Open Nexus window", "Ouvrir la fenêtre Nexus"},
     {"Continue here", "Continuer ici"},
     {"Controller", "Manette"},
+    {"Interface animations", "Animations de l’interface"},
+    {"Windows animation preferences are also respected.", "Les préférences d’animation de Windows sont également respectées."},
     {"Controller button style", "Style des boutons"},
     {"Choose the button symbols that match your controller.", "Choisissez les symboles correspondant à votre manette."},
     {"Open / close Nexus with controller", "Ouvrir / fermer Nexus avec la manette"},

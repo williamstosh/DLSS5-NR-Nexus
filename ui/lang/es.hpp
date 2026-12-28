@@ -2976,6 +2976,8 @@ inline constexpr Translation kEs[] = {
     {"Open Nexus window", "Abrir ventana de Nexus"},
     {"Continue here", "Continuar aquí"},
     {"Controller", "Mando"},
+    {"Interface animations", "Animaciones de interfaz"},
+    {"Windows animation preferences are also respected.", "También se respetan las preferencias de animación de Windows."},
     {"Controller button style", "Estilo de botones del mando"},
     {"Choose the button symbols that match your controller.", "Elige los símbolos de tu mando."},
     {"Open / close Nexus with controller", "Abrir / cerrar Nexus con el mando"},

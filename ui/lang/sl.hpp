@@ -2976,6 +2976,8 @@ inline constexpr Translation kSl[] = {
     {"Open Nexus window", "Odpri okno Nexus"},
     {"Continue here", "Nadaljuj tukaj"},
     {"Controller", "Igralni plošček"},
+    {"Interface animations", "Animacije vmesnika"},
+    {"Windows animation preferences are also respected.", "Upoštevane so tudi nastavitve animacij sistema Windows."},
     {"Controller button style", "Slog gumbov"},
     {"Choose the button symbols that match your controller.", "Izberite simbole svojega igralnega ploščka."},
     {"Open / close Nexus with controller", "Odpri / zapri Nexus s ploščkom"},

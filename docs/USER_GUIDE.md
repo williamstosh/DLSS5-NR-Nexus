@@ -200,7 +200,7 @@ The next version reorganizes NR Nexus into six pages. It keeps the same saved se
 | **General** | Scene Feed, motion estimation, HDR, display mode, driver, interface, shortcuts and monitor |
 | **Diagnostics** | Actual input sources, processing chain, compatibility, Layer View, feedback and updates |
 
-- **Open:** press Ctrl+F12 (floating window) or Home → Add-ons → NR Nexus (ReShade). Controller default: hold Start+Back. Edit the bindings, controller symbols, window size and interface in General. The same six pages automatically wrap onto two rows in a narrow panel.
+- **Open:** press Ctrl+F12 (floating window) or Home → Add-ons → NR Nexus (ReShade). Controller default: hold Start+Back. Edit the bindings, controller symbols, window size and interface in General. You can disable the short interface animations; Windows reduced-motion preferences are also respected. The same six pages automatically wrap onto two rows in a narrow panel.
 - **Controller:** LB/RB switches pages, D-pad or left stick moves and adjusts controls, A confirms, B goes back or closes, and the right stick scrolls with the focused control. When Nexus holds focus, XInput controls stay in its menu; closing it returns control to the game. While the menu is closed, the game may also receive the opening combination, so choose a binding that does not conflict with your game. Native non-XInput controller paths still need compatibility testing.
 - **Runtime monitor:** F10 on a new installation; existing custom bindings remain intact. It is passive during gameplay. Choose minimal, compact, details or trends in General, and use **Edit monitor layout** to move or resize it. The PCL number measures latency; the Reflex or XeLL mode is shown separately in Frame Gen. Private Streamline pacing keeps Reflex On, with optional Boost; a game-owned mode is preserved.
 - **Fullscreen:** Auto, the new-install default, converts detected exclusive fullscreen to borderless. Ordinary windowed and already-borderless games keep their original mode. Follow game and Force borderless remain available, and an explicit old choice keeps its value.
@@ -1428,7 +1428,7 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 | **通用** | Scene Feed、运动估算、HDR、显示模式、驱动、界面、快捷键和监视器 |
 | **诊断** | 实际输入来源、处理链、兼容回退、图层查看、问题反馈及更新 |
 
-- **打开：** Ctrl+F12 打开悬浮窗口，Home → Add-ons → NR Nexus 打开 ReShade 内嵌界面；手柄默认 Start+Back。通用页可调整快捷键、手柄图标、窗口尺寸及界面设置，窄版自动将相同的六个页签重排为两行。
+- **打开：** Ctrl+F12 打开悬浮窗口，Home → Add-ons → NR Nexus 打开 ReShade 内嵌界面；手柄默认 Start+Back。通用页可调整快捷键、手柄图标、窗口尺寸及界面设置（可关闭短动效，同时遵循 Windows 动画偏好），窄版自动将相同的六个页签重排为两行。
 - **手柄：** LB/RB 切换页签，方向键或左摇杆导航与调值，A 确认、B 返回或关闭，右摇杆滚动时焦点同步。Nexus 菜单取得焦点时，XInput 操作留在界面内，关闭后将控制归还游戏。菜单关闭时，游戏也可能收到打开菜单的按键组合，建议选择与游戏不冲突的绑定。非 XInput 原生手柄路线仍待兼容性验证。
 - **运行监视器：** 新安装默认 F10，已保存的自定义快捷键保持不变。游戏时默认被动显示。在通用页选择精简、紧凑、详情或趋势，通过**编辑监视器布局**调整位置和尺寸。PCL 是延迟指标，Reflex／XeLL 实际模式在帧生成页另外显示。私有 Streamline 送显默认 Reflex On，可选 Boost，保留游戏自身的模式。
 - **全屏：** 新安装默认自动，仅将检测到的独占全屏转换为无边框；普通窗口和已经无边框的游戏保持原状。仍可选择跟随游戏或强制无边框，旧版明确保存的选择不变。

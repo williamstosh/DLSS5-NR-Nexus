@@ -2976,6 +2976,8 @@ inline constexpr Translation kKo[] = {
     {"Open Nexus window", "Nexus 창 열기"},
     {"Continue here", "여기서 계속"},
     {"Controller", "컨트롤러"},
+    {"Interface animations", "인터페이스 애니메이션"},
+    {"Windows animation preferences are also respected.", "Windows 애니메이션 설정도 존중합니다."},
     {"Controller button style", "컨트롤러 버튼 표시"},
     {"Choose the button symbols that match your controller.", "컨트롤러에 맞는 버튼 표시를 선택하세요."},
     {"Open / close Nexus with controller", "컨트롤러로 Nexus 열기 / 닫기"},

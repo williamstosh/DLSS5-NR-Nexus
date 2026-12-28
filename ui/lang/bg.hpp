@@ -2976,6 +2976,8 @@ inline constexpr Translation kBg[] = {
     {"Open Nexus window", "Отвори прозореца на Nexus"},
     {"Continue here", "Продължи тук"},
     {"Controller", "Контролер"},
+    {"Interface animations", "Анимации на интерфейса"},
+    {"Windows animation preferences are also respected.", "Предпочитанията за анимации на Windows също се спазват."},
     {"Controller button style", "Стил на бутоните"},
     {"Choose the button symbols that match your controller.", "Изберете символите за вашия контролер."},
     {"Open / close Nexus with controller", "Отваряне / затваряне на Nexus с контролер"},

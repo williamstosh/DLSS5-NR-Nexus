@@ -2976,6 +2976,8 @@ inline constexpr Translation kJa[] = {
     {"Open Nexus window", "Nexus ウィンドウを開く"},
     {"Continue here", "ここで続ける"},
     {"Controller", "コントローラー"},
+    {"Interface animations", "インターフェースのアニメーション"},
+    {"Windows animation preferences are also respected.", "Windows のアニメーション設定も尊重します。"},
     {"Controller button style", "ボタン表記"},
     {"Choose the button symbols that match your controller.", "コントローラーに合った表記を選びます。"},
     {"Open / close Nexus with controller", "コントローラーで Nexus を開閉"},
