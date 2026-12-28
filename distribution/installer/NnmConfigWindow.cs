@@ -93,10 +93,12 @@ namespace NexusSetup
             var editors=new Dictionary<string,Action<string>>(StringComparer.Ordinal);
             var previewBaseline=new Dictionary<string,string>();
             var previewValues=new Dictionary<string,string>();
+            Action refreshControllerLabels=()=>{};
             Action<NnmConfigField,string> update=(f,v)=>{
                 // Returning to the original game value can still override the selected recipe.
                 if(v==f.Value&&!previewValues.ContainsKey(f.Key)&&!NnmConfigService.ExplicitChoice(doc,f))changes.Remove(f.Key);
                 else changes[f.Key]=v;
+                if(f.Key=="UiGamepadIcons")refreshControllerLabels();
             };
             Action<IDictionary<string,string>> preview=values=>{
                 if(values==null)return;
@@ -220,7 +222,41 @@ namespace NexusSetup
                         var label=Label(caption,14);label.ToolTip=f.Owner+" · "+f.Key+" · "+f.Availability;Col(row,label,0);
                         string v=changes.ContainsKey(f.Key)?changes[f.Key]:f.Value??"";
                         bool enabled=f.Availability=="Available";
-                        if(f.Kind=="boolean"||NnmConfigService.FgSwitch(doc,f)){
+                        if(f.BindingKind=="controller"){
+                            var chord=Stack();var buttons=new WrapPanel();chord.Children.Add(buttons);
+                            var hint=Label("",12,Muted);chord.Children.Add(hint);
+                            var checks=new Dictionary<int,CheckBox>();
+                            bool initializing=false;
+                            Func<int> selectedMask=()=>checks.Where(kv=>kv.Value.IsChecked==true).Aggregate(0,(mask,kv)=>mask|kv.Key);
+                            Action refreshHint=()=>{
+                                var mask=selectedMask();
+                                hint.Text=mask==0?T("Unbound"):NnmConfigService.IsControllerChordValid(field,mask)?"":T("Select at least two buttons or clear the binding.");
+                            };
+                            Action changed=()=>{
+                                if(initializing)return;
+                                refreshHint();update(field,selectedMask().ToString(CultureInfo.InvariantCulture));
+                            };
+                            foreach(var kv in field.ControllerButtons.OrderBy(x=>x.Key)){
+                                var check=new CheckBox{Foreground=Text,IsEnabled=enabled,Margin=new Thickness(0,3,8,3),MinHeight=26};
+                                AutomationName(check,field.Key+"_"+kv.Key.ToString(CultureInfo.InvariantCulture));
+                                check.Checked+=(o,a)=>changed();check.Unchecked+=(o,a)=>changed();
+                                checks.Add(kv.Key,check);buttons.Children.Add(check);
+                            }
+                            refreshControllerLabels=()=>{
+                                var styleField=doc.Fields.FirstOrDefault(x=>x.Key=="UiGamepadIcons");
+                                int style=0;string raw=null;
+                                if(styleField!=null&&!changes.TryGetValue(styleField.Key,out raw))raw=styleField.Value;
+                                if(!Int32.TryParse(raw,out style)||style<0||style>3)style=0;
+                                foreach(var kv in checks)kv.Value.Content=configText(field.ControllerButtons[kv.Key][style]);
+                            };
+                            editors[f.Key]=str=>{
+                                initializing=true;int mask;
+                                if(!Int32.TryParse(str,NumberStyles.None,CultureInfo.InvariantCulture,out mask))mask=0;
+                                foreach(var kv in checks)kv.Value.IsChecked=(mask&kv.Key)!=0;
+                                initializing=false;refreshHint();
+                            };
+                            refreshControllerLabels();editors[f.Key](v);AutomationName(chord,f.Key);Col(row,chord,1);
+                        }else if(f.Kind=="boolean"||NnmConfigService.FgSwitch(doc,f)){
                             var check=new CheckBox{IsChecked=NnmConfigService.SwitchOn(doc,f,v),IsEnabled=enabled,Foreground=Text,VerticalAlignment=VerticalAlignment.Center};
                             AutomationName(check,f.Key);bool initializing=false;
                             check.Checked+=(o,a)=>{if(!initializing)update(field,NnmConfigService.FgSwitch(doc,field)&&field.Value=="2"?"2":"1");};check.Unchecked+=(o,a)=>{if(!initializing)update(field,"0");};
