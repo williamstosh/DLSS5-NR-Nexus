@@ -707,6 +707,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if (carrier_snapshot) return Page::GENERAL;
       if (scenario.action.starts_with("updates-")) return Page::DIAGNOSTICS;
       if (scenario.action.starts_with("profile") || scenario.action.starts_with("preset")
+          || scenario.action.starts_with("slot-") || scenario.action.starts_with("auxiliary-")
+          || scenario.action == "official-context" || scenario.action == "custom-slot-create"
+          || scenario.action == "restore-confirmation" || scenario.action == "status-details"
           || scenario.id.find("presets") != std::string::npos) return Page::OVERVIEW;
       if (scenario.page == 0 || scenario.page == 1) return Page::NEURAL_RENDERING;
       return static_cast<Page>(scenario.page);
@@ -972,7 +975,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::profile_feedback_until_ns = 0;
       }
     }
-    runtime::ui_selected_pass = ((scenario.action == "pass-first" || scenario.action == "r2-pass1") ? 0 : 1);
+    // The former Quality and Multi-Pass scenarios now share one NR page. Only Pass 1 draws the base editor.
+    runtime::ui_selected_pass = (scenario.page == 1 && scenario.action != "pass-first" && scenario.action != "r2-pass1") ? 1 : 0;
     runtime::hook_point = runtime::kHookPresent;
     runtime::stack_passes = 4;
     runtime::preset = 0;
@@ -1405,16 +1409,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "resolution editor preserves Stage and Model selection");
     }
     std::array<ImGuiID, 5> spatial_slider_ids{};
-    if (scenario.action == "adaptive-resolution") {
-      check(items.contains(find("##adaptive_minimum").id), "adaptive minimum control is drawn when enabled");
+    const auto exercise_adaptive_controls = [&](ImGuiWindow* foveated_window) {
+      const auto minimum = find("##adaptive_minimum");
+      check(runtime::ui_selected_pass == 0 && minimum.window == foveated_window
+                && foveated_window->InnerClipRect.Contains(minimum.rect.GetCenter()) && !minimum.disabled,
+            "Pass 1 shows the editable adaptive minimum in the NR settings child");
       check(runtime::nr_adaptive_target_fps.load() == 120.f && runtime::nr_adaptive_min_scale.load() == .67f,
             "drawing adaptive controls preserves the target and relative minimum");
-      const auto& windows = ImGui::GetCurrentContext()->Windows;
-      const auto quality_window = std::find_if(windows.begin(), windows.end(), [](const ImGuiWindow* window) {
-        return window->Active && std::strstr(window->Name, "/##nr_settings_") != nullptr;
-      });
-      check(quality_window != windows.end(), "foveated control uses the production quality settings child");
-      auto* const foveated_window = *quality_window;
       const auto table_scope = ImHashStr("##quality_columns", 0, foveated_window->ID);
       const auto foveated_scope = ImHashStr(runtime::kSetFoveatedEnabled.key, 0, table_scope);
       const auto foveated_switch = ImHashStr("##value", 0, foveated_scope);
@@ -1500,24 +1501,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::nr_adaptive_selected_levels.load() == 6
                 && runtime::nr_adaptive_target_fps.load() == 120.f,
             "changing the selected count preserves the independent FPS target");
-      click(find(ui::Tr("On-demand (experimental)")));
+      const auto choose_adaptive = [&](const runtime::Setting& setting, const char* label) {
+        const auto group = ImHashStr("##value", 0, ImHashStr(setting.key, 0, table_scope));
+        if (items.contains(group)) {
+          click(items.at(group));
+          click(find(ui::Tr(label)));
+        } else {
+          const auto option = ImHashStr(ui::Tr(label), 0, group);
+          check(items.contains(option) && !items.at(option).disabled, "the requested adaptive option is available");
+          click(items.at(option));
+        }
+      };
+      choose_adaptive(runtime::kSetAdaptiveLimitedResidency, "On-demand (experimental)");
       check(runtime::nr_adaptive_limited_residency.load() && runtime::nr_adaptive_selected_levels.load() == 6
                 && runtime::nr_adaptive_target_fps.load() == 120.f,
             "the real preparation-mode choice preserves the six logical levels and target in both snapshot languages");
-      const auto* strategy_name = ui::Tr("Upper capacity on demand");
-      if (std::ranges::none_of(items, [&](const auto& entry) { return entry.second.label == strategy_name; })) {
-        const auto& windows = ImGui::GetCurrentContext()->Windows;
-        const auto quality_window = std::find_if(windows.begin(), windows.end(), [](const ImGuiWindow* window) {
-              return window->Active && std::strstr(window->Name, "/##nr_settings_") != nullptr;
-            });
-        check(quality_window != windows.end(), "adaptive strategy snapshot uses the production settings child");
-        const auto scope = ImHashStr(runtime::kSetAdaptiveResourceStrategy.key, 0,
-            ImHashStr("##quality_columns", 0, (*quality_window)->ID));
-        const auto combo_id = ImHashStr("##value", 0, scope);
-        check(items.contains(combo_id), "adaptive resource strategy dropdown is drawn");
-        click(items.at(combo_id));
-      }
-      click(find(strategy_name));
+      choose_adaptive(runtime::kSetAdaptiveResourceStrategy, "Upper capacity on demand");
       uint32_t persisted_strategy = 0;
       reshade::get_config_value(nullptr, runtime::kConfigSection, runtime::kSetAdaptiveResourceStrategy.key, persisted_strategy);
       check(runtime::adaptive_feature_mode.load() == runtime::AdaptiveFeatureMode::UPPER_CAPACITY_ON_DEMAND
@@ -1526,17 +1525,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       click(items.at(foveated_switch));
       check(runtime::nr_foveated_enabled.load() && items.contains(spatial_slider_ids[0]),
             "the combined settings preview shows the spatial controls");
-    }
+    };
     ImGuiID edit_reuse_toggle_id = 0;
     if (edit_reuse_snapshot) {
-      ImGuiWindow* quality_window = nullptr;
-      for (auto* window : ImGui::GetCurrentContext()->Windows) {
-        if (window->Active && std::strstr(window->Name, "/##nr_settings_") != nullptr
-            && std::strstr(window->Name, "/gpu_comparison_") == nullptr) {
-          quality_window = window;
-        }
-      }
-      check(quality_window != nullptr, "x2 snapshot requires the production settings child");
+      auto* const quality_window = menu_settings_window();
       const auto scope = ImHashStr("NREditReuse", 0, ImHashStr("##quality_columns", 0, quality_window->ID));
       edit_reuse_toggle_id = ImHashStr("##value", 0, scope);
       check(items.contains(edit_reuse_toggle_id), "snapshot requires the production x2 request switch");
@@ -1575,8 +1567,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(fitted && settings->Scroll.y <= 1.f, "full-height snapshot did not settle without scrolling");
       check(settings->DC.CursorMaxPos.y <= settings->InnerRect.Max.y + 1.f, "snapshot bottom controls are clipped");
     };
+    if (scene_overview || scene_upscale) fit_settings_page();
     if (long_page && !fg_motion_snapshot && !amd_flow_snapshot) {
       fit_settings_page();
+      if (scenario.action == "adaptive-resolution") {
+        exercise_adaptive_controls(settings);
+        fit_settings_page();
+      }
       unsigned fold_count = 0;
       for (const auto& [id, item] : items) {
         if ((item.status & ImGuiItemStatusFlags_Openable) == 0) continue;
@@ -1737,7 +1734,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto& quality = runtime::kSetDlssSrQuality;
       const auto initial = profile::Snapshot();
       const auto toggle_id = ImHashStr("##value", 0, ImHashStr(toggle.key, 0, settings->ID));
-      check(items.contains(toggle_id) && !items.at(toggle_id).disabled, "the SR switch is available on Quality");
+      check(items.contains(toggle_id) && !items.at(toggle_id).disabled, "the SR switch is available on Upscaling");
       click(items.at(toggle_id));
       fit_settings_page();
       check(sr::enabled.load() && shows_temporal_text(ui::Tr("Waiting for a successful DLSS SR call."))
@@ -2313,6 +2310,38 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       complete_driver_worker(draw_page);
       if (draw_page) { fit_settings_page(); }
     };
+    const auto open_driver_profile = [&]() {
+      using Page = ui::menu_navigation::Page;
+      // Restoring a native input or window receipt can move the shortcut before the next frame.
+      fit_settings_page();
+      const Item shortcut = find("open_driver_settings");
+      const auto center = shortcut.rect.GetCenter();
+      check(runtime::ui_menu_page == static_cast<int>(Page::FRAME_GENERATION) && !shortcut.disabled
+                && shortcut.window->InnerClipRect.Contains(center), "Frame Gen shows a clickable driver profile shortcut");
+      click(shortcut);
+      wait_for_driver();
+      if (runtime::ui_menu_page != static_cast<int>(Page::GENERAL)) {
+        std::fprintf(stderr, "%s driver shortcut at %.0f,%.0f hovered=%08x expected=%08x page=%d\n",
+                     scenario.id.c_str(), center.x, center.y, ImGui::GetCurrentContext()->HoveredId, shortcut.id, runtime::ui_menu_page);
+      }
+      check(runtime::ui_menu_page == static_cast<int>(Page::GENERAL), "the driver profile shortcut opens General");
+      check(items.contains(ImHashStr("##driver_vsync", 0, settings->ID)), "General shows driver V-Sync");
+      check(items.contains(ImHashStr("##driver_gsync", 0, settings->ID)), "General shows driver G-SYNC");
+      check(!find("driver_refresh").disabled, "Refresh is available after the driver read completes");
+      check(!find("return_to_page").disabled, "Back is available in the linked driver profile");
+    };
+    const auto return_to_fg = [&]() {
+      click(find("return_to_page"));
+      wait_for_driver();
+      check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION)
+                && !find("open_driver_settings").disabled, "Back returns to the FG controls");
+    };
+    const auto refresh_driver_profile = [&]() {
+      open_driver_profile();
+      click(find("driver_refresh"));
+      wait_for_driver();
+      return_to_fg();
+    };
     const auto toggle_window_details = [&](bool opening) {
       fit_settings_page();
       check(shows_temporal_text(ui::Tr("Current owner")) != opening, "FG window details start in the expected state");
@@ -2349,12 +2378,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       ui::driver_settings::state.management.status = renodx::addons::dlss5::streamline_driver_takeover::Status::DISABLED;
       toggle_window_details(true);
       wait_for_driver();
-      check(items.contains(ImHashStr("##driver_vsync", 0, settings->ID))
-                && items.contains(ImHashStr("##driver_fps", 0, settings->ID))
-                && items.contains(ImHashStr("##driver_gsync", 0, settings->ID)),
-            "every FG backend exposes all three per-game driver controls");
+      const bool reflex_cap = fg_dlss_mfg_snapshot && runtime::kSetStreamlineLimiter.Get() == 0.f;
+      check(items.contains(ImHashStr("##driver_fps", 0, settings->ID)) == reflex_cap,
+            "only the Reflex cap is edited directly on Frame Gen");
       check(shows_temporal_text(ui::Tr("NVIDIA Streamline requests V-Sync by default. When V-Sync and G-SYNC are active, Reflex automatically caps FPS just below the refresh rate (about 116 FPS at 120 Hz). This is normal; no manual frame cap is needed.")) == fg_dlss_mfg_snapshot,
             "only Streamline shows permanent Reflex cap guidance beneath its FPS limit");
+      open_driver_profile();
+      check(items.contains(ImHashStr("##driver_fps", 0, settings->ID)) != reflex_cap,
+            "the driver FPS editor is in General when Reflex does not own the cap");
       if (fg_dlss_mfg_snapshot && !fg_mfg_vfg_snapshot) {
         const auto original_cap = runtime::kSetIndependentFgOutputFps.Get();
         const auto original_xefg_cap = runtime::kSetIndependentXeFGTargetLimit.Get();
@@ -2378,12 +2409,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "the production V-Sync combo explicitly forces on and reads back the game profile");
         check(runtime::kSetStreamlineLimiter.Get() == 0.f && runtime::kSetStreamlineLimitFps.Get() == 0.f,
               "Streamline defaults to Reflex with no additional cap");
+        return_to_fg();
         select_driver("##driver_fps", "116 FPS (120 Hz)");
         check(runtime::kSetStreamlineLimitFps.Get() == 116.f && driver_fixture.fps.inherited
                   && driver_fixture_writes == prior_writes + 3,
               "the Reflex VRR preset changes only the Nexus limit");
         choose_setting(settings, runtime::kSetStreamlineLimiter, "NVIDIA driver");
         wait_for_driver();
+        open_driver_profile();
         select_driver("##driver_fps", "116 FPS (120 Hz)");
         check(driver_fixture.fps.value == 116 && !driver_fixture.fps.inherited,
               "the production FPS combo writes the 120 Hz VRR cap and reads it back");
@@ -2420,6 +2453,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         wait_for_driver();
         check(driver_fixture_writes == prior_writes + 5 && !ui::driver_settings::state.limit.editing,
               "reselecting the saved custom value does not open the editor or rewrite the profile");
+        return_to_fg();
         choose_setting(settings, runtime::kSetStreamlineLimiter, "NVIDIA Reflex");
         wait_for_driver();
         reject_driver_reset = true;
@@ -2437,6 +2471,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && runtime::ReadPresentRestoreRaw(runtime::kSetStreamlineLimiter.key) == "1",
               "Global changes and saves the owner without drawing the FG page");
         fit_settings_page();
+        open_driver_profile();
         select_driver("##driver_vsync", "Global");
         check(driver_fixture.vsync.inherited && driver_fixture.fps.inherited && driver_fixture.gsync.inherited
                   && driver_fixture_writes == prior_writes + 7
@@ -2444,6 +2479,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && runtime::kSetIndependentXeFGTargetLimit.Get() == original_xefg_cap
                   && runtime::kSetIndependentVfgTargetLimit.Get() == original_vfg_cap,
               "Global restores inheritance without modifying the independent FG limit or target linkage");
+        return_to_fg();
         choose_setting(settings, runtime::kSetStreamlineLimiter, "NVIDIA Reflex");
         wait_for_driver();
         check(runtime::kSetStreamlineLimitFps.Get() == 116.f && driver_fixture_writes == prior_writes + 7
@@ -2461,6 +2497,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "Enter commits a custom Reflex cap without touching the driver or retaining its restart prompt");
         select_driver("##driver_fps", "116 FPS (120 Hz)");
         driver_fixture.fps.value = 97;
+        open_driver_profile();
         click(find("driver_refresh"));
         wait_for_driver();
         check(driver::saved_limit.load() == 97 && runtime::kSetStreamlineLimitFps.Get() == 116.f,
@@ -2480,10 +2517,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "restoring Global preserves the inherited application-controlled mode");
         const auto before_external_edits = driver_fixture_writes;
         driver_fixture.fps = {.value = 111, .inherited = false, .status = 0};
+        return_to_fg();
         select_driver("##driver_fps", "Global");
         check(runtime::kSetStreamlineLimiter.Get() == 1.f && driver_fixture.fps.inherited
                   && driver_fixture_writes == before_external_edits + 1,
               "Global rechecks a cached inherited setting before switching away from Reflex");
+        open_driver_profile();
         select_driver("##driver_fps", "116 FPS (120 Hz)");
         const auto before_reselect = driver_fixture_writes;
         driver_fixture.fps.value = 111;
@@ -2505,8 +2544,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         select_driver("##driver_fps", "Global");
         check(driver_fixture.fps.inherited && driver_fixture_writes == before_reselect_global + 1,
               "reselecting the displayed Global clears an unseen external override in driver mode");
+        return_to_fg();
         choose_setting(settings, runtime::kSetStreamlineLimiter, "NVIDIA Reflex");
         wait_for_driver();
+      } else {
+        return_to_fg();
       }
     }
 
@@ -2518,15 +2560,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
           "instead of limiting FPS in the graphics driver or RTSS.");
       const auto select_page = [&](ui::menu_navigation::Page page) {
-        const bool dropdown = std::ranges::any_of(items, [](const auto& item) { return item.second.label == "##nr_pages"; });
-        if (dropdown) click(find("##nr_pages"));
-        std::optional<float> previous_position;
-        for (const char* name : {"Quality", "Multi-Pass", "Frame generation", "Diagnostics", "Advanced"}) {
-          const Item item = find(ui::Tr(name));
-          const float position = dropdown ? item.rect.Min.y : item.rect.Min.x;
-          check(!item.disabled && (!previous_position || *previous_position < position),
-                "production navigation shows all five pages in order");
-          previous_position = position;
+        std::optional<ImRect> previous;
+        for (const char* name : ui::menu_navigation::kPageNames) {
+          const Item tab = find(ui::Tr(name));
+          check(!tab.disabled && (!previous || tab.rect.Min.y >= previous->Max.y
+                    || (std::abs(tab.rect.Min.y - previous->Min.y) < 1.f && tab.rect.Min.x >= previous->Max.x)),
+                "the six production tabs follow reading order across one or two rows");
+          previous = tab.rect;
         }
         click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)])));
         settle();
@@ -2546,16 +2586,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "actual engine control persists through the isolated ReShade.ini writer");
         check(shows(engine_line(fg_panel::kAlgorithmLabels[static_cast<size_t>(fg_panel::PlayerAlgorithm(static_cast<uint32_t>(engine), 1u))])), "saved engine and current-window engine are rendered separately");
       };
-      const ImVec2 quality_switch_size = find("##nr_enable").rect.GetSize();
+      const ImVec2 overview_switch_size = find("##nr_enable").rect.GetSize();
       const auto toggle_fg = [&](bool enabled) {
         const auto& setting = runtime::kSetIndependentFg;
         const auto* window = find("open_fg_diagnostics").window;
         fg_switch_id = ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID));
         check(items.contains(fg_switch_id) && !items.at(fg_switch_id).disabled, "the actual FG switch is available");
         const Item toggle = items.at(fg_switch_id);
-        check(std::abs(toggle.rect.GetWidth() - quality_switch_size.x) <= 1.f
-                  && std::abs(toggle.rect.GetHeight() - quality_switch_size.y) <= 1.f,
-              "the FG control has the same switch shape as the Quality toggle");
+        check(std::abs(toggle.rect.GetWidth() - overview_switch_size.x) <= 1.f
+                  && std::abs(toggle.rect.GetHeight() - overview_switch_size.y) <= 1.f,
+              "the FG control has the same switch shape as the Overview NR toggle");
         const bool nr_enabled = runtime::enabled.load();
         const float engine = runtime::kSetIndependentDxgiBackend.Get();
         click(toggle);
@@ -2566,13 +2606,18 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       };
 
       select_page(ui::menu_navigation::Page::FRAME_GENERATION);
-      check(shows(ui::Tr("Driver V-Sync")) && shows(ui::Tr("Driver FPS limit")) && shows(ui::Tr("Driver G-SYNC"))
+      check(!shows(ui::Tr("Driver V-Sync")) && !shows(ui::Tr("Driver FPS limit")) && !shows(ui::Tr("Driver G-SYNC"))
                 && !shows(ui::Tr("NVIDIA Streamline requests V-Sync by default. When V-Sync and G-SYNC are active, Reflex automatically caps FPS just below the refresh rate (about 116 FPS at 120 Hz). This is normal; no manual frame cap is needed.")),
-            "the initial AMD FSR page has all three driver controls without the DLSS recommendation");
+            "the initial AMD FSR page keeps driver controls in General and omits the DLSS recommendation");
+      open_driver_profile();
+      check(shows(ui::Tr("Driver V-Sync")) && shows(ui::Tr("Driver FPS limit")) && shows(ui::Tr("Driver G-SYNC")),
+            "the AMD FSR shortcut exposes all three per-game driver controls in General");
+      return_to_fg();
       check(wait_for_fg_disk(0u), "the worker has seen the initial AMD engine in the isolated INI");
       settle();
       if (scenario.language == 14) {
-        check(std::string_view(ui::Tr("Frame generation")) == "补帧", "the FG page uses its Simplified Chinese translation");
+        check(std::string_view(ui::Tr("Frame Gen")) == "帧生成" && std::string_view(ui::Tr("Frame generation")) == "补帧",
+              "the FG tab and feature use their Simplified Chinese translations");
         check(std::string_view(ui::Tr("Nexus pacing")) == "Nexus 排帧", "all XeFG multipliers use the same short Nexus label");
         check(std::string_view(cap_guidance)
                   == "建议在显卡驱动或 RTSS 中将帧率上限设为比显示器刷新率低 3–4 FPS，并开启垂直同步，以获得最佳体验",
@@ -2617,7 +2662,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && !items.contains(toggle_id(runtime::kSetSceneFeed))
                 && !items.contains(ImHashStr("##value", 0, ImHashStr("NRTemporalGuideEstimation", 0, fg_window->ID)))
                 && !shows(cap_guidance) && !shows(vfg_guidance),
-            "The FG switch is independent of the scene controls on Quality");
+            "The FG switch is independent of the scene controls on General");
       choose_setting(fg_window, runtime::kSetFgInput, "Auto", "Nexus FG");
       check(runtime::kSetFgInput.Get() == 5.f && runtime::ReadPresentRestoreRaw("NRFrameGenerationInput") == "5",
             "The advanced FG input picker saves Auto independently of the available protocols");
@@ -3282,26 +3327,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           fg_native->rate->delivered = 1;
           fit_settings_page();
           check_streamline_diagnostics({{"A lower FPS limit can keep Dynamic MFG at 1×.", true}});
-          const float limit_y = find("driver_refresh").rect.Min.y;
+          const float limit_y = find("open_driver_settings").rect.Min.y;
           const float details_y = find("open_fg_diagnostics").rect.Min.y;
           for (int phase = 0; phase < 6; ++phase) {
             fg_native->rate->delivered = (phase % 2 == 0 ? 4u : 1u);
             settle();
-            check(std::abs(find("driver_refresh").rect.Min.y - limit_y) < 1.f
+            check(std::abs(find("open_driver_settings").rect.Min.y - limit_y) < 1.f
                       && std::abs(find("open_fg_diagnostics").rect.Min.y - details_y) < 1.f,
                   "dynamic VFG Streamline keeps settings fixed while cap evidence changes");
             check_streamline_diagnostics({{"A lower FPS limit can keep Dynamic MFG at 1×.", phase % 2 != 0}});
           }
           const auto previous_cap = driver_fixture.fps;
           driver_fixture.fps = {.value = 110, .inherited = false, .status = 0};
-          click(find("driver_refresh"));
-          wait_for_driver();
+          refresh_driver_profile();
           fg_native->rate->delivered = 3;
           fg_native->rate->reflex_limit_us = 0;
           fg_native->rate->native_vrr_fps = 116;
           fit_settings_page();
           const auto action = find("driver_limit_off");
-          const auto refresh = find("driver_refresh").rect.Min.y;
+          const auto profile_y = find("open_driver_settings").rect.Min.y;
           const auto diagnostics = find("open_fg_diagnostics").rect.Min.y;
           for (unsigned vrr : {0u, 116u, 0u, 116u}) {
             fg_native->rate->native_vrr_fps = vrr;
@@ -3309,15 +3353,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             settle();
             const auto off = find("driver_limit_off");
             check(!off.disabled && off.id == action.id && std::abs(off.rect.Min.y - action.rect.Min.y) < 1.f
-                      && std::abs(find("driver_refresh").rect.Min.y - refresh) < 1.f
+                      && std::abs(find("open_driver_settings").rect.Min.y - profile_y) < 1.f
                       && std::abs(find("open_fg_diagnostics").rect.Min.y - diagnostics) < 1.f,
                   "the saved 110 FPS cap action and lower controls stay fixed across 116/0 VRR and Reflex refusal");
             check_streamline_diagnostics({{"A lower FPS limit can keep Dynamic MFG at 1×.", vrr == 116},
                                           {"Reflex limit unavailable", vrr == 0}});
           }
           driver_fixture.fps = previous_cap;
-          click(find("driver_refresh"));
-          wait_for_driver();
+          refresh_driver_profile();
           runtime::streamline_startup_cap.store(saved_startup);
           runtime::kSetDlssMfgDynamic.Store(saved_dynamic);
           *fg_native->rate = saved_rate;
@@ -3446,8 +3489,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto previous_fps = driver_fixture.fps;
       const auto before_off = driver_fixture_writes;
       driver_fixture.fps = {.value = 116, .inherited = false, .status = 0};
-      click(find("driver_refresh"));
-      wait_for_driver();
+      refresh_driver_profile();
       check_streamline_diagnostics({{"A lower FPS limit can keep Dynamic MFG at 1×.", true}});
       check(output_limit_is(ui::Tr("Automatic VRR limit")) && find("driver_limit_off").id,
             "the saved driver cap can be removed before it takes effect on restart");
@@ -3477,8 +3519,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!items.contains(off.id) && output_limit_is(startup_limit),
             "the saved change hides the action but keeps the loaded driver cap visible until restart");
       driver_fixture.fps = previous_fps;
-      click(find("driver_refresh"));
-      wait_for_driver();
+      refresh_driver_profile();
       runtime::streamline_startup_cap.store(previous_startup);
       fg_native->rate.reset();
 
@@ -3779,8 +3820,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       fit_settings_page();
       check(!items.contains(setting_value_id(settings, runtime::kSetStreamlineLimiter))
-                && !shows_temporal_text(ui::Tr("Streamline FPS limit")) && shows_temporal_text(ui::Tr("Driver FPS limit")),
-            "a disabled Streamline output leaves the ordinary driver limit available for FSR");
+                && !shows_temporal_text(ui::Tr("Streamline FPS limit")) && !shows_temporal_text(ui::Tr("Driver FPS limit")),
+            "disabling Streamline removes its limiter from Frame Gen");
+      open_driver_profile();
+      check(shows_temporal_text(ui::Tr("Driver FPS limit")) && items.contains(ImHashStr("##driver_fps", 0, settings->ID)),
+            "a disabled Streamline output leaves the ordinary driver limit available for FSR in General");
+      return_to_fg();
       select_route(fg_panel::Algorithm::DLSS, "NVIDIA Streamline");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
@@ -3835,9 +3880,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::kSetFgInput.Commit(1.f);
         settle();
         driver_fixture.fps = {.value = 116, .inherited = false, .status = 0};
-        click(find("driver_refresh"));
-        wait_for_driver();
-        constexpr std::array names{"restore", "tensor", "multiplier", "maximum", "limit", "refresh", "diagnostics"};
+        refresh_driver_profile();
+        constexpr std::array names{"restore", "tensor", "multiplier", "maximum", "limit", "driver shortcut", "diagnostics"};
         const auto rect_y = [&](ImGuiID id, const char* option = nullptr) {
           auto item = items.find(id);
           if (item == items.end() && option) item = items.find(ImHashStr(ui::Tr(option), 0, id));
@@ -3880,7 +3924,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   rect_y(setting_value_id(window, runtime::kSetDlssMfgMultiplier), "2x"),
                   rect_y(setting_value_id(window, runtime::kSetDlssMfgDynamicMaximum), "Auto"),
                   rect_y(setting_value_id(window, runtime::kSetStreamlineLimiter), "NVIDIA Reflex"),
-                  find("driver_refresh").rect.Min.y, find("open_fg_diagnostics").rect.Min.y};
+                  find("open_driver_settings").rect.Min.y, find("open_fg_diagnostics").rect.Min.y};
               if (std::string_view(sample.stage) == "complete") reference = coords;
               const char* first = "none";
               for (size_t i = 0; i < coords.size(); ++i) {
@@ -3891,7 +3935,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   break;
                 }
               }
-              std::printf("Native XeSS UI %s %s %s %s: restore=%.0f tensor=%.0f multiplier=%.0f maximum=%.0f limit=%.0f refresh=%.0f diagnostics=%.0f first_moved=%s\n",
+              std::printf("Native XeSS UI %s %s %s %s: restore=%.0f tensor=%.0f multiplier=%.0f maximum=%.0f limit=%.0f profile=%.0f diagnostics=%.0f first_moved=%s\n",
                           scenario.id.c_str(), details ? "diagnostics" : "settings", dynamic ? "dynamic" : "fixed", sample.stage, coords[0], coords[1],
                           coords[2], coords[3], coords[4], coords[5], coords[6], first);
               const std::string base_only = std::string("1x · ") + ui::Tr("Base frame only");
@@ -3911,8 +3955,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::streamline_startup_cap.store(prior_startup_cap);
         runtime::dlss_mfg_startup.store(prior_startup);
         driver_fixture.fps = prior_cap;
-        click(find("driver_refresh"));
-        wait_for_driver();
+        refresh_driver_profile();
         fit_settings_page();
         check(stable, "native DLSS-G to XeSS on Streamline: fixed and dynamic controls do not move across missing and returning SDK groups");
       }
@@ -4046,10 +4089,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 return item.window == window && item.text == ui::Tr("FG multiplier");
               }) == 1,
               "each selected backend renders exactly one shared multiplier row");
-        check(items.contains(ImHashStr("##driver_vsync", 0, settings->ID))
-                  && items.contains(ImHashStr("##driver_fps", 0, settings->ID))
-                && items.contains(ImHashStr("##driver_gsync", 0, settings->ID)),
-              "switching engines retains all three per-game driver controls");
+        const bool reflex_cap = items.contains(ImHashStr("##driver_fps", 0, settings->ID));
+        open_driver_profile();
+        check(items.contains(ImHashStr("##driver_fps", 0, settings->ID)) != reflex_cap,
+              "switching engines keeps the FPS editor on the page that owns the limit");
+        return_to_fg();
       };
       select_engine(fg_panel::Engine::INTEL_XEFG);
       check(shows(restart_line) && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_VFG)))
@@ -4147,7 +4191,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       // Alternate real group feedback while a nonzero external limit is active.
       // Keep the failure and base-only evidence; only its layout must stop moving.
       {
-        const float limit_y = find("driver_refresh").rect.Min.y;
+        const float limit_y = find("open_driver_settings").rect.Min.y;
         const float details_y = find("open_fg_diagnostics").rect.Min.y;
         for (int phase = 0; phase < 6; ++phase) {
           const bool confirmed = phase % 2 == 0;
@@ -4166,7 +4210,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             actual.generated_submitted = actual.generation_scheduled = actual.first_color_read_submitted = confirmed;
           }
           settle();
-          check(std::abs(find("driver_refresh").rect.Min.y - limit_y) < 1.f
+          check(std::abs(find("open_driver_settings").rect.Min.y - limit_y) < 1.f
                     && std::abs(find("open_fg_diagnostics").rect.Min.y - details_y) < 1.f,
                 "dynamic VFG Nexus keeps settings fixed while delivery evidence changes");
           check(shows(ui::Tr("Base frames only")) == !confirmed,
@@ -4541,8 +4585,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                     "window with a submitted pacing owner and no accepted or displayed rate sample";
     }
     if (carrier_snapshot) {
-      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::UPSCALING);
-      fit_settings_page();
+      // This fixture draws the production Carrier controls together, outside the settings page child.
       const auto requested = runtime::carrier_queue_limit.load();
       if (carrier_sr_fixture.state == video::State::NOT_ATTACHED) {
         const auto* size_hint = ui::Tr("Waiting for the output. The game image must be smaller in both dimensions.");
@@ -4564,15 +4607,6 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         carrier_sr_fixture = accepted;
         frame();
       }
-      const bool active = scenario.language == 1;
-      check(shows_temporal_text("1920x1080 -> 3840x2160 · NR x1 -> DLSS SR") == active
-                && shows_temporal_text(ui::Tr("DLSS SR depth and motion")) == active
-                && shows_temporal_text(std::string(ui::Tr("Current depth or flat plane")) + " · " + ui::Tr("NVIDIA Optical Flow")) == active
-                && shows_temporal_text(ui::Tr("Waiting for first valid frame")) != active,
-            "Carrier SR is validated on the actual Upscaling page");
-      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::GENERAL);
-      runtime::ui_open_driver_settings = true;
-      fit_settings_page();
       check((requested == 1 || requested == 2) && shows_temporal_text(ui::Tr("Pending confirmation")),
             "the Carrier queue request is valid but remains pending without a display receipt");
       const auto current = std::string(ui::Tr("Current")) + "  ";
@@ -4802,10 +4836,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const char* target = (scenario.action == "a-stage-reentry" ? "2"
           : scenario.action == "a-stage-return-render" ? "Before SR"
           : scenario.action == "a-stage-direct" || scenario.action == "a-stage-return-upscaled" ? "After SR" : "Present");
-      const bool segmented = std::ranges::any_of(items, [&](const auto& entry) { return entry.second.label == ui::Tr(target); });
-      if (!segmented) click(find("##stage_value"));
-      check(!find(ui::Tr(target)).disabled, "stage preview must be reachable through the real control");
-      click(find(ui::Tr(target)));
+      const auto window = menu_settings_window()->ID;
+      const auto group = scenario.action == "a-stage-reentry" ? ImHashStr("##passes", 0, window)
+          : ImHashStr("##stage_value", 0, ImHashStr(runtime::kSetHookPoint.key, 0, window));
+      const bool dropdown = items.contains(group);
+      if (dropdown) click(items.at(group));
+      const auto option = dropdown ? popup_option(target) : items.at(ImHashStr(ui::Tr(target), 0, group));
+      check(!option.disabled, "stage preview must be reachable through the real control");
+      click(option);
       if (scenario.action == "a-stage-direct") {
         auto expected = original;
         expected["NRHookPoint"] = 0u;
@@ -5106,10 +5144,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         visit_page(ui::menu_navigation::Page::OVERVIEW);
         const Item toggle = find("##nr_enable");
         check(std::ranges::any_of(rendered_text, [&](const auto& item) {
-          return item.window == toggle.window && item.text == nr_key && item.rect.Min.x >= toggle.rect.Max.x
-              && item.rect.Min.y < toggle.rect.Max.y && item.rect.Max.y > toggle.rect.Min.y
-              && item.window->InnerClipRect.Contains(item.rect.GetCenter());
-        }), "the visible hint next to the Quality NR switch shows its current binding");
+            return item.window == toggle.window
+                && item.text == std::string(ui::Tr(ui::kModernText.nr_enable)) + " · " + nr_key
+                && item.rect.Max.x <= toggle.rect.Min.x && item.rect.Min.y < toggle.rect.Max.y
+                && item.rect.Max.y > toggle.rect.Min.y && item.window->InnerClipRect.Contains(item.rect.GetCenter());
+          }), "the visible Overview NR label shows its current binding beside the switch");
 
         const auto resize = [&](float width) {
           panel_width = width;
@@ -5124,11 +5163,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const auto monitor = find("status_details");
         const std::string summary = std::string(ui::Tr("Monitor")) + " · " + monitor_key;
         const bool visible = monitor.window->InnerClipRect.Contains(monitor.rect.GetCenter());
-        if (!visible || !monitor.label.starts_with(summary)) {
-          std::printf("wide status button id=%08x label=%s expected=%s visible=%d window=%s width=%.0f\n",
-                      monitor.id, monitor.label.c_str(), summary.c_str(), visible, monitor.window->Name, monitor.window->Size.x);
+        // The button ID is stable. Its wrapped caption is drawn directly into the window's draw list.
+        const char* remaining = summary.c_str();
+        auto* font = io.Fonts->Fonts[0]->GetFontBaked(font_size);
+        for (const auto& vertex : monitor.window->DrawList->VtxBuffer) {
+          if (!*remaining) break;
+          if (!monitor.rect.Contains(vertex.pos)) continue;
+          unsigned int codepoint = 0;
+          const int bytes = ImTextCharFromUtf8(&codepoint, remaining, nullptr);
+          const auto* glyph = font->FindGlyph(static_cast<ImWchar>(codepoint));
+          if (vertex.uv.x != glyph->U0 || vertex.uv.y != glyph->V0) continue;
+          remaining += bytes;
+          while (*remaining == ' ') ++remaining;
         }
-        check(visible && monitor.label.starts_with(summary), "the wide top status button displays the current monitor shortcut");
+        check(visible && !*remaining, "the wide Overview monitor button draws the current shortcut");
         const auto set_monitor_open = [&](bool open) {
           if (runtime::monitor_requested.load() == open) return;
           const auto status = find("status_details");
@@ -5710,26 +5758,32 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "the captured ratio and the final successful SR call belong to the same window");
     }
     if (sr_snapshot || video_sr_snapshot) {
-      const auto heading = std::ranges::find_if(rendered_text, [&](const auto& text) {
-        return text.window == settings && text.text == ui::Tr("Processing & compatibility");
-      });
+      // Upscaling has no NR section caption. Start each crop at its own live control.
+      const auto& setting = video_sr_snapshot ? runtime::kSetVideoSrMode : runtime::kSetUnifiedDlssSr;
+      const auto value = setting_value_id(settings, setting);
+      auto control = items.find(value);
+      if (video_sr_snapshot && control == items.end()) {
+        control = items.find(ImHashStr(ui::Tr(deblur ? "Deblur only" : "Fit window or screen"), 0, value));
+      }
       const auto first = std::ranges::find_if(rendered_text, [&](const auto& text) {
-        return text.window == settings && text.text == ui::Tr("Unified DLSS SR");
+        return text.window == settings && text.text == ui::Tr(video_sr_snapshot ? "NVIDIA RTX VSR" : "Unified DLSS SR");
       });
       // Use the value's full text rectangle so a wrapped execution order is included.
       const std::string last_value = (video_sr_snapshot ? video_sr_receipt : std::string(ui::Tr("DLSS SR preset")) + " M");
       const auto last = std::ranges::find_if(rendered_text, [&](const auto& text) {
         return text.window == settings && text.text == last_value;
       });
-      check(heading != rendered_text.end() && first != rendered_text.end() && last != rendered_text.end()
-                && heading->rect.Max.y < first->rect.Min.y && first->rect.Max.y < last->rect.Min.y
-                && settings->InnerClipRect.Contains(heading->rect) && settings->InnerClipRect.Contains(first->rect)
-                && settings->InnerClipRect.Contains(last->rect),
-            "the section heading, SR controls and final output receipt are visible");
-      // The prominent heading uses the same inset on all sides.
-      const float inset = heading->rect.Min.x - first->rect.Min.x;
+      auto visible = settings->InnerClipRect;
+      visible.Expand(.5f);
+      check(control != items.end() && control->second.window == settings && !control->second.disabled
+                && visible.Contains(control->second.rect) && first != rendered_text.end() && last != rendered_text.end()
+                && visible.Contains(first->rect) && visible.Contains(last->rect)
+                && first->rect.Max.y < last->rect.Min.y && control->second.rect.Max.y < last->rect.Min.y,
+            "the Upscaling control, its label and the final output receipt are visible");
+      const float top = (std::min)(first->rect.Min.y, control->second.rect.Min.y);
       regions[video_sr_snapshot ? "video_sr" : "dlss_sr"] = {
-          first->rect.Min.x, heading->rect.Min.y - inset, settings->InnerRect.Max.x, last->rect.Max.y + inset};
+          settings->InnerRect.Min.x, (std::max)(settings->InnerRect.Min.y, top - font_size * .25f),
+          settings->InnerRect.Max.x, last->rect.Max.y + font_size * .3f};
     }
     if (spatial_slider_ids[0] != 0) {
       const std::array labels{"Center position X", "Center position Y", "Transition width",
@@ -5844,13 +5898,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto& clip = selector.window->InnerClipRect;
       check(!selector.disabled && clip.Contains(selector.rect) && clip.Contains(snapshot_regions.at("carrier_controls")),
             "the Carrier controls fit inside the captured viewport");
-      for (const char* label : {"Carrier queue limit (frames)", "Driver profile",
+      for (const char* label : {"Carrier queue limit (frames)", "DLSS SR at Present", "Driver profile",
                                 "VRR policy", "Driver V-Sync", "Driver FPS limit", "Game depth",
                                 "Preserve source resolution", "Game queue limit (frames)", "Game V-Sync"}) {
         check(shows_temporal_text(ui::Tr(label)), "the production Carrier panel shows each complete translated row label");
       }
-      check(!shows_temporal_text(ui::Tr("DLSS SR depth and motion")),
-            "General doesn't repeat the Carrier SR receipt already verified on Upscaling");
+      const bool active = scenario.language == 1;
+      check(shows_temporal_text("1920x1080 -> 3840x2160 · NR x1 -> DLSS SR") == active
+                && shows_temporal_text(ui::Tr("DLSS SR depth and motion")) == active
+                && shows_temporal_text(std::string(ui::Tr("Current depth or flat plane")) + " · " + ui::Tr("NVIDIA Optical Flow")) == active
+                && shows_temporal_text(ui::Tr("Waiting for first valid frame")) != active,
+            "the Carrier SR panel distinguishes a simulated base-frame receipt from an unattached output");
       const auto queue_id = setting_value_id(selector.window, runtime::kSetCarrierQueueLimit);
       for (const char* value : {"1", "2"}) {
         const auto& item = items.at(ImHashStr(value, 0, queue_id));
