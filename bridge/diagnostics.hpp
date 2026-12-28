@@ -25,6 +25,16 @@
 
 namespace renodx::addons::dlss5::bridge {
 
+// DEV observations only. Keep the source facts separate from this
+// acquisition's imports, decode result and resources passed to Present.
+struct SceneDiagnostics {
+  bool source_game_reset = false, source_jitter_known = false;
+  bool source_other_motion = false, source_other_depth = false;
+  bool motion_loaded = false, depth_loaded = false;
+  bool other_motion_loaded = false, other_depth_loaded = false;
+  bool imported = false, decoded = false, depth = false, hudless = false;
+};
+
 struct AcquisitionTimes {
   int64_t source_fence_pending_qpc = 0;
   int64_t source_fence_ready_qpc = 0;
@@ -76,6 +86,7 @@ class Diagnostics {
     LONG client_width;
     LONG client_height;
     AcquisitionTimes timing;
+    SceneDiagnostics scene;
     int64_t output_qpc = 0;
     uint32_t output_flags = 0;
     const char* output_phase = nullptr;
@@ -179,13 +190,23 @@ class Diagnostics {
             queue->consumed.store(++consumed, std::memory_order_release);
             continue;
           }
+          const auto& raw = frame.candidate;
+          const auto& scene = sample.scene;
+          const bool candidate = raw.texture != 0;
           if (!append(std::format(R"("type":"frame","sequence":{},"ready_value":{},"source_qpc":{},)"
                                   R"("input_qpc":{},"input_ping":{},"source_submitted_qpc":{},"acquired_qpc":{},)"
                                   R"("source_fence_pending_qpc":{},"source_fence_ready_qpc":{},"pacing_ready_qpc":{},"copy_reusable_qpc":{},)"
                                   R"("submitted_qpc":{},"presented_qpc":{},"display_epoch":{},"present_result":{},)"
                                   R"("metadata_kind":{},"metadata_result":{},"metadata_temporal":{},)"
                                   R"("mastering_max_nits":{},"client_width":{},"client_height":{},)"
-                                  R"("source_depth":{},"source_depth_camera":{},)"
+                                  R"("source_depth":{},"source_depth_camera":{},"source_scene_camera":{},)"
+                                  R"("source_motion_candidate":{},"source_motion_key_known":{},"source_motion_format":{},)"
+                                  R"("source_motion_width":{},"source_motion_height":{},"source_motion_reference":{},)"
+                                  R"("source_decoded":{},"source_decoded_reference":{},"source_jitter_known":{},"source_game_reset":{},)"
+                                  R"("source_other_motion":{},"source_other_depth":{},)"
+                                  R"("carrier_motion_loaded":{},"carrier_depth_loaded":{},)"
+                                  R"("carrier_other_motion_loaded":{},"carrier_other_depth_loaded":{},)"
+                                  R"("carrier_imported":{},"carrier_decoded":{},"carrier_depth":{},"carrier_hudless":{},)"
                                   R"("visible":{},"editing":{},"redraw":{},"gpu_copy_us":{})",
                                   frame.sequence, frame.ready_value, metric(frame.source_qpc > 0, frame.source_qpc),
                                   metric(frame.input_qpc > 0, frame.input_qpc), frame.input_ping,
@@ -202,6 +223,16 @@ class Diagnostics {
                                   metric(frame.hdr.kind == HdrMetadataKind::HDR10, frame.hdr.value.MaxMasteringLuminance),
                                   sample.client_width, sample.client_height, frame.depth.texture != 0,
                                   frame.depth.texture && static_cast<bool>(frame.depth.camera),
+                                  frame.scene.camera_known || static_cast<bool>(frame.depth.camera),
+                                  candidate, raw.key != 0,
+                                  metric(candidate && raw.format != DXGI_FORMAT_UNKNOWN, static_cast<uint32_t>(raw.format)),
+                                  metric(candidate && raw.width, raw.width), metric(candidate && raw.height, raw.height),
+                                  metric(candidate, raw.reference), frame.scene.motion != 0,
+                                  metric(frame.scene.motion != 0, frame.scene.reference),
+                                  frame.scene.jitter_known || scene.source_jitter_known, scene.source_game_reset,
+                                  scene.source_other_motion, scene.source_other_depth,
+                                  scene.motion_loaded, scene.depth_loaded, scene.other_motion_loaded, scene.other_depth_loaded,
+                                  scene.imported, scene.decoded, scene.depth, scene.hudless,
                                   sample.visible, sample.editing, sample.redraw,
                                   metric(std::isfinite(sample.gpu_copy_us) && sample.gpu_copy_us >= 0, sample.gpu_copy_us)))) {
             return fail();
@@ -289,14 +320,15 @@ class Diagnostics {
   void Record(const Frame& frame, int64_t acquired_qpc, int64_t submitted_qpc, int64_t presented_qpc,
               bool visible, bool editing, bool redraw, double gpu_copy_us, uint64_t display_epoch = 0,
               HRESULT present_result = S_OK, HRESULT metadata_result = S_FALSE, bool metadata_temporal = false,
-              LONG client_width = 0, LONG client_height = 0, AcquisitionTimes timing = {}) noexcept {
+              LONG client_width = 0, LONG client_height = 0, AcquisitionTimes timing = {},
+              SceneDiagnostics scene = {}) noexcept {
     Push({
         .frame = frame, .acquired_qpc = acquired_qpc, .submitted_qpc = submitted_qpc, .presented_qpc = presented_qpc,
         .visible = visible, .editing = editing, .redraw = redraw, .gpu_copy_us = gpu_copy_us,
         .display_epoch = display_epoch, .present_result = present_result,
         .metadata_result = metadata_result, .metadata_temporal = metadata_temporal,
         .client_width = client_width, .client_height = client_height,
-        .timing = timing,
+        .timing = timing, .scene = scene,
     });
   }
 

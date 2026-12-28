@@ -189,6 +189,7 @@ struct Copy {
   bool redraw = false;
   int64_t reusable_qpc = 0;
   AcquisitionTimes timing;
+  SceneDiagnostics scene_sample;
 #endif
 };
 
@@ -493,7 +494,7 @@ int Run(Session* session, SceneSlot* extension) {
       }
       diagnostics.Record(copy.frame, copy.acquired_qpc, copy.submitted_qpc, copy.presented_qpc, copy.visible, copy.editing,
                          copy.redraw, microseconds, copy.display_epoch, copy.present_result, copy.metadata_result,
-                         copy.metadata_temporal, copy.target.width, copy.target.height, copy.timing);
+                         copy.metadata_temporal, copy.target.width, copy.target.height, copy.timing, copy.scene_sample);
 #endif
       copy.submitted = 0;
     }
@@ -708,6 +709,7 @@ int Run(Session* session, SceneSlot* extension) {
 
 #if defined(NR_NEXUS_DEV_CONTROL)
     copy.frame = frame;
+    copy.scene_sample = {};
     copy.acquired_qpc = Counter();
     copy.visible = visible;
     copy.editing = editing;
