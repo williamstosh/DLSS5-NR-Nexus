@@ -520,15 +520,16 @@ class Tracker {
     scene.Finish(displayed, pool.data(), candidates, frame.sequence);
     const auto& last = scene.last;
     if (depth_source.enabled && context) {
-      // The display walk reports depth independently of a temporal pass.
-      // Neither picker history nor a draw count alone identifies this view.
+      // A complete path can exclude a different output. A gap in a
+      // later shader does not undo the depth pick for this frame.
       uint64_t visible = 0;
-      if (displayed && !last.incomplete && !last.partial) {
+      if (displayed && !last.incomplete) {
         for (size_t i = 0; i < depth_count; ++i) {
           if (depths[i].key == last.depth.Winner()) visible = depths[i].key;
         }
       }
-      proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible);
+      proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible,
+                                                    displayed && last.incomplete);
       depth_visible = proof.independent_depth || depth_source.following;
       if (proof.independent_depth) proof.frame = frame;
     }

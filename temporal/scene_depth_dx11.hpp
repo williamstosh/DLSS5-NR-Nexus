@@ -3,6 +3,7 @@
 // State::CloseStats and ComparesDepth. Copyright (c) 2026 Michael Robles (MIT).
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -140,23 +141,33 @@ class DepthSource {
   }
 
   uint64_t Finish(ID3D11DeviceContext* context, const depth_policy::DepthUse* uses, size_t count,
-                  uint64_t displayed_depth) noexcept {
-    if (segments_.EndSegment(true)) copied_ = selected_ && selected_ == displayed_depth && CopyDepth(context);
+                  uint64_t displayed_depth, bool incomplete) noexcept {
+    // CloseStats uses the graph as a preference for the depth picker. An
+    // opaque post-process can hide the color path after a valid DSV copy.
+    const bool predicted = turns_.Turns() && selected_ && picker_.Main();
+    const auto turn = turns_.Update(uses, count, displayed_depth);
+    const bool on_turn = predicted && turn;
+    const auto main = on_turn ? picker_.Main() : picker_.Update(uses, count, displayed_depth);
+    const auto picked = on_turn ? selected_ : main;
+    const auto depth = incomplete && !displayed_depth ? picked : displayed_depth;
+    // The picker retains the last target through gaps. Only a live
+    // alternative should keep the discovery window out of cooldown.
+    following = depth && selected_ != depth && std::any_of(uses, uses + count, [depth](const auto& use) {
+      return use.key == depth;
+    });
+    expected_ = turn ? turn : main;
+    if (segments_.EndSegment(true)) copied_ = selected_ && selected_ == depth && CopyDepth(context);
     segments_.EndFrame();
     source_.Reset();
     owner = context;
-    const auto turn = turns_.Update(uses, count, displayed_depth);
-    const auto main = picker_.Update(uses, count, displayed_depth);
-    following = displayed_depth && selected_ != displayed_depth;
-    expected_ = turn ? turn : main;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    observation = {.targets = static_cast<uint32_t>(count), .bound = !!selected_, .picked = selected_ && selected_ == main,
+    observation = {.targets = static_cast<uint32_t>(count), .bound = !!selected_, .picked = selected_ && selected_ == picked,
                    .visible = !!displayed_depth, .invalid = invalid_, .copied = copied_};
     for (size_t i = 0; i < count; ++i) {
       if (uses[i].key == selected_) observation.draws = uses[i].draws;
     }
 #endif
-    return copied_ && !invalid_ && selected_ == displayed_depth ? selected_ : 0;
+    return copied_ && !invalid_ && selected_ == depth ? selected_ : 0;
   }
 };
 

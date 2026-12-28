@@ -313,7 +313,8 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (fields) {
       const auto& trace = frame.trace;
-      Check(trace.observation && trace.matched && trace.depth.picked && trace.depth.visible && trace.depth.copied
+      Check(trace.observation && trace.matched && trace.depth.picked && trace.depth.copied
+            && (trace.depth.visible || std::string_view(trace.reason) == "unreadable_pass")
             && !trace.depth.invalid && trace.depth.draws == graph::policy::kMinSceneDraws,
             "Bridge D diagnostic describes the completed interval");
     }
@@ -329,6 +330,23 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   const auto next = present(true, true);
   Check(next && next->depth && !next->motion && next->frame.sequence == sequence,
         "independent Bridge D keeps its own observation armed");
+  // The application can clear the DSV and then draw the final picture
+  // through a shader whose color inputs are not fully visible to the host.
+  draw_view(Mode::PRECLEAR);
+  graph::graph::Step late;
+  late.Write(feed::internal::SurfaceId(color.Get()));
+  late.clipped = true;
+  graph::window.tracker->scene.trace.Record(late);
+  const auto clipped = present(true, true);
+  Check(clipped && clipped->depth && !clipped->motion && clipped->frame.sequence == sequence
+        && clipped->depth_id == feed::internal::SurfaceId(depth.Get()),
+        "unreadable post-processing does not veto the selected pre-clear depth");
+  graph::window.tracker->scene.trace.Record(late);
+  Check(!present(true, true) && graph::window.misses == 1,
+        "an absent DSV cannot keep a previous pick alive as a current observation");
+  draw_view(Mode::CONFLICT);
+  graph::window.tracker->scene.trace.Record(late);
+  Check(!present(true, true), "a conflicting depth clear still discards the copy");
   draw_view(Mode::REVERSED);
   Check(!present(true, false) && graph::window.tracker && !graph::window.tracker->depth_source.enabled,
         "a legacy depth leaves only the Bridge motion request");
