@@ -662,6 +662,25 @@ void Gpu(bool hardware, UINT vendor, bool debug) {
     Check(slot.opened->GetDesc().Format == route.format && delivered.size() == sizeof(pixels)
               && !std::memcmp(delivered.data(), pixels.data(), sizeof(pixels)),
           "BGRA sRGB storage survives the existing slot and ready fence");
+    UINT levels = 0;
+    if (SUCCEEDED(base->CheckMultisampleQualityLevels(desc.Format, 4, &levels)) && levels) {
+      auto render = desc;
+      render.BindFlags = D3D11_BIND_RENDER_TARGET;
+      ComPtr<ID3D11Texture2D> resolve, msaa;
+      ComPtr<ID3D11RenderTargetView> target;
+      Require(base->CreateTexture2D(&render, nullptr, &resolve), "sRGB resolve scratch");
+      render.SampleDesc.Count = 4;
+      Require(base->CreateTexture2D(&render, nullptr, &msaa), "multisampled pre-UI source");
+      Require(base->CreateRenderTargetView(msaa.Get(), nullptr, &target), "multisampled source view");
+      const float blue[]{0.f, 0.f, 1.f, 1.f};
+      immediate->ClearRenderTargetView(target.Get(), blue);
+      Check(layers.CopyHudless11(channel, 0, base.Get(), immediate.Get(), msaa.Get(), resolve.Get()) == recipient,
+            "the same layer slot accepts a multisampled swap image");
+      const auto resolved = read(slot);
+      pixels.fill(0xff0000ffu);
+      Check(resolved.size() == sizeof(pixels) && !std::memcmp(resolved.data(), pixels.data(), sizeof(pixels)),
+            "typed sRGB resolve preserves the pre-UI BGRA color");
+    }
     channel.session->discover_requested = FALSE;
     Check(!publish(), "withdrawn reader cannot publish a stale plane");
   }

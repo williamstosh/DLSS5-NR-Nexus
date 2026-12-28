@@ -130,14 +130,14 @@ class ScenePlaneExports {
   }
 
   uint64_t CopyHudless11(const Channel& channel, uint32_t slot, ID3D11Device* device,
-                         ID3D11DeviceContext* immediate, ID3D11Texture2D* texture) noexcept {
+                         ID3D11DeviceContext* immediate, ID3D11Texture2D* texture, ID3D11Texture2D* srgb = nullptr) noexcept {
     if (!channel.session->RequestedHudless()) return 0;
-    return CopyPlane11(channel, slot, device, immediate, texture, channel.session->route.format, true);
+    return CopyPlane11(channel, slot, device, immediate, texture, channel.session->route.format, true, srgb);
   }
 
  private:
   uint64_t CopyPlane11(const Channel& channel, uint32_t slot, ID3D11Device* device, ID3D11DeviceContext* immediate,
-                       ID3D11Texture2D* texture, DXGI_FORMAT format, bool color) noexcept {
+                       ID3D11Texture2D* texture, DXGI_FORMAT format, bool color, ID3D11Texture2D* srgb = nullptr) noexcept {
     if (!texture) return 0;
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
@@ -146,10 +146,18 @@ class ScenePlaneExports {
     const auto& route = channel.session->route;
     if (parent.Get() != device || desc.Width != route.width || desc.Height != route.height
         || (color ? ShareFormat(desc.Format) : desc.Format) != format || desc.ArraySize != 1
-        || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0) return 0;
+        || desc.MipLevels != 1 || (!color && (desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality))) return 0;
     auto* plane = Prepare(channel, slot, format, device, nullptr);
     if (!plane) return 0;
-    immediate->CopyResource(plane->texture11.Get(), texture);
+    if (desc.SampleDesc.Count == 1) {
+      immediate->CopyResource(plane->texture11.Get(), texture);
+    } else if (srgb) {
+      // Reuse the main picture's typed sRGB intermediate after its copy.
+      immediate->ResolveSubresource(srgb, 0, texture, 0, desc.Format);
+      immediate->CopyResource(plane->texture11.Get(), srgb);
+    } else {
+      immediate->ResolveSubresource(plane->texture11.Get(), 0, texture, 0, format);
+    }
     return plane->recipient;
   }
 };

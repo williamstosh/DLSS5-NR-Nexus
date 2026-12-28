@@ -486,7 +486,8 @@ class Producer {
     }
     // One producer, one acquired color slot, one signal for every field.
     const auto hudless = before_ui && !source_qpc
-        ? hudless_.CopyHudless11(*channel_, target.index, device.Get(), immediate, before_ui) : 0;
+        ? hudless_.CopyHudless11(*channel_, target.index, device.Get(), immediate, before_ui,
+                                 srgb_resolve ? resolved_.Get() : nullptr) : 0;
     if (condition) immediate->SetPredication(condition.Get(), expected);
     if (FAILED(hr = commands->Signal(slot.ready11.Get(), target.value))) return Failed(hr);
     immediate->Flush();

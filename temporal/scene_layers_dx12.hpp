@@ -71,7 +71,7 @@ inline std::shared_ptr<Output> Lookup(uint64_t buffer) {
 }
 
 inline void Bind(api::command_list* list, uint32_t count, const api::resource_view* views, api::resource_view depth) {
-  if (dx11::Observing(list)) {
+  if (dx11::Observing(list) && !SuppressCommandStateObservation()) {
     GuardHook([&] { dx11::Bind(list, count, views); });
     return;
   }
@@ -125,8 +125,12 @@ inline void BindPipeline(api::command_list* list, api::pipeline_stage stages, ap
 }
 
 inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) {
-  if (dx11::Observing(list)) {
-    dx11::Draw(list, vertices, instances);
+  if (dx11::Observing(list) && !SuppressCommandStateObservation()) {
+    dx11::Draw(list, vertices, instances, [](ID3D11DeviceContext* context, dx11::Output* output, UINT count, UINT copies) {
+      renodx::utils::directx::NativeFromReShadeProxy(&context);
+      const InjectedCommandScope injected;
+      dx11::Observe(context, output, count, copies);
+    });
     return false;
   }
   auto* recording = Find(list);
@@ -164,7 +168,7 @@ inline bool DrawIndexed(api::command_list* list, uint32_t indices, uint32_t inst
 }
 
 inline bool Clear(api::command_list* list, api::resource_view view, const float*, uint32_t, const api::rect*) {
-  if (dx11::Observing(list)) {
+  if (dx11::Observing(list) && !SuppressCommandStateObservation()) {
     if (auto output = dx11::Find(list->get_device()->get_resource_from_view(view).handle)) {
       if (reinterpret_cast<ID3D11DeviceContext*>(list->get_native())->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
         output->overlay.Clear();
@@ -185,7 +189,7 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
 
 inline bool CopyRegion(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
                        api::resource destination, uint32_t, const api::subresource_box* rect, api::filter_mode) {
-  if (dx11::Observing(list)) {
+  if (dx11::Observing(list) && !SuppressCommandStateObservation()) {
     dx11::Copy(list, destination.handle, rect);
     return false;
   }

@@ -6,7 +6,7 @@
  */
 #pragma once
 
-#include <scene_feed/layer_probe.h>
+#include "../third_party/mfg-unlocker/source/native/scene_feed/layer_probe.h"
 
 namespace renodx::addons::dlss5::internal::scene_layers {
 namespace layers = ::scene_feed::layers;

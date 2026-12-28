@@ -1,20 +1,31 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "../sr/scene_dx11.hpp"
 #include "../temporal/scene_feed_dx11.hpp"
 #include "../temporal/scene_engine_runtime.hpp"
+#include "../temporal/scene_layer_policy_dx11.hpp"
+
+namespace renodx::addons::dlss5::internal::scene_layers {
+namespace api = reshade::api;
+#include "../temporal/scene_layers_dx11.hpp"
+}  // namespace renodx::addons::dlss5::internal::scene_layers
 
 namespace renodx::addons::dlss5::bridge::scene11 {
 
 namespace api = reshade::api;
 namespace feed = scene_feed::dx11;
 namespace scene = sr::scene_dx11;
+namespace layer = ::renodx::addons::dlss5::internal::scene_layers::dx11;
 using Fields = feed::ue4::Fields;
 
 namespace internal {
@@ -25,12 +36,14 @@ struct Selection {
   std::mutex mutex;
   output_framerate::OutputIdentity output;
   scene_feed::engine::Cache engine;
+  std::optional<layer::Watch> layers;
 
   void Clear() noexcept {
     if (!output) return;
     feed::Reset();
     scene::Reset();
     engine.Reset();
+    layers.reset();
     output = {};
   }
 };
@@ -53,10 +66,67 @@ inline void Retire(const void* chain, ID3D11DeviceContext* skipped = nullptr) no
   }
 }
 
+// The source has no NR recorder. Reuse the native immediate-context
+// observer directly, and only for the selected game's swap buffer.
+inline void BindLayers(api::command_list* list, uint32_t count, const api::resource_view* colors,
+                       api::resource_view) noexcept {
+  if (!layer::Observing(list)) return;
+  try {
+    layer::Bind(list, count, colors);
+  } catch (const std::bad_alloc&) {
+    // Failure to remember an optional target must not affect the draw.
+  }
+}
+
+inline void DestroyLayers(api::command_list* list) {
+  if (list->get_device()->get_api() == api::device_api::d3d11 && list->get_private_data<layer::Bound>()) {
+    list->destroy_private_data<layer::Bound>();
+  }
+}
+
+inline bool LayerDraw(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) {
+  if (layer::Observing(list)) layer::Draw(list, vertices, instances, layer::Observe);
+  return false;
+}
+
+inline bool LayerIndexed(api::command_list* list, uint32_t indices, uint32_t instances, uint32_t, int32_t, uint32_t) {
+  return LayerDraw(list, indices, instances, 0, 0);
+}
+
+inline bool LayerCopyRegion(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
+                            api::resource destination, uint32_t, const api::subresource_box* box, api::filter_mode) {
+  if (layer::Observing(list)) layer::Copy(list, destination.handle, box);
+  return false;
+}
+
+inline bool LayerCopy(api::command_list* list, api::resource source, api::resource destination) {
+  return LayerCopyRegion(list, source, 0, nullptr, destination, 0, nullptr, {});
+}
+
+inline bool LayerClear(api::command_list* list, api::resource_view view, const float*, uint32_t, const api::rect*) {
+  if (!layer::Observing(list)) return false;
+  if (const auto output = layer::Find(list->get_device()->get_resource_from_view(view).handle)) {
+    auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
+    if (context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) output->overlay.Clear();
+  }
+  return false;
+}
+
 // The TAA pass may already exist when a carrier first requests fields.
 // Keep shader declarations, and arm the expensive observations only on demand.
 inline void Events(bool install, decltype(&feed::discovery::OnClearDepth) clear) {
   using Event = reshade::addon_event;
+#define NR_BRIDGE_LAYER_EVENT(event, handler) \
+  if (install) reshade::register_event<Event::event>(&handler); \
+  else reshade::unregister_event<Event::event>(&handler)
+  NR_BRIDGE_LAYER_EVENT(bind_render_targets_and_depth_stencil, BindLayers);
+  NR_BRIDGE_LAYER_EVENT(destroy_command_list, DestroyLayers);
+  NR_BRIDGE_LAYER_EVENT(draw, LayerDraw);
+  NR_BRIDGE_LAYER_EVENT(draw_indexed, LayerIndexed);
+  NR_BRIDGE_LAYER_EVENT(copy_resource, LayerCopy);
+  NR_BRIDGE_LAYER_EVENT(copy_texture_region, LayerCopyRegion);
+  NR_BRIDGE_LAYER_EVENT(clear_render_target_view, LayerClear);
+#undef NR_BRIDGE_LAYER_EVENT
   if (install) {
     reshade::register_event<Event::init_pipeline>(feed::OnInitPipeline);
     feed::InstallConstantEvents();
@@ -163,6 +233,18 @@ class Interval {
                    proof.independent_depth != 0, tracker->scene.lastWhy};
         }
 #endif
+      }
+    }
+    // A camera capture takes priority when it actually delivered H. Do
+    // not keep another pre-alpha copy running on a stable engine path.
+    if (!want_layer || before_ui) {
+      state.layers.reset();
+    } else {
+      try {
+        if (!state.layers) state.layers.emplace();
+        before_ui = state.layers->Take(reinterpret_cast<uintptr_t>(displayed));
+      } catch (const std::bad_alloc&) {
+        state.layers.reset();
       }
     }
     state.output = output;

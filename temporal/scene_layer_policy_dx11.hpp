@@ -7,8 +7,9 @@
 #pragma once
 
 #include <d3d11.h>
-#include <scene_feed/layer_policy.h>
 #include <wrl/client.h>
+
+#include "../third_party/mfg-unlocker/source/native/scene_feed/layer_policy.h"
 
 namespace renodx::addons::dlss5::internal::scene_layers::dx11 {
 namespace layers = ::scene_feed::layers;

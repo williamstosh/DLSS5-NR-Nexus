@@ -18,7 +18,7 @@ inline std::unordered_map<uint64_t, std::weak_ptr<Output>> watched;
 inline std::atomic_bool active = false;
 
 inline bool Observing(api::command_list* list) {
-  return active.load(std::memory_order_acquire) && scene_feed::Enabled() && !SuppressCommandStateObservation()
+  return active.load(std::memory_order_acquire) && scene_feed::Enabled()
       && list->get_device()->get_api() == api::device_api::d3d11;
 }
 
@@ -44,7 +44,7 @@ struct Watch {
     }
     auto item = std::make_shared<Output>();
     item->buffer = color;
-    reinterpret_cast<ID3D11Texture2D*>(color)->GetDesc(&item->shape);
+    reinterpret_cast<ID3D11Texture2D*>(static_cast<uintptr_t>(color))->GetDesc(&item->shape);
     buffers.emplace_back(item);
     std::lock_guard lock(mutex);
     watched[color] = item;
@@ -69,21 +69,20 @@ inline void Bind(api::command_list* list, uint32_t count, const api::resource_vi
   state->output = target;
 }
 
-inline void Draw(api::command_list* list, uint32_t vertices, uint32_t instances) {
+inline void Draw(api::command_list* list, uint32_t vertices, uint32_t instances, const auto& record) {
   auto* bound = list->get_private_data<Bound>();
   if (!bound) return;
   auto output = bound->output.lock();
   if (!output) return;
-  auto* context = reinterpret_cast<ID3D11DeviceContext*>(list->get_native());
-  renodx::utils::directx::NativeFromReShadeProxy(&context);
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
   if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
-  const InjectedCommandScope injected;
-  Observe(context, output.get(), vertices, instances);
+  record(context, output.get(), vertices, instances);
 }
 
 inline void Copy(api::command_list* list, uint64_t buffer, const api::subresource_box* rect) {
   if (const auto output = Find(buffer)) {
-    if (reinterpret_cast<ID3D11DeviceContext*>(list->get_native())->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+    auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
+    if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
     if (!rect || (!rect->left && !rect->top && rect->right == output->shape.Width && rect->bottom == output->shape.Height)) {
       output->overlay.Scene(static_cast<uintptr_t>(buffer));
     } else output->overlay.Clear();
