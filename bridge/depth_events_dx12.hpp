@@ -16,6 +16,7 @@
 
 #include "../temporal/standalone_camera_events.hpp"
 #include "scene_fsr2_source_dx12.hpp"
+#include "../present_renderer_slots.hpp"
 
 namespace renodx::addons::dlss5::bridge::depth12::detail {
 
@@ -86,6 +87,60 @@ struct Entry {
   }
 };
 
+// Placed allocations may exist before Present or a Scene Feed toggle.
+// Keep only the creation fact; allocation size is queried on an actual alias.
+template <size_t Index, typename Interface, typename... Args>
+struct PlacedMethod {
+  using Fn = HRESULT(STDMETHODCALLTYPE*)(Interface*, Args...);
+  inline static Entry<Fn> entry;
+
+  static HRESULT STDMETHODCALLTYPE Forward(Interface* device, Args... args) noexcept {
+    const Call call;
+    const auto result = entry.Original()(device, args...);
+    if (SUCCEEDED(result)) {
+      const auto values = std::tie(args...);
+      scene_feed::placement_dx12::NotePlaced(std::get<0>(values), std::get<1>(values),
+                                             std::get<sizeof...(Args) - 1>(values));
+    }
+    return result;
+  }
+
+  static void Install(Interface* device) {
+    if (device) entry.Install(device, Index, &Forward);
+  }
+};
+
+using Placed = PlacedMethod<native_renderer_slots::DEVICE_PLACED, ID3D12Device, ID3D12Heap*, UINT64,
+    const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**>;
+using Placed1 = PlacedMethod<native_renderer_slots::DEVICE8_PLACED1, ID3D12Device8, ID3D12Heap*, UINT64,
+    const D3D12_RESOURCE_DESC1*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**>;
+using Placed2 = PlacedMethod<native_renderer_slots::DEVICE10_PLACED2, ID3D12Device10, ID3D12Heap*, UINT64,
+    const D3D12_RESOURCE_DESC1*, D3D12_BARRIER_LAYOUT, const D3D12_CLEAR_VALUE*, UINT32, const DXGI_FORMAT*, REFIID, void**>;
+
+inline void InstallPlacement(api::device* host) noexcept {
+  const std::lock_guard guard(order);
+  auto* device = reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(host->get_native()));
+  if (!device) return;
+  if (!lease && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                    std::bit_cast<LPCWSTR>(&InstallPlacement), &lease)) return;
+  try {
+    Placed::Install(device);
+    Microsoft::WRL::ComPtr<ID3D12Device8> extended;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&extended)))) Placed1::Install(extended.Get());
+    Microsoft::WRL::ComPtr<ID3D12Device10> layouts;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&layouts)))) Placed2::Install(layouts.Get());
+  } catch (...) {
+    // A missing placement is unknown, not evidence against another texture.
+  }
+}
+
+inline bool RemovePlacement() noexcept {
+  bool clean = Placed2::entry.Remove();
+  clean &= Placed1::entry.Remove();
+  clean &= Placed::entry.Remove();
+  return clean;
+}
+
 inline void Predicate(List* list, bool enabled) noexcept {
   if (!enabled && !any_predication.load(std::memory_order_acquire)) return;
   const std::lock_guard guard(order);
@@ -153,7 +208,7 @@ struct Command {
           events::Observe([&] { embedded12::Apply(list, {.kind = embedded12::Operation::TRANSITION, .resource = barrier.Transition.pResource,
                                    .state = barrier.Transition.StateAfter}); });
         } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
-          events::Observe([&] { embedded12::Apply(list, {.resource = barrier.Aliasing.pResourceBefore}); });
+          events::Observe([&] { embedded12::Alias(list, barrier.Aliasing.pResourceBefore, barrier.Aliasing.pResourceAfter); });
         }
       }
       source::NativeDepthBarriers(list, args..., velocity);

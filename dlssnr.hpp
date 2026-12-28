@@ -186,6 +186,7 @@
 #include "temporal/standalone_source_frame.hpp"
 #include "temporal/standalone_camera_events.hpp"
 #include "temporal/scene_fsr2_dx12.hpp"
+#include "temporal/scene_placement_dx12.hpp"
 #include "temporal/scene_taa_dx12.hpp"
 #include "temporal/scene_feed_dx11.hpp"
 #include "temporal/scene_render_controls.hpp"

@@ -92,7 +92,7 @@ Nexus also normalizes a vector-aligned layout and reads depth direction and fram
 [FSR 2.0.1](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/blob/v2.0.1/src/ffx-fsr2-api/ffx_fsr2_private.h#L22-L46)
 and [2.2.1](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/blob/v2.2.1/src/ffx-fsr2-api/ffx_fsr2_private.h#L22-L46)
 constant buffer layouts (AMD, MIT, see FidelityFX below).
-The [device hooks](present_renderer_hooks.hpp) and [resource metadata](present_renderer_bindings.hpp) adapt
+The [device hooks](present_renderer_hooks.hpp) and [resource metadata](temporal/scene_placement_dx12.hpp) adapt
 [NotePlaced and PlacementOf](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d12.cpp#L6914-L6935).
 Nexus defers allocation size queries until a relevant alias and keeps the result on that resource.
 [Recognition tests](tests/scene_fsr2_dx12_tests.cpp) reuse the constant layouts from [live_policy_tests.cpp](third_party/mfg-unlocker/tests/scene_feed/live_policy_tests.cpp).

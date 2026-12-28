@@ -411,6 +411,37 @@ void CheckDeferredPhase() {
   Check(!history.Predict(current), "a changed periodic signal kept its prediction");
 }
 
+void CheckSubmittedAlias() {
+  Recording fixture;
+  fsr::Receipt receipt;
+  const fsr::Match match{.color = fixture.color, .depth = fixture.depth, .motion = fixture.vectors,
+                         .accumulated = fixture.accumulated, .output = fixture.output};
+  const auto match_current = [&] {
+    receipt.Apply({.kind = fsr::Operation::READ, .resource = fixture.vectors.resource, .state = Recording::READ});
+    receipt.Apply({.kind = fsr::Operation::READ, .resource = fixture.depth.resource, .state = Recording::READ});
+    receipt.Apply({.kind = fsr::Operation::MATCH, .match = std::make_shared<fsr::Match>(match)});
+  };
+  const auto placement = [&](ID3D12Resource* resource) -> ::scene_feed::order::Placement {
+    if (resource == fixture.vectors.resource) return {fixture.Id(9), 0, 65536};
+    if (resource == fixture.depth.resource) return {fixture.Id(9), 65536, 65536};
+    if (resource == fixture.Id(10)) return {fixture.Id(9), 32768, 32768};
+    if (resource == fixture.Id(11)) return {fixture.Id(9), 131072, 65536};
+    return {};
+  };
+  match_current();
+  receipt.Alias(nullptr, nullptr, placement);
+  receipt.Alias(nullptr, fixture.Id(11), placement);
+  Check(receipt.match.motion.resource && receipt.match.depth.resource && receipt.picture,
+        "dual-wildcard and adjacent allocation preserve field and picture receipts");
+  receipt.Alias(nullptr, fixture.Id(10), placement);
+  Check(!receipt.match.motion.resource && receipt.match.depth.resource && receipt.picture,
+        "wildcard before with overlapping after invalidates only the taken motion allocation");
+  match_current();
+  receipt.Alias(fixture.depth.resource, nullptr, placement);
+  Check(receipt.match.motion.resource && !receipt.match.depth.resource && receipt.picture,
+        "named outgoing resource invalidates even when incoming placement is unknown");
+}
+
 void CheckSubmittedReceipt() {
   Recording fixture;
   const auto display = fixture.Id(10);
@@ -470,6 +501,7 @@ int main() try {
   CheckTemporalPath();
   CheckDeferredPhase();
   CheckSubmittedReceipt();
+  CheckSubmittedAlias();
   std::puts("NR_RELEASE_PARITY scene-fsr2-dx12 recognition layouts=20,21,custom viewport=dynamic history=1 overwrite=1 recovery=1");
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::puts("PASS scene-fsr2-dx12 dev=1");

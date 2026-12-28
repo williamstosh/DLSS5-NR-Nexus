@@ -455,15 +455,18 @@ inline void Observe(bool enabled) {
 
 }  // namespace detail
 
-inline void InitDevice() {
+inline void InitDevice(reshade::api::device* device) {
   detail::Observe(true);
+  detail::InstallPlacement(device);
 }
 
 inline void Shutdown() {
   detail::Observe(false);
   embedded12::Shutdown();
   const std::lock_guard guard(detail::order);
-  if (detail::Reset() && !detail::calls.load(std::memory_order_acquire) && detail::lease) {
+  bool clean = detail::Reset();
+  clean &= detail::RemovePlacement();
+  if (clean && !detail::calls.load(std::memory_order_acquire) && detail::lease) {
     FreeLibrary(std::exchange(detail::lease, nullptr));
   }
 }

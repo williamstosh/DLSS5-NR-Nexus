@@ -7,11 +7,12 @@
 
 namespace renodx::addons::dlss5::scene_feed::fsr2_dx12 {
 struct Operation {
-  enum Kind { WRITE, DRAW, READ, TRANSITION, UNKNOWN_STATE, COPY, MATCH } kind = WRITE;
+  enum Kind { WRITE, DRAW, READ, TRANSITION, UNKNOWN_STATE, COPY, ALIAS, MATCH } kind = WRITE;
   ID3D12Resource* resource = nullptr;
   ID3D12Resource* source = nullptr;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   std::shared_ptr<const Match> match;
+  ::scene_feed::order::Placement incoming;
 };
 
 struct Receipt {
@@ -19,6 +20,25 @@ struct Receipt {
   ID3D12Resource* picture = nullptr;
   bool motion_state_known = false, depth_state_known = false;
   std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> states;
+
+  void Alias(ID3D12Resource* before, ID3D12Resource* after, auto&& placement_of) {
+    if (before == after) return;
+    if (before) {
+      states.erase(before);
+      Apply({.resource = before});
+    }
+    if (!after || (!picture && !match.motion.resource && !match.depth.resource)) return;
+    const auto taken = placement_of(after);
+    if (!taken.Known() || taken.own) return;
+    for (auto* held : {picture, match.motion.resource, match.depth.resource}) {
+      if (!held || held == after) continue;
+      const auto place = placement_of(held);
+      if (place.Known() && !::scene_feed::order::Apart(place, taken)) {
+        states.erase(held);
+        Apply({.resource = held});
+      }
+    }
+  }
 
   void Apply(const Operation& op) {
     if (op.kind == Operation::MATCH) {

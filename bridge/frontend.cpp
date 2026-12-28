@@ -186,7 +186,7 @@ void InitDevice(api::device* device) {
     bridge::scene11::Events(true, ClearDepth11);
     return;
   }
-  if (device->get_api() == api::device_api::d3d12) return bridge::depth12::InitDevice();
+  if (device->get_api() == api::device_api::d3d12) return bridge::depth12::InitDevice(device);
   if (device->get_api() != api::device_api::vulkan) return;
   try {
     std::unique_lock gate(registry);

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "../temporal/scene_fsr2_receipt_dx12.hpp"
+#include "../temporal/scene_placement_dx12.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/d3d12_bindings.h"
 
 namespace renodx::addons::dlss5::bridge::embedded12 {
@@ -423,6 +424,29 @@ inline void Apply(List* list, Operation op) {
   found.operations.push_back(std::move(op));
 }
 
+inline ::scene_feed::order::Placement LivePlacement(Resource* resource) {
+  for (const auto& [_, device] : devices) {
+    if (device.allocations.contains(resource)) {
+      return scene_feed::placement_dx12::PlacementOf(resource);
+    }
+  }
+  return {};
+}
+
+inline void Alias(List* list, Resource* before, Resource* after) {
+  if (before == after || !active.load(std::memory_order_acquire)) return;
+  const std::lock_guard lock(mutex);
+  if (!active.load(std::memory_order_relaxed)) return;
+  auto& found = lists[list];
+  // The barrier itself supplies a live incoming resource. Preserve its
+  // exact allocation interval in the recorded operation for later replay.
+  const auto incoming = scene_feed::placement_dx12::PlacementOf(after);
+  found.upscaler.Alias(before, after, [&](Resource* resource) {
+    return resource == after ? incoming : LivePlacement(resource);
+  });
+  found.operations.push_back({.kind = Operation::ALIAS, .resource = before, .source = after, .incoming = incoming});
+}
+
 inline void RenderTargets(api::command_list* list, uint32_t count, const api::resource_view* views, api::resource_view) {
   if (!active.load(std::memory_order_acquire) || !Dx12(list->get_device())) return;
   const std::lock_guard lock(mutex);
@@ -566,7 +590,11 @@ inline void Submit(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* con
     const auto found = lists.find(static_cast<List*>(submitted[i]));
     if (found == lists.end()) continue;
     for (const auto& op : found->second.operations) {
-      if (selected) {
+      if (op.kind == Operation::ALIAS) {
+        receipt.Alias(op.resource, op.source, [&](Resource* resource) {
+          return resource == op.source ? op.incoming : LivePlacement(resource);
+        });
+      } else if (selected) {
         receipt.Apply(op);
       } else if (op.kind == Operation::WRITE || op.kind == Operation::DRAW || op.kind == Operation::COPY) {
         // Another queue can overwrite one already submitted plane. It
