@@ -169,7 +169,8 @@ inline provider_activity::FinishVk PrepareOriginalGuides(const FrameVk& frame, c
     guides.jitter_v = input.jitterY / input.renderHeight;
   }
   if (!guides.HasMotion() && !guides.depth.buffer) return {};
-  record->game_sr = {.source = frame.source, .game_mode = frame.game_mode, .original_sdk = true};
+  record->game_sr = {.source = frame.source, .game_mode = frame.game_mode, .original_sdk = true,
+                     .output_x = color.x, .output_y = color.y};
   record->game_sr.size = size;
   // Never hold host locks over the SDK. A rejected SDK call still owns its
   // recorded transfer until command retirement, but cannot publish a guide.

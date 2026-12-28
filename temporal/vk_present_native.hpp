@@ -672,6 +672,10 @@ inline uint32_t RecordNativePresentGuides(
     return 0;
   }
   auto& record = *tracked;
+  if (cropped_output) {
+    record.game_sr.output_x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X);
+    record.game_sr.output_y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
+  }
   const auto* input = record.sr_success ? get_resource(NVSDK_NGX_Parameter_Color) : nullptr;
   if (record.sr_success) {
     record.game_sr.source = feature.sr_binding.source;

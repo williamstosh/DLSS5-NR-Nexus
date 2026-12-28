@@ -94,6 +94,7 @@ struct GameSrOutput {
   sr::GameMode game_mode = sr::GameMode::UNKNOWN;
   bool original_sdk = false;
   uint64_t sr_token = 0;
+  uint32_t output_x = 0, output_y = 0;
 };
 
 struct PresentNativeRecording {
@@ -114,6 +115,13 @@ struct PresentNativeRecording {
   vulkan_backend::NativeGuides guides;
   uint64_t discovery_generation = 0;
   uint32_t depth_draws = 0;
+
+  // Each registered region already covers the whole window. An atlas can
+  // contain more than one such region of the same size.
+  bool SameOutput(const PresentNativeRecording& other) const noexcept {
+    return prefix_color == other.prefix_color && game_sr.output_x == other.game_sr.output_x
+        && game_sr.output_y == other.game_sr.output_y;
+  }
 
   vulkan_backend::NativeGuides SubmittedGuides() const noexcept {
     // A replay or competing submission can overwrite a pre-SDK snapshot.
@@ -171,30 +179,66 @@ inline void FillAttachmentDepth(const PresentSlot& slot, vulkan_backend::NativeG
   native.depth_source = scene_feed::Source::DISCOVERED;
 }
 
-// Caller holds the owner's native_guides_mutex. A successful intermediate
-// supplies the same fields. Only a direct write sets exact_view.
-inline vulkan_backend::NativeGuides SubmittedPresentGuides(const PresentSlot& slot, bool& exact_view) {
-  vulkan_backend::NativeGuides native;
+// Caller holds native_guides_mutex. Independent passes can update one
+// region several times. Only different offscreen outputs compete.
+inline const PresentNativeRecording* SubmittedSrOutput(const PresentSlot& slot) {
+  const PresentNativeRecording* selected = nullptr;
   uint64_t newest = 0;
-  const PresentNativeRecording* scene = nullptr;
-  size_t views = 0;
-  for (const auto& capture : slot.native_guides) {
-    if (capture->acquire != slot.acquire_id) continue;
-    const auto submitted = capture->proof->latest.load(std::memory_order_acquire);
-    if (capture->intermediate && submitted != 0) {
-      scene = capture.get();
-      ++views;
-    } else if (submitted > newest) {
-      native = capture->SubmittedGuides();
-      newest = submitted;
+  bool competing = false;
+  for (const auto& record : slot.native_guides) {
+    if (record->acquire != slot.acquire_id) continue;
+    const auto submitted = record->proof->latest.load(std::memory_order_acquire);
+    if (!submitted || (!record->sr_success && !record->guides.HasMotion() && !record->guides.depth.buffer)) continue;
+    if (selected && selected->intermediate != record->intermediate) {
+      if (record->intermediate) continue;
+      competing = false;
+    } else if (selected) {
+      if (!selected->SameOutput(*record)) competing = true;
+      if (submitted <= newest) continue;
+    }
+    selected = record.get();
+    newest = submitted;
+  }
+  return competing ? nullptr : selected;
+}
+
+// Keep motion units and jitter with their own snapshot. A later partial
+// write to the same output does not overwrite earlier private buffers.
+inline vulkan_backend::NativeGuides SubmittedOutputGuides(const PresentSlot& slot, const PresentNativeRecording& output) {
+  auto native = output.SubmittedGuides();
+  if (native.HasMotion() && native.depth.buffer) return native;
+  const auto last = output.proof->latest.load(std::memory_order_acquire);
+  uint64_t motion = native.HasMotion() ? last : 0;
+  uint64_t depth = native.depth.buffer ? last : 0;
+  for (const auto& record : slot.native_guides) {
+    if (record->acquire != slot.acquire_id || record.get() == &output || !record->SameOutput(output)) continue;
+    const auto submitted = record->proof->latest.load(std::memory_order_acquire);
+    if (!submitted || submitted >= last) continue;
+    const auto fields = record->SubmittedGuides();
+    if (submitted > motion && fields.HasMotion()) {
+      native.motion = fields.motion;
+      native.motion_to_uv_x = fields.motion_to_uv_x;
+      native.motion_to_uv_y = fields.motion_to_uv_y;
+      native.motion_jittered = fields.motion_jittered;
+      native.jitter_known = fields.jitter_known;
+      native.jitter_u = fields.jitter_u;
+      native.jitter_v = fields.jitter_v;
+      motion = submitted;
+    }
+    if (submitted > depth && fields.depth.buffer) {
+      native.depth = fields.depth;
+      native.depth_source = fields.depth_source;
+      native.depth_inverted = fields.depth_inverted;
+      depth = submitted;
     }
   }
-  // Exact swapchain writes win. Never guess which offscreen view
-  // belongs to this presentation if more than one was submitted.
-  exact_view = newest != 0;
-  if (!exact_view && views == 1) {
-    native = scene->SubmittedGuides();
-  }
+  return native;
+}
+
+inline vulkan_backend::NativeGuides SubmittedPresentGuides(const PresentSlot& slot, bool& exact_view) {
+  const auto* output = SubmittedSrOutput(slot);
+  exact_view = output && !output->intermediate;
+  auto native = output ? SubmittedOutputGuides(slot, *output) : vulkan_backend::NativeGuides{};
   FillAttachmentDepth(slot, native);
   return native;
 }
@@ -215,13 +259,8 @@ inline bool HasSubmittedSr(const PresentSlot& slot) {
 // belonged to. Never combine an offscreen input with another pass's output.
 inline std::optional<GameSrOutput> SubmittedGameSr(const PresentSlot& slot) {
   if (!slot.acquire_id || slot.acquire_id == slot.presented_acquire) return {};
-  const PresentNativeRecording* selected = nullptr;
-  for (const auto& record : slot.native_guides) {
-    if (record->acquire != slot.acquire_id || !record->proof->latest.load(std::memory_order_acquire)) continue;
-    if (selected || !record->sr_success || (!record->intermediate && record->prefix_color != slot.image)) return {};
-    selected = record.get();
-  }
-  if (!selected) return {};
+  const auto* selected = SubmittedSrOutput(slot);
+  if (!selected || !selected->sr_success || (!selected->intermediate && selected->prefix_color != slot.image)) return {};
   return selected->game_sr;
 }
 

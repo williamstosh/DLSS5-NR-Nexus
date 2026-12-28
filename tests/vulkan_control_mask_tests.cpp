@@ -2161,19 +2161,42 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
       sibling.presented_acquire = sibling.acquire_id;
     }
     const bool recorded = !with_attachment || record_attachment();
-    const auto result = addon::vk::EvaluateBody(context.command_buffer, feature, &parameters, 0, [&] {
+    const auto game_pass = [&] {
       const auto storage = resource_usage::unordered_access;
       const auto state = frame_id == 1 ? resource_usage::undefined : storage;
       list.barrier(1, &intermediate.image, &state, &clear);
       list.clear_unordered_access_view_float(intermediate.view, original, 0, nullptr);
       list.barrier(1, &intermediate.image, &clear, &storage);
       return NVSDK_NGX_Result_Success;
-    });
+    };
+    if (use_sdk_depth) {
+      // Two game SR calls update one padded output. The second starts
+      // without any local binding or layout events for its D24S8 view.
+      parameters.Set(NVSDK_NGX_Parameter_Depth, static_cast<void*>(nullptr));
+      Check(addon::vk::EvaluateBody(context.command_buffer, feature, &parameters, 0, game_pass) == NVSDK_NGX_Result_Success,
+            "first pass supplies motion");
+      vk_test::Require(context.DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(context.command_buffer),
+                       "end motion-only recording");
+      SubmitRecordedAndWait(context, true);
+      addon::vk::ForgetCommandList(&list);
+      begin();
+      Check(!static_cast<command_list&>(list).get_private_data<addon::vk::ComputeShadow>(),
+            "the second command list has no tracked input barriers");
+      parameters.Set(NVSDK_NGX_Parameter_Depth, &sdk_z);
+      parameters.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<void*>(nullptr));
+    }
+    const auto result = addon::vk::EvaluateBody(context.command_buffer, feature, &parameters, 0, game_pass);
+    parameters.Set(NVSDK_NGX_Parameter_MotionVectors, &game_mv);
     if (frame_id == 2 || fg_only) addon::vk::present_windows.windows.erase(idle->identity.native);
     addon::vk::present_windows.windows.erase(window.identity.native);
     Check(recorded, "record attachment before the SDK supplies its own depth");
-    Check(result == NVSDK_NGX_Result_Success && !addon::vk::HasSubmittedSr(acquired),
-          "intermediate SR returns before its queue accepts the game recording");
+    Check(result == NVSDK_NGX_Result_Success && addon::vk::HasSubmittedSr(acquired) == use_sdk_depth,
+          "only an earlier submitted SR can own this output before queue acceptance");
+    if (use_sdk_depth) {
+      bool exact = false;
+      const auto first = addon::vk::SubmittedPresentGuides(acquired, exact);
+      Check(!exact && first.HasMotion() && !first.depth.buffer, "the second depth copy is still private");
+    }
     // The game composites independently. No copy links its intermediate to the WSI image.
     list.barrier(1, &source_color.image, &prior, &clear);
     list.clear_unordered_access_view_float(source_color.view, original, 0, nullptr);
@@ -2193,13 +2216,22 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
             "submitted SDK depth takes precedence over the same-frame discovered D24S8");
     }
     Check(!exact && addon::vk::HasSubmittedSr(acquired) && native.HasMotion() && native.depth.buffer,
-          "one submitted game SR supplies motion and depth without a final copy");
+          "accepted passes for one game SR output supply both fields without a final copy");
     Check(native.motion.extent.width == render.width && native.motion.extent.height == render.height
               && native.depth.extent.width == render.width && native.depth.extent.height == render.height
               && upstream && !upstream->size.Valid(),
           "missing and zero subrects use the feature grid without reporting a measured viewport");
     if (use_sdk_depth) {
-      Check(native.depth_source == scene::Source::GAME, "sampling preserves the game SDK depth origin");
+      Check(native.depth_source == scene::Source::GAME && upstream->output_x == 2 && upstream->output_y == 4,
+            "two submissions identify the same active area of the game SDK output");
+      const auto motion = std::ranges::find_if(acquired.native_guides, [&](const auto& record) {
+        return record->acquire == acquired.acquire_id && record->guides.HasMotion();
+      });
+      Check(motion != acquired.native_guides.end(), "motion snapshot outlives its command recording");
+      ++(*motion)->game_sr.output_x;
+      const auto competing = addon::vk::SubmittedPresentGuides(acquired, exact);
+      --(*motion)->game_sr.output_x;
+      Check(!competing.HasMotion() && !competing.depth.buffer, "different atlas regions cannot pool game fields");
       const auto* shadow = addon::vk::Shadow(&list);
       Check(!window.mfg && shadow && !shadow->image_states.contains(sdk_depth.handle)
                 && shadow->native_depth_pass.ended.image != sdk_image.Image
@@ -3956,6 +3988,22 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
             command_list.barrier(1, &destination, &copy_dest, &storage);
           }
           finish(success);
+          if (xess) {
+            // A second game pass updates the same region without providing
+            // additional M/D. Its activity still suppresses duplicate SR.
+            auto repeated = fallback;
+            repeated.motion = {};
+            repeated.depth = {};
+            command_list.barrier(1, &destination, &storage, &copy_dest);
+            command_list.clear_unordered_access_view_float(view, game_clear, 0, nullptr);
+            command_list.barrier(1, &destination, &copy_dest, &storage);
+            sr::enabled = true;
+            sr::ObserveUpstreamVk(repeated);
+            sr::enabled = false;
+            Check(std::ranges::count(transferred.native_guides, transferred.acquire_id,
+                      &addon::vk::PresentNativeRecording::acquire) == 2,
+                  "both writes to a single XeSS output were registered");
+          }
           if (transfer_motion) {
             // The game can immediately reuse its source in its declared layout.
             const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},

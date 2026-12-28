@@ -658,7 +658,8 @@ inline void ObserveUpstreamVk(const FrameVk& frame) noexcept {
     if (!target.owner->accepting) return;
     std::unique_lock lock(target.owner->native_guides_mutex);
     if (auto* record = owner::TrackSrWrite(target, api, frame.command_buffer, color.image, true)) {
-      record->game_sr = {.source = frame.source, .game_mode = frame.game_mode, .original_sdk = true};
+      record->game_sr = {.source = frame.source, .game_mode = frame.game_mode, .original_sdk = true,
+                         .output_x = color.x, .output_y = color.y};
       const scene_feed::SrSize size{frame.render_width, frame.render_height, frame.output_width, frame.output_height};
       if (size.Valid()) record->game_sr.size = size;
     }
