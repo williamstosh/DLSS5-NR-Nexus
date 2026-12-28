@@ -274,7 +274,8 @@ class MotionAudit {
     internal::PhaseCosts phase_costs{};
     uint32_t observed_signs = 0;
     const auto* z = (graph.depth < pass.input_count ? &pass.inputs[graph.depth] : nullptr);
-    const bool same_depth = z && depth_id_ == z->id && depth_format_ == z->format && reversed == reversed_;
+    const bool same_depth = z ? depth_id_ == z->id && depth_format_ == z->format && reversed == reversed_
+                              : depth_id_ == 0;
     if (!same_depth) {
       if (!z || depth_id_ != z->id || depth_format_ != z->format) {
         previous_phase_ = false;
@@ -399,8 +400,10 @@ class MotionAudit {
     if (predicate) return invalidate();  // The original draw might not execute.
     ComPtr<ID3D11DeviceContext1> immediate;
     if (FAILED(context->QueryInterface(IID_PPV_ARGS(&immediate)))) return invalidate();
-    output->sample_observed = depth_bound;
-    if (depth_bound || proven || use_depth) {
+    // The graph explicitly leaves Z unassigned for a velocity-only pass.
+    // A mismatched bound depth is still a different observation.
+    output->sample_observed = depth_bound || (want_motion && graph.depth == UINT32_MAX);
+    if (output->sample_observed || proven) {
       output->frame = pass.frame;
       output->width = graph.width;
       output->height = graph.height;
@@ -413,7 +416,7 @@ class MotionAudit {
                               && (edges == policy::Orient::eFlipped) != flip.flipped;
     const bool oriented = !disagreement && (flip.source == policy::FlipSource::eEdges
                                              || flip.source == policy::FlipSource::eVelocity);
-    output->phase_orientation_known = depth_bound && oriented;
+    output->phase_orientation_known = output->sample_observed && oriented;
     output->phase_flipped = output->phase_orientation_known && flip.flipped;
     output->motion_valid = proven;
     output->no_data_share = audit_.NoDataShare();

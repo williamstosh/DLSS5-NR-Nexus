@@ -398,8 +398,9 @@ class Tracker {
     if (pass->other_views) step.other = true;
     bool adjacent = !temporal_vectors;
     if (step.temporal && temporal_vectors) {
-      const auto partner = depth ? internal::TemporalPartner(*pass, depth->width, depth->height) : UINT32_MAX;
-      if (!motion || !depth || multiple || step.clipped || step.other || preserves || clipped || partner == UINT32_MAX) {
+      const auto partner = motion ? internal::TemporalPartner(*pass, pass->inputs[role.motion].width,
+                                                             pass->inputs[role.motion].height) : UINT32_MAX;
+      if (!motion || multiple || step.clipped || step.other || preserves || clipped || partner == UINT32_MAX) {
         step.other = true;
       } else {
         const auto id = pass->inputs[partner].id;
@@ -432,26 +433,33 @@ class Tracker {
 #endif
     const size_t at = scene.trace.Size();
     scene.trace.Record(step);
-    if (motion && depth && !multiple && !step.other && !step.clipped && !preserves && step.temporal
-        && step.pipeline && depth->draws >= policy::kMinSceneDraws && !depth->conflicting && depth->width && depth->height) {
+    if (motion && !multiple && !step.other && !step.clipped && !preserves && step.temporal && step.pipeline
+        && (!depth || (!depth->conflicting && depth->width && depth->height))) {
       const auto& vector = pass->inputs[role.motion];
-      const auto& z = pass->inputs[role.depth];
+      const auto* z = depth ? &pass->inputs[role.depth] : nullptr;
+      // Discovery votes for the displayed pipeline and motion independently
+      // of depth. A pass can carry both color histories and never sample Z.
+      // Retain the joint test for publishing Z and for engine substitution.
+      const bool paired = depth && depth->draws >= policy::kMinSceneDraws && scene.Depth() == depth->id
+                          && scene.Accepts(step, depth->id, motion->Key());
+      const bool traced = paired || (scene.Layout() == step.shape && scene.last.pipeline == step.pipeline
+                                     && scene.last.outputs.Feeds(step) && scene.MotionFits(motion->Key()));
       const auto verdict = pass->compute
           ? policy::JudgeComputeEffect(reads.data(), count, writes.data(), pass->output_count, vector.width, vector.height)
           : policy::JudgePixelEffect(reads.data(), count, writes.data(), pass->output_count, vector.width, vector.height,
-                                     scene.Accepts(step, depth->id, motion->Key()));
+                                     traced);
       if (verdict.effect == policy::GameEffect::eTemporalAa && verdict.pictures == 1 && verdict.picture >= 0
-          && z.width == vector.width && z.height == vector.height && pass->output_count == 1) {
+          && (!z || (z->width == vector.width && z->height == vector.height)) && pass->output_count == 1) {
         const auto& threads = pass->shader.threads;
         const ::scene_feed::shader_threads::Group group{threads[0], threads[1], threads[2]};
         const auto outputs = policy::PlaceTaaOutputs(reads[verdict.picture], writes.data(), whole,
                                                      pass->output_count, pass->groups[0], pass->groups[1], group);
         role.color = indices[verdict.picture];
         role.layout = step.shape;
-        role.depth_draws = depth->draws;
+        role.depth_draws = depth ? depth->draws : 0;
         role.motion_draws = motion->draws;
-        role.width = depth->width;
-        role.height = depth->height;
+        role.width = depth ? depth->width : vector.width;
+        role.height = depth ? depth->height : vector.height;
         const auto& out = pass->outputs[0];
         for (uint32_t i = 0; i < count; ++i) {
           const auto& value = reads[i];
@@ -467,8 +475,7 @@ class Tracker {
           role.temporal = true;
           role.output = 0;
           role.accepted = !accepted && !multiple && role.layout && role.history != UINT32_MAX && !scene.trace.Incomplete()
-                          && scene.Depth() == depth->id && adjacent && scene.Motion() == motion->Key()
-                          && scene.last.displayedSlot == role.output && scene.Accepts(step, depth->id, motion->Key());
+                          && adjacent && scene.Motion() == motion->Key() && scene.last.displayedSlot == role.output && traced;
 #if defined(NR_NEXUS_DEV_CONTROL)
           if (++summary.probes == 1 || role.accepted) {
             summary.pass = pass->index;
@@ -478,7 +485,7 @@ class Tracker {
             summary.view_registers = pass->shader.view_registers;
             summary.compute = pass->compute;
             summary.history = !multiple && role.history != UINT32_MAX;
-            summary.depth = scene.Depth() == depth->id;
+            summary.depth = depth && scene.Depth() == depth->id;
             summary.motion = adjacent && scene.Motion() == motion->Key();
             summary.layout = scene.Layout() == role.layout && scene.last.pipeline == step.pipeline
                              && scene.last.displayedSlot == role.output;
@@ -489,10 +496,14 @@ class Tracker {
             proof = {.frame = pass->frame, .pass_index = pass->index, .shader_generation = step.pipeline,
                      .layout = role.layout, .color_id = pass->inputs[role.color].id,
                      .history_id = pass->inputs[role.history].id, .output_id = out.id};
-            depth_ = depth->id;
+            depth_ = paired ? depth->id : 0;
             motion_ = motion->Key();
             slot_ = role.output;
-            role.reversed = depth->direction;
+            if (!paired) {
+              role.depth = UINT32_MAX;
+            } else {
+              role.reversed = depth->direction;
+            }
           }
         }
       }
@@ -558,7 +569,8 @@ class Tracker {
     proof.confirmed = accepted && displayed && !last.incomplete && last.temporal == 1
                       && last.pipeline == proof.shader_generation && last.shape == proof.layout
                       && last.displayedSlot == slot_ && last.outputs.Has(proof.output_id)
-                      && last.depth.Winner() == depth_ && last.motion.Winner() == motion_ && last.passMotion == motion_;
+                      && (!depth_ || last.depth.Winner() == depth_)
+                      && last.motion.Winner() == motion_ && last.passMotion == motion_;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (summary.probes) {
       summary.accepted = accepted;

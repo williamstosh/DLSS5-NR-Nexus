@@ -97,6 +97,43 @@ void CheckTransform(bool compute, bool columns) {
     e = f.history.Observe(f.pass, f.resources);
   }
   Check(e.history_frames == 24 && e.camera_pair, "rapid refind uses a fresh run only");
+
+  // Two disturbed frames leave one bad sample in the first three periods.
+  // The next window is clean without a full rescan.
+  for (uint32_t i = 186; i <= 211; ++i) {
+    f.Frame(i, columns);
+    if (i < 188) std::memcpy(f.resources.globals.data(), &replaced, sizeof(replaced));
+    e = f.history.Observe(f.pass, f.resources);
+    if (i < 211) Check(!e.phase_known && !e.camera_pair, "do not reuse phase from a disturbed period");
+  }
+  Check(e.history_frames == 25 && e.jitter.period == 8 && e.camera_pair
+            && std::abs(e.jitter_x - DX[3]) < 1.e-5f && std::abs(e.previous_jitter_x - DX[2]) < 1.e-5f,
+        "recover the current and previous offsets when the bad sample leaves the window");
+}
+
+void CheckPhaseOnly() {
+  for (auto family : {MotionFamily::eUnityBuiltIn, MotionFamily::eUnreal4, MotionFamily::eNone}) {
+    Fixture f;
+    f.pass.frame.family = family;
+    SceneCameraEvidence e;
+    for (uint32_t n = 0; n < 160; ++n) {
+      f.Frame(n);
+      f.resources.view.fill(std::byte{});
+      e = f.history.Observe(f.pass, f.resources);
+    }
+    const float sign = family == MotionFamily::eUnityBuiltIn ? -1.f : 1.f;
+    Check(e.jitter.found && !e.camera_pair && e.image_history, "an absent camera cannot break adjacent images");
+    Check(e.phase_known == (family != MotionFamily::eNone), "a repeated value alone has no raster convention");
+    if (e.phase_known) {
+      Check(e.jitter_x == sign * DX[7] && e.jitter_y == -sign * DY[7]
+                && e.previous_jitter_x == sign * DX[6] && e.previous_jitter_y == -sign * DY[6],
+            "use both real phases without assuming a camera transform");
+    }
+    f.Frame(160);
+    f.resources.view.fill(std::byte{});
+    f.resources.globals.fill(std::byte{});
+    Check(!f.history.Observe(f.pass, f.resources).phase_known, "repeat violation cannot predict an offset");
+  }
 }
 
 void CheckRefusals() {
@@ -117,11 +154,11 @@ void CheckRefusals() {
   Check(f.Train().camera_pair, "reset restores fresh data");
   f.Frame(160, false, 0, -1);
   e = f.history.Observe(f.pass, f.resources);
-  Check(e.jitter.found && !e.phase_known && !e.camera_pair, "one-frame camera lag");
+  Check(e.jitter.found && !e.phase_known && !e.camera_pair && !e.image_history, "one-frame camera lag");
   Check(f.Train().camera_pair, "retrain after lag");
   f.Frame(160, false, 1.2f);
   e = f.history.Observe(f.pass, f.resources);
-  Check(e.jitter.found && !e.phase_known && !e.camera_pair, "camera cut");
+  Check(e.jitter.found && !e.phase_known && !e.camera_pair && !e.image_history, "camera cut");
   f.pass.shader.view_registers = 8;
   f.resources.view_size = f.resources.view_valid_bytes = 128;
   for (uint32_t i = 0; i < 160; ++i) {
@@ -298,6 +335,9 @@ void CheckUnrealView() {
   Check(e.camera_pair && e.phase_known && std::abs(e.jitter_x + .25f) < 1.e-6f
             && std::abs(e.jitter_y + .125f) < 1.e-6f && e.clip_to_previous[3] == .03125f
             && e.clip_to_previous_full[3] == .03125, "UE projection pair and ClipToPrevClip");
+  Check(e.unreal && e.unreal->projection[8] == 0 && e.unreal->projection[9] == 0
+            && e.unreal->projection[14] == .1f && e.unreal->clip_to_previous[12] == .03125f,
+        "keep the original unjittered row-vector projection and reprojection");
   values[50] = 1;
   const auto conflict = observe(2);
   Check(!conflict.phase_known && !conflict.image_history, "wrong UE previous offset");
@@ -308,8 +348,12 @@ void CheckUnrealView() {
   values[62] = 1.f / WIDTH;
   Check(!observe(4).phase_known, "view must be re-established");
   Check(observe(5).phase_known, "adjacent full view");
+  values[47] = 0;
+  const auto phase = observe(6);
+  Check(phase.phase_known && phase.image_history && !phase.camera_pair && !phase.unreal && phase.jitter_x == .25f,
+        "UE projection phase survives an unavailable ClipToPrevClip");
   f.pass.frame.family = MotionFamily::eUnreal5;
-  Check(!observe(6).phase_known && !observe(7).phase_known, "UE5 cannot inherit the UE4 layout");
+  Check(!observe(7).phase_known && !observe(8).phase_known, "UE5 cannot inherit the UE4 layout");
 }
 
 void CheckShortConstants() {
@@ -339,6 +383,7 @@ int main() {
     CheckShortConstants();
     CheckTransform(true, false);
     CheckTransform(false, true);
+    CheckPhaseOnly();
     CheckRefusals();
     CheckHistory();
     std::cout << "PASS DX11 temporal pass camera, jitter phase, history and conflicting views (CPU)\n";

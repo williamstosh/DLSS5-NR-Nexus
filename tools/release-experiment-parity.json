@@ -71,7 +71,7 @@
       "producer": "DX11 draw, dispatch, target, copy and clear events provide resource identities and the graph of the application frame.",
       "consumer": "Graph selection evaluates compute and pixel effects against the displayed frame. Stable history feedback can distinguish a single producer from passes borrowing its output. The motion audit compares candidate readings using luminance history before decoding UV displacement and coverage.",
       "success": "Motion requires continuous image history and a proven convention. Dense unjittered vectors remain usable without CPU camera data. The GPU masks invalid pixels in the current dispatch. Depth is independent.",
-      "refusal": "A confirmed bad phase or incomplete receipt rejects motion. A pending check cannot authorize sparse coverage, raw jittered motion without its phase pair or a CPU camera.",
+      "refusal": "An unresolved encoding stays in learning. A missing CPU phase does not invalidate GPU-dejittered motion or the independent depth field.",
       "fallback": "Leave unknown fields unavailable. Preserve sparse coverage and restore the application's context.",
       "sources": [
         ["temporal/scene_feed_dx11.hpp", "NR_NEXUS_GRAPH_EVENTS(NR_NEXUS_GRAPH_REGISTER)"],
@@ -121,7 +121,7 @@
         ["temporal/scene_motion_evidence_dx11.hpp", "if (!result.unknown_pixels) {"],
         ["temporal/scene_audit_dx11.hpp", "output->coverage = coverage_.texture;"],
         ["temporal/scene_camera_dx11.hpp", "result.image_history = images == route_ && sequence_ + 1 == frame.sequence && qpc_ < pass.qpc && output_ == history.id;"],
-        ["temporal/scene_camera_dx11.hpp", "if (!policy::CameraTurn(previous, current, turn)) return;"],
+        ["temporal/scene_camera_dx11.hpp", "if (!unambiguous || !current.found || !policy::CameraTurn(previous, current, turn)) {"],
         ["sr/scene_dx11.hpp", "feed::SceneCameraEvidence camera;"],
         ["sr/scene_dx11.hpp", "camera = stream->camera.Observe(pass, resources);"],
         ["sr/scene_dx11.hpp", "const bool proven = audit.Observe(context, pass, resources, &candidate, pass.graph.reversed, true, observe, needs_motion);"],

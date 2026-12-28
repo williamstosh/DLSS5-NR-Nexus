@@ -170,6 +170,47 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily f
   }
 }
 
+void CheckMotionOnly(bool compute, bool sparse_depth) {
+  discovery::Tracker tracker;
+  discovery::Geometry geometry;
+  geometry.colors[0] = Color(1);
+  geometry.colors[1] = {.id = 2, .width = WIDTH, .height = HEIGHT, .format = DXGI_FORMAT_R16G16_FLOAT, .kind = Kind::MOTION};
+  geometry.viewport = {.Width = float(WIDTH), .Height = float(HEIGHT), .MaxDepth = 1};
+  if (sparse_depth) {
+    geometry.depth = {.id = 3, .width = WIDTH, .height = HEIGHT, .format = DXGI_FORMAT_D32_FLOAT, .depth_stencil = true};
+  }
+  for (UINT n = 1; n <= 5; ++n) {
+    Frame frame{n, 23, WIDTH, HEIGHT};
+    tracker.Begin(frame);
+    tracker.Draw(geometry, 1);
+    Pass pass{.frame = frame, .index = 1, .compute = compute,
+              .shader = {.threads = {8, 8, 1}, .textures = 7, .reflected = true, .generation = 10},
+              .input_count = 3, .output_count = 1, .colors = 2, .motions = 1};
+    if (compute) pass.groups = {WIDTH / 8, HEIGHT / 8, 1};
+    pass.inputs[0] = geometry.colors[0];
+    pass.inputs[1] = geometry.colors[1];
+    pass.inputs[2] = Color(10 + (n + 1) % 2);
+    pass.outputs[0] = Color(10 + n % 2);
+    if (sparse_depth) {
+      pass.shader.textures.set(3);
+      auto& depth = pass.inputs[pass.input_count++];
+      depth = geometry.depth;
+      depth.format = DXGI_FORMAT_R32_FLOAT;
+      depth.kind = Kind::DEPTH;
+      ++pass.depths;
+    }
+    tracker.Record(&pass);
+    const auto& role = pass.graph;
+    Check(role.accepted == (n >= 4), "the motion vote is independent of the depth vote");
+    if (role.accepted) {
+      Check(role.depth == UINT32_MAX && !role.reversed && role.motion == 1 && role.history == 2
+                && role.width == WIDTH && role.height == HEIGHT, "a motion vote cannot grant a depth slot");
+    }
+    const auto proof = tracker.Finish(n == 5 ? 30 : pass.outputs[0].id);
+    Check(proof.confirmed == (n == 4), "motion still requires this frame's displayed output");
+  }
+}
+
 enum class FeedbackCase { BORROWED, INDEPENDENT, OVERWRITTEN, FORMAT, REORDERED, RESIZED };
 
 void CheckFeedback(bool compute, bool scaled, FeedbackCase scenario) {
@@ -452,6 +493,8 @@ void main(uint3 p : SV_DispatchThreadID) {
 int main() {
   try {
     for (bool compute : {true, false}) {
+      CheckMotionOnly(compute, false);
+      CheckMotionOnly(compute, true);
       CheckFeedback(compute, false, FeedbackCase::BORROWED);
       CheckFeedback(compute, false, FeedbackCase::INDEPENDENT);
       Replay(compute, false);

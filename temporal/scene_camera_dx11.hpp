@@ -3,6 +3,8 @@
 // Copyright (c) 2026 Michael Robles. See third_party/mfg-unlocker/LICENSE.
 #pragma once
 
+#include <DirectXMath.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -36,6 +38,12 @@ struct SceneCameraEvidence {
   // Adjacent history images survive a missing CB mirror. They do not
   // establish a camera, a raster phase or a velocity convention.
   bool image_history = false;
+  // Keep the native row-vector pair for a downstream projection consumer.
+  // A fitted world-to-clip transform by itself is not a projection.
+  struct UnrealMatrices {
+    std::array<float, 16> projection, clip_to_previous;
+  };
+  std::optional<UnrealMatrices> unreal;
 };
 
 class SceneCameraHistory {
@@ -94,9 +102,14 @@ class SceneCameraHistory {
       next_ = count_ = 0;
       return;
     }
-    if (remembered_.found && count_ == std::clamp(3 * remembered_.period, 16u, FRAMES)) {
-      jitter_ = policy::RefindGameJitter(rows_.get(), count_, STRIDE, remembered_, route_.width, route_.height);
-      if (jitter_.found) return;
+    if (remembered_.found) {
+      // MFG Unlocker live_d3d11: retry the remembered pair over the latest
+      // complete periods. Learning starts at row zero and ends before wrap.
+      const auto frames = std::clamp(3 * remembered_.period, 16u, FRAMES);
+      if (count_ >= frames) {
+        jitter_ = policy::RefindGameJitter(Before(frames - 1), frames, STRIDE, remembered_, route_.width, route_.height);
+        if (jitter_.found) return;
+      }
     }
     if (count_ < FRAMES) return;
     // The b0/b1 boundary is register aligned. The upstream finder excludes
@@ -132,8 +145,8 @@ class SceneCameraHistory {
   }
 
   // MFG Unlocker ReadView: ViewToClip minus ViewToClipNoAA supplies the
-  // phase. Require the exact full-size view, TemporalAAJitter echo, known
-  // matrix layout and this pass's own adjacent history before publishing.
+  // phase even when ClipToPrevClip is absent. Check TemporalAAJitter's
+  // previous offset where the view exposes it.
   bool ReadUnreal(const float* values, SceneCameraEvidence* result) noexcept {
     namespace policy = ::scene_feed::live_policy;
     if (route_.family != MotionFamily::eUnreal4
@@ -143,12 +156,12 @@ class SceneCameraHistory {
     if (!policy::UnrealViewRegion(values, route_.view.floats, route_.width, route_.height, region)
         || region.part || region.x || region.y) return false;
     const auto view = policy::ReadUnrealView(values, route_.view.floats, route_.width, route_.height, prior);
-    if (!view.found || !view.withoutOffset || !view.cameraKnown || view.cameraRow < 0 || view.jitterRow < 0) return false;
+    if (!view.found || !view.withoutOffset) return false;
     unreal_ = view;
     if (!result->continuous || !prior.found) return true;
-    if (view.cameraRow != prior.cameraRow || view.projection != prior.projection
-        || !policy::SameBits(values[4 * view.jitterRow + 2], prior.clipX)
-        || !policy::SameBits(values[4 * view.jitterRow + 3], prior.clipY)) {
+    if (view.projection != prior.projection || (prior.jitterRow >= 0 && view.jitterRow != prior.jitterRow)
+        || (view.jitterRow >= 0 && (!policy::SameBits(values[4 * view.jitterRow + 2], prior.clipX)
+                                 || !policy::SameBits(values[4 * view.jitterRow + 3], prior.clipY)))) {
       result->image_history = false;
       return true;
     }
@@ -157,7 +170,7 @@ class SceneCameraHistory {
     result->jitter_y = view.pixelsY;
     result->previous_jitter_x = prior.pixelsX;
     result->previous_jitter_y = prior.pixelsY;
-    if (!route_.reversed.has_value()) return true;
+    if (!route_.reversed.has_value() || !view.cameraKnown || view.cameraRow < 0) return true;
     const auto* matrix = values + 4 * view.cameraRow;
     if (matrix[15] <= 1.e-6f) return true;
     std::copy_n(view.camera, result->clip_to_previous.size(), result->clip_to_previous.begin());
@@ -165,16 +178,48 @@ class SceneCameraHistory {
       result->clip_to_previous_full[4 * (i % 4) + i / 4] = double(matrix[i]) / matrix[15];
     }
     result->camera_pair = true;
+    // ReadUnrealView matched both projections. The normalized depth
+    // consumer uses near-one D and the camera without raster displacement.
+    const auto* projection = policy::UnrealMatrix(values, route_.view.floats, view.projection + 4);
+    if (*route_.reversed && projection && projection[11] == 1.f && projection[10] <= 0.f && projection[14] > 0.f) {
+      DirectX::XMFLOAT4X4 transform;
+      std::memcpy(&transform, matrix, sizeof(transform));
+      const auto determinant = DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(DirectX::XMLoadFloat4x4(&transform)));
+      if (std::isfinite(determinant) && determinant > 0.f) {
+        auto& pair = result->unreal.emplace();
+        std::copy_n(projection, pair.projection.size(), pair.projection.begin());
+        std::copy_n(matrix, pair.clip_to_previous.size(), pair.clip_to_previous.begin());
+      }
+    }
     return true;
+  }
+
+  // MFG Unlocker PredictGameJitter and FrameJitterLocked. The pass mirror
+  // already holds the exact adjacent rows checked by Learn, so use them
+  // directly. Only an identified convention establishes the raster sign.
+  void ReadPhase(SceneCameraEvidence* result) const noexcept {
+    const bool unreal = route_.family == MotionFamily::eUnreal4 && std::strcmp(jitter_.unit, "pixels") == 0;
+    if (!unreal && route_.family != MotionFamily::eUnityBuiltIn) return;
+    const float sign = unreal ? 1.f : -1.f;
+    const auto read = [&](uint32_t back, float& x, float& y) {
+      const auto* pair = Before(back) + jitter_.index;
+      x = sign * pair[0] * jitter_.scaleX;
+      y = sign * pair[1] * jitter_.scaleY;
+      return std::abs(x) < 1.f && std::abs(y) < 1.f;
+    };
+    result->phase_known = read(0, result->jitter_x, result->jitter_y)
+                          && read(1, result->previous_jitter_x, result->previous_jitter_y);
   }
 
   void Resolve(SceneCameraEvidence* result) const noexcept {
     namespace policy = ::scene_feed::live_policy;
     Camera current, previous;
+    bool saw_projection = false;
     const auto inspect = [&](uint32_t base, uint32_t floats) {
       Camera candidates[4];
       const auto count = policy::FindSceneCameras(Before(0) + base, floats, route_.width, route_.height,
                                                  candidates, static_cast<uint32_t>(std::size(candidates)));
+      saw_projection |= count != 0;
       // At the pass there are no per-camera draw counts to break a tie.
       if (count == std::size(candidates)) return false;
       for (uint32_t i = 0; i < count; ++i) {
@@ -187,9 +232,16 @@ class SceneCameraHistory {
       }
       return true;
     };
-    if (!inspect(0, route_.globals.floats) || !inspect(GLOBALS, route_.view.floats) || !current.found) return;
+    const bool unambiguous = inspect(0, route_.globals.floats) && inspect(GLOBALS, route_.view.floats);
+    if (!saw_projection) {
+      ReadPhase(result);
+      return;
+    }
     float turn[3];
-    if (!policy::CameraTurn(previous, current, turn)) return;
+    if (!unambiguous || !current.found || !policy::CameraTurn(previous, current, turn)) {
+      if (route_.globals.floats && route_.view.floats) result->image_history = false;
+      return;
+    }
     result->phase_known = true;
     result->jitter_x = current.jitterX;
     result->jitter_y = current.jitterY;
@@ -220,18 +272,18 @@ class SceneCameraHistory {
         || !graph.width || !graph.height || pass.other_views || pass.compute != resources.constants_compute
         || pass.input_count > pass.inputs.size() || pass.output_count > pass.outputs.size()
         || graph.history >= pass.input_count || graph.output >= pass.output_count || graph.color >= pass.input_count
-        || graph.depth >= pass.input_count || graph.motion >= pass.input_count) return invalid();
+        || (graph.depth != UINT32_MAX && graph.depth >= pass.input_count) || graph.motion >= pass.input_count) return invalid();
     const auto& history = pass.inputs[graph.history];
     const auto& output = pass.outputs[graph.output];
-    const auto& depth = pass.inputs[graph.depth];
+    const auto* depth = graph.depth < pass.input_count ? &pass.inputs[graph.depth] : nullptr;
     const auto& motion = pass.inputs[graph.motion];
-    if (!history.id || !output.id || history.id == output.id || !depth.id || !motion.id || depth.id == motion.id
+    if (!history.id || !output.id || history.id == output.id || !motion.id
         || history.width != frame.width || history.height != frame.height
         || output.width != frame.width || output.height != frame.height
-        || depth.width != graph.width || depth.height != graph.height
+        || (depth && (!depth->id || depth->id == motion.id || depth->width != graph.width || depth->height != graph.height))
         || motion.width != graph.width || motion.height != graph.height) return invalid();
 
-    Route route{frame.epoch, shader.generation, graph.layout, depth.id, internal::MotionIdentity(pass),
+    Route route{frame.epoch, shader.generation, graph.layout, depth ? depth->id : 0, internal::MotionIdentity(pass),
                 graph.width, graph.height, frame.width, frame.height, pass.compute, graph.reversed,
                 ReadRange(shader.buffers[0], shader.globals_registers, resources.globals_bytes,
                           resources.globals_offset, resources.globals_size, resources.globals_valid_bytes, sizeof(resources.globals)),
@@ -298,11 +350,7 @@ class SceneCameraHistory {
     }
     Learn(row);
     result.jitter = jitter_;
-    if (jitter_.found) {
-      Resolve(&result);
-      // A contradictory projection cannot corroborate the image pair.
-      if (!result.phase_known && route.globals.floats && route.view.floats) result.image_history = false;
-    }
+    if (jitter_.found) Resolve(&result);
     return result;
   }
 };

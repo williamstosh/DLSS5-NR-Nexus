@@ -718,7 +718,7 @@ scene::feed::discovery::DisplayProof DisplayOf(const scene::feed::Pass& pass) {
 // Exercise the real owner and its single-consumption GPU ticket. The shader
 // has no game-specific identity. Independent motion in two bands disambiguates
 // a row reflection from a sign change. All samples initially have game MV.
-void CheckAuditedMotion(ID3D11DeviceContext* context) {
+void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
   namespace feed = renodx::addons::dlss5::scene_feed::dx11;
   using namespace feed::camera_test;
   scene::Reset();
@@ -732,6 +732,13 @@ void CheckAuditedMotion(ID3D11DeviceContext* context) {
   pass.graph = {.temporal = true, .accepted = true, .layout = 3, .color = 1, .depth = 2, .motion = 3,
                 .history = 5, .output = 0, .width = WIDTH, .height = HEIGHT, .depth_draws = 2,
                 .motion_draws = 1, .reversed = true};
+  if (!with_depth) {
+    pass.graph.depth = UINT32_MAX;
+    pass.graph.depth_draws = 0;
+    pass.graph.reversed.reset();
+    fixture.srvs[2].Reset();
+    fixture.srvs[4].Reset();
+  }
   fixture.UseCpuView();
   resources.globals_valid_bytes = 16;
   resources.view_valid_bytes = 64;
@@ -818,7 +825,12 @@ void CheckAuditedMotion(ID3D11DeviceContext* context) {
                  learned.camera_frames, learned.jitter_period, learned.audit_pairs, learned.convention_votes,
                  static_cast<unsigned long long>(learned.motion_checks), static_cast<unsigned long long>(learned.motion_receipts));
   }
-  Check(saw_motion && saw_depth && learned.motion_deliveries == before.motion_deliveries + 1, "graph to consumer");
+  Check(saw_motion && saw_depth == with_depth && learned.motion_deliveries == before.motion_deliveries + 1,
+        "real motion can be learned and read without a depth SRV");
+  if (!with_depth) {
+    scene::Reset();
+    return;
+  }
   const auto sparse = draw(n++, true, true);
   Check(sparse && sparse->depth && !sparse->motion && scene::Snapshot().unknown_pixels == 1,
         "one invalid pixel withholds motion and retains verified depth");
@@ -1507,7 +1519,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
   CheckIndependentDepth(immediate.Get());
   CheckBridgeSource(immediate.Get());
   CheckCurrentMotion(immediate.Get());
-  CheckAuditedMotion(immediate.Get());
+  CheckAuditedMotion(immediate.Get(), false);
+  CheckAuditedMotion(immediate.Get(), true);
   CheckDisplayProof(immediate.Get());
   {
     fixture = {};

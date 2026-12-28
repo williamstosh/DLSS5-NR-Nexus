@@ -548,7 +548,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       fields.shader_generation = pass.shader.generation;
       fields.width = candidate.width;
       fields.height = candidate.height;
-      fields.depth_id = pass.inputs[pass.graph.depth].id;
+      if (pass.graph.depth < pass.input_count) fields.depth_id = pass.inputs[pass.graph.depth].id;
       if (candidate.depth_orientation_known) fields.depth = std::move(candidate.depth);
       if (camera.phase_known && orientation) {
         fields.jitter_known = true;
@@ -557,6 +557,11 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         fields.previous_jitter_known = true;
         fields.previous_jitter_x = camera.previous_jitter_x;
         fields.previous_jitter_y = *orientation ? -camera.previous_jitter_y : camera.previous_jitter_y;
+        if (fields.depth && !*orientation && camera.unreal) {
+          fields.camera_known = true;
+          fields.view_to_clip = camera.unreal->projection;
+          fields.clip_to_previous = camera.unreal->clip_to_previous;
+        }
       }
       stream->motion_pending = needs_motion && proven && candidate.convention_known && candidate.receipt_queued;
       if (stream->motion_pending && stream->continuous && !candidate.coverage_insufficient) {
