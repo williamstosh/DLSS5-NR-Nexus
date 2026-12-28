@@ -106,7 +106,7 @@
 - Portal 2 的 Vulkan 入口仅给游戏子进程添加 `VK_ADD_IMPLICIT_LAYER_PATH`，把 DXVK 日志和状态缓存指向本轮 `-BridgeRoot`。官方宿主配合 `VK_ADD_LAYER_PATH` 和 `VK_LOADER_LAYERS_ENABLE` 加载同位数的独立 Nexus WSI 层，强制无边框时还通过 `[ADDON] LoadFromDllMain` 处理 DXVK 早期显示模式请求。核对本轮实际模块以及游戏自带的 shaderapivk.dll 和 dxvk_d3d9.dll。无需修改层注册或全局环境。
 - 验证普通版 RHI 实装输出时，可向同一 PowerShell 生命周期内的 `bridge_deploy.ps1` 传入 `-RhiServicePlan <本轮 plan.json>`。仅适用于已由安装服务写入独立临时目录的 Source DX9 或内置 Vulkan 场景，须为官方完整双宿主，传 `-Fullscreen -Width 3840 -Height 2160 -FullscreenMode Borderless`，DX9 同时传 `-UpgradeD3D9`。以 `-BridgeRoot` 指定该会话的 `game` 子目录，核对 `nr-nexus-rhi-source/1` 的会话、清单、实际渲染文件和启动参数。独占 `session.lock`，读取原配置，拒绝额外文件和替换设置。服务不得直接操作玩家安装，实际游戏仍走受保护的临时重定向与恢复。预检和实跑各使用独立会话。离线核验见 [installed_source.ps1](../../tests/cross_api/installed_source.ps1)。
 - Portal 2 DX9 深度验收可为新启动选择 `-PortalNoMSAA -UpgradeD3D9 -SourceDepthDX9 1`（需要时使用 `2` 强制 FP32），通过现有 `-Width/-Height` 请求源分辨率、`-FullscreenMode Borderless` 请求输出全屏。抗锯齿设置仅随本次游戏启动，原视频配置仍走备份与恢复；以实际 D3D9Ex 单采样、源/输出尺寸、Carrier 的真实 Present SR 深度消费与恢复记录为准。不传这些参数时保留原启动请求。
-- Portal 2 的 `-Scene laser-intro` 要求活动账号已有配置和云存档目录。锁定已有存档，保护自动存档轮换位置，启动时请求关闭存档、自动存档和存档截图。核对云端、本体和 DLC 配置及备份，不改原按键绑定。使用[受保护的画面采集](#采集和分析)时，采集完成且 `after-capture` 核验通过才允许按一次 ESC。启动脚本或 ESC 绑定无法核实时跳过菜单输入。
+- Portal 2 的 `-Scene laser-intro` 要求活动账号已有配置和云存档目录。锁定已有存档，保护自动存档轮换位置，启动时请求关闭存档、自动存档和存档截图。核对云端、本体和 DLC 配置及备份，不改原按键绑定。使用[受保护的画面采集](#采集和分析)时，采集完成且 `after-capture` 核验通过才允许按一次 ESC。启动脚本或 ESC 绑定无法核实时跳过菜单输入。简中暂停菜单在悬停检测未命中时，可对同一帧的菜单区域复读。必须核对完整菜单与高亮位置后才执行下一步。
 - 简中退出流程在 `capture-review/` 依次留存 `portal-pause`、`portal-pause-hover`、`portal-return`、`portal-main`、`portal-main-hover`、`portal-exit` 的 PNG 与 JSON。离场前核对本轮禁用存档的地图命令、地图哈希、备份和丢失进度提示。主菜单核对标题、六行和页脚，悬停后复核各行字形、唯一高亮和“退出”行位置。最后单独识别“PORTAL 2”和“是否确定要离开？”。两次确认都要在同帧读到顺序正确的“退出”“取消”按钮。核验失败停止菜单输入，按原有关闭和有界恢复流程收尾。
 - `-TestAffinityMask` 只供《正当防卫 2》和《孤岛危机》新启动对照。使用单处理器组内、当前进程可用的非零 32 位掩码，支持十进制和 `0x` 前缀。临时设置隔离 worker 的亲和性供子进程继承，创建后恢复 worker。核对 `launch-affinity.json` 的 `requested`、`game.mask`、`window.mask`、`worker_restored`。Carrier 也可能继承，不能将差异单独归因于游戏。
 - 《正当防卫 2》延迟退出对照需同时传 `-HdrRegionDll`、`-CaptureScript` 和 `-CaptureSeconds`。基线保持默认约 15 秒。另一轮只加 `-Jc2LongExit`，采集成功、退出框选中 Yes 且手柄确认回读通过后，从该次确认起最多等 150 秒，不重复发输入。正常和加长等待均在确认后复核手柄中立，保持连接至进程退出或等待结束。核对 `jc2-exit-wait.json` 的源进程身份和单调时钟、`monitor.jsonl` 的无响应记录及真实退出码。未获得确认时沿用默认等待。超时强制结束仍判失败，锁定和恢复要求不变。
@@ -168,9 +168,11 @@
 
 DEV 源端的 `NR-BRIDGE depth9_bound` 按清除事件记录首个拒绝条件（如 `depth_unsupported`、`color_not_backbuffer`、`extra_rt`）；同一帧可多次发生，不是帧数或成功使用深度的次数。`color_known=0` 表示在核验资源身份时已返回，没有额外查询颜色描述。
 
+DEV 源端的 `NR-BRIDGE depth9_segment` 汇总同一深度在后续清除前的绘制段。`segment` 以本帧发生次序编号，`count`、`draws`、`vertices` 为窗口累计。`conflicts`、`empty`、`first_rejection` 用于区分资源冲突、空段和首个失败原因。`attempts` 与 `captured` 分别统计尝试和已保存到私有纹理的次数。`depth9` 的 `relay_busy` 统计无空闲颜色槽，`idle` 表示未请求深度，`no_ticket` 表示已请求但未取得本次交付所需的采集票据。仍需检查原槽交付和各功能的实际输入。最后一个未被清除的区段看 `depth9`。
+
 DEV 的 `NR-BRIDGE depth9_cause` 与 `depth9` 共用 `generation/first/last` 窗口。按 `reason` 分别累加非零 `count`，应与主行的 `conflict`、`no_write` 对应。每次请求只计一次，完整清除重置此前可恢复的内容冲突，跨线程或资源销毁仍使整帧失效。
 
-- `conflict` 记录首个冲突。`direction` 为深度比较方向与清除值相反，`compare` 为不支持的比较，`z_mode/state_query` 为深度模式或状态读取异常，`viewport/scissor` 为覆盖不足或查询失败。`other_color` 表示同一深度附着于其他颜色时出现可能写入的绘制，`rebind` 为回到原目标后校验失败。`clear/clear_bind` 为清除范围、值或绑定不符，`copy/retired/thread/busy/device` 分别指覆盖、销毁、线程、重叠采样或设备问题。
+- `conflict` 记录首个冲突。`direction` 为深度比较方向与清除值相反，`compare` 为不支持的比较，`z_mode/state_query` 为深度模式或状态读取异常，`viewport/scissor` 为覆盖不足或查询失败。`rebind` 为回到原目标后校验失败。切换颜色附件本身不否决仍有效的深度。`clear/clear_bind` 为清除范围、值或绑定不符，`copy/retired/thread/busy/device` 分别指覆盖、销毁、线程、重叠采样或设备问题。
 - `no_write` 记录首个被跳过的绘制。`test_off/mask_off/test_reject` 表示深度测试或写入关闭、已知比较不产生新深度，`other_depth/stream` 为其他深度或仅处理顶点。没有观察到这类绘制时记 `no_draw`。
 - `previous_draw`、`other_color`、`pure_unset` 是同一原因下可重叠的子计数，分别表示此前已有合格绘制、首因发生时绑定其他颜色、纯设备未观察到全部测试开关、写掩码和比较状态。状态缺失本身不阻止交付。日志记录 CPU 观察结果，无法证明像素实际写入。
 
@@ -197,8 +199,12 @@ python tests/cross_api/source_idle.py <上一步输出目录>
 - [carrier_startup.ps1](../../tests/cross_api/carrier_startup.ps1) 在合成 DX11 源与 Carrier 冷启动时同步采集两路 PresentMon。在 `startup/capture.json` 核对各自 PID、交换链、首轮接管和可观测扫描间隙。保留两份 NPM1，不把采集开始前的时间或 `gap_available=false` 当作零延迟。`-StageOnly` 只检查部署与收尾。
 - `-IdleProbe` 用合成 DX11 源在继续处理窗口消息时分别暂停提交 1.6 秒和 3.2 秒。配合 `-ModeProbe -DevControl` 单独运行 10–120 秒，不混用其他采集或切换尺寸。[source_idle.py](../../tests/cross_api/source_idle.py) 联合源帧、前台窗口采样和 Carrier 回执核对短暂停留、超时隐藏、恢复和显示代际。它验证窗口及 Present 行为，硬件刷新需另采。
 - `-DepthScene` 在单窗口 DX10、DX10.1 或 DX11 源上附加 D24S8 深度绘制，颜色图案不变。每帧先全幅清到 1，再以 LESS 写近景 0.2 和远景 0.8。示例中从 0 开始计帧，240–329 帧解绑深度并继续提交颜色，330 帧恢复，540 帧随缓冲区重建深度。核对 `source.csv` 的 `depth_bound` 和 `depth_generation`，以及 `source.stdout.log` 的 `depth_scene` 事件。DX10.1 可用 `-Dx10FeatureLevel 10.0` 明确请求 FL10_0，默认请求 10.1。以 `source.stdout.log` 中的 `dx10_feature_level_requested` 和 `dx10_feature_level` 核对实际值，40960 和 41216 分别对应 10.0 和 10.1。FL10_0 选多采样、启用诊断和 SR 时必须有颜色送达且无深度导出。DX10/10.1 可用 `-DepthSamples 4 -DepthReversed` 对照多采样反向深度，诊断用 `-DevControl -DevDepthDX10`。DX11 加 `-DevControl -DevDepthDX11` 观察源端绘制，改用 `-DevDepthDX11Gpu` 复核 `depth11_gpu` 在 Present 的原始 D24 样点，预期范围约 3355443–13421772。性能对照关闭采样。
+- DX12 和 Vulkan 可用 `-DepthScene -DepthGapAt 540 -DepthGapFrames 60` 验证同一资源停供和恢复。Vulkan 的主深度需要在渲染通道结束时保留。使用 `-DevControl` 时，源端 `VulkanDepth` 统计命令提交、有效候选和取用，`VulkanDepthTarget` 记录采样区间绘制最密集的主画幅深度附件，包含格式、采样数、用途、方向和清除。方向 0 未知，1 正向，2 反向。绘制可发生在获取交换链图像之前。借图、提交和实际消费分开核验。
+- `VulkanDepthLease` 中 `leased_msaa` 标记已租出的多采样深度，`camera_requested/camera_owner/camera_active` 表示有请求、观察器所属设备、正在观察，`camera_maps/camera_sets/camera_draws` 对应映射、描述符绑定与绘制，`camera_calls/camera_answers` 分别为快照候选和实际取得的绝对相机。`VulkanDepthCopies` 的 `a` 和 `b` 是本次按提交顺序送入深度选择器的前两次多采样快照尝试，`same_batch/same_key/same_segment` 是同批、同图和同一清除段，`winner` 从 1 起计。`seal_jobs` 统计下游已接受的封存提交，`camera_submits/camera_queries` 是送入观察器的命令缓冲及查询次数。比较同一会话两个报告点的增量，按 QPC 对齐 Carrier。
+- `VulkanDepthHistory` 区分录制、进入候选和最终租用。`a_ready/b_ready` 只表示参与选择时存在未租用的副本。`msaa_submitted` 累加已提交的多采样候选，`paired_key/paired_segment` 累加同图与同一清除段，`won_a/won_b/won_later` 分别对应第一、第二和更后面的候选胜出。`a_to_b` 记录第二个替代第一个的次数，`a_to_b_equal` 是其中同分次数。`msaa_no_buffer/msaa_no_resolve/depth_pool_busy` 分别记录录制时缺缓冲、解析失败与深度池忙，需按出现环节区分。`camera` 表示当前学习状态，`watch/retries` 表示观察次数和重新学习次数。`c0/c1` 分别报告两个候选的观察次数、参与帧和混合帧，有重试时来自最近一次未通过的观察窗口。
+- DX11 和 Vulkan 可用 `-SceneFields` 代替 `-DepthScene`，通过正常渲染生成 M/D。DX11 使用时域历史，Vulkan 写入双通道浮点运动附件，随测试编译器从锁定的 Slang 工具生成着色器。DX12 的 `-SceneFields` 单独使用时只输出运动和颜色，加 `-DepthScene` 同时写深度，深度中断期间照常绘制运动。复用 Vulkan 源程序时先用 `source_build.ps1 -Architecture x86 -VulkanSceneFields -ToolRoot .local/shader-tools`。核对 `source.stdout.log` 的 `scene_fields_frames` 和 `scene_fields_resets`。用 [scene_audit_dx12.ps1](../../tests/cross_api/scene_audit_dx12.ps1) 的 `-DebugLayer` 在 WARP 核对 RG16F/RG32F 的重投影审核和解码。实际发现结果查 Carrier 逐帧消费。
 - D3D11.1 干预测试沿用上述帧段，移除 `-DevDepthDX11Gpu`，另加 `-DepthGapAction discard-view`、`discard-resource` 或 `swap-state`。此时持续绘制深度，绘制后分别丢弃 DSV 内容、丢弃其资源内容，或切到无 DSV 的临时状态再恢复。核对 CSV 的 `depth_action` 和 `depth_action_qpc` 至 `depth_action_return_qpc` 位于 Present 前。三种情形的 `depth_bound` 均应为 1。丢弃后内容未定义，不按采样值判定有效；交换状态本身不丢弃像素，单独核对状态跟踪和恢复。
-- DX10、DX10.1 和 DX11 的默认 SDR8 移动图案可加 `-DepthCamera`。随源端绘制上传视图、投影矩阵，颜色、近远景和相机平移一致。`depth_camera_frames` 只证明源端绑定。结合 `-Reflex` 检查每个消费者的 `reconstructed/discovered` 区间，断档后应先恢复 D，重新取得一对相机后再恢复重建 M。
+- DX10、DX10.1、DX11、DX12 和 Vulkan 的默认 SDR8 移动图案可加 `-DepthCamera`。DX12 使用实际分段写入的图形根常量，不读取映射缓冲区。Vulkan 的顶点着色器从游戏侧常量缓冲读取视图和投影，复用已编译测试程序时先用 `source_build.ps1 -Architecture x86 -VulkanDepthCamera -ToolRoot .local/shader-tools`。随源端绘制上传视图、投影矩阵，颜色、近远景和相机平移一致。`depth_camera_frames` 只证明源端绑定。结合 `-Reflex` 检查每个消费者的 `reconstructed/discovered` 区间，断档后应先恢复 D，重新取得一对相机后再恢复重建 M。
 - 提前整清测试在 `-DepthScene` 上加 `-DepthClearBeforePresent -DepthViewportMax 0.98`。视口上限可设 0–1，默认 1。上限为 0.98 时，近远值约 0.196 和 0.784，写完后在 Present 前整面清回 1，颜色不变。配合 `-DepthGapAt 240 -DepthGapFrames 90 -DepthGapAction rewrite` 仅在这一段清后重绘全屏近景，检查歧义期间的回退和后续恢复。核对 CSV 的 `depth_viewport_max` 回读及 `depth_clear_qpc`、`depth_clear_return_qpc`、重绘和 Present 顺序。源端清前内容看 `depth11_gpu` 的 `point=before_clear` 与 `write_vp`。
 - 在清除前测试上加 `-DepthComplementary`，要求 `0 < -DepthViewportMax < 1`。左右半屏绘制分别使用全尺寸 XY 与相邻深度范围 `[0,c]` 和 `[c,1]`。`c=0.98` 时深度约 0.196 和 0.996。核对源 `depth_complementary_frames`、视口回读、`depth11_gpu` 取样与 SR 记录，动态时域稳定性另验。
 - 按源 API 选择 `-SourceDepthDX10 1` 或 `-SourceDepthDX11 1`，允许按需传输 FP16，格式不可用时后备 FP32。改为 `2` 强制 FP32 对照。省略此项可单测源端绘制，省略 `-DepthScene` 及两个 `-DepthGap*` 参数可测全程无深度。检验相机重建时在 Carrier 开启 `NRSceneFeed`，关闭时原有 `SourceDepth*` 独立深度仍可传输。单测 NR 或需要深度的补帧算法时可关闭超分，分别核对对应功能的深度来源。验证超分接收和回退时，通过 `-Settings` 设置 `NRUnifiedDLSSSR=1`，关闭 VSR。测试放大时确保输出宽高都大于源图，测试 DLAA 时保持等尺寸并取消缩小渲染尺寸的请求。按源 Present 的 QPC 区间匹配同一会话的 Carrier 帧，另查 Carrier 的 `ReShade.log` 中 `Present DLSS SR` 的 `depth=bridge_native`（Present 时有效）、`depth=bridge_before_clear`（清除前快照）、回退和恢复记录，DEV 状态快照看 `present_sr.depth`。该读数只归属 SR。源端绑定与 GPU 样点只验证源图。
@@ -226,7 +232,16 @@ python tests/cross_api/source_idle.py <上一步输出目录>
 
 Steam 受保护采集可在 `bridge_deploy.ps1` 增加 `-DevControl -CaptureScript tools/game-test/carrier_capture.py -CaptureSeconds 60`。[carrier_capture.py](carrier_capture.py) 启动时要求剩余保护时长至少 25 秒，启动前预检要求本脚本的保护预算至少 30 秒，预热 30 个不同源帧后采集 10 秒，同步采集 DEV 状态、PresentMon 和 Reflex。这里的 60 秒是 runner 保护预算。只有同一轮 `capture-complete.json` 与采集器零退出码同时成立，才放行后续退出。
 
-**Carrier 场景数据。** Xonotic 和早期 API 的桥接测试指定 `-CaptureSeconds` 后也会自动调用同一采集器。查看 `carrier-capture/capture.json` 的 `dev_before.scene_feed` 和 `dev_after.scene_feed`。核对 `requested` 中的统一 SR 开关，再对照同一输出和代际的 `outputs[].consumers.nr`、`fg`、`sr` 的 `sequence`、`count`、`recent`、`motion` 和 `depth`。源端导出只说明已发送。两次只读快照可核查消费进展，不能推算区间内每种深度的占比或显示帧数。旧版不支持或超时可查同级 `observations.scene_feed`，缺测不按零次计。
+**Carrier 首次补帧未交付。** DEV 下检查 Carrier 的 `ReShade.log`。首次 `HOST_GUI_FAILED` 会留下 `Carrier DX12 host GUI failed`。`generation/attempt` 标明对应的交换链缓冲代次与尝试，`engine` 为实际入口，`frontend` 为接收阶段，`capture` 为同一前端的图层采集阶段。`capture_missing` 表示有票据却没有收到图层，`no_precision_pso` 表示已绑定管线缺少精度副本。`last_clone` 只描述最近一次处理管线的进度。按该帧实际消费和后续生成回执区分首次等待、场景数据回退与持续故障。
+
+**Carrier 场景数据。** 需使用同一套构建中的源端、对应位宽的 Vulkan WSI（如适用）、Carrier、主插件和时域组件。示例在关闭超分时切换场景输入。
+
+```powershell
+$settings = @{ NeuralUplift=1; NRSceneFeed=1; NRUnifiedDLSSSR=0; NRIndependentFG=0; NRHookPoint=2 }
+./tests/cross_api/pipeline.ps1 -Architecture x86 -Api vk -SceneFields -DevControl -Reflex -Settings $settings -Seconds 28 -CaptureSeconds 10 -HotSettings '3:NRSceneFeed=0','7:NRSceneFeed=1'
+```
+
+Xonotic 和早期 API 的桥接测试指定 `-CaptureSeconds` 后也会自动调用同一采集器。查看 `carrier-capture/capture.json` 的 `dev_before.scene_feed` 和 `dev_after.scene_feed`。核对 `requested` 中的统一 SR 开关，再对照同一输出和代际的 `outputs[].consumers.nr`、`fg`、`sr` 的 `sequence`、`count`、`recent`、`motion` 和 `depth`。源端导出只说明已发送。两次只读快照可核查消费进展，不能推算区间内每种深度的占比或显示帧数。旧版不支持或超时可查同级 `observations.scene_feed`，缺测不按零次计。
 
 **Carrier 逐帧消费。** Xonotic 用 `-CaptureSeconds 10 -Reflex` 复用现有 ETW 跟踪。查看 `capture.json` 的 `reflex.scene_consumers`，分段时看 `reflex.segments[].scene_consumers`。`reflex.json` 同样保留该节。仅统计各段从首次提交至末次呈现前输出进程的 `SceneConsumer`。按输出、设备、视图、代际、epoch 和消费者分组，`sources[]` 按运动和深度来源列出连续序号闭区间 `sequence_ranges`。`events` 保留每次消费，`unique_frames` 按场景基础帧序号去重。同帧多个来源的帧数可能重叠，不能相加当作显示帧数。`rejected` 记录无效数据，`available=false` 表示缺少有效事件，不影响原采集判定。
 
@@ -970,7 +985,7 @@ XeFG 的 PresentId、输出事件及 DXGI／DxgKrnl 显示记录。上方 WARP �
 `width`、`height`、`format`（DXGI 枚举）、`row_bytes` 和顶层 `color_space` 解码 RGBA8、BGRA8、RGB10A2 或 RGBA16F。
 按 `api`、`buffer_generation`、`application_attempt`、`slot` 配对。仅 `model.state=active` 表示本帧实际采用 VSR，
 `model.level` 与 `sdk_result` 记录请求档位和 SDK 返回值，`nr_before`、`nr_after` 记录实际执行的 Pass 数。
-`nr_motion` 标记实际写色时使用的运动来源（`native`、`nvof`、`amd`、`neutral`），`none` 表示没有相应记录。
+`nr_motion` 标记实际写色时采用的运动来源。`native` 为游戏或 Mod 直接提供，`discovered` 为发现的游戏资源，`reconstructed` 为重建，`nvof` 和 `amd` 为估算，`neutral` 为中性输入。`none` 表示没有相应记录。
 `guide_width` 和 `guide_height` 为 NR 实际引导网格。只有已提交 VSR 再等待光流时 `deferred_wait` 才为真，实际重叠时长需要 GPU 计时。
 成功文件要求精确 GPU 围栏完成且 Present 返回 S_OK。屏幕可见性、插帧和性能需另行测量。
 原始文件随本轮游戏测试产物统一收尾，性能测量期间不要发起采集。
