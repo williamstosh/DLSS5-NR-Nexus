@@ -100,9 +100,21 @@
       "upstream_sha256": "96585df67f8800d0fffc8c75fd10e876ddd4dac84fee8a6e72e645a5ec3cb459",
       "sha256": "96585df67f8800d0fffc8c75fd10e876ddd4dac84fee8a6e72e645a5ec3cb459"
     },
+    "source/native/scene_feed/layer_probe.h": {
+      "upstream_sha256": "672d6dda32066b9470bdf037ad62804313088aff5ae54288a07597843eedf03e",
+      "sha256": "f2ec17e4f4612503065d328229e97271a59c9d1daeaa9fdc332eb66169a69d70"
+    },
     "source/native/scene_feed/live.h": {
       "upstream_sha256": "05c6d61a07220c2ac7d6b62d192badf71022cf2dafe5cb1d0355ab766fb0bf0c",
       "sha256": "05c6d61a07220c2ac7d6b62d192badf71022cf2dafe5cb1d0355ab766fb0bf0c"
+    },
+    "source/native/scene_feed/live_compose.cpp": {
+      "upstream_sha256": "4cec3073442fc75d2e2918afa4f9f3b5f51a42b2366380313e5408dedfafb1c3",
+      "sha256": "a0cb23855632fe6d9223d0fb476620344c86c4bc75752645353d2d4e400fa154"
+    },
+    "source/native/scene_feed/live_compose.h": {
+      "upstream_sha256": "97fb1899c7c689d9c16b8a50b711f5eb6a375368591183ded1d0bb8d3cd4babd",
+      "sha256": "97fb1899c7c689d9c16b8a50b711f5eb6a375368591183ded1d0bb8d3cd4babd"
     },
     "source/native/scene_feed/live_policy.h": {
       "upstream_sha256": "e99bbba803e4097f697d28df6e0824aae8581bc214b54e379bbb9561b14364c4",
@@ -116,6 +128,10 @@
       "upstream_sha256": "1b1da7ac11e716a2160a0d78e1bec80a127ca101202ea1e30c5935b8e422b6dc",
       "sha256": "1b1da7ac11e716a2160a0d78e1bec80a127ca101202ea1e30c5935b8e422b6dc"
     },
+    "source/native/scene_feed/movers.h": {
+      "upstream_sha256": "5942ad8536029e49a6a0fa1f2e311090b87fb9e33a5155a958e4696608982ffa",
+      "sha256": "5942ad8536029e49a6a0fa1f2e311090b87fb9e33a5155a958e4696608982ffa"
+    },
     "source/native/scene_feed/respawn_policy.h": {
       "upstream_sha256": "0792a51fa17b6a13c5cb9c8d8603466c7bd47d0509036d3b931ab6da4fe19cd3",
       "sha256": "0792a51fa17b6a13c5cb9c8d8603466c7bd47d0509036d3b931ab6da4fe19cd3"
@@ -128,6 +144,10 @@
       "upstream_sha256": "62e4429c731335461420804870b4e454cafc17ec3ed347c8f2b833eb8bf8700c",
       "sha256": "62e4429c731335461420804870b4e454cafc17ec3ed347c8f2b833eb8bf8700c"
     },
+    "source/native/scene_feed/shaders/build_shaders.py": {
+      "upstream_sha256": "f96b0ed655ae7285e80d991a965161fd688eeaba05fb6a5840d39969a251ee85",
+      "sha256": "f96b0ed655ae7285e80d991a965161fd688eeaba05fb6a5840d39969a251ee85"
+    },
     "source/native/scene_feed/shaders/compose.hlsl": {
       "upstream_sha256": "3e4486efdf26b5aff6a98f2b0c23e349c3b2684c4fd701fbaff22d3b9f7ca1ea",
       "sha256": "3e4486efdf26b5aff6a98f2b0c23e349c3b2684c4fd701fbaff22d3b9f7ca1ea"
@@ -135,6 +155,14 @@
     "source/native/scene_feed/shaders/compose_layout.hlsli": {
       "upstream_sha256": "9eceddc4988f2b146a5b5186d901ea47a6a5b435b814623341f4720920ee8510",
       "sha256": "406035b00525c0a644ccd3929dde4c3477bdd14a6539d635e469fe0c28962f99"
+    },
+    "source/native/scene_feed/shaders/layers.hlsl": {
+      "upstream_sha256": "57792f308a7f022d724a6d74be3aeb424150aba17f49059f4e4bd0c388e2142c",
+      "sha256": "57792f308a7f022d724a6d74be3aeb424150aba17f49059f4e4bd0c388e2142c"
+    },
+    "source/native/scene_feed/shaders/movers.hlsl": {
+      "upstream_sha256": "414ffd974c56c8bc741abf77738aebac6b188102096307c7ec2d2e01a889d401",
+      "sha256": "414ffd974c56c8bc741abf77738aebac6b188102096307c7ec2d2e01a889d401"
     },
     "source/native/scene_feed/view_table.h": {
       "upstream_sha256": "c5c7ac141889a1b67289c577a8f1ee5800feb8a8793db9ba6a4d7ced003185a7",
