@@ -30,7 +30,6 @@ class MotionAuditRing12 {
   template <typename T>
   using ComPtr = Microsoft::WRL::ComPtr<T>;
   using Resource = ComPtr<ID3D12Resource>;
-  using Policy = ::scene_feed::live_policy::Audit;
   using Verdict = ::scene_feed::live_policy::AuditState;
   static constexpr UINT HYPOTHESES = ::scene_feed::live_policy::kMaxHypotheses;
   static constexpr UINT FIRST_COST = 8, MAX_POINTS = 65536;
@@ -56,22 +55,13 @@ class MotionAuditRing12 {
   struct Slot {
     ComPtr<ID3D12DescriptorHeap> descriptors;
     Resource constants, readback, decoded;
-    uint64_t submitted = 0;
+    uint64_t submitted = 0, ticket = 0, sequence = 0;
     UINT first_hypothesis = 0, cost_count = 0;
   };
-  struct Candidate {
-    uint64_t key = 0;
-    UINT width = 0, height = 0;
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    ::scene_feed::live_policy::Bias encoding = ::scene_feed::live_policy::Bias::eNone;
-    bool operator==(const Candidate&) const = default;
-  };
-  Candidate candidate_;
-  Policy audit_;
+  scene_feed::MotionAudits<> candidates_;
   scene_feed::ReadingLayout reading_layout_;
-  scene_feed::LearnedMotion learned_;
-  ::scene_feed::live_policy::Hypothesis hypotheses_[HYPOTHESES]{};
-  UINT count_ = 0, width_ = 0, height_ = 0;
+  uint64_t rejected_key_ = 0, rejected_sequence_ = 0;
+  UINT width_ = 0, height_ = 0;
   uint64_t sequence_ = 0, history_ = 0;
   ComPtr<ID3D12RootSignature> signature_;
   std::array<ComPtr<ID3D12PipelineState>, PASSES> pipelines_;
@@ -150,6 +140,8 @@ class MotionAuditRing12 {
       }
       if (!oldest || oldest->submitted > completed) return;
       const UINT costs = std::exchange(oldest->cost_count, 0u);
+      auto* owner = candidates_.Find(oldest->ticket);
+      if (!owner || owner->audit.State() == Verdict::eRejected) continue;
       const D3D12_RANGE range{0, (FIRST_COST + costs) * sizeof(UINT)};
       void* data = nullptr;
       if (FAILED(oldest->readback->Map(0, &range, &data))) continue;
@@ -163,7 +155,12 @@ class MotionAuditRing12 {
       }
       const D3D12_RANGE none{};
       oldest->readback->Unmap(0, &none);
-      if (pair.samples <= MAX_POINTS && pair.noData <= MAX_POINTS - pair.samples) learned_.Add(audit_, pair, count_, hypotheses_);
+      if (pair.samples > MAX_POINTS || pair.noData > MAX_POINTS - pair.samples) continue;
+      candidates_.Add(*owner, pair);
+      if (owner->audit.State() == Verdict::eRejected) {
+        rejected_key_ = owner->image.key;
+        rejected_sequence_ = oldest->sequence;
+      }
     }
   }
 
@@ -193,7 +190,7 @@ class MotionAuditRing12 {
       cpu.ptr += increment;
     };
     read(nullptr, DXGI_FORMAT_R32_FLOAT);
-    read(pass != LUMA ? velocity : nullptr, candidate_.format);
+    read(pass != LUMA ? velocity : nullptr, candidates_.Current().image.format);
     read(pass == LUMA ? color : nullptr, color_view_ == DXGI_FORMAT_UNKNOWN ? color->GetDesc().Format : color_view_);
     read(pass == COMPARE ? luma_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
     read(pass == COMPARE ? previous_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
@@ -213,26 +210,41 @@ class MotionAuditRing12 {
   // One instance per source queue and output. Invalidate logical history immediately;
   // allocations and descriptor tables live through the output's queue drain.
   void Discontinuity() noexcept {
-    candidate_ = {};
+    if (!sequence_) return;
+    const auto suggestion = candidates_.suggestion;
+    candidates_ = {};
+    candidates_.suggestion = suggestion;
     sequence_ = history_ = 0;
-    audit_ = {};
-    count_ = 0;
+    rejected_key_ = rejected_sequence_ = 0;
     for (auto& slot : slots_) {
       slot.cost_count = 0;
     }
   }
 
-  void SetReadingLayout(scene_feed::ReadingLayout layout) noexcept { reading_layout_ = layout; }
+  bool TakeRejection(uint64_t& key, uint64_t& sequence) noexcept {
+    if (!rejected_sequence_) return false;
+    key = std::exchange(rejected_key_, uint64_t{});
+    sequence = std::exchange(rejected_sequence_, uint64_t{});
+    return true;
+  }
+
+  void SetReadingLayout(scene_feed::ReadingLayout layout) noexcept {
+    if (reading_layout_.route != layout.route || reading_layout_.pass != layout.pass
+        || reading_layout_.upside_down != layout.upside_down) Discontinuity();
+    reading_layout_ = layout;
+  }
 
   // Native scene views may be typed views of a larger, typeless allocation.
   void SetSourceView(DXGI_FORMAT color, UINT x, UINT y, UINT width, UINT height) noexcept {
+    const std::array view{x, y, width, height};
+    if (color_view_ != color || viewport_ != view) Discontinuity();
     color_view_ = color;
-    viewport_ = {x, y, width, height};
+    viewport_ = view;
   }
 
-  Verdict State() const noexcept { return audit_.State(); }
-  uint32_t Pairs() const noexcept { return audit_.Pairs(); }
-  double BestRatio() const noexcept { return audit_.BestRatio(); }
+  Verdict State() const noexcept { return candidates_.Current().audit.State(); }
+  uint32_t Pairs() const noexcept { return candidates_.Current().audit.Pairs(); }
+  double BestRatio() const noexcept { return candidates_.Current().audit.BestRatio(); }
   UINT PendingCosts(UINT slot) const noexcept { return slot < Slots ? slots_[slot].cost_count : 0u; }
 
   // Carrier imports use COMMON. On the game queue preserve the application's
@@ -270,30 +282,19 @@ class MotionAuditRing12 {
     }
     if (image.Width != width_ || image.Height != height_) return abandon();
     const scene_feed::MotionProfile profile{.family = family, .valid = true};
-    const Candidate current{candidate_key, width, height, velocity_view, ::scene_feed::engine_motion::OwnEncoding(family)};
-    if (candidate_ != current || sequence <= sequence_) {
-      Discontinuity();
-      candidate_ = current;
-      count_ = profile.Build(reading_format, hypotheses_);
-      learned_.Start(profile, audit_, reading_format, count_, hypotheses_, reading_layout_, velocity_view);
-    } else if (family != ::scene_feed::engine_motion::Family::eNone && !audit_.Hinted() && State() == Verdict::eLearning) {
-      // Directory evidence may arrive after the first scene. Preserve measured
-      // costs and never displace a reading established by the game's images.
-      profile.Hint(&audit_, reading_format, count_, hypotheses_, reading_layout_.upside_down);
-    }
+    if (sequence <= sequence_) Discontinuity();
     Collect(completed);
+    auto& trial = candidates_.Select(sequence, candidate_key, 0, width, height, velocity_view, reading_format,
+                                     reading_layout_, profile);
     const bool adjacent = reference && reference == sequence_ && sequence == reference + 1;
     sequence_ = sequence;
-    if (State() == Verdict::eRejected && !audit_.Rest()) {
-      history_ = 0;
-      return nullptr;
-    }
-    const bool proven = State() == Verdict::eProven;
-    const bool decode = adjacent && proven;
-    const auto phase = sequence % policy::kWatchEveryFrames;
-    const bool learning = !proven || audit_.FlipOpen();
-    const bool measure = learning || phase < 2;
-    const bool compare = measure && adjacent && history_ == reference && (learning || phase == 1);
+    auto& audit = trial.audit;
+    const bool ready = State() != Verdict::eRejected || audit.Rest();
+    const bool decode = adjacent && State() == Verdict::eProven;
+    const auto probe = candidates_.Probe(sequence);
+    const bool learning = trial.Learning();
+    const bool measure = learning || (probe.seed && (ready || probe.rotating)) || (ready && probe.watch);
+    const bool compare = ready && adjacent && history_ == reference && (learning || probe.watch);
     history_ = 0;
     if (!measure && !decode) return nullptr;
     auto& entry = slots_[slot];
@@ -317,13 +318,15 @@ class MotionAuditRing12 {
       // reading with still. An earlier pending pair can reopen learning, so
       // keep the full set in that case and never feed partial costs to it.
       if (compare) {
-        const bool watch = !learning && !audit_.ByMovers()
-            && std::ranges::none_of(slots_, [](const Slot& item) { return item.cost_count != 0; });
-        entry.first_hypothesis = (watch ? audit_.Best() : 0u);
-        cb.modes[3] = (watch ? 1u : count_);
+        const bool watch = !learning && !audit.ByMovers()
+            && std::ranges::none_of(slots_, [&](const Slot& item) {
+                 return item.cost_count && item.ticket == trial.ticket;
+               });
+        entry.first_hypothesis = (watch ? audit.Best() : 0u);
+        cb.modes[3] = (watch ? 1u : trial.count);
       }
       for (UINT i = 0; i < cb.modes[3]; ++i) {
-        const auto reading = policy::DecodeOf(hypotheses_[entry.first_hypothesis + i], width, height);
+        const auto reading = policy::DecodeOf(trial.readings[entry.first_hypothesis + i], width, height);
         cb.hypothesis[i] = {reading.biasX, reading.biasY, reading.scaleX * half_width / width,
                             reading.scaleY * half_height / height};
         cb.flags[i] = {reading.marker, reading.flipped, reading.curve};
@@ -332,7 +335,7 @@ class MotionAuditRing12 {
     }
     policy::Decode reading{};
     if (decode) {
-      reading = policy::DecodeOf(hypotheses_[audit_.Best()], width, height);
+      reading = policy::DecodeOf(trial.readings[audit.Best()], width, height);
       cb.modes[1] = 1;
       cb.modes[2] = reading.marker | (reading.curve << 1);
       cb.flips[1] = reading.flipped;
@@ -385,6 +388,8 @@ class MotionAuditRing12 {
     }
     Transition(commands, sums_.Get(), compare ? D3D12_RESOURCE_STATE_COPY_SOURCE : write, common);
     if (change_motion) Transition(commands, candidate, read, velocity_state);
+    entry.ticket = trial.ticket;
+    entry.sequence = sequence;
     entry.cost_count = cb.modes[3];
     entry.submitted = next_signal;
     if (sparse && reading.marker) {

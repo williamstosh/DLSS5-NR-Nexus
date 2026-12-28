@@ -115,6 +115,29 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
     }
     upload(color.Get(), picture, pixels, WIDTH * 4);
   };
+  const auto verify = [&](ID3D12Resource* output) {
+    auto read = gpu.CreateTextureTransfer(output);
+    gpu.Transition(output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(output, read);
+    gpu.Transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    gpu.Submit();
+    const auto bytes = gpu.ReadTexture(read);
+    for (UINT y = 0; y < height; ++y) {
+      const float dx = y < height / 2 ? 4.f : -6.f;
+      const float dy = y < height / 2 ? 2.f : 4.f;
+      for (UINT x = 0; x < width; ++x) {
+        std::array<uint16_t, 2> uv{};
+        std::memcpy(uv.data(), bytes.data() + (y * WIDTH + x) * 4, 4);
+        if (marker && x < width / 8) {
+          Check(uv[0] == 0 && uv[1] == 0, "marker leaked into ordinary UV delivery");
+          continue;
+        }
+        const auto tolerance = marker ? .015f : .01f;
+        Check(std::abs(XMConvertHalfToFloat(uv[0]) * WIDTH - dx) < tolerance
+                  && std::abs(XMConvertHalfToFloat(uv[1]) * HEIGHT - dy) < tolerance, "wrong motion units, sign or row");
+      }
+    }
+  };
   const auto start = gpu.serial;
   // A late Unity hint agrees with the mirrored UV case, but must lose to
   // the measured pixel reading on the other RG16F attachment.
@@ -137,27 +160,7 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
               && audit.BestRatio() < .1, "upstream reprojection proof");
     Check(output->GetDesc().Format == DXGI_FORMAT_R16G16_FLOAT && output->GetDesc().Width == WIDTH,
           "decoded Carrier plane");
-    auto read = gpu.CreateTextureTransfer(output);
-    gpu.Transition(output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    gpu.RecordTextureReadback(output, read);
-    gpu.Transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-    gpu.Submit();
-    const auto bytes = gpu.ReadTexture(read);
-    for (UINT y = 0; y < height; ++y) {
-      const float dx = y < height / 2 ? 4.f : -6.f;
-      const float dy = y < height / 2 ? 2.f : 4.f;
-      for (UINT x = 0; x < width; ++x) {
-        std::array<uint16_t, 2> uv{};
-        std::memcpy(uv.data(), bytes.data() + (y * WIDTH + x) * 4, 4);
-        if (marker && x < width / 8) {
-          Check(uv[0] == 0 && uv[1] == 0, "marker leaked into ordinary UV delivery");
-          continue;
-        }
-        const auto tolerance = marker ? .015f : .01f;
-        Check(std::abs(XMConvertHalfToFloat(uv[0]) * WIDTH - dx) < tolerance
-                  && std::abs(XMConvertHalfToFloat(uv[1]) * HEIGHT - dy) < tolerance, "wrong motion units, sign or row");
-      }
-    }
+    verify(output);
     std::printf("WARP BridgeMotion raw=%s active=%ux%u pairs=%u ratio=%.6f pixels=%u\n",
                 marker ? "RG16_UNORM" : half ? "RG16F" : snorm ? "RGBA16_SNORM" : rgba ? "RGBA16F" : "RG32F",
                 width, height, audit.Pairs(), audit.BestRatio(), width * height);
@@ -219,6 +222,54 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
       else Check(decoded && audit.Pairs() == policy::kHintPairs, "same layout did not reuse the validated reading");
       gpu.Submit();
     }
+    // Two different outputs rotate on every draw. Their opposite encodings
+    // must produce the same motion from one continuous sequence of pictures.
+    audit = {};
+    auto alternate = gpu.Texture(WIDTH, HEIGHT, format);
+    auto transfer = gpu.CreateTextureTransfer(alternate.Get());
+    for (size_t at = 0; at < raw.size(); at += sizeof(float)) {
+      float value;
+      std::memcpy(&value, raw.data() + at, sizeof(value));
+      value = -value;
+      std::memcpy(raw.data() + at, &value, sizeof(value));
+    }
+    upload(alternate.Get(), transfer, raw, WIDTH * stride);
+    const auto before = gpu.serial;
+    uint64_t key = 0, rejected = 0;
+    for (UINT frame = 0; frame <= 2 * policy::kMinAuditPairs + 2; ++frame) {
+      if (frame) std::swap(velocity, alternate);
+      draw(frame);
+      auto* output = record(101 + frame % 2, frame + 1, frame, frame == 2 ? before : gpu.serial);
+      if (frame == 3) Check(audit.Pairs() == 1, "credited a late cost to a different candidate");
+      Check(!audit.TakeRejection(key, rejected), "unproven is not rejected");
+      if (frame < 2 * policy::kMinAuditPairs + 1) {
+        Check(!output, "inherited another candidate's motion");
+        gpu.Submit();
+      } else {
+        Check(output && audit.Pairs() == policy::kMinAuditPairs, "rotation lost progress");
+        verify(output);
+      }
+    }
+    audit.Discontinuity();
+    draw(0);
+    Check(!record(101, 1, 0, gpu.serial) && !audit.Pairs(), "cut retained alternating proof");
+    gpu.Submit();
+    // Nonzero unrelated motion fails on moving images. The completed
+    // result belongs to that input even when the next command uses another.
+    const float wrong = 30.f;
+    for (size_t at = 0; at < raw.size(); at += sizeof(float)) std::memcpy(raw.data() + at, &wrong, sizeof(wrong));
+    upload(velocity.Get(), vectors, raw, WIDTH * stride);
+    for (UINT frame = 1; frame <= policy::kRejectAuditPairs + 1; ++frame) {
+      draw(frame);
+      const bool last = frame > policy::kRejectAuditPairs;
+      if (last) std::swap(velocity, alternate);
+      Check(!record(last ? 102 : 101, frame + 1, frame, gpu.serial), "invalid field decoded");
+      Check(audit.TakeRejection(key, rejected) == last, "wrong rejection timing");
+      gpu.Submit();
+    }
+    Check(key == 101 && rejected == policy::kRejectAuditPairs + 1 && !audit.TakeRejection(key, rejected),
+          "rejection did not identify its input exactly once");
+    std::printf("WARP BridgeMotion rotation=opposite-sign normalized=both late-rejection=original\n");
   }
 }
 }  // namespace

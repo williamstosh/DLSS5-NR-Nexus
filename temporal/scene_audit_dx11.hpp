@@ -56,7 +56,6 @@ struct AuditedMotion {
 // One instance per serialized immediate-context stream. Consumers must enqueue
 // their reads before the next Observe, and Reset on teardown or route changes.
 class MotionAudit {
-  using Audit = ::scene_feed::live_policy::Audit;
   using AuditState = ::scene_feed::live_policy::AuditState;
   static constexpr uint32_t HYPOTHESES = ::scene_feed::live_policy::kMaxHypotheses;
   // compose_layout.hlsli has two halves. LumaCS clears both, even when only
@@ -85,9 +84,8 @@ class MotionAudit {
 
   struct Route {
     uint64_t epoch, layout, shader;
-    std::array<uint64_t, 2> motion;
     UINT width, height, output_width, output_height;
-    DXGI_FORMAT color_format, motion_format;
+    DXGI_FORMAT color_format;
     bool compute;
     MotionFamily family;
     bool valid_motion, turned = false;
@@ -102,33 +100,34 @@ class MotionAudit {
     ComPtr<ID3D11ComputeShader> luma, measure;
     ComPtr<ID3D11SamplerState> linear_clamp;
     Target current, previous;
-    ComPtr<ID3D11Buffer> sums, staging;
+    ComPtr<ID3D11Buffer> sums;
     ComPtr<ID3D11UnorderedAccessView> uav;
-    ComPtr<ID3D11Query> ready;
     uint64_t history = 0;
+  };
+  // The GPU writes one adjacent picture stream. Each rotating attachment
+  // owns its outstanding query and convention, even before it is proven.
+  struct Pending {
+    ComPtr<ID3D11Buffer> staging;
+    ComPtr<ID3D11Query> ready;
     bool pending = false, compared = false, oriented = false;
-    uint32_t phase_signs = 0;
+    uint32_t phase_signs = 0, quiet_pairs = 0, pause = 0;
+    uint32_t mirror[::scene_feed::live_policy::kMaxHypotheses]{};
+    internal::MotionConvention convention;
   };
 
   Route route_{};
-  uint32_t mirror_[::scene_feed::live_policy::kMaxHypotheses]{};
   uint64_t sequence_ = 0;
-  uint32_t quiet_pairs_ = 0, pause_ = 0;
-  Audit audit_;
-  LearnedMotion learned_;
+  MotionAudits<Pending> candidates_;
   ::scene_feed::live_policy::Orientation orientation_;
   uint64_t depth_id_ = 0;
   DXGI_FORMAT depth_format_ = DXGI_FORMAT_UNKNOWN;
   std::optional<bool> reversed_;
-  ::scene_feed::live_policy::Hypothesis hypotheses_[HYPOTHESES]{};
-  UINT count_ = 0;
   ComPtr<ID3D11Device> device_;
   ComPtr<ID3DDeviceContextState> private_state_;
   ComPtr<ID3D11Buffer> constants_;
   Learning learning_;
   ComPtr<ID3D11ComputeShader> decode_;
   Target motion_, coverage_, depth_;
-  internal::MotionConvention convention_;
   internal::MotionCoverage receipts_;
   bool want_motion_ = true, previous_phase_ = false, previous_flip_ = false;
   float previous_x_ = 0, previous_y_ = 0;
@@ -225,15 +224,15 @@ class MotionAudit {
   }
 
   void Reset() noexcept { *this = {}; }
-  AuditState State() const noexcept { return audit_.State(); }
-  uint32_t Pairs() const noexcept { return audit_.Pairs(); }
-  uint32_t Skipped() const noexcept { return audit_.Skipped(); }
-  double BestRatio() const noexcept { return audit_.BestRatio(); }
-  bool FlipKnown() const noexcept { return audit_.FlipKnown(); }
+  AuditState State() const noexcept { return candidates_.Current().audit.State(); }
+  uint32_t Pairs() const noexcept { return candidates_.Current().audit.Pairs(); }
+  uint32_t Skipped() const noexcept { return candidates_.Current().audit.Skipped(); }
+  double BestRatio() const noexcept { return candidates_.Current().audit.BestRatio(); }
+  bool FlipKnown() const noexcept { return candidates_.Current().audit.FlipKnown(); }
   uint32_t DepthVotes(bool flipped) const noexcept { return orientation_.Votes(flipped); }
-  uint32_t WatchWindows() const noexcept { return audit_.Windows(); }
-  uint32_t Losses() const noexcept { return audit_.Losses(); }
-  uint32_t ConventionVotes() const noexcept { return convention_.Votes(); }
+  uint32_t WatchWindows() const noexcept { return candidates_.Current().audit.Windows(); }
+  uint32_t Losses() const noexcept { return candidates_.Current().audit.Losses(); }
+  uint32_t ConventionVotes() const noexcept { return candidates_.Current().convention.Votes(); }
 
   std::optional<MotionReceipt> Poll(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
                                     bool* pending = nullptr) noexcept {
@@ -311,43 +310,44 @@ class MotionAudit {
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
     const Route route{.epoch = pass.frame.epoch, .layout = graph.layout, .shader = pass.shader.generation,
-                      .motion = internal::MotionIdentity(pass), .width = graph.width, .height = graph.height,
+                      .width = graph.width, .height = graph.height,
                       .output_width = pass.frame.width, .output_height = pass.frame.height,
-                      .color_format = color.format, .motion_format = motion.format, .compute = pass.compute,
+                      .color_format = color.format, .compute = pass.compute,
                       .family = pass.frame.family, .valid_motion = profile.valid, .turned = unity && unity->turned};
     if (device == device_ && route == route_ && pass.frame.sequence <= sequence_) return invalidate();
     if (device != device_ || route != route_ || pass.frame.sequence != sequence_ + 1) {
-      const auto prior = learned_;
+      const auto prior = candidates_.suggestion;
       const bool same_device = device == device_;
       Reset();
-      if (same_device) learned_ = prior;
+      if (same_device) candidates_.suggestion = prior;
       device_ = device;
       route_ = route;
-      count_ = profile.Build(motion.format, hypotheses_);
-      if (route.turned && !policy::MirrorMap(hypotheses_, count_, mirror_)) return invalidate();
-      learned_.Start(profile, audit_, motion.format, count_, hypotheses_, layout);
     }
     sequence_ = pass.frame.sequence;
     receipts_.Expire();
     auto& work = learning_;
     if (want_motion != want_motion_) {
       want_motion_ = want_motion;
-      if (!audit_.FlipKnown()) {
-        learned_.Start(profile, audit_, motion.format, count_, hypotheses_, layout);
+      for (auto& item : candidates_.Entries()) {
+        if (!item.audit.FlipKnown()) item = {};
+        item.phase_signs = item.quiet_pairs = item.pause = 0;
+        item.compared = item.paused = false;
+        item.convention.Reset();
       }
-      work.history = work.phase_signs = 0;
-      work.compared = false;
-      quiet_pairs_ = pause_ = 0;
+      work.history = 0;
       previous_phase_ = false;
-      convention_.Reset();
       motion_ = {};
       coverage_ = {};
       receipts_ = {};
     }
-    bool check_motion = (want_motion || audit_.FlipKnown()) && count_
-                        && (audit_.State() != AuditState::eRejected || audit_.Rest());
-    if (pause_) {
-      --pause_;
+    const auto identity = internal::MotionIdentity(pass);
+    auto& trial = candidates_.Select(sequence_, identity[0], identity[1], motion_width, motion_height,
+                                     motion.format, motion.format, layout, profile);
+    if (route.turned && !trial.ready && !policy::MirrorMap(trial.readings, trial.count, trial.mirror)) return invalidate();
+    bool check_motion = (want_motion || trial.audit.FlipKnown()) && trial.count
+                        && (trial.audit.State() != AuditState::eRejected || trial.audit.Rest());
+    if (trial.pause) {
+      --trial.pause;
       check_motion = false;
     }
 
@@ -359,16 +359,16 @@ class MotionAudit {
       // Only the depth-edge votes depend on this SRV. Phase compares
       // adjacent images, raster offsets and the motion field.
       orientation_.Reset();
-      work.oriented = false;
+      for (auto& item : candidates_.Entries()) item.oriented = false;
       depth_id_ = (z ? z->id : 0);
       depth_format_ = (z ? z->format : DXGI_FORMAT_UNKNOWN);
       reversed_ = reversed;
     }
-    if (work.pending) {
+    if (trial.pending) {
       D3D11_MAPPED_SUBRESOURCE mapped{};
-      HRESULT read = context->GetData(work.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+      HRESULT read = context->GetData(trial.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
       if (read == S_OK) {
-        read = context->Map(work.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        read = context->Map(trial.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
       }
       if (read == S_FALSE || read == DXGI_ERROR_WAS_STILL_DRAWING) {
         check_motion = false;
@@ -376,7 +376,7 @@ class MotionAudit {
         if (FAILED(read)) return invalidate();
         const auto* words = static_cast<const UINT*>(mapped.pData);
         policy::AuditPair pair{};
-        pair.compared = work.compared;
+        pair.compared = trial.compared;
         pair.samples = words[0];
         pair.noData = words[1];
         pair.still = words[2];
@@ -384,33 +384,33 @@ class MotionAudit {
         pair.orient.steps[0] = words[5];
         pair.orient.edges[1] = words[6];
         pair.orient.steps[1] = words[7];
-        for (UINT i = 0; i < count_; ++i) {
+        for (UINT i = 0; i < trial.count; ++i) {
           pair.warped[i] = words[HYPOTHESIS_WORD + i];
         }
-        if (work.phase_signs) {
+        if (trial.phase_signs) {
           constexpr UINT OFFSET = SUM_WORDS / 2;
           phase_costs = {words[OFFSET], words[OFFSET + 1], words[OFFSET + 2], words[OFFSET + 3], words[OFFSET + 4]};
-          observed_signs = work.phase_signs;
-          work.phase_signs = 0;
+          observed_signs = trial.phase_signs;
+          trial.phase_signs = 0;
         }
-        context->Unmap(work.staging.Get(), 0);
-        work.pending = false;
+        context->Unmap(trial.staging.Get(), 0);
+        trial.pending = false;
         if (phase_costs.samples > MAX_POINTS || pair.samples > MAX_POINTS || pair.noData > MAX_POINTS - pair.samples
             || pair.orient.edges[0] > MAX_POINTS || pair.orient.edges[1] > MAX_POINTS) return invalidate();
-        if (work.oriented) {
+        if (trial.oriented) {
           orientation_.Add(pair.orient);
         }
         if (pair.compared) {
-          const auto skipped = audit_.Skipped();
-          learned_.Add(audit_, pair, count_, hypotheses_);
+          const auto skipped = trial.audit.Skipped();
+          candidates_.Add(trial, pair);
           // A still scene may never supply a qualifying pair. Once a full
           // window tells us nothing, check a fresh adjacent pair intermittently.
-          quiet_pairs_ = (audit_.Skipped() > skipped ? quiet_pairs_ + 1 : 0);
-          if (!audit_.FlipKnown() && quiet_pairs_ >= policy::kRejectAuditPairs) {
-            pause_ = policy::kWatchEveryFrames - 3;
+          trial.quiet_pairs = (trial.audit.Skipped() > skipped ? trial.quiet_pairs + 1 : 0);
+          if (!trial.audit.FlipKnown() && trial.quiet_pairs >= policy::kRejectAuditPairs) {
+            trial.pause = policy::kWatchEveryFrames - 3;
             check_motion = false;
           }
-          if (audit_.State() == AuditState::eRejected) {
+          if (trial.audit.State() == AuditState::eRejected) {
             check_motion = false;
           }
         }
@@ -449,30 +449,33 @@ class MotionAudit {
     // A depth-only consumer may still depend on the proven row order.
     // Keep only the periodic watch until independent edges settle. A
     // disagreement requires fresh evidence, not a switch to the other vote.
-    if (!want_motion && audit_.FlipKnown()) {
+    if (!want_motion && trial.audit.FlipKnown()) {
       const auto edges = orientation_.Verdict();
       if (!same_depth || edges != policy::Orient::eUnknown) {
         if (edges != policy::Orient::eUnknown
-            && (edges == policy::Orient::eFlipped) != hypotheses_[audit_.Best()].flipped) {
+            && (edges == policy::Orient::eFlipped) != trial.readings[trial.audit.Best()].flipped) {
           orientation_.Reset();
-          learned_ = {};
-          work.oriented = false;
+          candidates_.suggestion = trial.learned = {};
+          trial.oriented = false;
         }
-        learned_.Start(profile, audit_, motion.format, count_, hypotheses_, layout);
-        work.compared = false;
+        trial.learned.Start(profile, trial.audit, motion.format, trial.count, trial.readings, layout);
+        trial.compared = false;
         work.history = 0;
       }
     }
-    const bool proven = audit_.FlipKnown();
+    const bool proven = trial.audit.FlipKnown();
+    trial.paused = trial.pause != 0;
+    const auto probe = candidates_.Probe(sequence_);
     const auto phase = sequence_ % policy::kWatchEveryFrames;
     const auto points = (graph.width / 2 / policy::kAuditStride) * (graph.height / 2 / policy::kAuditStride);
     // live.cpp's watch compares adjacent frames, never two isolated probes.
-    check_motion = check_motion && (want_motion || proven) && points >= policy::kMinAuditSamples && (!proven || phase < 2);
-    const bool compare = check_motion && work.history && work.history + 1 == sequence_ && (!proven || phase == 1);
+    check_motion = check_motion && (want_motion || proven) && points >= policy::kMinAuditSamples
+                   && (!proven || probe.seed || probe.watch);
+    const bool compare = check_motion && work.history && work.history + 1 == sequence_ && (!proven || probe.watch);
     bool use_depth = depth_bound && (proven || independent_depth);
     if (!use_depth) {
       orientation_.Reset();
-      work.oriented = false;
+      trial.oriented = false;
     }
     ComPtr<ID3D11Predicate> predicate;
     BOOL expected = FALSE;
@@ -490,8 +493,8 @@ class MotionAudit {
     }
     // MFG Unlocker TurnedReading: a Unity camera texture is upside
     // down relative to the presented screen. The stored vectors stay put.
-    const auto best = proven && route.turned ? mirror_[audit_.Best()] : audit_.Best();
-    const auto reading = proven ? profile.Decode(hypotheses_[best], motion_width, motion_height) : policy::Decode{};
+    const auto best = proven && route.turned ? trial.mirror[trial.audit.Best()] : trial.audit.Best();
+    const auto reading = proven ? profile.Decode(trial.readings[best], motion_width, motion_height) : policy::Decode{};
     const auto edges = orientation_.Verdict();
     const auto flip = policy::DecideFlip(policy::Flip::eAuto, proven, reading.flipped != 0, edges);
     const bool disagreement = proven && edges != policy::Orient::eUnknown
@@ -501,7 +504,7 @@ class MotionAudit {
     output->phase_orientation_known = output->sample_observed && oriented;
     output->phase_flipped = output->phase_orientation_known && flip.flipped;
     output->motion_valid = proven;
-    output->no_data_share = audit_.NoDataShare();
+    output->no_data_share = trial.audit.NoDataShare();
     output->coverage_insufficient = !proven || reading.marker || output->no_data_share > 0;
 
     SceneCameraEvidence camera;
@@ -522,26 +525,26 @@ class MotionAudit {
     const bool keep_unjittered = want_motion && proven && output->phase_orientation_known
                                  && previous_flip_ == flip.flipped && camera.image_history
                                  && (!camera.phase_known || (have_phase && !previous_phase_))
-                                 && convention_.IncludesJitter() == false;
+                                 && trial.convention.IncludesJitter() == false;
     if (!phase_pair && !keep_unjittered) {
-      convention_.Reset();
+      trial.convention.Reset();
     } else if (observed_signs) {
-      convention_.Add(phase_costs, observed_signs);
+      trial.convention.Add(phase_costs, observed_signs);
     }
-    if (!phase_pair) work.phase_signs = 0;
+    if (!phase_pair) trial.phase_signs = 0;
     previous_phase_ = have_phase;
     previous_flip_ = flip.flipped;
     previous_x_ = camera.jitter_x;
     previous_y_ = camera.jitter_y;
     const float dx = camera.previous_jitter_x - camera.jitter_x;
     const float dy = (camera.previous_jitter_y - camera.jitter_y) * (flip.flipped ? -1.f : 1.f);
-    const bool phase_probe = have_phase && !work.pending && (convention_.Learning() || phase < 2)
+    const bool phase_probe = have_phase && !trial.pending && (trial.convention.Learning() || probe.seed || probe.watch)
                              && std::abs(dx) > 1.e-5f && std::abs(dy) > 1.e-5f;
     const bool compare_phase = phase_probe && phase_pair && work.history + 1 == sequence_;
     // Unity Built-in writes camera and object motion without raster
     // jitter. Still require the image audit to establish encoding and axis.
-    output->convention_known = (unity && proven) || convention_.IncludesJitter().has_value();
-    output->raw_includes_jitter = convention_.IncludesJitter().value_or(false);
+    output->convention_known = (unity && proven) || trial.convention.IncludesJitter().has_value();
+    output->raw_includes_jitter = trial.convention.IncludesJitter().value_or(false);
     // live_compose.cpp converts the game's camera from the stored
     // rows and Z to the display orientation and near-one convention.
     // Predict from the same coefficients in the existing decode dispatch.
@@ -557,9 +560,10 @@ class MotionAudit {
     bool publish = output->convention_known && (!output->raw_includes_jitter || phase_pair)
                    && receipts_.Prepare(device.Get(), context, pass.frame, fill || !output->coverage_insufficient);
     // Do not start an edge-only readback while seeding a motion pair.
-    const bool orient = !work.pending && use_depth && points >= policy::kMinOrientEdges && (!check_motion || compare)
+    const bool orient = !trial.pending && use_depth && points >= policy::kMinOrientEdges && (!check_motion || compare)
                         && ((!proven && edges == policy::Orient::eUnknown) || phase == 1);
-    const bool measure = check_motion || phase_probe || orient;
+    const bool seed = probe.rotating && probe.seed && want_motion && points >= policy::kMinAuditSamples;
+    const bool measure = check_motion || phase_probe || seed || orient;
     if (!measure && !publish && !use_depth) return proven;
     if (!PrepareContext(device, private_state_, constants_)) return invalidate();
 
@@ -631,21 +635,23 @@ class MotionAudit {
                                     .MaxAnisotropy = 1, .ComparisonFunc = D3D11_COMPARISON_NEVER};
         D3D11_BUFFER_DESC sums{.ByteWidth = SUM_WORDS * sizeof(UINT), .BindFlags = D3D11_BIND_UNORDERED_ACCESS,
                                .MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS};
-        D3D11_BUFFER_DESC staging{.ByteWidth = sums.ByteWidth, .Usage = D3D11_USAGE_STAGING,
-                                  .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
         D3D11_UNORDERED_ACCESS_VIEW_DESC uav{.Format = DXGI_FORMAT_R32_TYPELESS,
                                             .ViewDimension = D3D11_UAV_DIMENSION_BUFFER};
         uav.Buffer = {0, SUM_WORDS, D3D11_BUFFER_UAV_FLAG_RAW};
-        D3D11_QUERY_DESC event{D3D11_QUERY_EVENT, 0};
         if (FAILED(device->CreateComputeShader(__scene_audit_luma.data(), __scene_audit_luma.size(), nullptr, &work.luma))
             || FAILED(device->CreateComputeShader(__scene_audit_motion.data(), __scene_audit_motion.size(), nullptr, &work.measure))
             || FAILED(device->CreateSamplerState(&sampler, &work.linear_clamp))
             || FAILED(device->CreateBuffer(&sums, nullptr, &work.sums))
             || FAILED(device->CreateUnorderedAccessView(work.sums.Get(), &uav, &work.uav))
-            || FAILED(device->CreateBuffer(&staging, nullptr, &work.staging))
-            || FAILED(device->CreateQuery(&event, &work.ready))
             || !target(width, height, DXGI_FORMAT_R8_UNORM, true, &work.current)
             || !target(width, height, DXGI_FORMAT_R8_UNORM, true, &work.previous)) return invalidate();
+      }
+      if (!trial.ready) {
+        D3D11_BUFFER_DESC staging{.ByteWidth = SUM_WORDS * sizeof(UINT), .Usage = D3D11_USAGE_STAGING,
+                                  .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+        D3D11_QUERY_DESC event{D3D11_QUERY_EVENT, 0};
+        if (FAILED(device->CreateBuffer(&staging, nullptr, &trial.staging))
+            || FAILED(device->CreateQuery(&event, &trial.ready))) return invalidate();
       }
       cb.sources = {motion_width, motion_height, width, height};
       cb.picture_rect = {0, 0, graph.width, graph.height};
@@ -655,9 +661,9 @@ class MotionAudit {
         cb.fill_tuning[3] = dy;
       }
       cb.grid = {width / spacing, height / spacing, spacing};
-      cb.modes[3] = (compare ? count_ : 0u);
+      cb.modes[3] = (compare ? trial.count : 0u);
       for (UINT i = 0; i < cb.modes[3]; ++i) {
-        const auto candidate = profile.Decode(hypotheses_[i], motion_width, motion_height);
+        const auto candidate = profile.Decode(trial.readings[i], motion_width, motion_height);
         cb.hypothesis[i] = {candidate.biasX, candidate.biasY, candidate.scaleX * width / motion_width,
                             candidate.scaleY * height / motion_height};
         cb.flags[i] = {candidate.marker, candidate.flipped, candidate.curve};
@@ -708,15 +714,15 @@ class MotionAudit {
         context->CSSetShader(work.measure.Get(), nullptr, 0);
         context->Dispatch((cb.grid[0] + 7) / 8, (cb.grid[1] + 7) / 8, 1);
         context->CSSetUnorderedAccessViews(3, 1, &unused, nullptr);
-        context->CopyResource(work.staging.Get(), work.sums.Get());
-        context->End(work.ready.Get());
-        work.pending = true;
-        work.compared = compare;
-        work.oriented = orient;
-        work.phase_signs = (compare_phase ? (dx > 0 ? 1u : 2u) | (dy > 0 ? 4u : 8u) : 0u);
+        context->CopyResource(trial.staging.Get(), work.sums.Get());
+        context->End(trial.ready.Get());
+        trial.pending = true;
+        trial.compared = compare;
+        trial.oriented = orient;
+        trial.phase_signs = (compare_phase ? (dx > 0 ? 1u : 2u) | (dy > 0 ? 4u : 8u) : 0u);
       }
       std::swap(work.previous, work.current);
-      work.history = (check_motion || phase_probe ? sequence_ : 0);
+      work.history = (check_motion || phase_probe || seed ? sequence_ : 0);
     }
     // Do not retain the game's SRVs or a completed learning allocation.
     ID3D11ShaderResourceView* no_views[5]{};

@@ -62,7 +62,6 @@ class SceneCameraHistory {
   };
   struct Route {
     uint64_t epoch, shader, layout, depth;
-    std::array<uint64_t, 2> motion;
     uint32_t width, height, output_width, output_height;
     bool compute;
     std::optional<bool> reversed;
@@ -325,7 +324,7 @@ class SceneCameraHistory {
         || (depth && (!depth->id || depth->id == motion.id || depth->width != picture.width || depth->height != picture.height))
         || (!graph.part && (picture.width != graph.width || picture.height != graph.height))) return invalid();
 
-    Route route{frame.epoch, shader.generation, graph.layout, depth ? depth->id : 0, internal::MotionIdentity(pass),
+    Route route{frame.epoch, shader.generation, graph.layout, depth ? depth->id : 0,
                 offset.found ? offset.partWidth : graph.width, offset.found ? offset.partHeight : graph.height,
                 frame.width, frame.height, pass.compute, graph.reversed,
                 ReadRange(shader.buffers[0], shader.globals_registers, resources.globals_bytes,
@@ -340,6 +339,8 @@ class SceneCameraHistory {
         && route.globals.offset < route.view.offset + route.view.floats * sizeof(float)
         && route.view.offset < route.globals.offset + route.globals.floats * sizeof(float)) return invalid();
     SceneCameraEvidence result;
+    // Motion targets can alternate independently of the linked color
+    // history. Their encodings are tracked by the image audit.
     // Losing the depth binding does not break the color history.
     // Keep actual conflicts between two observed bindings distinct.
     auto previous = route_;

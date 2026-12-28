@@ -1342,6 +1342,9 @@ class Observer {
     if (const auto queue = queues_.find(source.queue); queue != queues_.end() && queue->second.source == source) {
       DisarmDepth(source.queue);
       if (last_velocity_.source == source) last_velocity_ = {};
+      for (auto& item : velocity_keys_) {
+        if (item.source == source) item = {};
+      }
       queues_.erase(queue);
       if (std::ranges::none_of(queues_, [source](const auto& item) { return item.second.source.device == source.device; })) {
         devices_.erase(source.device);
@@ -1366,7 +1369,19 @@ class Observer {
       *velocity = velocity_->Pick(color_viewport ? *color_viewport : target.viewport, previous);
       const auto id = reinterpret_cast<uintptr_t>(velocity->owner.get());
       if (id) {
-        if (previous != id) last_velocity_ = {target.source, id, ++serial_};
+        // The last selected image is the only live source. Keep just the
+        // allocation identities of alternating targets for the image audit.
+        auto* identity = &velocity_keys_.front();
+        for (auto& item : velocity_keys_) {
+          if (item.source == target.source && item.id == id) {
+            identity = &item;
+            break;
+          }
+          if (item.last < identity->last) identity = &item;
+        }
+        if (identity->source != target.source || identity->id != id) *identity = {target.source, id, ++serial_};
+        identity->last = token;
+        last_velocity_ = {target.source, id, identity->key};
         velocity->key = last_velocity_.key;
         velocity->token = last_velocity_.token = token;
         last_velocity_.state = velocity->state;
@@ -2160,6 +2175,9 @@ class Observer {
     const auto entry = devices_.find(device);
     if (entry == devices_.end()) return;
     if (last_velocity_.source.device == device && last_velocity_.id == resource) last_velocity_ = {};
+    for (auto& item : velocity_keys_) {
+      if (item.source.device == device && item.id == resource) item = {};
+    }
     if (velocity_ && velocity_->source.device == device) velocity_->uses.erase(resource);
     entry->second.resources.erase(resource);
     InvalidateCandidateFields(device, [resource](const internal::MatrixLocation& field) {
@@ -2177,6 +2195,9 @@ class Observer {
   void RemoveDevice(uint64_t device) {
     const internal::ObservationLock lock(mutex_);
     if (last_velocity_.source.device == device) last_velocity_ = {};
+    for (auto& item : velocity_keys_) {
+      if (item.source.device == device) item = {};
+    }
     if (velocity_ && velocity_->source.device == device) DisarmDepth(velocity_->source.queue);
     if (ActiveDepth(device)) depth_queue_.store(0, std::memory_order_release);
     devices_.erase(device);
@@ -2193,6 +2214,7 @@ class Observer {
     velocity_.reset();
     velocity_armed_.store(0, std::memory_order_release);
     last_velocity_ = {};
+    velocity_keys_ = {};
     devices_.clear();
     lists_.clear();
     native_lists_.clear();
@@ -3174,6 +3196,11 @@ class Observer {
     uint64_t id = 0, key = 0, token = 0;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   } last_velocity_;
+  struct VelocityKey {
+    DeviceQueue source;
+    uint64_t id = 0, key = 0, last = 0;
+  };
+  std::array<VelocityKey, 4> velocity_keys_{};
   std::unordered_map<uint64_t, internal::Device> devices_;
   std::unordered_map<uint64_t, internal::List> lists_;
   std::unordered_map<uint64_t, uint64_t> native_lists_;

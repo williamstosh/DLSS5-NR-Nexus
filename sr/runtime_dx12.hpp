@@ -272,11 +272,12 @@ struct TaaMotion12 {
     slot.recording = submission::ObserveRecording(list);
     slot.signal = ++signal;
     const auto& view = offer.region;
-    const auto key = scene_feed::taa_dx12::graph::Mix(offer.pipeline, offer.shape);
+    const auto pass = scene_feed::taa_dx12::graph::Mix(offer.pipeline, offer.shape);
+    const auto key = offer.motion.allocation ? offer.motion.allocation : scene_feed::taa_dx12::Identity(offer.motion.resource);
     state.MarkInjectionCommandsRecorded();
     const nexus::InjectedCommandScope inside;
     if (learn) nexus::GuardHook([&] { constants.Record(device.Get(), list, slot.constants, offer); });
-    audit.SetReadingLayout({.route = scene_feed::ReadingLayout::Route::TAA_DX12, .pass = offer.shape,
+    audit.SetReadingLayout({.route = scene_feed::ReadingLayout::Route::TAA_DX12, .pass = pass,
         .depth = offer.depth.format,
         .same_grid = offer.depth.width == offer.motion.width && offer.depth.height == offer.motion.height,
         .offset = view.x || view.y});

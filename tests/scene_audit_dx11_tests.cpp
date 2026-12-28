@@ -255,6 +255,33 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
   }
   MotionAudit audit;
   AuditedMotion out;
+  if (!encoded && !with_camera) {
+    D3D11_TEXTURE2D_DESC desc{};
+    resources.inputs[3]->GetDesc(&desc);
+    ComPtr<ID3D11Texture2D> alternate;
+    ComPtr<ID3D11ShaderResourceView> alternate_view;
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &alternate))
+              && SUCCEEDED(device->CreateShaderResourceView(alternate.Get(), nullptr, &alternate_view)),
+          "alternating motion allocation");
+    context->CopyResource(alternate.Get(), resources.inputs[3].Get());
+    for (UINT n = 0; n <= 2 * policy::kMinAuditPairs + 2; ++n) {
+      if (n) {
+        std::swap(resources.inputs[3], alternate);
+        std::swap(fixture.srvs[3], alternate_view);
+        pass.inputs[3].id = internal::SurfaceId(resources.inputs[3].Get());
+        context->PSSetShaderResources(3, 1, fixture.srvs[3].GetAddressOf());
+        context->CSSetShaderResources(3, 1, fixture.srvs[3].GetAddressOf());
+      }
+      pass.frame.sequence = n + 1;
+      frame(n);
+      const bool proven = audit.Observe(context, pass, resources, &out);
+      Sample<uint32_t>(context, resources.inputs[1].Get(), 0, 0);
+      Check(proven == (n >= 2 * policy::kMinAuditPairs + 1), "alternating fields need their own evidence");
+      if (proven) Check(audit.Pairs() == policy::kMinAuditPairs && audit.BestRatio() < .1, "alternating motion proof");
+      check_state();
+    }
+    audit.Reset();
+  }
   for (UINT n = 0; n <= policy::kMinAuditPairs + 1; ++n) {
     pass.frame.sequence = n + 1;
     frame(n);

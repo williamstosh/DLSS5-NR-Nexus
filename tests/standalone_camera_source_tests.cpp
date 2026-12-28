@@ -1838,7 +1838,7 @@ void TestD12SubmittedVelocity() {
       // The tail was recorded and closed before the writer, then submitted after it.
       observe.ResetList(LIST + 1);
       D3D12_RESOURCE_BARRIER barrier{};
-      barrier.Transition = {reinterpret_cast<ID3D12Resource*>(RG), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+      barrier.Transition = {static_cast<ID3D12Resource*>(velocity.owner.get()), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                             D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
       if (fault == Fault::SPLIT) barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
       observe.DepthBarriers(TRANSITION, {&barrier, 1});
@@ -1902,7 +1902,15 @@ void TestD12SubmittedVelocity() {
           "unrelated lists and local viewports retain the current velocity grid and final state");
   }
   Check(velocity.owner.use_count() == references, "velocity identity does not pin the application image");
+  velocity.owner = hold(RG + 4);
+  const auto alternate = capture(Fault::NONE);
+  velocity.owner = picked.owner;
+  Check(alternate.key && alternate.key != picked.key && capture(Fault::NONE).key == picked.key,
+        "alternating velocity allocations retain distinct keys");
+  velocity.owner = alternate.owner;
+  Check(capture(Fault::NONE).key == alternate.key, "the second velocity allocation survives rotation");
   observe.RemoveResource(SOURCE.device, RG);
+  velocity.owner = picked.owner;
   velocity.format = DXGI_FORMAT_R16G16B16A16_SNORM;
   const auto reused = capture(Fault::NONE);
   Check(reused.owner == velocity.owner && reused.format == velocity.format,

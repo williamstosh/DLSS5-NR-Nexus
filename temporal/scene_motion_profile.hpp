@@ -6,6 +6,7 @@
 
 #include <dxgiformat.h>
 
+#include <array>
 #include <cstdint>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/engine_motion.h"
@@ -108,6 +109,108 @@ class LearnedMotion {
     saved_ = current_;
     reading_ = readings[best];
   }
+};
+
+// live.cpp keeps one proof per texture in ProofMemory. A rotating render
+// target can change on every frame, before even the first pair comes back.
+// Keep the same four texture slots during learning too. No image is retained.
+struct NoMotionData {};
+template <class Data = NoMotionData>
+class MotionAudits {
+ public:
+  struct Entry : Data {
+    family_policy::ProofMemory::Texture image;
+    uint64_t partner = 0, ticket = 0, last = 0;
+    family_policy::Audit audit;
+    LearnedMotion learned;
+    family_policy::Hypothesis readings[family_policy::kMaxHypotheses]{};
+    uint32_t count = 0;
+    bool paused = false;
+
+    bool Learning() const noexcept {
+      return audit.State() == family_policy::AuditState::eLearning || audit.FlipOpen();
+    }
+  };
+
+  auto& Entries() noexcept { return entries_; }
+  const Entry& Current() const noexcept { return entries_[active_]; }
+  Entry* Find(uint64_t ticket) noexcept {
+    for (auto& item : entries_) {
+      if (item.ticket == ticket && ticket) return &item;
+    }
+    return nullptr;
+  }
+
+  Entry& Select(uint64_t sequence, uint64_t key, uint64_t partner, uint32_t width, uint32_t height,
+                DXGI_FORMAT view, DXGI_FORMAT format, const ReadingLayout& layout, const MotionProfile& profile) noexcept {
+    const family_policy::ProofMemory::Texture image{key, width, height, view, layout.Signature(),
+                                                    motion_policy::OwnEncoding(profile.family)};
+    uint32_t index = 0;
+    for (uint32_t i = 0; i < entries_.size(); ++i) {
+      const auto& one = entries_[i];
+      if (one.ticket && one.image.key == key && one.partner == partner) {
+        index = i;
+        break;
+      }
+      if (one.last < entries_[index].last) index = i;
+    }
+    active_ = index;
+    auto& item = entries_[index];
+    const auto& was = item.image;
+    const bool same = was.key == key && item.partner == partner && was.width == width && was.height == height
+                      && was.format == view && was.own == image.own
+                      && family_policy::LayoutMemory::Follows(true, was.layout, image.layout);
+    if (!same) {
+      item = {};
+      item.image = image;
+      item.partner = partner;
+      item.ticket = ++serial_;
+      item.count = profile.Build(format, item.readings);
+      item.learned = suggestion;
+      item.learned.Start(profile, item.audit, format, item.count, item.readings, layout, view);
+    } else if (profile.family != motion_policy::Family::eNone && !item.audit.Hinted()
+               && item.audit.State() == family_policy::AuditState::eLearning) {
+      // Engine evidence can arrive after the first scene.
+      profile.Hint(&item.audit, format, item.count, item.readings, layout.upside_down);
+    }
+    item.last = sequence;
+    return item;
+  }
+
+  void Add(Entry& item, const family_policy::AuditPair& pair) noexcept {
+    const bool known = item.audit.FlipKnown();
+    const auto before = item.audit.Best();
+    item.learned.Add(item.audit, pair, item.count, item.readings);
+    if (item.audit.FlipKnown() && !item.audit.ByMovers() && (!known || item.audit.Best() != before)) {
+      suggestion = item.learned;
+    } else if ((known && !item.audit.FlipKnown()) || item.audit.State() == family_policy::AuditState::eRejected) {
+      suggestion = {};
+    }
+  }
+
+  // Seed the next candidate's adjacent pair even if this one is settled
+  // or at rest. One fixed watch phase always hits the same ping-pong slot.
+  struct Window {
+    bool seed, watch, rotating;
+  };
+  Window Probe(uint64_t sequence) const noexcept {
+    uint32_t active = 1;
+    bool seed = false;
+    for (const auto& item : entries_) {
+      if (&item == &Current() || !item.ticket || sequence - item.last >= entries_.size()) continue;
+      ++active;
+      seed |= item.Learning() && !item.paused;
+    }
+    const auto phase = sequence % family_policy::kWatchEveryFrames;
+    return {seed || phase < active, phase && phase <= active, active > 1};
+  }
+
+  LearnedMotion suggestion;
+
+ private:
+  std::array<Entry, 4> entries_{};
+  uint32_t active_ = 0;
+  uint64_t serial_ = 0;
 };
 
 }  // namespace renodx::addons::dlss5::scene_feed

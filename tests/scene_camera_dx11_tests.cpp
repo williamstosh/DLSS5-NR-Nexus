@@ -119,6 +119,7 @@ void CheckPhaseOnly() {
     SceneCameraEvidence e;
     for (uint32_t n = 0; n < 160; ++n) {
       f.Frame(n);
+      f.pass.inputs[2].id = 12 + (n & 1);
       f.resources.view.fill(std::byte{});
       e = f.history.Observe(f.pass, f.resources);
     }
