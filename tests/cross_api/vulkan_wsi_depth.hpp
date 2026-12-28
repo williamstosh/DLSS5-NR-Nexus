@@ -15,6 +15,15 @@ uint64_t next = 101;
 uint32_t copies = 0, restores = 0;
 bool ended = false, valid = true;
 VkResult submitted = VK_SUCCESS;
+void* private_key = &device_key;
+const auto private_cmd = reinterpret_cast<VkCommandBuffer>(&private_key);
+VkCommandPool private_pool{};
+VkBuffer mutable_plane{}, frozen_plane{};
+const auto app_fence = std::bit_cast<VkFence>(uint64_t{33});
+uint32_t extra = 0, markers = 0, modern = 0, grouped = 0;
+VkResult VKAPI_CALL LoaderData(VkDevice device, void* child) {
+  return device == device1 && child == private_cmd ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+}
 
 template <typename T>
 T Make() { return std::bit_cast<T>(++next); }
@@ -34,8 +43,27 @@ MOCK_CREATE(ImageView)
 MOCK_CREATE(RenderPass)
 MOCK_CREATE(Framebuffer)
 MOCK_CREATE(Buffer)
-MOCK_CREATE(CommandPool)
+MOCK_CREATE(Fence)
 #undef MOCK_CREATE
+VkResult VKAPI_CALL CreateCommandPool(VkDevice, const VkCommandPoolCreateInfo* info,
+                                     const VkAllocationCallbacks*, VkCommandPool* pool) {
+  *pool = Make<VkCommandPool>();
+  if (info->flags & VK_COMMAND_POOL_CREATE_TRANSIENT_BIT) private_pool = *pool;
+  return VK_SUCCESS;
+}
+void VKAPI_CALL DestroyFence(VkDevice, VkFence, const VkAllocationCallbacks*) {}
+VkResult VKAPI_CALL ResetFences(VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; }
+bool retire_jobs = true;
+VkResult VKAPI_CALL GetFenceStatus(VkDevice, VkFence) { return retire_jobs ? VK_SUCCESS : VK_NOT_READY; }
+VkResult VKAPI_CALL ResetCommandPool(VkDevice, VkCommandPool, VkCommandPoolResetFlags) { return VK_SUCCESS; }
+VkResult VKAPI_CALL EndCommandBuffer(VkCommandBuffer) { return VK_SUCCESS; }
+void VKAPI_CALL CmdSetEvent(VkCommandBuffer, VkEvent, VkPipelineStageFlags) {}
+void VKAPI_CALL CmdCopyBuffer(VkCommandBuffer command, VkBuffer from, VkBuffer to, uint32_t count, const VkBufferCopy* regions) {
+  valid &= command == private_cmd && from != to && count == 1 && regions->size == 1920 * 1080 * 4;
+  mutable_plane = from;
+  frozen_plane = to;
+  ++extra;
+}
 void VKAPI_CALL DestroyCommandPool(VkDevice, VkCommandPool, const VkAllocationCallbacks*) {}
 void VKAPI_CALL DestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) {}
 void VKAPI_CALL GetPhysicalDeviceMemoryProperties(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* p) {
@@ -51,8 +79,8 @@ VkResult VKAPI_CALL AllocateMemory(VkDevice, const VkMemoryAllocateInfo*, const 
 }
 void VKAPI_CALL FreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {}
 VkResult VKAPI_CALL BindBufferMemory(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) { return VK_SUCCESS; }
-VkResult VKAPI_CALL AllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* out) {
-  *out = cmd;
+VkResult VKAPI_CALL AllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* out) {
+  *out = info->commandPool == private_pool ? private_cmd : cmd;
   return VK_SUCCESS;
 }
 VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; }
@@ -62,6 +90,7 @@ void VKAPI_CALL CmdDraw(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t)
 void VKAPI_CALL CmdEndRenderPass(VkCommandBuffer) { ended = true; }
 void VKAPI_CALL CmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
     uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t count, const VkImageMemoryBarrier* image) {
+  if (!count && !image) return;
   valid &= ended && count == 1 && image->subresourceRange.aspectMask == joint;
   if (image->oldLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && image->newLayout == layout) ++restores;
 }
@@ -71,8 +100,30 @@ void VKAPI_CALL CmdCopyImageToBuffer(VkCommandBuffer, VkImage, VkImageLayout sou
       && region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && region->bufferRowLength == 1920;
   ++copies;
 }
-VkResult VKAPI_CALL QueueSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) { return submitted; }
-VkResult VKAPI_CALL QueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2*, VkFence) { return submitted; }
+VkResult VKAPI_CALL QueueSubmit(VkQueue, uint32_t count, const VkSubmitInfo* info, VkFence fence) {
+  if (!count) {
+    valid &= !info && fence && fence != app_fence;
+    ++markers;
+  } else if (info->commandBufferCount == 2) {
+    valid &= info->pCommandBuffers[0] == cmd && info->pCommandBuffers[1] == private_cmd && fence;
+    if (info->pNext) {
+      const auto* prefix = static_cast<const VkTimelineSemaphoreSubmitInfo*>(info->pNext);
+      const auto* group = static_cast<const VkDeviceGroupSubmitInfo*>(prefix->pNext);
+      valid &= fence == app_fence && group->commandBufferCount == 2
+          && group->pCommandBufferDeviceMasks[0] == 1 && group->pCommandBufferDeviceMasks[1] == 1;
+      ++grouped;
+    }
+  }
+  return submitted;
+}
+VkResult VKAPI_CALL QueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2* info, VkFence fence) {
+  if (info->commandBufferInfoCount == 2) {
+    valid &= info->pCommandBufferInfos[0].commandBuffer == cmd && info->pCommandBufferInfos[1].commandBuffer == private_cmd
+        && info->pCommandBufferInfos[1].deviceMask == 1 && fence && fence != app_fence;
+    ++modern;
+  }
+  return submitted;
+}
 
 PFN_vkVoidFunction Resolve(const char* name) {
 #define ENTRY_MOCK(fn) if (!std::strcmp(name, "vk" #fn)) return std::bit_cast<PFN_vkVoidFunction>(&fn)
@@ -83,6 +134,14 @@ PFN_vkVoidFunction Resolve(const char* name) {
   ENTRY_MOCK(CreateRenderPass);
   ENTRY_MOCK(CreateFramebuffer);
   ENTRY_MOCK(CreateBuffer);
+  ENTRY_MOCK(CreateFence);
+  ENTRY_MOCK(ResetFences);
+  ENTRY_MOCK(GetFenceStatus);
+  ENTRY_MOCK(DestroyFence);
+  ENTRY_MOCK(ResetCommandPool);
+  ENTRY_MOCK(EndCommandBuffer);
+  ENTRY_MOCK(CmdCopyBuffer);
+  ENTRY_MOCK(CmdSetEvent);
   ENTRY_MOCK(CreateCommandPool);
   ENTRY_MOCK(DestroyCommandPool);
   ENTRY_MOCK(DestroyBuffer);
@@ -153,7 +212,8 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     const VkSubmitInfo info{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command};
     Check(DEPTH_D(QueueSubmit)(target, 1, &info, VK_NULL_HANDLE) == submitted, "forward Vulkan submit result");
   };
-  const auto record = [&](VkCommandBufferUsageFlags flags = 0) {
+  enum class Route { NORMAL, GROUP, MODERN, EARLY };
+  const auto record = [&](VkCommandBufferUsageFlags flags = 0, Route route = Route::NORMAL, VkPipelineStageFlags2 signal = 0) {
     uint32_t index = 0;
     DEPTH_D(AcquireNextImageKHR)(device1, chain, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &index);
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
@@ -164,7 +224,27 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
     for (unsigned i = 0; i < 128; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
     DEPTH_D(CmdEndRenderPass)(command);
-    execute(queue1);
+    if (route == Route::EARLY) DEPTH_D(CmdSetEvent)(command, Make<VkEvent>(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    if (route == Route::GROUP) {
+      constexpr uint32_t mask = 1;
+      const VkDeviceGroupSubmitInfo group{.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
+          .commandBufferCount = 1, .pCommandBufferDeviceMasks = &mask};
+      const VkTimelineSemaphoreSubmitInfo prefix{.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .pNext = &group};
+      const VkSubmitInfo info{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &prefix,
+          .commandBufferCount = 1, .pCommandBuffers = &command};
+      Check(DEPTH_D(QueueSubmit)(queue1, 1, &info, app_fence) == submitted && group.commandBufferCount == 1
+                && prefix.pNext == &group && info.commandBufferCount == 1, "application submit structures remain unchanged");
+    } else if (route == Route::MODERN) {
+      const VkCommandBufferSubmitInfo entry{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+          .commandBuffer = command, .deviceMask = 1};
+      const VkSemaphoreSubmitInfo done{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = Make<VkSemaphore>(), .stageMask = signal};
+      const VkSubmitInfo2 info{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1,
+          .pCommandBufferInfos = &entry, .signalSemaphoreInfoCount = signal ? 1u : 0u, .pSignalSemaphoreInfos = signal ? &done : nullptr};
+      Check(DEPTH_D(QueueSubmit2)(queue1, 1, &info, VK_NULL_HANDLE) == submitted && done.stageMask == signal, "submit2 seal");
+    } else {
+      execute(queue1);
+    }
   };
   Check(!seal().lease, "arm only");
   record();
@@ -210,14 +290,60 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   };
   record(VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
   release_snapshot(seal());
+  Check(!extra && !markers, "ordinary single-queue submissions stay untouched");
   for (const auto family : {1u, 2u}) {
     select_family(family);
     const auto before = copies;
-    record();
-    Check(!seal().lease && copies == before, "a reusable cross-queue destination is not exposed to a later reader");
+    const auto seals = extra;
+    record(VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+    Check(!seal().lease && copies == before, "concurrent mutable writes are never injected");
     record(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
     release_snapshot(seal());
+    Check(extra == seals, "one-time recording has no extra copy");
+    record(0, Route::GROUP);
+    const auto snapshot = seal();
+    execute(peer);
+    Check(snapshot.buffer == std::bit_cast<uint64_t>(frozen_plane)
+              && snapshot.buffer != std::bit_cast<uint64_t>(mutable_plane) && extra == seals + 1,
+          "post-claim foreign replay can only update the recording's scratch");
+    release_snapshot(snapshot);
+    record(0, Route::MODERN);
+    release_snapshot(seal());
+    record(0, Route::EARLY);
+    Check(!seal().lease && extra == seals + 2, "early in-command completion does not publish mutable data");
+    submitted = VK_ERROR_OUT_OF_HOST_MEMORY;
+    record();
+    Check(!seal().lease, "failed augmented submit is not retried or published");
+    submitted = VK_SUCCESS;
   }
+  Check(valid && modern == 2 && grouped == 2 && markers == 2, "preserved group prefix, command masks and caller fences");
+  record(0, Route::MODERN, VK_PIPELINE_STAGE_2_COPY_BIT);
+  release_snapshot(seal());
+  record(0, Route::MODERN, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+  release_snapshot(seal());
+  record(0, Route::MODERN, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+  Check(!seal().lease && modern == 4 && valid, "only signals covering the mutable read permit a seal");
+  // Leave one scratch and one sealed snapshot beside six direct reader leases.
+  std::array<wsi::DepthRequest, 6> busy{};
+  for (auto& reader : busy) {
+    record(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    reader = seal();
+    Check(reader.lease != 0, "hold direct reader lease");
+  }
+  record();
+  const auto sealed = seal();
+  Check(sealed.lease && sealed.buffer == std::bit_cast<uint64_t>(frozen_plane), "last two slots used by the seal job");
+  retire_jobs = false;
+  record(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+  Check(!seal().lease, "pending job and leased outputs cannot be recycled");
+  retire_jobs = true;
+  record(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+  const auto direct = seal();
+  Check(direct.lease && direct.buffer == std::bit_cast<uint64_t>(mutable_plane) && direct.buffer != sealed.buffer,
+        "direct capture reclaims only the completed scratch when the pool is full");
+  release_snapshot(direct);
+  release_snapshot(sealed);
+  for (const auto& reader : busy) release_snapshot(reader);
   select_family(2, VK_COMMAND_POOL_CREATE_PROTECTED_BIT);
   const auto before_protected = copies;
   record(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);

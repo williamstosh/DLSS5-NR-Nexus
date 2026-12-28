@@ -67,7 +67,11 @@ struct Swapchain {
   X(CmdBeginRenderPass, BeginPass) X(CmdBeginRenderPass2, BeginPass) X(CmdBeginRenderPass2KHR, BeginPass) \
   X(CmdEndRenderPass, EndPass) X(CmdEndRenderPass2, EndPass) X(CmdEndRenderPass2KHR, EndPass) \
   X(CmdDraw, Draw) X(CmdDrawIndexed, Draw) X(CmdDrawIndirect, Indirect) X(CmdDrawIndexedIndirect, Indirect) \
-  X(QueueSubmit, Submitted) X(QueueSubmit2, Submitted) X(QueueSubmit2KHR, Submitted)
+  X(CmdSetEvent, EarlySignal) X(CmdSetEvent2, EarlySignal) X(CmdSetEvent2KHR, EarlySignal) \
+  X(CmdResetEvent, EarlySignal) X(CmdResetEvent2, EarlySignal) X(CmdResetEvent2KHR, EarlySignal) \
+  X(CmdWriteTimestamp, EarlySignal) X(CmdWriteTimestamp2, EarlySignal) X(CmdWriteTimestamp2KHR, EarlySignal) \
+  X(CmdEndQuery, EarlySignal) X(CmdEndQueryIndexedEXT, EarlySignal) X(CmdExecuteCommands, EarlySignal) \
+  X(QueueSubmit, Submit) X(QueueSubmit2, Submit) X(QueueSubmit2KHR, Submit)
 
 struct DepthDispatch {
 #define NR_DEPTH_MEMBER(fn, event) PFN_vk##fn fn{};
@@ -156,11 +160,15 @@ template <auto Entry, auto Event, typename R, typename T, typename... Args>
 struct DepthHook<R(VKAPI_PTR*)(T, Args...), Entry, Event> {
   static R VKAPI_CALL Invoke(T object, Args... args) {
     auto& device = DepthDevice(object);
-    const auto after = [&] {
+    [[maybe_unused]] const auto after = [&] {
       if (!device.depth.attached.load(std::memory_order_acquire)) return;
-      try { Event(device.depth, object, args...); } catch (...) {}
+      if constexpr (!std::is_same_v<T, VkQueue>) {
+        try { Event(device.depth, object, args...); } catch (...) {}
+      }
     };
-    if constexpr (std::is_void_v<R>) {
+    if constexpr (std::is_same_v<T, VkQueue>) {
+      return device.depth.Submit(object, args..., device.dispatch.*Entry);
+    } else if constexpr (std::is_void_v<R>) {
       (device.dispatch.*Entry)(object, args...);
       after();
     } else {

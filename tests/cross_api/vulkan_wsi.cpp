@@ -216,6 +216,9 @@ void Exercise(HMODULE module, bool mock_window) {
     VkLayerDeviceLink next{&device_tail, NextInstance, NextDevice};
     VkLayerDeviceCreateInfo dl{.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, .function = VK_LAYER_LINK_INFO};
     dl.u.pLayerInfo = &next;
+    VkLayerDeviceCreateInfo child{.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, .function = VK_LOADER_DATA_CALLBACK};
+    child.u.pfnSetDeviceLoaderData = depth_mock::LoaderData;
+    dl.pNext = &child;
     constexpr float priorities[]{1.f, 1.f};
     const VkDeviceQueueCreateInfo families[]{
         {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = priorities},

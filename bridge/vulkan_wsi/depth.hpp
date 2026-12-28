@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <tuple>
 #include <utility>
 
 namespace renodx::addons::dlss5::bridge::vulkan_wsi {
@@ -47,7 +48,7 @@ class DepthSource {
   };
   struct Observation {
     scene::AttachmentDepthUse use;
-    std::shared_ptr<Plane> plane;
+    std::shared_ptr<Plane> plane, scratch;
     VkFormat format{};
     uint32_t pitch = 0, draws = 0;
     bool reversed = false;
@@ -58,7 +59,7 @@ class DepthSource {
   };
   struct Recording {
     VkCommandPool pool{};
-    bool foreign_replay = false;
+    bool foreign_replay = false, simultaneous = false, early_signal = false;
     Pass pass{};
     std::vector<std::shared_ptr<Batch>> batches;
   };
@@ -103,10 +104,18 @@ class DepthSource {
     for (const auto& p : planes_) {
       if (p && p.use_count() == 1 && !p->lease && p->bytes >= bytes) return p;
     }
-    auto slot = std::ranges::find_if(planes_, [](const auto& p) {
+    const auto available = [](const auto& p) {
       return !p || (p.use_count() == 1 && !p->lease);
-    });
-    if (slot == planes_.end() || !memory_) return {};
+    };
+    auto slot = std::ranges::find_if(planes_, available);
+    if (slot == planes_.end()) {
+      // Direct snapshots can outlive the last submission that collected seal jobs.
+      CollectJobs();
+      slot = std::ranges::find_if(planes_, available);
+      if (slot == planes_.end()) return {};
+      if (*slot && (*slot)->bytes >= bytes) return *slot;
+    }
+    if (!memory_) return {};
     if (!*slot) *slot = std::make_shared<Plane>();
     auto& p = **slot;
     Free(p);
@@ -171,7 +180,10 @@ class DepthSource {
             0, 0, nullptr, 1, &data, 1, &image);
   }
 
+#include "depth_seal.hpp"
+
   void Stop() {
+    need_seal_.store(false, std::memory_order_release);
     active_.store(false, std::memory_order_release);
     target_ = queue_ = 0;
     acquisitions_.clear();
@@ -186,6 +198,11 @@ class DepthSource {
     device_ = device;
     physical_ = physical;
     gdpa_ = proc;
+    for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node; node = node->pNext) {
+      if (node->sType != VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) continue;
+      const auto* data = reinterpret_cast<const VkLayerDeviceCreateInfo*>(node);
+      if (data->function == VK_LOADER_DATA_CALLBACK) set_loader_data_ = data->u.pfnSetDeviceLoaderData;
+    }
     // Reuse can span recordings from different families, even if a
     // foreign submission was rejected as input for the current output.
     try {
@@ -202,6 +219,7 @@ class DepthSource {
   }
 
   void Destroy() {
+    for (auto& job : jobs_) ReleaseJob(job);
     for (const auto& plane : planes_) if (plane) Free(*plane);
   }
 
@@ -216,6 +234,7 @@ class DepthSource {
     std::lock_guard lock(mutex_);
     for (uint32_t i = 0; i < info.swapchainCount; ++i)
       acquisitions_.erase({std::bit_cast<uint64_t>(info.pSwapchains[i]), info.pImageIndices[i]});
+    if (acquisitions_.empty()) need_seal_.store(false, std::memory_order_release);
   }
 
   void Retire(uint64_t chain) {
@@ -238,6 +257,7 @@ class DepthSource {
     }
     if (!attached.load() || request.action != DepthRequest::Action::SEAL || !request.chain || !request.queue) return false;
     auto frame = acquisitions_.extract({request.chain, request.index});
+    if (acquisitions_.empty()) need_seal_.store(false, std::memory_order_release);
     if (!request.needed || !request.width || !request.height) {
       if (request.chain == target_) Stop();
       return false;
@@ -381,7 +401,8 @@ class DepthSource {
       const auto family = families_by_pool_.at(recording.pool);
       recording = Recording{.pool = recording.pool,
           .foreign_replay = !(info->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
-              && std::ranges::find(multi_queue_, family) != multi_queue_.end()};
+              && std::ranges::find(multi_queue_, family) != multi_queue_.end(),
+          .simultaneous = (info->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0};
     }
   }
 
@@ -474,15 +495,42 @@ class DepthSource {
     }
     auto& observed = batches.back()->uses.emplace_back(Observation{.use = pass.use, .format = pass.format,
         .draws = copy.draws, .reversed = copy.reversed.value_or(false)});
-    // Same-queue executions, including simultaneous-use recordings, are
-    // ordered by the destination barrier. Do not expose a mutable cross-queue buffer.
-    if (copy.wanted && copy.reversed && !recording.foreign_replay) Snapshot(command, pass, observed);
+    if (!copy.wanted || !copy.reversed) return;
+    if (!recording.foreign_replay) return Snapshot(command, pass, observed);
+    if (recording.simultaneous || !set_loader_data_) return;
+    CollectJobs();
+    Snapshot(command, pass, observed);
+    observed.scratch = std::move(observed.plane);
+    if (observed.scratch) {
+      recording.early_signal = false;
+      need_seal_.store(true, std::memory_order_release);
+    }
   }
 
-  template <typename Submit>
-  void Submitted(VkQueue queue, uint32_t count, const Submit* submits, VkFence) {
-    if (!active_.load(std::memory_order_acquire)) return;
+  template <typename... Args>
+  void EarlySignal(VkCommandBuffer command, Args...) {
+    if (!need_seal_.load(std::memory_order_acquire)) return;
     std::lock_guard lock(mutex_);
+    const auto it = recordings_.find(command);
+    if (it != recordings_.end() && it->second->foreign_replay && !it->second->batches.empty())
+      it->second->early_signal = true;
+  }
+
+  template <typename Info, typename Next>
+  VkResult Submit(VkQueue queue, uint32_t count, const Info* submits, VkFence fence, Next next) {
+    if (count && need_seal_.load(std::memory_order_acquire)) return Forward(queue, count, submits, fence, next);
+    const auto result = next(queue, count, submits, fence);
+    if (result == VK_SUCCESS && active_.load(std::memory_order_acquire)) {
+      try {
+        std::lock_guard lock(mutex_);
+        SubmittedLocked(queue, count, submits, nullptr, {});
+      } catch (...) {}
+    }
+    return result;
+  }
+
+  template <typename Info>
+  void SubmittedLocked(VkQueue queue, uint32_t count, const Info* submits, const SealJob* job, const Choice& choice) {
     if (acquisitions_.empty()) return;
     const auto command = [&](VkCommandBuffer cmd) {
       const auto record = recordings_.find(cmd);
@@ -490,6 +538,10 @@ class DepthSource {
       for (const auto& batch : record->second->batches) {
         // An actual replay on another queue invalidates the earlier write.
         batch->submitted = ++serial_;
+        if (record->second->foreign_replay) {
+          for (auto& use : batch->uses) use.plane.reset();
+          if (job && choice.batch == batch) batch->uses[choice.use].plane = job->output;
+        }
         if (reinterpret_cast<uintptr_t>(queue) != queue_) continue;
         for (auto& [_, frame] : acquisitions_) {
           if (frame.serial == batch->frame) frame.submitted.emplace_back(batch->submitted, batch);
