@@ -418,8 +418,10 @@ int wmain(int argc, wchar_t** argv) try {
   Check(!frontend_packet.HasCurrentFrontend(), "frontend retired while a packet still exists");
   frontend_lease = std::make_shared<GuideFrontend>(7, 3);
   Check(!frontend_packet.HasCurrentFrontend(), "recycled handle and generation cannot revive an old packet");
-  if (argc != 1 && (argc != 4 || std::wstring_view(argv[1]) != L"--resolved-depth")) {
-    std::cerr << "usage: temporal_guide_submission_tests [--resolved-depth <companion.dll> <guides.cso>]\n";
+  const bool nvof_case = argc == 5 && std::wstring_view(argv[1]) == L"--nvof-supplement";
+  if (!nvof_case && argc != 1 && (argc != 4 || std::wstring_view(argv[1]) != L"--resolved-depth")) {
+    std::cerr << "usage: temporal_guide_submission_tests [--resolved-depth <companion.dll> <guides.cso>"
+                 " | --nvof-supplement <companion.dll> <guides.cso> <nvof.cso>]\n";
     return 2;
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -432,8 +434,8 @@ int wmain(int argc, wchar_t** argv) try {
     debug->EnableDebugLayer();
   }
   if (argc == 1) CheckCompletedSourceRetirement();
-  if (argc == 4) {
-    d3d12_test::Gpu gpu;
+  if (argc == 4 || nvof_case) {
+    d3d12_test::Gpu gpu(nvof_case);
     std::ifstream shader_file(std::filesystem::path(argv[3]), std::ios::binary);
     const std::vector<uint8_t> shader((std::istreambuf_iterator<char>(shader_file)), {});
     Check(!shader.empty(), "read production guide shader");
@@ -450,6 +452,74 @@ int wmain(int argc, wchar_t** argv) try {
     const auto coverage = reinterpret_cast<backend::ReadDepthCoverageDx12Fn>(
         GetProcAddress(module.get(), "NexusTemporalReadDepthCoverageDx12"));
     Check(create && destroy && legacy && resolved && coverage, "require legacy and resolved companion exports");
+    if (nvof_case) {
+      std::ifstream nvof_file(std::filesystem::path(argv[4]), std::ios::binary);
+      const std::vector<uint8_t> flow((std::istreambuf_iterator<char>(nvof_file)), {});
+      auto api = std::make_shared<backend::client::Module>();
+      api->create = create;
+      api->record_shared_guides = resolved;
+      api->commit = reinterpret_cast<backend::CommitDx12Fn>(GetProcAddress(module.get(), "NexusTemporalCommitDx12"));
+      api->stage_nvof_tuned = reinterpret_cast<backend::StageNvofTunedDx12Fn>(
+          GetProcAddress(module.get(), "NexusTemporalStageNvofTunedDx12"));
+      api->discard_nvof = reinterpret_cast<backend::DiscardNvofDx12Fn>(
+          GetProcAddress(module.get(), "NexusTemporalDiscardNvofDx12"));
+      api->destroy = destroy;
+      Check(!flow.empty() && api->stage_nvof_tuned && api->discard_nvof && api->commit, "require production NVOF support");
+      const auto saved = std::exchange(backend::client::modules.current, api);
+      auto color = gpu.Texture(640, 360);
+      auto motion = gpu.Texture(640, 360, DXGI_FORMAT_R16G16_FLOAT);
+      auto depth = gpu.Texture(640, 360, DXGI_FORMAT_R32_FLOAT);
+      gpu.Write(color.Get(), 0x77);
+      gpu.Write(motion.Get(), 0x34);
+      gpu.Write(depth.Get(), 0);
+      constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      gpu.Transition(motion.Get(), D3D12_RESOURCE_STATE_COMMON, read);
+      gpu.Transition(depth.Get(), D3D12_RESOURCE_STATE_COMMON, read);
+      gpu.Submit();
+      GuideSubmission producer;
+      backend::client::Delivery delivered;
+      const GuideSubmission::NativeStates states;
+      const auto send = [&](uint64_t sequence, bool m, bool d, bool reset = false) {
+        backend::FrameDx12 frame{.color = color.Get(), .source_generation = 7, .source_sequence = sequence,
+            .reset = reset, .native_motion = m ? motion.Get() : nullptr, .native_depth = d ? depth.Get() : nullptr};
+        const backend::NvofOptionDx12 stage{.shader = {.data = flow.data(), .size = flow.size()}};
+        GuideSubmission::ReadPoint point;
+        const bool late = delivered.HasGuides(7, sequence);
+        Check(producer.Submit(gpu.queue.Get(), frame, {.data = shader.data(), .size = shader.size()}, &delivered,
+                  nullptr, 0, nullptr, m ? backend::NvofOptionDx12{} : stage, nullptr, nullptr, {}, nullptr, &point,
+                  false, false, backend::DepthPolicy::FIXED_PLANE, false, false, late, late ? &states : nullptr)
+                  && point && delivered.HasGuides(7, sequence),
+              late ? "submit late native motion on the NVOF frame" :
+              !m ? "submit early depth and start NVOF" : "submit ordinary native motion and depth");
+        Wait(point);
+      };
+      send(1, true, true);
+      send(2, true, true);
+      Check(delivered.HasSuppliedGuides(7, 2), "prime two continuous native frames");
+      send(3, false, true);
+      Check(delivered.SuppliedDepth() && (delivered.nvof.result == backend::Result::WARMING
+                || delivered.nvof.result == backend::Result::READY), "enter real NVOF on the depth-only turn");
+      const auto early = delivered;
+      send(3, true, false);
+      Check(delivered.HasSuppliedGuides(7, 3) && delivered.guides.depth == early.guides.depth
+                && delivered.guides.dispatched_sources == early.guides.dispatched_sources
+                && delivered.fence == early.fence && delivered.value > early.value,
+            "late SDK motion survives NVOF startup without redoing the source");
+      auto transfer = gpu.CreateTextureTransfer(delivered.guides.motion);
+      gpu.Transition(delivered.guides.motion, read, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(delivered.guides.motion, transfer);
+      gpu.Transition(delivered.guides.motion, D3D12_RESOURCE_STATE_COPY_SOURCE, read);
+      gpu.Submit();
+      const auto pixels = gpu.ReadTexture(transfer);
+      Check(pixels[0] == 0x34 && pixels[1] == 0x34, "the normalized GPU field contains the late game vector");
+      send(4, true, true);
+      Check(delivered.HasSuppliedGuides(7, 4), "native motion survives NVOF shutdown");
+      send(5, true, true, true);
+      Check(!delivered.SuppliedMotion() && delivered.SuppliedDepth(), "a real game reset still invalidates motion");
+      backend::client::modules.current = saved;
+      std::cout << "PASS NATIVE_GPU NVOF startup, same-frame native completion and continuous native recovery\n";
+      return 0;
+    }
 
     constexpr uint32_t WIDTH = 256, HEIGHT = 128, LEFT = 3, TOP = 5, ROI_WIDTH = 222, ROI_HEIGHT = 111;
     constexpr auto FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;

@@ -563,7 +563,7 @@ struct Context {
   std::optional<std::array<float, 2>> previous_jitter;
   // A late field uses the original S-1 phase, not S's own raster phase.
   std::optional<std::array<float, 2>> prior_jitter;
-  bool previous_reset = false, previous_native_depth = false;
+  bool previous_source_reset = false, previous_native_depth = false;
   MotionSourceDx12 previous_motion_source = MotionSourceDx12::UNAVAILABLE;
   struct Supplement {
     uint32_t slot = RING_SIZE;
@@ -1122,7 +1122,7 @@ struct Context {
       if (!allow_estimation && !previous_native_only) return Result::UNSUPPORTED;
       const auto& receipt = receipts[previous_slot];
       if (receipt.source_generation != generation || receipt.source_sequence != sequence) return Result::INVALID_INPUT;
-      if (previous_reset || input.reset || (input.motion_includes_jitter && !prior_jitter)
+      if (previous_source_reset || input.reset || (input.motion_includes_jitter && !prior_jitter)
           || (receipt.motion_ready && previous_motion_source == MotionSourceDx12::NATIVE)) native_motion = nullptr;
       if (previous_native_depth || !normalize_native_depth) native_depth = nullptr;
       if (!native_motion && !native_depth) {
@@ -1228,11 +1228,14 @@ struct Context {
     if (!amd_requested && amd_preparation != nullptr && amd_preparation->complete.load(std::memory_order_acquire)) {
       amd_preparation.reset();
     }
-    const bool reset = same_source ? previous_reset : input.reset || generation != input.source_generation || sequence == 0
-                       || input.source_sequence != sequence + 1 || (allow_estimation && nvof_was_used != use_nvof)
-                       || ((plane_ready || depth_policy.has_value()) && (visible != previous_visible || input.color_space != previous_color_space));
+    // Starting or stopping optical flow resets the estimator and camera,
+    // but does not break a game's continuous S-1 -> S sampling history.
+    const bool source_reset = same_source ? previous_source_reset
+        : input.reset || generation != input.source_generation || sequence == 0 || input.source_sequence != sequence + 1
+          || ((plane_ready || depth_policy.has_value()) && (visible != previous_visible || input.color_space != previous_color_space));
+    const bool reset = source_reset || (!same_source && allow_estimation && nvof_was_used != use_nvof);
     const auto& phase = same_source ? prior_jitter : previous_jitter;
-    const bool native_ready = !reset && (!input.motion_includes_jitter || phase.has_value());
+    const bool native_ready = !source_reset && (!input.motion_includes_jitter || phase.has_value());
     const std::array<float, 2> jitter_delta{
         (native_ready && input.motion_includes_jitter ? input.native_jitter_u - (*phase)[0] : 0.f),
         (native_ready && input.motion_includes_jitter ? input.native_jitter_v - (*phase)[1] : 0.f)};
@@ -1607,7 +1610,7 @@ struct Context {
       previous_camera_transfer = transfer_function;
     }
     prior_jitter = previous_jitter;
-    previous_reset = reset;
+    previous_source_reset = source_reset;
     previous_native_depth = native_depth_ready;
     previous_jitter = (jitter_known ? std::optional(std::array{input.native_jitter_u, input.native_jitter_v}) : std::nullopt);
     generation = input.source_generation;

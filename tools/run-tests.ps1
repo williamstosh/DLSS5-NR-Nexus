@@ -32,6 +32,7 @@ param(
     [string]$NativeNgxRuntimePath = $(if ($env:NR_NEXUS_NGX_RUNTIME_DIR) { Join-Path $env:NR_NEXUS_NGX_RUNTIME_DIR 'nvngx_dlssnr.dll' }),
     [string]$NativeNgxSrRuntimePath,
     [ValidateNotNullOrEmpty()][string]$TemporalCompanionPath,
+    [switch]$NvofSupplement,
     [ValidateNotNullOrEmpty()][string]$NativeNgxVideoRuntimePath,
     [ValidateNotNullOrEmpty()][string]$NativeFfxSrRuntimePath,
     [ValidateNotNullOrEmpty()][string]$NativeXessSrRuntimePath,
@@ -65,12 +66,18 @@ $vulkanEstimator = $Suite -contains 'scene-vulkan-estimator'
 if ($vulkanEstimator -and !$BuildOnly -and !$SoftwareOnly -and !$TemporalCompanionPath) {
     throw 'scene-vulkan-estimator requires the matching -TemporalCompanionPath and -ShaderIncludeDirectory.'
 }
+if ($NvofSupplement -and ($Suite -notcontains 'temporal-submission' -or $SoftwareOnly -or (!$BuildOnly -and !$TemporalCompanionPath))) {
+    throw '-NvofSupplement requires temporal-submission, a native NVIDIA GPU and the matching -TemporalCompanionPath.'
+}
 if ($TemporalCompanionPath) {
     if ($Suite -notcontains 'temporal-submission' -and !$vulkanGuideReturn -and !$vulkanEstimator) {
         throw '-TemporalCompanionPath requires temporal-submission, scene-vulkan-estimator or Vulkan present-guide-return-failure.'
     }
     $TemporalCompanionPath = (Resolve-Path -LiteralPath $TemporalCompanionPath).Path
     $temporalGuidesShader = (Resolve-Path -LiteralPath (Join-Path $ShaderIncludeDirectory 'embed/temporal_guides.cso')).Path
+    if ($NvofSupplement) {
+        $nvofShader = (Resolve-Path -LiteralPath (Join-Path $ShaderIncludeDirectory 'embed/temporal_nvof.cso')).Path
+    }
     if ((Split-Path $TemporalCompanionPath -Leaf) -ne 'nexus-temporal.dll' -or
         -not (Test-Path -LiteralPath $TemporalCompanionPath -PathType Leaf) -or
         -not (Test-Path -LiteralPath $temporalGuidesShader -PathType Leaf)) {
@@ -665,6 +672,7 @@ foreach ($item in $Suite) {
     if ($item -in $vulkanSceneSuites) { $inputPaths += $exe }
     if ($TemporalCompanionPath -and ($item -in 'temporal-submission','scene-vulkan-estimator' -or ($item -eq 'vulkan-control-mask' -and $vulkanGuideReturn))) {
         $inputPaths += @($TemporalCompanionPath, $temporalGuidesShader)
+        if ($item -eq 'temporal-submission' -and $NvofSupplement) { $inputPaths += $nvofShader }
     }
     if ($item -in @('standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12')) { $inputPaths += $vfgFfxLibraries }
     if ($item -eq 'foveated-nr' -or ($item -eq 'fg-native' -and $foveatedNrNative)) {
@@ -1161,6 +1169,14 @@ foreach ($item in $Suite) {
         } elseif ($item -eq 'temporal-submission' -and $TemporalCompanionPath) {
             Invoke-TestProcess $exe $directory 'test'
             Invoke-TestProcess $exe $directory 'resolved-depth' @('--resolved-depth', $TemporalCompanionPath, $temporalGuidesShader)
+            if ($NvofSupplement) {
+                $inputs = @($TemporalCompanionPath, $temporalGuidesShader, $nvofShader) | ForEach-Object { '"' + $_ + '"' }
+                Invoke-TestProcess $exe $directory 'nvof-supplement' (@('--nvof-supplement') + $inputs)
+                $lines = Get-Content -LiteralPath "$directory/nvof-supplement.stdout.log"
+                if (@($lines -ceq 'PASS NATIVE_GPU NVOF startup, same-frame native completion and continuous native recovery').Count -ne 1) {
+                    throw 'Missing or ambiguous NVOF supplement receipt.'
+                }
+            }
         } elseif ($item -eq 'temporal-opti-ffx') {
             Invoke-TestProcess $exe $directory 'test' @($providerFixture)
         } elseif ($item -eq 'foveated-nr') {
@@ -1275,6 +1291,7 @@ foreach ($item in $Suite) {
             'temporal-submission' {
                 'test'
                 if ($TemporalCompanionPath) { 'resolved-depth' }
+                if ($NvofSupplement) { 'nvof-supplement' }
             }
             'scene-vulkan-estimator' { $vulkanEstimatorCases.Keys }
             'bridge-motion' { $bridgeCases }
