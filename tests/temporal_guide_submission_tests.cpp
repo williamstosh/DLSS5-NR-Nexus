@@ -707,6 +707,9 @@ int wmain(int argc, wchar_t** argv) try {
       auto api = std::make_shared<backend::client::Module>();
       api->create = create;
       api->record_shared_guides = resolved;
+      api->record_scene_guides = reinterpret_cast<backend::RecordSceneGuidesDx12Fn>(
+          GetProcAddress(module.get(), "NexusTemporalRecordSceneGuidesDx12"));
+      Check(api->record_scene_guides != nullptr, "require the scene companion for NVOF recovery");
       api->commit = reinterpret_cast<backend::CommitDx12Fn>(GetProcAddress(module.get(), "NexusTemporalCommitDx12"));
       api->stage_nvof_tuned = reinterpret_cast<backend::StageNvofTunedDx12Fn>(
           GetProcAddress(module.get(), "NexusTemporalStageNvofTunedDx12"));
@@ -728,7 +731,8 @@ int wmain(int argc, wchar_t** argv) try {
       GuideSubmission producer;
       backend::client::Delivery delivered;
       const GuideSubmission::NativeStates states;
-      const auto send = [&](uint64_t sequence, bool m, bool d, bool reset = false) {
+      const auto send = [&](uint64_t sequence, bool m, bool d, bool reset = false,
+                            const backend::SceneMotionDx12* scene = nullptr) {
         backend::FrameDx12 frame{.color = color.Get(), .source_generation = 7, .source_sequence = sequence,
             .reset = reset, .native_motion = m ? motion.Get() : nullptr, .native_depth = d ? depth.Get() : nullptr};
         const backend::NvofOptionDx12 stage{.shader = {.data = flow.data(), .size = flow.size()}};
@@ -736,8 +740,10 @@ int wmain(int argc, wchar_t** argv) try {
         const bool late = delivered.HasGuides(7, sequence);
         Check(producer.Submit(gpu.queue.Get(), frame, {.data = shader.data(), .size = shader.size()}, &delivered,
                   nullptr, 0, nullptr, m ? backend::NvofOptionDx12{} : stage, nullptr, nullptr, {}, nullptr, &point,
-                  false, false, backend::DepthPolicy::FIXED_PLANE, false, false, late, late ? &states : nullptr)
+                  false, false, backend::DepthPolicy::FIXED_PLANE, false, false, late, late ? &states : nullptr,
+                  nullptr, false, {}, false, scene)
                   && point && delivered.HasGuides(7, sequence),
+              scene ? "reconstruct camera motion on the estimator owner" :
               late ? "submit late native motion on the NVOF frame" :
               !m ? "submit early depth and start NVOF" : "submit ordinary native motion and depth");
         Wait(point);
@@ -789,6 +795,27 @@ int wmain(int argc, wchar_t** argv) try {
       Check(flow_ready(), "native to NVOF recovery also works after a reset and slot rotation");
       send(15, false, true);
       Check(flow_ready(), "the next NVOF turn retains its real adjacent luma history");
+
+      // The Carrier can reconstruct M for just one turn from D and a camera.
+      // Keep the estimator request enabled, as in the real submission path.
+      backend::SceneMotionDx12 scene;
+      const float transform[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, .125f, 0, 0, 1};
+      Check(::scene_feed::live_policy::UnrealCamera(transform, scene.camera), "prepare camera-only motion");
+      const auto owner = delivered.context;
+      send(16, false, true, false, &scene);
+      Check(delivered.context == owner && delivered.reconstructed_motion && delivered.SuppliedDepth()
+                && delivered.guides.motion_ready && !delivered.HasGameMotion()
+                && delivered.nvof.result == backend::Result::UNSUPPORTED,
+            "camera reconstruction skips optical flow without replacing its owner");
+      send(17, false, true);
+      Check(delivered.context == owner && flow_ready(), "NVOF resumes from the camera frame without a neutral turn");
+      send(18, false, true, false, &scene);
+      send(19, false, true, false, &scene);
+      send(20, false, true);
+      Check(delivered.context == owner && flow_ready(), "multiple camera frames preserve the last submitted color");
+      send(21, false, true, false, &scene);
+      send(22, false, true, true);
+      Check(warming(), "a real reset after camera reconstruction still requires warmup");
       backend::client::modules.current = saved;
       std::cout << "PASS NATIVE_GPU NVOF startup, same-frame native completion and continuous native recovery\n";
       return 0;

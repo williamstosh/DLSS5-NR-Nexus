@@ -1005,8 +1005,11 @@ struct Context {
       supplement = {};
       return;
     }
+    // Scene reconstruction records the current color without running an
+    // estimator. nvof_was_used still describes the last estimation turn.
     if (submitted.slot == previous_slot && submitted.source_generation == generation && submitted.source_sequence == sequence
-        && !native_guides_only && previous_motion_source == MotionSourceDx12::NATIVE && !nvof_was_used
+        && !native_guides_only && previous_motion_source == MotionSourceDx12::NATIVE
+        && (previous_native_only || !nvof_was_used)
         && submitted.fence && submitted.value && submitted.value != UINT64_MAX) {
       native_reference = {source_color[previous_source].texture, {submitted.fence, submitted.value}};
     }
