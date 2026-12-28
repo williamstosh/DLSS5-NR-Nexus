@@ -18489,17 +18489,25 @@ inline bool RecordInline(
     device->Release();
     return false;
   }
+  const bool present_plane = present != nullptr
+      && (present->temporal_depth_plane || present->scene_depth == scene_feed::Source::PLANE);
+  // These adapters already provide the depth actually bound to this view.
+  // An SR capture serial and its queue proof apply only to the legacy path.
+  const bool mask_uses_bound_scene_depth = present != nullptr && depth != nullptr && !present_plane
+      && ((present->temporal_depth_bound && scene_feed::Native(present->scene_depth))
+          || (present->ordinary_sl_depth && present->temporal_native_depth));
   const bool control_mask_guides_have_provenance = present == nullptr ? scene_feed::Native(inline_inputs.depth)
       : present->guide_serial != 0 && (present->scene_depth == scene_feed::Source::NONE || scene_feed::Native(present->scene_depth));
   const bool control_mask_motion_has_provenance = present == nullptr ? scene_feed::Native(inline_inputs.motion)
       : present->temporal_motion_bound || (present->guide_serial != 0
           && (present->scene_motion == scene_feed::Source::NONE || scene_feed::Native(present->scene_motion)));
-  const bool mask_uses_estimated_depth = present != nullptr && depth != nullptr
-      && present->control_mask_present_estimated_depth.value_or(nullptr) == depth;
-  const bool control_mask_depth_has_provenance = mask_uses_estimated_depth || (control_mask_guides_have_provenance
-      && (present == nullptr || (!present->control_mask_present_estimated_depth.has_value()
-          && present->depth_matches_color.value_or(true)
-          && (!present->depth_matches_color.has_value() || present->control_mask_depth_proof != nullptr))));
+  const bool mask_uses_estimated_depth = present != nullptr && depth != nullptr && !present_plane
+      && !mask_uses_bound_scene_depth && present->control_mask_present_estimated_depth.value_or(nullptr) == depth;
+  const bool control_mask_depth_has_provenance = !present_plane
+      && (mask_uses_bound_scene_depth || mask_uses_estimated_depth || (control_mask_guides_have_provenance
+          && (present == nullptr || (!present->control_mask_present_estimated_depth.has_value()
+              && present->depth_matches_color.value_or(true)
+              && (!present->depth_matches_color.has_value() || present->control_mask_depth_proof != nullptr)))));
   const bool control_mask_capture_route_eligible = ((present == nullptr
       && execution_stage == stage_plan::Stage::UPSCALED) || control_mask_present_route)
       && !plan.mixed && group.begin == 0
@@ -20382,7 +20390,8 @@ inline bool RecordInline(
             control_mask_depth_has_provenance, control_mask_motion_has_provenance,
             adaptive.enabled ? adaptive.upper[group.begin + pass].width : 0u,
             adaptive.enabled ? adaptive.upper[group.begin + pass].height : 0u,
-            present != nullptr && !mask_uses_estimated_depth ? present->control_mask_depth_proof : nullptr,
+            present != nullptr && !mask_uses_estimated_depth && !mask_uses_bound_scene_depth
+                ? present->control_mask_depth_proof : nullptr,
             (measure_mask_settings || look_chain.gpu_ordered) ? &mask_measurement_identity : nullptr,
             mask_uses_estimated_depth ? &present->control_mask_depth_frame : nullptr);
       }

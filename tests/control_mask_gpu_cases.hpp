@@ -1304,6 +1304,39 @@ void RunInline(Gpu& gpu, bool hardware, bool safety) {
     Check(read_estimated_mask() == stable, "R4 restores the depth rule when varying depth returns");
     std::cout << "PASS DXGI bound plane preserves RGB and motion while depth falls back and recovers\n";
 
+    // The same uploaded texture stands in for a direct or normalized scene
+    // view. Deliberately leave the unrelated SR color proof unavailable.
+    namespace scene = renodx::addons::dlss5::scene_feed;
+    const float old_near = addon::control_mask_depth_near.exchange(.72f);
+    const float old_far = addon::control_mask_depth_far.exchange(.78f);
+    addon::control_mask_motion_enabled = false;
+    target.guide_serial = 0;
+    target.depth_matches_color = false;
+    target.scene_depth = scene::Source::DISCOVERED;
+    const auto verify_native = [&](bool expect_fade) {
+      const auto bytes = read_estimated_mask();
+      for (size_t i = 0; i < inverse_depth.size(); ++i) {
+        const uint8_t red = expect_fade && i % 8 >= 2 && i % 8 < 4 ? 0 : 255;
+        Check(bytes[4 * i] == red && bytes[4 * i + 1] == 255
+                  && bytes[4 * i + 2] == 255 && bytes[4 * i + 3] == 255,
+              "ControlMask samples the bound scene depth and preserves unaffected channels");
+      }
+    };
+    verify_native(true);  // An adapter-bound scene field owns its device-depth convention.
+    target.control_mask_present_estimated_depth.reset();
+    target.temporal_depth_bound = false;
+    verify_native(false);  // A source label alone does not establish a binding.
+    target.temporal_depth_bound = true;
+    target.temporal_depth_plane = true;
+    target.scene_depth = scene::Source::PLANE;
+    target.guide_serial = 1;
+    verify_native(false);
+    target.depth_matches_color.reset();
+    target.temporal_depth_plane = false;
+    target.scene_depth = scene::Source::NONE;
+    addon::control_mask_depth_near = old_near;
+    addon::control_mask_depth_far = old_far;
+
     addon::control_mask_mode = addon::kControlMaskDepthFar;
     addon::control_mask_motion_enabled = saved_motion_enabled;
     target.control_mask_present_estimated_depth.reset();

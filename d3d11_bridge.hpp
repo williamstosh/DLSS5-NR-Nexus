@@ -2581,12 +2581,15 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           && slot.temporal_output.motion != nullptr
           && (used_motion_source == temporal_backend::MotionSourceDx12::NATIVE
               ? !present->scene_force_flow : needs_motion && allow_estimate);
+      const bool normalized_native_depth = early_guides && early_guides->native_depth;
+      const bool normalized_scene_depth = normalized_native_depth && early_guides->discovered_depth;
       const bool bound_depth = guides_recorded && !native_depth && slot.temporal_output.depth_ready
-          && slot.temporal_output.depth != nullptr
-          && ((early_guides && early_guides->native_depth) || (needs_depth && allow_estimate));
+          && slot.temporal_output.depth != nullptr && (normalized_native_depth || (needs_depth && allow_estimate));
+      const bool bound_plane = bound_depth && !normalized_native_depth && recorded_depth_policy == DepthPolicy::FIXED_PLANE;
+      const auto bound_depth_source = normalized_scene_depth ? SceneSource::DISCOVERED
+          : normalized_native_depth ? SceneSource::GAME : bound_plane ? SceneSource::PLANE : SceneSource::NONE;
       const bool uses_reconstructed = reconstructed || (bound_motion && early_guides && early_guides->reconstructed_motion);
       const bool uses_discovered_motion = discovered_motion || (bound_motion && early_guides && early_guides->discovered_motion);
-      const bool uses_discovered_depth = discovered_depth || (bound_depth && early_guides && early_guides->discovered_depth);
       if (present != nullptr) {
         if (bound_motion) {
           twins[at(ResourceKey::kMotionVectors)] = slot.temporal_output.motion;
@@ -2656,21 +2659,17 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         at_present.bridge_hdr_twin = (late_composed && ordinary_access != nullptr && !strict_delivery
             ? set->output12 : nullptr);
         if (present != nullptr) {
-          const bool bound_plane = recorded_depth_policy == DepthPolicy::FIXED_PLANE
-              && !(early_guides && early_guides->native_depth);
           BindTemporalPresentGuides(&at_present, slot.temporal_output, bound_motion, bound_depth, bound_plane);
           at_present.scene_motion = (uses_discovered_motion ? SceneSource::DISCOVERED
               : (uses_reconstructed ? SceneSource::RECONSTRUCTED
                   : (bound_motion ? scene_feed::MotionSource(used_motion_source) : present->scene_motion)));
-          at_present.scene_depth = (uses_discovered_depth ? SceneSource::DISCOVERED
-              : (bound_depth ? (early_guides && early_guides->native_depth ? SceneSource::GAME : SceneSource::PLANE)
-                             : present->scene_depth));
+          at_present.scene_depth = bound_depth ? bound_depth_source : present->scene_depth;
           // Each unpadded scene field spans the full view on its own grid.
           // The other field may still use the game's SR crop and convention.
           if (uses_reconstructed || uses_discovered_motion) {
             at_present.temporal_motion_bound = true;
           }
-          if (uses_discovered_depth) {
+          if (discovered_depth && !bound_depth) {
             at_present.temporal_depth_bound = true;
             at_present.synthetic_depth_inverted = true;
           }
