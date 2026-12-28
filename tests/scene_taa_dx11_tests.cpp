@@ -394,6 +394,13 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   single(dsv.Get());
   Check(present(true, true, 1, true).has_value(), "recover on the first returning DSV draw during cooldown");
   single(dsv.Get());
+  { bridge::Interval peer(context, other.Get()); }
+  upload();
+  Check(!present(true, true), "a peer Present closes an unassociated depth segment on the same context");
+  single(dsv.Get(), target.Get());
+  { bridge::Interval peer(context, other.Get()); }
+  Check(present(true, true, 1).has_value(), "a peer does not own depth linked to this output");
+  single(dsv.Get());
   const float clear_depth = 1.f;
   graph::Transfer(context, depth.Get(), nullptr, graph::graph::Kind::Clear, &clear_depth);
   context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, clear_depth, 0);

@@ -270,13 +270,17 @@ class Tracker {
     temporal_[current_].count = 0;
     temporal_[current_].overflow = false;
     writes_[current_].table.fill({});
-    order_ = 0;
+    order_ = peer_order_ = 0;
     accepted = finished = false;
     proof = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
     summary = {.frame = next};
 #endif
   }
+
+  // Only a depth pass without a color edge uses the Present interval
+  // as its association. Keep the graph for resources linked to this output.
+  void PeerPresent() noexcept { peer_order_ = order_; }
 
   void Draw(const Geometry& bindings, uint32_t count) noexcept {
     if (!count) return;
@@ -509,7 +513,7 @@ class Tracker {
     displayed_ = displayed;
     std::array<graph::Candidate, graph::kFrontier> pool{};
     std::array<policy::DepthUse, graph::kFrontier> depths;
-    size_t depth_count = 0;
+    size_t depth_count = 0, local_depths = 0;
     uint64_t standalone = 0;
     candidates = 0;
     for (const auto& use : writes_[current_].table) {
@@ -523,8 +527,11 @@ class Tracker {
       }
       if (attachment) {
         depths[depth_count++] = use.attachment;
-        if (use.live_depth && !use.with_color && use.attachment.width == frame.width && use.attachment.height == frame.height) {
-          standalone = use.id;
+        if (!peer_order_ || use.order > peer_order_) {
+          ++local_depths;
+          if (use.live_depth && !use.with_color && use.attachment.width == frame.width && use.attachment.height == frame.height) {
+            standalone = use.id;
+          }
         }
       }
       pool[candidates++] = {use.id, use.Key(), !use.depth && !attachment, std::max(use.draws, use.attachment.draws), use.rank};
@@ -543,7 +550,7 @@ class Tracker {
       }
       // Color can be uploaded independently. A single full-size depth
       // pass without any color binding has no edge into the color graph.
-      if (!displayed || depth_count != 1 || last.HasLinks(false)) standalone = 0;
+      if (!displayed || local_depths != 1 || last.HasLinks(false)) standalone = 0;
       proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible,
                                                     displayed && last.incomplete, standalone);
       depth_visible = proof.independent_depth || depth_source.following;
@@ -578,7 +585,7 @@ class Tracker {
   std::array<Writes, 2> writes_{};
   std::array<TemporalFrame, 2> temporal_{};
   graph::Trace filtered_;
-  uint32_t current_ = 0, order_ = 0;
+  uint32_t current_ = 0, order_ = 0, peer_order_ = 0;
   uint64_t displayed_ = 0, depth_ = 0, motion_ = 0;
   uint32_t slot_ = UINT32_MAX;
 
@@ -808,6 +815,14 @@ inline void Reset() noexcept {
   std::lock_guard lock(window.mutex);
   window.Stop();
   window.pause = 0;
+}
+
+inline void PeerPresent(ID3D11DeviceContext* context) noexcept {
+  if (window.active.load(std::memory_order_acquire) != context) return;
+  std::lock_guard lock(window.mutex);
+  if (window.active.load(std::memory_order_relaxed) != context || !window.tracker) return;
+  window.Flush();
+  window.tracker->PeerPresent();
 }
 
 // Caller holds window.mutex.

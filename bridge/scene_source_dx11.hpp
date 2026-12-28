@@ -43,9 +43,13 @@ inline void Reset() noexcept {
   internal::selected.Clear();
 }
 
-inline void Retire(const void* chain) noexcept {
+inline void Retire(const void* chain, ID3D11DeviceContext* skipped = nullptr) noexcept {
   std::lock_guard lock(internal::selected.mutex);
-  if (internal::selected.output.swapchain == reinterpret_cast<uintptr_t>(chain)) internal::selected.Clear();
+  if (internal::selected.output.swapchain == reinterpret_cast<uintptr_t>(chain)) {
+    internal::selected.Clear();
+  } else if (skipped) {
+    feed::discovery::PeerPresent(skipped);
+  }
 }
 
 // The TAA pass may already exist when a carrier first requests fields.
@@ -95,7 +99,7 @@ class Interval {
   Interval(const Interval&) = delete;
   Interval& operator=(const Interval&) = delete;
   ~Interval() {
-    if (context_) Retire(chain_);
+    if (context_) Retire(chain_, context_);
   }
 
   // Submit copies on this immediate context before the next application

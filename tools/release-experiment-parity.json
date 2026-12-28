@@ -50,7 +50,7 @@
         ["temporal/scene_depth_dx11.hpp", "if (segments_.EndSegment()) copied_ = CopyDepth(context);"],
         ["temporal/scene_graph_dx11.hpp", "proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible,"],
         ["temporal/scene_depth_dx11.hpp", "const auto direct = displayed_depth ? displayed_depth : isolated_depth;"],
-        ["temporal/scene_graph_dx11.hpp", "if (!displayed || depth_count != 1 || last.HasLinks(false)) standalone = 0;"],
+        ["temporal/scene_graph_dx11.hpp", "if (!displayed || local_depths != 1 || last.HasLinks(false)) standalone = 0;"],
         ["bridge/scene_source_dx11.hpp", "scene::CompleteDepth(context, proof, fields, &projection);"],
         ["temporal/scene_constants_dx11.hpp", "vertex.buffers.Update(resource, offset, size, data, &vertex.draws);"],
         ["temporal/scene_depth_dx11.hpp", "vertex->buffers.Pick(vertex->draws)"],
