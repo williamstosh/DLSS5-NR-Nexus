@@ -467,6 +467,7 @@ inline bool CompleteLive(ID3D11DeviceContext* context, ID3D11Texture2D* displaye
   }
   feed::SceneCameraEvidence camera;
   if (fields && fields->jitter_known && fields->previous_jitter_known) {
+    camera.continuous = true;
     camera.phase_known = true;
     camera.jitter_x = fields->jitter_x;
     camera.jitter_y = fields->jitter_y;
@@ -477,9 +478,10 @@ inline bool CompleteLive(ID3D11DeviceContext* context, ID3D11Texture2D* displaye
     auto& image = depth.image;
     if (!image.camera && image.sample.values) image.sample.Read(context, image.camera);
     float coefficients[11];
-    // Keep raw depth space for the comparison. The decoder converts
-    // the transform together with its Z plane, exactly once.
-    if (source.camera.Advance(image.camera, true, frame.sequence, frame.sequence - 1, coefficients)) {
+    // The raw SRV's transform is converted in ObserveLive. An MSAA
+    // resolve has already converted its depth, so mirror the pose here.
+    const bool stored = image.samples.Count == 1 || scene_depth::RawInverted(image.reversed);
+    if (source.camera.Advance(image.camera, stored, frame.sequence, frame.sequence - 1, coefficients)) {
       camera.camera_pair = true;
       std::copy_n(coefficients, camera.clip_to_previous.size(), camera.clip_to_previous.begin());
     }
@@ -488,6 +490,11 @@ inline bool CompleteLive(ID3D11DeviceContext* context, ID3D11Texture2D* displaye
   const bool decoded = source.audit->ObserveLive(context, frame, color, live, &sample, &camera,
                                                  fields ? fields->width : 0, fields ? fields->height : 0);
   LiveFeedback(tracker, *source.audit);
+  if (sample.depth && sample.depth_orientation_known && !sample.depth_flipped && !depth.image.decoded) {
+    depth.image.audited = std::move(sample.depth);
+    depth.image.audited_width = sample.width;
+    depth.image.audited_height = sample.height;
+  }
   if (!decoded || !vectors || !sample.motion || !sample.coverage) return false;
   if (!fields) {
     fields.emplace();
@@ -536,8 +543,12 @@ inline bool CompleteDepth(ID3D11DeviceContext* context, const feed::discovery::D
                    || (fields->depth_id && fields->depth_id != proof.independent_depth))) return false;
     auto& vertex = graph.tracker->SelectedDepth().vertex;
     auto* camera = recover ? vertex.get() : nullptr;
-    if (!feed::MotionAudit::DecodeDepth(context, image, width, height, camera, frame.sequence)) return false;
-    normalized = image.normalized;
+    if (!camera && image.audited && image.audited_width == width && image.audited_height == height) {
+      normalized = image.audited;
+    } else {
+      if (!feed::MotionAudit::DecodeDepth(context, image, width, height, camera, frame.sequence)) return false;
+      normalized = image.normalized;
+    }
     if (camera && camera->published == frame.sequence) {
       motion = camera->motion;
       coverage = camera->coverage;

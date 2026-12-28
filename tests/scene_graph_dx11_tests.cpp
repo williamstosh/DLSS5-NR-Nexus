@@ -446,8 +446,32 @@ void CheckAlternatives(ID3D11Device* device, ID3D11DeviceContext* context) {
     }
     if (n == 3) Check(!result.other_motion && !tracker.next_depth, "proof suspends probe capture");
   }
-  tracker.Begin({4, 17, WIDTH, HEIGHT});
-  Check(!tracker.velocity.Field(context, draws[1].colors[0].id) && !tracker.probe_depth, "stop releases both probes");
+  tracker.Begin({4, 17, WIDTH, HEIGHT}, false, false, true);
+  {
+    ComPtr<ID3D11DeviceContext> deferred;
+    ComPtr<ID3D11CommandList> list;
+    Check(SUCCEEDED(device->CreateDeferredContext(0, &deferred)), "velocity recorder");
+    discovery::DepthList recording, finished;
+    recording.frame = tracker.frame;
+    recording.vectors = true;
+    recording.selection[0].key = tracker.velocity.main;
+    deferred->OMSetRenderTargets(1, rt[1].GetAddressOf(), nullptr);
+    deferred->RSSetViewports(1, &draws[1].viewport);
+    const float before[]{41.f, 1, 0, 0}, after[4]{};
+    deferred->ClearRenderTargetView(rt[1].Get(), before);
+    recording.Draw(deferred.Get());
+    recording.Transfer(deferred.Get(), draws[1].colors[0].id, 0, Operation::Clear);
+    deferred->ClearRenderTargetView(rt[1].Get(), after);
+    Check(SUCCEEDED(deferred->FinishCommandList(FALSE, &list)), "finish velocity list");
+    recording.Finish(finished);
+    finished.Replay(context, tracker);
+    context->ExecuteCommandList(list.Get(), TRUE);
+    const auto result = tracker.Finish(10001, context);
+    Check(read(tracker.velocity.Field(context, result.motion)) == 41.f, "read after the recorded draw, before its clear");
+  }
+  tracker.Begin({5, 17, WIDTH, HEIGHT});
+  Check(!discovery::DepthList::allocated.load() && !tracker.velocity.Field(context, draws[1].colors[0].id)
+        && !tracker.probe_depth, "stop releases both probes and the recorded image");
 }
 
 void Warp() {

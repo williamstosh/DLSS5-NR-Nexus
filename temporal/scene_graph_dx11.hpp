@@ -1221,9 +1221,11 @@ inline ID3D11DeviceContext* Current(reshade::api::command_list* list) noexcept {
       ? context : nullptr;
 }
 
+using VelocityBindings = std::array<ComPtr<ID3D11Texture2D>, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT>;
+
 inline void ReadTargets(ID3D11DeviceContext* context, ViewReader& reader, const Frame& frame,
                         Geometry& binding, ComPtr<ID3D11Texture2D>* texture, UnitySceneSource* unity = nullptr,
-                        MotionCandidates* vectors = nullptr) noexcept {
+                        MotionCandidates* vectors = nullptr, VelocityBindings* recorded = nullptr) noexcept {
   binding.colors = {};
   binding.depth = {};
   binding.color_bound = false;
@@ -1240,13 +1242,15 @@ inline void ReadTargets(ID3D11DeviceContext* context, ViewReader& reader, const 
     if (!reader.Read<D3D11_RENDER_TARGET_VIEW_DESC>(view.Get(), D3D11_RTV_DIMENSION_TEXTURE2D, frame, i,
           &binding.colors[i], camera ? std::addressof(written) : nullptr)) continue;
     if (camera && written) unity->Target(binding.colors[i], written);
-    if (vectors && vectors->enabled && policy::VelocityRank(binding.colors[i].format)) {
+    if ((recorded || (vectors && vectors->enabled)) && binding.colors[i].samples == 1
+        && policy::VelocityRank(binding.colors[i].format)) {
       if (!written) {
         ComPtr<ID3D11Resource> resource;
         view->GetResource(&resource);
         if (resource) resource.As(&written);
       }
-      vectors->Bind(binding.colors[i], written);
+      if (recorded) (*recorded)[i] = std::move(written);
+      else vectors->Bind(binding.colors[i], written);
     }
   }
   if (depth && !reader.Read<D3D11_DEPTH_STENCIL_VIEW_DESC>(depth.Get(), D3D11_DSV_DIMENSION_TEXTURE2D,
@@ -1322,7 +1326,8 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
   };
   struct Note {
     Geometry targets;
-    // Original DSV for a draw, private snapshot for a clear.
+    VelocityBindings velocity;
+    // Original DSV for a draw, private D or M snapshot for an overwrite.
     std::shared_ptr<Reservation> charge;
     ComPtr<ID3D11Texture2D> texture;
     uint32_t draws = 0;
@@ -1332,6 +1337,26 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
     graph::Kind kind = graph::Kind::Clear;
   };
   std::vector<Note> notes;
+  // The recording context cannot consult a future ExecuteCommandList.
+  // Follow the selected images while recording, as in Recorder::Save.
+  bool vectors = false;
+  struct Selection {
+    uint64_t key = 0;
+    Surface surface;
+    ID3D11Texture2D* texture = nullptr;  // Owned by the drawing note.
+  };
+  std::array<Selection, 2> selection{};
+
+  void Written(const Note& note) noexcept {
+    for (size_t i = 0; i < note.velocity.size(); ++i) {
+      if (!note.velocity[i]) continue;
+      const auto& surface = note.targets.colors[i];
+      for (auto& item : selection) {
+        if (surface.id == item.key) item = {surface.id, surface, note.velocity[i].Get()};
+      }
+    }
+  }
+
   Frame frame;
   uint64_t generation = 0;
   bool dirty = true, closed = false, closing = false, incomplete = false;
@@ -1348,6 +1373,8 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
 
   void Reset() noexcept {
     notes.clear();
+    vectors = false;
+    selection = {};
     generation = 0;
     dirty = true;
     closing = incomplete = false;
@@ -1375,9 +1402,11 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
     note->draws = 1;
     ViewReader reader{.reuse = true};
     auto& binding = note->targets;
-    ReadTargets(context, reader, frame, binding, std::addressof(note->texture));
-    if (!binding.depth.id) return;
-    binding.depth_reversed = DepthWriteDirection(context, binding.depth_writable);
+    ReadTargets(context, reader, frame, binding, std::addressof(note->texture), nullptr, nullptr,
+                vectors ? std::addressof(note->velocity) : nullptr);
+    if (vectors) Written(*note);
+    if (!binding.depth.id && !vectors) return;
+    if (binding.depth.id) binding.depth_reversed = DepthWriteDirection(context, binding.depth_writable);
     UINT count = 1;
     context->RSGetViewports(&count, &binding.viewport);
     if (count != 1) binding.viewport = {};
@@ -1397,24 +1426,44 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
     Save(context, *note);
   }
 
+  void Transfer(ID3D11DeviceContext* context, graph::Id dst, graph::Id src, graph::Kind kind) noexcept {
+    dirty = true;
+    auto* note = Append();
+    if (!note) return;
+    note->targets.depth.id = dst;
+    note->source = src;
+    note->kind = kind;
+    if (vectors) Save(context, *note);
+  }
+
   void Save(ID3D11DeviceContext* context, Note& note) noexcept {
-    const auto& target = note.targets.depth;
+    auto& target = note.targets.depth;
     ID3D11Texture2D* texture = nullptr;
-    for (size_t i = notes.size() - 1; i; --i) {
-      const auto& prior = notes[i - 1];
-      if (prior.targets.depth.id != target.id) continue;
-      if (!prior.draws) return;
-      if (prior.targets.depth_writable) {
-        note.drawn_here = true;
+    if (note.clear) {
+      for (size_t i = notes.size() - 1; i; --i) {
+        const auto& prior = notes[i - 1];
+        if (prior.targets.depth.id != target.id) continue;
+        if (!prior.draws) return;
+        if (!prior.targets.depth_writable) continue;
         texture = prior.texture.Get();
+        break;
+      }
+    } else {
+      for (auto& item : selection) {
+        if (!item.texture || item.key != target.id) continue;
+        target = item.surface;
+        texture = std::exchange(item.texture, nullptr);
         break;
       }
     }
     if (!texture) return;
+    note.drawn_here = true;
 
     // Before ExecuteCommandList the target does not contain this draw.
     // After it, the clear has already destroyed it. Save in the list.
-    const auto copy = DepthCopyDesc(texture, target);
+    const auto copy = note.clear ? DepthCopyDesc(texture, target)
+        : D3D11_TEXTURE2D_DESC{.Width = target.width, .Height = target.height, .MipLevels = 1, .ArraySize = 1,
+                               .Format = target.format, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
     const uint64_t charge = uint64_t(copy.Width) * copy.Height * 8 * copy.SampleDesc.Count;
     constexpr uint64_t LIMIT = 256ull * 1024 * 1024;  // MFG Unlocker kListBytes
     if (copy.Format == DXGI_FORMAT_UNKNOWN || charge > LIMIT) return;
@@ -1446,9 +1495,17 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
       auto* note = Append();
       if (!note) return;
       *note = inner;
-      // The child can start with a clear of a DSV drawn by the parent.
+      // The child can start by clearing an image drawn by the parent.
       // Record that save here, immediately before the child executes.
-      if (note->clear && !note->drawn_here) Save(context, *note);
+      if (note->draws && vectors) Written(*note);
+      if (note->draws) continue;
+      if (!note->drawn_here) {
+        if (note->clear || vectors) Save(context, *note);
+      } else if (vectors) {
+        for (auto& item : selection) {
+          if (item.key == note->targets.depth.id) item.texture = nullptr;
+        }
+      }
     }
   }
 
@@ -1462,15 +1519,24 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
       ComPtr<ID3D11UnorderedAccessView> view;
       view.Attach(outputs[i]);
       Surface output;
+      ComPtr<ID3D11Texture2D> texture;
       if (!view || !reader.Read<D3D11_UNORDERED_ACCESS_VIEW_DESC>(view.Get(), D3D11_UAV_DIMENSION_TEXTURE2D,
-                                                                 frame, i, &output)) continue;
-      if (auto* note = Append()) note->targets.depth.id = output.id;
+              frame, i, &output, vectors ? std::addressof(texture) : nullptr)) continue;
+      if (vectors && texture && policy::VelocityRank(output.format)) {
+        if (auto* note = Append()) {
+          note->draws = 1;
+          note->targets.colors[0] = output;
+          note->velocity[0] = std::move(texture);
+          Written(*note);
+        }
+      } else if (auto* note = Append()) note->targets.depth.id = output.id;
     }
     dirty = true;
   }
 
   void Finish(DepthList& destination) noexcept {
     destination.closed = true;
+    destination.vectors = vectors;
     destination.generation = generation;
     destination.incomplete = incomplete;
     destination.notes.swap(notes);
@@ -1479,6 +1545,7 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
 
   void Replay(ID3D11DeviceContext* context, Tracker& tracker) const noexcept {
     auto& depth = tracker.depth_source;
+    uint64_t drawn_main = 0, drawn_probe = 0;
     for (const auto& note : notes) {
       const auto& target = note.targets.depth;
       if (note.draws) {
@@ -1487,6 +1554,15 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
           depth.ListDraw(target);
           if (tracker.probe_depth) tracker.probe_depth->ListDraw(target);
         }
+        if (tracker.velocity.enabled && vectors) {
+          for (size_t i = 0; i < note.velocity.size(); ++i) {
+            if (!note.velocity[i]) continue;
+            const auto& color = note.targets.colors[i];
+            tracker.velocity.Bind(color, note.velocity[i]);
+            if (color.id == tracker.velocity.main) drawn_main = color.id;
+            if (color.id == tracker.velocity.other) drawn_probe = color.id;
+          }
+        }
         tracker.Draw(note.targets, note.draws);
       } else {
         const auto* clear = note.clear ? std::addressof(*note.clear) : nullptr;
@@ -1494,6 +1570,10 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
         // before this command list executes.
         auto* recorder = note.drawn_here && !note.texture ? nullptr : context;
         tracker.EndDepth(recorder, target.id, clear, false, note.texture.Get());
+        // Selection can change between recording and execution. Never
+        // substitute pre-list pixels for an uncaptured draw in this list.
+        const bool drawn = target.id == drawn_main || target.id == drawn_probe;
+        tracker.velocity.Overwrite(drawn && !note.texture ? nullptr : recorder, target.id, note.texture.Get());
         tracker.Transfer(target.id, note.source, note.kind, clear);
       }
     }
@@ -1501,7 +1581,7 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
 };
 
 inline DepthList* Recording(api::command_list* list) noexcept {
-  if (!window.watch_depth.load(std::memory_order_relaxed) || !scene_feed::Enabled()
+  if (!window.Watching() || !scene_feed::Enabled()
       || !list || list->get_device()->get_api() != api::device_api::d3d11) return nullptr;
   auto* notes = list->get_private_data<DepthList>();
   if (!notes) {
@@ -1519,7 +1599,7 @@ inline DepthList* Recording(api::command_list* list) noexcept {
     notes->Reset();
     std::lock_guard lock(window.mutex);
     auto* immediate = window.active.load(std::memory_order_relaxed);
-    if (!immediate || !window.tracker || !window.tracker->depth_source.enabled) return nullptr;
+    if (!immediate || !window.tracker || !window.Watching()) return nullptr;
     // Only contexts on this device can execute on the observed queue.
     ComPtr<ID3D11Device> recorded_device;
     ComPtr<ID3D11DeviceContext> owner;
@@ -1527,6 +1607,9 @@ inline DepthList* Recording(api::command_list* list) noexcept {
     deferred->GetDevice(&recorded_device);
     recorded_device->GetImmediateContext(&owner);
     if (immediate != owner.Get()) return nullptr;
+    notes->vectors = window.tracker->velocity.enabled;
+    notes->selection[0].key = window.tracker->velocity.main;
+    notes->selection[1].key = window.tracker->velocity.other;
     notes->frame = window.tracker->frame;
     notes->generation = scene_feed::Generation();
   }
@@ -1534,7 +1617,7 @@ inline DepthList* Recording(api::command_list* list) noexcept {
 }
 
 inline void ListDirty(api::command_list* list) noexcept {
-  if (!window.watch_depth.load(std::memory_order_relaxed) || !DepthList::live.load(std::memory_order_relaxed)
+  if (!window.Watching() || !DepthList::live.load(std::memory_order_relaxed)
       || !list || list->get_device()->get_api() != api::device_api::d3d11) return;
   if (auto* notes = list->get_private_data<DepthList>()) notes->dirty = true;
 }
@@ -1641,12 +1724,22 @@ inline void ObserveTransfer(api::command_list* list, ID3D11Resource* dst, ID3D11
       }
     }
   }
-  recording->dirty = true;
-  if (auto* note = recording->Append()) {
-    note->targets.depth.id = internal::SurfaceId(dst, region.target);
-    note->source = internal::SurfaceId(src, region.source);
-    note->kind = src ? kind : graph::Kind::Clear;
+  auto* deferred = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
+  if (recording->vectors && (region.whole || region.slices > 1)) {
+    D3D11_TEXTURE2D_DESC desc{};
+    static_cast<ID3D11Texture2D*>(dst)->GetDesc(&desc);
+    for (const auto& item : recording->selection) {
+      if (item.texture != dst) continue;
+      const UINT subresource = item.surface.subresource;
+      if (subresource == region.target) continue;
+      if (region.whole || (subresource >= region.target && (subresource - region.target) % desc.MipLevels == 0
+          && (subresource - region.target) / desc.MipLevels < region.slices)) {
+        recording->Transfer(deferred, item.surface.id, internal::SurfaceId(src, subresource), src ? kind : graph::Kind::Clear);
+      }
+    }
   }
+  recording->Transfer(deferred, internal::SurfaceId(dst, region.target), internal::SurfaceId(src, region.source),
+                      src ? kind : graph::Kind::Clear);
 }
 
 inline bool OnCopy(api::command_list* list, api::resource src, api::resource dst) noexcept {
@@ -1697,7 +1790,7 @@ inline TransferRegion ColorRegion(ID3D11Resource* resource, ID3D11View* view) no
 }
 
 inline bool Clear(api::command_list* list, api::resource_view view) noexcept {
-  if (view.handle && (Current(list) || window.watch_depth.load(std::memory_order_relaxed))) {
+  if (view.handle && (Current(list) || window.Watching())) {
     if (!list || list->get_device()->get_api() != api::device_api::d3d11) return false;
     ComPtr<ID3D11Resource> resource;
     auto* target = reinterpret_cast<ID3D11View*>(static_cast<uintptr_t>(view.handle));

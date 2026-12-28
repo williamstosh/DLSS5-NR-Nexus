@@ -259,6 +259,15 @@ void CheckDepthSnapshots(ID3D11DeviceContext* context, ID3D11Texture2D* staging)
       const bool correct = *static_cast<const float*>(mapped.pData) == z && last[frame.width - 1] == z;
       context->Unmap(staging, 0);
       Check(correct, "active rect mapped to both output corners with nearest MSAA depth");
+      if (ms) {
+        graph::DepthSource::VertexCamera pose;
+        capture.image.camera.world_to_clip = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1.1, -.9, 0, 0, 1, 0};
+        pose.history.previous = capture.image.camera;
+        pose.history.sequence = 1;
+        capture.image.camera.world_to_clip[3] = .01;
+        Check(feed::MotionAudit::DecodeDepth(context, capture.image, frame.width, frame.height, &pose, 2)
+              && pose.published == 2 && pose.motion && pose.coverage, "a depth-only resolve leaves the camera available");
+      }
     }
   }
 }
@@ -1417,7 +1426,22 @@ void CheckBridgeVelocity(ID3D11DeviceContext* context) {
       constexpr float black[4]{};
       context->ClearRenderTargetView(views[i].Get(), black);
     }
+    ComPtr<ID3D11Predicate> predicate;
+    if (n == LAST) {
+      const D3D11_QUERY_DESC query{D3D11_QUERY_OCCLUSION_PREDICATE};
+      Check(SUCCEEDED(device->CreatePredicate(&query, &predicate)), "a predicate left set at Present");
+      context->Begin(predicate.Get());
+      context->End(predicate.Get());
+      context->SetPredication(predicate.Get(), TRUE);
+    }
     auto fields = present(true);
+    if (predicate) {
+      ComPtr<ID3D11Predicate> current;
+      BOOL expected = FALSE;
+      context->GetPredication(&current, &expected);
+      Check(current == predicate && expected, "leave the game's predicate intact");
+      context->SetPredication(nullptr, FALSE);
+    }
     uint32_t finished;
     sample(color.Get(), finished);
     if (n < LAST) {

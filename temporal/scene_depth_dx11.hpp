@@ -37,6 +37,10 @@ struct DepthExport {
 // texture may be cleared or released before a consumer is ready.
 struct DepthImage {
   ComPtr<ID3D11Texture2D> copy, normalized;
+  // The Present comparison may have produced the exact consumer plane.
+  // Keep it separate from the texture owned by the dedicated decoder.
+  ComPtr<ID3D11Texture2D> audited;
+  uint32_t audited_width = 0, audited_height = 0;
   ComPtr<ID3D11ShaderResourceView> plane;
   ComPtr<ID3D11UnorderedAccessView> output;
   ComPtr<ID3DDeviceContextState> state;
@@ -235,6 +239,7 @@ class DepthSource {
       vertex->looks.Begin();
     }
     image.sample = {};
+    image.audited.Reset();
     enabled = true;
     following = false;
     owner = nullptr;

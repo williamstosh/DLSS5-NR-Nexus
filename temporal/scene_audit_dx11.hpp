@@ -160,8 +160,11 @@ class MotionAudit {
     if (!height) height = image.active.height;
     if (!image.plane || !width || !height) return false;
     const bool resized = width != image.output_width || height != image.output_height;
-    if (image.decoded && !resized) return true;
-    image.decoded = false;
+    // A prior reader can resolve MSAA depth without needing motion.
+    // Keep that resolve, but allow the owner to project its VS camera.
+    const bool resolved = image.decoded && !resized;
+    if (resolved && (!vertex || !sequence || vertex->history.sequence == sequence)) return true;
+    if (resized) image.decoded = false;
     ComPtr<ID3D11DeviceContext1> immediate;
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
@@ -205,6 +208,8 @@ class MotionAudit {
         writes[1] = vertex->vectors.Get();
         writes[2] = vertex->mask.Get();
         outputs = 3;
+      } else if (resolved) {
+        return true;
       }
     }
     ComPtr<ID3DDeviceContextState> saved;
@@ -515,7 +520,7 @@ class MotionAudit {
     ComPtr<ID3D11Predicate> predicate;
     BOOL expected = FALSE;
     context->GetPredication(&predicate, &expected);
-    if (predicate) return invalidate();  // The original draw might not execute.
+    if (predicate && !displayed) return invalidate();  // Only a pending game draw can still be suppressed.
     ComPtr<ID3D11DeviceContext1> immediate;
     if (FAILED(context->QueryInterface(IID_PPV_ARGS(&immediate)))) return invalidate();
     // The graph explicitly leaves Z unassigned for a velocity-only pass.
