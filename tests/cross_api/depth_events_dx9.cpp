@@ -382,23 +382,33 @@ void TestSegments(bool pure) {
     Clear();
     Draw();
     bind(true, &surface);
+    const auto comparison = [&](bool reverse) {
+      scene.compare = reverse ? D3DCMP_GREATER : D3DCMP_LESSEQUAL;
+      if (pure) {
+        const auto name = api::dynamic_state::depth_func;
+        const auto op = static_cast<uint32_t>(reverse ? api::compare_op::greater : api::compare_op::less_equal);
+        Callback<Event::bind_pipeline_states>()(&commands, 1, &name, &op);
+      }
+    };
     --scene.viewport.Width;
+    comparison(true);
     Draw();
+    comparison(false);
     ++scene.viewport.Width;
     bind(false, &surface);
     if (reclear) Clear();
     Draw();
-    Present(reclear);  // The depth was written with a conflicting viewport.
+    Present(reclear);  // A different comparison direction still conflicts, even inside a subviewport.
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (!reclear) {
-      const auto& rejected = Failure(Cause::VIEWPORT);
+      const auto& rejected = Failure(Cause::DIRECTION);
       Check(rejected.other_color == 1 && rejected.previous_draw == 1 && rejected.pure_unset == static_cast<uint32_t>(pure),
             "record draw context before the original target is rebound");
       const auto lines = bound_logs.size();
       failures.Report(3, 101, 220);
       Check(bound_logs.size() == lines + 1
                 && bound_logs.back().find("depth9_cause evidence=cpu_events generation=3 first=101 last=220 "
-                                          "reason=conflict cause=viewport count=1 previous_draw=1 other_color=1")
+                                          "reason=conflict cause=direction count=1 previous_draw=1 other_color=1")
                     != std::string::npos, "only nonempty causes accompany the matching window");
     }
 #endif
@@ -492,7 +502,7 @@ void TestBeforeClear(bool pure) {
   Draw();
   ++scene.viewport.Width;
   Check(Present(true, true, true, &camera, capture_probe.ticket) == generation && capture_probe.count == 2,
-        "a later unusable depth interval does not spoil a completed copy");
+        "a later small depth interval does not spoil a completed copy");
   capture_probe.success = false;
   passes();
   Present(false, false, true, &camera);
@@ -715,9 +725,23 @@ int main() {
   Failure(Cause::COMPARE);
 #endif
   reject([] { scene.compare = D3DCMP_GREATER; });
-  reject([] { scene.scissor = TRUE; });
-  reject([] { --scene.viewport.Width; });
-  reject([] { scene.viewport.MinZ = .2f; });
+  scene = {};
+  Present(false, false, true, &camera);
+  Clear();
+  scene.scissor = TRUE;
+  --scene.viewport.Width;
+  scene.viewport.MinZ = .2f;
+  Draw();
+  Present(true, false, true, &camera);
+  Check(!camera && !scene.transform_queries, "local viewport retains device depth without borrowing a full camera");
+  scene = {};
+  Clear();
+  Draw(600);
+  scene.scissor = TRUE;
+  scene.viewport.MaxZ = .2f;
+  Draw();
+  Present(true, false, true, &camera);
+  Check(camera.has_value(), "a clipped foreground draw retains the scene depth and camera");
   reject([] { scene.foreign = true; });
   reject([] { scene.bound = false; });
   scene = {};
@@ -852,20 +876,12 @@ int main() {
   Check(Failure(Cause::DIRECTION).pure_unset == 1, "observed comparison wins even with unobserved test and mask");
 #endif
   Clear();
+  Draw(600);
   state(Dynamic::scissor_enable, TRUE);
-  Draw();
-  Present(false);
-#if defined(NR_NEXUS_DEV_CONTROL)
-  Failure(Cause::SCISSOR);
-#endif
-  Clear();
   --scene.viewport.Width;
   Draw();
   ++scene.viewport.Width;
-  Present(false);
-#if defined(NR_NEXUS_DEV_CONTROL)
-  Failure(Cause::VIEWPORT);
-#endif
+  Present(true);  // PURE also keeps the same INTZ after local draws.
   scene.desc.Format = D3DFMT_D24S8;
   Clear();
   Draw();
@@ -884,8 +900,17 @@ int main() {
 #if defined(NR_NEXUS_DEV_CONTROL)
   Failure(Cause::THREAD);
 #endif
+  scene.during_viewport = [] {
+    // The interrupted Clear still holds its borrowed texture. Check the
+    // reference count at the outer Present after that callback unwinds.
+    {
+      depth::PresentScope scope;
+      scope.Begin(&queue, &chain);
+      Check(!scope.GetCandidate(1280, 720), "an interrupted clear cannot lend a depth candidate");
+    }
+    Callback<Event::finish_present>()(&queue, &chain);
+  };
   Clear();
-  scene.during_viewport = [] { Present(false); };
   Draw();
   Present(false);  // The old sample cannot finish into the next ticket.
   Clear();

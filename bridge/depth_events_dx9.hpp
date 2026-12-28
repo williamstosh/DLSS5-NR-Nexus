@@ -72,7 +72,7 @@ struct Target {
 enum class Write { NONE, FORWARD, REVERSED, UNKNOWN, ATTACHED_DRAW };
 
 enum class Cause : uint8_t {
-  NONE, STATE, Z_MODE, COMPARE, DIRECTION, VIEWPORT, SCISSOR, THREAD, COLOR, REBIND, CLEAR, CLEAR_BIND,
+  NONE, STATE, Z_MODE, COMPARE, DIRECTION, THREAD, REBIND, CLEAR, CLEAR_BIND,
   COPY, RETIRED, BUSY, DEVICE, NO_DRAW, OTHER_DEPTH, STREAM, TEST_OFF, MASK_OFF, TEST_REJECT, COUNT
 };
 
@@ -88,9 +88,8 @@ struct Failure {
 };
 #endif
 
-inline bool Full(const D3DVIEWPORT9& view, const Target& target) noexcept {
-  return !view.X && !view.Y && view.Width == target.width && view.Height == target.height
-      && view.MinZ == 0.f && view.MaxZ == 1.f;
+inline bool CoversTarget(const D3DVIEWPORT9& view, const Target& target) noexcept {
+  return !view.X && !view.Y && view.Width == target.width && view.Height == target.height;
 }
 
 inline bool Supported(const D3DSURFACE_DESC& desc, const Target& target) noexcept {
@@ -99,29 +98,21 @@ inline bool Supported(const D3DSURFACE_DESC& desc, const Target& target) noexcep
       && !desc.MultiSampleQuality && desc.Width == target.width && desc.Height == target.height;
 }
 
+// Viewport and scissor restrict rasterization within the cleared attachment.
+// Neither changes its pixel mapping. Only a camera fitted to the entire
+// target needs the full viewport and unscaled Z range.
 template <class Device>
-bool FullScissor(Device* native, const Target& target) noexcept {
-  RECT area{};
-  return SUCCEEDED(native->GetScissorRect(&area)) && !area.left && !area.top
-      && area.right == static_cast<LONG>(target.width) && area.bottom == static_cast<LONG>(target.height);
-}
-
-// StateBlock::Apply can change depth state and viewport without a public
-// bind event. Read the effective state only for draws after a matching clear.
-template <class Device>
-DrawEvidence ObserveWrite(Device* native, const Target& target) noexcept {
-  DWORD test = 0, write = 0, compare = 0, scissor = 0;
-  D3DVIEWPORT9 view{};
+DrawEvidence ObserveWrite(Device* native) noexcept {
+  DWORD test = 0, write = 0, compare = 0;
   if (FAILED(native->GetRenderState(D3DRS_ZENABLE, &test))
       || FAILED(native->GetRenderState(D3DRS_ZWRITEENABLE, &write))) return {Write::UNKNOWN, Cause::STATE};
   if (!write) return {Write::NONE, Cause::MASK_OFF};
   if (test == D3DZB_FALSE) return {Write::NONE, Cause::TEST_OFF};
   if (test != D3DZB_TRUE || write != TRUE) return {Write::UNKNOWN, Cause::Z_MODE};
   if (FAILED(native->GetRenderState(D3DRS_ZFUNC, &compare))) return {Write::UNKNOWN, Cause::STATE};
-  if (FAILED(native->GetViewport(&view)) || !Full(view, target)) return {Write::UNKNOWN, Cause::VIEWPORT};
-  if (FAILED(native->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor))
-      || (scissor && !FullScissor(native, target))) return {Write::UNKNOWN, Cause::SCISSOR};
   switch (compare) {
+    case D3DCMP_NEVER:
+    case D3DCMP_EQUAL: return {Write::NONE, Cause::TEST_REJECT};
     case D3DCMP_LESS:
     case D3DCMP_LESSEQUAL: return {Write::FORWARD};
     case D3DCMP_GREATER:
@@ -137,9 +128,8 @@ DrawEvidence ObserveWrite(Device* native, const Target& target) noexcept {
 struct PureState {
   std::optional<uint32_t> test, write;
   std::optional<api::compare_op> compare;
-  bool scissor = false;
 
-  DrawEvidence Observe(IDirect3DDevice9* native, const Target& target, bool reversed) const noexcept {
+  DrawEvidence Observe(bool reversed) const noexcept {
     if (test == D3DZB_FALSE) return {Write::NONE, Cause::TEST_OFF};
     if (write == 0u) return {Write::NONE, Cause::MASK_OFF};
     if (compare == api::compare_op::never || compare == api::compare_op::equal) return {Write::NONE, Cause::TEST_REJECT};
@@ -151,9 +141,6 @@ struct PureState {
         return {Write::UNKNOWN, forward || reverse ? Cause::DIRECTION : Cause::COMPARE};
       }
     }
-    D3DVIEWPORT9 view{};
-    if (FAILED(native->GetViewport(&view)) || !Full(view, target)) return {Write::UNKNOWN, Cause::VIEWPORT};
-    if (scissor && !FullScissor(native, target)) return {Write::UNKNOWN, Cause::SCISSOR};
     return {Write::ATTACHED_DRAW};
   }
 };
@@ -184,8 +171,8 @@ struct BoundProbe {
   DWORD detail = 0;
 };
 
-inline constexpr std::array CAUSE_NAMES = {"unknown", "state_query", "z_mode", "compare", "direction", "viewport",
-        "scissor", "thread", "other_color", "rebind", "clear", "clear_bind", "copy", "retired", "busy",
+inline constexpr std::array CAUSE_NAMES = {"unknown", "state_query", "z_mode", "compare", "direction",
+        "thread", "rebind", "clear", "clear_bind", "copy", "retired", "busy",
         "device", "no_draw", "other_depth", "stream", "test_off", "mask_off", "test_reject"};
 static_assert(CAUSE_NAMES.size() == static_cast<size_t>(Cause::COUNT));
 
@@ -745,7 +732,7 @@ inline void States(api::command_list* list, uint32_t count, const api::dynamic_s
   using State = api::dynamic_state;
   uint32_t first = 0;
   while (first < count && states[first] != State::depth_enable && states[first] != State::depth_write_mask
-         && states[first] != State::depth_func && states[first] != State::scissor_enable) ++first;
+         && states[first] != State::depth_func) ++first;
   if (first == count) return;
   With(list->get_device(), [&](Owner& owner) {
     auto& frame = owner.frame;
@@ -759,7 +746,6 @@ inline void States(api::command_list* list, uint32_t count, const api::dynamic_s
         case State::depth_enable: frame.states.test = values[i]; break;
         case State::depth_write_mask: frame.states.write = values[i]; break;
         case State::depth_func: frame.states.compare = static_cast<api::compare_op>(values[i]); break;
-        case State::scissor_enable: frame.states.scissor = values[i] != 0; break;
         default: break;
       }
     }
@@ -884,7 +870,7 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
       }
     }
     D3DVIEWPORT9 viewport{};
-    const bool full = !count && SUCCEEDED(native->GetViewport(&viewport)) && Full(viewport, frame->target);
+    const bool full = !count && SUCCEEDED(native->GetViewport(&viewport)) && CoversTarget(viewport, frame->target);
     frame->Clear(view.handle, reinterpret_cast<uintptr_t>(texture.Get()), *depth, full);
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -906,13 +892,16 @@ inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances,
         frame->recheck = false;
       }
       if (frame->target.pure) {
-        frame->Draw(frame->states.Observe(native, frame->target, frame->reversed), total);
+        frame->Draw(frame->states.Observe(frame->reversed), total);
         return;  // GetTransform also cannot supply a PURE camera.
       }
-      const auto draw = ObserveWrite(native, frame->target);
+      const auto draw = ObserveWrite(native);
       frame->Draw(draw, total);
       if (!frame->target.motion || frame->invalid || frame->contaminated || draw.state == Write::NONE
           || !frame->ProbeCamera(vertices)) return;
+      D3DVIEWPORT9 viewport{};
+      if (FAILED(native->GetViewport(&viewport)) || !CoversTarget(viewport, frame->target)
+          || viewport.MinZ != 0.f || viewport.MaxZ != 1.f) return;
 
       ComPtr<IDirect3DVertexShader9> shader;
       if (FAILED(native->GetVertexShader(&shader)) || shader) return;
