@@ -2991,8 +2991,8 @@ inline void BindApplicationTagsDx12(temporal_backend::FrameDx12& frame, const or
 
 inline void BindStandaloneSrFields(temporal_backend::FrameDx12& frame, const FeatureState& contract,
                                    const std::shared_ptr<const StreamlineCameraFrame>& explicit_camera,
-                                   bool motion, bool depth) {
-  if (motion) {
+                                   PresentGuideSet::NrFields captured) {
+  if (captured.motion) {
     const auto size = frame.native_motion->GetDesc();
     const auto color_size = frame.color->GetDesc();
     const bool low_resolution = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
@@ -3006,7 +3006,7 @@ inline void BindStandaloneSrFields(temporal_backend::FrameDx12& frame, const Fea
     frame.motion_to_uv_y = contract.motion_scale_y / height;
     frame.motion_includes_jitter = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
   }
-  if (depth) {
+  if (captured.depth) {
     const auto size = frame.native_depth->GetDesc();
     frame.native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
     frame.depth_view_scale_x = static_cast<float>(contract.input_width) / static_cast<float>(size.Width);
@@ -3102,7 +3102,8 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
           frame.native_jitter_known = false;
         }
         if (d) frame.native_depth = d;
-        BindStandaloneSrFields(frame, sr->contract, StandaloneStreamlineCamera(stream, sr, frame.color), m, d);
+        BindStandaloneSrFields(frame, sr->contract, StandaloneStreamlineCamera(stream, sr, frame.color),
+                               {.motion = m != nullptr, .depth = d != nullptr});
       }
     }
     tags = ordinary_sl_guides::ReadMissing(stream.application_output, queue, stream.standalone_source_begin_ns,
@@ -3491,6 +3492,9 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     if (!force_flow && !have.motion) frame.native_motion = CapturedMotion12(*native_guides);
     if (!have.depth) frame.native_depth = CapturedDepth12(*native_guides);
   }
+  // Only these fields have the SR viewport, units and reader. Tags and
+  // Carrier can complete this same frame in different coordinate spaces.
+  const PresentGuideSet::NrFields sr_fields12{frame.native_motion != nullptr, frame.native_depth != nullptr};
   const auto& observed_depth = stream.standalone_depth12;
   const bool ordinary_dlaa = before_nr && dlaa_requested && stream.ordinary_depth_owner
       && owner != ordinary_present_attempts.end() && owner->second.attempt == application_attempt;
@@ -3541,9 +3545,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       && enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent) return;
   const auto explicit_camera = StandaloneStreamlineCamera(stream, native_guides, color);
   if (native_guides != nullptr) {
-    BindStandaloneSrFields(frame, native_guides->contract, explicit_camera,
-                           frame.native_motion && !(sl_tags && sl_tags->motion.texture),
-                           depth_supplied && !(sl_tags && sl_tags->depth.texture));
+    BindStandaloneSrFields(frame, native_guides->contract, explicit_camera, sr_fields12);
   }
   scene_feed::render::Target raster_target;
   bool game_jitter = frame.native_jitter_known;
@@ -3842,8 +3844,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       }
       return submitted;
     }
-    const bool read_capture = native_guides && ((frame.native_motion && !(sl_tags && sl_tags->motion.texture))
-        || (depth_supplied && !(sl_tags && sl_tags->depth.texture)));
+    const bool read_capture = sr_fields12.Any();
     if (read_capture && private_guides && !OrderStandaloneDx12GuideRead(*native_guides, native_queue)) return false;
     const bool local_motion = need_motion && !edited_scene && !carrier_bound
         && depth_turn.BindVelocity(stream, native_queue, frame, shader_read_states);
@@ -3892,14 +3893,14 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       }
     }
     if (submitted && read_capture && read_point.value) {
-      if (frame.native_motion && !sl_tags && stream.standalone_guides.HasGameMotion()) {
+      if (sr_fields12.motion && stream.standalone_guides.HasGameMotion()) {
         stream.standalone_guides.native_motion_source = native_guides->native_motion_source;
       }
-      if (depth_supplied && !sl_tags) stream.standalone_guides.native_depth_source = native_guides->native_depth_source;
+      if (sr_fields12.depth) stream.standalone_guides.native_depth_source = native_guides->native_depth_source;
       if (private_guides != nullptr) {
         stream.standalone_dx12_guides = {.frame = {stream.temporal_epoch, sequence}, .read = native_guides->dx12_guide_read};
       }
-      if (!sl_tags && frame.native_motion && frame.native_jitter_known && depth_supplied && native_guides->dx12_full_sr_output) {
+      if (sr_fields12.motion && sr_fields12.depth && frame.native_jitter_known && native_guides->dx12_full_sr_output) {
         stream.standalone_guides.StampNativePair(native_guides->serial, native_guides->native_motion_source,
             native_guides->native_depth_source, stream.temporal_epoch, sequence,
             {native_guides->contract.jitter_x, native_guides->contract.jitter_y});

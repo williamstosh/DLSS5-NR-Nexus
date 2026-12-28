@@ -7501,6 +7501,36 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         window.standalone_source.application_attempt = source.application_attempt;
         auto input = gpu.Texture(width, height, DXGI_FORMAT_R32_FLOAT);
         auto flat = gpu.Texture(width, height, DXGI_FORMAT_R16_FLOAT);
+        {
+          // Only D comes from this off-centre SR evaluation. The late
+          // half-width Carrier vector is already in unjittered UV units.
+          backend::FrameDx12 mixed{.color = application_color.Get(), .native_depth = input.Get()};
+          const native::PresentGuideSet::NrFields captured{mixed.native_motion != nullptr, mixed.native_depth != nullptr};
+          addon::bridge::SceneDelivery carrier{};
+          carrier.depth.width = width;
+          carrier.depth.height = height;
+          carrier.fields.width = width / 2;
+          carrier.fields.height = height;
+          carrier.fields.jitter_known = 1;
+          carrier.fields.jitter_u = .25f / width;
+          carrier.have_motion = true;
+          carrier.motion = motion.Get();
+          backend::client::GuideSubmission::NativeStates states;
+          Check(states.BindCarrier(&carrier.depth, mixed, &carrier), "add only the missing Carrier vector");
+          native::FeatureState contract;
+          contract.input_width = width / 2;
+          contract.input_height = height / 2;
+          contract.motion_x = 1;
+          contract.motion_scale_x = -2.f;
+          contract.create_flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
+          native::BindStandaloneSrFields(mixed, contract, {}, captured);
+          Check(mixed.native_motion == motion.Get() && mixed.motion_view_scale_x == .5f
+                    && mixed.motion_view_scale_y == 1.f && !mixed.motion_view_offset_x
+                    && mixed.motion_to_uv_x == 1.f && !mixed.motion_includes_jitter
+                    && mixed.native_jitter_u == carrier.fields.jitter_u
+                    && mixed.native_depth == input.Get() && mixed.depth_view_scale_y == .5f,
+                "SR parameters apply only to the captured depth, never to Carrier motion");
+        }
         auto& early = window.standalone_guides;
         early = delivery;
         early.guides.result = backend::Result::READY;
