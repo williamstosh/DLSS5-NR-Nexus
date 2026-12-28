@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 
 #include "../../bridge/vulkan.hpp"
+#include "../../bridge/vulkan_wsi/depth_resolve.hpp"
 #include "../vulkan_test_device.hpp"
 
 #include <DirectXPackedVector.h>
@@ -29,6 +30,8 @@ constexpr uint32_t HEIGHT = 69;
 void Check(bool condition, const char* reason) {
   if (!condition) throw std::runtime_error(reason);
 }
+
+#include "vulkan_depth_resolve.hpp"
 
 struct Device final : vk::DeviceApiStubs {
   vk::VulkanContext* gpu = nullptr;
@@ -389,7 +392,7 @@ int main(int argc, char** argv) {
         api.desc = {WIDTH, HEIGHT, 1, 1, test.api, 1, memory_heap::gpu_only, resource_usage::copy_source};
         std::vector<uint8_t> data(WIDTH * HEIGHT * test.bpp);
         const VkBufferCreateInfo upload_desc{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = data.size(), .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+            .size = data.size(), .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
         VkBuffer upload = VK_NULL_HANDLE;
         vk::Require(gpu.DeviceProc<PFN_vkCreateBuffer>("vkCreateBuffer")(gpu.device, &upload_desc, nullptr, &upload),
             "upload buffer");
@@ -419,6 +422,7 @@ int main(int argc, char** argv) {
         resource snapshot{};
         uint32_t depth_frames = 0;
         if (test.api == format::r8g8b8a8_unorm) {
+          ms_depth::Exercise(gpu, upload, host, memory, semaphore);
           // Reuse the two synchronization runs to exercise both export precisions.
           sink.depth_format = semaphore ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R32_FLOAT;
           constexpr auto usage = resource_usage::copy_source | resource_usage::copy_dest | resource_usage::unordered_access;

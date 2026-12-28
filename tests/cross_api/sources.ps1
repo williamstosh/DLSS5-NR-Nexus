@@ -153,6 +153,9 @@ try {
                     'gl' { $required += 'pixels=exact orientation=top-left state=preserved reset=pass' }
                     'vulkan' {
                         $arguments = @('--vendor',$VulkanVendor.ToLowerInvariant())
+                        foreach ($layout in 'attachment','read-only') {
+                            $required += "^(NATIVE_GPU VulkanDepthMS layout=$layout D24S8 samples=4->1 .* repeat=2 verified_pixels=[1-9]|SKIP VulkanDepthMS layout=$layout reason=)"
+                        }
                         $required += @('^NATIVE_GPU VulkanDepth sync=external target=R16 ', '^NATIVE_GPU VulkanDepth sync=local target=R32 ')
                         $required += @(' sync=external ',' sync=local ',$(if ($VulkanVendor -eq 'amd') {' vendor=1002 '} else {' vendor=10de '}))
                     }
