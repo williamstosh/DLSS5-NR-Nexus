@@ -1151,7 +1151,8 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
       .width = guides.extent.width, .height = guides.extent.height, .depth = mask_depth, .inputs = selected,
       .depth_frame = mask_depth_frame, .accepted_depth_frame = window->control_mask_depth_frame,
       .look_source = look_source, .look_queue = source.queue, .look_motion = guides.motion,
-      .look_origin = look_origin, .look_delivery = &look_delivery}, &evaluated_model, nullptr,
+      .look_origin = look_origin, .look_delivery = &look_delivery,
+      .diagnostic_epoch = source.source_epoch, .diagnostic_sequence = source.source_sequence}, &evaluated_model, nullptr,
       expected_configuration);
   if (result == NrDeclineReason::kCount) {
     const resource_usage write_back[]{resource_usage::copy_dest, resource_usage::copy_source};

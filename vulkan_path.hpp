@@ -42,6 +42,7 @@
 #include <vulkan/vk_layer.h>
 #include "../../utils/directx.hpp"
 #include "temporal/vk_device.hpp"
+#include "ui/layer_view_capture_vk.hpp"
 #include "temporal/vk_present_wait.hpp"
 #include "temporal/vk_window_teardown.hpp"
 #include "temporal/vk_borrowed_primary.hpp"
@@ -337,6 +338,7 @@ struct Feature {
   std::unique_ptr<Feature> render;
   std::vector<RenderColor> render_colors;
   std::vector<Workset> worksets;
+  ui::layer_view::CaptureVk layer_view;
   std::vector<Workset> retired_worksets;
   // Feature 18 slots are local to this group; each uses its own model grid.
   // Retired handles stay alive until their recorded commands cannot replay.
@@ -3688,6 +3690,7 @@ struct PresentGuideEvidence {
   VkImage look_motion = VK_NULL_HANDLE;
   look::AccumulationMotion look_origin = look::AccumulationMotion::NONE;
   std::shared_ptr<look::ColorDelivery>* look_delivery = nullptr;
+  uint64_t diagnostic_epoch = 0, diagnostic_sequence = 0;
 };
 
 // An intermediate FP16 image can be exposure-relative. A swapchain declared
@@ -5517,6 +5520,80 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     nr_passes.fetch_add(1, std::memory_order_relaxed);
     ++recorded_passes;
     slot.fail_count = 0;
+    namespace lv = ui::layer_view;
+    if (pass + 1u == passes && lv::ObserveWanted(lv::Reader::NR)) {
+      try {
+        // Only the final evaluated pass is the selected NR reader. Its
+        // actual bound inputs can differ from the captured source planes
+        // (foveated guides, zero motion/flat depth, per-pass resolution).
+        const auto* mv = spatial ? &compact_motion : fallback_motion ? &zero_motion : motion;
+        const auto* dv = spatial ? &compact_depth : fallback_depth ? &flat_depth : depth;
+        const auto origin = [](scene_feed::Source source) {
+          using S = scene_feed::Source;
+          switch (source) {
+            case S::GAME: return lv::Origin::GAME;
+            case S::DISCOVERED: return lv::Origin::DISCOVERED;
+            case S::RECONSTRUCTED: return lv::Origin::RECONSTRUCTED;
+            case S::AMD: return lv::Origin::AMD;
+            case S::NVOF: return lv::Origin::NVOF;
+            case S::PLANE: return lv::Origin::PLANE;
+            case S::NEUTRAL: return lv::Origin::NEUTRAL;
+            default: return lv::Origin::UNKNOWN;
+          }
+        };
+        const auto plane = [](const NVSDK_NGX_Resource_VK* resource, uint32_t x, uint32_t y,
+                              uint32_t w, uint32_t h, lv::Origin origin) {
+          if (!resource) return lv::PlaneDetails{};
+          const auto& view = resource->Resource.ImageViewInfo;
+          return lv::PlaneDetails{reinterpret_cast<uintptr_t>(view.Image), static_cast<uint32_t>(view.Format),
+              {.x = x, .y = y, .width = w, .height = h}, origin};
+        };
+        const uint32_t mw = spatial ? model_size.width : fallback_motion ? width : motion_width;
+        const uint32_t mh = spatial ? model_size.height : fallback_motion ? height : motion_height;
+        const uint32_t dw = spatial ? model_size.width : fallback_depth ? width : render_width;
+        const uint32_t dh = spatial ? model_size.height : fallback_depth ? height : render_height;
+        const float sx = spatial || fallback_motion ? 1.f : motion_scale_x * motion_scale_x_multiplier.load();
+        const float sy = spatial || fallback_motion ? 1.f : motion_scale_y * motion_scale_y_multiplier.load();
+        float jx = 0.f, jy = 0.f;
+        const bool jitter_bound = GetFloatIfPresent(nr, "DLSSNR.JitterOffsetX", jx)
+            && GetFloatIfPresent(nr, "DLSSNR.JitterOffsetY", jy);
+        const bool near_one = fallback_depth || (model_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+        lv::Details details{.api = lv::Api::VULKAN, .consumer = lv::Reader::NR,
+            .device = reinterpret_cast<uintptr_t>(device), .context = reinterpret_cast<uintptr_t>(handle),
+            .color = reinterpret_cast<uintptr_t>(proxy_vk.Resource.ImageViewInfo.Image),
+            .epoch = present_evidence.diagnostic_epoch, .sequence = present_evidence.diagnostic_sequence,
+            .motion = plane(mv, spatial || fallback_motion ? 0u : motion_x, spatial || fallback_motion ? 0u : motion_y,
+                            mw, mh, fallback_motion ? lv::Origin::NEUTRAL : origin(selected.motion)),
+            .depth = plane(dv, spatial || fallback_depth ? 0u : depth_base_x, spatial || fallback_depth ? 0u : depth_base_y,
+                           dw, dh, fallback_depth ? lv::Origin::PLANE : origin(selected.depth)),
+            .motion_scale_x = sx, .motion_scale_y = sy, .jitter_x = jx, .jitter_y = jy,
+            .jitter_known = jitter_bound, .reset = slot.model_reset != 0, .depth_direction_known = true,
+            .depth_near_one = near_one, .render_width = model_size.width, .render_height = model_size.height,
+            .output_width = model_size.width, .output_height = model_size.height};
+        lv::StampDetails(details);
+        lv::PublishDetails(details);
+        if (lv::Wanted(lv::Reader::NR)) {
+          const auto queue = input.vulkan_present_route ? present_evidence.look_queue : BorrowedPrimaryQueue(device, command_buffer);
+          const auto proof = std::make_shared<GuideSubmitProof>();
+          proof->expected = queue;
+          guide_submissions.Register(command_buffer, proof);
+          lv::Ready ready = [proof](uintptr_t queue) {
+            return proof->latest.load(std::memory_order_acquire) != 0
+                && queue && queue == reinterpret_cast<uintptr_t>(proof->expected);
+          };
+          lv::Retired retired = [proof] { return proof->recording_ended.load(std::memory_order_acquire); };
+          lv::Inputs view{.depth = details.depth.region, .motion = details.motion.region,
+              .current = {.width = model_size.width, .height = model_size.height},
+              .motion_to_uv_x = sx / mw, .motion_to_uv_y = sy / mh,
+              .depth_direction_known = true, .depth_near_one = near_one};
+          feature.layer_view.Record(cmd, details, view,
+              {{{details.depth.resource}, {details.motion.resource}, {details.color}}},
+              std::move(ready), std::move(retired), reinterpret_cast<uintptr_t>(queue));
+        }
+      } catch (...) {
+        // Debug observation cannot alter NR success or the color commit.
+      }
+    }
 
     // Physical chain history is published only after the full color delivery.
     const bool mask_bound = pass_control_mask_eligible;
@@ -5734,6 +5811,11 @@ inline void ShutdownNr(VkDevice device = VK_NULL_HANDLE) {
 inline void OnDestroyGameDevice() {
   spatial_monitor.EndDevice();
   reshade::api::device* const device = game_api_device.load(std::memory_order_relaxed);
+  // All Vulkan work is complete on this actual device destruction.
+  if (device) {
+    ui::layer_view::ForgetConsumed(device->get_native());
+    ui::layer_view::ForgetVkDevice(device);
+  }
   if (runtime.device != nullptr && runtime.present_owned) {
     // No-SR games never initialize or shut down NGX. This add-on owns the
     // runtime initialized by Present, and the Vulkan device is still valid
