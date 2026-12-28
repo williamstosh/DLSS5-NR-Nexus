@@ -79,9 +79,11 @@ function New-WglExports([string]$Directory, [string]$Arch) {
     if ($Arch -eq 'x86') {
         $exports.Add('  NexusWglControlV1=_NexusWglControlV1@12')
         $exports.Add('  NexusWglDelegateV1=_NexusWglDelegateV1@8')
+        $exports.Add('  NexusWglExclusiveV1=_NexusWglExclusiveV1@4')
     } else {
         $exports.Add('  NexusWglControlV1')
         $exports.Add('  NexusWglDelegateV1')
+        $exports.Add('  NexusWglExclusiveV1')
     }
     $exports | Set-Content -LiteralPath (Join-Path $Directory 'wgl.def') -Encoding ascii
     $wrappers | Set-Content -LiteralPath (Join-Path $Directory 'wgl_exports.inc') -Encoding ascii

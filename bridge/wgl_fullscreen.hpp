@@ -55,6 +55,19 @@ class WglFullscreen {
     return force_;
   }
 
+  bool Owned(const wchar_t* display = nullptr) noexcept {
+    std::lock_guard lock(mutex_);
+    return owner_.module && (!display || !_wcsicmp(display, desktop_.name));
+  }
+
+  bool OwnsWindow(HWND window) noexcept {
+    if (!window || !Owned()) return false;
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    const auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+    return monitor && GetMonitorInfoW(monitor, &info) && Owned(info.szDevice);
+  }
+
   static bool SameMode(const DEVMODEW& left, const DEVMODEW& right) noexcept {
     return left.dmPelsWidth == right.dmPelsWidth && left.dmPelsHeight == right.dmPelsHeight
         && left.dmBitsPerPel == right.dmBitsPerPel && left.dmDisplayFrequency == right.dmDisplayFrequency
@@ -278,6 +291,7 @@ inline bool DxvkModule(HMODULE module) noexcept {
 
 void Update(const char* section, const char* key, const std::vector<std::string>& values);
 bool PreferCopy() noexcept;
+BOOL WINAPI ReadExclusive(HWND window) noexcept;
 }  // namespace wgl
 
 }  // namespace renodx::addons::dlss5::bridge
@@ -291,6 +305,7 @@ static WglFullscreen ledger;
 static std::atomic_bool eligible{false};
 static std::atomic_bool dxvk_host{false};
 static std::atomic_bool bridge_enabled{false};
+static std::atomic_bool automatic{false};
 static std::atomic_bool installed{false};
 static std::once_flag installation;
 static thread_local bool forwarding = false;
@@ -430,14 +445,17 @@ static void Install() {
   installed.store(reshade::hook::apply_queued_actions() && complete);
 }
 
+BOOL WINAPI ReadExclusive(HWND window) noexcept { return ledger.OwnsWindow(window); }
+
 bool PreferCopy() noexcept {
-  return bridge_enabled.load() && !dxvk_host.load() && ledger.Forced();
+  return bridge_enabled.load() && !dxvk_host.load() && ledger.Forced() && (!automatic.load() || ledger.Owned());
 }
 
 void Update(const char* section, const char* key, const std::vector<std::string>& values) {
   if (!eligible.load() || !section || !key || std::strcmp(section, WglFullscreen::SECTION)
       || std::strcmp(key, WglFullscreen::KEY)) return;
-  const bool force = WglFullscreen::Enabled(values);
+  automatic.store(values.size() == 1 && values.front() == "2");
+  const bool force = WglFullscreen::Enabled(values) || automatic.load();
   if (force) std::call_once(installation, Install);
   ledger.Configure(force && installed.load());
   if (force || installed.load()) {
@@ -456,7 +474,12 @@ static void Attach(const Config& config, bool dxvk = false) {
   bridge_enabled.store(enabled.empty() || WglFullscreen::Enabled(enabled));
   std::vector<std::string> values;
   if (!config.get(WglFullscreen::SECTION, WglFullscreen::KEY, values)) {
-    config.get("NR-Nexus-Bridge", "SourceBorderless", values);
+    if (config.get("NR-Nexus-Bridge", "SourceBorderless", values)) {
+      values = {WglFullscreen::Enabled(values) ? "1" : "0"};
+    } else {
+      std::vector<std::string> windowed;
+      values = {config.get("NR-Nexus-Bridge", "SourceWindowed", windowed) ? "0" : "2"};
+    }
   }
   dxvk_host.store(dxvk);
   eligible.store(true);

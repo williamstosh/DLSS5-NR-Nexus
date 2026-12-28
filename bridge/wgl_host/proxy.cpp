@@ -192,7 +192,7 @@ extern "C" BOOL WINAPI Proxy_wglSwapBuffers(HDC dc) {
 
 extern "C" BOOL WINAPI NexusWglControlV1(HMODULE addon, HMODULE host, DWORD request) {
   if (!addon || !host || host != companion::host || !companion::Official(host) ||
-      (request > (companion::ENABLED | companion::FORCED) && request != companion::UNBIND)) return FALSE;
+      (request != companion::UNBIND && (request & ~(companion::ENABLED | companion::FORCED | companion::AUTO)))) return FALSE;
   if (request == companion::UNBIND) {
     if (!Origin(addon, frontend_bytes.load(), _ReturnAddress())) return FALSE;
     if (!frontend.compare_exchange_strong(addon, nullptr)) return FALSE;
@@ -215,7 +215,7 @@ extern "C" BOOL WINAPI NexusWglControlV1(HMODULE addon, HMODULE host, DWORD requ
   host_bytes.store(host_image.SizeOfImage);
   const bool enabled = (request & companion::ENABLED) != 0;
   companion::configured.store(true);
-  companion::Configure(enabled, (request & companion::FORCED) != 0);
+  companion::Configure(enabled, (request & companion::AUTO) ? 2u : (request & companion::FORCED) ? 1u : 0u);
   epoch.fetch_add(1);
   if (enabled && !wgl::dxvk_host.load() && !bridge::engine_display::direct && !scoped) {
     scoped = AttachSwap();
@@ -223,6 +223,10 @@ extern "C" BOOL WINAPI NexusWglControlV1(HMODULE addon, HMODULE host, DWORD requ
                        unsigned(scoped), companion::imports.Rejection());
   }
   return TRUE;
+}
+
+extern "C" BOOL WINAPI NexusWglExclusiveV1(HWND window) {
+  return wgl::ReadExclusive(window) || (bridge::engine_display::owner && bridge::engine_display::ledger.OwnsWindow(window));
 }
 
 extern "C" BOOL WINAPI NexusWglDelegateV1(const void* chain, HDC dc) {

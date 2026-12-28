@@ -148,7 +148,9 @@ inline void AttachDisplay() noexcept {
   wgl::Install();
 }
 
-inline void Configure(bool enabled, bool forced) noexcept {
+inline void Configure(bool enabled, uint32_t mode) noexcept {
+  const bool forced = mode != 0;
+  wgl::automatic.store(mode == 2);
   wgl::bridge_enabled.store(enabled);
   if (engine_display::owner) {
     engine_display::ledger.Configure(enabled && forced);
@@ -167,17 +169,21 @@ inline void ReadPolicy() noexcept {
   using Read = bool (*)(void*, void*, const char*, const char*, char*, size_t*);
   const auto read = std::bit_cast<Read>(GetProcAddress(host, "ReShadeGetConfigValue"));
   if (!read) return;
-  const auto flag = [read](const char* section, const char* key) -> std::optional<bool> {
+  const auto flag = [read](const char* section, const char* key) -> std::optional<uint32_t> {
     char value[8]{};
     size_t bytes = sizeof(value);
     if (!read(nullptr, nullptr, section, key, value, &bytes)) return std::nullopt;
-    return bytes == 2 && value[0] == '1' && value[1] == 0;
+    return bytes == 2 && value[1] == 0 && (value[0] == '1' || value[0] == '2') ? unsigned(value[0] - '0') : 0u;
   };
   // The display request can precede AddonInit. Honor the same legacy
   // borderless opt-in without promoting the old windowed-only preference.
   auto force = flag(WglFullscreen::SECTION, WglFullscreen::KEY);
-  if (!force) force = flag("NR-Nexus-Bridge", "SourceBorderless");
-  Configure(flag("NR-Nexus-Bridge", "Enabled").value_or(true), force.value_or(false));
+  if (!force) {
+    const auto legacy = flag("NR-Nexus-Bridge", "SourceBorderless");
+    if (legacy) force = *legacy == 1 ? 1u : 0u;
+    else if (flag("NR-Nexus-Bridge", "SourceWindowed")) force = 0u;
+  }
+  Configure(flag("NR-Nexus-Bridge", "Enabled").value_or(1) == 1, force.value_or(2));
 }
 
 }  // namespace renodx::addons::dlss5::bridge::wgl_host

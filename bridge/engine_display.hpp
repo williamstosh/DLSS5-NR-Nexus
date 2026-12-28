@@ -74,7 +74,7 @@ inline bool Attach(wgl_host::Imports& imports, HMODULE device, bool native, void
   normalized = !native && embedded_dx9::Attach(imports, device,
       []() noexcept {
         read_policy();
-        return ledger.Forced();
+        return ledger.Forced() && (!wgl::automatic.load() || ledger.Owned());
       },
       [](DWORD, DWORD result) noexcept {
         static std::atomic_bool reported{false};

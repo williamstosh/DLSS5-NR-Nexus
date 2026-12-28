@@ -199,6 +199,8 @@ auto call(LONG(WINAPI*)(const Char*, Mode*, HWND, DWORD, void*)) { return &Origi
 #define LockResource Bytes
 #define EnumDisplayDevicesW Devices
 #define EnumDisplaySettingsW Settings
+#define MonitorFromWindow Monitor
+#define GetMonitorInfoW DisplayInfo
 #ifdef NR_TEST_STAGED_WGL
 #include <nexus_wgl_fullscreen.hpp>
 #include <nexus_wgl_swap.hpp>
@@ -219,8 +221,6 @@ auto call(LONG(WINAPI*)(const Char*, Mode*, HWND, DWORD, void*)) { return &Origi
 #define GetForegroundWindow Foreground
 #define GetAncestor Root
 #define GetWindowThreadProcessId WindowOwner
-#define MonitorFromWindow Monitor
-#define GetMonitorInfoW DisplayInfo
 #define ClientToScreen ToScreen
 #include "../../bridge/wgl_presentation.hpp"
 #undef ClientToScreen
@@ -248,6 +248,7 @@ struct Config {
       values = {enabled};
       return true;
     }
+    if (!strcmp(section, "NR-Nexus-Bridge") && !strcmp(key, "SourceWindowed")) return false;
     if (!strcmp(section, "NR-Nexus-Bridge") && !strcmp(key, "SourceBorderless")) {
       Check(missing, "explicit fullscreen setting must take precedence");
       if (!legacy) return false;
@@ -323,7 +324,14 @@ void PixelFormat() {
   host::Attach(Config{false, nullptr, false, "1"});
   Check(!host::PreferCopy(), "follow overrides legacy borderless");
   host::Attach(Config{false, nullptr, true, nullptr});
-  Check(!host::PreferCopy(), "missing settings follow the game");
+  Check(!host::PreferCopy() && host::automatic.load() && host::ledger.Forced(),
+        "fresh Auto waits for an actual virtual fullscreen request before preferring copy");
+  auto auto_mode = Description<DEVMODEA>();
+  Check(host::Change(&auto_mode, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL && host::ledger.Owned(DISPLAY)
+            && !host::ledger.Owned(SECOND) && host::ReadExclusive(window_handle) && !host::ReadExclusive(nullptr)
+            && host::PreferCopy(), "Auto selects only the requested display");
+  host::Change<DEVMODEA>(nullptr, CDS_FULLSCREEN);
+  Check(!host::ledger.Owned() && !host::PreferCopy(), "Auto leaves ordinary windows untouched after virtual exit");
   host::Attach(Config{true, "0"});
   Check(!host::PreferCopy(), "disabled bridge overrode WGL selection");
   host::Attach(Config{true, "1"});

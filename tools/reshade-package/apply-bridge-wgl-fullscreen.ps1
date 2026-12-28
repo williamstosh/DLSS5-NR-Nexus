@@ -73,6 +73,16 @@ Add-WglSource $wgl '#include <algorithm> // std::any_of, std::find_if' @'
 #include "../nexus_wgl_fullscreen.hpp"
 #define NR_NEXUS_WGL_DELEGATE 1
 #ifdef _M_IX86
+#pragma comment(linker, "/EXPORT:ReShadeNexusWglExclusiveV1=_ReShadeNexusWglExclusiveV1@4")
+extern "C"
+#else
+extern "C" __declspec(dllexport)
+#endif
+BOOL WINAPI ReShadeNexusWglExclusiveV1(HWND window)
+{
+	return renodx::addons::dlss5::bridge::wgl::ReadExclusive(window);
+}
+#ifdef _M_IX86
 #pragma comment(linker, "/EXPORT:ReShadeNexusDelegateWglSwap=_ReShadeNexusDelegateWglSwap@8")
 extern "C"
 #else
