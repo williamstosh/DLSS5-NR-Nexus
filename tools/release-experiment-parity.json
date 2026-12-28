@@ -866,7 +866,7 @@
         ["bridge/frontend.cpp", "candidate = depth9_scope.GetCandidate(page->route.width, page->route.height, sink.RequestedCamera());"],
         ["bridge/frontend.cpp", "auto result = output->dx9.Depth().Convert("],
         ["bridge/depth_events_dx9.hpp", "Candidate GetCandidate(UINT width, UINT height, bool motion = false)"],
-        ["bridge/dx9.hpp", "sink->Submit9(context_.Get(), latest->color.Get(), latest->capture_qpc, latest->depth)"],
+        ["bridge/dx9.hpp", "return sink->Submit9(context, color, stamp, latest->depth, latest->scene.ready);"],
         ["bridge/producer.hpp", "depth.source_qpc != source_qpc"],
         ["bridge/producer.hpp", "normalized_.Copy11(channel, index, device, immediate, depth.texture"],
         ["bridge/frontend.cpp", "gl_depth = bridge::depth_gl::Seal(queue, chain);"],

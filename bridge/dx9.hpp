@@ -22,6 +22,7 @@
 #include <type_traits>
 
 #include "depth_source_dx9.hpp"
+#include "scene_legacy_dx9.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
@@ -160,24 +161,31 @@ class Dx9Source {
     }
     if (latest == nullptr) return false;
     latest->owner = Slot::READING;
-    // The EVENT covers both images. A delayed completion may only consume
-    // its own plane, never a candidate from the current Present.
+    // Only the EVENT's own color slot can supply a delayed plane.
+    const bool paired = latest->depth.source_qpc == latest->capture_qpc && latest->plane.Owns(latest->depth);
+    if (!paired) latest->depth = {};
+    auto* context = context_.Get();
+    auto* color = latest->color.Get();
+    const auto stamp = latest->capture_qpc;
+    constexpr bool has_fields = requires { sink->Submit9(context, color, stamp, latest->depth, latest->scene.ready); };
+    constexpr bool has_depth = requires { sink->Submit9(context, color, stamp, latest->depth); };
     const auto submit = [&] {
-      if constexpr (requires { sink->Submit9(context_.Get(), latest->color.Get(), latest->capture_qpc, latest->depth); }) {
-        if (latest->depth.source_qpc == latest->capture_qpc && latest->plane.Owns(latest->depth)) {
-#if defined(NR_NEXUS_DEV_CONTROL)
-          ++status_.depth_pairs_forwarded;
-#endif
-          const bool submitted = sink->Submit9(context_.Get(), latest->color.Get(), latest->capture_qpc, latest->depth);
-#if defined(NR_NEXUS_DEV_CONTROL)
-          status_.depth_pairs_color_accepted += submitted;
-#endif
-          return submitted;
+      if constexpr (has_fields) {
+        if (paired || latest->scene.ready.sequence) {
+          return sink->Submit9(context, color, stamp, latest->depth, latest->scene.ready);
         }
+      } else if constexpr (has_depth) {
+        if (paired) return sink->Submit9(context, color, stamp, latest->depth);
       }
-      return sink->Submit11(context_.Get(), latest->color.Get(), latest->capture_qpc);
+      return sink->Submit11(context, color, stamp);
     };
     const bool accepted = submit();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if constexpr (has_fields || has_depth) {
+      status_.depth_pairs_forwarded += paired;
+      status_.depth_pairs_color_accepted += paired && accepted;
+    }
+#endif
     if (accepted) {
       if (latest->capture_qpc == current_qpc_) {
         ++status_.same_frame;
@@ -210,7 +218,8 @@ class Dx9Source {
 
  public:
   template <class Sink, bool FLUSH_AFTER_DELAY = true, class Begin = std::nullptr_t, class Capture = std::nullptr_t>
-  bool Present(IDirect3DSurface9* back_buffer, Sink* sink, Begin begin_frame = nullptr, Capture capture_depth = nullptr) {
+  bool Present(IDirect3DSurface9* back_buffer, Sink* sink, Begin begin_frame = nullptr, Capture capture_depth = nullptr,
+               const legacy::Frame& fields = {}) {
     if (back_buffer == nullptr || sink == nullptr) {
       status_.error = E_POINTER;
       return false;
@@ -293,6 +302,7 @@ class Dx9Source {
         if (slot.owner == Slot::FREE) {
           slot.depth = {};
           slot.plane.ReleaseIfIdle();
+          slot.scene.Retire();
           if (!next) {
             next = &slot;
           }
@@ -306,6 +316,12 @@ class Dx9Source {
             if (next->plane.Owns(depth)) {
               depth.source_qpc = capture.QuadPart;
               next->depth = depth;
+            }
+          }
+          if constexpr (requires { sink->GetSceneTicket(capture.QuadPart); }) {
+            if (const auto ticket = sink->GetSceneTicket(capture.QuadPart); ticket.sequence) {
+              next->scene.Capture(device.Get(), relay_.Get(), fields, ticket.generation, ticket.sequence,
+                                  format9_, format11_, next->depth.texture != nullptr);
             }
           }
           hr = next->ready->Issue(D3DISSUE_END);
@@ -463,6 +479,7 @@ class Dx9Source {
     Ptr<ID3D11Texture2D> color;
     depth9::Plane plane;
     depth9::Ready depth;
+    legacy::Slot9 scene;
     Ptr<ID3D11Fence> consumed;
     uint64_t consumed_value = 0;
   };

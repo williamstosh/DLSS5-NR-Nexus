@@ -43,11 +43,13 @@ class Plane {
   Microsoft::WRL::ComPtr<IDirect3DSurface9> target_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> opened_;
   DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
+  UINT width_ = 0, height_ = 0;
   ULONGLONG used_ = 0;
 
-  HRESULT Allocate(IDirect3DDevice9* device, ID3D11Device* relay, UINT width, UINT height, DXGI_FORMAT format) noexcept {
-    if (format_ == format) return S_OK;
-    const auto source = (format == DXGI_FORMAT_R16_FLOAT ? D3DFMT_R16F : D3DFMT_R32F);
+  HRESULT Allocate(IDirect3DDevice9* device, ID3D11Device* relay, UINT width, UINT height, DXGI_FORMAT format,
+                   D3DFORMAT source = D3DFMT_UNKNOWN) noexcept {
+    if (format_ == format && width_ == width && height_ == height) return S_OK;
+    if (source == D3DFMT_UNKNOWN) source = format == DXGI_FORMAT_R16_FLOAT ? D3DFMT_R16F : D3DFMT_R32F;
     // The level-zero surface, not a CloseHandle owner, keeps this KMT allocation alive.
     Microsoft::WRL::ComPtr<IDirect3DTexture9> texture;
     HANDLE handle = nullptr;
@@ -64,11 +66,23 @@ class Plane {
       return DXGI_ERROR_UNSUPPORTED;
     }
     next.format_ = format;
+    next.width_ = width;
+    next.height_ = height;
     *this = std::move(next);
     return S_OK;
   }
 
  public:
+  // Each plane uses the color slot's existing producer EVENT and reader fence.
+  ID3D11Texture2D* Copy(IDirect3DDevice9* device, ID3D11Device* relay, IDirect3DSurface9* source,
+                        UINT width, UINT height, D3DFORMAT format9, DXGI_FORMAT format11,
+                        const RECT* from, const RECT* to) noexcept {
+    if (FAILED(Allocate(device, relay, width, height, format11, format9))
+        || FAILED(device->StretchRect(source, from, target_.Get(), to, D3DTEXF_NONE))) return nullptr;
+    used_ = GetTickCount64();
+    return opened_.Get();
+  }
+
   bool Owns(const Ready& depth) const noexcept {
     return depth.texture && depth.texture == opened_.Get() && depth.format == format_
         && depth.generation && depth.route_generation && depth.sequence;
