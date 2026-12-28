@@ -42,6 +42,10 @@ struct PresentInputDx12 {
   float jitter_x = 0.f, jitter_y = 0.f;
   float delta_ms = 0.f;
   bool motion_includes_jitter = false;
+  bool viewport_shifted = false;
+  // Optical flow follows the raster. Game and reconstructed UV motion
+  // already exclude raster displacement.
+  std::array<float, 2> raster_delta{};
   // Only the live output owner may transfer a preparation for this source
   // generation. While a requested preparation is pending, pass a null handle
   // through this pointer to avoid falling back to synchronous Feature Create.
@@ -72,6 +76,7 @@ enum PresentFlagDx12 : uint32_t {
   SRGB_OUTPUT = 16u,
   AMD_CURRENT_ONLY = 32u,
   LDR = 64u,
+  VIEWPORT_SHIFTED = 128u,
 };
 
 struct PresentConstantsDx12 {
@@ -80,8 +85,9 @@ struct PresentConstantsDx12 {
   uint32_t flags = 0;
   float code_black = 0.f, code_range = 1.f;
   uint32_t reserved = 0;
+  std::array<float, 2> raster_delta{};
 };
-static_assert(sizeof(PresentConstantsDx12) == 12 * sizeof(uint32_t));
+static_assert(sizeof(PresentConstantsDx12) == 14 * sizeof(uint32_t));
 
 inline bool IsSrgb(DXGI_FORMAT format) {
   return format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
@@ -252,15 +258,19 @@ class PresentDx12 {
       constants.code_black = (ten_bit ? 64.f / 1023.f : 16.f / 255.f);
       constants.code_range = (ten_bit ? 876.f / 1023.f : 219.f / 255.f);
     }
-    const bool prepare_color = hdr_pq || studio || srv_format != desc.Format || IsSrgb(srv_format);
-    const bool expand_guides = guides->width != source_width || guides->height != desc.Height;
+    const bool convert = hdr_pq || studio || srv_format != desc.Format || IsSrgb(srv_format);
+    const bool expand = guides->width != source_width || guides->height != desc.Height;
+    const bool prepare_color = convert || input.viewport_shifted;
+    const bool expand_guides = expand || input.viewport_shifted;
+    constants.raster_delta = input.raster_delta;
     constants.flags = (prepare_color ? PREPARE_COLOR : 0u) | (expand_guides ? EXPAND_GUIDES : 0u)
                       | (hdr_pq ? PQ : 0u) | (IsSrgb(srv_format) ? SRGB_INPUT : 0u) | (IsSrgb(rtv_format) ? SRGB_OUTPUT : 0u)
-                      | (use_conflict ? AMD_CURRENT_ONLY : 0u) | (sdr ? LDR : 0u);
+                      | (use_conflict ? AMD_CURRENT_ONLY : 0u) | (sdr ? LDR : 0u)
+                      | (input.viewport_shifted ? VIEWPORT_SHIFTED : 0u);
     // A measured phase and zero fallback use the same NGX configuration.
     // Only motion encoding changes the feature flags. Carry a phase-mode
     // transition into the submitted history reset, not a feature rebuild.
-    const Shape shape{.source_width = source_width, .source_height = desc.Height, .guide_width = guides->width, .guide_height = guides->height, .width = constants.width, .height = constants.height, .x = constants.x, .y = constants.y, .source_format = desc.Format, .rtv_format = rtv_format, .space = source->color_space, .prepare_color = prepare_color, .expand_guides = expand_guides, .mv_has_jitter = input.motion_includes_jitter, .upscale = upscale};
+    const Shape shape{.source_width = source_width, .source_height = desc.Height, .guide_width = guides->width, .guide_height = guides->height, .width = constants.width, .height = constants.height, .x = constants.x, .y = constants.y, .source_format = desc.Format, .rtv_format = rtv_format, .space = source->color_space, .prepare_color = convert, .expand_guides = expand, .mv_has_jitter = input.motion_includes_jitter, .upscale = upscale};
     const auto configuration = FeatureConfiguration(shape.width, shape.height, !sdr, shape.mv_has_jitter, upscale);
     const bool material_changed = runtime_ != nullptr && (runtime_ != runtime || queue_.Get() != input.queue || shape_ != shape);
     if ((material_changed || context_ == nullptr) && input.prepared_feature != nullptr) {
@@ -287,6 +297,12 @@ class PresentDx12 {
         const auto ready = ContextDx12::Create(runtime, configuration, &context_);
         if (ready.result != Result::READY) return {.status = ready};
       }
+    }
+    // A real viewport offset needs edge treatment only for the frames that
+    // used it. Add private scratch without retiring the live DLSS feature.
+    if (input.viewport_shifted && (!color_ || !motion_ || !depth_ || !prepare_)) {
+      const auto ready = EnsurePreparation(runtime->device.Get(), shape, input.shaders, true, true);
+      if (ready.result != Result::READY) return {.status = ready};
     }
     Collect();
     const auto free = std::find_if(slots_.begin(), slots_.end(), [](const Slot& slot) { return slot.recording == 0; });
@@ -491,6 +507,33 @@ class PresentDx12 {
   };
   static constexpr uint32_t VIEWS_PER_SLOT = 9;
 
+  static HRESULT MakeTexture(ID3D12Device* device, const Shape& shape, DXGI_FORMAT format, Resource* image, bool target = false) {
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    const bool scale = target && shape.upscale.width != 0;
+    const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = scale ? shape.upscale.width : shape.width, .Height = scale ? shape.upscale.height : shape.height,
+        .DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = {1, 0},
+        .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                           nullptr, IID_PPV_ARGS(image->ReleaseAndGetAddressOf()));
+  }
+
+  Status EnsurePreparation(ID3D12Device* device, const Shape& shape, const PresentShadersDx12& shaders,
+                           bool color, bool guides) {
+    HRESULT hr = S_OK;
+    if (!prepare_) {
+      const D3D12_COMPUTE_PIPELINE_STATE_DESC prepare{.pRootSignature = root_.Get(),
+                                                      .CS = {shaders.prepare.data, shaders.prepare.size}};
+      hr = device->CreateComputePipelineState(&prepare, IID_PPV_ARGS(&prepare_));
+      if (FAILED(hr)) return {.hresult = hr, .reason = "dlaa_color_prepare_pipeline_failed"};
+    }
+    if (color && !color_) hr = MakeTexture(device, shape, DXGI_FORMAT_R16G16B16A16_FLOAT, &color_);
+    if (SUCCEEDED(hr) && guides && !motion_) hr = MakeTexture(device, shape, DXGI_FORMAT_R16G16_FLOAT, &motion_);
+    if (SUCCEEDED(hr) && guides && !depth_) hr = MakeTexture(device, shape, DXGI_FORMAT_R16_FLOAT, &depth_);
+    if (FAILED(hr)) return {.hresult = hr, .reason = "dlaa_color_textures_failed"};
+    return {.result = Result::READY};
+  }
+
   Status Prepare(RuntimeDx12* runtime, ID3D12CommandQueue* queue, const Shape& shape, const PresentShadersDx12& shaders) {
     const bool compute = shape.prepare_color || shape.expand_guides;
     if (shaders.vertex.data == nullptr || shaders.vertex.size == 0 || shaders.pixel.data == nullptr || shaders.pixel.size == 0
@@ -539,12 +582,6 @@ class PresentDx12 {
     graphics.BlendState.RenderTarget[0] = {.SrcBlend = D3D12_BLEND_ONE, .DestBlend = D3D12_BLEND_ZERO, .BlendOp = D3D12_BLEND_OP_ADD, .SrcBlendAlpha = D3D12_BLEND_ONE, .DestBlendAlpha = D3D12_BLEND_ZERO, .BlendOpAlpha = D3D12_BLEND_OP_ADD, .LogicOp = D3D12_LOGIC_OP_NOOP, .RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE};
     hr = device->CreateGraphicsPipelineState(&graphics, IID_PPV_ARGS(&present_));
     if (FAILED(hr)) return {.hresult = hr, .reason = "dlaa_color_pipeline_failed"};
-    if (compute) {
-      const D3D12_COMPUTE_PIPELINE_STATE_DESC prepare{.pRootSignature = root_.Get(),
-                                                      .CS = {shaders.prepare.data, shaders.prepare.size}};
-      hr = device->CreateComputePipelineState(&prepare, IID_PPV_ARGS(&prepare_));
-      if (FAILED(hr)) return {.hresult = hr, .reason = "dlaa_color_prepare_pipeline_failed"};
-    }
     const auto slot_count = static_cast<uint32_t>(slots_.size());
     const D3D12_DESCRIPTOR_HEAP_DESC views{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                                            .NumDescriptors = slot_count * VIEWS_PER_SLOT,
@@ -553,21 +590,12 @@ class PresentDx12 {
     hr = device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&views_));
     if (SUCCEEDED(hr)) hr = device->CreateDescriptorHeap(&targets, IID_PPV_ARGS(&targets_));
     if (FAILED(hr)) return {.hresult = hr, .reason = "dlaa_color_descriptors_failed"};
-    const auto make_texture = [&](DXGI_FORMAT format, Resource* image, bool target = false) {
-      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-      const bool scale = target && shape.upscale.width != 0;
-      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-          .Width = scale ? shape.upscale.width : shape.width, .Height = scale ? shape.upscale.height : shape.height,
-          .DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = {1, 0},
-          .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-      return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
-                                             nullptr, IID_PPV_ARGS(image->ReleaseAndGetAddressOf()));
-    };
-    hr = make_texture(DXGI_FORMAT_R16G16B16A16_FLOAT, &output_, true);
-    if (SUCCEEDED(hr) && shape.prepare_color) hr = make_texture(DXGI_FORMAT_R16G16B16A16_FLOAT, &color_);
-    if (SUCCEEDED(hr) && shape.expand_guides) hr = make_texture(DXGI_FORMAT_R16G16_FLOAT, &motion_);
-    if (SUCCEEDED(hr) && shape.expand_guides) hr = make_texture(DXGI_FORMAT_R16_FLOAT, &depth_);
+    hr = MakeTexture(device, shape, DXGI_FORMAT_R16G16B16A16_FLOAT, &output_, true);
     if (FAILED(hr)) return {.hresult = hr, .reason = "dlaa_color_textures_failed"};
+    if (compute) {
+      const auto ready = EnsurePreparation(device, shape, shaders, shape.prepare_color, shape.expand_guides);
+      if (ready.result != Result::READY) return ready;
+    }
     runtime_ = runtime;
     queue_ = queue;
     shape_ = shape;

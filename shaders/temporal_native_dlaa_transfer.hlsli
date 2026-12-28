@@ -5,6 +5,9 @@ cbuffer Settings : register(b0) {
   uint flags;
   float code_black, code_range;
   uint reserved;
+#ifdef NR_NEXUS_DX12_RASTER
+  float2 raster_delta;
+#endif
 }
 
 static const uint PREPARE_COLOR = 1u;

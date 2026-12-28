@@ -960,6 +960,7 @@ struct PresentStream {
   output_framerate::OutputIdentity application_output;
   std::optional<scene_feed::dx11::ue4::Fields> scene_fields;
   scene_feed::engine::Cache scene_engine;
+  scene_feed::render::Control scene_render;
   bool screen_owned = false, screen_unity12 = false;
   float scene_vertical_focal = 0.f;
   bool scene_observing = false;

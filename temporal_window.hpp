@@ -483,6 +483,26 @@ inline bool SdkPhysicalColorTurn(const OrdinaryPresentOwnerState& turn, IUnknown
       && StreamlineBaseIdentity(chain) == nullptr;
 }
 
+// Only a completed Scene Feed takeover or our own committed Present edit
+// can plan changes to the next game raster. Native SDK input is independent.
+inline void PlanSceneRaster(PresentStream& stream, reshade::api::command_queue* queue, HWND window,
+                            scene_feed::SrSize size, scene_feed::render::Target target, bool game_jitter) {
+  if (!scene_feed::Enabled()) return;
+  using Family = scene_feed::engine::Family;
+  const auto engine = stream.scene_engine.Get(stream.application_output.device, window);
+  const auto active = scene_feed::engine::Applied(window);
+  const auto family = active.family != Family::eNone ? active.family : engine.VerifiedFamily();
+  const bool unreal = family == Family::eUnreal || family == Family::eUnreal4 || family == Family::eUnreal5;
+  const bool dx12 = queue->get_device()->get_api() == reshade::api::device_api::d3d12;
+  stream.scene_render.Delivered(queue, std::move(target), {
+      .delivered = true, .game_jitter = game_jitter || active.jitter,
+      .unreal = unreal || active.bias,
+      .allow_jitter = !(unreal && dx12) && family != Family::eDunia && family != Family::eCreation
+          && family != Family::eRespawn,
+      .render_width = size.render_width, .render_height = size.render_height,
+      .output_width = size.output_width, .output_height = size.output_height});
+}
+
 inline bool AdvanceApplicationInterval(PresentStream& stream, bool sdk_physical, int64_t now) {
   const auto previous = stream.application_time_ns;
   if (sdk_physical) {
@@ -495,6 +515,7 @@ inline bool AdvanceApplicationInterval(PresentStream& stream, bool sdk_physical,
         || call.configuration != configuration_generation.load(std::memory_order_relaxed)
         || call.owner != output_framerate::FindPresentColorOwnerForRoute(stream.application_output)) return false;
   }
+  stream.scene_render.Begin(scene_feed::Generation());
   ++stream.application_sequence;
   stream.standalone_source_begin_ns = previous;
   stream.application_time_ns = now;
@@ -1542,6 +1563,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool advanced = AdvanceApplicationInterval(stream, sdk_physical, now);
     if (advanced && api == reshade::api::device_api::d3d12) {
       embedded_fsr2::Finish(queue->get_device(), static_cast<uintptr_t>(color.handle), [&] {
+        // Finish calls this only for a temporal pass linked to this output.
+        stream.scene_render.game_taa = true;
         return stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd())).VerifiedFamily();
       });
     }
@@ -2047,6 +2070,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,
                   application->region.width, application->region.height, reinterpret_cast<ID3D11Texture2D*>(color.handle));
               if (competing) proof.confirmed = false;
+              stream.scene_render.game_taa = proof.confirmed;
               const auto display = sr::scene_dx11::QualifyDisplay(
                   context, stream.application_sequence, output.generation, output, proof);
               stream.dx11_sr_delivered = sr::scene_dx11::TemporalActivity(
@@ -2136,6 +2160,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             .buffer_generation = generation, .application_attempt = ordinary->attempt.serial,
             .source_epoch = stream.temporal_epoch, .source_sequence = stream.application_sequence, .complete_scene = true};
       }
+      stream.scene_render.game_taa |= game_taa;
       if (eligible) BindEmbeddedSrOutput(stream, *application);
       select_present_sr(eligible);
       const auto& embedded = stream.present_sr_activity;
@@ -2180,12 +2205,18 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       scene_feed::Observe(*application, output.generation, scene_feed::Resolve(*application, demand, evidence), now);
       stream.scene_active = true;
       if (embedded_write) {
+        // Embedded FSR2 already selects material mips, just like SDK SR.
+        if (embedded.observation.scene_taa) {
+          PlanSceneRaster(stream, queue, static_cast<HWND>(swapchain->get_hwnd()), embedded.observation.size, {}, true);
+        }
         scene_feed::Record(output, output.generation, stream.application_sequence, scene_feed::Consumer::SR,
                            evidence.motion_source, evidence.depth_source, embedded.observation.size);
       } else if (committed && stream.scene_fields) {
+        const scene_feed::SrSize size{stream.scene_fields->width, stream.scene_fields->height,
+                                      application->region.width, application->region.height};
+        PlanSceneRaster(stream, queue, static_cast<HWND>(swapchain->get_hwnd()), size, {}, true);
         scene_feed::Record(output, output.generation, stream.application_sequence, scene_feed::Consumer::SR,
-                           evidence.motion_source, evidence.depth_source, {stream.scene_fields->width, stream.scene_fields->height,
-                               application->region.width, application->region.height});
+                           evidence.motion_source, evidence.depth_source, size);
       } else if (game_taa) {
         scene_feed::Record(output, output.generation, stream.application_sequence, scene_feed::Consumer::GAME_TAA,
                            scene_feed::Source::NONE, scene_feed::Source::NONE, rejected_input);
@@ -3442,8 +3473,23 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
                            frame.native_motion && !(sl_tags && sl_tags->motion.texture),
                            depth_supplied && !(sl_tags && sl_tags->depth.texture));
   }
+  scene_feed::render::Target raster_target;
+  bool game_jitter = frame.native_jitter_known;
+  if (before_nr && scene_feed::Enabled()) {
+    if (bridged && stream.scene_fields) {
+      const auto& fields = *stream.scene_fields;
+      if (fields.depth) raster_target = {fields.depth_id, fields.width, fields.height};
+      game_jitter |= fields.jitter_known;
+    } else if (!bridged && observed_depth) {
+      const auto& depth = observed_depth.source;
+      raster_target = {depth.surface.depth_resource, depth.width, depth.height, depth.surface.depth_owner};
+      game_jitter |= stream.scene_phase12.has_value();
+    }
+  }
   struct EditTurn {
     native_dlaa::StreamDx12* stream = nullptr;
+    scene_feed::render::Raster raster, previous;
+    bool game_jitter = false;
     native_dlaa::RuntimeDx12* runtime = nullptr;
     uint64_t id = 0;
     float interval_ms = 0.f;
@@ -3590,7 +3636,9 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     if (dlaa.output->prepare_needed) {
       dlaa.status = dlaa.output->preparation.Start(runtime, configuration, native_queue, dlaa.output->session);
     }
-    edit_turn = {.stream = &dlaa, .runtime = runtime, .id = application_attempt.serial,
+    edit_turn = {.stream = &dlaa, .raster = stream.scene_render.Applied(raster_target.depth),
+                 .previous = stream.scene_render.Previous(raster_target.depth), .game_jitter = game_jitter,
+                 .runtime = runtime, .id = application_attempt.serial,
                  .interval_ms = stream.application_interval_ms, .color_space = dlaa_color_space, .preset = preset};
     edit = {.context = &edit_turn, .recording_device = runtime->device.Get(),
         .record = +[](void* context, ID3D12CommandQueue* owner, const temporal_backend::FrameDx12& source,
@@ -3600,13 +3648,18 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
           auto& stream = *turn.stream;
           // Supplied motion was already normalized to unjittered UV. Keep the
           // sample phase in the DLAA color's pixel domain, exactly once.
-          const bool measured = provenance == temporal_backend::MotionSourceDx12::NATIVE && source.native_jitter_known;
+          const bool native_motion = provenance == temporal_backend::MotionSourceDx12::NATIVE;
+          turn.game_jitter |= source.native_jitter_known;
+          const bool own = turn.raster && !turn.game_jitter;
+          const bool measured = own || (native_motion && source.native_jitter_known);
+          const float phase_u = own ? turn.raster.u : source.native_jitter_u;
+          const float phase_v = own ? turn.raster.v : source.native_jitter_v;
           native_dlaa::ContextDx12* pending_feature = nullptr;
           auto** ready_feature = stream.output->preparation.CompletedFeature();
           auto material_source = source;
           if (turn.ordinary_depth && !PresentStream::NormalizedOrdinaryDepth12(
                   guides, source.native_depth, source.visible_width, source.visible_height)) return false;
-          material_source.reset |= turn.reset_ordinary_depth;
+          material_source.reset |= turn.reset_ordinary_depth || turn.raster.mixed || (own && !turn.previous);
           material_source.color_space = turn.color_space;
           const auto record = stream.output->edit.Record(turn.runtime,
               {.commands = source.commands, .queue = owner, .source = &material_source, .guides = &guides,
@@ -3616,8 +3669,11 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
                .rtv_format = native_dlaa::internal::RawColorFormat(source.color->GetDesc().Format),
                .motion_source = provenance,
                .jitter = measured ? native_dlaa::FrameJitterDx12::MEASURED : native_dlaa::FrameJitterDx12::EXPERIMENTAL_ZERO,
-               .recording = turn.id, .jitter_x = source.native_jitter_u * source.visible_width,
-               .jitter_y = source.native_jitter_v * source.visible_height, .delta_ms = turn.interval_ms,
+               .recording = turn.id, .jitter_x = phase_u * source.visible_width,
+               .jitter_y = phase_v * source.visible_height, .delta_ms = turn.interval_ms,
+               .viewport_shifted = own,
+               .raster_delta = {own && !native_motion ? phase_u - turn.previous.u : 0.f,
+                                own && !native_motion ? phase_v - turn.previous.v : 0.f},
                .prepared_feature = (ready_feature != nullptr ? ready_feature : &pending_feature),
                .prepared_source_generation = source.source_generation, .upscale_preset = turn.preset});
           if (stream.output->preparation.AcknowledgeTransfer()) {
@@ -3654,6 +3710,11 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         }};
   }
   const auto record_dlaa = [&] {
+    if (raster_target.depth) {
+      PlanSceneRaster(stream, queue, static_cast<HWND>(swapchain->get_hwnd()),
+                      {frame.visible_width, frame.visible_height, frame.visible_width, frame.visible_height},
+                      std::move(raster_target), edit_turn.game_jitter);
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     ++stream.present_work.written;
 #endif

@@ -188,6 +188,7 @@
 #include "temporal/scene_fsr2_dx12.hpp"
 #include "temporal/scene_taa_dx12.hpp"
 #include "temporal/scene_feed_dx11.hpp"
+#include "temporal/scene_render_controls.hpp"
 #include "sr/scene_dx11.hpp"
 #include "temporal/scene_engine_runtime.hpp"
 #include "temporal/standalone_depth_dx11.hpp"
@@ -48670,6 +48671,7 @@ inline void RegisterReShadeCallbacks() {
   scene_feed::dx11::SetObserver(sr::scene_dx11::OnPass, sr::scene_dx11::SHADER_CRC32, sr::scene_dx11::TAAU_SHADER_CRC32, true);
   reshade::register_event<reshade::addon_event::dispatch>(scene_feed::dx11::OnDispatch);
   scene_feed::dx11::InstallGraphEvents();
+  scene_feed::render::Events(true);
   reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
   reshade::register_event<reshade::addon_event::destroy_resource>(
       +[](reshade::api::device* device, reshade::api::resource resource) {

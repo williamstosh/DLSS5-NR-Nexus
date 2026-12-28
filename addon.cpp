@@ -212,6 +212,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
   nr::internal::embedded_fsr2::Events(false);
   nr::scene_feed::dx11::UninstallConstantEvents();
   reshade::unregister_event<reshade::addon_event::dispatch>(nr::scene_feed::dx11::OnDispatch);
+  nr::scene_feed::render::Events(false);
   nr::scene_feed::dx11::UninstallGraphEvents();
   if (!terminating) {
     nr::scene_feed::engine::Release();
