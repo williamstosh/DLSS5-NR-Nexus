@@ -350,6 +350,7 @@ void CheckRoute() {
     Check(!bridge::ValidRoute(invalid), reason);
   };
   refuse([](auto& r) { ++r.version; }, "wire version");
+  refuse([](auto& r) { r.version = 10; }, "previous wire lacks raw candidate");
   refuse([](auto& r) { r.version = 9; }, "previous wire has no decoded motion or active scene extent");
   refuse([](auto& r) { r.version = 8; }, "previous wire has no camera payload");
   refuse([](auto& r) { r.version = 7; }, "previous wire lacks source preferences and additional depth routes");
@@ -378,6 +379,11 @@ void CheckRoute() {
   Check(bridge::ValidMotion(route, scene), "active motion subregion without depth");
   scene.motion = route.textures[0];
   Check(!bridge::ValidMotion(route, scene) && bridge::ValidDepth(route, depth, true), "aliased motion retains depth");
+  const bridge::MotionCandidate candidate{.texture = 102, .key = 1, .reference = 3, .width = route.width,
+                                               .height = route.height, .format = DXGI_FORMAT_R32G32_FLOAT};
+  route.api = bridge::Api::VULKAN;
+  Check(bridge::ValidCandidate(route, candidate) && !bridge::ValidMotion(route, {}), "raw is not decoded motion");
+  route.api = bridge::Api::D3D11;
   route.depth_enabled = 1;
   Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "FP16 depth");
   for (const auto api : {bridge::Api::D3D9, bridge::Api::OPENGL, bridge::Api::D3D12, bridge::Api::VULKAN}) {

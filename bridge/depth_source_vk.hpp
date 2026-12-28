@@ -65,36 +65,61 @@ struct Lease {
 
 // Close even an intentionally skipped frame. A newly enabled output starts
 // observing on the following acquire, never from an earlier generation.
-inline VulkanDepth Seal(reshade::api::command_queue* queue, reshade::api::swapchain* chain, bool needed) noexcept {
+inline VulkanScene SealScene(reshade::api::command_queue* queue, reshade::api::swapchain* chain,
+                             bool depth_needed, bool motion_needed) noexcept {
   const auto query = Query();
   if (!query || !queue || !chain || queue->get_device() != chain->get_device()
       || queue->get_device()->get_api() != reshade::api::device_api::vulkan) return {};
-  Request request{.needed = needed, .device = static_cast<uintptr_t>(chain->get_device()->get_native()),
-                  .chain = chain->get_native(), .queue = static_cast<uintptr_t>(queue->get_native()),
-                  .index = chain->get_current_back_buffer_index()};
-  if (needed && request.index < chain->get_back_buffer_count()) {
+  vulkan_wsi::SceneRequest fields{
+      .depth = {.needed = depth_needed, .device = static_cast<uintptr_t>(chain->get_device()->get_native()),
+                .chain = chain->get_native(), .queue = static_cast<uintptr_t>(queue->get_native()),
+                .index = chain->get_current_back_buffer_index()},
+      .motion_needed = motion_needed,
+  };
+  auto& request = fields.depth;
+  if ((depth_needed || motion_needed) && request.index < chain->get_back_buffer_count()) {
     if (const auto image = chain->get_back_buffer(request.index); image.handle) {
       const auto desc = chain->get_device()->get_resource_desc(image);
       request.width = desc.texture.width;
       request.height = desc.texture.height;
     }
   }
-  const bool accepted = query(&request, sizeof(request)) != FALSE;
+  bool accepted = false;
+  if (motion_needed) accepted = query(&request, sizeof(fields)) != FALSE;
+  if (!fields.supported) accepted = query(&request, sizeof(request)) != FALSE;
 #if defined(NR_NEXUS_DEV_CONTROL)
   Report(query, request);
 #endif
-  if (!accepted || !request.lease) return {};
-  try {
-    auto hold = std::make_shared<Lease>();
-    hold->device = request.device;
-    hold->token = request.lease;
-    return {.buffer = std::bit_cast<VkBuffer>(request.buffer), .format = static_cast<VkFormat>(request.format),
+  if (!accepted) return {};
+  const auto hold = [&](uint64_t token) -> std::shared_ptr<void> {
+    if (!token) return {};
+    try {
+      auto lease = std::make_shared<Lease>();
+      lease->device = request.device;
+      lease->token = token;
+      return lease;
+    } catch (...) {
+      Request release{.action = Request::Action::RELEASE, .device = request.device, .lease = token};
+      query(&release, sizeof(release));
+      return {};
+    }
+  };
+  VulkanScene scene;
+  if (auto lease = hold(request.lease)) {
+    scene.depth = {.buffer = std::bit_cast<VkBuffer>(request.buffer), .format = static_cast<VkFormat>(request.format),
         .extent = {request.width, request.height}, .row_bytes = request.row_bytes, .reversed = request.reversed != 0,
-        .generation = request.generation, .hold = std::move(hold)};
-  } catch (...) {
-    request.action = Request::Action::RELEASE;
-    query(&request, sizeof(request));
-    return {};
+        .generation = request.generation, .hold = std::move(lease)};
   }
+  const auto& motion = fields.motion;
+  if (auto lease = hold(motion.lease)) {
+    scene.motion = {.buffer = std::bit_cast<VkBuffer>(motion.buffer), .format = static_cast<VkFormat>(motion.format),
+        .extent = {motion.width, motion.height}, .row_bytes = motion.row_bytes,
+        .generation = motion.generation, .hold = std::move(lease)};
+  }
+  return scene;
+}
+
+inline VulkanDepth Seal(reshade::api::command_queue* queue, reshade::api::swapchain* chain, bool needed) noexcept {
+  return SealScene(queue, chain, needed, false).depth;
 }
 }  // namespace renodx::addons::dlss5::bridge::depth_vk

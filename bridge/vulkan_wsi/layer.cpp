@@ -655,7 +655,8 @@ extern "C" BOOL WINAPI NRNexusVulkanDepthV1(DepthRequest* request, uint32_t size
 #else
   constexpr bool probe = false;
 #endif
-  if (!request || (size != sizeof(DepthRequest) && !probe)) return FALSE;
+  const bool scene = request && size == sizeof(SceneRequest) && request->action == DepthRequest::Action::SEAL;
+  if (!request || (size != sizeof(DepthRequest) && !probe && !scene)) return FALSE;
   std::shared_ptr<Device> owner;
   {
     std::lock_guard lock(registry);
@@ -669,7 +670,14 @@ extern "C" BOOL WINAPI NRNexusVulkanDepthV1(DepthRequest* request, uint32_t size
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (probe) return owner && owner->depth.ReadProbe(*reinterpret_cast<DepthProbe*>(request));
 #endif
-  return owner && owner->depth.Request(*request);
+  if (!owner) return FALSE;
+  if (scene) {
+    auto* fields = reinterpret_cast<SceneRequest*>(request);
+    fields->supported = 1;
+    fields->motion = {};
+    return owner->depth.Request(*request, fields->motion_needed ? &fields->motion : nullptr);
+  }
+  return owner->depth.Request(*request);
 }
 
 }  // namespace renodx::addons::dlss5::bridge::vulkan_wsi

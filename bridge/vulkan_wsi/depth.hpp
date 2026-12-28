@@ -11,12 +11,14 @@
 #include <set>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <tuple>
 #include <utility>
 
 namespace renodx::addons::dlss5::bridge::vulkan_wsi {
 namespace scene = temporal_backend::vulkan;
+namespace motion_policy = ::scene_feed::vulkan_observer;
 
 // One per VkDevice. Static object metadata survives toggles: Vulkan cannot
 // enumerate the descriptions of existing render passes when demand resumes.
@@ -30,6 +32,16 @@ class DepthSource {
     VkImage image;
     VkFormat format;
     VkImageSubresourceRange range;
+  };
+  struct MotionAttachment {
+    uint32_t index;
+    VkFormat format;
+    VkImageLayout layout;
+    VkAttachmentLoadOp load;
+  };
+  struct MotionPlan {
+    motion_policy::CopyPlan plan{1};
+    uint64_t frame = 0;
   };
   struct Pass {
     scene::AttachmentDepthUse use;
@@ -55,7 +67,7 @@ class DepthSource {
     std::shared_ptr<Plane> plane, scratch;
     VkFormat format{};
     uint32_t pitch = 0, draws = 0;
-    bool reversed = false;
+    bool reversed = false, motion = false;
   };
   struct Batch {
     uint64_t frame = 0, submitted = 0;
@@ -77,7 +89,7 @@ class DepthSource {
   struct Recording {
     VkCommandPool pool{};
     bool foreign_replay = false, simultaneous = false, early_signal = false;
-    Pass pass{};
+    Pass pass{}, motion{};
     std::vector<std::shared_ptr<Batch>> batches;
 #if defined(NR_NEXUS_DEV_CONTROL)
     TracePass trace;
@@ -94,6 +106,10 @@ class DepthSource {
   std::unordered_map<VkImage, Image> images_;
   std::unordered_map<VkImageView, View> views_;
   std::unordered_map<VkRenderPass, scene::ClassicDepthAttachment> passes_;
+  std::unordered_map<VkImage, Image> motion_images_;
+  std::unordered_map<VkImageView, View> motion_views_;
+  std::unordered_map<VkRenderPass, std::vector<MotionAttachment>> motion_passes_;
+  std::unordered_map<uint64_t, MotionPlan> motion_plans_;
   std::unordered_map<VkFramebuffer, std::vector<VkImageView>> framebuffers_;
   std::unordered_map<VkCommandPool, uint32_t> families_by_pool_;
   std::unordered_map<VkCommandBuffer, std::shared_ptr<Recording>> recordings_;
@@ -152,6 +168,8 @@ class DepthSource {
 #endif
   uint64_t target_ = 0, queue_ = 0, serial_ = 0;
   VkExtent2D extent_{};
+  bool want_depth_ = false, want_motion_ = false;
+  uint64_t motion_key_ = 0, motion_frame_ = 0;
   VkDevice device_{};
   VkPhysicalDevice physical_{};
   std::vector<uint32_t> families_, multi_queue_;
@@ -160,6 +178,7 @@ class DepthSource {
   // The recording owns the destination through resets and replays. A
   // separate lease protects an input still used by the source export slot.
   std::array<std::shared_ptr<Plane>, 8> planes_;
+  std::array<std::shared_ptr<Plane>, 4> motion_planes_;
   inline static std::atomic_uint64_t next_id_{1};
 
   template <typename T>
@@ -171,19 +190,20 @@ class DepthSource {
     p = {};
   }
 
-  std::shared_ptr<Plane> Reserve(VkDeviceSize bytes) {
-    for (const auto& p : planes_) {
+  std::shared_ptr<Plane> Reserve(VkDeviceSize bytes, bool motion = false) {
+    const auto pool = (motion ? std::span<std::shared_ptr<Plane>>(motion_planes_) : std::span<std::shared_ptr<Plane>>(planes_));
+    for (const auto& p : pool) {
       if (p && p.use_count() == 1 && !p->lease && p->bytes >= bytes) return p;
     }
     const auto available = [](const auto& p) {
       return !p || (p.use_count() == 1 && !p->lease);
     };
-    auto slot = std::ranges::find_if(planes_, available);
-    if (slot == planes_.end()) {
+    auto slot = std::ranges::find_if(pool, available);
+    if (slot == pool.end()) {
       // Direct snapshots can outlive the last submission that collected seal jobs.
       CollectJobs();
-      slot = std::ranges::find_if(planes_, available);
-      if (slot == planes_.end()) return {};
+      slot = std::ranges::find_if(pool, available);
+      if (slot == pool.end()) return {};
       if (*slot && (*slot)->bytes >= bytes) return *slot;
     }
     if (!memory_) return {};
@@ -219,15 +239,16 @@ class DepthSource {
   }
 
   void Snapshot(VkCommandBuffer command, const Pass& pass, Observation& observation) {
-    const auto bytes = pass.format == VK_FORMAT_D16_UNORM ? 2u : 4u;
+    const uint32_t bytes = (pass.format == VK_FORMAT_D16_UNORM ? 2u
+                          : pass.format == VK_FORMAT_R32G32_SFLOAT ? 8u : 4u);
     const auto size = pass.use.extent;
     if (size.width > (UINT32_MAX - 3u) / bytes) return;
     observation.pitch = (size.width * bytes + 3u) & ~3u;
     const auto required = uint64_t{observation.pitch} * size.height;
-    observation.plane = Reserve(required);
+    observation.plane = Reserve(required, observation.motion);
     if (!observation.plane) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    ++stats_.snapshots;
+    if (!observation.motion) ++stats_.snapshots;
 #endif
     const auto buffer = observation.plane->buffer;
     const auto barrier = Proc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
@@ -243,8 +264,9 @@ class DepthSource {
         .buffer = buffer, .size = required};
     barrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             0, 0, nullptr, 1, &data, 1, &image);
+    const VkImageAspectFlags aspect = observation.motion ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
     const VkBufferImageCopy region{.bufferRowLength = observation.pitch / bytes,
-        .imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+        .imageSubresource = {aspect, 0, 0, 1},
         .imageOffset = {pass.origin.x, pass.origin.y, 0}, .imageExtent = {size.width, size.height, 1}};
     copy(command, pass.image, image.newLayout, buffer, 1, &region);
     std::swap(image.oldLayout, image.newLayout);
@@ -281,6 +303,9 @@ class DepthSource {
     acquisitions_.clear();
     interval_ = {};
     census_ = {};
+    want_depth_ = want_motion_ = false;
+    motion_key_ = motion_frame_ = 0;
+    motion_plans_.clear();
   }
 
  public:
@@ -313,7 +338,12 @@ class DepthSource {
 
   void Destroy() {
     for (auto& job : jobs_) ReleaseJob(job);
-    for (const auto& plane : planes_) if (plane) Free(*plane);
+    for (const auto pool : {std::span<const std::shared_ptr<Plane>>(planes_),
+                            std::span<const std::shared_ptr<Plane>>(motion_planes_)}) {
+      for (const auto& plane : pool) {
+        if (plane) Free(*plane);
+      }
+    }
   }
 
   void Acquire(uint64_t chain, uint32_t index) noexcept try {
@@ -332,7 +362,10 @@ class DepthSource {
     if (!active_.load(std::memory_order_acquire)) return;
     std::lock_guard lock(mutex_);
     // A skipped frontend callback is still a frame boundary on this queue.
-    if (reinterpret_cast<uintptr_t>(queue) == queue_) interval_.submitted.clear();
+    if (reinterpret_cast<uintptr_t>(queue) == queue_) {
+      interval_.submitted.clear();
+      ++motion_frame_;
+    }
     for (uint32_t i = 0; i < info.swapchainCount; ++i) {
       const auto chain = std::bit_cast<uint64_t>(info.pSwapchains[i]);
       acquisitions_.erase({chain, info.pImageIndices[i]});
@@ -368,13 +401,17 @@ class DepthSource {
   } catch (...) { return false; }
 #endif
 
-  bool Request(DepthRequest& request) noexcept try {
+  bool Request(DepthRequest& request, MotionCandidate* motion = nullptr) noexcept try {
     std::lock_guard lock(mutex_);
     if (request.action == DepthRequest::Action::RELEASE) {
-      for (const auto& plane : planes_) {
-        if (plane && plane->lease == request.lease && request.lease) {
-          plane->lease = 0;
-          return true;
+      if (!request.lease) return false;
+      for (const auto pool : {std::span<const std::shared_ptr<Plane>>(planes_),
+                              std::span<const std::shared_ptr<Plane>>(motion_planes_)}) {
+        for (const auto& plane : pool) {
+          if (plane && plane->lease == request.lease) {
+            plane->lease = 0;
+            return true;
+          }
         }
       }
       return false;
@@ -382,7 +419,7 @@ class DepthSource {
     if (!attached.load() || request.action != DepthRequest::Action::SEAL || !request.chain || !request.queue) return false;
     const bool unambiguous = Interval() != 0;
     const bool acquired = acquisitions_.erase({request.chain, request.index}) != 0;
-    if (!request.needed || !request.width || !request.height) {
+    if ((!request.needed && !motion) || !request.width || !request.height) {
       if (request.chain == target_) Stop();
       return false;
     }
@@ -394,9 +431,18 @@ class DepthSource {
       interval_.serial = ++serial_;
       extent_ = {request.width, request.height};
       census_.Advance(extent_, false);
+      want_depth_ = request.needed != 0;
+      want_motion_ = motion != nullptr;
       active_.store(true, std::memory_order_release);
       return false;
     }
+    want_depth_ = request.needed != 0;
+    if (want_motion_ && !motion) {
+      motion_plans_.clear();
+      motion_key_ = 0;
+    }
+    want_motion_ = motion != nullptr;
+    ++motion_frame_;
     auto submitted = std::exchange(interval_.submitted, {});
     if (!unambiguous || (!acquired && (!acquisitions_.empty() || submitted.empty()))) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -405,9 +451,21 @@ class DepthSource {
     std::vector<scene::AttachmentDepthUse> uses;
     const Observation* best = nullptr;
     size_t best_end = 0;
+    const Observation* best_motion = nullptr;
+    const auto rank = [&](const Observation& candidate) {
+      return std::make_tuple(candidate.use.key == motion_key_, motion_policy::VelocityRank(candidate.format), candidate.draws);
+    };
     for (const auto& [order, batch] : submitted) {
       if (batch->submitted != order) continue;
       for (const auto& observation : batch->uses) {
+        if (observation.motion) {
+          if (motion && observation.plane && !observation.plane->lease && observation.draws
+              && (!best_motion || rank(*best_motion) <= rank(observation))) {
+            best_motion = &observation;
+          }
+          continue;
+        }
+        if (!want_depth_) continue;
         uses.push_back(observation.use);
         if (observation.plane && !observation.plane->lease && (!best || best->draws <= observation.draws)) {
           best = &observation;
@@ -420,7 +478,15 @@ class DepthSource {
     stats_.submitted += static_cast<uint32_t>(uses.size());
     if (best) ++stats_.leased;
 #endif
-    if (!best) return false;
+    if (best_motion) {
+      motion_key_ = best_motion->use.key;
+      best_motion->plane->lease = next_id_.fetch_add(1, std::memory_order_relaxed);
+      *motion = {.buffer = std::bit_cast<uint64_t>(best_motion->plane->buffer),
+          .generation = motion_key_, .lease = best_motion->plane->lease,
+          .width = best_motion->use.extent.width, .height = best_motion->use.extent.height,
+          .format = static_cast<uint32_t>(best_motion->format), .row_bytes = best_motion->pitch};
+    }
+    if (!best) return best_motion != nullptr;
     request.width = best->use.extent.width;
     request.height = best->use.extent.height;
     request.format = static_cast<uint32_t>(best->format);
@@ -467,11 +533,16 @@ class DepthSource {
     }
 #endif
     if (info->imageType != VK_IMAGE_TYPE_2D || info->arrayLayers != 1 || info->mipLevels != 1
-        || info->samples != VK_SAMPLE_COUNT_1_BIT || !scene::NativeDepthPassFormat(info->format)
-        || !(info->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+        || info->samples != VK_SAMPLE_COUNT_1_BIT || !(info->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
         || (info->flags & VK_IMAGE_CREATE_PROTECTED_BIT)) return;
+    const bool depth = scene::NativeDepthPassFormat(info->format) && (info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    const bool motion = motion_policy::VelocityRank(info->format) && (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+        && !(info->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)
+        && !(info->flags & (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT));
+    if (!depth && !motion) return;
     std::lock_guard lock(mutex_);
-    images_.insert_or_assign(*image, Image{next_id_.fetch_add(1, std::memory_order_relaxed), info->format, info->extent});
+    auto& images = (depth ? images_ : motion_images_);
+    images.insert_or_assign(*image, Image{next_id_.fetch_add(1, std::memory_order_relaxed), info->format, info->extent});
   }
 
   void ImageDestroyed(VkDevice, VkImage image, const VkAllocationCallbacks*) {
@@ -481,6 +552,11 @@ class DepthSource {
 #endif
     auto previous = images_.extract(image);
     if (previous) census_.Forget(previous.mapped().key);
+    if (const auto motion = motion_images_.extract(image)) {
+      const auto key = motion.mapped().key;
+      motion_plans_.erase(key);
+      if (motion_key_ == key) motion_key_ = 0;
+    }
   }
 
   void ViewCreated(VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*, VkImageView* view) {
@@ -492,9 +568,13 @@ class DepthSource {
       } catch (...) {}
     }
 #endif
-    if (!scene::NativeDepthPassFormat(info->format)) return;
+    const bool depth = scene::NativeDepthPassFormat(info->format);
+    const bool motion = motion_policy::VelocityRank(info->format) != 0;
+    if (!depth && !motion) return;
     std::lock_guard lock(mutex_);
-    if (images_.contains(info->image)) views_[*view] = {info->image, info->format, info->subresourceRange};
+    auto& images = (depth ? images_ : motion_images_);
+    auto& views = (depth ? views_ : motion_views_);
+    if (images.contains(info->image)) views[*view] = {info->image, info->format, info->subresourceRange};
   }
 
   void ViewDestroyed(VkDevice, VkImageView view, const VkAllocationCallbacks*) {
@@ -503,6 +583,7 @@ class DepthSource {
     trace_views_.erase(view);
 #endif
     views_.erase(view);
+    motion_views_.erase(view);
   }
 
   template <typename Info>
@@ -528,10 +609,49 @@ class DepthSource {
       if (attachment.storeOp == VK_ATTACHMENT_STORE_OP_STORE) ++stats_.stored;
     }
 #endif
-    if (declared.size() != 1 || !declared.front().writable || declared.front().separate_stencil
-        || declared.front().samples != VK_SAMPLE_COUNT_1_BIT) return;
+    const bool depth = declared.size() == 1 && declared.front().writable && !declared.front().separate_stencil
+        && declared.front().samples == VK_SAMPLE_COUNT_1_BIT;
+    // Adapted from MFG Unlocker vulkan_observer.cpp, ReadPass and Present
+    // (Copyright (c) 2026 Michael Robles, MIT). An attachment is only a
+    // candidate. The picture audit must establish its encoding and direction.
+    std::vector<MotionAttachment> colors;
+    if (info->pAttachments && info->pSubpasses) {
+      const auto readable_end = [](VkImageLayout layout) {
+        switch (layout) {
+          case VK_IMAGE_LAYOUT_GENERAL:
+          case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+          case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+          case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+          case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+          case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+          case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL: return true;
+          default: return false;
+        }
+      };
+      for (uint32_t sub = 0; sub < info->subpassCount; ++sub) {
+        const auto& subpass = info->pSubpasses[sub];
+        if (!subpass.pColorAttachments) continue;
+        if constexpr (requires { subpass.viewMask; }) {
+          if (subpass.viewMask) continue;
+        }
+        for (uint32_t color = 0; color < subpass.colorAttachmentCount; ++color) {
+          const auto& ref = subpass.pColorAttachments[color];
+          if (ref.attachment >= info->attachmentCount) continue;
+          if (ref.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL && ref.layout != VK_IMAGE_LAYOUT_GENERAL
+              && ref.layout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL) continue;
+          const auto& attachment = info->pAttachments[ref.attachment];
+          if (!motion_policy::VelocityRank(attachment.format) || attachment.samples != VK_SAMPLE_COUNT_1_BIT
+              || attachment.storeOp != VK_ATTACHMENT_STORE_OP_STORE || (attachment.flags & VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT)
+              || !readable_end(attachment.finalLayout)
+              || std::ranges::find(colors, ref.attachment, &MotionAttachment::index) != colors.end()) continue;
+          colors.push_back({ref.attachment, attachment.format, attachment.finalLayout, attachment.loadOp});
+        }
+      }
+    }
+    if (!depth && colors.empty()) return;
     std::lock_guard lock(mutex_);
-    passes_.insert_or_assign(*pass, declared.front());
+    if (depth) passes_.insert_or_assign(*pass, declared.front());
+    if (!colors.empty()) motion_passes_.insert_or_assign(*pass, std::move(colors));
   }
 
   void PassDestroyed(VkDevice, VkRenderPass pass, const VkAllocationCallbacks*) {
@@ -540,6 +660,7 @@ class DepthSource {
     trace_passes_.erase(pass);
 #endif
     passes_.erase(pass);
+    motion_passes_.erase(pass);
   }
 
   void FramebufferCreated(VkDevice, const VkFramebufferCreateInfo* info, const VkAllocationCallbacks*, VkFramebuffer* fb) {
@@ -554,8 +675,9 @@ class DepthSource {
       } catch (...) {}
     }
 #endif
-    if (std::ranges::any_of(views, [&](auto view) { return views_.contains(view); }))
+    if (std::ranges::any_of(views, [&](auto view) { return views_.contains(view) || motion_views_.contains(view); })) {
       framebuffers_[*fb].assign(views.begin(), views.end());
+    }
   }
 
   void FramebufferDestroyed(VkDevice, VkFramebuffer fb, const VkAllocationCallbacks*) {
@@ -629,7 +751,9 @@ class DepthSource {
     const auto record = recordings_.find(command);
     if (record == recordings_.end()) return;
     auto& pass = record->second->pass;
+    auto& motion = record->second->motion;
     pass = {};
+    motion = {};
     const auto& area = info->renderArea;
 #if defined(NR_NEXUS_DEV_CONTROL)
     BeginTrace(record->second->trace, *info);
@@ -656,8 +780,8 @@ class DepthSource {
     const auto interval = Interval();
     if (!interval || !census_.Covers(area.extent)) return;
     const auto entry = passes_.find(info->renderPass);
-    if (entry == passes_.end()) return;
-    const auto& a = entry->second;
+    const auto motion_pass = (want_motion_ ? motion_passes_.find(info->renderPass) : motion_passes_.end());
+    if ((!want_depth_ || entry == passes_.end()) && motion_pass == motion_passes_.end()) return;
     std::span<const VkImageView> attachments;
     if (const auto fb = framebuffers_.find(info->framebuffer); fb != framebuffers_.end()) {
       attachments = fb->second;
@@ -669,6 +793,30 @@ class DepthSource {
         break;
       }
     }
+    if (motion_pass != motion_passes_.end()) {
+      for (const auto& a : motion_pass->second) {
+        if (a.index >= attachments.size()) continue;
+        const auto view = motion_views_.find(attachments[a.index]);
+        if (view == motion_views_.end() || view->second.format != a.format) continue;
+        const auto& v = view->second;
+        const auto resource = motion_images_.find(v.image);
+        if (resource == motion_images_.end() || resource->second.format != a.format) continue;
+        const auto& image = resource->second;
+        if (v.range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || v.range.baseMipLevel || v.range.baseArrayLayer
+            || area.offset.x < 0 || area.offset.y < 0
+            || uint64_t(area.offset.x) + area.extent.width > image.extent.width
+            || uint64_t(area.offset.y) + area.extent.height > image.extent.height) continue;
+        if (motion.image && image.key != motion_key_
+            && motion_policy::VelocityRank(motion.format) >= motion_policy::VelocityRank(a.format)) continue;
+        motion = {.use = {.key = image.key, .extent = area.extent}, .image = v.image, .format = a.format,
+            .layout = a.layout, .aspects = VK_IMAGE_ASPECT_COLOR_BIT, .origin = area.offset, .frame = interval};
+        // CopyPlan uses the clear boundary for this color attachment too.
+        if (a.load == VK_ATTACHMENT_LOAD_OP_CLEAR) motion.use.clear = 0.f;
+        if (image.key == motion_key_) break;
+      }
+    }
+    if (!want_depth_ || entry == passes_.end()) return;
+    const auto& a = entry->second;
     if (a.index >= attachments.size()) return;
     const auto view = views_.find(attachments[a.index]);
     if (view == views_.end() || view->second.format != a.format) return;
@@ -754,7 +902,7 @@ class DepthSource {
     const auto frame = Interval();
     const auto record = recordings_.find(command);
     const auto resource = images_.find(image);
-    if (!frame || record == recordings_.end() || resource == images_.end()) return;
+    if (!want_depth_ || !frame || record == recordings_.end() || resource == images_.end()) return;
     const auto& target = resource->second;
     const VkExtent2D extent{target.extent.width, target.extent.height};
     if (!census_.Covers(extent)) return;
@@ -787,6 +935,7 @@ class DepthSource {
     if (record->pass.before) record->pass.before_draws += draws;
 #endif
     if (record->pass.image) record->pass.use.draws += draws;
+    if (record->motion.image) record->motion.use.draws += draws;
   }
 
   template <typename... Rest>
@@ -810,7 +959,37 @@ class DepthSource {
     EndTrace(std::exchange(recording.trace, TracePass{}), pass);
     stats_.before_draws += pass.before_draws;
 #endif
-    if (!pass.image || pass.frame != Interval()) return;
+    const auto interval = Interval();
+    const auto record_snapshot = [&](const Pass& input, Observation& observed) {
+      if (!recording.foreign_replay) {
+        Snapshot(command, input, observed);
+        return;
+      }
+      if (recording.simultaneous || !set_loader_data_) return;
+      CollectJobs();
+      Snapshot(command, input, observed);
+      observed.scratch = std::move(observed.plane);
+      if (observed.scratch) {
+        recording.early_signal = false;
+        need_seal_.store(true, std::memory_order_release);
+      }
+    };
+    const auto motion = std::exchange(recording.motion, Pass{});
+    if (want_motion_ && motion.image && motion.frame == interval && motion.use.draws) {
+      auto& plan = motion_plans_[motion.use.key];
+      if (plan.frame != motion_frame_) {
+        plan.plan.Present();
+        plan.frame = motion_frame_;
+      }
+      if (motion.use.clear) plan.plan.Clear();
+      const bool copy = plan.plan.End(motion.use.draws);
+      if (copy) {
+        auto& observed = Observe(recording, motion.frame,
+            {.use = motion.use, .format = motion.format, .draws = plan.plan.Draws(), .motion = true});
+        record_snapshot(motion, observed);
+      }
+    }
+    if (!want_depth_ || !pass.image || pass.frame != interval) return;
     const auto copy = census_.End(pass.use);
 #if defined(NR_NEXUS_DEV_CONTROL)
     ++stats_.eligible;
@@ -821,16 +1000,7 @@ class DepthSource {
 #endif
     auto& observed = Observe(recording, pass.frame, {.use = pass.use, .format = pass.format,
         .draws = copy.draws, .reversed = copy.reversed.value_or(false)});
-    if (!copy.wanted || !copy.reversed) return;
-    if (!recording.foreign_replay) return Snapshot(command, pass, observed);
-    if (recording.simultaneous || !set_loader_data_) return;
-    CollectJobs();
-    Snapshot(command, pass, observed);
-    observed.scratch = std::move(observed.plane);
-    if (observed.scratch) {
-      recording.early_signal = false;
-      need_seal_.store(true, std::memory_order_release);
-    }
+    if (copy.wanted && copy.reversed) record_snapshot(pass, observed);
   }
 
   template <typename... Args>
@@ -868,7 +1038,10 @@ class DepthSource {
         batch->submitted = ++serial_;
         if (record->second->foreign_replay) {
           for (auto& use : batch->uses) use.plane.reset();
-          if (job && choice.batch == batch) batch->uses[choice.use].plane = job->output;
+          if (job && choice.batch == batch) {
+            batch->uses[choice.use].plane = job->output;
+            if (job->motion_output) batch->uses[choice.motion_use].plane = job->motion_output;
+          }
         }
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (reinterpret_cast<uintptr_t>(queue) != queue_) ++stats_.foreign;

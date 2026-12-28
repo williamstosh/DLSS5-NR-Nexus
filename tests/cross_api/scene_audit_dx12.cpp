@@ -1,0 +1,147 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include "../../bridge/scene_audit_dx12.hpp"
+#include "../d3d12_test_gpu.hpp"
+
+#include <DirectXPackedVector.h>
+#include <d3d12sdklayers.h>
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string_view>
+#include <vector>
+
+namespace {
+namespace bridge = renodx::addons::dlss5::bridge;
+namespace policy = ::scene_feed::live_policy;
+using d3d12_test::Check;
+using DirectX::PackedVector::XMConvertFloatToHalf;
+using DirectX::PackedVector::XMConvertHalfToFloat;
+constexpr UINT WIDTH = 640, HEIGHT = 360;
+
+void Exercise(d3d12_test::Gpu& gpu, bool half) {
+  auto color = gpu.Texture(WIDTH, HEIGHT);
+  auto velocity = gpu.Texture(WIDTH, HEIGHT, half ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R32G32_FLOAT);
+  auto picture = gpu.CreateTextureTransfer(color.Get());
+  auto vectors = gpu.CreateTextureTransfer(velocity.Get());
+  const UINT width = half ? WIDTH / 2 : WIDTH, height = half ? HEIGHT / 2 : HEIGHT;
+  const UINT stride = half ? 4u : 8u;
+  std::vector<uint32_t> pixels(WIDTH * HEIGHT);
+  std::vector<uint8_t> raw(WIDTH * HEIGHT * stride, 0xcc);
+  // The two strips move in different directions. The RG16 case uses a
+  // padded, mirrored, half-resolution attachment in signed pixel units.
+  for (UINT y = 0; y < height; ++y) {
+    const float dx = y < height / 2 ? 4.f : -6.f;
+    const float dy = y < height / 2 ? 2.f : 4.f;
+    for (UINT x = 0; x < width; ++x) {
+      if (half) {
+        const std::array pair{XMConvertFloatToHalf(-dx / 2), XMConvertFloatToHalf(dy / 2)};
+        std::memcpy(raw.data() + ((height - 1 - y) * WIDTH + x) * stride, pair.data(), stride);
+      } else {
+        const std::array pair{dx / WIDTH, -dy / HEIGHT};
+        std::memcpy(raw.data() + (y * WIDTH + x) * stride, pair.data(), stride);
+      }
+    }
+  }
+  const auto upload = [&](auto* image, auto& copy, const auto& bytes, UINT pitch) {
+    gpu.Transition(image, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.UploadTexture(image, copy, reinterpret_cast<const uint8_t*>(bytes.data()), size_t{pitch} * HEIGHT, pitch);
+    gpu.Transition(image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+  };
+  upload(velocity.Get(), vectors, raw, WIDTH * stride);
+
+  bridge::MotionAudit12 audit;
+  const auto record = [&](uint64_t key, uint64_t sequence, uint64_t reference, uint64_t completed) {
+    return audit.Record(gpu.device.Get(), gpu.list.Get(), color.Get(), velocity.Get(), key, sequence, reference,
+                        static_cast<UINT>(sequence % bridge::SLOT_COUNT), completed, gpu.serial + 1, width, height);
+  };
+  const auto start = gpu.serial;
+  constexpr UINT LAST = policy::kMinAuditPairs + 1;
+  for (UINT frame = 0; frame <= LAST; ++frame) {
+    // Same translating noise as the production DX11 audit regression.
+    for (UINT y = 0; y < HEIGHT; ++y) {
+      for (UINT x = 0; x < WIDTH; ++x) {
+        const UINT a = (x + frame * (y < HEIGHT / 2 ? 4 : -6)) >> 1;
+        const UINT b = (y + frame * (y < HEIGHT / 2 ? 2 : 4)) >> 1;
+        UINT noise = a * 0x219C8975u ^ b * 0xF32119DBu;
+        noise ^= noise >> 13;
+        noise *= 0x85EBCA6Bu;
+        pixels[y * WIDTH + x] = (noise >> 31) ? 0xffffffffu : 0xff000000u;
+      }
+    }
+    upload(color.Get(), picture, pixels, WIDTH * 4);
+    // Hide the first completion for one extra iteration. Collect must wait
+    // for the supplied copy point, then ingest both receipts in order.
+    const auto done = frame == 2 ? start : gpu.fence->GetCompletedValue();
+    auto* output = record(17, frame + 1, frame, done);
+    if (frame == 2) Check(!audit.Pairs(), "read an outstanding slot");
+    if (frame == 3) Check(audit.Pairs() == 2, "failed to collect two completed pairs");
+    if (frame < LAST) {
+      Check(!output, "unproven raw vectors reached the consumer");
+      gpu.Submit();
+      continue;
+    }
+    Check(output && audit.State() == policy::AuditState::eProven && audit.Pairs() == policy::kMinAuditPairs
+              && audit.BestRatio() < .1, "upstream reprojection proof");
+    Check(output->GetDesc().Format == DXGI_FORMAT_R16G16_FLOAT && output->GetDesc().Width == WIDTH,
+          "decoded Carrier plane");
+    auto read = gpu.CreateTextureTransfer(output);
+    gpu.Transition(output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(output, read);
+    gpu.Transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    gpu.Submit();
+    const auto bytes = gpu.ReadTexture(read);
+    for (UINT y = 0; y < height; ++y) {
+      const float dx = y < height / 2 ? 4.f : -6.f;
+      const float dy = y < height / 2 ? 2.f : 4.f;
+      for (UINT x = 0; x < width; ++x) {
+        std::array<uint16_t, 2> uv{};
+        std::memcpy(uv.data(), bytes.data() + (y * WIDTH + x) * 4, 4);
+        Check(std::abs(XMConvertHalfToFloat(uv[0]) * WIDTH - dx) < .01f
+                  && std::abs(XMConvertHalfToFloat(uv[1]) * HEIGHT - dy) < .01f, "wrong motion units, sign or row");
+      }
+    }
+    std::printf("WARP BridgeMotion raw=%s active=%ux%u pairs=%u ratio=%.6f pixels=%u\n",
+                half ? "RG16F" : "RG32F", width, height, audit.Pairs(), audit.BestRatio(), width * height);
+  }
+  Check(!record(17, LAST + 3, LAST + 2, gpu.serial), "skipped source used an unrelated reference");
+  gpu.Submit();
+  Check(!record(18, LAST + 4, LAST + 3, gpu.serial) && !audit.Pairs(), "changed attachment inherited proof");
+  gpu.Submit();
+  audit.Discontinuity();
+  Check(!record(18, LAST + 5, LAST + 4, gpu.serial) && !audit.Pairs(), "resumed with stale luminance history");
+  gpu.Submit();
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    const bool debug = argc == 2 && std::string_view(argv[1]) == "--debug";
+    if (debug) {
+      Microsoft::WRL::ComPtr<ID3D12Debug> layer;
+      Check(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&layer))), "D3D12 debug layer");
+      layer->EnableDebugLayer();
+    }
+    d3d12_test::Gpu gpu(false, WIDTH, HEIGHT);
+    Exercise(gpu, true);
+    Exercise(gpu, false);
+    if (debug) {
+      Microsoft::WRL::ComPtr<ID3D12InfoQueue> messages;
+      Check(SUCCEEDED(gpu.device.As(&messages)), "D3D12 message queue");
+      for (UINT64 i = 0; i < messages->GetNumStoredMessages(); ++i) {
+        SIZE_T bytes = 0;
+        Check(SUCCEEDED(messages->GetMessage(i, nullptr, &bytes)), "debug message size");
+        std::vector<uint8_t> data(bytes);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(data.data());
+        Check(SUCCEEDED(messages->GetMessage(i, message, &bytes)), "debug message");
+        Check(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, message->pDescription);
+      }
+    }
+    return 0;
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "FAIL %s\n", error.what());
+    return 1;
+  }
+}

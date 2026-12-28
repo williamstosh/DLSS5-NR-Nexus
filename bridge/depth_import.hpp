@@ -98,8 +98,8 @@ class DepthImportPlan {
 
   // Motion uses a separate instance of this plan, with one fixed format.
   // Each field backs off independently when the importer cannot open it.
-  bool MotionDemand(bool requested, uint64_t now, const auto& probe, const auto& report) noexcept {
-    return requested && now >= retry_at_ && Check(DXGI_FORMAT_R16G16_FLOAT, now, probe, report);
+  bool MotionDemand(uint64_t now, const auto& probe, const auto& report, DXGI_FORMAT format = DXGI_FORMAT_R16G16_FLOAT) noexcept {
+    return now >= retry_at_ && Check(format, now, probe, report);
   }
 
   // Call after validating that plane, claiming the slot and waiting for the source GPU.

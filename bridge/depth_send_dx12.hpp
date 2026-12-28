@@ -59,7 +59,7 @@ class DepthSend12 {
   }
 
  public:
-  DepthFrame Record(const Channel& channel, NormalizedDepthExports& planes, ID3D12Device* device,
+  DepthFrame Record(const Channel& channel, ScenePlaneExports& planes, ID3D12Device* device,
                     ID3D12GraphicsCommandList* list, uint32_t index, DepthDemand demand,
                     ID3D12Resource* source, uint64_t generation, bool reversed) noexcept {
     auto& slot = slots_[index];

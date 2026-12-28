@@ -1,0 +1,346 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <utility>
+
+#include <embed/scene_audit_decode.h>
+#include <embed/scene_audit_luma.h>
+#include <embed/scene_audit_motion.h>
+
+#include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
+#include "capture.hpp"
+
+namespace renodx::addons::dlss5::bridge {
+
+// MFG Unlocker live.cpp and live_compose.cpp, Copyright (c) 2026 Michael
+// Robles (MIT). Adapt its audit constants, readback and watch to the one
+// Carrier queue. The existing shader entries call upstream LumaCS/AuditCS.
+class MotionAudit12 {
+  template <typename T>
+  using ComPtr = Microsoft::WRL::ComPtr<T>;
+  using Resource = ComPtr<ID3D12Resource>;
+  using Policy = ::scene_feed::live_policy::Audit;
+  using Verdict = ::scene_feed::live_policy::AuditState;
+  static constexpr UINT HYPOTHESES = ::scene_feed::live_policy::kMaxHypotheses;
+  static constexpr UINT FIRST_COST = 8, MAX_POINTS = 65536;
+  static constexpr UINT WORDS = 2 * (FIRST_COST + HYPOTHESES + 4);
+  static constexpr UINT TABLE = 9;  // t0..t4, u0..u3
+  enum Pass : UINT { LUMA, COMPARE, DECODE, PASSES };
+
+  // b0 in compose.hlsl. No game camera, depth or raster phase is inferred.
+  struct Constants {
+    std::array<UINT, 4> sizes, sources, modes, grid, flips;
+    std::array<float, 4> decode;
+    UINT blank_and_fill[2][4];
+    float fill_tuning[4];
+    UINT flow_camera_origins[5][4];
+    std::array<UINT, 4> picture_rect;
+    std::array<float, 4> picture_scale;
+    UINT lens_turn_truth[3][4];
+    std::array<float, 4> hypothesis[HYPOTHESES];
+    std::array<UINT, 4> flags[HYPOTHESES];
+  };
+  static_assert(offsetof(Constants, hypothesis) == 304 && sizeof(Constants) == 304 + 32 * HYPOTHESES);
+
+  struct Slot {
+    ComPtr<ID3D12DescriptorHeap> descriptors;
+    Resource constants, readback, decoded;
+    uint64_t submitted = 0;
+    bool pending = false;
+  };
+  struct Candidate {
+    uint64_t key = 0;
+    UINT width = 0, height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    bool operator==(const Candidate&) const = default;
+  };
+  Candidate candidate_;
+  Policy audit_;
+  ::scene_feed::live_policy::Hypothesis hypotheses_[HYPOTHESES]{};
+  UINT count_ = 0, width_ = 0, height_ = 0;
+  uint64_t sequence_ = 0, history_ = 0;
+  ComPtr<ID3D12RootSignature> signature_;
+  std::array<ComPtr<ID3D12PipelineState>, PASSES> pipelines_;
+  Resource luma_, previous_, sums_, coverage_;
+  std::array<Slot, SLOT_COUNT> slots_;
+
+  static bool Buffer(ID3D12Device* device, Resource& resource, UINT bytes, D3D12_HEAP_TYPE type) noexcept {
+    if (resource) return true;
+    const D3D12_HEAP_PROPERTIES heap{.Type = type};
+    const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
+        .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        .Flags = type == D3D12_HEAP_TYPE_DEFAULT ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
+    const auto state = type == D3D12_HEAP_TYPE_READBACK ? D3D12_RESOURCE_STATE_COPY_DEST
+        : type == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON;
+    return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&resource)));
+  }
+
+  static bool Target(ID3D12Device* device, Resource& resource, UINT width, UINT height, DXGI_FORMAT format) noexcept {
+    if (resource) return true;
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = width, .Height = height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = format,
+        .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                                       nullptr, IID_PPV_ARGS(&resource)));
+  }
+
+  bool Prepare(ID3D12Device* device, Slot& slot, bool decode) noexcept {
+    if (!signature_) {
+      const D3D12_DESCRIPTOR_RANGE ranges[]{
+          {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 5},
+          {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = 4, .OffsetInDescriptorsFromTableStart = 5}};
+      const D3D12_ROOT_PARAMETER parameters[]{
+          {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, .Descriptor = {0, 0}},
+          {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {2, ranges}}};
+      const D3D12_STATIC_SAMPLER_DESC sampler{.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+          .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+          .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .MaxAnisotropy = 1, .ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER};
+      const D3D12_ROOT_SIGNATURE_DESC desc{.NumParameters = 2, .pParameters = parameters,
+          .NumStaticSamplers = 1, .pStaticSamplers = &sampler};
+      ComPtr<ID3DBlob> blob;
+      if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr))
+          || FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&signature_))))
+        return false;
+    }
+    const auto pipeline = [&](Pass pass, const auto& code) {
+      if (pipelines_[pass]) return true;
+      const D3D12_COMPUTE_PIPELINE_STATE_DESC desc{.pRootSignature = signature_.Get(), .CS = {code.data(), code.size()}};
+      return SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipelines_[pass])));
+    };
+    if (!slot.descriptors) {
+      const D3D12_DESCRIPTOR_HEAP_DESC desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+          .NumDescriptors = TABLE * PASSES, .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+      if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&slot.descriptors)))) return false;
+    }
+    constexpr UINT bytes = (sizeof(Constants) + 255u) & ~255u;
+    return pipeline(LUMA, __scene_audit_luma) && pipeline(COMPARE, __scene_audit_motion)
+        && Target(device, luma_, width_ / 2, height_ / 2, DXGI_FORMAT_R8_UNORM)
+        && Target(device, previous_, width_ / 2, height_ / 2, DXGI_FORMAT_R8_UNORM)
+        && Buffer(device, sums_, WORDS * 4, D3D12_HEAP_TYPE_DEFAULT)
+        && Buffer(device, slot.constants, bytes, D3D12_HEAP_TYPE_UPLOAD)
+        && Buffer(device, slot.readback, WORDS * 4, D3D12_HEAP_TYPE_READBACK)
+        && (!decode || (pipeline(DECODE, __scene_audit_decode)
+            && Target(device, coverage_, width_, height_, DXGI_FORMAT_R8_UINT)
+            && Target(device, slot.decoded, width_, height_, DXGI_FORMAT_R16G16_FLOAT)));
+  }
+
+  void Collect(uint64_t completed) noexcept {
+    for (;;) {
+      Slot* oldest = nullptr;
+      for (auto& slot : slots_) {
+        if (slot.pending && (!oldest || slot.submitted < oldest->submitted)) oldest = &slot;
+      }
+      if (!oldest || oldest->submitted > completed) return;
+      oldest->pending = false;
+      const D3D12_RANGE range{0, (FIRST_COST + count_) * sizeof(UINT)};
+      void* data = nullptr;
+      if (FAILED(oldest->readback->Map(0, &range, &data))) continue;
+      const auto* words = static_cast<const UINT*>(data);
+      ::scene_feed::live_policy::AuditPair pair{};
+      pair.samples = words[0];
+      pair.noData = words[1];
+      pair.still = words[2];
+      for (UINT i = 0; i < count_; ++i) pair.warped[i] = words[FIRST_COST + i];
+      const D3D12_RANGE none{};
+      oldest->readback->Unmap(0, &none);
+      if (pair.samples <= MAX_POINTS && pair.noData <= MAX_POINTS - pair.samples) audit_.Add(pair);
+    }
+  }
+
+  static void Transition(ID3D12GraphicsCommandList* commands, ID3D12Resource* image,
+                         D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept {
+    const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        .Transition = {image, 0, before, after}};
+    commands->ResourceBarrier(1, &barrier);
+  }
+
+  void Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* commands, Slot& slot,
+                ID3D12Resource* color, ID3D12Resource* velocity, Pass pass, UINT x, UINT y) noexcept {
+    const auto increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto cpu = slot.descriptors->GetCPUDescriptorHandleForHeapStart();
+    auto gpu = slot.descriptors->GetGPUDescriptorHandleForHeapStart();
+    cpu.ptr += pass * TABLE * increment;
+    gpu.ptr += pass * TABLE * increment;
+    const auto read = [&](ID3D12Resource* resource, DXGI_FORMAT format) {
+      const D3D12_SHADER_RESOURCE_VIEW_DESC desc{.Format = format, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+          .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1}};
+      device->CreateShaderResourceView(resource, &desc, cpu);
+      cpu.ptr += increment;
+    };
+    const auto write = [&](ID3D12Resource* resource, DXGI_FORMAT format) {
+      const D3D12_UNORDERED_ACCESS_VIEW_DESC desc{.Format = format, .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
+      device->CreateUnorderedAccessView(resource, nullptr, &desc, cpu);
+      cpu.ptr += increment;
+    };
+    read(nullptr, DXGI_FORMAT_R32_FLOAT);
+    read(pass != LUMA ? velocity : nullptr, candidate_.format);
+    read(pass == LUMA ? color : nullptr, color->GetDesc().Format);
+    read(pass == COMPARE ? luma_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
+    read(pass == COMPARE ? previous_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
+    write(nullptr, DXGI_FORMAT_R32_FLOAT);
+    write(pass == DECODE ? slot.decoded.Get() : nullptr, DXGI_FORMAT_R16G16_FLOAT);
+    if (pass == DECODE) write(coverage_.Get(), DXGI_FORMAT_R8_UINT);
+    else write(pass == LUMA ? luma_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC sums{.Format = DXGI_FORMAT_R32_TYPELESS,
+        .ViewDimension = D3D12_UAV_DIMENSION_BUFFER, .Buffer = {.NumElements = WORDS, .Flags = D3D12_BUFFER_UAV_FLAG_RAW}};
+    device->CreateUnorderedAccessView(sums_.Get(), nullptr, &sums, cpu);
+    commands->SetComputeRootDescriptorTable(1, gpu);
+    commands->SetPipelineState(pipelines_[pass].Get());
+    commands->Dispatch(x, y, 1);
+  }
+
+ public:
+  // One instance per Carrier output. Invalidate logical history immediately;
+  // allocations and descriptor tables live through the output's queue drain.
+  void Discontinuity() noexcept {
+    candidate_ = {};
+    sequence_ = history_ = 0;
+    audit_ = {};
+    count_ = 0;
+    for (auto& slot : slots_) slot.pending = false;
+  }
+
+  Verdict State() const noexcept { return audit_.State(); }
+  uint32_t Pairs() const noexcept { return audit_.Pairs(); }
+  double BestRatio() const noexcept { return audit_.BestRatio(); }
+
+  // Both imports enter and leave in COMMON. The selected source slot is
+  // reusable only after its copy point and the add-on's guide-reader fence.
+  ID3D12Resource* Record(ID3D12Device* device, ID3D12GraphicsCommandList* commands,
+                         ID3D12Resource* color, ID3D12Resource* candidate, uint64_t candidate_key,
+                         uint64_t sequence, uint64_t reference, uint32_t slot, uint64_t completed,
+                         uint64_t next_signal, uint32_t width, uint32_t height) noexcept {
+    namespace policy = ::scene_feed::live_policy;
+    const auto abandon = [&]() -> ID3D12Resource* {
+      Discontinuity();
+      return nullptr;
+    };
+    if (!device || !commands || !candidate || !color || !candidate_key || !sequence || !width || !height
+        || slot >= SLOT_COUNT || next_signal <= completed || slots_[slot].submitted > completed) return abandon();
+    const auto image = color->GetDesc();
+    const auto velocity = candidate->GetDesc();
+    if (image.Width < 2 || image.Height < 2 || width > image.Width || height > image.Height
+        || width > velocity.Width || height > velocity.Height
+        || (velocity.Format != DXGI_FORMAT_R16G16_FLOAT && velocity.Format != DXGI_FORMAT_R32G32_FLOAT)) return abandon();
+    if (!width_) {
+      width_ = static_cast<UINT>(image.Width);
+      height_ = image.Height;
+    }
+    if (image.Width != width_ || image.Height != height_) return abandon();
+    const Candidate current{candidate_key, width, height, velocity.Format};
+    if (candidate_ != current || sequence <= sequence_) {
+      Discontinuity();
+      candidate_ = current;
+      count_ = policy::BuildHypotheses(velocity.Format, hypotheses_);
+      audit_.Start(count_, hypotheses_);
+    }
+    Collect(completed);
+    const bool adjacent = reference && reference == sequence_ && sequence == reference + 1;
+    sequence_ = sequence;
+    if (State() == Verdict::eRejected && !audit_.Rest()) {
+      history_ = 0;
+      return nullptr;
+    }
+    const bool proven = State() == Verdict::eProven;
+    const bool decode = adjacent && proven;
+    const auto phase = sequence % policy::kWatchEveryFrames;
+    const bool learning = !proven || audit_.FlipOpen();
+    const bool measure = learning || phase < 2;
+    const bool compare = measure && adjacent && history_ == reference && (learning || phase == 1);
+    history_ = 0;
+    if (!measure && !decode) return nullptr;
+    auto& entry = slots_[slot];
+    if (!Prepare(device, entry, decode)) return abandon();
+
+    Constants cb{};
+    const UINT half_width = width_ / 2, half_height = height_ / 2;
+    cb.sizes = {width, height};
+    cb.sources = {width, height, half_width, half_height};
+    if (measure) {
+      cb.picture_rect = {0, 0, width_, height_};
+      cb.picture_scale = {1.f / width_, 1.f / height_};
+      cb.fill_tuning[0] = std::max(.25f, static_cast<float>(std::max(width_, height_)) / 3840.f);
+      UINT stride = policy::kAuditStride;
+      while (uint64_t{half_width / stride} * (half_height / stride) > MAX_POINTS) ++stride;
+      cb.grid = {half_width / stride, half_height / stride, stride};
+      if (uint64_t{cb.grid[0]} * cb.grid[1] < policy::kMinAuditSamples) return abandon();
+      cb.modes[3] = compare ? count_ : 0u;
+      for (UINT i = 0; i < cb.modes[3]; ++i) {
+        const auto reading = policy::DecodeOf(hypotheses_[i], width, height);
+        cb.hypothesis[i] = {reading.biasX, reading.biasY, reading.scaleX * half_width / width,
+                            reading.scaleY * half_height / height};
+        cb.flags[i] = {reading.marker, reading.flipped, reading.curve};
+        cb.grid[3] |= reading.marker;
+      }
+    }
+    if (decode) {
+      const auto reading = policy::DecodeOf(hypotheses_[audit_.Best()], width, height);
+      cb.modes[1] = 1;
+      cb.modes[2] = reading.marker | (reading.curve << 1);
+      cb.flips[1] = reading.flipped;
+      cb.decode = {reading.biasX, reading.biasY, reading.scaleX / width, reading.scaleY / height};
+    }
+    void* data = nullptr;
+    const D3D12_RANGE no_reads{};
+    if (FAILED(entry.constants->Map(0, &no_reads, &data))) return abandon();
+    std::memcpy(data, &cb, sizeof(cb));
+    entry.constants->Unmap(0, nullptr);
+
+    ID3D12DescriptorHeap* heaps[]{entry.descriptors.Get()};
+    commands->SetDescriptorHeaps(1, heaps);
+    commands->SetComputeRootSignature(signature_.Get());
+    commands->SetComputeRootConstantBufferView(0, entry.constants->GetGPUVirtualAddress());
+    constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+    constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const D3D12_RESOURCE_BARRIER order{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {sums_.Get()}};
+    if (decode || compare) Transition(commands, candidate, common, read);
+    Transition(commands, sums_.Get(), common, write);
+    if (decode) {
+      Transition(commands, entry.decoded.Get(), common, write);
+      Transition(commands, coverage_.Get(), common, write);
+      Dispatch(device, commands, entry, color, candidate, DECODE, (width + 7) / 8, (height + 7) / 8);
+      Transition(commands, coverage_.Get(), write, common);
+      Transition(commands, entry.decoded.Get(), write, common);
+      // The decoder also writes a coverage counter. LumaCS clears it
+      // before measuring the next pair. Only AuditCS costs reach the CPU.
+      if (measure) commands->ResourceBarrier(1, &order);
+    }
+    if (measure) {
+      Transition(commands, color, common, read);
+      Transition(commands, luma_.Get(), common, write);
+      Dispatch(device, commands, entry, color, candidate, LUMA, (half_width + 7) / 8, (half_height + 7) / 8);
+      Transition(commands, color, read, common);
+      if (compare) {
+        commands->ResourceBarrier(1, &order);
+        Transition(commands, luma_.Get(), write, read);
+        Transition(commands, previous_.Get(), common, read);
+        constexpr UINT span = 8 * policy::kAuditBlock;
+        Dispatch(device, commands, entry, color, candidate, COMPARE,
+                 (cb.grid[0] + span - 1) / span, (cb.grid[1] + span - 1) / span);
+        Transition(commands, previous_.Get(), read, common);
+        Transition(commands, sums_.Get(), write, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        commands->CopyBufferRegion(entry.readback.Get(), 0, sums_.Get(), 0, (FIRST_COST + count_) * sizeof(UINT));
+      }
+      Transition(commands, luma_.Get(), compare ? read : write, common);
+      std::swap(luma_, previous_);
+      history_ = sequence;
+    }
+    Transition(commands, sums_.Get(), compare ? D3D12_RESOURCE_STATE_COPY_SOURCE : write, common);
+    if (decode || compare) Transition(commands, candidate, read, common);
+    entry.pending = compare;
+    entry.submitted = next_signal;
+    return decode ? entry.decoded.Get() : nullptr;
+  }
+};
+
+}  // namespace renodx::addons::dlss5::bridge

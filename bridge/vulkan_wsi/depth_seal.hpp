@@ -10,7 +10,7 @@ struct SealJob {
   VkFence fence{};
   uint32_t family = UINT32_MAX;
   bool pending = false, reserved = false;
-  std::shared_ptr<Plane> source, output;
+  std::shared_ptr<Plane> source, output, motion_source, motion_output;
 };
 std::array<SealJob, 4> jobs_;
 std::atomic_bool need_seal_{false};
@@ -29,10 +29,12 @@ void CollectJobs() {
     job.pending = false;
     job.source.reset();
     job.output.reset();
+    job.motion_source.reset();
+    job.motion_output.reset();
   }
 }
 
-bool RecordJob(SealJob& job, uint32_t family, VkDeviceSize bytes) {
+bool RecordJob(SealJob& job, uint32_t family, VkDeviceSize bytes, VkDeviceSize motion_bytes) {
   if (!job.pool) {
     job.family = family;
     const VkCommandPoolCreateInfo pool{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -56,7 +58,12 @@ bool RecordJob(SealJob& job, uint32_t family, VkDeviceSize bytes) {
   barrier(job.command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
           0, 1, &dependency, 0, nullptr, 0, nullptr);
   const VkBufferCopy region{.size = bytes};
-  Proc<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(job.command, job.source->buffer, job.output->buffer, 1, &region);
+  const auto copy = Proc<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+  copy(job.command, job.source->buffer, job.output->buffer, 1, &region);
+  if (job.motion_output) {
+    const VkBufferCopy motion_region{.size = motion_bytes};
+    copy(job.command, job.motion_source->buffer, job.motion_output->buffer, 1, &motion_region);
+  }
   dependency.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   dependency.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
   barrier(job.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -68,6 +75,7 @@ struct Choice {
   std::shared_ptr<Batch> batch;
   size_t use = 0;
   uint32_t submit = 0, index = 0, family = 0;
+  size_t motion_use = SIZE_MAX;
 };
 
 template <typename Info>
@@ -85,7 +93,11 @@ Choice FindJob(uint32_t count, const Info* submits) {
         if (batch->frame != frame) continue;
         for (size_t u = 0; u < batch->uses.size(); ++u) {
           const auto& use = batch->uses[u];
-          if (use.scratch && use.draws >= draws) {
+          if (!use.scratch) continue;
+          const bool previous_motion = best.batch && best.batch->uses[best.use].motion;
+          // Preserve the existing depth choice when a different batch
+          // would need its own appended command.
+          if ((!best.batch || previous_motion == use.motion) ? use.draws >= draws : !use.motion) {
             draws = use.draws;
             best = {batch, u, i, index, families_by_pool_.at(it->second->pool)};
           }
@@ -96,6 +108,15 @@ Choice FindJob(uint32_t count, const Info* submits) {
       for (uint32_t j = 0; j < info.commandBufferCount; ++j) inspect(info.pCommandBuffers[j], j);
     } else {
       for (uint32_t j = 0; j < info.commandBufferInfoCount; ++j) inspect(info.pCommandBufferInfos[j].commandBuffer, j);
+    }
+  }
+  if (best.batch && !best.batch->uses[best.use].motion) {
+    for (size_t i = 0; i < best.batch->uses.size(); ++i) {
+      const auto& use = best.batch->uses[i];
+      if (use.motion && use.scratch
+          && (best.motion_use == SIZE_MAX || best.batch->uses[best.motion_use].draws <= use.draws)) {
+        best.motion_use = i;
+      }
     }
   }
   return best;
@@ -188,10 +209,17 @@ SealJob* PrepareJob(VkQueue queue, uint32_t count, const Info* submits, Choice& 
   job.output.reset();
   const auto& use = choice.batch->uses[choice.use];
   const auto bytes = uint64_t{use.pitch} * use.use.extent.height;
-  job.output = Reserve(bytes);
+  job.output = Reserve(bytes, use.motion);
   if (!job.output) return nullptr;
   job.source = use.scratch;
-  if (!RecordJob(job, choice.family, bytes)) {
+  VkDeviceSize motion_bytes = 0;
+  if (choice.motion_use != SIZE_MAX) {
+    const auto& motion = choice.batch->uses[choice.motion_use];
+    motion_bytes = uint64_t{motion.pitch} * motion.use.extent.height;
+    job.motion_output = Reserve(motion_bytes, true);
+    if (job.motion_output) job.motion_source = motion.scratch;
+  }
+  if (!RecordJob(job, choice.family, bytes, motion_bytes)) {
     ReleaseJob(job);
     return nullptr;
   }
@@ -199,6 +227,8 @@ SealJob* PrepareJob(VkQueue queue, uint32_t count, const Info* submits, Choice& 
   if (!extra.Append(adjusted[choice.submit], choice.index, job.command)) {
     job.output.reset();
     job.source.reset();
+    job.motion_output.reset();
+    job.motion_source.reset();
     return nullptr;
   }
   job.reserved = true;
@@ -226,6 +256,8 @@ VkResult Forward(VkQueue queue, uint32_t count, const Info* submits, VkFence fen
       if (!job->pending) {
         job->source.reset();
         job->output.reset();
+        job->motion_source.reset();
+        job->motion_output.reset();
       }
     }
     if (result == VK_SUCCESS) SubmittedLocked(queue, count, submits, job, choice);

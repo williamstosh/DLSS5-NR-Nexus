@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 
 #include "../../bridge/vk_fullscreen.hpp"
 #include "../../bridge/vulkan.hpp"

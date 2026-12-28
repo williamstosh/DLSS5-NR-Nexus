@@ -21,4 +21,20 @@ struct VulkanDepth {
   std::shared_ptr<void> hold;
 };
 
+// Cropped, unmodified float channels. The consumer must audit the encoding
+// against the corresponding color before publishing motion to a model.
+struct VulkanMotionCandidate {
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  VkExtent2D extent{};
+  uint32_t row_bytes = 0;
+  uint64_t generation = 0;
+  std::shared_ptr<void> hold;
+};
+
+struct VulkanScene {
+  VulkanDepth depth;
+  VulkanMotionCandidate motion;
+};
+
 }  // namespace renodx::addons::dlss5::bridge

@@ -25,7 +25,7 @@
 namespace renodx::addons::dlss5::bridge {
 
 inline constexpr uint32_t WIRE_MAGIC = 0x4258524e;  // NRXB
-inline constexpr uint32_t WIRE_VERSION = 10;
+inline constexpr uint32_t WIRE_VERSION = 11;
 
 enum class DepthDemand : LONG { NONE = 0, AUTO = 1, FLOAT32 = 2 };
 
@@ -99,6 +99,18 @@ struct SceneFrame {
   std::array<float, 16> clip_to_previous{}, view_to_clip{};
 };
 
+// Raw game vectors are private to the color-reprojection audit. They
+// never enter SceneDelivery until decoding succeeds.
+struct MotionCandidate {
+  uint64_t texture = 0, key = 0, reference = 0;
+  uint32_t width = 0, height = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+
+inline bool MotionFormat(DXGI_FORMAT format) noexcept {
+  return format == DXGI_FORMAT_R16G16_FLOAT || format == DXGI_FORMAT_R32G32_FLOAT;
+}
+
 struct Frame {
   uint64_t sequence = 0;
   uint64_t ready_value = 0;
@@ -110,13 +122,13 @@ struct Frame {
   HdrMetadata hdr;
   DepthFrame depth;
   SceneFrame scene;
+  MotionCandidate candidate;
 };
 
 struct alignas(64) Mailbox {
   volatile LONG owner = 0;
   uint32_t reserved = 0;
   Frame frame;
-  std::array<uint64_t, 5> padding{};
 
   bool Claim(Owner from, Owner to) {
     const auto expected = static_cast<LONG>(from);
@@ -211,7 +223,8 @@ static_assert(sizeof(NR_NEXUS_VERSION) <= sizeof(Route::product));
 static_assert(sizeof(HdrMetadata) == 32 && offsetof(HdrMetadata, value) == 4);
 static_assert(sizeof(DepthFrame) == 152 && offsetof(DepthFrame, camera) == 24 && offsetof(DepthFrame, before_clear) == 21 && offsetof(Frame, depth) == 80);
 static_assert(sizeof(SceneFrame) == 168 && offsetof(Frame, scene) == 232 && offsetof(SceneFrame, clip_to_previous) == 36);
-static_assert(sizeof(Frame) == 400 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 448);
+static_assert(sizeof(MotionCandidate) == 40 && offsetof(Frame, candidate) == 400);
+static_assert(sizeof(Frame) == 440 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 448);
 static_assert(std::is_standard_layout_v<Session> && std::is_trivially_copyable_v<Session>);
 static_assert(sizeof(Route) == 256 && offsetof(Session, status) == 264 && offsetof(Session, attempted) == 320);
 static_assert(offsetof(Session, fullscreen) == 256);
@@ -292,6 +305,11 @@ inline bool ValidSceneHandle(const Route& route, uint64_t handle) noexcept {
 
 inline bool ActiveSceneRegion(const Route& route, const SceneFrame& scene) noexcept {
   return scene.width && scene.height && scene.width <= route.width && scene.height <= route.height;
+}
+
+inline bool ValidCandidate(const Route& route, const MotionCandidate& field) noexcept {
+  return route.api == Api::VULKAN && MotionFormat(field.format) && ValidSceneHandle(route, field.texture)
+      && field.width && field.height && field.width <= route.width && field.height <= route.height;
 }
 
 inline bool ValidMotion(const Route& route, const SceneFrame& scene) noexcept {

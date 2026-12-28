@@ -3,6 +3,7 @@
 
 #include <windows.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -42,6 +43,20 @@ struct DepthRequest {
 };
 static_assert(sizeof(DepthRequest) == 80 && std::is_trivially_copyable_v<DepthRequest>);
 using DepthQuery = BOOL(WINAPI*)(DepthRequest*, uint32_t);
+
+struct MotionCandidate {
+  uint64_t buffer = 0, generation = 0, lease = 0;
+  uint32_t width = 0, height = 0, format = 0, row_bytes = 0;
+};
+
+// One acquisition is sealed once even when the source wants both planes.
+struct SceneRequest {
+  DepthRequest depth;
+  uint32_t motion_needed = 0, supported = 0;
+  MotionCandidate motion;
+};
+static_assert(sizeof(SceneRequest) == 128 && offsetof(SceneRequest, depth) == 0
+              && std::is_standard_layout_v<SceneRequest> && std::is_trivially_copyable_v<SceneRequest>);
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 // Read-only, opt-in query. The 80-byte source and release calls stay unchanged.

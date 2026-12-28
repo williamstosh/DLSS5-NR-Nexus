@@ -578,7 +578,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                                                        page ? page->route.generation : 0);
         accepted = sink.Submit12(reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native())),
             reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(buffer.handle)), D3D12_RESOURCE_STATE_PRESENT, 0,
-            [&](bridge::Channel& channel, bridge::NormalizedDepthExports& planes, ID3D12Device* device,
+            [&](bridge::Channel& channel, bridge::ScenePlaneExports& planes, ID3D12Device* device,
                 ID3D12GraphicsCommandList* list, uint32_t slot, bridge::DepthDemand demand) noexcept -> bridge::DepthFrame {
               auto& writer = channel.depth12;
               if (writer) writer->Release(slot);
@@ -632,10 +632,11 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         }
         break;
       }
-      case api::device_api::vulkan:
+      case api::device_api::vulkan: {
         name = "vulkan";
-        accepted = output->vk.Present(queue, chain, &sink,
-            bridge::depth_vk::Seal(queue, chain, sink.RequestedDepth() != bridge::DepthDemand::NONE), __vk_bridge_depth);
+        const auto scene = bridge::depth_vk::SealScene(queue, chain,
+            sink.RequestedDepth() != bridge::DepthDemand::NONE, sink.RequestedMotion());
+        accepted = output->vk.Present(queue, chain, &sink, scene.depth, __vk_bridge_depth, scene.motion);
         output->finish_vk = accepted;
         switch (output->vk.GetRoute()) {
           case bridge::VulkanSource::Route::D3D12_FENCE: route = "semaphore"; break;
@@ -644,6 +645,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
           default: route = "pending"; break;
         }
         break;
+      }
       default: return;
     }
 

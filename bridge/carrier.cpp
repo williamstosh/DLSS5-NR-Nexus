@@ -32,6 +32,7 @@
 #include "output_ready.hpp"
 #include "output_request.hpp"
 #include "protocol.hpp"
+#include "scene_audit_dx12.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "diagnostics.hpp"
 #endif
@@ -79,7 +80,7 @@ class DirectWriter {
 };
 
 struct DepthImport {
-  ComPtr<ID3D12Resource> image, motion;
+  ComPtr<ID3D12Resource> image, motion, wide_motion;
   ComPtr<ID3D12Fence> reader;
   uint64_t point = 0;
   bool armed = false;
@@ -336,7 +337,7 @@ int Run(Session* session) {
   const auto addon = GetModuleHandleW(L"renodx-dlss5.addon64");
   const auto host = GetModuleHandleW(L"dxgi.dll");
   if (!addon || !host || !GetProcAddress(host, "ReShadeRegisterAddon")) return fail(Status::HOST_MISSING, E_NOINTERFACE);
-  DepthImportPlan depth_plan, motion_plan;
+  DepthImportPlan depth_plan, motion_plan, wide_motion_plan;
   const auto depth_support = [&](DXGI_FORMAT format) -> HRESULT {
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{.Format = format};
     constexpr auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
@@ -350,7 +351,7 @@ int Run(Session* session) {
     char text[224]{};
     std::snprintf(text, sizeof(text), "NR-BRIDGE %s_import generation=%llu sequence=%llu slot=%d "
         "format=%u stage=%s hr=%08lx demand=%ld retry_ms=%u",
-        format == DXGI_FORMAT_R16G16_FLOAT ? "motion" : "depth", route.generation, identity.sequence,
+        MotionFormat(format) ? "motion" : "depth", route.generation, identity.sequence,
         index == SLOT_COUNT ? -1 : static_cast<int>(index), static_cast<UINT>(format), failure.stage,
         static_cast<unsigned long>(failure.hr), static_cast<LONG>(next), delay);
     using Log = void (*)(void*, int, const char*);
@@ -430,6 +431,7 @@ int Run(Session* session) {
                                                   nullptr, IID_PPV_ARGS(&timestamps)))) queries.Reset();
   }
 #endif
+  MotionAudit12 audit;
   OutputLifetime output{display, device.Get(), queue.Get(), copied.Get(), progress.get(), imports};
   auto bound_target = display.CurrentTarget();
   auto pending_target = bound_target;
@@ -727,6 +729,23 @@ int Run(Session* session) {
       std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     }
     copy.list->ResourceBarrier(2, barriers);
+
+    // Compare the actual source color, before any output processing. The
+    // audit, color copy and decoded plane share this slot's GPU timeline.
+    ID3D12Resource* decoded = nullptr;
+    if (route.api == Api::VULKAN && !redraw) {
+      const auto& raw = frame.candidate;
+      const bool wide = raw.format == DXGI_FORMAT_R32G32_FLOAT;
+      auto& candidate = wide ? input.depth.wide_motion : input.depth.motion;
+      auto& plan = wide ? wide_motion_plan : motion_plan;
+      if (!editing && session->motion_requested && ValidCandidate(route, raw)
+          && input.depth.Open(device.Get(), route, raw, candidate, plan, selected, now, depth_support, depth_report)) {
+        decoded = audit.Record(device.Get(), copy.list.Get(), input.texture.Get(), candidate.Get(), raw.key,
+                               frame.sequence, raw.reference, selected, completed, output.submitted + 1, raw.width, raw.height);
+      } else {
+        audit.Discontinuity();
+      }
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (queries) {
       copy.list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * index + 1);
@@ -785,7 +804,13 @@ int Run(Session* session) {
         input.depth.Offer(device.Get(), route, frame.depth, scene, depth_plan, selected, now, depth_support, depth_report);
         if (view.image) scene.camera = frame.depth.camera;
       }
-      if (!editing && session->motion_requested && ValidMotion(route, frame.scene)) {
+      if (decoded) {
+        scene.motion = decoded;
+        scene.fields.width = frame.candidate.width;
+        scene.fields.height = frame.candidate.height;
+        scene.fields.reference = frame.candidate.reference;
+        scene.fields.kind = MotionKind::DISCOVERED;
+      } else if (!editing && session->motion_requested && ValidMotion(route, frame.scene)) {
         struct MotionPlane {
           uint64_t texture;
           DXGI_FORMAT format = DXGI_FORMAT_R16G16_FLOAT;
@@ -801,7 +826,9 @@ int Run(Session* session) {
       });
       input.depth.Submitted(view);
       const auto demand = depth_plan.Demand(view.requested && scene.need_depth, now, depth_support, depth_report);
-      const bool motion = motion_plan.MotionDemand(scene.motion_requested && route.api == Api::D3D11, now, depth_support, depth_report);
+      const bool motion = scene.motion_requested && ((route.api == Api::D3D11 && motion_plan.MotionDemand(now, depth_support, depth_report))
+          || (route.api == Api::VULKAN && (motion_plan.MotionDemand(now, depth_support, depth_report)
+              || wide_motion_plan.MotionDemand(now, depth_support, depth_report, DXGI_FORMAT_R32G32_FLOAT))));
       InterlockedExchange(&session->discover_requested, scene.discover_requested && (motion || demand != DepthDemand::NONE));
       InterlockedExchange(&session->motion_requested, motion);
       InterlockedExchange(&session->camera_requested, scene.camera_requested && demand != DepthDemand::NONE);

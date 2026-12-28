@@ -53,7 +53,10 @@ class Producer {
   SourceInput input_;
   std::shared_ptr<Channel> channel_;
   std::shared_ptr<DepthSend11> depth11_;
-  NormalizedDepthExports normalized_;
+  ScenePlaneExports normalized_;
+  // Never replace a shared handle on alternating RG16/RG32 targets.
+  // Each format is allocated lazily, only when selected by the source.
+  std::array<ScenePlaneExports, 2> motion_planes_;
   ComPtr<ID3D11Device5> device11_;
   ComPtr<ID3D11Texture2D> resolved_;
   ComPtr<ID3D12Device> device12_;
@@ -75,6 +78,7 @@ class Producer {
     }
     depth11_.reset();
     normalized_ = {};
+    motion_planes_ = {};
     exports_ = {};
     resolved_.Reset();
     device11_.Reset();
@@ -217,7 +221,7 @@ class Producer {
   }
 
   bool Post(const CaptureSlot& target, int64_t source_qpc, const DepthFrame& depth = {},
-            uint64_t depth_sequence = 0, const SceneFrame& scene = {}) {
+            uint64_t depth_sequence = 0, const SceneFrame& scene = {}, const MotionCandidate& candidate = {}) {
     if (!channel_ || target.generation != route_.generation || target.index >= SLOT_COUNT) return false;
     auto& session = *channel_->session;
     auto& box = session.slots[target.index];
@@ -246,7 +250,10 @@ class Producer {
     // Direct capture uses the current frame; a relay must have submitted an
     // exact source sequence from its own completed color slot.
     if (!source_qpc || (depth_sequence && frame.sequence == depth_sequence)) frame.depth = depth;
-    if (!source_qpc) frame.scene = scene;
+    if (!source_qpc) {
+      frame.scene = scene;
+      frame.candidate = candidate;
+    }
     frame.ready_value = target.value;
     frame.submitted_qpc = Counter();
     box.frame = frame;
@@ -427,13 +434,27 @@ class Producer {
     }
   }
 
-  NormalizedDepthExports::External Depth12(const CaptureSlot& slot, UINT mode) noexcept {
+  ScenePlaneExports::External Depth12(const CaptureSlot& slot, UINT mode) noexcept {
     const auto demand = RequestedDepth();
     if (!channel_ || (route_.api != Api::OPENGL && route_.api != Api::VULKAN)
         || !device12_ || slot.generation != route_.generation
         || slot.index >= SLOT_COUNT || slot.value != next_value_ || mode < 1 || mode > 2 || demand == DepthDemand::NONE
         || channel_->session->slots[slot.index].owner != static_cast<LONG>(Owner::SOURCE)) return {};
     return normalized_.Get12(*channel_, device12_.Get(), slot.index, mode == 2 || demand == DepthDemand::FLOAT32);
+  }
+
+  ScenePlaneExports::External Motion12(const CaptureSlot& slot, DXGI_FORMAT format) noexcept {
+    if (!RequestedMotion() || route_.api != Api::VULKAN || !MotionFormat(format)
+        || !device12_ || slot.generation != route_.generation || slot.index >= SLOT_COUNT || slot.value != next_value_
+        || channel_->session->slots[slot.index].owner != static_cast<LONG>(Owner::SOURCE)) return {};
+    return motion_planes_[format == DXGI_FORMAT_R32G32_FLOAT].Get12(*channel_, device12_.Get(), slot.index, format);
+  }
+
+  bool Publish12(const CaptureSlot& slot, uint64_t source_generation, bool reversed, DXGI_FORMAT format,
+                 uint32_t width, uint32_t height, uint64_t key) {
+    const auto& planes = motion_planes_[format == DXGI_FORMAT_R32G32_FLOAT];
+    const auto candidate = planes.Candidate12(slot.index, key, current_.sequence - 1, width, height);
+    return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed), 0, {}, candidate);
   }
 
   bool Publish12(const CaptureSlot& slot) { return Post(slot, 0); }

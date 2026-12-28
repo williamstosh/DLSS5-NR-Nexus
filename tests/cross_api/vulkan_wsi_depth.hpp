@@ -12,7 +12,8 @@ constexpr auto layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 constexpr auto storage = VK_FORMAT_D24_UNORM_S8_UINT;
 constexpr auto joint = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
 uint64_t next = 101;
-uint32_t copies = 0, restores = 0;
+uint32_t copies = 0, restores = 0, motion_copies = 0, motion_restores = 0;
+VkRect2D motion_area{};
 bool ended = false, valid = true;
 VkResult submitted = VK_SUCCESS;
 void* private_key = &device_key;
@@ -71,7 +72,7 @@ void VKAPI_CALL GetPhysicalDeviceMemoryProperties(VkPhysicalDevice, VkPhysicalDe
   p->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 }
 void VKAPI_CALL GetBufferMemoryRequirements(VkDevice, VkBuffer, VkMemoryRequirements* p) {
-  *p = {1920 * 1080 * 4, 4, 1};
+  *p = {1920 * 1080 * 8, 4, 1};
 }
 VkResult VKAPI_CALL AllocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* out) {
   *out = Make<VkDeviceMemory>();
@@ -103,13 +104,30 @@ void VKAPI_CALL CmdEndRenderPass(VkCommandBuffer) { ended = true; }
 void VKAPI_CALL CmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
     uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t count, const VkImageMemoryBarrier* image) {
   if (!count && !image) return;
-  valid &= ended && count == 1 && image->subresourceRange.aspectMask == joint;
+  valid &= ended && count == 1;
+  if (image->subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+    const bool read = image->oldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        && image->newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const bool restore = image->oldLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+        && image->newLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    valid &= read || restore;
+    motion_restores += restore;
+    return;
+  }
+  valid &= image->subresourceRange.aspectMask == joint;
   if (image->oldLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && image->newLayout == layout) ++restores;
 }
 void VKAPI_CALL CmdCopyImageToBuffer(VkCommandBuffer, VkImage, VkImageLayout source, VkBuffer, uint32_t count,
                                        const VkBufferImageCopy* region) {
-  valid &= ended && source == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && count == 1
-      && region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && region->bufferRowLength == 1920;
+  valid &= ended && source == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && count == 1;
+  if (region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+    valid &= region->imageOffset.x == motion_area.offset.x && region->imageOffset.y == motion_area.offset.y
+        && region->imageExtent.width == motion_area.extent.width && region->imageExtent.height == motion_area.extent.height
+        && region->bufferRowLength == motion_area.extent.width;
+    ++motion_copies;
+    return;
+  }
+  valid &= region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && region->bufferRowLength == 1920;
   ++copies;
 }
 VkResult VKAPI_CALL QueueSubmit(VkQueue, uint32_t count, const VkSubmitInfo* info, VkFence fence) {
@@ -531,6 +549,138 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   Check(!seal().lease && copies == before_protected, "protected command pools stay outside ordinary capture");
   DEPTH_D(DestroyCommandPool)(device1, pool, nullptr);
   Check(!seal(false).lease, "cleanly disarm");
+
+  // A color-pass snapshot is raw input. Enable it independently of depth
+  // and leave the same submitted recording/lease rules in force.
+  pool = VK_NULL_HANDLE;
+  select_family(0);
+  const auto make_motion = [&](VkFormat format, bool depth, VkAttachmentStoreOp store = VK_ATTACHMENT_STORE_OP_STORE) {
+    constexpr auto color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    auto motion_image_info = create;
+    motion_image_info.format = format;
+    motion_image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImage mv_image{};
+    DEPTH_D(CreateImage)(device1, &motion_image_info, nullptr, &mv_image);
+    auto view_info = named;
+    view_info.image = mv_image;
+    view_info.format = format;
+    view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageView mv_view{};
+    DEPTH_D(CreateImageView)(device1, &view_info, nullptr, &mv_view);
+    const VkAttachmentDescription color{.format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = store, .finalLayout = color_layout};
+    const VkAttachmentDescription declarations[]{color, desc};
+    const VkAttachmentReference color_ref{0, color_layout};
+    const VkAttachmentReference depth_ref{1, layout};
+    const VkSubpassDescription mv_subpass{.colorAttachmentCount = 1, .pColorAttachments = &color_ref,
+        .pDepthStencilAttachment = depth ? &depth_ref : nullptr};
+    auto pass_info = render;
+    pass_info.attachmentCount = depth ? 2 : 1;
+    pass_info.pAttachments = declarations;
+    pass_info.pSubpasses = &mv_subpass;
+    VkRenderPass mv_pass{};
+    DEPTH_D(CreateRenderPass)(device1, &pass_info, nullptr, &mv_pass);
+    const VkImageView mv_views[]{mv_view, view};
+    auto fb_info = framebuffer;
+    fb_info.renderPass = mv_pass;
+    fb_info.attachmentCount = pass_info.attachmentCount;
+    fb_info.pAttachments = mv_views;
+    VkFramebuffer mv_fb{};
+    DEPTH_D(CreateFramebuffer)(device1, &fb_info, nullptr, &mv_fb);
+    return std::tuple{mv_pass, mv_fb, pass_info.attachmentCount};
+  };
+  const auto seal_scene = [&](bool depth, bool motion) {
+    wsi::SceneRequest request{
+        .depth = {.needed = depth, .device = reinterpret_cast<uintptr_t>(device1),
+                  .chain = std::bit_cast<uint64_t>(chain), .queue = reinterpret_cast<uintptr_t>(queue1),
+                  .index = 1, .width = 1920, .height = 1080},
+        .motion_needed = motion,
+    };
+    query(&request.depth, sizeof(request));
+    Check(request.supported == 1, "scene ABI recognized during warmup and on empty frames");
+    return request;
+  };
+  const auto release_motion = [&](const wsi::MotionCandidate& candidate) {
+    wsi::DepthRequest release{.action = wsi::DepthRequest::Action::RELEASE,
+        .device = reinterpret_cast<uintptr_t>(device1), .lease = candidate.lease};
+    Check(candidate.lease && query(&release, sizeof(release)), "release independent motion lease");
+  };
+  const auto draw_motion = [&](const auto& target, VkRect2D area, VkQueue queue = queue1,
+                               VkCommandBufferUsageFlags flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+    motion_area = area;
+    const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
+    DEPTH_D(BeginCommandBuffer)(command, &begin);
+    VkClearValue clear[2]{};
+    clear[1].depthStencil.depth = 0.f;
+    const auto [render_pass, target_framebuffer, attachment_count] = target;
+    const VkRenderPassBeginInfo start{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = render_pass,
+        .framebuffer = target_framebuffer, .renderArea = area, .clearValueCount = attachment_count, .pClearValues = clear};
+    DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
+    for (unsigned i = 0; i < 128; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+    DEPTH_D(CmdEndRenderPass)(command);
+    DEPTH_D(EndCommandBuffer)(command);
+    execute(queue);
+    acquire(chain);
+  };
+  const auto pair = make_motion(VK_FORMAT_R16G16_SFLOAT, true);
+  constexpr VkRect2D full{{0, 0}, {1920, 1080}};
+  Check(!seal_scene(true, true).motion.lease, "new demand observes the next rendering");
+  for (unsigned i = 0; i < 4; ++i) {
+    draw_motion(pair, full);
+    const auto both = seal_scene(true, true);
+    Check(both.motion.lease && both.motion.format == VK_FORMAT_R16G16_SFLOAT && both.motion.row_bytes == 1920 * 4,
+          "preserve RG16F channel bytes on the same submitted source frame");
+    if (i == 3) {
+      Check(both.depth.lease && both.depth.buffer != both.motion.buffer && both.depth.lease != both.motion.lease,
+            "depth and motion get independent GPU buffers and leases at one seal");
+    }
+    if (both.depth.lease) release_snapshot(both.depth);
+    release_motion(both.motion);
+  }
+  select_family(1);
+  const auto prior_seals = extra;
+  draw_motion(pair, full, queue1, 0);
+  const auto paired_seal = seal_scene(true, true);
+  Check(paired_seal.depth.lease && paired_seal.motion.lease && extra == prior_seals + 2
+            && paired_seal.depth.buffer != paired_seal.motion.buffer, "one seal command freezes both planes of one batch");
+  execute(peer);
+  release_snapshot(paired_seal.depth);
+  release_motion(paired_seal.motion);
+  select_family(0);
+  Check(!seal_scene(true, false).motion.lease, "withdraw only motion demand");
+  const auto motion_stopped = motion_copies;
+  draw_motion(pair, full);
+  const auto depth_only = seal_scene(true, false);
+  Check(depth_only.depth.lease && !depth_only.motion.lease && motion_copies == motion_stopped, "depth carries on while motion is off");
+  release_snapshot(depth_only.depth);
+
+  const auto vectors = make_motion(VK_FORMAT_R32G32_SFLOAT, false);
+  const auto discarded = make_motion(VK_FORMAT_R32G32_SFLOAT, false, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+  constexpr VkRect2D cropped{{3, 5}, {1901, 1069}};
+  seal_scene(false, true);
+  draw_motion(vectors, cropped);
+  const auto motion_only = seal_scene(false, true);
+  Check(!motion_only.depth.lease && motion_only.motion.lease && motion_only.motion.format == VK_FORMAT_R32G32_SFLOAT
+            && motion_only.motion.width == 1901 && motion_only.motion.height == 1069 && motion_only.motion.row_bytes == 1901 * 8,
+        "motion-only RG32F snapshot retains its active crop and full precision");
+  const auto key = motion_only.motion.generation;
+  release_motion(motion_only.motion);
+  draw_motion(vectors, cropped);
+  const auto again = seal_scene(false, true);
+  Check(again.motion.generation == key, "motion key follows image identity across frames and pool slots");
+  release_motion(again.motion);
+  const auto before_discard = motion_copies;
+  draw_motion(discarded, cropped);
+  Check(!seal_scene(false, true).motion.lease && motion_copies == before_discard, "discarded color attachment is not a motion candidate");
+  draw_motion(vectors, cropped, peer);
+  Check(!seal_scene(false, true).motion.lease, "foreign queue cannot publish motion");
+  submitted = VK_ERROR_OUT_OF_HOST_MEMORY;
+  draw_motion(vectors, cropped);
+  Check(!seal_scene(false, true).motion.lease, "failed submission cannot publish motion");
+  submitted = VK_SUCCESS;
+  Check(valid && motion_copies == motion_restores, "motion uses a color barrier, crop and declared final layout");
+  DEPTH_D(DestroyCommandPool)(device1, pool, nullptr);
+  seal(false);
 #undef DEPTH_D
 #undef DEPTH_I
 }

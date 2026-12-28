@@ -14,10 +14,10 @@
 
 namespace renodx::addons::dlss5::bridge {
 
-// The source capture already produced a near=1 single-channel texture. These
-// planes share the color mailbox's ownership/ready signal; neither an engine
-// resource nor a per-process object address is published.
-class NormalizedDepthExports {
+// A plane set carries normalized depth (near=1) or raw RG motion of
+// one format. All fields share the color slot and its ready signal.
+// Neither engine resources nor process addresses enter the mailbox.
+class ScenePlaneExports {
   struct Plane {
     OwnedHandle texture_handle;
     uint64_t recipient = 0;
@@ -34,7 +34,7 @@ class NormalizedDepthExports {
 
   Plane* Prepare(const Channel& channel, uint32_t slot, DXGI_FORMAT format,
                  ID3D11Device* device11, ID3D12Device* device12) noexcept {
-    if (slot >= SLOT_COUNT || (format != DXGI_FORMAT_R16_FLOAT && format != DXGI_FORMAT_R32_FLOAT)
+    if (slot >= SLOT_COUNT || (format != DXGI_FORMAT_R16_FLOAT && format != DXGI_FORMAT_R32_FLOAT && !MotionFormat(format))
         || (full_ && format != DXGI_FORMAT_R32_FLOAT)) return nullptr;
     if (format == DXGI_FORMAT_R32_FLOAT) full_ = true;
     auto& plane = planes_[slot];
@@ -93,11 +93,21 @@ class NormalizedDepthExports {
   bool FullPrecision() const noexcept { return full_; }
 
   External Get12(const Channel& channel, ID3D12Device* device, uint32_t slot, bool full_precision) noexcept {
-    const auto format = (full_precision || full_ ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT);
+    return Get12(channel, device, slot, full_precision || full_ ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT);
+  }
+
+  External Get12(const Channel& channel, ID3D12Device* device, uint32_t slot, DXGI_FORMAT format) noexcept {
     if (auto* plane = Prepare(channel, slot, format, nullptr, device)) {
       return {.texture_handle = plane->texture_handle.get(), .format = format, .generation = plane->generation, .image = plane->texture12.Get()};
     }
     return {};
+  }
+
+  MotionCandidate Candidate12(uint32_t slot, uint64_t key, uint64_t reference, uint32_t width, uint32_t height) const noexcept {
+    if (slot >= SLOT_COUNT) return {};
+    const auto& plane = planes_[slot];
+    if (!plane.recipient || !MotionFormat(plane.format)) return {};
+    return {plane.recipient, key, reference, width, height, plane.format};
   }
 
   DepthFrame Frame12(uint32_t slot, uint64_t source_generation, bool reversed) const noexcept {

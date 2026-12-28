@@ -361,7 +361,7 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
   route.width = WIDTH;
   route.height = HEIGHT;
   channel.depth_recipient.store(GetCurrentProcess());
-  bridge::NormalizedDepthExports planes;
+  bridge::ScenePlaneExports planes;
   bridge::DepthSend12 writer;
   const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1};
   ComPtr<ID3D12DescriptorHeap> views;

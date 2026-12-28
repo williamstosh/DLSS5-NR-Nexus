@@ -62,12 +62,11 @@ foreach ($arch in 'x86','x64') {
             if ($LASTEXITCODE) { throw "Version resource failed for $file." }
             $compile = @('/nologo','/std:c++20','/utf-8','/EHsc','/permissive-','/W4','/WX','/external:W0',
                          "/external:I$sdk", "/external:I$vulkan", '/DUNICODE', '/D_UNICODE', '/DNOMINMAX',
-                         "/Fo$base.obj", "/Fe$path", '/Zc:__cplusplus')
+                         "/Fo$base.obj", "/Fe$path", '/Zc:__cplusplus', "/I$(Join-Path $build 'dlss5.include')")
             if (!$carrier) {
                 $compile += @("/external:I$dx9Headers", "/external:I$(Join-Path $RenodxRoot 'src')",
                               "/external:I$(Join-Path $RenodxRoot 'external/json/include')", "/external:I$(Join-Path $RenodxRoot 'external/reshade')",
-                              "/external:I$(Join-Path $RenodxRoot 'external/Detours/src')",
-                              "/I$(Join-Path $build 'dlss5.include')")
+                              "/external:I$(Join-Path $RenodxRoot 'external/Detours/src')")
             }
             if ($Configuration -eq 'Debug') { $compile += @('/Od','/MTd','/DRENODX_DLSS5_DEBUG') }
             else { $compile += @('/O2','/MT','/DNDEBUG') }
