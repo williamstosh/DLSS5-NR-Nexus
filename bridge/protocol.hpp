@@ -343,6 +343,8 @@ struct SceneSample {
   SceneSupplement facts;
   DepthFrame depth;
   MotionCandidate motion;
+  // Optional R8_UINT plane for the decoded UVs in Frame::scene.motion.
+  uint64_t coverage = 0;
 };
 
 struct SceneSlot {

@@ -456,10 +456,14 @@ struct SparseMotionDx12 {
   uint32_t width = 0, height = 0;
   float bias_x = 0.f, bias_y = 0.f, scale_x = 0.f, scale_y = 0.f;
   uint32_t curve = 0, flipped = 0;
-  // The original x64 extension had four bytes of padding here. Only
-  // the explicit XY00 tag selects an empty pair over the Unreal X marker.
-  enum class Empty : uint32_t { X_ZERO, XY_ZERO = 0x30305958u };
+  // These tags occupy the old x64 padding. R8 is a separate coverage
+  // plane alongside already decoded UVs, never packed game velocity.
+  enum class Empty : uint32_t { X_ZERO, XY_ZERO = 0x30305958u, COVERAGE_R8 = 0x38525643u };
   Empty empty = Empty::X_ZERO;
+
+  bool Masked() const noexcept {
+    return empty == Empty::COVERAGE_R8 && packed && format == DXGI_FORMAT_R8_UINT;
+  }
 };
 static_assert(sizeof(void*) != 8 || sizeof(SparseMotionDx12) == 48);
 

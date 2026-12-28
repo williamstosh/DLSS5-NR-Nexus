@@ -157,6 +157,7 @@ static_assert(std::is_standard_layout_v<SceneDeliveryEx> && offsetof(SceneDelive
 struct SceneDeliverySample {
   SceneDeliveryEx delivery;
   SceneSupplement facts;
+  ID3D12Resource* coverage = nullptr;
 };
 static_assert(std::is_standard_layout_v<SceneDeliverySample> && offsetof(SceneDeliverySample, delivery) == 0);
 
@@ -215,10 +216,14 @@ inline QueryDepthDelivery CarrierSceneQuery() noexcept {
   return query;
 }
 
-inline const SceneSupplement* CurrentSceneFacts(const DepthKey& key) noexcept {
+inline const SceneDeliverySample* CurrentSceneSample(const DepthKey& key) noexcept {
   const auto query = CarrierSceneQuery();
-  auto* view = query ? query(sizeof(SceneDeliverySample), &key) : nullptr;
-  return view ? &reinterpret_cast<const SceneDeliverySample*>(view)->facts : nullptr;
+  return query ? reinterpret_cast<const SceneDeliverySample*>(query(sizeof(SceneDeliverySample), &key)) : nullptr;
+}
+
+inline const SceneSupplement* CurrentSceneFacts(const DepthKey& key) noexcept {
+  const auto* sample = CurrentSceneSample(key);
+  return sample ? &sample->facts : nullptr;
 }
 
 inline SceneDeliveryEx* CurrentSceneEx(const DepthKey& key) noexcept {

@@ -700,6 +700,11 @@ struct GuideSubmission {
 
     bridge::SceneDelivery* scene = nullptr;
 
+    // R8_UINT uses the same active rectangle at (0,0) as decoded UV.
+    // Ordinary DX11 and Carrier lend both until the guide signal.
+    ID3D12Resource* coverage = nullptr;
+    D3D12_RESOURCE_STATES coverage_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
     // The command queue turn owns the raw attachment until Execute. The
     // guide slot keeps the resource and its audit allocations to the fence.
     struct Velocity {
@@ -722,7 +727,8 @@ struct GuideSubmission {
     bool BindCarrier(bridge::DepthDelivery* view, FrameDx12& frame, bridge::SceneDelivery* incoming = nullptr,
                      bool need_motion = true, bool need_depth = true) {
       if (!view || view->reading || view->value) return false;
-      const auto* facts = incoming && scene_feed::Enabled() ? bridge::CurrentSceneFacts(view->key) : nullptr;
+      const auto* sample = incoming && scene_feed::Enabled() ? bridge::CurrentSceneSample(view->key) : nullptr;
+      const auto* facts = sample ? &sample->facts : nullptr;
       // A source cut breaks the link to the previous Carrier colour.
       // The current D stays readable and an SDK vector keeps its own reset.
       if (facts && facts->reset && !frame.native_motion) frame.reset = true;
@@ -742,6 +748,8 @@ struct GuideSubmission {
       if (take_motion) {
         motion = D3D12_RESOURCE_STATE_COMMON;
         frame.native_motion = incoming->motion;
+        coverage = sample ? sample->coverage : nullptr;
+        coverage_state = D3D12_RESOURCE_STATE_COMMON;
         frame.motion_to_uv_x = frame.motion_to_uv_y = 1.f;
         frame.motion_view_scale_x = static_cast<float>(incoming->fields.width) / view->width;
         frame.motion_view_scale_y = static_cast<float>(incoming->fields.height) / view->height;
@@ -883,7 +891,7 @@ struct GuideSubmission {
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
     std::shared_ptr<Dx12Context> source;
     std::shared_ptr<Reader> reader;
-    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> inputs;
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 4> inputs;
     // Retaining the texture alone would not prevent another recording from
     // writing the same private storage while this submission still reads it.
     std::shared_ptr<ID3D12Resource> scene_depth_input;
@@ -1550,10 +1558,18 @@ struct GuideSubmission {
     bool decoded_motion = false;
     const auto* scene_input_camera = scene;
     SparseMotionDx12 sparse;
-    if (carrier.motion && frame.native_depth && producer->CanComposePicture()) {
-      // BeginRead already reserved the imported slot and the decoded
-      // texture. An older Carrier simply offers no additional raw view.
-      if (const auto* extra = bridge::CurrentSceneEx(carrier.view->key)) sparse = extra->sparse;
+    if (frame.native_motion && native_states && producer->CanComposePicture()) {
+      // Only the new options entry understands a separate coverage
+      // plane. An older companion keeps using the original decoded UVs.
+      if (native_states->coverage && producer->module->record_scene_compose_options) {
+        const auto size = frame.native_motion->GetDesc();
+        sparse = {.packed = native_states->coverage, .format = DXGI_FORMAT_R8_UINT,
+                  .width = static_cast<UINT>(std::lround(static_cast<float>(size.Width) * frame.motion_view_scale_x)),
+                  .height = static_cast<UINT>(std::lround(static_cast<float>(size.Height) * frame.motion_view_scale_y)),
+                  .empty = SparseMotionDx12::Empty::COVERAGE_R8};
+      } else if (carrier.motion && frame.native_depth) {
+        if (const auto* extra = bridge::CurrentSceneEx(carrier.view->key)) sparse = extra->sparse;
+      }
     }
     // Audit, decode and compose the same selected DSV. A through-Present
     // snapshot is populated once, before any of these readers run.
@@ -1647,22 +1663,29 @@ struct GuideSubmission {
     auto* const motion_input = frame.native_motion;
     SceneCompositionDx12 composition;
     bool recorded_composition = false;
-    const bool fill_sparse = sparse.packed && frame.native_depth;
-    if (!earlier && !staged && !body_only && (fill_sparse || scene || (!native_only && !motion_input))
-        && producer->CanComposePicture()) {
-      // The audit restores the attachment after decoding. Borrow that
-      // exact read again alongside the decoded fallback, on the same list.
-      NativeStates packed_states;
-      if (fill_sparse) packed_states.motion = carrier.motion ? D3D12_RESOURCE_STATE_COMMON : native_states->velocity.state;
-      NativeRead packed_read(frame.commands, sparse.packed, nullptr,
-          fill_sparse && !(packed_states.motion & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ? &packed_states : nullptr);
-      const auto* camera_for_fill = carrier.motion ? offered_camera : scene_input_camera;
+    const bool masked = sparse.Masked();
+    const bool fill_sparse = sparse.packed && (frame.native_depth || masked);
+    const bool compose = !staged && !body_only && producer->CanComposePicture()
+        && (masked || (!earlier && (fill_sparse || scene || (!native_only && !motion_input))));
+    // The decoded UV and its R8 plane share the slot through guide
+    // normalization. Raw attachment reads still finish after composition.
+    NativeStates packed_states;
+    if (compose && fill_sparse) {
+      packed_states.motion = masked ? native_states->coverage_state
+          : carrier.motion ? D3D12_RESOURCE_STATE_COMMON : native_states->velocity.state;
+    }
+    NativeRead packed_read(frame.commands, sparse.packed, nullptr, compose && fill_sparse
+        && !(packed_states.motion & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ? &packed_states : nullptr);
+    if (compose) {
+      const auto* camera_for_fill = carrier.motion || masked ? offered_camera : scene_input_camera;
+      if (masked && !camera_for_fill && native_states->depth_camera) camera_for_fill = &*native_states->depth_camera;
       if (fill_sparse && camera_for_fill && !camera_for_fill->MatchesCamera(frame)) camera_for_fill = nullptr;
       if (!frame.native_depth) composition_source.observed_depth = 0;
       else if (carrier.depth) composition_source.observed_depth = carrier.view->history.resource_generation;
       recorded_composition = scene_feed::RecordSceneComposition(*producer->module,
           producer->native, &frame, fill_sparse ? camera_for_fill : scene, scene_feed::Generation(), &composition,
           fill_sparse ? &sparse : nullptr, composition_source, composition_flags);
+      if (!masked) packed_read.Restore();
     }
     const bool composed_motion = recorded_composition && composition.Bind(frame);
     // Do not ask the legacy projector to reconstruct with the camera
@@ -1693,6 +1716,7 @@ struct GuideSubmission {
     AmdFlowReceiptDx12 amd_flow;
     const auto result = producer->Record(frame, &output, nullptr, &motion_source, settings.refinement, &amd_flow,
                                          nullptr, depth_policy, scene);
+    packed_read.Restore();
     guide_read.Restore();
     // A late fallback would copy the application's post-effects colour.
     // Only submit a recording that consumed the exact staged NVOF product.
@@ -1797,7 +1821,8 @@ struct GuideSubmission {
     else slot.alternate_inputs = {};
     slot.velocity_audit = audit;
     slot.source = std::move(producer);
-    slot.inputs = {frame.color, motion_input, copied_depth ? native_states->depth_copy.source : frame.native_depth};
+    slot.inputs = {frame.color, motion_input, copied_depth ? native_states->depth_copy.source : frame.native_depth,
+                   compose && masked ? sparse.packed : nullptr};
     slot.tagged_depth_copy = copied_depth ? native_states->depth_copy.target : nullptr;
     slot.scene_depth_input = frame.native_depth == confirmed_scene_depth.get() ? confirmed_scene_depth : nullptr;
     slot.input_fence = input_fence;

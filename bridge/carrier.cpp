@@ -120,7 +120,7 @@ struct SlotRead {
 struct DepthImport {
   ComPtr<ID3D12Resource> image, other_image;
   std::array<ComPtr<ID3D12Resource>, MOTION_FORMATS.size()> motion, other_motion;
-  ComPtr<ID3D12Resource> decoded, hudless;
+  ComPtr<ID3D12Resource> decoded, coverage, hudless;
   SlotRead guides, layer;
 
   bool Open(ID3D12Device* device, const Route& route, const auto& frame, ComPtr<ID3D12Resource>& texture,
@@ -352,12 +352,12 @@ int Run(Session* session, SceneSlot* extension) {
   const auto host = GetModuleHandleW(L"dxgi.dll");
   if (!addon || !host || !GetProcAddress(host, "ReShadeRegisterAddon")) return fail(Status::HOST_MISSING, E_NOINTERFACE);
   SceneRequestWindow scene_requests;
-  DepthImportPlan depth_plan, other_depth_plan, decoded_plan, hudless_plan;
+  DepthImportPlan depth_plan, other_depth_plan, decoded_plan, coverage_plan, hudless_plan;
   std::array<DepthImportPlan, MOTION_FORMATS.size()> motion_plans, other_motion_plans;
   const auto depth_support = [&](DXGI_FORMAT format) -> HRESULT {
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{.Format = format};
-    constexpr auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
-        | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
+    if (format != DXGI_FORMAT_R8_UINT) required |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
     const auto checked = device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support));
     if (FAILED(checked)) return checked;
     return (support.Support1 & required) == required ? S_OK : DXGI_ERROR_UNSUPPORTED;
@@ -367,7 +367,8 @@ int Run(Session* session, SceneSlot* extension) {
     char text[224]{};
     std::snprintf(text, sizeof(text), "NR-BRIDGE %s_import generation=%llu sequence=%llu slot=%d "
         "format=%u stage=%s hr=%08lx demand=%ld retry_ms=%u",
-        MotionFormat(format) ? "motion" : format == route.format ? "hudless" : "depth", route.generation, identity.sequence,
+        format == DXGI_FORMAT_R8_UINT ? "coverage" : MotionFormat(format) ? "motion" : format == route.format ? "hudless" : "depth",
+        route.generation, identity.sequence,
         index == SLOT_COUNT ? -1 : static_cast<int>(index), static_cast<UINT>(format), failure.stage,
         static_cast<unsigned long>(failure.hr), static_cast<LONG>(next), delay);
     using Log = void (*)(void*, int, const char*);
@@ -824,12 +825,12 @@ int Run(Session* session, SceneSlot* extension) {
     ID3D12Resource* decoded = nullptr;
     renodx::addons::dlss5::temporal_backend::SparseMotionDx12 sparse;
     const bool wants_motion = source_scene && session->RequestedMotion();
+    struct MotionPlane {
+      uint64_t texture;
+      DXGI_FORMAT format = DXGI_FORMAT_R16G16_FLOAT;
+    };
     const auto imported = [&]() -> ID3D12Resource* {
       if (!wants_motion || !ValidMotion(route, frame.scene)) return nullptr;
-      struct MotionPlane {
-        uint64_t texture;
-        DXGI_FORMAT format = DXGI_FORMAT_R16G16_FLOAT;
-      };
       return input.depth.Open(device.Get(), route, MotionPlane{frame.scene.motion}, input.depth.decoded,
                               decoded_plan, selected, now, depth_support, depth_report)
           ? input.depth.decoded.Get() : nullptr;
@@ -940,6 +941,11 @@ int Run(Session* session, SceneSlot* extension) {
         facts.reference = raw.reference;
       } else {
         scene.motion = imported;
+        if (imported && ValidSceneHandle(route, other.coverage)
+            && input.depth.Open(device.Get(), route, MotionPlane{other.coverage, DXGI_FORMAT_R8_UINT},
+                                input.depth.coverage, coverage_plan, selected, now, depth_support, depth_report)) {
+          packet.coverage = input.depth.coverage.Get();
+        }
       }
       if (!editing && SceneLayers(route)) {
         if (scene_requests.NothingOver(*session, selected)) extra.layer = SceneDeliveryEx::NOTHING_OVER;

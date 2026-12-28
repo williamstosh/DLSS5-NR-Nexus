@@ -1063,6 +1063,7 @@ struct Context {
                 std::optional<DepthPolicy> depth_policy = std::nullopt, bool = false,
                 GuideWork guide_work = GuideWork::ESTIMATION_ALLOWED,
                 const SceneMotionDx12* scene = nullptr) {
+    const auto masked = picture.TakeVelocity(input);
     const bool allow_estimation = guide_work == GuideWork::ESTIMATION_ALLOWED;
     if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
     if (input.commands == nullptr || input.color == nullptr || input.slot >= RING_SIZE) return Result::INVALID_INPUT;
@@ -1340,6 +1341,10 @@ struct Context {
         pass.offset_y = c[7];
         for (unsigned i = 0; i < 3; ++i) pass.padding[i] = std::bit_cast<uint32_t>(c[i + 8]);
         pass.padding[3] = native_motion ? 2u : 1u;
+      } else if (mode == 6 && native_motion && masked.coverage) {
+        pass.padding[3] = native_motion == masked.original ? 4u : 5u;
+        pass.anchor_width = masked.width;
+        pass.anchor_height = masked.height;
       } else if (mode == 6 && picture_input && (visible[0] < 1.f || visible[1] < 1.f)) {
         // The fit covers the active picture, not the allocation around it.
         pass.padding[3] = 3u;
@@ -1365,6 +1370,7 @@ struct Context {
           commands->SetComputeRootUnorderedAccessView(3, workspace->guide_work.resource->GetGPUVirtualAddress());
         }
       };
+      const bool use_coverage = mode == 6 && native_motion && masked.coverage;
       std::array<ID3D12Resource*, 20> sources{};
       sources[0] = current.texture.Get();
       if (mode == 1 || mode == 6 || mode == 9) {
@@ -1377,6 +1383,10 @@ struct Context {
         }
         sources[2] = (use_amd_motion ? output.vectors.texture.Get() : nullptr);
         sources[3] = (use_amd_motion ? scene_change.texture.Get() : nullptr);
+        if (use_coverage) {
+          sources[3] = masked.coverage;
+          sources[18] = masked.original;
+        }
         sources[16] = native_motion;
         // The owner can supply a new raw t2 alongside an earlier D, or
         // project directly from that same frame's submitted near-one copy.
@@ -1388,7 +1398,7 @@ struct Context {
           source_format = (mode == 1 ? DXGI_FORMAT_R16G16B16A16_FLOAT : format);
         }
         if (index == 2) source_format = DXGI_FORMAT_R16G16_SINT;
-        if (index == 3) source_format = DXGI_FORMAT_R32_UINT;
+        if (index == 3) source_format = use_coverage ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_UINT;
         if (index == 16) {
           source_format = !sources[index] ? DXGI_FORMAT_R16G16_FLOAT
               : scene ? scene->velocity_format : sources[index]->GetDesc().Format;
@@ -1396,7 +1406,7 @@ struct Context {
           if (source_format == DXGI_FORMAT_R32G32_TYPELESS) source_format = DXGI_FORMAT_R32G32_FLOAT;
         }
         if (index == 17) source_format = (sources[index] != nullptr ? native_depth_view : DXGI_FORMAT_R32_FLOAT);
-        if (index >= 18) source_format = format;
+        if (index >= 18) source_format = use_coverage && index == 18 ? DXGI_FORMAT_R16G16_FLOAT : format;
         if ((index >= 6 && index < 14) || index == 15) source_format = DXGI_FORMAT_R16G16_FLOAT;
         D3D12_SHADER_RESOURCE_VIEW_DESC view{.Format = source_format,
                                              .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,

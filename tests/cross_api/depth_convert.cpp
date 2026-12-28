@@ -1,5 +1,5 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
-#include "../../bridge/depth_convert_dx11.hpp"
+#include "../../bridge/depth_send_dx11.hpp"
 #include "../../bridge/depth_send_dx12.hpp"
 
 #include <d3d11sdklayers.h>
@@ -641,6 +641,48 @@ void Gpu(bool hardware, UINT vendor, bool debug) {
     route.width = WIDTH;
     route.height = HEIGHT;
     route.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    {
+      bridge::DepthSend11 sender;
+      std::array<uint32_t, WIDTH * HEIGHT> vectors{};
+      std::array<uint8_t, WIDTH * HEIGHT> coverage{};
+      for (UINT i = 0; i < vectors.size(); ++i) {
+        vectors[i] = i % 4 < 2 ? 0 : 0x3000u;
+        coverage[i] = i % 4 == 0 ? 0 : i % 4 == 2 ? 1 : 2;
+      }
+      const auto create = [&](Slot& out, auto& pixels, DXGI_FORMAT format) {
+        const D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+            .Format = format, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+        const D3D11_SUBRESOURCE_DATA data{pixels.data(), WIDTH * UINT(sizeof(pixels[0])), 0};
+        Require(base->CreateTexture2D(&desc, &data, &out.texture), "DX11 decoded input");
+      };
+      Slot motion, mask;
+      create(motion, vectors, DXGI_FORMAT_R16G16_FLOAT);
+      create(mask, coverage, DXGI_FORMAT_R8_UINT);
+      uint64_t published = 0;
+      const auto velocity = sender.RecordMotion(channel, 1, base.Get(), immediate.Get(), motion.texture.Get(),
+                                                mask.texture.Get(), &published);
+      Check(velocity && published && velocity != published, "independent shared UV and R8 planes");
+      bridge::OwnedHandle first(bridge::Inherited(velocity)), second(bridge::Inherited(published));
+      Require(context->Signal(ready.Get(), ++serial), "one DX11 motion slot signal");
+      context->Flush();
+      Require(gpu.queue->Wait(opened.Get(), serial), "one DX12 motion slot wait");
+      const auto queue_read = [&](Slot& slot, HANDLE handle) {
+        Require(gpu.device->OpenSharedHandle(handle, IID_PPV_ARGS(&slot.opened)), "open DX11 scene plane");
+        slot.transfer = gpu.CreateTextureTransfer(slot.opened.Get());
+        gpu.Transition(slot.opened.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(slot.opened.Get(), slot.transfer);
+        gpu.Transition(slot.opened.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      };
+      queue_read(motion, first.get());
+      queue_read(mask, second.get());
+      gpu.Submit();
+      const auto uv = gpu.ReadTexture(motion.transfer), tags = gpu.ReadTexture(mask.transfer);
+      Check(uv.size() == sizeof(vectors) && !std::memcmp(uv.data(), vectors.data(), uv.size())
+                && tags.size() == sizeof(coverage) && !std::memcmp(tags.data(), coverage.data(), tags.size()),
+            "DX11 to DX12 preserves holes, stationary game pixels, reconstructed and moving game pixels");
+      Check(sender.RecordMotion(channel, 1, base.Get(), immediate.Get(), motion.texture.Get(), nullptr, &published) == velocity
+                && !published, "the slot can offer the same UV without yesterday's coverage");
+    }
     bridge::ScenePlaneExports layers;
     std::array<uint32_t, WIDTH * HEIGHT> pixels{};
     for (UINT i = 0; i < pixels.size(); ++i) pixels[i] = 0xff804000u + i;

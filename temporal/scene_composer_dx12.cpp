@@ -346,9 +346,24 @@ struct SceneComposer::State {
 bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const SceneMotionDx12* scene,
                            uint64_t discovery_generation, SceneCompositionDx12* output, const SparseMotionDx12* sparse,
                            CompositionSourceDx12 source, const policy::Settings* options, uint32_t flags) noexcept {
+  masked_ = {};
   if (!output) return false;
   *output = {};
   if (!device || !frame.color || !frame.commands || frame.media_body.sample || (frame.native_motion && !scene && !sparse)) return false;
+  SparseMotionDx12 decoded;
+  if (sparse && sparse->Masked()) {
+    if (!frame.native_motion) return false;
+    masked_ = {frame.native_motion, sparse->packed, sparse->width, sparse->height,
+               frame.commands, frame.source_generation, frame.source_sequence};
+    // The source already decoded to current-to-previous UV. Use it for
+    // the upstream fit. Its zero-pair convention is only a proposal for
+    // filling gaps: guide normalization keeps every covered original.
+    decoded = {.packed = frame.native_motion, .format = DXGI_FORMAT_R16G16_FLOAT,
+               .width = sparse->width, .height = sparse->height,
+               .scale_x = static_cast<float>(sparse->width), .scale_y = static_cast<float>(sparse->height),
+               .empty = SparseMotionDx12::Empty::XY_ZERO};
+    sparse = &decoded;
+  }
   auto capture = Capture(frame, scene, sparse, flags);
   if (capture.depthFresh) capture.depthKey = source.observed_depth;
   // Leave the existing packed-vector/retained-depth reader in charge when
@@ -434,6 +449,7 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
                .with_vectors = product.sceneMotion, .fitted = product.pictureFit, .layered = layered,
                .decoded_only = decoded_only};
     if (product.pictureMotion) state.pending_picture = product.motion;
+    if (masked_.coverage && product.sceneMotion) masked_.composed = product.motion;
   }
   output->camera_resting = capture.gameCameraKnown && !inputs.gameCamera;
   return true;

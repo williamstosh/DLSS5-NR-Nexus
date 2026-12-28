@@ -32,7 +32,7 @@ class DepthSend11 {
   DepthSm4 sm4_;
   legacy::MotionCopy11 motion_copy_;
   depth11::PlaneGeneration generation_;
-  std::array<Plane, SLOT_COUNT> planes_, motion_;
+  std::array<Plane, SLOT_COUNT> planes_, motion_, coverage_;
   bool normalized_ = false;
   DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
   HRESULT previous_ = S_OK;
@@ -48,10 +48,10 @@ class DepthSend11 {
 
   // The private decoder has already written motion. Its export needs no UAV
   // format support, conversion shader, or separate completion signal.
-  static HRESULT AllocateMotion(const Channel& channel, Plane& plane, ID3D11Device* device) noexcept {
+  static HRESULT AllocateMotion(const Channel& channel, Plane& plane, ID3D11Device* device, DXGI_FORMAT format) noexcept {
     const auto& route = channel.session->route;
     const D3D11_TEXTURE2D_DESC desc{.Width = route.width, .Height = route.height, .MipLevels = 1, .ArraySize = 1,
-        .Format = DXGI_FORMAT_R16G16_FLOAT, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+        .Format = format, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
         .BindFlags = D3D11_BIND_SHADER_RESOURCE, .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
     Microsoft::WRL::ComPtr<IDXGIResource1> resource;
@@ -125,12 +125,24 @@ class DepthSend11 {
   // Each copy writes only the active extent at (0,0). The consumer maps that
   // extent independently of the allocation; pixels outside it are undefined.
   uint64_t RecordMotion(const Channel& channel, uint32_t index, ID3D11Device* device, ID3D11DeviceContext* context,
-                        ID3D11Texture2D* motion) noexcept {
+                        ID3D11Texture2D* motion, ID3D11Texture2D* coverage = nullptr, uint64_t* published = nullptr) noexcept {
+    const auto copy = [&](Plane& plane, ID3D11Texture2D* source, DXGI_FORMAT format) -> uint64_t {
+      if (!plane.texture && FAILED(AllocateMotion(channel, plane, device, format))) return 0;
+      context->CopySubresourceRegion(plane.texture.Get(), 0, 0, 0, 0, source, 0, nullptr);
+      return plane.recipient;
+    };
+    if (published) *published = 0;
     if (!Fits(channel, index, device, context, motion, DXGI_FORMAT_R16G16_FLOAT)) return 0;
-    auto& plane = motion_[index];
-    if (!plane.texture && FAILED(AllocateMotion(channel, plane, device))) return 0;
-    context->CopySubresourceRegion(plane.texture.Get(), 0, 0, 0, 0, motion, 0, nullptr);
-    return plane.recipient;
+    const auto result = copy(motion_[index], motion, DXGI_FORMAT_R16G16_FLOAT);
+    if (result && published && Fits(channel, index, device, context, coverage, DXGI_FORMAT_R8_UINT)) {
+      D3D11_TEXTURE2D_DESC uv{}, mask{};
+      motion->GetDesc(&uv);
+      coverage->GetDesc(&mask);
+      if (uv.Width == mask.Width && uv.Height == mask.Height) {
+        *published = copy(coverage_[index], coverage, DXGI_FORMAT_R8_UINT);
+      }
+    }
+    return result;
   }
 
   DepthFrame RecordNormalized(const Channel& channel, uint32_t index, ID3D11Device* device, ID3D11DeviceContext* context,
@@ -195,7 +207,7 @@ class DepthSend11 {
     return writer->Record(channel, index, device, context, source, demand == DepthDemand::FLOAT32 ? 2 : 1, demand, image);
   }
 
-  // Drop the private snapshot on sustained inactivity. Keep the three
+  // Drop the private snapshot on sustained inactivity. Keep the slot
   // exports until session retirement so toggling SR cannot leak handles.
   void Idle() noexcept {
     if (idle_since_ == UINT64_MAX) return;

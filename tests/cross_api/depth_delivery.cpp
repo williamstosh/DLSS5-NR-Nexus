@@ -193,6 +193,7 @@ int main() {
   }
   {
     SceneDeliverySample sample{};
+    sample.coverage = reinterpret_cast<ID3D12Resource*>(uintptr_t{0x109});
     sample.delivery.scene.depth = offer;
     sample.facts = {.reference = 44, .bottom_up = true, .jitter_known = true, .reset = true};
     const DepthScope scope(sample);
@@ -211,7 +212,8 @@ int main() {
     Check(!phase().known && !phase().shifted, "a mixed raster has no whole-frame offset");
     fields.jitter_known = 1;
     Check(ResolveCarrierPhase(fields, nullptr).game, "old measured game phase remains available");
-    Check(CurrentSceneFacts(key) == &sample.facts && CurrentSceneEx(key) == &sample.delivery
+    Check(CurrentSceneSample(key) == &sample && CurrentSceneSample(key)->coverage == sample.coverage
+              && CurrentSceneFacts(key) == &sample.facts && CurrentSceneEx(key) == &sample.delivery
               && CurrentDepth(key, &scene) == &sample.delivery.scene.depth && scene == &sample.delivery.scene
               && CurrentDepth(key) == &scene->depth, "new source facts preserve every existing delivery prefix");
     Check(!CurrentSceneFacts({key.generation, key.sequence + 1, key.display_epoch})
@@ -220,7 +222,8 @@ int main() {
       SceneDeliveryEx legacy{};
       legacy.scene.depth = offer;
       const DepthScope inner(legacy);
-      Check(!CurrentSceneFacts(key) && CurrentSceneEx(key) == &legacy, "nested old publisher hides the outer facts");
+      Check(!CurrentSceneSample(key) && !CurrentSceneFacts(key) && CurrentSceneEx(key) == &legacy,
+            "nested old publisher hides outer facts and coverage");
     }
     Check(CurrentSceneFacts(key)->reference == 44 && request(scene->depth, source) && !request(sample.delivery.scene.depth, source),
           "restored source facts leave the original read owner intact");

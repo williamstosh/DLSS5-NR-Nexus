@@ -30,9 +30,10 @@ $output = Initialize-TestOutput $OutputDirectory
 try {
     $env:TEMP = $env:TMP = $env:TMPDIR = $output
     $inputs = [ordered]@{ mode=$mode; debug=[bool]$DebugLayer; converter=(Get-FileHash -LiteralPath (Join-Path $root 'bridge/depth_convert_dx11.hpp')).Hash }
+    $inputs.sender11 = (Get-FileHash -LiteralPath (Join-Path $root 'bridge/depth_send_dx11.hpp')).Hash
     $inputs.sender12 = (Get-FileHash -LiteralPath (Join-Path $root 'bridge/depth_send_dx12.hpp')).Hash
     $inputs.planes = (Get-FileHash -LiteralPath (Join-Path $root 'bridge/depth_normalized_exports.hpp')).Hash
-    New-CrossApiDepthShaders $output $hostSrc $ToolRoot $EmbedTool $inputs -BuildMissingTool:$buildMissingTool -Sm5
+    New-CrossApiDepthShaders $output $hostSrc $ToolRoot $EmbedTool $inputs -BuildMissingTool:$buildMissingTool -Sm4 -Sm5
     $inputs | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'inputs.json') -Encoding utf8
     foreach ($arch in 'x86','x64') {
         foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name,$saved[$name],'Process') }
@@ -46,7 +47,7 @@ try {
         Register-TestFixtureExecutable $output $exe
         $flags = @('/nologo','/std:c++20','/EHsc','/permissive-','/W4','/WX','/utf-8','/O2','/MT','/DNDEBUG',
             '/Zc:__cplusplus','/DUNICODE','/D_UNICODE','/DNOMINMAX','/external:W0','/external:anglebrackets',"/I$output","/I$root",
-            "/external:I$hostSrc","/external:I$hostSrc/addons/dlss5")
+            "/external:I$hostSrc","/external:I$hostSrc/addons/dlss5","/external:I$hostSrc/../external/reshade/include")
         & cl.exe @flags (Join-Path $PSScriptRoot 'depth_convert.cpp') "/Fo$obj" "/Fe$exe" /link /INCREMENTAL:NO d3d11.lib d3d12.lib dxgi.lib dxguid.lib
         if ($LASTEXITCODE) { throw "Depth conversion compilation failed for $arch." }
         & $exe $mode $VendorId ([int]$DebugLayer.IsPresent) | Tee-Object -FilePath (Join-Path $output "$arch.log")

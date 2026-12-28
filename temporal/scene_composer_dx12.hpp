@@ -23,9 +23,29 @@ class SceneComposer {
   bool ReadGeneratorCamera(uint64_t generation, uint64_t sequence, SceneGeneratorCameraDx12* output) const noexcept;
   bool IsPictureInput(const FrameDx12& frame) const noexcept;
 
+  // The caller holds both resources until the guide signal.
+  // Guide normalization follows immediately on the same list.
+  struct MaskedVelocity {
+    ID3D12Resource* original = nullptr;
+    ID3D12Resource* coverage = nullptr;
+    uint32_t width = 0, height = 0;
+    ID3D12GraphicsCommandList* commands = nullptr;
+    uint64_t generation = 0, sequence = 0;
+    ID3D12Resource* composed = nullptr;
+  };
+  MaskedVelocity TakeVelocity(const FrameDx12& frame) noexcept {
+    const auto value = masked_;
+    masked_ = {};
+    if (value.coverage && frame.commands == value.commands && frame.source_generation == value.generation
+        && frame.source_sequence == value.sequence && frame.native_motion
+        && (frame.native_motion == value.original || frame.native_motion == value.composed)) return value;
+    return {};
+  }
+
  private:
   struct State;
   std::shared_ptr<State> state_;
+  MaskedVelocity masked_;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::dx12

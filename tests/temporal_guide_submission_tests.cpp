@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#define NR_NEXUS_CARRIER_HOST 1
 #include <native_guide_read.hpp>
 #include <temporal_client.hpp>
 #include <temporal/nvof_stage.hpp>
@@ -619,6 +620,63 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
                 && delivered.depth_binding == backend::client::DepthBindingDx12::UNAVAILABLE,
             "motion alone never reports the previous depth or a fallback plane");
     }
+  }
+  // Active UVs occupy the left half of a shared allocation. The same
+  // zero pair denotes a real stationary sample or no sample at all.
+  auto mask = gpu.Texture(info.width, info.height, DXGI_FORMAT_R8_UINT, D3D12_RESOURCE_STATE_COPY_DEST);
+  auto mask_upload = gpu.CreateTextureTransfer(mask.Get());
+  std::vector<uint8_t> tags(vectors.size(), 2);
+  const uint32_t row = info.height / 2;
+  for (uint32_t x = 0; x < info.width / 2; ++x) {
+    const auto i = row * info.width + x;
+    if (x < 16) tags[i] = 0;
+    if (x < 32) vectors[i] = {};
+    else if (x < 48) tags[i] = 1;
+  }
+  gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+  gpu.UploadTexture(imported.Get(), upload, reinterpret_cast<const uint8_t*>(vectors.data()),
+                    vectors.size() * sizeof(Vector), info.width * sizeof(Vector));
+  gpu.UploadTexture(mask.Get(), mask_upload, tags.data(), tags.size(), info.width);
+  gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+  gpu.Transition(mask.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+  gpu.Submit();
+  for (const bool with_depth : {false, true}) {
+    const bridge::SourceIdentity source{.generation = frame.source_generation, .sequence = frame.source_sequence + 1,
+                                        .display_epoch = 3, .publisher_thread = GetCurrentThreadId()};
+    frame = {.color = color, .source_generation = source.generation, .source_sequence = source.sequence,
+             .native_depth = with_depth ? game_depth : nullptr, .native_depth_inverted = false};
+    bridge::SceneDeliverySample sample;
+    auto& scene = sample.delivery.scene;
+    auto& view = scene.depth;
+    view = {.key = {source.generation, source.sequence, source.display_epoch},
+            .application = gpu.allocator.Get(), .application_color = color, .queue = gpu.queue.Get(),
+            .device = gpu.device.Get(), .width = info.width, .height = info.height};
+    scene.fields = {.reference = source.sequence - 1, .width = info.width / 2, .height = info.height,
+                    .kind = bridge::MotionKind::DISCOVERED};
+    scene.motion = imported.Get();
+    scene.have_motion = true;
+    sample.coverage = mask.Get();
+    bridge::DepthScope scope(sample);
+    GuideSubmission::NativeStates inputs;
+    Check(view.Request(source, view.application, color, gpu.queue.Get(), gpu.device.Get(),
+                       info.width, info.height, renodx::utils::directx::SameNativeObject)
+              && inputs.BindCarrier(&view, frame, &scene) && send(inputs) && read && view.value == read.value,
+          "an R8 plane travels with the decoded UV read and does not require D");
+    ComPtr<ID3D12Fence> returned;
+    returned.Attach(view.completion);
+    Wait(read);
+    Check(returned == read.fence && delivered.SuppliedMotion() && delivered.SuppliedDepth() == with_depth
+              && (!debug || debug->AssertResourceState(mask.Get(), 0, D3D12_RESOURCE_STATE_COMMON)),
+          "the borrowed mask returns to COMMON with the same queue signal");
+    const auto m = read_field(delivered.guides.motion), confidence = read_field(delivered.guides.confidence);
+    const auto point = [&](UINT x, Vector displacement, bool trusted) {
+      const size_t i = size_t(row) * info.width + x;
+      return !std::memcmp(m.data() + i * sizeof(Vector), displacement.data(), sizeof(Vector))
+          && confidence[i * 2] == 0 && confidence[i * 2 + 1] == (trusted ? 0x3c : 0);
+    };
+    Check(point(48, {}, true) && point(80, UV, true) && point(112, UV, true)
+              && (with_depth || point(16, {}, false)),
+          "mask distinguishes static from blank and preserves reconstructed and real motion without re-decoding");
   }
   std::cout << "PASS WARP Carrier motion-only, mixed owners, jitter, active extent and read completion\n";
   std::cout << "PASS WARP Carrier early and late scene reprojection from a single depth read\n";
@@ -1309,6 +1367,11 @@ int wmain(int argc, wchar_t** argv) try {
         Wait(read);
         Check(read_field(delivered.guides.motion)[1] == 0x36, "subtract the measured phase exactly once in either arrival order");
       }
+      api->record_scene_compose_options = reinterpret_cast<backend::RecordSceneComposeOptionsDx12Fn>(
+          GetProcAddress(module.get(), "NexusTemporalRecordSceneComposeOptionsDx12"));
+      api->submit_scene_compose = reinterpret_cast<backend::SubmitSceneComposeDx12Fn>(
+          GetProcAddress(module.get(), "NexusTemporalSubmitSceneComposeDx12"));
+      Check(api->record_scene_compose_options && api->submit_scene_compose, "require Carrier mask-capable companion");
       CheckCarrierNormalization(gpu, create_info, color.Get(), native_motion.Get(), native_depth.Get(), read_field);
       backend::client::modules.current = saved;
       std::cout << "PASS WARP same-source native guide completion and independent reader retirement\n";

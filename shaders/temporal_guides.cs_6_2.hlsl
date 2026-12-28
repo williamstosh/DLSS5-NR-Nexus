@@ -666,6 +666,22 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     Confidence[pixel] = warmed != 0 && valid && covered ? 1.0 : 0.0;
     return;
   }
+  if (mode == 6 && (padding.w == 4u || padding.w == 5u)) {
+    // The decoded motion and coverage share the active rectangle at
+    // (0,0) within the larger transport slot. Preserve proved stationary
+    // pixels. Only holes can be replaced by the upstream camera fit.
+    const uint2 extent = reserved_0.xy;
+    const uint2 texel = min(uint2(uv * extent), extent - 1u);
+    const uint source = SceneChange.Load(int3(texel, 0));
+    const bool supplied = source == 2u || source == 1u; // game or reconstructed
+    float2 vector = 0.0;
+    if (supplied) vector = CurrentSource.Load(int3(texel, 0)).xy;
+    else if (padding.w == 5u) vector = NativeMotion.SampleLevel(LinearClamp, MotionSampleUV(uv), 0) * motion_to_uv;
+    const bool covered = all(uv + vector >= 0.0) && all(uv + vector <= 1.0);
+    Motion[pixel] = vector;
+    Confidence[pixel] = warmed != 0 && covered && (supplied || any(vector != 0.0)) ? 1.0 : 0.0;
+    return;
+  }
   if (mode == 6) {
     const bool cropped_picture = padding.w == 3u;
     const float2 here = cropped_picture ? (uv - source_visible.zw) / source_visible.xy : uv;
