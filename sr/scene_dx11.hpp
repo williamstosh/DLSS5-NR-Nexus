@@ -131,6 +131,30 @@ inline Counts Snapshot() noexcept {
   return internal::window.counts;
 }
 
+// Another swapchain may present between two passes on this immediate
+// context. Preserve the owner's trace and mark only the boundary for
+// unlinked depth. An idle observer or an exhausted search can yield.
+inline bool PeerPresent(ID3D11DeviceContext* context, const output_framerate::OutputIdentity& output,
+                        int64_t begin_ns, bool requested) noexcept {
+  output_framerate::OutputIdentity owner;
+  {
+    auto& window = internal::window;
+    std::shared_lock lock(window.mutex);
+    if (!context || context != window.context || !window.Current() || !window.output || window.output == output) {
+      return false;
+    }
+    if (requested) {
+      if (window.started_ns <= begin_ns) return false;
+      const bool learning = feed::discovery::window.active.load(std::memory_order_acquire) == context;
+      if (!learning && (!window.stream || !window.stream->fields.frame.sequence)) return false;
+    }
+    owner = window.output;
+  }
+  if (!output_framerate::IsCurrentOutput(owner)) return false;
+  feed::discovery::PeerPresent(context);
+  return true;
+}
+
 inline void Reset() noexcept {
   auto& window = internal::window;
   std::unique_ptr<internal::Stream> released;

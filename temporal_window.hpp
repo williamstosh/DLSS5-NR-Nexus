@@ -2017,31 +2017,28 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         bool discover_camera = false;
         scene_feed::dx11::UnityRequest unity;
         auto motion_family = scene_feed::engine::Family::eNone;
-        if (interested || stream.scene_observing || capture) {
+        const bool observe = interested || stream.scene_observing || capture;
+        if (observe || (discovery_enabled && full && scene_feed::dx11::discovery::window.active.load(std::memory_order_acquire))) {
           auto* context = reinterpret_cast<ID3D11DeviceContext*>(queue->get_native());
           renodx::utils::directx::NativeFromReShadeProxy(&context);
-          if (discovery_changed && stream.scene_observing) {
+          const bool peer = sr::scene_dx11::PeerPresent(context, output, stream.standalone_source_begin_ns, interested);
+          if (peer) {
+            if (stream.screen_owned) update_engine({}, {});
+            stream.scene_observing = false;
+          } else if (discovery_changed && stream.scene_observing) {
             stream.scene_engine.Reset();
             sr::scene_dx11::Reset();
             scene_feed::dx11::Reset(context, queue);
             stream.scene_observing = false;
           }
-          if (interested) {
-            // An intermediate compute target cannot identify a swapchain.
-            // Distinct active views of the same device make takeover ambiguous.
-            const bool competing = std::ranges::any_of(present_streams, [&](const auto& item) {
-              const auto& other = item.second;
-              return other.application_output && other.application_output != output
-                  && other.application_output.device == output.device
-                  && other.application_time_ns > stream.standalone_source_begin_ns && other.application_time_ns <= now;
-            });
+          if (interested && !peer) {
             auto* context_identity = renodx::utils::directx::NativeIdentity(context);
             const auto buffer_identity = reinterpret_cast<uintptr_t>(
                 renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(color.handle)));
             auto* displayed = reinterpret_cast<IUnknown*>(color.handle);
             const bool upstream = (temporal_pass || dlaa_consumer)
                 && HasPresentSrActivity(stream, true, displayed, context_identity);
-            const bool takeover = temporal_pass && !upstream && !competing;
+            const bool takeover = temporal_pass && !upstream;
             // NR reads the latest private copies on this immediate context.
             // A standalone reader can use a different, ordered SDK view.
             bool need_motion = takeover;
@@ -2069,13 +2066,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               const auto* saved = SelectStandaloneNativeGuides(stream, displayed, context_identity, true, !demand.fg);
               complete(saved && saved->dx11_full_sr_output ? saved->Dx11NormalizedFields() : PresentGuideSet::NrFields{});
             }
-            discover_depth = need_depth && !competing;
+            discover_depth = need_depth;
             discover_camera &= discover_depth;
             if (stream.scene_observing) {
-              auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,
+              const auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,
                   application->region.width, application->region.height, reinterpret_cast<ID3D11Texture2D*>(color.handle));
-              if (competing) proof.confirmed = false;
-              else if (!before_ui && stream.discovered_layers) before_ui = proof.before_ui;
+              if (!before_ui && stream.discovered_layers) before_ui = proof.before_ui;
               stream.scene_render.game_taa = proof.confirmed;
               const auto display = sr::scene_dx11::QualifyDisplay(
                   context, stream.application_sequence, output.generation, output, proof);
@@ -2084,7 +2080,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               auto fields = display == sr::scene_dx11::DisplayStatus::READY
                   ? sr::scene_dx11::Read(context, stream.application_sequence, output.generation, &committed, &continuous)
                   : std::nullopt;
-              if (!competing && need_motion && display != sr::scene_dx11::DisplayStatus::UNRELATED
+              if (need_motion && display != sr::scene_dx11::DisplayStatus::UNRELATED
                   && sr::scene_dx11::CompleteUnity(context, proof, fields)) continuous = true;
               if (discover_depth && display != sr::scene_dx11::DisplayStatus::UNRELATED) {
                 bool reconstructed = false;
@@ -2115,22 +2111,22 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               if (fields && scene_feed::Enabled() && discovery_generation == scene_feed::Generation()
                   && SceneFieldsMatchDx11(*fields, output.generation, stream.application_sequence,
                                           application->region.width, application->region.height)) {
-                if (temporal_pass && fields->color_size_rejected && !committed && !upstream && !competing) {
+                if (temporal_pass && fields->color_size_rejected && !committed && !upstream) {
                   game_taa = true;
                   rejected_input = {fields->width, fields->height, application->region.width, application->region.height};
                 }
-                stream.nr_scene_view = continuous && !committed && !game_taa && !upstream && !competing
+                stream.nr_scene_view = continuous && !committed && !game_taa && !upstream
                     && demand.nr && !demand.fg && !foreign && !external_native && !stream.temporal_source_pending;
                 if (!continuous) fields->motion.Reset();
                 stream.scene_fields = std::move(fields);
               }
             }
-            const bool inspect = !competing && (need_motion || need_depth);
+            const bool inspect = need_motion || need_depth;
             const auto engine = inspect
                 ? stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))
                 : scene_feed::engine::Result{};
             sr::scene_dx11::OnPresent(context, stream.application_sequence, output.generation, inspect, takeover,
-                                      sr::DispatchDx11, sr::RetireDx11, output, now, upstream || competing,
+                                      sr::DispatchDx11, sr::RetireDx11, output, now, upstream,
                                       OtherFgOwnsTemporalOutput, engine, need_motion);
             const auto& fields = stream.scene_fields;
             const bool pass_size = fields && fields->shader_generation;
@@ -2155,12 +2151,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             stream.scene_engine.Reset();
             stream.scene_observing = false;
           }
-          if (full && discovery_enabled && discovery_generation == scene_feed::Generation()) {
+          if (observe && !peer && full && discovery_enabled && discovery_generation == scene_feed::Generation()) {
             scene_feed::dx11::OnPresent(context, stream.application_sequence, application->region.width,
                                         application->region.height, stream.scene_observing, output.generation,
                                         reinterpret_cast<ID3D11Texture2D*>(color.handle), discover, motion_family, discover_depth,
                                         discover_camera ? output.device : 0, queue, unity);
-          } else {
+          } else if (observe && !peer) {
             scene_feed::dx11::Reset(context, queue);
           }
         }

@@ -1780,8 +1780,16 @@ void main(uint3 tid : SV_DispatchThreadID) {
                      });
   };
   scoped_present();
+  const auto peer = rate::FindPresentOutput(adapter, second[0]);
+  Check(!scene::PeerPresent(immediate.Get(), output, 0, true)
+            && !scene::PeerPresent(immediate.Get(), peer, 0, true)
+            && scene::PeerPresent(immediate.Get(), peer, 0, false),
+        "an empty search yields to a new reader, a passive peer never resets the owner");
   observe(false);
   scoped_present();
+  Check(scene::PeerPresent(immediate.Get(), peer, 0, true)
+            && !scene::PeerPresent(immediate.Get(), peer, rate::NowNs(), true),
+        "a second output preserves this interval and can resume after the previous owner stops presenting");
   scene::ObserveUpstream(immediate.Get(), sr::Source::TEMPORAL, resources.inputs[0].Get());
   scene::ObserveUpstream(immediate.Get(), sr::Source::FFX, nullptr);
   scene::ObserveUpstream(immediate.Get(), sr::Source::NATIVE, resources.inputs[2].Get());
