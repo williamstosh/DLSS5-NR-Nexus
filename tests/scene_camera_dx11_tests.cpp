@@ -112,7 +112,8 @@ void CheckTransform(bool compute, bool columns) {
 }
 
 void CheckPhaseOnly() {
-  for (auto family : {MotionFamily::eUnityBuiltIn, MotionFamily::eUnreal4, MotionFamily::eNone}) {
+  for (auto family : {MotionFamily::eUnityBuiltIn, MotionFamily::eUnreal4, MotionFamily::eUnreal5,
+                      MotionFamily::eCreation, MotionFamily::eDunia, MotionFamily::eNone}) {
     Fixture f;
     f.pass.frame.family = family;
     SceneCameraEvidence e;
@@ -121,9 +122,9 @@ void CheckPhaseOnly() {
       f.resources.view.fill(std::byte{});
       e = f.history.Observe(f.pass, f.resources);
     }
-    const float sign = family == MotionFamily::eUnityBuiltIn ? -1.f : 1.f;
+    const float sign = (family == MotionFamily::eUnreal4 || family == MotionFamily::eUnreal5 ? 1.f : -1.f);
     Check(e.jitter.found && !e.camera_pair && e.image_history, "an absent camera cannot break adjacent images");
-    Check(e.phase_known == (family != MotionFamily::eNone), "a repeated value alone has no raster convention");
+    Check(e.phase_known, "a confirmed periodic pass offset does not require a second camera mirror");
     if (e.phase_known) {
       Check(e.jitter_x == sign * DX[7] && e.jitter_y == -sign * DY[7]
                 && e.previous_jitter_x == sign * DX[6] && e.previous_jitter_y == -sign * DY[6],
@@ -140,7 +141,8 @@ void CheckRefusals() {
   Fixture f;
   f.resources.view_valid_bytes = 0;
   auto e = f.Train();
-  Check(e.jitter.found && !e.phase_known && !e.camera_pair, "write-mapped view cannot establish phase");
+  Check(e.jitter.found && e.phase_known && !e.camera_pair,
+        "the pass still supplies valid jitter when a separate camera view is write-mapped");
   f.resources.view_valid_bytes = 64;
   f.pass.graph.reversed.reset();
   e = f.Train();
@@ -310,6 +312,7 @@ void CheckRespawn() {
   Check(smaller.phase_known && std::abs(smaller.jitter_x - .125f) < 1.e-6f
             && std::abs(smaller.jitter_y - .0625f) < 1.e-6f, "TSAA offset uses the active part");
   values[14] += .125f;
+  observe(6);
   Check(!internal::ReadMotionProfile(pass, f.resources).valid, "incompatible TSAA aspect");
 }
 

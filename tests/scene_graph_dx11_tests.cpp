@@ -26,7 +26,7 @@ enum class Fault { NONE, REPLACED_PARTNER, OVERWRITTEN_PARTNER, AMBIGUOUS_MOTION
                    SWITCH_DISPLAY, LATE_OVERWRITE, LATE_DUPLICATE, LATE_UNKNOWN, AUXILIARY, LOST_IMAGE };
 
 void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily family = MotionFamily::eNone,
-            bool part = false) {
+            bool part = false, bool side = false) {
   const UINT width = scaled ? WIDTH / 2 : WIDTH;
   const UINT height = scaled ? HEIGHT / 2 : HEIGHT;
   discovery::Geometry geometry;
@@ -91,6 +91,17 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily f
       if (n == 4 && fault == Fault::OVERWRITTEN_PARTNER) tracker.Transfer(previous.id, 0, Operation::Clear);
     }
     pass.outputs[0] = Color(10 + n % 2);
+    if (side) {
+      pass.output_count = 2;
+      if (compute) {
+        pass.outputs[1] = pass.outputs[0];
+        pass.outputs[0] = Color(31);
+        pass.outputs[0].width = WIDTH / 8;
+        pass.outputs[0].height = HEIGHT / 8;
+      } else {
+        pass.outputs[1] = Color(30);
+      }
+    }
     if (n == 4) {
       if (fault == Fault::AMBIGUOUS_MOTION) pass.inputs[pass.input_count++] = geometry.colors[2];
       if (fault == Fault::CLIPPED) pass.other_views = true;
@@ -154,7 +165,8 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily f
     if (role.accepted) {
       Check(role.cut == (part && family == MotionFamily::eCreation), "Creation cut edges");
       Check(role.temporal && role.layout && role.color == 0 && role.depth == 1 && role.motion == 2
-            && role.history == 3 && role.output == 0, "graph selected incorrect resources");
+            && role.history == 3 && role.traced_history && role.output == (side ? 1u : 0u),
+            "graph selected incorrect resources");
       Check(role.width == width && role.height == height && role.depth_draws == 18 && role.motion_draws == 18,
             "wrong active area or usage");
       if (family == MotionFamily::eDunia) {
@@ -164,7 +176,7 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily f
       if (n <= 6) Check(role.reversed == (n == 4), "the last full clear starts a new depth segment");
       else Check(!role.reversed.has_value(), "missing direction stays unknown");
     }
-    tracker.Transfer(20, pass.outputs[0].id, Operation::Copy);
+    tracker.Transfer(20, pass.outputs[side ? 1 : 0].id, Operation::Copy);
     const auto proof = tracker.Finish(n == 3 && fault == Fault::MISSING_OUTPUT ? 21 : 20);
     Check(proof.confirmed == role.accepted, "valid copied display lost its selected pass");
     if (proof.confirmed) {
@@ -514,6 +526,7 @@ int main() {
       CheckFeedback(compute, false, FeedbackCase::INDEPENDENT);
       Replay(compute, false);
       Replay(compute, true);
+      Replay(compute, false, Fault::NONE, MotionFamily::eNone, false, true);
       Replay(compute, false, Fault::AUXILIARY);
       Replay(compute, false, Fault::LOST_IMAGE);
       for (auto fault : {Fault::SWITCH_DISPLAY, Fault::LATE_OVERWRITE, Fault::LATE_DUPLICATE, Fault::LATE_UNKNOWN}) {

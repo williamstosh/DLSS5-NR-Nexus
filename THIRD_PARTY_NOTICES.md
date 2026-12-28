@@ -33,6 +33,14 @@ The same [DX12 observer](temporal/standalone_camera_source.hpp) adapts MFG Unloc
 and [draw observation](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d12.cpp#L1908-L1936).
 Nexus tracks the render area and resource state in submission order. The [Bridge producer](bridge/depth_source_dx12.hpp)
 offers raw RG16F, RG32F and RGBA16 SNORM candidates for the Carrier color audit.
+
+The [DX11 temporal writer](sr/scene_taa_dx11.hpp), [graph](temporal/scene_graph_dx11.hpp) and [SR handoff](sr/scene_dx11.hpp)
+adapt MFG Unlocker's [GameEffectDraw, GameEffectDispatch and ApplyEffect](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d11.cpp#L4908-L5456),
+[CopySquares, ReadTone and WatchTone](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d11.cpp#L5547-L5707)
+and [FrameJitterLocked](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live.cpp#L2394-L2416).
+Nexus uses its ReShade callback arguments, shared depth picker, private D3D11 evaluation textures and native output writer
+to preserve auxiliary game outputs and to leave failed edits to the original call.
+
 The [DX11 input reader](temporal/scene_inputs_dx11.hpp) and DX12 observer adapt the signed vector support from
 [MFG Unlocker #266](https://github.com/dashdogy/MFG-Unlocker/pull/266). Nexus preserves the typed format for each shared slot and normalizes the signed XY channels in the existing motion audit.
 

@@ -75,7 +75,7 @@ class DepthSource {
   Surface surface_;
   depth_policy::SceneRegion region_;
   std::optional<bool> direction_;
-  bool invalid_ = false, copied_ = false;
+  bool invalid_ = false, copied_ = false, current_copy_ = false;
 
   // MFG Unlocker live_d3d11.cpp, CopyDepth/CopyWhole. A copy already
   // recorded for this exact clear is also a suitable private depth plane.
@@ -195,7 +195,7 @@ class DepthSource {
     selected_ = 0;
     source_.Reset();
     direction_ = {};
-    copied_ = invalid_ = false;
+    copied_ = invalid_ = current_copy_ = false;
   }
 
   // Geometry records can be coalesced. Sample the actual VS binding at
@@ -225,7 +225,19 @@ class DepthSource {
     if (!consistent || (direction_ && direction && direction_ != direction)) invalid_ = true;
     if (direction) direction_ = direction;
     region_ = region;
+    if (draws) current_copy_ = false;
     segments_.Draw(draws);
+  }
+
+  // The temporal pass is an earlier reader of this same selected depth.
+  // Leave the segment open for further draws or the game's next clear.
+  uint64_t AtTemporalPass(ID3D11DeviceContext* context, uint64_t sampled) noexcept {
+    if (!source_ || (sampled && selected_ != sampled)) return 0;
+    if (!invalid_ && segments_.Pending() > segments_.CapturedDraws() && !current_copy_) {
+      current_copy_ = CopyDepth(context);
+      copied_ |= current_copy_;
+    }
+    return copied_ ? selected_ : 0;
   }
 
   // Whole-resource discards and copies affect the selected slice too.
@@ -239,7 +251,8 @@ class DepthSource {
     // A shorter, later segment must not destroy the best pre-clear image.
     // The clear value identifies the next segment, not the saved segment.
     if (!clear && !discard) invalid_ = true;
-    if (segments_.EndSegment()) copied_ = CopyDepth(context, true, shared);
+    if (segments_.EndSegment()) copied_ = current_copy_ || CopyDepth(context, true, shared);
+    current_copy_ = false;
     direction_ = clear ? scene_depth::FromClear(*clear, direction_) : std::nullopt;
     invalid_ = !clear && !discard;
     if (vertex) vertex->draws = {};
@@ -278,7 +291,7 @@ class DepthSource {
     const bool same = capture ? available == source_.Get() && !surface_.subresource
                               : copied_ && available == image.copy.Get();
     const bool reuse = available && (!direct || (same && !region.part));
-    if (capture) copied_ = !reuse && selected_ && selected_ == depth && CopyDepth(context);
+    if (capture) copied_ = !reuse && selected_ && selected_ == depth && (current_copy_ || CopyDepth(context));
     segments_.EndFrame();
     const bool deliver = !reuse && copied_ && selected_ == depth;
     source_.Reset();

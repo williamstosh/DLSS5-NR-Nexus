@@ -57,7 +57,8 @@ inline State state;
 inline std::atomic<ID3D11DeviceContext*> active_context{nullptr};
 inline std::atomic_bool active_draws{false};
 
-inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint32_t, 3> groups = {}) noexcept {
+inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint32_t, 3> groups = {},
+                    Draw draw = {}) noexcept {
   if (context == nullptr || active_context.load(std::memory_order_acquire) != context || !scene_feed::Enabled()) return false;
   static thread_local bool inside = false;
   if (inside) return false;
@@ -119,7 +120,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
       ++srv_count;
     }
   }
-  Pass pass{.frame = window.frame, .index = index, .compute = compute, .shader = identity, .groups = groups};
+  Pass pass{.frame = window.frame, .index = index, .compute = compute, .shader = identity, .groups = groups, .draw = draw};
   if (!compute) {
     UINT count = 1;
     context->RSGetViewports(&count, &pass.viewport);
@@ -153,7 +154,12 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
     context->OMGetRenderTargets(static_cast<UINT>(views.size()), views.data(), nullptr);
     read_outputs(views, D3D11_RENDER_TARGET_VIEW_DESC{}, D3D11_RTV_DIMENSION_TEXTURE2D);
   }
-  if (pass.output_count == 0 || !SceneSize(pass.frame, pass.outputs[0].width, pass.outputs[0].height)) return false;
+  // The scene may follow a reduced bloom output or a history UAV.
+  bool picture = false;
+  for (UINT i = 0; i < pass.output_count; ++i) {
+    picture |= SceneSize(pass.frame, pass.outputs[i].width, pass.outputs[i].height);
+  }
+  if (!picture) return false;
 
   std::array<ID3D11ShaderResourceView*, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> views{};
   if (compute) {
@@ -213,7 +219,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   CpuSample observer(&cpu_trace.observer);
 #endif
   if (!scene_feed::Enabled() || window.scene_generation != scene_feed::Generation()) return false;
-  return window.observer(context, pass, resources) && compute;
+  return window.observer(context, pass, resources) && (compute || draw.count);
 }
 
 }  // namespace internal
@@ -355,19 +361,27 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
   }
 }
 
-inline bool OnDraw(reshade::api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) noexcept {
+inline bool ObserveDraw(reshade::api::command_list* list, Draw draw, uint32_t instances) noexcept {
   if (!internal::active_draws.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return false;
-  if (list != nullptr && instances == 1 && vertices >= 3 && vertices <= 6) {
-    internal::Observe(reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native())), false);
-  } else if (vertices && instances) {
+  if (list != nullptr && instances == 1 && draw.count >= 3 && draw.count <= 6) {
+    return internal::Observe(reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native())),
+                             false, {}, draw);
+  }
+  if (draw.count && instances) {
     discovery::GeometryDraw(discovery::Current(list));
   }
   return false;
 }
 
+inline bool OnDraw(reshade::api::command_list* list, uint32_t vertices, uint32_t instances,
+                   uint32_t first, uint32_t instance) noexcept {
+  return ObserveDraw(list, {.count = vertices, .first = first, .instance = instance}, instances);
+}
+
 inline bool OnDrawIndexed(reshade::api::command_list* list, uint32_t indices, uint32_t instances,
-                          uint32_t, int32_t, uint32_t) noexcept {
-  return OnDraw(list, indices, instances, 0, 0);
+                          uint32_t first, int32_t base_vertex, uint32_t instance) noexcept {
+  return ObserveDraw(list, {.count = indices, .first = first, .instance = instance,
+                            .base_vertex = base_vertex, .indexed = true}, instances);
 }
 
 inline bool OnDispatch(reshade::api::command_list* list, uint32_t x, uint32_t y, uint32_t z) noexcept {

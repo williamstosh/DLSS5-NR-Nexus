@@ -71,6 +71,13 @@ struct GraphEvidence {
   std::optional<bool> reversed;
   uint32_t motion_previous = UINT32_MAX;
   bool part = false, cut = false;
+  bool traced_history = false;
+};
+
+struct Draw {
+  uint32_t count = 0, first = 0, instance = 0;
+  int32_t base_vertex = 0;
+  bool indexed = false;
 };
 
 // A format and a binding identify candidates only. Neither proves how the shader
@@ -89,6 +96,7 @@ struct Pass {
   uint32_t colors = 0, depths = 0, motions = 0;
   bool other_views = false;
   GraphEvidence graph;
+  Draw draw;
 };
 
 struct Resources {

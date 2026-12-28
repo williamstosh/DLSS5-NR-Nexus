@@ -23,6 +23,7 @@
 #include "frame_dx11.hpp"
 #include "scene_gate_dx11.hpp"
 #include "scene_receipts_dx11.hpp"
+#include "scene_taa_dx11.hpp"
 
 namespace renodx::addons::dlss5::sr::scene_dx11 {
 
@@ -76,6 +77,7 @@ namespace internal {
 struct Stream {
   ue4::Decoder decoder;
   std::unique_ptr<feed::MotionAudit> audit;
+  TemporalPicture picture;
   feed::SceneCameraHistory camera;
   std::optional<bool> phase_flipped;
   bool motion_pending = false;
@@ -176,7 +178,19 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
   const bool changed = window.dispatch != (requested ? dispatch : nullptr) || window.retire != (requested ? retire : nullptr);
   if (!window.seen || !same_window || engine != window.counts.engine || (changed && !observer_only)) {
     released.reset(std::exchange(window.stream, nullptr));
-    window.counts.audit_active = false;
+    // The SDK stream retires independently of the graph. Switching SR off
+    // must not discard a continuing NR/FG reader's motion or depth learning.
+    if (released && released->audit && window.seen && same_window && engine == window.counts.engine) {
+      window.stream = new (std::nothrow) internal::Stream{};
+      if (window.stream) {
+        window.stream->audit = std::move(released->audit);
+        window.stream->camera = std::move(released->camera);
+        window.stream->phase_flipped = released->phase_flipped;
+        window.stream->fields.frame = released->fields.frame;
+        window.stream->qpc = released->qpc;
+      }
+    }
+    window.counts.audit_active = window.stream != nullptr;
   }
   window.counts.engine = engine;
   ++window.generation;
@@ -498,8 +512,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     if (upstream && !window.needs_fields) return false;
     const auto& engine = window.counts.engine;
     engine_layout = pass.compute && !engine.ContradictsUe4() && ue4::Matches(pass);
-    if (!engine_layout && (!pass.graph.accepted || !window.needs_fields)) return false;
-    needs_motion = window.needs_motion;
+    if (!engine_layout && !pass.graph.accepted) return false;
+    needs_motion = window.needs_motion || (!upstream && window.dispatch);
     if (!known && engine_layout) ++window.counts.engine_matches;
     ++window.counts.matches;
     if (window.seen && other_view(window.stream)) return false;
@@ -514,7 +528,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     scene_generation = window.scene_generation;
     const bool identified = engine.id == scene_feed::engine::Id::UNREAL && !engine.ambiguous
         && engine.confidence == scene_feed::engine::Confidence::eKnown && engine.modules_complete;
-    dispatch = !upstream && engine_layout && (known || identified) ? window.dispatch : nullptr;
+    dispatch = (!upstream && (!engine_layout || known || identified) ? window.dispatch : nullptr);
     retire = window.retire;
     output = window.output;
     fg_owner = window.fg_owner;
@@ -526,6 +540,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     stream.reset(new (std::nothrow) internal::Stream{});
   }
   if (!stream) return false;
+  ue4::Fields fields;
   if (use_audit) {
     if (!stream->audit) stream->audit.reset(new (std::nothrow) feed::MotionAudit{});
     if (!stream->audit) return false;
@@ -551,13 +566,14 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     stream->phase_flipped = orientation;
     // A learned marker or evidence of holes requires current coverage.
     // Dense velocities are normalized and masked by this frame's dispatch.
-    stream->fields = {};
-    stream->fields.jitter_known = false;
+    fields.jitter_known = false;
     stream->motion_pending = false;
     if (candidate.sample_observed) {
-      auto& fields = stream->fields;
       fields.frame = candidate.frame;
       fields.pass_index = pass.index;
+      fields.color_id = pass.inputs[pass.graph.color].id;
+      fields.history_id = pass.inputs[pass.graph.history].id;
+      fields.output_id = pass.outputs[pass.graph.output].id;
       fields.layout = pass.graph.layout;
       fields.shader_generation = pass.shader.generation;
       fields.width = candidate.width;
@@ -588,7 +604,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     if (window.generation != generation || !window.Current()) return false;
     auto& counts = window.counts;
     ++counts.audited;
-    if (stream->fields.depth) ++counts.depth_deliveries;
+
     counts.audit_active = true;
     counts.audit_pairs = audit.Pairs();
     counts.audit_skipped = audit.Skipped();
@@ -610,8 +626,6 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     counts.convention_votes = audit.ConventionVotes();
     counts.raw_includes_jitter = candidate.raw_includes_jitter;
     counts.native_pixels = counts.reconstructed_pixels = counts.unknown_pixels = 0;
-    window.stream = stream.release();
-    return false;
   }
 
   const auto current_output = [&] {
@@ -622,15 +636,35 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
                         && !(fg_owner ? fg_owner(output) : output_framerate::NativeMode(output).value_or(0) != 0)));
   };
   const bool translate = dispatch && current_output();
-  ue4::Fields fields;
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto decode_start = output_framerate::NowNs();
 #endif
   const auto accept_size = [](const ue4::Fields& view) noexcept {
     return AllowsTemporalInput(view.width == view.frame.width && view.height == view.frame.height);
   };
-  const bool decoded = stream->decoder.Decode(context, pass, resources, &fields, translate, translate,
-                                               needs_motion ? &stream->fields : nullptr, accept_size);
+  if (use_audit && translate && fields.frame.sequence) {
+    fields.color_size_rejected = !accept_size(fields);
+    // A TAA shader can read motion and its own history without sampling
+    // the scene DSV. The same picker and private plane serve Present later.
+    if (!fields.color_size_rejected && fields.motion && fields.jitter_known && !fields.depth) {
+      auto& graph = feed::discovery::window;
+      std::lock_guard lock(graph.mutex);
+      if (graph.tracker && graph.active.load(std::memory_order_relaxed) == context && !graph.tracker->finished) {
+        auto& source = graph.tracker->depth_source;
+        const auto id = source.AtTemporalPass(context, fields.depth_id);
+        if (id && feed::MotionAudit::DecodeDepth(context, source.image, fields.width, fields.height)) {
+          fields.depth_id = id;
+          fields.depth = source.image.normalized;
+        }
+      }
+    }
+    if (!fields.color_size_rejected && fields.motion && fields.depth && fields.jitter_known
+        && stream->picture.Prepare(context, pass, resources, fields.width, fields.height)) {
+      fields.color = stream->picture.input;
+    }
+  }
+  const bool decoded = use_audit || stream->decoder.Decode(context, pass, resources, &fields, translate, translate,
+                                                            needs_motion ? &stream->fields : nullptr, accept_size);
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto decode_us = (output_framerate::NowNs() - decode_start) / 1000;
   uint64_t evaluate_us = 0, write_us = 0;
@@ -656,12 +690,13 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     return std::abs(x - reference.jitter_x) < 1.e-5f && std::abs(y - reference.jitter_y) < 1.e-5f;
   };
   const bool exposure_pair = previous.pre_exposure_known && fields.pre_exposure_known;
-  const bool motion_history = previous.frame.sequence + 1 == pass.frame.sequence
+  const bool motion_history = (use_audit ? stream->continuous :
+      previous.frame.sequence + 1 == pass.frame.sequence
       && previous.frame.epoch == pass.frame.epoch && previous.width == fields.width && previous.height == fields.height
       && previous.layout == fields.layout && previous.shader_generation == fields.shader_generation
       && previous.packed_globals == fields.packed_globals
       && previous.output_id && previous.output_id == fields.history_id && pass.qpc > stream->qpc
-      && (!fields.previous_jitter_known || same_phase(fields.previous_jitter_x, fields.previous_jitter_y, previous));
+      && (!fields.previous_jitter_known || same_phase(fields.previous_jitter_x, fields.previous_jitter_y, previous)));
   // Only a temporal color writer needs to reconcile exposure histories.
   const bool continuous = motion_history
       && (!exposure_pair || std::abs(fields.history_pre_exposure_scale * previous.pre_exposure - fields.pre_exposure)
@@ -676,7 +711,9 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   bool committed = false;
   bool conditional = false;
   bool stale = false;
-  const bool direct = fields.camera_known && fields.previous_jitter_known && exposure_pair;
+  // b0/b1 and the conditional GPU writer are specific to the UE path.
+  // The audited producer already resolved the raster offset and motion.
+  const bool direct = use_audit || (fields.camera_known && fields.previous_jitter_known && exposure_pair);
   const bool reset = stream->reset || (fields.scene_linear != previous.scene_linear);
   ID3D11Buffer* arguments = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -747,7 +784,9 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
 #if defined(NR_NEXUS_DEV_CONTROL)
         const auto write_start = output_framerate::NowNs();
 #endif
-        if (!stale && direct) {
+        if (!stale && use_audit) {
+          committed = stream->picture.Commit(context, pass, resources, stream->scratch.Get());
+        } else if (!stale && direct) {
           committed = stream->decoder.Commit(context, pass, resources, stream->scratch.Get());
         } else if (!stale) {
           conditional = stream->decoder.CommitIndirect(context, pass, resources, stream->scratch.Get(), arguments);
@@ -762,7 +801,9 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     }
   }
   stream->qpc = pass.qpc;
-  stream->motion_pending = needs_motion && motion_history && !fields.camera_known;
+  if (!use_audit) {
+    stream->motion_pending = needs_motion && motion_history && !fields.camera_known;
+  }
   if (!needs_motion || !motion_history) {
     fields.motion.Reset();
     fields.coverage.Reset();
@@ -774,9 +815,13 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   if (reset && !stream->reset) stream->last_reset = pass.frame.sequence;
   {
     std::unique_lock lock(window.mutex);
-    ++window.counts.decoded;
-    if (!known) ++window.counts.engine_decodes;
-    window.counts.audit_active = false;
+    if (use_audit) {
+      if (stream->fields.depth) ++window.counts.depth_deliveries;
+    } else {
+      ++window.counts.decoded;
+      if (!known) ++window.counts.engine_decodes;
+      window.counts.audit_active = false;
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     window.counts.decode_us += decode_us;
     window.counts.gate_us += gate_us;

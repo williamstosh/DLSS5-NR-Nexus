@@ -137,7 +137,7 @@ sr::DispatchResult Evaluate(const sr::FrameDx11& frame) noexcept {
       && frame.frame_time_ms > 0
       && frame.mv_scale_x == render_width && frame.mv_scale_y == render_height && !frame.motion_jittered && frame.motion_low_res
       && frame.depth_inverted && frame.hdr && frame.auto_exposure && !frame.exposure.resource
-      && frame.pre_exposure == (fixture.resources.constants_valid ? (fixture.pass.frame.sequence % 2 ? .25f : .5f) : 1.f)
+      && frame.pre_exposure == (fixture.resources.constants_valid && !frame.discovered_motion ? (fixture.pass.frame.sequence % 2 ? .25f : .5f) : 1.f)
       && frame.game_mode == sr::GameMode::UNKNOWN && frame.color.resource && frame.motion.resource
       && frame.depth.resource && frame.output.resource;
   active = frame.context;
@@ -306,6 +306,85 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   context->VSSetShader(vertex.Get(), nullptr, 0);
   context->PSSetShader(pixel.Get(), nullptr, 0);
+  {
+    // Reuse a real game draw. The first MRT is history written by the
+    // application and the second is the displayed picture selected by graph.
+    feed::Pass pass{.frame = {.sequence = 1, .epoch = EPOCH, .width = WIDTH, .height = HEIGHT},
+                    .input_count = 1, .output_count = 2,
+                    .graph = {.color = 0, .output = 1}, .draw = {.count = 3}};
+    feed::Resources images;
+    auto& picture = images.inputs[0];
+    D3D11_TEXTURE2D_DESC shape{
+        .Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+        .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {1, 0},
+        .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET};
+    ComPtr<ID3D11RenderTargetView> result, screen;
+    Check(SUCCEEDED(device->CreateTexture2D(&shape, nullptr, &picture))
+          && SUCCEEDED(device->CreateRenderTargetView(picture.Get(), nullptr, &result))
+          && SUCCEEDED(device->CreateRenderTargetView(other.Get(), nullptr, &screen)), "MRT screen and SDK result");
+    const float red[]{1, 0, 0, 1}, black[]{0, 0, 0, 1};
+    context->ClearRenderTargetView(result.Get(), red);
+    context->ClearRenderTargetView(target.Get(), black);
+    context->ClearRenderTargetView(screen.Get(), black);
+    pass.inputs[0] = {.id = 1, .width = WIDTH, .height = HEIGHT, .format = shape.Format};
+    pass.outputs[0] = {.id = 2, .width = WIDTH, .height = HEIGHT, .format = DXGI_FORMAT_R8G8B8A8_UNORM};
+    pass.outputs[1] = {.id = 3, .slot = 1, .width = WIDTH, .height = HEIGHT, .format = DXGI_FORMAT_R8G8B8A8_UNORM};
+    images.outputs[0] = color;
+    images.outputs[1] = other;
+    ID3D11RenderTargetView* targets[]{target.Get(), screen.Get()};
+    context->OMSetRenderTargets(2, targets, nullptr);
+    const D3D11_VIEWPORT viewport{.Width = float(WIDTH), .Height = float(HEIGHT), .MaxDepth = 1};
+    context->RSSetViewports(1, &viewport);
+    scene::internal::TemporalPicture edit;
+    Check(edit.Prepare(context, pass, images, WIDTH, HEIGHT)
+          && edit.Commit(context, pass, images, edit.input.Get()), "commit selected MRT using private float input");
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    shape.Width = shape.Height = 1;
+    shape.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    shape.Usage = D3D11_USAGE_STAGING;
+    shape.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    shape.BindFlags = 0;
+    ComPtr<ID3D11Texture2D> sample;
+    Check(SUCCEEDED(device->CreateTexture2D(&shape, nullptr, &sample)), "MRT staging");
+    const auto pixel_at = [&](ID3D11Texture2D* texture) {
+      const D3D11_BOX box{0, 0, 0, 1, 1, 1};
+      context->CopySubresourceRegion(sample.Get(), 0, 0, 0, 0, texture, 0, &box);
+      D3D11_MAPPED_SUBRESOURCE map{};
+      Check(SUCCEEDED(context->Map(sample.Get(), 0, D3D11_MAP_READ, 0, &map)), "MRT pixel");
+      uint32_t value = 0;
+      std::memcpy(&value, map.pData, sizeof(value));
+      context->Unmap(sample.Get(), 0);
+      return value;
+    };
+    Check(pixel_at(color.Get()) == 0xff004080 && pixel_at(other.Get()) == 0xff0000ff,
+          "original auxiliary retained and selected picture converted");
+    // A known sRGB pass must be measured on the original history before
+    // it can be replaced. Deliberately present dissimilar luminance tiles.
+    std::vector<uint32_t> stored(WIDTH * HEIGHT);
+    std::vector<uint16_t> decoded(WIDTH * HEIGHT * 4);
+    for (UINT i = 0; i < WIDTH * HEIGHT; ++i) {
+      const UINT v = (i % WIDTH < WIDTH / 2 ? 96 : 184);
+      stored[i] = 0xff000000u | v * 0x010101u;
+      for (UINT c = 0; c < 3; ++c) {
+        decoded[i * 4 + c] = DirectX::PackedVector::XMConvertFloatToHalf(graph::policy::SrgbDecode(v / 255.f));
+      }
+    }
+    context->UpdateSubresource(color.Get(), 0, nullptr, stored.data(), WIDTH * 4, 0);
+    context->UpdateSubresource(picture.Get(), 0, nullptr, decoded.data(), WIDTH * 8, 0);
+    pass.inputs[1] = pass.inputs[0];
+    pass.inputs[0] = pass.outputs[0];
+    pass.input_count = 2;
+    pass.outputs[1].format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    images.inputs[1] = picture;
+    images.inputs[0] = color;
+    for (UINT i = 1; i <= 6; ++i) {
+      pass.frame.sequence = i;
+      pass.inputs[1].id = pass.outputs[1].id++;
+      edit.tone.Observe(context, pass, images);
+      pixel_at(color.Get());
+    }
+    Check(edit.tone.proof.Tone() == graph::policy::PassTone::eDecoded, "typed sRGB history learned");
+  }
   CheckDepthSnapshots(context, staging.Get());
   const auto baseline = scene::Snapshot();
   enum class Mode { REVERSED, NORMAL, PRECLEAR, DISABLED, LOAD, UNKNOWN, NO_WRITES, OTHER_OUTPUT, PARTIAL, CONFLICT, OPPOSITE };
@@ -349,6 +428,15 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
                     mode != Mode::DISABLED);
     ++sequence;
     const bool reversed = draw_view(mode);
+    ComPtr<ID3D11Texture2D> early;
+    if (mode == Mode::NORMAL || mode == Mode::PRECLEAR) {
+      graph::window.Flush();
+      auto& source = graph::window.tracker->depth_source;
+      const auto id = feed::internal::SurfaceId(depth.Get());
+      Check(!source.AtTemporalPass(context, id + 1) && source.AtTemporalPass(context, 0) == id
+            && feed::MotionAudit::DecodeDepth(context, source.image, WIDTH, HEIGHT), "active or saved DSV at TAA");
+      early = source.image.normalized;
+    }
     const auto proof = feed::FinishGraph(context, sequence, EPOCH, WIDTH, HEIGHT,
                                          mode == Mode::OTHER_OUTPUT ? other.Get() : color.Get());
     const auto status = scene::QualifyDisplay(context, sequence, EPOCH, {}, proof);
@@ -358,7 +446,9 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
           "depth evidence cannot authorize TAA or replay a previous view");
     const bool eligible = mode == Mode::REVERSED || mode == Mode::NORMAL || mode == Mode::PRECLEAR || mode == Mode::LOAD
         || mode == Mode::UNKNOWN || mode == Mode::CONFLICT;
+    if (early) Check(graph::window.tracker->depth_source.image.decoded, "unchanged depth is already decoded");
     const bool received = scene::CompleteDepth(context, proof, fields);
+    if (early) Check(fields && fields->depth == early, "TAA and Present share one private DSV");
     if (received != eligible || fields.has_value() != eligible) {
       const auto* tracker = graph::window.tracker.get();
       std::fprintf(stderr, "depth mismatch mode=%d frame=%llu enabled=%d view=%llu winner=%llu candidates=%u "
@@ -947,7 +1037,7 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
   std::vector<uint32_t> color(WIDTH * HEIGHT);
   std::vector<std::array<float, 2>> motion(WIDTH * HEIGHT);
   const auto before = scene::Snapshot();
-  const auto original_calls = calls;
+  bool takeover = false;
   bool saw_motion = false, saw_depth = false;
   const auto draw = [&](UINT n, bool hole, bool needs_motion, bool immediate = false) {
     if (n) Check(fixture.Advance(), "generic history exchange");
@@ -966,9 +1056,13 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
     if (hole) motion[WIDTH + 1][0] = std::numeric_limits<float>::quiet_NaN();
     context->UpdateSubresource(resources.inputs[1].Get(), 0, nullptr, color.data(), WIDTH * 4, 0);
     context->UpdateSubresource(texture.Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
-    scene::OnPresent(context, pass.frame.sequence - 1, pass.frame.epoch, true, true, Evaluate, Retire,
+    const auto original_calls = calls;
+    scene::OnPresent(context, pass.frame.sequence - 1, pass.frame.epoch, true, takeover || !with_depth, Evaluate, Retire,
                      {}, 0, false, nullptr, {}, needs_motion);
-    Check(!scene::OnPass(context, pass, resources) && calls == original_calls, "generic evidence preserves original TAA");
+    const bool replaced = scene::OnPass(context, pass, resources);
+    const bool expected = takeover && next_result == sr::DispatchResult::SUCCESS;
+    Check(replaced == expected && calls == original_calls + unsigned(takeover),
+          "only a successful generic edit replaces the game call");
     Check(scene::QualifyDisplay(context, pass.frame.sequence, pass.frame.epoch, {}, DisplayOf(pass))
               != scene::DisplayStatus::UNRELATED
           && !scene::TemporalActivity(context, pass.frame.sequence, pass.frame.epoch, {}),
@@ -986,7 +1080,23 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
     context->Unmap(sync.Get(), 0);
     const auto frame = pass.frame.sequence;
     Check(!scene::Read(context, frame + 1, pass.frame.epoch), "wrong sequence cannot claim motion");
-    auto fields = scene::Read(context, frame, pass.frame.epoch);
+    bool delivered = false;
+    auto fields = scene::Read(context, frame, pass.frame.epoch, &delivered);
+    Check(delivered == expected, "Present receives the generic handoff for this frame only");
+    if (takeover) {
+      Check(private_request && fields && fields->color && fields->motion && fields->depth,
+            "generic edit uses normalized guides and a private pre-TAA picture");
+      D3D11_TEXTURE2D_DESC sample{};
+      sync->GetDesc(&sample);
+      sample.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      ComPtr<ID3D11Texture2D> result;
+      Check(SUCCEEDED(device->CreateTexture2D(&sample, nullptr, &result)), "private result readback");
+      context->CopySubresourceRegion(result.Get(), 0, 0, 0, 0, resources.outputs[0].Get(), 0, &box);
+      Check(SUCCEEDED(context->Map(result.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "read generic output");
+      const auto red = *static_cast<const uint16_t*>(mapped.pData);
+      context->Unmap(result.Get(), 0);
+      Check(red == (expected ? 0x3c00 : 0x4000), "no partial SDK write escaped a failed handoff");
+    }
     if (fields && fields->depth) saw_depth = true;
     if (fields && fields->motion) {
       const auto stats = scene::Snapshot();
@@ -1020,6 +1130,23 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
   const auto recovered = draw(n++, false, true);
   Check(recovered && recovered->motion && recovered->depth, "coverage recovery uses the new base");
   draw(n++, false, true, true);
+  const auto saved_width = render_width, saved_height = render_height;
+  render_width = WIDTH;
+  render_height = HEIGHT;
+  takeover = true;
+  next_result = sr::DispatchResult::SUCCESS;
+  const auto committed = scene::Snapshot().commits;
+  draw(n++, false, true);
+  Check(reset && scene::Snapshot().commits == committed + 1, "enter generic TAA with a fresh SR history");
+  next_result = sr::DispatchResult::FAILED;
+  draw(n++, false, true);
+  Check(!reset && scene::Snapshot().commits == committed + 1, "failed generic edit does not count as delivery");
+  next_result = sr::DispatchResult::SUCCESS;
+  draw(n++, false, true);
+  Check(reset && scene::Snapshot().commits == committed + 2, "resume after a failed edit with a reset");
+  render_width = saved_width;
+  render_height = saved_height;
+  takeover = false;
   const auto checks = scene::Snapshot().motion_checks;
   const auto depth_only = draw(n++, false, false);
   Check(depth_only && depth_only->depth && !depth_only->motion && scene::Snapshot().motion_checks == checks,

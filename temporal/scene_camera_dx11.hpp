@@ -194,13 +194,14 @@ class SceneCameraHistory {
     return true;
   }
 
-  // MFG Unlocker PredictGameJitter and FrameJitterLocked. The pass mirror
-  // already holds the exact adjacent rows checked by Learn, so use them
-  // directly. Only an identified convention establishes the raster sign.
+  // MFG Unlocker PredictGameJitter and FrameJitterLocked. Learn has
+  // already checked the repeating sequence on the actual adjacent rows.
+  // Generic engines sample at location minus offset. Unreal stores the
+  // raster displacement. The producer applies the row-orientation flip.
   void ReadPhase(SceneCameraEvidence* result) const noexcept {
-    const bool unreal = route_.family == MotionFamily::eUnreal4 && std::strcmp(jitter_.unit, "pixels") == 0;
-    if (!unreal && route_.family != MotionFamily::eUnityBuiltIn) return;
-    const float sign = unreal ? 1.f : -1.f;
+    const bool unreal = route_.family == MotionFamily::eUnreal || route_.family == MotionFamily::eUnreal4
+                        || route_.family == MotionFamily::eUnreal5;
+    const float sign = (unreal ? 1.f : -1.f);
     const auto read = [&](uint32_t back, float& x, float& y) {
       const auto* pair = Before(back) + jitter_.index;
       x = sign * pair[0] * jitter_.scaleX;
@@ -269,7 +270,7 @@ class SceneCameraHistory {
     };
     if (!frame.sequence || !frame.epoch || !frame.width || !frame.height || !pass.qpc
         || !graph.temporal || !graph.accepted || !graph.layout || !shader.reflected || !shader.generation
-        || !graph.width || !graph.height || pass.other_views || pass.compute != resources.constants_compute
+        || !graph.width || !graph.height || pass.compute != resources.constants_compute
         || pass.input_count > pass.inputs.size() || pass.output_count > pass.outputs.size()
         || graph.history >= pass.input_count || graph.output >= pass.output_count || graph.color >= pass.input_count
         || (graph.depth != UINT32_MAX && graph.depth >= pass.input_count) || graph.motion >= pass.input_count) return invalid();
@@ -303,7 +304,10 @@ class SceneCameraHistory {
     auto images = route;
     images.globals = route_.globals;
     images.view = route_.view;
-    result.image_history = images == route_ && sequence_ + 1 == frame.sequence && qpc_ < pass.qpc && output_ == history.id;
+    // The displayed output and its history can be separate MRTs, or the
+    // engine can copy the history before the next call.
+    result.image_history = images == route_ && sequence_ + 1 == frame.sequence && qpc_ < pass.qpc
+                           && (output_ == history.id || graph.traced_history);
     result.continuous = result.image_history && readable && route == route_;
     if (!result.continuous) {
       route_ = route;

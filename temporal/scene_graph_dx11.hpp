@@ -440,11 +440,11 @@ class Tracker {
       clipped |= !whole[i];
     }
     auto step = graph::Describe(pass->compute, pass->shader.generation, reads.data(), count,
-                                writes.data(), pass->output_count);
+                                writes.data(), pass->output_count, !pass->compute);
     // DispatchIndirect exposes the bindings, not the dispatch extent. Follow
     // its dependencies without treating the pass as a substitution point.
     if (pass->compute && !pass->groups[2]) step.temporal = false;
-    if (pass->other_views) step.other = true;
+    if (missing) step.other = true;
     bool adjacent = !temporal_vectors;
     if (step.temporal && temporal_vectors) {
       const auto partner = motion ? internal::TemporalPartner(*pass, &role.color) : UINT32_MAX;
@@ -493,16 +493,30 @@ class Tracker {
                           && scene.Accepts(step, depth->id, motion->Key());
       const bool traced = paired || (scene.Layout() == step.shape && scene.last.pipeline == step.pipeline
                                      && scene.last.outputs.Feeds(step) && scene.MotionFits(motion->Key()));
-      const auto verdict = pass->compute
+      auto verdict = pass->compute
           ? policy::JudgeComputeEffect(reads.data(), count, writes.data(), pass->output_count, picture.width, picture.height)
           : policy::JudgePixelEffect(reads.data(), count, writes.data(), pass->output_count, picture.width, picture.height,
                                      traced);
-      if (verdict.effect == policy::GameEffect::eTemporalAa && verdict.pictures == 1 && verdict.picture >= 0
-          && pass->output_count == 1) {
+      // MFG Unlocker v1.8.2 GameEffectDraw / ApplyEffect (MIT, Michael Robles).
+      // A direct screen draw can read more than one current picture and
+      // write its own history next to the screen. Use the traced screen slot.
+      const auto slot = (traced && scene.last.displayedSlot < pass->output_count ? scene.last.displayedSlot : 0u);
+      bool screen = false;
+      if (!pass->compute && traced && policy::AsksDirect(verdict.effect, pass->output_count)) {
+        const auto direct = policy::JudgeDirectEffect(reads.data(), count, writes.data(), pass->output_count,
+                                                       static_cast<int>(slot), picture.width, picture.height);
+        if (direct.effect == policy::GameEffect::eTemporalAa) {
+          screen = true;
+          verdict = direct;
+        }
+      }
+      if (verdict.effect == policy::GameEffect::eTemporalAa && verdict.picture >= 0) {
         const auto& threads = pass->shader.threads;
         const ::scene_feed::shader_threads::Group group{threads[0], threads[1], threads[2]};
-        const auto outputs = policy::PlaceTaaOutputs(reads[verdict.picture], writes.data(), whole,
-                                                     pass->output_count, pass->groups[0], pass->groups[1], group);
+        // Place only the displayed picture. Other targets (including a
+        // same-size history) belong to the game's draw/dispatch.
+        const auto outputs = policy::PlaceTaaOutputs(reads[verdict.picture], &writes[slot], &whole[slot],
+                                                     1, pass->groups[0], pass->groups[1], group);
         role.color = indices[verdict.picture];
         role.layout = step.shape;
         role.depth_draws = depth ? depth->draws : 0;
@@ -514,20 +528,21 @@ class Tracker {
         role.height = region ? depth->height : picture.height;
         role.part = role.width != picture.width || role.height != picture.height;
         role.cut = region && depth->cut;
-        const auto& out = pass->outputs[0];
+        const auto& out = pass->outputs[slot];
         for (uint32_t i = 0; i < count; ++i) {
           const auto& value = reads[i];
           if (value.drawnBefore && value.width == out.width && value.height == out.height
               && policy::PictureFormat(value.format) && scene.last.outputs.Has(value.id)) {
-            if (role.history != UINT32_MAX) multiple = true;
             role.history = indices[i];
+            role.traced_history = true;
+            break;
           }
         }
-        if (outputs.dlss == 0 && !outputs.others && out.width == frame.width && out.height == frame.height
+        if ((outputs.dlss == 0 || screen) && out.width == frame.width && out.height == frame.height
             && (!pass->compute || (pass->groups[2] == 1 && group.Valid()
                 && policy::CoversImage(pass->groups[0], pass->groups[1], out.width, out.height, group)))) {
           role.temporal = true;
-          role.output = 0;
+          role.output = slot;
           role.accepted = !accepted && !multiple && role.layout && role.history != UINT32_MAX && !scene.trace.Incomplete()
                           && adjacent && scene.Motion() == motion->Key() && scene.last.displayedSlot == role.output && traced;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -672,7 +687,7 @@ class Tracker {
     };
     for (uint32_t i = 0; i < pass.input_count; ++i) mix(pass.inputs[i]);
     for (uint32_t i = 0; i < pass.output_count; ++i) mix(pass.outputs[i]);
-    const auto& out = pass.outputs[0];
+    const auto& out = pass.outputs[pass.graph.temporal ? pass.graph.output : 0];
     auto& item = current.passes[index];
     item = {.step = at, .pipeline = step.pipeline, .signature = signature, .depth = depth, .motion = motion,
             .pass = pass.index, .width = out.width, .height = out.height, .format = out.format,
@@ -980,15 +995,20 @@ inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& r
   bool preserves = false;
   if (!pass->compute) {
     const auto& viewport = pass->viewport;
+    const auto& selected = window.tracker->scene.last;
+    const auto slot = (selected.pipeline == pass->shader.generation && selected.displayedSlot < pass->output_count
+                           ? selected.displayedSlot : 0u);
+    const auto& target = pass->outputs[slot];
     preserves = viewport.TopLeftX != 0 || viewport.TopLeftY != 0
-                || viewport.Width != static_cast<float>(pass->outputs[0].width)
-                || viewport.Height != static_cast<float>(pass->outputs[0].height);
+                || viewport.Width != static_cast<float>(target.width)
+                || viewport.Height != static_cast<float>(target.height);
     ComPtr<ID3D11BlendState> blend;
     context->OMGetBlendState(&blend, nullptr, nullptr);
     if (blend) {
       D3D11_BLEND_DESC desc{};
       blend->GetDesc(&desc);
-      preserves |= desc.RenderTarget[0].BlendEnable || desc.RenderTarget[0].RenderTargetWriteMask != D3D11_COLOR_WRITE_ENABLE_ALL;
+      const auto& active = desc.RenderTarget[desc.IndependentBlendEnable ? target.slot : 0];
+      preserves |= active.BlendEnable || (active.RenderTargetWriteMask & 7u) != 7u;
     }
   }
   window.tracker->Record(pass, preserves, &reader);
