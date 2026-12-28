@@ -467,7 +467,8 @@ struct Frame {
   abi::Resource region{};
   bool has_constants = false;
   bool has_region = false;
-  bool rejected = false;
+  // The SDK accepted a second color that we cannot edit alongside the backbuffer.
+  bool hudless_unavailable = false;
   bool presenting = false;
 };
 // Resource identities rotate with the swapchain/capture pool. Log their values
@@ -1181,13 +1182,13 @@ inline void FinishReceiverChange(void* handle, uint64_t declaration) {
   }
 }
 
-inline std::shared_ptr<Frame> GetFrame(Context* context, uint32_t id) {
+inline std::shared_ptr<Frame> GetFrame(Context* context, uint32_t id, bool create) {
   if (const auto it = context->frames.find(id); it != context->frames.end()) {
     return it->second->presenting ? nullptr : it->second;
   }
   // A caller may tag ahead. Keep the admission bounded without discarding a
   // frame whose SDK still holds one of our substituted resources.
-  if (context->frames.size() >= 16) return nullptr;
+  if (!create || context->frames.size() >= 16) return nullptr;
   auto frame = std::make_shared<Frame>();
   context->frames.emplace(id, frame);
   return frame;
@@ -1310,30 +1311,39 @@ inline void CoalesceWaits(std::vector<std::pair<FenceRef, uint64_t>>* waits) {
   waits->swap(unique);
 }
 
-inline bool OrderCopies(const std::shared_ptr<Frame>& frame, ID3D12CommandQueue* queue) {
-  if (frame == nullptr) return true;
+inline void OrderCopies(const std::shared_ptr<Frame>& frame, ID3D12CommandQueue* queue) {
+  if (frame == nullptr) return;
+  // Only the Present snapshot loses an unordered input. captures still owns
+  // every GPU operand until the actual SDK consumption boundary.
+  const auto drop = [&](size_t role) {
+    frame->resources[role] = {};
+    if (role == 0) frame->hudless_unavailable = true;
+  };
   std::vector<std::pair<FenceRef, uint64_t>> waits;
-  std::vector<std::pair<FenceRef, uint64_t>> resource_waits;
-  bool ordered = true;
-  for (const auto& resource : frame->resources) {
+  std::array<decltype(waits), std::tuple_size_v<decltype(frame->resources)>> dependencies;
+  for (size_t role = 0; role < frame->resources.size(); ++role) {
+    const auto& resource = frame->resources[role];
     if (resource.copy == nullptr) continue;
-    const auto resource_state = submission::UseSubmissionTokens(resource.resource.Get(), &resource_waits);
-    if (resource_state == submission::UseSubmission::kUnsubmitted) {
-      ordered = false;
+    auto& tokens = dependencies[role];
+    if (submission::UseSubmissionTokens(resource.resource.Get(), &tokens) == submission::UseSubmission::kUnsubmitted) {
+      drop(role);
+      continue;
     }
-    waits.insert(waits.end(),
-        std::make_move_iterator(resource_waits.begin()),
-        std::make_move_iterator(resource_waits.end()));
+    waits.insert(waits.end(), tokens.begin(), tokens.end());
   }
   CoalesceWaits(&waits);
   for (const auto& [fence, value] : waits) {
     const uint64_t completed = fence->GetCompletedValue();
-    if (completed != UINT64_MAX && completed >= value) continue;
-    if (FAILED(queue->Wait(fence.fence, value))) {
-      ordered = false;
+    if (completed != UINT64_MAX && (completed >= value || SUCCEEDED(queue->Wait(fence.fence, value)))) continue;
+    for (size_t role = 0; role < dependencies.size(); ++role) {
+      const auto& tokens = dependencies[role];
+      if (std::any_of(tokens.begin(), tokens.end(), [&](const auto& token) {
+            return token.first.fence == fence.fence && (completed == UINT64_MAX || token.second > completed);
+          })) {
+        drop(role);
+      }
     }
   }
-  return ordered;
 }
 
 inline bool InitCallerIsOpti(const void* address) noexcept {
@@ -2537,11 +2547,11 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
   if (present.context == nullptr) return present;
   // A previously substituted HUDLess remains an SDK input even if NR was
   // switched off or another input declined after its tag.
-  const bool copies_ordered = OrderCopies(present.frame, present.context->queue.Get());
+  OrderCopies(present.frame, present.context->queue.Get());
   // Only explicitly active NONE/BACKBUFFER_UITEXTURE modes exclude HUDLess.
   // Keep optional HUDLess consistent when composition itself is disabled.
-  if (present.frame != nullptr && !present.frame->rejected
-      && !(present.input.ui_composition && (present.input.ui_mode == 1 || present.input.ui_mode == 2))) {
+  const bool uses_hudless = !(present.input.ui_composition && (present.input.ui_mode == 1 || present.input.ui_mode == 2));
+  if (present.frame != nullptr && uses_hudless) {
     const auto& hudless = present.frame->resources[0];
     present.input.hudless = hudless.resource.Get();
     present.input.hudless_state = hudless.data.state;
@@ -2590,9 +2600,9 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
     const auto desc = present.backbuffer->GetDesc();
     turn.width = present.input.color_width = static_cast<uint32_t>(desc.Width);
     turn.height = present.input.color_height = desc.Height;
-    const bool full_tag = present.frame == nullptr || (!present.frame->rejected && (!present.frame->has_region
+    const bool full_tag = present.frame == nullptr || !present.frame->has_region
         || (present.frame->region.base.x == 0 && present.frame->region.base.y == 0
-            && present.frame->region.size.x == turn.width && present.frame->region.size.y == turn.height)));
+            && present.frame->region.size.x == turn.width && present.frame->region.size.y == turn.height);
     turn.input_rejection = nullptr;
     if (!service_requested) {
       turn.input_rejection = "off_nr_not_requested";
@@ -2604,7 +2614,7 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
         || desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1) {
       turn.input_rejection = "off_full_color_region_unconfirmed";
     } else if (present.input.ui_composition || (hudless_identity != 0 && hudless_identity != backbuffer_identity)
-        || !copies_ordered) {
+        || (present.frame != nullptr && present.frame->hudless_unavailable)) {
       turn.input_rejection = "off_single_backbuffer_unconfirmed";
     }
     std::shared_lock lock(state.mutex);
@@ -2661,8 +2671,8 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
   present.input.color_height = description.Height;
   if (present.frame != nullptr) {
     const auto& frame = *present.frame;
-    if (frame.rejected) {
-      present.handoff_reason = "sdk_tag_rejected";
+    if (uses_hudless && frame.hudless_unavailable) {
+      present.handoff_reason = "sdk_hudless_unavailable";
       return finish_service();
     }
     if (frame.has_region) {
@@ -2684,9 +2694,11 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
     }
     // The tags belong to this Present ID. Motion needs the SDK scale,
     // while depth can stand alone even when no constants were supplied.
+    const bool jitter_known = frame.has_constants && std::isfinite(frame.constants.jitter_x)
+        && std::isfinite(frame.constants.jitter_y);
     const bool motion_ready = motion.resource && frame.has_constants
         && std::isfinite(frame.constants.motion_scale_x) && std::isfinite(frame.constants.motion_scale_y)
-        && std::isfinite(frame.constants.jitter_x) && std::isfinite(frame.constants.jitter_y);
+        && (jitter_known || (present.input.init_flags & (1u << 4)) == 0);
     if (motion_ready) {
       present.input.motion = motion.resource.Get();
       present.input.motion_state = motion.data.state;
@@ -2695,16 +2707,17 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
       present.input.guide_width = motion.data.size.x;
       present.input.guide_height = motion.data.size.y;
     }
-    // The NR input has one guide window. Never index a different depth
-    // grid using the motion extent.
-    if (depth.resource && (!motion_ready
-        || (depth.data.size.x == motion.data.size.x && depth.data.size.y == motion.data.size.y))) {
+    if (depth.resource) {
       present.input.depth = depth.resource.Get();
       present.input.depth_state = depth.data.state;
       present.input.depth_x = depth.data.base.x;
       present.input.depth_y = depth.data.base.y;
-      present.input.guide_width = depth.data.size.x;
-      present.input.guide_height = depth.data.size.y;
+      present.input.depth_width = depth.data.size.x;
+      present.input.depth_height = depth.data.size.y;
+      if (!motion_ready) {
+        present.input.guide_width = depth.data.size.x;
+        present.input.guide_height = depth.data.size.y;
+      }
     }
     if (present.input.recording_device == nullptr) {
       for (const auto& tagged : frame.resources) {
@@ -2720,10 +2733,9 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
     present.input.has_constants = frame.has_constants;
     present.input.motion_scale_x = frame.constants.motion_scale_x;
     present.input.motion_scale_y = frame.constants.motion_scale_y;
-    present.input.jitter_x = frame.constants.jitter_x;
-    present.input.jitter_y = frame.constants.jitter_y;
-    present.input.position_jitter_known = frame.has_constants && std::isfinite(frame.constants.jitter_x)
-        && std::isfinite(frame.constants.jitter_y);
+    present.input.jitter_x = jitter_known ? frame.constants.jitter_x : 0.f;
+    present.input.jitter_y = jitter_known ? frame.constants.jitter_y : 0.f;
+    present.input.position_jitter_known = jitter_known;
     present.input.frame_time_ms = frame.constants.frame_time_ms;
     present.input.reset = frame.constants.reset != 0;
   }
@@ -2745,8 +2757,8 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
     }
   }
   const auto callback = service.load(std::memory_order_acquire);
-  present.handoff_reason = (copies_ordered ? "service_unavailable" : "tag_copy_unordered");
-  if (callback != nullptr && copies_ordered) {
+  present.handoff_reason = "service_unavailable";
+  if (callback != nullptr) {
     present.handoff_reason = "service_return";
     present.service_result = callback(present.input);
   }
@@ -3628,7 +3640,7 @@ struct SdkHooks {
           const auto description = data->resource->GetDesc();
           const auto tagged_frame = it->second->frames.find(id);
           const bool already_forwarded = tagged_frame != it->second->frames.end()
-              && (tagged_frame->second->resources[0].resource != nullptr || tagged_frame->second->rejected);
+              && (tagged_frame->second->resources[0].resource != nullptr || tagged_frame->second->hudless_unavailable);
           if (!already_forwarded && description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
               && description.DepthOrArraySize == 1 && description.SampleDesc.Count == 1
               && data->size.x != 0 && data->size.y != 0
@@ -3643,17 +3655,19 @@ struct SdkHooks {
         TraceResourceContract(handle, list, id, data, nullptr, false, 0);
         return 0;
       }
-      if (data != nullptr && (Requested() || data->type == 0)) {
+      if (data != nullptr) {
+        const bool requested = Requested();
         {
           std::unique_lock lock(state.mutex);
           if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
             context = it->second;
             need_tag_device = context->proxy_recording_device == nullptr;
-            frame = GetFrame(context.get(), id);
-            if (frame != nullptr && !Requested()) frame->rejected = true;
+            // Off may supersede a saved tag for this ID. Never start a new
+            // capture while Off, but remember an SDK-owned second color.
+            frame = GetFrame(context.get(), id, requested || data->type == 0);
           }
         }
-        if (Requested() && frame != nullptr && data->type >= 0 && data->type < 4 && data->resource != nullptr
+        if (requested && frame != nullptr && data->type >= 0 && data->type < 4 && data->resource != nullptr
             && (data->validity == 0 || data->validity == 1)) {
           tagged.data = *data;
           tagged.resource = data->resource;
@@ -3813,17 +3827,21 @@ struct SdkHooks {
       }
       if (frame != nullptr && data != nullptr) {
         std::unique_lock lock(state.mutex);
-        if (data->type == 4 && status == 0) {
+        // A rejected call did not replace the SDK's last tag for this ID.
+        // An accepted but unreadable replacement invalidates only that role.
+        if (status == 0 && data->type == 4) {
           frame->region = *data;
           frame->has_region = true;
-        } else if (data->type >= 0 && data->type < 4) {
-          if (status == 0 && tagged.resource != nullptr) {
-            frame->resources[data->type] = std::move(tagged);
-          } else {
-            frame->rejected = true;
-          }
+        } else if (status == 0 && data->type >= 0 && data->type < 4) {
+          if (data->type == 0) frame->hudless_unavailable = data->resource != nullptr && tagged.resource == nullptr;
+          frame->resources[data->type] = tagged.resource != nullptr ? std::move(tagged) : TaggedResource{};
         }
-        if (tagged.copy != nullptr) tagged.copy->reserved = false;
+        if (tagged.copy != nullptr && (status != 0 || forwarded != &replacement)) {
+          // TrackUse still protects the recording. An older Present must not
+          // retire the reservation again after this surface has been reissued.
+          std::erase(frame->captures, tagged.copy);
+          tagged.copy->reserved = false;
+        }
       }
     } catch (...) { PublishResult(Result::FAILED); }
     return status;
@@ -3875,13 +3893,14 @@ struct SdkHooks {
       }
     }
 #endif
-    if (Requested() && data != nullptr) {
+    if (status == 0 && data != nullptr) {
       try {
+        const bool requested = Requested();
         std::unique_lock lock(state.mutex);
         if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
-          if (const auto frame = GetFrame(it->second.get(), id)) {
-            frame->has_constants = status == 0;
-            if (status == 0) frame->constants = *data;
+          if (const auto frame = GetFrame(it->second.get(), id, requested)) {
+            frame->has_constants = true;
+            frame->constants = *data;
           }
         }
       } catch (...) { PublishResult(Result::FAILED); }

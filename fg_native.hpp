@@ -746,9 +746,10 @@ inline bool FullServiceBackbuffer(const fg::FrameInput& input) {
 
 inline scene_feed::Inputs SelectPreFgNrInputs(const fg::FrameInput& input) {
   using scene_feed::Source;
-  const bool window = input.guide_width != 0 && input.guide_height != 0;
-  return scene_feed::Select(scene_feed::Consumer::NR, window && input.motion != nullptr ? Source::GAME : Source::NONE,
-      window && input.depth != nullptr ? Source::GAME : Source::NONE, PreferEstimatedMotion());
+  const bool motion = input.motion != nullptr && input.guide_width != 0 && input.guide_height != 0;
+  const bool depth = input.depth != nullptr && input.DepthWidth() != 0 && input.DepthHeight() != 0;
+  return scene_feed::Select(scene_feed::Consumer::NR, motion ? Source::GAME : Source::NONE,
+      depth ? Source::GAME : Source::NONE, PreferEstimatedMotion());
 }
 
 inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* list,
@@ -821,8 +822,8 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
   }
   const uint64_t base_sequence = (present_frame_policy::Known(base_frame) ? base_frame.sequence : input.application_frame);
   FeatureState contract;
-  contract.input_width = (use_window ? input.guide_width : input.color_width);
-  contract.input_height = (use_window ? input.guide_height : input.color_height);
+  contract.input_width = use_app_motion ? input.guide_width : (real_depth ? input.DepthWidth() : input.color_width);
+  contract.input_height = use_app_motion ? input.guide_height : (real_depth ? input.DepthHeight() : input.color_height);
   contract.motion_x = (use_app_motion ? input.motion_x : 0u);
   contract.motion_y = (use_app_motion ? input.motion_y : 0u);
   contract.depth_x = (real_depth ? input.depth_x : 0u);
@@ -1299,6 +1300,16 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
     // These sources belong to the NR evaluation, not a physical Present.
     target.scene_motion = selected.motion;
     target.scene_depth = selected.depth;
+    if (service_scope != nullptr) {
+      if (use_app_motion) {
+        target.ordinary_sl_motion = temporal_guides::Rect{
+            input.motion_x, input.motion_y, input.guide_width, input.guide_height};
+      }
+      if (real_depth) {
+        target.ordinary_sl_depth = temporal_guides::Rect{
+            input.depth_x, input.depth_y, input.DepthWidth(), input.DepthHeight()};
+      }
+    }
     target.look_native_motion = use_app_motion && !warm_neutral && input.motion == motion;
     const bool spatial_single_color = nr_foveated_enabled.load(std::memory_order_relaxed)
         && i == 0 && !has_hudless && !coupled_ui && input.ui == nullptr
@@ -1315,8 +1326,8 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
     }
     if (target.look_native_motion) {
       target.temporal_native_jitter_uv = (input.position_jitter_known
-          ? std::optional{std::array{input.jitter_x / static_cast<float>(input.guide_width),
-                                   input.jitter_y / static_cast<float>(input.guide_height)}}
+          ? std::optional{std::array{input.jitter_x / static_cast<float>(input.DepthWidth()),
+                                   input.jitter_y / static_cast<float>(input.DepthHeight())}}
           : std::nullopt);
       target.look_native_jitter_unknown = !input.position_jitter_known;
     }
@@ -2352,7 +2363,7 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
         const auto owner_key = reinterpret_cast<const void*>(physical_owner.swapchain);
         if (real_guides
             && SubrectFits(input.motion_x, input.motion_y, input.guide_width, input.guide_height, input.motion->GetDesc())
-            && SubrectFits(input.depth_x, input.depth_y, input.guide_width, input.guide_height, input.depth->GetDesc())) {
+            && SubrectFits(input.depth_x, input.depth_y, input.DepthWidth(), input.DepthHeight(), input.depth->GetDesc())) {
           shared.owner = &present_streams[owner_key];
         } else if (selected.motion == scene_feed::Source::NEUTRAL && selected.depth == scene_feed::Source::PLANE) {
           const auto entry = present_streams.find(owner_key);
@@ -2415,7 +2426,8 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
     // scale is already supplied in pixels by XeFG's public constants.
     nr_input.init_flags = ((input.init_flags & 1u) != 0 ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0)
         | ((input.init_flags & (1u << 4)) != 0 ? NVSDK_NGX_DLSS_Feature_Flags_MVJittered : 0)
-        | (input.guide_width < input.color_width ? NVSDK_NGX_DLSS_Feature_Flags_MVLowRes : 0);
+        | (input.guide_width < input.color_width || input.guide_height < input.color_height
+            ? NVSDK_NGX_DLSS_Feature_Flags_MVLowRes : 0);
     if ((input.init_flags & (1u << 3)) != 0) {
       nr_input.motion_scale_x *= static_cast<float>(input.guide_width) * 0.5f;
       nr_input.motion_scale_y *= -static_cast<float>(input.guide_height) * 0.5f;

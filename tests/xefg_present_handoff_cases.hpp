@@ -1661,6 +1661,7 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
     load_restore.Atomic(&native::pass_stage[0]);
     load_restore.Atomic(&native::depth_mode);
     load_restore.Value(&model_parameter_observer);
+    load_restore.Value(&sdk_status);
     load_restore.Value(&nr_edit_reuse_xefg_cases::consume_sdk_present);
     native::stack_passes = 2;
     native::pass_stage[0] = 0;
@@ -1673,6 +1674,9 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
     struct GuideReceipt {
       ComPtr<ID3D12Resource> depth;
       ComPtr<ID3D12Resource> motion;
+      addon::temporal_guides::Rect depth_view;
+      addon::temporal_guides::Rect motion_view;
+      float scale_x = 0.f, scale_y = 0.f;
       uint32_t create_flags = 0;
       uint32_t model_creation = 0;
       int depth_inverted = -1;
@@ -1700,7 +1704,8 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
     auto& game_resets = native::history_reset_counts[static_cast<size_t>(native::HistoryResetSource::kGameReset)];
     for (const bool sdk_inverted : {false, true}) {
       native::depth_mode = 0;
-      Session load(&gpu, 0, sdk_inverted ? 1u : 0u);
+      // Exercise the independent NDC conversion on the normal-depth arm.
+      Session load(&gpu, 0, sdk_inverted ? 1u : (1u << 3));
       load.context->ui_composition = false;
       load.extent_top = load.extent_left = 0;
       load.extent_height = load.extent_width = size;
@@ -1723,6 +1728,14 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
         GuideReceipt binding;
         binding.depth = native::GetD3D12Resource(block, "DLSSNR.Depth");
         binding.motion = native::GetD3D12Resource(block, "DLSSNR.MVec");
+        binding.depth_view = {native::GetUInt(block, "DLSSNR.DepthSubrectBaseX", UINT32_MAX),
+            native::GetUInt(block, "DLSSNR.DepthSubrectBaseY", UINT32_MAX),
+            native::GetUInt(block, "DLSSNR.DepthSubrectWidth"), native::GetUInt(block, "DLSSNR.DepthSubrectHeight")};
+        binding.motion_view = {native::GetUInt(block, "DLSSNR.MVecSubrectBaseX", UINT32_MAX),
+            native::GetUInt(block, "DLSSNR.MVecSubrectBaseY", UINT32_MAX),
+            native::GetUInt(block, "DLSSNR.MVecSubrectWidth"), native::GetUInt(block, "DLSSNR.MVecSubrectHeight")};
+        binding.scale_x = native::GetFloat(block, "DLSSNR.MVecScaleX");
+        binding.scale_y = native::GetFloat(block, "DLSSNR.MVecScaleY");
         binding.create_flags = model_create_flags.at(model);
         binding.model_creation = *reinterpret_cast<const uint32_t*>(model);
         binding.depth_inverted = native::GetInt(block, "DLSSNR.DepthInverted", -1);
@@ -1764,6 +1777,10 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
       constexpr int motion_only = 3;
       constexpr int depth_only = 4;
       constexpr int no_constants = 5;
+      constexpr int depth_window = 6;
+      constexpr int motion_window = 7;
+      constexpr int invalid_depth = 8;
+      constexpr int repaired_depth = 9;
       const auto present_load = [&](const char* phase, Pixel pixel, int guides, bool game_reset, bool inspect) {
         produce(load_back.Get(), pixel, -1, false);
         evaluated.clear();
@@ -1776,8 +1793,40 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
         const auto frame_before = load.context->application_frame;
         if (guides >= 2) {
           ++present_id;
-          if (guides != motion_only) load.Tag(present_id, DEPTH, guides == 2 ? low_depth.Get() : depths[1].Get());
-          if (guides != depth_only) load.Tag(present_id, MOTION, guides == 2 ? low_motion.Get() : motions[1].Get());
+          if (guides == depth_window || guides == invalid_depth || guides == repaired_depth) {
+            load.Tag(present_id, DEPTH, depths[0].Get());
+            load.extent_left = 2;
+            load.extent_top = 1;
+            load.extent_height = load.extent_width = guides == depth_window ? size / 2 : size;
+            load.Tag(present_id, DEPTH, depths[1].Get());
+            load.extent_top = load.extent_left = 0;
+            load.extent_height = load.extent_width = size;
+            if (guides == repaired_depth) {
+              sdk_status = -7;
+              load.Tag(present_id, DEPTH, depths[0].Get());
+              sdk_status = 0;
+              load.Tag(present_id, DEPTH, depths[1].Get());
+            }
+          } else if (guides == motion_window) {
+            load.extent_height = load.extent_width = size;
+            load.Tag(present_id, DEPTH, depths[1].Get());
+            load.extent_height = load.extent_width = size / 2;
+          } else if (guides != motion_only) {
+            load.Tag(present_id, DEPTH, guides == 2 ? low_depth.Get() : depths[1].Get());
+          }
+          if (guides != depth_only) {
+            if (guides == motion_window) {
+              load.extent_left = 1;
+              load.extent_top = 3;
+            }
+            load.Tag(present_id, MOTION, guides == 2 ? low_motion.Get() : motions[1].Get());
+            load.extent_top = load.extent_left = 0;
+          }
+          if (guides == depth_window) {
+            sdk_status = -7;
+            load.Tag(present_id, MOTION, motions[0].Get());
+            sdk_status = 0;
+          }
           if (guides != no_constants) {
             const xefg::abi::Constants constants{.motion_scale_x = 1.f, .motion_scale_y = 1.f, .frame_time_ms = 16.5f};
             Check(Hooks::Constants(load.handle, present_id, &constants) == 0, "current guide constants");
@@ -1821,13 +1870,13 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
               "mature two-pass XeFG keeps both models, resets only as expected, and delivers exact current RGBA");
       };
       const auto verify_guides = [&](const LoadReceipt& use, bool real_motion, bool interpreted_inverted,
-                                     std::optional<bool> has_depth = std::nullopt) {
+                                     std::optional<bool> has_depth = std::nullopt, bool low_motion_grid = false) {
         const bool real_depth = has_depth.value_or(real_motion);
         Check(use.guides.size() == 2, "both model evaluations expose their actual consumed guides");
         for (const auto& binding : use.guides) {
           const float expected_depth = real_depth ? .75f : .5f;
           const std::array<uint16_t, 2> expected_motion{static_cast<uint16_t>(real_motion ? 0x3c00u : 0u), 0};
-          Check((binding.create_flags & guide_flags) == sdk_flags
+          Check((binding.create_flags & guide_flags) == (sdk_flags | (low_motion_grid ? low_motion_flag : 0u))
                     && binding.depth_inverted == static_cast<int>(interpreted_inverted),
                 "model creation keeps SDK depth and excludes inferred motion bits; Evaluate honors DepthMode");
           Check((binding.depth.Get() == depths[1].Get()) == real_depth
@@ -1906,6 +1955,32 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
       partial("motion-before-both-missing", motion_only, scene_a, 1);
       partial("both-missing-after-motion", -1, menu, 1);
 
+      using Rect = addon::temporal_guides::Rect;
+      const auto verify_windows = [&](const LoadReceipt& current, Rect motion, Rect depth) {
+        Check(load.context->last_handoff_write.has_guides && current.guides.size() == 2,
+              "the handoff and both evaluations retain independently tagged guides");
+        const float scale_x = sdk_inverted ? 1.f : motion.width * .5f;
+        const float scale_y = sdk_inverted ? 1.f : motion.height * -.5f;
+        for (const auto& binding : current.guides) {
+          Check(binding.motion.Get() == motions[1].Get() && binding.depth.Get() == depths[1].Get()
+                    && binding.depth_view == depth && binding.motion_view == motion
+                    && binding.scale_x == scale_x && binding.scale_y == scale_y,
+                "actual model views retain both origins and sizes, and NDC conversion uses only the motion raster");
+        }
+      };
+      const auto independent = present_load("depth-window-rejected-motion-replacement", scene_a, depth_window, false, true);
+      stable(independent, scene_a, 1, 0);
+      verify_guides(independent, true, sdk_inverted);
+      verify_windows(independent, {0, 0, size, size}, {2, 1, size / 2, size / 2});
+      const auto unavailable = present_load("accepted-unreadable-depth", scene_b, invalid_depth, false, true);
+      stable(unavailable, scene_b, 1, 0);
+      Check(!load.context->last_handoff_write.has_guides, "invalid depth does not inherit the previous accepted tag");
+      verify_guides(unavailable, true, sdk_inverted, false);
+      const auto repaired = present_load("accepted-retry-of-invalid-depth", menu, repaired_depth, false, true);
+      stable(repaired, menu, 1, 0);
+      verify_guides(repaired, true, sdk_inverted);
+      verify_windows(repaired, {0, 0, size, size}, {0, 0, size, size});
+
       if (!sdk_inverted) {
         const auto game_pixel = expected_pixels(scene_a, false);
         load.extent_height = load.extent_width = size / 2;
@@ -1956,6 +2031,14 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
           }
         }
         Check(new_mature, "the changed creation contract achieves real two-pass delivery");
+        const auto independent_motion = present_load("motion-window-full-depth", scene_b, motion_window, false, true);
+        stable(independent_motion, scene_b, 1, 0);
+        verify_guides(independent_motion, true, sdk_inverted, true, true);
+        verify_windows(independent_motion, {1, 3, size / 2, size / 2}, {0, 0, size, size});
+        const auto continued = present_load("motion-window-full-depth-stable", scene_a, motion_window, false, true);
+        stable(continued, scene_a, 0, 0);
+        verify_guides(continued, true, sdk_inverted, true, true);
+        verify_windows(continued, {1, 3, size / 2, size / 2}, {0, 0, size, size});
       }
       load.CloseSdk();
     }

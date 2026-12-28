@@ -532,7 +532,7 @@ inline int Run(const char* project_id_path, const char* variant) {
           const auto& tagged_frame = *session.context->frames.at(frame_id);
           for (const auto index : {1u, 2u}) {
             const auto& guide = tagged_frame.resources[index];
-            Check(!tagged_frame.rejected && guide.resource != nullptr
+            Check(!tagged_frame.hudless_unavailable && guide.resource != nullptr
                       && guide.recording_device.Get() == (native_sdk_tags ? nullptr : expected_recording_face)
                       && guide.native_recording_device.Get() == (native_sdk_tags ? native_device.Get() : nullptr)
                       && guide.data.size.x == session.extent_width && guide.data.size.y == session.extent_height,

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -40,7 +41,7 @@ namespace adapter = xefg::internal;
 namespace submission = renodx::addons::dlss5::submission;
 using renodx::addons::dlss5::FenceRef;
 using Hooks = adapter::SdkHooks<0>;
-constexpr int32_t HUDLESS = 0, DEPTH = 1, MOTION = 2, BACKBUFFER = 4;
+constexpr int32_t HUDLESS = 0, DEPTH = 1, MOTION = 2, UI_TEXTURE = 3, BACKBUFFER = 4;
 constexpr int32_t UNTIL_NEXT_PRESENT = 0, ONLY_NOW = 1;
 
 void TestDiagnosticBudgets() {
@@ -2184,16 +2185,93 @@ int main(int argc, char** argv) {
     gpu.Submit();
     const auto calls_before_rejection = service_calls.size();
     first.Present(40);
-    Check(service_calls.size() == calls_before_rejection && xefg::CurrentResult() != fg::Result::SUBMITTED,
-          "SDK rejected resource reported successful");
+    Check(service_calls.size() == calls_before_rejection + 1 && service_calls.back().present_id == 40
+              && !service_calls.back().hudless && service_calls.back().depth == depth.Get()
+              && service_calls.back().motion == motion.Get() && xefg::CurrentResult() == fg::Result::SUBMITTED,
+          "the SDK rejected HUDLess so only the original backbuffer and accepted guides reach service");
+
     first.Guides(41, depth.Get(), motion.Get());
+    first.Tag(41, HUDLESS, color.Get());
     sdk_status = -9;
-    Check(Hooks::Constants(first.handle, 41, &constants) == -9, "constants SDK rejection masked");
+    first.Tag(41, MOTION, decoy.Get());
+    first.Tag(41, HUDLESS, decoy.Get());
+    first.Tag(41, UI_TEXTURE, decoy.Get());
+    const xefg::abi::Constants refused{.motion_scale_x = 103.f, .motion_scale_y = -83.f, .reset = 1};
+    Check(Hooks::Constants(first.handle, 41, &refused) == -9, "constants SDK rejection masked");
     sdk_status = 0;
     first.Present(41);
-    Check(!service_calls.back().has_constants && xefg::CurrentResult() != fg::Result::SUBMITTED,
-          "rejected constants reported successful");
-    std::cout << "PASS SDK resource/constants rejection\n";
+    const auto& accepted = service_calls.back();
+    Check(accepted.present_id == 41 && accepted.motion == motion.Get() && accepted.depth == depth.Get()
+              && accepted.hudless == color.Get() && !accepted.ui && accepted.has_constants
+              && accepted.motion_scale_x == 8.f && accepted.motion_scale_y == -8.f && !accepted.reset,
+          "rejected replacements preserve the last successful values within this ID");
+
+    first.Tag(42, MOTION, motion.Get());
+    first.Tag(42, DEPTH, depth.Get());
+    sdk_status = -9;
+    Check(Hooks::Constants(first.handle, 42, &refused) == -9, "initial constants rejection masked");
+    sdk_status = 0;
+    first.Present(42);
+    Check(service_calls.back().present_id == 42 && !service_calls.back().has_constants
+              && !service_calls.back().motion && service_calls.back().depth == depth.Get(),
+          "a first rejection cannot import motion constants from another Present ID");
+
+    sdk_status = -7;
+    first.Tag(43, DEPTH, decoy.Get());
+    first.Tag(43, HUDLESS, decoy.Get());
+    Check(Hooks::Constants(first.handle, 43, &refused) == -7, "rejected constants before retry");
+    sdk_status = 0;
+    first.Tag(43, HUDLESS, color.Get());
+    first.Guides(43, depth.Get(), motion.Get());
+    first.Present(43);
+    Check(service_calls.back().present_id == 43 && service_calls.back().hudless == color.Get()
+              && service_calls.back().depth == depth.Get() && service_calls.back().motion == motion.Get()
+              && service_calls.back().has_constants && xefg::CurrentResult() == fg::Result::SUBMITTED,
+          "one successful retry repairs the same role and ID");
+
+    first.Guides(44, depth.Get(), motion.Get());
+    first.Tag(44, MOTION, motion.Get(), ONLY_NOW);
+    first.Present(44);
+    Check(service_calls.back().present_id == 44 && !service_calls.back().motion
+              && service_calls.back().depth == depth.Get() && service_calls.back().has_constants,
+          "an accepted but unsubmitted replacement revokes only motion, including its old readable tag");
+    gpu.Submit();
+    first.Guides(45, depth.Get(), motion.Get());
+    first.Tag(45, UI_TEXTURE, color.Get(), ONLY_NOW);
+    first.Present(45);
+    Check(service_calls.back().present_id == 45 && !service_calls.back().ui
+              && service_calls.back().depth == depth.Get() && service_calls.back().motion == motion.Get(),
+          "an unordered UI snapshot cannot block ordered motion and depth");
+    gpu.Submit();
+
+    first.Guides(46, depth.Get(), motion.Get());
+    auto invalid = constants;
+    invalid.jitter_x = std::numeric_limits<float>::quiet_NaN();
+    Check(Hooks::Constants(first.handle, 46, &invalid) == 0, "accept incomplete jitter");
+    first.Present(46);
+    Check(service_calls.back().present_id == 46 && service_calls.back().depth == depth.Get()
+              && !service_calls.back().motion && !service_calls.back().position_jitter_known,
+          "jittered motion needs its phase, independent depth does not");
+    Session unjittered(&gpu, 0, 0);
+    unjittered.Guides(47, depth.Get(), motion.Get());
+    Check(Hooks::Constants(unjittered.handle, 47, &invalid) == 0, "accept scale for unjittered motion");
+    unjittered.Present(47);
+    Check(service_calls.back().present_id == 47 && service_calls.back().motion == motion.Get()
+              && service_calls.back().depth == depth.Get() && !service_calls.back().position_jitter_known
+              && service_calls.back().jitter_x == 0.f && service_calls.back().jitter_y == 0.f,
+          "unjittered vectors use the accepted scale without fabricating phase");
+
+    first.Guides(48, depth.Get(), motion.Get());
+    policy = false;
+    first.Tag(48, MOTION, decoy.Get(), ONLY_NOW);
+    first.Tag(49, DEPTH, decoy.Get());
+    Check(Hooks::Constants(first.handle, 49, &constants) == 0 && !first.context->frames.contains(49),
+          "policy Off does not start new guide captures");
+    policy = true;
+    first.Present(48);
+    Check(service_calls.back().present_id == 48 && service_calls.back().depth == depth.Get()
+              && !service_calls.back().motion, "Off retag invalidates the earlier motion without dropping depth");
+    std::cout << "PASS XeFG role-local rejection, replacement, retry, snapshot ordering and constants\n";
     Session consumer(&gpu);
     consumer.Guides(50, depth.Get(), motion.Get());
     consumer.Tag(50, HUDLESS, color.Get(), ONLY_NOW);
