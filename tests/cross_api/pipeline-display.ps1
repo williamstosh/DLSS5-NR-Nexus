@@ -1,3 +1,14 @@
+function Assert-PipelineSourceSignal([string]$Signal, [string]$Encoding, $Binding) {
+    $space = switch ($Signal) { 'hdr10' {12} 'scrgb' {1} default {0} }
+    $format = switch ($Signal) {
+        'hdr10' {24} 'sdr10' {24} 'scrgb' {10}
+        default { if ($Encoding -ceq 'sRGB BT.709 D65 RGBA8') {28} else {87} }
+    }
+    if ($Binding.color -ne $space -or $Binding.format -ne $format) {
+        throw "Bridge signal differs from source: expected format/space $format/$space, got $($Binding.format)/$($Binding.color)."
+    }
+}
+
 function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [int]$ResetHeight, [string]$Cds,
                                  [switch]$BridgeSource) {
     $options = @()

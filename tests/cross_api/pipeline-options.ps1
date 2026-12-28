@@ -141,6 +141,14 @@ try {
     $snormEvents = @(@{event='started';api='dx12';scene_fields='dx12-mrt';scene_motion_dxgi=13},
                      @{event='finished';api='dx12';frames=42;scene_fields_frames=42;scene_fields_resets=2})
     Assert-PipelineSceneFields $snormEvents dx12 $true
+    # DX10 and the FSR2 source use RGBA8; the ordinary SDR8 fixture uses BGRA8.
+    Assert-PipelineSourceSignal sdr8 'sRGB BT.709 D65 RGBA8' @{color=0;format=28}
+    Assert-PipelineSourceSignal sdr8 'sRGB BT.709 D65 BGRA8' @{color=0;format=87}
+    foreach ($wrong in @(@{color=0;format=87},@{color=12;format=28})) {
+        $rejected = $false
+        try { Assert-PipelineSourceSignal sdr8 'sRGB BT.709 D65 RGBA8' $wrong } catch { $rejected = $true }
+        if (!$rejected) { throw 'Accepted changed source channels or color space.' }
+    }
     $snormEvents[0].scene_motion_dxgi = 34
     $rejected = $false
     try { Assert-PipelineSceneFields $snormEvents dx12 $true } catch { $rejected = $true }

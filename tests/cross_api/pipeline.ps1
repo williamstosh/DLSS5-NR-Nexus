@@ -562,11 +562,7 @@ try {
                 $previousPresent = $frame.presented_qpc
             }
             if ($Signal) {
-                $expectedSpace = switch ($Signal) { 'hdr10' {12} 'scrgb' {1} default {0} }
-                $expectedFormat = switch ($Signal) { 'hdr10' {24} 'sdr10' {24} 'scrgb' {10} default {87} }
-                if ($binding[0].color -ne $expectedSpace -or $binding[0].format -ne $expectedFormat) {
-                    throw 'Bridge signal differs from the requested source format or color space.'
-                }
+                Assert-PipelineSourceSignal $Signal $started.source $binding[0]
             }
             # A client-following source can replace its chain between any two
             # scheduled events. Join only the verified sessions for this HWND.
