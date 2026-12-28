@@ -175,6 +175,7 @@ class MotionAudit {
           pair.warped[i] = words[HYPOTHESIS_WORD + i];
         }
         ReadMoverCosts(pair, trial.mover_reading, words);
+        const auto camera_pixels = CameraMotionPixels(trial.mover_reading, words);
         if (trial.phase_signs) {
           const UINT OFFSET = trial.fields.Alternative() ? SUM_WORDS : SUM_WORDS / 2;
           phase_costs = {words[OFFSET], words[OFFSET + 1], words[OFFSET + 2], words[OFFSET + 3], words[OFFSET + 4]};
@@ -192,7 +193,7 @@ class MotionAudit {
         }
         if (pair.compared) {
           const auto skipped = trial.audit.Skipped();
-          candidates_.Add(trial, pair, trial.fields.frame);
+          candidates_.Add(trial, pair, trial.fields.frame, camera_pixels);
           // A still scene may never supply a qualifying pair. Once a full
           // window tells us nothing, check a fresh adjacent pair intermittently.
           trial.quiet_pairs = (trial.audit.Skipped() > skipped ? trial.quiet_pairs + 1 : 0);
@@ -789,7 +790,8 @@ class MotionAudit {
         if (fields.Alternative() && !work.other) {
           D3D11_UNORDERED_ACCESS_VIEW_DESC uav{};
           work.uav->GetDesc(&uav);
-          uav.Buffer.FirstElement = uav.Buffer.NumElements = SUM_WORDS / 2;
+          uav.Buffer.FirstElement = SUM_WORDS / 2;
+          uav.Buffer.NumElements = MOVER_OFFSET;  // Preserve the primary camera sum across the phase clear.
           if (FAILED(device->CreateUnorderedAccessView(work.sums.Get(), &uav, &work.other))) fields = {.frame = sequence_};
         }
       }

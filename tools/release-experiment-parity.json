@@ -206,6 +206,8 @@
         ["temporal/scene_graph_dx11.hpp", "std::swap(scene.trace, filtered_);"],
         ["temporal_window.hpp", "if (discover) motion_family = engine.VerifiedFamily();"],
         ["temporal/scene_motion_profile.hpp", "motion_policy::UsualReading(family, format, usual)"],
+        ["temporal/scene_motion_profile.hpp", "const auto state = audit.Add(pair, moved);"],
+        ["shaders/scene_audit_motion.cs_5_0.hlsl", "MeasureCamera(id.xy);"],
         ["temporal/scene_family_dx11.hpp", "motion_policy::NeverVelocity(family, motion.format)"],
         ["temporal/scene_audit_dx11.hpp", "profile.Decode(trial.readings[best], motion_width, motion_height)"],
         ["temporal/scene_graph_dx11.hpp", "scene.Accepts(step, depth->id, motion->Key())"],

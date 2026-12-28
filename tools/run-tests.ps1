@@ -564,7 +564,8 @@ foreach ($item in $Suite) {
         $embed = (Resolve-Path -LiteralPath (Join-Path (Split-Path $BuildProject -Parent) 'Release/embed_file.exe')).Path
         $upstream = Join-Path $SourceRoot 'third_party/mfg-unlocker/source/native/scene_feed/shaders'
         $auditInputs = @($fxc, $embed, (Join-Path $upstream 'compose.hlsl'), (Join-Path $upstream 'compose_layout.hlsli'),
-                         (Join-Path $SourceRoot 'shaders/scene_audit_phase.hlsli'))
+                         (Join-Path $SourceRoot 'shaders/scene_audit_phase.hlsli'),
+                         (Join-Path $SourceRoot 'shaders/scene_depth_camera.hlsli'))
         $headers = Join-Path $directory 'embed'
         [void][IO.Directory]::CreateDirectory($headers)
         foreach ($shader in 'scene_audit_decode','scene_audit_luma','scene_audit_motion','scene_depth_ms') {

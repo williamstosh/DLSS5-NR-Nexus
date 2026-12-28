@@ -85,7 +85,7 @@ class MotionAuditRing12 {
     UINT first_hypothesis = 0, cost_count = 0, mover_reading = UINT32_MAX;
 
     UINT ReadWords() const noexcept {
-      return fields.Alternative() ? WORDS : mover_reading != UINT32_MAX ? WORDS / 2 : FIRST_COST + cost_count;
+      return fields.Alternative() || mover_reading != UINT32_MAX ? WORDS : FIRST_COST + cost_count;
     }
   };
   // live.cpp collects Orientation by the producing depth key. Keep the
@@ -229,7 +229,9 @@ class MotionAuditRing12 {
           AddEdges(fields.other_depth, second);
         }
       }
-      if (pair.compared) candidates_.Add(*owner, pair, fields.frame);
+      if (pair.compared) {
+        candidates_.Add(*owner, pair, fields.frame, scene_feed::CameraMotionPixels(oldest->mover_reading, words));
+      }
       if (fields.Alternative()) candidates_.Compare(owner, pair, fields, words + WORDS / 2);
       received = true;
       const D3D12_RANGE none{};
@@ -276,7 +278,7 @@ class MotionAuditRing12 {
     else write(pass == LUMA ? luma_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
     const D3D12_UNORDERED_ACCESS_VIEW_DESC sums{.Format = DXGI_FORMAT_R32_TYPELESS,
         .ViewDimension = D3D12_UAV_DIMENSION_BUFFER, .Buffer = {.FirstElement = other ? WORDS / 2 : 0u,
-        .NumElements = other ? WORDS / 2 : WORDS, .Flags = D3D12_BUFFER_UAV_FLAG_RAW}};
+        .NumElements = other ? scene_feed::MOVER_OFFSET : WORDS, .Flags = D3D12_BUFFER_UAV_FLAG_RAW}};
     device->CreateUnorderedAccessView(sums_.Get(), nullptr, &sums, cpu);
     commands->SetComputeRootDescriptorTable(1, gpu);
     commands->SetPipelineState(pipelines_[pass].Get());
@@ -453,11 +455,11 @@ class MotionAuditRing12 {
       while (uint64_t{half_width / stride} * (half_height / stride) > MAX_POINTS) ++stride;
       cb.grid = {half_width / stride, half_height / stride, stride};
       if (uint64_t{cb.grid[0]} * cb.grid[1] < (orient ? policy::kMinOrientEdges : policy::kMinAuditSamples)) return abandon();
-      // Once row order is settled, Audit::Watch only compares the winning
-      // reading with still. An earlier pending pair can reopen learning, so
-      // keep the full set in that case and never feed partial costs to it.
+      // Audit::Neutral compares every reading for hints and declarations.
+      // Compact only a plain watch with no earlier pair pending relearning.
       if (compare) {
-        const bool watch = !learning && !audit.ByMovers()
+        const bool watch = !learning && !audit.ByMovers() && !audit.Hinted() && !audit.Held()
+            && !trial.readings[0].declared
             && std::ranges::none_of(slots_, [&](const Slot& item) {
                  return item.cost_count && item.ticket == trial.ticket;
                });

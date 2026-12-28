@@ -24,6 +24,7 @@ try {
     Initialize-TestBuild
     $inputs = [ordered]@{ mode='WARP'; debug=[bool]$DebugLayer }
     foreach ($file in 'bridge/scene_audit_dx12.hpp','tests/cross_api/scene_audit_dx12.cpp','shaders/scene_audit_phase.hlsli',
+             'temporal/scene_motion_profile.hpp','shaders/scene_depth_camera.hlsli',
              'third_party/mfg-unlocker/source/native/scene_feed/live_policy.h',
              'third_party/mfg-unlocker/source/native/scene_feed/shaders/compose.hlsl',
              'third_party/mfg-unlocker/source/native/scene_feed/shaders/compose_layout.hlsli') {

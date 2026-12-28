@@ -343,6 +343,26 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
     Check(std::abs(DirectX::PackedVector::XMConvertHalfToFloat(sparse_uv[1]) * HEIGHT - 4.f) < .02f
               && std::abs(DirectX::PackedVector::XMConvertHalfToFloat(camera_uv[0]) * WIDTH - 4.f) < .02f,
           "a proven mover keeps its game vector and the unwritten pixel follows camera Z");
+    // Inverting these stripes is neutral for every vertical reading.
+    // The previous submission is retired on the next Observe.
+    audit.Reset();
+    std::fill(sparse.begin(), sparse.end(), (v << 16) | 0x7fffu);
+    context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, sparse.data(), WIDTH * 8, 0);
+    for (UINT n = 1; n <= 6; ++n) {
+      for (auto& pixel : color) pixel ^= 0x781e03c0u;
+      context->UpdateSubresource(resources.inputs[1].Get(), 0, nullptr, color.data(), WIDTH * 4, 0);
+      pass.frame.sequence = n;
+      const auto same_pair = [&](bool a, bool b) noexcept {
+        auto view = game_camera(a, b);
+        view.camera_pair = n == 3 || n == 4;
+        if (n == 3) view.clip_to_previous[2] = 0.f;
+        return view;
+      };
+      Check(!audit.Observe(context, pass, resources, &out, true, true, same_pair, true, nullptr, &attachment),
+            "neutral picture cannot prove a reading");
+      Sample<uint32_t>(context, resources.inputs[1].Get(), 0, 0);
+      Check(audit.Pairs() == (n >= 5 ? 1u : 0u), "neutral comparison only counts a matching camera translation");
+    }
     pass.graph.depth = 2;
     pass.frame.family = family;
     context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
@@ -695,10 +715,15 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
   } else {
     // Deliberately unrelated displacements. A rejected motion candidate
     // must not suppress this frame's independently identified depth.
+    // The reference strip translates by (4, 2) on each of 37 steps.
+    const auto moving = [WIDTH, HEIGHT](bool, bool) noexcept {
+      return SceneCameraEvidence{.camera_pair = true,
+          .clip_to_previous = {1.f, 0.f, 0.f, 296.f / WIDTH, 0.f, 1.f, 0.f, -148.f / HEIGHT}};
+    };
     for (UINT i = 0; i < policy::kRejectAuditPairs + 3; ++i) {
       frame((i + 1) * 37);
       ++pass.frame.sequence;
-      Check(!audit.Observe(context, pass, resources, &out, false, true)
+      Check(!audit.Observe(context, pass, resources, &out, false, true, moving)
                 && out.depth && !out.motion && out.frame.sequence == pass.frame.sequence, "D without trusted M");
       Check(Sample<float>(context, out.depth.Get(), 100, 32) == .75f, "forward Z during rejection");
     }

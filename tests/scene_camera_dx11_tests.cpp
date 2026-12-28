@@ -6,6 +6,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 #include "../temporal/scene_camera_dx11.hpp"
@@ -243,14 +244,14 @@ void CheckLearnedMotion() {
   feed::ReadingLayout layout{.route = feed::ReadingLayout::Route::DX11, .pass = 18,
                              .depth = DXGI_FORMAT_R32_FLOAT, .same_grid = true};
   const auto start = [&] { memory.Start(profile, audit, format, count, set, layout); };
-  const auto observe = [&](uint32_t winner) {
+  const auto observe = [&](uint32_t winner, std::optional<double> pixels) {
     policy::AuditPair pair{.samples = 4000, .still = 16000};
     std::fill_n(pair.warped, count, pair.still);
     if (winner < count) pair.warped[winner] = 1000;
-    memory.Add(audit, pair, count, set);
+    memory.Add(audit, pair, count, set, pixels);
   };
   start();
-  for (uint32_t i = 0; i < policy::kMinAuditPairs; ++i) observe(3);
+  for (uint32_t i = 0; i < policy::kMinAuditPairs; ++i) observe(3, std::nullopt);
   Check(audit.FlipKnown() && audit.Best() == 3, "image evidence establishes the reading");
   ++layout.pass;
   start();
@@ -271,11 +272,28 @@ void CheckLearnedMotion() {
             && set[index].flipped != set[3].flipped && set[index].signY == -set[3].signY
             && set[index].signX == set[3].signX, "screen hint is turned only for an inverted reference");
   for (uint32_t i = 0; i < policy::kMinAuditPairs; ++i) {
-    observe(4);
+    observe(4, std::nullopt);
     if (i + 1 < policy::kMinAuditPairs) Check(!audit.FlipKnown(), "a stale hint never promotes its competitor");
   }
   Check(audit.FlipKnown() && audit.Best() == 4, "current images overrule the hint");
-  for (uint32_t i = 0; i < policy::kWatchWindowPairs * policy::kLostWindows; ++i) observe(count);
+  std::array<uint32_t, feed::CAMERA_OFFSET + 4> words{};
+  Check(!feed::CameraMotionPixels(0, words.data()), "no valid projection has no camera measurement");
+  words[feed::CAMERA_OFFSET] = 65536;
+  const auto stationary = feed::CameraMotionPixels(0, words.data());
+  Check(stationary == 0. && !feed::CameraMotionPixels(UINT32_MAX, words.data()), "zero motion needs an actual sample");
+  words[feed::CAMERA_OFFSET + 1] = 0x80000000u;
+  words[feed::CAMERA_OFFSET + 2] = 1u;
+  const auto moved = feed::CameraMotionPixels(0, words.data());
+  Check(moved == policy::kCameraMovedPixels, "pixel mean includes the carry at the upstream movement threshold");
+  const auto skipped = audit.Skipped();
+  for (uint32_t i = 0; i < policy::kRejectAuditPairs; ++i) {
+    observe(count, std::nullopt);
+    observe(count, stationary);
+    observe(count, *moved - .001);
+  }
+  Check(audit.FlipKnown() && !audit.Losses() && audit.Skipped() == skipped + 3 * policy::kRejectAuditPairs,
+        "neutral frames without measured camera movement must not retire a known reading");
+  for (uint32_t i = 0; i < policy::kWatchWindowPairs * policy::kLostWindows; ++i) observe(count, moved);
   start();
   Check(!audit.Hinted(), "watch loss retires the obsolete suggestion");
 }

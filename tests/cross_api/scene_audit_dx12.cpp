@@ -182,8 +182,9 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
       gpu.Submit();
       ++sequence;
       draw(1, true);
-      Check(record(17, sequence, sequence - 1, gpu.serial) && audit.PendingCosts(sequence % bridge::SLOT_COUNT) == 1,
-            "settled watch did not compare just the proven reading");
+      Check(record(17, sequence, sequence - 1, gpu.serial)
+                && audit.PendingCosts(sequence % bridge::SLOT_COUNT) == policy::kMaxHypotheses,
+            "a hinted watch needs every reading to distinguish neutral pictures");
       gpu.Submit();
     }
 
@@ -258,6 +259,18 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
     gpu.Submit();
     // Nonzero unrelated motion fails on moving images. The completed
     // result belongs to that input even when the next command uses another.
+    // The cut retained a soft hint, so rejection requires a real camera
+    // translation. The top strip moves by (4, 2), the bottom by (-6, 4).
+    auto witness = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32_FLOAT);
+    auto transfer_z = gpu.CreateTextureTransfer(witness.Get());
+    std::vector<float> surface(WIDTH * HEIGHT);
+    std::fill_n(surface.begin(), surface.size() / 2, 1.f);
+    upload(witness.Get(), transfer_z, surface, WIDTH * 4);
+    renodx::addons::dlss5::temporal_backend::SceneMotionDx12 view{
+        .camera = {1.f, 0.f, 20.f / WIDTH, -12.f / WIDTH, 0.f, 1.f, 4.f / HEIGHT, -8.f / HEIGHT}};
+    bridge::MotionAlternates12 moving{
+        .depth = {.resource = witness.Get(), .format = DXGI_FORMAT_R32_FLOAT,
+                  .width = WIDTH, .height = HEIGHT, .reversed = true}, .camera = &view};
     const float wrong = 30.f;
     for (size_t at = 0; at < raw.size(); at += sizeof(float)) std::memcpy(raw.data() + at, &wrong, sizeof(wrong));
     upload(velocity.Get(), vectors, raw, WIDTH * stride);
@@ -265,7 +278,7 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
       draw(frame);
       const bool last = frame > policy::kRejectAuditPairs;
       if (last) std::swap(velocity, alternate);
-      Check(!record(last ? 102 : 101, frame + 1, frame, gpu.serial), "invalid field decoded");
+      Check(!record(last ? 102 : 101, frame + 1, frame, gpu.serial, &moving), "invalid field decoded");
       Check(audit.TakeRejection(key, rejected) == last, "wrong rejection timing");
       gpu.Submit();
     }
@@ -458,7 +471,26 @@ void CheckMovers(d3d12_test::Gpu& gpu) {
   Check(record(policy::kWatchEveryFrames * policy::kWatchWindowPairs + 2) && audit.ByMovers()
         && audit.WatchWindows() == 1, "watch sparse motion without a new camera gate");
   gpu.Submit();
-  std::printf("WARP BridgeMotion movers=proven watch=1 vertical=preserved depth=offset\n");
+  // Invert vertical stripes. Every vertical reading now costs exactly as
+  // much as still. Only the frame with a measured translation can vote.
+  audit = {};
+  std::fill(encoded.begin(), encoded.end(), UINT(XMConvertFloatToHalf(-4.f / HEIGHT)) << 16);
+  upload(motion.Get(), vectors, encoded);
+  backend::SceneMotionDx12 still = camera;
+  still.camera[2] = 0.f;
+  for (UINT n = 1; n <= 5; ++n) {
+    if (n > 1) {
+      for (auto& pixel : pixels) pixel ^= 0x00ffffffu;
+      upload(color.Get(), picture, pixels);
+    }
+    inputs.camera = n == 3 ? &still : n >= 4 ? &camera : nullptr;
+    if (n == 5) inputs.depth = {};  // The transform alone cannot lend the last pair's depth.
+    Check(!record(n), "neutral picture cannot prove a reading");
+    gpu.Submit();
+    if (n > 1) Check(audit.CollectPending(gpu.serial), "audit pair completed");
+    Check(audit.Pairs() == (n >= 4 ? 1u : 0u), "camera movement belongs only to its own pair");
+  }
+  std::printf("WARP BridgeMotion movers=proven watch=1 vertical=preserved depth=offset neutral=one-moving-pair\n");
 }
 }  // namespace
 

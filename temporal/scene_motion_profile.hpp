@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "../bridge/scene_feedback.hpp"
@@ -86,6 +87,17 @@ inline void ReadMoverCosts(family_policy::AuditPair& pair, uint32_t measured, co
   pair.moverCamera = words[MOVER_OFFSET + 3];
 }
 
+// The alternate pass only compares encodings and edges. LumaCS clears
+// its unused mover words every time. The primary audit uses them for the
+// camera projection of this pair, alongside the four upstream object costs.
+inline constexpr uint32_t CAMERA_OFFSET = MOVER_OFFSET + 4 + MOVER_OFFSET;
+
+inline std::optional<double> CameraMotionPixels(uint32_t measured, const uint32_t* words) noexcept {
+  if (measured == UINT32_MAX || !words[CAMERA_OFFSET]) return std::nullopt;
+  const uint64_t sum = (uint64_t{words[CAMERA_OFFSET + 2]} << 32) | words[CAMERA_OFFSET + 1];
+  return static_cast<double>(sum) / (65536. * words[CAMERA_OFFSET]);
+}
+
 // One soft suggestion per live observer. The current images must win the
 // normal GPU comparison again. Keep no resources, costs or proof state.
 class LearnedMotion {
@@ -112,10 +124,13 @@ class LearnedMotion {
   }
 
   void Add(family_policy::Audit& audit, const family_policy::AuditPair& pair, uint32_t count,
-           const family_policy::Hypothesis* readings) noexcept {
+           const family_policy::Hypothesis* readings, std::optional<double> camera_pixels) noexcept {
     const bool known = audit.FlipKnown();
     const auto before = audit.Best();
-    const auto state = audit.Add(pair);
+    // live.cpp: without a measurement, do not count a neutral image
+    // against a known reading. Informative pairs still reach Audit::Add.
+    const bool moved = camera_pixels && *camera_pixels >= family_policy::kCameraMovedPixels;
+    const auto state = audit.Add(pair, moved);
     if (state == family_policy::AuditState::eRejected || (known && !audit.FlipKnown())) {
       if (current_ == saved_) saved_ = {};
       return;
@@ -239,11 +254,12 @@ class MotionAudits {
     return item;
   }
 
-  void Add(Entry& item, const family_policy::AuditPair& pair, uint64_t frame) noexcept {
+  void Add(Entry& item, const family_policy::AuditPair& pair, uint64_t frame,
+           std::optional<double> camera_pixels) noexcept {
     const auto state = item.audit.State();
     const bool known = item.audit.FlipKnown();
     const auto before = item.audit.Best();
-    item.learned.Add(item.audit, pair, item.count, item.readings);
+    item.learned.Add(item.audit, pair, item.count, item.readings, camera_pixels);
     if (state != item.audit.State()) {
       if (item.audit.State() == family_policy::AuditState::eRejected) {
         if (feedback_.key && feedback_.key != item.image.key) feedback_.other_rejected = feedback_.key;
