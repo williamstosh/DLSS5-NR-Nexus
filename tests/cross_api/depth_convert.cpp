@@ -397,7 +397,11 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
     const auto format = full ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT;
     const auto demand = full ? bridge::DepthDemand::FLOAT32 : bridge::DepthDemand::AUTO;
     auto& recipient = recipients[full ? 1 : 0];
-    ComPtr<ID3D12Resource> imported;
+    ComPtr<ID3D12Resource> imported, imported_motion;
+    bridge::ScenePlaneExports motion_planes;
+    bridge::OwnedHandle motion_recipient;
+    const auto motion_format = full ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R16G16_FLOAT;
+    const auto typeless = full ? DXGI_FORMAT_R32G32_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS;
     for (const bool reversed : {false, true}) {
       const auto depth = reversed ? FORMATS[4] : FORMATS[0];  // R32/D32 or R24G8/D24S8
       const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = WIDTH, .Height = HEIGHT,
@@ -424,19 +428,74 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
       if (!recipient) recipient.reset(bridge::Inherited(frame.texture));
       Check(planes.FullPrecision() == full && (!full || recipient != recipients[0]), "in-slot precision promotion");
       Check(recipient.get() == bridge::Inherited(frame.texture), "slot reuses the shared plane across source changes");
+      // Reuse this exact Direct list and color slot. The second submission
+      // has a smaller, typed motion image with a different row stride.
+      const UINT width = reversed ? WIDTH - 3 : WIDTH, height = reversed ? HEIGHT - 2 : HEIGHT;
+      const size_t pixel_bytes = full ? 8 : 4;
+      std::vector<uint8_t> vectors(width * height * pixel_bytes);
+      for (UINT y = 0; y < height; ++y) {
+        for (UINT x = 0; x < width; ++x) {
+          const float u = static_cast<float>(x + generation) / 256.f;
+          const float v = -static_cast<float>(y + generation) / 128.f;
+          auto* pixel = vectors.data() + (y * width + x) * pixel_bytes;
+          if (full) {
+            const std::array pair{u, v};
+            std::memcpy(pixel, pair.data(), pixel_bytes);
+          } else {
+            const std::array pair{XMConvertFloatToHalf(u), XMConvertFloatToHalf(v)};
+            std::memcpy(pixel, pair.data(), pixel_bytes);
+          }
+        }
+      }
+      auto motion = gpu.Texture(width, height, reversed ? motion_format : typeless, D3D12_RESOURCE_STATE_COPY_DEST);
+      auto borrowed = gpu.CreateTextureTransfer(motion.Get());
+      gpu.UploadTexture(motion.Get(), borrowed, vectors.data(), vectors.size(), width * pixel_bytes);
+      constexpr auto STATE = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      gpu.Transition(motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, STATE);
+      const auto field = writer.RecordMotion(channel, motion_planes, gpu.device.Get(), gpu.list.Get(), SLOT,
+                                             motion.Get(), STATE, motion_format, width, height, generation + 10, generation + 20);
+      Check(bridge::ValidCandidate(route, field) && field.key == generation + 10 && field.reference == generation + 20
+                && field.width == width && field.height == height && field.format == motion_format
+                && field.texture != frame.texture, "independent motion and depth in a single DX12 slot");
+      if (!motion_recipient) motion_recipient.reset(bridge::Inherited(field.texture));
+      Check(motion_recipient.get() == bridge::Inherited(field.texture), "reuse same-format motion plane");
+      // The debug layer verifies the writer restored the exact game state.
+      gpu.Transition(motion.Get(), STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(motion.Get(), borrowed);
+      gpu.Transition(motion.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, STATE);
       const auto after = snapshot(image.Get(), !reversed, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       gpu.Submit();
+      // Submit retired the fixture's temporary references. The slot must
+      // still retain both borrowed images until its explicit Release below.
+      Check(image.Reset() != 0 && motion.Reset() != 0, "DX12 slot retains depth and motion independently");
+      Check(gpu.ReadTexture(borrowed) == vectors, "borrowed game motion unchanged");
 
       if (!imported) Require(gpu.device->OpenSharedHandle(recipient.get(), IID_PPV_ARGS(&imported)), "open DX12 depth");
       const auto output = imported->GetDesc();
       Check(output.Width == WIDTH && output.Height == HEIGHT && output.Format == format
                 && !(output.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE), "imported DX12 plane layout");
+      if (!imported_motion) {
+        Require(gpu.device->OpenSharedHandle(motion_recipient.get(), IID_PPV_ARGS(&imported_motion)), "open DX12 motion");
+      }
+      const auto motion_desc = imported_motion->GetDesc();
+      Check(motion_desc.Width == WIDTH && motion_desc.Height == HEIGHT && motion_desc.Format == motion_format
+                && !(motion_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE), "imported DX12 motion layout");
+      const auto motion_transfer = gpu.CreateTextureTransfer(imported_motion.Get());
+      gpu.Transition(imported_motion.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(imported_motion.Get(), motion_transfer);
+      gpu.Transition(imported_motion.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
       const auto transfer = gpu.CreateTextureTransfer(imported.Get());
       gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
       gpu.RecordTextureReadback(imported.Get(), transfer);
       gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
       gpu.Submit();
       const auto shared = gpu.ReadTexture(transfer);
+      const auto delivered = gpu.ReadTexture(motion_transfer);
+      Check(delivered.size() == WIDTH * HEIGHT * pixel_bytes, "shared DX12 motion plane size");
+      for (UINT y = 0; y < height; ++y) {
+        Check(!std::memcmp(vectors.data() + y * width * pixel_bytes, delivered.data() + y * WIDTH * pixel_bytes,
+                           width * pixel_bytes), "exact signed motion pixels in the active top-left region");
+      }
       const auto original = gpu.ReadTexture(before[0]);
       const auto remaining = gpu.ReadTexture(after[0]);
       std::vector<uint8_t> stencil;
@@ -468,6 +527,8 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
         }
       }
       writer.Release(SLOT);
+      std::cout << "DX12 motion format=" << motion_format << " active=" << width << 'x' << height
+                << " shared slot, source and signed pixels passed\n";
       std::cout << "DX12 depth source=" << depth.source << " reversed=" << reversed << " format=" << format
                 << " generation=" << generation << " borrowed planes unchanged, shared near=1 pixels passed\n";
     }
