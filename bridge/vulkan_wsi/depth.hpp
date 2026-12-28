@@ -22,6 +22,10 @@
 namespace renodx::addons::dlss5::bridge::vulkan_wsi {
 namespace scene = temporal_backend::vulkan;
 namespace motion_policy = ::scene_feed::vulkan_observer;
+inline uint32_t VelocityRank(VkFormat format) noexcept {
+  return format == VK_FORMAT_R16G16B16A16_SNORM ? ::scene_feed::live_policy::VelocityRank(DXGI_FORMAT_R16G16B16A16_SNORM)
+                                                : ::scene_feed::vulkan_observer::VelocityRank(static_cast<int32_t>(format));
+}
 
 // One per VkDevice. Static object metadata survives toggles: Vulkan cannot
 // enumerate the descriptions of existing render passes when demand resumes.
@@ -322,7 +326,7 @@ class DepthSource {
   void Snapshot(VkCommandBuffer command, const Pass& pass, Observation& observation,
                 const Batch* direct = nullptr) {
     const uint32_t bytes = (pass.format == VK_FORMAT_D16_UNORM ? 2u
-                          : pass.format == VK_FORMAT_R32G32_SFLOAT ? 8u : 4u);
+                          : (pass.format == VK_FORMAT_R32G32_SFLOAT || pass.format == VK_FORMAT_R16G16B16A16_SNORM) ? 8u : 4u);
     const auto size = pass.use.extent;
     if (size.width > (UINT32_MAX - 3u) / bytes) return;
     observation.pitch = (size.width * bytes + 3u) & ~3u;
@@ -603,7 +607,7 @@ class DepthSource {
     size_t best_end = 0;
     const Observation* best_motion = nullptr;
     const auto rank = [&](const Observation& candidate) {
-      return std::make_tuple(candidate.use.key == motion_key_, motion_policy::VelocityRank(candidate.format), candidate.draws);
+      return std::make_tuple(candidate.use.key == motion_key_, VelocityRank(candidate.format), candidate.draws);
     };
     for (const auto& [order, batch] : submitted) {
       if (batch->submitted != order) continue;
@@ -724,7 +728,7 @@ class DepthSource {
                             | VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT | VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT));
     const bool depth = (direct || resolve) && scene::NativeDepthPassFormat(info->format)
         && (info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
-    const bool motion = direct && motion_policy::VelocityRank(info->format) && (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+    const bool motion = direct && VelocityRank(info->format) && (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
         && !(info->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)
         && !(info->flags & (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT));
     if (!depth && !motion) return;
@@ -764,7 +768,7 @@ class DepthSource {
     }
 #endif
     const bool depth = scene::NativeDepthPassFormat(info->format);
-    const bool motion = motion_policy::VelocityRank(info->format) != 0;
+    const bool motion = VelocityRank(info->format) != 0;
     if (!depth && !motion) return;
     std::lock_guard lock(mutex_);
     auto& images = (depth ? images_ : motion_images_);
@@ -835,7 +839,7 @@ class DepthSource {
           if (ref.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL && ref.layout != VK_IMAGE_LAYOUT_GENERAL
               && ref.layout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL) continue;
           const auto& attachment = info->pAttachments[ref.attachment];
-          if (!motion_policy::VelocityRank(attachment.format) || attachment.samples != VK_SAMPLE_COUNT_1_BIT
+          if (!VelocityRank(attachment.format) || attachment.samples != VK_SAMPLE_COUNT_1_BIT
               || attachment.storeOp != VK_ATTACHMENT_STORE_OP_STORE || (attachment.flags & VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT)
               || !readable_end(attachment.finalLayout)
               || std::ranges::find(colors, ref.attachment, &MotionAttachment::index) != colors.end()) continue;
@@ -1041,7 +1045,7 @@ class DepthSource {
             || uint64_t(area.offset.x) + area.extent.width > image.extent.width
             || uint64_t(area.offset.y) + area.extent.height > image.extent.height) continue;
         if (motion.image && image.key != motion_key_
-            && motion_policy::VelocityRank(motion.format) >= motion_policy::VelocityRank(a.format)) continue;
+            && VelocityRank(motion.format) >= VelocityRank(a.format)) continue;
         motion = {.use = {.key = image.key, .extent = area.extent}, .image = v.image, .format = a.format,
             .layout = a.layout, .aspects = VK_IMAGE_ASPECT_COLOR_BIT, .origin = area.offset, .frame = interval};
         // CopyPlan uses the clear boundary for this color attachment too.

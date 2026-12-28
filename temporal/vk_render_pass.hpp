@@ -19,7 +19,14 @@ inline RenderPassAlternates render_pass_alternates;
 struct NativeDepthPassMetadata {
   using Attachment = temporal_backend::vulkan::ClassicDepthAttachment;
   struct View { VkImage image; VkFormat format; VkImageSubresourceRange range; };
+  struct Velocity {
+    uint32_t index;
+    VkFormat format;
+    VkImageLayout layout;
+    bool cleared;
+  };
   std::shared_mutex mutex;
+  std::map<std::pair<VkDevice, VkRenderPass>, std::vector<Velocity>> velocities;
   std::map<std::pair<VkDevice,VkRenderPass>,std::vector<Attachment>> passes;
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::map<std::pair<VkDevice, VkRenderPass>, DevDepthDeclaration> dev_declarations;
@@ -40,6 +47,7 @@ inline void ForgetNativeDepthDevice(VkDevice device) {
   ForgetAttachmentDepthDevice(device);
   std::unique_lock lock(native_depth_pass.mutex);
   const auto same=[&](const auto& entry) {return entry.first.first==device;};
+  std::erase_if(native_depth_pass.velocities, same);
   std::erase_if(native_depth_pass.passes,same);
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::erase_if(native_depth_pass.dev_declarations, same);
@@ -50,11 +58,35 @@ inline void ForgetNativeDepthDevice(VkDevice device) {
 
 using temporal_backend::vulkan::NativeDepthPassFormat;
 
+// Adapt ReadPass and VelocityRank from MFG Unlocker vulkan_observer.cpp
+// (Michael Robles, MIT). Match the raw formats supported by our snapshot.
+inline uint32_t VelocityRankVk(VkFormat format) noexcept {
+  if (format == VK_FORMAT_R16G16B16A16_SNORM)
+    return ::scene_feed::live_policy::VelocityRank(DXGI_FORMAT_R16G16B16A16_SNORM);
+  if (format == VK_FORMAT_R16G16_SNORM) return ::scene_feed::live_policy::VelocityRank(DXGI_FORMAT_R16G16_SNORM);
+  return ::scene_feed::vulkan_observer::VelocityRank(static_cast<int32_t>(format));
+}
+
 template <typename Info>
 inline void RememberNativeDepthPass(VkDevice device,VkRenderPass pass,const Info& source) {
   auto stored = temporal_backend::vulkan::ClassicDepthPass(source);
-  if (stored.empty()) return;
+  std::vector<NativeDepthPassMetadata::Velocity> velocities;
+  if (source.pAttachments && source.pSubpasses) {
+    for (const auto& sub : std::span(source.pSubpasses, source.subpassCount)) {
+      if (!sub.pColorAttachments) continue;
+      for (const auto& ref : std::span(sub.pColorAttachments, sub.colorAttachmentCount)) {
+        if (ref.attachment >= source.attachmentCount) continue;
+        const auto& a = source.pAttachments[ref.attachment];
+        if (!VelocityRankVk(a.format) || a.storeOp != VK_ATTACHMENT_STORE_OP_STORE
+            || a.samples != VK_SAMPLE_COUNT_1_BIT || a.finalLayout == VK_IMAGE_LAYOUT_UNDEFINED
+            || std::ranges::find(velocities, ref.attachment, &NativeDepthPassMetadata::Velocity::index) != velocities.end()) continue;
+        velocities.push_back({ref.attachment, a.format, a.finalLayout, a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR});
+      }
+    }
+  }
+  if (stored.empty() && velocities.empty()) return;
   std::unique_lock lock(native_depth_pass.mutex);
+  if (!velocities.empty()) native_depth_pass.velocities.insert_or_assign({device, pass}, std::move(velocities));
   if (stored.size()==1 && native_depth_pass.passes.size()<4096)
     native_depth_pass.passes.insert_or_assign({device,pass},std::move(stored));
 }
@@ -179,6 +211,7 @@ inline void VKAPI_CALL HookedNativeDestroyRenderPass(VkDevice device, VkRenderPa
   }
   {
     std::unique_lock lock(native_depth_pass.mutex);
+    native_depth_pass.velocities.erase({device, pass});
     native_depth_pass.passes.erase({device,pass});
 #if defined(NR_NEXUS_DEV_CONTROL)
     native_depth_pass.dev_declarations.erase({device, pass});
@@ -200,7 +233,7 @@ inline VkResult VKAPI_CALL HookedNativeCreateFramebuffer(VkDevice device, const 
       // D32S8 views are tracked for SR sampling only.
       const bool has_depth = std::ranges::any_of(attachments, [device](VkImageView view) {
         const auto found = native_depth_pass.views.find({device, view});
-        return found != native_depth_pass.views.end() && NativeDepthPassFormat(found->second.format);
+        return found != native_depth_pass.views.end() && (NativeDepthPassFormat(found->second.format) || VelocityRankVk(found->second.format));
       });
       if (has_depth && native_depth_pass.buffers.size() < 8192) {
         native_depth_pass.buffers.emplace(std::make_pair(device, *framebuffer),
@@ -243,7 +276,7 @@ inline VkResult VKAPI_CALL HookedNativeCreateImageView(VkDevice device, const Vk
   if (create == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
   const auto result = create(device, info, allocator, view);
   if (result == VK_SUCCESS && info && view
-      && (NativeDepthPassFormat(info->format) || info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)) {
+      && (NativeDepthPassFormat(info->format) || info->format == VK_FORMAT_D32_SFLOAT_S8_UINT || VelocityRankVk(info->format))) {
     try {
       std::unique_lock lock(native_depth_pass.mutex);
       if (native_depth_pass.views.size()<4096)

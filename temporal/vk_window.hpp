@@ -115,6 +115,10 @@ struct PresentNativeRecording {
   std::array<uint64_t, 2> capacity{};
   vulkan_backend::NativeGuides guides;
   uint64_t discovery_generation = 0;
+  uint32_t velocity_rank = 0;
+  uint64_t camera_call = 0, camera_pass = 0;
+  VkImage camera_depth = VK_NULL_HANDLE;
+  VkOffset2D camera_origin{};
   uint32_t depth_draws = 0;
 
   // Each registered region already covers the whole window. An atlas can
@@ -161,27 +165,40 @@ struct PresentSlot {
   VkSemaphore delivered = VK_NULL_HANDLE;
   uint64_t acquire_id = 0;
   uint64_t presented_acquire = 0;
-  uint64_t lite_acquire = 0;
+  uint64_t lite_acquire = 0, camera_acquire = 0;
 };
 
-inline void FillAttachmentDepth(const PresentSlot& slot, vulkan_backend::NativeGuides& native) {
-  if (native.depth.buffer || slot.attachment_depth.empty() || slot.acquire_id == slot.presented_acquire
-      || !scene_feed::Enabled()) return;
+inline PresentNativeRecording* SubmittedAttachment(const PresentSlot& slot, bool velocity) {
+  if (slot.attachment_depth.empty() || slot.acquire_id == slot.presented_acquire || !scene_feed::Enabled()) return nullptr;
   const auto generation = scene_feed::Generation();
-  const PresentNativeRecording* best = nullptr;
+  PresentNativeRecording* best = nullptr;
   uint64_t latest = 0;
   for (const auto& candidate : slot.attachment_depth) {
-    if (candidate->acquire != slot.acquire_id || candidate->discovery_generation != generation) continue;
+    if (candidate->acquire != slot.acquire_id || candidate->discovery_generation != generation
+        || (candidate->velocity_rank != 0) != velocity) continue;
     const auto submitted = candidate->proof->latest.load(std::memory_order_acquire);
-    if (!submitted || (best && (candidate->depth_draws < best->depth_draws
-        || (candidate->depth_draws == best->depth_draws && submitted <= latest)))) continue;
+    if (!submitted || (best && std::tuple{candidate->velocity_rank, candidate->depth_draws, submitted}
+        <= std::tuple{best->velocity_rank, best->depth_draws, latest})) continue;
     best = candidate.get();
     latest = submitted;
   }
-  if (!best) return;
-  native.depth = best->guides.depth;
-  native.depth_inverted = best->guides.depth_inverted;
-  native.depth_source = scene_feed::Source::DISCOVERED;
+  return best;
+}
+
+inline void FillAttachmentDepth(const PresentSlot& slot, vulkan_backend::NativeGuides& native) {
+  if (!native.HasMotion()) {
+    if (const auto* velocity = SubmittedAttachment(slot, true)) {
+      native.candidate = velocity->guides.candidate;
+      native.candidate_key = velocity->guides.candidate_key;
+    }
+  }
+  if (native.depth.buffer) return;
+  if (const auto* best = SubmittedAttachment(slot, false)) {
+    native.depth = best->guides.depth;
+    native.depth_inverted = best->guides.depth_inverted;
+    native.depth_source = scene_feed::Source::DISCOVERED;
+    native.camera = best->guides.camera;
+  }
 }
 
 // Caller holds native_guides_mutex. Independent passes can update one
@@ -220,6 +237,7 @@ inline vulkan_backend::NativeGuides SubmittedOutputGuides(const PresentSlot& slo
     const auto submitted = record->proof->latest.load(std::memory_order_acquire);
     if (!submitted || submitted >= last) continue;
     const auto fields = record->SubmittedGuides();
+    native.game_reset |= fields.game_reset;
     if (submitted > motion && fields.HasMotion()) {
       native.motion = fields.motion;
       native.motion_to_uv_x = fields.motion_to_uv_x;
@@ -233,6 +251,7 @@ inline vulkan_backend::NativeGuides SubmittedOutputGuides(const PresentSlot& slo
     if (submitted > depth && fields.depth.buffer) {
       native.depth = fields.depth;
       native.depth_source = fields.depth_source;
+      native.camera = fields.camera;
       native.depth_inverted = fields.depth_inverted;
       depth = submitted;
     }
@@ -513,6 +532,8 @@ struct PresentWindow {
   SetFfxOutputLimitVk set_output_limit = nullptr;
   void* proxy = nullptr;
   VulkanMfg* mfg = nullptr;  // Borrowed from proxy, owned by sdk.destroy.
+  scene_feed::engine::Cache scene_engine;
+  uint64_t engine_generation = 0;
   HWND mfg_window = nullptr;  // Immutable after publication; only the actual application HWND.
   std::unique_ptr<vulkan_backend::InteropDevice> prepared_interop;
   std::unique_ptr<vulkan_backend::Estimator> estimator;
@@ -962,10 +983,11 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
       && guides.extent.width == source.extent.width && guides.extent.height == source.extent.height;
   const bool motion_ready = current && guides.motion_ready && guides.motion && guides.motion_view
       && guides.motion_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-      && receipt.native_motion == (receipt.motion_source == MotionSource::NATIVE);
+      && (receipt.native_motion || receipt.Motion() == Source::RECONSTRUCTED)
+          == (receipt.motion_source == MotionSource::NATIVE);
   const bool depth_ready = current && guides.depth_ready && guides.depth && guides.depth_view
       && guides.depth_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  const auto motion_source = (motion_ready ? scene_feed::MotionSource(receipt.motion_source) : Source::NONE);
+  const auto motion_source = (motion_ready ? receipt.Motion() : Source::NONE);
   const auto depth_source = (depth_ready ? SceneDepth(receipt.depth) : Source::NONE);
   const auto selected = scene_feed::Select(scene_feed::Consumer::NR, motion_source, depth_source, prefer_flow);
   guides.motion_ready = motion_ready && selected.motion == motion_source && motion_source != Source::NONE;
@@ -1554,12 +1576,48 @@ struct PreparedPresent {
   }
 };
 
+inline ID3D12Resource* DecodeVelocityVk(std::shared_ptr<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>& audit, ID3D12Device* device,
+                                        const temporal_backend::FrameDx12& frame, ID3D12Resource* velocity,
+                                        const vulkan_backend::NativeGuides& native, uint64_t complete, uint64_t signal) noexcept try {
+  if (!audit) audit = std::make_shared<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>();
+  if (frame.reset || native.game_reset) audit->Discontinuity();
+  const auto& size = native.candidate.extent;
+  return audit->Record(device, frame.commands, frame.color, velocity, native.candidate_key, frame.source_sequence,
+                       frame.reset ? 0 : frame.source_sequence - 1,
+                       frame.slot, complete, signal,
+                       size.width, size.height, frame.color_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                       native.candidate.format, native.family);
+} catch (...) {
+  return nullptr;
+}
+
 inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue native_queue,
     reshade::api::command_queue* host_queue, const VkPresentInfoKHR& request,
     reshade::api::swapchain* effects_output = nullptr, bool dlaa_color_access = false) {
   using namespace reshade::api;
   PreparedPresent prepared;
   auto& slot = window->images[request.pImageIndices[0]];
+  if (WatchCamera() && camera_vk::Owns(window->device.device) && native_queue == window->device.game_queue) {
+    std::unique_lock lock(window->native_guides_mutex);
+    if (slot.acquire_id != slot.presented_acquire && slot.camera_acquire != slot.acquire_id) {
+      slot.camera_acquire = slot.acquire_id;
+      auto* z = SubmittedAttachment(slot, false);
+      // An original SDK can supply D but no usable M. A camera read is
+      // optional; it never decides whether to publish the SDK's planes.
+      for (const auto& sdk : slot.native_guides) {
+        if (sdk->acquire != slot.acquire_id || !sdk->camera_call || !sdk->sr_success
+            || !sdk->proof->latest.load(std::memory_order_acquire) || !sdk->SubmittedGuides().depth.buffer) continue;
+        camera_vk::Frame frame{};
+        if (camera_vk::Of(sdk->camera_call, frame) && frame.placed)
+          sdk->guides.camera = bridge::vulkan_wsi::DepthProjection(frame, sdk->camera_origin, sdk->guides.depth.extent);
+      }
+      camera_vk::PresentObserved(window->extent.width, window->extent.height,
+                                 z ? z->camera_depth : VK_NULL_HANDLE, z ? z->camera_pass : 0);
+      camera_vk::Frame frame{};
+      if (z && z->camera_call && camera_vk::Of(z->camera_call, frame) && frame.placed)
+        z->guides.camera = bridge::vulkan_wsi::DepthProjection(frame, z->camera_origin, z->guides.depth.extent);
+    }
+  }
   const bool before_effects = effects_output != nullptr;
   const auto configuration = configuration_generation.load(std::memory_order_relaxed);
   const bool active = temporal_callbacks_active.load(std::memory_order_acquire);
@@ -1691,12 +1749,19 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       const bool dlaa_guides = dlaa_source
           && (dlaa_runtime != nullptr || dlaa_status.result == native_dlaa::ResultVk::BUSY);
       auto scene_frame = pair.current;
-      scene_frame.discontinuity |= !pair.continuous;
+      scene_frame.discontinuity |= !pair.continuous || native.game_reset;
       const auto selection = native.Select(scene_frame, {
           .nr = nr, .sr = dlaa_guides, .fg = fg_guides, .allow_estimation = allow_estimation,
           .prefer_estimated_motion = prefer_flow, .sr_at_present = true}, exact_view);
-      const bool nr_guides = selection.nr_usable
-          && (selection.native_motion || selection.native_depth || selection.estimate_motion);
+      const bool nr_guides = (selection.nr_usable && (selection.native_motion || selection.native_depth || selection.estimate_motion))
+          || (nr && native.candidate.buffer);
+      if (window->engine_generation != scene_feed::Generation()) {
+        window->engine_generation = scene_feed::Generation();
+        window->scene_engine.Reset();
+      }
+      if (native.candidate.buffer) {
+        native.family = window->scene_engine.Get(reinterpret_cast<uintptr_t>(window->device.device), window->mfg_window).VerifiedFamily();
+      }
       const bool need_guides = nr_guides || fg_guides || dlaa_guides;
       const auto& module = *window->module;
       const bool native_api = module.create_native_guides != nullptr && module.record_native_guides != nullptr;
@@ -1721,7 +1786,10 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
                    .record_motion_source = module.record_motion_source, .stage_nvof_tuned = module.stage_nvof_tuned,
                    .stage_nvof_analysis = module.stage_nvof_analysis, .record_amd_flow = module.record_amd_flow,
                    .record_shared_guides = module.record_shared_guides,
-                    .create_native_guides = module.create_native_guides, .record_native_guides = module.record_native_guides},
+                   .create_native_guides = module.create_native_guides, .record_native_guides = module.record_native_guides,
+                   .record_scene_guides = module.record_scene_guides,
+                   .record_scene_compose = module.record_scene_compose, .submit_scene_compose = module.submit_scene_compose,
+                   .decode = DecodeVelocityVk},
                native_queue, window->extent, window->format,
                temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()}, module.assets.c_str(),
                 std::move(window->prepared_interop), UnwrapPresentInteropDevice, amd_settings, analysis_source, estimate,
@@ -1738,7 +1806,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           .color = slot.image, .layout = (window->proxy != nullptr ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
           .extent = window->extent, .format = window->format, .color_space = window->color_space,
           .source_epoch = window->source_epoch, .source_sequence = pair.current.source.sequence,
-          .observed_ns = (time ? static_cast<int64_t>(*time * 1'000'000'000.L) : now), .reset = !pair.continuous || analysis_changed,
+          .observed_ns = (time ? static_cast<int64_t>(*time * 1'000'000'000.L) : now), .reset = scene_frame.discontinuity || analysis_changed,
           .minimum_luminance = window->min_luminance, .maximum_luminance = window->max_luminance,
           .visible = {.offset = {static_cast<int32_t>(pair.current.region.x), static_cast<int32_t>(pair.current.region.y)},
               .extent = {pair.current.region.width, pair.current.region.height}},
@@ -1827,7 +1895,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         ++window->analyzed_sources;
         if (receipt.dx12.motion_ready || receipt.dx12.depth_ready) {
           scene_feed::Record(output, source.source_epoch, source.source_sequence, scene_feed::Consumer::GUIDES,
-              (receipt.dx12.motion_ready ? scene_feed::MotionSource(receipt.motion_source) : scene_feed::Source::NONE),
+              (receipt.dx12.motion_ready ? receipt.Motion() : scene_feed::Source::NONE),
               SceneDepth(receipt.depth));
         }
       }
@@ -1994,7 +2062,7 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
         }
         if (receipt.size.Valid()) {
           scene_feed::Record(SceneOutput(item.frame.source.window), receipt.source_epoch, receipt.source_sequence,
-              scene_feed::Consumer::SR, scene_feed::MotionSource(item.frame.guides.motion_source),
+              scene_feed::Consumer::SR, item.frame.guides.Motion(),
               SceneDepth(item.frame.guides.depth), receipt.size);
         }
       } else {
@@ -2155,7 +2223,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   const auto& receipt = prepared.guides;
   const auto& fg_input = receipt.dx12;
   uint64_t depth_acquire = 0;
-  bool attachment_depth_wanted = false, sdk_depth_fed = false;
+  bool attachment_depth_wanted = false, sdk_depth_fed = false, seek_motion = false;
   const auto accept_look = [&](VkResult result, bool complete_base = true) {
     if (!game_sr && !prepared.look_delivery && !depth_acquire) return result;
     const bool batch_accepted = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
@@ -2163,7 +2231,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     const bool delivered = complete_base && (accepted == VK_SUCCESS || accepted == VK_SUBOPTIMAL_KHR);
     if (prepared.look_delivery) prepared.look_delivery->Resolve(delivered);
     if (delivered && depth_acquire) {
-      AdvanceAttachmentDepthFrame(window->identity, window->extent, depth_acquire, attachment_depth_wanted, sdk_depth_fed);
+      AdvanceAttachmentDepthFrame(window->identity, window->extent, depth_acquire, attachment_depth_wanted, sdk_depth_fed, seek_motion);
     }
     if (game_sr && delivered) {
       std::unique_lock lock(window->native_guides_mutex);
@@ -2260,10 +2328,11 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
       depth_acquire = slot.acquire_id;
       attachment_depth_wanted = scene_feed::Enabled()
           && AttachmentDepthConsumers(*window, slot, RequestedAttachmentDepth(), route).Any();
-      if (attachment_depth_wanted && !slot.native_guides.empty()) {
-        bool exact = false;
-        const auto submitted = SubmittedPresentGuides(slot, exact);
+      if (attachment_depth_wanted) {
+        const auto* active = SubmittedSrOutput(slot);
+        const auto submitted = active ? SubmittedOutputGuides(slot, *active) : vulkan_backend::NativeGuides{};
         sdk_depth_fed = submitted.depth.buffer && submitted.depth_source == scene_feed::Source::GAME;
+        seek_motion = !submitted.HasMotion() && !PreferEstimatedMotion();
       }
     }
     CloseLiteIntervalVk(*window, slot);
@@ -2330,7 +2399,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
         && receipt.motion_source != temporal_backend::MotionSourceDx12::UNAVAILABLE;
     if (accepted && used_guides) {
       scene_feed::Record(SceneOutput(source.window), source.source_epoch, source.source_sequence, scene_feed::Consumer::FG,
-          scene_feed::MotionSource(receipt.motion_source), SceneDepth(generated.depth_source, receipt.depth.native_source));
+          receipt.Motion(), SceneDepth(generated.depth_source, receipt.depth.native_source));
     }
     {
       std::unique_lock lock(window->native_guides_mutex);

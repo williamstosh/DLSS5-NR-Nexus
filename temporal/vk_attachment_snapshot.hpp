@@ -28,7 +28,24 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
   std::unique_lock lock(window->native_guides_mutex);
   auto* slot = UniqueSrAcquisition(*window);
   if (!slot || !AttachmentDepthConsumers(*window, *slot, demand).Any()) return false;
-  if (observation) {
+  const auto velocity_rank = VelocityRankVk(format);
+  uint64_t candidate_key = 0;
+  if (observation && velocity_rank) {
+    std::scoped_lock census_lock(attachment_depth_mutex);
+    const auto entry = attachment_depth_windows.find({device, window->identity.generation});
+    if (entry == attachment_depth_windows.end()) return false;
+    auto& state = entry->second;
+    if (!state.want_motion || state.discovery_generation != generation || state.configuration != configuration_generation.load()
+        || !::scene_feed::live_policy::SceneSized(area.extent.width, area.extent.height,
+            state.motion_output.width, state.motion_output.height)) return false;
+    auto& velocity = state.velocities[observation->key];
+    static std::atomic_uint64_t image_keys{0};
+    if (!velocity.key) velocity.key = ++image_keys;
+    if (observation->clear) velocity.copy.Clear();
+    if (!velocity.copy.End(observation->draws)) return false;
+    candidate_key = velocity.key;
+    draws = velocity.copy.Draws();
+  } else if (observation) {
     // The same existing output/acquire selection governs training and the
     // private GPU snapshot. Neither can join the next window's interval.
     auto* shadow = list->get_private_data<ComputeShadow>();
@@ -93,9 +110,27 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
   const auto snapshot = SnapshotGuidePlanes(window.get(), *record, list, nullptr, commands, VK_NULL_HANDLE, barrier, copy,
                                            ComputeShadow::ImageState{layout, range.aspectMask});
   auto& guides = record->guides;
+  if (velocity_rank) {
+    guides.candidate = snapshot(&input, 0, static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y),
+                                area.extent.width, area.extent.height);
+    if (!guides.candidate.buffer) return false;
+    guides.candidate_key = candidate_key;
+    record->velocity_rank = velocity_rank;
+    record->discovery_generation = generation;
+    record->depth_draws = draws;
+    record->acquire = slot->acquire_id;
+    return true;
+  }
   guides.depth = snapshot(&input, 1, static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y),
                            area.extent.width, area.extent.height);
   if (!guides.depth.buffer) return false;
+  if (WatchCamera() && camera_vk::Owns(device)) {
+    record->camera_call = ++camera_calls;
+    record->camera_pass = camera_vk::Called(commands, record->camera_call,
+        {.depth = image, .width = area.extent.width, .height = area.extent.height, .exact_depth = true});
+    record->camera_depth = image;
+    record->camera_origin = area.offset;
+  }
   guides.depth_inverted = ResolveDepthInverted(scene_depth::RawInverted(reversed) ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0u);
   record->discovery_generation = generation;
   record->depth_draws = draws;

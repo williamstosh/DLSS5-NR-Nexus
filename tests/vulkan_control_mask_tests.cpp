@@ -4298,6 +4298,43 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         addon::stack_passes = prior_passes;
         addon::nr_resolution_scale = prior_scale;
         addon::nr_follow_input_res = prior_follow;
+        // A native depth must not silence an independently missing M. Use
+        // the same real RG32F image and queue as the original SDK cases.
+        scene::SetEnabled(true);
+        addon::hook_point = addon::kHookPresent;
+        ++transferred.acquire_id;
+        addon::vk::AdvanceAttachmentDepthFrame(window->identity, window->extent, transferred.acquire_id, true, true, true);
+        const auto& mv = motion.ngx.Resource.ImageViewInfo;
+        const auto velocity = addon::vk::AttachmentDepthUse{.key = reinterpret_cast<uint64_t>(mv.Image),
+            .extent = window->extent, .draws = ::scene_feed::live_policy::kMinSceneDraws};
+        begin_frame();
+        Check(addon::vk::RecordAttachmentDepth(context.command_buffer, mv.Image, mv.Format, mv.SubresourceRange,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, {{0, 0}, window->extent}, std::nullopt, 0, &velocity),
+              "an SDK depth does not block the independent motion copy");
+        const auto* raw_motion = transferred.attachment_depth.back().get();
+        Check(raw_motion->guides.candidate.buffer && !raw_motion->guides.HasMotion(),
+              "raw channels stay private until the GPU verifies the encoding");
+        const VkMemoryBarrier available{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+        context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(context.command_buffer,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &available, 0, nullptr, 0, nullptr);
+        const VkBufferCopy channels{0, 0, sizeof(float) * 2};
+        context.DeviceProc<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(context.command_buffer,
+            raw_motion->guides.candidate.buffer, readback.buffer, 1, &channels);
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        const float xy[] = {.25f, -.5f};
+        addon::vk::vulkan_backend::NativeGuides mixed_fields;
+        mixed_fields.depth.buffer = readback.buffer;
+        addon::vk::FillAttachmentDepth(transferred, mixed_fields);
+        Check(mixed_fields.depth.buffer == readback.buffer && mixed_fields.candidate.buffer
+                  && mixed_fields.candidate_key && !mixed_fields.HasMotion() && std::memcmp(pixels, xy, sizeof(xy)) == 0,
+              "the SDK D and submitted raw M keep independent storage and source identity");
+        scene::SetEnabled(false);
+        addon::vk::vulkan_backend::NativeGuides withdrawn;
+        addon::vk::FillAttachmentDepth(transferred, withdrawn);
+        Check(!withdrawn.candidate.buffer, "disabling discovery withdraws the submitted candidate");
+        addon::vk::ForgetAttachmentDepthWindow(window->identity);
         addon::enabled = false;
         window->nr_capable = previous_nr;
         addon::temporal_vulkan_present_ready = previous_ready;

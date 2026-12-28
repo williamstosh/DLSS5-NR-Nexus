@@ -8,8 +8,11 @@
 #include <utility>
 #include <vector>
 
+#include "../bridge/scene_reprojection.hpp"
 #include "../temporal_backend_api.hpp"
 #include "vk_native_guides.hpp"
+
+namespace renodx::addons::dlss5::bridge { template <UINT Slots> class MotionAuditRing12; }
 
 namespace renodx::addons::dlss5::temporal_backend::vulkan {
 
@@ -27,6 +30,11 @@ struct EstimatorApi {
   RecordSharedGuidesDx12Fn record_shared_guides = nullptr;  // Resolved depth export.
   CreateDx12Fn create_native_guides = nullptr;
   RecordWithMotionSourceDx12Fn record_native_guides = nullptr;
+  RecordSceneGuidesDx12Fn record_scene_guides = nullptr;
+  RecordSceneComposeDx12Fn record_scene_compose = nullptr;
+  SubmitSceneComposeDx12Fn submit_scene_compose = nullptr;
+  ID3D12Resource* (*decode)(std::shared_ptr<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>&, ID3D12Device*, const FrameDx12&,
+                           ID3D12Resource*, const NativeGuides&, uint64_t, uint64_t) noexcept = nullptr;
 };
 
 enum class DepthSource : uint8_t { UNAVAILABLE, NATIVE, FIXED_PLANE };
@@ -60,6 +68,11 @@ struct EstimateReceipt {
   bool source_submitted = false;
   bool guides_submitted = false;
   bool native_motion = false, native_depth = false;
+  scene_feed::Source scene_motion = scene_feed::Source::NONE;
+
+  scene_feed::Source Motion() const noexcept {
+    return scene_motion != scene_feed::Source::NONE ? scene_motion : scene_feed::MotionSource(motion_source);
+  }
   EstimatedMotionReceipt dlaa;
   DepthUse depth;
   std::optional<std::array<float, 2>> raster_jitter_uv;
@@ -90,6 +103,8 @@ struct Estimator {
   }
 
 
+  std::shared_ptr<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>> velocity_audit;
+  bridge::CameraHistory cameras;
   InteropDevice device;
   EstimatorApi api;
   void* context = nullptr;
@@ -415,7 +430,9 @@ struct Estimator {
     const bool native_motion = native != nullptr && copy_buffer != nullptr
         && native->HasMotion() && slot.native_motion.Ensure(&device, native->motion);
     const bool native_depth = native != nullptr && copy_buffer != nullptr && slot.native_depth.Ensure(&device, native->depth);
-    if (!allow_estimation && !native_motion && !native_depth) return receipt;
+    const bool candidate = !native_motion && native && native->candidate_key && api.decode && copy_buffer
+        && scene_feed::Enabled() && slot.native_motion.Ensure(&device, native->candidate);
+    if (!allow_estimation && !native_motion && !native_depth && !candidate) return receipt;
     if (import_guides && !motion_buffer) {
       try {
         auto motion = std::make_unique<SharedBuffer>(&device, motion_bytes);
@@ -534,6 +551,8 @@ struct Estimator {
     };
     if (native_motion) {
       export_native(native->motion, slot.native_motion);
+    } else if (candidate) {
+      export_native(native->candidate, slot.native_motion);
     }
     if (native_depth) {
       export_native(native->depth, slot.native_depth);
@@ -564,13 +583,11 @@ struct Estimator {
     const auto color_space = (source.color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT
         ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : source.color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
         ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-    if (native_motion) {
-      slot.native_motion.Import(capture);
-    }
+    if (native_motion || candidate) slot.native_motion.Import(capture);
     if (native_depth) {
       slot.native_depth.Import(capture);
     }
-    const FrameDx12 input{.commands = slot.commands.Get(), .color = color.Get(),
+    FrameDx12 input{.commands = slot.commands.Get(), .color = color.Get(),
         .color_state = D3D12_RESOURCE_STATE_COPY_DEST, .color_space = color_space,
         .source_generation = source.source_epoch, .source_sequence = source.source_sequence,
         .slot = slot_index, .minimum_luminance = source.minimum_luminance,
@@ -588,6 +605,33 @@ struct Estimator {
         .native_jitter_known = (native != nullptr && native->jitter_known),
         .native_jitter_u = (native != nullptr ? native->jitter_u : 0.f),
         .native_jitter_v = (native != nullptr ? native->jitter_v : 0.f)};
+    // Only the audit winner is a usable motion field. While learning, keep
+    // this frame's depth and the same NVOF/AMD fallback. The raw texture
+    // stays private to the queue already importing the application color.
+    const bool discovery = scene_feed::Enabled();
+    if (candidate) {
+      auto audit_frame = input;
+      audit_frame.commands = capture;
+      input.native_motion = api.decode(velocity_audit, device.dx12.Get(), audit_frame, slot.native_motion.texture.Get(),
+                                       *native, complete, value + uint64_t(stage_nvof));
+    }
+    SceneMotionDx12 camera{};
+    const bool projected = cameras.Advance(
+        discovery && native_depth && !native_motion ? native->camera : bridge::SceneProjection{},
+        input.native_depth_inverted, source.source_sequence,
+        source.reset ? 0 : source.source_sequence - 1, camera.camera);
+    const bool camera_ready = !input.native_motion && projected && camera.Matches(input);
+    SceneCompositionDx12 composition{};
+    bool recorded_composition = false;
+    if (!input.native_motion && native && native->want_reconstruction && !source.media_identified
+        && api.record_scene_compose && api.submit_scene_compose && scene_feed::UsePictureMotion()) {
+      auto observed = input;
+      observed.commands = capture;
+      recorded_composition = api.record_scene_compose(context, &observed, camera_ready ? &camera : nullptr,
+                                                      scene_feed::Generation(), &composition);
+    }
+    const bool composed = recorded_composition && composition.Bind(input);
+    const bool reconstruct = !composed && camera_ready && api.record_scene_guides;
     auto estimate_input = input;
     estimate_input.native_motion = nullptr;
     estimate_input.native_depth = nullptr;
@@ -608,6 +652,7 @@ struct Estimator {
       if (FAILED(commands->Close())) return false;
       ID3D12CommandList* lists[]{commands};
       queue->ExecuteCommandLists(1, lists);
+      if (recorded_composition && commands == capture) api.submit_scene_compose(context, queue.Get());
       final_commands_submitted = final;
       unsignaled_value = value;
       return true;
@@ -623,15 +668,17 @@ struct Estimator {
         receipt.nvof = {.result = Result::FAILED, .reason = "nvof_source_copy_unavailable"};
         return receipt;
       }
+      value = next_value + 1;
+    }
+    if (stage_nvof && ((!input.native_motion && !reconstruct) || split_motion)) {
       // The original Vulkan submission already consumed the app's waits.
       // Downstream can use only the D3D12 fence for the actual captured S.
       const StageNvofDx12 request{.source = &nvof_input, .queue = queue.Get(),
-          .source_fence = guides_ready->dx12.Get(), .source_value = value,
+          .source_fence = guides_ready->dx12.Get(), .source_value = next_value,
           .shader = nvof.shader, .quality = nvof.quality};
       staged.reset(&nvof_input);
       receipt.nvof = DispatchNvofStage(nvof_context, api.stage_nvof, api.stage_nvof_tuned, api.stage_nvof_analysis,
           request, nvof, {.width = extent.width, .height = extent.height}, &receipt.nvof_settings);
-      value = next_value + 1;
     }
     const AnalysisExtent grid{.width = create_info.analysis_width, .height = create_info.analysis_height};
     const auto record_guides = [&](void* producer, const FrameDx12& frame, OutputDx12* output,
@@ -666,9 +713,16 @@ struct Estimator {
     AmdFlowReceiptDx12 main_amd_flow;
     // Native-only recording retains the companion's format adaptation. Its
     // estimating exports can otherwise start AMD OF when only depth is present.
-    const auto result = (allow_estimation
-        ? record_guides(context, input, &receipt.dx12, &receipt.motion_source, &main_amd_flow)
-        : api.record_native_guides(context, &input, &receipt.dx12, &receipt.motion_source));
+    if (!allow_estimation && !input.native_motion && !native_depth) {
+      // The audit still owns this recorded frame while it learns.
+      if (execute_dx12(slot.commands.Get(), true) && signal_dx12()) receipt.completion_value = value;
+      return receipt;
+    }
+    const auto result = reconstruct
+        ? api.record_scene_guides(context, &input, &receipt.dx12, &receipt.motion_source, &camera)
+        : allow_estimation
+            ? record_guides(context, input, &receipt.dx12, &receipt.motion_source, &main_amd_flow)
+            : api.record_native_guides(context, &input, &receipt.dx12, &receipt.motion_source);
     if (result != Result::READY && result != Result::WARMING) { slot.commands->Close(); return receipt; }
     const bool current_guides = receipt.dx12.source_generation == source.source_epoch
         && receipt.dx12.source_sequence == source.source_sequence
@@ -763,9 +817,13 @@ struct Estimator {
     if (recorded_estimate) {
       receipt.dlaa.amd_analysis = ObserveAmdAnalysis(grid, full, estimate_input, estimate_source, estimated, dlaa_amd_flow);
     }
-    receipt.native_motion = native_motion && receipt.dx12.motion_ready && receipt.motion_source == MotionSourceDx12::NATIVE;
+    if (receipt.dx12.motion_ready && receipt.motion_source == MotionSourceDx12::NATIVE) {
+      receipt.scene_motion = (reconstruct || composed) ? scene_feed::Source::RECONSTRUCTED
+          : native_motion ? scene_feed::Source::GAME : scene_feed::Source::DISCOVERED;
+      receipt.native_motion = scene_feed::Native(receipt.scene_motion);
+    }
     receipt.native_depth = depth_source == DepthSource::NATIVE;
-    if (receipt.native_motion && input.native_jitter_known
+    if (receipt.dx12.motion_ready && input.native_jitter_known
         && std::isfinite(input.native_jitter_u) && std::isfinite(input.native_jitter_v)) {
       receipt.raster_jitter_uv = std::array{input.native_jitter_u, input.native_jitter_v};
     }

@@ -91,6 +91,15 @@ struct DevAttachmentSites {
 };
 #endif
 
+namespace camera_vk = ::scene_feed::vulkan_camera;
+inline bool CameraRecording(VkCommandBuffer commands);
+inline void BeginDynamicAttachments(VkCommandBuffer commands, const VkRenderingInfo* info);
+inline void EndNativeDepthPass(VkCommandBuffer commands);
+
+inline bool WatchCamera() noexcept {
+  return camera_vk::Watching() && scene_feed::Enabled();
+}
+
 struct NativeWsiDevice {
   temporal::vulkan::DeviceDispatch dispatch;
   PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR native_capabilities = nullptr;
@@ -695,6 +704,9 @@ inline VkResult VKAPI_CALL HookedNativeSubmit(VkQueue queue, uint32_t count, con
     return (original != nullptr ? original(queue, count, submit, fence) : VK_ERROR_INITIALIZATION_FAILED);
   }
   if (owner->dispatch.submit == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+  if (WatchCamera() && owner->dispatch.game_queue == queue && camera_vk::Owns(owner->dispatch.device)) {
+    for (const auto& batch : std::span(submit, count)) camera_vk::Submitted(batch.pCommandBuffers, batch.commandBufferCount);
+  }
   const auto result = owner->dispatch.submit(queue, count, submit, fence);
   if (result == VK_SUCCESS && (present_submit_proof != nullptr || guide_submissions.pending.load(std::memory_order_relaxed) != 0)) {
     for (uint32_t index = 0; index < count; ++index) {
@@ -719,6 +731,12 @@ inline VkResult VKAPI_CALL HookedNativeSubmit2(VkQueue queue, uint32_t count, co
     }
   }
   if (original == nullptr) return VK_ERROR_EXTENSION_NOT_PRESENT;
+  if (owner && WatchCamera() && owner->dispatch.game_queue == queue && camera_vk::Owns(owner->dispatch.device)) {
+    for (const auto& batch : std::span(submits, count)) {
+      for (const auto& cmd : std::span(batch.pCommandBufferInfos, batch.commandBufferInfoCount))
+        camera_vk::Submitted(&cmd.commandBuffer, 1);
+    }
+  }
   const auto result = original(queue, count, submits, fence);
   if (result == VK_SUCCESS && (present_submit_proof != nullptr || guide_submissions.pending.load(std::memory_order_relaxed) != 0)) {
     for (uint32_t i = 0; i < count; ++i) {
@@ -806,6 +824,7 @@ inline void VKAPI_CALL HookedNativeDestroyDevice(VkDevice device, const VkAlloca
 }
 
 #include "vk_render_pass.hpp"
+#include "vk_scene_observer.hpp"
 
 // Function-body slots preserve cached application/host pointers and give
 // unowned calls the correct driver trampoline even with multiple ICDs.
@@ -835,7 +854,10 @@ inline BOOL WINAPI HookedNativeDestroyWindow(HWND window) {
 }
 
 template <size_t... Slots>
-inline void* NativeWsiCallback(const char* name, size_t slot, std::index_sequence<Slots...>) {
+inline void* NativeWsiCallback(const char* name, size_t slot, std::index_sequence<Slots...> slots) {
+  if (slot < sizeof...(Slots)) {
+    if (auto* callback = SceneCallback(name, slot, slots)) return callback;
+  }
   if (slot >= MAX_NATIVE_WSI_IMPLEMENTATIONS) return nullptr;
   if (std::strcmp(name, "DestroyWindow") == 0) {
     const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDestroyWindow<Slots>)...};

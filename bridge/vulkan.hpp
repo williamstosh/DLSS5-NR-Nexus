@@ -235,6 +235,7 @@ class VulkanSource {
   static DXGI_FORMAT MotionFormat(VkFormat format) noexcept {
     switch (format) {
       case VK_FORMAT_R16G16_SFLOAT: return DXGI_FORMAT_R16G16_FLOAT;
+      case VK_FORMAT_R16G16B16A16_SNORM: return DXGI_FORMAT_R16G16B16A16_SNORM;
       case VK_FORMAT_R32G32_SFLOAT: return DXGI_FORMAT_R32G32_FLOAT;
       default: return DXGI_FORMAT_UNKNOWN;
     }

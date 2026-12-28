@@ -335,6 +335,9 @@ inline PresentNativeRecording* TrackSrWrite(const PresentSrTarget& target, resha
   record.intermediate = !target.slot;
   record.ambiguous_output = target.ambiguous_output;
   record.guides = {};
+  record.velocity_rank = 0;
+  record.camera_call = record.camera_pass = 0;
+  record.camera_depth = VK_NULL_HANDLE;
   record.mixed_configuration = 0;
   record.sr_success = success;
   record.game_sr = {};
@@ -426,6 +429,9 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
       switch (input->Format) {
         case VK_FORMAT_R16G16_SFLOAT: format = DXGI_FORMAT_R16G16_FLOAT; bytes = 4; break;
         case VK_FORMAT_R32G32_SFLOAT: format = DXGI_FORMAT_R32G32_FLOAT; bytes = 8; break;
+        case VK_FORMAT_R16G16B16A16_SNORM:
+          if (attachment) { format = DXGI_FORMAT_R16G16B16A16_SNORM; bytes = 8; }
+          break;
         case VK_FORMAT_R16G16_SNORM: format = DXGI_FORMAT_R16G16_SNORM; bytes = 4; break;
         default: break;
       }
@@ -763,6 +769,7 @@ inline uint32_t RecordNativePresentGuides(
     record.guides.depth_inverted = ResolveDepthInverted(create_flags);
   }
   auto& guides = record.guides;
+  guides.game_reset = GetInt(parameters, NVSDK_NGX_Parameter_Reset, 0) != 0;
   guides.motion_jittered = (create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
   float jitter_x = 0.f, jitter_y = 0.f;
   guides.jitter_known = render_width != 0 && render_height != 0
@@ -772,6 +779,14 @@ inline uint32_t RecordNativePresentGuides(
   if (guides.jitter_known) {
     guides.jitter_u = jitter_x / render_width;
     guides.jitter_v = jitter_y / render_height;
+  }
+  if (WatchCamera() && camera_vk::Owns(native) && !guides.HasMotion() && depth && guides.depth.buffer
+      && guides.jitter_known) {
+    record.camera_call = ++camera_calls;
+    record.camera_origin = {static_cast<int32_t>(GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X)),
+                            static_cast<int32_t>(GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y))};
+    camera_vk::Called(commands, record.camera_call, {.upscaler = true, .depth = depth->Image, .width = render_width,
+        .height = render_height, .jitterX = jitter_x, .jitterY = jitter_y, .reset = guides.game_reset});
   }
   return (guides.HasMotion() ? 1u : 0u)
       | (guides.depth.buffer != VK_NULL_HANDLE ? 2u : 0u);

@@ -149,6 +149,7 @@ inline provider_activity::FinishVk PrepareOriginalGuides(const FrameVk& frame, c
   const auto acquire = reserved->acquire_id;
   const auto snapshot = owner::SnapshotGuidePlanes(target.owner.get(), *record, list, shadow, commands, color.image, barrier, copy);
   auto& guides = record->guides;
+  guides.game_reset = input.reset;
   if (want_motion) {
     guides.motion = snapshot(&motion, 0, frame.motion.x, frame.motion.y, input.motionWidth, input.motionHeight, input.motionLayout);
     guides.motion_to_uv_x = input.motionScaleX / input.motionWidth;
@@ -164,6 +165,12 @@ inline provider_activity::FinishVk PrepareOriginalGuides(const FrameVk& frame, c
     guides.jitter_known = true;
     guides.jitter_u = input.jitterX / input.renderWidth;
     guides.jitter_v = input.jitterY / input.renderHeight;
+  }
+  if (owner::WatchCamera() && owner::camera_vk::Owns(frame.device) && !guides.HasMotion() && guides.depth.buffer && jitter) {
+    record->camera_call = ++owner::camera_calls;
+    record->camera_origin = {static_cast<int32_t>(frame.depth.x), static_cast<int32_t>(frame.depth.y)};
+    owner::camera_vk::Called(commands, record->camera_call, {.upscaler = true, .depth = input.depth, .width = input.renderWidth,
+        .height = input.renderHeight, .jitterX = input.jitterX, .jitterY = input.jitterY, .reset = input.reset});
   }
   if (!guides.HasMotion() && !guides.depth.buffer) return {};
   record->game_sr = {.source = frame.source, .game_mode = frame.game_mode, .original_sdk = true,

@@ -7,6 +7,8 @@
 #include <memory>
 #include <utility>
 
+#include "../third_party/mfg-unlocker/source/native/scene_feed/engine_motion.h"
+#include "../bridge/scene_camera.hpp"
 #include "../scene_feed.hpp"
 #include "vk_interop.hpp"
 
@@ -28,6 +30,14 @@ struct NativeGuides {
   float jitter_u = 0.f, jitter_v = 0.f;
   bool jitter_known = false, motion_jittered = false, depth_inverted = false;
   scene_feed::Source depth_source = scene_feed::Source::GAME;
+  // Untyped game velocity stays out of HasMotion until the shared GPU audit
+  // has decoded it to current-to-previous UV. The camera belongs to D.
+  NativeGuidePlane candidate;
+  ::scene_feed::engine_motion::Family family = ::scene_feed::engine_motion::Family::eNone;
+  uint64_t candidate_key = 0;
+  bridge::SceneProjection camera;
+  bool want_reconstruction = false;
+  bool game_reset = false;
 
   bool HasMotion() const noexcept {
     return motion.buffer != VK_NULL_HANDLE && (!motion_jittered || jitter_known)
@@ -40,6 +50,12 @@ struct NativeGuides {
         .motion = HasMotion(), .depth = depth.buffer != VK_NULL_HANDLE,
         .jitter = jitter_known, .exact_view = exact_view && depth_source == scene_feed::Source::GAME,
         .depth_source = depth_source});
+    want_reconstruction = !HasMotion() && demand.WantsGameMotion() && scene_feed::Enabled();
+    if (!want_reconstruction) {
+      candidate = {};
+      candidate_key = 0;
+      camera = {};
+    }
     if (!plan.native_motion) {
       motion = {};
     }
