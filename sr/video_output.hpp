@@ -583,9 +583,8 @@ class Output final : public temporal_backend::VideoOutputDx12 {
         latest_.guide_height = grid.height;
       }
     }
-    // A borrowed guide is attributed only after the video queue has a
-    // submission receipt. Do not log the original guide as its replacement.
-    if (present_sr_ && latest_.state == State::ACTIVE && upscale_.ReadingDepth()) {
+    // Report the selected guides as consumed only after the SR queue submission.
+    if (present_sr_ && latest_.state == State::ACTIVE) {
       report_ = PendingReport{previous, input.Format, frame.color_space, status};
     } else {
       Report(previous, input.Format, frame.color_space, status);

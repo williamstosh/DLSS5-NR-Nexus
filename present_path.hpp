@@ -880,6 +880,27 @@ struct OrdinaryRecordingFace {
 // successful feature evaluation or for the physical Present.
 enum class PresentSrChoice : uint8_t { OFF, UNSUPPORTED_RATIO, GAME_SR, GAME_TEMPORAL, COLOR_UNAVAILABLE, DLAA };
 
+// The Bridge publishes one optional depth offer for the application
+// Present. Keep only its key here. The actual read is ordered by the
+// existing guide submission, independently of any SR or FG feature.
+struct CarrierDepth12 {
+  bridge::DepthKey key;
+
+  bool Request(const bridge::SourceIdentity& source, IUnknown* chain, IUnknown* color,
+               ID3D12CommandQueue* queue, ID3D12Device* device, uint32_t width, uint32_t height) {
+    const bridge::DepthKey current{source.generation, source.sequence, source.display_epoch};
+    auto* offer = bridge::CurrentDepth(current);
+    if (!offer || !offer->Request(source, chain, color, queue, device, width, height,
+                                   renodx::utils::directx::SameNativeObject)) return false;
+    key = current;
+    return true;
+  }
+
+  bridge::DepthDelivery* Current() const {
+    return key.sequence && scene_feed::Enabled() ? bridge::CurrentDepth(key) : nullptr;
+  }
+};
+
 // One NR stream per swapchain: its temporal history is the NR feature
 // registered under Handle(), an address no NGX handle can have (the
 // Streamline path keys its synthetic streams the same way; never
@@ -959,6 +980,7 @@ struct PresentStream {
   std::shared_ptr<native_guide_queue::GuideFrontend> standalone_dx12_guide_frontend;
   std::shared_ptr<scene_feed::dx12::DepthRequest> standalone_depth_request;
   scene_feed::dx12::FrameDepth standalone_depth12;
+  CarrierDepth12 carrier_depth12;
   bool standalone_depth_hooks = false;
   // The ordinary output owns neither an FG frontend nor an SDK SR capture.
   std::shared_ptr<native_guide_queue::GuideFrontend> ordinary_depth_owner;
@@ -1034,6 +1056,9 @@ struct PresentStream {
     if (!delivery.discovered_depth || !delivery.native_depth || !delivery.native_depth_convention_known
         || delivery.depth_binding != temporal_backend::client::DepthBindingDx12::NATIVE
         || !delivery.HasGuides(epoch, sequence) || !delivery.guides.depth_ready || !delivery.guides.depth) return false;
+    // The import was normalized before returning the source slot. Its
+    // consumers share the fenced output, not a borrowed local DSV.
+    if (delivery.carrier_depth.resource_generation) return true;
     const auto& proof = standalone_depth12;
     const auto& current = standalone_source;
     const auto& owner = ordinary_queue ? ordinary_depth_owner : standalone_dx12_guide_frontend;
@@ -7153,8 +7178,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       ? std::optional{RequestedTemporalDepthPolicy()} : std::nullopt);
   const bool needs_motion = estimate_nr && (!target.temporal_native_motion
       || (shared_policy_source && !target.temporal_native_current));
-  const bool needs_depth = estimate_nr && (!target.temporal_native_depth
-      || (shared_policy_source && !target.temporal_native_current));
+  const bool missing_depth = !target.temporal_native_depth || (shared_policy_source && !target.temporal_native_current);
+  auto* carrier = missing_depth && !mixed ? stream.carrier_depth12.Current() : nullptr;
+  const bool needs_depth = (estimate_nr || (carrier && carrier->image)) && missing_depth;
   const uint64_t source_generation = (target.temporal_source_generation != 0
       ? target.temporal_source_generation : stream.application_output.generation);
   const uint64_t source_sequence = (target.temporal_source_sequence != 0
@@ -7179,7 +7205,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   const bool current_protocol = stream.native_input.Matches(stream.temporal_frontend, source_generation, source_sequence);
   const bool converted = target.temporal_fg_consumer && early_source_current && current_protocol
       && shared_source.HasNativePair(source_generation, source_sequence);
-  const bool produce_guides = converted || native_only
+  const bool produce_guides = converted || native_only || (carrier && carrier->image)
       || (estimation && (needs_motion || needs_depth || target.temporal_fg_consumer));
   // A submitted, normalized SDK field survives independently of the other
   // field and of the decision to run an estimator. Prefer direct SR inputs.
@@ -7304,8 +7330,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     // The actual SR fields can still be normalized after effects. Estimation
     // requires either the exact earlier mixed scene or an unedited source.
     const bool allow_estimate_source = mixed || !same_attempt || owner->second.AllowsSceneEstimation();
-    const bool normalize_only = native_only || !allow_estimate_source;
+    const bool normalize_only = native_only || !allow_estimate_source || !estimation;
     temporal_backend::client::GuideSubmission::NativeStates shader_read_states;
+    if (!separate_flow) shader_read_states.BindCarrier(carrier, source_frame);
     const bool raw_tags = sl_guides && sl_guides->BindStates(shader_read_states, source_frame.native_motion,
                                                            source_frame.native_depth);
     const bool ordered_source = !mixed && !base_frame && queue != nullptr && same_attempt
@@ -7332,7 +7359,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.temporal_nr_guides,
               nullptr, 0, nullptr, nvof, target.temporal_xefg_camera && !separate_flow ? &kStandaloneCameraShader : nullptr,
               nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy,
-              false, false, normalize_only, (normalize_only || raw_tags) ? &shader_read_states : nullptr,
+              false, false, normalize_only, (normalize_only || raw_tags || shader_read_states.carrier) ? &shader_read_states : nullptr,
               nullptr, false, depth_input)) {
         depth_turn.Release();
         if (depth_input) {
@@ -7892,6 +7919,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       if ((ordered_read || sl_guides) && (target.ordered_scene.motion || target.ordered_scene.depth)) {
         scene_feed::Refine(target.adaptive_output, target.adaptive_output.generation,
                            target.temporal_source_sequence, target.ordered_scene);
+      }
+      if (bound_scene_depth && guide_delivery && guide_delivery->carrier_depth.resource_generation) {
+        scene_feed::Refine(target.adaptive_output, target.adaptive_output.generation, target.temporal_source_sequence,
+                           {.depth = true, .depth_source = scene_feed::Source::DISCOVERED});
       }
       written_color.RecordScene(target.adaptive_output, target.temporal_source_sequence);
       if (ordinary_depth && bound_depth) stream.ConfirmOrdinaryNrDepth12(written_color);

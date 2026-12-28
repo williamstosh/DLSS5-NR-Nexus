@@ -690,10 +690,10 @@ inline void ObserveStandaloneGuides(PresentStream& stream) {
   if (motion == Source::NONE && depth == Source::NONE) return;
   const bool pair = delivery.HasNativePair(stream.temporal_epoch, sequence) && !delivery.reset
       && !stream.temporal_game_reset && stream.temporal_source.pair.continuous;
-  if (motion == Source::GAME || depth == Source::GAME) {
+  if (motion == Source::GAME || scene_feed::Native(depth)) {
     scene_feed::Refine(output, output.generation, sequence,
-        {.motion = motion == Source::GAME, .depth = depth == Source::GAME && delivery.native_depth_convention_known,
-         .jitter = pair, .exact_view = pair});
+        {.motion = motion == Source::GAME, .depth = scene_feed::Native(depth) && delivery.native_depth_convention_known,
+         .jitter = pair, .exact_view = pair, .depth_source = depth});
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   ++stream.present_work.guides;
@@ -1734,6 +1734,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_source_pending = false;
     stream.standalone_submission.CancelStaged();
     stream.standalone_source = {};
+    stream.carrier_depth12 = {};
     stream.video_source = {};
     auto depth_request = std::move(stream.standalone_depth_request);
     stream.standalone_depth12 = {};
@@ -2147,7 +2148,18 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     if (discover_depth12) {
       auto* direct = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
       renodx::utils::directx::NativeFromReShadeProxy(&direct);
-      discover_depth12 = direct && !HasApplicationDepth12(stream, reinterpret_cast<ID3D12Resource*>(color.handle), direct);
+      auto* image = reinterpret_cast<ID3D12Resource*>(color.handle);
+      discover_depth12 = direct && !HasApplicationDepth12(stream, image, direct);
+      if (discover_depth12 && bridge::IsCarrierProcess()) {
+        // The game DSV lives in the source process. Its depth travels with
+        // this exact application color, including when no SR frontend exists.
+        const auto source = bridge::ReadSourceIdentity();
+        auto* device = reinterpret_cast<ID3D12Device*>(queue->get_device()->get_native());
+        if (source && stream.carrier_depth12.Request(*source, frontend, image, direct, device, width, height)) {
+          set_source();
+        }
+        discover_depth12 = false;
+      }
     }
     if (discover_depth12 && !frontend_depth_reader) {
       ordinary_queue = BeginOrdinaryDepth12(stream, swapchain, queue, reinterpret_cast<ID3D12Resource*>(color.handle), width, height);
@@ -3064,12 +3076,15 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     }
     if (sl_tags) BindApplicationTagsDx12(frame, *sl_tags, force_flow, native_guides ? &native_guides->contract : nullptr);
   }
+  const bool depth_supplied = frame.native_depth != nullptr;
+  const bool need_depth = !depth_supplied && !have.depth && !game_guides && !bridged && (fg_guides || before_nr || video_guides);
+  temporal_backend::client::GuideSubmission::NativeStates shader_read_states;
+  const bool carrier_depth = need_depth && shader_read_states.BindCarrier(stream.carrier_depth12.Current(), frame);
   if (native_only && !before_nr) {
     if ((!stream.temporal_fg_owner && !video_guides) || stream.temporal_media_source.associated) return;
-    if (!have.motion && !sl_tags && (!native_guides || !native_guides->dx12_full_sr_output)) return;
+    if (!carrier_depth && !have.motion && !sl_tags && (!native_guides || !native_guides->dx12_full_sr_output)) return;
   }
-  const bool depth_supplied = frame.native_depth != nullptr;
-  if (!depth_supplied && !have.depth && !game_guides && !bridged && observed_depth && (fg_guides || before_nr || video_guides)) {
+  if (need_depth && !carrier_depth && observed_depth) {
     frame.native_depth = ordinary_dlaa ? ResolveOrdinaryDepth12(stream, owner->second, native_queue, frame)
         : ResolveSceneDepth12(stream, native_queue, frame);
     if (frame.native_depth) frame.native_depth_inverted = observed_depth.source.reversed;
@@ -3328,12 +3343,12 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
           && rate.interpolations <= temporal_backend::standalone_xefg::compatibility::MAX_INTERPOLATIONS;
     }
     SceneDepthTurn12 depth_turn;
-    if (!depth_supplied && frame.native_depth && observed_depth
+    if (!depth_supplied && !carrier_depth && frame.native_depth && observed_depth
         && (!observed_depth.Current() || !depth_turn.Acquire(observed_depth))) {
       frame.native_depth = nullptr;
       frame.native_depth_inverted = true;
     }
-    if (!depth_supplied && frame.native_depth && observed_depth) {
+    if (!depth_supplied && !carrier_depth && frame.native_depth && observed_depth) {
       if (observed_depth.source.frame != temporal_backend::standalone_xefg_camera::FrameId{
               frame.source_generation, frame.source_sequence}
           || observed_depth.Input() != frame.native_depth) return false;
@@ -3365,7 +3380,6 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
             nullptr, 0, RequestedTemporalNvof(), RequestedAmdAnalysisSettings(), RequestedTemporalDepthPolicy())) return true;
     const bool supplied_motion = sl_tags && frame.native_motion
         && (!frame.motion_includes_jitter || frame.native_jitter_known);
-    temporal_backend::client::GuideSubmission::NativeStates shader_read_states;
     const bool raw_tags = sl_tags && sl_tags->BindStates(shader_read_states, frame.native_motion, frame.native_depth);
     const bool submitted = stream.standalone_submission.Submit(native_queue, frame,
         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
@@ -3373,7 +3387,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         (xefg && !virtual_view && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point,
         false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only || edited_scene || depth_only,
-        raw_tags || ((native_only || edited_scene || depth_only) && guide_turn) ? &shader_read_states : nullptr,
+        carrier_depth || raw_tags || ((native_only || edited_scene || depth_only) && guide_turn) ? &shader_read_states : nullptr,
         nullptr, false, confirmed_scene_depth, video_nr);
     depth_turn.Release();
     if (sl_tags && read_point) {
@@ -3640,6 +3654,7 @@ inline void BindStandaloneFgDepth(temporal_backend::client::Delivery& packet, co
   packet.depth_jitter_uv = depth.depth_jitter_uv;
   packet.UseDepthPhase();
   packet.discovered_depth = depth.discovered_depth;
+  packet.carrier_depth = depth.carrier_depth;
   packet.depth_binding = depth.depth_binding;
   packet.depth_policy = depth.depth_policy;
   // Each producer marks the fields it can deliver. A reader's history

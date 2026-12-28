@@ -17,6 +17,7 @@
 
 #include "../../utils/directx.hpp"
 
+#include "bridge/depth_delivery.hpp"
 #include "output_framerate.hpp"
 #include "temporal/dev_xefg_stage_timing.hpp"
 #include "temporal/ffx_pacing_types.hpp"
@@ -479,6 +480,8 @@ struct Delivery {
   bool reconstructed_motion = false;
   bool discovered_motion = false;
   bool discovered_depth = false;
+  // Metadata of the imported source, never a loan on the rotating IPC slot.
+  bridge::DepthHistory carrier_depth{};
   bool game_motion_phase_known = false;
   // Keep the measured raster phase with the normalized view. A missing
   // depth field does not invalidate the motion field's sampling phase.
@@ -619,6 +622,39 @@ struct GuideSubmission {
         return true;
       }
     } depth_copy;
+    // Owned by the Carrier's synchronous application Present. Not retained by a slot.
+    bridge::DepthDelivery* carrier = nullptr;
+
+    bool BindCarrier(bridge::DepthDelivery* view, FrameDx12& frame) {
+      if (!view || !view->image || frame.native_depth || view->reading || view->value) return false;
+      carrier = view;
+      depth = D3D12_RESOURCE_STATE_COMMON;
+      frame.native_depth = view->image;
+      frame.native_depth_inverted = true;  // The source already converted device Z to near-one.
+      frame.depth_view_scale_x = frame.depth_view_scale_y = 1.f;
+      frame.depth_view_offset_x = frame.depth_view_offset_y = 0.f;
+      return true;
+    }
+  };
+
+  // A discarded recording never read the imported slot. Once Execute ran,
+  // a failed Signal leaves it armed for the Carrier's same-queue recovery.
+  struct CarrierRead {
+    bridge::DepthDelivery* view = nullptr;
+    bool executed = false;
+
+    CarrierRead(FrameDx12& frame, const NativeStates* states) {
+      if (!states || !states->carrier || !frame.native_depth || frame.native_depth != states->carrier->image) return;
+      if (states->carrier->BeginRead()) view = states->carrier;
+      else frame.native_depth = nullptr;
+    }
+    CarrierRead(const CarrierRead&) = delete;
+    CarrierRead& operator=(const CarrierRead&) = delete;
+    ~CarrierRead() {
+      if (view && view->reading) {
+        view->Resolve(nullptr, executed ? UINT64_MAX : 0, renodx::utils::directx::SameNativeObject);
+      }
+    }
   };
 
   // Each list borrows the selected game inputs in their declared states.
@@ -1252,9 +1288,11 @@ struct GuideSubmission {
       slot.xefg_snapshot_commands.Reset();
       slot.xefg_snapshot.reset();
     }
-    // A direct scene read is the only supplied depth eligible for this
-    // early turn. The owner confirms its private input for the current S.
-    const bool scene_depth = frame.native_depth != nullptr && frame.native_depth == confirmed_scene_depth.get() && !frame.reset;
+    // Reserve only after same-frame supplements have dropped any depth
+    // already provided by a prior reader. Both inputs have a fenced owner.
+    CarrierRead carrier(frame, native_states);
+    const bool scene_depth = frame.native_depth && !frame.reset
+        && (carrier.view || frame.native_depth == confirmed_scene_depth.get());
     bool snapshot_available = snapshot_for_xefg && edit == nullptr && !body_only
         && depth_policy.has_value() && frame.native_motion == nullptr && (frame.native_depth == nullptr || scene_depth)
         && (slot.xefg_snapshot == nullptr || slot.xefg_snapshot.use_count() == 1);
@@ -1433,6 +1471,7 @@ struct GuideSubmission {
     }
     if (depth_policy.has_value() && !body_only) may_normalize_failed_claim = false;
     queue->ExecuteCommandLists(1, lists);
+    carrier.executed = true;
     // From Execute onward only the actual queue tail may release this read.
     if (staged) staged_ = {};
     if (early_camera_completion && !body_only && camera != nullptr && commit_camera != nullptr
@@ -1579,6 +1618,7 @@ struct GuideSubmission {
         return false;
       }
     }
+    if (carrier.view) carrier.view->Resolve(fence.Get(), submitted, renodx::utils::directx::SameNativeObject);
     if (claimed_edit) edit->settle(edit->context, true, fence.Get(), submitted);
     delivery->guides = output;
     // The delivery (including its context) may be reused. Only the owner
@@ -1604,7 +1644,9 @@ struct GuideSubmission {
     if (!earlier || new_depth) {
       delivery->depth_tag.reset();
       delivery->depth_jitter_uv = frame.native_depth && !frame.native_motion ? phase : std::nullopt;
-      delivery->discovered_depth = false;
+      delivery->carrier_depth = carrier.view && output.depth_ready && output.depth
+          ? carrier.view->history : bridge::DepthHistory{};
+      delivery->discovered_depth = delivery->carrier_depth.resource_generation != 0;
       delivery->native_depth = frame.native_depth != nullptr;
       delivery->native_depth_inverted = frame.native_depth_inverted;
       delivery->native_depth_convention_known = frame.native_depth != nullptr;

@@ -346,6 +346,102 @@ void CheckEarlySceneDepth(d3d12_test::Gpu& gpu) {
   std::cout << "PASS WARP+MOCK early XeFG scene depth, source identity and retained guide lease\n";
 }
 
+void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& info, ID3D12Resource* color,
+                               ID3D12Resource* motion, ID3D12Resource* game_depth, const auto& read_field) {
+  namespace bridge = renodx::addons::dlss5::bridge;
+  GuideSubmission producer;
+  backend::client::Delivery delivered;
+  GuideSubmission::ReadPoint read;
+  backend::FrameDx12 frame{.color = color, .source_generation = 19, .motion_to_uv_x = .5f};
+  const auto send = [&](const GuideSubmission::NativeStates& inputs) {
+    return producer.Submit(gpu.queue.Get(), frame, info.guides_shader, &delivered,
+        nullptr, 0, nullptr, {}, nullptr, nullptr, {}, nullptr, &read, false, false,
+        backend::DepthPolicy::FIXED_PLANE, false, false, true, &inputs);
+  };
+  ComPtr<ID3D12DebugCommandQueue> debug;
+  gpu.queue.As(&debug);
+  const auto check_depth = [&](DXGI_FORMAT format, auto value, uint8_t half_high, bool supplement) {
+    auto image = gpu.Texture(info.width, info.height, format, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto transfer = gpu.CreateTextureTransfer(image.Get());
+    const std::vector<decltype(value)> pixels(info.width * info.height, value);
+    const auto* data = reinterpret_cast<const uint8_t*>(pixels.data());
+    gpu.UploadTexture(image.Get(), transfer, data, pixels.size() * sizeof(value), info.width * sizeof(value));
+    gpu.Transition(image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    gpu.Submit();
+
+    ++frame.source_sequence;
+    frame.native_depth = nullptr;
+    frame.native_depth_inverted = false;
+    const bridge::SourceIdentity source{.generation = frame.source_generation, .sequence = frame.source_sequence,
+                                        .display_epoch = 3, .publisher_thread = GetCurrentThreadId()};
+    // Only the chain identity is a stand-in. The imported image, consumer
+    // list, companion and queue completion all use the WARP device.
+    bridge::DepthDelivery view{.key = {source.generation, source.sequence, source.display_epoch},
+        .application = gpu.allocator.Get(), .application_color = color, .queue = gpu.queue.Get(),
+        .device = gpu.device.Get(), .image = image.Get(),
+        .history = {.resource_generation = 40 + source.sequence, .format = format,
+                    .reversed = supplement ? 1u : 0u, .before_clear = supplement ? 0u : 1u},
+        .width = info.width, .height = info.height};
+    GuideSubmission::NativeStates inputs;
+    Check(view.Request(source, view.application, color, gpu.queue.Get(), gpu.device.Get(),
+                       info.width, info.height, renodx::utils::directx::SameNativeObject)
+              && inputs.BindCarrier(&view, frame) && !view.reading && !view.value
+              && frame.native_depth == image.Get() && frame.native_depth_inverted
+              && inputs.depth == D3D12_RESOURCE_STATE_COMMON,
+          "binding a current near-one Carrier depth does not begin a GPU read");
+    const bool submitted = send(inputs);
+    ComPtr<ID3D12Fence> returned;
+    returned.Attach(view.completion);  // Resolve transfers one reference to the import.
+    Check(submitted && read && !view.reading && returned == read.fence && view.value == read.value
+              && delivered.fence == returned && delivered.value == view.value
+              && delivered.HasGuides(source.generation, source.sequence) && delivered.SuppliedDepth()
+              && !delivered.SuppliedMotion() && delivered.discovered_depth && delivered.carrier_depth == view.history
+              && delivered.depth_binding == backend::client::DepthBindingDx12::NATIVE
+              && delivered.guides.depth != image.Get() && delivered.guides.depth->GetDesc().Format == DXGI_FORMAT_R16_FLOAT,
+          "the Carrier receives the exact normalized depth submission and its original history");
+    Wait({.fence = returned, .value = view.value});
+    Check(!debug || debug->AssertResourceState(image.Get(), 0, D3D12_RESOURCE_STATE_COMMON),
+          "the imported Carrier image returns to COMMON");
+    gpu.Transition(image.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(image.Get(), transfer);
+    gpu.Transition(image.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    gpu.Submit();
+    const auto original = gpu.ReadTexture(transfer);
+    Check(original.size() == pixels.size() * sizeof(value) && std::equal(original.begin(), original.end(), data),
+          "the Carrier depth image remains unchanged for its next owner");
+
+    if (supplement) {
+      auto* normalized = delivered.guides.depth;
+      frame.native_motion = motion;
+      Check(send(inputs) && read && read.value > view.value && read.fence == returned
+                && delivered.HasSuppliedGuides(source.generation, source.sequence)
+                && !delivered.HasNativePair(source.generation, source.sequence) && delivered.HasGameMotion()
+                && producer.slots[producer.tail_slot]->inputs[2] == nullptr && !view.reading
+                && view.completion == returned.Get() && delivered.guides.depth == normalized
+                && delivered.discovered_depth && delivered.carrier_depth == view.history,
+            "late motion keeps the first depth, its history and its earlier Carrier completion");
+      Wait(read);
+      const auto m = read_field(delivered.guides.motion);
+      Check(m[0] == 0 && m[1] == 0x34 && m[2] == 0 && m[3] == 0xb8,
+            "the real companion normalizes the independent motion field");
+    }
+    const auto actual = read_field(delivered.guides.depth);
+    Check(actual.size() == pixels.size() * 2, "full normalized Carrier depth extent");
+    for (size_t i = 0; i < actual.size(); i += 2) {
+      Check(actual[i] == 0 && actual[i + 1] == half_high, "preserve near-one Carrier Z without double inversion");
+    }
+  };
+  check_depth(DXGI_FORMAT_R16_FLOAT, uint16_t{0x3600}, 0x36, false);  // 0.375
+  check_depth(DXGI_FORMAT_R32_FLOAT, .625f, 0x39, true);
+  ++frame.source_sequence;
+  frame.native_depth = game_depth;
+  Check(send({}) && read && delivered.SuppliedDepth() && !delivered.discovered_depth
+            && delivered.carrier_depth == bridge::DepthHistory{},
+        "a subsequent game depth replaces the Carrier history");
+  Wait(read);
+  std::cout << "PASS WARP Carrier R16/R32 near-one normalization, source release and same-frame motion supplement\n";
+}
+
 void CheckCompletedSourceRetirement() {
   d3d12_test::Gpu gpu;
   CheckDeferredNvof(gpu);
@@ -792,6 +888,7 @@ int wmain(int argc, wchar_t** argv) try {
         Wait(read);
         Check(read_field(delivered.guides.motion)[1] == 0x36, "subtract the measured phase exactly once in either arrival order");
       }
+      CheckCarrierNormalization(gpu, create_info, color.Get(), native_motion.Get(), native_depth.Get(), read_field);
       backend::client::modules.current = saved;
       std::cout << "PASS WARP same-source native guide completion and independent reader retirement\n";
     }

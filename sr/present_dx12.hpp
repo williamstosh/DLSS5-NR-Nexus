@@ -39,23 +39,7 @@ class PresentSr {
   using Depth = temporal_backend::client::DepthBindingDx12;
   using Motion = temporal_backend::MotionSourceDx12;
 
-  static bool SameObject(IUnknown* a, IUnknown* b) noexcept {
-    return a && b && (a == b || renodx::utils::directx::SameNativeObject(a, b));
-  }
-
-  struct DepthRead {
-    ID3D12GraphicsCommandList* list;
-    ID3D12Resource* image = nullptr;
-
-    ~DepthRead() {
-      native_dlaa::internal::Transition(list, image, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                        D3D12_RESOURCE_STATE_COMMON);
-    }
-  };
-
  public:
-  bool ReadingDepth() const noexcept { return depth_key_.sequence != 0; }
-
   static bool BindGuides(const Delivery* delivery, sr::video::Observation& observation,
                          native_dlaa::PresentInputDx12& input) noexcept {
     using scene_feed::Source;
@@ -157,43 +141,21 @@ class PresentSr {
       if (state.result != Result::READY) return state;
     }
     auto** prepared = output.preparation.CompletedFeature();
-    const bridge::DepthKey key{identity->generation, identity->sequence, identity->display_epoch};
-    auto* depth = delivery->depth_binding == Depth::FIXED_PLANE ? bridge::CurrentDepth(key) : nullptr;
-    // A busy inference turn skips this recording, but does not cancel a
-    // valid request for the next source frame or reset its depth history.
-    const bool requested = depth && frame.buffer_generation && frame.application_attempt
-        && (!output.prepare_needed || (prepared && *prepared))
-        && guides.width == observation.input_width && guides.height == observation.input_height
-        && depth->Request(*identity, frame.application, frame.application_color, frame.queue, device,
-                          guides.width, guides.height, SameObject);
     const ngx_serial::PresentTurn turn(true, std::chrono::milliseconds::zero());
     if (!turn.owns()) return {.result = Result::BUSY, .reason = "ngx_busy"};
     native_dlaa::ContextDx12* missing = nullptr;
-    DepthRead depth_read{list};
-    bridge::DepthHistory selected;
-    std::optional<temporal_backend::OutputDx12> local_guides;
-    if (requested && depth->image && runtime->Owns(depth->image) && depth->BeginRead()) {
-      depth_key_ = key;
-      selected = depth->history;
-      // Only this SR invocation may substitute the depth view. NR and frame
-      // generation retain the producer's original motion/depth pair.
-      depth_read.image = depth->image;
-      local_guides.emplace(guides).depth = depth->image;
-      observation.sr_depth = "none";
-      native_dlaa::internal::Transition(list, depth_read.image, D3D12_RESOURCE_STATE_COMMON,
-                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
+    const auto& selected = delivery->carrier_depth;
+    const auto motion_source = StandaloneMotionSource(*delivery);
+    const auto depth_source = StandaloneDepthSource(*delivery);
     const temporal_backend::FrameDx12 source{
         .commands = list, .color = color, .color_state = D3D12_RESOURCE_STATE_COMMON,
         .color_space = frame.color_space, .source_generation = guides.source_generation,
         .source_sequence = guides.source_sequence,
         .reset = reset || delivery->reset || display_epoch_ != identity->display_epoch || selected != depth_history_
-            || StandaloneMotionSource(*delivery) != motion_history_
-            || (!depth_read.image && StandaloneDepthSource(*delivery) != depth_source_history_)};
+            || motion_source != motion_history_ || depth_source != depth_source_history_};
     input.commands = list;
     input.queue = frame.queue;
     input.source = &source;
-    if (local_guides) input.guides = &*local_guides;
     input.shaders = {.prepare = {__temporal_native_dlaa_prepare.data(), __temporal_native_dlaa_prepare.size()},
                      .vertex = {__temporal_native_dlaa_vertex.data(), __temporal_native_dlaa_vertex.size()},
                      .pixel = {__temporal_native_dlaa_pixel.data(), __temporal_native_dlaa_pixel.size()}};
@@ -212,32 +174,24 @@ class PresentSr {
     if (recorded.recorded_rgb) {
       observation.carrier = CarrierFrameFor(*identity);
       recorded_epoch_ = identity->display_epoch;
-      recorded_depth_ = recorded.bound_depth == depth_read.image ? selected : bridge::DepthHistory{};
-      recorded_motion_source_ = StandaloneMotionSource(*delivery);
-      recorded_depth_source_ = depth_read.image ? scene_feed::Source::NONE : StandaloneDepthSource(*delivery);
+      recorded_depth_ = selected;
+      recorded_motion_source_ = motion_source;
+      recorded_depth_source_ = depth_source;
     }
     return recorded.status;
   }
 
   bool Submitted(ID3D12Fence* fence, uint64_t value, sr::video::Observation& observation, SceneBase scene = {}) noexcept {
+    if (!pending_) return true;
     const bool submitted = fence && value && value != UINT64_MAX;
     // Execute may already have consumed the list if the queue Signal failed.
     // Do not discard commands or return their resources to the allocator.
     Microsoft::WRL::ComPtr<ID3D12Fence> recovered;
-    if (pending_ && !fence && value == UINT64_MAX && SUCCEEDED(output_->device->CreateFence(
+    if (!fence && value == UINT64_MAX && SUCCEEDED(output_->device->CreateFence(
             0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&recovered))) && SUCCEEDED(queue_->Signal(recovered.Get(), 1))) {
       fence = recovered.Get();
       value = 1;
     }
-    // The state transitions alone require a receipt, including a BUSY
-    // return before the SDK accepted this recording.
-    bool resolved = true;
-    if (ReadingDepth()) {
-      auto* depth = bridge::CurrentDepth(std::exchange(depth_key_, {}));
-      resolved = depth && depth->Resolve(fence, value, SameObject);
-    }
-    if (!resolved) observation.carrier = {};
-    if (!pending_) return true;
     const auto epoch = std::exchange(recorded_epoch_, 0);
     const auto history = std::exchange(recorded_depth_, {});
     const auto motion = std::exchange(recorded_motion_source_, scene_feed::Source::NONE);
@@ -258,12 +212,11 @@ class PresentSr {
       depth_history_ = history;
       motion_history_ = motion;
       depth_source_history_ = depth_source;
-      if (submitted && resolved && observation.state == sr::video::State::ACTIVE) {
+      if (submitted && observation.state == sr::video::State::ACTIVE) {
         if (history.resource_generation) {
           observation.sr_depth = history.before_clear ? "bridge_before_clear" : "bridge_native";
         }
-        scene.Record(fence, value, scene_feed::Consumer::SR, motion,
-                     history.resource_generation ? scene_feed::Source::DISCOVERED : depth_source,
+        scene.Record(fence, value, scene_feed::Consumer::SR, motion, depth_source,
                      {observation.input_width, observation.input_height, observation.output_width, observation.output_height});
       }
     }
@@ -291,7 +244,6 @@ class PresentSr {
   std::shared_ptr<Output> output_;
   native_dlaa::ConfigurationDx12 configuration_;
   ID3D12CommandQueue* queue_ = nullptr;  // Borrowed from the serializing frontend.
-  bridge::DepthKey depth_key_;
   bridge::DepthHistory depth_history_, recorded_depth_;
   scene_feed::Source motion_history_ = scene_feed::Source::NONE, depth_source_history_ = scene_feed::Source::NONE;
   scene_feed::Source recorded_motion_source_ = scene_feed::Source::NONE;
