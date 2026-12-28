@@ -224,6 +224,17 @@ class Looks11 {
     known_ = {};
     return {};
   }
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+  void Describe(Tally::Evidence& evidence) const noexcept {
+    evidence.gpu_slots = captured_;
+    evidence.pending_slots = pending_;
+    if (drawn_ && !evidence.selected) {
+      evidence.slot = known_.slot;
+      evidence.offset = known_.offset;
+    }
+  }
+#endif
 };
 
 }  // namespace renodx::addons::dlss5::bridge::camera_vs

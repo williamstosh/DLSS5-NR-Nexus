@@ -99,6 +99,12 @@ struct __declspec(uuid("7509c2cc-48cc-4207-9bdf-7cd3d114bef2")) Output {
   bridge::camera_vs::Sample11 camera11;
   bool relearn_camera = false;
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct {
+    uint32_t direct = 0, finish = 0, busy = 0, claimed = 0, invalid = 0;
+  } poses;
+#endif
+
   void ReadCamera11(ID3D11DeviceContext* context, bridge::SceneProjection* posting = nullptr) noexcept {
     if (!camera11.values) return;
     bridge::SceneProjection camera;
@@ -115,6 +121,12 @@ struct __declspec(uuid("7509c2cc-48cc-4207-9bdf-7cd3d114bef2")) Output {
     } else if (result == S_FALSE) {
       relearn_camera = true;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (result == S_OK) ++(posting ? poses.direct : poses.finish);
+    else if (result == DXGI_ERROR_WAS_STILL_DRAWING) ++poses.busy;
+    else if (camera) ++poses.claimed;
+    else ++poses.invalid;
+#endif
     camera11 = {};
   }
 
@@ -651,14 +663,17 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               "NR-BRIDGE scene11 sequence=%llu demand=%u discover=%u source=%u observation=%llu "
               "targets=%u bound=%u draws=%u picked=%u invalid=%u copied=%u visible=%u visited=%u "
               "partial=%u tied=%u graph=%s matched=%u normalized=%u posted=%u "
-              "preclear=%u vs_armed=%u vs_bound=%x vs_map=%x vs_read=%x vs_bytes=%u vs_saved=%u vs_pick=%u vs_slot=%u vs_offset=%u",
+              "preclear=%u vs_armed=%u vs_bound=%x vs_map=%x vs_read=%x vs_bytes=%u vs_saved=%u vs_pick=%u vs_slot=%u vs_offset=%u "
+              "vs_gpu=%x vs_pending=%x pose_direct=%u pose_finish=%u pose_busy=%u pose_claimed=%u pose_invalid=%u",
               sink.CurrentSequence(), unsigned(sink.RequestedDepth()), unsigned(discover), unsigned(bool(candidate)),
               trace.observation, d.targets, unsigned(d.bound), d.draws, unsigned(d.picked), unsigned(d.invalid),
               unsigned(d.copied), unsigned(d.visible), trace.visited, unsigned(trace.partial), unsigned(trace.tied),
               !trace.observation ? "idle" : *trace.reason ? trace.reason : "complete",
               unsigned(trace.matched), unsigned(fields && fields->depth), unsigned(accepted),
               unsigned(d.pre_clear), unsigned(vs.armed), vs.bound_slots, vs.mapped_slots, vs.readable_slots,
-              vs.max_bytes, unsigned(vs.from_saved), unsigned(vs.selected), vs.slot, vs.offset);
+              vs.max_bytes, unsigned(vs.from_saved), unsigned(vs.selected), vs.slot, vs.offset,
+              vs.gpu_slots, vs.pending_slots, output->poses.direct, output->poses.finish,
+              output->poses.busy, output->poses.claimed, output->poses.invalid);
           reshade::log::message(Level::info, text);
         }
 #endif

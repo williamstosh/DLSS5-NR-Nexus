@@ -45,6 +45,7 @@ struct Tally {
     bool armed = false, bound = false, readable = false, selected = false, from_saved = false;
     uint32_t copied = 0, slot = 0, offset = 0;
     uint32_t bound_slots = 0, mapped_slots = 0, readable_slots = 0, max_bytes = 0;
+    uint32_t gpu_slots = 0, pending_slots = 0;
   };
   mutable Evidence evidence;
 #endif

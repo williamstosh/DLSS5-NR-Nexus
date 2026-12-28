@@ -213,6 +213,9 @@ class DepthSource {
     const bool deliver = copied_ && !invalid_ && selected_ == depth;
     if (deliver && vertex) {
       image.sample = vertex->looks.Finish(vertex->buffers, image.width, image.height, static_cast<bool>(image.camera));
+#if defined(NR_NEXUS_DEV_CONTROL)
+      vertex->looks.Describe(image.camera_evidence);
+#endif
     }
     source_.Reset();
     owner = context;
