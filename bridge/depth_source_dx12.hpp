@@ -31,7 +31,7 @@ struct Interval {
   api::swapchain* chain = nullptr;
   uint64_t route = 0, sequence = 0, token = 0, generation = 0;
   source::Viewport viewport;
-  std::optional<source::FrameView> previous;
+  std::optional<source::Surface> candidate;
   bool pending = false;
 };
 inline Interval window;
@@ -51,8 +51,9 @@ inline void Begin(std::span<const uintptr_t> buffers) {
   window.pending = false;
   window.token = source::observer.Activate(owner, false);
   ++window.sequence;
-  if (window.previous) {
-    source::observer.ArmDepth(window.token, *window.previous, window.generation, buffers);
+  if (window.candidate) {
+    source::observer.WatchDepth(window.token, owner, {.epoch = window.route, .sequence = window.sequence},
+                                *window.candidate, window.generation, buffers);
   }
   recording = window.token != 0;
 }
@@ -63,23 +64,25 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
   if (!window.token) return {};
   const auto frame = source::observer.SealFrame(std::exchange(window.token, 0),
       {.source = owner, .frame = {.epoch = window.route, .sequence = window.sequence}, .viewport = window.viewport});
-  if (!frame || !frame->surface.depth_owner || !frame->surface.depth_subresource
-      || !frame->surface.depth_subresource->dx12) {
-    window.previous.reset();
+  // A missing draw has no usable depth. Keep only the allocation to watch
+  // again when the scene returns, never its last pass or frame identity.
+  if (!frame) return {};
+  if (!frame->surface.depth_owner || !frame->surface.depth_subresource || !frame->surface.depth_subresource->dx12) {
+    window.candidate.reset();
     return {};
   }
   auto* texture = static_cast<ID3D12Resource*>(frame->surface.depth_owner.get());
   if (!scene_feed::dx12::BorrowableDepth(texture->GetDesc(), static_cast<uint32_t>(window.viewport.width),
                                          static_cast<uint32_t>(window.viewport.height))) {
-    window.previous.reset();
+    window.candidate.reset();
     return {};
   }
   // The previous COM reference pins this allocation across the comparison.
   // A newly selected surface only seeds the next observation interval.
-  if (!window.previous || !window.previous->surface.MatchesDepthSurface(frame->surface)) {
+  if (!window.candidate || !window.candidate->MatchesDepthSurface(frame->surface)) {
     window.generation = ++serial;
   }
-  window.previous = frame;
+  window.candidate = frame->surface;
   const auto proof = source::observer.BorrowDepth(*frame, window.generation, displayed);
   if (!proof || !source::observer.CurrentBorrow(*proof)) return {};
   Candidate result;

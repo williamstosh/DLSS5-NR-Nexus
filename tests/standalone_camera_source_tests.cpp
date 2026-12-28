@@ -1576,6 +1576,96 @@ void TestD12DepthViewAliases() {
         "retiring a recorded D12 alias before submission cannot leave a partial observation eligible");
 }
 
+void TestD12BorrowWatch() {
+  camera::Observer observe;
+  constexpr uintptr_t NATIVE = 1300, OUTPUT = 2400;
+  constexpr std::array<uintptr_t, 1> BUFFERS{OUTPUT};
+  constexpr camera::Viewport FULL{.width = 1280.f, .height = 720.f};
+  const auto identity = [](uintptr_t id) { return std::shared_ptr<void>(reinterpret_cast<void*>(id), [](void*) {}); };
+  const auto main_depth = identity(MAIN_DEPTH);
+  const auto other_depth = identity(ALT_DEPTH);
+  camera::FrameTarget frame{.source = SOURCE, .frame = {.epoch = 7, .sequence = 1}, .viewport = FULL};
+  auto token = observe.Activate(SOURCE, false);
+  observe.AddList(LIST, NATIVE, SOURCE.device, ListKind::D12_DIRECT);
+  const auto draw = [&](bool changed, bool reversed, uint32_t draws, uint64_t color, bool readable) {
+    const auto resource = changed ? ALT_DEPTH : MAIN_DEPTH;
+    observe.BindViewport(LIST, FULL);
+    observe.BindDepth(LIST, MAIN_DSV, resource, changed ? other_depth : main_depth, D12_DEPTH_SUBRESOURCE);
+    observe.DepthTargets(LIST, resource, MAIN_DSV, color, 1280, 720, 0, {}, D12_DEPTH_SUBRESOURCE);
+    observe.DepthScissor(LIST, 1280, 720);
+    observe.DepthPipeline(LIST, reversed);
+    observe.DepthClearView(LIST, resource, MAIN_DSV);
+    observe.DepthClear(NATIVE, MAIN_DSV, reversed);
+    for (uint32_t i = 0; i < draws; ++i) {
+      observe.DrawGeometry(LIST);
+      observe.DepthDraw(NATIVE, true);
+    }
+    if (readable) {
+      D3D12_RESOURCE_BARRIER barrier{};
+      barrier.Transition = {reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(resource)),
+                            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+      observe.DepthBarriers(NATIVE, {&barrier, 1});
+    }
+  };
+  const auto seal = [&] {
+    observe.CloseList(LIST);
+    NativeBatch(&observe, SOURCE, true, NATIVE);
+    return observe.SealFrame(token, frame);
+  };
+  draw(false, false, 1, OUTPUT, true);
+  const auto initial = seal();
+  Check(initial && !observe.BorrowDepth(*initial, 9, OUTPUT), "new depth identity alone is not current evidence");
+  if (!initial) return;
+  const auto begin = [&] {
+    token = observe.Activate(SOURCE, false);
+    ++frame.frame.sequence;
+    if (frame.frame.sequence > 2) {
+      Check(!observe.ArmDepth(token, *initial, 9, BUFFERS), "stale view cannot arm an ordinary private copy");
+    }
+    Check(observe.WatchDepth(token, SOURCE, frame.frame, initial->surface, 9, BUFFERS), "watch one pinned DX12 allocation");
+    observe.ResetList(LIST);
+  };
+  begin();
+  draw(false, false, 1, OUTPUT + 1, true);
+  const auto offscreen = seal();
+  Check(offscreen && !observe.BorrowDepth(*offscreen, 9, OUTPUT), "one unrelated draw cannot establish scene depth");
+  begin();
+  draw(false, false, 1, OUTPUT, true);
+  const auto first = seal();
+  Check(first.has_value(), "first watched frame");
+  if (!first) return;
+  const auto borrowed = observe.BorrowDepth(*first, 9, OUTPUT);
+  Check(borrowed && !borrowed->reversed && observe.CurrentBorrow(*borrowed), "first readable forward depth");
+  if (!borrowed) return;
+  for (int i = 0; i < 3; ++i) {
+    begin();
+    Check(!seal() && !observe.CurrentBorrow(*borrowed) && !observe.BorrowDepth(*first, 9, OUTPUT),
+          "no depth or previous receipt in a color-only gap");
+  }
+  begin();
+  draw(false, true, 1, OUTPUT, true);
+  const auto resumed = seal();
+  Check(resumed.has_value(), "first submitted frame after the gap");
+  if (!resumed) return;
+  const auto recovered = observe.BorrowDepth(*resumed, 9, OUTPUT);
+  Check(recovered && recovered->frame == frame.frame && recovered->generation == 9 && recovered->reversed
+            && recovered->token != borrowed->token && observe.CurrentBorrow(*recovered), "resume with current evidence only");
+  begin();
+  draw(false, true, 1, OUTPUT, false);
+  const auto unreadable = seal();
+  Check(unreadable && !observe.BorrowDepth(*unreadable, 9, OUTPUT), "never reuse the last readable state");
+  begin();
+  draw(false, true, ::scene_feed::live_policy::kMinSceneDraws, OUTPUT + 1, true);
+  const auto workload = seal();
+  Check(workload && observe.BorrowDepth(*workload, 9, OUTPUT), "the normal offscreen picker remains available");
+  begin();
+  draw(true, true, 1, OUTPUT, true);
+  const auto changed = seal();
+  Check(changed && !observe.BorrowDepth(*changed, 9, OUTPUT) && !observe.BorrowDepth(*changed, 10, OUTPUT),
+        "replacement allocation needs its own observed writes");
+}
+
 void TestD12SubmittedDepth() {
   enum class Fault { NONE, UNKNOWN_DIRECTION, DIRECTION_CONFLICT, LATE_CLEAR, REVERSE_ORDER, WRONG_QUEUE,
                      FOREIGN, OTHER_WRITE, DISCARD, ALIAS, SPLIT, PIXEL_ONLY, OTHER_BUFFER, REPLACED };
@@ -1984,6 +2074,7 @@ int main() {
 #endif
   TestD12DepthViewAliases();
   TestD12DepthObserver();
+  TestD12BorrowWatch();
   TestD12SubmittedDepth();
   TestD12DepthColorCopy();
   TestD12FiniteBufferProvenance();

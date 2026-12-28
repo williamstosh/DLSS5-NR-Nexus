@@ -533,6 +533,7 @@ struct Resource {
 // native list tails at Execute, never in the order in which workers Close.
 // A destructive operation cuts the prefix, including earlier state evidence.
 struct DepthPass {
+  uint64_t direct_color = 0;
   uint32_t draws = 0;
   uint32_t directions = 0;
   std::optional<D3D12_RESOURCE_STATES> state;
@@ -549,10 +550,11 @@ struct DepthPass {
     state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
   }
 
-  void Draw(std::optional<bool> writer) {
+  void Draw(std::optional<bool> writer, uint64_t color) {
     touched = true;
     ++draws;
     if (writer) {
+      direct_color = color;
       directions |= *writer ? 2u : 1u;
       written = true;
       state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
@@ -562,6 +564,7 @@ struct DepthPass {
   void Append(const DepthPass& next) {
     if (next.restart) Cut();
     if (next.state) state = next.state;
+    if (next.draws) direct_color = next.direct_color;
     touched |= next.touched;
     written |= next.written;
     directions |= next.directions;
@@ -612,7 +615,7 @@ struct DepthWindow {
   uint64_t color = 0, geometry = 0;
   ColorAllocation allocation = nullptr;
   bool submitted = false, invalid = false;
-  bool allow_mrt = false, foreign_depth = false;
+  bool allow_mrt = false, foreign_depth = false, watch_only = false;
   DepthPass pass;
 #if defined(NR_NEXUS_DEV_CONTROL)
   ArmedDepthDiagnostics audit;
@@ -777,9 +780,24 @@ class Observer {
   bool ArmDepth(uint64_t token, const FrameView& previous, uint64_t generation, std::span<const uintptr_t> buffers,
                 std::weak_ptr<scene_feed::dx12::DepthRequest> request = {}, ColorAllocation allocation = nullptr,
                 bool allow_mrt = false) {
-    const auto& surface = previous.surface;
+    if (previous.frame.sequence == UINT64_MAX) return false;
+    return BeginDepthWatch(token, previous.source, {.epoch = previous.frame.epoch, .sequence = previous.frame.sequence + 1},
+                           previous.surface, generation, buffers, &previous, std::move(request), allocation, allow_mrt);
+  }
+
+  // A candidate only selects which resource to observe. It cannot request
+  // a private copy. BorrowDepth still requires this interval's sealed draw.
+  bool WatchDepth(uint64_t token, DeviceQueue source, FrameId frame, const Surface& candidate,
+                  uint64_t generation, std::span<const uintptr_t> buffers) {
+    return BeginDepthWatch(token, source, frame, candidate, generation, buffers, nullptr, {}, nullptr, false);
+  }
+
+ private:
+  bool BeginDepthWatch(uint64_t token, DeviceQueue source, FrameId frame, const Surface& surface, uint64_t generation,
+                       std::span<const uintptr_t> buffers, const FrameView* previous,
+                       std::weak_ptr<scene_feed::dx12::DepthRequest> request, ColorAllocation allocation, bool allow_mrt) {
     const auto& viewport = surface.viewport;
-    if (token == 0 || generation == 0 || previous.frame.sequence == UINT64_MAX
+    if (token == 0 || generation == 0
         || surface.depth_resource == 0 || surface.depth_view == 0
         || (surface.depth_subresource && !surface.depth_subresource->dx12)
         || reinterpret_cast<uintptr_t>(surface.depth_owner.get()) != surface.depth_resource
@@ -787,24 +805,25 @@ class Observer {
              && viewport.height >= 1 && viewport.height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
         || viewport != Viewport{.width = std::floor(viewport.width), .height = std::floor(viewport.height)}) return false;
     const internal::ObservationLock lock(mutex_);
-    auto found = queues_.find(previous.source.queue);
+    auto found = queues_.find(source.queue);
     if (found == queues_.end() || DepthArmed() || found->second.token != token || found->second.dx11_device_identity != 0
-        || !MatchesSealedDepthView(found->second, previous)) return false;
+        || found->second.source != source || (previous && !MatchesSealedDepthView(found->second, *previous))) return false;
     auto& window = found->second.depth;
     if (buffers.empty() || buffers.size() > window.buffers.size()) return false;
     std::ranges::copy(buffers, window.buffers.begin());
     window.allocation = allocation;
     window.allow_mrt = allow_mrt;
+    window.watch_only = !previous;
     depth_mrt_armed_.store(allow_mrt, std::memory_order_release);
-    window.source = {.source = previous.source,
-                     .frame = {.epoch = previous.frame.epoch, .sequence = previous.frame.sequence + 1},
+    window.source = {.source = source, .frame = frame,
                      .token = token, .generation = generation, .surface = surface,
                      .width = static_cast<uint32_t>(viewport.width), .height = static_cast<uint32_t>(viewport.height),
                      .request = std::move(request)};
-    depth_queue_.store(previous.source.queue, std::memory_order_release);
+    depth_queue_.store(source.queue, std::memory_order_release);
     return true;
   }
 
+ public:
   // Called under the native queue's camera submission lock. A successful
   // Close alone cannot authorize touching the game's DSV at a later Execute.
   bool CanReadDepth(uint64_t queue, uint64_t token, uint64_t depth, std::span<ID3D12CommandList* const> batch) const {
@@ -859,7 +878,12 @@ class Observer {
         || !(*pass.state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         || (queue.convention != 1 && queue.convention != 2)) return {};
     const ::scene_feed::live_policy::DepthUse use{generation, pass.draws, source.width, source.height};
-    if (queue.picker.Update(&use, 1, generation) != generation) return {};
+    // A submitted RGB + depth draw to this back buffer identifies the
+    // bridge's unique full-size DSV directly. Other targets still need
+    // the upstream workload-based selection.
+    if (queue.picker.Update(&use, 1, generation) != generation && !(window.watch_only && pass.direct_color == displayed)) {
+      return {};
+    }
     auto result = source;
     result.producer = result.recording = result.copied_generation = 0;
     result.state = *pass.state;
@@ -1408,7 +1432,7 @@ class Observer {
     depth.pass.touched = true;
     if (unpredicated && target.surface.MatchesDepthSurface(state->surface)
         && state->surface.depth_owner == target.surface.depth_owner) {
-      depth.pass.Draw(depth.writer ? depth.writer : depth.pipeline_mrt);
+      depth.pass.Draw(depth.writer ? depth.writer : depth.pipeline_mrt, depth.pipeline ? depth.target : 0);
     }
     const auto& attachments = depth.attachments;
     const bool known_attachments = !attachments.unresolved
