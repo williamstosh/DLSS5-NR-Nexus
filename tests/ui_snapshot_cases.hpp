@@ -4667,9 +4667,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && !items.at(id).disabled,
               "source tuning distinguishes saved settings and current launch and allows retry");
       };
-      edit_source(SourceTuningField::DEPTH_DX10, ui::Tr("Auto"), 1, false);
+      edit_source(SourceTuningField::DEPTH_DX10, ui::Tr("FP32"), 2, false);
       check(shows_temporal_text(ui::Tr("Could not save game settings.")), "the source save error is visible");
-      edit_source(SourceTuningField::DEPTH_DX10, ui::Tr("Auto"), 1, true);
+      edit_source(SourceTuningField::DEPTH_DX10, ui::Tr("FP32"), 2, true);
       edit_source(SourceTuningField::PRESERVE_SIZE, ui::Tr("On"), 1, true);
       edit_source(SourceTuningField::MAX_FRAME_LATENCY, "1", 1, true);
       edit_source(SourceTuningField::SYNC_INTERVAL, ui::Tr("Off"), 0, true);
@@ -5899,7 +5899,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!selector.disabled && clip.Contains(selector.rect) && clip.Contains(snapshot_regions.at("carrier_controls")),
             "the Carrier controls fit inside the captured viewport");
       for (const char* label : {"Carrier queue limit (frames)", "DLSS SR at Present", "Driver profile",
-                                "VRR policy", "Driver V-Sync", "Driver FPS limit", "Game depth",
+                                "VRR policy", "Driver V-Sync", "Driver FPS limit", "Depth precision",
                                 "Preserve source resolution", "Game queue limit (frames)", "Game V-Sync"}) {
         check(shows_temporal_text(ui::Tr(label)), "the production Carrier panel shows each complete translated row label");
       }

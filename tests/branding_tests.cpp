@@ -239,7 +239,8 @@ int main() {
   const char* preset_strings[] = {
       "Unified DLSS SR",
       "Scene Feed",
-      "NR, SR and frame generation can use game depth even with Scene Feed off. Auto prefers FP16.",
+      "Depth precision",
+      "Scene Feed controls game depth. Auto prefers FP16 for transfer.",
       "DLSS SR model",
       "Recommended",
       "Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.",

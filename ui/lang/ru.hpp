@@ -14,7 +14,8 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kRu[] = {
     {"Source compatibility (experimental)", "Совместимость источника (экспериментальная)"},
     {"Game settings are saved for the next launch.", "Настройки игры сохраняются для следующего запуска."},
-    {"NR, SR and frame generation can use game depth even with Scene Feed off. Auto prefers FP16.", "NR, SR и генерация кадров могут использовать глубину из игры даже при отключённом Scene Feed. Авто предпочитает FP16."},
+    {"Depth precision", "Точность глубины"},
+    {"Scene Feed controls game depth. Auto prefers FP16 for transfer.", "Scene Feed управляет получением глубины из игры. В автоматическом режиме для передачи предпочтителен FP16."},
     {"Preserve source resolution", "Сохранять разрешение источника"},
     {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "По возможности сохраняет низкое разрешение рендеринга игры при принудительном полноэкранном режиме без рамок."},
     {"Game queue limit (frames)", "Лимит очереди игры (кадры)"},
