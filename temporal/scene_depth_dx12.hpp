@@ -16,6 +16,7 @@
 #include "../scene_feed.hpp"
 #include "../submission_tracker.hpp"
 #include "scene_depth_copy_dx12.hpp"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/census_policy.h"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/frame_snapshot.h"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 
@@ -42,16 +43,30 @@ inline constexpr bool DepthReadState(D3D12_RESOURCE_STATES state) noexcept {
 struct DepthSamples {
   static constexpr UINT EDGE = 8;
   static constexpr UINT GRID = 3;
-  static constexpr UINT PITCH = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-  static constexpr UINT TILE = PITCH * EDGE;
-  static_assert(TILE % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0);
+  static_assert((EDGE * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0);
 
-  UINT width, height, columns, rows;
-  explicit DepthSamples(const D3D12_RESOURCE_DESC& desc)
-      : width(static_cast<UINT>(desc.Width)), height(desc.Height),
-        columns(std::min(GRID, width / EDGE)), rows(std::min(GRID, height / EDGE)) {}
+  UINT width = 0, height = 0, columns = 0, rows = 0;
+  DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
 
-  UINT Size() const { return columns * rows * TILE; }
+  // Like MFG Unlocker's D3D12 census, let the device describe plane zero.
+  // D24 stores UNORM in the low 24 bits. D32S8 stores one float per texel
+  // here, independent of the size of the combined depth/stencil format.
+  bool Prepare(ID3D12Device* device, D3D12_RESOURCE_DESC target) {
+    width = static_cast<UINT>(target.Width);
+    height = target.Height;
+    columns = std::min(GRID, width / EDGE);
+    rows = std::min(GRID, height / EDGE);
+    view = ::scene_feed::live_policy::DepthReadFormat(::scene_feed::live_policy::HandedDepthFormat(target.Format));
+    target.Width = target.Height = EDGE;
+    UINT64 row_bytes = 0;
+    device->GetCopyableFootprints(&target, 0, 1, 0, &layout, nullptr, &row_bytes, nullptr);
+    return view != DXGI_FORMAT_UNKNOWN && row_bytes == EDGE * TexelBytes() && layout.Footprint.RowPitch >= row_bytes;
+  }
+
+  UINT TexelBytes() const { return view == DXGI_FORMAT_R16_UNORM ? 2u : 4u; }
+  UINT TileBytes() const { return layout.Footprint.RowPitch * EDGE; }
+  UINT Size() const { return columns * rows * TileBytes(); }
 
   bool Record(ID3D12Device* device, native_guide_queue::GuideReadPacket& packet) const {
     if (!Size()) return false;
@@ -69,14 +84,13 @@ struct DepthSamples {
     D3D12_TEXTURE_COPY_LOCATION dst{};
     dst.pResource = packet.depth_samples.Get();
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    // D32 and D32S8 both place their depth plane in 32-bit float texels.
-    dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_TYPELESS, EDGE, EDGE, 1, PITCH};
+    dst.PlacedFootprint = layout;
     for (UINT row = 0; row < rows; ++row) {
       const UINT y = ((2 * row + 1) * height / rows - EDGE) / 2;
       for (UINT column = 0; column < columns; ++column) {
         const UINT x = ((2 * column + 1) * width / columns - EDGE) / 2;
         const D3D12_BOX box{x, y, 0, x + EDGE, y + EDGE, 1};
-        dst.PlacedFootprint.Offset = (row * columns + column) * TILE;
+        dst.PlacedFootprint.Offset = (row * columns + column) * TileBytes();
         packet.reader->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
       }
     }
@@ -85,25 +99,27 @@ struct DepthSamples {
     return true;
   }
 
-  bool Varied(const float* samples, uint64_t token) const {
+  bool Varied(const uint8_t* samples, uint64_t token) const {
     if (!samples || !Size() || !token) return false;
-    constexpr UINT stride = PITCH / sizeof(float);
+    std::array<float, EDGE> previous{};
     UINT points = 0, varied = 0;
     for (UINT tile = 0; tile < columns * rows; ++tile) {
-      const auto* block = samples + tile * (TILE / sizeof(float));
+      const auto* block = samples + tile * TileBytes();
       for (UINT y = 0; y < EDGE; ++y) {
-        const auto* line = block + y * stride;
+        const auto* line = block + y * layout.Footprint.RowPitch;
+        float left = 0.f;
         for (UINT x = 0; x < EDGE; ++x) {
-          const auto z = line[x];
-          if (!(z >= 0.f && z <= 1.f)) return false;
+          float z;
+          if (!::scene_feed::census_policy::DepthOf(view, line + x * TexelBytes(), z) || !(z >= 0.f && z <= 1.f)) return false;
           if (x) {
             ++points;
-            varied += z != line[x - 1];
+            varied += z != left;
           }
           if (y) {
             ++points;
-            varied += z != block[(y - 1) * stride + x];
+            varied += z != previous[x];
           }
+          previous[x] = left = z;
         }
       }
     }
@@ -135,6 +151,7 @@ class DepthPool {
     Microsoft::WRL::ComPtr<ID3D12Resource> depth, samples;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> reader;
+    DepthSamples tiles;
   };
 
  public:
@@ -143,7 +160,7 @@ class DepthPool {
   static constexpr size_t CAPACITY = 4;
 
   bool Record(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES state,
-              const std::shared_ptr<Packet>& packet) {
+              const std::shared_ptr<Packet>& packet, DepthSamples& tiles) {
     const std::unique_lock lock(mutex_, std::try_to_lock);
     if (!lock) return false;
     if (!queue_) {
@@ -168,6 +185,7 @@ class DepthPool {
     auto idle = std::exchange(*available, Slot{});
     if (idle.depth) {
       if (FAILED(idle.allocator->Reset()) || FAILED(idle.reader->Reset(idle.allocator.Get(), nullptr))) return false;
+      tiles = idle.tiles;
       packet->depth = std::move(idle.depth);
       packet->depth_samples = std::move(idle.samples);
       packet->allocator = std::move(idle.allocator);
@@ -179,8 +197,9 @@ class DepthPool {
       const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
       const D3D12_RESOURCE_DESC target{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
           .Width = desc.Width, .Height = desc.Height, .DepthOrArraySize = 1, .MipLevels = 1,
-          .Format = FloatDepthCopy(desc.Format), .SampleDesc = {1, 0}};
-      if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &target,
+          .Format = DepthSnapshotFormat(desc.Format), .SampleDesc = {1, 0}};
+      if (!tiles.Prepare(device, target)
+          || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &target,
               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&packet->depth)))
           || FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&packet->allocator)))
           || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, packet->allocator.Get(), nullptr,
@@ -188,8 +207,8 @@ class DepthPool {
     }
     // The current DSV can change even when every layout field is identical.
     ::scene_feed::snapshot::Record(packet->reader.Get(), packet->depth_clone.Get(), packet->depth.Get(), state);
-    if (!DepthSamples(desc).Record(device, *packet) || FAILED(packet->reader->Close())) return false;
-    *available = {shape, packet, packet->depth, packet->depth_samples, packet->allocator, packet->reader};
+    if (!tiles.Record(device, *packet) || FAILED(packet->reader->Close())) return false;
+    *available = {shape, packet, packet->depth, packet->depth_samples, packet->allocator, packet->reader, tiles};
     return true;
   }
 
@@ -204,6 +223,7 @@ class DepthPool {
 struct DepthRead {
   std::shared_ptr<native_guide_queue::GuideReadPacket> packet;
   std::shared_ptr<submission::RecordingStatus> recording;
+  DepthSamples tiles;
 
   explicit operator bool() const noexcept { return packet && recording; }
 
@@ -221,11 +241,10 @@ struct DepthRead {
     }
 #endif
     if (receipt.state != submission::SubmissionProofState::kComplete) return false;
-    const DepthSamples tiles(packet->depth->GetDesc());
     const D3D12_RANGE range{0, tiles.Size()}, written{0, 0};
     void* data = nullptr;
     if (FAILED(packet->depth_samples->Map(0, &range, &data))) return false;
-    const bool varied = tiles.Varied(static_cast<const float*>(data), packet->capture_serial);
+    const bool varied = tiles.Varied(static_cast<const uint8_t*>(data), packet->capture_serial);
     packet->depth_samples->Unmap(0, &written);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (!varied) depth_diagnostics::rejected_content.fetch_add(1, std::memory_order_relaxed);
@@ -270,7 +289,7 @@ inline DepthRead RegisterDepthRead(ID3D12GraphicsCommandList* producer, ID3D12Co
   const auto desc = source->GetDesc();
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.MipLevels != 1
       || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0 || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
-      || FloatDepthCopy(desc.Format) == DXGI_FORMAT_UNKNOWN
+      || DepthSnapshotFormat(desc.Format) == DXGI_FORMAT_UNKNOWN
       || !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
       || (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))
       || ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && state != D3D12_RESOURCE_STATE_DEPTH_READ)) return {};
@@ -300,11 +319,12 @@ inline DepthRead RegisterDepthRead(ID3D12GraphicsCommandList* producer, ID3D12Co
   packet->configuration = configuration;
   packet->depth_clone = source;
 
-  if (!pool.Record(native, desc, state, packet) || !submission::RegisterGuideRead(*recording, packet)) return {};
+  DepthSamples tiles;
+  if (!pool.Record(native, desc, state, packet, tiles) || !submission::RegisterGuideRead(*recording, packet)) return {};
   // Registration gives the generation a strong reference before its raw use
   // key enters the tracker. Rejected candidates leave no orphaned use.
   submission::TrackUse(producer, packet.get(), submission::UseKind::kIndependentGuide);
-  return {.packet = std::move(packet), .recording = std::move(recording)};
+  return {.packet = std::move(packet), .recording = std::move(recording), .tiles = tiles};
 }
 
 }  // namespace renodx::addons::dlss5::scene_feed::dx12

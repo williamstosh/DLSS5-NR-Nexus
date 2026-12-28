@@ -8,17 +8,17 @@
 
 namespace renodx::addons::dlss5::scene_feed::dx12 {
 
-inline bool FloatDepthView(DXGI_FORMAT format) noexcept {
-  return format == DXGI_FORMAT_D32_FLOAT || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+inline bool SceneDepthView(DXGI_FORMAT format) noexcept {
+  return format == DXGI_FORMAT_D32_FLOAT || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+         || format == DXGI_FORMAT_D24_UNORM_S8_UINT || format == DXGI_FORMAT_D16_UNORM;
 }
 
-// The content probe reads plane zero as floats. A packed D24 image has
-// the same placed pixel size but a different representation.
-inline DXGI_FORMAT FloatDepthCopy(DXGI_FORMAT format) noexcept {
-  if (!FloatDepthView(format) && format != DXGI_FORMAT_R32_TYPELESS && format != DXGI_FORMAT_R32G8X24_TYPELESS) {
-    return DXGI_FORMAT_UNKNOWN;
-  }
-  return ::scene_feed::live_policy::DepthCopyFormat(format);
+inline DXGI_FORMAT DepthSnapshotFormat(DXGI_FORMAT format) noexcept {
+  const auto family = ::scene_feed::live_policy::DepthCopyFormat(format);
+  if (format != family && !SceneDepthView(format)) return DXGI_FORMAT_UNKNOWN;
+  // The private copy has no DSV flag. Keep its D16 interpretation explicit
+  // so a typeless 16-bit color texture never needs to imply depth.
+  return family == DXGI_FORMAT_R16_TYPELESS ? DXGI_FORMAT_R16_UNORM : family;
 }
 
 }  // namespace renodx::addons::dlss5::scene_feed::dx12

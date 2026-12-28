@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "../scene_feed.hpp"
+#include "../temporal_backend_api.hpp"
 #include "scene_depth_dx12.hpp"
 #include "standalone_camera_source.hpp"
 #include "standalone_source_frame.hpp"
@@ -23,7 +24,8 @@ inline bool BorrowableDepth(const D3D12_RESOURCE_DESC& desc, uint32_t width, uin
       && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
       && !(desc.Flags & (D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
                          | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))
-      && (desc.Format == DXGI_FORMAT_R32_TYPELESS || desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS);
+      && DepthSnapshotFormat(desc.Format) != DXGI_FORMAT_UNKNOWN
+      && temporal_backend::dx12::NativeDepthSrvFormat(desc) == ::scene_feed::live_policy::DepthReadFormat(desc.Format);
 }
 
 // The guide slot retains the private packet or the actual depth owner until

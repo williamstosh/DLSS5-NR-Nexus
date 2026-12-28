@@ -1,7 +1,10 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <d3dcompiler.h>
+
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -12,6 +15,115 @@
 #include "d3d12_test_gpu.hpp"
 
 namespace scene_depth_dx12_cases {
+
+// Load the plane through the same SRV format the consumer selects. The
+// readback of the content tiles alone cannot prove that this view is legal.
+struct PlaneProbe {
+  static constexpr UINT EDGE = 8;
+  static constexpr UINT BYTES = EDGE * EDGE * sizeof(float);
+  d3d12_test::Gpu& gpu;
+  Microsoft::WRL::ComPtr<ID3D12RootSignature> signature;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+  Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> descriptors;
+  Microsoft::WRL::ComPtr<ID3D12Resource> output, readback, zeros;
+
+  explicit PlaneProbe(d3d12_test::Gpu& device) : gpu(device) {
+    using d3d12_test::Check;
+    constexpr char source[] = R"(
+      Texture2D<float> depth : register(t0);
+      RWByteAddressBuffer result : register(u0);
+      [numthreads(8, 8, 1)]
+      void CS(uint3 id : SV_DispatchThreadID) {
+        result.Store((id.y * 8 + id.x) * 4, asuint(depth.Load(int3(id.xy, 0))));
+      }
+    )";
+    const D3D12_DESCRIPTOR_RANGE range{.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 1};
+    const D3D12_ROOT_PARAMETER parameters[] = {
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &range}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, .Descriptor = {0, 0}}};
+    const D3D12_ROOT_SIGNATURE_DESC root{.NumParameters = 2, .pParameters = parameters};
+    Microsoft::WRL::ComPtr<ID3DBlob> serialized, shader;
+    Check(SUCCEEDED(D3DCompile(source, sizeof(source) - 1, nullptr, nullptr, nullptr, "CS", "cs_5_0", 0, 0, &shader, nullptr))
+          && SUCCEEDED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr))
+          && SUCCEEDED(gpu.device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                                                      IID_PPV_ARGS(&signature))), "compile depth SRV load");
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC pso{.pRootSignature = signature.Get(),
+        .CS = {shader->GetBufferPointer(), shader->GetBufferSize()}};
+    const D3D12_DESCRIPTOR_HEAP_DESC table{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 1,
+                                           .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC buffer{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = BYTES, .Height = 1,
+        .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    Check(SUCCEEDED(gpu.device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pipeline)))
+          && SUCCEEDED(gpu.device->CreateDescriptorHeap(&table, IID_PPV_ARGS(&descriptors)))
+          && SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&output))), "depth plane probe resources");
+    readback = gpu.Buffer(BYTES, D3D12_HEAP_TYPE_READBACK);
+    zeros = gpu.Buffer(BYTES, D3D12_HEAP_TYPE_UPLOAD);
+    const D3D12_RANGE empty{0, 0};
+    void* data = nullptr;
+    Check(SUCCEEDED(zeros->Map(0, &empty, &data)), "initial depth probe contents");
+    std::memset(data, 0, BYTES);
+    zeros->Unmap(0, nullptr);
+  }
+
+  static bool Matches(float value, UINT x, DXGI_FORMAT view) {
+    const float tolerance = view == DXGI_FORMAT_R16_UNORM ? 1.f / 65535.f : 1.f / 16777215.f;
+    return std::abs(value - (x < EDGE / 2 ? .5f : .25f)) <= tolerance;
+  }
+
+  void Load(ID3D12Resource* texture, DXGI_FORMAT expected) const {
+    using d3d12_test::Check;
+    const auto format = renodx::addons::dlss5::temporal_backend::dx12::NativeDepthSrvFormat(texture->GetDesc());
+    Check(format == expected, "the native consumer selects the depth plane format");
+    const D3D12_SHADER_RESOURCE_VIEW_DESC srv{.Format = format, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1}};
+    gpu.device->CreateShaderResourceView(texture, &srv, descriptors->GetCPUDescriptorHandleForHeapStart());
+    ID3D12DescriptorHeap* heaps[]{descriptors.Get()};
+    // Each dispatch must replace invalid contents, even if the preceding
+    // DSV had the same pixel values in a different representation.
+    gpu.Transition(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.list->CopyBufferRegion(output.Get(), 0, zeros.Get(), 0, BYTES);
+    gpu.Transition(output.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    gpu.list->SetDescriptorHeaps(1, heaps);
+    gpu.list->SetComputeRootSignature(signature.Get());
+    gpu.list->SetPipelineState(pipeline.Get());
+    gpu.list->SetComputeRootDescriptorTable(0, descriptors->GetGPUDescriptorHandleForHeapStart());
+    gpu.list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress());
+    gpu.list->Dispatch(1, 1, 1);
+    gpu.Transition(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.list->CopyBufferRegion(readback.Get(), 0, output.Get(), 0, BYTES);
+    gpu.Transition(output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    gpu.Submit(d3d12_test::Gpu::SubmissionOwner::NATIVE_HOOK);
+    const D3D12_RANGE range{0, BYTES}, written{0, 0};
+    void* data = nullptr;
+    Check(SUCCEEDED(readback->Map(0, &range, &data)), "map depth SRV loads");
+    std::array<float, EDGE * EDGE> values;
+    std::memcpy(values.data(), data, BYTES);
+    readback->Unmap(0, &written);
+    for (UINT i = 0; i < values.size(); ++i) Check(Matches(values[i], i % EDGE, format), "actual depth SRV Load");
+  }
+
+  static void ReadTile(const renodx::addons::dlss5::scene_feed::dx12::DepthRead& read, DXGI_FORMAT view) {
+    using d3d12_test::Check;
+    const auto& samples = read.tiles;
+    const D3D12_RANGE range{0, samples.Size()}, written{0, 0};
+    void* data = nullptr;
+    Check(samples.view == view && samples.columns == 1 && samples.rows == 1
+          && SUCCEEDED(read.packet->depth_samples->Map(0, &range, &data)), "map plane-zero tile");
+    bool valid = true;
+    for (UINT y = 0; y < EDGE; ++y) {
+      const auto* row = static_cast<const uint8_t*>(data) + y * samples.layout.Footprint.RowPitch;
+      for (UINT x = 0; x < EDGE; ++x) {
+        float z;
+        valid &= ::scene_feed::census_policy::DepthOf(view, row + x * samples.TexelBytes(), z) && Matches(z, x, view);
+      }
+    }
+    read.packet->depth_samples->Unmap(0, &written);
+    Check(valid, "the copied plane samples match shader-visible depth across each row");
+  }
+};
 
 inline void Run(d3d12_test::Gpu& gpu) {
   namespace backend = renodx::addons::dlss5::temporal_backend;
@@ -109,9 +221,7 @@ inline void Run(d3d12_test::Gpu& gpu) {
   Check(runtime::InstallMixedPresentCopyHooks(producer.Get()) && runtime::RendererWritesCovered(producer.Get()),
         "depth snapshots require the native copy, clear and render pass observers");
   const auto source = camera::internal::NativeQueueIdentity(gpu.queue.Get());
-  const auto resource = reinterpret_cast<uintptr_t>(depth.Get());
   const auto displayed = reinterpret_cast<uintptr_t>(color.Get());
-  const auto generation = runtime::AdaptiveResourceGeneration(depth.Get());
   backend::StandaloneSourceFrame frame{.frontend = frontend->frontend,
       .application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color.Get())),
       .buffer_generation = frontend->generation, .application_attempt = 11,
@@ -126,7 +236,7 @@ inline void Run(d3d12_test::Gpu& gpu) {
   ComPtr<ID3D12GraphicsCommandList> flat_reader;
   ComPtr<ID3D12Resource> offscreen;
   const auto identify = +[](ID3D12Resource* target) -> uint64_t { return runtime::native_renderer::Texture(target).image; };
-  enum class Case { REVOKED, TRAILING, TOGGLED, SDK, FLAT, SCENE, ROTATE, COPY, REGION, PARTIAL, OVERWRITE };
+  enum class Case { REVOKED, TRAILING, TOGGLED, SDK, FLAT, SCENE, ROTATE, COPY, REGION, PARTIAL, OVERWRITE, FORMAT };
   const auto forward_color = [&](Case test) {
     auto* list = producer.Get();
     Check(runtime::PresentSourceUnpredicated(list), "native Reset establishes unpredicated color writes");
@@ -150,6 +260,10 @@ inline void Run(d3d12_test::Gpu& gpu) {
     runtime::Transition(list, color.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
   };
   const auto observe = [&](Case test, const std::weak_ptr<queue::GuideReadPacket>* retiring = nullptr) -> scene::FrameDepth {
+    const auto resource = reinterpret_cast<uintptr_t>(depth.Get());
+    const auto generation = runtime::AdaptiveResourceGeneration(depth.Get());
+    auto transition = barrier;
+    transition.Transition.pResource = depth.Get();
     const bool broken = test == Case::PARTIAL || test == Case::OVERWRITE;
     const bool transfer = test == Case::COPY || test == Case::REGION || broken;
     auto& observer = camera::observer;
@@ -208,9 +322,9 @@ inline void Run(d3d12_test::Gpu& gpu) {
       const runtime::InjectedCommandScope injected;
       const D3D12_RECT left{0, 0, 4, 8};
       if (test != Case::FLAT) producer->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, .5f, 0, 1, &left);
-      producer->ResourceBarrier(1, &barrier);
+      producer->ResourceBarrier(1, &transition);
     }
-    camera::NativeDepthBarriers(producer.Get(), 1, &barrier);
+    camera::NativeDepthBarriers(producer.Get(), 1, &transition);
     if (transfer) forward_color(test);
     if (test == Case::SDK) {
       runtime::PresentStream stream;
@@ -271,7 +385,7 @@ inline void Run(d3d12_test::Gpu& gpu) {
     if (test == Case::TOGGLED) discovery_gate::SetEnabled(true);
     gpu.queue->ExecuteCommandLists(test == Case::TRAILING ? 2 : 1, batch);
     if (test == Case::SDK) discovery_gate::SetEnabled(true);
-    const bool copied = test == Case::SCENE || test == Case::FLAT || test == Case::ROTATE || transfer;
+    const bool copied = test == Case::SCENE || test == Case::FLAT || test == Case::ROTATE || test == Case::FORMAT || transfer;
     Check(packet->forwarded_with_receipt.load() == (copied || test == Case::SDK),
           "Execute revalidates the recording, generation and batch tail while preserving SDK priority even when disabled");
     target.frame.sequence = frame.source_sequence;
@@ -658,6 +772,49 @@ inline void Run(d3d12_test::Gpu& gpu) {
     Check(lease.expired() != accepted, "only successful recordings own a replayable depth packet");
     reset();
     Check(SUCCEEDED(producer->Close()) && lease.expired(), "the recording retires after Reset and completion");
+  }
+  {
+    const PlaneProbe probe(gpu);
+    struct Format {
+      DXGI_FORMAT resource, dsv, copy, srv;
+    };
+    constexpr Format formats[] = {
+        {DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UNORM},
+        {DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UNORM},
+        {DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R24_UNORM_X8_TYPELESS},
+        {DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R24_UNORM_X8_TYPELESS},
+        {DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS},
+        {DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT}};
+    pool = std::make_shared<scene::DepthPool>();
+    for (const auto& format : formats) {
+      auto shape = desc;
+      shape.Format = format.resource;
+      const bool borrowable = shape.Format != format.dsv;
+      Check(scene::BorrowableDepth(shape, 8, 8) == borrowable, "only a typeless depth allocation is directly readable");
+      auto denied = shape;
+      denied.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+      Check(!scene::BorrowableDepth(denied, 8, 8), "the private copy cannot be replaced with a denied SRV");
+      depth.Reset();
+      Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shape,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&depth))), "format-specific depth allocation");
+      auto typed = view;
+      typed.Format = format.dsv;
+      gpu.device->CreateDepthStencilView(depth.Get(), &typed, dsv);
+      ++frame.application_attempt;
+      ++frame.source_sequence;
+      auto result = observe(Case::FORMAT);
+      auto* resolved = result.Resolve(gpu.queue.Get(), color.Get(), configuration, frame);
+      Check(resolved && resolved != depth.Get() && resolved->GetDesc().Format == format.copy,
+            "the observed producer delivered its private texture in the expected family");
+      PlaneProbe::ReadTile(result.read, format.srv);
+      probe.Load(resolved, format.srv);
+      if (borrowable) probe.Load(depth.Get(), format.srv);
+      const std::weak_ptr<queue::GuideReadPacket> lease = result.read.packet;
+      result = {};
+      reset();
+      Check(SUCCEEDED(producer->Close()) && lease.expired(), "release the packet before replacing its DSV");
+    }
+    std::cout << "PASS WARP+MOCK D3D12 D16 D24 D32S8 D32 depth plane SRV loads and content readback\n";
   }
   if (!had_copy_hooks && !had_source_hooks) {
     runtime::UnhookMixedPresentCopyHooks();

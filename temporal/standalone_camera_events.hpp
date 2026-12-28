@@ -314,7 +314,7 @@ inline constexpr GUID DEPTH_PIPELINE_TAG = {0xec29ae2a, 0xd053, 0x46b7, {0xab, 0
 
 inline std::optional<bool> DepthWriteDirection(std::span<const api::pipeline_subobject> parts, bool require_color = true) {
   const api::depth_stencil_desc* state = nullptr;
-  bool d32 = false, color = false, rgb = false, pixel_shader = false;
+  bool has_depth_format = false, color = false, rgb = false, pixel_shader = false;
   for (const auto& part : parts) {
     if (!part.data || part.count != 1) continue;
     using Type = api::pipeline_subobject_type;
@@ -326,7 +326,7 @@ inline std::optional<bool> DepthWriteDirection(std::span<const api::pipeline_sub
       }
       case Type::depth_stencil_state: state = static_cast<const api::depth_stencil_desc*>(part.data); break;
       case Type::depth_stencil_format:
-        d32 = scene_feed::dx12::FloatDepthView(static_cast<DXGI_FORMAT>(*static_cast<const api::format*>(part.data)));
+        has_depth_format = scene_feed::dx12::SceneDepthView(static_cast<DXGI_FORMAT>(*static_cast<const api::format*>(part.data)));
         break;
       case Type::render_target_formats: color = *static_cast<const api::format*>(part.data) != api::format::unknown; break;
       case Type::blend_state: rgb = (static_cast<const api::blend_desc*>(part.data)->render_target_write_mask[0] & 7) == 7; break;
@@ -336,7 +336,7 @@ inline std::optional<bool> DepthWriteDirection(std::span<const api::pipeline_sub
       default: break;
     }
   }
-  if (!d32 || !state || !state->depth_enable || !state->depth_write_mask
+  if (!has_depth_format || !state || !state->depth_enable || !state->depth_write_mask
       || (require_color && (!pixel_shader || !color || !rgb))) return {};
   switch (state->depth_func) {
     case api::compare_op::greater:
@@ -390,7 +390,7 @@ inline bool WholeDepthTarget(const D3D12_RESOURCE_DESC& depth, const D3D12_RESOU
                              | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER));
   };
   return whole(depth) && whole(color) && depth.Width == color.Width && depth.Height == color.Height
-         && scene_feed::dx12::FloatDepthCopy(depth.Format) != DXGI_FORMAT_UNKNOWN
+         && scene_feed::dx12::DepthSnapshotFormat(depth.Format) != DXGI_FORMAT_UNKNOWN
          && (depth.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && (color.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
 }
 
@@ -421,7 +421,7 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     if (dsv12.type == api::resource_view_type::texture_2d || dsv12.type == api::resource_view_type::texture_2d_array) {
       const auto slices = (dsv12.type == api::resource_view_type::texture_2d_array ? dsv12.texture.layer_count : 1u);
       if (dsv12.texture.level_count == 1 && slices && slices != UINT32_MAX
-          && scene_feed::dx12::FloatDepthView(static_cast<DXGI_FORMAT>(dsv12.format))) {
+          && scene_feed::dx12::SceneDepthView(static_cast<DXGI_FORMAT>(dsv12.format))) {
         subresource = DepthSubresource{.format = static_cast<uint32_t>(dsv12.format),
                                        .dimension = static_cast<uint32_t>(dsv12.type),
                                        .mip = dsv12.texture.first_level, .first_slice = dsv12.texture.first_layer,
@@ -473,8 +473,8 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
         layout = describe(dsv12.format, desc);
 #endif
         const auto view = static_cast<DXGI_FORMAT>(dsv12.format);
-        if (dsv12.type == api::resource_view_type::texture_2d && scene_feed::dx12::FloatDepthView(view)
-            && scene_feed::dx12::FloatDepthCopy(view) == scene_feed::dx12::FloatDepthCopy(desc.Format)
+        if (dsv12.type == api::resource_view_type::texture_2d && scene_feed::dx12::SceneDepthView(view)
+            && scene_feed::dx12::DepthSnapshotFormat(view) == scene_feed::dx12::DepthSnapshotFormat(desc.Format)
             && rtv.type == api::resource_view_type::texture_2d && WholeDepthTarget(desc, reinterpret_cast<ID3D12Resource*>(color)->GetDesc())) {
           width = static_cast<uint32_t>(desc.Width);
           height = desc.Height;

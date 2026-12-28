@@ -1678,21 +1678,25 @@ void TestD12DepthObserver() {
   state.depth_enable = true;
   state.depth_write_mask = true;
   state.depth_func = api::compare_op::greater_equal;
-  api::format d32 = api::format::d32_float, rgba = api::format::r8g8b8a8_unorm;
+  api::format depth_format = api::format::d32_float, rgba = api::format::r8g8b8a8_unorm;
   api::blend_desc blend;
   api::shader_desc shader{.code = &rgba, .code_size = sizeof(rgba)};
   const api::pipeline_subobject parts[] = {
       {api::pipeline_subobject_type::pixel_shader, 1, &shader},
       {api::pipeline_subobject_type::depth_stencil_state, 1, &state},
-      {api::pipeline_subobject_type::depth_stencil_format, 1, &d32},
+      {api::pipeline_subobject_type::depth_stencil_format, 1, &depth_format},
       {api::pipeline_subobject_type::render_target_formats, 1, &rgba},
       {api::pipeline_subobject_type::blend_state, 1, &blend}};
   Check(camera::internal::DepthWriteDirection(parts) == true, "D12 immutable PSO establishes reverse depth");
-  d32 = api::format::d32_float_s8_uint;
-  Check(camera::internal::DepthWriteDirection(parts) == true, "D32S8 is a float depth writer");
-  d32 = api::format::r32_float_x8_uint;
-  Check(!camera::internal::DepthWriteDirection(parts), "a depth shader view cannot identify a DSV writer");
-  d32 = api::format::d32_float;
+  for (const auto format : {api::format::d32_float_s8_uint, api::format::d24_unorm_s8_uint, api::format::d16_unorm}) {
+    depth_format = format;
+    Check(camera::internal::DepthWriteDirection(parts) == true, "typed DSV writers preserve the depth convention");
+  }
+  for (const auto format : {api::format::r32_float_x8_uint, api::format::r24_unorm_x8_uint, api::format::r16_unorm}) {
+    depth_format = format;
+    Check(!camera::internal::DepthWriteDirection(parts), "a depth shader view cannot identify a DSV writer");
+  }
+  depth_format = api::format::d32_float;
   Check(!camera::internal::DepthWriteDirection(std::span{parts}.subspan(1)), "D12 missing pixel shader excludes color provenance");
   Check(camera::internal::DepthWriteDirection(std::span{parts}.subspan(1), false) == true,
         "the depth-only prepass can establish a comparison direction without proving a color writer");
@@ -1713,13 +1717,16 @@ void TestD12DepthObserver() {
   Check(camera::internal::WholeDepthTarget(desc, color), "D12 singleton typeless allocation can have a D32 view");
   desc.Format = DXGI_FORMAT_D32_FLOAT;
   Check(camera::internal::WholeDepthTarget(desc, color), "D12 singleton D32 allocation accepted");
-  for (const auto format : {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32G8X24_TYPELESS}) {
+  for (const auto format : {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32G8X24_TYPELESS,
+                            DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24G8_TYPELESS,
+                            DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_TYPELESS}) {
     desc.Format = format;
-    Check(camera::internal::WholeDepthTarget(desc, color), "D32S8 typed and typeless allocations accepted");
+    Check(camera::internal::WholeDepthTarget(desc, color), "typed and typeless depth allocations accepted");
   }
-  for (const auto format : {DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_R24G8_TYPELESS}) {
+  for (const auto format : {DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+                            DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_FLOAT}) {
     desc.Format = format;
-    Check(!camera::internal::WholeDepthTarget(desc, color), "a view-only format or non-float plane cannot supply D32");
+    Check(!camera::internal::WholeDepthTarget(desc, color), "a shader view or color allocation cannot supply a DSV");
   }
   desc.Format = DXGI_FORMAT_D32_FLOAT;
   desc.SampleDesc.Count = 2;

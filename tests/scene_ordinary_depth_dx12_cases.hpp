@@ -100,18 +100,14 @@ struct Geometry {
       // The auxiliary render target does not change the first depth plane.
       pso.NumRenderTargets = 2;
       pso.RTVFormats[1] = DXGI_FORMAT_R16G16_FLOAT;
-      for (const auto format : {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT}) {
+      for (const auto format : {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D16_UNORM}) {
         pso.DSVFormat = format;
         ComPtr<ID3D12PipelineState> mrt;
         Check(SUCCEEDED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&mrt))), "ordinary MRT pipeline");
         camera::mrt::Register(mrt.Get(), pso);
         const auto binding = camera::mrt::Binding(mrt.Get());
-        if (format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
-          Check(binding && binding->reversed && binding->color == fixture::FORMAT && binding->auxiliary == pso.RTVFormats[1],
-                "MRT accepts the same float depth plane as the single-target path");
-        } else {
-          Check(!binding, "a packed UNORM depth plane cannot be read as float");
-        }
+        Check(binding && binding->reversed && binding->color == fixture::FORMAT && binding->auxiliary == pso.RTVFormats[1],
+              "MRT preserves the color pair and Z convention for float and UNORM depth views");
       }
     }
   }
