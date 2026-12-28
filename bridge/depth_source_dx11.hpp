@@ -278,6 +278,9 @@ struct Sample : Observation {
   // Window retains only Observation, never a game's native texture.
   Receipt receipt;
   SnapshotPlan plan;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  camera_vs::Tally::Evidence camera_evidence;
+#endif
   Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
   api::swapchain* chain = nullptr;
   api::command_list* context = nullptr;
@@ -763,6 +766,11 @@ class Observer {
       if (sample.receipt.resource && sample.texture && sample.Eligible()) {
         sample.plan.camera = camera.Pick(camera_draws_);
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      sample.camera_evidence = camera_draws_.evidence;
+      sample.camera_evidence.armed = true;
+      sample.camera_evidence.selected = static_cast<bool>(sample.plan.camera);
+#endif
       camera_draws_ = {};
     }
     return sample;

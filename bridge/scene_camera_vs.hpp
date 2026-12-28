@@ -34,6 +34,13 @@ struct Tally {
     Run current, longest;
     uint64_t retained = 0;
   };
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct Evidence {
+    bool armed = false, bound = false, readable = false, selected = false, from_saved = false;
+    uint32_t copied = 0, slot = 0, offset = 0;
+  };
+  mutable Evidence evidence;
+#endif
   std::array<Slot, kSlots> slots{};
   uint32_t width = 0, height = 0;
 };
@@ -99,6 +106,9 @@ class Observer {
       std::copy_n(src, run.count, saved.values.get());
       saved.run = run;
       slot.retained = run.written;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      tally->evidence.copied += run.count;
+#endif
     }
   }
 
@@ -211,11 +221,17 @@ class Observer {
     tally.height = height;
     for (std::size_t i = 0; i < slots_.size(); ++i) {
       const auto& s = slots_[i];
+#if defined(NR_NEXUS_DEV_CONTROL)
+      tally.evidence.bound |= s.buffer != nullptr;
+#endif
       if (!s.buffer || s.buffer->written <= store_->invalid_through) continue;
       const auto& b = *s.buffer;
       const auto first = (std::max)(s.first, b.first);
       const auto end = (std::min)(s.end, b.end);
       if (end < first + 16) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      tally.evidence.readable = true;
+#endif
       auto& slot = tally.slots[i];
       auto& run = slot.current;
       if (run.written != b.written || run.first != first - b.first || run.count != end - first) {
@@ -239,6 +255,11 @@ class Observer {
                                                 tally.width, tally.height, held.form);
         if (next.found && !next.turnOnly && (!policy::SquarePixels(held) || policy::SquarePixels(next))) {
           known_.camera = next;
+#if defined(NR_NEXUS_DEV_CONTROL)
+          tally.evidence.from_saved = best == &store_->retained[known_.slot].run;
+          tally.evidence.slot = known_.slot;
+          tally.evidence.offset = next.offset;
+#endif
           return Projection(next);
         }
       }
@@ -248,6 +269,9 @@ class Observer {
       uint32_t slot, count, draws;
     };
     std::array<Seen, kSlots * 4> seen;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    uint32_t from_saved = 0;
+#endif
     uint32_t n = 0;
     for (uint32_t slot = 0; slot < kSlots; ++slot) {
       const auto& saved = store_->retained[slot];
@@ -263,6 +287,9 @@ class Observer {
       search(ReadSlot(tally.slots[slot], best, &saved));
       // An overwritten non-camera must not hide an otherwise readable binding.
       if (n == before && best == &saved.run) search(ReadSlot(tally.slots[slot], best));
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (best == &saved.run) from_saved |= 1u << slot;
+#endif
     }
     const int choice = policy::ChooseSceneCamera(n, policy::SquarePixels(held),
         [&](uint32_t i) -> const auto& { return seen[i].camera; },
@@ -272,6 +299,11 @@ class Observer {
     if (choice < 0) return {};
     const auto& pick = seen[static_cast<uint32_t>(choice)];
     known_ = {pick.slot, pick.count, tally.width, tally.height, pick.camera};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    tally.evidence.from_saved = (from_saved & (1u << pick.slot)) != 0;
+    tally.evidence.slot = pick.slot;
+    tally.evidence.offset = pick.camera.offset;
+#endif
     return Projection(pick.camera);
   }
 };

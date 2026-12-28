@@ -480,6 +480,17 @@ void CheckCameraHandoff() {
     std::thread(render, overwrite).join();
     auto sample = stream.Begin();
     auto depth = owner.Take(stream.chain, sample, motion);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (dx::cpu_enabled && overwrite) {
+      const auto& frame = owner.trace->chains.at(stream.chain).current;
+      dx::dev::Interval report;
+      report.Add(frame);
+      Require(report.camera_armed && report.camera_bound && report.camera_readable && report.camera_copied
+                  && report.camera_bytes == sizeof(rows) && report.camera_selected && report.camera_saved
+                  && report.camera_borrowed && frame.counts.camera.slot == 1 && !frame.counts.camera.offset,
+              "DX10 telemetry identifies the selected overwritten VS range");
+    }
+#endif
     stream.End();
     Require(depth && depth.reversed && depth.texture.Get() == &stream.view.resource.texture,
             "worker-produced MSAA depth remains independent of camera availability");
@@ -795,6 +806,7 @@ int main() {
   CheckDiagnostics();
   dx::source_enabled = true;
   CheckThreadTrace();
+  CheckCameraHandoff();
   CheckImmediateHandoff();
   CheckSource(4, true);
   CheckRetirement();

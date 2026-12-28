@@ -287,6 +287,7 @@ struct Owner {
     if (trace && sample.claimed) {
       if (auto it = trace->chains.find(chain); it != trace->chains.end()) {
         it->second.current.counts.borrowed = static_cast<bool>(result);
+        it->second.current.counts.camera_borrowed = static_cast<bool>(result.camera);
         it->second.current.overlap = sealed_handoff && overlap;
       }
     }
