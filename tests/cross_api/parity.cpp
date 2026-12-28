@@ -445,6 +445,16 @@ void CheckSceneRestart() {
                .depth = {.texture = 10}, .scene = {.motion = 11, .jitter_known = 1, .camera_known = 1},
                .candidate = {.texture = 12}};
   box.frame.depth.camera.world_to_clip[15] = 1;
+  session.discover_requested = TRUE | bridge::Session::HUDLESS;
+  session.hudless[0] = 0x1234;
+  Check(!requests.Hudless(session, 0), "legacy zero marker leaves the optional session bytes unread");
+  session.PublishHudless(0, 27);
+  Check(requests.Hudless(session, 0) == 27 && !requests.Hudless(session, 1)
+            && !session.RequestedMotion() && session.RequestedDepth() == bridge::DepthDemand::NONE,
+        "an independent H request uses only the selected color slot");
+  session.PublishHudless(0, 0);
+  Check(!requests.Hudless(session, 0), "a missing layer does not repeat the previous surface");
+  session.PublishHudless(0, 27);
   auto pending = box.frame;
   pending.sequence = turn;
   box.Publish(Owner::POSTED);
@@ -452,8 +462,9 @@ void CheckSceneRestart() {
   Check(requests.Withdraw(session) && !session.RequestedScene(), "withdraw a live request");
   InterlockedExchange64(&session.source_sequence, static_cast<LONG64>(turn + 1));
   Check(!requests.Withdraw(session), "an idle poll cannot retire another frame");
-  session.discover_requested = 1;
+  session.discover_requested = TRUE | bridge::Session::HUDLESS;
   Check(box.Claim(Owner::POSTED, Owner::RECEIVER), "late fence still supplies its color");
+  Check(!requests.Hudless(session, 0), "a layer queued before OFF cannot enter a restarted request");
   auto selected = box.frame;
   requests.Filter(selected);
   requests.Filter(pending);

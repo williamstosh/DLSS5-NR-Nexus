@@ -307,6 +307,43 @@ inline DisplayStatus QualifyDisplay(ID3D11DeviceContext* context, uint64_t seque
 }
 
 // The graph owns the private depth until its next application frame.
+// A real game/SDK field, including one decoded at a temporal pass, wins.
+// The camera event is an independent source of motion, never an SR pass.
+inline bool CompleteUnity(ID3D11DeviceContext* context, const feed::discovery::DisplayProof& proof,
+                          std::optional<ue4::Fields>& fields) noexcept {
+  if (!context || !proof.unity_motion || (fields && fields->motion) || !scene_feed::Enabled()) return false;
+  const auto& frame = proof.frame;
+  if (fields && (fields->frame.epoch != frame.epoch || fields->frame.sequence != frame.sequence)) return false;
+  auto& graph = feed::discovery::window;
+  std::lock_guard lock(graph.mutex);
+  if (!graph.tracker || !graph.tracker->finished || graph.tracker->frame.sequence != frame.sequence
+      || graph.tracker->frame.epoch != frame.epoch || !graph.tracker->proof.unity_motion) return false;
+  auto* source = graph.tracker->unity.get();
+  if (!source || (fields && (fields->width != source->color.source.width
+                             || fields->height != source->color.source.height))) return false;
+  if (!source->audit) {
+    try {
+      source->audit = std::make_shared<feed::MotionAudit>();
+    } catch (...) {
+      return false;
+    }
+  }
+  feed::AuditedMotion sample;
+  if (!source->audit->ObserveScene(context, frame, *source, &sample)
+      || !sample.motion || !sample.coverage || sample.coverage_insufficient) return false;
+  if (!fields) {
+    fields.emplace();
+    fields->frame = frame;
+    fields->width = sample.width;
+    fields->height = sample.height;
+    fields->jitter_known = false;
+  }
+  fields->motion = std::move(sample.motion);
+  fields->coverage = std::move(sample.coverage);
+  fields->discovered_motion = true;
+  return true;
+}
+
 // Independent depth neither identifies a TAA pass nor grants a color write.
 inline bool CompleteDepth(ID3D11DeviceContext* context, const feed::discovery::DisplayProof& proof,
                           std::optional<ue4::Fields>& fields, feed::discovery::DepthProjection* projection = nullptr,

@@ -629,6 +629,42 @@ void Gpu(bool hardware, UINT vendor, bool debug) {
     Check(opened->GetCompletedValue() == serial, "fence completion");
     return gpu.ReadTexture(slot.transfer);
   };
+  {
+    namespace bridge = renodx::addons::dlss5::bridge;
+    bridge::Channel channel;
+    auto* address = MapViewOfFile(channel.mapping.get(), FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, sizeof(bridge::Session));
+    Check(address != nullptr, "map DX11 layer session");
+    channel.session.reset(::new (address) bridge::Session{});
+    channel.depth_recipient.store(GetCurrentProcess());
+    auto& route = channel.session->route;
+    route.api = bridge::Api::D3D11;
+    route.width = WIDTH;
+    route.height = HEIGHT;
+    route.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bridge::ScenePlaneExports layers;
+    std::array<uint32_t, WIDTH * HEIGHT> pixels{};
+    for (UINT i = 0; i < pixels.size(); ++i) pixels[i] = 0xff804000u + i;
+    const D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+        .Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+    const D3D11_SUBRESOURCE_DATA data{pixels.data(), WIDTH * 4, 0};
+    Slot slot;
+    Require(base->CreateTexture2D(&desc, &data, &slot.texture), "DX11 pre-UI source");
+    const auto publish = [&] { return layers.CopyHudless11(channel, 0, base.Get(), immediate.Get(), slot.texture.Get()); };
+    Check(!publish(), "no layer transport without a reader");
+    channel.session->discover_requested = TRUE | bridge::Session::HUDLESS;
+    const auto recipient = publish();
+    Check(recipient != 0, "publish DX11 pre-UI plane without motion or depth");
+    bridge::OwnedHandle imported(bridge::Inherited(recipient));
+    Require(gpu.device->OpenSharedHandle(imported.get(), IID_PPV_ARGS(&slot.opened)), "open DX11 pre-UI on DX12");
+    slot.transfer = gpu.CreateTextureTransfer(slot.opened.Get());
+    const auto delivered = read(slot);
+    Check(slot.opened->GetDesc().Format == route.format && delivered.size() == sizeof(pixels)
+              && !std::memcmp(delivered.data(), pixels.data(), sizeof(pixels)),
+          "BGRA sRGB storage survives the existing slot and ready fence");
+    channel.session->discover_requested = FALSE;
+    Check(!publish(), "withdrawn reader cannot publish a stale plane");
+  }
   for (const auto format : {DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R32_FLOAT}) {
     Quantization stats;
     std::array<Slot, SLOT_COUNT> slots;

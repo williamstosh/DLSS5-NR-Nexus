@@ -103,20 +103,35 @@ struct SceneDelivery {
 static_assert(offsetof(SceneDelivery, have_depth) + 7 == sizeof(SceneDelivery));
 static_assert(std::is_standard_layout_v<SceneDelivery> && offsetof(SceneDelivery, depth) == 0);
 
+// An optional extension to the carrier-local query. Older add-ons request
+// the original prefix. Older carriers decline the larger size.
+struct SceneDeliveryEx {
+  SceneDelivery scene;
+  ID3D12Resource* hudless = nullptr;
+  bool hudless_requested = false;
+  // The GPU detector submits independently from M/D. Keep both existing
+  // queue points until this slot is safe for the source to write again.
+  ID3D12Fence* completion = nullptr;
+  uint64_t value = 0;
+};
+static_assert(std::is_standard_layout_v<SceneDeliveryEx> && offsetof(SceneDeliveryEx, scene) == 0);
+
 using QueryDepthDelivery = DepthDelivery*(WINAPI*)(uint32_t, const DepthKey*) noexcept;
 
 #if defined(NR_NEXUS_CARRIER_HOST)
 class DepthScope {
  public:
   explicit DepthScope(DepthDelivery& view) noexcept : view_(view), previous_(std::exchange(current_, this)) {}
-  explicit DepthScope(SceneDelivery& scene) noexcept : DepthScope(scene.depth) { extended_ = true; }
+  explicit DepthScope(SceneDelivery& scene) noexcept : DepthScope(scene.depth) { size_ = sizeof(scene); }
+  explicit DepthScope(SceneDeliveryEx& extra) noexcept : DepthScope(extra.scene) { size_ = sizeof(extra); }
   ~DepthScope() { current_ = previous_; }
   DepthScope(const DepthScope&) = delete;
   DepthScope& operator=(const DepthScope&) = delete;
 
   static DepthDelivery* Find(const DepthKey& key, uint32_t size = sizeof(DepthDelivery)) noexcept {
     if (!current_ || current_->view_.key != key) return nullptr;
-    if (size == sizeof(DepthDelivery) || (current_->extended_ && size == sizeof(SceneDelivery))) return &current_->view_;
+    if (size == sizeof(DepthDelivery) || size == current_->size_
+        || (size == sizeof(SceneDelivery) && current_->size_ == sizeof(SceneDeliveryEx))) return &current_->view_;
     return nullptr;
   }
 
@@ -124,7 +139,7 @@ class DepthScope {
   static inline thread_local DepthScope* current_ = nullptr;
   DepthDelivery& view_;
   DepthScope* previous_;
-  bool extended_ = false;
+  uint32_t size_ = sizeof(DepthDelivery);
 };
 
 extern "C" __declspec(dllexport) DepthDelivery* WINAPI NexusQueryCarrierDepthV1(
@@ -134,9 +149,19 @@ extern "C" __declspec(dllexport) DepthDelivery* WINAPI NexusQueryCarrierDepthV1(
 static_assert(std::is_same_v<decltype(&NexusQueryCarrierDepthV1), QueryDepthDelivery>);
 #endif
 
-inline DepthDelivery* CurrentDepth(const DepthKey& key, SceneDelivery** scene = nullptr) noexcept {
+inline QueryDepthDelivery CarrierSceneQuery() noexcept {
   static const auto query = std::bit_cast<QueryDepthDelivery>(
       GetProcAddress(GetModuleHandleW(nullptr), "NexusQueryCarrierDepthV1"));
+  return query;
+}
+
+inline SceneDeliveryEx* CurrentSceneEx(const DepthKey& key) noexcept {
+  const auto query = CarrierSceneQuery();
+  return query ? reinterpret_cast<SceneDeliveryEx*>(query(sizeof(SceneDeliveryEx), &key)) : nullptr;
+}
+
+inline DepthDelivery* CurrentDepth(const DepthKey& key, SceneDelivery** scene = nullptr) noexcept {
+  const auto query = CarrierSceneQuery();
   if (scene) {
     auto* view = query ? query(sizeof(SceneDelivery), &key) : nullptr;
     *scene = reinterpret_cast<SceneDelivery*>(view);

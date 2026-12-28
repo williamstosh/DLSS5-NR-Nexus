@@ -37,6 +37,7 @@ struct ShaderFilter {
 struct Observation {
   Frame frame;
   uint64_t scene_generation = 0, camera_device = 0;
+  UnityRequest unity;
   PassObserver observer = nullptr;
   ShaderFilter filter;
   bool discover = false, tracing = false, reuse_views = false, discard = false;
@@ -80,10 +81,14 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   }
   const bool indirect = compute && !groups[2];
   if (indirect && !window.tracing) return false;
+  if (window.unity.layer && !window.observer) {
+    if (!compute) discovery::GeometryDraw(context);
+    return false;
+  }
 
   // A fullscreen triangle can write a DSV without a pixel shader or RTV.
   // Follow its depth binding even if no color pass can be described.
-  if (!compute && window.tracing && discovery::window.watch_depth.load(std::memory_order_relaxed)) {
+  if (!compute && window.tracing && (window.unity.owner || discovery::window.watch_depth.load(std::memory_order_relaxed))) {
     discovery::GeometryDraw(context, true);
   }
   Shader identity{};
@@ -277,6 +282,22 @@ inline void Reset(ID3D11DeviceContext* context = nullptr, reshade::api::command_
   if (detach) bridge::official_dx11::Detach(queue);
 }
 
+// Unity CameraEvent.AfterEverything. Keep the same state -> graph lock
+// order as FinishGraph. Off, a new owner or a late callback is a no-op.
+inline void UnityScene(uintptr_t owner, uint64_t base) noexcept {
+  if (!owner || !scene_feed::Enabled()) return;
+  const auto& state = internal::state;
+  std::lock_guard state_lock(internal::state.mutex);
+  const auto& current = state.current;
+  if (!state.context || current.unity.owner != owner || current.frame.sequence != base + 1
+      || !current.tracing || current.scene_generation != scene_feed::Generation()) return;
+  auto& graph = discovery::window;
+  std::lock_guard graph_lock(graph.mutex);
+  if (!graph.tracker || graph.active.load(std::memory_order_relaxed) != state.context) return;
+  graph.Flush();
+  graph.tracker->CaptureUnity(state.context);
+}
+
 // Seal before consumers read the current frame. OnPresent opens the next
 // interval only after the owner has resolved demand and higher-priority input.
 inline discovery::DisplayProof FinishGraph(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
@@ -300,7 +321,7 @@ inline discovery::DisplayProof FinishGraph(ID3D11DeviceContext* context, uint64_
 inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t width, uint32_t height,
                       bool observe, uint64_t epoch = 0, ID3D11Texture2D* displayed = nullptr, bool discover = false,
                       MotionFamily family = MotionFamily::eNone, bool discover_depth = false, uint64_t camera_device = 0,
-                      reshade::api::command_queue* queue = nullptr) {
+                      reshade::api::command_queue* queue = nullptr, UnityRequest unity = {}) {
   const auto generation = scene_feed::Generation();
   if (!scene_feed::Enabled() || context == nullptr || width == 0 || height == 0 || frame == UINT64_MAX
       || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
@@ -312,17 +333,17 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
   internal::active_context.store(nullptr, std::memory_order_release);
   internal::Observation next{.frame = {.sequence = frame + 1, .epoch = epoch, .width = width, .height = height,
                                        .family = observe && discover ? family : MotionFamily::eNone},
-                             .scene_generation = generation, .camera_device = camera_device,
+                             .scene_generation = generation, .camera_device = camera_device, .unity = unity,
                              .observer = (observe ? state.observer : nullptr), .filter = state.filter};
   const auto& previous = state.current.frame;
   const bool continuous = state.current.scene_generation == generation && context == state.context && previous.epoch == epoch
                           && previous.sequence == frame && previous.width == width && previous.height == height;
-  next.discover = next.observer && discover && displayed && epoch;
+  next.discover = ((next.observer && discover) || unity.owner) && displayed && epoch;
   if (next.discover || state.current.discover) {
     // A verified pass can stop discovery and drop its family hint without changing the source or its constant ranges.
     const bool same_graph = continuous && previous.family == next.frame.family;
     next.tracing = discovery::Advance(context, next.frame, displayed, next.discover, same_graph, &next.reuse_views,
-                                      discover_depth, camera_device);
+                                      discover_depth, camera_device, unity);
   }
   bool track_constants = next.observer != nullptr && next.filter.Restricted();
   bool keep_ranges = continuous && track_constants && state.current.observer == next.observer;
@@ -344,7 +365,7 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
   state.current = next;
   state.index = 0;
   state.context = context;
-  bool needed = next.observer != nullptr;
+  bool needed = next.observer != nullptr || (next.tracing && unity.owner);
   bool draws = next.tracing || (needed && !next.filter.compute_only);
 #if defined(NR_NEXUS_DEV_CONTROL)
   needed = needed || next.capture != 0;

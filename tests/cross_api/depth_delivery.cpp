@@ -140,6 +140,20 @@ int main() {
     Check(CurrentDepth(key, &scene) == &pair.depth && scene == &pair && scene->camera.world_to_clip[12] == .25
               && CurrentDepth(key) == &pair.depth, "camera extension and depth-only reader share the exact offer");
     Check(request(scene->depth, source) && !request(pair.depth, source), "one request across both ABI sizes");
+    Check(!CurrentSceneEx(key), "an older publisher never exposes unallocated fields");
+  }
+  {
+    SceneDeliveryEx extra{};
+    extra.scene.depth = offer;
+    extra.hudless = Token<ID3D12Resource>(5);
+    const DepthScope scope(extra);
+    SceneDelivery* scene = nullptr;
+    Check(CurrentSceneEx(key) == &extra && CurrentDepth(key) == &extra.scene.depth
+              && CurrentDepth(key, &scene) == &extra.scene.depth && scene == &extra.scene,
+          "all carrier query sizes borrow the same frame");
+    CurrentSceneEx(key)->hudless_requested = true;
+    Check(extra.hudless_requested && !scene->depth.requested && request(scene->depth, source),
+          "a layer reader leaves the guide reader independent");
   }
   auto view = offer;
   {

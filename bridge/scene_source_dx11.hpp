@@ -8,6 +8,7 @@
 
 #include "../sr/scene_dx11.hpp"
 #include "../temporal/scene_feed_dx11.hpp"
+#include "../temporal/scene_engine_runtime.hpp"
 
 namespace renodx::addons::dlss5::bridge::scene11 {
 
@@ -82,6 +83,7 @@ class Interval {
 
  public:
   feed::discovery::DepthProjection projection;
+  feed::ComPtr<ID3D11Texture2D> before_ui;
   std::optional<scene_feed::engine::Result> recognized;
 #if defined(NR_NEXUS_DEV_CONTROL)
   struct Trace {
@@ -110,12 +112,14 @@ class Interval {
   // field reports discovered_motion. Depth is already near-one R32F.
   std::optional<Fields> Take(ID3D11Texture2D* displayed, HWND window, uint64_t generation,
                              uint64_t sequence, bool need_motion, bool need_depth, bool need_camera = false,
-                             bool relearn_camera = false, ID3D11Texture2D* available = nullptr) noexcept {
+                             bool relearn_camera = false, ID3D11Texture2D* available = nullptr,
+                             bool want_layer = false) noexcept {
     auto* context = std::exchange(context_, nullptr);
     if (!context) return {};
     auto& state = internal::selected;
     std::lock_guard lock(state.mutex);
-    if ((!need_motion && !need_depth) || !displayed || !generation || !sequence || !scene_feed::Enabled()) {
+    const bool inputs = need_motion || need_depth;
+    if ((!inputs && !want_layer) || !displayed || !generation || !sequence || !scene_feed::Enabled()) {
       state.Clear();
       return {};
     }
@@ -131,6 +135,7 @@ class Interval {
     bool discover_depth = need_depth;
     if (state.output) {
       const auto proof = feed::FinishGraph(context, sequence, generation, desc.Width, desc.Height, displayed, available);
+      if (want_layer) before_ui = proof.before_ui;
       const auto display = scene::QualifyDisplay(context, sequence, generation, output, proof);
       if (display == scene::DisplayStatus::READY) {
         bool continuous = false;
@@ -141,6 +146,7 @@ class Interval {
           fields->coverage.Reset();
         }
       }
+      if (need_motion && display != scene::DisplayStatus::UNRELATED) scene::CompleteUnity(context, proof, fields);
       // An independent D needs a fresh capture next frame. Decide before
       // completion so it cannot turn its own observation off.
       discover_depth = need_depth && (!fields || !fields->depth);
@@ -164,12 +170,16 @@ class Interval {
     recognized = engine;
     // Known permutations can supply the fields without a graph. A missing
     // depth can also come from the displayed DSV without a temporal pass.
-    scene::OnPresent(context, sequence, generation, true, false, nullptr, nullptr, output, 0, false, nullptr,
+    feed::UnityRequest unity;
+    if (engine.id == scene_feed::engine::Id::UNITY && scene_feed::engine::Applied(window).scene) {
+      unity = {output.swapchain, need_motion, want_layer};
+    }
+    scene::OnPresent(context, sequence, generation, inputs, false, nullptr, nullptr, output, 0, false, nullptr,
                      engine, need_motion);
     const bool discover = !fields || fields->layout || !fields->shader_generation || discover_depth;
-    feed::OnPresent(context, sequence, desc.Width, desc.Height, true, generation, displayed, discover,
+    feed::OnPresent(context, sequence, desc.Width, desc.Height, inputs, generation, displayed, discover,
                     discover ? engine.VerifiedFamily() : feed::MotionFamily::eNone, discover_depth,
-                    need_camera && discover_depth && (!fields || !fields->motion) ? output.device : 0);
+                    need_camera && discover_depth && (!fields || !fields->motion) ? output.device : 0, nullptr, unity);
     return fields;
   }
 };

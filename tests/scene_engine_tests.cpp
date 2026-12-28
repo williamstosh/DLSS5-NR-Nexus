@@ -134,6 +134,18 @@ int main() try {
   ++frame.sequence;
   Check(!lease.Update(frame, true, true), "a failed trial does not restart each Present");
   frame.automatic = frame.delivered = true;
+  namespace policy = ::scene_feed::live_policy;
+  using Event = policy::SceneEventStep;
+  engine::internal::SceneEvent event;
+  Check(event.Plan(true, false, 1, 0, 0) == Event::eNothing, "hold a Unity event while the game loads");
+  Check(event.Plan(true, false, 3000, 3000, 0) == Event::eOn, "ask the main camera after steady presents");
+  event.Asked(true);
+  Check(event.Plan(true, false, 6000, 6000, 1) == Event::eNothing, "a live event keeps its existing buffer");
+  Check(event.Plan(true, false, 8100, 8100, 1) == Event::eOn, "reattach after the camera changes");
+  event.Asked(true);
+  Check(event.Plan(false, false, 8101, 0, 1) == Event::eOff, "withdraw even during a hitch");
+  event.Asked(false);
+  Check(event.Plan(false, false, 8102, 0, 1) == Event::eNothing, "no repeated detach");
   Check(frame.NeedsUnityVectors(), "an active Unity pass keeps its vector producer");
   for (uint32_t n = 0; n < lease.hold.kTaken; ++n) {
     ++frame.sequence;

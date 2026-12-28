@@ -79,43 +79,13 @@ class DirectWriter {
   bool queried_ = false;
 };
 
-struct DepthImport {
-  ComPtr<ID3D12Resource> image;
-  std::array<ComPtr<ID3D12Resource>, MOTION_FORMATS.size()> motion;
+struct SlotRead {
   ComPtr<ID3D12Fence> reader;
   uint64_t point = 0;
   bool armed = false;
 
-  bool Open(ID3D12Device* device, const Route& route, const auto& frame, ComPtr<ID3D12Resource>& texture,
-            DepthImportPlan& plan, uint32_t index, uint64_t now, const auto& probe, const auto& report) noexcept {
-    const auto open = [&]() -> DepthImportResult {
-      ComPtr<ID3D12Resource> opened;
-      const auto hr = device->OpenSharedHandle(Inherited(frame.texture), IID_PPV_ARGS(&opened));
-      if (FAILED(hr)) return {hr, "open"};
-      const auto desc = opened->GetDesc();
-      constexpr auto forbidden = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE
-          | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-      if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != frame.format
-          || desc.Width != route.width || desc.Height != route.height || desc.MipLevels != 1
-          || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality
-          || (desc.Flags & forbidden)) return {E_INVALIDARG, "description"};
-      texture = std::move(opened);
-      return {};
-    };
-    return plan.Offer(index, frame, point != 0, now, probe, open, report);
-  }
-
-  void Offer(ID3D12Device* device, const Route& route, const DepthFrame& frame, SceneDelivery& scene,
-             DepthImportPlan& plan, uint32_t index, uint64_t now, const auto& probe, const auto& report) noexcept {
-    if (!ValidDepth(route, frame, scene.fields.has_depth)) return;
-    auto& view = scene.depth;
-    if (!Open(device, route, frame, image, plan, index, now, probe, report)) return;
-    view.image = image.Get();
-    view.history = {frame.resource_generation, frame.format, frame.reversed, frame.before_clear};
-  }
-
-  // Only a missing or failed guide submission receipt needs a separate queue point.
-  void Submitted(DepthDelivery& view) noexcept {
+  // Only a missing or failed submission receipt needs a separate queue point.
+  void Submitted(auto& view) noexcept {
     if (!view.value) return;
     point = view.value;
     reader.Attach(std::exchange(view.completion, nullptr));
@@ -143,6 +113,45 @@ struct DepthImport {
     point = 0;
     reader.Reset();
     return true;
+  }
+};
+
+struct DepthImport {
+  ComPtr<ID3D12Resource> image;
+  std::array<ComPtr<ID3D12Resource>, MOTION_FORMATS.size()> motion;
+  ComPtr<ID3D12Resource> hudless;
+  SlotRead guides, layer;
+
+  bool Open(ID3D12Device* device, const Route& route, const auto& frame, ComPtr<ID3D12Resource>& texture,
+            DepthImportPlan& plan, uint32_t index, uint64_t now, const auto& probe, const auto& report) noexcept {
+    const auto open = [&]() -> DepthImportResult {
+      ComPtr<ID3D12Resource> opened;
+      const auto hr = device->OpenSharedHandle(Inherited(frame.texture), IID_PPV_ARGS(&opened));
+      if (FAILED(hr)) return {hr, "open"};
+      const auto desc = opened->GetDesc();
+      constexpr auto forbidden = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE
+          | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+      if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != frame.format
+          || desc.Width != route.width || desc.Height != route.height || desc.MipLevels != 1
+          || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality
+          || (desc.Flags & forbidden)) return {E_INVALIDARG, "description"};
+      texture = std::move(opened);
+      return {};
+    };
+    return plan.Offer(index, frame, guides.point || layer.point, now, probe, open, report);
+  }
+
+  void Offer(ID3D12Device* device, const Route& route, const DepthFrame& frame, SceneDelivery& scene,
+             DepthImportPlan& plan, uint32_t index, uint64_t now, const auto& probe, const auto& report) noexcept {
+    if (!ValidDepth(route, frame, scene.fields.has_depth)) return;
+    auto& view = scene.depth;
+    if (!Open(device, route, frame, image, plan, index, now, probe, report)) return;
+    view.image = image.Get();
+    view.history = {frame.resource_generation, frame.format, frame.reversed, frame.before_clear};
+  }
+
+  bool Collect(ID3D12Device* device, ID3D12CommandQueue* queue, HANDLE progress) noexcept {
+    return guides.Collect(device, queue, progress) && layer.Collect(device, queue, progress);
   }
 };
 
@@ -340,7 +349,7 @@ int Run(Session* session) {
   const auto host = GetModuleHandleW(L"dxgi.dll");
   if (!addon || !host || !GetProcAddress(host, "ReShadeRegisterAddon")) return fail(Status::HOST_MISSING, E_NOINTERFACE);
   SceneRequestWindow scene_requests;
-  DepthImportPlan depth_plan;
+  DepthImportPlan depth_plan, hudless_plan;
   std::array<DepthImportPlan, MOTION_FORMATS.size()> motion_plans;
   constexpr auto DECODED_PLANE = MotionFormatIndex(DXGI_FORMAT_R16G16_FLOAT);
   const auto depth_support = [&](DXGI_FORMAT format) -> HRESULT {
@@ -356,7 +365,7 @@ int Run(Session* session) {
     char text[224]{};
     std::snprintf(text, sizeof(text), "NR-BRIDGE %s_import generation=%llu sequence=%llu slot=%d "
         "format=%u stage=%s hr=%08lx demand=%ld retry_ms=%u",
-        MotionFormat(format) ? "motion" : "depth", route.generation, identity.sequence,
+        MotionFormat(format) ? "motion" : format == route.format ? "hudless" : "depth", route.generation, identity.sequence,
         index == SLOT_COUNT ? -1 : static_cast<int>(index), static_cast<UINT>(format), failure.stage,
         static_cast<unsigned long>(failure.hr), static_cast<LONG>(next), delay);
     using Log = void (*)(void*, int, const char*);
@@ -804,10 +813,11 @@ int Run(Session* session) {
       return result;
     };
     if (SceneChannel(route) && !redraw) {
-      SceneDelivery scene{.depth = {
-          .key = {identity.generation, identity.sequence, identity.display_epoch},
-          .application = chain.Get(), .application_color = copy.back_buffer.Get(),
-          .queue = queue.Get(), .device = device.Get(), .width = route.width, .height = route.height}};
+      SceneDeliveryEx extra{};
+      auto& scene = extra.scene;
+      scene.depth = {.key = {identity.generation, identity.sequence, identity.display_epoch},
+                     .application = chain.Get(), .application_color = copy.back_buffer.Get(),
+                     .queue = queue.Get(), .device = device.Get(), .width = route.width, .height = route.height};
       if (ActiveSceneRegion(route, frame.scene)) scene.fields = frame.scene;
       auto& view = scene.depth;
       // A queued image may predate a hot disable or a failed import.
@@ -832,11 +842,24 @@ int Run(Session* session) {
           scene.motion = input.depth.motion[DECODED_PLANE].Get();
         }
       }
+      if (!editing && route.api == Api::D3D11) {
+        const auto handle = scene_requests.Hudless(*session, selected);
+        struct ColorPlane {
+          uint64_t texture;
+          DXGI_FORMAT format;
+        };
+        if (ValidSceneHandle(route, handle)
+            && input.depth.Open(device.Get(), route, ColorPlane{handle, route.format}, input.depth.hudless,
+                                hudless_plan, selected, now, depth_support, depth_report)) {
+          extra.hudless = input.depth.hudless.Get();
+        }
+      }
       hr = direct_writer.Submit(addon, chain.Get(), identity, [&] {
-        const DepthScope scope(scene);
+        const DepthScope scope(extra);
         return present();
       });
-      input.depth.Submitted(view);
+      input.depth.guides.Submitted(view);
+      input.depth.layer.Submitted(extra);
       const auto demand = depth_plan.Demand(view.requested && scene.need_depth, now, depth_support, depth_report);
       const bool motion = scene.motion_requested && (route.api == Api::D3D11
           ? motion_plans[DECODED_PLANE].MotionDemand(now, depth_support, depth_report)
@@ -846,7 +869,9 @@ int Run(Session* session) {
       // The source reads the common request before its field requests. Stop
       // publishing first on exit, and expose a new request only when complete.
       const bool screen = scene.screen.Ratio() != 0;
-      const bool discover = motion || demand != DepthDemand::NONE || screen;
+      const bool hudless = extra.hudless_requested && route.api == Api::D3D11
+          && hudless_plan.MotionDemand(now, depth_support, depth_report, route.format);
+      const bool discover = motion || demand != DepthDemand::NONE || screen || hudless;
       if (!discover && scene_requests.Withdraw(*session)) audit.Discontinuity();
       InterlockedExchange(&session->motion_requested, motion);
       InterlockedExchange(&session->camera_requested, scene.camera_requested && demand != DepthDemand::NONE);
@@ -855,7 +880,7 @@ int Run(Session* session) {
         const bool move = route.api == Api::VULKAN && demand != DepthDemand::NONE && scene.raster_requested;
         if (screen) InterlockedExchange64(&session->screen_request, scene.screen.Pack());
         InterlockedExchange(&session->discover_requested, TRUE | (move ? Session::MOVE_VIEWPORT : 0)
-                            | (screen ? Session::SCREEN : 0));
+                            | (screen ? Session::SCREEN : 0) | (hudless ? Session::HUDLESS : 0));
       }
     } else {
       hr = direct_writer.Submit(addon, chain.Get(), identity, present);

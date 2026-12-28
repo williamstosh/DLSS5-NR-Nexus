@@ -566,7 +566,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               output->depth_transfer.Failed(channel.session->route.generation);
             }
             return frame;
-          }, {}, [&](bridge::SceneProjection& projection) { output->ReadCamera11(immediate, &projection); });
+          }, {}, [&](bridge::SceneProjection& projection) { output->ReadCamera11(immediate, &projection); },
+          scene_interval.before_ui.Get());
     };
     const auto buffer = chain->get_current_back_buffer();
     const char* name = nullptr;
@@ -681,7 +682,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         const auto fields = scene_interval.Take(displayed, window, state ? state->route.generation : 0,
             sink.CurrentSequence(), discover && sink.RequestedMotion(),
             discover && sink.RequestedDepth() != bridge::DepthDemand::NONE,
-            sink.RequestedCamera(), output->relearn_camera, candidate.texture.Get());
+            sink.RequestedCamera(), output->relearn_camera, candidate.texture.Get(), sink.RequestedHudless());
         output->relearn_camera = false;
         accepted = submit_current(immediate, displayed, candidate, source_depth_dx11, fields ? &*fields : nullptr);
         if (!accepted) output->camera11 = {};
@@ -809,6 +810,9 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
     ++output->attempts;
     const auto* page = sink.State();
     engine::ScreenFrame screen{.owner = reinterpret_cast<uintptr_t>(chain), .window = window};
+    if (api == api::device_api::d3d11 && sink.RequestedScene() && scene_interval.recognized) {
+      screen.scene = &bridge::scene11::feed::UnityScene;
+    }
     sink.UpdateScreen(screen, scene_interval.recognized);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (api == api::device_api::d3d9 && page) {

@@ -1948,7 +1948,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     bool unity_taa12 = false;
     const auto update_engine = [&](scene_feed::engine::ScreenFrame screen, const scene_feed::engine::Result& engine) {
       screen.owner = reinterpret_cast<uintptr_t>(swapchain);
-      if ((!screen.sr && !screen.vectors) || !scene_feed::Enabled() || scene_feed::Generation() != discovery_generation) {
+      if ((!screen.sr && !screen.vectors && !screen.scene) || !scene_feed::Enabled() || scene_feed::Generation() != discovery_generation) {
         if (std::exchange(stream.screen_owned, false)) scene_feed::engine::Release(screen.owner);
         stream.screen_unity12 = false;
         stream.scene_vertical_focal = 0.f;
@@ -2014,6 +2014,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         bool discover = false;
         bool discover_depth = false;
         bool discover_camera = false;
+        scene_feed::dx11::UnityRequest unity;
         auto motion_family = scene_feed::engine::Family::eNone;
         if (interested || stream.scene_observing || capture) {
           auto* context = reinterpret_cast<ID3D11DeviceContext*>(queue->get_native());
@@ -2073,6 +2074,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,
                   application->region.width, application->region.height, reinterpret_cast<ID3D11Texture2D*>(color.handle));
               if (competing) proof.confirmed = false;
+              else if (!before_ui && stream.discovered_layers) before_ui = proof.before_ui;
               stream.scene_render.game_taa = proof.confirmed;
               const auto display = sr::scene_dx11::QualifyDisplay(
                   context, stream.application_sequence, output.generation, output, proof);
@@ -2081,6 +2083,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               auto fields = display == sr::scene_dx11::DisplayStatus::READY
                   ? sr::scene_dx11::Read(context, stream.application_sequence, output.generation, &committed, &continuous)
                   : std::nullopt;
+              if (!competing && need_motion && display != sr::scene_dx11::DisplayStatus::UNRELATED
+                  && sr::scene_dx11::CompleteUnity(context, proof, fields)) continuous = true;
               if (discover_depth && display != sr::scene_dx11::DisplayStatus::UNRELATED) {
                 bool reconstructed = false;
                 sr::scene_dx11::CompleteDepth(context, proof, fields, nullptr, false, false,
@@ -2131,7 +2135,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             const bool pass_size = fields && fields->shader_generation;
             update_engine({.width = pass_size ? fields->width : 0, .height = pass_size ? fields->height : 0,
                            .output_width = application->region.width, .output_height = application->region.height,
-                           .vectors = inspect && need_motion, .sr = takeover, .delivered = stream.dx11_sr_delivered}, engine);
+                           .vectors = inspect && need_motion, .sr = takeover, .delivered = stream.dx11_sr_delivered,
+                           .scene = inspect ? &scene_feed::dx11::UnityScene : nullptr}, engine);
+            if (inspect && stream.screen_owned && engine.id == scene_feed::engine::Id::UNITY
+                && scene_feed::engine::Applied(static_cast<HWND>(swapchain->get_hwnd())).scene) {
+              unity = {reinterpret_cast<uintptr_t>(swapchain), need_motion, !!stream.discovered_layers};
+            }
             stream.scene_observing = inspect;
             // A standalone depth winner has no verified temporal permutation.
             discover = inspect && (!stream.scene_fields || stream.scene_fields->layout || !stream.scene_fields->shader_generation);
@@ -2149,7 +2158,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             scene_feed::dx11::OnPresent(context, stream.application_sequence, application->region.width,
                                         application->region.height, stream.scene_observing, output.generation,
                                         reinterpret_cast<ID3D11Texture2D*>(color.handle), discover, motion_family, discover_depth,
-                                        discover_camera ? output.device : 0, queue);
+                                        discover_camera ? output.device : 0, queue, unity);
           } else {
             scene_feed::dx11::Reset(context, queue);
           }
@@ -3210,7 +3219,8 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
   const auto& native = stream.native_input;
   if (!independent || !scene_feed::Enabled() || !stream.temporal_fg_owner || WriterUsesColorOnly(stream.temporal_fg_ui)
       || !stream.temporal_frontend || stream.temporal_frontend != standalone_xefg_frontend.load(std::memory_order_acquire)
-      || stream.temporal_video_input.width || stream.temporal_hdr_output || stream.temporal_media_source.associated) {
+      || (stream.temporal_video_input.width && video::OutputRequested())
+      || stream.temporal_hdr_output || stream.temporal_media_source.associated) {
     layers.reset();
     return;
   }
@@ -3228,22 +3238,44 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
   if (layers && (layers->generation != scene_feed::Generation() || (layers->work.queue && layers->work.queue.Get() != commands))) {
     layers.reset();
   }
+  // A Carrier renders a completed game image. Its own draws cannot
+  // reveal where the source game started to composite the interface.
+  const bool carrier = bridge::IsCarrierProcess();
   if (!layers) {
     layers = std::make_unique<scene_layers::Stream>();
-    layers->Watch(chain);
+    if (!carrier) layers->Watch(chain);
   }
-  auto copy = layers->Take(buffer);
+  auto copy = carrier ? scene_layers::Snapshot{} : layers->Take(buffer);
   const auto owner = ordinary_present_attempts.find(chain);
   if (!stream.temporal_source_new || stream.temporal_source_pending || !sequence
       || owner == ordinary_present_attempts.end() || !owner->second.pre_effects_full_color) return;
   layers->images = {};
-  if (!copy) {
+  bridge::SceneDeliveryEx* extra = nullptr;
+  if (carrier) {
+    const auto source = bridge::ReadSourceIdentity();
+    if (!source || source->editing || source->redraw) return;
+    extra = bridge::CurrentSceneEx({source->generation, source->sequence, source->display_epoch});
+    if (!extra || !renodx::utils::directx::SameNativeObject(extra->scene.depth.application_color, color)
+        || !renodx::utils::directx::SameNativeObject(extra->scene.depth.queue, commands)) return;
+    extra->hudless_requested = true;
+  }
+  if (!copy && (!extra || !extra->hudless)) {
     if (layers->detector && layers->work.fence) layers->detector->Retire(layers->work.fence->GetCompletedValue(), sequence);
     return;
   }
   queue->flush_immediate_command_list();
   fg::xefg::WithOrdinaryPresentCommit(owner->second.event_access, [&] {
-    return layers->Record(commands, color, copy, epoch, sequence);
+    if (!layers->Record(commands, color, copy, epoch, sequence, extra ? extra->hudless : nullptr)) return false;
+    if (extra) {
+      // Record submitted the read even if it could not signal its tail.
+      // Let the same slot recovery cover that case, including training frames.
+      const auto& work = layers->work;
+      extra->value = UINT64_MAX;
+      if (work.signaled == work.submitted && SUCCEEDED(work.fence.CopyTo(&extra->completion))) {
+        extra->value = work.submitted;
+      }
+    }
+    return true;
   });
 }
 
@@ -5321,9 +5353,11 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     const auto& standalone = state.standalone_guides;
     const auto& input = state.native_input;
     const bool converted = input.Matches(actual_owner, frame->source_epoch, frame->source_sequence);
-    // The game's SDR layers no longer match a transformed complete frame,
-    // even at 1:1 or with the same 10-bit format. Keep motion and depth.
-    if (!raster.width && !state.temporal_hdr_output) {
+    // An attached but disabled video output copies an equal-size image
+    // verbatim. A resize, active color filter or HDR changes its domain.
+    const bool unchanged = !raster.width
+        || (!video::OutputRequested() && raster.width == color.Width && raster.height == color.Height);
+    if (unchanged && !state.temporal_hdr_output) {
       // A mismatched optional layer would invalidate the complete SDK
       // submission, including an otherwise valid native motion/depth pair.
       const auto use = [&](const native_fg_input::Image& image, auto* resource) {

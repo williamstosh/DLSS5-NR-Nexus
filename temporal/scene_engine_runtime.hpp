@@ -21,6 +21,9 @@ struct ScreenFrame {
   uint32_t ratio = 0;  // Basis points. Zero leaves the engine's choice alone.
   bool automatic = false, vectors = false, sr = false, delivered = false;
   bool d3d12 = false, independent = false;
+  // The Unity render callback has no arguments. Identify the application
+  // interval which armed it, even when several outputs share one device.
+  void (*scene)(uintptr_t owner, uint64_t sequence) noexcept = nullptr;
 
   // A vector supplied by the camera we asked for is still a consumer of
   // that request. In particular a successful temporal pass is not a release.
@@ -67,11 +70,40 @@ struct UnrealRatio {
   }
 };
 
+// MFG Unlocker live.cpp, SceneEventLocked (Michael Robles, MIT).
+// The same Unity message can request a display size and the event.
+struct SceneEvent {
+  using Policy = ::scene_feed::live_policy::SceneEventInputs;
+  Policy input;
+  uint64_t seen = 0, at_ask = 0;
+
+  auto Plan(bool wanted, bool busy, uint64_t now, uint64_t steady, uint64_t events) noexcept {
+    if (events != seen) {
+      seen = events;
+      input.lastEventMs = now;
+    }
+    input.wanted = wanted;
+    input.busy = busy;
+    input.nowMs = now;
+    input.steadyMs = steady;
+    return ::scene_feed::live_policy::PlanSceneEvent(input);
+  }
+
+  void Asked(bool on) noexcept {
+    if (!on) input.waitMs = ::scene_feed::live_policy::kSceneAskMs;
+    else if (input.asked) input.waitMs = ::scene_feed::live_policy::NextSceneWait(input.waitMs, seen != at_ask);
+    input.asked = on;
+    input.lastAskMs = input.nowMs;
+    at_ask = seen;
+  }
+};
+
 }  // namespace internal
 
 struct ScreenState {
   Family family = Family::eNone;
   bool scaled = false, jitter = false, bias = false;
+  bool scene = false;
   float vertical_focal = 0.f;  // A perspective lens, not a frame transform.
 };
 

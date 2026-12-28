@@ -58,7 +58,7 @@ class Producer {
   scene_feed::engine::Cache motion_engine_;
   uintptr_t screen_owner_ = 0;
   bool screen_checked_ = false;
-  ScenePlaneExports normalized_;
+  ScenePlaneExports normalized_, hudless_;
   // Each format is allocated lazily, only when selected by the source.
   std::array<ScenePlaneExports, MOTION_FORMATS.size()> motion_planes_;
   ComPtr<ID3D11Device5> device11_;
@@ -83,6 +83,7 @@ class Producer {
     depth11_.reset();
     motion_engine_.Reset();
     normalized_ = {};
+    hudless_ = {};
     motion_planes_ = {};
     exports_ = {};
     resolved_.Reset();
@@ -227,7 +228,8 @@ class Producer {
   }
 
   bool Post(const CaptureSlot& target, int64_t source_qpc, const DepthFrame& depth = {},
-            uint64_t depth_sequence = 0, const SceneFrame& scene = {}, const MotionCandidate& candidate = {}) {
+            uint64_t depth_sequence = 0, const SceneFrame& scene = {}, const MotionCandidate& candidate = {},
+            uint64_t hudless = 0) {
     if (!channel_ || target.generation != route_.generation || target.index >= SLOT_COUNT) return false;
     auto& session = *channel_->session;
     auto& box = session.slots[target.index];
@@ -270,6 +272,7 @@ class Producer {
     frame.ready_value = target.value;
     frame.submitted_qpc = Counter();
     box.frame = frame;
+    session.PublishHudless(target.index, source_qpc ? 0 : hudless);
     box.Publish(Owner::POSTED);
     InterlockedIncrement(&session.submitted);
     InterlockedExchange(&session.source_us, static_cast<LONG>(
@@ -314,7 +317,7 @@ class Producer {
     const auto screen = session->RequestedScreen();
     frame.vectors = session->RequestedMotion();
     frame.sr = screen.Ratio() != 0;
-    if (!frame.vectors && !frame.sr) {
+    if (!frame.vectors && !frame.sr && !frame.scene) {
       // Also end a lease carried across ResizeBuffers before our first
       // successful request in the new session.
       if (screen_owner_ || !screen_checked_) scene_feed::engine::Present(frame);
@@ -383,6 +386,9 @@ class Producer {
   bool RequestedScene() const noexcept {
     return channel_ && channel_->session->RequestedScene();
   }
+  bool RequestedHudless() const noexcept {
+    return channel_ && channel_->session->RequestedHudless();
+  }
   bool RequestedCamera() const noexcept {
     return channel_ && channel_->session->RequestedCamera();
   }
@@ -425,7 +431,8 @@ class Producer {
 
   template <class WriteDepth = std::nullptr_t, class ReadCamera = std::nullptr_t>
   bool Submit11(ID3D11DeviceContext* immediate, ID3D11Texture2D* color, int64_t source_qpc = 0,
-                WriteDepth write_depth = nullptr, DepthTicket delayed_depth = {}, ReadCamera read_camera = nullptr) {
+                WriteDepth write_depth = nullptr, DepthTicket delayed_depth = {}, ReadCamera read_camera = nullptr,
+                ID3D11Texture2D* before_ui = nullptr) {
     if (!immediate || !color || immediate->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
     D3D11_TEXTURE2D_DESC desc{};
     color->GetDesc(&desc);
@@ -477,6 +484,9 @@ class Producer {
         depth = write_depth(depth11_, *channel_, target.index, device.Get(), demand, scene);
       }
     }
+    // One producer, one acquired color slot, one signal for every field.
+    const auto hudless = before_ui && !source_qpc
+        ? hudless_.CopyHudless11(*channel_, target.index, device.Get(), immediate, before_ui) : 0;
     if (condition) immediate->SetPredication(condition.Get(), expected);
     if (FAILED(hr = commands->Signal(slot.ready11.Get(), target.value))) return Failed(hr);
     immediate->Flush();
@@ -484,7 +494,7 @@ class Producer {
     if constexpr (!std::is_same_v<ReadCamera, std::nullptr_t>) {
       if (depth.texture && !depth.camera) read_camera(depth.camera);
     }
-    return Post(target, source_qpc, depth, delayed_depth.sequence, scene);
+    return Post(target, source_qpc, depth, delayed_depth.sequence, scene, {}, hudless);
   }
 
   template <class Ready>

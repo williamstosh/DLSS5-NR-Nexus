@@ -141,7 +141,10 @@ struct Frame {
 
 struct alignas(64) Mailbox {
   volatile LONG owner = 0;
-  uint32_t reserved = 0;
+  // This v11 word was always zero. Only this marker authorizes reading
+  // the corresponding optional handle in the session's old padding.
+  static constexpr uint32_t HUDLESS = 0x3148524e;  // NRH1
+  uint32_t layer = 0;
   Frame frame;
 
   bool Claim(Owner from, Owner to) {
@@ -240,6 +243,20 @@ struct alignas(64) Session {
   // Reuse the v11 tail padding. A peer predating the request never
   // sets the bit and does not interpret these bytes.
   alignas(8) mutable volatile LONG64 screen_request = 0;
+  std::array<uint64_t, SLOT_COUNT> hudless{};
+  static constexpr LONG HUDLESS = 8;
+  bool RequestedHudless() const noexcept { return (discover_requested & HUDLESS) != 0; }
+
+  // Published with the frame, while the producer owns this mailbox.
+  void PublishHudless(uint32_t slot, uint64_t texture) noexcept {
+    auto& box = slots[slot];
+    box.layer = 0;
+    if (texture && RequestedHudless()) {
+      hudless[slot] = texture;
+      box.layer = Mailbox::HUDLESS;
+    }
+  }
+
   static constexpr LONG SCREEN = 4;
   ScreenRequest RequestedScreen() const noexcept {
     return discover_requested & SCREEN ? ScreenRequest::Unpack(InterlockedCompareExchange64(&screen_request, 0, 0))
@@ -286,6 +303,7 @@ static_assert(sizeof(SceneFrame) == 168 && offsetof(Frame, scene) == 232 && offs
 static_assert(sizeof(MotionCandidate) == 40 && offsetof(Frame, candidate) == 400);
 static_assert(sizeof(Frame) == 440 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 448);
 static_assert(std::is_standard_layout_v<Session> && std::is_trivially_copyable_v<Session>);
+static_assert(offsetof(Session, hudless) == 1872 && offsetof(Mailbox, layer) == 4);
 static_assert(offsetof(Session, screen_request) == 1864 && sizeof(ScreenRequest) == 6);
 static_assert(sizeof(Route) == 256 && offsetof(Session, status) == 264 && offsetof(Session, attempted) == 320);
 static_assert(offsetof(Session, fullscreen) == 256);
@@ -303,6 +321,12 @@ struct SceneRequestWindow {
     // Include a producer already recording, but never advance while idle.
     retired_through = static_cast<uint64_t>(InterlockedCompareExchange64(&session.source_sequence, 0, 0));
     return true;
+  }
+
+  uint64_t Hudless(const Session& session, uint32_t slot) const noexcept {
+    if (!session.RequestedHudless() || slot >= SLOT_COUNT) return 0;
+    const auto& box = session.slots[slot];
+    return box.layer == Mailbox::HUDLESS && box.frame.sequence > retired_through ? session.hudless[slot] : 0;
   }
 
   void Filter(Frame& frame) const noexcept {

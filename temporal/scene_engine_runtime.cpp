@@ -39,12 +39,15 @@ namespace unreal = ::scene_feed::unreal_cvars;
 // The upstream controllers address one main camera / graphics setting in
 // the process. Scope the lease to its real output and give it back even
 // when the last consumer stops before the next Present.
+void OnUnitySceneEvent() noexcept;
+
 struct Control {
   ScreenFrame frame;
   ScreenState state;
   bool camera_asked = false, own_size = false;
   uint64_t camera_ms = 0;
   policy::PresentPace pace;
+  internal::SceneEvent event;
   policy::ScaleRecovery recovery;
   bool unity_size = false, undo_unity = false;
   uint32_t missed_size = 0;
@@ -141,11 +144,12 @@ struct Control {
 
   void Restore() noexcept {
     if (frame.engine == Id::UNITY) {
+      unity::SetSceneDone(nullptr);
       unity::WantVectors(false);
-      unity::ReleaseUrp(frame.window);
+      const bool restore = unity::WantUrp({});
       uint32_t width = 0, height = 0;
-      if (UnityRestore(width, height)) unity::Ask(frame.window, width, height, false);
-      else if (camera_asked && !unity::Busy()) unity::AskCamera(frame.window);
+      if (UnityRestore(width, height) || event.input.asked) unity::Ask(frame.window, width, height, false);
+      else if ((restore || camera_asked) && !unity::Busy()) unity::AskCamera(frame.window);
     }
 #if defined(_WIN64)
     if (frame.independent) {
@@ -189,11 +193,18 @@ struct Control {
     const bool reconcile = unity::WantUrp(target);
     state.scaled = last.urp.owned && last.urp.ready;
     const bool changed = frame.NeedsUnityVectors() != camera_asked;
-    if (unity::Busy() || pace.SteadyMs(now) < policy::kUnitySteadyMs) return;
+    const bool want_scene = frame.scene && !frame.d3d12 && !last.scriptable;
+    state.scene = want_scene && last.event;
+    unity::SetSceneDone(want_scene ? &OnUnitySceneEvent : nullptr);
+    const auto steady = pace.SteadyMs(now);
+    const auto action = event.Plan(want_scene, unity::Busy(), now, steady, unity::Events());
+    if (event.input.busy || (steady < policy::kUnitySteadyMs && action != policy::SceneEventStep::eOff)) return;
     uint32_t width = 0, height = 0;
-    if (UnityResolution(scale, width, height)) {
-      if (!unity::Ask(frame.window, width, height, false)) return;
-      UnityAsked(width, height);
+    const bool resize = steady >= policy::kUnitySteadyMs && UnityResolution(scale, width, height);
+    if (resize || action != policy::SceneEventStep::eNothing) {
+      if (!unity::Ask(frame.window, width, height, want_scene)) return;
+      if (resize) UnityAsked(width, height);
+      event.Asked(want_scene);
     } else {
       if (!reconcile && !changed && camera_ms && now - camera_ms < (last.vectors && last.lensKnown ? 5000u : 2000u)) return;
       if (!unity::AskCamera(frame.window)) return;
@@ -286,6 +297,18 @@ struct Control {
 std::mutex control_mutex;
 Control control;
 
+// MFG Unlocker live.cpp, OnUnitySceneEvent. The pinned runtime owns
+// the callback. Never hold the engine lease across immediate-context work.
+void OnUnitySceneEvent() noexcept {
+  ScreenFrame current;
+  {
+    std::lock_guard lock(control_mutex);
+    if (!control.state.scene) return;
+    current = control.frame;
+  }
+  if (current.scene) current.scene(current.owner, current.sequence);
+}
+
 bool Update(const ScreenFrame& input) noexcept {
   auto frame = input;
   std::lock_guard lock(control_mutex);
@@ -316,7 +339,7 @@ bool Update(const ScreenFrame& input) noexcept {
   }
 #endif
   const bool unity_game = frame.engine == Id::UNITY;
-  bool wanted = unity_game && (frame.vectors || frame.sr);
+  bool wanted = unity_game && (frame.vectors || frame.sr || frame.scene);
 #if defined(_WIN64)
   if (frame.independent) {
     wanted |= frame.sr && frame.ratio && (frame.engine == Id::FROM_SOFTWARE

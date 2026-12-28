@@ -14,8 +14,8 @@
 
 namespace renodx::addons::dlss5::bridge {
 
-// A plane set carries normalized depth (near=1) or raw RG motion of
-// one format. All fields share the color slot and its ready signal.
+// A plane set carries normalized depth (near=1), raw motion or the
+// pre-UI picture in the source color's storage format. All fields share the color slot and its ready signal.
 // Neither engine resources nor process addresses enter the mailbox.
 class ScenePlaneExports {
   struct Plane {
@@ -34,8 +34,9 @@ class ScenePlaneExports {
 
   Plane* Prepare(const Channel& channel, uint32_t slot, DXGI_FORMAT format,
                  ID3D11Device* device11, ID3D12Device* device12) noexcept {
-    if (slot >= SLOT_COUNT || (format != DXGI_FORMAT_R16_FLOAT && format != DXGI_FORMAT_R32_FLOAT && !MotionFormat(format))
-        || (full_ && format != DXGI_FORMAT_R32_FLOAT)) return nullptr;
+    const bool color = device11 && format != DXGI_FORMAT_UNKNOWN && format == channel.session->route.format;
+    if (slot >= SLOT_COUNT || (!color && format != DXGI_FORMAT_R16_FLOAT && format != DXGI_FORMAT_R32_FLOAT
+                               && !MotionFormat(format)) || (full_ && format != DXGI_FORMAT_R32_FLOAT)) return nullptr;
     if (format == DXGI_FORMAT_R32_FLOAT) full_ = true;
     auto& plane = planes_[slot];
     if (plane.format == format && plane.recipient) return &plane;
@@ -121,19 +122,35 @@ class ScenePlaneExports {
 
   DepthFrame Copy11(const Channel& channel, uint32_t slot, ID3D11Device* device, ID3D11DeviceContext* immediate,
                     ID3D11Texture2D* texture, DXGI_FORMAT format, uint64_t source_generation, bool reversed) noexcept {
-    if (!texture || !source_generation) return {};
+    if (!source_generation) return {};
+    const auto recipient = CopyPlane11(channel, slot, device, immediate, texture, format, false);
+    if (!recipient) return {};
+    return {.texture = recipient, .resource_generation = source_generation, .format = format,
+            .reversed = static_cast<uint8_t>(reversed)};
+  }
+
+  uint64_t CopyHudless11(const Channel& channel, uint32_t slot, ID3D11Device* device,
+                         ID3D11DeviceContext* immediate, ID3D11Texture2D* texture) noexcept {
+    if (!channel.session->RequestedHudless()) return 0;
+    return CopyPlane11(channel, slot, device, immediate, texture, channel.session->route.format, true);
+  }
+
+ private:
+  uint64_t CopyPlane11(const Channel& channel, uint32_t slot, ID3D11Device* device, ID3D11DeviceContext* immediate,
+                       ID3D11Texture2D* texture, DXGI_FORMAT format, bool color) noexcept {
+    if (!texture) return 0;
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
     Microsoft::WRL::ComPtr<ID3D11Device> parent;
     texture->GetDevice(&parent);
     const auto& route = channel.session->route;
-    if (parent.Get() != device || desc.Width != route.width || desc.Height != route.height || desc.Format != format
-        || desc.ArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0) return {};
+    if (parent.Get() != device || desc.Width != route.width || desc.Height != route.height
+        || (color ? ShareFormat(desc.Format) : desc.Format) != format || desc.ArraySize != 1
+        || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0) return 0;
     auto* plane = Prepare(channel, slot, format, device, nullptr);
-    if (!plane) return {};
+    if (!plane) return 0;
     immediate->CopyResource(plane->texture11.Get(), texture);
-    return {.texture = plane->recipient, .resource_generation = source_generation, .format = format,
-            .reversed = static_cast<uint8_t>(reversed)};
+    return plane->recipient;
   }
 };
 

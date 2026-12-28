@@ -263,6 +263,12 @@ class DepthSource {
     return copied_ ? selected_ : 0;
   }
 
+  // At the camera event, UI draws have not yet reused the attachment.
+  // Keep the chosen segment. Present still resolves its output normally.
+  void EndCamera(ID3D11DeviceContext* context) noexcept {
+    if (AtTemporalPass(context, 0)) source_.Reset();
+  }
+
   // Whole-resource discards and copies affect the selected slice too.
   UINT Subresource(ID3D11Resource* resource) const noexcept {
     return resource == source_.Get() ? surface_.subresource : 0;

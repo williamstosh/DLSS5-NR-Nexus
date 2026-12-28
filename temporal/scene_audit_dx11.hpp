@@ -25,6 +25,7 @@
 #include "scene_depth_dx11.hpp"
 #include "scene_inputs_dx11.hpp"
 #include "scene_motion_evidence_dx11.hpp"
+#include "scene_unity_dx11.hpp"
 
 namespace renodx::addons::dlss5::scene_feed::dx11 {
 
@@ -88,7 +89,7 @@ class MotionAudit {
     DXGI_FORMAT color_format, motion_format;
     bool compute;
     MotionFamily family;
-    bool valid_motion;
+    bool valid_motion, turned = false;
     bool operator==(const Route&) const = default;
   };
   struct Target {
@@ -109,6 +110,7 @@ class MotionAudit {
   };
 
   Route route_{};
+  uint32_t mirror_[::scene_feed::live_policy::kMaxHypotheses]{};
   uint64_t sequence_ = 0;
   uint32_t quiet_pairs_ = 0, pause_ = 0;
   Audit audit_;
@@ -238,13 +240,30 @@ class MotionAudit {
                           route_.width, route_.height, pending);
   }
 
+  // Same AuditCS and adjacent image test as the temporal path. The two
+  // inputs here are private copies from a single Unity camera marker.
+  bool ObserveScene(ID3D11DeviceContext* context, Frame frame, const discovery::UnitySceneSource& source,
+                    AuditedMotion* output) noexcept {
+    if (!source.visible || !source.paired || !source.color.view || !source.velocity.view) return false;
+    frame.family = MotionFamily::eUnityBuiltIn;
+    Pass images{.frame = frame, .input_count = 2};
+    images.inputs[0] = source.color.source;
+    images.inputs[1] = source.velocity.source;
+    images.graph = {.color = 0, .motion = 1, .width = images.inputs[0].width, .height = images.inputs[0].height};
+    Resources textures;
+    textures.inputs[0] = source.color.image;
+    textures.inputs[1] = source.velocity.image;
+    return Observe(context, images, textures, output, std::nullopt, false, nullptr, true, &source);
+  }
+
   // The return value still describes the decode, not current coverage or the
   // jitter convention. Only Poll can attest a complete normalized field.
   // The callback returns raw depth-space raster phases, before any Y flip.
   template <class Camera = std::nullptr_t>
   bool Observe(ID3D11DeviceContext* context, const Pass& pass, const Resources& resources,
                AuditedMotion* output, std::optional<bool> reversed = std::nullopt,
-               bool independent_depth = false, Camera&& resolve_camera = nullptr, bool want_motion = true) noexcept {
+               bool independent_depth = false, Camera&& resolve_camera = nullptr, bool want_motion = true,
+               const discovery::UnitySceneSource* unity = nullptr) noexcept {
     namespace policy = ::scene_feed::live_policy;
     if (output) {
       *output = {};
@@ -260,8 +279,7 @@ class MotionAudit {
     if ((!want_motion && !independent_depth)
         || !context || !output || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE
         || !pass.frame.sequence || !pass.frame.epoch || !pass.frame.width || !pass.frame.height
-        || !graph.accepted || !graph.temporal
-        || !graph.layout || !pass.shader.generation
+        || (!unity && (!graph.accepted || !graph.temporal || !graph.layout || !pass.shader.generation))
         || pass.input_count > pass.inputs.size() || graph.color >= pass.input_count || graph.motion >= pass.input_count
         || graph.motion == graph.color) return invalidate();
     const auto& color = pass.inputs[graph.color];
@@ -270,7 +288,8 @@ class MotionAudit {
         || (!graph.part && (color.width != graph.width || color.height != graph.height))) return invalidate();
 
     internal::phase_policy::Pass offset;
-    const auto profile = internal::ReadMotionProfile(pass, resources, &offset);
+    const auto profile = unity ? MotionProfile{MotionFamily::eUnityBuiltIn, true}
+                               : internal::ReadMotionProfile(pass, resources, &offset);
     if (offset.found) {
       graph.width = offset.partWidth;
       graph.height = offset.partHeight;
@@ -291,7 +310,7 @@ class MotionAudit {
                       .motion = internal::MotionIdentity(pass), .width = graph.width, .height = graph.height,
                       .output_width = pass.frame.width, .output_height = pass.frame.height,
                       .color_format = color.format, .motion_format = motion.format, .compute = pass.compute,
-                      .family = pass.frame.family, .valid_motion = profile.valid};
+                      .family = pass.frame.family, .valid_motion = profile.valid, .turned = unity && unity->turned};
     if (device == device_ && route == route_ && pass.frame.sequence <= sequence_) return invalidate();
     if (device != device_ || route != route_ || pass.frame.sequence != sequence_ + 1) {
       const auto prior = learned_;
@@ -301,6 +320,7 @@ class MotionAudit {
       device_ = device;
       route_ = route;
       count_ = profile.Build(motion.format, hypotheses_);
+      if (route.turned && !policy::MirrorMap(hypotheses_, count_, mirror_)) return invalidate();
       learned_.Start(profile, audit_, motion.format, count_, hypotheses_, layout);
     }
     sequence_ = pass.frame.sequence;
@@ -395,13 +415,15 @@ class MotionAudit {
       }
     }
 
-    // Only the game's currently readable typed SRVs are accepted. In
-    // particular do not manufacture views of an earlier copy of an allocation.
+    // A temporal pass still needs the game's currently bound views.
+    // The event route reads only this frame's private, typed snapshots.
     const auto binding = [&](UINT index, ID3D11ShaderResourceView** view) {
       const auto& input = pass.inputs[index];
       if (input.slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT || input.mip != 0 || !input.id
           || !input.width || !input.height || !resources.inputs[index]) return false;
-      if (pass.compute) {
+      if (unity) {
+        if (FAILED((index == graph.color ? unity->color.view : unity->velocity.view).CopyTo(view))) return false;
+      } else if (pass.compute) {
         context->CSGetShaderResources(input.slot, 1, view);
       } else {
         context->PSGetShaderResources(input.slot, 1, view);
@@ -413,7 +435,7 @@ class MotionAudit {
       (*view)->GetResource(&resource);
       return desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && desc.Texture2D.MostDetailedMip == 0
              && desc.Format == input.format && resource.Get() == resources.inputs[index].Get()
-             && internal::SurfaceId(resource.Get()) == input.id;
+             && (unity || internal::SurfaceId(resource.Get()) == input.id);
     };
     ComPtr<ID3D11ShaderResourceView> scene, velocity, depth, partner;
     if (!binding(graph.motion, &velocity) || !binding(graph.color, &scene)
@@ -464,8 +486,10 @@ class MotionAudit {
       output->width = graph.width;
       output->height = graph.height;
     }
-    const auto reading = (proven ? profile.Decode(hypotheses_[audit_.Best()], motion_width, motion_height)
-                                 : policy::Decode{});
+    // MFG Unlocker TurnedReading: a Unity camera texture is upside
+    // down relative to the presented screen. The stored vectors stay put.
+    const auto best = proven && route.turned ? mirror_[audit_.Best()] : audit_.Best();
+    const auto reading = proven ? profile.Decode(hypotheses_[best], motion_width, motion_height) : policy::Decode{};
     const auto edges = orientation_.Verdict();
     const auto flip = policy::DecideFlip(policy::Flip::eAuto, proven, reading.flipped != 0, edges);
     const bool disagreement = proven && edges != policy::Orient::eUnknown
@@ -512,7 +536,9 @@ class MotionAudit {
     const bool phase_probe = have_phase && !work.pending && (convention_.Learning() || phase < 2)
                              && std::abs(dx) > 1.e-5f && std::abs(dy) > 1.e-5f;
     const bool compare_phase = phase_probe && phase_pair && work.history + 1 == sequence_;
-    output->convention_known = convention_.IncludesJitter().has_value();
+    // Unity Built-in writes camera and object motion without raster
+    // jitter. Still require the image audit to establish encoding and axis.
+    output->convention_known = (unity && proven) || convention_.IncludesJitter().has_value();
     output->raw_includes_jitter = convention_.IncludesJitter().value_or(false);
     bool publish = output->convention_known && (!output->raw_includes_jitter || phase_pair)
                    && receipts_.Prepare(device.Get(), context, pass.frame, !output->coverage_insufficient);
