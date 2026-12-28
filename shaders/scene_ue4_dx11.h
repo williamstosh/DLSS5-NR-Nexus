@@ -48,13 +48,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
   if (all((tid.xy & 7u) == 0)) {
     cameraValid = ValidCamera(extent) ? 1 : 0;
 #if defined(MOTION_RECEIPT)
-    // A failed camera leaves both words at the invalid value. The owner
-    // compares the measured phase with the preceding history's actual b0.
-    if (all(tid.xy == 0) && cameraValid != 0) {
+    // Compare the live b1 against the preceding output's actual b0 before
+    // reconstructing any pixel. The CPU can read the measurement later.
 #if defined(INFERRED_LAYOUT)
-      if (ValidEngineView())
+    if (!ValidEngineView()) cameraValid = 0;
 #endif
-        previousPhase.Store2(0, asuint(temporalJitter.zw * float2(0.5, -0.5) * extent));
+    if (cameraValid != 0) {
+      float2 measured = temporalJitter.zw * float2(0.5, -0.5) * extent;
+      if (all(tid.xy == 0)) previousPhase.Store2(0, asuint(measured));
+      if (!all(abs(measured - asfloat(previousPhase.Load2(8))) < 1.e-5)) cameraValid = 0;
     }
 #endif
   }

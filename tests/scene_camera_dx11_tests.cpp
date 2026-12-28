@@ -135,6 +135,20 @@ void CheckRefusals() {
 }
 
 void CheckHistory() {
+  {
+    Fixture f;
+    f.Frame(0);
+    f.history.Observe(f.pass, f.resources);
+    f.Frame(1);
+    f.resources.globals_valid_bytes = f.resources.view_valid_bytes = 0;
+    auto e = f.history.Observe(f.pass, f.resources);
+    Check(e.image_history && !e.continuous && !e.phase_known && !e.camera_pair,
+          "missing mirrors preserve only the adjacent image evidence");
+    f.Frame(2);
+    f.pass.inputs[3].id = 42;
+    e = f.history.Observe(f.pass, f.resources);
+    Check(!e.image_history && !e.continuous, "missing mirrors cannot hide an unrelated history");
+  }
   const auto discontinuity = [](auto mutate) {
     Fixture f;
     f.Frame(0);
@@ -285,7 +299,8 @@ void CheckUnrealView() {
             && std::abs(e.jitter_y + .125f) < 1.e-6f && e.clip_to_previous[3] == .03125f
             && e.clip_to_previous_full[3] == .03125, "UE projection pair and ClipToPrevClip");
   values[50] = 1;
-  Check(!observe(2).phase_known, "wrong UE previous offset");
+  const auto conflict = observe(2);
+  Check(!conflict.phase_known && !conflict.image_history, "wrong UE previous offset");
   values[60] = WIDTH / 2;
   values[62] = 2.f / WIDTH;
   Check(!observe(3).phase_known, "partial viewport");

@@ -73,8 +73,8 @@ class MotionConvention {
   }
 };
 
-// Two words from a single decoder dispatch. Consumers interpret them only
-// within the originating immediate context and application frame.
+// Two result words from one decode and an optional read-only reference.
+// Results belong to the originating immediate context and application frame.
 class MotionReadback {
   struct Slot {
     ComPtr<ID3D11Buffer> staging;
@@ -82,6 +82,7 @@ class MotionReadback {
     bool busy = false;
   };
   std::array<Slot, 2> slots_;
+  bool skipped_ = false;
   ComPtr<ID3D11Buffer> gpu_;
   ComPtr<ID3D11UnorderedAccessView> view_;
   ComPtr<ID3D11DeviceContext> owner_;
@@ -117,15 +118,21 @@ class MotionReadback {
   }
 
   // A busy slot is skipped. Late results never authorize a different frame.
-  bool Prepare(ID3D11Device* device, ID3D11DeviceContext* context, const Frame& frame) noexcept {
+  bool Prepare(ID3D11Device* device, ID3D11DeviceContext* context, const Frame& frame, bool allow_busy = false) noexcept {
+    skipped_ = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     prepare_failed_ = true;
 #endif
     auto& slot = slots_[frame.sequence % slots_.size()];
-    if (slot.busy && context->GetData(slot.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
-      return false;
+    if (slot.busy) {
+      const auto ready = context->GetData(slot.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+      if (ready != S_OK) {
+        if (!allow_busy || ready != S_FALSE) return false;
+        // Reuse the GPU buffer in order without touching the in-flight copy.
+        skipped_ = true;
+      }
     }
-    constexpr UINT BYTES = 2 * sizeof(UINT);
+    constexpr UINT BYTES = 4 * sizeof(UINT);
     if (!view_) {
       D3D11_BUFFER_DESC desc{.ByteWidth = BYTES, .BindFlags = D3D11_BIND_UNORDERED_ACCESS,
                               .MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS};
@@ -143,7 +150,7 @@ class MotionReadback {
           || FAILED(device->CreateQuery(&event, &slot.ready))) return false;
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
-    prepare_failed_ = false;
+    prepare_failed_ = skipped_;
 #endif
     frame_ = frame;
     if (++ticket_ == 0) {
@@ -154,21 +161,36 @@ class MotionReadback {
   uint32_t Ticket() const noexcept { return ticket_; }
   ID3D11UnorderedAccessView* View() const noexcept { return view_.Get(); }
 
+  // The last two words are immutable throughout the dispatch. This avoids
+  // another binding or a second pass to compare the history on the GPU.
+  void Initialize(ID3D11DeviceContext* context, const std::array<uint32_t, 4>& words) noexcept {
+    context->UpdateSubresource(gpu_.Get(), 0, nullptr, words.data(), 0, 0);
+  }
+
   void Submit(ID3D11DeviceContext* context) noexcept {
-    auto& slot = slots_[frame_.sequence % slots_.size()];
-    context->CopyResource(slot.staging.Get(), gpu_.Get());
-    context->End(slot.ready.Get());
-    slot.busy = true;
+    if (!skipped_) {
+      auto& slot = slots_[frame_.sequence % slots_.size()];
+      context->CopyResource(slot.staging.Get(), gpu_.Get());
+      context->End(slot.ready.Get());
+      slot.busy = true;
+    }
     owner_ = context;
   }
 
-  std::optional<std::array<uint32_t, 2>> PollWords(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch) noexcept {
+  std::optional<std::array<uint32_t, 2>> PollWords(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
+                                                  bool* pending = nullptr) noexcept {
+    if (pending) *pending = false;
     if (!context || owner_.Get() != context || sequence != frame_.sequence || epoch != frame_.epoch) return std::nullopt;
+    if (skipped_) {
+      if (pending) *pending = true;
+      return std::nullopt;
+    }
     if (!completed_) {
       auto& slot = slots_[sequence % slots_.size()];
       if (!slot.busy) return std::nullopt;
       const auto ready = context->GetData(slot.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
       if (ready != S_OK) {
+        if (pending) *pending = ready == S_FALSE;
 #if defined(NR_NEXUS_DEV_CONTROL)
         poll_ = ready;
 #endif
@@ -179,7 +201,10 @@ class MotionReadback {
 #if defined(NR_NEXUS_DEV_CONTROL)
       poll_ = result;
 #endif
-      if (result != S_OK) return std::nullopt;
+      if (result != S_OK) {
+        if (pending) *pending = result == DXGI_ERROR_WAS_STILL_DRAWING;
+        return std::nullopt;
+      }
       const auto* words = static_cast<const uint32_t*>(mapped.pData);
       completed_ = std::array{words[0], words[1]};
       context->Unmap(slot.staging.Get(), 0);
@@ -195,9 +220,10 @@ class MotionCoverage : public MotionReadback {
  public:
   std::optional<MotionReceipt> Poll(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
                                      ID3D11Texture2D* motion, ID3D11Texture2D* coverage,
-                                     uint32_t width, uint32_t height) noexcept {
+                                     uint32_t width, uint32_t height, bool* pending = nullptr) noexcept {
+    if (pending) *pending = false;
     if (!motion || !coverage) return std::nullopt;
-    const auto words = PollWords(context, sequence, epoch);
+    const auto words = PollWords(context, sequence, epoch, pending);
     if (!words) return std::nullopt;
     const auto [native, ticket] = *words;
     const auto total = width * height;

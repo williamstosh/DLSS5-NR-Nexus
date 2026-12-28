@@ -64,27 +64,26 @@ void CheckNativePair() {
     } contract;
   } candidate;
   using scene::PairCamera;
-  const auto complete = [&](PairCamera required = PairCamera::NONE, bool nr = true) {
-    return scene::CompletePair(candidate, 32, 24, true, nr, required, 10);
+  const auto complete = [&](PairCamera required = PairCamera::NONE, bool nr = true, bool jittered = false) {
+    return scene::CompletePair(candidate, 32, 24, true, nr, required, 10, jittered);
   };
   Check(complete() && !scene::CompletePair(candidate, 32, 24, false, true, PairCamera::NONE, 10)
         && !scene::CompletePair(candidate, 32, 25, true, true, PairCamera::NONE, 10), "single matching view and extent");
-  Check(complete(PairCamera::NATIVE_PHASE) && !complete(PairCamera::STREAMLINE),
-        "an ordered complete game pair supplies the standalone XeFG phase without a Streamline camera");
+  Check(complete() && !complete(PairCamera::STREAMLINE), "an ordered pair does not prove a Streamline camera");
   candidate.contract.jitter_y = .51f;
-  Check(!complete(PairCamera::NATIVE_PHASE) && complete(), "only standalone XeFG needs half-pixel phase here");
+  Check(complete() && complete(PairCamera::NONE, true, true), "shared motion has no XeFG-specific phase range");
   candidate.contract.jitter_y = -.5f;
   candidate.dx11_ordered_motion = false;
   Check(!complete(), "ordered motion unproven");
   candidate.dx11_ordered_motion = true;
   candidate.dx11_ordered_depth = false;
-  Check(!complete() && !complete(PairCamera::NATIVE_PHASE), "ordered depth unproven");
+  Check(!complete(), "ordered depth unproven");
   candidate.dx11_ordered_sr_output = false;
   Check(complete(), "direct pair does not require ordered copies");
   candidate.depth11 = false;
   Check(!complete(), "missing depth");
   candidate.depth11 = true;
-  Check(!complete(PairCamera::STREAMLINE) && complete(PairCamera::NATIVE_PHASE) && complete(),
+  Check(!complete(PairCamera::STREAMLINE) && complete(),
         "a direct game pair cannot substitute for an explicitly required camera");
   candidate.streamline_camera = &camera;
   Check(complete(PairCamera::STREAMLINE), "confirmed same-frame camera");
@@ -103,14 +102,16 @@ void CheckNativePair() {
   Check(!complete(), "discontinuous native history");
   candidate.contract.frame_reset = false;
   candidate.standalone_only = true;
-  Check(!complete() && !complete(PairCamera::NATIVE_PHASE) && complete(PairCamera::NATIVE_PHASE, false),
+  Check(!complete() && complete(PairCamera::NONE, false),
         "private FG guides cannot suppress NR discovery");
   candidate.standalone_only = false;
   candidate.contract.has_jitter = false;
-  Check(!complete(), "missing temporal phase");
+  camera.constants->jitter_x = candidate.contract.jitter_x;
+  Check(complete() && !complete(PairCamera::NONE, true, true) && !complete(PairCamera::STREAMLINE),
+        "missing phase only blocks raw jittered motion or the Streamline camera");
   candidate.contract.has_jitter = true;
   candidate.contract.jitter_y = std::numeric_limits<float>::quiet_NaN();
-  Check(!complete(), "invalid jitter");
+  Check(complete() && !complete(PairCamera::NONE, true, true), "invalid jitter cannot normalize raw motion");
   candidate.contract.jitter_y = 0;
   candidate.contract.motion_scale_x = 0;
   Check(!complete(), "invalid motion scale");
@@ -170,6 +171,50 @@ sr::DispatchResult Evaluate(const sr::FrameDx11& frame) noexcept {
   return next_result;
 }
 
+void CheckCurrentMotion(ID3D11DeviceContext* context) {
+  scene::Reset();
+  scene::ue4::test::Fixture source;
+  Check(source.Setup(context), "motion-only setup");
+  source.UseCpuView();
+  const auto& pass = source.pass;
+  auto& buffers = source.resources;
+  bool continuous = false;
+  const auto read = [&] {
+    scene::OnPresent(context, pass.frame.sequence - 1, pass.frame.epoch, true, false, nullptr, nullptr);
+    Check(!scene::OnPass(context, pass, buffers), "motion-only observation leaves TAA intact");
+    return scene::Read(context, pass.frame.sequence, pass.frame.epoch, nullptr, &continuous);
+  };
+  const auto first = read();
+  Check(first && first->depth && !first->motion && !continuous, "history has not yet been observed");
+  const auto globals = buffers.globals;
+  Check(source.Advance(), "repeat phase with a real history exchange");
+  for (const auto reg : {30, 126}) {
+    std::memcpy(buffers.view.data() + reg * 16, buffers.view.data() + 126 * 16 + 8, 8);
+  }
+  std::memcpy(buffers.globals.data() + 28 * 16, globals.data() + 28 * 16, 8);
+  source.Bind();
+  const auto repeated = read();
+  Check(continuous && repeated && repeated->depth && repeated->motion && repeated->previous_jitter_known
+        && repeated->jitter_x == repeated->previous_jitter_x && repeated->jitter_y == repeated->previous_jitter_y,
+        "two matching raster phases do not invalidate motion");
+  source.UseGpuView();
+  Check(source.Advance(), "GPU motion evidence");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto checks = scene::Snapshot().ue4_phase.checks;
+#endif
+  // No Map, Flush or test-only completion point between decode and Read.
+  const auto immediate = read();
+  const auto again = scene::Read(context, pass.frame.sequence, pass.frame.epoch);
+  Check(continuous && immediate && immediate->motion && immediate->depth && immediate->coverage
+        && !immediate->camera_known && !immediate->previous_jitter_known
+        && again && again->motion == immediate->motion && again->coverage == immediate->coverage,
+        "two readers share this dispatch while the asynchronous camera check can still be pending");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(scene::Snapshot().ue4_phase.checks == checks + 1, "only one phase poll per output");
+#endif
+  scene::Reset();
+}
+
 // Exercise the real owner and its single-consumption GPU ticket. The shader
 // has no game-specific identity. Independent motion in two bands disambiguates
 // a row reflection from a sign change. All samples initially have game MV.
@@ -211,7 +256,7 @@ void CheckAuditedMotion(ID3D11DeviceContext* context) {
   const auto before = scene::Snapshot();
   const auto original_calls = calls;
   bool saw_motion = false, saw_depth = false;
-  const auto draw = [&](UINT n, bool hole, bool needs_motion) {
+  const auto draw = [&](UINT n, bool hole, bool needs_motion, bool immediate = false) {
     if (n) Check(fixture.Advance(), "generic history exchange");
     WriteProjection(resources, n);
     fixture.Bind();
@@ -231,6 +276,12 @@ void CheckAuditedMotion(ID3D11DeviceContext* context) {
     scene::OnPresent(context, pass.frame.sequence - 1, pass.frame.epoch, true, true, Evaluate, Retire,
                      {}, 0, false, nullptr, {}, needs_motion);
     Check(!scene::OnPass(context, pass, resources) && calls == original_calls, "generic evidence preserves original TAA");
+    if (immediate) {
+      auto fields = scene::Read(context, pass.frame.sequence, pass.frame.epoch);
+      Check(fields && fields->motion && fields->discovered_motion && fields->coverage,
+            "a dense current decode does not wait for a coverage counter");
+      return fields;
+    }
     const D3D11_BOX box{0, 0, 0, 1, 1, 1};
     context->CopySubresourceRegion(sync.Get(), 0, 0, 0, 0, texture.Get(), 0, &box);
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -266,6 +317,7 @@ void CheckAuditedMotion(ID3D11DeviceContext* context) {
         "one invalid pixel withholds motion and retains verified depth");
   const auto recovered = draw(n++, false, true);
   Check(recovered && recovered->motion && recovered->depth, "coverage recovery uses the new base");
+  draw(n++, false, true, true);
   const auto checks = scene::Snapshot().motion_checks;
   const auto depth_only = draw(n++, false, false);
   Check(depth_only && depth_only->depth && !depth_only->motion && scene::Snapshot().motion_checks == checks,
@@ -410,12 +462,16 @@ int main() try {
   std::memcpy(resources.view.data() + 126 * 16 + 8, &wrong_phase, sizeof(wrong_phase));
   fixture.Bind();
   observe(false);
+  const auto conflict = scene::Read(immediate.Get(), pass.frame.sequence, pass.frame.epoch, nullptr, &continuous);
+  Check(conflict && conflict->depth && !conflict->motion && !continuous, "contradictory b1 rejects motion");
   advance();
   const float wrong_ratio = 1;
   std::memcpy(resources.globals.data(), &wrong_ratio, sizeof(wrong_ratio));
   fixture.Bind();
   observe(false);
-  Check(calls == 5, "recycled output alone cannot override a jitter or exposure discontinuity");
+  const auto guides = scene::Read(immediate.Get(), pass.frame.sequence, pass.frame.epoch, nullptr, &continuous);
+  Check(calls == 5 && guides && guides->motion && guides->depth && continuous,
+        "exposure discontinuity rejects color reuse while preserving current motion and depth");
   const auto counts = scene::Snapshot();
   Check(counts.attempts == 5 && counts.commits == 2 && counts.failed == 1 && counts.bypassed == 1
         && counts.ambiguous == 1 && counts.undelivered == 1 && counts.stale_generation == 1
@@ -889,6 +945,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     receipt(pass.frame.sequence, true);
     scene::Reset();
   }
+  CheckCurrentMotion(immediate.Get());
   CheckAuditedMotion(immediate.Get());
   CheckDisplayProof(immediate.Get());
   {

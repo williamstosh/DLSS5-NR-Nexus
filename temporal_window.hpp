@@ -1767,10 +1767,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             const auto buffer_identity = reinterpret_cast<uintptr_t>(
                 renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(color.handle)));
             using PairCamera = sr::scene_dx11::PairCamera;
-            const bool xefg = stream.temporal_fg_owner && !stream.temporal_provider_consumer
-                && actual.installed_engine == panel::Engine::INTEL_XEFG && stream.temporal_frontend
-                && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
-            const auto camera = !demand.fg ? PairCamera::NONE : xefg ? PairCamera::NATIVE_PHASE : PairCamera::STREAMLINE;
+            const auto camera = demand.fg && actual.installed_engine == panel::Engine::NVIDIA_DLSS_MFG
+                ? PairCamera::STREAMLINE : PairCamera::NONE;
             bool upstream = false;
             bool pair = false;
             for (const auto& candidate : present_guide_sets) {
@@ -1803,7 +1801,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                     && candidate.sr_source.resource_generation == output.generation);
               upstream = true;
               pair = sr::scene_dx11::CompletePair(candidate, application->region.width, application->region.height,
-                                                  exact_view, demand.nr, camera, stream.standalone_source_begin_ns);
+                  exact_view, demand.nr, camera, stream.standalone_source_begin_ns,
+                  (candidate.contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0);
             }
             if (stream.scene_observing) {
               auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,

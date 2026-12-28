@@ -33,6 +33,9 @@ struct SceneCameraEvidence {
   std::array<float, 11> clip_to_previous{};
   // Row-major, column vectors and raw device depth. Includes z for visibility.
   std::array<double, 16> clip_to_previous_full{};
+  // Adjacent history images survive a missing CB mirror. They do not
+  // establish a camera, a raster phase or a velocity convention.
+  bool image_history = false;
 };
 
 class SceneCameraHistory {
@@ -142,9 +145,13 @@ class SceneCameraHistory {
     const auto view = policy::ReadUnrealView(values, route_.view.floats, route_.width, route_.height, prior);
     if (!view.found || !view.withoutOffset || !view.cameraKnown || view.cameraRow < 0 || view.jitterRow < 0) return false;
     unreal_ = view;
-    if (!result->continuous || !prior.found || view.cameraRow != prior.cameraRow || view.projection != prior.projection
+    if (!result->continuous || !prior.found) return true;
+    if (view.cameraRow != prior.cameraRow || view.projection != prior.projection
         || !policy::SameBits(values[4 * view.jitterRow + 2], prior.clipX)
-        || !policy::SameBits(values[4 * view.jitterRow + 3], prior.clipY)) return true;
+        || !policy::SameBits(values[4 * view.jitterRow + 3], prior.clipY)) {
+      result->image_history = false;
+      return true;
+    }
     result->phase_known = true;
     result->jitter_x = view.pixelsX;
     result->jitter_y = view.pixelsY;
@@ -230,7 +237,7 @@ class SceneCameraHistory {
                           resources.globals_offset, resources.globals_size, resources.globals_valid_bytes, sizeof(resources.globals)),
                 ReadRange(shader.buffers[1], shader.view_registers, resources.view_bytes,
                           resources.view_offset, resources.view_size, resources.view_valid_bytes, sizeof(resources.view)), frame.family};
-    if (!route.globals.floats && !route.view.floats) return invalid();
+    const bool readable = route.globals.floats || route.view.floats;
     // Two registers can bind overlapping ranges of the same buffer. One
     // projection seen at both registers cannot verify its own jitter.
     if (route.globals.floats && route.view.floats && resources.globals_buffer
@@ -238,7 +245,11 @@ class SceneCameraHistory {
         && route.globals.offset < route.view.offset + route.view.floats * sizeof(float)
         && route.view.offset < route.globals.offset + route.globals.floats * sizeof(float)) return invalid();
     SceneCameraEvidence result;
-    result.continuous = route == route_ && sequence_ + 1 == frame.sequence && qpc_ < pass.qpc && output_ == history.id;
+    auto images = route;
+    images.globals = route_.globals;
+    images.view = route_.view;
+    result.image_history = images == route_ && sequence_ + 1 == frame.sequence && qpc_ < pass.qpc && output_ == history.id;
+    result.continuous = result.image_history && readable && route == route_;
     if (!result.continuous) {
       route_ = route;
       unreal_ = {};
@@ -249,6 +260,7 @@ class SceneCameraHistory {
     sequence_ = frame.sequence;
     output_ = output.id;
     qpc_ = pass.qpc;
+    if (!readable) return result;
     if (frame.family == MotionFamily::eRespawn) {
       const auto offset = internal::RespawnPass(pass, resources);
       if (!offset.found || motion.format != DXGI_FORMAT_R16G16_FLOAT) return invalid();
@@ -286,7 +298,11 @@ class SceneCameraHistory {
     }
     Learn(row);
     result.jitter = jitter_;
-    if (jitter_.found) Resolve(&result);
+    if (jitter_.found) {
+      Resolve(&result);
+      // A contradictory projection cannot corroborate the image pair.
+      if (!result.phase_known && route.globals.floats && route.view.floats) result.image_history = false;
+    }
     return result;
   }
 };

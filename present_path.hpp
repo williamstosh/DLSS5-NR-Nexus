@@ -1355,7 +1355,8 @@ inline bool MatchesNrSceneDx11(const PresentStream& stream, const PresentGuideSe
   const auto owner = output_framerate::MatchPresentColorOwner(stream.application_output, buffer);
   return CurrentSrActivity(stream, activity, owner, true, capture.sr_configuration)
       && sr::scene_dx11::CompletePair(capture, width, height, true, true,
-                                      sr::scene_dx11::PairCamera::NONE, stream.standalone_source_begin_ns);
+          sr::scene_dx11::PairCamera::NONE, stream.standalone_source_begin_ns,
+          (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0);
 }
 
 // The game SDK already supplied private copies on its immediate context.

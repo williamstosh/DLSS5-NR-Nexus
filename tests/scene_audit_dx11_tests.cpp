@@ -349,9 +349,24 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
     }
     check_state();
   }
+  const auto images = [](bool, bool) noexcept { return SceneCameraEvidence{.image_history = true}; };
   active_frame();
-  Check(audit.Observe(context, pass, resources, &out, false, true, nullptr, !encoded)
-            && out.depth && out.depth_orientation_known && !out.convention_known && !out.receipt_queued
+  motion[WIDTH * 23 + 19] = motion[WIDTH * 23 + 128];
+  context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
+  Check(audit.Observe(context, pass, resources, &out, false, true, images, true)
+            && out.depth && out.convention_known == !encoded && out.receipt_queued == !encoded,
+        "only a proven unjittered field survives missing raster phases");
+  if (!encoded) {
+    const auto uv = Sample<std::array<uint16_t, 2>>(context, out.motion.Get(), 128, 32);
+    const auto complete = audit.Poll(context, pass.frame.sequence, pass.frame.epoch);
+    Check(complete && complete->motion && complete->discovered_motion
+              && std::abs(DirectX::PackedVector::XMConvertHalfToFloat(uv[0]) * WIDTH - 4.f) < .04f,
+          "an unjittered velocity retains its scale and sign without a camera");
+    active_frame();
+    Check(audit.Observe(context, pass, resources, &out, false, true, nullptr, true),
+          "unavailable frame history invalidates the phase-free field");
+  }
+  Check(out.depth && out.depth_orientation_known && !out.convention_known && !out.receipt_queued
             && !out.motion && !out.coverage && !audit.Poll(context, pass.frame.sequence - 1, pass.frame.epoch),
         "lost phase or demand expires the receipt but retains proven depth");
   if (encoded) {

@@ -41,7 +41,8 @@ struct AuditedMotion {
   bool phase_orientation_known = false, phase_flipped = false;
   bool convention_known = false, raw_includes_jitter = false, receipt_queued = false;
   double no_data_share = 0;  // Audit grid during learning, not this frame's coverage.
-  // Provisional diagnostic surfaces only. Poll authorizes delivery.
+  // The decoder also masks invalid texels on the GPU. A marker or evidence
+  // of sparse writes still requires a current complete coverage receipt.
   ComPtr<ID3D11Texture2D> motion;    // RG16F previous UV minus current UV.
   ComPtr<ID3D11Texture2D> coverage;  // R8_UINT, 2 game velocity, 0 unknown.
   ComPtr<ID3D11Texture2D> depth;     // R32F reversed Z. Evidence only until row order is known.
@@ -136,9 +137,10 @@ class MotionAudit {
   uint32_t Losses() const noexcept { return audit_.Losses(); }
   uint32_t ConventionVotes() const noexcept { return convention_.Votes(); }
 
-  std::optional<MotionReceipt> Poll(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch) noexcept {
+  std::optional<MotionReceipt> Poll(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
+                                    bool* pending = nullptr) noexcept {
     return receipts_.Poll(context, sequence, epoch, motion_.texture.Get(), coverage_.texture.Get(),
-                          route_.width, route_.height);
+                          route_.width, route_.height, pending);
   }
 
   // The return value still describes the decode, not current coverage or the
@@ -374,12 +376,18 @@ class MotionAudit {
     const bool phase_pair = have_phase && previous_phase_ && previous_flip_ == flip.flipped
                             && std::abs(previous_x_ - camera.previous_jitter_x) < 1.e-5f
                             && std::abs(previous_y_ - camera.previous_jitter_y) < 1.e-5f;
-    if (!phase_pair) {
+    // Once proven phase-free, the encoding is still usable without a CB
+    // mirror. A mismatching pair, view change or contrary watch invalidates it.
+    const bool keep_unjittered = want_motion && proven && output->phase_orientation_known && same_depth
+                                 && previous_flip_ == flip.flipped && camera.image_history
+                                 && (!camera.phase_known || (have_phase && !previous_phase_))
+                                 && convention_.IncludesJitter() == false;
+    if (!phase_pair && !keep_unjittered) {
       convention_.Reset();
-      work.phase_signs = 0;
     } else if (observed_signs) {
       convention_.Add(phase_costs, observed_signs);
     }
+    if (!phase_pair) work.phase_signs = 0;
     previous_phase_ = have_phase;
     previous_flip_ = flip.flipped;
     previous_x_ = camera.jitter_x;
@@ -391,7 +399,8 @@ class MotionAudit {
     const bool compare_phase = phase_probe && phase_pair && work.history + 1 == sequence_;
     output->convention_known = convention_.IncludesJitter().has_value();
     output->raw_includes_jitter = convention_.IncludesJitter().value_or(false);
-    bool publish = output->convention_known && receipts_.Prepare(device.Get(), context, pass.frame);
+    bool publish = output->convention_known && (!output->raw_includes_jitter || phase_pair)
+                   && receipts_.Prepare(device.Get(), context, pass.frame, !output->coverage_insufficient);
     // Do not start an edge-only readback while seeding a motion pair.
     const bool orient = !work.pending && use_depth && points >= policy::kMinOrientEdges && (!check_motion || compare)
                         && ((!proven && edges == policy::Orient::eUnknown) || phase == 1);

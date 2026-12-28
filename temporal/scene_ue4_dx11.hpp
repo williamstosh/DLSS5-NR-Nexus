@@ -393,12 +393,13 @@ class Decoder {
   void RecordPhase(PhaseCounts& counts, bool accepted) const noexcept { counts.Record(phase_.LastRead(), accepted); }
 #endif
 
-  // Only a synchronized observation of this dispatch can authorize a GPU-only
-  // camera for another consumer. The independent TAA writer uses its own gate.
-  bool VerifyMotion(ID3D11DeviceContext* context, const Fields& fields) noexcept {
+  // A pending check applies only to these GPU-validated, unjittered UVs.
+  // It cannot attest CPU camera data or authorize the independent TAA writer.
+  bool VerifyMotion(ID3D11DeviceContext* context, const Fields& fields, bool* pending = nullptr) noexcept {
+    if (pending) *pending = false;
     if (!fields.motion || fields.motion != targets_[0].texture || fields.coverage != targets_[2].texture
         || fields.width != width_ || fields.height != height_) return false;
-    const auto words = phase_.PollWords(context, fields.frame.sequence, fields.frame.epoch);
+    const auto words = phase_.PollWords(context, fields.frame.sequence, fields.frame.epoch, pending);
     return words && std::abs(std::bit_cast<float>((*words)[0]) - expected_x_) < 1.e-5f
            && std::abs(std::bit_cast<float>((*words)[1]) - expected_y_) < 1.e-5f;
   }
@@ -446,7 +447,7 @@ class Decoder {
     const bool verify = gpu_view && previous && previous->jitter_known && previous->packed_globals == result.packed_globals
         && previous->frame.epoch == result.frame.epoch && previous->frame.sequence + 1 == result.frame.sequence
         && previous->output_id == result.history_id && previous->width == result.width && previous->height == result.height
-        && phase_.Prepare(device.Get(), context, pass.frame) && compile(option, checked, true);
+        && phase_.Prepare(device.Get(), context, pass.frame, true) && compile(option, checked, true);
     auto& regular = gpu_view ? gpu_[result.packed_globals][copy_color] : (copy_color ? with_color_ : guides_);
     auto& compute = verify ? checked : regular;
     auto& complete = (gpu_view ? gpu_complete_ : complete_);
@@ -476,9 +477,9 @@ class Decoder {
     if (verify) {
       expected_x_ = previous->jitter_x;
       expected_y_ = previous->jitter_y;
-      constexpr UINT INVALID[4]{0x7fc00000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u};
+      constexpr uint32_t INVALID = 0x7fc00000u;
+      phase_.Initialize(context, {INVALID, INVALID, std::bit_cast<uint32_t>(expected_x_), std::bit_cast<uint32_t>(expected_y_)});
       auto* receipt = phase_.View();
-      context->ClearUnorderedAccessViewUint(receipt, INVALID);
       context->CSGetUnorderedAccessViews(4, 1, &prior);
       context->CSSetUnorderedAccessViews(4, 1, &receipt, nullptr);
     }

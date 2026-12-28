@@ -477,12 +477,23 @@ void CheckViewRange(ID3D11DeviceContext* context, UINT registers) {
             && Read<uint8_t>(context, fields.coverage.Get()).back() == 1, "short write-mapped View remains GPU-only");
   auto foreign = fields;
   ++foreign.frame.sequence;
-  Check(!decoder.VerifyMotion(context, foreign), "wrong frame cannot claim camera evidence");
+  bool pending = true;
+  Check(!decoder.VerifyMotion(context, foreign, &pending) && !pending, "wrong frame is not a pending check");
   foreign = fields;
   ++foreign.frame.epoch;
-  Check(!decoder.VerifyMotion(context, foreign) && decoder.VerifyMotion(context, fields),
+  pending = true;
+  Check(!decoder.VerifyMotion(context, foreign, &pending) && !pending && decoder.VerifyMotion(context, fields),
         "GPU evidence belongs to the current pass and epoch");
-  Check(decoder.Decode(context, pass, resources, &fields) && !decoder.VerifyMotion(context, fields),
+  const float mismatch = 0;
+  std::memcpy(resources.view.data() + 126 * 16 + 8, &mismatch, sizeof(mismatch));
+  fixture.Bind();
+  Check(decoder.Decode(context, pass, resources, &fields, false, false, &previous)
+        && Read<uint8_t>(context, fields.coverage.Get()).back() == 0
+        && Read<float>(context, fields.depth.Get()).back() == .25f
+        && !decoder.VerifyMotion(context, fields, &pending) && !pending,
+        "a conflicting previous phase masks camera pixels on the GPU and retains current depth");
+  pending = true;
+  Check(decoder.Decode(context, pass, resources, &fields) && !decoder.VerifyMotion(context, fields, &pending) && !pending,
         "unrequested readback cannot reuse a previous dispatch");
   context->ClearState();
 }

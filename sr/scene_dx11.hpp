@@ -224,29 +224,29 @@ inline bool TemporalActivity(ID3D11DeviceContext* context, uint64_t sequence, ui
       && window.output == output && window.Current() && (window.temporal_activity || window.upstream_ns > window.started_ns);
 }
 
-enum class PairCamera { NONE, NATIVE_PHASE, STREAMLINE };
+enum class PairCamera { NONE, STREAMLINE };
 
 // Capturing textures is weaker than proving a usable pair. In particular an
 // ordered intermediate may only have one validated field, and a second view
 // cannot complete the missing field of the first view.
 template <typename Capture>
 inline bool CompletePair(const Capture& capture, uint32_t width, uint32_t height, bool exact_view,
-                         bool need_nr, PairCamera requirement, int64_t begin_ns) noexcept {
+                         bool need_nr, PairCamera requirement, int64_t begin_ns, bool motion_jittered = false) noexcept {
   const auto& contract = capture.contract;
   const auto& camera = capture.streamline_camera;
   if (requirement == PairCamera::STREAMLINE && (capture.dx11_ordered_sr_output || !camera || !camera->confirmed || camera->pending_write
       || !camera->constants || camera->constants->reset || camera->configuration != capture.sr_configuration
       || camera->captured_ns <= begin_ns || camera->captured_ns > capture.captured_ns
       || camera->constants->jitter_x != contract.jitter_x || camera->constants->jitter_y != contract.jitter_y)) return false;
-  // The standalone XeFG reader can use the SR pair's own phase without
-  // claiming a Streamline camera. Match the limit checked by StampNativePair.
-  const float phase_limit = requirement == PairCamera::NATIVE_PHASE ? .5f : 1.f;
+  // A phase-free SDK field does not require the raster offset. Only the
+  // Streamline camera and vectors awaiting normalization need that evidence.
+  const bool need_phase = motion_jittered || requirement == PairCamera::STREAMLINE;
   return exact_view && capture.dx11_full_sr_output && capture.output_width == width && capture.output_height == height
       && (!need_nr || !capture.standalone_only) && !contract.frame_reset
       && capture.motion11 && capture.depth11 && capture.native_motion_source && capture.native_depth_source
       && (!capture.dx11_ordered_sr_output || (capture.dx11_ordered_motion && capture.dx11_ordered_depth))
-      && contract.input_width && contract.input_height && contract.has_jitter
-      && std::abs(contract.jitter_x) <= phase_limit && std::abs(contract.jitter_y) <= phase_limit
+      && contract.input_width && contract.input_height
+      && (!need_phase || (contract.has_jitter && std::abs(contract.jitter_x) <= 1.f && std::abs(contract.jitter_y) <= 1.f))
       && std::isfinite(contract.motion_scale_x) && std::isfinite(contract.motion_scale_y)
       && contract.motion_scale_x != 0.f && contract.motion_scale_y != 0.f;
 }
@@ -307,10 +307,11 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
     const auto generation = window.generation;
     stream.reset(std::exchange(window.stream, nullptr));
     lock.unlock();
-    // The SR writer and present guides have different consumers. A private
-    // decode or an indirect submission does not certify the camera for NR/FG.
-    const bool verified = stream->decoder.VerifyMotion(context, stream->fields);
-    if (!verified) {
+    // The current dispatch already checked b1 before reconstructing velocities.
+    // Pending telemetry cannot certify a camera or veto the phase-free field.
+    bool pending = false;
+    const bool verified = stream->decoder.VerifyMotion(context, stream->fields, &pending);
+    if (!verified && !pending) {
       stream->fields.motion.Reset();
       stream->fields.coverage.Reset();
     }
@@ -328,13 +329,19 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
     lock.unlock();
     // Only the current base can acquire this texture. A late counter must
     // never certify the next decode, even when the texture pointer is reused.
-    auto receipt = stream->audit->Poll(context, sequence, epoch);
+    bool pending = false;
+    auto receipt = stream->audit->Poll(context, sequence, epoch, &pending);
     stream->motion_pending = false;
     lock.lock();
     if (window.generation != generation || !window.Current()) return std::nullopt;
     auto& counts = window.counts;
     ++counts.motion_checks;
     auto& fields = stream->fields;
+    if (!pending) {
+      fields.motion.Reset();
+      fields.coverage.Reset();
+      fields.discovered_motion = false;
+    }
     if (receipt && receipt->frame.epoch == epoch && receipt->frame.sequence == sequence
         && receipt->width == fields.width && receipt->height == fields.height) {
       ++counts.motion_receipts;
@@ -343,16 +350,16 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
       counts.unknown_pixels = receipt->unknown_pixels;
       counts.partial_motion = receipt->unknown_pixels != 0;
       const uint64_t pixels = uint64_t(fields.width) * fields.height;
-      if (stream->continuous && fields.jitter_known && fields.previous_jitter_known
+      if (stream->continuous
           && receipt->motion && receipt->coverage && pixels && receipt->unknown_pixels == 0
           && pixels == uint64_t(receipt->native_pixels) + receipt->reconstructed_pixels
           && receipt->discovered_motion == (pixels == receipt->native_pixels)) {
         fields.motion = std::move(receipt->motion);
         fields.coverage = std::move(receipt->coverage);
         fields.discovered_motion = receipt->discovered_motion;
-        ++counts.motion_deliveries;
       }
     }
+    if (fields.motion) ++counts.motion_deliveries;
     window.stream = stream.release();
   }
   if (window.stream->audit && !window.stream->fields.motion && !window.stream->fields.depth) return std::nullopt;
@@ -468,12 +475,11 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       stream->camera.Reset();
       camera = {};
     }
-    stream->continuous = camera.continuous && orientation && stream->phase_flipped == orientation
+    stream->continuous = camera.image_history && orientation && stream->phase_flipped == orientation
         && stream->fields.frame.sequence + 1 == pass.frame.sequence;
     stream->phase_flipped = orientation;
-    // The photometric audit verifies the decode for covered pixels. A
-    // sampling convention and full coverage require separate evidence.
-    // Never use the validity mask as a full-field velocity texture.
+    // A learned marker or evidence of holes requires current coverage.
+    // Dense velocities are normalized and masked by this frame's dispatch.
     stream->fields = {};
     stream->fields.jitter_known = false;
     stream->motion_pending = false;
@@ -493,7 +499,12 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         fields.previous_jitter_known = true;
         fields.previous_jitter_x = camera.previous_jitter_x;
         fields.previous_jitter_y = *orientation ? -camera.previous_jitter_y : camera.previous_jitter_y;
-        stream->motion_pending = needs_motion && proven && candidate.convention_known && candidate.receipt_queued;
+      }
+      stream->motion_pending = needs_motion && proven && candidate.convention_known && candidate.receipt_queued;
+      if (stream->motion_pending && stream->continuous && !candidate.coverage_insufficient) {
+        fields.motion = std::move(candidate.motion);
+        fields.coverage = std::move(candidate.coverage);
+        fields.discovered_motion = true;
       }
     }
     std::unique_lock lock(window.mutex);
@@ -561,13 +572,14 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     return std::abs(x - reference.jitter_x) < 1.e-5f && std::abs(y - reference.jitter_y) < 1.e-5f;
   };
   const bool exposure_pair = previous.pre_exposure_known && fields.pre_exposure_known;
-  const bool continuous = previous.frame.sequence + 1 == pass.frame.sequence
+  const bool motion_history = previous.frame.sequence + 1 == pass.frame.sequence
       && previous.frame.epoch == pass.frame.epoch && previous.width == fields.width && previous.height == fields.height
       && previous.layout == fields.layout && previous.shader_generation == fields.shader_generation
       && previous.packed_globals == fields.packed_globals
       && previous.output_id && previous.output_id == fields.history_id && pass.qpc > stream->qpc
-      && !same_phase(fields.jitter_x, fields.jitter_y, previous)
-      && (!fields.previous_jitter_known || same_phase(fields.previous_jitter_x, fields.previous_jitter_y, previous))
+      && (!fields.previous_jitter_known || same_phase(fields.previous_jitter_x, fields.previous_jitter_y, previous));
+  // Only a temporal color writer needs to reconcile exposure histories.
+  const bool continuous = motion_history
       && (!exposure_pair || std::abs(fields.history_pre_exposure_scale * previous.pre_exposure - fields.pre_exposure)
               <= 1.e-5f * fields.pre_exposure);
 
@@ -666,14 +678,14 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     }
   }
   stream->qpc = pass.qpc;
-  stream->motion_pending = needs_motion && continuous && !fields.camera_known;
-  if (!needs_motion || (!fields.camera_known && !stream->motion_pending)) {
+  stream->motion_pending = needs_motion && motion_history && !fields.camera_known;
+  if (!needs_motion || !motion_history) {
     fields.motion.Reset();
     fields.coverage.Reset();
   }
   stream->fields = std::move(fields);
   stream->committed = committed;
-  stream->continuous = continuous;
+  stream->continuous = motion_history;
   stream->reset = !committed && !conditional;
   if (reset && !stream->reset) stream->last_reset = pass.frame.sequence;
   {
