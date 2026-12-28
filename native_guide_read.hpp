@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <utility>
 
@@ -80,6 +81,9 @@ struct GuideReadPacket {
   uintptr_t frontend = 0;
   uintptr_t application_buffer = 0;
   uint64_t buffer_generation = 0;
+  uintptr_t sr_output = 0;
+  uint64_t sr_output_generation = 0;
+  std::optional<uint32_t> recording_viewport;  // Reject conflicting views, never assign a frame.
   uint64_t capture_serial = 0;
   uint64_t configuration = 0;
   // Optional scene-depth reads have stricter ordering than SR-owned clones.

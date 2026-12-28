@@ -583,8 +583,8 @@ inline std::vector<PendingSubmission> BeginSubmission(
   return pending;
 }
 
-// The source owner calls this after recording its tracked clone writes. Two
-// capture owners on one recording make the one-reader seam ambiguous.
+// Each set of clone writes remains a tracked use of the game recording.
+// Only its last unambiguous SR reader is appended to the Execute batch.
 inline bool RegisterGuideRead(const RecordingStatus& status, const std::shared_ptr<native_guide_queue::GuideReadPacket>& read) {
   const std::lock_guard lock(tracker_mutex);
   if (read == nullptr || read->recording != std::pair{status.list, status.generation}
@@ -601,10 +601,20 @@ inline bool RegisterGuideRead(const RecordingStatus& status, const std::shared_p
     generation.scene_read = read;
     return true;
   }
-  if (generation.guide_read != nullptr) {
-    generation.guide_read.reset();
-    generation.guide_read_conflict = true;
-    return false;
+  if (const auto& prior = generation.guide_read) {
+    const bool same_output = read->sr_output && read->sr_output_generation
+        && read->sr_output == prior->sr_output && read->sr_output_generation == prior->sr_output_generation
+        && read->device == prior->device && read->present_queue == prior->present_queue
+        && read->frontend_owner.lock() == prior->frontend_owner.lock()
+        && read->buffer_generation == prior->buffer_generation && read->configuration == prior->configuration
+        && read->capture_serial > prior->capture_serial;
+    if (!same_output || (prior->recording_viewport && read->recording_viewport
+                         && prior->recording_viewport != read->recording_viewport)) {
+      generation.guide_read.reset();
+      generation.guide_read_conflict = true;
+      return false;
+    }
+    if (!read->recording_viewport) read->recording_viewport = prior->recording_viewport;
   }
   generation.guide_read = read;
   return true;

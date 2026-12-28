@@ -3973,6 +3973,10 @@ inline void RegisterPresentGuideRead(PresentGuideSet* capture, ID3D12GraphicsCom
   read->frontend_owner = stream.standalone_dx12_guide_frontend;
   read->application_buffer = application_buffer;
   read->buffer_generation = buffer_generation;
+  read->sr_output = capture->sr_source.resource;
+  read->sr_output_generation = capture->sr_source.resource_generation;
+  const auto& sdk = streamline_output_context;
+  if (!sdk.source_ambiguous && sdk.source == capture->sr_source) read->recording_viewport = sdk.viewport;
   read->capture_serial = capture->serial;
   read->configuration = capture->sr_configuration;
   if (previous && previous->device == read->device && previous->present_queue == read->present_queue

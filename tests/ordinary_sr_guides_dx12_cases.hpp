@@ -534,6 +534,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
   enum class SameQueueTurn {
     CURRENT, TWO_EVALUATES, OTHER_PROVIDER, OTHER_OUTPUT, SDK_CONFLICT, FULL_CLEAR, UNFORWARDED,
     SDK_NO_MARKER, SDK_WITHDRAWN, SDK_PENDING, BOUND_VIEW, POST_PROCESS, AUTO_TAG, AUTO_TAG_NO_NATIVE,
+    SAME_RECORDING, SECOND_OUTPUT, SECOND_VIEW,
   };
   const auto check_same_queue = [&](SameQueueTurn turn) {
     std::cout << "PRESENT_SAME_QUEUE turn=" << static_cast<unsigned>(turn) << '\n';
@@ -543,7 +544,22 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
           "ordinary same-queue fixture starts without an adaptive BB generation");
     const auto before = native::present_capture_serial;
     gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-    capture_sr(gpu.list.Get(), Inputs::PAIR);
+    const bool conflict = turn == SameQueueTurn::SECOND_OUTPUT || turn == SameQueueTurn::SECOND_VIEW;
+    const auto record = [&](bool second) {
+      funnel_accounting_tests::Restore restore;
+      if (turn == SameQueueTurn::SECOND_VIEW) {
+        auto& sdk = native::streamline_output_context;
+        restore.Value(&sdk);
+        sdk.sr_feature = sl::kFeatureDLSS;
+        sdk.viewport = second ? 84u : 83u;
+        sdk.frame = 123;
+        sdk.source = rate::SourceIdentity{.handle = reinterpret_cast<uintptr_t>(source),
+            .generation = native::features.at(source).source_generation, .device = identity(gpu.device.Get()),
+            .resource = identity(sr_output), .resource_generation = native::AdaptiveResourceGeneration(sr_output)};
+      }
+      evaluate_sr(gpu.list.Get(), true, second && turn == SameQueueTurn::SECOND_OUTPUT);
+    };
+    record(false);
     if (turn == SameQueueTurn::OTHER_PROVIDER) {
       gpu.Transition(other_scene.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
       gpu.Write(other_scene.Get(), 0x6f);
@@ -559,6 +575,27 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     auto packet = candidate->dx12_guide_read;
     auto serial = candidate->serial;
     const auto output_owner = candidate->dx12_ordered_sr_output;
+    const auto first = packet;
+    const auto first_marker = candidate->marker;
+    const bool repeat = turn == SameQueueTurn::SAME_RECORDING || conflict;
+    if (repeat) {
+      record(true);
+      const auto last = std::ranges::max_element(native::present_guide_sets, {}, &native::PresentGuideSet::serial);
+      Check(last->serial > serial && last->sr_recording == candidate->sr_recording
+                && (last->sr_source.resource != candidate->sr_source.resource) == (turn == SameQueueTurn::SECOND_OUTPUT)
+                && !addon::submission::ResourceReleasable(first_marker),
+            "both game evaluates share a live recording and retain the first clone writes");
+      if (conflict) {
+        Check(!last->dx12_guide_read, "two different outputs or views cannot share the recording's reader");
+      } else {
+        Check(last->dx12_guide_read && last->dx12_guide_read != first
+                  && last->dx12_guide_read->motion_clone != first->motion_clone
+                  && last->dx12_guide_read->depth_clone != first->depth_clone,
+              "the second evaluation owns fresh inputs on the same output");
+        packet = last->dx12_guide_read;
+        serial = last->serial;
+      }
+    }
     const auto foreign = reinterpret_cast<uintptr_t>(&turn);
     if (turn == SameQueueTurn::OTHER_OUTPUT) {
       const std::array foreign_buffers{identity(other_scene.Get())};
@@ -595,8 +632,14 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     const bool submitted = turn != SameQueueTurn::UNFORWARDED;
     if (submitted) {
       submit();
-      Check(packet->forwarded_with_receipt.load() && packet->producer_queue.Get() == gpu.queue.Get(),
-            "the private read actually follows one application Direct submission");
+      if (repeat) {
+        Check(!first->forwarded_with_receipt.load() && !addon::submission::ResourceReleasable(first_marker),
+              "only the last unambiguous reader can run, and the list is still replayable");
+      }
+      if (!conflict) {
+        Check(packet->forwarded_with_receipt.load() && packet->producer_queue.Get() == gpu.queue.Get(),
+              "the private read actually follows one application Direct submission");
+      }
       if (turn == SameQueueTurn::TWO_EVALUATES) {
         // The game updates the same view again before presenting it.
         reopen();
@@ -641,7 +684,8 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
                 && stream.OrdinarySrReader(), "requested Auto FG leaves the actual ordinary reader in place");
       native::independent_fg_enabled.store(0);
     }
-    const bool expected = auto_tag || turn == SameQueueTurn::CURRENT || turn == SameQueueTurn::FULL_CLEAR
+    const bool expected = auto_tag || turn == SameQueueTurn::SAME_RECORDING
+        || turn == SameQueueTurn::CURRENT || turn == SameQueueTurn::FULL_CLEAR
         || turn == SameQueueTurn::OTHER_OUTPUT || turn == SameQueueTurn::TWO_EVALUATES
         || turn == SameQueueTurn::SDK_NO_MARKER || turn == SameQueueTurn::BOUND_VIEW || turn == SameQueueTurn::POST_PROCESS;
     const auto plan = scene::Read(stream.application_output).plan;
@@ -670,13 +714,19 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     model_parameter_observer = {};
     swap();
     reopen();
+    if (repeat) {
+      const addon::RuntimeLock lock(native::runtime_mutex);
+      native::PruneCompletedSubmissionUses();
+      Check(addon::submission::ResourceReleasable(first_marker), "retire the superseded clone writes after Reset");
+    }
   };
   scene::SetEnabled(false);
   for (const auto turn : {SameQueueTurn::CURRENT, SameQueueTurn::TWO_EVALUATES, SameQueueTurn::OTHER_PROVIDER,
                           SameQueueTurn::OTHER_OUTPUT, SameQueueTurn::SDK_CONFLICT, SameQueueTurn::FULL_CLEAR,
                           SameQueueTurn::UNFORWARDED, SameQueueTurn::SDK_NO_MARKER, SameQueueTurn::SDK_WITHDRAWN,
                           SameQueueTurn::SDK_PENDING, SameQueueTurn::BOUND_VIEW, SameQueueTurn::POST_PROCESS,
-                          SameQueueTurn::AUTO_TAG}) {
+                          SameQueueTurn::AUTO_TAG, SameQueueTurn::SAME_RECORDING,
+                          SameQueueTurn::SECOND_OUTPUT, SameQueueTurn::SECOND_VIEW}) {
     check_same_queue(turn);
   }
   // Keep the physical DXGI fixture alive but withhold only the native

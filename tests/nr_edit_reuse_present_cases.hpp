@@ -709,8 +709,10 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       create_source();
       const auto other_view = std::tuple{color, motion, depth, sr_output, base, sr_handle};
       create_source();
-      const auto evaluate_source = [&](ID3D12GraphicsCommandList* commands, bool jitter) {
+      const auto evaluate_source = [&](ID3D12GraphicsCommandList* commands, bool jitter, bool other_output = false) {
+        if (other_output) base.Set(NVSDK_NGX_Parameter_Output, std::get<3>(other_view).Get());
         evaluate_sr(false, jitter, jitter, false, commands);
+        if (other_output) base.Set(NVSDK_NGX_Parameter_Output, sr_output.Get());
       };
       ordinary_sr_guides_dx12_cases::Run(
           gpu, output, sr_handle, sr_output.Get(), motion.Get(), depth.Get(), evaluate_source, finish, submit, swap, reopen);
