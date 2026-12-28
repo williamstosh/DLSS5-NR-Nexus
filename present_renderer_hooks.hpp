@@ -109,8 +109,9 @@ inline void OnStreamPipeline(ID3D12PipelineState* state, const D3D12_PIPELINE_ST
 
 template <size_t Slot, typename Return, typename... Args>
 struct DeviceMethod {
-  using Interface = std::conditional_t<Slot == native_renderer_slots::DEVICE10_PLACED2, ID3D12Device10,
-                    std::conditional_t<Slot == native_renderer_slots::DEVICE8_PLACED1, ID3D12Device8, ID3D12Device>>;
+  using Interface = std::conditional_t<Slot == native_renderer_slots::DEVICE11_SAMPLER2, ID3D12Device11,
+                    std::conditional_t<Slot == native_renderer_slots::DEVICE10_PLACED2, ID3D12Device10,
+                    std::conditional_t<Slot == native_renderer_slots::DEVICE8_PLACED1, ID3D12Device8, ID3D12Device>>>;
   inline static void* original = nullptr;
   inline static detour_guard::Record record;
   inline static const size_t slot = Slot;
@@ -151,14 +152,38 @@ struct DeviceMethod {
     } else {
       forward(device, args...);
       if (!callback) return;
+      if constexpr (Slot == native_renderer_slots::DEVICE_SAMPLER || Slot == native_renderer_slots::DEVICE11_SAMPLER2) {
+        if (SuppressCommandStateObservation() || bridge::IsCarrierProcess()) return;
+        GuardHook([&] {
+          ID3D12Device* base = device;
+          auto owner = FindDevice(base);
+          Microsoft::WRL::ComPtr<ID3D12Device> canonical;
+          if constexpr (Slot == native_renderer_slots::DEVICE11_SAMPLER2) {
+            if (!owner && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&canonical)))) {
+              base = canonical.Get();
+              owner = FindDevice(base);
+            }
+          }
+          if (!owner) return;
+          const auto dest = std::get<1>(data).ptr;
+          if (!scene_feed::Enabled()) return owner->samplers.Forget(dest);
+          const auto* desc = std::get<0>(data);
+          if (!desc) return;
+          const InjectedCommandScope inside;
+          owner->samplers.Record(base, dest, scene_feed::render::sampler12::Description::From(*desc));
+        });
+        return;
+      }
       const bool hdr = has_output_pipeline.load(std::memory_order_relaxed);
       if constexpr (Slot == native_renderer_slots::DEVICE_RTV) {
         if (!hdr) return;
       }
       if constexpr (Slot == native_renderer_slots::DEVICE_COPY_BATCH || Slot == native_renderer_slots::DEVICE_COPY) {
         const auto type = std::get<sizeof...(Args) - 1>(data);
-        if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV
-            && (!hdr || type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) return;
+        if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+          if (SuppressCommandStateObservation() || bridge::IsCarrierProcess()) return;
+        } else if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV
+                   && (!hdr || type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) return;
       }
       using Kind = ::scene_feed::d3d12_bindings::Register;
       GuardHook([&] {
@@ -310,6 +335,8 @@ using Srv = DeviceMethod<native_renderer_slots::DEVICE_SRV, void, ID3D12Resource
 using Uav = DeviceMethod<native_renderer_slots::DEVICE_UAV, void, ID3D12Resource*, ID3D12Resource*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE>;
 using Rtv = DeviceMethod<native_renderer_slots::DEVICE_RTV, void, ID3D12Resource*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE>;
 using Dsv = DeviceMethod<native_renderer_slots::DEVICE_DSV, void, ID3D12Resource*, const D3D12_DEPTH_STENCIL_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE>;
+using Sampler = DeviceMethod<native_renderer_slots::DEVICE_SAMPLER, void, const D3D12_SAMPLER_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE>;
+using Sampler2 = DeviceMethod<native_renderer_slots::DEVICE11_SAMPLER2, void, const D3D12_SAMPLER_DESC2*, D3D12_CPU_DESCRIPTOR_HANDLE>;
 using Batch = DeviceMethod<native_renderer_slots::DEVICE_COPY_BATCH, void, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, UINT,
                            const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, D3D12_DESCRIPTOR_HEAP_TYPE>;
 using Copy = DeviceMethod<native_renderer_slots::DEVICE_COPY, void, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE>;
@@ -345,16 +372,20 @@ inline std::array<detour_guard::Hook, sizeof...(Method)> Describe(void** table) 
                              .record = &Method::record}...};
 }
 
-// Placement is optional. Missing device revisions or an unavailable method
-// leave that allocation unknown without changing descriptor or SR coverage.
+// Optional precision: missing device revisions or methods do not change
+// descriptor, SR or other scene field coverage.
 template <class Method>
-inline void ObservePlacement(ID3D12Device* device) {
-  if (Method::original) return;
+inline bool ObserveOptional(ID3D12Device* device) {
   Microsoft::WRL::ComPtr<typename Method::Interface> version;
-  if (FAILED(device->QueryInterface(IID_PPV_ARGS(&version)))) return;
-  const auto hooks = Describe<Method>(*reinterpret_cast<void***>(version.Get()));
+  const HRESULT status = device->QueryInterface(IID_PPV_ARGS(&version));
+  if (FAILED(status)) return status == E_NOINTERFACE;
+  auto** table = *reinterpret_cast<void***>(version.Get());
+  static void* entry = nullptr;
+  if (Method::original) return table[Method::slot] == entry || table[Method::slot] == Method::record.target;
+  entry = table[Method::slot];
+  const auto hooks = Describe<Method>(table);
   size_t failed = 0;
-  detour_guard::AttachAll(hooks, &failed);
+  return detour_guard::AttachAll(hooks, &failed) == hooks.size();
 }
 
 inline void InstallDevice(reshade::api::device* host) {
@@ -376,9 +407,14 @@ inline void InstallDevice(reshade::api::device* host) {
       for (const auto& hook : hooks) detour_guard::Detach(hook);
   }
   if (!devices_hooked) return;
-  ObservePlacement<Placed>(device);
-  ObservePlacement<Placed1>(device);
-  ObservePlacement<Placed2>(device);
+  ObserveOptional<Placed>(device);
+  ObserveOptional<Placed1>(device);
+  ObserveOptional<Placed2>(device);
+  // Any native writer can replace a sampler slot. Both sampler methods
+  // are needed on a runtime exposing ID3D12Device11.
+  const bool sampler_hooks = ObserveOptional<Sampler>(device) && ObserveOptional<Sampler2>(device)
+      && (entries[4] == descriptor_entries[4] || entries[4] == Batch::record.target)
+      && (entries[5] == descriptor_entries[5] || entries[5] == Copy::record.target);
   // HDR composition needs all six descriptor operations. A different
   // RTV entry on a second device cannot invalidate its compute bindings.
   const std::array targets{Cbv::record.target, Srv::record.target, Uav::record.target,
@@ -407,6 +443,7 @@ inline void InstallDevice(reshade::api::device* host) {
     auto owner = std::make_shared<Device>();
     owner->host = host;
     owner->composition_descriptors = composition_descriptors;
+    owner->samplers.available = sampler_hooks;
     owner->scene_stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     devices.emplace(device, std::move(owner));
   }
@@ -460,7 +497,7 @@ inline void Uninstall() {
     Detach<Dsv>();
     dsv_hooked = false;
   }
-  Detach<Placed, Placed1, Placed2>();
+  Detach<Placed, Placed1, Placed2, Sampler, Sampler2>();
   if (devices_hooked) {
     Detach<Pso, Root, Cbv, Srv, Uav, Rtv, Batch, Copy>();
     devices_hooked = false;

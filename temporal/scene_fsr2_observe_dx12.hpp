@@ -637,9 +637,62 @@ inline bool GatherBindings(const ComputeStateFields& state, Device& owner, Gathe
   return true;
 }
 
-inline bool Draw(api::command_list* commands, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) {
+// SetDescriptorHeaps invalidates the graphics and compute descriptor
+// tables. Reuse the pass observer's existing snapshots and restore both
+// before returning the game to its recording. The original heap never
+// changes, so a switch or an exit needs no GPU wait or in-place rewrite.
+inline const GUID kSamplerLease = ModuleScopedGuid(
+    {0x9ef27c41, 0xc744, 0x4cce, {0x87, 0xa4, 0x71, 0xe2, 0xd1, 0xab, 0x4f, 0x19}});
+
+template <class DrawCall>
+inline bool DrawMaterial(api::command_list* commands, const Graphics& graphics, DrawCall draw) {
+  if (!graphics.signature || !graphics.heap_count) return false;
+  const auto run = scene_feed::render::internal::Current(commands->get_device());
+  if (!run || !run->plan.bias) return false;
+  const auto owner = Owner(commands->get_device());
+  if (!owner || !owner->samplers.available) return false;
+  auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(commands->get_native());
+  ID3D12DescriptorHeap* heaps[kMaxDescriptorHeaps]{};
+  UINT sampler = graphics.heap_count;
+  for (UINT i = 0; i < graphics.heap_count; ++i) {
+    heaps[i] = graphics.heaps[i];
+    renodx::utils::directx::NativeFromReShadeProxy(&heaps[i]);
+    if (heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) sampler = i;
+  }
+  if (sampler == graphics.heap_count) return false;
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
+  const InjectedCommandScope inside;
+  auto* original = heaps[sampler];
+  const auto mirror = owner->samplers.Acquire(device.Get(), original, graphics, run, kSamplerLease);
+  if (!mirror) return false;
+  bool recorded = false;
+  WithShadow(list, [&](const ComputeStateFields& state) {
+    if (!state.heaps_known || !state.root_arguments_known) return;
+    heaps[sampler] = mirror->views.Get();
+    list->SetDescriptorHeaps(graphics.heap_count, heaps);
+    for (UINT i = 0; i < graphics.root_arguments.size(); ++i) {
+      const auto& table = graphics.root_arguments[i];
+      if (table.address) list->SetGraphicsRootDescriptorTable(i, {mirror->Translate(table.address)});
+    }
+    draw();
+    recorded = true;
+    heaps[sampler] = original;
+    list->SetDescriptorHeaps(graphics.heap_count, heaps);
+    graphics.Restore(list);
+    for (UINT i = 0; i < kMaxRootParameters; ++i) {
+      const auto& argument = state.root_arguments[i];
+      if (argument.kind == RootArgumentKind::kTable) list->SetComputeRootDescriptorTable(i, {argument.address});
+    }
+  });
+  return recorded;
+}
+
+template <class DrawCall>
+inline bool SceneDraw(api::command_list* commands, uint32_t vertices, uint32_t instances, DrawCall draw) {
   auto* recording = Current(commands);
   if (!recording || !vertices || !instances || recording->predicated) return false;
+  bool recorded = false;
   GuardHook([&] {
     const auto& graphics = recording->graphics;
     taa::graph::Step edge;
@@ -665,12 +718,19 @@ inline bool Draw(api::command_list* commands, uint32_t vertices, uint32_t instan
     recording->path.trace.Record(edge);
     if (graphics.depth) recording->path.Write(graphics.depth, graphics.window, true);
     for (uint32_t i = 0; i < edge.writes; ++i) recording->path.Write(edge.write[i], graphics.window);
+    if (scene_feed::render::internal::running.load(std::memory_order_relaxed)) {
+      recorded = DrawMaterial(commands, graphics, draw);
+    }
   });
-  return false;
+  return recorded;
 }
 
-inline bool DrawIndexed(api::command_list* commands, uint32_t indices, uint32_t instances, uint32_t, int32_t, uint32_t) {
-  return Draw(commands, indices, instances, 0, 0);
+inline bool Draw(api::command_list* commands, uint32_t vertices, uint32_t instances, uint32_t first, uint32_t start) {
+  return SceneDraw(commands, vertices, instances, [&] { commands->draw(vertices, instances, first, start); });
+}
+
+inline bool DrawIndexed(api::command_list* commands, uint32_t indices, uint32_t instances, uint32_t first, int32_t base, uint32_t start) {
+  return SceneDraw(commands, indices, instances, [&] { commands->draw_indexed(indices, instances, first, base, start); });
 }
 
 inline void Submit(api::command_queue*, api::command_list* commands) {

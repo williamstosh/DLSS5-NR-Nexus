@@ -189,6 +189,7 @@
 #include "temporal/scene_taa_dx12.hpp"
 #include "temporal/scene_feed_dx11.hpp"
 #include "temporal/scene_render_controls.hpp"
+#include "temporal/scene_mip_dx12.hpp"
 #include "sr/scene_dx11.hpp"
 #include "temporal/scene_engine_runtime.hpp"
 #include "temporal/standalone_depth_dx11.hpp"

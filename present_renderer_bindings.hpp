@@ -62,6 +62,7 @@ inline void OnCreate(ID3D12Device* device, ID3D12RootSignature* root, const void
     root1 = converted->Desc_1_1;
   }
   embedded_fsr2::OnLayout(device, root, root1);
+  if (scene_feed::Enabled()) scene_feed::render::sampler12::Ranges::Save(root, root1);
   if ((root1.Flags & D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS) != 0
       || root1.NumParameters > D3D12_MAX_ROOT_COST) return;
   Layout metadata;
@@ -268,6 +269,7 @@ struct View {
 struct Device {
   reshade::api::device* host = nullptr;
   bool composition_descriptors = false;
+  scene_feed::render::sampler12::Registry samplers;
   std::atomic_uint32_t requested = 0;
   std::atomic_uint64_t extent = 0;
 
@@ -412,12 +414,20 @@ inline void OnView(Device* owner, SIZE_T cpu, const Plane& plane, SceneDescripto
 inline void OnCopies(Device* owner, ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type,
                      std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> destinations, const UINT* dst_counts,
                      std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> sources, const UINT* src_counts) {
+  const bool samplers = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
   if ((type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV
-       && type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+       && type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !samplers)
       || sources.empty() || destinations.empty()) return;
   const UINT stride = type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && owner->scene_stride
       ? owner->scene_stride : device->GetDescriptorHandleIncrementSize(type);
-  std::unique_lock lock(owner->mutex);
+  if (samplers && !scene_feed::Enabled()) {
+    for (size_t i = 0; i < destinations.size(); ++i) {
+      owner->samplers.Forget(destinations[i].ptr, SIZE_T(dst_counts ? dst_counts[i] : 1) * stride);
+    }
+    return;
+  }
+  std::unique_lock lock(owner->mutex, std::defer_lock);
+  if (!samplers) lock.lock();
   size_t source_index = 0;
   UINT source_offset = 0;
   for (size_t dest_index = 0; dest_index < destinations.size(); ++dest_index) {
@@ -430,6 +440,11 @@ inline void OnCopies(Device* owner, ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_
       const SIZE_T dest = destinations[dest_index].ptr + static_cast<SIZE_T>(dest_offset) * stride;
       if (source_index < sources.size()) {
         const SIZE_T source = sources[source_index].ptr + static_cast<SIZE_T>(source_offset++) * stride;
+        if (samplers) {
+          const InjectedCommandScope inside;
+          owner->samplers.Record(device, dest, std::nullopt, source);
+          continue;
+        }
         const auto found = owner->descriptors.find(source);
         if (found != owner->descriptors.end()) {
           auto copied = found->second;
@@ -438,7 +453,7 @@ inline void OnCopies(Device* owner, ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_
           continue;
         }
       }
-      owner->descriptors.erase(dest);
+      if (!samplers) owner->descriptors.erase(dest);
     }
   }
 }

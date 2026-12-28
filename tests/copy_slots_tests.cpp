@@ -27,6 +27,8 @@ static_assert(offsetof(ID3D12DeviceVtbl, CreateShaderResourceView) / sizeof(void
 static_assert(offsetof(ID3D12DeviceVtbl, CreateUnorderedAccessView) / sizeof(void*) == slots::DEVICE_UAV);
 static_assert(offsetof(ID3D12DeviceVtbl, CreateRenderTargetView) / sizeof(void*) == slots::DEVICE_RTV);
 static_assert(offsetof(ID3D12DeviceVtbl, CreateDepthStencilView) / sizeof(void*) == slots::DEVICE_DSV);
+static_assert(offsetof(ID3D12DeviceVtbl, CreateSampler) / sizeof(void*) == slots::DEVICE_SAMPLER);
+static_assert(offsetof(ID3D12Device11Vtbl, CreateSampler2) / sizeof(void*) == slots::DEVICE11_SAMPLER2);
 static_assert(offsetof(ID3D12DeviceVtbl, CopyDescriptors) / sizeof(void*) == slots::DEVICE_COPY_BATCH);
 static_assert(offsetof(ID3D12DeviceVtbl, CopyDescriptorsSimple) / sizeof(void*) == slots::DEVICE_COPY);
 static_assert(offsetof(ID3D12DeviceVtbl, CreatePlacedResource) / sizeof(void*) == slots::DEVICE_PLACED);
