@@ -1395,7 +1395,35 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
                                                    IUnknown* queue, bool d3d11, bool dlaa_source = false);
 inline bool OrderStandaloneDx12GuideRead(const PresentGuideSet& capture, ID3D12CommandQueue* queue);
 inline void BindApplicationTagsDx12(temporal_backend::FrameDx12& frame, const ordinary_sl_guides::Receipt& tags,
-                                    bool force_flow);
+                                    bool force_flow, const FeatureState* native = nullptr);
+
+// Only the selected SL fields share this receipt. Keep the NGX originals'
+// identities and their private reader's independent retirement.
+inline void FinishApplicationTagsDx12(const ordinary_sl_guides::Receipt& tags, const temporal_backend::FrameDx12& frame,
+                                      const PresentGuideSet* native, bool supplied_depth, output_framerate::OutputIdentity output,
+                                      const temporal_backend::client::GuideSubmission::ReadPoint& point,
+                                      temporal_backend::client::Delivery* delivery) {
+  const bool motion = frame.native_motion && frame.native_motion == tags.motion.texture.Get();
+  const bool depth = frame.native_depth && frame.native_depth == tags.depth.texture.Get();
+  if (motion) tags.motion.MarkRead(point);
+  if (depth) tags.depth.MarkRead(point);
+  if (!delivery || (!depth && !(motion && delivery->HasGameMotion()))) return;
+  ordinary_sl_guides::ConfirmRead(tags, output, reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.color)));
+  if (delivery->HasGameMotion()) {
+    if (motion) delivery->native_motion_source = tags.motion.identity;
+    else if (native) delivery->native_motion_source = native->native_motion_source;
+  }
+  if (depth) delivery->native_depth_source = tags.depth.identity;
+  else if (native && supplied_depth) delivery->native_depth_source = native->native_depth_source;
+  if (!native || !native->dx12_full_sr_output || !supplied_depth || !frame.native_jitter_known) return;
+  // The serial identifies the current SR turn. Stamp the original identities
+  // actually read from each provider, never the absent sibling in the NGX packet.
+  const bool tag_phase = tags.parameters && tags.jitter_known && (motion || !LookJitter(native->contract));
+  const auto jitter = tag_phase ? std::array{tags.parameters->jitter_x, tags.parameters->jitter_y}
+                                : std::array{native->contract.jitter_x, native->contract.jitter_y};
+  delivery->StampNativePair(native->serial, delivery->native_motion_source, delivery->native_depth_source,
+                            frame.source_generation, frame.source_sequence, jitter);
+}
 #if defined(NR_NEXUS_DEV_CONTROL)
 inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color, ID3D12CommandQueue* queue,
                                    const PresentGuideSet* selected, const char* consumer, bool nr_picked = false);
@@ -7064,9 +7092,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     if (native_guides_match) {
       if (!base_order) slot->temporal_guide_read = guides->dx12_guide_read;
       const auto& native_contract = guides->contract;
-      auto* motion_guide = (target.scene_force_flow || (ordered_read && !target.temporal_native_motion) ? nullptr
+      auto* motion_guide = (target.scene_force_flow || target.ordinary_sl_motion
+          || (ordered_read && !target.temporal_native_motion) ? nullptr
           : (slot->temporal_guide_read ? slot->temporal_guide_read->motion.Get() : guides->motion));
-      auto* depth_guide = (ordered_read && !target.temporal_native_depth ? nullptr
+      auto* depth_guide = (target.ordinary_sl_depth || (ordered_read && !target.temporal_native_depth) ? nullptr
           : (slot->temporal_guide_read ? slot->temporal_guide_read->depth.Get() : guides->depth));
       temporal_native_depth = depth_guide != nullptr && target.temporal_native_depth;
       captured_sr_pair = target.temporal_fg_consumer && guides->dx12_full_sr_output
@@ -7114,10 +7143,13 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     }
     // The NR block keeps the original tagged M. Let the depth producer use
     // that same view and phase instead of running a second motion pass.
-    if (!guides && sl_guides && target.ordinary_sl_motion && !needs_motion && !target.temporal_native_depth) {
-      BindApplicationTagsDx12(source_frame, *sl_guides, target.scene_force_flow);
+    if (sl_guides && (target.temporal_fg_consumer
+        || (!guides && target.ordinary_sl_motion && !needs_motion && !target.temporal_native_depth))) {
+      BindApplicationTagsDx12(source_frame, *sl_guides, target.scene_force_flow, guides ? &guides->contract : nullptr);
+      temporal_native_depth = source_frame.native_depth != nullptr;
     }
-    const bool tagged_motion = !guides && sl_guides && source_frame.native_motion;
+    const bool tagged_motion = sl_guides && source_frame.native_motion
+        && (!source_frame.motion_includes_jitter || source_frame.native_jitter_known);
     source_frame.want_estimated_depth = needs_depth || (target.temporal_fg_consumer && !separate_flow);
     const auto nvof = tagged_motion ? temporal_backend::NvofOptionDx12{} : RequestedTemporalNvof();
     const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(target.ordinary_attempt.owner));
@@ -7153,10 +7185,6 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               nullptr, 0, nullptr, nvof, target.temporal_xefg_camera && !separate_flow ? &kStandaloneCameraShader : nullptr,
               nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy,
               false, false, native_only, nullptr, nullptr, false, depth_input)) {
-        if (tagged_motion && stream.temporal_nr_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE) {
-          ordinary_sl_guides::ConfirmRead(*sl_guides, target.adaptive_output, backbuffer_identity);
-          stream.temporal_nr_guides.native_motion_source = sl_guides->motion.identity;
-        }
         if (depth_input) stream.PublishOrdinaryDepth12(stream.temporal_nr_guides);
         if (separate_flow) {
           const auto& flow = stream.temporal_nr_guides;
@@ -7167,10 +7195,15 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
           }
         } else {
           guide_delivery = &stream.temporal_nr_guides;
-          if (target.temporal_delivery != nullptr) *target.temporal_delivery = *guide_delivery;
         }
       }
-      if (tagged_motion && read_point) sl_guides->motion.MarkRead(read_point);
+      if (sl_guides && read_point) {
+        FinishApplicationTagsDx12(*sl_guides, source_frame, guides, temporal_native_depth, target.adaptive_output, read_point,
+                                  guide_delivery == &stream.temporal_nr_guides ? &stream.temporal_nr_guides : nullptr);
+      }
+      if (guide_delivery == &stream.temporal_nr_guides && target.temporal_delivery) {
+        *target.temporal_delivery = *guide_delivery;
+      }
       if (native_guides_match && read_point) {
         guides->standalone_readers.emplace_back(std::move(read_point.fence), read_point.value);
       }
@@ -10272,25 +10305,14 @@ inline void RunPresentPath(
     native_depth_present &= available.depth;
   }
   std::optional<ordinary_sl_guides::Receipt> sl_guides;
-  if (!d3d11 && !game_pair && !stream.temporal_fg_owner && application_frame
+  if (!d3d11 && !game_pair && application_frame && (!stream.temporal_fg_owner || (guides && target.temporal_native_current))
       && target.domain == present_restore_scope::Domain::FINAL_PRESENT
       && (!native_motion_present || !native_depth_present)
       && output_framerate::MatchPresentColorOwner(output, backbuffer_identity)) {
-    sl_guides = ordinary_sl_guides::ReadApplication(output, native_queue, stream.standalone_source_begin_ns,
-        stream.application_time_ns, guides ? &guides->sr_source : nullptr);
-    if (sl_guides) {
-      if (native_motion_present || !sl_guides->motion_compatible || PreferEstimatedMotion()) {
-        sl_guides->motion = {};
-      }
-      if (native_depth_present) {
-        sl_guides->depth = {};
-      }
-      if (!sl_guides->motion.texture && !sl_guides->depth.texture) {
-        sl_guides.reset();
-      } else {
-        target.temporal_native_current = true;
-      }
-    }
+    sl_guides = ordinary_sl_guides::ReadMissing(output, native_queue, stream.standalone_source_begin_ns,
+        stream.application_time_ns, guides ? &guides->sr_source : nullptr,
+        native_motion_present, native_depth_present, PreferEstimatedMotion());
+    if (sl_guides) target.temporal_native_current = true;
   }
   const auto& fields = stream.scene_fields;
   const bool aligned = application_frame && d3d11 && fields
@@ -10549,9 +10571,7 @@ inline void RunPresentPath(
         contract.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
       }
     }
-    if (params) {
-      contract.frame_reset |= params->reset;
-    }
+    if (params && params->reset) contract.frame_reset = 1;
   }
   // Scene inputs can alternate while a capture is in flight. Keep the two
   // incompatible model contracts resident instead of cold-creating on each

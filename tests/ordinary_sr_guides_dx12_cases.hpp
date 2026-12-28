@@ -668,7 +668,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
   check_same_queue(SameQueueTurn::AUTO_TAG_NO_NATIVE);
   rate::RegisterPresentOutput(window, identity(gpu.device.Get()), identity(output.swapchain.Get()),
                               output.BackbufferIdentities());
-  {
+  for (const auto fields : {Inputs::PAIR, Inputs::MOTION, Inputs::DEPTH}) {
     // Use the same physical queue and real wrapped SR call, with an independent
     // guide frontend in place of the ordinary NR-only reader.
     namespace backend = addon::temporal_backend;
@@ -712,13 +712,31 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     companion->destroy = +[](void*) noexcept {};
     backend::client::modules.current = companion;
 
+    namespace tags = native::ordinary_sl_guides;
+    constexpr uint32_t viewport = 195;
+    const auto token = static_cast<uint32_t>(stream.application_sequence + 1);
     auto* const back = application_color();
     gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-    capture_sr(gpu.list.Get(), Inputs::PAIR);
+    if (fields != Inputs::PAIR) {
+      const bool supply_motion = fields == Inputs::DEPTH;
+      sl::Resource image(sl::ResourceType::eTex2d, supply_motion ? game_motion : game_depth);
+      image.state = NATIVE_INPUT_STATE;
+      const auto shape = (supply_motion ? game_motion : game_depth)->GetDesc();
+      const sl::Extent rect{.width = static_cast<uint32_t>(shape.Width), .height = shape.Height};
+      const sl::ResourceTag complement(&image, supply_motion ? sl::kBufferTypeMotionVectors : sl::kBufferTypeDepth,
+                                       sl::ResourceLifecycle::eOnlyValidNow, &rect);
+      tags::FinishTag(tags::SaveBeforeTag(viewport, token, &complement, 1, gpu.list.Get()), true);
+    }
+    capture_sr(gpu.list.Get(), fields);
     submit();
     const auto attempt = native::BeginOrdinaryPresentAttempt(&output.queue, &output);
     const auto now = native::SteadyNowNs();
     Check(attempt && native::AdvanceApplicationInterval(stream, false, now), "begin the shared application interval");
+    // This fixture builds the application turn in place of ObserveTemporalApplication.
+    // The warm-up edit belongs to the previous application frame.
+    stream.temporal_delivery.edited = false;
+    stream.temporal_delivery.nr_workload = 0;
+    stream.temporal_delivery.nr_used_estimated_guides = false;
     auto frame = stream.temporal_source.pair.current;
     frame.source.sequence = stream.application_sequence;
     frame.time.ticks = now;
@@ -730,33 +748,77 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     auto* capture = native::SelectStandaloneNativeGuides(stream, back, gpu.queue.Get(), false);
     Check(!stream.OrdinarySrReader() && stream.temporal_source.pair.continuous && capture && capture->source_handle == source
               && capture->dx12_ordered_sr_output == key && !capture->native_copy_tail.sealed && capture->SingleViewPacket(),
-          "one complete SR snapshot belongs to the independent reader on this application frame");
+          "the private SR snapshot belongs to the independent reader on this application frame");
     const auto packet = capture->dx12_guide_read;
+    std::optional<tags::Receipt> extra;
+    if (fields != Inputs::PAIR) {
+      if (fields == Inputs::MOTION) {
+        tags::ObserveEvaluate({.viewport = viewport, .frame = token, .source = capture->sr_source, .sr_feature = sl::kFeatureDLSS},
+                              capture->sr_recording, {true, false}, capture->sr_configuration, true);
+      }
+      const addon::RuntimeLock lock(native::runtime_mutex);
+      extra = tags::ReadApplication(key, gpu.queue.Get(), stream.standalone_source_begin_ns, now, &capture->sr_source);
+      Check(extra && extra->evaluated == (fields == Inputs::MOTION)
+                && static_cast<bool>(extra->motion.snapshot) == !packet->motion
+                && static_cast<bool>(extra->depth.snapshot) == !packet->depth,
+            "the submitted SL tag fills only the role not saved by NGX, also without an Evaluate marker");
+    }
+    auto* expected_motion = packet->motion ? packet->motion.Get() : extra->motion.texture.Get();
+    auto* expected_depth = packet->depth ? packet->depth.Get() : extra->depth.texture.Get();
     scene::Observe(frame, key.generation,
                    scene::Resolve(frame, {.nr = true, .fg = true, .allow_estimation = true}, {}), now);
     const auto calls = model_calls;
     model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* parameters) {
-      Check(scene::Read(key).plan.estimate_motion
-                && native::GetD3D12Resource(parameters, "DLSSNR.MVec") == packet->motion.Get()
-                && native::GetD3D12Resource(parameters, "DLSSNR.Depth") == packet->depth.Get(),
+      std::cout << "PRESENT_SHARED_NR ngx=" << static_cast<unsigned>(fields)
+                << " actual_motion=" << (native::GetD3D12Resource(parameters, "DLSSNR.MVec") == expected_motion)
+                << " actual_depth=" << (native::GetD3D12Resource(parameters, "DLSSNR.Depth") == expected_depth) << std::endl;
+      Check((extra || scene::Read(key).plan.estimate_motion)
+                && native::GetD3D12Resource(parameters, "DLSSNR.MVec") == expected_motion
+                && native::GetD3D12Resource(parameters, "DLSSNR.Depth") == expected_depth,
             "the NR model reads the actual private pair before submission confirms its evidence");
     };
+    if (fields == Inputs::MOTION) {
+      native::RecordStandaloneD3DSource(&output.queue, &output, native::StandaloneSourceTurn::EARLY_GUIDES);
+      Check(records == 1 && stream.standalone_guides.HasGuides(stream.temporal_epoch, frame.source.sequence),
+            "the early independent reader submits NGX motion with the SDK depth");
+    }
     native::RunPresentPath(&output.queue, &output);
     model_parameter_observer = {};
     native::EndOrdinaryPresentAttempt(attempt);
     finish();
     const auto observed = scene::Read(key);
     const auto& nr = observed.consumers[static_cast<size_t>(scene::Consumer::NR)];
+    const auto& shared_pair = stream.temporal_delivery;
+    std::cout << "PRESENT_SHARED_FG ngx=" << static_cast<unsigned>(fields)
+              << " seq=" << frame.source.sequence << " nr=" << model_calls - calls << " records=" << records
+              << " pair=" << shared_pair.HasNativePair(stream.temporal_epoch, frame.source.sequence)
+              << " inputs=" << (shared_pair.guides.motion == expected_motion) << '/' << (shared_pair.guides.depth == expected_depth)
+              << " origins=" << (shared_pair.native_motion_source == identity(game_motion))
+              << '/' << (shared_pair.native_depth_source == identity(game_depth))
+              << " sources=" << static_cast<unsigned>(nr.motion) << '/' << static_cast<unsigned>(nr.depth)
+              << " reliable=" << observed.plan.reliable_pair << " flow=" << observed.plan.estimate_motion << std::endl;
     Check(model_calls == calls + 1 && records == 1 && packet->producer_queue.Get() == gpu.queue.Get()
               && stream.temporal_delivery.HasNativePair(stream.temporal_epoch, frame.source.sequence)
+              && stream.temporal_delivery.HasGameMotion() && !stream.temporal_delivery.nr_used_estimated_guides
+              && stream.temporal_delivery.guides.motion == expected_motion && stream.temporal_delivery.guides.depth == expected_depth
+              && stream.temporal_delivery.native_motion_source == identity(game_motion)
+              && stream.temporal_delivery.native_depth_source == identity(game_depth)
               && nr.sequence == frame.source.sequence && nr.motion == scene::Source::GAME && nr.depth == scene::Source::GAME
               && observed.plan.native_motion && observed.plan.native_depth && observed.plan.reliable_pair
               && !observed.plan.estimate_motion && observed.plan.availability == scene::Availability::VALID,
           "shared FG delivery and the NR receipt refine one ordered pair without a second producer");
+    if (extra) {
+      const auto& snapshot = extra->motion.snapshot ? extra->motion.snapshot : extra->depth.snapshot;
+      Check(snapshot->read.fence == stream.temporal_delivery.fence && snapshot->read.value == stream.temporal_delivery.value
+                && !capture->standalone_readers.empty(), "SL and NGX retain the same submitted guide read");
+      const addon::RuntimeLock lock(native::runtime_mutex);
+      tags::Retire(viewport);
+    }
     stream.RetireDx12GuideFrontend();
     stream.temporal_fg_owner = false;
     stream.temporal_frontend = 0;
     stream.temporal_delivery = {};
+    stream.standalone_submission.RetireCompleted(&stream.standalone_guides);
     stream.temporal_nr_submission.RetireCompleted(&stream.temporal_nr_guides);
     native::standalone_sr_watch.Reset();
     swap();

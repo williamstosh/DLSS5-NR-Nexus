@@ -131,11 +131,13 @@ AMD 和 Intel 用例可分别运行。`sr-provider-vk` 的 `$ffxVkDir` 需包含
 以下用例不需要游戏。普通构建采用本次构建的 `Release/NR-Nexus/nexus-temporal.dll` 与同一树的着色器，DEV 改用 `build/dev-control` 下的对应文件和 `-DevControlMode On`。
 
 ```powershell
-./tools/run-tests.ps1 -Suite fg-native -NativeCase ordinary-scene-depth,present-guide-models -SoftwareOnly -DevControlMode Off
+./tools/run-tests.ps1 -Suite fg-native -NativeCase ordinary-scene-depth,present-guide-models,ordinary-sr-guides -SoftwareOnly -DevControlMode Off
 ./tools/run-tests.ps1 -Suite temporal-submission -DevControlMode Off -TemporalCompanionPath build/Release/NR-Nexus/nexus-temporal.dll -ShaderIncludeDirectory build/dlss5.include
 ```
 
-- `ordinary-scene-depth` 使用 WARP、双缓冲 DXGI 和生产 Present 回调，模拟 ReShade 元数据、伴随模块与 NR。核对交替深度、预热、NR 绑定与写回、透明度、未知游戏提交、恒定深度、关闭、退避及恢复。重启观察时从 D32 切换到 D32S8，比较游戏深度与当帧快照的每个像素，确认分开转换状态的模板面仍保留两区原值。SR 只核对输入交付。
+- `ordinary-scene-depth` 使用 WARP、双缓冲 DXGI 和生产 Present 回调，模拟 ReShade 元数据、伴随模块与 NR。核对交替深度、预热、NR 绑定与写回、透明度、未知游戏提交、恒定深度、关闭、退避及恢复。重启观察时从 D32 切换到 D32S8，比较游戏深度与当帧快照的每个像素，确认分开转换状态的模板面仍保留两区原值。检查连续帧只有 Streamline 运动时，NR 直接使用相同纹理，生成深度引导不再发起光流；游戏深度恢复后，两个输入均来自游戏。SR 只核对输入交付。
+- `present-guide-models` 在同一 Direct 队列上注册两个独立输出。预读或提交失败不占用标签；提交成功后，只有同一输出可以继续读取，旧式标签重新提交时重新确定归属。
+- `ordinary-sr-guides` 检查已提交的 NGX 私有输入和 Streamline 标签如何按项补全。以送入 NR 的纹理、独立 FG 的输入身份和读取围栏核对两种互补方向；与 `present-guide-models` 一起检查明确冲突的标签不参与补全。
 - 指定 `-TemporalCompanionPath` 时先跑普通 `temporal-submission`，再以实装格式读取对应着色器，在 WARP 上执行 `resolved-depth`。单独验证伴随模块输出、原生 M 和 D 的独立转换、可选平面与估算运动混合，包含 D32S8 快照经深度视图归一化到 R16 的正反向读回，不执行 NGX。两个用例均沿用测试目录的依赖哈希与自动收尾。
 
 ## NVIDIA VSR（D3D12）

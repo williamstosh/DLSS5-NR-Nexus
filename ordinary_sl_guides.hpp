@@ -475,6 +475,20 @@ inline std::optional<Receipt> ReadApplication(output_framerate::OutputIdentity o
   return result;
 }
 
+// NGX snapshots take precedence per field. A missing source marker is not
+// a conflict, while ReadApplication rejects an explicitly different source.
+inline std::optional<Receipt> ReadMissing(output_framerate::OutputIdentity owner, ID3D12CommandQueue* queue,
+                                          int64_t begin, int64_t end, const output_framerate::SourceIdentity* source,
+                                          bool have_motion, bool have_depth, bool force_flow) {
+  if ((have_motion || force_flow) && have_depth) return std::nullopt;
+  auto tags = ReadApplication(owner, queue, begin, end, source);
+  if (!tags) return std::nullopt;
+  if (have_motion || force_flow || !tags->motion_compatible) tags->motion = {};
+  if (have_depth) tags->depth = {};
+  if (!tags->motion.texture && !tags->depth.texture) return std::nullopt;
+  return tags;
+}
+
 inline std::optional<Receipt> ReadApplicationTags(output_framerate::OutputIdentity owner, ID3D12CommandQueue* queue,
                                                   int64_t begin, int64_t end) {
   return ReadApplication(owner, queue, begin, end);

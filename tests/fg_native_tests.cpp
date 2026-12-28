@@ -6838,7 +6838,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         };
         companion->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
         companion->destroy = +[](void*) noexcept {};
-        const auto check_direct = [&](bool have_motion, bool have_depth, bool reject_early = false) {
+        const auto check_direct = [&](bool have_motion, bool have_depth, bool reject_early = false, bool conflict = false) {
           const auto sequence = ++sr.sr_sequence;
           direct.temporal_source.pair.current.source.sequence = direct.standalone_source.source_sequence = sequence;
           auto& set = native::present_guide_sets[0];
@@ -6865,8 +6865,31 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           set.depth = depth.Get();
           const auto before = static_cast<uint8_t>(42 + sequence);
           gpu.Write(color.Get(), before);
+          namespace tags = native::ordinary_sl_guides;
+          constexpr uint32_t viewport = 78;
+          if (conflict) {
+            const auto token = static_cast<uint32_t>(sequence);
+            sl::Resource image(sl::ResourceType::eTex2d, motion.Get());
+            image.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            const sl::Extent rect{.width = 8, .height = 8};
+            const sl::ResourceTag tag(&image, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &rect);
+            Check(native::InstallPresentSourceHooks(gpu.list.Get()), "observe competing SL guide");
+            gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            tags::FinishTag(tags::SaveBeforeTag(viewport, token, &tag, 1, gpu.list.Get()), true);
+            auto competing = set.sr_source;
+            ++competing.generation;
+            tags::ObserveEvaluate({.viewport = viewport, .frame = token, .source = competing, .sr_feature = sl::kFeatureDLSS},
+                                  submission::ObserveRecording(gpu.list.Get()), {}, set.sr_configuration, true);
+          }
           submit();
           gpu.queue->ExecuteCommandLists(1, batch);
+          if (conflict) {
+            direct.application_time_ns = native::SteadyNowNs();
+            const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+            const auto visible = tags::ReadApplicationTags(direct.application_output, gpu.queue.Get(),
+                                                            direct.standalone_source_begin_ns, direct.application_time_ns);
+            Check(visible && visible->evaluated && visible->motion.snapshot, "the other source really submitted motion");
+          }
           const auto attempt = native::BeginOrdinaryPresentAttempt(&face.queue, &face);
           Check(attempt && native::SelectStandaloneNativeGuides(direct, color.Get(), gpu.queue.Get(), false, false) == &set,
                 "DX12 direct SR has a selected private reader");
@@ -6906,8 +6929,13 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                 "DX12 direct SR retires its replayable recording after the private read");
           prune();
           set = {};
+          if (conflict) {
+            const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+            tags::Retire(viewport);
+          }
         };
         check_direct(true, true);
+        check_direct(false, true, false, true);
         check_direct(true, false);
         check_direct(false, true);
         check_direct(true, false, true);
