@@ -128,6 +128,37 @@ int main() try {
   Check(!frame.StartSourceScale(), "automatic source preserves the game's lower setting");
   frame.width = 1920;
   frame.height = 1080;
+  auto reduced_source = frame;
+  probe::SourceSize sizes;
+  sizes.Posted(frame, 1280, 720, 2);
+  struct Screen {
+    uint32_t calls, width, height;
+    int beforeWidth, beforeHeight;
+    const char* why = "";
+  };
+  sizes.UnityScreen(Screen{3, 1280, 720, 1920, 1080});
+  reduced_source.width = 1280;
+  reduced_source.height = 720;
+  sizes.Observe(reduced_source);
+  sizes.Posted(reduced_source, 960, 540, 3);
+  sizes.UnityScreen(Screen{3, 960, 540, 1280, 720, "windowed"});
+  Check(sizes.Owns(reduced_source), "a refused next size cannot discard the one still in effect");
+  sizes.UnityScreen(Screen{4, 960, 540, 1280, 720});
+  reduced_source.width = 960;
+  reduced_source.height = 540;
+  sizes.Observe(reduced_source);
+  Check(sizes.Owns(reduced_source) && sizes.original.width == 1920 && sizes.original.height == 1080,
+        "restore the player's original size across changes of quality");
+  reduced_source.width = 1440;
+  reduced_source.height = 810;
+  Check(!sizes.Owns(reduced_source), "do not replace a subsequent game-side change");
+  sizes.Posted(reduced_source, 1920, 1080, 4);
+  sizes.Observe(frame);
+  Check(!sizes.Owns(frame), "a return to the original size needs no second resize");
+  sizes = {};
+  sizes.Posted(frame, 960, 540, 4);
+  sizes.UnityScreen(Screen{5, 960, 540, 1600, 900});
+  Check(sizes.Owns(frame) && sizes.original.width == 1600, "Unity can keep its swap chain at the window's size");
   probe::UnityScale urp;
   Check(urp.Update(frame, .58f, true, 0.f, false, true) == 0.f,
         "no camera reduction when only final color can be relayed");
@@ -151,7 +182,15 @@ int main() try {
   Check(existing.draw_width == 1113 && existing.draw_height == 626, "use the game's real smaller extent");
   frame.automatic = false;
   frame.ratio = 10000;
-  Check(!frame.StartSourceScale(), "DLAA does not ask to shrink");
+  Check(!frame.StartSourceScale(), "DLAA leaves a native-sized source alone");
+  frame.width = 1280;
+  frame.height = 720;
+  Check(frame.StartSourceScale() && !frame.delivered, "DLAA can return from a lower source before its first delivery");
+  frame.automatic = true;
+  Check(!frame.StartSourceScale(), "an automatic quality request leaves the game's ratio alone");
+  frame.automatic = false;
+  frame.width = frame.output_width;
+  frame.height = frame.output_height;
   frame.ratio = 6667;
   frame.independent = false;
   const auto check_preparation = [&](auto latch) {

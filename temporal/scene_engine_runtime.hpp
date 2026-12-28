@@ -35,8 +35,11 @@ struct ScreenFrame {
   // Select a real source extent before asking the SR consumer to run.
   // A lower game size is already a choice in automatic mode.
   bool StartSourceScale() const noexcept {
-    return independent && sr && ratio && ratio < 10000 && width && height && output_width && output_height
-        && (!automatic || (width == output_width && height == output_height));
+    if (!independent || !sr || !ratio || ratio > 10000 || !width || !height || !output_width || !output_height) return false;
+    const bool native = width == output_width && height == output_height;
+    // PlanResolution can ask for eDlaa as well. A game still at a lower
+    // size cannot deliver the requested native frame before that ask.
+    return ratio == 10000 ? !automatic && !native : !automatic || native;
   }
 
   bool GameScale() const noexcept {
@@ -45,6 +48,46 @@ struct ScreenFrame {
 };
 
 namespace internal {
+
+// PlanResolution counts even a refused attempt. Keep the game size to
+// restore separately, through later requests and changes of quality.
+struct SourceSize {
+  struct Size {
+    uint32_t width = 0, height = 0;
+    bool Matches(const ScreenFrame& frame) const noexcept {
+      return width && width == frame.width && height == frame.height;
+    }
+  };
+  Size initial, original, posted, applied;
+  uint32_t calls = 0;
+  bool unity_called = false;
+
+  void Posted(const ScreenFrame& frame, uint32_t width, uint32_t height, uint32_t before = 0) noexcept {
+    if (!initial.width) original = initial = {frame.width, frame.height};
+    posted = {width, height};
+    calls = before;
+  }
+
+  void Observe(const ScreenFrame& frame) noexcept {
+    if (posted.Matches(frame)) applied = posted;
+  }
+
+  // Screen.width may differ from the swap chain in borderless mode.
+  // The next successful call's beforeWidth would be our own lower size.
+  void UnityScreen(const auto& result) noexcept {
+    if (unity_called || !posted.width || result.calls == calls || *result.why
+        || result.width != posted.width || result.height != posted.height) return;
+    unity_called = true;
+    if (result.beforeWidth > 0 && result.beforeHeight > 0) {
+      original = {static_cast<uint32_t>(result.beforeWidth), static_cast<uint32_t>(result.beforeHeight)};
+    }
+  }
+
+  bool Owns(const ScreenFrame& frame) const noexcept {
+    if (applied.Matches(frame) || posted.Matches(frame)) return !original.Matches(frame);
+    return unity_called && !applied.width && initial.Matches(frame);
+  }
+};
 
 // MFG Unlocker live.cpp, ResolutionLocked and PlanUrp. The carrier can
 // only change a camera's scale when the unscaled game picture reaches an

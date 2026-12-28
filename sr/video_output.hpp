@@ -15,12 +15,11 @@ namespace video {
 using temporal_backend::VideoExtent;
 using temporal_backend::VideoFrameDx12;
 
-// At 1:1 an explicit upscale cannot attach the SR frontend. The Carrier
-// still has its ordinary Present and the same private scene offer. Ask
-// the game for the missing input there, without evaluating a 1:1 pass.
+// When the requested size cannot attach the SR frontend, ask for it
+// through the Carrier's ordinary Present and the same private scene offer.
 inline void RequestSourceScreen(uint32_t width, uint32_t height, HWND startup = nullptr) noexcept {
   const auto requested = sr::ResolveRatio(sr::GameMode::NATIVE_AA, true);
-  if (startup && (requested.Automatic() || !requested.EngineRatio() || requested.EngineRatio() >= 10000)) return;
+  if (startup && (requested.Automatic() || !requested.EngineRatio())) return;
   const auto identity = bridge::ReadSourceIdentity();
   if (!identity) return;
   if (startup) {
