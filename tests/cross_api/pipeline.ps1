@@ -36,6 +36,7 @@ param(
     [ValidateRange(1,2)][int]$SourceDepthDX11,
     [switch]$DepthScene,
     [switch]$SceneFields,
+    [switch]$EmbeddedFsr2,
     [switch]$SceneMotionSnorm,
     [switch]$DepthCamera,
     [switch]$MappedDepthCamera,
@@ -344,6 +345,7 @@ try {
     $arguments = @('--api',$sourceApi,'--width',$Width,'--height',$Height,'--seconds',$Seconds,'--fps',$Fps,'--csv','source.csv')
     if ($legacy) { $arguments += $legacy.arguments }
     $arguments += $displayPlan.arguments
+    if ($EmbeddedFsr2) { $arguments += '--embedded-fsr2' }
     if ($CameraPhase -ge 0) { $arguments += @('--camera-phase',$CameraPhase) }
     if ($IdleProbe) { $arguments += '--idle-probe' }
     if ($NoVulkanSemaphore) { $arguments += '--no-vk-semaphore' }
@@ -385,6 +387,7 @@ try {
     if ($SourceDepthDX10) { $request.source_depth_dx10 = $SourceDepthDX10 }
     if ($DevDepthDX10) { $request.dev_depth_dx10 = 'cpu' }
     if ($SourceDepthDX11) { $request.source_depth_dx11 = $SourceDepthDX11 }
+    if ($EmbeddedFsr2) { $request.embedded_fsr2 = $true }
     if ($SceneFields) { $request.scene_fields = Get-PipelineSceneName $sourceApi }
     if ($SceneFields -and $sourceApi -in 'dx10','dx10.1') { $request.scene_motion_format = 'R32G32_FLOAT' }
     if ($SceneMotionSnorm) { $request.scene_motion_format = 'R16G16B16A16_SNORM' }
@@ -450,6 +453,13 @@ try {
     if ($AutoResizeClient) {
         Assert-PipelineAutoResize $events ([IO.File]::ReadLines((Join-Path $directory 'source.csv'))) $AbruptAt `
             $ResizeAt $ResizeRestoreAt $UseStartupResizeStyle.IsPresent
+    }
+    if ($EmbeddedFsr2) {
+        $last = $events[-1]
+        if (!$started.embedded_fsr2 -or $last.event -ne 'finished' -or !$last.fsr2_frames -or
+            $last.fsr2_frames -ne $last.frames -or $last.fsr2_original -ne $last.frames -or $last.fsr2_changed) {
+            throw 'The passive Bridge did not preserve the source fixture complete FSR2 output.'
+        }
     }
     if ($SceneFields) { Assert-PipelineSceneFields $events $sourceApi $SceneMotionSnorm.IsPresent }
     if ($DepthScene) {

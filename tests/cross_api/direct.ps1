@@ -7,6 +7,7 @@ param(
     [string]$ReShadeBridgeDirectory = 'stock',
     [switch]$NoVulkanWSI,
     [switch]$ExplicitBufferSize,
+    [switch]$SceneFields,
     [switch]$EmbeddedFsr2,
     [switch]$Fsr2Faults,
     # Timed thirds: FSR2, spatial-only with the same sharpening PSO and UAV,
@@ -95,6 +96,7 @@ if ($FullscreenMode -eq 'Borderless' -and $Api -ne 'vk') { $ModeProbe = $true }
 $displayPlan = Get-PipelineDisplayPlan
 $arguments = @('--api',$Api,'--width',$Width,'--height',$Height,'--seconds',$Seconds,'--fps',$Fps,'--csv','source.csv')
 $arguments += $displayPlan.arguments
+if ($SceneFields) { $arguments += '--scene-fields' }
 if ($ExplicitBufferSize) {
     if ($Api -ne 'dx12' -or $ResizeAt) { throw 'Explicit buffer size uses fixed DX12 dimensions.' }
     $arguments += @('--client-width', $Width, '--client-height', $Height)
@@ -238,6 +240,7 @@ try {
     $request = [ordered]@{ architecture='x64'; route='direct'; arguments=$arguments; configuration=$config; dev=[bool]$DevControl;
         fullscreen_mode=$FullscreenMode; stage_only=[bool]$StageOnly; warmup_frames=$WarmupFrames; capture_seconds=$CaptureSeconds;
         hosts=@{x64=$hostRecord}; source_ini_sha256=(Get-FileHash -LiteralPath $ini).Hash }
+    if ($SceneFields) { $request.scene_fields = Get-PipelineSceneName $Api }
     if ($EmbeddedFsr2) { $request.expect_fsr2_replacement = [bool]$ExpectFsr2Replacement }
     if ($wsi) { $request.vulkan_wsi = $wsi }
     if ($NoVulkanWSI) { $request.no_vulkan_wsi = $true }
@@ -317,6 +320,7 @@ try {
     if ($first.event -cne 'started' -or $first.pid -ne $foreground.pid -or $first.hwnd -ne $foreground.hwnd -or
         $first.bits -ne 64 -or $first.api -cne $Api -or $first.hidden -or $last.event -cne 'finished' -or
         $last.api -cne $Api -or $last.quit -or $last.frames -lt 2) { throw 'Inconsistent direct fixture identity or lifetime.' }
+    if ($SceneFields) { Assert-PipelineSceneFields $events $Api }
     if ($EmbeddedFsr2) {
         $outputDxgi = if ($Signal -eq 'sdr8') { 28 } else { 10 } # RGBA8_UNORM or RGBA16_FLOAT
         if (!$first.embedded_fsr2 -or $first.fsr2_output_dxgi -ne $outputDxgi -or
