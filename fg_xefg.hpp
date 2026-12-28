@@ -2682,18 +2682,29 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
     if (present.input.ui != nullptr) {
       present.context->interval_input_ui.fetch_add(1, std::memory_order_relaxed);
     }
-    if (present.input.has_present_id && depth.resource && motion.resource && depth.data.size.x == motion.data.size.x
-        && depth.data.size.y == motion.data.size.y && frame.has_constants) {
-      present.input.depth = depth.resource.Get();
-      present.input.depth_state = depth.data.state;
+    // The tags belong to this Present ID. Motion needs the SDK scale,
+    // while depth can stand alone even when no constants were supplied.
+    const bool motion_ready = motion.resource && frame.has_constants
+        && std::isfinite(frame.constants.motion_scale_x) && std::isfinite(frame.constants.motion_scale_y)
+        && std::isfinite(frame.constants.jitter_x) && std::isfinite(frame.constants.jitter_y);
+    if (motion_ready) {
       present.input.motion = motion.resource.Get();
       present.input.motion_state = motion.data.state;
-      present.input.depth_x = depth.data.base.x;
-      present.input.depth_y = depth.data.base.y;
       present.input.motion_x = motion.data.base.x;
       present.input.motion_y = motion.data.base.y;
       present.input.guide_width = motion.data.size.x;
       present.input.guide_height = motion.data.size.y;
+    }
+    // The NR input has one guide window. Never index a different depth
+    // grid using the motion extent.
+    if (depth.resource && (!motion_ready
+        || (depth.data.size.x == motion.data.size.x && depth.data.size.y == motion.data.size.y))) {
+      present.input.depth = depth.resource.Get();
+      present.input.depth_state = depth.data.state;
+      present.input.depth_x = depth.data.base.x;
+      present.input.depth_y = depth.data.base.y;
+      present.input.guide_width = depth.data.size.x;
+      present.input.guide_height = depth.data.size.y;
     }
     if (present.input.recording_device == nullptr) {
       for (const auto& tagged : frame.resources) {

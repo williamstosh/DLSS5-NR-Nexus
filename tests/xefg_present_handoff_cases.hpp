@@ -1744,10 +1744,10 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
                   "the actual model bindings carry the expected scalar depth and two-lane motion formats");
             auto& [depth_copy, motion_copy] = guide_copies.emplace_back(
                 gpu.CreateTextureTransfer(binding.depth.Get()), gpu.CreateTextureTransfer(binding.motion.Get()));
-            const bool real = binding.depth.Get() == depths[1].Get();
-            const auto resting = (real ? present_state : NATIVE_INPUT_STATE);
             for (const auto& [texture, copy] : {std::pair{binding.depth.Get(), &depth_copy},
                                                std::pair{binding.motion.Get(), &motion_copy}}) {
+              const bool tagged = texture == depths[1].Get() || texture == motions[1].Get();
+              const auto resting = (tagged ? present_state : NATIVE_INPUT_STATE);
               gpu.Transition(texture, resting, D3D12_RESOURCE_STATE_COPY_SOURCE);
               gpu.RecordTextureReadback(texture, *copy);
               gpu.Transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, resting);
@@ -1761,6 +1761,9 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
           evaluated[pass].motion_bytes = gpu.ReadTexture(guide_copies[pass].second);
         }
       };
+      constexpr int motion_only = 3;
+      constexpr int depth_only = 4;
+      constexpr int no_constants = 5;
       const auto present_load = [&](const char* phase, Pixel pixel, int guides, bool game_reset, bool inspect) {
         produce(load_back.Get(), pixel, -1, false);
         evaluated.clear();
@@ -1771,12 +1774,14 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
         const auto deliveries = xefg::SubmittedFrames();
         const auto resets = game_resets.load();
         const auto frame_before = load.context->application_frame;
-        if (guides == 2) {
+        if (guides >= 2) {
           ++present_id;
-          load.Tag(present_id, DEPTH, low_depth.Get());
-          load.Tag(present_id, MOTION, low_motion.Get());
-          const xefg::abi::Constants constants{.motion_scale_x = 1.f, .motion_scale_y = 1.f, .frame_time_ms = 16.5f};
-          Check(Hooks::Constants(load.handle, present_id, &constants) == 0, "fresh smaller-guide constants");
+          if (guides != motion_only) load.Tag(present_id, DEPTH, guides == 2 ? low_depth.Get() : depths[1].Get());
+          if (guides != depth_only) load.Tag(present_id, MOTION, guides == 2 ? low_motion.Get() : motions[1].Get());
+          if (guides != no_constants) {
+            const xefg::abi::Constants constants{.motion_scale_x = 1.f, .motion_scale_y = 1.f, .frame_time_ms = 16.5f};
+            Check(Hooks::Constants(load.handle, present_id, &constants) == 0, "current guide constants");
+          }
           load.Present(present_id);
         } else {
           sdk_present(&load, guides, game_reset);
@@ -1801,24 +1806,38 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
             && current.guides.size() == 2 && current.pixels == expected_pixels(pixel, true);
       };
       const auto stable = [&](const LoadReceipt& current, Pixel pixel, int reset, uint64_t game_reset) {
-        Check(delivered(current, pixel) && current.creates == 0 && current.game_resets == game_reset
-                  && std::ranges::all_of(current.guides, [&](const auto& binding) { return binding.reset == reset; }),
+        const bool resets_match = std::ranges::all_of(current.guides, [&](const auto& binding) { return binding.reset == reset; });
+        if (!resets_match) {
+          for (size_t pass = 0; pass < current.guides.size(); ++pass) {
+            const auto& binding = current.guides[pass];
+            std::cerr << "XEFG_LOAD_RESET_MISMATCH " << nlohmann::json{
+                {"application_frame", load.context->application_frame}, {"pass", pass + 1},
+                {"model_creation", binding.model_creation}, {"expected", reset}, {"actual", binding.reset},
+                {"real_motion", binding.motion.Get() == motions[1].Get()},
+                {"real_depth", binding.depth.Get() == depths[1].Get()}}.dump() << std::endl;
+          }
+        }
+        Check(delivered(current, pixel) && current.creates == 0 && current.game_resets == game_reset && resets_match,
               "mature two-pass XeFG keeps both models, resets only as expected, and delivers exact current RGBA");
       };
-      const auto verify_guides = [&](const LoadReceipt& use, bool real, bool interpreted_inverted) {
+      const auto verify_guides = [&](const LoadReceipt& use, bool real_motion, bool interpreted_inverted,
+                                     std::optional<bool> has_depth = std::nullopt) {
+        const bool real_depth = has_depth.value_or(real_motion);
         Check(use.guides.size() == 2, "both model evaluations expose their actual consumed guides");
         for (const auto& binding : use.guides) {
-          const float expected_depth = real ? .75f : .5f;
-          const std::array<uint16_t, 2> expected_motion{static_cast<uint16_t>(real ? 0x3c00u : 0u), 0};
+          const float expected_depth = real_depth ? .75f : .5f;
+          const std::array<uint16_t, 2> expected_motion{static_cast<uint16_t>(real_motion ? 0x3c00u : 0u), 0};
           Check((binding.create_flags & guide_flags) == sdk_flags
                     && binding.depth_inverted == static_cast<int>(interpreted_inverted),
                 "model creation keeps SDK depth and excludes inferred motion bits; Evaluate honors DepthMode");
-          Check((binding.depth.Get() == depths[1].Get()) == real && (binding.motion.Get() == motions[1].Get()) == real
+          Check((binding.depth.Get() == depths[1].Get()) == real_depth
+                    && (binding.motion.Get() == motions[1].Get()) == real_motion
                     && uniform(binding.depth_bytes, expected_depth, size * size)
                     && uniform(binding.motion_bytes, expected_motion, size * size),
                 "WARP readback proves real guides or zero motion and a 0.5 plane");
           std::cout << "XEFG_LOAD_BOUND_GUIDE " << nlohmann::json{
-              {"real", real}, {"depth", expected_depth}, {"motion_bits", expected_motion},
+              {"real", real_motion && real_depth}, {"real_motion", real_motion}, {"real_depth", real_depth},
+              {"depth", expected_depth}, {"motion_bits", expected_motion},
               {"create_flags", binding.create_flags}, {"depth_inverted", binding.depth_inverted},
               {"reset", binding.reset}, {"samples_proven", size * size}}.dump() << std::endl;
         }
@@ -1868,6 +1887,24 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
       const auto fallback = present_load("missing-sdk-fields", scene_b, -1, false, true);
       stable(fallback, scene_b, 1, 0);
       verify_guides(fallback, false, sdk_inverted);
+
+      const auto partial = [&](const char* phase, int tags, Pixel pixel, int reset) {
+        const auto current = present_load(phase, pixel, tags, false, true);
+        stable(current, pixel, reset, 0);
+        Check(!load.context->last_handoff_write.has_guides, "partial inputs never advertise a complete SDK guide pair");
+        verify_guides(current, tags == motion_only, sdk_inverted, tags == depth_only || tags == no_constants);
+      };
+      partial("motion-only", motion_only, scene_a, 1);
+      partial("motion-only-stable", motion_only, scene_b, 0);
+      const auto restore_depth = present_load("depth-restored", menu, 1, false, true);
+      // Both slots reset on a source change even if the depth grids match.
+      stable(restore_depth, menu, 1, 0);
+      verify_guides(restore_depth, true, sdk_inverted);
+      partial("depth-only", depth_only, scene_b, 1);
+      partial("depth-without-motion-scale", no_constants, scene_a, 0);
+      partial("both-missing-after-depth", -1, scene_b, 1);
+      partial("motion-before-both-missing", motion_only, scene_a, 1);
+      partial("both-missing-after-motion", -1, menu, 1);
 
       if (!sdk_inverted) {
         const auto game_pixel = expected_pixels(scene_a, false);
