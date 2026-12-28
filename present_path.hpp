@@ -1314,7 +1314,9 @@ struct PresentStream {
   bool temporal_provider_consumer = false;
   uintptr_t temporal_frontend = 0;
   temporal_backend::VideoExtent temporal_video_input;
-  bool temporal_hdr_output = false;
+  // Source-side HUD layers survive an HDR transport copy. The actual
+  // writer can still report a later effect changing this frame's domain.
+  bool layer_color_changed = false;
   std::optional<temporal_backend::WindowResult> temporal_fg_status;
   int64_t temporal_fg_status_ns = 0;
   uint64_t temporal_fg_pacing_reset = 0;

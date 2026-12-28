@@ -49,7 +49,7 @@ struct SrTurn {
     before.sequence = after.sequence = sequence;
     // The final display does not need another full-sized plane. Lease it
     // only for an actual independent consumer of the finished FG color.
-    if (!stream.temporal_fg_owner || stream.temporal_hdr_output || WriterUsesColorOnly(stream.temporal_fg_ui)) return;
+    if (!stream.temporal_fg_owner || stream.layer_color_changed || WriterUsesColorOnly(stream.temporal_fg_ui)) return;
     const bool pack = before.hudless.texture
         && native_dlaa::internal::PackedLayer(output.Format, before.hudless.texture->GetDesc().Format);
     auto shape = output;

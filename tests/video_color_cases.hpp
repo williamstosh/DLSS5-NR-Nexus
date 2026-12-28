@@ -351,6 +351,28 @@ inline void CheckDelivery(d3d12_test::Gpu* gpu) {
           "the Post-SR NR edit supersedes the unedited SR layer");
     edited = {};
   }
+  using Space = reshade::api::color_space;
+  for (const auto space : {Space::hdr10_pq, Space::scrgb}) {
+    const auto target = runtime::hdr_output::TargetFor(space == Space::hdr10_pq
+        ? addon::hdr::Encoding::HDR10 : addon::hdr::Encoding::SCRGB);
+    auto shown = gpu->Texture(16, 8, target.format);
+    auto scene = gpu->Texture(16, 8, target.format);
+    stream.sr_layers.hudless = {.texture = scene, .width = 16, .height = 8};
+    const auto resolve = [&](Space source) {
+      stream.layer_color_changed = runtime::hdr_output::ChangesLayerColor(target.format, source, target);
+      backend::WindowFrameDx12 frame{.motion = motion.Get(), .depth = depth.Get(), .source_epoch = 5,
+                                    .source_sequence = 3, .color_space = target.color_space};
+      backend::standalone_xefg_present::FrameInputs inputs{
+          .complete_base = {.texture = shown.Get()}, .motion = {.texture = motion.Get()},
+          .depth = {.texture = depth.Get()}, .complete_base_known = true};
+      runtime::ResolveStandaloneXeFGInputs(&frame, nullptr, &inputs, nullptr);
+      Check(inputs.camera.available && inputs.motion.texture == motion.Get() && inputs.depth.texture == depth.Get(),
+            "changing the HDR transfer does not change the selected M/D");
+      return inputs.hudless.texture;
+    };
+    Check(resolve(space) == scene.Get() && !resolve(Space::srgb) && resolve(space) == scene.Get(),
+          "same-domain HDR keeps the SR layer, an SDR conversion drops it, and the next copy restores it");
+  }
   runtime::present_streams.erase(gpu);
   runtime::standalone_xefg_frontend = old;
 }

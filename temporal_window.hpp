@@ -1337,7 +1337,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       && scene_feed::Enabled() && temporal_callbacks_active.load(std::memory_order_acquire) && hooks_enabled.load()) {
     video::RequestSourceScreen(0, 0, static_cast<HWND>(swapchain->get_hwnd()));
   }
-  const bool hdr_enabled = has_frontend && hdr_output::Attached(frontend);
+  temporal_backend::HdrTargetDx12 hdr_target;
+  const bool hdr_enabled = has_frontend && hdr_output::Attached(frontend, &hdr_target);
   const bool video_guides = video_output && video::UsesGuides();
   uint32_t installed_engine = UINT32_MAX;
   UINT installed_size = sizeof(installed_engine);
@@ -1733,10 +1734,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
     stream.temporal_video_input = video_output ? temporal_backend::VideoExtent{width, height} : temporal_backend::VideoExtent{};
-    stream.temporal_hdr_output = hdr_enabled;
+    stream.layer_color_changed = hdr_enabled && hdr_output::ChangesLayerColor(application_format, space, hdr_target);
     if (api == reshade::api::device_api::d3d11) {
       auto& layers = stream.discovered_layers;
-      const bool layer_fg = stream.temporal_fg_owner && !color_only && !hdr_enabled
+      const bool layer_fg = stream.temporal_fg_owner && !color_only && !stream.layer_color_changed
           && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
       const bool layer_sr = has_frontend && PresentSrRequested() && sr::AllowPresentDlaa();
       const bool wants_layer = (layer_fg || layer_sr) && !video_output
@@ -3231,7 +3232,7 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
   const auto sequence = stream.temporal_source.pair.current.source.sequence;
   const auto& native = stream.native_input;
   // Present SR consumes the original layers before HDR changes their color space.
-  const bool layer_fg = independent && stream.temporal_fg_owner && !stream.temporal_hdr_output
+  const bool layer_fg = independent && stream.temporal_fg_owner && !stream.layer_color_changed
       && !WriterUsesColorOnly(stream.temporal_fg_ui)
       && stream.temporal_frontend && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
       && !(stream.temporal_video_input.width && video::OutputRequested());
@@ -5411,11 +5412,12 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     const auto& input = state.native_input;
     const bool converted = input.Matches(actual_owner, frame->source_epoch, frame->source_sequence);
     // An attached but disabled video output copies an equal-size image
-    // verbatim. A resize, active color filter or HDR changes its domain.
+    // verbatim. SR supplies adjusted layers, and a subsequent transport
+    // copy preserves them in either HDR10 or scRGB.
     const bool unchanged = !raster.width
         || (!video::OutputRequested() && raster.width == color.Width && raster.height == color.Height);
     const auto* adjusted = state.SrLayers(frame->source_epoch, frame->source_sequence);
-    if ((unchanged || adjusted) && !state.temporal_hdr_output) {
+    if ((unchanged || adjusted) && !state.layer_color_changed) {
       // A mismatched optional layer would invalidate the complete SDK
       // submission, including an otherwise valid native motion/depth pair.
       const auto use = [&](const native_fg_input::Image& image, auto* resource) {

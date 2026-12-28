@@ -91,11 +91,25 @@ inline bool SupportsTarget(ID3D12Device* device, DXGI_FORMAT format) noexcept {
       && (support.Support1 & required) == required;
 }
 
-inline bool Attached(IDXGISwapChain* application) noexcept {
+inline bool Attached(IDXGISwapChain* application, HdrTargetDx12* attached = nullptr) noexcept {
   HdrTargetDx12 target;
   UINT size = sizeof(target);
-  return application && SUCCEEDED(application->GetPrivateData(temporal_backend::HDR_OUTPUT_DXGI, &size, &target))
-         && size == sizeof(target);
+  if (!application || FAILED(application->GetPrivateData(temporal_backend::HDR_OUTPUT_DXGI, &size, &target))
+      || size != sizeof(target)) return false;
+  if (attached) *attached = target;
+  return true;
+}
+
+// Decide whether a source HUD can be used after the display pass. Missing
+// declarations do not themselves prove a conversion. The actual writer
+// resolves overrides from effects after this early observation.
+inline constexpr bool ChangesLayerColor(DXGI_FORMAT input, reshade::api::color_space space,
+                                        const HdrTargetDx12& target) noexcept {
+  using Space = reshade::api::color_space;
+  if (input != DXGI_FORMAT_UNKNOWN && input != target.format) return true;
+  if (space == Space::hdr10_pq) return target.color_space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  if (space == Space::scrgb) return target.color_space != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+  return space != Space::unknown;
 }
 
 inline void Declined(hdr::State state, const char* reason) {
@@ -486,6 +500,16 @@ class Output final : public temporal_backend::HdrOutputDx12 {
       latest_.reason = "hdr_record_failed";
       Publish();
       return result;
+    }
+    // An external effect can replace the source transfer after capture
+    // even when the declared input and target still match. Only this
+    // exception needs a late correction, scoped to its own output.
+    if (frame.application && !native_sl_transport_ && !edit->gui_identity
+        && input.Format == effective_target.format && frame.color_space == effective_target.color_space) {
+      RuntimeLock lock(runtime_mutex);
+      for (auto& [_, stream] : present_streams) {
+        if (stream.temporal_frontend == reinterpret_cast<uintptr_t>(frame.application)) stream.layer_color_changed = true;
+      }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     auto captured = frame;
