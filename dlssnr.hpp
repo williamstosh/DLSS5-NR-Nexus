@@ -2744,6 +2744,7 @@ inline constexpr uint32_t kOutputRect = 0;
 inline constexpr uint32_t kToggleHotkey = VK_F6;
 inline constexpr uint32_t kScreenshotHotkey = VK_F3;
 inline constexpr uint32_t kFgToggleHotkey = VK_F7;
+inline constexpr uint32_t kFloatingMenuHotkey = VK_F12 | ui::hotkey::kCtrl;
 inline constexpr uint32_t kMonitorHotkey = VK_F10;
 inline constexpr uint32_t kMonitorModeHotkey = VK_F8;
 inline constexpr uint32_t kProfileCycleHotkey = 0;
@@ -3378,7 +3379,7 @@ inline std::array<ui::ProfileKeyEdge, 2> profile_key_edges;
 // Shared by the gameplay and ReShade input readers.
 inline std::atomic_bool hud_overlay_open{false};
 inline std::atomic_bool floating_menu_open{false};
-inline std::atomic_uint32_t floating_menu_key{ui::hotkey::Chord(VK_F12, ui::hotkey::kCtrl)};
+inline std::atomic_uint32_t floating_menu_key{defaults::kFloatingMenuHotkey};
 inline ui::hotkey::Edge floating_menu_key_edge;
 
 inline bool MenuOpen() {
@@ -36857,7 +36858,7 @@ struct Setting {
   }
 
   bool AcceptsValue(float value) const noexcept {
-    if (u == &bridge::fullscreen_mode) return value == 0.f || value == 1.f;
+    if (u == &bridge::fullscreen_mode) return value == 0.f || value == 1.f || value == 2.f;
     if (u == &carrier_queue_limit) return value == 1.f || value == 2.f;
     if (u == &ui::controller::menu_chord) return value >= 0.f && value <= 65535.f
         && value == std::floor(value) && ui::controller::ValidChord(static_cast<uint32_t>(value));
@@ -37101,7 +37102,7 @@ inline constexpr bool IsDlssSrSetting(std::string_view key) noexcept {
 }
 
 // This game window preference stays independent of model and presentation presets.
-inline constexpr Setting kSetFullscreenMode{bridge::FULLSCREEN_KEY, &bridge::fullscreen_mode, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetFullscreenMode{bridge::FULLSCREEN_KEY, &bridge::fullscreen_mode, bridge::FULLSCREEN_AUTO, SettingEffect::kNone};
 inline constexpr Setting kSetCarrierQueueLimit{"NRCarrierQueueLimit", &carrier_queue_limit, 1u, SettingEffect::kNone};
 inline constexpr Setting kSetHdrBackend{"NRHdrBackend", &hdr::backend, hdr::DEFAULT_BACKEND, SettingEffect::kNone};
 inline constexpr Setting kSetHdrPeakNits{"NRHdrPeakNits", &hdr::peak_nits, hdr::DEFAULT_PEAK_NITS, SettingEffect::kNone};
@@ -37414,7 +37415,7 @@ inline constexpr Setting kSetCustomCycleKey{"NRCustomCycleKey", &custom_cycle_ke
 inline constexpr Setting kSetMonitorKey{"NRMonitorKey", &monitor_hotkey, defaults::kMonitorHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetMonitorModeKey{"NRMonitorModeKey", &monitor_mode_key, defaults::kMonitorModeHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetFloatingMenuKey{"UiFloatingMenuKey", &floating_menu_key,
-    ui::hotkey::Chord(VK_F12, ui::hotkey::kCtrl), SettingEffect::kNone};
+    defaults::kFloatingMenuHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetControllerChord{"UiGamepadMenuChord", &ui::controller::menu_chord,
     ui::controller::kDefaultChord, SettingEffect::kNone};
 inline constexpr Setting kSetControllerIcons{"UiGamepadIcons", &ui::controller::icon_style, 0u, SettingEffect::kNone};
@@ -40278,11 +40279,19 @@ inline void DrawCarrierQueueLimit(const ui::PanelText& text, uint32_t observed) 
 }
 
 inline void DrawFullscreenMode(const ui::PanelText& text) {
-  static constexpr const char* choices[] = {"Follow the game", "Force borderless fullscreen"};
-  ChoiceSetting(text, kSetFullscreenMode, "Fullscreen mode", choices,
-      "Keep the game on its current display without exclusive mode. Resolution and refresh rate remain separate settings.",
-      {}, {}, true);
-  if (bridge::IsCarrierProcess()) {
+  static constexpr const char* choices[] = {"Auto", "Follow the game", "Force borderless fullscreen"};
+  static constexpr uint32_t modes[]{bridge::FULLSCREEN_AUTO, 0, 1};
+  uint32_t source_mode = bridge::FULLSCREEN_AUTO;
+  const bool carrier = bridge::IsCarrierProcess();
+  if (carrier && !bridge::SourceFullscreen(source_mode)) {
+    ui::RowLabel("Fullscreen mode");
+    ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
+  } else {
+    ChoiceSetting(text, kSetFullscreenMode, "Fullscreen mode", choices,
+        "Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.",
+        {}, modes, true, carrier ? std::optional(source_mode) : std::nullopt);
+  }
+  if (carrier) {
     const auto source = bridge::ReadSourceIdentity();
     DrawCarrierQueueLimit(text, source ? source->carrier_queue_limit : 0);
     bridge::SourceTuningSnapshot settings;

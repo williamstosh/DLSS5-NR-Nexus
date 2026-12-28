@@ -2990,6 +2990,7 @@ inline constexpr Translation kRu[] = {
     {"Xbox", "Xbox"},
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
+    {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Авто преобразует только запрос эксклюзивного полноэкранного режима. Оконный и безрамочный режимы сохраняются. Разрешение и частота обновления настраиваются отдельно."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

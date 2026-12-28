@@ -2,7 +2,9 @@
  * Copyright (C) 2026
  * SPDX-License-Identifier: MIT
  *
+ * Gamepad mapping adapted from ReShade (Copyright 2014 Patrick Mours).
  * Gamepad event mapping follows ReShade's Windows XInput backend (BSD-3-Clause).
+ * Copyright (c) 2014-2025 Omar Cornut (Dear ImGui).
  * The event-queue adapter uses Dear ImGui's MIT AddKeyAnalogEvent implementation
  * for the exact function-table version negotiated by the host.
  */
@@ -33,7 +35,8 @@ inline constexpr uint32_t kButtons = XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPA
     | XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT | XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK
     | XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_LEFT_SHOULDER
     | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y;
-inline constexpr uint32_t kDefaultChord = XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK;
+inline constexpr uint32_t kDefaultChord = 0x30u;
+static_assert(kDefaultChord == (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK));
 inline std::atomic_uint32_t menu_chord{kDefaultChord};
 inline std::atomic_uint32_t icon_style{0};
 

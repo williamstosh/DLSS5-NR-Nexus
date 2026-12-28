@@ -361,9 +361,9 @@ function Test-FullscreenMode {
     $carrierIni = Join-Path $dir 'NR-Nexus-Carrier/ReShade.ini'
     New-FixtureImage $exe 32 'd3d11.dll'
     $choices = (Get-Command $manage).Parameters['FullscreenMode'].Attributes | Where-Object { $_ -is [Management.Automation.ValidateSetAttribute] }
-    Assert-Install (($choices.ValidValues -join ',') -ceq 'Follow,Borderless') 'Only Follow and Borderless are valid fullscreen choices'
+    Assert-Install (($choices.ValidValues -join ',') -ceq 'Follow,Borderless,Auto') 'Follow, Force and Auto retain stable source preferences'
     foreach ($content in "[NR-Nexus-Bridge]`nSourceWindowed=1","[NR-Nexus-Bridge]`nSourceBorderless=0","[NR-Nexus-Bridge]`nSourceWindowed=0",
-            "[RenoDX.DLSS5]`nNRFullscreenMode=0","[RenoDX.DLSS5]`nNRFullscreenMode=1","[RenoDX.DLSS5]`nNRFullscreenMode=7") {
+            "[RenoDX.DLSS5]`nNRFullscreenMode=0","[RenoDX.DLSS5]`nNRFullscreenMode=1","[RenoDX.DLSS5]`nNRFullscreenMode=2","[RenoDX.DLSS5]`nNRFullscreenMode=7") {
         [IO.File]::WriteAllText($ini,$content)
         $preview = & $manage @run Install $exe -WhatIf
         Assert-Install (!$preview.fullscreenMode -and 'ReShade.ini' -notin $preview.changed -and
@@ -380,8 +380,8 @@ function Test-FullscreenMode {
     Assert-Install ([IO.File]::ReadAllText($ini) -ceq $follow.Substring(1) -and (Get-FileHash -LiteralPath $ini).Hash -eq $planned.sha256 -and
         [IO.File]::ReadAllText($carrierIni).Contains('NRHdrPeakNits=1800') -and
         ![IO.File]::ReadAllText($carrierIni).Contains('NRFullscreenMode')) 'Follow is source-only and leaves both legacy keys intact'
-    foreach ($choice in 'Borderless','Follow') {
-        $value = if ($choice -eq 'Borderless') { 1 } else { 0 }
+    foreach ($choice in 'Borderless','Auto','Follow') {
+        $value = if ($choice -eq 'Borderless') { 1 } elseif ($choice -eq 'Auto') { 2 } else { 0 }
         $result = & $manage @run Update $exe -FullscreenMode $choice
         Assert-Install ($result.changed.Count -eq 1 -and 'ReShade.ini' -in $result.changed -and
             [IO.File]::ReadAllText($ini) -ceq $original.Substring(1).Replace('NRFullscreenMode=7',"NRFullscreenMode=$value")) "Explicit $choice preserves unrelated settings"
@@ -393,8 +393,8 @@ function Test-FullscreenMode {
     Assert-Refused { & $manage @run Uninstall $exe -FullscreenMode Follow -WhatIf } 'only for Install or Update'
     $null = & $manage @run Uninstall $exe
     $result = & $manage @run Install $exe
-    Assert-Install ($result.fullscreenMode -eq 'Follow' -and [IO.File]::ReadAllText($ini) -ceq
-        "[RenoDX.DLSS5]`nNRFullscreenMode=0`nNRHdrPeakNits=1800") 'New installs follow the game without changing line endings'
+    Assert-Install ($result.fullscreenMode -eq 'Auto' -and [IO.File]::ReadAllText($ini) -ceq
+        "[RenoDX.DLSS5]`nNRFullscreenMode=2`nNRHdrPeakNits=1800") 'New installs default to Auto without changing line endings'
     [IO.File]::WriteAllText($ini,"[RenoDX.DLSS5]`nNRFullscreenMode=1`nNRHdrPeakNits=1800")
     $null = & $manage @run Uninstall $exe
     Assert-Install ([IO.File]::ReadAllText($ini).Contains('NRFullscreenMode=1')) 'Preserve a later player choice on uninstall'
@@ -442,7 +442,7 @@ function Test-PortalInstall {
         'ReShade.ini' -in $preview.changed -and ![IO.File]::Exists($ini)) 'Preview maps the 32-bit host to bin'
     $null = & $manage @run Install $exe
     $seed = [IO.File]::ReadAllText($ini)
-    Assert-Install ($seed.Contains("[INSTALL]`r`nBasePath=..`r`n") -and $seed.Contains("[RenoDX.DLSS5]`r`nNRFullscreenMode=0`r`n") -and ![IO.File]::Exists($legacy) -and
+    Assert-Install ($seed.Contains("[INSTALL]`r`nBasePath=..`r`n") -and $seed.Contains("[RenoDX.DLSS5]`r`nNRFullscreenMode=2`r`n") -and ![IO.File]::Exists($legacy) -and
         (Get-FileHash -LiteralPath $proxy).Hash -eq (Get-FixtureHash 'Bridge/ReShade32.dll') -and
         [IO.File]::Exists((Join-Path $game 'renodx-dlss5-bridge.addon32')) -and
         ![IO.File]::Exists((Join-Path $game 'renodx-dlss5-bridge.addon64')) -and

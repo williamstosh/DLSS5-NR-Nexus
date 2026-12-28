@@ -2990,6 +2990,7 @@ inline constexpr Translation kSl[] = {
     {"Xbox", "Xbox"},
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
+    {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Samodejno pretvori le izključni celozaslonski način. Okna in način brez okvirja ostanejo nespremenjeni. Ločljivost in hitrost osveževanja sta ločeni nastavitvi."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

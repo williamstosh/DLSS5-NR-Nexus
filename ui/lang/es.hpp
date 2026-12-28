@@ -2990,6 +2990,7 @@ inline constexpr Translation kEs[] = {
     {"Xbox", "Xbox"},
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
+    {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Auto convierte solo el modo de pantalla completa exclusiva en modo sin bordes. Las ventanas y el modo sin bordes se mantienen. La resolución y la frecuencia de actualización se ajustan por separado."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

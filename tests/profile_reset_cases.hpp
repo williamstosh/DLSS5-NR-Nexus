@@ -274,8 +274,8 @@
         "General owns scene data and HDR output rather than NR or FG internals.");
   Check(presets::FindRule(runtime::kSetFullscreenMode.key) == nullptr
             && !general_defaults.contains(runtime::kSetFullscreenMode.key)
-            && runtime::kSetFullscreenMode.fallback == 0.f,
-        "Fullscreen is a separately persisted Bridge preference with its original Follow reset.");
+            && runtime::kSetFullscreenMode.fallback == 2.f,
+        "Fullscreen is a source-owned Bridge preference with its independent Auto reset.");
   Check(nr_defaults.contains("NRCodecMode") && nr_defaults.contains("NRPasses")
             && !nr_defaults.contains("NRMVecScaleX") && !nr_defaults.contains("NRUnifiedDLSSSR"),
         "NR uses the Balanced picture and restores its own compatibility fields.");

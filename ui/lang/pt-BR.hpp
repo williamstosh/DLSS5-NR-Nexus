@@ -2990,6 +2990,7 @@ inline constexpr Translation kPtBr[] = {
     {"Xbox", "Xbox"},
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
+    {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Auto converte apenas o modo de tela cheia exclusiva. Janelas e modo sem bordas permanecem inalterados. Resolução e taxa de atualização são configurações separadas."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

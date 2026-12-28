@@ -2990,6 +2990,7 @@ inline constexpr Translation kDe[] = {
     {"Xbox", "Xbox"},
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
+    {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Auto wandelt nur exklusives Vollbild in randloses Vollbild um. Fenster und randlose Fenster bleiben unverändert. Auflösung und Bildwiederholrate sind separate Einstellungen."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -3000,6 +3000,7 @@ inline constexpr Translation kZhHans[] = {
     {"Xbox", "Xbox"},
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
+    {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "自动仅将独占全屏请求转换为无边框。窗口模式和已有无边框保持不变。分辨率与刷新率独立设置。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

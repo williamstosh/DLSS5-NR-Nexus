@@ -2990,6 +2990,7 @@ inline constexpr Translation kKo[] = {
     {"Xbox", "Xbox"},
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
+    {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "자동 모드는 독점 전체 화면 요청만 테두리 없는 화면으로 변환합니다. 창 모드와 테두리 없는 모드는 유지됩니다. 해상도와 새로 고침 빈도는 별도 설정입니다."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

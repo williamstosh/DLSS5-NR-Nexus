@@ -9,7 +9,7 @@ import argparse, ast, json, pathlib, re, subprocess
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FILES = [
  "dlssnr.hpp","preset_fields.hpp","preset_runtime.hpp","profile_templates.hpp",
- "ui/independent_fg_panel.hpp","ui/hotkey_chord.hpp","fg_route_config.hpp",
+ "ui/independent_fg_panel.hpp","ui/hotkey_chord.hpp","ui/controller.hpp","fg_route_config.hpp",
  "hdr/config.hpp","sr/video.hpp","sr/policy.hpp","sr/render_size.hpp","bridge/fullscreen_mode.hpp","profile_store.hpp",
  "adaptive_resolution.hpp","foveated_nr_dx12.hpp","temporal/ffx_pacing_settings.hpp",
  "pipeline_preset.hpp","version.h","fg_input.hpp","look_stage.hpp","look_accumulation.hpp","look_accumulation_config.hpp","present_sdr_restore_policy.hpp","present_restore_scope.hpp","temporal/vfg_configuration.hpp","temporal/frayxel_configuration.hpp","temporal_backend_api.hpp","temporal_xefg_pacing_api.hpp","temporal/ffx_pacing_types.hpp","ui/i18n.hpp","ui/theme.hpp","present_hdr_pedestal_policy.hpp","nnm_pipeline_request.hpp",
@@ -75,7 +75,7 @@ def consts(texts):
     return maps
 PREFIXES = {
  "defaults":"dlssnr.hpp","profiles":"profile_templates.hpp","presets":"preset_fields.hpp",
- "ui::independent_fg_panel":"ui/independent_fg_panel.hpp","ui::hotkey_chord":"ui/hotkey_chord.hpp","ui::hotkey":"ui/hotkey_chord.hpp","adaptive_resolution":"adaptive_resolution.hpp",
+ "ui::independent_fg_panel":"ui/independent_fg_panel.hpp","ui::hotkey_chord":"ui/hotkey_chord.hpp","ui::hotkey":"ui/hotkey_chord.hpp","ui::controller":"ui/controller.hpp","adaptive_resolution":"adaptive_resolution.hpp",
  "fg::input":"fg_input.hpp","look":"look_accumulation.hpp","present_sdr_restore":"present_sdr_restore_policy.hpp","temporal_backend::standalone_xefg":"temporal_xefg_pacing_api.hpp","temporal_backend::vfg":"temporal/vfg_configuration.hpp","temporal_backend::frayxel":"temporal/frayxel_configuration.hpp","temporal_backend":"temporal_backend_api.hpp","hdr":"hdr/config.hpp","sr::video":"sr/video.hpp","bridge":"bridge/fullscreen_mode.hpp",
 }
 def resolve(s,maps,file="dlssnr.hpp",seen=()):
@@ -226,7 +226,10 @@ def export(ref,version):
     # This UI field is deliberately not in the shareable preset table. Its
     # source ownership is expressly declared in bridge/fullscreen_mode.hpp.
     if "NRFullscreenMode" in texts["bridge/fullscreen_mode.hpp"]:
-        result.append(dict(key="NRFullscreenMode",label="Window mode",group="Display",scope="compatibility",stage=0,kind="integer",default=0,min=0,max=1,owner="source",choices={"0":"Follow game","1":"Force borderless fullscreen"}))
+        mode_default = 2 if "FULLSCREEN_AUTO" in texts["bridge/fullscreen_mode.hpp"] else 0
+        mode_choices = {"0":"Follow game","1":"Force borderless fullscreen"}
+        if mode_default == 2: mode_choices["2"] = "Auto"
+        result.append(dict(key="NRFullscreenMode",label="Window mode",group="Display",scope="compatibility",stage=0,kind="integer",default=mode_default,min=0,max=max(1,mode_default),owner="source",choices=mode_choices))
         result.append(dict(key="Bridge.Enabled",label="Bridge enabled",group="Display",scope="compatibility",stage=0,kind="boolean",default=True,min=0,max=1,owner="source"))
         result.append(dict(key="Bridge.UpgradeD3D9",label="Prefer Direct3D 9Ex",group="Display",scope="compatibility",stage=0,kind="boolean",default=False,min=0,max=1,owner="source"))
     # Stable presentation labels; the underlying numeric identities are checked
@@ -240,6 +243,7 @@ def export(ref,version):
         "NRPresentGuides":({"0":"Auto","1":"Required","2":"Never"} if "NRSceneMotionPolicy" in texts["preset_fields.hpp"] else {"0":"Optional","1":"Required","2":"Never"}),
         "NRVideoSRMode":{"0":"Off","1":"Fit window or screen","2":"Deblur only"},
         "UiMode":{"modern":"Modern","classic":"Classic"},
+        "UiGamepadIcons":{"0":"Auto","1":"Xbox","2":"PlayStation","3":"Switch"},
         "DX11Source":{a:a for a in ("auto","native","foreign","off")},
         "ForeignNr":{a:a for a in ("yield","observe")},
         "UiLanguage":dict([("auto","Auto")]+re.findall(r'\{"([\w-]+)",\s*"([^"]+)",\s*(?:lang::\w+|\{\})\}',texts["ui/i18n.hpp"])),

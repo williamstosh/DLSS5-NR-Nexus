@@ -2766,7 +2766,7 @@ inline Json Execute(const Json& request, reshade::api::effect_runtime* frame_run
     return finish();
   }
   if (key == kSetFullscreenMode.key) {
-    if (!value.is_number_integer() || (value != 0 && value != 1)) {
+    if (!value.is_number_integer() || value < 0 || value > bridge::FULLSCREEN_AUTO) {
       response["reason"] = "invalid_value";
       return finish();
     }

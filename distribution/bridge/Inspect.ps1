@@ -435,7 +435,7 @@ function Get-BridgeDgConfigText([string]$Renderer, [string]$FullscreenMode='Foll
         'D3D12' { 'd3d12_fl11_0' }
         default { throw "Unexpected dgVoodoo output: $Renderer" }
     }
-    if ($FullscreenMode -notin 'Follow','Borderless') { throw "Unexpected fullscreen mode: $FullscreenMode" }
+    if ($FullscreenMode -notin 'Follow','Borderless','Auto') { throw "Unexpected fullscreen mode: $FullscreenMode" }
     $lines = @('[General]',"OutputAPI = $api")
     if ($FullscreenMode -eq 'Borderless') {
         $lines += @('FullScreenMode = false','ScalingMode = stretched_ar','','[GeneralExt]',

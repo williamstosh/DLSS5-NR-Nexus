@@ -2990,6 +2990,7 @@ inline constexpr Translation kJa[] = {
     {"Xbox", "Xbox"},
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
+    {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "自動は排他的フルスクリーンの要求のみをボーダーレスに変換します。ウィンドウ表示とボーダーレス表示は維持されます。解像度とリフレッシュレートは別設定です。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

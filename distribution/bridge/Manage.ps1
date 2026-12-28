@@ -13,7 +13,7 @@ param(
     [switch]$Json,
     [switch]$WhatIf,
     [string]$TestStoreRoot,
-    [ValidateSet('Follow','Borderless')][string]$FullscreenMode,
+    [ValidateSet('Follow','Borderless','Auto')][string]$FullscreenMode,
     [ValidateSet('ddraw','dx2','dx3','dx5','dx6','dx7','dx8','dx8.1','dx9','glide','glide2','glide3')][string]$LegacyApi,
     [ValidateSet('d3d8to9','DXVK','dgVoodoo')][string]$Adapter,
     [ValidateSet('dgvoodoo-dx11','dgvoodoo-glide-dx11','d3d8to9','dxvk-dx8','dgvoodoo-dx12','dgvoodoo-glide-dx12','dgvoodoo-dx9-dx11','dgvoodoo-dx9-dx12')][string]$GraphicsRoute,
@@ -878,6 +878,8 @@ function Invoke-BridgeManagement {
         $proxyBase = ''
         $fullscreenDefault = if ($state.PSObject.Properties['fullscreenDefault']) { $state.fullscreenDefault } else { '' }
         if ($fullscreenDefault -and $fullscreenDefault -notin 'Key','Section','End') { throw 'Invalid fullscreen default record.' }
+        $fullscreenDefaultValue = if ($state.PSObject.Properties['fullscreenDefaultValue']) { [string]$state.fullscreenDefaultValue } else { '0' }
+        if ($fullscreenDefault -and $fullscreenDefaultValue -notin '0','2') { throw 'Invalid fullscreen default value.' }
         $mode = ''
         $early = ''
         $proxy = $null
@@ -1047,16 +1049,16 @@ function Invoke-BridgeManagement {
         }
         # A legacy switch, even an explicit zero, belongs to the frontend's migration logic.
         $requestedMode = $FullscreenMode
-        if ($FullscreenMode) { $fullscreenDefault = '' }
+        if ($FullscreenMode) { $fullscreenDefault = ''; $fullscreenDefaultValue = '' }
         if ($Action -eq 'Install' -and !$bridgeDisabled -and !$FullscreenMode -and !($legacy -and $sourceIniHash) -and
             $null -eq (Get-NexusIniValue $ini 'RenoDX.DLSS5' 'NRFullscreenMode') -and
             $null -eq (Get-NexusIniValue $ini 'NR-Nexus-Bridge' 'SourceWindowed') -and
             $null -eq (Get-NexusIniValue $ini 'NR-Nexus-Bridge' 'SourceBorderless')) {
-            $requestedMode = 'Follow'
+            $requestedMode = 'Auto'
         }
         $undoDefault = !$mode -and $fullscreenDefault -and [IO.File]::Exists($ini) -and !(Test-BridgeRhiClaim $ownership 'ReShade.ini')
         if ($requestedMode -or $undoDefault) {
-            $value = if ($requestedMode -eq 'Borderless') { '1' } else { '0' }
+            $value = if ($undoDefault) { $fullscreenDefaultValue } elseif ($requestedMode -eq 'Borderless') { '1' } elseif ($requestedMode -eq 'Auto') { '2' } else { '0' }
             $options = @{}
             if ($undoDefault) { $options.Remove = $fullscreenDefault }
             if ($seeds.ContainsKey('ReShade.ini')) { $options.Text = $seeds['ReShade.ini'] }
@@ -1066,10 +1068,11 @@ function Invoke-BridgeManagement {
                 if ($edit.before) { $patches['ReShade.ini'] = $edit.before }
                 if ($sourceIniHash -ine $patches['ReShade.ini']) { throw "Configuration changed while planning deployment. $ini" }
                 $seeds['ReShade.ini'] = $edit.text
-                if (!$mode) { $fullscreenDefault = '' }
+                if (!$mode) { $fullscreenDefault = ''; $fullscreenDefaultValue = '' }
                 elseif (!$FullscreenMode -and $patches.ContainsKey('ReShade.ini')) {
                     # Undo an implicit seed in an existing INI, never a player's explicit choice.
                     $fullscreenDefault = $edit.added
+                    $fullscreenDefaultValue = $value
                 }
             }
         }
@@ -1292,6 +1295,7 @@ function Invoke-BridgeManagement {
             $state | Add-Member -NotePropertyName portalBase -NotePropertyValue $binBase -Force
             $state | Add-Member -NotePropertyName proxyBase -NotePropertyValue $proxyBase -Force
             $state | Add-Member -NotePropertyName fullscreenDefault -NotePropertyValue $fullscreenDefault -Force
+            $state | Add-Member -NotePropertyName fullscreenDefaultValue -NotePropertyValue $fullscreenDefaultValue -Force
             if ($mode) { $state | Add-Member -NotePropertyName payloadSchema -NotePropertyValue $schema -Force }
             $state | Add-Member -NotePropertyName hookEdits -NotePropertyValue $hookEdits -Force
             $state.files = $next

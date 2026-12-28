@@ -2990,6 +2990,7 @@ inline constexpr Translation kTh[] = {
     {"Xbox", "Xbox"},
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
+    {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "โหมดอัตโนมัติจะแปลงเฉพาะการแสดงผลเต็มหน้าจอแบบเฉพาะตัว หน้าต่างและโหมดไร้ขอบจะคงเดิม ความละเอียดและอัตรารีเฟรชตั้งค่าแยกกัน"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

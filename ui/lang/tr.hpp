@@ -2990,6 +2990,7 @@ inline constexpr Translation kTr[] = {
     {"Xbox", "Xbox"},
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
+    {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Otomatik yalnızca özel tam ekran isteğini kenarlıksız moda dönüştürür. Pencere ve kenarlıksız mod değişmez. Çözünürlük ve yenileme hızı ayrı ayarlardır."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

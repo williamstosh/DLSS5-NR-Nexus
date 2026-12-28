@@ -205,11 +205,11 @@ function Test-SourceD3D9Install([string]$Runner) {
         ![IO.File]::Exists($early) -and ![IO.File]::Exists($proxy) -and [IO.File]::ReadAllText($ini) -ceq $original) 'Source D3D9 preview'
     $added = & $Runner @run Install $target
     $installed = [IO.File]::ReadAllText($ini)
-    Assert-Install ($added.fullscreenMode -eq 'Follow' -and !$added.builtInDxvk -and !$added.legacy -and
-        $installed.Contains('NRFullscreenMode=0') -and $installed.Contains('BasePath=..') -and
+    Assert-Install ($added.fullscreenMode -eq 'Auto' -and !$added.builtInDxvk -and !$added.legacy -and
+        $installed.Contains('NRFullscreenMode=2') -and $installed.Contains('BasePath=..') -and
         $installed.Contains('LoadFromDllMain=first.dll,escaped,,comma.dll,nexus-wgl32.dll') -and
         !$installed.Contains('ProxyLibrary') -and [IO.File]::Exists($proxy) -and [IO.File]::Exists($early) -and
-        ![IO.File]::Exists((Join-Path $folder 'bin/nexus-wgl32.dll'))) 'Default Follow installs at the redirected base, without a proxy delegate'
+        ![IO.File]::Exists((Join-Path $folder 'bin/nexus-wgl32.dll'))) 'Default Auto installs at the redirected base, without a proxy delegate'
     Assert-Install ((& $Runner @run Update $target -WhatIf).changed.Count -eq 0) 'Native D3D9 update is idempotent'
     $null = & $Runner @run Uninstall $target
     Assert-Install ([IO.File]::ReadAllText($ini) -ceq $original -and ![IO.File]::Exists($early) -and

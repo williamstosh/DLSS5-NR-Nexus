@@ -2990,6 +2990,7 @@ inline constexpr Translation kIt[] = {
     {"Xbox", "Xbox"},
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
+    {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Auto converte solo lo schermo intero esclusivo. Le finestre e la modalità senza bordi restano invariate. Risoluzione e frequenza di aggiornamento sono impostazioni separate."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

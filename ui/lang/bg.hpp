@@ -2990,6 +2990,7 @@ inline constexpr Translation kBg[] = {
     {"Xbox", "Xbox"},
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
+    {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Автоматичният режим преобразува само заявка за изключителен цял екран. Прозорците и режимът без рамка остават непроменени. Разделителната способност и честотата се задават отделно."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
