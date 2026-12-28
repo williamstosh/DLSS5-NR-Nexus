@@ -244,13 +244,15 @@ Follow the [installation instructions for your version](#en-install). Open **Qua
 
 ```mermaid
 flowchart TD
-  A{"Active game or mod upscaler call?"} -->|Yes| B["Reuse DLSS or replace a compatible call"]
-  A -->|No| C{"Scene Feed on and compatible TAA or embedded FSR 2 pass found?"}
-  C -->|Yes| D["In-game DLAA or SR before post-processing"]
-  C -->|No| E{"Present eligible and no conflicting processing?"}
+  A{"Did the game or a mod deliver SR or DLAA to this output?"} -->|Yes| B["Use the game or replacement result"]
+  A -->|No| C{"Did Scene Feed deliver in-game DLAA or SR?"}
+  C -->|Yes| D["Keep the result before post-processing"]
+  C -->|No| E{"Do the settings and sizes allow processing at Present?"}
   E -->|Yes| F["Present DLAA or Bridge SR"]
   E -->|No| G["Keep the game output"]
 ```
+**If the game keeps its own TAA**, Present DLAA or SR can still run. Turning off Scene Feed stops pass detection and replacement. Direct game and mod upscaler calls still work. Bridge uses the actual input and output sizes. If you prefer the game's built-in anti-aliasing alone, turn off Unified DLSS SR.
+
 **Check the result in gameplay.** Compare the reported path and dimensions with the request. If they differ, check the status or fallback reason before adjusting the ratio. [RTX VSR](#en-video-sr) has its own switch and takes priority over Present DLSS on the same output. [NR working resolution](#en-resolution) changes NR cost independently.
 
 **Choose a size in the development build**
@@ -1434,13 +1436,15 @@ v2.3.0 现代布局有**画质、叠层、补帧、诊断、高级**五个页签
 
 ```mermaid
 flowchart TD
-  A{"检测到游戏或模组的超分调用？"} -->|是| B["复用 DLSS 或替换兼容的调用"]
-  A -->|否| C{"场景输入已开启并识别到兼容的 TAA 或内嵌 FSR 2？"}
-  C -->|是| D["在游戏后处理前执行 DLAA 或超分"]
-  C -->|否| E{"呈现阶段可用且没有处理冲突？"}
+  A{"游戏或模组已为当前画面输出超分或 DLAA 结果？"} -->|是| B["使用游戏或兼容替换的结果"]
+  A -->|否| C{"场景输入已成功接管并输出游戏内 DLAA 或超分结果？"}
+  C -->|是| D["保留游戏后处理前的结果"]
+  C -->|否| E{"设置和实际尺寸允许在呈现阶段处理？"}
   E -->|是| F["呈现阶段执行 DLAA 或 Bridge 超分"]
   E -->|否| G["保留游戏原有画面"]
 ```
+**游戏保留原有 TAA 时**，呈现阶段仍可执行 DLAA 或超分。关闭场景输入会停止阶段识别与接管，游戏和模组直接调用的超分仍可工作。Bridge 按实际输入和输出尺寸处理。如只想使用游戏自带的抗锯齿，请关闭统一 DLSS 超分。
+
 **进入游戏核对结果。** 对照接入路径、实际尺寸和所选设置。若不一致，先查看状态或回退原因，再调整比例。[RTX VSR](#zh-video-sr) 独立开关，同一输出由 VSR 优先处理。[NR 工作分辨率](#zh-resolution)独立调节 NR 开销。
 
 **在开发版中选择渲染尺寸**
