@@ -177,6 +177,12 @@ class NnmConfigHarness {
     Check(d.UnifiedScene&&Field(d,feed).Value=="1"&&Field(d,sr).Kind=="boolean"&&Field(d,mode).Value=="0"
         &&Field(d,mode).Choices["6"].Contains("DLAA")&&Field(d,"NRDLSSSRQuality").Choices["0"]!=Field(d,mode).Choices["0"],"scene defaults and independent ratio editor");
     Check(Field(d,input).Value=="5"&&Field(d,input).Choices.Count==6&&Field(d,input).Maximum==5,"Auto is a request distinct from the five sources");
+    foreach(var key in new[]{"NRScenePictureLayers","NRSceneInterfaceStands"}){
+        var field=Field(d,key);
+        Check(field.Kind=="boolean" && field.Value=="0" && field.SlotManaged,"opt-in scene refinement "+key);
+        var patch=import(d,"full",new Dictionary<string,object>{{key,true}});
+        Check(patch[key]=="1"&&!patch.ContainsKey(feed),"explicit scene refinement preserves discovery "+key);
+    }
     Check(Field(d,"NRMotionEstimator").Choices["1"]=="NVIDIA Optical Flow"&&Field(d,"NRMotionEstimator").Choices["0"]=="AMD FidelityFX"
         &&Field(d,"NRDLSSSRPreset").Choices["13"]=="M"&&Field(d,"NRDLSSSRPreset").Choices["11"]=="K","shared provider and preset names keep runtime IDs");
     Check(Field(d,"NRHookPoint").Choices["0"]=="After SR"&&Field(d,"NRHookPoint").Choices["1"]=="Before SR"

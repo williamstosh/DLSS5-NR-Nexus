@@ -24,7 +24,8 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
 }
 
 inline bool IsSceneSetting(std::string_view key) noexcept {
-  return key == kSetSceneFeed.key || key == kSetMotionEstimator.key || key == kSetAmdFlowRefinement.key;
+  return key == kSetSceneFeed.key || key == kSetScenePictureLayers.key || key == kSetSceneInterfaceStands.key
+      || key == kSetMotionEstimator.key || key == kSetAmdFlowRefinement.key;
 }
 
 inline bool Allowed(std::string_view key) {
@@ -1162,7 +1163,8 @@ inline Json SceneCapture(const Json& request) {
     // These controls only read atomic settings. Keep requested values separate
     // from the delivered inputs and from the live FG owner's route.
     for (const auto* setting : {&kSetHookPoint, &kSetStackPasses, &kSetPassStage[0], &kSetPassStage[1], &kSetPassStage[2],
-                                 &kSetSceneFeed, &kSetMotionEstimator, &kSetUnifiedDlssSr, &kSetDlssSrMode,
+                                 &kSetSceneFeed, &kSetScenePictureLayers, &kSetSceneInterfaceStands,
+                                 &kSetMotionEstimator, &kSetUnifiedDlssSr, &kSetDlssSrMode,
                                  &kSetIndependentFg, &kSetFgInput,
                                  &kSetIndependentDxgiBackend, &kSetDlssMfgModel}) {
       result["requested"][setting->key] = preset_ui::ReadSetting(setting->key);

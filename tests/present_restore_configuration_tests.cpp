@@ -1043,6 +1043,21 @@ int main(int argc, char** argv) {
                   && !runtime::ReadPresentRestoreRaw("NRSceneFeed")
                   && adapter::Capture(presets::Scope::FULL, {}).settings == initial.settings,
               "Undo restores absent values and leaves unrelated settings unchanged.");
+        Check(!runtime::kSetScenePictureLayers.Get() && !runtime::kSetSceneInterfaceStands.Get(),
+              "Both upstream refinements are opt-in.");
+        const presets::Document refinements{.scope = presets::Scope::FULL, .settings = {
+            {"NRSceneFeed", false}, {"NRScenePictureLayers", true}, {"NRSceneInterfaceStands", true}}};
+        Check(adapter::Apply(refinements, true, true, &error) && !runtime::kSetSceneFeed.Get()
+                  && Read("NRScenePictureLayers") == "1" && Read("NRSceneInterfaceStands") == "1",
+              "Discovery can be off without losing explicit refinement settings.");
+        for (const auto scope : {presets::Scope::FULL, presets::Scope::LOCAL_PIPELINE}) {
+          const auto saved = adapter::Capture(scope, {});
+          Check(saved.settings.at("NRScenePictureLayers") == true && saved.settings.at("NRSceneInterfaceStands") == true,
+                "Scene refinements round-trip through Full and local slots.");
+        }
+        Check(adapter::Undo(&error) && !runtime::kSetScenePictureLayers.Get() && !runtime::kSetSceneInterfaceStands.Get()
+                  && adapter::Capture(presets::Scope::FULL, {}).settings == initial.settings,
+              "Undo restores the original scene settings.");
         for (int target = 0; target <= 4; ++target) {
           Check(!adapter::DefaultsDocument(target).settings.contains("NRPresentGuides"),
                 "Resetting a picture or the game never writes retired guide metadata.");

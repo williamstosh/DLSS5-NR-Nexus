@@ -171,6 +171,8 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = ui::independent_fg_panel::kStreamlineLimiterKey, .label = "Streamline FPS limiter", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kStreamlineLimitFpsKey, .label = "Streamline FPS limit", .group = "Frame generation", .minimum = 0, .maximum = 1000, .category = FieldRule::COMPATIBILITY},
       {.key = "NRSceneFeed", .label = "Scene Feed", .group = "Scene data", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRScenePictureLayers", .label = "Picture motion layers", .group = "Scene data", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRSceneInterfaceStands", .label = "Detect stationary UI", .group = "Scene data", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRTemporalGuideEstimation", .label = "Compatibility", .group = "Legacy", .minimum = 0, .maximum = 1, .category = FieldRule::EXCLUDED},
       {.key = "NRSceneMotionPolicy", .label = "Compatibility", .group = "Legacy", .minimum = 0, .maximum = 1, .category = FieldRule::EXCLUDED},
       {.key = "NRSceneTAA", .label = "Compatibility", .group = "Legacy", .minimum = 0, .maximum = 1, .category = FieldRule::EXCLUDED},

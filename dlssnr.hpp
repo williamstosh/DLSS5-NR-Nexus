@@ -36849,7 +36849,8 @@ struct Setting {
       return value == 0.f || (value >= 400.f && value <= 4000.f && std::floor(value) == value);
     }
     if (u == &sr::preset || u == &dlss_sr_edit_mode || u == &sr::requested_mode || b == &sr::enabled
-        || b == &scene_feed::enabled || b == &sr::unified_ratio
+        || b == &scene_feed::enabled || b == &scene_feed::picture_layers || b == &scene_feed::interface_stands
+        || b == &sr::unified_ratio
         || u == &sr::video::mode || u == &sr::video::quality || u == &sr::video::strength || u == &sr::video::passes_before
         || u == &sr::video::vulkan_input_percent
         || u == &hdr::backend || u == &hdr::peak_nits || u == &hdr::paper_white_nits
@@ -37026,6 +37027,8 @@ inline constexpr Setting kSetIndependentVfgInferenceBackend{
 inline constexpr Setting kSetIndependentVfgFlowShortSide{
     ui::independent_fg_panel::kVfgFlowShortSideKey, &independent_vfg_flow_short_side, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetSceneFeed{"NRSceneFeed", &scene_feed::enabled, true, SettingEffect::kHistory};
+inline constexpr Setting kSetScenePictureLayers{"NRScenePictureLayers", &scene_feed::picture_layers, false, SettingEffect::kNone};
+inline constexpr Setting kSetSceneInterfaceStands{"NRSceneInterfaceStands", &scene_feed::interface_stands, false, SettingEffect::kNone};
 inline constexpr Setting kSetUnifiedDlssSr{"NRUnifiedDLSSSR", &sr::enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetDlssSrMode{"NRDLSSSRMode", &sr::requested_mode, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetVideoSrMode{"NRVideoSRMode", &sr::video::mode, 0u, SettingEffect::kNone};
@@ -37729,7 +37732,7 @@ inline constexpr const Setting* kLookResultSettings[] = {
 // the link reset a control drawn outside it.
 inline constexpr const Setting* kHookPointSettings[] = {
     &kSetHookPoint, &kSetPresentGuides, &kSetPresentEncoding,
-    &kSetSceneFeed, &kSetMotionEstimator,
+    &kSetSceneFeed, &kSetScenePictureLayers, &kSetSceneInterfaceStands, &kSetMotionEstimator,
     &kSetAmdAnalysisDetail, &kSetAmdAnalysisSize,
     &kSetAmdAnalysisWidth, &kSetAmdAnalysisPercent, &kSetAmdFlowRefinement, &kSetNvofPreset,
     &kSetNvofOutputGrid, &kSetNvofInputWidth, &kSetNvofTemporalHints, &kSetNvofAnalysisSize, &kSetNvofSourcePercent,
@@ -40400,7 +40403,8 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
 }
 
 inline void DrawSceneDataSettings(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
-  const bool modified = kSetSceneFeed.Modified() || kSetMotionEstimator.Modified();
+  const bool modified = kSetSceneFeed.Modified() || kSetScenePictureLayers.Modified()
+                     || kSetSceneInterfaceStands.Modified() || kSetMotionEstimator.Modified();
   if (text.modern) {
     if (ui_open_motion_settings) ImGui::SetNextItemOpen(true);
     if (!ui::TreeNode("scene_data", ui::Tr("Scene data"), ImGuiTreeNodeFlags_CollapsingHeader, modified)) return;
@@ -40409,6 +40413,14 @@ inline void DrawSceneDataSettings(const ui::PanelText& text, reshade::api::effec
   ToggleSetting(text, kSetSceneFeed, "Scene Feed",
       "Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.",
       /*wrap_label=*/true);
+  ImGui::BeginDisabled(!scene_feed::Enabled());
+  ToggleSetting(text, kSetScenePictureLayers, "Picture motion layers",
+      "Fit separate motion to regions that move differently. This uses more GPU time and only affects Scene Feed reconstruction.",
+      /*wrap_label=*/true);
+  ToggleSetting(text, kSetSceneInterfaceStands, "Detect stationary UI",
+      "Look for fixed interface elements when separating the scene from the HUD. This can help preserve menus and overlays.",
+      /*wrap_label=*/true);
+  ImGui::EndDisabled();
   DrawGuideEstimationSettings(text, runtime);
 }
 
@@ -47389,6 +47401,8 @@ inline void LoadConfiguration() {
   // RHI owns this separate configuration input, outside preset/reset groups.
   load_explicit_setting(&kSetHdrRhiPeakNits);
   load_explicit_setting(&kSetSceneFeed);
+  load_explicit_setting(&kSetScenePictureLayers);
+  load_explicit_setting(&kSetSceneInterfaceStands);
   // The former DLAA switch ran only with local estimation enabled. The
   // shared SR key could legitimately be off in that configuration. Store
   // the new mode last so a later explicit SR-off survives the next load.

@@ -71,7 +71,7 @@
     {
       "id": "scene-layers-dx12",
       "state": "ready",
-      "intent": ["NRSceneFeed", "NRUnifiedDLSSSR"],
+      "intent": ["NRSceneFeed", "NRSceneInterfaceStands", "NRUnifiedDLSSSR"],
       "commands": [],
       "producer": "DX11 and DX12 save the picture before the first blended overlay. The DX11 frontend packs the pair together. DX12 uses actual list submission order.",
       "consumer": "The guided FG presenter takes the optional HUD-less image or its matching NR edit. Game UI and HUD-less tags remain independent of M/D.",
@@ -79,6 +79,7 @@
       "refusal": "An intervening write replaces the candidate. A full-screen effect keeps the exact current display pixels.",
       "fallback": "No new discovery when Scene Feed is off or the game supplies matching layers. No change to FG protocol or algorithm.",
       "sources": [
+        ["dlssnr.hpp", "ToggleSetting(text, kSetSceneInterfaceStands,"],
         ["temporal/scene_layer_policy_dx11.hpp", "output->overlay.Observe("],
         ["temporal/dx11_frontend.hpp", "pack(before_ui, layer->source);"],
         ["temporal/scene_layer_policy_dx12.hpp", "frame.Add(share);"],
@@ -139,7 +140,7 @@
     {
       "id": "scene-composition-dx12",
       "state": "ready",
-      "intent": ["NRSceneFeed"],
+      "intent": ["NRSceneFeed", "NRScenePictureLayers"],
       "commands": [],
       "producer": "The guide queue records the upstream scene composer against the game image and any usable depth, camera or sparse vectors.",
       "consumer": "NR, SR and guided FG share the reconstructed field through the existing motion normalizer.",
@@ -147,6 +148,7 @@
       "refusal": "An intact native field bypasses composition. A reset or a new discovery session cannot publish stale picture motion.",
       "fallback": "When a camera rests, keep usable vectors and depth. Missing motion can use optical flow. Scene Feed off stops reconstruction.",
       "sources": [
+        ["dlssnr.hpp", "ToggleSetting(text, kSetScenePictureLayers,"],
         ["temporal/scene_composer_dx12.cpp", "feed::compose::Composer engine;"],
         ["temporal/scene_composer_dx12.cpp", "inputs.layers = settings.pictureLayers;"],
         ["temporal/scene_composer_dx12.cpp", "inputs.movers = settings.measuredMotion && !flat;"],

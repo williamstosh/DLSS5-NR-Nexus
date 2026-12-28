@@ -988,14 +988,17 @@
                 && runtime::PreferEstimatedMotion() == (std::string_view(source) == "estimated"),
             "DEV comparisons are process-only and never replace a requested setting");
     }
-    const Json scene_changes{{"NRSceneFeed", false}, {"NRDLSSSRMode", 6u}, {"NRMotionEstimator", 0u}};
+    const Json scene_changes{{"NRSceneFeed", false}, {"NRScenePictureLayers", true}, {"NRSceneInterfaceStands", true},
+                             {"NRDLSSSRMode", 6u}, {"NRMotionEstimator", 0u}};
     for (const auto& [key, value] : scene_changes.items()) {
       const auto reply = set(key.c_str(), value);
       check(reply["ok"] && reply["state"]["settings"][key] == value && read_scene()["requested"][key] == value,
             "scene controls return per-key player settings independently of delivery");
     }
     check(set("NRDLSSSRMode", 8u)["reason"] == "invalid_value"
-              && set("NRSceneFeed", 1u)["reason"] == "invalid_value",
+              && set("NRSceneFeed", 1u)["reason"] == "invalid_value"
+              && set("NRScenePictureLayers", 1u)["reason"] == "invalid_value"
+              && set("NRSceneInterfaceStands", 1u)["reason"] == "invalid_value",
           "scene controls reject unknown modes and non-boolean toggles");
     for (const auto& [key, value] : scene_changes.items()) {
       check(set(key.c_str(), initial_scene.at(key)).at("ok").get<bool>(), "scene control restoration");

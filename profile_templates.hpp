@@ -40,6 +40,7 @@ struct OfficialContext {
 // preferences. A Slot may also carry explicit per-mode ratios and FG requests.
 inline constexpr const char* MANAGED_PIPELINE_KEYS[] = {
     "NeuralUplift", "NRPresentUICorrection", "NRPresentFrames", "NRSceneFeed",
+    "NRScenePictureLayers", "NRSceneInterfaceStands",
     "NRUnifiedDLSSSR", "NRDLSSSRMode", "NRDLSSSRPreset", "NRDLSSSRUnifiedRatio", "NRDLSSSRGlobalRatio",
     "NRDLSSSRRatioPerformance", "NRDLSSSRRatioBalanced", "NRDLSSSRRatioQuality", "NRDLSSSRRatioUltraPerformance",
     "NRDLSSSRRatioUltraQuality", "NRDLSSSRRatioNativeAA", "NRDLSSSRRatioUltraQualityPlus",

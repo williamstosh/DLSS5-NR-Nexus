@@ -269,6 +269,7 @@
             && !upscale_defaults.contains("NRSceneFeed") && !upscale_defaults.contains("NRHdrBackend"),
         "Upscaling owns SR and VSR, not the scene feed or HDR converter.");
   Check(general_defaults.contains("NRSceneFeed") && general_defaults.contains("NRHdrBackend")
+            && general_defaults.at("NRScenePictureLayers") == false && general_defaults.at("NRSceneInterfaceStands") == false
             && !general_defaults.contains("NRCodecMode") && !general_defaults.contains("NRIndependentFG"),
         "General owns scene data and HDR output rather than NR or FG internals.");
   Check(presets::FindRule(runtime::kSetFullscreenMode.key) == nullptr
