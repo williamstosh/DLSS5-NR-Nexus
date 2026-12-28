@@ -524,17 +524,18 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
   gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
   gpu.Submit();
 
-  enum class Mix { MOTION_ONLY, GAME_MOTION, GAME_DEPTH };
-  for (const auto mix : {Mix::MOTION_ONLY, Mix::GAME_MOTION, Mix::GAME_DEPTH}) {
+  enum class Mix { MOTION_ONLY, GAME_MOTION, GAME_DEPTH, PHASE_ONLY_ON_GAME_DEPTH };
+  for (const auto mix : {Mix::MOTION_ONLY, Mix::GAME_MOTION, Mix::GAME_DEPTH, Mix::PHASE_ONLY_ON_GAME_DEPTH}) {
     const bool game_m = mix == Mix::GAME_MOTION;
-    const bool game_d = mix == Mix::GAME_DEPTH;
+    const bool depth_phase = mix == Mix::PHASE_ONLY_ON_GAME_DEPTH;
+    const bool game_d = mix == Mix::GAME_DEPTH || depth_phase;
     const bool pair = game_m || game_d;
     const bridge::SourceIdentity source{.generation = frame.source_generation, .sequence = frame.source_sequence + 1,
                                         .display_epoch = 3, .publisher_thread = GetCurrentThreadId()};
     frame = {.color = color, .source_generation = source.generation, .source_sequence = source.sequence,
              .native_motion = game_m ? motion : nullptr, .native_depth = game_d ? game_depth : nullptr,
              .motion_to_uv_x = .5f, .native_depth_inverted = false, .motion_includes_jitter = true,
-             .native_jitter_known = true, .native_jitter_u = .25f};
+             .native_jitter_known = true, .native_jitter_u = .25f, .native_jitter_v = depth_phase ? -.125f : 0.f};
     bridge::SceneDelivery scene{};
     auto& view = scene.depth;
     view = {.key = {source.generation, source.sequence, source.display_epoch},
@@ -544,7 +545,7 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
     scene.motion = imported.Get();
     scene.fields = {.reference = source.sequence - 1, .width = info.width / 2, .height = info.height, .jitter_u = .125f,
                     .kind = pair ? bridge::MotionKind::DISCOVERED : bridge::MotionKind::RECONSTRUCTED,
-                    .jitter_known = 1, .has_depth = static_cast<uint8_t>(pair)};
+                    .jitter_known = static_cast<uint8_t>(!depth_phase), .has_depth = static_cast<uint8_t>(pair)};
     scene.have_motion = true;
     scene.have_depth = pair;
     GuideSubmission::NativeStates inputs;
@@ -568,9 +569,10 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
     Check(delivered.HasGameMotion() == game_m && delivered.discovered_motion == game_d
               && delivered.reconstructed_motion == !pair && delivered.discovered_depth == game_m
               && delivered.carrier_depth == (game_m ? imported_history : bridge::DepthHistory{})
-              && delivered.SuppliedDepth() == pair && !delivered.HasNativePair(source.generation, source.sequence)
-              && delivered.raster_jitter_uv == std::array{game_m ? .25f : .125f, 0.f},
-          "mixed fields retain independent origins and the motion owner's raster phase");
+              && delivered.SuppliedDepth() == pair && !delivered.HasNativePair(source.generation, source.sequence),
+          "mixed fields retain independent origins");
+    Check(delivered.raster_jitter_uv == (depth_phase ? std::array{.25f, -.125f} : std::array{game_m ? .25f : .125f, 0.f}),
+          "Carrier uses the motion owner's phase when available and keeps same-frame depth phase otherwise");
     Check(!debug || (debug->AssertResourceState(imported.Get(), 0, D3D12_RESOURCE_STATE_COMMON)
                      && debug->AssertResourceState(imported_depth.Get(), 0, D3D12_RESOURCE_STATE_COMMON)),
           "shared Carrier fields return to COMMON");
