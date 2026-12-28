@@ -200,7 +200,7 @@ void CheckAttachmentDepthCensus() {
   constexpr VkExtent2D output{1920, 1080};
   const AttachmentDepthUse depth{.key = 1, .extent = {1280, 720}, .draws = 180, .clear = 0.f};
   const AttachmentDepthUse shadow{.key = 2, .extent = {1024, 1024}, .draws = 800, .clear = 1.f};
-  census.Advance(output, false);
+  census.Prepare(output);
   if (!census.Ready() || census.End(depth).wanted) {
     throw std::runtime_error("attachment discovery needs a presented recording before copying");
   }
@@ -227,14 +227,15 @@ void CheckAttachmentDepthCensus() {
     throw std::runtime_error("a new image remains copyable without inheriting the old direction");
   }
   census.Advance(output, true, submitted);
-  for (uint32_t frame = 1; frame < AttachmentDepthCensus::kSdkSilence; ++frame) {
-    census.Advance(output, false);
-    if (census.Ready()) throw std::runtime_error("the SDK fed an independently verified depth recently");
-  }
+  if (census.Ready() || census.End(depth).wanted) throw std::runtime_error("the SDK supplies depth");
   census.Advance(output, false);
   if (!census.Ready() || census.End(depth).wanted) {
-    throw std::runtime_error("after losing SDK depth the observer must learn a new application interval");
+    throw std::runtime_error("the first missing SDK depth reopens discovery without inheriting stale selection");
   }
+  census.Advance(output, false, submitted);
+  if (!census.End(depth).wanted) throw std::runtime_error("the first new submitted scene can supply depth");
+  census.Advance(output, true, submitted);
+  if (census.Ready() || census.End(depth).wanted) throw std::runtime_error("a returning SDK depth stops redundant copies");
 }
 
 void CheckNativeDepthBarrierLifetime() {

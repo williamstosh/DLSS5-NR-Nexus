@@ -165,7 +165,8 @@ inline Json VulkanAttachmentDepth(uint64_t configuration) {
       acquire = state.dev_accepted_acquire;
       row.update({{"accepted_acquire", acquire}, {"submitted_uses", state.dev_submitted_uses},
           {"recorded_uses", state.dev_recorded_uses}, {"foreign_uses", state.dev_foreign_uses},
-          {"sdk_silence_remaining", state.census.SdkSilenceRemaining()}, {"tracked_targets", state.census.TrackedTargets()},
+          {"sdk_silence_remaining", 0u}, {"sdk_depth_fed", state.census.SdkDepthFed()},
+          {"tracked_targets", state.census.TrackedTargets()},
           {"selected", state.census.HasSelection()}, {"copy_requested_acquire", state.dev_copy_requested_acquire}});
       if (state.dev_copy_requested_acquire) row["copy_direction_known"] = state.dev_direction_known;
     }

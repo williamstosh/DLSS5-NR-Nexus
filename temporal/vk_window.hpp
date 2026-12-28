@@ -550,6 +550,7 @@ struct PresentWindow {
   VulkanMfg* mfg = nullptr;  // Borrowed from proxy, owned by sdk.destroy.
   scene_feed::engine::Cache scene_engine;
   uint64_t engine_generation = 0;
+  uint64_t acquisition_config = 0, acquisition_discovery = 0;
   HWND mfg_window = nullptr;  // Immutable after publication; only the actual application HWND.
   std::unique_ptr<vulkan_backend::InteropDevice> prepared_interop;
   std::unique_ptr<vulkan_backend::Estimator> estimator;
@@ -2538,6 +2539,13 @@ inline VkResult AcquireTemporalImage(PresentWindow* window, uint64_t timeout, Vk
     {
       std::unique_lock lock(window->native_guides_mutex);
       slot.acquire_id = ++window->acquisitions;
+      const auto discovery = scene_feed::Generation();
+      if (slot.acquire_id == 1 || configuration != window->acquisition_config || discovery != window->acquisition_discovery) {
+        window->acquisition_config = configuration;
+        window->acquisition_discovery = discovery;
+        const bool wanted = scene_feed::Enabled() && AttachmentDepthConsumers(*window, slot, RequestedAttachmentDepth()).Any();
+        ArmAttachmentDepthFrame(window->identity, window->extent, wanted, wanted && !PreferEstimatedMotion());
+      }
       // Our WSI already tracks the window image at acquire. Use that same
       // boundary for FrameStep instead of observing unrelated color draws.
       if (raster_observing.load(std::memory_order_relaxed) && scene_feed::Enabled()) {

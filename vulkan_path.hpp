@@ -1850,26 +1850,60 @@ inline void UpdateAttachmentDepthObservation() {
   }), std::memory_order_relaxed);
 }
 
+// Caller holds attachment_depth_mutex. Preserve another window's active
+// camera reader on the same device when this one loses its last consumer.
+inline AttachmentDepthWindow* ConfigureAttachments(const temporal_backend::vulkan::Window& owner, VkExtent2D extent,
+                                                  bool wanted, bool want_motion) {
+  const auto key = std::pair{owner.device, owner.generation};
+  AttachmentDepthWindow* active = nullptr;
+  const auto discovery = scene_feed::Generation();
+  if (wanted && WantsAttachmentDepth()) {
+    auto& state = attachment_depth_windows[key];
+    const auto configuration = configuration_generation.load(std::memory_order_relaxed);
+    if (state.configuration != configuration || state.discovery_generation != discovery) {
+      state = {.configuration = configuration, .discovery_generation = discovery};
+    }
+    state.want_motion = want_motion;
+    if (!want_motion || state.motion_output.width != extent.width || state.motion_output.height != extent.height) {
+      state.velocities.clear();
+      state.selected_velocity = 0;
+      state.motion_output = extent;
+    }
+    active = &state;
+  } else {
+    attachment_depth_windows.erase(key);
+  }
+  if (camera_vk::Owns(owner.device)) {
+    if (active && active->want_motion) {
+      scene_events.Configure(owner.device, true, extent);
+    } else if (!scene_feed::Enabled() || std::ranges::none_of(attachment_depth_windows, [&](const auto& item) {
+                 return item.first.first == owner.device && item.second.discovery_generation == discovery && item.second.want_motion;
+               })) {
+      scene_events.Stop();
+    }
+  }
+  return active;
+}
+
+inline void ArmAttachmentDepthFrame(const temporal_backend::vulkan::Window& owner, VkExtent2D extent,
+                                    bool wanted, bool want_motion) noexcept try {
+  std::scoped_lock lock(attachment_depth_mutex);
+  if (auto* state = ConfigureAttachments(owner, extent, wanted, want_motion)) state->census.Prepare(extent);
+  UpdateAttachmentDepthObservation();
+} catch (...) {
+}
+
 inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& owner, VkExtent2D extent,
                                          uint64_t acquire, bool wanted, bool sdk_depth_fed, bool want_motion = false,
                                          bool delivered_sr = false, bool game_jitter = false, bool mixed = false) noexcept try {
   if (!owner.device || !owner.generation || !acquire) return;
-  const auto key = std::pair{owner.device, owner.generation};
   std::scoped_lock lock(attachment_depth_mutex);
-  if (camera_vk::Owns(owner.device)) {
-    scene_events.Configure(owner.device, wanted && want_motion && WantsAttachmentDepth(), extent);
-  }
-  if (!wanted || !WantsAttachmentDepth()) {
-    attachment_depth_windows.erase(key);
+  auto* active = ConfigureAttachments(owner, extent, wanted, want_motion);
+  if (!active) {
     UpdateAttachmentDepthObservation();
     return;
   }
-  auto& state = attachment_depth_windows[key];
-  const auto configuration = configuration_generation.load(std::memory_order_relaxed);
-  const auto discovery_generation = scene_feed::Generation();
-  if (state.configuration != configuration || state.discovery_generation != discovery_generation) {
-    state = {.configuration = configuration, .discovery_generation = discovery_generation};
-  }
+  auto& state = *active;
   std::vector<AttachmentDepthUse> submitted;
 #if defined(NR_NEXUS_DEV_CONTROL)
   state.dev_recorded_uses = state.dev_foreign_uses = 0;
@@ -1898,12 +1932,6 @@ inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& 
     }
   }
   std::erase_if(state.pending, [acquire](const auto& entry) { return entry.acquire <= acquire; });
-  state.want_motion = want_motion;
-  if (!want_motion || state.motion_output.width != extent.width || state.motion_output.height != extent.height) {
-    state.velocities.clear();
-    state.selected_velocity = 0;
-    state.motion_output = extent;
-  }
   for (auto& [image, velocity] : state.velocities) velocity.copy.Present();
   state.census.Advance(extent, sdk_depth_fed, submitted);
   state.census.PlanRaster(delivered_sr && !sdk_depth_fed && raster::OnDxvk(), game_jitter, mixed);
@@ -1917,8 +1945,7 @@ inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& 
 
 inline void ForgetAttachmentDepthWindow(const temporal_backend::vulkan::Window& owner) {
   std::scoped_lock lock(attachment_depth_mutex);
-  if (camera_vk::Owns(owner.device)) scene_events.Stop();
-  attachment_depth_windows.erase({owner.device, owner.generation});
+  ConfigureAttachments(owner, {}, false, false);
   UpdateAttachmentDepthObservation();
 }
 

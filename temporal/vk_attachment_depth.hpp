@@ -111,12 +111,10 @@ struct AttachmentDepthUse {
 // application's queue. The consumer separately owns the actual snapshot.
 class AttachmentDepthCensus {
  public:
-  static constexpr uint32_t kSdkSilence = 120;
-
-  bool Ready() const noexcept { return enabled_ && sdk_silence_ == 0; }
+  bool Ready() const noexcept { return enabled_ && !sdk_depth_fed_; }
 #if defined(NR_NEXUS_DEV_CONTROL)
   VkExtent2D Output() const noexcept { return output_; }
-  uint32_t SdkSilenceRemaining() const noexcept { return sdk_silence_; }
+  bool SdkDepthFed() const noexcept { return sdk_depth_fed_; }
   size_t TrackedTargets() const noexcept { return targets_.size(); }
   bool HasSelection() const noexcept { return selected_ != 0; }
 #endif
@@ -191,24 +189,26 @@ class AttachmentDepthCensus {
     };
   }
 
-  void Advance(VkExtent2D output, bool sdk_depth_fed, std::span<const AttachmentDepthUse> submitted = {}) {
+  // Acquire can enable recording. Only accepted application submissions
+  // advance the picker and the raster history.
+  void Prepare(VkExtent2D output) noexcept {
     if (output_.width != output.width || output_.height != output.height) {
       *this = {};
       output_ = output;
     }
     enabled_ = output.width && output.height;
+  }
+
+  void Advance(VkExtent2D output, bool sdk_depth_fed, std::span<const AttachmentDepthUse> submitted = {}) {
+    Prepare(output);
+    sdk_depth_fed_ = sdk_depth_fed;
     if (sdk_depth_fed) {
-      sdk_silence_ = kSdkSilence;
       picker_ = {};
       turns_ = {};
       jitter_.Reset();
       PlanRaster(false, false, false);
       selected_ = 0;
       targets_.clear();
-      return;
-    }
-    if (sdk_silence_) {
-      --sdk_silence_;
       return;
     }
     ++present_;
@@ -253,7 +253,7 @@ class AttachmentDepthCensus {
 #endif
     }
     std::erase_if(targets_, [&](const Target& target) {
-      if (target.key == selected_ || target.last_submitted + kSdkSilence >= present_) return false;
+      if (target.key == selected_ || target.last_submitted + kTargetLifetime >= present_) return false;
       turns_.Forget(target.key);
       return true;
     });
@@ -292,7 +292,8 @@ class AttachmentDepthCensus {
 
   bool enabled_ = false;
   VkExtent2D output_{};
-  uint32_t sdk_silence_ = 0;
+  static constexpr uint32_t kTargetLifetime = 120;
+  bool sdk_depth_fed_ = false;
   uint64_t selected_ = 0, present_ = 0;
   ::scene_feed::live_policy::DepthPicker picker_;
   ::scene_feed::vulkan_observer::TargetsInTurn turns_;

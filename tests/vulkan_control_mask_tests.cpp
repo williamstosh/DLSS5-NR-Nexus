@@ -1679,7 +1679,7 @@ void CheckAttachmentOutputIsolation(const addon::vk::PresentWindow& window) {
     const owner::AttachmentDepthUse use{.key = 42, .extent = b_size, .draws = 130, .clear = 0.f};
     auto accepted = std::make_shared<owner::GuideSubmitProof>();
     accepted->latest.store(2);
-    owner::AdvanceAttachmentDepthFrame(a, a_size, 1, true, false);
+    owner::ArmAttachmentDepthFrame(a, a_size, true, true);
     owner::AdvanceAttachmentDepthFrame(b, b_size, 1, true, false);
     {
       std::scoped_lock lock(owner::attachment_depth_mutex);

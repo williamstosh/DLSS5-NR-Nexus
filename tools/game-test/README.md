@@ -591,7 +591,7 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 查看 Vulkan 深度回退时，用同一份扩展状态的 `attachment_depth[]`，按 `output_generation` 和 `size` 分开各输出。缺失项、空值或采样时已复用的记录均按未知处理。
 
 - `device_classic_pass_seen`、`device_copyable_depth_seen` 表示同设备在当前配置下观察过经典渲染通道开始、或满足附件复制条件的场景深度。两者都是设备范围，后者只在启用扫描时检查。
-- `tracking` 表示该输出有当前配置的观察状态。`sdk_silence_remaining` 是游戏 SDK 提供深度后剩余的暂停帧数。`submitted_uses` 是最近一次已接受图像（`accepted_acquire`）送入学习的已提交用途数。`tracked_targets` 和 `selected` 分别给出保留的候选数和是否已选中目标。
+- `tracking` 表示该输出有当前配置的观察状态。`sdk_depth_fed` 表示上一已接受基础帧收到 SDK 深度，`sdk_silence_remaining` 兼容旧记录，当前为 0。缺 D 时下一帧即可恢复采集。`submitted_uses` 是最近一次已接受图像（`accepted_acquire`）送入学习的已提交用途数。`tracked_targets` 和 `selected` 分别给出保留的候选数和是否已选中目标。
 - `copy_requested_acquire` 是最近一次请求复制的图像序号，零表示尚无请求。`copy_direction_known` 记录该次能否自动判断深度方向。`snapshot_recorded`、`snapshot_submitted` 分别表示最近一次已接受图像有快照录制、截至采样已有预期队列的提交凭据。实际模型采用的深度仍看同一配置的 `groups[].depth`。
 
 - `device_game_queue` 表示设备已识别游戏队列。看 `accepted_acquire` 对应的学习输入时，`recorded_uses` 统计检查过的同序号录制，`foreign_uses` 统计其中有其他队列提交且没有当前预期队列凭据的录制。未进入学习时两项均为零。

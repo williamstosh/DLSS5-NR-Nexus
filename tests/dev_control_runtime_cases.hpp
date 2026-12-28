@@ -2411,7 +2411,7 @@
     image.presented_acquire = image.acquire_id;
     attachment.dev_submitted_uses = 0;
     const auto paused = control::VulkanAttachmentDepth(config).at(0);
-    check(paused["sdk_silence_remaining"] == vk::AttachmentDepthCensus::kSdkSilence && !paused["selected"]
+    check(paused["sdk_depth_fed"] == true && paused["sdk_silence_remaining"] == 0 && !paused["selected"]
               && !paused["snapshot_recorded"] && !paused["snapshot_submitted"],
           "SDK silence does not inherit an earlier attachment snapshot");
     const auto stale_depth = control::VulkanAttachmentDepth(config + 1).at(0);

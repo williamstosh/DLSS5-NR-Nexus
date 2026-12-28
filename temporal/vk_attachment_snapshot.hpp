@@ -95,6 +95,12 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
       draws = copy.draws;
     }
   }
+  // A later pass in this acquisition may follow an already submitted SDK
+  // snapshot. Do not copy a second time for a field that reader has.
+  if (const auto* active = SubmittedSrOutput(*slot)) {
+    const auto supplied = SubmittedOutputGuides(*slot, *active);
+    if (velocity_rank ? supplied.HasMotion() : supplied.depth.buffer != VK_NULL_HANDLE) return false;
+  }
   const auto get = window->device.device_proc;
   const auto barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(get(device, "vkCmdPipelineBarrier"));
   const auto copy = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(get(device, "vkCmdCopyImageToBuffer"));
