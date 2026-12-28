@@ -112,7 +112,7 @@ class Interval {
   // field reports discovered_motion. Depth is already near-one R32F.
   std::optional<Fields> Take(ID3D11Texture2D* displayed, HWND window, uint64_t generation,
                              uint64_t sequence, bool need_motion, bool need_depth, bool need_camera = false,
-                             bool relearn_camera = false, ID3D11Texture2D* available = nullptr,
+                             bool relearn_camera = false, feed::discovery::DepthExport available = {},
                              bool want_layer = false) noexcept {
     auto* context = std::exchange(context_, nullptr);
     if (!context) return {};

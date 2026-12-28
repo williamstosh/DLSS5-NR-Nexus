@@ -302,7 +302,7 @@ inline void UnityScene(uintptr_t owner, uint64_t base) noexcept {
 // interval only after the owner has resolved demand and higher-priority input.
 inline discovery::DisplayProof FinishGraph(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
                                           uint32_t width, uint32_t height, ID3D11Texture2D* displayed,
-                                          ID3D11Texture2D* available = nullptr) noexcept {
+                                          discovery::DepthExport available = {}) noexcept {
   if (!context || !displayed || !sequence || !epoch) return {};
   const auto& state = internal::state;
   std::lock_guard state_lock(internal::state.mutex);

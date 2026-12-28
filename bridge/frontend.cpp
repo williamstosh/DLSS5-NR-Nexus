@@ -682,7 +682,9 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         const auto fields = scene_interval.Take(displayed, window, state ? state->route.generation : 0,
             sink.CurrentSequence(), discover && sink.RequestedMotion(),
             discover && sink.RequestedDepth() != bridge::DepthDemand::NONE,
-            sink.RequestedCamera(), output->relearn_camera, candidate.texture.Get(), sink.RequestedHudless());
+            sink.RequestedCamera(), output->relearn_camera,
+            {candidate.texture.Get(), sink.RequestedCamera() ? &candidate.camera : nullptr,
+             &candidate.sample, output->relearn_camera}, sink.RequestedHudless());
         output->relearn_camera = false;
         accepted = submit_current(immediate, displayed, candidate, source_depth_dx11, fields ? &*fields : nullptr);
         if (!accepted) output->camera11 = {};

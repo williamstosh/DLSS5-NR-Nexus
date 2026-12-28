@@ -24,6 +24,15 @@ struct DepthProjection {
   bridge::camera_vs::Sample11 sample;
 };
 
+// The exporter can already own the selected depth. Its missing pose
+// can still be filled from the draws of that exact allocation or snapshot.
+struct DepthExport {
+  ID3D11Texture2D* texture = nullptr;
+  bridge::SceneProjection* camera = nullptr;
+  bridge::camera_vs::Sample11* sample = nullptr;
+  bool relearn_camera = false;
+};
+
 // A private copy of this application's depth plane. The native DSV and
 // texture may be cleared or released before a consumer is ready.
 struct DepthImage {
@@ -133,6 +142,12 @@ class DepthSource {
     if (!shared) CopyWhole(context, image.copy.Get(), source_.Get(), surface_.subresource);
     image.active = region_;
     image.reversed = direction_;
+    CaptureCamera(pre_clear);
+    image.decoded = false;
+    return true;
+  }
+
+  void CaptureCamera(bool pre_clear) noexcept {
     image.camera = vertex ? vertex->buffers.Pick(vertex->draws) : bridge::SceneProjection{};
 #if defined(NR_NEXUS_DEV_CONTROL)
     // A clear ends the draw tally before Present can report it.
@@ -141,14 +156,12 @@ class DepthSource {
     image.camera_evidence.selected = static_cast<bool>(image.camera);
 #endif
     if (vertex) {
-      image.sample = vertex->looks.Finish(vertex->buffers, image.active.width, image.active.height,
+      image.sample = vertex->looks.Finish(vertex->buffers, region_.width, region_.height,
                                           static_cast<bool>(image.camera), pre_clear);
 #if defined(NR_NEXUS_DEV_CONTROL)
       vertex->looks.Describe(image.camera_evidence);
 #endif
     }
-    image.decoded = false;
-    return true;
   }
 
  public:
@@ -280,6 +293,7 @@ class DepthSource {
     // A shorter, later segment must not destroy the best pre-clear image.
     // The clear value identifies the next segment, not the saved segment.
     if (!clear && !discard) invalid_ = true;
+    if (current_copy_ && vertex) vertex->looks.Preserve(image.sample);
     if (segments_.EndSegment()) copied_ = current_copy_ || (context && CopyDepth(context, true, shared));
     current_copy_ = false;
     direction_ = clear ? scene_depth::FromClear(*clear, direction_) : std::nullopt;
@@ -289,7 +303,7 @@ class DepthSource {
 
   uint64_t Finish(ID3D11DeviceContext* context, const depth_policy::DepthUse* uses, size_t count,
                   uint64_t displayed_depth, bool incomplete, uint64_t isolated_depth = 0,
-                  ID3D11Texture2D* available = nullptr) noexcept {
+                  DepthExport available = {}) noexcept {
     // CloseStats uses the graph as a preference for the depth picker. An
     // opaque post-process can hide the color path after a valid DSV copy.
     const bool predicted = turns_.Turns() && selected_ && picker_.Main();
@@ -317,9 +331,17 @@ class DepthSource {
     // segment) already has the correct mapping. A visible resource with a
     // different identity or viewport takes precedence over a heuristic.
     const auto& region = capture ? region_ : image.active;
-    const bool same = capture ? available == source_.Get() && !surface_.subresource
-                              : copied_ && available == image.copy.Get();
-    const bool reuse = available && (!direct || (same && !region.part));
+    const bool same = capture ? available.texture == source_.Get() && !surface_.subresource
+                              : copied_ && available.texture == image.copy.Get();
+    const bool reuse = available.texture && (!direct || (same && !region.part));
+    if (same && available.texture && !region.part && vertex) {
+      if (available.camera && !*available.camera) {
+        if (capture && !current_copy_) CaptureCamera(false);
+        *available.camera = image.camera;
+        if (available.sample && !available.sample->values) *available.sample = image.sample;
+      }
+      if (available.relearn_camera) vertex->looks.Relearn();
+    }
     if (capture) copied_ = !reuse && selected_ && selected_ == depth && (current_copy_ || CopyDepth(context));
     segments_.EndFrame();
     const bool deliver = !reuse && copied_ && selected_ == depth;

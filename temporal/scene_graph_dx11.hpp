@@ -649,7 +649,7 @@ class Tracker {
   }
 
   DisplayProof Finish(graph::Id displayed, ID3D11DeviceContext* context = nullptr,
-                      ID3D11Texture2D* available = nullptr) noexcept {
+                      DepthExport available = {}) noexcept {
     if (finished) return displayed == displayed_ ? proof : DisplayProof{};
     finished = true;
     displayed_ = displayed;
@@ -706,7 +706,7 @@ class Tracker {
       if (!displayed || local_depths != 1 || last.HasLinks(false)) standalone = 0;
       proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible,
                                                     displayed && last.incomplete, standalone, available);
-      depth_visible = proof.independent_depth || depth_source.following || available;
+      depth_visible = proof.independent_depth || depth_source.following || available.texture;
       if (proof.independent_depth) proof.frame = frame;
     }
     proof.confirmed = accepted && displayed && !last.incomplete && last.temporal == 1
@@ -949,7 +949,7 @@ struct Window {
     draws = 0;
   }
 
-  DisplayProof Finish(ID3D11Texture2D* displayed, ID3D11Texture2D* available = nullptr) noexcept {
+  DisplayProof Finish(ID3D11Texture2D* displayed, DepthExport available = {}) noexcept {
     const auto id = internal::SurfaceId(displayed);
     if (tracker->finished) return tracker->Finish(id);
     const auto context = active.exchange(nullptr, std::memory_order_acq_rel);

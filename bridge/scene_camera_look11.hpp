@@ -207,6 +207,14 @@ class Looks11 {
     });
   }
 
+  // An early temporal reader may have sampled the pose before the
+  // depth was cleared. Retain its buffer across draws of the next segment.
+  void Preserve(const Sample11& sample) noexcept {
+    if (!sample.values || sample.values != constants_) return;
+    std::swap(saved_, constants_);
+    std::swap(saved_floats_, floats_);
+  }
+
   Sample11 Finish(const Observer& observer, uint32_t width, uint32_t height, bool cpu,
                   bool pre_clear = false) noexcept {
     if (cpu) {
@@ -215,13 +223,9 @@ class Looks11 {
       return {};
     }
     if (drawn_) {
-      // A second draw segment may use the same VS slot before Present.
-      // Keep the saved depth's pose without another GPU copy or readback.
-      if (pre_clear) {
-        std::swap(saved_, constants_);
-        std::swap(saved_floats_, floats_);
-      }
-      return {pre_clear ? saved_ : constants_, width, height, known_.form, known_.columns};
+      Sample11 sample{constants_, width, height, known_.form, known_.columns};
+      if (pre_clear) Preserve(sample);
+      return sample;
     }
     if (!pending_ && captured_) {
       pending_ = captured_;

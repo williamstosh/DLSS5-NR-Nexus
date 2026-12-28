@@ -659,7 +659,7 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   const auto present = [&](bool motion, bool need_depth, [[maybe_unused]] uint32_t draws = graph::policy::kMinSceneDraws,
                            [[maybe_unused]] bool isolated = false, ID3D11Texture2D* available = nullptr) {
     bridge::Interval frame(context, color.Get());
-    auto fields = frame.Take(color.Get(), nullptr, EPOCH, ++sequence, motion, need_depth, motion && need_depth, false, available);
+    auto fields = frame.Take(color.Get(), nullptr, EPOCH, ++sequence, motion, need_depth, motion && need_depth, false, {available});
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (fields) {
       const auto& trace = frame.trace;
@@ -723,6 +723,19 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     const api::subresource_data data{.data = matrices.data()};
     reader->buffers.Init(cb, buffer, &data);
     // The game does not bind this slot again after observation starts.
+    single(dsv.Get());
+    matrices[3] = 4;
+    reader->buffers.Update(cb, 0, sizeof(matrices), matrices.data(), &reader->draws);
+    bridge::Interval shared(context, color.Get());
+    graph::DepthProjection pose_for_export;
+    const auto reused = shared.Take(color.Get(), nullptr, EPOCH, ++sequence, true, true, true, false,
+                                    {depth.Get(), &pose_for_export.camera, &pose_for_export.sample});
+    Check(!reused && pose_for_export.camera.world_to_clip[3] == 2 * fx,
+          "the same live DSV supplies its VS pose without a second depth copy");
+    reader = graph::window.tracker->depth_source.vertex.get();
+    Check(reader != nullptr, "the shared export still needs the camera on the next frame");
+    matrices[3] = 2;
+    reader->buffers.Update(cb, 0, sizeof(matrices), matrices.data(), &reader->draws);
     single(dsv.Get());
     matrices[3] = 4;
     reader->buffers.Update(cb, 0, sizeof(matrices), matrices.data(), &reader->draws);
@@ -791,6 +804,10 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     renodx::addons::dlss5::bridge::SceneProjection seen;
     Check(pose.Read(context, seen) == S_OK && seen.world_to_clip[3] == 9.0 * fx,
           "mapped camera is current and survives the later discard");
+    looks.Preserve(pose);
+    const auto later = draw_camera(7);
+    Check(later.values && later.values != pose.values && pose.Read(context, seen) == S_OK
+              && seen.world_to_clip[3] == 9.0 * fx, "a later segment keeps the early temporal reader's pose intact");
     looks.Begin();
     Check(!looks.Finish(observer, WIDTH, HEIGHT, false).values, "no reuse across an empty depth interval");
 
@@ -807,6 +824,7 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     constexpr UINT OFFSET = 16 * 16 + 64;
     observer.Unknown();
     observer.Init(ranged_cb, {512, api::memory_heap::gpu_only, api::resource_usage::constant_buffer}, nullptr);
+    matrices[3] = 9;
     observer.Update(ranged_cb, OFFSET, sizeof(matrices), matrices.data());
     tally = {};
     looks.Draw(context, observer, tally, WIDTH, HEIGHT);
