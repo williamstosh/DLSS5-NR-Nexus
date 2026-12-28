@@ -159,6 +159,7 @@
 #include "ui/driver_settings.hpp"
 #include "ui/update.hpp"
 #include "submission_tracker.hpp"
+#include "ui/layer_view_capture_submission.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "temporal/dlss_mfg_phase_probe.hpp"
 #endif
@@ -625,6 +626,10 @@ struct EditReuseMonitorFrame {
 // This recursive ownership type requires an incomplete shared_ptr target.
 struct AdaptiveFeatureCache;
 struct FeatureState {
+  // Created only by an explicitly requested diagnostics view. Its native
+  // allocations are independent of the production workset and slot budget.
+  std::shared_ptr<ui::layer_view::CaptureDx12> layer_view;
+  uint64_t layer_view_sequence = 0;
   std::shared_ptr<AdaptiveFeatureCache> adaptive_cache;
   std::shared_ptr<uint8_t> adaptive_recording_token;
   std::shared_ptr<adaptive_resolution::Session> adaptive_session;
@@ -11553,6 +11558,83 @@ inline void SetEvaluationParameters(
                      frame.frame_reset, frame.ui_correction, frame.diagnostic_model_ui, depth_inverted);
 }
 
+// Observe the first actual NR pass once per evaluation chain. Read the
+// exact model resources after a successful SDK call and before their owner
+// restores resource states; the diagnostic copy never feeds a later pass.
+inline void RecordAcceptedNrLayerView(ID3D12Device* device, ID3D12GraphicsCommandList* commands,
+                                      FeatureState& feature, const NrFeatureSlot& slot,
+                                      const EvaluationContract& frame, const FinalResources& resources,
+                                      uint32_t input_width, uint32_t input_height,
+                                      uint32_t output_width, uint32_t output_height,
+                                      const PresentTarget* present) noexcept {
+  namespace lv = ui::layer_view;
+  if (!lv::ObserveWanted(lv::Reader::NR)) return;
+  try {
+    const auto origin = [](scene_feed::Source source) {
+      switch (source) {
+        case scene_feed::Source::GAME: return lv::Origin::GAME;
+        case scene_feed::Source::DISCOVERED: return lv::Origin::DISCOVERED;
+        case scene_feed::Source::RECONSTRUCTED: return lv::Origin::RECONSTRUCTED;
+        case scene_feed::Source::AMD: return lv::Origin::AMD;
+        case scene_feed::Source::NVOF: return lv::Origin::NVOF;
+        case scene_feed::Source::PLANE: return lv::Origin::PLANE;
+        case scene_feed::Source::NEUTRAL: return lv::Origin::NEUTRAL;
+        default: return lv::Origin::UNKNOWN;
+      }
+    };
+    const auto plane = [](ID3D12Resource* resource, uint32_t x, uint32_t y,
+                          uint32_t w, uint32_t h, lv::Origin source) {
+      return lv::PlaneDetails{.resource = reinterpret_cast<uintptr_t>(resource),
+          .format = resource ? static_cast<uint32_t>(resource->GetDesc().Format) : 0u,
+          .region = {.x=x,.y=y,.width=w,.height=h}, .origin=source};
+    };
+    const auto scale_x = frame.spatial_motion_in_model_pixels ? 1.f
+        : frame.motion_scale_x * motion_scale_x_multiplier.load();
+    const auto scale_y = frame.spatial_motion_in_model_pixels ? 1.f
+        : frame.motion_scale_y * motion_scale_y_multiplier.load();
+    const auto near_one = frame.synthetic_depth_inverted.value_or(ResolveDepthInverted(frame.create_flags));
+    auto* native = device;
+    renodx::utils::directx::NativeFromReShadeProxy(&native);
+    lv::Details details{.api=lv::Api::DX12, .consumer=lv::Reader::NR,
+        .device=reinterpret_cast<uintptr_t>(native), .context=reinterpret_cast<uintptr_t>(&feature),
+        .color=reinterpret_cast<uintptr_t>(resources.proxy),
+        .epoch=present && present->temporal_source_generation ? present->temporal_source_generation : feature.source_generation,
+        .sequence=++feature.layer_view_sequence,
+        .motion=plane(frame.motion, frame.motion_x, frame.motion_y, frame.motion_width, frame.motion_height, origin(frame.scene.motion)),
+        .depth=plane(frame.depth, frame.depth_x, frame.depth_y, frame.DepthWidth(), frame.DepthHeight(), origin(frame.scene.depth)),
+        .motion_scale_x=scale_x,.motion_scale_y=scale_y,
+        .jitter_x=frame.jitter_x,.jitter_y=frame.jitter_y,.jitter_known=frame.has_jitter,
+        .reset=slot.model_reset,.depth_direction_known=true,.depth_near_one=near_one,
+        .render_width=input_width,.render_height=input_height,.output_width=output_width,.output_height=output_height};
+    // NGX feature 18 consumes these rects, scale, depth convention and jitter,
+    // not a camera matrix; a reconstructed field still reports its real source.
+    lv::StampDetails(details);
+    lv::PublishDetails(details);
+    if (!lv::Wanted(lv::Reader::NR)) return;
+    if (!feature.layer_view) {
+      feature.layer_view = std::make_shared<lv::CaptureDx12>();
+    }
+    lv::Inputs view{.depth=details.depth.region,.motion=details.motion.region,
+        .current={.width=input_width,.height=input_height},
+        .motion_to_uv_x=frame.motion_width ? scale_x / frame.motion_width : 0.f,
+        .motion_to_uv_y=frame.motion_height ? scale_y / frame.motion_height : 0.f,
+        .depth_direction_known=true,.depth_near_one=near_one};
+    const auto bind = [](ID3D12Resource* resource, bool depth=false) {
+      return lv::NativePlaneDx12{resource, resource ? lv::FloatView(resource->GetDesc().Format, depth) : DXGI_FORMAT_UNKNOWN};
+    };
+    lv::NativeBindingsDx12 actual{.depth=bind(frame.depth,true),.motion=bind(frame.motion),
+        .current=bind(resources.proxy)};
+    auto [ready, retired] = lv::RecordingProof(submission::ObserveRecording(commands));
+    const bool share_dx11 = !bridge::IsCarrierProcess()
+        && (feature.source_device11_identity != nullptr || (present && present->d3d11_bridge) || D3D11OnlySession());
+    constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    feature.layer_view->Record(commands, details, view, actual, {read, read, resources.proxy_state},
+        std::move(ready), std::move(retired), false, share_dx11);
+  } catch (...) {
+    // Diagnostics cannot take ownership of the accepted NR output or history.
+  }
+}
+
 struct EffectiveModelSteering {
   float intensity;
   uint32_t style;
@@ -20526,6 +20608,10 @@ inline bool RecordInline(
           ObserveOriginalNrEvaluation(command_list, &feature.slots[pass], evaluate, nr_result);
         }
       }
+      if (nr_returned && NVSDK_NGX_SUCCEED(nr_result) && group.begin + pass == 0) {
+        RecordAcceptedNrLayerView(device, command_list, feature, feature.slots[pass], model_frame, res,
+            nr_input_width, nr_input_height, feature_out_width, feature_out_height, present);
+      }
       if (edit.composed_motion) {
         Transition(command_list, edit.cache->composed_motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -23455,6 +23541,10 @@ inline bool RecordInlinePreSR(
           nr_result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
           ObserveOriginalNrEvaluation(command_list, &feature.slots[pass], evaluate, nr_result);
         }
+      }
+      if (nr_returned && NVSDK_NGX_SUCCEED(nr_result) && group.begin + pass == 0) {
+        RecordAcceptedNrLayerView(device, command_list, feature, feature.slots[pass], model_frame, res,
+            nr_input_width, nr_input_height, nr_input_width, nr_input_height, nullptr);
       }
       if (!same_stage_stack && edit.composed_motion) {
         Transition(command_list, edit.cache->composed_motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
