@@ -392,8 +392,8 @@ void CheckRoute() {
   for (const auto api : {bridge::Api::D3D9, bridge::Api::OPENGL, bridge::Api::D3D12, bridge::Api::VULKAN}) {
     route.api = api;
     Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "normalized source-native depth");
-    Check(bridge::SceneDepthApi(api) == (api == bridge::Api::D3D12 || api == bridge::Api::VULKAN),
-          "independent providers do not inherit discovery demand");
+    Check(bridge::SceneCandidates(route) == (api == bridge::Api::D3D12 || api == bridge::Api::VULKAN),
+          "older depth-only producers keep their original capabilities");
     depth.before_clear = 1;
     Check(bridge::ValidDepth(route, depth) == (api == bridge::Api::D3D9) && bridge::ValidRoute(route),
           "DX9 pre-clear and unsupported points retain color");
@@ -403,6 +403,20 @@ void CheckRoute() {
   Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "DX10 context depth");
   route.depth_enabled = 0;
   Check(!bridge::SceneChannel(route), "color-only DX10 does not need late handle imports");
+  for (const auto api : {bridge::Api::D3D9, bridge::Api::D3D10, bridge::Api::OPENGL}) {
+    auto relay = route;
+    relay.api = api;
+    relay.scene_channel = bridge::Route::SCENE;
+    Check(bridge::ValidRoute(relay) && bridge::SceneChannel(relay) && bridge::SceneCandidates(relay)
+              && bridge::SceneLayers(relay) && bridge::ValidCandidate(relay, candidate)
+              && !bridge::ValidDepth(relay, depth),
+          "a relay may export raw M and before-UI color without a depth writer");
+    relay.depth_enabled = 1;
+    auto invalid = candidate;
+    invalid.width = route.width + 1;
+    Check(!bridge::ValidCandidate(relay, invalid) && bridge::ValidDepth(relay, depth)
+              && bridge::ValidRoute(relay), "an invalid M rectangle preserves legacy D and color");
+  }
   route.depth_enabled = 1;
   depth.before_clear = 1;
   Check(!bridge::ValidDepth(route, depth) && bridge::ValidRoute(route), "reject unsupported DX10 capture point without dropping color");

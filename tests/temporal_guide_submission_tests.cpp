@@ -531,6 +531,27 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
   gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
   gpu.Submit();
 
+  {
+    bridge::SceneDelivery scene{};
+    scene.depth = {.image = imported_depth.Get(), .history = imported_history, .width = info.width, .height = info.height};
+    scene.fields = {.width = info.width, .height = info.height / 2, .has_depth = 1};
+    scene.Decoded(imported.Get(), {.width = info.width / 2, .height = info.height});
+    scene.have_motion = scene.have_depth = true;
+    GuideSubmission::NativeStates inputs;
+    backend::FrameDx12 bound{};
+    Check(inputs.BindCarrier(&scene.depth, bound, &scene)
+              && bound.motion_view_scale_x == .5f && bound.motion_view_scale_y == 1.f
+              && bound.depth_view_scale_x == 1.f && bound.depth_view_scale_y == .5f,
+          "independent M and D rectangles reach the guide recorder");
+    scene.have_motion = scene.have_depth = false;
+    scene.fields.jitter_known = 2;
+    scene.fields.jitter_u = .25f / info.width;
+    bound = {};
+    GuideSubmission::NativeStates phase;
+    Check(!phase.BindCarrier(&scene.depth, bound, &scene) && !phase.carrier && bound.native_jitter_known
+              && bound.native_jitter_u == scene.fields.jitter_u && !scene.depth.reading && !scene.depth.value,
+          "source phase alone does not claim an imported image or a release point");
+  }
   enum class Mix { MOTION_ONLY, GAME_MOTION, GAME_DEPTH, PHASE_ONLY_ON_GAME_DEPTH };
   for (const auto mix : {Mix::MOTION_ONLY, Mix::GAME_MOTION, Mix::GAME_DEPTH, Mix::PHASE_ONLY_ON_GAME_DEPTH}) {
     const bool game_m = mix == Mix::GAME_MOTION;

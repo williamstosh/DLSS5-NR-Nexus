@@ -115,6 +115,13 @@ void CheckImports() {
     Check(offer(1, frame(second, DXGI_FORMAT_R32_FLOAT)), "neighbor can recover independently");
   }
   Check(opens == 7 && warnings > 0 && warnings < 6 && offer(0, full) && opens == 8, "bounded retries and warnings");
+
+  DepthImportPlan raw, decoded, layer;
+  const auto motion = frame(first, DXGI_FORMAT_R16G16_FLOAT);
+  Check(!raw.Offer(0, motion, false, now, probe, [] { return DepthImportResult{E_INVALIDARG, "raw"}; }, report)
+            && !raw.PlaneDemand(now, probe, report) && decoded.PlaneDemand(now, probe, report)
+            && layer.PlaneDemand(now, probe, report, DXGI_FORMAT_R8G8B8A8_UNORM) && demand() == DepthDemand::FLOAT32,
+        "raw motion backoff does not throttle decoded motion, HUD or depth");
 }
 }  // namespace
 
@@ -133,6 +140,29 @@ int main() {
   };
   Check(!CurrentDepth(key), "outside Present");
   {
+    Route route{.api = Api::D3D10, .width = 1920, .height = 1080, .scene_channel = Route::SCENE};
+    Frame frame;
+    frame.depth.camera.world_to_clip[15] = 1.;
+    frame.scene.jitter_known = 2;
+    frame.scene.jitter_u = .25f / route.width;
+    frame.scene.depth_width = frame.scene.depth_height = 65535;
+    SceneDelivery independent{};
+    independent.Source(route, frame);
+    Check(independent.camera && !independent.fields.has_depth && !independent.fields.depth_width
+              && !independent.fields.depth_height && independent.fields.jitter_known == 2
+              && independent.fields.jitter_u == frame.scene.jitter_u,
+          "absolute camera and applied phase survive without M/D, ignoring previous wire padding");
+    frame.scene.width = 1280;
+    frame.scene.height = 720;
+    frame.scene.has_depth = 1;
+    frame.scene.jitter_known = 1;
+    independent.Source(route, frame);
+    independent.Decoded(Token<ID3D12Resource>(9), {.reference = 12, .width = 640, .height = 360});
+    Check(independent.motion && independent.fields.width == 640 && independent.fields.height == 360
+              && independent.fields.reference == 12 && independent.fields.kind == MotionKind::DISCOVERED
+              && independent.fields.has_depth == SceneFrame::SEPARATE_DEPTH && independent.fields.depth_width == 1280
+              && independent.fields.depth_height == 720 && independent.fields.jitter_known == 1,
+          "decoded candidate preserves the independent depth region and source phase");
     SceneDelivery pair{.depth = offer};
     pair.camera.world_to_clip[12] = .25;
     const DepthScope scope(pair);

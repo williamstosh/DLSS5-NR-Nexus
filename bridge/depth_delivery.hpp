@@ -100,6 +100,27 @@ struct SceneDelivery {
   bool have_motion = false;
   bool have_depth = false;
   ScreenRequest screen;  // Occupies the existing tail padding.
+
+  void Source(const Route& route, const Frame& frame) noexcept {
+    camera = frame.depth.camera;
+    fields = frame.scene;
+    // Do not interpret v11 wire padding as a second active rectangle.
+    fields.depth_width = fields.depth_height = 0;
+    fields.has_depth = frame.scene.has_depth && ActiveSceneRegion(route, frame.scene);
+  }
+
+  void Decoded(ID3D12Resource* vectors, const MotionCandidate& raw) noexcept {
+    if (fields.has_depth && (fields.width != raw.width || fields.height != raw.height)) {
+      fields.depth_width = static_cast<uint16_t>(fields.width);
+      fields.depth_height = static_cast<uint16_t>(fields.height);
+      fields.has_depth = SceneFrame::SEPARATE_DEPTH;
+    }
+    motion = vectors;
+    fields.width = raw.width;
+    fields.height = raw.height;
+    fields.reference = raw.reference;
+    fields.kind = MotionKind::DISCOVERED;
+  }
 };
 static_assert(offsetof(SceneDelivery, have_depth) + 7 == sizeof(SceneDelivery));
 static_assert(std::is_standard_layout_v<SceneDelivery> && offsetof(SceneDelivery, depth) == 0);

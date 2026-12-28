@@ -708,6 +708,13 @@ struct GuideSubmission {
       if (!view || view->reading || view->value) return false;
       const bool take_motion = need_motion && !frame.native_motion && !frame.reset && incoming && incoming->have_motion;
       const bool take_depth = need_depth && !frame.native_depth && view->image && (!incoming || incoming->have_depth);
+      // The phase belongs to this source frame even when no imported plane
+      // was consumable. Keep any existing SDK phase unless M itself changed.
+      if (incoming && incoming->fields.jitter_known && (take_motion || !frame.native_jitter_known)) {
+        frame.native_jitter_known = true;
+        frame.native_jitter_u = incoming->fields.jitter_u;
+        frame.native_jitter_v = incoming->fields.jitter_v;
+      }
       if (!take_motion && !take_depth) return false;
       carrier = view;
       scene = incoming;
@@ -726,18 +733,12 @@ struct GuideSubmission {
         frame.native_depth_inverted = scene_depth::NORMALIZED_INVERTED;
         frame.depth_view_scale_x = frame.depth_view_scale_y = 1.f;
         if (scene && scene->fields.has_depth) {
-          frame.depth_view_scale_x = static_cast<float>(scene->fields.width) / view->width;
-          frame.depth_view_scale_y = static_cast<float>(scene->fields.height) / view->height;
+          const auto& fields = scene->fields;
+          const bool separate = fields.has_depth == bridge::SceneFrame::SEPARATE_DEPTH;
+          frame.depth_view_scale_x = static_cast<float>(separate ? fields.depth_width : fields.width) / view->width;
+          frame.depth_view_scale_y = static_cast<float>(separate ? fields.depth_height : fields.height) / view->height;
         }
         frame.depth_view_offset_x = frame.depth_view_offset_y = 0.f;
-      }
-      // Both phases are in source UVs. Unjittered motion without a measured
-      // phase leaves the phase supplied by this frame's depth intact.
-      if (scene && scene->fields.jitter_known
-          && (take_motion || (take_depth && !frame.native_jitter_known))) {
-        frame.native_jitter_known = true;
-        frame.native_jitter_u = scene->fields.jitter_u;
-        frame.native_jitter_v = scene->fields.jitter_v;
       }
       return true;
     }
@@ -1916,7 +1917,7 @@ struct GuideSubmission {
     }
     delivery->AttributeDiscoveredSr12(discovered_sr);
     if (!earlier) delivery->carrier_projection.reset();
-    if (carrier.fields && carrier.fields->camera_known && (carrier.motion || (carrier.depth && carrier.fields->has_depth))) {
+    if (carrier.fields && carrier.fields->camera_known) {
       delivery->carrier_projection = carrier.fields->view_to_clip;
     }
     delivery->UseDepthPhase();

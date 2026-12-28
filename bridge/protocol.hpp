@@ -93,10 +93,15 @@ struct SceneFrame {
   uint32_t width = 0, height = 0;
   float jitter_u = 0.f, jitter_v = 0.f;
   MotionKind kind = MotionKind::NONE;
+  // Phase in source UV. 1 is measured, 2 was applied to the source raster.
   uint8_t jitter_known = 0, camera_known = 0, has_depth = 0;
   // Optional unjittered row-vector transforms. The relative transform
   // refers to "reference", never to an arbitrary previous displayed frame.
   std::array<float, 16> clip_to_previous{}, view_to_clip{};
+  // Carrier-local only. The wire carries raw M's extent on MotionCandidate.
+  // Preserve the source D rectangle when decoded M occupies a different one.
+  static constexpr uint8_t SEPARATE_DEPTH = 2;
+  uint16_t depth_width = 0, depth_height = 0;
 };
 
 // Raw game vectors are private to the color-reprojection audit. They
@@ -188,6 +193,9 @@ struct Route {
   std::array<uint64_t, SLOT_COUNT> fences{};
   // Transport capability. Per-frame demand comes from the live session.
   uint32_t depth_enabled = 0;
+  // Optional v11 tail word. Relays may carry M, camera and HUD without a DSV.
+  static constexpr uint32_t SCENE = 0x3143534e;  // NSC1
+  uint32_t scene_channel = 0;
 };
 
 // The output is known by the Carrier's SR pass. The source owns the
@@ -313,6 +321,7 @@ static_assert(sizeof(NR_NEXUS_VERSION) <= sizeof(Route::product));
 static_assert(sizeof(HdrMetadata) == 32 && offsetof(HdrMetadata, value) == 4);
 static_assert(sizeof(DepthFrame) == 152 && offsetof(DepthFrame, camera) == 24 && offsetof(DepthFrame, before_clear) == 21 && offsetof(Frame, depth) == 80);
 static_assert(sizeof(SceneFrame) == 168 && offsetof(Frame, scene) == 232 && offsetof(SceneFrame, clip_to_previous) == 36);
+static_assert(offsetof(SceneFrame, depth_width) == 164 && offsetof(Route, scene_channel) == 252);
 static_assert(sizeof(MotionCandidate) == 40 && offsetof(Frame, candidate) == 400);
 static_assert(sizeof(Frame) == 440 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 448);
 static_assert(std::is_standard_layout_v<Session> && std::is_trivially_copyable_v<Session>);
@@ -406,18 +415,28 @@ inline bool ValidFrameMetadata(const Route& route, const Frame& frame) noexcept 
 }
 
 // These APIs use the direct D3D12 and Vulkan scene discovery paths.
-inline bool SceneDepthApi(Api api) noexcept {
-  return api == Api::D3D12 || api == Api::VULKAN;
+inline bool SceneCandidateApi(Api api) noexcept {
+  return api == Api::D3D9 || api == Api::D3D10 || api == Api::OPENGL
+      || api == Api::D3D12 || api == Api::VULKAN;
 }
 
 inline bool SourceDepthApi(Api api) noexcept {
-  return api == Api::D3D9 || api == Api::D3D10 || api == Api::D3D11 || api == Api::OPENGL || SceneDepthApi(api);
+  return api == Api::D3D11 || SceneCandidateApi(api);
 }
 
-// Older D3D11 producers can supply decoded TAA fields even when the
-// dedicated DSV transport is not advertised.
+// Older DX11 producers deliver decoded fields even without DSV transport.
+// Other pre-extension relays advertise only the planes they actually export.
+inline bool SceneLayers(const Route& route) noexcept {
+  return route.api == Api::D3D11 || route.scene_channel == Route::SCENE;
+}
+
 inline bool SceneChannel(const Route& route) noexcept {
-  return route.depth_enabled == 1 || route.api == Api::D3D11;
+  return route.depth_enabled == 1 || SceneLayers(route);
+}
+
+inline bool SceneCandidates(const Route& route) noexcept {
+  return SceneCandidateApi(route.api)
+      && (route.scene_channel == Route::SCENE || route.api == Api::D3D12 || route.api == Api::VULKAN);
 }
 
 inline bool ValidSceneHandle(const Route& route, uint64_t handle) noexcept {
@@ -433,7 +452,7 @@ inline bool ActiveSceneRegion(const Route& route, const SceneFrame& scene) noexc
 }
 
 inline bool ValidCandidate(const Route& route, const MotionCandidate& field) noexcept {
-  return SceneDepthApi(route.api) && MotionFormat(field.format) && ValidSceneHandle(route, field.texture)
+  return SceneCandidateApi(route.api) && MotionFormat(field.format) && ValidSceneHandle(route, field.texture)
       && field.width && field.height && field.width <= route.width && field.height <= route.height;
 }
 

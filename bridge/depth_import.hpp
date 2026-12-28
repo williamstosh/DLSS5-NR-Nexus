@@ -96,9 +96,9 @@ class DepthImportPlan {
     return preferred_;
   }
 
-  // Motion uses a separate instance of this plan, with one fixed format.
-  // Each field backs off independently when the importer cannot open it.
-  bool MotionDemand(uint64_t now, const auto& probe, const auto& report, DXGI_FORMAT format = DXGI_FORMAT_R16G16_FLOAT) noexcept {
+  // Use one plan per fixed-format plane. Failed raw imports must not
+  // throttle an already decoded field or a before-UI image of the same format.
+  bool PlaneDemand(uint64_t now, const auto& probe, const auto& report, DXGI_FORMAT format = DXGI_FORMAT_R16G16_FLOAT) noexcept {
     return now >= retry_at_ && Check(format, now, probe, report);
   }
 

@@ -926,7 +926,7 @@ struct CarrierDepth12 {
       const bool follows = reference && prior_base == reference && prior.generation == current.generation;
       const bool skipped = follows && scene->fields.reference && prior.sequence != scene->fields.reference;
       scene->have_motion = scene->motion && !skipped;
-      scene->camera_requested = need_depth;
+      scene->camera_requested = true;
       temporal_backend::SceneMotionDx12 next{};
       if (cameras.Advance(scene->camera, offer->history.reversed != 0, pair->current.source.sequence,
                           pair->continuous ? pair->previous.source.sequence : 0, next.camera)) {
