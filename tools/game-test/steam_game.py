@@ -5285,26 +5285,31 @@ def portal_main_hover_target(path, size, out, read, layout):
     return label, (round(right + step), round(middle)), step
 
 
-def portal_menu_target(path, screen, size, out=None, read=None, *, main=False, main_layout=None):
-    """Require the whole expected menu and a unique highlighted band on the same client image."""
-    from PIL import Image
-
+def portal_menu_labels(screen, size, *, main=False):
+    width, height = size
     lines = screen["lines"]
     labels = tuple("".join(line["text"].split()) for line in lines)
-    rows = PORTAL_MAIN_ROWS if main else PORTAL_PAUSE_ROWS
-    expected = ((*rows, "机器人自定义"),) if main else (rows, (*rows, "完成"))
-    if (labels[1:] not in expected
-            or labels[0] not in ("PORTAL2", "PORTAL")
+    expected = ((*PORTAL_MAIN_ROWS, "机器人自定义"),) if main else (PORTAL_PAUSE_ROWS, (*PORTAL_PAUSE_ROWS, "完成"))
+    if (labels[1:] not in expected or labels[0].upper() not in ("PORTAL2", "PORTAL")
             or "".join(screen["text"].split()) != "".join(labels)):
         return None
-    width, height = size
-    centers, boxes, right = [], [], 0
     for label, line in zip(labels, lines):
         words = line["words"]
         if ("".join("".join(w["text"].split()) for w in words) != label
                 or any(not (0 <= w["x"] < w["x"] + w["width"] <= width
                             and 0 <= w["y"] < w["y"] + w["height"] <= height) for w in words)):
             return None
+    return labels
+
+
+def portal_menu_selection(path, lines, labels, size, main, main_layout):
+    from PIL import Image
+
+    width, height = size
+    rows = PORTAL_MAIN_ROWS if main else PORTAL_PAUSE_ROWS
+    centers, boxes, right = [], [], 0
+    for label, line in zip(labels, lines):
+        words = line["words"]
         if label not in rows:
             continue
         top = min(w["y"] for w in words)
@@ -5351,6 +5356,38 @@ def portal_menu_target(path, screen, size, out=None, read=None, *, main=False, m
                 return None
             index = selected[0]
     point = round(right + step), round(middle + (len(centers) - 1 - index) * step)
+    if main and main_layout is not None:
+        main_layout.update(size=size, boxes=boxes, centers=centers, right=right, step=step, masks=masks)
+    return rows[index], point, step
+
+
+def portal_menu_target(path, screen, size, out=None, read=None, *, main=False, main_layout=None):
+    """Require the whole expected menu and a unique highlighted band on the same client image."""
+    width, height = size
+    labels = portal_menu_labels(screen, size, main=main)
+    if not labels:
+        return None
+    layout = {} if main_layout is not None else None
+    target = None
+    if labels[0] in ("PORTAL2", "PORTAL"):
+        target = portal_menu_selection(path, screen["lines"], labels, size, main, layout)
+    if not target and not main and out is not None and read is not None:
+        # Whole-screen OCR can deskew the row boxes away from the actual dark band.
+        # Re-read the same complete pause menu, then measure the original pixels.
+        x, y = round(.106 * width), round(.08 * height)
+        right, bottom = round(.312 * width), round(.92 * height)
+        menu = portal_region_ocr(path, size, out, read, "menu", (x, y, right, bottom))
+        local = portal_menu_labels(menu, (right - x, bottom - y))
+        if not local or local[0] not in ("PORTAL2", "PORTAL") or local[1:] != labels[1:]:
+            return None
+        for line in menu["lines"]:
+            for word in line["words"]:
+                word["x"] += x
+                word["y"] += y
+        labels = local
+        target = portal_menu_selection(path, menu["lines"], labels, size, False, None)
+    if not target:
+        return None
     if labels[0] == "PORTAL":
         # Full-frame OCR sometimes misses the separated numeral at 4K.
         # Keep requiring the complete title before authorizing a cursor move.
@@ -5369,8 +5406,8 @@ def portal_menu_target(path, screen, size, out=None, read=None, *, main=False, m
                             and 0 <= w["y"] < w["y"] + w["height"] <= box[3] - box[1]) for w in words)):
             return None
     if main and main_layout is not None:
-        main_layout.update(size=size, boxes=boxes, centers=centers, right=right, step=step, masks=masks)
-    return rows[index], point, step
+        main_layout.update(layout)
+    return target
 
 
 def portal_configs(install, profile):

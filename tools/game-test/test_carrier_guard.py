@@ -3865,6 +3865,28 @@ class CarrierTests(unittest.TestCase):
         with patch.object(steam_game, "portal_region_ocr", return_value=spurious):
             self.assertIsNone(steam_game.portal_menu_target(path, screen, (1920, 1080), self.out, self.ocr))
 
+    def test_portal_pause_rechecks_deskewed_hover_against_the_same_complete_menu(self):
+        session, screen = self.portal_menu_fixture()
+        skewed = json.loads(json.dumps(screen))
+        local = json.loads(json.dumps(screen))
+        for line in skewed["lines"][1:]:
+            for word in line["words"]:
+                word["y"] += 26
+        for line in local["lines"]:
+            for word in line["words"]:
+                word["x"] -= round(.106 * 1920)
+                word["y"] -= round(.08 * 1080)
+        self.ocr.side_effect = [SimpleNamespace(stdout=json.dumps(row).encode("utf-8"))
+                                for row in (screen, skewed, local, screen)]
+        session.shutdown_game()
+        session.event.assert_any_call("portal_pause_observed", label="portal-pause-hover", selected="退出到主菜单")
+        desktop.click.assert_called_once_with(self.source, 602, 768, activate=False)
+        path = self.out / runner.output_lifecycle.CAPTURE_REVIEW / "portal-pause-hover.png"
+        local["lines"].pop()
+        local["text"] = " ".join(line["text"] for line in local["lines"])
+        with patch.object(steam_game, "portal_region_ocr", return_value=local):
+            self.assertIsNone(steam_game.portal_menu_target(path, skewed, (1920, 1080), self.out, self.ocr))
+
     def test_portal_pause_requests_return_only_after_exact_hover_and_skips_unknown_dialog(self):
         session, _ = self.portal_menu_fixture()
         session.shutdown_game()
