@@ -335,7 +335,36 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
       Check(feedback.accepted_depth == (frame == policy::kMinAuditPairs ? 202u : 0u) && !feedback.accepted_motion,
             "depth selection without motion");
     }
-    std::printf("WARP BridgeMotion dual=1 motion=promoted depth=edges-only\n");
+    Check(audit.DepthRows(202).source == policy::FlipSource::eNone,
+          "an accepted depth candidate is not yet a row verdict");
+    // Continue the promoted target's own orientation votes, without M
+    // or a second D. No generator or SDK consumes an invented direction.
+    fields = {.depth = {bands.Get(), 202, DXGI_FORMAT_R32_FLOAT, WIDTH, HEIGHT}};
+    for (UINT frame = policy::kMinAuditPairs; frame < policy::kMinOrientVotes; ++frame) {
+      record(0, frame + 2, frame + 1, gpu.serial, &fields);
+      gpu.Submit();
+    }
+    audit.CollectPending(gpu.serial);
+    Check(audit.DepthRows(202).source == policy::FlipSource::eEdges && !audit.DepthRows(202).flipped,
+          "promoted upright D keeps exactly its own evidence");
+    for (UINT row = 0; row < HEIGHT / 2; ++row) {
+      std::swap_ranges(z.begin() + row * WIDTH, z.begin() + (row + 1) * WIDTH,
+                       z.begin() + (HEIGHT - row - 1) * WIDTH);
+    }
+    upload(plain.Get(), one, z, WIDTH * 4);
+    fields = {.depth = {plain.Get(), 203, DXGI_FORMAT_R32_FLOAT, WIDTH, HEIGHT}};
+    for (UINT frame = 0; frame < policy::kMinOrientVotes; ++frame) {
+      record(0, frame + 2 + policy::kMinOrientVotes, frame + 1 + policy::kMinOrientVotes, gpu.serial, &fields);
+      gpu.Submit();
+    }
+    Check(!audit.DepthRows(203).flipped && audit.CollectPending(gpu.serial)
+              && audit.DepthRows(203).flipped && !audit.DepthRows(202).flipped, "mirrored D, independent of reverse Z");
+    record(0, 2 * policy::kMinOrientVotes + 2, 2 * policy::kMinOrientVotes + 1, gpu.serial, &fields);
+    gpu.Submit();
+    Check(!audit.HasPending() && audit.DepthRows(203).flipped, "stable rows avoid a continuous readback");
+    audit.Discontinuity();
+    Check(audit.DepthRows(203).source == policy::FlipSource::eNone, "new generation forgets retired rows");
+    std::printf("WARP BridgeMotion dual=1 motion=promoted depth=edges-only rows=upright+mirrored\n");
   }
 }
 // Upstream live_compose_warp_test.cpp: a follower agrees with still

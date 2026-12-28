@@ -88,6 +88,40 @@ class MotionAuditRing12 {
       return fields.Alternative() ? WORDS : mover_reading != UINT32_MAX ? WORDS / 2 : FIRST_COST + cost_count;
     }
   };
+  // live.cpp collects Orientation by the producing depth key. Keep the
+  // runner-up's own votes when it is promoted on the next real picture.
+  struct RowOrder {
+    uint64_t key = 0, last = 0;
+    ::scene_feed::live_policy::Orientation edges;
+    ::scene_feed::live_policy::FlipDecision decision;
+  };
+  std::array<RowOrder, 2 * Slots> rows_{};
+
+  RowOrder& TrackRows(uint64_t key, uint64_t sequence) noexcept {
+    auto* oldest = &rows_.front();
+    for (auto& rows : rows_) {
+      if (rows.key == key) {
+        rows.last = sequence;
+        return rows;
+      }
+      if (rows.last < oldest->last) oldest = &rows;
+    }
+    *oldest = {.key = key, .last = sequence};
+    return *oldest;
+  }
+
+  void AddEdges(uint64_t key, const ::scene_feed::live_policy::AuditPair& pair) noexcept {
+    namespace policy = ::scene_feed::live_policy;
+    for (auto& rows : rows_) {
+      if (rows.key != key) continue;
+      const auto verdict = rows.edges.Add(pair.orient);
+      if (rows.decision.source != policy::FlipSource::eVelocity) {
+        rows.decision = policy::DecideFlip(policy::Flip::eAuto, false, false, verdict, rows.decision);
+      }
+      break;
+    }
+  }
+
   scene_feed::MotionAudits<> candidates_;
   scene_feed::ReadingLayout reading_layout_;
   uint64_t selected_motion_ = 0, selected_depth_ = 0;
@@ -185,7 +219,15 @@ class MotionAuditRing12 {
       }
       pair.compared = owner && costs && pair.samples <= MAX_POINTS && pair.noData <= MAX_POINTS - pair.samples;
       scene_feed::ReadMoverCosts(pair, oldest->mover_reading, words);
-      if (fields.depth) scene_feed::ComparedFields::Edges(pair, words);
+      if (fields.depth) {
+        scene_feed::ComparedFields::Edges(pair, words);
+        AddEdges(fields.depth, pair);
+        if (fields.other_depth) {
+          ::scene_feed::live_policy::AuditPair second{};
+          scene_feed::ComparedFields::Edges(second, words + WORDS / 2);
+          AddEdges(fields.other_depth, second);
+        }
+      }
       if (pair.compared) candidates_.Add(*owner, pair, fields.frame);
       if (fields.Alternative()) candidates_.Compare(owner, pair, fields, words + WORDS / 2);
       received = true;
@@ -250,6 +292,7 @@ class MotionAuditRing12 {
     candidates_.suggestion = suggestion;
     sequence_ = history_ = turn_ = 0;
     selected_motion_ = selected_depth_ = 0;
+    rows_ = {};
     for (auto& slot : slots_) {
       slot.cost_count = 0;
       slot.fields = {};
@@ -273,6 +316,14 @@ class MotionAuditRing12 {
   }
   uint64_t SelectedMotion() const noexcept { return selected_motion_; }
   uint64_t SelectedDepth() const noexcept { return selected_depth_; }
+  ::scene_feed::live_policy::FlipDecision DepthRows(uint64_t key) const noexcept {
+    if (key) {
+      for (const auto& rows : rows_) {
+        if (rows.key == key) return rows.decision;
+      }
+    }
+    return {};
+  }
 
   void SetReadingLayout(scene_feed::ReadingLayout layout) noexcept {
     if (reading_layout_.route != layout.route || reading_layout_.pass != layout.pass
@@ -337,10 +388,10 @@ class MotionAuditRing12 {
     Collect(completed);
     const bool have_depth = depth.Readable();
     if (have_depth) selected_depth_ = depth.key;
-    const bool orient = selected_depth_ && second.key && second.key != selected_depth_ && second.Readable()
+    const bool compare_depth = selected_depth_ && second.key && second.key != selected_depth_ && second.Readable()
         && second.resource != depth.resource && second.resource != color && second.resource != candidate;
     if (!motion) {
-      if (!orient) return nullptr;
+      if (!selected_depth_) return nullptr;
       candidate = nullptr;
       candidate_key = 0;
       velocity_view = DXGI_FORMAT_UNKNOWN;
@@ -361,8 +412,19 @@ class MotionAuditRing12 {
     sequence_ = sequence;
     auto& audit = trial.audit;
     const bool ready = motion && (State() != Verdict::eRejected || audit.Rest());
-    const bool decode = adjacent && State() == Verdict::eProven;
+    const bool decode = motion && adjacent && State() == Verdict::eProven;
     const auto probe = candidates_.Probe(turn_);
+    bool orient = compare_depth;
+    if (selected_depth_) {
+      auto& rows = TrackRows(selected_depth_, sequence);
+      if (compare_depth) TrackRows(second.key, sequence);
+      const bool known = motion && audit.FlipKnown();
+      rows.decision = policy::DecideFlip(policy::Flip::eAuto, known, known && trial.readings[audit.Best()].flipped,
+                                        rows.edges.Verdict(), rows.decision);
+      // live.cpp measures both turns on the same picture until settled.
+      // A depth-only sample needs neither velocity nor a second target.
+      orient |= (!known && rows.edges.Verdict() == policy::Orient::eUnknown) || probe.watch;
+    }
     const bool learning = motion && trial.Learning();
     const bool measure = orient || learning || (probe.seed && (ready || probe.rotating)) || (ready && probe.watch);
     const bool compare = ready && adjacent && history_ == reference && (learning || probe.watch);
@@ -386,7 +448,7 @@ class MotionAuditRing12 {
       UINT stride = policy::kAuditStride;
       while (uint64_t{half_width / stride} * (half_height / stride) > MAX_POINTS) ++stride;
       cb.grid = {half_width / stride, half_height / stride, stride};
-      if (uint64_t{cb.grid[0]} * cb.grid[1] < policy::kMinAuditSamples) return abandon();
+      if (uint64_t{cb.grid[0]} * cb.grid[1] < (orient ? policy::kMinOrientEdges : policy::kMinAuditSamples)) return abandon();
       // Once row order is settled, Audit::Watch only compares the winning
       // reading with still. An earlier pending pair can reopen learning, so
       // keep the full set in that case and never feed partial costs to it.
@@ -414,6 +476,7 @@ class MotionAuditRing12 {
         && measured - entry.first_hypothesis < cb.modes[3]) {
       float rows[11];
       std::memcpy(rows, inputs.camera->camera, sizeof(rows));
+      if (DepthRows(depth.key).flipped) policy::TurnCameraRows(rows);
       if (depth.reversed || policy::MirrorCameraDepth(rows, rows, true)) {
         std::memcpy(cb.game_camera, rows, sizeof(rows));
         cb.blank[3] = 1.f;
@@ -423,6 +486,7 @@ class MotionAuditRing12 {
     }
     const bool read_depth = orient || cb.truth[1];
     if (read_depth) {
+      cb.flips[0] = DepthRows(depth.key).flipped;
       cb.flips[3] = depth.reversed;
       cb.sizes[2] = depth.width;
       cb.sizes[3] = depth.height;
@@ -431,8 +495,10 @@ class MotionAuditRing12 {
     }
     if (orient) {
       fields.depth = depth.key;
-      fields.other_depth = second.key;
       cb.flips[2] = 1;
+    }
+    if (compare_depth) {
+      fields.other_depth = second.key;
       other.flips[2] = 1;
       other.flips[3] = second.reversed;
       other.sizes[2] = second.width;
@@ -511,13 +577,13 @@ class MotionAuditRing12 {
           // live_compose.cpp: one luma pair and two non-overlapping
           // halves of the sums UAV. Only one queue readback is submitted.
           commands->ResourceBarrier(1, &order);
-          if (orient) input(second, false);
+          if (compare_depth) input(second, false);
           if (fields.count) input(runner, false);
           commands->SetComputeRootConstantBufferView(0, entry.constants->GetGPUVirtualAddress() + CB_BYTES);
           Dispatch(device, commands, entry, color, fields.count ? runner.resource : nullptr, COMPARE,
-                   (cb.grid[0] + 7) / 8, (cb.grid[1] + 7) / 8, orient ? &second : nullptr, &runner);
+                   (cb.grid[0] + 7) / 8, (cb.grid[1] + 7) / 8, compare_depth ? &second : nullptr, &runner);
           if (fields.count) input(runner, true);
-          if (orient) input(second, true);
+          if (compare_depth) input(second, true);
         }
         Transition(commands, previous_.Get(), read, common);
         Transition(commands, sums_.Get(), write, D3D12_RESOURCE_STATE_COPY_SOURCE);
