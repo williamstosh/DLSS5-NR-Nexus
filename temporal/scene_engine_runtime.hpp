@@ -26,6 +26,13 @@ struct ScreenFrame {
   // that request. In particular a successful temporal pass is not a release.
   bool NeedsUnityVectors() const noexcept { return vectors || (sr && delivered); }
 
+  // An explicit lower ratio cannot produce a 1:1 SR receipt. Only the
+  // independent game-size request may precede the first successful SR.
+  bool StartSourceScale() const noexcept {
+    return independent && sr && !automatic && ratio && ratio < 10000
+        && width && height && width == output_width && height == output_height;
+  }
+
   bool GameScale() const noexcept {
     return width && height && (width < output_width || height < output_height);
   }

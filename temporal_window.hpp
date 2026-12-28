@@ -1399,6 +1399,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       : api == reshade::api::device_api::d3d12 ? module->owns_frontend12 : module->owns_frontend11);
   const bool has_frontend = owns != nullptr && owns(frontend);
   const bool video_output = has_frontend && video::Attached(frontend);
+  if (!video_output && api == reshade::api::device_api::d3d12 && video::CarrierSrRequested()
+      && scene_feed::Enabled() && temporal_callbacks_active.load(std::memory_order_acquire) && hooks_enabled.load()) {
+    video::RequestSourceScreen(0, 0, static_cast<HWND>(swapchain->get_hwnd()));
+  }
   const bool hdr_enabled = has_frontend && hdr_output::Attached(frontend);
   const bool video_guides = video_output && video::UsesGuides();
   uint32_t installed_engine = UINT32_MAX;

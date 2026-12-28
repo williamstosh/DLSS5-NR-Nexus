@@ -108,7 +108,7 @@ struct Control {
       undo_unity = true;
       return true;
     }
-    if (!frame.delivered) return false;
+    if (!frame.delivered && !frame.StartSourceScale()) return false;
     const auto step = SourceStep(scale);
     if (!step.ask) return false;
     width = step.width;
@@ -206,6 +206,17 @@ struct Control {
   void ResizeSource(float scale) noexcept {
     const char* why = "";
     const bool cs = frame.engine == Id::FROM_SOFTWARE;
+    if (!frame.delivered && !frame.StartSourceScale()) {
+      if (!AtAskedSize() || ++missed_size < policy::kRelearnHoldFrames) return;
+      // No upscale on the requested size. Keep PlanResolution's "asked"
+      // state across the return, so the same setting does not loop.
+      if (cs) fromsoft::GiveBack(frame.width, frame.height);
+      else if (ue3_size && !ue3::Ask(frame.window, original_width, original_height)) return;
+      ue3_size = resolution.reached = state.scaled = false;
+      missed_size = 0;
+      return;
+    }
+    missed_size = 0;
     constexpr auto CAPACITY = ::scene_feed::fromsoft_policy::kMaxListSizes;
     uint32_t listed[2 * CAPACITY]{};
     auto& in = resolution;
@@ -295,7 +306,7 @@ bool Update(const ScreenFrame& input) noexcept {
     if (control.frame.owner && (control.frame.engine == Id::FROM_SOFTWARE || control.frame.engine == Id::UNREAL)) {
       frame.engine = control.frame.engine;
       frame.family = control.frame.family;
-    } else if (frame.delivered && !(frame.automatic && frame.GameScale())) {
+    } else if (frame.StartSourceScale() || (frame.delivered && !(frame.automatic && frame.GameScale()))) {
       if (fromsoft::Detect()) frame.engine = Id::FROM_SOFTWARE;
       else if (fg::PinRuntimeCallback() && ue3::Detect()) {
         frame.engine = Id::UNREAL;
@@ -342,7 +353,7 @@ bool Update(const ScreenFrame& input) noexcept {
   }
 #if defined(_WIN64)
   else if (frame.independent) {
-    if (scale > 0.f && frame.delivered) control.ResizeSource(scale);
+    if (scale > 0.f) control.ResizeSource(scale);
   } else {
     control.Internal(scale);
   }

@@ -15,6 +15,28 @@ namespace video {
 using temporal_backend::VideoExtent;
 using temporal_backend::VideoFrameDx12;
 
+// At 1:1 an explicit upscale cannot attach the SR frontend. The Carrier
+// still has its ordinary Present and the same private scene offer. Ask
+// the game for the missing input there, without evaluating a 1:1 pass.
+inline void RequestSourceScreen(uint32_t width, uint32_t height, HWND startup = nullptr) noexcept {
+  const auto requested = sr::ResolveRatio(sr::GameMode::NATIVE_AA, true);
+  if (startup && (requested.Automatic() || !requested.EngineRatio() || requested.EngineRatio() >= 10000)) return;
+  const auto identity = bridge::ReadSourceIdentity();
+  if (!identity) return;
+  if (startup) {
+    RECT client{};
+    if (identity->output_window != reinterpret_cast<uintptr_t>(startup) || !GetClientRect(startup, &client)
+        || client.right <= client.left || client.bottom <= client.top) return;
+    width = static_cast<uint32_t>(client.right - client.left);
+    height = static_cast<uint32_t>(client.bottom - client.top);
+  }
+  bridge::SceneDelivery* scene = nullptr;
+  bridge::CurrentDepth({identity->generation, identity->sequence, identity->display_epoch}, &scene);
+  if (scene) {
+    scene->screen = bridge::ScreenRequest::For(width, height, requested.EngineRatio(), requested.Automatic());
+  }
+}
+
 // Called at the same validated full-frame boundary as ordinary Present NR.
 // Older companions and scaled outputs retain their existing final-color turn.
 inline bool RunHostColor(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) noexcept {
@@ -507,17 +529,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     Status status{};
     if (present_sr_) {
       if (!active) upscale_.Disable();
-      if (active && scene_feed::Enabled()) {
-        if (const auto identity = bridge::ReadSourceIdentity()) {
-          bridge::SceneDelivery* scene = nullptr;
-          bridge::CurrentDepth({identity->generation, identity->sequence, identity->display_epoch}, &scene);
-          if (scene) {
-            const auto requested = sr::ResolveRatio(sr::GameMode::NATIVE_AA, true);
-            scene->screen = bridge::ScreenRequest::For(latest_.output_width, latest_.output_height,
-                                                       requested.EngineRatio(), requested.Automatic());
-          }
-        }
-      }
+      if (active && scene_feed::Enabled()) RequestSourceScreen(latest_.output_width, latest_.output_height);
       latest_.level = sr::QualityFromDimensions(latest_.input_width, latest_.input_height,
                                                 latest_.output_width, latest_.output_height);
       latest_.preset = sr::ResolveSettings(sr::ReadSettings(), sr::GameMode::UNKNOWN,

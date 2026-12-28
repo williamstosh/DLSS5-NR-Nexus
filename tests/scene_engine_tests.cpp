@@ -117,6 +117,16 @@ void CheckWindowCache() {
 int main() try {
   engine::ScreenFrame frame{.sequence = 1, .width = 1920, .height = 1080, .output_width = 1920, .output_height = 1080,
                             .ratio = 6667, .sr = true};
+  Check(!frame.StartSourceScale(), "direct passes do not resize the source");
+  frame.independent = true;
+  Check(frame.StartSourceScale() && !frame.delivered, "explicit lower request can start before 1:1 delivery");
+  frame.automatic = true;
+  Check(!frame.StartSourceScale(), "automatic source preserves the current setting");
+  frame.automatic = false;
+  frame.ratio = 10000;
+  Check(!frame.StartSourceScale(), "DLAA does not ask to shrink");
+  frame.ratio = 6667;
+  frame.independent = false;
   probe::UnrealRatio lease;
   Check(lease.Update(frame, true, true), "manual Ue4 extent trial");
   frame.sequence += lease.hold.kHold + 1;
