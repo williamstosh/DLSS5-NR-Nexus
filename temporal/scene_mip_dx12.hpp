@@ -145,6 +145,7 @@ struct Heap {
   SIZE_T start = 0;
   UINT count = 0, stride = 0;
   uint64_t revision = 0;
+  std::map<SIZE_T, Description> slots;
   std::vector<std::shared_ptr<Mirror>> versions;
 };
 
@@ -175,22 +176,17 @@ class Lease final : public IUnknown {
 
 class Registry {
   std::mutex mutex_, creation_;
+  // CopyDescriptors sources are CPU-only. Shader-visible destination
+  // metadata moves from here to its original heap on first binding.
   std::map<SIZE_T, Description> slots_;
   std::map<SIZE_T, std::weak_ptr<Heap>> heaps_;
+
   std::shared_ptr<Heap> Lookup(SIZE_T handle) {
     const auto found = heaps_.upper_bound(handle);
     if (found == heaps_.begin()) return {};
     auto heap = std::prev(found)->second.lock();
     if (!heap || handle - heap->start >= SIZE_T(heap->count) * heap->stride) return {};
     return heap;
-  }
-
-  void ForgetSlot(SIZE_T destination) {
-    if (const auto heap = Lookup(destination)) {
-      ++heap->revision;
-      const auto index = UINT((destination - heap->start) / heap->stride);
-      for (const auto& mirror : heap->versions) mirror->Invalidate(index, false);
-    }
   }
 
  public:
@@ -201,9 +197,15 @@ class Registry {
   void Forget(SIZE_T first, SIZE_T bytes = 1) {
     if (!available) return;
     std::lock_guard lock(mutex_);
-    for (auto at = slots_.lower_bound(first); at != slots_.end() && at->first - first < bytes;) {
-      ForgetSlot(at->first);
-      at = slots_.erase(at);
+    const auto heap = Lookup(first);
+    auto& slots = heap ? heap->slots : slots_;
+    for (auto at = slots.lower_bound(first); at != slots.end() && at->first - first < bytes;) {
+      if (heap) {
+        ++heap->revision;
+        const auto index = UINT((at->first - heap->start) / heap->stride);
+        for (const auto& mirror : heap->versions) mirror->Invalidate(index, false);
+      }
+      at = slots.erase(at);
     }
   }
 
@@ -220,9 +222,10 @@ class Registry {
       if (from) {
         if (const auto at = slots_.find(from); at != slots_.end()) desc = at->second;
       }
-      if (desc) slots_.insert_or_assign(destination, *desc);
-      else slots_.erase(destination);
       const auto heap = Lookup(destination);
+      auto& slots = heap ? heap->slots : slots_;
+      if (desc) slots.insert_or_assign(destination, *desc);
+      else slots.erase(destination);
       if (!heap) return;
       ++heap->revision;
       index = UINT((destination - heap->start) / heap->stride);
@@ -296,11 +299,15 @@ class Registry {
         lock.lock();
         std::erase_if(heaps_, [](const auto& entry) { return entry.second.expired(); });
         heaps_[start] = heap;
+        const SIZE_T size = SIZE_T(layout.NumDescriptors) * stride;
+        for (auto at = slots_.lower_bound(start); at != slots_.end() && at->first - start < size;) {
+          heap->slots.insert(slots_.extract(at++));
+        }
       }
       revision = heap->revision;
-      for (auto at = slots_.lower_bound(start); at != slots_.end() && at->first - start < SIZE_T(layout.NumDescriptors) * stride; ++at) {
-        const UINT index = UINT((at->first - start) / stride);
-        if (!twin || twin->dirty[index]) initial.emplace_back(index, at->second);
+      for (const auto& [address, desc] : heap->slots) {
+        const UINT index = UINT((address - start) / stride);
+        if (!twin || twin->dirty[index]) initial.emplace_back(index, desc);
       }
     }
     if (initial.empty()) return {};
