@@ -757,6 +757,20 @@ class CaptureTests(unittest.TestCase):
             self.assertIs(result, settings if type(actual) is int and actual == 2 else None)
             self.assertIs(event["readback"]["observed"], actual)
 
+    def test_scene_toggle_uses_the_scene_query_after_the_set_receipt(self):
+        event, = capture.hot_schedule(["0:NRSceneFeed=0"], 4)
+        schedule = Mock()
+        state = dict(available=True, settings={})
+        schedule.client.status.return_value = dict(ok=True, status="observed", state=state)
+        requested = dict(NRSceneFeed=False)
+        schedule.client.scene_feed.return_value = dict(ok=True, status="complete", scene_feed=dict(requested=requested))
+        self.assertIs(capture.HotSchedule.observe(schedule, event, 2), state["settings"])
+        schedule.client.scene_feed.assert_called_once_with("read", deadline=2)
+        self.assertIs(event["readback"]["value"], False)
+        requested["NRSceneFeed"] = True
+        with self.assertRaisesRegex(RuntimeError, "readback mismatch"):
+            capture.HotSchedule.observe(schedule, event, 3)
+
     def test_hot_schedule_uses_exact_names_times_and_json_types(self):
         plan = capture.hot_schedule(["0.125:NeuralUplift=1", "1:NeuralUplift=0",
                                      "2:NRUnifiedDLSSSR=1", "3:NRIndependentFG=1", "3.5:NRDLSSMFGModel=0"], 4)
@@ -766,6 +780,11 @@ class CaptureTests(unittest.TestCase):
         self.assertIs(plan[2]["value"], True)
         self.assertIs(type(plan[3]["value"]), int)
         self.assertIs(type(plan[4]["value"]), int)
+        off, on = capture.hot_schedule(["1:NRSceneFeed=0", "2:NRSceneFeed=1"], 3)
+        self.assertIs(off["value"], False)
+        self.assertIs(on["value"], True)
+        with self.assertRaises(ValueError):
+            capture.hot_schedule(["1:NRSceneFeed=2"], 3)
         hud = "NRIndependentFGFrayxelHudProtection"
         edits = capture.hot_schedule([f"1:{hud}=0", f"2:{hud}=1"], 4)
         self.assertEqual([entry["value"] for entry in edits], [0, 1])

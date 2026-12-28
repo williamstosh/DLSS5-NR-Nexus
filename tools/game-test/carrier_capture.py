@@ -63,6 +63,7 @@ HOT_KEYS = {
     "NRCarrierQueueLimit": (1, 2, "status"),
     "NeuralUplift": (0, 1, "status"),
     "NRUnifiedDLSSSR": (0, 1, "sr"),
+    "NRSceneFeed": (0, 1, "scene_feed"),
     "NRDLSSSRUnifiedRatio": (0, 1, "sr"),
     "NRDLSSSRGlobalRatio": (0, 10000, "sr"),
     "NRVideoSRMode": (0, 2, "sr"),
@@ -102,7 +103,7 @@ def hot_schedule(entries, seconds):
         minimum, maximum, _ = HOT_KEYS[key]
         if not minimum <= value <= maximum or (key == "NRDLSSSRGlobalRatio" and 0 < value < 3333):
             raise ValueError(f"Invalid hot setting value for {key}")
-        if key in ("NeuralUplift", "NRUnifiedDLSSSR", "NRDLSSSRUnifiedRatio"):
+        if key in ("NeuralUplift", "NRUnifiedDLSSSR", "NRSceneFeed", "NRDLSSSRUnifiedRatio"):
             value = bool(value)
         result.append(dict(offset_ms=offset, key=key, value=value))
     return result
@@ -897,6 +898,11 @@ class HotSchedule:
             if reply.get("ok") is not True or reply.get("status") != "observed":
                 raise RuntimeError(f"Hot setting {method} query failed: {reply.get('reason')}")
             settings = reply["settings"]
+        elif method == "scene_feed":
+            reply = self.client.scene_feed("read", deadline=deadline)
+            if reply.get("ok") is not True or reply.get("status") != "complete":
+                raise RuntimeError(f"Hot setting scene query failed: {reply.get('reason')}")
+            settings = reply["scene_feed"]["requested"]
         # Standalone VFG/XeFG knobs are intentionally excluded from status.
         # A cached copy of the set receipt is not an independent readback.
         actual = settings.get(key)
