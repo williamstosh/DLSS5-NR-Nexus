@@ -26,24 +26,26 @@ inline std::filesystem::path PreferredRuntimePath(const std::filesystem::path& a
   return addon_directory / L"NR-Nexus" / L"nvngx_dlss.dll";
 }
 
-// Only construct on the SDK startup worker. This is a search preference for
-// owned Init, never evidence that NGX selected a particular library.
+// A later feature can borrow this Core but cannot extend its search list.
+// Use the same package directories as the Streamline host, regardless of
+// which feature opens the session. Directory presence does not load a DLL
+// or establish the identity of an image selected by NGX.
 class RuntimePaths {
  public:
   explicit RuntimePaths(const std::filesystem::path& directory)
-      : RuntimePaths(directory, [](const auto& file) {
+      : RuntimePaths(directory, [](const auto& path) {
           std::error_code error;
-          return std::filesystem::is_regular_file(file, error);
+          return std::filesystem::is_directory(path, error);
         }) {}
 
-  template <typename Exists>
-  RuntimePaths(const std::filesystem::path& directory, Exists exists) : directory_(directory) {
+  template <typename IsDirectory>
+  RuntimePaths(const std::filesystem::path& directory, IsDirectory is_directory) : directory_(directory) {
     if (directory_.empty()) return;
-    const auto candidate = PreferredRuntimePath(directory_);
-    if (exists(candidate) || exists(candidate.parent_path() / L"nvngx_vsr.dll")
-        || exists(candidate.parent_path() / L"nvngx_truehdr.dll")) {
-      preferred_ = candidate.parent_path();
+    preferred_ = directory_ / L"NR-Nexus";
+    if (is_directory(preferred_)) {
       paths_[count_++] = preferred_.c_str();
+      streamline_ = preferred_ / L"streamline";
+      if (is_directory(streamline_)) paths_[count_++] = streamline_.c_str();
     }
     paths_[count_++] = directory_.c_str();
   }
@@ -58,7 +60,8 @@ class RuntimePaths {
  private:
   std::filesystem::path directory_;
   std::filesystem::path preferred_;
-  std::array<const wchar_t*, 2> paths_{};
+  std::filesystem::path streamline_;
+  std::array<const wchar_t*, 3> paths_{};
   unsigned int count_ = 0;
 };
 
