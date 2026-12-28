@@ -679,7 +679,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
       case api::device_api::vulkan: {
         name = "vulkan";
         const auto scene = bridge::depth_vk::SealScene(queue, chain,
-            sink.RequestedDepth() != bridge::DepthDemand::NONE, sink.RequestedMotion());
+            sink.RequestedDepth() != bridge::DepthDemand::NONE, sink.RequestedMotion(), sink.RequestedCamera());
         accepted = output->vk.Present(queue, chain, &sink, scene.depth, __vk_bridge_depth, scene.motion);
         output->finish_vk = accepted;
         switch (output->vk.GetRoute()) {

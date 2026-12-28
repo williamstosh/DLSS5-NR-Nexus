@@ -813,6 +813,8 @@ class VulkanSource {
     phase_ = CopyPhase::IDLE;
     const auto generation = entry.depth.source.generation;
     const bool reversed = entry.depth.source.reversed;
+    // Poll may retire the import and release the source lease.
+    const auto camera = entry.depth.source.camera;
     const auto motion_key = entry.motion.source.generation;
     const auto motion_format = MotionFormat(entry.motion.source.format);
     const auto motion_extent = entry.motion.source.extent;
@@ -821,11 +823,20 @@ class VulkanSource {
       sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height, motion_key);
     }) {
       if (motion_key) {
-        return sink->Publish12(slot, generation, reversed, motion_format,
-                               motion_extent.width, motion_extent.height, motion_key);
+        if constexpr (requires {
+          sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height, motion_key, camera);
+        }) {
+          return sink->Publish12(slot, generation, reversed, motion_format,
+                                 motion_extent.width, motion_extent.height, motion_key, camera);
+        } else {
+          return sink->Publish12(slot, generation, reversed, motion_format,
+                                 motion_extent.width, motion_extent.height, motion_key);
+        }
       }
     }
-    if constexpr (requires { sink->Publish12(slot, generation, reversed); }) {
+    if constexpr (requires { sink->Publish12(slot, generation, reversed, camera); }) {
+      if (generation) return sink->Publish12(slot, generation, reversed, camera);
+    } else if constexpr (requires { sink->Publish12(slot, generation, reversed); }) {
       if (generation) return sink->Publish12(slot, generation, reversed);
     }
     return sink->Publish12(slot);

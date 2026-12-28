@@ -14,6 +14,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "camera_log.hpp"
 #include "contract.hpp"
 #include "depth.hpp"
 #define NR_NEXUS_VK_WSI_LAYER 1
@@ -60,6 +61,17 @@ struct Swapchain {
 // Only successful calls and actually ended passes are evidence. A private
 // framebuffer referencing an application's image must be released before it.
 #define NR_DEPTH_ENTRIES(X) \
+  X(MapMemory, camera.Mapped) X(MapMemory2, camera.Mapped2) X(MapMemory2KHR, camera.Mapped2) \
+  X(UnmapMemory, camera.Unmapped) X(UnmapMemory2, camera.Unmapped2) X(UnmapMemory2KHR, camera.Unmapped2) \
+  X(FreeMemory, camera.Freed) X(CreateBuffer, camera.Created) X(DestroyBuffer, camera.Destroyed) \
+  X(BindBufferMemory, camera.Bound) X(BindBufferMemory2, camera.Bound2) X(BindBufferMemory2KHR, camera.Bound2) \
+  X(CreateDescriptorSetLayout, camera.LayoutCreated) X(DestroyDescriptorSetLayout, camera.LayoutDestroyed) \
+  X(AllocateDescriptorSets, camera.Allocated) X(UpdateDescriptorSets, camera.Written) \
+  X(CreateDescriptorUpdateTemplate, camera.TemplateCreated) X(CreateDescriptorUpdateTemplateKHR, camera.TemplateCreated) \
+  X(DestroyDescriptorUpdateTemplate, camera.TemplateDestroyed) X(DestroyDescriptorUpdateTemplateKHR, camera.TemplateDestroyed) \
+  X(UpdateDescriptorSetWithTemplate, camera.TemplateWritten) X(UpdateDescriptorSetWithTemplateKHR, camera.TemplateWritten) \
+  X(CmdBindDescriptorSets, camera.Sets) X(CmdBindDescriptorSets2, camera.Sets2) X(CmdBindDescriptorSets2KHR, camera.Sets2) \
+  X(CmdSetViewport, camera.Viewport) X(CmdSetViewportWithCount, camera.Viewports) X(CmdSetViewportWithCountEXT, camera.Viewports) \
   X(CreateImage, ImageCreated) X(DestroyImage, ImageDestroyed) \
   X(CreateImageView, ViewCreated) X(DestroyImageView, ViewDestroyed) \
   X(CreateRenderPass, PassCreated) X(CreateRenderPass2, PassCreated) X(CreateRenderPass2KHR, PassCreated) \
@@ -162,6 +174,16 @@ template <auto Entry>
 inline constexpr bool release_before_dispatch = false;
 template <>
 inline constexpr bool release_before_dispatch<&DepthDispatch::DestroyImage> = true;
+// Revoke mapped addresses while the application still owns them. A failed
+// unmap can cost an observation, never a read through a dangling pointer.
+template <>
+inline constexpr bool release_before_dispatch<&DepthDispatch::UnmapMemory> = true;
+template <>
+inline constexpr bool release_before_dispatch<&DepthDispatch::UnmapMemory2> = true;
+template <>
+inline constexpr bool release_before_dispatch<&DepthDispatch::UnmapMemory2KHR> = true;
+template <>
+inline constexpr bool release_before_dispatch<&DepthDispatch::FreeMemory> = true;
 
 template <typename Signature, auto Entry, auto Event>
 struct DepthHook;
@@ -183,8 +205,11 @@ struct DepthHook<R(VKAPI_PTR*)(T, Args...), Entry, Event> {
       (device.dispatch.*Entry)(object, args...);
       if constexpr (!release_before_dispatch<Entry>) notify();
     } else {
+      if constexpr (release_before_dispatch<Entry>) notify();
       const auto result = (device.dispatch.*Entry)(object, args...);
-      if (result == VK_SUCCESS) notify();
+      if constexpr (!release_before_dispatch<Entry>) {
+        if (result == VK_SUCCESS) notify();
+      }
       return result;
     }
   }
@@ -633,7 +658,10 @@ extern "C" BOOL WINAPI NRNexusVulkanWsiV1(Request* request, uint32_t size) {
     if (request->action == Request::Action::POLICY) {
       if (request->frontend > 1 || request->mode > 1) return FALSE;
       device->attached = true;
-      if (request->frontend) device->depth.attached.store(true, std::memory_order_release);
+      if (request->frontend) {
+        vk_camera::Open(device->native, true);
+        device->depth.attached.store(true, std::memory_order_release);
+      }
       device->owners[request->frontend] = {request->mode != 0, request->window};
       return TRUE;
     }
@@ -674,7 +702,8 @@ extern "C" BOOL WINAPI NRNexusVulkanDepthV1(DepthRequest* request, uint32_t size
 #else
   constexpr bool probe = false;
 #endif
-  const bool scene = request && size == sizeof(SceneRequest) && request->action == DepthRequest::Action::SEAL;
+  const bool extended = size == sizeof(CameraRequest);
+  const bool scene = request && (extended || size == sizeof(SceneRequest)) && request->action == DepthRequest::Action::SEAL;
   if (!request || (size != sizeof(DepthRequest) && !probe && !scene)) return FALSE;
   std::shared_ptr<Device> owner;
   {
@@ -694,7 +723,9 @@ extern "C" BOOL WINAPI NRNexusVulkanDepthV1(DepthRequest* request, uint32_t size
     auto* fields = reinterpret_cast<SceneRequest*>(request);
     fields->supported = 1;
     fields->motion = {};
-    return owner->depth.Request(*request, fields->motion_needed ? &fields->motion : nullptr);
+    auto* projection = extended ? &reinterpret_cast<CameraRequest*>(fields)->camera : nullptr;
+    if (projection) *projection = {};
+    return owner->depth.Request(*request, fields->motion_needed ? &fields->motion : nullptr, projection);
   }
   return owner->depth.Request(*request);
 }

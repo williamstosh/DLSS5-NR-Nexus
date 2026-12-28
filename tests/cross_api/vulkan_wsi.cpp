@@ -17,6 +17,7 @@
 
 #include "../../bridge/vk_fullscreen.hpp"
 #include "../../bridge/vulkan.hpp"
+#include "../../third_party/mfg-unlocker/tests/scene_feed/vulkan_camera_truth.h"
 #include "parity_receipt.hpp"
 
 namespace {

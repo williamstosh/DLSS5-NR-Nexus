@@ -452,17 +452,18 @@ class Producer {
   }
 
   bool Publish12(const CaptureSlot& slot, uint64_t source_generation, bool reversed, DXGI_FORMAT format,
-                 uint32_t width, uint32_t height, uint64_t key) {
+                 uint32_t width, uint32_t height, uint64_t key, const SceneProjection& camera = {}) {
     const auto& planes = motion_planes_[format == DXGI_FORMAT_R32G32_FLOAT];
     const auto candidate = planes.Candidate12(slot.index, key, current_.sequence - 1, width, height);
-    return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed), 0, {}, candidate);
+    return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed, camera), 0, {}, candidate);
   }
 
   bool Publish12(const CaptureSlot& slot) { return Post(slot, 0); }
 
-  bool Publish12(const CaptureSlot& slot, uint64_t source_generation, bool reversed) {
+  bool Publish12(const CaptureSlot& slot, uint64_t source_generation, bool reversed,
+                 const SceneProjection& camera = {}) {
     if (route_.api != Api::OPENGL && route_.api != Api::VULKAN) return Post(slot, 0);
-    return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed));
+    return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed, camera));
   }
 
   template <class WriteScene = std::nullptr_t>

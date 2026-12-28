@@ -110,12 +110,13 @@ class ScenePlaneExports {
     return {plane.recipient, key, reference, width, height, plane.format};
   }
 
-  DepthFrame Frame12(uint32_t slot, uint64_t source_generation, bool reversed) const noexcept {
+  DepthFrame Frame12(uint32_t slot, uint64_t source_generation, bool reversed,
+                     const SceneProjection& camera = {}) const noexcept {
     if (slot >= SLOT_COUNT || !source_generation) return {};
     const auto& plane = planes_[slot];
     if (!plane.texture12 || !plane.recipient) return {};
     return {.texture = plane.recipient, .resource_generation = source_generation, .format = plane.format,
-            .reversed = static_cast<uint8_t>(reversed)};
+            .reversed = static_cast<uint8_t>(reversed), .camera = camera};
   }
 
   DepthFrame Copy11(const Channel& channel, uint32_t slot, ID3D11Device* device, ID3D11DeviceContext* immediate,

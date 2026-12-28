@@ -11,6 +11,8 @@ $tests = Split-Path $PSScriptRoot -Parent
 $root = Split-Path $tests -Parent
 $sdk = (Resolve-Path -LiteralPath (Join-Path $RenodxRoot 'external/reshade/include')).Path
 $vulkan = & (Join-Path $root 'tools/setup-vulkan-headers.ps1')
+$cameraRoot = Join-Path $root 'third_party/mfg-unlocker'
+$cameraNative = Join-Path $cameraRoot 'source/native'
 $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs -or $LASTEXITCODE) { throw 'Missing x86/x64 C++ toolchain.' }
@@ -22,8 +24,10 @@ $output = Initialize-TestOutput $OutputDirectory
 $outcome = 'Failed'
 try {
     foreach ($arch in 'x86','x64') {
-        $base = Join-Path $output "bridge/Release/VulkanWSI/$arch/layer"
-        Register-TestCompilerOutput $output @("$base.obj","$base.lib","$base.exp")
+        $work = Join-Path $output "bridge/Release/VulkanWSI/$arch"
+        $base = Join-Path $work 'layer'
+        Register-TestCompilerOutput $output @("$base.obj","$base.lib","$base.exp",(Join-Path $work 'vulkan_camera.obj'))
+        Register-TestDisposable $output (Join-Path $work 'vulkan_camera-deps.json')
         Register-TestDisposable $output "$base.res"
     }
     $files = @(& (Join-Path $root 'tools/build-bridge-vulkan.ps1') -BuildDirectory $output -DevControl:$DevControl)
@@ -50,7 +54,7 @@ try {
         Register-TestFixtureExecutable $output $exe
         $flags = @('/nologo','/std:c++20','/EHsc','/permissive-','/W4','/WX','/utf-8','/O2','/MT','/DNDEBUG',
             '/Zc:__cplusplus','/DUNICODE','/D_UNICODE','/DNOMINMAX','/external:W0',"/external:I$sdk",
-            "/external:I$vulkan","/external:I$tests")
+            "/external:I$vulkan","/external:I$tests","/external:I$cameraNative")
         $flags += if ($DevControl) { '/DNR_NEXUS_DEV_CONTROL' } else { '/UNR_NEXUS_DEV_CONTROL' }
         & cl.exe @flags (Join-Path $PSScriptRoot 'vulkan_wsi.cpp') "/Fo$base.obj" "/Fe$exe" /link /INCREMENTAL:NO user32.lib
         if ($LASTEXITCODE) { throw "Vulkan WSI mock compilation failed for $arch." }
@@ -59,11 +63,30 @@ try {
         $window = Join-Path $output "$name.dll"
         Register-TestCompilerOutput $output "$base-window.obj" $window
         Register-TestDisposable $output $window 'fixture'
-        & cl.exe @flags (Join-Path $root 'bridge/vulkan_wsi/layer.cpp') "/Fo$base-window.obj" "/Fe$window" (
+        $cameraObject = Join-Path $output "bridge/Release/VulkanWSI/$arch/vulkan_camera.obj"
+        & cl.exe @flags (Join-Path $root 'bridge/vulkan_wsi/layer.cpp') $cameraObject "/Fo$base-window.obj" "/Fe$window" (
             "/FI$PSScriptRoot/vulkan_wsi_window.hpp") /link /DLL /INCREMENTAL:NO user32.lib
         if ($LASTEXITCODE) { throw "Vulkan WSI mock window compilation failed for $arch." }
         & $exe $window 1 | Tee-Object -FilePath (Join-Path $output "$arch-window.log")
         if ($LASTEXITCODE) { throw "Vulkan WSI mock window failed for $arch." }
+        if ($arch -eq 'x64') {
+            $cameraCases = [ordered]@{
+                'vulkan_camera_policy' = (Join-Path $cameraRoot 'tests/scene_feed/vulkan_camera_tests.cpp')
+                'vulkan_camera_routes' = (Join-Path $PSScriptRoot 'vulkan_camera_observation.cpp')
+            }
+            foreach ($case in $cameraCases.Keys) {
+                $cameraBase = Join-Path $output $case
+                $cameraExe = "$cameraBase.exe"
+                Register-TestCompilerOutput $output "$cameraBase.obj" $cameraExe
+                Register-TestDisposable $output $cameraExe 'fixture'
+                Register-TestFixtureExecutable $output $cameraExe
+                $objects = @(if ($case -eq 'vulkan_camera_routes') { $cameraObject })
+                & cl.exe @flags $cameraCases[$case] @objects "/Fo$cameraBase.obj" "/Fe$cameraExe" /link /INCREMENTAL:NO
+                if ($LASTEXITCODE) { throw "Vulkan camera CPU compilation failed for $case." }
+                & $cameraExe | Tee-Object -FilePath "$cameraBase.log"
+                if ($LASTEXITCODE) { throw "Vulkan camera CPU test failed for $case." }
+            }
+        }
     }
     $outcome = 'Passed'
 } finally {

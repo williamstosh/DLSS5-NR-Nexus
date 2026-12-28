@@ -44,7 +44,27 @@ VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice, VkSwapchainKHR, uint64_t, VkSe
 MOCK_CREATE(RenderPass)
 MOCK_CREATE(Buffer)
 MOCK_CREATE(Fence)
+MOCK_CREATE(DescriptorSetLayout)
+MOCK_CREATE(DescriptorUpdateTemplate)
 #undef MOCK_CREATE
+
+alignas(16) std::array<std::byte, 4096> uniform_ring{};
+VkResult VKAPI_CALL MapMemory(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** data) {
+  *data = uniform_ring.data();
+  return VK_SUCCESS;
+}
+void VKAPI_CALL UnmapMemory(VkDevice, VkDeviceMemory) {}
+void VKAPI_CALL DestroyDescriptorSetLayout(VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*) {}
+void VKAPI_CALL DestroyDescriptorUpdateTemplate(VkDevice, VkDescriptorUpdateTemplate, const VkAllocationCallbacks*) {}
+VkResult VKAPI_CALL AllocateDescriptorSets(VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet* sets) {
+  *sets = Make<VkDescriptorSet>();
+  return VK_SUCCESS;
+}
+void VKAPI_CALL UpdateDescriptorSetWithTemplate(VkDevice, VkDescriptorSet, VkDescriptorUpdateTemplate, const void*) {}
+void VKAPI_CALL CmdBindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t,
+                                      uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*) {}
+void VKAPI_CALL CmdSetViewport(VkCommandBuffer, uint32_t, uint32_t, const VkViewport*) {}
+
 VkResult VKAPI_CALL CreateCommandPool(VkDevice, const VkCommandPoolCreateInfo* info,
                                      const VkAllocationCallbacks*, VkCommandPool* pool) {
   *pool = Make<VkCommandPool>();
@@ -183,6 +203,16 @@ PFN_vkVoidFunction Resolve(const char* name) {
   ENTRY_MOCK(AllocateMemory);
   ENTRY_MOCK(FreeMemory);
   ENTRY_MOCK(BindBufferMemory);
+  ENTRY_MOCK(MapMemory);
+  ENTRY_MOCK(UnmapMemory);
+  ENTRY_MOCK(CreateDescriptorSetLayout);
+  ENTRY_MOCK(DestroyDescriptorSetLayout);
+  ENTRY_MOCK(CreateDescriptorUpdateTemplate);
+  ENTRY_MOCK(DestroyDescriptorUpdateTemplate);
+  ENTRY_MOCK(AllocateDescriptorSets);
+  ENTRY_MOCK(UpdateDescriptorSetWithTemplate);
+  ENTRY_MOCK(CmdBindDescriptorSets);
+  ENTRY_MOCK(CmdSetViewport);
   ENTRY_MOCK(AllocateCommandBuffers);
   ENTRY_MOCK(BeginCommandBuffer);
   ENTRY_MOCK(ResetCommandBuffer);
@@ -710,10 +740,17 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   ms_framebuffer.pAttachments = &ms_view;
   VkFramebuffer ms_fb{};
   DEPTH_D(CreateFramebuffer)(device1, &ms_framebuffer, nullptr, &ms_fb);
-  const auto ms_frame = [&](VkQueue queue = queue1, VkCommandBufferUsageFlags flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+  const auto ms_record = [&](VkQueue queue, VkCommandBufferUsageFlags flags, VkDescriptorSet camera_set = VK_NULL_HANDLE) {
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
     DEPTH_D(BeginCommandBuffer)(command, &begin);
-    const VkClearValue clear{.depthStencil = {1.f, 42}};
+    if (camera_set) {
+      const VkViewport viewport{0.f, 1080.f, 1920.f, -1080.f, 0.f, 1.f};
+      DEPTH_D(CmdSetViewport)(command, 0, 1, &viewport);
+      constexpr uint32_t dynamic_offset = 1024;
+      DEPTH_D(CmdBindDescriptorSets)(command, VK_PIPELINE_BIND_POINT_GRAPHICS, Make<VkPipelineLayout>(),
+                                    0, 1, &camera_set, 1, &dynamic_offset);
+    }
+    const VkClearValue clear{.depthStencil = {camera_set ? 0.f : 1.f, 42}};
     const VkRenderPassBeginInfo start{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = ms_pass, .framebuffer = ms_fb, .renderArea = full, .clearValueCount = 1, .pClearValues = &clear};
     DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
@@ -722,6 +759,9 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     DEPTH_D(EndCommandBuffer)(command);
     execute(queue);
     acquire(chain);
+  };
+  const auto ms_frame = [&](VkQueue queue = queue1, VkCommandBufferUsageFlags flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+    ms_record(queue, flags);
     return seal();
   };
   const auto direct_copies = copies;
@@ -742,7 +782,99 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   submitted = VK_ERROR_OUT_OF_HOST_MEMORY;
   Check(!ms_frame().lease, "failed submission cannot publish resolved depth");
   submitted = VK_SUCCESS;
+  // The constant ring, layout and template predate camera demand. All
+  // three offsets must be honored, including the dynamic slice at bind.
+  const VkMemoryAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = uniform_ring.size()};
+  VkDeviceMemory ring_memory{};
+  DEPTH_D(AllocateMemory)(device1, &allocation, nullptr, &ring_memory);
+  void* mapped = nullptr;
+  DEPTH_D(MapMemory)(device1, ring_memory, 0, VK_WHOLE_SIZE, 0, &mapped);
+  VkBuffer ring{};
+  const VkBufferCreateInfo ring_info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = uniform_ring.size() - 1024, .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+  DEPTH_D(CreateBuffer)(device1, &ring_info, nullptr, &ring);
+  DEPTH_D(BindBufferMemory)(device1, ring, ring_memory, 1024);
+  constexpr auto type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+  const VkDescriptorSetLayoutBinding binding{.binding = 3, .descriptorType = type, .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT};
+  const VkDescriptorSetLayoutCreateInfo layout_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1, .pBindings = &binding};
+  VkDescriptorSetLayout set_layout{};
+  DEPTH_D(CreateDescriptorSetLayout)(device1, &layout_info, nullptr, &set_layout);
+  const VkDescriptorSetAllocateInfo set_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = Make<VkDescriptorPool>(), .descriptorSetCount = 1, .pSetLayouts = &set_layout};
+  VkDescriptorSet camera_set{};
+  DEPTH_D(AllocateDescriptorSets)(device1, &set_info, &camera_set);
+  const VkDescriptorUpdateTemplateEntry entry{3, 0, 1, type, 0, sizeof(VkDescriptorBufferInfo)};
+  const VkDescriptorUpdateTemplateCreateInfo template_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+      .descriptorUpdateEntryCount = 1, .pDescriptorUpdateEntries = &entry, .descriptorSetLayout = set_layout};
+  VkDescriptorUpdateTemplate fill{};
+  DEPTH_D(CreateDescriptorUpdateTemplate)(device1, &template_info, nullptr, &fill);
+  const VkDescriptorBufferInfo slice{ring, 1024, sizeof(truth::Block)};
+  DEPTH_D(UpdateDescriptorSetWithTemplate)(device1, camera_set, fill, &slice);
+  const auto seal_camera = [&] {
+    wsi::CameraRequest extended{};
+    auto& depth = extended.scene.depth;
+    depth = {.needed = 1, .device = reinterpret_cast<uintptr_t>(device1), .chain = std::bit_cast<uint64_t>(chain),
+             .queue = reinterpret_cast<uintptr_t>(queue1), .index = 1, .width = 1920, .height = 1080};
+    const bool accepted = query(&depth, sizeof(extended)) != FALSE;
+    Check(extended.scene.supported && accepted == (depth.lease != 0), "camera query closes one depth request");
+    if (accepted) release_snapshot(depth);
+    return extended;
+  };
+  Check(!seal_camera().camera, "cannot infer a camera before a submitted scene");
+  truth::Camera pose{};
+  unsigned answers = 0;
+  for (uint32_t frame = 0; frame < 96; ++frame) {
+    const auto before = pose;
+    pose = truth::Step(before, frame);
+    const auto block = truth::GBufferBlock(pose, before, false);
+    std::memcpy(static_cast<std::byte*>(mapped) + 3072, block.data(), sizeof(block));
+    ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, camera_set);
+    const auto result = seal_camera();
+    if (!result.camera) continue;
+    Check(result.scene.depth.lease && result.scene.depth.reversed, "absolute camera belongs to this resolved depth");
+    double expected[16]{};
+    truth::Matrix(pose, true, false, false, expected);
+    for (size_t i = 0; i < 16; ++i)
+      Check(std::abs(result.camera.world_to_clip[i] - expected[i]) < 1.e-5 * (1. + std::abs(expected[i])),
+            "current unjittered world projection with negative viewport height");
+    ++answers;
+  }
+  Check(answers > 1, "upstream camera learned from repeated scene draws without upscaler jitter");
   select_family(1);
+  ms_record(queue1, 0, camera_set);
+  const auto camera_seal = seal_camera();
+  Check(camera_seal.camera && camera_seal.scene.depth.buffer == std::bit_cast<uint64_t>(frozen_plane),
+        "submit-time seal associates the camera with the selected immutable plane");
+  execute(queue1);
+  acquire(chain);
+  const auto replayed = seal_camera();
+  Check(replayed.scene.depth.lease && !replayed.camera, "replay never republishes an old camera");
+  ms_record(peer, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, camera_set);
+  const auto foreign = seal_camera();
+  Check(!foreign.scene.depth.lease && !foreign.camera, "other queue supplies neither depth nor camera");
+  DEPTH_D(UnmapMemory)(device1, ring_memory);
+  ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, camera_set);
+  const auto missing = seal_camera();
+  Check(missing.scene.depth.lease && !missing.camera, "unmapped data cannot satisfy a camera request");
+  DEPTH_D(MapMemory)(device1, ring_memory, 0, VK_WHOLE_SIZE, 0, &mapped);
+  ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, camera_set);
+  Check(static_cast<bool>(seal_camera().camera), "current mapping recovers without rebuilding the descriptor");
+  submitted = VK_ERROR_OUT_OF_HOST_MEMORY;
+  ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, camera_set);
+  const auto failed = seal_camera();
+  Check(!failed.scene.depth.lease && !failed.camera, "failed submission cannot contribute a camera");
+  submitted = VK_SUCCESS;
+  ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, camera_set);
+  const auto reset = seal_camera();
+  Check(reset.scene.depth.lease && !reset.camera, "failed observation does not leak into the next successful depth");
+  DEPTH_D(UnmapMemory)(device1, ring_memory);
+  DEPTH_D(DestroyBuffer)(device1, ring, nullptr);
+  DEPTH_D(FreeMemory)(device1, ring_memory, nullptr);
+  DEPTH_D(DestroyDescriptorUpdateTemplate)(device1, fill, nullptr);
+  DEPTH_D(DestroyDescriptorSetLayout)(device1, set_layout, nullptr);
   const auto previous_seals = extra;
   const auto leased = ms_frame(queue1, 0);
   Check(leased.lease && leased.buffer == std::bit_cast<uint64_t>(frozen_plane) && extra == previous_seals + 1

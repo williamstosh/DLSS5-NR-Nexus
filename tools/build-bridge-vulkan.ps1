@@ -11,6 +11,7 @@ $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'project-paths.ps1')
 $build = Resolve-NexusBuildDirectory -Root $root -Path $BuildDirectory -DevControl:$DevControl
 $source = Join-Path $root 'bridge/vulkan_wsi'
+$camera = Join-Path $root 'third_party/mfg-unlocker/source/native/scene_feed/vulkan_camera.cpp'
 $vulkan = & (Join-Path $PSScriptRoot 'setup-vulkan-headers.ps1')
 $version = (& (Join-Path $PSScriptRoot 'check-version.ps1')).Version
 if ($version -notmatch '^(\d+)\.(\d+)\.(\d+)') { throw 'Missing Vulkan layer product version.' }
@@ -53,8 +54,7 @@ foreach ($arch in 'x86','x64') {
         & rc.exe @resource (Join-Path $source 'version.rc') | Out-Host
         if ($LASTEXITCODE) { throw "Resource compilation failed for $name." }
         $compile = @('/nologo','/std:c++20','/utf-8','/EHsc','/permissive-','/W4','/WX','/external:W0',
-                     "/external:I$vulkan",'/DUNICODE','/D_UNICODE','/DNOMINMAX','/Zc:__cplusplus',
-                     "/Fo$base.obj","/Fe$dll")
+                     "/external:I$vulkan",'/DUNICODE','/D_UNICODE','/DNOMINMAX','/Zc:__cplusplus')
         if ($Configuration -eq 'Debug') { $compile += @('/Od','/MTd','/DRENODX_DLSS5_DEBUG') }
         else { $compile += @('/O2','/MT','/DNDEBUG') }
         if ($DevControl) { $compile += '/DNR_NEXUS_DEV_CONTROL' }
@@ -63,7 +63,10 @@ foreach ($arch in 'x86','x64') {
             $compile += '/Z7'
             $link += @('/DEBUG',"/PDB:$base.pdb")
         }
-        & cl.exe @compile (Join-Path $source 'layer.cpp') /link @link | Out-Host
+        $cameraObject = Join-Path $work 'vulkan_camera.obj'
+        & cl.exe @compile /c $camera "/Fo$cameraObject" /sourceDependencies (Join-Path $work 'vulkan_camera-deps.json') | Out-Host
+        if ($LASTEXITCODE) { throw "Vulkan camera compilation failed for $name." }
+        & cl.exe @compile (Join-Path $source 'layer.cpp') $cameraObject "/Fo$base.obj" "/Fe$dll" /link @link | Out-Host
         if ($LASTEXITCODE) { throw "Vulkan layer build failed for $name." }
         $identity = [Diagnostics.FileVersionInfo]::GetVersionInfo($dll)
         if ($identity.OriginalFilename -cne "$name.dll" -or $identity.ProductVersion -cne $version) {

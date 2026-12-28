@@ -66,11 +66,13 @@ struct Lease {
 // Close even an intentionally skipped frame. A newly enabled output starts
 // observing on the following acquire, never from an earlier generation.
 inline VulkanScene SealScene(reshade::api::command_queue* queue, reshade::api::swapchain* chain,
-                             bool depth_needed, bool motion_needed) noexcept {
+                             bool depth_needed, bool motion_needed, bool camera_needed = false) noexcept {
   const auto query = Query();
   if (!query || !queue || !chain || queue->get_device() != chain->get_device()
       || queue->get_device()->get_api() != reshade::api::device_api::vulkan) return {};
-  vulkan_wsi::SceneRequest fields{
+  vulkan_wsi::CameraRequest extended{};
+  auto& fields = extended.scene;
+  fields = {
       .depth = {.needed = depth_needed, .device = static_cast<uintptr_t>(chain->get_device()->get_native()),
                 .chain = chain->get_native(), .queue = static_cast<uintptr_t>(queue->get_native()),
                 .index = chain->get_current_back_buffer_index()},
@@ -85,7 +87,8 @@ inline VulkanScene SealScene(reshade::api::command_queue* queue, reshade::api::s
     }
   }
   bool accepted = false;
-  if (motion_needed) accepted = query(&request, sizeof(fields)) != FALSE;
+  if (camera_needed && depth_needed) accepted = query(&request, sizeof(extended)) != FALSE;
+  if (!fields.supported && motion_needed) accepted = query(&request, sizeof(fields)) != FALSE;
   if (!fields.supported) accepted = query(&request, sizeof(request)) != FALSE;
 #if defined(NR_NEXUS_DEV_CONTROL)
   Report(query, request);
@@ -108,7 +111,7 @@ inline VulkanScene SealScene(reshade::api::command_queue* queue, reshade::api::s
   if (auto lease = hold(request.lease)) {
     scene.depth = {.buffer = std::bit_cast<VkBuffer>(request.buffer), .format = static_cast<VkFormat>(request.format),
         .extent = {request.width, request.height}, .row_bytes = request.row_bytes, .reversed = request.reversed != 0,
-        .generation = request.generation, .hold = std::move(lease)};
+        .generation = request.generation, .hold = std::move(lease), .camera = extended.camera};
   }
   const auto& motion = fields.motion;
   if (auto lease = hold(motion.lease)) {

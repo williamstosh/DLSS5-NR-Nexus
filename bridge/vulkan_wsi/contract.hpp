@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "../scene_camera.hpp"
+
 namespace renodx::addons::dlss5::bridge::vulkan_wsi {
 
 // One call within the source process. Never retain a caller address. VkSwapchainKHR
@@ -57,6 +59,15 @@ struct SceneRequest {
 };
 static_assert(sizeof(SceneRequest) == 128 && offsetof(SceneRequest, depth) == 0
               && std::is_standard_layout_v<SceneRequest> && std::is_trivially_copyable_v<SceneRequest>);
+
+// An optional absolute camera for this depth snapshot. The request size
+// expresses demand. An empty projection leaves both plane leases intact.
+struct CameraRequest {
+  SceneRequest scene;
+  SceneProjection camera;
+};
+static_assert(sizeof(CameraRequest) == 256 && offsetof(CameraRequest, scene) == 0
+              && std::is_standard_layout_v<CameraRequest> && std::is_trivially_copyable_v<CameraRequest>);
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 // Read-only, opt-in query. The 80-byte source and release calls stay unchanged.

@@ -12,7 +12,10 @@ python -I -B tools/scene-feed/vendor.py
 ./tools/run-tests.ps1 -Suite scene-engine -SoftwareOnly -DevControlMode Off
 ./tools/run-tests.ps1 -Suite scene-engine -SoftwareOnly -DevControlMode On
 ./tests/run-scene-feed-dx11-tests.ps1 -Suite scene-graph-dx11,scene-audit-dx11
+./tests/cross_api/vulkan_wsi.ps1
 ```
+
+The WSI check uses a mock ICD on x86 and x64. It also runs the original Vulkan camera CPU policy and submit routes plus the Bridge's exact-depth, conflicting-view and reset regression on x64.
 
 To compare an update, first check the release, file licenses and commit of a local [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) source tree. Stage it in a new directory, for example
 
@@ -60,7 +63,10 @@ python -I -B tools/scene-feed/vendor.py
 ./tools/run-tests.ps1 -Suite scene-engine -SoftwareOnly -DevControlMode Off
 ./tools/run-tests.ps1 -Suite scene-engine -SoftwareOnly -DevControlMode On
 ./tests/run-scene-feed-dx11-tests.ps1 -Suite scene-graph-dx11,scene-audit-dx11
+./tests/cross_api/vulkan_wsi.ps1
 ```
+
+WSI 检查在 x86 与 x64 上使用模拟 ICD，并在 x64 上运行原厂 Vulkan 相机策略与提交路径测试，以及 Bridge 同一深度、视角冲突和重置回归。
 
 更新前先核对本地 [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) 源码的发布版本、文件许可与提交。可按上方英文部分的命令将筛选结果写入新目录，`$sourceTree` 指向已核实的源码根目录。脚本记录传入的版本和原始、适配后哈希，来源身份由维护者核实，现有副本不变。先对比两份清单，复核头文件路径修改、许可和资源契约，再更新仓库内副本，重跑本页测试和 [Census 回放](README.md)。
 

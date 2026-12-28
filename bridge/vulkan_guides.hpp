@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <memory>
 
+#include "scene_camera.hpp"
+
 namespace renodx::addons::dlss5::bridge {
 
 // One submitted snapshot on the Present queue. The depth aspect starts at
@@ -19,6 +21,7 @@ struct VulkanDepth {
   bool reversed = false;
   uint64_t generation = 0;
   std::shared_ptr<void> hold;
+  SceneProjection camera;
 };
 
 // Cropped, unmodified float channels. The consumer must audit the encoding
