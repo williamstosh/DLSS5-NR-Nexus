@@ -182,6 +182,10 @@ def export(ref,version):
     for key,label,group,lo,hi,category,stage in rules:
         key=resolve(key,maps,"preset_fields.hpp")
         if not isinstance(key,str): issues.append("unresolved key "+label); continue
+        # Reflex Boost is an explicit player preference, not part of a
+        # portable game/official recipe. The actual Setting still owns the
+        # boolean and default; allow the out-of-game editor to save it.
+        if category=="EXCLUDED" and key=="NRReflexBoost": category="GENERAL"
         if category=="EXCLUDED" or group=="Diagnostics": continue
         low=resolve(lo,maps,"preset_fields.hpp"); high=resolve(hi,maps,"preset_fields.hpp")
         binding,default,expr=settings.get(key,("",None,""))
