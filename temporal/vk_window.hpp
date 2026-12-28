@@ -547,7 +547,8 @@ struct PresentWindow {
   float min_luminance = 0.f, max_luminance = 1000.f;
 
   VulkanOutput Output() const noexcept;
-  bool CanPresentNr() const noexcept { return nr_capable || (Output().video && sr::video::Requested()); }
+  bool CanPresentNr(VulkanOutput route) const noexcept { return nr_capable || (route.video && sr::video::Requested()); }
+  bool CanPresentNr() const noexcept { return CanPresentNr(Output()); }
 
   // The same output capability governs actual Present SR and its demand
   // for attachment discovery. SDK input collection is independent.
@@ -878,7 +879,12 @@ inline scene_feed::Demand RequestedAttachmentDepth() noexcept {
 
 // Defined below VulkanMfg because the output owner exposes its input route.
 inline scene_feed::Demand AttachmentDepthConsumers(const PresentWindow& window, const PresentSlot& slot,
-                                                    scene_feed::Demand requested) noexcept;
+                                                    scene_feed::Demand requested, VulkanOutput route) noexcept;
+
+inline scene_feed::Demand AttachmentDepthConsumers(const PresentWindow& window, const PresentSlot& slot,
+                                                    scene_feed::Demand requested) noexcept {
+  return AttachmentDepthConsumers(window, slot, requested, window.Output());
+}
 
 #include "vk_present_native.hpp"
 #include "vk_attachment_snapshot.hpp"
@@ -1157,11 +1163,11 @@ inline VulkanOutput PresentWindow::Output() const noexcept {
 // Caller holds native_guides_mutex for this actual acquisition. A successful
 // game SR excludes Present SR even when the game supplied no readable D.
 inline scene_feed::Demand AttachmentDepthConsumers(const PresentWindow& window, const PresentSlot& slot,
-                                                    scene_feed::Demand requested) noexcept {
-  const auto route = window.Output();
-  if (route.video) return {};
-  requested.nr &= window.CanPresentNr();
-  requested.sr = requested.sr && window.CanPresentDlaa() && !HasSubmittedSr(slot);
+                                                    scene_feed::Demand requested, VulkanOutput route) noexcept {
+  // A VSR frontend owns the upscale. Its NR and FG readers can still use
+  // the game's depth on application frames.
+  requested.nr &= window.CanPresentNr(route);
+  requested.sr = requested.sr && !route.video && window.CanPresentDlaa() && !HasSubmittedSr(slot);
   requested.fg &= route.fg && (!window.mfg || window.mfg->UsesGuides());
   return requested;
 }
@@ -1632,6 +1638,9 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
             : window->color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? temporal_guides::Encoding::SCRGB
             : temporal_guides::Encoding::SDR)};
     const auto resolved = temporal_media::registry.Resolve({reinterpret_cast<uintptr_t>(slot.image), 0}, application);
+    // A repeated media frame has no new source to prepare, but still must
+    // not advance the game attachment observer on successful delivery.
+    prepared.source.media_identified = resolved.associated;
     if (window->timeline.Observe(resolved.frame) == temporal_guides::Observation::NEW_FRAME) {
       const auto& pair = window->timeline.pair;
       if (!pair.continuous) {
@@ -2242,9 +2251,10 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
       game_acquire = slot.acquire_id;
     }
     if (native_queue == window->device.game_queue && slot.acquire_id && slot.acquire_id != slot.presented_acquire
-        && !route.video && !source.media_identified) {
+        && !source.media_identified) {
       depth_acquire = slot.acquire_id;
-      attachment_depth_wanted = scene_feed::Enabled() && AttachmentDepthConsumers(*window, slot, RequestedAttachmentDepth()).Any();
+      attachment_depth_wanted = scene_feed::Enabled()
+          && AttachmentDepthConsumers(*window, slot, RequestedAttachmentDepth(), route).Any();
       if (attachment_depth_wanted && !slot.native_guides.empty()) {
         bool exact = false;
         const auto submitted = SubmittedPresentGuides(slot, exact);

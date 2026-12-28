@@ -2542,6 +2542,16 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
                       [=](uint16_t value) { return value == expected_bits; }),
           "R16 import reads back 0.25 from drawing, 0.375 from direct D24S8 or 0.5 from the fallback plane");
     if (!receipt.guides.motion_ready) return false;
+    if (check_stencil) {
+      const addon::vk::VulkanOutput route{.dxgi = true, .fg = true, .video = true};
+      const auto readers = addon::vk::AttachmentDepthConsumers(window, acquired, {.nr = true, .sr = true, .fg = true}, route);
+      const addon::vk::VulkanMfg::Frame bridge{source, receipt, 16.f, false};
+      const auto* shared = bridge.GenerationGuides();
+      Check(readers.nr && readers.fg && !readers.sr && !source.media_identified
+                && shared && shared->depth == receipt.dx12.depth && shared->depth
+                && bridge.DepthBinding() == backend::client::DepthBindingDx12::NATIVE,
+            "a VSR bridge can share the application's drawn D24S8 with its active NR and FG readers");
+    }
     const auto sr_inputs = scene::Select(scene::Consumer::SR, scene::MotionSource(receipt.motion_source),
                                          addon::vk::SceneDepth(receipt.depth));
     Check(!receipt.native_motion && sr_inputs.usable && sr_inputs.motion == scene::Source::AMD && sr_inputs.depth == expected,

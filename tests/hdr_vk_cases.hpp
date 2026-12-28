@@ -45,6 +45,21 @@ inline void Run(const VkDeviceCreateInfo& info, std::array<VkQueueFamilyProperti
   const auto fsr = runtime::vk::RequestedVulkanOutput();
   Check(fsr.hdr && fsr.video && fsr.FsrBridge() && fsr.Queues() == Queues::PRESENT_AND_ACQUIRE,
         "Vulkan FSR can fall back to its native SDK if the HDR upgrade fails");
+  runtime::vk::PresentWindow window;
+  runtime::vk::PresentSlot slot{.acquire_id = 1};
+  window.module = std::make_shared<backend::client::Module>();
+  window.dlaa_device = device::DlaaDeviceAvailability::READY;
+  window.dlaa_color = true;
+  window.dlaa_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+  for (const auto route : {combined, fsr}) {
+    const auto readers = runtime::vk::AttachmentDepthConsumers(window, slot, {.nr = true, .sr = true, .fg = true}, route);
+    Check(readers.nr && readers.fg && !readers.sr,
+          "the VSR frontend owns SR while NR and guided FG can still consume application depth");
+  }
+  const auto vsr = runtime::vk::VulkanOutput{.dxgi = true, .video = true};
+  Check(runtime::vk::AttachmentDepthConsumers(window, slot, {.nr = true}, vsr).nr
+            && !runtime::vk::AttachmentDepthConsumers(window, slot, {.sr = true, .fg = true}, vsr).Any(),
+        "a VSR route alone cannot arm an unavailable generator or a second Present SR");
   device::DeviceCreation scarce(info);
   fsr.Reserve(scarce, families);
   Check(scarce.acquire_index == 1 && scarce.present_index == UINT32_MAX, "Vulkan FSR bridge needs one spare queue");
@@ -79,6 +94,10 @@ inline void Run(const VkDeviceCreateInfo& info, std::array<VkQueueFamilyProperti
             && output.jitter_x == .25f && output.jitter_y == -.375f
             && frame.fg_depth == backend::vulkan::DepthSource::NATIVE,
         "FSR uses source-resolution guides and phase while preserving the physical HDR base");
+  Check(!output.media.identified, "the cross-API frontend does not identify game color as media");
+  source.media_identified = true;
+  Check(frame.PrepareFsr(output) && output.media.identified, "the actual source owns media identification");
+  source.media_identified = false;
   source.visible = {.offset = {1, 1}, .extent = {6, 6}};
   guides.raster_jitter_uv.reset();
   Check(frame.PrepareFsr(output) && !output.depth && output.jitter_x == 0.f && output.jitter_y == 0.f
