@@ -160,6 +160,7 @@
 #include "ui/update.hpp"
 #include "submission_tracker.hpp"
 #include "ui/layer_view_capture_submission.hpp"
+#include "ui/layer_view_ngx_dx12.hpp"
 #include "ui/layer_view_gui.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "temporal/dlss_mfg_phase_probe.hpp"
@@ -28332,6 +28333,57 @@ struct ComputeStateEnvelope {
   ComputeStateEnvelope& operator=(const ComputeStateEnvelope&) = delete;
 };
 
+inline void ObserveAcceptedGameNgxLayer(ID3D12GraphicsCommandList* commands,
+    const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
+    bool frame_generation, bool original_accepted, ComputeStateEnvelope* envelope) {
+  namespace lv = ui::layer_view;
+  if (!original_accepted || !handle || !parameters) return;
+  const auto reader = (frame_generation ? lv::Reader::FG : lv::Reader::SR);
+  if (!lv::ObserveWanted(reader)) return;
+  lv::NativeNgxShape shape;
+  uint64_t generation = 0;
+  if (!frame_generation) {
+    // Source creation classifies SuperSampling, independently of the NR
+    // admission policy. Ray Reconstruction is not a DLSS SR input receipt.
+    if (sr::SourceScope::current) return;
+    RuntimeLock lock(runtime_mutex);
+    const auto source = create_contracts.find(handle);
+    if (source == create_contracts.end() || !source->second.source_type_confirmed
+        || source->second.source_feature != kFeatureDlss) return;
+    const auto& contract = source->second;
+    const auto flags = contract.create_flags;
+    shape.render_width = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
+                                 contract.create_input_width);
+    shape.render_height = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,
+                                  contract.create_input_height);
+    shape.output_width = contract.declared_output_width;
+    shape.output_height = contract.declared_output_height;
+    if (auto* output = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Output)) {
+      const auto desc = output->GetDesc();
+      if (!shape.output_width && desc.Width <= UINT32_MAX) shape.output_width = static_cast<uint32_t>(desc.Width);
+      if (!shape.output_height) shape.output_height = desc.Height;
+    }
+    shape.motion_low_res = (flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+    shape.depth_direction_known = true;
+    shape.near_one = ResolveDepthInverted(flags);
+    if (auto* color = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Color)) {
+      shape.picture_encoding = static_cast<lv::Encoding>(FrameHdrMode(color->GetDesc().Format, flags));
+    }
+    generation = contract.source_generation;
+  } else if (auto* color = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_HUDLess)) {
+    shape.picture_encoding = static_cast<lv::Encoding>(InferHdrMode(color->GetDesc().Format));
+  } else if (auto* color = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer)) {
+    shape.picture_encoding = static_cast<lv::Encoding>(InferHdrMode(color->GetDesc().Format));
+  }
+  // The diagnostic compute dispatch can only run when this wrapper can
+  // restore the game bindings it would overwrite. Metadata remains useful
+  // even without a restore target; this never changes the game's SDK call.
+  const bool restore = lv::Wanted(reader) && envelope->CanInject();
+  if (restore) envelope->MarkInjectionCommandsRecorded();
+  lv::ObserveNativeNgxDx12(reader, commands, handle, parameters,
+      frame_generation ? &PreFgResource : &GetD3D12Resource, shape, restore, generation);
+}
+
 // The native D3D11 route's D3D12 terminal: the call is forwarded untouched
 // and counted once per game call - the raised wrapper flag makes every
 // further layer it reaches (the C export's C++ delegation, a plugin copy
@@ -28653,6 +28705,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   NativePreFgBindings prefg_bindings;
   bool prefg_owner = false;
   bool frame_generation = false;
+  bool original_ngx_accepted = false;
   output_framerate::OutputIdentity native_output, native_receipt_output;
   output_framerate::NativeEvaluationPhase native_original_phase;
   bool native_streamline_scope = false;
@@ -28809,6 +28862,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
       native_original_phase.streamline = native_streamline_scope;
     }
     const auto result = (direct ? *direct : real(command_list, handle, parameters, callback));
+    original_ngx_accepted = !direct && NVSDK_NGX_SUCCEED(result);
 #if defined(NR_NEXUS_DEV_CONTROL)
     fg_evaluate.Finish(handle, result);
 #endif
@@ -28835,6 +28889,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     return result;
   }();
   state_envelope.StopCapture();
+  if (source_scope.owner && !InsideDirectCall() && !nested_in_c_wrapper) {
+    GuardHook([&] { ObserveAcceptedGameNgxLayer(command_list, handle, parameters,
+        frame_generation, original_ngx_accepted, &state_envelope); });
+  }
   RestorePreSrColor(parameters, pre_sr, NVSDK_NGX_SUCCEED(result));
   // A nested delegate must not invalidate the cache before the wrapper
   // that replaced FG inputs has restored the original parameter bindings.
@@ -29089,6 +29147,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   NativePreFgBindings prefg_bindings;
   bool prefg_owner = false;
   bool frame_generation = false;
+  bool original_ngx_accepted = false;
   output_framerate::OutputIdentity native_output, native_receipt_output;
   output_framerate::NativeEvaluationPhase native_original_phase;
   bool native_streamline_scope = false;
@@ -29223,6 +29282,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
       native_original_phase.streamline = native_streamline_scope;
     }
     const auto result = (direct ? *direct : real(command_list, handle, parameters, callback));
+    original_ngx_accepted = !direct && NVSDK_NGX_SUCCEED(result);
 #if defined(NR_NEXUS_DEV_CONTROL)
     fg_evaluate.Finish(handle, result);
 #endif
@@ -29249,6 +29309,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   }();
   inside_game_evaluate_wrapper = false;
   state_envelope.StopCapture();
+  if (source_scope.owner && !InsideDirectCall()) {
+    GuardHook([&] { ObserveAcceptedGameNgxLayer(command_list, handle, parameters,
+        frame_generation, original_ngx_accepted, &state_envelope); });
+  }
   RestorePreSrColor(parameters, pre_sr, NVSDK_NGX_SUCCEED(result));
   if (prefg_owner) {
     if (!native_receipt_output && source_scope.owner) prefg_bindings.original_phase = native_original_phase;
