@@ -97,7 +97,7 @@ in the original session or qualify runtime delivery or image quality.
 capture metadata and reprojection. The PowerShell command runs synthetic D3D11 WARP capture,
 decoding and private output-write tests with DEV control on and off.
 
-For the recognized Stray TAA and TAAU shaders, the analyzer checks history continuity, projection,
+For the UE4 TAA and TAAU shaders also used by Stray, the analyzer checks history continuity, projection,
 depth and jitter before evaluating a separate `stray-ue4-camera` rule. This rule uses positive device Z
 and the clip-to-previous transform only where `t3.r == 0`. Comparing jittered input colors adds previous
 minus current raster jitter. The timing, sign, jitter-only and reversed-jitter controls use matching pixels.
@@ -113,8 +113,10 @@ identifiers refer to the private D3D11 textures in this process. `reference_fram
 history input, or is null. `camera_known` only reports CPU camera validation. Match the stream, frame,
 pass and resource to a separate SDK receipt to establish consumption.
 
-For TAAU, scene color, depth, velocity and jitter use the active render grid. The history texture
-uses the output grid. Equal file dimensions may cover different regions of these grids. The analyzer
+The UE4 shader with CRC32 `3DE48FAE` can run at 1:1 or upscale. Use the active input clamp and output
+extent to distinguish them. The texture pool may add padding. For TAAU, scene color, depth, velocity
+and jitter use the active render grid. The history texture uses the output grid.
+Equal file dimensions may cover different regions of these grids. The analyzer
 checks the input bounds, history allocation and output size against the bound constants. Replaying a rule
 requires the same dimensions and shader signature. Record a separate moving sequence for each configuration.
 Use a static sequence to check history continuity and rejection of jitter-only motion.
@@ -282,7 +284,7 @@ or a manifest with `schema` and `frames`. Manifest-level fields can be shared. A
 `view_identified` 可能缺失，`suppress_original` 恒为 false。上方 Python 测试核对采集元数据和重投影，
 PowerShell 入口在普通与 DEV 两种配置下用 D3D11 WARP 检查合成采集、解码和私有输出写回。
 
-对已识别的《迷失》TAA 和 TAAU 着色器，先核对历史链、投影、深度和抖动，再单独评估 `stray-ue4-camera` 规则。
+对《迷失》等游戏使用的 UE4 TAA 和 TAAU 着色器，先核对历史链、投影、深度和抖动，再单独评估 `stray-ue4-camera` 规则。
 仅在 `t3.r == 0` 的空洞内使用正值设备深度和前帧变换矩阵。比较两张带光栅抖动的输入色时叠加前帧减当帧的抖动差，
 同区域比较错帧、反向、仅抖动和抖动反向。仅抖动的帧对不计入相机运动。`motion_sources` 按整个采样区域统计游戏写入的速度，
 包括显式编码的零速度。与相机预测相差半像素以上的数量单列，动态物体仍需独立验证。
@@ -293,6 +295,7 @@ PowerShell 入口在普通与 DEV 两种配置下用 D3D11 WARP 检查合成采�
 `motion`、`coverage`、`depth` 是本进程内的私有 D3D11 纹理标识。`reference_frame` 记录匹配的历史输入帧，未匹配时为 null。
 `camera_known` 只反映 CPU 相机校验结果。实际消费需用流、帧、Pass 及资源标识关联对应 SDK 回执。
 
+CRC32 为 `3DE48FAE` 的 UE4 着色器既可等尺寸处理，也可上采样。应以有效输入边界和输出尺寸区分，资源池可能另有填充。
 TAAU 的场景色、深度、速度及抖动按有效渲染尺寸计算，历史纹理使用输出尺寸。即使文件尺寸相同，裁片对应的画面范围也可能不同。
 分析器会根据绑定常量核对输入边界、历史纹理分配尺寸和有效输出尺寸。规则回放要求尺寸和着色器签名一致，
 每种配置需单独录制运动片段。静止片段用于检查历史连续性和排除仅有抖动的误判。

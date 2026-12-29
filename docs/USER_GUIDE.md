@@ -395,7 +395,7 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 
 | Step | What Nexus uses |
 | --- | --- |
-| 1. Check motion and depth separately | For each input, matching data supplied directly by the game or mod takes priority over resources found by Scene Feed. Scene Feed can reconstruct missing motion by comparing consecutive game frames. When available, the camera and depth help it follow the scene and moving objects. |
+| 1. Check motion and depth separately | For each input, matching data supplied directly by the game or mod takes priority over resources found by Scene Feed. Some games write motion only for certain objects. **Reconstructed** can mean Nexus kept those vectors, including explicit zero motion, and filled gaps using the camera and depth or consecutive game frames. |
 | 2. Fill only what the algorithm needs | Missing motion can use optical flow. Choose **Motion estimator** to adjust it. Usable depth stays available. A flat depth plane is used only where the algorithm accepts one. Color-only paths need no extra motion or depth estimation. |
 | 3. Check the result | Open the [runtime monitor](#en-capture) in gameplay and look at **Scene data** for the source and validity of each input. Use your assigned key, including **F11** on older bindings. If estimated motion is still unavailable, Nexus keeps a supported fallback or skips that operation. |
 
@@ -425,12 +425,13 @@ Two optional controls under **Scene data** start off. Try one at a time in the s
 | *The Witcher 3* · DX12, native DLSS | Both Max passes used game motion and depth with DLSS Frame Generation on and off. |
 | *Resident Evil 4* (2023) · DX12, embedded FSR 2 | With external mods isolated, 4K borderless mode and FSR 2 Performance, NR and XeSS-FG used game motion and depth with unified SR on and off. The DLSS input was 1920 × 1080. |
 | *The Bridge Curse* · DX12, FSR 2 replaced with DLSS | NR received game motion and depth before SR and at Present. |
+| *The Bridge Curse* · DX11, Scene Feed replacing temporal upsampling | At 2954 × 1662 → 4K, DLSS SR, NR and XeSS-FG used game depth and reconstructed motion. In the sampled hallway, the game left object motion blank, so Nexus filled those pixels using camera motion and depth. |
 | *Baldur's Gate 3* · Vulkan, native DLSS | Both Present and Lite's Before SR pass used game motion and depth. |
 | *Portal 2* · 32-bit Bridge | With SR off, NR and XeSS-FG used game depth in both tests. DX9Ex used NVIDIA Optical Flow with MSAA off. Vulkan used camera-based motion reconstruction with **Scene Feed** on and 4× MSAA. |
 | *Just Cause 2* · 32-bit DX10.1 Bridge | With SR off, NR and XeSS-FG used depth throughout the sample. Motion came from NVIDIA Optical Flow or camera reconstruction. The benchmark did not exit normally. |
 | *Tomb Raider* (2013) · 32-bit DX11 Bridge | In the 4K benchmark, **Scene Feed** supplied game depth and motion reconstructed from the camera to NR and XeSS-FG with SR on or off. At 1:1, DLAA used the same inputs. The earlier depth capture also worked with NVIDIA Optical Flow. |
 | *Xonotic* · 32-bit OpenGL Bridge | The earlier OpenGL capture supplied depth to NR and XeSS-FG with SR off. The unified switch is pending game verification. |
-| *Stray* · DX11 | With Luma's FSR integration, NR used game motion and depth. In the 4K TAA replacement test, in-game DLAA, NR and XeSS-FG all used reconstructed motion and depth found by Scene Feed, both with the camera still and while turning. With the game's HDR on and **Detect stationary UI** enabled, XeSS-FG also received a separate HUD-free HDR10 image. |
+| *Stray* · DX11 | With Luma's FSR integration, NR used game motion and depth. With Scene Feed, 4K DLAA, NR and XeSS-FG used reconstructed motion and game depth while stationary and turning. At 2954 × 1662 → 4K, DLSS SR, NR and XeSS-FG kept the game's object vectors, including explicit zero motion, while filling gaps. With game HDR and **Detect stationary UI** on, XeSS-FG also received a separate HUD-free HDR10 image. |
 
 These checks cover the listed inputs and paths. Check image quality in motion for your own settings.
 
@@ -1639,7 +1640,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 | 步骤 | Nexus 如何处理 |
 | --- | --- |
-| 1. 分别检查运动与深度 | 每项都优先用游戏或模组直接提供的当帧有效数据，再用场景感知找到的匹配资源。运动缺失时，场景感知可对比连续的游戏帧来重建运动。有可用的相机和深度时，还会结合这些信息跟踪场景和移动物体。 |
+| 1. 分别检查运动与深度 | 每项都优先用游戏或模组直接提供的当帧有效数据，再用场景感知找到的匹配资源。有些游戏只为部分物体写入运动。显示**已重建**时，Nexus 可能保留了游戏写入的运动，包括明确写入的零运动，再利用相机与深度或连续游戏帧补齐空白区域。 |
 | 2. 只补足算法所需的数据 | 缺少运动时可用光流估算，参数在**运动估算器**中调整。已有可用深度会保留，仅当算法允许时才用固定深度平面兜底。只用颜色帧的路径不会额外估算运动或深度。 |
 | 3. 检查实际结果 | 进入游玩场景，按[运行监视器快捷键](#zh-capture)查看**场景数据**中各项来源及有效性。沿用旧绑定时可按 **F11**。估算运动尚未就绪时，Nexus 会沿用可用的回退路径或跳过该项处理。 |
 
@@ -1669,12 +1670,13 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 《巫师 3》· DX12，原生 DLSS | 开启和关闭 DLSS 帧生成时，Max 的两次处理都使用了游戏运动与深度。 |
 | 《生化危机 4 重制版》· DX12，内嵌 FSR 2 | 隔离外部模组，在 4K 无边框模式使用 FSR 2 性能档。开启和关闭 DLSS 超分时，NR 和 XeSS-FG 都使用了游戏运动与深度。DLSS 的实际输入为 1920 × 1080。 |
 | 《女鬼桥》· DX12，用 DLSS 替换 FSR 2 | NR 在超分前和呈现阶段都收到了游戏运动与深度。 |
+| 《女鬼桥》· DX11，场景感知接管时域上采样 | 从 2954 × 1662 超分到 4K 时，DLSS SR、NR 和 XeSS-FG 都使用了游戏深度和重建运动。走廊采样区域没有物体运动写入，Nexus 用相机运动和深度补齐了这些像素。 |
 | 《博德之门 3》· Vulkan，原生 DLSS | 呈现阶段和 Lite 的超分前处理都使用了游戏运动与深度。 |
 | 《传送门 2》· 32 位 Bridge | 关闭超分后，两次测试中 NR 和 XeSS-FG 都用到了游戏深度。DX9Ex 关闭 MSAA，运动来自 NVIDIA 光流。Vulkan 开启**场景感知**、使用 4× MSAA，运动由相机和深度重建。 |
 | 《正当防卫 2》· 32 位 DX10.1 Bridge | 关闭超分后，采样期间 NR 和 XeSS-FG 全程使用游戏深度，运动来自 NVIDIA 光流或相机重建。基准测试未能正常退出。 |
 | 《古墓丽影》（2013）· 32 位 DX11 Bridge | 4K 基准中，无论超分是否开启，NR 和 XeSS-FG 都能使用**场景感知**取得的游戏深度和根据相机重建的运动。1:1 DLAA 也使用了这组输入。原有深度采集也可与 NVIDIA 光流配合。 |
 | Xonotic · 32 位 OpenGL Bridge | 早期 OpenGL 采集路径在关闭超分后仍能为 NR 和 XeSS-FG 提供深度。统一开关待实机复验。 |
-| 《迷失》· DX11 | 使用 Luma 的 FSR 入口时，NR 使用了游戏运动与深度。4K 接管 TAA 测试中，镜头静止和转动时，引擎内 DLAA、NR 和 XeSS-FG 都使用了重建运动和场景感知发现的游戏深度。开启游戏原生 HDR 和**检测静止界面元素**后，XeSS-FG 也收到了独立的 HDR10 无 HUD 画面。 |
+| 《迷失》· DX11 | 使用 Luma 的 FSR 入口时，NR 使用了游戏运动与深度。场景感知接管后，镜头静止和转动时，4K 引擎内 DLAA、NR 和 XeSS-FG 均使用了重建运动与游戏深度。从 2954 × 1662 超分到 4K 时，DLSS SR、NR 和 XeSS-FG 在补全空白区域时保留了游戏写入的物体运动，包括明确写入的零运动。开启游戏原生 HDR 和**检测静止界面元素**后，XeSS-FG 也收到了独立的 HDR10 无 HUD 画面。 |
 
 上述实测覆盖表中的输入和路径。建议用自己的设置转动视角，检查实际画质。
 
