@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <cstdint>
@@ -13,10 +14,85 @@
 #endif
 #include <span>
 
+#include "scene_inputs_dx11.hpp"
 #include "scene_layer_replay_dx11.hpp"
 
 namespace renodx::addons::dlss5::internal::scene_layers::dx11 {
 namespace layers = ::scene_feed::layers;
+
+// live_d3d12.cpp ApartDraw / JoinedFrom. Only follow distinct images
+// actually consumed by a multi-picture display pass. A recycled COM
+// address must learn its own history, even when the dimensions match.
+struct JoinedInput {
+  uintptr_t id = 0, generation = 0;
+  layers::Apart draws;
+  LayerClear clear;
+  uint32_t score = 0, next_score = 0;
+
+  void Reset(DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN, const float* color = nullptr) {
+    draws = {};
+    clear = {};
+    if (color && view != DXGI_FORMAT_UNKNOWN) {
+      draws.cleared = true;
+      clear.view = view;
+      std::copy_n(color, clear.color.size(), clear.color.begin());
+    }
+  }
+};
+
+struct JoinedLayers {
+  std::array<JoinedInput, 8> inputs{};
+  uint32_t next = 0;
+  bool changed = false;
+
+  JoinedInput* Find(uintptr_t id) {
+    for (auto& one : inputs) {
+      if (one.id == id) return &one;
+    }
+    return nullptr;
+  }
+
+  JoinedInput* Select(std::span<const layers::Read> reads, UINT width, UINT height) {
+    std::array<uintptr_t, 3> images{};
+    size_t count = 0;
+    for (const auto& image : reads) {
+      if (!layers::LargePart(image.width, image.height, width, height)) continue;
+      if (count == images.size()) return nullptr;
+      images[count++] = image.id;
+    }
+    if (count < 2) return nullptr;
+    JoinedInput* layer = nullptr;
+    uint32_t found = 0;
+    for (const auto id : std::span(images).first(count)) {
+      const auto generation = scene_feed::dx11::internal::SurfaceId(reinterpret_cast<ID3D11Resource*>(id));
+      if (!generation) continue;
+      auto* one = Find(id);
+      if (!one) {
+        do {
+          one = &inputs[next++ % inputs.size()];
+        } while (one->id && std::find(images.begin(), images.end(), one->id) != images.end());
+        changed = true;
+      }
+      if (one->generation != generation || one->id != id) {
+        *one = {.id = id, .generation = generation};
+      }
+      // Several passes can read the same image. Count each turn only
+      // once and freeze its evidence before any later use as scratch.
+      one->next_score = layers::Apartness(one->score, one->draws);
+      if (one->next_score < layers::kSureApart) continue;
+      ++found;
+      layer = one;
+    }
+    return found == 1 && layer->draws.cleared && !layer->draws.filled ? layer : nullptr;
+  }
+
+  void ClearFrame() {
+    for (auto& one : inputs) {
+      one.score = one.next_score;
+      one.Reset();
+    }
+  }
+};
 
 // live_d3d11.cpp PictureRead. Alternate views of the same allocation are
 // one picture. Replace each slot through the view the shader actually uses.
@@ -25,28 +101,23 @@ struct Picture {
   std::array<UINT, 4> slots = {};
   uint32_t count = 0;
   bool several = false;
+  const JoinedInput* layer = nullptr;
 };
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 // A bounded snapshot at the actual output read. Identity alone never
 // publishes an input to the production offscreen tracker.
 struct PictureProbe {
-  struct Writes {
-    uintptr_t id = 0;
-    uint32_t clears = 0, binds = 0, draws = 0, copies = 0;
-    uint32_t alpha = 0, opaque = 0, other = 0, depth = 0, redirected = 0;
-    bool transparent = false, black = false;
-  };
   struct Input {
     layers::Read read;
     DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;
     UINT slot = 0;
     bool accepted = false;
     layers::Offscreen tracked;
-    Writes writes;
+    JoinedInput joined;
   };
   uint32_t vertices = 0, instances = 0, crc = 0, count = 0;
-  uintptr_t target = 0, pixel = 0, source = 0;
+  uintptr_t target = 0, pixel = 0, source = 0, layer = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   bool inspected = false, reflected = false, several = false;
   std::array<Input, 4> inputs{};
@@ -55,7 +126,8 @@ struct PictureProbe {
 
 using TextureSlots = std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>;
 
-inline Picture PictureRead(ID3D11DeviceContext* context, UINT width, UINT height, const TextureSlots* declared
+inline Picture PictureRead(ID3D11DeviceContext* context, UINT width, UINT height, const TextureSlots* declared,
+                           JoinedLayers* joined = nullptr
 #if defined(NR_NEXUS_DEV_CONTROL)
                            , PictureProbe* probe = nullptr
 #endif
@@ -120,10 +192,18 @@ inline Picture PictureRead(ID3D11DeviceContext* context, UINT width, UINT height
     reads[count++] = {ids[i], desc.Width, desc.Height, desc.Format};
   }
   const auto from = full ? layers::kSeveralPictures : layers::Picture(reads.data(), count, width, height);
-  if (from < 0) return {.several = from == layers::kSeveralPictures};
-  Picture result{.source = reads[from].id};
+  Picture result{.several = from == layers::kSeveralPictures};
+  if (from >= 0) {
+    result.source = reads[from].id;
+  } else if (result.several && joined && declared && !full) {
+    // Without the shader's declared slots a stale binding is
+    // indistinguishable from an input to the composition.
+    result.layer = joined->Select(std::span(reads).first(count), width, height);
+  }
+  if (!result.source && !result.layer) return result;
+  const auto replaced = result.layer ? result.layer->id : result.source;
   for (UINT i = 0; i < limit; ++i) {
-    if (ids[i] != result.source) continue;
+    if (ids[i] != replaced) continue;
     if (result.count == result.slots.size()) return {.several = true};
     result.slots[result.count++] = i;
   }
@@ -135,7 +215,8 @@ inline Picture PictureRead(ID3D11DeviceContext* context, UINT width, UINT height
 struct OffscreenLayers {
   std::array<layers::Offscreen, 4> tracked{};
   uint32_t next = 0;
-  uintptr_t learned = 0, retired = 0;
+  JoinedLayers joined;
+  bool changed = false;
   bool clean = false;
 
   layers::Offscreen* Find(uintptr_t id) {
@@ -149,8 +230,7 @@ struct OffscreenLayers {
     if (!id) return false;
     if (const auto* one = Find(id)) return one->Kept();
     auto& one = tracked[next++ % tracked.size()];
-    retired = one.id;
-    learned = id;
+    changed = true;
     one = {.id = id};
     return false;
   }
@@ -159,6 +239,7 @@ struct OffscreenLayers {
     for (auto& one : tracked) {
       one.Clear();
     }
+    joined.ClearFrame();
     clean = false;
   }
 

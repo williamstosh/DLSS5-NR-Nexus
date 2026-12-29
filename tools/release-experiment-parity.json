@@ -85,9 +85,9 @@
       "state": "ready",
       "intent": ["NRSceneFeed", "NRSceneInterfaceStands", "NRUnifiedDLSSSR"],
       "commands": [],
-      "producer": "DX11 and DX12 follow the displayed texture through the last draw or copy and preserve the first clean picture. DX11 can reuse the bound display transform. DX12 uses actual list submission order and can redraw a composite without an independently identified interface.",
+      "producer": "DX11 and DX12 follow the displayed texture through the last draw or copy and preserve the first clean picture. Both can redraw a composite with the game's own shader and the identified interface cleared. DX12 uses actual list submission order.",
       "consumer": "Nexus-owned XeFG and FSR use the optional HUD-less image or its matching NR edit in the delivered color domain. Carrier uses the source snapshot, including frames without motion or depth. Game UI and HUD-less tags remain independent of M/D.",
-      "success": "Pixel checks cover redirected and offscreen output, restoring the original draw, retaining moving sprites with InterfaceStands and continuing through a quiet frame.",
+      "success": "Pixel checks cover redirected and offscreen output, multi-input composition, restoring the original draw, retaining moving sprites with InterfaceStands and continuing through a quiet frame. An unscaled copy while SR prepares can deliver the source layer or its current NR edit.",
       "refusal": "An intervening write replaces the candidate. A full-screen effect keeps the exact current display pixels.",
       "fallback": "No new discovery when Scene Feed is off or the game supplies matching layers. No change to FG protocol or algorithm.",
       "sources": [
@@ -96,6 +96,8 @@
         ["temporal/scene_layer_policy_dx11.hpp", "overlay.saved = replay.Render("],
         ["temporal/scene_layers_dx11.hpp", "item->Finish(context)"],
         ["temporal/scene_layer_offscreen_dx11.hpp", "layers::Picture(reads.data(), count, width, height)"],
+        ["temporal/scene_layer_offscreen_dx11.hpp", "layers::Apartness(one->score, one->draws)"],
+        ["temporal/scene_layer_offscreen_dx11.hpp", "result.layer = joined->Select("],
         ["temporal/scene_layers_dx11.hpp", "output->LastDraw(context, picture,"],
         ["temporal/scene_layers_dx11.hpp", "output->Copied(context,"],
         ["temporal/scene_layer_replay_dx11.hpp", "context->PSSetShaderResources(slots[i], 1, replacement[i].GetAddressOf());"],
@@ -114,6 +116,9 @@
         ["bridge/depth_source_dx12.hpp", "result.layer = layers12::stream.Take(displayed, result.nothing_over);"],
         ["bridge/frontend.cpp", "before_ui = writer->RecordHudless("],
         ["bridge/frontend.cpp", "sink.RequestedHudlessRedraw()"],
+        ["temporal/scene_sr_layers.hpp", "if (!stream.temporal_fg_layers) return;"],
+        ["sr/video_output.hpp", "layers->ForwardCopy(latest_.before != 0);"],
+        ["sr/video_nr.hpp", "layers_.Begin(stream, layer_device,"],
         ["temporal_window.hpp", "const auto layers = scene_layers::Resolve(state, *frame, color, converted);"],
         ["temporal_window.hpp", "ResolveStandaloneFsrHudless("],
         ["temporal/fg_dx12.hpp", ".HUDLessColor = fg_dx12::Resource(use_hudless ? clean : nullptr,"],
@@ -125,8 +130,11 @@
         {
           "suite": "scene-layers-dx12", "name": "test", "log": "test",
           "receipt": "^PASS scene-layers-dx12 dev={dev}$",
-          "scenarios": ["boundary"],
-          "expect": {"boundary": "^dx11=1 proxy=1 offscreen11=1 offscreen12=1 apart=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged$"}
+          "scenarios": ["boundary", "joined11"],
+          "expect": {
+            "boundary": "^dx11=1 proxy=1 offscreen11=1 offscreen12=1 apart=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged$",
+            "joined11": "^fp16=1 typeless=1 aliases=1 clear=1 overwrite=1 reuse=1 bindings=restored application=unchanged$"
+          }
         }
       ]
     },

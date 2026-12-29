@@ -159,11 +159,7 @@ inline bool DrawIndexed(api::command_list* list, uint32_t indices, uint32_t inst
 
 inline bool Clear(api::command_list* list, api::resource_view view, const float* color, uint32_t count, const api::rect*) {
   if (dx11::Observing(list) && !SuppressCommandStateObservation()) {
-#if defined(NR_NEXUS_DEV_CONTROL)
     dx11::Clear(list, view, color, count);
-#else
-    dx11::Clear(list, view);
-#endif
     return false;
   }
   return Clear12(list, view, color, count, nullptr);

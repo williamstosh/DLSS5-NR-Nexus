@@ -34,33 +34,62 @@ inline void CopyWhole(ID3D11DeviceContext* context, ID3D11Resource* destination,
 // live_d3d11.cpp OffscreenDraw and ReplayBegin/End. Keep the picture in
 // the producer's storage until its own display shader is available. An
 // FP16 render target alone says nothing about the display transfer.
-struct LayerReplay {
-  ComPtr<ID3D11Texture2D> picture;
+struct LayerClear {
+  DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;
+  std::array<float, 4> color{};
+};
+
+struct ReplayImage {
+  ComPtr<ID3D11Texture2D> texture;
   ComPtr<ID3D11ShaderResourceView> read;
+  D3D11_TEXTURE2D_DESC shape{};
+  DXGI_FORMAT read_format = DXGI_FORMAT_UNKNOWN;
+
+  bool Prepare(ID3D11Device* device, ID3D11Resource* target, UINT flags) {
+    ComPtr<ID3D11Texture2D> source;
+    if (!target || FAILED(target->QueryInterface(IID_PPV_ARGS(&source)))) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    if (desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1) return false;
+    if (texture && desc.Width == shape.Width && desc.Height == shape.Height && desc.Format == shape.Format) return true;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = flags | D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = desc.MiscFlags = 0;
+    read.Reset();
+    texture.Reset();
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) return false;
+    shape = desc;
+    return true;
+  }
+};
+
+struct LayerReplay {
+  ReplayImage saved, empty;
   ComPtr<ID3D11RenderTargetView> write;
   ComPtr<ID3D11Texture2D> srgb;
-  D3D11_TEXTURE2D_DESC saved{};
-  DXGI_FORMAT read_format = DXGI_FORMAT_UNKNOWN;
   DXGI_FORMAT write_format = DXGI_FORMAT_UNKNOWN;
+  LayerClear cleared;
 
   bool Save(ID3D11DeviceContext* context, ID3D11Resource* target) {
-    ComPtr<ID3D11Texture2D> texture;
-    if (!target || FAILED(target->QueryInterface(IID_PPV_ARGS(&texture)))) return false;
-    D3D11_TEXTURE2D_DESC desc{};
-    texture->GetDesc(&desc);
-    if (desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1) return false;
-    if (!picture || desc.Width != saved.Width || desc.Height != saved.Height || desc.Format != saved.Format) {
-      ComPtr<ID3D11Device> device;
-      context->GetDevice(&device);
-      desc.Usage = D3D11_USAGE_DEFAULT;
-      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-      desc.CPUAccessFlags = desc.MiscFlags = 0;
-      read.Reset();
-      picture.Reset();
-      if (FAILED(device->CreateTexture2D(&desc, nullptr, &picture))) return false;
-      saved = desc;
-    }
-    CopyWhole(context, picture.Get(), target);
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    if (!saved.Prepare(device.Get(), target, 0)) return false;
+    CopyWhole(context, saved.texture.Get(), target);
+    return true;
+  }
+
+  // DrawApart: D3D11 can replace the SRV, so never clear the game's UI
+  // allocation. Match the game's clear view as well as its sampled views.
+  bool Empty(ID3D11DeviceContext* context, ID3D11Device* device, ID3D11Resource* target, const LayerClear& clear) {
+    const auto previous = empty.texture;
+    if (!empty.Prepare(device, target, D3D11_BIND_RENDER_TARGET)) return false;
+    if (previous == empty.texture && cleared.view == clear.view && cleared.color == clear.color) return true;
+    const D3D11_RENDER_TARGET_VIEW_DESC desc{.Format = clear.view, .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D};
+    ComPtr<ID3D11RenderTargetView> view;
+    cleared = {};
+    if (FAILED(device->CreateRenderTargetView(empty.texture.Get(), &desc, &view))) return false;
+    context->ClearRenderTargetView(view.Get(), clear.color.data());
+    cleared = clear;
     return true;
   }
 
@@ -88,13 +117,42 @@ struct LayerReplay {
     return SUCCEEDED(device->CreateRenderTargetView(srgb ? srgb.Get() : before.Get(), &rtv, &write));
   }
 
+  // A bound DSV may be idle. A private pass without it is equivalent
+  // when both tests always pass and neither plane can be written.
+  static bool CanOmitDepth(ID3D11DeviceContext* context, ID3D11DepthStencilView* view) {
+    if (!view) return true;
+    ComPtr<ID3D11DepthStencilState> state;
+    context->OMGetDepthStencilState(&state, nullptr);
+    if (!state) return false;  // Default D3D11 state tests LESS and writes depth.
+    D3D11_DEPTH_STENCIL_DESC desc{};
+    state->GetDesc(&desc);
+    if (!desc.DepthEnable && !desc.StencilEnable) return true;
+    D3D11_DEPTH_STENCIL_VIEW_DESC attachment{};
+    view->GetDesc(&attachment);
+    if (desc.DepthEnable && (desc.DepthFunc != D3D11_COMPARISON_ALWAYS
+        || (desc.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO && !(attachment.Flags & D3D11_DSV_READ_ONLY_DEPTH)))) return false;
+    if (!desc.StencilEnable || attachment.Format == DXGI_FORMAT_D16_UNORM || attachment.Format == DXGI_FORMAT_D32_FLOAT) return true;
+    const bool writable = desc.StencilWriteMask && !(attachment.Flags & D3D11_DSV_READ_ONLY_STENCIL);
+    const auto idle = [writable](const D3D11_DEPTH_STENCILOP_DESC& face) {
+      return face.StencilFunc == D3D11_COMPARISON_ALWAYS && (!writable || face.StencilPassOp == D3D11_STENCIL_OP_KEEP);
+    };
+    return idle(desc.FrontFace) && idle(desc.BackFace);
+  }
+
   // As upstream, change only the picture read and the color destination.
   // ReShade's DX11 end_render_pass unbinds the RTV after the proxy draw
   // but leaves the display shader, sampler, constants and t0 in place.
   template <class Draw>
   bool Render(ID3D11DeviceContext* context, ID3D11Resource* source, uint64_t buffer, const D3D11_TEXTURE2D_DESC& output,
-              ComPtr<ID3D11Texture2D>& before, std::span<const UINT> slots, const Draw& draw) {
-    if (!picture || slots.empty() || slots.size() > 4) return false;
+              ComPtr<ID3D11Texture2D>& before, std::span<const UINT> slots, const Draw& draw, const LayerClear* clear = nullptr) {
+    if ((!clear && !saved.texture) || slots.empty() || slots.size() > 4) return false;
+    auto& input = clear ? empty : saved;
+    if (clear) {
+      ComPtr<ID3D11Predicate> predicate;
+      BOOL value = FALSE;
+      context->GetPredication(&predicate, &value);
+      if (predicate) return false;
+    }
     ComPtr<ID3D11ShaderResourceView> original[4];
     ComPtr<ID3D11ShaderResourceView> replacement[4];
     ComPtr<ID3D11Device> device;
@@ -108,12 +166,13 @@ struct LayerReplay {
       D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
       original[i]->GetDesc(&srv);
       if (srv.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || srv.Texture2D.MostDetailedMip) return false;
-      if (!read || read_format != srv.Format) {
-        read.Reset();
-        if (FAILED(device->CreateShaderResourceView(picture.Get(), &srv, &read))) return false;
-        read_format = srv.Format;
+      if (clear && !i && !Empty(context, device.Get(), sampled.Get(), *clear)) return false;
+      if (!input.read || input.read_format != srv.Format) {
+        input.read.Reset();
+        if (FAILED(device->CreateShaderResourceView(input.texture.Get(), &srv, &input.read))) return false;
+        input.read_format = srv.Format;
       }
-      replacement[i] = read;
+      replacement[i] = input.read;
     }
 
     ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
@@ -146,7 +205,7 @@ struct LayerReplay {
         plain = false;
       }
     }
-    if (!plain) return false;
+    if (!plain || (clear && (!current || !CanOmitDepth(context, depth.Get())))) return false;
     auto format = output.Format;
     if (current) {
       ComPtr<ID3D11Resource> target;

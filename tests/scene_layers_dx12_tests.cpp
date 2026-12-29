@@ -187,6 +187,145 @@ void TestDisplayProxy(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11
   Check(!output.Finish(context) && output.NothingOver(), "new whole image kept an earlier unresolved join");
 }
 
+void TestJoinedDisplay11(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11BlendState* alpha) {
+  using Microsoft::WRL::ComPtr;
+  namespace feed = renodx::addons::dlss5::scene_feed::dx11::internal;
+  context->ClearState();
+  constexpr char SHADER[] = R"(
+    Texture2D<float4> panel : register(t3);
+    Texture2D<float4> scene : register(t7);
+    Texture2D<float4> alias : register(t11);
+    float4 VS(uint i : SV_VertexID) : SV_POSITION {
+      return float4(float2((i << 1) & 2, i & 2) * float2(2,-2) + float2(-1,1), 0, 1);
+    }
+    float4 UI() : SV_TARGET { return float4(0, 1, 0, 1); }
+    float4 PS(float4 p : SV_POSITION) : SV_TARGET {
+      int3 q = int3(p.xy, 0);
+      return float4((scene.Load(q).bgr + panel.Load(q).rgb + alias.Load(q).rgb) * .5, 1);
+    })";
+  ComPtr<ID3DBlob> code;
+  ComPtr<ID3D11VertexShader> vertex;
+  ComPtr<ID3D11PixelShader> compose, paint;
+  const auto compile = [&](const char* entry, const char* model) {
+    Check(SUCCEEDED(D3DCompile(SHADER, sizeof(SHADER) - 1, nullptr, nullptr, nullptr, entry, model, 0, 0,
+                               code.ReleaseAndGetAddressOf(), nullptr)), "DX11 joined shader");
+  };
+  compile("VS", "vs_5_0");
+  Check(SUCCEEDED(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vertex)), "vertex");
+  compile("UI", "ps_5_0");
+  Check(SUCCEEDED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &paint)), "paint");
+  compile("PS", "ps_5_0");
+  Check(SUCCEEDED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &compose)), "compose");
+  feed::TagShader(compose.Get(), code->GetBufferPointer(), code->GetBufferSize(), false);
+  D3D11_TEXTURE2D_DESC desc{.Width = 128, .Height = 72, .MipLevels = 1, .ArraySize = 1,
+      .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
+  ComPtr<ID3D11Texture2D> display, scene, panel, readback;
+  ComPtr<ID3D11RenderTargetView> screen, base, draw;
+  ComPtr<ID3D11ShaderResourceView> image, layer;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &display))
+        && SUCCEEDED(device->CreateRenderTargetView(display.Get(), nullptr, &screen))
+        && SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &scene))
+        && SUCCEEDED(device->CreateRenderTargetView(scene.Get(), nullptr, &base))
+        && SUCCEEDED(device->CreateShaderResourceView(scene.Get(), nullptr, &image)), "DX11 FP16 join");
+  auto staging = desc;
+  staging.BindFlags = 0;
+  staging.Usage = D3D11_USAGE_STAGING;
+  staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  Check(SUCCEEDED(device->CreateTexture2D(&staging, nullptr, &readback)), "DX11 FP16 readback");
+  const auto first = [&](ID3D11Texture2D* texture) {
+    context->CopyResource(readback.Get(), texture);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "DX11 joined pixels");
+    const auto value = *static_cast<const uint64_t*>(mapped.pData);
+    context->Unmap(readback.Get(), 0);
+    return value;
+  };
+  desc.Format = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+  constexpr auto format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  const D3D11_RENDER_TARGET_VIEW_DESC rtv{.Format = format, .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D};
+  const D3D11_SHADER_RESOURCE_VIEW_DESC srv{.Format = format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {0, 1}};
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &panel))
+        && SUCCEEDED(device->CreateRenderTargetView(panel.Get(), &rtv, &draw))
+        && SUCCEEDED(device->CreateShaderResourceView(panel.Get(), &srv, &layer)), "DX11 typeless UI views");
+  desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+  desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+  ComPtr<ID3D11Texture2D> depth;
+  ComPtr<ID3D11DepthStencilView> dsv;
+  ComPtr<ID3D11DepthStencilState> disabled;
+  D3D11_DEPTH_STENCIL_DESC idle{};
+  idle.DepthFunc = D3D11_COMPARISON_ALWAYS;
+  idle.FrontFace = idle.BackFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS};
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &depth))
+        && SUCCEEDED(device->CreateDepthStencilView(depth.Get(), nullptr, &dsv))
+        && SUCCEEDED(device->CreateDepthStencilState(&idle, &disabled)), "DX11 bound idle DSV");
+  const auto output_id = reinterpret_cast<uintptr_t>(display.Get());
+  const auto panel_id = reinterpret_cast<uintptr_t>(panel.Get());
+  constexpr float blue[] = {0, 0, 8, 1}, transparent[] = {0, 0, 0, 0}, red[] = {1, 0, 0, 0};
+  context->ClearRenderTargetView(base.Get(), blue);
+  context->VSSetShader(vertex.Get(), nullptr, 0);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  const D3D11_VIEWPORT viewport{0, 0, 128, 72, 0, 1};
+  context->RSSetViewports(1, &viewport);
+  {
+    hud::dx11::Watch watch;
+    Check(!watch.Take(context, output_id), "DX11 join first presentation");
+    auto owner = hud::dx11::Find(output_id);
+    auto& tracker = owner->offscreen.joined;
+    const auto present = [&](const float* clear, bool filled = false, bool tested = false) {
+      ID3D11ShaderResourceView* none = nullptr;
+      context->PSSetShaderResources(3, 1, &none);
+      context->PSSetShaderResources(11, 1, &none);
+      context->OMSetRenderTargets(1, draw.GetAddressOf(), nullptr);
+      context->ClearRenderTargetView(draw.Get(), clear);
+      if (auto* input = tracker.Find(panel_id)) input->Reset(format, clear);
+      context->PSSetShader(paint.Get(), nullptr, 0);
+      context->OMSetBlendState(filled ? nullptr : alpha, nullptr, UINT_MAX);
+      hud::dx11::ObserveDraw(context, owner.get(), panel_id, {.count = 3}, 1);
+      context->Draw(3, 0);
+      context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+      context->OMSetRenderTargets(1, screen.GetAddressOf(), dsv.Get());
+      context->OMSetDepthStencilState(tested ? nullptr : disabled.Get(), 0);
+      context->OMSetBlendState(nullptr, nullptr, UINT_MAX);
+      context->PSSetShader(compose.Get(), nullptr, 0);
+      context->PSSetShaderResources(3, 1, layer.GetAddressOf());
+      context->PSSetShaderResources(7, 1, image.GetAddressOf());
+      context->PSSetShaderResources(11, 1, layer.GetAddressOf());
+      // Repeated reads in one frame must not count as additional frames.
+      hud::dx11::ReadPicture(context, *owner, &tracker);
+      hud::dx11::ObserveDraw(context, owner.get(), output_id, {.count = 3}, 1);
+      hud::dx11::Publish(owner);
+      ComPtr<ID3D11RenderTargetView> bound;
+      ComPtr<ID3D11DepthStencilView> bound_depth;
+      context->OMGetRenderTargets(1, &bound, &bound_depth);
+      Check(bound == screen && bound_depth == dsv, "joined RTV and DSV not restored");
+      for (const UINT slot : {3u, 7u, 11u}) {
+        ComPtr<ID3D11ShaderResourceView> current;
+        context->PSGetShaderResources(slot, 1, &current);
+        Check(current == (slot == 7 ? image : layer), "joined SRV not restored");
+      }
+      context->Draw(3, 0);
+      auto result = watch.Take(context, output_id);
+      Check(first(display.Get()) == 0x3c0000003c004400ull, "original game UI, HDR or display transform changed");
+      return result;
+    };
+    Check(!present(transparent) && hud::dx11::Find(panel_id) == owner, "DX11 join did not learn the UI input");
+    for (uint32_t i = 1; i < hud::layers::kSureApart; ++i) {
+      Check(!present(transparent), "DX11 join trusted a single frame twice");
+    }
+    auto clean = present(transparent);
+    Check(clean && first(clean.Get()) == 0x3c00000000004400ull, "DX11 clean join missed a UI alias or the HDR transform");
+    clean = present(red);
+    Check(clean && first(clean.Get()) == 0x3c00000000004500ull, "DX11 join did not reproduce the actual clear color");
+    Check(!present(transparent, false, true), "DX11 joined pass relied on active depth");
+    Check(!present(transparent, true), "DX11 full picture mistaken for UI after learning");
+    Check(SUCCEEDED(panel->SetPrivateData(feed::SURFACE_KEY, 0, nullptr)) && !present(transparent),
+          "DX11 recycled allocation inherited UI evidence");
+  }
+  Check(!hud::dx11::Find(panel_id) && !hud::dx11::Find(output_id), "DX11 join ownership survived the output");
+  context->ClearState();
+}
+
 void TestDx11Snapshot(int argc, char** argv) {
   using Microsoft::WRL::ComPtr;
   ComPtr<ID3D11Device> device;
@@ -258,6 +397,7 @@ void TestDx11Snapshot(int argc, char** argv) {
 #endif
   Check(!output.Finish(context.Get()) && !output.redirected, "unrelated pending proxy reused an earlier layer");
   TestDisplayProxy(device.Get(), context.Get(), alpha.Get());
+  TestJoinedDisplay11(device.Get(), context.Get(), alpha.Get());
 }
 
 void TestDraws() {
@@ -383,6 +523,7 @@ int main(int argc, char** argv) {
     TestProbe(true, hardware);
     std::printf("PASS scene-layers-dx12 evidence=%s\n", hardware ? "NATIVE_GPU" : "WARP");
     std::puts("NR_RELEASE_PARITY scene-layers-dx12 boundary dx11=1 proxy=1 offscreen11=1 offscreen12=1 apart=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged");
+    std::puts("NR_RELEASE_PARITY scene-layers-dx12 joined11 fp16=1 typeless=1 aliases=1 clear=1 overwrite=1 reuse=1 bindings=restored application=unchanged");
 #if defined(NR_NEXUS_DEV_CONTROL)
     std::puts("PASS scene-layers-dx12 dev=1");
 #else

@@ -11,14 +11,6 @@
 
 #include <utility>
 
-#if defined(NR_NEXUS_DEV_CONTROL)
-#if __has_include(<utils/directx.hpp>)
-#include <utils/directx.hpp>
-#else
-#include "../../../utils/directx.hpp"
-#endif
-#endif
-
 #include "../third_party/mfg-unlocker/source/native/scene_feed/layer_policy.h"
 #include "dev_xefg_stage_timing.hpp"
 #include "scene_layer_offscreen_dx11.hpp"
@@ -50,17 +42,6 @@ struct Output {
     DXGI_FORMAT first_format = DXGI_FORMAT_UNKNOWN, view_format = DXGI_FORMAT_UNKNOWN;
     D3D11_TEXTURE2D_DESC texture{};
     std::array<PictureProbe, 2> passes{};
-    // The first eight entries follow the last output reads. The rest
-    // cover newly cleared transparent targets, including rotating images.
-    std::array<PictureProbe::Writes, 16> writes{};
-    uint32_t next = 0;
-
-    PictureProbe::Writes* FindWrite(uintptr_t id) {
-      for (auto& entry : writes) {
-        if (entry.id == id) return &entry;
-      }
-      return nullptr;
-    }
   } observation;
 #endif
 
@@ -102,12 +83,13 @@ struct Output {
     overlay.Clear();
     if (!whole) return;
     overlay.Scene(static_cast<uintptr_t>(buffer));
-    if (!source || !FinishedPicture(reinterpret_cast<uintptr_t>(source)) || !replay.picture) return;
+    const auto& saved = replay.saved;
+    if (!source || !FinishedPicture(reinterpret_cast<uintptr_t>(source)) || !saved.texture) return;
     const auto format = layers::Storage(shape.Format);
-    if (format == DXGI_FORMAT_UNKNOWN || replay.saved.Width != shape.Width || replay.saved.Height != shape.Height
-        || !(layers::Holds(replay.saved.Format, format) || layers::Storage(replay.saved.Format) == format)
+    if (format == DXGI_FORMAT_UNKNOWN || saved.shape.Width != shape.Width || saved.shape.Height != shape.Height
+        || !(layers::Holds(saved.shape.Format, format) || layers::Storage(saved.shape.Format) == format)
         || shape.SampleDesc.Count != 1 || shape.MipLevels != 1 || shape.ArraySize != 1 || !EnsureBefore(context)) return;
-    CopyWhole(context, before.Get(), replay.picture.Get());
+    CopyWhole(context, before.Get(), saved.texture.Get());
     offscreen.clean = true;
   }
 
@@ -118,9 +100,11 @@ struct Output {
     if (!picture.source && !picture.several) return;
     // A full-screen join may already include UI from a separate texture.
     Replaced(picture.several);
-    if (!picture.source || !FinishedPicture(picture.source)) return;
-    offscreen.clean = replay.Render(context, reinterpret_cast<ID3D11Resource*>(picture.source), buffer, shape,
-                                    before, std::span(picture.slots).first(picture.count), draw);
+    if (!picture.layer && (!picture.source || !FinishedPicture(picture.source))) return;
+    const auto input = picture.layer ? picture.layer->id : picture.source;
+    offscreen.clean = replay.Render(context, reinterpret_cast<ID3D11Resource*>(input), buffer, shape,
+                                    before, std::span(picture.slots).first(picture.count), draw,
+                                    picture.layer ? &picture.layer->clear : nullptr);
   }
 
   // A swap-chain proxy can replace the application's RTV before an

@@ -113,9 +113,9 @@ inline bool LayerCopy(api::command_list* list, api::resource source, api::resour
   return LayerCopyRegion(list, source, 0, nullptr, destination, 0, nullptr, {});
 }
 
-inline bool LayerClear(api::command_list* list, api::resource_view view, const float*, uint32_t, const api::rect*) {
+inline bool LayerClear(api::command_list* list, api::resource_view view, const float* color, uint32_t count, const api::rect*) {
   if (!layer::Observing(list)) return false;
-  layer::Clear(list, view);
+  layer::Clear(list, view, color, count);
   return false;
 }
 
