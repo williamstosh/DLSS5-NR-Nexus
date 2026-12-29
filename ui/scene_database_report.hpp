@@ -12,7 +12,7 @@ namespace db = scene_feed::database;
 namespace submission = report::compatibility;
 using Step = issue_report::Step;
 namespace community = db::community;
-enum class Action { COLLECT, PREVIEW, SAVE, DRAFT, INVENTORY, CONTRIBUTE, CANCEL, EXPORT_PENDING };
+enum class Action { COLLECT, PREVIEW, SAVE, DRAFT, INVENTORY, CONTRIBUTE, RETRY, CANCEL, EXPORT_PENDING };
 
 struct Editor {
   Action action = Action::COLLECT;
@@ -30,6 +30,7 @@ struct Editor {
 };
 inline Editor editor;
 inline std::atomic_bool cancel_send{false};
+inline std::atomic_size_t confirmed_in_batch{0};
 inline constexpr auto default_private_send = +[](std::string_view wire) { return community::Post(community::ENDPOINT, wire); };
 inline auto private_send = default_private_send;
 inline auto contribution_root = +[] { return community::Root(); };
@@ -46,18 +47,23 @@ inline DWORD WINAPI Worker(void* module) {
     switch (editor.action) {
       case Action::INVENTORY:
       case Action::CONTRIBUTE:
+      case Action::RETRY:
       case Action::CANCEL:
       case Action::EXPORT_PENDING: {
         community::Store store(contribution_root());
-        if (editor.action == Action::CONTRIBUTE && store.Freeze()) {
-          if (!community::ENDPOINT.empty() || private_send != default_private_send) {
-            store.Run(private_send, cancel_send);
+        if (editor.action == Action::CONTRIBUTE || editor.action == Action::RETRY) {
+          const bool authorized = editor.action == Action::CONTRIBUTE ? store.Freeze() : store.Retry();
+          if (!authorized) editor.notice = "Could not prepare the contribution. Try again.";
+          if (authorized && (!community::ENDPOINT.empty() || private_send != default_private_send)) {
+            store.Run(private_send, cancel_send, [](size_t records) { confirmed_in_batch.store(records); });
             if (cancel_send.load()) store.Cancel();
           }
         } else if (editor.action == Action::CANCEL) {
           store.Cancel();
         } else if (editor.action == Action::EXPORT_PENDING) {
-          if (!store.Export(db::ReportsDirectory())) editor.notice = EXPORT_FAILED;
+          auto directory = db::ReportsDirectory();
+          if (directory.empty() && store.root.is_absolute()) directory = store.root.parent_path() / L"Reports";
+          if (!store.Export(directory)) editor.notice = "Could not export pending results. Check the save folder or try again.";
           else editor.saved = true;
         }
         editor.inventory = store.Preview();
@@ -403,8 +409,9 @@ inline void BeginManual(reshade::api::effect_runtime* runtime) {
 inline void Draw(reshade::api::effect_runtime* runtime, Step step, bool show_entry = true) {
   if (issue_report::worker_active.load()) {
     ImGui::TextWrapped("%s", ui::Tr("Preparing contribution..."));
-    if (editor.action == Action::CONTRIBUTE && ui::ActionButton(ui::Tr("Cancel pending upload"), "community_cancel_busy")) {
-      cancel_send.store(true);
+    if (editor.action == Action::CONTRIBUTE || editor.action == Action::RETRY) {
+      ImGui::TextWrapped("%s: %zu", ui::Tr("Received"), confirmed_in_batch.load());
+      if (ui::ActionButton(ui::Tr("Cancel pending upload"), "community_cancel_busy")) cancel_send.store(true);
     }
     return;
   }
@@ -442,6 +449,7 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step, bool show_ent
     const bool send = ui::ActionButton(ui::Tr("Send anonymous game results"), "community_send_all");
     ImGui::EndDisabled();
     if (send) {
+      confirmed_in_batch.store(0);
       cancel_send.store(false);
       Start(Action::CONTRIBUTE);
       return;
@@ -451,6 +459,14 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step, bool show_ent
       ImGui::TextWrapped("%s", ui::Tr(community::ENDPOINT.empty() && private_send == default_private_send
               ? "Saved locally. Online intake is not configured."
               : "Some results are still pending. You can retry or export them."));
+      if (info.state == "cancelled") ImGui::TextWrapped("%s", ui::Tr("Upload cancelled. Unreceived results are kept locally."));
+      if ((info.state == "paused" || info.state == "cancelled") && (!community::ENDPOINT.empty() || private_send != default_private_send)
+          && ui::ActionButton(ui::Tr("Retry pending results"), "community_retry")) {
+        confirmed_in_batch.store(0);
+        cancel_send.store(false);
+        Start(Action::RETRY);
+        return;
+      }
       if (ui::ActionButton(ui::Tr("Export pending results"), "community_export")) { Start(Action::EXPORT_PENDING); return; }
       if (ui::ActionButton(ui::Tr("Cancel pending upload"), "community_cancel")) { Start(Action::CANCEL); return; }
     } else if (info.state == "received") {
@@ -464,7 +480,7 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step, bool show_ent
       ImGui::TextWrapped("%s", ui::Tr("The submission includes technical data such as game and graphics hardware versions, but not textures, paths or device identifiers. New results require another click."));
       for (const auto& summary : info.summaries) {
         const auto& row = summary.at("report");
-        const auto& exe = summary.at("identity").at("executable");
+        const auto exe = summary.at("identity").value("executable", nlohmann::json(nullptr));
         const auto label = row.at("game_id").is_string() ? row.at("game_id").get<std::string>() :
             exe.is_string() ? exe.get<std::string>() : std::string(ui::Tr("Unknown"));
         const auto api = row.at("api").is_string() ? row.at("api").get<std::string>() : std::string{};
@@ -476,6 +492,7 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step, bool show_ent
         }
         ImGui::Unindent();
       }
+      if (info.unassociated) ImGui::TextWrapped("%s: %zu", ui::Tr("Historical results waiting for game identity"), info.unassociated);
       if (info.invalid) ImGui::TextWrapped("%s: %zu", ui::Tr("Results excluded locally"), info.invalid);
       ImGui::TreePop();
     }
