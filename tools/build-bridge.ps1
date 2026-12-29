@@ -102,6 +102,9 @@ foreach ($arch in 'x86','x64') {
                 foreach ($unit in $controllers) {
                     $link += Join-Path $objectDir ([IO.Path]::GetFileNameWithoutExtension($unit) + '.obj')
                 }
+                # The frontend embeds the source readers and the catalog decoder.
+                # Their x64 COMDATs exceed the regular COFF section count.
+                $compile += '/bigobj'
             }
             & cl.exe @compile (Join-Path $root "bridge/$source") /link @link
             if ($LASTEXITCODE) { throw "Bridge build failed for $file." }
