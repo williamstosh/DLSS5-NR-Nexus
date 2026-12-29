@@ -217,6 +217,7 @@ class PresentSr {
     }
     if (recorded.needs_resolution) pending_ = serial_;
     if (recorded.recorded_rgb) {
+      observation.restored_ui = recorded.restored_ui;
       if (identity) observation.carrier = CarrierFrameFor(*identity);
       recorded_epoch_ = source_epoch;
       recorded_depth_ = selected;

@@ -68,6 +68,8 @@ struct Observation {
   const char* reason = "not_attached";
   CarrierFrame carrier;
   int64_t accepted_ns = 0;
+  bool restored_ui = false;
+  uint64_t clean_layer_accepted = 0;
 
   // The overlay can run during the next base. The accepted record itself
   // was matched to the exact carrier sequence at Present.

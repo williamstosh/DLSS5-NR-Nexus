@@ -456,6 +456,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
       accepted_signature_ = signature_;
       if (latest_.state == State::ACTIVE) {
         ++latest_.accepted;
+        if (latest_.restored_ui) ++latest_.clean_layer_accepted;
         if (present_sr_ && latest_.carrier.sequence) {
           const auto source = bridge::ReadSourceIdentity();
           if (source && CarrierFrameFor(*source) == latest_.carrier) {
@@ -529,7 +530,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     latest_ = {.state = State::OFF, .mode = mode_, .input_width = static_cast<uint32_t>(input.Width),
                .input_height = input.Height, .output_width = static_cast<uint32_t>(output.Width),
                .output_height = output.Height, .level = QualityLevel(upscale, quality.load()),
-               .accepted = previous.accepted};
+               .accepted = previous.accepted, .clean_layer_accepted = previous.clean_layer_accepted};
     const bool running = temporal_callbacks_active.load(std::memory_order_acquire)
         && hooks_enabled.load(std::memory_order_relaxed) && !shutting_down.load(std::memory_order_acquire);
     const bool active = running && (present_sr_ ? (native_scene_ ? SceneSrActive() : CarrierSrRequested()) : Requested());
