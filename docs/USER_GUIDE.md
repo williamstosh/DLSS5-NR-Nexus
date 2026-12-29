@@ -206,7 +206,7 @@ The next version reorganizes NR Nexus into six pages. It keeps the same saved se
 - **Fullscreen:** Auto, the new-install default, converts detected exclusive fullscreen to borderless. Ordinary windowed and already-borderless games keep their original mode. Follow game and Force borderless remain available, and an explicit old choice keeps its value.
 - **Layer View:** choose NR, SR or FG under Diagnostics, then Depth, Motion, Vector Check or All. Motion shows the vectors that consumer actually used. If it used optical flow, the full-screen view shows that flow without running a second estimate. For NR, the first logical pass is the reference and the output preview is bound to that pass's actual preview resource. Without a bound consumer, the inspector labels the latest session-level record instead of presenting it as a current-frame input. Yellow/warm depth is near, blue/cool is far, stripes mean missing data; motion hue and brightness encode direction and magnitude. Vector Check compares current and previous color when matching history is available. A color-only model has no motion/depth input. Open **Actual input details** for the observed source, dimensions, scale and jitter. Choose Off to stop the diagnostic overlay.
 
-This settings center, its controller interaction, Auto fullscreen and Layer View are implemented in the development branch. The full in-game input, visual and performance acceptance is still pending. The released v2.3.0 uses the interface and fullscreen choices documented below.
+This settings center, its controller interaction, Auto fullscreen and Layer View are implemented in the development branch. The shared menus, controller routing via virtual XInput, actual native/reconstructed/optical-flow Layer View inputs, and matched 4K120 display times have been checked in real games. Hands-on physical-controller and visual acceptance, some output routes, and direct UI GPU timing are still pending. The released v2.3.0 uses the interface and fullscreen choices documented below.
 
 <a id="en-start"></a>
 ### Quick start
@@ -1440,7 +1440,7 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 - **全屏：** 新安装默认自动，仅将检测到的独占全屏转换为无边框；普通窗口和已经无边框的游戏保持原状。仍可选择跟随游戏或强制无边框，旧版明确保存的选择不变。
 - **图层查看：** 在诊断选择 NR、SR 或 FG，再选择深度、运动、矢量检查或全部。「运动」显示所选功能实际使用的运动矢量；如果用的是光流估算，这里全屏显示的就是那份光流，不会为预览再算一遍。NR 以第一个逻辑 Pass 为参考，输出预览绑定该 Pass 的实际预览资源；未绑定消费者时，界面标记当前会话中最近的记录，不将其标作当前帧输入。深度暖色为近、冷色为远，条纹为缺失；运动颜色和亮度表示方向和大小。矢量检查在获得匹配的连续颜色画面时对比当前帧和上一帧。仅使用颜色的模型没有 M/D 输入。展开**实际输入详情**可核对来源、尺寸、缩放、Jitter；选择关闭停止诊断图层。
 
-新版设置中心、手柄交互、自动全屏和图层查看已经进入开发分支，完整实机操作、视觉及性能验收仍待完成。已发布的 v2.3.0 请仍参照下文对应菜单及全屏选项。
+新版设置中心、手柄交互、自动全屏和图层查看已经进入开发分支，已在实机核验双宿主菜单、虚拟 XInput 手柄交互及游戏归还、实际原生／重建／光流图层和同条件 4K120 显示帧时间。实体手柄、人工视觉、部分送显路径及直接 UI GPU 计时仍待验。已发布的 v2.3.0 请仍参照下文对应菜单及全屏选项。
 
 <a id="zh-start"></a>
 ### 快速上手
