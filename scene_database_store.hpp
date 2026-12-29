@@ -1,11 +1,16 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <windows.h>
+#include <bcrypt.h>
+
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,6 +38,7 @@ inline Json Serialize(const Records& records) {
       row["api"] = API_NAMES.at(static_cast<size_t>(key.api));
       row["route"] = ROUTE_NAMES.at(static_cast<size_t>(key.route));
       row["layout"] = layout;
+      if (!local.calibrations.empty()) row["calibrations"] = local.calibrations;
       row["confidence"] = {{"score", score}, {"state", score >= DIRECT_SCORE ? "confirmed" : "learning"},
                            {"source", "local"}, {"layout", layout}, {"evidence_ids", local.evidence_ids},
                            {"last_verified_at", local.last_verified_at.empty() ? Json(nullptr) : Json(local.last_verified_at)},
@@ -70,6 +76,19 @@ inline bool RestoreRecords(const Json& data, Records* records) {
         if (!prefix || !Fingerprint(text.substr(prefix))) continue;
         session.id = text.substr(prefix);
         local.Apply(prefix == 6 ? Evidence::PROVEN : Evidence::CONTRADICTION, session);
+      }
+      // Missing or damaged public IDs do not affect the old learning record.
+      const auto events = row.find("calibrations");
+      if (events != row.end() && events->is_object()) {
+        for (const auto& id : local.evidence_ids) {
+          if (id == "located") continue;
+          const auto found = events->find(id);
+          if (found == events->end() || !found->is_string()) continue;
+          const auto& value = found->get_ref<const std::string&>();
+          if (value.size() == 32 && value.find_first_not_of("0123456789abcdef") == value.npos) {
+            local.calibrations.emplace(id, value);
+          }
+        }
       }
       if (!local.evidence_ids.empty()) (*records)[key].emplace(recipe, std::move(local));
     } catch (const Json::exception&) {
@@ -115,7 +134,17 @@ inline DWORD Merge(const std::filesystem::path& path, const Session& session, st
   if (!ReadRecords(path, &current, true)) return ERROR_INVALID_DATA;
   bool dirty = false;
   for (const auto& event : changed) {
-    dirty |= current[event.key][event.recipe].Apply(event.evidence, session);
+    auto& local = current[event.key][event.recipe];
+    if (!local.Apply(event.evidence, session)) continue;
+    dirty = true;
+    // The Bridge and Carrier can finish the same observation concurrently.
+    // Only the first accepted writer assigns it an anonymous ID, under lock.
+    if (event.evidence == Evidence::PROVEN || event.evidence == Evidence::CONTRADICTION) {
+      std::array<uint64_t, 2> nonce;
+      if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(nonce.data()), sizeof(nonce),
+                                          BCRYPT_USE_SYSTEM_PREFERRED_RNG))) return ERROR_GEN_FAILURE;
+      local.calibrations.emplace(local.evidence_ids.back(), Hex(nonce[0]) + Hex(nonce[1]));
+    }
   }
   if (!dirty) return ERROR_SUCCESS;
   const auto bytes = Serialize(current).dump();
@@ -124,29 +153,45 @@ inline DWORD Merge(const std::filesystem::path& path, const Session& session, st
   return internal::PublishFile(path, bytes, keep);
 }
 
-// Only locally verified acquisition methods can be proposed. The data repo
-// treats every submission as untrusted, with no inherited score or session ID.
+// The data repo reviews both proofs and contradictions, with no inherited
+// score, private launch key, or association between different fields.
 inline Json Proposals(const Catalog& catalog, Api api, Route route) {
   Json result = Json::array();
   if (catalog.game_id.empty()) return result;
+  const auto build = catalog.game_build.empty() ? Json(nullptr) : Json(catalog.game_build);
   for (const auto& [key, entry] : catalog.entries) {
     if (!entry.active || key.api != api || (key.route != route && !(route == Route::CARRIER && key.route == Route::BRIDGE))) continue;
     for (const auto& [recipe, local] : entry.learned) {
-      if (!local.proofs_since_conflict) continue;
+      if (!local.proofs_since_conflict
+          && (local.evidence_ids.empty() || !local.calibrations.contains(local.evidence_ids.back()))) continue;
       auto row = Describe(key, recipe);
       const auto layout = Hex(key.layout);
       const auto route_name = ROUTE_NAMES.at(static_cast<size_t>(key.route));
       const auto api_name = API_NAMES.at(static_cast<size_t>(api));
+      auto match = Json::object();
+      for (const auto& private_id : local.evidence_ids) {
+        const auto item = local.calibrations.find(private_id);
+        if (item == local.calibrations.end()) continue;
+        const auto& event_id = item->second;
+        const auto outcome = private_id.starts_with("proof-") ? "proof" : "conflict";
+        const auto payload = Json::array({"nr-calibration-v1", event_id, outcome, catalog.game_id, build,
+                                          api_name, route_name, layout, row.at("field"), key.method, key.format,
+                                          row.at("value"), row.at("words")});
+        const auto digest = profiles::internal::ManifestDigest(payload.dump());
+        if (digest.empty()) throw std::runtime_error("calibration digest failed");
+        match["calibrations"].push_back({{"event_id", event_id}, {"digest", digest},
+                                          {"field", row.at("field")}, {"outcome", outcome}});
+      }
       const auto id = "suggested-" + profiles::internal::ManifestDigest(
           catalog.game_id + "|" + catalog.game_build + "|" + api_name + "|" + route_name + "|" + layout + row.dump()).substr(0, 32);
       row["confidence"] = {{"score", 0}, {"state", "learning"}, {"source", "community"},
                            {"evidence_ids", Json::array()}, {"verified_sessions", 0}, {"layout", layout},
                            {"last_verified_at", nullptr}, {"contradictions", 0}};
       result.push_back({{"rule_id", id}, {"revision", 1}, {"game_id", catalog.game_id},
-                        {"game_build", catalog.game_build.empty() ? Json(nullptr) : Json(catalog.game_build)},
+                        {"game_build", build},
                         {"engine", catalog.engine.empty() ? "unknown" : catalog.engine},
                         {"api", api_name}, {"route", route_name},
-                        {"layout", layout}, {"match", Json::object()}, {"fields", Json::array({std::move(row)})},
+                        {"layout", layout}, {"match", std::move(match)}, {"fields", Json::array({std::move(row)})},
                         {"settings", Json::array()}, {"sources", Json::array()}, {"history", Json::array()}});
       if (result.size() == 64) return result;  // v1 proposal envelope
     }

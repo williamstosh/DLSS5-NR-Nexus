@@ -72,6 +72,28 @@ int main() {
     const auto updated = Json::parse(second);
     require(updated.at("rules") == sample.rules && updated["report"]["hardware"]["gpu"].is_null(),
             "include rules independently of hardware");
+    {
+      auto source = sample;
+      auto& rule = source.rules[0];
+      rule["route"] = "bridge";
+      rule["match"]["calibrations"] = Json::array({{
+          {"field", "motion"}, {"outcome", "proof"}, {"event_id", "0123456789abcdef0123456789abcdef"},
+          {"digest", "f2f9233d6a421f62a15ebe501ab8bf15304a962887dd935fa5a0b3e209d857ae"}}});
+      require(compatibility::Serialize(source, privacy).empty(), "native cannot attach a bridge rule");
+      source.route = "carrier";
+      const auto preview = compatibility::Serialize(source, privacy);
+      require(Json::parse(preview).at("rules") == source.rules, "carrier preserves its source route and calibration");
+      source.include_rules = false;
+      const auto omitted = compatibility::Serialize(source, privacy);
+      require(Json::parse(omitted).at("rules").empty() && omitted.find("event_id") == omitted.npos
+                  && compatibility::BuildDraft(source, privacy, preview).body.empty(), "deselected calibration omitted");
+      source.include_rules = true;
+      rule["api"] = "dx12";
+      require(compatibility::Serialize(source, privacy).empty(), "carrier source API must match");
+      rule["api"] = "dx11";
+      rule["game_build"] = "other-build";
+      require(compatibility::Serialize(source, privacy).empty(), "carrier source build must match");
+    }
     require(updated.at("report").at("resolution").at("render") == Json::array({1280, 720}), "actual sizes");
     const auto large = compatibility::BuildDraft(sample, privacy, second);
     require(large.fallback && large.url.size() <= report::issue::MAX_URL_BYTES

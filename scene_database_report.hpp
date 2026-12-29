@@ -119,9 +119,12 @@ inline std::string Serialize(const Report& input, const Redaction& redaction) {
   if (input.include_rules) {
     if (!input.rules.is_array() || input.rules.size() > 64) return {};
     for (const auto& rule : input.rules) {
-      for (const auto* key : {"game_id", "game_build", "api", "route"}) {
+      for (const auto* key : {"game_id", "game_build", "api"}) {
         if (!rule.contains(key) || rule[key] != report[key]) return {};
       }
+      // The Carrier can report a binding learned by its own Bridge source.
+      if (!rule.contains("route") || (rule["route"] != report["route"]
+          && !(input.route == "carrier" && rule["route"] == "bridge"))) return {};
     }
   }
   const Json envelope{{"schema_version", 1}, {"report", std::move(report)},

@@ -221,6 +221,104 @@ void Files(const fs::path& path) {
   Check(model::Merge(future, FIRST, first) == ERROR_INVALID_DATA && fs::file_size(future) == 20, "newer cache retained");
 }
 
+void Calibrations(const fs::path& path) {
+  const auto recipe = Read("plain/uv/x-/y-");
+  const auto load = [&]() {
+    model::Records records;
+    Check(model::ReadRecords(path, &records), "read persisted calibrations");
+    return records;
+  };
+  const auto export_rule = [&](model::Records records) {
+    model::Catalog book;
+    book.game_id = "the-forest";
+    book.Restore(std::move(records));
+    Check(model::Proposals(book, FIELD.api, FIELD.route).empty(), "inactive events are private");
+    book.Find(FIELD);
+    const auto rules = model::Proposals(book, FIELD.api, FIELD.route);
+    Check(rules.size() == 1 && rules.dump().find(FIRST.id) == std::string::npos
+              && rules.dump().find(SECOND.id) == std::string::npos, "no launch identifiers in proposals");
+    return rules[0];
+  };
+  const std::array proof{model::Event{FIELD, recipe, db::Evidence::PROVEN}};
+  const std::array conflict{model::Event{FIELD, recipe, db::Evidence::CONTRADICTION}};
+  const std::array located{model::Event{FIELD, recipe, db::Evidence::LOCATED}};
+  Check(!model::Merge(path, FIRST, located) && load().at(FIELD).at(recipe).calibrations.empty(), "location has no ID");
+  DWORD a = 1, b = 1;
+  std::thread source([&] { a = model::Merge(path, FIRST, proof); });
+  std::thread companion([&] { b = model::Merge(path, FIRST, proof); });
+  source.join();
+  companion.join();
+  Check(!a && !b, "concurrent proof writers");
+  auto saved = load();
+  const auto& ids = saved.at(FIELD).at(recipe).calibrations;
+  Check(ids.size() == 1 && ids.contains("proof-" + FIRST.id), "one committed public ID");
+  const auto first = export_rule(saved);
+  const auto event = first.at("match").at("calibrations").at(0);
+  Check(event.size() == 4 && event.at("event_id") == ids.begin()->second && event.at("outcome") == "proof"
+            && event.at("field") == "motion" && event.at("digest").get<std::string>().size() == 64,
+        "export only the bound public event");
+  Check(!model::Merge(path, FIRST, proof) && export_rule(load()) == first, "repeated export and merge retain identity");
+
+  // Same compact UTF-8 array as the data repository, including the null build.
+  auto sample = saved;
+  sample.at(FIELD).at(recipe).calibrations.begin()->second = "0123456789abcdef0123456789abcdef";
+  const auto python = export_rule(std::move(sample));
+  Check(python.at("match").at("calibrations").at(0).at("digest")
+            == "1b19e4ff1b98063561489a22be92324fb49ba0337f23f4ed6ee3474468d46177"
+            && python.at("rule_id") == first.at("rule_id"), "portable calibration digest, stable rule ID");
+
+  Check(!model::Merge(path, SECOND, proof), "second launch stores separate event");
+  const auto independent = export_rule(load()).at("match").at("calibrations");
+  Check(independent.size() == 2 && independent[0] == event && independent[1]["event_id"] != event["event_id"],
+        "independent proof retains its own ID");
+  Check(!model::Merge(path, SECOND, conflict) && !model::Merge(path, SECOND, proof), "same-launch dispute dominates");
+  const auto disputed = export_rule(load()).at("match").at("calibrations");
+  Check(disputed.size() == 2 && disputed[0] == event && disputed[1]["outcome"] == "conflict"
+            && disputed[1]["event_id"] != independent[1]["event_id"] && !model::Merge(path, SECOND, conflict)
+            && export_rule(load()).at("match").at("calibrations") == disputed, "one conflict replaces its own proof");
+
+  auto old = model::Serialize(saved);
+  auto& row = old["records"][0];
+  row.erase("calibrations");
+  std::ofstream(path, std::ios::binary) << old.dump();
+  Check(!model::Merge(path, FIRST, proof) && export_rule(load()).at("match").empty()
+            && load().at(FIELD).at(recipe).Score() == 88, "no invented event for a legacy proof");
+  Check(!model::Merge(path, SECOND, proof) && load().at(FIELD).at(recipe).calibrations.size() == 1
+            && load().at(FIELD).at(recipe).Score() == 96, "only genuine new evidence gets an ID");
+  row["calibrations"] = {{"located", "0123456789abcdef0123456789abcdef"},
+                          {"proof-" + FIRST.id, "BAD"}, {"proof-" + SECOND.id, "0123456789abcdef0123456789abcdef"}};
+  model::Records invalid;
+  Check(model::RestoreRecords(old, &invalid) && invalid.at(FIELD).at(recipe).calibrations.empty()
+            && invalid.at(FIELD).at(recipe).Score() == 88, "ignore malformed or unrelated calibration metadata");
+
+  auto bridge = FIELD;
+  bridge.route = db::Route::BRIDGE;
+  auto binding = recipe;
+  binding.count = 2;
+  binding.words[0] = 2;
+  binding.words[1] = 19;
+  const std::array disputed_binding{model::Event{bridge, binding, db::Evidence::CONTRADICTION}};
+  std::thread producer([&] { a = model::Merge(path, FIRST, disputed_binding); });
+  std::thread carrier([&] { b = model::Merge(path, FIRST, disputed_binding); });
+  producer.join();
+  carrier.join();
+  auto shared = load();
+  auto& bridge_ids = shared.at(bridge).at(binding).calibrations;
+  Check(!a && !b && bridge_ids.size() == 1 && bridge_ids.contains("conflict-" + FIRST.id),
+        "Bridge and Carrier share a single conflict event without a prior proof");
+  bridge_ids.begin()->second = "abcdef0123456789abcdef0123456789";
+  model::Catalog book;
+  book.game_id = "the-forest";
+  book.game_build = "1.2.3";
+  book.Restore(std::move(shared));
+  book.Find(bridge);
+  const auto from_source = model::Proposals(book, bridge.api, db::Route::BRIDGE);
+  Check(from_source == model::Proposals(book, bridge.api, db::Route::CARRIER)
+            && from_source.at(0).at("match").at("calibrations").at(0).at("digest")
+                == "a3b67af5633813885340d85c954a78e8f0add85a677d0cc6160ce99ddc62be34",
+        "conflict digest binds the source route, game build and recipe words");
+}
+
 template <typename CheckReady>
 void Await(CheckReady check, const char* what) {
   const auto start = GetTickCount64();
@@ -458,10 +556,32 @@ void Host(Json data, int stage, const fs::path& directory) {
   req.layout = db::Layout({FOREST, 4});
   const auto before = db::Lookup(req);
   Check(stage == 1 ? !before.Known() : stage == 2 ? before.Known() && !before.Direct() : before.Direct(), "restart state");
-  if (stage != 3) db::Record(req, Read("plain/pixels/x+/y-"), db::Evidence::PROVEN);
-  Check(db::Lookup(req).Direct() == (stage != 1), "in-session promotion");
-  Check(db::ExportRules().size() == 1, "selected local proposal");
   const auto file = db::host::IdentifyGame(GetModuleHandleW(nullptr), db::Route::NATIVE).learned;
+  if (stage != 3) {
+    fs::create_directories(file.parent_path());
+    renodx::addons::dlss5::presets::internal::Handle lock;
+    Check(!db::AcquireFileLock(file.native() + L".lock", lock), "hold proof writer");
+    db::Record(req, Read("plain/pixels/x+/y-"), db::Evidence::PROVEN);
+    const auto prior = db::ExportRules();
+    Check(stage == 1 ? prior.empty() : prior.at(0).at("match").at("calibrations").size() == 1,
+          "a pending proof cannot be submitted as an old eventless record");
+  }
+  Check(db::Lookup(req).Direct() == (stage != 1), "in-session promotion");
+  Json events;
+  Await([&] {
+    const auto rules = db::ExportRules();
+    if (rules.size() != 1 || !rules[0].at("match").contains("calibrations")) return false;
+    events = rules[0].at("match").at("calibrations");
+    return events.size() == (stage == 1 ? 1u : 2u);
+  }, "selected local proposal with committed calibrations");
+  Check(db::ExportRules().at(0).at("match").at("calibrations") == events, "stable repeated export");
+  const auto previous_export = directory / "last-export.json";
+  if (stage != 1) {
+    std::ifstream input(previous_export, std::ios::binary);
+    const auto previous = Json::parse(input);
+    Check(previous[0] == events[0] && (stage != 3 || previous == events), "preserved across separate game processes");
+  }
+  std::ofstream(previous_export, std::ios::binary) << events.dump();
   detach();
   Check(!db::Ready() && !db::Lookup(req).Known() && db::Snapshot().fields.empty(), "unloaded");
   Await([&] {
@@ -482,14 +602,21 @@ void Host(Json data, int stage, const fs::path& directory) {
       db::Record(req, before.recipe, db::Evidence::CONTRADICTION);
       detach();
       start();
-      Check(!db::Lookup(req).Direct(), "pending contradiction survives reload");
+      Check(!db::Lookup(req).Direct() && db::ExportRules().empty(), "pending correction cannot export a stale proof");
     }
     detach();
     Await([&] {
       model::Records records;
       return model::ReadRecords(file, &records) && records.size() == 1
-          && records.begin()->second.begin()->second.contradictions == 1;
+          && records.begin()->second.begin()->second.contradictions == 1
+          && records.begin()->second.begin()->second.calibrations.size() == 3;
     }, "pending contradiction saved once");
+    start();
+    db::Lookup(req);
+    const auto corrected = db::ExportRules().at(0).at("match").at("calibrations");
+    Check(corrected.size() == 3 && corrected[0] == events[0] && corrected[1] == events[1]
+              && corrected[2].at("outcome") == "conflict", "export actual conflict after pending write and reload");
+    detach();
   }
   for (unsigned i = 0; i < 4; ++i) {
     db::host::Start(GetModuleHandleW(nullptr), db::Route::BRIDGE);
@@ -514,6 +641,7 @@ int wmain(int argc, wchar_t** argv) {
       MultiLayout(data.document);
       Programs(data.document);
       Files(fs::current_path() / "multi" / "learned.json");
+      Calibrations(fs::current_path() / "multi" / "calibrations.json");
     }
     Host(data.document, stage, fs::current_path() / "local");
     std::puts("PASS scene database");

@@ -171,6 +171,8 @@ struct Session {
 
 struct Local {
   std::vector<std::string> evidence_ids;
+  // Only the local cache relates a private launch key to a public event.
+  std::map<std::string, std::string> calibrations;
   std::string last_verified_at;
   uint32_t verified_sessions = 0;
   uint32_t contradictions = 0;
@@ -202,7 +204,11 @@ struct Local {
       ++proofs_since_conflict;
       last_verified_at = (std::max)(last_verified_at, session.date);
     } else {
-      if (std::erase(evidence_ids, "proof-" + session.id)) --verified_sessions;
+      const auto superseded = "proof-" + session.id;
+      if (std::erase(evidence_ids, superseded)) {
+        calibrations.erase(superseded);
+        --verified_sessions;
+      }
       if (!verified_sessions) last_verified_at.clear();
       ++contradictions;
       proofs_since_conflict = 0;

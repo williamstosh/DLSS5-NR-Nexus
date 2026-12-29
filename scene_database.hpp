@@ -257,7 +257,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
         error = ERROR_WRITE_FAULT;
       }
       std::lock_guard lock(mutex_);
-      if (save_error_ != error) view_.reset();
+      if (!error || save_error_ != error) view_.reset();
       save_error_ = error;
       if (error) {
         pending_.insert(pending_.begin(), std::make_move_iterator(writing_.begin()), std::make_move_iterator(writing_.end()));
@@ -372,16 +372,31 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
 
   nlohmann::json Export() {
     catalog::Catalog copy;
+    std::filesystem::path file;
     Api api;
     {
       std::lock_guard lock(mutex_);
       api = active_api_;
+      file = game_.learned;
       copy.game_id = catalog_.game_id;
       copy.game_build = catalog_.game_build;
       copy.engine = catalog_.engine;
       for (const auto& [key, entry] : catalog_.entries) {
         if (entry.active && key.api == api && !entry.learned.empty()) copy.entries.emplace(key, entry);
       }
+    }
+    // The report worker snapshots the committed IDs, including a companion's
+    // corrections. Never add a new field or recipe to the active selection.
+    catalog::Records saved;
+    if (copy.entries.empty() || file.empty() || !catalog::ReadRecords(file, &saved)) return nlohmann::json::array();
+    for (auto& [key, entry] : copy.entries) {
+      auto& committed = saved[key];
+      std::erase_if(committed, [&](const auto& row) {
+        const auto selected = entry.learned.find(row.first);
+        // Do not revive a proof while this host is saving its correction.
+        return selected == entry.learned.end() || row.second.contradictions < selected->second.contradictions;
+      });
+      entry.learned = std::move(committed);
     }
     // JSON encoding and proposal IDs must never serialize a producer lookup.
     return catalog::Proposals(copy, api, route_);
