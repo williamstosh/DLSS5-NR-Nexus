@@ -38683,6 +38683,8 @@ struct MenuHostState {
   bool focused = false;
   unsigned resize_request = 0;
   uint32_t last_hdr_backend = static_cast<uint32_t>(hdr::Backend::RENOFX);
+  HWND hdr_probe_window = nullptr;
+  std::unique_ptr<hdr::BrightnessProbe> hdr_probe;
   const ImGuiIO* context = nullptr;
   std::array<float, ui::menu_navigation::kPageOrder.size()> scroll{};
   std::optional<int> scroll_page;
@@ -40642,7 +40644,8 @@ inline void DrawFullscreenMode(const ui::PanelText& text) {
   }
 }
 
-inline void DrawHdrOutput(const ui::PanelText& text, bool quick_only = false, const ui::OverviewFeature* overview = nullptr) {
+inline void DrawHdrOutput(const ui::PanelText& text, reshade::api::effect_runtime* runtime,
+                          bool quick_only = false, const ui::OverviewFeature* overview = nullptr) {
   using hdr::State;
   constexpr const char* tooltip = "Use one HDR converter. HAnS analyzes local highlights. TrueHDR requires an NVIDIA RTX GPU.";
   const auto remember_backend = [&] {
@@ -40668,7 +40671,34 @@ inline void DrawHdrOutput(const ui::PanelText& text, bool quick_only = false, co
     }
     return;
   }
-  const auto peak = hdr::ResolvePeak(status.display, requested);
+  auto display = status.display;
+  bool display_pending = false;
+  if (runtime && runtime->get_hwnd()) {
+    const auto window = static_cast<HWND>(runtime->get_hwnd());
+    const auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+    if (!display.monitor || display.monitor != reinterpret_cast<uintptr_t>(monitor)) {
+      // Native HDR and unwrapped outputs may have no converter object. Reuse
+      // the existing asynchronous output probe only while this UI is shown.
+      // The converter's own physical-output sample remains authoritative.
+      if (menu_host.hdr_probe_window != window) {
+        menu_host.hdr_probe.reset();
+        menu_host.hdr_probe_window = window;
+      }
+      if (!menu_host.hdr_probe && fg::PinRuntimeCallback()) {
+        menu_host.hdr_probe = std::make_unique<hdr::BrightnessProbe>(window, hdr::DisplayBrightness{});
+      }
+      if (menu_host.hdr_probe) {
+        const auto api = runtime->get_device() ? runtime->get_device()->get_api() : reshade::api::device_api::unknown;
+        const auto chain = (api == reshade::api::device_api::d3d11 || api == reshade::api::device_api::d3d12)
+            ? reinterpret_cast<IDXGISwapChain*>(runtime->get_native()) : nullptr;
+        display = menu_host.hdr_probe->Read(chain);
+        display_pending = !menu_host.hdr_probe->HasSample()
+            || (display.monitor && display.monitor != reinterpret_cast<uintptr_t>(monitor));
+        if (display_pending) display = {};
+      }
+    }
+  }
+  const auto peak = hdr::ResolvePeak(display, requested);
   {
     ImGui::PushID("##hdr_peak_source");
     constexpr const char* modes[] = {"Auto", "Custom"};
@@ -40688,7 +40718,11 @@ inline void DrawHdrOutput(const ui::PanelText& text, bool quick_only = false, co
   } else {
     const char* source = peak.source == hdr::PeakSource::DISPLAY ? "Windows"
                          : peak.source == hdr::PeakSource::RHI ? "RHI" : text.Tr("Default");
-    ImGui::TextWrapped("%s: %u nit · %s", text.Tr("Peak brightness (nits)"), peak.nits, source);
+    if (display_pending && peak.source == hdr::PeakSource::FALLBACK) {
+      ImGui::TextWrapped("%s: %s", text.Tr("Peak brightness (nits)"), text.Tr("Pending confirmation"));
+    } else {
+      ImGui::TextWrapped("%s: %u nit · %s", text.Tr("Peak brightness (nits)"), peak.nits, source);
+    }
   }
   SliderSetting(text, kSetHdrPaperWhite, "SDR white (nits)", 80.f, 400.f, "%.0f",
                 "Adjust the brightness of ordinary white surfaces.");
@@ -45976,7 +46010,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   DrawSceneDataSettings(text, runtime);
   DrawUnifiedDlssSr(text, runtime);
   DrawVideoSr(text, runtime);
-  DrawHdrOutput(text);
+  DrawHdrOutput(text, runtime);
   if (hdr::backend.load(std::memory_order_relaxed) == static_cast<uint32_t>(hdr::Backend::HANS)) {
     DrawHdrHansStrength(text);
   }
@@ -46253,7 +46287,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         hdr_detail = ui::Tr("Pending confirmation");
       }
       const ui::OverviewFeature hdr_feature{.icon = ui::MenuGlyph::HDR, .detail = std::move(hdr_detail)};
-      DrawHdrOutput(text, true, &hdr_feature);
+      DrawHdrOutput(text, runtime, true, &hdr_feature);
 
       const ui::OverviewFeature scene{.icon = ui::MenuGlyph::SCENE,
           .detail = snapshot.monitor.scene.empty() ? ui::Tr("Pending confirmation") : snapshot.monitor.scene};
@@ -46300,7 +46334,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
     } else {
       DrawFullscreenMode(text);
       DrawSceneDataSettings(text, runtime);
-      DrawHdrOutput(text);
+      DrawHdrOutput(text, runtime);
       if (hdr::backend.load(std::memory_order_relaxed) == static_cast<uint32_t>(hdr::Backend::HANS)) {
         DrawHdrHansStrength(text);
       }
