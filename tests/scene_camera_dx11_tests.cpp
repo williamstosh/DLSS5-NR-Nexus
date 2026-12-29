@@ -10,7 +10,9 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 
+#include "../bridge/scene_camera_vs.hpp"
 #include "../temporal/scene_camera_dx11.hpp"
 #include "../temporal/scene_constants_dx11.hpp"
 #include "scene_camera_fixture.hpp"
@@ -597,6 +599,135 @@ void CheckUnrealView() {
   Check(!observe(7).phase_known && !observe(8).phase_known, "UE5 cannot inherit the UE4 layout");
 }
 
+void CheckCameraRules() {
+  namespace db = renodx::addons::dlss5::scene_feed::database;
+  namespace vs = renodx::addons::dlss5::bridge::camera_vs;
+  struct Entry {
+    db::Reading reading;
+    uint64_t layout = 0;
+    unsigned queries = 0, located = 0, proven = 0, conflicts = 0;
+  };
+  static Entry camera, jitter, vertex, unreal, unreal_jitter;
+  const auto prior = db::exchange.exchange([](uint32_t, const db::Key* key, db::Evidence event,
+                                               const db::Recipe* recipe, db::Reading* out) noexcept {
+    const std::string_view name(key->method);
+    Entry* entry = nullptr;
+    if (name == "camera.pass") entry = &camera;
+    if (name == "jitter.pass") entry = &jitter;
+    if (name == "camera.vs") entry = &vertex;
+    if (name == "camera.unreal") entry = &unreal;
+    if (name == "jitter.unreal") entry = &unreal_jitter;
+    if (!entry) return;
+    if (event == db::Evidence::LOOKUP) {
+      ++entry->queries;
+      if (entry->layout == key->layout) *out = entry->reading;
+    } else if (event == db::Evidence::CONTRADICTION) {
+      ++entry->conflicts;
+    } else if (event == db::Evidence::LOCATED || event == db::Evidence::PROVEN) {
+      entry->layout = key->layout;
+      entry->reading.recipe = *recipe;
+      if (event == db::Evidence::PROVEN) ++entry->proven;
+      else ++entry->located;
+    }
+  });
+  Fixture cold;
+  Check(cold.Train().camera_pair && camera.located == 1 && jitter.located == 1 && camera.proven == 1
+            && jitter.proven == 1 && camera.queries == 2 && jitter.queries == 2, "natural pass learning");
+  camera.reading.state = jitter.reading.state = db::State::LEARNING;
+  Fixture learning;
+  for (uint32_t i = 0; i < 24; ++i) {
+    learning.Frame(i);
+    const auto e = learning.history.Observe(learning.pass, learning.resources);
+    Check(e.camera_pair == (i == 23), "remembered pairs use the existing short-window refind");
+  }
+  camera.reading.state = jitter.reading.state = db::State::CONFIRMED;
+  Fixture warm;
+  warm.pass.shader.generation = 333;
+  warm.pass.frame.epoch = 12;
+  for (uint32_t i = 50; i < 75; ++i) {
+    warm.Frame(i);
+    const auto e = warm.history.Observe(warm.pass, warm.resources);
+    Check(e.camera_pair == (i != 50) && e.phase_known == (i != 50), "confirmed pair still needs live adjacent images");
+    if (i != 50) Check(std::abs(e.jitter_x - DX[i % 8]) < 1.e-5f, "stale saved jitter");
+  }
+  Check(camera.queries == 5 && jitter.queries == 5 && camera.proven == 3 && jitter.proven == 3,
+        "stable pass queried or reported on every frame");
+  Fixture late;
+  const auto exchange = db::exchange.exchange(nullptr);
+  late.Frame(0);
+  late.history.Observe(late.pass, late.resources);
+  db::exchange.store(exchange);
+  late.Frame(1);
+  Check(late.history.Observe(late.pass, late.resources).camera_pair && camera.queries == 6 && jitter.queries == 6,
+        "late catalog ignored a stable pass layout");
+  warm.Frame(85);
+  Check(!warm.history.Observe(warm.pass, warm.resources).camera_pair && !camera.conflicts && !jitter.conflicts,
+        "a camera cut invalidated a layout");
+  warm.Frame(86);
+  warm.resources.view.fill(std::byte{});
+  const auto missing = warm.history.Observe(warm.pass, warm.resources);
+  Check(missing.phase_known && !missing.camera_pair && !camera.conflicts && missing.jitter_x == DX[86 % 8]
+            && missing.jitter_y == DY[86 % 8], "missing projection lost independent jitter or its orientation");
+  Fixture shifted;
+  for (uint32_t i = 0; i < 160; ++i) {
+    shifted.Frame(i);
+    auto* row = shifted.resources.globals.data();
+    std::memcpy(row + 8, row, 8);
+    std::memset(row, 0, 8);
+    const auto e = shifted.history.Observe(shifted.pass, shifted.resources);
+    if (i == 1) Check(e.camera_pair && !e.jitter.found, "a changed jitter pair disabled the confirmed projection");
+    if (i == 159) Check(e.camera_pair && e.phase_known && e.jitter.index == 2 && jitter.conflicts == 1
+                        && !camera.conflicts, "zeroes at the old offset hid the new jitter location");
+  }
+  jitter.reading.recipe.words[1] = 0;
+  Fixture moved;
+  for (uint32_t i = 0; i < 8; ++i) {
+    moved.Frame(i, true);
+    const auto e = moved.history.Observe(moved.pass, moved.resources);
+    if (i == 7) Check(e.camera_pair && camera.conflicts == 1 && jitter.conflicts == 1, "changed matrix order not rediscovered");
+  }
+  Fixture other(false);
+  other.Frame(0);
+  other.history.Observe(other.pass, other.resources);
+  other.Frame(1);
+  Check(!other.history.Observe(other.pass, other.resources).phase_known, "a pixel pass inherited a compute ABI");
+
+  CheckUnrealView();
+  Check(unreal.proven == 1 && unreal_jitter.proven == 1, "UE4 projection and jitter positions");
+  unreal.reading.state = unreal_jitter.reading.state = db::State::CONFIRMED;
+  CheckUnrealView();
+  Check(!unreal.conflicts && !unreal_jitter.conflicts, "a partial UE4 view caused a false contradiction");
+
+  constexpr uint32_t slot = 2;
+  const auto sample = [&](uint64_t handle, uint32_t start, uint32_t first, bool direct) {
+    vs::Observer observer;
+    const vs::api::resource cb{handle};
+    const vs::api::buffer_range range{cb, start, 256};
+    observer.Init(cb, {512, vs::api::memory_heap::gpu_only, vs::api::resource_usage::constant_buffer}, nullptr);
+    observer.Bind({.binding = slot, .count = 1, .type = vs::api::descriptor_type::constant_buffer, .descriptors = &range});
+    const auto hint = observer.Preferred(slot, {.count = 64, .bytes = 512, .bound = 64}, true);
+    Check((hint.slot == slot) == direct && (!direct || hint.offset == 8), "VS range-relative position");
+    std::array<float, 128> values{};
+    cold.Frame(7);
+    std::memcpy(values.data() + start / 4 + first, cold.resources.view.data(), 64);
+    for (unsigned i = 0; i < 2; ++i) {
+      observer.Update(cb, 0, sizeof(values), values.data());
+      vs::Tally tally{};
+      observer.Draw(tally, WIDTH, HEIGHT);
+      Check(observer.Pick(tally) && observer.Learned().offset == first, "VS matrix not recovered from current binding");
+    }
+  };
+  sample(0x1234, 0, 8, false);
+  Check(vertex.located == 1 && vertex.proven == 1, "VS learning receipts");
+  vertex.reading.state = db::State::CONFIRMED;
+  sample(0x4567, 256, 8, true);
+  sample(0x789a, 0, 16, true);
+  Check(vertex.conflicts == 1 && vertex.queries == 5, "VS changed position did not reopen discovery");
+  vertex.reading.recipe.words[1] = UINT32_MAX;
+  sample(0x9abc, 256, 16, false);
+  db::exchange.store(prior);
+}
+
 void CheckShortConstants() {
   internal::ConstantSlot<64> slot;
   internal::ConstantRange range{.bytes = 512, .offset = 256, .size = 16};
@@ -630,6 +761,7 @@ int main() {
     CheckPhaseOnly();
     CheckRefusals();
     CheckHistory();
+    CheckCameraRules();
     std::cout << "PASS DX11 temporal pass camera, jitter phase, history and conflicting views (CPU)\n";
 #if defined(NR_NEXUS_DEV_CONTROL)
     std::cout << "PASS scene-camera-dx11 dev=1\n";

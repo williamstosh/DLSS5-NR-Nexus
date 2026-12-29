@@ -63,6 +63,8 @@ class Looks11 {
   CameraOwners11 schedule_;
   CameraReply11 reply_;
   Observer::Source source_;
+  Observer::Layout submitted_;
+  uint32_t submitted_floats_ = 0;
   uint32_t epoch_ = 0;
   bool sealed_ = true, searched_ = false, waiting_ = false;
 
@@ -120,13 +122,29 @@ class Looks11 {
 
   // Several clear-time snapshots can precede Present. Settle only the
   // final selection, once the prior pose has had its normal chance to map.
-  void Advance() noexcept {
+  void Advance(const Observer& observer) noexcept {
 #if defined(NR_NEXUS_DEV_CONTROL)
     const bool alone = schedule_.owners.Alone();
 #endif
     if (searched_) {
-      if (waiting_) reply_.Apply(schedule_, source_);
-      else schedule_.Frame(source_);
+      if (waiting_) {
+        const auto found = reply_.Apply(schedule_, source_);
+        if (found.has_value()) {
+          const Tally::Run run{.bytes = source_.bytes, .bound = submitted_floats_};
+          if (*found) {
+            observer.Located(submitted_, run, true);
+          } else {
+            // This frame had no usable pose. Reopen layout discovery
+            // without declaring a missing camera to be a contradiction.
+            known_ = {};
+            if (auto* item = observer.Position(submitted_.slot, run)) {
+              item->retry = true;
+            }
+          }
+        }
+      } else {
+        schedule_.Frame(source_);
+      }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     Trace(alone);
@@ -204,7 +222,7 @@ class Looks11 {
     return true;
   }
 
-  void Record(ID3D11DeviceContext* context, uint32_t index, Tally::Run run) noexcept {
+  void Record(ID3D11DeviceContext* context, const Observer& observer, uint32_t index, Tally::Run run) noexcept {
     if (pending_ || (known_.slot != kSlots && known_.slot != index)) return;
     // As in ReadSceneCamera's lookedFrame, count an actual search even
     // when a later split or discard prevents Finish. A sparse turn can
@@ -247,13 +265,21 @@ class Looks11 {
     uint32_t first = run.first;
     uint32_t count = (std::min)(run.count, ::scene_feed::ConstantCopies::kMostFloats);
     ID3D11Buffer* target = nullptr;
-    if (known_.slot == index) {
-      const auto needed = policy::CameraFloats(known_.form);
-      if (known_.offset > count || needed > count - known_.offset || !Prepare(context, needed)) return;
-      first += known_.offset;
+    auto layout = known_;
+    if (layout.bytes && (layout.bytes != run.bytes || layout.bound != run.bound)) layout = {};
+    if (layout.slot == kSlots) {
+      const auto hint = observer.Preferred(index, run, true);
+      if (hint.slot == index && hint.offset + policy::CameraFloats(hint.form) <= count
+          && Prepare(context, policy::CameraFloats(hint.form))) {
+        layout = hint;
+      }
+    }
+    if (layout.slot == index) {
+      const auto needed = policy::CameraFloats(layout.form);
+      if (layout.offset > count || needed > count - layout.offset || !Prepare(context, needed)) return;
+      first += layout.offset;
       count = needed;
       target = constants_.Get();
-      drawn_ = true;
     } else {
       if (!look.staging || look.bytes != count * 4) {
         ComPtr<ID3D11Device> device;
@@ -266,6 +292,8 @@ class Looks11 {
       }
       target = look.staging.Get();
     }
+    known_ = layout;
+    drawn_ = known_.slot == index;
     look.run = run;
     ComPtr<ID3D11Predicate> predicate;
     BOOL expected = FALSE;
@@ -313,14 +341,14 @@ class Looks11 {
       searched_ = false;
       Begin();
     }
-    if (sealed_) Advance();
+    if (sealed_) Advance(observer);
     if (observer.NeedBindings()) ReadBindings(context, observer);
     if (!tally.width) {
       Learn(context, observer);
       Begin();
     }
     observer.Draw(tally, width, height, [&](uint32_t slot, const Tally::Run& run) {
-      Record(context, slot, run);
+      Record(context, observer, slot, run);
     });
   }
 
@@ -347,6 +375,8 @@ class Looks11 {
     if (drawn_ && known_.slot < kSlots) {
       const auto& run = looks_[known_.slot].run;
       source_ = {static_cast<uintptr_t>(run.resource), run.bytes};
+      submitted_ = known_;
+      submitted_floats_ = run.bound;
       waiting_ = true;
       reply_.Issue();
       Sample11 sample{constants_, width, height, known_.form, known_.columns, reply_};

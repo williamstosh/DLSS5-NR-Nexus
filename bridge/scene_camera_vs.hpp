@@ -15,11 +15,13 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
 
+#include "../temporal/scene_rule_position.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/constant_copies.h"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 #include "scene_camera.hpp"
@@ -27,6 +29,7 @@
 namespace renodx::addons::dlss5::bridge::camera_vs {
 namespace api = reshade::api;
 namespace policy = ::scene_feed::live_policy;
+namespace db = renodx::addons::dlss5::scene_feed::database;
 
 // Adapted from MFG Unlocker 1.8.2 ReadSceneCamera/ChooseCamera (Michael
 // Robles, MIT). Only CPU uploads are readable here. Count actual VS bindings
@@ -39,6 +42,7 @@ struct Tally {
     uint32_t relative = 0;  // CPU readable start relative to the original VS binding.
     uint32_t bytes = 0;  // Allocation size, independent of a D3D11.1 binding's range.
     bool mapped = false;
+    uint32_t bound = 0;  // Whole VS binding, in floats, including any unreadable prefix.
   };
   struct Slot {
     Run current, longest;
@@ -79,7 +83,13 @@ class Observer {
     std::unique_ptr<float[]> values;
   };
   struct Store {
+    struct Slot {
+      db::Position<4> location;
+      uint32_t bytes = 0, bound = 0;
+      bool retry = false;
+    };
     std::array<Retained, kSlots> retained;
+    std::array<Slot, kSlots> locations;
     ::scene_feed::ConstantCopies copies;
     std::unordered_map<uint64_t, Buffer> buffers;
     uint64_t invalid_through = 0, revision = 0;
@@ -345,7 +355,7 @@ class Observer {
       if (b.written <= store_->invalid_through || b.first >= s.end || b.end <= s.first) {
         if constexpr (!std::is_same_v<Missing, std::nullptr_t>) {
           missing(static_cast<uint32_t>(i), Tally::Run{s.resource, b.revision, s.first, s.end - s.first, 1, 0,
-                                                       b.bytes, b.mapped_write});
+                                                       b.bytes, b.mapped_write, s.end - s.first});
         }
         continue;
       }
@@ -361,7 +371,8 @@ class Observer {
       if (run.written != b.written || run.first != first - b.first || run.count != end - first
           || run.relative != first - s.first) {
         if (run.draws > slot.longest.draws) slot.longest = run;
-        run = {s.resource, b.written, first - b.first, end - first, 0, first - s.first};
+        run = {s.resource, b.written, first - b.first, end - first, 0, first - s.first,
+               b.bytes, b.mapped_write, s.end - s.first};
         s.buffer->drawn_slots |= 1u << i;
       }
       ++run.draws;
@@ -377,12 +388,47 @@ class Observer {
     uint32_t slot = kSlots, offset = 0;
     policy::CameraForm form = policy::CameraForm::eProduct;
     bool columns = false;
+    // Only a catalog hint is scoped to the original binding shape.
+    uint32_t bytes = 0, bound = 0;
   };
 
   struct Source {
     uintptr_t buffer = 0;
     uint32_t bytes = 0;
   };
+
+  // Binding-relative offsets survive a new allocation or a rotating ring
+  // buffer. The allocation address is only used by the live owner policy.
+  Store::Slot* Position(uint32_t slot, const Tally::Run& run) const noexcept {
+    if (!store_ || !db::Ready() || !run.bytes || !run.bound || slot >= kSlots) return nullptr;
+    auto& item = store_->locations[slot];
+    if (item.bytes != run.bytes || item.bound != run.bound) {
+      item.bytes = run.bytes;
+      item.bound = run.bound;
+      item.retry = false;
+      item.location.Select({.field = db::Field::CAMERA, .layout = db::Layout({slot, run.bytes, run.bound}),
+                            .method = "camera.vs"});
+    }
+    return &item;
+  }
+
+  Layout Preferred(uint32_t slot, const Tally::Run& run, bool direct) const noexcept {
+    const auto* item = Position(slot, run);
+    if (!item || item->retry || !item->location.Known() || (direct && !item->location.Direct())) return {};
+    const auto& [index, offset, form, columns] = item->location.words;
+    if (index != slot || offset % 4 || form > static_cast<uint32_t>(policy::CameraForm::eProjectionView) || columns > 1
+        || offset < run.relative || offset - run.relative > run.count) return {};
+    const auto kind = static_cast<policy::CameraForm>(form);
+    if (policy::CameraFloats(kind) > run.count - (offset - run.relative)) return {};
+    return {slot, offset - run.relative, kind, columns != 0, run.bytes, run.bound};
+  }
+
+  void Located(const Layout& view, const Tally::Run& run, bool verified) const noexcept {
+    if (auto* item = Position(view.slot, run)) {
+      item->retry = false;
+      item->location.Observe({view.slot, view.offset, static_cast<uint32_t>(view.form), view.columns}, verified);
+    }
+  }
 
   Source Selected() const noexcept {
     if (!store_ || !known_.resource) return {};
@@ -425,6 +471,7 @@ class Observer {
         known_.camera = next;
         known_.resource = run.resource;
         known_.relative = run.relative;
+        Located(Learned(), run, true);
 #if defined(NR_NEXUS_DEV_CONTROL)
         tally.evidence.from_saved = &run == &store_->retained[known_.slot].run;
         tally.evidence.slot = known_.slot;
@@ -436,8 +483,9 @@ class Observer {
     }
     struct Seen {
       policy::SceneCamera camera;
-      uint32_t slot, count, draws, relative;
-      uint64_t resource;
+      uint32_t slot;
+      Tally::Run run;
+      bool preferred;
     };
     std::array<Seen, kSlots * 4> seen;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -448,9 +496,23 @@ class Observer {
       visit(slot, [&](const Tally::Run& run, const float* values) {
         const auto before = n;
         policy::SceneCamera cameras[4];
-        const auto found = policy::FindSceneCameras(values, run.count, tally.width, tally.height, cameras, 4);
+        uint32_t found = 0;
+        const auto preferred = Preferred(slot, run, false);
+        if (preferred.slot == slot && store_->locations[slot].location.Direct()) {
+          cameras[0] = policy::SceneCameraAt(values, run.count, preferred.offset, preferred.columns,
+                                             tally.width, tally.height, preferred.form);
+          if (cameras[0].found && !cameras[0].turnOnly && policy::SquarePixels(cameras[0])) {
+            found = 1;
+          }
+        }
+        if (!found) {
+          found = policy::FindSceneCameras(values, run.count, tally.width, tally.height, cameras, 4);
+        }
         for (uint32_t i = 0; i < found; ++i) {
-          if (!cameras[i].turnOnly) seen[n++] = {cameras[i], slot, run.count, run.draws, run.relative, run.resource};
+          if (cameras[i].turnOnly) continue;
+          const bool match = preferred.slot == slot && preferred.offset == cameras[i].offset
+                             && preferred.columns == cameras[i].columns && preferred.form == cameras[i].form;
+          seen[n++] = {cameras[i], slot, run, match};
         }
         if (n == before) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -461,12 +523,16 @@ class Observer {
     }
     const int choice = policy::ChooseSceneCamera(n, policy::SquarePixels(held),
         [&](uint32_t i) -> const auto& { return seen[i].camera; },
-        [&](uint32_t i) { return seen[i].draws; },
-        [&](uint32_t i) { return held.found && known_.slot == seen[i].slot && held.offset == seen[i].camera.offset
-                               && held.columns == seen[i].camera.columns && held.form == seen[i].camera.form; });
+        [&](uint32_t i) { return seen[i].run.draws; },
+        [&](uint32_t i) {
+          return held.found ? known_.slot == seen[i].slot && held.offset == seen[i].camera.offset
+                                  && held.columns == seen[i].camera.columns && held.form == seen[i].camera.form
+                            : seen[i].preferred;
+        });
     if (choice < 0) return {};
     const auto& pick = seen[static_cast<uint32_t>(choice)];
-    known_ = {pick.slot, pick.count, tally.width, tally.height, pick.relative, pick.camera, pick.resource};
+    known_ = {pick.slot, pick.run.count, tally.width, tally.height, pick.run.relative, pick.camera, pick.run.resource};
+    Located(Learned(), pick.run, false);
 #if defined(NR_NEXUS_DEV_CONTROL)
     tally.evidence.from_saved = (from_saved & (1u << pick.slot)) != 0;
     tally.evidence.slot = pick.slot;
@@ -535,11 +601,13 @@ struct CameraReply11 {
     result->compare_exchange_strong(expected, ticket + (found ? 1 : 2), std::memory_order_relaxed);
   }
 
-  void Apply(CameraOwners11& schedule, Observer::Source source) const noexcept {
-    if (!result) return;
+  std::optional<bool> Apply(CameraOwners11& schedule, Observer::Source source) const noexcept {
+    if (!result) return {};
     const auto answer = result->load(std::memory_order_relaxed);
-    if (answer == ticket + 1) schedule.Frame(source);
-    if (answer == ticket + 2) schedule.Frame({});
+    if (answer != ticket + 1 && answer != ticket + 2) return {};
+    const bool found = answer == ticket + 1;
+    schedule.Frame(found ? source : Observer::Source{});
+    return found;
   }
 };
 

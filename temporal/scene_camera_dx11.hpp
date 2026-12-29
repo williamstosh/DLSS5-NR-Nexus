@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
+#include "scene_rule_position.hpp"
 #include "scene_dunia_dx11.hpp"
 #include "scene_engine_runtime.hpp"
 #include "scene_inputs_dx11.hpp"
@@ -52,6 +53,7 @@ class SceneCameraHistory {
   using Camera = ::scene_feed::live_policy::SceneCamera;
   using Jitter = ::scene_feed::live_policy::GameJitterFind;
   static constexpr uint32_t FRAMES = 160;
+  static constexpr float TOLERANCE = 0.01f;  // float32 projection precision in render pixels
   static constexpr uint32_t GLOBALS = sizeof(Resources::globals) / sizeof(float);
   static constexpr uint32_t STRIDE = GLOBALS + sizeof(Resources::view) / sizeof(float);
   static_assert(GLOBALS % 4 == 0 && STRIDE % 4 == 0);
@@ -75,6 +77,12 @@ class SceneCameraHistory {
   std::unique_ptr<float[]> rows_;
   uint32_t next_ = 0, count_ = 0;
   Jitter jitter_, remembered_;
+  database::Position<6> phase_position_;
+  database::Position<4> projection_position_;
+  database::Position<1> unreal_phase_;
+  database::Position<2> unreal_camera_;
+  bool direct_phase_ = false;
+  std::array<bool, 2> negative_{};
   ::scene_feed::live_policy::UnrealView unreal_;
   ::scene_feed::respawn_policy::Pass respawn_;
   internal::DuniaPhase dunia_;
@@ -128,6 +136,19 @@ class SceneCameraHistory {
 
   void Learn(const float* row) noexcept {
     namespace policy = ::scene_feed::live_policy;
+    if (direct_phase_) {
+      const auto* pair = row + remembered_.index;
+      // A confirmed reader has both current CPU values. It never predicts
+      // a missing phase from the sequence observed in an earlier session.
+      if (std::abs(pair[0] * remembered_.scaleX) <= .6f && std::abs(pair[1] * remembered_.scaleY) <= .6f) {
+        if (count_ >= 2) {
+          jitter_ = remembered_;
+        }
+        return;
+      }
+      direct_phase_ = false;
+      jitter_ = {};
+    }
     if (jitter_.found) {
       const auto* prior = Before(jitter_.period);
       const uint32_t i = jitter_.index;
@@ -152,10 +173,13 @@ class SceneCameraHistory {
     // The b0/b1 boundary is register aligned. The upstream finder excludes
     // pairs spanning registers and compares delayed copies across both slots.
     jitter_ = policy::FindGameJitter(rows_.get(), count_, STRIDE, STRIDE, route_.width, route_.height);
+    const bool unreal = route_.family == MotionFamily::eUnreal || route_.family == MotionFamily::eUnreal4
+                        || route_.family == MotionFamily::eUnreal5;
+    negative_ = {!unreal, !unreal};
     if (!jitter_.found) next_ = count_ = 0;
   }
 
-  bool MatchPeriod(uint32_t base, uint32_t floats, const Camera& current, Camera* previous) const noexcept {
+  bool MatchPeriod(uint32_t base, uint32_t floats, const Camera& current, Camera* previous) noexcept {
     namespace policy = ::scene_feed::live_policy;
     const uint32_t start = base + current.offset;
     if (current.turnOnly || !policy::SquarePixels(current)
@@ -171,14 +195,15 @@ class SceneCameraHistory {
       if (back == 1) *previous = camera;
       const float dx = row[jitter_.index] * jitter_.scaleX;
       const float dy = row[jitter_.index + 1] * jitter_.scaleY;
-      constexpr float TOLERANCE = 0.01f;  // float32 projection precision in render pixels
       x &= std::abs(dx - camera.jitterX) <= TOLERANCE;
       minus_x &= std::abs(dx + camera.jitterX) <= TOLERANCE;
       y &= std::abs(dy - camera.jitterY) <= TOLERANCE;
       minus_y &= std::abs(dy + camera.jitterY) <= TOLERANCE;
       if ((!x && !minus_x) || (!y && !minus_y)) return false;
     }
-    return x != minus_x && y != minus_y;
+    if (x == minus_x || y == minus_y) return false;
+    negative_ = {minus_x, minus_y};
+    return true;
   }
 
   // MFG Unlocker ReadView: ViewToClip minus ViewToClipNoAA supplies the
@@ -192,9 +217,31 @@ class SceneCameraHistory {
     policy::SceneRegion region;
     if (!policy::UnrealViewRegion(values, route_.view.floats, route_.width, route_.height, region)
         || region.part || region.x || region.y) return false;
-    const auto view = policy::ReadUnrealView(values, route_.view.floats, route_.width, route_.height, prior);
+    auto location = prior;
+    const auto rows = route_.view.floats / 4;
+    if (!location.found && (unreal_phase_.Known() || unreal_camera_.Known())) {
+      const auto projection = (unreal_phase_.Known() ? unreal_phase_.words[0] : unreal_camera_.words[0]);
+      if (rows >= 8 && projection <= rows - 8) {
+        location.found = location.withoutOffset = true;
+        location.projection = static_cast<int>(projection);
+        const auto& [origin, jitter] = unreal_camera_.words;
+        if (unreal_camera_.Known() && origin == projection && jitter >= projection + 12 && jitter < rows) {
+          location.jitterRow = static_cast<int>(jitter);
+        }
+      }
+    }
+    auto view = policy::ReadUnrealView(values, route_.view.floats, route_.width, route_.height, location);
+    if (location.found && (!view.found || (location.jitterRow >= 0 && view.jitterRow < 0))) {
+      view = policy::ReadUnrealView(values, route_.view.floats, route_.width, route_.height);
+    }
     if (!view.found || !view.withoutOffset) return false;
     unreal_ = view;
+    if (!prior.found) {
+      unreal_phase_.Observe({static_cast<uint32_t>(view.projection)}, false);
+      if (view.cameraKnown) {
+        unreal_camera_.Observe({static_cast<uint32_t>(view.projection), static_cast<uint32_t>(view.jitterRow)}, false);
+      }
+    }
     if (!result->continuous || !prior.found) return true;
     if (view.projection != prior.projection || (prior.jitterRow >= 0 && view.jitterRow != prior.jitterRow)
         || (view.jitterRow >= 0 && (!policy::SameBits(values[4 * view.jitterRow + 2], prior.clipX)
@@ -203,6 +250,7 @@ class SceneCameraHistory {
       return true;
     }
     result->phase_known = true;
+    unreal_phase_.Observe({static_cast<uint32_t>(view.projection)}, true);
     result->jitter_x = view.pixelsX;
     result->jitter_y = view.pixelsY;
     result->previous_jitter_x = prior.pixelsX;
@@ -215,6 +263,7 @@ class SceneCameraHistory {
       result->clip_to_previous_full[4 * (i % 4) + i / 4] = double(matrix[i]) / matrix[15];
     }
     result->camera_pair = true;
+    unreal_camera_.Observe({static_cast<uint32_t>(view.projection), static_cast<uint32_t>(view.jitterRow)}, true);
     // ReadUnrealView matched both projections. The normalized depth
     // consumer uses near-one D and the camera without raster displacement.
     const auto* projection = policy::UnrealMatrix(values, route_.view.floats, view.projection + 4);
@@ -235,24 +284,58 @@ class SceneCameraHistory {
   // already checked the repeating sequence on the actual adjacent rows.
   // Generic engines sample at location minus offset. Unreal stores the
   // raster displacement. The producer applies the row-orientation flip.
-  void ReadPhase(SceneCameraEvidence* result) const noexcept {
-    const bool unreal = route_.family == MotionFamily::eUnreal || route_.family == MotionFamily::eUnreal4
-                        || route_.family == MotionFamily::eUnreal5;
-    const float sign = (unreal ? 1.f : -1.f);
+  void ReadPhase(SceneCameraEvidence* result) noexcept {
     const auto read = [&](uint32_t back, float& x, float& y) {
       const auto* pair = Before(back) + jitter_.index;
-      x = sign * pair[0] * jitter_.scaleX;
-      y = sign * pair[1] * jitter_.scaleY;
+      x = (negative_[0] ? -1.f : 1.f) * pair[0] * jitter_.scaleX;
+      y = (negative_[1] ? -1.f : 1.f) * pair[1] * jitter_.scaleY;
       return std::abs(x) < 1.f && std::abs(y) < 1.f;
     };
     result->phase_known = read(0, result->jitter_x, result->jitter_y)
                           && read(1, result->previous_jitter_x, result->previous_jitter_y);
   }
 
-  void Resolve(SceneCameraEvidence* result, bool direction_known) const noexcept {
+  void Resolve(SceneCameraEvidence* result, bool direction_known) noexcept {
     namespace policy = ::scene_feed::live_policy;
     Camera current, previous;
-    bool saw_projection = false;
+    uint32_t slot = 0;
+    bool phase = jitter_.found;
+    if (projection_position_.Known() && count_ >= 2) {
+      const auto& [binding, offset, form, columns] = projection_position_.words;
+      const auto floats = (binding == 0 ? route_.globals.floats : route_.view.floats);
+      const auto base = (binding == 0 ? 0u : GLOBALS);
+      if (binding < 2 && form <= static_cast<uint32_t>(policy::CameraForm::eProjectionView)
+          && columns <= 1 && offset < floats && !(offset % 4)) {
+        const auto kind = static_cast<policy::CameraForm>(form);
+        const auto at = [&](uint32_t back) {
+          return policy::SceneCameraAt(Before(back) + base, floats, offset, columns != 0,
+                                       route_.width, route_.height, kind);
+        };
+        const auto candidate = at(0);
+        if (candidate.found && !candidate.turnOnly && policy::SquarePixels(candidate)) {
+          if (projection_position_.Direct()) {
+            previous = at(1);
+            if (previous.found && !previous.turnOnly && policy::SquarePixels(previous)) {
+              current = candidate;
+              if (jitter_.found && !direct_phase_) {
+                Camera adjacent;
+                phase = count_ >= jitter_.period && MatchPeriod(base, floats, candidate, &adjacent);
+              }
+            }
+          } else if (jitter_.found && count_ >= jitter_.period && MatchPeriod(base, floats, candidate, &previous)) {
+            current = candidate;
+          }
+        }
+        slot = binding;
+      }
+    }
+    if (!current.found && (!jitter_.found || count_ < jitter_.period)) {
+      if (jitter_.found) {
+        ReadPhase(result);
+      }
+      return;
+    }
+    bool saw_projection = current.found;
     const auto inspect = [&](uint32_t base, uint32_t floats) {
       Camera candidates[4];
       const auto count = policy::FindSceneCameras(Before(0) + base, floats, route_.width, route_.height,
@@ -267,10 +350,11 @@ class SceneCameraHistory {
                               || !policy::SameSceneCamera(previous, prior))) return false;
         current = candidates[i];
         previous = prior;
+        slot = (base == 0 ? 0u : 1u);
       }
       return true;
     };
-    const bool unambiguous = inspect(0, route_.globals.floats) && inspect(GLOBALS, route_.view.floats);
+    const bool unambiguous = current.found || (inspect(0, route_.globals.floats) && inspect(GLOBALS, route_.view.floats));
     if (!saw_projection) {
       ReadPhase(result);
       return;
@@ -280,17 +364,34 @@ class SceneCameraHistory {
       if (route_.globals.floats && route_.view.floats) result->image_history = false;
       return;
     }
-    result->phase_known = true;
-    result->jitter_x = current.jitterX;
-    result->jitter_y = current.jitterY;
-    result->previous_jitter_x = previous.jitterX;
-    result->previous_jitter_y = previous.jitterY;
+    if (phase && direct_phase_) {
+      // The two live readers can disagree even when an old offset still
+      // contains plausible numbers. Keep the camera and reopen only phase.
+      ReadPhase(result);
+      if (!result->phase_known || std::abs(result->jitter_x - current.jitterX) > TOLERANCE
+          || std::abs(result->jitter_y - current.jitterY) > TOLERANCE
+          || std::abs(result->previous_jitter_x - previous.jitterX) > TOLERANCE
+          || std::abs(result->previous_jitter_y - previous.jitterY) > TOLERANCE) {
+        direct_phase_ = phase = result->phase_known = false;
+        result->jitter = jitter_ = {};
+      }
+    }
+    if (phase) {
+      result->phase_known = true;
+      result->jitter_x = current.jitterX;
+      result->jitter_y = current.jitterY;
+      result->previous_jitter_x = previous.jitterX;
+      result->previous_jitter_y = previous.jitterY;
+    }
     double inverse[16];
     if (!direction_known || !policy::CameraClipToPrevClip(previous, current, result->clip_to_previous.data())
         || !policy::Invert4(current.viewProjection, inverse)) return;
     auto& full = result->clip_to_previous_full;
     policy::Multiply4(previous.viewProjection, inverse, full.data());
     result->camera_pair = full[15] > 1.e-9 && std::ranges::all_of(full, [](double v) { return std::isfinite(v); });
+    if (result->camera_pair) {
+      projection_position_.Observe({slot, current.offset, static_cast<uint32_t>(current.form), current.columns}, true);
+    }
   }
 
  public:
@@ -359,6 +460,7 @@ class SceneCameraHistory {
       unreal_ = {};
       respawn_ = {};
       jitter_ = remembered_ = {};
+      direct_phase_ = false;
       count_ = next_ = 0;
     }
     sequence_ = frame.sequence;
@@ -383,6 +485,35 @@ class SceneCameraHistory {
       respawn_ = offset;
       return result;
     }
+    if (database::Ready() && (!result.continuous || !phase_position_.key.method)) {
+      // Describe.shape contains the binding/format relationships only.
+      // Shader generation, frame sequence and resource identities are local.
+      const auto layout = database::Layout({graph.layout, shader.crc32, shader.size, pass.compute,
+          shader.globals_registers, shader.view_registers, static_cast<uint32_t>(frame.family)});
+      phase_position_.Select({.api = database::Api::DX11, .field = database::Field::JITTER,
+                              .layout = layout, .method = "jitter.pass"});
+      projection_position_.Select({.api = database::Api::DX11, .field = database::Field::CAMERA,
+                                   .layout = layout, .method = "camera.pass"});
+      if (frame.family == MotionFamily::eUnreal4) {
+        unreal_phase_.Select({.api = database::Api::DX11, .field = database::Field::JITTER,
+                              .layout = layout, .method = "jitter.unreal"});
+        unreal_camera_.Select({.api = database::Api::DX11, .field = database::Field::CAMERA,
+                               .layout = layout, .method = "camera.unreal"});
+      }
+      if (phase_position_.Known()) {
+        const auto& [slot, index, period, unit, invert_x, invert_y] = phase_position_.words;
+        const auto floats = (slot == 0 ? route.globals.floats : route.view.floats);
+        if (slot < 2 && index < floats && index + 1 < floats && index % 4 != 3 && invert_x <= 1 && invert_y <= 1
+            && period >= ::scene_feed::live_policy::kMinGameJitterPeriod && period <= FRAMES / 2 && unit <= 2) {
+          const float scale = (unit == 2 ? .5f : 1.f);
+          remembered_ = {.found = true, .index = (slot ? GLOBALS + index : index), .period = period,
+                         .scaleX = (unit ? route.width * scale : 1.f), .scaleY = (unit ? route.height * scale : 1.f),
+                         .unit = (unit == 0 ? "pixels" : (unit == 1 ? "uv" : "clip"))};
+          direct_phase_ = phase_position_.Direct();
+          negative_ = {invert_x != 0, invert_y != 0};
+        }
+      }
+    }
     if (!rows_) rows_.reset(new (std::nothrow) float[FRAMES * STRIDE]);
     if (!rows_) return invalid();
     auto* row = rows_.get() + next_ * STRIDE;
@@ -399,6 +530,7 @@ class SceneCameraHistory {
     const auto reversed = graph.reversed ? graph.reversed : attachment_reversed;
     if (ReadUnreal(row + GLOBALS, &result, reversed)) {
       jitter_ = remembered_ = {};
+      direct_phase_ = false;
       return result;
     }
     // A changed typed layout cannot seed the generic periodicity check.
@@ -408,7 +540,19 @@ class SceneCameraHistory {
     }
     Learn(row);
     result.jitter = jitter_;
-    if (jitter_.found) Resolve(&result, reversed.has_value());
+    if (jitter_.found || projection_position_.Direct()) {
+      Resolve(&result, reversed.has_value());
+    }
+    if (jitter_.found && phase_position_.key.method) {
+      const auto index = jitter_.index;
+      const auto unit = (std::strcmp(jitter_.unit, "pixels") == 0 ? 0u : (std::strcmp(jitter_.unit, "uv") == 0 ? 1u : 2u));
+      phase_position_.Observe({index >= GLOBALS, (index >= GLOBALS ? index - GLOBALS : index), jitter_.period,
+                               unit, negative_[0], negative_[1]}, result.phase_known);
+      if (!direct_phase_ && result.phase_known && phase_position_.Direct()) {
+        remembered_ = jitter_;
+        direct_phase_ = true;
+      }
+    }
     EnginePhase(context, pass, resources, result);
     return result;
   }
