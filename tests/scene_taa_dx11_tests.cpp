@@ -1784,6 +1784,21 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
       const auto native_pair = draw(++n, false, true);
       Check(native_pair && !native_pair->jitter_known && scene::Snapshot().commits == before + 1,
             "phase-free motion and real depth reach an actual temporal mock SR dispatch without declared jitter");
+      auto camera = *native_pair;
+      const auto depth = camera.depth;
+      camera.motion.Reset();
+      camera.coverage.Reset();
+      auto prior = *native_pair;
+      --prior.frame.sequence;
+      scene::internal::CompleteCurrentGuides(camera, prior);
+      Check(!camera.motion, "do not borrow a different application frame");
+      scene::internal::CompleteCurrentGuides(camera, *native_pair);
+      Check(camera.motion == native_pair->motion && camera.coverage == native_pair->coverage
+                && camera.depth == depth && !camera.jitter_known,
+            "camera receives the actual current normalized M and mask without replacing its own D or inventing phase");
+      camera.depth.Reset();
+      scene::internal::CompleteCurrentGuides(camera, *native_pair);
+      Check(camera.depth == depth, "the other producer can independently complete D");
       takeover = force_no_camera = false;
       render_width = saved_width;
       render_height = saved_height;

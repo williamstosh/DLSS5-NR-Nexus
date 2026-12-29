@@ -75,6 +75,25 @@ struct Counts {
 
 namespace internal {
 
+// Both producers describe the same current application frame in normalized
+// scene coordinates. Fill only missing planes; a camera color does not
+// acquire the earlier pass's raster offset or exposure by sharing its M/D.
+inline void CompleteCurrentGuides(ue4::Fields& fields, const ue4::Fields& other) noexcept {
+  if (!fields.frame.sequence || fields.frame.sequence != other.frame.sequence || fields.frame.epoch != other.frame.epoch
+      || fields.width != other.width || fields.height != other.height
+      || fields.frame.width != other.frame.width || fields.frame.height != other.frame.height) return;
+  if (!fields.motion && other.motion) {
+    fields.motion = other.motion;
+    fields.coverage = other.coverage;
+    fields.discovered_motion = other.discovered_motion;
+  }
+  if (!fields.depth && other.depth) {
+    fields.depth = other.depth;
+    fields.depth_id = other.depth_id;
+  }
+  fields.game_reset |= other.game_reset;
+}
+
 struct Stream {
   ue4::Decoder decoder;
   std::unique_ptr<feed::MotionAudit> audit;
@@ -114,6 +133,7 @@ struct Window {
   int64_t started_ns = 0, upstream_ns = 0;
   bool blocked = false, needs_fields = false, needs_motion = false, preparing = false;
   bool seen = false, camera_seen = false, camera_selected = false;
+  bool temporal_qualified = false, camera_qualified = false;
   DispatchFnDx11 dispatch = nullptr;
   RetireFn retire = nullptr;
   Stream* stream = nullptr;
@@ -177,6 +197,7 @@ inline void Reset() noexcept {
     released.reset(std::exchange(window.stream, nullptr));
     released_camera.reset(std::exchange(window.camera_stream, nullptr));
     window.seen = window.camera_seen = window.camera_selected = false;
+    window.temporal_qualified = window.camera_qualified = false;
   }
 }
 
@@ -245,6 +266,7 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
   window.sequence = sequence + 1;
   window.epoch = epoch;
   window.seen = window.camera_seen = window.camera_selected = false;
+  window.temporal_qualified = window.camera_qualified = false;
   window.dispatch = (requested ? dispatch : nullptr);
   window.retire = (requested ? retire : nullptr);
 }
@@ -349,6 +371,8 @@ inline DisplayStatus QualifyDisplay(ID3D11DeviceContext* context, uint64_t seque
   };
   const bool temporal = qualify(window.stream, window.seen, retired_audit, retired_fields);
   const bool camera = qualify(window.camera_stream, window.camera_seen, retired_camera_audit, retired_camera_fields);
+  window.temporal_qualified = temporal;
+  window.camera_qualified = camera;
   if (!temporal && retired_audit && !camera) window.counts.audit_active = false;
   const auto fields = [](const internal::Stream* stream) {
     return stream ? int(bool(stream->fields.motion)) + int(bool(stream->fields.depth)) : 0;
@@ -687,7 +711,15 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
   if (continuous) {
     *continuous = window.Selected()->continuous;
   }
-  return window.Selected()->fields;
+  auto fields = window.Selected()->fields;
+  const auto* other = window.camera_selected ? window.stream : window.camera_stream;
+  const bool qualified = window.camera_selected ? window.temporal_qualified : window.camera_qualified;
+  if (qualified && other) {
+    const bool had_motion = !!fields.motion;
+    internal::CompleteCurrentGuides(fields, other->fields);
+    if (continuous && !had_motion && fields.motion) *continuous = other->continuous;
+  }
+  return fields;
 }
 
 // Only this receipt confirms the GPU-selected writer. Read() reports direct
@@ -888,6 +920,17 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   if (use_audit && !stream->audit) return false;
   if (scale) {
     if (!ScaleFields(context, pass, *stream, fields)) return false;
+    // The game's earlier recognized TAA may already have saved normalized
+    // M or D on this same immediate context. AfterEverything is a new
+    // color producer, not a reason to rediscover those current planes.
+    if (camera_route) {
+      std::shared_lock lock(window.mutex);
+      if (window.generation == generation && window.Current() && window.stream) {
+        internal::CompleteCurrentGuides(fields, window.stream->fields);
+      }
+      stream->continuous = !!fields.motion;
+      reset_picture = fields.game_reset;
+    }
   } else if (use_audit) {
     auto& audit = *stream->audit;
     feed::AuditedMotion candidate;
