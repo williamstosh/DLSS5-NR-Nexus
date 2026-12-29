@@ -864,14 +864,19 @@ inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, co
   const float gap = ImGui::GetStyle().ItemSpacing.x;
   const std::string monitor_label = std::string(Tr("Monitor"))
       + (available >= font * 42.f && !monitor_hotkey.empty() ? " · " + monitor_hotkey : "");
-  const float action_width = (std::min)(available, ImGui::CalcTextSize(monitor_label.c_str()).x
+  // Classic's compact status card must keep its fixed height as runtime
+  // warnings appear and disappear. Give the separate warning action a place
+  // in the existing heading row, without turning the monitor into a warning.
+  const std::string warning_label=warning_count?"! "+std::to_string(warning_count):"";
+  const float warning_width=warning_count?(std::min)(available*.32f,
+      ImGui::CalcTextSize(warning_label.c_str()).x+ImGui::GetStyle().FramePadding.x*2.f):0.f;
+  const float warning_space=warning_width>0.f?warning_width+gap:0.f;
+  const float action_width = (std::min)((std::max)(1.f,available-warning_space), ImGui::CalcTextSize(monitor_label.c_str()).x
       + ImGui::GetStyle().FramePadding.x * 2.f);
-  const float title_width = (std::max)(1.f, available - action_width - gap);
+  const float title_width = (std::max)(1.f, available - action_width - gap - warning_space);
   const float heading_height = ImGui::GetFrameHeight();
-  const auto warning_size=warning_count?SummaryWarningButtonSize(warning_count,available):ImVec2{};
   const float height = ImGui::GetStyle().WindowPadding.y * 2.f + heading_height + ImGui::GetStyle().ItemSpacing.y
-      + ImGui::GetTextLineHeightWithSpacing() * PlanSummaryMetrics(available).lines
-      + (warning_size.y>0.f?warning_size.y+ImGui::GetStyle().ItemSpacing.y:0.f);
+      + ImGui::GetTextLineHeightWithSpacing() * PlanSummaryMetrics(available).lines;
   char title[256];
   FormatCardTitle(title, sizeof(title), card);
   const char* short_title = title;
@@ -903,13 +908,19 @@ inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, co
     controller::Track("status_details");
     ItemTooltip("%s%s%s\n%s", Tr("Runtime monitor"), monitor_hotkey.empty() ? "" : " · ", monitor_hotkey.c_str(),
         Tr("Open the movable runtime monitor. Diagnostics remain available separately."));
+    if(warning_width>0.f){
+      ImGui::SetCursorPos(ImVec2(heading_at.x+available-action_width-warning_space,heading_at.y));
+      {
+        StyleScope tone;
+        tone.Color(ImGuiCol_Text,CurrentTheme().warn);
+        const bool clicked=ImGui::Button((warning_label+"###status_warnings").c_str(),ImVec2(warning_width,0.f));
+        controller::Track("status_warnings");
+        if(open_diagnostics)*open_diagnostics=clicked;
+      }
+      ItemTooltip("%s",SummaryWarningsLabel(warning_count).c_str());
+    }
     ImGui::SetCursorPos(ImVec2(heading_at.x, heading_at.y + heading_height + ImGui::GetStyle().ItemSpacing.y));
     DrawStatusMetrics(fields, ImGui::GetContentRegionAvail().x);
-    if(warning_size.y>0.f){
-      ImGui::SetCursorPosX(heading_at.x+available-warning_size.x);
-      const bool clicked=SummaryWarningButton(warning_count,warning_size);
-      if(open_diagnostics)*open_diagnostics=clicked;
-    }
   }
   ImGui::EndChild();
   return details;
