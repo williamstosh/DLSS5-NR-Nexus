@@ -3342,14 +3342,37 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
     extra->hudless_requested = true;
     nothing_over = extra->NothingOver();
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool layer_submitted = false;
+  const auto trace_layer = [&] {
+    if (carrier || !temporal_backend::xefg_stage_timing::Enabled()) return;
+    const auto* const probe = layer_submitted ? layers->detector.get() : nullptr;
+    const auto* const held = copy ? copy->image.Get() : nullptr;
+    TraceLoggingWrite(temporal_backend::xefg_stage_timing::Provider(), "SceneLayerDx12Take", TraceLoggingLevel(5),
+        TraceLoggingUInt64(epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
+        TraceLoggingUInt64(buffer, "ApplicationColor"), TraceLoggingUInt32(color->GetDesc().Format, "ColorFormat"),
+        TraceLoggingUInt32(static_cast<UINT>(layers->origin), "Origin"), TraceLoggingBool(nothing_over, "Quiet"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(held), "Candidate"),
+        TraceLoggingUInt32(held ? copy->image->GetDesc().Format : DXGI_FORMAT_UNKNOWN, "CandidateFormat"),
+        TraceLoggingBool(layer_submitted, "Submitted"), TraceLoggingString(probe ? probe->Reason() : "", "Reason"),
+        TraceLoggingBool(probe && probe->Spread(), "Spread"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(layers->images.hudless.texture.Get()), "Handoff"));
+  };
+#endif
   if (!copy && (!extra || !extra->hudless)) {
     if (nothing_over) layers->Quiet(epoch, sequence);
     if (layers->detector && layers->work.fence) layers->detector->Retire(layers->work.fence->GetCompletedValue(), sequence);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    trace_layer();
+#endif
     return;
   }
   queue->flush_immediate_command_list();
   fg::xefg::WithOrdinaryPresentCommit(owner->second.event_access, [&] {
     if (!layers->Record(commands, color, copy, epoch, sequence, extra ? extra->hudless : nullptr)) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    layer_submitted = true;
+#endif
     if (extra) {
       // Record submitted the read even if it could not signal its tail.
       // Let the same slot recovery cover that case, including training frames.
@@ -3361,6 +3384,9 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
     }
     return true;
   });
+#if defined(NR_NEXUS_DEV_CONTROL)
+  trace_layer();
+#endif
 }
 
 inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,

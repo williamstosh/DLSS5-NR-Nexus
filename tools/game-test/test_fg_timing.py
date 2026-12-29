@@ -294,13 +294,15 @@ class VfgTimingTests(unittest.TestCase):
         xml += xml_event(timing.VFG_PROVIDER, 12, 105, "StandaloneVfgSdkRun", fields)
         xml += xml_event(timing.VFG_PROVIDER, 12, 106, "SceneConsumer", dict(Consumer='sr', Sequence=7))
         xml += xml_event(timing.VFG_PROVIDER, 12, 106, "SceneLayerDx11Take", dict(ApplicationColor=41, FirstTarget=42))
+        xml += xml_event(timing.VFG_PROVIDER, 12, 106, "SceneLayerDx12Take", dict(Sequence=7, Origin=4, Candidate=43, Handoff=44))
         xml += xml_event(timing.VFG_PROVIDER, 12, 107, "SceneLayerStagedProbe", dict(Sequence=7, Reason="quiet"))
         xml += xml_event(timing.VFG_PROVIDER, 13, 107, "SceneConsumer", dict(Consumer='nr', Sequence=7)) + '</Events>'
         trace = timing.read_vfg_trace(StringIO(xml), 12)
         self.assertFalse(trace['scene_events'])
-        receipt, take, probe = timing.read_vfg_trace(StringIO(xml), 12, include_scene=True)['scene_events']
+        receipt, take, take12, probe = timing.read_vfg_trace(StringIO(xml), 12, include_scene=True)['scene_events']
         self.assertEqual(receipt['fields'], dict(Consumer='sr', Sequence='7'))
         self.assertEqual(take['fields'], dict(ApplicationColor='41', FirstTarget='42'))
+        self.assertEqual(take12['fields'], dict(Sequence='7', Origin='4', Candidate='43', Handoff='44'))
         self.assertEqual(probe['fields'], dict(Sequence='7', Reason='quiet'))
         self.assertTrue(trace["valid"])
         run, = timing.reduce_vfg_timeline(trace)["sdk_runs"]
