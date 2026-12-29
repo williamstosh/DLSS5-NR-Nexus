@@ -141,9 +141,12 @@ inline DWORD Merge(const std::filesystem::path& path, const Session& session, st
     // Only the first accepted writer assigns it an anonymous ID, under lock.
     if (event.evidence == Evidence::PROVEN || event.evidence == Evidence::CONTRADICTION) {
       std::array<uint64_t, 2> nonce;
-      if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(nonce.data()), sizeof(nonce),
-                                          BCRYPT_USE_SYSTEM_PREFERRED_RNG))) return ERROR_GEN_FAILURE;
-      local.calibrations.emplace(local.evidence_ids.back(), Hex(nonce[0]) + Hex(nonce[1]));
+      // An unavailable nonce leaves the private observation in its legacy
+      // form. A retry of the same observation must never backfill an ID.
+      if (BCRYPT_SUCCESS(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(nonce.data()), sizeof(nonce),
+                                         BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+        local.calibrations.emplace(local.evidence_ids.back(), Hex(nonce[0]) + Hex(nonce[1]));
+      }
     }
   }
   if (!dirty) return ERROR_SUCCESS;

@@ -1,5 +1,6 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include <windows.h>
+#include <bcrypt.h>
 #include <d3dcompiler.h>
 
 #include <algorithm>
@@ -15,7 +16,21 @@
 #include <thread>
 #include <vector>
 
+namespace {
+thread_local bool fail_next_calibration_id = false;
+
+NTSTATUS WINAPI FixtureRandom(BCRYPT_ALG_HANDLE provider, PUCHAR data, ULONG size, ULONG flags) {
+  if (fail_next_calibration_id && size == 16) {
+    fail_next_calibration_id = false;
+    return -1;
+  }
+  return BCryptGenRandom(provider, data, size, flags);
+}
+}  // namespace
+
+#define BCryptGenRandom FixtureRandom
 #include "scene_database.hpp"
+#undef BCryptGenRandom
 #include "temporal/scene_constants_dx11.hpp"
 #include "temporal/scene_graph_dx11.hpp"
 #include "temporal/scene_taa_dx12.hpp"
@@ -285,6 +300,9 @@ void Calibrations(const fs::path& path) {
             && load().at(FIELD).at(recipe).Score() == 88, "no invented event for a legacy proof");
   Check(!model::Merge(path, SECOND, proof) && load().at(FIELD).at(recipe).calibrations.size() == 1
             && load().at(FIELD).at(recipe).Score() == 96, "only genuine new evidence gets an ID");
+  const auto mixed = export_rule(load()).at("match").at("calibrations");
+  Check(mixed.size() == 1 && mixed[0].at("event_id") == load().at(FIELD).at(recipe).calibrations.at("proof-" + SECOND.id),
+        "a legacy proof and a new event export only the new calibration");
   row["calibrations"] = {{"located", "0123456789abcdef0123456789abcdef"},
                           {"proof-" + FIRST.id, "BAD"}, {"proof-" + SECOND.id, "0123456789abcdef0123456789abcdef"}};
   model::Records invalid;
@@ -317,6 +335,36 @@ void Calibrations(const fs::path& path) {
             && from_source.at(0).at("match").at("calibrations").at(0).at("digest")
                 == "a3b67af5633813885340d85c954a78e8f0add85a677d0cc6160ce99ddc62be34",
         "conflict digest binds the source route, game build and recipe words");
+
+  auto sink = bridge;
+  sink.route = db::Route::CARRIER;
+  const std::array batch{conflict.front(), model::Event{bridge, recipe, db::Evidence::PROVEN},
+                         model::Event{sink, recipe, db::Evidence::PROVEN}};
+  fail_next_calibration_id = true;
+  Check(!model::Merge(path, SECOND, batch) && !fail_next_calibration_id,
+        "optional random ID failure cannot block a correction or the rest of the batch");
+  Check(!model::Merge(path, SECOND, batch), "retry without manufacturing a missing ID");
+  auto recovered = load();
+  const auto& corrected = recovered.at(FIELD).at(recipe);
+  Check(corrected.contradictions == 1 && !corrected.Score() && corrected.verified_sessions == 1
+            && corrected.calibrations.empty() && corrected.evidence_ids.back() == "conflict-" + SECOND.id,
+        "the disputed proof is removed even when the correction has no public ID");
+  const auto& producer_ids = recovered.at(bridge).at(recipe).calibrations;
+  const auto& receiver_ids = recovered.at(sink).at(recipe).calibrations;
+  Check(producer_ids.size() == 1 && receiver_ids.size() == 1 && producer_ids != receiver_ids,
+        "an independent Carrier observation never inherits the source event ID");
+  book.Restore(std::move(recovered));
+  book.Find(FIELD);
+  book.Find(sink);
+  Check(model::Proposals(book, FIELD.api, FIELD.route).empty()
+            && model::Proposals(book, bridge.api, db::Route::BRIDGE).size() == 2
+            && model::Proposals(book, sink.api, db::Route::CARRIER).size() == 3,
+        "unnumbered conflict cannot revive an earlier proof or hide independent observations");
+  const model::Session later{"bc588ef0bf2d4208", "2026-12-23"};
+  fail_next_calibration_id = true;
+  Check(!model::Merge(path, later, proof) && !fail_next_calibration_id && !model::Merge(path, later, proof)
+            && load().at(FIELD).at(recipe).Score() == 88 && export_rule(load()).at("match").empty(),
+        "an unnumbered later proof keeps the private result and the legacy proposal on replay");
 }
 
 template <typename CheckReady>
