@@ -510,7 +510,7 @@ namespace NexusSetup
             Directory.CreateDirectory(Path.Combine(root, "parts"));
             Directory.CreateDirectory(Path.Combine(root, "observations"));
             File.WriteAllText(Path.Combine(root, "parts", id + ".json"), NnmDatabase.Canonical(record) + "\n", NnmDatabase.Utf8);
-            File.WriteAllText(Path.Combine(root, "observations", new string(game == "first-game" ? 'a' : 'b', 64) + ".json"),
+            File.WriteAllText(Path.Combine(root, "observations", fragment.Str("object_digest") + ".json"),
                 NnmDatabase.Canonical(index) + "\n", NnmDatabase.Utf8);
         }
 
@@ -564,18 +564,8 @@ namespace NexusSetup
             var body = new StackPanel();
             dialog.Content = body;
             manager.AddContribution(dialog, body, store, wire => {
-                var batch = NnmDatabase.ParseObject(NnmDatabase.Utf8.GetBytes("{\"schema_version\":1,\"batch\":" + wire + "}"),
-                    512 * 1024).Obj("batch");
-                var rows = batch.Rows("records").Select(r => (object)new Dictionary<string,object> {
-                    { "record_id", r.Str("record_id") }, { "digest", r.Str("digest") }, { "status", "accepted" }
-                }).ToArray();
-                var receipt = new Dictionary<string,object> {
-                    { "intake_schema", 1 }, { "dataset", "scene-feed" }, { "batch_id", batch.Str("batch_id") },
-                    { "digest", batch.Str("digest") }, { "receipt_id", Guid.NewGuid().ToString("N") },
-                    { "status", "received" }, { "records", rows }
-                };
                 System.Threading.Interlocked.Increment(ref calls);
-                return new CommunityResponse { Code = 200, Body = NnmDatabase.Canonical(receipt) + "\n" };
+                return AcceptSyntheticBatch(wire);
             });
             var previousContext = System.Threading.SynchronizationContext.Current;
             System.Threading.SynchronizationContext.SetSynchronizationContext(new FixtureContext());
@@ -600,6 +590,110 @@ namespace NexusSetup
                     "one actual WPF command receives both games through the shared queue");
                 Check(!submit.IsEnabled, "no duplicate send of already received results");
             } finally { System.Threading.SynchronizationContext.SetSynchronizationContext(previousContext); dialog.Close(); manager.Close(); }
+        }
+
+
+        static CommunityResponse AcceptSyntheticBatch(string wire)
+        {
+            var batch = NnmDatabase.ParseObject(NnmDatabase.Utf8.GetBytes("{\"schema_version\":1,\"batch\":" + wire + "}"),
+                512 * 1024).Obj("batch");
+            var rows = batch.Rows("records").Select(r => (object)new Dictionary<string,object> {
+                { "record_id", r.Str("record_id") }, { "digest", r.Str("digest") }, { "status", "accepted" }
+            }).ToArray();
+            var receipt = new Dictionary<string,object> {
+                { "intake_schema", 1 }, { "dataset", "scene-feed" }, { "batch_id", batch.Str("batch_id") },
+                { "digest", batch.Str("digest") }, { "receipt_id", Guid.NewGuid().ToString("N") },
+                { "status", "received" }, { "records", rows }
+            };
+            return new CommunityResponse { Code = 200, Body = NnmDatabase.Canonical(receipt) + "\n" };
+        }
+
+        static void CommunityStates(string root)
+        {
+            var languageField = typeof(NnmWindow).GetField("lang", BindingFlags.Instance | BindingFlags.NonPublic);
+            var manager = new NnmWindow(root, root, null, false, root, null);
+            var language = (NnmLanguage)languageField.GetValue(manager);
+            var previous = System.Threading.SynchronizationContext.Current;
+            System.Threading.SynchronizationContext.SetSynchronizationContext(new FixtureContext());
+            try {
+                // No Show or input desktop: measure the production WPF tree
+                // at a narrow usable width in every supported language.
+                foreach (var locale in NnmLanguage.Codes) {
+                    language.Set(locale);
+                    var narrowDialog = new Window();
+                    var narrowBody = new StackPanel();
+                    narrowDialog.Content = narrowBody;
+                    manager.AddContribution(narrowDialog, narrowBody, new NnmCommunity(Path.Combine(root, "community-narrow")));
+                    narrowBody.Measure(new Size(310, Double.PositiveInfinity));
+                    narrowBody.Arrange(new Rect(0, 0, 310, narrowBody.DesiredSize.Height));
+                    var send = ControlOf<Button>(narrowBody, "SendAnonymousGameResults");
+                    var details = ControlOf<Expander>(narrowBody, "ContributionDetails");
+                    Check(narrowBody.DesiredSize.Width <= 310 && send.DesiredSize.Width <= 310 &&
+                        AutomationProperties.GetName(send) == language.T("Send anonymous game results") &&
+                        AutomationProperties.GetName(details) == language.T("Contribution details"), "narrow contribution controls " + locale);
+                    narrowDialog.Close();
+                }
+
+                var empty = new NnmCommunity(Path.Combine(root, "community-empty"));
+                var dialog = new Window();
+                var body = new StackPanel();
+                dialog.Content = body;
+                manager.AddContribution(dialog, body, empty);
+                dialog.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent, dialog));
+                var status = ControlOf<TextBlock>(body, "CommunityStatus");
+                var submit = ControlOf<Button>(body, "SendAnonymousGameResults");
+                AwaitUi(() => status.Text == language.T("No new results to contribute."));
+                Check(!submit.IsEnabled, "empty contribution is explained and cannot issue a request");
+                dialog.Close();
+
+                var offlinePath = Path.Combine(root, "community-offline");
+                WriteContributionSummary(offlinePath, "first-game", "dx11", "native");
+                var offline = new NnmCommunity(offlinePath);
+                dialog = new Window();
+                body = new StackPanel();
+                dialog.Content = body;
+                manager.AddContribution(dialog, body, offline);
+                dialog.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent, dialog));
+                status = ControlOf<TextBlock>(body, "CommunityStatus");
+                submit = ControlOf<Button>(body, "SendAnonymousGameResults");
+                AwaitUi(() => submit.IsEnabled);
+                submit.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, submit));
+                AwaitUi(() => status.Text == language.T("Saved locally. Online intake is not configured."));
+                var cancel = ControlOf<Button>(body, "CancelCommunityUpload");
+                var export = ControlOf<Button>(body, "ExportCommunityResults");
+                Check(offline.Preview().Pending == 1 && offline.Preview().Received == 0 && export.IsEnabled && cancel.IsEnabled,
+                    "unconfigured service leaves authorized results local and permits export or cancellation");
+                cancel.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, cancel));
+                AwaitUi(() => status.Text == language.T("Upload cancelled. Unreceived results are kept locally."));
+                Check(offline.Preview().State == "cancelled" && offline.Preview().Pending == 1 && export.IsEnabled,
+                    "actual cancellation keeps unreceived data available for manual export");
+                dialog.Close();
+
+                var partialPath = Path.Combine(root, "community-partial");
+                for (int i = 0; i < 17; ++i)
+                    WriteContributionSummary(partialPath, i < 8 ? "first-game" : "second-game", "dx11", "native");
+                var partial = new NnmCommunity(partialPath);
+                int calls = 0;
+                dialog = new Window();
+                body = new StackPanel();
+                dialog.Content = body;
+                manager.AddContribution(dialog, body, partial, wire =>
+                    System.Threading.Interlocked.Increment(ref calls) == 1 ? AcceptSyntheticBatch(wire) : new CommunityResponse { Code = 409 });
+                dialog.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent, dialog));
+                status = ControlOf<TextBlock>(body, "CommunityStatus");
+                submit = ControlOf<Button>(body, "SendAnonymousGameResults");
+                AwaitUi(() => submit.IsEnabled);
+                submit.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, submit));
+                AwaitUi(() => status.Text == language.T("Some results are still pending. You can retry or export them."));
+                var retry = ControlOf<Button>(body, "RetryCommunityResults");
+                var result = partial.Preview();
+                Check(calls == 2 && result.Received == 16 && result.Pending == 1 && retry.IsEnabled,
+                    "partial batch failure shows pending without erasing valid receipts");
+                dialog.Close();
+            } finally {
+                System.Threading.SynchronizationContext.SetSynchronizationContext(previous);
+                manager.Close();
+            }
         }
 
         [STAThread]
@@ -631,6 +725,7 @@ namespace NexusSetup
                 Reports(args[0]);
                 Locales(args[0]);
                 CommunityUi(args[0]);
+                CommunityStates(args[0]);
                 Console.WriteLine("TOTAL " + count);
                 return 0;
             } catch (Exception ex) { Console.WriteLine(ex); return 1; }
