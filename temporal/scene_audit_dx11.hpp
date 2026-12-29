@@ -264,7 +264,7 @@ class MotionAudit {
       // The depth-only dispatch has no velocity input. Use its float4
       // SRV for the packed scene and its decode row for the projection.
       if (multisampled || !image.depth_from_w[1]) return false;
-      cb.truth[0] = (image.encoding == DepthEncoding::LINEAR_W ? 1u : 2u);
+      cb.truth[0] = static_cast<UINT>(image.encoding);
       cb.decode[0] = image.depth_from_w[0];
       cb.decode[1] = image.depth_from_w[1];
     }

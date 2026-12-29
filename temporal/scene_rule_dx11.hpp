@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
 #include "scene_inputs_dx11.hpp"
@@ -37,7 +38,7 @@ struct ProgramRoles {
   database::RuleUse motion_rule, depth_rule;
 #endif
 
-  static ProgramRoles Read(Pass* pass) noexcept {
+  static ProgramRoles Read(Pass* pass, std::shared_ptr<const database::program::Bindings>* projection = nullptr) noexcept {
     const auto program = database::program::Read(pass->shader.program);
     if (!program) return {};
     using enum database::Field;
@@ -78,6 +79,14 @@ struct ProgramRoles {
       const auto& value = binding.value;
       if ((value == "srv" || value == "srv.x") && input.kind == Kind::DEPTH) {
         (binding.Direct() ? roles.depth : roles.hint_depth) = index;
+      } else if (binding.Direct() && value == "srv.x.linear" && LinearViewDepthFormat(input.format)) {
+        input.depth_encoding = DepthEncoding::LINEAR_X;
+        roles.depth = index;
+        const auto& camera = program->Get(CAMERA);
+        if (projection && camera.Direct() && camera.method == "shader.cbv"
+            && ((camera.value == "vp-prev" && camera.count == 3) || (camera.value == "vp" && camera.count == 2))) {
+          *projection = program;
+        }
       } else if (binding.Direct() && input.format == DXGI_FORMAT_R16G16B16A16_FLOAT
                  && (value == "srv.w.linear" || value == "srv.w.signed-square")) {
         input.depth_encoding = (value == "srv.w.linear" ? DepthEncoding::LINEAR_W : DepthEncoding::SIGNED_SQUARE_W);

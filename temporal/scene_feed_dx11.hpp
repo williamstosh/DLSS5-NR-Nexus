@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <utility>
@@ -199,8 +200,17 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
     if (surface.kind == Kind::DEPTH) ++pass.depths;
     if (surface.kind == Kind::MOTION) ++pass.motions;
   }
+  bool read_projection = false;
   if (window.tracing) {
-    discovery::Record(context, &pass, reader, &resources);
+    std::shared_ptr<const database::program::Bindings> projection;
+    const auto roles = discovery::ProgramRoles::Read(&pass, &projection);
+    // The graph must associate a linearized plane with this draw's VP,
+    // before accepting the depth. The observer reuses the same CB ranges.
+    if (projection && discovery::window.watch_depth.load(std::memory_order_relaxed)) {
+      constants.Read(context, &resources, compute, &pass, std::move(projection));
+      read_projection = true;
+    }
+    discovery::Record(context, &pass, reader, roles, &resources);
     if (indirect) return false;
     if ((pass.graph.accepted || pass.graph.stretch_input < pass.input_count) && window.observer) match = true;
   }
@@ -218,7 +228,12 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
 #if defined(NR_NEXUS_DEV_CONTROL)
   bindings.Stop();
 #endif
-  if (match && window.filter.Restricted() && (compute || pass.graph.accepted)) {
+  if (read_projection && resources.constant_program) {
+    const auto& dimensions = resources.constant_program->Get(database::Field::DIMENSIONS);
+    if (dimensions.Direct()) {
+      PassConstants(pass, resources).ApplyDimensions(dimensions, &pass);
+    }
+  } else if (!read_projection && match && window.filter.Restricted() && (compute || pass.graph.accepted)) {
     constants.Read(context, &resources, compute, &pass);
   }
 

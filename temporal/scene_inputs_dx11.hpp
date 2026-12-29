@@ -33,7 +33,13 @@ using Microsoft::WRL::ComPtr;
 using MotionFamily = ::scene_feed::engine_motion::Family;
 
 enum class Kind : uint8_t { OTHER, COLOR, DEPTH, MOTION };
-enum class DepthEncoding : uint8_t { DEVICE, LINEAR_W, SIGNED_SQUARE_W };
+// The depth-only scene_audit_decode dispatch receives this value in truth.x.
+enum class DepthEncoding : uint8_t { DEVICE = 0, LINEAR_W = 1, SIGNED_SQUARE_W = 2, LINEAR_X = 3 };
+
+inline bool LinearViewDepthFormat(DXGI_FORMAT format) noexcept {
+  // An unsigned normalized view would need an independent distance scale.
+  return format == DXGI_FORMAT_R32_FLOAT || format == DXGI_FORMAT_R16_FLOAT;
+}
 
 // Process-local tokens match the upstream graph's uintptr_t IDs on both
 // Bridge architectures. Frame numbers, route generations and hashes stay 64-bit.

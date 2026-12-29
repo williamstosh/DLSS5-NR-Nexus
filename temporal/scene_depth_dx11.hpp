@@ -32,13 +32,19 @@ struct DepthProjection {
 // This portion is non-commercial. See ../database/sources/luma-license.md.
 // The VS reader has already checked that the Z and W axes are parallel.
 // With an affine view, Zclip = A * Wclip + B, including a translated origin.
-inline std::array<float, 2> DepthFromW(const bridge::SceneProjection& camera) noexcept {
+inline std::array<float, 2> DepthFromW(const bridge::SceneProjection& camera,
+                                     DepthEncoding encoding = DepthEncoding::LINEAR_W) noexcept {
   const auto& matrix = camera.world_to_clip;
   const auto* w = matrix.data() + 12;
   const double length_squared = std::inner_product(w, w + 3, w, 0.);
   if (!(length_squared > 0.)) return {};
   const double a = std::inner_product(w, w + 3, matrix.data() + 8, 0.) / length_squared;
-  const double b = matrix[11] - a * matrix[15];
+  double b = matrix[11] - a * matrix[15];
+  // A scalar view-space distance is measured along the camera's unit
+  // forward axis. A uniformly scaled VP must give the same device Z.
+  if (encoding == DepthEncoding::LINEAR_X) {
+    b /= std::sqrt(length_squared);
+  }
   // A valid near plane has positive W. The sign of B gives the Z direction.
   if (!((b < 0. && a > 0.) || (b > 0. && a < 1.))) return {};
   const std::array<float, 2> result{static_cast<float>(a), static_cast<float>(b)};
@@ -87,10 +93,10 @@ struct DepthImage {
 
 namespace depth_policy = ::scene_feed::live_policy;
 
-// Shader-readable FP16 copies keep the exact view type. R16_FLOAT
+// Shader-readable float copies keep the exact view type. R16_FLOAT
 // shares a storage family with D16, but has a different bit interpretation.
 inline DXGI_FORMAT DepthPlaneFormat(DXGI_FORMAT format) noexcept {
-  if (format == DXGI_FORMAT_R16_FLOAT || format == DXGI_FORMAT_R16G16B16A16_FLOAT) return format;
+  if (LinearViewDepthFormat(format) || format == DXGI_FORMAT_R16G16B16A16_FLOAT) return format;
   return depth_policy::DepthReadFormat(format);
 }
 
@@ -165,7 +171,7 @@ class DepthSource {
   bool CopyDepth(ID3D11DeviceContext* context, bool pre_clear = false, ID3D11Texture2D* shared = nullptr) noexcept {
     if (!source_ || invalid_) return false;
     const bool packed = surface_.depth_encoding != DepthEncoding::DEVICE;
-    const auto coefficients = (packed ? DepthFromW(sampled_camera_) : std::array<float, 2>{});
+    const auto coefficients = (packed ? DepthFromW(sampled_camera_, surface_.depth_encoding) : std::array<float, 2>{});
     if (packed && !coefficients[1]) return false;
     const auto copy = DepthCopyDesc(source_.Get(), surface_);
     if (copy.Format == DXGI_FORMAT_UNKNOWN) return false;
@@ -359,7 +365,12 @@ class DepthSource {
       depth.format = depth_policy::HandedDepthFormat(depth.format);
       if (!depth_policy::DepthFormat(depth.format) && depth.format != DXGI_FORMAT_R16_FLOAT) return;
     } else {
-      if (!pose || depth.format != DXGI_FORMAT_R16G16B16A16_FLOAT || depth.samples != 1) return;
+      if (!pose || depth.samples != 1) return;
+      if (depth.depth_encoding == DepthEncoding::LINEAR_X) {
+        if (!LinearViewDepthFormat(depth.format)) return;
+      } else if (depth.format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        return;
+      }
       sampled_camera_ = pose;
     }
     segments_.Reset();

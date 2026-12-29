@@ -19,9 +19,10 @@ void main(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
       // See ../database/sources/luma-license.md. Only the signed-square encoding
       // switches scale at the segment boundary. Positive values include far geometry.
       const uint2 pixel = Matching(id.xy, sizes.xy, sizes.zw) + origins.xy;
-      const float alpha = sceneVelocity.Load(int3(pixel, 0)).w;
-      const float w = truth.x == 2u ? sqrt(abs(alpha)) * (alpha > 0 ? 8192.0 : 32.0) : alpha;
-      const bool valid = abs(alpha) <= 65504 && (truth.x == 2u || w > 0);
+      const float4 plane = sceneVelocity.Load(int3(pixel, 0));
+      const float value = truth.x == 3u ? plane.x : plane.w;
+      const float w = truth.x == 2u ? sqrt(abs(value)) * (value > 0 ? 8192.0 : 32.0) : value;
+      const bool valid = isfinite(value) && (truth.x == 2u || w > 0);
       z = valid ? saturate(decode.x + decode.y / max(w, 1e-4)) : -1;
     } else {
       z = SceneDepthAt(id.xy);

@@ -104,15 +104,42 @@ void CheckPackedDepth(ID3D11DeviceContext* context) {
   resolve(DepthEncoding::LINEAR_W, forward, {16, 32, 64, 0}, false, {1, .5f, .25f, 0});
   resolve(DepthEncoding::SIGNED_SQUARE_W, reverse, {-4, -1, 1, 0}, true, {.25f, .5f, 1.f / 512, 1});
 
-  // A scalar FP16 shader input is already device Z. It must keep the
-  // FLOAT view on the copy and must not inherit the previous W encoding.
+  color.kind = Kind::DEPTH;
+  color.depth_encoding = DepthEncoding::LINEAR_X;
+  color.format = DXGI_FORMAT_R16_UNORM;
+  source.Begin(true);
+  source.Sampled(color, texture, 16, {}, ACTIVE, forward);
+  Check(!source.Selected(), "normalized samples need an explicit view-distance scale");
+  auto scaled = reverse;
+  for (auto& value : scaled.world_to_clip) value *= 2;
+  desc.Format = color.format = DXGI_FORMAT_R32_FLOAT;
+  std::array<float, WIDTH * HEIGHT> distances{};
+  distances[WIDTH + 1] = 32;
+  distances[WIDTH + 2] = 131072;
+  distances[WIDTH + 3] = -1;
+  distances[WIDTH + 4] = std::numeric_limits<float>::infinity();
+  D3D11_SUBRESOURCE_DATA linear{distances.data(), WIDTH * 4, 0};
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, &linear, texture.ReleaseAndGetAddressOf())), "scalar FP32 view depth");
+  source.Sampled(color, texture, 16, {}, ACTIVE, scaled);
+  Check(source.AtTemporalPass(context, color.id) == color.id && MotionAudit::DecodeDepth(context, source.image)
+            && Sample<float>(context, source.image.normalized.Get(), 0, 0) == .5f
+            && Sample<float>(context, source.image.normalized.Get(), 1, 0) == 1.f / 8192
+            && Sample<float>(context, source.image.normalized.Get(), 2, 0) == 0.f
+            && Sample<float>(context, source.image.normalized.Get(), 3, 0) == 0.f,
+        "scalar view Z preserves FP32 range and does not inherit homogeneous projection scale");
+
+  // The same scalar FP16 view can change semantics between two passes.
   desc.Format = color.format = DXGI_FORMAT_R16_FLOAT;
-  color.depth_encoding = DepthEncoding::DEVICE;
   std::array<uint16_t, WIDTH * HEIGHT> scalar{};
   scalar.fill(XMConvertFloatToHalf(.75f));
   D3D11_SUBRESOURCE_DATA init{scalar.data(), WIDTH * 2, 0};
   Check(SUCCEEDED(device->CreateTexture2D(&desc, &init, texture.ReleaseAndGetAddressOf())), "scalar FP16 depth");
   source.Begin(true);
+  source.Sampled(color, texture, 16, {}, ACTIVE, forward);
+  Check(source.AtTemporalPass(context, color.id) == color.id && MotionAudit::DecodeDepth(context, source.image)
+            && Sample<float>(context, source.image.normalized.Get(), 0, 0) == 1.f, "typed FP16 view depth");
+  source.Begin(true);
+  color.depth_encoding = DepthEncoding::DEVICE;
   source.Sampled(color, texture, 16, false, ACTIVE);
   Check(source.AtTemporalPass(context, color.id) == color.id && MotionAudit::DecodeDepth(context, source.image)
             && Sample<float>(context, source.image.normalized.Get(), 0, 0) == .25f, "typed FP16 device depth");

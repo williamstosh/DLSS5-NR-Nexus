@@ -378,7 +378,8 @@ struct Constants {
     mapping.store(globals.mapped.mapping || view.mapped.mapping || phase.mapped.mapping, std::memory_order_release);
   }
 
-  void Read(ID3D11DeviceContext* context, Resources* resources, bool compute = true, Pass* pass = nullptr) {
+  void Read(ID3D11DeviceContext* context, Resources* resources, bool compute = true, Pass* pass = nullptr,
+            std::shared_ptr<const database::program::Bindings> bindings = {}) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     CpuSample sample(&cpu_trace.constant_read);
 #endif
@@ -399,8 +400,9 @@ struct Constants {
     ComPtr<ID3D11DeviceContext1> ranged;
     if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE
         || FAILED(context->QueryInterface(IID_PPV_ARGS(&ranged)))) return;
-    const auto bindings = (resources && pass && pass->graph.accepted && pass->graph.temporal
-                               ? database::program::Read(pass->shader.program) : nullptr);
+    if (!bindings && resources && pass && pass->graph.accepted && pass->graph.temporal) {
+      bindings = database::program::Read(pass->shader.program);
+    }
     // Keep the ordinary mirrors at their original sizes. A tail of b0
     // or b1 reuses the existing binding and needs no additional query.
     uint32_t extra_slot = UINT32_MAX;

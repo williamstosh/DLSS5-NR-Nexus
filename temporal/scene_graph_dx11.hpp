@@ -14,6 +14,7 @@
 
 #include "scene_inputs_dx11.hpp"
 #include "scene_depth_dx11.hpp"
+#include "scene_motion_evidence_dx11.hpp"
 #include "scene_unity_dx11.hpp"
 #include "scene_candidates_dx11.hpp"
 #include "scene_family_dx11.hpp"
@@ -535,9 +536,23 @@ class Tracker {
       const auto& surface = pass->inputs[i];
       const bool packed = surface.depth_encoding != DepthEncoding::DEVICE;
       bridge::SceneProjection pose;
-      if (packed) {
-        // A packed W plane needs the projection of the geometry that
-        // wrote this same color. A later unrelated DSV cannot supply it.
+      if (surface.depth_encoding == DepthEncoding::LINEAR_X && resources && resources->constant_program) {
+        // Separate depth linearization has no same-draw DSV. Use only the
+        // current VP in the consuming pass's actual constant buffer range.
+        const auto& binding = resources->constant_program->Get(database::Field::CAMERA);
+        std::array<float, 16> vp;
+        if (internal::PassConstants(*pass, *resources).Read(binding, 1, &vp)) {
+          const auto camera = policy::SceneCameraAt(vp.data(), 16, 0, true, surface.width, surface.height);
+          if (camera.found && !camera.turnOnly) {
+            std::copy_n(camera.viewProjection, vp.size(), pose.world_to_clip.begin());
+            const auto coefficients = DepthFromW(pose, surface.depth_encoding);
+            if (!coefficients[1]) return false;
+            use->direction = coefficients[1] > 0.f;
+          }
+        }
+      } else if (packed) {
+        // A linear MRT or packed alpha needs the projection of the geometry
+        // that wrote this exact plane. A later unrelated DSV cannot supply it.
         const auto* owner = writes_[current_].Find(use->camera_depth);
         if (owner && owner->depth && !owner->conflicting && owner->id == use->camera_depth) {
           pose = depth_source.CurrentCamera(owner->id);
@@ -1231,11 +1246,11 @@ class Tracker {
             && (!visible || saved == visible)) proof.independent_depth = saved;
         else if (saved != proof.independent_depth) proof.other_depth = saved;
         if (const auto* packed = writes_[current_].Find(last.directedDepth);
-            packed && packed->camera_depth && saved == last.directedDepth
+            packed && saved && saved == last.directedDepth
             && probe_depth->image.encoding != DepthEncoding::DEVICE) {
           // Retain the geometry camera on its own DSV. The second
           // channel owns the packed plane, not a competing depth probe.
-          depth_source.Expect(packed->camera_depth);
+          depth_source.Expect(packed->camera_depth ? packed->camera_depth : selected);
           next_depth = probe;
         }
       }
@@ -1625,13 +1640,12 @@ inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* d
 }
 
 inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& reader,
-                   Resources* resources = nullptr) noexcept {
+                   const ProgramRoles& roles, Resources* resources) noexcept {
   std::lock_guard lock(window.mutex);
   if (window.active.load(std::memory_order_acquire) != context || !window.tracker
       || window.tracker->frame.sequence != pass->frame.sequence || window.tracker->frame.epoch != pass->frame.epoch) return;
   window.Flush();
   window.reader.hits += reader.hits;
-  const auto roles = ProgramRoles::Read(pass);
   bool preserves = false;
   if (!pass->compute) {
     const auto& viewport = pass->viewport;

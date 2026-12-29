@@ -3,11 +3,14 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
+#include "../temporal/scene_constants_dx11.hpp"
 #include "../temporal/scene_graph_dx11.hpp"
 #include "../temporal/scene_ue4_dx11.hpp"
 
@@ -512,17 +515,24 @@ void PackedDepth(ID3D11DeviceContext* context) {
   D3D11_TEXTURE2D_DESC image{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
                             .Format = color.format, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
   Check(SUCCEEDED(device->CreateTexture2D(&image, nullptr, &resources.inputs[0])), "packed scene input");
+  image.Format = DXGI_FORMAT_R32_FLOAT;
+  const auto scalar = Plane(27, 1, image.Format, Kind::DEPTH);
+  Check(SUCCEEDED(device->CreateTexture2D(&image, nullptr, &resources.inputs[1])), "positive view distances");
   image.Format = dsv.format;
   image.BindFlags = D3D11_BIND_DEPTH_STENCIL;
   Check(SUCCEEDED(device->CreateTexture2D(&image, nullptr, &depth)), "associated geometry depth");
-  for (const auto encoding : {DepthEncoding::LINEAR_W, DepthEncoding::SIGNED_SQUARE_W, DepthEncoding::DEVICE}) {
+  for (const auto encoding : {DepthEncoding::LINEAR_W, DepthEncoding::SIGNED_SQUARE_W,
+                              DepthEncoding::LINEAR_X, DepthEncoding::DEVICE}) {
+    const bool separate = encoding == DepthEncoding::LINEAR_X;
+    const auto input = (separate ? scalar.id : color.id);
     auto catalog = std::make_shared<program::Index>();
     auto& program = catalog->Add(db::Api::DX11, false, program::Hash::CRC32, 0x5668);
     auto& source = program.Get(db::Field::COLOR);
     source = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.srv", .value = "srv", .count = 1};
     auto& z = program.Get(db::Field::DEPTH);
     z = source;
-    z.value = (encoding == DepthEncoding::LINEAR_W ? "srv.w.linear"
+    z.slot = (separate ? 1u : 0u);
+    z.value = (separate ? "srv.x.linear" : encoding == DepthEncoding::LINEAR_W ? "srv.w.linear"
                : encoding == DepthEncoding::SIGNED_SQUARE_W ? "srv.w.signed-square" : "srv.w");
     db::program::Publish(std::move(catalog));
     auto tracker = std::make_unique<discovery::Tracker>();
@@ -531,6 +541,9 @@ void PackedDepth(ID3D11DeviceContext* context) {
                 .input_count = 1, .output_count = 1};
       pass.shader.program = program::Identify(db::Api::DX11, false, nullptr, 0, 0x5668);
       pass.inputs[0] = color;
+      if (separate) {
+        pass.inputs[pass.input_count++] = scalar;
+      }
       pass.outputs[0] = Plane(26, 0, color.format, Kind::COLOR);
       tracker->Begin(pass.frame, true, true);
       tracker->BindDepth(dsv, depth);
@@ -548,20 +561,75 @@ void PackedDepth(ID3D11DeviceContext* context) {
         geometry.depth.id = 3;
       }
       geometry.colors[0] = color;
+      if (separate) {
+        geometry.colors[1] = scalar;
+      }
       tracker->Draw(geometry, 32);
       tracker->Record(&pass, false, nullptr, nullptr, &resources);
       const auto proof = tracker->Finish(26, context);
       const bool packed = n != 1 && n != 4 && encoding != DepthEncoding::DEVICE;
-      Check(pass.graph.color == 0 && tracker->scene.last.directedDepth == (packed ? color.id : 0),
+      Check(pass.graph.color == 0 && tracker->scene.last.directedDepth == (packed ? input : 0),
             "packed color needs a supported recipe and its own current camera");
       if (packed) {
         const auto& saved = tracker->SelectedDepth().image;
-        Check(proof.independent_depth == color.id && saved.encoding == encoding && saved.camera
+        Check(proof.independent_depth == input && saved.encoding == encoding && saved.camera
               && saved.depth_from_w[1] == .125f && saved.reversed.value_or(false),
               "the packed depth channel lost the geometry camera");
       }
     }
   }
+  // A standalone linearization pass has no paired DSV. The consumer
+  // supplies the current and previous row-vector VP at different offsets.
+  auto catalog = std::make_shared<program::Index>();
+  auto& lookup = catalog->Add(db::Api::DX11, false, program::Hash::CRC32, 0x5669);
+  lookup.Get(db::Field::DEPTH) = {.state = db::State::CONFIRMED, .slot = 1, .format = 41,
+                                 .method = "shader.srv", .value = "srv.x.linear", .count = 1};
+  lookup.Get(db::Field::CAMERA) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.cbv",
+                                  .value = "vp-prev", .words = {0, 304, 240}, .count = 3};
+  program::Publish(std::move(catalog));
+  auto tracker = std::make_unique<discovery::Tracker>();
+  ComPtr<ID3D11DeviceContext1> ranged;
+  ComPtr<ID3D11Buffer> ring;
+  D3D11_BUFFER_DESC cb{.ByteWidth = 8192, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+  Check(SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&ranged))) && SUCCEEDED(device->CreateBuffer(&cb, nullptr, &ring)),
+        "projection constant ring");
+  internal::Constants constants;
+  constexpr UINT FIRST = 64;
+  std::array<std::byte, 8192> upload{};
+  std::array<float, 16> vp;
+  for (uint32_t i = 0; i < vp.size(); ++i) vp[i] = rows[i % 4 * 4 + i / 4];
+  std::memcpy(upload.data() + FIRST * 16 + 240, vp.data(), sizeof(vp));
+  vp[14] = .25f;
+  std::memcpy(upload.data() + FIRST * 16 + 304, vp.data(), sizeof(vp));
+  for (unsigned n = 1; n <= 3; ++n) {
+    Pass pass{.frame = {n, 13, WIDTH, HEIGHT}, .shader = {.buffers = 1, .reflected = true, .generation = 12,
+                                                         .globals_registers = 32},
+              .inputs = {color, scalar}, .outputs = {Plane(28, 0, color.format, Kind::COLOR)},
+              .input_count = 2, .output_count = 1};
+    pass.shader.program = program::Identify(db::Api::DX11, false, nullptr, 0, 0x5669);
+    tracker->Begin(pass.frame, true);
+    tracker->Draw({.colors = {color, scalar}, .viewport = {.Width = float(WIDTH), .Height = float(HEIGHT)}}, 1);
+    constants.Begin(context, n > 1);
+    context->UpdateSubresource(ring.Get(), 0, nullptr, upload.data(), 0, 0);
+    constants.Write(reinterpret_cast<uintptr_t>(device.Get()), reinterpret_cast<uintptr_t>(ring.Get()),
+                    cb.ByteWidth, 0, cb.ByteWidth, upload.data());
+    const UINT registers = (n == 3 ? 16 : 32);
+    ranged->PSSetConstantBuffers1(0, 1, ring.GetAddressOf(), &FIRST, &registers);
+    std::shared_ptr<const program::Bindings> projection;
+    const auto roles = discovery::ProgramRoles::Read(&pass, &projection);
+    Check(projection && roles.depth == 1, "request constants for the exact shader range");
+    constants.Read(context, &resources, false, &pass, std::move(projection));
+    tracker->Record(&pass, false, nullptr, &roles, &resources);
+    const auto proof = tracker->Finish(28, context);
+    Check(tracker->scene.last.directedDepth == (n == 2 ? scalar.id : 0),
+          "previous VP, short and stale ranges cannot establish linear depth");
+    if (n == 2) {
+      Check(proof.independent_depth == scalar.id && tracker->SelectedDepth().image.depth_from_w[1] == .25f,
+            "the current VP supplies the scalar view depth projection");
+    }
+  }
+  ID3D11Buffer* empty = nullptr;
+  context->PSSetConstantBuffers(0, 1, &empty);
   program::Publish(nullptr);
 }
 
@@ -678,7 +746,7 @@ int main() {
     RotatingProducer(context.Get());
     std::cout << "PASS MOCK/WARP producer RTV/UAV readback, history, copy, overwrite, candidate priority and rotation\n";
     PackedDepth(context.Get());
-    std::cout << "PASS WARP packed-W depth location, matching geometry camera and fallback\n";
+    std::cout << "PASS WARP packed-W and linear-X depth, geometry and ranged VP, fallback\n";
     constexpr char source[] = R"(
       Texture2D<float4> t0, t1, t2, t3, t4;
       RWTexture2D<float4> output : register(u0);
