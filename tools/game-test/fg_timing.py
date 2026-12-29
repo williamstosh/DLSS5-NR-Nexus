@@ -362,7 +362,8 @@ def etw_int(value):
 
 
 SCENE_TASKS = frozenset(("SceneConsumer", "AmdFlowDx11NrUse", "StandaloneXeFGNrEvaluate",
-                         "StandaloneXeFGNrCopy11", "StandaloneXeFGGuideSource"))
+                         "StandaloneXeFGNrCopy11", "StandaloneXeFGGuideSource", "StandaloneXeFGGuideAccepted",
+                         "StandaloneXeFGGuidePixels", "SceneSparseTransfer", "SceneSparsePixels", "SceneSparseSrEvaluate"))
 
 
 def read_vfg_trace(path, pid, *, include_scene=False):

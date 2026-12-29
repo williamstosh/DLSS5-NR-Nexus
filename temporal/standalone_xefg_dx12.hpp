@@ -1801,11 +1801,12 @@ class Window {
 #if defined(NR_NEXUS_DEV_CONTROL)
       // Ingress may replace the motion and depth textures and consume their
       // waits. Preserve the source identities for joining GuideAccepted.
-      const bool fixed_view = frame.estimate_reference_sequence == 0 && !frame.shared_depth_policy
-          && frame.camera_domain != CameraDomain::ESTIMATED_GUIDES
+      const bool sparse_view = xefg_stage_timing::SparseGuideSamplesEnabled();
+      const bool fixed_view = (sparse_view || (frame.estimate_reference_sequence == 0 && !frame.shared_depth_policy
+          && frame.camera_domain != CameraDomain::ESTIMATED_GUIDES && xefg_stage_timing::FixedGuideSamplesEnabled()))
           && !frame.base.offset.x && !frame.base.offset.y && base_extent.x == 3840 && base_extent.y == 2160
           && motion_extent.x == base_extent.x && motion_extent.y == base_extent.y
-          && !frame.motion.offset.x && !frame.motion.offset.y && xefg_stage_timing::FixedGuideSamplesEnabled();
+          && !frame.motion.offset.x && !frame.motion.offset.y;
       if ((frame.estimate_reference_sequence != 0 || fixed_view)
           && sdk_motion.offset.x == sdk_depth.offset.x && sdk_motion.offset.y == sdk_depth.offset.y) {
         const auto& producer = fixed_view ? source_frame : frame;
@@ -1816,7 +1817,7 @@ class Window {
              .present_id = frame.present_id,
              .depth_policy = (frame.shared_depth_policy ? static_cast<uint32_t>(*frame.shared_depth_policy) : UINT32_MAX),
              .fixed_view = fixed_view, .input_motion = reinterpret_cast<uintptr_t>(source_frame.motion.texture),
-             .input_depth = reinterpret_cast<uintptr_t>(source_frame.depth.texture)},
+             .input_depth = reinterpret_cast<uintptr_t>(source_frame.depth.texture), .sparse_view = sparse_view && fixed_view},
             sdk_motion.offset.x, sdk_motion.offset.y, motion_extent.x, motion_extent.y,
             {{{frame.motion.texture, frame.motion.state}, {sdk_motion.texture, sdk_motion.state},
               {sdk_depth.texture, sdk_depth.state}}});

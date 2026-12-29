@@ -506,7 +506,7 @@ def re4_conditions(out, baseline):
                                isolated=sorted(Path(p).name for p in pre['disabled']))
 
 
-def reduce(run):
+def verified_capture(run, option):
     out = run.resolve(strict=True)
     if out.drive.upper() != 'D:' or not out.is_relative_to(ROOT / 'tmp'):
         raise ValueError('Expected a protected D: project tmp run')
@@ -516,13 +516,21 @@ def reduce(run):
     checks = lifecycle['captureCleanupChecks']
     if (not data['complete'] or not trace['stopped'] or not guard['verified']
             or not guard['owned_process_exited'] or not guard['collectors_stopped']
-            or lifecycle['status'] != 'Passed' or data['plan']['options'].get('measure') is not True
+            or lifecycle['status'] != 'Passed' or data['plan']['options'].get(option) is not True
             or not all(checks.get(k) is True for k in ('gameExited', 'collectorsStopped', 'originalsRestored'))
             or not runner.capture_complete(out, owner['pid']) or not runner.capture_script_complete(out, owner['pid'])
             or any(owner[k] != trace[k] or owner[k] != data['identity'][k] for k in ('pid', 'created', 'hwnd', 'path'))
             or data['trace']['session'] != trace['session'] or data['trace']['sha256'] != trace['etl_sha256']
             or data['qpc_frequency'] != trace['qpc_frequency']):
         raise RuntimeError('Unverified Scene Feed run, process, trace or recovery')
+    etl = out / runner.output_lifecycle.CAPTURE_REVIEW / 'vfg-display.etl'
+    if etl.resolve(strict=True) != etl:
+        raise ValueError('Expected the original review ETL')
+    return out, owner, trace, data, etl
+
+
+def reduce(run):
+    out, owner, trace, data, etl = verified_capture(run, 'measure')
     if data.get('game') == 're4-dx12':
         re4_conditions(out, data['baseline'])
     if data.get('game') == 'witcher3' or read(out / 'target.json').get('game') == 'witcher3':
@@ -533,9 +541,6 @@ def reduce(run):
         receipt = read(out.parents[1] / 'receipt.json')
         data['baseline']['witcher'].update(ini_sha256=receipt['test_game_config_sha256'].lower(),
                                            settings=receipt['sr_test']['readback']['game_settings'])
-    etl = out / runner.output_lifecycle.CAPTURE_REVIEW / 'vfg-display.etl'
-    if etl.resolve(strict=True) != etl:
-        raise ValueError('Expected the original review ETL')
     monitor = ROOT / 'build/dev-control/Release/NR-Nexus/monitor/nexus-presentmon.exe'
     reader = ROOT / '.local/game-test/read-vfg-etl.exe'
     wire, timeline, evidence = decode(etl, trace, monitor, reader)

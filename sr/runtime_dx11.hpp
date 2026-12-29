@@ -25,6 +25,10 @@
 #include <nvsdk_ngx.h>
 
 #include "../brand.h"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "../bridge_params.hpp"
+#include "../temporal/dev_xefg_stage_timing.hpp"
+#endif
 #include "../dx11_context_state.hpp"
 #include "../direct_call.hpp"
 #include "../fg_frame.hpp"
@@ -779,6 +783,20 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
     params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, frame.render_height);
     evaluating = true;
     const auto result = api.evaluate(context, stream->handle, params, nullptr);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (frame.scene_sequence && temporal_backend::xefg_stage_timing::SparseGuideSamplesEnabled()) {
+      TraceLoggingWrite(temporal_backend::xefg_stage_timing::Provider(), "SceneSparseSrEvaluate", TraceLoggingLevel(5),
+          TraceLoggingUInt64(frame.scene_epoch, "SceneEpoch"), TraceLoggingUInt64(frame.scene_sequence, "Sequence"),
+          TraceLoggingUInt32(frame.scene_pass, "Pass"), TraceLoggingUInt64(frame.context, "Context"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(bridge::GetD3D11Resource(params, NVSDK_NGX_Parameter_MotionVectors)), "Motion11"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(bridge::GetD3D11Resource(params, NVSDK_NGX_Parameter_Depth)), "Depth11"),
+          TraceLoggingUInt32(frame.render_width, "RenderWidth"), TraceLoggingUInt32(frame.render_height, "RenderHeight"),
+          TraceLoggingUInt32(frame.output_width, "OutputWidth"), TraceLoggingUInt32(frame.output_height, "OutputHeight"),
+          TraceLoggingBool(frame.reset || stream->reset, "Reset"), TraceLoggingFloat32(frame.jitter_x, "JitterX"),
+          TraceLoggingFloat32(frame.jitter_y, "JitterY"), TraceLoggingUInt32(static_cast<uint32_t>(result), "Result"),
+          TraceLoggingBool(NVSDK_NGX_SUCCEED(result), "Accepted"));
+    }
+#endif
     if (NVSDK_NGX_FAILED(result)) {
       stream->failed = true;
 #if defined(NR_NEXUS_DEV_CONTROL)

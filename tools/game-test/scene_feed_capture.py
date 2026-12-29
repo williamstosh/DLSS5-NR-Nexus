@@ -1,6 +1,6 @@
 """Prepare a Scene Feed plan or collect it inside the protected Steam runner."""
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -32,7 +32,8 @@ def validate_plan(mode, samples, options):
         if set(options) != {'frames'} or integer(options['frames'], 'frames', 3, 48) % 3:
             raise ValueError('A census takes only frames in groups of three')
     elif mode == 'dx11':
-        if set(options) != {'frames', 'shader', 'crop_width', 'crop_height'}:
+        if (set(options) - {'sparse_guides'} != {'frames', 'shader', 'crop_width', 'crop_height'}
+                or ('sparse_guides' in options and options['sparse_guides'] is not True)):
             raise ValueError('Missing or unexpected D3D11 arm options')
         integer(options['frames'], 'frames', 1, 32)
         integer(options['shader'], 'shader', 0, 0xffffffff)
@@ -98,6 +99,8 @@ def prepare(argv):
     parser.add_argument('--samples', choices=('static', 'turn'), nargs='+', default=['static'])
     read_action = parser.add_mutually_exclusive_group()
     read_action.add_argument('--measure', action='store_true', help='Measure protected read stages with one bounded ETL')
+    read_action.add_argument('--sparse-guides', action='store_true',
+                             help='Trace a 4K guide patch from D3D11 decode through normalization and XeFG tags')
     read_action.add_argument('--sr-status', action='store_true', help='Read SR instance counters and driver reports without an ETL')
     parser.add_argument('--native-view', action='store_true',
                         help='Collect bounded native output observations for protected Witcher 3 SR samples with NR off')
@@ -118,6 +121,10 @@ def prepare(argv):
     args = parser.parse_args(argv)
     options = {key: value for key, value in vars(args).items()
                if key in ('frames', 'shader', 'crop_width', 'crop_height', 'warmup_seconds') and value is not None}
+    if args.sparse_guides:
+        if args.mode != 'dx11':
+            parser.error('--sparse-guides requires --mode dx11')
+        options['sparse_guides'] = True
     if args.measure or args.sr_status:
         if args.mode != 'read':
             parser.error('SR status and measurement require --mode read')
@@ -240,10 +247,18 @@ def verify_dx11(folder, options):
             raise RuntimeError('D3D11 frame does not belong to this capture')
         for plane in data['candidates']:
             require_file(folder, plane['file'], plane['row_pitch'] * plane['height'])
+        if data.get('decoded'):
+            for key in ('motion_plane', 'coverage_plane'):
+                plane = data['decoded'][key]
+                require_file(folder, plane['file'], plane['row_pitch'] * plane['height'])
         for buffer in data['constant_buffers']:
             require_file(folder, buffer['file'], buffer['size'])
         result.append(dict(file=path.name, sha256=runner.sha(path),
                            **{k: data[k] for k in ('session', 'stream', 'frame', 'pass', 'shader', 'qpc')}))
+        if options.get('sparse_guides') and data.get('decoded'):
+            planes = [p for p in data['candidates'] if p['slot'] == 3]
+            planes.extend(data['decoded'][key] for key in ('motion_plane', 'coverage_plane'))
+            result[-1]['guide_sha256'] = {p['file']: runner.sha(folder / p['file']) for p in planes}
     result.sort(key=lambda row: row['frame'])
     if (len({(row['session'], row['stream']) for row in result}) != 1
             or len({row['frame'] for row in result}) != len(result)):
@@ -567,7 +582,8 @@ def capture(run):
         camera_sweep.verify_scene(out, owner)
     mode, options = plan['mode'], plan['options']
     enable_nr = options.get('enable_nr_after_entry', False)
-    arm_options = {'frames': options['frames']} if mode == 'replay' else options
+    arm_options = ({'frames': options['frames']} if mode == 'replay'
+                   else {k: v for k, v in options.items() if k != 'sparse_guides'})
     if enable_nr:
         stop -= 4  # Reserve time to restore and read back the original setting.
     review = out / runner.output_lifecycle.CAPTURE_REVIEW
@@ -699,6 +715,7 @@ def capture(run):
             sample['inputs'].append(dict(dx=4, begin_qpc=before, end_qpc=clock()))
             time.sleep(.006)
 
+    collectors = ExitStack()
     try:
         check()
         spatial = target['game'] == 'bg3-vulkan'
@@ -726,6 +743,13 @@ def capture(run):
             from scene_feed_performance import measure
             measure(out, owner, target, meta, client, check, stop)
             samples = []
+        if options.get('sparse_guides'):
+            import vfg_capture
+            etl = out / 'vfg-display.etl'
+            if etl.exists() or (review / etl.name).exists() or (out / 'vfg-trace-intent.json').exists():
+                raise FileExistsError('Guide trace already exists')
+            providers = vfg_capture.PROVIDERS + '{8A49D7D5-C525-4EAD-8E27-EF88A9F5F8D9} 0xffffffffffffffff 5\n'
+            trace = collectors.enter_context(vfg_capture.trace(out, owner, 256, providers_text=providers))
         for index, motion in enumerate(samples, 1):
             sample = dict(name=f'{index:02}-{motion}', inputs=[], complete=False)
             meta['samples'].append(sample)
@@ -807,12 +831,21 @@ def capture(run):
                 sample['end_qpc'] = clock()
             sample['complete'] = True
             runner.dump(receipt, meta)
+        if options.get('sparse_guides'):
+            # Samples are published on the next use of the same retired ring slot.
+            time.sleep(.25)
+            collectors.close()
+            if not trace.get('stopped') or not trace.get('etl_sha256'):
+                raise RuntimeError('Missing closed guide ETL')
+            etl.rename(review / etl.name)
+            meta['trace'] = dict(file=etl.name, sha256=trace['etl_sha256'], session=trace['session'])
         check()
     except BaseException as error:
         meta['error'] = repr(error)
         raise
     finally:
         try:
+            collectors.close()
             if restore_nr:
                 set_nr(False)
             meta['complete'] = 'error' not in meta

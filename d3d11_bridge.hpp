@@ -2500,6 +2500,15 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                   nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, true, depth_policy,
                   false, false, native_only, copy_coverage ? &states : nullptr, nullptr,
                   false, {}, false, nullptr, {}, present->composition_source)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+            if (copy_coverage) {
+              temporal_backend::xefg_stage_timing::TraceSparseTransfer(
+                  source_frame.source_generation, source_frame.source_sequence,
+                  textures[at(ResourceKey::kMotionVectors)], copy_coverage, textures[at(ResourceKey::kDepth)],
+                  source_frame.native_motion, set->coverage12, source_frame.native_depth,
+                  set->temporal_nr_guides.fence.Get(), set->temporal_nr_guides.value);
+            }
+#endif
             if (native_depth && source_frame.native_depth == set->depth12
                 && present->temporal_native_depth_source != 0
                 && set->temporal_nr_guides.native_depth && set->temporal_nr_guides.guides.depth_ready) {

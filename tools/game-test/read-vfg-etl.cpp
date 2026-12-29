@@ -47,6 +47,8 @@ bool IsVfgTask(std::wstring_view name) {
       || name == L"Dx11ApplicationPresent" || name == L"Dx12ApplicationPresent"
       || name == L"StandaloneXeFGNrCopy11" || name == L"StandaloneXeFGNrEvaluate"
       || name == L"StandaloneXeFGGuideSource" || name == L"AmdFlowDx11NrUse" || name == L"SceneConsumer"
+      || name == L"StandaloneXeFGGuideAccepted" || name == L"StandaloneXeFGGuidePixels"
+      || name == L"SceneSparseTransfer" || name == L"SceneSparsePixels" || name == L"SceneSparseSrEvaluate"
       || name == L"StandaloneVfgIntake" || name == L"StandaloneVfgBorrowedCleanPack"
       || name == L"StandaloneVfgModelPackFailure"
       || name == L"StandaloneVfgRemainingHandoff" || name == L"StandaloneVfgOrdinalObservation"
@@ -296,6 +298,26 @@ struct Reader {
     for (ULONG i = 0; i < info->TopLevelPropertyCount; ++i) {
       const auto& property = info->EventPropertyInfoArray[i];
       const auto name = MetadataText(property.NameOffset, size);
+      if (name == L"Pixels" && i + 1 == info->TopLevelPropertyCount
+          && (task == L"SceneSparsePixels" || task == L"StandaloneXeFGGuidePixels")) {
+        // TraceLoggingBinary has a USHORT length prefix. TDH may expose that
+        // prefix as a separate scalar immediately before the binary field.
+        const auto bytes = (task == L"SceneSparsePixels" ? 9u : 10u) * 64u * 16u;
+        if (remaining == bytes + 2 && ReadScalar<uint16_t>(data, 0) == bytes) {
+          data += 2;
+          remaining -= 2;
+        }
+        if (remaining != bytes) throw std::runtime_error("Unexpected guide pixel payload");
+        constexpr char HEX[] = "0123456789abcdef";
+        xml += "<Data Name=\"Pixels\">";
+        for (ULONG j = 0; j < bytes; ++j) {
+          xml += HEX[data[j] >> 4];
+          xml += HEX[data[j] & 15];
+        }
+        xml += "</Data>";
+        remaining = 0;
+        continue;
+      }
       if (name.empty() || remaining == 0 || property.count != 1
           || (property.Flags & (PropertyStruct | PropertyParamLength | PropertyParamCount | PropertyHasCustomSchema)) != 0) {
         throw std::runtime_error("Unsupported or missing scalar ETW property at index " + std::to_string(i));

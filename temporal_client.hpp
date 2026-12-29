@@ -939,6 +939,9 @@ struct GuideSubmission {
     Microsoft::WRL::ComPtr<ID3D12Fence> submitted_camera_fence;
     SubmittedDx12 pending_commit;
     uint64_t fence_value = 0, guide_value = 0, edit_value = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    xefg_stage_timing::GuideSample sparse_sample;
+#endif
 
     void CollectAudit(uint64_t completed) noexcept {
       if (!report.feedback || !guide_value || completed < guide_value) return;
@@ -1520,6 +1523,9 @@ struct GuideSubmission {
     }
     auto& slot = *ring_slot;
     if (earlier == &slot) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    slot.sparse_sample.Collect(queue.Get(), fence.Get());
+#endif
     if (slot.reader && (slot.reader->supplement || slot.reader->producer)) slot.reader.reset();
     if (earlier) {
       if (!earlier->reader) earlier->reader = std::make_shared<Reader>();
@@ -1745,6 +1751,19 @@ struct GuideSubmission {
     AmdFlowReceiptDx12 amd_flow;
     const auto result = producer->Record(frame, &output, nullptr, &motion_source, settings.refinement, &amd_flow,
                                          nullptr, depth_policy, scene, carrier.motion && native_states && native_states->current_motion);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // Before restoring the shared inputs, read the exact three resources used
+    // on this list. Never map until the same guide slot's real signal retires.
+    constexpr auto sample_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const bool sampled = masked && compose && result == Result::READY && output.motion_ready
+        && motion_source == MotionSourceDx12::NATIVE && sparse.width == output.width && sparse.height == output.height
+        && xefg_stage_timing::SparseGuideSamplesEnabled()
+        && slot.sparse_sample.Record(device.Get(), frame.commands,
+            {.epoch = frame.source_generation, .sequence = frame.source_sequence, .fixed_view = true,
+             .sparse_view = true, .normalization = true, .composed = composed_motion},
+            0, 0, output.width, output.height,
+            {{{motion_input, sample_state}, {output.motion, sample_state}, {sparse.packed, sample_state}}});
+#endif
     packed_read.Restore();
     guide_read.Restore();
     // A late fallback would copy the application's post-effects colour.
@@ -1998,6 +2017,9 @@ struct GuideSubmission {
     tail_slot = index;
     next_guide_slot = (index + 1) % RING_SIZE;
     slot.fence_value = slot.guide_value = ++submitted;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (sampled) slot.sparse_sample.Submitted(submitted);
+#endif
     if (earlier) {
       slot.reader->producer = {.fence = fence, .value = submitted};
       earlier->reader->supplement = slot.reader;

@@ -1,4 +1,5 @@
 """Synthetic protected runs and DEV replies. No game, desktop input or GPU."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import sys
@@ -31,8 +32,11 @@ class SceneFeedTests(unittest.TestCase):
         return capture.prepare(['--output-root', str(self.base), *args])
 
     def start(self, mode='dx11', samples=('static',), game='stray', enable_nr=False, measure=False, toggle=None,
-              sr_status=False, profile_slots=None, native_view=False, slot_images=False, stray_meow_prompt=False, warmup_seconds=None):
+              sr_status=False, profile_slots=None, native_view=False, slot_images=False, stray_meow_prompt=False, warmup_seconds=None,
+              sparse_guides=False):
         extra = ['--shader', '0x3DE48FAE', '--frames', '2'] if mode == 'dx11' else []
+        if sparse_guides:
+            extra.append('--sparse-guides')
         if measure:
             extra.append('--measure')
         if sr_status:
@@ -394,6 +398,35 @@ class SceneFeedTests(unittest.TestCase):
             self.assertEqual([row['frame'] for row in sample['frames']], [7, 8])
         self.assertEqual([bool(s['inputs']) for s in result['samples']], [False, True, True])
         self.assertTrue(all(c.args == (self.owner, 4, 0) for c in self.move.call_args_list))
+
+    def test_dx11_sparse_trace_uses_original_arm_and_closes_one_session(self):
+        self.start(samples=['static', 'turn'], sparse_guides=True)
+
+        @contextmanager
+        def trace(out, owner, limit, *, providers_text):
+            self.assertEqual((out, owner, limit), (self.out, self.owner, 256))
+            self.assertIn('8A49D7D5-C525-4EAD-8E27-EF88A9F5F8D9', providers_text)
+            data = dict(session='test')
+            yield data
+            path = out / 'vfg-display.etl'
+            path.write_bytes(b'closed')
+            data.update(stopped=True, etl_sha256=capture.runner.sha(path))
+
+        with patch('vfg_capture.trace', side_effect=trace) as mocked:
+            result = self.run_capture()
+        self.assertEqual(mocked.call_count, 1)
+        self.assertEqual(result['trace']['session'], 'test')
+        self.assertEqual((self.out / 'capture-review/vfg-display.etl').read_bytes(), b'closed')
+        self.assertTrue(all('sparse_guides' not in r for r in self.requests))
+
+    def test_dx11_sparse_trace_is_stopped_on_failed_arm(self):
+        self.start(sparse_guides=True)
+        self.fault = 'lost-arm'
+        with patch('vfg_capture.trace') as trace:
+            with self.assertRaises(OutcomeUnknown):
+                self.run_capture()
+            trace.return_value.__exit__.assert_called_once()
+        self.assertFalse(read(self.out / 'scene-feed.json')['complete'])
 
     def test_replay_uses_existing_command_and_keeps_source_clock(self):
         self.start('replay', ['turn'], 'bridge-curse-dx12')

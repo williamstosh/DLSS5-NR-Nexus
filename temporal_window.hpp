@@ -928,6 +928,13 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
       || (delivery.value == prior_value && delivery.fence.Get() == prior_fence)) return true;
   const bool used_scene_motion = scene_motion && frame->native_motion
       && delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (used_scene_motion && coverage12) {
+    temporal_backend::xefg_stage_timing::TraceSparseTransfer(
+        epoch, sequence, motion, scene->coverage.Get(), depth, motion12, coverage12, frame->native_depth,
+        delivery.fence.Get(), delivery.value);
+  }
+#endif
   if (frame->native_motion) {
     delivery.reconstructed_motion = used_scene_motion && (!scene->discovered_motion || delivery.reconstructed_motion);
     delivery.discovered_motion = used_scene_motion && !delivery.reconstructed_motion;

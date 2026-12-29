@@ -535,8 +535,22 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 | --- | --- |
 | `--mode census` | 在 Stray、《女鬼桥》DX11／DX12、《巫师 3》或 RE4 DX12 的 `checkpoint` 普查同帧资源与 Pass。每段取 3 的倍数，3–48 帧。默认 3 帧用于核对采集，运动分析建议连续转镜 27 帧。RE4 将计划目录传给 `re4_deploy.ps1 -DevControl -Scene checkpoint -CapturePlan $out`，沿用其候选核验与 Mod 隔离。 |
 | `--mode dx11` | 调用 [Client.scene_feed](../dev_control.py) 的 `arm`、`status` 与 `read`。每次 1–32 帧，默认 8 帧。`--shader` 接收十进制或 `0x` 开头的 CRC32，默认 0 自动选择。`--crop-width` 和 `--crop-height` 默认 1280×720，同时传 0 取全帧。 |
+| `--mode dx11 --sparse-guides` | 在原 DX11 录制期间启用 DEV 稀疏运动采样，保留同一进程的引擎输入、消费者和围栏回执。仅适用于当前 3840×2160 等尺寸观测区。 |
 | `--mode replay` | 《女鬼桥》DX12 用 `-Game bridge-curse-dx12 -Scene continue -ReferenceDirectory $refs`，按需加 `-BridgeCurseFsr2`。复用 `Client.upscaled_replay_capture`，需已配置两个 1:1 Upscaled Pass、原生运动与 jitter，物理面至多 1920×1080。每次 24–48 帧，默认 24 帧，详见[回放条件](../offline/README.md#时域稳定逐-pass链尾-ab)。 |
 | `--mode read` | DX11、DX12 默认只读 `scene_feed.outputs`，对比每段开始和结束时的来源、选择与消费状态，不保存逐帧原件。 |
+
+**稀疏运动的实际消费。** 使用带 NumPy 的项目 Python，先用 [build-filtered-reader.ps1](build-filtered-reader.ps1) 构建当前读器。在已核对的 Stray 4K 同尺寸、墙内第二存档上，可用以下计划配合上面的受保护入口和 `-Scene inside-wall-slot-2`。保留要验证的实际设置，例如游戏内统一 SR、Present 单 Pass NR、独立 XeSS-FG。选项仅启用观测，采集按原流程正常退出并恢复后再归约。
+
+```powershell
+$out = & $pythonPath -B $script prepare --mode dx11 --sparse-guides --shader 0x3DE48FAE --samples static turn --frames 3 --crop-width 512 --crop-height 1024 --output-root tmp/scene-feed/sparse
+# 完成受保护采集后，$runDirectory 指向含 scene-feed.json 的本轮目录。
+& $pythonPath -B tools/game-test/scene_sparse_guides.py $runDirectory
+```
+
+查看 `scene-sparse-guides.json`。源帧的 [decoded](../scene-feed/README.md) 记录 t3 对应区域的 RG16F 运动和 R8 掩码，2 为游戏写入，1 为相机重投影，0 为未提供。原 RGBA16_UNORM 的 R=0 是空洞，RG=(32767,32767) 是已写零。DEV 另在 (1880,1512) 取 64×16 像素，在实际队列围栏完成后读取导入运动、掩码、归一化结果及 XeSS-FG 标记。按 PID、帧号、资源及相应代次和围栏关联。场景输出代次与导引代次分别核对。
+
+- `sr` 为该 Pass 的真实 NGX 评估及 M/D 绑定，`consumers` 记录实际交付来源。`transfers[].nr` 区分模型接受与桥回写。`fg` 是 SDK 资源接受，`tag_sample` 是同一标记批次围栏完成后的像素。
+- `counts` 分开记录已写零、相机补全和剩余空洞。`changed_import`、`changed_mask`、`changed_supplied` 分别统计导入、掩码及已覆盖像素在归一化时的变化。`examples` 保留实际坐标与向量。前景扩张可能改变 XeSS-FG 最终标记值，`tagged_unchanged` 按来源列出仍一致的像素。缺失项留空或给出原因，不能从计数推断物理送显、模型内部计算或主观质量。离线验证运行 [test_scene_sparse_guides.py](test_scene_sparse_guides.py)。
 
 用 `Client.scene_feed("read")` 查询场景数据识别和消费情况。以下计数跨多个基础帧累计，比较同一进程内两次读数的差，并核对输出代次、序列和 `recent`。
 
