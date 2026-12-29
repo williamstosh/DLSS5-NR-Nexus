@@ -94,6 +94,7 @@ def test(root, port):
         assert not list(cache.parent.glob("*.tmp"))
         return actual
 
+    assert invoke("schedule") == dict(first=True, reserved=True, success=True, retry=True, intervals=True)
     check_local(0, False)
     installed.parent.mkdir(parents=True)
     installed.write_bytes(catalog(1))

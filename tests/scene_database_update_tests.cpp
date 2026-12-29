@@ -23,6 +23,24 @@ int main(int argc, char** argv) {
   const auto root = std::filesystem::current_path();
   const auto paths = db::DatabasePaths(root / "game", root / "Database");
   Json output;
+  if (argc == 2 && std::string_view(argv[1]) == "schedule") {
+    const auto schedule = db::DatabasePaths(root / "game", root / "schedule");
+    std::atomic stop{db::UpdateStop::NONE};
+    constexpr int64_t now = 1'000'000;
+    const bool first = db::internal::ReserveDatabaseCheck(schedule, stop, now);
+    const bool reserved = !db::internal::ReserveDatabaseCheck(schedule, stop, now + 1);
+    db::internal::RecordDatabaseCheck(schedule, stop, {.state = db::UpdateState::CURRENT}, now + 10);
+    const bool success = !db::internal::ReserveDatabaseCheck(schedule, stop, now + 10 + db::kDatabaseCheckInterval - 1)
+        && db::internal::ReserveDatabaseCheck(schedule, stop, now + 10 + db::kDatabaseCheckInterval);
+    const auto failed_at = now + 10 + db::kDatabaseCheckInterval + 1;
+    db::internal::RecordDatabaseCheck(schedule, stop, {.state = db::UpdateState::FAILED}, failed_at);
+    const bool retry = !db::internal::ReserveDatabaseCheck(schedule, stop, failed_at + db::kDatabaseRetryInterval - 1)
+        && db::internal::ReserveDatabaseCheck(schedule, stop, failed_at + db::kDatabaseRetryInterval);
+    const bool intervals = db::kDatabaseCheckInterval == 21600 && db::kDatabaseRetryInterval == 3600;
+    std::cout << Json{{"first", first}, {"reserved", reserved}, {"success", success}, {"retry", retry},
+                      {"intervals", intervals}}.dump() << '\n';
+    return (first && reserved && success && retry && intervals) ? 0 : 1;
+  }
   if (argc == 2 && std::string_view(argv[1]) == "load") {
     output["state"] = "LOCAL";
   } else {
