@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "version": "4.1.327",
+  "url": "https://api.nuget.org/v3-flatcontainer/microsoft.gameinput/4.1.327/microsoft.gameinput.4.1.327.nupkg",
+  "archiveSha256": "356BCE505E679284497F78B72C675AE69B766562651FC6B35E05DCC454ECCC95",
+  "header": {
+    "entry": "native/include/v4/GameInput.h",
+    "path": "third_party/gameinput/GameInput.h",
+    "sha256": "09B43DB68763D29CACBFEDCD4674ED7EF443ED2380A0BF20B2C8B452545D49A0"
+  },
+  "files": {
+    "NR-Nexus/gameinput/x64/GameInputRedist.dll": {
+      "entry": "native/bin/x64/GameInputRedist.dll",
+      "sha256": "042776FC564DF401359934D90D2BC79C26D346C9950FDCC8683CF2D317741682"
+    },
+    "NR-Nexus/gameinput/x64/GameInputRawInputProxy.exe": {
+      "entry": "native/bin/x64/GameInputRawInputProxy.exe",
+      "sha256": "A8F20D1C51FC7BDE21163FEC6F017009188E06B162B6CA9ABE0689F9D8A497A3"
+    },
+    "NR-Nexus/gameinput/x86/GameInputRedist.dll": {
+      "entry": "native/bin/x86/GameInputRedist.dll",
+      "sha256": "233AC29778C901BA966725A60A9D568016C348FCD993C5EB6D8EABDA58934244"
+    },
+    "NR-Nexus/gameinput/x86/GameInputRawInputProxy.exe": {
+      "entry": "native/bin/x86/GameInputRawInputProxy.exe",
+      "sha256": "88E6071CA7F387861E8AF20F985F0BDF62F0A95A0F209500AE287437F340CBD8"
+    },
+    "NR-Nexus/gameinput/LICENSE.txt": {
+      "entry": "LICENSE.txt",
+      "sha256": "9E61041BACA79359E84E2135450137655E19FFF59FB490701970EF68833EB42E"
+    },
+    "NR-Nexus/gameinput/NOTICE.txt": {
+      "entry": "NOTICE.txt",
+      "sha256": "3576E0A79A82E02ED70706ABB27254B0BEB6F0D1C3414A6A335D58F69A3FA1CB"
+    },
+    "NR-Nexus/gameinput/LICENSE-API-MIT.txt": {
+      "source": "third_party/gameinput/LICENSE-MIT.txt",
+      "sha256": "3842BED55BF869A8DBFCFA5BFCBCA7806C1155F83955492CB72CE0AE61ADFD52"
+    }
+  }
+}

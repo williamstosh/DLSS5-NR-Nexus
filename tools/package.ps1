@@ -108,6 +108,9 @@ foreach ($taskFile in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
 # Temporal files come from this exact candidate tree, not a mutable game
 # installation or a different build. The lock checks vendor/model identities;
 # the companion loads from the same private directory as its CRT and vendor DLLs.
+. (Join-Path $PSScriptRoot 'gameinput-package.ps1')
+$taskGameInput = Read-GameInputBuild $taskRoot $taskBinaryDirectory
+foreach($taskGameInputFile in $taskGameInput.files.Keys){$taskFiles[$taskGameInputFile]=$taskGameInput.files[$taskGameInputFile]}
 $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
 $taskCompanionName = 'NR-Nexus/nexus-temporal.dll'
 $taskCompanion = Join-Path $taskBinaryDirectory $taskCompanionName
@@ -140,6 +143,7 @@ foreach ($taskTemporalLicense in $taskTemporalLock.licenses) {
     $taskFiles[$taskTemporalLicense.package] = [IO.File]::ReadAllBytes($taskLicensePath)
 }
 $taskTemporalSummary = [ordered]@{
+    GameInput = [ordered]@{Version=$taskGameInput.version;ArchiveSha256=$taskGameInput.archiveSha256;Files=@($taskGameInput.files.Keys)}
     FidelityFX = [ordered]@{Version = $taskTemporalLock.fidelityfx.version; Commit = $taskTemporalLock.fidelityfx.commit}
     DlssSR = [ordered]@{Version = $taskTemporalLock.dlss_sr.version; Commit = $taskTemporalLock.dlss_sr.commit}
     Depth = [ordered]@{Missing = 'fixed-plane'; ModelBundled = $false}

@@ -107,6 +107,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "dlss5 build failed: $LASTEXITCODE" }
     & (Join-Path $PSScriptRoot 'build-bridge.ps1') -RenodxRoot $taskSource -BuildDirectory $taskBuild -Configuration $Configuration -DevControl:$DevControl
     if (-not $ForTest) {
+        . (Join-Path $PSScriptRoot 'gameinput-package.ps1')
+        $null = Install-GameInputBuild -Root $taskRoot -OutputDirectory (Join-Path $taskBuild $Configuration)
         # Both ordinary and DEV candidates carry the same native, portable ETW collector.
         $taskMonitorDirectory = Resolve-NexusProjectPath -Root $taskRoot -Path (Join-Path $taskBuild "$Configuration/NR-Nexus/monitor")
         & (Join-Path $PSScriptRoot 'presentmon/build.ps1') -OutputDirectory $taskMonitorDirectory | Out-Null
