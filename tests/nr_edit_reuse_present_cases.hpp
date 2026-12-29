@@ -1584,7 +1584,20 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     record();
     submit();
     reopen();
+    const auto previous_layer_input = addon::fg::input::route.Requested();
+    addon::fg::input::route.Configure(addon::fg::input::Request::NEXUS);
+    const auto watch_layers = [&] {
+      auto& stream = native::present_streams.at(&output);
+      const bool previous = std::exchange(stream.temporal_fg_layers, true);
+      native::ObserveStandaloneLayers(&output.queue, &output, true);
+      stream.temporal_fg_layers = previous;
+      return native::scene_layers::Lookup(output.get_current_back_buffer().handle);
+    };
+    const auto old_layer = watch_layers();
+    Check(old_layer && old_layer->shape.Width == size, "Nexus watches the application buffer before resize");
     native::OnDestroySwapchain(&output, true);
+    Check(!old_layer->attached.load() && !native::scene_layers::Lookup(old_layer->buffer),
+          "resize retires the layer watch without a native SDK input lease");
     for (auto& buffer : output.buffers) {
       buffer.Reset();
     }
@@ -1596,6 +1609,10 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     }
     Check(SUCCEEDED(resized), "Present x2 real DXGI ResizeBuffers");
     output.BindBuffers();
+    const auto resized_layer = watch_layers();
+    Check(resized_layer && resized_layer != old_layer && resized_layer->shape.Width == size,
+          "the first guided Present watches the replacement DXGI buffers");
+    addon::fg::input::route.Configure(previous_layer_input);
     event();
     no_output(before, stats(), "resized swapchain cannot consume the old producer or edit history");
     Check(native::HookedReleaseFeatureSlot<0>(sr_handle) == NVSDK_NGX_Result_Success, "release original game SR before resize rebind");

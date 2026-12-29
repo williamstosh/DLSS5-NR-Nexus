@@ -48999,6 +48999,9 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
     RuntimeLock lock(runtime_mutex);
     InvalidateOrdinaryPresentAttemptsLocked(reinterpret_cast<uintptr_t>(swapchain));
     const auto stream = present_streams.find(swapchain);
+    // Layer watches belong to the application buffers. Resize replaces
+    // those buffers even when Nexus owns the input without an SDK lease.
+    if (stream != present_streams.end()) stream->second.discovered_layers.reset();
     if (fg::input::route.Automatic() || fg::input::route.Selected() != fg::input::Source::NEXUS) {
       // The factory can attach a manual input and receive SDK tags before
       // the first Present. An external Auto owner may never register here.
@@ -49008,7 +49011,6 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
       const bool owns_batch = frontend && native_fg_input::batch.lease.frontend == frontend;
       if (owns_batch) native_fg_input::batch = {};
       if (registered) stream->second.native_input = {};
-      if (stream != present_streams.end()) stream->second.discovered_layers.reset();
       if (owns_batch || registered) {
         for (auto& pool : native_fg_input::pools) {
           std::erase_if(pool, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
