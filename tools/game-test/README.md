@@ -995,7 +995,9 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 
 核对 HUD 图层时，在同一进程、窗口、`Epoch / Sequence` 内用 `ColorVersion`、资源与围栏关联 `GuideSource` 和 `GuideAccepted`。将 `SceneHudless / SceneEditedHudless`（发现的无 HUD 颜色及其 NR 结果）、`SrHudless / SrEditedHudless`（SR 后对应资源）与 `InputHudless` 对照，再核对 `TaggedHudless`。`LayerColorChanged` 表示本帧改变了图层色彩关系。`ApplicationColorSpace` 取 ReShade 枚举，`OutputColorSpace` 取物理输出 DXGI 枚举，UINT32_MAX 表示缺少该输出信息。`BaseFormat / HudlessFormat / UiFormat` 记录基础帧和实际标记图层的 DXGI 格式，缺少图层时为 0。仅凭 10 位格式或 SR 内部的 HDR 标记不能判断最终显示为 HDR。
 
-要核对独立 XeSS-FG 实际收到的 UI 像素，给受保护的 `scene_feed_capture.py --mode read --measure` 计划加 `--layer-pixels LEFT TOP`。坐标相对本次插值区域左上角，取 64×64。每个样本在计时前的准备时间内只申请一对，计时前撤销未执行请求。适用于同尺寸、同偏移且同为 RGB10A2、RGBA8 或 BGRA8 UNORM 的背缓与无 HUD 输入。没有相应标签或区域不可用时不产生像素事件。仅在 DEV 明确申请并开启 ETL 时使用，不影响实际标签和设置。
+DX12 使用 `SceneLayerDx12Take` 的 `LastWrite` 看最终绘制，`InputWrite` 看其所用离屏图像的写入。检查 `TrackedInputs`、`LocalOver`、`LocalSaved`、`Origin` 和 `Handoff`，区分发现覆盖、重用快照、按原着色器重绘和实际交付。`Quiet` 仅表示当前跟踪到的画面没有独立叠画，不能由此断定游戏没有界面。
+
+要核对独立 XeSS-FG 实际收到的 UI 像素，给受保护的 `scene_feed_capture.py prepare --output-root <任务目录> --mode read --measure` 计划加 `--layer-pixels LEFT TOP`。坐标相对本次插值区域左上角，取 64×64。每个样本在计时前的准备时间内只申请一对，计时前撤销未执行请求。适用于同尺寸、同偏移且同为 RGB10A2、RGBA8 或 BGRA8 UNORM 的背缓与无 HUD 输入。没有相应标签或区域不可用时不产生像素事件。仅在 DEV 明确申请并开启 ETL 时使用，不影响实际标签和设置。
 
 用本节的 `build-filtered-reader.ps1` 生成读取器。将 `StandaloneXeFGLayerPixels` 按进程、`Context / Epoch / Sequence / PresentId / ColorVersion`、`TaggedHudless`、`Fence / FenceValue` 对应到 `StandaloneXeFGGuideAccepted`，检查 `Completed >= FenceValue`。事件内 `Pixels` 为十六进制，前后各 16 KiB，依次为实际代理背缓和 SDK 无 HUD 输入，按 `Format` 逐行解码。采集文件含游戏画面，按现有本地保护方式处理。缺少回执时不能由请求推断有无 HUD。
 
