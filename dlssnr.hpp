@@ -3539,6 +3539,7 @@ inline ui::ProfileKeyEdge monitor_mode_key_edge;
 inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool menu = false);
 inline ui::StatusCard CurrentOutputCard(reshade::api::effect_runtime* runtime,
     const std::optional<fg::xefg::StatusSnapshot>& xefg);
+inline std::string ReadOperationFeedback(reshade::api::effect_runtime* runtime,bool frame_generation);
 
 inline std::array<uint32_t, 8> HotkeyBindings() {
   return {toggle_hotkey.load(), screenshot_hotkey.load(), official_cycle_key.load(), custom_cycle_key.load(),
@@ -32432,6 +32433,12 @@ inline void NotifyNrOperation(bool on) {
   profile_feedback_until_ns.store(SteadyNowNs() + kHudToastNs, std::memory_order_release);
 }
 
+inline void NotifyFgOperation(std::optional<bool> requested) {
+  std::unique_lock lock(profile_feedback.mutex);
+  profile_feedback.operation=!requested?"FG unavailable":*requested?"FG enabled":"FG disabled";
+  profile_feedback_until_ns.store(SteadyNowNs()+kHudToastNs,std::memory_order_release);
+}
+
 inline const char* ModelRequestAdjustmentReason(uint32_t requested, uint32_t created) {
   if (requested == created) return "";
   if (requested == 0) return "Automatic model selection.";
@@ -34130,11 +34137,21 @@ inline void OnHudOverlay(reshade::api::effect_runtime* runtime) {
   if (operation_notice) {
     // A no-input window can remain behind Home after a modal returns focus.
     // Keep the existing operation notice above host windows without focusing it.
-    std::shared_lock feedback_lock(profile_feedback.mutex);
-    if (profile_feedback.operation == nullptr) return;
-    const char* title = ui::Tr(profile_feedback.operation);
-    const char* detail = std::strcmp(profile_feedback.operation, "NR enabled") == 0
-        ? ui::Tr("Checking runtime status") : nullptr;
+    const char* operation=nullptr;
+    {
+      std::shared_lock feedback_lock(profile_feedback.mutex);
+      operation=profile_feedback.operation;
+    }
+    if(!operation)return;
+    const bool is_fg=std::string_view(operation).starts_with("FG ");
+    const bool available=std::strcmp(operation,"FG unavailable")!=0;
+    const bool on=std::string_view(operation).ends_with("enabled");
+    const std::string title_text=available
+        ?std::string(ui::Tr(is_fg?"Frame generation":"Neural Rendering"))+" · "+ui::Tr("Requested")+": "+ui::Tr(on?"On":"Off")
+        :ui::Tr("Frame generation unavailable");
+    const std::string detail_text=available?ReadOperationFeedback(runtime,is_fg):std::string{};
+    const char* title=title_text.c_str();
+    const char* detail=detail_text.empty()?nullptr:detail_text.c_str();
     const auto display = ImGui::GetIO().DisplaySize;
     const float gap = ui::tokens::kRowGap;
     const ImVec2 padding(ui::tokens::kCardPadding, gap);
@@ -41319,9 +41336,11 @@ inline FgQuickAction ReadFgQuickAction(reshade::api::effect_runtime* runtime) {
 inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
   const FgMenuScope menu;
   const auto action = ReadFgQuickAction(runtime);
-  if (!action.allowed) return;
+  if (!action.allowed) {NotifyFgOperation(std::nullopt);return;}
   if (action.requested != 0) kSetIndependentFg.Commit(0.f);
   else EnableFrameGeneration(action.first);
+  const bool requested=kSetIndependentFg.Displayed()!=0.f;
+  NotifyFgOperation(requested==(action.requested==0)?std::optional{requested}:std::nullopt);
 }
 inline void DrawFgQuickSwitch(reshade::api::effect_runtime* runtime, const ui::PanelText& text,
                               const ui::OverviewFeature* overview = nullptr) {
@@ -46031,6 +46050,13 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   if (request != 0 && !manager_busy && hotkey_capture_target.load() == 0 && bridge::HotkeyForeground()) {
     if (profile_ui::Cycle(request == 2, runtime)) {
       pending_feedback = (profile_ui::pending_index >= 0 ? profile_ui::pending_index : profile_ui::active);
+      if(pending_feedback>=0){
+        std::unique_lock feedback_lock(profile_feedback.mutex);
+        profile_feedback.operation=nullptr;
+        profile_feedback.message=std::string(ui::Tr("Requested"))+": "+profile_ui::Name(pending_feedback)
+            +" · "+ui::Tr("Pending confirmation");
+        profile_feedback_until_ns=SteadyNowNs()+kHudToastNs;
+      }
     }
     else {
       std::unique_lock feedback_lock(profile_feedback.mutex);

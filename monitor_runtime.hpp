@@ -1834,6 +1834,22 @@ inline ui::StatusCard CurrentOutputCard(reshade::api::effect_runtime* runtime,
   return RefreshMonitorSnapshot(monitor_requested.load(), &xefg, !ui_runtime_monitor_state.minimal).card;
 }
 
+// The existing status cache also supplies the detail of the shared
+// keyboard/controller operation toast. Never label a request as delivered.
+inline std::string ReadOperationFeedback(reshade::api::effect_runtime* runtime,bool frame_generation) {
+  const auto xefg=runtime&&runtime==monitor_runtime.load()?ReadSelectedXefgStatus(runtime):std::nullopt;
+  if(!frame_generation){
+    char text[256]{};
+    ui::FormatCardTitle(text,sizeof(text),CurrentOutputCard(runtime,xefg));
+    return text;
+  }
+  if(!runtime||runtime!=monitor_runtime.load())return ui::Tr("Pending confirmation");
+  UpdateMonitorCadence(runtime);
+  const auto& result=RefreshMonitorSnapshot(monitor_requested.load(),&xefg,false);
+  if(result.summary.fg.empty()||result.summary.fg=="—")return ui::Tr("Pending confirmation");
+  return result.summary.fg;
+}
+
 inline void SaveMonitorVisibility() {
   if (!monitor_visibility_dirty.load()) return;
   {
