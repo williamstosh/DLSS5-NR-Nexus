@@ -44,7 +44,7 @@ constexpr char ETW_XML[] = "{9e814aad-3204-11d2-9a82-006008a86939}";
 bool IsVfgTask(std::wstring_view name) {
   return name == L"StandaloneVfgDx12Present" || name == L"StandaloneVfgDx12Work"
       || name == L"StandaloneVfgSdkRun" || name == L"StandaloneVfgPresentFenceSignal"
-      || name == L"Dx11ApplicationPresent" || name == L"Dx12ApplicationPresent"
+      || name == L"Dx11ApplicationPresent" || name == L"Dx12ApplicationPresent" || name == L"Dx11OrdinaryApplicationPresent"
       || name == L"StandaloneXeFGNrCopy11" || name == L"StandaloneXeFGNrEvaluate"
       || name == L"StandaloneXeFGGuideSource" || name == L"AmdFlowDx11NrUse" || name == L"SceneConsumer"
       || name == L"StandaloneXeFGGuideAccepted" || name == L"StandaloneXeFGGuidePixels"

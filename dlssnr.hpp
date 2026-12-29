@@ -35908,6 +35908,9 @@ inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime)
 }
 
 inline void OnFinishPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  temporal_backend::xefg_stage_timing::ordinary11.Finish(swapchain);
+#endif
   GuardHook([&] { ui::layer_view::FinishGui(queue, swapchain); });
 #if defined(NR_NEXUS_DEV_CONTROL)
   dev_census::AfterPresent(swapchain);
@@ -35934,6 +35937,9 @@ inline void OnPresent(
   RefreshNvidiaStreamlineUnlock(false);
   const auto api = (swapchain != nullptr && swapchain->get_device() != nullptr
       ? swapchain->get_device()->get_api() : reshade::api::device_api{});
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (api == reshade::api::device_api::d3d11) temporal_backend::xefg_stage_timing::ordinary11.Begin(swapchain);
+#endif
   if (api == reshade::api::device_api::d3d11 || api == reshade::api::device_api::d3d12) {
     auto* chain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
     temporal_backend::ApplicationFrameIdentityDxgi retry;

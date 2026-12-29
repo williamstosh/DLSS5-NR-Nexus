@@ -119,6 +119,36 @@ inline uint64_t Qpc() noexcept {
   return static_cast<uint64_t>(now.QuadPart);
 }
 
+// These ReShade callbacks bracket the ordinary DX11 application turn. Only
+// the matching DXGI events know the native call times, flags and HRESULT.
+struct Dx11OrdinaryPresent {
+  const void* owner = nullptr;
+  uint64_t entry = 0, generation = 0, sequence = 0;
+  uintptr_t chain = 0, window = 0;
+
+  void Begin(const void* swapchain) noexcept {
+    if (Enabled()) {
+      *this = {.owner = swapchain, .entry = Qpc()};
+    } else {
+      owner = nullptr;
+    }
+  }
+
+  void Finish(const void* swapchain) noexcept {
+    if (!owner || owner != swapchain) return;
+    owner = nullptr;
+    if (!sequence || !Enabled()) return;
+    const auto returned = Qpc();
+    TraceLoggingWrite(Provider(), "Dx11OrdinaryApplicationPresent", TraceLoggingLevel(5),
+        TraceLoggingUInt64(chain, "Frontend"), TraceLoggingUInt64(window, "Window"),
+        TraceLoggingUInt64(generation, "Generation"), TraceLoggingUInt64(generation, "SourceEpoch"),
+        TraceLoggingUInt64(sequence, "SourceSequence"), TraceLoggingUInt64(entry, "EntryQpc"),
+        TraceLoggingUInt64(returned, "ReturnQpc"));
+  }
+};
+
+inline thread_local Dx11OrdinaryPresent ordinary11;
+
 struct ThreadPoint {
   uint64_t qpc = 0;
   uint64_t cycles = 0;

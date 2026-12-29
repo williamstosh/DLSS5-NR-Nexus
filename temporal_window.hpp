@@ -1597,6 +1597,19 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             : installed_engine == 1 ? panel::Owner::NEXUS_XEFG
             : installed_engine == 0 ? panel::Owner::NEXUS_FSR : panel::Owner::NEXUS_UNKNOWN)
         : panel::Owner::NONE);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (api == reshade::api::device_api::d3d11 && advanced && full_dx11_pre_effects_event
+        && !has_frontend && actual.owner == panel::Owner::NONE) {
+      auto& timing = temporal_backend::xefg_stage_timing::ordinary11;
+      if (timing.owner == swapchain && output.swapchain == reinterpret_cast<uintptr_t>(swapchain)
+          && !fg::xefg::InProxyPresent() && !fg::native_options::InSdkPresent() && !bridge::IsCarrierProcess()) {
+        timing.chain = frontend_id;
+        timing.window = reinterpret_cast<uintptr_t>(swapchain->get_hwnd());
+        timing.generation = output.generation;
+        timing.sequence = stream.application_sequence;
+      }
+    }
+#endif
     bool known_disabled_at_start = false;
     {
       std::shared_lock config(independent_fg_saved.mutex);
