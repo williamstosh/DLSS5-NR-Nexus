@@ -101,10 +101,12 @@ struct RecordedSize {
 };
 
 struct Production {
+  enum class Role : uint8_t { OTHER, COLOR, HISTORY };
   uint32_t order = 0;
   policy::WindowVotes views;
   bool depth = false;
   uint64_t allocation = 0;
+  Role role = Role::OTHER;
 };
 
 // Recording may be abandoned, reset or submitted more than once. Only the
@@ -136,11 +138,13 @@ struct Batch {
     at->second = {};
   }
 
-  void Write(graph::Id image, uint64_t window = 0, bool depth = false, uint64_t allocation = 0) {
+  void Write(graph::Id image, uint64_t window = 0, bool depth = false, uint64_t allocation = 0,
+             Production::Role role = Production::Role::OTHER) {
     if (!image) return;
     auto& target = produced[image];
     target.order = ++order;
     target.allocation = allocation;
+    target.role = role;
     target.depth |= depth;
     drew_depth |= depth;
     if (window) target.views.Add(window, 1);
@@ -153,6 +157,7 @@ struct Batch {
     if (const auto from = produced.find(source); from != produced.end()) {
       auto& target = produced[destination];
       target.depth = from->second.depth;
+      target.role = from->second.role;
       target.views = from->second.views;
     }
   }
@@ -196,6 +201,7 @@ class DisplayPath {
       }
       item.order = submitted_.order + writes.order;
       item.allocation = writes.allocation;
+      item.role = writes.role;
       item.depth = writes.depth;
       for (const auto& vote : writes.views.entries) {
         if (vote.draws) item.views.Add(vote.window, static_cast<uint32_t>(vote.draws));
@@ -240,7 +246,10 @@ class DisplayPath {
       return nullptr;
     };
     using database::Field;
-    const auto* targets = (pass.targets && GuideShader(*pass.targets) ? pass.targets : nullptr);
+    const bool tsr_relay = pass.TsrIntermediate() || (pass.targets && pass.targets->program
+        && pass.targets->program->pass == "tsr-resolve" && pass.targets->history < rc
+        && pass.targets->program->Get(Field::HISTORY).Direct());
+    const auto* targets = (pass.targets && (tsr_relay || GuideShader(*pass.targets)) ? pass.targets : nullptr);
     const bool secondary = targets && !targets->Temporal();
     const auto bound = [&](uint32_t i) {
       return i < rc && pass.reads[i].resource && pass.reads[i].whole && !pass.reads[i].simultaneous;
@@ -261,6 +270,8 @@ class DisplayPath {
     const bool fixed_output = targets && targets->output < wc && targets->program->Get(Field::PASS).Direct()
         && policy::PictureFormat(pass.writes[targets->output].format);
     const bool fixed_history = targets && bound(targets->history) && targets->program->Get(Field::HISTORY).Direct();
+    using Role = Production::Role;
+    uint32_t previous_history = rc, relay = rc;
     for (uint32_t i = 0; i < rc; ++i) {
       const auto& image = pass.reads[i];
       const auto id = Identity(image.resource);
@@ -273,6 +284,12 @@ class DisplayPath {
           && !submitted_.produced.contains(id)
           && (!image.allocation || !old->second.allocation || image.allocation == old->second.allocation);
       reads[i] = {id, image.width, image.height, image.format, false, false, made != nullptr, history, order};
+      if (history && targets && !secondary && bound(i) && old->second.role == Role::HISTORY) {
+        previous_history = previous_history == rc ? i : UINT32_MAX;
+      }
+      if (tsr_relay && made && bound(i) && (!image.allocation || !made->allocation || image.allocation == made->allocation)
+          && ((fixed_color && targets->color == i && made->role == Role::COLOR)
+              || (fixed_history && targets->history == i && made->role == Role::HISTORY))) relay = i;
       if (secondary || !image.whole || !made || (located_depth && located_motion)) continue;
       if (targets && (i == targets->motion || i == targets->depth || i == targets->history || i == targets->color)) continue;
       if (image.depth_target || made->depth) {
@@ -288,9 +305,10 @@ class DisplayPath {
       }
     }
     if (m < rc) reads[m].vectors = true;
-    if (fixed_history && reads[targets->history].drawnBefore) {
+    if (fixed_history && reads[targets->history].drawnBefore) previous_history = targets->history;
+    if (previous_history < rc) {
       for (uint32_t i = 0; i < rc; ++i) {
-        if (i != targets->history) reads[i].drawnBefore = false;
+        if (i != previous_history) reads[i].drawnBefore = false;
       }
     }
     for (uint32_t i = 0; i < wc; ++i) {
@@ -299,6 +317,14 @@ class DisplayPath {
     }
     auto edge = graph::Describe(!pass.pixel, pipeline, reads.data(), rc, writes.data(), wc);
     if (secondary) edge.temporal = false;
+    if (relay < rc && !located_motion && !located_depth) {
+      // The current update reads the composited colour, or the final
+      // resolve reads the history just written by the update. Unrelated
+      // history SRVs beside that exact resource do not own this edge.
+      edge.reads = 0;
+      edge.historical = 0;
+      edge.Read(reads[relay].id);
+    }
     if (targets) {
       const auto index = [](const auto& ids, uint32_t count, graph::Id id) {
         return static_cast<uint8_t>(std::find(ids, ids + count, id) - ids);
@@ -313,7 +339,14 @@ class DisplayPath {
       edge.shape = graph::Mix(edge.shape, targets->program->layout);
     }
     list.trace.Record(edge);
-    for (uint32_t i = 0; i < wc; ++i) list.Write(writes[i].id, 0, false, pass.writes[i].allocation);
+    for (uint32_t i = 0; i < wc; ++i) {
+      auto role = Role::OTHER;
+      if (targets && pass.Producer(i) && policy::PictureFormat(writes[i].format)) {
+        if (i == targets->next_history) role = Role::HISTORY;
+        else if (i == targets->next_color) role = Role::COLOR;
+      }
+      list.Write(writes[i].id, 0, false, pass.writes[i].allocation, role);
+    }
     const bool direct_m = edge.directedMotion < edge.reads, direct_d = edge.directedDepth < edge.reads;
     const auto candidate_motion = [&] {
       list.Candidate({reads[m].id, reads[m].id, true, 1, policy::VelocityRank(MotionReadingFormat(reads[m].format))});

@@ -71,6 +71,31 @@ struct Pass {
   bool unknown_writes = false;
   const shader_dx12::Targets* targets = nullptr;
   bool pixel = false;
+
+  const Binding* Producer(uint32_t index) const noexcept {
+    if (pixel || index >= writes.size()) return nullptr;
+    const auto& image = writes[index];
+    return image.resource && image.whole && !image.simultaneous ? &image : nullptr;
+  }
+
+  // The intermediate colour/history edge is narrower than the whole
+  // UAV table. Keep it separate from the pass's actual display output.
+  const Binding* TsrIntermediate() const noexcept {
+    if (!targets || !targets->program || !targets->program->pass.starts_with("tsr-")) return nullptr;
+    const auto* image = Producer(targets->next_history);
+    if (!image) image = Producer(targets->next_color);
+    return image && policy::PictureFormat(image->format) ? image : nullptr;
+  }
+
+  const Binding* ReadsProduced(const Binding& prior, DXGI_FORMAT view) const noexcept {
+    if (!prior.resource) return nullptr;
+    for (const auto& image : reads) {
+      if (image.resource == prior.resource && image.whole && !image.simultaneous && image.format == view
+          && image.width == prior.width && image.height == prior.height
+          && (!prior.allocation || !image.allocation || image.allocation == prior.allocation)) return &image;
+    }
+    return nullptr;
+  }
 };
 
 struct Constants : policy::Fsr2Constants {
@@ -314,11 +339,15 @@ struct History {
 // to suppress the original dispatch only after a successful replacement.
 class BuiltUpscaler {
   Match pending;
+  Binding translated_motion, translated_depth;
   uint64_t recording = 0;
   uint32_t looks = 0;
   bool located_inputs = false;
 
   void Invalidate(auto&& overwritten) noexcept {
+    for (auto* prior : {&translated_motion, &translated_depth}) {
+      if (prior->resource && overwritten(prior->resource)) *prior = {};
+    }
     for (auto* field : {&pending.accumulated, &pending.color, &pending.depth, &pending.motion}) {
       if (!field->resource || !overwritten(field->resource)) continue;
       if (!pending.accumulated.resource || field == &pending.accumulated) {
@@ -332,7 +361,10 @@ class BuiltUpscaler {
   }
 
  public:
-  bool Active() const noexcept { return located_inputs || pending.color.resource || pending.accumulated.resource; }
+  bool Active() const noexcept {
+    return located_inputs || pending.color.resource || pending.accumulated.resource
+        || translated_motion.resource || translated_depth.resource;
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   const Match& Observed() const noexcept { return pending; }
 #endif
@@ -385,6 +417,21 @@ class BuiltUpscaler {
     // A game's own exposure pass can precede FSR's luminance pyramid.
     // Keep the last single picture until the depth/vector pass binds its inputs.
     using database::Field;
+    if (pass.targets && pass.targets->program) {
+      const auto& stage = pass.targets->program->pass;
+      if (stage == "velocity-conversion" || stage == "fsr2-motion" || stage == "fsr2-depth") {
+        // The game has not executed the dispatch yet. Hold only the
+        // location until a later SRV read identifies the actual input.
+        const bool motion = stage != "fsr2-depth";
+        const auto* write = pass.Producer(motion ? pass.targets->next_motion : pass.targets->next_depth);
+        auto& prior = motion ? translated_motion : translated_depth;
+        prior = write ? *write : Binding{};
+        if (write) {
+          recording = serial;
+          return {};
+        }
+      }
+    }
     const auto* targets = (pass.targets && pass.targets->program && pass.targets->program->pass.starts_with("fsr2")
                                ? pass.targets : nullptr);
     const auto directed = [&](Field field, uint32_t slot) -> const Binding* {
@@ -395,12 +442,15 @@ class BuiltUpscaler {
     const std::string_view phase = targets ? std::string_view(targets->program->pass) : std::string_view{};
     const bool reconstruct = phase == "fsr2-reconstruct";
     const bool seek_inputs = !located_inputs && !pending.accumulated.resource;
-    if ((seek_inputs && phase == "fsr2-luminance") || (phase == "fsr2-prepare" && !pending.accumulated.resource)) {
+    if ((seek_inputs && (phase == "fsr2-luminance" || phase == "fsr2-color"))
+        || (phase == "fsr2-prepare" && !pending.accumulated.resource)) {
       const auto* picture = directed(Field::COLOR, targets->color);
       if (picture && policy::PictureFormat(picture->format)) {
         // Some games prepare the jittered picture after reconstruction.
         for (auto* input : {&pending.depth, &pending.motion}) {
-          if (input->resource == picture->resource || input->width != picture->width || input->height != picture->height) {
+          const bool fits = input == &pending.motion ? input->width == picture->width && input->height == picture->height
+                                                     : input->width >= picture->width && input->height >= picture->height;
+          if (input->resource == picture->resource || !fits) {
             *input = {};
           }
         }
@@ -436,19 +486,26 @@ class BuiltUpscaler {
       const Binding* depth = nullptr;
       const Binding* rejected = nullptr;
       if (targets) {
-        const auto fits = [&](const Binding* image) {
+        const auto fits = [&](const Binding* image, bool plane) {
           return image && image->resource != color.resource
-              && (!color.resource || (image->width == color.width && image->height == color.height));
+              && (!color.resource || (plane ? image->width >= color.width && image->height >= color.height
+                                             : image->width == color.width && image->height == color.height));
         };
         const auto* vectors = directed(Field::MOTION, targets->motion);
-        if (fits(vectors)) {
+        if (fits(vectors, false)) {
           const auto encoding = ParseMotionEncoding(targets->program->Get(Field::MOTION).value, true);
           if (encoding.Supported(vectors->format) && !encoding.yz && !encoding.ObjectVelocity()
               && !encoding.CurrentJitter()) motion = vectors;
           else rejected = vectors;
+        } else if (reconstruct) {
+          const auto* translated = pass.ReadsProduced(translated_motion, DXGI_FORMAT_R16G16_FLOAT);
+          if (fits(translated, false)) motion = translated;
         }
         const auto* plane = directed(Field::DEPTH, targets->depth);
-        if (fits(plane) && plane != vectors) depth = plane;
+        if (!plane && reconstruct) plane = pass.ReadsProduced(translated_depth, DXGI_FORMAT_R32_FLOAT);
+        // FSR can read the render-sized upper-left region of an engine's
+        // full-size DSV. The SDK constants supply its actual view extent.
+        if (fits(plane, true) && plane != vectors && plane != motion) depth = plane;
       }
       const bool fixed_motion = motion != nullptr, fixed_depth = depth != nullptr;
       const Binding* packed = nullptr;
@@ -497,6 +554,7 @@ class BuiltUpscaler {
         if (depth) pending.depth = *depth;
         located_inputs = true;
         recording = serial;
+        translated_motion = translated_depth = {};
       }
       return std::nullopt;
     }

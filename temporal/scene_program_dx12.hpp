@@ -30,6 +30,8 @@ struct Targets {
   uint32_t hudless = UINT32_MAX, ui = UINT32_MAX;
   std::shared_ptr<const database::program::Bindings> vertex_program;
   uint32_t vertex_camera = UINT32_MAX;
+  uint32_t next_color = UINT32_MAX, next_history = UINT32_MAX;
+  uint32_t next_motion = UINT32_MAX, next_depth = UINT32_MAX;
 
   bool Temporal() const noexcept {
     return program && (program->pass == "taa" || program->pass == "taau" || program->pass == "tsr");
@@ -39,6 +41,20 @@ struct Targets {
     using database::Field;
     if (!program || slot == UINT32_MAX) return;
     if (write) {
+      if (!pixel) {
+        // A shader can read an older history and write its successor,
+        // or read object velocity and write a different motion encoding.
+        // Neither destination is automatically the displayed picture.
+        const auto producer = [&](Field role, uint32_t& target) {
+          const auto& field = program->GetWrite(role);
+          if (field.slot != slot || !field.Direct() || !field.Fits(format)
+              || field.method != "shader.uav" || field.value != "uav") return false;
+          target = index;
+          return true;
+        };
+        if (producer(Field::COLOR, next_color) || producer(Field::HISTORY, next_history)
+            || producer(Field::MOTION, next_motion) || producer(Field::DEPTH, next_depth)) return;
+      }
       const auto& result = program->Get(Field::PASS);
       if (result.method == "shader.output" && result.slot == slot && result.Fits(format)
           && result.value == (pixel ? "rtv" : "uav")) {

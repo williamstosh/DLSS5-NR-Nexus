@@ -188,6 +188,62 @@ void CheckRecognition() {
     result = direct.Record({pictures, writes, 320, 180, 1, {8, 8, 1}, true, &fields}, modern);
     Check(result && result->depth.resource == direct.depth.resource && !result->motion.resource,
           "independent named depth with unresolved FSR motion");
+
+    // Neither translation dispatch owns an FSR output. Attribute each
+    // guide only through the actual consumer view, even among lookalikes.
+    enum class Loss { NONE, OVERWRITE, RECYCLE, ALIAS };
+    const auto converted = [&](bool engine, Loss loss) {
+      auto translate = std::make_shared<db::program::Bindings>();
+      translate->pass = engine ? "velocity-conversion" : "fsr2-motion";
+      translate->GetWrite(Field::MOTION) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.uav", .value = "uav"};
+      translate->Get(Field::MOTION) = {.state = db::State::CONFIRMED, .slot = 1, .method = "shader.srv", .value = "srv"};
+      shader12::Targets origin{.program = translate};
+      origin.View(1, 1, DXGI_FORMAT_R16G16_UNORM, false);
+      origin.View(0, 0, DXGI_FORMAT_R16G16_FLOAT, true);
+      auto converted_motion = direct.vectors;
+      converted_motion.state = Recording::UAV;
+      converted_motion.allocation = 17;
+      Check(origin.motion == 1 && origin.next_motion == 0 && origin.output == UINT32_MAX
+                && !direct.Record({.writes = {&converted_motion, 1}, .targets = &origin}),
+            "u0 motion must not replace t1 or become a presented output");
+      if (loss == Loss::OVERWRITE) direct.chain.Write(converted_motion.resource);
+      if (loss == Loss::ALIAS) {
+        direct.chain.Alias(converted_motion.resource, nullptr, [](auto*) { return ::scene_feed::order::Placement{}; });
+      }
+      auto inputs = guides;
+      inputs[3].allocation = loss == Loss::RECYCLE ? 18 : 17;
+      fields.depth = UINT32_MAX;
+      if (engine) {
+        inputs[2].width = 2560;
+        inputs[2].height = 1440;
+        fields.depth = 2;
+      } else {
+        translate->pass = "fsr2-depth";
+        translate->GetWrite(Field::MOTION) = {};
+        translate->GetWrite(Field::DEPTH) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.uav", .value = "uav"};
+        origin = {.program = translate};
+        origin.View(0, 0, direct.depth.format, true);
+        Check(!direct.Record({.writes = {&direct.depth, 1}, .targets = &origin}), "u0 depth is not a display image");
+      }
+      program->pass = engine ? "fsr2-luminance" : "fsr2-color";
+      direct.Record({.reads = pictures, .writes = {&direct.luminance, 1}, .targets = &fields});
+      program->pass = "fsr2-reconstruct";
+      direct.Record({.reads = inputs, .writes = {&direct.dilated, 1}, .targets = &fields});
+      program->pass = "fsr2-accumulate";
+      return direct.Record({pictures, writes, 320, 180, 1, {8, 8, 1}, true, &fields}, modern);
+    };
+    for (bool engine : {false, true}) {
+      const auto located = converted(engine, Loss::NONE);
+      Check(located && located->motion.resource == direct.vectors.resource && located->motion.state == Recording::READ
+                && located->depth.resource == direct.depth.resource && located->depth.width == (engine ? 2560u : 1706u)
+                && located->numbers.scaleY == modern[19] && located->numbers.renderWidth == 1280,
+            "written guides require a live SRV, the effective viewport and the SDK's motion scale");
+      for (const auto loss : {Loss::OVERWRITE, Loss::RECYCLE, Loss::ALIAS}) {
+        const auto invalid = converted(engine, loss);
+        Check(invalid && !invalid->motion.resource && invalid->depth.resource == direct.depth.resource,
+              "overwritten or recycled translation should retire only that UAV");
+      }
+    }
   }
   for (auto format : {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R16G16_SNORM,
                       DXGI_FORMAT_R16G16B16A16_SNORM}) {
@@ -445,6 +501,86 @@ void CheckTemporalPath() {
   Check(offer && offer->replaceable && !offer->auxiliary && offer->family == taa::Family::eUnreal4,
         "single-UAV feedback did not recover with the engine profile");
   Check(!run(12, false, true, true, true), "reallocated feedback reused its previous address");
+}
+
+void CheckUavRelations() {
+  namespace taa = renodx::addons::dlss5::scene_feed::taa_dx12;
+  const auto srv = [](uint32_t slot) {
+    return db::program::Binding{.state = db::State::CONFIRMED, .slot = slot, .method = "shader.srv", .value = "srv"};
+  };
+  const auto uav = [](uint32_t slot, bool output = false) {
+    return db::program::Binding{.state = db::State::CONFIRMED, .slot = slot,
+                                .method = output ? "shader.output" : "shader.uav", .value = "uav"};
+  };
+  Recording images;
+  auto program = std::make_shared<db::program::Bindings>();
+  program->pass = "taa";
+  program->Get(Field::HISTORY) = srv(5);
+  program->GetWrite(Field::HISTORY) = uav(0);
+  program->Get(Field::PASS) = uav(3, true);
+  shader12::Targets taa_slots{.program = program};
+  taa_slots.View(0, 1, images.history.format, true);
+  taa_slots.View(5, 0, images.history.format, false);
+  taa_slots.View(3, 0, images.output.format, true);
+  Check(taa_slots.history == 0 && taa_slots.next_history == 1 && taa_slots.output == 0,
+        "previous history t5, next history u0 and output u3 must stay distinct");
+  taa::DisplayPath path;
+  path.Begin(7);
+  taa::Batch batch;
+  const std::array taa_writes{images.output, images.accumulated};
+  path.Observe(batch, 72, {.reads = {&images.history, 1}, .writes = taa_writes, .targets = &taa_slots});
+  using Role = taa::Production::Role;
+  Check(batch.produced.at(taa::Identity(images.accumulated.resource)).role == Role::HISTORY
+            && batch.produced.at(taa::Identity(images.output.resource)).role == Role::OTHER,
+        "an auxiliary history must not assign the display target");
+  batch.Write(taa::Identity(images.accumulated.resource));
+  Check(batch.produced.at(taa::Identity(images.accumulated.resource)).role == Role::OTHER, "history survived overwrite");
+  batch.Reset();
+
+  auto dilation = std::make_shared<db::program::Bindings>();
+  dilation->pass = "tsr-dilate";
+  dilation->Get(Field::DEPTH) = srv(0);
+  shader12::Targets head{.program = dilation, .depth = 0};
+  const Pass first{.reads = {&images.depth, 1}, .writes = {&images.dilated, 1}, .targets = &head};
+  auto other_depth = images.depth, other_velocity = images.dilated;
+  other_depth.resource = images.Id(8);
+  other_velocity.resource = images.Id(9);
+  path.Observe(batch, 73, first);
+  path.Observe(batch, 73, {.reads = {&other_depth, 1}, .writes = {&other_velocity, 1}, .targets = &head});
+  program->pass = "tsr-rejectshading";
+  program->Get(Field::PASS) = {};
+  program->GetWrite(Field::HISTORY) = {};
+  program->GetWrite(Field::COLOR) = uav(4);
+  shader12::Targets reject{.program = program};
+  reject.View(4, 0, images.color.format, true);
+  const Pass shade{.reads = {&images.dilated, 1}, .writes = {&images.color, 1}, .targets = &reject};
+  Check(shade.TsrIntermediate() == &images.color && reject.output == UINT32_MAX, "composited color u4");
+  path.Observe(batch, 74, shade);
+  path.Submit(batch);
+  batch.Reset();
+  program->pass = "tsr-update";
+  program->Get(Field::COLOR) = srv(0);
+  program->GetWrite(Field::COLOR) = {};
+  program->GetWrite(Field::HISTORY) = uav(0);
+  shader12::Targets update{.program = program, .color = 0};
+  update.View(0, 0, images.history.format, true);
+  const std::array update_reads{images.color, other_velocity};
+  const Pass make_history{.reads = update_reads, .writes = {&images.history, 1}, .targets = &update};
+  Check(make_history.TsrIntermediate() == &images.history && update.output == UINT32_MAX, "TSR history u0");
+  path.Observe(batch, 75, make_history);
+  program->pass = "tsr-resolve";
+  program->Get(Field::HISTORY) = srv(0);
+  program->GetWrite(Field::HISTORY) = {};
+  program->Get(Field::PASS) = uav(0, true);
+  shader12::Targets resolve{.program = program, .history = 0, .output = 0};
+  const std::array resolve_reads{images.history, other_velocity};
+  path.Observe(batch, 76, {.reads = resolve_reads, .writes = {&images.output, 1}, .targets = &resolve});
+  path.Submit(batch);
+  batch.Reset();
+  Check(!path.Finish(taa::Identity(images.output.resource)), "TSR relay is not a replacement receipt");
+  const auto discovered = path.Observe(batch, 73, first);
+  Check(discovered && discovered->guides_only && discovered->depth.resource == images.depth.resource,
+        "the actual color and history chain must beat unrelated same-format reads across lists");
 }
 
 void CheckProgramBindings() {
@@ -911,6 +1047,7 @@ int main() try {
   CheckRecognition();
   CheckTemporalPath();
   CheckProgramBindings();
+  CheckUavRelations();
   renodx::addons::dlss5::scene_feed::taa_dx12::camera_test::CheckProgramCamera();
   CheckDeferredPhase();
   CheckDirectedConstants();

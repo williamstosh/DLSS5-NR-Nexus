@@ -654,10 +654,14 @@ inline void Observe(Recording* record, Device* owner, const Stage& stage, const 
   }
   // Reuse each read in the submitted operation stream. Multi-output TSR
   // kernels can forward velocity and history through non-colour images.
+  const fsr::Pass pass{reads, writes, x, y, z, shader.threads, unknown_writes, &targets, pixel};
   const bool follow = post && (tsr || guides || (writes.size() == 1 && fsr::policy::PictureFormat(writes.front().format)));
+  const bool resolve = tsr && targets.program->pass == "tsr-resolve" && targets.history < reads.size()
+      && targets.program->Get(scene_feed::database::Field::HISTORY).Direct();
   if (follow || guides) rec.operations.push_back({.kind = Operation::BEGIN_POST});
   for (const auto& read : reads) {
-    const bool transfer = follow && read.whole && (tsr || guides || fsr::policy::PictureFormat(read.format));
+    const bool transfer = follow && read.whole && (!resolve || &read == &reads[targets.history])
+        && (tsr || guides || fsr::policy::PictureFormat(read.format));
     rec.operations.push_back({.kind = Operation::READ, .resource = read.resource,
                               .source = transfer ? read.resource : nullptr, .state = read.state});
   }
@@ -665,8 +669,10 @@ inline void Observe(Recording* record, Device* owner, const Stage& stage, const 
     for (const auto& write : writes) rec.operations.push_back({.resource = write.resource});
   }
   if (follow) {
+    const auto* relay = targets.output < writes.size() && targets.program->Get(scene_feed::database::Field::PASS).Direct()
+        ? &writes[targets.output] : pass.TsrIntermediate();
     for (size_t i = 0; i < writes.size(); ++i) {
-      if (!writes[i].whole || (targets.output < writes.size() && targets.output != i)) continue;
+      if (!writes[i].whole || (relay && relay != &writes[i])) continue;
       rec.operations.push_back({.kind = Operation::POST, .resource = writes[i].resource});
     }
   }
@@ -699,7 +705,6 @@ inline void Observe(Recording* record, Device* owner, const Stage& stage, const 
     if (index - root_count >= cbvs.size()) return {};
     return upload(cbvs[index - root_count].source, values);
   };
-  const fsr::Pass pass{reads, writes, x, y, z, shader.threads, unknown_writes, &targets, pixel};
   std::optional<fsr::Match> match;
   if (!pixel) {
     match = rec.upscaler.Dispatch(1, pass, [&](auto accept) {
