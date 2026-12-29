@@ -30122,12 +30122,29 @@ inline bool CarrierSrRequested() noexcept {
       sr::video::Requested());
 }
 
+inline bool SceneSrStartupRequested() noexcept {
+  if (bridge::IsCarrierProcess() || sr::video::Requested() || !scene_feed::Enabled() || !sr::enabled.load()) return false;
+  const auto ratio = sr::ResolveRatio(sr::GameMode::NATIVE_AA, true);
+  return !ratio.Automatic() && ratio.EngineRatio() && ratio.EngineRatio() < 10000
+      && scene_feed::engine::UnityRuntime();
+}
+
+inline bool SceneSrAttached(IDXGISwapChain* chain) noexcept {
+  UINT marker = 0, bytes = sizeof(marker);
+  return chain && SUCCEEDED(chain->GetPrivateData(temporal_backend::SCENE_SR_FRONTEND_DXGI, &bytes, &marker))
+      && bytes == sizeof(marker) && marker == 1;
+}
+
+inline bool SceneSrActive() noexcept {
+  return sr::enabled.load() && (scene_feed::Enabled() || sr::AllowPresentDlaa());
+}
+
 inline bool OutputRequested() noexcept {
   return sr::video::Requested() || CarrierSrRequested();
 }
 
-inline bool OwnsNr() noexcept {
-  if (!OutputRequested() || !enabled.load()) return false;
+inline bool OwnsNr(bool scene_sr = false) noexcept {
+  if ((!OutputRequested() && !scene_sr) || !enabled.load()) return false;
   if (LiteAutomatic()) return true;
   if (hook_point.load() != kHookPresent) return false;
   const auto plan = RequestedStagePlan();
@@ -39938,6 +39955,10 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
       || (current && stream->present_sr == PresentSrChoice::GAME_SR);
   const bool same_output = stream && scene_feed::Enabled() && stream->scene_generation == scene_feed::Generation()
       && scene.frame.output == stream->application_output && scene.epoch == stream->application_output.generation;
+  if (same_output && stream->scene_sr_frontend && scene.plan.demand.sr_at_present
+      && !upstream && recent_sr && scene.sr_size.Valid()) {
+    return {scene.sr_size.NativeSize() ? "Present DLAA" : "Present DLSS SR", nullptr, scene.sr_size, true};
+  }
   if (same_output && !scene.plan.demand.sr_at_present) {
     // A delayed conditional writer is still reportable, unless the current
     // frame has its own upstream activity. Keep current writeback authoritative.

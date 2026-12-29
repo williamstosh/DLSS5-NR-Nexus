@@ -426,11 +426,30 @@ ScreenState Inspect(HWND window) noexcept {
   return control.frame.window == window ? control.state : ScreenState{};
 }
 
+// The source resize requested through Unity must not resize the independently
+// owned physical chain. Later unrelated window or game size changes stay live.
+bool RetainedUnityOutput(HWND window, uint32_t source_width, uint32_t source_height,
+                         uint32_t& width, uint32_t& height) noexcept {
+  std::lock_guard lock(control_mutex);
+  if (control.frame.window != window || !control.frame.owner || !control.frame.independent
+      || control.frame.engine != Id::UNITY || !control.source.posted.width) return false;
+  const ScreenFrame source{.width = source_width, .height = source_height};
+  if (!control.source.posted.Matches(source) && !control.source.Current(source)
+      && (control.source.current_applied || control.source.requested_from.Matches(source))) return false;
+  width = control.frame.output_width;
+  height = control.frame.output_height;
+  return width && height;
+}
+
 struct RegisterDriver {
   RegisterDriver() noexcept {
     driver.present = &Update;
     driver.release = &Stop;
     driver.applied = &Inspect;
+    driver.unity_runtime = +[]() noexcept {
+      return unity::Detect() != unity::Runtime::eNone || GetModuleHandleW(L"UnityPlayer.dll");
+    };
+    driver.retained_unity_output = &RetainedUnityOutput;
 #if defined(_WIN64)
     driver.offset = +[](uint32_t width, uint32_t height, float& x, float& y) noexcept {
       // A Bridge can observe the engine's existing offset without asking

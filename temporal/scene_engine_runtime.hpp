@@ -253,6 +253,8 @@ struct ScreenDriver {
   void (*release)(uintptr_t) noexcept = nullptr;
   ScreenState (*applied)(HWND) noexcept = nullptr;
   bool (*offset)(uint32_t, uint32_t, float&, float&) noexcept = nullptr;
+  bool (*unity_runtime)() noexcept = nullptr;
+  bool (*retained_unity_output)(HWND, uint32_t, uint32_t, uint32_t&, uint32_t&) noexcept = nullptr;
 };
 inline ScreenDriver driver;
 
@@ -266,6 +268,13 @@ inline void Release(uintptr_t owner = 0) noexcept {
 
 inline ScreenState Applied(HWND window) noexcept {
   return driver.applied && window ? driver.applied(window) : ScreenState{};
+}
+
+inline bool UnityRuntime() noexcept { return driver.unity_runtime && driver.unity_runtime(); }
+
+inline bool RetainedUnityOutput(HWND window, uint32_t source_width, uint32_t source_height,
+                                uint32_t& width, uint32_t& height) noexcept {
+  return driver.retained_unity_output && driver.retained_unity_output(window, source_width, source_height, width, height);
 }
 
 }  // namespace renodx::addons::dlss5::scene_feed::engine

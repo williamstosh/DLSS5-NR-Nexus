@@ -966,7 +966,13 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         || captured.producer_fence == nullptr || captured.producer_value == 0
         || captured.buffer_generation == 0 || captured.application_attempt == 0) return;
     const BridgeDeviceLock depth_section;
-    if (!depth_section.OwnsSection()) return;
+    if (!depth_section.OwnsSection()) {
+      // CapturePreEffects invokes this reader synchronously on the
+      // application's immediate D3D11 Present thread.
+      Microsoft::WRL::ComPtr<ID3D11Device> application_device;
+      captured.application_color->GetDevice(&application_device);
+      if (!application_device || !dx11_context_state::Flags(application_device.Get())) return;
+    }
     RuntimeLock lock(runtime_mutex);
     const auto entry = present_streams.find(request.logical);
     if (entry == present_streams.end() || request.output != entry->second.application_output
@@ -990,10 +996,12 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     const bool fg_guides = stream.temporal_fg_owner && EffectiveIndependentFgEnabled()
         && !WriterUsesColorOnly(stream.temporal_fg_ui)
         && stream.temporal_frontend == reinterpret_cast<uintptr_t>(captured.frontend);
-    const bool video_guides = video::UsesGuides() && video::Attached(captured.frontend)
+    const bool scene_sr = video::SceneSrAttached(captured.frontend) && video::SceneSrActive();
+    const bool video_guides = video::UsesGuides(captured.frontend) && video::Attached(captured.frontend)
         && stream.standalone_source.Matches(reinterpret_cast<uintptr_t>(captured.frontend), application_color,
             captured.buffer_generation, captured.application_attempt, request.epoch, request.sequence);
-    const bool sr_layer = request.layer.converted && stream.present_sr == PresentSrChoice::DLAA;
+    const bool sr_layer = request.layer.converted
+        && (stream.present_sr == PresentSrChoice::DLAA || (scene_sr && stream.present_sr != PresentSrChoice::GAME_SR));
     if ((!fg_guides && !video_guides && !sr_layer)
         || stream.temporal_epoch != request.epoch || pair.current.source.sequence != request.sequence
         || !stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_media_source.associated
@@ -1023,7 +1031,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     if (request.partial_capture != 0
         && (!share_with_nr || native_guides == nullptr || native_guides->serial != request.partial_capture)) return;
     const bool native_only = !TemporalGuideEstimationEnabled();
-    const bool video_nr = video_guides && video::OwnsNr();
+    const bool video_nr = video_guides && video::OwnsNr(video::SceneSrAttached(captured.frontend));
     const auto* scene = StandaloneSceneFieldsDx11(stream);
     if (native_only && !native_guides && !scene) return;
     if (native_guides != nullptr && native_guides->dx11_ordered_sr_output) share_with_nr = false;
@@ -1337,13 +1345,21 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       : api == reshade::api::device_api::d3d12 ? module->owns_frontend12 : module->owns_frontend11);
   const bool has_frontend = owns != nullptr && owns(frontend);
   const bool video_output = has_frontend && video::Attached(frontend);
+  const bool scene_sr_frontend = video_output && api == reshade::api::device_api::d3d11 && video::SceneSrAttached(frontend);
+  const bool scene_sr_active = scene_sr_frontend && video::SceneSrActive();
+  temporal_backend::VideoExtent scene_sr_output{};
+  if (scene_sr_frontend) {
+    UINT bytes = sizeof(scene_sr_output);
+    if (FAILED(frontend->GetPrivateData(temporal_backend::VIDEO_OUTPUT_EXTENT_DXGI, &bytes, &scene_sr_output))
+        || bytes != sizeof(scene_sr_output)) scene_sr_output = {};
+  }
   if (!video_output && api == reshade::api::device_api::d3d12 && video::CarrierSrRequested()
       && scene_feed::Enabled() && temporal_callbacks_active.load(std::memory_order_acquire) && hooks_enabled.load()) {
     video::RequestSourceScreen(0, 0, static_cast<HWND>(swapchain->get_hwnd()));
   }
   temporal_backend::HdrTargetDx12 hdr_target;
   const bool hdr_enabled = has_frontend && hdr_output::Attached(frontend, &hdr_target);
-  const bool video_guides = video_output && video::UsesGuides();
+  const bool video_guides = video_output && video::UsesGuides(frontend);
   uint32_t installed_engine = UINT32_MAX;
   UINT installed_size = sizeof(installed_engine);
   if (has_frontend && (FAILED(frontend->GetPrivateData(kIndependentFrontendEngine, &installed_size, &installed_engine))
@@ -1738,13 +1754,14 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
     stream.temporal_video_input = video_output ? temporal_backend::VideoExtent{width, height} : temporal_backend::VideoExtent{};
+    stream.scene_sr_frontend = scene_sr_frontend;
     stream.layer_color_changed = hdr_enabled && hdr_output::ChangesLayerColor(application_format, space, hdr_target);
     if (api == reshade::api::device_api::d3d11) {
       auto& layers = stream.discovered_layers;
       const bool layer_fg = stream.temporal_fg_owner && !color_only && !stream.layer_color_changed
           && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
-      const bool layer_sr = has_frontend && PresentSrRequested() && sr::AllowPresentDlaa();
-      const bool wants_layer = (layer_fg || layer_sr) && !video_output
+      const bool layer_sr = has_frontend && ((PresentSrRequested() && sr::AllowPresentDlaa()) || scene_sr_active);
+      const bool wants_layer = (layer_fg || layer_sr) && (!video_output || scene_sr_active)
           && module && module->capture_pre_effects_with_layer11 && scene_feed::Enabled();
       if (layers && (!wants_layer || layers->generation != scene_feed::Generation())) layers.reset();
       if (wants_layer) GuardHook([&] {
@@ -1871,7 +1888,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool nr_present = LiteAutomatic() ? lite_present : NeedsPresentNrGroup();
     const bool ordinary_sr = !video_output && PresentSrRequested();
     const bool dlaa_consumer = ordinary_sr && sr::AllowPresentDlaa();
-    const bool carrier_sr = video_output && video::CarrierSrRequested();
+    const bool carrier_sr = video_output && (video::CarrierSrRequested() || scene_sr_active);
     if (ordinary_sr) {
       stream.present_sr = dlaa_consumer ? PresentSrChoice::COLOR_UNAVAILABLE : PresentSrChoice::UNSUPPORTED_RATIO;
       if (!dlaa_consumer) {
@@ -1883,7 +1900,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool temporal_pass = api == reshade::api::device_api::d3d11 && ordinary_sr && scene_feed::Enabled()
         && !estimated_only && !foreign && !external_native;
     scene_feed::Demand demand{
-        .nr = nr_present || (video_output && video::OwnsNr()),
+        .nr = nr_present || (video_output && video::OwnsNr(scene_sr_frontend)),
         .sr = temporal_pass || dlaa_consumer || carrier_sr,
         .fg = (stream.temporal_fg_owner && !color_only) || stream.temporal_provider_consumer,
         .allow_estimation = TemporalGuideEstimationEnabled(),
@@ -1957,7 +1974,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         capture = scene_capture_active.load(std::memory_order_acquire);
 #endif
         const bool full = eligible && full_dx11_pre_effects_event && !fg::xefg::InProxyPresent();
-        const bool interested = discovery_enabled && full && (demand.nr || demand.fg || temporal_pass || dlaa_consumer)
+        const bool interested = discovery_enabled && full && (demand.nr || demand.fg || temporal_pass || dlaa_consumer || scene_sr_active)
             && hooks_enabled.load(std::memory_order_acquire) && Dx11NativeRoute() && D3D11OnlySession();
         bool discover = false;
         bool discover_depth = false;
@@ -1984,15 +2001,21 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             const auto buffer_identity = reinterpret_cast<uintptr_t>(
                 renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(color.handle)));
             auto* displayed = reinterpret_cast<IUnknown*>(color.handle);
-            const bool upstream = (temporal_pass || dlaa_consumer)
+            const bool upstream = (temporal_pass || dlaa_consumer || scene_sr_active)
                 && HasPresentSrActivity(stream, true, displayed, context_identity);
-            const bool takeover = temporal_pass && !upstream;
+            const bool scene_at_output = scene_sr_active && scene_sr_output.width == application->region.width
+                && scene_sr_output.height == application->region.height;
+            // URP and any other game-owned low-resolution pass can already
+            // write a full-size application image. A reduced application
+            // buffer instead leaves the final larger write to its frontend.
+            const bool takeover = (temporal_pass || scene_at_output) && !upstream;
+            const bool frontend_takeover = scene_sr_active && !upstream;
             // NR reads the latest private copies on this immediate context.
             // A standalone reader can use a different, ordered SDK view.
             bool draw_delivered = false, camera_observed = false;
             uint32_t scene_width = 0, scene_height = 0;
-            bool need_motion = takeover;
-            bool need_depth = takeover;
+            bool need_motion = takeover || frontend_takeover;
+            bool need_depth = takeover || frontend_takeover;
             const auto complete = [&](PresentGuideSet::NrFields supplied) {
               discover_camera |= demand.WantsGameMotion() && !supplied.motion;
               need_motion |= discover_camera;
@@ -2089,14 +2112,26 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 : scene_feed::engine::Result{};
             const auto& fields = stream.scene_fields;
             const bool pass_size = fields && (fields->shader_generation || camera_observed);
+            const bool independent_scene = scene_sr_frontend && scene_sr_output.width && scene_sr_output.height;
+            const auto prior = independent_scene ? scene_feed::Read(output) : scene_feed::Snapshot{};
+            const bool frontend_delivered = independent_scene && prior.Recent(scene_feed::Consumer::SR, now)
+                && prior.sr_size.render_width == application->region.width && prior.sr_size.render_height == application->region.height
+                && prior.sr_size.output_width == scene_sr_output.width && prior.sr_size.output_height == scene_sr_output.height;
+            if (scene_sr_frontend && (upstream || committed)) {
+              stream.present_sr = PresentSrChoice::GAME_SR;
+              demand.sr_at_present = false;
+            }
             const auto applied = update_engine({
-                .width = pass_size ? fields->width : 0, .height = pass_size ? fields->height : 0,
-                .output_width = application->region.width, .output_height = application->region.height,
+                .width = independent_scene ? application->region.width : pass_size ? fields->width : 0,
+                .height = independent_scene ? application->region.height : pass_size ? fields->height : 0,
+                .output_width = independent_scene ? scene_sr_output.width : application->region.width,
+                .output_height = independent_scene ? scene_sr_output.height : application->region.height,
                 .vectors = inspect && need_motion,
                 // UE4's requested engine size is independent of whether
                 // this base supplied a replacement (loading screens included).
-                .sr = takeover && (engine.id == scene_feed::engine::Id::UNREAL || !stream.dx11_sr_delivered || committed),
-                .delivered = committed,
+                .sr = (independent_scene && frontend_takeover)
+                    || (takeover && (engine.id == scene_feed::engine::Id::UNREAL || !stream.dx11_sr_delivered || committed)),
+                .delivered = committed || frontend_delivered, .independent = independent_scene,
                 .scale_draw = takeover, .draw_delivered = draw_delivered,
                 .scene_width = fields && fields->depth ? fields->width : scene_width,
                 .scene_height = fields && fields->depth ? fields->height : scene_height,
@@ -2780,7 +2815,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     // A valid layer can still need this capture after an earlier producer
     // has supplied every motion/depth field. Never rerun that producer.
     const bool layer_frame = full_dx11_pre_effects_event && stream.temporal_source_new && !stream.temporal_source_pending
-        && !stream.temporal_media_source.associated && (fg_guides || stream.present_sr == PresentSrChoice::DLAA);
+        && !stream.temporal_media_source.associated && (fg_guides || stream.present_sr == PresentSrChoice::DLAA
+            || (scene_sr_active && stream.present_sr != PresentSrChoice::GAME_SR));
     if (layer_frame && !before_ui && nothing_over && stream.discovered_layers) {
       stream.discovered_layers->Quiet(stream.temporal_epoch, sequence);
     }
@@ -3322,8 +3358,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const bool early_guides = turn == StandaloneSourceTurn::EARLY_GUIDES;
   if (api != reshade::api::device_api::d3d12 && (!bridged || !before_nr)) return;
   const bool fg_requested = IndependentFgEnabledForEngine(independent_fg_startup_engine.load(std::memory_order_acquire));
-  const bool video_guides = early_guides && video::UsesGuides()
-      && video::Attached(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()));
+  const auto video_chain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
+  const bool video_guides = early_guides && video::UsesGuides(video_chain) && video::Attached(video_chain);
   const bool game_input = !bridged && fg::input::route.ForFrontend(static_cast<uintptr_t>(swapchain->get_native()))
       != fg::input::Source::NEXUS;
   if (game_input && !early_guides && !before_nr) return;
@@ -7205,7 +7241,10 @@ inline HRESULT CreateIndependentDxgiRoute(
   if (initial && engine != kDlssMfgEngine && !initial->independent_matches) return S_FALSE;
   const bool independent = rebind ? (rebind->fg != 0) : legacy ? EffectiveIndependentFgEnabled() : IndependentFgEnabledForEngine(engine);
   const bool present_sr = video::CarrierSrRequested() && video::CanAttachPresentSr(request->window, *request->description);
-  const bool use_video = sr::video::Requested() || present_sr;
+  Microsoft::WRL::ComPtr<ID3D11Device> scene_device;
+  const bool scene_sr = video::SceneSrStartupRequested()
+      && SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&scene_device)));
+  const bool use_video = sr::video::Requested() || present_sr || scene_sr;
   const bool use_hdr = hdr::Requested() && !request->description->Stereo
       && !(request->description->Flags & (DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED | DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT));
   const bool direct_output = (use_video || use_hdr) && !independent;
@@ -7225,8 +7264,8 @@ inline HRESULT CreateIndependentDxgiRoute(
     GuardHook([&] {
       const auto& description = *request->description;
       std::ostringstream message;
-      message << (dlss_mfg ? "DLSS MFG" : guided ? "Independent XeFG" : present_sr ? "Present DLSS SR"
-                                                                                    : use_video ? "VSR" : "SDR to HDR")
+      message << (dlss_mfg ? "DLSS MFG" : guided ? "Independent XeFG" : scene_sr ? "Scene Feed SR"
+                  : present_sr ? "Present DLSS SR" : use_video ? "VSR" : "SDR to HDR")
               << " startup: window=" << request->window << ' '
               << description.Width << 'x' << description.Height << " format=" << description.Format
               << " outcome=" << outcome;
@@ -7628,7 +7667,7 @@ inline HRESULT CreateIndependentDxgiRoute(
       if (context == nullptr || EnsureBridgeUp(context.Get(), false) != kBridgeReady
           || !renodx::utils::directx::SameNativeObject(bridge.device11_base, device.Get())) return decline(Startup::FAILED);
       window.queue = bridge.queue;
-      auto filter = use_video ? video::MakeOutput(bridge.queue, sr::Api::DX11) : nullptr;
+      auto filter = use_video ? video::MakeOutput(bridge.queue, sr::Api::DX11, scene_sr) : nullptr;
       auto enhancement = (use_hdr ? hdr_output::MakeOutput(bridge.queue, sr::Api::DX11, request->window,
           request->description->Format, window.color_space,
           hdr_policy, request->restrict_output) : nullptr);
@@ -7712,6 +7751,13 @@ inline HRESULT CreateIndependentDxgiRoute(
     if (dlss_mfg && FAILED((*output)->SetPrivateData(kIndependentFrontendMfgChoice, sizeof(installed_choice), &installed_choice))) {
       std::exchange(*output, nullptr)->Release();
       return decline(Startup::FAILED);
+    }
+    if (scene_sr) {
+      const uint32_t marker = 1;
+      if (FAILED((*output)->SetPrivateData(SCENE_SR_FRONTEND_DXGI, sizeof(marker), &marker))) {
+        std::exchange(*output, nullptr)->Release();
+        return decline(Startup::FAILED);
+      }
     }
     const HRESULT registered = independent ? (*output)->SetPrivateData(kIndependentFrontendEngine, sizeof(engine), &engine)
                                            : S_FALSE;
@@ -7852,7 +7898,8 @@ inline HRESULT CreateIndependentDxgi(
 inline bool OnCreateTemporalDevice(reshade::api::device_api api, uint32_t&) {
   if (!hooks_enabled.load(std::memory_order_relaxed)) return false;
   if ((bridge::IsCarrierProcess() || independent_fg_enabled.load(std::memory_order_relaxed) != 0
-       || video::OutputRequested() || hdr::Requested())
+       || video::OutputRequested() || hdr::Requested()
+       || (api == reshade::api::device_api::d3d11 && video::SceneSrStartupRequested()))
       && (api == reshade::api::device_api::d3d12 || api == reshade::api::device_api::d3d11)
       && !bridge_creating_device) {
     GuardHook([] {

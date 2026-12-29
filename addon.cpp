@@ -69,8 +69,12 @@ void ObserveOutputPresent(reshade::api::command_queue* queue, reshade::api::swap
   nr::output_framerate::ObservePresent(identity, nr::output_framerate::NowNs());
 }
 
-void ObserveOutputDestroy(reshade::api::swapchain* swapchain, bool) {
-  nr::scene_feed::engine::Release(reinterpret_cast<uintptr_t>(swapchain));
+void ObserveOutputDestroy(reshade::api::swapchain* swapchain, bool resize) {
+  // The actual Scene Feed frontend keeps physical output ownership through
+  // its application-buffer resize, just as the source Bridge does.
+  if (!resize || !nr::internal::video::SceneSrAttached(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()))) {
+    nr::scene_feed::engine::Release(reinterpret_cast<uintptr_t>(swapchain));
+  }
   nr::output_framerate::DestroyPresentOutput(reinterpret_cast<uintptr_t>(swapchain));
 }
 

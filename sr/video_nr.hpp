@@ -7,8 +7,13 @@ inline scene_feed::Source StandaloneDepthSource(const temporal_backend::client::
 
 namespace video {
 
+inline bool UsesGuides(IDXGISwapChain* frontend) {
+  const bool scene = SceneSrAttached(frontend);
+  return CarrierSrRequested() || OwnsNr(scene) || (scene && SceneSrActive());
+}
+
 inline bool UsesGuides() {
-  return CarrierSrRequested() || OwnsNr();
+  return UsesGuides(nullptr);
 }
 
 // The video frontend's buffer generation and attempt are different clocks
@@ -17,13 +22,15 @@ struct SceneBase {
   output_framerate::OutputIdentity output;
   uint64_t sequence = 0;
   uint64_t ordinary_depth_attempt = 0;
+  bool game_sr = false;
 
   static SceneBase Current(const PresentStream& stream) {
     const auto& current = stream.temporal_source.pair.current;
     if (!stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_media_source.associated
         || current.output != stream.application_output || current.source.sequence != stream.application_sequence
         || current.content != temporal_guides::Content::APPLICATION) return {};
-    return {stream.application_output, stream.application_sequence};
+    return {.output = stream.application_output, .sequence = stream.application_sequence,
+            .game_sr = stream.present_sr == PresentSrChoice::GAME_SR || stream.dx11_sr_delivered};
   }
 
   void Record(ID3D12Fence* fence, uint64_t value, scene_feed::Consumer consumer,
@@ -54,7 +61,7 @@ class D3DGuides {
 
  public:
   const Delivery* Acquire(const temporal_backend::VideoFrameDx12& frame, bool after_video) noexcept {
-    if (reader_ || !UsesGuides() || !frame.application || !frame.application_color
+    if (reader_ || !UsesGuides(frame.application) || !frame.application || !frame.application_color
         || !frame.input || !frame.queue || HoldingRuntimeLock()) return nullptr;
     const auto frontend = reinterpret_cast<uintptr_t>(frame.application);
     const auto application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.application_color));
@@ -110,7 +117,7 @@ class D3DGuides {
         if (delivery.HasNativeMotion() && PreferEstimatedMotion()) {
           estimated_motion_ = producer.EstimatedMotion(delivery);
         }
-        if (CarrierSrRequested()) {
+        if (CarrierSrRequested() || (SceneSrAttached(frame.application) && SceneSrActive())) {
           layers_ = {};
           layers_.Begin(stream, producer.device.Get(), frame.queue, image, frame.output->GetDesc());
         }

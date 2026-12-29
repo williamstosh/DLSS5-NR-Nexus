@@ -71,28 +71,45 @@ class PresentSr {
 
   Status Record(const temporal_backend::VideoFrameDx12& frame, ID3D12Device* device, ID3D12Resource* color,
                 const Delivery* delivery, float interval_ms, bool reset, sr::video::Observation& observation,
-                scene_layers::SrTurn* layers = nullptr) {
+                scene_layers::SrTurn* layers = nullptr, bool native_scene = false, SceneBase scene = {}) {
     if (!sr::video::CanPresentSr(observation.input_width, observation.input_height,
                                 observation.output_width, observation.output_height, sr::AllowPresentDlaa())) {
       return {.result = Result::UNSUPPORTED, .reason = "no_larger_client_area"};
     }
-    Microsoft::WRL::ComPtr<ID3D12Resource> application;
-    if (!frame.application_color || FAILED(frame.application_color->QueryInterface(IID_PPV_ARGS(&application)))) {
-      return {.result = Result::UNSUPPORTED, .reason = "carrier_source_unavailable"};
+    uint32_t original_width = 0, original_height = 0;
+    if (native_scene) {
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> application;
+      if (!scene.output || !scene.sequence || !frame.application_color
+          || FAILED(frame.application_color->QueryInterface(IID_PPV_ARGS(&application)))) {
+        return {.result = Result::BUSY, .reason = "current_scene_source_unavailable"};
+      }
+      if (scene.game_sr) return {.result = Result::REPEATED, .reason = "upstream_sr"};
+      D3D11_TEXTURE2D_DESC original{};
+      application->GetDesc(&original);
+      original_width = original.Width;
+      original_height = original.Height;
+    } else {
+      Microsoft::WRL::ComPtr<ID3D12Resource> application;
+      if (!frame.application_color || FAILED(frame.application_color->QueryInterface(IID_PPV_ARGS(&application)))) {
+        return {.result = Result::UNSUPPORTED, .reason = "carrier_source_unavailable"};
+      }
+      const auto original = application->GetDesc();
+      original_width = static_cast<uint32_t>(original.Width);
+      original_height = original.Height;
     }
-    const auto original = application->GetDesc();
-    if (original.Width != observation.input_width || original.Height != observation.input_height) {
-      return {.result = Result::UNSUPPORTED, .reason = "carrier_source_extent_mismatch"};
+    if (original_width != observation.input_width || original_height != observation.input_height) {
+      return {.result = Result::UNSUPPORTED, .reason = "application_source_extent_mismatch"};
     }
     native_dlaa::PresentInputDx12 input;
     if (!BindGuides(delivery, observation, input)) {
       return {.result = Result::BUSY, .reason = "current_guides_not_ready"};
     }
     const auto& guides = *input.guides;
-    const auto identity = bridge::ReadSourceIdentity();
-    if (!identity || !identity->sequence || identity->redraw) {
+    const auto identity = native_scene ? decltype(bridge::ReadSourceIdentity()){} : bridge::ReadSourceIdentity();
+    if (!native_scene && (!identity || !identity->sequence || identity->redraw)) {
       return {.result = Result::BUSY, .reason = "no_new_carrier_source"};
     }
+    const uint64_t source_epoch = native_scene ? guides.source_generation : identity->display_epoch;
     const auto hdr = frame.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
         || frame.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
         || frame.color_space == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020;
@@ -149,7 +166,7 @@ class PresentSr {
     const auto motion_source = StandaloneMotionSource(*delivery);
     const auto depth_source = StandaloneDepthSource(*delivery);
     Raster raster{};
-    if (scene_feed::Enabled()) {
+    if (scene_feed::Enabled() && identity) {
       bridge::SceneDelivery* scene = nullptr;
       const bridge::DepthKey key{identity->generation, identity->sequence, identity->display_epoch};
       bridge::CurrentDepth(key, &scene);
@@ -176,7 +193,7 @@ class PresentSr {
         .commands = list, .color = color, .color_state = D3D12_RESOURCE_STATE_COMMON,
         .color_space = frame.color_space, .source_generation = guides.source_generation,
         .source_sequence = guides.source_sequence,
-        .reset = reset || delivery->reset || display_epoch_ != identity->display_epoch || selected != depth_history_
+        .reset = reset || delivery->reset || display_epoch_ != source_epoch || selected != depth_history_
             || motion_source != motion_history_ || depth_source != depth_source_history_
             || bool(raster.sequence) != bool(raster_history_.sequence)};
     input.commands = list;
@@ -200,8 +217,8 @@ class PresentSr {
     }
     if (recorded.needs_resolution) pending_ = serial_;
     if (recorded.recorded_rgb) {
-      observation.carrier = CarrierFrameFor(*identity);
-      recorded_epoch_ = identity->display_epoch;
+      if (identity) observation.carrier = CarrierFrameFor(*identity);
+      recorded_epoch_ = source_epoch;
       recorded_depth_ = selected;
       recorded_raster_ = raster;
       recorded_motion_source_ = motion_source;

@@ -2919,6 +2919,10 @@ class Frontend final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
     if (hdr && name == HDR_OUTPUT_DXGI) return ReadVideoProperty(size, data, hdr_target);
     if (video != nullptr && name == VIDEO_OUTPUT_DXGI) return ReadVideoProperty(size, data, 1u);
+    if (video != nullptr && name == VIDEO_OUTPUT_EXTENT_DXGI) {
+      std::shared_lock lock(frame_mutex);
+      return ReadVideoProperty(size, data, VideoExtent{physical_description.Width, physical_description.Height});
+    }
     if (video != nullptr && name == VIDEO_HOST_COLOR_DXGI) {
       return ReadVideoProperty(size, data, VideoHostColorDxgi{.queue = context11.Get(),
           .run = +[](IDXGISwapChain4* owner, ApplicationFrameIdentityDxgi frame, IUnknown* color) noexcept {

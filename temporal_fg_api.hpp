@@ -38,6 +38,9 @@ struct HdrMetadataOutputDxgi {
 };
 inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
 inline constexpr GUID VIDEO_OUTPUT_DXGI{0x674d7c35, 0x24b7, 0x4238, {0x8b, 0x41, 0x9d, 0x62, 0x7d, 0x2a, 0xb7, 0x78}};
+// Distinguish a same-process Scene Feed SR owner from VSR and Carrier SR.
+inline constexpr GUID SCENE_SR_FRONTEND_DXGI{0x63127c85, 0x401e, 0x43d3, {0x96, 0x31, 0x21, 0x88, 0x41, 0x55, 0x29, 0x6e}};
+inline constexpr GUID VIDEO_OUTPUT_EXTENT_DXGI{0x83a5416b, 0x7189, 0x4f9a, {0x8d, 0x68, 0x6c, 0x0c, 0xde, 0x32, 0x72, 0x91}};
 
 template <typename T>
 inline HRESULT ReadVideoProperty(UINT* size, void* data, const T& value) noexcept {

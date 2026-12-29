@@ -39,12 +39,12 @@ inline void RequestSourceScreen(uint32_t width, uint32_t height, HWND startup = 
 // Called at the same validated full-frame boundary as ordinary Present NR.
 // Older companions and scaled outputs retain their existing final-color turn.
 inline bool RunHostColor(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) noexcept {
-  if (!OwnsNr() || queue == nullptr || swapchain == nullptr || queue->get_device() == nullptr
+  if (queue == nullptr || swapchain == nullptr || queue->get_device() == nullptr
       || queue->get_device() != swapchain->get_device()) return false;
   const auto api = queue->get_device()->get_api();
   if (api != reshade::api::device_api::d3d11 && api != reshade::api::device_api::d3d12) return false;
   auto* frontend = reinterpret_cast<IDXGISwapChain4*>(swapchain->get_native());
-  if (!Attached(frontend)) return false;
+  if (!Attached(frontend) || !OwnsNr(SceneSrAttached(frontend))) return false;
   if (HoldingRuntimeLock() || !temporal_callbacks_active.load(std::memory_order_acquire)
       || shutting_down.load(std::memory_order_acquire) || !hooks_enabled.load() || NrYieldsToForeign()
       || teardown_pending.load() || !CurrentOrdinaryPresentAttempt(swapchain)) return true;
@@ -335,8 +335,8 @@ class Output final : public temporal_backend::VideoOutputDx12 {
   using Result = native_dlaa::Result;
 
  public:
-  Output(ID3D12Device* device, sr::Api api, Mode mode, bool present_sr = false)
-      : device_(device), api_(api), mode_(mode), present_sr_(present_sr) {}
+  Output(ID3D12Device* device, sr::Api api, Mode mode, bool present_sr = false, bool native_scene = false)
+      : device_(device), api_(api), mode_(mode), present_sr_(present_sr), native_scene_(native_scene) {}
   ~Output() {
 #if defined(NR_NEXUS_DEV_CONTROL)
     video_capture::Retire(this);
@@ -357,6 +357,9 @@ class Output final : public temporal_backend::VideoOutputDx12 {
 
   VideoExtent Destination(HWND window, VideoExtent source, bool windowed) const noexcept override {
     if ((!present_sr_ && mode_ != Mode::FIT) || !window || !source.width || !source.height) return source;
+    VideoExtent retained{};
+    if (native_scene_ && scene_feed::engine::RetainedUnityOutput(window, source.width, source.height,
+                                                                  retained.width, retained.height)) return retained;
     RECT rect{};
     if (windowed) {
       if (!GetClientRect(window, &rect)) return source;
@@ -529,11 +532,11 @@ class Output final : public temporal_backend::VideoOutputDx12 {
                .accepted = previous.accepted};
     const bool running = temporal_callbacks_active.load(std::memory_order_acquire)
         && hooks_enabled.load(std::memory_order_relaxed) && !shutting_down.load(std::memory_order_acquire);
-    const bool active = running && (present_sr_ ? CarrierSrRequested() : Requested());
+    const bool active = running && (present_sr_ ? (native_scene_ ? SceneSrActive() : CarrierSrRequested()) : Requested());
     Status status{};
     if (present_sr_) {
       if (!active) upscale_.Disable();
-      if (active && scene_feed::Enabled()) RequestSourceScreen(latest_.output_width, latest_.output_height);
+      if (active && !native_scene_ && scene_feed::Enabled()) RequestSourceScreen(latest_.output_width, latest_.output_height);
       latest_.level = sr::QualityFromDimensions(latest_.input_width, latest_.input_height,
                                                 latest_.output_width, latest_.output_height);
       latest_.preset = sr::ResolveSettings(sr::ReadSettings(), sr::GameMode::UNKNOWN,
@@ -553,7 +556,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     auto* source = frame.input;
     // While a different output filter is selected for the next startup,
     // the installed frontend still owns its Present NR turn.
-    const bool owns_nr = running && OwnsNr();
+    const bool owns_nr = running && OwnsNr(native_scene_);
     const bool lite_vk = owns_nr && api_ == sr::Api::VULKAN && LiteAutomatic();
     const bool allow_nr = !lite_vk || GuideScope::TakeLite(frame.application);
     const auto passes = owns_nr && allow_nr ? RequestedStagePlan().pass_count : 0u;
@@ -585,8 +588,9 @@ class Output final : public temporal_backend::VideoOutputDx12 {
       // Also supplies the unmodified alpha and current-only pixels that the
       // RGB resolve intentionally leaves untouched. Never scale the NGX input.
       if (const auto hr = colors_.Fallback(frame, source); FAILED(hr)) return hr;
+      const auto scene = guides_.Scene();
       status = upscale_.Record(frame, device_.Get(), source, guides, guides_.IntervalMs(),
-          !accepted_signature_ || previous.before != latest_.before, latest_, layers);
+          !accepted_signature_ || previous.before != latest_.before, latest_, layers, native_scene_, scene);
       latest_.reason = status.reason ? status.reason : "recorded";
       if (status.result == Result::READY) {
         latest_.state = State::ACTIVE;
@@ -685,7 +689,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
   Microsoft::WRL::ComPtr<ID3D12Device> device_;
   const sr::Api api_;
   const Mode mode_;
-  const bool present_sr_;
+  const bool present_sr_, native_scene_;
   PresentSr upscale_;
   std::shared_ptr<Session> session_;
   std::shared_ptr<Feature> feature_;
@@ -701,7 +705,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
   NrStages nr_;
 };
 
-inline Microsoft::WRL::ComPtr<Output> MakeOutput(ID3D12CommandQueue* queue, sr::Api api) {
+inline Microsoft::WRL::ComPtr<Output> MakeOutput(ID3D12CommandQueue* queue, sr::Api api, bool native_scene = false) {
   Microsoft::WRL::ComPtr<Output> output;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   if (queue && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device)))
@@ -713,7 +717,7 @@ inline Microsoft::WRL::ComPtr<Output> MakeOutput(ID3D12CommandQueue* queue, sr::
       renodx::utils::directx::Initialize();
     }
     output.Attach(new Output(device.Get(), api, static_cast<sr::video::Mode>(sr::video::mode.load()),
-                             api == sr::Api::DX12 && CarrierSrRequested()));
+                             native_scene || (api == sr::Api::DX12 && CarrierSrRequested()), native_scene));
   }
   return output;
 }

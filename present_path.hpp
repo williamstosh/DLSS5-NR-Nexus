@@ -1314,6 +1314,7 @@ struct PresentStream {
   bool temporal_provider_consumer = false;
   uintptr_t temporal_frontend = 0;
   temporal_backend::VideoExtent temporal_video_input;
+  bool scene_sr_frontend = false;
   // Source-side HUD layers survive an HDR transport copy. The actual
   // writer can still report a later effect changing this frame's domain.
   bool layer_color_changed = false;
@@ -10115,7 +10116,8 @@ inline void RunPresentPath(
   }
   // Keep the video chain indivisible. Its frontend owns both NR groups and
   // can lend a same-size application image at the selected effects boundary.
-  if (!auto_fallback && video::OwnsNr() && video::Attached(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()))) {
+  if (auto* video_chain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
+      !auto_fallback && video::OwnsNr(video::SceneSrAttached(video_chain)) && video::Attached(video_chain)) {
     if (screenshot::WantsFinalPresent()) {
       screenshot::FailRequest("unsupported_present", "Video output resolves the final image after the host capture point");
     }
