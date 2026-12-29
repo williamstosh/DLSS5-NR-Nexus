@@ -4683,6 +4683,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         dynamic.generation = 7;
         actual.vfg_applied_multiplier = 2;
         actual.generated_submitted = true;
+        check(fg_panel::AcceptedVfgDiagnostic(actual, WindowResult::WARMING)
+                  == fg_panel::ProgressLabel(fg_panel::Progress::SUBMITTED)
+                  && !fg_panel::AcceptedVfgDiagnostic(actual, WindowResult::DISABLED)
+                  && !fg_panel::AcceptedVfgDiagnostic(actual, WindowResult::FAILED),
+              "accepted VFG output outranks application warmup without overriding off or failure");
+        auto warming = actual;
+        warming.generated_submitted = false;
+        check(!fg_panel::AcceptedVfgDiagnostic(warming, WindowResult::WARMING),
+              "no generated submission is inferred from VFG's requested or installed multiplier");
         dynamic.applied = dynamic.last_confirmed = 2;
         dynamic.group_accepted_mask = 3;
         dynamic.delivery = VfgDynamicDeliveryState::CONFIRMED;

@@ -441,6 +441,16 @@ constexpr const char* ProgressLabel(Progress progress) {
   }
 }
 
+// The Nexus VFG worker presents asynchronously. An application-frame warming
+// receipt does not retract a generated Present that the same writer accepted.
+inline const char* AcceptedVfgDiagnostic(const Runtime& runtime, temporal_backend::WindowResult status) {
+  if (status == temporal_backend::WindowResult::WARMING && runtime.current_output
+      && runtime.owner == Owner::NEXUS_VFG && runtime.generated_submitted && !runtime.vfg_failure) {
+    return ProgressLabel(runtime.generated_displayed ? Progress::DISPLAYED : Progress::SUBMITTED);
+  }
+  return nullptr;
+}
+
 constexpr const char* RateLabel(RateBasis basis) {
   switch (basis) {
     case RateBasis::APPLICATION: return "Game FPS (base frames)";

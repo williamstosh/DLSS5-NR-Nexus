@@ -45133,6 +45133,8 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
   if (TemporalGuideEstimationEnabled()) {
     DrawAmdMotionAnalysis(ObserveMotionEstimator(runtime).amd, /*show_status=*/true, /*diagnostics=*/true);
   }
+  const auto window = ReadFrameGenerationMenuWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
+  const auto& actual = window.actual;
   const auto* fg_device = (runtime != nullptr ? runtime->get_device() : nullptr);
   const bool vulkan_fg = fg_device != nullptr && fg_device->get_api() == reshade::api::device_api::vulkan;
   if (vulkan_fg ? vk::VulkanFgRequested() : RequestedIndependentFgEnabled()) {
@@ -45149,10 +45151,10 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
       }
     }
     ui::RowLabel("Frame generation");
-    ImGui::TextWrapped("%s", ui::Tr(status ? IndependentFgStatusText(*status) : "FG activity unconfirmed"));
+    const char* accepted = status ? ui::independent_fg_panel::AcceptedVfgDiagnostic(actual, *status) : nullptr;
+    ImGui::TextWrapped("%s", ui::Tr(accepted ? accepted
+        : status ? IndependentFgStatusText(*status) : "FG activity unconfirmed"));
   }
-  const auto window = ReadFrameGenerationMenuWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
-  const auto& actual = window.actual;
   if (actual.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG) {
     namespace panel = ui::independent_fg_panel;
     const auto& live = actual.dlss_rate;
