@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT AND LicenseRef-Luma-NonCommercial
 // Adapted from MFG Unlocker, Copyright (c) 2026 Michael Robles.
-#include "../third_party/mfg-unlocker/source/native/scene_feed/shaders/compose.hlsl"
 #include "scene_audit_phase.hlsli"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/shaders/compose.hlsl"
 #include "scene_depth_camera.hlsli"
 
 groupshared uint nativeCount, cameraCount;
@@ -11,7 +11,22 @@ groupshared uint nativeCount, cameraCount;
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
   const bool inside = all(id.xy < sizes.xy);
-  const float z = modes.x != 0u && inside ? SceneDepthAt(id.xy) : 0;
+  float z = 0;
+  if (modes.x != 0u && inside) {
+    [branch] if (modes.y == 0u && truth.x != 0u) {
+      // Packed W conversion adapted from Luma Framework BL2TPS_MotionVectorFill,
+      // Copyright (c) 2024+ Filippo Tarpini. This portion is non-commercial.
+      // See ../database/sources/luma-license.md. Only the signed-square encoding
+      // switches scale at the segment boundary. Positive values include far geometry.
+      const uint2 pixel = Matching(id.xy, sizes.xy, sizes.zw) + origins.xy;
+      const float alpha = sceneVelocity.Load(int3(pixel, 0)).w;
+      const float w = truth.x == 2u ? sqrt(abs(alpha)) * (alpha > 0 ? 8192.0 : 32.0) : alpha;
+      const bool valid = abs(alpha) <= 65504 && (truth.x == 2u || w > 0);
+      z = valid ? saturate(decode.x + decode.y / max(w, 1e-4)) : -1;
+    } else {
+      z = SceneDepthAt(id.xy);
+    }
+  }
   if (modes.y != 0u) {
     if (index == 0u) nativeCount = cameraCount = 0;
     GroupMemoryBarrierWithGroupSync();
@@ -19,15 +34,16 @@ void main(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
       float2 stored = StoredAt(id.xy);
       float2 raw = Moved(stored, decode.xy, decode.zw, modes.z >> 1u);
       float2 delta = raw - (AUDIT_REMOVE_PHASE ? AUDIT_JITTER_UV : 0);
-      const bool empty = StoredEmpty(stored);
+      const bool empty = !AUDIT_DENSE_VELOCITY && StoredEmpty(stored);
       const bool valid = !empty && all(abs(raw) < 1.0) && all(abs(delta) < 1.0);
       uint source = valid ? 2u : 0u;
       if (valid) {
         InterlockedAdd(nativeCount, 1u);
-      } else if (empty && modes.x == 3u && z >= 0 && z <= 1) {
+      } else if (empty && modes.x >= 3u && z >= 0 && z <= 1) {
         // ComposeCS fills the game's unwritten locations with its
         // unjittered camera. Never remove its raster phase a second time.
-        if (SceneCameraMotion(id.xy, NormalizedDepth(z), delta) && all(abs(delta) < 1.0)) {
+        // The native TAA matrix (4) consumes the bound depth directly.
+        if (SceneCameraMotion(id.xy, modes.x == 4u ? z : NormalizedDepth(z), delta) && all(abs(delta) < 1.0)) {
           source = 1u;
           InterlockedAdd(cameraCount, 1u);
         }
@@ -44,5 +60,5 @@ void main(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
       if (all(id.xy == 0u)) sums.Store(4, AUDIT_RECEIPT_TAG);
     }
   }
-  if (modes.x != 0u && inside) StoreSceneDepth(id.xy, z);
+  if (modes.x != 0u && modes.x != 4u && inside) StoreSceneDepth(id.xy, z);
 }

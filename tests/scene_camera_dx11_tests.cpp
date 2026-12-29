@@ -6,11 +6,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include "../bridge/scene_camera_vs.hpp"
 #include "../temporal/scene_camera_dx11.hpp"
@@ -745,6 +748,263 @@ void CheckShortConstants() {
   slot.Observe(1, 512, 256, 8, update.data());
   Check(!slot.Read(1, range, &data), "reject partial writes");
 }
+
+void CheckProgramCamera() {
+  namespace db = renodx::addons::dlss5::scene_feed::database;
+  using enum db::Field;
+  using Matrix = std::array<float, 16>;
+  constexpr Matrix IDENTITY{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  const auto binding = [](const char* value, std::initializer_list<uint32_t> words) {
+    db::program::Binding result{.state = db::State::CONFIRMED, .slot = *words.begin(), .method = "shader.cbv",
+                                .value = value, .count = static_cast<uint32_t>(words.size())};
+    std::ranges::copy(words, result.words.begin());
+    return result;
+  };
+  const auto use = [](Fixture* fixture, db::program::Bindings program) {
+    auto index = std::make_shared<db::program::Index>();
+    const bool compute = fixture->pass.compute;
+    index->Add(db::Api::DX11, compute, db::program::Hash::FNV32, 42) = std::move(program);
+    db::program::Publish(std::move(index));
+    fixture->pass.shader.program = db::program::Identify(db::Api::DX11, compute, nullptr, 0, 0, 42);
+  };
+  const auto put = [](auto& bytes, size_t offset, const auto& value) {
+    Check(offset + sizeof(value) <= bytes.size(), "fixture offset");
+    std::memcpy(bytes.data() + offset, &value, sizeof(value));
+  };
+  const auto close = [](float a, float b) { return std::abs(a - b) < 1.e-6f; };
+  {
+    Fixture f(false);
+    db::program::Bindings program;
+    program.Get(JITTER) = binding("ndc-+", {0, 168});
+    program.Get(CAMERA) = binding("vp-prev", {0, 0, 288});
+    program.Get(DIMENSIONS) = binding("float2", {0, 368});
+    program.Get(RESET) = binding("flag", {1, 16});
+    use(&f, program);
+    f.pass.shader.globals_registers = 32;
+    f.resources.globals_bytes = 768;
+    f.resources.globals_size = 512;
+    f.resources.globals_valid_bytes = sizeof(f.resources.globals);
+    auto sample = [&](uint32_t n, float cut, bool corrupt = false) {
+      f.Frame(n);
+      auto& bytes = f.resources.globals;
+      const float x = (n + 1) * .0625f, y = -.125f;
+      put(bytes, 368, std::array{float(WIDTH / 2), float(HEIGHT / 2)});
+      const internal::PassConstants data(f.pass, f.resources);
+      data.ApplyDimensions(program.Get(DIMENSIONS), &f.pass);
+      const std::array raw{-4 * x / WIDTH, 4 * y / HEIGHT};
+      put(bytes, 168, raw);
+      auto current = IDENTITY;
+      current[12] = -raw[0];
+      current[13] = -raw[1];
+      if (corrupt) put(bytes, 168, std::numeric_limits<float>::quiet_NaN());
+      auto previous = IDENTITY;
+      previous[12] = .0625f;
+      put(bytes, 0, current);
+      put(bytes, 288, previous);
+      put(f.resources.view, 16, cut);
+      return f.history.Observe(f.pass, f.resources);
+    };
+    const auto first = sample(0, 0);
+    Check(first.current_phase_known && !first.phase_known && !first.camera_pair && !first.image_history,
+          "current-only velocity correction can read the first live phase");
+    const auto pair = sample(1, 0);
+    Check(pair.phase_known && pair.image_history && pair.camera_pair && !pair.jitter.found && !pair.history_frames
+              && close(pair.jitter_x, .125f) && close(pair.jitter_y, -.125f) && close(pair.previous_jitter_x, .0625f)
+              && close(pair.clip_to_previous[3], .0625f) && close(pair.clip_to_previous[7], 0)
+              && f.pass.graph.part && f.pass.inputs[0].width == WIDTH && f.pass.frame.width == WIDTH * 2,
+          "row-vector VP pair removes only current jitter on the live render rectangle");
+    const auto cut = sample(2, 1);
+    Check(cut.current_phase_known && !cut.image_history && !cut.camera_pair && !cut.phase_known,
+          "nonzero float reset invalidates history but not the current observation");
+    Check(sample(3, 0).phase_known, "the new image starts a fresh history");
+    f.resources.view_valid_bytes = 0;
+    Check(sample(4, 0).camera_pair, "missing reset bytes do not invalidate the b0 camera");
+    f.pass.shader.globals_registers = 12;
+    const auto shorter = sample(5, 0);
+    Check(shorter.phase_known && !shorter.camera_pair, "short declaration invalidates only its absent matrix");
+    f.pass.shader.globals_registers = 10;
+    Check(!sample(6, 0).current_phase_known, "undeclared trailing registers cannot supply a phase");
+    f.pass.shader.globals_registers = 32;
+    const auto corrupt = sample(7, 0, true);
+    Check(!corrupt.current_phase_known && !corrupt.camera_pair && corrupt.image_history,
+          "a jittered current VP requires the corresponding live correction");
+  }
+  {
+    Fixture f;
+    db::program::Bindings program;
+    program.Get(JITTER) = binding("pixels+-", {0, 0});
+    use(&f, program);
+    SceneCameraEvidence result;
+    for (uint32_t n = 0; n < 160; ++n) {
+      f.Frame(n);
+      result = f.history.Observe(f.pass, f.resources);
+      Check(result.current_phase_known && result.phase_known == (n != 0) && !result.jitter.found,
+            "a direct phase never needs a periodicity scan");
+    }
+    Check(result.camera_pair && close(result.clip_to_previous[2], FOCAL / 4),
+          "a known phase leaves the independent camera finder available");
+    program.Get(JITTER) = binding("pixels-+", {0, 0});
+    use(&f, program);
+    f.Frame(160);
+    result = f.history.Observe(f.pass, f.resources);
+    Check(result.current_phase_known && !result.phase_known && result.image_history,
+          "a revised phase convention cannot reuse an offset decoded by the previous program");
+  }
+  {
+    Fixture f(false);
+    f.resources.view_bytes = f.resources.view_size = 4096;
+    f.resources.view_valid_bytes = sizeof(f.resources.view);
+    f.pass.shader.view_registers = 256;
+    db::program::Bindings program;
+    program.Get(JITTER) = binding("ndc+-", {1, 416, 420, 944, 948});
+    program.Get(CAMERA) = binding("clip-world-prev", {1, 512, 1232, 1584, 896});
+    use(&f, program);
+    for (uint32_t n = 0; n < 2; ++n) {
+      f.Frame(n);
+      auto& bytes = f.resources.view;
+      const std::array phase{.5f / WIDTH, -.25f / HEIGHT}, before{-.5f / WIDTH, .125f / HEIGHT};
+      put(bytes, 416, phase);
+      put(bytes, 944, before);
+      auto inverse = IDENTITY;
+      inverse[12] = -phase[0];
+      inverse[13] = -phase[1];
+      auto previous = IDENTITY;
+      previous[12] = before[0];
+      previous[13] = before[1];
+      put(bytes, 512, inverse);
+      put(bytes, 1232, previous);
+      put(bytes, 1584, std::array{3.f, 1.f, 0.f});
+      put(bytes, 896, std::array{2.75f, 1.5f, 0.f});
+      const auto result = f.history.Observe(f.pass, f.resources);
+      if (n) {
+        Check(result.camera_pair && result.phase_known && close(result.previous_jitter_x, -.25f)
+                  && close(result.previous_jitter_y, -.0625f) && close(result.clip_to_previous[3], .25f)
+                  && close(result.clip_to_previous[7], -.5f), "two jittered translated-world projections");
+      }
+    }
+  }
+  {
+    Fixture f;
+    f.resources.globals_valid_bytes = f.resources.globals_size = 256;
+    f.pass.shader.globals_registers = 16;
+    db::program::Bindings program;
+    program.Get(CAMERA) = binding("inverse-vp", {0, 128});
+    program.Get(JITTER) = binding("inverse-vp+-", {0, 192, 128});
+    use(&f, program);
+    for (uint32_t n = 0; n < 4; ++n) {
+      f.Frame(n);
+      auto inverse = IDENTITY;
+      inverse[3] = n * .125f;
+      put(f.resources.globals, 128, inverse);
+      inverse[3] -= .5f / WIDTH;
+      inverse[7] += .25f / HEIGHT;
+      put(f.resources.globals, 192, inverse);
+      if (n == 2) f.resources.globals_valid_bytes = 192;
+      if (n == 3) {
+        program.Get(CAMERA) = binding("vp", {0, 128});
+        use(&f, program);
+      }
+      const auto result = f.history.Observe(f.pass, f.resources);
+      if (n == 1) {
+        Check(result.phase_known && close(result.jitter_x, .25f) && close(result.jitter_y, .125f)
+                  && result.camera_pair && close(result.clip_to_previous[3], .125f), "stable and shifted inverse VPs");
+      }
+      if (n == 2) Check(result.camera_pair && !result.current_phase_known, "a missing phase leaves the stable VP usable");
+      if (n == 3) Check(!result.camera_pair && result.image_history, "a revised camera starts its own history");
+    }
+  }
+  for (const auto* method : {"zero-flag", "counter"}) {
+    Fixture f;
+    db::program::Bindings program;
+    program.Get(CAMERA) = binding("clip-to-prev", {1, 0});
+    program.Get(JITTER) = binding("half-pixels+-", {0, 0});
+    program.Get(RESET) = binding(method, {0, 8});
+    use(&f, program);
+    for (uint32_t n = 0; n < 4; ++n) {
+      f.Frame(n);
+      put(f.resources.globals, 0, std::array{-.5f, .25f});
+      put(f.resources.globals, 8, std::array{4u, 5u, 2u, 0u}[n]);
+      auto transform = IDENTITY;
+      transform[8] = .25f;
+      put(f.resources.view, 0, transform);
+      const auto result = f.history.Observe(f.pass, f.resources);
+      const bool linked = n == 1 || (n == 2 && std::string_view(method) == "zero-flag");
+      Check(result.current_phase_known && close(result.jitter_x, -.25f) && close(result.jitter_y, -.125f)
+                && result.image_history == linked && result.phase_known == linked && result.camera_pair == linked
+                && (!linked || close(result.clip_to_previous[2], .25f)), "reset encoding or clip-to-previous transpose");
+    }
+  }
+  {
+    Fixture f(false);
+    db::program::Bindings program;
+    program.Get(JITTER) = binding("uv+-", {2, 16});
+    f.pass.shader.buffers.set(2);
+    use(&f, program);
+    f.resources.globals_valid_bytes = f.resources.view_valid_bytes = 0;
+    f.resources.phase_slot = 2;
+    f.resources.phase_spans[0] = {16, 8};
+    for (uint32_t n = 0; n < 3; ++n) {
+      f.Frame(n);
+      put(f.resources.phase_bytes, 0, std::array{.25f / WIDTH, .375f / HEIGHT});
+      f.resources.phase_size = (n == 2 ? 0u : 8u);
+      const auto result = f.history.Observe(f.pass, f.resources);
+      Check(result.current_phase_known == (n < 2) && result.phase_known == (n == 1)
+                && (n == 2 || (close(result.jitter_x, .25f) && close(result.jitter_y, -.375f))),
+            "a separately bound phase cannot be predicted across a missed write");
+    }
+  }
+  {
+    Fixture f(false);
+    db::program::Bindings program;
+    program.Get(JITTER) = binding("pixels--", {5, 112});
+    program.Get(RESET) = binding("zero-flag", {5, 64});
+    program.Get(DIMENSIONS) = binding("float2", {5, 96});
+    f.pass.shader.buffers.set(5);
+    use(&f, program);
+    f.resources.phase_slot = 5;
+    f.resources.phase_spans = {{{112, 8}, {96, 8}, {64, 4}}};
+    f.resources.phase_size = 20;
+    for (uint32_t i = 0; i < 3; ++i) {
+      f.Frame(i);
+      put(f.resources.phase_bytes, 16, uint32_t(i != 2));
+      put(f.resources.phase_bytes, 8, std::array{320.f, 180.f});
+      put(f.resources.phase_bytes, 0, std::array{.25f, -.375f});
+      internal::PassConstants(f.pass, f.resources).ApplyDimensions(program.Get(DIMENSIONS), &f.pass);
+      const auto result = f.history.Observe(f.pass, f.resources);
+      Check(result.current_phase_known && result.jitter_x == -.25f && result.jitter_y == .375f
+                && result.image_history == (i == 1) && f.pass.graph.width == 320 && f.pass.graph.height == 180,
+            "reset, dimensions and pixel phase share one sparse b5 range");
+    }
+  }
+  {
+    Fixture f;
+    f.Frame(0);
+    internal::PassConstants data(f.pass, f.resources);
+    internal::ProgramCamera camera;
+    SceneCameraEvidence result;
+    put(f.resources.globals, 0, std::array{.25f, -.5f});
+    camera.ReadPhase(data, binding("pixels++", {0, 0}), WIDTH, HEIGHT, &result);
+    Check(result.current_phase_known && result.jitter_x == .25f && result.jitter_y == -.5f, "raw render pixels");
+    result = {};
+    put(f.resources.globals, 0, std::array{.25f / WIDTH, .125f / HEIGHT});
+    camera.ReadPhase(data, binding("uv++", {0, 0}), WIDTH, HEIGHT, &result);
+    Check(result.current_phase_known && close(result.jitter_x, .25f) && close(result.jitter_y, .125f), "positive UV phase");
+    put(f.resources.globals, 0, std::array{320u, 180u, 1920u, 1080u});
+    data.ApplyDimensions(binding("uint2", {0, 0, 8}), &f.pass);
+    Check(f.pass.graph.width == 320 && f.pass.graph.height == 180 && f.pass.graph.part, "uint render pair");
+    data.ApplyDimensions(binding("uint2", {0, 8}), &f.pass);
+    data.ApplyDimensions(binding("uint2", {0, UINT32_MAX - 3}), &f.pass);
+    Check(f.pass.graph.width == 320 && f.pass.graph.height == 180, "overflow and out-of-image dimensions ignored");
+    auto hint = binding("pixels++", {0, 0});
+    hint.state = db::State::LEARNING;
+    result = {};
+    camera.ReadPhase(data, hint, WIDTH, HEIGHT, &result);
+    camera.ReadPhase(data, binding("pixels++", {0, 12}), WIDTH, HEIGHT, &result);
+    camera.ReadPhase(data, binding("unknown++", {0, 0}), WIDTH, HEIGHT, &result);
+    Check(!result.current_phase_known, "learning, truncated and unknown readings are not direct evidence");
+  }
+  db::program::Publish(nullptr);
+}
 }  // namespace
 
 int main() {
@@ -762,6 +1022,7 @@ int main() {
     CheckRefusals();
     CheckHistory();
     CheckCameraRules();
+    CheckProgramCamera();
     std::cout << "PASS DX11 temporal pass camera, jitter phase, history and conflicting views (CPU)\n";
 #if defined(NR_NEXUS_DEV_CONTROL)
     std::cout << "PASS scene-camera-dx11 dev=1\n";

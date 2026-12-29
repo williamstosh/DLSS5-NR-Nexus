@@ -15,6 +15,7 @@
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/engine_motion.h"
 #include "dev_xefg_stage_timing.hpp"
+#include "scene_motion_encoding.hpp"
 #include "scene_motion_reading.hpp"
 #include "scene_rule.hpp"
 
@@ -38,19 +39,24 @@ struct ReadingLayout {
   // supplied no pass to LearnedMotion. Preserve their @screen2 hints.
   uint64_t source_layout = 0;
 
-  uint64_t Signature() const noexcept {
-    return family_policy::ReadingSignature(static_cast<uint32_t>(route), local_pass ? local_pass : pass, depth, same_grid, offset);
-  }
-
-  uint64_t ScreenSignature() const noexcept {
-    return family_policy::ReadingSignature(static_cast<uint32_t>(route), pass, depth, same_grid, offset);
-  }
-
-  uint64_t RuleSignature() const noexcept {
-    if (source_layout) {
-      return family_policy::ReadingSignature(static_cast<uint32_t>(route), source_layout, depth, same_grid, offset);
+  // Preserve all existing XY hints. A channel-only binding still learns
+  // scale from images, but an old XY result cannot establish a YZ scale.
+  uint64_t ForPass(uint64_t producer, bool yz) const noexcept {
+    if (yz && producer) {
+      producer = database::Layout({producer, 1u});
     }
-    return pass ? ScreenSignature() : 0;
+    return family_policy::ReadingSignature(static_cast<uint32_t>(route), producer, depth, same_grid, offset);
+  }
+
+  uint64_t Signature(bool yz = false) const noexcept {
+    return ForPass((local_pass ? local_pass : pass), yz);
+  }
+
+  uint64_t ScreenSignature(bool yz = false) const noexcept { return ForPass(pass, yz); }
+
+  uint64_t RuleSignature(bool yz = false) const noexcept {
+    const uint64_t producer = (source_layout ? source_layout : pass);
+    return producer ? ForPass(producer, yz) : 0;
   }
 };
 
@@ -67,9 +73,15 @@ struct MotionProfile {
   motion_policy::Family family;
   bool valid;
   float offset_x = 0, offset_y = 0;
+  MotionEncoding encoding;
 
   uint32_t Build(DXGI_FORMAT format, family_policy::Hypothesis* readings) const noexcept {
-    return valid ? family_policy::BuildHypotheses(format, readings, motion_policy::OwnEncoding(family)) : 0;
+    if (!valid) return 0;
+    if (encoding.Direct()) {
+      readings[0] = encoding.Reading();
+      return 1;
+    }
+    return family_policy::BuildHypotheses(format, readings, motion_policy::OwnEncoding(family));
   }
 
   void Start(family_policy::Audit& audit, DXGI_FORMAT format, uint32_t count,
@@ -207,21 +219,34 @@ class LearnedMotion {
   void Start(const MotionProfile& profile, family_policy::Audit& audit, DXGI_FORMAT format, uint32_t count,
              const family_policy::Hypothesis* readings, const ReadingLayout& layout,
              DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN) noexcept {
-    current_ = {layout.Signature(), view == DXGI_FORMAT_UNKNOWN ? format : view, profile.family};
-    screen_layout_ = layout.ScreenSignature();
+    current_ = {layout.Signature(profile.encoding.yz), view == DXGI_FORMAT_UNKNOWN ? format : view, profile.family};
+    screen_layout_ = layout.ScreenSignature(profile.encoding.yz);
     upside_down_ = layout.upside_down;
-    waiting_ = direct_ = false;
+    waiting_ = direct_ = learning_rule_ = false;
     expected_screen_ = UINT32_MAX;
     rule_ = {};
     if (count && !readings[0].declared) {
       rule_ = {.field = database::Field::MOTION, .format = static_cast<uint32_t>(current_.format),
-               .layout = layout.RuleSignature(), .method = "motion.decode"};
+               .layout = layout.RuleSignature(profile.encoding.yz), .method = "motion.decode"};
       switch (layout.route) {
         case ReadingLayout::Route::DX11: rule_.api = database::Api::DX11; break;
         case ReadingLayout::Route::DX12:
         case ReadingLayout::Route::TAA_DX12: rule_.api = database::Api::DX12; break;
         case ReadingLayout::Route::VULKAN: rule_.api = database::Api::VULKAN; break;
         case ReadingLayout::Route::CARRIER: rule_.route = database::Route::CARRIER; break;
+      }
+      if (profile.encoding.Direct()) {
+        // The matching shader declares both the channel and the reading.
+        // It must not inherit an older image-based guess for this texture.
+        direct_ = true;
+        audit.Carry(count, readings, 0, true);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        started_ = temporal_backend::xefg_stage_timing::Qpc();
+        expected_ = 0;
+        origin_ = "shader";
+        Report("direct", audit);
+#endif
+        return;
       }
     }
     if (Lookup(audit, count, readings, true)) return;
@@ -308,7 +333,7 @@ struct ComparedFields {
   void Motion(Constants& other, const MotionProfile& profile, uint64_t key, DXGI_FORMAT view,
               uint32_t w, uint32_t h, uint32_t x, uint32_t y) noexcept {
     family_policy::Hypothesis readings[family_policy::kMaxHypotheses]{};
-    format = view == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_FORMAT_R16G16_FLOAT : view;
+    format = MotionReadingFormat(view);
     count = profile.Build(format, readings);
     if (!count) return;
     motion = key;
@@ -345,6 +370,7 @@ class MotionAudits {
  public:
   struct Entry : Data {
     family_policy::ProofMemory::Texture image;
+    MotionEncoding encoding;
     uint64_t partner = 0, ticket = 0, last = 0;
     family_policy::Audit audit;
     LearnedMotion learned;
@@ -368,16 +394,16 @@ class MotionAudits {
 
   Entry& Select(uint64_t sequence, uint64_t key, uint64_t partner, uint32_t width, uint32_t height,
                 DXGI_FORMAT view, DXGI_FORMAT format, const ReadingLayout& layout, const MotionProfile& profile) noexcept {
-    const family_policy::ProofMemory::Texture image{key, width, height, view, layout.Signature(),
+    const family_policy::ProofMemory::Texture image{key, width, height, view, layout.Signature(profile.encoding.yz),
                                                     motion_policy::OwnEncoding(profile.family)};
     const bool database_ready = database::Ready();
-    const auto rule_layout = database_ready ? layout.RuleSignature() : 0;
+    const auto rule_layout = (database_ready ? layout.RuleSignature(profile.encoding.yz) : 0);
     uint32_t index = 0;
     for (uint32_t i = 0; i < entries_.size(); ++i) {
       const auto& one = entries_[i];
       // One texture may alternate between two pass shapes. Reuse both
       // audits without carrying a confirmed decoder to the other pass.
-      if (one.ticket && one.image.key == key && one.partner == partner
+      if (one.ticket && one.image.key == key && one.partner == partner && one.encoding == profile.encoding
           && (!database_ready || !one.count || one.learned.RuleLayout() == rule_layout)) {
         index = i;
         break;
@@ -387,14 +413,16 @@ class MotionAudits {
     active_ = index;
     auto& item = entries_[index];
     const auto& was = item.image;
-    const bool same = was.key == key && item.partner == partner && was.width == width && was.height == height
+    const bool same = was.key == key && item.partner == partner && item.encoding == profile.encoding
+                      && was.width == width && was.height == height
                       && was.format == view && was.own == image.own
                       && family_policy::LayoutMemory::Follows(true, was.layout, image.layout)
                       && (database_ready ? !item.count || item.learned.RuleLayout() == rule_layout
-                                         : !item.learned.Direct());
+                                         : profile.encoding.Direct() || !item.learned.Direct());
     if (!same) {
       item = {};
       item.image = image;
+      item.encoding = profile.encoding;
       item.partner = partner;
       item.ticket = ++serial_;
       item.count = profile.Build(format, item.readings);

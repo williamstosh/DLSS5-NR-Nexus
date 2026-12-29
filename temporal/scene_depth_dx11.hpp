@@ -1,12 +1,15 @@
-/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT AND LicenseRef-Luma-NonCommercial */
 // Adapted from MFG Unlocker v1.8.2 live_d3d11.cpp, State::CopyDepth,
 // State::CloseStats and ComparesDepth. Copyright (c) 2026 Michael Robles (MIT).
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <optional>
 #include <utility>
 
@@ -23,6 +26,25 @@ struct DepthProjection {
   bool reversed = scene_depth::NORMALIZED_INVERTED;  // Camera convention for decoded temporal inputs.
   bridge::camera_vs::Sample11 sample;
 };
+
+// The projection relation for a packed scene alpha is adapted from the
+// Luma Framework BL2/TPS camera reader, Copyright (c) 2024+ Filippo Tarpini.
+// This portion is non-commercial. See ../database/sources/luma-license.md.
+// The VS reader has already checked that the Z and W axes are parallel.
+// With an affine view, Zclip = A * Wclip + B, including a translated origin.
+inline std::array<float, 2> DepthFromW(const bridge::SceneProjection& camera) noexcept {
+  const auto& matrix = camera.world_to_clip;
+  const auto* w = matrix.data() + 12;
+  const double length_squared = std::inner_product(w, w + 3, w, 0.);
+  if (!(length_squared > 0.)) return {};
+  const double a = std::inner_product(w, w + 3, matrix.data() + 8, 0.) / length_squared;
+  const double b = matrix[11] - a * matrix[15];
+  // A valid near plane has positive W. The sign of B gives the Z direction.
+  if (!((b < 0. && a > 0.) || (b > 0. && a < 1.))) return {};
+  const std::array<float, 2> result{static_cast<float>(a), static_cast<float>(b)};
+  if (!std::isfinite(result[0]) || !std::isfinite(result[1])) return {};
+  return result;
+}
 
 // The exporter can already own the selected depth. Its missing pose
 // can still be filled from the draws of that exact allocation or snapshot.
@@ -48,6 +70,8 @@ struct DepthImage {
   ComPtr<ID3D11Buffer> constants;
   uint32_t width = 0, height = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  DepthEncoding encoding = DepthEncoding::DEVICE;
+  std::array<float, 2> depth_from_w{};
   DXGI_SAMPLE_DESC samples{1, 0};
   ::scene_feed::live_policy::SceneRegion active;
   uint32_t output_width = 0, output_height = 0;
@@ -62,6 +86,13 @@ struct DepthImage {
 };
 
 namespace depth_policy = ::scene_feed::live_policy;
+
+// Shader-readable FP16 copies keep the exact view type. R16_FLOAT
+// shares a storage family with D16, but has a different bit interpretation.
+inline DXGI_FORMAT DepthPlaneFormat(DXGI_FORMAT format) noexcept {
+  if (format == DXGI_FORMAT_R16_FLOAT || format == DXGI_FORMAT_R16G16B16A16_FLOAT) return format;
+  return depth_policy::DepthReadFormat(format);
+}
 
 // A pair is local to this source frame. The key names the game's field,
 // including a logical rotation, not the private texture used to deliver it.
@@ -100,8 +131,10 @@ inline std::optional<bool> DepthWriteDirection(ID3D11DeviceContext* context, boo
 inline D3D11_TEXTURE2D_DESC DepthCopyDesc(ID3D11Texture2D* texture, const Surface& surface) noexcept {
   D3D11_TEXTURE2D_DESC desc{};
   texture->GetDesc(&desc);
+  const bool typed = surface.depth_encoding != DepthEncoding::DEVICE || surface.format == DXGI_FORMAT_R16_FLOAT;
   return {.Width = surface.width, .Height = surface.height, .MipLevels = 1, .ArraySize = 1,
-          .Format = depth_policy::DepthCopyFormat(surface.format), .SampleDesc = desc.SampleDesc,
+          .Format = (typed ? surface.format : depth_policy::DepthCopyFormat(surface.format)),
+          .SampleDesc = desc.SampleDesc,
           .BindFlags = D3D11_BIND_SHADER_RESOURCE};
 }
 
@@ -122,6 +155,7 @@ class DepthSource {
   uint64_t expected_ = 0, selected_ = 0;
   ComPtr<ID3D11Texture2D> source_;
   Surface surface_;
+  bridge::SceneProjection sampled_camera_;
   depth_policy::SceneRegion region_;
   std::optional<bool> direction_;
   bool invalid_ = false, copied_ = false, current_copy_ = false;
@@ -130,6 +164,9 @@ class DepthSource {
   // recorded for this exact clear is also a suitable private depth plane.
   bool CopyDepth(ID3D11DeviceContext* context, bool pre_clear = false, ID3D11Texture2D* shared = nullptr) noexcept {
     if (!source_ || invalid_) return false;
+    const bool packed = surface_.depth_encoding != DepthEncoding::DEVICE;
+    const auto coefficients = (packed ? DepthFromW(sampled_camera_) : std::array<float, 2>{});
+    if (packed && !coefficients[1]) return false;
     const auto copy = DepthCopyDesc(source_.Get(), surface_);
     if (copy.Format == DXGI_FORMAT_UNKNOWN) return false;
     if (!image.plane || image.width != copy.Width || image.height != copy.Height || image.format != copy.Format
@@ -141,7 +178,7 @@ class DepthSource {
       image.copy.Reset();
       image.plane.Reset();
       image.borrowed = false;
-      D3D11_SHADER_RESOURCE_VIEW_DESC view{.Format = depth_policy::DepthReadFormat(surface_.format),
+      D3D11_SHADER_RESOURCE_VIEW_DESC view{.Format = DepthPlaneFormat(surface_.format),
                                            .ViewDimension = copy.SampleDesc.Count > 1
                                                ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D};
       if (copy.SampleDesc.Count == 1) view.Texture2D.MipLevels = 1;
@@ -161,8 +198,19 @@ class DepthSource {
     }
     if (!shared) CopyWhole(context, image.copy.Get(), source_.Get(), surface_.subresource);
     image.active = region_;
-    image.reversed = direction_;
-    CaptureCamera(pre_clear);
+    image.encoding = surface_.depth_encoding;
+    image.depth_from_w = coefficients;
+    if (packed) {
+      image.reversed = coefficients[1] > 0.f;
+      image.camera = sampled_camera_;
+      image.sample = {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+      image.camera_evidence = {.armed = true, .selected = true};
+#endif
+    } else {
+      image.reversed = direction_;
+      CaptureCamera(pre_clear);
+    }
     image.decoded = false;
     return true;
   }
@@ -245,6 +293,7 @@ class DepthSource {
     owner = nullptr;
     selected_ = 0;
     source_.Reset();
+    sampled_camera_ = {};
     direction_ = {};
     copied_ = invalid_ = current_copy_ = false;
   }
@@ -265,6 +314,15 @@ class DepthSource {
   }
 
   bool NeedsResource() const noexcept { return enabled && !selected_; }
+
+  // Only the geometry writer of this color plane may supply its projection.
+  // A prior segment's GPU sample can teach the VS layout, never the pose.
+  bridge::SceneProjection CurrentCamera(uint64_t matched_dsv) const noexcept {
+    if (!matched_dsv || selected_ != matched_dsv || !source_ || invalid_ || !vertex) return {};
+    const auto camera = (current_copy_ ? image.camera : vertex->Bindings().Pick(vertex->draws));
+    if (!DepthFromW(camera)[1]) return {};
+    return camera;
+  }
 
   // One resource per channel. A probe owns its own segment, raw depth
   // direction, private copy and the camera of that exact draw interval.
@@ -288,6 +346,27 @@ class DepthSource {
     selected_ = depth.id;
     surface_ = depth;
     source_ = std::move(texture);
+  }
+
+  // A confirmed shader input can name a different DSV from the first
+  // draw, or a shader-readable copy of Z. Reuse this channel's normal
+  // segment and resource lifetime without borrowing the first DSV's pose.
+  void Sampled(Surface depth, const ComPtr<ID3D11Texture2D>& texture, uint32_t draws,
+               std::optional<bool> direction, depth_policy::SceneRegion region,
+               const bridge::SceneProjection& pose = {}) noexcept {
+    if (!enabled || selected_ || !texture) return;
+    if (depth.depth_encoding == DepthEncoding::DEVICE) {
+      depth.format = depth_policy::HandedDepthFormat(depth.format);
+      if (!depth_policy::DepthFormat(depth.format) && depth.format != DXGI_FORMAT_R16_FLOAT) return;
+    } else {
+      if (!pose || depth.format != DXGI_FORMAT_R16G16B16A16_FLOAT || depth.samples != 1) return;
+      sampled_camera_ = pose;
+    }
+    segments_.Reset();
+    selected_ = depth.id;
+    surface_ = depth;
+    source_ = texture;
+    Draw(depth, draws, direction, true, region);
   }
 
   void Draw(const Surface& depth, uint32_t draws, std::optional<bool> direction, bool consistent,
@@ -347,14 +426,15 @@ class DepthSource {
 
   uint64_t Finish(ID3D11DeviceContext* context, const depth_policy::DepthUse* uses, size_t count,
                   uint64_t displayed_depth, uint64_t isolated_depth = 0,
-                  DepthExport available = {}, uint64_t preferred = 0, bool other_output = false) noexcept {
+                  DepthExport available = {}, uint64_t preferred = 0, bool other_output = false,
+                  bool confirmed_slot = false) noexcept {
     // CloseStats uses the graph as a preference for the depth picker. An
     // opaque post-process can hide the color path after a valid DSV copy.
     const bool predicted = turns_.Turns() && selected_ && picker_.Main();
     if (!preferred) preferred = displayed_depth;
-    const auto turn = turns_.Update(uses, count, preferred);
+    const auto turn = (confirmed_slot ? 0 : turns_.Update(uses, count, preferred));
     const bool on_turn = predicted && turn;
-    const auto main = on_turn ? picker_.Main() : picker_.Update(uses, count, preferred);
+    const auto main = (confirmed_slot ? displayed_depth : on_turn ? picker_.Main() : picker_.Update(uses, count, preferred));
     const auto direct = displayed_depth ? displayed_depth : isolated_depth;
     // The graph may prefer a different known depth; without that evidence,
     // the upstream picker still identifies a usable current depth segment.

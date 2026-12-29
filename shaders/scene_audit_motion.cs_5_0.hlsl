@@ -4,11 +4,11 @@
 // One grid point per thread keeps the GPU busy even on a small audit grid.
 // The sample coordinates, hypotheses and integer cost sums stay unchanged.
 #define AUDIT_BLOCK 1u
+#include "scene_audit_phase.hlsli"
 #pragma warning(push)
 #pragma warning(disable: 3554)
 #include "../third_party/mfg-unlocker/source/native/scene_feed/shaders/compose.hlsl"
 #pragma warning(pop)
-#include "scene_audit_phase.hlsli"
 #include "scene_depth_camera.hlsli"
 
 // The asynchronous compositor reports an aggregate across completed fits,

@@ -4,8 +4,11 @@
 #include "d3d12_test_gpu.hpp"
 #include "dx11_scene_test_gpu.hpp"
 
+#include <DirectXPackedVector.h>
+
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string_view>
@@ -18,6 +21,7 @@ namespace feed = nexus::scene_feed;
 namespace db = feed::database;
 namespace policy = ::scene_feed::live_policy;
 using d3d12_test::Check;
+using DirectX::PackedVector::XMConvertHalfToFloat;
 using Route = feed::ReadingLayout::Route;
 
 constexpr feed::ReadingLayout FOREST{.route = Route::DX11, .pass = 0x6cdca4914916d80full};
@@ -242,6 +246,33 @@ int main() try {
   }
   std::puts("MOCK motion.decode late-load, keyed layouts, invalid recipe, learning, correction and promotion passed");
 
+  constexpr auto PACKED = DXGI_FORMAT_R16G16B16A16_SNORM;
+  const auto yz = feed::ParseMotionEncoding("srv.yz.ndc+-.current", true);
+  const auto xy = feed::ParseMotionEncoding("srv.xy.ndc+-.current", true);
+  Check(yz.Supported(PACKED) && !yz.Supported(FORMAT) && !yz.Supported(DXGI_FORMAT_R16G16B16A16_UNORM)
+            && yz.yz && !xy.yz && xy.CurrentJitter() && xy.UvScale(WIDTH, HEIGHT) == std::array{.5f, -.5f},
+        "packed view and NDC signs");
+  Check(!feed::ParseMotionEncoding("srv.yz", true).Direct()
+            && FOREST.RuleSignature(true) != FOREST.RuleSignature()
+            && !feed::ParseMotionEncoding("srv.xy.ndc+-", false).Direct()
+            && !feed::ParseMotionEncoding("srv.zw", true).Supported(PACKED)
+            && feed::ParseMotionEncoding("srv.xy.uv--", true).UvScale(WIDTH, HEIGHT) == std::array{-1.f, -1.f}
+            && feed::ParseMotionEncoding("srv.xy.height--", true).UvScale(WIDTH, HEIGHT)
+                == std::array{-float(HEIGHT) / WIDTH, -1.f},
+        "location alone has no proof and height uses the active image");
+  const auto objects = feed::ParseMotionEncoding("srv.xy.ue4", true);
+  const auto squared = feed::ParseMotionEncoding("srv.xy.ue5", true);
+  Check(objects.Supported(DXGI_FORMAT_R16G16_UNORM) && !objects.Supported(PACKED) && !objects.Linear()
+            && policy::DecodeOf(objects.Reading(), WIDTH, HEIGHT).marker
+            && policy::DecodeOf(squared.Reading(), WIDTH, HEIGHT).curve == 1, "engine bias and sparse marker");
+  std::vector<std::array<int16_t, 4>> packed(WIDTH * HEIGHT, {-4096, 8192, -16384, 0});
+  packed[1] = {};
+  constexpr float JITTER_X = .3125f, JITTER_Y = -.3515625f;
+  const auto check_uv = [](const std::array<uint16_t, 2>& actual, float u, float v) {
+    Check(std::abs(XMConvertHalfToFloat(actual[0]) - u) < .00014f
+              && std::abs(XMConvertHalfToFloat(actual[1]) - v) < .00014f, "actual channel, sign and current phase");
+  };
+
   std::vector<uint32_t> pixels(WIDTH * HEIGHT, VECTOR);
   pixels[1] = 0;
   {
@@ -297,6 +328,40 @@ int main() try {
     Check(first == DECODED && coverage[0] == 2 && coverage[1] == 0, "DX11 actual vector and sparse mask");
     Check(!audit.Pairs() && !audit.Skipped() && !audit.WatchWindows() && !audit.CollectPending(context.Get())
               && !store.bad && !store.proofs && store.lookups == 1, "DX11 no GPU audit or self-proof");
+    auto& texture = resources.inputs[1];
+    D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+                             .Format = PACKED, .SampleDesc = {1}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+    const D3D11_SUBRESOURCE_DATA init{.pSysMem = packed.data(), .SysMemPitch = WIDTH * 8};
+    dx11::ComPtr<ID3D11ShaderResourceView> velocity;
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, &init, &texture))
+              && SUCCEEDED(device->CreateShaderResourceView(texture.Get(), nullptr, &velocity)), "packed DX11 source");
+    context->PSSetShaderResources(1, 1, velocity.GetAddressOf());
+    pass.inputs[1] = {.id = dx11::internal::SurfaceId(texture.Get()), .slot = 1, .width = WIDTH,
+                      .height = HEIGHT, .format = PACKED, .motion_encoding = yz};
+    ++pass.frame.sequence;
+    Check(audit.Observe(context.Get(), pass, resources, &sample) && !sample.motion,
+          "do not publish jittered vectors without their current phase");
+    const auto camera = [](bool, bool) {
+      dx11::SceneCameraEvidence evidence;
+      evidence.current_phase_known = true;
+      evidence.jitter_x = JITTER_X;
+      evidence.jitter_y = JITTER_Y;
+      return evidence;
+    };
+    for (UINT n = 0; n <= policy::kWatchEveryFrames; ++n) {
+      ++pass.frame.sequence;
+      Check(audit.Observe(context.Get(), pass, resources, &sample, {}, false, camera)
+                && sample.motion && sample.convention_known && sample.raw_includes_jitter
+                && !audit.WatchWindows() && !audit.Pairs() && !audit.CollectPending(context.Get()),
+            "known YZ velocity needs no luma or prior jitter");
+    }
+    std::array<uint16_t, 2> uv{};
+    read(sample.motion.Get(), uv.data(), sizeof(uv));
+    check_uv(uv, .125f + JITTER_X / WIDTH, .25f + JITTER_Y / HEIGHT);
+    read(sample.coverage.Get(), coverage.data(), 2);
+    Check(coverage[1] == 2, "dense zero is still a game vector");
+    Check(store.lookups == 1 && !store.proofs, "shader proof avoids a competing image recipe");
+    std::puts("WARP DX11 packed YZ signed NDC with current-only jitter and zero audit passed");
     context->ClearState();
     ++pass.frame.sequence;
     Check(!audit.Observe(context.Get(), pass, resources, &sample) && !sample.motion && !store.conflicts,
@@ -341,6 +406,61 @@ int main() try {
     Check(!store.bad && store.lookups == 1 && !store.proofs && !audit.WatchWindows() && !audit.Pairs(),
           "DX12 zero GPU audit or self-proof");
     std::puts("WARP DX12 Vulkan route, signed UV, sparse source, linked history and zero audit passed");
+    audit.SetReadingLayout({.route = Route::TAA_DX12, .pass = 36});
+    const auto upload = [&](ID3D12Resource* texture, const auto& values) {
+      auto copy = gpu.CreateTextureTransfer(texture);
+      gpu.Transition(texture, COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+      gpu.UploadTexture(texture, copy, reinterpret_cast<const uint8_t*>(values.data()),
+                        values.size() * sizeof(values[0]), WIDTH * sizeof(values[0]));
+      gpu.Transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, COMMON);
+    };
+    auto input = gpu.Texture(WIDTH, HEIGHT, PACKED);
+    upload(input.Get(), packed);
+    uint64_t frame = 0;
+    const auto record = [&](const nexus::bridge::MotionAlternates12& inputs) {
+      ++frame;
+      return audit.Record(gpu.device.Get(), gpu.list.Get(), nullptr, input.Get(), 44, frame, frame - 1,
+                          0, gpu.serial, gpu.serial + 1, WIDTH, HEIGHT, COMMON, COMMON, input->GetDesc().Format,
+                          feed::motion_policy::Family::eNone, nullptr, &inputs);
+    };
+    const auto read = [&](const nexus::bridge::MotionAlternates12& inputs) {
+      auto* out = record(inputs);
+      Check(out && !audit.HasPending() && !audit.PendingCosts(0) && !audit.Pairs(), "immediate shader motion");
+      auto copy = gpu.CreateTextureTransfer(out);
+      gpu.Transition(out, COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(out, copy);
+      gpu.Transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, COMMON);
+      gpu.Submit();
+      std::array<std::array<uint16_t, 2>, 2> first{};
+      std::memcpy(first.data(), gpu.ReadTexture(copy).data(), sizeof(first));
+      return first;
+    };
+    Check(!record({}), "motion-only pass cannot learn a reading without color");
+    nexus::bridge::MotionAlternates12 inputs{.encoding = xy};
+    Check(!record(inputs), "no previous picture");
+    gpu.Submit();
+    Check(!record(inputs), "no current jitter");
+    gpu.Submit();
+    inputs.phase = policy::JitterOffset{JITTER_X, JITTER_Y};
+    const auto dense = read(inputs);
+    check_uv(dense[0], -.0625f + JITTER_X / WIDTH, -.125f + JITTER_Y / HEIGHT);
+    check_uv(dense[1], JITTER_X / WIDTH, JITTER_Y / HEIGHT);
+    inputs.encoding = yz;
+    check_uv(read(inputs)[0], .125f + JITTER_X / WIDTH, .25f + JITTER_Y / HEIGHT);
+    input = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R16G16_UNORM);
+    std::vector<uint32_t> object_pixels(WIDTH * HEIGHT, 0x7fff7fffu);
+    object_pixels[1] = 0;
+    upload(input.Get(), object_pixels);
+    auto depth = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32_FLOAT);
+    upload(depth.Get(), std::vector<float>(WIDTH * HEIGHT, .25f));
+    nexus::temporal_backend::SceneMotionDx12 projection{.camera = {1, 0, 1, 0, 0, 1, 0, .5f}};
+    inputs = {.depth = {.resource = depth.Get(), .format = DXGI_FORMAT_R32_FLOAT, .width = WIDTH, .height = HEIGHT},
+              .camera = &projection, .encoding = objects};
+    const auto filled = read(inputs);
+    check_uv(filled[0], 0, 0);
+    check_uv(filled[1], .125f, -.25f);
+    Check(store.lookups == 1 && !store.proofs, "DX12 direct velocity avoids learning");
+    std::puts("WARP DX12 colorless XY/YZ current NDC, sparse object zero and raw-depth camera fill passed");
   }
   db::exchange.store(nullptr);
   return 0;

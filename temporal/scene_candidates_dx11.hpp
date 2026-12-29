@@ -48,6 +48,7 @@ class MotionCandidates {
     Surface surface;
     ComPtr<ID3D11Texture2D> texture;
     depth_policy::SceneRegion region;
+    uint64_t key = 0;
     bool live = false;
   };
   struct Channel {
@@ -68,9 +69,10 @@ class MotionCandidates {
   depth_policy::DepthPicker picker_;
   Channel main_, probe_;
 
-  Target* Find(uint64_t id) noexcept {
+  Target* Find(uint64_t id, bool by_key = false) noexcept {
     for (size_t i = 0; i < count_; ++i) {
-      if (targets_[i].surface.id == id) return &targets_[i];
+      auto& target = targets_[i];
+      if ((by_key ? target.key : target.surface.id) == id) return &target;
     }
     return nullptr;
   }
@@ -78,6 +80,7 @@ class MotionCandidates {
   static LiveField Read(ID3D11DeviceContext* context, Target& target, Channel& slot, bool save) noexcept {
     const auto& image = target.surface;
     auto field = ReadPlane(context, image, target.texture.Get(), slot.scratch, save);
+    if (field) field.key = target.key;
     if (target.region.width) field.active = target.region;
     return field;
   }
@@ -101,15 +104,30 @@ class MotionCandidates {
     probe_.Begin(other);
   }
 
-  void Bind(const Surface& target, const ComPtr<ID3D11Texture2D>& texture) noexcept {
-    if (!enabled || !texture || !target.id || target.samples != 1 || !depth_policy::VelocityRank(target.format)) return;
+  void Bind(const Surface& target, const ComPtr<ID3D11Texture2D>& texture, uint64_t sampled_key = 0) noexcept {
+    if (!enabled || !texture || !target.id || target.samples != 1
+        || (!sampled_key && !depth_policy::VelocityRank(target.format))) return;
     auto* found = Find(target.id);
     if (!found) {
       if (count_ == targets_.size()) return;
       found = &targets_[count_++];
     }
+    // Dunia rotates the resource each frame. Track the pair for scoring,
+    // but retain the actual image ID for sampling and destructive writes.
+    const auto key = sampled_key ? sampled_key : target.id;
+    const bool start = !found->live || found->key != key;
+    found->key = key;
     found->surface = target;
     found->texture = texture;
+    if (sampled_key && start) {
+      // A known SRV can come from a compute writer or a four-channel
+      // texture that is intentionally absent from generic RTV voting.
+      found->live = true;
+      found->region = {target.width, target.height};
+      if (auto* channel = (main_.key == key ? &main_ : probe_.key == key ? &probe_ : nullptr)) {
+        channel->segment.Draw(1);
+      }
+    }
   }
 
   void Draw(const Surface& target, uint32_t draws, const D3D11_VIEWPORT& viewport) noexcept {
@@ -119,7 +137,7 @@ class MotionCandidates {
     current->live = true;
     current->region = depth_policy::RegionOf(viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height,
                                              target.width, target.height, true);
-    if (auto* channel = main_.key == target.id ? &main_ : probe_.key == target.id ? &probe_ : nullptr) {
+    if (auto* channel = main_.key == current->key ? &main_ : probe_.key == current->key ? &probe_ : nullptr) {
       channel->segment.Draw(draws);
     }
   }
@@ -137,7 +155,7 @@ class MotionCandidates {
     auto* target = Find(id);
     if (!target || !target->live) return;
     target->live = false;
-    auto* channel = main_.key == id ? &main_ : probe_.key == id ? &probe_ : nullptr;
+    auto* channel = main_.key == target->key ? &main_ : probe_.key == target->key ? &probe_ : nullptr;
     if (!channel || !channel->segment.EndSegment(!channel->segment.Captured())) return;
     if (saved) {
       // Recorded in the list before its own clear, visible only after
@@ -145,6 +163,7 @@ class MotionCandidates {
       auto captured = target->surface;
       captured.mip = captured.subresource = 0;
       channel->saved = ReadPlane(context, captured, saved, channel->scratch);
+      if (channel->saved) channel->saved.key = target->key;
       if (target->region.width) channel->saved.active = target->region;
     } else {
       channel->saved = Read(context, *target, *channel, true);
@@ -153,7 +172,7 @@ class MotionCandidates {
 
   LiveField Field(ID3D11DeviceContext* context, uint64_t key) noexcept {
     if (!enabled || !key) return {};
-    auto* target = Find(key);
+    auto* target = Find(key, true);
     Channel* channel = key == main_.key ? &main_ : key == probe_.key ? &probe_ : nullptr;
     if (channel && channel->saved && (!target || !target->live
         || channel->segment.CapturedDraws() >= channel->segment.Pending())) return channel->saved;
@@ -165,7 +184,7 @@ class MotionCandidates {
   }
 
   void Finish(const graph::Discovery& scene, const graph::Candidate* pool, size_t count, uint64_t number,
-              uint64_t bound = 0, bool direct = false) noexcept {
+              uint64_t bound = 0, bool direct = false, uint64_t suggested = 0) noexcept {
     if (!enabled) return;
     // Learning narrows the picker only when the graph independently
     // prefers the same resource. Keep its comparison candidate until proven.
@@ -190,7 +209,9 @@ class MotionCandidates {
         score = value;
       }
     }
-    main = picker_.Update(votes.data(), used, scene.Preferred(true, number));
+    const auto preferred = suggested && !scene.feedback.Standing(number) && !scene.feedback.Rejected(suggested, number)
+        ? suggested : scene.Preferred(true, number);
+    main = picker_.Update(votes.data(), used, preferred);
     if (std::none_of(votes.begin(), votes.begin() + used, [&](const auto& use) { return use.key == main; })) main = best;
     other = scene.Alternative(pool, count, true, main, number);
   }

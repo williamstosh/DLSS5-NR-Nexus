@@ -5,11 +5,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
+#include <type_traits>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 #include "scene_inputs_dx11.hpp"
+#include "scene_program.hpp"
 
 namespace renodx::addons::dlss5::scene_feed::dx11 {
 
@@ -22,6 +27,96 @@ struct MotionReceipt {
 };
 
 namespace internal {
+
+// Both the camera finder and byte-addressed readers use the same PS/CS
+// mirrors. Their byte zero is the start of the D3D11.1 bound range.
+struct PassConstants {
+  struct Range {
+    uint32_t bytes = 0, offset = 0, size = 0, floats = 0;
+    bool operator==(const Range&) const = default;
+  };
+
+  const Resources& resources;
+  Range globals, view;
+  std::array<uint32_t, 2> addressed_bytes{};
+  uint32_t packed_bytes = 0;
+
+  PassConstants(const Pass& pass, const Resources& data) noexcept : resources(data) {
+    if (pass.compute != data.constants_compute || !pass.shader.reflected) return;
+    const auto range = [](bool declared, uint32_t registers, uint32_t bytes, uint32_t offset,
+                          uint32_t size, uint32_t available, uint32_t capacity) -> Range {
+      if (!declared || !registers || registers > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT
+          || offset > bytes || size > bytes - offset || (size | offset | available) % 16
+          || !available || available > size || available > capacity) return {};
+      return {bytes, offset, size, std::min(available, registers * 16) / 4};
+    };
+    globals = range(pass.shader.buffers[0], pass.shader.globals_registers, data.globals_bytes,
+                    data.globals_offset, data.globals_size, data.globals_valid_bytes, sizeof(data.globals));
+    view = range(pass.shader.buffers[1], pass.shader.view_registers, data.view_bytes,
+                 data.view_offset, data.view_size, data.view_valid_bytes, sizeof(data.view));
+    const auto available = [&](uint32_t slot, uint32_t registers, uint32_t bound, uint32_t capacity, Range mirror) {
+      if (!(data.mapped_constants & (1u << slot))) return mirror.floats * 4;
+      if (!pass.shader.buffers[slot] || registers > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT) return 0u;
+      return std::min({registers * 16, bound, capacity});
+    };
+    addressed_bytes = {available(0, pass.shader.globals_registers, data.globals_size, sizeof(data.globals), globals),
+                       available(1, pass.shader.view_registers, data.view_size, sizeof(data.view), view)};
+    if (data.phase_size <= data.phase_bytes.size() && data.phase_slot < pass.shader.buffers.size()
+        && pass.shader.buffers[data.phase_slot]) packed_bytes = data.phase_size;
+  }
+
+  template <typename T>
+  bool Read(const database::program::Binding& binding, uint32_t word, T* result) const noexcept {
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (!binding.Direct() || binding.method != "shader.cbv" || binding.count > 5 || word >= binding.count) return false;
+    const uint32_t offset = binding.words[word];
+    if (offset % 4) return false;
+    if (binding.slot < 2 && offset <= addressed_bytes[binding.slot]
+        && sizeof(T) <= addressed_bytes[binding.slot] - offset) {
+      const auto* data = (binding.slot ? resources.view.data() : resources.globals.data());
+      std::memcpy(result, data + offset, sizeof(T));
+      return true;
+    }
+    if (!packed_bytes || binding.slot != resources.phase_slot) return false;
+    uint32_t at = 0;
+    for (const auto& [source, bytes] : resources.phase_spans) {
+      if (!bytes || bytes > packed_bytes - at) return false;
+      if (source == offset && sizeof(T) <= bytes) {
+        std::memcpy(result, resources.phase_bytes.data() + at, sizeof(T));
+        return true;
+      }
+      at += bytes;
+      if (at == packed_bytes) break;
+    }
+    return false;
+  }
+
+  void ApplyDimensions(const database::program::Binding& dimensions, Pass* pass) const noexcept {
+    auto& graph = pass->graph;
+    if (!graph.temporal || !graph.accepted || graph.color >= pass->input_count
+        || graph.color >= pass->inputs.size()) return;
+    const auto& image = pass->inputs[graph.color];
+    // The first pair is the active render size. Keep the allocation and
+    // display dimensions intact for downstream consumers.
+    std::array<uint32_t, 2> size;
+    if (dimensions.value == "float2") {
+      std::array<float, 2> values;
+      if (!Read(dimensions, 1, &values)) return;
+      for (size_t i = 0; i < values.size(); ++i) {
+        if (!(values[i] > 0 && values[i] <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+            || values[i] != std::floor(values[i])) return;
+        size[i] = static_cast<uint32_t>(values[i]);
+      }
+    } else if (dimensions.value != "uint2" || !Read(dimensions, 1, &size)) {
+      return;
+    }
+    const auto [width, height] = size;
+    if (!width || !height || width > image.width || height > image.height) return;
+    graph.width = width;
+    graph.height = height;
+    graph.part = width != image.width || height != image.height;
+  }
+};
 
 // Sums in sixteenths of one R8 step over identical valid points. X and
 // Y alone are controls, never alternative conventions admitted for output.

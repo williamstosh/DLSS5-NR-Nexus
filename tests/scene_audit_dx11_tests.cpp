@@ -48,6 +48,76 @@ T Sample(ID3D11DeviceContext* context, ID3D11Texture2D* texture, UINT x, UINT y)
   return value;
 }
 
+void CheckPackedDepth(ID3D11DeviceContext* context) {
+  using DirectX::PackedVector::XMConvertFloatToHalf;
+  namespace policy = ::scene_feed::live_policy;
+  using renodx::addons::dlss5::bridge::SceneProjection;
+  constexpr UINT WIDTH = 6, HEIGHT = 3;
+  constexpr policy::SceneRegion ACTIVE{4, 1, true, 1, 1};
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+                            .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {1, 0},
+                            .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+  ComPtr<ID3D11Texture2D> texture;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &texture)), "scene color with W");
+  Surface color{.id = 49, .width = WIDTH, .height = HEIGHT, .format = desc.Format, .kind = Kind::COLOR,
+                .depth_encoding = DepthEncoding::LINEAR_W};
+  discovery::DepthSource source;
+  source.Begin(true);
+  source.Sampled(color, texture, 16, {}, ACTIVE);
+  Check(!source.Selected(), "missing projection cannot turn color into device Z");
+  const SceneProjection orthographic{.world_to_clip = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+  Check(!discovery::DepthFromW(orthographic)[1], "reject non-perspective W");
+
+  // View origin and orientation both matter. Forward Z = 1 - 16/W,
+  // reverse Z = 16/W. Neither uses the red channel or the DSV's default.
+  const SceneProjection forward{.world_to_clip = {.8, 0, -.6, 4, 0, 1, 0, -7, .6, 0, .8, 24, .6, 0, .8, 40}};
+  const SceneProjection reverse{.world_to_clip = {.8, 0, -.6, 4, 0, 1, 0, -7, 0, 0, 0, 16, .6, 0, .8, 40}};
+  const auto resolve = [&](DepthEncoding encoding, const SceneProjection& pose, std::array<float, 4> alpha,
+                           bool inverted, std::array<float, 4> expected) {
+    std::array<uint16_t, WIDTH * HEIGHT * 4> pixels{};
+    for (size_t i = 0; i < alpha.size(); ++i) {
+      const auto at = (WIDTH + 1 + i) * 4;
+      pixels[at] = XMConvertFloatToHalf(.125f);
+      pixels[at + 3] = XMConvertFloatToHalf(alpha[i]);
+    }
+    context->UpdateSubresource(texture.Get(), 0, nullptr, pixels.data(), WIDTH * 8, 0);
+    source.Begin(true);
+    color.depth_encoding = encoding;
+    source.Sampled(color, texture, 16, {}, ACTIVE, pose);
+    Check(source.AtTemporalPass(context, color.id) == color.id, "copy packed alpha");
+    // If Finish repeats the copy, the original alpha is lost.
+    pixels.fill(0);
+    context->UpdateSubresource(texture.Get(), 0, nullptr, pixels.data(), WIDTH * 8, 0);
+    Check(source.Finish(context, nullptr, 0, color.id, 0, {}, 0, false, true) == color.id,
+          "retain the original temporal snapshot");
+    auto& image = source.image;
+    Check(image.encoding == encoding && image.camera.world_to_clip == pose.world_to_clip
+              && image.reversed == inverted && MotionAudit::DecodeDepth(context, image, 8, 2),
+          "packed alpha uses the geometry projection");
+    for (UINT x = 0; x < 8; ++x) {
+      Check(std::abs(Sample<float>(context, image.normalized.Get(), x, 1) - expected[x / 2]) < 1e-6f,
+            "near-one Z from the active viewport");
+    }
+  };
+  resolve(DepthEncoding::LINEAR_W, forward, {16, 32, 64, 0}, false, {1, .5f, .25f, 0});
+  resolve(DepthEncoding::SIGNED_SQUARE_W, reverse, {-4, -1, 1, 0}, true, {.25f, .5f, 1.f / 512, 1});
+
+  // A scalar FP16 shader input is already device Z. It must keep the
+  // FLOAT view on the copy and must not inherit the previous W encoding.
+  desc.Format = color.format = DXGI_FORMAT_R16_FLOAT;
+  color.depth_encoding = DepthEncoding::DEVICE;
+  std::array<uint16_t, WIDTH * HEIGHT> scalar{};
+  scalar.fill(XMConvertFloatToHalf(.75f));
+  D3D11_SUBRESOURCE_DATA init{scalar.data(), WIDTH * 2, 0};
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, &init, texture.ReleaseAndGetAddressOf())), "scalar FP16 depth");
+  source.Begin(true);
+  source.Sampled(color, texture, 16, false, ACTIVE);
+  Check(source.AtTemporalPass(context, color.id) == color.id && MotionAudit::DecodeDepth(context, source.image)
+            && Sample<float>(context, source.image.normalized.Get(), 0, 0) == .25f, "typed FP16 device depth");
+}
+
 void CheckConvention() {
   namespace policy = ::scene_feed::live_policy;
   internal::MotionConvention convention;
@@ -777,6 +847,7 @@ int main(int argc, char** argv) try {
   const bool single = (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) != 0;
   ComPtr<ID3D11InfoQueue> queue;
   Check(SUCCEEDED(device.As(&queue)), "debug queue");
+  CheckPackedDepth(context.Get());
   CheckConvention();
   CheckOrientation(context.Get(), false);
   CheckOrientation(context.Get(), true);

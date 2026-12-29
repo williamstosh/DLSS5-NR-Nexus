@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <utility>
@@ -17,6 +18,8 @@
 
 #include "scene_inputs_dx11.hpp"
 #include "scene_graph_dx11.hpp"
+#include "scene_motion_evidence_dx11.hpp"
+#include "scene_program.hpp"
 #include "scene_ue4_layout_dx11.hpp"
 
 namespace renodx::addons::dlss5::scene_feed::dx11 {
@@ -30,21 +33,107 @@ struct ConstantRange {
   bool operator==(const ConstantRange&) const = default;
 };
 
+// Use the same byte layout for an UpdateSubresource snapshot and an
+// observed write-discard. Leave every gap in a sparse constant pool alone.
+template <class F>
+inline void VisitConstantFields(const database::program::Bindings& program, F visit) noexcept {
+  using enum database::Field;
+  for (const auto field : {JITTER, DIMENSIONS, RESET, CAMERA}) {
+    const auto& binding = program.Get(field);
+    if (!binding.Direct() || binding.method != "shader.cbv" || binding.count < 2 || binding.count > 5) continue;
+    const auto add = [&](uint32_t index, uint32_t bytes) {
+      const auto offset = binding.words[index];
+      if (offset % 4 || offset > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u - bytes) return;
+      const auto capacity = (binding.slot == 0 ? sizeof(Resources::globals)
+                            : binding.slot == 1 ? sizeof(Resources::view) : 0u);
+      visit(binding.slot, offset, bytes, offset + bytes > capacity);
+    };
+    const auto& value = binding.value;
+    if (field == DIMENSIONS || field == RESET) {
+      add(1, field == DIMENSIONS ? 8u : 4u);
+    } else if (field == JITTER && !value.starts_with("inverse-vp")) {
+      for (uint32_t i = 1; i < binding.count; ++i) {
+        add(i, binding.count == 2 ? 8u : 4u);
+      }
+    } else if ((binding.count == 2 && (value == "clip-to-prev" || value == "vp" || value == "inverse-vp"))
+               || (binding.count == 3 && (value == "vp-prev" || value.starts_with("inverse-vp")))
+               || (binding.count == 5 && value == "clip-world-prev")) {
+      for (uint32_t i = 1; i < binding.count; ++i) {
+        add(i, i <= 2 ? 64u : 12u);
+      }
+    }
+  }
+}
+
+// A dynamic CB is not a readable mirror. Borrow a game upload only between
+// ReShade Map and Unmap, and only for the exact range used by a known pass.
+// Adapted from MFG Unlocker's ViewMapped/ViewUnmapping (Michael Robles, MIT).
+template <size_t Bytes, bool Packed>
+struct MappedConstants {
+  decltype(Resources::phase_spans) spans{};
+  uint32_t count = 0, packed_bytes = 0, required = 0;
+  uint64_t resource = 0;
+  ConstantRange range;
+  const std::byte* mapping = nullptr;
+  bool written = false;
+  std::array<std::byte, Bytes> snapshot;
+
+  void Bind(const database::program::Bindings* program, uint32_t slot, uint64_t identity,
+            ConstantRange bound, bool changed) noexcept {
+    if (!changed && resource == identity && range == bound) return;
+    count = packed_bytes = required = 0;
+    resource = identity;
+    range = bound;
+    mapping = nullptr;
+    written = false;
+    if (!program || !resource || !range.size) return;
+    VisitConstantFields(*program, [&](uint32_t source, uint32_t offset, uint32_t bytes, bool compact) {
+      if (source != slot || compact != Packed || offset + bytes > range.size) return;
+      if (Packed && packed_bytes + bytes > Bytes) return;
+      for (uint32_t i = 0; i < count; ++i) {
+        if (spans[i].offset == offset && spans[i].bytes >= bytes) return;
+      }
+      spans[count++] = {offset, bytes};
+      packed_bytes += bytes;
+      required = std::max(required, offset + bytes);
+    });
+  }
+
+  void Invalidate(uint64_t identity, bool destroyed) noexcept {
+    if (identity == resource) {
+      mapping = nullptr;
+      written = false;
+      if (destroyed) resource = 0;
+    }
+  }
+
+  void Copy(const std::byte* source, std::byte* destination) const noexcept {
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto [offset, size] = spans[i];
+      std::memcpy(destination + (Packed ? at : offset), source + offset, size);
+      at += size;
+    }
+  }
+};
+
 // Learn the stage, allocation sizes and bound offsets from the live pass.
-// Cache only matching writes, and never hold a pointer into an application map.
+// The ordinary mirror only caches complete writes from observed CPU data.
 // Eviction loses evidence, so a miss always leaves the application's pass intact.
-template <size_t Bytes>
+template <size_t Bytes, bool Packed = false>
 struct ConstantSlot {
   struct Write {
     uint64_t resource = 0;
     std::array<std::byte, Bytes> data;
   };
   ConstantRange range;
+  MappedConstants<Bytes, Packed> mapped;
   std::array<Write, 32> writes;
   uint32_t count = 0;
   uint32_t next = 0;
 
-  void Invalidate(uint64_t resource) {
+  void Invalidate(uint64_t resource, bool destroyed = false) {
+    mapped.Invalidate(resource, destroyed);
     for (uint32_t i = 0; i < count; ++i) {
       if (writes[i].resource == resource) writes[i].resource = 0;
     }
@@ -52,12 +141,17 @@ struct ConstantSlot {
 
   void Observe(uint64_t resource, uint64_t bytes, uint64_t offset, uint64_t length, const void* data) {
     Invalidate(resource);
-    const auto required = std::min<size_t>(Bytes, range.size);
+    const auto required = Packed ? mapped.required : std::min<size_t>(Bytes, range.size);
     if (data == nullptr || !required || bytes != range.bytes || offset > range.offset || offset > bytes
         || length > bytes - offset || range.offset - offset + required > length) return;
     auto& value = writes[next];
     value.resource = resource;
-    std::memcpy(value.data.data(), static_cast<const std::byte*>(data) + (range.offset - offset), required);
+    const auto* base = static_cast<const std::byte*>(data) + (range.offset - offset);
+    if constexpr (Packed) {
+      mapped.Copy(base, value.data.data());
+    } else {
+      std::memcpy(value.data.data(), base, required);
+    }
     next = (next + 1) % static_cast<uint32_t>(writes.size());
     if (count < writes.size()) ++count;
   }
@@ -72,7 +166,8 @@ struct ConstantSlot {
     for (uint32_t i = 0; i < count; ++i) {
       if (resource == writes[i].resource) {
         if (data != nullptr) {
-          std::memcpy(data->data(), writes[i].data.data(), std::min<size_t>(Bytes, binding.size));
+          const auto bytes = Packed ? mapped.packed_bytes : std::min<size_t>(Bytes, binding.size);
+          std::memcpy(data->data(), writes[i].data.data(), bytes);
         }
         return true;
       }
@@ -101,7 +196,7 @@ struct alignas(64) CpuStage {
 struct CpuTrace {
   std::atomic_uint64_t windows{0};
   std::array<uint64_t, 7> padding{};
-  CpuStage update, update_desc, map, copy, destroy;
+  CpuStage update, update_desc, map, unmap, copy, destroy;
   CpuStage dispatch, draw, bindings, capture_scan, constant_read, observer;
 };
 inline CpuTrace cpu_trace;
@@ -177,9 +272,12 @@ struct ConstantTrace {
 struct Constants {
   std::shared_mutex mutex;
   std::atomic_uint64_t active_device{0};
+  std::atomic_bool mapping{false};
+  std::shared_ptr<const database::program::Bindings> program;
   ID3D11DeviceContext* immediate = nullptr;
   ConstantSlot<sizeof(Resources::globals)> globals;
   ConstantSlot<sizeof(Resources::view)> view;
+  ConstantSlot<sizeof(Resources::phase_bytes), true> phase;
 #if defined(NR_NEXUS_DEV_CONTROL)
   ConstantTrace trace;
 #endif
@@ -199,9 +297,22 @@ struct Constants {
       active_device.store(0, std::memory_order_release);
       globals.range = {};
       view.range = {};
+      phase.range = {};
+      program.reset();
     }
-    globals.count = globals.next = 0;
-    view.count = view.next = 0;
+    ClearUploads();
+  }
+
+  void ClearUploads() noexcept {
+    const auto clear = [](auto& slot) {
+      slot.count = slot.next = 0;
+      slot.mapped.mapping = nullptr;
+      slot.mapped.written = false;
+    };
+    clear(globals);
+    clear(view);
+    clear(phase);
+    mapping.store(false, std::memory_order_release);
   }
 
   void Write(uint64_t device, uint64_t resource, uint64_t bytes, uint64_t offset, uint64_t length, const void* data,
@@ -216,10 +327,14 @@ struct Constants {
     if (length == UINT64_MAX && offset < bytes) length = bytes - offset;
     globals.Observe(resource, bytes, offset, length, data);
     view.Observe(resource, bytes, offset, length, data);
+    if (phase.range.size) phase.Observe(resource, bytes, offset, length, data);
   }
 
-  void Invalidate(uint64_t resource, [[maybe_unused]] ConstantSource source = ConstantSource::UNKNOWN) {
-    if (resource == 0 || active_device.load(std::memory_order_acquire) == 0 || !scene_feed::Enabled()) return;
+  void Invalidate(uint64_t resource, ConstantSource source = ConstantSource::UNKNOWN,
+                  const void* upload = nullptr, uint64_t length = 0) {
+    const bool destroyed = source == ConstantSource::UNKNOWN;
+    if (resource == 0 || active_device.load(std::memory_order_acquire) == 0
+        || (!destroyed && !scene_feed::Enabled())) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
     CpuSample sample(source == ConstantSource::MAP ? &cpu_trace.map
                      : source == ConstantSource::COPY ? &cpu_trace.copy : &cpu_trace.destroy, 127);
@@ -229,11 +344,41 @@ struct Constants {
 #if defined(NR_NEXUS_DEV_CONTROL)
     trace.Record(resource, source);
 #endif
-    globals.Invalidate(resource);
-    view.Invalidate(resource);
+    globals.Invalidate(resource, destroyed);
+    view.Invalidate(resource, destroyed);
+    if (phase.range.size) phase.Invalidate(resource, destroyed);
+    if (!program || !upload) return;
+    const auto remember = [&](auto& target) {
+      if (target.count && resource == target.resource && length >= target.range.bytes) {
+        target.mapping = static_cast<const std::byte*>(upload) + target.range.offset;
+        mapping.store(true, std::memory_order_release);
+      }
+    };
+    remember(globals.mapped);
+    remember(view.mapped);
+    remember(phase.mapped);
   }
 
-  void Read(ID3D11DeviceContext* context, Resources* resources, bool compute = true) {
+  void Unmap(uint64_t resource) noexcept {
+    if (!mapping.load(std::memory_order_acquire)) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    CpuSample sample(&cpu_trace.unmap);
+#endif
+    std::unique_lock lock(mutex);
+    const auto complete = [&](auto& target) {
+      if (resource != target.resource || !target.mapping) return;
+      const auto* data = std::exchange(target.mapping, nullptr);
+      if (!program || !scene_feed::Enabled()) return;
+      target.Copy(data, target.snapshot.data());
+      target.written = true;
+    };
+    complete(globals.mapped);
+    complete(view.mapped);
+    complete(phase.mapped);
+    mapping.store(globals.mapped.mapping || view.mapped.mapping || phase.mapped.mapping, std::memory_order_release);
+  }
+
+  void Read(ID3D11DeviceContext* context, Resources* resources, bool compute = true, Pass* pass = nullptr) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     CpuSample sample(&cpu_trace.constant_read);
 #endif
@@ -241,6 +386,10 @@ struct Constants {
       resources->constants_valid = resources->globals_valid = resources->view_valid = false;
       resources->constants_compute = compute;
       resources->globals_valid_bytes = resources->view_valid_bytes = 0;
+      resources->phase_size = 0;
+      resources->phase_slot = UINT32_MAX;
+      resources->constant_program.reset();
+      resources->mapped_constants = 0;
       resources->view_bound = false;
       resources->view_bytes = resources->view_offset = resources->view_size = 0;
       resources->view_buffer.Reset();
@@ -250,15 +399,29 @@ struct Constants {
     ComPtr<ID3D11DeviceContext1> ranged;
     if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE
         || FAILED(context->QueryInterface(IID_PPV_ARGS(&ranged)))) return;
-    std::array<ComPtr<ID3D11Buffer>, 2> buffers;
-    std::array<ConstantRange, 2> ranges{};
-    std::array<uint64_t, 2> identity{};
-    for (UINT slot = 0; slot < buffers.size(); ++slot) {
+    const auto bindings = (resources && pass && pass->graph.accepted && pass->graph.temporal
+                               ? database::program::Read(pass->shader.program) : nullptr);
+    // Keep the ordinary mirrors at their original sizes. A tail of b0
+    // or b1 reuses the existing binding and needs no additional query.
+    uint32_t extra_slot = UINT32_MAX;
+    if (bindings) {
+      VisitConstantFields(*bindings, [&](uint32_t slot, uint32_t, uint32_t, bool compact) {
+        if (compact && extra_slot == UINT32_MAX && slot < pass->shader.buffers.size() && pass->shader.buffers[slot]) {
+          extra_slot = slot;
+        }
+      });
+    }
+    const bool extra = extra_slot != UINT32_MAX;
+    std::array<ComPtr<ID3D11Buffer>, 3> buffers;
+    std::array<ConstantRange, 3> ranges{};
+    std::array<uint64_t, 3> identity{};
+    for (UINT slot = 0; slot < (extra && extra_slot >= 2 ? 3u : 2u); ++slot) {
+      const UINT binding = (slot == 2 ? extra_slot : slot);
       UINT first = 0, count = 0;
       if (compute) {
-        ranged->CSGetConstantBuffers1(slot, 1, &buffers[slot], &first, &count);
+        ranged->CSGetConstantBuffers1(binding, 1, &buffers[slot], &first, &count);
       } else {
-        ranged->PSGetConstantBuffers1(slot, 1, &buffers[slot], &first, &count);
+        ranged->PSGetConstantBuffers1(binding, 1, &buffers[slot], &first, &count);
       }
       if (buffers[slot] == nullptr || count == 0 || count > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT) continue;
       identity[slot] = reinterpret_cast<uintptr_t>(buffers[slot].Get());
@@ -267,6 +430,15 @@ struct Constants {
       if (first >= desc.ByteWidth / 16) continue;
       ranges[slot] = {.bytes = desc.ByteWidth, .offset = first * 16,
                       .size = std::min(desc.ByteWidth - first * 16, count * 16), .compute = compute};
+    }
+    if (extra) {
+      resources->phase_slot = extra_slot;
+      if (extra_slot < 2) {
+        identity[2] = identity[extra_slot];
+        ranges[2] = ranges[extra_slot];
+        const auto registers = extra_slot == 0 ? pass->shader.globals_registers : pass->shader.view_registers;
+        ranges[2].size = std::min(ranges[2].size, registers * 16);
+      }
     }
     // Before the first usable binding there are no byte ranges to capture.
     // Leave all device-wide write callbacks dormant until that pass, including
@@ -280,7 +452,35 @@ struct Constants {
     const bool b0 = globals_read && ranges[0].size >= sizeof(Resources::globals);
     const bool view_bound = ranges[1].size >= sizeof(ue4::internal::ViewRegisters);
     const bool b1 = view_bound && view_read;
-    if (device && (globals.range.bytes || view.range.bytes)) {
+    if (bindings || program) {
+      const bool changed = bindings != program;
+      program = bindings;
+      globals.mapped.Bind(program.get(), 0, identity[0], ranges[0], changed);
+      view.mapped.Bind(program.get(), 1, identity[1], ranges[1], changed);
+      if (changed) phase.count = phase.next = 0;
+      phase.mapped.Bind(program.get(), extra_slot, identity[2], ranges[2], changed);
+      const bool packed = phase.Read(identity[2], ranges[2], resources ? &resources->phase_bytes : nullptr);
+      if (resources) {
+        resources->constant_program = bindings;
+        if (globals.mapped.written) {
+          globals.mapped.Copy(globals.mapped.snapshot.data(), resources->globals.data());
+          resources->mapped_constants |= 1;
+        }
+        if (view.mapped.written) {
+          view.mapped.Copy(view.mapped.snapshot.data(), resources->view.data());
+          resources->mapped_constants |= 2;
+        }
+        if (phase.mapped.written) {
+          std::memcpy(resources->phase_bytes.data(), phase.mapped.snapshot.data(), phase.mapped.packed_bytes);
+          resources->mapped_constants |= 4;
+        }
+        if (phase.mapped.written || packed) {
+          std::copy_n(phase.mapped.spans.begin(), phase.mapped.count, resources->phase_spans.begin());
+          resources->phase_size = phase.mapped.packed_bytes;
+        }
+      }
+    }
+    if (device && (globals.range.bytes || view.range.bytes || phase.range.bytes)) {
       active_device.store(reinterpret_cast<uintptr_t>(device.Get()), std::memory_order_release);
     }
     if (resources != nullptr) {
@@ -306,6 +506,13 @@ struct Constants {
     trace.Read(0, identity[0], ranges[0], b0);
     trace.Read(1, identity[1], ranges[1], b1);
 #endif
+    lock.unlock();
+    if (bindings) {
+      const auto& dimensions = bindings->Get(database::Field::DIMENSIONS);
+      if (dimensions.Direct()) {
+        PassConstants(*pass, *resources).ApplyDimensions(dimensions, pass);
+      }
+    }
   }
 };
 inline Constants constants;
@@ -374,12 +581,17 @@ inline void OnConstantDestroy(reshade::api::device* device, reshade::api::resour
   constants.Invalidate(resource.handle);
 }
 
-inline void OnConstantMap(reshade::api::device* device, reshade::api::resource resource, uint64_t, uint64_t,
-                          reshade::api::map_access access, void**) noexcept {
+inline void OnConstantMap(reshade::api::device* device, reshade::api::resource resource, uint64_t offset, uint64_t size,
+                          reshade::api::map_access access, void** data) noexcept {
   if (access != reshade::api::map_access::read_only) {
     VisitCamera(device, nullptr, [&](auto& vertex) { vertex.buffers.Invalidate(resource, &vertex.draws, true); });
-    constants.Invalidate(resource.handle, ConstantSource::MAP);
+    const bool whole = offset == 0 && data && access == reshade::api::map_access::write_discard;
+    constants.Invalidate(resource.handle, ConstantSource::MAP, whole ? *data : nullptr, size);
   }
+}
+
+inline void OnConstantUnmap(reshade::api::device*, reshade::api::resource resource) noexcept {
+  constants.Unmap(resource.handle);
 }
 
 inline bool OnConstantCopy(reshade::api::command_list* list, reshade::api::resource, reshade::api::resource dest) noexcept {
@@ -402,8 +614,7 @@ inline void OnConstantExecute(reshade::api::command_list* primary, reshade::api:
   if (reinterpret_cast<uintptr_t>(constants.immediate) != context) return;
   // ReShade describes the recording of a deferred update separately. Only
   // execution can overwrite a binding, and we do not replay deferred payloads.
-  constants.globals.count = constants.globals.next = 0;
-  constants.view.count = constants.view.next = 0;
+  constants.ClearUploads();
 #if defined(NR_NEXUS_DEV_CONTROL)
   ++constants.trace.interval;
 #endif
@@ -442,7 +653,8 @@ inline nlohmann::json ConstantStatus() {
   auto& timing = result["cpu"];
   timing = {{"windows", cpu.windows.load(std::memory_order_relaxed)}, {"qpc_frequency", frequency.QuadPart},
             {"update", stage(cpu.update)}, {"update_desc", stage(cpu.update_desc)}, {"map", stage(cpu.map)},
-            {"copy", stage(cpu.copy)}, {"destroy", stage(cpu.destroy)}, {"dispatch", stage(cpu.dispatch)},
+            {"unmap", stage(cpu.unmap)}, {"copy", stage(cpu.copy)}, {"destroy", stage(cpu.destroy)},
+            {"dispatch", stage(cpu.dispatch)},
             {"draw", stage(cpu.draw)}, {"bindings", stage(cpu.bindings)}, {"capture_scan", stage(cpu.capture_scan)},
             {"constant_read", stage(cpu.constant_read)}, {"observer", stage(cpu.observer)}};
   // Descriptor lookup is the prefix of the exact same sampled update.
@@ -456,6 +668,7 @@ inline nlohmann::json ConstantStatus() {
   Event(destroy_resource, OnConstantDestroy)       \
   Event(update_buffer_region, OnConstantUpdate)    \
   Event(map_buffer_region, OnConstantMap)          \
+  Event(unmap_buffer_region, OnConstantUnmap)      \
   Event(copy_resource, OnConstantCopy)             \
   Event(copy_buffer_region, OnConstantRegionCopy)  \
   Event(execute_secondary_command_list, OnConstantExecute)

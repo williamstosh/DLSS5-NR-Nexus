@@ -7,9 +7,11 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -224,6 +226,132 @@ float4 PS(float4 p : SV_Position) : SV_Target { return Read(uint2(p.xy)); }
   mirror.Read(context.Get(), &cached);
   Check(!cached.constants_valid, "recycled allocation cannot reuse removed data");
 
+  {
+    namespace db = renodx::addons::dlss5::scene_feed::database;
+    constexpr char temporal[] = R"(
+Texture2D<float4> scene : register(t0);
+cbuffer Dimensions : register(b0) { float2 size : packoffset(c0); float2 tail : packoffset(c37); };
+cbuffer Phase : register(b2) {
+  float2 jitter : packoffset(c1); float2 render : packoffset(c14.z);
+  float horizontal : packoffset(c30.z); float vertical : packoffset(c31.z);
+};
+float4 PS(float4 p : SV_Position) : SV_Target {
+  return scene[uint2(p.xy)] + float4(size + tail + render, jitter + float2(horizontal, vertical));
+}
+)";
+    ComPtr<ID3DBlob> code;
+    Check(SUCCEEDED(D3DCompile(temporal, sizeof(temporal), nullptr, nullptr, nullptr, "PS", "ps_5_0",
+                               0, 0, &code, nullptr)), "compile addressed PS");
+    ComPtr<ID3D11PixelShader> shader;
+    Check(SUCCEEDED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader)),
+          "addressed PS");
+    const auto fingerprint = renodx::utils::hash::ComputeCRC32(
+        static_cast<const uint8_t*>(code->GetBufferPointer()), code->GetBufferSize());
+    auto catalog = std::make_shared<db::program::Index>();
+    auto& program = catalog->Add(db::Api::DX11, false, db::program::Hash::CRC32, fingerprint);
+    program.Get(db::Field::DIMENSIONS) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.cbv",
+                                          .value = "float2", .words = {0, 0}, .count = 2};
+    program.Get(db::Field::JITTER) = {.state = db::State::CONFIRMED, .slot = 2, .method = "shader.cbv",
+                                      .value = "uv+-", .words = {2, 16}, .count = 2};
+    db::program::Publish(std::move(catalog));
+    internal::TagShader(shader.Get(), code->GetBufferPointer(), code->GetBufferSize(), false);
+    Pass pass{};
+    UINT bytes = sizeof(pass.shader);
+    Check(SUCCEEDED(shader->GetPrivateData(internal::SHADER_KEY, &bytes, &pass.shader))
+              && pass.shader.reflected && pass.shader.buffers[2], "live PS b2 declaration");
+    pass.graph = {.temporal = true, .accepted = true, .color = 0, .width = WIDTH, .height = HEIGHT};
+    pass.input_count = 1;
+    pass.inputs[0] = {.id = 1, .width = WIDTH, .height = HEIGHT, .kind = Kind::COLOR};
+    ranged->PSSetConstantBuffers1(0, 1, buffers, offsets, lengths);
+    ranged->PSSetConstantBuffers1(2, 1, buffers, offsets + 1, lengths + 1);
+    mirror.Read(context.Get(), &cached, false, &pass);
+    Check(!cached.phase_size && !cached.globals_valid_bytes, "the first PS range cannot use the CS shadow");
+    auto upload = constants;
+    const std::array size{16.f, 8.f}, phase{.25f / 16, -.125f / 8};
+    std::memcpy(upload.data() + 256, size.data(), sizeof(size));
+    std::memcpy(upload.data() + 768 + 16, phase.data(), sizeof(phase));
+    context->UpdateSubresource(cb.Get(), 0, nullptr, upload.data(), 0, 0);
+    mirror.Write(reinterpret_cast<uintptr_t>(device.Get()), handle, upload.size(), 0, UINT64_MAX, upload.data());
+    mirror.Read(context.Get(), &cached, false, &pass);
+    Check(cached.phase_size == sizeof(phase) && !std::memcmp(cached.phase_bytes.data(), phase.data(), sizeof(phase))
+              && pass.graph.part && pass.graph.width == 16 && pass.graph.height == 8,
+          "PS phase and render size use independent range-relative byte offsets");
+    mirror.Invalidate(handle, internal::ConstantSource::MAP);
+    mirror.Read(context.Get(), &cached, false, &pass);
+    Check(!cached.phase_size && !cached.globals_valid_bytes, "a mapped range cannot retain the old pixel phase");
+    const D3D11_BUFFER_DESC desc{.ByteWidth = cb_desc.ByteWidth, .Usage = D3D11_USAGE_DYNAMIC,
+                                 .BindFlags = D3D11_BIND_CONSTANT_BUFFER, .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE};
+    ComPtr<ID3D11Buffer> streamed;
+    Check(SUCCEEDED(device->CreateBuffer(&desc, nullptr, &streamed)), "dynamic addressed CB");
+    ranged->PSSetConstantBuffers1(0, 1, streamed.GetAddressOf(), offsets, lengths);
+    ranged->PSSetConstantBuffers1(2, 1, streamed.GetAddressOf(), offsets + 1, lengths + 1);
+    mirror.Read(context.Get(), &cached, false, &pass);
+    pass.graph.width = WIDTH;
+    pass.graph.height = HEIGHT;
+    const reshade::api::resource dynamic_id{reinterpret_cast<uintptr_t>(streamed.Get())};
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(SUCCEEDED(context->Map(streamed.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)), "targeted write discard");
+    internal::OnConstantMap(nullptr, dynamic_id, 0, UINT64_MAX, reshade::api::map_access::write_discard, &mapped.pData);
+    std::memcpy(mapped.pData, upload.data(), upload.size());
+    internal::OnConstantUnmap(nullptr, dynamic_id);
+    context->Unmap(streamed.Get(), 0);
+    mirror.Read(context.Get(), &cached, false, &pass);
+    Check(cached.mapped_constants == 5 && !cached.globals_valid_bytes && !cached.globals_valid && !cached.view_valid
+              && cached.phase_size == sizeof(phase) && !std::memcmp(cached.phase_bytes.data(), phase.data(), sizeof(phase))
+              && pass.graph.width == 16 && pass.graph.height == 8,
+          "Unmap supplies the addressed words without certifying a generic CB mirror");
+    mirror.Begin(context.Get(), true);
+    mirror.Read(context.Get(), &cached, false, &pass);
+    Check(!cached.mapped_constants && !cached.phase_size, "mapped observations expire with the application frame");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(ConstantStatus()["cpu"]["unmap"]["samples"] == 1, "only the targeted Unmap is timed");
+#endif
+    internal::OnConstantDestroy(nullptr, dynamic_id);
+    Check(!mirror.globals.mapped.resource && !mirror.phase.mapped.resource,
+          "a recycled address cannot inherit the previous buffer's mapped read ranges");
+    const UINT longer = 48;
+    ranged->PSSetConstantBuffers1(0, 1, buffers, offsets, &longer);
+    ranged->PSSetConstantBuffers1(2, 1, buffers + 1, offsets + 1, lengths + 1);
+    for (bool split : {true, false}) {
+      auto next = std::make_shared<db::program::Index>();
+      auto& target = next->Add(db::Api::DX11, false, db::program::Hash::CRC32, fingerprint);
+      const uint32_t slot = split ? 2u : 0u;
+      target.Get(db::Field::DIMENSIONS) = {.state = db::State::CONFIRMED, .slot = slot, .method = "shader.cbv",
+                                           .value = "float2", .words = {slot, split ? 232u : 592u}, .count = 2};
+      if (split) {
+        target.Get(db::Field::JITTER) = {.state = db::State::CONFIRMED, .slot = 2, .method = "shader.cbv",
+                                         .value = "ndc-+", .words = {2, 488, 504}, .count = 3};
+      }
+      db::program::Publish(std::move(next));
+      pass.graph.width = WIDTH;
+      pass.graph.height = HEIGHT;
+      mirror.Read(context.Get(), &cached, false, &pass);
+      Check(!cached.phase_size, "a new sparse layout cannot inherit an old upload");
+      std::memcpy(upload.data() + (split ? 768 + 232 : 256 + 592), size.data(), sizeof(size));
+      std::memcpy(upload.data() + 768 + 488, &phase[0], sizeof(float));
+      std::memcpy(upload.data() + 768 + 504, &phase[1], sizeof(float));
+      context->UpdateSubresource(cb.Get(), 0, nullptr, upload.data(), 0, 0);
+      mirror.Write(reinterpret_cast<uintptr_t>(device.Get()), handle, upload.size(), 0, UINT64_MAX, upload.data());
+      mirror.Read(context.Get(), &cached, false, &pass);
+      Check(cached.phase_size == (split ? 16u : 8u) && cached.phase_slot == slot
+                && pass.graph.width == 16 && pass.graph.height == 8, "compact split layout or late b0 dimensions");
+      if (split) {
+        const internal::PassConstants words(pass, cached);
+        const auto& location = target.Get(db::Field::JITTER);
+        float x, y;
+        Check(words.Read(location, 1, &x) && words.Read(location, 2, &y) && x == phase[0] && y == phase[1],
+              "two non-contiguous phase components in a separately bound CB");
+      }
+    }
+    db::program::Publish(nullptr);
+    mirror.Read(context.Get(), &cached, false, &pass);
+    Check(!mirror.phase.range.size, "unmatched shader releases the targeted slot");
+    ID3D11Buffer* empty = nullptr;
+    context->PSSetConstantBuffers(0, 1, &empty);
+    context->PSSetConstantBuffers(2, 1, &empty);
+    mirror.Read(context.Get(), &cached);
+  }
+
   const D3D11_BUFFER_DESC dynamic_desc{.ByteWidth = 8192, .Usage = D3D11_USAGE_DYNAMIC,
                                        .BindFlags = D3D11_BIND_CONSTANT_BUFFER, .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE};
   ComPtr<ID3D11Buffer> dynamic;
@@ -413,6 +541,88 @@ float4 PS(float4 p : SV_Position) : SV_Target { return Read(uint2(p.xy)); }
   Check(internal::active_draws.load(), "hot switch to a draw observer");
   Check(!internal::Observe(context.Get(), false) && seen.shader.reflected && !seen.compute && seen.input_count == 4,
         "PS observations never suppress draws");
+  {
+    namespace db = renodx::addons::dlss5::scene_feed::database;
+    auto catalog = std::make_shared<db::program::Index>();
+    for (const bool cs_stage : {false, true}) {
+      auto& program = catalog->Add(db::Api::DX11, cs_stage, db::program::Hash::CRC32,
+                                   cs_stage ? crc : seen.shader.crc32);
+      const auto srv = [&](db::Field field, uint32_t slot) {
+        program.Get(field) = {.state = db::State::CONFIRMED, .slot = slot, .method = "shader.srv",
+                              .value = "srv", .words = {slot}, .count = 1};
+      };
+      srv(db::Field::COLOR, 1);
+      srv(db::Field::DEPTH, 2);
+      srv(db::Field::MOTION, 3);
+      srv(db::Field::HISTORY, 5);
+      program.Get(db::Field::PASS) = {.state = db::State::CONFIRMED, .slot = 0,
+                                      .method = "shader.output", .value = (cs_stage ? "uav" : "rtv"),
+                                      .words = {0}, .count = 1};
+    }
+    // The graph receives the earlier geometry write. Both source readers
+    // must obtain their COM resources from the live shader bindings.
+    db::program::Publish(std::move(catalog));
+    intercept = false;
+    for (const bool cs_stage : {false, true}) {
+      if (cs_stage) {
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        context->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+      }
+      OnPresent(context.Get(), 62 + cs_stage, WIDTH, HEIGHT, true, 8, target.Get(), true,
+                MotionFamily::eNone, true, 0, nullptr, {}, true);
+      auto& tracker = *discovery::window.tracker;
+      discovery::Geometry draw{.depth = seen.inputs[1], .viewport = viewport, .depth_reversed = true,
+                               .depth_writable = true};
+      draw.depth.format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+      draw.colors[0] = seen.inputs[0];
+      draw.colors[1] = seen.inputs[2];
+      tracker.Draw(draw, 1);
+      Check(!(cs_stage ? dispatch() : internal::Observe(context.Get(), false)) && seen.compute == cs_stage,
+            "directed observation changed the original pass");
+      const auto proof = FinishGraph(context.Get(), 63 + cs_stage, 8, WIDTH, HEIGHT, target.Get());
+      Check(tracker.scene.last.directedDepth == seen.inputs[1].id && tracker.scene.last.directedMotion == seen.inputs[2].id
+            && proof.independent_depth == seen.inputs[1].id && proof.motion == seen.inputs[2].id
+            && tracker.SelectedDepth().image.plane && tracker.velocity.Field(context.Get(), proof.motion)
+            && !proof.confirmed, "actual PS/CS texture bindings must not require a temporal substitution");
+    }
+    // The CS writes a separate resource. Only its later PS use can
+    // associate that producer with a displayed pass and a readable SRV.
+    auto producers = std::make_shared<db::program::Index>();
+    producers->Add(db::Api::DX11, true, db::program::Hash::CRC32, crc).Get(db::Field::MOTION) = {
+        .state = db::State::CONFIRMED, .slot = 0, .method = "shader.uav", .value = "uav"};
+    db::program::Publish(std::move(producers));
+    auto velocity = make_texture(DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                 D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
+    ComPtr<ID3D11UnorderedAccessView> write;
+    ComPtr<ID3D11ShaderResourceView> sample;
+    Check(SUCCEEDED(device->CreateUnorderedAccessView(velocity.Get(), nullptr, &write))
+          && SUCCEEDED(device->CreateShaderResourceView(velocity.Get(), nullptr, &sample)), "producer views");
+    const D3D11_BUFFER_DESC counts{.ByteWidth = 16, .BindFlags = D3D11_BIND_UNORDERED_ACCESS};
+    const D3D11_UNORDERED_ACCESS_VIEW_DESC count_view{.Format = DXGI_FORMAT_R32_UINT,
+        .ViewDimension = D3D11_UAV_DIMENSION_BUFFER, .Buffer = {.NumElements = 4}};
+    ComPtr<ID3D11Buffer> buffer;
+    ComPtr<ID3D11UnorderedAccessView> counters;
+    Check(SUCCEEDED(device->CreateBuffer(&counts, nullptr, &buffer))
+          && SUCCEEDED(device->CreateUnorderedAccessView(buffer.Get(), &count_view, &counters)), "auxiliary UAV");
+    OnPresent(context.Get(), 64, WIDTH, HEIGHT, true, 8, target.Get(), true, MotionFamily::eNone, true, 0, nullptr, {}, true);
+    context->CSSetUnorderedAccessViews(0, 1, write.GetAddressOf(), nullptr);
+    context->CSSetUnorderedAccessViews(4, 1, counters.GetAddressOf(), nullptr);
+    Check(!dispatch(), "producer must execute normally");
+    context->Dispatch(4, 2, 1);
+    context->CSSetUnorderedAccessViews(0, 1, &empty, nullptr);
+    context->CSSetUnorderedAccessViews(4, 1, &empty, nullptr);
+    context->PSSetShaderResources(3, 1, sample.GetAddressOf());
+    context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    Check(!internal::Observe(context.Get(), false) && !seen.compute, "producer consumer draw");
+    const auto result = FinishGraph(context.Get(), 65, 8, WIDTH, HEIGHT, target.Get());
+    auto& graph = *discovery::window.tracker;
+    Check(graph.scene.last.directedMotion == seen.inputs[2].id && result.motion == seen.inputs[2].id
+          && graph.velocity.Field(context.Get(), result.motion).image == velocity, "CS u0 to actual PS t3 read");
+    context->PSSetShaderResources(3, 1, motion.GetAddressOf());
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    db::program::Publish(nullptr);
+    std::cout << "PASS WARP directed PS/CS resources from current DX11 bindings\n";
+  }
   Reset(context.Get());
   const auto before = calls;
   Check(!internal::active_draws.load() && !internal::Observe(context.Get(), false) && calls == before, "detached");

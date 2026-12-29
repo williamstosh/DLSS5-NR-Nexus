@@ -19,6 +19,8 @@ try {
     Initialize-TestBuild
     $inputs = [ordered]@{}
     foreach ($file in 'temporal/scene_motion_profile.hpp','temporal/scene_motion_reading.hpp','temporal/scene_rule.hpp',
+                      'temporal/scene_motion_encoding.hpp','shaders/scene_audit_phase.hlsli',
+                      'third_party/mfg-unlocker/source/native/scene_feed/shaders/compose.hlsl',
                       'temporal/scene_audit_dx11.hpp','bridge/scene_audit_dx12.hpp','tests/scene_motion_rule_tests.cpp') {
         $inputs[$file] = (Get-FileHash -LiteralPath (Join-Path $root $file)).Hash
     }

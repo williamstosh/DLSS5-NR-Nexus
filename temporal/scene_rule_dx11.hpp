@@ -1,14 +1,112 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
 #include "scene_inputs_dx11.hpp"
+#include "scene_motion_encoding.hpp"
+#include "scene_program.hpp"
 #include "scene_rule.hpp"
 
 namespace renodx::addons::dlss5::scene_feed::dx11::discovery {
+
+// Output registers belong to the producer. Their role follows the actual
+// subresource until the next write, never a same-numbered input register.
+struct ProgramWrite {
+  database::State motion : 2 = database::State::UNKNOWN;
+  database::State depth : 2 = database::State::UNKNOWN;
+  database::State history : 2 = database::State::UNKNOWN;
+};
+
+// The observer compacts the actual views in register order. Unbound
+// registers and a stencil alias can both change these indices each draw.
+struct ProgramRoles {
+  uint32_t color = UINT32_MAX, history = UINT32_MAX, output = UINT32_MAX;
+  uint32_t depth = UINT32_MAX, motion = UINT32_MAX, unsupported_motion = UINT32_MAX;
+  uint32_t hint_motion = UINT32_MAX, hint_depth = UINT32_MAX, hint_history = UINT32_MAX;
+  std::array<ProgramWrite, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> writes{};
+
+  static ProgramRoles Read(Pass* pass) noexcept {
+    const auto program = database::program::Read(pass->shader.program);
+    if (!program) return {};
+    using enum database::Field;
+    const auto find = [](const auto& views, uint32_t count, uint32_t slot) {
+      const auto end = views.begin() + count;
+      const auto view = std::lower_bound(views.begin(), end, slot,
+                                         [](const Surface& surface, uint32_t reg) { return surface.slot < reg; });
+      if (view == end || view->slot != slot || !view->id || view->mip || view->samples != 1) return UINT32_MAX;
+      return static_cast<uint32_t>(view - views.begin());
+    };
+    const auto srv = [&](database::Field field) {
+      const auto& binding = program->Get(field);
+      if (!binding.Known() || binding.method != "shader.srv") return UINT32_MAX;
+      const auto index = find(pass->inputs, pass->input_count, binding.slot);
+      if (index == UINT32_MAX) return UINT32_MAX;
+      const auto& surface = pass->inputs[index];
+      return binding.Srv(surface.slot, surface.format) ? index : UINT32_MAX;
+    };
+    const auto picture = [&](database::Field field) {
+      const auto index = srv(field);
+      return index != UINT32_MAX && ::scene_feed::live_policy::PictureFormat(pass->inputs[index].format)
+          ? index : UINT32_MAX;
+    };
+    ProgramRoles roles;
+    if (program->Get(COLOR).Direct()) roles.color = picture(COLOR);
+    (program->Get(HISTORY).Direct() ? roles.history : roles.hint_history) = picture(HISTORY);
+    const auto& target = program->Get(PASS);
+    if (target.Direct() && target.method == "shader.output" && target.value == (pass->compute ? "uav" : "rtv")) {
+      const auto index = find(pass->outputs, pass->output_count, target.slot);
+      if (index != UINT32_MAX && target.Fits(pass->outputs[index].format)
+          && ::scene_feed::live_policy::PictureFormat(pass->outputs[index].format)) {
+        roles.output = index;
+      }
+    }
+    if (const auto index = srv(DEPTH); index != UINT32_MAX) {
+      auto& input = pass->inputs[index];
+      const auto& binding = program->Get(DEPTH);
+      const auto& value = binding.value;
+      if ((value == "srv" || value == "srv.x") && input.kind == Kind::DEPTH) {
+        (binding.Direct() ? roles.depth : roles.hint_depth) = index;
+      } else if (binding.Direct() && input.format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                 && (value == "srv.w.linear" || value == "srv.w.signed-square")) {
+        input.depth_encoding = (value == "srv.w.linear" ? DepthEncoding::LINEAR_W : DepthEncoding::SIGNED_SQUARE_W);
+        roles.depth = index;
+      }
+    }
+    if (const auto index = srv(MOTION); index != UINT32_MAX) {
+      auto& input = pass->inputs[index];
+      const auto& binding = program->Get(MOTION);
+      const auto encoding = ParseMotionEncoding(binding.value, binding.Direct());
+      if (encoding.Supported(input.format)) {
+        input.motion_encoding = encoding;
+        (binding.Direct() ? roles.motion : roles.hint_motion) = index;
+      } else if (binding.Direct()) {
+        // A known non-XY channel cannot be retried as ordinary XY data.
+        roles.unsupported_motion = index;
+      }
+    }
+    for (auto field : {MOTION, DEPTH, HISTORY}) {
+      const auto& binding = program->Get(field);
+      if (!binding.Known() || binding.method != (pass->compute ? "shader.uav" : "shader.rtv")
+          || binding.value != (pass->compute ? "uav" : "rtv")) continue;
+      const auto i = find(pass->outputs, pass->output_count, binding.slot);
+      if (i == UINT32_MAX || !binding.Fits(pass->outputs[i].format)) continue;
+      const auto& view = pass->outputs[i];
+      if (field == MOTION && MotionEncoding{}.Supported(view.format)) {
+        roles.writes[i].motion = binding.state;
+      } else if (field == DEPTH && view.kind == Kind::DEPTH && program->pass != "linear-depth") {
+        roles.writes[i].depth = binding.state;
+      } else if (field == HISTORY && ::scene_feed::live_policy::PictureFormat(view.format)) {
+        roles.writes[i].history = binding.state;
+      }
+    }
+    return roles;
+  }
+};
 
 // The two hash namespaces name the same bytecode. Graph::Describe's shape
 // also includes this frame's history, which is not a persistent binding.

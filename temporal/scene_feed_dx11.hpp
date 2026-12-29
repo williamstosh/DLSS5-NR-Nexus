@@ -143,10 +143,11 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
       ComPtr<View> view;
       view.Attach(views[slot]);
       if (view == nullptr) continue;
+      const auto auxiliary = reader.auxiliary;
       if (!reader.Read<Desc>(view.Get(), dimension, pass.frame, slot, &pass.outputs[pass.output_count],
                              &resources.outputs[pass.output_count])) {
         pass.other_views = true;
-        reader.missing_image = true;
+        if (reader.auxiliary == auxiliary) reader.missing_image = true;
         continue;
       }
       ++pass.output_count;
@@ -199,7 +200,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
     if (surface.kind == Kind::MOTION) ++pass.motions;
   }
   if (window.tracing) {
-    discovery::Record(context, &pass, reader, window.unity.Scale() || window.unity.scene_sr ? &resources : nullptr);
+    discovery::Record(context, &pass, reader, &resources);
     if (indirect) return false;
     if ((pass.graph.accepted || pass.graph.stretch_input < pass.input_count) && window.observer) match = true;
   }
@@ -217,7 +218,9 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
 #if defined(NR_NEXUS_DEV_CONTROL)
   bindings.Stop();
 #endif
-  if (match && window.filter.Restricted() && (compute || pass.graph.accepted)) constants.Read(context, &resources, compute);
+  if (match && window.filter.Restricted() && (compute || pass.graph.accepted)) {
+    constants.Read(context, &resources, compute, &pass);
+  }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (window.capture != 0) {

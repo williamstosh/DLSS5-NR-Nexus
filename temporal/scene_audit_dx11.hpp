@@ -256,6 +256,14 @@ class MotionAudit {
     cb.origins[1] = image.active.y;
     cb.modes[0] = 1;
     cb.flips[3] = scene_depth::RawInverted(image.reversed);
+    if (image.encoding != DepthEncoding::DEVICE) {
+      // The depth-only dispatch has no velocity input. Use its float4
+      // SRV for the packed scene and its decode row for the projection.
+      if (multisampled || !image.depth_from_w[1]) return false;
+      cb.truth[0] = (image.encoding == DepthEncoding::LINEAR_W ? 1u : 2u);
+      cb.decode[0] = image.depth_from_w[0];
+      cb.decode[1] = image.depth_from_w[1];
+    }
     ID3D11UnorderedAccessView* writes[]{image.output.Get(), nullptr, nullptr};
     UINT outputs = 1;
     if (vertex && sequence) {
@@ -279,7 +287,7 @@ class MotionAudit {
     immediate->SwapDeviceContextState(image.state.Get(), &saved);
     context->UpdateSubresource(image.constants.Get(), 0, nullptr, &cb, 0, 0);
     context->CSSetConstantBuffers(0, 1, image.constants.GetAddressOf());
-    const UINT plane_slot = multisampled ? 9 : 0;
+    const UINT plane_slot = (multisampled ? 9u : cb.truth[0] ? 1u : 0u);
     context->CSSetShaderResources(plane_slot, 1, image.plane.GetAddressOf());
     context->CSSetUnorderedAccessViews(0, outputs, writes, nullptr);
     context->CSSetShader(image.decode.Get(), nullptr, 0);
@@ -418,9 +426,12 @@ class MotionAudit {
             || (!graph.part && (color.width != graph.width || color.height != graph.height))))) return invalidate();
 
     internal::phase_policy::Pass offset;
-    const auto profile = displayed ? MotionProfile{pass.frame.family, want_motion}
-                         : unity ? MotionProfile{pass.frame.family, true}
-                               : internal::ReadMotionProfile(pass, resources, &offset);
+    auto profile = (displayed ? MotionProfile{pass.frame.family, want_motion}
+                    : unity ? MotionProfile{pass.frame.family, true}
+                            : internal::ReadMotionProfile(pass, resources, &offset));
+    if (!unity) {
+      profile.encoding = motion.motion_encoding;
+    }
     if (offset.found) {
       graph.width = offset.partWidth;
       graph.height = offset.partHeight;
@@ -430,13 +441,16 @@ class MotionAudit {
     const bool shared_size = motion.width == color.width && motion.height == color.height;
     const UINT motion_width = displayed ? live->motion.active.width : shared_size ? graph.width : motion.width;
     const UINT motion_height = displayed ? live->motion.active.height : shared_size ? graph.height : motion.height;
-    const auto* z = (graph.depth < pass.input_count ? &pass.inputs[graph.depth] : nullptr);
-    const bool use_attachment = !z && attachment && attachment->plane;
+    // A packed-alpha reader owns its projection. Only resolved device
+    // depth can enter the ordinary motion and edge comparison here.
+    const auto* z = (graph.depth < pass.input_count && pass.inputs[graph.depth].depth_encoding == DepthEncoding::DEVICE
+                         ? &pass.inputs[graph.depth] : nullptr);
+    const bool use_attachment = !z && attachment && attachment->plane && attachment->encoding == DepthEncoding::DEVICE;
     policy::SceneRegion z_region;
     DXGI_FORMAT z_format = DXGI_FORMAT_UNKNOWN;
     if (use_attachment) {
       z_region = attachment->active;
-      z_format = policy::DepthReadFormat(attachment->format);
+      z_format = discovery::DepthPlaneFormat(attachment->format);
     } else if (z) {
       z_region = displayed ? live->depth.active : policy::SceneRegion{graph.width, graph.height};
       z_format = z->format;
@@ -481,8 +495,9 @@ class MotionAudit {
     }
     auto identity = internal::MotionIdentity(pass);
     if (displayed && live->motion.key) identity = {live->motion.key, 0};
+    const auto reading_format = MotionReadingFormat(motion.format);
     auto& trial = candidates_.Select(sequence_, identity[0], identity[1], motion_width, motion_height,
-                                     motion.format, motion.format, layout, profile);
+                                     motion.format, reading_format, layout, profile);
     if (route.turned && !trial.mirror_ready) {
       if (!policy::MirrorMap(trial.readings, trial.count, trial.mirror)) return invalidate();
       trial.mirror_ready = true;
@@ -554,7 +569,7 @@ class MotionAudit {
           candidates_.suggestion = trial.learned = {};
           trial.oriented = false;
         }
-        trial.learned.Start(profile, trial.audit, motion.format, trial.count, trial.readings, layout);
+        trial.learned.Start(profile, trial.audit, reading_format, trial.count, trial.readings, layout, motion.format);
         trial.compared = false;
         work.history = 0;
       }
@@ -622,21 +637,24 @@ class MotionAudit {
     // jittered reading jittered until the audit actually changes.
     if (!proven) trial.convention.Reset();
     else if (observed_signs) trial.convention.Add(phase_costs, observed_signs);
-    const bool phase_available = have_phase && (!previous_phase_ || phase_pair);
+    const bool current_only = profile.encoding.CurrentJitter();
+    const bool phase_available = (current_only ? camera.current_phase_known || camera.phase_known
+                                               : have_phase && (!previous_phase_ || phase_pair));
     previous_phase_ = have_phase;
     previous_flip_ = flip.flipped;
     previous_x_ = camera.jitter_x;
     previous_y_ = camera.jitter_y;
     const float dx = camera.previous_jitter_x - camera.jitter_x;
     const float dy = (camera.previous_jitter_y - camera.jitter_y) * (flip.flipped ? -1.f : 1.f);
-    const bool phase_probe = have_phase && !trial.pending
+    const bool known_phase = current_only || profile.encoding.ObjectVelocity();
+    const bool phase_probe = !known_phase && have_phase && !trial.pending
                              && (trial.convention.Learning() || (!trial.learned.Direct() && (probe.seed || probe.watch)))
                              && std::abs(dx) > 1.e-5f && std::abs(dy) > 1.e-5f;
     const bool compare_phase = phase_probe && phase_pair && work.history + 1 == sequence_;
     // Unity Built-in writes camera and object motion without raster
     // jitter. Still require the image audit to establish encoding and axis.
-    output->convention_known = (unity && proven) || trial.convention.IncludesJitter().has_value();
-    output->raw_includes_jitter = trial.convention.IncludesJitter().value_or(false);
+    output->convention_known = ((unity || known_phase) && proven) || trial.convention.IncludesJitter().has_value();
+    output->raw_includes_jitter = current_only || trial.convention.IncludesJitter().value_or(false);
     // live_compose.cpp converts the game's camera from the stored
     // rows and Z to the display orientation and near-one convention.
     // Predict from the same coefficients in the existing decode dispatch.
@@ -685,6 +703,7 @@ class MotionAudit {
     };
     Constants cb{}, other{};
     ComparedFields fields{.frame = sequence_};
+    cb.truth[2] = profile.encoding.ShaderFlags();
     cb.sizes = {graph.width, graph.height};
     if (displayed) {
       cb.origins[2] = live->motion.active.x;
@@ -714,9 +733,15 @@ class MotionAudit {
       cb.decode = {reading.biasX, reading.biasY, reading.scaleX / motion_width, reading.scaleY / motion_height};
       cb.modes[2] = reading.marker | (reading.curve << 1u);
       cb.flips[1] = reading.flipped;
-      cb.jitter_uv[0] = dx / graph.width;
-      cb.jitter_uv[1] = dy / graph.height;
-      cb.truth[2] = (compare_phase ? 1u : 0u) | (output->raw_includes_jitter ? 2u : 0u);
+      if (current_only) {
+        const auto correction = profile.encoding.Cancellation(camera.jitter_x, camera.jitter_y, graph.width, graph.height);
+        cb.jitter_uv[0] = correction[0];
+        cb.jitter_uv[1] = correction[1];
+      } else {
+        cb.jitter_uv[0] = dx / graph.width;
+        cb.jitter_uv[1] = dy / graph.height;
+      }
+      cb.truth[2] |= (compare_phase ? 1u : 0u) | (output->raw_includes_jitter ? 2u : 0u);
     }
     if (use_depth && !target(graph.width, graph.height, DXGI_FORMAT_R32_FLOAT, false, &depth_)) {
       if (!publish) return invalidate();
@@ -802,7 +827,9 @@ class MotionAudit {
           other.flips[3] = scene_depth::RawInverted(second.reversed);
         }
         const auto& runner = live->other_motion;
-        if (compare && runner && runner.key && runner.key != identity[0] && runner.active.width && runner.active.height) {
+        if (compare && runner && runner.key && runner.key != identity[0] && runner.active.width && runner.active.height
+            && !runner.surface.motion_encoding.Direct()) {
+          other.truth[2] = runner.surface.motion_encoding.ShaderFlags();
           fields.Motion(other, profile, runner.key, runner.surface.format, runner.active.width,
                         runner.active.height, runner.active.x, runner.active.y);
         }

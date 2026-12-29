@@ -459,9 +459,9 @@ inline void LiveFeedback(feed::discovery::Tracker& tracker, feed::MotionAudit& a
 inline feed::discovery::LiveField LiveDepth(ID3D11DeviceContext* context, feed::discovery::DepthSource& source,
                                              uint64_t id) noexcept {
   auto field = source.Field(id);
-  if (!field || field.surface.samples <= 1) return field;
-  // The image audit samples Texture2D. Keep using the real DSV sample
-  // count and direction in the existing nearest-depth resolve.
+  if (!field || (field.surface.samples <= 1 && field.surface.depth_encoding == feed::DepthEncoding::DEVICE)) return field;
+  // The audit reads scalar device depth. Resolve MSAA or packed scene
+  // alpha once and let Present reuse the same normalized plane.
   auto& image = source.image;
   if (!feed::MotionAudit::DecodeDepth(context, image)) return {};
   feed::ComPtr<ID3D11Device> device;
@@ -470,6 +470,8 @@ inline feed::discovery::LiveField LiveDepth(ID3D11DeviceContext* context, feed::
   if (FAILED(device->CreateShaderResourceView(field.image.Get(), nullptr, field.view.ReleaseAndGetAddressOf()))) return {};
   field.reversed = scene_depth::NORMALIZED_INVERTED;
   field.surface.samples = 1;
+  field.surface.kind = feed::Kind::DEPTH;
+  field.surface.depth_encoding = feed::DepthEncoding::DEVICE;
   field.surface.format = field.surface.storage = DXGI_FORMAT_R32_FLOAT;
   field.surface.width = image.output_width;
   field.surface.height = image.output_height;
@@ -963,7 +965,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
           auto& vectors = tracker.velocity;
           live.other_motion = vectors.Field(context, vectors.other == live.motion.key ? vectors.main : vectors.other);
         }
-        if (selected && image.samples.Count == 1) {
+        if (selected && image.samples.Count == 1 && image.encoding == feed::DepthEncoding::DEVICE) {
           attachment.plane = image.plane;
           attachment.active = image.active;
           attachment.reversed = image.reversed;
@@ -1019,11 +1021,11 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         if (attachment.plane) fields.depth_id = selected;
         else if (pass.graph.depth < pass.input_count) fields.depth_id = pass.inputs[pass.graph.depth].id;
       }
-      if (camera.phase_known && orientation) {
+      if ((camera.current_phase_known || camera.phase_known) && orientation) {
         fields.jitter_known = true;
         fields.jitter_x = camera.jitter_x;
         fields.jitter_y = *orientation ? -camera.jitter_y : camera.jitter_y;
-        fields.previous_jitter_known = true;
+        fields.previous_jitter_known = camera.phase_known;
         fields.previous_jitter_x = camera.previous_jitter_x;
         fields.previous_jitter_y = *orientation ? -camera.previous_jitter_y : camera.previous_jitter_y;
         if (fields.depth && !*orientation && camera.unreal) {

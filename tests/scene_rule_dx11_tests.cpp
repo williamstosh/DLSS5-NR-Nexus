@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
 
@@ -13,6 +14,7 @@
 namespace {
 using namespace renodx::addons::dlss5::scene_feed::dx11;
 namespace db = renodx::addons::dlss5::scene_feed::database;
+namespace program = db::program;
 
 void Check(bool ok, const char* reason) {
   if (!ok) throw std::runtime_error(reason);
@@ -30,7 +32,7 @@ struct Probe {
     unsigned lookups = 0, located = 0, proven = 0, conflicts = 0;
     uint32_t slot = UINT32_MAX;
   };
-  std::array<Counts, 12> counts{};
+  std::array<Counts, static_cast<size_t>(db::Field::COLOR) + 1> counts{};
   bool bad = false;
 
   Counts& operator[](db::Field field) { return counts[static_cast<unsigned>(field)]; }
@@ -200,6 +202,327 @@ void Replay(Probe test, bool demand = true, ID3D11DeviceContext* context = nullp
   }
 }
 
+void Directed(ID3D11DeviceContext* context, bool compute, bool depth_only) {
+  using enum db::Field;
+  auto catalog = std::make_shared<program::Index>();
+  auto& rule = catalog->Add(db::Api::DX11, compute, program::Hash::FNV32, 0x4f98c5);
+  rule.pass = "taa";
+  const auto bind = [&](db::Field field, uint32_t slot) {
+    auto& site = rule.Get(field);
+    site = {.state = db::State::CONFIRMED, .slot = slot, .method = "shader.srv", .value = "srv",
+            .words = {slot}, .count = 1};
+  };
+  bind(COLOR, 2);
+  bind(DEPTH, 4);
+  bind(HISTORY, 11);
+  bind(PASS, 3);
+  rule.Get(PASS).method = "shader.output";
+  rule.Get(PASS).value = (compute ? "uav" : "rtv");
+  rule.Get(DEPTH).format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+  if (!depth_only) {
+    bind(MOTION, 7);
+    rule.Get(MOTION).value = "srv.yz.ndc+-.current";
+  }
+  program::Publish(std::move(catalog));
+  const auto tag = program::Identify(db::Api::DX11, compute, nullptr, 0, 0, 0x4f98c5);
+  Check(!program::Read(program::Identify(db::Api::DX11, !compute, nullptr, 0, 0, 0x4f98c5)), "wrong program stage");
+  const auto sample = Temporal(1);
+  Resources resources;
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  const auto texture = [&](DXGI_FORMAT format, UINT flags, ComPtr<ID3D11Texture2D>* image) {
+    const D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+                                   .Format = format, .SampleDesc = {1, 0}, .BindFlags = flags | D3D11_BIND_SHADER_RESOURCE};
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, image->GetAddressOf())), "shader input");
+  };
+  for (auto index : {2u, 6u}) {
+    texture(sample.inputs[2].storage, D3D11_BIND_DEPTH_STENCIL, &resources.inputs[index]);
+  }
+  const auto format = (compute ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R16G16B16A16_SNORM);
+  texture(format, D3D11_BIND_RENDER_TARGET, &resources.inputs[3]);
+  auto tracker = std::make_unique<discovery::Tracker>();
+  probe = {};
+  for (uint64_t n = 1; n <= 6; ++n) {
+    auto pass = Temporal(n);
+    pass.compute = compute;
+    if (!compute) pass.groups = {};
+    pass.shader.program = tag;
+    pass.shader.textures = 0x3a95;
+    pass.inputs[1].slot = 2;
+    pass.inputs[2].slot = 4;
+    pass.inputs[3] = Plane(3, 7, format, compute ? Kind::COLOR : Kind::MOTION);
+    pass.inputs[4] = Plane(4, 9, DXGI_FORMAT_R16G16_FLOAT, Kind::MOTION);
+    pass.inputs[5].slot = 11;
+    pass.inputs[6] = pass.inputs[2];
+    pass.inputs[6].slot = 12;
+    pass.inputs[6].id = 6;
+    pass.inputs[7] = Plane(8, 13, DXGI_FORMAT_R11G11B10_FLOAT, Kind::COLOR);
+    pass.input_count = 8;
+    if (depth_only) {
+      pass.inputs[3] = pass.inputs[5];
+      pass.inputs[4] = pass.inputs[6];
+      pass.input_count = 5;
+    }
+    pass.outputs[1] = pass.outputs[0];
+    pass.outputs[1].slot = 3;
+    pass.outputs[0] = Plane(9, 0, DXGI_FORMAT_R8_UNORM, Kind::OTHER);
+    pass.output_count = 2;
+    pass.viewport = {.Width = float(WIDTH), .Height = float(HEIGHT), .MaxDepth = 1};
+
+    tracker->Begin(pass.frame, true, false, !depth_only);
+    discovery::Geometry draw{.depth = pass.inputs[6], .viewport = pass.viewport, .depth_reversed = false,
+                             .depth_writable = true};
+    draw.depth.format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    tracker->BindDepth(draw.depth, resources.inputs[6]);
+    tracker->Draw(draw, 33);
+    draw.depth.id = 2;
+    draw.depth_reversed = true;
+    draw.colors[0] = pass.inputs[1];
+    if (!depth_only) {
+      draw.colors[1] = pass.inputs[3];
+      draw.colors[2] = pass.inputs[4];
+      draw.colors[3] = pass.inputs[7];
+    }
+    tracker->BindDepth(draw.depth, resources.inputs[2]);
+    tracker->Draw(draw, 1);
+    tracker->Record(&pass, false, nullptr, nullptr, &resources);
+    const auto proof = tracker->Finish(pass.outputs[n == 6 ? 0 : 1].id, context);
+    const auto& last = tracker->scene.last;
+    if (n == 6) {
+      Check(!last.directedDepth && !last.directedMotion && !proof.confirmed, "non-displayed result kept a directed role");
+      continue;
+    }
+    Check(last.directedDepth == 2 && proof.independent_depth == 2 && !proof.other_depth && !tracker->next_depth,
+          "known Z with competing originals and a single draw");
+    const auto& source = tracker->SelectedDepth();
+    Check(source.image.plane && source.image.reversed.value_or(false), "actual directed depth view and direction");
+    Check(pass.graph.color == 1 && pass.graph.depth == 2 && pass.graph.output == 1
+          && pass.graph.history == (depth_only ? 3u : 5u), "noncontiguous register indices");
+    if (n > 1) {
+      Check(last.pipeline == pass.shader.generation && last.displayedSlot == 1 && last.outputs.Has(pass.outputs[1].id),
+            "the real displayed pass and its secondary result");
+    }
+    if (depth_only) {
+      Check(!proof.confirmed && !last.passMotion && !last.motion.Winner() && !proof.motion,
+            "D-only output manufactured temporal motion");
+    } else {
+      Check(last.directedMotion == 3 && proof.motion == 3 && !proof.other_motion && pass.graph.motion == 3,
+            "directed velocity despite a competing high-ranked attachment");
+      const auto field = tracker->velocity.Field(context, proof.motion);
+      Check(field && field.image == resources.inputs[3] && field.surface.motion_encoding.yz
+            && field.surface.motion_encoding.CurrentJitter(), "source field preserves exact channel and decoder");
+      Check(proof.confirmed == (n >= 4), "MRT display proof and feedback continuity");
+    }
+  }
+  for (const auto& count : probe.counts) {
+    Check(!count.lookups && !count.proven && !count.conflicts, "confirmed roles re-queried generic rules");
+  }
+  auto mismatched = Temporal(1);
+  mismatched.shader.program = tag;
+  mismatched.inputs[1].slot = 2;
+  mismatched.inputs[2].slot = 4;
+  mismatched.inputs[2].format = DXGI_FORMAT_R16_UNORM;
+  mismatched.inputs[3].slot = 7;
+  mismatched.input_count = 4;
+  const auto roles = discovery::ProgramRoles::Read(&mismatched);
+  Check(roles.color == 1 && roles.depth == UINT32_MAX && roles.output == UINT32_MAX && roles.history == UINT32_MAX,
+        "one changed format or missing register invalidated another slot");
+  program::Publish(nullptr);
+}
+
+void ProducerOutputs(ID3D11DeviceContext* context, bool compute, db::State state) {
+  using enum db::Field;
+  auto catalog = std::make_shared<program::Index>();
+  auto& writer = catalog->Add(db::Api::DX11, compute, program::Hash::FNV32, 0x1111);
+  auto& temporal = catalog->Add(db::Api::DX11, true, program::Hash::FNV32, 0x2222);
+  const auto output = compute ? "shader.uav" : "shader.rtv";
+  const auto view = compute ? "uav" : "rtv";
+  writer.Get(MOTION) = {.state = state, .slot = compute ? 0u : 2u, .method = output, .value = view};
+  writer.Get(DEPTH) = {.state = state, .slot = compute ? 3u : 0u, .method = output, .value = view};
+  temporal.Get(PASS) = {.state = db::State::CONFIRMED, .slot = 2, .method = "shader.output", .value = "uav"};
+  temporal.Get(COLOR) = {.state = db::State::CONFIRMED, .slot = 1, .method = "shader.srv", .value = "srv"};
+  temporal.Get(HISTORY) = {.state = state, .slot = 3, .method = "shader.uav", .value = "uav"};
+  program::Publish(std::move(catalog));
+  auto tracker = std::make_unique<discovery::Tracker>();
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  Resources resources;
+  for (uint32_t i : {2u, 3u}) {
+    const D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+        .Format = i == 2 ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16_SNORM, .SampleDesc = {1, 0},
+        .BindFlags = UINT(D3D11_BIND_SHADER_RESOURCE | (compute ? D3D11_BIND_UNORDERED_ACCESS : D3D11_BIND_RENDER_TARGET))};
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, resources.inputs[i].GetAddressOf())), "producer image");
+  }
+  for (uint64_t n = 1; n <= 6; ++n) {
+    auto read = Temporal(n);
+    read.shader.program = program::Identify(db::Api::DX11, true, nullptr, 0, 0, 0x2222);
+    read.inputs[2] = Plane(2, 2, DXGI_FORMAT_R32_FLOAT, Kind::DEPTH);
+    read.inputs[3] = Plane(3, 3, DXGI_FORMAT_R16G16_SNORM, Kind::MOTION);
+    read.inputs[4] = Plane(4, 4, DXGI_FORMAT_R16G16_FLOAT, Kind::MOTION);
+    read.outputs[1] = read.outputs[0];
+    read.outputs[1].slot = 3;
+    read.outputs[0].slot = 2;
+    read.outputs[0].id += 10;
+    read.output_count = 2;
+    // Both previous images are read. The real history is the second,
+    // not the first picture encountered or the current u3 destination.
+    read.inputs[0] = read.inputs[5];
+    read.inputs[0].slot = 0;
+    read.inputs[0].id += 10;
+    Pass write{.frame = read.frame, .compute = compute, .shader = {.reflected = true, .generation = 77},
+               .groups = {WIDTH / 8, HEIGHT / 8, 1}, .output_count = 2};
+    write.shader.program = program::Identify(db::Api::DX11, compute, nullptr, 0, 0, 0x1111);
+    write.outputs[0] = read.inputs[compute ? 3 : 2];
+    write.outputs[1] = read.inputs[compute ? 2 : 3];
+    write.outputs[0].slot = 0;
+    write.outputs[1].slot = compute ? 3 : 2;
+    tracker->Begin(read.frame, true, false, true);
+    discovery::Geometry draw;
+    draw.colors[0] = read.inputs[1];
+    draw.colors[1] = read.inputs[4];
+    tracker->Draw(draw, 48);
+    tracker->Record(&write);
+    Check(!tracker->depth_source.Selected() && tracker->velocity.Field(context, 3).image == nullptr,
+          "an output was read before its producer executed");
+    if (n == 5) {
+      tracker->Transfer(8, 3, discovery::graph::Kind::Copy);
+      read.inputs[3].id = 8;
+    }
+    if (n == 6) {
+      write.shader.program = {};
+      tracker->Record(&write);
+    }
+    tracker->Record(&read, false, nullptr, nullptr, &resources);
+    const auto proof = tracker->Finish(read.outputs[0].id, context);
+    const auto& last = tracker->scene.last;
+    if (n == 6 || state == db::State::LEARNING) {
+      Check(!last.directedDepth && !last.directedMotion, "learning or overwritten producer became a direct slot");
+      if (n == 1) {
+        Check(proof.motion == 3 && proof.other_motion == 4, "learning lost the comparison or ignored the hint");
+      }
+      continue;
+    }
+    Check(last.directedMotion == read.inputs[3].id && proof.motion == read.inputs[3].id && !proof.other_motion,
+          "actual producer output did not win over the other motion view");
+    Check(last.directedDepth == 2 && proof.independent_depth == 2, "producer depth not captured at its reader");
+    Check(tracker->velocity.Field(context, proof.motion).image == resources.inputs[3], "motion producer owner");
+    if (n >= 3) Check(read.graph.history == 5 && read.graph.traced_history, "wrong previous UAV history");
+  }
+}
+
+void RotatingProducer(ID3D11DeviceContext* context) {
+  auto catalog = std::make_shared<program::Index>();
+  auto& writer = catalog->Add(db::Api::DX11, true, program::Hash::FNV32, 0x3333);
+  writer.Get(db::Field::MOTION) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.uav", .value = "uav"};
+  program::Publish(std::move(catalog));
+  auto tracker = std::make_unique<discovery::Tracker>();
+  Resources inputs;
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  const D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+      .Format = DXGI_FORMAT_R16G16_UNORM, .SampleDesc = {1, 0},
+      .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS};
+  for (uint32_t i : {0u, 1u}) {
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, inputs.inputs[i].GetAddressOf())), "rotating image");
+  }
+  for (uint32_t n = 1; n <= 4; ++n) {
+    auto pass = Temporal(n);
+    pass.frame.family = MotionFamily::eDunia;
+    pass.compute = false;
+    pass.inputs[0] = Plane(6 + n % 2, 0, desc.Format, Kind::MOTION);
+    pass.inputs[1] = Plane(6 + (n + 1) % 2, 1, desc.Format, Kind::MOTION);
+    pass.inputs[2] = Plane(4, 2, DXGI_FORMAT_R11G11B10_FLOAT, Kind::COLOR);
+    pass.inputs[3] = pass.inputs[5];
+    pass.inputs[3].slot = 3;
+    pass.input_count = 4;
+    Pass producer{.frame = pass.frame, .compute = true, .shader = {.reflected = true, .generation = 77},
+                  .groups = {WIDTH / 8, HEIGHT / 8, 1}, .output_count = 1};
+    producer.shader.program = program::Identify(db::Api::DX11, true, nullptr, 0, 0, 0x3333);
+    producer.outputs[0] = pass.inputs[0];
+    tracker->Begin(pass.frame, false, false, true);
+    tracker->Draw({.colors = {pass.inputs[2]}}, 30);
+    tracker->Record(&producer);
+    tracker->Record(&pass, false, nullptr, nullptr, &inputs);
+    const auto proof = tracker->Finish(pass.outputs[0].id, context);
+    const auto live = tracker->velocity.Field(context, proof.motion);
+    Check(proof.motion == (n == 1 ? 7 : 6) && live && live.key == proof.motion
+          && live.image == inputs.inputs[0] && live.surface.id == pass.inputs[0].id,
+          "Dunia pair key addressed the previous texture");
+    std::swap(inputs.inputs[0], inputs.inputs[1]);
+  }
+}
+
+void PackedDepth(ID3D11DeviceContext* context) {
+  namespace api = reshade::api;
+  const float fx = float(HEIGHT) / WIDTH;
+  std::array<float, 16> rows{fx, 0, 0, -fx, 0, 1, 0, 0, 0, 0, 0, .125f, 0, 0, 1, -.5f};
+  const api::resource buffer{77};
+  const api::resource_desc desc(sizeof(rows), api::memory_heap::gpu_only, api::resource_usage::constant_buffer);
+  const api::subresource_data data{rows.data()};
+  const api::buffer_range range{buffer, 0, UINT64_MAX};
+  const auto color = Plane(25, 0, DXGI_FORMAT_R16G16B16A16_FLOAT, Kind::COLOR);
+  auto dsv = Plane(2, 0, DXGI_FORMAT_D32_FLOAT, Kind::DEPTH);
+  dsv.depth_stencil = true;
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  Resources resources;
+  ComPtr<ID3D11Texture2D> depth;
+  D3D11_TEXTURE2D_DESC image{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+                            .Format = color.format, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+  Check(SUCCEEDED(device->CreateTexture2D(&image, nullptr, &resources.inputs[0])), "packed scene input");
+  image.Format = dsv.format;
+  image.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+  Check(SUCCEEDED(device->CreateTexture2D(&image, nullptr, &depth)), "associated geometry depth");
+  for (const auto encoding : {DepthEncoding::LINEAR_W, DepthEncoding::SIGNED_SQUARE_W, DepthEncoding::DEVICE}) {
+    auto catalog = std::make_shared<program::Index>();
+    auto& program = catalog->Add(db::Api::DX11, false, program::Hash::CRC32, 0x5668);
+    auto& source = program.Get(db::Field::COLOR);
+    source = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.srv", .value = "srv", .count = 1};
+    auto& z = program.Get(db::Field::DEPTH);
+    z = source;
+    z.value = (encoding == DepthEncoding::LINEAR_W ? "srv.w.linear"
+               : encoding == DepthEncoding::SIGNED_SQUARE_W ? "srv.w.signed-square" : "srv.w");
+    db::program::Publish(std::move(catalog));
+    auto tracker = std::make_unique<discovery::Tracker>();
+    for (unsigned n = 1; n <= 4; ++n) {
+      Pass pass{.frame = {n, 12, WIDTH, HEIGHT}, .shader = {.reflected = true, .generation = 11},
+                .input_count = 1, .output_count = 1};
+      pass.shader.program = program::Identify(db::Api::DX11, false, nullptr, 0, 0x5668);
+      pass.inputs[0] = color;
+      pass.outputs[0] = Plane(26, 0, color.format, Kind::COLOR);
+      tracker->Begin(pass.frame, true, true);
+      tracker->BindDepth(dsv, depth);
+      discovery::Geometry geometry{.depth = dsv, .viewport = {.Width = float(WIDTH), .Height = float(HEIGHT)},
+                                   .depth_reversed = true, .depth_writable = true};
+      auto& vertex = *tracker->depth_source.vertex;
+      auto& buffers = vertex.Bindings();
+      if (n != 1) {
+        buffers.Init(buffer, desc, &data);
+        buffers.Bind({{}, 1, 0, 1, api::descriptor_type::constant_buffer, &range});
+        for (unsigned i = 0; i < 32; ++i) buffers.Draw(vertex.draws, WIDTH, HEIGHT);
+      }
+      if (n == 4) {
+        tracker->Draw(geometry, 32);
+        geometry.depth.id = 3;
+      }
+      geometry.colors[0] = color;
+      tracker->Draw(geometry, 32);
+      tracker->Record(&pass, false, nullptr, nullptr, &resources);
+      const auto proof = tracker->Finish(26, context);
+      const bool packed = n != 1 && n != 4 && encoding != DepthEncoding::DEVICE;
+      Check(pass.graph.color == 0 && tracker->scene.last.directedDepth == (packed ? color.id : 0),
+            "packed color needs a supported recipe and its own current camera");
+      if (packed) {
+        const auto& saved = tracker->SelectedDepth().image;
+        Check(proof.independent_depth == color.id && saved.encoding == encoding && saved.camera
+              && saved.depth_from_w[1] == .125f && saved.reversed.value_or(false),
+              "the packed depth channel lost the geometry camera");
+      }
+    }
+  }
+  program::Publish(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -301,7 +624,19 @@ int main() {
     db::exchange = Exchange;
     Replay({.state = LEARNING}, true, context.Get());
     Replay({.state = CONFIRMED, .motion = 7}, true, context.Get());
+    for (bool compute : {false, true}) {
+      Directed(context.Get(), compute, false);
+      Directed(context.Get(), compute, true);
+    }
+    std::cout << "PASS MOCK/WARP DX11 directed PS/CS, MRT, sparse slots, depth-only, source ownership and encoding\n";
     db::exchange = nullptr;
+    ProducerOutputs(context.Get(), false, CONFIRMED);
+    ProducerOutputs(context.Get(), true, CONFIRMED);
+    ProducerOutputs(context.Get(), true, LEARNING);
+    RotatingProducer(context.Get());
+    std::cout << "PASS MOCK/WARP producer RTV/UAV readback, history, copy, overwrite, candidate priority and rotation\n";
+    PackedDepth(context.Get());
+    std::cout << "PASS WARP packed-W depth location, matching geometry camera and fallback\n";
     constexpr char source[] = R"(
       Texture2D<float4> t0, t1, t2, t3, t4;
       RWTexture2D<float4> output : register(u0);

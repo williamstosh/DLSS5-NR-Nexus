@@ -39,8 +39,9 @@ struct Use {
   uint32_t width = 0, height = 0, x = 0, y = 0;
   bool depth = false, conflicting = false, cut = false;
   std::optional<bool> direction;
-  bool live_depth = false, with_color = false;
-  graph::Id partner = 0;
+  bool live_depth = false, with_color = false, directed_motion = false;
+  graph::Id partner = 0, camera_depth = 0;
+  ProgramWrite produced;
   policy::DepthUse attachment;
   uint32_t kept_rank = 0, kept_draws = 0;
 
@@ -158,7 +159,12 @@ struct ViewReader {
     if constexpr (depth) {
       if ((desc.Flags & D3D11_DSV_READ_ONLY_DEPTH) || !selection.Read(desc)) return false;
     } else if constexpr (color) {
-      if (!selection.Read(desc)) return false;
+      if (!selection.Read(desc)) {
+        if (desc.ViewDimension == D3D11_RTV_DIMENSION_BUFFER || desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE1D
+            || desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE1DARRAY
+            || desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE3D) ++auxiliary;
+        return false;
+      }
     } else if (desc.ViewDimension != dimension) {
       if constexpr (std::is_same_v<Desc, D3D11_SHADER_RESOURCE_VIEW_DESC>) {
         switch (desc.ViewDimension) {
@@ -172,6 +178,10 @@ struct ViewReader {
           default:
             break;
         }
+      } else if constexpr (std::is_same_v<Desc, D3D11_UNORDERED_ACCESS_VIEW_DESC>) {
+        if (desc.ViewDimension == D3D11_UAV_DIMENSION_BUFFER || desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE1D
+            || desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE1DARRAY
+            || desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE3D) ++auxiliary;
       }
       return false;
     }
@@ -314,6 +324,7 @@ class Tracker {
   std::unique_ptr<DepthSource> probe_depth;
   uint64_t next_depth = 0;
   MotionCandidates velocity;
+  graph::Evidence hinted_motion, hinted_depth;
   uint64_t audited = 0;
   // Follows the lifetime of scene.feedback's last motion proof. A decoder
   // reusing a known convention did not independently verify the SRV slot.
@@ -355,6 +366,7 @@ class Tracker {
   void Begin(Frame next, bool need_depth = false, bool need_camera = false, bool need_motion = false) noexcept {
     depth_source.Begin(need_depth, need_camera);
     velocity.Begin(need_motion);
+    hinted_motion = hinted_depth = {};
     audited = 0;
     if (!need_depth || !next_depth || next_depth == depth_source.Expected()) {
       probe_depth.reset();
@@ -399,7 +411,7 @@ class Tracker {
     for (const auto& color : bindings.colors) {
       if (!color.id || !policy::SceneSized(color.width, color.height, frame.width, frame.height)) continue;
       step.Write(color.id);
-      Written(color, count, false, bindings.viewport);
+      Written(color, count, false, bindings.viewport, bindings.depth_writable ? bindings.depth.id : 0);
     }
     const auto& depth = bindings.depth;
     if (depth.id && policy::DepthFormat(depth.format)
@@ -439,6 +451,15 @@ class Tracker {
     auto* use = writes_[current_].Find(dst);
     if (!use) return scene.trace.Invalidate("write_capacity");
     Use next{.id = dst, .order = src ? ++order_ : 0};
+    if (kind == graph::Kind::Copy && src) {
+      if (const auto* source = writes_[current_].Find(src); source && source->id == src && source->order) {
+        next.produced = source->produced;
+        if (next.produced.motion != database::State::UNKNOWN || next.produced.depth != database::State::UNKNOWN) {
+          next.draws = source->draws;
+          next.direction = source->direction;
+        }
+      }
+    }
     // A later clear removes the active binding history. An earlier saved
     // segment can still be linked to the color the application displayed.
     next.attachment = use->attachment;
@@ -453,7 +474,8 @@ class Tracker {
     *use = next;
   }
 
-  void Record(Pass* pass, bool preserves = false, const ViewReader* reader = nullptr) noexcept {
+  void Record(Pass* pass, bool preserves = false, const ViewReader* reader = nullptr,
+              const ProgramRoles* resolved = nullptr, const Resources* resources = nullptr) noexcept {
     if (!pass->output_count || pass->output_count > graph::kWrites) return;
     std::array<policy::EffectRead, graph::kReads> reads{};
     std::array<policy::EffectWrite, graph::kWrites> writes{};
@@ -465,6 +487,73 @@ class Tracker {
     bool clipped = missing || unknown_shader;
     auto& role = pass->graph;
     role = {};
+    auto known = (resolved ? *resolved : ProgramRoles::Read(pass));
+    role.output = known.output;
+    role.color = known.color;
+    role.history = known.history;
+    const auto writer = [&](uint32_t index) -> Use* {
+      if (index >= pass->input_count) return nullptr;
+      const auto id = pass->inputs[index].id;
+      auto* use = writes_[current_].Find(id);
+      return use && use->id == id && use->order && use->draws ? use : nullptr;
+    };
+    const auto bind_motion = [&](uint32_t i, Use* use) {
+      if (!use || use->depth || scene.feedback.Rejected(use->Key(), frame.sequence)) return false;
+      const auto& surface = pass->inputs[i];
+      // A declared four-channel velocity image is not a general color
+      // candidate. The shader's typed view supplies its actual encoding.
+      if (!use->rank) use->rank = policy::VelocityRank(MotionReadingFormat(surface.format));
+      return true;
+    };
+    if (!bind_motion(known.motion, writer(known.motion))) known.motion = UINT32_MAX;
+    if (auto* use = writer(known.unsupported_motion)) {
+      use->rank = use->kept_rank = 0;
+    }
+    const auto bind_depth = [&](uint32_t i, Use* use) {
+      if (!use || use->conflicting) return false;
+      const auto& surface = pass->inputs[i];
+      const bool packed = surface.depth_encoding != DepthEncoding::DEVICE;
+      bridge::SceneProjection pose;
+      if (packed) {
+        // A packed W plane needs the projection of the geometry that
+        // wrote this same color. A later unrelated DSV cannot supply it.
+        const auto* owner = writes_[current_].Find(use->camera_depth);
+        if (owner && owner->depth && !owner->conflicting && owner->id == use->camera_depth) {
+          pose = depth_source.CurrentCamera(owner->id);
+          if (pose) use->direction = owner->direction;
+        }
+      }
+      if (packed && !pose) return false;
+      if (depth_source.enabled && resources && resources->inputs[i]) {
+        auto* source = &depth_source;
+        if (source->Selected() && source->Selected() != use->id) {
+          if (!probe_depth) {
+            probe_depth.reset(new (std::nothrow) DepthSource{});
+            if (probe_depth) probe_depth->Begin(true);
+          }
+          source = probe_depth.get();
+        }
+        if (!use->depth) {
+          use->width = surface.width;
+          use->height = surface.height;
+        }
+        if (source && source->NeedsResource()) {
+          const bool part = use->width != surface.width || use->height != surface.height;
+          source->Sampled(surface, resources->inputs[i], use->draws, use->direction,
+                          {use->width, use->height, part, use->x, use->y}, pose);
+        }
+        if (source && source->Selected() == use->id) {
+          if (!use->attachment.draws) {
+            use->live_depth = true;
+            use->attachment = {use->id, use->draws, use->width, use->height};
+          }
+        } else if (packed) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (!bind_depth(known.depth, writer(known.depth))) known.depth = UINT32_MAX;
     const auto& viewport = pass->viewport;
     const auto& first = pass->outputs[0];
     const bool fill = stretch_ != Stretch::NONE && !pass->compute && !first.slot && !first.mip
@@ -475,7 +564,10 @@ class Tracker {
     Use* motion = nullptr;
     const bool temporal_vectors = ::scene_feed::engine_motion::FromTemporalPass(frame.family);
     const auto partner = temporal_vectors ? internal::TemporalPartner(*pass, &role.color) : UINT32_MAX;
-    bool multiple = false;
+    bool multiple_motion = false, multiple_depth = false;
+    graph::Evidence produced_motion, produced_depth, produced_history;
+    uint32_t bound_color = graph::kReads, bound_history = graph::kReads;
+    uint32_t bound_depth = graph::kReads, bound_motion = graph::kReads;
     for (uint32_t i = 0; i < pass->input_count; ++i) {
       const auto& input = pass->inputs[i];
       if (!input.id || input.mip) {
@@ -497,22 +589,49 @@ class Tracker {
         current->rank = policy::VelocityRank(input.format);
       }
       const bool written = current && current->id == input.id;
-      const bool vectors = written && current->rank && current->draws && policy::VelocityRank(input.format)
-          && !::scene_feed::engine_motion::NeverVelocity(frame.family, input.format)
-          && (!temporal_vectors || input.slot == 0);
+      // A producer slot identifies a write, not an SRV. Locate a unique
+      // matching read of this generation in the existing dependency walk.
+      if (written && current->order && current->draws && input.samples == 1) {
+        using enum database::State;
+        const auto& source = current->produced;
+        if (known.motion == UINT32_MAX && i != known.unsupported_motion
+            && (source.motion != UNKNOWN || i == known.hint_motion) && input.motion_encoding.Supported(input.format)) {
+          if (source.motion == CONFIRMED) produced_motion.Consider(i + 1, 1);
+          else if (bind_motion(i, current)) {
+            hinted_motion.Consider(current->Key(), 1);
+            if (velocity.enabled && resources) velocity.Bind(input, resources->inputs[i], current->Key());
+          }
+        }
+        if (known.depth == UINT32_MAX && input.kind == Kind::DEPTH
+            && (source.depth != UNKNOWN || i == known.hint_depth)) {
+          if (source.depth == CONFIRMED) produced_depth.Consider(i + 1, 1);
+          else if (bind_depth(i, current)) hinted_depth.Consider(input.id, 1);
+        }
+      } else if (!written && previous && previous->id == input.id && previous->order
+                 && previous->produced.history != database::State::UNKNOWN && policy::PictureFormat(input.format)) {
+        produced_history.Consider(i + 1, previous->produced.history == database::State::CONFIRMED ? 2 : 1);
+      }
+      const bool vectors = (known.motion != UINT32_MAX ? i == known.motion
+          : written && current->rank && current->draws && policy::VelocityRank(input.format)
+              && !::scene_feed::engine_motion::NeverVelocity(frame.family, input.format)
+              && (!temporal_vectors || input.slot == 0));
       if (vectors) {
-        if (motion) multiple = true;
+        if (motion) multiple_motion = true;
         motion = current;
         role.motion = i;
       }
-      if (written && current->depth && input.kind == Kind::DEPTH) {
-        if (depth) multiple = true;
+      if (known.depth != UINT32_MAX ? i == known.depth : written && current->depth && input.kind == Kind::DEPTH) {
+        if (depth) multiple_depth = true;
         depth = current;
         role.depth = i;
       }
       // The depth and stencil planes can be bound at different registers.
       uint32_t at = 0;
       while (at < count && reads[at].id != input.id) ++at;
+      if (i == known.color && written && current->order) bound_color = at;
+      if (i == known.history) bound_history = at;
+      if (i == known.depth) bound_depth = at;
+      if (i == known.motion) bound_motion = at;
       if (at != count) continue;
       if (count == reads.size()) {
         clipped = true;
@@ -527,6 +646,45 @@ class Tracker {
                         .drawnBefore = !written && previous && previous->id == input.id && previous->order != 0,
                         .order = written ? current->order : 0};
     }
+    const auto edge = [&](uint32_t i) {
+      if (i < pass->input_count) {
+        const auto id = pass->inputs[i].id;
+        for (uint32_t at = 0; at < count; ++at) {
+          if (reads[at].id == id) return at;
+        }
+      }
+      return count;
+    };
+    if (const auto selected = produced_motion.Winner()) {
+      const auto i = static_cast<uint32_t>(selected - 1);
+      auto* use = writer(i);
+      if (const auto at = edge(i); at < count && bind_motion(i, use)) {
+        motion = use;
+        role.motion = i;
+        multiple_motion = false;
+        bound_motion = vector = at;
+        for (uint32_t r = 0; r < count; ++r) reads[r].vectors = r == at;
+      }
+    }
+    if (const auto selected = produced_depth.Winner()) {
+      const auto i = static_cast<uint32_t>(selected - 1);
+      auto* use = writer(i);
+      if (const auto at = edge(i); at < count && bind_depth(i, use)) {
+        depth = use;
+        role.depth = i;
+        multiple_depth = false;
+        bound_depth = at;
+      }
+    }
+    if (bound_history >= count && produced_history.Winner()) {
+      const auto i = static_cast<uint32_t>(produced_history.Winner() - 1);
+      if (produced_history.score == 2 && scene.last.outputs.Has(pass->inputs[i].id)) {
+        bound_history = edge(i);
+      } else if (known.hint_history == UINT32_MAX) {
+        known.hint_history = i;
+      }
+    }
+    const bool multiple = multiple_motion || multiple_depth;
     for (uint32_t i = 0; i < pass->output_count; ++i) {
       const auto& out = pass->outputs[i];
       writes[i] = {out.id, out.width, out.height, out.format};
@@ -535,13 +693,22 @@ class Tracker {
     }
     auto step = graph::Describe(pass->compute, pass->shader.generation, reads.data(), count,
                                 writes.data(), pass->output_count, !pass->compute);
+    if (bound_depth < count) step.directedDepth = static_cast<uint8_t>(bound_depth);
+    if (bound_motion < count) step.directedMotion = static_cast<uint8_t>(bound_motion);
+    if (known.output < pass->output_count) {
+      step.directedOutput = static_cast<uint8_t>(known.output);
+      // A companion mask or history MRT is still written by the game.
+      // It does not change the location of the declared output.
+      if (bound_color < count && bound_history < count && reads[bound_history].drawnBefore) step.other = false;
+    }
     // DispatchIndirect exposes the bindings, not the dispatch extent. Follow
     // its dependencies without treating the pass as a substitution point.
     if (pass->compute && !pass->groups[2]) step.temporal = false;
     if (missing) step.other = true;
     bool adjacent = !temporal_vectors;
     if (step.temporal && temporal_vectors) {
-      if (!motion || multiple || step.clipped || step.other || preserves || clipped || partner == UINT32_MAX) {
+      if (!motion || multiple || step.clipped || step.other || preserves || clipped || partner == UINT32_MAX
+          || pass->inputs[role.motion].slot != 0) {
         step.other = true;
       } else {
         const auto id = pass->inputs[partner].id;
@@ -566,6 +733,12 @@ class Tracker {
           motion->partner = id;
           adjacent = prior && prior->id == id && prior->partner == motion->id;
         }
+      }
+    }
+    if (motion && bound_motion < count) {
+      motion->directed_motion = true;
+      if (velocity.enabled && resources) {
+        velocity.Bind(pass->inputs[role.motion], resources->inputs[role.motion], motion->Key());
       }
     }
     step.clipped |= clipped;
@@ -604,15 +777,16 @@ class Tracker {
       // of depth. A pass can carry both color histories and never sample Z.
       // Retain the joint test for publishing Z and for engine substitution.
       const bool paired = z && z->width == picture.width && z->height == picture.height
-                          && !depth->conflicting
-                          && depth->draws >= policy::kMinSceneDraws && scene.Depth() == depth->id
+                          && !depth->conflicting && (bound_depth < count || depth->draws >= policy::kMinSceneDraws)
+                          && scene.Depth() == depth->id
                           && scene.Accepts(step, depth->id, motion->Key());
       const bool traced = paired || (scene.Layout() == step.shape && scene.last.pipeline == step.pipeline
                                      && scene.last.outputs.Feeds(step) && scene.MotionFits(motion->Key()));
       // MFG Unlocker v1.8.2 GameEffectDraw / ApplyEffect (MIT, Michael Robles).
       // A direct screen draw can read more than one current picture and
       // write its own history next to the screen. Use the traced screen slot.
-      const auto slot = (traced && scene.last.displayedSlot < pass->output_count ? scene.last.displayedSlot : 0u);
+      const auto slot = (known.output < pass->output_count ? known.output
+                         : traced && scene.last.displayedSlot < pass->output_count ? scene.last.displayedSlot : 0u);
       const auto& out = pass->outputs[slot];
       TemporalBindings* bindings = nullptr;
       uint32_t hinted_picture = count, history = count;
@@ -621,11 +795,16 @@ class Tracker {
         return value.drawnBefore && value.width == out.width && value.height == out.height
             && policy::PictureFormat(value.format) && scene.last.outputs.Has(value.id);
       };
-      if (layout.primary) {
+      if (bound_history < count && feedback(bound_history)) history = bound_history;
+      const bool need_picture = bound_color >= count || known.output >= pass->output_count;
+      const bool need_history = bound_history >= count;
+      const bool need_motion = velocity.enabled && bound_motion >= count;
+      const bool need_depth = z && depth_source.enabled && bound_depth >= count;
+      if (layout.primary && (need_picture || need_history || need_motion || need_depth)) {
         // Different temporal stages can alternate in the same frame.
         // Cache only structural keys. Never evict the pending display proof.
         for (auto& entry : bindings_) {
-          if (entry.picture.primary == layout.primary || !entry.picture.primary) {
+          if (entry.layout == layout.primary || !entry.layout) {
             bindings = &entry;
             break;
           }
@@ -641,26 +820,33 @@ class Tracker {
       }
       if (bindings) {
         using enum database::Field;
-        bindings->picture.Read(layout, "dx11.temporal", PASS, out.format, "picture");
-        if (bindings->history.primary != layout.primary) {
+        bindings->layout = layout.primary;
+        if (need_picture) bindings->picture.Read(layout, "dx11.temporal", PASS, out.format, "picture");
+        if (need_history && bindings->history.primary != layout.primary) {
           bindings->history.Read(layout, "dx11.temporal", HISTORY, out.format, "feedback");
         }
-        if (velocity.enabled) {
+        if (need_motion) {
           bindings->motion.Read(layout, "dx11.temporal", MOTION, pass->inputs[role.motion].format, "velocity");
         }
-        if (z && depth_source.enabled) {
+        if (need_depth) {
           bindings->depth.Read(layout, "dx11.temporal", DEPTH, z->format, "depth");
         }
         const auto input = [&](uint32_t i) -> const Surface& { return pass->inputs[indices[i]]; };
-        if (bindings->picture.output == out.slot) {
+        if (bound_color >= count && bindings->picture.output == out.slot) {
           hinted_picture = bindings->picture.Index(count, input);
         }
-        const auto prior = bindings->history.Index(count, input);
-        if (prior < count && bindings->history.key.format == uint32_t(input(prior).format) && feedback(prior)) {
-          history = prior;
+        if (need_history) {
+          const auto prior = bindings->history.Index(count, input);
+          if (prior < count && bindings->history.key.format == uint32_t(input(prior).format) && feedback(prior)) {
+            history = prior;
+          }
         }
       }
-      if (history == count) {
+      if (need_history && history == count) {
+        const auto hinted = edge(known.hint_history);
+        if (hinted < count && feedback(hinted)) history = hinted;
+      }
+      if (need_history && history == count) {
         for (uint32_t i = 0; i < count; ++i) {
           if (!feedback(i)) continue;
           history = i;
@@ -676,7 +862,15 @@ class Tracker {
       // A confirmed single-output binding replaces the picture search.
       // MRT masks, direct screen draws and paired motion still need the
       // complete judge. A dead slot resumes ordinary discovery immediately.
-      if (bindings && traced && pass->output_count == 1 && !temporal_vectors && hinted_picture < count
+      if (bound_color < count && history < count && vector < count && !reads[bound_color].vectors) {
+        // Keep the complete edge for display, but evaluate only the known
+        // input and its actual output. An unrelated MRT or a later color
+        // write must not take the place of a confirmed shader register.
+        const std::array bound{reads[bound_color], reads[history], reads[vector]};
+        verdict = policy::JudgeComputeEffect(bound.data(), static_cast<uint32_t>(bound.size()), &writes[slot], 1,
+                                             picture.width, picture.height);
+        if (verdict.effect == policy::GameEffect::eTemporalAa) verdict.picture = static_cast<int>(bound_color);
+      } else if (bindings && traced && pass->output_count == 1 && !temporal_vectors && hinted_picture < count
           && bindings->picture.state == database::State::CONFIRMED && vector < count && history < count
           && reads[hinted_picture].drawn && !reads[hinted_picture].vectors) {
         const std::array bound{reads[hinted_picture], reads[history], reads[vector]};
@@ -742,7 +936,7 @@ class Tracker {
           role.temporal = true;
           role.output = slot;
           role.stretch = scaled ? Stretch::RESAMPLE : (corner ? Stretch::CORNER : Stretch::NONE);
-          role.accepted = !accepted && !multiple && role.layout && role.history != UINT32_MAX && !scene.trace.Incomplete()
+          role.accepted = !accepted && !multiple && role.layout && history < count && !scene.trace.Incomplete()
                           && adjacent && scene.Motion() == motion->Key() && scene.last.displayedSlot == role.output && traced;
 #if defined(NR_NEXUS_DEV_CONTROL)
           if (++summary.probes == 1 || role.accepted) {
@@ -774,14 +968,16 @@ class Tracker {
             }
             if (bindings) {
               selected_rules_ = static_cast<uint32_t>(bindings - bindings_.data());
-              bindings->picture.Select(pass->inputs[role.color].slot, out.slot);
-              const auto& prior = pass->inputs[role.history];
-              bindings->history.Read(layout, "dx11.temporal", database::Field::HISTORY, prior.format, "feedback");
-              bindings->history.Select(prior.slot);
-              if (velocity.enabled) {
+              if (need_picture) bindings->picture.Select(pass->inputs[role.color].slot, out.slot);
+              if (need_history) {
+                const auto& prior = pass->inputs[role.history];
+                bindings->history.Read(layout, "dx11.temporal", database::Field::HISTORY, prior.format, "feedback");
+                bindings->history.Select(prior.slot);
+              }
+              if (need_motion) {
                 bindings->motion.Select(pass->inputs[role.motion].slot);
               }
-              if (paired && depth_source.enabled) {
+              if (paired && need_depth) {
                 bindings->depth.Select(z->slot);
               }
             }
@@ -794,7 +990,7 @@ class Tracker {
     }
     for (uint32_t i = 0; i < pass->output_count; ++i) {
       const auto& out = pass->outputs[i];
-      if (out.id && !out.mip && Sized(out)) Written(out, 1, false, pass->viewport);
+      if (out.id && !out.mip && Sized(out)) Written(out, 1, false, pass->viewport, 0, known.writes[i]);
     }
     if (role.accepted) stretch_ = role.stretch;
   }
@@ -825,7 +1021,8 @@ class Tracker {
       const bool attachment = use.live_depth || use.attachment.draws >= policy::kMinSceneDraws;
       const auto retained = use.kept_draws;
       if (!attachment && !retained && (!use.id || !use.draws || (!use.depth && !use.rank))) continue;
-      if (!attachment && !use.depth && ::scene_feed::engine_motion::FromTemporalPass(frame.family) && !use.partner) continue;
+      if (!attachment && !use.depth && ::scene_feed::engine_motion::FromTemporalPass(frame.family)
+          && !use.partner && !use.directed_motion) continue;
       if (candidates == pool.size()) {
         standalone = 0;
         scene.trace.Invalidate("candidate_capacity");
@@ -904,13 +1101,13 @@ class Tracker {
                       && last.displayedSlot == slot_ && last.outputs.Has(proof.output_id)
                       && (!depth_ || last.depth.Winner() == depth_)
                       && last.motion.Winner() == motion_ && last.passMotion == motion_;
-    uint64_t bound_motion = 0;
-    bool direct_motion = false, direct_depth = false;
+    uint64_t bound_motion = last.directedMotion;
+    bool direct_motion = bound_motion != 0, direct_depth = last.directedDepth != 0;
     if (proof.confirmed && selected_rules_ < bindings_.size()) {
       auto& source = bindings_[selected_rules_];
       source.picture.Report(database::Evidence::PROVEN);
       source.history.Report(database::Evidence::PROVEN);
-      if (velocity.enabled) {
+      if (velocity.enabled && !direct_motion) {
         // Even a real UE velocity attachment can be entirely clear. Its
         // binding is located; only the image audit can promote that motion.
         const bool verified = measured_motion_key == motion_ && scene.feedback.Verified(true, frame.sequence) == motion_;
@@ -920,12 +1117,16 @@ class Tracker {
           direct_motion = source.motion.Direct(source.motion.observed);
         }
       }
-      if (depth_ && depth_source.enabled) {
+      if (depth_ && depth_source.enabled && !direct_depth) {
         source.depth.Report(database::Evidence::PROVEN);
         direct_depth = source.depth.Direct(source.depth.observed);
       }
     }
-    velocity.Finish(scene, pool.data(), candidates, frame.sequence, bound_motion, direct_motion);
+    const auto hint = [&](const graph::Evidence& suggested) -> uint64_t {
+      const auto key = suggested.Winner();
+      return key && displayed && !last.incomplete && last.Linked(key) ? key : 0;
+    };
+    velocity.Finish(scene, pool.data(), candidates, frame.sequence, bound_motion, direct_motion, hint(hinted_motion));
     if (velocity.main && displayed) {
       proof.frame = frame;
       proof.motion = velocity.main;
@@ -934,11 +1135,13 @@ class Tracker {
     if (depth_source.enabled && context) {
       // Prefer a directly related depth when the graph identifies one.
       // An absent graph edge does not invalidate the current depth pick.
-      uint64_t visible = 0;
-      if (displayed && !last.incomplete) {
+      uint64_t visible = last.directedDepth;
+      if (!visible && displayed && !last.incomplete) {
         const auto preferred = scene.Preferred(false, frame.sequence);
         const bool compared = preferred && scene.feedback.Verified(false, frame.sequence) == preferred;
-        const auto linked = compared || scene.DepthFits(preferred) ? preferred : last.depth.Winner();
+        const auto suggested = hint(hinted_depth);
+        const auto linked = compared ? preferred : suggested ? suggested
+            : scene.DepthFits(preferred) ? preferred : last.depth.Winner();
         for (size_t i = 0; i < depth_count; ++i) {
           const auto key = depths[i].key;
           if (key == linked || (!linked && key == depth_source.Selected() && scene.DepthFits(key))) visible = key;
@@ -950,22 +1153,34 @@ class Tracker {
       proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible,
                                                     standalone, available,
                                                     scene.Preferred(false, frame.sequence),
-                                                    other_output && !last.visited && !last.incomplete);
+                                                    other_output && !last.visited && !last.incomplete,
+                                                    last.directedDepth != 0);
       // CloseStats, Capture and Discovery::Alternative. A burst compares
       // one other linked plane, with its own direction, on this same frame.
       // A camera with a rotating set of DSVs must not compete with itself.
       const auto main = proof.independent_depth ? proof.independent_depth : depth_source.Expected();
-      if (!direct_depth || main != depth_) {
+      if (!direct_depth || main != (last.directedDepth ? last.directedDepth : depth_)) {
         next_depth = scene.Alternative(pool.data(), candidates, false, main, frame.sequence);
       }
       if (probe_depth) {
         const auto probe = probe_depth->Selected();
-        const auto candidate = probe && displayed && (!last.HasLinks(false) || last.Linked(probe)) ? probe : 0;
-        const auto saved = probe_depth->Finish(context, depths.data(), depth_count, candidate, 0, {}, 0,
-                                               other_probe && !last.visited && !last.incomplete);
+        const auto candidate = (last.directedDepth ? last.directedDepth
+                                : probe && displayed && (!last.HasLinks(false) || last.Linked(probe)) ? probe : 0);
+        const auto saved = probe_depth->Finish(context, depths.data(), depth_count, candidate, 0,
+                                               last.directedDepth ? available : DepthExport{}, 0,
+                                               other_probe && !last.visited && !last.incomplete,
+                                               last.directedDepth != 0);
         if (!proof.independent_depth && saved && (!available.texture || saved == visible)
             && (!visible || saved == visible)) proof.independent_depth = saved;
         else if (saved != proof.independent_depth) proof.other_depth = saved;
+        if (const auto* packed = writes_[current_].Find(last.directedDepth);
+            packed && packed->camera_depth && saved == last.directedDepth
+            && probe_depth->image.encoding != DepthEncoding::DEVICE) {
+          // Retain the geometry camera on its own DSV. The second
+          // channel owns the packed plane, not a competing depth probe.
+          depth_source.Expect(packed->camera_depth);
+          next_depth = probe;
+        }
       }
       depth_visible = proof.independent_depth || depth_source.following || available.texture;
       if (proof.independent_depth) {
@@ -998,6 +1213,7 @@ class Tracker {
 
  private:
   struct TemporalBindings {
+    uint64_t layout = 0;
     BindingRule picture, history, motion, depth;
   };
   std::array<TemporalBindings, TemporalFrame::CAPACITY> bindings_{};
@@ -1146,7 +1362,8 @@ class Tracker {
     return !target.mip && policy::SceneSized(target.width, target.height, frame.width, frame.height);
   }
 
-  void Written(const Surface& target, uint32_t draws, bool depth, const D3D11_VIEWPORT& viewport) noexcept {
+  void Written(const Surface& target, uint32_t draws, bool depth, const D3D11_VIEWPORT& viewport,
+               graph::Id camera_depth = 0, ProgramWrite produced = {}) noexcept {
     if (target.id == proof.output_id) stretch_ = Stretch::NONE;
     auto* use = writes_[current_].Find(target.id);
     if (!use) return scene.trace.Invalidate("write_capacity");
@@ -1159,6 +1376,9 @@ class Tracker {
         || ::scene_feed::engine_motion::NeverVelocity(frame.family, target.format)
         ? 0 : policy::VelocityRank(target.format);
     use->partner = 0;
+    use->camera_depth = camera_depth;
+    use->produced = produced;
+    use->directed_motion = false;
     use->depth = depth;
     if (!depth) {
       if (use->rank) velocity.Draw(target, draws, viewport);
@@ -1351,11 +1571,13 @@ inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& r
       || window.tracker->frame.sequence != pass->frame.sequence || window.tracker->frame.epoch != pass->frame.epoch) return;
   window.Flush();
   window.reader.hits += reader.hits;
+  const auto roles = ProgramRoles::Read(pass);
   bool preserves = false;
   if (!pass->compute) {
     const auto& viewport = pass->viewport;
     const auto& selected = window.tracker->scene.last;
-    const auto slot = (selected.pipeline == pass->shader.generation && selected.displayedSlot < pass->output_count
+    const auto slot = (roles.output < pass->output_count ? roles.output
+                       : selected.pipeline == pass->shader.generation && selected.displayedSlot < pass->output_count
                            ? selected.displayedSlot : 0u);
     const auto& target = pass->outputs[slot];
     // Creation can write its scene into a corner, keeping the other
@@ -1392,11 +1614,13 @@ inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& r
     }
   }
   auto& vectors = window.tracker->velocity;
-  if (vectors.enabled && resources) {
+  const auto& unity = window.tracker->unity;
+  const bool track_unity = unity && (unity->request.Scale() || unity->request.scene_sr);
+  if (vectors.enabled && track_unity && resources) {
     for (uint32_t i = 0; i < pass->output_count; ++i) vectors.Bind(pass->outputs[i], resources->outputs[i]);
   }
-  window.tracker->Record(pass, preserves, &reader);
-  if (resources) window.tracker->ScaleDraw(context, *pass, *resources);
+  window.tracker->Record(pass, preserves, &reader, &roles, resources);
+  if (resources && track_unity) window.tracker->ScaleDraw(context, *pass, *resources);
   if (pass->graph.temporal) ++window.probes;
   if (pass->graph.accepted) ++window.matches;
 }
