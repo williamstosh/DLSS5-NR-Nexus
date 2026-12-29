@@ -397,10 +397,7 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   // Dividers occupy existing gutters; they do not change group widths or
   // input geometry. Only adjacent groups in the same three-row band are divided.
   auto* draw = ImGui::GetWindowDrawList();
-  const auto& divider_color = CurrentTheme().text_secondary;
-  const auto divider = (contrast
-      ? ToU32(ImVec4(divider_color.x, divider_color.y, divider_color.z, .45f))
-      : ImGui::GetColorU32(ImGuiCol_Border, .8f));
+  const auto divider = ImGui::GetColorU32(ImGuiCol_Border, .8f);
   const float font = ImGui::GetFontSize();
   for (int col = 1; col < layout.groups; ++col) {
     if (col % layout.columns == 0) continue;
