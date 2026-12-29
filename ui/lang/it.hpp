@@ -3123,6 +3123,11 @@ inline constexpr Translation kIt[] = {
     {"Help improve the game knowledge base from Overview.", "Contribuisci alla base di conoscenza dei giochi dalla Panoramica."},
     {"Start playing", "Inizia a giocare"},
     {"Quick start", "Avvio rapido"},
+    {"Current version highlights", "Novità della versione corrente"},
+    {"No highlights for this version.", "Nessun riepilogo per questa versione."},
+    {"Update history", "Cronologia aggiornamenti"},
+    {"Full release notes", "Note di rilascio complete"},
+    {"Official release", "Versione ufficiale"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

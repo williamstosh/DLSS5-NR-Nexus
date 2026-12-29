@@ -3123,6 +3123,11 @@ inline constexpr Translation kJa[] = {
     {"Help improve the game knowledge base from Overview.", "概要ページからゲーム知識ベースの改善にご協力ください。"},
     {"Start playing", "プレイを始める"},
     {"Quick start", "クイックスタート"},
+    {"Current version highlights", "現在のバージョンの新機能"},
+    {"No highlights for this version.", "このバージョンの概要はありません。"},
+    {"Update history", "更新履歴"},
+    {"Full release notes", "完全なリリースノート"},
+    {"Official release", "正式版"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -22,10 +22,38 @@
 #include "strings.hpp"
 #include "widgets.hpp"
 #include "text_input.hpp"
+#include "release_highlights_data.hpp"
 
 namespace renodx::addons::dlss5::ui {
 
-inline void DrawUpdatePanel(const update::Snapshot& snapshot, bool show_heading = true) {
+inline const update::Highlights& CurrentReleaseHighlights() {
+  static const auto highlights = update::internal::ParseHighlights(kNexusReleaseHighlightsJson, NR_NEXUS_VERSION);
+  return highlights;
+}
+
+inline const std::vector<std::string>* HighlightLines(const update::Highlights& highlights) {
+  const auto language = kLanguages[CurrentLanguage()].code;
+  if (const auto found = highlights.find(language); found != highlights.end()) return &found->second;
+  if (std::string_view(language) == "zh-Hant") {
+    if (const auto found = highlights.find("zh-Hans"); found != highlights.end()) return &found->second;
+  }
+  if (const auto found = highlights.find("en"); found != highlights.end()) return &found->second;
+  return nullptr;
+}
+
+inline void DrawReleaseHighlights(const update::Highlights& highlights) {
+  if (const auto* lines = HighlightLines(highlights)) {
+    for (const auto& line : *lines) {
+      ImGui::Bullet();
+      ImGui::TextWrapped("%s", line.c_str());
+    }
+  } else {
+    ImGui::TextWrapped("%s", Tr("No highlights for this version."));
+  }
+}
+
+inline void DrawUpdatePanel(const update::Snapshot& snapshot, bool show_heading = true,
+                            const update::Highlights& installed_highlights = CurrentReleaseHighlights()) {
   const auto draw_failure = [](const update::Failure& failure) {
     const char* message = text::kUpdateErrorInternal;
     switch (failure.code) {
@@ -69,6 +97,15 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot, bool show_heading 
 
   SubCaption("Plugin");
   ImGui::TextWrapped(Tr(text::kUpdateCurrentVersion), NR_NEXUS_VERSION);
+  if (TreeNode("installed_highlights", Tr("Current version highlights"))) {
+    DrawReleaseHighlights(installed_highlights);
+    ImGui::TreePop();
+  }
+  ImGui::BeginDisabled(snapshot.busy);
+  if (ActionButton(Tr("Update history"), "update_history")) {
+    update::OpenHistory();
+  }
+  ImGui::EndDisabled();
   bool auto_check = snapshot.settings.auto_check;
   if (Checkbox(Tr(text::kUpdateAutoCheck), &auto_check)) {
     update::SetAutoCheck(auto_check);
@@ -160,8 +197,10 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot, bool show_heading 
   draw_open_directory(false);
   draw_failure(snapshot.action_error);
 
-  if (snapshot.release != nullptr) {
+  const bool distinct_release = snapshot.release != nullptr && snapshot.release->version != NR_NEXUS_VERSION;
+  if (distinct_release) {
     ImGui::Spacing();
+    SubCaption(snapshot.check_state == update::CheckState::AHEAD ? "Official release" : text::kUpdateAvailable);
     const auto& release = *snapshot.release;
     ImGui::TextWrapped(Tr(text::kUpdateReleaseVersion), release.version.c_str());
     ImGui::TextWrapped(Tr(text::kUpdatePublished), release.published_at.c_str());
@@ -214,9 +253,17 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot, bool show_heading 
       break;
   }
 
-  if (snapshot.release != nullptr && !snapshot.release->body.empty()) {
+  const auto* summary = (distinct_release ? HighlightLines(snapshot.release->highlights) : nullptr);
+  if (summary != nullptr) {
     ImGui::Spacing();
     SubCaption(text::kUpdateNotes);
+    DrawReleaseHighlights(snapshot.release->highlights);
+  }
+  const bool show_full_notes = distinct_release && !snapshot.release->body.empty()
+      && (summary == nullptr || TreeNode("update_full_notes", Tr("Full release notes")));
+  if (show_full_notes) {
+    ImGui::Spacing();
+    if (summary == nullptr) SubCaption(text::kUpdateNotes);
     if (TreeNode("update_raw_notes", Tr(text::kUpdateRawNotes))) {
       auto raw = snapshot.release->body;
       ImGui::InputTextMultiline("##update_original_markdown", raw.data(), raw.size() + 1,
@@ -323,6 +370,7 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot, bool show_heading 
       }
       ImGui::EndChild();
     }
+    if (summary != nullptr) ImGui::TreePop();
   }
   ImGui::EndGroup();
   ImGui::PopID();

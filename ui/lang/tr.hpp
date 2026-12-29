@@ -3123,6 +3123,11 @@ inline constexpr Translation kTr[] = {
     {"Help improve the game knowledge base from Overview.", "Genel Bakış üzerinden oyun bilgi tabanını geliştirmeye yardımcı olun."},
     {"Start playing", "Oynamaya başla"},
     {"Quick start", "Hızlı başlangıç"},
+    {"Current version highlights", "Mevcut sürümdeki yenilikler"},
+    {"No highlights for this version.", "Bu sürüm için özet yok."},
+    {"Update history", "Güncelleme geçmişi"},
+    {"Full release notes", "Tam sürüm notları"},
+    {"Official release", "Resmî sürüm"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -3124,6 +3124,11 @@ inline constexpr Translation kZhHant[] = {
     {"Help improve the game knowledge base from Overview.", "從概覽頁協助完善遊戲知識庫。"},
     {"Start playing", "開始體驗"},
     {"Quick start", "快速入門"},
+    {"Current version highlights", "目前版本新功能"},
+    {"No highlights for this version.", "本版本沒有速覽內容。"},
+    {"Update history", "更新歷史"},
+    {"Full release notes", "完整發行說明"},
+    {"Official release", "正式版本"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

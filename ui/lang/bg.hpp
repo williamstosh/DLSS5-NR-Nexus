@@ -3123,6 +3123,11 @@ inline constexpr Translation kBg[] = {
     {"Help improve the game knowledge base from Overview.", "Помогнете за подобряването на базата знания за игри от Общ преглед."},
     {"Start playing", "Започнете да играете"},
     {"Quick start", "Бърз старт"},
+    {"Current version highlights", "Ново в текущата версия"},
+    {"No highlights for this version.", "Няма акценти за тази версия."},
+    {"Update history", "История на актуализациите"},
+    {"Full release notes", "Пълни бележки към версията"},
+    {"Official release", "Официална версия"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

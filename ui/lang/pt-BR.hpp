@@ -3123,6 +3123,11 @@ inline constexpr Translation kPtBr[] = {
     {"Help improve the game knowledge base from Overview.", "Ajude a melhorar a base de conhecimento de jogos pela Visão geral."},
     {"Start playing", "Começar a jogar"},
     {"Quick start", "Início rápido"},
+    {"Current version highlights", "Novidades desta versão"},
+    {"No highlights for this version.", "Não há destaques para esta versão."},
+    {"Update history", "Histórico de atualizações"},
+    {"Full release notes", "Notas completas da versão"},
+    {"Official release", "Versão oficial"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

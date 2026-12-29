@@ -36628,11 +36628,43 @@ inline std::atomic_bool ui_classic_layout{false};
 inline std::atomic_bool ui_welcomed{false};
 inline bool ui_welcome_open_checked = false;
 inline bool ui_revisit_welcome = false;
+inline bool ui_version_highlights_pending = false;
 
-inline std::filesystem::path WelcomeCompletionPath() {
+inline std::filesystem::path InterfaceRecordPath(const wchar_t* name) {
   std::filesystem::path root;
   if (!profiles::ProfileRoot(root)) return {};
-  return root.parent_path() / L"Interface" / L"welcome.json";
+  return root.parent_path() / L"Interface" / name;
+}
+
+inline std::filesystem::path WelcomeCompletionPath() {
+  return InterfaceRecordPath(L"welcome.json");
+}
+
+// Claim the installed version once across games. A silent preference or a
+// first installation still records the version, without showing a second guide.
+inline bool ClaimVersionHighlightsAt(const std::filesystem::path& directory, std::string_view version,
+                                    bool has_highlights, bool notify) {
+  const auto installed = update::internal::ParseVersion(version);
+  if (!installed) return false;
+  std::vector<presets::internal::Handle> ancestors;
+  if (!presets::internal::OpenDirectory(directory, true, &ancestors, nullptr)) return false;
+  presets::internal::Handle lock;
+  lock.value = CreateFileW((directory / L"highlights.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+                           0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (lock.value == INVALID_HANDLE_VALUE) return false;
+  const auto path = directory / L"highlights-seen.json";
+  presets::Json prior;
+  if (presets::ReadJsonFile(path, &prior) && prior.is_string()) {
+    const auto& old = prior.get_ref<const std::string&>();
+    const auto parsed = update::internal::ParseVersion(old);
+    if (old == version || (parsed && (parsed->core > installed->core
+        || (parsed->core == installed->core && !parsed->prerelease && installed->prerelease)))) return false;
+  }
+  const presets::Json next = std::string(version);
+  const bool saved = presets::WriteJsonFile(path, next.dump(), true, [](const presets::Json& item, std::string*) {
+    return item.is_string() && update::internal::ParseVersion(item.get_ref<const std::string&>()).has_value();
+  });
+  return saved && has_highlights && notify;
 }
 
 inline bool ReadWelcomeCompletion() {
@@ -46377,6 +46409,25 @@ inline bool DrawWelcomeCard() {
   return done;
 }
 
+inline void DrawVersionHighlightsCard() {
+  ui::StyleScope card;
+  card.Color(ImGuiCol_ChildBg, ui::CurrentTheme().bg_card)
+      .Var(ImGuiStyleVar_WindowPadding, ImVec2(ui::tokens::kCardPadding, ui::tokens::kCardPadding));
+  if (ImGui::BeginChild("##version_highlights", ImVec2(0.f, 0.f),
+      ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened)) {
+    {
+      ui::StyleScope title;
+      title.Color(ImGuiCol_Text, ui::CurrentTheme().accent);
+      ImGui::TextWrapped("%s · %s", ui::Tr("Current version highlights"), NR_NEXUS_VERSION);
+    }
+    ui::DrawReleaseHighlights(ui::CurrentReleaseHighlights());
+    if (ui::ActionButton(ui::Tr("Got it"), "version_highlights_done")) {
+      ui_version_highlights_pending = false;
+    }
+  }
+  ImGui::EndChild();
+}
+
 inline void DrawAbout(bool classic_updates = false) {
   ui::SubCaption(ui::text::kAbout);
   ImGui::TextWrapped(ui::text::kFooter, kAddonVersion, NrRuntimeVersionText(), GameExeName().c_str());
@@ -46677,6 +46728,11 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       if (!ui_welcome_open_checked) {
         ui_welcome_open_checked = true;
         if (!ui_welcomed.load() && ReadWelcomeCompletion()) ui_welcomed = true;
+        const auto path = InterfaceRecordPath(L"highlights-seen.json");
+        if (!path.empty()) {
+          ui_version_highlights_pending = ClaimVersionHighlightsAt(path.parent_path(), NR_NEXUS_VERSION,
+              ui_welcomed.load() && !ui::CurrentReleaseHighlights().empty(), update::GetSnapshot().settings.notify_updates);
+        }
       }
       const bool show_welcome = !ui_welcomed.load() || ui_revisit_welcome;
       if (show_welcome) {
@@ -46687,8 +46743,14 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           ui_return_page.reset();
         }
         ui::SectionGap();
-      } else if (menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load()) {
-        DrawMenuOpenHint();
+      } else {
+        if (ui_version_highlights_pending && update::GetSnapshot().settings.notify_updates) {
+          DrawVersionHighlightsCard();
+          ui::SectionGap();
+        }
+        if (menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load()) {
+          DrawMenuOpenHint();
+        }
       }
       const auto shortcut = DisplayShortcut(ui::controller::ShortcutAction::MONITOR);
       const float available = ImGui::GetContentRegionAvail().x;

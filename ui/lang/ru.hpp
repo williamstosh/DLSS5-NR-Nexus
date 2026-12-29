@@ -3123,6 +3123,11 @@ inline constexpr Translation kRu[] = {
     {"Help improve the game knowledge base from Overview.", "Помогайте улучшать базу знаний об играх из раздела обзора."},
     {"Start playing", "Начать игру"},
     {"Quick start", "Быстрый старт"},
+    {"Current version highlights", "Новое в текущей версии"},
+    {"No highlights for this version.", "Для этой версии нет краткого обзора."},
+    {"Update history", "История обновлений"},
+    {"Full release notes", "Полные примечания к выпуску"},
+    {"Official release", "Официальный выпуск"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

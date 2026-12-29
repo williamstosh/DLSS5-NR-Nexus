@@ -3123,6 +3123,11 @@ inline constexpr Translation kFr[] = {
     {"Help improve the game knowledge base from Overview.", "Aidez à améliorer la base de connaissances des jeux depuis l’aperçu."},
     {"Start playing", "Commencer à jouer"},
     {"Quick start", "Démarrage rapide"},
+    {"Current version highlights", "Nouveautés de cette version"},
+    {"No highlights for this version.", "Aucun aperçu pour cette version."},
+    {"Update history", "Historique des mises à jour"},
+    {"Full release notes", "Notes de version complètes"},
+    {"Official release", "Version officielle"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -3123,6 +3123,11 @@ inline constexpr Translation kTh[] = {
     {"Help improve the game knowledge base from Overview.", "ช่วยปรับปรุงฐานความรู้เกมจากหน้าภาพรวม"},
     {"Start playing", "เริ่มเล่น"},
     {"Quick start", "เริ่มต้นใช้งาน"},
+    {"Current version highlights", "สิ่งใหม่ในเวอร์ชันปัจจุบัน"},
+    {"No highlights for this version.", "ไม่มีข้อมูลสรุปสำหรับเวอร์ชันนี้"},
+    {"Update history", "ประวัติการอัปเดต"},
+    {"Full release notes", "บันทึกประจำรุ่นฉบับเต็ม"},
+    {"Official release", "รุ่นทางการ"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

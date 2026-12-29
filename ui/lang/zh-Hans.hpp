@@ -3133,6 +3133,11 @@ inline constexpr Translation kZhHans[] = {
     {"Help improve the game knowledge base from Overview.", "在概览页帮助完善游戏知识库。"},
     {"Start playing", "开始体验"},
     {"Quick start", "快速入门"},
+    {"Current version highlights", "当前版本新功能"},
+    {"No highlights for this version.", "本版本没有速览内容。"},
+    {"Update history", "更新历史"},
+    {"Full release notes", "完整发布说明"},
+    {"Official release", "正式版本"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

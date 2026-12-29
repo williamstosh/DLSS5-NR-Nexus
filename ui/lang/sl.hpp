@@ -3123,6 +3123,11 @@ inline constexpr Translation kSl[] = {
     {"Help improve the game knowledge base from Overview.", "Pomagajte izboljšati zbirko znanja o igrah na strani Pregled."},
     {"Start playing", "Začnite igrati"},
     {"Quick start", "Hiter začetek"},
+    {"Current version highlights", "Novosti trenutne različice"},
+    {"No highlights for this version.", "Povzetek za to različico ni na voljo."},
+    {"Update history", "Zgodovina posodobitev"},
+    {"Full release notes", "Celotne opombe ob izdaji"},
+    {"Official release", "Uradna izdaja"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

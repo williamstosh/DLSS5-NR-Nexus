@@ -3123,6 +3123,11 @@ inline constexpr Translation kKo[] = {
     {"Help improve the game knowledge base from Overview.", "개요에서 게임 지식 기반 개선에 참여하세요."},
     {"Start playing", "게임 시작하기"},
     {"Quick start", "빠른 시작"},
+    {"Current version highlights", "현재 버전의 새로운 기능"},
+    {"No highlights for this version.", "이 버전의 요약이 없습니다."},
+    {"Update history", "업데이트 기록"},
+    {"Full release notes", "전체 릴리스 노트"},
+    {"Official release", "공식 릴리스"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
