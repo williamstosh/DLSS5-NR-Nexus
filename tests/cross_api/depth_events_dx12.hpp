@@ -92,6 +92,11 @@ struct Commands final : nr::test::vk::CommandListApiStubs {
     return result;
   }();
   uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(&face); }
+  void get_private_data(const uint8_t* guid, uint64_t* value) const override {
+    using Recording = renodx::addons::dlss5::bridge::layers12::Recording;
+    Check(std::memcmp(guid, &__uuidof(Recording), sizeof(GUID)) == 0, "unexpected command list private data");
+    *value = 0;  // No layer commands were recorded on this list.
+  }
   api::device* get_device() override { return parent; }
   raw::List* Native() { return reinterpret_cast<raw::List*>(&face); }
 };
