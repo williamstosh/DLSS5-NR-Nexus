@@ -69,7 +69,7 @@ NNM checks the official stable Release for a newer Manager when opened. Choose *
 
 1. Open **Version & about** in NR Nexus. In the classic layout, it is at the bottom of the panel; in the modern layout, it is under **Advanced → Development & maintenance**. You can check the installed version, latest stable version, publication time (UTC) and release notes.
 2. Startup checks are on by default: they wait 24 hours after a successful check or one hour after a failed check. You can disable startup checks and still check manually.
-   **Development version:** open **General → Updates** instead. Plugin checks, automatic scene-database updates and update notifications each have their own switch, initially on. The database updates in the background, uses a shared six-hour interval (one hour after a failed check), and applies the saved rules on the next launch. Check either independently. A new-version notice never takes menu focus; turn off notifications to keep checks silent.
+   **Development version:** open **General → Updates** instead. Plugin checks, automatic scene-database updates and update notifications each have their own switch, initially on. A previously disabled shared startup check remains disabled for both until you change either setting. The database updates in the background, uses a shared six-hour interval (one hour after a failed check), and applies the saved rules on the next launch. Check either independently. A new-version notice never takes menu focus; turn off notifications to keep checks silent.
 3. When downloading, the ZIP keeps its original name. The download goes to the active Add-on directory unless you choose another folder. A failed download can be retried; after a forced exit, you can remove leftover `.nr-nexus.part` files. Close the game before applying the downloaded ZIP.
 
 
@@ -1309,7 +1309,7 @@ NNM 打开时会检查 GitHub 官方稳定版本中是否有新版管理器。�
 
 1. 打开 NR Nexus 的**版本与关于**。经典布局在面板底部，现代布局在**高级 → 开发与维护**。可查看实际加载版本、最新正式版、发布时间（UTC）和发布说明。
 2. 默认在启动时自动检查，成功后间隔 24 小时，失败后间隔 1 小时。禁用自动检查后仍可手动检查。
-   **开发版：** 入口改为**通用 → 更新**。插件自动检查、数据库自动更新和更新提示各自独立，默认开启。数据库在后台更新，共用 6 小时启动检查间隔（失败后 1 小时），下载的规则在下次启动生效；可以分别手动检查。新版提示不抢焦点；关闭提示后仍可静默更新。
+   **开发版：** 入口改为**通用 → 更新**。插件自动检查、数据库自动更新和更新提示各自独立，默认开启；旧版明确关闭自动检查的设置保留为插件与数据库关闭，之后可分别开启。数据库在后台更新，共用 6 小时启动检查间隔（失败后 1 小时），下载的规则在下次启动生效；可以分别手动检查。新版提示不抢焦点；关闭提示后仍可静默更新。
 3. 下载保留 ZIP 的原始名称，默认存到当前插件目录，也可另选路径。下载失败可重试；强制退出后可清理残余 `.nr-nexus.part` 文件。应用下载的 ZIP 前先退出游戏。
 
 

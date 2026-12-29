@@ -47721,7 +47721,10 @@ inline void LoadUpdateConfiguration() {
   };
   update::Settings settings;
   settings.auto_check = read("AutoCheck") != "0";
-  settings.auto_database = read("AutoDatabaseUpdate") != "0";
+  const auto auto_database = read("AutoDatabaseUpdate");
+  // The old startup switch controlled both checks. Preserve an explicit
+  // legacy Off until the independently configurable database value exists.
+  settings.auto_database = auto_database.empty() ? settings.auto_check : auto_database != "0";
   settings.notify_updates = read("NotifyUpdates") != "0";
   auto directory = read("DownloadDirectory");
   // ReShade exposes comma-separated INI values as a NUL-separated array.

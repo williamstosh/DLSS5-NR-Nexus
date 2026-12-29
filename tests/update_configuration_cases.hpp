@@ -34,8 +34,13 @@ if (test_case == "online-update") {
   reshade::set_config_value(nullptr, runtime::kUpdateConfigSection, "NextAutoCheckUtc", next_text.c_str());
   runtime::LoadUpdateConfiguration();
   snapshot = updater::GetSnapshot();
-  Check(!snapshot.settings.auto_check && snapshot.settings.download_directory == chosen,
-        "update preferences preserve Unicode, spaces and commas in the independent section");
+  Check(!snapshot.settings.auto_check && !snapshot.settings.auto_database && snapshot.settings.notify_updates
+            && snapshot.settings.download_directory == chosen,
+        "old explicit startup Off preserves both stopped checks until an independent database preference is set");
+  reshade::set_config_value(nullptr, runtime::kUpdateConfigSection, "AutoDatabaseUpdate", "1");
+  runtime::LoadUpdateConfiguration();
+  Check(!updater::GetSnapshot().settings.auto_check && updater::GetSnapshot().settings.auto_database,
+        "an explicitly enabled database preference remains independent of plugin Off");
   Check(snapshot.settings.next_auto_check_utc == next_utc, "startup cooldown uses full UTC seconds");
 
   runtime::enabled = false;
@@ -47,7 +52,7 @@ if (test_case == "online-update") {
   runtime::OnUpdateInit(nullptr);
   runtime::OnUpdateInit(primary);
   Check(!updater::GetSnapshot().busy && !updater::GetSnapshot().release, "automatic plugin Off never launches a startup request across runtimes");
-  Check(automatic_db_checks == 1, "legacy plugin Off preserves the independent database default, once at startup");
+  Check(automatic_db_checks == 1, "explicit database On runs independently of plugin Off, once at startup");
   db::CheckForUpdates();
   Check(manual_db_checks == 1, "manual database check does not start the plugin check");
   db::view_provider = nullptr;
