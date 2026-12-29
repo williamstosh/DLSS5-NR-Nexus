@@ -2029,6 +2029,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   &&pad::ButtonName(XINPUT_GAMEPAD_BACK,5)=="Share"&&pad::ButtonName(XINPUT_GAMEPAD_BACK,2)=="Create"
                   &&pad::KenneyButton(XINPUT_GAMEPAD_BACK,5)->points!=pad::KenneyButton(XINPUT_GAMEPAD_BACK,2)->points,
               "original Kenney and Nexus hand-drawn themes share physical inputs with distinct PS4 and PS5 utility glyphs");
+        pad::FocusTooltipDwell dwell;
+        auto tooltip_context=ImGui::GetCurrentContext();
+        check(!dwell.Update(tooltip_context,1,0,0.,false)
+                  && !dwell.Update(tooltip_context,1,1,.59,false)
+                  && dwell.Update(tooltip_context,1,2,.61,false)
+                  && !dwell.Update(tooltip_context,1,3,.62,true)
+                  && !dwell.Update(tooltip_context,1,4,1.20,false)
+                  && dwell.Update(tooltip_context,1,5,1.24,false)
+                  && !dwell.Update(tooltip_context,2,6,1.25,false)
+                  && !dwell.Update(tooltip_context,2,9,2.00,false),
+              "controller tooltip requires stationary visible focus dwell; navigation, adjustment and interruption restart it");
         check(ui::ControllerHoldGain(.20)==1&&ui::ControllerHoldGain(.60)==2
                   &&ui::ControllerHoldGain(1.10)==3&&ui::ControllerHoldGain(1.60)==4
                   &&ui::ControllerHeldValue(100.f,101.f,0.f,200.f,.20)==101.f

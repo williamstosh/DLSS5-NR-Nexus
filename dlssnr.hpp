@@ -39288,7 +39288,7 @@ inline void DrawControlMaskValues(
           setting.Commit(setting.fallback);
         }
         ImGui::EndDisabled();
-        if (!reset_valid) ui::ItemTooltip("%s", text.Tr(ui::text::kControlMaskResetBlocked));
+        if (!reset_valid) ui::UnavailableItemTooltip("%s", text.Tr(ui::text::kControlMaskResetBlocked));
       }
       ImGui::PopID();
       ImGui::PopID();

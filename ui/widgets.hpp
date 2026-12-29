@@ -52,19 +52,37 @@ inline const char* StageDisplayName(stage_plan::Stage stage) {
 
 // ImGui::SetItemTooltip, with the text wrapped at kTooltipEm.  The one way
 // the add-on shows a tooltip.
-inline void ItemTooltip(const char* fmt, ...) {
-  if (!ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled)
-      && !(ImGui::IsItemFocused() && ImGui::GetIO().NavVisible)) return;
+inline bool ItemTooltipVisible(bool immediate = false) {
+  const bool focus = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
+  const bool hover = ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled);
+  // The stale mouse position must not override the dwell while a controller
+  // is the effective device. Native keyboard and mouse tooltip behavior remains.
+  if (!controller::gamepad_mode || immediate) return hover || focus;
+  return focus && controller::FocusTooltipReady();
+}
+inline void DrawItemTooltipV(const char* fmt, va_list args) {
   StyleScope tooltip;
   tooltip.Color(ImGuiCol_Text, CurrentTheme().text_primary);
   ImGui::BeginTooltip();
   ImGui::PushTextWrapPos((std::min)(ImGui::GetFontSize() * 28.f, ImGui::GetIO().DisplaySize.x * 0.65f));
-  va_list args;
-  va_start(args, fmt);
   ImGui::TextV(fmt, args);
-  va_end(args);
   ImGui::PopTextWrapPos();
   ImGui::EndTooltip();
+}
+inline void ItemTooltip(const char* fmt, ...) {
+  if (!ItemTooltipVisible()) return;
+  va_list args;
+  va_start(args, fmt);
+  DrawItemTooltipV(fmt,args);
+  va_end(args);
+}
+// Genuine unavailability is a reason, not a navigation hint.
+inline void UnavailableItemTooltip(const char* fmt, ...) {
+  if (!ItemTooltipVisible(true)) return;
+  va_list args;
+  va_start(args, fmt);
+  DrawItemTooltipV(fmt,args);
+  va_end(args);
 }
 
 inline controller::GlyphColors ShortcutGlyphColors() {

@@ -1474,7 +1474,7 @@ inline void DrawSlotContext(int index, const std::string& unavailable) {
                    .valid = true};
   }
   if (!unavailable.empty()) {
-    ui::ItemTooltip("%s\n%s", ui::Tr("Unavailable in current environment"), unavailable.c_str());
+    ui::UnavailableItemTooltip("%s\n%s", ui::Tr("Unavailable in current environment"), unavailable.c_str());
   } else {
     const char* recipes[] = {
       "Official template: one NR pass with model B and Default style. Before SR at 75% when available, otherwise Present at 50%.",
