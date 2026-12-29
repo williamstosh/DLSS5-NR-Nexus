@@ -35840,6 +35840,7 @@ inline void OnOrdinaryRenderTechnique(reshade::api::effect_runtime* runtime, res
 // The host callback is registered before the shared settings renderer is defined.
 inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime);
 inline void OnControllerOverlay(reshade::api::effect_runtime* runtime);
+inline void DrawLayerViewGui(reshade::api::effect_runtime* runtime);
 
 inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime) {
   // Loading, no techniques or globally disabled effects can skip begin.
@@ -35850,9 +35851,7 @@ inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime)
   OnControllerOverlay(runtime);
   if (runtime != nullptr && (monitor_runtime.load() == nullptr || monitor_runtime.load() == runtime)) {
     if (ui::layer_view::details_frame != ImGui::GetFrameCount()) ui::layer_view::SetDetailsWanted(false);
-    GuardHook([&] { ui::layer_view::DrawGui(runtime,
-      floating_menu_open.load(std::memory_order_relaxed) || hud_overlay_open.load(std::memory_order_relaxed),
-      profile_ui::slot_menu_bounds.position, profile_ui::slot_menu_bounds.size); });
+    GuardHook([&] { DrawLayerViewGui(runtime); });
   }
   if (floating_menu_open.load(std::memory_order_relaxed) && runtime != nullptr
       && (monitor_runtime.load() == nullptr || monitor_runtime.load() == runtime)) {
@@ -46462,6 +46461,12 @@ inline void DrawSharedMenuHost(reshade::api::effect_runtime* runtime, MenuHostSt
       ui_style_depth_worst.store(ui::style_depth - style_depth, std::memory_order_relaxed);
     }
   }
+}
+
+inline void DrawLayerViewGui(reshade::api::effect_runtime* runtime) {
+  ui::layer_view::DrawGui(runtime,
+      floating_menu_open.load(std::memory_order_relaxed) || hud_overlay_open.load(std::memory_order_relaxed),
+      profile_ui::slot_menu_bounds.position, profile_ui::slot_menu_bounds.size);
 }
 
 inline void DrawHostTransfer(MenuHostState::Surface surface) {
