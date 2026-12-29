@@ -112,6 +112,12 @@ try {
         & (Join-Path $PSScriptRoot 'presentmon/build.ps1') -OutputDirectory $taskMonitorDirectory | Out-Null
         & $taskCmake -E copy_if_different (Join-Path $PSScriptRoot 'presentmon/LICENSE-PresentMon.txt') (Join-Path $taskMonitorDirectory 'LICENSE-PresentMon.txt')
         if ($LASTEXITCODE -ne 0) { throw 'PresentMon license deployment failed.' }
+        foreach ($taskName in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'scene-database-files.txt')) {
+            $taskDestination = Join-Path $taskBuild "$Configuration/NR-Nexus/Database/$taskName"
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskDestination))
+            & $taskCmake -E copy_if_different (Join-Path $taskRoot "database/$taskName") $taskDestination
+            if ($LASTEXITCODE -ne 0) { throw "Scene Feed database deployment failed: $taskName" }
+        }
         # A clean ReShade installation searches the base directory for effects.
         & $taskCmake -E copy_if_different (Join-Path $taskRoot 'distribution/NR Nexus.fx') (Join-Path $taskBuild "$Configuration/NR Nexus.fx")
         if ($LASTEXITCODE -ne 0) { throw "NR Nexus.fx deployment failed: $LASTEXITCODE" }

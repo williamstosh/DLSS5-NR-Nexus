@@ -48,12 +48,7 @@ try {
     $prefix = 'NR-Nexus-Carrier/'
     $addon = 'renodx-dlss5.addon64'
     $paths = [ordered]@{ ($prefix + $addon) = Join-Path $build $addon }
-    foreach ($item in Get-ChildItem -LiteralPath (Join-Path $build 'NR-Nexus') -File -Recurse) {
-        if ($item.Extension -notin '.dll','.exe','.dxil','.fatbin','.onnx','.bin','.dat','.json') { continue }
-        $relative = [IO.Path]::GetRelativePath($build, $item.FullName).Replace('\','/')
-        $paths[$prefix + $relative] = $item.FullName
-    }
-    Add-BridgeRuntimeInputs $paths
+    Add-BridgeRuntimeInputs $paths -Build $build
     $nr = $prefix + 'NR-Nexus/nvngx_dlssnr.dll'
     $depot = $null
     if (!$paths.Contains($nr)) {

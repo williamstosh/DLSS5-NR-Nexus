@@ -274,12 +274,7 @@ function New-BridgePayload([string]$Directory, [string]$Build, [hashtable]$Displ
         $inputs.wgl_component = $early
         $paths[$early.dll] = Join-Path $Build "bridge/$($early.relative)"
     }
-    foreach ($item in Get-ChildItem -LiteralPath (Join-Path $Build 'NR-Nexus') -File -Recurse) {
-        if ($item.Extension -notin '.dll','.exe','.dxil','.fatbin','.onnx','.bin','.dat','.json') { continue }
-        $relative = [IO.Path]::GetRelativePath($Build, $item.FullName).Replace('\','/')
-        $paths['NR-Nexus-Carrier/' + $relative] = $item.FullName
-    }
-    Add-BridgeRuntimeInputs $paths
+    Add-BridgeRuntimeInputs $paths -Build $Build
     $runtimeKey = 'NR-Nexus-Carrier/NR-Nexus/nvngx_dlssnr.dll'
     $runtimeLock = Get-Content -LiteralPath (Join-Path $project 'host/dlssnr-runtime-lock.json') -Raw | ConvertFrom-Json
     if ($Installed) {

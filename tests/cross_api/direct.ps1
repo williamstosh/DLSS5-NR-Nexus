@@ -190,12 +190,7 @@ if ($Api -eq 'vk') {
 # source executable. No bridge add-on or Carrier is staged or launched.
 $runtime = [ordered]@{}
 $prefix = 'NR-Nexus-Carrier/'
-foreach ($item in Get-ChildItem -LiteralPath (Join-Path $build 'NR-Nexus') -File -Recurse) {
-    if ($item.Extension -notin '.dll','.exe','.dxil','.fatbin','.onnx','.bin','.dat','.json') { continue }
-    $relative = [IO.Path]::GetRelativePath($build,$item.FullName).Replace('\','/')
-    $runtime[$prefix + $relative] = $item.FullName
-}
-Add-BridgeRuntimeInputs $runtime
+Add-BridgeRuntimeInputs $runtime -Build $build
 foreach ($entry in $runtime.GetEnumerator()) { $paths[$entry.Key.Substring($prefix.Length)] = $entry.Value }
 $nr = 'NR-Nexus/nvngx_dlssnr.dll'
 if (!$paths.Contains($nr) -and $env:NR_NEXUS_NGX_RUNTIME_DIR) {

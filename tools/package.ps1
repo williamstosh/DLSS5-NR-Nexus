@@ -387,6 +387,16 @@ foreach ($taskSceneSource in 'mfg-unlocker','visage-dlss','stray-dlss','reno-mfg
     if (-not $taskSceneNotice.Length) { throw "Empty Scene Feed license text for $taskSceneSource." }
     $taskFiles["NR-Nexus/licenses/$taskSceneSource/LICENSE"] = $taskSceneNotice
 }
+# Keep the offline snapshot and its notices together in Full and Core.
+foreach ($taskName in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'scene-database-files.txt')) {
+    $taskPath = "NR-Nexus/Database/$taskName"
+    $taskDatabaseBytes = [IO.File]::ReadAllBytes((Join-Path $taskBinaryDirectory $taskPath))
+    if (!$taskDatabaseBytes.Length -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskDatabaseBytes)) -cne
+        (Get-FileHash -LiteralPath (Join-Path $taskRoot "database/$taskName")).Hash) {
+        throw "Scene Feed database differs from the source: $taskName"
+    }
+    $taskFiles[$taskPath] = $taskDatabaseBytes
+}
 $taskFiles['licenses/RenoDX/LICENSE'] = Read-PinnedFile $taskHost $taskLock.host.commit 'LICENSE'
 $taskHostNotices = foreach ($taskHeader in @(
     'src/utils/directx.hpp', 'src/utils/float16.hpp', 'src/utils/path.hpp', 'src/utils/vtable.hpp',

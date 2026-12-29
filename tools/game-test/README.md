@@ -783,7 +783,7 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 
 - 只读原生 `--measure` 记录或 `bridge_deploy.ps1` 已恢复的场次根目录。输出选用项目 `tmp/` 下的新 JSON。原生 ETL 复用 `read-vfg-etl.exe` 和 `nexus-presentmon.exe --etl`，可用 `--reader`、`--monitor` 指定版本，或提供同场 `trace.xml`、`display.npm1`。只留 `scene-feed-performance.json` 时，按保留区间重算送显间隔。Carrier 用 `--observe` 或已有 `carrier-capture/work` 关联源端观察。成对运行可传 `--other-observe`、`--other-windows`。比对沿用上节条件，条件不同或未知时仅并列观察。
 - `capture` 覆盖录制范围，原采样段保留静止和转镜标签。`first_observed` 取首条消费者使用发现或重建字段的回执，`first_direct` 取首条直接采用运动读法的回执，前后各取 `--focus-ms` 毫秒（默认 500）。两者可能来自不同视图，首条记录也可能晚于实际首次执行。学习段只统计已配对的 start 至 proven 或 lost，含静止、等待和跳过的图对。
-- 有确切边界时用 `--windows` 传入 JSON。保留报告的 `identity` 对象，增加 `windows` 数组，例如 `[{"name":"level-load","kind":"load","start":123400,"end":134500}]`。还支持 `shader_compile`、`stable`、`turn`。每段名称唯一，使用原始 QPC 左闭右开区间。重叠区间不相加。缺少边界列入 `missing_windows`，无法测量的值为 null。
+- 有确切边界时用 `--windows` 传入 JSON。将该场报告 `identity` 内的字段直接放在 JSON 根级，和 `windows` 数组同级。例如 `{"pid":123,"qpc_frequency":10000000,"session":"example","windows":[{"name":"level-load","kind":"load","start":123400,"end":134500}]}`。还支持 `shader_compile`、`stable`、`turn`。每段名称唯一，使用原始 QPC 左闭右开区间。重叠区间不相加。缺少边界列入 `missing_windows`，无法测量的值为 null。
 - `source.cadence` 统计成功的应用源提交或 Bridge 保留的源帧。`cpu_elapsed` 是 Present 调用或 Bridge 源采集至 Post 的壁钟耗时，含等待。`gpu_copy` 仅覆盖有 GPU 查询回执的 Carrier 拷贝段，含段内审核。功率为 NVML 整卡读数。DX11 相机复制按同一观察器的完整统计窗口汇总。
 - `display.hardware_content` 只统计连续硬件时间的非重复送显。仅有 OS 回执或未解决的 Present 会断开样本。`hardware_base` 仅计已知 B 帧，U 保持未知。`os_content` 单用 OS 时间，`present_to_hardware` 是提交到硬件端点的间隔。原测量时钟及失败项保留在 `performance`。
 - 毫秒分位取最近秩，同时查看样本数和最大值。每个严格超过阈值的间隔记一次卡顿。`stutter_ms` 为这些间隔总长，`excess_ms` 仅计超出阈值部分。`intervals` 列出前一端点之后至后一端点的事件及重叠阶段，`stutters_by_event` 对每个间隔内的同类事件只计一次。时间重合不能确定原因。

@@ -235,9 +235,15 @@ def candidate_links(candidate, bits, bridge_support, bridge_directory=None, offi
         PROCESSOR.parent / "dxgi.dll": carrier_host,
         PROCESSOR.parent / ADDON: candidate / ADDON,
     }
+    database = candidate / "NR-Nexus/Database"
+    listed = (ROOT / "tools/scene-database-files.txt").read_text(encoding="utf-8").splitlines()
     for path in sorted((candidate / "NR-Nexus").rglob("*")):
-        if path.suffix.lower() in {".dll", ".exe", ".dxil", ".fatbin", ".onnx", ".bin", ".dat", ".json"}:
-            files[PROCESSOR.parent / path.relative_to(candidate)] = path
+        if path.is_relative_to(database):
+            if path.relative_to(database).as_posix() not in listed:
+                continue
+        elif path.suffix.lower() not in {".dll", ".exe", ".dxil", ".fatbin", ".onnx", ".bin", ".dat", ".json"}:
+            continue
+        files[PROCESSOR.parent / path.relative_to(candidate)] = path
     if PROCESSOR.parent / "NR-Nexus/nexus-temporal.dll" not in files:
         raise FileNotFoundError("Candidate lacks the x64 Temporal backend")
     vfg = json.loads((ROOT / "host/nvidia-vfg-lock.json").read_text(encoding="utf-8-sig"))

@@ -310,12 +310,7 @@ try {
             $hostHashes['NR-Nexus-Carrier/nexus-carrier.exe'] = $wsi.files['nexus-carrier.exe']
         }
     }
-    foreach ($item in Get-ChildItem -LiteralPath (Join-Path $build 'NR-Nexus') -File -Recurse) {
-        if ($item.Extension -notin '.dll','.exe','.dxil','.fatbin','.onnx','.bin','.dat','.json') { continue }
-        $relative = [IO.Path]::GetRelativePath($build, $item.FullName).Replace('\','/')
-        $paths["NR-Nexus-Carrier/$relative"] = $item.FullName
-    }
-    Add-BridgeRuntimeInputs $paths
+    Add-BridgeRuntimeInputs $paths -Build $build
     $nr = 'NR-Nexus-Carrier/NR-Nexus/nvngx_dlssnr.dll'
     if (!$paths.Contains($nr) -and $env:NR_NEXUS_NGX_RUNTIME_DIR) {
         $paths[$nr] = Join-Path $env:NR_NEXUS_NGX_RUNTIME_DIR 'nvngx_dlssnr.dll'

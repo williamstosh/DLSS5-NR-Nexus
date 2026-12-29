@@ -14,6 +14,9 @@ import zipfile
 
 import xonotic as x
 
+sys.path.insert(0, str(x.ROOT / "tools"))
+from project_temp import project_temporary_directory
+
 
 def fake_pe(path, bits):
     header = bytearray(128)
@@ -22,6 +25,40 @@ def fake_pe(path, bits):
     struct.pack_into("<4sH", header, 80, b"PE\0\0", 0x14c if bits == 32 else 0x8664)
     struct.pack_into("<HH", header, 102, 0x20, 0x10b if bits == 32 else 0x20b)
     path.write_bytes(header)
+
+
+class RuntimeInventory(unittest.TestCase):
+    def test_database_inputs_match_native_fixture(self):
+        candidate = Path(self.enterContext(project_temporary_directory()))
+        lock = json.loads((x.ROOT / "host/nvidia-vfg-lock.json").read_text(encoding="utf-8-sig"))
+        for name in [x.ADDON, "bridge/" + x.carrier_guard.BRIDGE, "bridge/nexus-carrier.exe",
+                     "NR-Nexus/nexus-temporal.dll", "NR-Nexus/nvngx_dlssnr.dll",
+                     *("NR-Nexus/nvidia-vfg/nvvfx/libs/" + dll for dll in lock["runtime"])]:
+            (candidate / name).parent.mkdir(parents=True, exist_ok=True)
+            fake_pe(candidate / name, 64)
+        self.enterContext(patch.object(x, "host_paths", return_value=(candidate / x.ADDON,) * 2))
+        prefix = "NR-Nexus-Carrier/NR-Nexus/Database/"
+        script = """
+$ErrorActionPreference = 'Stop'
+. ./tests/cross_api/runtime.ps1
+$paths = [ordered]@{}
+Add-BridgeRuntimeInputs $paths -Build $env:TMP
+$paths.Keys | Where-Object { $_ -like 'NR-Nexus-Carrier/NR-Nexus/Database/*' }
+"""
+        expected = {"scene-feed.json", "LICENSE", "THIRD_PARTY_NOTICES.md", "sources/luma-license.md"}
+        for names in (set(), expected):
+            if names:
+                for name in names | {"local.json", "other.dll", "sources/unused.md"}:
+                    path = candidate / "NR-Nexus/Database" / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("fixture", encoding="utf-8")
+            wanted = {prefix + name for name in names}
+            links = {Path(item["relative"]).as_posix() for item in x.candidate_links(candidate, 64, True)}
+            self.assertEqual({name for name in links if name.startswith(prefix)}, wanted)
+            env = os.environ | {key: str(candidate) for key in ("TEMP", "TMP", "TMPDIR")}
+            run = subprocess.run(x.runner.PS + [script], cwd=x.ROOT, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(set(run.stdout.splitlines()), wanted)
 
 
 class Xonotic(unittest.TestCase):
