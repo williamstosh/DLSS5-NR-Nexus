@@ -47,27 +47,53 @@ struct Binding {
   bool Srv(uint32_t bound_slot, uint32_t actual_format) const noexcept {
     return slot == bound_slot && method == "shader.srv" && Fits(actual_format);
   }
+
+  void Include(const Binding& candidate) {
+    if (!candidate.Known() || candidate.score < score) return;
+    if (!Known() || candidate.score > score) {
+      *this = candidate;
+    } else if (method != candidate.method || value != candidate.value || words != candidate.words
+               || count != candidate.count || (format && candidate.format && format != candidate.format)) {
+      state = State::LEARNING;
+    } else if (!candidate.format) {
+      format = 0;
+    }
+  }
 };
 
 struct Bindings {
+  static constexpr std::array PRODUCERS{Field::COLOR, Field::MOTION, Field::DEPTH, Field::HISTORY};
   uint64_t layout = 0;
   std::string pass;
   std::array<Binding, static_cast<size_t>(Field::COLOR) + 1> fields{};
+  // A temporal pass may both read the previous history and write its
+  // successor, or convert motion from tN into a different encoding in uN.
+  std::array<Binding, PRODUCERS.size()> writes{};
   mutable bool reported = false;
   Binding& Get(Field field) noexcept { return fields[static_cast<size_t>(field)]; }
   const Binding& Get(Field field) const noexcept { return fields[static_cast<size_t>(field)]; }
+  static constexpr size_t WriteIndex(Field field) noexcept {
+    return static_cast<size_t>(std::find(PRODUCERS.begin(), PRODUCERS.end(), field) - PRODUCERS.begin());
+  }
+  Binding& GetWrite(Field field) noexcept { return writes[WriteIndex(field)]; }
+  const Binding& GetWrite(Field field) const noexcept { return writes[WriteIndex(field)]; }
+  const Binding& Output(Field field) const noexcept {
+    const auto& write = GetWrite(field);
+    return write.Known() ? write : Get(field);
+  }
 
   // A match activates the descriptor in the existing diagnostics. It does
   // not report successful capture, award a proof or change a score.
   void Observe(Api api) const noexcept {
     std::atomic_ref flag(reported);
     if (!layout || flag.load(std::memory_order_relaxed) || !Ready() || flag.exchange(true)) return;
-    for (size_t i = 0; i < fields.size(); ++i) {
-      const auto& item = fields[i];
+    const auto observe = [&](Field field, const Binding& item) {
       if (item.Known()) {
-        Lookup({api, Route::PROCESS, static_cast<Field>(i), item.format, layout, item.method.c_str()});
+        Lookup({api, Route::PROCESS, field, item.format, item.layout ? item.layout : layout, item.method.c_str()});
       }
-    }
+    };
+    for (size_t i = 0; i < fields.size(); ++i) observe(static_cast<Field>(i), fields[i]);
+    for (size_t i = 0; i < writes.size(); ++i) observe(PRODUCERS[i], writes[i]);
   }
 };
 
@@ -104,6 +130,16 @@ struct Index {
   std::array<std::shared_ptr<Bindings>, static_cast<size_t>(Api::OPENGL) + 1> named;
   std::array<std::array<uint32_t, 3>, static_cast<size_t>(Api::OPENGL) + 1> algorithms{};
 
+  // Hash namespaces and debug names can identify different fields of
+  // the same program. Only such registrations need a combined descriptor.
+  struct Combined {
+    uint32_t first, second;
+    std::shared_ptr<const Bindings> binding;
+  };
+  using Combinations = std::vector<Combined>;
+  mutable std::mutex merge_mutex;
+  mutable std::atomic<std::shared_ptr<const Combinations>> combinations{};
+
   static constexpr uint32_t Bit(Hash hash) noexcept { return 1u << static_cast<unsigned>(hash); }
 
   Bindings& Named(Api api) {
@@ -124,24 +160,57 @@ struct Index {
     return *programs[it->second];
   }
 
+  std::shared_ptr<const Bindings> At(uint32_t entry) const noexcept {
+    if (entry < programs.size()) return programs[entry];
+    const auto active = combinations.load(std::memory_order_acquire);
+    const auto pos = entry - programs.size();
+    return active && pos < active->size() ? (*active)[pos].binding : nullptr;
+  }
+
+  uint32_t Combine(uint32_t first, uint32_t second) const noexcept {
+    if (!second || first == second) return first;
+    if (!first) return second;
+    try {
+      const std::lock_guard lock(merge_mutex);
+      const auto previous = combinations.load(std::memory_order_acquire);
+      if (previous) {
+        for (size_t i = 0; i < previous->size(); ++i) {
+          const auto& pair = (*previous)[i];
+          if (pair.first == first && pair.second == second) return static_cast<uint32_t>(programs.size() + i);
+        }
+      }
+      const auto left = At(first);
+      const auto right = At(second);
+      auto merged = std::make_shared<Bindings>();
+      merged->layout = left->layout;
+      merged->pass = left->pass.empty() || left->pass == "scene-read" ? right->pass : left->pass;
+      merged->fields = left->fields;
+      merged->writes = left->writes;
+      for (size_t i = 0; i < merged->fields.size(); ++i) merged->fields[i].Include(right->fields[i]);
+      for (size_t i = 0; i < merged->writes.size(); ++i) merged->writes[i].Include(right->writes[i]);
+      auto next = previous ? std::make_shared<Combinations>(*previous) : std::make_shared<Combinations>();
+      const auto entry = static_cast<uint32_t>(programs.size() + next->size());
+      next->push_back({first, second, std::move(merged)});
+      combinations.store(std::move(next), std::memory_order_release);
+      return entry;
+    } catch (const std::bad_alloc&) {
+      return first;
+    }
+  }
+
   uint32_t Find(const Tag& tag, std::string_view bytes = {}) const noexcept {
+    uint32_t entry = 0;
+    const auto mask = algorithms[static_cast<size_t>(tag.api)][tag.Stage()];
     const auto lookup = [&](Hash algorithm, uint64_t value) {
+      if (!value || !(mask & Bit(algorithm))) return;
       const auto found = signatures.find({tag.api, tag.Stage(), algorithm, value});
-      return found == signatures.end() ? 0u : found->second;
+      if (found != signatures.end()) entry = Combine(entry, found->second);
     };
-    if (tag.digest) {
-      if (const auto entry = lookup(Hash::DIGEST64, tag.digest)) return entry;
-    }
-    if (tag.crc) {
-      if (const auto entry = lookup(Hash::CRC32, tag.crc)) return entry;
-    }
-    if (tag.fnv) {
-      if (const auto entry = lookup(Hash::FNV32, tag.fnv)) return entry;
-    }
-    if (tag.short64) {
-      if (const auto entry = lookup(Hash::SHORT64, tag.short64)) return entry;
-    }
-    if (!bytes.empty()) {
+    lookup(Hash::DIGEST64, tag.digest);
+    lookup(Hash::CRC32, tag.crc);
+    lookup(Hash::FNV32, tag.fnv);
+    lookup(Hash::SHORT64, tag.short64);
+    if ((mask & Bit(Hash::MARKERS)) && !bytes.empty()) {
       const auto it = patterns.find({tag.api, tag.Stage()});
       if (it != patterns.end()) {
         for (const auto& pattern : it->second) {
@@ -152,12 +221,12 @@ struct Index {
                          return actual == expected || (actual == '\\' && expected == '/');
                        }) != bytes.end();
               })) {
-            return pattern.entry;
+            entry = Combine(entry, pattern.entry);
           }
         }
       }
     }
-    return 0;
+    return entry;
   }
 };
 
@@ -299,7 +368,7 @@ inline std::shared_ptr<const Bindings> Read(const Tag& tag) noexcept {
   if (!Enabled()) return {};
   const auto index = current.load(std::memory_order_acquire);
   if (!index) return {};
-  const auto& result = index->programs[Resolve(tag, *index)];
+  auto result = index->At(Resolve(tag, *index));
   if (result) result->Observe(tag.api);
   return result;
 }

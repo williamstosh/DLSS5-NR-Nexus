@@ -4,6 +4,7 @@ param(
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
     [string]$OutputDirectory,
     [string]$VcVars64,
+    [string]$Catalog,
     [switch]$DevControl
 )
 $ErrorActionPreference = 'Stop'
@@ -18,7 +19,8 @@ try {
     Initialize-TestBuild $VcVars64
     $compiler = (Get-Command cl.exe -CommandType Application).Path
     $source = Join-Path $PSScriptRoot 'scene_database_tests.cpp'
-    $catalog = Join-Path $SourceRoot 'database/scene-feed.json'
+    if (!$Catalog) { $Catalog = Join-Path $SourceRoot 'database/scene-feed.json' }
+    $Catalog = (Resolve-Path -LiteralPath $Catalog).Path
     $object = Join-Path $OutputDirectory 'scene_database_tests.obj'
     $exe = Join-Path $OutputDirectory 'scene_database_tests.exe'
     Register-TestCompilerOutput $OutputDirectory -ObjectPath $object -ExecutablePath $exe

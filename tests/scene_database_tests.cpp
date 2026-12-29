@@ -17,6 +17,7 @@
 namespace {
 namespace db = renodx::addons::dlss5::scene_feed::database;
 namespace model = db::catalog;
+namespace pr = db::program;
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 
@@ -222,6 +223,71 @@ void Await(CheckReady check, const char* what) {
   }
 }
 
+void Programs(const Json& data) {
+  using enum db::Field;
+  using enum db::Api;
+  const auto table = std::make_shared<pr::Index>();
+  auto& crc = table->Add(DX11, true, pr::Hash::CRC32, 101);
+  auto& fnv = table->Add(DX11, true, pr::Hash::FNV32, 102);
+  crc.Get(MOTION) = {.state = db::State::CONFIRMED, .slot = 2, .method = "shader.srv", .score = 96, .layout = 301};
+  fnv.Get(DEPTH) = {.state = db::State::CONFIRMED, .slot = 4, .method = "shader.srv", .score = 95, .layout = 302};
+  fnv.GetWrite(MOTION) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.uav", .score = 95};
+  pr::BeginLoad();
+  const auto early = pr::Identify(DX11, true, nullptr, 0, 101, 102);
+  pr::Publish(table);
+  const auto tag = pr::Identify(DX11, true, nullptr, 0, 101, 102);
+  const auto combined = pr::Read(tag);
+  Check(combined && pr::Read(early) == combined && combined->Get(MOTION).layout == 301
+            && combined->Get(DEPTH).layout == 302 && combined->GetWrite(MOTION).Direct()
+            && pr::Read(pr::Identify(DX11, true, nullptr, 0, 101, 102)) == combined, "independent signature fields");
+  const auto single = pr::Read(pr::Identify(DX11, true, nullptr, 0, 101));
+  Check(single && single->Get(MOTION).Direct() && !single->Get(DEPTH).Known(), "other shader retains only own fields");
+  pr::Publish(nullptr);
+  Check(!pr::Read(early) && !pr::Read(tag), "unloaded combined bindings");
+  if (!std::ranges::any_of(data.at("rules"), [](const Json& row) {
+        return row.at("match").value("scope", "") == "shader";
+      })) return;  // The previous offline baseline had only reviewed full layouts.
+
+  constexpr char temporal[] = "PostProcess\\TempAA";
+  constexpr char vertex[] = "Model_Velo";
+  for (const auto route : {db::Route::NATIVE, db::Route::BRIDGE}) {
+    model::Catalog book;
+    book.Import(data, {"unlisted.exe", "", "", "unrelated name"}, route);
+    book.Restore({});
+    pr::BeginLoad();
+    const auto boot = pr::Identify(DX12, false, temporal, sizeof(temporal));
+    pr::Publish(pr::Compile(data, book, route));
+    const auto late = pr::Identify(DX12, false, temporal, sizeof(temporal));
+    const auto taa = pr::Read(boot);
+    Check(taa && taa == pr::Read(late) && taa->Get(MOTION).value == "srv.xy.height--", "late and early program names");
+    const auto vs = pr::Read(pr::Identify(DX12, false, vertex, sizeof(vertex), 0, 0, true));
+    Check(vs && vs->Get(CAMERA).Direct() && vs->Get(JITTER).words[2] == 280, "vertex-specific camera");
+    const auto read = [](db::Api api, bool cs, uint32_t code) {
+      return pr::Read(pr::Identify(api, cs, nullptr, 0, 0, code));
+    };
+    const auto resident = read(DX11, false, 0xddfad309u);
+    Check(resident && resident->Get(MOTION).Srv(4, 10) && resident->Get(MOTION).value == "srv.yz.ndc+-.current"
+              && resident->Get(DEPTH).slot == 1 && resident->Get(JITTER).Direct(), "shared RE engine slots");
+    const auto native = read(DX12, false, 0x89b84994u);
+    Check(native && native->Get(MOTION).value == "srv.xy.ndc+-.current", "separate RE bindings by API");
+    const auto dx11 = read(DX11, true, 0x37876d91);
+    const auto dx12 = read(DX12, true, 0x37876d91);
+    Check(dx11 && dx12 && dx11->Get(MOTION).value == "srv.xy.ue4"
+              && dx11->Get(CAMERA).slot == 1 && dx12->Get(CAMERA).slot == 4, "same pass, different constant registers");
+    const auto reconstruct = read(DX12, true, 0x7bfbae60);
+    Check(reconstruct && reconstruct->pass == "fsr2-reconstruct" && reconstruct->Get(RESET).words[1] == 28
+              && reconstruct->Get(MOTION).slot == 0 && reconstruct->Get(DEPTH).slot == 1,
+          "embedded reconstruction phase");
+    const auto update = read(DX12, true, 0x1bf8ea52);
+    Check(update && update->Get(HISTORY).slot == 5 && update->GetWrite(HISTORY).slot == 0
+              && update->Get(PASS).slot == 3, "history in, history out and scene out stay independent");
+    renodx::addons::dlss5::scene_feed::enabled = false;
+    Check(!pr::Read(boot) && !pr::Read(late), "discovery off");
+    renodx::addons::dlss5::scene_feed::enabled = true;
+    pr::Publish(nullptr);
+  }
+}
+
 void Host(Json data, int stage, const fs::path& directory) {
   Check(SetEnvironmentVariableW(L"LOCALAPPDATA", directory.c_str()) && SetEnvironmentVariableW(L"SteamAppId", L"242760"),
         "fixture isolated");
@@ -320,6 +386,7 @@ int wmain(int argc, wchar_t** argv) {
     if (stage == 1) {
       Evidence(data.document);
       MultiLayout(data.document);
+      Programs(data.document);
       Files(fs::current_path() / "multi" / "learned.json");
     }
     Host(data.document, stage, fs::current_path() / "local");

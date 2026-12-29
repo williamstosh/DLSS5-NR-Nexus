@@ -76,28 +76,14 @@ inline std::shared_ptr<Index> Compile(const catalog::Json& data, const catalog::
             break;  // Unsupported metadata concerns only this descriptor.
           }
         }
-        auto& binding = program->Get(locator.field);
+        const bool producer = (locator.method == "shader.uav" || locator.method == "shader.rtv")
+            && Bindings::WriteIndex(locator.field) < Bindings::PRODUCERS.size();
+        auto& binding = producer ? program->GetWrite(locator.field) : program->Get(locator.field);
         const auto& recipe = selected.recipe;
-        if (selected.score < binding.score) continue;
-        if (binding.Known() && selected.score == binding.score) {
-          if (binding.method != locator.method || binding.value != recipe.value || binding.words != recipe.words
-              || binding.count != recipe.count || (binding.format && locator.format && binding.format != locator.format)) {
-            binding.state = State::LEARNING;
-          } else if (!locator.format) {
-            binding.format = 0;
-          }
-          continue;
-        }
-        binding.state = selected.state;
-        binding.score = selected.score;
-        binding.source = selected.source;
-        binding.layout = locator.layout;
-        binding.slot = recipe.count ? recipe.words[0] : UINT32_MAX;
-        binding.format = locator.format;
-        binding.method = locator.method;
-        binding.value = recipe.value;
-        binding.count = recipe.count;
-        binding.words = recipe.words;
+        binding.Include({.state = selected.state, .slot = recipe.count ? recipe.words[0] : UINT32_MAX,
+                         .format = locator.format, .method = locator.method, .value = recipe.value,
+                         .words = recipe.words, .count = recipe.count, .score = selected.score,
+                         .source = selected.source, .layout = locator.layout});
       }
     };
     add(false);
