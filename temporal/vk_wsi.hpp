@@ -106,6 +106,7 @@ inline bool WatchCamera() noexcept {
 struct NativeWsiDevice {
   raster::Pipelines raster_pipelines;
   temporal::vulkan::DeviceDispatch dispatch;
+  PFN_vkSetDeviceLoaderData set_loader_data = nullptr;
   PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR native_capabilities = nullptr;
   bool wsi_covered = false;
   std::mutex acquire_queue_mutex;

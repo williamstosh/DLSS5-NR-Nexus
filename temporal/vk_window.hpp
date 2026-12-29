@@ -1443,12 +1443,13 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
               GetProcAddress(window->module->image, "NexusTemporalSetFfxOutputLimitVk"));
           if (window->module->set_physical_diagnostic_vk) {
             const auto diagnostic_hwnd = SurfaceHwnd(device->instance, info->surface);
-            window->final_diagnostic = ui::layer_view::AttachFinalVk(*device, *swapchain, diagnostic_hwnd);
+            window->final_diagnostic = ui::layer_view::AttachFinalVk(*device, *swapchain, diagnostic_hwnd,
+                owner ? owner->set_loader_data : nullptr);
 #if defined(NR_NEXUS_DEV_CONTROL)
             if (window->final_diagnostic) {
-              Log(reshade::log::level::info, std::format("Layer View physical Vulkan registered chain={} HWND={} device={}",
+              Log(reshade::log::level::info, std::format("Layer View physical Vulkan registered chain={} HWND={} device={} loader_data={}",
                   reinterpret_cast<uintptr_t>(*swapchain), reinterpret_cast<uintptr_t>(diagnostic_hwnd),
-                  reinterpret_cast<uintptr_t>(device->device)));
+                  reinterpret_cast<uintptr_t>(device->device), owner && owner->set_loader_data));
             }
 #endif
             if (window->final_diagnostic) {

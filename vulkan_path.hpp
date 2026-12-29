@@ -929,6 +929,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   }
   const auto& creation = (pending.native != nullptr ? *pending.native : unadjusted);
   auto owner = std::make_shared<NativeWsiDevice>();
+  owner->set_loader_data = set_loader_data;
   owner->separate_depth_layouts = temporal_backend::vulkan::SeparateDepthLayouts(original);
   owner->dispatch.instance = instance;
   owner->dispatch.physical = physical;

@@ -2,6 +2,7 @@
 #pragma once
 #include "layer_view_final_state.hpp"
 #include "../temporal_vulkan_api.hpp"
+#include <vulkan/vk_layer.h>
 #include <embed/vk_layer_final_vert.h>
 #include <embed/vk_layer_final_frag.h>
 #include <cstring>
@@ -14,7 +15,8 @@ namespace native_vk = temporal_backend::vulkan;
 // own final composition. The same fence retires the actual preview read.
 class FinalOutputVk {
  public:
-  FinalOutputVk(const native_vk::Device& device, HWND window) : device_(device), window_(window) {
+  FinalOutputVk(const native_vk::Device& device, HWND window, PFN_vkSetDeviceLoaderData set_loader_data)
+      : device_(device), window_(window), set_loader_data_(set_loader_data) {
     if (window_) AttachFinalVkWindow(window_);
   }
   ~FinalOutputVk() {
@@ -143,6 +145,11 @@ class FinalOutputVk {
     const VkCommandBufferAllocateInfo commands{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = command_pool_, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     if (Call<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(device, &commands, &commands_) != VK_SUCCESS) return false;
+    // This down-chain allocation does not necessarily pass through the
+    // loader trampoline. Reuse the actual DeviceCreate loader callback,
+    // like the existing private depth-seal command path, so capture layers
+    // see the command buffer on its true device dispatch table.
+    if (set_loader_data_ && set_loader_data_(device, commands_) != VK_SUCCESS) return false;
     const VkDescriptorSetLayoutBinding binding{.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT};
     const VkDescriptorSetLayoutCreateInfo descriptors{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -230,6 +237,7 @@ class FinalOutputVk {
 
   native_vk::Device device_;
   HWND window_;
+  PFN_vkSetDeviceLoaderData set_loader_data_ = nullptr;
   VkFormat format_ = VK_FORMAT_UNDEFINED;
   VkRenderPass render_pass_ = VK_NULL_HANDLE;
   VkPipeline pipeline_ = VK_NULL_HANDLE;
@@ -244,12 +252,13 @@ class FinalOutputVk {
 inline std::mutex final_vk_mutex;
 inline std::unordered_map<VkSwapchainKHR, std::weak_ptr<FinalOutputVk>> final_vk_writers;
 
-inline std::shared_ptr<FinalOutputVk> AttachFinalVk(const native_vk::Device& device, VkSwapchainKHR chain, HWND window) noexcept {
+inline std::shared_ptr<FinalOutputVk> AttachFinalVk(const native_vk::Device& device, VkSwapchainKHR chain, HWND window,
+                                                    PFN_vkSetDeviceLoaderData set_loader_data) noexcept {
   try {
     if (!chain) return {};
     // The lower SDK create may precede the host's window association. Keep
     // the actual native chain even when its HWND is not yet known.
-    auto writer = std::make_shared<FinalOutputVk>(device, window);
+    auto writer = std::make_shared<FinalOutputVk>(device, window, set_loader_data);
     std::lock_guard lock(final_vk_mutex);
     final_vk_writers[chain] = writer;
     return writer;
