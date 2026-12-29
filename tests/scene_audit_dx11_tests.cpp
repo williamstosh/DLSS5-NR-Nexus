@@ -16,6 +16,7 @@
 
 #include "../temporal/scene_audit_dx11.hpp"
 #include "../temporal/scene_graph_dx11.hpp"
+#include "dx11_scene_test_gpu.hpp"
 #include "scene_ue4_fixture.hpp"
 
 namespace {
@@ -517,7 +518,15 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
     row[96] = row[97] = row[128];
   }
   ComPtr<ID3D11DeviceContext> wrong_context;
-  Check(SUCCEEDED(device->CreateDeferredContext(0, &wrong_context)), "independent deferred context");
+  ComPtr<ID3D11Device> other_device;
+  if (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) {
+    // Such a device cannot create deferred contexts. A different immediate
+    // device still proves the actual receipt identity is not interchangeable.
+    Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                      D3D11_SDK_VERSION, &other_device, nullptr, &wrong_context)), "independent context");
+  } else {
+    Check(SUCCEEDED(device->CreateDeferredContext(0, &wrong_context)), "independent deferred context");
+  }
   D3D11_QUERY_DESC stats_desc{D3D11_QUERY_PIPELINE_STATISTICS, 0};
   ComPtr<ID3D11Query> stats;
   Check(SUCCEEDED(device->CreateQuery(&stats_desc, &stats)), "compute statistics");
@@ -761,11 +770,11 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
 
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
-  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_DEBUG,
-                                    nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)), "debug WARP");
+  const bool hardware = dx11_scene_test::CreateDevice(argc, argv, D3D11_CREATE_DEVICE_DEBUG, &device, &context);
+  const bool single = (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) != 0;
   ComPtr<ID3D11InfoQueue> queue;
   Check(SUCCEEDED(device.As(&queue)), "debug queue");
   CheckConvention();
@@ -788,7 +797,8 @@ int main() try {
 #else
   constexpr int DEV = 0;
 #endif
-  std::cout << "PASS scene-audit-dx11 dev=" << DEV << " warp=1 proven=1 sparse=1 uv=1 depth=1 gap=1 state=1\n";
+  std::cout << "PASS scene-audit-dx11 dev=" << DEV << " warp=" << (!hardware) << " single=" << single
+            << " proven=1 sparse=1 uv=1 depth=1 gap=1 state=1\n";
   return 0;
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';

@@ -20,6 +20,7 @@
 #include <embed/scene_audit_motion.h>
 #include <embed/scene_depth_ms.h>
 
+#include "../dx11_context_state.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 #include "scene_camera_dx11.hpp"
 #include "scene_depth_dx11.hpp"
@@ -143,7 +144,7 @@ class MotionAudit {
       D3D_FEATURE_LEVEL selected{};
       D3D11_BUFFER_DESC desc{.ByteWidth = sizeof(Constants), .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
       if (level < D3D_FEATURE_LEVEL_11_0 || FAILED(device.As(&native))
-          || FAILED(native->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device),
+          || FAILED(native->CreateDeviceContextState(dx11_context_state::Flags(device.Get()), &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device),
                                                      &selected, state.ReleaseAndGetAddressOf()))
           || FAILED(device->CreateBuffer(&desc, nullptr, constants.ReleaseAndGetAddressOf()))) return false;
     }

@@ -24,6 +24,7 @@
 #include <nvsdk_ngx.h>
 
 #include "../brand.h"
+#include "../dx11_context_state.hpp"
 #include "../direct_call.hpp"
 #include "../fg_frame.hpp"
 #include "../ngx_serial.hpp"
@@ -488,7 +489,7 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       ComPtr<ID3D11Fence> fence;
       const auto level = device->GetFeatureLevel();
       if (FAILED(device.As(&device5)) || FAILED(context->QueryInterface(IID_PPV_ARGS(&immediate)))
-          || FAILED(device5->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION,
+          || FAILED(device5->CreateDeviceContextState(dx11_context_state::Flags(device.Get()), &level, 1, D3D11_SDK_VERSION,
                                                       __uuidof(ID3D11Device), nullptr, &state))
           || FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return DispatchResult::BYPASS;
       std::unique_lock lock(registry.mutex);

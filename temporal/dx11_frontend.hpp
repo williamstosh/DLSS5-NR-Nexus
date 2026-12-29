@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "../dx11_context_state.hpp"
 #include "../temporal_dxgi_native.hpp"
 #include "../temporal_fg_api.hpp"
 #include "display_cadence_dxgi.hpp"
@@ -655,7 +656,7 @@ class Frontend final : public IDXGISwapChain4 {
     }
     const auto feature_level = device11->GetFeatureLevel();
     D3D_FEATURE_LEVEL selected_level{};
-    if (FAILED(initialization = device11->CreateDeviceContextState(0, &feature_level, 1, D3D11_SDK_VERSION,
+    if (FAILED(initialization = device11->CreateDeviceContextState(dx11_context_state::Flags(device11.Get()), &feature_level, 1, D3D11_SDK_VERSION,
                                                                    __uuidof(ID3D11Device), &selected_level, &own_context))) return;
     constexpr char shader[] =
         "Texture2D<float4> Color:register(t0);SamplerState ClampSampler:register(s0);"

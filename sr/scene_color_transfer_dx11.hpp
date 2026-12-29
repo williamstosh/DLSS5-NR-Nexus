@@ -5,6 +5,7 @@
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+#include "../dx11_context_state.hpp"
 
 namespace renodx::addons::dlss5::sr::scene_dx11::internal {
 using Microsoft::WRL::ComPtr;
@@ -25,7 +26,7 @@ struct SceneColorTransfer {
       context->GetDevice(&base);
       if (FAILED(base.As(&device))) return false;
       const auto level = device->GetFeatureLevel();
-      if (!state && FAILED(device->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION,
+      if (!state && FAILED(device->CreateDeviceContextState(dx11_context_state::Flags(base.Get()), &level, 1, D3D11_SDK_VERSION,
                                                            __uuidof(ID3D11Device), nullptr, &state))) return false;
       static constexpr char SHADER[] = R"hlsl(
 Texture2D<float4> image : register(t0);

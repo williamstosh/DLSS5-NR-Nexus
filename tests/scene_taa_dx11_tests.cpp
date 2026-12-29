@@ -444,6 +444,9 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   }
   CheckDepthSnapshots(context, staging.Get());
   for (bool clear_in_list : {false, true}) {
+    // D3D11 forbids deferred contexts on a single-threaded device; the
+    // ordinary fixture still covers actual deferred command lists.
+    if (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) break;
     // Replay the same native command list twice. Before either execution
     // the immediate DSV is empty, as it is afterwards in the clear case.
     feed::Reset(context);
@@ -2338,7 +2341,13 @@ void main(uint3 tid : SV_DispatchThreadID) {
         "a missing target and an unbound SDK intermediate cannot claim the displayed scene");
   scene::ObserveUpstream(immediate.Get(), sr::Source::NATIVE, resources.inputs[1].Get());
   ComPtr<ID3D11DeviceContext> other;
-  Check(SUCCEEDED(device->CreateDeferredContext(0, &other)), "other context");
+  ComPtr<ID3D11Device> other_device;
+  if (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) {
+    Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                      D3D11_SDK_VERSION, &other_device, nullptr, &other)), "other immediate context");
+  } else {
+    Check(SUCCEEDED(device->CreateDeferredContext(0, &other)), "other context");
+  }
   scene::ObserveUpstream(other.Get(), sr::Source::FFX, resources.inputs[0].Get());
   observe(true);
   Check(calls == 27 && reset, "a passive SDK tag, unrelated output, context and own calls cannot block TAA");

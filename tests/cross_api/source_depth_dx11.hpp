@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "../../dx11_context_state.hpp"
 #include "source_depth.hpp"
 
 namespace nr::test::source {
@@ -27,8 +28,7 @@ class Dx11DepthScene : public DepthScene {
     Microsoft::WRL::ComPtr<ID3D11Device1> owner;
     CheckHr(device->QueryInterface(IID_PPV_ARGS(&owner)), "context state requires D3D11.1");
     const auto level = device->GetFeatureLevel();
-    const auto flags = device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED
-                           ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED : 0;
+    const auto flags = renodx::addons::dlss5::dx11_context_state::Flags(device);
     CheckHr(owner->CreateDeviceContextState(flags, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device),
                                             nullptr, &clean_), "CreateDeviceContextState(depth)");
   }

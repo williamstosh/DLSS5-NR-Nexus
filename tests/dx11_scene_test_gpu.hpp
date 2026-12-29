@@ -15,8 +15,19 @@ namespace dx11_scene_test {
 // NVIDIA hardware adapter. Report the adapter belonging to the created device.
 inline bool CreateDevice(int argc, char** argv, UINT flags, ID3D11Device** device, ID3D11DeviceContext** context) {
   using Microsoft::WRL::ComPtr;
-  const bool hardware = argc == 2 && std::string_view(argv[1]) == "--hardware";
-  if (argc != 1 && !hardware) throw std::runtime_error("Usage: fixture [--hardware]");
+  bool hardware = false;
+  bool single_threaded = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--hardware" && !hardware) {
+      hardware = true;
+    } else if (arg == "--single-threaded" && !single_threaded) {
+      single_threaded = true;
+      flags |= D3D11_CREATE_DEVICE_SINGLETHREADED;
+    } else {
+      throw std::runtime_error("Usage: fixture [--hardware] [--single-threaded]");
+    }
+  }
 
   ComPtr<IDXGIAdapter1> adapter;
   if (hardware) {
