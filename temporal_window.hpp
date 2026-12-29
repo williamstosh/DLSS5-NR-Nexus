@@ -6232,6 +6232,16 @@ struct DxgiMfgCreation {
   const CarrierOutputRebind* rebind = nullptr;
 };
 
+inline void ConfigureNativePhysicalDiagnostics() noexcept {
+  temporal_backend::native_physical_diagnostic_install.store(+[](IDXGISwapChain* chain) noexcept {
+    try { return fg::xefg::internal::InstallSourcePresent(chain, fg::xefg::internal::SourcePresentTarget::SYSTEM_DXGI); }
+    catch (...) { return false; }
+  }, std::memory_order_release);
+  temporal_backend::native_physical_diagnostic_draw.store(&ui::layer_view::DrawNativePhysical, std::memory_order_release);
+  temporal_backend::native_physical_diagnostic_observer.store(&ui::layer_view::NATIVE_PHYSICAL_DX12_OBSERVER,
+                                                             std::memory_order_release);
+}
+
 class NexusStreamlineSession final : public temporal_backend::standalone_xefg::streamline::Session,
                                      public std::enable_shared_from_this<NexusStreamlineSession>,
                                      public ngx_serial::Dx12CoreLease::Streamline {
@@ -6448,7 +6458,17 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
           (void)mapped;
 #endif
           return value;
-        } : nullptr);
+        } : nullptr, +[](void* context, IDXGISwapChain* chain, IUnknown* queue) noexcept {
+          Microsoft::WRL::ComPtr<IDXGISwapChain4> native;
+          Microsoft::WRL::ComPtr<ID3D12CommandQueue> physical_queue;
+          if (chain && queue && SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&native)))
+              && SUCCEEDED(queue->QueryInterface(IID_PPV_ARGS(&physical_queue)))) {
+            if (const auto observer = temporal_backend::native_physical_diagnostic_observer.load(std::memory_order_acquire)) {
+              auto* output = static_cast<std::shared_ptr<void>*>(context);
+              *output = observer->attach(native.Get(), physical_queue.Get());
+            }
+          }
+        }, &physical_diagnostic_);
         sl::PFun_LogMessageCallback* report = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
         report = +[](sl::LogType level, const char* message) {
@@ -6562,6 +6582,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
 #endif
     // Retaining NGX for a live game feature must not reserve the retired
     // window's input hook. A later writer may use a different presenter.
+    physical_diagnostic_.reset();
     host.DetachOutput();
     // On a physical D3D12 game device the host may span many swapchains.
     // Its raw-device lease cannot keep the ReShade device wrapper alive.
@@ -6699,6 +6720,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
   // The queue exposes the physical device even when NGX was initialized
   // on a ReShade interface. Retain the original face across Recreate.
   ID3D12Device* physical_device_ = nullptr;
+  std::shared_ptr<void> physical_diagnostic_;
   bool attached_ = false, deferred_reuse_ = false;
   bridge::StreamlineOutput carrier_output_;
   bool can_reopen_ = true, reserved_for_carrier_ = false;
@@ -6762,6 +6784,7 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
   *output = nullptr;
   try {
     if (!fg::PinRuntimeCallback()) return WindowResult::FAILED;
+    ConfigureNativePhysicalDiagnostics();
     std::shared_ptr<standalone_xefg::Runtime> xefg;
     const bool tensor = standalone_xefg_tensor_core.load(std::memory_order_relaxed);
     DxgiMfgCreation creation;
@@ -6899,6 +6922,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
   if (dx11 && fg::xefg::HasExternalReceiver(window->window)) return WindowResult::EXTERNAL_PENDING;
   if (fg::xefg::OwnsStream()) return WindowResult::INVALID_INPUT;
   try {
+    ConfigureNativePhysicalDiagnostics();
     const auto frame_generation_path = std::filesystem::path(window->library_path).lexically_normal().make_preferred();
     const auto latency_path = frame_generation_path.parent_path() / INDEPENDENT_XELL_DX12_DLL;
     if (!RetryStandaloneXeFGRetirements()) return WindowResult::FAILED;
@@ -8118,6 +8142,8 @@ inline void OnTemporalHostUnload() {
     temporal_callbacks_active.store(false, std::memory_order_release);
     present_fx::tail_registered.store(false, std::memory_order_release);
   }
+  temporal_backend::native_physical_diagnostic_draw.store(nullptr, std::memory_order_release);
+  temporal_backend::native_physical_diagnostic_install.store(nullptr, std::memory_order_release);
   temporal_dxgi::UninstallFactoryCallbacks();
   fg::xefg::ConfigureSourceTemporalFeed(nullptr, nullptr);
   temporal_backend::opti_ffx::Stop();

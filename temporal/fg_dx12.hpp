@@ -1122,6 +1122,11 @@ extern "C" __declspec(dllexport) void NexusTemporalSetPhysicalDiagnosticObserver
   renodx::addons::dlss5::temporal_backend::physical_diagnostic_observer.store(observer, std::memory_order_release);
 }
 
+extern "C" __declspec(dllexport) void NexusTemporalSetNativePhysicalDiagnosticObserverDx12(
+    const renodx::addons::dlss5::temporal_backend::NativePhysicalDiagnosticObserverDx12* observer) noexcept {
+  renodx::addons::dlss5::temporal_backend::native_physical_diagnostic_observer.store(observer, std::memory_order_release);
+}
+
 extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalPrepareWindowDx12(
     void* context, const renodx::addons::dlss5::temporal_backend::WindowFrameDx12* frame,
     renodx::addons::dlss5::temporal_backend::WindowReceiptDx12* receipt) noexcept {

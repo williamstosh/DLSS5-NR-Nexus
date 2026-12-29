@@ -42,6 +42,7 @@
 #include "output_framerate.hpp"
 #include "submission_tracker.hpp"
 #include "temporal_dxgi_native.hpp"
+#include "temporal/present_diagnostic_overlay.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "nr_edit_fg_observation.hpp"
 #endif
@@ -2140,6 +2141,23 @@ struct SourcePresentSlot {
 inline std::array<SourcePresentSlot, 4> source_present_slots;
 inline std::atomic<uint64_t> next_stock_host_turn{1};
 
+// Only a real SDK physical output registered by its owner draws here. A
+// nested Present/Present1 on that same output must not draw twice.
+struct PhysicalDiagnosticPresent {
+  inline static thread_local bool drawing = false;
+  bool active = false;
+  PhysicalDiagnosticPresent(IDXGISwapChain* chain, UINT flags) noexcept {
+    if (drawing || (flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_SEQUENCE))) return;
+    if (const auto draw = temporal_backend::native_physical_diagnostic_draw.load(std::memory_order_acquire)) {
+      const auto error = GetLastError();
+      active = draw(chain);
+      drawing = active;
+      SetLastError(error);
+    }
+  }
+  ~PhysicalDiagnosticPresent() { if (active) drawing = false; }
+};
+
 template <size_t Index>
 struct SourcePresentHooks {
   static HRESULT STDMETHODCALLTYPE Present(IDXGISwapChain* swapchain, UINT interval, UINT flags) {
@@ -2161,6 +2179,7 @@ struct SourcePresentHooks {
       present.stock_host_turn = next_stock_host_turn.fetch_add(1, std::memory_order_relaxed);
     }
     present.FeedTemporal(flags);
+    const PhysicalDiagnosticPresent diagnostic(swapchain, flags);
     const auto status = reinterpret_cast<PresentFn>(source_present_slots[Index].real[0])(swapchain, interval, flags);
     present.Finish(status);
     if (attempt) {
@@ -2195,6 +2214,7 @@ struct SourcePresentHooks {
       present.stock_host_turn = next_stock_host_turn.fetch_add(1, std::memory_order_relaxed);
     }
     present.FeedTemporal(flags, parameters);
+    const PhysicalDiagnosticPresent diagnostic(swapchain, flags);
     const auto status = reinterpret_cast<Present1Fn>(source_present_slots[Index].real[1])(swapchain, interval, flags, parameters);
     present.Finish(status);
     if (attempt) {

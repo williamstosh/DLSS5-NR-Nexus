@@ -34,4 +34,18 @@ struct PhysicalDiagnosticObserverDx12 {
 using SetPhysicalDiagnosticObserverDx12 = void (*)(const PhysicalDiagnosticObserverDx12*) noexcept;
 inline std::atomic<const PhysicalDiagnosticObserverDx12*> physical_diagnostic_observer{nullptr};
 
+// Private SDK outputs that must retain their original COM identity. Registration
+// lives for the actual writer's lifetime; the existing native DXGI hook draws it.
+struct NativePhysicalDiagnosticObserverDx12 {
+  std::shared_ptr<void> (*attach)(IDXGISwapChain4*, ID3D12CommandQueue*) noexcept;
+  void (*color)(HWND, DXGI_COLOR_SPACE_TYPE) noexcept;
+  void (*resize)(HWND) noexcept;
+};
+using SetNativePhysicalDiagnosticObserverDx12 = void (*)(const NativePhysicalDiagnosticObserverDx12*) noexcept;
+inline std::atomic<const NativePhysicalDiagnosticObserverDx12*> native_physical_diagnostic_observer{nullptr};
+using NativePhysicalDiagnosticInstall = bool (*)(IDXGISwapChain*) noexcept;
+using NativePhysicalDiagnosticDraw = bool (*)(IDXGISwapChain*) noexcept;
+inline std::atomic<NativePhysicalDiagnosticInstall> native_physical_diagnostic_install{nullptr};
+inline std::atomic<NativePhysicalDiagnosticDraw> native_physical_diagnostic_draw{nullptr};
+
 }  // namespace renodx::addons::dlss5::temporal_backend

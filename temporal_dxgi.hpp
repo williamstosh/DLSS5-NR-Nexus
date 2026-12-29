@@ -170,17 +170,27 @@ inline thread_local bool internal_creation = false;
 inline thread_local IDXGIOutput* internal_restrict_output = nullptr;
 using PhysicalQueue = IUnknown* (*)(IUnknown*) noexcept;
 inline thread_local PhysicalQueue internal_queue = nullptr;
+using PhysicalCreated = void (*)(void*, IDXGISwapChain*, IUnknown*) noexcept;
+inline thread_local PhysicalCreated internal_created = nullptr;
+inline thread_local void* internal_created_context = nullptr;
 struct InternalCreationScope {
   bool previous_creation = internal_creation;
   IDXGIOutput* previous_output = internal_restrict_output;
   PhysicalQueue previous_queue = internal_queue;
-  explicit InternalCreationScope(IDXGIOutput* restrict_output = nullptr, PhysicalQueue physical_queue = nullptr) {
+  PhysicalCreated previous_created = internal_created;
+  void* previous_created_context = internal_created_context;
+  explicit InternalCreationScope(IDXGIOutput* restrict_output = nullptr, PhysicalQueue physical_queue = nullptr,
+                                 PhysicalCreated created = nullptr, void* created_context = nullptr) {
     internal_queue = physical_queue;
+    internal_created = created;
+    internal_created_context = created_context;
     internal_creation = true;
     internal_restrict_output = restrict_output;
   }
   ~InternalCreationScope() {
     internal_queue = previous_queue;
+    internal_created = previous_created;
+    internal_created_context = previous_created_context;
     internal_restrict_output = previous_output;
     internal_creation = previous_creation;
   }
@@ -197,8 +207,12 @@ inline HRESULT STDMETHODCALLTYPE FactoryCreateHwndHook(IDXGIFactory2* factory, I
   const void* origin = _ReturnAddress();
   if (internal_creation) {
     if (internal_queue) device = internal_queue(device);
-    return factory_state.create_hwnd(factory, device, window, description, fullscreen,
+    const auto result = factory_state.create_hwnd(factory, device, window, description, fullscreen,
                                      (restrict_output != nullptr ? restrict_output : internal_restrict_output), output);
+    if (SUCCEEDED(result) && internal_created && output && *output) {
+      internal_created(internal_created_context, *output, device);
+    }
+    return result;
   }
   std::shared_lock lock(factory_state.mutex);
   InternalCreationScope creation(restrict_output);
@@ -227,7 +241,11 @@ inline HRESULT STDMETHODCALLTYPE FactoryCreateHook(IDXGIFactory* factory, IUnkno
   const void* origin = _ReturnAddress();
   if (internal_creation) {
     if (internal_queue) device = internal_queue(device);
-    return factory_state.create(factory, device, description, output);
+    const auto result = factory_state.create(factory, device, description, output);
+    if (SUCCEEDED(result) && internal_created && output && *output) {
+      internal_created(internal_created_context, *output, device);
+    }
+    return result;
   }
   std::shared_lock lock(factory_state.mutex);
   InternalCreationScope creation;
@@ -478,10 +496,14 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       hdr_metadata_type = DXGI_HDR_METADATA_TYPE_NONE;
     }
     const auto space = (hdr ? hdr_target.color_space : source);
-    if (xefg_output_change.set_color_space != nullptr) {
-      return xefg_output_change.set_color_space(window_owner, space);
+    const auto result = (xefg_output_change.set_color_space != nullptr
+        ? xefg_output_change.set_color_space(window_owner, space) : swapchain->SetColorSpace1(space));
+    if (SUCCEEDED(result)) {
+      if (const auto observer = backend::native_physical_diagnostic_observer.load(std::memory_order_acquire)) {
+        observer->color(video_window, space);
+      }
     }
-    const auto result = swapchain->SetColorSpace1(space);
+    if (xefg_output_change.set_color_space != nullptr) return result;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (native_sl_hdr_transport && backend::xefg_stage_timing::Enabled()) {
       TraceLoggingWrite(backend::xefg_stage_timing::Provider(), "NativeStreamlineInnerColorSpace", TraceLoggingLevel(5),
@@ -2088,6 +2110,9 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     if (const auto result = BeginWindowChange(true); FAILED(result)) return result;
     const auto physical_format = (next_hdr ? next_hdr_target.format
                                       : nvidia_vfg_output && !video ? requested_format : PresentationFormat(requested_format));
+    if (const auto observer = backend::native_physical_diagnostic_observer.load(std::memory_order_acquire)) {
+      observer->resize(video_window);
+    }
     const auto result = (xefg_resize_buffers.resize != nullptr
         ? xefg_resize_buffers.resize(window_owner, count, output.width, output.height, physical_format, flags)
         : swapchain->ResizeBuffers(count, output.width, output.height, physical_format, flags));

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <mutex>
+#include <vector>
 
 namespace renodx::addons::dlss5::ui::layer_view {
 namespace final_gpu = temporal_backend::fg_ui_composition;
@@ -284,6 +285,91 @@ inline constexpr temporal_backend::PhysicalDiagnosticObserverDx12 PHYSICAL_DX12_
       auto* output = static_cast<PhysicalFinalOutputDx12*>(context);
       output->Drain();
       delete output;
+    }};
+
+// Keep the actual native chain, not an SDK proxy. The SDK owner holds the
+// registration and releases it before switching to another physical writer.
+struct NativePhysicalOutputDx12 {
+  HWND window;
+  IDXGISwapChain* identity;
+  std::atomic<DXGI_COLOR_SPACE_TYPE> space;
+  PhysicalFinalOutputDx12 output;
+
+  NativePhysicalOutputDx12(HWND window, IDXGISwapChain* identity, IDXGISwapChain4* chain,
+                           ID3D12CommandQueue* queue, DXGI_COLOR_SPACE_TYPE color,
+                           temporal_backend::PresentDiagnosticOverlay overlay)
+      : window(window), identity(identity), space(color), output(chain, queue, std::move(overlay)) {}
+  ~NativePhysicalOutputDx12() { output.Drain(); }
+};
+
+inline std::mutex native_final_mutex;
+inline std::unordered_map<IDXGISwapChain*, std::weak_ptr<NativePhysicalOutputDx12>> native_final_outputs;
+inline bool DrawNativePhysical(IDXGISwapChain* chain) noexcept {
+  try {
+    std::shared_ptr<NativePhysicalOutputDx12> writer;
+    {
+      std::lock_guard lock(native_final_mutex);
+      if (const auto it = native_final_outputs.find(chain); it != native_final_outputs.end()) {
+        writer = it->second.lock();
+        if (!writer) native_final_outputs.erase(it);
+      }
+    }
+    if (!writer) return false;
+    writer->output.Draw(writer->space.load(std::memory_order_relaxed));
+    return true;
+  } catch (...) { return false; }
+}
+
+inline constexpr temporal_backend::NativePhysicalDiagnosticObserverDx12 NATIVE_PHYSICAL_DX12_OBSERVER{
+    .attach = +[](IDXGISwapChain4* chain, ID3D12CommandQueue* queue) noexcept -> std::shared_ptr<void> {
+      try {
+        HWND window = nullptr;
+        ComPtr<IDXGISwapChain> identity;
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        if (!chain || !queue || FAILED(chain->GetHwnd(&window)) || !window
+            || FAILED(chain->QueryInterface(IID_PPV_ARGS(&identity))) || FAILED(chain->GetDesc1(&desc))) return {};
+        const auto install = temporal_backend::native_physical_diagnostic_install.load(std::memory_order_acquire);
+        if (!install || !install(identity.Get())) return {};
+        auto overlay = FinalOutputDx12::Create(chain);
+        if (!overlay.context) return {};
+        // The default DXGI interpretation is scRGB for FP16; R10 alone is
+        // not PQ. The real frontend updates the color on successful changes.
+        const auto color = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+            ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        auto writer = std::make_shared<NativePhysicalOutputDx12>(window, identity.Get(), chain, queue,
+                                                                  color, std::move(overlay));
+        std::lock_guard lock(native_final_mutex);
+        native_final_outputs[identity.Get()] = writer;
+        return writer;
+      } catch (...) { return {}; }
+    },
+    .color = +[](HWND window, DXGI_COLOR_SPACE_TYPE space) noexcept {
+      std::lock_guard lock(native_final_mutex);
+      for (auto it = native_final_outputs.begin(); it != native_final_outputs.end();) {
+        if (const auto writer = it->second.lock()) {
+          if (writer->window == window) writer->space.store(space, std::memory_order_relaxed);
+          ++it;
+        } else {
+          it = native_final_outputs.erase(it);
+        }
+      }
+    },
+    .resize = +[](HWND window) noexcept {
+      try {
+        std::vector<std::shared_ptr<NativePhysicalOutputDx12>> writers;
+        {
+          std::lock_guard lock(native_final_mutex);
+          for (auto it = native_final_outputs.begin(); it != native_final_outputs.end();) {
+            if (auto writer = it->second.lock()) {
+              if (writer->window == window) writers.push_back(std::move(writer));
+              ++it;
+            } else {
+              it = native_final_outputs.erase(it);
+            }
+          }
+        }
+        for (auto& writer : writers) writer->output.Drain();
+      } catch (...) {}
     }};
 
 }  // namespace renodx::addons::dlss5::ui::layer_view
