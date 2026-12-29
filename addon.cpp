@@ -24,7 +24,6 @@
 #include "bridge/host_shutdown.hpp"
 #include "lastgasp.hpp"
 #include "output_framerate.hpp"
-#include "temporal/scene_motion_config.hpp"
 
 namespace {
 namespace nr = renodx::addons::dlss5;

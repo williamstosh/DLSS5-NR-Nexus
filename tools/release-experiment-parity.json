@@ -251,6 +251,7 @@
         ["temporal/scene_motion_reading.hpp", "DescribeHypothesis(screen, reading, sizeof(reading))"],
         ["temporal/scene_motion_config.hpp", "configuration::Set(nullptr, SECTION, KEY, static_cast<const char*>(value.text));"],
         ["addon.cpp", "nr::scene_feed::motion_config.Load();"],
+        ["dlssnr.hpp", "scene_feed::motion_config.Commit();"],
         ["bridge/carrier.cpp", "feed::exchange_motion_reading = std::bit_cast<feed::ExchangeMotionReading>"],
         ["sr/runtime_dx12.hpp", ".pass = offer.shape, .local_pass = pass,"],
         ["bridge/scene_camera_vs.hpp", "if (owners.Alone()) return owners.Has(id);"],

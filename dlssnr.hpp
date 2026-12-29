@@ -207,6 +207,7 @@
 #include "temporal_guides.hpp"
 #include "bridge/scene_reprojection.hpp"
 #include "scene_feed.hpp"
+#include "temporal/scene_motion_config.hpp"
 #include "temporal/scene_layer_policy_dx11.hpp"
 #include "third_party/mfg-unlocker/source/native/scene_feed/layer_probe.h"
 #include "temporal/scene_layer_policy_dx12.hpp"
@@ -46949,6 +46950,7 @@ inline void OnUpdatePresent(reshade::api::effect_runtime* runtime) {
     const std::unique_lock lock(overlay_listener_mutex);
     if (!live_effect_runtimes.empty() && runtime != live_effect_runtimes.front()) return;
   }
+  scene_feed::motion_config.Commit();
   if (bridge::IsCarrierProcess()) {
     static std::atomic<bool> editing{false};
     const auto source = bridge::ReadSourceIdentity();
