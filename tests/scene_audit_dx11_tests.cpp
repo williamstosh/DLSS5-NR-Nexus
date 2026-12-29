@@ -823,7 +823,7 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
             && Sample<float>(context, out.depth.Get(), 100, 32) == .75f,
         "new generation discards old votes and decodes unknown Z with the upstream default");
   if (encoded) {
-    for (UINT i = 0; i < policy::kRejectAuditPairs + 5; ++i) {
+    for (UINT i = 0; i <= policy::kRejectAuditPairs; ++i) {
       ++pass.frame.sequence;
       Check(!audit.Observe(context, pass, resources, &out, true, true) && out.depth
                 && out.sample_observed && out.frame.sequence == pass.frame.sequence,
@@ -831,6 +831,21 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
       Sample<uint32_t>(context, resources.inputs[1].Get(), 0, 0);
     }
     Check(!audit.Pairs() && audit.Skipped() == policy::kRejectAuditPairs, "pause a static scene");
+    // Move for one frame per watch period, one frame after the fixed
+    // comparison. A fixed-phase probe misses every one of these changes.
+    constexpr UINT PERIOD = policy::kWatchEveryFrames;
+    frame(0);
+    for (UINT i = 1; i <= 4 * PERIOD; ++i) {
+      ++pass.frame.sequence;
+      if (i % PERIOD == 0) frame(i / PERIOD);
+      Check(!audit.Observe(context, pass, resources, &out, true, true) && out.depth,
+            "isolated changes must not bypass the motion proof or interrupt depth");
+      Sample<uint32_t>(context, resources.inputs[1].Get(), 0, 0);
+      if (i == PERIOD) {
+        Check(!audit.Pairs() && audit.Skipped() == policy::kRejectAuditPairs + 1, "one quiet probe per period");
+      }
+    }
+    Check(audit.Pairs() != 0, "resume learning on periodic motion after a static scene");
     ++pass.graph.layout;
   } else {
     // Deliberately unrelated displacements. A rejected motion candidate

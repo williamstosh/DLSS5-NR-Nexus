@@ -204,7 +204,13 @@ class MotionAudit {
           // window tells us nothing, check a fresh adjacent pair intermittently.
           trial.quiet_pairs = (trial.audit.Skipped() > skipped ? trial.quiet_pairs + 1 : 0);
           if (!trial.audit.FlipKnown() && trial.quiet_pairs >= policy::kRejectAuditPairs) {
-            trial.pause = policy::kWatchEveryFrames - 3;
+            // One adjacent pair per watch period, at offsets 0, 16, 1, 17, ...
+            // A fixed offset can miss every pulse of periodic motion.
+            constexpr auto period = policy::kWatchEveryFrames;
+            const auto offset = [](uint32_t i) { return (i / 2 + (i % 2) * (period / 2)) % period; };
+            const auto probe = trial.quiet_pairs - policy::kRejectAuditPairs;
+            // The seed, comparison and readback already take three frames.
+            trial.pause = period + offset(probe) - (probe ? offset(probe - 1) : 0) - 3;
             check_motion = false;
           }
           if (trial.audit.State() == AuditState::eRejected) {
