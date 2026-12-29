@@ -2131,7 +2131,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 // this base supplied a replacement (loading screens included).
                 .sr = (independent_scene && frontend_takeover)
                     || (takeover && (engine.id == scene_feed::engine::Id::UNREAL || !stream.dx11_sr_delivered || committed)),
-                .delivered = committed || frontend_delivered, .independent = independent_scene,
+                .delivered = committed || frontend_delivered, .independent = independent_scene, .native_frontend = independent_scene,
                 .scale_draw = takeover, .draw_delivered = draw_delivered,
                 .scene_width = fields && fields->depth ? fields->width : scene_width,
                 .scene_height = fields && fields->depth ? fields->height : scene_height,

@@ -186,6 +186,20 @@ int main() try {
   rounded4k.height = 1080;
   sizes.UnityScreen(Screen{6, 0, 0, 3840, 2160, "", 1920, 1080}, rounded4k);
   Check(!sizes.Owns(rounded4k), "a subsequent user or game resize is not ours");
+  native4k.native_frontend = rounded4k.native_frontend = true;
+  rounded4k.width = 2560;
+  rounded4k.height = 1440;
+  sizes = {};
+  sizes.Posted(native4k, 2573, 1447, 7);
+  sizes.UnityScreen(Screen{8, 2573, 1447, 3840, 2160, "", 3840, 2160}, native4k);
+  Check(!sizes.Current(rounded4k), "an accepted request is not yet an application resize");
+  sizes.UnityScreen(Screen{8, 2573, 1447, 3840, 2160, "", 3840, 2160}, rounded4k);
+  Check(sizes.Current(rounded4k) && sizes.Owns(rounded4k),
+        "the actual independent application buffer supplies its rounded extent even if Unity reports the display size");
+  sizes.Posted(rounded4k, 3840, 2160, 8);
+  Check(sizes.Owns(rounded4k), "the pending native-size request preserves the currently owned lower size");
+  sizes.Observe(native4k);
+  Check(!sizes.Owns(native4k), "a real native-size application resize finishes restoration");
   probe::UnityScale urp;
   Check(urp.Update(frame, .58f, true, 0.f, false, true) == 0.f,
         "no camera reduction when only final color can be relayed");

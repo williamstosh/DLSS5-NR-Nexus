@@ -20,7 +20,7 @@ struct ScreenFrame {
   uint32_t width = 0, height = 0, output_width = 0, output_height = 0;
   uint32_t ratio = 0;  // Basis points. Zero leaves the engine's choice alone.
   bool automatic = false, vectors = false, sr = false, delivered = false;
-  bool d3d12 = false, independent = false;
+  bool d3d12 = false, independent = false, native_frontend = false;
   bool taa_at_scene_size = false, scene_depth = false;
   bool scale_draw = false, draw_delivered = false;
   uint32_t scene_width = 0, scene_height = 0;  // Measured before the game's own stretch.
@@ -96,10 +96,12 @@ struct SourceSize {
       unity_called = true;
     }
     if (current_applied || !accepted_call || result.calls != accepted_call
-        || result.screenWidth <= 0 || result.screenHeight <= 0) return;
+        || (!frame.native_frontend && (result.screenWidth <= 0 || result.screenHeight <= 0))) return;
     const Size observed{static_cast<uint32_t>(result.screenWidth), static_cast<uint32_t>(result.screenHeight)};
-    if (observed.Matches(frame) && !requested_from.Matches(frame)) {
-      applied = observed;
+    if (!requested_from.Matches(frame) && frame.width && frame.height && (observed.Matches(frame) || frame.native_frontend)) {
+      // The independent frontend receives the actual game ResizeBuffers.
+      // Unity's Screen getter can still report the physical display size.
+      applied = {frame.width, frame.height};
       current_applied = true;
     }
   }

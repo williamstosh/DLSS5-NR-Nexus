@@ -53,6 +53,7 @@ struct Control {
   internal::SourceSize source;
   uint32_t missed_size = 0;
   policy::ResolutionInputs resolution;
+  policy::SizeNotice unity_size_notice;
 #if defined(_WIN64)
   internal::UnrealRatio unreal_scale;
   internal::UnrealOutput unreal_output;
@@ -141,8 +142,14 @@ struct Control {
       if (frame.independent) source.UnityScreen(unity::Last(), frame);
       const bool restore = unity::WantUrp({});
       uint32_t width = 0, height = 0;
-      if (UnityRestore(width, height) || event.input.asked) unity::Ask(frame.window, width, height, false);
-      else if ((restore || camera_asked) && !unity::Busy()) unity::AskCamera(frame.window);
+      if (UnityRestore(width, height) || event.input.asked) {
+        if (unity::Ask(frame.window, width, height, false) && frame.native_frontend && width && height
+            && (frame.width != width || frame.height != height)) {
+          // The physical HWND is intentionally unchanged; the game's own
+          // window procedure receives the logical restore, as in TellSize.
+          PostMessageW(frame.window, WM_SIZE, SIZE_RESTORED, MAKELPARAM(width, height));
+        }
+      } else if ((restore || camera_asked) && !unity::Busy()) unity::AskCamera(frame.window);
     }
 #if defined(_WIN64)
     if (frame.independent) {
@@ -172,6 +179,18 @@ struct Control {
     unity::WantVectors(frame.NeedsUnityVectors());
     const auto last = unity::Last();
     if (frame.independent) source.UnityScreen(last, frame);
+    if (frame.native_frontend && !source.current_applied && source.accepted_call
+        && source.posted.width && last.calls == source.accepted_call) {
+      // An unchanged physical window sends no native WM_SIZE. Notify the
+      // application once its own Unity call was accepted, using its real
+      // buffer dimensions to stop the upstream bounded SizeNotice.
+      const auto width = source.posted.width;
+      const auto height = source.posted.height;
+      if (unity_size_notice.Due(width, height, frame.width, frame.height, false, now)) {
+        PostMessageW(frame.window, WM_SIZE, SIZE_RESTORED, MAKELPARAM(width, height));
+      }
+    }
+    if (frame.native_frontend && source.current_applied) unity_size_notice.Followed(frame.width, frame.height);
     state.orthographic = last.lensKnown && last.orthographic;
     state.vertical_focal = last.lensKnown && !last.orthographic && last.fovDegrees >= 5.f && last.fovDegrees <= 170.f
         ? 1.f / std::tan(last.fovDegrees * std::numbers::pi_v<float> / 360.f) : 0.f;
@@ -179,8 +198,12 @@ struct Control {
     const bool verified = last.urp.ready && checked.width == frame.output_width && checked.height == frame.output_height;
     const float camera = camera_scale.Update(frame, scale, last.urp.identified, checked.scale, verified,
                                               last.scriptable || !last.event);
-    const unity::UrpTarget target{.width = frame.output_width, .height = frame.output_height,
-        .scale = camera, .nativeCanvas = camera > 0.f, .urpOnly = true};
+    // A Built-in Screen request addresses the logical application buffer,
+    // not the URP canvas's physical client extent. Do not let a stale,
+    // separate URP target cancel that real request in its main-thread hook.
+    const auto target = (frame.native_frontend && !last.scriptable && !last.urp.identified && !last.urp.owned)
+        ? unity::UrpTarget{} : unity::UrpTarget{.width = frame.output_width, .height = frame.output_height,
+            .scale = camera, .nativeCanvas = camera > 0.f, .urpOnly = true};
     const bool reconcile = unity::WantUrp(target);
     state.scaled = last.urp.owned && verified;
     state.urp = last.urp.identified;
