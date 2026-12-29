@@ -204,6 +204,24 @@ def subset(tree):
                 NR_NEXUS_LAYER_COUNTS(this,first->number,counts);
 #endif
 """)
+        if name == FEED + 'unity_screen.h':
+            before = b'    int beforeWidth = -1, beforeHeight = -1;   // Screen.width and Screen.height before the call\n'
+            if local.count(before) != 1:
+                raise ValueError('Review the upstream Unity display result')
+            local = local.replace(before, before +
+                                  b'    int screenWidth = -1, screenHeight = -1;   // current Screen extent on this main-thread pass\n')
+        if name == FEED + 'unity_screen.cpp':
+            managed = b'    const bool managed = target.width && (out.urp.identified || *out.urp.why);\n'
+            if local.count(managed) != 1:
+                raise ValueError('Review the upstream Unity display refresh')
+            local = local.replace(managed, b"""    // The requested value may be rounded by Unity or the display mode list.
+    // Read its current extent during the existing main-thread camera refresh.
+    out.screenWidth = out.screenHeight = -1;
+    if (screen && (width || target.width) && !out.urp.identified) {
+        GetInt(api, FindMethod(api, screen, "get_width", 0), out.screenWidth);
+        GetInt(api, FindMethod(api, screen, "get_height", 0), out.screenHeight);
+    }
+""" + managed)
         if name == FEED + 'live_compose.cpp':
             # Carrier can already deliver unpacked R16_FLOAT reverse Z.
             formats = b'    case DXGI_FORMAT_R32_FLOAT:\n    case DXGI_FORMAT_R16_UNORM:'
