@@ -1798,6 +1798,18 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
               != scene::DisplayStatus::UNRELATED
           && !scene::TemporalActivity(context, pass.frame.sequence, pass.frame.epoch, {}),
           "motion learning and guide delivery leave Present SR available");
+    if (pass.inputs[3].motion_encoding.Direct()) {
+      const auto prior = scene::Snapshot();
+      const auto fields = scene::Read(context, pass.frame.sequence, pass.frame.epoch);
+      const auto again = scene::Read(context, pass.frame.sequence, pass.frame.epoch);
+      const auto after = scene::Snapshot();
+      Check(fields && fields->motion && fields->coverage && again && again->motion == fields->motion
+                && after.motion_deliveries == prior.motion_deliveries + 1
+                && after.motion_checks == prior.motion_checks && after.motion_receipts == prior.motion_receipts
+                && !after.native_pixels && !after.reconstructed_pixels && !after.unknown_pixels,
+            "one direct delivery for two readers, without a poll or stale pixel counts");
+      return fields;
+    }
     if (immediate) {
       auto fields = scene::Read(context, pass.frame.sequence, pass.frame.epoch);
       Check(fields && fields->motion && fields->discovered_motion && fields->coverage,
@@ -1968,6 +1980,10 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
   const auto depth_only = draw(n++, false, false);
   Check(depth_only && depth_only->depth && !depth_only->motion && scene::Snapshot().motion_checks == checks,
         "depth-only demand retains verified row order without dispatching motion");
+  draw(n++, true, true);
+  Check(scene::Snapshot().unknown_pixels == 1, "a sampled mask precedes the direct field");
+  pass.inputs[3].motion_encoding = {discovery_gate::MotionEncoding::Basis::UV};
+  draw(n++, false, true);
   scene::Reset();
   std::puts("PASS DX11 graph, motion convention, masked vectors, empty field and recovery");
 }

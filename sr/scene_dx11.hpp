@@ -107,13 +107,15 @@ inline void CompleteCurrentGuides(ue4::Fields& fields, const ue4::Fields& other,
   fields.game_reset |= other.game_reset;
 }
 
+enum class MotionRead : uint8_t { NONE, PHASE, COVERAGE, READY };
+
 struct Stream {
   ue4::Decoder decoder;
   std::unique_ptr<feed::MotionAudit> audit;
   TemporalPicture picture;
   feed::SceneCameraHistory camera;
   std::optional<bool> phase_flipped;
-  bool motion_pending = false;
+  MotionRead motion_pending = MotionRead::NONE;
   ue4::Fields fields;
   Gate gate;
   Receipts receipts;
@@ -374,7 +376,8 @@ inline DisplayStatus QualifyDisplay(ID3D11DeviceContext* context, uint64_t seque
     }
     stream.receipts.RejectDisplay(sequence, epoch);
     stream.reset = true;
-    stream.continuous = stream.motion_pending = false;
+    stream.continuous = false;
+    stream.motion_pending = internal::MotionRead::NONE;
     stream.gate.Skip();
     stream.camera.Reset();
     stream.phase_flipped.reset();
@@ -678,7 +681,9 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
   std::unique_lock lock(window.mutex);
   if (!context || !window.Current() || window.context != context || window.sequence != sequence || window.epoch != epoch
       || !window.SelectedSeen() || !window.Selected()) return std::nullopt;
-  if (window.Selected()->motion_pending && !window.Selected()->audit) {
+  using internal::MotionRead;
+  const auto action = std::exchange(window.Selected()->motion_pending, MotionRead::NONE);
+  if (action == MotionRead::PHASE) {
     const auto generation = window.generation;
     stream.reset(std::exchange(window.Selected(), nullptr));
     lock.unlock();
@@ -692,22 +697,19 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
     } else if (!verified && !pending) {
       stream->fields.DropMotion();
     }
-    stream->motion_pending = false;
     lock.lock();
     if (window.generation != generation || !window.Current()) return std::nullopt;
 #if defined(NR_NEXUS_DEV_CONTROL)
     stream->decoder.RecordPhase(window.counts.ue4_phase, verified);
 #endif
     window.Selected() = stream.release();
-  }
-  if (window.Selected()->motion_pending) {
+  } else if (action == MotionRead::COVERAGE) {
     const auto generation = window.generation;
     stream.reset(std::exchange(window.Selected(), nullptr));
     lock.unlock();
     // The GPU mask is already bound. An optional count only refines
     // provenance or reports a completely empty field on this base.
     const auto receipt = stream->audit->Poll(context, sequence, epoch);
-    stream->motion_pending = false;
     lock.lock();
     if (window.generation != generation || !window.Current()) return std::nullopt;
     auto& counts = window.counts;
@@ -725,8 +727,11 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
       }
       fields.discovered_motion = fields.motion && receipt->discovered_motion;
     }
-    if (fields.motion) ++counts.motion_deliveries;
     window.Selected() = stream.release();
+  }
+  // A direct decode delivers the same GPU mask without a CPU pixel count.
+  if ((action == MotionRead::COVERAGE || action == MotionRead::READY) && window.Selected()->fields.motion) {
+    ++window.counts.motion_deliveries;
   }
   if (window.Selected()->audit && !window.Selected()->fields.motion && !window.Selected()->fields.depth) return std::nullopt;
   if (committed) {
@@ -798,7 +803,7 @@ inline bool ScaleFields(ID3D11DeviceContext* context, const feed::Pass& pass, in
   fields.color_id = pass.inputs[pass.graph.color].id;
   fields.depth_id = source->scale_depth;
   fields.jitter_known = false;
-  stream.motion_pending = false;
+  stream.motion_pending = internal::MotionRead::NONE;
   if (!fields.motion && source->paired) {
     feed::AuditedMotion sample;
     if (stream.audit->ObserveScene(context, pass.frame, *source, &sample)
@@ -1033,7 +1038,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     // The same dispatch supplies the validity mask for both native
     // velocities and empty locations completed by the scene camera.
     fields.jitter_known = false;
-    stream->motion_pending = false;
+    stream->motion_pending = internal::MotionRead::NONE;
     if (candidate.sample_observed) {
       fields.frame = candidate.frame;
       fields.pass_index = pass.index;
@@ -1062,8 +1067,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
           fields.clip_to_previous = camera.unreal->clip_to_previous;
         }
       }
-      stream->motion_pending = needs_motion && proven && candidate.receipt_queued;
       if (needs_motion && stream->continuous) {
+        stream->motion_pending = candidate.receipt_queued ? internal::MotionRead::COVERAGE : internal::MotionRead::READY;
         fields.motion = std::move(candidate.motion);
         fields.coverage = std::move(candidate.coverage);
         // Keep the conservative mixed label until the pixel counts arrive.
@@ -1291,7 +1296,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   stream->qpc = pass.qpc;
   if (!use_audit) {
     stream->motion_pending = needs_motion && !fields.game_reset
-        && (fields.discovered_motion || (motion_history && !fields.camera_known));
+        && (fields.discovered_motion || (motion_history && !fields.camera_known))
+        ? internal::MotionRead::PHASE : internal::MotionRead::NONE;
   }
   if (!needs_motion || (!motion_history && !fields.discovered_motion)) {
     fields.DropMotion();

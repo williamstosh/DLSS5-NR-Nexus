@@ -315,6 +315,7 @@ int main() try {
 
   std::vector<uint32_t> pixels(WIDTH * HEIGHT, VECTOR);
   pixels[1] = 0;
+  pixels[2] = 0x7e00u;  // Invalid half-float, not a stationary vector.
   {
     namespace dx11 = feed::dx11;
     Reset(db::State::CONFIRMED);
@@ -345,7 +346,7 @@ int main() try {
       pass.frame.sequence = n;
       Check(audit.Observe(context.Get(), pass, resources, &sample) && !audit.Measured(pass.inputs[1].id)
                 && sample.motion && sample.coverage
-                && sample.receipt_queued && !audit.ByMovers(), "DX11 direct decode and live coverage");
+                && !sample.receipt_queued && !audit.ByMovers(), "DX11 direct decode needs no coverage readback");
 #if defined(NR_NEXUS_DEV_CONTROL)
       Check(sample.motion_id == pass.inputs[1].id && sample.decoder.layout == store.last.layout && sample.decoder.direct,
             "DX11 publication retains the selected resource and decoder");
@@ -365,14 +366,25 @@ int main() try {
       std::memcpy(bytes, mapped.pData, length);
       context->Unmap(staging.Get(), 0);
     };
-    std::array<uint8_t, 2> coverage{};
+    std::array<uint8_t, 3> coverage{};
     uint32_t first{};
     read(sample.motion.Get(), &first, sizeof(first));
-    read(sample.coverage.Get(), coverage.data(), 2);
-    Check(first == DECODED && coverage[0] == 2 && coverage[1] == 0, "DX11 actual vector and sparse mask");
+    read(sample.coverage.Get(), coverage.data(), sizeof(coverage));
+    Check(first == DECODED && coverage == std::array<uint8_t, 3>{2, 0, 0}, "DX11 native, sparse and invalid mask");
+    bool pending = true;
+    Check(!audit.Poll(context.Get(), pass.frame.sequence, pass.frame.epoch, &pending) && !pending,
+          "direct decode has no pending or completed receipt");
     Check(!audit.Pairs() && !audit.Skipped() && !audit.WatchWindows() && !audit.CollectPending(context.Get())
               && !store.bad && !store.proofs && store.lookups == 1, "DX11 no GPU audit or self-proof");
     auto& texture = resources.inputs[1];
+    const std::vector<uint32_t> empty(pixels.size());
+    context->UpdateSubresource(texture.Get(), 0, nullptr, empty.data(), WIDTH * 4, 0);
+    ++pass.frame.sequence;
+    Check(audit.Observe(context.Get(), pass, resources, &sample) && sample.motion && sample.coverage
+              && !sample.receipt_queued && !sample.camera_fill, "all-empty frame still supplies the current mask");
+    read(sample.motion.Get(), &first, sizeof(first));
+    read(sample.coverage.Get(), coverage.data(), sizeof(coverage));
+    Check(!first && coverage == std::array<uint8_t, 3>{}, "empty mask cannot certify zero or reuse a prior vector");
     D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
                              .Format = PACKED, .SampleDesc = {1}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
     const D3D11_SUBRESOURCE_DATA init{.pSysMem = packed.data(), .SysMemPitch = WIDTH * 8};
@@ -395,14 +407,14 @@ int main() try {
     for (UINT n = 0; n <= policy::kWatchEveryFrames; ++n) {
       ++pass.frame.sequence;
       Check(audit.Observe(context.Get(), pass, resources, &sample, {}, false, camera)
-                && sample.motion && sample.convention_known && sample.raw_includes_jitter
+                && sample.motion && !sample.receipt_queued && sample.convention_known && sample.raw_includes_jitter
                 && !audit.WatchWindows() && !audit.Pairs() && !audit.CollectPending(context.Get()),
             "known YZ velocity needs no luma or prior jitter");
     }
     std::array<uint16_t, 2> uv{};
     read(sample.motion.Get(), uv.data(), sizeof(uv));
     check_uv(uv, .125f + JITTER_X / WIDTH, .25f + JITTER_Y / HEIGHT);
-    read(sample.coverage.Get(), coverage.data(), 2);
+    read(sample.coverage.Get(), coverage.data(), sizeof(coverage));
     Check(coverage[1] == 2, "dense zero is still a game vector");
     Check(store.lookups == 1 && !store.proofs, "shader proof avoids a competing image recipe");
 #if defined(NR_NEXUS_DEV_CONTROL)

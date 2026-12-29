@@ -682,8 +682,7 @@ class MotionAudit {
     // As for a displayed image, publish the audited velocity with its
     // mask while phase measurements are still learning. Only a reading
     // known to contain jitter needs the current raster difference.
-    bool publish = want_motion && proven && (!output->raw_includes_jitter || phase_available)
-                   && receipts_.Prepare(device.Get(), context, pass.frame, true);
+    bool publish = want_motion && proven && (!output->raw_includes_jitter || phase_available);
     // Do not start an edge-only readback while seeding a motion pair.
     const bool paired_depth = live && live->depth.key && live->other_depth && live->other_depth.key
                               && live->depth.key != live->other_depth.key;
@@ -729,10 +728,12 @@ class MotionAudit {
       depth = attachment->plane;
       if (publish) use_depth = true;
     }
-    if (publish) {
-      cb.modes[1] = 1;
-      cb.truth[3] = receipts_.Ticket();
-    }
+    // Only the temporal observer polls learning receipts. Direct readers
+    // and live snapshots use the GPU mask, including camera-filled holes.
+    const bool count_pixels = publish && !trial.learned.Direct() && !unity && !displayed
+                              && receipts_.Prepare(device.Get(), context, pass.frame);
+    if (publish) cb.modes[1] = 1;
+    if (count_pixels) cb.truth[3] = receipts_.Ticket();
     if (publish || compare_phase) {
       cb.decode = {reading.biasX, reading.biasY, reading.scaleX / motion_width, reading.scaleY / motion_height};
       cb.modes[2] = reading.marker | (reading.curve << 1u);
@@ -858,8 +859,8 @@ class MotionAudit {
       ID3D11UnorderedAccessView* outputs[]{(use_depth ? depth_.uav.Get() : nullptr),
                                           (publish ? motion_.uav.Get() : nullptr),
                                           (publish ? coverage_.uav.Get() : nullptr),
-                                          (publish ? receipts_.View() : nullptr)};
-      if (publish) {
+                                          (count_pixels ? receipts_.View() : nullptr)};
+      if (count_pixels) {
         constexpr UINT ZERO[4]{};
         context->ClearUnorderedAccessViewUint(receipts_.View(), ZERO);
       }
@@ -867,7 +868,7 @@ class MotionAudit {
       context->CSSetUnorderedAccessViews(0, 4, outputs, nullptr);
       context->CSSetShader(decode_.Get(), nullptr, 0);
       context->Dispatch((graph.width + 7) / 8, (graph.height + 7) / 8, 1);
-      if (publish) {
+      if (count_pixels) {
         ID3D11UnorderedAccessView* unused = nullptr;
         context->CSSetUnorderedAccessViews(3, 1, &unused, nullptr);
         receipts_.Submit(context);
@@ -937,7 +938,7 @@ class MotionAudit {
     }
     if (publish) {
       output->camera_fill = fill && use_depth;
-      output->receipt_queued = true;
+      output->receipt_queued = count_pixels;
       output->motion = motion_.texture;
       output->coverage = coverage_.texture;
 #if defined(NR_NEXUS_DEV_CONTROL)

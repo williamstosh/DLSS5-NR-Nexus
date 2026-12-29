@@ -388,7 +388,7 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
       Check(proven == (n > policy::kMinAuditPairs), "no event delivery before the existing audit proves velocity");
       Sample<uint32_t>(context, resources.inputs[1].Get(), 0, 0);
     }
-    Check(sample.motion && sample.coverage && sample.convention_known && !sample.raw_includes_jitter
+    Check(sample.motion && sample.coverage && !sample.receipt_queued && sample.convention_known && !sample.raw_includes_jitter
               && !sample.coverage_insufficient, "built-in vectors need no invented phase");
     const auto uv = Sample<std::array<uint16_t, 2>>(context, sample.motion.Get(), 128, 32);
     using DirectX::PackedVector::XMConvertHalfToFloat;
@@ -509,7 +509,7 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
     }
     std::swap(live.motion, live.other_motion);
     frame(static_cast<UINT>(pass.frame.sequence++));
-    Check(audit.ObserveLive(context, pass.frame, picture, live, &out) && out.motion && out.coverage
+    Check(audit.ObserveLive(context, pass.frame, picture, live, &out) && out.motion && out.coverage && !out.receipt_queued
               && audit.Pairs() == policy::kMinAuditPairs, "reuse the binding's proven reading");
     using DirectX::PackedVector::XMConvertHalfToFloat;
     const auto uv = Sample<std::array<uint16_t, 2>>(context, out.motion.Get(), 128, 32);
@@ -720,6 +720,20 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
       Check(context->GetData(stats.Get(), &result, sizeof(result), 0) == S_OK
                 && result.CSInvocations == threads + (watch ? luma : 0),
             "camera fill uses the decode dispatch and retains the scheduled luma watch");
+      check_state();
+    }
+    if (encoded) {
+      pass.inputs[3].motion_encoding = renodx::addons::dlss5::scene_feed::ParseMotionEncoding("srv.xy.ue4", true);
+      active_frame();
+      Check(audit.Observe(context, pass, resources, &out, true, true, game_camera) && out.motion && out.coverage
+                && out.camera_fill && !out.receipt_queued && !audit.Pairs(), "direct mixed motion without CPU counts");
+      Check(Sample<uint8_t>(context, out.coverage.Get(), 19, 23) == 1
+                && Sample<uint8_t>(context, out.coverage.Get(), 64, 23) == 2, "direct camera and game mask");
+      const auto still = Sample<std::array<uint16_t, 2>>(context, out.motion.Get(), 64, 23);
+      using DirectX::PackedVector::XMConvertHalfToFloat;
+      Check(XMConvertHalfToFloat(still[0]) == 0.f && XMConvertHalfToFloat(still[1]) == 0.f,
+            "direct camera fill preserves the game's explicit zero");
+      Check(!audit.Poll(context, pass.frame.sequence, pass.frame.epoch), "no previous receipt after direct switch");
       check_state();
     }
     return;

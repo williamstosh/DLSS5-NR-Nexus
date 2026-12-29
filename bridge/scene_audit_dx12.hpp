@@ -192,8 +192,8 @@ class MotionAuditRing12 {
     return (!measure || (pipeline(LUMA, __scene_audit_luma) && pipeline(COMPARE, __scene_audit_motion)
             && Target(device, luma_, width_ / 2, height_ / 2, DXGI_FORMAT_R8_UNORM)
             && Target(device, previous_, width_ / 2, height_ / 2, DXGI_FORMAT_R8_UNORM)
-            && Buffer(device, slot.readback, WORDS * 4, D3D12_HEAP_TYPE_READBACK)))
-        && Buffer(device, sums_, WORDS * 4, D3D12_HEAP_TYPE_DEFAULT)
+            && Buffer(device, slot.readback, WORDS * 4, D3D12_HEAP_TYPE_READBACK)
+            && Buffer(device, sums_, WORDS * 4, D3D12_HEAP_TYPE_DEFAULT)))
         && Buffer(device, slot.constants, 2 * CB_BYTES, D3D12_HEAP_TYPE_UPLOAD)
         && (!decode || (pipeline(DECODE, __scene_audit_decode)
             && Target(device, coverage_, width_, height_, DXGI_FORMAT_R8_UINT)
@@ -284,7 +284,7 @@ class MotionAuditRing12 {
     const D3D12_UNORDERED_ACCESS_VIEW_DESC sums{.Format = DXGI_FORMAT_R32_TYPELESS,
         .ViewDimension = D3D12_UAV_DIMENSION_BUFFER, .Buffer = {.FirstElement = other ? WORDS / 2 : 0u,
         .NumElements = other ? scene_feed::MOVER_OFFSET : WORDS, .Flags = D3D12_BUFFER_UAV_FLAG_RAW}};
-    device->CreateUnorderedAccessView(sums_.Get(), nullptr, &sums, cpu);
+    device->CreateUnorderedAccessView(pass == DECODE ? nullptr : sums_.Get(), nullptr, &sums, cpu);
     commands->SetComputeRootDescriptorTable(1, gpu);
     commands->SetPipelineState(pipelines_[pass].Get());
     commands->Dispatch(x, y, 1);
@@ -580,10 +580,8 @@ class MotionAuditRing12 {
     constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
     constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    const D3D12_RESOURCE_BARRIER order{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {sums_.Get()}};
     const bool change_motion = (decode || compare) && !(velocity_state & read);
     if (change_motion) Transition(commands, candidate, velocity_state, read);
-    Transition(commands, sums_.Get(), common, write);
     if (decode) {
       if (fill && !(depth.state & read)) {
         Transition(commands, depth.resource, depth.state, read);
@@ -597,11 +595,10 @@ class MotionAuditRing12 {
       if (fill && !(depth.state & read)) {
         Transition(commands, depth.resource, read, depth.state);
       }
-      // The decoder also writes a coverage counter. LumaCS clears it
-      // before measuring the next pair. Only AuditCS costs reach the CPU.
-      if (measure) commands->ResourceBarrier(1, &order);
     }
     if (measure) {
+      const D3D12_RESOURCE_BARRIER order{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {sums_.Get()}};
+      Transition(commands, sums_.Get(), common, write);
       if (!(color_state & read)) Transition(commands, color, color_state, read);
       Transition(commands, luma_.Get(), common, write);
       Dispatch(device, commands, entry, color, candidate, LUMA, (half_width + 7) / 8, (half_height + 7) / 8);
@@ -636,8 +633,8 @@ class MotionAuditRing12 {
       Transition(commands, luma_.Get(), fields.frame ? read : write, common);
       std::swap(luma_, previous_);
       history_ = sequence;
+      Transition(commands, sums_.Get(), fields.frame ? D3D12_RESOURCE_STATE_COPY_SOURCE : write, common);
     }
-    Transition(commands, sums_.Get(), fields.frame ? D3D12_RESOURCE_STATE_COPY_SOURCE : write, common);
     if (change_motion) Transition(commands, candidate, read, velocity_state);
     entry.ticket = trial.ticket;
     if (decode) selected_motion_ = candidate_key;
