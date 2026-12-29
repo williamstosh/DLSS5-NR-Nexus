@@ -151,18 +151,22 @@ class Sampling {
         }
       }
       if (!located || !dimensions_.direct) {
+        auto viewport_source = located ? block : UINT32_MAX;
         for (uint32_t i = 0; i < sizes.size() && !offer.region.part; ++i) {
           sample(i);
-          const auto* values = row.data() + i * BLOCK;
-          if (!sizes[i] || !policy::UnrealViewRegion(values, sizes[i], offer.color.width, offer.color.height, offer.region)
-              || !dimensions_.key.layout || dimensions_.reported) continue;
-          // The upstream reader returns live extents. Keep only the row
-          // that produced them, never a dynamic size from a prior frame.
-          for (uint32_t j = 0; j + 12 <= sizes[i]; j += 4) {
+          if (sizes[i] && policy::UnrealViewRegion(row.data() + i * BLOCK, sizes[i],
+                                                  offer.color.width, offer.color.height, offer.region)) viewport_source = i;
+        }
+        // An earlier full-size view can precede the scene subrectangle.
+        // Keep the final winner's location, never the measured extents.
+        if (viewport_source != UINT32_MAX && dimensions_.key.layout && !dimensions_.reported) {
+          const auto* values = row.data() + viewport_source * BLOCK;
+          for (uint32_t j = 0; j + 12 <= sizes[viewport_source]; j += 4) {
             if (values[j + 4] != offer.region.width || values[j + 5] != offer.region.height) continue;
             policy::SceneRegion check{};
-            if (policy::UnrealViewRegion(values + j, (std::min)(20u, sizes[i] - j), offer.color.width, offer.color.height, check)) {
-              dimensions_.Found("unreal.rect", i, j / 4);
+            if (policy::UnrealViewRegion(values + j, (std::min)(20u, sizes[viewport_source] - j),
+                                         offer.color.width, offer.color.height, check)) {
+              dimensions_.Found("unreal.rect", viewport_source, j / 4);
               break;
             }
           }

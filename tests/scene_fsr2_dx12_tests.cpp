@@ -455,7 +455,7 @@ void CheckDirectedConstants() {
                      .pipeline = 31, .shader_layout = layout};
     history.Observe(image, 4, [&](size_t i, std::span<float> values) {
       ++reads;
-      if (i != 2) return 0u;
+      if (i != 0 && i != 2) return 0u;
       std::fill_n(values.begin(), 48, 0.f);
       const auto size = [&](uint32_t at, float w, float h) {
         values[at] = w;
@@ -463,8 +463,14 @@ void CheckDirectedConstants() {
         values[at + 2] = 1.f / w;
         values[at + 3] = 1.f / h;
       };
-      size(4, static_cast<float>(width), 720);
       size(8, 1920, 1080);
+      if (i == 0) {
+        // An auxiliary view describes the entire texture. Discovery
+        // must keep the later scene subrectangle as the learned source.
+        size(4, 1920, 1080);
+        return 12u;
+      }
+      size(4, static_cast<float>(width), 720);
       for (auto at : {16, 32}) {
         values[at] = values[at + 5] = values[at + 11] = 1.f;
         values[at + 14] = .01f;
