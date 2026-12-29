@@ -22,6 +22,11 @@ using ShutdownFn = int (*)();
 using DevFn = int (*)();
 using NativeNavFn = void (*)(int, uint32_t);
 using HandoffFn = void (*)(DWORD, uint32_t, uint32_t);
+using SetPadFn = void (*)(DWORD, WORD, BYTE, BYTE, BOOL);
+using SetKeyFn = void (*)(DWORD, WORD);
+using ChordPollFn = void (*)(DWORD, uint32_t, uint32_t*);
+using ChordResetFn = void (*)();
+using ChordValidFn = BOOL (*)(uint32_t);
 int checks = 0;
 void Check(bool pass, const char* what) {
   std::printf("%s %s\n", pass ? "PASS" : "FAIL", what);
@@ -59,7 +64,15 @@ int main() {
     auto abort_transaction = reinterpret_cast<TransactionFn>(GetProcAddress(addon, "FixtureTransactionAbort"));
     auto native_nav = reinterpret_cast<NativeNavFn>(GetProcAddress(addon, "FixtureNativeNavigation"));
     auto handoff = reinterpret_cast<HandoffFn>(GetProcAddress(addon, "FixtureHandoff"));
-    Check(state && stateex && key && host && init && read && capture && shutdown && capture_at && begin_transaction && abort_transaction && native_nav && handoff, "all production adapter and test caller entry points resolved");
+    auto set_pad = reinterpret_cast<SetPadFn>(GetProcAddress(hardware, "SetFixturePad"));
+    auto set_key = reinterpret_cast<SetKeyFn>(GetProcAddress(hardware, "SetFixtureKey"));
+    auto chord_reset = reinterpret_cast<ChordResetFn>(GetProcAddress(addon, "FixtureChordReset"));
+    auto chord_begin = reinterpret_cast<ChordResetFn>(GetProcAddress(addon, "FixtureChordBeginBinding"));
+    auto chord_poll = reinterpret_cast<ChordPollFn>(GetProcAddress(addon, "FixtureChordPoll"));
+    auto chord_valid = reinterpret_cast<ChordValidFn>(GetProcAddress(addon, "FixtureChordValid"));
+    Check(state && stateex && key && host && init && read && capture && shutdown && capture_at && begin_transaction && abort_transaction && native_nav && handoff
+              && set_pad && set_key && chord_reset && chord_begin && chord_poll && chord_valid,
+          "all production adapter and test caller entry points resolved");
     Check(init(addon, hardware), "mock API substituted only for hardware reader");
     XINPUT_STATE original{}, from_game{}, from_ordinal{}, from_addon{}, from_host{}, other{};
     XINPUT_KEYSTROKE stroke{};
@@ -142,6 +155,66 @@ int main() {
     handoff(0, 0, 0);
     Check(host(0, &from_host) && from_host.Gamepad.wButtons == XINPUT_GAMEPAD_A, "fresh A reaches native host after release");
     native_nav(-1, 0);
+    // Analog inputs are sampled through the same real hardware-read adapter.
+    constexpr uint32_t lt = 0x10000u, rt = 0x20000u, both = lt | rt;
+    Check(chord_valid(48u) && chord_valid(0u) && chord_valid(both) && chord_valid(lt | XINPUT_GAMEPAD_A)
+              && !chord_valid(lt) && !chord_valid(rt) && !chord_valid(0x40001u),
+          "default, unbound, trigger-pair and mixed chord validity preserve digital domain");
+    chord_reset();
+    std::array<uint32_t, 4> probe{};
+    const auto poll = [&](DWORD slot, uint32_t binding, WORD buttons, BYTE left, BYTE right, BOOL connected = TRUE) {
+      set_pad(slot,buttons,left,right,connected);
+      chord_poll(slot,binding,probe.data());
+    };
+    poll(0,both,0,0,0);
+    poll(0,both,0,127,255);
+    Check(probe[0]==rt && !probe[1], "partial LT stays below intentional chord press");
+    poll(0,both,0,128,255);
+    Check(probe[0]==both && probe[1] && probe[3]==0, "both physical analog trigger presses fire once without a duplicate widget edge");
+    poll(0,both,0,115,255);
+    Check(probe[0]==both && !probe[1], "held trigger jitter inside hysteresis does not repeat");
+    poll(0,both,0,101,255);
+    Check(probe[0]==rt && !probe[1], "LT release clears only LT");
+    poll(0,both,0,128,255);
+    Check(probe[1], "fresh trigger press fires after physical release");
+    poll(0,both,0,128,255,FALSE);
+    poll(0,both,0,255,255);
+    Check(!probe[1], "held chord on controller change or reconnect does not toggle");
+    poll(0,lt|XINPUT_GAMEPAD_A,0,0,0);
+    poll(0,lt|XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_A,180,0);
+    Check(probe[1] && probe[3]==0, "mixed digital and analog chord triggers the normal shared edge");
+    chord_begin();
+    poll(0,both,XINPUT_GAMEPAD_A,180,0);
+    Check(!probe[2], "binding begins only after original physical controls release");
+    poll(0,both,0,0,0);
+    poll(0,both,0,180,180);
+    poll(0,both,0,115,180);
+    Check(!probe[2], "binding remains held during analog jitter");
+    poll(0,both,0,0,0);
+    Check(probe[2]==both, "binding records both trigger bits on physical release");
+    chord_begin();
+    poll(0,both,0,0,0);
+    poll(0,both,XINPUT_GAMEPAD_X,0,255);
+    poll(0,both,0,0,0);
+    Check(probe[2]==(rt|XINPUT_GAMEPAD_X), "binding records mixed chord through release");
+    // Only held chord inputs are filtered after close; other trigger/axis and
+    // controller remain available to the real game call paths.
+    set_pad(0,XINPUT_GAMEPAD_A,180,200,TRUE);
+    handoff(0,XINPUT_GAMEPAD_A|lt,XINPUT_GAMEPAD_A|lt);
+    Check(state(0,&from_game)==ERROR_SUCCESS && from_game.Gamepad.wButtons==0
+              && from_game.Gamepad.bLeftTrigger==0 && from_game.Gamepad.bRightTrigger==200
+              && from_game.Gamepad.sThumbLX==22000, "closing mixed chord filters LT and A, preserves RT and axis");
+    set_key(0,VK_PAD_LTRIGGER);
+    Check(key(0,0,&stroke)==ERROR_EMPTY, "closing LT key event is consumed");
+    set_key(0,VK_PAD_RTRIGGER);
+    Check(key(0,0,&stroke)==ERROR_SUCCESS && stroke.VirtualKey==VK_PAD_RTRIGGER, "unconsumed RT key event remains");
+    Check(state(1,&other)==ERROR_SUCCESS && other.Gamepad.bLeftTrigger==180, "trigger handoff does not affect another controller");
+    handoff(0,0,0);
+    Check(state(0,&from_game)==ERROR_SUCCESS && from_game.Gamepad.bLeftTrigger==180
+              && from_game.Gamepad.bRightTrigger==200 && from_game.Gamepad.wButtons==XINPUT_GAMEPAD_A,
+          "physical release unlatches chord and restores next trigger input");
+    set_key(0,0);
+    set_pad(0,XINPUT_GAMEPAD_A,180,0,TRUE);
     Check(shutdown() == 0, "production Shutdown detached all installed detours");
     Check(std::memcmp(state_head.data(), reinterpret_cast<void*>(state), 5) == 0 && std::memcmp(stateex_head.data(), reinterpret_cast<void*>(stateex), 5) == 0 && std::memcmp(key_head.data(), reinterpret_cast<void*>(key), 5) == 0, "all original API prologues restored");
     FreeLibrary(addon);
@@ -153,6 +226,7 @@ int main() {
     std::printf("NR_RELEASE_PARITY ui-controller-input retry busy=uninstalled refresh=attached\n");
     std::printf("NR_RELEASE_PARITY ui-controller-input native-navigation host=selected game=original blocked=back close=original\n");
     std::printf("NR_RELEASE_PARITY ui-controller-input held-handoff transfer=once close=consumed other-input=immediate release=fresh\n");
+    std::printf("NR_RELEASE_PARITY ui-controller-input trigger-chords digital=preserved analog=held mixed=once capture=release handoff=isolated\n");
     std::printf("PASS case=ui-controller-input evidence=NATIVE_WIN32_DETOURS+MOCK_INPUT dev=%d\n", dev);
     std::printf("%d checks passed\n", checks);
     return 0;

@@ -298,14 +298,18 @@ class NnmConfigHarness {
                 Check(svc.Save(modern,Change("NRFullscreenMode",fullMode)).Status=="Saved"&&Field(svc.Open(exe,version,modernIni),"NRFullscreenMode").Value==fullMode,"current native fullscreen round trip "+fullMode);
             }
             var chord=Field(modern,"UiGamepadMenuChord");
-            Check(chord.Value=="48"&&chord.BindingKind=="controller"&&chord.MinimumButtons==2&&chord.ControllerButtons.Count==14
-                &&chord.ControllerButtons.Keys.Aggregate(0,(a,b)=>a|b)==0xF3FF&&chord.ControllerButtons[16][1]=="Menu"&&chord.ControllerButtons[32][2]=="Share"
+            bool triggerChords=chord.Maximum>65535;
+            Check(chord.Value=="48"&&chord.BindingKind=="controller"&&chord.MinimumButtons==2&&chord.ControllerButtons.Count==(triggerChords?16:14)
+                &&chord.ControllerButtons.Keys.Aggregate(0,(a,b)=>a|b)==(triggerChords?0x3F3FF:0xF3FF)&&chord.ControllerButtons[16][1]=="Menu"&&chord.ControllerButtons[32][2]=="Share"
                 &&chord.ControllerButtons[0x1000][2]=="Cross","actual controller default, allowed bits, and style labels");
-            foreach(var buttons in new[]{0,48,0x300,0x3000,0xC000,0xF3FF}){
+            if(triggerChords)Check(chord.ControllerButtons[0x10000].SequenceEqual(new[]{"LT","LT","L2","ZL"})
+                &&chord.ControllerButtons[0x20000].SequenceEqual(new[]{"RT","RT","R2","ZR"}),"actual analog trigger chord icon names");
+            var validChords=new[]{0,48,0x300,0x3000,0xC000,0xF3FF}.Concat(triggerChords?new[]{0x30000,0x11000,0x20200,0x3F3FF}:new int[0]);
+            foreach(var buttons in validChords){
                 Check(NnmConfigService.IsControllerChordValid(chord,buttons)&&svc.Save(modern,Change(chord.Key,buttons.ToString())).Status=="Saved"
                     &&Field(svc.Open(exe,version,modernIni),chord.Key).Value==buttons.ToString(),"valid controller chord saves "+buttons);
             }
-            foreach(var buttons in new[]{1,16,0x400,0xC00,0x8000,0x10000,0x401}){
+            foreach(var buttons in new[]{1,16,0x400,0xC00,0x8000,0x10000,0x20000,0x401,0x40001}){
                 Check(!NnmConfigService.IsControllerChordValid(chord,buttons)&&svc.Save(modern,Change(chord.Key,buttons.ToString())).Status=="Error","invalid controller chord rejected "+buttons);
             }
             var newSettings=new Dictionary<string,string>{{"UiFloatingMenuKey","379"},{"UiGamepadIcons","2"},{"UiAnimations","0"},
@@ -317,10 +321,22 @@ class NnmConfigHarness {
             var portable=Path.Combine(root,"uiux-portable.nrnexus.json");
             svc.ExportPreset(modern,portable,"full");
             var portableSettings=NnmConfigService.Obj(NnmConfigService.Obj(new JavaScriptSerializer().DeserializeObject(File.ReadAllText(portable)))["settings"]);
+            var triggerPortable=Path.Combine(root,"uiux-trigger-portable.nrnexus.json");
+            if(triggerChords)File.Copy(portable,triggerPortable);
             Check(!portableSettings.ContainsKey("NRReflexBoost")&&!portableSettings.ContainsKey("NRFullscreenMode")&&portableSettings.ContainsKey("UiAnimations")&&portableSettings.ContainsKey("UiGamepadMenuChord"),"Full preset follows runtime sharing scope, not local-only settings");
             File.WriteAllText(portable,"{\"format\":\"nr-nexus-preset\",\"schema_version\":1,\"scope\":\"full\",\"settings\":{\"NRReflexBoost\":false,\"NRFullscreenMode\":0,\"UiAnimations\":true,\"Bridge.Enabled\":false}}");
             var importedUi=svc.ImportPreset(modern,portable);
             Check(importedUi.Count==1&&importedUi["UiAnimations"]=="1"&&!modern.ImportedUnknown.ContainsKey("Bridge.Enabled"),"local-only keys stay out of imported shared presets");
+            if(triggerChords){
+                Check(Convert.ToInt32(portableSettings[chord.Key])==0x3F3FF,"portable Full preserves trigger chord bits");
+                Check(svc.Save(modern,Change(chord.Key,"48")).Status=="Saved","legacy default remains writable");
+                modern=svc.Open(exe,version,modernIni);
+                var triggerRestore=svc.ImportPreset(modern,triggerPortable);
+                Check(triggerRestore.ContainsKey(chord.Key)&&triggerRestore[chord.Key]==(0x3F3FF).ToString()
+                    &&svc.Save(modern,triggerRestore).Status=="Saved"
+                    &&Field(svc.Open(exe,version,modernIni),chord.Key).Value==(0x3F3FF).ToString(),"portable proxy round trip retains analog trigger chord bits");
+                modern=svc.Open(exe,version,modernIni);
+            }
             var recipe=svc.PresetValues(modern,"official_balanced");
             Check(!recipe.ContainsKey("UiAnimations")&&!recipe.ContainsKey("UiGamepadMenuChord")&&!recipe.ContainsKey("NRReflexBoost"),"official slot leaves independent UI and Boost untouched");
             Check(svc.Save(modern,recipe).Status=="Saved"&&Field(svc.Open(exe,version,modernIni),"NRReflexBoost").Value=="1","profile apply retains private Boost intent");

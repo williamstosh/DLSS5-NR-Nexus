@@ -37124,7 +37124,7 @@ struct Setting {
   bool AcceptsValue(float value) const noexcept {
     if (u == &bridge::fullscreen_mode) return value == 0.f || value == 1.f || value == 2.f;
     if (u == &carrier_queue_limit) return value == 1.f || value == 2.f;
-    if (u == &ui::controller::menu_chord) return value >= 0.f && value <= 65535.f
+    if (u == &ui::controller::menu_chord) return value >= 0.f && value <= static_cast<float>(ui::controller::kButtons)
         && value == std::floor(value) && ui::controller::ValidChord(static_cast<uint32_t>(value));
     if (u == &ui::controller::icon_style) return value >= 0.f && value <= 3.f && value == std::floor(value);
     if (f == &hdr_brightness_protection || f == &ffx_safety_margin || f == &ffx_variance) return value >= 0.f && value <= 1.f;
@@ -45487,8 +45487,8 @@ inline void DrawSectionControllerSettings(const ui::PanelText& text) {
     const auto at = point(x, .0f);
     draw->AddText(ImVec2(at.x - t.x * .5f, at.y), accent, trigger);
   };
-  shoulder(.26f, XINPUT_GAMEPAD_LEFT_SHOULDER, style == 2 ? "L2" : style == 3 ? "ZL" : "LT");
-  shoulder(.74f, XINPUT_GAMEPAD_RIGHT_SHOULDER, style == 2 ? "R2" : style == 3 ? "ZR" : "RT");
+  shoulder(.26f, XINPUT_GAMEPAD_LEFT_SHOULDER, pad::ButtonName(pad::kLeftTrigger, style).data());
+  shoulder(.74f, XINPUT_GAMEPAD_RIGHT_SHOULDER, pad::ButtonName(pad::kRightTrigger, style).data());
   const auto face = [&](float x, float y, uint32_t bit) {
     const auto center = point(x, y);
     const float radius = font * .65f;
@@ -46593,13 +46593,15 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
   if (!open) CloseFloatingMenu();
 }
 
-inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const ui::controller::Sample& sample,
+inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const ui::controller::Sample& raw_sample,
                                   bool focused, uint64_t now) {
   namespace pad = ui::controller;
   auto& controller = pad::state;
   auto& io = ImGui::GetIO();
+  const auto sample = controller.input.ChordSample(raw_sample);
+  const auto binding = pad::menu_chord.load();
   const bool handoff_changed = controller.ObserveHandoff(sample);
-  const auto edges = controller.input.Update(sample, pad::menu_chord.load());
+  const auto edges = controller.input.Update(sample, binding);
   if (runtime && handoff_changed) controller.PublishHandoff();
   if (edges.used) pad::gamepad_mode = true;
   else if (focused && (std::abs(io.MouseDelta.x) + std::abs(io.MouseDelta.y) > 1.f
@@ -46613,6 +46615,10 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
     }
   }
   if (!controller.binding_capture && edges.toggle) {
+    controller.ConsumeHandoff(binding);
+    if (runtime) {
+      controller.PublishHandoff();
+    }
     floating_menu_open.store(!floating_menu_open.load(std::memory_order_relaxed), std::memory_order_relaxed);
     pad::gamepad_mode = true;
   }

@@ -9,7 +9,28 @@
 #include "ui/controller.hpp"
 namespace pad = renodx::addons::dlss5::ui::controller;
 namespace guard = renodx::addons::dlss5::detour_guard;
+namespace {
+pad::MenuInput chord_probe;
+}
 extern "C" {
+__declspec(dllexport) void FixtureChordReset() { chord_probe = {}; }
+__declspec(dllexport) void FixtureChordBeginBinding() {
+  chord_probe.binding_capture = true;
+  chord_probe.capture_released = false;
+  chord_probe.captured = 0;
+}
+__declspec(dllexport) BOOL FixtureChordValid(uint32_t bits) { return pad::ValidChord(bits); }
+__declspec(dllexport) void FixtureChordPoll(DWORD slot, uint32_t binding, uint32_t* result) {
+  const auto raw = pad::xinput::Read(pad::xinput::addon_module, pad::xinput::host_module, slot);
+  const auto sample = chord_probe.input.ChordSample(raw);
+  const auto edges = chord_probe.input.Update(sample, binding);
+  chord_probe.RecordBinding(sample);
+  result[0] = sample.buttons;
+  result[1] = edges.toggle;
+  result[2] = chord_probe.binding_ready.value_or(0u);
+  result[3] = edges.pressed;
+}
+
 __declspec(dllexport) int FixtureDevMode() {
 #ifdef NR_NEXUS_DEV_CONTROL
   return 1;

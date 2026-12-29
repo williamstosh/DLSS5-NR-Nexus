@@ -30,10 +30,14 @@
 
 namespace renodx::addons::dlss5::ui::controller {
 
+// XInput exposes analog triggers separately from the 16-bit digital buttons.
+inline constexpr uint32_t kLeftTrigger = 0x10000u;
+inline constexpr uint32_t kRightTrigger = 0x20000u;
 inline constexpr uint32_t kButtons = XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN
     | XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT | XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK
     | XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_LEFT_SHOULDER
-    | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y;
+    | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y
+    | kLeftTrigger | kRightTrigger;
 inline constexpr uint32_t kDefaultChord = 0x30u;
 static_assert(kDefaultChord == (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK));
 inline std::atomic_uint32_t menu_chord{kDefaultChord};
@@ -79,6 +83,21 @@ struct InputState {
   uint32_t chord = kDefaultChord;
   bool chord_held = true;
 
+  Sample ChordSample(Sample sample) const {
+    const auto held = (last.connected && sample.connected && sample.index == last.index ? last.buttons : 0u);
+    // A trigger is a deliberate chord press at half travel; keep it down
+    // until 40% to avoid repeated toggles near the press point.
+    const auto pressed = [&](float value, uint32_t bit) { return value >= ((held & bit) ? .40f : .50f); };
+    sample.buttons &= ~(kLeftTrigger | kRightTrigger);
+    if (sample.connected && pressed(sample.lt, kLeftTrigger)) {
+      sample.buttons |= kLeftTrigger;
+    }
+    if (sample.connected && pressed(sample.rt, kRightTrigger)) {
+      sample.buttons |= kRightTrigger;
+    }
+    return sample;
+  }
+
   Edges Update(const Sample& sample, uint32_t binding) {
     const bool same_device = last.connected && sample.connected && sample.index == last.index;
     const bool matching = sample.connected && binding != 0 && (sample.buttons & binding) == binding;
@@ -114,11 +133,21 @@ inline std::atomic_uint32_t native_nav_block_buttons{0};
 // physical controller releases it. Keep this separate from menu-wide capture
 // so the game can immediately regain every other button and axis after close.
 inline std::atomic_uint32_t held_handoff{0};
+inline constexpr unsigned kHandoffSlotShift = std::bit_width(kButtons);
 inline void PublishHandoff(DWORD slot, uint32_t buttons) {
-  held_handoff.store(buttons ? ((slot + 1u) << 16u) | buttons : 0u, std::memory_order_release);
+  held_handoff.store(buttons ? ((slot + 1u) << kHandoffSlotShift) | buttons : 0u, std::memory_order_release);
 }
 inline uint32_t HandoffButtons(uint32_t state, DWORD slot) {
-  return (state >> 16u) == slot + 1u ? state & 0xffffu : 0u;
+  return (state >> kHandoffSlotShift) == slot + 1u ? state & kButtons : 0u;
+}
+inline void SuppressButtons(XINPUT_GAMEPAD* pad, uint32_t buttons) {
+  pad->wButtons &= static_cast<WORD>(~buttons);
+  if (buttons & kLeftTrigger) {
+    pad->bLeftTrigger = 0;
+  }
+  if (buttons & kRightTrigger) {
+    pad->bRightTrigger = 0;
+  }
 }
 inline std::array<std::atomic_uint32_t, XUSER_MAX_COUNT> capture_epochs{};
 inline HMODULE reader_module = nullptr;
@@ -174,8 +203,8 @@ DWORD WINAPI ReadState(DWORD index, XINPUT_STATE* state) {
   forwarding = nested;
   if (!nested && result == ERROR_SUCCESS && state != nullptr && index < XUSER_MAX_COUNT) {
     if (host_navigation) {
-      state->Gamepad.wButtons &= static_cast<WORD>(~(native_nav_block_buttons.load(std::memory_order_acquire)
-          | HandoffButtons(handoff, physical_index)));
+      SuppressButtons(&state->Gamepad, native_nav_block_buttons.load(std::memory_order_acquire)
+          | HandoffButtons(handoff, physical_index));
       state->Gamepad.bLeftTrigger = 0;
       state->Gamepad.bRightTrigger = 0;
     } else {
@@ -188,7 +217,7 @@ DWORD WINAPI ReadState(DWORD index, XINPUT_STATE* state) {
         }
       }
       if (caller != addon_module) {
-        state->Gamepad.wButtons &= static_cast<WORD>(~HandoffButtons(handoff, index));
+        SuppressButtons(&state->Gamepad, HandoffButtons(handoff, index));
       }
     }
   }
@@ -203,8 +232,26 @@ DWORD WINAPI ReadKey(DWORD index, DWORD reserved, PXINPUT_KEYSTROKE key) {
   forwarding = nested;
   if (!nested && result == ERROR_SUCCESS && key != nullptr && key->UserIndex < XUSER_MAX_COUNT) {
     const auto handoff = HandoffButtons(held_handoff.load(std::memory_order_acquire), key->UserIndex);
-    const auto button = key->VirtualKey == VK_PAD_A ? XINPUT_GAMEPAD_A
-        : key->VirtualKey == VK_PAD_B ? XINPUT_GAMEPAD_B : 0u;
+    uint32_t button = 0;
+    switch (key->VirtualKey) {
+      case VK_PAD_A: button = XINPUT_GAMEPAD_A; break;
+      case VK_PAD_B: button = XINPUT_GAMEPAD_B; break;
+      case VK_PAD_X: button = XINPUT_GAMEPAD_X; break;
+      case VK_PAD_Y: button = XINPUT_GAMEPAD_Y; break;
+      case VK_PAD_DPAD_UP: button = XINPUT_GAMEPAD_DPAD_UP; break;
+      case VK_PAD_DPAD_DOWN: button = XINPUT_GAMEPAD_DPAD_DOWN; break;
+      case VK_PAD_DPAD_LEFT: button = XINPUT_GAMEPAD_DPAD_LEFT; break;
+      case VK_PAD_DPAD_RIGHT: button = XINPUT_GAMEPAD_DPAD_RIGHT; break;
+      case VK_PAD_START: button = XINPUT_GAMEPAD_START; break;
+      case VK_PAD_BACK: button = XINPUT_GAMEPAD_BACK; break;
+      case VK_PAD_LTHUMB_PRESS: button = XINPUT_GAMEPAD_LEFT_THUMB; break;
+      case VK_PAD_RTHUMB_PRESS: button = XINPUT_GAMEPAD_RIGHT_THUMB; break;
+      case VK_PAD_LSHOULDER: button = XINPUT_GAMEPAD_LEFT_SHOULDER; break;
+      case VK_PAD_RSHOULDER: button = XINPUT_GAMEPAD_RIGHT_SHOULDER; break;
+      case VK_PAD_LTRIGGER: button = kLeftTrigger; break;
+      case VK_PAD_RTRIGGER: button = kRightTrigger; break;
+      default: break;
+    }
     const bool handoff_key = (handoff & button) != 0;
     const bool captured = (capture_epochs[key->UserIndex].load(std::memory_order_acquire) & 1u) != 0;
     if (captured || handoff_key) {
@@ -423,6 +470,8 @@ inline std::string_view ButtonName(uint32_t bit, uint32_t style) {
     case XINPUT_GAMEPAD_Y: return style == 2 ? "Triangle" : style == 3 ? "X" : "Y";
     case XINPUT_GAMEPAD_LEFT_SHOULDER: return style == 2 ? "L1" : style == 3 ? "L" : "LB";
     case XINPUT_GAMEPAD_RIGHT_SHOULDER: return style == 2 ? "R1" : style == 3 ? "R" : "RB";
+    case kLeftTrigger: return style == 2 ? "L2" : style == 3 ? "ZL" : "LT";
+    case kRightTrigger: return style == 2 ? "R2" : style == 3 ? "ZR" : "RT";
     case XINPUT_GAMEPAD_LEFT_THUMB: return "L3";
     case XINPUT_GAMEPAD_RIGHT_THUMB: return "R3";
     case XINPUT_GAMEPAD_START: return style == 2 ? "Options" : style == 3 ? "+" : "Menu";
@@ -436,7 +485,7 @@ inline std::string_view ButtonName(uint32_t bit, uint32_t style) {
 }
 inline std::string ChordName(uint32_t buttons, uint32_t style) {
   std::string output;
-  for (uint32_t bit = 1; bit <= 0x8000; bit <<= 1) {
+  for (uint32_t bit = 1; bit <= kRightTrigger; bit <<= 1) {
     if (!(buttons & bit)) continue;
     if (!output.empty()) output += " + ";
     output += ButtonName(bit, style);

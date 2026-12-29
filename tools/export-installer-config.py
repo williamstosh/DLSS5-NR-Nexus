@@ -267,15 +267,21 @@ def export(ref,version):
                              (1 << n for n in range(10))))
         bit_names.update(A=0x1000,B=0x2000,X=0x4000,Y=0x8000)
         controller = texts["ui/controller.hpp"]
+        bit_names = {"XINPUT_GAMEPAD_" + name: value for name,value in bit_names.items()}
+        # Nexus stores analog trigger chord bits above XInput's digital WORD.
+        # Read their actual production values; older refs have no such bits.
+        for match in re.finditer(r'\b(kLeftTrigger|kRightTrigger)\s*=\s*([^;]+);', controller):
+            value = literals(match[2])
+            if isinstance(value,int): bit_names[match[1]] = value
         valid_bits = re.search(r'\bkButtons\s*=([^;]+);', controller)
-        symbols = re.findall(r'XINPUT_GAMEPAD_(\w+)',valid_bits[1]) if valid_bits else []
+        symbols = re.findall(r'XINPUT_GAMEPAD_\w+|kLeftTrigger|kRightTrigger',valid_bits[1]) if valid_bits else []
         labels = {}
-        for symbol, expression in re.findall(r'case XINPUT_GAMEPAD_(\w+): return (.*?);',controller):
+        for symbol, expression in re.findall(r'case (XINPUT_GAMEPAD_\w+|kLeftTrigger|kRightTrigger): return (.*?);',controller):
             strings = re.findall(r'"([^"]*)"', expression)
             if symbol not in symbols or not strings: continue
             a,b,c = (strings[2],strings[0],strings[1]) if len(strings)==3 else (strings[0],)*3
             labels[bit_names[symbol]] = [a,a,b,c]
-        if len(labels) != len(symbols) or not labels:
+        if len(labels) != len(symbols) or not labels or sum(labels) > fields["UiGamepadMenuChord"]["max"]:
             raise ValueError("Controller button declarations are incomplete")
         minimum = re.search(r'std::popcount\(buttons\)\s*>=\s*(\d+)', controller)
         if not minimum: raise ValueError("Missing Controller chord minimum")

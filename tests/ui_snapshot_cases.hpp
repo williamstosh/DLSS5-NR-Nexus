@@ -1831,6 +1831,30 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "the real narrow embedded surface has control before controller navigation");
       } else {
         frame(); frame();
+        constexpr auto trigger_chord = pad::kLeftTrigger | pad::kRightTrigger;
+        check(runtime::kSetControllerChord.AcceptsValue(static_cast<float>(trigger_chord))
+                  && runtime::kSetControllerChord.AcceptsValue(static_cast<float>(pad::kLeftTrigger | XINPUT_GAMEPAD_A))
+                  && !runtime::kSetControllerChord.AcceptsValue(static_cast<float>(pad::kLeftTrigger))
+                  && pad::ChordName(trigger_chord, 1) == "LT + RT" && pad::ChordName(trigger_chord, 2) == "L2 + R2"
+                  && pad::ChordName(trigger_chord, 3) == "ZL + ZR",
+              "analog chord has real runtime validation and controller-style labels");
+        pad::menu_chord = trigger_chord;
+        frame(); frame();
+        controller_fixture->lt = controller_fixture->rt = .8f;
+        frame(); frame();
+        check(runtime::floating_menu_open, "two analog triggers open the actual floating menu");
+        controller_fixture->lt = .45f;
+        frame(); frame();
+        check(runtime::floating_menu_open, "analog travel inside hysteresis keeps the actual menu open");
+        controller_fixture->lt = controller_fixture->rt = 0.f;
+        frame(); frame();
+        controller_fixture->lt = controller_fixture->rt = .8f;
+        frame(); frame();
+        check(!runtime::floating_menu_open, "fresh analog trigger chord closes the actual menu");
+        controller_fixture->lt = controller_fixture->rt = 0.f;
+        frame(); frame();
+        pad::menu_chord = pad::kDefaultChord;
+        frame(); frame();
         press(pad::kDefaultChord);
         check(runtime::floating_menu_open && pad::gamepad_mode
                   && runtime::menu_host.drawn == runtime::MenuHostState::Surface::FLOATING,
