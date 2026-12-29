@@ -2,6 +2,7 @@
 #pragma once
 
 #include "layer_view_consumed.hpp"
+#include "layer_view_capture_dx.hpp"
 #include "i18n.hpp"
 #include <d3d11_1.h>
 #include <d3d12.h>
@@ -107,6 +108,7 @@ inline std::optional<Details> CurrentGuiInput(reshade::api::effect_runtime* runt
 inline void DrawGui(reshade::api::effect_runtime* runtime) {
   const auto request = GetRequest();
   if (request.mode == Mode::OFF) {
+    SetDx11GuiDevice(runtime, nullptr);
     display.store(Display::OFF, std::memory_order_relaxed);
     return;
   }
@@ -118,6 +120,8 @@ inline void DrawGui(reshade::api::effect_runtime* runtime) {
     return;
   }
   const auto native = NativeDevice(device);
+  SetDx11GuiDevice(runtime, device->get_api() == reshade::api::device_api::d3d11
+      ? reinterpret_cast<ID3D11Device*>(native) : nullptr);
   auto preview = ReadPreview(request.consumer, native, queue->get_native());
   if (!preview && device->get_api() == reshade::api::device_api::d3d11) {
     // The native Direct3D 11 NR producer is a private D3D12 interop consumer.
@@ -245,6 +249,7 @@ inline void FinishGui(reshade::api::command_queue* queue, reshade::api::swapchai
 }
 
 inline void DestroyGui(reshade::api::effect_runtime* runtime) {
+  ForgetDx11GuiDevice(runtime);
   if (!gui_work.load(std::memory_order_acquire)) return;
   std::lock_guard lock(gui_mutex);
   const auto it = gui_surfaces.find(runtime);

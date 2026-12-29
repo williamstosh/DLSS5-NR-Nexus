@@ -510,35 +510,8 @@ inline HRESULT CreateSharedTwin(const D3D11_TEXTURE2D_DESC& source,
                                 DXGI_FORMAT format, UINT bind,
                                 ID3D11Texture2D** twin11,
                                 ID3D12Resource** twin12) {
-  D3D11_FEATURE_DATA_FORMAT_SUPPORT2 support{.InFormat = format};
-  if (SUCCEEDED(bridge.device11->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &support, sizeof(support)))
-      && (support.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_SHAREABLE) == 0) return DXGI_ERROR_UNSUPPORTED;
-  D3D11_TEXTURE2D_DESC desc = {};
-  desc.Width = source.Width;
-  desc.Height = source.Height;
-  desc.MipLevels = 1;
-  desc.ArraySize = 1;
-  desc.Format = format;
-  desc.SampleDesc.Count = 1;
-  desc.Usage = D3D11_USAGE_DEFAULT;
-  desc.BindFlags = bind;
-  desc.MiscFlags =
-      D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
-  HRESULT hr = bridge.device11->CreateTexture2D(&desc, nullptr, twin11);
-  if (FAILED(hr) || *twin11 == nullptr) return FAILED(hr) ? hr : E_FAIL;
-  IDXGIResource1* dxgi = nullptr;
-  HANDLE shared = nullptr;
-  hr = (*twin11)->QueryInterface(IID_PPV_ARGS(&dxgi));
-  if (SUCCEEDED(hr)) {
-    hr = dxgi->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &shared);
-  }
-  ReleaseCom(dxgi);
-  if (SUCCEEDED(hr)) hr = bridge.device12->OpenSharedHandle(shared, IID_PPV_ARGS(twin12));
-  if (shared != nullptr) CloseHandle(shared);
-  if (SUCCEEDED(hr) && *twin12 != nullptr) return S_OK;
-  ReleaseCom(*twin11);
-  ReleaseCom(*twin12);
-  return FAILED(hr) ? hr : E_FAIL;
+  return renodx::addons::dlss5::bridge::CreateSharedDx11Twin(bridge.device11, bridge.device12,
+      source.Width, source.Height, format, bind, twin11, twin12);
 }
 
 // A desc-only D3D12 stand-in for a D3D11 surface the pipeline reads the

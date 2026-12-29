@@ -2,6 +2,7 @@
 #pragma once
 #include "layer_view_consumed.hpp"
 #include "layer_view_native.hpp"
+#include "../bridge/shared_dx11_twin.hpp"
 
 #include <d3d11_4.h>
 #include <vector>
@@ -34,6 +35,34 @@ inline DXGI_FORMAT FloatView(DXGI_FORMAT format, bool depth = false) noexcept {
 
 using Ready = std::function<bool(uintptr_t)>;
 using Retired = std::function<bool()>;
+
+// Only the actual selected GUI host can request a cross-API preview twin.
+// The pointer is lifetime-owned, and changes only on host/route transitions.
+inline std::mutex dx11_gui_mutex;
+inline std::atomic<reshade::api::effect_runtime*> dx11_gui_owner{nullptr};
+inline ComPtr<ID3D11Device> dx11_gui_device;
+
+inline void SetDx11GuiDevice(reshade::api::effect_runtime* runtime, ID3D11Device* device) {
+  if (!device && !dx11_gui_owner.load(std::memory_order_acquire)) return;
+  std::lock_guard lock(dx11_gui_mutex);
+  if (dx11_gui_device.Get() != device) {
+    dx11_gui_device = device;
+  }
+  dx11_gui_owner.store(device ? runtime : nullptr, std::memory_order_release);
+}
+inline void ForgetDx11GuiDevice(reshade::api::effect_runtime* runtime) {
+  if (dx11_gui_owner.load(std::memory_order_acquire) != runtime) return;
+  std::lock_guard lock(dx11_gui_mutex);
+  if (dx11_gui_owner.load(std::memory_order_relaxed) == runtime) {
+    dx11_gui_device.Reset();
+    dx11_gui_owner.store(nullptr, std::memory_order_release);
+  }
+}
+inline ComPtr<ID3D11Device> ReadDx11GuiDevice() {
+  if (!dx11_gui_owner.load(std::memory_order_acquire)) return {};
+  std::lock_guard lock(dx11_gui_mutex);
+  return dx11_gui_device;
+}
 
 inline bool WantsHistory(Request request) noexcept { return request.mode == Mode::VECTOR_CHECK || request.mode == Mode::ALL; }
 
@@ -70,7 +99,8 @@ struct SurfaceDx12 {
   DXGI_FORMAT history_format = DXGI_FORMAT_UNKNOWN;
   std::array<uint32_t, 2> size{}, history_size{};
   bool history_valid = false;
-  bool share_dx11 = false;
+  ComPtr<ID3D11Device> shared_device;
+  ComPtr<ID3D11Texture2D> shared_image;
   HANDLE shared_handle = nullptr;
   ~SurfaceDx12() { if (shared_handle) CloseHandle(shared_handle); }
 };
@@ -103,24 +133,28 @@ class CaptureDx12 {
       surface->request = request;
       surface->previous.reset();
       surface->history_valid = false;
-      const auto target_rest = share_dx11 ? D3D12_RESOURCE_STATE_COMMON : DIAGNOSTIC_READ;
-      if (surface->size != size || !surface->image || surface->share_dx11 != share_dx11) {
+      const auto gui_device = share_dx11 ? ReadDx11GuiDevice() : ComPtr<ID3D11Device>{};
+      const auto target_rest = gui_device ? D3D12_RESOURCE_STATE_COMMON : DIAGNOSTIC_READ;
+      if (surface->size != size || !surface->image || surface->shared_device.Get() != gui_device.Get()) {
         if (surface->shared_handle) CloseHandle(std::exchange(surface->shared_handle, nullptr));
         surface->image.Reset();
-        const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-        const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            .Width = size[0], .Height = size[1], .DepthOrArraySize = 1, .MipLevels = 1,
-            .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {1, 0},
-            .Flags = share_dx11 ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
-                               : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-        if (FAILED(device->CreateCommittedResource(&heap, share_dx11 ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE,
-                                                    &desc, target_rest, nullptr, IID_PPV_ARGS(&surface->image)))) return false;
-        if (share_dx11 && FAILED(device->CreateSharedHandle(surface->image.Get(), nullptr, GENERIC_ALL,
-                                                            nullptr, &surface->shared_handle))) {
-          surface->image.Reset();
-          return false;
+        surface->shared_image.Reset();
+        surface->shared_device.Reset();
+        if (gui_device) {
+          const auto hr = bridge::CreateSharedDx11Twin(gui_device.Get(), device.Get(), size[0], size[1],
+              DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+              surface->shared_image.GetAddressOf(), surface->image.GetAddressOf(), &surface->shared_handle);
+          if (FAILED(hr)) return false;
+          surface->shared_device = gui_device;
+        } else {
+          const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+          const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+              .Width = size[0], .Height = size[1], .DepthOrArraySize = 1, .MipLevels = 1,
+              .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {1, 0},
+              .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+          if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+                                              &desc, target_rest, nullptr, IID_PPV_ARGS(&surface->image)))) return false;
         }
-        surface->share_dx11 = share_dx11;
         surface->size = size;
       }
       // An inaccessible optional sampled plane is absent in the view, not a
