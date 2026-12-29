@@ -47141,9 +47141,14 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       ui::OverviewFeature nr{.icon = ui::MenuGlyph::NEURAL_RENDERING,
           .detail = card.id == ui::CardId::kOffByUser && !enabled.load() ? std::string{} : nr_title, .tone = card.tone};
       DrawNrToggle(text, &nr);
-      const ui::OverviewFeature sr_feature{.icon = ui::MenuGlyph::UPSCALING,
-          .detail = snapshot.monitor.super_resolution.empty() && sr::enabled.load()
-              ? ui::Tr("Waiting for a successful DLSS SR call.") : snapshot.monitor.super_resolution};
+      auto sr_detail=snapshot.monitor.super_resolution;
+      if (feature_warnings.sr_pending) {
+        if (!sr_detail.empty()) sr_detail+=" · ";
+        sr_detail+=ui::Tr("Restart required");
+      } else if (sr_detail.empty() && sr::enabled.load()) {
+        sr_detail=ui::Tr("Waiting for a successful DLSS SR call.");
+      }
+      const ui::OverviewFeature sr_feature{.icon=ui::MenuGlyph::UPSCALING,.detail=std::move(sr_detail)};
       DrawUnifiedDlssSr(text, runtime, true, &sr_feature);
       std::string fg_detail = snapshot.summary.algorithm;
       for (const auto* part : {&snapshot.summary.fg, &snapshot.summary.pacing}) {
@@ -47153,6 +47158,10 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         }
       }
       if (kSetIndependentFg.Displayed() == 0.f && snapshot.monitor.fg_state == ui::MonitorFeatureState::OFF) fg_detail.clear();
+      if (feature_warnings.fg.Count()) {
+        if (!fg_detail.empty()) fg_detail+=" · ";
+        fg_detail+=ui::Tr("Restart required");
+      }
       const ui::OverviewFeature fg{.icon = ui::MenuGlyph::FRAME_GENERATION, .detail = std::move(fg_detail)};
       DrawFgQuickSwitch(runtime, text, &fg, &fg_window.actual);
       const auto hdr_requested = static_cast<hdr::Backend>(hdr::backend.load());
@@ -47166,6 +47175,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           && (hdr_status.state == hdr::State::NATIVE || hdr_status.state == hdr::State::EXTERNAL
               || hdr_status.state == hdr::State::PRESERVED)) {
         hdr_detail = ui::Tr(kHdrOutputs[hdr_status.output - 1]);
+      } else if (feature_warnings.hdr_problem) {
+        hdr_detail=ui::Tr(feature_warnings.hdr_problem);
       } else if (hdr_requested != hdr::Backend::OFF) {
         hdr_detail = ui::Tr("Pending confirmation");
       }
