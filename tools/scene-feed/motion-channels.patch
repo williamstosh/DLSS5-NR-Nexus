@@ -1,0 +1,22 @@
+--- a/source/native/scene_feed/shaders/compose.hlsl
++++ b/source/native/scene_feed/shaders/compose.hlsl
+@@ -258,0 +259,10 @@
++// A binding can select a different pair of components in a packed view.
++float2 ReadVelocity(uint2 at)
++{
++    const float4 value = sceneVelocity.Load(int3(at + origins.zw, 0));
++#ifdef AUDIT_VELOCITY_YZ
++    if (AUDIT_VELOCITY_YZ) return value.yz;
++#endif
++    return value.xy;
++}
++
+@@ -265 +275 @@
+-    return sceneVelocity.Load(int3(Drawn(source, sources.xy) + origins.zw, 0)).xy;
++    return ReadVelocity(Drawn(source, sources.xy));
+@@ -1060 +1070 @@
+-                const float2 upright = sceneVelocity.Load(int3(Matching(texel, sources.zw, sources.xy) + origins.zw, 0)).xy;
++                const float2 upright = ReadVelocity(Matching(texel, sources.zw, sources.xy));
+@@ -1062 +1072 @@
+-                const float2 mirrored = sceneVelocity.Load(int3(Matching(opposite, sources.zw, sources.xy) + origins.zw, 0)).xy;
++                const float2 mirrored = ReadVelocity(Matching(opposite, sources.zw, sources.xy));

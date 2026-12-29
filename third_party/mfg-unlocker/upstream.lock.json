@@ -174,7 +174,7 @@
     },
     "source/native/scene_feed/scene_graph.h": {
       "upstream_sha256": "1f5837afeb9896211e075d03a04700c01ed6f30398004d630c4395283853a231",
-      "sha256": "6df5fec8d0dc7796b669eecd04b37e145d52f86315de15dd801bbacafc3939dc"
+      "sha256": "7c65be02e77925d305ec928c9a8d89ef2dc840371a6eecfe3f720f8188fb5ac6"
     },
     "source/native/scene_feed/shader_threads.h": {
       "upstream_sha256": "62e4429c731335461420804870b4e454cafc17ec3ed347c8f2b833eb8bf8700c",
@@ -186,7 +186,7 @@
     },
     "source/native/scene_feed/shaders/compose.hlsl": {
       "upstream_sha256": "3e4486efdf26b5aff6a98f2b0c23e349c3b2684c4fd701fbaff22d3b9f7ca1ea",
-      "sha256": "3e4486efdf26b5aff6a98f2b0c23e349c3b2684c4fd701fbaff22d3b9f7ca1ea"
+      "sha256": "1e96b66ee6ca4cb8bfacda94140cc742e0301566a971c2fd5387557935b75c58"
     },
     "source/native/scene_feed/shaders/compose_layout.hlsli": {
       "upstream_sha256": "9eceddc4988f2b146a5b5186d901ea47a6a5b435b814623341f4720920ee8510",

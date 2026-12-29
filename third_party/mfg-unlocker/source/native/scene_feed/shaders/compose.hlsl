@@ -256,13 +256,23 @@ float SceneDepthAt(uint2 at)
     return sceneDepth.Load(int3(Drawn(source, sizes.zw) + origins.xy, 0));
 }
 
+// A binding can select a different pair of components in a packed view.
+float2 ReadVelocity(uint2 at)
+{
+    const float4 value = sceneVelocity.Load(int3(at + origins.zw, 0));
+#ifdef AUDIT_VELOCITY_YZ
+    if (AUDIT_VELOCITY_YZ) return value.yz;
+#endif
+    return value.xy;
+}
+
 // What the game's velocity texture stores under output texel `at` (with modes.y).
 float2 StoredAsWritten(uint2 at)
 {
     uint2 source = Matching(at, sizes.xy, sources.xy);
     if (flips.y != 0u)
         source.y = sources.y - 1u - source.y;
-    return sceneVelocity.Load(int3(Drawn(source, sources.xy) + origins.zw, 0)).xy;
+    return ReadVelocity(Drawn(source, sources.xy));
 }
 
 // camerasolve.1, a diagnostic ([SceneFeed] IgnoreVelocity): whether the game's vector at output texel `at` is hidden from the
@@ -1057,9 +1067,9 @@ void AuditCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
             {
                 const float before = LumaBeforeAt(int2(texel), JitterStep()) * 255.0;
                 const uint same = uint(abs(now - before) + 0.5);
-                const float2 upright = sceneVelocity.Load(int3(Matching(texel, sources.zw, sources.xy) + origins.zw, 0)).xy;
+                const float2 upright = ReadVelocity(Matching(texel, sources.zw, sources.xy));
                 const uint2 opposite = uint2(texel.x, sources.w - 1u - texel.y);
-                const float2 mirrored = sceneVelocity.Load(int3(Matching(opposite, sources.zw, sources.xy) + origins.zw, 0)).xy;
+                const float2 mirrored = ReadVelocity(Matching(opposite, sources.zw, sources.xy));
                 const bool uprightEmpty = upright.x == 0.0 && (grid.w != 0u || upright.y == 0.0);
                 const bool mirroredEmpty = mirrored.x == 0.0 && (grid.w != 0u || mirrored.y == 0.0);
                 if (uprightEmpty && mirroredEmpty)

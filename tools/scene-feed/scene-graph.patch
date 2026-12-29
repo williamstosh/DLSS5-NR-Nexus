@@ -1,0 +1,80 @@
+--- a/source/native/scene_feed/scene_graph.h
++++ b/source/native/scene_feed/scene_graph.h
+@@ -35,2 +35,5 @@
+     uint32_t historical = 0;
++    // Nexus: optional confirmed roles in the compact edge arrays. All
++    // edges still participate in this invocation's display walk.
++    uint8_t directedDepth = kReads, directedMotion = kReads, directedOutput = kWrites;
+     void Read(Id id, bool fromHistory = false) noexcept
+@@ -165,2 +168,3 @@
+     Evidence depth, motion;
++    uint64_t directedDepth = 0, directedMotion = 0;
+     Outputs outputs;
+@@ -341,2 +345,3 @@
+         Found found[2];
++        Evidence boundDepth, boundMotion;
+         // A bit per picture waited for, so that most steps are passed over at one look. Two pictures may share one.
+@@ -356,3 +361,6 @@
+                     // Titanfall 2's later passes read the mask beside the picture too: the picture's place is the one meant.
+-                    if (!((s.masks >> w) & 1u)) { ++pictures; slot = w; }
++                    if (s.directedOutput < s.writes ? s.directedOutput == w : !((s.masks >> w) & 1u)) {
++                        ++pictures;
++                        slot = w;
++                    }
+                     through = through && behind[i];
+@@ -373,2 +381,5 @@
+             Evidence local;
++            const bool output = s.directedOutput < s.writes && slot == s.directedOutput;
++            const bool match = output || s.directedOutput >= s.writes;
++            uint64_t velocity = 0;
+             for (size_t i = 0; i < count; ++i) {
+@@ -381,2 +392,9 @@
+                 if (!reads) continue;
++                // A location only applies to an actual, contributing
++                // binding. Different confirmed resources remain ambiguous.
++                const auto role = c.motion ? s.directedMotion : s.directedDepth;
++                if (match && role < s.reads && s.read[role] == c.resource) {
++                    (c.motion ? boundMotion : boundDepth).Consider(c.key, 1);
++                    if (c.motion) velocity = c.key;
++                }
+                 const uint32_t value = (s.temporal ? 100u : 30u) + (c.motion && feedback.Standing(frame) == c.key ? 20u : 0u);
+@@ -385,3 +403,4 @@
+             }
+-            if (s.temporal && local.Winner() && s.pipeline) {
++            if (!velocity) velocity = local.Winner();
++            if (s.temporal && match && (velocity || output) && s.pipeline) {
+                 Found& kind = found[s.other || s.clipped ? 1 : 0];
+@@ -389,3 +408,3 @@
+                     kind.step = &s;
+-                    kind.motion = local.Winner();
++                    kind.motion = velocity;
+                     if (pictures == 1) kind.slot = slot;
+@@ -425,4 +444,8 @@
+         }
++        out.directedDepth = boundDepth.Winner();
++        out.directedMotion = boundMotion.Winner();
+         for (size_t i = 0; i < count; ++i) if (scores[i]) {
+             out.linked[out.linkedCount++] = pool[i].key;
++            const auto bound = pool[i].motion ? out.directedMotion : out.directedDepth;
++            if (bound && pool[i].key != bound) { scores[i] = 0; continue; }
+             if (!pool[i].motion && feedback.Verified(false,frame) == pool[i].key) scores[i] += 80;
+@@ -436,3 +459,3 @@
+         // cannot identify a unique substitution point.
+-        if (out.temporal != 1 || out.motion.Winner() != out.passMotion || out.displayedSlot == kWrites)
++        if (out.temporal != 1 || (out.passMotion && out.motion.Winner() != out.passMotion) || out.displayedSlot == kWrites)
+             out.pipeline = 0;
+@@ -508,4 +531,9 @@
+     {
++        Finish(displayed, trace.Resolve(displayed, pool, count, feedback, frame));
++    }
++    // Nexus: commit an already resolved trace before resetting that same trace.
++    void Finish(Id displayed, const Result& resolved) noexcept
++    {
+         const auto previousSlot = last.displayedSlot;
+-        last = trace.Resolve(displayed, pool, count, feedback, frame);
++        last = resolved;
+         lastSteps = trace.Size();
+@@ -521,2 +549,3 @@
+     {
++        if (const auto bound = motion ? last.directedMotion : last.directedDepth) return bound;
+         const auto key = motion ? feedback.Standing(frame) : feedback.Verified(false,frame);

@@ -27,7 +27,6 @@ TESTS = ('scene_graph', 'live_policy', 'mip_bias_policy', 'census_policy',
          'engine_fingerprint', 'constant_copies', 'game_inputs', 'd3d12_bindings', 'vulkan_observer',
          'vulkan_camera', 'vulkan_camera_routes', 'ue3_policy', 'unity_urp', 'unreal_cvars',
          'fromsoft_screen', 'fromsoft_older')
-CAMERA_PATCH = Path(__file__).with_name('vulkan-camera-bridge.patch')
 CAMERA_ADAPTED = {NATIVE + 'scene_feed/vulkan_camera.' + ext for ext in ('cpp', 'h')}
 
 
@@ -82,10 +81,10 @@ inline bool ReadRdef(const uint8_t* part, uint32_t size, ShaderRegisters* out, u
 """ + source[end:]
 
 
-def camera_adapter(name, source):
-    """Replay the reviewed local camera delta on the localized upstream source."""
+def apply_adapter(name, source, patch):
+    """Replay the reviewed delta on the localized upstream source."""
     prior = source.decode('utf-8').splitlines(keepends=True)
-    edits = CAMERA_PATCH.read_text(encoding='utf-8').splitlines(keepends=True)
+    edits = Path(__file__).with_name(patch).read_text(encoding='utf-8').splitlines(keepends=True)
     begin = edits.index(f'+++ b/{name}\n') + 1
     after = []
     cursor = 0
@@ -100,7 +99,7 @@ def camera_adapter(name, source):
             continue
         if line[0] in ' -':
             if cursor >= len(prior) or prior[cursor] != line[1:]:
-                raise ValueError(f'Review Vulkan camera patch context for {name}:{cursor + 1}')
+                raise ValueError(f'Review {patch} context for {name}:{cursor + 1}')
             cursor += 1
         if line[0] in ' +':
             after.append(line[1:])
@@ -170,18 +169,7 @@ def subset(tree):
 
         local = INCLUDE.sub(resolve, data) if name.endswith(('.h', '.cpp', '.hlsl', '.hlsli')) else data
         if name == FEED + 'scene_graph.h':
-            # DX11 has already resolved the displayed image when disambiguating borrowed history.
-            original = b'''        const auto previousSlot = last.displayedSlot;
-        last = trace.Resolve(displayed, pool, count, feedback, frame);'''
-            if local.count(original) != 1:
-                raise ValueError('Review the scene graph result handoff against upstream Discovery::Finish')
-            local = local.replace(original, b'''        Finish(displayed, trace.Resolve(displayed, pool, count, feedback, frame));
-    }
-    // Nexus: commit an already resolved trace before resetting that same trace.
-    void Finish(Id displayed, const Result& resolved) noexcept
-    {
-        const auto previousSlot = last.displayedSlot;
-        last = resolved;''')
+            local = apply_adapter(name, local, 'scene-graph.patch')
         if name == NATIVE + 'scene_feed/d3d12_bindings.h':
             local = binding_layout(local)
         if name == NATIVE + 'game_inputs/game_inputs_abi.h':
@@ -260,6 +248,8 @@ def subset(tree):
             if local.count(formats) != 1:
                 raise ValueError('Review the upstream DepthReadable plane formats')
             local = local.replace(formats, b'    case DXGI_FORMAT_R16_FLOAT:\n' + formats)
+        if name == FEED + 'shaders/compose.hlsl':
+            local = apply_adapter(name, local, 'motion-channels.patch')
         if name == NATIVE + 'scene_feed/shaders/compose_layout.hlsli':
             block = b'#define AUDIT_BLOCK 8u'
             if local.count(block) != 1 or b'#ifndef AUDIT_BLOCK' in local:
@@ -268,7 +258,7 @@ def subset(tree):
         if name in (FEED + 'census_policy.h', 'tests/analyze_scenefeed_census.py'):
             local = census_rgba16_unorm(name, local)
         if name in CAMERA_ADAPTED:
-            local = camera_adapter(name, local)
+            local = apply_adapter(name, local, 'vulkan-camera-bridge.patch')
         files[name] = (data, local)
     source = (tree / DISCOVERY).resolve(strict=True)
     if not source.is_relative_to(tree) or not source.is_file():

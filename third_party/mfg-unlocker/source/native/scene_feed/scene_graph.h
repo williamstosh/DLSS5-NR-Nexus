@@ -33,6 +33,9 @@ struct Step
 
     // Only a picture last written on a previous frame may serve as history.
     uint32_t historical = 0;
+    // Nexus: optional confirmed roles in the compact edge arrays. All
+    // edges still participate in this invocation's display walk.
+    uint8_t directedDepth = kReads, directedMotion = kReads, directedOutput = kWrites;
     void Read(Id id, bool fromHistory = false) noexcept
     {
         if (!id) return;
@@ -163,6 +166,7 @@ struct Evidence
 struct Result
 {
     Evidence depth, motion;
+    uint64_t directedDepth = 0, directedMotion = 0;
     Outputs outputs;
     bool HasLinks(bool vectors) const noexcept { return (vectors ? motion : depth).score != 0; }
     Id pipeline = 0;
@@ -339,6 +343,7 @@ public:
         // The temporal passes that may be the anti-aliasing, and the others: those count only where there is none of the first.
         struct Found { const Step* step = nullptr; uint64_t motion = 0; uint32_t slot = kWrites, count = 0; };
         Found found[2];
+        Evidence boundDepth, boundMotion;
         // A bit per picture waited for, so that most steps are passed over at one look. Two pictures may share one.
         std::array<uint64_t, 32> waited{};
         const auto bit = [](Id id) { return uint32_t((uint64_t(id) * 0x9E3779B97F4A7C15ull) >> 53); };
@@ -354,7 +359,10 @@ public:
                 for (uint32_t i = 0; i < size; ++i) if (s.write[w] == front[i]) {
                     ++linkedWrites;
                     // Titanfall 2's later passes read the mask beside the picture too: the picture's place is the one meant.
-                    if (!((s.masks >> w) & 1u)) { ++pictures; slot = w; }
+                    if (s.directedOutput < s.writes ? s.directedOutput == w : !((s.masks >> w) & 1u)) {
+                        ++pictures;
+                        slot = w;
+                    }
                     through = through && behind[i];
                     if (!s.preserves) {
                         --size;
@@ -371,6 +379,9 @@ public:
             }
             ++out.visited;
             Evidence local;
+            const bool output = s.directedOutput < s.writes && slot == s.directedOutput;
+            const bool match = output || s.directedOutput >= s.writes;
+            uint64_t velocity = 0;
             for (size_t i = 0; i < count; ++i) {
                 const auto& c = pool[i];
                 if (!c.draws || !c.resource || !c.key || (c.motion && feedback.Rejected(c.key, frame))) continue;
@@ -379,15 +390,23 @@ public:
                 if (!c.motion && c.resource == s.depth)
                     scores[i] = (std::max)(scores[i], 45u);
                 if (!reads) continue;
+                // A location only applies to an actual, contributing
+                // binding. Different confirmed resources remain ambiguous.
+                const auto role = c.motion ? s.directedMotion : s.directedDepth;
+                if (match && role < s.reads && s.read[role] == c.resource) {
+                    (c.motion ? boundMotion : boundDepth).Consider(c.key, 1);
+                    if (c.motion) velocity = c.key;
+                }
                 const uint32_t value = (s.temporal ? 100u : 30u) + (c.motion && feedback.Standing(frame) == c.key ? 20u : 0u);
                 scores[i] = (std::max)(scores[i], value);
                 if (c.motion) local.Consider(c.key, value);
             }
-            if (s.temporal && local.Winner() && s.pipeline) {
+            if (!velocity) velocity = local.Winner();
+            if (s.temporal && match && (velocity || output) && s.pipeline) {
                 Found& kind = found[s.other || s.clipped ? 1 : 0];
                 if (++kind.count == 1) {
                     kind.step = &s;
-                    kind.motion = local.Winner();
+                    kind.motion = velocity;
                     if (pictures == 1) kind.slot = slot;
                 }
             }
@@ -423,8 +442,12 @@ public:
             out.displayedSlot = chosen.slot;
             FollowMotion(out, *selected, pool, count);
         }
+        out.directedDepth = boundDepth.Winner();
+        out.directedMotion = boundMotion.Winner();
         for (size_t i = 0; i < count; ++i) if (scores[i]) {
             out.linked[out.linkedCount++] = pool[i].key;
+            const auto bound = pool[i].motion ? out.directedMotion : out.directedDepth;
+            if (bound && pool[i].key != bound) { scores[i] = 0; continue; }
             if (!pool[i].motion && feedback.Verified(false,frame) == pool[i].key) scores[i] += 80;
             (pool[i].motion ? out.motion : out.depth).Consider(pool[i].key, scores[i]);
         }
@@ -434,7 +457,7 @@ public:
         }
         // Repeated submissions of the same pipeline or multiple plausible temporal stages
         // cannot identify a unique substitution point.
-        if (out.temporal != 1 || out.motion.Winner() != out.passMotion || out.displayedSlot == kWrites)
+        if (out.temporal != 1 || (out.passMotion && out.motion.Winner() != out.passMotion) || out.displayedSlot == kWrites)
             out.pipeline = 0;
         if (out.pipeline) {
             unsigned calls = 0;
@@ -524,6 +547,7 @@ public:
     }
     uint64_t Preferred(bool motion, uint64_t frame) const noexcept
     {
+        if (const auto bound = motion ? last.directedMotion : last.directedDepth) return bound;
         const auto key = motion ? feedback.Standing(frame) : feedback.Verified(false,frame);
         if (key && (!last.HasLinks(motion) || last.Linked(key))) return key;
         return motion ? motion_.Pick() : last.depth.tied ? Settled() : depth_.Pick();
