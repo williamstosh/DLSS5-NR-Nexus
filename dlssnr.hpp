@@ -46096,11 +46096,14 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
                                   ui::ToU32(glow), ui::ToU32(clear), ui::ToU32(clear), ui::ToU32(clear));
     // Abstract N/slash motif of the approved concept. The plugin's official
     // name and existing asset/branding contract remain unchanged.
-    const ImVec2 points[]{ImVec2(at.x + font * .05f, at.y + font * .88f),
-        ImVec2(at.x + font * .48f, at.y + font * .12f),
-        ImVec2(at.x + font * 1.04f, at.y + font * .80f),
-        ImVec2(at.x + font * 1.43f, at.y + font * .10f)};
-    draw->AddPolyline(points, 4, ink, ImDrawFlags_None, font * .13f);
+    const auto mark_at = [&](float x, float y) { return ImVec2(at.x + x * font, at.y + y * font); };
+    // Three angular bars with separated diagonal cuts echo the concept's
+    // geometric N, with the brighter edge reserved for its rising stroke.
+    draw->AddQuadFilled(mark_at(.02f,.88f), mark_at(.22f,.88f), mark_at(.61f,.28f), mark_at(.49f,.12f), ink);
+    draw->AddQuadFilled(mark_at(.49f,.12f), mark_at(.64f,.02f), mark_at(1.10f,.64f), mark_at(.98f,.79f),
+                        ui::ToU32(ui::CurrentTheme().accent_hover));
+    draw->AddQuadFilled(mark_at(.56f,.38f), mark_at(.68f,.20f), mark_at(1.08f,.76f), mark_at(.94f,.88f), ink);
+    draw->AddQuadFilled(mark_at(1.10f,.64f), mark_at(1.28f,.79f), mark_at(1.65f,.02f), mark_at(1.45f,.02f), ink);
     ImGui::SetCursorScreenPos(ImVec2(at.x + mark, at.y));
     ImGui::TextUnformatted(NR_NEXUS_ADDON_NAME);
     const float title_width = ImGui::CalcTextSize(NR_NEXUS_ADDON_NAME).x;
