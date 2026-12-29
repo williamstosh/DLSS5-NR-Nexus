@@ -1205,7 +1205,7 @@ inline void RunReportIssueJob() {
     approved_redaction=issue_report::review_redaction;
   }
   if (!copy_only && !copy_link_only && !scope_confirmed) {
-    issue_report::step=Step::kDone;
+    issue_report::step=issue_report::Step::kDone;
     return;
   }
   const auto& redaction=approved_redaction;
