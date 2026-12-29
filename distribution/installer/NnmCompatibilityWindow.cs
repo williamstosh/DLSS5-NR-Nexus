@@ -210,7 +210,7 @@ namespace NexusSetup
             var detailList = Stack();
             details.Content = detailList;
             body.Children.Add(details);
-            bool refreshing = false, refreshAgain = false, closed = false, localAction = false;
+            bool refreshing = false, refreshAgain = false, closed = false, localAction = false, preparationFailed = false;
             Button submit = null, retry = null, export = null, cancelUpload = null;
             CommunityPreview latest = null;
             Func<Task> refresh = async () => {
@@ -228,7 +228,11 @@ namespace NexusSetup
                         T("Calibration events") + ": " + value.CalibrationCount + "\n" +
                         T("Received") + ": " + value.Received + "    ·    " + T("Pending") + ": " + value.Pending +
                         (value.Invalid == 0 ? "" : "\n" + T("Results excluded locally") + ": " + value.Invalid);
-                    if (value.Pending != 0 && !value.Configured && send == null) {
+                    if (preparationFailed) {
+                        status.Text = T("Could not prepare the contribution. Try again.");
+                    } else if (value.State == "cancelled" && value.Pending != 0) {
+                        status.Text = T("Upload cancelled. Unreceived results are kept locally.");
+                    } else if (value.Pending != 0 && !value.Configured && send == null) {
                         status.Text = T("Saved locally. Online intake is not configured.");
                     } else if (running || localAction) {
                         status.Text = T("Preparing contribution...");
@@ -260,13 +264,15 @@ namespace NexusSetup
                 } finally { refreshing = false; }
             };
             Func<bool, Task> start = async retryOnly => {
+                preparationFailed = false;
                 submit.IsEnabled = retry.IsEnabled = false;
                 status.Text = T("Preparing contribution...");
                 try {
                     await StartContribution(store, retryOnly ? (Func<bool>)store.Retry : store.Freeze, send);
                 } catch (Exception) {
-                    if (!closed) status.Text = T("Some results are still pending. You can retry or export them.");
-                } finally { await refresh(); }
+                    preparationFailed = true;
+                }
+                await refresh();
             };
             submit = Btn("Send anonymous game results", "SendAnonymousGameResults", async () => await start(false), true);
             retry = Btn("Retry pending results", "RetryCommunityResults", async () => await start(true));
@@ -277,7 +283,8 @@ namespace NexusSetup
                         if (communityRunCancel != null && communityTask != null && !communityTask.IsCompleted)
                             communityRunCancel.Cancel();
                     }
-                } finally { localAction = false; await refresh(); }
+                } finally { localAction = false; }
+                await refresh();
             });
             export = Btn("Export pending results", "ExportCommunityResults", async () => {
                 using (var picker = new System.Windows.Forms.FolderBrowserDialog()) {
@@ -292,8 +299,13 @@ namespace NexusSetup
             });
             foreach (var b in new[] { submit, retry, cancelUpload, export }) {
                 b.IsEnabled = false;
+                b.Content = Label((string)b.Content, 14);
+                b.MaxWidth = 275;
                 actions.Children.Add(b);
             }
+            actions.SizeChanged += (s,e) => {
+                foreach (Button b in actions.Children) b.MaxWidth = Math.Max(100, e.NewSize.Width - 6);
+            };
             details.Expanded += async (s,e) => await refresh();
             // While a transfer is in progress, show real journal counts even
             // if the other host is doing the sending. No polling while closed.

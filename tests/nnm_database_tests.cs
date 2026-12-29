@@ -461,7 +461,9 @@ namespace NexusSetup
             string[] labels = { "Compatibility", "Recommended settings", "Submit compatibility report", "Compatibility reports",
                 "Game ID (e.g. the-forest)", "Works", "Partly works", "Does not work", "Off", "Include local rules",
                 "Notes (optional, no personal details)", "Import report", "Route", "Preview report", "Save JSON locally", "Open GitHub draft",
-                "Opening a draft sends its contents to GitHub. You decide whether to publish it.", "Database licenses", "Render resolution" };
+                "Opening a draft sends its contents to GitHub. You decide whether to publish it.", "Database licenses", "Render resolution", "Send anonymous game results", "No new results to contribute.",
+                "Results received for private review.", "Saved locally. Online intake is not configured.", "Contribution details",
+                "Cancel pending upload", "Export pending results", "Manual report options", "Calibration events" };
             foreach (string code in NnmLanguage.Codes) {
                 var language = new NnmLanguage(code);
                 Check(labels.All(key => language.Has(key) && language.T(key).Length > 0), "localized report labels " + code);
@@ -471,8 +473,133 @@ namespace NexusSetup
             var field = typeof(NnmWindow).GetField("compatibility", BindingFlags.Instance | BindingFlags.NonPublic);
             var button = (Button)field.GetValue(window);
             button.Measure(new Size(140, Double.PositiveInfinity));
-            Check(!button.IsEnabled && button.DesiredSize.Width <= 140 && AutomationProperties.GetName(button).Length > 0,
-                "detached narrow compatibility control and accessible name");
+            Check(button.IsEnabled && button.DesiredSize.Width <= 140 && AutomationProperties.GetName(button).Length > 0,
+                "cross-game compatibility control enabled, narrow layout and accessible name");
+        }
+
+
+        static void WriteContributionSummary(string root, string game, string api, string route)
+        {
+            var report = NnmCompatibilityReport.New(game, "3.0.0", api, route).Obj("report");
+            report.Remove("notes");
+            report.Obj("results").Obj("sr")["status"] = "passed";
+            report.Obj("results").Obj("sr")["depth"] = "native";
+            var identity = new Dictionary<string, object> {
+                { "platform", "steam" }, { "app_id", game == "first-game" ? "100" : "200" },
+                { "executable", game + ".exe" }, { "exe_version", "1.0" }
+            };
+            var observation = new Dictionary<string, object> {
+                { "consumer", "sr" }, { "field", "depth" }, { "requested", true },
+                { "actual", true }, { "source", "native" }, { "status", "consumed" }
+            };
+            var summary = new Dictionary<string, object> {
+                { "report", report }, { "identity", identity }, { "observations", new object[] { observation } }
+            };
+            var logical = new Dictionary<string, object>(summary) { { "rules", new object[0] } };
+            var fragment = new Dictionary<string, object> {
+                { "report_id", report.Str("report_id") },
+                { "object_digest", NnmAssets.HashText(NnmDatabase.Canonical(logical) + "\n").ToLowerInvariant() },
+                { "part_index", 0 }, { "part_count", 1 }, { "kind", "summary" }, { "value", summary }
+            };
+            string payload = NnmDatabase.Canonical(fragment) + "\n";
+            string id = Guid.NewGuid().ToString("N");
+            var record = new Dictionary<string, object> {
+                { "record_id", id }, { "digest", NnmAssets.HashText(payload).ToLowerInvariant() }, { "payload", payload }
+            };
+            var index = new Dictionary<string, object> { { "schema", 1 }, { "parts", new object[] { id } } };
+            Directory.CreateDirectory(Path.Combine(root, "parts"));
+            Directory.CreateDirectory(Path.Combine(root, "observations"));
+            File.WriteAllText(Path.Combine(root, "parts", id + ".json"), NnmDatabase.Canonical(record) + "\n", NnmDatabase.Utf8);
+            File.WriteAllText(Path.Combine(root, "observations", new string(game == "first-game" ? 'a' : 'b', 64) + ".json"),
+                NnmDatabase.Canonical(index) + "\n", NnmDatabase.Utf8);
+        }
+
+        static T ControlOf<T>(DependencyObject parent, string name) where T : FrameworkElement
+        {
+            var match = parent as T;
+            if (match != null && match.Name == name) return match;
+            foreach (var child in LogicalTreeHelper.GetChildren(parent).OfType<DependencyObject>()) {
+                var result = ControlOf<T>(child, name);
+                if (result != null) return result;
+            }
+            return null;
+        }
+
+        sealed class FixtureContext : System.Threading.SynchronizationContext
+        {
+            readonly System.Collections.Concurrent.ConcurrentQueue<Action> continuations =
+                new System.Collections.Concurrent.ConcurrentQueue<Action>();
+            public override void Post(System.Threading.SendOrPostCallback callback, object state)
+            {
+                continuations.Enqueue(() => callback(state));
+            }
+            internal void Drain()
+            {
+                Action action;
+                while (continuations.TryDequeue(out action)) action();
+            }
+        }
+
+        static void AwaitUi(Func<bool> condition)
+        {
+            var context = (FixtureContext)System.Threading.SynchronizationContext.Current;
+            var until = DateTime.UtcNow.AddSeconds(12);
+            while (!condition()) {
+                context.Drain();
+                if (DateTime.UtcNow > until) throw new InvalidOperationException("Timed out waiting for the contribution control.");
+                System.Threading.Thread.Sleep(15);
+            }
+        }
+        static void CommunityUi(string root)
+        {
+            var directory = Path.Combine(root, "community-wpf");
+            WriteContributionSummary(directory, "first-game", "dx11", "native");
+            WriteContributionSummary(directory, "second-game", "dx12", "carrier");
+            var store = new NnmCommunity(directory);
+            Check(store.Preview().Games == 2 && store.Preview().ObservationCount == 2 &&
+                store.Preview().Pending == 0, "two real-shaped anonymous game observations in shared local store");
+            var manager = new NnmWindow(root, root, null, false, root, null);
+            int calls = 0;
+            var dialog = new Window();
+            var body = new StackPanel();
+            dialog.Content = body;
+            manager.AddContribution(dialog, body, store, wire => {
+                var batch = NnmDatabase.ParseObject(NnmDatabase.Utf8.GetBytes("{\"schema_version\":1,\"batch\":" + wire + "}"),
+                    512 * 1024).Obj("batch");
+                var rows = batch.Rows("records").Select(r => (object)new Dictionary<string,object> {
+                    { "record_id", r.Str("record_id") }, { "digest", r.Str("digest") }, { "status", "accepted" }
+                }).ToArray();
+                var receipt = new Dictionary<string,object> {
+                    { "intake_schema", 1 }, { "dataset", "scene-feed" }, { "batch_id", batch.Str("batch_id") },
+                    { "digest", batch.Str("digest") }, { "receipt_id", Guid.NewGuid().ToString("N") },
+                    { "status", "received" }, { "records", rows }
+                };
+                System.Threading.Interlocked.Increment(ref calls);
+                return new CommunityResponse { Code = 200, Body = NnmDatabase.Canonical(receipt) + "\n" };
+            });
+            var previousContext = System.Threading.SynchronizationContext.Current;
+            System.Threading.SynchronizationContext.SetSynchronizationContext(new FixtureContext());
+            dialog.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent, dialog));
+            try {
+                var submit = ControlOf<Button>(body, "SendAnonymousGameResults");
+                var count = ControlOf<TextBlock>(body, "CommunityCounts");
+                var status = ControlOf<TextBlock>(body, "CommunityStatus");
+                var details = ControlOf<Expander>(body, "ContributionDetails");
+                AwaitUi(() => submit.IsEnabled);
+                Check(!String.IsNullOrEmpty(AutomationProperties.GetName(submit)) && count.Text.Contains("2"), "production contribution controls accessible and count both games");
+                details.IsExpanded = true;
+                var list = (StackPanel)details.Content;
+                AwaitUi(() => list.Children.OfType<TextBlock>().Any(t => t.Text.Contains("first-game")) &&
+                    list.Children.OfType<TextBlock>().Any(t => t.Text.Contains("second-game")));
+                Check(!body.Children.OfType<TextBox>().Any(), "read-only details and no required form");
+                submit.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, submit));
+                AwaitUi(() => calls > 0 && store.Preview().Received == 2 && !submit.IsEnabled);
+                var language = (NnmLanguage)typeof(NnmWindow).GetField("lang", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(manager);
+                AwaitUi(() => status.Text == language.T("Results received for private review."));
+                Check(calls == 1 && store.Preview().Records == 0 && store.Preview().Pending == 0,
+                    "one actual WPF command receives both games through the shared queue");
+                Check(!submit.IsEnabled, "no duplicate send of already received results");
+            } finally { System.Threading.SynchronizationContext.SetSynchronizationContext(previousContext); dialog.Close(); manager.Close(); }
         }
 
         [STAThread]
@@ -503,6 +630,7 @@ namespace NexusSetup
                 ReviewedEngineRule();
                 Reports(args[0]);
                 Locales(args[0]);
+                CommunityUi(args[0]);
                 Console.WriteLine("TOTAL " + count);
                 return 0;
             } catch (Exception ex) { Console.WriteLine(ex); return 1; }
