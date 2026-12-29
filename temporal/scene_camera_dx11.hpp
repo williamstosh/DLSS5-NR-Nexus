@@ -254,14 +254,9 @@ struct ProgramCamera {
       return false;
     }
     if (!evidence->image_history || !direction_known) return true;
-    if (!(transform[15] > 1.e-9)) return false;
-    std::array<float, 16> rows;
-    for (uint32_t i = 0; i < rows.size(); ++i) {
-      rows[4 * (i % 4) + i / 4] = static_cast<float>(transform[i] / transform[15]);
-    }
-    if (!policy::UnrealCamera(rows.data(), evidence->clip_to_previous.data())) return false;
+    if (!PassConstants::ClipToPrevious(transform, evidence->clip_to_previous)) return false;
     if (value != "view-ray-prev-xyw") {
-      for (uint32_t i = 0; i < rows.size(); ++i) {
+      for (uint32_t i = 0; i < transform.size(); ++i) {
         evidence->clip_to_previous_full[i] = transform[i] / transform[15];
       }
     }

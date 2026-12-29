@@ -566,6 +566,105 @@ void RotatingProducer(ID3D11DeviceContext* context) {
   }
 }
 
+void PreviousCamera(ID3D11DeviceContext* context) {
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  ComPtr<ID3D11DeviceContext1> ranged;
+  ComPtr<ID3D11Buffer> ring;
+  D3D11_BUFFER_DESC cb{.ByteWidth = 1024, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+  Resources resources;
+  D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+                           .Format = DXGI_FORMAT_R32_TYPELESS, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+  Check(SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&ranged))) && SUCCEEDED(device->CreateBuffer(&cb, nullptr, &ring))
+            && SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &resources.inputs[0])), "sampled camera resources");
+  const auto depth = Plane(21, 0, DXGI_FORMAT_R32_FLOAT, Kind::DEPTH);
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    const bool relative = mode == 0;
+    const UINT slot = relative ? 0 : 2;
+    auto program = std::make_shared<db::program::Bindings>();
+    auto& z = program->Get(db::Field::DEPTH);
+    z = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.srv", .value = "srv", .count = 1};
+    auto& camera = program->Get(db::Field::CAMERA);
+    camera = {.state = db::State::LEARNING, .slot = slot, .method = "shader.cbv", .value = "inverse-vp-prev",
+              .words = {slot, 192, 256}, .count = 3};
+    if (relative) {
+      camera.value = "inverse-vp-origin-xyw";
+      camera.words = {slot, 16, 80, 96};
+      camera.count = 4;
+    }
+    Pass pass{.frame = {2, 13, WIDTH, HEIGHT}, .shader = {.buffers = 5, .reflected = true, .globals_registers = 10},
+              .inputs = {depth}, .outputs = {Plane(22, 0, DXGI_FORMAT_R16G16_FLOAT, Kind::MOTION)},
+              .input_count = 1, .output_count = 1};
+    discovery::ProgramRoles::ShaderBindings projection;
+    Check(discovery::ProgramRoles::Resolve(&pass, program, &projection).depth == 0 && !projection,
+          "a learning camera cannot authorize a constant read or block independent depth");
+    camera.state = db::State::CONFIRMED;
+    z.slot = 1;
+    Check(discovery::ProgramRoles::Resolve(&pass, program, &projection).depth == UINT32_MAX && !projection,
+          "a camera without its matched depth leaves ordinary discovery open");
+    z.slot = 0;
+    const auto roles = discovery::ProgramRoles::Resolve(&pass, program, &projection);
+    Check(projection && roles.depth == 0, "pair belongs to the sampled device depth");
+    const auto tracker = std::make_unique<discovery::Tracker>();
+    tracker->Begin(pass.frame, true, true);
+    tracker->Draw({.colors = {depth}, .viewport = {.Width = float(WIDTH), .Height = float(HEIGHT)}}, 32);
+    internal::Constants constants;
+    constants.Begin(context, false);
+    const UINT first = 16, count = 32;
+    ranged->PSSetConstantBuffers1(slot, 1, ring.GetAddressOf(), &first, &count);
+    constants.Read(context, &resources, false, &pass, projection);
+    std::array<std::byte, 1024> upload{};
+    const auto put = [&](size_t offset, const auto& values) {
+      std::memcpy(upload.data() + 16 * first + offset, values.data(), sizeof(values));
+    };
+    using Matrix = std::array<float, 16>;
+    const Matrix inverse{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 8, 0};
+    if (relative) {
+      put(16, inverse);
+      put(80, std::array{10.f, 12.f, 18.f});
+      put(96, std::array<float, 12>{1, 0, 0, -9.9375f, 0, 1, 0, -12, 0, 0, 1, -18});
+    } else if (mode == 1) {
+      put(192, inverse);
+      put(256, Matrix{1, 0, 0, .0625f, 0, 1, 0, 0, 0, 0, 0, .125f, 0, 0, 1, 0});
+    } else {
+      put(192, Matrix{1, 0, .5f, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+      put(256, Matrix{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+    }
+    context->UpdateSubresource(ring.Get(), 0, nullptr, upload.data(), 0, 0);
+    constants.Write(reinterpret_cast<uintptr_t>(device.Get()), reinterpret_cast<uintptr_t>(ring.Get()),
+                    cb.ByteWidth, 0, cb.ByteWidth, upload.data());
+    constants.Read(context, &resources, false, &pass, projection);
+    if (relative) {
+      discovery::DepthImage::Transform pair;
+      pass.shader.globals_registers = 6;
+      const auto pose = internal::PassConstants(pass, resources).RelativeProjection(camera, &pair);
+      Check(!pair && pose.world_to_clip[3] == -10, "missing previous rows preserve the independently valid pose");
+      pass.shader.globals_registers = 10;
+    }
+    tracker->Record(&pass, false, nullptr, &roles, &resources);
+    auto& source = tracker->SelectedDepth();
+    auto& image = source.image;
+    Check(source.AtTemporalPass(context, depth.id) == depth.id && image.clip_to_previous, "sampled camera pair");
+    Check(relative ? image.camera.world_to_clip[3] == -10 : !image.camera, "only the absolute pose may leave the segment");
+    renodx::addons::dlss5::bridge::CameraHistory raw, normalized;
+    float out[11];
+    Check(!image.AdvanceCamera(raw, {}, true, 1, out) && image.AdvanceCamera(raw, image.camera, true, 2, out)
+              && out[0] == 1 && out[2] == .5f && out[3] == 0, "adjacent raw depth uses the actual previous rows");
+    normalized.sequence = 1;
+    Check(image.AdvanceCamera(normalized, image.camera, false, 2, out) && out[2] == -.5f && out[3] == .5f
+              && !image.AdvanceCamera(raw, image.camera, true, 4, out), "independent depth direction and skipped reference");
+    if (relative) {
+      (*image.clip_to_previous)[10] = -1.f;
+      Check(image.AdvanceCamera(normalized, image.camera, false, 3, out) && out[2] == 0,
+            "an unprojectable previous row leaves the absolute history available");
+    }
+    source.Draw(depth, 1, true, true, {WIDTH, HEIGHT});
+    Check(source.AtTemporalPass(context, depth.id) == depth.id && !image.clip_to_previous, "new draws invalidate prior rows");
+    ID3D11Buffer* empty = nullptr;
+    context->PSSetConstantBuffers(slot, 1, &empty);
+  }
+}
+
 void PackedDepth(ID3D11DeviceContext* context) {
   namespace api = reshade::api;
   const float fx = float(HEIGHT) / WIDTH;
@@ -821,6 +920,8 @@ int main() {
     MaskedHdrResolve(MotionFamily::eNone, DXGI_FORMAT_R11G11B10_FLOAT, false);
     std::cout << "PASS MOCK Frostbite HDR MRTs and mask history without a shader signature\n";
     std::cout << "PASS MOCK/WARP producer RTV/UAV readback, history, copy, overwrite, candidate priority and rotation\n";
+    PreviousCamera(context.Get());
+    std::cout << "PASS WARP sampled camera origin, previous XYW, composed and precomposed camera motion\n";
     PackedDepth(context.Get());
     std::cout << "PASS WARP packed-W and linear-X depth, geometry and ranged VP, fallback\n";
     constexpr char source[] = R"(

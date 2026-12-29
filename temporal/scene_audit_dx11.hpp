@@ -271,12 +271,12 @@ class MotionAudit {
     ID3D11UnorderedAccessView* writes[]{image.output.Get(), nullptr, nullptr};
     UINT outputs = 1;
     if (vertex && sequence) {
-      // Only this depth segment's VS mirror or completed copy can supply
-      // its pose. Never wait for Map and never borrow another frame's pose.
+      // Use only this segment's matched constants or completed VS sample.
+      // Never wait for Map or borrow another frame's pose.
       auto camera = image.camera;
       if (!camera && image.sample.values && image.sample.Read(context, camera) == S_FALSE) vertex->looks.Relearn();
       float transform[11];
-      if (vertex->history.Advance(camera, cb.flips[3] != 0, sequence, sequence - 1, transform)
+      if (image.AdvanceCamera(vertex->history, camera, cb.flips[3] != 0, sequence, transform)
           && vertex->Prepare(device.Get(), width, height)) {
         std::memcpy(cb.game_camera, transform, sizeof(transform));
         cb.modes[0] = 2;

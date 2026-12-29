@@ -536,6 +536,7 @@ class Tracker {
       const auto& surface = dsv ? dsv->surface : pass->inputs[i];
       const bool packed = surface.depth_encoding != DepthEncoding::DEVICE;
       bridge::SceneProjection pose;
+      DepthImage::Transform pair;
       if (surface.depth_encoding == DepthEncoding::LINEAR_X && resources && resources->constant_program) {
         // Separate depth linearization has no same-draw DSV. Use only the
         // current VP in the consuming pass's actual constant buffer range.
@@ -552,7 +553,7 @@ class Tracker {
         }
       } else if (!packed && !dsv && i == known.depth && resources && resources->constant_program) {
         const auto& binding = resources->constant_program->Get(database::Field::CAMERA);
-        pose = internal::PassConstants(*pass, *resources).RelativeProjection(binding);
+        pose = internal::PassConstants(*pass, *resources).RelativeProjection(binding, &pair);
       } else if (packed) {
         // A linear MRT or packed alpha needs the projection of the geometry
         // that wrote this exact plane. A later unrelated DSV cannot supply it.
@@ -583,7 +584,7 @@ class Tracker {
                           {use->width, use->height, part, use->x, use->y}, pose);
         }
         if (source && source->Selected() == use->id) {
-          if (!packed && pose) source->SampledCamera(pose);
+          if (!packed && (pose || pair)) source->SampledCamera(pose, pair);
           if (!use->attachment.draws) {
             use->live_depth = true;
             use->attachment = {use->id, use->draws, use->width, use->height};

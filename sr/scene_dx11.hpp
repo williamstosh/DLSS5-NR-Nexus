@@ -565,7 +565,7 @@ inline bool CompleteLive(ID3D11DeviceContext* context, ID3D11Texture2D* displaye
     // The raw SRV's transform is converted in ObserveLive. An MSAA
     // resolve has already converted its depth, so mirror the pose here.
     const bool stored = image.samples.Count == 1 || scene_depth::RawInverted(image.reversed);
-    if (source.camera.Advance(image.camera, stored, frame.sequence, frame.sequence - 1, coefficients)) {
+    if (image.AdvanceCamera(source.camera, image.camera, stored, frame.sequence, coefficients)) {
       camera.camera_pair = true;
       std::copy_n(coefficients, camera.clip_to_previous.size(), camera.clip_to_previous.begin());
     }

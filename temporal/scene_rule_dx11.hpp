@@ -93,7 +93,8 @@ struct ProgramRoles {
         (binding.Direct() ? roles.depth : roles.hint_depth) = index;
         const auto& camera = program->Get(CAMERA);
         if (projection && binding.Direct() && camera.Direct() && camera.method == "shader.cbv"
-            && camera.value == "inverse-vp-origin" && camera.count == 3) {
+            && ((camera.count == 3 && (camera.value == "inverse-vp-origin" || camera.value == "inverse-vp-prev"))
+                || (camera.count == 4 && camera.value == "inverse-vp-origin-xyw"))) {
           *projection = program;
         }
       } else if (binding.Direct() && value == "srv.x.linear" && LinearViewDepthFormat(input.format)) {

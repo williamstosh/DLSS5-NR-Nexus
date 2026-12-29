@@ -86,6 +86,23 @@ struct DepthImage {
   bool decoded = false;
   bridge::SceneProjection camera;
   bridge::camera_vs::Sample11 sample;
+  using Transform = std::optional<std::array<float, 11>>;
+  Transform clip_to_previous;
+
+  bool AdvanceCamera(bridge::CameraHistory& history, const bridge::SceneProjection& pose, bool same_z,
+                     uint64_t sequence, float (&out)[11]) const noexcept {
+    if (clip_to_previous && history.sequence && history.sequence == sequence - 1) {
+      std::ranges::copy(*clip_to_previous, out);
+      if (same_z || ::scene_feed::live_policy::MirrorCameraDepth(out, out)) {
+        // Each consumer advances its own absolute history. The matched
+        // shader supplied this interval, so skip the duplicate inversion.
+        history.AdvanceRaw(pose, sequence, 0, out);
+        return true;
+      }
+    }
+    return history.Advance(pose, same_z, sequence, sequence - 1, out);
+  }
+
 #if defined(NR_NEXUS_DEV_CONTROL)
   bridge::camera_vs::Tally::Evidence camera_evidence;
 #endif
@@ -161,7 +178,11 @@ class DepthSource {
   uint64_t expected_ = 0, selected_ = 0;
   ComPtr<ID3D11Texture2D> source_;
   Surface surface_;
-  std::optional<bridge::SceneProjection> sampled_camera_;
+  struct SampledPose {
+    bridge::SceneProjection camera;
+    DepthImage::Transform clip_to_previous;
+  };
+  std::optional<SampledPose> sampled_camera_;
   depth_policy::SceneRegion region_;
   std::optional<bool> direction_;
   bool invalid_ = false, copied_ = false, current_copy_ = false;
@@ -171,7 +192,7 @@ class DepthSource {
   bool CopyDepth(ID3D11DeviceContext* context, bool pre_clear = false, ID3D11Texture2D* shared = nullptr) noexcept {
     if (!source_ || invalid_) return false;
     const bool packed = surface_.depth_encoding != DepthEncoding::DEVICE;
-    const auto coefficients = (packed && sampled_camera_ ? DepthFromW(*sampled_camera_, surface_.depth_encoding)
+    const auto coefficients = (packed && sampled_camera_ ? DepthFromW(sampled_camera_->camera, surface_.depth_encoding)
                                                         : std::array<float, 2>{});
     if (packed && !coefficients[1]) return false;
     const auto copy = DepthCopyDesc(source_.Get(), surface_);
@@ -209,7 +230,8 @@ class DepthSource {
     image.depth_from_w = coefficients;
     if (packed) {
       image.reversed = coefficients[1] > 0.f;
-      image.camera = *sampled_camera_;
+      image.camera = sampled_camera_->camera;
+      image.clip_to_previous.reset();
       image.sample = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
       image.camera_evidence = {.armed = true, .selected = true};
@@ -230,7 +252,8 @@ class DepthSource {
     image.camera_evidence.armed = !!vertex;
     image.camera_evidence.selected = static_cast<bool>(image.camera);
 #endif
-    if (!image.camera && sampled_camera_) image.camera = *sampled_camera_;
+    if (!image.camera && sampled_camera_) image.camera = sampled_camera_->camera;
+    image.clip_to_previous = sampled_camera_ ? sampled_camera_->clip_to_previous : std::nullopt;
     if (vertex) {
       image.sample = vertex->looks.Finish(vertex->Bindings(), region_.width, region_.height,
                                           static_cast<bool>(image.camera), pre_clear);
@@ -295,6 +318,7 @@ class DepthSource {
       vertex->looks.Begin();
     }
     image.sample = {};
+    image.clip_to_previous.reset();
     image.audited.Reset();
     enabled = true;
     following = false;
@@ -373,7 +397,7 @@ class DepthSource {
       } else if (depth.format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
         return;
       }
-      sampled_camera_ = pose;
+      sampled_camera_ = SampledPose{pose, {}};
     }
     segments_.Reset();
     selected_ = depth.id;
@@ -384,10 +408,13 @@ class DepthSource {
 
   // The current SRV can already be tracked as a DSV. Preserve any camera
   // from its geometry writer and never attach this pose to an older copy.
-  void SampledCamera(const bridge::SceneProjection& pose) noexcept {
+  void SampledCamera(const bridge::SceneProjection& pose, DepthImage::Transform pair = {}) noexcept {
     if (invalid_ || !source_ || surface_.depth_encoding != DepthEncoding::DEVICE) return;
-    sampled_camera_ = pose;
-    if (current_copy_ && !image.camera) image.camera = pose;
+    sampled_camera_ = SampledPose{pose, pair};
+    if (current_copy_) {
+      if (!image.camera) image.camera = pose;
+      image.clip_to_previous = pair;
+    }
   }
 
   void Draw(const Surface& depth, uint32_t draws, std::optional<bool> direction, bool consistent,

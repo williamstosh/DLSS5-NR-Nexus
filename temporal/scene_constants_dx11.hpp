@@ -65,9 +65,11 @@ inline void VisitConstantFields(const database::program::Bindings& program, F vi
     } else if (binding.count == 5 && value == "vp-prev-column-jittered") {
       for (uint32_t i = 1; i <= 3; ++i) add(i, 64);
       add(4, 12);
-    } else if (binding.count == 3 && value == "inverse-vp-origin") {
+    } else if ((binding.count == 3 && value == "inverse-vp-origin")
+               || (binding.count == 4 && value == "inverse-vp-origin-xyw")) {
       add(1, 64);
       add(2, 12);
+      if (binding.count == 4) add(3, 48);
     } else if ((binding.count == 2 && (value == "clip-to-prev" || value == "vp" || value == "inverse-vp"))
                || (binding.count == 3 && (value == "vp-prev" || value.starts_with("inverse-vp")))
                || (binding.count == 5 && value == "clip-world-prev")) {

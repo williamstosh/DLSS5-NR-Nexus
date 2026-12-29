@@ -101,23 +101,57 @@ struct PassConstants {
     return false;
   }
 
-  // The Evil Within's inverse VP reconstructs camera-relative positions.
-  // Carry an absolute projection so the depth owner can pair the actual
-  // source frames, even when intervening images were skipped.
-  bridge::SceneProjection RelativeProjection(const database::program::Binding& binding) const noexcept {
+  static bool ClipToPrevious(const std::array<double, 16>& transform, std::array<float, 11>& out) noexcept {
+    if (!(transform[15] > 1.e-9)) return false;
+    std::array<float, 16> rows;
+    for (uint32_t i = 0; i < rows.size(); ++i) {
+      rows[4 * (i % 4) + i / 4] = static_cast<float>(transform[i] / transform[15]);
+    }
+    return ::scene_feed::live_policy::UnrealCamera(rows.data(), out.data());
+  }
+
+  // Keep the absolute pose separate from a shader's adjacent-frame
+  // transform. Only the former can represent a different source interval.
+  bridge::SceneProjection RelativeProjection(const database::program::Binding& binding,
+                                             std::optional<std::array<float, 11>>* pair = nullptr) const noexcept {
+    namespace policy = ::scene_feed::live_policy;
+    const bool composed = binding.value == "inverse-vp-prev" && binding.count == 3;
+    const bool xyw = binding.value == "inverse-vp-origin-xyw" && binding.count == 4;
+    if (pair) pair->reset();
+    if (!composed && !xyw && !(binding.value == "inverse-vp-origin" && binding.count == 3)) return {};
     std::array<float, 16> relative;
-    std::array<float, 3> origin;
-    if (binding.value != "inverse-vp-origin" || binding.count != 3
-        || !Read(binding, 1, &relative) || !Read(binding, 2, &origin)) return {};
-    std::array<double, 16> inverse;
+    if (!Read(binding, 1, &relative)) return {};
+    std::array<double, 16> inverse, previous{};
     std::ranges::copy(relative, inverse.begin());
     bridge::SceneProjection pose;
-    auto& m = pose.world_to_clip;
-    if (!::scene_feed::live_policy::Invert4(inverse.data(), m.data())) return {};
-    for (uint32_t i = 0; i < m.size(); i += 4) {
-      m[i + 3] -= m[i] * origin[0] + m[i + 1] * origin[1] + m[i + 2] * origin[2];
-      if (!std::isfinite(m[i + 3])) return {};
+    if (composed) {
+      // The column-major row-vector pair may already contain the product
+      // followed by identity. Neither field alone establishes a pose.
+      std::array<float, 16> before;
+      if (!pair || !Read(binding, 2, &before)) return {};
+      std::ranges::copy(before, previous.begin());
+    } else {
+      // The Evil Within reconstructs camera-relative positions, then
+      // adds the current world origin before projecting into previous XYW.
+      std::array<float, 3> origin;
+      auto& m = pose.world_to_clip;
+      if (!Read(binding, 2, &origin) || !policy::Invert4(inverse.data(), m.data())) return {};
+      for (uint32_t i = 0; i < m.size(); i += 4) {
+        m[i + 3] -= m[i] * origin[0] + m[i + 1] * origin[1] + m[i + 2] * origin[2];
+        if (!std::isfinite(m[i + 3])) return {};
+      }
+      std::array<float, 12> before;
+      if (!pair || !xyw || !Read(binding, 3, &before)) return pose;
+      std::copy_n(before.begin(), 8, previous.begin());
+      std::copy_n(before.begin() + 8, 4, previous.begin() + 12);
+      for (uint32_t i = 0; i < 3; ++i) {
+        for (uint32_t j = 0; j < 4; ++j) inverse[4 * i + j] += origin[i] * inverse[12 + j];
+      }
     }
+    std::array<double, 16> transform;
+    policy::Multiply4(previous.data(), inverse.data(), transform.data());
+    std::array<float, 11> coefficients;
+    if (ClipToPrevious(transform, coefficients)) *pair = coefficients;
     return pose;
   }
 
