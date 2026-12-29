@@ -2902,6 +2902,7 @@ int main() {
         const auto id = window->GetID((label.starts_with("##") ? label : "###" + label).c_str());
         if (items.contains(id)) return items.at(id);
       }
+      if (capture_failure) capture_failure();
       throw std::runtime_error("menu item missing: " + label);
     };
     const auto click = [&](const Item& item) {

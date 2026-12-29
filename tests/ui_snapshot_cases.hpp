@@ -7154,12 +7154,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       // Keep real platform boundaries suppressed; dedicated report_flow_tests
       // independently exercise the exact mocked Shell/clipboard parameters.
       flow::test_reason = "fixture";
+      // Preparing the ZIP replaces the long attachment-review child with a
+      // shorter destination panel. Return the actual parent scroller to
+      // that panel before discovering its controls, like a player navigating
+      // from the old review position. No dialog state is fabricated.
+      const auto reveal_ready_panel=[&] {
+        auto* parent=menu_settings_window();
+        ImGui::SetScrollY(parent,0.f);
+        settle();
+        ImGuiWindow* panel=nullptr;
+        for(auto* window:ImGui::GetCurrentContext()->Windows)
+          if(window->Active && window->ParentWindow==parent &&
+              std::strstr(window->Name,"##nr_issue_report_")!=nullptr) {
+            panel=window;break;
+          }
+        check(panel!=nullptr,"the real destination panel remains part of the diagnostic page");
+        ImGui::SetScrollY(parent,parent->Scroll.y+panel->Pos.y-parent->InnerClipRect.Min.y);
+        settle();
+      };
       if (scenario.action == "issue-report-ready") {
         reveal_and_click("report_prepare_local");
         wait_report();
         check(flow::step == flow::Step::kDone && !flow::public_scope_confirmed &&
                   std::filesystem::is_regular_file(flow::zip) && flow::zip_size == std::filesystem::file_size(flow::zip)
                   && !flow::zip_digest.empty(), "actual Prepare action produces a local ZIP and a non-prechecked scope");
+        reveal_ready_panel();
         check(find("report_github").disabled && find("report_discord").disabled,
               "public destinations initially require actual reviewed content selection");
         const auto zip = flow::zip;
@@ -7169,6 +7188,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "actual scope checkbox enables both destination actions");
         reveal_and_click("report_github");
         wait_report();
+        reveal_ready_panel();
         check(flow::destination == renodx::addons::dlss5::report::issue::Destination::GITHUB && !flow::issue_body.empty(),
               "actual GitHub action reaches production job");
         reveal_and_click("report_discord");
