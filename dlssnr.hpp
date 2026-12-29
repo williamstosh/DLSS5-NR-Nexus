@@ -46163,7 +46163,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       }
       ImGui::BeginGroup();
       const bool monitor = ui::DrawOverviewMetrics(snapshot.summary, split ? available - profile_width - gap : available,
-                                               snapshot.warnings, shortcut);
+                                                   snapshot.warnings, shortcut, top.x, available, profiles_end);
       ImGui::EndGroup();
       ImGui::SetCursorPos(ImVec2(top.x, (std::max)(profiles_end, ImGui::GetCursorPosY())));
       ImGui::Dummy(ImVec2(0.f, 0.f));

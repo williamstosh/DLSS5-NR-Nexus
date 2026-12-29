@@ -511,7 +511,8 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
 // The headline retains its real rate basis (game, submitted, OS or displayed),
 // and unavailable readings never become a synthetic zero.
 inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
-                                unsigned warnings, const std::string& monitor_hotkey) {
+                                unsigned warnings, const std::string& monitor_hotkey,
+                                float action_x, float action_width, float action_y) {
   const ImVec2 origin = ImGui::GetCursorPos();
   const float font = ImGui::GetFontSize();
   const float gap = ImGui::GetStyle().ItemSpacing.x;
@@ -571,14 +572,17 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
                                          ToU32(CurrentTheme().stroke));
     }
   }
-  ImGui::SetCursorPos(ImVec2(origin.x, y));
+  // Metrics may sit beside the profiles, but the interactive monitor action
+  // belongs after both profile rows in the same spatial navigation domain.
+  ImGui::SetCursorPos(ImVec2(action_x, (std::max)(y, action_y)));
   const std::string label = std::string(Tr("Monitor"))
       + (!monitor_hotkey.empty() ? " · " + monitor_hotkey : "") + (warnings != 0 ? " !" : "");
   const ImVec2 padding = ImGui::GetStyle().FramePadding;
-  const float button_width = (std::min)(width, ImGui::CalcTextSize(label.c_str()).x + 2.f * padding.x);
+  const float button_width = action_width;
   const float wrap = (std::max)(1.f, button_width - padding.x * 2.f);
   const auto text_size = ImGui::CalcTextSize(label.c_str(), nullptr, false, wrap);
   const bool open = ImGui::Button("###status_details", ImVec2(button_width, text_size.y + padding.y * 2.f));
+  controller::Track("status_details");
   const auto at = ImGui::GetItemRectMin();
   ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
       ImVec2(at.x + (button_width - text_size.x) * .5f, at.y + padding.y), ToU32(CurrentTheme().text_primary),
