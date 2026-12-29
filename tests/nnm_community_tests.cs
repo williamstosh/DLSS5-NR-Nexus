@@ -17,8 +17,14 @@ namespace NexusSetup
         }
         static int Main(string[] args)
         {
-            if (args.Length != 1) return 2;
+            if (args.Length != 1 && args.Length != 3) return 2;
             var store = new NnmCommunity(args[0]);
+            if (args.Length == 3 && args[1] == "--post") {
+                store.Run(CancellationToken.None, wire => NnmCommunity.Post(args[2], wire, true));
+                var receipt = store.Preview();
+                Check(receipt.State == "received" && receipt.Pending == 0, "real NNM loopback matching receipt");
+                return 0;
+            }
             var preview = store.Preview();
             Check(preview.Records == 1 && preview.Pending == 1 && preview.Received == 2 &&
                 preview.Games == 1 && preview.State == "active", "C# reads C++ authorization and receipts");
@@ -43,6 +49,13 @@ namespace NexusSetup
             preview = large.Preview();
             Check(preview.RuleCount == 70 && preview.CalibrationCount == 2240 && preview.Pending == 141 && preview.Games == 1,
                 "C# reads C++ oversized report parts and batches");
+            var history = Path.Combine(args[0], "history-fixture");
+            var learned = Path.Combine(history, "Learned");
+            Directory.CreateDirectory(learned);
+            var key = new string('a', 64);
+            File.WriteAllText(Path.Combine(learned, key + ".json"), "{}");
+            var historical = new NnmCommunity(Path.Combine(history, "Contribution")).Preview();
+            Check(historical.Unassociated == 1, "NNM-only legacy unmapped cache counted without starting game");
             return 0;
         }
     }

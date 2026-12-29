@@ -12,7 +12,7 @@ namespace NexusSetup
 {
     internal sealed class CommunityPreview
     {
-        internal int Games, Records, Pending, Received, Invalid, RuleCount, CalibrationCount, ObservationCount;
+        internal int Games, Records, Pending, Received, Invalid, RuleCount, CalibrationCount, ObservationCount, Unassociated;
         internal bool Configured = NnmCommunity.Endpoint.Length != 0;
         internal string State = "empty";
         internal Row[] Summaries = new Row[0];
@@ -97,9 +97,10 @@ namespace NexusSetup
         string StateFile { get { return Path.Combine(root, "active.json"); } }
         Row State()
         {
-            var value = Read(StateFile) ?? Obj("schema", 1, "generation", "", "status", "empty", "batches", new object[0]);
+            var value = Read(StateFile) ?? Obj("schema", 1, "generation", "", "status", "empty", "batches", new object[0], "digests", new Dictionary<string,object>());
             Require(Convert.ToInt32(value["schema"]) == 1);
             Items(value, "batches");
+            Require(value.Obj("digests") != null);
             return value;
         }
 
@@ -202,6 +203,9 @@ namespace NexusSetup
                     Shape(summary, "report_id game_id date game_build nexus_build hardware api route settings resolution hdr results metrics evidence_ids source");
                     if (summary["game_id"] != null) NnmDatabase.CheckReport(summary);
                     Shape(summary.Obj("hardware"), "gpu driver");
+                    Shape(summary.Obj("results"), "nr sr fg");
+                    foreach (Row result in summary.Obj("results").Values) Shape(result, "status motion depth algorithm path");
+                    Shape(summary.Obj("resolution"), "render output");
                     Shape(summary.Obj("settings"), "scene_feed nr_requested sr_requested fg_requested");
                     Shape(summary.Obj("metrics"), "base_fps display_fps latency_ms p99_ms board_power_w");
                     Require(Items(summary, "evidence_ids").Length == 0 && summary.Str("source") == "community");
@@ -289,6 +293,31 @@ namespace NexusSetup
                 using (Lock()) state = State();
                 {
                     preview.State = state.Str("status");
+                    var historical = Read(Path.Combine(root, "history-pending.json"), MaxBatch);
+                    int unmatched = 0;
+                    var database = Path.GetDirectoryName(root);
+                    var learned = Path.Combine(database, "Learned");
+                    if (Directory.Exists(learned)) {
+                        foreach (var path in Directory.EnumerateFiles(learned, "*.json")) {
+                            var key = Path.GetFileNameWithoutExtension(path);
+                            if (!Hex(key, 64)) continue;
+                            try {
+                                var sidecar = Read(Path.Combine(root, "history", key + ".json"), MaxBatch);
+                                if (sidecar == null || Convert.ToInt32(sidecar["schema"]) != 1 ||
+                                    sidecar.Str("key") != key || String.IsNullOrEmpty(sidecar.Str("game_id"))) {
+                                    ++unmatched;
+                                    continue;
+                                }
+                                var tuple = sidecar.Obj("tuple");
+                                string executable = tuple.Str("executable");
+                                string folded = String.Concat(executable.Select(ch => ch >= 'A' && ch <= 'Z' ? (char)(ch + 'a' - 'A') : ch));
+                                var actual = Hash(folded + "|" + tuple.Str("app_id") + "|" + tuple.Str("exe_version"));
+                                if (String.IsNullOrEmpty(executable) || actual != key) ++unmatched;
+                            } catch (Exception) { ++unmatched; }
+                        }
+                    }
+                    preview.Unassociated = historical != null && historical.ContainsKey("unassociated") ?
+                        Math.Max(unmatched, Convert.ToInt32(historical["unassociated"])) : unmatched;
                     Available(preview);
                     foreach (string id in Items(state, "batches")) {
                         var batch = Read(BatchFile(id), MaxBatch);
@@ -306,11 +335,14 @@ namespace NexusSetup
                 using (Lock()) state = State();
                 {
                     var pending = new List<object>();
+                    var digests = new Dictionary<string,object>();
                     var queued = new HashSet<string>(StringComparer.Ordinal);
                     foreach (string id in Items(state, "batches")) {
                         var batch = Read(BatchFile(id), MaxBatch);
+                        Require(batch.Str("digest") == state.Obj("digests").Str(id));
                         if (Received(batch)) continue;
                         pending.Add(id);
+                        digests.Add(id, batch["digest"]);
                         foreach (Row row in Items(batch, "records")) queued.Add(row.Str("record_id"));
                     }
                     if (state.Str("status") == "active" && pending.Count != 0) return true;
@@ -318,7 +350,9 @@ namespace NexusSetup
                     Action flush = () => {
                         if (records.Count == 0) return;
                         var id = RandomId();
-                        Write(BatchFile(id), Batch(records, id));
+                        var batch = Batch(records, id);
+                        Write(BatchFile(id), batch);
+                        digests.Add(id, batch["digest"]);
                         pending.Add(id);
                         records.Clear();
                     };
@@ -337,7 +371,7 @@ namespace NexusSetup
                         using (Lock()) {
                             var latest = State();
                             if (!NnmDatabase.Same(latest, state)) return latest.Str("status") == "active";
-                            Write(StateFile, Obj("schema", 1, "generation", RandomId(), "status", "active", "batches", pending.ToArray()));
+                            Write(StateFile, Obj("schema", 1, "generation", RandomId(), "status", "active", "batches", pending.ToArray(), "digests", digests));
                         }
                     }
                     return true;
@@ -398,7 +432,12 @@ namespace NexusSetup
             if (response == null) return new CommunityResponse();
             using (response) {
                 int seconds;
-                Int32.TryParse(response.Headers[HttpResponseHeader.RetryAfter], NumberStyles.None, CultureInfo.InvariantCulture, out seconds);
+                string retry = response.Headers[HttpResponseHeader.RetryAfter];
+                if (!Int32.TryParse(retry, NumberStyles.None, CultureInfo.InvariantCulture, out seconds)) {
+                    DateTimeOffset due;
+                    if (DateTimeOffset.TryParse(retry, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out due))
+                        seconds = (int)Math.Min(Int32.MaxValue, Math.Max(0, Math.Ceiling((due - DateTimeOffset.UtcNow).TotalSeconds)));
+                }
                 using (var input = response.GetResponseStream())
                     return new CommunityResponse { Code = (int)response.StatusCode, RetryAfter = seconds,
                         Body = NnmDatabase.Utf8.GetString(NnmDatabaseCache.ReadBounded(input, MaxBatch)) };
@@ -408,15 +447,16 @@ namespace NexusSetup
         internal void Run(CancellationToken stop, Func<string,CommunityResponse> send = null)
         {
             if (send == null && Endpoint.Length == 0) return;
+            Row authorization = null;
             try {
-                Row authorization;
                 using (Lock()) authorization = State();
                 if (authorization.Str("status") != "active") return;
                 foreach (string id in Items(authorization, "batches")) {
                     if (stop.IsCancellationRequested) return;
                     var batch = Read(BatchFile(id), MaxBatch);
                     foreach (Row record in Items(batch, "records")) Part(record);
-                    Require(batch.Str("digest") == Batch(Items(batch, "records"), id).Str("digest"));
+                    Require(batch.Str("digest") == Batch(Items(batch, "records"), id).Str("digest") &&
+                        batch.Str("digest") == authorization.Obj("digests").Str(id));
                     string wire = Canonical(batch);
                     bool complete = false;
                     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -431,7 +471,9 @@ namespace NexusSetup
                             Row receipt = null;
                             try { receipt = Parse(response.Body); } catch (Exception) { }
                             if (MatchesReceipt(batch, receipt)) {
-                                using (Lock()) Write(ReceiptFile(id), receipt);
+                                using (Lock()) {
+                                    if (!Received(batch)) Write(ReceiptFile(id), receipt);
+                                }
                                 complete = true;
                                 break;
                             }
@@ -441,12 +483,15 @@ namespace NexusSetup
                         if (stop.WaitHandle.WaitOne(Math.Max(response.RetryAfter, 1 << attempt) * 1000)) return;
                     }
                     if (!complete) {
+                        using (Lock()) { if (Received(batch)) continue; }
                         Finish(authorization, "paused");
                         return;
                     }
                 }
                 Finish(authorization, "received");
-            } catch (Exception) { }
+            } catch (Exception) {
+                try { if (authorization != null) Finish(authorization, "failed"); } catch (Exception) { }
+            }
         }
 
         void Finish(Row authorization, string status)
@@ -464,14 +509,18 @@ namespace NexusSetup
         {
             try {
                 Require(Path.IsPathRooted(directory));
-                using (Lock())
-                    foreach (string id in Items(State(), "batches")) {
+                using (Lock()) {
+                    var state = State();
+                    foreach (string id in Items(state, "batches")) {
                         var batch = Read(BatchFile(id), MaxBatch);
                         if (!Received(batch)) {
                             foreach (Row record in Items(batch, "records")) Part(record);
+                            Require(batch.Str("digest") == Batch(Items(batch, "records"), id).Str("digest") &&
+                                batch.Str("digest") == state.Obj("digests").Str(id));
                             Write(Path.Combine(directory, id + ".json"), batch);
                         }
                     }
+                }
                 return true;
             } catch (Exception) { return false; }
         }

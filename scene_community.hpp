@@ -332,7 +332,21 @@ inline Response Post(std::wstring_view endpoint, std::string_view body, bool all
                           retry, &length, WINHTTP_NO_HEADER_INDEX)) {
     wchar_t* end = nullptr;
     const auto seconds = std::wcstoul(retry, &end, 10);
-    if (end != retry && *end == L'\0') response.retry_after = seconds;
+    if (end != retry && *end == L'\0') {
+      response.retry_after = seconds;
+    } else {
+      SYSTEMTIME calendar{};
+      FILETIME deadline{}, current{};
+      if (WinHttpTimeToSystemTime(retry, &calendar) && SystemTimeToFileTime(&calendar, &deadline)) {
+        GetSystemTimeAsFileTime(&current);
+        const uint64_t due = (static_cast<uint64_t>(deadline.dwHighDateTime) << 32) | deadline.dwLowDateTime;
+        const uint64_t now = (static_cast<uint64_t>(current.dwHighDateTime) << 32) | current.dwLowDateTime;
+        if (due > now) {
+          response.retry_after = static_cast<unsigned>((std::min)((due - now + 9999999ull) / 10000000ull,
+                                                                  static_cast<unsigned long long>(UINT32_MAX)));
+        }
+      }
+    }
   }
   char buffer[4096];
   for (;;) {
@@ -368,7 +382,7 @@ inline bool MatchesReceipt(const Json& batch, const Json& receipt) {
 
 struct PreviewData {
   size_t games = 0, records = 0, pending = 0, received = 0, invalid = 0;
-  size_t rule_count = 0, calibration_count = 0, observation_count = 0;
+  size_t rule_count = 0, calibration_count = 0, observation_count = 0, unassociated = 0;
   bool configured = !ENDPOINT.empty();
   std::string state = "empty";
   Json summaries = Json::array();
@@ -390,8 +404,8 @@ struct Store {
 
   Json State() const {
     auto state = Read(root / L"active.json");
-    if (state.is_null()) return {{"schema", 1}, {"generation", ""}, {"status", "empty"}, {"batches", Json::array()}};
-    Require(state.at("schema") == 1 && state.at("batches").is_array());
+    if (state.is_null()) return {{"schema", 1}, {"generation", ""}, {"status", "empty"}, {"batches", Json::array()}, {"digests", Json::object()}};
+    Require(state.at("schema") == 1 && state.at("batches").is_array() && state.at("digests").is_object());
     return state;
   }
 
@@ -489,6 +503,8 @@ struct Store {
         active = State();
       }
       result.state = active.at("status").get<std::string>();
+      const auto historical = Read(root / L"history-pending.json", MAX_BATCH_BYTES);
+      if (historical.is_object() && historical.contains("unassociated")) result.unassociated = historical.at("unassociated").get<size_t>();
       Available(&result);
       for (const auto& id : active.at("batches")) {
         const auto batch = Read(BatchFile(id.get<std::string>()), MAX_BATCH_BYTES);
@@ -508,11 +524,14 @@ struct Store {
         current = State();
       }
       Json pending = Json::array();
+      Json digests = Json::object();
       std::set<std::string> queued;
       for (const auto& id : current.at("batches")) {
         const auto batch = Read(BatchFile(id.get<std::string>()), MAX_BATCH_BYTES);
+        Require(batch.at("digest") == current.at("digests").at(id.get<std::string>()));
         if (Received(batch)) continue;
         pending.push_back(id);
+        digests[id.get<std::string>()] = batch.at("digest");
         for (const auto& record : batch.at("records")) queued.insert(record.at("record_id").get<std::string>());
       }
       if (current.at("status") == "active" && !pending.empty()) return true;
@@ -521,7 +540,9 @@ struct Store {
       const auto flush = [&] {
         if (records.empty()) return;
         const auto id = RandomId();
-        Write(BatchFile(id), Batch(records, id));
+        const auto batch = Batch(records, id);
+        Write(BatchFile(id), batch);
+        digests[id] = batch.at("digest");
         pending.push_back(id);
         records.clear();
       };
@@ -539,7 +560,7 @@ struct Store {
       if (!pending.empty()) {
         Lock lock(root);
         if (State() != current) return State().at("status") == "active";
-        Write(root / L"active.json", Json{{"schema", 1}, {"generation", RandomId()}, {"status", "active"}, {"batches", pending}});
+        Write(root / L"active.json", Json{{"schema", 1}, {"generation", RandomId()}, {"status", "active"}, {"batches", pending}, {"digests", digests}});
       }
       return true;
     } catch (const std::exception&) {
@@ -576,8 +597,8 @@ struct Store {
 
   template<class Send>
   void Run(Send send, const std::atomic_bool& stop) noexcept {
+    Json authorization;
     try {
-      Json authorization;
       {
         Lock lock(root);
         authorization = State();
@@ -587,7 +608,8 @@ struct Store {
         if (stop.load()) return;
         const auto batch = Read(BatchFile(id.get<std::string>()), MAX_BATCH_BYTES);
         for (const auto& record : batch.at("records")) ValidatedPart(record);
-        Require(batch == Batch(batch.at("records"), id.get<std::string>()));
+        Require(batch == Batch(batch.at("records"), id.get<std::string>())
+                && batch.at("digest") == authorization.at("digests").at(id.get<std::string>()));
         const auto wire = Canonical(batch);
         Require(wire.size() <= MAX_BATCH_BYTES);
         bool complete = false;
@@ -606,7 +628,7 @@ struct Store {
             const auto receipt = Json::parse(response.body, nullptr, false);
             if (MatchesReceipt(batch, receipt)) {
               Lock lock(root);
-              Write(ReceiptFile(id.get<std::string>()), receipt);
+              if (!Received(batch)) Write(ReceiptFile(id.get<std::string>()), receipt);
               complete = true;
               break;
             }
@@ -621,6 +643,7 @@ struct Store {
         }
         if (!complete) {
           Lock lock(root);
+          if (Received(batch)) continue;
           auto current = State();
           if (current.at("generation") == authorization.at("generation") && current.at("status") == "active") {
             current["status"] = "paused";
@@ -635,7 +658,17 @@ struct Store {
         current["status"] = "received";
         Write(root / L"active.json", current);
       }
-    } catch (const std::exception&) { }
+    } catch (const std::exception&) {
+      try {
+        Lock lock(root);
+        auto current = State();
+        if (!authorization.is_null() && current.at("generation") == authorization.at("generation")
+            && current.at("status") == "active") {
+          current["status"] = "failed";
+          Write(root / L"active.json", current);
+        }
+      } catch (const std::exception&) { }
+    }
   }
 
   bool Export(const Path& directory) const noexcept {
@@ -647,7 +680,8 @@ struct Store {
         const auto batch = Read(BatchFile(id.get<std::string>()), MAX_BATCH_BYTES);
         if (!Received(batch)) {
           for (const auto& record : batch.at("records")) ValidatedPart(record);
-          Require(batch == Batch(batch.at("records"), id.get<std::string>()));
+          Require(batch == Batch(batch.at("records"), id.get<std::string>())
+                  && batch.at("digest") == state.at("digests").at(id.get<std::string>()));
           Write(directory / (id.get<std::string>() + ".json"), batch);
         }
       }

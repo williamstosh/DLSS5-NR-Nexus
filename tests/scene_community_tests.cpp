@@ -8,8 +8,24 @@ using Json = c::Json;
 
 int main(int argc, char** argv) {
   try {
-    c::Require(argc == 2);
+    c::Require(argc >= 2);
     const auto root = std::filesystem::absolute(argv[1]);
+    if (argc == 3 && std::string_view(argv[2]) == "--verify-manager") {
+      const auto preview = c::Store(root).Preview();
+      c::Require(preview.received == 3 && preview.records == 0 && preview.state == "received");
+      std::cout << "PASS C++ reads actual NNM receipt after restart\n";
+      return 0;
+    }
+    if (argc == 4 && std::string_view(argv[2]) == "--post") {
+      const auto endpoint = std::filesystem::path(argv[3]).wstring();
+      const std::atomic_bool stop{false};
+      c::Store store(root);
+      store.Run([&](std::string_view wire) { return c::Post(endpoint, wire, true); }, stop);
+      const auto state = store.Preview();
+      c::Require(state.state == "received" && state.pending == 0);
+      std::cout << "PASS real WinHTTP loopback matching receipt\n";
+      return 0;
+    }
     const auto check = [](bool ok, const char* name) {
       if (!ok) throw std::runtime_error(name);
       std::cout << "PASS " << name << '\n';
@@ -19,11 +35,11 @@ int main(int argc, char** argv) {
     const auto fixture = [](std::string id) {
       const Json unknown{{"status", "unknown"}, {"motion", nullptr}, {"depth", nullptr}};
       return Json{{"report", {{"game_id", id}, {"game_build", "1.2.3.4"}, {"nexus_build", "3.0.0"}, {"api", "dx11"}, {"route", "native"},
-                              {"hdr", nullptr}, {"hardware", {{"gpu", "Synthetic"}, {"driver", "1.0"}}},
+                              {"hdr", nullptr}, {"hardware", {{"gpu", "合成 GPU"}, {"driver", "1.0"}}},
                               {"settings", {{"scene_feed", true}, {"sr_requested", true}}},
                               {"resolution", {{"render", {1920, 1080}}, {"output", {3840, 2160}}}},
                               {"results", {{"nr", unknown}, {"sr", {{"status", "passed"}, {"motion", "native"}, {"depth", "discovered"}}}, {"fg", unknown}}},
-                              {"metrics", {{"display_fps", 59.75}}}, {"source", "community"}, {"evidence_ids", Json::array()}}},
+                              {"metrics", {{"display_fps", 59.75}, {"base_fps", 60.0}, {"latency_ms", 1e-5}}}, {"source", "community"}, {"evidence_ids", Json::array()}}},
                   {"identity", {{"platform", "steam"}, {"executable", "Synthetic.exe"}, {"app_id", "123"}, {"exe_version", "1.2.3.4"}}},
                   {"observations", Json::array({{{"consumer", "sr"}, {"field", "motion"}, {"requested", true}, {"actual", true}, {"source", "native"}, {"status", "passed"}}})},
                   {"rules", Json::array()}};
@@ -57,6 +73,28 @@ int main(int argc, char** argv) {
     check(store.Retry(), "explicit retry");
     auto retry = store.State();
     check(retry["batches"].size() == 1 && retry["status"] == "active", "stable retry identity");
+    const auto failure_root = root / L"failures";
+    check(c::Persist(failure_root, fixture("failure")), "failure scenario saved");
+    c::Store failure(failure_root);
+    check(failure.Freeze(), "failure scenario frozen");
+    const auto initial = failure.State();
+    failure.Run([](std::string_view) { return c::Response{.code = 429, .retry_after = 90}; }, stop);
+    check(failure.Preview().state == "paused" && failure.Preview().pending == 1, "long Retry-After retained without hot loop");
+    check(failure.Retry(), "retry paused batch");
+    failure.Run([](std::string_view) { return c::Response{.code = 202, .body = "{}"}; }, stop);
+    check(failure.Preview().state == "paused" && failure.Preview().received == 0, "HTTP success without matching receipt not accepted");
+    check(failure.Retry(), "retry malformed receipt");
+    const auto pending_export = root / L"export";
+    check(failure.Export(pending_export), "offline export pending batch");
+    const auto batch_id = initial.at("batches").at(0).get<std::string>();
+    const auto original = c::Read(failure.BatchFile(batch_id));
+    auto changed = original.at("records");
+    changed[0]["record_id"] = c::RandomId();
+    c::Write(failure.BatchFile(batch_id), c::Batch(changed, batch_id));
+    auto tampered_called = false;
+    failure.Run([&](std::string_view) { tampered_called = true; return c::Response{}; }, stop);
+    check(!tampered_called && failure.Preview().state == "failed", "changed local batch cannot expand frozen authorization");
+
     const auto large_root = root / L"large";
     auto large = fixture("large");
     for (unsigned index = 0; index < 70; ++index) {
