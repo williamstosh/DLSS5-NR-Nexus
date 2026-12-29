@@ -235,7 +235,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
     if (surface.kind == Kind::MOTION) ++pass.motions;
   }
   bool read_projection = false;
-  if (window.tracing || declared != Ue4Program::NONE) {
+  if (window.tracing || program) {
     std::shared_ptr<const database::program::Bindings> projection;
     const auto roles = discovery::ProgramRoles::Resolve(&pass, program, &projection, &attached);
     // The existing decoder reads t1/t2/t3 in place. UE4.24 binds history
@@ -247,11 +247,17 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
         && pass.inputs[2].depth_encoding == DepthEncoding::DEVICE) {
       pass.ue4_program = declared;
       match = true;
-#if defined(NR_NEXUS_DEV_CONTROL)
-      pass.ue4_motion = roles.motion_rule;
-      pass.ue4_depth = roles.depth_rule;
-#endif
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // A known UE4 pass can reach the same decoder by CRC with a different
+    // color format. Attribute only the matching reads the decoder makes.
+    if (roles.motion == 3 && pass.inputs[3].motion_encoding == MotionEncoding{MotionEncoding::Basis::UE4}) {
+      pass.ue4_motion = roles.motion_rule;
+    }
+    if (roles.depth == 2 && pass.inputs[2].depth_encoding == DepthEncoding::DEVICE) {
+      pass.ue4_depth = roles.depth_rule;
+    }
+#endif
     // The graph must associate a linearized plane with this draw's VP,
     // before accepting the depth. The observer reuses the same CB ranges.
     if (projection && discovery::window.watch_depth.load(std::memory_order_relaxed)) {

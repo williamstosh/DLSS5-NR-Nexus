@@ -59,7 +59,7 @@ void CheckProgramTaa(ID3D11Device* device, ID3D11DeviceContext* context) {
     ue4::test::Fixture fixture;
     Check(fixture.SetupEngine(context, stencil, stencil), "unlisted UE4 program fixture");
     const auto& pass = fixture.pass;
-    const auto publish = [&](db::State state, DXGI_FORMAT motion) {
+    const auto publish = [&](db::State state, DXGI_FORMAT motion, DXGI_FORMAT color = DXGI_FORMAT_UNKNOWN) {
       auto catalog = std::make_shared<db::program::Index>();
       auto& program = catalog->Add(db::Api::DX11, true, db::program::Hash::FNV32, pass.shader.taa_fnv32);
       program.pass = stencil ? "taau" : "taa";
@@ -68,9 +68,9 @@ void CheckProgramTaa(ID3D11Device* device, ID3D11DeviceContext* context) {
                               .method = field == db::Field::PASS ? "shader.output" : "shader.srv",
                               .value = value, .words = {slot}, .count = 1, .source = db::Source::SHARED, .layout = 71};
       };
-      bind(db::Field::COLOR, 1, pass.inputs[1].format, "srv");
+      bind(db::Field::COLOR, 1, color == DXGI_FORMAT_UNKNOWN ? pass.inputs[1].format : color, "srv");
       bind(db::Field::DEPTH, 2, pass.inputs[2].format, "srv");
-      bind(db::Field::MOTION, 3, motion, "srv.xy.ue4");
+      if (motion != DXGI_FORMAT_UNKNOWN) bind(db::Field::MOTION, 3, motion, "srv.xy.ue4");
       bind(db::Field::HISTORY, pass.input_count - 1, pass.inputs[pass.input_count - 1].format, "srv");
       bind(db::Field::PASS, 0, pass.outputs[0].format, "uav");
       db::program::Publish(std::move(catalog));
@@ -97,6 +97,25 @@ void CheckProgramTaa(ID3D11Device* device, ID3D11DeviceContext* context) {
     Check(observe() == Ue4Program::NONE, "a learning hint still needs normal discovery");
     db::program::Publish(nullptr);
     Check(observe() == Ue4Program::NONE, "revoked shader no longer selects the fixed reader");
+    if (stencil) {
+      // A known pass can use another supported HDR color format without
+      // changing its D and sparse M bindings.
+      fixture.pass.shader.crc32 = ue4::SHADER_CRC32;
+      fixture.pass.shader.size = ue4::SHADER_BYTES;
+      Check(SUCCEEDED(fixture.shader->SetPrivateData(internal::SHADER_KEY, sizeof(pass.shader), &pass.shader)),
+            "known scaled shader metadata");
+      publish(db::State::CONFIRMED, pass.inputs[3].format, DXGI_FORMAT_R16G16B16A16_FLOAT);
+      Check(observe() == Ue4Program::NONE && saw_constants, "fixed reader keeps independently matched M and D");
+      publish(db::State::CONFIRMED, DXGI_FORMAT_R32G32_FLOAT);
+      Check(observe() == Ue4Program::NONE, "the known reader does not claim a conflicting M rule");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      Check(seen.ue4_depth.layout == 71 && !seen.ue4_motion.layout, "the matching D rule survives");
+      publish(db::State::CONFIRMED, DXGI_FORMAT_UNKNOWN);
+      Check(observe() == Ue4Program::NONE && seen.ue4_depth.layout == 71 && !seen.ue4_motion.layout,
+            "a depth-only rule remains visible on the known pass without graph discovery");
+#endif
+      db::program::Publish(nullptr);
+    }
     Reset(context);
   }
   SetObserver(nullptr);
