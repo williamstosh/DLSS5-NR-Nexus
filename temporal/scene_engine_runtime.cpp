@@ -62,20 +62,22 @@ struct Control {
 
   // The active source may now be the size we asked for. It is still
   // owned by this request, not an independent game override.
-  bool AtAskedSize() const noexcept {
-    return resolution.asks && frame.width == resolution.askedWidth && frame.height == resolution.askedHeight;
+  bool AtAskedSize(const ScreenFrame& input) const noexcept {
+    return resolution.asks && input.width == resolution.askedWidth && input.height == resolution.askedHeight;
   }
 
-  policy::ResolutionStep SourceStep(float scale) noexcept {
+  bool AtAskedSize() const noexcept { return AtAskedSize(frame); }
+
+  policy::ResolutionStep SourceStep(float scale, const ScreenFrame& input) noexcept {
     auto& in = resolution;
-    in.windowWidth = frame.output_width;
-    in.windowHeight = frame.output_height;
-    in.gameWidth = frame.width;
-    in.gameHeight = frame.height;
+    in.windowWidth = input.output_width;
+    in.windowHeight = input.output_height;
+    in.gameWidth = input.width;
+    in.gameHeight = input.height;
     in.engine = in.atWindow = in.bridged = in.dlss = true;
     in.scale = scale;
     in.mode = policy::DlssModeForScale(scale);
-    state.scaled = AtAskedSize();
+    state.scaled = AtAskedSize(input);
     in.reached |= state.scaled;
     const auto step = policy::PlanResolution(in);
     in.listed = nullptr;
@@ -98,18 +100,40 @@ struct Control {
   bool UnityResolution(float scale, const unity::Outcome& last, uint32_t& width, uint32_t& height,
                        bool& undo) noexcept {
     width = height = 0;
-    if (!frame.independent || !frame.sr || !scale || last.urp.identified || unity::Busy()) return false;
-    // Unity can keep a full-size borderless chain and internally stretch a
-    // smaller scene. Give the game its previous size back if that picture
-    // never reaches this SR input. The upstream "asked" state prevents a
-    // second trial until the requested mode or output changes.
-    if (source.applied.Matches(frame) && frame.delivered) missed_size = 0;
+    if ((!frame.independent && !frame.LocalUnitySource()) || !frame.sr || !scale
+        || last.urp.identified || unity::Busy()) return false;
+    const auto input = frame.UnityInput();
+    if (!frame.independent) {
+      // A fullscreen chain that actually followed the requested smaller
+      // scene is not the retained-window route. Restore that observed
+      // request instead of repeatedly reducing its new output dimensions.
+      if (source.posted.width && frame.output_width == source.posted.width && frame.output_height == source.posted.height
+          && (frame.output_width != resolution.windowWidth || frame.output_height != resolution.windowHeight)
+          && UnityRestore(width, height)) {
+        undo = true;
+        return true;
+      }
+      // ResolutionLocked (OptiScaler DX11/Built-in Unity): keep the actual
+      // full-size window output. Unity's SetResolution refuses windowed
+      // mode rather than shrinking the player's desktop window.
+      RECT client{};
+      if (last.scriptable || last.windowed || !GetClientRect(frame.window, &client)
+          || client.right <= 0 || client.bottom <= 0
+          || uint32_t(client.right) != frame.output_width || uint32_t(client.bottom) != frame.output_height) return false;
+    }
+    // Give the game its previous size back if that picture never reaches
+    // this SR input. Retain the original upstream ask and recovery state.
+    if (source.applied.Matches(input) && frame.delivered) missed_size = 0;
     else if (source.posted.width && ++missed_size >= policy::ScaleRecovery::kMissingFrames && UnityRestore(width, height)) {
       undo = true;
       return true;
     }
-    if (!frame.delivered && !frame.StartSourceScale()) return false;
-    const auto step = SourceStep(scale);
+    // Upstream ResolutionReady holds native size until its scene guides
+    // are proven. Our current normalized M+D are that actual readiness.
+    const bool start = frame.independent ? input.StartSourceScale()
+        : input.RequestedSourceScale() && (frame.scene_data_ready || source.applied.width);
+    if (!frame.delivered && !start) return false;
+    const auto step = SourceStep(scale, input);
     if (!step.ask) return false;
     SourceAttempt(step.width, step.height, step.mode);
     width = step.width;
@@ -118,7 +142,7 @@ struct Control {
   }
 
   bool UnityRestore(uint32_t& width, uint32_t& height) const noexcept {
-    if (!source.Owns(frame)) return false;
+    if (!source.Owns(frame.UnityInput())) return false;
     width = source.original.width;
     height = source.original.height;
     return true;
@@ -128,7 +152,7 @@ struct Control {
     if (frame.engine == Id::UNITY) {
       unity::SetSceneDone(nullptr);
       unity::WantVectors(false);
-      if (frame.independent) source.UnityScreen(unity::Last());
+      source.UnityScreen(unity::Last());
       const bool restore = unity::WantUrp({});
       uint32_t width = 0, height = 0;
       if (UnityRestore(width, height) || event.input.asked) unity::Ask(frame.window, width, height, false);
@@ -161,7 +185,9 @@ struct Control {
     pace.Present(now);
     unity::WantVectors(frame.NeedsUnityVectors());
     const auto last = unity::Last();
-    if (frame.independent) source.UnityScreen(last);
+    source.UnityScreen(last);
+    const auto input = frame.UnityInput();
+    source.Observe(input);
     state.orthographic = last.lensKnown && last.orthographic;
     state.vertical_focal = last.lensKnown && !last.orthographic && last.fovDegrees >= 5.f && last.fovDegrees <= 170.f
         ? 1.f / std::tan(last.fovDegrees * std::numbers::pi_v<float> / 360.f) : 0.f;
@@ -169,10 +195,12 @@ struct Control {
     const bool verified = last.urp.ready && checked.width == frame.output_width && checked.height == frame.output_height;
     const float camera = camera_scale.Update(frame, scale, last.urp.identified, checked.scale, verified,
                                               last.scriptable || !last.event);
+    const bool local = frame.LocalUnitySource();
     const unity::UrpTarget target{.width = frame.output_width, .height = frame.output_height,
-        .scale = camera, .nativeCanvas = camera > 0.f, .urpOnly = true};
+        .scale = camera > 0.f ? camera : local && last.builtin ? scale : 0.f,
+        .nativeCanvas = camera > 0.f, .urpOnly = !local};
     const bool reconcile = unity::WantUrp(target);
-    state.scaled = last.urp.owned && verified;
+    state.scaled = (last.urp.owned && verified) || (!last.urp.identified && AtAskedSize(input));
     state.urp = last.urp.identified;
     state.draw_width = camera_scale.draw_width;
     state.draw_height = camera_scale.draw_height;
@@ -193,7 +221,7 @@ struct Control {
         if (undo) {
           resolution.reached = state.scaled = false;
           source = {};
-        } else source.Posted(frame, width, height, last.calls);
+        } else source.Posted(input, width, height, last.calls);
       }
       event.Asked(want_scene);
     } else {
@@ -236,7 +264,7 @@ struct Control {
       if (!ue3::Detect() || !ue3::Askable(frame.window, why)) return;
       in.busy = ue3::Busy();
     }
-    const auto step = SourceStep(scale);
+    const auto step = SourceStep(scale, frame);
     if (!step.ask) return;
     SourceAttempt(step.width, step.height, step.mode);
     if (cs) {

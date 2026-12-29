@@ -1989,7 +1989,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             const bool takeover = temporal_pass && !upstream;
             // NR reads the latest private copies on this immediate context.
             // A standalone reader can use a different, ordered SDK view.
-            bool draw_delivered = false, camera_delivered = false;
+            bool draw_delivered = false, camera_delivered = false, camera_observed = false;
             uint32_t scene_width = 0, scene_height = 0;
             bool need_motion = takeover;
             bool need_depth = takeover;
@@ -2069,6 +2069,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               }
               draw_delivered = proof.scale_pass && committed;
               camera_delivered = proof.camera_event && committed;
+              camera_observed = proof.camera_event && fields && fields->pass_index == proof.camera_event;
               stream.dx11_sr_delivered |= committed;
               if (fields && scene_feed::Enabled() && discovery_generation == scene_feed::Generation()
                   && SceneFieldsMatchDx11(*fields, output.generation, stream.application_sequence,
@@ -2088,7 +2089,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 ? stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))
                 : scene_feed::engine::Result{};
             const auto& fields = stream.scene_fields;
-            const bool pass_size = fields && (fields->shader_generation || camera_delivered);
+            const bool pass_size = fields && (fields->shader_generation || camera_observed);
             const auto applied = update_engine({
                 .width = pass_size ? fields->width : 0, .height = pass_size ? fields->height : 0,
                 .output_width = application->region.width, .output_height = application->region.height,
@@ -2100,6 +2101,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 .scale_draw = takeover, .draw_delivered = draw_delivered,
                 .scene_width = fields && fields->depth ? fields->width : scene_width,
                 .scene_height = fields && fields->depth ? fields->height : scene_height,
+                .camera_picture = camera_observed, .scene_data_ready = fields && fields->motion && fields->depth,
                 .scene = inspect ? &scene_feed::dx11::UnityScene : nullptr
             }, engine);
             sr::scene_dx11::OnPresent(context, stream.application_sequence, output.generation, inspect, takeover,
