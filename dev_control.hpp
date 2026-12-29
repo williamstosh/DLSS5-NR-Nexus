@@ -2269,7 +2269,8 @@ inline Json Execute(const Json& request, reshade::api::effect_runtime* frame_run
             {"sdk_result", present_sr.sdk_result},
             {"guide_width", present_sr.guide_width}, {"guide_height", present_sr.guide_height},
             {"before", present_sr.before}, {"after", present_sr.after}, {"accepted", present_sr.accepted},
-            {"restored_ui", present_sr.restored_ui}, {"clean_layer_accepted", present_sr.clean_layer_accepted}};
+            {"restored_ui", present_sr.restored_ui}, {"clean_layer_accepted", present_sr.clean_layer_accepted},
+            {"preparing", present_sr.preparing_sr}};
         const bool ngx_reported = status.active && status.ngx_preset > 0;
         response["sr"] = {
             {"token", status.token}, {"source", status.token == 0 ? "unknown" : source_name(status.source)},

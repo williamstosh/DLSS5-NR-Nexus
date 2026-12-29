@@ -19,7 +19,7 @@ struct ScreenFrame {
   Family family = Family::eNone;
   uint32_t width = 0, height = 0, output_width = 0, output_height = 0;
   uint32_t ratio = 0;  // Basis points. Zero leaves the engine's choice alone.
-  bool automatic = false, vectors = false, sr = false, delivered = false;
+  bool automatic = false, vectors = false, sr = false, delivered = false, preparing_sr = false;
   bool d3d12 = false, independent = false, native_frontend = false;
   bool taa_at_scene_size = false, scene_depth = false;
   bool scale_draw = false, draw_delivered = false;

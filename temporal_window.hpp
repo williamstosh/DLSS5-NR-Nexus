@@ -2114,6 +2114,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             const bool pass_size = fields && (fields->shader_generation || camera_observed);
             const bool independent_scene = scene_sr_frontend && scene_sr_output.width && scene_sr_output.height;
             const auto prior = independent_scene ? scene_feed::Read(output) : scene_feed::Snapshot{};
+            const auto video_sr = independent_scene ? sr::video::SnapshotPresentSr() : sr::video::Observation{};
+            const bool frontend_preparing = independent_scene && video_sr.preparing_sr
+                && video_sr.input_width == application->region.width && video_sr.input_height == application->region.height
+                && video_sr.output_width == scene_sr_output.width && video_sr.output_height == scene_sr_output.height;
             const bool frontend_delivered = independent_scene && prior.Recent(scene_feed::Consumer::SR, now)
                 && prior.sr_size.render_width == application->region.width && prior.sr_size.render_height == application->region.height
                 && prior.sr_size.output_width == scene_sr_output.width && prior.sr_size.output_height == scene_sr_output.height;
@@ -2131,7 +2135,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 // this base supplied a replacement (loading screens included).
                 .sr = (independent_scene && frontend_takeover)
                     || (takeover && (engine.id == scene_feed::engine::Id::UNREAL || !stream.dx11_sr_delivered || committed)),
-                .delivered = committed || frontend_delivered, .independent = independent_scene, .native_frontend = independent_scene,
+                .delivered = committed || frontend_delivered, .preparing_sr = frontend_preparing,
+                .independent = independent_scene, .native_frontend = independent_scene,
                 .scale_draw = takeover, .draw_delivered = draw_delivered,
                 .scene_width = fields && fields->depth ? fields->width : scene_width,
                 .scene_height = fields && fields->depth ? fields->height : scene_height,

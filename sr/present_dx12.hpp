@@ -121,7 +121,10 @@ class PresentSr {
     if (!output_) {
       if (!session_) {
         session_ = native_dlaa::SessionDx12::ForDevice(temporal_backend::client::NATIVE_DEVICE_IDENTITY(device));
-        if (!session_) return {.result = Result::BUSY, .reason = "previous_device_retiring"};
+        if (!session_) {
+          observation.preparing_sr = true;
+          return {.result = Result::BUSY, .reason = "previous_device_retiring"};
+        }
       }
       output_ = std::shared_ptr<Output>(new Output{
           .session = session_, .device = device,
@@ -141,6 +144,7 @@ class PresentSr {
       // Preserve the existing retry on the next resize for failed startup.
       // The current output still owns the failed session until it retires.
       if (state.result != Result::BUSY) session_.reset();
+      observation.preparing_sr = state.result == Result::BUSY;
       return state;
     }
     auto* list = frame.commands;
@@ -154,9 +158,15 @@ class PresentSr {
     }
     if (output.prepare_needed) {
       state = output.preparation.Start(runtime, config, frame.queue, output.session);
-      if (state.result != Result::READY) return state;
+      if (state.result != Result::READY) {
+        observation.preparing_sr = state.result == Result::BUSY;
+        return state;
+      }
       state = output.preparation.Submit(frame.queue);
-      if (state.result != Result::READY) return state;
+      if (state.result != Result::READY) {
+        observation.preparing_sr = state.result == Result::BUSY;
+        return state;
+      }
     }
     auto** prepared = output.preparation.CompletedFeature();
     const ngx_serial::PresentTurn turn(true, std::chrono::milliseconds::zero());
@@ -214,6 +224,7 @@ class PresentSr {
     if (output.preparation.AcknowledgeTransfer()) output.prepare_needed = false;
     if (recorded.status.reason && std::string_view(recorded.status.reason) == "feature_preparation_pending") {
       output.prepare_needed = true;
+      observation.preparing_sr = recorded.status.result == Result::BUSY;
     }
     if (recorded.needs_resolution) pending_ = serial_;
     if (recorded.recorded_rgb) {

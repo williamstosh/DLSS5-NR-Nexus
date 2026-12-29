@@ -114,7 +114,7 @@ struct Control {
     // smaller scene. Give the game its previous size back if that picture
     // never reaches this SR input. The upstream "asked" state prevents a
     // second trial until the requested mode or output changes.
-    if (!source.Current(frame) || frame.delivered) missed_size = 0;
+    if (!source.Current(frame) || frame.delivered || frame.preparing_sr) missed_size = 0;
     else if (++missed_size >= policy::ScaleRecovery::kMissingFrames && UnityRestore(width, height)) {
       undo = true;
       return true;
