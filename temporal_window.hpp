@@ -4577,6 +4577,8 @@ inline bool PrepareIndependentWindow(
     const bool native_motion = frame->motion != nullptr && frame->motion == delivery->guides.motion
         && delivery->HasGameMotion();
     const bool native_depth = frame->depth != nullptr && frame->depth == delivery->guides.depth && delivery->native_depth;
+    const auto* found = scene_layers::Current(stream.discovered_layers, stream.temporal_epoch, sequence);
+    const auto* adjusted = stream.SrLayers(stream.temporal_epoch, sequence);
     TraceLoggingWrite(trace::Provider(), "StandaloneXeFGGuideSource", TraceLoggingLevel(5),
         TraceLoggingUInt64(stream.temporal_epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
         TraceLoggingUInt64(frame->color_version, "ColorVersion"), TraceLoggingBool(bridge_frame != nullptr, "DX11Bridge"),
@@ -4590,6 +4592,12 @@ inline bool PrepareIndependentWindow(
         TraceLoggingBool(delivery->native_depth_convention_known, "DepthConventionKnown"),
         TraceLoggingBool(frame->nr_edited, "NrEdited"),
         TraceLoggingUInt64(stream.standalone_source.application_color, "ApplicationColor"),
+        TraceLoggingUInt32(static_cast<uint32_t>(stream.temporal_application_color_space), "ApplicationColorSpace"),
+        TraceLoggingBool(stream.layer_color_changed, "LayerColorChanged"),
+        TraceLoggingUInt64(found ? reinterpret_cast<uintptr_t>(found->hudless.texture.Get()) : 0, "SceneHudless"),
+        TraceLoggingUInt64(found ? reinterpret_cast<uintptr_t>(found->edited_hudless.texture.Get()) : 0, "SceneEditedHudless"),
+        TraceLoggingUInt64(adjusted ? reinterpret_cast<uintptr_t>(adjusted->hudless.texture.Get()) : 0, "SrHudless"),
+        TraceLoggingUInt64(adjusted ? reinterpret_cast<uintptr_t>(adjusted->edited_hudless.texture.Get()) : 0, "SrEditedHudless"),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame->motion), "InputMotion"),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame->depth), "InputDepth"),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(delivery->fence.Get()), "GuideFence"),

@@ -2050,6 +2050,11 @@ class Window {
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(sdk_depth.texture), "TaggedDepth"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.hudless.texture), "InputHudless"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.hudless.texture), "TaggedHudless"),
+          TraceLoggingUInt32(target_desc.Format, "BaseFormat"),
+          TraceLoggingUInt32(frame.hudless.texture ? frame.hudless.texture->GetDesc().Format : DXGI_FORMAT_UNKNOWN, "HudlessFormat"),
+          TraceLoggingUInt32(frame.ui.texture ? frame.ui.texture->GetDesc().Format : DXGI_FORMAT_UNKNOWN, "UiFormat"),
+          TraceLoggingUInt32(physical_output_ ? static_cast<uint32_t>(physical_output_->color_space.load(std::memory_order_acquire))
+                                             : UINT32_MAX, "OutputColorSpace"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.ui.texture), "InputUi"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.ui.texture), "TaggedUi"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.guides_fence), "GuideFence"),
