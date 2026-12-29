@@ -42,19 +42,48 @@ def retired(row):
     return bool(row and 0 < row['FenceValue'] <= row['Completed'] < 2**64 - 1)
 
 
+def source_pixels(folder, raw, decoded, region):
+    packed = patch(folder, raw, 11, '<u2', 4, region)[:, :2]
+    decoded_uv = patch(folder, decoded['motion_plane'], 34, '<f2', 2, region)
+    mask = patch(folder, decoded['coverage_plane'], 62, 'u1', 1, region)[:, 0]
+    masks = dict(written=packed[:, 0] != 0, written_zero=(packed == 32767).all(axis=1), camera=mask == 1, unknown=mask == 0)
+    counts = {k: int(v.sum()) for k, v in masks.items()}
+    counts.update(clear=len(mask) - counts['written'], invalid_mask=int(np.count_nonzero(mask > 2)),
+                  wrong_written_mask=int(np.count_nonzero((mask == 2) != masks['written'])),
+                  wrong_zero_decode=int(np.count_nonzero(masks['written_zero'] & (decoded_uv != 0).any(axis=1))))
+    return packed, decoded_uv, mask, masks, counts
+
+
 def join_frame(folder, source, events):
     seq, epoch = source['frame'], int(source['stream'])
     report = dict(frame=seq, stream=epoch, source_pass=source['pass'], source_qpc=source['qpc'],
                   shader=source['shader'], sr=None, transfers=[])
+    report['consumers'] = [r for r in events['SceneConsumer'] if r['Epoch'] == epoch and r['OutputGeneration'] == epoch]
     decoded = source.get('decoded')
     raw = unique(source['candidates'], slot=3, format=11)
     if not raw or not decoded or decoded['type'] != 'ue4':
         return dict(report, missing='ue4_decode_or_rgba16_source')
     report.update(source_resource=raw['id'], decoded=decoded)
-    report['consumers'] = [r for r in events['SceneConsumer'] if r['Epoch'] == epoch and r['OutputGeneration'] == epoch]
-    sr = unique(events['SceneSparseSrEvaluate'], SceneEpoch=epoch, Pass=source['pass'],
-                Motion11=decoded['motion'], Depth11=decoded['depth'])
-    report['sr'] = sr
+    # A pooled t3 can include pixels outside the active decoded rectangle.
+    # Count all captured codes, but compare the mask only where it was decoded.
+    keys = ('x', 'y', 'width', 'height')
+    decoded_region = tuple(decoded['coverage_plane'][k] for k in keys)
+    _, uv, coverage, _, totals = source_pixels(folder, raw, decoded, decoded_region)
+    totals['camera_nonzero'] = int(np.count_nonzero((coverage == 1) & (uv != 0).any(axis=1)))
+    crop = tuple(raw[k] for k in keys)
+    if crop != decoded_region:
+        full = patch(folder, raw, 11, '<u2', 4, crop)[:, :2]
+        totals.update(written=int(np.count_nonzero(full[:, 0])),
+                      written_zero=int(np.count_nonzero((full == 32767).all(axis=1))),
+                      clear=int(np.count_nonzero(full[:, 0] == 0)))
+    report['source_crop'] = dict(zip(keys, crop), pixels=raw['width'] * raw['height'],
+                                 decoded_pixels=len(coverage), counts=totals)
+    sr_events = [r for r in events['SceneSparseSrEvaluate'] if r['SceneEpoch'] == epoch and r['Pass'] == source['pass']]
+    report['sr'] = unique(sr_events, Motion11=decoded['motion'], Depth11=decoded['depth'])
+    report['sr_fields'] = dict(motion=unique(sr_events, Motion11=decoded['motion']),
+                               depth=unique(sr_events, Depth11=decoded['depth']))
+    report['depth_transfers'] = [r for r in events['SceneSparseTransfer']
+                                 if r['Depth11'] == decoded['depth'] and r.get('Depth12')]
     for transfer in events['SceneSparseTransfer']:
         if (transfer['Motion11'], transfer['Coverage11']) != (decoded['motion'], decoded['coverage']):
             continue
@@ -80,32 +109,30 @@ def join_frame(folder, source, events):
         fg = frame['fg'] = unique(events['StandaloneXeFGGuideAccepted'], Epoch=transfer['Epoch'], InputMotion=motion,
                                   GuideFence=transfer['Fence'], GuideFenceValue=transfer['FenceValue'])
         region = tuple(sample[k] for k in ('Left', 'Top', 'Width', 'Height'))
-        if region[2:] != (64, 16) or (decoded['width'], decoded['height']) != (3840, 2160):
-            frame['missing'] = 'same_4k_raster'
+        raster = (sample.get('RasterWidth'), sample.get('RasterHeight'))
+        if raster == (None, None):
+            raster = (3840, 2160)  # Original DEV fixed-view recordings.
+        if (region[2:] != (64, 16) or (decoded['width'], decoded['height']) != raster
+                or min(region[:2]) < 0 or region[0] + region[2] > raster[0] or region[1] + region[3] > raster[1]):
+            frame['missing'] = 'same_raster'
             continue
-        packed = patch(folder, raw, 11, '<u2', 4, region)[:, :2]
-        decoded_uv = patch(folder, decoded['motion_plane'], 34, '<f2', 2, region)
-        mask = patch(folder, decoded['coverage_plane'], 62, 'u1', 1, region)[:, 0]
+        if any(region[i] < decoded_region[i] or region[i] + region[i + 2] > decoded_region[i] + decoded_region[i + 2]
+               for i in (0, 1)):
+            frame['missing'] = 'patch_outside_crop'
+            continue
+        packed, decoded_uv, mask, masks, counts = source_pixels(folder, raw, decoded, region)
+        frame['counts'] = counts
         n = len(mask)
         payload = bytes.fromhex(sample['Pixels'])
         if len(payload) != 9 * n:
             raise ValueError('Incorrect normalization patch size')
         original, normalized = np.frombuffer(payload, '<f2', count=4 * n).reshape(2, n, 2)
         coverage = np.frombuffer(payload, 'u1', offset=8 * n)
-        written = packed[:, 0] != 0
-        zero = (packed == 32767).all(axis=1)
-        camera = mask == 1
-        unknown = mask == 0
-        masks = dict(written=written, written_zero=zero, camera=camera, unknown=unknown)
-        counts = frame['counts'] = {k: int(v.sum()) for k, v in masks.items()}
-        counts.update(clear=int((~written).sum()), invalid_mask=int((mask > 2).sum()),
-                      wrong_written_mask=int(np.count_nonzero((mask == 2) != written)),
-                      wrong_zero_decode=int(np.count_nonzero(zero & (decoded_uv != 0).any(axis=1))),
-                      changed_mask=int(np.count_nonzero(coverage != mask)),
+        counts.update(changed_mask=int(np.count_nonzero(coverage != mask)),
                       changed_import=int(np.count_nonzero((original != decoded_uv).any(axis=1))),
                       changed_supplied=int(np.count_nonzero((mask != 0) & (normalized != decoded_uv).any(axis=1))),
-                      filled_unknown=int(np.count_nonzero(unknown & (normalized != 0).any(axis=1))),
-                      camera_nonzero=int(np.count_nonzero(camera & (normalized != 0).any(axis=1))),
+                      filled_unknown=int(np.count_nonzero(masks['unknown'] & (normalized != 0).any(axis=1))),
+                      camera_nonzero=int(np.count_nonzero(masks['camera'] & (normalized != 0).any(axis=1))),
                       nonfinite=int(np.count_nonzero(~np.isfinite(normalized).all(axis=1))))
         examples = frame['examples'] = {}
         for name, selection in masks.items():
@@ -121,16 +148,29 @@ def join_frame(folder, source, events):
         if not fg:
             continue
         tagged = unique(events['StandaloneXeFGGuidePixels'], **{k: fg[k] for k in (
-            'Epoch', 'Context', 'PresentId', 'ColorVersion', 'GuideFence', 'GuideFenceValue',
-            'InputMotion', 'InputDepth', 'TaggedMotion', 'TaggedDepth')},
+            'Epoch', 'Context', 'PresentId', 'ColorVersion', 'GuideFence', 'GuideFenceValue')},
             TagFence=fg['Fence'], TagFenceValue=fg['FenceValue'],
             **{k: sample[k] for k in ('Left', 'Top', 'Width', 'Height')})
         if not tagged or not 0 < tagged['TagFenceValue'] <= tagged['Completed'] < 2**64 - 1:
             continue
-        frame['tag_sample'] = receipt(tagged)
+        fields = frame['tag_fields'] = {}
+        for kind in ('Motion', 'Depth'):
+            match = (all(fg[k] and tagged[k] == fg[k] for k in ('Input' + kind, 'Tagged' + kind))
+                     and (fg.get(kind + 'Width', raster[0]), fg.get(kind + 'Height', raster[1])) == raster)
+            fields[kind.lower()] = receipt(tagged) if match else None
+        if all(fields.values()):
+            frame['tag_sample'] = receipt(tagged)
         payload = bytes.fromhex(tagged['Pixels'])
         if len(payload) != 10 * n:
             raise ValueError('Incorrect tagged patch size')
+        if fields['depth']:
+            depth = np.frombuffer(payload, '<f2', offset=8 * n)
+            finite = depth[np.isfinite(depth)]
+            frame['tagged_depth'] = dict(finite=len(finite), nonfinite=n - len(finite),
+                                         min=float(finite.min()) if len(finite) else None,
+                                         max=float(finite.max()) if len(finite) else None)
+        if not fields['motion']:
+            continue
         ingress, sdk = np.frombuffer(payload, '<f2', count=4 * n).reshape(2, n, 2)
         counts['changed_ingress'] = int(np.count_nonzero((ingress != normalized).any(axis=1)))
         counts['tagged_nonfinite'] = int(np.count_nonzero(~np.isfinite(sdk).all(axis=1)))

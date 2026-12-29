@@ -41,7 +41,7 @@ class SparseGuides(unittest.TestCase):
         events = {
             'SceneConsumer': dict(Epoch=4, OutputGeneration=4, Motion='reconstructed', Consumer='nr'),
             'SceneSparseSrEvaluate': dict(SceneEpoch=4, Motion11=100, Depth11=102, Accepted=True, Pass=3),
-            'SceneSparseTransfer': dict(transfer, Motion11=100, Coverage11=101, Depth11=102),
+            'SceneSparseTransfer': dict(transfer, Motion11=100, Coverage11=101, Depth11=102, Depth12=402),
             'SceneSparsePixels': dict(transfer, **region, NormalizedMotion=600, Completed=32, Composed=True,
                                       Pixels=(uv.tobytes() + result.tobytes() + mask.tobytes()).hex()),
             'StandaloneXeFGNrEvaluate': dict(nr, Pass=0, DX11Bridge=True, BoundMotion=600, Accepted=True),
@@ -94,10 +94,59 @@ class SparseGuides(unittest.TestCase):
         report = self.join()
         frame, = report['transfers']
         self.assertIsNone(report['sr'])
+        self.assertTrue(report['sr_fields']['depth']['Accepted'])
+        self.assertIsNone(report['sr_fields']['motion'])
         self.assertFalse(frame['nr'][0]['written'])
         self.assertTrue(frame['nr'][0]['evaluate']['Accepted'])
         self.assertTrue(frame['fg'])
         self.assertIsNone(frame['tag_sample'])
+        self.assertEqual(frame['tagged_depth'], dict(finite=1024, nonfinite=0, min=0., max=0.))
+        self.assertIsNone(frame['tag_fields']['motion'])
+        self.assertNotIn('changed_ingress', frame['counts'])
+
+    def test_explicit_raster_and_independent_finite_depth(self):
+        self.source['decoded'].update(width=2560, height=1600)
+        sample = self.events['SceneSparsePixels'][0]
+        self.assertEqual(self.join()['transfers'][0]['missing'], 'same_raster')
+        sample.update(RasterWidth=2560, RasterHeight=1600)
+        tagged = self.events['StandaloneXeFGGuidePixels'][0]
+        depth = np.full(1024, .125, '<f2')
+        depth[:3] = [np.inf, np.nan, .75]
+        tagged['Pixels'] = tagged['Pixels'][:-4096] + depth.tobytes().hex()
+        frame, = self.join()['transfers']
+        self.assertEqual(frame['tagged_depth'], dict(finite=1022, nonfinite=2, min=.125, max=.75))
+        self.assertTrue(frame['tag_sample'])
+        tagged['TaggedDepth'] += 1
+        frame, = self.join()['transfers']
+        self.assertIsNone(frame['tag_sample'])
+        self.assertNotIn('tagged_depth', frame)
+        self.assertTrue(frame['tag_fields']['motion'])
+        self.assertEqual(frame['counts']['changed_ingress'], 0)
+
+    def test_raw_crop_counts_exclude_unobserved_pixels_from_gpu_evidence(self):
+        raw = self.source['candidates'][0]
+        path = self.folder / raw['file']
+        extended = np.zeros((16, 65, 4), '<u2')
+        extended[:, :64] = np.fromfile(path, '<u2').reshape(16, 64, 4)
+        extended[:, 64, :2] = 32767
+        extended.tofile(path)
+        raw.update(width=65, row_pitch=520)
+        report = self.join()
+        crop = report['source_crop']
+        self.assertEqual((crop['pixels'], crop['decoded_pixels']), (1040, 1024))
+        self.assertEqual(crop['counts']['written_zero'], 17)
+        self.assertEqual(report['transfers'][0]['counts']['written_zero'], 1)
+        self.events['SceneSparseTransfer'][0]['Motion11'] += 1
+        self.assertFalse(self.join()['transfers'])
+        self.assertEqual(self.join()['depth_transfers'][0]['Depth12'], 402)
+
+    def test_patch_outside_capture_preserves_sdk_receipts(self):
+        self.events['SceneSparsePixels'][0]['Left'] -= 1
+        frame, = self.join()['transfers']
+        self.assertEqual(frame['missing'], 'patch_outside_crop')
+        self.assertNotIn('counts', frame)
+        self.assertTrue(frame['fg'])
+        self.assertTrue(frame['nr'][0]['written'])
 
     def test_hash_and_region_mismatch(self):
         guides.runner.dump(self.folder / '31-3.json', self.source)
