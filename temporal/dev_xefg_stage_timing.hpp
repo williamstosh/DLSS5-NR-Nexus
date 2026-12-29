@@ -17,6 +17,8 @@
 #include <new>
 #include <utility>
 
+#pragma comment(lib, "advapi32.lib")
+
 namespace renodx::addons::dlss5::temporal_backend::xefg_stage_timing {
 
 inline constexpr uint32_t OUTPUT_COPY_GROUP = 3;

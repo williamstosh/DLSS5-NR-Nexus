@@ -391,6 +391,7 @@ class DepthSource {
     if (capture) copied_ = !reuse && selected_ && selected_ == depth && (current_copy_ || CopyDepth(context));
     segments_.EndFrame();
     const bool deliver = !reuse && copied_ && selected_ == depth;
+    if (vertex) vertex->looks.Seal();
     source_.Reset();
     owner = context;
 #if defined(NR_NEXUS_DEV_CONTROL)

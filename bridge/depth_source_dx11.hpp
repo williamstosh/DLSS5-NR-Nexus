@@ -423,8 +423,8 @@ class Observer {
     if (ObservingCamera()) camera.Unmap(resource, &camera_draws_);
   }
 
-  void InvalidateCamera(api::resource resource) noexcept {
-    if (ObservingCamera()) camera.Invalidate(resource, &camera_draws_);
+  void InvalidateCamera(api::resource resource, bool mapped = false) noexcept {
+    if (ObservingCamera()) camera.Invalidate(resource, &camera_draws_, mapped);
   }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -821,6 +821,7 @@ class Observer {
       if (sample.receipt.resource && sample.texture && sample.Eligible()) {
         CaptureCamera(sample.plan);
       }
+      if (looks_) looks_->Seal();
 #if defined(NR_NEXUS_DEV_CONTROL)
       sample.camera_evidence = camera_draws_.evidence;
       sample.camera_evidence.armed = true;
@@ -901,7 +902,7 @@ struct CameraEvents {
       if constexpr (MirrorUploads) {
         owner.MapCamera(buffer, offset, bytes, access == api::map_access::write_discard && data ? *data : nullptr);
       } else {
-        owner.InvalidateCamera(buffer);
+        owner.InvalidateCamera(buffer, true);
       }
     });
   }

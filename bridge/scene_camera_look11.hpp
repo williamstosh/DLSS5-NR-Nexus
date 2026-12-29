@@ -9,6 +9,12 @@
 #include <cstdint>
 #include <utility>
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include <memory>
+#include <unordered_map>
+
+#include "../temporal/dev_xefg_stage_timing.hpp"
+#endif
 #include "scene_camera_vs.hpp"
 
 namespace renodx::addons::dlss5::bridge::camera_vs {
@@ -21,6 +27,7 @@ struct Sample11 {
   uint32_t width = 0, height = 0;
   policy::CameraForm form = policy::CameraForm::eProduct;
   bool columns = false;
+  CameraReply11 reply;
 
   HRESULT Read(ID3D11DeviceContext* context, SceneProjection& result) const noexcept {
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -29,6 +36,7 @@ struct Sample11 {
     const auto camera = policy::SceneCameraAt(static_cast<const float*>(mapped.pData), policy::CameraFloats(form), 0,
                                               columns, width, height, form);
     context->Unmap(values.Get(), 0);
+    reply.Report(camera.found && !camera.turnOnly);
     if (!camera.found || camera.turnOnly) return S_FALSE;
     std::copy_n(camera.viewProjection, result.world_to_clip.size(), result.world_to_clip.begin());
     return S_OK;
@@ -52,6 +60,74 @@ class Looks11 {
   ComPtr<ID3D11Buffer> constants_, saved_;
   uint32_t floats_ = 0, saved_floats_ = 0;
   bool drawn_ = false;
+  CameraOwners11 schedule_;
+  CameraReply11 reply_;
+  Observer::Source source_;
+  uint32_t epoch_ = 0;
+  bool sealed_ = true, measured_ = false, waiting_ = false;
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct Window {
+    std::unordered_map<uint64_t, bool> resources;
+    uint32_t frames = 0, mapped = 0, copies = 0, skipped = 0, recoveries = 0;
+    uint64_t bytes = 0;
+
+    void Note(const Tally::Run& run) noexcept {
+      try {
+        auto& seen = resources[run.resource];
+        if (run.mapped && !seen) {
+          ++mapped;
+          seen = true;
+        }
+      } catch (const std::bad_alloc&) {
+        // The optional trace cannot gate a native copy.
+      }
+    }
+  };
+  std::unique_ptr<Window> window_;
+
+  void Trace(bool alone) noexcept {
+    namespace timing = temporal_backend::xefg_stage_timing;
+    if (!timing::Enabled()) {
+      window_.reset();
+      return;
+    }
+    if (!window_) {
+      window_.reset(new (std::nothrow) Window{});
+      return;
+    }
+    auto& w = *window_;
+    const auto& owners = schedule_.owners;
+    if (alone && !owners.Alone()) ++w.recoveries;
+    if (++w.frames < 61 && alone == owners.Alone()) return;
+    TraceLoggingWrite(timing::Provider(), "SceneCameraOwners11", TraceLoggingLevel(5),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Observer"),
+        TraceLoggingUInt32(w.frames, "WindowFrames"), TraceLoggingUInt32(static_cast<uint32_t>(w.resources.size()), "Resources"),
+        TraceLoggingUInt32(w.mapped, "MappedResources"), TraceLoggingUInt32(w.copies, "GpuCopies"),
+        TraceLoggingUInt64(w.bytes, "GpuBytes"), TraceLoggingUInt32(w.skipped, "Skipped"),
+        TraceLoggingUInt32(schedule_.bytes, "KnownBytes"), TraceLoggingUInt32(owners.Count(), "Owners"),
+        TraceLoggingBool(owners.Alone(), "Alone"), TraceLoggingUInt32(schedule_.misses, "Misses"),
+        TraceLoggingBool(schedule_.turn != 0, "Turns"), TraceLoggingUInt32(w.recoveries, "Recoveries"));
+    w = {};
+  }
+#endif
+
+  // Several clear-time snapshots can precede Present. Settle only the
+  // final selection, once the prior pose has had its normal chance to map.
+  void Advance() noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const bool alone = schedule_.owners.Alone();
+#endif
+    if (measured_) {
+      if (waiting_) reply_.Apply(schedule_, source_);
+      else schedule_.Frame(source_);
+    }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Trace(alone);
+#endif
+    sealed_ = measured_ = waiting_ = false;
+    source_ = {};
+  }
 
   // A VS can stay bound across Present and across a period without
   // demand. Snapshot bindings once, then follow descriptor updates.
@@ -103,7 +179,12 @@ class Looks11 {
       context->Unmap(look.staging.Get(), 0);
       return found;
     });
-    if (matched) known_ = observer.Learned();
+    if (matched) {
+      known_ = observer.Learned();
+      // A completed layout search ends sparse probing. Only a fresh
+      // pose from this draw can teach the buffer's identity.
+      schedule_.turn = 0;
+    }
     pending_ = matched || age_ >= 12 ? 0 : late;
   }
 
@@ -119,6 +200,15 @@ class Looks11 {
 
   void Record(ID3D11DeviceContext* context, uint32_t index, Tally::Run run) noexcept {
     if (pending_ || (known_.slot != kSlots && known_.slot != index)) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (window_) window_->Note(run);
+#endif
+    if (!schedule_.Wants(run)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (window_) ++window_->skipped;
+#endif
+      return;
+    }
     auto& look = looks_[index];
     // Match the CPU observer's longest run. A first object may use the
     // scene slot before a later discard supplies the main camera.
@@ -179,6 +269,12 @@ class Looks11 {
     }
     if (predicate) context->SetPredication(predicate.Get(), expected);
     captured_ |= 1u << index;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (window_) {
+      ++window_->copies;
+      window_->bytes += count * sizeof(float);
+    }
+#endif
   }
 
  public:
@@ -190,6 +286,8 @@ class Looks11 {
 
   void Relearn() noexcept { known_ = {}; }
 
+  void Seal() noexcept { sealed_ = true; }
+
   void Begin() noexcept {
     drawn_ = false;
     captured_ = 0;
@@ -197,6 +295,15 @@ class Looks11 {
 
   void Draw(ID3D11DeviceContext* context, Observer& observer, Tally& tally,
             uint32_t width, uint32_t height) noexcept {
+    if (epoch_ != observer.Epoch()) {
+      epoch_ = observer.Epoch();
+      known_ = {};
+      pending_ = 0;
+      schedule_ = {};
+      measured_ = false;
+      Begin();
+    }
+    if (sealed_) Advance();
     if (observer.NeedBindings()) ReadBindings(context, observer);
     if (!tally.width) {
       Learn(context, observer);
@@ -217,13 +324,23 @@ class Looks11 {
 
   Sample11 Finish(const Observer& observer, uint32_t width, uint32_t height, bool cpu,
                   bool pre_clear = false) noexcept {
+    // Do not advance the eight-way sweep on frames where a previous
+    // staging batch prevented any new search, or on an empty interval.
+    measured_ = !sealed_ && (cpu || drawn_ || !pending_);
+    waiting_ = false;
+    source_ = {};
     if (cpu) {
+      source_ = observer.Selected();
       known_ = observer.Learned();
       pending_ = 0;
       return {};
     }
-    if (drawn_) {
-      Sample11 sample{constants_, width, height, known_.form, known_.columns};
+    if (drawn_ && known_.slot < kSlots) {
+      const auto& run = looks_[known_.slot].run;
+      source_ = {static_cast<uintptr_t>(run.resource), run.bytes};
+      waiting_ = true;
+      reply_.Issue();
+      Sample11 sample{constants_, width, height, known_.form, known_.columns, reply_};
       if (pre_clear) Preserve(sample);
       return sample;
     }

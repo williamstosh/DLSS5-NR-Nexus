@@ -28,6 +28,82 @@ std::array<float, 16> Projection(float x = 0, float y = 0) {
   return {FX, 0, u, -FX - .5f * u, 0, 1, v, -.5f * v, 0, 0, 0, .125f, 0, 0, 1, -.5f};
 }
 
+void MappedOwners11() {
+  namespace camera = renodx::addons::dlss5::bridge::camera_vs;
+  using Owners = camera::policy::CameraOwners;
+  camera::CameraOwners11 schedule;
+  camera::Observer reader;
+  std::array<float, 128> memory{};
+  const auto matrix = Projection();
+  std::copy(matrix.begin(), matrix.end(), memory.begin() + 64);
+  const api::resource_desc desc(sizeof(memory), api::memory_heap::cpu_to_gpu, api::resource_usage::constant_buffer);
+  constexpr api::resource a{0x1000}, b{0x2000}, other{0x3000};
+  for (const auto resource : {a, b, other}) reader.Init(resource, desc, nullptr);
+  const auto bind = [&](api::resource resource) {
+    const api::buffer_range range{resource, 256, 256};
+    reader.Bind({.binding = 1, .count = 1, .type = api::descriptor_type::constant_buffer, .descriptors = &range});
+  };
+  const auto upload = [&](api::resource resource) {
+    bind(resource);
+    reader.Update(resource, 0, sizeof(memory), memory.data());
+    camera::Tally tally;
+    reader.Draw(tally, WIDTH, HEIGHT);
+    Check(bool(reader.Pick(tally)), "DX11 explicit CPU upload did not supply a camera");
+    const auto picked = reader.Selected();
+    Check(picked.buffer == resource.handle && picked.bytes == sizeof(memory), "DX11 owner was a slot or bound subrange");
+    return picked;
+  };
+  const auto mapped = [&](api::resource resource, bool map) {
+    bind(resource);
+    reader.Invalidate(resource, nullptr, map);
+    camera::Tally tally;
+    bool wanted = false;
+    reader.Draw(tally, WIDTH, HEIGHT, [&](uint32_t, const camera::Tally::Run& run) { wanted = schedule.Wants(run); });
+    Check(!reader.Pick(tally), "DX11 ignored upload reused stale camera bytes");
+    return wanted;
+  };
+  for (uint32_t i = 0; i < Owners::kLearnFrames; ++i) {
+    Check(mapped(other, true), "DX11 narrowed before learning");
+    schedule.Frame(upload(i % 2 ? a : b));
+  }
+  Check(schedule.owners.Alone() && schedule.owners.Count() == 2 && mapped(a, true) && mapped(b, true),
+        "DX11 pooled camera owners lost");
+  Check(!mapped(other, true) && mapped(other, false), "DX11 ownership filter escaped Map observation");
+  Check(upload(other).buffer == other.handle, "DX11 CPU update lost to mapped owners");
+
+  camera::CameraReply11 receipt;
+  receipt.Issue();
+  const auto stale = receipt;
+  receipt.Issue();
+  stale.Report(false);
+  receipt.Apply(schedule, reader.Selected());
+  Check(schedule.owners.Alone() && !schedule.owners.Held(), "DX11 pending or stale reply counted as a camera");
+  receipt.Report(true);
+  receipt.Apply(schedule, {a.handle, sizeof(memory)});
+  Check(schedule.owners.Held() == 1, "DX11 completed pose did not advance ownership");
+  receipt.Issue();
+  receipt.Report(false);
+  receipt.Apply(schedule, {});
+  Check(!schedule.owners.Alone() && mapped(other, true), "DX11 first missed pose did not reopen the pool");
+  for (uint32_t i = 1; i < Owners::kTries; ++i) {
+    for (uint32_t n = 0; n < Owners::kLearnFrames; ++n) schedule.Frame({a.handle, sizeof(memory)});
+    Check(schedule.owners.Alone(), "DX11 early fallback");
+    schedule.Frame({});
+  }
+  for (uint32_t n = 0; n < Owners::kLearnFrames; ++n) schedule.Frame({a.handle, sizeof(memory)});
+  Check(!schedule.owners.Alone() && mapped(other, true), "DX11 unstable camera pool was restricted again");
+  for (uint32_t i = 0; i < camera::CameraOwners11::kSearchFrames; ++i) schedule.Frame({});
+  uint32_t visits = 0;
+  for (uint32_t i = 0; i < camera::policy::kCameraTurns; ++i) {
+    visits += mapped(other, true);
+    Check(mapped(other, false), "DX11 sparse search suppressed another GPU source");
+    schedule.Frame({});
+  }
+  Check(visits == 1 && !schedule.bytes, "DX11 missing camera sweep was not one turn per buffer");
+  schedule.Frame(upload(b));
+  Check(!schedule.turn && !schedule.misses && mapped(other, true), "DX11 recovered camera did not end sparse search");
+}
+
 void EngineOffset() {
   legacy::CameraObserver observer;
   const auto offset = +[](uint32_t w, uint32_t h, float& x, float& y) noexcept {
@@ -172,6 +248,7 @@ void PixelPhase() {
 }  // namespace
 
 int main() try {
+  MappedOwners11();
   EngineOffset();
   VertexRegisters();
   BufferUploads();

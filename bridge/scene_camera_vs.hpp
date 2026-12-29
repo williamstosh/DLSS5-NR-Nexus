@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,8 @@ struct Tally {
     uint64_t resource = 0, written = 0;
     uint32_t first = 0, count = 0, draws = 0;
     uint32_t relative = 0;  // CPU readable start relative to the original VS binding.
+    uint32_t bytes = 0;  // Allocation size, independent of a D3D11.1 binding's range.
+    bool mapped = false;
   };
   struct Slot {
     Run current, longest;
@@ -64,9 +67,7 @@ class Observer {
     uint32_t bytes = 0, first = 0, end = 0, drawn_slots = 0;
     uint64_t written = 0, revision = 0;
     Mapping mapping;
-#if defined(NR_NEXUS_DEV_CONTROL)
     bool mapped_write = false;
-#endif
   };
   struct Binding {
     uint64_t resource = 0;
@@ -89,8 +90,10 @@ class Observer {
   struct Location {
     uint32_t slot = 0, count = 0, width = 0, height = 0, relative = 0;
     policy::SceneCamera camera;
+    uint64_t resource = 0;
   };
   mutable Location known_;
+  uint32_t epoch_ = 0;
   policy::CameraOffsets offsets_;
   Location sampled_;
 
@@ -163,10 +166,12 @@ class Observer {
   }
 
  public:
+  uint32_t Epoch() const noexcept { return epoch_; }
   bool NeedBindings() const noexcept { return need_bindings_; }
   void Unbind() noexcept { slots_ = {}; }
 
   void Unknown() noexcept {
+    ++epoch_;
     Unbind();
     need_bindings_ = true;
     known_ = {};
@@ -216,16 +221,14 @@ class Observer {
     if (initial) Update(resource, 0, desc.buffer.size, initial->data);
   }
 
-  void Invalidate(api::resource resource, Tally* tally = nullptr, [[maybe_unused]] bool mapped_write = false) noexcept {
+  void Invalidate(api::resource resource, Tally* tally = nullptr, bool mapped_write = false) noexcept {
     if (!store_) return;
     if (const auto it = store_->buffers.find(resource.handle); it != store_->buffers.end()) {
       BeforeWrite(it->second, tally);
       it->second.written = 0;
       it->second.mapping = {};
       it->second.revision = ++store_->revision;
-#if defined(NR_NEXUS_DEV_CONTROL)
       it->second.mapped_write = mapped_write;
-#endif
     }
   }
 
@@ -238,9 +241,7 @@ class Observer {
     b.written = 0;
     b.mapping = {};
     b.revision = ++store_->revision;
-#if defined(NR_NEXUS_DEV_CONTROL)
     b.mapped_write = false;
-#endif
     if (!data || offset >= b.bytes) return;
     if (size == UINT64_MAX) size = b.bytes - offset;
     if (size < (std::min)(b.bytes, 64u) || size > b.bytes - offset || (offset | size) % 16) return;
@@ -343,7 +344,8 @@ class Observer {
       const auto& b = *s.buffer;
       if (b.written <= store_->invalid_through || b.first >= s.end || b.end <= s.first) {
         if constexpr (!std::is_same_v<Missing, std::nullptr_t>) {
-          missing(static_cast<uint32_t>(i), Tally::Run{s.resource, b.revision, s.first, s.end - s.first, 1});
+          missing(static_cast<uint32_t>(i), Tally::Run{s.resource, b.revision, s.first, s.end - s.first, 1, 0,
+                                                       b.bytes, b.mapped_write});
         }
         continue;
       }
@@ -377,6 +379,18 @@ class Observer {
     bool columns = false;
   };
 
+  struct Source {
+    uintptr_t buffer = 0;
+    uint32_t bytes = 0;
+  };
+
+  Source Selected() const noexcept {
+    if (!store_ || !known_.resource) return {};
+    const auto it = store_->buffers.find(known_.resource);
+    if (it == store_->buffers.end()) return {};
+    return {static_cast<uintptr_t>(known_.resource), it->second.bytes};
+  }
+
   Layout Learned() const noexcept {
     const auto& view = known_.camera;
     return view.found ? Layout{known_.slot, known_.relative + view.offset, view.form, view.columns} : Layout{};
@@ -409,6 +423,7 @@ class Observer {
                                                 tally.width, tally.height, held.form);
         if (!next.found || next.turnOnly || (policy::SquarePixels(held) && !policy::SquarePixels(next))) return false;
         known_.camera = next;
+        known_.resource = run.resource;
         known_.relative = run.relative;
 #if defined(NR_NEXUS_DEV_CONTROL)
         tally.evidence.from_saved = &run == &store_->retained[known_.slot].run;
@@ -422,6 +437,7 @@ class Observer {
     struct Seen {
       policy::SceneCamera camera;
       uint32_t slot, count, draws, relative;
+      uint64_t resource;
     };
     std::array<Seen, kSlots * 4> seen;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -434,7 +450,7 @@ class Observer {
         policy::SceneCamera cameras[4];
         const auto found = policy::FindSceneCameras(values, run.count, tally.width, tally.height, cameras, 4);
         for (uint32_t i = 0; i < found; ++i) {
-          if (!cameras[i].turnOnly) seen[n++] = {cameras[i], slot, run.count, run.draws, run.relative};
+          if (!cameras[i].turnOnly) seen[n++] = {cameras[i], slot, run.count, run.draws, run.relative, run.resource};
         }
         if (n == before) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -450,13 +466,80 @@ class Observer {
                                && held.columns == seen[i].camera.columns && held.form == seen[i].camera.form; });
     if (choice < 0) return {};
     const auto& pick = seen[static_cast<uint32_t>(choice)];
-    known_ = {pick.slot, pick.count, tally.width, tally.height, pick.relative, pick.camera};
+    known_ = {pick.slot, pick.count, tally.width, tally.height, pick.relative, pick.camera, pick.resource};
 #if defined(NR_NEXUS_DEV_CONTROL)
     tally.evidence.from_saved = (from_saved & (1u << pick.slot)) != 0;
     tally.evidence.slot = pick.slot;
     tally.evidence.offset = pick.camera.offset;
 #endif
     return Projection(pick.camera);
+  }
+};
+
+// live_d3d11.cpp PickSceneCamera / ViewFloats (slowspells.1). On
+// D3D11 a Map invalidates the CPU shadow. The cost here is recording
+// that buffer for asynchronous GPU inspection, not reading the mapping.
+struct CameraOwners11 {
+  static constexpr uint32_t kSearchFrames = 600;
+  policy::CameraOwners owners;
+  uint32_t bytes = 0, misses = 0;
+  uint64_t turn = 0;
+
+  bool Wants(const Tally::Run& run) const noexcept {
+    if (!run.mapped) return true;
+    if (bytes && bytes != run.bytes) return false;
+    const auto id = static_cast<uintptr_t>(run.resource);
+    if (owners.Alone()) return owners.Has(id);
+    return !turn || policy::CameraTurn(id, turn);
+  }
+
+  void Frame(Observer::Source camera) noexcept {
+    if (camera.buffer) {
+      if (bytes != camera.bytes) owners = {};
+      bytes = camera.bytes;
+      misses = 0;
+      turn = 0;
+      owners.Frame(camera.buffer);
+      return;
+    }
+    owners.Frame(0);
+    if (turn) ++turn;
+    if (++misses < kSearchFrames) return;
+    owners = {};
+    bytes = misses = 0;
+    if (!turn) turn = 1;
+  }
+};
+
+// Sample11 can outlive its depth observer. Only its matching completed
+// Map may identify an owner. A pending or superseded sample is neutral.
+struct CameraReply11 {
+  std::shared_ptr<std::atomic_uint64_t> result;
+  uint64_t ticket = 0;
+
+  void Issue() noexcept {
+    if (!result) {
+      try {
+        result = std::make_shared<std::atomic_uint64_t>();
+      } catch (const std::bad_alloc&) {
+        return;
+      }
+    }
+    ticket += 4;
+    result->store(ticket, std::memory_order_relaxed);
+  }
+
+  void Report(bool found) const noexcept {
+    if (!result) return;
+    auto expected = ticket;
+    result->compare_exchange_strong(expected, ticket + (found ? 1 : 2), std::memory_order_relaxed);
+  }
+
+  void Apply(CameraOwners11& schedule, Observer::Source source) const noexcept {
+    if (!result) return;
+    const auto answer = result->load(std::memory_order_relaxed);
+    if (answer == ticket + 1) schedule.Frame(source);
+    if (answer == ticket + 2) schedule.Frame({});
   }
 };
 
