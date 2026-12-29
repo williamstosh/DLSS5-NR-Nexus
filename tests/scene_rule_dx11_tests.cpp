@@ -245,6 +245,48 @@ void Replay(Probe test, bool demand = true, ID3D11DeviceContext* context = nullp
   }
 }
 
+void DualOutput(db::catalog::Catalog& forest) {
+  probe = {.bridge = &forest};
+  auto tracker = std::make_unique<discovery::Tracker>();
+  for (uint64_t n = 1; n <= 8; ++n) {
+    Pass pass{.frame = {n, 20, WIDTH, HEIGHT}, .index = 2,
+              .shader = {.crc32 = 0xdf04e04d, .textures = 15, .reflected = true, .generation = 17},
+              .viewport = {.Width = float(WIDTH), .Height = float(HEIGHT), .MaxDepth = 1},
+              .input_count = 4, .output_count = 2};
+    pass.inputs[0] = Plane(5, 0, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, Kind::DEPTH);
+    pass.inputs[1] = Plane(3, 1, DXGI_FORMAT_R16G16_FLOAT, Kind::MOTION);
+    pass.inputs[2] = Plane(1, 2, DXGI_FORMAT_R16G16B16A16_FLOAT, Kind::COLOR);
+    pass.inputs[3] = Plane(10 + (n + 1) % 2, 3, DXGI_FORMAT_R16G16B16A16_FLOAT, Kind::COLOR);
+    pass.outputs[0] = Plane(30, 0, DXGI_FORMAT_R16G16B16A16_FLOAT, Kind::COLOR);
+    pass.outputs[1] = Plane(10 + n % 2, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, Kind::COLOR);
+    Check(discovery::BindingLayout::Of(pass).primary == 0xe715836b01e8e70e, "The Forest PS layout");
+    tracker->Begin(pass.frame, true, false, true);
+    tracker->Draw({.colors = {pass.inputs[2], pass.inputs[1]},
+                   .depth = Plane(4, 0, DXGI_FORMAT_D32_FLOAT, Kind::DEPTH), .viewport = pass.viewport,
+                   .depth_writable = true}, 24);
+    // Keep the same compact order while moving the two picture registers.
+    if (n == 6) {
+      pass.shader.textures = 0xc3;
+      pass.inputs[2].slot = 6;
+      pass.inputs[3].slot = 7;
+    }
+    if (n == 8) tracker->Transfer(pass.inputs[3].id, 0, discovery::graph::Kind::Clear);
+    tracker->Record(&pass);
+    const auto proof = tracker->Finish(30);
+    Check(proof.confirmed == (n >= 4 && n < 8), "dual output discovery and history invalidation");
+    if (!proof.confirmed) continue;
+    Check(pass.graph.color == 2 && pass.graph.history == 3 && pass.graph.output == 0
+          && pass.graph.motion == 1 && pass.graph.depth == UINT32_MAX
+          && tracker->scene.last.outputs.Has(pass.outputs[1].id), "screen, rotating history and independent depth");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(proof.motion_rule.direct == (n != 6), "sparse fallback cannot borrow the confirmed layout");
+#endif
+  }
+  const auto& picture = probe[db::Field::PASS];
+  Check(!probe.bad && !probe[db::Field::DEPTH].lookups && picture.proven == 1 && picture.slot == 6
+        && !picture.conflicts, "only the sparse fallback needs a new picture rule");
+}
+
 void BridgeLayouts() {
   using enum db::Route;
   using enum db::Field;
@@ -269,6 +311,7 @@ void BridgeLayouts() {
   const db::catalog::Locator camera{db::Api::DX11, BRIDGE, CAMERA, 0, 0xe263e8287f25ea26, "camera.vs"};
   db::catalog::Locator motion{db::Api::DX11, BRIDGE, MOTION, DXGI_FORMAT_R16G16_FLOAT, 0x3d9e8eea2a948e84, "motion.decode"};
   forest.Restore({});
+  DualOutput(forest);
   Replay({.bridge = &forest});  // Unrelated layout must still discover the displayed pass.
   probe = {};
   const auto shared = forest.Find(motion);

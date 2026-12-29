@@ -931,9 +931,7 @@ class Tracker {
             : policy::JudgePixelEffect(inputs, size, writes.data(), pass->output_count, picture.width, picture.height, traced);
       };
       policy::EffectVerdict verdict;
-      // A confirmed single-output binding replaces the picture search.
-      // MRT masks, direct screen draws and paired motion still need the
-      // complete judge. A dead slot resumes ordinary discovery immediately.
+      bool direct_first = false;
       if (bound_color < count && history < count && vector < count && !reads[bound_color].vectors) {
         // Keep the complete edge for display, but evaluate only the known
         // input and its actual output. An unrelated MRT or a later color
@@ -942,16 +940,22 @@ class Tracker {
         verdict = policy::JudgeComputeEffect(bound.data(), static_cast<uint32_t>(bound.size()), &writes[slot], 1,
                                              picture.width, picture.height);
         if (verdict.effect == policy::GameEffect::eTemporalAa) verdict.picture = static_cast<int>(bound_color);
-      } else if (bindings && traced && pass->output_count == 1 && !temporal_vectors && hinted_picture < count
+      } else if (bindings && traced && !temporal_vectors && hinted_picture < count
           && bindings->picture.state == database::State::CONFIRMED && vector < count && history < count
           && reads[hinted_picture].drawn && !reads[hinted_picture].vectors) {
-        const std::array bound{reads[hinted_picture], reads[history], reads[vector]};
-        verdict = judge(bound.data(), static_cast<uint32_t>(bound.size()));
-        if (verdict.effect == policy::GameEffect::eTemporalAa) {
-          verdict.picture = static_cast<int>(hinted_picture);
+        if (pass->output_count == 1) {
+          const std::array bound{reads[hinted_picture], reads[history], reads[vector]};
+          verdict = judge(bound.data(), static_cast<uint32_t>(bound.size()));
+          if (verdict.effect == policy::GameEffect::eTemporalAa) {
+            verdict.picture = static_cast<int>(hinted_picture);
+          }
+        } else {
+          // A screen and its history need only the direct judge. Keep all
+          // reads so a later picture can still disprove the confirmed slot.
+          direct_first = !pass->compute && policy::AsksDirect(verdict.effect, pass->output_count);
         }
       }
-      if (verdict.effect != policy::GameEffect::eTemporalAa) {
+      if (!direct_first && verdict.effect != policy::GameEffect::eTemporalAa) {
         verdict = judge(reads.data(), count);
       }
       // Catalyst Clarity, docs/taa.md and renderer/dlss_pass.cpp: two HDR
@@ -979,6 +983,9 @@ class Tracker {
         if (direct.effect == policy::GameEffect::eTemporalAa) {
           screen = true;
           verdict = direct;
+        } else if (direct_first) {
+          // A companion mask can have its own feedback instead of a second picture.
+          verdict = judge(reads.data(), count);
         }
       }
       if (verdict.effect == policy::GameEffect::eTemporalAa && verdict.picture >= 0) {
