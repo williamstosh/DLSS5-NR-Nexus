@@ -778,18 +778,29 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 
 ```powershell
 & $pythonPath -B tools/game-test/scene_feed_cost.py --run $run --stutter-ms 33.333 --output $result
-& $pythonPath -B tools/game-test/scene_feed_cost.py --run $on --compare-with $off --vary NRSceneFeed --output $pair
+& $pythonPath -B tools/game-test/scene_feed_cost.py --run $on --windows $onWindows --compare-with $off --other-windows $offWindows --vary NRSceneFeed --output $pair
 & $pythonPath -B tools/game-test/scene_feed_cost.py --run $bridgeRoot --observe $observerRoot --output $bridgeResult
 & $pythonPath -B tools/game-test/test_scene_feed_cost.py
+& $pythonPath -B tools/game-test/test_fg_timing.py VfgTimingTests
 ```
 
-- 只读原生 `--measure` 记录或 `bridge_deploy.ps1` 已恢复的场次根目录。输出选用项目 `tmp/` 下的新 JSON。原生 ETL 复用 `read-vfg-etl.exe` 和 `nexus-presentmon.exe --etl`，可用 `--reader`、`--monitor` 指定版本，或提供同场 `trace.xml`、`display.npm1`。只留 `scene-feed-performance.json` 时，按保留区间重算送显间隔。Carrier 用 `--observe` 或已有 `carrier-capture/work` 关联源端观察。成对运行可传 `--other-observe`、`--other-windows`。比对沿用上节条件，条件不同或未知时仅并列观察。
-- `capture` 覆盖录制范围，原采样段保留静止和转镜标签。`first_observed` 取首条消费者使用发现或重建字段的回执，`first_direct` 取首条直接采用运动读法的回执，前后各取 `--focus-ms` 毫秒（默认 500）。两者可能来自不同视图，首条记录也可能晚于实际首次执行。学习段只统计已配对的 start 至 proven 或 lost，含静止、等待和跳过的图对。
-- 有确切边界时用 `--windows` 传入 JSON。将该场报告 `identity` 内的字段直接放在 JSON 根级，和 `windows` 数组同级。例如 `{"pid":123,"qpc_frequency":10000000,"session":"example","windows":[{"name":"level-load","kind":"load","start":123400,"end":134500}]}`。还支持 `shader_compile`、`stable`、`turn`。每段名称唯一，使用原始 QPC 左闭右开区间。重叠区间不相加。缺少边界列入 `missing_windows`，无法测量的值为 null。
-- `source.cadence` 统计成功的应用源提交或 Bridge 保留的源帧。`cpu_elapsed` 是 Present 调用或 Bridge 源采集至 Post 的壁钟耗时，含等待。`gpu_copy` 仅覆盖有 GPU 查询回执的 Carrier 拷贝段，含段内审核。功率为 NVML 整卡读数。DX11 相机复制按同一观察器的完整统计窗口汇总。
-- `display.hardware_content` 只统计连续硬件时间的非重复送显。仅有 OS 回执或未解决的 Present 会断开样本。`hardware_base` 仅计已知 B 帧，U 保持未知。`os_content` 单用 OS 时间，`present_to_hardware` 是提交到硬件端点的间隔。原测量时钟及失败项保留在 `performance`。
-- P50、P95、P99、P99.9（`p999_ms`）取最近秩，单位毫秒，同时查看样本数和最大值。每个严格超过 `--stutter-ms`（默认 33.333 毫秒）的间隔记一次卡顿。`stutter_ms` 为这些间隔总长，`excess_ms` 仅计超出阈值部分。`intervals` 列出前一端点之后至后一端点的事件及重叠阶段，`stutters_by_event` 对每个间隔内的同类事件只计一次。时间重合不能确定原因。
-- `learning.predictions` 只对有提示、经独立图像审核通过、方向已知且非局部运动的候选统计 Expected 与 Best 不一致率。另列直接采用后的失效次数。无独立证据时错误率为 null。
+只读已恢复的原生 `--measure`、DEV 采集或 `bridge_deploy.ps1` 场次。输出到项目 `tmp/` 下的新 JSON，省略 `--output` 时打印结果。原生 ETL 用 `read-vfg-etl.exe` 和 `nexus-presentmon.exe --etl` 归约，可用 `--reader`、`--monitor` 指定版本，或复用同场 `trace.xml` 和 `display.npm1`。Carrier 用 `--observe` 或已有 `carrier-capture/work` 关联源端观察。仅存 `scene-feed-performance.json` 时按原区间重算送显间隔，匹配的 `scene-feed.json` 可补充边界读数。
+
+完整记录可用 `--windows` 传入有依据的时间段。将报告 `identity` 的字段与 `windows` 数组放在 JSON 根级，例如 `{"pid":123,"qpc_frequency":10000000,"session":"example","windows":[{"name":"area-change","kind":"transition","scene":"outside","start":123400,"end":134500}]}`。还可标注 `load`、`shader_compile`、`stable`、`turn`。每段名称唯一，原始 QPC 区间左闭右开。`scene` 用于同场景对照。缺少的阶段列入 `missing_windows`，未测值为 `null`。
+
+按 `periods.<窗口>` 查各段证据。`capture` 覆盖整场，三个 `first_*` 窗口在各自首条事件前后各取 `--focus-ms` 毫秒（默认 500）。它们可能来自不同视图，首次观测可能晚于实际启用。
+
+| 口径 | 查看与判读 |
+| --- | --- |
+| 运动读法 | `first_direct` 取首条 `SceneMotionReading/direct`。`learning` 窗口取配对的 start 至 proven 或 lost，含等待及跳过的图对。报告顶层 `learning.predictions` 只对有提示、经独立审核、方向已知且非局部运动的候选统计 Expected 与 Best 不一致率，另列直接采用后的失效次数。 |
+| 最终消费 | `first_observed` 取 NR、SR 或 FG 首次使用已发现运动、重建运动或已发现深度的回执。`first_targeted` 取首次观察到这些消费者实际使用 `direct=true` 规则的 `SceneConsumer`。查 `consumer_streams[].rules`，按 `binding` 分别核对运动绑定、运动解码和深度的 `field/method/layout/format/source/direct`。规则来源 `local/shared/combined` 与实际输入来源 `motion/depth` 分列。仅查库命中、引导准备或回退不能证明最终采用。 |
+| DX11 进程计时 | DEV `scene_feed('read')` 返回 `scene_feed.dx11.constants.cpu`。从同进程读数取增量，如 `dev.constants.stages.unmap` 的调用数、采样数与采样耗时。`new_peak_us` 仅在进程峰值升高时填写。阶段可能重叠。`dev.scope=bracketing_reads` 包含窗外准备与截图，不能按窗内帧数摊销。 |
+| 应用与 Carrier | `source.cadence` 按成功应用提交或 Bridge 保留帧统计。`source.cpu_elapsed` 含等待，普通 DX11 对应 ReShade 开始至完成回调，`owner_elapsed` 对应唯一匹配的原生 DXGI 调用。Carrier 计源采集至 Post，`gpu_copy` 只计有查询回执的拷贝段，含段内审核。 |
+| 送显 | `display.hardware_content` 取连续硬件时间的非重复送显，OS 单独回执或未解决的 Present 会断开样本。有硬件未知帧 U 时 `hardware_base` 留空。`os_content` 单用 OS 时间，`present_to_hardware` 计提交到硬件端点。原时钟、失败项和 NVML 整卡功率见 `performance`。 |
+
+P50 至 P99.9（`p999_ms`）取最近秩，单位毫秒。严格超过 `--stutter-ms`（默认 33.333 毫秒）记一次卡顿。`stutter_ms` 计这些间隔总长，`excess_ms` 仅计超出部分。`intervals` 列出间隔内事件与重叠阶段。`stutters_by_event`、`stutters_by_stage` 对同一间隔内的每类只计一次，重叠分类不相加，时间重合不能确定原因。
+
+成对运行可用 `--other-windows`、`--other-observe` 指定第二场输入。`comparison.conditions` 核对上节通用基线，`comparison.scope_checks` 独立核对各窗口的游戏、版本、场景、消费者输入、有效尺寸与实际字段。窗口检查有明确冲突时省略该窗差值。条件未知或基线不同时，`second_minus_first` 仅供并列观察。`matching_readings` 只对照运动读法。
 
 **DX11 资源读取对照与裁块回放。** [独立测试](../../tests/scene_database_capture_cost_tests.cpp) 用自建 Shader 和《迷失》原生 3840×2160 TAA 绑定布局，默认在 WARP 上运行合成输入，无需安装游戏、NGX 或插件。测试中的 [Luma 计算着色器资源读取片段](../../tests/scene_database_capture_cost_luma.hpp) 适用 [Luma 非商业许可](../../database/sources/luma-license.md)，不含游戏 Shader。
 
@@ -799,6 +810,8 @@ $out = Join-Path 'tmp/scene-feed' ('capture-cost-' + [guid]::NewGuid().ToString(
 $exe = Join-Path $out 'scene-database-capture-cost-dx11/scene_database_capture_cost_tests.exe'
 # 可选回放。$frameJson 指向上文稀疏运动采集中的单帧 JSON，保留同目录配套 .bin 文件。
 & $exe --capture $frameJson --hardware
+# 只读一份或多份已通过的测试日志，也可与 --run 一起使用
+& $pythonPath -B tools/game-test/scene_feed_cost.py --luma-reference $warpLog $gpuLog --output $fixtureResult
 ```
 
 去掉 `--hardware` 可用 WARP 回放，去掉 `--capture $frameJson` 则使用合成输入。两者并用时 `--capture` 在前。回放仅支持原生 4K 计算着色器 `0x3DE48FAE` 的完整绑定，b0 和 b1 从零偏移起分别为 4096 和 8192 字节。b0 对 CPU 可见，b1 由 GPU 读取。选择无切镜、`decoded.camera_known=false` 的帧，须含同一区域的 t1、t2、t3、t5 原始裁块及同帧解码运动和覆盖掩码。回放保留裁块原坐标，其余像素、t0 曝光和 u0 内容由夹具生成。
@@ -812,7 +825,7 @@ $exe = Join-Path $out 'scene-database-capture-cost-dx11/scene_database_capture_c
 | `gpu.separate.nexus_guides`、`warp.separate.nexus_guides` | DX11 时间戳和 DISJOINT 查询测量上述解码，硬件 48 次或 WARP 4 次。编译、分配与读回在计时窗外。WARP 仅验证测试通路。 |
 | `crop` | 深度与掩码按像素核对，变化即失败。运动差异按未覆盖、相机、对象分组统计分量数，列出最大半精度间隔和单轴像素误差，不设运动误差阈值。 |
 
-只有两项 `cpu.shared` 适合同口径对照，均未启用 SR、NR、FG、图发现或全帧拷贝。Luma 解码仅输出 RG32F 运动，Nexus 输出 RG16F 运动、R32F 深度和 R8_UINT 掩码。本测试没有等价的 Luma GPU 耗时，不能将分段结果相减推断完整 Mod 开销、数据库收益或游戏帧率。游戏内卡顿仍按上文的实际采集记录归约。
+`dx11_fixture_references[]` 逐份保留 WARP 或 NATIVE_GPU 级别。仅 `shared_cpu.nexus_minus_luma_us` 比较两项 `cpu.shared`，均未启用 SR、NR、FG、图发现或全帧拷贝。独立 CPU 工作、Nexus 硬件和 WARP 时间分列。Luma 仅输出 RG32F 运动，Nexus 输出 RG16F 运动、R32F 深度和 R8_UINT 掩码，缺少等价的 Luma GPU 计时，`luma_gpu` 留空。游戏内卡顿和帧率仍按实际采集记录归约。
 
 ### Scene Feed 消费摘录 / Consumption receipts
 
@@ -1025,6 +1038,8 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 `NRGpuTimers=1` 的 DEV 版在 `NRNexusXeFGGpu` 提供者启用时记录 `Dx11NrBridgeGpuStages`。该事件来自已完成的单次命令列表读回，保存同帧来源、桥返回围栏及值、GPU 时钟校准，以及整个 NR 链和各遍 Evaluate 的原始时戳。用 `SourceGeneration / SourceSequence` 关联同窗 `Dx11ApplicationPresent`，用桥返回围栏值和实际等待对象核对 DXGI 侧。Evaluate 区间含驱动调度和该遍标记之间的工作，实际颜色写回与扫描另取凭据。
 
 核对 DX11 Present NR 共享纹理时，用 `build-filtered-reader.ps1` 构建读取器，执行 `read-vfg-etl.exe <etl> <pid> <新建的输出.xml>`。普通 HDR 路径在提交 DX11 回写后发出 `StandaloneXeFGNrCopy11`，其中 `DirectHdrCommit` 表示最后一次编码直接写入桥的共享输出。结合 `Completed`、`OutputReady`、`PassMask` 核对，并在原始 ETL 中按桥返回围栏关联 GPU 时戳。视频处理路径在 `Dx11ApplicationPresent` 中用 `SharedVideoOutput` 标记视频处理直接写入当前帧槽的共享纹理，用 `SharedVideoHandoff` 标记后续特效写回该槽后直接交给消费者。需要再复制到物理窗口时，只有前者为真。事件反映录制及交接方式，GPU 完成和实际显示仍分别检查。
+
+普通 DX11 无前端、无 FG 接管时，DEV 时序采集通过 `Dx11OrdinaryApplicationPresent` 记录应用帧身份和 ReShade 的 Present 至 FinishPresent 回调区间。`fg_timing.read_vfg_trace(xml, pid, include_scene=True)` 只在同一进程、线程和交换链上匹配到唯一成功的非测试 DXGI Present 时将其计入 `application`。`OwnerEnterQpc`、`OwnerReturnQpc` 和 `Result` 取自原生 DXGI 事件。缺失、重复、与既有前端重叠的记录不计入基础帧。
 
 在 `StandaloneVfgDx12Work` 中，`WorkerBeginQpc` 到 `InputReadyQpc` 表示工作线程开始到观察到输入围栏完成，包含等待、唤醒与通知开销。`InputReadyQpc` 到 `BoundAtQpc` 为输入绑定区间。零值表示未观测到。按源帧去重，避免对多次插帧或与其他线程重叠的区间重复计时。
 

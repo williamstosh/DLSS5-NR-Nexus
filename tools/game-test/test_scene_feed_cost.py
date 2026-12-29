@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import bridge_metrics as bm
@@ -24,6 +25,21 @@ def capture(*events):
     return dict(identity=dict(pid=1, qpc_frequency=1000, session='test'), start=1, end=201,
                 hwnd=42, packets=[shown(10), shown(25, 'G'), shown(70), shown(80, 'G')],
                 source_basis='application_entry_qpc', events=list(events), frames=[])
+
+
+def used(t, sequence, **extra):
+    fields = dict(Consumer='sr', Output='1', OutputDevice='2', OutputView='0', OutputGeneration='4',
+                  Epoch='5', Sequence=str(sequence), Motion='discovered', Depth='discovered',
+                  RenderWidth='1280', RenderHeight='720', OutputWidth='1920', OutputHeight='1080')
+    return scene('SceneConsumer', t, **(fields | extra))
+
+
+def dev(t, calls, generation=1):
+    timer = dict(calls=calls, samples=calls // 2, qpc=calls * 4, max_qpc=10)
+    cpu = dict(qpc_frequency=1000, windows=calls, unmap=timer)
+    dx = dict(cpu_us=dict(evaluate=calls * 5), constants=dict(cpu=cpu), audit=dict(motion_checks=calls))
+    return dict(qpc=t, finish=t + 1, scene=dict(discovery_generation=generation, dx11=dx,
+                                               database=dict(ready=True, fields=[dict(method='motion.decode')])))
 
 
 class Cost(unittest.TestCase):
@@ -140,6 +156,181 @@ class Cost(unittest.TestCase):
         display = result['periods']['01-static']['display']
         self.assertNotIn('output_present', display)
         self.assertEqual(display['hardware_content']['p999_ms'], 11)
+
+    def test_decomposed_cpu_uses_deltas_and_never_relabels_lifetime_peaks(self):
+        rows = [dev(10, 8), dev(80, 12)]
+        result = cost.snapshot_cost(rows, 1000)
+        timing = result['constants']['stages']['unmap']
+        self.assertEqual(timing['calls'], 4)
+        self.assertEqual(timing['samples'], 2)
+        self.assertEqual(timing['sampled_us'], 16000)
+        self.assertEqual(timing['mean_sample_us'], 8000)
+        self.assertIsNone(timing['new_peak_us'])
+        self.assertEqual(result['cpu_us']['evaluate'], 20)
+        self.assertIsNone(result['cpu_us']['decode'])
+        self.assertEqual(result['audit_delta']['motion_checks'], 4)
+        self.assertIsNone(cost.snapshot_cost([rows[0]], 1000)['constants'])
+        reset = cost.snapshot_cost([rows[0], dev(40, 1), rows[1]], 1000)
+        self.assertIsNone(reset['constants']['stages']['unmap'])
+        self.assertIsNone(reset['cpu_us'])
+        self.assertIsNone(cost.snapshot_cost([rows[0], dev(80, 20, 2)], 1000)['audit_delta'])
+        with self.assertRaises(ValueError):
+            cost.snapshot_cost(rows, 2000)
+        del rows[0]['scene']['dx11']['constants']['cpu']['unmap']
+        self.assertIsNone(cost.snapshot_cost(rows, 1000)['constants']['stages']['unmap'])
+
+    def test_only_interior_timers_or_explicit_brackets(self):
+        rows = [dev(5, 1), dev(25, 2), dev(50, 8), dev(79, 13)]
+        w = dict(name='sample', start=20, end=80)
+        result = cost.window_cost(dict(snapshots=rows), w, 1000)
+        self.assertEqual(result['reads'], 2)
+        self.assertEqual(result['constants']['windows'], 6)
+        sample = dict(w, before=rows[0]['scene'], after=rows[-1]['scene'],
+                      before_evidence=dict(read_qpc=5), after_evidence=dict(read_qpc=90))
+        result = cost.window_cost(dict(samples=[sample]), w, 1000)
+        self.assertEqual(result['scope'], 'bracketing_reads')
+        self.assertEqual(result['constants']['windows'], 12)
+
+    def test_real_receiver_rules_and_separate_decode(self):
+        fields = dict(MotionMethod='dx11.temporal', MotionLayout='100', MotionField='motion', MotionFormat='0',
+                      MotionSource='shared', MotionDirect='true', DecodeMethod='motion.decode', DecodeLayout='0x40',
+                      DecodeField='motion', DecodeFormat='34', DecodeSource='local', DecodeDirect='1',
+                      DepthMethod='dx11.temporal', DepthLayout='100', DepthField='depth', DepthFormat='21',
+                      DepthSource='combined', DepthDirect='false')
+        a = used(40, 2, **fields)
+        data = capture(reading('direct', 15, 14, 'database'), used(20, 1), a, a, used(60, 3, **fields),
+                       used(120, 5, **fields), used(140, 6, **fields, OutputView='2'))
+        data['snapshots'] = [dev(10, 3), dev(150, 4)]
+        result = cost.analyze(data)
+        periods = result['periods']
+        self.assertEqual(periods['first_direct']['window']['anchor'], 15)
+        self.assertEqual(periods['first_targeted']['window']['anchor'], 40)
+        old, current = periods['capture']['consumer_streams']
+        self.assertIsNone(old['rules'])
+        self.assertEqual(current['frames'], 4)
+        self.assertEqual(current['receipt_cadence']['n'], 1)
+        self.assertEqual([(r['binding'], r['direct']) for r in current['rules']],
+                         [('motion', True), ('decode', True), ('depth', False)])
+        self.assertEqual(current['rules'][1]['layout'], '0000000000000040')
+        self.assertEqual(current['rules'][0]['format'], 0)
+        self.assertIsNone(periods['first_targeted']['metrics']['base_p99_ms'])
+        self.assertEqual(periods['capture']['dev']['database_observed']['first']['ready'], True)
+
+    def test_ordinary_present_uses_the_correlated_callback_and_owner(self):
+        fields = dict(Frontend='307', Window='42', Generation='1', SourceEpoch='5', SourceSequence='9',
+                      EntryQpc='23', ReturnQpc='30', OwnerEnterQpc='25', OwnerReturnQpc='28', Result='0')
+        trace = dict(application=[scene('Dx11OrdinaryApplicationPresent', 31, **(fields | changes))
+                                  for changes in ({}, {'Window': '99'}, {'Result': '1'}, {'SourceSequence': '0'})])
+        frames = list(cost.application(trace, 42))
+        self.assertEqual(len(frames), 1)
+        self.assertEqual((frames[0]['begin'], frames[0]['enter'], frames[0]['leave'], frames[0]['end']),
+                         (23, 25, 28, 30))
+        data = capture()
+        data['frames'] = frames
+        result = cost.analyze(data)['periods']['capture']['source']
+        self.assertEqual(result['cpu_elapsed']['p50_ms'], 7)
+        self.assertEqual(result['owner_elapsed']['p50_ms'], 3)
+        self.assertIsNone(result['gpu_copy'])
+
+    def test_archived_boundaries_require_the_original_lifetime_and_session(self):
+        trace = dict(valid=True, pid=7, hwnd=42, session='session', sha256='saved', process_created_filetime=12,
+                     qpc_frequency=1000)
+        p = dict(name='scene', start=12, end=80, display_status='unavailable')
+        report = dict(schema='scene-feed-performance/1', trace=trace, periods=[p], script_sha256='abc', plan={})
+        meta = dict(complete=True, trace=trace, identity=dict(pid=7, hwnd=42, created=12), qpc_frequency=1000,
+                    script_sha256='abc', plan={}, samples=[dict(p, before=dev(10, 5)['scene'], after=dev(85, 9)['scene'],
+                                    before_evidence=dict(read_qpc=10), after_evidence=dict(read_qpc=85))])
+        result = cost.analyze(cost.archived(report, meta), perf=report)
+        self.assertEqual(result['periods']['scene']['dev']['cpu_us']['evaluate'], 20)
+        self.assertIsNone(result['periods']['scene']['consumers'])
+        for mutation in (dict(trace=dict(trace, session='other')), dict(samples=[dict(p, end=79)]),
+                         dict(identity=dict(meta['identity'], created=22))):
+            with self.assertRaises(ValueError):
+                cost.archived(report, meta | mutation)
+
+    def test_lookup_guide_fallback_and_conflicts_do_not_prove_delivery(self):
+        fields = dict(DecodeMethod='motion.decode', DecodeLayout='100', DecodeField='motion', DecodeFormat='34',
+                      DecodeSource='local', DecodeDirect='1')
+        data = capture(reading('direct', 5, 4), used(10, 1, **fields, Consumer='guides'),
+                       used(20, 2, **fields, Motion='nvof'), used(30, 3, **fields), used(31, 3, Motion='reconstructed'))
+        data['snapshots'] = [dev(10, 1), dev(100, 8)]
+        result = cost.analyze(data)
+        self.assertIn('first_targeted', result['missing_windows'])
+        self.assertEqual(result['periods']['capture']['consumers'],
+                         {'guides/discovered/discovered': 1, 'sr/nvof/discovered': 1})
+
+    def test_forest_windows_retain_action_times_and_post_turn_scope(self):
+        inputs = [dict(time=t, camera_dx=4, scene=label + '.png') for t, label in
+                  ((15, 'cabin'), (25, 'outside'), (26, 'outside'))]
+        windows = cost.forest_windows(inputs, [dict(time=10, qpc=2000)], 1000)
+        self.assertEqual([(w['name'], w['start'], w['end']) for w in windows], [
+            ('before_walk', 2000, 6200), ('cabin_walk', 7000, 10000), ('sweep', 17000, 18150),
+            ('stable', 20000, 30000)])
+        self.assertEqual(cost.forest_windows(inputs[1:], [], 1000), [])
+
+    def test_same_semantics_require_consumer_dimensions_and_layout(self):
+        def report(layout='100', game='a', consumer='sr'):
+            data = capture(used(30, 3, DecodeMethod='motion.decode', DecodeLayout=layout, DecodeFormat='34',
+                                DecodeField='motion', DecodeSource='local', DecodeDirect='1', Consumer=consumer))
+            data['context'] = dict(game=game, build='1', scene='forest')
+            return cost.analyze(data), None
+        same = cost.compare(report(), report(), [])
+        self.assertTrue(same['scope_checks']['capture']['matched_scope'])
+        self.assertFalse(same['conditions']['matched_recorded_conditions'])
+        for other in (report('102'), report(game='b'), report(consumer='nr')):
+            pair = cost.compare(report(), other, [])
+            self.assertFalse(pair['scope_checks']['capture']['matched_scope'])
+            self.assertNotIn('capture', pair['second_minus_first'])
+
+    def test_cold_and_warm_observations_are_not_direct_bindings(self):
+        first = capture(reading('start', 10, 9, 'engine'), reading('proven', 80, 9, 'engine'))
+        first['seed'] = False
+        second = capture(reading('start', 10, 9), reading('proven', 40, 9))
+        second['seed'] = True
+        pair = cost.reading_arms(cost.analyze(first), cost.analyze(second))
+        self.assertEqual([d['phase'] for d in pair[0]['observations']], ['unseeded_learning', 'config_recheck'])
+        second['events'][1]['fields']['Turned'] = 'true'
+        self.assertFalse(cost.reading_arms(cost.analyze(first), cost.analyze(second)))
+
+    def test_load_and_transition_accounting_is_per_stall(self):
+        data = capture()
+        data['frames'] = [dict(begin=t, end=t+1, stream=1, sequence=i) for i, t in enumerate([10, 25, 70, 80])]
+        extra = dict(data['identity'], windows=[dict(name=name, kind=kind, start=30, end=60)
+                     for name, kind in [('initial', 'load'), ('area', 'transition'), ('map', 'transition')]])
+        period = cost.analyze(data, 30, extra=extra)['periods']['capture']
+        self.assertEqual(period['metrics']['base_stutters'], 1)
+        self.assertEqual(period['metrics']['base_p999_ms'], 45)
+        self.assertEqual(period['metrics']['base_stutter_ms'], 45)
+        self.assertEqual(period['metrics']['hardware_base_p99_ms'], 60)
+        self.assertEqual(period['display']['hardware_content']['stutters_by_stage'], {'load': 1, 'transition': 1})
+        self.assertEqual(period['source']['cadence']['stutter_ms_by_stage']['transition'], 45)
+
+    def test_luma_only_compares_shared_cpu_work_and_keeps_warp_separate(self):
+        line = ' samples=2 per_sample=4 p50_us=1 p95_us=2'
+        raw = '\n'.join(['GPU fixture: Test software=1',
+                         'layout=Stray_DX11_0x3DE48FAE shader=fixture size=3840x2160 b0=4096 b1=8192 input=synthetic',
+                         'cpu.shared.luma_cs_resources' + line, 'cpu.shared.nexus_view_reader_subset' + line,
+                         'cpu.separate.nexus_observe_known_pass' + line, 'warp.separate.nexus_guides' + line,
+                         'PASS WARP DX11 capture cost, native 4K layout'])
+        with cost.project_temporary_directory() as folder:
+            p = Path(folder) / 'fixture.log'
+            p.write_text(raw)
+            warp = cost.luma_reference(p)
+            self.assertIsNone(warp['nexus_gpu'])
+            self.assertEqual(warp['nexus_warp']['samples'], 2)
+            self.assertEqual(warp['shared_cpu']['nexus_minus_luma_us']['p95_us'], 0)
+            self.assertNotIn('nexus_observe_known_pass', warp['shared_cpu'])
+            physical = raw.replace('WARP', 'NATIVE_GPU').replace('software=1', 'software=0').replace('warp.', 'gpu.')
+            p.write_text(physical)
+            hardware = cost.luma_reference(p)
+            self.assertIsNone(hardware['luma_gpu'])
+            self.assertIsNone(hardware['nexus_warp'])
+            self.assertEqual(hardware['nexus_gpu']['samples'], 2)
+            for invalid in (raw.replace('software=1', 'software=0'), raw.replace('samples=2', 'samples=1', 1),
+                            physical.replace('gpu.', 'warp.'), raw.replace('PASS', 'FAIL')):
+                p.write_text(invalid)
+                with self.assertRaises(ValueError):
+                    cost.luma_reference(p)
 
 
 if __name__ == '__main__':
