@@ -292,6 +292,18 @@ class NnmConfigHarness {
             var modernIni=Path.Combine(root,"uiux-native.ini");
             File.WriteAllText(modernIni,"[RenoDX.DLSS5]\n");
             var modern=svc.Open(exe,version,modernIni);
+            var theme=Field(modern,"UiTheme");
+            Check(theme.Choices.Keys.All(x=>!x.StartsWith("candidate_",StringComparison.Ordinal)),
+                "installer theme choices include only actual public runtime themes");
+            if(theme.Choices.ContainsKey("obsidian")){
+                var publicThemes=new[]{"cyber_neon","nexus_dark","fluent_light","midnight_oled","neon_violet",
+                    "tactical_amber","aurora_glass","obsidian"};
+                Check(theme.Choices.Count==8&&publicThemes.All(theme.Choices.ContainsKey)&&theme.Choices["obsidian"]=="Obsidian",
+                    "all eight real public themes, including Obsidian, share the installed contract");
+                Check(svc.Save(modern,Change(theme.Key,"obsidian")).Status=="Saved"&&
+                    Field(svc.Open(exe,version,modernIni),theme.Key).Value=="obsidian","Obsidian persists through the shared config service");
+                modern=svc.Open(exe,version,modernIni);
+            }
             var fullscreen=Field(modern,"NRFullscreenMode");
             Check(fullscreen.Availability=="Available"&&fullscreen.Owner=="runtime"&&fullscreen.Value=="2"&&fullscreen.Choices["2"]=="Auto"&&!fullscreen.Explicit,"current native missing fullscreen means Auto, not an explicit write");
             foreach(var fullMode in new[]{"0","1","2"}){

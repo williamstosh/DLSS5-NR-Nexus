@@ -240,6 +240,9 @@ def export(ref,version):
         result.append(dict(key="Bridge.UpgradeD3D9",label="Prefer Direct3D 9Ex",group="Display",scope="compatibility",stage=0,kind="boolean",default=False,min=0,max=1,owner="source",shareable=False))
     # Stable presentation labels; the underlying numeric identities are checked
     # against the rule bounds and remain sourced from the runtime declarations.
+    # The runtime's ParseTheme recognizes the public kThemes only. Historical
+    # design candidates are offline preview assets, not valid installer choices.
+    public_theme_text=texts["ui/theme.hpp"].split("kDesignCandidates",1)[0]
     choices={"NRPreset":{"1":"Model A","2":"Model B"},
         "NRHookPoint":{"0":"Upscaled","1":"Render","2":"Present"},
         "NRHdrBackend":{"0":"Off","1":"RenoFX","2":"HAnS","3":"TrueHDR"},
@@ -258,7 +261,7 @@ def export(ref,version):
         "DX11Source":{"":"Auto",**{a:a for a in ("auto","native","foreign","off")}},
         "ForeignNr":{"":"Auto",**{a:a for a in ("yield","observe")}},
         "UiLanguage":dict([("auto","Auto")]+re.findall(r'\{"([\w-]+)",\s*"([^"]+)",\s*(?:lang::\w+|\{\})\}',texts["ui/i18n.hpp"])),
-        "UiTheme":dict(re.findall(r'\.slug\s*=\s*"([\w-]+)",\s*\.name\s*=\s*"([^"]+)"',texts["ui/theme.hpp"]))}
+        "UiTheme":dict(re.findall(r'\.slug\s*=\s*"([\w-]+)",\s*\.name\s*=\s*"([^"]+)"',public_theme_text))}
     fields={f["key"]:f for f in result}
     joycon = fields.get("UiGamepadIcons",{}).get("max",0)>=4
     ps4 = fields.get("UiGamepadIcons",{}).get("max",0)>=5
