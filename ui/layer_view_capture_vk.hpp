@@ -5,6 +5,24 @@
 
 namespace renodx::addons::dlss5::ui::layer_view {
 
+// ReShade's private immediate ring submits one-time native recordings and
+// waits that ring entry before beginning it again. The lower dispatch may
+// not pass through our native Begin detour. Observe the real owner and
+// handle departure/return on the same queue, not an assumed frame count.
+struct ImmediateCaptureRetirement {
+  const void* owner = nullptr;
+  uintptr_t queue = 0, command = 0;
+  bool departed = false, reused = false;
+
+  void Observe(const void* list, uintptr_t current_queue, uintptr_t current, bool submitted) noexcept {
+    if (!owner || owner != list || !queue || queue != current_queue || !current || !submitted || reused) return;
+    if (current != command) {
+      departed = true;
+    } else if (departed) {
+      reused = true;
+    }
+  }
+};
 struct SurfaceVk {
   Renderer renderer;
   reshade::api::device* device = nullptr;
@@ -14,6 +32,7 @@ struct SurfaceVk {
   std::shared_ptr<SurfaceVk> previous;
   Retired retired;
   Ready ready;
+  ImmediateCaptureRetirement immediate;
   Details details;
   Request request;
   std::array<uint32_t, 2> size{}, history_size{};
@@ -93,7 +112,7 @@ class CaptureVk {
  public:
   bool Record(reshade::api::command_list* commands, Details details, Inputs in,
               const std::array<reshade::api::resource, 3>& actual,
-              Ready ready, Retired retired, uintptr_t ordered_queue = 0) noexcept {
+              Ready ready, Retired retired, uintptr_t ordered_queue = 0, bool owned_immediate = false) noexcept {
     const auto request = GetRequest();
     if (request.mode == Mode::OFF || request.consumer != details.consumer || !commands) return false;
     try {
@@ -104,6 +123,14 @@ class CaptureVk {
       const auto size = PreviewExtent(details.render_width ? details.render_width : details.output_width,
                                       details.render_height ? details.render_height : details.output_height);
       if (!size[0] || !size[1]) return false;
+      if (owned_immediate) {
+        const auto native_commands = static_cast<uintptr_t>(commands->get_native());
+        for (const auto& prior : pool_) {
+          if (prior->immediate.owner == commands && prior->ready) {
+            prior->immediate.Observe(commands, ordered_queue, native_commands, prior->ready(ordered_queue));
+          }
+        }
+      }
       auto surface = AcquireSurface(pool_);
       if (!surface || (surface->device && surface->device != device)) return false;
       if (!surface->device) {
@@ -112,7 +139,17 @@ class CaptureVk {
       }
       surface->available.store(false, std::memory_order_release);
       surface->ready = std::move(ready);
-      surface->retired = std::move(retired);
+      surface->immediate = {};
+      if (owned_immediate && ordered_queue && commands->get_native()) {
+        surface->immediate = {.owner = commands, .queue = ordered_queue, .command = static_cast<uintptr_t>(commands->get_native())};
+        const std::weak_ptr<SurfaceVk> weak = surface;
+        surface->retired = [weak, native_retired = std::move(retired)] {
+          const auto frame = weak.lock();
+          return (frame && frame->immediate.reused) || (native_retired && native_retired());
+        };
+      } else {
+        surface->retired = std::move(retired);
+      }
       surface->details = details;
       surface->request = request;
       surface->previous.reset();

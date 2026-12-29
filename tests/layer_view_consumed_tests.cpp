@@ -63,6 +63,22 @@ int main() {
   assert(lv::FloatView(DXGI_FORMAT_D24_UNORM_S8_UINT, true) == DXGI_FORMAT_UNKNOWN);
   assert(lv::ConsumedVkViewFormat(VK_FORMAT_R16G16_SNORM, reshade::api::format::r16g16_unorm)
       == reshade::api::format::r16g16_snorm);
+  // Only the accepted private host ring may supply this retirement; a
+  // borrowed/foreign list, wrong queue and unsubmitted recording cannot.
+  int owner{}, foreign{};
+  lv::ImmediateCaptureRetirement immediate{.owner = &owner, .queue = 7, .command = 11};
+  immediate.Observe(&owner, 7, 11, true);
+  assert(!immediate.reused);
+  immediate.Observe(&foreign, 7, 12, true);
+  immediate.Observe(&owner, 8, 12, true);
+  immediate.Observe(&owner, 7, 12, false);
+  assert(!immediate.departed);
+  immediate.Observe(&owner, 7, 12, true);
+  assert(immediate.departed && !immediate.reused);
+  immediate.Observe(&owner, 7, 11, false);
+  assert(!immediate.reused);
+  immediate.Observe(&owner, 7, 11, true);
+  assert(immediate.reused);
   lv::SetRequest({});
   assert(!lv::Wanted(lv::Reader::FG));
   // Bridge owns and discards its private list directly. It has a positive

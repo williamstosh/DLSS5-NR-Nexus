@@ -5607,7 +5607,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
               .depth_direction_known = true, .depth_near_one = near_one};
           feature.layer_view.Record(cmd, details, view,
               {{{details.depth.resource}, {details.motion.resource}, {details.color}}},
-              std::move(ready), std::move(retired), reinterpret_cast<uintptr_t>(queue));
+              std::move(ready), std::move(retired), reinterpret_cast<uintptr_t>(queue),
+              input.vulkan_present_route && immediate == cmd);
         }
       } catch (...) {
         // Debug observation cannot alter NR success or the color commit.
