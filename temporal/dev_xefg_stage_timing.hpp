@@ -8,6 +8,7 @@
 #include <TraceLoggingProvider.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -346,9 +347,12 @@ class GuideSample {
       return GetEnvironmentVariableW(L"NR_NEXUS_DEV_XEFG_GUIDE_SAMPLES", value, 2) == 1 && value[0] == L'1';
     }();
     if (identity.fixed_view) {
-      if (left || top || width != 3840 || height != 2160
-          || !(identity.sparse_view ? SparseGuideSamplesEnabled() : FixedGuideSamplesEnabled())
-          || device == nullptr || FAILED(device->GetDeviceRemovedReason())) return false;
+      if (left || top || device == nullptr || FAILED(device->GetDeviceRemovedReason())) return false;
+      if (identity.sparse_view) {
+        if (width < FIXED_WIDTH || height < FIXED_HEIGHT || !SparseGuideSamplesEnabled()) return false;
+      } else if (width != 3840 || height != 2160 || !FixedGuideSamplesEnabled()) {
+        return false;
+      }
     } else if (!requested || identity.reference_sequence == 0 || identity.present_id % 32 != 0) {
       return false;
     }
@@ -375,11 +379,22 @@ class GuideSample {
       if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
                                                 nullptr, IID_PPV_ARGS(&readback_)))) return false;
     }
-    const uint32_t band = (identity.present_id / 32) % 3;
-    const uint32_t x = left + (width - SAMPLE_WIDTH) / 2;
-    const uint32_t y = top + (height - SAMPLE_HEIGHT) * band / 2;
-    region_ = identity.sparse_view ? SPARSE_REGION
-        : identity.fixed_view ? FIXED_REGION : D3D12_BOX{x, y, 0, x + SAMPLE_WIDTH, y + SAMPLE_HEIGHT, 1};
+    if (identity.sparse_view) {
+      // Use the same lower-third boundary at both readers to capture
+      // foreground motion and the surrounding camera reprojection together.
+      const uint32_t x = (width - FIXED_WIDTH) / 2;
+      const uint32_t bottom = (std::max)(FIXED_HEIGHT, height * 2 / 3);
+      region_ = {x, bottom - FIXED_HEIGHT, 0, x + FIXED_WIDTH, bottom, 1};
+      raster_width_ = width;
+      raster_height_ = height;
+    } else if (identity.fixed_view) {
+      region_ = FIXED_REGION;
+    } else {
+      const uint32_t band = (identity.present_id / 32) % 3;
+      const uint32_t x = left + (width - SAMPLE_WIDTH) / 2;
+      const uint32_t y = top + (height - SAMPLE_HEIGHT) * band / 2;
+      region_ = {x, y, 0, x + SAMPLE_WIDTH, y + SAMPLE_HEIGHT, 1};
+    }
     identity_ = identity;
     list_ = reinterpret_cast<uintptr_t>(list);
     for (size_t plane = 0; plane < guides.size(); ++plane) {
@@ -444,6 +459,7 @@ class GuideSample {
           TraceLoggingUInt64(submitted, "FenceValue"), TraceLoggingUInt64(completed, "Completed"),
           TraceLoggingUInt64(resources_[0], "Motion12"), TraceLoggingUInt64(resources_[1], "NormalizedMotion"),
           TraceLoggingUInt64(resources_[2], "Coverage12"), TraceLoggingBool(identity_.composed, "Composed"),
+          TraceLoggingUInt32(raster_width_, "RasterWidth"), TraceLoggingUInt32(raster_height_, "RasterHeight"),
           TraceLoggingUInt32(region_.left, "Left"), TraceLoggingUInt32(region_.top, "Top"),
           TraceLoggingUInt32(width, "Width"), TraceLoggingUInt32(height, "Height"),
           TraceLoggingBinary(fixed_pixels_->data(), 9 * FIXED_WIDTH * FIXED_HEIGHT, "Pixels"));
@@ -488,8 +504,6 @@ class GuideSample {
   static constexpr D3D12_BOX FIXED_REGION{1376, 1096, 0, 1440, 1112, 1};
   static constexpr uint32_t FIXED_WIDTH = FIXED_REGION.right - FIXED_REGION.left;
   static constexpr uint32_t FIXED_HEIGHT = FIXED_REGION.bottom - FIXED_REGION.top;
-  // Crosses the object boundary in the 4K holdout. Use the same texels at each reader.
-  static constexpr D3D12_BOX SPARSE_REGION{1880, 1512, 0, 1880 + FIXED_WIDTH, 1512 + FIXED_HEIGHT, 1};
   static constexpr size_t PLANE_STRIDE = 2 * D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
   static constexpr size_t FIXED_STRIDE = FIXED_HEIGHT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
   using FixedPixels = std::array<uint16_t, 5 * FIXED_WIDTH * FIXED_HEIGHT>;
@@ -504,6 +518,7 @@ class GuideSample {
   std::array<uint64_t, 3> resources_{};
   std::array<D3D12_RESOURCE_STATES, 3> states_{};
   D3D12_BOX region_{};
+  uint32_t raster_width_ = 0, raster_height_ = 0;
   uint64_t list_ = 0;
   uint64_t fence_value_ = 0;
 };

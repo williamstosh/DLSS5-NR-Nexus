@@ -101,7 +101,7 @@ def prepare(argv):
     read_action = parser.add_mutually_exclusive_group()
     read_action.add_argument('--measure', action='store_true', help='Measure protected read stages with one bounded ETL')
     read_action.add_argument('--sparse-guides', action='store_true',
-                             help='Trace a 4K guide patch from D3D11 decode through normalization and XeFG tags')
+                             help='Trace a same-raster guide patch from D3D11 decode through normalization and XeFG tags')
     read_action.add_argument('--sr-status', action='store_true', help='Read SR instance counters and driver reports without an ETL')
     parser.add_argument('--native-view', action='store_true',
                         help='Collect bounded native output observations for protected Witcher 3 SR samples with NR off')
@@ -746,10 +746,12 @@ def capture(run):
             samples = []
         if options.get('sparse_guides'):
             import vfg_capture
+            from scene_feed_performance import PROVIDERS
             etl = out / 'vfg-display.etl'
             if etl.exists() or (review / etl.name).exists() or (out / 'vfg-trace-intent.json').exists():
                 raise FileExistsError('Guide trace already exists')
-            providers = vfg_capture.PROVIDERS + '{8A49D7D5-C525-4EAD-8E27-EF88A9F5F8D9} 0xffffffffffffffff 5\n'
+            # Include writer identities so the SDK patch can be joined to a physical display.
+            providers = PROVIDERS + '{8A49D7D5-C525-4EAD-8E27-EF88A9F5F8D9} 0xffffffffffffffff 5\n'
             trace = collectors.enter_context(vfg_capture.trace(out, owner, 256, providers_text=providers))
         for index, motion in enumerate(samples, 1):
             sample = dict(name=f'{index:02}-{motion}', inputs=[], complete=False)

@@ -1802,9 +1802,10 @@ class Window {
       // Ingress may replace the motion and depth textures and consume their
       // waits. Preserve the source identities for joining GuideAccepted.
       const bool sparse_view = xefg_stage_timing::SparseGuideSamplesEnabled();
-      const bool fixed_view = (sparse_view || (frame.estimate_reference_sequence == 0 && !frame.shared_depth_policy
+      const bool fixed_view = (sparse_view || (base_extent.x == 3840 && base_extent.y == 2160
+          && frame.estimate_reference_sequence == 0 && !frame.shared_depth_policy
           && frame.camera_domain != CameraDomain::ESTIMATED_GUIDES && xefg_stage_timing::FixedGuideSamplesEnabled()))
-          && !frame.base.offset.x && !frame.base.offset.y && base_extent.x == 3840 && base_extent.y == 2160
+          && !frame.base.offset.x && !frame.base.offset.y
           && motion_extent.x == base_extent.x && motion_extent.y == base_extent.y
           && !frame.motion.offset.x && !frame.motion.offset.y;
       if ((frame.estimate_reference_sequence != 0 || fixed_view)

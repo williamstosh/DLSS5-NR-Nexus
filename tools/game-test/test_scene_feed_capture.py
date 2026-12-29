@@ -404,7 +404,9 @@ class SceneFeedTests(unittest.TestCase):
 
         @contextmanager
         def trace(out, owner, limit, *, providers_text):
+            from scene_feed_performance import PROVIDERS
             self.assertEqual((out, owner, limit), (self.out, self.owner, 256))
+            self.assertTrue(providers_text.startswith(PROVIDERS))
             self.assertIn('8A49D7D5-C525-4EAD-8E27-EF88A9F5F8D9', providers_text)
             data = dict(session='test')
             yield data
