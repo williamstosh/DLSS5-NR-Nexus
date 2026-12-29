@@ -3030,6 +3030,8 @@ inline constexpr Translation kTr[] = {
     {"Normal", "Normal"},
     {"Reversed", "Ters"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "Bu kumandanın ayrı kimliği alınamıyor. Tercih bağlantı kesilene kadar geçerlidir."},
+    {"Adjust", "Ayarla"},
+    {"Scroll", "Kaydır"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Kontrolcüyle Nexus'u aç / kapat"},

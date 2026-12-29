@@ -3030,6 +3030,8 @@ inline constexpr Translation kDe[] = {
     {"Normal", "Normal"},
     {"Reversed", "Umgekehrt"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "Die individuelle Identität dieses Controllers ist nicht verfügbar. Die Einstellung gilt bis zur Trennung."},
+    {"Adjust", "Anpassen"},
+    {"Scroll", "Scrollen"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Nexus mit dem Controller öffnen / schließen"},

@@ -3030,6 +3030,8 @@ inline constexpr Translation kSl[] = {
     {"Normal", "Običajno"},
     {"Reversed", "Obrnjeno"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "Identiteta tega krmilnika ni na voljo. Nastavitev velja do odklopa."},
+    {"Adjust", "Prilagodi"},
+    {"Scroll", "Pomikaj"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Odpri / zapri Nexus s ploščkom"},

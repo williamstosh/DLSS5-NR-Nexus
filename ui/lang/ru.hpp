@@ -3030,6 +3030,8 @@ inline constexpr Translation kRu[] = {
     {"Normal", "Обычная"},
     {"Reversed", "Обратная"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "Индивидуальный идентификатор геймпада недоступен. Настройка действует до отключения."},
+    {"Adjust", "Настроить"},
+    {"Scroll", "Прокрутить"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Открыть / закрыть Nexus геймпадом"},

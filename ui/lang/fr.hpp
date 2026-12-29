@@ -3030,6 +3030,8 @@ inline constexpr Translation kFr[] = {
     {"Normal", "Normal"},
     {"Reversed", "Inversé"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "L’identité individuelle de cette manette est indisponible. Le réglage reste actif jusqu’à sa déconnexion."},
+    {"Adjust", "Ajuster"},
+    {"Scroll", "Défiler"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Ouvrir / fermer Nexus avec la manette"},

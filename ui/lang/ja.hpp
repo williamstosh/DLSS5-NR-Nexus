@@ -3030,6 +3030,8 @@ inline constexpr Translation kJa[] = {
     {"Normal", "通常"},
     {"Reversed", "反転"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "このコントローラーの個別IDを確認できません。設定は切断まで有効です。"},
+    {"Adjust", "調整"},
+    {"Scroll", "スクロール"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "コントローラーで Nexus を開閉"},

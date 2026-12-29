@@ -2079,6 +2079,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(pad::gamepad_mode, "controller direction resumes the same native menu navigation after mouse use");
       for (int n = 0; n < 8 && nav_context->NavId != nr_switch; ++n) press(XINPUT_GAMEPAD_DPAD_UP);
       check(nav_context->NavId == nr_switch, "input mode changes leave the actual settings reachable");
+      const auto* guide_child=menu_settings_window();
+      check(guide_child&&guide_child->ParentWindow
+          &&guide_child->ParentWindow->InnerRect.Max.y-(guide_child->Pos.y+guide_child->Size.y)>=ui::SmallFontSize()-1.f,
+          "controller action footer occupies fixed parent space below the actual scrolling child");
       const bool requested = runtime::enabled.load();
       press(XINPUT_GAMEPAD_A);
       check(runtime::enabled.load() != requested, "A activates the real NR setting");

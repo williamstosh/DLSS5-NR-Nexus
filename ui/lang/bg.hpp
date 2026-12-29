@@ -3030,6 +3030,8 @@ inline constexpr Translation kBg[] = {
     {"Normal", "Нормално"},
     {"Reversed", "Обърнато"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "Индивидуалната самоличност на този контролер не е достъпна. Настройката важи до изключването му."},
+    {"Adjust", "Настройка"},
+    {"Scroll", "Превъртане"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Отваряне / затваряне на Nexus с контролер"},

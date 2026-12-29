@@ -3030,6 +3030,8 @@ inline constexpr Translation kKo[] = {
     {"Normal", "기본"},
     {"Reversed", "반전"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "이 컨트롤러의 개별 ID를 확인할 수 없습니다. 설정은 연결 해제 전까지 유지됩니다."},
+    {"Adjust", "값 조절"},
+    {"Scroll", "스크롤"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "컨트롤러로 Nexus 열기 / 닫기"},

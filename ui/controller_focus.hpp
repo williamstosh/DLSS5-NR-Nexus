@@ -68,6 +68,7 @@ struct FocusCandidate {
 struct FocusState {
   int page = -1;
   bool first_visible = true;
+  bool adjustable = false;
   std::optional<size_t> selected, requested;
   std::string_view setting;
   std::vector<FocusCandidate> candidates;
@@ -89,6 +90,7 @@ inline void BeginFocus(int page, bool transfer) {
     focus.requested.reset();
     focus.page = page;
     focus.first_visible = true;
+    focus.adjustable = false;
   } else if (transfer) {
     focus.requested = focus.selected;
     focus.first_visible = !focus.selected.has_value();
@@ -100,7 +102,7 @@ inline void BeginFocus(int page, bool transfer) {
 
 // A compatibility ImGuiIO can expose a context pointer whose private
 // fields have a different layout. Use the negotiated public functions.
-inline void Track(std::string_view local, unsigned index = 0, bool enabled = true) {
+inline void Track(std::string_view local, unsigned index = 0, bool enabled = true, bool adjustable = false) {
   if (!gamepad_mode || !enabled) return;
   const auto id = ImGui::GetItemID();
   if (!id) return;
@@ -116,6 +118,7 @@ inline void Track(std::string_view local, unsigned index = 0, bool enabled = tru
   }
   if (ImGui::IsItemFocused()) {
     focus.selected = key;
+    focus.adjustable = adjustable;
     if (focus.requested == key) focus.requested.reset();
     if (visible) {
       // The native high-contrast focus ring is always immediate. A short

@@ -3030,6 +3030,8 @@ inline constexpr Translation kEs[] = {
     {"Normal", "Normal"},
     {"Reversed", "Invertido"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "La identidad individual de este mando no está disponible. La preferencia dura hasta desconectarlo."},
+    {"Adjust", "Ajustar"},
+    {"Scroll", "Desplazar"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Abrir / cerrar Nexus con el mando"},

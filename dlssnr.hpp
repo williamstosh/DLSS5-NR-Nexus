@@ -38759,6 +38759,7 @@ struct MenuHostState {
   std::array<float, ui::menu_navigation::kPageOrder.size()> scroll{};
   std::optional<int> scroll_page;
   bool transfer = false;
+  bool controller_scrollable = false;
 };
 inline MenuHostState menu_host;
 inline thread_local ui::FgRouteObserver ui_fg_route;
@@ -46404,12 +46405,22 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       ui::ItemTooltip("%s", ui::Tr("Restore page defaults"));
     }
   }
+  // The footer is outside the existing settings scroller and only takes
+  // space while the last actual device is the controller.
+  std::optional<ui::ControllerGuide> controller_guide;
+  if(ui::controller::gamepad_mode){
+    const bool modal=ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel);
+    controller_guide=ui::PlanControllerGuide(ui::controller::ConfirmButton(),ui::controller::BackButton(),
+        ui::controller::EffectiveIconStyle(),!modal&&ui::controller::focus.adjustable&&ImGui::IsAnyItemActive(),
+        !modal&&menu_host.scroll_page==ui_menu_page&&menu_host.controller_scrollable);
+  }
+  const float footer_height=controller_guide?controller_guide->height+ImGui::GetStyle().ItemSpacing.y:0.f;
   // The settings scroller and its page tools form one native navigation
   // scope; no child-window activation is needed to cross their boundary.
   const bool settings_visible = [&] {
     ui::StyleScope scroller;
     scroller.Color(ImGuiCol_ChildBg, ImVec4(0.f, 0.f, 0.f, 0.f));
-    return ImGui::BeginChild("##nr_settings", ImVec2(0.f, 0.f), ImGuiChildFlags_NavFlattened,
+    return ImGui::BeginChild("##nr_settings", ImVec2(0.f, -footer_height), ImGuiChildFlags_NavFlattened,
                              ImGuiWindowFlags_AlwaysVerticalScrollbar);
   }();
   if (settings_visible) {
@@ -46622,10 +46633,12 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       }
     }
     ui::controller::FinishScroll();
+    menu_host.controller_scrollable=ImGui::GetScrollMaxY()>0.f;
     if (!restore_scroll && !jump_to_diagnostics) menu_host.scroll[*menu_host.scroll_page] = ImGui::GetScrollY();
     ImGui::PopTextWrapPos();
   }
   ImGui::EndChild();
+  if(controller_guide)ui::DrawControllerGuide(*controller_guide);
   ImGui::PopID();
   ui::fold_scope = -1;
 }

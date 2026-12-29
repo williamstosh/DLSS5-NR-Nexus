@@ -3040,6 +3040,8 @@ inline constexpr Translation kZhHans[] = {
     {"Normal", "正常"},
     {"Reversed", "反转"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "无法确定此手柄的独立身份。当前偏好保留到断开连接。"},
+    {"Adjust", "调值"},
+    {"Scroll", "滚动"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "用手柄打开／关闭 Nexus"},

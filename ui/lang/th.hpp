@@ -3030,6 +3030,8 @@ inline constexpr Translation kTh[] = {
     {"Normal", "ปกติ"},
     {"Reversed", "กลับด้าน"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "ไม่สามารถยืนยันตัวตนเฉพาะของคอนโทรลเลอร์นี้ได้ ค่าที่ตั้งไว้จะใช้จนกว่าจะตัดการเชื่อมต่อ"},
+    {"Adjust", "ปรับค่า"},
+    {"Scroll", "เลื่อน"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "เปิด / ปิด Nexus ด้วยคอนโทรลเลอร์"},

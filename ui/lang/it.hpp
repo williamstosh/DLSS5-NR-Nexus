@@ -3030,6 +3030,8 @@ inline constexpr Translation kIt[] = {
     {"Normal", "Normale"},
     {"Reversed", "Invertito"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "L’identità individuale di questo controller non è disponibile. La preferenza dura fino alla disconnessione."},
+    {"Adjust", "Regola"},
+    {"Scroll", "Scorri"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Apri / chiudi Nexus con il controller"},

@@ -3030,6 +3030,8 @@ inline constexpr Translation kPtBr[] = {
     {"Normal", "Normal"},
     {"Reversed", "Invertido"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "A identidade individual deste controle não está disponível. A preferência dura até desconectá-lo."},
+    {"Adjust", "Ajustar"},
+    {"Scroll", "Rolar"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Abrir / fechar Nexus com o controle"},

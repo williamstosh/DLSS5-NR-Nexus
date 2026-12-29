@@ -3031,6 +3031,8 @@ inline constexpr Translation kZhHant[] = {
     {"Normal", "正常"},
     {"Reversed", "反轉"},
     {"This controller's individual identity is unavailable. Its local preference lasts until disconnection.", "無法確認此手把的獨立身分。偏好保留到中斷連線。"},
+    {"Adjust", "調值"},
+    {"Scroll", "捲動"},
     {"Switch Pro", "Switch Pro"},
     {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "用手把開啟／關閉 Nexus"},

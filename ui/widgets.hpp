@@ -118,6 +118,77 @@ inline void DrawShortcutSentence(std::string_view sentence, controller::ChordGly
   }
 }
 
+enum class ControllerGuideKind { BUTTON, ADJUST, SCROLL };
+struct ControllerGuideItem {
+  ControllerGuideKind kind;
+  uint32_t button = 0;
+  const char* label = "";
+  ImVec2 at{}, size{};
+  float glyph_width = 0.f, text_height = 0.f;
+};
+struct ControllerGuide {
+  std::array<ControllerGuideItem,3> items{};
+  size_t count=0;
+  float height=0.f, width=0.f, font=0.f, glyph=0.f;
+  uint32_t style=1;
+};
+inline ControllerGuide PlanControllerGuide(uint32_t confirm,uint32_t back,uint32_t style,bool adjusting,bool scrollable) {
+  ControllerGuide guide{.width=(std::max)(1.f,ImGui::GetContentRegionAvail().x),.font=SmallFontSize(),.style=style};
+  StyleScope small;small.FontSize(guide.font);
+  guide.glyph=guide.font*1.15f;
+  guide.items[guide.count++]={adjusting?ControllerGuideKind::ADJUST:ControllerGuideKind::BUTTON,confirm,
+      adjusting?Tr("Adjust"):Tr("Confirm")};
+  guide.items[guide.count++]={ControllerGuideKind::BUTTON,back,Tr("Back")};
+  if(scrollable)guide.items[guide.count++]={ControllerGuideKind::SCROLL,XINPUT_GAMEPAD_RIGHT_THUMB,Tr("Scroll")};
+  const float padding=guide.font*.30f, gap=guide.font*.65f;
+  float x=0.f,y=padding,row_height=0.f;
+  for(size_t i=0;i<guide.count;++i){
+    auto& item=guide.items[i];
+    item.glyph_width=item.kind==ControllerGuideKind::ADJUST?guide.glyph*2.2f:
+        item.kind==ControllerGuideKind::SCROLL?guide.glyph*1.6f:controller::ButtonGlyphWidth(item.button,guide.glyph);
+    const float text_max=(std::max)(1.f,guide.width-item.glyph_width-padding);
+    const auto text=ImGui::CalcTextSize(item.label,nullptr,false,text_max);
+    item.text_height=text.y;
+    item.size=ImVec2((std::min)(guide.width,item.glyph_width+padding+text.x),(std::max)(guide.glyph,text.y));
+    if(x>0.f&&x+item.size.x>guide.width) {x=0.f;y+=row_height+padding;row_height=0.f;}
+    item.at=ImVec2(x,y);x+=item.size.x+gap;row_height=(std::max)(row_height,item.size.y);
+  }
+  guide.height=y+row_height+padding;
+  return guide;
+}
+inline void DrawControllerGuide(const ControllerGuide& guide) {
+  auto* list=ImGui::GetWindowDrawList();
+  const auto base=ImGui::GetCursorScreenPos();
+  const auto colors=ShortcutGlyphColors();
+  list->AddLine(base,ImVec2(base.x+guide.width,base.y),ToU32(CurrentTheme().stroke));
+  const float padding=guide.font*.30f;
+  for(size_t i=0;i<guide.count;++i){
+    const auto& item=guide.items[i];
+    const ImVec2 origin(base.x+item.at.x,base.y+item.at.y);
+    const auto icon=ImVec2(origin.x,origin.y+(item.size.y-guide.glyph)*.5f);
+    if(item.kind==ControllerGuideKind::ADJUST){
+      controller::DrawButtonGlyph(list,icon,guide.glyph,XINPUT_GAMEPAD_DPAD_LEFT,guide.style,colors);
+      controller::DrawButtonGlyph(list,ImVec2(icon.x+guide.glyph*1.2f,icon.y),guide.glyph,XINPUT_GAMEPAD_DPAD_RIGHT,guide.style,colors);
+    }else{
+      controller::DrawButtonGlyph(list,icon,guide.glyph,item.button,guide.style,colors);
+      if(item.kind==ControllerGuideKind::SCROLL){
+        // Vertical arrows describe stick movement, not another button press.
+        const float x=icon.x+guide.glyph*1.32f,y=icon.y+guide.glyph*.5f,r=guide.glyph*.12f;
+        const float t=(std::max)(1.f,guide.glyph*.06f);
+        list->AddLine(ImVec2(x,y-guide.glyph*.40f),ImVec2(x,y+guide.glyph*.40f),colors.ink,t);
+        list->AddLine(ImVec2(x,y-guide.glyph*.40f),ImVec2(x-r,y-guide.glyph*.40f+r),colors.ink,t);
+        list->AddLine(ImVec2(x,y-guide.glyph*.40f),ImVec2(x+r,y-guide.glyph*.40f+r),colors.ink,t);
+        list->AddLine(ImVec2(x,y+guide.glyph*.40f),ImVec2(x-r,y+guide.glyph*.40f-r),colors.ink,t);
+        list->AddLine(ImVec2(x,y+guide.glyph*.40f),ImVec2(x+r,y+guide.glyph*.40f-r),colors.ink,t);
+      }
+    }
+    const float wrap=(std::max)(1.f,item.size.x-item.glyph_width-padding);
+    list->AddText(ImGui::GetFont(),guide.font,ImVec2(origin.x+item.glyph_width+padding,
+        origin.y+(item.size.y-item.text_height)*.5f),ToU32(CurrentTheme().text_secondary),item.label,nullptr,wrap);
+  }
+  ImGui::Dummy(ImVec2(guide.width,guide.height));
+}
+
 inline ImVec4 ToneColor(CardTone tone) {
   switch (tone) {
     case CardTone::kGood: return CurrentTheme().good;
@@ -1118,7 +1189,7 @@ inline bool Slider(const char* id, float* value, float min, float max,
     changed = ImGui::SliderFloat(id, value, min, max, format,
                                  controller::gamepad_mode ? ImGuiSliderFlags_NoInput : ImGuiSliderFlags_None);
   }
-  controller::Track(id);
+  controller::Track(id,0,true,true);
   if (tooltip != nullptr) ItemTooltip("%s", tooltip);
   const bool active = ImGui::IsItemActive();
   // A Ctrl+click turns ImGui's slider into a text field; the text field
