@@ -173,6 +173,17 @@ extern "C" __declspec(dllexport) UINT WINAPI NexusQueryCarrierQueueLimitV1() noe
 }
 static_assert(std::is_same_v<decltype(&NexusQueryCarrierQueueLimitV1), nr::bridge::QueryQueueLimit>);
 
+extern "C" __declspec(dllexport) nr::bridge::CarrierMenuState WINAPI NexusExchangeCarrierMenuV1(
+    nr::bridge::CarrierMenuCommand command) noexcept {
+  if (!nr::bridge::IsCarrierProcess() || nr::internal::shutting_down.load(std::memory_order_acquire)) {
+    return nr::bridge::CarrierMenuState::CLOSED;
+  }
+  const auto frame = nr::bridge::ReadSourceIdentity();
+  if (!frame || frame->publisher_thread != GetCurrentThreadId()) return nr::bridge::CarrierMenuState::CLOSED;
+  return nr::internal::ExchangeCarrierMenu(command);
+}
+static_assert(std::is_same_v<decltype(&NexusExchangeCarrierMenuV1), nr::bridge::ExchangeCarrierMenu>);
+
 extern "C" __declspec(dllexport) BOOL WINAPI NexusBeginCarrierOutputV1(
     uint32_t size, const nr::bridge::OutputRequest* request, IDXGISwapChain3* previous, ID3D12CommandQueue* queue) noexcept {
   if (size != sizeof(*request) || !request || !nr::bridge::IsCarrierProcess()) return FALSE;

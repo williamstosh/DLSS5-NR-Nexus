@@ -224,6 +224,7 @@ struct Channel {
             LONG presented = page.presented;
             ULONGLONG changed = GetTickCount64();
             ULONGLONG progress = changed;
+            bool foreground_granted = false;
             for (;;) {
               const DWORD wait = WaitForMultipleObjects(2, watching, FALSE, 500);
               if (wait == WAIT_OBJECT_0) {
@@ -245,6 +246,18 @@ struct Channel {
               // the foreground game, not a paused game or menu redraws.
               const auto source = reinterpret_cast<HWND>(static_cast<uintptr_t>(route.source_window));
               const auto foreground = GetForegroundWindow();
+              if (!page.editing) {
+                foreground_granted = false;
+              } else if (!foreground_granted && foreground == GetAncestor(source, GA_ROOT)
+                         && !IsIconic(foreground) && IsWindowVisible(source)) {
+                // The Carrier has an explicit editing request from its
+                // menu. The foreground source permits only its own child.
+                foreground_granted = AllowSetForegroundWindow(child.dwProcessId) != FALSE;
+              } else if (!foreground_granted && foreground) {
+                // The editor already received focus, or the user left the
+                // session. Never arrange a later transfer on their behalf.
+                foreground_granted = true;
+              }
               const LONG next_attempts = page.attempted;
               const LONG next_presented = page.presented;
               if (page.status != static_cast<LONG>(Status::RUNNING) || page.editing

@@ -57,6 +57,11 @@ struct DirectStamp {
 static_assert(std::is_trivially_copyable_v<DirectStamp> && sizeof(DirectStamp) == 48);
 using QueryCarrierDirect = BOOL(WINAPI*)(uint32_t, IDXGISwapChain3*, DirectStamp*) noexcept;
 
+// Local Carrier EXE/add-on menu exchange, independent of source frame IPC.
+enum class CarrierMenuCommand : uint32_t { QUERY, OPEN_FLOATING, CLOSE };
+enum class CarrierMenuState : uint32_t { CLOSED, FLOATING, HOST };
+using ExchangeCarrierMenu = CarrierMenuState(WINAPI*)(CarrierMenuCommand) noexcept;
+
 #if defined(NR_NEXUS_CARRIER_HOST)
 namespace internal {
 struct SourcePublication {

@@ -3450,6 +3450,37 @@ inline std::atomic_bool ui_animations{true};
 inline std::atomic_bool ui_system_animations{true};
 inline std::atomic_uint32_t floating_menu_key{defaults::kFloatingMenuHotkey};
 inline ui::hotkey::Edge floating_menu_key_edge;
+inline ui::hotkey::Edge carrier_host_menu_key_edge;
+inline std::atomic_bool carrier_host_menu_pending{false}, carrier_menu_cancel{false};
+
+inline void SetFloatingMenu(bool open) {
+  if (open && bridge::IsCarrierProcess()) {
+    carrier_menu_cancel = false;
+    carrier_host_menu_pending = false;
+  }
+  floating_menu_open.store(open, std::memory_order_relaxed);
+}
+
+inline bridge::CarrierMenuState ExchangeCarrierMenu(bridge::CarrierMenuCommand command) noexcept {
+  using Command = bridge::CarrierMenuCommand;
+  using State = bridge::CarrierMenuState;
+  switch (command) {
+    case Command::OPEN_FLOATING:
+      SetFloatingMenu(true);
+      break;
+    case Command::CLOSE:
+      floating_menu_open = false;
+      carrier_host_menu_pending = false;
+      carrier_menu_cancel = true;
+      return State::CLOSED;
+    case Command::QUERY:
+      break;
+  }
+  if (carrier_menu_cancel.load()) return State::CLOSED;
+  if (floating_menu_open.load()) return State::FLOATING;
+  if (carrier_host_menu_pending.load() || hud_overlay_open.load()) return State::HOST;
+  return State::CLOSED;
+}
 
 inline bool MenuOpen() {
   return hud_overlay_open.load(std::memory_order_relaxed) || floating_menu_open.load(std::memory_order_relaxed);
@@ -32429,12 +32460,15 @@ inline void PollBoundHotkeys(IsDown read_down, bool permitted, bool overlay, boo
       | (down(VK_SHIFT) ? ui::hotkey::kShift : 0u) | (down(VK_MENU) ? ui::hotkey::kAlt : 0u)
       | ((down(VK_LWIN) || down(VK_RWIN)) ? ui::hotkey::kSuper : 0u);
   const auto bindings = HotkeyBindings();
+  const auto carrier_source = (!overlay && bridge::IsCarrierProcess() ? bridge::ReadSourceIdentity() : std::nullopt);
+  const auto host_binding = (carrier_source && !carrier_source->editing ? host_overlay_hotkey.load() : 0u);
   // Ordinary shortcuts never scan the keyboard. Only an explicitly stored legacy modifier-only
   // binding needs to distinguish a solo tap from a modifier used by any other game shortcut.
   bool other_down = false;
-  if (modifiers != 0 && std::any_of(bindings.begin(), bindings.end(), [&](uint32_t key) {
+  if (modifiers != 0 && ((ui::hotkey::ModifierBit(host_binding) & modifiers) != 0
+      || std::any_of(bindings.begin(), bindings.end(), [&](uint32_t key) {
         return (ui::hotkey::ModifierBit(key) & modifiers) != 0;
-      })) {
+      }))) {
     other_down = (down(VK_LCONTROL) && down(VK_RCONTROL)) || (down(VK_LSHIFT) && down(VK_RSHIFT))
         || (down(VK_LMENU) && down(VK_RMENU)) || (down(VK_LWIN) && down(VK_RWIN));
     for (uint32_t vk = 1; !other_down && vk <= 0xfe; ++vk) {
@@ -32460,7 +32494,13 @@ inline void PollBoundHotkeys(IsDown read_down, bool permitted, bool overlay, boo
     }
     if (floating_menu_key_edge.Poll(bindings[7], base_down(bindings[7]), modifiers, bindings[7] != 0,
                                     permitted && !ProfileKeyConflict(7), overlay, other_down)) {
-      floating_menu_open.store(!floating_menu_open.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      SetFloatingMenu(!floating_menu_open.load(std::memory_order_relaxed));
+    }
+    if (bridge::IsCarrierProcess()
+        && carrier_host_menu_key_edge.Poll(host_binding, base_down(host_binding), modifiers, host_binding != 0,
+                                         permitted && host_binding != 0, overlay, other_down)) {
+      carrier_menu_cancel = false;
+      carrier_host_menu_pending = true;
     }
   }
   if (fire[0]) ToggleNrFromHotkey(bindings[0], overlay);
@@ -46622,7 +46662,7 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
     if (runtime) {
       controller.PublishHandoff();
     }
-    floating_menu_open.store(!floating_menu_open.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    SetFloatingMenu(!floating_menu_open.load(std::memory_order_relaxed));
     pad::gamepad_mode = true;
   }
   const bool active = focused && sample.connected;
@@ -46703,6 +46743,32 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
 inline void OnControllerOverlay(reshade::api::effect_runtime* runtime) {
   if (!runtime || (monitor_runtime.load() && monitor_runtime.load() != runtime)) return;
   namespace pad = ui::controller;
+  if (bridge::IsCarrierProcess()) {
+    if (carrier_menu_cancel.load()) {
+      CloseFloatingMenu();
+      pad::state.binding_capture = false;
+      if (hud_overlay_open.load()
+          && runtime->open_overlay(false, reshade::api::input_source::keyboard)
+          && hud_overlay_open.load()) {
+        OnReshadeOpenOverlay(runtime, false, reshade::api::input_source::keyboard);
+      }
+      if (!hud_overlay_open.load()) {
+        carrier_menu_cancel = false;
+      }
+    }
+    const auto source = bridge::ReadSourceIdentity();
+    // ReShade receives the actual open command after the Carrier has focus,
+    // and after the initiating source key is released (no duplicate toggle).
+    if (carrier_host_menu_pending.load() && source && source->editing && bridge::HotkeyForeground()) {
+      const auto key = ui::hotkey::Base(host_overlay_hotkey.load());
+      if (key && !(GetAsyncKeyState(static_cast<int>(key)) & 0x8000)) {
+        carrier_host_menu_pending = false;
+        if (runtime->open_overlay(true, reshade::api::input_source::keyboard) && !hud_overlay_open.load()) {
+          OnReshadeOpenOverlay(runtime, true, reshade::api::input_source::keyboard);
+        }
+      }
+    }
+  }
   const auto now = GetTickCount64();
   const bool focused = menu_host.frame == ImGui::GetFrameCount() && menu_host.focused && bridge::HotkeyForeground();
   const bool foreground = bridge::HotkeyForeground();

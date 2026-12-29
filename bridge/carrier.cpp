@@ -413,6 +413,8 @@ int Run(Session* session, SceneSlot* extension, SceneLayout* layouts) {
       GetProcAddress(addon_hold.get(), "NexusCarrierMotionReadingV1"));
   const auto query_output = std::bit_cast<QueryOutput>(GetProcAddress(addon_hold.get(), "NexusQueryCarrierOutputV1"));
   const auto query_limit = std::bit_cast<QueryQueueLimit>(GetProcAddress(addon_hold.get(), "NexusQueryCarrierQueueLimitV1"));
+  const auto exchange_menu = std::bit_cast<ExchangeCarrierMenu>(
+      GetProcAddress(addon_hold.get(), "NexusExchangeCarrierMenuV1"));
   const auto update_limit = [&]() {
     if (!query_limit) return;
     const auto value = query_limit();
@@ -549,7 +551,19 @@ int Run(Session* session, SceneSlot* extension, SceneLayout* layouts) {
     // Observe the idle interval before expiry. A new source frame may wake
     // this loop just as the ordinary freshness threshold is crossed.
     const bool hold = identity.visible && last_present.Hold(now, static_cast<uint64_t>(session->source_sequence));
+    const bool was_editing = display.Editing();
     if (!display.Update(fresh, hold)) break;
+    if (exchange_menu) {
+      if (display.TakeLegacyToggle()) {
+        exchange_menu(display.Editing() ? CarrierMenuCommand::OPEN_FLOATING : CarrierMenuCommand::CLOSE);
+      } else if (was_editing && !display.Editing()) {
+        exchange_menu(CarrierMenuCommand::CLOSE);
+      }
+      const bool requested = exchange_menu(CarrierMenuCommand::QUERY) != CarrierMenuState::CLOSED;
+      if (requested != display.Editing() && !display.RequestEditing(requested) && requested) {
+        exchange_menu(CarrierMenuCommand::CLOSE);
+      }
+    }
     bool visible = display.Visible();
     const bool editing = display.Editing();
     if ((identity.visible != 0) != visible || (identity.editing != 0) != editing) {
