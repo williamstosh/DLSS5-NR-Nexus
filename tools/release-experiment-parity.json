@@ -40,7 +40,7 @@
       "commands": [],
       "producer": "The engine adapter classifies the executable, window and modules, supplementing incomplete evidence with upstream directory matching off the render thread.",
       "consumer": "DX11 and DX12 use the engine family to interpret a pass. The source adapter requests the actual render size for a supported engine and restores it on exit. Explicit Unity DX11 upscaling uses the existing independently retained output frontend, including SR-only scene guide consumption.",
-      "success": "A supported source can request the first lower size or a return to 1:1 before its first SR delivery. A later request preserves the original size.",
+      "success": "A supported source can request the first lower size or a return to 1:1 before its first SR delivery. A later request preserves the original size. Unity absolute client input follows the applied logical buffer on the independent DX11 output.",
       "refusal": "A likely, competing or incomplete identification cannot veto a candidate. Engine identity alone cannot certify scene resources.",
       "fallback": "Retain the normal pass and resource checks when engine evidence is missing.",
       "sources": [
@@ -49,6 +49,8 @@
         ["temporal/scene_engine_runtime.hpp", "const auto plan = policy::PlanUrp(in, policy::PlanResolution(in));"],
         ["temporal/scene_engine_runtime.cpp", "source.Posted(frame, width, height, last.calls);"],
         ["temporal/scene_engine_runtime.cpp", "control.source.Observe(frame);"],
+        ["temporal/scene_engine_runtime.cpp", "if (frame.native_frontend) internal::FollowUnityClient(frame, source);"],
+        ["temporal/scene_unity_input.hpp", "point->x = map(point->x, logical.width, client.right);"],
         ["temporal_window.hpp", ".independent = independent_scene, .native_frontend = independent_scene,"],
         ["temporal_window.hpp", "ReadStandaloneFieldsDx11(&stream, &frame, native_guides, scene, fg_guides || video_guides,"],
         ["temporal/scene_engine_runtime.cpp", "!source.Current(frame) || frame.delivered || frame.preparing_sr"],

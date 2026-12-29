@@ -9,6 +9,7 @@
 #include <type_traits>
 
 #include "temporal/scene_engine_runtime.hpp"
+#include "temporal/scene_unity_input.hpp"
 #include "third_party/mfg-unlocker/source/native/scene_feed/dunia_policy.h"
 
 namespace {
@@ -112,6 +113,66 @@ void CheckWindowCache() {
   Check(cache.Get(2, window) == headless, "new device ignores a stale window");
   cache.Reset();
   Check(cache.Get(1, window) == headless, "output lifecycle reset");
+}
+
+void CheckUnityClient() {
+  // Use our own ordinary USER32 import as the player. The windows are
+  // hidden and the tests neither move the real pointer nor send input.
+  const auto window = CreateWindowExW(0, L"STATIC", nullptr, WS_POPUP, 51, 73, 3840, 2160,
+                                      nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  const auto other = CreateWindowExW(0, L"STATIC", nullptr, WS_POPUP, 15, 37, 512, 512,
+                                     nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  Check(window && other, "hidden input test windows");
+  const auto point = [](HWND target, LONG x, LONG y, LONG expected_x, LONG expected_y) {
+    POINT message{x, y};
+    Check(ClientToScreen(target, &message), "message enters Unity in screen coordinates");
+    auto host = message;
+    Check(probe::OriginalScreenToClient()(target, &host) && host.x == x && host.y == y, "unmodified host coordinates");
+    Check(ScreenToClient(target, &message) && message.x == expected_x && message.y == expected_y, "player coordinates");
+  };
+  engine::ScreenFrame frame{.window = window, .width = 3840, .height = 2160, .output_width = 3840,
+                            .output_height = 2160, .ratio = 6667, .sr = true, .independent = true, .native_frontend = true};
+  probe::SourceSize source;
+  source.Posted(frame, 2560, 1440);
+  probe::FollowUnityClient(frame, source);
+  point(window, 570, 975, 570, 975);
+  frame.width = 2560;
+  frame.height = 1440;
+  source.Observe(frame);
+  frame.native_frontend = false;
+  probe::FollowUnityClient(frame, source);
+  point(window, 570, 975, 570, 975);
+  frame.native_frontend = true;
+  probe::FollowUnityClient(frame, source);
+  point(window, 570, 975, 380, 650);
+  point(other, 90, 99, 90, 99);
+  point(window, -1, -1, -1, -1);
+  point(window, 3839, 2159, 2559, 1439);
+  point(window, 3840, 2160, 2560, 1440);
+  Check(SetWindowPos(window, nullptr, 89, 125, 3200, 2160, SWP_NOZORDER | SWP_NOACTIVATE), "resize the real client");
+  point(window, 1600, 1080, 1280, 720);
+  Check(SetWindowPos(window, nullptr, 51, 73, 3840, 2160, SWP_NOZORDER | SWP_NOACTIVATE), "restore the real client");
+  source.Posted(frame, 1920, 1080);
+  probe::FollowUnityClient(frame, source);
+  point(window, 570, 975, 380, 650);
+  frame.width = 1920;
+  frame.height = 1080;
+  source.Observe(frame);
+  probe::FollowUnityClient(frame, source);
+  point(window, 3839, 2159, 1919, 1079);
+  frame.width = frame.output_width;
+  frame.height = frame.output_height;
+  probe::FollowUnityClient(frame, source);
+  point(window, 570, 975, 570, 975);
+  frame.width = 1920;
+  frame.height = 1080;
+  probe::FollowUnityClient(frame, source);
+  point(window, 1920, 1080, 960, 540);
+  probe::FollowUnityClient({}, {});
+  point(window, 570, 975, 570, 975);
+  Check(renodx::addons::dlss5::bridge::wgl_host::Imports::Binds(GetModuleHandleW(nullptr), "USER32.dll", "ScreenToClient",
+                                                               GetModuleHandleW(L"user32.dll")), "release player import");
+  Check(DestroyWindow(other) && DestroyWindow(window), "release input windows");
 }
 
 }  // namespace
@@ -403,6 +464,7 @@ int main() try {
   Check(source.id == Id::SOURCE && source.strong == 1 && source.weak == 1 && source.score == 3
         && source.family == Family::eRespawn && source.ContradictsUe4(), "upstream family selection");
   CheckWindowCache();
+  CheckUnityClient();
   std::printf("NR_RELEASE_PARITY scene-engine identify ue4=%u.%u ue5=%u.%u unity=%s competing=%d veto=%d\n",
               static_cast<unsigned>(ue4.major), static_cast<unsigned>(ue4.minor),
               static_cast<unsigned>(ue5.major), static_cast<unsigned>(ue5.minor),

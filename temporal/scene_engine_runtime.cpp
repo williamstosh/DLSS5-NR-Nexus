@@ -2,6 +2,7 @@
 // Adapted from MFG Unlocker live.cpp, Copyright (c) 2026 Michael Robles.
 // See third_party/mfg-unlocker/LICENSE.
 #include "scene_engine_runtime.hpp"
+#include "scene_unity_input.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -137,6 +138,7 @@ struct Control {
 
   void Restore() noexcept {
     if (frame.engine == Id::UNITY) {
+      if (frame.native_frontend) internal::FollowUnityClient({}, {});
       unity::SetSceneDone(nullptr);
       unity::WantVectors(false);
       if (frame.independent) source.UnityScreen(unity::Last(), frame);
@@ -179,6 +181,7 @@ struct Control {
     unity::WantVectors(frame.NeedsUnityVectors());
     const auto last = unity::Last();
     if (frame.independent) source.UnityScreen(last, frame);
+    if (frame.native_frontend) internal::FollowUnityClient(frame, source);
     if (frame.native_frontend && !source.current_applied && source.accepted_call
         && source.posted.width && last.calls == source.accepted_call) {
       // An unchanged physical window sends no native WM_SIZE. Notify the
