@@ -177,6 +177,28 @@ void CheckRecognition() {
     }, fields.fsr);
     Check(probes == 1, "confirmed root source must be tried without unrelated probes");
 
+    // An SDK size field can locate the CBV without proving that this
+    // engine presents accumulation directly instead of sharpening it.
+    auto sharpened = std::make_shared<db::program::Bindings>();
+    sharpened->pass = "fsr2-accumulate";
+    sharpened->Get(Field::PASS) = program->Get(Field::PASS);
+    auto& size = sharpened->Get(Field::DIMENSIONS);
+    size = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.cbv",
+            .value = "uint2", .words = {0, 0}, .count = 2};
+    shader12::Targets cbv{.program = sharpened};
+    cbv.View(2, 1, direct.accumulated.format, true);
+    cbv.Constant(0, UINT32_MAX, 3);
+    Recording rcas;
+    rcas.Inputs();
+    const std::array images{rcas.output, rcas.accumulated};
+    Check(!rcas.Record({pictures, images, 320, 180, 1, {8, 8, 1}, false, &cbv}, legacy)
+              && rcas.Sharpen().has_value(), "a located SDK field changed RCAS ownership");
+    Check(cbv.fsr == 3, "a confirmed FSR2 render size failed to prioritize its upload");
+    size.state = db::State::LEARNING;
+    shader12::Targets learning{.program = sharpened};
+    learning.Constant(0, UINT32_MAX, 3);
+    Check(learning.fsr == UINT32_MAX, "an unconfirmed field claimed the SDK header");
+
     // A missing pyramid does not prevent a named prepare-input pass
     // following a named reconstruction pass from supplying its picture.
     program->pass = "fsr2-reconstruct";
@@ -947,6 +969,57 @@ void CheckDirectedConstants() {
     Check(current && current->jitter == 3 && current->scale == 12, "cold confirmed layout skips first-frame discovery");
     return true;
   });
+  {
+    const auto initial_lookups = lookups;
+    auto program = std::make_shared<db::program::Bindings>();
+    program->pass = "fsr2-rcas";
+    program->Get(Field::DIMENSIONS) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.cbv",
+                                       .value = "uint2", .words = {0, 0}, .count = 2};
+    shader12::Targets cbv{.program = program};
+    cbv.Constant(0, UINT32_MAX, 3);
+    fsr::ConstantSites sites;
+    const auto sample = [&](size_t valid) {
+      std::array<unsigned, 4> calls{};
+      sites.Read(71, calls.size(), source, [&](size_t i, auto locate) {
+        Check(++calls[i] == 1, "an upload was mapped twice for one dispatch");
+        if (i != valid) return false;
+        if (auto* current = locate(true)) current->standard = true;
+        return true;
+      }, cbv.fsr);
+      return calls;
+    };
+    Check(sample(3) == std::array{0u, 0u, 0u, 1u} && lookups == initial_lookups,
+          "a confirmed SDK header must avoid enumeration and generic lookups");
+    Check(sample(2) == std::array{1u, 1u, 1u, 1u} && sample(2) == std::array{0u, 0u, 1u, 1u},
+          "an unreadable preferred buffer failed to resume and remember discovery");
+    Check(sample(3) == std::array{0u, 0u, 0u, 1u}, "the original SDK header did not recover");
+  }
+  {
+    const auto initial_lookups = lookups;
+    auto program = std::make_shared<db::program::Bindings>();
+    program->pass = "scene";
+    shader12::Targets slots{.program = program};
+    taa::Sampling guides;
+    unsigned samples = 0;
+    const auto read = [&](uint64_t frame) {
+      taa::Offer guide{.region = {1920, 1080}, .frame = frame, .generation = 8, .shape = 16,
+                       .pipeline = 31, .shader_layout = 92, .guides_only = true};
+      guides.Observe(guide, 4, [&](size_t i, std::span<float> values) {
+        ++samples;
+        Check(i == 2, "a guide mapped an unrelated constant buffer");
+        values[0] = std::bit_cast<float>(static_cast<uint32_t>(frame));
+        return 1u;
+      }, false, &slots);
+      return guide;
+    };
+    Check(!read(1).phase && samples == 0 && lookups == initial_lookups,
+          "a depth-only shader initiated temporal discovery");
+    program->Get(Field::RESET) = {.state = db::State::CONFIRMED, .slot = 1, .method = "shader.cbv",
+                                  .value = "counter", .words = {1, 0}, .count = 2};
+    slots.Constant(1, UINT32_MAX, 2);
+    Check(read(2).counter == 2u && read(3).counter == 3u && samples == 2 && lookups == initial_lookups,
+          "an isolated guide counter needs only its current upload");
+  }
   const auto sample = [](taa::Sampling& history, uint32_t width, uint64_t layout, uint64_t frame) {
     unsigned reads = 0;
     taa::Offer image{.color = {.width = 1920, .height = 1080, .format = Recording::PICTURE},

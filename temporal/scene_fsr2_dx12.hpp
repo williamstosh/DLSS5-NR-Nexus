@@ -276,27 +276,26 @@ class ConstantSites {
     Site current;
     ConstantLocation decoded;
     const bool have_database = shader && database::Ready();
-    if (preferred < count) {
-      current.source = preferred;
-    } else if (have_database && count > 1) {
-      current = Select(shader, count, location, key);
-    }
-    // The live SDK header tells us whether a single CBV needs a custom
-    // layout. Delay lookup until then, and never re-read an upload.
+    // A preferred or sole upload with an SDK header needs no search.
+    // Retain normal discovery for custom offsets and unavailable uploads.
     const auto probe = [&](size_t i) {
       return read(i, [&](bool sdk_header) -> ConstantLocation* {
         if (!have_database || (count == 1 && sdk_header) || (preferred == i && sdk_header)) return nullptr;
-        if (count == 1) current = Select(shader, count, location, key);
+        if (!current.layout) current = Select(shader, count, location, key);
         decoded = (i == current.source ? current.location : ConstantLocation{});
         return &decoded;
       });
     };
     // A missing upload is common on a scene change. Try the remaining
     // current bindings and never treat absence alone as a contradiction.
-    size_t found = current.source;
+    size_t found = preferred;
     if (found >= count || !probe(found)) {
-      for (found = 0; found < count; ++found) {
-        if (found != current.source && probe(found)) break;
+      if (have_database && count > 1 && !current.layout) current = Select(shader, count, location, key);
+      found = current.source;
+      if (found >= count || found == preferred || !probe(found)) {
+        for (found = 0; found < count; ++found) {
+          if (found != current.source && found != preferred && probe(found)) break;
+        }
       }
     }
     if (!current.layout || found == count || (found == current.source && current.reported && decoded == current.location)) return;
@@ -615,7 +614,8 @@ class BuiltUpscaler {
       // Some integrations present the accumulate output without RCAS.
       // Keep the application's auxiliary writes and its own history intact.
       if (targets && targets->program->pass == "fsr2-accumulate" && targets->output < pass.writes.size()
-          && targets->program->Get(Field::PASS).Direct() && targets->fsr != UINT32_MAX
+          && targets->program->Get(Field::PASS).Direct() && targets->program->Get(Field::SR).Direct()
+          && targets->fsr != UINT32_MAX
           && pending.accumulated.resource == pass.writes[targets->output].resource && pending.numbers.layout) {
         Match made = pending;
         made.output = made.accumulated;

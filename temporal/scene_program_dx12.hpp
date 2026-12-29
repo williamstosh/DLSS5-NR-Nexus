@@ -87,6 +87,13 @@ struct Targets {
     assign(database::Field::RESET, &reset);
     assign(database::Field::CAMERA, &camera);
     assign(database::Field::SR, &fsr);
+    // cbFSR2 starts with the render size in both SDK layouts. This
+    // identifies a preferred upload, not the final display pass.
+    if (dimensions == index && !program->Get(database::Field::SR).Known()
+        && (program->pass == "fsr2-accumulate" || program->pass == "fsr2-rcas")) {
+      const auto& size = program->Get(database::Field::DIMENSIONS);
+      if (size.count == 2 && !size.words[1] && size.value == "uint2") fsr = index;
+    }
   }
 
   void VertexConstant(uint32_t reg, uint32_t index) noexcept {

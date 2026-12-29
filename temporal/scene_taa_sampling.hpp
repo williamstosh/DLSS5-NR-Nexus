@@ -28,7 +28,7 @@ namespace policy = ::scene_feed::live_policy;
 template <typename Offer>
 class Sampling {
   static constexpr uint32_t BLOCK = 1024, STRIDE = 4 * BLOCK, FRAMES = 160;
-  std::unique_ptr<float[]> rows_;
+  std::unique_ptr<float[]> rows_, guide_row_;
   uint64_t last_ = 0, generation_ = 0, shape_ = 0;
   decltype(Offer::pipeline) pipeline_ = 0;
   uint32_t count_ = 0, next_ = 0, width_ = 0, height_ = 0;
@@ -121,8 +121,16 @@ class Sampling {
       projection_.reset();
       return;
     }
-    Select(offer, sources, deferred);
-    if (!rows_) rows_ = std::make_unique_for_overwrite<float[]>(FRAMES * STRIDE);
+    // Standalone guides read only named fields from this draw. Keep their
+    // projection and counter continuity without a temporal search window.
+    bool guides = false;
+    if constexpr (requires { targets->program; offer.counter; offer.guides_only; }) {
+      guides = !deferred && targets && targets->program && offer.guides_only;
+    }
+    if (!guides) {
+      Select(offer, sources, deferred);
+      if (!rows_) rows_ = std::make_unique_for_overwrite<float[]>(FRAMES * STRIDE);
+    }
     const bool changed = generation_ != offer.generation || shape_ != offer.shape || pipeline_ != offer.pipeline;
     const bool consecutive = !changed && offer.frame == last_ + 1;
     if (changed || offer.frame <= last_ || offer.frame - last_ >= FRAMES
@@ -136,12 +144,16 @@ class Sampling {
       count_ = next_ = 0;
     }
     last_ = offer.frame;
-    auto row = std::span<float>(rows_.get() + next_ * STRIDE, STRIDE);
+    auto row = guides ? std::span<float>{} : std::span<float>(rows_.get() + next_ * STRIDE, STRIDE);
     std::array<uint32_t, STRIDE / BLOCK> sizes{};
     std::array<bool, STRIDE / BLOCK> sampled{};
     const auto sample = [&](size_t i) {
       if (i >= sizes.size() || i >= sources || sampled[i]) return;
       sampled[i] = true;
+      if (row.empty()) {
+        if (!guide_row_) guide_row_ = std::make_unique_for_overwrite<float[]>(STRIDE);
+        row = {guide_row_.get(), STRIDE};
+      }
       auto values = row.subspan(i * BLOCK, BLOCK);
       sizes[i] = static_cast<uint32_t>(read(i, values));
     };
@@ -204,10 +216,7 @@ class Sampling {
           known_ = {};
           count_ = next_ = 0;
         }
-        if (offer.phase) return;
-        if constexpr (requires { offer.guides_only; }) {
-          if (offer.guides_only) return;
-        }
+        if (offer.phase || guides) return;
       } else {
         counter_.reset();
         projection_.reset();
