@@ -6,6 +6,13 @@
 #include <embed/vk_layer_final_frag.h>
 #include <cstring>
 #include <cstdio>
+#if defined(NR_NEXUS_DEV_CONTROL)
+#if __has_include(<include/reshade.hpp>)
+#include <include/reshade.hpp>
+#else
+#include <reshade.hpp>
+#endif
+#endif
 #include <vector>
 
 namespace renodx::addons::dlss5::ui::layer_view {
