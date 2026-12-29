@@ -134,7 +134,7 @@ struct ControllerGuide {
 };
 inline ControllerGuide PlanControllerGuide(uint32_t confirm,uint32_t back,uint32_t style,bool adjusting,bool scrollable) {
   ControllerGuide guide{.width=(std::max)(1.f,ImGui::GetContentRegionAvail().x),.font=SmallFontSize(),.style=style};
-  StyleScope small;small.FontSize(guide.font);
+  StyleScope guide_font_scope; guide_font_scope.FontSize(guide.font);
   guide.glyph=guide.font*1.15f;
   guide.items[guide.count++]={adjusting?ControllerGuideKind::ADJUST:ControllerGuideKind::BUTTON,confirm,
       adjusting?Tr("Adjust"):Tr("Confirm")};
