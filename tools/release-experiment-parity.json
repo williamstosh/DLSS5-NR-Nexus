@@ -82,9 +82,9 @@
       "state": "ready",
       "intent": ["NRSceneFeed", "NRSceneInterfaceStands", "NRUnifiedDLSSSR"],
       "commands": [],
-      "producer": "DX11 and DX12 save the picture before the first blended overlay. The DX11 frontend packs the pair together. DX12 uses actual list submission order.",
+      "producer": "DX11 and DX12 follow the displayed texture through the last draw or copy and preserve the first clean picture. DX11 can reuse the bound display transform. DX12 uses actual list submission order and can redraw a composite without an independently identified interface.",
       "consumer": "The guided FG presenter takes the optional HUD-less image or its matching NR edit. Game UI and HUD-less tags remain independent of M/D.",
-      "success": "WARP checks that the learned layer omits stationary UI, retains moving sprites when InterfaceStands is enabled and preserves the application picture through a quiet frame.",
+      "success": "Pixel checks cover redirected and offscreen output, restoring the original draw, retaining moving sprites with InterfaceStands and continuing through a quiet frame.",
       "refusal": "An intervening write replaces the candidate. A full-screen effect keeps the exact current display pixels.",
       "fallback": "No new discovery when Scene Feed is off or the game supplies matching layers. No change to FG protocol or algorithm.",
       "sources": [
@@ -98,7 +98,11 @@
         ["temporal/scene_layer_replay_dx11.hpp", "context->PSSetShaderResources(slots[i], 1, replacement[i].GetAddressOf());"],
         ["temporal/dx11_frontend.hpp", "pack(before_ui, layer->source);"],
         ["temporal/scene_layer_policy_dx12.hpp", "frame.Add(share);"],
-        ["temporal/scene_layers_dx12.hpp", "if (copy && native_fg_input::RecordCopy("],
+        ["temporal/scene_layer_tracking_dx12.hpp", "if (copy && native_fg_input::RecordCopy("],
+        ["temporal/scene_layer_tracking_dx12.hpp", "known = embedded_fsr2::GatherBindings("],
+        ["temporal/scene_layers_dx12.hpp", "layers::Apartness("],
+        ["temporal/scene_layer_tracking_dx12.hpp", "pass.Redraw(list, *recording, *panel,"],
+        ["temporal/scene_offscreen_layer_dx12.hpp", "list->CopyResource(source, held);"],
         ["temporal/scene_layers_dx12.hpp", "auto* clean = detector->Record("],
         ["temporal/scene_layers_dx12.hpp", "const bool standing = scene_feed::InterfaceStands();"],
         ["temporal/scene_layers_dx12.hpp", ".standing = standing"],
@@ -112,7 +116,7 @@
           "suite": "scene-layers-dx12", "name": "test", "log": "test",
           "receipt": "^PASS scene-layers-dx12 dev={dev}$",
           "scenarios": ["boundary"],
-          "expect": {"boundary": "^dx11=1 proxy=1 offscreen11=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged$"}
+          "expect": {"boundary": "^dx11=1 proxy=1 offscreen11=1 offscreen12=1 apart=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged$"}
         }
       ]
     },

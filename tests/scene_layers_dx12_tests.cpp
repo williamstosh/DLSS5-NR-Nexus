@@ -30,6 +30,8 @@ namespace hud = renodx::addons::dlss5::internal::scene_layers;
 using d3d12_test::Check;
 using hud::layers::Draw;
 
+#include "scene_offscreen_layer_dx12_tests.hpp"
+
 void TestDisplayProxy(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11BlendState* alpha) {
   using Microsoft::WRL::ComPtr;
   constexpr char SHADER[] = R"(
@@ -359,10 +361,11 @@ int main(int argc, char** argv) {
 #endif
     TestDx11Snapshot(argc, argv);
     TestDraws();
+    TestOffscreenLayers12(hardware);
     TestProbe(false, hardware);
     TestProbe(true, hardware);
     std::printf("PASS scene-layers-dx12 evidence=%s\n", hardware ? "NATIVE_GPU" : "WARP");
-    std::puts("NR_RELEASE_PARITY scene-layers-dx12 boundary dx11=1 proxy=1 offscreen11=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged");
+    std::puts("NR_RELEASE_PARITY scene-layers-dx12 boundary dx11=1 proxy=1 offscreen11=1 offscreen12=1 apart=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged");
 #if defined(NR_NEXUS_DEV_CONTROL)
     std::puts("PASS scene-layers-dx12 dev=1");
 #else

@@ -8,6 +8,10 @@
 
 // Included in dlss5::internal. Share the renderer's descriptor copies and the
 // exact compute shadow used by injection. Never substitute a game Map result.
+namespace scene_layers {
+inline void Invalidate(reshade::api::command_list* list, ID3D12Resource* before, ID3D12Resource* after);
+}
+
 namespace embedded_fsr2 {
 
 namespace api = reshade::api;
@@ -162,6 +166,7 @@ struct Recording {
   chain::BuiltUpscaler built;
   taa::Batch path;
   Graphics graphics;
+  api::command_list* layer_list = nullptr;  // Same lifetime as the media_color_lists entry.
   uint64_t taa_frame = 0;
   ID3D12Resource* final_image = nullptr;
   std::vector<Transition> transitions;
@@ -238,6 +243,9 @@ inline void Barriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RE
       const auto& alias = barrier.Aliasing;
       recording->built.Alias(alias.pResourceBefore, alias.pResourceAfter,
                              native_renderer::PlacementOf, &recording->final_image);
+      if (recording->layer_list && alias.pResourceBefore != alias.pResourceAfter) {
+        scene_layers::Invalidate(recording->layer_list, alias.pResourceBefore, alias.pResourceAfter);
+      }
     } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
       const auto& change = barrier.Transition;
       if (change.Subresource && change.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) continue;
@@ -260,7 +268,12 @@ inline void Layouts(ID3D12GraphicsCommandList* list, UINT count, const D3D12_BAR
     for (const auto& barrier : std::span(group.pTextureBarriers, group.NumBarriers)) {
       const auto layout = ::scene_feed::order::Layout::Read(barrier);
       if (!::scene_feed::order::IncludesBase(layout.range)) continue;
-      if (layout.discard) recording->Write(barrier.pResource);
+      if (layout.discard) {
+        recording->Write(barrier.pResource);
+        if (recording->layer_list) {
+          scene_layers::Invalidate(recording->layer_list, barrier.pResource, nullptr);
+        }
+      }
       // The inline SDK importer currently restores legacy state masks.
       // Only the specific image with an enhanced layout is affected.
       recording->transitions.push_back({barrier.pResource, std::nullopt});

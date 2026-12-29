@@ -7,6 +7,7 @@
 #pragma once
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/layer_probe.h"
+#include "scene_offscreen_layer_dx12.hpp"
 
 namespace renodx::addons::dlss5::internal::scene_layers {
 namespace layers = ::scene_feed::layers;
@@ -44,25 +45,43 @@ inline constexpr GUID PIPELINE_TAG{0x93eda840, 0x43d0, 0x4927, {0x84, 0x51, 0xa2
 // classification at creation, like the depth writer tag.
 inline void Remember(ID3D12PipelineState* state, const api::blend_desc& blend, bool tests) {
   const auto tag = Classify(blend, tests);
-  if (tag.flat != layers::Draw::Unknown) state->SetPrivateData(PIPELINE_TAG, sizeof(tag), &tag);
+  if (tag.flat != layers::Draw::Unknown) {
+    state->SetPrivateData(PIPELINE_TAG, sizeof(tag), &tag);
+  }
 }
+
+enum class Origin : uint8_t { NONE, DIRECT, OFFSCREEN, REDRAW, APART };
 
 template <typename Snapshot>
 struct Drawing {
   layers::ListShare part;
-  Snapshot before;
+  Snapshot before{};
+  Origin origin = Origin::NONE;
+  bool uncertain = false;
+
+  void Lose() {
+    part.Lose();
+    before = {};
+    origin = Origin::NONE;
+    uncertain = false;
+  }
+
+  void Replace(bool joined = false) {
+    part.Draw(true);
+    before = {};
+    origin = Origin::NONE;
+    uncertain = joined;
+  }
 
   bool Draw(layers::Draw kind, bool whole, uint32_t vertices, uint32_t instances) {
     if (!vertices || !instances) return false;
     if (kind == layers::Draw::Opaque && whole && instances == 1
         && (vertices == 3 || vertices == 4 || vertices == 6)) {
-      part.Draw(true);
-      before = {};
+      Replace();
     } else if (kind == layers::Draw::Alpha && vertices >= 6 && vertices % 3 == 0) {
       return part.Draw(false) == layers::Step::Save;
     } else {
-      part.Lose();
-      before = {};
+      Lose();
     }
     return false;
   }
@@ -71,21 +90,49 @@ struct Drawing {
 template <typename Snapshot>
 struct Boundary {
   layers::Frame frame;
-  Snapshot before;
+  Snapshot before{};
+  Origin origin = Origin::NONE;
+  bool uncertain = false;
 
   // Whole() also accepts a known offscreen source with no draws. A swap
   // buffer needs a real replacement first; an empty recording proves nothing.
-  bool NothingOver() const noexcept { return frame.drawn && frame.Whole(); }
+  bool NothingOver() const noexcept { return frame.drawn && frame.Whole() && !uncertain; }
 
   void Add(const Drawing<Snapshot>& recording) {
     auto share = recording.part;
     share.saved = bool(recording.before);
     // ListShare assumes that guessed layers overwrite one common texture.
     // Here each list retains its own snapshot, so the first survives.
-    if (frame.saved && !share.replaced && !share.lost) share.saved = false;
+    if (frame.saved && !share.replaced && !share.lost) {
+      share.saved = false;
+    }
     frame.Add(share);
-    if (share.saved && frame.saved) before = recording.before;
-    if (!frame.saved) before = {};
+    if (share.replaced || share.lost) {
+      uncertain = recording.uncertain;
+    }
+    if (share.saved && frame.saved) {
+      before = recording.before;
+      origin = recording.origin;
+    }
+    if (!frame.saved) {
+      before = {};
+      origin = Origin::NONE;
+    }
+  }
+
+  // LastCopyLocked: only the source writes BEFORE the copy contribute. A
+  // later use of that texture, even on this list, belongs to another image.
+  bool Display(Drawing<Snapshot> output, Boundary source, const Drawing<Snapshot>& prefix) {
+    source.Add(prefix);
+    if (source.frame.Kept()) {
+      output.before = source.before;
+      output.origin = source.origin;
+      output.part.over += source.frame.over;
+    } else if (source.uncertain || !source.frame.Whole()) {
+      output.uncertain = true;
+    }
+    Add(output);
+    return source.frame.Kept();
   }
 };
 }  // namespace renodx::addons::dlss5::internal::scene_layers

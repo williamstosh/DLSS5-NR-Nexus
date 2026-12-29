@@ -75,6 +75,15 @@ struct Command {
         }
         embedded_fsr2::Write(list, destination);
         GuardHook([&] {
+          if constexpr (Slot == 51) {
+            const auto* region = std::get<1>(std::tie(args...));
+            if (destination && (!region || (!region->FirstSubresource && region->NumSubresources))
+                && scene_layers::Active()) {
+              if (auto* state = embedded_fsr2::Find(list); state && state->layer_list) {
+                scene_layers::Invalidate(state->layer_list, destination, nullptr);
+              }
+            }
+          }
           ObserveStandaloneSceneWrite(list, destination);
           ObservePresentSourceWork(list, UnknownLayout);
           if (!SuppressCommandStateObservation()) native_renderer::OnWrite(list, destination);
