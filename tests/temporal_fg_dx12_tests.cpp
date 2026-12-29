@@ -69,6 +69,43 @@ struct AcceptedOutputContentionTest {
 };
 }  // namespace renodx::addons::dlss5::temporal_backend::dx11_frontend
 
+struct FsrSignalQueue final : ID3D12CommandQueue {
+  ID3D12CommandQueue* real = nullptr;
+  uint32_t failures = 0, executions = 0;
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override { return real->QueryInterface(iid, out); }
+  ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+  ULONG STDMETHODCALLTYPE Release() override { return 1; }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** out) override { return real->GetDevice(iid, out); }
+  void STDMETHODCALLTYPE UpdateTileMappings(ID3D12Resource*, UINT, const D3D12_TILED_RESOURCE_COORDINATE*,
+      const D3D12_TILE_REGION_SIZE*, ID3D12Heap*, UINT, const D3D12_TILE_RANGE_FLAGS*, const UINT*,
+      const UINT*, D3D12_TILE_MAPPING_FLAGS) override {}
+  void STDMETHODCALLTYPE CopyTileMappings(ID3D12Resource*, const D3D12_TILED_RESOURCE_COORDINATE*,
+      ID3D12Resource*, const D3D12_TILED_RESOURCE_COORDINATE*, const D3D12_TILE_REGION_SIZE*, D3D12_TILE_MAPPING_FLAGS) override {}
+  void STDMETHODCALLTYPE ExecuteCommandLists(UINT count, ID3D12CommandList* const* lists) override {
+    ++executions;
+    real->ExecuteCommandLists(count, lists);
+  }
+  void STDMETHODCALLTYPE SetMarker(UINT, const void*, UINT) override {}
+  void STDMETHODCALLTYPE BeginEvent(UINT, const void*, UINT) override {}
+  void STDMETHODCALLTYPE EndEvent() override {}
+  HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence* fence, UINT64 value) override {
+    if (!failures) return real->Signal(fence, value);
+    --failures;
+    return E_FAIL;
+  }
+  HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence* fence, UINT64 value) override {
+    return real->Wait(fence, value);
+  }
+  HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64*, UINT64*) override { return E_NOTIMPL; }
+  D3D12_COMMAND_QUEUE_DESC STDMETHODCALLTYPE GetDesc() override { return real->GetDesc(); }
+};
+
 struct Observed {
   ComPtr<ID3D12Resource> pixels;
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
@@ -866,6 +903,8 @@ int wmain(int count, wchar_t** arguments) {
       for (auto format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT}) {
         ComPtr<IDXGISwapChain4> chain;
         require(SUCCEEDED(gpu.Swapchain(format).As(&chain)), "FSR offscreen swapchain");
+        FsrSignalQueue fault;
+        fault.real = gpu.queue.Get();
         backend::fg_dx12::Window owner;
         owner.swapchain = chain.Get();
         owner.primary_owned = false;
@@ -971,6 +1010,49 @@ int wmain(int count, wchar_t** arguments) {
           layer.color_transform.mode = 3;
           require(prepare().reset_to_scratch && !configuration.HUDLessColor.resource
                       && pixels(base.Get(), common) == pixels(color.Get(), common), "FSR drops an unsupported H without losing B");
+        }
+        if (!linear && !pq) {
+          owner.queue = &fault;
+          layer = {.texture = scene.Get(), .state = read};
+          const auto failed_read = [&](uint32_t failures) {
+            fault.failures = failures;
+            ++frame.source_sequence;
+            ++frame.color_version;
+            backend::WindowReceiptDx12 failed;
+            require(PrepareWindowWithHostGuiDx12(&owner, &frame, &failed, game.Get(), gui.Get(), resolve, chain.Get())
+                        == backend::WindowResult::FAILED && failed.result == backend::WindowResult::FAILED
+                        && !failed.generation_scheduled && failed.source_epoch == frame.source_epoch
+                        && failed.source_sequence == frame.source_sequence && failed.color_version == frame.color_version,
+                    "Failed FSR Signal preserves the source identity without claiming generation");
+            return failed;
+          };
+          const auto repaired = failed_read(1);
+          require(repaired.first_read_fence == owner.fence.Get() && repaired.first_read_value == owner.submitted
+                      && owner.signaled == owner.submitted && fault.executions == 1 && SUCCEEDED(owner.Wait()),
+                  "FSR reseals the executed read without replaying it");
+          auto late = failed_read(2);
+          require(!late.first_read_fence && !late.first_read_value && owner.unsealed.hudless.Get() == scene.Get(),
+                  "FSR does not hand an unqueued wait to the frontend");
+          const auto present = NexusTemporalPresentWindowDx12(&owner, 0, DXGI_PRESENT_DO_NOT_WAIT, &late);
+          require((SUCCEEDED(present) || present == DXGI_ERROR_WAS_STILL_DRAWING) && late.result == backend::WindowResult::FAILED
+                      && late.first_read_fence == owner.fence.Get() && late.first_read_value == owner.submitted
+                      && owner.signaled == owner.submitted && fault.executions == 2,
+                  "FSR Present can publish a later sealed read for the same failed frame");
+          require(SUCCEEDED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&base))), "FSR current B");
+          const auto missing = failed_read(3);
+          const auto tail = owner.submitted;
+          require(!missing.first_read_fence && !missing.first_read_value && fault.executions == 3
+                      && owner.signaled < tail && owner.unsealed.hudless.Get() == scene.Get()
+                      && owner.unsealed.base.Get() == color.Get() && owner.unsealed.scene.Get() == game.Get()
+                      && owner.unsealed.gui.Get() == gui.Get(), "FSR retains borrowed inputs without advertising an unqueued value");
+          NexusTemporalBeginWindowResizeDx12(&owner);
+          require(FAILED(static_cast<HRESULT>(owner.status.sdk_return_code)) && owner.signaled < tail
+                      && owner.generation_context && !owner.slots.empty() && owner.unsealed.destination.Get() == base.Get(),
+                  "FSR resize declines an unsealed tail on a live device");
+          NexusTemporalBeginWindowResizeDx12(&owner);
+          require(SUCCEEDED(static_cast<HRESULT>(owner.status.sdk_return_code)) && owner.signaled == tail
+                      && owner.fence->GetCompletedValue() >= tail && !owner.unsealed.hudless && !owner.generation_context
+                      && owner.slots.empty() && fault.executions == 3, "FSR resize releases operands only after recovery");
         }
         layer = {};
       }

@@ -132,7 +132,13 @@ struct Window {
   std::shared_ptr<HostGuiTexture> pending_gui, accepted_gui;
   bool prior_separate_gui = false, gui_compositor_ready = false;
   bool gui_composition_fault = false;  // Protected by observation_mutex.
-  uint64_t submitted = 0, warm_sources = 0;
+  uint64_t submitted = 0, signaled = 0, warm_sources = 0;
+  // Only needed if the queue also rejects the replacement Signal. Motion,
+  // depth, UI and all recording resources already belong to the live slot.
+  struct BorrowedInputs {
+    ComPtr<ID3D12Resource> base, hudless, scene, gui, destination;
+    ComPtr<ID3D12Fence> producer, layer_producer;
+  } unsealed;
   uint32_t maximum_render_width = 0, maximum_render_height = 0;
   uint64_t source_epoch = 0, source_sequence = 0;
   bool history_valid = false, inverted_depth = true, primary_owned = true, prior_nr_edited = false;
@@ -281,19 +287,25 @@ struct Window {
     status.enabled = false;
   }
 
-  void Wait() {
+  HRESULT SealTail() noexcept {
+    if (submitted == signaled) return S_OK;
+    const auto result = queue->Signal(fence.Get(), submitted);
+    if (SUCCEEDED(result)) signaled = submitted;
+    return result;
+  }
+
+  HRESULT Wait() {
+    if (const auto result = SealTail(); FAILED(result)) return result;
     if (swapchain_context != nullptr) {
       const ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait{
           .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12}};
       dispatch(&swapchain_context, &wait.header);
     }
-    if (fence != nullptr && fence->GetCompletedValue() < submitted) {
-      const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-      if (event != nullptr) {
-        if (SUCCEEDED(fence->SetEventOnCompletion(submitted, event))) WaitForSingleObject(event, INFINITE);
-        CloseHandle(event);
-      }
+    if (fence != nullptr && fence->GetCompletedValue() < signaled) {
+      if (const auto result = fence->SetEventOnCompletion(signaled, nullptr); FAILED(result)) return result;
     }
+    unsealed = {};
+    return S_OK;
   }
 
   bool Load(const wchar_t* path) {
@@ -621,6 +633,7 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
                           && frame->final_color && frame->motion && resolve_hudless(application, frame, &hudless);
     auto* window = static_cast<fg_dx12::Window*>(context);
     std::unique_lock control_lock(window->control_mutex);
+    if (window->unsealed.destination && FAILED(window->Wait())) return WindowResult::FAILED;
     window->output_limit_source_active = frame->enabled;
     if (!window->output_limit_source_active) {
       window->RefreshOutputLimitRequest();
@@ -745,7 +758,7 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
         || motion.Width > std::max(window->description.Width, window->maximum_render_width)
         || motion.Height > std::max(window->description.Height, window->maximum_render_height)) {
       window->Disable();
-      window->Wait();
+      if (FAILED(window->Wait())) return WindowResult::FAILED;
       window->destroy(&window->generation_context, nullptr);
       window->generation_context = nullptr;
       window->slots.clear();
@@ -876,6 +889,7 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
         window->status.gpu_memory_bytes += bytes;
       }
     }
+    const bool touches_hudless = use_hudless;
     if (use_hudless && !read_backbuffer) {
       if (hudless.transform_color) {
         transition(hudless.texture, hudless.state, common);
@@ -906,7 +920,10 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
                        || media != window->prior_media || (media && frame->media.clock != window->prior_media_clock);
     if (reset) {
       window->Disable();
-      window->Wait();
+      if (FAILED(window->Wait())) {
+        slot.commands->Close();
+        return WindowResult::FAILED;
+      }
       if ((!use_hudless || !hudless.transform_color) && window->hudless_pass.ScratchBytes()) {
         const auto bytes = window->hudless_pass.ScratchBytes();
         window->hudless_pass.RetireBuffers();
@@ -1024,7 +1041,22 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
     if (!generate) window->reset_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     slot.value = ++window->submitted;
     layer_view.Submitted(slot.value);
-    if (FAILED(window->queue->Signal(window->fence.Get(), slot.value))) return WindowResult::FAILED;
+    if (FAILED(window->SealTail())) {
+      // Execute already consumed the inputs. Keep the failure visible, but
+      // give the caller a real read point if the same tail can be sealed.
+      *receipt = {.result = WindowResult::FAILED, .backend_sequence = backend_sequence, .source_epoch = frame->source_epoch,
+                  .source_sequence = frame->source_sequence, .color_version = frame->color_version};
+      if (SUCCEEDED(window->SealTail())) {
+        receipt->first_read_fence = window->fence.Get();
+        receipt->first_read_value = slot.value;
+      } else {
+        window->unsealed = {.base = frame->final_color, .hudless = touches_hudless ? hudless.texture : nullptr,
+                            .scene = separate_gui ? scene_without_gui : nullptr, .gui = separate_gui ? host_gui_layer : nullptr,
+                            .destination = application_buffer, .producer = frame->producer_fence,
+                            .layer_producer = touches_hudless ? hudless.producer_fence : nullptr};
+      }
+      return WindowResult::FAILED;
+    }
     layer_view.Accept();
     ++window->warm_sources;
     window->source_epoch = frame->source_epoch;
@@ -1098,6 +1130,11 @@ extern "C" __declspec(dllexport) HRESULT NexusTemporalPresentWindowDx12(
   auto* window = static_cast<fg_dx12::Window*>(context);
   std::unique_lock lock(window->control_mutex);
   if (receipt == nullptr || (flags & DXGI_PRESENT_TEST) != 0) return window->swapchain->Present(sync, flags);
+  if (window->unsealed.base && receipt->result == WindowResult::FAILED
+      && receipt->backend_sequence == window->status.backend_sequence && SUCCEEDED(window->SealTail())) {
+    receipt->first_read_fence = window->fence.Get();
+    receipt->first_read_value = window->signaled;
+  }
   window->RefreshOutputLimitRequest();
   const auto cap = window->output_limit_request.target_fps;
   const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
@@ -1217,7 +1254,9 @@ extern "C" __declspec(dllexport) HRESULT NexusTemporalPresentWindowDx12(
     ID3D12CommandList* lists[]{slot.commands.Get()};
     window->queue->ExecuteCommandLists(1, lists);
     slot.value = ++window->submitted;
-    return window->queue->Signal(window->fence.Get(), slot.value);
+    const auto result = window->SealTail();
+    if (FAILED(result)) window->unsealed.destination = destination;
+    return result;
   };
   UINT before = 0;
   if (FAILED(window->swapchain->GetLastPresentCount(&before))
@@ -1284,7 +1323,12 @@ extern "C" __declspec(dllexport) void NexusTemporalBeginWindowResizeDx12(void* c
   window->Disable();
   window->accepted_media = {};
   window->media_present = {};
-  window->Wait();
+  const auto drained = window->Wait();
+  {
+    std::unique_lock status_lock(window->observation_mutex);
+    window->status.sdk_return_code = drained;
+  }
+  if (FAILED(drained)) return;
   if (window->generation_context != nullptr) window->destroy(&window->generation_context, nullptr);
   window->generation_context = nullptr;
   window->slots.clear();
@@ -1316,7 +1360,14 @@ extern "C" __declspec(dllexport) void NexusTemporalQueryWindowDx12(
 }
 
 extern "C" __declspec(dllexport) void NexusTemporalDestroyWindowDx12(void* context) noexcept {
-  delete static_cast<renodx::addons::dlss5::temporal_backend::fg_dx12::Window*>(context);
+  auto* window = static_cast<renodx::addons::dlss5::temporal_backend::fg_dx12::Window*>(context);
+  if (window && window->unsealed.destination && FAILED(window->Wait()) && SUCCEEDED(window->device->GetDeviceRemovedReason())) {
+    // Even destruction cannot release an executing list or its FFX context
+    // without completion proof. Keep its operands alive on a live device.
+    window->Disable();
+    return;
+  }
+  delete window;
 }
 
 static renodx::addons::dlss5::temporal_backend::WindowResult CreateTemporalGeneratorDx12(
