@@ -241,7 +241,7 @@ class Window {
                           .offset = resolved.complete_base.offset, .extent = resolved.complete_base.extent};
     }
     if (++present_id_ == 0) ++present_id_;
-    const auto frame = guides::BuildGuidedFrame(source, resolved, {}, present_id_, status_, true);
+    auto frame = guides::BuildGuidedFrame(source, resolved, {}, present_id_, status_, true);
     auto& slot = buffers_->slots[next_slot_];
     const auto base = sdk::Extent(frame.base);
     const auto motion = sdk::Extent(frame.motion);
@@ -263,8 +263,9 @@ class Window {
     auto adapted_motion = frame.motion;
     auto depth_state = slot.depth_state;
     const bool dilate = motion.x == base.x && motion.y == base.y;
-    bool valid = true;
-    if (frame.shared_depth_policy || frame.device_depth.Needed()) {
+    bool valid = sdk::RecordHudlessColor(device_.Get(), queue_.Get(), &buffers_->hudless_pass, &slot,
+                                         static_cast<UINT>(next_slot_), &frame);
+    if (valid && (frame.shared_depth_policy || frame.device_depth.Needed())) {
       valid = sdk::RecordGuideDepth(device_.Get(), &buffers_->processor, &slot, frame, source->inverted_depth,
                                     &depth_state, &adapted_depth);
     }
@@ -571,7 +572,9 @@ class Window {
         slot.inputs.clear();
         slot.model.reset();
         slot.snapshots = {};
+        slot.converted_hudless.Reset();
       }
+      buffers_->hudless_pass.RetireBuffers();
       buffers_->model.reset();
     }
     return drained;
@@ -676,6 +679,7 @@ class Window {
     std::shared_ptr<XeFgModel> model;
     sdk::GuideInputMotion previous_motion;
     standalone_xefg_camera::D3D12DeviceDepth processor;
+    hdr::PassDx12 hudless_pass;
     ui::layer_view::CaptureDx12 layer_view;
   };
   std::unique_ptr<GuideBuffers> buffers_ = std::make_unique<GuideBuffers>();

@@ -1764,11 +1764,14 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
     stream.temporal_video_input = video_output ? temporal_backend::VideoExtent{width, height} : temporal_backend::VideoExtent{};
     stream.scene_sr_frontend = scene_sr_frontend;
+    stream.temporal_fg_layers = stream.temporal_fg_owner && !color_only
+        && (stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
+            || (installed_engine == 0 && module && module->hdr_transport_frontend));
+    stream.layer_transport = {};
     stream.layer_color_changed = hdr_enabled && hdr_output::ChangesLayerColor(application_format, space, hdr_target);
     if (api == reshade::api::device_api::d3d11) {
       auto& layers = stream.discovered_layers;
-      const bool layer_fg = stream.temporal_fg_owner && !color_only && !stream.layer_color_changed
-          && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
+      const bool layer_fg = stream.temporal_fg_layers;
       const bool layer_sr = has_frontend && ((PresentSrRequested() && sr::AllowPresentDlaa()) || scene_sr_active);
       const bool wants_layer = (layer_fg || layer_sr) && (!video_output || scene_sr_active)
           && module && module->capture_pre_effects_with_layer11 && scene_feed::Enabled();
@@ -3294,10 +3297,9 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
   const auto epoch = stream.temporal_epoch;
   const auto sequence = stream.temporal_source.pair.current.source.sequence;
   const auto& native = stream.native_input;
-  // Present SR consumes the original layers before HDR changes their color space.
-  const bool layer_fg = independent && stream.temporal_fg_owner && !stream.layer_color_changed
-      && !WriterUsesColorOnly(stream.temporal_fg_ui)
-      && stream.temporal_frontend && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
+  // Keep the application-domain picture. The output pass reports the
+  // actual transfer to replay on it when the FG consumer needs one.
+  const bool layer_fg = independent && stream.temporal_fg_layers
       && !(stream.temporal_video_input.width && video::OutputRequested());
   const bool layer_sr = stream.present_sr == PresentSrChoice::DLAA
       || (stream.temporal_video_input.width && video::CarrierSrRequested());
@@ -3311,8 +3313,7 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
   auto* color = reinterpret_cast<ID3D12Resource*>(buffer);
   renodx::utils::directx::NativeFromReShadeProxy(&color);
   if (!commands || !color) return;
-  if (native.Matches(stream.temporal_frontend, epoch, sequence)
-      && (native.hudless.FitsLayer(color->GetDesc()) || native.ui.FitsLayer(color->GetDesc()))) {
+  if (native.Matches(stream.temporal_frontend, epoch, sequence) && native.hudless.FitsLayer(color->GetDesc())) {
     layers.reset();
     return;
   }
@@ -5462,6 +5463,88 @@ inline auto RecheckStandaloneXeFGWindowRetirement(HWND window) {
   return (remaining == Scope::NONE && pending == Scope::SDK_ONLY ? pending : remaining);
 }
 
+namespace scene_layers {
+// References are borrowed under runtime_mutex. The owner's existing
+// first-read receipt protects the actual snapshots after submission.
+struct ForGeneration {
+  const native_fg_input::Image* hudless = nullptr;
+  const native_fg_input::Image* ui = nullptr;
+  const hdr::PassSettings* transform = nullptr;
+  ID3D12Fence* producer = nullptr;
+  uint64_t value = 0;
+};
+
+inline ForGeneration Resolve(PresentStream& stream, const temporal_backend::WindowFrameDx12& frame,
+                             D3D12_RESOURCE_DESC base, bool native) {
+  const auto* adjusted = stream.SrLayers(frame.source_epoch, frame.source_sequence);
+  const auto raster = stream.temporal_video_input;
+  if (!adjusted && raster.width && (video::OutputRequested() || raster.width != base.Width || raster.height != base.Height)) {
+    return {};
+  }
+  ForGeneration result;
+  if (stream.layer_color_changed) {
+    if (!stream.layer_transport.settings) return {};
+    base.Format = stream.layer_transport.source_format;
+    result.transform = &*stream.layer_transport.settings;
+  }
+  const auto select = [&](const native_fg_input::Receipt& receipt, bool edited, bool from_game) {
+    const auto& clean = edited ? receipt.edited_hudless : receipt.hudless;
+    if (clean.FitsLayer(base)) {
+      result.hudless = &clean;
+      if (!edited && !from_game && clean.snapshot) {
+        result.producer = clean.snapshot->read.fence.Get();
+        result.value = clean.snapshot->read.value;
+      }
+    }
+    // A transfer of the complete and clean pictures preserves HUD coverage.
+    // Applying it directly to a premultiplied overlay would not.
+    if (!result.transform && (from_game || result.hudless)) {
+      const auto& ui = edited && result.hudless ? receipt.edited_ui : receipt.ui;
+      if (ui.FitsLayer(base)) result.ui = &ui;
+    }
+  };
+  if (adjusted) {
+    select(*adjusted, adjusted->edited_hudless.texture != nullptr, false);
+  } else {
+    if (native) select(stream.native_input, frame.nr_edited, true);
+    if (!result.hudless && !stream.dlaa.written) {
+      if (const auto* found = Current(stream.discovered_layers, frame.source_epoch, frame.source_sequence)) {
+        select(*found, frame.nr_edited, false);
+      }
+    }
+  }
+  return result;
+}
+}  // namespace scene_layers
+
+inline bool ResolveStandaloneFsrHudless(IDXGISwapChain4* application, const temporal_backend::WindowFrameDx12* frame,
+                                        temporal_backend::FsrHudlessDx12* layer) noexcept {
+  if (!application || !frame || !layer || frame->media.identified) return false;
+  auto* base = frame->complete_base ? frame->complete_base : frame->final_color;
+  if (!base) return false;
+  try {
+    const auto owner = reinterpret_cast<uintptr_t>(application);
+    RuntimeLock lock(runtime_mutex);
+    const auto entry = std::ranges::find_if(present_streams, [owner](const auto& item) {
+      return item.second.temporal_frontend == owner;
+    });
+    if (entry == present_streams.end()) return false;
+    auto& stream = entry->second;
+    const auto selected = scene_layers::Resolve(stream, *frame, base->GetDesc(),
+        stream.native_input.Matches(owner, frame->source_epoch, frame->source_sequence));
+    if (!selected.hudless) return false;
+    *layer = {.texture = selected.hudless->texture.Get(), .state = selected.hudless->state,
+              .producer_fence = selected.producer, .producer_value = selected.value};
+    if (selected.transform) {
+      layer->color_transform = *selected.transform;
+      layer->transform_color = true;
+    }
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12* frame, IDXGISwapChain4*,
     temporal_backend::standalone_xefg_present::FrameInputs* inputs, void*) noexcept {
   using namespace temporal_backend;
@@ -5518,49 +5601,19 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     const auto& standalone = state.standalone_guides;
     const auto& input = state.native_input;
     const bool converted = input.Matches(actual_owner, frame->source_epoch, frame->source_sequence);
-    // An attached but disabled video output copies an equal-size image
-    // verbatim. SR supplies adjusted layers, and a subsequent transport
-    // copy preserves them in either HDR10 or scRGB.
-    const bool unchanged = !raster.width
-        || (!video::OutputRequested() && raster.width == color.Width && raster.height == color.Height);
-    const auto* adjusted = state.SrLayers(frame->source_epoch, frame->source_sequence);
-    if ((unchanged || adjusted) && !state.layer_color_changed) {
-      // A mismatched optional layer would invalidate the complete SDK
-      // submission, including an otherwise valid native motion/depth pair.
-      const auto use = [&](const native_fg_input::Image& image, auto* resource) {
-        if (image.FitsLayer(color)) {
-          resource->texture = image.texture.Get();
-          resource->state = image.state;
-        }
-      };
-      // Keep the scene and premultiplied game UI in the same color edit.
-      // A separate overlay already supplied by the presenter owns its own UI.
-      if (adjusted && !inputs->ui.texture) {
-        const bool edited = adjusted->edited_hudless.texture != nullptr;
-        const auto& h = edited ? adjusted->edited_hudless : adjusted->hudless;
-        use(h, &inputs->hudless);
-        if (inputs->hudless.texture) {
-          use(edited ? adjusted->edited_ui : adjusted->ui, &inputs->ui);
-          if (!edited && h.snapshot) {
-            const auto& ready = h.snapshot->read;
-            inputs->hudless.producer_fence = ready.fence.Get();
-            inputs->hudless.producer_value = ready.value;
-          }
-        }
-      } else if (converted && !inputs->ui.texture) {
-        use(frame->nr_edited ? input.edited_hudless : input.hudless, &inputs->hudless);
-        use(frame->nr_edited && inputs->hudless.texture ? input.edited_ui : input.ui, &inputs->ui);
+    // The presenter's own split GUI already owns the clean base and its UI.
+    if (!inputs->ui.texture) {
+      const auto layers = scene_layers::Resolve(state, *frame, color, converted);
+      if (layers.hudless) {
+        inputs->hudless.texture = layers.hudless->texture.Get();
+        inputs->hudless.state = layers.hudless->state;
+        inputs->hudless.producer_fence = layers.producer;
+        inputs->hudless.producer_value = layers.value;
+        if (layers.transform) inputs->hudless.color_transform = *layers.transform;
       }
-      if (!adjusted && !inputs->hudless.texture && !inputs->ui.texture && !state.dlaa.written) {
-        if (auto* layers = scene_layers::Current(state.discovered_layers, frame->source_epoch, frame->source_sequence)) {
-          const auto& image = frame->nr_edited ? layers->edited_hudless : layers->hudless;
-          use(image, &inputs->hudless);
-          if (inputs->hudless.texture && !frame->nr_edited) {
-            const auto& producer = image.snapshot->read;
-            inputs->hudless.producer_fence = producer.fence.Get();
-            inputs->hudless.producer_value = producer.value;
-          }
-        }
+      if (layers.ui) {
+        inputs->ui.texture = layers.ui->texture.Get();
+        inputs->ui.state = layers.ui->state;
       }
     }
     const auto& prepared = state.prepared_fg_motion;
@@ -7229,7 +7282,9 @@ inline uint32_t InitialDxgiEngine(const temporal_dxgi::FactoryRequest& request, 
   if (fg::input::route.FactorySource() == fg::input::Source::DLSS_G) return selected;
   if (initial->demand.software_auto || initial->demand.multiplier > 6) return standalone;
   using Host = temporal_backend::standalone_xefg::streamline::Host;
-  if (!Host::AcceptsFormat(request.description->Format)) return standalone;
+  if (!Host::AcceptsFormat(request.description->Format)
+      && !(temporal_backend::NeedsHdrTransport(request.description->Format)
+           && hdr_output::AllowsFgTransport(*request.description))) return standalone;
   LUID adapter_luid{};
   bool adapter_known = false;
   uint32_t vendor = 0;
@@ -7639,6 +7694,33 @@ inline HRESULT CreateIndependentDxgiRoute(
     void* owner = nullptr;
     WindowResult result = WindowResult::INVALID_INPUT;
     const auto hdr_policy = use_xefg || dlss_mfg ? hdr::OutputPolicy::PQ_REQUIRED : hdr::OutputPolicy::EITHER;
+    const bool fsr_hudless = module->hdr_transport_frontend && &functions == &module->window;
+    const bool can_transport = hdr_policy == hdr::OutputPolicy::PQ_REQUIRED
+        && hdr_output::AllowsFgTransport(*request->description) && (!dx12 || request->description->SampleDesc.Count == 1);
+    const bool needs_transport = can_transport && NeedsHdrTransport(request->description->Format);
+    bool transport_only = false;
+    const auto make_output = [&](ID3D12CommandQueue* output_queue, sr::Api api) {
+      if (use_hdr && !needs_transport && (!dx12 || request->description->SampleDesc.Count == 1)) {
+        if (auto enhancement = hdr_output::MakeOutput(output_queue, api, request->window, request->description->Format,
+                                                       window.color_space, hdr_policy, request->restrict_output)) return enhancement;
+      }
+      if (!can_transport || (!needs_transport && !module->hdr_transport_frontend)) {
+        return Microsoft::WRL::ComPtr<hdr_output::Output>{};
+      }
+      // The DXGI default for an FP16 application swapchain is linear BT.709.
+      // Keep the game description intact; only the private writer requires PQ.
+      auto transport = hdr_output::MakeOutput(output_queue, api, request->window, request->description->Format,
+          FrontendColorSpace(request->description->Format, window.color_space), hdr_policy,
+          request->restrict_output, false, !needs_transport);
+      transport_only = transport != nullptr;
+      return transport;
+    };
+    const auto frontend_abi = [&](bool hdr, bool video) {
+      if (fsr_hudless || (transport_only && module->hdr_transport_frontend)) return HDR_TRANSPORT_FRONTEND_ABI_VERSION;
+      if (hdr) return GetProcAddress(module->image, SUPPORTS_HDR_HOST_GUI_FRONTEND)
+          ? HDR_HOST_GUI_FRONTEND_ABI_VERSION : HDR_FRONTEND_ABI_VERSION;
+      return video ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION;
+    };
     if (dx12) {
       if (create_frontend12 == nullptr) return decline(Startup::MISSING_COMPONENTS);
       window.queue = queue.Get();
@@ -7655,14 +7737,11 @@ inline HRESULT CreateIndependentDxgiRoute(
         }
       }
       auto filter = use_video ? video::MakeOutput(queue.Get(), sr::Api::DX12) : nullptr;
-      auto enhancement = (use_hdr && request->description->SampleDesc.Count == 1
-          ? hdr_output::MakeOutput(queue.Get(), sr::Api::DX12, request->window,
-          request->description->Format, window.color_space,
-          hdr_policy, request->restrict_output) : nullptr);
+      auto enhancement = make_output(queue.Get(), sr::Api::DX12);
+      if (needs_transport && !enhancement) return decline(Startup::UNSUPPORTED);
       if (direct_output && !filter && !enhancement) return decline(Startup::UNSUPPORTED);
       temporal_dxgi::CreateFrontendDx12 create{
-          .abi_version = enhancement ? (GetProcAddress(module->image, SUPPORTS_HDR_HOST_GUI_FRONTEND)
-              ? HDR_HOST_GUI_FRONTEND_ABI_VERSION : HDR_FRONTEND_ABI_VERSION) : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
+          .abi_version = frontend_abi(enhancement != nullptr, filter != nullptr),
           .window = window, .functions = frontend_functions,
           .callbacks = {.prepare = +[](const temporal_dxgi::Dx12SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
             try {
@@ -7672,7 +7751,9 @@ inline HRESULT CreateIndependentDxgiRoute(
               return false;
             }
           }, .submitted = AfterIndependentWindowFrame<temporal_dxgi::Dx12SourceFrame>, .context = &temporal_callbacks_active},
-          .video = filter.Get(), .hdr = enhancement.Get(), .record_hdr_host_gui = &hdr_output::RecordHostGui};
+          .video = filter.Get(), .hdr = enhancement.Get(), .record_hdr_host_gui = &hdr_output::RecordHostGui,
+          .resolve_fsr_hudless = (fsr_hudless ? &ResolveStandaloneFsrHudless : nullptr),
+          .transport_only = transport_only && module->hdr_transport_frontend};
       if (direct_output) {
         create.callbacks = {};
         create.window.observer_context = enhancement ? enhancement->Direct() : filter->Direct();
@@ -7696,9 +7777,9 @@ inline HRESULT CreateIndependentDxgiRoute(
           result = open();
         }
       }
-      if (enhancement && HdrCreationRefused(result) && !owner && !*output && (independent || filter)) {
+      if (enhancement && !transport_only && HdrCreationRefused(result) && !owner && !*output && (independent || filter)) {
         hdr_output::Declined(hdr::State::FAILED, "hdr_frontend_unsupported");
-        create.abi_version = (filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION);
+        create.abi_version = frontend_abi(false, filter != nullptr);
         create.hdr = nullptr;
         if (direct_output) create.window.observer_context = filter->Direct();
         result = open();
@@ -7719,12 +7800,10 @@ inline HRESULT CreateIndependentDxgiRoute(
           || !renodx::utils::directx::SameNativeObject(bridge.device11_base, device.Get())) return decline(Startup::FAILED);
       window.queue = bridge.queue;
       auto filter = use_video ? video::MakeOutput(bridge.queue, sr::Api::DX11, scene_sr) : nullptr;
-      auto enhancement = (use_hdr ? hdr_output::MakeOutput(bridge.queue, sr::Api::DX11, request->window,
-          request->description->Format, window.color_space,
-          hdr_policy, request->restrict_output) : nullptr);
+      auto enhancement = make_output(bridge.queue, sr::Api::DX11);
+      if (needs_transport && !enhancement) return decline(Startup::UNSUPPORTED);
       if (direct_output && !filter && !enhancement) return decline(Startup::UNSUPPORTED);
-      CreateFrontendDx11 create{.abi_version = enhancement ? (GetProcAddress(module->image, SUPPORTS_HDR_HOST_GUI_FRONTEND)
-              ? HDR_HOST_GUI_FRONTEND_ABI_VERSION : HDR_FRONTEND_ABI_VERSION) : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
+      CreateFrontendDx11 create{.abi_version = frontend_abi(enhancement != nullptr, filter != nullptr),
                                       .application_device = bridge.device11_base,
                                       .application_context = bridge.context_native,
                                       .bridge_device = bridge.device12,
@@ -7735,7 +7814,9 @@ inline HRESULT CreateIndependentDxgiRoute(
                                                     },
                                                     .submitted = AfterIndependentWindowFrame<Dx11SourceFrame>,
                                                     .context = &temporal_callbacks_active},
-                                      .video = filter.Get(), .hdr = enhancement.Get(), .record_hdr_host_gui = &hdr_output::RecordHostGui};
+                                      .video = filter.Get(), .hdr = enhancement.Get(), .record_hdr_host_gui = &hdr_output::RecordHostGui,
+                                      .resolve_fsr_hudless = (fsr_hudless ? &ResolveStandaloneFsrHudless : nullptr),
+                                      .transport_only = transport_only && module->hdr_transport_frontend};
       if (direct_output) {
         create.callbacks = {};
         create.window.observer_context = enhancement ? enhancement->Direct() : filter->Direct();
@@ -7779,9 +7860,9 @@ inline HRESULT CreateIndependentDxgiRoute(
           result = open();
         }
       }
-      if (enhancement && HdrCreationRefused(result) && !owner && !*output && (independent || filter)) {
+      if (enhancement && !transport_only && HdrCreationRefused(result) && !owner && !*output && (independent || filter)) {
         hdr_output::Declined(hdr::State::FAILED, "hdr_frontend_unsupported");
-        create.abi_version = (filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION);
+        create.abi_version = frontend_abi(false, filter != nullptr);
         create.hdr = nullptr;
         if (direct_output) create.window.observer_context = filter->Direct();
         result = open();

@@ -371,8 +371,41 @@ inline void CheckDelivery(d3d12_test::Gpu* gpu) {
       return inputs.hudless.texture;
     };
     Check(resolve(space) == scene.Get() && !resolve(Space::srgb) && resolve(space) == scene.Get(),
-          "same-domain HDR keeps the SR layer, an SDR conversion drops it, and the next copy restores it");
+          "only the output pass can supply a transform for a different layer domain");
   }
+  // The application keeps its scRGB texture while the independent writer
+  // publishes the matching PQ operation for this one source image.
+  auto pq = gpu->Texture(16, 8, DXGI_FORMAT_R10G10B10A2_UNORM);
+  auto fp16 = gpu->Texture(16, 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
+  clean->image = fp16;
+  stream.sr_layers.hudless = {.texture = fp16, .width = 16, .height = 8, .snapshot = clean};
+  stream.sr_layers.ui = {.texture = gpu->Texture(16, 8, DXGI_FORMAT_R16G16B16A16_FLOAT), .width = 16, .height = 8};
+  stream.layer_color_changed = true;
+  stream.layer_transport = {.source_format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                            .settings = addon::hdr::PassSettings{.mode = 6, .peak_nits = 780.f}};
+  backend::WindowFrameDx12 frame{.final_color = pq.Get(), .motion = motion.Get(), .depth = depth.Get(),
+                                 .source_epoch = 5, .source_sequence = 3,
+                                 .color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020};
+  backend::standalone_xefg_present::FrameInputs inputs{
+      .complete_base = {.texture = pq.Get()}, .motion = {.texture = motion.Get()},
+      .depth = {.texture = depth.Get()}, .complete_base_known = true};
+  runtime::ResolveStandaloneXeFGInputs(&frame, nullptr, &inputs, nullptr);
+  Check(inputs.hudless.texture == fp16.Get() && inputs.hudless.color_transform
+            && inputs.hudless.color_transform->mode == 6 && !inputs.ui.texture
+            && inputs.hudless.producer_fence == gpu->fence.Get() && inputs.hudless.producer_value == gpu->serial,
+        "the clean picture follows the recorded PQ transform without re-encoding premultiplied UI");
+  backend::FsrHudlessDx12 layer;
+  auto* application = reinterpret_cast<IDXGISwapChain4*>(frontend);
+  Check(runtime::ResolveStandaloneFsrHudless(application, &frame, &layer)
+            && layer.texture == fp16.Get() && layer.producer_fence == gpu->fence.Get() && layer.transform_color
+            && layer.color_transform.peak_nits == 780.f, "FSR gets the same clean picture and actual color transform");
+  stream.layer_transport = {};
+  Check(!runtime::ResolveStandaloneFsrHudless(application, &frame, &layer),
+        "a later unrelated transfer never borrows the previous color operation");
+  stream.layer_color_changed = false;
+  frame.final_color = fp16.Get();
+  Check(runtime::ResolveStandaloneFsrHudless(application, &frame, &layer) && !layer.transform_color
+            && layer.texture == fp16.Get(), "FP16 FSR uses the original image without a conversion");
   runtime::present_streams.erase(gpu);
   runtime::standalone_xefg_frontend = old;
 }

@@ -22,6 +22,85 @@ void Run(const Check& check, bool hardware) {
   try {
     d3d12_test::Gpu gpu(hardware);
     {
+      namespace hdr = renodx::addons::dlss5::hdr;
+      constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      auto linear = gpu.Texture(8, 8, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
+      auto base = gpu.Texture(8, 8, DXGI_FORMAT_R10G10B10A2_UNORM);
+      auto source = gpu.CreateTextureTransfer(linear.Get());
+      std::array<std::array<uint16_t, 4>, 64> pixels{};
+      // Neutral 80 and 640 nit patches in the game's absolute linear domain.
+      for (size_t i = 0; i < pixels.size(); ++i) {
+        pixels[i].fill(i % 2 ? 0x4800 : 0x3c00);
+        pixels[i][3] = 0x3c00;
+      }
+      gpu.UploadTexture(linear.Get(), source, reinterpret_cast<const uint8_t*>(pixels.data()),
+                        sizeof(pixels), 8 * sizeof(pixels[0]));
+      gpu.Transition(linear.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+      hdr::PassDx12 pass;
+      mfg::GuideSlot slot;
+      slot.commands = gpu.list;
+      mfg::sdk::Frame frame{.base = {base.Get()}, .hudless = {
+          .texture = linear.Get(), .state = read, .offset = {1, 2}, .extent = {6, 4},
+          .producer_fence = gpu.fence.Get(), .producer_value = 1,
+          .color_transform = hdr::PassSettings{.mode = 6}}};
+      const auto record = [&] {
+        return mfg::sdk::RecordHudlessColor(gpu.device.Get(), gpu.queue.Get(), &pass, &slot, 0, &frame);
+      };
+      d3d12_test::Check(record() && frame.hudless.texture != linear.Get()
+          && frame.hudless.texture->GetDesc().Format == base->GetDesc().Format
+          && frame.hudless.state == D3D12_RESOURCE_STATE_COMMON && !frame.hudless.color_transform
+          && frame.hudless.offset.x == 1 && frame.hudless.extent.y == 4
+          && frame.hudless.producer_fence == gpu.fence.Get() && frame.hudless.producer_value == 1,
+          "XeFG consumes a separate HDR10 H while retaining source ordering and crop");
+      auto converted = gpu.CreateTextureTransfer(frame.hudless.texture);
+      gpu.Transition(frame.hudless.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(frame.hudless.texture, converted);
+      gpu.Transition(frame.hudless.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      gpu.Transition(linear.Get(), read, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(linear.Get(), source);
+      gpu.Submit();
+      const auto unchanged = gpu.ReadTexture(source);
+      check(unchanged.size() == sizeof(pixels) && std::memcmp(unchanged.data(), pixels.data(), sizeof(pixels)) == 0,
+            "XeFG color conversion leaves the original FP16 image unchanged");
+      const auto pq = gpu.ReadTexture(converted);
+      for (size_t i = 0; i < pixels.size(); ++i) {
+        uint32_t pixel = 0;
+        std::memcpy(&pixel, pq.data() + i * sizeof(pixel), sizeof(pixel));
+        const int expected = i % 2 ? 719 : 497;
+        for (UINT shift : {0u, 10u, 20u}) {
+          d3d12_test::Check(std::abs(static_cast<int>((pixel >> shift) & 1023u) - expected) <= 1,
+                            "XeFG HDR10 H preserves absolute luminance including super-white");
+        }
+      }
+      frame.hudless = {.texture = base.Get()};
+      check(record() && frame.hudless.texture == base.Get(), "a matching image needs no color conversion");
+      frame.hudless = {.texture = linear.Get(), .color_transform = hdr::PassSettings{.mode = 3}};
+      check(!record() && frame.hudless.texture == linear.Get(), "a neural B output cannot be substituted for H");
+      auto sdr = gpu.Texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST);
+      auto upload = gpu.CreateTextureTransfer(sdr.Get());
+      std::array<uint32_t, 64> white;
+      white.fill(0xffffffffu);
+      gpu.UploadTexture(sdr.Get(), upload, reinterpret_cast<const uint8_t*>(white.data()), sizeof(white), upload.row_bytes);
+      gpu.Transition(sdr.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+      const auto white_code = [&](uint32_t mode) {
+        frame.hudless = {.texture = sdr.Get(), .color_transform = hdr::PassSettings{.mode = mode}};
+        d3d12_test::Check(record() && frame.hudless.texture != sdr.Get(), "SDR H follows B's active tone mapper");
+        gpu.Transition(frame.hudless.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(frame.hudless.texture, converted);
+        gpu.Transition(frame.hudless.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        gpu.Submit();
+        uint32_t pixel = 0;
+        std::memcpy(&pixel, gpu.ReadTexture(converted).data(), sizeof(pixel));
+        return pixel & 1023u;
+      };
+      const auto boost = white_code(1);
+      const auto hans = white_code(2);
+      check(boost >= 768 && boost <= 770 && hans > 595 && hans < boost,
+            "RenoFX and HAnS replay the same white response on H as on B");
+      std::cout << "PASS XeFG HUDless scRGB to PQ: absolute luminance, crop, fence and source preservation\n";
+      std::cout << "PASS XeFG HUDless SDR to PQ: RenoFX=" << boost << " HAnS=" << hans << '\n';
+    }
+    {
       namespace camera = renodx::addons::dlss5::temporal_backend::standalone_xefg_camera;
       using camera::MotionDejitterCorrection;
       const auto correction = MotionDejitterCorrection({-0.25f, 0.25f}, {0.25f, -0.25f},

@@ -24,6 +24,11 @@ inline constexpr bool EncodedSdr(DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE space
           || format == DXGI_FORMAT_R10G10B10A2_UNORM);
 }
 
+inline constexpr bool AllowsFgTransport(const DXGI_SWAP_CHAIN_DESC1& description) noexcept {
+  return !description.Stereo
+      && !(description.Flags & (DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED | DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT));
+}
+
 struct SourceSignal {
   DXGI_COLOR_SPACE_TYPE space;
   hdr::Encoding encoding;
@@ -52,8 +57,8 @@ inline constexpr SourceSignal ResolveSourceSignal(DXGI_FORMAT format, DXGI_COLOR
   auto encoding = NativeEncoding(format, space);
   // Only a completed explicit receipt can establish PQ on a lower-bit-depth
   // effect target whose game declaration does not establish native HDR.
-  if (external == hdr::external::Encoding::PQ && (EncodedSdr(format, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
-      || format == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+  if ((external == hdr::external::Encoding::PQ && EncodedSdr(format, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))
+      || (format == DXGI_FORMAT_R16G16B16A16_FLOAT && space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)) {
     encoding = hdr::Encoding::HDR10;
   }
   return {space, encoding, flags, shader_hdr, effect_sdr};
@@ -191,9 +196,10 @@ class Output final : public temporal_backend::HdrOutputDx12 {
  public:
   Output(ID3D12Device* device, sr::Api api, HdrTargetDx12 target,
          HWND window = nullptr, hdr::DisplayBrightness display = {}, bool ordinal_receipt = false,
-         bool native_sl_transport = false)
-      : device_(device), api_(api), target_(target), native_sl_transport_(native_sl_transport), window_(window), brightness_(window, display) {
-    hdr::external::attached_outputs.fetch_add(1, std::memory_order_relaxed);
+         bool native_sl_transport = false, bool transport_only = false)
+      : device_(device), api_(api), target_(target), native_sl_transport_(native_sl_transport),
+        transport_only_(transport_only), window_(window), brightness_(window, display) {
+    if (!transport_only_) ObserveEffects();
     latest_.output = static_cast<uint32_t>(NativeEncoding(target.format, target.color_space));
     latest_.requested_output = latest_.output;  // Negotiated target, not a user preference.
     latest_.output_format = static_cast<uint32_t>(target.format);
@@ -201,7 +207,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
   }
 
   ~Output() {
-    hdr::external::attached_outputs.fetch_sub(1, std::memory_order_relaxed);
+    if (observing_effects_) hdr::external::attached_outputs.fetch_sub(1, std::memory_order_relaxed);
 #if defined(NR_NEXUS_DEV_CONTROL)
     video_capture::Retire(this);
 #endif
@@ -219,7 +225,10 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     if (!remaining) delete this;
     return remaining;
   }
-  HdrTargetDx12 Target() const noexcept override { return target_; }
+  HdrTargetDx12 Target() const noexcept override {
+    ObserveEffects();
+    return target_;
+  }
 
   HRESULT Initialize() noexcept {
     return pass_.Prepare(device_.Get(), target_.format);
@@ -279,6 +288,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
   HRESULT RecordImpl(const VideoFrameDx12& frame, temporal_backend::HdrEdit* edit,
                      const temporal_backend::HdrHostGuiFrameDx12* gui, bool* linear_gui_recorded) noexcept {
     if (!frame.commands || !frame.queue || !frame.input || !frame.output || !edit) return E_INVALIDARG;
+    ObserveEffects();
     const auto input = frame.input->GetDesc();
     const auto prior = latest_;
     const auto effective_target = native_sl_transport_ && input.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -292,7 +302,11 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     // stored-domain GUI identity. Never consume its external receipt here.
     if (gui && same_domain(hdr::external::Peek(external_source))) return S_FALSE;
     const auto display = ObserveDisplay(frame.application, frame.buffer_generation);
-    const auto settings = hdr::ReadSettings(display);
+    const bool display_peak = display.hdr_active && display.peak_nits;
+    const auto settings = (transport_only_
+        ? hdr::Settings{.backend = Backend::OFF, .peak_nits = (display_peak ? display.peak_nits : hdr::FALLBACK_PEAK_NITS),
+                        .paper_white_nits = hdr::DEFAULT_PAPER_WHITE_NITS}
+        : hdr::ReadSettings(display));
     hdr::HostGuiDomainDx12::Parameters gui_parameters{};
     if (gui) {
       // Preflight both actual target resources and the captured layer domain
@@ -322,7 +336,8 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     latest_.output_format = static_cast<uint32_t>(effective_target.format);
     if (native_sl_transport_) latest_.requested_output = latest_.output;
     latest_.display = display;
-    latest_.peak_source = hdr::ResolvePeak(latest_.display, settings.backend).source;
+    latest_.peak_source = (transport_only_ ? (display_peak ? hdr::PeakSource::DISPLAY : hdr::PeakSource::FALLBACK)
+                                           : hdr::ResolvePeak(latest_.display, settings.backend).source);
     latest_.width = static_cast<UINT>(input.Width);
     latest_.height = input.Height;
     latest_.peak_nits = settings.peak_nits;
@@ -501,14 +516,18 @@ class Output final : public temporal_backend::HdrOutputDx12 {
       Publish();
       return result;
     }
-    // An external effect can replace the source transfer after capture
-    // even when the declared input and target still match. Only this
-    // exception needs a late correction, scoped to its own output.
-    if (frame.application && !native_sl_transport_ && !edit->gui_identity
-        && input.Format == effective_target.format && frame.color_space == effective_target.color_space) {
+    // Capture the actual pass, including a possible HAnS fallback. A separate
+    // GUI, an effect that changed the input domain, or the neural model's
+    // private auxiliary texture cannot be replayed on the game's clean image.
+    if (frame.application && !native_sl_transport_ && !edit->gui_identity) {
       RuntimeLock lock(runtime_mutex);
       for (auto& [_, stream] : present_streams) {
-        if (stream.temporal_frontend == reinterpret_cast<uintptr_t>(frame.application)) stream.layer_color_changed = true;
+        if (stream.temporal_frontend != reinterpret_cast<uintptr_t>(frame.application)) continue;
+        stream.layer_color_changed = true;
+        stream.layer_transport = {.source_format = input.Format};
+        if (!gui && !auxiliary && source_space == frame.color_space && !effect_sdr) {
+          stream.layer_transport.settings = shader;
+        }
       }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -553,6 +572,9 @@ class Output final : public temporal_backend::HdrOutputDx12 {
   }
 
   void RetireBuffers() noexcept override {
+    if (transport_only_ && std::exchange(observing_effects_, false)) {
+      hdr::external::attached_outputs.fetch_sub(1, std::memory_order_relaxed);
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     video_capture::Retire(this);
 #endif
@@ -576,10 +598,21 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     latest_.reason = "not_attached";
     auto& status = hdr::published;
     std::unique_lock lock(status.mutex);
-    if (status.owner == this) status.latest = {};
+    if (status.owner == this) {
+      status.latest = {};
+      if (transport_only_) status.owner = nullptr;
+    }
   }
 
  private:
+  // A copy-compatible swapchain keeps a dormant converter for ResizeBuffers.
+  // Only an active conversion should enable the external effect observer.
+  void ObserveEffects() const noexcept {
+    if (!std::exchange(observing_effects_, true)) {
+      hdr::external::attached_outputs.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
   void Publish() noexcept {
     auto& published = hdr::published;
     {
@@ -594,7 +627,8 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     logged_state_ = latest_.state;
     GuardHook([&] {
       std::ostringstream message;
-      message << "SDR to HDR " << (api_ == sr::Api::DX12 ? "DX12" : api_ == sr::Api::DX11 ? "DX11" : "Vulkan")
+      message << (transport_only_ ? "FG color transport " : "SDR to HDR ")
+              << (api_ == sr::Api::DX12 ? "DX12" : api_ == sr::Api::DX11 ? "DX11" : "Vulkan")
               << ' ' << latest_.width << 'x' << latest_.height << " format=" << static_cast<DXGI_FORMAT>(latest_.output_format)
               << " space=" << TargetFor(static_cast<hdr::Encoding>(latest_.output)).color_space << " mode=" << latest_.shader_mode
               << " peak=" << latest_.peak_nits << " peak_source=" << static_cast<unsigned>(latest_.peak_source)
@@ -623,6 +657,8 @@ class Output final : public temporal_backend::HdrOutputDx12 {
   const sr::Api api_;
   const HdrTargetDx12 target_;
   const bool native_sl_transport_;
+  const bool transport_only_;
+  mutable bool observing_effects_ = false;
   const HWND window_;
   hdr::BrightnessProbe brightness_;
   hdr::Status latest_;
@@ -659,39 +695,48 @@ inline bool MayRetryLinear(hdr::OutputPolicy policy, Output* attempted, temporal
 inline ComPtr<Output> MakeOutput(ID3D12CommandQueue* queue, sr::Api api, HWND window,
                                  DXGI_FORMAT application_format, DXGI_COLOR_SPACE_TYPE application_space,
                                  hdr::OutputPolicy policy, IDXGIOutput* restrict_output = nullptr,
-                                 bool native_sl_transport = false) noexcept {
-  if (!hdr::Requested()) return {};
-  if (NativeEncoding(application_format, application_space) != hdr::Encoding::UNKNOWN) {
-    Declined(application_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? hdr::State::PRESERVED : hdr::State::NATIVE,
-             application_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? "native_game_color_unconfirmed" : "hdr_input");
-    return {};
-  }
-  if (application_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-      || application_format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-    Declined(hdr::State::NOT_ATTACHED, "native_game_color_unconfirmed");
-    return {};
-  }
-  // The D3D11 bridge resolves multisampling and exposes encoded bytes
-  // through a UNORM view. Do not decode an sRGB resource twice.
-  const bool resolved_srgb = api == sr::Api::DX11 && (application_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-                                                     || application_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-  if (!resolved_srgb && application_format != DXGI_FORMAT_R8G8B8A8_UNORM && application_format != DXGI_FORMAT_B8G8R8A8_UNORM
-      && application_format != DXGI_FORMAT_R10G10B10A2_UNORM) {
-    Declined(hdr::State::FAILED, "unsupported_source_format");
-    return {};
+                                 bool native_sl_transport = false, bool reserve_transport = false) noexcept {
+  const auto native = NativeEncoding(application_format, application_space);
+  const bool transport_only = !native_sl_transport && policy == hdr::OutputPolicy::PQ_REQUIRED
+      && (native == hdr::Encoding::SCRGB || reserve_transport);
+  if (!transport_only) {
+    if (!hdr::Requested()) return {};
+    if (native != hdr::Encoding::UNKNOWN) {
+      Declined(native == hdr::Encoding::SCRGB ? hdr::State::PRESERVED : hdr::State::NATIVE,
+               native == hdr::Encoding::SCRGB ? "native_game_color_unconfirmed" : "hdr_input");
+      return {};
+    }
+    if (application_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        || application_format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+      Declined(hdr::State::NOT_ATTACHED, "native_game_color_unconfirmed");
+      return {};
+    }
+    // The D3D11 bridge resolves multisampling and exposes encoded bytes
+    // through a UNORM view. Do not decode an sRGB resource twice.
+    const bool resolved_srgb = api == sr::Api::DX11 && (application_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                                                       || application_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    if (!resolved_srgb && !EncodedSdr(application_format, application_space)) {
+      Declined(hdr::State::FAILED, "unsupported_source_format");
+      return {};
+    }
   }
   ComPtr<ID3D12Device> device;
   if (!window || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
       || FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))) return {};
 
-  ComPtr<IDXGIFactory1> display_factory;
-  CreateDXGIFactory1(IID_PPV_ARGS(&display_factory));
-  const auto initial = hdr::InitialDisplayDescription(hdr::DescribeWindowOutput(window, display_factory.Get()),
-                                                       hdr::DescribeDisplayOutput(restrict_output));
-  const auto display = initial ? hdr::QueryDisplayBrightness(*initial) : hdr::DisplayBrightness{};
-  if (!display.hdr_active) {
-    Declined(hdr::State::NO_HDR_DISPLAY, "windows_hdr_inactive");
-    return {};
+  hdr::DisplayBrightness display;
+  // An existing linear HDR source only requires the actual physical chain
+  // to support the negotiated PQ signal. The frontend checks it after create.
+  if (!transport_only) {
+    ComPtr<IDXGIFactory1> display_factory;
+    CreateDXGIFactory1(IID_PPV_ARGS(&display_factory));
+    const auto initial = hdr::InitialDisplayDescription(hdr::DescribeWindowOutput(window, display_factory.Get()),
+                                                        hdr::DescribeDisplayOutput(restrict_output));
+    if (initial) display = hdr::QueryDisplayBrightness(*initial);
+    if (!display.hdr_active) {
+      Declined(hdr::State::NO_HDR_DISPLAY, "windows_hdr_inactive");
+      return {};
+    }
   }
   try {
     if (!fg::PinRuntimeCallback()) return {};
@@ -709,7 +754,8 @@ inline ComPtr<Output> MakeOutput(ID3D12CommandQueue* queue, sr::Api api, HWND wi
       return {};
     }
     ComPtr<Output> output;
-    output.Attach(new Output(device.Get(), api, TargetFor(encoding), window, display, false, native_sl_transport));
+    output.Attach(new Output(device.Get(), api, TargetFor(encoding), window, display, false, native_sl_transport, transport_only));
+    if (reserve_transport && transport_only && native != hdr::Encoding::SCRGB) return output;
     if (SUCCEEDED(output->Initialize())) return output;
   } catch (...) {
     Declined(hdr::State::FAILED, "hdr_initialization_failed");

@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "../hdr/pass.hpp"
 #include "../temporal_depth_policy.hpp"
 #include "../temporal_fg_api.hpp"
 #include "../temporal_xefg_pacing_api.hpp"
@@ -401,6 +402,8 @@ struct Resource {
   xefg_swapchain_2d_t extent{};
   ID3D12Fence* producer_fence = nullptr;
   uint64_t producer_value = 0;
+  // The completed B pass supplies its exact transform for the matching clean image.
+  std::optional<hdr::PassSettings> color_transform;
 };
 
 inline xefg_swapchain_2d_t Extent(const Resource& resource) {
@@ -752,6 +755,7 @@ struct GuideSlot {
   ComPtr<ID3D12GraphicsCommandList> commands;
   std::vector<ComPtr<ID3D12Resource>> inputs;
   ComPtr<ID3D12Resource> calibrated_depth;
+  ComPtr<ID3D12Resource> converted_hudless;
   camera::D3D12DeviceDepth::Slot depth_descriptors;
   camera::D3D12DeviceDepth::Slot motion_descriptors;
   GuideInputMotion input_motion;
@@ -800,6 +804,38 @@ inline void Transition(ID3D12GraphicsCommandList* commands, ID3D12Resource* reso
   barrier.Transition = {.pResource = resource, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                         .StateBefore = before, .StateAfter = after};
   commands->ResourceBarrier(1, &barrier);
+}
+
+// The input owner and the GUI still use the original color domain. Re-encode
+// only H, then let the provider recover the overlay from complete B and H.
+// Applying a nonlinear transfer directly to premultiplied UI would also
+// transform its coverage. Both presenters retire this slot before reuse.
+inline bool RecordHudlessColor(ID3D12Device* device, ID3D12CommandQueue* queue,
+                               hdr::PassDx12* pass, GuideSlot* slot, UINT index, Frame* frame) noexcept {
+  auto& image = frame->hudless;
+  if (!image.texture || !image.color_transform) return true;
+  const auto& settings = *image.color_transform;
+  const auto source = image.texture->GetDesc();
+  const auto base = frame->base.texture->GetDesc();
+  if (frame->ui.texture || source.Width != base.Width || source.Height != base.Height || source.Width > UINT32_MAX
+      || settings.mode == 3 || settings.mode == 4 || settings.mode > 7) return false;
+  auto& converted = slot->converted_hudless;
+  const auto existing = (converted ? converted->GetDesc() : D3D12_RESOURCE_DESC{});
+  if (existing.Width != base.Width || existing.Height != base.Height || existing.Format != base.Format) {
+    converted.Reset();
+    if (FAILED(AllocateVideoColor(device, {static_cast<UINT>(base.Width), base.Height}, base.Format,
+                                  &converted, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))) return false;
+  }
+  auto* commands = slot->commands.Get();
+  Transition(commands, image.texture, image.state, D3D12_RESOURCE_STATE_COMMON);
+  const auto result = pass->Record({.queue = queue, .commands = commands, .input = image.texture,
+                                    .output = converted.Get(), .slot = index}, settings);
+  Transition(commands, image.texture, D3D12_RESOURCE_STATE_COMMON, image.state);
+  if (FAILED(result)) return false;
+  image.texture = converted.Get();
+  image.state = D3D12_RESOURCE_STATE_COMMON;
+  image.color_transform.reset();
+  return true;
 }
 
 // Both Intel and DLSS-G consume device-space depth paired with the same
@@ -1724,7 +1760,8 @@ class Window {
       if (resource.texture == nullptr) return true;
       const auto extent = Extent(resource);
       return SameDevice(resource.texture) && extent.x == base_extent.x && extent.y == base_extent.y
-          && resource.texture->GetDesc().Format == source_desc.Format;
+          && ((&resource == &frame.hudless && resource.color_transform)
+              || resource.texture->GetDesc().Format == source_desc.Format);
     };
     FrameHistory history{.epoch = frame.source_epoch, .sequence = frame.source_sequence, .nr_edited = frame.nr_edited,
                          .camera_domain = frame.camera_domain, .shared_depth_policy = frame.shared_depth_policy};
@@ -1752,6 +1789,10 @@ class Window {
         prepared.Record(XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
         interpolate = false;
       }
+    }
+    if (interpolate && frame.hudless.texture && frame.hudless.color_transform) {
+      slot.inputs.emplace_back(frame.hudless.texture);
+      interpolate = RecordHudlessColor(device_.Get(), queue_.Get(), &hudless_pass_, &slot, index, &frame);
     }
     Resource sdk_depth = frame.depth;
     Resource sdk_motion = frame.motion;
@@ -2480,6 +2521,7 @@ class Window {
       return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     }
     slots_.clear();
+    hudless_pass_.RetireBuffers();
     resizing_ = true;
     resize_color_requested_ = false;
     if (failure != nullptr) *failure = S_OK;
@@ -2595,6 +2637,7 @@ class Window {
     // InitializeWindow can retry on this same Window after a direct-output
     // refusal. The depth/dilation pipeline belongs to the retired device.
     depth_rebase_ = {};
+    hudless_pass_ = {};
     depth_rebase_available_ = false;
     swapchain_.Reset();
     bool destroy_deferred = false;
@@ -3070,6 +3113,7 @@ class Window {
   xefg_swapchain_properties_t properties_{};
   xefg_swapchain_d3d12_init_params_t initialization_{};
   std::vector<Slot> slots_;
+  hdr::PassDx12 hudless_pass_;
   renodx::addons::dlss5::ui::layer_view::CaptureDx12 layer_view_;
   uint64_t submitted_ = 0;
   std::optional<UINT> unfenced_slot_;
