@@ -207,7 +207,8 @@ struct Local {
     const auto id = (proof ? "proof-" : "conflict-") + session.id;
     if (std::find(evidence_ids.begin(), evidence_ids.end(), id) != evidence_ids.end()) return false;
     if (proof) {
-      if (proofs_since_conflict >= 2) return false;
+      // Entry::Observe stops new proofs once a reading is direct. Merges
+      // and reloads must keep independent proofs already collected.
       // A companion can publish its result before or after the game.
       // A disputed launch cannot count as independent reconfirmation.
       if (contradictions && std::find(evidence_ids.begin(), evidence_ids.end(), "conflict-" + session.id)

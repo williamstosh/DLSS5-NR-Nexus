@@ -306,14 +306,31 @@ void Calibrations(const fs::path& path) {
             == "1b19e4ff1b98063561489a22be92324fb49ba0337f23f4ed6ee3474468d46177"
             && python.at("rule_id") == first.at("rule_id"), "portable calibration digest, stable rule ID");
 
+  // Two learners start with one proof. One flushes after the other has
+  // already confirmed the reading on disk.
+  const model::Session delayed{"507c5a4bd7816f33", "2026-12-23"};
+  model::Catalog learner;
+  learner.Restore(saved);
+  Check(learner.Record(proof.front(), delayed), "independent calibration queued before confirmation");
   Check(!model::Merge(path, SECOND, proof), "second launch stores separate event");
   const auto independent = export_rule(load()).at("match").at("calibrations");
   Check(independent.size() == 2 && independent[0] == event && independent[1]["event_id"] != event["event_id"],
         "independent proof retains its own ID");
+  model::Catalog confirmed;
+  confirmed.Restore(load());
+  Check(confirmed.Find(FIELD).Direct() && !confirmed.Record(proof.front(), delayed),
+        "using a confirmed reading does not schedule another proof");
+  Check(!model::Merge(path, delayed, proof), "flush the queued calibration");
+  const auto after = load();
+  const auto merged = export_rule(after).at("match").at("calibrations");
+  Check(after.at(FIELD).at(recipe).verified_sessions == 3 && merged.size() == 3
+            && merged[0] == independent[0] && merged[1] == independent[1]
+            && !model::Merge(path, delayed, proof) && export_rule(load()).at("match").at("calibrations") == merged,
+        "late independent calibration survives reload and repeated export once");
   Check(!model::Merge(path, SECOND, conflict) && !model::Merge(path, SECOND, proof), "same-launch dispute dominates");
   const auto disputed = export_rule(load()).at("match").at("calibrations");
-  Check(disputed.size() == 2 && disputed[0] == event && disputed[1]["outcome"] == "conflict"
-            && disputed[1]["event_id"] != independent[1]["event_id"] && !model::Merge(path, SECOND, conflict)
+  Check(disputed.size() == 3 && disputed[0] == event && disputed[1] == merged[2] && disputed[2]["outcome"] == "conflict"
+            && disputed[2]["event_id"] != independent[1]["event_id"] && !model::Merge(path, SECOND, conflict)
             && export_rule(load()).at("match").at("calibrations") == disputed, "one conflict replaces its own proof");
 
   auto old = model::Serialize(saved);
