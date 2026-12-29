@@ -33,6 +33,9 @@ struct View {
   std::string game_name_en, game_name_zh;
   // Only the local digest keys the learned file. It never enters a network payload.
   std::string learned_key;
+  // Community attribution uses a separately verified identity; the runtime
+  // catalog matcher and manual v1 report keep their established behavior.
+  std::string contribution_game_id;
   uint64_t learned_revision = 0;
   nlohmann::json public_identity;
 };

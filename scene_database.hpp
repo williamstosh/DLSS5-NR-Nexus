@@ -17,6 +17,7 @@
 #include "bridge/identity.hpp"
 #include "bridge/source_tuning.hpp"
 #include "scene_database_program.hpp"
+#include "scene_community_history.hpp"
 #include "scene_database_store.hpp"
 #include "scene_database_validate.hpp"
 #include "update_notice.hpp"
@@ -165,6 +166,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
   std::mutex mutex_;
   Game game_;
   catalog::Catalog catalog_;
+  nlohmann::json contribution_binding_;
   std::vector<catalog::Event> pending_, writing_;
   std::shared_ptr<const View> view_;
   uint64_t data_version_ = 0, learned_revision_ = 0;
@@ -225,6 +227,18 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     book.Import(data.document, game.app, route_);
     catalog::Records learned;
     if (!game.learned.empty()) catalog::ReadRecords(game.learned, &learned);
+    nlohmann::json contribution_binding;
+    try {
+      if (!game.learned.empty()) {
+        const auto empty_games = nlohmann::json::array();
+        const auto& games = (data.document.is_object() && data.document.contains("games") ? data.document.at("games") : empty_games);
+        contribution_binding = history::Binding(game.learned, game.app, game.steam_app_id,
+            game.store_build, games, data.version, game.source_bits);
+        history::Observe(game.paths.cache.parent_path() / L"Contribution", game.learned, contribution_binding);
+      }
+    } catch (...) {
+      // Contribution metadata never controls the original learning path.
+    }
     auto previous = suspended.load();
     std::vector<catalog::Event> retry;
     if (previous && previous->file == game.learned && previous->session == game.session.id) {
@@ -238,6 +252,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     std::lock_guard lock(mutex_);
     if (stop_.load() != UpdateStop::NONE) return;
     game_ = std::move(game);
+    contribution_binding_ = std::move(contribution_binding);
     catalog_ = std::move(book);
     data_version_ = data.version;
     view_.reset();
@@ -406,7 +421,12 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     if (route_ == Route::CARRIER) identity["carrier_bits"] = 8u * sizeof(void*);
     identity["nexus_version"] = NR_NEXUS_VERSION;
     if (data_version_) identity["catalog_revision"] = data_version_;
-    identity["matched_by"] = (result->game_id.empty() ? "unmapped" : game_.steam_app_id.empty() ? "catalog-executable" : "catalog-and-manifest");
+    if (contribution_binding_.is_object() && contribution_binding_.at("game_id").is_string()) {
+      result->contribution_game_id = contribution_binding_.at("game_id").get<std::string>();
+      identity["matched_by"] = contribution_binding_.at("identity").at("matched_by");
+    } else {
+      identity["matched_by"] = "unmapped";
+    }
     result->pending_version = update_.version > data_version_ ? update_.version : 0;
     result->save_error = save_error_;
     result->update_failed = update_.state == UpdateState::REJECTED || update_.state == UpdateState::FAILED;
@@ -461,6 +481,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
   nlohmann::json Contribution(std::string_view key, std::string_view api_name, std::string_view route_name) {
     catalog::Catalog copy;
     std::filesystem::path path;
+    nlohmann::json binding;
     Api api;
     {
       std::lock_guard lock(mutex_);
@@ -469,13 +490,21 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
       const auto found = std::ranges::find(catalog::API_NAMES, api_name);
       if (found == catalog::API_NAMES.end() || found == catalog::API_NAMES.begin()) return nlohmann::json::array();
       api = static_cast<Api>(std::distance(catalog::API_NAMES.begin(), found));
-      copy.game_id = catalog_.game_id;
-      copy.game_build = catalog_.game_build;
-      copy.engine = catalog_.engine;
+      binding = contribution_binding_;
+      if (!binding.is_object() || !binding.at("game_id").is_string()) return nlohmann::json::array();
+      copy.game_id = binding.at("game_id").get<std::string>();
+      copy.game_build = game_.app.build;
+      if (binding.at("engine").is_string()) copy.engine = binding.at("engine").get<std::string>();
       path = game_.learned;
     }
     catalog::Records saved;
-    if (!catalog::ReadRecords(path, &saved)) return nlohmann::json::array();
+    try {
+      binding = history::Register(path.parent_path().parent_path() / L"Contribution", binding);
+      if (history::ReadBoundRecords(path, binding, &saved) != history::Result::ASSOCIATED) return nlohmann::json::array();
+    } catch (...) {
+      // An unavailable history sidecar does not invalidate the independently observed compatibility facts.
+      return nlohmann::json::array();
+    }
     copy.Restore(std::move(saved));
     // History need not have been active again in this run. Only committed,
     // exactly scoped readings are considered, never the private session IDs.
