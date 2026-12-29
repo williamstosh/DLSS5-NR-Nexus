@@ -81,7 +81,7 @@ namespace internal {
 // Both producers describe the same current application frame in normalized
 // scene coordinates. Fill only missing planes; a camera color does not
 // acquire the earlier pass's raster offset or exposure by sharing its M/D.
-inline void CompleteCurrentGuides(ue4::Fields& fields, const ue4::Fields& other) noexcept {
+inline void CompleteCurrentGuides(ue4::Fields& fields, const ue4::Fields& other, bool motion_only = false) noexcept {
   if (!fields.frame.sequence || fields.frame.sequence != other.frame.sequence || fields.frame.epoch != other.frame.epoch
       || fields.width != other.width || fields.height != other.height
       || fields.frame.width != other.frame.width || fields.frame.height != other.frame.height) return;
@@ -94,6 +94,7 @@ inline void CompleteCurrentGuides(ue4::Fields& fields, const ue4::Fields& other)
     fields.rules.decode = other.rules.decode;
 #endif
   }
+  if (motion_only) return;
   if (!fields.depth && other.depth) {
     fields.depth = other.depth;
     fields.depth_id = other.depth_id;
@@ -789,16 +790,13 @@ inline bool ScaleFields(ID3D11DeviceContext* context, const feed::Pass& pass, in
   auto* source = graph.tracker->unity.get();
   if (!source || !pass.index || pass.index != (pass.graph.camera_event ? source->camera_event : source->scale_pass)) return false;
   auto& depth = graph.tracker->depth_source;
-  fields.frame = pass.frame;
-  fields.width = pass.graph.width;
-  fields.height = pass.graph.height;
   fields.pass_index = pass.index;
   fields.output_id = pass.outputs[0].id;
   fields.color_id = pass.inputs[pass.graph.color].id;
   fields.depth_id = source->scale_depth;
   fields.jitter_known = false;
   stream.motion_pending = false;
-  if (source->paired) {
+  if (!fields.motion && source->paired) {
     feed::AuditedMotion sample;
     if (stream.audit->ObserveScene(context, pass.frame, *source, &sample)
         && sample.motion && sample.coverage) {
@@ -836,6 +834,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   auto& active = camera_route ? window.camera_stream : window.stream;
   auto& seen = camera_route ? window.camera_seen : window.seen;
   std::unique_ptr<internal::Stream> stream;
+  ue4::Fields fields;
   DispatchFnDx11 dispatch = nullptr;
   RetireFn retire = nullptr;
   output_framerate::OutputIdentity output;
@@ -921,6 +920,17 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     seen = true;
     generation = window.generation;
     scene_generation = window.scene_generation;
+    if (scale) {
+      fields.frame = pass.frame;
+      fields.width = pass.graph.width;
+      fields.height = pass.graph.height;
+      // AfterEverything follows the delivered TAA on the same immediate
+      // context. Reuse its normalized game motion and mask before starting
+      // another image audit. The camera still owns its depth and history.
+      if (pass.graph.camera_event && other_delivered && other->fields.discovered_motion && other->fields.coverage) {
+        internal::CompleteCurrentGuides(fields, other->fields, true);
+      }
+    }
     const bool identified = engine.id == scene_feed::engine::Id::UNREAL && !engine.ambiguous
         && engine.confidence == scene_feed::engine::Confidence::eKnown && engine.modules_complete;
     dispatch = (!upstream && !other_delivered && (!engine_layout || known || identified) ? window.dispatch : nullptr);
@@ -936,16 +946,13 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     stream.reset(new (std::nothrow) internal::Stream{});
   }
   if (!stream) return false;
-  ue4::Fields fields;
   stream->scale_draw = scale;
   stream->camera_event = pass.graph.camera_event;
   if (use_audit && !stream->audit) stream->audit.reset(new (std::nothrow) feed::MotionAudit{});
   if (use_audit && !stream->audit) return false;
   if (scale) {
     if (!ScaleFields(context, pass, *stream, fields)) return false;
-    // The game's earlier recognized TAA may already have saved normalized
-    // M or D on this same immediate context. AfterEverything is a new
-    // color producer, not a reason to rediscover those current planes.
+    // Fill remaining gaps even when the earlier pass did not deliver SR.
     if (camera_route) {
       std::shared_lock lock(window.mutex);
       if (window.generation == generation && window.Current() && window.stream) {

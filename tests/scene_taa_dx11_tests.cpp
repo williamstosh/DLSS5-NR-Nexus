@@ -1758,6 +1758,42 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
     const bool expected = takeover && next_result == sr::DispatchResult::SUCCESS && pass.graph.stretch == feed::Stretch::NONE;
     Check(replaced == expected && calls == original_calls + unsigned(takeover),
           "only a successful generic edit replaces the game call");
+    if (force_no_camera) {
+      namespace graph = feed::discovery;
+      feed::Pass camera{.frame = pass.frame, .index = pass.index + 1};
+      feed::Resources camera_resources;
+      camera_resources.outputs[0] = resources.outputs[0];
+      {
+        std::lock_guard lock(graph::window.mutex);
+        bool reuse = false;
+        Check(graph::Start(context, pass.frame, &reuse, false, 0), "open camera marker after TAA");
+        auto& source = graph::window.tracker->unity;
+        source = std::make_unique<graph::UnitySceneSource>();
+        source->Begin({.motion = true, .scene_sr = true});
+        source->saved = source->color.Save(context, pass.inputs[1], resources.inputs[1].Get());
+        source->paired = source->velocity.Save(context, pass.inputs[3], texture.Get());
+        Check(source->paired && source->CameraPass(camera, camera_resources), "paired camera marker");
+      }
+      // A fresh unscoped audit reads the legacy hint once, even when its
+      // first image cannot yet supply usable vectors to the camera.
+      static unsigned reads;
+      reads = 0;
+      const auto previous = discovery_gate::exchange_motion_reading;
+      discovery_gate::exchange_motion_reading = [](uint32_t, discovery_gate::MotionReading* read,
+                                                    const discovery_gate::MotionReading*) noexcept {
+        if (read) ++reads;
+      };
+      const bool camera_write = scene::OnPass(context, camera, camera_resources);
+      discovery_gate::exchange_motion_reading = previous;
+      const auto& window = scene::internal::window;
+      Check(!camera_write && window.camera_stream && window.stream && calls == original_calls + unsigned(takeover)
+                && window.camera_stream->fields.motion == window.stream->fields.motion
+                && window.camera_stream->fields.coverage == window.stream->fields.coverage
+                && window.camera_stream->fields.depth == window.stream->fields.depth
+                && !window.camera_stream->fields.jitter_known && reads == unsigned(!expected),
+            "only a delivered TAA shares its M and mask before camera learning, without a second SR write");
+      graph::Reset();
+    }
     Check(scene::QualifyDisplay(context, pass.frame.sequence, pass.frame.epoch, {}, DisplayOf(pass))
               != scene::DisplayStatus::UNRELATED
           && !scene::TemporalActivity(context, pass.frame.sequence, pass.frame.epoch, {}),
@@ -1840,7 +1876,9 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
       camera.depth.Reset();
       scene::internal::CompleteCurrentGuides(camera, *native_pair);
       Check(camera.depth == depth, "the other producer can independently complete D");
-      takeover = force_no_camera = false;
+      takeover = false;
+      draw(++n, false, true);
+      force_no_camera = false;
       render_width = saved_width;
       render_height = saved_height;
       unknown_pair_tested = true;
