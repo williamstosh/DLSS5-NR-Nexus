@@ -16,6 +16,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from project_temp import project_temporary_directory
 
 
+class UnityLauncherTests(unittest.TestCase):
+    def test_foreground_launcher_selects_only_unique_native_play_button(self):
+        fake = SimpleNamespace(cfg={'game':'the-forest'}, window={'title':'TheForest Configuration'},
+                               activate=Mock(), out=Path('.'), event=Mock())
+        with (patch.object(steam_game.desktop, 'capture'),
+              patch.object(steam_game.desktop, 'visible_child_buttons',
+                           return_value=[dict(title='Quit', x=1, y=2), dict(title='&Play!', x=3, y=4)]),
+              patch.object(steam_game.desktop, 'click') as click):
+            self.assertTrue(steam_game.SteamSession.forest_config_launcher(fake))
+            click.assert_called_once_with(fake.window, 3, 4, activate=False)
+            fake.window['title'] = 'The Forest'
+            self.assertFalse(steam_game.SteamSession.forest_config_launcher(fake))
+            click.assert_called_once()
+
+    def test_launcher_no_guess_on_ambiguous_button(self):
+        fake = SimpleNamespace(cfg={'game':'the-forest'}, window={'title':'TheForest Configuration'},
+                               activate=Mock(), out=Path('.'), event=Mock())
+        with (patch.object(steam_game.desktop, 'capture'),
+              patch.object(steam_game.desktop, 'visible_child_buttons', return_value=[dict(title='Quit', x=1, y=2)]),
+              patch.object(steam_game.desktop, 'click') as click):
+            with self.assertRaisesRegex(RuntimeError, 'Play button not identified'):
+                steam_game.SteamSession.forest_config_launcher(fake)
+            click.assert_not_called()
+
+
 class NativeGameControlTests(unittest.TestCase):
     def test_native_proxy_is_restored_even_when_capture_fails(self):
         with project_temporary_directory() as temporary:

@@ -468,6 +468,36 @@ def park_cursor(window, *, activate=True, client_point=None):
     time.sleep(.12)
 
 
+def visible_child_buttons(window):
+    """Read the actual enabled native button rectangles for an owned foreground dialog."""
+    require_foreground(window, 'launcher buttons')
+    top = client_screen_rect(window)
+    result = []
+    callback_type = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+    u.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
+    u.IsWindowEnabled.argtypes = [W.HWND]
+    u.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
+    u.SendMessageTimeoutW.argtypes = [W.HWND, W.UINT, W.WPARAM, C.c_void_p,
+                                      W.UINT, W.UINT, C.POINTER(C.c_size_t)]
+    u.SendMessageTimeoutW.restype = C.c_ssize_t
+
+    def callback(hwnd, _):
+        owner = W.DWORD()
+        u.GetWindowThreadProcessId(hwnd, C.byref(owner))
+        kind, title, rect, count = C.create_unicode_buffer(64), C.create_unicode_buffer(256), W.RECT(), C.c_size_t()
+        if (owner.value == window['pid'] and u.IsWindowVisible(hwnd) and u.IsWindowEnabled(hwnd)
+                and u.GetClassNameW(hwnd, kind, len(kind)) and kind.value.lower() == 'button'
+                and u.GetWindowRect(hwnd, C.byref(rect))
+                and u.SendMessageTimeoutW(hwnd, 0x000D, len(title), C.cast(title, C.c_void_p), 2, 250, C.byref(count))
+                and top[0] <= rect.left < rect.right <= top[2] and top[1] <= rect.top < rect.bottom <= top[3]):
+            result.append(dict(title=title.value, x=(rect.left + rect.right)//2 - top[0],
+                               y=(rect.top + rect.bottom)//2 - top[1]))
+        return True
+    u.EnumChildWindows(window['hwnd'], callback_type(callback), 0)
+    require_foreground(window, 'launcher buttons')
+    return result
+
+
 def click(window, x, y, *, activate=True):
     if activate:
         ensure_foreground(window)

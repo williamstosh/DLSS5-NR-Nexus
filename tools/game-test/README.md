@@ -640,6 +640,7 @@ This is the original Steam game [242760](https://store.steampowered.com/app/2427
 The [upstream Scene Feed example](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/docs/scene-feed.md)
 and its engine fingerprint tests identify the original game as Unity Built-in. Verify the actual loaded game and render API.
 The protected profile currently has a passive window only, with no save or game-menu input required.
+If Unity presents its initial configuration dialog, it records the actual native Play button and waits for the owned rendering window before capture.
 
 Install the game normally with Steam and install the selected candidate through the normal Nexus installation process.
 Check the candidate before running; this runner verifies an existing installation, it does not install one.

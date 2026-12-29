@@ -1469,16 +1469,39 @@ class SteamSession(runner.Session):
         runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="hammerhead-05",
                     slot=5, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
 
+    def forest_config_launcher(self):
+        # Unity's initial configuration dialog is not the rendering window.
+        # Choose only its actual Play button; keep the startup owner and
+        # allow the existing same-process HWND retirement to establish the game.
+        if self.cfg['game'] != 'the-forest' or self.window.get('title') != 'TheForest Configuration':
+            return False
+        self.activate(startup_observation=True)
+        desktop.capture(self.window, self.out / 'unity-launcher.png', activate=False)
+        buttons = desktop.visible_child_buttons(self.window)
+        self.event('unity_launcher_buttons', buttons=buttons)
+        play = [item for item in buttons if item['title'].replace('&', '').strip().casefold() in ('play', 'play!')]
+        if len(play) != 1:
+            raise RuntimeError('The Forest launcher Play button not identified')
+        desktop.click(self.window, play[0]['x'], play[0]['y'], activate=False)
+        return True
+
     def smoke(self):
         # Steam window-only launches may replace the initial HWND before any
         # input. Rebind only the already verified process, using the existing
         # startup observation and load deadline.
         if self.cfg["steam_scene"] in ("window", "benchmark", "gpu-benchmark", "laser-intro"):
             deadline = time.monotonic() + self.cfg["load_timeout"]
+            launcher_hwnd = None
             while time.monotonic() < deadline:
                 if self.refresh_startup_window(require_title=True):
                     try:
                         self.activate(startup_observation=True)
+                        if launcher_hwnd == self.window['hwnd']:
+                            time.sleep(.25)
+                            continue
+                        if self.forest_config_launcher():
+                            launcher_hwnd = self.window['hwnd']
+                            continue
                         break
                     except desktop.WindowDestroyed:
                         pass
