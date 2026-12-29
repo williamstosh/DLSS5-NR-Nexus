@@ -46096,8 +46096,11 @@ inline void DrawMenuBrand(bool floating) {
     const float width = ImGui::GetContentRegionAvail().x;
     const float close_side = floating ? font * 1.14f : 0.f;
     const float header_width = (std::max)(1.f, width - (floating ? close_side + gap : 0.f));
-    const float mark = font * 1.70f;
-    const auto ink = ui::ToU32(ui::CurrentTheme().accent);
+    // The approved mark occupies 70 x 33 reference pixels. Keep its
+    // original slender aspect and separate wordmark gutter at any UI scale.
+    const float mark_scale = font * .94f / 33.f;
+    const float mark = 106.f * mark_scale;
+    const auto& theme = ui::CurrentTheme();
     auto* draw = ImGui::GetWindowDrawList();
     auto glow = ui::CurrentTheme().accent;
     glow.w = .075f;
@@ -46105,16 +46108,27 @@ inline void DrawMenuBrand(bool floating) {
     clear.w = 0.f;
     draw->AddRectFilledMultiColor(at, ImVec2(at.x + width, at.y + font * 1.32f),
                                   ui::ToU32(glow), ui::ToU32(clear), ui::ToU32(clear), ui::ToU32(clear));
-    // Abstract N/slash motif of the approved concept. The plugin's official
-    // name and existing asset/branding contract remain unchanged.
-    const auto mark_at = [&](float x, float y) { return ImVec2(at.x + x * font, at.y + y * font); };
-    // Three angular bars with separated diagonal cuts echo the concept's
-    // geometric N, with the brighter edge reserved for its rising stroke.
-    draw->AddQuadFilled(mark_at(.02f,.88f), mark_at(.22f,.88f), mark_at(.61f,.28f), mark_at(.49f,.12f), ink);
-    draw->AddQuadFilled(mark_at(.49f,.12f), mark_at(.64f,.02f), mark_at(1.10f,.64f), mark_at(.98f,.79f),
-                        ui::ToU32(ui::CurrentTheme().accent_hover));
-    draw->AddQuadFilled(mark_at(.56f,.38f), mark_at(.68f,.20f), mark_at(1.08f,.76f), mark_at(.94f,.88f), ink);
-    draw->AddQuadFilled(mark_at(1.10f,.64f), mark_at(1.28f,.79f), mark_at(1.65f,.02f), mark_at(1.45f,.02f), ink);
+    // Trace the two separate mitered strokes from the approved concept,
+    // including their slanted caps and continuous negative-space channel.
+    const auto mark_at = [&](float x, float y) {
+      return ImVec2(at.x + (x - 114.f) * mark_scale, at.y + (y - 158.f) * mark_scale);
+    };
+    const ImVec2 left[]{
+        mark_at(114.5f,191.f), mark_at(131.2f,166.4f), mark_at(157.8f,190.7f),
+        mark_at(151.1f,191.f), mark_at(131.9f,175.1f), mark_at(121.5f,191.f)};
+    const ImVec2 right[]{
+        mark_at(136.8f,158.1f), mark_at(140.0f,159.2f), mark_at(160.1f,177.1f),
+        mark_at(176.1f,158.3f), mark_at(184.f,158.1f), mark_at(164.f,188.f),
+        mark_at(134.3f,161.1f)};
+    auto left_ink = theme.accent;
+    left_ink.x = left_ink.x * .68f + theme.accent_active.x * .32f;
+    left_ink.y = left_ink.y * .68f + theme.accent_active.y * .32f;
+    left_ink.z = left_ink.z * .68f + theme.accent_active.z * .32f;
+    draw->AddConcavePolyFilled(left, static_cast<int>(std::size(left)), ui::ToU32(left_ink));
+    draw->AddConcavePolyFilled(right, static_cast<int>(std::size(right)), ui::ToU32(theme.accent));
+    auto separator = theme.text_secondary;
+    separator.w *= .75f;
+    draw->AddLine(mark_at(201.f,161.f), mark_at(201.f,190.f), ui::ToU32(separator));
     ImGui::SetCursorScreenPos(ImVec2(at.x + mark, at.y));
     ImGui::TextUnformatted(NR_NEXUS_ADDON_NAME);
     const float title_width = ImGui::CalcTextSize(NR_NEXUS_ADDON_NAME).x;
