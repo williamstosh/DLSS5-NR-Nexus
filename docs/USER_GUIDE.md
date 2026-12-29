@@ -44,7 +44,7 @@ Use **Settings and presets** to edit the selected game's supported parameters. S
 
 In the development build, NNM and the overlay share [six profiles](#en-game-preset). Pick a profile at the top, then adjust individual NR passes by number. Leave **FG input (advanced)** on Auto unless you need to match a specific game protocol. **Scene Feed** controls scene discovery. The bottom selector sets the scope for **Reset** and **Export**. **Save** writes all pending edits.
 
-Select a game and open **Compatibility** to see available settings advice and dated reports. Check the game version, hardware, resolution and active features before comparing results. You can [contribute a report](#en-scene-feed) from here or in the game.
+Open **Compatibility** to contribute saved results from all games, even without selecting one. Select a game to see its settings advice and dated reports. Check versions, hardware and active features before comparing results. See [community contributions](#en-scene-feed).
 
 NNM does not take over an RHI-managed installation. Use **Update**, **Uninstall**, or **Recover** for managed installations after exiting the game. Borrowed/shared components and externally changed files are retained according to the actual ownership record. **Settings** accepts matching official cached/offline assets. Previously verified Release metadata is retained by version, so a restart without Internet access does not revert an installed game to an older version. Uninstall and recovery use the actual installation record. **Feedback** lets you edit a redacted report and copy it or open a blank public issue; it does not submit or upload automatically. Existing v2.3.0 and manual ZIP instructions remain below.
 
@@ -405,9 +405,9 @@ NR, SR and FG can use different sources in the same frame. Moving an NR pass lea
 
 **Checking a game.** Open **Diagnostics → Scene Feed rules** to see the data version and which readings are available or still learning. The [runtime monitor](#en-capture) shows the inputs actually used. If **Check game settings** appears during gameplay, check the suggested option in the game, such as TAA. Nexus leaves this choice to you.
 
-**Sharing a result.** In the development plugin, select **You can make Nexus smarter, too!** in Overview or **Contribute my game results** in Diagnostics. NNM offers **Submit compatibility report**. Review the game ID and results for NR, SR and FG, even with Scene Feed off. Leave untested features marked **Unknown**.
+**Contributing game results.** In the development plugin, open **You can make Nexus smarter, too!** in Overview or **Contribute my game results** in Diagnostics. Open **Compatibility** in NNM for the same cross-game contribution. Select **Send anonymous game results** once to authorize the new results already saved on this PC. You can expand contribution details to see which games and observations are included, even when Scene Feed was off. No game selection, account or form is required.
 
-Hardware details and local scene rules are optional. When you include rules, a recorded calibration can carry a random event ID and a summary hash. The ID is independent of your account and device. Reviewers can count each calibration once even when you export it again. Preview the report, then **Save JSON locally** or **Open GitHub draft**. Check the public text before submitting it on GitHub. Nothing is submitted automatically.
+The contribution contains technical game versions, GPU/driver and observed NR, SR, FG and Scene Feed results—not logs, screenshots, textures, file paths, accounts or device IDs. The network provider handles the connection; the private review inbox does not use a network address as contributor identity. Successful receipts mean received for review, not published rules. The development build currently keeps contributions locally because the online inbox is not deployed. Pending batches can be retried, cancelled or exported; later gameplay requires another contribution click. **Manual report options** retains the older JSON/GitHub draft workflow.
 
 **Keeping the HUD separate.** Nexus gives priority to a matching HUD-free image supplied by the game or a mod. Where the game draws the interface separately, Scene Feed can also capture the scene before the interface is added. With Bridge, this happens in the game. Carrier uses that snapshot. The game can still draw the complete frame when no separate image is available.
 
@@ -1288,7 +1288,7 @@ RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹�
 
 开发版中，NNM 和游戏菜单共用[六个方案槽](#zh-game-preset)。在顶部选择方案，再按编号调整每个 NR Pass。通常保留**补帧输入（高级）**的自动设置，需要匹配特定游戏协议时再改动。**场景感知（Scene Feed）**控制场景发现。底部下拉框指定**重置**和**导出**的范围，**保存**会写入所有待应用的改动。
 
-选择游戏后打开**兼容性**，可查看已有的设置建议和按日期记录的报告。对比结果前，先核对游戏版本、硬件、分辨率和启用的功能。也可以在这里或游戏内[提交兼容性报告](#zh-scene-feed)。
+打开**兼容性**即可贡献本机各款游戏已保存的成果，无需选择游戏。选择游戏后还可查看其设置建议和按日期记录的报告；对比结果前，核对版本、硬件和启用的功能。参见[社区贡献](#zh-scene-feed)。
 
 NNM 不接管 RHI 管理的安装。退出游戏后，可管理本次安装的**更新／卸载／恢复**；借用、共享和外部修改的组件按实际归属保留。**设置**支持匹配的官方离线资产，按版本保留已核验的 Release 元数据，断网重启后不会将已安装游戏退回旧版本；卸载和恢复依据实际安装记录。**问题反馈**提供可编辑的脱敏预览，可复制或打开公开问题草稿，不会自动提交或上传。已有 v2.3.0 及手动 ZIP 方法仍见下文。
 
@@ -1650,9 +1650,9 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **查看游戏状态。** 打开**诊断 → 场景感知规则**，查看数据版本、可直接读取的项目和仍在学习的项目。要了解功能实际用了哪些输入，请查看[性能监视器](#zh-capture)。若在游玩时看到**检查游戏设置**，可按提示核对游戏内的选项，例如 TAA。是否调整由你决定。
 
-**分享实测结果。** 开发版插件可在**概览**点击**你也能让 Nexus 更聪明！**，或在**诊断**选择**贡献我的游戏成果**。NNM 提供**提交兼容性报告**。即使场景感知关闭，也可核对游戏 ID 和 NR、超分、补帧的结果。未测功能保留为**未知**。
+**贡献游戏成果。** 开发版插件可从**概览**的**你也能让 Nexus 更聪明！**或**诊断**的**贡献我的游戏成果**进入；NNM 的**兼容性**也提供同一个跨游戏入口。点击一次**匿名贡献游戏成果**，即可提交本机已保存且尚未接收的本次成果。展开详情可查看所含游戏及实测结果，场景感知关闭时的有效结果同样可以贡献。无需选游戏、账号或填写表单。
 
-硬件信息和本地场景规则都可以不附。选择附上规则时，已有校准记录可带有随机事件编号和校验摘要。编号仅标识这次校准，与账号和设备无关。多次导出同一次校准，审核时也只计一次。先预览报告，再选择**保存 JSON 到本机**或**打开 GitHub 草稿**。请在 GitHub 上核对公开内容后自行提交，Nexus 不会自动提交。
+贡献数据包含游戏版本、显卡和驱动、NR、超分、补帧及场景感知的实测技术成果，不含日志、截图、纹理、文件路径、账号或设备标识。网络服务商会处理连接，私有待审核区不以网络地址标识贡献者。收到回执表示等待审核，不代表规则已发布。开发版目前尚未部署在线接收服务，贡献保留于本机；待提交成果可重试、取消或导出，之后的新成果需要另行点击贡献。**手工报告选项**仍保留原 JSON／GitHub 草稿流程。
 
 **分开处理游戏画面和界面。** Nexus 优先使用游戏或模组直接提供的匹配无 HUD 画面。游戏单独绘制界面时，场景感知也可取得叠加前的场景。使用 Bridge 时由游戏端采集，Carrier 直接使用对应画面。无法分离时，游戏仍可正常绘制完整画面。
 
