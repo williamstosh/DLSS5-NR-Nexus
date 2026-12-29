@@ -3129,6 +3129,8 @@ inline constexpr Translation kPtBr[] = {
     {"Full release notes", "Notas completas da versão"},
     {"Official release", "Versão oficial"},
     {"See what's new in %s", "Veja as novidades da versão %s"},
+    {"Edit game ID", "Editar ID do jogo"},
+    {"Game not identified. Enter its public game ID.", "Jogo não identificado. Informe o ID público do jogo."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

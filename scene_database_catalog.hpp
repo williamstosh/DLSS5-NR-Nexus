@@ -313,6 +313,7 @@ class Catalog {
 
  public:
   std::string game_id, game_build, engine;
+  std::string game_name_en, game_name_zh;
   Entries entries;
 
   bool NeedsEngine() const noexcept { return engine.empty() && !by_engine_.empty(); }
@@ -335,10 +336,16 @@ class Catalog {
   void Import(const Json& data, const Application& app, Route route = Route::PROCESS) {
     game_build = app.build;
     engine = app.engine;
+    game_name_en.clear();
+    game_name_zh.clear();
     if (data.empty()) return;
     const auto* game = Identify(data.at("games"), app);
     if (game) {
       game_id = game->at("game_id").get<std::string>();
+      // Names are presentation metadata for the same identified game.
+      const auto& title = game->at("name");
+      game_name_en = title.at("en").get<std::string>();
+      game_name_zh = title.at("zh").get<std::string>();
       if (!game->at("engine").is_null()) engine = game->at("engine").get<std::string>();
     }
     for (const auto& rule : data.at("rules")) {

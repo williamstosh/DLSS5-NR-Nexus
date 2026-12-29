@@ -30,6 +30,7 @@ struct View {
   uint64_t data_version = 0, pending_version = 0;
   uint32_t save_error = 0;
   bool update_failed = false, update_checking = false, update_checked = false;
+  std::string game_name_en, game_name_zh;
 };
 
 // The add-on owns the session. Tests and consumers without a database can

@@ -3130,6 +3130,8 @@ inline constexpr Translation kZhHant[] = {
     {"Full release notes", "完整發行說明"},
     {"Official release", "正式版本"},
     {"See what's new in %s", "查看 %s 新功能"},
+    {"Edit game ID", "編輯遊戲 ID"},
+    {"Game not identified. Enter its public game ID.", "未識別遊戲，請輸入其公開遊戲 ID。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

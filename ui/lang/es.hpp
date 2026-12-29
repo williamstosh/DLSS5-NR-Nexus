@@ -3129,6 +3129,8 @@ inline constexpr Translation kEs[] = {
     {"Full release notes", "Notas completas de la versión"},
     {"Official release", "Versión oficial"},
     {"See what's new in %s", "Ver novedades de %s"},
+    {"Edit game ID", "Editar ID del juego"},
+    {"Game not identified. Enter its public game ID.", "Juego no identificado. Introduce su ID público."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

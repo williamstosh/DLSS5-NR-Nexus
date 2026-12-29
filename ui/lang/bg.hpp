@@ -3129,6 +3129,8 @@ inline constexpr Translation kBg[] = {
     {"Full release notes", "Пълни бележки към версията"},
     {"Official release", "Официална версия"},
     {"See what's new in %s", "Вижте новото във версия %s"},
+    {"Edit game ID", "Редактирайте идентификатора на играта"},
+    {"Game not identified. Enter its public game ID.", "Играта не е разпозната. Въведете публичния ѝ идентификатор."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

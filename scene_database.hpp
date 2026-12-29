@@ -348,6 +348,8 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     auto result = std::make_shared<View>();
     result->game_id = catalog_.game_id;
     result->game_build = catalog_.game_build;
+    result->game_name_en = catalog_.game_name_en;
+    result->game_name_zh = catalog_.game_name_zh;
     result->api = name;
     result->route = catalog::ROUTE_NAMES.at(static_cast<size_t>(route_));
     result->data_version = data_version_;

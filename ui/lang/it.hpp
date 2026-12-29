@@ -3129,6 +3129,8 @@ inline constexpr Translation kIt[] = {
     {"Full release notes", "Note di rilascio complete"},
     {"Official release", "Versione ufficiale"},
     {"See what's new in %s", "Scopri le novità di %s"},
+    {"Edit game ID", "Modifica ID del gioco"},
+    {"Game not identified. Enter its public game ID.", "Gioco non identificato. Inserisci il suo ID pubblico."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

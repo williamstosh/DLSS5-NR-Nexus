@@ -3129,6 +3129,8 @@ inline constexpr Translation kTr[] = {
     {"Full release notes", "Tam sürüm notları"},
     {"Official release", "Resmî sürüm"},
     {"See what's new in %s", "%s sürümündeki yeniliklere bakın"},
+    {"Edit game ID", "Oyun kimliğini düzenle"},
+    {"Game not identified. Enter its public game ID.", "Oyun tanınmadı. Herkese açık oyun kimliğini girin."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

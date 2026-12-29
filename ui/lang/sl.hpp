@@ -3129,6 +3129,8 @@ inline constexpr Translation kSl[] = {
     {"Full release notes", "Celotne opombe ob izdaji"},
     {"Official release", "Uradna izdaja"},
     {"See what's new in %s", "Poglejte novosti v %s"},
+    {"Edit game ID", "Uredi ID igre"},
+    {"Game not identified. Enter its public game ID.", "Igra ni prepoznana. Vnesite njen javni ID."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

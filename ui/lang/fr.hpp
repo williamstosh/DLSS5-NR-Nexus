@@ -3129,6 +3129,8 @@ inline constexpr Translation kFr[] = {
     {"Full release notes", "Notes de version complètes"},
     {"Official release", "Version officielle"},
     {"See what's new in %s", "Voir les nouveautés de %s"},
+    {"Edit game ID", "Modifier l’identifiant du jeu"},
+    {"Game not identified. Enter its public game ID.", "Jeu non identifié. Saisissez son identifiant public."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

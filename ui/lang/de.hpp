@@ -3129,6 +3129,8 @@ inline constexpr Translation kDe[] = {
     {"Full release notes", "Vollständige Versionshinweise"},
     {"Official release", "Offizielle Version"},
     {"See what's new in %s", "Neues in %s ansehen"},
+    {"Edit game ID", "Spiel-ID bearbeiten"},
+    {"Game not identified. Enter its public game ID.", "Spiel nicht erkannt. Gib die öffentliche Spiel-ID ein."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

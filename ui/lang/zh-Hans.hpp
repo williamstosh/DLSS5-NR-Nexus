@@ -3139,6 +3139,8 @@ inline constexpr Translation kZhHans[] = {
     {"Full release notes", "完整发布说明"},
     {"Official release", "正式版本"},
     {"See what's new in %s", "查看 %s 新功能"},
+    {"Edit game ID", "编辑游戏 ID"},
+    {"Game not identified. Enter its public game ID.", "未识别游戏，请填写其公开游戏 ID。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

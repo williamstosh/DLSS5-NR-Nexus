@@ -3129,6 +3129,8 @@ inline constexpr Translation kKo[] = {
     {"Full release notes", "전체 릴리스 노트"},
     {"Official release", "공식 릴리스"},
     {"See what's new in %s", "%s의 새로운 기능 보기"},
+    {"Edit game ID", "게임 ID 편집"},
+    {"Game not identified. Enter its public game ID.", "게임을 식별하지 못했습니다. 공개 게임 ID를 입력하세요."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

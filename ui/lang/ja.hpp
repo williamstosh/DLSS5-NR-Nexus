@@ -3129,6 +3129,8 @@ inline constexpr Translation kJa[] = {
     {"Full release notes", "完全なリリースノート"},
     {"Official release", "正式版"},
     {"See what's new in %s", "%s の新機能を見る"},
+    {"Edit game ID", "ゲーム ID を編集"},
+    {"Game not identified. Enter its public game ID.", "ゲームを識別できませんでした。公開ゲーム ID を入力してください。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

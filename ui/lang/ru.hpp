@@ -3129,6 +3129,8 @@ inline constexpr Translation kRu[] = {
     {"Full release notes", "Полные примечания к выпуску"},
     {"Official release", "Официальный выпуск"},
     {"See what's new in %s", "Что нового в %s"},
+    {"Edit game ID", "Изменить ID игры"},
+    {"Game not identified. Enter its public game ID.", "Игра не определена. Введите её публичный ID."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

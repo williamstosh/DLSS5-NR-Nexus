@@ -3129,6 +3129,8 @@ inline constexpr Translation kTh[] = {
     {"Full release notes", "บันทึกประจำรุ่นฉบับเต็ม"},
     {"Official release", "รุ่นทางการ"},
     {"See what's new in %s", "ดูสิ่งใหม่ใน %s"},
+    {"Edit game ID", "แก้ไข ID เกม"},
+    {"Game not identified. Enter its public game ID.", "ไม่สามารถระบุเกมได้ โปรดป้อน ID เกมสาธารณะ"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

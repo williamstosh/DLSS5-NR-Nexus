@@ -20,6 +20,7 @@ struct Editor {
   char game_id[db::MAX_ID_BYTES + 1]{};
   char notes[2048]{};
   std::string preview;
+  std::string identified_game_id, game_name_en, game_name_zh;
   const char* notice = nullptr;
   bool fallback = false;
   bool saved = false;
@@ -211,6 +212,9 @@ inline bool Begin(reshade::api::effect_runtime* runtime) {
   if (db::ValidId(view.game_id, true)) {
     input.game_id = view.game_id;
     std::memcpy(editor.game_id, input.game_id.c_str(), input.game_id.size() + 1);
+    editor.identified_game_id = view.game_id;
+    editor.game_name_en = view.game_name_en;
+    editor.game_name_zh = view.game_name_zh;
   }
   input.game_build = view.game_build;
   input.api = view.api;
@@ -321,9 +325,33 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step) {
     privacy.Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
     ImGui::TextWrapped("%s", ui::Tr("You can preview exactly what is shared and decide whether to submit."));
   }
-  ImGui::SetNextItemWidth(-FLT_MIN);
-  bool changed = ui::text_input::Draw("##compatibility_game", editor.game_id, sizeof(editor.game_id),
-                                      false, ImVec2(), ui::Tr("Game ID (e.g. the-forest)"));
+  const bool chinese = std::string_view(ui::kLanguages[ui::CurrentLanguage()].code).starts_with("zh");
+  const auto& name = (chinese && !editor.game_name_zh.empty() ? editor.game_name_zh : editor.game_name_en);
+  const bool identified = !name.empty() && editor.identified_game_id == editor.game_id;
+  bool changed = false;
+  const auto draw_id = [&] {
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    return ui::text_input::Draw("##compatibility_game", editor.game_id, sizeof(editor.game_id),
+                               false, ImVec2(), ui::Tr("Game ID (e.g. the-forest)"));
+  };
+  if (identified) {
+    {
+      ui::StyleScope game;
+      game.Color(ImGuiCol_Text, ui::CurrentTheme().accent);
+      ImGui::TextWrapped("%s", name.c_str());
+    }
+    // Keep a correction path, without asking a correctly identified player
+    // to interpret or type the catalogue identifier.
+    if (ui::TreeNode("community_edit_id", ui::Tr("Edit game ID"))) {
+      changed = draw_id();
+      ImGui::TreePop();
+    }
+  } else {
+    if (editor.game_id[0] == '\0') {
+      ImGui::TextWrapped("%s", ui::Tr("Game not identified. Enter its public game ID."));
+    }
+    changed = draw_id();
+  }
   constexpr std::array options{"Unknown", "Off", "Works", "Partly works", "Does not work"};
   constexpr std::array labels{"NR", "SR", "FG"};
   for (size_t index = 0; index < input.results.size(); ++index) {
