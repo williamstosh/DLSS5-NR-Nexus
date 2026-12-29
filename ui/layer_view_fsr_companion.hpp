@@ -42,7 +42,11 @@ inline void* ObserveCompanionFg(temporal_backend::FgGuideEventDx12 event,
       // The common capture selects the actual GUI's preview transport.
       ticket->Record(*capture, frame->commands, details, view,
           {.depth = Dx12Read(d, true), .motion = Dx12Read(m), .current = Dx12Read(c)},
-          {read, read, frame->color_state}, frame->fence);
+          // All companion tickets here are recorded on the context's own
+          // serial DIRECT queue (FG window, Opti FFX or Vulkan generator).
+          // The preceding accepted submission on that exact owner's fence
+          // orders its private history copy; the GUI still waits for actual completion.
+          {read, read, frame->color_state}, frame->fence, true);
       return ticket.release();
     }
     auto* ticket = static_cast<OwnedGuideCapture*>(cookie);

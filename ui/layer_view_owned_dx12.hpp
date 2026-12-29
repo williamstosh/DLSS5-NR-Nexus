@@ -12,6 +12,11 @@ struct OwnedGuideCapture {
     ComPtr<ID3D12Fence> fence;
     std::atomic_uint64_t value{0};
     std::atomic_bool submitted{false}, abandoned{false}, accepted{false};
+    bool Ordered(uintptr_t owner_fence) const noexcept {
+      return fence && owner_fence == reinterpret_cast<uintptr_t>(fence.Get())
+          && submitted.load(std::memory_order_acquire) && accepted.load(std::memory_order_acquire)
+          && value.load(std::memory_order_acquire) != 0;
+    }
   };
   Details details;
   std::shared_ptr<Completion> completion;
@@ -19,7 +24,8 @@ struct OwnedGuideCapture {
 
   void Record(CaptureDx12& capture, ID3D12GraphicsCommandList* commands, Details inputs,
               Inputs view, NativeBindingsDx12 resources,
-              const std::array<D3D12_RESOURCE_STATES, 3>& states, ID3D12Fence* fence) noexcept {
+              const std::array<D3D12_RESOURCE_STATES, 3>& states, ID3D12Fence* fence,
+              bool ordered_history_owner = false) noexcept {
     if (!ObserveWanted(inputs.consumer)) return;
     try {
       Abandon();
@@ -39,7 +45,10 @@ struct OwnedGuideCapture {
         const auto value = signal->value.load(std::memory_order_acquire);
         return value && signal->fence->GetCompletedValue() >= value;
       };
-      capture.Record(commands, details, view, resources, states, std::move(ready), std::move(retired), false, &preview);
+      Ready ordered_read;
+      if (ordered_history_owner) ordered_read = [signal](uintptr_t owner_fence) { return signal->Ordered(owner_fence); };
+      capture.Record(commands, details, view, resources, states, std::move(ready), std::move(retired), false, &preview,
+                     ordered_history_owner ? fence : nullptr, std::move(ordered_read));
     } catch (...) {}
   }
   void Submitted() noexcept {

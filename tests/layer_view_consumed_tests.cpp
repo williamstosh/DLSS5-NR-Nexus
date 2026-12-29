@@ -2,6 +2,7 @@
 #include <windows.h>
 #include "../ui/layer_view_capture_vk.hpp"
 #include "../ui/layer_view_capture_submission.hpp"
+#include "../ui/layer_view_owned_dx12.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -132,6 +133,16 @@ int main() {
     HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64, HANDLE) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE Signal(UINT64) override { return E_NOTIMPL; }
   } queue_fence, foreign_fence;
+  lv::OwnedGuideCapture::Completion accepted_owner;
+  accepted_owner.fence = &queue_fence;
+  assert(!accepted_owner.Ordered(reinterpret_cast<uintptr_t>(&queue_fence)));
+  accepted_owner.submitted = true;
+  accepted_owner.value = 5;
+  assert(!accepted_owner.Ordered(reinterpret_cast<uintptr_t>(&queue_fence)));
+  accepted_owner.accepted = true;
+  assert(accepted_owner.Ordered(reinterpret_cast<uintptr_t>(&queue_fence)));
+  assert(!accepted_owner.Ordered(reinterpret_cast<uintptr_t>(&foreign_fence)));
+  assert(queue_fence.completed == 0); // no CPU wait or external GUI completion claimed
   namespace tracker = renodx::addons::dlss5::submission;
   recording->list = 0xA5141; recording->generation = 3;
   recording->submitted = true;
