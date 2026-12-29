@@ -1,12 +1,24 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "scene_database_public.hpp"
 #include "scene_database_update.hpp"
@@ -104,29 +116,75 @@ inline Path Root() {
   return path.is_absolute() ? path.parent_path() / L"Contribution" : Path{};
 }
 
+// The add-on runs inside games that may not be longPathAware. Keep existing
+// local-drive/component checks and use extended names for the actual IO.
+inline Path LongFileName(Path path) {
+  Require(path.is_absolute() && path.root_name().native().size() == 2 && path.root_name().native()[1] == L':');
+  for (const auto& part : path.relative_path()) Require(presets::internal::IsComponent(part.native()));
+  path.make_preferred();
+  return Path(L"\\\\?\\" + path.native());
+}
+
+inline bool Exists(const Path& path) {
+  const auto attributes = GetFileAttributesW(LongFileName(path).c_str());
+  if (attributes != INVALID_FILE_ATTRIBUTES) return true;
+  const auto error = GetLastError();
+  Require(error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
+  return false;
+}
+
+inline bool OpenDirectories(const Path& path, std::vector<presets::internal::Handle>* ancestors) {
+  if (path.native().size() < 248) return presets::internal::OpenDirectory(path, true, ancestors, nullptr);
+  try {
+    LongFileName(path); // Validate all components before touching the disk.
+    const auto type = GetDriveTypeW(path.root_path().c_str());
+    if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_RAMDISK) return false;
+    auto current = path.root_path();
+    const auto open = [&] {
+      presets::internal::Handle handle(CreateFileW(LongFileName(current).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+          nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+      BY_HANDLE_FILE_INFORMATION info{};
+      if (handle.value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(handle.value, &info)
+          || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+          || GetFileType(handle.value) != FILE_TYPE_DISK) return false;
+      ancestors->push_back(std::move(handle));
+      return true;
+    };
+    if (!open()) return false;
+    for (const auto& part : path.relative_path()) {
+      current /= part;
+      if (!CreateDirectoryW(LongFileName(current).c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+      if (!open()) return false;
+    }
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 struct Lock {
   std::vector<presets::internal::Handle> ancestors;
   presets::internal::Handle handle;
   explicit Lock(const Path& root) {
-    Require(root.is_absolute() && presets::internal::OpenDirectory(root, true, &ancestors, nullptr));
-    Require(AcquireFileLock(root / L"contribution.lock", handle) == ERROR_SUCCESS);
+    Require(root.is_absolute() && OpenDirectories(root, &ancestors));
+    Require(AcquireFileLock(LongFileName(root / L"contribution.lock"), handle) == ERROR_SUCCESS);
   }
 };
 
 inline Json Read(const Path& path, size_t max = internal::MAX_SNAPSHOT_BYTES) {
-  const auto file = internal::ReadDisk(path, max);
-  if (file.error == ERROR_FILE_NOT_FOUND || file.error == ERROR_PATH_NOT_FOUND || (!file.error && file.bytes.empty())) return nullptr;
+  const auto file = internal::ReadDisk(LongFileName(path), max);
+  if (file.error == ERROR_FILE_NOT_FOUND || file.error == ERROR_PATH_NOT_FOUND || (!file.error && file.bytes.empty() && !Exists(path))) return nullptr;
   Require(!file.error);
   return Json::parse(file.bytes);
 }
 
 inline void Write(const Path& path, const Json& value) {
   std::vector<presets::internal::Handle> ancestors;
-  Require(presets::internal::OpenDirectory(path.parent_path(), true, &ancestors, nullptr));
+  Require(OpenDirectories(path.parent_path(), &ancestors));
   const auto bytes = Canonical(value);
   Require(bytes.size() <= UINT32_MAX);
   const std::atomic<UpdateStop> keep{UpdateStop::NONE};
-  Require(internal::PublishFile(path, bytes, keep) == ERROR_SUCCESS);
+  Require(internal::PublishFile(LongFileName(path), bytes, keep) == ERROR_SUCCESS);
 }
 
 inline bool PublicLogical(const Json& value, const report::Redaction& redaction, bool rule_only = false, bool calibrations_only = false) {
@@ -318,7 +376,32 @@ inline bool Persist(const Path& root, Json logical, const report::Redaction& red
   try {
     logical.at("report")["report_id"] = nullptr;
     logical.at("report")["date"] = nullptr;
+    if (!logical.at("rules").is_array()) return false;
+    size_t omitted = 0;
+    auto candidates = std::move(logical["rules"]);
+    logical["rules"] = Json::array();
+    // An unsafe candidate cannot suppress otherwise valid compatibility data
+    // or unrelated field evidence. The local manifest retains the count only.
     if (!PublicLogical(logical, redaction)) return false;
+    for (auto& rule : candidates) {
+      if (rule.is_object() && rule.contains("match") && rule.at("match").is_object()
+          && rule.at("match").contains("calibrations") && rule.at("match").at("calibrations").is_array()) {
+        Json events = Json::array();
+        for (auto& event : rule["match"]["calibrations"]) {
+          if (PublicLogical(Json{{"events", Json::array({event})}}, redaction, false, true)) {
+            events.push_back(std::move(event));
+          } else {
+            ++omitted;
+          }
+        }
+        rule["match"]["calibrations"] = std::move(events);
+      }
+      if (PublicLogical(Json{{"rules", Json::array({rule})}}, redaction, true)) {
+        logical["rules"].push_back(std::move(rule));
+      } else {
+        ++omitted;
+      }
+    }
     const auto semantic = Hash(Canonical(logical));
     const auto& original_report = logical.at("report");
     const auto scope = Hash(Canonical(Json::array({original_report.at("game_id"), original_report.at("game_build")})));
@@ -355,7 +438,7 @@ inline bool Persist(const Path& root, Json logical, const report::Redaction& red
       // events. Check their coverage too; if those bytes disappeared, recover
       // the missing evidence instead of treating this revision as complete.
       auto key = semantic;
-      for (unsigned recovery = 0; std::filesystem::exists(root / L"observations" / (key + ".json")); ++recovery) {
+      for (unsigned recovery = 0; Exists(root / L"observations" / (key + ".json")); ++recovery) {
         std::set<std::string> current_events;
         if (CompleteSnapshot(root, key, &current_events)
             && std::ranges::all_of(required_events, [&](const auto& event_key) {
@@ -391,8 +474,8 @@ inline bool Persist(const Path& root, Json logical, const report::Redaction& red
       }
       const auto file = root / L"observations" / (key + ".json");
       Lock lock(root);
-      if (std::filesystem::exists(file) || load_index() != prior) continue;
-      Write(file, Json{{"schema", 1}, {"parts", ids}});
+      if (Exists(file) || load_index() != prior) continue;
+      Write(file, Json{{"schema", 1}, {"parts", ids}, {"omitted", omitted}});
       // The manifest, not the derivative index, owns the evidence. If the
       // index write fails recovery may resend a candidate, never lose it.
       if (next != prior) {
@@ -517,10 +600,10 @@ struct Store {
 
   template<class Visit>
   void Files(const Path& directory, Visit visit) const {
-    if (!std::filesystem::exists(directory)) return;
+    if (!Exists(directory)) return;
     std::vector<Path> paths;
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-      if (entry.is_regular_file() && entry.path().extension() == L".json") paths.push_back(entry.path());
+    for (const auto& entry : std::filesystem::directory_iterator(LongFileName(directory))) {
+      if (entry.is_regular_file() && entry.path().extension() == L".json") paths.push_back(directory / entry.path().filename());
     }
     std::ranges::sort(paths);
     for (const auto& path : paths) visit(path);
@@ -555,6 +638,7 @@ struct Store {
       try {
         auto snapshot = Read(path);
         Require(snapshot.at("schema") == 1 && snapshot.at("parts").is_array());
+        if (preview) preview->invalid += snapshot.value("omitted", size_t{0});
         std::vector<Path> selected;
         Json summary;
         size_t rules = 0, calibrations = 0, expected_index = 0;

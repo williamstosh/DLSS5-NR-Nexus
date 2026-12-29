@@ -44,6 +44,11 @@ int main(int argc, char** argv) {
                   {"observations", Json::array({{{"consumer", "sr"}, {"field", "motion"}, {"requested", true}, {"actual", true}, {"source", "native"}, {"status", "passed"}}})},
                   {"rules", Json::array()}};
     };
+    const auto long_root = root / std::wstring(70, L'a') / std::wstring(70, L'b') / std::wstring(70, L'c');
+    check(long_root.native().size() > 260 && c::Persist(long_root, fixture("long-path")), "long local root real durable observation");
+    c::Store long_store(long_root);
+    check(long_store.Freeze() && long_store.Preview().pending == 1, "long root real batch and preview");
+
     const auto first = fixture("first");
     check(c::Persist(root, first) && c::Persist(root, first), "stable first observation");
     check(c::Persist(root, fixture("second")), "second game");
@@ -130,6 +135,20 @@ int main(int argc, char** argv) {
     const auto delta_root = root / L"delta";
     auto delta = large;
     delta["rules"] = Json::array({large["rules"][0]});
+    auto mixed = delta;
+    auto private_rule = delta["rules"][0];
+    private_rule["rule_id"] = "unsafe";
+    private_rule["fields"][0]["value"] = "C:/Users/private/account.txt";
+    mixed["rules"].push_back(private_rule);
+    auto& mixed_events = mixed["rules"][0]["match"]["calibrations"];
+    auto private_event = mixed_events.at(0);
+    private_event["private_token"] = "secret";
+    mixed_events.push_back(private_event);
+    const auto mixed_root = root / L"mixed-privacy";
+    check(c::Persist(mixed_root, mixed), "private field does not suppress unrelated valid compatibility report");
+    const auto mixed_preview = c::Store(mixed_root).Preview();
+    check(mixed_preview.games == 1 && mixed_preview.rule_count == 1 && mixed_preview.calibration_count == 32 &&
+          mixed_preview.invalid == 2, "only actual unsafe rule/event excluded and counted");
     c::Store delta_store(delta_root);
     check(c::Persist(delta_root, delta) && c::Persist(delta_root, delta)
           && delta_store.Preview().calibration_count == 32, "identical evidence keeps first logical identity");

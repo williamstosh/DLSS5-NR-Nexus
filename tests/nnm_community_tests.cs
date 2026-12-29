@@ -49,6 +49,20 @@ namespace NexusSetup
             preview = large.Preview();
             Check(preview.RuleCount == 70 && preview.CalibrationCount == 2240 && preview.Pending == 141 && preview.Games == 1,
                 "C# reads C++ oversized report parts and batches");
+            var longRoot = Path.Combine(args[0], new string('a', 70), new string('b', 70), new string('c', 70));
+            var longStore = new NnmCommunity(longRoot, true);
+            var longPreview = longStore.Preview();
+            Check(longRoot.Length > 260 && longPreview.Pending == 1 && longPreview.Games == 1, "classic Framework reads real long C++ path");
+            longStore.Run(CancellationToken.None, wire => {
+                var envelope = NnmDatabase.Serializer().DeserializeObject(wire) as Row;
+                var records = NnmDatabase.ArrayOf(envelope, "records").Cast<Row>().Select(record =>
+                    new Dictionary<string,object> { { "record_id", record["record_id"] }, { "digest", record["digest"] }, { "status", "accepted" } }).ToArray();
+                var response = new Dictionary<string,object> {
+                    { "intake_schema", 1 }, { "dataset", envelope["dataset"] }, { "batch_id", envelope["batch_id"] },
+                    { "digest", envelope["digest"] }, { "receipt_id", Guid.NewGuid().ToString("N") }, { "status", "received" }, { "records", records } };
+                return new CommunityResponse { Code = 202, Body = NnmDatabase.Serializer().Serialize(response) };
+            });
+            Check(longStore.Preview().Received == 1 && longStore.Preview().State == "received", "classic Framework durable receipt at >260-character root");
             var history = Path.Combine(args[0], "history-fixture");
             var learned = Path.Combine(history, "Learned");
             Directory.CreateDirectory(learned);
@@ -62,6 +76,8 @@ namespace NexusSetup
             Check(historicalStore.PersistHistorical(logical) && historicalStore.PersistHistorical(logical) &&
                 historicalStore.Preview().Records == 1 && !historicalStore.Preview().Configured,
                 "NNM historical projection uses stable shared identity and explicit offline policy");
+            Check(longStore.PersistHistorical(logical) && longStore.Freeze() && longStore.Preview().Pending == 1,
+                "classic Framework can persist and freeze historical record at long path");
             return 0;
         }
     }

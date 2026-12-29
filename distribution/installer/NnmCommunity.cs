@@ -4,6 +4,8 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Text.RegularExpressions;
 using System.Threading;
 using Row = System.Collections.Generic.IDictionary<string,object>;
@@ -38,7 +40,9 @@ namespace NexusSetup
         {
             this.offline = offline;
             root = directory == null ? Path.Combine(Environment.GetFolderPath(
-                Environment.SpecialFolder.LocalApplicationData), "NR Nexus", "Database", "Contribution") : Path.GetFullPath(directory);
+                Environment.SpecialFolder.LocalApplicationData), "NR Nexus", "Database", "Contribution") :
+                directory.Length < 248 ? Path.GetFullPath(directory) : directory.Replace('/', '\\').TrimEnd('\\');
+            LongName(root);
         }
 
         internal void SynchronizeHistory(NnmDatabase catalog)
@@ -69,25 +73,159 @@ namespace NexusSetup
             return NnmDatabase.ParseObject(bytes, bytes.Length).Obj("data");
         }
 
+        // The classic .NET Framework manager may still apply MAX_PATH. Use
+        // extended local names for long contribution IO, without global switches.
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        static extern uint GetFileAttributesW(string path);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool CreateDirectoryW(string path, IntPtr security);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        static extern SafeFileHandle CreateFileW(string path, uint access, uint sharing, IntPtr security, uint disposition,
+                                                uint flags, IntPtr template);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool MoveFileExW(string existing, string replacement, uint flags);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool DeleteFileW(string path);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct FindData
+        {
+            internal uint Attributes, CreatedLow, CreatedHigh, AccessedLow, AccessedHigh, WrittenLow, WrittenHigh;
+            internal uint SizeHigh, SizeLow, Reserved0, Reserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] internal string Name;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] internal string Alternate;
+        }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        static extern IntPtr FindFirstFileW(string pattern, out FindData data);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool FindNextFileW(IntPtr find, out FindData data);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool FindClose(IntPtr find);
+
+        static string LongName(string path)
+        {
+            string name = path.Replace('/', '\\');
+            Require(name.Length >= 3 && Char.IsLetter(name[0]) && name[1] == ':' && name[2] == '\\');
+            foreach (string component in name.Substring(3).Split('\\')) {
+                if (String.IsNullOrEmpty(component)) continue;
+                Require(component != "." && component != ".." && !component.EndsWith(".") && !component.EndsWith(" ") &&
+                    component.IndexOfAny(Path.GetInvalidFileNameChars()) < 0);
+            }
+            return @"\\?\" + name;
+        }
+
+        static string Parent(string path)
+        {
+            int slash = path.LastIndexOfAny(new[] { '\\', '/' });
+            Require(slash >= 2);
+            return slash == 2 ? path.Substring(0, 3) : path.Substring(0, slash);
+        }
+
+        static bool Exists(string path)
+        {
+            uint attributes = GetFileAttributesW(LongName(path));
+            if (attributes != UInt32.MaxValue) return true;
+            int error = Marshal.GetLastWin32Error();
+            if (error == 2 || error == 3) return false;
+            throw new IOException("Contribution path is unavailable.", error);
+        }
+
+        static void EnsureDirectory(string path)
+        {
+            if (path.Length < 248) {
+                Directory.CreateDirectory(path);
+                return;
+            }
+            if (!Exists(path)) {
+                EnsureDirectory(Parent(path));
+                if (!CreateDirectoryW(LongName(path), IntPtr.Zero) && Marshal.GetLastWin32Error() != 183)
+                    throw new IOException("Contribution directory creation failed.", Marshal.GetLastWin32Error());
+            }
+            uint attributes = GetFileAttributesW(LongName(path));
+            Require(attributes != UInt32.MaxValue && (attributes & 16) != 0 && (attributes & 1024) == 0);
+        }
+
+        static FileStream OpenLong(string path, uint access, uint sharing, uint disposition, FileAccess streamAccess)
+        {
+            var handle = CreateFileW(LongName(path), access, sharing, IntPtr.Zero, disposition, 128, IntPtr.Zero);
+            if (handle.IsInvalid) {
+                int error = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                throw new IOException("Contribution file open failed.", error);
+            }
+            return new FileStream(handle, streamAccess);
+        }
+
+        static IEnumerable<string> FilesAt(string path)
+        {
+            if (!Exists(path)) return Enumerable.Empty<string>();
+            if (path.Length < 248) return Directory.GetFiles(path, "*.json").OrderBy(s => s, StringComparer.Ordinal);
+            FindData data;
+            IntPtr handle = FindFirstFileW(LongName(path) + "\\*.json", out data);
+            if (handle == new IntPtr(-1)) {
+                int error = Marshal.GetLastWin32Error();
+                if (error == 2) return Enumerable.Empty<string>();
+                throw new IOException("Contribution enumeration failed.", error);
+            }
+            var files = new List<string>();
+            try {
+                do {
+                    if ((data.Attributes & 16) == 0 && data.Name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                        files.Add(Path.Combine(path, data.Name));
+                } while (FindNextFileW(handle, out data));
+                Require(Marshal.GetLastWin32Error() == 18);
+            } finally { FindClose(handle); }
+            return files.OrderBy(s => s, StringComparer.Ordinal);
+        }
+
         static Row Read(string path, int limit = Int32.MaxValue)
         {
-            if (!File.Exists(path)) return null;
-            using (var input = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            if (!Exists(path)) return null;
+            using (var input = path.Length < 248 ? File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete) :
+                OpenLong(path, 0x80000000u, 5, 3, FileAccess.Read))
                 return Parse(NnmDatabase.Utf8.GetString(NnmDatabaseCache.ReadBounded(input, limit)));
         }
 
         static void Write(string path, Row row)
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
-            NnmDatabaseCache.AtomicWrite(path, NnmDatabase.Utf8.GetBytes(Canonical(row)));
+            var parent = Parent(path);
+            EnsureDirectory(parent);
+            var bytes = NnmDatabase.Utf8.GetBytes(Canonical(row));
+            if (path.Length + 38 < 248) {
+                NnmDatabaseCache.AtomicWrite(path, bytes);
+                return;
+            }
+            var staging = Path.Combine(parent, ".community-" + RandomId() + ".tmp");
+            bool created = false;
+            try {
+                using (var output = OpenLong(staging, 0x40000000u, 0, 1, FileAccess.Write)) {
+                    created = true;
+                    output.Write(bytes, 0, bytes.Length);
+                    output.Flush(true);
+                }
+                if (!MoveFileExW(LongName(staging), LongName(path), 1 | 8))
+                    throw new IOException("Contribution publication failed.", Marshal.GetLastWin32Error());
+                created = false;
+            } finally {
+                if (created) DeleteFileW(LongName(staging));
+            }
         }
 
         IDisposable Lock()
         {
-            Directory.CreateDirectory(root);
+            EnsureDirectory(root);
             var start = System.Diagnostics.Stopwatch.StartNew();
             while (true) {
-                try { return File.Open(Path.Combine(root, "contribution.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+                try {
+                    string path = Path.Combine(root, "contribution.lock");
+                    return path.Length < 248 ? File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) :
+                        OpenLong(path, 0xc0000000u, 0, 4, FileAccess.ReadWrite);
+                }
                 catch (IOException) {
                     if (start.ElapsedMilliseconds > 1000) throw;
                     Thread.Sleep(20);
@@ -116,8 +254,7 @@ namespace NexusSetup
         IEnumerable<string> Files(string directory)
         {
             var path = Path.Combine(root, directory);
-            return Directory.Exists(path) ? Directory.GetFiles(path, "*.json").OrderBy(s => s, StringComparer.Ordinal) :
-                Enumerable.Empty<string>();
+            return FilesAt(path);
         }
 
         static Row Batch(IEnumerable<object> records, string id)
@@ -196,6 +333,18 @@ namespace NexusSetup
             Require(row != null && row.Keys.All(fields.Split(' ').Contains));
         }
 
+        static void PublicRule(Row rule)
+        {
+            Public(rule);
+            NnmDatabase.CheckRule(rule);
+            Require(Items(rule, "sources").Length == 0 && Items(rule, "history").Length == 0);
+            Shape(rule.Obj("match"), "calibrations");
+            foreach (Row field in Items(rule, "fields")) {
+                var confidence = field.Obj("confidence");
+                Require(Convert.ToInt32(confidence["score"]) == 0 && Items(confidence, "evidence_ids").Length == 0);
+            }
+        }
+
         static Row Part(Row record)
         {
             Shape(record, "record_id digest payload");
@@ -224,13 +373,7 @@ namespace NexusSetup
                 case "rule":
                     Shape(data, "index rule");
                     var rule = data.Obj("rule");
-                    NnmDatabase.CheckRule(rule);
-                    Require(Items(rule, "sources").Length == 0 && Items(rule, "history").Length == 0);
-                    Shape(rule.Obj("match"), "calibrations");
-                    foreach (Row field in Items(rule, "fields")) {
-                        var confidence = field.Obj("confidence");
-                        Require(Convert.ToInt32(confidence["score"]) == 0 && Items(confidence, "evidence_ids").Length == 0);
-                    }
+                    PublicRule(rule);
                     break;
                 case "calibrations":
                     Shape(data, "index offset events");
@@ -301,6 +444,27 @@ namespace NexusSetup
                 original["report_id"] = original["date"] = null;
                 Require(original.Obj("results").Values.Cast<Row>().All(r => r.Str("status") == "unknown") &&
                     Items(logical, "observations").Length == 0);
+                var safeRules = new List<object>();
+                int omitted = 0;
+                foreach (Row rule in Items(logical, "rules")) {
+                    try {
+                        var match = rule.Obj("match");
+                        if (match.ContainsKey("calibrations")) {
+                            var safeEvents = new List<object>();
+                            foreach (Row item in Items(match, "calibrations")) {
+                                try {
+                                    Public(item);
+                                    Shape(item, "event_id digest field outcome");
+                                    safeEvents.Add(item);
+                                } catch (Exception) { ++omitted; }
+                            }
+                            match["calibrations"] = safeEvents.ToArray();
+                        }
+                        PublicRule(rule);
+                        safeRules.Add(rule);
+                    } catch (Exception) { ++omitted; }
+                }
+                logical["rules"] = safeRules.ToArray();
                 var semantic = Hash(Canonical(logical));
                 var scope = Hash(Canonical(new object[] { original["game_id"], original["game_build"] }));
                 var indexPath = Path.Combine(root, "event-index", scope + ".json");
@@ -327,7 +491,7 @@ namespace NexusSetup
                         return facts.Contains(eventKey);
                     };
                     string key = semantic;
-                    for (int recovery = 0; File.Exists(Path.Combine(root, "observations", key + ".json")); ++recovery) {
+                    for (int recovery = 0; Exists(Path.Combine(root, "observations", key + ".json")); ++recovery) {
                         HashSet<string> current;
                         if (CompleteSnapshot(key, out current) && required.All(e => current.Contains(e) || preserved(e))) return true;
                         key = Hash(semantic + "|recovery|" + recovery.ToString(CultureInfo.InvariantCulture));
@@ -382,8 +546,8 @@ namespace NexusSetup
                     }
                     var file = Path.Combine(root, "observations", key + ".json");
                     using (Lock()) {
-                        if (File.Exists(file) || !NnmDatabase.Same(EventIndex(indexPath), prior)) continue;
-                        Write(file, Obj("schema", 1, "parts", ids.ToArray()));
+                        if (Exists(file) || !NnmDatabase.Same(EventIndex(indexPath), prior)) continue;
+                        Write(file, Obj("schema", 1, "parts", ids.ToArray(), "omitted", omitted));
                         if (!NnmDatabase.Same(updated, prior)) {
                             try { Write(indexPath, updated); } catch (Exception) { }
                         }
@@ -405,6 +569,7 @@ namespace NexusSetup
                 try {
                     var snapshot = Read(file);
                     Require(Convert.ToInt32(snapshot["schema"]) == 1);
+                    if (preview != null && snapshot.ContainsKey("omitted")) preview.Invalid += Convert.ToInt32(snapshot["omitted"]);
                     Row summary = null;
                     var selected = new List<string>();
                     int rules = 0, calibrations = 0, expectedIndex = 0;
@@ -471,10 +636,10 @@ namespace NexusSetup
                         preview.Unassociated = unmatchedFallback.Value;
                     } else {
                     int unmatched = 0;
-                    var database = Path.GetDirectoryName(root);
+                    var database = Parent(root);
                     var learned = Path.Combine(database, "Learned");
-                    if (Directory.Exists(learned)) {
-                        foreach (var path in Directory.EnumerateFiles(learned, "*.json")) {
+                    if (Exists(learned)) {
+                        foreach (var path in FilesAt(learned)) {
                             var key = Path.GetFileNameWithoutExtension(path);
                             if (!Hex(key, 64)) continue;
                             try {
