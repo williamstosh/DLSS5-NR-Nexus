@@ -16,6 +16,7 @@
 #include <type_traits>
 
 #include "../version.h"
+#include "../temporal/scene_layer_rule.hpp"
 #include "capture.hpp"
 #include "fullscreen_mode.hpp"
 #include "memory.hpp"
@@ -366,6 +367,29 @@ struct SharedSession {
 static_assert(offsetof(SharedSession, base) == 0 && offsetof(SharedSession, magic) == sizeof(Session));
 static_assert(std::is_standard_layout_v<SharedSession> && std::is_trivially_copyable_v<SharedSession>);
 static_assert(sizeof(SceneSupplement) == 72 && sizeof(MotionFeedback) == 48);
+
+// Keep both earlier mappings and their slot strides intact. These facts
+// travel under the very same mailbox claim as the resources they describe.
+struct SceneLayout {
+  uint64_t motion_layout = 0, other_motion_layout = 0;
+  scene_feed::layer_rule::Sample layer;
+  // A decoder supplied by the database can keep its live texture
+  // selected, but must not count as new proof of its binding.
+  uint64_t direct_motion = 0;
+};
+
+struct LayoutSession {
+  SharedSession shared;
+  static constexpr uint32_t LAYOUTS = 0x314c534e;  // NSL1
+  uint32_t magic = LAYOUTS, stride = sizeof(SceneLayout);
+  std::array<SceneLayout, SLOT_COUNT> layouts{};
+  bool Extended() const noexcept {
+    return shared.Extended() && magic == LAYOUTS && stride == sizeof(SceneLayout);
+  }
+};
+static_assert(offsetof(LayoutSession, shared) == 0 && offsetof(LayoutSession, magic) == sizeof(SharedSession));
+static_assert(sizeof(SceneLayout) == 72 && std::is_standard_layout_v<LayoutSession>
+              && std::is_trivially_copyable_v<LayoutSession>);
 
 // Carrier-local, one per Session. A posted image may still be waiting on
 // its fence when the next request starts. A relay may even post it later.

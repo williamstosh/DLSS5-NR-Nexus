@@ -80,7 +80,8 @@ foreach ($arch in 'x86','x64') {
             if ($carrier) { $link += @('/SUBSYSTEM:WINDOWS','dwmapi.lib') }
             else {
                 $link += @('/DLL','gdi32.lib','opengl32.lib','d3d11.lib','d3dcompiler.lib','dxguid.lib','delayimp.lib',
-                           '/DELAYLOAD:opengl32.dll','/DELAYLOAD:d3d11.dll','/DELAYLOAD:d3d12.dll','/DELAYLOAD:dxgi.dll')
+                           '/DELAYLOAD:opengl32.dll','/DELAYLOAD:d3d11.dll','/DELAYLOAD:d3d12.dll','/DELAYLOAD:dxgi.dll',
+                           '/DELAYLOAD:winhttp.dll')
             }
             if (!$carrier) {
                 # The core build embeds the same managed URP target for both widths.

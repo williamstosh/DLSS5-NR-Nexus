@@ -23,6 +23,7 @@
 
 #define NR_NEXUS_CARRIER_HOST 1
 #include "../temporal/presentmon_writer.hpp"
+#include "../temporal/scene_rule.hpp"
 #include "carrier_latency.hpp"
 #include "color.hpp"
 #include "depth_delivery.hpp"
@@ -39,6 +40,13 @@
 #endif
 
 #pragma comment(lib, "advapi32.lib")
+
+// The add-on publishes only after it has loaded the source game's catalog.
+// The executable holds the add-on reference for the lifetime of the session.
+extern "C" __declspec(dllexport) void WINAPI NexusBindCarrierSceneRulesV1(
+    renodx::addons::dlss5::scene_feed::database::Exchange method) noexcept {
+  renodx::addons::dlss5::scene_feed::database::BindHost(method);
+}
 
 namespace {
 using namespace renodx::addons::dlss5::bridge;
@@ -165,6 +173,7 @@ struct Import {
   uint64_t retired = 0;
   uint64_t last_value = 0;
   MotionFeedback feedback;
+  uint64_t direct_motion = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   FenceObservation fence_observation;
 #endif
@@ -238,7 +247,7 @@ struct OutputLifetime {
   ~OutputLifetime() { Close(); }
 };
 
-int Run(Session* session, SceneSlot* extension) {
+int Run(Session* session, SceneSlot* extension, SceneLayout* layouts) {
   const auto route = session->route;
   auto fail = [&](Status status, HRESULT hr) {
     session->Report(status, hr);
@@ -395,6 +404,7 @@ int Run(Session* session, SceneSlot* extension) {
   }
   namespace feed = renodx::addons::dlss5::scene_feed;
   const auto release_addon = [](HMODULE module) noexcept {
+    NexusBindCarrierSceneRulesV1(nullptr);
     feed::exchange_motion_reading = nullptr;
     FreeLibrary(module);
   };
@@ -473,8 +483,10 @@ int Run(Session* session, SceneSlot* extension) {
     auto& box = session->slots[index];
     if (extension) {
       const auto feedback = std::exchange(slot.feedback, MotionFeedback{});
+      const auto direct_motion = std::exchange(slot.direct_motion, 0);
       if (feedback.sequence > scene_requests.retired_through && session->RequestedScene()) {
         extension[index].feedback = feedback;
+        if (layouts) layouts[index].direct_motion = direct_motion;
       }
     }
     box.Publish(Owner::FREE);
@@ -765,7 +777,8 @@ int Run(Session* session, SceneSlot* extension) {
 
     // Keep the submitted color, input timing and HDR metadata, including
     // during reactivation. Only filter our local copy of the optional fields.
-    SceneDeliverySample packet{};
+    SceneLayerDelivery delivery{};
+    auto& packet = delivery.sample;
     auto& extra = packet.delivery;
     auto& scene = extra.scene;
     auto& view = scene.depth;
@@ -773,6 +786,8 @@ int Run(Session* session, SceneSlot* extension) {
     const bool source_scene = transfer && !redraw && !editing && session->RequestedScene();
     const auto other = source_scene && extension && frame.sequence > scene_requests.retired_through
         ? extension[selected].other : SceneSample{};
+    const auto layout = (source_scene && layouts && frame.sequence > scene_requests.retired_through
+        ? layouts[selected] : SceneLayout{});
     auto& facts = packet.facts;
     facts = other.facts;
     facts.depth_flipped = false;
@@ -854,6 +869,7 @@ int Run(Session* session, SceneSlot* extension) {
       };
       auto* vectors = open_motion(raw, input.depth.motion, motion_plans);
       auto* alternate = open_motion(other.motion, input.depth.other_motion, other_motion_plans);
+      auto motion_layout = layout.motion_layout;
 #if defined(NR_NEXUS_DEV_CONTROL)
       copy.scene_sample.motion_loaded = vectors != nullptr;
       copy.scene_sample.other_motion_loaded = alternate != nullptr;
@@ -861,7 +877,11 @@ int Run(Session* session, SceneSlot* extension) {
       if (!vectors && alternate) {
         raw = other.motion;
         vectors = alternate;
+        motion_layout = layout.other_motion_layout;
       } else if (alternate) {
+        if (motion_layout == layout.other_motion_layout) {
+          motion_layout = 0;
+        }
         choices.motion = {.resource = alternate, .key = other.motion.key, .format = other.motion.format,
                           .width = other.motion.width, .height = other.motion.height};
       }
@@ -879,7 +899,8 @@ int Run(Session* session, SceneSlot* extension) {
       audit.SetReadingLayout({.route = renodx::addons::dlss5::scene_feed::ReadingLayout::Route::CARRIER,
                               .depth = choices.depth.format,
                               .same_grid = choices.depth.resource && choices.depth.width == raw.width
-                                        && choices.depth.height == raw.height});
+                                        && choices.depth.height == raw.height,
+                              .source_layout = motion_layout});
       decoded = audit.Record(device.Get(), copy.list.Get(), input.texture.Get(), vectors, vectors ? raw.key : 0,
                              frame.sequence, reference, selected, completed, output.submitted + 1,
                              vectors ? raw.width : route.width, vectors ? raw.height : route.height,
@@ -891,7 +912,7 @@ int Run(Session* session, SceneSlot* extension) {
       if (facts.depth_flipped && scene.fields.jitter_known == 1 && !facts.jitter_declared) {
         scene.fields.jitter_v = -scene.fields.jitter_v;
       }
-      if (extension) audit.TakeFeedback(input.feedback);
+      if (extension) audit.TakeFeedback(input.feedback, &input.direct_motion);
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (queries) {
@@ -966,6 +987,7 @@ int Run(Session* session, SceneSlot* extension) {
             && input.depth.Open(device.Get(), route, ColorPlane{handle, route.format}, input.depth.hudless,
                                 hudless_plan, selected, now, depth_support, depth_report)) {
           extra.hudless = input.depth.hudless.Get();
+          delivery.layer = layout.layer;
         }
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -982,7 +1004,7 @@ int Run(Session* session, SceneSlot* extension) {
       copy.scene_sample.hudless = extra.hudless != nullptr;
 #endif
       hr = direct_writer.Submit(addon, chain.Get(), identity, [&] {
-        const DepthScope scope(packet);
+        const DepthScope scope(delivery);
         return present();
       });
       input.depth.guides.Submitted(view);
@@ -1048,12 +1070,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
   if (!value || value > UINT32_MAX || !end || *end) return ERROR_BAD_ARGUMENTS;
   OwnedHandle mapping(Inherited(value));
   constexpr DWORD access = FILE_MAP_READ | FILE_MAP_WRITE;
-  auto* mapped = static_cast<SharedSession*>(MapViewOfFile(mapping.get(), access, 0, 0, sizeof(SharedSession)));
+  auto* extended = static_cast<LayoutSession*>(MapViewOfFile(mapping.get(), access, 0, 0, sizeof(LayoutSession)));
+  auto* mapped = (extended ? &extended->shared
+      : static_cast<SharedSession*>(MapViewOfFile(mapping.get(), access, 0, 0, sizeof(SharedSession))));
   MappedSession session(mapped ? &mapped->base
       : static_cast<Session*>(MapViewOfFile(mapping.get(), access, 0, 0, sizeof(Session))));
   if (!session) return ERROR_INVALID_HANDLE;
   try {
-    return Run(session.get(), mapped && mapped->Extended() ? mapped->extra.data() : nullptr);
+    return Run(session.get(), mapped && mapped->Extended() ? mapped->extra.data() : nullptr,
+               extended && extended->Extended() ? extended->layouts.data() : nullptr);
   } catch (...) {
     session->Report(Status::OUTPUT_FAILED, E_FAIL);
     return ERROR_UNHANDLED_EXCEPTION;

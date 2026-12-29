@@ -862,6 +862,8 @@ class VulkanSource {
     const auto& z = entry.depth.source;
     const auto& second_z = entry.other_depth.source;
     const auto& second_m = entry.other_motion.source;
+    const auto motion_layout = entry.motion.source.motion_layout;
+    const auto other_motion_layout = second_m.motion_layout;
     facts.depth_key = z.key;
     facts.reversed_known = z.reversed_known;
     facts.reference = pending_reference_;
@@ -889,6 +891,13 @@ class VulkanSource {
     }) {
       if (generation || motion_key || facts.other_depth_key || facts.other_motion_key
           || facts.jitter_known || facts.jitter_mixed) {
+        if constexpr (requires {
+          sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height,
+                          motion_key, camera, raster, facts, motion_layout, other_motion_layout);
+        }) {
+          return sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height,
+                                 motion_key, camera, raster, facts, motion_layout, other_motion_layout);
+        }
         return sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height,
                                motion_key, camera, raster, facts);
       }

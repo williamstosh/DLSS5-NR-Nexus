@@ -245,6 +245,46 @@ void PixelPhase() {
   Check(!observer.Finish(&pass).jitter_known, "old pass receipt supplied today's phase");
 }
 
+void DirectedPhase() {
+  namespace db = legacy::database;
+  static uint64_t selected = 0;
+  static uint32_t jitter_requests = 0, region_requests = 0;
+  db::exchange.store(+[](uint32_t, const db::Key* key, db::Evidence evidence,
+                         const db::Recipe*, db::Reading* result) noexcept {
+    if (evidence != db::Evidence::LOOKUP || key->api != db::Api::DX9EX || key->route != db::Route::PROCESS) return;
+    if (key->field == db::Field::DIMENSIONS) ++region_requests;
+    if (key->field != db::Field::JITTER) return;
+    ++jitter_requests;
+    if (!selected) selected = key->layout;
+    if (selected == key->layout) {
+      result->recipe.Set("pixels");
+      result->recipe.words = {0, 12, 8};
+      result->recipe.count = 3;
+      result->state = db::State::CONFIRMED;
+    }
+  });
+  legacy::CameraObserver observer;
+  std::array<float, 64> constants{};
+  constants[12] = .25f;
+  constants[13] = -.375f;
+  for (uint64_t frame = 1; frame <= 3; ++frame) {
+    observer.Begin(api::device_api::d3d9, 1, frame, WIDTH, HEIGHT, {.temporal = true, .source_api = db::Api::DX9EX});
+    observer.Constants(nullptr, api::shader_stage::pixel, {}, 5, 0, 64, constants.data());
+    legacy::Pass pass{.color = COLOR, .pipeline = 123, .layout = 46, .order = 10, .temporal = true};
+    if (frame > 1) {
+      pass.color.width = 1280;
+      pass.color.height = 720;
+    }
+    const auto sample = observer.Temporal({}, pass);
+    Check(sample.jitter_known && std::abs(sample.jitter[0] * pass.color.width - .25f) < 1.e-6f
+        && std::abs(sample.jitter[1] * pass.color.height + .375f) < 1.e-6f, "direct phase used stale dimensions");
+    ++pass.order;
+    Check(!observer.Temporal({}, pass).jitter_known, "another temporal pass inherited a confirmed phase");
+  }
+  Check(selected && jitter_requests == 2 && region_requests == 2, "legacy lookup was not per binding layout");
+  db::exchange.store(nullptr);
+}
+
 }  // namespace
 
 int main() try {
@@ -254,6 +294,7 @@ int main() try {
   BufferUploads();
   GlUniforms();
   PixelPhase();
+  DirectedPhase();
   std::puts("PASS scene-legacy-camera CPU");
   return 0;
 } catch (const std::exception& error) {

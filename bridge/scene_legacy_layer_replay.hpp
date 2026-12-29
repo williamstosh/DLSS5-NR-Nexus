@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <optional>
 
+#include "../temporal/scene_layer_rule.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/layer_policy.h"
 #include "gl_api.hpp"
 #include "scene_legacy_draw.hpp"
@@ -23,6 +24,8 @@
 
 namespace renodx::addons::dlss5::bridge::legacy::layer_capture {
 namespace layers = ::scene_feed::layers;
+namespace rules = scene_feed::layer_rule;
+namespace db = scene_feed::database;
 using Microsoft::WRL::ComPtr;
 
 struct Picture {
@@ -30,6 +33,7 @@ struct Picture {
   std::array<uint32_t, 4> slots{};
   uint32_t count = 0;
   bool several = false;
+  rules::Input binding;
 };
 
 inline bool ClippedGl(const Surface& target) noexcept {
@@ -46,12 +50,20 @@ inline Picture PictureRead(const Draw& draw, uint32_t width, uint32_t height) no
   std::array<layers::Read, 16> reads{};
   std::array<const Surface*, 16> inputs{};
   uint32_t count = 0;
+  rules::Input binding;
+  if (db::Ready()) binding.layout = db::Layout({draw.indexed, draw.vertices, draw.color_mask, draw.blend});
   for (const auto& read : draw.reads) {
     if (!read || !read.id || read.depth) continue;
     const auto format = Dxgi(api::format_to_default_typed(read.format));
     if (layers::Storage(format) == DXGI_FORMAT_UNKNOWN && format != DXGI_FORMAT_B8G8R8X8_UNORM
         && format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB && format != DXGI_FORMAT_R11G11B10_FLOAT
         && format != DXGI_FORMAT_R32G32B32A32_FLOAT && format != DXGI_FORMAT_R9G9B9E5_SHAREDEXP) continue;
+    if (binding.layout) {
+      binding.layout = db::Layout({binding.layout, read.Layout(), read.slot, static_cast<uint32_t>(format),
+                                   read.subresource, read.samples, read.width == width, read.height == height,
+                                   layers::LargePart(read.width, read.height, width, height),
+                                   layers::LargePart(read.width, read.height, width, height, 75)});
+    }
     bool found = false;
     for (uint32_t i = 0; i < count; ++i) {
       found |= inputs[i]->id == read.id;
@@ -62,9 +74,15 @@ inline Picture PictureRead(const Draw& draw, uint32_t width, uint32_t height) no
     reads[count] = {count + 1, read.width, read.height, format};
     ++count;
   }
-  const int selected = layers::Picture(reads.data(), count, width, height);
+  if (binding.layout && count) {
+    binding.format = static_cast<uint32_t>(reads[0].format);
+    binding.layout = db::Layout({binding.layout, count});
+  }
+  const auto hint = rules::Preferred(binding, count, db::Field::LAYERS, db::Route::BRIDGE);
+  const int selected = hint.direct ? static_cast<int>(hint.index) : layers::Picture(reads.data(), count, width, height);
   if (selected < 0) return {.several = selected == layers::kSeveralPictures};
-  Picture picture{.source = inputs[selected]};
+  binding.index = static_cast<uint32_t>(selected);
+  Picture picture{.source = inputs[selected], .binding = binding};
   for (const auto& read : draw.reads) {
     if (read.id != picture.source->id) continue;
     if (picture.count == picture.slots.size()) return {.several = true};

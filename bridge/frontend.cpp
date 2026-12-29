@@ -43,10 +43,16 @@
 #include "vulkan.hpp"
 #include "depth_source_vk.hpp"
 #include "wgl_presentation.hpp"
+#include "../scene_database.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include <utils/path.hpp>
+#endif
 
 namespace {
 namespace bridge = renodx::addons::dlss5::bridge;
 namespace engine = renodx::addons::dlss5::scene_feed::engine;
+namespace rules = renodx::addons::dlss5::scene_feed::database;
+HMODULE rule_owner = nullptr;
 namespace api = reshade::api;
 using Event = reshade::addon_event;
 using Level = reshade::log::level;
@@ -178,6 +184,7 @@ void Discard11(api::command_queue* queue, ID3D11Resource* resource, ID3D11View* 
 
 void InitDevice(api::device* device) {
   if (!device) return;
+  rules::device_api.store(rules::SourceApi(static_cast<uint32_t>(device->get_api())));
   if (bridge::legacy::Supported(device->get_api()) && !legacy_installed.exchange(true)) {
     bridge::legacy::Events(true);
     return;
@@ -188,6 +195,7 @@ void InitDevice(api::device* device) {
   }
   if (device->get_api() == api::device_api::d3d12) return bridge::depth12::InitDevice(device);
   if (device->get_api() != api::device_api::vulkan) return;
+  if (rules::Ready()) bridge::vulkan_wsi::BindSceneRules(rule_owner, true);
   try {
     std::unique_lock gate(registry);
     if (!accepting || std::find(active_devices.begin(), active_devices.end(), device) != active_devices.end()) return;
@@ -610,7 +618,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               const bool shared = path == bridge::Dx9Source::Path::SHARED || path == bridge::Dx9Source::Path::ON12;
               sink.BeginFrame(window, source_api, color, metadata, shared, qpc,
                               shared || path == bridge::Dx9Source::Path::READBACK);
-              sink.NothingOver(legacy_frame.nothing_over);
+              sink.NothingOver(legacy_frame.nothing_over, legacy_frame.layer_rule);
               ticket = sink.GetDepthTicket(qpc);
               if (!ticket.sequence) {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -715,7 +723,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
             [&](bridge::Dx10Source::Route path, int64_t qpc) {
               const bool scene = path != bridge::Dx10Source::Route::NONE;
               sink.BeginFrame(window, source_api, color, metadata, scene, qpc, scene);
-              sink.NothingOver(legacy_frame.nothing_over);
+              sink.NothingOver(legacy_frame.nothing_over, legacy_frame.layer_rule);
             },
             [&](ID3D11DeviceContext* immediate, ID3D11Texture2D* image, const bridge::legacy::Relay11& staged) {
               auto relay = staged;
@@ -789,7 +797,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
             sink.RequestedCamera(), output->relearn_camera,
             {candidate.texture.Get(), sink.RequestedCamera() ? &candidate.camera : nullptr,
              &candidate.sample, output->relearn_camera}, sink.RequestedHudless());
-        sink.NothingOver(scene_interval.nothing_over);
+        sink.NothingOver(scene_interval.nothing_over, scene_interval.layer_rule);
         output->relearn_camera = false;
         accepted = submit_current(immediate, displayed, candidate, source_depth_dx11, fields ? &*fields : nullptr);
         if (!accepted) output->camera11 = {};
@@ -831,14 +839,14 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                                                        page ? page->route.generation : 0, sink.RequestedCamera(),
                                                        sink.RequestedMotion(), sink.RequestedHudless(),
                                                        sink.RequestedHudlessRedraw());
-        sink.NothingOver(candidate.nothing_over);
+        sink.NothingOver(candidate.nothing_over, candidate.layer_rule);
         accepted = sink.Submit12(reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native())),
             reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(buffer.handle)), D3D12_RESOURCE_STATE_PRESENT, 0,
             [&](bridge::Channel& channel, bridge::ScenePlaneExports& planes, auto& velocities, ID3D12Device* device,
                 ID3D12GraphicsCommandList* list, uint32_t slot, bridge::DepthDemand demand,
                 bridge::MotionCandidate& motion, bridge::SceneFrame& scene, bridge::ScenePlaneExports& layers,
                 uint64_t& before_ui, bridge::ScenePlaneExports& other_planes, auto& other_velocities,
-                bridge::SceneSample& other) noexcept -> bridge::DepthFrame {
+                bridge::SceneSample& other, bridge::SceneLayout* layout) noexcept -> bridge::DepthFrame {
               auto& writer = channel.depth12;
               if (writer) writer->Release(slot, demand == bridge::DepthDemand::NONE);
               if (!sink.RequestedScene()) return {};
@@ -898,6 +906,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                   motion = writer->RecordMotion(channel, velocities[plane], device, list, slot, candidate.motion.Get(),
                       candidate.motion_state, candidate.motion_format, candidate.motion_width, candidate.motion_height,
                       candidate.motion_key, facts.reference, {.x = candidate.motion_x, .y = candidate.motion_y});
+                  layout->motion_layout = candidate.motion_layout;
                 }
                 const auto& spare = candidate.other_motion;
                 const auto index = bridge::MotionFormatIndex(spare.format);
@@ -908,11 +917,14 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                       device, list, slot, spare.texture.Get(), spare.state, spare.format, spare.width, spare.height,
                       spare.key, facts.reference, {.x = spare.x, .y = spare.y, .secondary = secondary});
                   if (secondary && sent.texture) {
+                    layout->other_motion_layout = candidate.other_motion_layout;
                     facts.other_motion_key = sent.key;
                     facts.other_width = sent.width;
                     facts.other_height = sent.height;
                     facts.other_motion_format = sent.format;
                     facts.other_reference = sent.reference;
+                  } else if (sent.texture) {
+                    layout->motion_layout = candidate.other_motion_layout;
                   }
                 }
               }
@@ -980,7 +992,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
             [&](bridge::GlSource::Route path, bool can_export_depth, int64_t qpc) {
               sink.BeginFrame(window, source_api, color, metadata, can_export_depth, qpc,
                               path != bridge::GlSource::Route::NONE);
-              sink.NothingOver(legacy_frame.nothing_over);
+              sink.NothingOver(legacy_frame.nothing_over, legacy_frame.layer_rule);
             }, legacy_frame);
 #if defined(NR_NEXUS_DEV_CONTROL)
         const auto tick = GetTickCount64();
@@ -1192,6 +1204,14 @@ UINT SourceOption(const char* key, Parser parse) {
 extern "C" __declspec(dllexport) constexpr const char* NAME = NR_NEXUS_ADDON_NAME " Bridge";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = NR_NEXUS_DESCRIPTION;
 
+extern "C" __declspec(dllexport) void WINAPI NexusSceneRulesV1(
+    uint32_t size, const rules::Key* key, rules::Evidence evidence, const rules::Recipe* recipe, rules::Reading* result) noexcept {
+  rules::host::Dispatch(size, key, evidence, recipe, result);
+}
+#if !defined(_WIN64)
+#pragma comment(linker, "/EXPORT:NexusSceneRulesV1=_NexusSceneRulesV1@20")
+#endif
+
 extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE host) {
   if (!reshade::register_addon(module, host)) return false;
   // A draining carrier thread may still retain the module on a later load.
@@ -1235,6 +1255,15 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE host) {
   reshade::register_event<Event::create_device>(CreateDevice);
   if (enabled) {
     depth_host = host;
+    rule_owner = module;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    renodx::addons::dlss5::dev_artifact_scope::Initialize(module);
+    bool isolate = false;
+    if (reshade::get_config_value(nullptr, "NR.Nexus.Development", "IsolateProfiles", isolate) && isolate) {
+      renodx::addons::dlss5::dev_artifact_scope::IsolateRedirectedProfiles(renodx::utils::path::GetReShadeBasePath());
+    }
+#endif
+    rules::host::Start(module, rules::Route::BRIDGE, bridge::vulkan_wsi::BindSceneRules, bridge::CarrierDirectory);
     reshade::register_event<Event::destroy_command_queue>(bridge::official_dx11::Detach);
     bool observe10 = false, observe = false, sample = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1268,6 +1297,8 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE host) 
     reshade::unregister_addon(module, host);
     return;
   }
+  rules::host::Stop();
+  rule_owner = nullptr;
   // ReShade unloads after its final manager reference, with event dispatch
   // quiescent. An external host detaching earlier must keep its objects alive
   // through this call. Retire swapchains before their Vulkan device caches.

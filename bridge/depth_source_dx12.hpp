@@ -51,6 +51,7 @@ struct Candidate {
   D3D12_RESOURCE_STATES motion_state = D3D12_RESOURCE_STATE_COMMON;
   DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
   uint64_t motion_key = 0;
+  uint64_t motion_layout = 0, other_motion_layout = 0;
   std::array<float, 2> motion_scale{}, motion_cancellation{};
   bool motion_encoding_known = false;
   uint32_t motion_width = 0, motion_height = 0;
@@ -59,6 +60,7 @@ struct Candidate {
   uint32_t motion_x = 0, motion_y = 0;
   CandidatePlane other_motion, other_depth;
   layers12::Snapshot layer;
+  scene_feed::layer_rule::Sample layer_rule;
   bool nothing_over = false;
 
   explicit operator bool() const { return texture && submission.owns_lock(); }
@@ -131,6 +133,7 @@ inline Candidate SealObserved(std::unique_lock<std::recursive_mutex>& guard, uin
   if (velocity.owner) {
     result.motion = static_cast<ID3D12Resource*>(velocity.owner.get());
     result.motion_key = velocity.key;
+    result.motion_layout = velocity.motion_layout;
     result.motion_width = velocity.width;
     result.motion_height = velocity.height;
     result.motion_format = velocity.format;
@@ -139,6 +142,7 @@ inline Candidate SealObserved(std::unique_lock<std::recursive_mutex>& guard, uin
     result.motion_y = velocity.y;
     const auto& other = fields.motion;
     if (other.owner) {
+      result.other_motion_layout = other.motion_layout;
       result.other_motion = {.texture = static_cast<ID3D12Resource*>(other.owner.get()), .state = other.state,
                              .format = other.format, .width = other.width, .height = other.height,
                              .key = other.key, .x = other.x, .y = other.y};
@@ -237,6 +241,7 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
   auto result = SealObserved(guard, displayed);
   if (layers12::observing.exchange(false, std::memory_order_acq_rel) && window.hudless) {
     result.layer = layers12::stream.Take(displayed, result.nothing_over);
+    if (result.layer) result.layer_rule = layers12::stream.rule;
     if (result.layer && !result.submission.owns_lock()) result.submission = std::move(guard);
   } else if (layers12::stream.sources) {
     layers12::Stop();
@@ -251,11 +256,15 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
   if (window.motion && match.motion.resource && MotionFormat(match.motion.format)) {
     const auto& plane = match.motion;
     if (result.motion && result.motion.Get() != plane.resource) {
+      result.other_motion_layout = result.motion_layout;
       result.other_motion = {.texture = result.motion, .state = result.motion_state,
                              .format = result.motion_format, .width = result.motion_width, .height = result.motion_height,
                              .key = result.motion_key, .x = result.motion_x, .y = result.motion_y};
     }
     const bool same_motion = result.motion.Get() == plane.resource;
+    if (!same_motion) {
+      result.motion_layout = 0;
+    }
     result.motion = plane.resource;
     result.motion_state = plane.state;
     result.motion_format = plane.format;

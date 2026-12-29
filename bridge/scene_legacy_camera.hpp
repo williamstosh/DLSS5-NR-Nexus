@@ -47,15 +47,18 @@ class CameraObserver {
     uint64_t frame = 0, generation = 0, shape = 0, pipeline = 0;
     float jitter_x = 0, jitter_y = 0;
     bool phase = false;
+    uint64_t shader_layout = 0;
+    database::Api api = database::Api::SOURCE;
   };
   struct History {
     ::renodx::addons::dlss5::scene_feed::taa::Sampling<Phase> sampling;
-    uint64_t pipeline = 0, shape = 0, last = 0;
+    uint64_t pipeline = 0, shape = 0, last = 0, shader_layout = 0;
     uint32_t order = 0;
     CameraReading reading;
   };
   struct State {
     api::device_api api_type{};
+    database::Api source_api = database::Api::SOURCE;
     uint64_t generation = 0, sequence = 0;
     uint32_t width = 0, height = 0;
     Offset offset = nullptr;
@@ -142,6 +145,7 @@ class CameraObserver {
     if (!state_) return;
     auto& s = *state_;
     s.api_type = api_type;
+    s.source_api = demand.source_api;
     s.generation = generation;
     s.sequence = sequence;
     s.offset = offset;
@@ -267,17 +271,35 @@ class CameraObserver {
     auto& h = s.Track(pass);
     if (h.last == s.sequence && h.order == pass.order && h.pipeline == pass.pipeline && h.shape == pass.layout) return h.reading;
     std::array<std::span<const float>, 4> values{};
+    // The program is an API handle. Persist the actual effect layout and
+    // constant sources in the same order that Sampling will see them.
+    uint64_t layout = pass.layout;
     uint32_t count = 0;
     if (s.ps.extent && (!s.Gl() || !s.program || s.program == draw.pipeline)) {
       values[count++] = {s.ps.values.data(), s.ps.extent};
+      layout = database::Layout({layout, UINT32_MAX, s.ps.extent});
     }
     for (uint32_t i = 0; i < s.pixel.size() && count < values.size(); ++i) {
-      if (const auto source = s.Pixel(i); !source.empty()) values[count++] = source;
+      if (const auto source = s.Pixel(i); !source.empty()) {
+        values[count++] = source;
+        layout = database::Layout({layout, i, s.pixel[i].offset, source.size()});
+      }
     }
     const auto width = pass.color.width ? pass.color.width : s.width;
     const auto height = pass.color.height ? pass.color.height : s.height;
     if (count && width && height) {
       Phase phase{pass.color, {width, height}, s.sequence, s.generation, pass.layout, pass.pipeline};
+      if (pass.layout && database::Ready()) {
+        // The two existing histories can describe different effects with
+        // identical bindings. Keep their positions separate across runs.
+        h.shader_layout = database::Layout({layout, pass.color.slot, pass.motion.slot, pass.depth.slot,
+                                            pass.history.slot, pass.output.slot, draw.compute});
+        const auto& histories = s.histories;
+        const auto& peer = (&h == &histories.front() ? histories.back() : histories.front());
+        const bool repeated = peer.last == s.sequence && peer.shader_layout == h.shader_layout;
+        phase.shader_layout = database::Layout({h.shader_layout, repeated});
+        phase.api = s.source_api;
+      }
       try {
         h.sampling.Observe(phase, count, [&](size_t i, std::span<float> dst) {
           const auto n = (std::min)(dst.size(), values[i].size());

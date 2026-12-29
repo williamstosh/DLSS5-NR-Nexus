@@ -198,6 +198,7 @@ struct PreEffectsXeFGDx11Attempt {
   uint64_t partial_capture = 0;
   temporal_backend::Dx11PreEffectsLayer layer;
   bool layer_only = false;
+  scene_feed::layer_rule::Sample layer_rule;
 };
 
 inline uintptr_t StandaloneDepthIdentity(uint64_t resource) {
@@ -1023,7 +1024,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         if (captured.producer_fence->GetCompletedValue() < captured.producer_value
             && FAILED(captured.queue->Wait(captured.producer_fence, captured.producer_value))) return;
         layers->images = {};
-        layers->Record(captured.queue, captured.color, {}, request.epoch, request.sequence, request.layer.converted);
+        layers->Record(captured.queue, captured.color, {}, request.epoch, request.sequence,
+                       request.layer.converted, request.layer_rule);
       });
     }
     if (request.layer_only || (!fg_guides && !video_guides)) return;
@@ -1462,6 +1464,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   }
   PreEffectsXeFGDx11Attempt early_xefg;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> before_ui;
+  scene_feed::layer_rule::Sample layer_rule;
   bool nothing_over = false;
   {
     RuntimeLock lock(runtime_mutex);
@@ -1782,6 +1785,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         renodx::utils::directx::NativeFromReShadeProxy(&context);
         const InjectedCommandScope injected;
         before_ui = layers->application11.Take(context, color.handle, &nothing_over);
+        layer_rule = layers->application11.rule;
       });
     }
     stream.temporal_vfg_source = {};
@@ -2060,7 +2064,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             if (stream.scene_observing) {
               const auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,
                   application->region.width, application->region.height, reinterpret_cast<ID3D11Texture2D*>(color.handle));
-              if (!before_ui && stream.discovered_layers) before_ui = proof.before_ui;
+              if (!before_ui && stream.discovered_layers) {
+                before_ui = proof.before_ui;
+                layer_rule = scene_layers::dx11::CameraLayer(before_ui.Get(), proof.layer_layout);
+              }
               scene_width = proof.scene_width;
               scene_height = proof.scene_height;
               stream.scene_render.game_taa = proof.confirmed;
@@ -2846,6 +2853,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                       .epoch = stream.temporal_epoch, .sequence = sequence, .layer_only = true};
       }
       early_xefg.layer.source = before_ui.Get();
+      early_xefg.layer_rule = layer_rule;
       capture_pre_effects = true;
     }
   }
@@ -3334,10 +3342,14 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
       || owner == ordinary_present_attempts.end() || !owner->second.pre_effects_full_color) return;
   layers->images = {};
   bridge::SceneDeliveryEx* extra = nullptr;
+  scene_feed::layer_rule::Sample staged_rule;
   if (carrier) {
     const auto source = bridge::ReadSourceIdentity();
     if (!source || source->editing || source->redraw) return;
-    extra = bridge::CurrentSceneEx({source->generation, source->sequence, source->display_epoch});
+    const bridge::DepthKey key{source->generation, source->sequence, source->display_epoch};
+    auto* tagged = bridge::CurrentSceneLayer(key);
+    extra = tagged ? &tagged->sample.delivery : bridge::CurrentSceneEx(key);
+    if (tagged) staged_rule = tagged->layer;
     if (!extra || !renodx::utils::directx::SameNativeObject(extra->scene.depth.application_color, color)
         || !renodx::utils::directx::SameNativeObject(extra->scene.depth.queue, commands)) return;
     extra->hudless_requested = true;
@@ -3370,8 +3382,9 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
         TraceLoggingUInt32(static_cast<UINT>(layers->origin), "Origin"), TraceLoggingBool(nothing_over, "Quiet"),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(held), "Candidate"),
         TraceLoggingUInt32(held ? copy->image->GetDesc().Format : DXGI_FORMAT_UNKNOWN, "CandidateFormat"),
-        TraceLoggingBool(layer_submitted, "Submitted"), TraceLoggingString(probe ? probe->Reason() : "", "Reason"),
-        TraceLoggingBool(probe && probe->Spread(), "Spread"),
+        TraceLoggingBool(layer_submitted, "Submitted"),
+        TraceLoggingString(probe ? (layers->reused ? "confirmed" : probe->Reason()) : "", "Reason"),
+        TraceLoggingBool(!layers->reused && probe && probe->Spread(), "Spread"),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(layers->images.hudless.texture.Get()), "Handoff"),
         TraceLoggingString(last, "LastWrite"), TraceLoggingString(input, "InputWrite"),
         TraceLoggingString(tracked, "TrackedInputs"), TraceLoggingString(observed.route, "Route"),
@@ -3395,14 +3408,15 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
   }
   queue->flush_immediate_command_list();
   fg::xefg::WithOrdinaryPresentCommit(owner->second.event_access, [&] {
-    if (!layers->Record(commands, color, copy, epoch, sequence, extra ? extra->hudless : nullptr)) return false;
+    const auto route = carrier ? scene_feed::database::Route::BRIDGE : scene_feed::database::Route::PROCESS;
+    if (!layers->Record(commands, color, copy, epoch, sequence, extra ? extra->hudless : nullptr, staged_rule, route)) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     layer_submitted = true;
 #endif
     if (extra) {
       // The detector sees the difference, but only the source knows the
       // final draw and its inputs. Keep the Carrier out of draw discovery.
-      if (extra->hudless && !layers->images.hudless.texture && layers->detector->Spread()) {
+      if (extra->hudless && !layers->reused && !layers->images.hudless.texture && layers->detector->Spread()) {
         extra->layer = bridge::SceneDeliveryEx::REDRAW;
       }
       // Record submitted the read even if it could not signal its tail.

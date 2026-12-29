@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
+#include "capture.hpp"
 #include "scene_feedback.hpp"
 #include "scene_legacy_draw.hpp"
 
@@ -51,6 +53,61 @@ class Graph {
   struct Keys {
     uint64_t motion = 0, depth = 0;
   } primary_, probe_;
+  struct Attachment {
+    uint64_t id, signature;
+    uint32_t slot, format;
+
+    bool Matches(const database::Recipe& recipe) const noexcept {
+      return recipe.count == 4 && recipe.words[0] == slot && recipe.words[1] == format
+          && recipe.words[2] == static_cast<uint32_t>(signature) && recipe.words[3] == (signature >> 32)
+          && !std::memcmp(recipe.value, "attachment", sizeof("attachment"));
+    }
+
+    database::Recipe Recipe() const noexcept {
+      database::Recipe recipe;
+      recipe.Set("attachment");
+      recipe.words = {slot, format, static_cast<uint32_t>(signature), static_cast<uint32_t>(signature >> 32)};
+      recipe.count = 4;
+      return recipe;
+    }
+  };
+  struct Selection {
+    database::Key key;
+    database::Reading reading;
+    uint64_t located = 0, proven = 0;
+    // A recovered mailbox can describe an earlier picture, including its
+    // alternative. Never credit a recycled allocation or the current pick.
+    struct Sent {
+      uint64_t sequence = 0;
+      Attachment main{}, alternate{};
+    };
+    std::array<Sent, 2 * SLOT_COUNT> sent{};
+
+    void Observe(uint64_t sequence, uint64_t accepted, uint64_t rejected = 0, uint64_t other = 0) noexcept {
+      const auto& frame = sent[sequence % sent.size()];
+      if (frame.sequence != sequence) return;
+      for (const auto& item : {frame.main, frame.alternate}) {
+        if (!item.id) continue;
+        if (item.id == accepted) {
+          if (proven != item.signature) {
+            if (reading.Direct() && !item.Matches(reading.recipe)) {
+              // A later visual comparison takes precedence over the stored choice.
+              reading = {};
+            }
+            database::Record(key, item.Recipe(), database::Evidence::PROVEN);
+            proven = item.signature;
+          }
+        } else if (item.id == rejected || item.id == other) {
+          if (proven == item.signature || located == item.signature || item.Matches(reading.recipe)) {
+            database::Record(key, item.Recipe(), database::Evidence::CONTRADICTION);
+            if (proven == item.signature) proven = 0;
+            if (located == item.signature) located = 0;
+            if (item.Matches(reading.recipe)) reading = {};
+          }
+        }
+      }
+    }
+  } motion_selection_, depth_selection_;
   uint32_t width_ = 0, height_ = 0;
   Demand demand_;
 
@@ -74,7 +131,7 @@ class Graph {
     return image && policy::SceneSized(image.width, image.height, width_, height_);
   }
 
-  void Written(Surface image, const Draw& draw, bool made) {
+  void Written(Surface image, const Draw& draw, bool made, uint64_t shape) {
     auto& write = current_[image.id];
     const auto& view = draw.viewport;
     // Keep viewport origin and extent independent of allocation size.
@@ -95,6 +152,7 @@ class Graph {
       if (write.next_direction) write.reversed = std::exchange(write.next_direction, {});
       else if (draw.reversed) write.reversed = draw.reversed;
     }
+    if (shape) image.writer = trace::Mix(shape, image.slot);
     write.image = image;
     write.valid = true;
     write.order = draw.order;
@@ -124,17 +182,20 @@ class Graph {
             demand_.depth ? scene_.Alternative(pool_.data(), count_, false, primary_.depth, sequence_) : 0};
   }
 
-  void Observe(const MotionFeedback& report, uint64_t sequence) noexcept {
+  void Observe(const MotionFeedback& report, uint64_t sequence, uint64_t direct_motion) noexcept {
     // Only the owning mailbox returns a verdict. Age it from the source
     // picture it describes, not from the frame which recovered the slot.
     if (!report.sequence || report.sequence >= sequence) return;
     if (report.accepted_depth && report.sequence > depth_report_) {
       depth_report_ = report.sequence;
+      depth_selection_.Observe(report.sequence, report.accepted_depth);
       scene_.feedback.Depth(report.accepted_depth, report.sequence);
     }
     if (report.sequence <= motion_report_) return;
     if (report.key || report.other_rejected || report.accepted_motion) {
       motion_report_ = report.sequence;
+      const auto measured = report.accepted_motion == direct_motion ? 0 : report.accepted_motion;
+      motion_selection_.Observe(report.sequence, measured, report.key, report.other_rejected);
       for (const auto key : {report.key, report.other_rejected}) {
         if (!key) continue;
         scene_.feedback.Observe(key, false, report.sequence);
@@ -147,14 +208,18 @@ class Graph {
 
  public:
   void Begin(uint64_t sequence, uint32_t width, uint32_t height, Demand demand,
-             const MotionFeedback& report = {}) {
+             const MotionFeedback& report = {}, uint64_t direct_motion = 0) {
     const bool restart = !sequence_ || sequence <= sequence_ || width != width_ || height != height_;
     if (restart || sequence != sequence_ + 1) {
       const auto feedback = scene_.feedback;
       scene_ = {};
       // A skipped color breaks history, not the identity of live allocations.
       if (!restart) scene_.feedback = feedback;
-      else motion_report_ = depth_report_ = sequence ? sequence - 1 : 0;
+      else {
+        motion_report_ = depth_report_ = (sequence ? sequence - 1 : 0);
+        motion_selection_ = {};
+        depth_selection_ = {};
+      }
       primary_ = {};
       count_ = 0;
       turns_ = {};
@@ -163,7 +228,7 @@ class Graph {
       turn_ = 0;
       current_.clear();
     }
-    Observe(report, sequence);
+    Observe(report, sequence, direct_motion);
     previous_.swap(current_);
     current_.clear();
     matches_.clear();
@@ -244,6 +309,7 @@ class Graph {
     write.sampled = 0;
     write.valid = true;
     write.image = dst;
+    if (full && input) write.image.writer = input->image.writer;
     write.draws = full && input ? input->draws : 0;
     write.rank = full && input && input->rank ? policy::VelocityRank(Dxgi(dst.format)) : 0;
     write.made = input && input->made;
@@ -391,8 +457,9 @@ class Graph {
       }
     }
     scene_.trace.Record(step);
-    for (uint32_t i = 0; i < wc; ++i) Written(*output[i], draw, made);
-    if (depth && draw.depth_write) Written(draw.depth, draw, false);
+    const auto shape = (step.clipped ? 0 : step.shape);
+    for (uint32_t i = 0; i < wc; ++i) Written(*output[i], draw, made, shape);
+    if (depth && draw.depth_write) Written(draw.depth, draw, false, shape);
     return candidate;
   }
 
@@ -487,14 +554,83 @@ class Graph {
     };
     if (demand_.depth || demand_.camera || demand_.temporal) select(false, depth, out.depth, out.depth_stable);
     if (demand_.motion || demand_.temporal) select(true, motion, out.motion, out.motion_stable);
+    primary_ = {out.motion.id, out.depth.id};
+    const auto alternate = Alternatives();
+    if (alternate.motion) out.alternate_motion = field(alternate.motion);
+    if (alternate.depth) out.alternate_depth = field(alternate.depth);
+
+    // The displayed walk remains authoritative. Only a competition between
+    // live contributors needs a rule: a single attachment is already direct.
+    const auto resolve = [&](bool vectors, Selection& selection, Surface& image, Probe& extra) {
+      if (!image || !result.Linked(image.id) || !database::Ready()) return;
+      std::array<Attachment, trace::kFrontier> bindings;
+      size_t count = 0;
+      for (uint32_t i = 0; i < result.linkedCount; ++i) {
+        const auto id = result.linked[i];
+        const auto* write = Find(current_, id);
+        if (!write || write->image.depth == vectors || !write->image.writer) continue;
+        const auto& target = write->image;
+        const auto format = static_cast<uint32_t>(target.format);
+        bindings[count++] = {id, target.Layout(), target.slot, format};
+      }
+      if (count < 2) return;
+      std::sort(bindings.begin(), bindings.begin() + count,
+                [](const Attachment& a, const Attachment& b) { return a.signature < b.signature; });
+      // Allocation order and extent can change on every frame. Different
+      // resources written with indistinguishable bindings still need the audit.
+      auto layout = database::Layout({result.shape, result.displayedSlot, count});
+      Attachment main{}, other{};
+      for (size_t i = 0; i < count; ++i) {
+        const auto& item = bindings[i];
+        if (i && bindings[i - 1].signature == item.signature) return;
+        layout = trace::Mix(layout, item.signature);
+        if (item.id == image.id) main = item;
+        if (item.id == extra.image.id) other = item;
+      }
+      if (!main.id) return;
+      const auto format = static_cast<uint32_t>(displayed.format);
+      if (selection.key.layout != layout || selection.key.format != format || selection.key.api != demand_.source_api) {
+        selection = {};
+        selection.key = {.api = demand_.source_api, .field = vectors ? database::Field::MOTION : database::Field::DEPTH,
+                         .format = format, .layout = layout, .method = vectors ? "motion.legacy-attachment" : "depth.legacy-attachment"};
+        selection.reading = database::Lookup(selection.key);
+      }
+      const auto winner = (vectors ? result.motion : result.depth).Winner();
+      const auto& recipe = selection.reading.recipe;
+      if (selection.reading.Direct()) {
+        for (size_t i = 0; i < count; ++i) {
+          const auto& item = bindings[i];
+          if (!item.Matches(recipe)) continue;
+          // Do not displace a stronger live result, or a sampled temporal
+          // version. On a tie the matching attachment can be used immediately.
+          if (item.id != main.id) {
+            if (winner || out.temporal || (vectors ? scene_.feedback.Standing(sequence_) != 0 : !result.Leads(item.id))
+                || scene_.feedback.Verified(vectors, sequence_)) break;
+            const auto picked = field(item.id);
+            image = picked.image;
+            (vectors ? out.motion_order : out.depth_order) = picked.order;
+            if (!vectors) out.reversed = picked.reversed;
+            out.order = (std::max)(out.motion_order, out.depth_order);
+            main = item;
+          }
+          (vectors ? out.motion_stable : out.depth_stable) = true;
+          extra = {};
+          other = {};
+          break;
+        }
+      } else if (winner == main.id && selection.located != main.signature && !selection.proven) {
+        database::Record(selection.key, main.Recipe(), database::Evidence::LOCATED);
+        selection.located = main.signature;
+      }
+      selection.sent[sequence_ % selection.sent.size()] = {sequence_, main, other};
+    };
+    if (demand_.motion && mc > 1) resolve(true, motion_selection_, out.motion, out.alternate_motion);
+    if (demand_.depth && dc > 1) resolve(false, depth_selection_, out.depth, out.alternate_depth);
     // Keep independent picks without claiming they were established by
     // the walk from this output. A tie or another input is not a win.
     out.linked_depth = out.depth.id && out.depth.id == result.depth.Winner();
     out.linked_motion = out.motion.id && out.motion.id == result.motion.Winner();
     primary_ = {out.motion.id, out.depth.id};
-    const auto alternate = Alternatives();
-    if (alternate.motion) out.alternate_motion = field(alternate.motion);
-    if (alternate.depth) out.alternate_depth = field(alternate.depth);
     return out;
   }
 };

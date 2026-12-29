@@ -766,7 +766,7 @@ class Observer {
   uint64_t Pipeline() const noexcept { return state_ ? state_->pixel : 0; }
 
   bool Open(api::command_list* list, api::swapchain* owner, uint64_t sequence, uint32_t width, uint32_t height,
-            Demand demand, Sink sink = {}, const MotionFeedback& report = {}) noexcept {
+            Demand demand, Sink sink = {}, const MotionFeedback& report = {}, uint64_t direct_motion = 0) noexcept {
     ScopedIgnore ignore;
     std::unique_lock lock(events::registry);
     if (!list || !owner || !demand.Any()) {
@@ -793,7 +793,7 @@ class Observer {
       source.sequence = sequence;
       source.order = 0;
       source.displayed = source.Resource(owner->get_current_back_buffer());
-      source.graph.Begin(sequence, width, height, demand, report);
+      source.graph.Begin(sequence, width, height, demand, report, direct_motion);
       if (fresh) {
         source.Seed();
         events::observers.push_back(&source);

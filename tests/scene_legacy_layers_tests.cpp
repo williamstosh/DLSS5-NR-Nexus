@@ -15,6 +15,9 @@ namespace legacy = renodx::addons::dlss5::bridge::legacy;
 namespace capture = legacy::layer_capture;
 namespace api = reshade::api;
 using Microsoft::WRL::ComPtr;
+namespace db = renodx::addons::dlss5::scene_feed::database;
+
+void __stdcall EmptyCatalog(uint32_t, const db::Key*, db::Evidence, const db::Recipe*, db::Reading*) noexcept {}
 
 void Check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
@@ -27,6 +30,7 @@ void Sequence() {
   legacy::Draw draw{.vertices = 6, .instances = 1, .blend = true, .viewport = {0, 0, 64, 32},
                     .colors = {&output, 1}, .src = api::blend_factor::source_alpha,
                     .dst = api::blend_factor::one_minus_source_alpha};
+  db::exchange.store(EmptyCatalog);
   capture::Interval sequence;
   unsigned copies = 0;
   const auto transfer = [&](bool full) {
@@ -36,7 +40,7 @@ void Sequence() {
     if (const auto* target = sequence.Target(draw)) {
       sequence.Observe(draw, *target, capture::Bound(draw), draw.viewport, [&] {
         ++copies;
-        return legacy::Image{.handle = success ? 23u : 0u};
+        return legacy::Image{.handle = success ? 23u : 0u, .format = DXGI_FORMAT_R8G8B8A8_UNORM};
       }, [](const auto&, const auto&) { return legacy::Image{}; });
     }
   };
@@ -54,8 +58,11 @@ void Sequence() {
   observe();
   draw.color_mask = 15;
   observe();
-  Check(copies == 1 && sequence.Take(output.resource).handle == 23, "one save before first overlay");
-  Check(!sequence.Take(output.resource), "delivered once");
+  capture::rules::Sample layer;
+  Check(copies == 1 && sequence.Take(output.resource, nullptr, &layer).handle == 23 && layer.layout
+            && layer.method == capture::rules::Method::DIRECT && layer.format == DXGI_FORMAT_R8G8B8A8_UNORM,
+        "one save and its layout before the first overlay");
+  Check(!sequence.Take(output.resource, nullptr, &layer) && !layer.layout, "delivered once");
 
   sequence.Open(output.resource, 64, 32);
   observe();
@@ -77,7 +84,8 @@ void Sequence() {
   sequence.Open(output.resource, 64, 32);
   transfer(true);
   observe();
-  Check(!sequence.Take(other.resource), "changed output");
+  Check(!sequence.Take(other.resource, nullptr, &layer) && !layer.layout, "changed output");
+  db::exchange.store(nullptr);
   Check(capture::StorageGl(api::format::b8g8r8x8_unorm) == DXGI_FORMAT_R8G8B8A8_UNORM
             && capture::StorageGl(api::format::r16g16b16a16_float) == DXGI_FORMAT_R16G16B16A16_FLOAT
             && capture::Storage9(D3DFMT_X8R8G8B8) == DXGI_FORMAT_B8G8R8X8_UNORM,

@@ -54,13 +54,14 @@ struct Channel {
     uint64_t value = 0;
   };
 
-  OwnedHandle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedSession), nullptr)};
+  OwnedHandle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LayoutSession), nullptr)};
   OwnedHandle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
   OwnedHandle wake{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
   OwnedHandle processor;
   std::atomic<HANDLE> depth_recipient{nullptr};
   MappedSession session;
   SceneSlot* extra = nullptr;  // Part of the same mapping, same slot owner.
+  SceneLayout* layouts = nullptr;
   HMODULE module = nullptr;
   std::array<OwnedHandle, 2 * SLOT_COUNT> exports;
   std::array<Copy12, SLOT_COUNT> copies;
@@ -287,11 +288,12 @@ struct Channel {
                                        Initialize initialize) {
     auto channel = std::make_shared<Channel>();
     if (!channel->mapping || !channel->stop || !channel->wake) return {};
-    auto* address = MapViewOfFile(channel->mapping.get(), FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, sizeof(SharedSession));
+    auto* address = MapViewOfFile(channel->mapping.get(), FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, sizeof(LayoutSession));
     if (!address) return {};
-    auto* mapped = ::new (address) SharedSession{};
-    channel->session.reset(&mapped->base);
-    channel->extra = mapped->extra.data();
+    auto* mapped = ::new (address) LayoutSession{};
+    channel->session.reset(&mapped->shared.base);
+    channel->extra = mapped->shared.extra.data();
+    channel->layouts = mapped->layouts.data();
     channel->session->route = description;
     initialize(channel->session->source_tuning);
     channel->session->fullscreen.preference = static_cast<LONG>(fullscreen_mode.load(std::memory_order_relaxed));

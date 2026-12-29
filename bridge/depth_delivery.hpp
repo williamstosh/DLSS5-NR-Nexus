@@ -164,6 +164,12 @@ struct SceneDeliverySample {
 };
 static_assert(std::is_standard_layout_v<SceneDeliverySample> && offsetof(SceneDeliverySample, delivery) == 0);
 
+struct SceneLayerDelivery {
+  SceneDeliverySample sample;
+  scene_feed::layer_rule::Sample layer;
+};
+static_assert(std::is_standard_layout_v<SceneLayerDelivery> && offsetof(SceneLayerDelivery, sample) == 0);
+
 struct CarrierPhase {
   bool known = false, shifted = false, game = false;
 };
@@ -188,6 +194,7 @@ class DepthScope {
   explicit DepthScope(SceneDelivery& scene) noexcept : DepthScope(scene.depth) { size_ = sizeof(scene); }
   explicit DepthScope(SceneDeliveryEx& extra) noexcept : DepthScope(extra.scene) { size_ = sizeof(extra); }
   explicit DepthScope(SceneDeliverySample& sample) noexcept : DepthScope(sample.delivery) { size_ = sizeof(sample); }
+  explicit DepthScope(SceneLayerDelivery& packet) noexcept : DepthScope(packet.sample) { size_ = sizeof(packet); }
   ~DepthScope() { current_ = previous_; }
   DepthScope(const DepthScope&) = delete;
   DepthScope& operator=(const DepthScope&) = delete;
@@ -195,7 +202,8 @@ class DepthScope {
   static DepthDelivery* Find(const DepthKey& key, uint32_t size = sizeof(DepthDelivery)) noexcept {
     if (!current_ || current_->view_.key != key || size > current_->size_) return nullptr;
     if (size == sizeof(DepthDelivery) || size == sizeof(SceneDelivery)
-        || size == sizeof(SceneDeliveryEx) || size == sizeof(SceneDeliverySample)) return &current_->view_;
+        || size == sizeof(SceneDeliveryEx) || size == sizeof(SceneDeliverySample)
+        || size == sizeof(SceneLayerDelivery)) return &current_->view_;
     return nullptr;
   }
 
@@ -227,6 +235,11 @@ inline const SceneDeliverySample* CurrentSceneSample(const DepthKey& key) noexce
 inline const SceneSupplement* CurrentSceneFacts(const DepthKey& key) noexcept {
   const auto* sample = CurrentSceneSample(key);
   return sample ? &sample->facts : nullptr;
+}
+
+inline SceneLayerDelivery* CurrentSceneLayer(const DepthKey& key) noexcept {
+  const auto query = CarrierSceneQuery();
+  return query ? reinterpret_cast<SceneLayerDelivery*>(query(sizeof(SceneLayerDelivery), &key)) : nullptr;
 }
 
 inline SceneDeliveryEx* CurrentSceneEx(const DepthKey& key) noexcept {

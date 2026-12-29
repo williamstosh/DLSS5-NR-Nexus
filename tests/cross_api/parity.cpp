@@ -33,6 +33,7 @@ DWORD FixtureWindowThread(HWND window, DWORD* pid) {
 #define GetWindowThreadProcessId FixtureWindowThread
 #include "../../bridge/identity.hpp"
 #undef GetWindowThreadProcessId
+#include "../../bridge/depth_delivery.hpp"
 
 namespace {
 namespace bridge = renodx::addons::dlss5::bridge;
@@ -450,16 +451,39 @@ void CheckRoute() {
 void CheckSceneRestart() {
   bridge::Session session;
   bridge::SceneRequestWindow requests;
-  bridge::SharedSession expanded;
+  bridge::LayoutSession tagged;
+  auto& expanded = tagged.shared;
   auto& proof = expanded.base.slots[0];
   auto& extra = expanded.extra[0];
   Check(expanded.Extended() && proof.Claim(Owner::FREE, Owner::SOURCE), "one slot for both scene inputs");
   proof.frame.sequence = 0x100000052;
   proof.layer = bridge::Mailbox::HUDLESS;
+  tagged.layouts[0] = {.motion_layout = 51, .other_motion_layout = 62, .layer = {.layout = 73}};
   extra.other.motion = {.texture = 8, .key = 0x10000002a};
   proof.Publish(Owner::POSTED);
   Check(proof.Claim(Owner::POSTED, Owner::RECEIVER) && extra.other.motion.key == 0x10000002a
             && !extra.feedback.key && proof.layer == bridge::Mailbox::HUDLESS, "primary and alternate share the claim");
+  Check(tagged.Extended() && tagged.layouts[0].layer.layout == 73 && tagged.layouts[0].other_motion_layout == 62,
+        "source bindings share the retired slot");
+  tagged.stride = 0;
+  Check(!tagged.Extended() && expanded.Extended() && proof.frame.sequence == 0x100000052,
+        "a different layout stride leaves both old prefixes available");
+  const bridge::DepthKey key{1, proof.frame.sequence, 3};
+  bridge::SceneLayerDelivery packet;
+  packet.sample.delivery.scene.depth.key = key;
+  packet.layer = tagged.layouts[0].layer;
+  {
+    bridge::DepthScope current(packet);
+    Check(bridge::DepthScope::Find(key, sizeof(bridge::SceneDeliverySample)) == &packet.sample.delivery.scene.depth
+        && !bridge::DepthScope::Find({1, key.sequence - 1, 3}, sizeof(packet)), "old receiver and stale frame");
+    {
+      bridge::DepthScope previous(packet.sample);
+      Check(!bridge::DepthScope::Find(key, sizeof(packet)) && bridge::DepthScope::Find(key, sizeof(bridge::SceneDeliveryEx)),
+            "old carrier provides only the old layer view");
+    }
+    Check(bridge::DepthScope::Find(key, sizeof(packet)) == &packet.sample.delivery.scene.depth, "restore same-frame scope");
+  }
+  Check(!bridge::DepthScope::Find(key, sizeof(packet)), "layer view expired");
   extra.feedback = {.key = extra.other.motion.key, .sequence = 0x100000047};
   proof.Publish(Owner::FREE);
   Check(proof.Claim(Owner::FREE, Owner::SOURCE), "reclaim a retired motion slot");

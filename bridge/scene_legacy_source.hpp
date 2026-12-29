@@ -1,7 +1,9 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <d3d9.h>
 #include <reshade.hpp>
+#include <wrl/client.h>
 
 #include "producer.hpp"
 #include "scene_legacy_camera.hpp"
@@ -125,21 +127,33 @@ class Source {
     if (generation_ && generation_ != route.generation) Reset();
     const auto screen = page->RequestedScreen();
     demand_ = {.motion = page->RequestedMotion(), .depth = page->RequestedDepth() != DepthDemand::NONE,
-               .temporal = screen.Ratio() != 0, .layers = page->RequestedHudless(), .camera = page->RequestedCamera()};
+               .temporal = screen.Ratio() != 0, .layers = page->RequestedHudless(), .camera = page->RequestedCamera(),
+               .source_api = demand_.source_api};
     if (!demand_.Any()) return Reset();
-    generation_ = route.generation;
     const uint64_t sequence = producer.CurrentSequence() + 1;
     auto* list = queue->get_immediate_command_list();
     auto* device = owner->get_device();
     const auto type = device->get_api();
     const ScopedIgnore ignore;
+    if (!generation_) {
+      if (type == api::device_api::d3d9) {
+        auto* native = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
+        Microsoft::WRL::ComPtr<IDirect3DDevice9Ex> extended;
+        demand_.source_api = (native && SUCCEEDED(native->QueryInterface(IID_PPV_ARGS(&extended)))
+                                  ? database::Api::DX9EX : database::Api::DX9);
+      } else {
+        demand_.source_api = (type == api::device_api::opengl ? database::Api::OPENGL : database::Api::DX10);
+      }
+    }
+    generation_ = route.generation;
     controls_.Next(page, window, previous, temporal_, upscale_, family);
     const auto offset = family == scene_feed::engine::Family::eCreation ? scene_feed::engine::driver.offset : nullptr;
     camera_.Begin(type, generation_, sequence, route.width, route.height, demand_, offset);
     layers_.Open(device, owner->get_current_back_buffer(), route.width, route.height, demand_.layers);
     saved_.Open(list, demand_);
-    const auto report = producer.TakeMotionFeedback();
-    observer_.Open(list, owner, sequence, route.width, route.height, demand_, Connect(type), report);
+    uint64_t direct_motion = 0;
+    const auto report = producer.TakeMotionFeedback(&direct_motion);
+    observer_.Open(list, owner, sequence, route.width, route.height, demand_, Connect(type), report, direct_motion);
   }
 
   Frame Close(api::command_queue* queue, api::resource displayed, const Producer& producer) {
@@ -163,7 +177,11 @@ class Source {
     if (pass.temporal && pass.history.id) frame.reference = producer.CurrentSequence();
     if (page->RequestedMotion()) {
       frame.motion = ToImage(pass.motion);
-      if (pass.alternate_motion.image) frame.alternate_motion = ToImage(pass.alternate_motion.image);
+      frame.motion_layout = pass.motion.Layout();
+      if (pass.alternate_motion.image) {
+        frame.alternate_motion = ToImage(pass.alternate_motion.image);
+        frame.alternate_motion_layout = pass.alternate_motion.image.Layout();
+      }
     }
     if (page->RequestedDepth() != DepthDemand::NONE) {
       frame.depth = ToImage(pass.depth, pass.reversed);
@@ -172,7 +190,7 @@ class Source {
         frame.alternate_linked_depth = pass.alternate_depth.linked;
       }
     }
-    if (page->RequestedHudless()) frame.before_ui = layers_.Take(displayed, &frame.nothing_over);
+    if (page->RequestedHudless()) frame.before_ui = layers_.Take(displayed, &frame.nothing_over, &frame.layer_rule);
     frame.camera = camera.camera;
     frame.jitter = camera.jitter;
     frame.jitter_known = camera.jitter_known;

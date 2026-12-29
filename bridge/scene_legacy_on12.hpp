@@ -151,7 +151,8 @@ class Checkout9On12 {
       return sink.Submit12(queue_, color, STATE, qpc,
           [&](auto& channel, auto& planes, auto& vectors, ID3D12Device* device, ID3D12GraphicsCommandList* list,
               UINT index, DepthDemand demand, MotionCandidate& motion, SceneFrame& scene, auto& layers,
-              uint64_t& before_ui, auto& other_planes, auto& other_vectors, auto& other) noexcept -> DepthFrame {
+              uint64_t& before_ui, auto& other_planes, auto& other_vectors, auto& other,
+              SceneLayout* layout) noexcept -> DepthFrame {
             auto& writer = channel.depth12;
             if (writer) writer->Release(index, demand == DepthDemand::NONE);
             if (!sink.RequestedScene()) return {};
@@ -200,6 +201,7 @@ class Checkout9On12 {
             motion = record_motion(fields.motion, false);
             if (!motion.texture) {
               fields.motion = std::exchange(fields.alternate_motion, {});
+              fields.motion_layout = std::exchange(fields.alternate_motion_layout, 0);
               motion = record_motion(fields.motion, false);
             } else if (channel.extra) {
               other.motion = record_motion(fields.alternate_motion, true);
@@ -230,6 +232,8 @@ class Checkout9On12 {
             }
             sink.ApplyPhase(fields, channel.session->route, scene);
             other.facts = sink.Facts(fields, sequence);
+            layout->motion_layout = fields.motion_layout;
+            layout->other_motion_layout = fields.alternate_motion_layout;
             return depth;
           });
     } else {

@@ -55,6 +55,7 @@ class Producer {
     Frame frame;
     SceneLens lens;
     bool nothing_over = false;
+    scene_feed::layer_rule::Sample layer;
   };
   std::array<Capture, 8> history_{};
   Frame current_;
@@ -74,6 +75,7 @@ class Producer {
   bool screen_checked_ = false;
   ScenePlaneExports normalized_, other_depth_, hudless_;
   MotionFeedback feedback_;
+  uint64_t direct_motion_ = 0;
   // Each format is allocated lazily, only when selected by the source.
   std::array<ScenePlaneExports, MOTION_FORMATS.size()> motion_planes_, other_motion_;
   ComPtr<ID3D11Device5> device11_;
@@ -98,6 +100,7 @@ class Producer {
     depth11_.reset();
     other_depth11_.reset();
     feedback_ = {};
+    direct_motion_ = 0;
     motion_engine_.Reset();
     normalized_ = {};
     other_depth_ = {};
@@ -236,7 +239,10 @@ class Producer {
           InterlockedIncrement(&session.replaced);
         } else if (channel_->extra) {
           const auto report = std::exchange(channel_->extra[index].feedback, MotionFeedback{});
-          if (report.sequence && session.RequestedScene()) feedback_ = report;
+          if (report.sequence && session.RequestedScene()) {
+            feedback_ = report;
+            direct_motion_ = channel_->layouts ? channel_->layouts[index].direct_motion : 0;
+          }
         }
         next_slot_ = (index + 1) % SLOT_COUNT;
         *target = {
@@ -282,7 +288,8 @@ class Producer {
  private:
   bool Post(const CaptureSlot& target, int64_t source_qpc, const DepthFrame& depth = {},
             uint64_t depth_sequence = 0, const SceneFrame& scene = {}, const MotionCandidate& candidate = {},
-            uint64_t hudless = 0, const SceneSample& other = {}) {
+            uint64_t hudless = 0, const SceneSample& other = {},
+            uint64_t motion_layout = 0, uint64_t other_motion_layout = 0) {
     if (!channel_ || target.generation != route_.generation || target.index >= SLOT_COUNT) return false;
     auto& session = *channel_->session;
     auto& box = session.slots[target.index];
@@ -327,11 +334,19 @@ class Producer {
     frame.submitted_qpc = Counter();
     box.frame = frame;
     if (channel_->extra) channel_->extra[target.index] = {.other = deliver ? other : SceneSample{}};
+    if (channel_->layouts) {
+      auto& layout = channel_->layouts[target.index];
+      layout.direct_motion = 0;
+      layout.motion_layout = (deliver && candidate.texture ? motion_layout : 0);
+      layout.other_motion_layout = (deliver && other.motion.texture ? other_motion_layout : 0);
+    }
     session.lenses[target.index] = deliver ? history_[frame.sequence % history_.size()].lens : SceneLens{};
     const auto& recorded = history_[frame.sequence % history_.size()];
-    session.PublishHudless(target.index, deliver ? hudless : 0,
-                            recorded.nothing_over && recorded.frame.sequence == frame.sequence
-                            && (!source_qpc || recorded.frame.source_qpc == source_qpc));
+    const bool matched = recorded.frame.sequence == frame.sequence && (!source_qpc || recorded.frame.source_qpc == source_qpc);
+    session.PublishHudless(target.index, deliver ? hudless : 0, recorded.nothing_over && matched);
+    if (channel_->layouts) {
+      channel_->layouts[target.index].layer = deliver && hudless && matched ? recorded.layer : scene_feed::layer_rule::Sample{};
+    }
     box.Publish(Owner::POSTED);
     InterlockedIncrement(&session.submitted);
     InterlockedExchange(&session.source_us, static_cast<LONG>(
@@ -434,6 +449,7 @@ class Producer {
     }
     if (!RequestedScene()) {
       feedback_ = {};
+      direct_motion_ = 0;
       motion_engine_.Reset();
     }
     const auto observed = input_.Latest(now);
@@ -450,7 +466,11 @@ class Producer {
     const auto request = channel_->session->RequestedDepth();
     return request == DepthDemand::AUTO && (legacy_full_depth_ || normalized_.FullPrecision()) ? DepthDemand::FLOAT32 : request;
   }
-  MotionFeedback TakeMotionFeedback() noexcept { return std::exchange(feedback_, {}); }
+  MotionFeedback TakeMotionFeedback(uint64_t* direct_motion = nullptr) noexcept {
+    if (direct_motion) *direct_motion = direct_motion_;
+    direct_motion_ = 0;
+    return std::exchange(feedback_, {});
+  }
   uint64_t CurrentSequence() const noexcept { return current_.sequence; }
   bool RequestedMotion() const noexcept {
     return channel_ && channel_->session->RequestedMotion();
@@ -460,8 +480,11 @@ class Producer {
   }
   // Snapshot the classification with the source frame. Delayed relays
   // must not borrow the overlay state of the frame now being recorded.
-  void NothingOver(bool known) noexcept {
-    history_[current_.sequence % history_.size()].nothing_over = known && RequestedHudless();
+  void NothingOver(bool known, const scene_feed::layer_rule::Sample& layer = {}) noexcept {
+    auto& recorded = history_[current_.sequence % history_.size()];
+    const bool requested = RequestedHudless();
+    recorded.nothing_over = known && requested;
+    recorded.layer = requested ? layer : scene_feed::layer_rule::Sample{};
   }
   bool RequestedHudless() const noexcept {
     return channel_ && channel_->session->RequestedHudless();
@@ -569,6 +592,7 @@ class Producer {
     const bool has_scene = same_frame && relay && RequestedScene();
     const auto sequence = source_qpc ? delayed_depth.sequence : current_.sequence;
     SceneSample other;
+    uint64_t motion_layout = 0, other_motion_layout = 0;
     auto& facts = other.facts;
     if (has_scene) facts = Facts(relay->fields, sequence);
     // Each depth slot keeps its own shared handle across changes of source.
@@ -647,9 +671,15 @@ class Producer {
             });
       };
       motion = copy_motion(motion_planes_, relay->motion, fields.motion);
+      motion_layout = fields.motion_layout;
       if (relay->alternate_motion && (!motion.texture || motion.key != fields.alternate_motion.key)) {
-        if (!motion.texture) motion = copy_motion(motion_planes_, relay->alternate_motion, fields.alternate_motion);
-        else if (channel_->extra) other.motion = copy_motion(other_motion_, relay->alternate_motion, fields.alternate_motion);
+        if (!motion.texture) {
+          motion = copy_motion(motion_planes_, relay->alternate_motion, fields.alternate_motion);
+          motion_layout = fields.alternate_motion_layout;
+        } else if (channel_->extra) {
+          other.motion = copy_motion(other_motion_, relay->alternate_motion, fields.alternate_motion);
+          other_motion_layout = fields.alternate_motion_layout;
+        }
       }
       facts.other_motion_key = other.motion.key;
       if (relay->before_ui) before_ui = relay->before_ui;
@@ -669,7 +699,8 @@ class Producer {
     if constexpr (!std::is_same_v<ReadCamera, std::nullptr_t>) {
       if (depth.texture && !depth.camera) read_camera(depth.camera);
     }
-    return Post(target, source_qpc, depth, delayed_depth.sequence, scene, motion, hudless, other);
+    return Post(target, source_qpc, depth, delayed_depth.sequence, scene, motion, hudless, other,
+                motion_layout, other_motion_layout);
   }
 
   bool SubmitLegacy11(ID3D11DeviceContext* immediate, ID3D11Texture2D* color, int64_t source_qpc,
@@ -768,12 +799,14 @@ class Producer {
     if (!fields.alternate_motion) facts.other_motion_key = 0;
     if (!fields.alternate_depth) facts.other_depth_key = 0;
     return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed, fields.camera), 0,
-                scene, motion, fields.before_ui ? hudless_.Hudless12(slot.index) : 0, Other(slot, facts));
+                scene, motion, fields.before_ui ? hudless_.Hudless12(slot.index) : 0, Other(slot, facts),
+                fields.motion_layout, fields.alternate_motion_layout);
   }
 
   bool Publish12(const CaptureSlot& slot, uint64_t source_generation, bool reversed, DXGI_FORMAT format,
                  uint32_t width, uint32_t height, uint64_t key, const SceneProjection& camera = {},
-                 std::array<float, 2> raster = {}, SceneSupplement facts = {}) {
+                 std::array<float, 2> raster = {}, SceneSupplement facts = {},
+                 uint64_t motion_layout = 0, uint64_t other_motion_layout = 0) {
     if (!facts.reference) facts.reference = current_.sequence - 1;
     const auto plane = MotionFormatIndex(format);
     const auto candidate = plane < motion_planes_.size()
@@ -791,7 +824,7 @@ class Producer {
       fields.jitter_known = !facts.jitter_declared && (raster[0] || raster[1]) ? 2 : 1;
     }
     return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed, camera), 0, fields, candidate,
-                0, Other(slot, facts));
+                0, Other(slot, facts), motion_layout, other_motion_layout);
   }
 
   bool Publish12(const CaptureSlot& slot) { return Post(slot, 0); }
@@ -840,14 +873,15 @@ class Producer {
     MotionCandidate motion;
     SceneFrame scene;
     SceneSample other;
+    SceneLayout layout;
     uint64_t before_ui = 0;
     if constexpr (!std::is_same_v<WriteScene, std::nullptr_t>) {
       if constexpr (requires {
         write_scene(*channel_, normalized_, motion_planes_, device.Get(), slot.list.Get(),
-                    target.index, RequestedDepth(), motion, scene, hudless_, before_ui, other_depth_, other_motion_, other);
+                    target.index, RequestedDepth(), motion, scene, hudless_, before_ui, other_depth_, other_motion_, other, &layout);
       }) {
         depth = write_scene(*channel_, normalized_, motion_planes_, device.Get(), slot.list.Get(),
-                            target.index, RequestedDepth(), motion, scene, hudless_, before_ui, other_depth_, other_motion_, other);
+                            target.index, RequestedDepth(), motion, scene, hudless_, before_ui, other_depth_, other_motion_, other, &layout);
       } else {
         depth = write_scene(*channel_, normalized_, motion_planes_, device.Get(), slot.list.Get(),
                             target.index, RequestedDepth(), motion);
@@ -862,7 +896,8 @@ class Producer {
       return Failed(hr);
     }
     const auto sequence = source_qpc && source_qpc == current_.source_qpc ? current_.sequence : 0;
-    return Post(target, source_qpc, depth, sequence, scene, motion, before_ui, other);
+    return Post(target, source_qpc, depth, sequence, scene, motion, before_ui, other,
+                layout.motion_layout, layout.other_motion_layout);
   }
 };
 

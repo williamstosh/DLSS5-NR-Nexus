@@ -150,7 +150,14 @@ class Interval {
     }
     ClearOutput();
     sequence_.Scene(Token());
-    if (Finished(src)) image_ = copy(saved_);
+    if (Finished(src)) {
+      image_ = copy(saved_);
+      if (image_ && db::Ready()) {
+        rule_ = {.layout = db::Layout({src.Layout(), static_cast<uint32_t>(src.format), static_cast<uint32_t>(dst.format),
+                                       src.subresource, dst.subresource, src.samples}),
+                 .format = static_cast<uint32_t>(image_.format), .method = rules::Method::COPY};
+      }
+    }
   }
   const Surface* Target(const Draw& draw) noexcept {
     if (!output_.handle) return nullptr;
@@ -196,19 +203,31 @@ class Interval {
       if (!picture.source && !picture.several) return;
       image_ = {};
       layered_ = picture.several;
-      if (picture.source && Finished(*picture.source)) image_ = replay(picture, saved_);
+      if (picture.source && Finished(*picture.source)) {
+        image_ = replay(picture, saved_);
+        if (image_ && picture.binding.layout) {
+          rule_ = {.layout = db::Layout({picture.binding.layout, picture.binding.index, static_cast<uint32_t>(target.format)}),
+                   .format = static_cast<uint32_t>(image_.format), .method = rules::Method::REDRAW, .picture = picture.binding};
+        }
+      }
     } else if (step == layers::Step::Save && !layered_) {
       image_ = save();
       sequence_.saved = static_cast<bool>(image_);
+      if (image_ && db::Ready()) {
+        rule_ = {.layout = db::Layout({target.Layout(), static_cast<uint32_t>(target.format), target.samples,
+                                       draw.color_mask, draw.indexed, static_cast<uint32_t>(writes.kind)}),
+                 .format = static_cast<uint32_t>(image_.format), .method = rules::Method::DIRECT};
+      }
     }
   }
-  Image Take(api::resource displayed, bool* nothing_over = nullptr) noexcept {
+  Image Take(api::resource displayed, bool* nothing_over = nullptr, scene_feed::layer_rule::Sample* rule = nullptr) noexcept {
     if (nothing_over) {
       *nothing_over = Matches(displayed) && sequence_.target == Token() && sequence_.scene && !sequence_.draws && !layered_;
     }
     const bool complete = Matches(displayed) && (layered_ || sequence_.Complete(Token()));
     sequence_.Clear();
     output_ = {};
+    if (rule) *rule = complete && image_ ? rule_ : rules::Sample{};
     return complete ? image_ : Image{};
   }
 
@@ -224,6 +243,7 @@ class Interval {
   void ClearOutput() noexcept {
     sequence_.Clear();
     image_ = {};
+    rule_ = {};
     layered_ = false;
   }
   layers::Offscreen* Find(const Surface& surface) noexcept {
@@ -250,6 +270,7 @@ class Interval {
   uint32_t next_ = 0;
   bool layered_ = false;
   Image image_, saved_;
+  rules::Sample rule_;
 };
 
 inline DXGI_FORMAT Storage9(D3DFORMAT format) noexcept {
@@ -458,8 +479,8 @@ class Layers {
 
   // The relay borrows the image through this Present. No back buffer
   // reference or GPU readback is needed between uses of the snapshot.
-  Image Take(api::resource displayed, bool* nothing_over = nullptr) noexcept {
-    return interval_.Take(displayed, nothing_over);
+  Image Take(api::resource displayed, bool* nothing_over = nullptr, scene_feed::layer_rule::Sample* rule = nullptr) noexcept {
+    return interval_.Take(displayed, nothing_over, rule);
   }
 
   void Reset() noexcept {

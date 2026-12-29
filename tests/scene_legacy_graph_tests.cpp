@@ -261,6 +261,97 @@ void Alternatives() {
   CHECK(fields.motion.id != normals.id && fields.alternate_motion.image.id != normals.id && !fields.linked_motion);
 }
 
+void DirectedAttachments() {
+  namespace bridge = renodx::addons::dlss5::bridge;
+  struct Rule {
+    database::Key key;
+    database::Recipe recipe;
+    database::State state{};
+    uint32_t lookups = 0, proofs = 0, rejected = 0;
+  };
+  static Rule velocity, z;
+  database::exchange.store(+[](uint32_t bytes, const database::Key* key, database::Evidence evidence,
+                               const database::Recipe* recipe, database::Reading* reading) noexcept {
+    CHECK(bytes == sizeof(database::Reading) && key->route == database::Route::PROCESS);
+    auto& rule = (key->field == database::Field::MOTION ? velocity : z);
+    if (evidence == database::Evidence::LOOKUP) {
+      ++rule.lookups;
+      if (key->layout == rule.key.layout && key->api == rule.key.api && key->format == rule.key.format) {
+        *reading = {.recipe = rule.recipe, .state = rule.state};
+      }
+    } else if (evidence == database::Evidence::PROVEN) {
+      ++rule.proofs;
+      rule.key = *key;
+      rule.recipe = *recipe;
+    } else if (evidence == database::Evidence::CONTRADICTION) {
+      ++rule.rejected;
+    }
+  });
+  for (const auto source : {database::Api::DX9, database::Api::DX9EX, database::Api::DX10, database::Api::OPENGL}) {
+    velocity = z = {};
+    auto wanted = guides;
+    wanted.source_api = source;
+    const auto run = [&](Graph& graph, uint64_t frame, uint64_t base, bridge::MotionFeedback feedback = {},
+                         uint32_t slot = 1) {
+      graph.Begin(frame, 1920, 1080, wanted, feedback);
+      const auto m = Target(base + 2, motion.format, slot);
+      const auto normals = Target(base + 9, api::format::r16g16_float, 2);
+      const auto other = Target(base + 8, api::format::d24_unorm_s8_uint);
+      const std::array targets{color, m, normals};
+      Draw draw{.sequence = frame, .pipeline = base + 25, .vertices = 42, .instances = 1, .depth_write = true,
+                .viewport = {0, 0, 1280, 720}, .colors = targets, .depth = depth, .reversed = true};
+      for (uint32_t i = 1; i <= 29; ++i) {
+        if (i == 18) {
+          draw.depth = other;
+          draw.reversed = false;
+        }
+        draw.order = i;
+        graph.Record(draw);
+      }
+      const std::array reads{color, m, other, normals, depth};
+      graph.Record({.sequence = frame, .pipeline = base + 99, .order = 30, .vertices = 3, .instances = 1,
+                    .reads = reads, .colors = std::span(&display, 1)});
+      return graph.Finish(display);
+    };
+    Graph discover;
+    auto result = run(discover, 1, 0);
+    CHECK(result.motion.id == 9 && result.alternate_motion.image.id == 2);
+    CHECK(result.depth.id == 3 && result.alternate_depth.image.id == 8);
+    const auto layout = result.alternate_motion.image.Layout();
+    CHECK(layout && layout != result.motion.Layout());
+    run(discover, 2, 10);
+    run(discover, 3, 20, {.sequence = 1, .accepted_motion = 2, .accepted_depth = 8});
+    CHECK(velocity.lookups == 1 && z.lookups == 1 && velocity.proofs == 1 && z.proofs == 1);
+    CHECK(velocity.key.api == source && z.key.api == source && velocity.recipe.words[0] == 1);
+    velocity.state = database::State::CONFIRMED;
+    z.state = database::State::LEARNING;
+    Graph partial;
+    result = run(partial, 1, 30);
+    CHECK(result.motion.id == 32 && !result.alternate_motion.image && result.motion.Layout() == layout);
+    CHECK(result.depth.id == 3 && result.alternate_depth.image.id == 38);
+    // A known decoder keeps the live motion binding selected. Only the
+    // independently measured depth attachment contributes a new proof.
+    partial.Begin(2, 1920, 1080, wanted,
+                  {.sequence = 1, .accepted_motion = 32, .accepted_depth = 38, .standing_motion = 32}, 32);
+    CHECK(velocity.proofs == 1 && z.proofs == 2);
+    z.state = database::State::CONFIRMED;
+    Graph direct;
+    result = run(direct, 1, 40);
+    CHECK(result.motion.id == 42 && !result.alternate_motion.image && result.motion.width == 1280);
+    CHECK(result.depth.id == 48 && !result.alternate_depth.image && result.reversed == false);
+    result = run(direct, 2, 40, {.key = 42, .sequence = 1});
+    CHECK(result.motion.id == 49 && result.depth.id == 48);
+    CHECK(velocity.rejected == 1 && !z.rejected);
+    Graph changed;
+    result = run(changed, 1, 50, {}, 5);
+    CHECK(result.motion.id == 59 && result.alternate_motion.image.id == 52);
+    CHECK(result.depth.id == 58 && !result.alternate_depth.image);
+    changed.Begin(7, 1920, 1080, wanted);
+    CHECK(!changed.Finish(display).motion && !z.rejected);
+  }
+  database::exchange.store(nullptr);
+}
+
 void MaterialBindings() {
   struct Device final : nr::test::vk::DeviceApiStubs {
     api::resource get_resource_from_view(api::resource_view view) const override { return {view.handle}; }
@@ -383,6 +474,7 @@ int main() {
   OutputAssociation();
   MotionRejection();
   Alternatives();
+  DirectedAttachments();
   MaterialBindings();
   SourceEvents();
   if (!failures) std::puts("legacy Scene Feed graph and source events (CPU mock) OK");

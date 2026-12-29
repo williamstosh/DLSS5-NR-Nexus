@@ -9,11 +9,13 @@
 #include <span>
 
 #include "../temporal/scene_depth_direction.hpp"
+#include "../temporal/scene_rule.hpp"
 #include "scene_legacy_types.hpp"
 
 namespace renodx::addons::dlss5::bridge::legacy {
 
 namespace api = reshade::api;
+namespace database = ::renodx::addons::dlss5::scene_feed::database;
 
 // All handles are borrowed. The key identifies a live allocation and
 // subresource in one source device, including different views of it.
@@ -25,7 +27,12 @@ struct Surface {
   uint32_t width = 0, height = 0, subresource = 0, samples = 1, slot = 0;
   bool depth = false;
   uint32_t x = 0, y = 0, storage_height = 0;
+  uint64_t writer = 0;  // Structural producer identity, retained by a saved version.
   explicit operator bool() const noexcept { return resource.handle != 0; }
+  uint64_t Layout() const noexcept {
+    if (!writer || !resource.handle) return 0;
+    return database::Layout({writer, slot, static_cast<uint32_t>(format), subresource, samples});
+  }
 };
 
 // Internal scene copies and state restoration can re-enter the same
@@ -131,6 +138,7 @@ struct Pass {
 
 struct Demand {
   bool motion = false, depth = false, temporal = false, layers = false, camera = false;
+  database::Api source_api = database::Api::SOURCE;
   bool Any() const noexcept { return motion || depth || temporal || layers || camera; }
 };
 

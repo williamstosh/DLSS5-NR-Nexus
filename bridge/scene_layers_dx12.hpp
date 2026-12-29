@@ -173,6 +173,8 @@ inline void Tables(api::command_list* list, api::shader_stage stages, api::pipel
 }
 
 struct BoundPixels {
+  static constexpr auto ROUTE = scene_feed::database::Route::BRIDGE;
+  uint64_t signature = 0;
   Pictures pictures;
   bool replay = false;
   List* native_list = nullptr;
@@ -183,6 +185,7 @@ struct BoundPixels {
     Shader shader;
     UINT bytes = sizeof(shader);
     if (FAILED(pso->GetPrivateData(PIXEL_SHADER, &bytes, &shader))) return false;
+    signature = shader.fingerprint;
     const std::lock_guard lock(embedded12::mutex);
     auto host = embedded12::devices.find(list->get_device());
     if (host == embedded12::devices.end()) return false;

@@ -161,6 +161,7 @@ class Interval {
  public:
   feed::discovery::DepthProjection projection;
   feed::ComPtr<ID3D11Texture2D> before_ui;
+  scene_feed::layer_rule::Sample layer_rule;
   bool nothing_over = false;
   std::optional<scene_feed::engine::Result> recognized;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -213,7 +214,10 @@ class Interval {
     bool discover_depth = need_depth;
     if (state.output) {
       const auto proof = feed::FinishGraph(context, sequence, generation, desc.Width, desc.Height, displayed, available);
-      if (want_layer) before_ui = proof.before_ui;
+      if (want_layer) {
+        before_ui = proof.before_ui;
+        layer_rule = layer::CameraLayer(before_ui.Get(), proof.layer_layout);
+      }
       const auto display = scene::QualifyDisplay(context, sequence, generation, output, proof);
       if (display == scene::DisplayStatus::READY) {
         fields = scene::Read(context, sequence, generation);
@@ -248,7 +252,9 @@ class Interval {
     } else {
       try {
         if (!state.layers) state.layers.emplace();
+        state.layers->route = scene_feed::database::Route::BRIDGE;
         before_ui = state.layers->Take(context, reinterpret_cast<uintptr_t>(displayed), &nothing_over);
+        layer_rule = state.layers->rule;
       } catch (const std::bad_alloc&) {
         state.layers.reset();
       }

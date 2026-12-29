@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 
+#include "../temporal/scene_layer_rule.hpp"
 #include "scene_camera.hpp"
 
 struct ID3D11Texture2D;
@@ -43,6 +44,8 @@ struct Frame {
   Image alternate_motion, alternate_depth;
   bool alternate_linked_depth = false;
   bool jitter_declared = false, jitter_mixed = false, reset = false;
+  uint64_t motion_layout = 0, alternate_motion_layout = 0;
+  scene_feed::layer_rule::Sample layer_rule;
 };
 
 // CPU metadata travels with the same slot as the source color. The
