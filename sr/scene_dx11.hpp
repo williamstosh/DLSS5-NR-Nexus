@@ -539,9 +539,11 @@ inline bool CompleteLive(ID3D11DeviceContext* context, ID3D11Texture2D* displaye
     }
   }
   feed::SceneCameraEvidence camera;
-  if (fields && fields->jitter_known && fields->previous_jitter_known) {
-    camera.continuous = true;
-    camera.phase_known = true;
+  if (fields && fields->jitter_known) {
+    // Current-only velocity encodings can be corrected on a cut. A
+    // displacement between raster phases still needs both observations.
+    camera.current_phase_known = true;
+    camera.continuous = camera.phase_known = fields->previous_jitter_known;
     camera.jitter_x = fields->jitter_x;
     camera.jitter_y = fields->jitter_y;
     camera.previous_jitter_x = fields->previous_jitter_x;

@@ -1627,6 +1627,47 @@ void CheckBridgeVelocity(ID3D11DeviceContext* context) {
           && std::abs(XMConvertHalfToFloat(uv[1]) * HEIGHT - 2.f) < .04f, "selected game UV and coverage");
   }
   Check(!present(false), "retire the Bridge scene observation");
+  // A separate scene pass can already supply this frame's phase when the
+  // display reader is completing a missing motion plane after a reset.
+  const feed::Frame frame{.sequence = ++sequence, .epoch = 938, .width = WIDTH, .height = HEIGHT};
+  bool reuse = false;
+  Check(graph::Advance(context, frame, color.Get(), true, false, &reuse, false, 0, {}, true),
+        "new display motion interval");
+  const float stationary[4]{};
+  context->ClearRenderTargetView(views[1].Get(), stationary);
+  context->OMSetRenderTargets(1, views[1].GetAddressOf(), nullptr);
+  graph::GeometryDraw(context);
+  context->OMSetRenderTargets(0, nullptr, nullptr);
+  const feed::Surface field{.id = feed::internal::SurfaceId(planes[1].Get()), .width = WIDTH, .height = HEIGHT,
+                            .format = DXGI_FORMAT_R32G32_FLOAT, .storage = DXGI_FORMAT_R32G32_FLOAT,
+                            .kind = feed::Kind::MOTION, .motion_encoding = {discovery_gate::MotionEncoding::Basis::NDC_CURRENT}};
+  graph::DisplayProof proof;
+  {
+    std::lock_guard lock(graph::window.mutex);
+    graph::window.tracker->velocity.Bind(field, planes[1], field.id);
+    proof = graph::window.Finish(color.Get());
+  }
+  Check(proof.motion == field.id, "display motion was selected");
+  std::optional<scene::ue4::Fields> current{std::in_place};
+  current->frame = frame;
+  current->width = WIDTH;
+  current->height = HEIGHT;
+  current->jitter_known = true;
+  current->jitter_x = .25f;
+  current->jitter_y = -.125f;
+  current->game_reset = true;
+  Check(scene::CompleteLive(context, color.Get(), proof, current, true, false)
+            && current->motion && current->coverage && !current->previous_jitter_known && current->game_reset,
+        "current-only motion can use an observed phase on a reset frame");
+  std::array<uint16_t, 2> corrected;
+  uint8_t coverage;
+  sample(current->motion.Get(), corrected);
+  sample(current->coverage.Get(), coverage);
+  using DirectX::PackedVector::XMConvertHalfToFloat;
+  Check(coverage == 2 && std::abs(XMConvertHalfToFloat(corrected[0]) * WIDTH - current->jitter_x) < .001f
+            && std::abs(XMConvertHalfToFloat(corrected[1]) * HEIGHT - current->jitter_y) < .001f,
+        "remove only the current displacement from a dense NDC field");
+  graph::Reset();
   feed::SetObserver(nullptr);
   context->ClearState();
 }
