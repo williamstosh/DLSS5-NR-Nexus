@@ -13,6 +13,10 @@ namespace scene_layers {
 using Snapshot = std::shared_ptr<native_fg_input::Copy>;
 using Submission = temporal_backend::client::GuideSubmission;
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#define NR_SCENE_LAYER_PROBE_DX12
+#include "scene_layer_probe_dx12.hpp"
+#endif
 #include "scene_layer_observer_dx12.hpp"
 
 inline SnapshotRetirement<Snapshot, StreamlineViewportState::kFrames> retirement;
@@ -78,9 +82,16 @@ struct BoundPixels {
   embedded_fsr2::Recording* state = nullptr;
   Pictures pictures;
   bool replay = false;
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+  LayerPassProbe* probe = nullptr;
+#endif
 
   bool Read(api::command_list* list, const Recording& recording) {
     state = embedded_fsr2::Current(list);
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+    if (probe) probe->read = !state ? "recording" : state->predicated ? "predicated"
+        : !state->graphics.signature ? "signature" : "device";
+#endif
     if (!state || state->predicated || !state->graphics.signature) return false;
     const auto owner = embedded_fsr2::Owner(list->get_device());
     if (!owner) return false;
@@ -88,9 +99,26 @@ struct BoundPixels {
     embedded_fsr2::Shader shader{};
     bool known = false;
     auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+    if (probe) probe->read = "shadow";
+#endif
     embedded_fsr2::WithShadow(commands, [&](const ComputeStateFields& shadow) {
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+      if (probe) probe->read = "pipeline";
+#endif
       if (reinterpret_cast<uint64_t>(shadow.pipeline_state) == recording.pipeline.handle) {
         known = embedded_fsr2::GatherBindings(shadow, *owner, pass, shader, &state->graphics);
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+        if (probe) {
+          probe->read = known ? "gathered" : !shadow.pipeline_state ? "pipeline" : !pass.heap_size ? "heap" : "layout";
+          probe->reflected = shader.reflected;
+          probe->declares_reads = shader.reflected && std::ranges::any_of(
+              std::span(shader.ranges).first(shader.count), [](const auto& range) {
+                return range.kind == ::scene_feed::d3d12_bindings::Register::eRead;
+              });
+          probe->reads = static_cast<uint32_t>(pass.read_count);
+        }
+#endif
       }
     });
     if (!known) return false;
@@ -101,9 +129,21 @@ struct BoundPixels {
     for (const auto& image : std::span(pass.reads).first(pass.read_count)) {
       if (!image.whole || image.depth_target || reinterpret_cast<uintptr_t>(image.resource) == target.buffer) continue;
       pictures.Add({reinterpret_cast<uintptr_t>(image.resource), image.width, image.height, image.format});
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+      if (probe && probe->count != pictures.count) {
+        if (probe->count < probe->images.size()) {
+          // Keep the sampled view before Pictures normalizes storage formats.
+          probe->images[probe->count] = {reinterpret_cast<uintptr_t>(image.resource), image.width, image.height, image.format};
+        }
+        probe->count = pictures.count;
+      }
+#endif
     }
     // Replaying a draw with additional shader writes could change the game.
     replay = shader.reflected && !shader.graphics_writes && !pass.unknown_writes && !pass.write_count;
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+    if (probe) probe->replay = replay;
+#endif
     return true;
   }
 
@@ -118,6 +158,7 @@ using native_fg_input::AcquireFromPool;
 using native_fg_input::RecordCopy;
 
 #include "scene_layer_tracking_dx12.hpp"
+#undef NR_SCENE_LAYER_PROBE_DX12
 
 inline void Bind(api::command_list* list, uint32_t count, const api::resource_view* views, api::resource_view depth) {
   if (dx11::Observing(list) && !SuppressCommandStateObservation()) {

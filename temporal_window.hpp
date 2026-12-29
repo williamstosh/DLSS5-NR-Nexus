@@ -3349,6 +3349,20 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
     if (carrier || !temporal_backend::xefg_stage_timing::Enabled()) return;
     const auto* const probe = layer_submitted ? layers->detector.get() : nullptr;
     const auto* const held = copy ? copy->image.Get() : nullptr;
+    const auto& observed = layers->probe;
+    char last[768]{}, input[768]{}, tracked[640]{};
+    observed.pass.Describe(last);
+    observed.input.Describe(input);
+    size_t used = 0;
+    for (const auto& item : layers->tracked_inputs) {
+      if (!item.id || used >= sizeof(tracked)) break;
+      const auto added = std::snprintf(tracked + used, sizeof(tracked) - used,
+          "%sid=%llu fmt=%u score=%u clear=%u laid=%u solid=%u filled=%u", used ? " | " : "",
+          item.id, unsigned(item.format), item.score, unsigned(item.draws.cleared), item.draws.laid,
+          item.draws.solid, item.draws.filled);
+      if (added < 0) break;
+      used += static_cast<size_t>(added);
+    }
     TraceLoggingWrite(temporal_backend::xefg_stage_timing::Provider(), "SceneLayerDx12Take", TraceLoggingLevel(5),
         TraceLoggingUInt64(epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
         TraceLoggingUInt64(buffer, "ApplicationColor"), TraceLoggingUInt32(color->GetDesc().Format, "ColorFormat"),
@@ -3357,7 +3371,17 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
         TraceLoggingUInt32(held ? copy->image->GetDesc().Format : DXGI_FORMAT_UNKNOWN, "CandidateFormat"),
         TraceLoggingBool(layer_submitted, "Submitted"), TraceLoggingString(probe ? probe->Reason() : "", "Reason"),
         TraceLoggingBool(probe && probe->Spread(), "Spread"),
-        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(layers->images.hudless.texture.Get()), "Handoff"));
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(layers->images.hudless.texture.Get()), "Handoff"),
+        TraceLoggingString(last, "LastWrite"), TraceLoggingString(input, "InputWrite"),
+        TraceLoggingString(tracked, "TrackedInputs"), TraceLoggingString(observed.route, "Route"),
+        TraceLoggingUInt64(observed.queue, "Queue"), TraceLoggingUInt64(observed.prior_queue, "PriorQueue"),
+        TraceLoggingBool(observed.local.drawn, "LocalDrawn"), TraceLoggingBool(observed.local.replaced, "LocalReplaced"),
+        TraceLoggingBool(observed.local.lost, "LocalLost"), TraceLoggingBool(observed.local.saved, "LocalSaved"),
+        TraceLoggingUInt32(observed.local.over, "LocalOver"), TraceLoggingBool(observed.prior.drawn, "PriorDrawn"),
+        TraceLoggingBool(observed.prior.scene, "PriorScene"), TraceLoggingBool(observed.prior.saved, "PriorSaved"),
+        TraceLoggingUInt32(observed.prior.over, "PriorOver"), TraceLoggingBool(observed.final_frame.drawn, "Drawn"),
+        TraceLoggingBool(observed.final_frame.scene, "Scene"), TraceLoggingBool(observed.final_frame.saved, "Saved"),
+        TraceLoggingUInt32(observed.final_frame.over, "Over"), TraceLoggingBool(observed.uncertain, "Uncertain"));
   };
 #endif
   if (!copy && (!extra || !extra->hudless)) {

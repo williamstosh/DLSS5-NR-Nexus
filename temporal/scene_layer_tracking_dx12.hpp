@@ -14,6 +14,9 @@ inline void Invalidate(api::command_list* list, ID3D12Resource* before, ID3D12Re
   const auto lose = [&](const std::shared_ptr<Output>& output) {
     if (auto* recording = Find(list, true)) {
       auto& write = recording->writes[output];
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+      write.probe.Begin("alias");
+#endif
       write.Lose();
       write.interface_draws = {};
       write.discarded = true;
@@ -37,9 +40,19 @@ inline void Invalidate(api::command_list* list, ID3D12Resource* before, ID3D12Re
 
 inline void LastCopy(Recording& recording, Write& write, const std::shared_ptr<Output>& source) {
   write.source = source;
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+  if (write.probe.pass.operation) write.probe.source_tag = reinterpret_cast<uintptr_t>(source.get());
+#endif
   const auto it = recording.writes.find(source);
   if (it != recording.writes.end()) {
     write.prefix = it->second;
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+    if (write.probe.pass.operation) {
+      write.probe.local = write.prefix.part;
+      write.probe.local.saved = bool(write.prefix.before);
+      write.probe.input = it->second.probe.pass;
+    }
+#endif
   }
 }
 
@@ -80,22 +93,32 @@ inline void Save(api::command_list* list, Recording& recording, Write& write) {
 }
 
 struct LastPass : BoundPixels {
+  Snapshot Rejected([[maybe_unused]] const char* reason) const {
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+    if (probe) probe->redraw = reason;
+#endif
+    return {};
+  }
+
   template <typename DrawCall>
   Snapshot Redraw(api::command_list* list, const Recording& recording, const Output& source,
                   const InterfaceDraws& layer, const Snapshot& picture, DrawCall draw) const {
-    if (!replay) return {};
+    if (!replay) return Rejected("shader");
     const auto& target = *recording.target;
     const auto format = layers::Storage(recording.view);
     if (format == DXGI_FORMAT_UNKNOWN || (target.shape.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
-        || (!picture && Pictures::InputFormat(layer.view) == DXGI_FORMAT_UNKNOWN)) return {};
+        || (!picture && Pictures::InputFormat(layer.view) == DXGI_FORMAT_UNKNOWN)) return Rejected("view");
     auto* image = reinterpret_cast<ID3D12Resource*>(source.buffer);
     const auto state_mask = State(image);
-    if (state_mask == UINT_MAX || !(state_mask & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) return {};
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+    if (probe) probe->state_mask = state_mask;
+#endif
+    if (state_mask == UINT_MAX || !(state_mask & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) return Rejected("state");
     auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
     renodx::utils::directx::NativeFromReShadeProxy(&commands);
-    if (!commands || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return {};
+    if (!commands || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return Rejected("list");
     Microsoft::WRL::ComPtr<ID3D12Device> device;
-    if (FAILED(commands->GetDevice(IID_PPV_ARGS(&device)))) return {};
+    if (FAILED(commands->GetDevice(IID_PPV_ARGS(&device)))) return Rejected("device");
     const InjectedCommandScope injected;
     auto shape = target.shape;
     shape.Format = recording.view == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? DXGI_FORMAT_R8G8B8A8_TYPELESS
@@ -103,19 +126,23 @@ struct LastPass : BoundPixels {
     Snapshot held, result;
     {
       std::lock_guard lock(pool_mutex);
-      if (!target.attached.load(std::memory_order_acquire) || !source.attached.load(std::memory_order_acquire)) return {};
+      if (!target.attached.load(std::memory_order_acquire) || !source.attached.load(std::memory_order_acquire)) return Rejected("detached");
       held = AcquireFromPool(snapshots, device.Get(), source.shape, false);
       result = AcquireFromPool(redrawn, device.Get(), shape, false, true);
     }
     ReplayViews views;
-    if (!held || !result || !views.Prepare(device.Get(), result->heap, result->image.Get(),
-        reinterpret_cast<ID3D12Resource*>(target.buffer), recording.view, image, layer.view)) return {};
+    if (!held || !result) return Rejected("pool");
+    if (!views.Prepare(device.Get(), result->heap, result->image.Get(),
+        reinterpret_cast<ID3D12Resource*>(target.buffer), recording.view, image, layer.view)) return Rejected("views");
     result->recording = submission::ObserveRecording(commands);
-    if (!result->recording) return {};
+    if (!result->recording) return Rejected("recording");
     submission::TrackUse(commands, held->image.Get(), submission::UseKind::kIndependentGuide);
     submission::TrackUse(commands, result->image.Get(), submission::UseKind::kIndependentGuide);
     views.Record(commands, image, state_mask, held->image.Get(), result->image.Get(), layer.clear.data(),
                  picture ? picture->image.Get() : nullptr, [&] { draw(commands); });
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+    if (probe) probe->redraw = "recorded";
+#endif
     return result;
   }
 };
@@ -137,6 +164,17 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
     const auto kind = recording->depth ? tag.normal : tag.flat;
     const bool quad = instances == 1 && (vertices == 3 || vertices == 4 || vertices == 6)
         && layers::Full(recording->viewport, static_cast<uint32_t>(target.shape.Width), target.shape.Height);
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+    auto* probe = write.probe.Begin("draw");
+    if (probe) {
+      probe->vertices = vertices;
+      probe->instances = instances;
+      probe->view = recording->view;
+      probe->kind = kind;
+      probe->quad = quad;
+      probe->depth = recording->depth;
+    }
+#endif
     if (target.joined.load(std::memory_order_relaxed)) {
       auto& apart = write.interface_draws.draws;
       if (recording->depth && tag.normal != tag.flat) {
@@ -150,6 +188,9 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
     }
     if (quad && kind == layers::Draw::Opaque) {
       LastPass pass;
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+      pass.probe = probe;
+#endif
       if (!recording->depth && pass.Read(list, *recording)) {
         const auto layer = pass.pictures.Joined([&](const layers::Read& image) {
           const auto input = Learn(target, image.id, true);
@@ -157,6 +198,9 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
           std::lock_guard lock(output_mutex);
           return input->score;
         });
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+        if (probe) probe->joined = layer;
+#endif
         if (const auto panel = layer ? Lookup(layer) : nullptr) {
           InterfaceDraws info;
           {
@@ -178,6 +222,15 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
           }
         }
         const auto index = pass.pictures.Picture();
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+        if (probe) {
+          if (index == layers::kSeveralPictures) probe->selection = "several";
+          if (index >= 0) {
+            probe->selected = pass.pictures.images[index].id;
+            probe->selection = target.display ? "untracked" : "offscreen";
+          }
+        }
+#endif
         if (index == layers::kSeveralPictures) {
           if (target.display) {
             write.Replace(true);
@@ -194,11 +247,17 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
           LastCopy(*recording, write, source);
           write.sampled = true;
           const bool same = SameImage(PictureShape(source->shape, picture.format), target.shape);
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+          if (probe) probe->selection = same ? "same" : "transform";
+#endif
           if (!same || source->redraw.load(std::memory_order_relaxed)) {
             // A different display transform needs the actual last shader.
             // A snapshot from another, not-yet-submitted list cannot be
             // substituted here. Only replay an established local picture.
             Snapshot result;
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+            if (probe) probe->redraw = "no-local-snapshot";
+#endif
             if (write.prefix.part.replaced && write.prefix.before) {
               result = pass.Redraw(list, *recording, *source, {}, write.prefix.before, draw);
             }
@@ -241,6 +300,9 @@ inline void Merge(Recording& recording, uint64_t queue, bool presenting = true) 
     if (!presenting) {
       output->current = {};
       output->raw.reset();
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+      output->probe = {};
+#endif
       continue;
     }
     if (write.part.replaced || write.part.lost) {
@@ -248,6 +310,25 @@ inline void Merge(Recording& recording, uint64_t queue, bool presenting = true) 
     }
     const bool direct = write.origin == Origin::DIRECT && write.sampled && write.source
         && write.source->redraw.load(std::memory_order_relaxed);
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+    auto& probe = output->probe = write.probe;
+    if (probe.pass.operation) {
+      probe.queue = queue;
+      probe.route = direct ? "direct" : !write.source ? "list"
+          : write.source->queue && write.source->queue != queue ? "foreign" : "display";
+      // A transform can drop the source before submission. Match that same
+      // tracked object to distinguish an earlier list from an absent prefix.
+      if (probe.source_tag) {
+        const auto it = outputs.find(probe.pass.selected);
+        const auto prior = it != outputs.end() ? it->second.lock() : nullptr;
+        if (prior && reinterpret_cast<uintptr_t>(prior.get()) == probe.source_tag) {
+          probe.prior_queue = prior->queue;
+          probe.prior = prior->current.frame;
+          if (!probe.local.drawn) probe.input = prior->probe.pass;
+        }
+      }
+    }
+#endif
     if (!direct && write.source && (!write.source->queue || write.source->queue == queue)) {
       if (output->current.Display(write, write.source->current, write.prefix) && write.sampled) {
         output->raw = write.source;
@@ -261,6 +342,10 @@ inline void Merge(Recording& recording, uint64_t queue, bool presenting = true) 
     } else {
       output->current.Add(write);
     }
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+    probe.final_frame = output->current.frame;
+    probe.uncertain = output->current.uncertain;
+#endif
   }
   for (const auto& [source, write] : recording.writes) {
     if (source->display || !source->attached.load(std::memory_order_acquire)) continue;
@@ -269,6 +354,9 @@ inline void Merge(Recording& recording, uint64_t queue, bool presenting = true) 
     }
     source->queue = queue;
     source->current.Add(write);
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+    source->probe.pass = write.probe.pass;
+#endif
     if (write.discarded) {
       source->interface_draws = {};
     }
@@ -291,6 +379,9 @@ inline void Bind12(api::command_list* list, uint32_t count, const api::resource_
         recording->target = std::move(output);
         recording->view = static_cast<DXGI_FORMAT>(list->get_device()->get_resource_view_desc(views[i]).format);
       } else {
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+        recording->writes[output].probe.Begin("multiple-targets");
+#endif
         recording->writes[output].Lose();
       }
     }
@@ -307,6 +398,9 @@ inline void BeginPass(api::command_list* list, uint32_t count, const api::render
     recording->target.reset();
     for (uint32_t i = 0; colors && i < count; ++i) {
       if (const auto output = Lookup(list->get_device()->get_resource_from_view(colors[i].view).handle)) {
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+        recording->writes[output].probe.Begin("render-pass");
+#endif
         recording->writes[output].Lose();
       }
     }
@@ -338,6 +432,9 @@ inline bool Clear12(api::command_list* list, api::resource_view view, const floa
     if (auto* recording = Find(list, true)) {
       if (auto output = Lookup(list->get_device()->get_resource_from_view(view).handle)) {
         auto& write = recording->writes[output];
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+        write.probe.Begin("clear");
+#endif
         write.Lose();
         if (color && !count && output->joined.load(std::memory_order_relaxed)) {
           auto& data = write.interface_draws;
@@ -359,6 +456,13 @@ inline bool CopyRegion12(api::command_list* list, api::resource source, uint32_t
     if (auto* recording = Find(list, true)) {
       if (auto output = Lookup(destination.handle)) {
         auto& write = recording->writes[output];
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+        auto* probe = write.probe.Begin("copy");
+        if (probe) {
+          probe->selected = source.handle;
+          probe->selection = output->display ? "partial" : "offscreen";
+        }
+#endif
         const auto full = [&](const api::subresource_box* box) {
           return !box || (!box->left && !box->top && box->right == output->shape.Width
                           && box->bottom == output->shape.Height);
@@ -370,7 +474,13 @@ inline bool CopyRegion12(api::command_list* list, api::resource source, uint32_t
         write.Replace();
         if (!output->display || source_subresource || !full(source_rect)) return;
         const auto input = Learn(*output, source.handle, false);
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+        if (probe) probe->selection = input ? "incompatible" : "untracked";
+#endif
         if (input && SameImage(PictureShape(input->shape, output->shape.Format), output->shape)) {
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+          if (probe) probe->selection = "same";
+#endif
           LastCopy(*recording, write, input);
         }
       }

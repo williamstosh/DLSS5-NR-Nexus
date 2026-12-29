@@ -24,6 +24,9 @@ struct Output {
   InterfaceDraws interface_draws;
   uint64_t queue = 0;
   Boundary<Snapshot> current;
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+  LayerProbe probe;
+#endif
 };
 
 // Shared by rotating swap buffers. Only learn textures actually shown by
@@ -39,6 +42,9 @@ struct Write : Drawing<Snapshot> {
   InterfaceDraws interface_draws;
   bool sampled = false;
   bool discarded = false;
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+  LayerProbe probe;
+#endif
 
   void Lose() {
     Drawing<Snapshot>::Lose();
@@ -138,6 +144,16 @@ struct WatchedOutputs {
   std::shared_ptr<Sources> sources;
   std::weak_ptr<Output> raw;
   Origin origin = Origin::NONE;
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+  LayerProbe probe;
+  struct Votes {
+    uint64_t id;
+    DXGI_FORMAT format;
+    uint32_t score;
+    layers::Apart draws;
+  };
+  std::array<Votes, std::tuple_size_v<decltype(Sources::pictures)>> tracked_inputs{};
+#endif
 
   void RedrawLast() const {
     if (const auto source = raw.lock(); source && source->attached.load(std::memory_order_acquire)
@@ -185,6 +201,12 @@ struct WatchedOutputs {
     whole = false;
     raw.reset();
     origin = Origin::NONE;
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+    probe = {};
+    tracked_inputs = {};
+    size_t tracked = 0;
+    const bool enabled = temporal_backend::xefg_stage_timing::Enabled();
+#endif
     std::lock_guard lock(output_mutex);
     if (sources) {
       for (const auto& image : sources->pictures) {
@@ -192,6 +214,10 @@ struct WatchedOutputs {
         image->current = {};
         image->queue = 0;
         auto& votes = image->interface_draws.draws;
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+        if (enabled) tracked_inputs[tracked++] = {image->buffer, image->shape.Format, image->score, votes};
+        image->probe = {};
+#endif
         image->score = layers::Apartness(image->score, votes);
         votes = {};
       }
@@ -199,6 +225,9 @@ struct WatchedOutputs {
     for (auto& entry : buffers) {
       if (entry->buffer == buffer) {
         auto boundary = std::exchange(entry->current, {});
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+        probe = std::exchange(entry->probe, {});
+#endif
         raw = std::exchange(entry->raw, {});
         whole = boundary.NothingOver();
         if (boundary.frame.Kept()) {

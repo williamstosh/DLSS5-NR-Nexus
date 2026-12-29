@@ -549,6 +549,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
   - `Opaque1`、`Opaque2` 仅在 DEV 采集时记录前两次不透明绘制的真实目标、几何和着色器，以及已有图像读取所见的前四个大纹理槽。`inspected=0` 表示该绘制未进入读取，`reflected=0` 时槽位只说明绑定。`accepted` 记录颜色格式判定，`tracked` 指生产跟踪器已认识该资源。
   - 多图合成时，`candidate` 表示在跟踪该输入，`clear/transparent/black` 描述本轮整图清除及其 alpha 与 RGB。`laid/solid/filled` 分别记录平面叠加、使用深度的绘制和整图覆盖。`score` 是合成时的评分，`joined` 是识别出的独立界面资源。结合 `OffscreenClean`、`BeforeUi` 和同帧 SDK 资源确认从重绘到消费的实际结果。
 - `SceneLayerDx12Take` 记录同一代次和基础帧的实际候选与提交。`Origin` 取 0 无独立候选、1 直接背缓、2 离屏原图、3 末次绘制重放、4 独立界面重绘。`Quiet` 记录完整无叠加帧。`Submitted` 指提交探测命令，`Handoff` 才表示已发布图层纹理。未提交时不沿用上次探测原因。
+  - `LastWrite` 和 `InputWrite` 对应实际提交的最后一次输出写入和所选输入的写入。`read=gathered` 表示完成绑定收集，需结合 `reflected/declaresReads/reads/pictures` 判断能否解析、声明读区间、读取纹理及入选图像。未能解析时，零条记录不能推断游戏没有读取图像。每次最多列出四张图的采样视图。`TrackedInputs` 列出已有跟踪槽位中的资源格式、本帧计分前的分数和清除、叠加情况。
+  - `Route` 区分无对应提交、当前列表、合并输入前缀、保留直接快照和其他队列（`none/list/display/direct/foreign`）。比对 `Queue/PriorQueue`、`Local*`、`Prior*` 和合并后结果定位跨列表交付。`selection=transform` 表示需要显示转换，`redraw=recorded` 仅说明命令已录制。
 - `StandaloneFsrGenerate` 在 FSR 插帧回调记录实际调度结果。用 `Frontend/Epoch/Sequence/ColorVersion` 关联源帧，按 `BackendSequence` 对齐后端。`SourceHudless` 是转换前图层，`Hudless` 是后端使用的图层，零值表示未提供。对照 `Base`、三种格式、`ColorSpace`、`TransferFunction`、`Transformed` 和 `SeparateGui` 判断交付方式。`SdkResult=0` 表示调度成功，GPU 完成与送显另查。
 - `SceneLayerStagedProbe` 记录跨设备候选纹理、实际格式、检测原因和交付目标。按对应代次、序号和资源继续核对 `StandaloneXeFGGuideSource` 的颜色变化及可用图层，再核对 `StandaloneXeFGGuideAccepted` 的输入、实际标签、格式和输出色彩空间。未提供色彩空间时为 `UINT32_MAX`。采集、识别、SDK 接受和物理送显分别统计。
 
