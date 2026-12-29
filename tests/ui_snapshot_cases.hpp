@@ -2338,7 +2338,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const auto item = std::ranges::find_if(rendered_text, [&](const auto& text) {
           return text.window == menu_settings_window() && text.text == value;
         });
-        check(item != rendered_text.end(), std::string("actual gauge renders receipt text: ") + std::string(value));
+        check(item != rendered_text.end(), (std::string("actual gauge renders receipt text: ") + std::string(value)).c_str());
         return item->rect;
       };
       const auto headline = metric(ui::Tr("OS FPS")), base = metric(ui::Tr("Base")), pcl = metric(ui::Tr("PCL"));
