@@ -20,7 +20,9 @@
 #include <utility>
 #include <vector>
 
+#include "../hdr/pass.hpp"
 #include "../temporal_fg_api.hpp"
+#include "dev_xefg_stage_timing.hpp"
 #include "ffx_output_limit.hpp"
 #include "ffx_pacing_settings.hpp"
 #include "ffx_present_writer.hpp"
@@ -41,16 +43,32 @@ struct HostGuiTexture {
   ComPtr<ID3D12Resource> image;
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct GenerationTrace {
+  uintptr_t frontend = 0, hudless = 0, source_hudless = 0, motion = 0, depth = 0;
+  uint64_t epoch = 0, sequence = 0, color_version = 0;
+  DXGI_FORMAT source_format = DXGI_FORMAT_UNKNOWN, hudless_format = DXGI_FORMAT_UNKNOWN;
+  DXGI_COLOR_SPACE_TYPE space = DXGI_COLOR_SPACE_CUSTOM;
+  bool transformed = false, separate_gui = false;
+};
+#endif
+
 struct Slot {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
   ComPtr<ID3D12Resource> color;
+  ComPtr<ID3D12Resource> hudless;
+  bool read_backbuffer = false;
+  uint32_t transfer_function = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
   ComPtr<ID3D12Resource> motion, depth, ui;
   std::shared_ptr<HostGuiTexture> interpolation_gui;
   fg_ui_composition::Binding gui_binding;
   uint64_t value = 0;
   uint64_t backend_sequence = 0, source_epoch = 0, source_sequence = 0, color_version = 0;
   D3D12_RESOURCE_STATES color_state = D3D12_RESOURCE_STATE_COMMON;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  GenerationTrace trace;
+#endif
 };
 
 struct MediaSource {
@@ -107,6 +125,8 @@ struct Window {
   ffxCreateBackendDX12Desc backend_description{};
   ffxCreateContextDescFrameGeneration generation_description{};
   std::vector<Slot> slots;
+  hdr::PassDx12 hudless_pass;
+  bool prior_hudless = false;
   fg_ui_composition::Compositor gui_compositor;
   std::vector<std::shared_ptr<HostGuiTexture>> gui_textures;
   std::shared_ptr<HostGuiTexture> pending_gui, accepted_gui;
@@ -384,12 +404,15 @@ struct Window {
   }
 };
 
+inline uint32_t TransferFunction(DXGI_COLOR_SPACE_TYPE space) {
+  return (space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ
+          : space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709  ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB
+                                                               : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB);
+}
+
 static uint32_t RecordInterpolation(Window* window, const WindowFrameDx12& input, uint64_t backend_sequence,
                                     ID3D12GraphicsCommandList* commands, FfxApiResource color,
                                     FfxApiResource output, bool reset) {
-  const auto transfer = (input.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ
-                         : input.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709  ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB
-                                                                                         : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB);
   const ffxDispatchDescFrameGeneration dispatch{
       .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION},
       .commandList = commands,
@@ -397,7 +420,7 @@ static uint32_t RecordInterpolation(Window* window, const WindowFrameDx12& input
       .outputs = {output},
       .numGeneratedFrames = 1,
       .reset = reset,
-      .backbufferTransferFunction = static_cast<uint32_t>(transfer),
+      .backbufferTransferFunction = TransferFunction(input.color_space),
       .minMaxLuminance = {input.minimum_luminance, input.maximum_luminance},
       .generationRect = {0, 0, static_cast<int32_t>(window->description.Width), static_cast<int32_t>(window->description.Height)},
       .frameID = backend_sequence};
@@ -407,19 +430,50 @@ static uint32_t RecordInterpolation(Window* window, const WindowFrameDx12& input
 static ffxReturnCode_t Generate(ffxDispatchDescFrameGeneration* parameters, void* context) {
   auto* window = static_cast<Window*>(context);
   ComPtr<ID3D12Resource> source;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  GenerationTrace trace;
+#endif
   {
     std::shared_lock lock(window->observation_mutex);
     const auto slot = std::find_if(window->slots.begin(), window->slots.end(), [&](const auto& value) {
       return value.backend_sequence == parameters->frameID;
     });
     if (slot == window->slots.end()) return FFX_API_RETURN_ERROR_PARAMETER;
-    source = slot->color;
+    if (!slot->read_backbuffer) {
+      source = slot->color;
+    }
+    // A default FP16 swapchain may never receive SetColorSpace1. Use the
+    // same transfer as the actual prepared source, retaining SDK luminance.
+    parameters->backbufferTransferFunction = slot->transfer_function;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    trace = slot->trace;
+#endif
   }
-  parameters->presentColor = Resource(source.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+  if (source) {
+    parameters->presentColor = Resource(source.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+  }
   // A genuine reset was already dispatched into scratch for this source epoch.
   // The proxy's enable toggle cannot erase that prepared adjacent-frame history.
   parameters->reset = false;
   const auto result = window->dispatch(&window->generation_context, &parameters->header);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (xefg_stage_timing::Enabled()) {
+    auto* base = static_cast<ID3D12Resource*>(parameters->presentColor.resource);
+    const auto desc = (base ? base->GetDesc() : D3D12_RESOURCE_DESC{});
+    TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneFsrGenerate", TraceLoggingLevel(5),
+        TraceLoggingUInt64(trace.frontend, "Frontend"), TraceLoggingUInt64(trace.epoch, "Epoch"),
+        TraceLoggingUInt64(trace.sequence, "Sequence"), TraceLoggingUInt64(trace.color_version, "ColorVersion"),
+        TraceLoggingUInt64(parameters->frameID, "BackendSequence"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(base), "Base"), TraceLoggingUInt64(trace.hudless, "Hudless"),
+        TraceLoggingUInt64(trace.source_hudless, "SourceHudless"), TraceLoggingUInt64(trace.motion, "Motion"),
+        TraceLoggingUInt64(trace.depth, "Depth"), TraceLoggingUInt32(desc.Format, "BaseFormat"),
+        TraceLoggingUInt32(trace.hudless_format, "HudlessFormat"), TraceLoggingUInt32(trace.source_format, "SourceHudlessFormat"),
+        TraceLoggingUInt32(trace.space, "ColorSpace"), TraceLoggingUInt32(parameters->backbufferTransferFunction, "TransferFunction"),
+        TraceLoggingUInt32(static_cast<UINT>(desc.Width), "Width"), TraceLoggingUInt32(desc.Height, "Height"),
+        TraceLoggingUInt32(result, "SdkResult"), TraceLoggingBool(trace.transformed, "Transformed"),
+        TraceLoggingBool(trace.separate_gui, "SeparateGui"));
+  }
+#endif
   if (result == FFX_API_RETURN_OK) {
     std::unique_lock lock(window->observation_mutex);
     ++window->status.generated_dispatches;
@@ -555,11 +609,16 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
 static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHostGuiDx12(
     void* context, const renodx::addons::dlss5::temporal_backend::WindowFrameDx12* frame,
     renodx::addons::dlss5::temporal_backend::WindowReceiptDx12* receipt,
-    ID3D12Resource* scene_without_gui, ID3D12Resource* host_gui_layer) noexcept {
+    ID3D12Resource* scene_without_gui, ID3D12Resource* host_gui_layer,
+    renodx::addons::dlss5::temporal_backend::ResolveFsrHudlessDx12Fn resolve_hudless = nullptr,
+    IDXGISwapChain4* application = nullptr) noexcept {
   using namespace renodx::addons::dlss5::temporal_backend;
   if (context == nullptr || frame == nullptr || receipt == nullptr) return WindowResult::INVALID_INPUT;
   *receipt = {};
   try {
+    FsrHudlessDx12 hudless;
+    const bool resolved = resolve_hudless && application && frame->enabled && !frame->media.identified
+                          && frame->final_color && frame->motion && resolve_hudless(application, frame, &hudless);
     auto* window = static_cast<fg_dx12::Window*>(context);
     std::unique_lock control_lock(window->control_mutex);
     window->output_limit_source_active = frame->enabled;
@@ -690,6 +749,7 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
       window->destroy(&window->generation_context, nullptr);
       window->generation_context = nullptr;
       window->slots.clear();
+      window->hudless_pass = {};
       window->reset_output.Reset();
       window->color_space = frame->color_space;
       window->inverted_depth = frame->inverted_depth;
@@ -755,20 +815,6 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
       return receipt->result;
     }
     const bool separate_gui = current_gui != nullptr;
-    const bool reset = separate_gui != window->prior_separate_gui
-                       || !window->history_valid || frame->discontinuity || frame->source_epoch != window->source_epoch
-                       || frame->source_sequence != window->source_sequence + 1 || frame->nr_edited != window->prior_nr_edited
-                       || media != window->prior_media || (media && frame->media.clock != window->prior_media_clock);
-    if (reset) {
-      window->Disable();
-      window->Wait();
-    }
-    if (separate_gui && !reset && window->warm_sources >= 6 && window->accepted_gui != nullptr
-        && window->gui_compositor.PrepareOwnedFfxDescriptors(
-            &slot.gui_binding, window->accepted_gui->image.Get()).result != fg_ui_composition::Result::READY) {
-      receipt->result = WindowResult::HOST_GUI_FAILED;
-      return receipt->result;
-    }
     if (frame->depth == nullptr && !window->fallback_depth.Ensure(window->device.Get(), motion)) return WindowResult::FAILED;
     Microsoft::WRL::ComPtr<ID3D12Resource> application_buffer;
     if (FAILED(window->swapchain->GetBuffer(index, IID_PPV_ARGS(&application_buffer)))
@@ -779,6 +825,102 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
                                            .Transition = {.pResource = image, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = before, .StateAfter = after}};
       slot.commands->ResourceBarrier(1, &barrier);
     };
+    constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+    const auto snapshot = [&](ID3D12Resource* source, D3D12_RESOURCE_STATES state,
+                              ID3D12Resource* target, D3D12_RESOURCE_STATES previous) {
+      transition(source, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      transition(target, previous, D3D12_RESOURCE_STATE_COPY_DEST);
+      slot.commands->CopyResource(target, source);
+      transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+      transition(target, D3D12_RESOURCE_STATE_COPY_DEST, read);
+    };
+
+    // FFX reads both a composited color and an optional HUD-less color. Its
+    // swapchain already keeps the former alive through the interpolation
+    // callback, so the regular slot snapshot can usually hold the latter.
+    bool use_hudless = resolved && hudless.texture && hudless.texture != frame->final_color
+                       && hudless.texture != application_buffer.Get() && hudless.texture != scene_without_gui
+                       && (hudless.producer_fence != nullptr) == (hudless.producer_value != 0)
+                       && hudless.producer_value != UINT64_MAX;
+    if (use_hudless) {
+      const auto image = hudless.texture->GetDesc();
+      const auto family = fg_ui_composition::FormatFamily(color.Format);
+      const auto mode = hudless.color_transform.mode;
+      const bool compatible = (hudless.transform_color ? mode != 3 && mode != 4 && mode <= 7
+                               : image.Format == color.Format || (family != DXGI_FORMAT_UNKNOWN
+                                                                  && family == fg_ui_composition::FormatFamily(image.Format)));
+      use_hudless = compatible && image.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && image.Width == color.Width && image.Height == color.Height && image.DepthOrArraySize == 1
+                    && image.MipLevels == 1 && image.SampleDesc.Count == 1;
+    }
+    if (use_hudless && hudless.producer_fence && (hudless.producer_fence != frame->producer_fence
+        || hudless.producer_value > frame->producer_value)) {
+      const auto done = hudless.producer_fence->GetCompletedValue();
+      use_hudless = done != UINT64_MAX && (done >= hudless.producer_value
+          || SUCCEEDED(window->queue->Wait(hudless.producer_fence, hudless.producer_value)));
+    }
+    const bool read_backbuffer = use_hudless && !separate_gui && !hudless.transform_color
+        && !(application_buffer->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+    // With an independent host GUI, presentColor must exclude only that
+    // GUI. Keep the game's own HUD in it so FFX can extract the difference.
+    if (use_hudless && !read_backbuffer && !slot.hudless) {
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      auto desc = slot.color->GetDesc();
+      desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+      use_hudless = SUCCEEDED(window->device->CreateCommittedResource(
+          &heap, D3D12_HEAP_FLAG_NONE, &desc, read, nullptr, IID_PPV_ARGS(&slot.hudless)));
+      if (use_hudless) {
+        const auto bytes = window->device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+        std::unique_lock lock(window->observation_mutex);
+        window->status.gpu_memory_bytes += bytes;
+      }
+    }
+    if (use_hudless && !read_backbuffer) {
+      if (hudless.transform_color) {
+        transition(hudless.texture, hudless.state, common);
+        transition(slot.hudless.Get(), read, common);
+        const auto previous_bytes = window->hudless_pass.ScratchBytes();
+        use_hudless = SUCCEEDED(window->hudless_pass.Record(
+            {.queue = window->queue.Get(), .commands = slot.commands.Get(), .input = hudless.texture,
+             .output = slot.hudless.Get(), .slot = index}, hudless.color_transform));
+        transition(hudless.texture, common, hudless.state);
+        transition(slot.hudless.Get(), common, read);
+        if (window->hudless_pass.ScratchBytes() != previous_bytes) {
+          std::unique_lock lock(window->observation_mutex);
+          window->status.gpu_memory_bytes += window->hudless_pass.ScratchBytes() - previous_bytes;
+        }
+      } else {
+        snapshot(hudless.texture, hudless.state, slot.hudless.Get(), read);
+      }
+    } else if (slot.hudless) {
+      const auto desc = slot.hudless->GetDesc();
+      const auto bytes = window->device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+      slot.hudless.Reset();
+      std::unique_lock lock(window->observation_mutex);
+      window->status.gpu_memory_bytes -= bytes;
+    }
+    const bool reset = separate_gui != window->prior_separate_gui || use_hudless != window->prior_hudless
+                       || !window->history_valid || frame->discontinuity || frame->source_epoch != window->source_epoch
+                       || frame->source_sequence != window->source_sequence + 1 || frame->nr_edited != window->prior_nr_edited
+                       || media != window->prior_media || (media && frame->media.clock != window->prior_media_clock);
+    if (reset) {
+      window->Disable();
+      window->Wait();
+      if ((!use_hudless || !hudless.transform_color) && window->hudless_pass.ScratchBytes()) {
+        const auto bytes = window->hudless_pass.ScratchBytes();
+        window->hudless_pass.RetireBuffers();
+        std::unique_lock lock(window->observation_mutex);
+        window->status.gpu_memory_bytes -= bytes;
+      }
+    }
+    if (separate_gui && !reset && window->warm_sources >= 6 && window->accepted_gui != nullptr
+        && window->gui_compositor.PrepareOwnedFfxDescriptors(
+            &slot.gui_binding, window->accepted_gui->image.Get()).result != fg_ui_composition::Result::READY) {
+      slot.commands->Close();
+      receipt->result = WindowResult::HOST_GUI_FAILED;
+      return receipt->result;
+    }
     slot.motion = frame->motion;
     slot.depth = frame->depth;
     // A missing depth here has already passed the independent owner's motion and view checks.
@@ -786,8 +928,8 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
       slot.depth = window->fallback_depth.Record(slot.commands.Get());
     }
     slot.ui = frame->ui;
-    auto* estimation_color = frame->final_color;
-    auto estimation_color_state = frame->color_state;
+    auto* estimation_color = (read_backbuffer ? hudless.texture : frame->final_color);
+    auto estimation_color_state = (read_backbuffer ? hudless.state : frame->color_state);
     if (separate_gui) {
       estimation_color = scene_without_gui;
       estimation_color_state = D3D12_RESOURCE_STATE_COMMON;
@@ -797,16 +939,12 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
       transition(current_gui->image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
       transition(host_gui_layer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
     }
-    transition(estimation_color, estimation_color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    transition(slot.color.Get(), slot.color_state, D3D12_RESOURCE_STATE_COPY_DEST);
-    slot.commands->CopyResource(slot.color.Get(), estimation_color);
-    transition(estimation_color, D3D12_RESOURCE_STATE_COPY_SOURCE, estimation_color_state);
-    transition(slot.color.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    snapshot(estimation_color, estimation_color_state, slot.color.Get(), slot.color_state);
     if (application_buffer.Get() != frame->final_color) {
       transition(application_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
       // The physical B remains the complete, once-composited host color.
-      auto* base = (separate_gui ? frame->final_color : slot.color.Get());
-      const auto base_state = (separate_gui ? frame->color_state : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      auto* base = (separate_gui || read_backbuffer ? frame->final_color : slot.color.Get());
+      const auto base_state = (separate_gui || read_backbuffer ? frame->color_state : read);
       transition(base, base_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
       slot.commands->CopyResource(application_buffer.Get(), base);
       transition(base, D3D12_RESOURCE_STATE_COPY_SOURCE, base_state);
@@ -820,6 +958,8 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
       slot.source_epoch = frame->source_epoch;
       slot.source_sequence = frame->source_sequence;
       slot.color_version = frame->color_version;
+      slot.read_backbuffer = read_backbuffer;
+      slot.transfer_function = fg_dx12::TransferFunction(frame->color_space);
       if (separate_gui) slot.interpolation_gui = window->accepted_gui;
     }
     const ffxDispatchDescFrameGenerationPrepare prepare{
@@ -831,8 +971,17 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
     // subsequent base's subtitle twice or at the wrong presentation time.
     const bool manual = media && stable && window->media_present.interpolation_due > 0
                         && (frame->ui == nullptr || frame->media.interpolation_ui_known);
+    auto* const clean = (read_backbuffer ? slot.color.Get() : slot.hudless.Get());
     const ffxConfigureDescFrameGeneration configuration{
-        .header = {.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION}, .swapChain = window->swapchain, .presentCallback = (!media && frame->ui == nullptr ? fg_dx12::Present : nullptr), .presentCallbackUserContext = window, .frameGenerationCallback = fg_dx12::Generate, .frameGenerationCallbackUserContext = window, .frameGenerationEnabled = generate, .allowAsyncWorkloads = false, .generationRect = {0, 0, static_cast<int32_t>(color.Width), static_cast<int32_t>(color.Height)}, .frameID = backend_sequence};
+        .header = {.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION},
+        .swapChain = window->swapchain,
+        .presentCallback = (!media && frame->ui == nullptr ? fg_dx12::Present : nullptr),
+        .presentCallbackUserContext = window,
+        .frameGenerationCallback = fg_dx12::Generate, .frameGenerationCallbackUserContext = window,
+        .frameGenerationEnabled = generate, .allowAsyncWorkloads = false,
+        .HUDLessColor = fg_dx12::Resource(use_hudless ? clean : nullptr, FFX_API_RESOURCE_STATE_COMPUTE_READ),
+        .generationRect = {0, 0, static_cast<int32_t>(color.Width), static_cast<int32_t>(color.Height)},
+        .frameID = backend_sequence};
     window->provider_configured = true;
     uint32_t code = window->ConfigureGeneration(configuration);
     if (code == FFX_API_RETURN_OK) code = window->dispatch(&window->generation_context, &prepare.header);
@@ -843,14 +992,16 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
     if (code == FFX_API_RETURN_OK && !media) code = window->configure(&window->swapchain_context, &ui.header);
     if (code == FFX_API_RETURN_OK && !generate) {
       transition(window->reset_output.Get(), window->reset_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      code = fg_dx12::RecordInterpolation(window, *frame, backend_sequence, slot.commands.Get(),
-                                          fg_dx12::Resource(slot.color.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ),
+      const auto present_color = (read_backbuffer ? fg_dx12::Resource(application_buffer.Get(), FFX_API_RESOURCE_STATE_PRESENT)
+                                                  : fg_dx12::Resource(slot.color.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ));
+      code = fg_dx12::RecordInterpolation(window, *frame, backend_sequence, slot.commands.Get(), present_color,
                                           fg_dx12::Resource(window->reset_output.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS), reset);
     }
     FgGuideTicketDx12 layer_view;
     if (code == FFX_API_RETURN_OK && FgGuideTicketDx12::Wanted()) {
       layer_view.Record({.commands = slot.commands.Get(), .motion = slot.motion.Get(), .depth = slot.depth.Get(),
-          .color = slot.color.Get(), .fence = window->fence.Get(), .context = reinterpret_cast<uintptr_t>(window),
+          .color = (use_hudless ? clean : slot.color.Get()), .fence = window->fence.Get(),
+          .context = reinterpret_cast<uintptr_t>(window),
           .epoch = frame->source_epoch, .sequence = frame->source_sequence,
           .width = static_cast<uint32_t>(motion.Width), .height = motion.Height,
           .output_width = static_cast<uint32_t>(color.Width), .output_height = color.Height,
@@ -880,6 +1031,7 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
     window->source_sequence = frame->source_sequence;
     window->prior_nr_edited = frame->nr_edited;
     window->prior_separate_gui = separate_gui;
+    window->prior_hudless = use_hudless;
     window->pending_gui = std::move(current_gui);
     window->prior_media = media;
     window->prior_media_clock = frame->media.clock;
@@ -890,6 +1042,17 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
     }
     {
       std::unique_lock lock(window->observation_mutex);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      slot.trace = {
+          .frontend = reinterpret_cast<uintptr_t>(application),
+          .hudless = reinterpret_cast<uintptr_t>(configuration.HUDLessColor.resource),
+          .source_hudless = reinterpret_cast<uintptr_t>(resolved ? hudless.texture : nullptr),
+          .motion = reinterpret_cast<uintptr_t>(slot.motion.Get()), .depth = reinterpret_cast<uintptr_t>(slot.depth.Get()),
+          .epoch = frame->source_epoch, .sequence = frame->source_sequence, .color_version = frame->color_version,
+          .source_format = (resolved && hudless.texture ? hudless.texture->GetDesc().Format : DXGI_FORMAT_UNKNOWN),
+          .hudless_format = (use_hudless ? clean->GetDesc().Format : DXGI_FORMAT_UNKNOWN),
+          .space = frame->color_space, .transformed = use_hudless && hudless.transform_color, .separate_gui = separate_gui};
+#endif
       ++window->status.prepared_sources;
       if (manual) ++window->status.generated_dispatches;
       if (reset) ++window->status.reset_dispatches;
@@ -1125,6 +1288,7 @@ extern "C" __declspec(dllexport) void NexusTemporalBeginWindowResizeDx12(void* c
   if (window->generation_context != nullptr) window->destroy(&window->generation_context, nullptr);
   window->generation_context = nullptr;
   window->slots.clear();
+  window->hudless_pass = {};
   window->reset_output.Reset();
   window->maximum_render_width = 0;
   window->maximum_render_height = 0;

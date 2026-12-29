@@ -34,6 +34,7 @@
 #include "../temporal/dx11_frontend.hpp"
 #include "../temporal/fg_dx12.hpp"
 #include "../temporal/standalone_xefg_output_factory.hpp"
+#include "d3d12_test_gpu.hpp"
 #include "hdr_frontend11_cases.hpp"
 
 using Microsoft::WRL::ComPtr;
@@ -839,6 +840,153 @@ int wmain(int count, wchar_t** arguments) {
                               || managed_fullscreen_repeat || managed_resize_buffer_count;
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+    if (gui_mode == L"--fsr-hudless") {
+      d3d12_test::Gpu gpu;
+      ComPtr<ID3D12InfoQueue> errors;
+      gpu.device.As(&errors);
+      static ffxConfigureDescFrameGeneration configuration;
+      static ffxDispatchDescFrameGeneration dispatch;
+      static backend::FsrHudlessDx12 layer;
+      const auto resolve = +[](IDXGISwapChain4* application, const backend::WindowFrameDx12* frame,
+                               backend::FsrHudlessDx12* result) noexcept {
+        if (!application || frame->source_epoch != 1 || !layer.texture) return false;
+        *result = layer;
+        return true;
+      };
+      const auto pixels = [&](ID3D12Resource* image, D3D12_RESOURCE_STATES state) {
+        const auto transfer = gpu.CreateTextureTransfer(image);
+        gpu.Transition(image, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(image, transfer);
+        gpu.Transition(image, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+        gpu.Submit();
+        return gpu.ReadTexture(transfer);
+      };
+      constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+      for (auto format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT}) {
+        ComPtr<IDXGISwapChain4> chain;
+        require(SUCCEEDED(gpu.Swapchain(format).As(&chain)), "FSR offscreen swapchain");
+        backend::fg_dx12::Window owner;
+        owner.swapchain = chain.Get();
+        owner.primary_owned = false;
+        owner.device = gpu.device;
+        owner.queue = gpu.queue;
+        require(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&owner.fence))), "FSR fence");
+        owner.create = +[](ffxContext* context, ffxCreateContextDescHeader*, const ffxAllocationCallbacks*) -> ffxReturnCode_t {
+          *context = &configuration;
+          return FFX_API_RETURN_OK;
+        };
+        owner.configure = +[](ffxContext*, const ffxConfigureDescHeader* header) -> ffxReturnCode_t {
+          if (header->type == FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION) {
+            configuration = *reinterpret_cast<const ffxConfigureDescFrameGeneration*>(header);
+          }
+          return FFX_API_RETURN_OK;
+        };
+        owner.dispatch = +[](ffxContext*, const ffxDispatchDescHeader* header) -> ffxReturnCode_t {
+          if (header->type == FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION) {
+            dispatch = *reinterpret_cast<const ffxDispatchDescFrameGeneration*>(header);
+          }
+          return FFX_API_RETURN_OK;
+        };
+        owner.query = +[](ffxContext*, ffxQueryDescHeader*) -> ffxReturnCode_t { return FFX_API_RETURN_ERROR_PARAMETER; };
+        owner.destroy = +[](ffxContext*, const ffxAllocationCallbacks*) -> ffxReturnCode_t { return FFX_API_RETURN_OK; };
+        const bool pq = format == DXGI_FORMAT_R10G10B10A2_UNORM;
+        const bool linear = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        owner.color_space = (pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                               : linear ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        const uint32_t transfer = (pq ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ
+                                 : linear ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB);
+        require(owner.CreateFeature(), "FSR storage");
+        const auto baseline = owner.status.gpu_memory_bytes;
+        const auto color = gpu.Texture(8, 8, format);
+        const auto scene = gpu.Texture(8, 8, format);
+        const auto game = gpu.Texture(8, 8, format);
+        const auto gui = gpu.Texture(8, 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        const auto motion = gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT, read);
+        const auto depth = gpu.Texture(8, 8, DXGI_FORMAT_R32_FLOAT, read);
+        gpu.Write(color.Get(), 0x21);
+        gpu.Write(scene.Get(), 0x33);
+        gpu.Write(game.Get(), 0x42);
+        gpu.Write(gui.Get(), 0);
+        gpu.Transition(scene.Get(), common, read);
+        gpu.Submit();
+        ComPtr<ID3D12Resource> base;
+        require(SUCCEEDED(chain->GetBuffer(0, IID_PPV_ARGS(&base))), "FSR physical B");
+        backend::WindowFrameDx12 frame{.final_color = color.Get(), .motion = motion.Get(), .depth = depth.Get(),
+            .source_epoch = 1, .frame_time_ms = 16.f, .motion_scale_x = 8.f, .motion_scale_y = 8.f,
+            .minimum_luminance = .05f, .maximum_luminance = 1200.f, .color_space = owner.color_space};
+        const auto prepare = [&](bool separate_gui = false) {
+          backend::WindowReceiptDx12 receipt;
+          ++frame.source_sequence;
+          ++frame.color_version;
+          const auto result = PrepareWindowWithHostGuiDx12(&owner, &frame, &receipt, separate_gui ? game.Get() : nullptr,
+              separate_gui ? gui.Get() : nullptr, resolve, chain.Get());
+          require((result == backend::WindowResult::WARMING || result == backend::WindowResult::READY)
+                  && receipt.first_color_read_submitted && receipt.first_read_value, "FSR prepare accepted with read fence");
+          gpu.Submit();
+          require(receipt.first_read_fence->GetCompletedValue() >= receipt.first_read_value, "FSR release covers HUD-less read");
+          return receipt;
+        };
+        layer = {.texture = scene.Get(), .state = read, .producer_fence = gpu.fence.Get(), .producer_value = gpu.serial};
+        require(prepare().reset_to_scratch && configuration.HUDLessColor.resource == owner.slots[0].color.Get()
+                    && dispatch.presentColor.resource == base.Get() && dispatch.backbufferTransferFunction == transfer
+                    && dispatch.minMaxLuminance[1] == 1200.f && owner.status.gpu_memory_bytes == baseline,
+                "FSR scratch distinguishes current B from the slot-owned HUD-less guide");
+        require(pixels(owner.slots[0].color.Get(), read) == pixels(scene.Get(), read)
+                && pixels(base.Get(), common) == pixels(color.Get(), common), "FSR preserved both input colors");
+        for (int i = 0; i < 6; ++i) {
+          require(!prepare().reset_to_scratch, "FSR steady guide history");
+        }
+        ffxDispatchDescFrameGeneration callback{
+            .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION},
+            .presentColor = backend::fg_dx12::Resource(base.Get(), FFX_API_RESOURCE_STATE_PRESENT),
+            .minMaxLuminance = {.01f, 850.f}, .frameID = configuration.frameID};
+        require(configuration.frameGenerationEnabled
+                    && configuration.frameGenerationCallback(&callback, configuration.frameGenerationCallbackUserContext) == FFX_API_RETURN_OK
+                    && dispatch.presentColor.resource == base.Get() && dispatch.backbufferTransferFunction == transfer
+                    && dispatch.minMaxLuminance[1] == 850.f, "FSR real callback uses B and retains output metadata");
+        require(prepare(true).reset_to_scratch && configuration.HUDLessColor.resource == owner.slots[0].hudless.Get()
+                    && dispatch.presentColor.resource == owner.slots[0].color.Get()
+                    && pixels(owner.slots[0].color.Get(), read) == pixels(game.Get(), common)
+                    && pixels(owner.slots[0].hudless.Get(), read) == pixels(scene.Get(), read)
+                    && pixels(base.Get(), common) == pixels(color.Get(), common), "FSR keeps host GUI separate from game HUD");
+        const auto mismatch = gpu.Texture(4, 4, format);
+        const auto gui_desc = gui->GetDesc();
+        const auto gui_bytes = gpu.device->GetResourceAllocationInfo(0, 1, &gui_desc).SizeInBytes;
+        layer = {.texture = mismatch.Get()};
+        require(prepare().reset_to_scratch && !configuration.HUDLessColor.resource && !owner.slots[0].hudless
+                    && owner.status.gpu_memory_bytes == baseline + gui_bytes,
+                "FSR ignores partial guides and retires the auxiliary snapshot");
+        if (linear) {
+          const auto white = gpu.Texture(8, 8, DXGI_FORMAT_R10G10B10A2_UNORM);
+          gpu.Write(white.Get(), 0xff);
+          gpu.Submit();
+          layer = {.texture = white.Get(), .color_transform = {.mode = 5, .output = 2}, .transform_color = true};
+          require(prepare().reset_to_scratch && configuration.HUDLessColor.resource, "FSR HDR conversion");
+          const auto values = pixels(owner.slots[0].hudless.Get(), read);
+          std::array<uint16_t, 4> sample{};
+          std::memcpy(sample.data(), values.data(), sizeof(sample));
+          require(sample[0] == 0x57d0 && sample[1] == 0x57d0 && sample[2] == 0x57d0 && sample[3] == 0x3c00,
+                  "FSR converted PQ white to linear 125.0 with alpha intact");
+          layer.color_transform.mode = 3;
+          require(prepare().reset_to_scratch && !configuration.HUDLessColor.resource
+                      && pixels(base.Get(), common) == pixels(color.Get(), common), "FSR drops an unsupported H without losing B");
+        }
+        layer = {};
+      }
+      if (errors) {
+        for (uint64_t i = 0; i < errors->GetNumStoredMessagesAllowedByRetrievalFilter(); ++i) {
+          size_t size = 0;
+          errors->GetMessage(i, nullptr, &size);
+          std::vector<uint8_t> storage(size);
+          auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+          errors->GetMessage(i, message, &size);
+          require(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, message->pDescription);
+        }
+      }
+      std::cout << "PASS FSR HUD-less and host GUI SDR/PQ/scRGB WARP+MOCK\n";
+      return 0;
+    }
     ComPtr<IDXGIFactory6> factory;
     require(SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))), "DXGI unavailable");
     ComPtr<IDXGIAdapter1> adapter;

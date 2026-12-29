@@ -41,7 +41,8 @@ param(
     [string]$OutputDirectory = "tmp/xefg-tensor-$([guid]::NewGuid().ToString('N'))",
     [switch]$DevControl,
     [string]$ReplayDirectory,
-    [scriptblock]$AnalyzeReplay
+    [scriptblock]$AnalyzeReplay,
+    [string]$ShaderIncludeDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,6 +59,10 @@ if ($ReplayDirectory) {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
+if (-not $ShaderIncludeDirectory) {
+    $ShaderIncludeDirectory = Join-Path $root ($DevControl ? 'build/dev-control/dlss5.include' : 'build/dlss5.include')
+}
+$ShaderIncludeDirectory = (Resolve-Path -LiteralPath $ShaderIncludeDirectory).ProviderPath
 . (Join-Path $root 'tests/test-support.ps1')
 $hostRoot = Join-Path $root '.local/renodx'
 $intel = (Get-Content -LiteralPath (Join-Path $root 'host/temporal-lock.json') -Raw | ConvertFrom-Json).intel_xess
@@ -106,8 +111,8 @@ try {
     & $compiler -T cs_6_2 -E main -Fo $shader $hlsl
     if ($LASTEXITCODE -ne 0) { throw 'Unable to compile the production XeFG depth shader.' }
     $options = @('/nologo', '/std:c++20', '/EHsc', '/utf-8', '/O2', '/W4', '/MT', '/bigobj', '/DNOMINMAX',
-        '/DWIN32_LEAN_AND_MEAN', "/I$root", "/I$sdk/inc", "/I$hostRoot/external/Detours/src",
-        "/I$hostRoot/external/Streamline/include", "/I$hostRoot/external/DLSS/include",
+        '/DWIN32_LEAN_AND_MEAN', "/I$root", "/I$ShaderIncludeDirectory", "/I$sdk/inc", "/I$hostRoot/external/Detours/src",
+        "/I$hostRoot/external/Streamline/include", "/I$hostRoot/external/DLSS/include", "/I$hostRoot/external/reshade",
         "/I$hostRoot/external/json/include", '/sourceDependencies', $inputs, "/Fe$exe", "/Fo$obj")
     if ($DevControl) { $options += '/DNR_NEXUS_DEV_CONTROL' }
     & cl.exe @options $source /link $detours d3d12.lib dxgi.lib dxguid.lib user32.lib advapi32.lib d3dcompiler.lib uuid.lib 2>&1 |

@@ -659,7 +659,7 @@ foreach ($item in $Suite) {
         $vfgFfxLibraries = @('bin/ffx_sdk/ffx_backend_dx12_x64.lib', 'bin/ffx_sdk/ffx_opticalflow_x64.lib',
             'bin/ffx_sdk/ffx_frameinterpolation_x64.lib', 'libs/pix/bin/x64/WinPixEventRuntime.lib') |
             ForEach-Object { Join-Path $ffxSdk $_ }
-        $arguments = @($arguments | Where-Object { $_ -ne '/MT' }) + @('/MD', "/I$ffxApiInclude", "/I$ffxSdk/include")
+        $arguments = @($arguments | Where-Object { $_ -ne '/MT' }) + @('/MD', "/I$ffxApiInclude", "/I$ffxSdk/include", "/I$ShaderIncludeDirectory")
         $link += $vfgFfxLibraries
     }
     if ($item -in @('host-gui-dx12','standalone-xefg','temporal-submission')) { $arguments += "/I$ShaderIncludeDirectory" }
@@ -1215,6 +1215,7 @@ foreach ($item in $Suite) {
                 }
             }
         } elseif ($item -eq 'temporal-baked-gui-dx11') {
+            Invoke-TestProcess $exe $directory 'fsr-hudless' @('--fsr-hudless')
             Invoke-TestProcess $exe $directory 'dx11-hdr-gui-baked' @('--dx11-hdr-gui-baked')
         } elseif ($item -eq 'temporal-baked-gui-dx12') {
             Invoke-TestProcess $exe $directory 'baked-gui' @('--baked-gui')
