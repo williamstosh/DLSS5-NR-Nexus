@@ -2513,6 +2513,7 @@ int main() {
     const ui::MonitorInputs* monitor_fixture = nullptr;
     const ui::MonitorInputs* overview_receipt_fixture = nullptr;
     const update::Snapshot* update_fixture = nullptr;
+    const update::Highlights* update_highlights_fixture = nullptr;
     std::function<void()> draw_scene_report;
     renodx::addons::dlss5::sr::video::Observation carrier_sr_fixture;
     const ui::MonitorInputs* resolution_observed_fixture = nullptr;
@@ -2726,7 +2727,8 @@ int main() {
         ui::SetTheme(runtime::ui_theme_choice.load());
         ui::StyleScope theme;
         ui::PushPanelTheme(theme);
-        ui::DrawUpdatePanel(*update_fixture);
+        ui::DrawUpdatePanel(*update_fixture, true,
+            update_highlights_fixture ? *update_highlights_fixture : ui::CurrentReleaseHighlights());
         snapshot_regions.insert_or_assign("updates", ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
       } else if (monitor_fixture != nullptr) {
         runtime::RefreshUiLanguage();

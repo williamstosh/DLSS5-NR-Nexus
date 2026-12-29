@@ -17,6 +17,9 @@ archive = io.BytesIO()
 with zipfile.ZipFile(archive, "w") as zip_file:
     zip_file.writestr(zipfile.ZipInfo("synthetic.txt"), b"x" * (192 * 1024))
 ZIP = archive.getvalue()
+HIGHLIGHTS = json.dumps({"schema": 1, "version": VERSION,
+    "locales": {"en": ["Synthetic highlights"], "zh-Hans": ["合成速览"]}}, ensure_ascii=False).encode("utf-8")
+
 RACE = threading.Barrier(2, timeout=10)
 LOCK = threading.Lock()
 
@@ -100,8 +103,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "browser_download_url": origin + "/download/" + case,
                 }],
             }
+            if case.startswith("highlights"):
+                release["assets"].append({
+                    "id": 43, "name": f"NR-Nexus-v{VERSION}-highlights.json", "state": "uploaded",
+                    "size": len(HIGHLIGHTS), "browser_download_url": origin + "/highlights/" + case,
+                })
             headers = tuple(("ETag", tag) for tag in validators.get(case, ('"release"',)))
             return self.respond(200, json.dumps(release, ensure_ascii=False).encode("utf-8"), headers)
+        if self.path == "/highlights/highlights":
+            return self.respond(200, HIGHLIGHTS)
+        if self.path == "/highlights/highlights-invalid":
+            return self.respond(200, HIGHLIGHTS.replace(VERSION.encode(), b"11111.0.0"))
+        if self.path == "/highlights/highlights-missing":
+            return self.respond(404)
         if self.path == "/download/reuse":
             return self.respond(302, headers=(("Location", "/download/redirected"),
                                               ("Set-Cookie", "fixture=secret")))

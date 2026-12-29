@@ -197,7 +197,10 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot, bool show_heading 
   draw_open_directory(false);
   draw_failure(snapshot.action_error);
 
-  const bool distinct_release = snapshot.release != nullptr && snapshot.release->version != NR_NEXUS_VERSION;
+  const auto local_version = update::internal::ParseVersion(NR_NEXUS_VERSION);
+  const auto remote_version = snapshot.release ? update::internal::ParseVersion(snapshot.release->version) : std::nullopt;
+  const bool distinct_release = local_version && remote_version && snapshot.release->version != NR_NEXUS_VERSION
+      && update::internal::CompareVersions(*local_version, *remote_version) != update::CheckState::UP_TO_DATE;
   if (distinct_release) {
     ImGui::Spacing();
     SubCaption(snapshot.check_state == update::CheckState::AHEAD ? "Official release" : text::kUpdateAvailable);

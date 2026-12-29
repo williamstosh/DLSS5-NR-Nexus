@@ -152,6 +152,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     scenarios.push_back({.id = "updates-available-en", .page = 3, .action = "updates-available",
                          .language = 1, .width = 450.f});
     scenarios.push_back({.id = "updates-complete-en", .page = 3, .action = "updates-complete", .language = 1});
+    for (int language : {1, 14}) {
+      const auto suffix = (language == 14 ? "-zh" : "-en");
+      scenarios.push_back({.id = std::string("updates-current-highlights") + suffix, .page = 3,
+          .action = "updates-current-highlights", .language = language, .width = 450.f});
+      scenarios.push_back({.id = std::string("updates-available-highlights") + suffix, .page = 3,
+          .action = "updates-available-highlights", .language = language, .width = 450.f});
+    }
     scenarios.push_back({.id = "adaptive-resolution", .action = "adaptive-resolution", .language = 1});
     scenarios.push_back({.id = "adaptive-resolution-zh", .action = "adaptive-resolution", .language = 14});
     for (int language : {1, 14}) {
@@ -615,6 +622,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     std::function<void()> restore_hotkey_fixture;
     std::function<void()> restore_floating_fixture;
     update::Snapshot update_evidence;
+    const auto sample_highlights = update::internal::ParseHighlights(
+        R"({"schema":1,"version":"9.8.7","locales":{"en":["Synthetic first highlight.","Synthetic second highlight.","Synthetic third highlight."],"zh-Hans":["合成第一项速览。","合成第二项速览。","合成第三项速览。"]}})", "9.8.7");
     std::optional<ui::driver_settings::State> saved_carrier_state;
     if (carrier_snapshot) {
       auto& control = ui::driver_settings::state;
@@ -664,8 +673,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         update_evidence.check_state = update::CheckState::FAILED;
         update_evidence.check_error = {.code = update::Error::NETWORK, .os_code = 12007};
       } else {
-        update_evidence.release = UpdateUiRelease();
-        update_evidence.check_state = update::CheckState::UPDATE_AVAILABLE;
+        auto release = UpdateUiRelease();
+        if (scenario.action == "updates-current-highlights") {
+          release->version = NR_NEXUS_VERSION;
+          update_highlights_fixture = &sample_highlights;
+        } else if (scenario.action == "updates-available-highlights") {
+          release->version = "65535.0.0";
+          release->highlights = sample_highlights;
+        }
+        update_evidence.release = release;
+        update_evidence.check_state = (scenario.action == "updates-current-highlights"
+            ? update::CheckState::UP_TO_DATE : update::CheckState::UPDATE_AVAILABLE);
         update_evidence.settings.download_directory = LR"(C:\Downloads\NR Nexus)";
         if (scenario.action == "updates-downloading") {
           update_evidence.download_state = update::DownloadState::DOWNLOADING;
@@ -2461,6 +2479,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       frame(); frame();
       check(runtime::ui_welcomed.load() && runtime::ReadWelcomeCompletion(),
             "the actual Start playing button completes the shared user guide");
+      const auto directory = runtime::WelcomeCompletionPath().parent_path();
+      check(!runtime::ClaimVersionHighlightsAt(directory, NR_NEXUS_VERSION, true, true),
+            "first installation already recorded the installed version: no second automatic guide");
+      check(runtime::ClaimVersionHighlightsAt(directory, "9.8.7", true, true)
+                && !runtime::ClaimVersionHighlightsAt(directory, "9.8.7", true, true),
+            "an available version highlights card is claimed only once across games");
+      check(!runtime::ClaimVersionHighlightsAt(directory, "9.8.8", true, false)
+                && !runtime::ClaimVersionHighlightsAt(directory, "9.8.8", true, true)
+                && !runtime::ClaimVersionHighlightsAt(directory, "9.8.7", true, true),
+            "silent updates and rollback do not cause later duplicate prompts");
+      check(!runtime::ClaimVersionHighlightsAt(directory, "9.8.9", false, true)
+                && !runtime::ClaimVersionHighlightsAt(directory, "9.8.9", true, true),
+            "a version without a summary does not generate an automatic card");
+
       check(runtime::enabled.load() == nr && renodx::addons::dlss5::sr::enabled.load() == sr
                 && renodx::addons::dlss5::hdr::backend.load() == hdr,
             "welcome dismissal never changes rendering settings");
@@ -5838,11 +5870,33 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && shows(update_evidence.release->asset->name) && shows(ui::Tr(ui::text::kUpdateInstallSteps)),
               "completion shows the finished ZIP, its directory, the next destination, the installed directory and replacement steps");
       }
-      if (update_evidence.release != nullptr) {
+      if (scenario.action == "updates-current-highlights") {
+        status = ui::text::kUpdateLatest;
+        const auto* update_window = find("update_check").window;
+        const auto id = ImHashStr("installed_highlights", 0, ImHashStr("nr_updates", 0, update_window->ID));
+        check(items.contains(id), "current installed highlights can be reviewed without a network request");
+        // A full snapshot may already have expanded the fold; open only if needed.
+        const char* first = scenario.language == 14 ? "合成第一项速览。" : "Synthetic first highlight.";
+        if (!shows(first)) click(items.at(id));
+        check(shows(first) && find("update_history").id != 0,
+              "the offline installed notes and release history are both present");
+        check(std::ranges::none_of(items, [](const auto& entry) {
+          return entry.second.label.find("update_download") != std::string::npos;
+        }) && !shows("2026-11-26T10:42:50Z"),
+              "same installed release never duplicates downloadable remote details");
+      } else if (update_evidence.release != nullptr) {
         check(find("update_download").disabled == update_evidence.busy
                   && find("update_release_page").disabled == update_evidence.busy
                   && shows("2026-11-26T10:42:50Z"),
               "release information and explicit actions agree with the snapshot");
+      }
+      if (scenario.action == "updates-available-highlights") {
+        const char* first = scenario.language == 14 ? "合成第一项速览。" : "Synthetic first highlight.";
+        check(shows(first) && find("update_history").id != 0,
+              "new official update defaults to the concise localized summary");
+        const auto* update_window = find("update_check").window;
+        const auto id = ImHashStr("update_full_notes", 0, ImHashStr("nr_updates", 0, update_window->ID));
+        check(items.contains(id), "complete existing release notes remain available on request");
       }
       if (scenario.action == "updates-downloading") {
         std::string label = ui::Tr(ui::text::kUpdateDownloading);
@@ -7720,6 +7774,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     synthetic_monitor_independent = false;
     synthetic_monitor_summary_width = 0.f;
     update_fixture = nullptr;
+    update_highlights_fixture = nullptr;
     if (draw_scene_report) {
       draw_scene_report = {};
       if (rules_snapshot) {
