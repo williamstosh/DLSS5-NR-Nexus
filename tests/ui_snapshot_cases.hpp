@@ -74,6 +74,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           .action = "overview-window-hint", .theme = ui::ThemeId::NEON_VIOLET,
           .language = language, .width = 450.f, .font = 20.f});
     }
+    for (const int language : {1, 14}) {
+      scenarios.push_back({.id = (language == 14 ? "welcome-zh" : "welcome-en"),
+          .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW), .action = "welcome",
+          .theme = ui::ThemeId::NEON_VIOLET, .language = language,
+          .width = (language == 14 ? 450.f : 1080.f), .font = 20.f});
+    }
     scenarios.push_back({.id = "overview-community-zh", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
         .action = "overview-community", .theme = ui::ThemeId::NEON_VIOLET, .language = 14, .width = 450.f, .font = 20.f});
     scenarios.push_back({.id = "overview-community-open-en", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
@@ -753,6 +759,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if (scenario.action == "six-page" || scenario.action == "floating-host" || scenario.action == "gamepad-host"
           || scenario.action == "concept-glass" || scenario.action == "overview-gauge"
           || scenario.action == "overview-window-hint" || scenario.action.starts_with("overview-community")
+          || scenario.action == "welcome"
           || scenario.action == "scene-summary"
           || scenario.action == "tab-motion") return static_cast<Page>(scenario.page);
       if (scene_overview) return Page::OVERVIEW;
@@ -2431,6 +2438,53 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         ui::SetInteractionMotionAllowed(old_motion && old_system_motion);
         ui::ResetInteractionMotion();
       };
+    }
+    if (scenario.action == "welcome") {
+      using Page = ui::menu_navigation::Page;
+      const auto welcome_root = std::filesystem::current_path() / std::filesystem::path(scenario.id);
+      check(SetEnvironmentVariableW(L"LOCALAPPDATA", welcome_root.c_str()) != 0,
+            "isolate shared welcome state in the current D-drive fixture");
+      const auto old_welcome = runtime::ui_welcomed.load();
+      const auto old_checked = runtime::ui_welcome_open_checked;
+      const auto old_revisit = runtime::ui_revisit_welcome;
+      bool old_ini = false;
+      const bool had_ini = renodx::addons::dlss5::configuration::Get(nullptr, runtime::kConfigSection, "UiWelcomed", old_ini);
+      runtime::ui_welcomed = false;
+      runtime::ui_welcome_open_checked = false;
+      runtime::ui_revisit_welcome = false;
+      const auto nr = runtime::enabled.load(), sr = renodx::addons::dlss5::sr::enabled.load();
+      const auto hdr = renodx::addons::dlss5::hdr::backend.load();
+      frame(); frame();
+      check(find("welcome_done").id != 0 && !runtime::ReadWelcomeCompletion(),
+            "the first visible Overview shows the full welcome without completing it");
+      click(find("welcome_done"));
+      frame(); frame();
+      check(runtime::ui_welcomed.load() && runtime::ReadWelcomeCompletion(),
+            "the actual Start playing button completes the shared user guide");
+      check(runtime::enabled.load() == nr && renodx::addons::dlss5::sr::enabled.load() == sr
+                && renodx::addons::dlss5::hdr::backend.load() == hdr,
+            "welcome dismissal never changes rendering settings");
+      const bool card_visible = std::ranges::any_of(rendered_text, [&](const auto& item) {
+        return item.text == ui::Tr(ui::text::kWelcomeTitle);
+      });
+      check(!card_visible, "dismissed guide does not occupy the normal Overview");
+      runtime::ui_menu_page = static_cast<int>(Page::GENERAL);
+      frame(); frame();
+      click(find("quick_start"));
+      frame(); frame();
+      check(runtime::ui_menu_page == static_cast<int>(Page::OVERVIEW) && runtime::ui_revisit_welcome
+                && find("welcome_done").id != 0 && runtime::ReadWelcomeCompletion(),
+            "General Quick start reopens the same welcome without erasing shared completion");
+      restore_floating_fixture = [&, old_welcome, old_checked, old_revisit, old_ini, had_ini] {
+        runtime::ui_welcomed = old_welcome;
+        runtime::ui_welcome_open_checked = old_checked;
+        runtime::ui_revisit_welcome = old_revisit;
+        runtime::ui_return_page.reset();
+        SetEnvironmentVariableW(L"LOCALAPPDATA", profile_fixture_root.c_str());
+        if (had_ini) renodx::addons::dlss5::configuration::Set(nullptr, runtime::kConfigSection, "UiWelcomed", old_ini);
+        else WritePrivateProfileStringA(runtime::kConfigSection, "UiWelcomed", nullptr, ".\\ReShade.ini");
+      };
+      interaction = "first-run guide, actual dismissal and reopened guide; shared completion and settings preserved";
     }
     if (scenario.action.starts_with("overview-community")) {
       frame(); frame();

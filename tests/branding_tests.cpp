@@ -90,7 +90,7 @@ int main() {
       "Streamline multiplier",
       "NVIDIA Streamline requests V-Sync by default. When V-Sync and G-SYNC are active, Reflex automatically caps FPS just below the refresh rate (about 116 FPS at 120 Hz). This is normal; no manual frame cap is needed.",
       "Bridge receives the final image. Choose Present for NR.",
-      text::kSceneDataTip, text::kWelcomeBodyPresent,
+      text::kSceneDataTip, text::kWelcomeFeatures[3],
       "Choose when NR runs. Each pass keeps the same scene data settings.",
       "Scene data was unavailable for this frame",
       "Bridge has no game FG input. Select Nexus FG to process the final image.",

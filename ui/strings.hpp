@@ -592,21 +592,14 @@ inline constexpr const char* kIssueNoticesTip =
     "Shows NR activation, warning and issue notices on the game screen. "
     "Status and diagnostics stay available in the Nexus menu when notices are off.";
 
-// The first-run welcome (U5), shown under the status card until dismissed.
+// User-wide welcome: all five feature roles, not only the original NR route.
 inline constexpr const char* kWelcomeTitle = "Welcome to " NR_NEXUS_NAME;
-inline constexpr const char* kWelcomeBody =
-    "Neural Rendering is NVIDIA's DLSS enhancer.  It works on the image the"
-    " game's own DLSS makes, so DLSS or DLAA has to be on in the game's"
-    " settings.";
-inline constexpr const char* kWelcomeBodyPresent =
-    "Present runs NR on the finished frame. Check Scene data in the monitor to see which inputs were used.";
-inline constexpr const char* kWelcomeSteps[] = {
-    "The card above says whether it is working.  When it is not, a note in"
-    " the game's top-left corner says so, even with this overlay closed.",
-    "The switch below turns it on and off; in game, the key shown beside it"
-    " does the same.",
-    "Strength and the Look section shape the image; a row you changed gets a"
-    " reset arrow.",
+inline constexpr const char* kWelcomeFeatures[] = {
+    "Neural Rendering (NR) enhances details, lighting and textures.",
+    "DLSS Super Resolution (SR) improves clarity and anti-aliasing.",
+    "Frame Generation (FG) increases the displayed frame rate.",
+    "Scene Feed automatically finds game rendering data for more accurate inputs.",
+    "SDR to HDR brings richer brightness and colours.",
 };
 
 // i18n: end

@@ -36623,10 +36623,40 @@ inline void RecreateFeatures() {
 // Developer view toggle.  A setting, not a mode of the injection path, so a
 // plain flag; stored as "modern" or "classic".
 inline std::atomic_bool ui_classic_layout{false};
-// UiWelcomed (U5): the first-run welcome card is dismissed.  Written by its
-// "Got it" button only - not a Setting, so Restore all never brings the
-// welcome back.
+// Welcome completion is user-wide, with the original per-game value retained
+// as a compatibility fallback. It is not a rendering setting or profile.
 inline std::atomic_bool ui_welcomed{false};
+inline bool ui_welcome_open_checked = false;
+inline bool ui_revisit_welcome = false;
+
+inline std::filesystem::path WelcomeCompletionPath() {
+  std::filesystem::path root;
+  if (!profiles::ProfileRoot(root)) return {};
+  return root.parent_path() / L"Interface" / L"welcome.json";
+}
+
+inline bool ReadWelcomeCompletion() {
+  const auto path = WelcomeCompletionPath();
+  presets::Json saved;
+  return !path.empty() && presets::ReadJsonFile(path, &saved) && saved.is_boolean() && saved.get<bool>();
+}
+
+inline void StoreWelcomeCompletion() {
+  const auto path = WelcomeCompletionPath();
+  if (path.empty() || ReadWelcomeCompletion()) return;
+  std::vector<presets::internal::Handle> ancestors;
+  if (!presets::internal::OpenDirectory(path.parent_path(), true, &ancestors, nullptr)) return;
+  presets::WriteJsonFile(path, "true", true, [](const presets::Json& item, std::string*) {
+    return item.is_boolean() && item.get<bool>();
+  });
+}
+
+inline void DismissWelcome() {
+  ui_welcomed = true;
+  ui_revisit_welcome = false;
+  configuration::Set(nullptr, kConfigSection, "UiWelcomed", true);
+  StoreWelcomeCompletion();
+}
 
 // ---- settings (alpha46) ------------------------------------------------------
 // One user setting as the panel sees it: its config key, its value, its
@@ -46257,20 +46287,94 @@ inline void DrawRuntimeStatus(const ui::StatusCard& card, bool overview = false)
       ui_open_present_settings = true;
     }
   }
-  if (!ui_classic_layout.load() && !ui_welcomed.load()) {
-    ImGui::PushID("welcome");
-    if (ui::DrawStatusCard({.tone = ui::CardTone::kIdle,
-                            .glyph = ui::CardGlyph::kInfo,
-                            .title = ui::text::kWelcomeTitle,
-                            .body = PresentHookServes() ? ui::text::kWelcomeBodyPresent : ui::text::kWelcomeBody,
-                            .fix = {ui::text::kWelcomeSteps[0], ui::text::kWelcomeSteps[1], ui::text::kWelcomeSteps[2]},
-                            .fix_count = std::size(ui::text::kWelcomeSteps),
-                            .action = ui::CardAction::kDismiss})) {
-      ui_welcomed = true;
-      configuration::Set(nullptr, kConfigSection, "UiWelcomed", true);
-    }
-    ImGui::PopID();
+}
+
+inline void DrawMenuOpenHint() {
+  const auto key_binding = floating_menu_key.load();
+  const auto bindings = ui::controller::ReadShortcutBindings();
+  const auto key = (key_binding != 0 && !HotkeyBindingConflict(key_binding, 7)
+                        ? VirtualKeyName(key_binding) : std::string{});
+  const ui::controller::ChordGlyph chord{
+      ui::controller::ShortcutOwns(bindings, 7) ? bindings[7] : 0u,
+      ui::controller::EffectiveIconStyle()};
+  ui::StyleScope guidance;
+  guidance.FontSize(ui::SmallFontSize()).Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
+  char message[512]{};
+  if (!key.empty() && chord) {
+    std::snprintf(message, sizeof(message), ui::Tr("Press %s or %s to open the Nexus window."),
+                  key.c_str(), ui::kShortcutGlyphMarker);
+  } else if (!key.empty() || chord) {
+    std::snprintf(message, sizeof(message), ui::Tr("Press %s to open the Nexus window."),
+                  chord ? ui::kShortcutGlyphMarker : key.c_str());
+  } else {
+    std::snprintf(message, sizeof(message), "%s", ui::Tr("Set a shortcut in General to open the Nexus window."));
   }
+  ui::DrawShortcutSentence(message, chord);
+}
+
+inline bool DrawWelcomeCard() {
+  ui::StyleScope card;
+  card.Color(ImGuiCol_ChildBg, ui::CurrentTheme().bg_card)
+      .Var(ImGuiStyleVar_WindowPadding, ImVec2(ui::tokens::kCardPadding, ui::tokens::kCardPadding));
+  bool done = false;
+  const bool visible = ImGui::BeginChild("##welcome_card", ImVec2(0.f, 0.f),
+      ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened);
+  if (visible) {
+    ImGui::PushTextWrapPos(0.f);
+    {
+      ui::StyleScope title;
+      title.FontSize(ImGui::GetFontSize() * 1.15f).Color(ImGuiCol_Text, ui::CurrentTheme().accent);
+      ImGui::TextWrapped("%s", ui::Tr(ui::text::kWelcomeTitle));
+    }
+    ImGui::TextWrapped("%s", ui::Tr("Make your games clearer, smoother and more immersive."));
+    ui::SectionGap();
+    ui::SubCaption("Meet Nexus");
+    for (const char* feature : ui::text::kWelcomeFeatures) {
+      ImGui::Bullet();
+      ImGui::SameLine();
+      ImGui::TextWrapped("%s", ui::Tr(feature));
+    }
+    ui::SectionGap();
+    ImGui::TextWrapped("%s", ui::Tr("Start with the Balanced full-chain preset."));
+    // The guide deliberately shows both actual bindings, irrespective of the
+    // most recent device. Ordinary shortcut labels still follow the device.
+    DrawMenuOpenHint();
+    {
+      ui::StyleScope hint;
+      hint.FontSize(ui::SmallFontSize()).Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
+      constexpr size_t index = static_cast<size_t>(ui::controller::ShortcutAction::MONITOR);
+      const auto key_binding = HotkeyBindings()[index];
+      const auto bindings = ui::controller::ReadShortcutBindings();
+      const auto key = (key_binding != 0 && !HotkeyBindingConflict(key_binding, index)
+                            ? VirtualKeyName(key_binding) : std::string{});
+      const ui::controller::ChordGlyph chord{
+          ui::controller::ShortcutOwns(bindings, index) ? bindings[index] : 0u,
+          ui::controller::EffectiveIconStyle()};
+      char line[256]{};
+      if (!key.empty() && chord) {
+        std::snprintf(line, sizeof(line), ui::Tr("Monitor shortcut: %s or %s."), key.c_str(), ui::kShortcutGlyphMarker);
+      } else if (!key.empty() || chord) {
+        std::snprintf(line, sizeof(line), ui::Tr("Monitor shortcut: %s."),
+                      chord ? ui::kShortcutGlyphMarker : key.c_str());
+      } else {
+        std::snprintf(line, sizeof(line), "%s", ui::Tr("Set a monitor shortcut in General."));
+      }
+      ui::DrawShortcutSentence(line, chord);
+      ImGui::TextWrapped("%s", ui::Tr("Help improve the game knowledge base from Overview."));
+    }
+    ImGui::PopTextWrapPos();
+    {
+      ui::StyleScope button;
+      button.Color(ImGuiCol_Button, ui::CurrentTheme().accent)
+          .Color(ImGuiCol_ButtonHovered, ui::CurrentTheme().accent_hover)
+          .Color(ImGuiCol_ButtonActive, ui::CurrentTheme().accent_active)
+          .Color(ImGuiCol_Text, ui::CurrentTheme().on_accent);
+      done = ui::ActionButton(ui::Tr("Start playing"), "welcome_done");
+    }
+  }
+  ImGui::EndChild();
+  if (done) DismissWelcome();
+  return done;
 }
 
 inline void DrawAbout(bool classic_updates = false) {
@@ -46568,23 +46672,23 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           ui::menu_navigation::PagePosition(static_cast<PanelPage>(ui_menu_page))], nullptr, false, true);
     }
     if (ui_menu_page == static_cast<int>(PanelPage::OVERVIEW)) {
-      if (menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load()) {
-        const auto key_binding = floating_menu_key.load();
-        const auto pad_binding = ui::controller::menu_chord.load();
-        const auto key = (key_binding != 0 && !HotkeyBindingConflict(key_binding, 7)
-                              ? VirtualKeyName(key_binding) : std::string{});
-        const ui::controller::ChordGlyph chord{pad_binding,ui::controller::EffectiveIconStyle()};
-        ui::StyleScope guidance;
-        guidance.FontSize(ui::SmallFontSize()).Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
-        char message[512]{};
-        if (!key.empty() && chord) {
-          std::snprintf(message,sizeof(message),ui::Tr("Press %s or %s to open the Nexus window."),key.c_str(),ui::kShortcutGlyphMarker);
-        } else if (!key.empty() || chord) {
-          std::snprintf(message,sizeof(message),ui::Tr("Press %s to open the Nexus window."),chord?ui::kShortcutGlyphMarker:key.c_str());
-        } else {
-          std::snprintf(message,sizeof(message),"%s",ui::Tr("Set a shortcut in General to open the Nexus window."));
+      // Another game can have completed its guide after our configuration
+      // loaded. One check on the first visible Overview avoids repeating it.
+      if (!ui_welcome_open_checked) {
+        ui_welcome_open_checked = true;
+        if (!ui_welcomed.load() && ReadWelcomeCompletion()) ui_welcomed = true;
+      }
+      const bool show_welcome = !ui_welcomed.load() || ui_revisit_welcome;
+      if (show_welcome) {
+        if (DrawWelcomeCard()) {
+          // The welcome card disappears on the next frame: return to the
+          // overview's first normal controls rather than its old scroll offset.
+          ImGui::SetScrollY(0.f);
+          ui_return_page.reset();
         }
-        ui::DrawShortcutSentence(message,chord);
+        ui::SectionGap();
+      } else if (menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load()) {
+        DrawMenuOpenHint();
       }
       const auto shortcut = DisplayShortcut(ui::controller::ShortcutAction::MONITOR);
       const float available = ImGui::GetContentRegionAvail().x;
@@ -46717,6 +46821,11 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       if (!direct_community) DrawIssueReport(runtime);
       DrawAbout();
     } else {
+      if (ui::ActionButton(ui::Tr("Quick start"), "quick_start")) {
+        ui_revisit_welcome = true;
+        menu_host.scroll[static_cast<int>(PanelPage::OVERVIEW)] = 0.f;
+        JumpUiPage(PanelPage::OVERVIEW);
+      }
       DrawFullscreenMode(text);
       DrawSceneDataSettings(text, runtime);
       DrawHdrOutput(text, runtime);
@@ -48723,7 +48832,9 @@ inline void LoadConfiguration() {
   {
     bool saved_welcomed = false;
     configuration::Get(nullptr, kConfigSection, "UiWelcomed", saved_welcomed);
-    ui_welcomed = saved_welcomed;
+    const bool shared_welcomed = ReadWelcomeCompletion();
+    ui_welcomed = saved_welcomed || shared_welcomed;
+    if (saved_welcomed && !shared_welcomed) StoreWelcomeCompletion();
   }
   {
     bool saved_notice = true;
