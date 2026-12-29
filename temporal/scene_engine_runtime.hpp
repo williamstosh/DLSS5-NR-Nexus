@@ -24,7 +24,6 @@ struct ScreenFrame {
   bool taa_at_scene_size = false, scene_depth = false;
   bool scale_draw = false, draw_delivered = false;
   uint32_t scene_width = 0, scene_height = 0;  // Measured before the game's own stretch.
-  bool camera_picture = false, scene_data_ready = false;
   // The Unity render callback has no arguments. Identify the application
   // interval which armed it, even when several outputs share one device.
   void (*scene)(uintptr_t owner, uint64_t sequence) noexcept = nullptr;
@@ -35,29 +34,12 @@ struct ScreenFrame {
 
   // Select a real source extent before asking the SR consumer to run.
   // A lower game size is already a choice in automatic mode.
-  bool RequestedSourceScale() const noexcept {
-    if (!sr || !ratio || ratio > 10000 || !width || !height || !output_width || !output_height) return false;
+  bool StartSourceScale() const noexcept {
+    if (!independent || !sr || !ratio || ratio > 10000 || !width || !height || !output_width || !output_height) return false;
     const bool native = width == output_width && height == output_height;
     // PlanResolution can ask for eDlaa as well. A game still at a lower
     // size cannot deliver the requested native frame before that ask.
     return ratio == 10000 ? !automatic && !native : !automatic || native;
-  }
-
-  bool StartSourceScale() const noexcept { return independent && RequestedSourceScale(); }
-
-  // As in upstream ResolutionLocked, a borderless Unity game can render
-  // its camera/DSV at a lower size while its actual output stays native.
-  ScreenFrame UnityInput() const noexcept {
-    auto input = *this;
-    if (!independent && !camera_picture && scene_width && scene_height) {
-      input.width = scene_width;
-      input.height = scene_height;
-    }
-    return input;
-  }
-
-  bool LocalUnitySource() const noexcept {
-    return !independent && !d3d12 && scale_draw && scene != nullptr;
   }
 
   bool GameScale() const noexcept {

@@ -120,18 +120,6 @@ int main() try {
   engine::ScreenFrame frame{.sequence = 1, .width = 1920, .height = 1080, .output_width = 1920, .output_height = 1080,
                             .ratio = 6667, .sr = true};
   Check(!frame.StartSourceScale(), "direct passes do not resize the source");
-  auto local_unity = frame;
-  local_unity.scale_draw = true;
-  local_unity.scene = +[](uintptr_t, uint64_t) noexcept {};
-  local_unity.scene_width = 1280;
-  local_unity.scene_height = 720;
-  const auto measured_scene = local_unity.UnityInput();
-  Check(local_unity.LocalUnitySource() && measured_scene.width == 1280 && measured_scene.height == 720
-            && measured_scene.output_width == 1920 && measured_scene.output_height == 1080
-            && measured_scene.RequestedSourceScale() && !measured_scene.StartSourceScale(),
-        "Unity uses the measured low-resolution scene without changing the actual native output");
-  local_unity.camera_picture = true;
-  Check(local_unity.UnityInput().width == frame.width, "a directly observed camera picture precedes inferred depth extent");
   frame.independent = true;
   Check(frame.StartSourceScale() && !frame.delivered, "explicit lower request can start before 1:1 delivery");
   frame.automatic = true;
