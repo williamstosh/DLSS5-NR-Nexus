@@ -78,6 +78,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         .action = "overview-community", .theme = ui::ThemeId::NEON_VIOLET, .language = 14, .width = 450.f, .font = 20.f});
     scenarios.push_back({.id = "overview-community-open-en", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
         .action = "overview-community-open", .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1080.f, .font = 20.f});
+    scenarios.push_back({.id = "overview-community-open-zh", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+        .action = "overview-community-open", .theme = ui::ThemeId::NEON_VIOLET, .language = 14, .width = 450.f, .font = 20.f});
     for (const bool middle : {true, false}) {
       scenarios.push_back({.id = middle ? "tab-motion-mid" : "tab-motion-end", .action = "tab-motion",
           .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1280.f, .font = 20.f});

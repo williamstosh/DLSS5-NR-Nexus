@@ -404,7 +404,7 @@ NR, SR and FG can use different sources in the same frame. Moving an NR pass lea
 
 **Checking a game.** Open **Diagnostics → Scene Feed rules** to see the data version and which readings are available or still learning. The [runtime monitor](#en-capture) shows the inputs actually used. If **Check game settings** appears during gameplay, check the suggested option in the game, such as TAA. Nexus leaves this choice to you.
 
-**Sharing a result.** Select **Submit compatibility report** under **Diagnostics** or in NNM. Review the game ID and results for NR, SR and FG. Leave untested features marked **Unknown**. Hardware details and local rules are optional when available. Select **Preview report**, then **Save JSON locally** or **Open GitHub draft**. Check the public text before submitting it on GitHub. Nothing is submitted automatically.
+**Sharing a result.** In the development plugin, select **You can make Nexus smarter, too!** in Overview or **Contribute my game results** in Diagnostics. NNM offers **Submit compatibility report**. Review the game ID and results for NR, SR and FG, even with Scene Feed off. Leave untested features marked **Unknown**. Hardware details and local scene rules are optional when available. Preview the report, then **Save JSON locally** or **Open GitHub draft**. Check the public text before submitting it on GitHub. Nothing is submitted automatically.
 
 **Keeping the HUD separate.** Nexus gives priority to a matching HUD-free image supplied by the game or a mod. Where the game draws the interface separately, Scene Feed can also capture the scene before the interface is added. With Bridge, this happens in the game. Carrier uses that snapshot. The game can still draw the complete frame when no separate image is available.
 
@@ -1645,7 +1645,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **查看游戏状态。** 打开**诊断 → 场景感知规则**，查看数据版本、可直接读取的项目和仍在学习的项目。要了解功能实际用了哪些输入，请查看[性能监视器](#zh-capture)。若在游玩时看到**检查游戏设置**，可按提示核对游戏内的选项，例如 TAA。是否调整由你决定。
 
-**分享实测结果。** 在**诊断**或 NNM 中选择**提交兼容性报告**，核对游戏 ID 和 NR、超分、补帧的结果。未测功能保留为**未知**。若有硬件信息或本地规则，可选择是否附上。点击**预览报告**，再选择**保存 JSON 到本机**或**打开 GitHub 草稿**。请在 GitHub 上核对公开内容后自行提交，Nexus 不会自动提交。
+**分享实测结果。** 开发版插件可在**概览**点击**你也能让 Nexus 更聪明！**，或在**诊断**选择**贡献我的游戏成果**；NNM 提供**提交兼容性报告**。即使场景感知关闭，也可核对游戏 ID 和 NR、超分、补帧的结果。未测功能保留为**未知**，可选择附上硬件信息及已有的场景感知规则。先预览报告，再选择**保存 JSON 到本机**或**打开 GitHub 草稿**。请在 GitHub 上核对公开内容后自行提交，Nexus 不会自动提交。
 
 **分开处理游戏画面和界面。** Nexus 优先使用游戏或模组直接提供的匹配无 HUD 画面。游戏单独绘制界面时，场景感知也可取得叠加前的场景。使用 Bridge 时由游戏端采集，Carrier 直接使用对应画面。无法分离时，游戏仍可正常绘制完整画面。
 
