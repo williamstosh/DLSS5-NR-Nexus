@@ -188,7 +188,7 @@ inline constexpr Translation kRu[] = {
     {"No lower-resolution input", "Нет входа с меньшим разрешением"},
     {"VSR uses this output.", "Этот выход использует VSR."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Используйте масштабирование игры или мода, замените проверенный проход TAA игры или обработайте итоговое изображение, если это поддерживается."},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "Определять движение и глубину в игре и разрешить экспериментальную замену TAA. При отключении входы SDK и оптический поток остаются доступны."},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "Находит данные о движении и глубине в игре и восполняет недостающие данные о движении для нейронного рендеринга, масштабирования и генерации кадров. В поддерживаемых играх масштабирование может выполняться внутри движка."},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "В режиме «Авто» при запуске используется доступный путь FG. После ручного выбора входа перезапустите игру."},
     {"DLSS SR preset", "Пресет DLSS SR"},
     {"DLSS SR mode", "Режим DLSS SR"},

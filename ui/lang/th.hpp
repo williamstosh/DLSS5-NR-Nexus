@@ -188,7 +188,7 @@ inline constexpr Translation kTh[] = {
     {"No lower-resolution input", "ไม่มีอินพุตที่มีความละเอียดต่ำกว่า"},
     {"VSR uses this output.", "VSR กำลังใช้เอาต์พุตนี้"},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "ใช้การเพิ่มความละเอียดของเกมหรือม็อด แทนที่ขั้นตอน TAA ของเกมที่ผ่านการตรวจสอบแล้ว หรือประมวลผลภาพสุดท้ายหากรองรับ"},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "ตรวจจับการเคลื่อนไหวและความลึกจากเกม และอนุญาตให้ทดลองแทนที่ TAA เมื่อปิดตัวเลือกนี้ยังคงใช้อินพุต SDK และโฟลว์เชิงแสงได้"},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "ตรวจจับการเคลื่อนไหวและความลึกในเกม และเติมข้อมูลการเคลื่อนไหวที่ขาดหายไปสำหรับการเรนเดอร์ด้วยโครงข่ายประสาท การอัปสเกล และการสร้างเฟรม เกมที่รองรับสามารถอัปสเกลภายในเอนจินเกมได้"},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "“อัตโนมัติ” ใช้เส้นทาง FG ที่พร้อมใช้งานเมื่อเริ่มเกม หากเลือกอินพุตเองจะต้องเริ่มเกมใหม่"},
     {"DLSS SR preset", "พรีเซ็ต DLSS SR"},
     {"DLSS SR mode", "โหมด DLSS SR"},

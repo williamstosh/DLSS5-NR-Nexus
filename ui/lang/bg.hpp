@@ -188,7 +188,7 @@ inline constexpr Translation kBg[] = {
     {"No lower-resolution input", "Няма вход с по-ниска разделителна способност"},
     {"VSR uses this output.", "VSR използва този изход."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Използвайте мащабирането на играта или мод, заменете проверен TAA проход на играта или обработете крайното изображение, ако се поддържа."},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "Откривайте движението и дълбочината от играта и разрешете експерименталната замяна на TAA. При изключване входовете от SDK и оптичният поток остават достъпни."},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "Открива движението и дълбочината в играта и допълва липсващите данни за движение за невронно рендиране, мащабиране и генериране на кадри. В поддържаните игри мащабирането може да се извършва в самия игрови енджин."},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "„Авто“ използва наличния път за FG при стартиране. Ръчният избор на вход изисква рестартиране на играта."},
     {"DLSS SR preset", "Профил на DLSS SR"},
     {"DLSS SR mode", "Режим на DLSS SR"},

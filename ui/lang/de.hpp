@@ -188,7 +188,7 @@ inline constexpr Translation kDe[] = {
     {"No lower-resolution input", "Keine Eingabe mit geringerer Auflösung"},
     {"VSR uses this output.", "VSR verwendet diese Ausgabe."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Nutze die Hochskalierung des Spiels oder einer Mod, ersetze einen geprüften TAA-Durchgang des Spiels oder verarbeite das fertige Bild, sofern unterstützt."},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "Erkenne Bewegung und Tiefe im Spiel und erlaube den experimentellen TAA-Ersatz. Auch bei deaktivierter Option bleiben SDK-Eingaben und optischer Fluss verfügbar."},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "Erkennt Bewegung und Tiefe im Spiel und ergänzt fehlende Bewegungsdaten für neuronales Rendering, Upscaling und Frame-Generierung. In unterstützten Spielen kann das Upscaling direkt in der Spiel-Engine erfolgen."},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "„Auto“ wählt beim Start den verfügbaren FG-Pfad. Eine manuell gewählte Eingabe erfordert einen Neustart des Spiels."},
     {"DLSS SR preset", "DLSS-SR-Preset"},
     {"DLSS SR mode", "DLSS-SR-Modus"},

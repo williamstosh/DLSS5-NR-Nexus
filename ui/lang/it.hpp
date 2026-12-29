@@ -188,7 +188,7 @@ inline constexpr Translation kIt[] = {
     {"No lower-resolution input", "Nessun ingresso a risoluzione inferiore"},
     {"VSR uses this output.", "VSR usa questa uscita."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Usa l’upscaling del gioco o di una mod, sostituisci un passaggio TAA verificato del gioco o elabora l’immagine finale se supportato."},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "Rileva movimento e profondità del gioco e consenti la sostituzione sperimentale del TAA. Disattivando questa opzione restano disponibili gli ingressi SDK e il flusso ottico."},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "Rileva il movimento e la profondità del gioco e ricostruisce i dati di movimento mancanti per il rendering neurale, l’upscaling e la generazione dei fotogrammi. Nei giochi compatibili, l’upscaling può avvenire nel motore di gioco."},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "«Auto» usa il percorso FG disponibile all’avvio. Se scegli manualmente un ingresso, devi riavviare il gioco."},
     {"DLSS SR preset", "Preimpostazione DLSS SR"},
     {"DLSS SR mode", "Modalità DLSS SR"},

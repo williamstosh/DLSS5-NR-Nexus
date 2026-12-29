@@ -188,7 +188,7 @@ inline constexpr Translation kSl[] = {
     {"No lower-resolution input", "Ni vhoda z nižjo ločljivostjo"},
     {"VSR uses this output.", "VSR uporablja ta izhod."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Uporabite povečavo ločljivosti iz igre ali moda, zamenjajte preverjeni prehod TAA igre ali obdelajte končno sliko, če je to podprto."},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "Zaznajte gibanje in globino iz igre ter dovolite poskusno zamenjavo TAA. Če možnost izklopite, so vhodi SDK in optični tok še vedno na voljo."},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "Zazna gibanje in globino v igri ter dopolni manjkajoče podatke o gibanju za nevronsko izrisovanje, povečevanje ločljivosti in ustvarjanje sličic. V podprtih igrah lahko povečanje ločljivosti izvede igralni pogon."},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "Možnost »Samodejno« ob zagonu uporabi razpoložljivo pot FG. Ročna izbira vhoda zahteva ponovni zagon igre."},
     {"DLSS SR preset", "Prednastavitev DLSS SR"},
     {"DLSS SR mode", "Način DLSS SR"},

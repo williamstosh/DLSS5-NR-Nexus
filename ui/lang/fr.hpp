@@ -188,7 +188,7 @@ inline constexpr Translation kFr[] = {
     {"No lower-resolution input", "Aucune entrée de résolution inférieure"},
     {"VSR uses this output.", "VSR utilise cette sortie."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Utilisez la mise à l’échelle du jeu ou d’un mod, remplacez une passe TAA vérifiée du jeu ou traitez l’image finale si cette option est prise en charge."},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "Détectez le mouvement et la profondeur du jeu et autorisez le remplacement expérimental du TAA. Les entrées du SDK et le flux optique restent disponibles si vous désactivez cette option."},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "Détecte le mouvement et la profondeur du jeu et complète les données de mouvement manquantes pour le rendu neuronal, la mise à l’échelle et la génération d’images. Dans les jeux compatibles, la mise à l’échelle peut se faire dans le moteur du jeu."},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "« Auto » utilise le chemin FG disponible au démarrage. Si vous imposez une entrée, redémarrez le jeu."},
     {"DLSS SR preset", "Préréglage DLSS SR"},
     {"DLSS SR mode", "Mode DLSS SR"},

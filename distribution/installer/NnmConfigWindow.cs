@@ -218,7 +218,10 @@ namespace NexusSetup
                             if(f.Key=="NRAmdFlowRefinement"||f.Key=="NRNvofPreset")
                                 children.Children.Add(Label(T(f.Key=="NRNvofPreset"?"NVIDIA Optical Flow":"AMD FidelityFX"),14,Muted));
                         }
-                        var label=Label(caption,14);label.ToolTip=f.Owner+" · "+f.Key+" · "+f.Availability;Col(row,label,0);
+                        var label=Label(caption,14);var hint=f.Owner+" · "+f.Key+" · "+f.Availability;
+                        if(doc.SingleProfiles&&f.Key=="NRSceneFeed")
+                            hint=T("Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.")+Environment.NewLine+hint;
+                        label.ToolTip=hint;Col(row,label,0);
                         string v=changes.ContainsKey(f.Key)?changes[f.Key]:f.Value??"";
                         bool enabled=f.Availability=="Available";
                         if(f.BindingKind=="controller"){

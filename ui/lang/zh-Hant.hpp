@@ -188,7 +188,7 @@ inline constexpr Translation kZhHant[] = {
     {"No lower-resolution input", "沒有較低解析度的輸入"},
     {"VSR uses this output.", "VSR 正在使用此輸出。"},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "使用遊戲或模組的超解析度功能，取代已驗證的遊戲 TAA 算繪階段，或在支援時處理最終畫面。"},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "辨識遊戲動態與深度，並允許實驗性 TAA 取代。關閉後仍可使用 SDK 輸入與光流。"},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "自動辨識遊戲的動態與深度，補全缺少的動態資料，供神經渲染、超解析度及畫格生成使用。相容遊戲還可在引擎內執行超解析度。"},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "「自動」會在啟動時選擇可用的補幀路徑。手動指定輸入後需重新啟動遊戲。"},
     {"DLSS SR preset", "DLSS 超解析度預設"},
     {"DLSS SR mode", "DLSS 超解析度模式"},

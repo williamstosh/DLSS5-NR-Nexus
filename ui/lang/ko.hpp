@@ -188,7 +188,7 @@ inline constexpr Translation kKo[] = {
     {"No lower-resolution input", "더 낮은 해상도의 입력 없음"},
     {"VSR uses this output.", "VSR이 이 출력을 사용 중입니다."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "게임이나 모드의 업스케일링을 사용하거나 검증된 게임 TAA 패스를 대체합니다. 지원되는 경우 최종 이미지를 처리할 수도 있습니다."},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "게임의 모션과 깊이를 감지하고 실험적인 TAA 대체를 허용합니다. 꺼도 SDK 입력과 광학 흐름은 계속 사용할 수 있습니다."},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "게임의 움직임과 깊이를 감지하고 누락된 움직임 데이터를 보완해 뉴럴 렌더링, 업스케일링, 프레임 생성에 사용합니다. 지원되는 게임에서는 게임 엔진 내에서 업스케일링할 수 있습니다."},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "‘자동’은 시작 시 사용 가능한 FG 경로를 선택합니다. 입력을 직접 지정하면 게임을 다시 시작해야 합니다."},
     {"DLSS SR preset", "DLSS SR 프리셋"},
     {"DLSS SR mode", "DLSS SR 모드"},

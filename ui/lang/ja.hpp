@@ -188,7 +188,7 @@ inline constexpr Translation kJa[] = {
     {"No lower-resolution input", "低解像度の入力なし"},
     {"VSR uses this output.", "この出力は VSR が使用中です。"},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "ゲームや MOD のアップスケーリングを利用するか、検証済みのゲーム内 TAA パスを置き換えます。対応環境では最終映像も処理できます。"},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "ゲームのモーションと深度を検出し、試験的な TAA の置き換えを許可します。オフでも SDK 入力とオプティカルフローは利用できます。"},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "ゲームのモーションと深度を検出し、ニューラルレンダリング、アップスケーリング、フレーム生成に使うモーションデータを補完します。対応ゲームではゲームエンジン内でアップスケーリングできます。"},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "「自動」では起動時に利用できる FG 経路を選びます。入力を手動で指定した場合はゲームの再起動が必要です。"},
     {"DLSS SR preset", "DLSS SR プリセット"},
     {"DLSS SR mode", "DLSS SR モード"},

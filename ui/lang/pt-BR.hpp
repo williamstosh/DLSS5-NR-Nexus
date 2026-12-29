@@ -188,7 +188,7 @@ inline constexpr Translation kPtBr[] = {
     {"No lower-resolution input", "Sem entrada de resolução inferior"},
     {"VSR uses this output.", "O VSR usa esta saída."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Use o aumento de resolução do jogo ou de um mod, substitua uma etapa de TAA verificada do jogo ou processe a imagem final quando houver suporte."},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "Detecte o movimento e a profundidade do jogo e permita a substituição experimental do TAA. Ao desativar esta opção, as entradas do SDK e o fluxo óptico continuam disponíveis."},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "Detecta o movimento e a profundidade do jogo e preenche os dados de movimento ausentes para renderização neural, upscaling e geração de quadros. Em jogos compatíveis, o upscaling pode ser feito no próprio motor do jogo."},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "“Auto” usa o caminho de FG disponível na inicialização. Se você escolher a entrada manualmente, precisará reiniciar o jogo."},
     {"DLSS SR preset", "Predefinição do DLSS SR"},
     {"DLSS SR mode", "Modo do DLSS SR"},

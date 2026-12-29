@@ -188,7 +188,7 @@ inline constexpr Translation kTr[] = {
     {"No lower-resolution input", "Daha düşük çözünürlüklü girdi yok"},
     {"VSR uses this output.", "Bu çıkışı VSR kullanıyor."},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "Oyunun veya modun çözünürlük yükseltmesini kullanın, oyunun doğrulanmış bir TAA geçişini değiştirin veya destekleniyorsa nihai görüntüyü işleyin."},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "Oyundaki hareketi ve derinliği algılayın ve deneysel TAA değişimine izin verin. Bu seçeneği kapattığınızda SDK girdileri ve optik akış kullanılabilir kalır."},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "Oyundaki hareketi ve derinliği algılar; sinirsel işleme, çözünürlük yükseltme ve kare üretimi için eksik hareket verilerini tamamlar. Desteklenen oyunlarda çözünürlük yükseltme oyun motorunda çalışabilir."},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "“Otomatik” başlangıçta kullanılabilen FG yolunu kullanır. Girişi elle seçerseniz oyunu yeniden başlatmanız gerekir."},
     {"DLSS SR preset", "DLSS SR ön ayarı"},
     {"DLSS SR mode", "DLSS SR modu"},

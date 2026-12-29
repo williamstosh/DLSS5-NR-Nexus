@@ -188,7 +188,7 @@ inline constexpr Translation kZhHans[] = {
     {"No lower-resolution input", "没有更低分辨率的输入"},
     {"VSR uses this output.", "VSR 正在使用此输出。"},
     {"Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", "使用游戏或模组的超分功能，替换已验证的游戏 TAA 渲染阶段，或在支持时处理最终画面。"},
-    {"Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.", "识别游戏运动和深度，并允许实验性 TAA 替换。关闭后仍可使用 SDK 输入和光流。"},
+    {"Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.", "自动识别游戏的运动和深度，补全缺失的运动数据，供神经渲染、超分和帧生成使用。兼容游戏还可在引擎内执行超分。"},
     {"Auto uses the available FG path at startup. An input override requires a restart.", "「自动」在启动时选择可用的补帧路径。手动指定输入后需重启游戏。"},
     {"DLSS SR preset", "DLSS 超分预设"},
     {"DLSS SR mode", "DLSS 超分档位"},

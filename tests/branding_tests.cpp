@@ -270,7 +270,7 @@ int main() {
       "No lower-resolution input",
       "VSR uses this output.",
       "Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.",
-      "Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.",
+      "Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.",
       "Auto uses the available FG path at startup. An input override requires a restart.",
       "DLSS SR at Present",
       "NR passes before DLSS SR",
