@@ -46114,12 +46114,12 @@ inline void DrawMenuBrand(bool floating) {
       return ImVec2(at.x + (x - 114.f) * mark_scale, at.y + (y - 158.f) * mark_scale);
     };
     const ImVec2 left[]{
-        mark_at(114.5f,191.f), mark_at(131.2f,166.4f), mark_at(157.8f,190.7f),
-        mark_at(151.1f,191.f), mark_at(131.9f,175.1f), mark_at(121.5f,191.f)};
+        mark_at(114.625f,190.75f), mark_at(131.2f,166.4f), mark_at(159.05f,190.7f),
+        mark_at(151.1f,190.5f), mark_at(132.95f,174.5f), mark_at(121.75f,191.f)};
     const ImVec2 right[]{
-        mark_at(136.8f,158.1f), mark_at(140.0f,159.2f), mark_at(160.1f,177.1f),
-        mark_at(176.1f,158.3f), mark_at(184.f,158.1f), mark_at(164.f,188.f),
-        mark_at(134.3f,161.1f)};
+        mark_at(137.05f,159.1f), mark_at(139.25f,158.95f), mark_at(162.6f,179.8f),
+        mark_at(176.35f,159.3f), mark_at(184.25f,158.6f), mark_at(164.f,188.f),
+        mark_at(133.3f,161.1f)};
     auto left_ink = theme.accent;
     left_ink.x = left_ink.x * .68f + theme.accent_active.x * .32f;
     left_ink.y = left_ink.y * .68f + theme.accent_active.y * .32f;
