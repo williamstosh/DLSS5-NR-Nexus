@@ -46669,7 +46669,10 @@ inline void DrawMenuBrand(bool floating, reshade::api::effect_runtime* runtime =
     if (interactive_profiles) {
       slot_style.Color(ImGuiCol_FrameBg,theme.PanelCard())
           .Var(ImGuiStyleVar_FramePadding,ImVec2(chip_pad,ImGui::GetStyle().FramePadding.y));
-      const float desired=slot_width+chip_pad*2.f+ImGui::GetFrameHeight();
+      // Leave a real inner gutter: the native widget truncates fractional
+      // widths, and an exact subtract/add can otherwise elide even "Lite".
+      const float desired=std::ceil(slot_width+chip_pad*2.f+ImGui::GetFrameHeight()
+          +ImGui::GetStyle().ItemInnerSpacing.x);
       const float minimum=(std::min)(desired,font*4.8f);
       const bool same_line=spare>=minimum;
       const float control_width=(std::max)(1.f,(std::min)(desired,same_line?spare:header_width));

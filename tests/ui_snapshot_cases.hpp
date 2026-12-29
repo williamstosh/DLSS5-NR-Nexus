@@ -6894,6 +6894,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       drain_workers();settle();
       check(profile::active==official && runtime::ui_menu_page==original_page,
             "actual header switch applies the existing profile action without jumping pages");
+      check(combo_previews.at(find("##header_profiles").id)==profile::SlotLabel(official,true),
+            "when the active official name fits, the real combo preview retains the full caption");
       const auto previous_custom=profile::state.slots[3];
       profile::state.slots[3].populated=false;
       click(find("##header_profiles"));
