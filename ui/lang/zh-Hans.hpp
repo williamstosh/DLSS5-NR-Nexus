@@ -3031,6 +3031,8 @@ inline constexpr Translation kZhHans[] = {
     {"Swap confirm / back buttons", "交换确认／返回键"},
     {"Swap the two physical face buttons in the Nexus menu only. Game inputs and assigned shortcuts keep their original buttons.", "仅在 Nexus 菜单内交换两个实体面键。游戏输入和已设置的快捷键保持原键位。"},
     {"Right face button: confirm. Bottom face button: back. Only while Nexus has control.", "右侧面键：确认。下方面键：返回。仅在 Nexus 接管操作时生效。"},
+    {"Confirm", "确认"},
+    {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "用手柄打开／关闭 Nexus"},
     {"Release the buttons, then hold your new combination and release again.", "松开按键，按住新组合后再次松开。"},
     {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "肩键：切换页签。方向键或左摇杆：移动焦点与调值。右摇杆：滚动。"},

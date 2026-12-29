@@ -32331,6 +32331,7 @@ struct ShortcutPresentation {
   uint32_t chord = 0;
   uint32_t style = 0;
 
+  ui::controller::ChordGlyph Glyph() const { return {chord,style}; }
   std::string Name() const {
     return chord ? ui::controller::ChordName(chord, style) : key;
   }
@@ -34260,8 +34261,11 @@ inline void OnHudOverlay(reshade::api::effect_runtime* runtime) {
       ui::StyleScope hint;
       hint.FontSize(ui::SmallFontSize())
           .Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
-      ImGui::Text(ui::Tr(ui::text::kHudHint), kOverlayTitle,
-                  DisplayShortcut(ui::controller::ShortcutAction::NR).Name().c_str());
+      const auto shortcut=DisplayShortcut(ui::controller::ShortcutAction::NR);
+      char message[384]{};
+      std::snprintf(message,sizeof(message),ui::Tr(ui::text::kHudHint),kOverlayTitle,
+          shortcut.chord?ui::kShortcutGlyphMarker:shortcut.key.c_str());
+      ui::DrawShortcutSentence(message,shortcut.Glyph());
     }
     ImGui::PopTextWrapPos();
   }
@@ -37217,7 +37221,7 @@ struct Setting {
     if (u == &carrier_queue_limit) return value == 1.f || value == 2.f;
     if (ui::controller::IsShortcutSetting(u)) return value >= 0.f && value <= static_cast<float>(ui::controller::kButtons)
         && value == std::floor(value) && ui::controller::ValidChord(static_cast<uint32_t>(value));
-    if (u == &ui::controller::icon_style) return value >= 0.f && value <= 3.f && value == std::floor(value);
+    if (u == &ui::controller::icon_style) return value >= 0.f && value <= 4.f && value == std::floor(value);
     if (f == &hdr_brightness_protection || f == &ffx_safety_margin || f == &ffx_variance) return value >= 0.f && value <= 1.f;
     if (spatial_field != nullptr) {
       const auto range = foveated_nr::RangeFor(ReadFoveatedLayout(), spatial_field);
@@ -38960,9 +38964,9 @@ inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
   bool changed = false;
   if (text.modern) {
     if (overview) {
-      const auto binding = (shortcut ? DisplayShortcut(*shortcut).Name() : std::string{});
+      const auto binding = shortcut ? DisplayShortcut(*shortcut) : ShortcutPresentation{};
       const auto requested = std::string(ui::Tr("Requested")) + ": " + ui::Tr(value ? "On" : "Off");
-      const auto row = ui::BeginOverviewRow(*overview, label, binding, requested, tooltip, ui::SwitchWidth());
+      const auto row = ui::BeginOverviewRow(*overview, label, binding.key, requested, tooltip, ui::SwitchWidth(),binding.Glyph());
       changed = ui::Switch("##value", &value);
       if (tooltip != nullptr) ui::ItemTooltip("%s", text.Tr(tooltip));
       ui::EndOverviewRow(row);
@@ -38983,12 +38987,20 @@ inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
   }
   if (shortcut.has_value() && !overview) {
     ImGui::SameLine();
-    const std::string binding = DisplayShortcut(*shortcut).Name();
+    const auto binding = DisplayShortcut(*shortcut);
     const float space = (text.modern ? ui::row_slot_x - ImGui::GetCursorScreenPos().x - ImGui::GetStyle().ItemSpacing.x
                                      : ImGui::GetContentRegionAvail().x);
-    const std::string shown = ui::Ellipsize(binding.c_str(), space);
-    ImGui::TextDisabled("%s", shown.c_str());
-    if (shown != binding) ui::ItemTooltip("%s", binding.c_str());
+    if (binding.chord) {
+      if(space<ImGui::GetFontSize()) {
+        ImGui::NewLine();
+        ui::DrawShortcutGlyph(binding.Glyph());
+      } else ui::DrawShortcutGlyph(binding.Glyph(),space);
+    }
+    else {
+      const std::string shown = ui::Ellipsize(binding.key.c_str(), space);
+      ImGui::TextDisabled("%s", shown.c_str());
+      if (shown != binding.key) ui::ItemTooltip("%s", binding.key.c_str());
+    }
   }
   if (text.modern && !overview && setting.Modified()
       && ui::ResetButton("reset", setting.fallback != 0.f ? "on" : "off")) {
@@ -39001,8 +39013,9 @@ inline void DrawNrToggle(const ui::PanelText& text, const ui::OverviewFeature* o
   bool ui_enabled = enabled.load();
   if (overview && text.modern) {
     const auto requested = std::string(ui::Tr("Requested")) + ": " + ui::Tr(ui_enabled ? "On" : "Off");
-    const auto row = ui::BeginOverviewRow(*overview, text.nr_enable, DisplayShortcut(ui::controller::ShortcutAction::NR).Name(), requested,
-                                         ui::text::kNrEnableTip, ui::SwitchWidth());
+    const auto binding=DisplayShortcut(ui::controller::ShortcutAction::NR);
+    const auto row = ui::BeginOverviewRow(*overview, text.nr_enable, binding.key, requested,
+                                         ui::text::kNrEnableTip, ui::SwitchWidth(),binding.Glyph());
     if (ui::Switch("##nr_enable", &ui_enabled)) {
       SetNrEnabledFromUi(ui_enabled);
     }
@@ -39018,7 +39031,9 @@ inline void DrawNrToggle(const ui::PanelText& text, const ui::OverviewFeature* o
   if (text.modern) {
     // Keep the hotkey beside the switch it controls.
     ImGui::SameLine();
-    ImGui::TextDisabled("%s", DisplayShortcut(ui::controller::ShortcutAction::NR).Name().c_str());
+    const auto binding=DisplayShortcut(ui::controller::ShortcutAction::NR);
+    if(binding.chord) ui::DrawShortcutGlyph(binding.Glyph());
+    else ImGui::TextDisabled("%s",binding.key.c_str());
 
   }
 
@@ -44297,7 +44312,12 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     const char* clear = ui::Tr("Clear");
     const float clear_width = ImGui::CalcTextSize(clear).x + ImGui::GetStyle().FramePadding.x * 2.f;
     const float key_width = (std::max)(ImGui::GetFrameHeight(), ImGui::CalcItemWidth() - clear_width - ImGui::GetStyle().ItemSpacing.x);
-    if (ImGui::Button((name + "###" + setting.key).c_str(), ImVec2(text.modern ? key_width : 0.f, 0.f))) {
+    const auto shown_chord=capturing?recorder.captured:binding;
+    const bool clicked=shown_chord
+        ? ui::ShortcutGlyphButton((std::string("###")+setting.key).c_str(),{shown_chord,style},
+            text.modern?key_width:ui::controller::ChordGlyphWidth(shown_chord,ImGui::GetFontSize()*1.05f)+ImGui::GetStyle().FramePadding.x*2.f)
+        : ImGui::Button((name + "###" + setting.key).c_str(), ImVec2(text.modern ? key_width : 0.f, 0.f));
+    if (clicked) {
       hotkey_capture_target = 0;
       recorder.capture_action = action;
       recorder.binding_capture = !capturing;
@@ -44306,6 +44326,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
       rejected_chord = 0;
     }
     pad::Track(setting.key);
+    if(shown_chord) ui::ItemTooltip("%s",pad::ChordName(shown_chord,style).c_str());
     ui::SameLineIfFits(clear_width);
     ImGui::BeginDisabled(binding == 0);
     if (ui::ActionButton(clear, (std::string("clear_") + setting.key).c_str())) {
@@ -44539,14 +44560,16 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   const bool model_diagnostic = screenshot::ResolveSource(
       screenshot::source_mode.load(), screenshot::separate_presentation.load())
       == screenshot::SourceMode::kEvaluatedBuffer;
-  const std::string capture_key = DisplayShortcut(ui::controller::ShortcutAction::SCREENSHOT).Name();
+  const auto capture_shortcut=DisplayShortcut(ui::controller::ShortcutAction::SCREENSHOT);
+  const auto capture_key=capture_shortcut.Name();
   const char* const status = screenshot::StatusText();
   if (text.modern) {
     ui::RowLabel("Capture");
     if (ImGui::Button(ui::Tr("Take a screenshot now"), ImVec2(ImGui::CalcItemWidth(), 0.f))) {
       screenshot::RequestCapture();
     }
-    if (!capture_key.empty()) ImGui::TextDisabled("%s", capture_key.c_str());
+    if(capture_shortcut.chord) ui::DrawShortcutGlyph(capture_shortcut.Glyph());
+    else if (!capture_key.empty()) ImGui::TextDisabled("%s", capture_key.c_str());
     ui::RowLabel("Screenshot status");
     ImGui::TextWrapped("%s", ui::Tr(status));
     ImGui::TextWrapped("%s", ui::Tr(model_diagnostic
@@ -45666,7 +45689,7 @@ inline void CycleMonitorMode() {
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
 inline void DrawSectionControllerSettings(const ui::PanelText& text) {
   namespace pad = ui::controller;
-  static constexpr const char* styles[] = {"Auto", "Xbox", "PlayStation", "Switch"};
+  static constexpr const char* styles[] = {"Auto", "Xbox", "PlayStation", "Switch", "Joy-Con"};
   ChoiceSetting(text, kSetControllerIcons, "Controller button style", styles,
       "Choose the button symbols that match your controller.");
   ToggleSetting(text, kSetControllerSwapConfirmBack, "Swap confirm / back buttons",
@@ -45682,63 +45705,45 @@ inline void DrawSectionControllerSettings(const ui::PanelText& text) {
   const auto stroke = ui::ToU32(ui::CurrentTheme().stroke);
   const auto ink = ui::ToU32(ui::CurrentTheme().text_primary);
   const auto surface = ui::ToU32(ui::CurrentTheme().bg_control);
-  const auto accent = ui::ToU32(ui::CurrentTheme().accent);
-  draw->AddRectFilled(point(.08f, .15f), point(.92f, .81f), surface, font * 1.4f);
-  draw->AddRect(point(.08f, .15f), point(.92f, .81f), stroke, font * 1.4f);
-  const auto shoulder = [&](float x, uint32_t bit, const char* trigger) {
-    draw->AddRectFilled(point(x - .12f, .06f), point(x + .12f, .19f), surface, font * .35f);
-    draw->AddRect(point(x - .12f, .06f), point(x + .12f, .19f), stroke, font * .35f);
-    const auto name = pad::ButtonName(bit, style);
-    const auto text_size = ImGui::CalcTextSize(name.data());
-    const auto pos = point(x, .125f);
-    draw->AddText(ImVec2(pos.x - text_size.x * .5f, pos.y - font * .5f), ink, name.data());
-    const auto t = ImGui::CalcTextSize(trigger);
-    const auto at = point(x, .0f);
-    draw->AddText(ImVec2(at.x - t.x * .5f, at.y), accent, trigger);
-  };
-  shoulder(.26f, XINPUT_GAMEPAD_LEFT_SHOULDER, pad::ButtonName(pad::kLeftTrigger, style).data());
-  shoulder(.74f, XINPUT_GAMEPAD_RIGHT_SHOULDER, pad::ButtonName(pad::kRightTrigger, style).data());
-  const auto face = [&](float x, float y, uint32_t bit) {
-    const auto center = point(x, y);
-    const float radius = font * .65f;
-    draw->AddCircleFilled(center, radius, ui::ToU32(ui::CurrentTheme().bg_card));
-    draw->AddCircle(center, radius, stroke);
-    if (style == 2) {
-      const float r = radius * .62f;
-      switch (bit) {
-        case XINPUT_GAMEPAD_A:
-          draw->AddLine(ImVec2(center.x-r, center.y-r), ImVec2(center.x+r, center.y+r), ink, 1.6f);
-          draw->AddLine(ImVec2(center.x-r, center.y+r), ImVec2(center.x+r, center.y-r), ink, 1.6f);
-          break;
-        case XINPUT_GAMEPAD_B: draw->AddCircle(center, r, ink, 16, 1.6f); break;
-        case XINPUT_GAMEPAD_X:
-          draw->AddRect(ImVec2(center.x-r, center.y-r), ImVec2(center.x+r, center.y+r), ink, 0.f, 0, 1.6f);
-          break;
-        case XINPUT_GAMEPAD_Y:
-          draw->AddTriangle(ImVec2(center.x, center.y-r), ImVec2(center.x-r, center.y+r),
-              ImVec2(center.x+r, center.y+r), ink, 1.6f);
-          break;
-        default: break;
-      }
-    } else {
-      const auto name = pad::ButtonName(bit, style);
-      const auto text_size = ImGui::CalcTextSize(name.data());
-      draw->AddText(ImVec2(center.x-text_size.x*.5f, center.y-font*.5f), ink, name.data());
-    }
-  };
-  face(.78f, .32f, XINPUT_GAMEPAD_Y);
-  face(.71f, .47f, XINPUT_GAMEPAD_X);
-  face(.85f, .47f, XINPUT_GAMEPAD_B);
-  face(.78f, .62f, XINPUT_GAMEPAD_A);
-  const auto left = point(.25f, .42f);
-  draw->AddRectFilled(ImVec2(left.x-font*.92f, left.y-font*.28f), ImVec2(left.x+font*.92f, left.y+font*.28f), accent, 2.f);
-  draw->AddRectFilled(ImVec2(left.x-font*.28f, left.y-font*.92f), ImVec2(left.x+font*.28f, left.y+font*.92f), accent, 2.f);
-  for (const auto& pos : {point(.41f,.64f), point(.59f,.64f)}) {
-    draw->AddCircleFilled(pos, font*.75f, ui::ToU32(ui::CurrentTheme().bg_card));
-    draw->AddCircle(pos, font*.75f, stroke);
+  // Shared white-outline physical glyphs are also used by the shortcut UI.
+  if (style == 4) {
+    draw->AddRectFilled(point(.08f,.05f),point(.43f,.93f),surface,font*.85f);
+    draw->AddRectFilled(point(.57f,.05f),point(.92f,.93f),surface,font*.85f);
+    draw->AddRect(point(.08f,.05f),point(.43f,.93f),stroke,font*.85f);
+    draw->AddRect(point(.57f,.05f),point(.92f,.93f),stroke,font*.85f);
+  } else {
+    draw->AddRectFilled(point(.08f,.15f),point(.92f,.81f),surface,font*1.4f);
+    draw->AddRect(point(.08f,.15f),point(.92f,.81f),stroke,font*1.4f);
   }
+  const pad::GlyphColors colors{ink,ink};
+  const auto key=[&](float x,float y,uint32_t button,float size) {
+    const auto center=point(x,y);
+    pad::DrawButtonGlyph(draw,ImVec2(center.x-pad::ButtonGlyphWidth(button,size)*.5f,center.y-size*.5f),
+        size,button,style,colors);
+  };
+  key(.26f,.16f,XINPUT_GAMEPAD_LEFT_SHOULDER,font*.95f);
+  key(.74f,.16f,XINPUT_GAMEPAD_RIGHT_SHOULDER,font*.95f);
+  key(.26f,.055f,pad::kLeftTrigger,font*.86f);
+  key(.74f,.055f,pad::kRightTrigger,font*.86f);
+  key(.78f,.35f,XINPUT_GAMEPAD_Y,font*1.25f);
+  key(.71f,.49f,XINPUT_GAMEPAD_X,font*1.25f);
+  key(.85f,.49f,XINPUT_GAMEPAD_B,font*1.25f);
+  key(.78f,.63f,XINPUT_GAMEPAD_A,font*1.25f);
+  key(.25f,.33f,XINPUT_GAMEPAD_DPAD_UP,font*.91f);
+  key(.19f,.47f,XINPUT_GAMEPAD_DPAD_LEFT,font*.91f);
+  key(.31f,.47f,XINPUT_GAMEPAD_DPAD_RIGHT,font*.91f);
+  key(.25f,.61f,XINPUT_GAMEPAD_DPAD_DOWN,font*.91f);
+  key(style==4?.37f:.42f,.32f,XINPUT_GAMEPAD_BACK,font*1.05f);
+  key(style==4?.63f:.58f,.32f,XINPUT_GAMEPAD_START,font*1.05f);
+  key(style==4?.25f:.41f,.76f,XINPUT_GAMEPAD_LEFT_THUMB,font*1.25f);
+  key(style==4?.75f:.59f,.76f,XINPUT_GAMEPAD_RIGHT_THUMB,font*1.25f);
   ImGui::Dummy(ImVec2(width, height));
   ImGui::TextWrapped("%s", ui::Tr("Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll."));
+  ui::DrawShortcutGlyph({pad::ConfirmButton(),style});
+  ImGui::SameLine(); ImGui::TextUnformatted(ui::Tr("Confirm"));
+  ui::SameLineIfFits(ImGui::GetFontSize()*6.f);
+  ui::DrawShortcutGlyph({pad::BackButton(),style});
+  ImGui::SameLine(); ImGui::TextUnformatted(ui::Tr("Back"));
   ImGui::TextWrapped("%s", ui::Tr(pad::swap_confirm_back.load()
       ? "Right face button: confirm. Bottom face button: back. Only while Nexus has control."
       : "Bottom face button: confirm. Right face button: back. Only while Nexus has control."));
@@ -45771,10 +45776,14 @@ inline void DrawSectionMonitorSettings() {
       changed = true;
     }
   }
-  const auto toggle = DisplayShortcut(ui::controller::ShortcutAction::MONITOR).Name();
-  const auto cycle = DisplayShortcut(ui::controller::ShortcutAction::MONITOR_MODE).Name();
-  if (!toggle.empty()) ImGui::TextWrapped("%s: %s", ui::Tr("Runtime monitor"), toggle.c_str());
-  if (!cycle.empty()) ImGui::TextWrapped("%s: %s", ui::Tr("Monitor display mode"), cycle.c_str());
+  const auto draw_shortcut=[](const char* label, ui::controller::ShortcutAction action) {
+    const auto shortcut=DisplayShortcut(action);
+    if(!shortcut.chord&&shortcut.key.empty()) return;
+    const auto sentence=std::string(ui::Tr(label))+": "+(shortcut.chord?ui::kShortcutGlyphMarker:shortcut.key);
+    ui::DrawShortcutSentence(sentence,shortcut.Glyph());
+  };
+  draw_shortcut("Runtime monitor",ui::controller::ShortcutAction::MONITOR);
+  draw_shortcut("Monitor display mode",ui::controller::ShortcutAction::MONITOR_MODE);
   if (ui::ActionButton(ui::Tr(ui_monitor_edit_requested ? "Done" : "Edit monitor layout"), "layout_edit")) {
     ui_monitor_edit_requested = !ui_monitor_edit_requested;
     if (ui_monitor_edit_requested && !monitor_requested.load()) {
@@ -46392,19 +46401,20 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         const auto pad_binding = ui::controller::menu_chord.load();
         const auto key = (key_binding != 0 && !HotkeyBindingConflict(key_binding, 7)
                               ? VirtualKeyName(key_binding) : std::string{});
-        const auto chord = ui::controller::ChordName(pad_binding, ui::controller::icon_style.load());
+        const ui::controller::ChordGlyph chord{pad_binding,ui::controller::icon_style.load()};
         ui::StyleScope guidance;
         guidance.FontSize(ui::SmallFontSize()).Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
-        if (!key.empty() && !chord.empty()) {
-          ImGui::TextWrapped(ui::Tr("Press %s or %s to open the Nexus window."), key.c_str(), chord.c_str());
-        } else if (!key.empty() || !chord.empty()) {
-          const auto& shortcut = (key.empty() ? chord : key);
-          ImGui::TextWrapped(ui::Tr("Press %s to open the Nexus window."), shortcut.c_str());
+        char message[512]{};
+        if (!key.empty() && chord) {
+          std::snprintf(message,sizeof(message),ui::Tr("Press %s or %s to open the Nexus window."),key.c_str(),ui::kShortcutGlyphMarker);
+        } else if (!key.empty() || chord) {
+          std::snprintf(message,sizeof(message),ui::Tr("Press %s to open the Nexus window."),chord?ui::kShortcutGlyphMarker:key.c_str());
         } else {
-          ImGui::TextWrapped("%s", ui::Tr("Set a shortcut in General to open the Nexus window."));
+          std::snprintf(message,sizeof(message),"%s",ui::Tr("Set a shortcut in General to open the Nexus window."));
         }
+        ui::DrawShortcutSentence(message,chord);
       }
-      const auto shortcut = DisplayShortcut(ui::controller::ShortcutAction::MONITOR).Name();
+      const auto shortcut = DisplayShortcut(ui::controller::ShortcutAction::MONITOR);
       const float available = ImGui::GetContentRegionAvail().x;
       const float gap = ImGui::GetStyle().ItemSpacing.x * 2.f;
       const bool split = available >= ImGui::GetFontSize() * 46.f;
@@ -46419,7 +46429,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       }
       ImGui::BeginGroup();
       const bool monitor = ui::DrawOverviewMetrics(snapshot.summary, split ? available - profile_width - gap : available,
-                                                   snapshot.warnings, shortcut, top.x, available, profiles_end);
+                                                   snapshot.warnings, shortcut.key, top.x, available, profiles_end,shortcut.Glyph());
       ImGui::EndGroup();
       ImGui::SetCursorPos(ImVec2(top.x, (std::max)(profiles_end, ImGui::GetCursorPosY())));
       ImGui::Dummy(ImVec2(0.f, 0.f));
@@ -47754,7 +47764,7 @@ inline void LoadConfiguration() {
   }
   uint32_t gamepad_icons = 0;
   configuration::Get(nullptr, kConfigSection, kSetControllerIcons.key, gamepad_icons);
-  ui::controller::icon_style = gamepad_icons <= 3 ? gamepad_icons : 0;
+  ui::controller::icon_style = gamepad_icons <= 4 ? gamepad_icons : 0;
   bool swap_confirm_back = false;
   configuration::Get(nullptr, kConfigSection, kSetControllerSwapConfirmBack.key, swap_confirm_back);
   ui::controller::swap_confirm_back = swap_confirm_back;

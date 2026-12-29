@@ -833,6 +833,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Controller input prompts
+- [Kenney Input Prompts](https://kenney.nl/assets/input-prompts), CC0 1.0: white outline visual reference for Xbox, PlayStation, Switch and Joy-Con button geometry. Nexus renders the adapted geometry through its existing ImGui draw list (`ui/controller_glyphs.hpp`); no third-party runtime, font or texture assets are distributed.
+
 ## NR Nexus Manager
 - The portable WPF Manager uses the Windows .NET Framework; it does not redistribute the Framework. It can retrieve the pinned original [PowerShell 7.6.11 x64 zip](https://github.com/PowerShell/PowerShell/releases/tag/v7.6.11), under its included MIT license and third-party notices, and keeps the unmodified runtime in its private cache. It does not install PowerShell system-wide.
 - Official Full Add-on ReShade Setup and any needed legacy compatibility libraries are acquired separately at install time, with their original vendor identity and notices; the Manager EXE embeds the Nexus installation engine and compatibility facts, not these third-party vendor binaries or their models.

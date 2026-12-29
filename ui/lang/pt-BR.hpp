@@ -3021,6 +3021,8 @@ inline constexpr Translation kPtBr[] = {
     {"Swap confirm / back buttons", "Trocar confirmar / voltar"},
     {"Swap the two physical face buttons in the Nexus menu only. Game inputs and assigned shortcuts keep their original buttons.", "Troca os dois botões físicos apenas no menu Nexus. Os controles do jogo e os atalhos atribuídos mantêm seus botões."},
     {"Right face button: confirm. Bottom face button: back. Only while Nexus has control.", "Botão da direita: confirmar. Botão inferior: voltar. Apenas quando o Nexus tem controle."},
+    {"Confirm", "Confirmar"},
+    {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Abrir / fechar Nexus com o controle"},
     {"Release the buttons, then hold your new combination and release again.", "Solte os botões, segure a nova combinação e solte novamente."},
     {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Botões superiores: trocar página. Direcional ou analógico esquerdo: foco e ajuste. Analógico direito: rolar."},

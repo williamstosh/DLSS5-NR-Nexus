@@ -3021,6 +3021,8 @@ inline constexpr Translation kSl[] = {
     {"Swap confirm / back buttons", "Zamenjaj potrdi / nazaj"},
     {"Swap the two physical face buttons in the Nexus menu only. Game inputs and assigned shortcuts keep their original buttons.", "Zamenja fizična gumba samo v meniju Nexus. Vnos v igri in dodeljene bližnjice ostanejo nespremenjeni."},
     {"Right face button: confirm. Bottom face button: back. Only while Nexus has control.", "Desni gumb: potrdi. Spodnji gumb: nazaj. Samo ko Nexus upravlja vnos."},
+    {"Confirm", "Potrdi"},
+    {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Odpri / zapri Nexus s ploščkom"},
     {"Release the buttons, then hold your new combination and release again.", "Spustite gumbe, držite novo kombinacijo in jih spet spustite."},
     {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Ramenski gumbi: strani. Smerni gumbi ali leva palica: izbor in nastavitev. Desna palica: drsenje."},

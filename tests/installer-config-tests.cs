@@ -300,10 +300,14 @@ class NnmConfigHarness {
             var chord=Field(modern,"UiGamepadMenuChord");
             bool triggerChords=chord.Maximum>65535;
             Check(chord.Value=="48"&&chord.BindingKind=="controller"&&chord.MinimumButtons==2&&chord.ControllerButtons.Count==(triggerChords?16:14)
-                &&chord.ControllerButtons.Keys.Aggregate(0,(a,b)=>a|b)==(triggerChords?0x3F3FF:0xF3FF)&&chord.ControllerButtons[16][1]=="Menu"&&chord.ControllerButtons[32][2]=="Share"
+                &&chord.ControllerButtons.Keys.Aggregate(0,(a,b)=>a|b)==(triggerChords?0x3F3FF:0xF3FF)&&chord.ControllerButtons[16][1]=="Menu"&&chord.ControllerButtons[32][2]==(Field(modern,"UiGamepadIcons").Maximum>=4?"Share / Create":"Share")
                 &&chord.ControllerButtons[0x1000][2]=="Cross","actual controller default, allowed bits, and style labels");
-            if(triggerChords)Check(chord.ControllerButtons[0x10000].SequenceEqual(new[]{"LT","LT","L2","ZL"})
-                &&chord.ControllerButtons[0x20000].SequenceEqual(new[]{"RT","RT","R2","ZR"}),"actual analog trigger chord icon names");
+            bool joycon=Field(modern,"UiGamepadIcons").Maximum>=4;
+            if(triggerChords)Check(chord.ControllerButtons[0x10000].SequenceEqual(joycon?new[]{"LT","LT","L2","ZL","ZL"}:new[]{"LT","LT","L2","ZL"})
+                &&chord.ControllerButtons[0x20000].SequenceEqual(joycon?new[]{"RT","RT","R2","ZR","ZR"}:new[]{"RT","RT","R2","ZR"}),"actual analog trigger chord icon names");
+            if(joycon)Check(Field(modern,"UiGamepadIcons").Choices["4"]=="Joy-Con"&&chord.ControllerButtons[0x1000][4]=="B"
+                &&svc.Save(modern,Change("UiGamepadIcons","4")).Status=="Saved"&&Field(svc.Open(exe,version,modernIni),"UiGamepadIcons").Value=="4",
+                "Joy-Con display style uses real supported Nintendo-mapped physical inputs");
             var validChords=new[]{0,48,0x300,0x3000,0xC000,0xF3FF}.Concat(triggerChords?new[]{0x30000,0x11000,0x20200,0x3F3FF}:new int[0]);
             foreach(var buttons in validChords){
                 Check(NnmConfigService.IsControllerChordValid(chord,buttons)&&svc.Save(modern,Change(chord.Key,buttons.ToString())).Status=="Saved"

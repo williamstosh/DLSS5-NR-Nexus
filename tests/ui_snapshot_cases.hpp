@@ -2379,7 +2379,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto expected_hint = [&] {
         const auto binding = runtime::floating_menu_key.load();
         const auto key = (binding ? runtime::VirtualKeyName(binding) : std::string{});
-        const auto chord = pad::ChordName(pad::menu_chord.load(), pad::icon_style.load());
+        const std::string chord=pad::menu_chord.load()?ui::kShortcutGlyphMarker:"";
         char text[512]{};
         if (!key.empty() && !chord.empty()) {
           std::snprintf(text, sizeof(text), ui::Tr("Press %s or %s to open the Nexus window."), key.c_str(), chord.c_str());
@@ -2395,14 +2395,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         frame(); frame();
         const auto expected = expected_hint();
         const auto* body = menu_settings_window();
-        const auto actual = std::ranges::find_if(rendered_text, [&](const auto& item) {
-          return item.window == body && item.text == expected;
-        });
-        check(actual != rendered_text.end(), "embedded Overview shows current localized shortcut guidance");
-        check(actual->rect.Min.x >= body->InnerClipRect.Min.x - 1.f
-                  && actual->rect.Max.x <= body->InnerClipRect.Max.x + 1.f
-                  && actual->rect.Max.y <= find("open_presets").rect.Min.y + 1.f,
-              "the actual wrapped guidance fits before the profiles at narrow width");
+        const auto marker=expected.find(ui::kShortcutGlyphMarker);
+        const std::array<std::string,2> parts{expected.substr(0,marker),marker==std::string::npos?std::string{}:expected.substr(marker+1)};
+        for(const auto& part:parts){
+          if(part.empty()) continue;
+          const auto actual=std::ranges::find_if(rendered_text,[&](const auto& item){return item.window==body&&item.text==part;});
+          check(actual!=rendered_text.end(),"embedded Overview shows current localized shortcut guidance");
+          check(actual->rect.Min.x>=body->InnerClipRect.Min.x-1.f&&actual->rect.Max.x<=body->InnerClipRect.Max.x+1.f
+              &&actual->rect.Max.y<=find("open_presets").rect.Min.y+1.f,
+              "actual text around the rendered vector guidance fits before profiles at narrow width");
+        }
         check(std::ranges::none_of(items, [&](const auto& item) {
           return item.second.label == expected || item.second.label.ends_with("###open_nexus_window");
         }), "the guidance is not an interactive control and no direct-open button is created");
@@ -2521,8 +2523,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         char guidance[512]{};
         std::snprintf(guidance, sizeof(guidance), ui::Tr("Press %s or %s to open the Nexus window."),
                       runtime::VirtualKeyName(runtime::floating_menu_key.load()).c_str(),
-                      ui::controller::ChordName(ui::controller::menu_chord.load(), ui::controller::icon_style.load()).c_str());
-        check(!shows_temporal_text(guidance), "the independent floating window does not present its own opening instructions");
+                      ui::kShortcutGlyphMarker);
+        const std::string hint(guidance);
+        const auto marker=hint.find(ui::kShortcutGlyphMarker);
+        check(!shows_temporal_text(hint.substr(0,marker)), "the independent floating window does not present its own opening instructions");
         const auto* window = ImGui::FindWindowByName(NR_NEXUS_ADDON_NAME "###nr_nexus_floating");
         const auto background = ui::ToU32(ui::CurrentTheme().PanelBackground());
         check(window && std::ranges::any_of(window->DrawList->VtxBuffer, [&](const auto& vertex) {

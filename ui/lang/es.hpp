@@ -3021,6 +3021,8 @@ inline constexpr Translation kEs[] = {
     {"Swap confirm / back buttons", "Intercambiar confirmar / volver"},
     {"Swap the two physical face buttons in the Nexus menu only. Game inputs and assigned shortcuts keep their original buttons.", "Intercambia ambos botones físicos solo en el menú Nexus. Los controles del juego y los atajos asignados conservan sus botones."},
     {"Right face button: confirm. Bottom face button: back. Only while Nexus has control.", "Botón derecho: confirmar. Botón inferior: volver. Solo cuando Nexus tiene el control."},
+    {"Confirm", "Confirmar"},
+    {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Abrir / cerrar Nexus con el mando"},
     {"Release the buttons, then hold your new combination and release again.", "Suelta los botones, mantén la nueva combinación y suéltala de nuevo."},
     {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Botones superiores: cambiar de página. Cruceta o stick izquierdo: foco y ajuste. Stick derecho: desplazar."},

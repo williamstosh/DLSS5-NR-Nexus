@@ -3021,6 +3021,8 @@ inline constexpr Translation kKo[] = {
     {"Swap confirm / back buttons", "확인 / 뒤로 버튼 교환"},
     {"Swap the two physical face buttons in the Nexus menu only. Game inputs and assigned shortcuts keep their original buttons.", "Nexus 메뉴에서만 두 물리 버튼을 교환합니다. 게임 입력과 지정한 단축키는 변경되지 않습니다."},
     {"Right face button: confirm. Bottom face button: back. Only while Nexus has control.", "오른쪽 버튼: 확인. 아래쪽 버튼: 뒤로. Nexus가 입력을 제어할 때만 적용됩니다."},
+    {"Confirm", "확인"},
+    {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "컨트롤러로 Nexus 열기 / 닫기"},
     {"Release the buttons, then hold your new combination and release again.", "버튼에서 손을 뗀 뒤 새 조합을 길게 누르고 다시 떼세요."},
     {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "숄더: 페이지 전환. 방향키 또는 왼쪽 스틱: 선택 및 조절. 오른쪽 스틱: 스크롤."},

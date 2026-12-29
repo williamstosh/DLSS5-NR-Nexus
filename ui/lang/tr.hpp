@@ -3021,6 +3021,8 @@ inline constexpr Translation kTr[] = {
     {"Swap confirm / back buttons", "Onay / geri düğmelerini değiştir"},
     {"Swap the two physical face buttons in the Nexus menu only. Game inputs and assigned shortcuts keep their original buttons.", "İki fiziksel düğmeyi yalnızca Nexus menüsünde değiştirir. Oyun girişleri ve atanmış kısayollar değişmez."},
     {"Right face button: confirm. Bottom face button: back. Only while Nexus has control.", "Sağ düğme: onay. Alt düğme: geri. Yalnızca Nexus denetimi sırasında."},
+    {"Confirm", "Onayla"},
+    {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Kontrolcüyle Nexus'u aç / kapat"},
     {"Release the buttons, then hold your new combination and release again.", "Düğmeleri bırakın, yeni birleşimi basılı tutup tekrar bırakın."},
     {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Omuz düğmeleri: sayfa değiştir. D-pad veya sol çubuk: seç ve ayarla. Sağ çubuk: kaydır."},

@@ -313,8 +313,11 @@ namespace NexusSetup
                 var styleField=doc.Fields.FirstOrDefault(x=>x.Key=="UiGamepadIcons");
                 int style=0;string raw=null;
                 if(styleField!=null&&!changes.TryGetValue(styleField.Key,out raw))raw=styleField.Value;
-                if(!Int32.TryParse(raw,out style)||style<0||style>3)style=0;
-                foreach(var kv in checks)kv.Value.Content=configText(field.ControllerButtons[kv.Key][style]);
+                if(!Int32.TryParse(raw,out style)||style<0)style=0;
+                foreach(var kv in checks){
+                    var names=field.ControllerButtons[kv.Key];
+                    kv.Value.Content=configText(names[style<names.Length?style:0]);
+                }
             };
             editors[field.Key]=str=>{
                 initializing=true;int mask;

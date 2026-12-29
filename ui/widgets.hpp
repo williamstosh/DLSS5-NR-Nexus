@@ -18,6 +18,7 @@
 
 #include "menu_navigation.hpp"
 #include "controller_focus.hpp"
+#include "controller_glyphs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -64,6 +65,57 @@ inline void ItemTooltip(const char* fmt, ...) {
   va_end(args);
   ImGui::PopTextWrapPos();
   ImGui::EndTooltip();
+}
+
+inline controller::GlyphColors ShortcutGlyphColors() {
+  const auto ink = ToU32(CurrentTheme().text_primary);
+  return {ink, ink};
+}
+inline float FitChordHeight(controller::ChordGlyph glyph, float height, float available) {
+  const auto width = controller::ChordGlyphWidth(glyph.buttons, height);
+  return width > 0.f ? height * (std::min)(1.f, (std::max)(1.f, available) / width) : height;
+}
+inline void DrawShortcutGlyph(controller::ChordGlyph glyph, float available = 0.f) {
+  if (!glyph) return;
+  if (available <= 0.f) available = ImGui::GetContentRegionAvail().x;
+  const auto h = FitChordHeight(glyph, ImGui::GetFontSize() * 1.05f, available);
+  const auto pos = ImGui::GetCursorScreenPos();
+  controller::DrawChordGlyphs(ImGui::GetWindowDrawList(), pos, glyph.buttons, glyph.style, h, ShortcutGlyphColors());
+  ImGui::Dummy(ImVec2(controller::ChordGlyphWidth(glyph.buttons,h),h));
+  ItemTooltip("%s", controller::ChordName(glyph.buttons,glyph.style).c_str());
+}
+// Preserve the native button's ID, hit box, focus and input; only its legend changes.
+inline bool ShortcutGlyphButton(const char* id, controller::ChordGlyph glyph, float width) {
+  const bool clicked = ImGui::Button(id, ImVec2(width, 0.f));
+  const auto lo=ImGui::GetItemRectMin(), hi=ImGui::GetItemRectMax();
+  const auto padding=ImGui::GetStyle().FramePadding;
+  const auto h=FitChordHeight(glyph,ImGui::GetFontSize()*1.05f,hi.x-lo.x-padding.x*2.f);
+  const auto w=controller::ChordGlyphWidth(glyph.buttons,h);
+  controller::DrawChordGlyphs(ImGui::GetWindowDrawList(), ImVec2((lo.x+hi.x-w)*.5f,(lo.y+hi.y-h)*.5f),
+      glyph.buttons,glyph.style,h,ShortcutGlyphColors());
+  return clicked;
+}
+inline constexpr char kShortcutGlyphMarker[] = "\x1f";
+inline void DrawShortcutSentence(std::string_view sentence, controller::ChordGlyph glyph) {
+  const auto marker=sentence.find(kShortcutGlyphMarker);
+  if (!glyph || marker==std::string_view::npos) {
+    ImGui::TextWrapped("%.*s",static_cast<int>(sentence.size()),sentence.data());
+    return;
+  }
+  const auto prefix=sentence.substr(0,marker),suffix=sentence.substr(marker+1);
+  const auto same_line=[&](float needed) {
+    const float right=ImGui::GetCursorScreenPos().x+ImGui::GetContentRegionAvail().x;
+    if(ImGui::GetItemRectMax().x+ImGui::GetStyle().ItemSpacing.x+needed<=right) ImGui::SameLine();
+  };
+  if(!prefix.empty()) {
+    ImGui::TextWrapped("%.*s",static_cast<int>(prefix.size()),prefix.data());
+    same_line(controller::ChordGlyphWidth(glyph.buttons,ImGui::GetFontSize()*1.05f));
+  }
+  DrawShortcutGlyph(glyph);
+  if(!suffix.empty()) {
+    same_line(ImGui::CalcTextSize(suffix.data(),suffix.data()+suffix.size()).x);
+    ImGui::TextWrapped("%.*s",static_cast<int>(suffix.size()),suffix.data());
+  }
 }
 
 inline ImVec4 ToneColor(CardTone tone) {
@@ -475,7 +527,7 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
 // and unavailable readings never become a synthetic zero.
 inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
                                 unsigned warnings, const std::string& monitor_hotkey,
-                                float action_x, float action_width, float action_y) {
+                                float action_x, float action_width, float action_y, controller::ChordGlyph glyph = {}) {
   const ImVec2 origin = ImGui::GetCursorPos();
   const ImVec2 screen = ImGui::GetCursorScreenPos();
   const float font = BodyFontSize();
@@ -602,19 +654,32 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
   const std::string label = std::string(Tr("Monitor"))
       + (!monitor_hotkey.empty() ? " · " + monitor_hotkey : "") + (warnings != 0 ? " !" : "");
   const ImVec2 padding = ImGui::GetStyle().FramePadding;
-  const float button_width = (std::min)(action_width, ImGui::CalcTextSize(label.c_str()).x + padding.x * 2.f);
+  const float glyph_h = ImGui::GetFontSize()*1.05f;
+  const float glyph_w = controller::ChordGlyphWidth(glyph.buttons,glyph_h);
+  const float label_w = ImGui::CalcTextSize(label.c_str()).x;
+  const float button_width = (std::min)(action_width, label_w + padding.x*2.f + (glyph ? gap + glyph_w : 0.f));
   const float wrap = (std::max)(1.f, button_width - padding.x * 2.f);
+  const bool stack_glyph = glyph && label_w+gap+glyph_w>wrap;
+  const float icon_h = glyph ? FitChordHeight(glyph,glyph_h,wrap) : 0.f;
+  const float icon_w = controller::ChordGlyphWidth(glyph.buttons,icon_h);
   const auto text_size = ImGui::CalcTextSize(label.c_str(), nullptr, false, wrap);
+  const float body_height = stack_glyph ? text_size.y+gap*.30f+icon_h : (std::max)(text_size.y,icon_h);
   // Keep the action below every official/custom row while letting it sit
   // visually at the right-hand end of the compact performance group.
   ImGui::SetCursorPos(ImVec2(action_x + action_width - button_width, (std::max)(y, action_y)));
-  const bool open = ImGui::Button("###status_details", ImVec2(button_width, text_size.y + padding.y * 2.f));
+  const bool open = ImGui::Button("###status_details", ImVec2(button_width, body_height + padding.y * 2.f));
   controller::Track("status_details");
   const auto at = ImGui::GetItemRectMin();
+  const float text_x = at.x+(button_width-text_size.x-(glyph&&!stack_glyph?gap+icon_w:0.f))*.5f;
+  const float text_y = at.y+padding.y+(stack_glyph?0.f:(body_height-text_size.y)*.5f);
   ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
-      ImVec2(at.x + (button_width - text_size.x) * .5f, at.y + padding.y), ToU32(CurrentTheme().text_primary),
-      label.c_str(), nullptr, wrap);
-  ItemTooltip("%s%s%s\n%s", Tr("Runtime monitor"), monitor_hotkey.empty() ? "" : " · ", monitor_hotkey.c_str(),
+      ImVec2(text_x,text_y), ToU32(CurrentTheme().text_primary), label.c_str(), nullptr, wrap);
+  if(glyph) controller::DrawChordGlyphs(ImGui::GetWindowDrawList(),
+      stack_glyph?ImVec2(at.x+(button_width-icon_w)*.5f,text_y+text_size.y+gap*.30f)
+          :ImVec2(text_x+text_size.x+gap,at.y+padding.y+(body_height-icon_h)*.5f),
+      glyph.buttons,glyph.style,icon_h,ShortcutGlyphColors());
+  const auto name=glyph?controller::ChordName(glyph.buttons,glyph.style):monitor_hotkey;
+  ItemTooltip("%s%s%s\n%s", Tr("Runtime monitor"), name.empty() ? "" : " · ", name.c_str(),
       Tr("Open the movable runtime monitor. Diagnostics remain available separately."));
   return open;
 }
@@ -1333,7 +1398,7 @@ inline float SwitchWidth() { return ImGui::GetFrameHeight() * 1.9f; }
 
 inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const char* label,
                                        const std::string& shortcut, const std::string& requested,
-                                       const char* tooltip, float action_width) {
+                                       const char* tooltip, float action_width, controller::ChordGlyph glyph = {}) {
   const auto origin = ImGui::GetCursorPos();
   const auto screen = ImGui::GetCursorScreenPos();
   const float width = ImGui::GetContentRegionAvail().x;
@@ -1357,7 +1422,9 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
   const float label_width = columns ? (std::min)(font * 19.f, available_text * .46f) - gap : available_text;
   const float detail_x = columns ? text_x + label_width + gap * 2.f : text_x;
   const float detail_width = (std::max)(1.f, text_x + available_text - detail_x);
-  const float label_height = ImGui::CalcTextSize(primary.c_str(), nullptr, false, label_width).y;
+  const float label_text_height = ImGui::CalcTextSize(primary.c_str(), nullptr, false, label_width).y;
+  const float glyph_h = glyph ? FitChordHeight(glyph,font*1.05f,label_width) : 0.f;
+  const float label_height = label_text_height + (glyph ? gap*.25f+glyph_h : 0.f);
   const float detail_height = detail.empty() ? 0.f : feature.single_line ? ImGui::GetTextLineHeight()
       : ImGui::CalcTextSize(detail.c_str(), nullptr, false, detail_width).y;
   const float content = columns ? (std::max)(label_height, detail_height)
@@ -1376,7 +1443,7 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
   draw->AddLine(ImVec2(screen.x + pad, screen.y + row_height - .5f),
                 ImVec2(screen.x + width - pad, screen.y + row_height - .5f), ToU32(hairline));
   DrawMenuGlyph(feature.icon,
-      ImVec2(screen.x + pad, screen.y + label_y - origin.y + (label_height - icon) * .5f),
+      ImVec2(screen.x + pad, screen.y + label_y - origin.y + (label_text_height - icon) * .5f),
       icon, ToU32(CurrentTheme().text_primary));
 
   ImGui::SetCursorPos(ImVec2(text_x, label_y));
@@ -1384,6 +1451,10 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
   ImGui::TextWrapped("%s", primary.c_str());
   ImGui::PopTextWrapPos();
   ItemTooltip("%s", tooltip ? Tr(tooltip) : Tr(label));
+  if(glyph) {
+    ImGui::SetCursorPos(ImVec2(text_x,label_y+label_text_height+gap*.25f));
+    DrawShortcutGlyph(glyph,label_width);
+  }
   if (!detail.empty()) {
     StyleScope color;
     color.Color(ImGuiCol_Text, feature.tone == CardTone::kIdle ? CurrentTheme().MetricValueColor() : ToneColor(feature.tone));

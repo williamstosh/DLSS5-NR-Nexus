@@ -3021,6 +3021,8 @@ inline constexpr Translation kTh[] = {
     {"Swap confirm / back buttons", "สลับปุ่มยืนยัน / ย้อนกลับ"},
     {"Swap the two physical face buttons in the Nexus menu only. Game inputs and assigned shortcuts keep their original buttons.", "สลับปุ่มจริงสองปุ่มเฉพาะในเมนู Nexus เท่านั้น การควบคุมเกมและปุ่มลัดที่กำหนดไว้ไม่เปลี่ยนแปลง"},
     {"Right face button: confirm. Bottom face button: back. Only while Nexus has control.", "ปุ่มด้านขวา: ยืนยัน ปุ่มด้านล่าง: ย้อนกลับ เฉพาะเมื่อ Nexus ควบคุมอยู่"},
+    {"Confirm", "ยืนยัน"},
+    {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "เปิด / ปิด Nexus ด้วยคอนโทรลเลอร์"},
     {"Release the buttons, then hold your new combination and release again.", "ปล่อยปุ่ม กดชุดปุ่มใหม่ค้างไว้ แล้วปล่อยอีกครั้ง"},
     {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "ปุ่มไหล่: เปลี่ยนหน้า ปุ่มทิศทางหรือสติกซ้าย: เลือกและปรับ สติกขวา: เลื่อน"},

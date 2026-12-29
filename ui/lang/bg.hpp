@@ -3021,6 +3021,8 @@ inline constexpr Translation kBg[] = {
     {"Swap confirm / back buttons", "Размени потвърждение / назад"},
     {"Swap the two physical face buttons in the Nexus menu only. Game inputs and assigned shortcuts keep their original buttons.", "Разменя двата физически бутона само в менюто на Nexus. Играта и зададените комбинации запазват оригиналните си бутони."},
     {"Right face button: confirm. Bottom face button: back. Only while Nexus has control.", "Десен бутон: потвърждение. Долен бутон: назад. Само когато Nexus управлява."},
+    {"Confirm", "Потвърди"},
+    {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Отваряне / затваряне на Nexus с контролер"},
     {"Release the buttons, then hold your new combination and release again.", "Освободете бутоните, задръжте новата комбинация и отново освободете."},
     {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Раменни бутони: страници. Кръстачка или ляв стик: фокус и настройка. Десен стик: превъртане."},

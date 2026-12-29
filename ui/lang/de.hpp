@@ -3021,6 +3021,8 @@ inline constexpr Translation kDe[] = {
     {"Swap confirm / back buttons", "Bestätigen / Zurück tauschen"},
     {"Swap the two physical face buttons in the Nexus menu only. Game inputs and assigned shortcuts keep their original buttons.", "Tauscht nur im Nexus-Menü die beiden physischen Tasten. Spieleingaben und zugewiesene Kürzel bleiben unverändert."},
     {"Right face button: confirm. Bottom face button: back. Only while Nexus has control.", "Rechte Taste: bestätigen. Untere Taste: zurück. Nur bei Nexus-Steuerung."},
+    {"Confirm", "Bestätigen"},
+    {"Joy-Con", "Joy-Con"},
     {"Open / close Nexus with controller", "Nexus mit dem Controller öffnen / schließen"},
     {"Release the buttons, then hold your new combination and release again.", "Lasse die Tasten los, halte die neue Kombination und lasse erneut los."},
     {"Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll.", "Schultertasten: Seitenwechsel. Steuerkreuz oder linker Stick: Fokus und Einstellung. Rechter Stick: scrollen."},

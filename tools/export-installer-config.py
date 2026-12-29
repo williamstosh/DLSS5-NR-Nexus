@@ -259,6 +259,8 @@ def export(ref,version):
         "UiLanguage":dict([("auto","Auto")]+re.findall(r'\{"([\w-]+)",\s*"([^"]+)",\s*(?:lang::\w+|\{\})\}',texts["ui/i18n.hpp"])),
         "UiTheme":dict(re.findall(r'\.slug\s*=\s*"([\w-]+)",\s*\.name\s*=\s*"([^"]+)"',texts["ui/theme.hpp"]))}
     fields={f["key"]:f for f in result}
+    joycon = fields.get("UiGamepadIcons",{}).get("max",0)>=4
+    if joycon: choices["UiGamepadIcons"]["4"]="Joy-Con"
     if "UiGamepadMenuChord" in fields:
         # XInput button values are fixed by the Windows SDK; use the actual
         # production kButtons and ButtonName mapping, not the keyboard VK domain.
@@ -280,7 +282,7 @@ def export(ref,version):
             strings = re.findall(r'"([^"]*)"', expression)
             if symbol not in symbols or not strings: continue
             a,b,c = (strings[2],strings[0],strings[1]) if len(strings)==3 else (strings[0],)*3
-            labels[bit_names[symbol]] = [a,a,b,c]
+            labels[bit_names[symbol]] = [a,a,b,c,c] if joycon else [a,a,b,c]
         if len(labels) != len(symbols) or not labels or sum(labels) > fields["UiGamepadMenuChord"]["max"]:
             raise ValueError("Controller button declarations are incomplete")
         minimum = re.search(r'std::popcount\(buttons\)\s*>=\s*(\d+)', controller)
