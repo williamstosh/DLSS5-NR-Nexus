@@ -185,7 +185,7 @@ class BrightnessProbe {
   BrightnessProbe(HWND window, const DisplayBrightness& initial)
       : window_(window), cached_(initial), state_(std::make_shared<State>()) {}
 
-  bool HasSample() const noexcept { return state_->version.load(std::memory_order_acquire) != 0; }
+  bool HasSample() const noexcept { return version_ != 0; }
 
   void Invalidate() noexcept {
     state_->epoch.fetch_add(1, std::memory_order_acq_rel);

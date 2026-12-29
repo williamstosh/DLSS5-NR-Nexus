@@ -40688,9 +40688,10 @@ inline void DrawHdrOutput(const ui::PanelText& text, reshade::api::effect_runtim
         menu_host.hdr_probe = std::make_unique<hdr::BrightnessProbe>(window, hdr::DisplayBrightness{});
       }
       if (menu_host.hdr_probe) {
-        const auto api = runtime->get_device() ? runtime->get_device()->get_api() : reshade::api::device_api::unknown;
-        const auto chain = (api == reshade::api::device_api::d3d11 || api == reshade::api::device_api::d3d12)
-            ? reinterpret_cast<IDXGISwapChain*>(runtime->get_native()) : nullptr;
+        const auto* device = runtime->get_device();
+        const bool dxgi = device && (device->get_api() == reshade::api::device_api::d3d11
+                                  || device->get_api() == reshade::api::device_api::d3d12);
+        const auto chain = dxgi ? reinterpret_cast<IDXGISwapChain*>(runtime->get_native()) : nullptr;
         display = menu_host.hdr_probe->Read(chain);
         display_pending = !menu_host.hdr_probe->HasSample()
             || (display.monitor && display.monitor != reinterpret_cast<uintptr_t>(monitor));
