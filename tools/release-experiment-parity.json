@@ -1153,6 +1153,9 @@
         ["temporal_window.hpp", "inline void SubmitGameFgGuides("],
         ["temporal_window.hpp", "if (native) select(stream.native_input, frame.nr_edited, true);"],
         ["present_path.hpp", "inline void native_fg_input::TransferEdit("],
+        ["temporal/scene_layers_dx12.hpp", ".separated_overlay = true"],
+        ["temporal/scene_sr_layers.hpp", ".separated_overlay = before.hudless.separated_overlay"],
+        ["shaders/native_fg_color.cs_5_1.hlsl", "if (Operation == SEPARATED_OVERLAY)"],
         ["shaders/native_fg_color.cs_5_1.hlsl", "if (Operation == HUDLESS_ONLY)"],
         ["shaders/native_fg_color.cs_5_1.hlsl", "if (Operation == SCRGB_TO_PQ)"],
         ["shaders/native_fg_color.cs_5_1.hlsl", "else if (Operation == PQ_TO_SCRGB)"]
@@ -1174,11 +1177,12 @@
           "name": "present-guide-models",
           "log": "present-guide-models",
           "receipt": "^PASS present-guide-models evidence=WARP\\+MOCK real_neutral=warm slots=3 model_recording=actual_warp real_Service_submission=actual_warp original_provider=mock$",
-          "scenarios": ["guide-pair", "hudless", "paired"],
+          "scenarios": ["guide-pair", "hudless", "paired", "separated"],
           "expect": {
             "guide-pair": "^warmup=once duplicate=ignored gap=reset foreign-layer=omitted disable=revoked$",
             "hudless": "^base=64 edit=80 original=96 enhanced=112 alpha=96$",
-            "paired": "^scene=112 ui=24 alpha=128 enhanced=80$"
+            "paired": "^scene=112 ui=24 alpha=128 enhanced=80$",
+            "separated": "^covered=12 background=16 alpha=96$"
           }
         }
       ]

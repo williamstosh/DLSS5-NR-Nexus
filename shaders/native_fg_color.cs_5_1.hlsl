@@ -22,12 +22,14 @@ cbuffer ColorConstants : register(b0) {
 static const uint HUDLESS_ONLY = 1;
 static const uint SCRGB_TO_PQ = 2;
 static const uint PQ_TO_SCRGB = 3;
+static const uint REPACK = 4;
+static const uint SEPARATED_OVERLAY = 5;
 static const float PQ_PEAK = 10000.0 / 80.0;
 
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   if (any(id.xy >= Size)) return;
-  if (Operation >= SCRGB_TO_PQ) {
+  if (Operation >= SCRGB_TO_PQ && Operation <= REPACK) {
     float4 color = EnhancedBack.Load(int3(id.xy + SourceOrigin, 0));
     if (Operation == SCRGB_TO_PQ) {
       color.rgb = LinearToPQ(Bt709ToBt2020(color.rgb) / PQ_PEAK);
@@ -40,6 +42,14 @@ void main(uint3 id : SV_DispatchThreadID) {
   const float3 b = EnhancedBack.Load(int3(id.xy, 0)).rgb;
   const float3 original = OriginalBack.Load(int3(id.xy, 0)).rgb;
   const float4 h = OriginalHudless.Load(int3(id.xy, 0));
+  if (Operation == SEPARATED_OVERLAY) {
+    // MFG Unlocker layers.hlsl, Different (MIT, Copyright (c) 2026 Michael Robles).
+    // NR edited the visible overlay, not the scene behind it. Applying that
+    // delta to a dark background can burn a black copy of a bright glyph into H.
+    const bool covered = any(abs(original - h.rgb) > 0.00024 * max(1.0, max(abs(original), abs(h.rgb))));
+    HudlessOutput[id.xy] = float4(covered ? h.rgb : b, h.a);
+    return;
+  }
   if (Operation == HUDLESS_ONLY) {
     // Preserve the game's B-H HUD residual in the original color space.
     // The destination format handles UNORM bounds; scRGB stays unclipped.

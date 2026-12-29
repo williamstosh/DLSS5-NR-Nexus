@@ -6844,9 +6844,12 @@ inline void native_fg_input::TransferEdit(Receipt* receipt, ID3D12Device* device
   Transition(commands, base, base_state, read, 0u);
   Transition(commands, h.texture.Get(), h.state, read, 0u);
   if (paired) Transition(commands, ui.texture.Get(), ui.state, read, 0u);
+  const bool separated = h.separated_overlay && !paired;
+  using Operation = fg_service::NativeLayerOperation;
   fg_service::DispatchNativeLayers(device, commands, codec_pipeline.native_hudless, surface->heap.Get(),
       {source, base, h.texture.Get(), paired ? ui.texture.Get() : nullptr, nullptr},
-      {surface->image.Get(), paired ? paired->image.Get() : nullptr}, shape.Format, h.width, h.height);
+      {surface->image.Get(), paired ? paired->image.Get() : nullptr}, shape.Format, h.width, h.height, nullptr,
+      {.operation = separated ? Operation::SEPARATED_OVERLAY : Operation::COUPLE});
   if (paired) {
     Transition(commands, ui.texture.Get(), read, ui.state, 0u);
     receipt->edited_ui = {.texture = paired->image, .state = read, .identity = ui.identity,
@@ -6856,7 +6859,7 @@ inline void native_fg_input::TransferEdit(Receipt* receipt, ID3D12Device* device
   Transition(commands, base, read, base_state, 0u);
   Transition(commands, source, read, D3D12_RESOURCE_STATE_COPY_SOURCE);
   receipt->edited_hudless = {.texture = surface->image, .state = read, .identity = h.identity,
-                              .width = h.width, .height = h.height, .snapshot = surface};
+                              .width = h.width, .height = h.height, .snapshot = surface, .separated_overlay = separated};
 }
 
 // Recording order cannot establish the consumer's color. Inspect actual

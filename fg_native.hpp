@@ -503,7 +503,7 @@ inline bool EnsureNativeLayerHeap(ID3D12Device* device, ID3D12DescriptorHeap** h
   return true;
 }
 
-enum class NativeLayerOperation : uint32_t { COUPLE, HUDLESS_ONLY, SCRGB_TO_PQ, PQ_TO_SCRGB, REPACK };
+enum class NativeLayerOperation : uint32_t { COUPLE, HUDLESS_ONLY, SCRGB_TO_PQ, PQ_TO_SCRGB, REPACK, SEPARATED_OVERLAY };
 
 struct NativeLayerTransfer {
   NativeLayerOperation operation = NativeLayerOperation::COUPLE;

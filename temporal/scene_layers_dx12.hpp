@@ -383,7 +383,8 @@ struct Stream : WatchedOutputs {
       const auto desc = copy->image->GetDesc();
       images = {.epoch = epoch, .sequence = sequence};
       images.hudless = {.texture = copy->image, .state = read, .identity = reinterpret_cast<uintptr_t>(copy->image.Get()),
-                        .width = static_cast<uint32_t>(desc.Width), .height = desc.Height, .snapshot = copy};
+                        .width = static_cast<uint32_t>(desc.Width), .height = desc.Height, .snapshot = copy,
+                        .separated_overlay = true};
     }
     return true;
   }

@@ -60,7 +60,8 @@ struct SrTurn {
     copy->recording.reset();
     after.hudless = {.texture = copy->image, .state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                      .identity = reinterpret_cast<uintptr_t>(copy->image.Get()),
-                     .width = static_cast<uint32_t>(output.Width), .height = output.Height, .snapshot = copy};
+                     .width = static_cast<uint32_t>(output.Width), .height = output.Height, .snapshot = copy,
+                     .separated_overlay = before.hudless.separated_overlay};
   }
 
   native_dlaa::PresentLayerDx12 Input(bool edited = false) noexcept {

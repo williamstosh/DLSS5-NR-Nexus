@@ -125,6 +125,9 @@ struct Image {
   uint32_t x = 0, y = 0, width = 0, height = 0;
   std::shared_ptr<Copy> snapshot;
   bool copy_on_read = false;
+  // The layer detector delivers two views of the same picture, differing
+  // only under the overlay. SDK images need not have this relationship.
+  bool separated_overlay = false;
 
   bool Ready(ID3D12CommandQueue* queue, ID3D12Device* device, bool enqueue = true) const {
     ComPtr<ID3D12Device> owner;

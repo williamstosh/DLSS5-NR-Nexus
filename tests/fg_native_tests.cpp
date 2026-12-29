@@ -8557,6 +8557,38 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           }
           std::cout << "NR_RELEASE_PARITY native-fg-input paired scene=" << unsigned(h[0]) << " ui="
                     << unsigned(u[0]) << " alpha=" << unsigned(u[3]) << " enhanced=80\n";
+
+          // On the left NR dims a bright overlay from 64 to 16. Applying
+          // that edit to the hidden scene (12) used to clamp it to black.
+          auto separated = gpu.Texture(width, height, color_format);
+          auto darkened = gpu.Texture(width, height, color_format);
+          gpu.Write(darkened.Get(), 16);
+          gpu.Transition(darkened.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          std::vector<uint8_t> clean(width * height * 4, 64);
+          for (size_t i = 0; i < clean.size(); i += 4) {
+            if ((i / 4) % width < width / 2) std::fill_n(clean.data() + i, 3, uint8_t{12});
+            clean[i + 3] = 96;
+          }
+          auto clean_upload = gpu.CreateTextureTransfer(separated.Get());
+          gpu.Transition(separated.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+          gpu.UploadTexture(separated.Get(), clean_upload, clean.data(), clean.size(), width * 4);
+          gpu.Transition(separated.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
+          game::Receipt discovered;
+          discovered.hudless = {.texture = separated, .state = NATIVE_INPUT_STATE,
+                                .width = width, .height = height, .separated_overlay = true};
+          game::TransferEdit(&discovered, gpu.device.Get(), gpu.list.Get(), darkened.Get(), color.Get(),
+                             NATIVE_INPUT_STATE, false);
+          auto* clean_result = discovered.edited_hudless.texture.Get();
+          Check(clean_result && discovered.edited_hudless.separated_overlay, "retain separated HUD provenance");
+          auto clean_copy = gpu.CreateTextureTransfer(clean_result);
+          read_layer(clean_result, clean_copy);
+          submit();
+          const auto actual = gpu.ReadTexture(clean_copy);
+          Check(actual.size() == clean.size(), "separated HUD-less transfer dimension");
+          for (size_t i = 0; i < actual.size(); ++i) {
+            Check(actual[i] == (clean[i] == 64 ? 16 : clean[i]), "keep the scene under UI and the edited visible background");
+          }
+          std::cout << "NR_RELEASE_PARITY native-fg-input separated covered=12 background=16 alpha=96\n";
         }
         native::independent_fg_enabled.store(previous_request);
         native::temporal_guide_estimation_enabled.store(previous_estimation);
