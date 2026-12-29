@@ -612,6 +612,17 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   ImGui::Dummy(ImVec2(0.f, 0.f));
 }
 
+inline std::string_view OverviewFgReading(const StatusSummaryFields& fields) {
+  const auto& observed=fields.fg;
+  if(observed.empty())return "—";
+  if(observed==Tr("Not enabled"))return Tr("Off");
+  if(observed==Tr("Pending confirmation"))return Tr("Pending");
+  return observed;
+}
+inline bool OverviewNumericMultiplier(std::string_view value) {
+  return value.size()>1&&value.ends_with('x')&&
+      std::ranges::all_of(value.substr(0,value.size()-1),[](char c){return c>='0'&&c<='9';});
+}
 // Use the real number strings and translated labels at readable sizes when
 // allocating the overview columns, not a fixed combined-width threshold.
 inline float OverviewMetricsMinimumWidth(const StatusSummaryFields& fields,
@@ -622,14 +633,18 @@ inline float OverviewMetricsMinimumWidth(const StatusSummaryFields& fields,
   {
     StyleScope label;
     label.FontSize(SmallFontSize()*.94f);
-    for(const char* text:{Tr(fields.fps_label),Tr("Base"),Tr("PCL")})
+    for(const char* text:{Tr(fields.fps_label),Tr("FG multiplier"),Tr("PCL")})
       cell=(std::max)(cell,ImGui::CalcTextSize(text).x);
   }
   {
-    StyleScope reading;
-    reading.FontSize(font*1.65f);
-    for(const auto* text:{&fields.fps,&fields.base,&fields.pcl})
-      cell=(std::max)(cell,ImGui::CalcTextSize(text->empty()?"—":text->c_str()).x+font*.12f);
+    const std::string_view readings[]{fields.fps,OverviewFgReading(fields),fields.pcl};
+    const float sizes[]{font*1.65f,font*(OverviewNumericMultiplier(readings[1])?1.4f:1.f),font*1.4f};
+    for(size_t i=0;i<std::size(readings);++i){
+      StyleScope reading;
+      reading.FontSize(sizes[i]);
+      const auto value=readings[i].empty()?std::string_view("—"):readings[i];
+      cell=(std::max)(cell,ImGui::CalcTextSize(value.data(),value.data()+value.size()).x+font*.12f);
+    }
   }
   const std::string action=std::string(Tr("Monitor"))+
       (monitor_hotkey.empty()?"":" · "+monitor_hotkey);
@@ -673,15 +688,21 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
   const float font = BodyFontSize();
   const float gap = ImGui::GetStyle().ItemSpacing.x;
   const float label_size = SmallFontSize() * .94f;
-  const float preferred_value_size = font * 2.10f;
   const float unit_gap = font * .10f;
-  const char* labels[]{Tr(fields.fps_label), Tr("Base"), Tr("PCL")};
-  const std::string* readings[]{&fields.fps, &fields.base, &fields.pcl};
-  std::array<std::string_view, 3> numbers;
-  std::array<std::string_view, 3> units{};
-  for (size_t i = 0; i < numbers.size(); ++i) {
-    numbers[i] = readings[i]->empty() ? std::string_view("—") : std::string_view(*readings[i]);
+  const char* labels[]{Tr(fields.fps_label), Tr("FG multiplier"), Tr("PCL")};
+  std::array<std::string_view,3> numbers{
+      fields.fps.empty()?std::string_view("—"):std::string_view(fields.fps),
+      OverviewFgReading(fields),
+      fields.pcl.empty()?std::string_view("—"):std::string_view(fields.pcl)};
+  std::array<std::string_view,3> units{};
+  const bool numeric_fg=OverviewNumericMultiplier(numbers[1]);
+  if(numeric_fg){
+    numbers[1].remove_suffix(1);
+    units[1]="×";
   }
+  // Only the leading frame rate is a headline. The other readings and
+  // genuine nonnumeric FG states remain legible, including in narrow hosts.
+  const std::array<float,3> preferred_value_sizes{font*2.10f,font*(numeric_fg?1.65f:1.f),font*1.65f};
   // PCL uses the existing measured value's ms suffix, never a fabricated unit.
   // Keep it visually secondary without changing the receipt or its precision.
   if (numbers[2].size() > 2 && numbers[2].ends_with("ms")) {
@@ -702,27 +723,24 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
       unit_width[i] = units[i].empty() ? 0.f : measure(units[i]).x + unit_gap;
     }
   }
-  {
-    StyleScope number_font;
-    number_font.FontSize(preferred_value_size);
-    for (size_t i = 0; i < numbers.size(); ++i) value_width[i] = measure(numbers[i]).x;
-  }
   const float column_width = (width - gap * 2.f) / 3.f;
   const int columns = column_width >= font * 3.4f ? 3 : 1;
   const float cell = (width - gap * static_cast<float>(columns - 1)) / static_cast<float>(columns);
-  float value_size = preferred_value_size;
-  // Keep all three values at the same size, including longer latency readings.
-  // Scale only to fit the actual cell; the usual wide/narrow hosts stay one row.
-  for (size_t i = 0; i < numbers.size(); ++i) {
-    if (value_width[i] > 0.f) value_size = (std::min)(value_size,
-        preferred_value_size * (std::max)(1.f, cell - unit_width[i] - font * .12f) / value_width[i]);
-  }
-  float value_height = 0.f;
-  {
-    StyleScope number_font;
-    number_font.FontSize(value_size);
-    value_height = ImGui::GetTextLineHeight();
-    for (size_t i = 0; i < numbers.size(); ++i) value_width[i] = measure(numbers[i]).x;
+  std::array<float,3> value_sizes=preferred_value_sizes,value_heights{};
+  float value_height=0.f;
+  for(size_t i=0;i<numbers.size();++i){
+    {
+      StyleScope preferred;
+      preferred.FontSize(value_sizes[i]);
+      value_width[i]=measure(numbers[i]).x;
+    }
+    if(value_width[i]>0.f)value_sizes[i]=(std::min)(value_sizes[i],
+        value_sizes[i]*(std::max)(1.f,cell-unit_width[i]-font*.12f)/value_width[i]);
+    StyleScope fitted;
+    fitted.FontSize(value_sizes[i]);
+    value_width[i]=measure(numbers[i]).x;
+    value_heights[i]=ImGui::GetTextLineHeight();
+    value_height=(std::max)(value_height,value_heights[i]);
   }
   std::array<ImVec2, 3> label_extent{};
   float label_height = 0.f;
@@ -760,9 +778,9 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
     const float value_x = x + (std::max)(0.f, (cell - value_width[index] - unit_width[index]) * .5f);
     {
       StyleScope number_font;
-      number_font.FontSize(value_size).Color(ImGuiCol_Text,
-          numbers[index] == "—" ? theme.text_secondary : theme.text_primary);
-      ImGui::SetCursorPos(ImVec2(value_x, y + value_top));
+      number_font.FontSize(value_sizes[index]).Color(ImGuiCol_Text,
+          numbers[index] == "—" || (index==1&&!numeric_fg) ? theme.text_secondary : theme.text_primary);
+      ImGui::SetCursorPos(ImVec2(value_x,y+value_top+value_height-value_heights[index]));
       ImGui::TextUnformatted(numbers[index].data(), numbers[index].data() + numbers[index].size());
     }
     if (!units[index].empty()) {
@@ -776,6 +794,7 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
     if (index == 0 && ImGui::IsItemHovered()) {
       ItemTooltip("%s", FpsTooltip(fields).c_str());
     }
+    if(index==1)ItemTooltip("%s",fields.fg_tip.c_str());
     if (index == 2) {
       ItemTooltip("%s", Tr("PCL requires a matching input event from the game."));
     }

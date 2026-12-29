@@ -445,6 +445,7 @@ int main() {
       fields.fps_label = "Submitted FPS";
       fields.fps = "116";
       fields.base = "39";
+      fields.fg = "3x";
       fields.pcl = "—";
       ImGui::LogToBuffer();
       const auto origin = ImGui::GetCursorPos();
@@ -453,9 +454,10 @@ int main() {
       const std::string output = ImGui::GetCurrentContext()->LogBuffer.c_str();
       ImGui::LogFinish();
       check(output.find("Submitted FPS") != std::string::npos
-                && output.find("116") != std::string::npos && output.find("39") != std::string::npos
+                && output.find("116") != std::string::npos && output.find("39") == std::string::npos
+                && output.find("FG multiplier") != std::string::npos && output.find("×") != std::string::npos
                 && output.find("—") != std::string::npos && output.find("Displayed output FPS") == std::string::npos,
-            "Overview preserves the receipt source and does not substitute estimated display FPS or PCL");
+            "Overview uses actual receipt source and multiplier, not base FPS or fabricated display FPS/PCL");
       check(ImGui::GetItemID() == ImGui::GetID("###status_warnings"), "real warning is the separate action after monitor");
       const auto* window = ImGui::GetCurrentWindow();
       check(window->DC.CursorMaxPos.x <= window->WorkRect.Max.x + 1.f, "Overview metrics remain within available width");

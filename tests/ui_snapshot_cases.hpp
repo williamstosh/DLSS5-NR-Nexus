@@ -2693,6 +2693,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       window_evidence.summary.fps_label = "OS FPS";
       window_evidence.summary.fps = "116";
       window_evidence.summary.base = "39";
+      window_evidence.summary.fg = "3x";
       window_evidence.summary.pcl = "42.0ms";
       overview_receipt_fixture = &window_evidence;
       frame(); frame();
@@ -2703,16 +2704,24 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(item != rendered_text.end(), (std::string("actual gauge renders receipt text: ") + std::string(value)).c_str());
         return item->rect;
       };
-      const auto headline = metric(ui::Tr("OS FPS")), base = metric(ui::Tr("Base")), pcl = metric(ui::Tr("PCL"));
-      const auto fps = metric("116"), base_number = metric("39"), latency = metric("42.0"), unit = metric("ms");
-      check(std::abs(fps.Min.y - base_number.Min.y) <= 1.f && std::abs(fps.Min.y - latency.Min.y) <= 1.f,
-            "all three actual metric values align on one row at both viewport widths");
-      check(std::abs(headline.GetCenter().x - fps.GetCenter().x) <= 2.f
-                && std::abs(base.GetCenter().x - base_number.GetCenter().x) <= 2.f
-                && std::abs(pcl.GetCenter().x - (latency.Min.x + unit.Max.x) * .5f) <= 2.f,
-            "labels are centered on their actual numeric groups, including the latency unit");
-      check(fps.GetHeight() > headline.GetHeight() * 1.5f && latency.GetHeight() > unit.GetHeight() * 1.5f,
-            "actual instrument numbers visually dominate labels and the real latency unit");
+      const auto headline=metric(ui::Tr("OS FPS")), fg_label=metric(ui::Tr("FG multiplier")), pcl=metric(ui::Tr("PCL"));
+      const auto fps=metric("116"), fg_number=metric("3"), fg_unit=metric("×"), latency=metric("42.0"), unit=metric("ms");
+      check(std::abs(fps.Max.y-fg_number.Max.y)<=2.f&&std::abs(fps.Max.y-latency.Max.y)<=2.f,
+            "actual metric values share a baseline at both viewport widths");
+      check(std::abs(headline.GetCenter().x-fps.GetCenter().x)<=2.f
+                &&std::abs(fg_label.GetCenter().x-(fg_number.Min.x+fg_unit.Max.x)*.5f)<=2.f
+                &&std::abs(pcl.GetCenter().x-(latency.Min.x+unit.Max.x)*.5f)<=2.f,
+            "labels center on actual rate, delivered multiplier and latency units");
+      check(fps.GetHeight()>headline.GetHeight()*1.5f&&fps.GetHeight()>fg_number.GetHeight()
+                &&fps.GetHeight()>latency.GetHeight()&&latency.GetHeight()>unit.GetHeight()*1.35f,
+            "actual display rate is the main instrument; multiplier and latency remain readable");
+      check(std::ranges::none_of(rendered_text,[&](const auto& text){
+        return text.window==menu_settings_window()&&text.text=="39";}),
+            "Overview no longer exposes base FPS, while the monitor contract still retains it");
+      window_evidence.summary.fg="4x";frame();frame();metric("4");
+      window_evidence.summary.fg=ui::Tr("Not enabled");frame();frame();metric(ui::Tr("Off"));
+      window_evidence.summary.fg=ui::Tr("Pending confirmation");frame();frame();metric(ui::Tr("Pending"));
+      window_evidence.summary.fg="3x";frame();frame();
       check(find("status_details").rect.Min.y >= custom_slot_button(5).rect.Max.y,
             "compact instrument monitor remains after the actual custom row");
       window_evidence.summary.pcl.clear(); frame(); frame();
@@ -2737,7 +2746,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::ui_menu_page==static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
             "diagnostics returns to the actual Overview");
       window_evidence.recent.partial=false;frame();frame();
-      interaction = "actual production Overview gauge; controlled synthetic OS 116 / Base 39 / PCL 42.0ms inputs, not a game measurement";
+      interaction = "actual production Overview gauge; controlled synthetic OS 116 / observed FG 3x / PCL 42.0ms inputs, not a game measurement";
       restore_floating_fixture = [&, old_active] {
         overview_receipt_fixture = nullptr;
         profile::active = old_active;
