@@ -77,6 +77,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           .action = "overview-window-hint", .theme = ui::ThemeId::NEON_VIOLET,
           .language = language, .width = 450.f, .font = 20.f});
     }
+    scenarios.push_back({.id = "overview-window-hint-wide-en", .action = "overview-window-hint",
+        .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1250.f, .font = 20.f});
     for (const int language : {1, 14}) {
       scenarios.push_back({.id = (language == 14 ? "welcome-zh" : "welcome-en"),
           .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW), .action = "welcome",
@@ -2699,6 +2701,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(std::ranges::count_if(items,[](const auto& item){
               return item.second.label.ends_with("###status_details");})==1,
               "monitor has exactly one interactive action");
+        if (scenario.id == "overview-window-hint-wide-en") {
+          const auto statement=expected_hint();
+          const auto marker=statement.find(ui::kShortcutGlyphMarker);
+          const auto first=statement.substr(0,marker);
+          const auto opening=std::ranges::find_if(rendered_text,[&](const auto& text){
+            return text.window==menu_settings_window()&&text.text==first;
+          });
+          check(opening!=rendered_text.end()&&std::abs(opening->rect.Min.y-monitor.rect.Min.y)<=3.f,
+                "the two actual shortcut hints share one row when both fit the embedded host");
+        }
         if(expected.chord){
           check(monitor.label.starts_with(caption+(expected.key.empty()?" · ":" / ")),
                 "the actual handpad glyph accompanies the monitor link independently of input mode");

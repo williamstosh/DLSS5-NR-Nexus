@@ -32338,24 +32338,29 @@ struct ShortcutPresentation {
   }
 };
 
-// Discoverability guidance shows both usable bindings, not just the active device.
-inline ShortcutPresentation BothShortcuts(ui::controller::ShortcutAction action) {
+// Share the validity checks without formatting a keyboard name when the
+// ordinary device-sensitive control only displays a controller chord.
+inline std::pair<uint32_t,uint32_t> EffectiveShortcutBindings(ui::controller::ShortcutAction action) {
   const auto index = static_cast<size_t>(action);
   const auto key = HotkeyBindings()[index];
   const auto bindings = ui::controller::ReadShortcutBindings();
-  return {
-      .key = key && !HotkeyBindingConflict(key, index) ? VirtualKeyName(key) : std::string{},
-      .chord = ui::controller::ShortcutOwns(bindings, index) ? bindings[index] : 0u,
-      .style = ui::controller::EffectiveIconStyle()};
+  return {key && !HotkeyBindingConflict(key, index) ? key : 0u,
+          ui::controller::ShortcutOwns(bindings, index) ? bindings[index] : 0u};
+}
+
+// Discoverability guidance shows both usable bindings, not just the active device.
+inline ShortcutPresentation BothShortcuts(ui::controller::ShortcutAction action) {
+  const auto [key, chord] = EffectiveShortcutBindings(action);
+  return {.key = key ? VirtualKeyName(key) : std::string{},
+          .chord = chord, .style = chord ? ui::controller::EffectiveIconStyle() : 0u};
 }
 
 inline ShortcutPresentation DisplayShortcut(ui::controller::ShortcutAction action) {
-  auto binding = BothShortcuts(action);
-  if (binding.chord && (ui::controller::recent_gamepad.load(std::memory_order_relaxed) || binding.key.empty())) {
-    binding.key.clear();
-    return binding;
+  const auto [key,chord] = EffectiveShortcutBindings(action);
+  if (chord && (ui::controller::recent_gamepad.load(std::memory_order_relaxed) || !key)) {
+    return {.chord = chord, .style = ui::controller::EffectiveIconStyle()};
   }
-  return {.key = binding.key.empty() ? VirtualKeyName(0u) : std::move(binding.key)};
+  return {.key = VirtualKeyName(key)};
 }
 
 
