@@ -293,6 +293,12 @@ class SceneFeedPerformanceTests(unittest.TestCase):
         self.assertIn('gpu', result['unknown'])
         self.assertIn('unexpected', result['changed_settings'])
 
+    def test_trace_capacity_scales_with_the_whole_plan(self):
+        pair = ['static', 'turn']
+        self.assertEqual(perf.trace_limit_mib(pair), 512)
+        self.assertEqual(perf.trace_limit_mib(pair * 4), 512)
+        self.assertEqual(perf.trace_limit_mib(pair * 12), 1536)
+
     def test_closed_etl_is_registered_for_review_and_screenshots_stay_outside_windows(self):
         ticks = iter(range(10, 99999))
         with project_temporary_directory() as folder:
@@ -316,6 +322,7 @@ class SceneFeedPerformanceTests(unittest.TestCase):
 
             @contextmanager
             def trace(*args, **kwargs):
+                self.assertEqual(args[2], perf.trace_limit_mib(meta['plan']['samples']))
                 etl = root / 'vfg-display.etl'
                 etl.write_bytes(b'fixture')
                 record = dict(session='fixture')

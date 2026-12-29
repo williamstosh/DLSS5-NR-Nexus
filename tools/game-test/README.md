@@ -753,7 +753,9 @@ $out = & $pythonPath -B $script prepare --mode read --sr-status --samples static
 
 对照时检查 `baseline.witcher` 的游戏设置和进档读回、`build` 的游戏程序哈希及 `modules` 的加载快照。它们会记录不同的额外插件或游戏选项。转镜使用相对鼠标输入，实际视角取决于游戏灵敏度和场景。审核测量窗外的前后截图。启动探测器卸载后，如果正式创窗阶段没有活动 LUID，脚本仅在测量前后短查本次进程的 3D 引擎计数。仅唯一活动适配器通过 PCI 与 NVML 匹配时保留整卡读数。证据不足时保留 CPU 与显示结果，整卡负荷记为不可用。
 
-只在 `prepare --mode read` 时选用 `--measure`，沿用上方受保护入口并建议 `-CaptureSeconds 45`。普通 `read` 保持短观察。性能采集在 10 秒预热后开启一场有界 ETW 追踪，每段在测量窗外保存前后两张原尺寸截图与 DEV 读回。`static` 观察 10 秒，`turn` 复用 [VFG 固定转镜](vfg_capture.py) 的三次 +180 和三次 −180，实际时长与输入以 QPC 为准。
+只在 `prepare --mode read` 时选用 `--measure`，沿用上方受保护入口。单组静止与转镜建议 `-CaptureSeconds 45`，多组按实际时长留足预热和截图时间。普通 `read` 保持短观察。性能采集在 10 秒预热后开启一场有界 ETW 追踪，每段在测量窗外保存前后两张原尺寸截图与 DEV 读回。`static` 观察 10 秒，`turn` 复用 [VFG 固定转镜](vfg_capture.py) 的三次 +180 和三次 −180，实际时长与输入以 QPC 为准。
+
+ETL 文件上限取 512 MiB 与每段 64 MiB 预算总和中的较大值，12 组静止与转镜共 24 段，上限为 1,536 MiB。实际值见 `vfg-capture-receipt.json` 的 `size_limit_mib`。归约时若有缓冲区或事件丢失，该次追踪不能用于帧时间对照。
 
 ```powershell
 $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode read --measure --samples static turn --output-root tmp/scene-feed/performance

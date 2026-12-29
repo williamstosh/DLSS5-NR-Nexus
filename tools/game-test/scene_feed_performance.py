@@ -294,6 +294,12 @@ def camera_controller(review, owner, target, meta):
             meta['camera_pad']['removed'] = pad.removed
 
 
+def trace_limit_mib(samples):
+    # Eight alternating segments used 247 MiB. A 24-segment run filled
+    # 512 MiB before stop. Allow headroom for the longer static samples.
+    return max(512, 64 * len(samples))
+
+
 def measure(out, owner, target, meta, client, check, stop):
     """Called only by the protected read plan. No configuration changes or live PresentMon process."""
     if meta['plan']['mode'] != 'read' or meta['plan']['options'].get('measure') is not True:
@@ -388,7 +394,7 @@ def measure(out, owner, target, meta, client, check, stop):
     sampler.prepare()
     try:
         with (camera_controller(review, owner, target, meta) as pad,
-              vfg.trace(out, owner, 512, providers_text=PROVIDERS) as trace):
+              vfg.trace(out, owner, trace_limit_mib(meta['plan']['samples']), providers_text=PROVIDERS) as trace):
             check()
             start = vfg.clock()
             sampler.begin(start, start + int((stop - time.monotonic()) * hz))
