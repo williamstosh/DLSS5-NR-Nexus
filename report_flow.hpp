@@ -1395,7 +1395,7 @@ inline void SendIssueReport(bool with_upload, [[maybe_unused]] bool explicit_upl
     std::lock_guard lock(issue_report::mutex);
     // The one explicit UI button is the authorization action. Scope selections
     // are not independent approvals and no post-upload repeat is required.
-    if (with_upload && (issue_report::test_reason.empty() || issue_report::test_url.empty())) return;
+    if (with_upload && issue_report::test_reason.empty()) return;
     issue_report::upload_consent = with_upload;
     issue_report::authorized_host_setting = issue_report::host_setting;
     issue_report::public_link_consent = with_upload && issue_report::share_link_selected;
