@@ -212,7 +212,8 @@ inline Highlights ParseHighlights(std::string_view input, std::string_view versi
   using Json = nlohmann::json;
   const auto doc = Json::parse(input, nullptr, false);
   if (!doc.is_object() || !doc.contains("schema") || doc["schema"] != 1
-      || !doc.contains("version") || doc["version"] != version
+      || !doc.contains("version") || !doc["version"].is_string()
+      || std::string_view(doc["version"].get_ref<const std::string&>()) != version
       || !doc.contains("locales") || !doc["locales"].is_object()) return {};
   Highlights result;
   for (const auto& [language, lines] : doc["locales"].items()) {
