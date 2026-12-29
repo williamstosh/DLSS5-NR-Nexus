@@ -38682,6 +38682,7 @@ struct MenuHostState {
   bool floating_seen = false;
   bool focused = false;
   unsigned resize_request = 0;
+  uint32_t last_hdr_backend = static_cast<uint32_t>(hdr::Backend::RENOFX);
   const ImGuiIO* context = nullptr;
   std::array<float, ui::menu_navigation::kPageOrder.size()> scroll{};
   std::optional<int> scroll_page;
@@ -40643,8 +40644,21 @@ inline void DrawFullscreenMode(const ui::PanelText& text) {
 
 inline void DrawHdrOutput(const ui::PanelText& text, bool quick_only = false, const ui::OverviewFeature* overview = nullptr) {
   using hdr::State;
-  ChoiceSetting(text, kSetHdrBackend, "SDR to HDR", kHdrBackends,
-      "Use one HDR converter. HAnS analyzes local highlights. TrueHDR requires an NVIDIA RTX GPU.", {}, {}, true, {}, overview);
+  constexpr const char* tooltip = "Use one HDR converter. HAnS analyzes local highlights. TrueHDR requires an NVIDIA RTX GPU.";
+  const auto remember_backend = [&] {
+    const auto backend = hdr::backend.load();
+    if (backend > 0 && backend < std::size(kHdrBackends)) menu_host.last_hdr_backend = backend;
+  };
+  remember_backend();
+  if (quick_only && overview) {
+    // Reuse the same configuration field; Off never erases the session's last
+    // chosen converter. First enable uses the ordinary non-vendor RenoFX route.
+    ToggleSetting(text, kSetHdrBackend, "SDR to HDR", tooltip, true, 1u, {},
+        [&] { kSetHdrBackend.Commit(static_cast<float>(menu_host.last_hdr_backend)); }, overview);
+    return;
+  }
+  ChoiceSetting(text, kSetHdrBackend, "SDR to HDR", kHdrBackends, tooltip, {}, {}, true, {}, overview);
+  remember_backend();
   if (quick_only) return;
   const auto requested = static_cast<hdr::Backend>(hdr::backend.load());
   const auto status = hdr::Snapshot();

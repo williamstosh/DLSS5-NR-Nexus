@@ -1315,13 +1315,16 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
   const float available_text = (stack_action ? (std::max)(1.f, right - text_x) : text_width);
   const std::string primary = std::string(Tr(label)) + (shortcut.empty() ? "" : " · " + shortcut);
   const std::string detail = requested + (!requested.empty() && !feature.detail.empty() ? " · " : "") + feature.detail;
-  const float natural = ImGui::CalcTextSize(primary.c_str()).x;
-  const float detail_natural = ImGui::CalcTextSize(detail.c_str()).x;
-  const bool inline_detail = !detail.empty() && natural + detail_natural + gap * 2.f <= available_text;
-  const float label_height = ImGui::CalcTextSize(primary.c_str(), nullptr, false, available_text).y;
-  const float detail_height = (detail.empty() || inline_detail ? 0.f
-      : gap * .30f + ImGui::CalcTextSize(detail.c_str(), nullptr, false, available_text).y);
-  const float content = label_height + detail_height;
+  // Use the same value column across the five features. Narrow windows use
+  // a second readable line instead of shrinking or clipping translations.
+  const bool columns = !detail.empty() && available_text >= font * 18.f;
+  const float label_width = columns ? (std::min)(font * 19.f, available_text * .46f) - gap : available_text;
+  const float detail_x = columns ? text_x + label_width + gap * 2.f : text_x;
+  const float detail_width = (std::max)(1.f, text_x + available_text - detail_x);
+  const float label_height = ImGui::CalcTextSize(primary.c_str(), nullptr, false, label_width).y;
+  const float detail_height = detail.empty() ? 0.f : ImGui::CalcTextSize(detail.c_str(), nullptr, false, detail_width).y;
+  const float content = columns ? (std::max)(label_height, detail_height)
+      : label_height + (detail.empty() ? 0.f : gap * .30f + detail_height);
   const float frame = ImGui::GetFrameHeight();
   const float row_height = pad * 2.f + (stack_action ? content + gap + frame : (std::max)(frame, content));
   const float text_y = origin.y + pad + (stack_action ? 0.f : ((std::max)(frame, content) - content) * .5f);
@@ -1335,16 +1338,21 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
       icon, ToU32(CurrentTheme().text_primary));
 
   ImGui::SetCursorPos(ImVec2(text_x, text_y));
-  ImGui::PushTextWrapPos(text_x + available_text);
+  ImGui::PushTextWrapPos(text_x + label_width);
   ImGui::TextWrapped("%s", primary.c_str());
   ImGui::PopTextWrapPos();
   ItemTooltip("%s", tooltip ? Tr(tooltip) : Tr(label));
   if (!detail.empty()) {
     StyleScope color;
-    color.Color(ImGuiCol_Text, feature.tone == CardTone::kIdle ? CurrentTheme().text_secondary : ToneColor(feature.tone));
-    const float detail_x = (inline_detail ? text_x + natural + gap * 2.f : text_x);
-    ImGui::SetCursorPos(ImVec2(detail_x, inline_detail ? text_y : text_y + label_height + gap * .30f));
-    ImGui::PushTextWrapPos(text_x + available_text);
+    color.Color(ImGuiCol_Text, feature.tone == CardTone::kIdle ? CurrentTheme().MetricValueColor() : ToneColor(feature.tone));
+    if (columns) {
+      const float divider = screen.x + detail_x - origin.x - gap;
+      draw->AddLine(ImVec2(divider, screen.y + pad), ImVec2(divider, screen.y + row_height - pad),
+                    ToU32(CurrentTheme().stroke));
+    }
+    ImGui::SetCursorPos(ImVec2(detail_x, columns ? text_y + (content - detail_height) * .5f
+                                                : text_y + label_height + gap * .30f));
+    ImGui::PushTextWrapPos(detail_x + detail_width);
     ImGui::TextWrapped("%s", detail.c_str());
     ImGui::PopTextWrapPos();
   }
