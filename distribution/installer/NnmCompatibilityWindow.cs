@@ -130,7 +130,7 @@ namespace NexusSetup
         CancellationTokenSource communityRunCancel;
         bool communityClosing;
 
-        NnmCommunity Community()
+        string ContributionDatabaseRoot()
         {
             string root = databaseRoot;
             if (root == null) {
@@ -138,7 +138,24 @@ namespace NexusSetup
                 bool isolated = fixture != null || !String.Equals(stateRoot, Path.Combine(local, "NR Nexus Manager"), StringComparison.OrdinalIgnoreCase);
                 root = isolated ? Path.Combine(stateRoot, "Database") : Path.Combine(local, "NR Nexus", "Database");
             }
-            return new NnmCommunity(Path.Combine(root, "Contribution"));
+            return root;
+        }
+
+        NnmCommunity Community()
+        {
+            return new NnmCommunity(Path.Combine(ContributionDatabaseRoot(), "Contribution"), fixture != null);
+        }
+
+        NnmDatabase ReadContributionCatalog(NnmDatabase current, string root)
+        {
+            if (current != null) return current;
+            try {
+                return NnmDatabaseCache.Load(root, NnmDatabaseCache.Baseline(offlineAssets));
+            } catch (Exception) {
+                // Existing observations remain eligible when the catalog is
+                // unavailable. Exact historical sidecars can still be read.
+                return null;
+            }
         }
 
         Task StartContribution(NnmCommunity store, Func<bool> authorize, Func<string, CommunityResponse> send = null)
@@ -210,6 +227,7 @@ namespace NexusSetup
             var detailList = Stack();
             details.Content = detailList;
             body.Children.Add(details);
+            string catalogRoot = ContributionDatabaseRoot();
             bool refreshing = false, refreshAgain = false, closed = false, localAction = false, preparationFailed = false;
             Button submit = null, retry = null, export = null, cancelUpload = null;
             CommunityPreview latest = null;
@@ -271,7 +289,12 @@ namespace NexusSetup
                 submit.IsEnabled = retry.IsEnabled = false;
                 status.Text = T("Preparing contribution...");
                 try {
-                    await StartContribution(store, retryOnly ? (Func<bool>)store.Retry : store.Freeze, send);
+                    var current = database;
+                    Func<bool> authorize = retryOnly ? (Func<bool>)store.Retry : () => {
+                        store.SynchronizeHistory(ReadContributionCatalog(current, catalogRoot));
+                        return store.Freeze();
+                    };
+                    await StartContribution(store, authorize, send);
                 } catch (Exception) {
                     preparationFailed = true;
                 }
@@ -317,7 +340,20 @@ namespace NexusSetup
                 if (refreshAgain || latest == null || (latest.State == "active" && (latest.Configured || send != null)) || communityTask != null && !communityTask.IsCompleted)
                     await refresh();
             };
-            dialog.Loaded += async (s,e) => { timer.Start(); await refresh(); };
+            dialog.Loaded += async (s,e) => {
+                localAction = true;
+                var current = database;
+                try {
+                    await Task.Run(() => store.SynchronizeHistory(ReadContributionCatalog(current, catalogRoot)));
+                } catch (Exception) {
+                    // An unassociated historical record is shown locally;
+                    // it cannot prevent submitting other valid observations.
+                } finally { localAction = false; }
+                if (!closed) {
+                    timer.Start();
+                    await refresh();
+                }
+            };
             dialog.Closed += (s,e) => { closed = true; timer.Stop(); };
         }
 

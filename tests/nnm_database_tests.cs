@@ -555,7 +555,7 @@ namespace NexusSetup
             var directory = Path.Combine(root, "community-wpf");
             WriteContributionSummary(directory, "first-game", "dx11", "native");
             WriteContributionSummary(directory, "second-game", "dx12", "carrier");
-            var store = new NnmCommunity(directory);
+            var store = new NnmCommunity(directory, true);
             Check(store.Preview().Games == 2 && store.Preview().ObservationCount == 2 &&
                 store.Preview().Pending == 0, "two real-shaped anonymous game observations in shared local store");
             var manager = new NnmWindow(root, root, null, false, root, null);
@@ -623,7 +623,7 @@ namespace NexusSetup
                     var narrowDialog = new Window();
                     var narrowBody = new StackPanel();
                     narrowDialog.Content = narrowBody;
-                    manager.AddContribution(narrowDialog, narrowBody, new NnmCommunity(Path.Combine(root, "community-narrow")));
+                    manager.AddContribution(narrowDialog, narrowBody, new NnmCommunity(Path.Combine(root, "community-narrow"), true));
                     narrowBody.Measure(new Size(310, Double.PositiveInfinity));
                     narrowBody.Arrange(new Rect(0, 0, 310, narrowBody.DesiredSize.Height));
                     var send = ControlOf<Button>(narrowBody, "SendAnonymousGameResults");
@@ -634,7 +634,7 @@ namespace NexusSetup
                     narrowDialog.Close();
                 }
 
-                var empty = new NnmCommunity(Path.Combine(root, "community-empty"));
+                var empty = new NnmCommunity(Path.Combine(root, "community-empty"), true);
                 var dialog = new Window();
                 var body = new StackPanel();
                 dialog.Content = body;
@@ -648,7 +648,7 @@ namespace NexusSetup
 
                 var offlinePath = Path.Combine(root, "community-offline");
                 WriteContributionSummary(offlinePath, "first-game", "dx11", "native");
-                var offline = new NnmCommunity(offlinePath);
+                var offline = new NnmCommunity(offlinePath, true);
                 dialog = new Window();
                 body = new StackPanel();
                 dialog.Content = body;
@@ -672,7 +672,7 @@ namespace NexusSetup
                 var partialPath = Path.Combine(root, "community-partial");
                 for (int i = 0; i < 17; ++i)
                     WriteContributionSummary(partialPath, i < 8 ? "first-game" : "second-game", "dx11", "native");
-                var partial = new NnmCommunity(partialPath);
+                var partial = new NnmCommunity(partialPath, true);
                 int calls = 0;
                 dialog = new Window();
                 body = new StackPanel();
@@ -702,7 +702,7 @@ namespace NexusSetup
             var directory = Path.Combine(root, "community-startup");
             var storePath = Path.Combine(directory, "Database", "Contribution");
             WriteContributionSummary(storePath, "first-game", "dx11", "native");
-            var store = new NnmCommunity(storePath);
+            var store = new NnmCommunity(storePath, true);
             var manager = new NnmWindow(directory, directory, null, false, root, null);
             var load = typeof(NnmWindow).GetMethod("LoadDatabase", BindingFlags.Instance | BindingFlags.NonPublic);
             var previous = System.Threading.SynchronizationContext.Current;
@@ -717,6 +717,74 @@ namespace NexusSetup
                 System.Threading.SynchronizationContext.SetSynchronizationContext(previous);
                 manager.Close();
             }
+        }
+
+
+        static void HistoricalContributionUi(string root)
+        {
+            var managerRoot = Path.Combine(root, "h");
+            var databaseRoot = Path.Combine(managerRoot, "Database");
+            var learnedRoot = Path.Combine(databaseRoot, "Learned");
+            Directory.CreateDirectory(learnedRoot);
+            string[] executables = { "FixtureOne.exe", "FixtureTwo.exe" };
+            string[] apps = { "123", "456" };
+            string[] games = { "fixture-one", "fixture-two" };
+            var profiles = games.Select((id, i) => new {
+                game_id = id, name = new { en = id, zh = id }, app_id = apps[i],
+                platforms = new[] { "steam" }, executables = new[] { executables[i] }, engine = "Unity",
+                engine_version = (string)null, apis = new[] { "dx11" }, routes = new[] { "native" },
+                settings = new object[0], rule_ids = new object[0]
+            }).ToArray();
+            var catalog = new NnmDatabase(Bytes(new { schema_version = 1, data_version = 1, games = profiles,
+                rules = new object[0], reports = new object[0], revocations = new object[0] }));
+            for (int i = 0; i < 2; ++i) {
+                string priorId = "proof-000000000000006" + (i + 5);
+                var events = new Dictionary<string,object> { { priorId, (i+1).ToString("x32") } };
+                var learned = new { schema_version = 1, producer_build = "1.2.3.4", records = new[] {
+                    new { api = "dx11", route = "native", field = "motion", method = "motion.decode",
+                        format = 34, layout = "1234567890abcdef", value = "plain/uv/x-/y-", words = new int[0],
+                        confidence = new { score = 88, state = "learning", source = "local",
+                            layout = "1234567890abcdef", evidence_ids = new[] { "located", priorId },
+                            last_verified_at = "2026-12-21", verified_sessions = 1, contradictions = 0 },
+                        calibrations = events }
+                }};
+                string key = NnmAssets.HashText(executables[i].ToLowerInvariant() + "|" + apps[i] + "|1.2.3.4").ToLowerInvariant();
+                File.WriteAllBytes(Path.Combine(learnedRoot, key + ".json"), Bytes(learned));
+                if (i == 0)
+                    File.WriteAllBytes(Path.Combine(learnedRoot, new string('c', 64) + ".json"), Bytes(learned));
+            }
+            var original = Directory.GetFiles(learnedRoot, "*.json").ToDictionary(f => f, f => File.ReadAllBytes(f));
+            var store = new NnmCommunity(Path.Combine(databaseRoot, "Contribution"), true);
+            var manager = new NnmWindow(managerRoot, managerRoot, null, false, managerRoot, null);
+            typeof(NnmWindow).GetField("database", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(manager, catalog);
+            var dialog = new Window();
+            var body = new StackPanel();
+            dialog.Content = body;
+            string sent = null;
+            manager.AddContribution(dialog, body, store, wire => { sent = wire; return AcceptSyntheticBatch(wire); });
+            var previous = System.Threading.SynchronizationContext.Current;
+            System.Threading.SynchronizationContext.SetSynchronizationContext(new FixtureContext());
+            dialog.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent, dialog));
+            try {
+                var submit = ControlOf<Button>(body, "SendAnonymousGameResults");
+                var status = ControlOf<TextBlock>(body, "CommunityStatus");
+                var counts = ControlOf<TextBlock>(body, "CommunityCounts");
+                AwaitUi(() => submit.IsEnabled && store.Preview().Games == 2);
+                var preview = store.Preview();
+                var language = (NnmLanguage)typeof(NnmWindow).GetField("lang", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(manager);
+                Check(preview.Games == 2 && preview.RuleCount == 2 && preview.CalibrationCount == 2 &&
+                    preview.ObservationCount == 0 && preview.Unassociated == 1 &&
+                    counts.Text.Contains(language.T("Historical results waiting for game identity")),
+                    "NNM-only exact old learned records automatically projected, unmatched remains local");
+                Check(preview.Summaries.All(x => NnmDatabase.Features.All(f => x.Obj("report").Obj("results").Obj(f).Str("status") == "unknown")),
+                    "historical candidates do not fabricate consumer success");
+                submit.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, submit));
+                AwaitUi(() => status.Text == language.T("Results received for private review."));
+                Check(store.Preview().Records == 0 && store.Preview().Received == 6 && sent != null &&
+                    !sent.Contains("proof-000000000000") && !sent.Contains("tuple") &&
+                    original.All(p => File.ReadAllBytes(p.Key).SequenceEqual(p.Value)),
+                    "one NNM click receives historical rules, preserves private original bytes and anonymous event identities");
+            } finally { System.Threading.SynchronizationContext.SetSynchronizationContext(previous); dialog.Close(); manager.Close(); }
         }
 
         [STAThread]
@@ -757,6 +825,7 @@ namespace NexusSetup
                 CommunityUi(args[0]);
                 CommunityStates(args[0]);
                 StartupContribution(args[0]);
+                HistoricalContributionUi(args[0]);
                 Console.WriteLine("TOTAL " + count);
                 return 0;
             } catch (Exception ex) { Console.WriteLine(ex); return 1; }
