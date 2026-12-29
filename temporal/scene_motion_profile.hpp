@@ -184,8 +184,8 @@ class LearnedMotion {
   database::RuleUse Decoder() const noexcept {
     // A shader declaration or a local hypothesis can also bypass the
     // audit. Neither constitutes a database decoder lookup.
-    if (!direct_ || source_ == database::Source::NONE) return {};
-    return {rule_.layout, rule_.format, database::RuleUse::Method::DECODE, source_, true};
+    if (!direct_ || source_ == database::Source::NONE) return {.start_qpc = started_};
+    return {rule_.layout, rule_.format, database::RuleUse::Method::DECODE, source_, true, started_};
   }
 #endif
   bool Direct() const noexcept { return direct_; }
@@ -248,6 +248,7 @@ class LearnedMotion {
     waiting_ = direct_ = learning_rule_ = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     source_ = database::Source::NONE;
+    started_ = 0;
 #endif
     expected_screen_ = UINT32_MAX;
     rule_ = {};

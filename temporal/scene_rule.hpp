@@ -31,6 +31,9 @@ struct RuleUse {
   Method method = Method::NONE;
   Source source = Source::NONE;
   bool direct = false;
+  // The motion observer already timestamps the beginning of a reading.
+  // This can be known even when no catalog recipe supplied the decoder.
+  uint64_t start_qpc = 0;
 
   bool operator==(const RuleUse&) const = default;
 

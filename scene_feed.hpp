@@ -306,7 +306,7 @@ struct ObservedBase {
     database::RuleUses selected;
     if (motion == Source::DISCOVERED) {
       if (rules.motion.layout) selected.motion = rules.motion;
-      if (rules.decode.layout) selected.decode = rules.decode;
+      selected.decode = rules.decode;
     } else if (motion == Source::RECONSTRUCTED && rules.object_input && rules.motion.layout) {
       selected.motion = rules.motion;
       selected.object_input = true;
@@ -414,7 +414,8 @@ inline void Refine(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
         || slot.frame.content != temporal_guides::Content::APPLICATION) continue;
 #if defined(NR_NEXUS_DEV_CONTROL)
     // A Carrier can decode motion after the base has been observed.
-    if (current.motion && current.motion_source == Source::DISCOVERED && current.rules.decode.layout) {
+    if (current.motion && current.motion_source == Source::DISCOVERED
+        && (current.rules.decode.layout || current.rules.decode.start_qpc)) {
       slot.bases[sequence % slot.bases.size()].rules.decode = current.rules.decode;
     }
 #endif
@@ -503,6 +504,7 @@ inline void Record(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
           TraceLoggingUInt32(rules.decode.format, "DecodeFormat"),
           TraceLoggingString(rules.decode.SourceName(), "DecodeSource"),
           TraceLoggingBool(rules.decode.direct, "DecodeDirect"),
+          TraceLoggingUInt64(rules.decode.start_qpc, "DecodeStartQpc"),
           TraceLoggingUInt32(size.render_width, "RenderWidth"), TraceLoggingUInt32(size.render_height, "RenderHeight"),
           TraceLoggingUInt32(size.output_width, "OutputWidth"), TraceLoggingUInt32(size.output_height, "OutputHeight"));
     }

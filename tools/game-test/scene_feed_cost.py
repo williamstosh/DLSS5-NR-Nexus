@@ -105,9 +105,10 @@ def hardware(rows, end, hz, measure):
     return info
 
 
-def motion(events, start, end, hz, seed=None):
+def motion(events, start, end, hz, seed=None, consumers=()):
     """A saved reading is a prediction. Only an independent proof can score it."""
     counts, decisions, active = Counter(), [], {}
+    readings = defaultdict(lambda: defaultdict(list))
     for event in events:
         if event['task'] != 'SceneMotionReading':
             continue
@@ -120,6 +121,7 @@ def motion(events, start, end, hz, seed=None):
         action, hint = f['Event'], f['Hint']
         counts[action + '/' + hint] += 1
         key = (event['pid'], begin, f['Layout'], f['Format'], f['Turned'], hint)
+        sequence = readings[key[:2]][key[2:]]
         if action == 'start':
             active[key] = action
             continue
@@ -147,6 +149,26 @@ def motion(events, start, end, hz, seed=None):
                               format=int(f['Format']), expected=expected, best=best, pairs=int(f['Pairs']),
                               skipped=int(f['Skipped']), start=begin, end=t, elapsed_ms=(t - begin) * 1000 / hz,
                               mismatch=best != expected if proven and expected != 0xffffffff else None))
+        sequence.append(decisions[-1])
+    # A decoder may be selected well before a real consumer can use it. Do
+    # not associate by time proximity, by title or by texture format alone.
+    for identity, event in consumers:
+        f, at = event['fields'], event['qpc']
+        name = f['Consumer']
+        if name not in ('nr', 'sr', 'fg') or f['Motion'] != 'discovered' or not start <= at < end:
+            continue
+        by_key = readings.get((identity[0], fg_timing.etw_int(f.get('DecodeStartQpc'))))
+        if not by_key or len(by_key) != 1:
+            continue
+        steps = next(iter(by_key.values()))
+        step = next((d for d in reversed(steps) if d['end'] <= at), None)
+        if not step or step['event'] == 'lost':
+            continue
+        first = step.setdefault('first_use', {})
+        if name not in first:
+            first[name] = dict(sequence=int(f['Sequence']), qpc=at, depth=f['Depth'],
+                               from_start_ms=(at - step['start']) * 1000 / hz,
+                               from_decision_ms=(at - step['end']) * 1000 / hz)
     errors = {}
     for hint in sorted({d['hint'] for d in decisions}):
         group = [d for d in decisions if d['hint'] == hint]
@@ -653,8 +675,9 @@ def analyze(data, threshold=33.333, focus_ms=500, extra=None, perf=None):
     measured = {p['name']: p for p in perf['periods']} if perf else {}
     if perf and not data.get('samples'):
         data['samples'] = list(measured.values())
-    data['learning'] = None if data.get('partial') else motion(events, data['start'], data['end'], hz, data.get('seed'))
     data['consumer_rows'] = consumer_rows(events)
+    data['learning'] = None if data.get('partial') else motion(
+        events, data['start'], data['end'], hz, data.get('seed'), data['consumer_rows'])
     spans = windows(data, extra, focus_ms)
     markers = [w for w in spans if w['kind'] != 'capture']
     # A foreground screenshot can overlap several gaps outside the active

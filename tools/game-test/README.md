@@ -794,6 +794,7 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 | --- | --- |
 | 运动读法 | `first_direct` 取首条 `SceneMotionReading/direct`。`learning` 窗口取配对的 start 至 proven 或 lost，含等待及跳过的图对。报告顶层 `learning.predictions` 只对有提示、经独立审核、方向已知且非局部运动的候选统计 Expected 与 Best 不一致率，另列直接采用后的失效次数。 |
 | 最终消费 | `first_observed` 取 NR、SR 或 FG 首次使用已发现运动、重建运动或已发现深度的回执。`first_targeted` 取首次观察到这些消费者实际使用 `direct=true` 规则的 `SceneConsumer`。查 `consumer_streams[].rules`，按 `binding` 分别核对运动绑定、运动解码和深度的 `field/method/layout/format/source/direct`。规则来源 `local/shared/combined` 与实际输入来源 `motion/depth` 分列。仅查库命中、引导准备或回退不能证明最终采用。 |
+| 读法生效时间 | `learning.outcomes[].first_use` 按 PID 和 `SceneConsumer.DecodeStartQpc` 关联 `SceneMotionReading.StartQpc`，分别给出 NR、SR、FG 首次实际使用该解码的基础帧序号、深度来源、从开始识别及做出决定起的毫秒数。统计从该读法开始计时，游戏加载、进入场景及视觉正确性需用各自证据核对。旧记录无关联键、回退、存在歧义或失效后未恢复时留空。 |
 | 对象速度输入 | 最终运动为 `reconstructed` 时，`binding=object_input` 单列已有游戏速度纹理参与合成的直接读取。它记录实际提交的输入槽位。要确认哪些像素由游戏写入、哪些由相机补全，使用 `scene_sparse_guides.py` 的同帧覆盖掩码核对。老回执缺少此项时保留未知。 |
 | DX11 进程计时 | DEV `scene_feed('read')` 返回 `scene_feed.dx11.constants.cpu`。从同进程读数取增量，如 `dev.constants.stages.unmap` 的调用数、采样数与采样耗时。`new_peak_us` 仅在进程峰值升高时填写。阶段可能重叠。`dev.scope=bracketing_reads` 包含窗外准备与截图，不能按窗内帧数摊销。 |
 | 应用与 Carrier | `source.cadence` 按成功应用提交或 Bridge 保留帧统计。`source.cpu_elapsed` 含等待，普通 DX11 对应 ReShade 开始至完成回调，`owner_elapsed` 对应唯一匹配的原生 DXGI 调用。Carrier 计源采集至 Post，`gpu_copy` 只计有查询回执的拷贝段，含段内审核。 |

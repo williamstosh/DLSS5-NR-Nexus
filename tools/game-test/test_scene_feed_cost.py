@@ -139,6 +139,27 @@ class Cost(unittest.TestCase):
         self.assertEqual(pair['corresponding_windows']['learning-1'], 'learning-2')
         self.assertFalse(pair['conditions']['matched_recorded_conditions'])
 
+    def test_first_motion_delivery_uses_producer_clock_not_next_frame(self):
+        data = capture(reading('start', 11, 10), reading('proven', 21, 10),
+                       used(22, 1), used(23, 2, DecodeStartQpc='10', Motion='nvof'),
+                       used(24, 3, DecodeStartQpc='10', Consumer='guides'),
+                       used(25, 4, DecodeStartQpc='10') | dict(pid=2),
+                       used(31, 5, DecodeStartQpc='10'), used(35, 6, DecodeStartQpc='10'),
+                       used(36, 6, DecodeStartQpc='10', Consumer='fg', Depth='plane'),
+                       reading('lost', 40, 10), used(44, 7, DecodeStartQpc='10', Consumer='nr'))
+        result = cost.analyze(data)
+        decision, lost = result['learning']['outcomes']
+        self.assertEqual(decision['first_use'], {
+            'sr': dict(sequence=5, qpc=31, depth='discovered', from_start_ms=21, from_decision_ms=10),
+            'fg': dict(sequence=6, qpc=36, depth='plane', from_start_ms=26, from_decision_ms=15)})
+        self.assertNotIn('first_use', lost)
+        self.assertIn('first_targeted', result['missing_windows'])
+        # Two observations can share a QPC tick. Neither may claim the receipt.
+        other = reading('direct', 12, 10)
+        other['fields']['Layout'] = '101'
+        data['events'].append(other)
+        self.assertFalse(any('first_use' in d for d in cost.analyze(data)['learning']['outcomes']))
+
     def test_reject_unrelated_or_damaged_presentmon(self):
         for field in (dict(pid=2), dict(hz=60), dict(reason='collector_lost')):
             with patch.object(bm, 'read_wire', return_value=dict(dict(pid=1, hz=1000, reason=None), **field)):

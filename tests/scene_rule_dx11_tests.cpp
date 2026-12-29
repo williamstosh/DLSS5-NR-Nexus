@@ -350,6 +350,11 @@ void Directed(ID3D11DeviceContext* context, bool compute, bool depth_only) {
                 && !base.Consumed(feed::Consumer::GAME_TAA, DISCOVERED, DISCOVERED).depth.layout,
             "filter each final reader and reject game/estimator fallbacks");
       auto composite = base;
+      composite.rules.decode.start_qpc = 35;
+      const auto learned = composite.Consumed(feed::Consumer::SR, DISCOVERED, DISCOVERED);
+      Check(learned.decode.start_qpc == 35 && !learned.decode.layout && !learned.decode.direct
+                && !composite.Consumed(feed::Consumer::NR, NVOF, DISCOVERED).decode.start_qpc,
+            "an image-learned decode has a start time without a catalog hit");
       composite.rules.object_input = true;
       composite.rules.decode = fields.rules.motion;
       const auto input = composite.Consumed(feed::Consumer::SR, RECONSTRUCTED, DISCOVERED);

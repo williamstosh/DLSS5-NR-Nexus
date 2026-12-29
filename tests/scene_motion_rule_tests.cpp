@@ -237,7 +237,8 @@ int main() try {
     auto& item = select(n, known ? FOREST : changed);
     Check(item.learned.Direct() == known && item.Learning() != known, "independent rotating layouts");
 #if defined(NR_NEXUS_DEV_CONTROL)
-    Check(bool(item.learned.Decoder().layout) == known, "no stale decoder on a rotating layout");
+    Check(bool(item.learned.Decoder().layout) == known && item.learned.Decoder().start_qpc,
+          "rotating layouts keep the reading clock without retaining a stale database decoder");
 #endif
   }
   Check(store.lookups == 2, "one lookup per layout on the same rotating texture");
