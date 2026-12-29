@@ -200,10 +200,29 @@ def subset(tree):
             count = b'                proof_.Count(counts[0],counts[1],counts[2],counts[3],first->number);\n'
             if local.count(count) != 1:
                 raise ValueError('Review the upstream layer count readback')
-            local = local.replace(count, count + b"""#ifdef NR_NEXUS_LAYER_COUNTS
+            local = local.replace(count, b"""                // Quiet and the sliding grace period preserve continuity, but
+                // neither is fresh evidence about this candidate's layout.
+                if (proof_.Count(counts[0],counts[1],counts[2],counts[3],first->number)
+                    && counts[0] >= 3 && counts[0] * 4 < kPoints && 3 * counts[1] >= counts[0] + counts[2]
+                    && counts[3] >= kPoints / 40) proven_ = first->number;
+#ifdef NR_NEXUS_LAYER_COUNTS
                 NR_NEXUS_LAYER_COUNTS(this,first->number,counts);
 #endif
 """)
+            # Keep the stationary mask and same-frame veto when requested,
+            # without copying counters back for an already confirmed reader.
+            for old, new in (
+                (b'    Proof proof_;', b'    Proof proof_;\n    uint64_t proven_ = 0;'),
+                (b'        bool standing = false;', b'        bool standing = false, confirmed = false;'),
+                (b'    const char* Reason()', b'    uint64_t Proven() const noexcept { return proven_; }\n    const char* Reason()'),
+                (b'        last_ = writing_ = 0;', b'        proven_ = last_ = writing_ = 0;'),
+                (b'        flight.compared = true;', b'        flight.compared = !pair.confirmed;'),
+                (b'consecutive && proof_.Ready(frame)', b'consecutive && (pair.confirmed || proof_.Ready(frame))'),
+                (b'        list->CopyBufferRegion(flight.result.Get()', b'        if (flight.compared) list->CopyBufferRegion(flight.result.Get()'),
+            ):
+                if local.count(old) != 1:
+                    raise ValueError('Review the upstream layer verification and retirement path')
+                local = local.replace(old, new)
         if name == FEED + 'unity_screen.h':
             before = b'    int beforeWidth = -1, beforeHeight = -1;   // Screen.width and Screen.height before the call\n'
             if local.count(before) != 1:

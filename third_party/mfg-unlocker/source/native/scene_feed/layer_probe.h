@@ -52,6 +52,7 @@ private:
     ComPtr<ID3D12PipelineState> compare_;
     ComPtr<ID3D12Resource> grid_;
     Proof proof_;
+    uint64_t proven_ = 0;
     uint64_t last_ = 0, writing_ = 0;
     uint32_t width_ = 0, height_ = 0, slot_ = 0, turn_ = 0, increment_ = 0;
     DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
@@ -241,7 +242,11 @@ private:
                 // Same: there was nothing to compare.
             } else if (SUCCEEDED(first->result->Map(0,&read,&memory)) && memory) {
                 auto counts = static_cast<const uint32_t*>(memory);
-                proof_.Count(counts[0],counts[1],counts[2],counts[3],first->number);
+                // Quiet and the sliding grace period preserve continuity, but
+                // neither is fresh evidence about this candidate's layout.
+                if (proof_.Count(counts[0],counts[1],counts[2],counts[3],first->number)
+                    && counts[0] >= 3 && counts[0] * 4 < kPoints && 3 * counts[1] >= counts[0] + counts[2]
+                    && counts[3] >= kPoints / 40) proven_ = first->number;
 #ifdef NR_NEXUS_LAYER_COUNTS
                 NR_NEXUS_LAYER_COUNTS(this,first->number,counts);
 #endif
@@ -262,15 +267,16 @@ public:
         bool restore = false;
         // flat2d.1: of what was drawn over the candidate, only what has stood still on the screen for half a second at 60
         // frames a second is the interface; the rest stays in the picture (layers.hlsl, Interface).
-        bool standing = false;
+        bool standing = false, confirmed = false;
     };
 
+    uint64_t Proven() const noexcept { return proven_; }
     const char* Reason() const noexcept { return why_; }
     // offscreenhud.2: what the candidate holds is not what the screen shows with something over it: another curve, or no picture.
     bool Spread() const noexcept { return spread_ >= 8; }
     void Reset() noexcept
     {
-        last_ = writing_ = 0;
+        proven_ = last_ = writing_ = 0;
         canRestore_ = false;
         proof_.Reset();
         spread_ = 0;
@@ -334,10 +340,10 @@ public:
             height_ = d.Height;
             images_.reset();
         }
-        flight.compared = true;
+        flight.compared = !pair.confirmed;
         const bool consecutive = last_ && last_+1 == frame;
         if (!consecutive) Reset();
-        const bool ready = consecutive && proof_.Ready(frame);
+        const bool ready = consecutive && (pair.confirmed || proof_.Ready(frame));
         const bool restore = ready && pair.restore;
         const bool copy = restore || d.Format != format || (d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
         if (restore && (!(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) || d.Format != format)) {
@@ -396,7 +402,7 @@ public:
         list->SetPipelineState(compare_.Get());
         list->Dispatch(1,1,1);
         Move(list,grid,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-        list->CopyBufferRegion(flight.result.Get(),0,grid,0,kStats);
+        if (flight.compared) list->CopyBufferRegion(flight.result.Get(),0,grid,0,kStats);
         if (output) {
             Move(list,grid,D3D12_RESOURCE_STATE_COPY_SOURCE,kPixel);
             Move(list,original,kRead,kPixel);
