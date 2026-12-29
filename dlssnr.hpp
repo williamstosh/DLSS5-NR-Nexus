@@ -46909,7 +46909,9 @@ inline void OnControllerOverlay(reshade::api::effect_runtime* runtime) {
       && !ImGui::GetIO().MouseDrawCursor && ImGui::IsMousePosValid()) {
     CURSORINFO os_cursor{.cbSize = sizeof(CURSORINFO)};
     if (GetCursorInfo(&os_cursor) && (os_cursor.flags & CURSOR_SHOWING)) return;
-    auto* draw = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+    // The ReShade overlay runs inside the frame and exposes the current
+    // viewport's draw list, but does not export GetMainViewport.
+    auto* draw = ImGui::GetForegroundDrawList();
     const auto cursor = ImGui::GetMousePos();
     const float scale = (std::max)(1.f, ImGui::GetFontSize() / 16.f);
     const auto at = [&](float x, float y) { return ImVec2(cursor.x + x * scale, cursor.y + y * scale); };
