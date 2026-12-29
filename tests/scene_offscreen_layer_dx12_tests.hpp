@@ -5,6 +5,202 @@
 #pragma once
 
 // Included by scene_layers_dx12_tests.cpp in its test namespace.
+// Only the ReShade identity and descriptor lookup are synthetic. Run the
+// observer on real draws, including the original draw after each callback.
+void TestConvertedLayers12(d3d12_test::Gpu& gpu, D3D12_GRAPHICS_PIPELINE_STATE_DESC pso,
+                           ID3D12DescriptorHeap* views, hud::ReplayViews rtv) {
+  namespace api = reshade::api;
+  namespace observer = renodx::addons::dlss5::bridge::layers12;
+  namespace bindings = renodx::addons::dlss5::bridge::embedded12;
+  using Microsoft::WRL::ComPtr;
+  constexpr auto rgb = DXGI_FORMAT_R11G11B10_FLOAT;
+  constexpr auto packed = DXGI_FORMAT_R10G10B10A2_UNORM;
+  constexpr auto target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+  constexpr auto pixel = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  constexpr auto from = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  constexpr auto to = D3D12_RESOURCE_STATE_COPY_DEST;
+  struct Device final : nr::test::vk::DeviceApiStubs {
+    api::device_api get_api() const override { return api::device_api::d3d12; }
+    void get_descriptor_heap_offset(api::descriptor_table table, uint32_t, uint32_t,
+                                    api::descriptor_heap* heap, uint32_t* offset) const override {
+      heap->handle = 1;
+      *offset = static_cast<uint32_t>(table.handle - 1);
+    }
+  } device;
+  struct Commands final : nr::test::vk::CommandListApiStubs {
+    Device* owner;
+    ID3D12GraphicsCommandList* list;
+    observer::Recording recording;
+    uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(list); }
+    api::device* get_device() override { return owner; }
+    void get_private_data(const uint8_t[16], uint64_t* data) const override {
+      *data = reinterpret_cast<uintptr_t>(&recording);
+    }
+  } commands;
+  auto* list = gpu.list.Get();
+  commands.list = list;
+  commands.owner = &device;
+  const auto make = [&](DXGI_FORMAT format, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 8, .Height = 8,
+        .DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = {1},
+        .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    ComPtr<ID3D12Resource> image;
+    Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        target, nullptr, IID_PPV_ARGS(&image))), "converted layer image");
+    const D3D12_RENDER_TARGET_VIEW_DESC view{format == rgb ? rgb : packed, D3D12_RTV_DIMENSION_TEXTURE2D};
+    gpu.device->CreateRenderTargetView(image.Get(), &view, handle);
+    return image;
+  };
+  const auto clean = make(rgb, rtv.layer);
+  constexpr float red[]{1, 0, 0, 1};
+  list->ClearRenderTargetView(rtv.layer, red, 0, nullptr);
+  gpu.Transition(clean.Get(), target, from);
+  const auto source = make(rgb, rtv.layer);
+  const auto middle = make(DXGI_FORMAT_R10G10B10A2_TYPELESS, rtv.output);
+  const auto display = make(packed, rtv.drawn);
+  const auto id = [](const auto& image) { return reinterpret_cast<uintptr_t>(image.Get()); };
+  auto& host = bindings::devices[&device];
+  host.layouts[1] = {{{.count = 1, .type = api::descriptor_type::texture_shader_resource_view}}};
+  const auto stride = gpu.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  const auto bind = [&](uint32_t slot, ID3D12Resource* image, DXGI_FORMAT format) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{format, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+    srv.Texture2D.MipLevels = 1;
+    gpu.device->CreateShaderResourceView(image, &srv, {views->GetCPUDescriptorHandleForHeapStart().ptr + slot * stride});
+    host.allocations[image].generation = 1;
+    host.descriptors[{1, slot}].view = {image, 1, static_cast<api::format>(format)};
+  };
+  bind(0, source.Get(), rgb);
+  bind(1, middle.Get(), packed);
+  constexpr char shader[] = R"(
+    Texture2D<float4> input : register(t0);
+    float4 PS(float4 position : SV_Position) : SV_Target {
+      const float3 p = input.Load(int3(position.xy, 0)).rgb;
+      return float4(p.r, p.g, max(p.r, p.b), 1);
+    }
+    float4 UI() : SV_Target { return float4(0, 1, 0, 1); })";
+  const auto pipeline = [&](const char* entry, DXGI_FORMAT format) {
+    ComPtr<ID3DBlob> code;
+    Check(SUCCEEDED(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, entry, "ps_5_0",
+        0, 0, &code, nullptr)), "converted layer shader");
+    pso.PS = {code->GetBufferPointer(), code->GetBufferSize()};
+    pso.RTVFormats[0] = format;
+    ComPtr<ID3D12PipelineState> state;
+    Check(SUCCEEDED(gpu.device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&state))), "converted layer pipeline");
+    api::shader_desc ps{.code = pso.PS.pShaderBytecode, .code_size = pso.PS.BytecodeLength};
+    api::blend_desc blend{};
+    auto topology = api::primitive_topology::triangle_list;
+    const api::pipeline_subobject parts[]{{api::pipeline_subobject_type::pixel_shader, 1, &ps},
+        {api::pipeline_subobject_type::blend_state, 1, &blend}, {api::pipeline_subobject_type::primitive_topology, 1, &topology}};
+    observer::PipelineCreated(&device, {}, std::size(parts), parts, {id(state)});
+    return state;
+  };
+  const auto ui = pipeline("UI", rgb);
+  const auto convert = pipeline("PS", packed);
+  auto& stream = observer::stream;
+  stream.sources = std::make_shared<observer::Sources>();
+  const auto screen = stream.buffers.emplace_back(std::make_shared<observer::Output>());
+  screen->display = true;
+  screen->buffer = id(display);
+  screen->shape = display->GetDesc();
+  screen->sources = stream.sources;
+  observer::observing = true;
+  auto& record = commands.recording;
+  auto original = gpu.CreateTextureTransfer(source.Get());
+  auto final = gpu.CreateTextureTransfer(display.Get());
+  auto candidate = gpu.CreateTextureTransfer(display.Get());
+  // Discover the two inputs, then exercise an overlay, its disappearance
+  // and the same overlay without a known source state for replay.
+  for (int frame = 0; frame < 5; ++frame) {
+    const bool overlay = frame == 2 || frame == 4;
+    const bool known_state = frame != 4;
+    record = {};
+    record.generation = observer::generation.load();
+    record.layout = {1};
+    unsigned redraws = 0;
+    list->SetGraphicsRootSignature(pso.pRootSignature);
+    list->SetDescriptorHeaps(1, &views);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const D3D12_RECT rect{0, 0, 8, 8};
+    list->RSSetScissorRects(1, &rect);
+    const auto draw = [&](auto output, auto handle, const auto& state, uint32_t slot, bool panel = false) {
+      record.target = output;
+      record.view = panel ? rgb : packed;
+      record.viewport = {0, 0, panel ? 4.f : 8.f, 8, 0, 1};
+      record.pipeline = {id(state)};
+      record.tables[0] = {slot + 1};
+      list->RSSetViewports(1, &record.viewport);
+      list->OMSetRenderTargets(1, &handle, FALSE, nullptr);
+      list->SetPipelineState(state.Get());
+      list->SetGraphicsRootDescriptorTable(0, {views->GetGPUDescriptorHandleForHeapStart().ptr + slot * stride});
+      observer::Draw12(&commands, 3, 1, [&](auto* native) {
+        ++redraws;
+        native->DrawInstanced(3, 1, 0, 0);
+      });
+      list->DrawInstanced(3, 1, 0, 0);
+    };
+    gpu.Transition(source.Get(), target, to);
+    observer::CopyRegion12(&commands, {id(clean)}, 0, nullptr, {id(source)}, 0, nullptr, {});
+    list->CopyResource(source.Get(), clean.Get());
+    gpu.Transition(source.Get(), to, target);
+    const auto input = observer::Lookup(id(source));
+    if (overlay) draw(input, rtv.layer, ui, 0, true);
+    gpu.Transition(source.Get(), target, pixel);
+    auto& operations = bindings::lists[list].operations;
+    operations.clear();
+    if (known_state) operations.push_back({.kind = bindings::Operation::TRANSITION, .resource = source.Get(), .state = pixel});
+    draw(observer::Lookup(id(middle)), rtv.output, convert, 0);
+    if (input) record.writes[input].Lose();  // The upstream texture is reused after conversion.
+    gpu.Transition(middle.Get(), target, pixel);
+    draw(screen, rtv.drawn, convert, 1);
+    observer::Merge(record, reinterpret_cast<uintptr_t>(gpu.queue.Get()));
+    bool quiet = false;
+    const auto image = stream.Take(id(display), quiet);
+    Check(quiet == !overlay && bool(image) == (overlay && known_state) && redraws == unsigned(bool(image)),
+          "offscreen conversion replays only a locally saved overlay");
+    if (image) {
+      Check(stream.origin == hud::Origin::REDRAW && image->image->GetDesc().Format == packed, "display-space candidate");
+      gpu.Transition(image->image.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, from);
+      gpu.RecordTextureReadback(image->image.Get(), candidate);
+      gpu.Transition(image->image.Get(), from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    gpu.Transition(middle.Get(), pixel, target);
+    gpu.Transition(source.Get(), pixel, from);
+    gpu.Transition(display.Get(), target, from);
+    gpu.RecordTextureReadback(source.Get(), original);
+    gpu.RecordTextureReadback(display.Get(), final);
+    gpu.Transition(source.Get(), from, target);
+    gpu.Transition(display.Get(), from, target);
+    gpu.Submit();
+    const auto raw = gpu.ReadTexture(original);
+    const auto game = gpu.ReadTexture(final);
+    const auto result = image ? gpu.ReadTexture(candidate) : game;
+    constexpr uint32_t magenta = 0xfff003ffu;
+    for (size_t i = 0; i < 64; ++i) {
+      const bool covered = overlay && i % 8 < 4;
+      const uint32_t rgb_pixel = covered ? (15u << 17) : (15u << 6);
+      const uint32_t screen_pixel = covered ? 0xc00ffc00u : magenta;
+      Check(!std::memcmp(&rgb_pixel, raw.data() + i * 4, 4) && !std::memcmp(&screen_pixel, game.data() + i * 4, 4)
+                && (!image || !std::memcmp(&magenta, result.data() + i * 4, 4)),
+            "conversion pixels or application bindings changed");
+    }
+  }
+  const auto shown = observer::Lookup(id(middle));
+  const auto input = observer::Lookup(id(source));
+  const auto alternate = make(packed, rtv.output);
+  const auto rotating = make(packed, rtv.output);
+  Check(shown && input && observer::Learn(*screen, id(alternate), false)
+            && observer::Learn(*screen, id(rotating), false)
+            && !observer::Learn(*input, id(clean), false)
+            && observer::Learn(*screen, id(clean), false) && !observer::Lookup(id(source))
+            && observer::Lookup(id(middle)) == shown,
+        "deeper inputs must not displace directly displayed pictures");
+  record = {};
+  bindings::lists.erase(list);
+  bindings::devices.erase(&device);
+  observer::Stop();
+}
+
 void TestOffscreenLayers12(bool hardware) {
   constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM;
   hud::Pictures pictures{.width = 1920, .height = 1080};
@@ -83,7 +279,7 @@ void TestOffscreenLayers12(bool hardware) {
   auto output_image = make(target), replay = make(read);
   ComPtr<ID3D12DescriptorHeap> rtvs, views;
   hud::ReplayViews rtv;
-  const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
+  const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3,
                                              D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
   Check(SUCCEEDED(gpu.device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&views))), "replay SRV heap");
   auto cpu = views->GetCPUDescriptorHandleForHeapStart();
@@ -235,6 +431,8 @@ void TestOffscreenLayers12(bool hardware) {
       Check(!std::memcmp(result.data() + i, &expected, stride), "typed HDR snapshot lost pre-overlay pixels");
     }
   }
+
+  TestConvertedLayers12(gpu, pso, views.Get(), rtv);
 
   // The two images have identical format and size but differ everywhere.
   // Only retired comparisons count towards RedrawLastCopy.

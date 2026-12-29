@@ -17,6 +17,7 @@
 
 #include "d3d12_test_gpu.hpp"
 #include "dx11_scene_test_gpu.hpp"
+#include "vulkan_test_api_stubs.hpp"
 #include "../temporal/scene_inputs_dx11.hpp"
 #include "../temporal/scene_layer_policy_dx11.hpp"
 #include "../temporal/scene_layer_policy_dx12.hpp"

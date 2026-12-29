@@ -239,17 +239,26 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
           }
           return;
         }
-        if (index >= 0 && target.display) {
+        if (index >= 0) {
           write.Replace();
           const auto& picture = pass.pictures.images[index];
           const auto source = Learn(target, picture.id, false);
           if (!source) return;
           LastCopy(*recording, write, source);
           write.sampled = true;
-          const bool same = SameImage(PictureShape(source->shape, picture.format), target.shape);
+          const bool same = SameImage(PictureShape(source->shape, picture.format),
+                                      PictureShape(target.shape, recording->view));
 #if defined(NR_SCENE_LAYER_PROBE_DX12)
           if (probe) probe->selection = same ? "same" : "transform";
 #endif
+          // An offscreen conversion is itself a complete scene until a
+          // preceding overlay is seen. Freeze that input at this draw:
+          // submission may see the texture reused for a different pass.
+          if (!target.display && !write.prefix.part.over) {
+            write.uncertain = write.prefix.uncertain;
+            return;
+          }
+          const bool local = write.prefix.part.replaced && write.prefix.before;
           if (!same || source->redraw.load(std::memory_order_relaxed)) {
             // A different display transform needs the actual last shader.
             // A snapshot from another, not-yet-submitted list cannot be
@@ -258,7 +267,7 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
 #if defined(NR_SCENE_LAYER_PROBE_DX12)
             if (probe) probe->redraw = "no-local-snapshot";
 #endif
-            if (write.prefix.part.replaced && write.prefix.before) {
+            if (local) {
               result = pass.Redraw(list, *recording, *source, {}, write.prefix.before, draw);
             }
             if (result) {
@@ -266,8 +275,20 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
               write.part.Draw(false);
               write.before = std::move(result);
               write.origin = Origin::REDRAW;
-            } else if (!same) {
+              return;
+            }
+            if (!same) {
               write.Replace(true);
+              return;
+            }
+          }
+          if (!target.display) {
+            if (local) {
+              write.part.Draw(false);
+              write.before = std::move(write.prefix.before);
+              write.origin = write.prefix.origin;
+            } else {
+              write.uncertain = true;
             }
           }
           return;
@@ -284,7 +305,10 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
         }
         return;
       }
-    } else if (write.part.Draw(false) != layers::Step::Save) {
+    } else if (write.part.Draw(false) != layers::Step::Save
+               || (!write.part.replaced && target.distance.load(std::memory_order_relaxed) > 1)) {
+      // Only the final display merge can use a snapshot whose scene
+      // replacement came from another command list.
       return;
     }
     Save(list, *recording, write);

@@ -15,6 +15,7 @@ struct Output {
   D3D12_RESOURCE_DESC shape;
   std::weak_ptr<Sources> sources;
   bool display = false;
+  std::atomic_uint32_t distance = 0;  // Shortest observed path to a swap buffer.
   std::atomic_bool attached = true;
   std::atomic_bool joined = false;
   std::atomic_bool redraw = false;
@@ -109,12 +110,36 @@ inline std::shared_ptr<Output> Learn(const Output& target, uint64_t image, bool 
   if (!sources) return {};
   std::lock_guard lock(output_mutex);
   if (!target.attached.load(std::memory_order_acquire)) return {};
+  const auto distance = target.distance.load(std::memory_order_relaxed) + 1;
   if (const auto it = outputs.find(image); it != outputs.end()) {
     auto known = it->second.lock();
     if (!known || known->display || known->sources.lock() != sources) return {};
-    known->joined.store(joined, std::memory_order_relaxed);
+    if (distance <= known->distance.load(std::memory_order_relaxed)) {
+      known->distance.store(distance, std::memory_order_relaxed);
+      known->joined.store(joined, std::memory_order_relaxed);
+    }
     return known;
   }
+  // Follow a displayed picture upstream within the existing slots. An
+  // earlier pass cannot evict the intermediate that actually reaches the
+  // screen, even when the game rotates several such intermediates.
+  auto& pictures = sources->pictures;
+  size_t next = pictures.size();
+  auto furthest = distance;
+  for (size_t i = 0; i < pictures.size(); ++i) {
+    const auto index = (sources->next + i) % pictures.size();
+    const auto& entry = pictures[index];
+    if (!entry || !entry->attached.load(std::memory_order_relaxed)) {
+      next = index;
+      break;
+    }
+    const auto depth = entry->distance.load(std::memory_order_relaxed);
+    if (depth > furthest || (depth == furthest && next == pictures.size())) {
+      next = index;
+      furthest = depth;
+    }
+  }
+  if (next == pictures.size()) return {};
   const auto shape = reinterpret_cast<ID3D12Resource*>(image)->GetDesc();
   if (shape.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || shape.MipLevels != 1
       || shape.DepthOrArraySize != 1 || shape.SampleDesc.Count != 1
@@ -125,8 +150,10 @@ inline std::shared_ptr<Output> Learn(const Output& target, uint64_t image, bool 
   known->shape = shape;
   known->placement = scene_feed::placement_dx12::PlacementOf(reinterpret_cast<ID3D12Resource*>(image));
   known->sources = sources;
+  known->distance.store(distance, std::memory_order_relaxed);
   known->joined.store(joined, std::memory_order_relaxed);
-  auto& slot = sources->pictures[sources->next++ % sources->pictures.size()];
+  auto& slot = pictures[next];
+  sources->next = next + 1;
   Forget(slot);
   slot = known;
   outputs[image] = known;
@@ -134,9 +161,9 @@ inline std::shared_ptr<Output> Learn(const Output& target, uint64_t image, bool 
 }
 
 inline bool SameImage(const D3D12_RESOURCE_DESC& source, const D3D12_RESOURCE_DESC& output) {
-  const auto format = layers::Storage(output.Format);
+  const auto format = Pictures::InputFormat(output.Format);
   return source.Width == output.Width && source.Height == output.Height && format != DXGI_FORMAT_UNKNOWN
-      && (layers::Storage(source.Format) == format || layers::Holds(source.Format, format));
+      && (Pictures::InputFormat(source.Format) == format || layers::Holds(source.Format, format));
 }
 
 struct WatchedOutputs {
