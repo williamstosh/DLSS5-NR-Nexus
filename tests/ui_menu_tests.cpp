@@ -2834,6 +2834,8 @@ int main() {
         // input's item bounds, rather than that private cursor, define layout.
         if (std::strstr(window->Name, "##preset_description_") != nullptr) continue;
         if (std::strstr(window->Name, "##issue_steps_") != nullptr
+            || std::strstr(window->Name, "##review_reproduction_") != nullptr
+            || std::strstr(window->Name, "##public_markdown_") != nullptr
             || std::strstr(window->Name, "##compatibility_notes_") != nullptr
             || std::strstr(window->Name, "##compatibility_preview_") != nullptr
             || std::strstr(window->Name, "##update_original_markdown_") != nullptr) {
