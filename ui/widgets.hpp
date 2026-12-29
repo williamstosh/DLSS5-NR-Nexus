@@ -364,41 +364,7 @@ inline int SummaryMetricColumns(float available) {
   return PlanSummaryMetrics(available).columns;
 }
 
-// Transparent gameplay text needs an edge against the scene, not an opaque card.
-// Approximate linear luminance selects the opposing neutral for either theme polarity.
-inline ImU32 HudTextOutlineColor(const ImVec4& foreground) {
-  const float luminance = .2126f * foreground.x * foreground.x
-      + .7152f * foreground.y * foreground.y + .0722f * foreground.z * foreground.z;
-  const float ink = (luminance >= .18f ? 0.f : 1.f);
-  return ToU32(ImVec4(ink, ink, ink, .94f));
-}
-
-inline void DrawHudTextOutline(ImVec2 at, const ImVec4& foreground, const char* text, float wrap_width = 0.f) {
-  auto* draw = ImGui::GetWindowDrawList();
-  const float font_size = ImGui::GetFontSize();
-  const float edge = std::clamp(std::round(font_size * .045f), 1.f, 2.f);
-  const auto color = HudTextOutlineColor(foreground);
-  // Two opposed diagonal copies leave a thin legible contour without four
-  // or eight more glyph draws. The same font/texture and clip rect are used.
-  for (float offset : {-edge, edge}) {
-    draw->AddText(ImGui::GetFont(), font_size, ImVec2(at.x + offset, at.y + offset),
-                  color, text, nullptr, wrap_width);
-  }
-}
-
-inline void DrawHudText(const char* text, bool contrast, bool wrapped = false) {
-  if (contrast) {
-    const float wrap_width = (wrapped ? (std::max)(.1f, ImGui::GetContentRegionAvail().x) : 0.f);
-    DrawHudTextOutline(ImGui::GetCursorScreenPos(), ImGui::GetStyleColorVec4(ImGuiCol_Text), text, wrap_width);
-  }
-  if (wrapped) {
-    ImGui::TextWrapped("%s", text);
-  } else {
-    ImGui::TextUnformatted(text);
-  }
-}
-
-inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available, bool contrast = false) {
+inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available) {
   const auto layout = PlanSummaryMetrics(available);
   StyleScope compact;
   // PushFont takes the *unscaled* base size. Passing GetFontSize() applies
@@ -457,7 +423,7 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
     const float name_width = ImGui::CalcTextSize(name).x;
     if (*name) {
       ImGui::PushStyleColor(ImGuiCol_Text, CurrentTheme().text_secondary);
-      DrawHudText(name, contrast);
+      ImGui::TextUnformatted(name);
       ImGui::PopStyleColor();
     }
     const float left = *name && !layout.stacked ? name_width + geometry.inner * fit : 0.f;
@@ -469,11 +435,11 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
     const ImVec4 text_color = (missing ? theme.text_secondary : numeric ? metric_value_color : theme.text_primary);
     ImGui::PushStyleColor(ImGuiCol_Text, text_color);
     if (measured <= space || value.empty() || (value.front() >= '0' && value.front() <= '9')) {
-      DrawHudText(display, contrast);
+      ImGui::TextUnformatted(display);
     } else {
       // Textual statuses can be longer than a number. Keep a visible
       // missing-count marker rather than presenting a clipped number.
-      DrawHudText(space >= ImGui::CalcTextSize("...").x ? Ellipsize(display, space).c_str() : "—", contrast);
+      ImGui::TextUnformatted(space >= ImGui::CalcTextSize("...").x ? Ellipsize(display, space).c_str() : "—");
     }
     ImGui::PopStyleColor();
     ImGui::EndGroup();

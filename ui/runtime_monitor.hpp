@@ -290,7 +290,6 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
 
   const float opacity = (std::isfinite(state->background_opacity)
       ? std::clamp(state->background_opacity, 0.f, 1.f) : .8f);
-  const bool contrast_text = standalone && !interactive && state->minimal && opacity == 0.f;
   for (ImGuiCol color : {ImGuiCol_WindowBg, ImGuiCol_ChildBg, ImGuiCol_Border, ImGuiCol_BorderShadow,
                          ImGuiCol_TitleBg, ImGuiCol_TitleBgActive, ImGuiCol_TitleBgCollapsed,
                          ImGuiCol_TableHeaderBg, ImGuiCol_TableBorderStrong, ImGuiCol_TableBorderLight,
@@ -502,10 +501,10 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         default: break;
       }
     }
-    DrawHudText(conclusion, contrast_text, true);
+    ImGui::TextWrapped("%s", conclusion);
     ImGui::PopStyleColor();
     const float font = ImGui::GetFontSize();
-    DrawStatusMetrics(inputs.summary, ImGui::GetContentRegionAvail().x, contrast_text);
+    DrawStatusMetrics(inputs.summary, ImGui::GetContentRegionAvail().x);
     const auto field = [](const char* label, const std::string& value) {
       ImGui::TextWrapped("%s: %s", Tr(label), value.empty() ? Tr("Pending confirmation") : value.c_str());
     };
@@ -513,23 +512,15 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       ImGui::TextDisabled("PresentMon: Win32 %u", inputs.output_rates.collector_error);
     }
     if (!inputs.super_resolution.empty()) {
-      if (contrast_text) {
-        DrawHudText((std::string(Tr("DLSS SR")) + ": " + inputs.super_resolution).c_str(), true, true);
-      } else {
-        field("DLSS SR", inputs.super_resolution);
-      }
+      field("DLSS SR", inputs.super_resolution);
     }
     if (state->detailed && !inputs.scene.empty()) {
-      DrawHudText(inputs.scene.c_str(), contrast_text, true);
+      ImGui::TextWrapped("%s", inputs.scene.c_str());
     }
     if (!inputs.edit_reuse_effective.empty()) {
-      if (contrast_text) {
-        DrawHudText((std::string(Tr(text::kEditReuseMonitorRequested)) + " | " + inputs.edit_reuse_effective).c_str(), true, true);
-      } else {
-        ImGui::TextWrapped("%s | %s", Tr(text::kEditReuseMonitorRequested), inputs.edit_reuse_effective.c_str());
-      }
+      ImGui::TextWrapped("%s | %s", Tr(text::kEditReuseMonitorRequested), inputs.edit_reuse_effective.c_str());
       if (!inputs.edit_reuse_reason.empty()) {
-        DrawHudText(inputs.edit_reuse_reason.c_str(), contrast_text, true);
+        ImGui::TextWrapped("%s", inputs.edit_reuse_reason.c_str());
       }
     }
     if (!inline_mode && !state->minimal) {
@@ -706,13 +697,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
           if (!first_label) {
             SameLineIfFits(ImGui::CalcTextSize(Tr(names[metric])).x + font * 2.f);
           }
-          if (contrast_text) {
-            StyleScope ink;
-            ink.Color(ImGuiCol_Text, colors[metric]);
-            DrawHudText((std::string(reference ? "~ " : "") + Tr(names[metric])).c_str(), true);
-          } else {
-            ImGui::TextColored(colors[metric], "%s%s", reference ? "~ " : "", Tr(names[metric]));
-          }
+          ImGui::TextColored(colors[metric], "%s%s", reference ? "~ " : "", Tr(names[metric]));
           first_label = false;
         }
         const ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -731,9 +716,6 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         char range[96];
         std::snprintf(range, sizeof(range), "0–%.1f %s", maximum, unit);
         const auto axis_text = [&](ImVec2 at, const char* text) {
-          if (contrast_text) {
-            DrawHudTextOutline(at, ImGui::GetStyleColorVec4(ImGuiCol_Text), text);
-          }
           draw->AddText(at, ImGui::GetColorU32(ImGuiCol_Text), text);
         };
         axis_text(ImVec2(left, origin.y + 2.f), available ? range : "—");
@@ -814,12 +796,12 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     }
     if (!inline_mode) {
       if (!inputs.current_limit.empty()) {
-        DrawHudText(inputs.current_limit.c_str(), contrast_text, true);
+        ImGui::TextWrapped("%s", inputs.current_limit.c_str());
       }
       if (!inputs.gpu_notice.empty()) {
         StyleScope muted;
         muted.Color(ImGuiCol_Text, CurrentTheme().text_secondary);
-        DrawHudText(inputs.gpu_notice.c_str(), contrast_text, true);
+        ImGui::TextWrapped("%s", inputs.gpu_notice.c_str());
       }
     }
     // Passive gameplay submits no disclosure controls; edit mode owns raw evidence.

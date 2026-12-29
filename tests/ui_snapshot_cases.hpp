@@ -5569,9 +5569,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           }
         }
         if (scenario.monitor_minimal && scenario.monitor_opacity == 0.f && synthetic_monitor_standalone) {
-          const auto outline = ui::HudTextOutlineColor(ui::CurrentTheme().MetricValueColor());
-          check(std::ranges::any_of(monitor->DrawList->VtxBuffer, [&](const auto& vertex) { return vertex.col == outline; }),
-                "transparent minimal capture includes actual outline glyph geometry");
+          const auto black = ImGui::GetColorU32(ImVec4(0.f, 0.f, 0.f, .94f));
+          const auto white = ImGui::GetColorU32(ImVec4(1.f, 1.f, 1.f, .94f));
+          check(std::ranges::none_of(monitor->DrawList->VtxBuffer, [&](const auto& vertex) {
+                  return vertex.col == black || vertex.col == white;
+                }), "transparent minimal capture uses crisp glyphs without additional outline geometry");
         }
         check(synthetic_monitor_state.detailed == scenario.monitor_detailed
                   && synthetic_monitor_state.minimal == scenario.monitor_minimal
