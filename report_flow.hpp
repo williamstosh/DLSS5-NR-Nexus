@@ -58,6 +58,7 @@ enum class Step : uint8_t {
   kOpeningIssue,
   kCleaning,
   kDone,        // step 4, in the panel
+  kCompatibility,
 };
 
 inline constexpr int64_t kCaptureTimeoutMs = 20'000;
@@ -1124,11 +1125,17 @@ inline const char* CaptureNote(const std::string& result) {
   return "No capture: the files could not be written.";
 }
 
+#include "ui/scene_database_report.hpp"
+
 // The report, drawn under the status card and the health ledger's issue
 // list: the button while closed, the current step otherwise.
 inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
   using issue_report::Step;
   const Step at = issue_report::step.load();
+  if (at == Step::kCompatibility) {
+    compatibility_report::Draw(runtime, at);
+    return;
+  }
   if (at == Step::kClosed) {
     // With a ledger warning active the button names it, and the report
     // carries the row that asked.
@@ -1144,6 +1151,9 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
       BeginIssueReport(row_slug != nullptr ? row_slug : "button");  // i18n: skip
     }
     ui::ItemTooltip("%s", ui::Tr(ui::text::kReportPrivacy));
+    if (issue_report::step.load() == Step::kClosed) {
+      compatibility_report::Draw(runtime, at);
+    }
     return;
   }
 
@@ -1375,6 +1385,7 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
         ImGui::EndDisabled();
         break;
       }
+      case Step::kCompatibility:
       case Step::kClosed:
         break;
     }

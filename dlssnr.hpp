@@ -245,6 +245,8 @@
 #include "telemetry.hpp"
 #include "report_bundle.hpp"
 #include "report_issue.hpp"
+#include "scene_database_report.hpp"
+#include "scene_database_view.hpp"
 #include "report_upload.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "present_handoff_capture.hpp"
