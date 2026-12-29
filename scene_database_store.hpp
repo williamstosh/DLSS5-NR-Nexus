@@ -28,7 +28,11 @@ inline Json Describe(const Locator& key, const Recipe& recipe) {
           {"words", std::vector<uint32_t>(recipe.words.begin(), recipe.words.begin() + recipe.count)}};
 }
 
-inline Json Serialize(const Records& records) {
+inline Json ProducerBuild(std::string_view build) {
+  return build.empty() ? Json(nullptr) : Json(build);
+}
+
+inline Json Serialize(const Records& records, std::string_view producer_build = {}) {
   Json rows = Json::array();
   for (const auto& [key, group] : records) {
     for (const auto& [recipe, local] : group) {
@@ -46,7 +50,7 @@ inline Json Serialize(const Records& records) {
       rows.push_back(std::move(row));
     }
   }
-  return {{"schema_version", 1}, {"records", std::move(rows)}};
+  return {{"schema_version", 1}, {"producer_build", ProducerBuild(producer_build)}, {"records", std::move(rows)}};
 }
 
 // Reconstruct the score from evidence in observation order. A value in a
@@ -122,7 +126,8 @@ inline bool ReadRecords(const std::filesystem::path& path, Records* records, boo
 
 // Two different processes can finish learning different fields of the same
 // layout. Reapply just this session's changes to the latest file under lock.
-inline DWORD Merge(const std::filesystem::path& path, const Session& session, std::span<const Event> changed) {
+inline DWORD Merge(const std::filesystem::path& path, const Session& session, std::span<const Event> changed,
+                   std::string_view producer_build = {}) {
   if (changed.empty()) return ERROR_SUCCESS;
   if (!path.is_absolute()) return ERROR_PATH_NOT_FOUND;
   std::vector<presets::internal::Handle> ancestors;
@@ -150,7 +155,7 @@ inline DWORD Merge(const std::filesystem::path& path, const Session& session, st
     }
   }
   if (!dirty) return ERROR_SUCCESS;
-  const auto bytes = Serialize(current).dump();
+  const auto bytes = Serialize(current, producer_build).dump();
   if (bytes.size() > internal::MAX_SNAPSHOT_BYTES) return ERROR_FILE_TOO_LARGE;
   const std::atomic<UpdateStop> keep{UpdateStop::NONE};
   return internal::PublishFile(path, bytes, keep);
@@ -161,7 +166,7 @@ inline DWORD Merge(const std::filesystem::path& path, const Session& session, st
 inline Json Proposals(const Catalog& catalog, Api api, Route route) {
   Json result = Json::array();
   if (catalog.game_id.empty()) return result;
-  const auto build = catalog.game_build.empty() ? Json(nullptr) : Json(catalog.game_build);
+  const auto build = ProducerBuild(catalog.game_build);
   for (const auto& [key, entry] : catalog.entries) {
     if (!entry.active || key.api != api || (key.route != route && !(route == Route::CARRIER && key.route == Route::BRIDGE))) continue;
     for (const auto& [recipe, local] : entry.learned) {

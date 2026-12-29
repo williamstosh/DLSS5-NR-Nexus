@@ -252,7 +252,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
       }
       DWORD error = ERROR_SUCCESS;
       try {
-        error = catalog::Merge(game_.learned, game_.session, writing_);
+        error = catalog::Merge(game_.learned, game_.session, writing_, game_.app.build);
       } catch (...) {
         error = ERROR_WRITE_FAULT;
       }

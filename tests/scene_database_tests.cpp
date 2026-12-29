@@ -238,6 +238,7 @@ void Files(const fs::path& path) {
 
 void Calibrations(const fs::path& path) {
   const auto recipe = Read("plain/uv/x-/y-");
+  std::string_view build;
   const auto load = [&]() {
     model::Records records;
     Check(model::ReadRecords(path, &records), "read persisted calibrations");
@@ -246,6 +247,7 @@ void Calibrations(const fs::path& path) {
   const auto export_rule = [&](model::Records records) {
     model::Catalog book;
     book.game_id = "the-forest";
+    book.game_build = build;
     book.Restore(std::move(records));
     Check(model::Proposals(book, FIELD.api, FIELD.route).empty(), "inactive events are private");
     book.Find(FIELD);
@@ -293,12 +295,15 @@ void Calibrations(const fs::path& path) {
             && export_rule(load()).at("match").at("calibrations") == disputed, "one conflict replaces its own proof");
 
   auto old = model::Serialize(saved);
+  old.erase("producer_build");
   auto& row = old["records"][0];
   row.erase("calibrations");
   std::ofstream(path, std::ios::binary) << old.dump();
-  Check(!model::Merge(path, FIRST, proof) && export_rule(load()).at("match").empty()
-            && load().at(FIELD).at(recipe).Score() == 88, "no invented event for a legacy proof");
-  Check(!model::Merge(path, SECOND, proof) && load().at(FIELD).at(recipe).calibrations.size() == 1
+  build = "1.2.3";
+  Check(!model::Merge(path, FIRST, proof, build) && export_rule(load()).at("match").empty()
+            && load().at(FIELD).at(recipe).Score() == 88 && Json::parse(std::ifstream(path, std::ios::binary)) == old,
+        "a repeated legacy proof neither rewrites the cache nor invents an event");
+  Check(!model::Merge(path, SECOND, proof, build) && load().at(FIELD).at(recipe).calibrations.size() == 1
             && load().at(FIELD).at(recipe).Score() == 96, "only genuine new evidence gets an ID");
   const auto mixed = export_rule(load()).at("match").at("calibrations");
   Check(mixed.size() == 1 && mixed[0].at("event_id") == load().at(FIELD).at(recipe).calibrations.at("proof-" + SECOND.id),
@@ -316,8 +321,8 @@ void Calibrations(const fs::path& path) {
   binding.words[0] = 2;
   binding.words[1] = 19;
   const std::array disputed_binding{model::Event{bridge, binding, db::Evidence::CONTRADICTION}};
-  std::thread producer([&] { a = model::Merge(path, FIRST, disputed_binding); });
-  std::thread carrier([&] { b = model::Merge(path, FIRST, disputed_binding); });
+  std::thread producer([&] { a = model::Merge(path, FIRST, disputed_binding, build); });
+  std::thread carrier([&] { b = model::Merge(path, FIRST, disputed_binding, build); });
   producer.join();
   carrier.join();
   auto shared = load();
@@ -327,11 +332,12 @@ void Calibrations(const fs::path& path) {
   bridge_ids.begin()->second = "abcdef0123456789abcdef0123456789";
   model::Catalog book;
   book.game_id = "the-forest";
-  book.game_build = "1.2.3";
+  book.game_build = build;
   book.Restore(std::move(shared));
   book.Find(bridge);
   const auto from_source = model::Proposals(book, bridge.api, db::Route::BRIDGE);
   Check(from_source == model::Proposals(book, bridge.api, db::Route::CARRIER)
+            && Json::parse(std::ifstream(path, std::ios::binary)).at("producer_build") == from_source.at(0).at("game_build")
             && from_source.at(0).at("match").at("calibrations").at(0).at("digest")
                 == "a3b67af5633813885340d85c954a78e8f0add85a677d0cc6160ce99ddc62be34",
         "conflict digest binds the source route, game build and recipe words");
@@ -341,9 +347,9 @@ void Calibrations(const fs::path& path) {
   const std::array batch{conflict.front(), model::Event{bridge, recipe, db::Evidence::PROVEN},
                          model::Event{sink, recipe, db::Evidence::PROVEN}};
   fail_next_calibration_id = true;
-  Check(!model::Merge(path, SECOND, batch) && !fail_next_calibration_id,
+  Check(!model::Merge(path, SECOND, batch, build) && !fail_next_calibration_id,
         "optional random ID failure cannot block a correction or the rest of the batch");
-  Check(!model::Merge(path, SECOND, batch), "retry without manufacturing a missing ID");
+  Check(!model::Merge(path, SECOND, batch, build), "retry without manufacturing a missing ID");
   auto recovered = load();
   const auto& corrected = recovered.at(FIELD).at(recipe);
   Check(corrected.contradictions == 1 && !corrected.Score() && corrected.verified_sessions == 1
@@ -362,7 +368,7 @@ void Calibrations(const fs::path& path) {
         "unnumbered conflict cannot revive an earlier proof or hide independent observations");
   const model::Session later{"bc588ef0bf2d4208", "2026-12-23"};
   fail_next_calibration_id = true;
-  Check(!model::Merge(path, later, proof) && !fail_next_calibration_id && !model::Merge(path, later, proof)
+  Check(!model::Merge(path, later, proof, build) && !fail_next_calibration_id && !model::Merge(path, later, proof, build)
             && load().at(FIELD).at(recipe).Score() == 88 && export_rule(load()).at("match").empty(),
         "an unnumbered later proof keeps the private result and the legacy proposal on replay");
 }
@@ -622,7 +628,11 @@ void Host(Json data, int stage, const fs::path& directory) {
     events = rules[0].at("match").at("calibrations");
     return events.size() == (stage == 1 ? 1u : 2u);
   }, "selected local proposal with committed calibrations");
-  Check(db::ExportRules().at(0).at("match").at("calibrations") == events, "stable repeated export");
+  const auto exported = db::ExportRules().at(0);
+  Check(exported.at("match").at("calibrations") == events, "stable repeated export");
+  Check(exported.at("game_build").is_null()
+            && Json::parse(std::ifstream(file, std::ios::binary)).at("producer_build") == exported.at("game_build"),
+        "an unversioned executable persists the same null build as the exported proposal");
   const auto previous_export = directory / "last-export.json";
   if (stage != 1) {
     std::ifstream input(previous_export, std::ios::binary);
