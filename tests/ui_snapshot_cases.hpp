@@ -2287,8 +2287,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       for(int tick=0;tick<40;++tick)frame();
       check(shows_monitor_tip(),"actual controller focus shows monitor tooltip after 0.6 seconds stationary");
       controller_fixture->buttons=XINPUT_GAMEPAD_DPAD_RIGHT;
+      frame();  // Host's real order: draw, then receive the new controller sample.
+      check(pad::tooltip_navigation_input,"same physical sample marks ongoing controller navigation");
+      frame();  // First actual menu draw consuming that sample.
+      check(!shows_monitor_tip(),"actual ongoing controller navigation hides monitor tooltip at its next draw");
       frame();
-      check(!shows_monitor_tip(),"actual ongoing controller navigation hides monitor tooltip");
+      check(!shows_monitor_tip(),"held direction does not start or re-show help");
       controller_fixture->buttons=0;
       frame();
       focus_item(find("open_presets"));

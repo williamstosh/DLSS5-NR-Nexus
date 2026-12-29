@@ -45,7 +45,14 @@ struct FocusTooltipDwell {
 inline thread_local FocusTooltipDwell tooltip_dwell;
 inline bool FocusTooltipReady() {
   if (!ImGui::IsItemFocused() || !ImGui::GetIO().NavVisible || !ImGui::IsItemVisible()) return false;
-  const bool moving = tooltip_navigation_input || ImGui::IsItemActive();
+  // The host can supply native navigation before its addon overlay draws;
+  // the addon sample itself is dispatched after drawing its menu.
+  const bool moving = tooltip_navigation_input || ImGui::IsItemActive()
+      || ImGui::IsKeyDown(ImGuiKey_GamepadDpadUp) || ImGui::IsKeyDown(ImGuiKey_GamepadDpadDown)
+      || ImGui::IsKeyDown(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyDown(ImGuiKey_GamepadDpadRight)
+      || ImGui::IsKeyDown(ImGuiKey_GamepadLStickUp) || ImGui::IsKeyDown(ImGuiKey_GamepadLStickDown)
+      || ImGui::IsKeyDown(ImGuiKey_GamepadLStickLeft) || ImGui::IsKeyDown(ImGuiKey_GamepadLStickRight)
+      || ImGui::IsKeyDown(ImGuiKey_GamepadL1) || ImGui::IsKeyDown(ImGuiKey_GamepadR1);
   return tooltip_dwell.Update(ImGui::GetCurrentContext(), ImGui::GetItemID(),
                               ImGui::GetFrameCount(), ImGui::GetTime(), moving);
 }
