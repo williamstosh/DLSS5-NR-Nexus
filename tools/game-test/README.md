@@ -153,7 +153,7 @@
 - 默认 timedemo 跑三轮。`-BenchmarkRuns` 调整轮数，多轮时排除首轮预热再汇总。`-BenchmarkPackets` 为 0 使用完整录像，正数只跑开头指定包数。引擎在 timedemo 中跳过限帧并关闭垂直同步，成绩只用于比较回放吞吐量。
 - 比较 `-VSync on` 和 `-VSync off` 时使用 `-Realtime` 单次正常速度回放，可加 `-SourceFps` 请求源端限帧。在 `result.json` 中分别核对 `playback`、`gl.vsync`、`source_rate` 与实测回调速率。`bridge-metrics.json` 汇总整段诊断，`carrier-capture/bridge-metrics.json` 只看采集窗口。WGL 的 x86 和 x64 均已实机采集正常速度回放。驱动强制同步可覆盖游戏请求，单独记录实际交换间隔。
 - SDL2 2.0.10 的 x86、x64 回放均录得 4K 客户区、NR 和 HDR 接收、生成帧提交、硬件刷新及自动退出。核对 `result.json` 的 `video_backend`、`gl.sdl`、最后一次 GL 初始化和视频模式，以及 `source-modules.json` 的实载驱动。原版内置 SDL2，拒绝额外的 `SDL2.dll`。临时上下文像素格式不能归给游戏窗口。
-- `-DisplayMode DesktopFullscreen` 沿用桌面分辨率，不计作独占虚拟化。用 `-DisplayMode Fullscreen -FullscreenMode Auto` 请求游戏独占并验证自动转无边框，或用 `-FullscreenMode Borderless` 验证强制模式。Auto 的 Windowed 对照不要求虚拟独占或替换像素格式。核验同位数 WGL 组件、同一显示器的 `virtual-enter`／`virtual-leave`、源端首次交换及 Carrier 可见交接。对照可用 `-NoWglProxy`。窗口覆盖范围、实际显示模式和上屏回执分别验收。
+- `-DisplayMode DesktopFullscreen` 沿用桌面分辨率，不计作独占虚拟化。用 `-DisplayMode Fullscreen -FullscreenMode Auto` 请求游戏独占并验证自动转无边框，或用 `-FullscreenMode Borderless` 验证强制模式。Auto 的 Windowed 对照不要求虚拟独占或替换像素格式。核验同位数 WGL 组件、同一显示器的 `virtual-enter`／`virtual-leave`、源端首次交换及 Carrier 可见交接。对照可用 `-NoWglProxy`。窗口覆盖范围、实际显示模式和上屏回执分别验收。DEV 可从 Follow 真正独占开始，用 `-HotSettings '5:NRFullscreenMode=2'` 调用同一个正式设置入口；状态回读与采集首尾的实际源窗、当前显示器模式、源日志及硬件送显分开判断，不把设置已改即视为实际退出独占。
 
 #### 早期图形 API
 

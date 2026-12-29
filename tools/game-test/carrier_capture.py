@@ -66,6 +66,7 @@ VFG_POLICY = ("OutputGeneration", "Multiplier", "SyncInterval", "PresentFlags", 
 # SR/HDR have separate settings queries. Some FG fields are receipt-only.
 HOT_KEYS = {
     "NRCarrierQueueLimit": (1, 2, "status"),
+    "NRFullscreenMode": (0, 2, "status"),
     "NeuralUplift": (0, 1, "status"),
     "NRUnifiedDLSSSR": (0, 1, "sr"),
     "NRSceneFeed": (0, 1, "scene_feed"),

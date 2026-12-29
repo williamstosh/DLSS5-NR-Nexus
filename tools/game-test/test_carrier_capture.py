@@ -757,6 +757,21 @@ class CaptureTests(unittest.TestCase):
             self.assertIs(result, settings if type(actual) is int and actual == 2 else None)
             self.assertIs(event["readback"]["observed"], actual)
 
+    def test_hot_fullscreen_uses_the_source_mode_status(self):
+        follow, automatic = capture.hot_schedule(["0:NRFullscreenMode=0", "5:NRFullscreenMode=2"], 10)
+        self.assertIs(type(follow["value"]), int)
+        self.assertEqual((follow["value"], automatic["value"]), (0, 2))
+        schedule = Mock()
+        state = dict(available=True, settings={"NRFullscreenMode": 2})
+        schedule.client.status.return_value = dict(ok=True, status="observed", state=state)
+        self.assertIs(capture.HotSchedule.observe(schedule, automatic, 2), state["settings"])
+        self.assertEqual(automatic["readback"], dict(method="status", value=2))
+        state["settings"]["NRFullscreenMode"] = 0
+        with self.assertRaisesRegex(RuntimeError, "readback mismatch"):
+            capture.HotSchedule.observe(schedule, automatic, 3)
+        with self.assertRaises(ValueError):
+            capture.hot_schedule(["1:NRFullscreenMode=3"], 4)
+
     def test_scene_toggle_uses_the_scene_query_after_the_set_receipt(self):
         event, = capture.hot_schedule(["0:NRSceneFeed=0"], 4)
         schedule = Mock()
