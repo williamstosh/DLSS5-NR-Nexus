@@ -23,11 +23,11 @@
 #include "controller_buttons.hpp"
 #include <windows.h>
 #include <Xinput.h>
-#include <gameinput.h>
 #pragma push_macro("GAMEINPUT_API_VERSION")
 #undef GAMEINPUT_API_VERSION
 #include "../third_party/gameinput/GameInput.h"
 #pragma pop_macro("GAMEINPUT_API_VERSION")
+#include <gameinput.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
