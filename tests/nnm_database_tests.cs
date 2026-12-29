@@ -145,6 +145,52 @@ namespace NexusSetup
             Check(File.ReadAllText(file) == "{\"schema_version\":2}", "preserve future schema");
         }
 
+        static void CarrierScope(string root)
+        {
+            var catalog = Fixture();
+            var report = catalog.Rows("reports").Single();
+            var rule = catalog.Rows("rules").Single();
+            report["route"] = "carrier";
+            rule["route"] = "bridge";
+            var field = rule.Rows("fields").Single();
+            field["field"] = "layers";
+            field["value"] = field["method"] = "layer.picture";
+            field["format"] = 28;
+            field["words"] = new object[] { 3, 0 };
+            field.Obj("confidence")["state"] = "learning";
+            var packet = new Dictionary<string,object> { { "report", report }, { "rules", catalog["rules"] } };
+            var proposal = new NnmCompatibilityReport(packet, true, false);
+            var read = NnmCompatibilityReport.Parse(proposal.Bytes, "fixture");
+            Check(read.Obj("report").Str("route") == "carrier" && read.Rows("rules").Single().Str("route") == "bridge",
+                "Carrier report preserves Bridge layer provenance");
+            proposal.Save(Path.Combine(root, "carrier-report.json"));
+            Check(new NnmDatabase(Bytes(catalog)).Reports("fixture").Single().Str("route") == "carrier",
+                "Carrier linked evidence remains readable in catalog");
+            field.Obj("confidence")["state"] = "confirmed";
+            Reject(() => new NnmDatabase(Bytes(catalog)), "Carrier alone cannot confirm the Bridge reader");
+            field.Obj("confidence")["state"] = "learning";
+            report["game_build"] = "build-1";
+            Reject(() => new NnmCompatibilityReport(packet, true, false), "unmatched Bridge build");
+            rule["game_build"] = "build-1";
+            Check(new NnmCompatibilityReport(packet, true, false).GameId == "fixture", "matching explicit Bridge build");
+            report["api"] = null;
+            Reject(() => new NnmCompatibilityReport(packet, true, false), "unknown Carrier API");
+            report["api"] = "dx12";
+            Reject(() => new NnmDatabase(Bytes(catalog)), "cross-API Bridge evidence");
+            report["api"] = "dx11";
+            report["route"] = "bridge";
+            rule["route"] = "carrier";
+            Reject(() => new NnmCompatibilityReport(packet, true, false), "reverse Carrier attribution");
+            Reject(() => new NnmDatabase(Bytes(catalog)), "reverse Carrier catalog link");
+            report["route"] = "carrier";
+            rule["route"] = "bridge";
+            rule["game_id"] = "another-game";
+            Reject(() => new NnmCompatibilityReport(packet, true, false), "cross-game Carrier attribution");
+            report["route"] = null;
+            rule["game_id"] = "fixture";
+            Reject(() => new NnmCompatibilityReport(packet, true, false), "unknown report route");
+        }
+
         static void Reports(string root)
         {
             var catalog = Fixture();
@@ -228,6 +274,7 @@ namespace NexusSetup
                     clean.Save(Path.Combine(args[0], "plugin-report.json"));
                 }
                 Snapshot(args[0]);
+                CarrierScope(args[0]);
                 Reports(args[0]);
                 Locales(args[0]);
                 Console.WriteLine("TOTAL " + count);

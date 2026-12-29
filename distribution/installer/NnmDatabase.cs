@@ -217,6 +217,16 @@ namespace NexusSetup
             Ids(report, "evidence_ids");
         }
 
+        // A Carrier can report the result of a Bridge capture. This links the
+        // two observations, but only a same-route receipt can verify a reader.
+        internal static bool IsBridgeSource(Row rule, Row report)
+        {
+            return rule.Str("route") == "bridge" && report.Str("route") == "carrier" &&
+                report.Str("game_id").Length != 0 && report.Str("api").Length != 0 &&
+                new[] { "game_id", "game_build", "api" }.All(key =>
+                    rule.ContainsKey(key) && Object.Equals(rule[key], report[key]));
+        }
+
         internal static void CheckRule(Row rule)
         {
             Shape(rule, "rule_id revision game_id engine game_build api route layout match fields settings sources history");
@@ -340,9 +350,11 @@ namespace NexusSetup
                             .Any(id => !reports.ContainsKey(id) || reports[id].Str("source") != "community");
                         Require(measured || equivalent);
                     }
-                    foreach (var report in evidence)
+                    foreach (var report in evidence) {
+                        if (IsBridgeSource(rule, report)) continue;
                         foreach (string key in new[] { "game_id", "game_build", "api", "route" })
                             Require(rule[key] == null || report[key] == null || rule.Str(key) == report.Str(key));
+                    }
                 }
                 Require(Number(rule, "revision") > Revoked(rule.Str("rule_id")));
             }

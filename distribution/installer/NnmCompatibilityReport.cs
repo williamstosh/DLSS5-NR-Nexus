@@ -100,8 +100,10 @@ namespace NexusSetup
             foreach (object item in rules) {
                 var rule = item as Row;
                 NnmDatabase.Require(rule != null && seen.Add(rule.Str("rule_id")));
-                foreach (string key in new[] { "game_id", "game_build", "api", "route" })
-                    NnmDatabase.Require(rule.ContainsKey(key) && Object.Equals(rule[key], report[key]));
+                if (!NnmDatabase.IsBridgeSource(rule, report)) {
+                    foreach (string key in new[] { "game_id", "game_build", "api", "route" })
+                        NnmDatabase.Require(rule.ContainsKey(key) && Object.Equals(rule[key], report[key]));
+                }
                 rule["revision"] = 1;
                 rule["history"] = rule["sources"] = new object[0];
                 foreach (var field in rule.Rows("fields")) {
