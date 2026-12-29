@@ -264,7 +264,12 @@ def candidate_links(candidate, bits, bridge_support, bridge_directory=None, offi
     for relative, path in files.items():
         source = guard._plain_path(path, file=True)
         if source.suffix.lower() in {".dll", ".exe", ".addon32", ".addon64"}:
-            digest = image(source, bits if relative.parent == Path(".") else 64)["sha256"]
+            expected_bits = bits if relative.parent == Path(".") else 64
+            # The Carrier package includes the signed GameInput redist for
+            # both architectures, even though its main executable is x64.
+            if relative.parent == PROCESSOR.parent / "NR-Nexus/gameinput/x86":
+                expected_bits = 32
+            digest = image(source, expected_bits)["sha256"]
         else:
             digest = runner.sha(source)
         item = dict(relative=str(relative), source=str(source), sha256=digest)

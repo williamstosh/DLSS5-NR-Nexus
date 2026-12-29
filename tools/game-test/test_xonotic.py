@@ -37,6 +37,13 @@ class RuntimeInventory(unittest.TestCase):
             (candidate / name).parent.mkdir(parents=True, exist_ok=True)
             fake_pe(candidate / name, 64)
         self.enterContext(patch.object(x, "host_paths", return_value=(candidate / x.ADDON,) * 2))
+        gameinput_artifacts = set()
+        for arch, bits in (("x86", 32), ("x64", 64)):
+            for name in ("GameInputRawInputProxy.exe", "GameInputRedist.dll"):
+                path = Path(f"NR-Nexus/gameinput/{arch}/{name}")
+                (candidate / path).parent.mkdir(parents=True, exist_ok=True)
+                fake_pe(candidate / path, bits)
+                gameinput_artifacts.add((x.PROCESSOR.parent / path).as_posix())
         prefix = "NR-Nexus-Carrier/NR-Nexus/Database/"
         script = """
 $ErrorActionPreference = 'Stop'
@@ -55,6 +62,7 @@ $paths.Keys | Where-Object { $_ -like 'NR-Nexus-Carrier/NR-Nexus/Database/*' }
             wanted = {prefix + name for name in names}
             links = {Path(item["relative"]).as_posix() for item in x.candidate_links(candidate, 64, True)}
             self.assertEqual({name for name in links if name.startswith(prefix)}, wanted)
+            self.assertEqual({name for name in links if "/gameinput/" in name}, gameinput_artifacts)
             env = os.environ | {key: str(candidate) for key in ("TEMP", "TMP", "TMPDIR")}
             run = subprocess.run(x.runner.PS + [script], cwd=x.ROOT, env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(run.returncode, 0, run.stderr)
