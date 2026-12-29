@@ -46540,7 +46540,12 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
   // scope; no child-window activation is needed to cross their boundary.
   const bool new_page = menu_host.scroll_page != ui_menu_page;
   const bool restore_scroll = new_page || menu_host.transfer;
-  if(jump_to_diagnostics)ImGui::SetNextWindowScroll(ImVec2(-1.f,0.f));
+  const bool direct_community = ui_open_community_report
+      && ui_menu_page == static_cast<int>(PanelPage::DIAGNOSTICS)
+      && ui_return_page == static_cast<int>(PanelPage::OVERVIEW);
+  if (!direct_community && ui_menu_page != static_cast<int>(PanelPage::DIAGNOSTICS))
+    ui_open_community_report = false;
+  if(jump_to_diagnostics || (direct_community && new_page))ImGui::SetNextWindowScroll(ImVec2(-1.f,0.f));
   else if(restore_scroll)ImGui::SetNextWindowScroll(ImVec2(-1.f,menu_host.scroll[ui_menu_page]));
   const bool settings_visible = [&] {
     ui::StyleScope scroller;
@@ -46646,8 +46651,20 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       {
         ui::StyleScope community;
         community.FontSize(ui::SmallFontSize()).Color(ImGuiCol_TextLink, ui::CurrentTheme().text_secondary);
-        const auto link = std::string(ui::Tr("Help improve Nexus and the community")) + "  ›###overview_community";
+        const auto link = std::string(ui::Tr("Help improve Nexus and the community")) + "    ###overview_community";
         const bool open = ImGui::TextLink(link.c_str());
+        // Keep the complete link focusable, with a vector arrow that does
+        // not require the host to include a particular Unicode glyph.
+        if (ImGui::IsItemVisible()) {
+          const auto lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+          const float size = ImGui::GetFontSize() * .23f;
+          const ImVec2 center(hi.x - size * 1.8f, (lo.y + hi.y) * .5f);
+          const ImVec2 points[] = {{center.x - size * .5f, center.y - size},
+                                   {center.x + size * .5f, center.y},
+                                   {center.x - size * .5f, center.y + size}};
+          ImGui::GetWindowDrawList()->AddPolyline(points, 3, ImGui::GetColorU32(ImGuiCol_TextLink),
+                                                 ImDrawFlags_None, 1.25f);
+        }
         ui::controller::Track("overview_community");
         if (open) {
           compatibility_report::Begin(runtime);
@@ -46683,17 +46700,17 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
                              AnyModified({kDiagnosticsSettings}), true)) {
         ResetSettings({kDiagnosticsSettings});
       }
+      // From the Overview shortcut, show the same editor first so its
+      // purpose and inputs are visible immediately. The other diagnostic
+      // sections remain below it; ordinary navigation keeps their order.
+      if (direct_community) DrawIssueReport(runtime);
       if (ui::TreeNode("fg_input_protocol", ui::Tr("FG input (advanced)"), ImGuiTreeNodeFlags_CollapsingHeader)) {
         DrawFrameGenerationSettings(runtime, text, FrameGenerationSettingsView::INPUT_OVERRIDE);
       }
       ui::SectionCaption(ui::text::kRuntimeStatus, nullptr, false);
       DrawRuntimeStatus(card);
       DrawDiagnostics(verdict, runtime);
-      if (ui_open_community_report) {
-        ImGui::SetScrollFromPosY(ImGui::GetCursorPosY() - ImGui::GetScrollY(), 0.f);
-        ui_open_community_report = false;
-      }
-      DrawIssueReport(runtime);
+      if (!direct_community) DrawIssueReport(runtime);
       DrawAbout();
     } else {
       DrawFullscreenMode(text);

@@ -2450,8 +2450,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && runtime::issue_report::step.load() == report_ui::Step::kCompatibility
                   && !runtime::issue_report::worker_active.load() && !report_ui::editor.saved,
               "one actual Overview click opens the existing editable contribution flow without saving or submitting");
-        check(find("##compatibility_game").id != 0 && find("##compatibility_notes").id != 0,
-              "the same report editor exposes its actual editable fields");
+        const auto game = find("##compatibility_game");
+        check(game.id != 0 && find("##compatibility_notes").id != 0
+                  && game.window->InnerClipRect.Contains(game.rect.GetCenter()),
+              "the same report editor shows its first editable field immediately after the Overview link");
         restore_floating_fixture = [] {
           runtime::issue_report::step = report_ui::Step::kClosed;
           report_ui::editor = {};
