@@ -654,7 +654,7 @@ $plan = & $pythonPath -B $script prepare --mode read --sr-status --samples stati
 ```
 
 For a separate static resource census, use `prepare --mode census --samples static --frames 27`, a fresh plan and the same protected runner.
-Repeat `static` in the plan for observations over a longer interval. This entry does not inject camera input, select a save,
+Repeat `static` in the plan for observations over a longer interval. Use `--warmup-seconds 25` to place the first read after a cold startup/loading interval; the delay is not scene evidence. This entry does not inject camera input, select a save,
 or change game settings; if manually observing a single-player scene during the protected window, do not save.
 It protects existing original-game save files and the candidate/configuration using the runner's existing lifecycle.
 

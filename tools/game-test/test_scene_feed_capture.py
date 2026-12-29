@@ -31,12 +31,14 @@ class SceneFeedTests(unittest.TestCase):
         return capture.prepare(['--output-root', str(self.base), *args])
 
     def start(self, mode='dx11', samples=('static',), game='stray', enable_nr=False, measure=False, toggle=None,
-              sr_status=False, profile_slots=None, native_view=False, slot_images=False, stray_meow_prompt=False):
+              sr_status=False, profile_slots=None, native_view=False, slot_images=False, stray_meow_prompt=False, warmup_seconds=None):
         extra = ['--shader', '0x3DE48FAE', '--frames', '2'] if mode == 'dx11' else []
         if measure:
             extra.append('--measure')
         if sr_status:
             extra.append('--sr-status')
+        if warmup_seconds is not None:
+            extra.extend(['--warmup-seconds', str(warmup_seconds)])
         if native_view:
             extra.append('--native-view')
             self.native = dict(generation=7, active=False, events=0, consumer_calls=0, reason='idle')
@@ -786,6 +788,14 @@ class SceneFeedTests(unittest.TestCase):
         self.assertIn('after_dlss', report['samples'][0])
         scene.assert_not_called()
         self.move.assert_not_called()
+
+    def test_the_forest_warmup_offsets_capture_without_gameplay_claim(self):
+        self.start('read', game='the-forest', sr_status=True, warmup_seconds=1)
+        report = self.run_capture()
+        self.assertEqual(report['scene_evidence'], 'window_only')
+        self.assertEqual(report['warmup']['seconds'], 1)
+        self.assertLess(report['warmup']['begin_qpc'], report['warmup']['end_qpc'])
+        self.assertTrue(report['samples'][0]['complete'])
 
     def test_the_forest_passive_census_reports_no_gameplay_claim(self):
         self.start('census', game='the-forest')

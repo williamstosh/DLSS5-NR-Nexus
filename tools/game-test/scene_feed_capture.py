@@ -44,6 +44,11 @@ def validate_plan(mode, samples, options):
         if type(options.get('enable_nr_after_entry', False)) is not bool:
             raise ValueError('enable_nr_after_entry must be Boolean')
         keys = set(options) - {'enable_nr_after_entry'}
+        if 'warmup_seconds' in keys:
+            if mode != 'read':
+                raise ValueError('Warm-up is a read observation offset')
+            integer(options['warmup_seconds'], 'warmup_seconds', 1, 90)
+            keys.remove('warmup_seconds')
         if 'stray_meow_prompt' in keys:
             keys.remove('stray_meow_prompt')
             layer_toggle = keys == {'toggle'} and options['toggle'] in ('picture-layers', 'interface-stands')
@@ -103,6 +108,7 @@ def prepare(argv):
     read_action.add_argument('--toggle', choices=tuple(TOGGLE_KEYS),
                              help='Change and restore one scene setting, unified SR or the DEV motion comparison')
     parser.add_argument('--frames', type=int)
+    parser.add_argument('--warmup-seconds', type=int, help='Delay read sampling during scene loading; no gameplay claim')
     parser.add_argument('--enable-nr-after-entry', action='store_true')
     parser.add_argument('--stray-meow-prompt', action='store_true',
                         help='Use the confirmed Stray Slot 2 W route before a layer toggle or a bounded measurement')
@@ -111,7 +117,7 @@ def prepare(argv):
     parser.add_argument('--crop-height', type=int)
     args = parser.parse_args(argv)
     options = {key: value for key, value in vars(args).items()
-               if key in ('frames', 'shader', 'crop_width', 'crop_height') and value is not None}
+               if key in ('frames', 'shader', 'crop_width', 'crop_height', 'warmup_seconds') and value is not None}
     if args.measure or args.sr_status:
         if args.mode != 'read':
             parser.error('SR status and measurement require --mode read')
@@ -182,7 +188,7 @@ def load_plan(run, game, *, steam_scene=None):
         # No confirmed in-game save or navigation yet. Passive observations
         # can run on the owned window, without a synthetic camera input.
         if set(plan['samples']) == {'static'} and (plan['mode'] == 'census'
-                or (plan['mode'] == 'read' and set(plan['options']) == {'sr_status', 'sampler_sha256'})):
+                or (plan['mode'] == 'read' and set(plan['options']) - {'warmup_seconds'} == {'sr_status', 'sampler_sha256'})):
             return plan
         raise ValueError('The Forest window supports passive SR status or static census samples')
     if plan['mode'] == 'census':
@@ -603,6 +609,19 @@ def capture(run):
             values = {k: reply[k] for k in ('id', 'ok', 'status', 'reason', 'code') if k in reply}
         meta['commands'].append(dict(kind=kind, qpc=clock(), **values))
 
+    # Delay only diagnostic traffic. A cold game may expose a swapchain long
+    # before its renderer can answer GUI-thread requests. The wait itself is
+    # never scene or SR success evidence.
+    if options.get('warmup_seconds'):
+        warmup_end = time.monotonic() + options['warmup_seconds']
+        if warmup_end >= stop:
+            raise TimeoutError('Warm-up exceeds the protected capture duration')
+        meta['warmup'] = dict(seconds=options['warmup_seconds'], begin_qpc=clock())
+        while time.monotonic() < warmup_end:
+            check()
+            time.sleep(min(.25, max(0, warmup_end - time.monotonic())))
+        check()
+        meta['warmup']['end_qpc'] = clock()
     client = development_client(owner, journal)
     recorder = client.upscaled_replay_capture if mode == 'replay' else client.scene_feed
     restore_nr = False
