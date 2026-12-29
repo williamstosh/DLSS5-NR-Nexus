@@ -200,10 +200,15 @@ def delivered_rules(f):
         layout = fg_timing.etw_int(f.get(prefix + 'Layout'))
         method, field = f.get(prefix + 'Method'), f.get(prefix + 'Field')
         origin, direct = f.get(prefix + 'Source'), f.get(prefix + 'Direct')
-        if (f.get(key) != 'discovered' or field != key.lower() or not method or not layout
+        # A dispatched UE4 reconstruction can sample a sparse object SRV.
+        # Its binding says nothing about pixel coverage or pure game motion.
+        sparse = (prefix == 'Motion' and f.get('Motion') == 'reconstructed'
+                  and f.get('ObjectInput') in ('true', '1'))
+        if ((not sparse and f.get(key) != 'discovered') or field != key.lower() or not method or not layout
                 or not origin or direct not in ('true', 'false', '1', '0')):
             continue
-        yield (prefix.lower(), field, method, f'{layout:016x}', fg_timing.etw_int(f.get(prefix + 'Format')),
+        yield ('object_input' if sparse else prefix.lower(), field, method, f'{layout:016x}',
+               fg_timing.etw_int(f.get(prefix + 'Format')),
                origin, direct in ('true', '1'))
 
 

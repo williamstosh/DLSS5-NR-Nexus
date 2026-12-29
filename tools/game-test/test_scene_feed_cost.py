@@ -216,6 +216,17 @@ class Cost(unittest.TestCase):
         self.assertIsNone(periods['first_targeted']['metrics']['base_p99_ms'])
         self.assertEqual(periods['capture']['dev']['database_observed']['first']['ready'], True)
 
+    def test_object_binding_is_a_contributor_only_for_the_composed_field(self):
+        fields = dict(Motion='reconstructed', MotionMethod='shader.srv', MotionLayout='100',
+                      MotionField='motion', MotionSource='shared', MotionDirect='true', MotionFormat='11')
+        self.assertFalse(list(cost.delivered_rules(fields)))
+        fields['ObjectInput'] = '1'
+        self.assertEqual(list(cost.delivered_rules(fields)),
+                         [('object_input', 'motion', 'shader.srv', '0000000000000064', 11, 'shared', True)])
+        for source in ('nvof', 'game', 'none'):
+            self.assertFalse(list(cost.delivered_rules(fields | {'Motion': source})))
+        self.assertEqual(next(cost.delivered_rules(fields | {'Motion': 'discovered'}))[0], 'motion')
+
     def test_ordinary_present_uses_the_correlated_callback_and_owner(self):
         fields = dict(Frontend='307', Window='42', Generation='1', SourceEpoch='5', SourceSequence='9',
                       EntryQpc='23', ReturnQpc='30', OwnerEnterQpc='25', OwnerReturnQpc='28', Result='0')

@@ -349,6 +349,14 @@ void Directed(ID3D11DeviceContext* context, bool compute, bool depth_only) {
                 && !base.Consumed(feed::Consumer::NR, NVOF, GAME).motion.layout
                 && !base.Consumed(feed::Consumer::GAME_TAA, DISCOVERED, DISCOVERED).depth.layout,
             "filter each final reader and reject game/estimator fallbacks");
+      auto composite = base;
+      composite.rules.object_input = true;
+      composite.rules.decode = fields.rules.motion;
+      const auto input = composite.Consumed(feed::Consumer::SR, RECONSTRUCTED, DISCOVERED);
+      Check(!base.Consumed(feed::Consumer::SR, RECONSTRUCTED, DISCOVERED).motion.layout
+                && input.motion.layout == 507 && input.object_input && !input.decode.layout
+                && input.depth.layout == 504 && !composite.Consumed(feed::Consumer::FG, NVOF, GAME).object_input,
+            "object input to a reconstruction is distinct from a delivered game motion field");
     }
 #endif
     Check(last.directedDepth == 2 && proof.independent_depth == 2 && !proof.other_depth && !tracker->next_depth,

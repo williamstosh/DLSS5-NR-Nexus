@@ -307,6 +307,9 @@ struct ObservedBase {
     if (motion == Source::DISCOVERED) {
       if (rules.motion.layout) selected.motion = rules.motion;
       if (rules.decode.layout) selected.decode = rules.decode;
+    } else if (motion == Source::RECONSTRUCTED && rules.object_input && rules.motion.layout) {
+      selected.motion = rules.motion;
+      selected.object_input = true;
     }
     if (depth == Source::DISCOVERED && rules.depth.layout) selected.depth = rules.depth;
     return selected;
@@ -487,6 +490,7 @@ inline void Record(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
           TraceLoggingUInt32(rules.motion.format, "MotionFormat"),
           TraceLoggingString(rules.motion.SourceName(), "MotionSource"),
           TraceLoggingBool(rules.motion.direct, "MotionDirect"),
+          TraceLoggingBool(rules.object_input, "ObjectInput"),
           TraceLoggingString(rules.depth.layout ? "depth" : "", "DepthField"),
           TraceLoggingString(rules.depth.MethodName(), "DepthMethod"),
           TraceLoggingUInt64(rules.depth.layout, "DepthLayout"),

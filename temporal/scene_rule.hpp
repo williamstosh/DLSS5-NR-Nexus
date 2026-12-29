@@ -58,6 +58,9 @@ struct RuleUse {
 
 struct RuleUses {
   RuleUse motion, depth, decode;
+  // A sparse object texture was read by the dispatched camera compositor.
+  // This records the input binding, not the number of written pixels.
+  bool object_input = false;
 };
 #endif
 
