@@ -88,6 +88,7 @@ param(
     [ValidateRange(0,1000000)][int]$SwitchAt = 0,
     [ValidateRange(0,1000000)][int]$AbruptAt = 0,
     [hashtable]$Settings = @{},
+    [ValidatePattern('\A[\x20-\x7E]{1,95}\z')][string]$LearnedMotion,
     [ValidateSet('dx8','dx8.1','ddraw','dx7','glide2','glide3')][string]$LegacyApi,
     [ValidateSet('d3d8to9','dgVoodoo','DXVK')][string]$Adapter,
     [string]$AdapterDirectory,
@@ -350,6 +351,10 @@ try {
     $base + @('[RenoDX.DLSS5.Update]','AutoCheck=0','[RenoDX.DLSS5]') +
         @($config.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) |
         Set-Content -LiteralPath (Join-Path $carrier 'ReShade.ini') -Encoding ascii
+    if ($LearnedMotion) {
+        @('[SceneFeed]', "LearnedMotion=$LearnedMotion") |
+            Add-Content -LiteralPath (Join-Path $carrier 'ReShade.ini') -Encoding ascii
+    }
     $arguments = @('--api',$sourceApi,'--width',$Width,'--height',$Height,'--seconds',$Seconds,'--fps',$Fps,'--csv','source.csv')
     if ($legacy) { $arguments += $legacy.arguments }
     $arguments += $displayPlan.arguments
@@ -376,6 +381,7 @@ try {
         fullscreen_mode=$FullscreenMode; hosts=$hosts; warmup_frames=$WarmupFrames; capture_seconds=$CaptureSeconds;
         source_ini_sha256=(Get-FileHash -LiteralPath (Join-Path $directory 'ReShade.ini')).Hash;
         carrier_ini_sha256=(Get-FileHash -LiteralPath (Join-Path $carrier 'ReShade.ini')).Hash }
+    if ($LearnedMotion) { $request.learned_motion = $LearnedMotion }
     if ($legacy) { $request.legacy = $legacy.receipt }
     if ($wsi) { $request.vulkan_wsi = $wsi }
     if ($NoVulkanWSI) { $request.no_vulkan_wsi = $true }

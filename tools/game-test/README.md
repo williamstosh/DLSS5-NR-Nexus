@@ -192,6 +192,8 @@ DEV 的 `NR-BRIDGE depth9_cause` 与 `depth9` 共用 `generation/first/last` 窗
 
 [pipeline.ps1](../../tests/cross_api/pipeline.ps1) 用合成源独立验证跨进程路径。[identity.ps1](../../tests/cross_api/identity.ps1) 的 `-QueueOnly` 在 x86、x64 的真实 Win32 线程消息队列分别测试输入钩子派发与并发卸载，结果见 `queue-x86.log` 和 `queue-x64.log`。去掉该开关再覆盖跨进程身份测试。两类测试各自记账，游戏接入须另验。
 
+验证 Carrier 跨启动复用时，先在新目录运行带运动场的样例（如 `-Api vk -SceneFields`）。将退出后 `NR-Nexus-Carrier/ReShade.ini` 的 `[SceneFeed] LearnedMotion` 值原样传给另一次新目录运行的 `-LearnedMotion`。省略参数即不预填，传入值记在 `request.json` 的 `learned_motion`。按两次实际 Carrier PID 对照 `SceneMotionReading` 的首次提示、复验和消费者回执。已过期的读法应重新学习，不能按命中统计。
+
 ```powershell
 ./tests/cross_api/pipeline.ps1 -Architecture x86 -Api dx10.1 -DevControl -Seconds 20 -CaptureSeconds 10 -Reflex
 ./tests/cross_api/identity.ps1 -QueueOnly
