@@ -108,6 +108,7 @@ struct MonitorInputs {
   std::string gpu_notice;
   std::string super_resolution;
   std::string scene;
+  std::string scene_summary;
   std::string hotkey;
   std::string mode_hotkey;
 };

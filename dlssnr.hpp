@@ -46294,7 +46294,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       DrawHdrOutput(text, runtime, true, &hdr_feature);
 
       const ui::OverviewFeature scene{.icon = ui::MenuGlyph::SCENE,
-          .detail = snapshot.monitor.scene.empty() ? ui::Tr("Pending confirmation") : snapshot.monitor.scene};
+          .detail = snapshot.monitor.scene_summary.empty() ? ui::Tr("Pending confirmation") : snapshot.monitor.scene_summary,
+          .single_line = true, .detail_tooltip = snapshot.monitor.scene};
       ToggleSetting(text, kSetSceneFeed, "Scene Feed",
           "Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.",
           true, 1u, {}, {}, &scene);

@@ -579,16 +579,34 @@ inline ui::MonitorOutputRates ReadIndependentMonitorRates(const output_framerate
           .accepted_multiplier = cadence.accepted.Read(now), .independent_attached = true};
 }
 
-inline std::string SceneUsage(const scene_feed::Snapshot& snapshot, int64_t now) {
+inline std::string SceneUsage(const scene_feed::Snapshot& snapshot, int64_t now, std::string* summary = nullptr) {
+  if (summary) summary->clear();
   if (!snapshot.frame.output || now < snapshot.observed_ns || now - snapshot.observed_ns > kPresentGuideMaxAgeNs) return {};
   // Only actual readers belong in the monitor. An earlier completed base
   // can still be the most recent delivery when this frame begins.
   constexpr std::array readers{"NR", "SR", "FG"};
   std::string usage;
+  struct Pair {
+    scene_feed::Source motion, depth;
+    std::string readers;
+  };
+  std::array<Pair, readers.size()> pairs{};
+  size_t pair_count = 0;
   for (size_t index = 0; index < readers.size(); ++index) {
     const auto reader = static_cast<scene_feed::Consumer>(index);
     const auto* receipt = SceneReaderReceipt(snapshot, reader, now);
     if (!receipt) continue;
+    if (summary) {
+      auto existing = std::find_if(pairs.begin(), pairs.begin() + pair_count, [&](const Pair& pair) {
+        return pair.motion == receipt->motion && pair.depth == receipt->depth;
+      });
+      if (existing == pairs.begin() + pair_count) {
+        pairs[pair_count++] = {receipt->motion, receipt->depth, readers[index]};
+      } else {
+        existing->readers += "/";
+        existing->readers += readers[index];
+      }
+    }
     if (!usage.empty()) usage += "\n";
     usage += readers[index];
     usage += "  ";
@@ -603,8 +621,17 @@ inline std::string SceneUsage(const scene_feed::Snapshot& snapshot, int64_t now)
   if (snapshot.plan.availability == scene_feed::Availability::LOST) {
     if (!usage.empty()) usage += "\n";
     usage += ui::Tr("Input lost");
+    if (summary) *summary = ui::Tr("Input lost");
   } else if (usage.empty() && snapshot.plan.availability == scene_feed::Availability::INSUFFICIENT) {
+    if (summary) *summary = ui::Tr("Waiting for evidence");
     return ui::Tr("Waiting for evidence");
+  }
+  if (summary) {
+    for (size_t index = 0; index < pair_count; ++index) {
+      if (!summary->empty()) *summary += " · ";
+      *summary += pairs[index].readers + ": " + SceneSourceLabel(pairs[index].motion)
+          + "/" + SceneSourceLabel(pairs[index].depth);
+    }
   }
   return usage;
 }
@@ -1492,7 +1519,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   monitor.summary = summary;
   if (need_monitor && scene_output) {
     const auto scene = scene_feed::Read(scene_output);
-    monitor.scene = SceneUsage(scene, now);
+    monitor.scene = SceneUsage(scene, now, &monitor.scene_summary);
     if (sr_requested && !bridge::IsCarrierProcess()) {
       monitor.super_resolution = DescribeSrOutput(scene, now, vulkan_dlaa ? nullptr : SrOutputStream(scene_output),
           vulkan_dlaa ? &*vulkan_dlaa : nullptr).FormatLine();

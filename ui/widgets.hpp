@@ -1248,6 +1248,8 @@ struct OverviewFeature {
   MenuGlyph icon;
   std::string detail;
   CardTone tone = CardTone::kIdle;
+  bool single_line = false;
+  std::string detail_tooltip;
 };
 
 struct OverviewRowEnd {
@@ -1274,7 +1276,8 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
   const bool stack_action = text_width < font * 4.5f;
   const float available_text = (stack_action ? (std::max)(1.f, right - text_x) : text_width);
   const std::string primary = std::string(Tr(label)) + (shortcut.empty() ? "" : " · " + shortcut);
-  const std::string detail = requested + (!requested.empty() && !feature.detail.empty() ? " · " : "") + feature.detail;
+  const std::string detail = (feature.single_line && !feature.detail.empty()) ? feature.detail
+      : requested + (!requested.empty() && !feature.detail.empty() ? " · " : "") + feature.detail;
   // Use the same value column across the five features. Narrow windows use
   // a second readable line instead of shrinking or clipping translations.
   const bool columns = !detail.empty() && available_text >= font * 18.f;
@@ -1282,7 +1285,8 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
   const float detail_x = columns ? text_x + label_width + gap * 2.f : text_x;
   const float detail_width = (std::max)(1.f, text_x + available_text - detail_x);
   const float label_height = ImGui::CalcTextSize(primary.c_str(), nullptr, false, label_width).y;
-  const float detail_height = detail.empty() ? 0.f : ImGui::CalcTextSize(detail.c_str(), nullptr, false, detail_width).y;
+  const float detail_height = detail.empty() ? 0.f : feature.single_line ? ImGui::GetTextLineHeight()
+      : ImGui::CalcTextSize(detail.c_str(), nullptr, false, detail_width).y;
   const float content = columns ? (std::max)(label_height, detail_height)
       : label_height + (detail.empty() ? 0.f : gap * .30f + detail_height);
   const float frame = ImGui::GetFrameHeight();
@@ -1313,9 +1317,15 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
     }
     ImGui::SetCursorPos(ImVec2(detail_x, columns ? text_y + (content - detail_height) * .5f
                                                 : text_y + label_height + gap * .30f));
-    ImGui::PushTextWrapPos(detail_x + detail_width);
-    ImGui::TextWrapped("%s", detail.c_str());
-    ImGui::PopTextWrapPos();
+    if (feature.single_line) {
+      ImGui::TextUnformatted(Ellipsize(detail, detail_width).c_str());
+      const auto& full = feature.detail_tooltip.empty() ? detail : feature.detail_tooltip;
+      ItemTooltip("%s%s%s", requested.c_str(), requested.empty() ? "" : "\n", full.c_str());
+    } else {
+      ImGui::PushTextWrapPos(detail_x + detail_width);
+      ImGui::TextWrapped("%s", detail.c_str());
+      ImGui::PopTextWrapPos();
+    }
   }
   ImGui::SetCursorPos(ImVec2(right - action_width,
       origin.y + pad + (stack_action ? content + gap : ((std::max)(frame, content) - frame) * .5f)));
