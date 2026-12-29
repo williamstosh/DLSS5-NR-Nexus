@@ -4,6 +4,7 @@
 #include "layer_view_consumed.hpp"
 #include "layer_view_capture_dx.hpp"
 #include "layer_view_final_state.hpp"
+#include "layer_view_final_vk.hpp"
 #include "layer_view_vk_bridge.hpp"
 #include "i18n.hpp"
 #include <d3d11_1.h>
@@ -195,6 +196,10 @@ inline void DrawGui(reshade::api::effect_runtime* runtime, bool menu_visible = f
   // diagnostic pixels to the ordinary host GUI/B/UI producer in this case.
   HWND final_vk = nullptr;
   if (const auto window = FinalWindowForGui(runtime); window) {
+    if (device->get_api() == reshade::api::device_api::vulkan && !HasFinalVkWindow(window)) {
+      BindFinalVkHost(reinterpret_cast<VkSwapchainKHR>(runtime->get_native()),
+                      reinterpret_cast<VkDevice>(native), window);
+    }
     std::array<float, 4> preserve{};
     const auto extent = ImGui::GetIO().DisplaySize;
     if (menu_visible && extent.x > 0.f && extent.y > 0.f) {

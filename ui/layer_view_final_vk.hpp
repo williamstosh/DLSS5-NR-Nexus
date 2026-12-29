@@ -5,6 +5,7 @@
 #include <embed/vk_layer_final_vert.h>
 #include <embed/vk_layer_final_frag.h>
 #include <cstring>
+#include <cstdio>
 #include <vector>
 
 namespace renodx::addons::dlss5::ui::layer_view {
@@ -15,11 +16,24 @@ namespace native_vk = temporal_backend::vulkan;
 class FinalOutputVk {
  public:
   FinalOutputVk(const native_vk::Device& device, HWND window) : device_(device), window_(window) {
-    AttachFinalVkWindow(window_);
+    if (window_) AttachFinalVkWindow(window_);
   }
   ~FinalOutputVk() {
     Reset();
-    DetachFinalVkWindow(window_);
+    if (window_) DetachFinalVkWindow(window_);
+  }
+  void BindWindow(HWND window) {
+    std::unique_lock lock(mutex);
+    if (!window || window_ == window) return;
+    if (window_) DetachFinalVkWindow(window_);
+    window_ = window;
+    AttachFinalVkWindow(window_);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    char message[160];
+    std::snprintf(message, sizeof(message), "Layer View physical Vulkan bound real host HWND=%p device=%p",
+                  window_, device_.device);
+    reshade::log::message(reshade::log::level::info, message);
+#endif
   }
   template <typename T>
   T Call(const char* name) const noexcept {
@@ -42,7 +56,7 @@ class FinalOutputVk {
   bool Record(Read* read, VkImage target, VkFormat format, VkExtent2D extent,
               VkColorSpaceKHR space, VkCommandBuffer* output, native_vk::SdkDependency* dependency) {
     const auto request = GetRequest();
-    if (request.mode == Mode::OFF) return false;
+    if (request.mode == Mode::OFF || !window_) return false;
     const auto native = reinterpret_cast<uintptr_t>(device_.device);
     VkImageView source = VK_NULL_HANDLE;
     read->imported = ReadFinalVkImage(window_, request, native);
@@ -239,13 +253,37 @@ inline std::unordered_map<VkSwapchainKHR, std::weak_ptr<FinalOutputVk>> final_vk
 
 inline std::shared_ptr<FinalOutputVk> AttachFinalVk(const native_vk::Device& device, VkSwapchainKHR chain, HWND window) noexcept {
   try {
-    if (!window || !chain) return {};
+    if (!chain) return {};
+    // The lower SDK create may precede the host's window association. Keep
+    // the actual native chain even when its HWND is not yet known.
     auto writer = std::make_shared<FinalOutputVk>(device, window);
     std::lock_guard lock(final_vk_mutex);
     final_vk_writers[chain] = writer;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    char message[200];
+    std::snprintf(message, sizeof(message), "Layer View physical Vulkan registered chain=%p HWND=%p device=%p",
+                  chain, window, device.device);
+    reshade::log::message(reshade::log::level::info, message);
+#endif
     return writer;
   } catch (...) { return {}; }
 }
+// Only the matching native swapchain and its VkDevice can supply the late
+// HWND. Never infer it from an unrelated foreground/UI window.
+inline bool BindFinalVkHost(VkSwapchainKHR chain, VkDevice device, HWND window) noexcept {
+  if (!chain || !device || !window) return false;
+  try {
+    std::shared_ptr<FinalOutputVk> writer;
+    {
+      std::lock_guard lock(final_vk_mutex);
+      if (const auto found = final_vk_writers.find(chain); found != final_vk_writers.end()) writer = found->second.lock();
+    }
+    if (!writer || writer->Device() != device) return false;
+    writer->BindWindow(window);
+    return true;
+  } catch (...) { return false; }
+}
+
 inline constexpr native_vk::PhysicalDiagnosticObserver PHYSICAL_VK_OBSERVER{
     .record = +[](const native_vk::Device* device, VkSwapchainKHR chain, VkQueue, VkImage target,
                   VkFormat format, VkExtent2D extent, VkColorSpaceKHR space, VkCommandBuffer* commands,
