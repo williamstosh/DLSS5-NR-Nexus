@@ -182,7 +182,7 @@ inline constexpr Translation kEs[] = {
     {"Flat depth plane", "Plano de profundidad constante"},
     {"Fallback depth plane", "Plano de profundidad alternativo"},
     {"DLSS SR could not process this frame.", "DLSS SR no pudo procesar este fotograma."},
-    {"Unified DLSS SR", "DLSS SR unificado"},
+    {"DLSS Super Resolution", "Superresolución DLSS"},
     {"Scene Feed", "Scene Feed"},
     {"Picture motion layers", "Capas de movimiento de la imagen"},
     {"Fit separate motion to regions that move differently. This uses more GPU time and only affects Scene Feed reconstruction.", "Calcula por separado el movimiento de las zonas que se desplazan de forma distinta. Requiere más tiempo de GPU y solo afecta a la reconstrucción de Scene Feed."},

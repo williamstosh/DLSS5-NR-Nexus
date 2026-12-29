@@ -182,7 +182,7 @@ inline constexpr Translation kKo[] = {
     {"Flat depth plane", "고정 깊이 평면"},
     {"Fallback depth plane", "대체 깊이 평면"},
     {"DLSS SR could not process this frame.", "DLSS SR이 이 프레임을 처리하지 못했습니다."},
-    {"Unified DLSS SR", "통합 DLSS SR"},
+    {"DLSS Super Resolution", "DLSS 초해상도"},
     {"Scene Feed", "Scene Feed"},
     {"Picture motion layers", "화면 움직임 레이어"},
     {"Fit separate motion to regions that move differently. This uses more GPU time and only affects Scene Feed reconstruction.", "움직임이 서로 다른 영역별로 움직임을 따로 계산합니다. GPU 처리 시간이 늘어나며 Scene Feed의 재구성에만 영향을 줍니다."},

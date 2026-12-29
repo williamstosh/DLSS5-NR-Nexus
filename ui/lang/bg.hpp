@@ -182,7 +182,7 @@ inline constexpr Translation kBg[] = {
     {"Flat depth plane", "Равнина с постоянна дълбочина"},
     {"Fallback depth plane", "Резервна равнина на дълбочината"},
     {"DLSS SR could not process this frame.", "DLSS SR не успя да обработи този кадър."},
-    {"Unified DLSS SR", "Единен DLSS SR"},
+    {"DLSS Super Resolution", "DLSS суперрезолюция"},
     {"Scene Feed", "Scene Feed"},
     {"Picture motion layers", "Слоеве на движение в кадъра"},
     {"Fit separate motion to regions that move differently. This uses more GPU time and only affects Scene Feed reconstruction.", "Изчислява поотделно движението на областите, които се движат различно. Това отнема повече време на GPU и засяга само реконструкцията чрез Scene Feed."},

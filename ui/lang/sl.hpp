@@ -182,7 +182,7 @@ inline constexpr Translation kSl[] = {
     {"Flat depth plane", "Ravnina s stalno globino"},
     {"Fallback depth plane", "Nadomestna globinska ravnina"},
     {"DLSS SR could not process this frame.", "DLSS SR ni mogel obdelati te sličice."},
-    {"Unified DLSS SR", "Poenoten DLSS SR"},
+    {"DLSS Super Resolution", "Visoka ločljivost DLSS"},
     {"Scene Feed", "Scene Feed"},
     {"Picture motion layers", "Plasti gibanja na sliki"},
     {"Fit separate motion to regions that move differently. This uses more GPU time and only affects Scene Feed reconstruction.", "Ločeno izračuna gibanje območij, ki se premikajo različno. To zahteva več časa za obdelavo na GPU in vpliva le na rekonstrukcijo s funkcijo Scene Feed."},

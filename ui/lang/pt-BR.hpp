@@ -182,7 +182,7 @@ inline constexpr Translation kPtBr[] = {
     {"Flat depth plane", "Plano de profundidade constante"},
     {"Fallback depth plane", "Plano de profundidade alternativo"},
     {"DLSS SR could not process this frame.", "O DLSS SR não conseguiu processar este quadro."},
-    {"Unified DLSS SR", "DLSS SR unificado"},
+    {"DLSS Super Resolution", "Super-resolução DLSS"},
     {"Scene Feed", "Scene Feed"},
     {"Picture motion layers", "Camadas de movimento da imagem"},
     {"Fit separate motion to regions that move differently. This uses more GPU time and only affects Scene Feed reconstruction.", "Calcula separadamente o movimento das regiões que se deslocam de formas diferentes. Usa mais tempo de GPU e afeta apenas a reconstrução do Scene Feed."},

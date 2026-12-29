@@ -182,7 +182,7 @@ inline constexpr Translation kZhHant[] = {
     {"Flat depth plane", "固定深度平面"},
     {"Fallback depth plane", "備用深度平面"},
     {"DLSS SR could not process this frame.", "DLSS 超解析度無法處理此影格。"},
-    {"Unified DLSS SR", "統一 DLSS 超解析度"},
+    {"DLSS Super Resolution", "DLSS 超解析度"},
     {"Scene Feed", "場景感知"},
     {"Picture motion layers", "畫面運動分層"},
     {"Fit separate motion to regions that move differently. This uses more GPU time and only affects Scene Feed reconstruction.", "對移動方式不同的畫面區域分別進行運動擬合。會增加 GPU 處理時間，僅影響場景感知的重建。"},

@@ -6564,7 +6564,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         control = items.find(ImHashStr(ui::Tr(deblur ? "Deblur only" : "Fit window or screen"), 0, value));
       }
       const auto first = std::ranges::find_if(rendered_text, [&](const auto& text) {
-        return text.window == settings && text.text == ui::Tr(video_sr_snapshot ? "NVIDIA RTX VSR" : "Unified DLSS SR");
+        return text.window == settings && text.text == ui::Tr(video_sr_snapshot ? "NVIDIA RTX VSR" : "DLSS Super Resolution");
       });
       // Use the value's full text rectangle so a wrapped execution order is included.
       const std::string last_value = (video_sr_snapshot ? video_sr_receipt : std::string(ui::Tr("DLSS SR preset")) + " M");

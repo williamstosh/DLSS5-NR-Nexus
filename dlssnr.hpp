@@ -39931,7 +39931,7 @@ inline bool DrawMotionEstimatorObservation(const MotionEstimatorObservation& obs
     shown_amd_refinement = true;
   }
   if (sr_requested && (observation.sr_motion || observation.dlaa_amd.grid.width != 0)) {
-    draw_source("Unified DLSS SR", observation.sr_motion, MotionSourceDx12::AMD_ESTIMATED, observation.dlaa_amd);
+    draw_source("DLSS Super Resolution", observation.sr_motion, MotionSourceDx12::AMD_ESTIMATED, observation.dlaa_amd);
   } else if (!nr && !independent && !external_hq) {
     ImGui::TextUnformatted(ui::Tr(sr_requested ? "Unconfirmed" : "Not used"));
   }
@@ -40317,7 +40317,7 @@ inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability
 
 inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_runtime* runtime, bool quick_only = false,
                               const ui::OverviewFeature* overview = nullptr) {
-  ToggleSetting(text, kSetUnifiedDlssSr, "Unified DLSS SR",
+  ToggleSetting(text, kSetUnifiedDlssSr, "DLSS Super Resolution",
       "Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.",
       true, 1u, {}, {}, overview);
   if (quick_only) return;

@@ -1482,7 +1482,7 @@ inline void DrawSlotContext(int index, const std::string& unavailable) {
       "Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50."};
     std::string recommendation;
     if (index < 3) {
-      recommendation += std::string("\n") + ui::Tr("Unified DLSS SR") + " · " + ui::Tr("Recommended") + " · "
+      recommendation += std::string("\n") + ui::Tr("DLSS Super Resolution") + " · " + ui::Tr("Recommended") + " · "
           + ui::Tr(kDlssSrTargetModes[data::RECOMMENDED_SR_MODES[index]]);
     }
     ui::ItemTooltip("%s\n%s\n%s%s%s%s%s%s", SlotLabel(index).c_str(),

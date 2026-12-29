@@ -237,7 +237,7 @@ int main() {
       text::kReportNativeFg, text::kReportColour, text::kReportVisual,
       text::kReportXefg, text::kReportCompatibility};
   const char* preset_strings[] = {
-      "Unified DLSS SR",
+      "DLSS Super Resolution",
       "Scene Feed",
       "Depth precision",
       "Scene Feed controls game depth. Auto prefers FP16 for transfer.",

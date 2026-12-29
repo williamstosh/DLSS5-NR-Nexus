@@ -182,7 +182,7 @@ inline constexpr Translation kIt[] = {
     {"Flat depth plane", "Piano a profondità costante"},
     {"Fallback depth plane", "Piano di profondità alternativo"},
     {"DLSS SR could not process this frame.", "DLSS SR non ha potuto elaborare questo fotogramma."},
-    {"Unified DLSS SR", "DLSS SR unificato"},
+    {"DLSS Super Resolution", "Super risoluzione DLSS"},
     {"Scene Feed", "Scene Feed"},
     {"Picture motion layers", "Livelli di movimento dell’immagine"},
     {"Fit separate motion to regions that move differently. This uses more GPU time and only affects Scene Feed reconstruction.", "Calcola separatamente il movimento delle aree che si spostano in modo diverso. Richiede più tempo di elaborazione della GPU e influisce solo sulla ricostruzione di Scene Feed."},

@@ -182,7 +182,7 @@ inline constexpr Translation kTh[] = {
     {"Flat depth plane", "ระนาบความลึกคงที่"},
     {"Fallback depth plane", "ระนาบความลึกสำรอง"},
     {"DLSS SR could not process this frame.", "DLSS SR ไม่สามารถประมวลผลเฟรมนี้ได้"},
-    {"Unified DLSS SR", "DLSS SR แบบรวม"},
+    {"DLSS Super Resolution", "DLSS Super Resolution"},
     {"Scene Feed", "Scene Feed"},
     {"Picture motion layers", "แยกชั้นการเคลื่อนไหวของภาพ"},
     {"Fit separate motion to regions that move differently. This uses more GPU time and only affects Scene Feed reconstruction.", "คำนวณการเคลื่อนไหวแยกกันสำหรับบริเวณที่เคลื่อนไหวต่างกัน ใช้เวลาประมวลผลของ GPU เพิ่มขึ้น และมีผลเฉพาะกับการสร้างภาพใหม่ด้วย Scene Feed"},

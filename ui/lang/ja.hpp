@@ -182,7 +182,7 @@ inline constexpr Translation kJa[] = {
     {"Flat depth plane", "一定の深度の平面"},
     {"Fallback depth plane", "代替深度平面"},
     {"DLSS SR could not process this frame.", "DLSS SR でこのフレームを処理できませんでした。"},
-    {"Unified DLSS SR", "DLSS SR の統合"},
+    {"DLSS Super Resolution", "DLSS 超解像"},
     {"Scene Feed", "Scene Feed"},
     {"Picture motion layers", "画面の動きをレイヤー分け"},
     {"Fit separate motion to regions that move differently. This uses more GPU time and only affects Scene Feed reconstruction.", "動きが異なる領域を分けて、それぞれの動きを推定します。GPU の処理時間が増えますが、影響するのは Scene Feed による再構成のみです。"},

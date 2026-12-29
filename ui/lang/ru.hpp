@@ -182,7 +182,7 @@ inline constexpr Translation kRu[] = {
     {"Flat depth plane", "Плоскость постоянной глубины"},
     {"Fallback depth plane", "Резервная плоскость глубины"},
     {"DLSS SR could not process this frame.", "DLSS SR не удалось обработать этот кадр."},
-    {"Unified DLSS SR", "Единый режим DLSS SR"},
+    {"DLSS Super Resolution", "Суперразрешение DLSS"},
     {"Scene Feed", "Scene Feed"},
     {"Picture motion layers", "Слои движения в кадре"},
     {"Fit separate motion to regions that move differently. This uses more GPU time and only affects Scene Feed reconstruction.", "Отдельно рассчитывает движение для областей, которые движутся по-разному. Требует больше времени GPU и влияет только на реконструкцию в Scene Feed."},

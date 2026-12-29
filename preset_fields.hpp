@@ -134,7 +134,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       RENODX_DLSS5_PRESET_PASS_RULES(4),
 
       {.key = "NRHookPoint", .label = "Hook point", .group = "Hook", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY},
-      {.key = "NRUnifiedDLSSSR", .label = "Unified DLSS SR", .group = "Quality", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRUnifiedDLSSSR", .label = "DLSS Super Resolution", .group = "Quality", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRDLSSSRMode", .label = "Target quality", .group = "Quality", .minimum = 0, .maximum = 7, .category = FieldRule::COMPATIBILITY},
       {.key = "NRDLSSSRPreset", .label = "DLSS SR preset", .group = "Quality", .minimum = 0, .maximum = 100, .category = FieldRule::COMPATIBILITY},
       {.key = "NRDLSSSRQuality", .label = "Game mode to edit", .group = "Quality", .minimum = 0, .maximum = 7, .category = FieldRule::COMPATIBILITY},

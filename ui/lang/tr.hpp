@@ -182,7 +182,7 @@ inline constexpr Translation kTr[] = {
     {"Flat depth plane", "Sabit derinlik düzlemi"},
     {"Fallback depth plane", "Yedek derinlik düzlemi"},
     {"DLSS SR could not process this frame.", "DLSS SR bu kareyi işleyemedi."},
-    {"Unified DLSS SR", "Birleşik DLSS SR"},
+    {"DLSS Super Resolution", "DLSS Süper Çözünürlük"},
     {"Scene Feed", "Scene Feed"},
     {"Picture motion layers", "Görüntüdeki hareket katmanları"},
     {"Fit separate motion to regions that move differently. This uses more GPU time and only affects Scene Feed reconstruction.", "Farklı biçimlerde hareket eden bölgelerin hareketini ayrı ayrı hesaplar. Daha fazla GPU süresi kullanır ve yalnızca Scene Feed ile yapılan yeniden oluşturmayı etkiler."},
