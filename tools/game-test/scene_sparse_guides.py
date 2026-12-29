@@ -42,16 +42,46 @@ def retired(row):
     return bool(row and 0 < row['FenceValue'] <= row['Completed'] < 2**64 - 1)
 
 
-def source_pixels(folder, raw, decoded, region):
+def source_pixels(folder, raw, decoded, region, indices=None):
     packed = patch(folder, raw, 11, '<u2', 4, region)[:, :2]
     decoded_uv = patch(folder, decoded['motion_plane'], 34, '<f2', 2, region)
     mask = patch(folder, decoded['coverage_plane'], 62, 'u1', 1, region)[:, 0]
+    if indices is not None:
+        packed, decoded_uv, mask = packed[indices], decoded_uv[indices], mask[indices]
     masks = dict(written=packed[:, 0] != 0, written_zero=(packed == 32767).all(axis=1), camera=mask == 1, unknown=mask == 0)
     counts = {k: int(v.sum()) for k, v in masks.items()}
     counts.update(clear=len(mask) - counts['written'], invalid_mask=int(np.count_nonzero(mask > 2)),
                   wrong_written_mask=int(np.count_nonzero((mask == 2) != masks['written'])),
                   wrong_zero_decode=int(np.count_nonzero(masks['written_zero'] & (decoded_uv != 0).any(axis=1))))
     return packed, decoded_uv, mask, masks, counts
+
+
+PATCH = ('Left', 'Top', 'Width', 'Height')
+
+
+def scaled_source(region, raster, extent):
+    # temporal_guides mode 6 (masked): nearest texel in the active render
+    # rectangle. Multiple output pixels can reference a single source texel.
+    axes = []
+    for i in range(2):
+        pixels = np.arange(region[i], region[i] + region[i + 2], dtype=np.float32)
+        uv = (pixels + np.float32(.5)) / np.float32(raster[i])
+        axes.append(np.minimum((uv * np.float32(extent[i])).astype(np.int64), extent[i] - 1))
+    x, y = axes
+    box = int(x[0]), int(y[0]), int(x[-1] - x[0] + 1), int(y[-1] - y[0] + 1)
+    return box, ((y[:, None] - box[1]) * box[2] + x - box[0]).ravel()
+
+
+def tagged_patch(events, fg, sample=None):
+    if not fg:
+        return None
+    tagged = unique(events['StandaloneXeFGGuidePixels'], **{k: fg[k] for k in (
+        'Epoch', 'Context', 'PresentId', 'ColorVersion', 'GuideFence', 'GuideFenceValue')},
+        TagFence=fg['Fence'], TagFenceValue=fg['FenceValue'],
+        **({k: sample[k] for k in PATCH} if sample else {}))
+    if tagged and 0 < tagged['TagFenceValue'] <= tagged['Completed'] < 2**64 - 1:
+        return tagged
+    return None
 
 
 def join_frame(folder, source, events):
@@ -93,11 +123,24 @@ def join_frame(folder, source, events):
         report['transfers'].append(frame)
         sample = unique(events['SceneSparsePixels'], **key, Motion12=transfer['Motion12'],
                         Coverage12=transfer['Coverage12'])
-        if not retired(sample):
+        guide = dict(Epoch=transfer['Epoch'], GuideFence=transfer['Fence'], GuideFenceValue=transfer['FenceValue'])
+        extent = decoded['width'], decoded['height']
+        if retired(sample):
+            motion = sample['NormalizedMotion']
+            frame['normalized'] = receipt(sample)
+            fg = unique(events['StandaloneXeFGGuideAccepted'], **guide, InputMotion=motion)
+        else:
+            # A scaled transfer has no same-grid normalization sample. Follow
+            # the real guide fence to the FG ingress shared with DX11 NR.
             frame['missing'] = 'unique_retired_normalization'
-            continue
-        motion = sample['NormalizedMotion']
-        frame['normalized'] = receipt(sample)
+            fg = unique(events['StandaloneXeFGGuideAccepted'], **guide)
+            if not fg or not fg.get('InputMotion') or not transfer['Coverage12']:
+                continue
+            raster = fg.get('MotionWidth', 0), fg.get('MotionHeight', 0)
+            if not (0 < extent[0] < raster[0] and 0 < extent[1] < raster[1]):
+                continue
+            motion = fg['InputMotion']
+        frame['fg'] = fg
         for nr in events['StandaloneXeFGNrEvaluate']:
             if nr['Epoch'] != transfer['Epoch'] or nr['BoundMotion'] != motion or not nr['DX11Bridge']:
                 continue
@@ -106,9 +149,23 @@ def join_frame(folder, source, events):
             frame['nr'].append(dict(evaluate=nr, copy=copy,
                                     written=bool(nr['Accepted'] and copy and copy['Completed'] and copy['OutputReady']
                                                  and copy['PassMask'] & (1 << nr['Pass']))))
-        fg = frame['fg'] = unique(events['StandaloneXeFGGuideAccepted'], Epoch=transfer['Epoch'], InputMotion=motion,
-                                  GuideFence=transfer['Fence'], GuideFenceValue=transfer['FenceValue'])
-        region = tuple(sample[k] for k in ('Left', 'Top', 'Width', 'Height'))
+        if not frame['normalized']:
+            tagged = tagged_patch(events, fg)
+            if not tagged or tagged['InputMotion'] != motion:
+                continue
+            region = tuple(tagged[k] for k in PATCH)
+            if region[2:] != (64, 16) or any(region[i] < 0 or region[i] + region[i + 2] > raster[i] for i in (0, 1)):
+                continue
+            box, indices = scaled_source(region, raster, extent)
+            if any(box[i] < decoded_region[i] or box[i] + box[i + 2] > decoded_region[i] + decoded_region[i + 2]
+                   for i in (0, 1)):
+                continue
+            _, decoded_uv, mask, masks, counts = source_pixels(folder, raw, decoded, box, indices)
+            frame['scaled_ingress'] = dict(source_box=box, raster=raster, counts=counts,
+                                           unique_source_pixels=int(np.unique(indices).size))
+            read_tag(frame, tagged, fg, raster, counts, masks, decoded_uv, mask)
+            continue
+        region = tuple(sample[k] for k in PATCH)
         raster = (sample.get('RasterWidth'), sample.get('RasterHeight'))
         if raster == (None, None):
             raster = (3840, 2160)  # Original DEV fixed-view recordings.
@@ -145,41 +202,46 @@ def join_frame(folder, source, events):
                                   decoded_uv=decoded_uv[i].tolist(), normalized_uv=normalized[i].tolist())
         # A tagged target-resolution guide can be foreground dilated. Report
         # those differences separately from preservation at normalization.
-        if not fg:
-            continue
-        tagged = unique(events['StandaloneXeFGGuidePixels'], **{k: fg[k] for k in (
-            'Epoch', 'Context', 'PresentId', 'ColorVersion', 'GuideFence', 'GuideFenceValue')},
-            TagFence=fg['Fence'], TagFenceValue=fg['FenceValue'],
-            **{k: sample[k] for k in ('Left', 'Top', 'Width', 'Height')})
-        if not tagged or not 0 < tagged['TagFenceValue'] <= tagged['Completed'] < 2**64 - 1:
-            continue
-        fields = frame['tag_fields'] = {}
-        for kind in ('Motion', 'Depth'):
-            match = (all(fg[k] and tagged[k] == fg[k] for k in ('Input' + kind, 'Tagged' + kind))
-                     and (fg.get(kind + 'Width', raster[0]), fg.get(kind + 'Height', raster[1])) == raster)
-            fields[kind.lower()] = receipt(tagged) if match else None
-        if all(fields.values()):
-            frame['tag_sample'] = receipt(tagged)
-        payload = bytes.fromhex(tagged['Pixels'])
-        if len(payload) != 10 * n:
-            raise ValueError('Incorrect tagged patch size')
-        if fields['depth']:
-            depth = np.frombuffer(payload, '<f2', offset=8 * n)
-            finite = depth[np.isfinite(depth)]
-            frame['tagged_depth'] = dict(finite=len(finite), nonfinite=n - len(finite),
-                                         min=float(finite.min()) if len(finite) else None,
-                                         max=float(finite.max()) if len(finite) else None)
-        if not fields['motion']:
-            continue
-        ingress, sdk = np.frombuffer(payload, '<f2', count=4 * n).reshape(2, n, 2)
-        counts['changed_ingress'] = int(np.count_nonzero((ingress != normalized).any(axis=1)))
-        counts['tagged_nonfinite'] = int(np.count_nonzero(~np.isfinite(sdk).all(axis=1)))
-        counts['tagged_unchanged'] = {
-            k: int(np.count_nonzero(v & (sdk == normalized).all(axis=1))) for k, v in masks.items()}
-        for item in examples.values():
-            i = item['index']
-            item.update(ingress_uv=ingress[i].tolist(), tagged_uv=sdk[i].tolist())
+        tagged = tagged_patch(events, fg, sample)
+        if tagged:
+            read_tag(frame, tagged, fg, raster, counts, masks, normalized)
     return report
+
+
+def read_tag(frame, tagged, fg, raster, counts, masks, reference, mask=None):
+    n = len(reference)
+    fields = frame['tag_fields'] = {}
+    for kind in ('Motion', 'Depth'):
+        match = (all(fg[k] and tagged[k] == fg[k] for k in ('Input' + kind, 'Tagged' + kind))
+                 and (fg.get(kind + 'Width', raster[0]), fg.get(kind + 'Height', raster[1])) == raster)
+        fields[kind.lower()] = receipt(tagged) if match else None
+    if all(fields.values()):
+        frame['tag_sample'] = receipt(tagged)
+    payload = bytes.fromhex(tagged['Pixels'])
+    if len(payload) != 10 * n:
+        raise ValueError('Incorrect tagged patch size')
+    if fields['depth']:
+        depth = np.frombuffer(payload, '<f2', offset=8 * n)
+        finite = depth[np.isfinite(depth)]
+        frame['tagged_depth'] = dict(finite=len(finite), nonfinite=n - len(finite),
+                                     min=float(finite.min()) if len(finite) else None,
+                                     max=float(finite.max()) if len(finite) else None)
+    if not fields['motion']:
+        return
+    ingress, sdk = np.frombuffer(payload, '<f2', count=4 * n).reshape(2, n, 2)
+    changed = (ingress != reference).any(axis=1)
+    if mask is None:
+        counts['changed_ingress'] = int(np.count_nonzero(changed))
+    else:
+        counts['changed_supplied_at_ingress'] = int(np.count_nonzero((mask != 0) & changed))
+        counts['camera_nonzero'] = int(np.count_nonzero(masks['camera'] & (ingress != 0).any(axis=1)))
+        counts['nonfinite'] = int(np.count_nonzero(~np.isfinite(ingress).all(axis=1)))
+    counts['tagged_nonfinite'] = int(np.count_nonzero(~np.isfinite(sdk).all(axis=1)))
+    unchanged = (sdk == (ingress if mask is not None else reference)).all(axis=1)
+    counts['tagged_unchanged'] = {k: int(np.count_nonzero(v & unchanged)) for k, v in masks.items()}
+    for item in frame.get('examples', {}).values():
+        i = item['index']
+        item.update(ingress_uv=ingress[i].tolist(), tagged_uv=sdk[i].tolist())
 
 
 def index_events(rows, trace):

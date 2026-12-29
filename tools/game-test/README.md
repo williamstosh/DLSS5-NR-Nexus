@@ -570,6 +570,7 @@ $out = & $pythonPath -B $script prepare --mode dx11 --sparse-guides --shader 0x3
 查看 `scene-sparse-guides.json`。源帧的 [decoded](../scene-feed/README.md) 记录 t3 对应区域的 RG16F 运动和 R8 掩码，2 为游戏写入，1 为相机重投影，0 为未提供。原 RGBA16_UNORM 的 R=0 是空洞，RG=(32767,32767) 是已写零。整个裁切区的统计与 SDK 小块分开核对。DEV 以实际导引宽度的中心为横轴、实际高度的 2/3 为下沿取 64×16 像素（3840×2160 对应左上角 1888,1424），在实际队列围栏完成后读取导入运动、掩码、归一化结果及 XeSS-FG 标记。按 PID、帧号、资源及相应代次和围栏关联。场景输出代次与导引代次分别核对。以记录中的实际区域为准，标记深度的范围来自完成的 R16F 回读。
 
 - `sr` 为该 Pass 的真实 NGX 评估及 M/D 绑定，`consumers` 记录实际交付来源。`transfers[].nr` 区分模型接受与桥回写。`fg` 是 SDK 资源接受，`tag_sample` 是同一标记批次围栏完成后的像素。
+- 源运动分辨率低于输出时，`scaled_ingress` 按生产着色器的像素中心映射，将源运动及掩码与同一导引围栏对应的 XeSS-FG 入口回读比对。只有 NR 绑定同一运动资源时才关联其回写。`changed_supplied_at_ingress` 统计已覆盖位置出现差异的输出像素，`unique_source_pixels` 单列对应的源像素数。此时没有单独的导入及归一化回读，`normalized` 保持为空。
 - `counts` 分开记录已写零、相机补全和剩余空洞。`changed_import`、`changed_mask`、`changed_supplied` 分别统计导入、掩码及已覆盖像素在归一化时的变化。`examples` 保留实际坐标与向量。前景扩张可能改变 XeSS-FG 最终标记值，`tagged_unchanged` 按来源列出仍一致的像素。缺失项留空或给出原因，不能从计数推断物理送显、模型内部计算或主观质量。离线验证运行 [test_scene_sparse_guides.py](test_scene_sparse_guides.py)。
 
 用 `Client.scene_feed("read")` 查询场景数据识别和消费情况。以下计数跨多个基础帧累计，比较同一进程内两次读数的差，并核对输出代次、序列和 `recent`。

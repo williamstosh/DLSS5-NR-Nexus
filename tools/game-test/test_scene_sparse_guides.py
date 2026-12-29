@@ -87,6 +87,36 @@ class SparseGuides(unittest.TestCase):
         self.events['SceneSparsePixels'].append(sample)
         self.assertIsNone(self.join()['transfers'][0]['normalized'])
 
+    def test_scaled_ingress_joins_the_shared_guide_without_claiming_a_normalization_readback(self):
+        self.events['SceneSparsePixels'].clear()
+        fg = self.events['StandaloneXeFGGuideAccepted'][0]
+        fg.update(MotionWidth=7680, MotionHeight=4320, DepthWidth=7680, DepthHeight=4320)
+        tagged = self.events['StandaloneXeFGGuidePixels'][0]
+        tagged.update(Left=3760, Top=3024)
+        uv = np.fromfile(self.folder / 'm.bin', '<f2').reshape(16, 64, 2)
+        ingress = uv[:8, :32].repeat(2, axis=0).repeat(2, axis=1)
+        ingress[0, 0, 1] = .125  # Corrupt one of four explicit zeroes.
+        ingress[0, 7, 1] = -.25  # A filled hole, not a changed supplied vector.
+        tagged['Pixels'] = (ingress.tobytes() * 2 + bytes(2048)).hex()
+        frame, = self.join()['transfers']
+        self.assertIsNone(frame['normalized'])
+        self.assertTrue(frame['nr'][0]['written'])
+        self.assertTrue(frame['tag_sample'])
+        mapped = frame['scaled_ingress']
+        self.assertEqual(mapped['source_box'], (1880, 1512, 32, 8))
+        self.assertEqual(mapped['unique_source_pixels'], 256)
+        self.assertEqual(mapped['counts']['written_zero'], 4)
+        self.assertEqual(mapped['counts']['camera_nonzero'], 4)
+        self.assertEqual(mapped['counts']['changed_supplied_at_ingress'], 1)
+        self.assertNotIn('changed_import', mapped['counts'])
+        for name, key in [('StandaloneXeFGGuidePixels', 'Completed'), ('StandaloneXeFGGuideAccepted', 'GuideFenceValue'),
+                          ('StandaloneXeFGGuidePixels', 'InputMotion'), ('StandaloneXeFGGuidePixels', 'Left')]:
+            event = self.events[name][0]
+            prior = event[key]
+            event[key] = 0
+            self.assertNotIn('scaled_ingress', self.join()['transfers'][0])
+            event[key] = prior
+
     def test_partial_evidence_preserves_other_readers(self):
         self.events['SceneSparseSrEvaluate'][0]['Motion11'] = 255
         self.events['StandaloneXeFGNrCopy11'][0]['BridgeValue'] += 1
