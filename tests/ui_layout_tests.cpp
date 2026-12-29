@@ -455,9 +455,10 @@ int main() {
       fields.fg = "3x";
       fields.pcl = "—";
       ImGui::LogToBuffer();
-      const auto origin = ImGui::GetCursorPos();
       const float available = ImGui::GetContentRegionAvail().x;
-      ui::DrawOverviewMetrics(fields, available, 2, origin.x, available, origin.y);
+      ui::DrawOverviewMetrics(fields, available);
+      ui::SectionCaption("Core features", nullptr, false, true);
+      ui::OverviewWarningBadge(2);
       const std::string output = ImGui::GetCurrentContext()->LogBuffer.c_str();
       ImGui::LogFinish();
       check(output.find("Submitted FPS") != std::string::npos
@@ -466,7 +467,7 @@ int main() {
                 && output.find("Latency (PCL)") != std::string::npos
                 && output.find("—") != std::string::npos && output.find("Displayed output FPS") == std::string::npos,
             "Overview uses actual receipt source and multiplier, not base FPS or fabricated display FPS/PCL");
-      check(ImGui::GetItemID() == ImGui::GetID("###status_warnings"), "real warning is the separate action after monitor");
+      check(ImGui::GetItemID() == ImGui::GetID("###status_warnings"), "real compact warning is the separate heading action");
       const auto* window = ImGui::GetCurrentWindow();
       check(window->DC.CursorMaxPos.x <= window->WorkRect.Max.x + 1.f, "Overview metrics remain within available width");
     }

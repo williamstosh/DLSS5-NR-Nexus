@@ -46974,8 +46974,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         ImGui::SetCursorPos(ImVec2(top.x + profile_width + gap, top.y));
       }
       ImGui::BeginGroup();
-      const bool inspect_warnings = ui::DrawOverviewMetrics(snapshot.summary, metrics_width,
-          snapshot.warnings, split?top.x+profile_width+gap:top.x, metrics_width, profiles_end);
+      ui::DrawOverviewMetrics(snapshot.summary, metrics_width);
       ImGui::EndGroup();
       const float combined_end = (std::max)(profiles_end, ImGui::GetCursorPosY());
       if (split) {
@@ -46990,9 +46989,9 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       }
       ImGui::SetCursorPos(ImVec2(top.x, combined_end));
       ImGui::Dummy(ImVec2(0.f, 0.f));
-      if (inspect_warnings) ui_open_diagnostics=true;
       ui::SectionGap();
       ui::SectionCaption("Core features", nullptr, false, true);
+      if (ui::OverviewWarningBadge(snapshot.warnings)) ui_open_diagnostics=true;
       char nr_title[256];
       ui::FormatCardTitle(nr_title, sizeof(nr_title), card);
       ui::OverviewFeature nr{.icon = ui::MenuGlyph::NEURAL_RENDERING, .detail = nr_title, .tone = card.tone};

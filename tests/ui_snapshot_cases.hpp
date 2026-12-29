@@ -2909,8 +2909,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto monitor_before=runtime::monitor_requested.load();
       const auto monitor_action=find("status_details");
       const auto warning_action=find("status_warnings");
-      check(warning_action.rect.Min.y>=monitor_action.rect.Max.y&&warning_action.id!=monitor_action.id,
-            "real warning has a separate compact action after monitor");
+      const auto features_title=metric(ui::Tr("Core features"));
+      check(warning_action.rect.Min.y>=monitor_action.rect.Max.y&&warning_action.id!=monitor_action.id &&
+              warning_action.rect.Min.x>=features_title.Max.x &&
+              warning_action.rect.Min.y<features_title.Max.y &&
+              features_title.Min.y<warning_action.rect.Max.y &&
+              warning_action.rect.Max.x<=menu_settings_window()->InnerClipRect.Max.x,
+            "compact actual warning shares the Core features title row, separate from the monitor");
       click(warning_action);frame();frame();
       check(runtime::ui_menu_page==static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS)
                 &&runtime::monitor_requested.load()==monitor_before,

@@ -682,32 +682,60 @@ inline std::string SummaryWarningsLabel(unsigned warnings) {
   std::snprintf(label,sizeof(label),Tr(text::kStatusDetails),warnings);
   return label;
 }
-inline ImVec2 SummaryWarningButtonSize(unsigned warnings,float maximum) {
-  const auto label=SummaryWarningsLabel(warnings);
+// Draw immediately after the existing section caption. Only a real warning
+// owns this one focusable control; the localized detail is still its tooltip.
+inline bool OverviewWarningBadge(unsigned warnings) {
+  if (!warnings) return false;
+  const auto title_lo=ImGui::GetItemRectMin();
+  const auto title_hi=ImGui::GetItemRectMax();
+  const auto following=ImGui::GetCursorScreenPos();
+  const float available=ImGui::GetContentRegionAvail().x;
   const auto padding=ImGui::GetStyle().FramePadding;
-  const float width=(std::min)(maximum,ImGui::CalcTextSize(label.c_str()).x+padding.x*2.f);
-  const float wrap=(std::max)(1.f,width-padding.x*2.f);
-  return ImVec2(width,ImGui::CalcTextSize(label.c_str(),nullptr,false,wrap).y+padding.y*2.f);
-}
-inline bool SummaryWarningButton(unsigned warnings,ImVec2 size) {
-  const auto label=SummaryWarningsLabel(warnings);
-  const auto padding=ImGui::GetStyle().FramePadding;
-  const float wrap=(std::max)(1.f,size.x-padding.x*2.f);
-  const auto text_size=ImGui::CalcTextSize(label.c_str(),nullptr,false,wrap);
+  const float gap=ImGui::GetStyle().ItemSpacing.x;
+  const auto count=std::to_string(warnings);
+  const auto number=ImGui::CalcTextSize(count.c_str());
+  const float diameter=ImGui::GetFontSize()*1.05f;
+  const float inner_gap=ImGui::GetStyle().ItemInnerSpacing.x;
+  const ImVec2 size(diameter+inner_gap+number.x+2.f*padding.x,
+                    (std::max)(diameter,number.y)+2.f*padding.y);
+  const float x=(std::max)(following.x,following.x+available-size.x-gap*.5f);
+  if (x>=title_hi.x+gap) {
+    ImGui::SameLine();
+    ImGui::SetCursorScreenPos(ImVec2(x,(title_lo.y+title_hi.y-size.y)*.5f));
+  } else {
+    ImGui::SetCursorScreenPos(ImVec2(x,following.y));
+  }
+  StyleScope badge;
+  badge.Color(ImGuiCol_Button,ImVec4(0.f,0.f,0.f,0.f)).Var(ImGuiStyleVar_FrameBorderSize,0.f);
   const bool clicked=ImGui::Button("###status_warnings",size);
   controller::Track("status_warnings");
-  const auto pos=ImGui::GetItemRectMin();
-  ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(),ImGui::GetFontSize(),
-      ImVec2(pos.x+(size.x-text_size.x)*.5f,pos.y+padding.y),
-      ToU32(CurrentTheme().warn),label.c_str(),nullptr,wrap);
+  const auto lo=ImGui::GetItemRectMin();
+  const auto hi=ImGui::GetItemRectMax();
+  if(ImGui::IsItemVisible()){
+    auto* draw=ImGui::GetWindowDrawList();
+    const auto ink=ToU32(CurrentTheme().warn);
+    const float radius=diameter*.44f;
+    const ImVec2 center(lo.x+padding.x+diameter*.5f,(lo.y+hi.y)*.5f);
+    const float stroke=(std::max)(1.f,diameter*.065f);
+    draw->AddCircle(center,radius,ink,20,stroke);
+    draw->AddLine(ImVec2(center.x,center.y-radius*.55f),
+                  ImVec2(center.x,center.y+radius*.08f),ink,stroke);
+    draw->AddCircleFilled(ImVec2(center.x,center.y+radius*.47f),stroke*.57f,ink,8);
+    draw->AddText(ImGui::GetFont(),ImGui::GetFontSize(),
+        ImVec2(lo.x+padding.x+diameter+inner_gap,(lo.y+hi.y-number.y)*.5f),
+        ink,count.c_str());
+  }
+  const auto detail=SummaryWarningsLabel(warnings);
+  ItemTooltip("%s",detail.c_str());
+  const auto after=ImGui::GetCursorScreenPos();
+  ImGui::SetCursorScreenPos(ImVec2(following.x,(std::max)(following.y,after.y)));
   return clicked;
 }
 
 // Overview uses the same authoritative metric strings as the runtime monitor.
 // The headline retains its real rate basis (game, submitted, OS or displayed),
 // and unavailable readings never become a synthetic zero.
-inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
-                                unsigned warnings, float action_x, float action_width, float action_y) {
+inline void DrawOverviewMetrics(const StatusSummaryFields& fields, float width) {
   const ImVec2 origin = ImGui::GetCursorPos();
   const ImVec2 screen = ImGui::GetCursorScreenPos();
   const float font = BodyFontSize();
@@ -835,14 +863,6 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
   const float y = origin.y + ((3 + columns - 1) / columns) * row_pitch;
   ImGui::SetCursorPos(ImVec2(origin.x, y));
   ImGui::Dummy(ImVec2(width, 0.f));
-  if (warnings) {
-    // Keep the real warning separate from the monitor shortcut.
-    const auto warning_size = SummaryWarningButtonSize(warnings, action_width);
-    ImGui::SetCursorPos(ImVec2(action_x+action_width-warning_size.x,
-                              (std::max)(action_y, ImGui::GetCursorPosY())));
-    return SummaryWarningButton(warnings, warning_size);
-  }
-  return false;
 }
 
 // Only the compact child participates in settings layout. The caller opens
