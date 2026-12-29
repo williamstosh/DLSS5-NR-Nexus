@@ -48378,14 +48378,6 @@ inline void OnUpdatePresent(reshade::api::effect_runtime* runtime) {
     if (!live_effect_runtimes.empty() && runtime != live_effect_runtimes.front()) return;
   }
   scene_feed::motion_config.Commit();
-  if (bridge::IsCarrierProcess()) {
-    static std::atomic<bool> editing{false};
-    const auto source = bridge::ReadSourceIdentity();
-    if (source && source->output_window == reinterpret_cast<uintptr_t>(runtime->get_hwnd())
-        && editing.exchange(source->editing != 0) != (source->editing != 0)) {
-      runtime->open_overlay(source->editing != 0, reshade::api::input_source::none);
-    }
-  }
   // Runtime callbacks can overlap; a newer snapshot must not be saved before an older one.
   const std::unique_lock lock(update_config_mutex);
   {
