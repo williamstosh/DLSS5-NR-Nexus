@@ -46886,13 +46886,28 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       const auto menu_shortcut=window_hint?BothShortcuts(ui::controller::ShortcutAction::MENU):ShortcutPresentation{};
       const auto menu_hint=window_hint?MenuOpenHintText(menu_shortcut):std::string{};
       const auto shortcut=BothShortcuts(ui::controller::ShortcutAction::MONITOR);
-      const auto draw_hints=[&] {
+      const auto draw_hints=[&](bool inline_heading) {
         if(window_hint) {
+          const auto hint_start=ImGui::GetCursorScreenPos();
           ImGui::BeginGroup();
           DrawMenuOpenHint(menu_hint,menu_shortcut.Glyph());
           ImGui::EndGroup();
+          if(inline_heading) {
+            // The enclosing heading's larger line height is inherited by
+            // ImGui's group bounds even when every hint fragment fits.
+            // The measured heading row already reserves both texts.
+            ui::StyleScope size;
+            size.FontSize(ui::SmallFontSize()).Color(ImGuiCol_Text,ui::CurrentTheme().text_secondary);
+            const float gap=ImGui::GetStyle().ItemSpacing.x;
+            const float separator_x=hint_start.x+MenuOpenHintWidth(menu_hint,menu_shortcut.Glyph())+gap;
+            ImGui::SameLine();
+            ImGui::SetCursorScreenPos(ImVec2(separator_x,hint_start.y));
+            ImGui::TextUnformatted("·");
+            ImGui::SameLine();
+            ImGui::SetCursorScreenPos(ImVec2(separator_x+ImGui::CalcTextSize("·").x+gap,hint_start.y));
+          }
         }
-        if(ui::DrawOverviewMonitorLink(snapshot.summary,shortcut.key,shortcut.Glyph(),window_hint))
+        if(ui::DrawOverviewMonitorLink(snapshot.summary,shortcut.key,shortcut.Glyph(),window_hint&&!inline_heading))
           ToggleMonitor();
       };
       ui::SectionCaption("Overview",nullptr,false,true);
@@ -46917,7 +46932,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         ImGui::SameLine();
         ImGui::SetCursorScreenPos(ImVec2(right-hints_width-2.f,
             title_lo.y+(std::max)(0.f,(title_hi.y-title_lo.y-hint_height)*.5f)));
-        draw_hints();
+        draw_hints(true);
         const auto after=ImGui::GetCursorScreenPos();
         ImGui::SetCursorScreenPos(ImVec2(title_next.x,(std::max)(title_next.y,after.y)));
       }
@@ -46935,7 +46950,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           ui::SectionGap();
         }
       }
-      if(!inline_hints)draw_hints();
+      if(!inline_hints)draw_hints(false);
       const float available = ImGui::GetContentRegionAvail().x;
       const float gap = ImGui::GetStyle().ItemSpacing.x * 2.f;
       const float profile_min=profile_ui::QuickMinimumWidth();
