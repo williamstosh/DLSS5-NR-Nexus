@@ -259,6 +259,33 @@ int main() try {
   }
   std::puts("MOCK motion.decode late-load, keyed layouts, invalid recipe, learning, correction and promotion passed");
 
+  {
+    constexpr feed::MotionProfile unity{.family = feed::motion_policy::Family::eUnityBuiltIn, .valid = true};
+    constexpr feed::ReadingLayout unbound{.route = Route::DX11, .upside_down = true};
+    Reset(db::State::CONFIRMED);
+    cache = {};
+    Check(!select(401, unbound).audit.Hinted() && !store.lookups, "unknown engine has no family lookup");
+    for (UINT n = 402; n < 450; ++n) {
+      const auto& item = cache.Select(n, 19, 0, WIDTH, HEIGHT, FORMAT, FORMAT, unbound, unity);
+      Check(item.Learning() && !item.learned.Direct() && !item.audit.FlipKnown()
+                && item.audit.Measured() == feed::TurnedReading(1, item.count, item.readings, true),
+            "late family override is a screen-relative hint even with confirmed metadata");
+    }
+    Check(store.lookups == 1 && store.last.layout == 0x004d464753454505ull && store.last.api == db::Api::DX11
+              && !store.proofs && !store.conflicts && !store.bad, "one family lookup without self-proof");
+    auto& exact = cache.Select(450, 20, 0, WIDTH, HEIGHT, FORMAT, FORMAT, FOREST, unity);
+    Check(exact.learned.Direct() && store.lookups == 2 && store.last.layout == SCREEN, "producer wins over family");
+    Check(store.reading.recipe.Set("unsupported"), "unknown family reading");
+    const auto& fallback = cache.Select(451, 21, 0, WIDTH, HEIGHT, FORMAT, FORMAT, unbound, unity);
+    policy::Hypothesis usual;
+    Check(feed::motion_policy::UsualReading(unity.family, FORMAT, usual) && fallback.audit.Hinted()
+              && fallback.audit.Measured() == feed::TurnedReading(
+                  feed::motion_policy::IndexOf(fallback.readings, fallback.count, usual), fallback.count, fallback.readings, true),
+          "incompatible prior retains the existing engine default");
+    cache = {};
+  }
+  std::puts("MOCK motion-family override, late selection and producer priority passed");
+
   constexpr auto PACKED = DXGI_FORMAT_R16G16B16A16_SNORM;
   const auto yz = feed::ParseMotionEncoding("srv.yz.ndc+-.current", true);
   const auto xy = feed::ParseMotionEncoding("srv.xy.ndc+-.current", true);

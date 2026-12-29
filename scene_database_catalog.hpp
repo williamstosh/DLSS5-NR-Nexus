@@ -332,12 +332,18 @@ class Catalog {
       const auto target = Fold(rule.at("engine").get<std::string>());
       const auto& match = rule.at("match");
       const bool shader = match.contains("scope") && match.at("scope") == "shader";
-      if (generic && !shader && !engine.empty() && target != Fold(engine)) continue;
-      auto& destination = generic && !shader && engine.empty() ? by_engine_[target] : entries;
+      // A motion-family query already addresses the observed engine family
+      // and view format. A second check against a marketing name would lose
+      // the hint on unlisted games and on Bridge/Carrier source engines.
+      const bool family = match.contains("scope") && match.at("scope") == "motion-family";
+      const bool by_name = generic && !shader && !family;
+      if (by_name && !engine.empty() && target != Fold(engine)) continue;
+      auto& destination = by_name && engine.empty() ? by_engine_[target] : entries;
       for (const auto& row : rule.at("fields")) {
         auto key = ReadKey(rule, row);
-        if (shader) {
-          if (!key.method.starts_with("shader.")) continue;
+        if (shader || family) {
+          if (shader && !key.method.starts_with("shader.")) continue;
+          if (family && key.method != "motion.decode") continue;
           if (route != Route::PROCESS && route != key.route) {
             if (!match.contains("routes")) continue;
             const auto& routes = match.at("routes");
@@ -359,6 +365,15 @@ class Catalog {
             prior.zh = setting.at("zh").get<std::string>();
             break;
           }
+        }
+        if (family && match.contains("apis") && match.at("apis").is_array()) {
+          for (const auto& name : match.at("apis")) {
+            const auto api = std::find(API_NAMES.begin() + 1, API_NAMES.end(), name);
+            if (api == API_NAMES.end()) continue;
+            key.api = static_cast<Api>(api - API_NAMES.begin());
+            destination[key].shared[recipe].Combine(prior);
+          }
+          continue;
         }
         destination[key].shared[recipe].Combine(prior);
         if (shader && key.api == Api::DX11 && SharedDxbc(match)) {

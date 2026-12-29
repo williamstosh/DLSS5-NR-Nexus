@@ -91,13 +91,24 @@ struct MotionProfile {
   }
 
   void Hint(family_policy::Audit* audit, DXGI_FORMAT format, uint32_t count,
-            const family_policy::Hypothesis* readings, bool upside_down = false) const noexcept {
+            const family_policy::Hypothesis* readings, bool upside_down = false, database::Key producer = {}) const noexcept {
     family_policy::Hypothesis usual;
     if (!count || readings[0].declared || !motion_policy::UsualReading(family, format, usual)) return;
-    const auto index = motion_policy::IndexOf(readings, count, usual);
-    if (index < count) {
-      audit->Hint(TurnedReading(index, count, readings, upside_down));
+    auto index = motion_policy::IndexOf(readings, count, usual);
+    if (index >= count) return;
+    if (producer.method && producer.format == static_cast<uint32_t>(format) && !encoding.yz) {
+      // The Bridge family ID is stable. A zero route nibble keeps these
+      // suggestions separate from every real producer's ReadingSignature.
+      producer.layout = 0x004d464753454500ull | static_cast<uint32_t>(family);
+      const auto hint = database::Lookup(producer);
+      if (hint.Known() && !hint.recipe.count && !hint.recipe.value[sizeof(hint.recipe.value) - 1]) {
+        if (const int match = ReadingIndex(hint.recipe.value, count, readings); match >= 0) {
+          index = static_cast<uint32_t>(match);
+        }
+      }
     }
+    // Even a verified reading for this family must win on the current pass.
+    audit->Hint(TurnedReading(index, count, readings, upside_down));
   }
 
   family_policy::Decode Decode(const family_policy::Hypothesis& reading, uint32_t width, uint32_t height) const noexcept {
@@ -178,7 +189,7 @@ class LearnedMotion {
   }
 #endif
   bool Direct() const noexcept { return direct_; }
-  uint64_t RuleLayout() const noexcept { return rule_.layout; }
+  const database::Key& Rule() const noexcept { return rule_; }
   bool Matches(const database::Key& key) const noexcept {
     return rule_.layout == key.layout && rule_.format == key.format && rule_.route == key.route && rule_.api == key.api;
   }
@@ -265,7 +276,7 @@ class LearnedMotion {
       }
     }
     if (Lookup(audit, count, readings, true)) return;
-    profile.Start(audit, format, count, readings, upside_down_);
+    audit.Start(count, readings);
     if (!count || readings[0].declared) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
     started_ = temporal_backend::xefg_stage_timing::Qpc();
@@ -275,6 +286,8 @@ class LearnedMotion {
     if (local < count || learned >= 0) {
       const auto screen = local < count ? local : static_cast<uint32_t>(learned);
       audit.Hint(TurnedReading(screen, count, readings, upside_down_));
+    } else {
+      profile.Hint(&audit, format, count, readings, upside_down_, rule_);
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     expected_ = audit.Measured();
@@ -419,7 +432,7 @@ class MotionAudits {
       // One texture may alternate between two pass shapes. Reuse both
       // audits without carrying a confirmed decoder to the other pass.
       if (one.ticket && one.image.key == key && one.partner == partner && one.encoding == profile.encoding
-          && (!database_ready || !one.count || one.learned.RuleLayout() == rule_layout)) {
+          && (!database_ready || !one.count || one.learned.Rule().layout == rule_layout)) {
         index = i;
         break;
       }
@@ -432,7 +445,7 @@ class MotionAudits {
                       && was.width == width && was.height == height
                       && was.format == view && was.own == image.own
                       && family_policy::LayoutMemory::Follows(true, was.layout, image.layout)
-                      && (database_ready ? !item.count || item.learned.RuleLayout() == rule_layout
+                      && (database_ready ? !item.count || item.learned.Rule().layout == rule_layout
                                          : profile.encoding.Direct() || !item.learned.Direct());
     if (!same) {
       item = {};
@@ -454,7 +467,7 @@ class MotionAudits {
       if (profile.family != motion_policy::Family::eNone && !item.audit.Hinted()
           && item.audit.State() == family_policy::AuditState::eLearning) {
         // Engine evidence can arrive after the first scene.
-        profile.Hint(&item.audit, format, item.count, item.readings, layout.upside_down);
+        profile.Hint(&item.audit, format, item.count, item.readings, layout.upside_down, item.learned.Rule());
       }
     }
     // Promotion takes effect on the frame that actually binds the winner.
