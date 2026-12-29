@@ -228,7 +228,7 @@ The v2.3.0 modern layout has **Quality**, **Multi-Pass**, **Frame generation**, 
 <a id="en-game-preset"></a>
 #### Choose one pipeline profile
 
-**Development build after v2.3.0.** Open **Quality → Pipeline profiles**. Start with **Balanced**, or choose Lite to reduce NR work. A compatible empty installation starts with Balanced. Upgrading keeps existing settings, including effects you turned off.
+**Development build after v2.3.0.** Open **Overview → Pipeline profiles**, or switch using the current profile in the upper-right corner of any modern page. Start with **Balanced**, or choose Lite to reduce NR work. A compatible empty installation starts with Balanced. Upgrading keeps existing settings, including effects you turned off.
 
 | Profile | NR passes and working scale | DLSS SR suggestion | If you select VFG |
 | --- | --- | --- | --- |
@@ -1472,7 +1472,7 @@ v2.3.0 现代布局有**画质、叠层、补帧、诊断、高级**五个页签
 <a id="zh-game-preset"></a>
 #### 选择一套全链路方案
 
-**开发中，尚未随 v2.3.0 发布。** 打开**画质 → 全链路方案**。建议先试**均衡**，想降低 NR 开销时选**轻量**。兼容的新安装在没有现有设置时采用均衡。升级保留已有设置，也保留玩家关闭的功能。
+**开发中，尚未随 v2.3.0 发布。** 打开**概览 → 全链路方案**，也可点击任一现代页面右上角的当前方案直接切换。建议先试**均衡**，想降低 NR 开销时选**轻量**。兼容的新安装在没有现有设置时采用均衡。升级保留已有设置，也保留玩家关闭的功能。
 
 | 方案 | NR 层次与工作比例 | DLSS 超分建议 | 手选 VFG 时的模型 |
 | --- | --- | --- | --- |

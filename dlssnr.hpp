@@ -46406,12 +46406,9 @@ inline void DrawRuntimeStatus(const ui::StatusCard& card, bool overview = false)
   }
 }
 
-inline void DrawMenuOpenHint() {
-  const auto bindings = BothShortcuts(ui::controller::ShortcutAction::MENU);
+inline std::string MenuOpenHintText(const ShortcutPresentation& bindings) {
   const auto& key = bindings.key;
   const auto chord = bindings.Glyph();
-  ui::StyleScope guidance;
-  guidance.FontSize(ui::SmallFontSize()).Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
   char message[512]{};
   if (!key.empty() && chord) {
     std::snprintf(message, sizeof(message), ui::Tr("Press %s or %s to open the Nexus window."),
@@ -46422,7 +46419,31 @@ inline void DrawMenuOpenHint() {
   } else {
     std::snprintf(message, sizeof(message), "%s", ui::Tr("Set a shortcut in General to open the Nexus window."));
   }
-  ui::DrawShortcutSentence(message, chord);
+  return message;
+}
+
+inline void DrawMenuOpenHint(const std::string& message,ui::controller::ChordGlyph chord) {
+  ui::StyleScope guidance;
+  guidance.FontSize(ui::SmallFontSize()).Color(ImGuiCol_Text,ui::CurrentTheme().text_secondary);
+  ui::DrawShortcutSentence(message,chord);
+}
+inline void DrawMenuOpenHint() {
+  const auto bindings=BothShortcuts(ui::controller::ShortcutAction::MENU);
+  DrawMenuOpenHint(MenuOpenHintText(bindings),bindings.Glyph());
+}
+
+inline float MenuOpenHintWidth(std::string_view message,ui::controller::ChordGlyph chord) {
+  ui::StyleScope size;
+  size.FontSize(ui::SmallFontSize());
+  const auto marker=message.find(ui::kShortcutGlyphMarker);
+  const auto width=[](std::string_view text){
+    return text.empty()?0.f:ImGui::CalcTextSize(text.data(),text.data()+text.size()).x;
+  };
+  if(!chord || marker==std::string_view::npos)return width(message);
+  const auto prefix=message.substr(0,marker),suffix=message.substr(marker+1);
+  const auto gap=ImGui::GetStyle().ItemSpacing.x;
+  return width(prefix)+width(suffix)+ui::controller::ChordGlyphWidth(chord.buttons,ImGui::GetFontSize()*1.05f)
+      +(prefix.empty()?0.f:gap)+(suffix.empty()?0.f:gap);
 }
 
 inline bool DrawWelcomeCard() {
@@ -46839,7 +46860,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
     menu_host.transfer = false;
     if (!restore_scroll && !jump_to_diagnostics) ui::controller::Scroll();
     bool reset = false;
-    if (ui_menu_page != static_cast<int>(PanelPage::DIAGNOSTICS)) {
+    if (ui_menu_page != static_cast<int>(PanelPage::DIAGNOSTICS)
+        && ui_menu_page != static_cast<int>(PanelPage::OVERVIEW)) {
       ui::SectionCaption(ui::menu_navigation::kPageNames[
           ui::menu_navigation::PagePosition(static_cast<PanelPage>(ui_menu_page))], nullptr, false, true);
     }
@@ -46856,6 +46878,46 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         }
       }
       const bool show_welcome = !ui_welcomed.load() || ui_revisit_welcome;
+      const bool window_hint = !show_welcome &&
+          menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load();
+      const auto menu_shortcut=window_hint?BothShortcuts(ui::controller::ShortcutAction::MENU):ShortcutPresentation{};
+      const auto menu_hint=window_hint?MenuOpenHintText(menu_shortcut):std::string{};
+      const auto shortcut=BothShortcuts(ui::controller::ShortcutAction::MONITOR);
+      const auto draw_hints=[&] {
+        if(window_hint) {
+          ImGui::BeginGroup();
+          DrawMenuOpenHint(menu_hint,menu_shortcut.Glyph());
+          ImGui::EndGroup();
+        }
+        if(ui::DrawOverviewMonitorLink(snapshot.summary,shortcut.key,shortcut.Glyph(),window_hint))
+          ToggleMonitor();
+      };
+      ui::SectionCaption("Overview",nullptr,false,true);
+      const auto title_lo=ImGui::GetItemRectMin(),title_hi=ImGui::GetItemRectMax();
+      const auto title_next=ImGui::GetCursorScreenPos();
+      const float right=title_next.x+ImGui::GetContentRegionAvail().x;
+      const float gap_hint=ImGui::GetStyle().ItemSpacing.x;
+      float hints_width=ui::OverviewMonitorLinkWidth(shortcut.key,shortcut.Glyph());
+      float hint_height=0.f;
+      {
+        ui::StyleScope size;
+        size.FontSize(ui::SmallFontSize());
+        hint_height=ImGui::GetTextLineHeight()*1.05f;
+        if(window_hint)hints_width+=MenuOpenHintWidth(menu_hint,menu_shortcut.Glyph())
+            +ImGui::CalcTextSize("·").x+gap_hint*2.f;
+      }
+      // Keep the welcome card's already approved instructional order. Ordinary
+      // Overview has a single title/shortcut row when the actual localized text
+      // and both active key legends fit, with the original flow as fallback.
+      const bool inline_hints=!show_welcome && right-hints_width-2.f>=title_hi.x+gap_hint;
+      if(inline_hints) {
+        ImGui::SameLine();
+        ImGui::SetCursorScreenPos(ImVec2(right-hints_width-2.f,
+            title_lo.y+(std::max)(0.f,(title_hi.y-title_lo.y-hint_height)*.5f)));
+        draw_hints();
+        const auto after=ImGui::GetCursorScreenPos();
+        ImGui::SetCursorScreenPos(ImVec2(title_next.x,(std::max)(title_next.y,after.y)));
+      }
       if (show_welcome) {
         if (DrawWelcomeCard()) {
           // The welcome card disappears on the next frame: return to the
@@ -46870,17 +46932,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           ui::SectionGap();
         }
       }
-      const bool window_hint = !show_welcome &&
-          menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load();
-      if (window_hint) {
-        ImGui::BeginGroup();
-        DrawMenuOpenHint();
-        ImGui::EndGroup();
-      }
-      const auto shortcut = BothShortcuts(ui::controller::ShortcutAction::MONITOR);
-      if (ui::DrawOverviewMonitorLink(snapshot.summary, shortcut.key, shortcut.Glyph(), window_hint)) {
-        ToggleMonitor();
-      }
+      if(!inline_hints)draw_hints();
       const float available = ImGui::GetContentRegionAvail().x;
       const float gap = ImGui::GetStyle().ItemSpacing.x * 2.f;
       const float profile_min=profile_ui::QuickMinimumWidth();

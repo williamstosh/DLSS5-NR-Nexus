@@ -2734,6 +2734,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           });
           check(opening!=rendered_text.end()&&std::abs(opening->rect.Min.y-monitor.rect.Min.y)<=3.f,
                 "the two actual shortcut hints share one row when both fit the embedded host");
+          const auto title=std::ranges::find_if(rendered_text,[&](const auto& text) {
+            return text.window==menu_settings_window()&&text.text==ui::Tr("Overview");
+          });
+          check(title!=rendered_text.end() && title->rect.Max.x<opening->rect.Min.x &&
+                title->rect.Min.y<monitor.rect.Max.y && monitor.rect.Min.y<title->rect.Max.y,
+              "the actual wide Overview places its title left and both shortcut guides on the same right-aligned row");
         }
         if(expected.chord){
           check(monitor.label.starts_with(caption+(expected.key.empty()?" · ":" / ")),

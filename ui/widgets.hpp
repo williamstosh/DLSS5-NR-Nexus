@@ -1116,6 +1116,20 @@ inline void SameLineIfFits(float width) {
 
 // One plain text link alongside the opening instructions. Native focus and
 // activation remain on the link; controller glyphs are only its legend.
+// Measure the same plain link and optional controller glyph legend at their
+// real drawing font, so a wide Overview may align both shortcuts to its title.
+inline float OverviewMonitorLinkWidth(const std::string& key, controller::ChordGlyph glyph) {
+  StyleScope hint;
+  hint.FontSize(SmallFontSize());
+  std::string caption=std::string(Tr("Monitor"))+(key.empty()?"":" · "+key);
+  if(!glyph)return ImGui::CalcTextSize(caption.c_str()).x;
+  caption+=(key.empty()?" · ":" / ");
+  const float space=ImGui::CalcTextSize(" ").x;
+  const auto icon=controller::ChordGlyphWidth(glyph.buttons,ImGui::GetFontSize()*.96f);
+  caption.append(static_cast<size_t>(std::ceil(icon/(std::max)(1.f,space))),' ');
+  return ImGui::CalcTextSize(caption.c_str()).x;
+}
+
 inline bool DrawOverviewMonitorLink(const StatusSummaryFields& fields, const std::string& key,
                                     controller::ChordGlyph glyph, bool follows_window_hint) {
   StyleScope hint;
