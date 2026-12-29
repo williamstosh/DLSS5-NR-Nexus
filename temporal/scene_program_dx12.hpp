@@ -62,6 +62,8 @@ struct Targets {
       }
       return;
     }
+    // Keep both learning and confirmed locations. Only a confirmed role
+    // can reserve this texture or exclude it from another candidate set.
     if (program->Get(Field::COLOR).Srv(slot, format)) color = index;
     if (program->Get(Field::DEPTH).Srv(slot, format)) depth = index;
     if (program->Get(Field::MOTION).Srv(slot, format)) motion = index;

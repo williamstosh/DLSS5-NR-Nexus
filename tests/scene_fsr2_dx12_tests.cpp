@@ -503,6 +503,71 @@ void CheckTemporalPath() {
   Check(!run(12, false, true, true, true), "reallocated feedback reused its previous address");
 }
 
+void CheckLearningInputs() {
+  namespace taa = renodx::addons::dlss5::scene_feed::taa_dx12;
+  Recording images;
+  images.depth.depth_target = true;
+  auto hint = std::make_shared<db::program::Bindings>();
+  hint->pass = "taa";
+  hint->layout = 72;
+  const auto learned = [](uint32_t slot, const char* value = "srv") {
+    return db::program::Binding{.state = db::State::LEARNING, .slot = slot, .method = "shader.srv", .value = value};
+  };
+  hint->Get(Field::COLOR) = learned(1);    // This register actually carries motion.
+  hint->Get(Field::HISTORY) = learned(2);  // The actual DSV.
+  hint->Get(Field::DEPTH) = learned(3);    // An unrelated floating-point image.
+  hint->Get(Field::MOTION) = learned(4, "srv.xy.ndc+-.current");
+  taa::DisplayPath path;
+  unsigned frame = 0;
+  bool two_depths = false;
+  const auto observe = [&](DXGI_FORMAT format, bool drawn) {
+    taa::Batch list;
+    auto old = images.history, next = images.output;
+    old.resource = images.Id(8 + (frame & 1));
+    next.resource = images.Id(8 + (++frame & 1));
+    Binding scalar{images.Id(10), images.color.width, images.color.height, DXGI_FORMAT_R32_FLOAT};
+    scalar.depth_target = two_depths;
+    const Binding vector{images.Id(11), images.color.width, images.color.height, format};
+    const std::array inputs{images.color, images.vectors, images.depth, scalar, vector, old};
+    shader12::Targets slots{.program = hint};
+    if (two_depths) list.Write(taa::Identity(scalar.resource));
+    for (uint32_t i = 0; i < inputs.size(); ++i) {
+      slots.View(i, i, inputs[i].format, false);
+      if (i < 3 || (i == 3 && !two_depths) || (i == 4 && drawn)) list.Write(taa::Identity(inputs[i].resource));
+    }
+    auto found = path.Observe(list, 452, {inputs, {&next, 1}, 320, 180, 1, {8, 8, 1}, false, &slots});
+    path.Submit(list);
+    path.Finish(taa::Identity(next.resource));
+    return found;
+  };
+  const auto identify = [&](uint64_t generation, DXGI_FORMAT format, bool drawn) {
+    path.Begin(generation);
+    for (unsigned i = 0; i < 4; ++i) observe(format, drawn);
+    return observe(format, drawn);
+  };
+  auto result = identify(1, DXGI_FORMAT_R16G16_SNORM, true);
+  Check(result && result->motion.resource == images.vectors.resource && result->depth.resource == images.depth.resource
+            && result->color.resource == images.color.resource,
+        "learning registers suppressed the actual depth, scene or higher-ranked velocity");
+  result = identify(2, images.vectors.format, false);
+  Check(result && result->motion.resource == images.vectors.resource,
+        "a learning hint selected an unwritten texture");
+  result = observe(images.vectors.format, true);
+  Check(result && result->motion.resource == images.vectors.resource,
+        "a learning hint displaced the established display path");
+  result = identify(3, images.vectors.format, true);
+  Check(result && result->motion.resource == images.Id(11) && !result->motion_encoding.Direct(),
+        "equally ranked current candidates should prefer a hint without asserting its encoding");
+  two_depths = true;
+  result = observe(images.vectors.format, true);
+  Check(result && result->depth.resource == images.depth.resource, "a hint displaced the established depth view");
+  hint->Get(Field::MOTION) = learned(4, "srv.yz.ndc+-.current");
+  images.vectors.format = DXGI_FORMAT_R16G16B16A16_SNORM;
+  result = identify(4, images.vectors.format, true);
+  Check(result && result->depth.resource == images.Id(10) && result->motion.resource == images.Id(11)
+            && !result->motion_encoding.ShaderFlags(), "learning can prioritize comparable images but cannot set channel flags");
+}
+
 void CheckUavRelations() {
   namespace taa = renodx::addons::dlss5::scene_feed::taa_dx12;
   const auto srv = [](uint32_t slot) {
@@ -1046,6 +1111,7 @@ void CheckSubmittedReceipt() {
 int main() try {
   CheckRecognition();
   CheckTemporalPath();
+  CheckLearningInputs();
   CheckProgramBindings();
   CheckUavRelations();
   renodx::addons::dlss5::scene_feed::taa_dx12::camera_test::CheckProgramCamera();

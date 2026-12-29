@@ -254,16 +254,23 @@ class DisplayPath {
     const auto bound = [&](uint32_t i) {
       return i < rc && pass.reads[i].resource && pass.reads[i].whole && !pass.reads[i].simultaneous;
     };
-    uint32_t m = rc, d = rc, rank = 0;
+    uint32_t m = rc, d = rc, rank = 0, hinted_motion = rc, hinted_depth = rc;
     MotionEncoding encoding;
-    if (targets && bound(targets->motion)) {
-      const auto& site = targets->program->Get(Field::MOTION);
+    const auto* slots = pass.targets;
+    const bool fixed_motion = targets && bound(targets->motion) && targets->program->Get(Field::MOTION).Direct();
+    if (slots && slots->program && bound(slots->motion)) {
+      const auto& site = slots->program->Get(Field::MOTION);
       encoding = ParseMotionEncoding(site.value, site.Direct());
-      if (encoding.Supported(pass.reads[targets->motion].format)) {
-        m = targets->motion;
+      if (encoding.Supported(pass.reads[slots->motion].format)) {
+        if (fixed_motion) m = slots->motion;
+        else if (site.state == database::State::LEARNING) hinted_motion = slots->motion;
       }
     }
-    if (targets && bound(targets->depth)) d = targets->depth;
+    if (slots && slots->program && bound(slots->depth)) {
+      const auto& site = slots->program->Get(Field::DEPTH);
+      if (targets && site.Direct()) d = slots->depth;
+      else if (site.state == database::State::LEARNING) hinted_depth = slots->depth;
+    }
     const bool located_motion = m < rc, located_depth = d < rc;
     const bool fixed_color = targets && bound(targets->color)
         && targets->program->Get(Field::COLOR).Direct() && policy::PictureFormat(pass.reads[targets->color].format);
@@ -291,15 +298,25 @@ class DisplayPath {
           && ((fixed_color && targets->color == i && made->role == Role::COLOR)
               || (fixed_history && targets->history == i && made->role == Role::HISTORY))) relay = i;
       if (secondary || !image.whole || !made || (located_depth && located_motion)) continue;
-      if (targets && (i == targets->motion || i == targets->depth || i == targets->history || i == targets->color)) continue;
+      if (targets && ((fixed_motion && i == targets->motion) || (located_depth && i == targets->depth)
+          || (fixed_history && i == targets->history) || (fixed_color && i == targets->color))) continue;
+      // Hints break ties after the existing current-write, depth/format
+      // and display checks. A guessed slot never displaces a proven view.
       if (image.depth_target || made->depth) {
-        if (!located_depth && (d == rc || discovery_.Depth() == id
-            || (discovery_.Depth() != reads[d].id && order > reads[d].order))) d = i;
+        if (located_depth) continue;
+        if (d == rc || discovery_.Depth() == id) {
+          d = i;
+        } else if (discovery_.Depth() != reads[d].id) {
+          const bool comparable = (i == hinted_depth || d == hinted_depth) && image.format == reads[d].format
+              && image.width == reads[d].width && image.height == reads[d].height;
+          if (comparable ? i == hinted_depth : order > reads[d].order) d = i;
+        }
         continue;
       }
       if (located_motion) continue;
       const auto score = policy::VelocityRank(image.format);
-      if (score && (score > rank || discovery_.MotionFits(id))) {
+      if (score && (score > rank || discovery_.MotionFits(id) || (i == hinted_motion && score == rank
+                    && image.width == reads[m].width && image.height == reads[m].height))) {
         m = i;
         rank = discovery_.MotionFits(id) ? UINT32_MAX : score;
       }
@@ -329,10 +346,10 @@ class DisplayPath {
       const auto index = [](const auto& ids, uint32_t count, graph::Id id) {
         return static_cast<uint8_t>(std::find(ids, ids + count, id) - ids);
       };
-      if (located_motion && targets->program->Get(Field::MOTION).Direct()) {
+      if (located_motion) {
         edge.directedMotion = index(edge.read, edge.reads, reads[m].id);
       }
-      if (located_depth && targets->program->Get(Field::DEPTH).Direct()) {
+      if (located_depth) {
         edge.directedDepth = index(edge.read, edge.reads, reads[d].id);
       }
       if (fixed_output) edge.directedOutput = index(edge.write, edge.writes, writes[targets->output].id);
