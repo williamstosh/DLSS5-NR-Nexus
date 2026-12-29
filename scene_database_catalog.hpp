@@ -1,0 +1,332 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "scene_database_view.hpp"
+#include "temporal/scene_rule.hpp"
+
+namespace renodx::addons::dlss5::scene_feed::database::catalog {
+
+using Json = nlohmann::json;
+inline constexpr std::array API_NAMES{"", "dx9", "dx9ex", "dx10", "dx11", "dx12", "vulkan", "opengl"};
+inline constexpr std::array ROUTE_NAMES{"", "native", "bridge", "carrier"};
+inline constexpr std::array FIELD_NAMES{"motion", "depth", "camera", "jitter", "reset", "history",
+                                        "hudless", "ui", "layers", "dimensions", "pass", "sr"};
+inline constexpr std::array STATE_NAMES{"unknown", "learning", "confirmed"};
+inline constexpr std::array SOURCE_NAMES{"", "shared", "local", "combined"};
+inline constexpr double DIRECT_SCORE = 95;
+
+template <typename Enum, size_t N>
+inline Enum Parse(const std::array<const char*, N>& names, std::string_view value) {
+  const auto it = std::find(names.begin(), names.end(), value);
+  if (it == names.end()) throw std::invalid_argument("unknown scene database key");
+  return static_cast<Enum>(it - names.begin());
+}
+
+inline std::string Hex(uint64_t hash) {
+  std::string result(16, '0');
+  char digits[16];
+  const auto end = std::to_chars(digits, digits + sizeof(digits), hash, 16).ptr;
+  std::copy(digits, end, result.end() - (end - digits));
+  return result;
+}
+
+inline uint64_t Fingerprint(std::string_view text) noexcept {
+  uint64_t layout = 0;
+  const auto end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, layout, 16);
+  return text.size() == 16 && parsed.ec == std::errc{} && parsed.ptr == end ? layout : 0;
+}
+
+inline std::string Fold(std::string name) {
+  for (auto& c : name) {
+    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+  }
+  return name;
+}
+
+struct Application {
+  std::string executable, app_id, build, engine;
+};
+
+// Prefer an explicit application ID where launcher names are shared.
+// The game still learns locally when the public catalog has no such game.
+inline const Json* Identify(const Json& games, const Application& app) {
+  const auto exe = Fold(app.executable);
+  const Json* match = nullptr;
+  unsigned best = 0;
+  for (const auto& game : games) {
+    const bool by_id = !app.app_id.empty() && game.at("app_id") == app.app_id;
+    const auto& binaries = game.at("executables");
+    const bool by_exe = std::any_of(binaries.begin(), binaries.end(), [&](const Json& file) {
+      return Fold(file.get<std::string>()) == exe;
+    });
+    const unsigned rank = (by_id ? 2u : 0u) + (by_exe ? 1u : 0u);
+    if (rank == best) match = nullptr;
+    if (rank > best) {
+      best = rank;
+      match = &game;
+    }
+  }
+  return match;
+}
+
+struct Locator {
+  Api api{};
+  Route route{};
+  Field field{};
+  uint32_t format{};
+  uint64_t layout{};
+  std::string method;
+  auto operator<=>(const Locator&) const = default;
+
+  bool Valid() const {
+    return api != Api::SOURCE && static_cast<size_t>(api) < API_NAMES.size()
+        && route != Route::PROCESS && static_cast<size_t>(route) < ROUTE_NAMES.size()
+        && static_cast<size_t>(field) < FIELD_NAMES.size() && layout && !method.empty()
+        && method.size() <= 47 && method.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._-") == std::string::npos;
+  }
+};
+
+inline Locator ReadKey(const Json& rule, const Json& row) {
+  return {Parse<Api>(API_NAMES, rule.at("api").get<std::string_view>()),
+          Parse<Route>(ROUTE_NAMES, rule.at("route").get<std::string_view>()),
+          Parse<Field>(FIELD_NAMES, row.at("field").get<std::string_view>()),
+          row.at("format").get<uint32_t>(),
+          Fingerprint(rule.at("layout").get<std::string_view>()),
+          row.at("method").get<std::string>()};
+}
+
+inline bool Usable(const Recipe& recipe) noexcept {
+  const auto* end = static_cast<const char*>(std::memchr(recipe.value, 0, sizeof(recipe.value)));
+  return recipe.count <= recipe.words.size() && end && end != recipe.value
+      && std::all_of(recipe.value, end, [](char c) { return c >= 32 && c <= 126; });
+}
+
+inline Recipe ReadRecipe(const Json& row) {
+  Recipe result;
+  const auto& words = row.at("words");
+  if (!words.is_array() || words.size() > result.words.size() || !result.Set(row.at("value").get<std::string_view>())) {
+    return {};
+  }
+  for (const auto& word : words) {
+    if (!word.is_number_unsigned() || word.get<uint64_t>() > UINT32_MAX) return {};
+    result.words[result.count++] = word.get<uint32_t>();
+  }
+  return result;
+}
+
+struct Less {
+  bool operator()(const Recipe& left, const Recipe& right) const noexcept {
+    const int order = std::strcmp(left.value, right.value);
+    if (order) return order < 0;
+    return std::lexicographical_compare(left.words.begin(), left.words.begin() + left.count,
+                                        right.words.begin(), right.words.begin() + right.count);
+  }
+};
+
+struct Event {
+  Locator key;
+  Recipe recipe;
+  Evidence evidence;
+};
+
+// A session is one source-game launch, including its Bridge and Carrier.
+// Store independent proofs only. Replaying a write, reopening a menu or
+// restarting a companion process cannot count as another observation.
+struct Session {
+  std::string id;
+  std::string date;
+};
+
+struct Local {
+  std::vector<std::string> evidence_ids;
+  std::string last_verified_at;
+  uint32_t verified_sessions = 0;
+  uint32_t contradictions = 0;
+  uint32_t proofs_since_conflict = 0;
+
+  double Score() const noexcept {
+    if (proofs_since_conflict > 1) return 96;
+    if (proofs_since_conflict) return 88;
+    return contradictions ? 0 : 55;
+  }
+
+  bool Apply(Evidence evidence, const Session& session) {
+    if (evidence == Evidence::LOCATED) {
+      if (!evidence_ids.empty()) return false;
+      evidence_ids.emplace_back("located");
+      return true;
+    }
+    const bool proof = evidence == Evidence::PROVEN;
+    if (!proof && evidence != Evidence::CONTRADICTION) return false;
+    const auto id = (proof ? "proof-" : "conflict-") + session.id;
+    if (std::find(evidence_ids.begin(), evidence_ids.end(), id) != evidence_ids.end()) return false;
+    if (proof) {
+      if (proofs_since_conflict >= 2) return false;
+      ++verified_sessions;
+      ++proofs_since_conflict;
+      last_verified_at = (std::max)(last_verified_at, session.date);
+    } else {
+      ++contradictions;
+      proofs_since_conflict = 0;
+    }
+    evidence_ids.push_back(id);
+    return true;
+  }
+};
+
+using Records = std::map<Locator, std::map<Recipe, Local, Less>>;
+
+struct Shared {
+  double score = 0;
+  bool confirmed = false;
+  std::string en, zh;
+};
+
+struct Selection {
+  Reading result{};
+  std::string en, zh;
+  bool missing = false;
+};
+
+struct Entry {
+  std::map<Recipe, Shared, Less> shared;
+  std::map<Recipe, Local, Less> learned;
+  Selection selection;
+  bool active = false;
+
+  // Called only while importing or after a new piece of evidence. The
+  // producer caches the result on its own pass/binding, not on each frame.
+  void Resolve() {
+    const bool missing = selection.missing;
+    selection = {};
+    auto& best = selection.result;
+    const auto consider = [&](const Recipe& recipe, const Shared* prior, const Local* local) {
+      // Contradictions concern one reading, not every interpretation of a
+      // texture or any other field on the same pass.
+      const bool disputed = local && local->contradictions != 0;
+      const bool trusted = prior && prior->confirmed && !disputed;
+      double score = prior && !disputed ? prior->score : 0;
+      if (local) {
+        score = (std::max)(score, local->Score());
+        if (prior && prior->score >= 80 && local->proofs_since_conflict && !disputed && !trusted) {
+          score = (std::max)(score, DIRECT_SCORE);
+        }
+      }
+      if (!score || score < best.score) return;
+      if (score == best.score) {
+        // Equal, conflicting recipes remain candidates for normal learning.
+        best.state = State::LEARNING;
+        return;
+      }
+      const auto source = prior ? (local ? Source::COMBINED : Source::SHARED) : Source::LOCAL;
+      const bool direct = score >= DIRECT_SCORE && (trusted || (local && local->proofs_since_conflict));
+      best = {recipe, direct ? State::CONFIRMED : State::LEARNING, source, score};
+      selection.en = prior ? prior->en : "";
+      selection.zh = prior ? prior->zh : "";
+    };
+    for (const auto& [recipe, prior] : shared) {
+      const auto match = learned.find(recipe);
+      consider(recipe, &prior, match != learned.end() ? &match->second : nullptr);
+    }
+    for (const auto& [recipe, local] : learned) {
+      if (!shared.contains(recipe)) consider(recipe, nullptr, &local);
+    }
+    selection.missing = missing && best.Known();
+  }
+
+  bool Observe(const Event& event, const Session& session) {
+    active = true;
+    if (event.evidence == Evidence::MISSING || event.evidence == Evidence::AVAILABLE) {
+      selection.missing = event.evidence == Evidence::MISSING && selection.result.Known();
+      return false;
+    }
+    if (!Usable(event.recipe)) return false;
+    if (event.evidence == Evidence::PROVEN) selection.missing = false;
+    if (event.evidence != Evidence::CONTRADICTION && selection.result.Direct()
+        && !Less{}(selection.result.recipe, event.recipe) && !Less{}(event.recipe, selection.result.recipe)) return false;
+    if (!learned[event.recipe].Apply(event.evidence, session)) return false;
+    Resolve();
+    return true;
+  }
+};
+
+class Catalog {
+ public:
+  std::string game_id, game_build, engine;
+  std::map<Locator, Entry> entries;
+
+  void Import(const Json& data, const Application& app) {
+    game_build = app.build;
+    engine = app.engine;
+    if (data.empty()) return;
+    const auto* game = Identify(data.at("games"), app);
+    if (game) {
+      game_id = game->at("game_id").get<std::string>();
+      if (!game->at("engine").is_null()) engine = game->at("engine").get<std::string>();
+    }
+    for (const auto& rule : data.at("rules")) {
+      if (rule.at("game_id").is_null() ? engine.empty() || rule.at("engine") != engine
+                                       : rule.at("game_id") != game_id) continue;
+      if (!rule.at("game_build").is_null() && rule.at("game_build") != game_build) continue;
+      for (const auto& row : rule.at("fields")) {
+        const auto key = ReadKey(rule, row);
+        const auto recipe = ReadRecipe(row);
+        if (!key.Valid() || !Usable(recipe)) continue;
+        auto& prior = entries[key].shared[recipe];
+        const auto& confidence = row.at("confidence");
+        const double score = confidence.at("score").get<double>();
+        if (score > prior.score) {
+          prior.score = score;
+          prior.confirmed = confidence.at("state") == "confirmed";
+        }
+        if (!game) continue;
+        const auto& ids = rule.at("settings");
+        for (const auto& setting : game->at("settings")) {
+          const auto& fields = setting.at("fields");
+          if (std::find(ids.begin(), ids.end(), setting.at("id")) == ids.end()
+              || std::find(fields.begin(), fields.end(), row.at("field")) == fields.end()) continue;
+          prior.en = setting.at("en").get<std::string>();
+          prior.zh = setting.at("zh").get<std::string>();
+          break;
+        }
+      }
+    }
+  }
+
+  void Restore(Records records) {
+    for (auto& [key, local] : records) entries[key].learned = std::move(local);
+    for (auto& [key, entry] : entries) entry.Resolve();
+  }
+
+  Reading Find(const Locator& key) {
+    const auto found = entries.find(key);
+    if (found == entries.end()) return {};
+    found->second.active = true;
+    return found->second.selection.result;
+  }
+
+  bool Record(const Event& event, const Session& session) {
+    if (event.evidence == Evidence::MISSING || event.evidence == Evidence::AVAILABLE) {
+      const auto it = entries.find(event.key);
+      if (it != entries.end()) it->second.Observe(event, session);
+      return false;
+    }
+    return entries[event.key].Observe(event, session);
+  }
+};
+
+}  // namespace renodx::addons::dlss5::scene_feed::database::catalog

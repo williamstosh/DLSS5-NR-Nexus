@@ -1,0 +1,73 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#include <atomic>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+#include "temporal/scene_rule.hpp"
+
+namespace renodx::addons::dlss5::scene_feed::database {
+
+struct FieldView {
+  std::string field, method, state, source;
+  double score = 0;
+  std::string en, zh;
+  bool missing = false;
+};
+
+struct View {
+  std::string game_id, game_build, api, route;
+  std::vector<FieldView> fields;
+};
+
+// The add-on owns the session. Tests and consumers without a database can
+// still open the report editor and enter the game ID manually.
+struct ViewProvider {
+  View (*snapshot)();
+  nlohmann::json (*export_rules)();
+  std::filesystem::path (*directory)();
+  void (*check)() noexcept = nullptr;
+};
+inline std::atomic<const ViewProvider*> view_provider{nullptr};
+inline std::atomic<Api> device_api{Api::SOURCE};
+
+constexpr Api SourceApi(uint32_t wire) noexcept {
+  switch (wire) {  // ReShade device_api, also used by the existing Bridge contract
+    case 0x9000: return Api::DX9;
+    case 0xa000: return Api::DX10;
+    case 0xb000: return Api::DX11;
+    case 0xc000: return Api::DX12;
+    case 0x10000: return Api::OPENGL;
+    case 0x20000: return Api::VULKAN;
+    default: return Api::SOURCE;
+  }
+}
+
+inline void CheckForUpdates() noexcept {
+  const auto* provider = view_provider.load(std::memory_order_acquire);
+  if (provider && provider->check) provider->check();
+}
+
+inline View Snapshot() {
+  const auto* provider = view_provider.load(std::memory_order_acquire);
+  return provider ? provider->snapshot() : View{};
+}
+
+inline nlohmann::json ExportRules() {
+  const auto* provider = view_provider.load(std::memory_order_acquire);
+  return provider ? provider->export_rules() : nlohmann::json::array();
+}
+
+inline std::filesystem::path ReportsDirectory() {
+  const auto* provider = view_provider.load(std::memory_order_acquire);
+  return provider ? provider->directory() : std::filesystem::path{};
+}
+
+}  // namespace renodx::addons::dlss5::scene_feed::database
