@@ -34,6 +34,7 @@ namespace NexusSetup {
             if(vulkan)Check(File.Exists(Path.Combine(dir,"NR-Nexus-Vulkan","ReShade64.dll"))&&File.Exists(Path.Combine(dir,"NR-Nexus-Vulkan","ReShade64.json")),"official private Vulkan layer");
             var installed=Snapshot(dir);var again=manager.Plan(exe,version);
             Check(again.State=="Installed"&&again.Raw.Str("installedVersion")==version&&again.Raw.Str("installedAddonSha256").Length==64,"actual owned version metadata");
+            Check(native ? File.Exists(again.Raw.Str("config"))&&String.IsNullOrEmpty(again.Raw.Str("sourceConfig"))&&String.IsNullOrEmpty(again.Raw.Str("carrierConfig")) : File.Exists(again.Raw.Str("sourceConfig"))&&File.Exists(again.Raw.Str("carrierConfig")),"configuration owner matches installed runtime route");
             var noop=manager.Execute(again,"Update");
             Check(noop.Success&&Equal(installed,Snapshot(dir)),"same-version update zero game changes");
             var remove=manager.Execute(again,"Uninstall");
