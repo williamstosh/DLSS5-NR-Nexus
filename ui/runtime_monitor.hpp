@@ -16,6 +16,7 @@
 #include "widgets.hpp"
 #include "recent_health.hpp"
 #include "monitor_history.hpp"
+#include "monitor_instruments.hpp"
 
 namespace renodx::addons::dlss5::ui {
 
@@ -130,6 +131,7 @@ struct MonitorInputs {
   std::string mode_hotkey;
   MonitorFeatureState sr_state = MonitorFeatureState::PENDING;
   MonitorFeatureState fg_state = MonitorFeatureState::PENDING;
+  instruments::Snapshot instruments;
 };
 
 inline void DrawMonitorFeatureStatus(ImDrawList* draw, ImVec2 center, float size,
@@ -233,6 +235,8 @@ struct MonitorState {
   bool last_trends = false;
   bool raw_evidence = false;
   bool auto_fit = false;
+
+  bool WantsBoardPower() const noexcept { return minimal || detailed; }
   bool settle_fit = false;
   float measured_height = 0.f;
 };
@@ -455,8 +459,9 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     // The persisted geometry's base scale predates ImGui's global FontScale
     // and DPI multipliers. Ensure three complete metric pairs fit in pixels,
     // including padding and a potential vertical scrollbar.
+    const float measured_minimum = state->minimal ? instruments::DefaultColumnsMin() : MeasureSummaryMetrics().Width(3);
     const float minimum_width = (std::min)(work_size.x, (std::max)(320.f * ui_scale,
-        std::ceil(MeasureSummaryMetrics().Width(3) + ImGui::GetStyle().WindowPadding.x * 2.f
+        std::ceil(measured_minimum + ImGui::GetStyle().WindowPadding.x * 2.f
             + ImGui::GetStyle().ScrollbarSize)));
     if (state->geometry.size.x < minimum_width) {
       state->geometry.size.x = minimum_width;
@@ -595,10 +600,25 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       ImGui::PopStyleColor();
     }
     const float font = ImGui::GetFontSize();
-    DrawStatusMetrics(inputs.summary, ImGui::GetContentRegionAvail().x);
+    if (state->minimal) instruments::DrawDefault(inputs.instruments, ImGui::GetContentRegionAvail().x, interactive);
+    else DrawStatusMetrics(inputs.summary, ImGui::GetContentRegionAvail().x);
     const auto field = [](const char* label, const std::string& value) {
       ImGui::TextWrapped("%s: %s", Tr(label), value.empty() ? Tr("Pending confirmation") : value.c_str());
     };
+    if (state->detailed) {
+      const auto& d = inputs.instruments;
+      const auto p99 = d.Read(instruments::Id::P99).value;
+      field("P99 frame time", p99 ? std::string(d.Value(instruments::Id::P99)) + " ms" : "—");
+      const auto power = d.Read(instruments::Id::BOARD_POWER).value;
+      field("GPU power", power ? std::string(d.Value(instruments::Id::BOARD_POWER)) + " W" : "—");
+      instruments::InstrumentTooltip(d, instruments::Describe(instruments::Id::BOARD_POWER));
+      if (d.power.adapter_name[0]) {
+        ImGui::TextWrapped("%s · %s", d.power.adapter_name.data(),
+            d.power.provider == presentmon::hardware::Provider::NONE ? Tr("Unknown") : presentmon::hardware::ProviderName(d.power.provider).data());
+      } else {
+        ImGui::TextDisabled("%s", Tr(instruments::PowerState(d.power.state)));
+      }
+    }
     if (state->detailed && inputs.output_rates.collector_error) {
       ImGui::TextDisabled("PresentMon: Win32 %u", inputs.output_rates.collector_error);
     }

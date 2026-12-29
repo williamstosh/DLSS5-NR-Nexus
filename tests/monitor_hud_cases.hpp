@@ -43,6 +43,30 @@ void RunMonitorHudCases(const Check& check) {
   inputs.summary = {.resolution = "2560x1440 -> 3840x2160", .stage = "Render", .gpu = "4.8ms"};
   inputs.summary.fps = "153";
   inputs.summary.fg = "3×";
+  namespace meter = ui::instruments;
+  namespace pm = renodx::addons::dlss5::presentmon;
+  pm::Metrics observed{.attributed=true,.fresh=true,.hardware_only=true};
+  observed.fps=153.;observed.latest_complete_multiplier=3;observed.pcl_ms=42.1;
+  observed.one_percent_low=110.;observed.interval_p99_ms=8.7;
+  pm::hardware::Sample power{.revision=1,.luid=1,.qpc=100,.begin_qpc=10,
+      .milliwatts=315000,.state=pm::hardware::State::CURRENT,
+      .provider=pm::hardware::Provider::NVML,.scope=pm::hardware::Scope::BOARD};
+  inputs.instruments.Update(observed,power);
+  check(inputs.instruments.Read(meter::Id::BOARD_POWER).value==315. &&
+        inputs.instruments.Read(meter::Id::P99).value==8.7 &&
+        inputs.instruments.Read(meter::Id::LOW).value==110.,
+        "the shared meter keeps real board power, P99 and 1-percent low in distinct unit contracts");
+  auto absent=observed;
+  absent.hardware_only=false;absent.latest_complete_multiplier.reset();absent.effective_multiplier=1.5;
+  auto rejected=power;rejected.scope=pm::hardware::Scope::CHIP;
+  meter::Snapshot test;
+  test.Update(absent,rejected);
+  check(test.os_rate&&test.Read(meter::Id::FG).value==1.5&&!test.Read(meter::Id::BOARD_POWER).value,
+        "OS timing and measured average multiplier remain distinct; chip power is not board power");
+  absent.ambiguous=true;power.milliwatts=0;
+  test.Update(absent,power);
+  check(!test.Read(meter::Id::FPS).value&&test.Read(meter::Id::BOARD_POWER).value==0.,
+        "a real API success zero is not a missing power reading; ambiguous timing remains absent");
   for (auto& pass : inputs.passes) {
     pass = {.requested_stage = "Render", .effective_stage = "Render",
             .execution_proof = "Completed submission", .requested_model = "Transformer",
@@ -448,8 +472,9 @@ void RunMonitorHudCases(const Check& check) {
   const auto minimal_height = state.geometry.size.y;
   const auto minimal_vertices = window->DrawList->VtxBuffer.Size;
   check(output.find("Confirmed source frames") == std::string::npos
-            && output.find("153") != std::string::npos && output.find("3×") != std::string::npos
-            && output.find("Execution chain") == std::string::npos,
+            && output.find("153.0") != std::string::npos && output.find("×") != std::string::npos
+            && output.find("315") != std::string::npos && output.find("8.7") != std::string::npos
+            && output.find("GPU power") != std::string::npos && output.find("Execution chain") == std::string::npos,
         "passive minimal preserves status and actual metrics without any pass drawing");
   const auto before_outline_theme = ui::CurrentThemeId();
   const float before_outline_opacity = state.background_opacity;

@@ -90,6 +90,11 @@ struct MonitorCadence {
   std::optional<double> formatted_display_rate;
   std::array<std::optional<double>, 4> metric_values{};
   std::array<std::string, 4> metric_text{};
+  ui::instruments::Snapshot instrument_receipt;
+  output_framerate::OutputIdentity power_registration;
+  const reshade::api::device* power_device = nullptr;
+  uint64_t power_luid = 0;
+  bool power_requested = false;
   std::string text;
   ui::frame_metrics::Sample selected;
   uint64_t recorded_interval = 0;
@@ -926,10 +931,33 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       cadence.native_address = output_framerate::NativeSwapchain(cadence.output_registration, true);
     }
     const auto native_chain = output_rates.independent_attached ? 0 : cadence.native_address;
+    // The monitor owner is the actual native presentation/processing
+    // device (including the separately registered Carrier). Query identity
+    // only when a power subscriber or its owner changes.
+    const bool board_power = monitor_requested.load(std::memory_order_relaxed)
+        && ui_runtime_monitor_state.WantsBoardPower();
+    if (board_power) {
+      const auto* device = owner->get_device();
+      if (!cadence.power_requested || cadence.power_device != device
+          || cadence.power_registration != cadence.output_registration) {
+        cadence.power_device = device;
+        cadence.power_registration = cadence.output_registration;
+        LUID luid{};
+        cadence.power_luid = 0;
+        if (device && device->get_property(reshade::api::device_properties::adapter_luid, &luid)) {
+          cadence.power_luid = (static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32) | luid.LowPart;
+        }
+      }
+    }
+    cadence.power_requested = board_power;
     external = presentmon::client::Observe({.chain = native_chain, .hwnd = hwnd, .epoch = epoch,
-                                            .detailed = true, .carrier = carrier});
+        .detailed = true, .carrier = carrier, .adapter_luid = board_power ? cadence.power_luid : 0,
+        .board_power = board_power});
   }
   const auto& measured = external.metrics;
+  if (need_monitor && monitor_requested.load(std::memory_order_relaxed)) {
+    cadence.instrument_receipt.Update(measured, external.board_power);
+  }
   // Native Streamline may acknowledge the recording but omit its exact SDK
   // display group. The same output's actual display receipt can confirm that
   // recorded model/count, without upgrading a requested or submitted count.
@@ -1098,6 +1126,9 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       cached.card.frame_gen_multiplier = cached.monitor.card.frame_gen_multiplier = 0;
     }
     cached.monitor.output_rates = output_rates;
+    if (need_monitor && monitor_requested.load(std::memory_order_relaxed)) {
+      cached.monitor.instruments.CopyDisplayFrom(cadence.instrument_receipt);
+    }
     cached.streamline = streamline;
     cached.monitor.fg_pacing_owner = pacing_owner;
   };
@@ -1231,6 +1262,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       cached.monitor.summary.fg = cached.summary.fg;
       cached.monitor.summary.fg_tip = cached.summary.fg_tip;
       cached.monitor.fg_state = fg_feature(std::nullopt);
+      cached.monitor.instruments.fg_off = cached.monitor.fg_state == ui::MonitorFeatureState::OFF;
     }
     return cached;
   }
@@ -1265,6 +1297,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       cached.monitor.summary.fg = cached.summary.fg;
       cached.monitor.summary.fg_tip = cached.summary.fg_tip;
       cached.monitor.fg_state = fg_feature(std::nullopt);
+      cached.monitor.instruments.fg_off = cached.monitor.fg_state == ui::MonitorFeatureState::OFF;
     }
     if (edit_reuse_changed) {
       cached.monitor.current_conclusion.clear();
@@ -1549,6 +1582,14 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   ui::MonitorInputs monitor{.card = card, .now_ns = now, .output_rates = output_rates, .fg_pacing_owner = pacing_owner};
   monitor.summary = summary;
   monitor.fg_state = fg_feature(independent_fg);
+  if (need_monitor && monitor_requested.load(std::memory_order_relaxed)) {
+    monitor.instruments.CopyDisplayFrom(cadence.instrument_receipt);
+  }
+  monitor.instruments.fg_off = monitor.fg_state == ui::MonitorFeatureState::OFF;
+  if (gpu_total.valid) {
+    monitor.instruments.Set(ui::instruments::Id::NR_GPU, gpu_total.milliseconds);
+    monitor.instruments.nr_reference = gpu_total.reference;
+  }
   if (!sr::enabled.load(std::memory_order_relaxed)) monitor.sr_state = ui::MonitorFeatureState::OFF;
   if (need_monitor && scene_output) {
     const auto scene = scene_feed::Read(scene_output);
@@ -1831,6 +1872,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
           }
           row.gpu_cost = cost;
           row.gpu_state = ui::MonitorGpuState::CURRENT;
+          monitor.instruments.Set(static_cast<ui::instruments::Id>(static_cast<unsigned>(ui::instruments::Id::PASS1) + pass),
+              sample.total_us/1000.);
         }
       }
     }

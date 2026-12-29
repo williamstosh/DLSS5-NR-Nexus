@@ -1502,6 +1502,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           window_evidence.summary.p95.clear();
           window_evidence.summary.gpu = "8.8ms";
         }
+        {
+          namespace instrument=ui::instruments;
+          namespace pm=renodx::addons::dlss5::presentmon;
+          pm::Metrics measurement{.attributed=true,.fresh=true,.hardware_only=true};
+          measurement.fps=scenario.missing_metrics?0.0:scenario.action=="r5-monitor-centered"?116.0:120.0;
+          if (!scenario.missing_metrics) {
+            measurement.latest_complete_multiplier=3;
+            measurement.pcl_ms=scenario.action=="r5-monitor-centered"?45.6:70.4;
+            measurement.one_percent_low=scenario.action=="r5-monitor-centered"?107.:100.;
+            measurement.interval_p99_ms=scenario.action=="r5-monitor-centered"?9.1:10.8;
+          }
+          const pm::hardware::Sample power{.revision=1,.luid=1,.qpc=100,.begin_qpc=10,
+              .milliwatts=scenario.missing_metrics?0u:315000u,.state=pm::hardware::State::CURRENT,
+              .provider=pm::hardware::Provider::NVML,.scope=pm::hardware::Scope::BOARD};
+          window_evidence.instruments.Update(measurement,power);
+        }
         for (unsigned metric = 0; metric < static_cast<unsigned>(ui::MonitorMetric::COUNT); ++metric) {
           auto& series = window_history->series[metric];
           for (int tick = 0; tick < 600; ++tick) {
@@ -6339,7 +6355,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(monitor->DC.CursorMaxPos.x <= monitor->InnerRect.Max.x + 1.f,
               "round-five synthetic monitor has no horizontal overflow");
         if (scenario.action == "r5-monitor-centered") {
-          check_summary_alignment(monitor, window_evidence.summary);
+          if (!scenario.monitor_minimal) check_summary_alignment(monitor, window_evidence.summary);
           const auto summary = std::ranges::find_if(rendered_text, [](const auto& text) {
             return std::strstr(text.window->Name, "##nr_status_summary") != nullptr;
           });
@@ -6362,8 +6378,28 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 "minimal monitor renders all three short feature labels");
           check(std::abs(nr->rect.Min.y-sr->rect.Min.y)<=2.f&&std::abs(nr->rect.Min.y-fg->rect.Min.y)<=2.f,
                 "the actual NR, SR and FG status labels occupy one row at real monitor widths and DPI");
+          const auto& data=window_evidence.instruments;
+          std::vector<const TextItem*> labels;
+          for (const auto id:ui::instruments::kDefaults) {
+            const auto label=std::ranges::find_if(rendered_text,[&](const auto& text){
+              return text.window==monitor && text.text==data.Label(id);});
+            const auto value=std::ranges::find_if(rendered_text,[&](const auto& text){
+              return text.window==monitor && text.text==data.Value(id)
+                  && text.rect.Min.y>=fg->rect.Max.y;});
+            check(label!=rendered_text.end() && value!=rendered_text.end()
+                && label->rect.Max.x<=monitor->InnerRect.Max.x+1.f
+                && value->rect.Max.x<=monitor->InnerRect.Max.x+1.f
+                && value->rect.Max.y<=monitor->InnerRect.Max.y+1.f,
+                "minimal monitor renders all six real labels and typed values within its actual geometry");
+            for (const auto* prior:labels) {
+              check(prior->rect.Max.x<=label->rect.Min.x+1.f||label->rect.Max.x<=prior->rect.Min.x+1.f
+                  ||prior->rect.Max.y<=label->rect.Min.y+1.f||label->rect.Max.y<=prior->rect.Min.y+1.f,
+                    "instrument labels do not overlap across the grid");
+            }
+            labels.push_back(&*label);
+          }
         }
-        if (scenario.font_scale > 1.f && scenario.action != "r5-monitor-centered") {
+        if (scenario.font_scale > 1.f && scenario.action != "r5-monitor-centered" && !scenario.monitor_minimal) {
           const auto value_visible = [&](std::string_view value) {
             return std::ranges::any_of(rendered_text, [&](const auto& text) {
               return text.window == monitor && text.text == value && text.rect.Min.x >= monitor->InnerRect.Min.x - 1.f
