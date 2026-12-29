@@ -288,7 +288,7 @@ flowchart TD
 - **Render ratio at last call** is read-only. Both sizes came from the last successful DLSS SR call. Nexus has yet to confirm that the output belongs to this window.
 - **Manual override** shows a saved request. Check **Actual render ratio** for the measured value. **Waiting for first valid frame** means the size is still unknown. **Waiting for motion and depth** means the required inputs are not ready. If the sizes do not match, experimental TAA replacement can leave the game’s TAA in place.
 
-**Experimental engine control.** Some games first run at their original size while Nexus checks the in-game path. Look at the dimensions during gameplay. If the lower-resolution scene never reaches SR, Nexus requests the original size again. Turning off Scene Feed also releases this control. With 1:1 DLAA, the game still renders the scene at full resolution.
+**Experimental engine control.** Some games first run at their original size while Nexus checks the in-game path. Look at the dimensions during gameplay. On supported native DX11 routes, an explicit lower render ratio may require restarting the game to attach its independent output. A 100% DLAA cold start does not require that output. If the lower-resolution scene never reaches SR, Nexus requests the original size again. Turning off Scene Feed also releases this control. The current development build of *The Forest* has a known menu-pointer offset at a lower ratio; use 100% until that input mapping is fixed.
 
 **Read the model feedback**
 
@@ -1516,7 +1516,7 @@ flowchart TD
 - **上次调用渲染比例**只供查看。输入和输出尺寸来自上次成功的 DLSS 超分调用，尚未确认该次输出对应当前窗口。
 - **手动指定**显示已保存的请求，实测比例请看**实际渲染比例**。**等待首个有效帧**表示尺寸尚未确认，**等待运动与深度**表示所需输入尚未就绪。尺寸不匹配时，游戏可能继续使用自己的 TAA。
 
-**实验性引擎控制。** 有些游戏会先按原尺寸运行，等 Nexus 确认游戏内接入路径。请在关卡中查看实际尺寸。低分辨率场景一直未能交给超分时，Nexus 会重新请求原尺寸。关闭场景输入也会交还尺寸控制权。1:1 DLAA 仍需按原尺寸渲染场景。
+**实验性引擎控制。** 有些游戏会先按原尺寸运行，等 Nexus 确认游戏内接入路径。请在关卡中查看实际尺寸。支持的原生 DX11 路径显式选择较低渲染比例时，可能需要重启游戏才能接入独立输出；100% DLAA 冷启动不需要该输出。低分辨率场景一直未能交给超分时，Nexus 会重新请求原尺寸。关闭场景输入也会交还尺寸控制权。当前开发版《森林》在较低比例下存在菜单光标偏移，坐标接线修复前请使用 100%。
 
 **核对模型反馈**
 
