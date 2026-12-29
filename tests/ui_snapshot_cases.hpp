@@ -5694,6 +5694,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       check(!find(ui::Tr(ui::text::kUpdateAutoCheck)).disabled,
             "automatic checks remain independently configurable during a task");
+      check(!find(ui::Tr("Update database automatically")).disabled
+                && !find(ui::Tr("Update notifications")).disabled
+                && !find("database_update_check").disabled,
+            "a plugin task does not interlock database updates or either independent preference");
       const auto shows = [&](std::string_view text) {
         return std::ranges::any_of(rendered_text, [&](const auto& item) { return item.text.find(text) != std::string::npos; });
       };

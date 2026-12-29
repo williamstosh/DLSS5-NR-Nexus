@@ -6,6 +6,7 @@
 // Included in the disk-backed configuration fixture after production load.
 if (test_case == "online-update") {
   namespace updater = renodx::addons::dlss5::update;
+  namespace db = renodx::addons::dlss5::scene_feed::database;
   using Json = renodx::addons::dlss5::presets::Json;
   OutputRuntimeFixture primary_runtime(false);
   OutputRuntimeFixture secondary_runtime(false);
@@ -17,9 +18,11 @@ if (test_case == "online-update") {
     return std::string(value);
   };
   auto snapshot = updater::GetSnapshot();
-  Check(snapshot.settings.auto_check && snapshot.settings.download_directory.empty(), "update defaults are automatic and addon-relative");
+  Check(snapshot.settings.auto_check && snapshot.settings.auto_database && snapshot.settings.notify_updates
+            && snapshot.settings.download_directory.empty(), "three update defaults are automatic and addon-relative");
   Check(!snapshot.busy && !snapshot.release, "loading configuration never starts a request");
-  Check(read_update("AutoCheck") == "<absent>", "loading defaults does not create update preferences");
+  Check(read_update("AutoCheck") == "<absent>" && read_update("AutoDatabaseUpdate") == "<absent>"
+            && read_update("NotifyUpdates") == "<absent>", "loading defaults does not create update preferences");
 
   const auto chosen = base_directory / L"更新,Update Files";
   const auto chosen_u8 = chosen.u8string();
@@ -36,13 +39,27 @@ if (test_case == "online-update") {
   Check(snapshot.settings.next_auto_check_utc == next_utc, "startup cooldown uses full UTC seconds");
 
   runtime::enabled = false;
+  static int automatic_db_checks = 0, manual_db_checks = 0;
+  const db::ViewProvider db_provider{.check = +[](bool automatic) noexcept {
+    ++(automatic ? automatic_db_checks : manual_db_checks);
+  }};
+  db::view_provider = &db_provider;
   runtime::OnUpdateInit(nullptr);
   runtime::OnUpdateInit(primary);
-  Check(!updater::GetSnapshot().busy && !updater::GetSnapshot().release, "automatic Off never launches a startup request across runtimes");
+  Check(!updater::GetSnapshot().busy && !updater::GetSnapshot().release, "automatic plugin Off never launches a startup request across runtimes");
+  Check(automatic_db_checks == 1, "legacy plugin Off preserves the independent database default, once at startup");
+  db::CheckForUpdates();
+  Check(manual_db_checks == 1, "manual database check does not start the plugin check");
+  db::view_provider = nullptr;
+  Check(runtime::ClaimPluginUpdateNoticeAt(base_directory / "update-notice", "99.0.0")
+            && !runtime::ClaimPluginUpdateNoticeAt(base_directory / "update-notice", "99.0.0")
+            && runtime::ClaimPluginUpdateNoticeAt(base_directory / "update-notice", "99.1.0")
+            && !runtime::ClaimPluginUpdateNoticeAt(base_directory / "update-notice", "99.0.0"),
+        "plugin notice deduplicates the same or older release in shared storage");
 
   const auto saved_update = read_update("DownloadDirectory");
   const auto captured = runtime::preset_ui::Capture(renodx::addons::dlss5::presets::Scope::FULL, Json::object());
-  for (const char* key : {"AutoCheck", "DownloadDirectory", "NextAutoCheckUtc"}) {
+  for (const char* key : {"AutoCheck", "AutoDatabaseUpdate", "NotifyUpdates", "DownloadDirectory", "NextAutoCheckUtc"}) {
     Check(runtime::preset_ui::FindSetting(key) == nullptr, "update key is absent from image settings");
     Check(renodx::addons::dlss5::presets::FindRule(key) == nullptr, "update key is absent from preset rules");
     Check(!captured.settings.contains(key), "full preset excludes update preferences");
@@ -53,6 +70,18 @@ if (test_case == "online-update") {
             && read_update("NextAutoCheckUtc") == next_text, "image resets and persistence preserve update preferences");
 
   updater::SetAutoCheck(true);
+  updater::SetAutoDatabase(false);
+  updater::SetNotifyUpdates(false);
+  static int notices = 0;
+  updater::notice_sink = +[](updater::NoticeKind, std::string_view) noexcept { ++notices; };
+  updater::PublishNotice(updater::NoticeKind::PLUGIN, "99.0.0");
+  updater::PublishNotice(updater::NoticeKind::DATABASE, "99");
+  Check(notices == 0, "silent update preference suppresses both actual event types");
+  updater::SetNotifyUpdates(true);
+  updater::PublishNotice(updater::NoticeKind::DATABASE, "99");
+  Check(notices == 1, "enabled notifications deliver worker events");
+  updater::SetNotifyUpdates(false);
+  updater::notice_sink = runtime::NotifyUpdateAvailable;
   runtime::live_effect_runtimes = {primary, secondary};
   const auto before_secondary = writes.size();
   runtime::OnUpdatePresent(secondary);
@@ -60,8 +89,9 @@ if (test_case == "online-update") {
   runtime::OnUpdatePresent(primary);
   runtime::live_effect_runtimes.clear();
   runtime::OnUpdatePresent(nullptr);
-  Check(read_update("AutoCheck") == "1" && read_update("DownloadDirectory") == saved_update,
-        "frame callback persists update settings in the global game INI");
+  Check(read_update("AutoCheck") == "1" && read_update("AutoDatabaseUpdate") == "0"
+            && read_update("NotifyUpdates") == "0" && read_update("DownloadDirectory") == saved_update,
+        "frame callback persists independently selected update settings in the global game INI");
   const auto write_count = writes.size();
   runtime::OnUpdatePresent(nullptr);
   Check(writes.size() == write_count, "unchanged preferences are not written every frame");
