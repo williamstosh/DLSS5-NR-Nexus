@@ -1472,7 +1472,7 @@ inline const char* ReportAvailabilityLabel(std::string_view value) {
   return "Unknown";
 }
 inline const char* ReportSessionLabel(std::string_view value) {
-  if (value == "confirmed_current") return "Current session confirmed";
+  if (value == "confirmed_current" || value == "current_session_confirmed") return "Current session confirmed";
   if (value == "related_session_unconfirmed") return "Related session unconfirmed";
   if (value == "current_config_owner") return "Current configuration owner";
   if (value == "related_config_owner_unconfirmed") return "Related configuration owner unconfirmed";

@@ -7294,6 +7294,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       });
       check(effective != flow::items.end() && effective->include &&
                 !effective->reviewed_digest.empty(), "effective configuration included by default");
+      for (const auto* entry : {"report.json", "support-report.txt"}) {
+        const auto actual = std::ranges::find_if(flow::items, [&](const auto& item) { return item.entry == entry; });
+        check(actual != flow::items.end() && actual->evidence.session == "current_session_confirmed"
+                  && std::string_view(runtime::ReportSessionLabel(actual->evidence.session)) == "Current session confirmed",
+              "actual generated evidence shows its confirmed current session, not Unknown");
+      }
+      check(std::string_view(runtime::ReportSessionLabel("confirmed_current")) == "Current session confirmed"
+                && std::string_view(runtime::ReportSessionLabel("related_session_unconfirmed")) == "Related session unconfirmed",
+            "existing real current-log and unconfirmed evidence labels remain distinct");
       reveal_and_click(ui::Tr("Effective Nexus settings"));
       check(!effective->include, "actual review checkbox can exclude the diagnostic item");
       // Keep real platform boundaries suppressed; dedicated report_flow_tests
