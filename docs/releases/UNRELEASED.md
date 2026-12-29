@@ -16,6 +16,7 @@ These changes are in development after [v2.3.0](v2.3.0.md).
 - [FG input](../USER_GUIDE.md#en-frame-generation) defaults to **Auto** for new configurations. Keep a working game FG path or use Nexus FG. Existing manual choices are preserved. Changing scene data does not switch algorithms or rebuild the output window.
 - The [six pipeline profiles](../USER_GUIDE.md#en-game-preset) now cover NR, SR, Scene Feed and FG together. A compatible new installation starts on Balanced. Lite tries Before SR at 75%. A successful result submitted to this window skips the 50% Present fallback for that frame. Max runs two Present passes. The three Custom Slots and [per-pass controls](../USER_GUIDE.md#en-multipass) remain available. Upgrades keep personal settings, including disabled effects. A previously active optical-flow DLAA setup moves to DLSS Super Resolution. The retired NR guide policy is kept for file compatibility only.
 
+- Anonymous community contributions in Nexus and NNM collect existing compatibility and Scene Feed results across games with one click. A shared local queue, read-only details, retry, cancellation and offline export are available in development. The private online review inbox is not deployed yet.
 - NR Nexus Manager (NNM), a standalone portable companion to RHI, offers one-click installation, updates and removal, including compatible legacy graphics dependencies; version-aware per-game settings and profiles can be edited before launch. The Manager checks for its own official updates separately from the installed game files, and previews redacted feedback before sharing.
 
 ## 简体中文
@@ -29,4 +30,5 @@ These changes are in development after [v2.3.0](v2.3.0.md).
 - 修复了部分 DX11 Unity 游戏使用场景感知低分辨率超分时的菜单点击偏移和退出后误存临时分辨率问题。已在《森林》验证。
 - 新配置的[补帧输入](../USER_GUIDE.md#zh-frame-generation)默认为**自动**，可沿用已工作的游戏补帧路径或使用 Nexus 独立补帧。保留已有手动选择，场景数据变化不会触发自动换算法或重建输出窗口。
 - [六个全链路方案槽](../USER_GUIDE.md#zh-game-preset)统一管理 NR、超分、场景感知与补帧。兼容的新安装从均衡开始。轻量优先在超分前按 75% 运行。成功且结果已提交到当前窗口时，本帧跳过呈现阶段的 50% 回退。极致在呈现阶段执行两层。保留三个自定义槽和[每层独立控制](../USER_GUIDE.md#zh-multipass)。升级保留个人设置和已关闭的功能。原先生效的光流 DLAA 迁入DLSS 超分，退役的 NR 场景数据策略只供文件往返。
+- Nexus 与 NNM 支持开发版社区匿名一键贡献，可收集本机各款游戏已保存的兼容性及场景感知成果。共用本地待提交队列，支持只读详情、重试、取消及离线导出；私有在线接收服务尚未部署。
 - NR Nexus Manager（NNM）是 RHI 之外的独立便携管理工具，可一键安装、更新、卸载并配置适用的旧图形 API 兼容层；进入游戏前即可按实际插件版本编辑每游戏设置及方案。管理器自身更新与游戏文件分开，并可预览脱敏反馈后再提交。
