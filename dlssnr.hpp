@@ -47406,6 +47406,7 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
     }
   }
   const bool active = focused && sample.connected;
+  pad::tooltip_navigation_input = false;
   if (runtime != nullptr) {
     pad::xinput::Capture(active ? std::optional(sample.index) : std::nullopt, now);
   }
@@ -47428,6 +47429,13 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
   if (runtime) controller_host_navigation.Activate(runtime);
   ImGui::SetNavCursorVisible(true);
   pad::right_stick_y = sample.ry;
+  // This is the same current physical sample as menu navigation. Host
+  // key-event queues may not reflect it until their following NewFrame.
+  constexpr uint32_t directions=XINPUT_GAMEPAD_DPAD_UP|XINPUT_GAMEPAD_DPAD_DOWN
+      |XINPUT_GAMEPAD_DPAD_LEFT|XINPUT_GAMEPAD_DPAD_RIGHT
+      |XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER;
+  pad::tooltip_navigation_input = (sample.buttons & (directions|pad::ConfirmButton()|pad::BackButton())) != 0
+      || std::abs(sample.lx)>=.01f || std::abs(sample.ly)>=.01f || std::abs(sample.ry)>=.01f;
   const bool modal = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
   const bool editing = ImGui::IsAnyItemActive() || io.WantTextInput || hotkey_capture_target != 0;
   bool back_to_widget = modal || editing;

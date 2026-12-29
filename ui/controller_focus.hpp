@@ -22,6 +22,7 @@
 namespace renodx::addons::dlss5::ui::controller {
 inline bool gamepad_mode = false;
 inline float right_stick_y = 0.f;
+inline bool tooltip_navigation_input = false;
 
 // Tooltips follow visible nav focus, independently of native activation.
 // A held direction, scrolling or active editor restarts the dwell clock.
@@ -44,12 +45,7 @@ struct FocusTooltipDwell {
 inline thread_local FocusTooltipDwell tooltip_dwell;
 inline bool FocusTooltipReady() {
   if (!ImGui::IsItemFocused() || !ImGui::GetIO().NavVisible || !ImGui::IsItemVisible()) return false;
-  const bool moving = std::abs(right_stick_y) >= .01f || ImGui::IsItemActive()
-      || ImGui::IsKeyDown(ImGuiKey_GamepadDpadUp) || ImGui::IsKeyDown(ImGuiKey_GamepadDpadDown)
-      || ImGui::IsKeyDown(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyDown(ImGuiKey_GamepadDpadRight)
-      || ImGui::IsKeyDown(ImGuiKey_GamepadLStickUp) || ImGui::IsKeyDown(ImGuiKey_GamepadLStickDown)
-      || ImGui::IsKeyDown(ImGuiKey_GamepadLStickLeft) || ImGui::IsKeyDown(ImGuiKey_GamepadLStickRight)
-      || ImGui::IsKeyDown(ImGuiKey_GamepadL1) || ImGui::IsKeyDown(ImGuiKey_GamepadR1);
+  const bool moving = tooltip_navigation_input || ImGui::IsItemActive();
   return tooltip_dwell.Update(ImGui::GetCurrentContext(), ImGui::GetItemID(),
                               ImGui::GetFrameCount(), ImGui::GetTime(), moving);
 }
