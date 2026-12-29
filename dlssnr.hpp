@@ -46618,11 +46618,14 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
     constexpr std::array proportions{.55f, .74f, .90f};
     const float scale = proportions[(std::min)(menu_host.resize_request, 3u) - 1];
     ImGui::SetNextWindowSize(ImVec2(viewport.x * scale, viewport.y * scale), ImGuiCond_Always);
+    // ReShade exposes the active game viewport in render-space; the pivot
+    // must accompany the explicit resize, not just initial creation.
+    ImGui::SetNextWindowPos(ImVec2(viewport.x * .5f, viewport.y * .5f), ImGuiCond_Always, ImVec2(.5f, .5f));
     menu_host.resize_request = 0;
   } else {
     ImGui::SetNextWindowSize(size, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(viewport.x * .5f, viewport.y * .5f), ImGuiCond_FirstUseEver, ImVec2(.5f, .5f));
   }
-  ImGui::SetNextWindowPos(ImVec2(viewport.x * .5f, viewport.y * .5f), ImGuiCond_FirstUseEver, ImVec2(.5f, .5f));
   ImGui::SetNextWindowSizeConstraints(ImVec2((std::min)(font * 24.f, viewport.x),
       (std::min)(font * 18.f, viewport.y)), viewport);
   bool open = true;
