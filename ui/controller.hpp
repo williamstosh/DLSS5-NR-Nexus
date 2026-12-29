@@ -45,6 +45,19 @@ inline bool IsShortcutSetting(const std::atomic_uint32_t* setting) {
       [&](const auto& chord) { return setting == &chord; });
 }
 inline std::atomic_uint32_t icon_style{0};
+inline std::atomic_bool swap_confirm_back{false};
+inline uint32_t ConfirmButton() {
+  return swap_confirm_back.load(std::memory_order_relaxed) ? XINPUT_GAMEPAD_B : XINPUT_GAMEPAD_A;
+}
+inline uint32_t BackButton() {
+  return swap_confirm_back.load(std::memory_order_relaxed) ? XINPUT_GAMEPAD_A : XINPUT_GAMEPAD_B;
+}
+inline uint32_t MapNavigationButtons(uint32_t physical) {
+  if (!swap_confirm_back.load(std::memory_order_relaxed)) return physical;
+  return (physical & ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B))
+      | ((physical & XINPUT_GAMEPAD_A) ? XINPUT_GAMEPAD_B : 0u)
+      | ((physical & XINPUT_GAMEPAD_B) ? XINPUT_GAMEPAD_A : 0u);
+}
 
 struct Sample {
   bool connected = false;
@@ -248,6 +261,7 @@ DWORD WINAPI ReadState(DWORD index, XINPUT_STATE* state) {
           | HandoffButtons(handoff, physical_index) | MatchingShortcutButtons(physical, ReadShortcutBindings()));
       state->Gamepad.bLeftTrigger = 0;
       state->Gamepad.bRightTrigger = 0;
+      state->Gamepad.wButtons = static_cast<WORD>(MapNavigationButtons(state->Gamepad.wButtons));
     } else {
       const auto epoch = capture_epochs[index].load(std::memory_order_acquire);
       if (epoch != 0 && caller != addon_module && caller != host_module) {
@@ -405,10 +419,10 @@ inline void QueueNavigation(ImGuiIO& io, const Sample& sample, bool accept, bool
       std::pair{ImGuiKey_GamepadDpadRight, XINPUT_GAMEPAD_DPAD_RIGHT},
       std::pair{ImGuiKey_GamepadFaceDown, XINPUT_GAMEPAD_A},
       std::pair{ImGuiKey_GamepadFaceRight, XINPUT_GAMEPAD_B}};
+  const auto navigation = MapNavigationButtons(sample.buttons & ~MatchingShortcutButtons(sample.buttons, ReadShortcutBindings()));
   for (auto [key, buttons] : mapping) {
     const bool enabled = (key != ImGuiKey_GamepadFaceDown || accept) && (key != ImGuiKey_GamepadFaceRight || back);
-    const auto physical = sample.buttons & ~MatchingShortcutButtons(sample.buttons, ReadShortcutBindings());
-    io.AddKeyAnalogEvent(key, enabled && (physical & buttons), enabled && (physical & buttons) ? 1.f : 0.f);
+    io.AddKeyAnalogEvent(key, enabled && (navigation & buttons), enabled && (navigation & buttons) ? 1.f : 0.f);
   }
   io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickLeft, -sample.lx > 0.f, (std::max)(0.f, -sample.lx));
   io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickRight, sample.lx > 0.f, (std::max)(0.f, sample.lx));
@@ -498,7 +512,7 @@ struct MenuInput {
         binding_ready = captured;
         binding_ready_action = capture_action;
         binding_capture = false;
-      } else if (captured == XINPUT_GAMEPAD_B) {
+      } else if (captured == BackButton()) {
         binding_capture = false;
       }
       captured = 0;

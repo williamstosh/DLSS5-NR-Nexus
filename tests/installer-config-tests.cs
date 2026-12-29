@@ -325,6 +325,12 @@ class NnmConfigHarness {
                 Check(svc.Save(modern,changes).Status=="Saved","all optional controller actions save in one edit");
                 modern=svc.Open(exe,version,modernIni);
                 Check(changes.All(pair=>Field(modern,pair.Key).Value==pair.Value),"optional controller actions round-trip without changing keyboard bindings");
+                if(d.Fields.Any(f=>f.Key=="UiGamepadSwapConfirmBack")){
+                    var swap=Field(modern,"UiGamepadSwapConfirmBack");
+                    Check(swap.Value=="0"&&!swap.Explicit&&!swap.SlotManaged,"old settings keep default menu confirm/back");
+                    Check(svc.Save(modern,Change(swap.Key,"1")).Status=="Saved"&&Field(svc.Open(exe,version,modernIni),swap.Key).Value=="1",
+                        "swapped menu face buttons round-trip independently");
+                }
                 var controllerPreset=svc.PresetValues(modern,"official_balanced");
                 Check(changes.Keys.All(k=>!controllerPreset.ContainsKey(k)),"official profile does not replace independent controller actions");
             }

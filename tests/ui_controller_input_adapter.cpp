@@ -31,6 +31,7 @@ __declspec(dllexport) void FixtureChordPoll(DWORD slot, uint32_t binding, uint32
   result[3] = edges.pressed;
 }
 
+__declspec(dllexport) void FixtureSwapConfirmBack(BOOL swap) { pad::swap_confirm_back = swap != FALSE; }
 __declspec(dllexport) void FixtureBindAction(size_t action, uint32_t chord) {
   if (action < pad::feature_chords.size()) pad::feature_chords[action] = chord;
 }

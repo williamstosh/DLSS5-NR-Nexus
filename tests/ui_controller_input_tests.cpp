@@ -28,6 +28,7 @@ using ChordPollFn = void (*)(DWORD, uint32_t, uint32_t*);
 using ChordResetFn = void (*)();
 using ShortcutPollFn = void (*)(DWORD, const uint32_t*, uint32_t*);
 using BindActionFn = void (*)(size_t, uint32_t);
+using SwapConfirmBackFn = void (*)(BOOL);
 using ChordValidFn = BOOL (*)(uint32_t);
 int checks = 0;
 void Check(bool pass, const char* what) {
@@ -74,8 +75,9 @@ int main() {
     auto chord_valid = reinterpret_cast<ChordValidFn>(GetProcAddress(addon, "FixtureChordValid"));
     auto shortcut_poll = reinterpret_cast<ShortcutPollFn>(GetProcAddress(addon, "FixtureShortcuts"));
     auto bind_action = reinterpret_cast<BindActionFn>(GetProcAddress(addon, "FixtureBindAction"));
+    auto swap_confirm_back = reinterpret_cast<SwapConfirmBackFn>(GetProcAddress(addon, "FixtureSwapConfirmBack"));
     Check(state && stateex && key && host && init && read && capture && shutdown && capture_at && begin_transaction && abort_transaction && native_nav && handoff
-              && set_pad && set_key && chord_reset && chord_begin && chord_poll && chord_valid && shortcut_poll && bind_action,
+              && set_pad && set_key && chord_reset && chord_begin && chord_poll && chord_valid && shortcut_poll && bind_action && swap_confirm_back,
           "all production adapter and test caller entry points resolved");
     Check(init(addon, hardware), "mock API substituted only for hardware reader");
     XINPUT_STATE original{}, from_game{}, from_ordinal{}, from_addon{}, from_host{}, other{};
@@ -135,6 +137,18 @@ int main() {
     Check(host(0, &from_host) && from_host.Gamepad.wButtons == 0 && from_host.dwPacketNumber == 102, "host native input consumes the Nexus-level Back button without disconnecting");
     native_nav(-1, 0);
     Check(host(0, &from_host) && from_host.Gamepad.wButtons == XINPUT_GAMEPAD_A, "host slot zero restored when native navigation released");
+    swap_confirm_back(TRUE);
+    native_nav(1, 0);
+    Check(host(0,&from_host) && from_host.Gamepad.wButtons == XINPUT_GAMEPAD_A,
+        "swap maps physical right face button to host confirmation");
+    Check(read(1,&from_addon) && from_addon.Gamepad.wButtons == XINPUT_GAMEPAD_B,
+        "physical shortcut input stays correct with swapped menu face keys");
+    Check(state(0,&from_game)==ERROR_SUCCESS && from_game.Gamepad.wButtons==XINPUT_GAMEPAD_A,
+        "other live game slot is not remapped by the Nexus menu setting");
+    native_nav(1,XINPUT_GAMEPAD_B);
+    Check(host(0,&from_host) && from_host.Gamepad.wButtons == 0,
+        "swapped physical confirmation is consumed before native remap");
+    swap_confirm_back(FALSE);
     bind_action(0, XINPUT_GAMEPAD_A | 0x10000u);
     set_pad(1, XINPUT_GAMEPAD_A, 200, 100, TRUE);
     native_nav(1, 0);

@@ -2084,6 +2084,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::enabled.load() != requested, "A activates the real NR setting");
       press(XINPUT_GAMEPAD_A);
       check(runtime::enabled.load() == requested, "A restores the real NR setting");
+      pad::swap_confirm_back = true;
+      press(XINPUT_GAMEPAD_B);
+      check(runtime::enabled.load() != requested, "swapped physical right button confirms the same NR setting");
+      press(XINPUT_GAMEPAD_B);
+      check(runtime::enabled.load() == requested, "swapped confirmation restores the real setting");
+      pad::swap_confirm_back = false;
       for (int n = 0; n < 4; ++n) press(XINPUT_GAMEPAD_DPAD_DOWN);
       check(nav_context->NavId != 0, "native ImGui gamepad navigation focuses real controls");
       auto* content = menu_settings_window();
@@ -2113,6 +2119,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "right-stick scrolling retains a visible actual focus target");
       }
       if (!embedded) {
+        pad::swap_confirm_back = true;
+        press(XINPUT_GAMEPAD_A);
+        check(!runtime::floating_menu_open, "swapped physical bottom button closes the last focused menu surface");
+        press(pad::kDefaultChord);
+        check(runtime::floating_menu_open, "physical menu shortcut remains unchanged under swapped navigation");
+        pad::swap_confirm_back = false;
         press(XINPUT_GAMEPAD_B);
         check(!runtime::floating_menu_open, "B closes the last focused menu surface");
         press(pad::kDefaultChord);

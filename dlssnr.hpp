@@ -37795,6 +37795,7 @@ inline constexpr const char* kControllerShortcutLabels[] = {
     "Cycle runtime monitor mode with controller",
     "Toggle frame generation with controller", "Open / close Nexus with controller"};
 inline constexpr Setting kSetControllerIcons{"UiGamepadIcons", &ui::controller::icon_style, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetControllerSwapConfirmBack{"UiGamepadSwapConfirmBack", &ui::controller::swap_confirm_back, false, SettingEffect::kNone};
 inline constexpr Setting kSetUiAnimations{"UiAnimations", &ui_animations, true, SettingEffect::kNone};
 inline constexpr Setting kSetMonitorKeepVisible{"UiMonitorKeepVisible", &monitor_keep_visible, true, SettingEffect::kNone};
 inline constexpr Setting kSetScreenshotSource{
@@ -38208,7 +38209,7 @@ inline constexpr const Setting* kStackingSettings[] = {
     &kSetPassUiCorrection[2]};
 inline constexpr const Setting* kHotkeySettings[] = {
     &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey, &kSetFloatingMenuKey,
-    &kSetControllerChord, &kSetControllerIcons,
+    &kSetControllerChord, &kSetControllerIcons, &kSetControllerSwapConfirmBack,
     &kSetControllerNrChord, &kSetControllerScreenshotChord, &kSetControllerOfficialChord,
     &kSetControllerCustomChord, &kSetControllerMonitorChord, &kSetControllerMonitorModeChord, &kSetControllerFgChord,
     &kSetOfficialCycleKey, &kSetCustomCycleKey,
@@ -45668,6 +45669,8 @@ inline void DrawSectionControllerSettings(const ui::PanelText& text) {
   static constexpr const char* styles[] = {"Auto", "Xbox", "PlayStation", "Switch"};
   ChoiceSetting(text, kSetControllerIcons, "Controller button style", styles,
       "Choose the button symbols that match your controller.");
+  ToggleSetting(text, kSetControllerSwapConfirmBack, "Swap confirm / back buttons",
+      "Swap the two physical face buttons in the Nexus menu only. Game inputs and assigned shortcuts keep their original buttons.");
   const auto style = pad::icon_style.load();
 
   const float font = ImGui::GetFontSize();
@@ -45736,7 +45739,9 @@ inline void DrawSectionControllerSettings(const ui::PanelText& text) {
   }
   ImGui::Dummy(ImVec2(width, height));
   ImGui::TextWrapped("%s", ui::Tr("Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll."));
-  ImGui::TextWrapped("%s", ui::Tr("Bottom face button: confirm. Right face button: back. Only while Nexus has control."));
+  ImGui::TextWrapped("%s", ui::Tr(pad::swap_confirm_back.load()
+      ? "Right face button: confirm. Bottom face button: back. Only while Nexus has control."
+      : "Bottom face button: confirm. Right face button: back. Only while Nexus has control."));
   if (pad::state.input.last.connected) {
     ImGui::TextWrapped("%s", ui::Tr(pad::xinput::Captured() ? "Controller connected; XInput isolation active" : "Controller connected"));
   } else {
@@ -46784,7 +46789,7 @@ inline void DrawHostTransfer(MenuHostState::Surface surface) {
   ui::PushPanelTheme(theme);
   if (ui::ActionButton(ui::Tr("Continue here"), "take_nexus_menu")) {
     if (ui::controller::gamepad_mode && ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown)) {
-      ui::controller::state.ConsumeHandoff(XINPUT_GAMEPAD_A);
+      ui::controller::state.ConsumeHandoff(ui::controller::ConfirmButton());
       ui::controller::state.PublishHandoff();
     }
     menu_host.active = surface;
@@ -47034,12 +47039,12 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
       ui_menu_page = static_cast<int>(ui::menu_navigation::PageAt((current + direction + count) % count));
       ui_return_page.reset();
     }
-    if (edges.pressed & XINPUT_GAMEPAD_B) {
+    if (edges.pressed & pad::BackButton()) {
       if (ui_return_page) {
         ui_menu_page = *ui_return_page;
         ui_return_page.reset();
       } else if (menu_host.active == MenuHostState::Surface::FLOATING) {
-        controller.ConsumeHandoff(XINPUT_GAMEPAD_B);
+        controller.ConsumeHandoff(pad::BackButton());
         if (runtime) controller.PublishHandoff();
         CloseFloatingMenu();
         controller_host_navigation.Release();
@@ -47047,7 +47052,7 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
         if (runtime != nullptr) pad::xinput::Capture(std::nullopt, now);
         return;
       } else if (runtime != nullptr) {
-        controller.ConsumeHandoff(XINPUT_GAMEPAD_B);
+        controller.ConsumeHandoff(pad::BackButton());
         controller.PublishHandoff();
         runtime->open_overlay(false, reshade::api::input_source::gamepad);
         controller_host_navigation.Release();
@@ -47061,14 +47066,14 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
   // the native focused control and uses its own compatible event queue.
   if (runtime) {
     pad::xinput::native_nav_block_buttons = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER
-        | (pad::focus.requested ? XINPUT_GAMEPAD_A : 0u) | (back_to_widget ? 0u : XINPUT_GAMEPAD_B);
+        | (pad::focus.requested ? pad::ConfirmButton() : 0u) | (back_to_widget ? 0u : pad::BackButton());
     pad::xinput::native_nav_slot = static_cast<int>(sample.index);
   }
 #if defined(NR_NEXUS_TEST_DIRECT_IMGUI)
   else {
     pad::QueueNavigation(io, sample,
-        !pad::focus.requested.has_value() && !(controller.handoff_buttons & XINPUT_GAMEPAD_A),
-        back_to_widget && !(controller.handoff_buttons & XINPUT_GAMEPAD_B));
+        !pad::focus.requested.has_value() && !(controller.handoff_buttons & pad::ConfirmButton()),
+        back_to_widget && !(controller.handoff_buttons & pad::BackButton()));
   }
 #endif
 }
@@ -47750,6 +47755,9 @@ inline void LoadConfiguration() {
   uint32_t gamepad_icons = 0;
   configuration::Get(nullptr, kConfigSection, kSetControllerIcons.key, gamepad_icons);
   ui::controller::icon_style = gamepad_icons <= 3 ? gamepad_icons : 0;
+  bool swap_confirm_back = false;
+  configuration::Get(nullptr, kConfigSection, kSetControllerSwapConfirmBack.key, swap_confirm_back);
+  ui::controller::swap_confirm_back = swap_confirm_back;
   bool saved_animations = true;
   configuration::Get(nullptr, kConfigSection, kSetUiAnimations.key, saved_animations);
   ui_animations.store(saved_animations, std::memory_order_relaxed);
