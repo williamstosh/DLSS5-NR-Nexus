@@ -4398,6 +4398,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         image_format = work_format;
         usage |= resource_usage::copy_source | resource_usage::copy_dest;
         break;
+      case kProxy:
+        // This private encoded color is the actual NR SDK input. Layer View
+        // retains it for vector validation only when that comparison is open.
+        usage |= resource_usage::copy_source;
+        break;
       case kScale:
         // copy_source: the divisor readout (SampleScale) copies it out.
         image_width = image_height = 1;

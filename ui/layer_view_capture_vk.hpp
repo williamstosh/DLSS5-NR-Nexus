@@ -189,7 +189,9 @@ class CaptureVk {
           planes[i]->view = view;
         }
       }
+      const char* history_status = WantsHistory(request) ? "no_current_picture" : nullptr;
       if (in.current && actual[2].handle) {
+        history_status = "previous_unavailable";
         const auto desc = device->get_resource_desc(actual[2]);
         const auto format = desc.texture.format;
         const std::array color_size{in.current.width, in.current.height};
@@ -202,6 +204,10 @@ class CaptureVk {
           surface->previous = prev;
           in.previous = {.view = prev->history_view, .width = color_size[0], .height = color_size[1]};
           in.history = true;
+          history_status = "owner_ordered";
+        }
+        if ((desc.usage & api::resource_usage::copy_source) == 0 && !in.history) {
+          history_status = "current_not_copyable";
         }
         // Some game images explicitly lack transfer-source usage; this only
         // affects the optional color comparison. M/D still render normally.
@@ -249,7 +255,7 @@ class CaptureVk {
             .lease = surface, .ready = [weak](uintptr_t queue) {
               const auto frame = weak.lock();
               return frame && frame->available.load(std::memory_order_acquire) && frame->ready && frame->ready(queue);
-            }}));
+            }, .history_status = history_status, .history_copied = surface->history_valid}));
       }
       return drawn;
     } catch (...) {
