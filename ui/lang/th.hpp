@@ -3279,6 +3279,7 @@ inline constexpr Translation kTh[] = {
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "ผู้ให้บริการเครือข่ายจัดการการเชื่อมต่อ Nexus ไม่เก็บที่อยู่เครือข่ายเพื่อระบุตัวผู้ร่วมส่งข้อมูล"},
     {"Upload cancelled. Unreceived results are kept locally.", "ยกเลิกการอัปโหลดแล้ว ผลที่ยังไม่ได้รับจะเก็บไว้ในเครื่อง"},
     {"Could not prepare the contribution. Try again.", "เตรียมข้อมูลที่จะร่วมส่งไม่ได้ โปรดลองใหม่"},
+    {"Historical results waiting for game identity", "ผลก่อนหน้าที่รอการยืนยันตัวเกม"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

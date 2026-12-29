@@ -3279,6 +3279,7 @@ inline constexpr Translation kKo[] = {
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "네트워크 제공자가 연결을 처리합니다. Nexus는 네트워크 주소를 기여자 식별 정보로 저장하지 않습니다."},
     {"Upload cancelled. Unreceived results are kept locally.", "업로드가 취소되었습니다. 수신되지 않은 결과는 로컬에 보관됩니다."},
     {"Could not prepare the contribution. Try again.", "기여 데이터를 준비하지 못했습니다. 다시 시도하세요."},
+    {"Historical results waiting for game identity", "게임 식별을 기다리는 이전 결과"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

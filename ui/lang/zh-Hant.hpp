@@ -3280,6 +3280,7 @@ inline constexpr Translation kZhHant[] = {
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "網路服務商會處理網路連線，Nexus 不會將網路位址儲存為貢獻者身分。"},
     {"Upload cancelled. Unreceived results are kept locally.", "已取消上傳，尚未收到的成果保留於本機。"},
     {"Could not prepare the contribution. Try again.", "無法準備貢獻，請重試。"},
+    {"Historical results waiting for game identity", "歷史成果待確認遊戲身分"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

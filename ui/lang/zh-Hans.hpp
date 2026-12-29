@@ -3289,6 +3289,7 @@ inline constexpr Translation kZhHans[] = {
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "网络服务商会处理网络连接，Nexus 不会将网络地址存为贡献者身份。"},
     {"Upload cancelled. Unreceived results are kept locally.", "已取消上传，未收到的成果保留在本地。"},
     {"Could not prepare the contribution. Try again.", "无法准备贡献，请重试。"},
+    {"Historical results waiting for game identity", "历史成果待确认游戏身份"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

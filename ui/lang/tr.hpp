@@ -3279,6 +3279,7 @@ inline constexpr Translation kTr[] = {
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Bağlantıyı ağ sağlayıcısı işler. Nexus, ağ adresini katkıda bulunan kişinin kimliği olarak saklamaz."},
     {"Upload cancelled. Unreceived results are kept locally.", "Yükleme iptal edildi. Alınmayan sonuçlar yerelde saklanır."},
     {"Could not prepare the contribution. Try again.", "Katkı hazırlanamadı. Yeniden dene."},
+    {"Historical results waiting for game identity", "Oyun kimliği doğrulanmayı bekleyen geçmiş sonuçlar"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

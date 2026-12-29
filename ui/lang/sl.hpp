@@ -3279,6 +3279,7 @@ inline constexpr Translation kSl[] = {
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Omrežni ponudnik obdela povezavo. Nexus ne shranjuje omrežnega naslova kot identitete sodelujočega."},
     {"Upload cancelled. Unreceived results are kept locally.", "Pošiljanje je preklicano. Neprejeti rezultati ostanejo shranjeni lokalno."},
     {"Could not prepare the contribution. Try again.", "Prispevka ni bilo mogoče pripraviti. Poskusi znova."},
+    {"Historical results waiting for game identity", "Prejšnji rezultati, ki čakajo na identifikacijo igre"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

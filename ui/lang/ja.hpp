@@ -3279,6 +3279,7 @@ inline constexpr Translation kJa[] = {
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "ネットワーク事業者が接続を処理します。Nexus は提供者の識別情報としてネットワークアドレスを保存しません。"},
     {"Upload cancelled. Unreceived results are kept locally.", "アップロードを中止しました。未受領の成果はローカルに保持されます。"},
     {"Could not prepare the contribution. Try again.", "提供データを準備できませんでした。再試行してください。"},
+    {"Historical results waiting for game identity", "ゲームの識別を待つ過去の成果"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -3279,6 +3279,7 @@ inline constexpr Translation kRu[] = {
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Поставщик сетевых услуг обрабатывает соединение. Nexus не сохраняет сетевой адрес как идентификатор участника."},
     {"Upload cancelled. Unreceived results are kept locally.", "Отправка отменена. Неполученные результаты сохранены локально."},
     {"Could not prepare the contribution. Try again.", "Не удалось подготовить вклад. Повторите попытку."},
+    {"Historical results waiting for game identity", "Прежние результаты, для которых ещё не определена игра"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

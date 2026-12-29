@@ -3279,6 +3279,7 @@ inline constexpr Translation kFr[] = {
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Le fournisseur du réseau gère la connexion. Nexus ne conserve aucune adresse réseau comme identité de contributeur."},
     {"Upload cancelled. Unreceived results are kept locally.", "Envoi annulé. Les résultats non reçus restent enregistrés localement."},
     {"Could not prepare the contribution. Try again.", "Impossible de préparer la contribution. Réessayez."},
+    {"Historical results waiting for game identity", "Résultats précédents dont le jeu reste à identifier"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

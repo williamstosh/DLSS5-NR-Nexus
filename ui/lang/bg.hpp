@@ -3279,6 +3279,7 @@ inline constexpr Translation kBg[] = {
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Мрежовият доставчик обработва връзката. Nexus не съхранява мрежов адрес като самоличност на участника."},
     {"Upload cancelled. Unreceived results are kept locally.", "Изпращането е отменено. Неполучените резултати се пазят локално."},
     {"Could not prepare the contribution. Try again.", "Приносът не можа да бъде подготвен. Опитайте отново."},
+    {"Historical results waiting for game identity", "Предишни резултати с неустановена самоличност на играта"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
