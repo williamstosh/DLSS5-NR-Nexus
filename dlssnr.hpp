@@ -46966,15 +46966,18 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       const float metrics_width=split?available-gap-profile_width:available;
       const auto top = ImGui::GetCursorPos();
       const auto top_screen = ImGui::GetCursorScreenPos();
+      profile_ui::QuickButtonBand button_band;
       ImGui::BeginGroup();
-      preset_ui::DrawEntry(false, false, runtime, split ? profile_width : 0.f, false);
+      preset_ui::DrawEntry(false, false, runtime, split ? profile_width : 0.f, false, &button_band);
       ImGui::EndGroup();
       const float profiles_end = ImGui::GetCursorPosY();
       if (split) {
         ImGui::SetCursorPos(ImVec2(top.x + profile_width + gap, top.y));
       }
       ImGui::BeginGroup();
-      ui::DrawOverviewMetrics(snapshot.summary, metrics_width);
+      const std::optional<float> center = split && button_band.bottom > button_band.top
+          ? std::optional<float>((button_band.top + button_band.bottom) * .5f) : std::nullopt;
+      ui::DrawOverviewMetrics(snapshot.summary, metrics_width, center);
       ImGui::EndGroup();
       const float combined_end = (std::max)(profiles_end, ImGui::GetCursorPosY());
       if (split) {

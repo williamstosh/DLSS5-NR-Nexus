@@ -2881,6 +2881,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto fps=metric("116"), fg_number=metric("3"), fg_unit=metric("×"), latency=metric("42.0"), unit=metric("ms");
       check(std::abs(fps.Max.y-fg_number.Max.y)<=2.f&&std::abs(fps.Max.y-latency.Max.y)<=2.f,
             "actual metric values share a baseline at both viewport widths");
+      if (scenario.id=="overview-gauge-wide") {
+        const auto official=find(ui::Tr("Lite")).rect;
+        const auto custom=custom_slot_button(5).rect;
+        const float center=(official.Min.y+custom.Max.y)*.5f;
+        const float metric_top=(std::min)({headline.Min.y,fg_label.Min.y,pcl.Min.y});
+        const float metric_bottom=(std::max)({fps.Max.y,fg_number.Max.y,latency.Max.y});
+        check(std::abs((metric_top+metric_bottom)*.5f-center)<=3.f,
+              "wide instruments vertically center on the actual two rows of profile buttons, not their title");
+      }
       check(std::abs(headline.GetCenter().x-fps.GetCenter().x)<=2.f
                 &&std::abs(fg_label.GetCenter().x-(fg_number.Min.x+fg_unit.Max.x)*.5f)<=2.f
                 &&std::abs(pcl.GetCenter().x-(latency.Min.x+unit.Max.x)*.5f)<=2.f,

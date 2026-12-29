@@ -1654,8 +1654,11 @@ inline void DrawHeaderProfileSelector(reshade::api::effect_runtime* runtime,
   DrawCreateQuickSlot();
 }
 
+struct QuickButtonBand {
+  float top = 0.f, bottom = 0.f;
+};
 inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float width_limit = 0.f,
-                      bool show_current_association = true) {
+                      bool show_current_association = true, QuickButtonBand* button_band = nullptr) {
   Initialize();
   ImGui::PushID("nr_profiles");
   const float font = ImGui::GetFontSize();
@@ -1682,6 +1685,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
   const bool manage = ImGui::Button(manage_label.c_str(), ImVec2(manage_width, 0.f));
   ui::controller::Track("open_presets");
   ui::ItemTooltip("%s", ui::Tr("Manage profiles"));
+  if (button_band) button_band->top = ImGui::GetCursorPosY();
   const bool profiles_enabled = loaded && writable && !applying && pending_action == Action::NONE;
   ImGui::BeginDisabled(!profiles_enabled);
   const char* labels[] = {"Lite", "Balanced", "Max"};
@@ -1786,6 +1790,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
   }
   if(chosen_custom>=3)ChooseQuickSlot(chosen_custom,runtime);
   ImGui::EndDisabled();
+  if (button_band) button_band->bottom = ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y;
   DrawCreateQuickSlot();
   if (show_current_association && active < 0 && loaded) {
     if (width_limit <= 0.f) ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Current game settings")).x);

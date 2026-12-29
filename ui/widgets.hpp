@@ -735,9 +735,10 @@ inline bool OverviewWarningBadge(unsigned warnings) {
 // Overview uses the same authoritative metric strings as the runtime monitor.
 // The headline retains its real rate basis (game, submitted, OS or displayed),
 // and unavailable readings never become a synthetic zero.
-inline void DrawOverviewMetrics(const StatusSummaryFields& fields, float width) {
-  const ImVec2 origin = ImGui::GetCursorPos();
-  const ImVec2 screen = ImGui::GetCursorScreenPos();
+inline void DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
+                                std::optional<float> row_center = std::nullopt) {
+  ImVec2 origin = ImGui::GetCursorPos();
+  ImVec2 screen = ImGui::GetCursorScreenPos();
   const float font = BodyFontSize();
   const float gap = ImGui::GetStyle().ItemSpacing.x;
   const float label_size = SmallFontSize() * .94f;
@@ -810,6 +811,14 @@ inline void DrawOverviewMetrics(const StatusSummaryFields& fields, float width) 
   const float value_top = label_height + font * .10f;
   const float row_height = value_top + value_height;
   const float row_pitch = row_height + font * .30f;
+  const int rows = (3 + columns - 1) / columns;
+  if (row_center) {
+    // Use the visible preset buttons, not their preceding heading or status.
+    const float total_height = row_height + (rows - 1) * row_pitch;
+    const float offset = (std::max)(0.f, *row_center - origin.y - total_height * .5f);
+    origin.y += offset;
+    screen.y += offset;
+  }
   const auto& theme = CurrentTheme();
   auto divider = theme.stroke;
   divider.w *= .80f;
@@ -860,7 +869,7 @@ inline void DrawOverviewMetrics(const StatusSummaryFields& fields, float width) 
           ImVec2(right, top + row_height - font * .12f), ToU32(divider));
     }
   }
-  const float y = origin.y + ((3 + columns - 1) / columns) * row_pitch;
+  const float y = origin.y + rows * row_pitch;
   ImGui::SetCursorPos(ImVec2(origin.x, y));
   ImGui::Dummy(ImVec2(width, 0.f));
 }
