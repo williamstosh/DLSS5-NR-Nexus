@@ -133,6 +133,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
   std::shared_ptr<const View> view_;
   uint64_t data_version_ = 0;
   bool ready_ = false, scheduled_ = false, checking_ = false;
+  bool startup_check_seen_ = false, automatic_check_ = false, checked_ = false;
   Api active_api_ = Api::SOURCE;
   DWORD save_error_ = ERROR_SUCCESS;
   UpdateResult update_{UpdateState::CURRENT};
@@ -158,6 +159,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
       if (work->job == Job::LOAD && owner.stop_.load() == UpdateStop::NONE) program::Publish(nullptr);
       if (work->job == Job::REFRESH) {
         owner.checking_ = false;
+        owner.checked_ = true;
         owner.update_.state = UpdateState::FAILED;
       } else {
         owner.scheduled_ = false;
@@ -210,13 +212,24 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     program::Publish(std::move(programs));
     BindHost(Dispatch);
     if (binding_) binding_(module_, true);
-    if (checking_) checking_ = Submit(Job::REFRESH);
+    if (checking_ && !(checking_ = Submit(Job::REFRESH))) {
+      checked_ = true;
+      update_.state = UpdateState::FAILED;
+    }
   }
 
   void Refresh() {
-    const auto result = RefreshSnapshot(game_.paths, &Validate, stop_);
+    bool automatic;
+    {
+      std::lock_guard lock(mutex_);
+      automatic = automatic_check_;
+    }
+    const auto result = CheckSnapshot(game_.paths, &Validate, stop_, automatic);
     std::lock_guard lock(mutex_);
-    update_ = result;
+    if (result) {
+      update_ = *result;
+      checked_ = true;
+    }
     checking_ = false;
     view_.reset();
   }
@@ -272,9 +285,18 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     if (!scheduled_ && !pending_.empty()) scheduled_ = Submit(Job::MERGE);
   }
 
-  void Check() {
+  void Check(bool automatic) {
     std::lock_guard lock(mutex_);
-    if (!checking_ && stop_.load() == UpdateStop::NONE) checking_ = !ready_ || Submit(Job::REFRESH);
+    if (automatic && std::exchange(startup_check_seen_, true)) return;
+    if (checking_ && !ready_ && !automatic) automatic_check_ = false;
+    if (checking_ || stop_.load() != UpdateStop::NONE) return;
+    automatic_check_ = automatic;
+    checking_ = !ready_ || Submit(Job::REFRESH);
+    if (!checking_) {
+      checked_ = true;
+      update_.state = UpdateState::FAILED;
+    }
+    view_.reset();
   }
 
   void Handle(const Key& key, Evidence evidence, const Recipe* recipe, Reading* result) {
@@ -327,6 +349,8 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     result->pending_version = update_.version > data_version_ ? update_.version : 0;
     result->save_error = save_error_;
     result->update_failed = update_.state == UpdateState::REJECTED || update_.state == UpdateState::FAILED;
+    result->update_checking = checking_;
+    result->update_checked = checked_;
     for (const auto& [key, entry] : catalog_.entries) {
       if (!entry.active || key.api != api) continue;
       const auto& selected = entry.selection;
@@ -379,9 +403,9 @@ inline const ViewProvider provider{
     [] { const auto self = current.load(); return self ? *self->Describe() : View{}; },
     [] { const auto self = current.load(); return self ? self->Export() : nlohmann::json::array(); },
     [] { const auto self = current.load(); return self ? self->Directory() : std::filesystem::path{}; },
-    []() noexcept {
+    [](bool automatic) noexcept {
       try {
-        if (const auto self = current.load()) self->Check();
+        if (const auto self = current.load()) self->Check(automatic);
       } catch (...) {}
     },
     [] { const auto self = current.load(); return self ? self->Describe() : std::make_shared<const View>(); }};
@@ -393,7 +417,10 @@ inline void Start(HMODULE module, Route route, Binding binding = nullptr, Source
     current.store(runtime);
     view_provider.store(&provider);
     if (route != Route::CARRIER) program::BeginLoad();
-    if (runtime->Start()) return;
+    if (runtime->Start()) {
+      if (startup_update_pending.exchange(false, std::memory_order_acq_rel)) runtime->Check(true);
+      return;
+    }
   } catch (...) {}
   program::Publish(nullptr);
   view_provider.store(nullptr);

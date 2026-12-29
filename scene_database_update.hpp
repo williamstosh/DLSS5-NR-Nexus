@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -444,6 +445,56 @@ inline UpdateResult Refresh(const Locations& paths, ValidateSnapshot validate, c
 inline UpdateResult RefreshSnapshot(const Locations& paths, ValidateSnapshot validate,
                                     const std::atomic<UpdateStop>& stop) noexcept {
   return internal::Refresh(paths, validate, stop, 0);
+}
+
+// Startup cadence belongs to the shared cache, not a plugin release check or
+// any one game's INI. Reserve the failure interval before a startup GET so
+// other processes do not repeat it; manual checks bypass only this cadence.
+inline constexpr int64_t kDatabaseCheckInterval = 6 * update::internal::HOUR;
+inline constexpr int64_t kDatabaseRetryInterval = update::internal::HOUR;
+
+namespace internal {
+inline bool ReserveDatabaseCheck(const Locations& paths, const std::atomic<UpdateStop>& stop,
+                                 int64_t now) {
+  if (!paths.cache.is_absolute()) return true;
+  const auto directory = paths.cache.parent_path();
+  std::vector<presets::internal::Handle> ancestors;
+  if (!presets::internal::OpenDirectory(directory, true, &ancestors, nullptr)) return true;
+  presets::internal::Handle lock;
+  const auto acquired = AcquireFileLock(directory / L"scene-feed-check.lock", lock, &stop);
+  if (acquired == ERROR_SHARING_VIOLATION || acquired == ERROR_CANCELLED) return false;
+  if (acquired != ERROR_SUCCESS) return true;
+  const auto stamp = directory / L"scene-feed.next-check";
+  const auto text = ReadDisk(stamp, 32).bytes;
+  uint64_t due = 0;
+  if (update::internal::Decimal(std::string_view(text), &due)
+      && due > static_cast<uint64_t>(now)
+      && due - static_cast<uint64_t>(now) <= static_cast<uint64_t>(kDatabaseCheckInterval)) return false;
+  // A small metadata write failure is never an admission gate for the update.
+  PublishFile(stamp, std::to_string(now + kDatabaseRetryInterval), stop);
+  return true;
+}
+
+inline void RecordDatabaseCheck(const Locations& paths, const std::atomic<UpdateStop>& stop,
+                                const UpdateResult& result, int64_t now) {
+  if (!paths.cache.is_absolute() || result.state == UpdateState::CANCELLED) return;
+  const auto directory = paths.cache.parent_path();
+  std::vector<presets::internal::Handle> ancestors;
+  if (!presets::internal::OpenDirectory(directory, true, &ancestors, nullptr)) return;
+  presets::internal::Handle lock;
+  if (AcquireFileLock(directory / L"scene-feed-check.lock", lock, &stop) != ERROR_SUCCESS) return;
+  const bool success = result.state == UpdateState::CURRENT || result.state == UpdateState::UPDATED;
+  PublishFile(directory / L"scene-feed.next-check",
+              std::to_string(now + (success ? kDatabaseCheckInterval : kDatabaseRetryInterval)), stop);
+}
+}  // namespace internal
+
+inline std::optional<UpdateResult> CheckSnapshot(const Locations& paths, ValidateSnapshot validate,
+                                                const std::atomic<UpdateStop>& stop, bool automatic) {
+  if (automatic && !internal::ReserveDatabaseCheck(paths, stop, update::UtcNow())) return {};
+  const auto result = RefreshSnapshot(paths, validate, stop);
+  internal::RecordDatabaseCheck(paths, stop, result, update::UtcNow());
+  return result;
 }
 
 }  // namespace renodx::addons::dlss5::scene_feed::database

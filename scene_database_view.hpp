@@ -29,7 +29,7 @@ struct View {
   std::vector<FieldView> fields;
   uint64_t data_version = 0, pending_version = 0;
   uint32_t save_error = 0;
-  bool update_failed = false;
+  bool update_failed = false, update_checking = false, update_checked = false;
 };
 
 // The add-on owns the session. Tests and consumers without a database can
@@ -38,10 +38,11 @@ struct ViewProvider {
   View (*snapshot)();
   nlohmann::json (*export_rules)();
   std::filesystem::path (*directory)();
-  void (*check)() noexcept = nullptr;
+  void (*check)(bool automatic) noexcept = nullptr;
   std::shared_ptr<const View> (*share)() = nullptr;
 };
 inline std::atomic<const ViewProvider*> view_provider{nullptr};
+inline std::atomic_bool startup_update_pending{false};
 inline std::atomic<Api> device_api{Api::SOURCE};
 
 constexpr Api SourceApi(uint32_t wire) noexcept {
@@ -56,9 +57,13 @@ constexpr Api SourceApi(uint32_t wire) noexcept {
   }
 }
 
-inline void CheckForUpdates() noexcept {
+inline void CheckForUpdates(bool automatic = false) noexcept {
+  if (automatic) startup_update_pending.store(true, std::memory_order_release);
   const auto* provider = view_provider.load(std::memory_order_acquire);
-  if (provider && provider->check) provider->check();
+  if (provider && provider->check) {
+    if (!automatic || startup_update_pending.exchange(false, std::memory_order_acq_rel))
+      provider->check(automatic);
+  }
 }
 
 inline View Snapshot() {
