@@ -360,6 +360,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                          .action = "restore-all-confirmation", .language = 1, .width = 450.f});
     scenarios.push_back({.id = "quality-viewport", .action = "viewport"});
     scenarios.push_back({.id = "status-details", .action = "status-details"});
+    scenarios.push_back({.id = "header-profile-wide", .page = 1, .action = "header-profile-selector",
+        .theme = ui::ThemeId::OBSIDIAN, .language = 1, .width = 1080.f});
+    scenarios.push_back({.id = "header-profile-narrow", .page = 3, .action = "header-profile-selector",
+        .theme = ui::ThemeId::OBSIDIAN, .language = 14, .width = 450.f});
     scenarios.push_back({.id = "monitor-diy-edit-wide", .action = "monitor-diy-edit", .language = 1, .width = 1080.f});
     scenarios.push_back({.id = "monitor-diy-edit-narrow", .action = "monitor-diy-edit", .language = 14, .width = 450.f});
     scenarios.push_back({.id = "issue-report-review-en", .page = 2, .action = "issue-report-review", .language = 1, .width = 1080.f});
@@ -6875,6 +6879,30 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       click(find("reset_page"));
       check(!find("cancel_page_reset").disabled, "shared page reset confirmation is accessible");
       interaction = "real reset-page command; confirmation only, no persistence or reset";
+    } else if (scenario.action == "header-profile-selector") {
+      const auto original_page=runtime::ui_menu_page;
+      const int official=profile::active==0?1:0;
+      click(find("##header_profiles"));
+      check(!find(profile::SlotLabel(official)).disabled,"actual header exposes the same available official slot on a non-Overview page");
+      click(find(profile::SlotLabel(official)));
+      drain_workers();settle();
+      check(profile::active==official && runtime::ui_menu_page==original_page,
+            "actual header switch applies the existing profile action without jumping pages");
+      const auto previous_custom=profile::state.slots[3];
+      profile::state.slots[3].populated=false;
+      click(find("##header_profiles"));
+      std::string empty=profile::SlotLabel(3);
+      if(profile::Name(3)!=ui::Tr("Custom 1"))empty=std::string(ui::Tr("Custom 1"))+": "+empty;
+      click(find(empty));
+      check(!find("cancel_create_slot").disabled && !profile::state.slots[3].populated,
+            "same actual empty-slot creation dialog is offered outside Overview; no implicit creation");
+      click(find("cancel_create_slot"));
+      check(!profile::state.slots[3].populated && profile::active==official,
+            "same Cancel preserves existing active association");
+      profile::state.slots[3]=previous_custom;
+      settle();
+      click(find("##header_profiles"));
+      interaction="production non-Overview header dropdown: actual official switch and existing empty-slot dialog/cancel; same six shared choices";
     } else if (scenario.action == "status-details" || scenario.action == "monitor-diy-edit") {
       click(find("status_details"));
       check(!runtime::ui_monitor_was_interactive, "opening from Overview leaves the monitor passive");

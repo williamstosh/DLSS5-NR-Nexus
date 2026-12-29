@@ -46589,7 +46589,8 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
 // content consumes the existing owner receipts and configuration groups.
 // The independent window uses its own brand bar as title, drag target and
 // close affordance. The embedded ReShade host keeps its own chrome.
-inline void DrawMenuBrand(bool floating) {
+inline void DrawMenuBrand(bool floating, reshade::api::effect_runtime* runtime = nullptr,
+                          bool interactive_profiles = false) {
   // One brand / actual profile association and fixed navigation across pages.
   {
     ui::StyleScope brand;
@@ -46643,7 +46644,26 @@ inline void DrawMenuBrand(bool floating) {
     const float slot_width = ImGui::CalcTextSize(slot.c_str()).x;
     const float chip_pad = font * .28f;
     const float spare = header_width - mark - title_width - gap;
-    if (slot_width + chip_pad * 2.f <= spare) {
+    float drag_width=header_width;
+    if (interactive_profiles) {
+      slot_style.Color(ImGuiCol_FrameBg,theme.PanelCard())
+          .Var(ImGuiStyleVar_FramePadding,ImVec2(chip_pad,ImGui::GetStyle().FramePadding.y));
+      const float desired=slot_width+chip_pad*2.f+ImGui::GetFrameHeight();
+      const float minimum=(std::min)(desired,font*4.8f);
+      const bool same_line=spare>=minimum;
+      const float control_width=(std::max)(1.f,(std::min)(desired,same_line?spare:header_width));
+      const float x=at.x+header_width-control_width;
+      if(same_line) {
+        ImGui::SameLine();
+        ImGui::SetCursorScreenPos(ImVec2(x,at.y+(std::max)(0.f,(font-ImGui::GetFrameHeight())*.5f)));
+        // The independent window's old title drag rectangle must not cover
+        // the real new selector. Keep all of the title and spare left region.
+        drag_width=(std::max)(1.f,x-at.x-gap);
+      } else {
+        ImGui::SetCursorScreenPos(ImVec2(x,at.y+font*1.18f+gap*.35f));
+      }
+      profile_ui::DrawHeaderProfileSelector(runtime,slot,control_width);
+    } else if (slot_width + chip_pad * 2.f <= spare) {
       const float x = at.x + header_width - slot_width - chip_pad * 2.f;
       draw->AddRectFilled(ImVec2(x, at.y), ImVec2(at.x + header_width, at.y + font),
                           ui::ToU32(ui::CurrentTheme().PanelCard()), ui::tokens::kRadiusSmall);
@@ -46659,7 +46679,7 @@ inline void DrawMenuBrand(bool floating) {
       const auto after = ImGui::GetCursorScreenPos();
       const float height = font * 1.18f;
       ImGui::SetCursorScreenPos(at);
-      ImGui::InvisibleButton("##nexus_title_drag", ImVec2(header_width, height), ImGuiButtonFlags_MouseButtonLeft);
+      ImGui::InvisibleButton("##nexus_title_drag", ImVec2(drag_width, height), ImGuiButtonFlags_MouseButtonLeft);
       if (ImGui::IsItemActivated()) menu_host.floating_drag_origin = menu_host.floating_position;
       if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
         const auto delta = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
@@ -46697,7 +46717,16 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
     JumpUiPage(ui::menu_navigation::Page::DIAGNOSTICS);
     ui_open_diagnostics = false;
   }
-  DrawMenuBrand(menu_host.drawn == MenuHostState::Surface::FLOATING && floating_menu_open.load());
+  using PanelPage = ui::menu_navigation::Page;
+  const auto focus_scope = [] {
+    if (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING))
+      ui_selected_pass = std::clamp(ui_selected_pass, 0, static_cast<int>(stack_passes.load()) - 1);
+    return ui_menu_page * 8 + (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING) ? ui_selected_pass : 0);
+  };
+  const int previous_scope=focus_scope();
+  ui::fold_scope=previous_scope;
+  ui::controller::BeginFocus(ui::fold_scope,menu_host.transfer);
+  DrawMenuBrand(menu_host.drawn == MenuHostState::Surface::FLOATING && floating_menu_open.load(),runtime,true);
   ImGui::Separator();
   if (ui::controller::gamepad_mode) {
     const auto style=ui::controller::EffectiveIconStyle();
@@ -46707,7 +46736,6 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
     ui::DrawShortcutGlyph({XINPUT_GAMEPAD_RIGHT_SHOULDER,style});
   }
   ImGui::SetNextItemWidth(-1.f);
-  using PanelPage = ui::menu_navigation::Page;
   const int page = ui::NavigationTabs("##nr_pages", ui::menu_navigation::kPageNames,
       static_cast<int>(ui::menu_navigation::kPageOrder.size()),
       ui::menu_navigation::PagePosition(static_cast<PanelPage>(ui_menu_page)));
@@ -46721,10 +46749,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
   }
   if(ui_monitor_layout_session.open && !MonitorLayoutOnPage() && !ui_monitor_layout_session.close_requested)
     monitor_layout_runtime::RequestClose();
-  if (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING))
-    ui_selected_pass = std::clamp(ui_selected_pass, 0, static_cast<int>(stack_passes.load()) - 1);
-  ui::fold_scope = ui_menu_page * 8 + (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING) ? ui_selected_pass : 0);
-  ui::controller::BeginFocus(ui::fold_scope, menu_host.transfer);
+  ui::fold_scope=focus_scope();
+  if(ui::fold_scope!=previous_scope)ui::controller::BeginFocus(ui::fold_scope,menu_host.transfer);
   ImGui::PushID(ui_menu_page);
   // Only settings pages have expand/collapse commands.
   if (ui_menu_page != static_cast<int>(PanelPage::OVERVIEW)) {

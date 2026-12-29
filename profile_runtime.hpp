@@ -1552,6 +1552,108 @@ inline float QuickMinimumWidth() {
                            title + manage + gap, manage / .40f});
 }
 
+inline int creating_quick_slot = -1;
+
+inline void ChooseQuickSlot(int index, reshade::api::effect_runtime* runtime) {
+  if (index < 0 || index >= 6) return;
+  if (index < 3 || state.slots[index].populated) {
+    Request(Action::SWITCH, index, index < 3 ? runtime : nullptr);
+  } else if (index >= 3) {
+    creating_quick_slot = edit_index = index;
+    ImGui::OpenPopup("create_custom_slot");
+  }
+}
+
+inline void SetQuickSlotPopupWidth(float font) {
+  const float width = (std::max)(1.f, (std::min)(font * 27.f,
+      ImGui::GetIO().DisplaySize.x - ui::tokens::kCardPadding * 2.f));
+  ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.f), ImVec2(width, ImGui::GetIO().DisplaySize.y * .9f));
+}
+
+inline void DrawCreateQuickSlot() {
+  constexpr const char* labels[]{"Lite", "Balanced", "Max"};
+  SetQuickSlotPopupWidth(ImGui::GetFontSize());
+  if (ImGui::BeginPopup("create_custom_slot")) {
+    ImGui::PushTextWrapPos(0.f);
+    ImGui::TextWrapped("%s", Name(creating_quick_slot).c_str());
+    const bool empty =
+        creating_quick_slot >= 3 && creating_quick_slot < 6 && !state.slots[creating_quick_slot].populated;
+    ImGui::BeginDisabled(!empty || !loaded || !writable ||
+                         pending_action != Action::NONE);
+    if (ui::ActionButton(ui::Tr("Save current settings to this slot"),
+                         "create_slot_current")) {
+      SettleSlider(true);
+      Assign(creating_quick_slot, CaptureCurrentSlot(), true);
+      ImGui::CloseCurrentPopup();
+    }
+    if (ImGui::BeginMenu(ui::Tr("Copy from official profile"))) {
+      ImGui::TextWrapped("%s", ui::Tr("Copies the original official template, "
+                                      "without personal changes."));
+      for (int i = 0; i < 3; ++i) {
+        if (ImGui::MenuItem(ui::Tr(labels[i]))) {
+          try {
+            Assign(creating_quick_slot, OfficialTemplate(i));
+            if (!save_failed && state.slots[creating_quick_slot].populated) {
+              Request(Action::SWITCH, creating_quick_slot);
+            }
+          } catch (const std::exception& exception) {
+            notice = exception.what();
+          }
+          ImGui::CloseCurrentPopup();
+        }
+      }
+      ImGui::EndMenu();
+    }
+    ImGui::EndDisabled();
+    if (!empty) {
+      ImGui::TextWrapped(
+          "%s",
+          ui::Tr(
+              "This slot is no longer empty. Review it in Manage profiles."));
+    }
+    if (ui::ActionButton(ui::Tr("Cancel"), "cancel_create_slot")) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::EndPopup();
+  }
+}
+
+// The title in either active modern host and Overview use the same slot
+// switch, save transaction, environment policy and empty-slot creation dialog.
+inline void DrawHeaderProfileSelector(reshade::api::effect_runtime* runtime,
+                                      const std::string& caption, float width) {
+  const bool enabled = loaded && writable && !applying && pending_action == Action::NONE;
+  ImGui::BeginDisabled(!enabled);
+  ImGui::SetNextItemWidth(width);
+  const auto preview=ui::Ellipsize(caption.c_str(),(std::max)(1.f,
+      width-ImGui::GetFrameHeight()-ImGui::GetStyle().FramePadding.x*2.f));
+  int chosen=-1;
+  const bool open=ImGui::BeginCombo("##header_profiles",preview.c_str());
+  if (open) {
+    constexpr const char* custom[]{"Custom 1","Custom 2","Custom 3"};
+    for(int i=0;i<6;++i) {
+      ImGui::PushID(i);
+      std::string unavailable;
+      const bool blocked=loaded&&state.slots[i].populated&&!SlotDisplayAvailable(i,&unavailable);
+      std::string label=SlotLabel(i);
+      if(i>=3 && Name(i)!=ui::Tr(custom[i-3])) label=std::string(ui::Tr(custom[i-3]))+": "+label;
+      ImGui::BeginDisabled(blocked);
+      if(ImGui::Selectable((label+"###header_profile_choice").c_str(),active==i))chosen=i;
+      ImGui::EndDisabled();
+      if(blocked)ui::UnavailableItemTooltip("%s",unavailable.c_str());
+      ImGui::PopID();
+    }
+    ImGui::EndCombo();
+  } else {
+    ui::controller::Track("header_profiles",0,enabled,false,false);
+    ui::ItemTooltip("%s",caption.c_str());
+  }
+  ImGui::EndDisabled();
+  if(chosen>=0)ChooseQuickSlot(chosen,runtime);
+  DrawCreateQuickSlot();
+}
+
 inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float width_limit = 0.f,
                       bool show_current_association = true) {
   Initialize();
@@ -1629,7 +1731,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
     ImGui::PopID();
   }
   if (selected >= 0) {
-    Request(Action::SWITCH, selected, runtime);
+    ChooseQuickSlot(selected, runtime);
   }
   const char* short_names[] = {"Custom 1", "Custom 2", "Custom 3"};
   int chosen_custom = -1;
@@ -1682,68 +1784,9 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
       ImGui::PopID();
     }
   }
-  static int creating = -1;
-  if (chosen_custom >= 3) {
-    if (state.slots[chosen_custom].populated) {
-      Request(Action::SWITCH, chosen_custom);
-    } else {
-      creating = edit_index = chosen_custom;
-      ImGui::OpenPopup("create_custom_slot");
-    }
-  }
+  if(chosen_custom>=3)ChooseQuickSlot(chosen_custom,runtime);
   ImGui::EndDisabled();
-  const auto popup_width = [&]() {
-    const float width = (std::max)(
-        1.f, (std::min)(font * 27.f, ImGui::GetIO().DisplaySize.x -
-                                         ui::tokens::kCardPadding * 2.f));
-    ImGui::SetNextWindowSizeConstraints(
-        ImVec2(width, 0.f), ImVec2(width, ImGui::GetIO().DisplaySize.y * 0.9f));
-  };
-  popup_width();
-  if (ImGui::BeginPopup("create_custom_slot")) {
-    ImGui::PushTextWrapPos(0.f);
-    ImGui::TextWrapped("%s", Name(creating).c_str());
-    const bool empty =
-        creating >= 3 && creating < 6 && !state.slots[creating].populated;
-    ImGui::BeginDisabled(!empty || !loaded || !writable ||
-                         pending_action != Action::NONE);
-    if (ui::ActionButton(ui::Tr("Save current settings to this slot"),
-                         "create_slot_current")) {
-      SettleSlider(true);
-      Assign(creating, CaptureCurrentSlot(), true);
-      ImGui::CloseCurrentPopup();
-    }
-    if (ImGui::BeginMenu(ui::Tr("Copy from official profile"))) {
-      ImGui::TextWrapped("%s", ui::Tr("Copies the original official template, "
-                                      "without personal changes."));
-      for (int i = 0; i < 3; ++i) {
-        if (ImGui::MenuItem(ui::Tr(labels[i]))) {
-          try {
-            Assign(creating, OfficialTemplate(i));
-            if (!save_failed && state.slots[creating].populated) {
-              Request(Action::SWITCH, creating);
-            }
-          } catch (const std::exception& exception) {
-            notice = exception.what();
-          }
-          ImGui::CloseCurrentPopup();
-        }
-      }
-      ImGui::EndMenu();
-    }
-    ImGui::EndDisabled();
-    if (!empty) {
-      ImGui::TextWrapped(
-          "%s",
-          ui::Tr(
-              "This slot is no longer empty. Review it in Manage profiles."));
-    }
-    if (ui::ActionButton(ui::Tr("Cancel"), "cancel_create_slot")) {
-      ImGui::CloseCurrentPopup();
-    }
-    ImGui::PopTextWrapPos();
-    ImGui::EndPopup();
-  }
+  DrawCreateQuickSlot();
   if (show_current_association && active < 0 && loaded) {
     if (width_limit <= 0.f) ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Current game settings")).x);
     ImGui::TextDisabled("%s", ui::Tr("Current game settings"));
@@ -1757,7 +1800,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
     restoring = task_index;
     ImGui::OpenPopup("###restore_profile_confirm");
   }
-  popup_width();
+  SetQuickSlotPopupWidth(font);
   bool restore_open = true;
   if (ImGui::BeginPopupModal(
           (std::string(ui::Tr("Restore official defaults?")) +

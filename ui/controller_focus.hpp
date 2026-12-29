@@ -168,7 +168,8 @@ inline void BeginFocus(int page, bool transfer) {
 
 // A compatibility ImGuiIO can expose a context pointer whose private
 // fields have a different layout. Use the negotiated public functions.
-inline void Track(std::string_view local, unsigned index = 0, bool enabled = true, bool adjustable = false) {
+inline void Track(std::string_view local, unsigned index = 0, bool enabled = true, bool adjustable = false,
+                  bool first_default = true) {
   if (!gamepad_mode || !enabled) return;
   const auto id = ImGui::GetItemID();
   if (!id) return;
@@ -179,7 +180,7 @@ inline void Track(std::string_view local, unsigned index = 0, bool enabled = tru
   focus.candidates.push_back({key, id, ImGui::GetWindowDrawList(),
                              ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), visible});
   const auto& candidate = focus.candidates.back();
-  if (focus.first_visible && visible) {
+  if (focus.first_visible && visible && first_default) {
     focus.first_visible = false;
     focus.requested = IdentityFor(candidate);
   }
