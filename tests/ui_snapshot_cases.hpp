@@ -4683,6 +4683,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         dynamic.generation = 7;
         actual.vfg_applied_multiplier = 2;
         actual.generated_submitted = true;
+        check(!fg_panel::AcceptedVfgDiagnostic(actual, WindowResult::WARMING),
+              "a prior generated count does not override the dynamic writer's current refused state");
+        dynamic.delivery = VfgDynamicDeliveryState::CONFIRMED;
         check(fg_panel::AcceptedVfgDiagnostic(actual, WindowResult::WARMING)
                   == fg_panel::ProgressLabel(fg_panel::Progress::SUBMITTED)
                   && !fg_panel::AcceptedVfgDiagnostic(actual, WindowResult::DISABLED)

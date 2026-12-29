@@ -445,7 +445,8 @@ constexpr const char* ProgressLabel(Progress progress) {
 // receipt does not retract a generated Present that the same writer accepted.
 inline const char* AcceptedVfgDiagnostic(const Runtime& runtime, temporal_backend::WindowResult status) {
   if (status == temporal_backend::WindowResult::WARMING && runtime.current_output
-      && runtime.owner == Owner::NEXUS_VFG && runtime.generated_submitted && !runtime.vfg_failure) {
+      && runtime.owner == Owner::NEXUS_VFG && runtime.generated_submitted && !runtime.vfg_failure
+      && (!runtime.vfg_dynamic || runtime.vfg_dynamic->delivery == temporal_backend::VfgDynamicDeliveryState::CONFIRMED)) {
     return ProgressLabel(runtime.generated_displayed ? Progress::DISPLAYED : Progress::SUBMITTED);
   }
   return nullptr;
