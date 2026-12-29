@@ -64,6 +64,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             .width = wide ? 1280.f : 450.f, .font = 20.f});
       }
     }
+    for (const bool middle : {true, false}) {
+      scenarios.push_back({.id = middle ? "tab-motion-mid" : "tab-motion-end", .action = "tab-motion",
+          .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1280.f, .font = 20.f});
+    }
     for (const int language : {1, 2, 14}) {
       scenarios.push_back({.id = std::string("scene-summary-") + (language == 1 ? "en" : language == 2 ? "de" : "zh"),
           .action = "scene-summary", .language = language, .width = language == 1 ? 1080.f : 450.f, .font = 20.f});
@@ -731,7 +735,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto production_page = [&] {
       using Page = ui::menu_navigation::Page;
       if (scenario.action == "six-page" || scenario.action == "floating-host" || scenario.action == "gamepad-host"
-          || scenario.action == "concept-glass" || scenario.action == "scene-summary") return static_cast<Page>(scenario.page);
+          || scenario.action == "concept-glass" || scenario.action == "scene-summary"
+          || scenario.action == "tab-motion") return static_cast<Page>(scenario.page);
       if (scene_overview) return Page::OVERVIEW;
       if (scene_upscale) return Page::UPSCALING;
       if (sr_snapshot || video_sr_snapshot) return Page::UPSCALING;
@@ -2247,6 +2252,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         lv::SetRequest(previous);
         lv::SetDetailsWanted(detail_previous);
         lv::ForgetConsumed(0);
+      };
+    }
+    if (scenario.action == "tab-motion") {
+      const bool old_motion = runtime::ui_animations.exchange(true);
+      const bool old_system_motion = runtime::ui_system_animations.exchange(true);
+      ui::SetInteractionMotionAllowed(true);
+      ui::ResetInteractionMotion();
+      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW);
+      frame(); frame();
+      click(find(ui::Tr("Upscaling")));
+      check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::UPSCALING)
+                && ui::tab_motion.selection == 2 && ui::tab_motion.animating,
+            "actual tab click changes the page immediately while its underline is still moving");
+      if (scenario.id == "tab-motion-end") {
+        for (int tick = 0; tick < 12; ++tick) frame();
+        check(!ui::tab_motion.animating, "the actual production underline settles after elapsed time");
+      }
+      interaction = scenario.id == "tab-motion-mid"
+          ? "real tab click, selected page active immediately; transient underline"
+          : "same real tab click, steady selected page after the short transition";
+      restore_floating_fixture = [old_motion, old_system_motion] {
+        runtime::ui_animations = old_motion;
+        runtime::ui_system_animations = old_system_motion;
+        ui::SetInteractionMotionAllowed(old_motion && old_system_motion);
+        ui::ResetInteractionMotion();
       };
     }
     if (scenario.action == "concept-glass") {
@@ -6448,6 +6478,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(foreground->VtxBuffer.Size != 0 && data->CmdListsCount != 0
                 && data->CmdLists[data->CmdListsCount - 1] == foreground,
             "F6 notice must reach the foreground mesh above the menu, not only submit hidden text");
+    }
+    if (scenario.action == "tab-motion") {
+      check(ui::tab_motion.animating == (scenario.id == "tab-motion-mid")
+                && runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::UPSCALING),
+            "the captured actual underline distinguishes transition and stable state without delaying page content");
     }
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();

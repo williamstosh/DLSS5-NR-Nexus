@@ -345,11 +345,11 @@ int main() {
     return ui::SwitchVisualPosition(motion_id, before, target, pressed, tick, time);
   };
   check(motion(false, true, true, 10, 1.) == 0.f, "switch begins from its previous value");
-  check(std::abs(motion(true, true, false, 11, 1.07) - .5f) < .001f,
+  check(std::abs(motion(true, true, false, 11, 1.06) - .5f) < .001f,
         "switch transition follows elapsed time, not frame count");
-  check(std::abs(motion(true, false, true, 11, 1.07) - .5f) < .001f,
+  check(std::abs(motion(true, false, true, 11, 1.06) - .5f) < .001f,
         "reversing a live switch continues from its visible position");
-  check(std::abs(motion(false, false, false, 12, 1.14) - .25f) < .001f,
+  check(std::abs(motion(false, false, false, 12, 1.12) - .25f) < .001f,
         "reversed animation converges without a position jump");
   check(motion(false, false, false, 13, 1.22) == 0.f && ui::switch_motion.empty(),
         "completed animations leave no retained entry");
@@ -363,6 +363,41 @@ int main() {
   motion(false, true, true, 31, 3.1);
   ui::ResetInteractionMotion();
   check(ui::switch_motion.empty(), "menu closure releases every transition");
+  const auto tab = [&](int selected, float x, float y, int frame, double time) {
+    return ui::NavigationVisualLine(1234u, 3, 300.f, 44.f, selected,
+        {.x = x, .y = y, .width = 80.f}, frame, time);
+  };
+  check(tab(0, 0.f, 44.f, 1, 4.).x == 0.f, "first tab has its immediate underline");
+  check(tab(1, 100.f, 44.f, 2, 4.01).x == 0.f,
+        "selection indicator starts at the old underline, not the new hit target");
+  check(std::abs(tab(1, 100.f, 44.f, 3, 4.07).x - 50.f) < .001f,
+        "tab underline slides in actual elapsed time");
+  check(std::abs(tab(0, 0.f, 44.f, 3, 4.07).x - 50.f) < .001f,
+        "a quick reversal resumes from the visible indicator");
+  check(tab(0, 0.f, 44.f, 4, 4.20).x == 0.f && !ui::tab_motion.animating,
+        "tab underline settles without extra motion work");
+  const auto wrap = tab(4, 100.f, 90.f, 5, 4.21);
+  check(wrap.x == 100.f && wrap.y == 90.f && wrap.alpha == 0.f,
+        "moving across narrow rows has a destination fade instead of a diagonal path");
+  check(std::abs(tab(4, 100.f, 90.f, 6, 4.27).alpha - .5f) < .001f,
+        "cross-row indicator fades during the short transition");
+  check(tab(4, 100.f, 90.f, 7, 4.34).alpha == 1.f && !ui::tab_motion.animating,
+        "cross-row indicator settles at full contrast");
+  namespace pad = ui::controller;
+  check(pad::FocusFeedbackOpacity(100u, 1, 5.) == 1.f
+            && std::abs(pad::FocusFeedbackOpacity(100u, 2, 5.06) - .5f) < .001f
+            && pad::FocusFeedbackOpacity(100u, 3, 5.13) == 0.f
+            && !pad::focus_feedback.animating,
+        "native focus feedback appears immediately and retires after 120ms");
+  check(pad::FocusFeedbackOpacity(101u, 4, 5.14) == 1.f,
+        "the next real native focus starts a fresh peripheral tick");
+  ui::SetInteractionMotionAllowed(false);
+  check(tab(1, 100.f, 44.f, 8, 5.15).x == 100.f
+            && pad::FocusFeedbackOpacity(102u, 5, 5.15) == 0.f
+            && ui::tab_motion.owner == 0 && !pad::focus_feedback.animating,
+        "the existing reduced-motion preference disables tabs, focus and switches");
+  ui::SetInteractionMotionAllowed(true);
+  ui::ResetInteractionMotion();
   bool switch_value = false;
   ImVec2 switch_center;
   bool pressed = false;
