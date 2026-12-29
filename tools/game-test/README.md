@@ -609,7 +609,7 @@ DX11 局部运动可沿同一帧核对覆盖掩码。Bridge 的 `source_motion_c
 
 核对 `scene-feed.json` 每个样本的 `before`、`after`、`restored`，以及 `set` 和 `restore` 的业务回执。每个阶段的 `*_evidence` 记录开始、读取和结束 QPC、累计计数及 `inputs` 中从零起算的 `first_input` 与 `input_count`。选 `turn` 时各阶段均转镜一次。脚本只恢复已获成功回执、且读回仍为本次目标的项。丢失回执时只查询原请求。缺少完整请求值、其余算法／输入／后端发生变化、失去保护或恢复未确认均无法完成。实际交付另查累计变化与输出记录。
 
-若需进档后再启用 NR，初始配置保持 NR 关闭，准备 `--mode replay`、`--mode read` 或 `--mode read --measure` 时加 `--enable-nr-after-entry`。脚本核对场景和关闭初态，用 DEV 业务命令开启 NR 并单独读回。`scene-feed.json` 的 `pre_enable_state` 记录开启前状态，`initial_state` 使用生效后的读回作为采集基线。完成或失败时，在进程和前台保护仍有效的条件下关闭 NR 并再次读回。检查 `enable_nr` 和 `restore_nr` 的命令回执及读回，恢复未确认时采集失败。
+若需进档后再启用 NR，初始配置保持 NR 关闭，准备 `--mode dx11`（含稀疏运动采样）、`--mode replay`、`--mode read` 或 `--mode read --measure` 时加 `--enable-nr-after-entry`。脚本核对场景和关闭初态，用 DEV 业务命令开启 NR 并单独读回。`scene-feed.json` 的 `pre_enable_state` 记录开启前状态，`initial_state` 使用生效后的读回作为采集基线。完成或失败时，在进程和前台保护仍有效的条件下关闭 NR 并再次读回。检查 `enable_nr` 和 `restore_nr` 的命令回执及读回，恢复未确认时采集失败。
 
 仅 `replay` 要求预设 `NRHookPoint=0`、`NRPasses=2`，第二层选 Upscaled（`NRPass2Stage=2`）或继承第一层。配合 `--enable-nr-after-entry` 时，转镜在录制获准后立即开始，避免高帧率下错过短录制窗口。
 

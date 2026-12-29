@@ -32,8 +32,9 @@ def validate_plan(mode, samples, options):
         if set(options) != {'frames'} or integer(options['frames'], 'frames', 3, 48) % 3:
             raise ValueError('A census takes only frames in groups of three')
     elif mode == 'dx11':
-        if (set(options) - {'sparse_guides'} != {'frames', 'shader', 'crop_width', 'crop_height'}
-                or ('sparse_guides' in options and options['sparse_guides'] is not True)):
+        if (set(options) - {'sparse_guides', 'enable_nr_after_entry'} != {'frames', 'shader', 'crop_width', 'crop_height'}
+                or ('sparse_guides' in options and options['sparse_guides'] is not True)
+                or type(options.get('enable_nr_after_entry', False)) is not bool):
             raise ValueError('Missing or unexpected D3D11 arm options')
         integer(options['frames'], 'frames', 1, 32)
         integer(options['shader'], 'shader', 0, 0xffffffff)
@@ -147,8 +148,8 @@ def prepare(argv):
     if args.stray_meow_prompt:
         options['stray_meow_prompt'] = True
     if args.enable_nr_after_entry:
-        if args.mode not in ('replay', 'read'):
-            parser.error('--enable-nr-after-entry requires --mode replay or read')
+        if args.mode not in ('dx11', 'replay', 'read'):
+            parser.error('--enable-nr-after-entry requires --mode dx11, replay or read')
         options['enable_nr_after_entry'] = True
     if args.mode == 'dx11':
         options.setdefault('frames', 8)
@@ -583,7 +584,7 @@ def capture(run):
     mode, options = plan['mode'], plan['options']
     enable_nr = options.get('enable_nr_after_entry', False)
     arm_options = ({'frames': options['frames']} if mode == 'replay'
-                   else {k: v for k, v in options.items() if k != 'sparse_guides'})
+                   else {k: v for k, v in options.items() if k not in ('sparse_guides', 'enable_nr_after_entry')})
     if enable_nr:
         stop -= 4  # Reserve time to restore and read back the original setting.
     review = out / runner.output_lifecycle.CAPTURE_REVIEW

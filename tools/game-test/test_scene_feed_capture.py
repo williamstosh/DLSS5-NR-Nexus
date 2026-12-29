@@ -400,7 +400,7 @@ class SceneFeedTests(unittest.TestCase):
         self.assertTrue(all(c.args == (self.owner, 4, 0) for c in self.move.call_args_list))
 
     def test_dx11_sparse_trace_uses_original_arm_and_closes_one_session(self):
-        self.start(samples=['static', 'turn'], sparse_guides=True)
+        self.start(samples=['static', 'turn'], sparse_guides=True, enable_nr=True)
 
         @contextmanager
         def trace(out, owner, limit, *, providers_text):
@@ -417,15 +417,18 @@ class SceneFeedTests(unittest.TestCase):
         self.assertEqual(mocked.call_count, 1)
         self.assertEqual(result['trace']['session'], 'test')
         self.assertEqual((self.out / 'capture-review/vfg-display.etl').read_bytes(), b'closed')
-        self.assertTrue(all('sparse_guides' not in r for r in self.requests))
+        self.assertTrue(all('sparse_guides' not in r and 'enable_nr_after_entry' not in r for r in self.requests))
+        self.assertTrue(result['initial_state']['settings']['NeuralUplift'])
+        self.assertFalse(result['restore_nr']['readback']['state']['settings']['NeuralUplift'])
 
     def test_dx11_sparse_trace_is_stopped_on_failed_arm(self):
-        self.start(sparse_guides=True)
+        self.start(sparse_guides=True, enable_nr=True)
         self.fault = 'lost-arm'
         with patch('vfg_capture.trace') as trace:
             with self.assertRaises(OutcomeUnknown):
                 self.run_capture()
             trace.return_value.__exit__.assert_called_once()
+        self.assertFalse(self.enabled)
         self.assertFalse(read(self.out / 'scene-feed.json')['complete'])
 
     def test_replay_uses_existing_command_and_keeps_source_clock(self):
