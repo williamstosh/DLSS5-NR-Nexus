@@ -3344,7 +3344,15 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     NativeFromReShadeProxy(&dx11);
     if (dx11 == nullptr || EnsureBridgeUp(dx11, false) != kBridgeReady) return;
     dx11_section.emplace(dx11);
-    if (!dx11_section->OwnsSection()) return;
+    if (!dx11_section->OwnsSection()) {
+      // The application's own immediate Present of a SINGLETHREADED
+      // device is already serialized by its D3D11 creation contract.
+      // This bridge turn is synchronous; do not require the multithread
+      // interface that those devices do not expose.
+      Microsoft::WRL::ComPtr<ID3D11Device> application_device;
+      dx11->GetDevice(&application_device);
+      if (!application_device || !dx11_context_state::Flags(application_device.Get())) return;
+    }
   }
   std::optional<ngx_serial::PresentTurn> dlaa_turn;
   if (before_nr) {
