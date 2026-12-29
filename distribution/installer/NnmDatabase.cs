@@ -510,6 +510,9 @@ namespace NexusSetup
             return candidates.Count == 1 ? candidates[0] : null;
         }
 
+        // Read-only catalog identity candidates for exact legacy Learn keys.
+        internal IEnumerable<Row> HistoryProfiles() { return games.Values; }
+
         internal IEnumerable<Row> Reports(string gameId)
         {
             return reports.Values.Where(r => r.Str("game_id") == gameId)

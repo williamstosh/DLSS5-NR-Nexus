@@ -12,8 +12,16 @@ using c::Path;
 
 int main(int argc, char** argv) {
   try {
-    c::Require(argc == 2);
+    c::Require(argc == 2 || argc == 3);
     const auto root = std::filesystem::absolute(argv[1]) / L"Contribution";
+    if (argc == 3 && std::string_view(argv[2]) == "--sync-only") {
+      h::Synchronize(root);
+      const auto preview = c::Store(root).Preview();
+      std::cout << preview.games << " games, " << preview.rule_count << " rules, "
+                << preview.calibration_count << " calibrations, " << preview.records << " parts\n";
+      c::Require(preview.games == 2 && preview.rule_count == 2 && preview.calibration_count == 2);
+      return 0;
+    }
     const auto learned = root.parent_path() / L"Learned";
     const auto check = [](bool ok, const char* name) {
       if (!ok) throw std::runtime_error(name);
