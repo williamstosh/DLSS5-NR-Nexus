@@ -437,6 +437,7 @@ inline void LiveFeedback(feed::discovery::Tracker& tracker, feed::MotionAudit& a
   if (result.key) graph.feedback.Observe(result.key, false, sequence);
   if (result.other_rejected) graph.feedback.Observe(result.other_rejected, false, sequence);
   if (result.accepted_motion) {
+    tracker.measured_motion_key = (audit.Measured(result.accepted_motion) ? result.accepted_motion : 0);
     graph.feedback.Observe(result.accepted_motion, true, sequence);
     if (tracker.finished && tracker.proof.other_motion == result.accepted_motion) {
       tracker.velocity.main = result.accepted_motion;

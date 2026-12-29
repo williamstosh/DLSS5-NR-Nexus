@@ -157,7 +157,7 @@ class MotionAuditRing12 {
                                                        nullptr, IID_PPV_ARGS(&resource)));
   }
 
-  bool Prepare(ID3D12Device* device, Slot& slot, bool decode) noexcept {
+  bool Prepare(ID3D12Device* device, Slot& slot, bool decode, bool measure) noexcept {
     if (!signature_) {
       const D3D12_DESCRIPTOR_RANGE ranges[]{
           {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 5},
@@ -185,12 +185,12 @@ class MotionAuditRing12 {
           .NumDescriptors = TABLE * (PASSES + 1), .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
       if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&slot.descriptors)))) return false;
     }
-    return pipeline(LUMA, __scene_audit_luma) && pipeline(COMPARE, __scene_audit_motion)
-        && Target(device, luma_, width_ / 2, height_ / 2, DXGI_FORMAT_R8_UNORM)
-        && Target(device, previous_, width_ / 2, height_ / 2, DXGI_FORMAT_R8_UNORM)
+    return (!measure || (pipeline(LUMA, __scene_audit_luma) && pipeline(COMPARE, __scene_audit_motion)
+            && Target(device, luma_, width_ / 2, height_ / 2, DXGI_FORMAT_R8_UNORM)
+            && Target(device, previous_, width_ / 2, height_ / 2, DXGI_FORMAT_R8_UNORM)
+            && Buffer(device, slot.readback, WORDS * 4, D3D12_HEAP_TYPE_READBACK)))
         && Buffer(device, sums_, WORDS * 4, D3D12_HEAP_TYPE_DEFAULT)
         && Buffer(device, slot.constants, 2 * CB_BYTES, D3D12_HEAP_TYPE_UPLOAD)
-        && Buffer(device, slot.readback, WORDS * 4, D3D12_HEAP_TYPE_READBACK)
         && (!decode || (pipeline(DECODE, __scene_audit_decode)
             && Target(device, coverage_, width_, height_, DXGI_FORMAT_R8_UINT)
             && Target(device, slot.decoded, width_, height_, DXGI_FORMAT_R16G16_FLOAT)));
@@ -308,7 +308,9 @@ class MotionAuditRing12 {
     return std::ranges::any_of(slots_, [](const Slot& slot) { return slot.fields.frame != 0; });
   }
   bool CollectPending(uint64_t completed) noexcept { return Collect(completed); }
-  bool TakeFeedback(bridge::MotionFeedback& result) noexcept { return candidates_.TakeFeedback(result, sequence_); }
+  bool TakeFeedback(bridge::MotionFeedback& result, uint64_t* direct_motion = nullptr) noexcept {
+    return candidates_.TakeFeedback(result, sequence_, direct_motion);
+  }
   bool TakeRejection(uint64_t& key, uint64_t& sequence) noexcept { return candidates_.TakeRejection(key, sequence); }
   bool TakeSelection(uint64_t& motion, uint64_t& depth) noexcept { return candidates_.TakeSelection(motion, depth); }
   bool NeedsAlternate(uint64_t sequence) const noexcept {
@@ -415,7 +417,7 @@ class MotionAuditRing12 {
                                      reading_layout_, profile);
     sequence_ = sequence;
     auto& audit = trial.audit;
-    const bool ready = motion && (State() != Verdict::eRejected || audit.Rest());
+    const bool ready = motion && !trial.learned.Direct() && (State() != Verdict::eRejected || audit.Rest());
     const bool decode = motion && adjacent && State() == Verdict::eProven;
     const auto probe = candidates_.Probe(turn_);
     bool orient = compare_depth;
@@ -435,7 +437,7 @@ class MotionAuditRing12 {
     history_ = 0;
     if (!measure && !decode) return nullptr;
     auto& entry = slots_[slot];
-    if (!Prepare(device, entry, decode)) return abandon();
+    if (!Prepare(device, entry, decode, measure)) return abandon();
 
     Constants cb{}, other{};
     scene_feed::ComparedFields fields;
@@ -604,7 +606,7 @@ class MotionAuditRing12 {
     entry.ticket = trial.ticket;
     if (decode) selected_motion_ = candidate_key;
     entry.submitted = next_signal;
-    if (sparse && decode && (reading.marker || audit.ByMovers() || audit.NoDataShare() > 0)) {
+    if (sparse && decode && (trial.learned.Direct() || reading.marker || audit.ByMovers() || audit.NoDataShare() > 0)) {
       using Empty = temporal_backend::SparseMotionDx12::Empty;
       *sparse = {candidate, velocity_view, width, height, reading.biasX, reading.biasY, reading.scaleX, reading.scaleY,
                  reading.curve, reading.flipped, reading.marker ? Empty::X_ZERO : Empty::XY_ZERO};

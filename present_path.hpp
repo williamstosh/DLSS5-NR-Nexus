@@ -1866,7 +1866,8 @@ struct SceneDepthTurn12 {
     }
     states.velocity = {.owner = input.owner, .key = input.key,
         .reference = pair.continuous ? pair.previous.source.sequence : 0, .width = input.width, .height = input.height,
-        .format = input.format, .state = state, .family = stream.velocity_family12};
+        .format = input.format, .state = state, .family = stream.velocity_family12,
+        .motion_layout = input.motion_layout};
     states.motion = D3D12_RESOURCE_STATE_COMMON;  // The decoded UV field, not the game attachment.
     if (stream.ordinary_depth_owner) stream.ordinary_depth_read_pending = true;
     return true;

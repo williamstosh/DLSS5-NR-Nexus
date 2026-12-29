@@ -202,9 +202,11 @@ inline void FillAttachmentDepth(const PresentSlot& slot, vulkan_backend::NativeG
     if (const auto* velocity = SubmittedAttachment(slot, true)) {
       native.candidate = velocity->guides.candidate;
       native.candidate_key = velocity->guides.candidate_key;
+      native.motion_layout = velocity->guides.motion_layout;
       if (const auto* other = SubmittedAttachment(slot, true, native.candidate_key)) {
         native.other_candidate = other->guides.candidate;
         native.other_candidate_key = other->guides.candidate_key;
+        native.other_motion_layout = other->guides.motion_layout;
       }
     }
   }
@@ -1660,7 +1662,8 @@ inline ID3D12Resource* DecodeVelocityVk(std::shared_ptr<bridge::MotionAuditRing1
       .other_depth = view(other_depth, native.other_depth, native.other_depth.observed_depth, native.other_depth_inverted),
       .camera = camera};
   audit->SetReadingLayout({.route = scene_feed::ReadingLayout::Route::VULKAN, .depth = native.depth.format,
-      .same_grid = native.depth.extent.width == size.width && native.depth.extent.height == size.height});
+      .same_grid = native.depth.extent.width == size.width && native.depth.extent.height == size.height,
+      .source_layout = (velocity && native.motion_layout != native.other_motion_layout ? native.motion_layout : 0)});
   // The color import keeps the whole swapchain image. Each attachment
   // snapshot has already moved its render area to the texture origin.
   audit->SetSourceView(DXGI_FORMAT_UNKNOWN, frame.visible_x, frame.visible_y,

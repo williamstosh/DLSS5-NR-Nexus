@@ -743,6 +743,7 @@ struct GuideSubmission {
       DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
       D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
       ::scene_feed::engine_motion::Family family = ::scene_feed::engine_motion::Family::eNone;
+      uint64_t motion_layout = 0;
     } velocity;
 
     struct Candidates {
@@ -1652,7 +1653,7 @@ struct GuideSubmission {
       const auto height = audit_motion ? raw.height : inputs.depth.height;
       audit->SetReadingLayout({.depth = depth_view.Format,
           .same_grid = inputs.depth.width == width && inputs.depth.height == height,
-          .offset = inputs.depth.x || inputs.depth.y});
+          .offset = inputs.depth.x || inputs.depth.y, .source_layout = raw.motion_layout});
       // A cropped Present color does not move either attachment's origin.
       audit->SetSourceView(DXGI_FORMAT_UNKNOWN, frame.visible_x, frame.visible_y,
                            frame.visible_width, frame.visible_height, false);

@@ -26,6 +26,18 @@ struct MotionReading {
 using ExchangeMotionReading = void(__stdcall*)(uint32_t, MotionReading*, const MotionReading*) noexcept;
 inline ExchangeMotionReading exchange_motion_reading = nullptr;
 
+// Only accept a decoding offered by the current format and engine. The
+// database and the older per-game hint share the same screen-relative names.
+inline int ReadingIndex(std::string_view name, uint32_t count,
+                        const ::scene_feed::live_policy::Hypothesis* readings) noexcept {
+  for (uint32_t i = 0; i < count; ++i) {
+    char reading[32]{};
+    ::scene_feed::live_policy::DescribeHypothesis(readings[i], reading, sizeof(reading));
+    if (name == reading) return static_cast<int>(i);
+  }
+  return -1;
+}
+
 inline int LearnedReading(DXGI_FORMAT format, uint64_t layout, uint32_t count,
                           const ::scene_feed::live_policy::Hypothesis* readings) noexcept {
   if (!exchange_motion_reading || !count || readings[0].declared) return -1;
@@ -42,12 +54,7 @@ inline int LearnedReading(DXGI_FORMAT format, uint64_t layout, uint32_t count,
   std::string_view name(parsed.ptr + 1, end);
   if (!name.ends_with(suffix)) return -1;
   name.remove_suffix(std::string_view(suffix).size());
-  for (uint32_t i = 0; i < count; ++i) {
-    char reading[32]{};
-    ::scene_feed::live_policy::DescribeHypothesis(readings[i], reading, sizeof(reading));
-    if (name == reading) return static_cast<int>(i);
-  }
-  return -1;
+  return ReadingIndex(name, count, readings);
 }
 
 inline void KeepLearnedReading(DXGI_FORMAT format, uint64_t layout,

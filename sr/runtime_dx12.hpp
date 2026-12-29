@@ -287,7 +287,7 @@ struct TaaMotion12 {
         .pass = offer.shape, .local_pass = pass,
         .depth = offer.depth.format,
         .same_grid = offer.depth.width == offer.motion.width && offer.depth.height == offer.motion.height,
-        .offset = view.x || view.y});
+        .offset = view.x || view.y, .source_layout = offer.shader_layout});
     audit.SetSourceView(offer.color.format, view.x, view.y, view.width, view.height);
     return audit.Record(device.Get(), list, offer.color.resource, offer.motion.resource, key,
                         offer.frame, offer.frame - 1, index, completed, slot.signal, view.width, view.height,

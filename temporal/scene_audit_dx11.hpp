@@ -116,6 +116,7 @@ class MotionAudit {
     uint32_t phase_signs = 0, quiet_pairs = 0, pause = 0;
     uint32_t mover_reading = UINT32_MAX;
     uint32_t mirror[::scene_feed::live_policy::kMaxHypotheses]{};
+    bool mirror_ready = false;
     internal::MotionConvention convention;
   };
 
@@ -301,6 +302,9 @@ class MotionAudit {
   bool FlipKnown() const noexcept { return candidates_.Current().audit.FlipKnown(); }
   uint32_t DepthVotes(bool flipped) const noexcept { return orientation_.Votes(flipped); }
   bool ByMovers() const noexcept { return candidates_.Current().audit.ByMovers(); }
+  bool Measured(uint64_t key) const noexcept {
+    return key && candidates_.Current().image.key == key && Pairs() && FlipKnown() && !ByMovers();
+  }
   uint32_t WatchWindows() const noexcept { return candidates_.Current().audit.Windows(); }
   uint32_t Losses() const noexcept { return candidates_.Current().audit.Losses(); }
   // Finish the last comparison after the source stops supplying a second
@@ -356,7 +360,11 @@ class MotionAudit {
     Resources textures;
     textures.inputs[0] = source.color.image;
     textures.inputs[1] = source.velocity.image;
-    return Observe(context, images, textures, output, std::nullopt, false, nullptr, true, &source);
+    const bool proven = Observe(context, images, textures, output, std::nullopt, false, nullptr, true, &source);
+    if (proven && output->motion && Measured(source.velocity.source.id)) {
+      source.ProveMotion();
+    }
+    return proven;
   }
 
   // Live fields are source snapshots, not bindings of a TAA shader. A
@@ -436,7 +444,8 @@ class MotionAudit {
     const ReadingLayout layout{.route = ReadingLayout::Route::DX11, .pass = graph.layout,
         .depth = z_format, .same_grid = z_region.width && z_region.width == motion_width && z_region.height == motion_height,
         .offset = z_region.x || z_region.y || (displayed && (live->motion.active.x || live->motion.active.y)),
-        .upside_down = unity && unity->turned};
+        .upside_down = unity && unity->turned,
+        .source_layout = (unity ? unity->motion_layout : 0)};
     want_motion = want_motion && profile.valid;
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
@@ -474,8 +483,11 @@ class MotionAudit {
     if (displayed && live->motion.key) identity = {live->motion.key, 0};
     auto& trial = candidates_.Select(sequence_, identity[0], identity[1], motion_width, motion_height,
                                      motion.format, motion.format, layout, profile);
-    if (route.turned && !trial.ready && !policy::MirrorMap(trial.readings, trial.count, trial.mirror)) return invalidate();
-    bool check_motion = (want_motion || trial.audit.FlipKnown()) && trial.count
+    if (route.turned && !trial.mirror_ready) {
+      if (!policy::MirrorMap(trial.readings, trial.count, trial.mirror)) return invalidate();
+      trial.mirror_ready = true;
+    }
+    bool check_motion = !trial.learned.Direct() && (want_motion || trial.audit.FlipKnown()) && trial.count
                         && (trial.audit.State() != AuditState::eRejected || trial.audit.Rest());
     if (trial.pause) {
       --trial.pause;
@@ -533,7 +545,7 @@ class MotionAudit {
     // A depth-only consumer may still depend on the proven row order.
     // Keep only the periodic watch until independent edges settle. A
     // disagreement requires fresh evidence, not a switch to the other vote.
-    if (!want_motion && trial.audit.FlipKnown()) {
+    if (!want_motion && trial.audit.FlipKnown() && !trial.learned.Direct()) {
       const auto edges = orientation_.Verdict();
       if (!same_depth || edges != policy::Orient::eUnknown) {
         if (edges != policy::Orient::eUnknown
@@ -553,7 +565,6 @@ class MotionAudit {
     const bool flip_known = trial.audit.FlipKnown();
     trial.paused = trial.pause != 0;
     const auto probe = candidates_.Probe(sequence_);
-    const auto phase = sequence_ % policy::kWatchEveryFrames;
     const auto points = (graph.width / 2 / policy::kAuditStride) * (graph.height / 2 / policy::kAuditStride);
     // live.cpp's watch compares adjacent frames, never two isolated probes.
     check_motion = check_motion && (want_motion || proven) && points >= policy::kMinAuditSamples
@@ -618,7 +629,8 @@ class MotionAudit {
     previous_y_ = camera.jitter_y;
     const float dx = camera.previous_jitter_x - camera.jitter_x;
     const float dy = (camera.previous_jitter_y - camera.jitter_y) * (flip.flipped ? -1.f : 1.f);
-    const bool phase_probe = have_phase && !trial.pending && (trial.convention.Learning() || probe.seed || probe.watch)
+    const bool phase_probe = have_phase && !trial.pending
+                             && (trial.convention.Learning() || (!trial.learned.Direct() && (probe.seed || probe.watch)))
                              && std::abs(dx) > 1.e-5f && std::abs(dy) > 1.e-5f;
     const bool compare_phase = phase_probe && phase_pair && work.history + 1 == sequence_;
     // Unity Built-in writes camera and object motion without raster
@@ -641,7 +653,10 @@ class MotionAudit {
             || policy::MirrorCameraDepth(camera_rows.data(), camera_rows.data(), true));
     if (camera_ready && flip.flipped) policy::TurnCameraRows(camera_rows.data());
     const bool movers = compare && camera_ready && measured < trial.count;
-    const bool fill = camera_ready && output->coverage_insufficient && (use_depth || use_attachment) && oriented;
+    // The stored reading establishes no density. Let the decoder fill
+    // actual empty texels without reporting an unmeasured sparse grid.
+    const bool fill = camera_ready && (output->coverage_insufficient || trial.learned.Direct())
+                      && (use_depth || use_attachment) && oriented;
     // As for a displayed image, publish the audited velocity with its
     // mask while phase measurements are still learning. Only a reading
     // known to contain jitter needs the current raster difference.
@@ -652,7 +667,8 @@ class MotionAudit {
                               && live->depth.key != live->other_depth.key;
     const bool orient = !trial.pending && use_depth && points >= policy::kMinOrientEdges
                         && (paired_depth || ((!check_motion || compare)
-                            && ((!flip_known && edges == policy::Orient::eUnknown) || phase == 1)));
+                            && ((!flip_known && edges == policy::Orient::eUnknown)
+                                || (!trial.learned.Direct() && sequence_ % policy::kWatchEveryFrames == 1))));
     const bool seed = probe.rotating && probe.seed && want_motion && points >= policy::kMinAuditSamples;
     const bool measure = check_motion || phase_probe || seed || orient;
     if (!measure && !publish && !use_depth) return proven;

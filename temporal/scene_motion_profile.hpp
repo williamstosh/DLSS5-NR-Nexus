@@ -16,6 +16,7 @@
 #include "../third_party/mfg-unlocker/source/native/scene_feed/engine_motion.h"
 #include "dev_xefg_stage_timing.hpp"
 #include "scene_motion_reading.hpp"
+#include "scene_rule.hpp"
 
 namespace renodx::addons::dlss5::scene_feed {
 
@@ -33,6 +34,9 @@ struct ReadingLayout {
   uint64_t local_pass = 0;
   DXGI_FORMAT depth = DXGI_FORMAT_UNKNOWN;
   bool same_grid = false, offset = false, upside_down = false;
+  // Additional stable binding identity for producers which historically
+  // supplied no pass to LearnedMotion. Preserve their @screen2 hints.
+  uint64_t source_layout = 0;
 
   uint64_t Signature() const noexcept {
     return family_policy::ReadingSignature(static_cast<uint32_t>(route), local_pass ? local_pass : pass, depth, same_grid, offset);
@@ -40,6 +44,13 @@ struct ReadingLayout {
 
   uint64_t ScreenSignature() const noexcept {
     return family_policy::ReadingSignature(static_cast<uint32_t>(route), pass, depth, same_grid, offset);
+  }
+
+  uint64_t RuleSignature() const noexcept {
+    if (source_layout) {
+      return family_policy::ReadingSignature(static_cast<uint32_t>(route), source_layout, depth, same_grid, offset);
+    }
+    return pass ? ScreenSignature() : 0;
   }
 };
 
@@ -107,8 +118,8 @@ inline std::optional<double> CameraMotionPixels(uint32_t measured, const uint32_
   return static_cast<double>(sum) / (65536. * words[CAMERA_OFFSET]);
 }
 
-// One soft suggestion per live observer. The current images must win the
-// normal GPU comparison again. Keep no resources, costs or proof state.
+// A stream or @screen2 suggestion must win on current images. Only a
+// confirmed decoder for this producer may take the existing Carry path.
 class LearnedMotion {
   struct Key {
     uint64_t layout = 0;
@@ -120,6 +131,9 @@ class LearnedMotion {
   family_policy::Hypothesis reading_;
   uint64_t screen_layout_ = 0;
   bool upside_down_ = false;
+  database::Key rule_;
+  uint32_t expected_screen_ = UINT32_MAX;
+  bool waiting_ = false, direct_ = false, learning_rule_ = false;
 
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t started_ = 0;
@@ -132,7 +146,8 @@ class LearnedMotion {
     TraceLoggingWrite(timing::Provider(), "SceneMotionReading", TraceLoggingLevel(5),
         TraceLoggingString(event, "Event"), TraceLoggingString(origin_, "Hint"),
         TraceLoggingUInt64(started_, "StartQpc"), TraceLoggingUInt64(timing::Qpc(), "ObservedQpc"),
-        TraceLoggingUInt64(screen_layout_, "Layout"), TraceLoggingUInt32(current_.format, "Format"),
+        TraceLoggingUInt64(rule_.layout ? rule_.layout : screen_layout_, "Layout"),
+        TraceLoggingUInt32(current_.format, "Format"),
         TraceLoggingBool(upside_down_, "Turned"), TraceLoggingUInt32(expected_, "Expected"),
         TraceLoggingUInt32(audit.Best(), "Best"), TraceLoggingUInt32(audit.Pairs(), "Pairs"),
         TraceLoggingUInt32(audit.Skipped(), "Skipped"), TraceLoggingBool(audit.FlipKnown(), "FlipKnown"),
@@ -141,14 +156,80 @@ class LearnedMotion {
 #endif
 
  public:
+  bool Direct() const noexcept { return direct_; }
+  uint64_t RuleLayout() const noexcept { return rule_.layout; }
+  bool Matches(const database::Key& key) const noexcept {
+    return rule_.layout == key.layout && rule_.format == key.format && rule_.route == key.route && rule_.api == key.api;
+  }
+  const database::Key* LearningRule() const noexcept { return learning_rule_ ? &rule_ : nullptr; }
+  bool Waiting() const noexcept { return waiting_; }
+
+  bool Lookup(family_policy::Audit& audit, uint32_t count, const family_policy::Hypothesis* readings,
+              bool starting = false) noexcept {
+    learning_rule_ = false;
+    if (!rule_.layout) return false;
+    waiting_ = !database::Ready();
+    if (waiting_) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto lookup_started = temporal_backend::xefg_stage_timing::Qpc();
+#endif
+    const auto found = database::Lookup(rule_);
+    if (!found.Known() || found.recipe.count || found.recipe.value[sizeof(found.recipe.value) - 1]) return false;
+    const int match = ReadingIndex(found.recipe.value, count, readings);
+    if (match < 0) return false;
+    learning_rule_ = found.state == database::State::LEARNING;
+    expected_screen_ = static_cast<uint32_t>(match);
+    const auto index = TurnedReading(expected_screen_, count, readings, upside_down_);
+    // The database can finish loading after the current stream has
+    // produced an independent result. Never overwrite that observation.
+    if (!starting && audit.FlipKnown() && !audit.ByMovers()) {
+      direct_ = found.Direct() && audit.Best() == index;
+      return true;
+    }
+    direct_ = found.Direct();
+    if (direct_) {
+      audit.Carry(count, readings, index, true);
+    } else {
+      if (starting) {
+        audit.Start(count, readings);
+      }
+      audit.Hint(index);
+    }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    expected_ = index;
+    started_ = lookup_started;
+    origin_ = (found.source == database::Source::LOCAL ? "local" : "database");
+    Report(direct_ ? "direct" : "start", audit);
+#endif
+    return true;
+  }
+
   void Start(const MotionProfile& profile, family_policy::Audit& audit, DXGI_FORMAT format, uint32_t count,
              const family_policy::Hypothesis* readings, const ReadingLayout& layout,
              DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN) noexcept {
     current_ = {layout.Signature(), view == DXGI_FORMAT_UNKNOWN ? format : view, profile.family};
     screen_layout_ = layout.ScreenSignature();
     upside_down_ = layout.upside_down;
+    waiting_ = direct_ = false;
+    expected_screen_ = UINT32_MAX;
+    rule_ = {};
+    if (count && !readings[0].declared) {
+      rule_ = {.field = database::Field::MOTION, .format = static_cast<uint32_t>(current_.format),
+               .layout = layout.RuleSignature(), .method = "motion.decode"};
+      switch (layout.route) {
+        case ReadingLayout::Route::DX11: rule_.api = database::Api::DX11; break;
+        case ReadingLayout::Route::DX12:
+        case ReadingLayout::Route::TAA_DX12: rule_.api = database::Api::DX12; break;
+        case ReadingLayout::Route::VULKAN: rule_.api = database::Api::VULKAN; break;
+        case ReadingLayout::Route::CARRIER: rule_.route = database::Route::CARRIER; break;
+      }
+    }
+    if (Lookup(audit, count, readings, true)) return;
     profile.Start(audit, format, count, readings, upside_down_);
     if (!count || readings[0].declared) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    started_ = temporal_backend::xefg_stage_timing::Qpc();
+#endif
     const auto local = current_ == saved_ ? motion_policy::IndexOf(readings, count, reading_) : count;
     const int learned = local < count ? -1 : LearnedReading(current_.format, screen_layout_, count, readings);
     if (local < count || learned >= 0) {
@@ -156,27 +237,39 @@ class LearnedMotion {
       audit.Hint(TurnedReading(screen, count, readings, upside_down_));
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
-    started_ = temporal_backend::xefg_stage_timing::Qpc();
     expected_ = audit.Measured();
     origin_ = local < count ? "stream" : learned >= 0 ? "config" : audit.Hinted() ? "engine" : "none";
     Report("start", audit);
 #endif
   }
 
-  void Keep(const family_policy::Audit& audit, uint32_t count, const family_policy::Hypothesis* readings) noexcept {
-    if (!audit.FlipKnown() || audit.ByMovers() || audit.Best() >= count || readings[audit.Best()].declared) return;
+  void Keep(family_policy::Audit& audit, uint32_t count, const family_policy::Hypothesis* readings) noexcept {
+    if (direct_ || !audit.FlipKnown() || audit.ByMovers() || audit.Best() >= count || readings[audit.Best()].declared) return;
     saved_ = current_;
-    reading_ = readings[TurnedReading(audit.Best(), count, readings, upside_down_)];
+    const auto screen = TurnedReading(audit.Best(), count, readings, upside_down_);
+    reading_ = readings[screen];
 #if defined(NR_NEXUS_DEV_CONTROL)
     Report("proven", audit);
 #endif
     KeepLearnedReading(current_.format, screen_layout_, reading_);
+    if (!rule_.layout || waiting_) return;
+    database::Recipe recipe;
+    if (expected_screen_ < count && screen != expected_screen_) {
+      family_policy::DescribeHypothesis(readings[expected_screen_], recipe.value, sizeof(recipe.value));
+      database::Record(rule_, recipe, database::Evidence::CONTRADICTION);
+    }
+    family_policy::DescribeHypothesis(reading_, recipe.value, sizeof(recipe.value));
+    database::Record(rule_, recipe, database::Evidence::PROVEN);
+    expected_screen_ = screen;
+    Lookup(audit, count, readings);
   }
 
   void Add(family_policy::Audit& audit, const family_policy::AuditPair& pair, uint32_t count,
            const family_policy::Hypothesis* readings, std::optional<double> camera_pixels) noexcept {
+    if (direct_) return;
     const bool known = audit.FlipKnown();
     const auto before = audit.Best();
+    const auto losses = audit.Losses();
     // live.cpp: without a measurement, do not count a neutral image
     // against a known reading. Informative pairs still reach Audit::Add.
     const bool moved = camera_pixels && *camera_pixels >= family_policy::kCameraMovedPixels;
@@ -185,6 +278,14 @@ class LearnedMotion {
 #if defined(NR_NEXUS_DEV_CONTROL)
       Report("lost", audit);
 #endif
+      if (audit.Losses() != losses && expected_screen_ < count
+          && expected_screen_ == TurnedReading(before, count, readings, upside_down_)) {
+        database::Recipe lost;
+        family_policy::DescribeHypothesis(readings[expected_screen_], lost.value, sizeof(lost.value));
+        database::Record(rule_, lost, database::Evidence::CONTRADICTION);
+        expected_screen_ = UINT32_MAX;
+        learning_rule_ = false;
+      }
       if (current_ == saved_) saved_ = {};
       return;
     }
@@ -269,10 +370,15 @@ class MotionAudits {
                 DXGI_FORMAT view, DXGI_FORMAT format, const ReadingLayout& layout, const MotionProfile& profile) noexcept {
     const family_policy::ProofMemory::Texture image{key, width, height, view, layout.Signature(),
                                                     motion_policy::OwnEncoding(profile.family)};
+    const bool database_ready = database::Ready();
+    const auto rule_layout = database_ready ? layout.RuleSignature() : 0;
     uint32_t index = 0;
     for (uint32_t i = 0; i < entries_.size(); ++i) {
       const auto& one = entries_[i];
-      if (one.ticket && one.image.key == key && one.partner == partner) {
+      // One texture may alternate between two pass shapes. Reuse both
+      // audits without carrying a confirmed decoder to the other pass.
+      if (one.ticket && one.image.key == key && one.partner == partner
+          && (!database_ready || !one.count || one.learned.RuleLayout() == rule_layout)) {
         index = i;
         break;
       }
@@ -283,7 +389,9 @@ class MotionAudits {
     const auto& was = item.image;
     const bool same = was.key == key && item.partner == partner && was.width == width && was.height == height
                       && was.format == view && was.own == image.own
-                      && family_policy::LayoutMemory::Follows(true, was.layout, image.layout);
+                      && family_policy::LayoutMemory::Follows(true, was.layout, image.layout)
+                      && (database_ready ? !item.count || item.learned.RuleLayout() == rule_layout
+                                         : !item.learned.Direct());
     if (!same) {
       item = {};
       item.image = image;
@@ -292,15 +400,27 @@ class MotionAudits {
       item.count = profile.Build(format, item.readings);
       item.learned = suggestion;
       item.learned.Start(profile, item.audit, format, item.count, item.readings, layout, view);
-    } else if (profile.family != motion_policy::Family::eNone && !item.audit.Hinted()
-               && item.audit.State() == family_policy::AuditState::eLearning) {
-      // Engine evidence can arrive after the first scene.
-      profile.Hint(&item.audit, format, item.count, item.readings, layout.upside_down);
+    } else {
+      if (item.learned.Waiting() && database_ready) {
+        const bool proven = item.audit.FlipKnown() && !item.audit.ByMovers();
+        item.learned.Lookup(item.audit, item.count, item.readings);
+        if (proven) {
+          item.learned.Keep(item.audit, item.count, item.readings);
+        }
+      }
+      if (profile.family != motion_policy::Family::eNone && !item.audit.Hinted()
+          && item.audit.State() == family_policy::AuditState::eLearning) {
+        // Engine evidence can arrive after the first scene.
+        profile.Hint(&item.audit, format, item.count, item.readings, layout.upside_down);
+      }
     }
     // Promotion takes effect on the frame that actually binds the winner.
-    if (resources_.Take(key, width, height, format, image.layout, sequence, item.audit)) {
+    if (!item.learned.Direct() && resources_.Take(key, width, height, format, image.layout, sequence, item.audit)) {
       item.learned.Keep(item.audit, item.count, item.readings);
       if (item.audit.FlipKnown() && !item.audit.ByMovers()) suggestion = item.learned;
+    }
+    if (missing_.key.layout && (!item.learned.Matches(missing_.key) || item.audit.State() == family_policy::AuditState::eProven)) {
+      missing_.Clear();
     }
     item.last = sequence;
     return item;
@@ -314,10 +434,21 @@ class MotionAudits {
     item.learned.Add(item.audit, pair, item.count, item.readings, camera_pixels);
     if (state != item.audit.State()) {
       if (item.audit.State() == family_policy::AuditState::eRejected) {
+        // The image audit exhausted its informative pairs. A pause,
+        // failed lookup or delayed result for a retired layout says nothing.
+        const auto* rule = item.learned.LearningRule();
+        if (rule && !missing_.key.layout && Current().learned.Matches(*rule)
+            && Current().audit.State() != family_policy::AuditState::eProven) {
+          missing_.key = *rule;
+          database::Record(*rule, {}, database::Evidence::MISSING);
+        }
         if (feedback_.key && feedback_.key != item.image.key) feedback_.other_rejected = feedback_.key;
         feedback_.key = item.image.key;
         feedback_.sequence = frame;
       } else if (item.audit.State() == family_policy::AuditState::eProven) {
+        if (missing_.key.layout && item.learned.Matches(missing_.key)) {
+          missing_.Clear();
+        }
         feedback_.accepted_motion = item.image.key;
         if (!feedback_.key) feedback_.sequence = frame;
       }
@@ -344,7 +475,7 @@ class MotionAudits {
         if (!feedback_.key) feedback_.sequence = fields.frame;
       }
     }
-    if (!owner || !fields.count || !main.compared) return;
+    if (!owner || owner->learned.Direct() || !fields.count || !main.compared) return;
     main.velocityKey = owner->image.key;
     other.velocityKey = fields.motion;
     other.velocityFormat = fields.format;
@@ -362,11 +493,16 @@ class MotionAudits {
     }
   }
 
-  bool TakeFeedback(bridge::MotionFeedback& result, uint64_t sequence = 0) noexcept {
+  bool TakeFeedback(bridge::MotionFeedback& result, uint64_t sequence = 0, uint64_t* direct_motion = nullptr) noexcept {
+    if (direct_motion) *direct_motion = 0;
     const auto& current = Current();
     if (!sequence) sequence = current.last;
     if (std::exchange(reported_, sequence) != sequence && current.audit.State() == family_policy::AuditState::eProven) {
       feedback_.standing_motion = current.image.key;
+      if (current.learned.Direct() && !feedback_.accepted_motion && !feedback_.key && !feedback_.other_rejected) {
+        feedback_.accepted_motion = current.image.key;
+        if (direct_motion) *direct_motion = current.image.key;
+      }
       if (!feedback_.sequence) feedback_.sequence = sequence;
     }
     result = std::exchange(feedback_, {});
@@ -392,15 +528,21 @@ class MotionAudits {
     bool seed, watch, rotating;
   };
   Window Probe(uint64_t sequence) const noexcept {
+    const bool direct = Current().learned.Direct();
     uint32_t active = 1;
-    bool seed = false;
+    bool seed = false, other_audit = false;
     for (const auto& item : entries_) {
       if (&item == &Current() || !item.ticket || sequence - item.last >= entries_.size()) continue;
       ++active;
+      if (item.learned.Direct() || !item.count) continue;
+      other_audit = true;
       seed |= item.Learning() && !item.paused;
     }
+    // A rotating, still unknown attachment may need this colour as its
+    // previous frame. Never compare the direct attachment itself.
+    if (direct && !other_audit) return {};
     const auto phase = sequence % family_policy::kWatchEveryFrames;
-    return {seed || phase < active, phase && phase <= active, active > 1};
+    return {seed || phase < active, !direct && phase && phase <= active, active > 1};
   }
 
   bool NeedsAlternate(uint64_t sequence) const noexcept {
@@ -416,6 +558,24 @@ class MotionAudits {
   LearnedMotion suggestion;
 
  private:
+  // A notice belongs to this live output, never to the copied learning
+  // suggestion. Its lifetime ends with the layout, reset or stream.
+  struct Missing {
+    database::Key key;
+    Missing() = default;
+    Missing(Missing&& other) noexcept : key(std::exchange(other.key, {})) {}
+    Missing& operator=(Missing&& other) noexcept {
+      Clear();
+      key = std::exchange(other.key, {});
+      return *this;
+    }
+    ~Missing() { Clear(); }
+    void Clear() noexcept {
+      if (key.layout) {
+        database::Record(std::exchange(key, {}), {}, database::Evidence::AVAILABLE);
+      }
+    }
+  } missing_;
   family_policy::ResourceAudit resources_;
   bridge::MotionFeedback feedback_;
   uint64_t reported_ = 0;
