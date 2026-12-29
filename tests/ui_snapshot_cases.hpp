@@ -6585,7 +6585,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         hover(find("status_details"), summary_tip.c_str(), nullptr);
         resize(1500.f);
         const auto monitor = find("status_details");
-        const std::string summary = std::string(ui::Tr("Monitor")) + " · " + monitor_key;
+        const bool unbound_monitor = std::string_view(monitor_key) == ui::Tr("Unbound");
+        const std::string summary = std::string(ui::Tr("Monitor")) +
+            (unbound_monitor ? "###status_details" : std::string(" · ") + monitor_key);
         const bool visible = monitor.window->InnerClipRect.Contains(monitor.rect.GetCenter());
         check(visible && monitor.label.starts_with(summary),
               "the visible native Overview monitor link carries the current keyboard shortcut");

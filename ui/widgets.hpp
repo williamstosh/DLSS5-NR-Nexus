@@ -1156,7 +1156,7 @@ inline bool DrawOverviewMonitorLink(const StatusSummaryFields& fields, const std
     if (!binding_name.empty()) binding_name += " / ";
     binding_name += controller::ChordName(glyph.buttons, glyph.style);
   }
-  MonitorActionTooltip(fields, binding_name);
+  MonitorActionTooltip(fields, binding_name.empty() ? Tr("Unbound") : binding_name);
   if (wrap_key) ImGui::TextWrapped("%s", key.c_str());
   if (glyph && !inline_glyph) {
     if (wrap_key) SameLineIfFits(icon_width);
