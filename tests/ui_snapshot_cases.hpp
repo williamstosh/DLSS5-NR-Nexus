@@ -6485,6 +6485,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 "minimal monitor renders all three short feature labels");
           check(std::abs(nr->rect.Min.y-sr->rect.Min.y)<=2.f&&std::abs(nr->rect.Min.y-fg->rect.Min.y)<=2.f,
                 "the actual NR, SR and FG status labels occupy one row at real monitor widths and DPI");
+          check(std::abs((sr->rect.Min.x-nr->rect.Max.x)-(fg->rect.Min.x-sr->rect.Max.x))<=2.f,
+                "the three compact feature status items have a consistent space between them");
           const auto& data=window_evidence.instruments;
           std::vector<const TextItem*> labels;
           for (const auto id:ui::instruments::kDefaults) {

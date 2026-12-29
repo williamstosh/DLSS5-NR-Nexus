@@ -181,8 +181,10 @@ inline void DrawMonitorFeatureStatus(ImDrawList* draw, ImVec2 center, float size
 inline void DrawMinimalFeatureStates(const MonitorInputs& inputs) {
   const char* labels[]{"NR","SR","FG"};
   const MonitorFeatureState states[]{NrMonitorFeature(inputs.card),inputs.sr_state,inputs.fg_state};
-  const float font = ImGui::GetFontSize();
   const float available = ImGui::GetContentRegionAvail().x;
+  StyleScope muted;
+  muted.FontSize(SmallFontSize()*.90f).Color(ImGuiCol_Text,CurrentTheme().text_secondary);
+  const float font = ImGui::GetFontSize();
   float text_width = 0.f;
   for (const auto* label : labels) text_width += ImGui::CalcTextSize(label).x;
   const float icon_margin = font*.27f;
@@ -190,8 +192,8 @@ inline void DrawMinimalFeatureStates(const MonitorInputs& inputs) {
       (available-text_width-3.f*icon_margin)/3.f));
   const float gap = (std::min)(font*.95f, (std::max)(0.f,
       (available-text_width-3.f*(icon_margin+icon_size))*.5f));
-  StyleScope muted;
-  muted.Color(ImGuiCol_Text,CurrentTheme().text_secondary);
+  const float group_width=text_width+3.f*(icon_margin+icon_size)+2.f*gap;
+  ImGui::SetCursorPosX(ImGui::GetCursorPosX()+(std::max)(0.f,(available-group_width)*.5f));
   for (size_t i = 0; i < std::size(labels); ++i) {
     if (i) ImGui::SameLine(0.f,gap);
     ImGui::TextUnformatted(labels[i]);
