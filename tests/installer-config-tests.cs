@@ -183,7 +183,7 @@ class NnmConfigHarness {
     Check(svc.ImportPreset(modern,file).Count==0,"local estimation cannot be imported from Full");
     svc.ExportPreset(modern,outFile,"full");
     Check(!File.ReadAllText(outFile).Contains("NRTemporalGuideEstimation")&&meta.Value=="2","excluded estimation cannot leak through unknown fields, missing guide keeps its value");
-    Check(svc.Save(modern,Change(guide,"0")).Status=="Saved"&&File.ReadAllText(archiveIni).Contains("NRPresentGuides=0"),"save archived zero to missing game INI");
+    var archivedZero=svc.Save(modern,Change(guide,"0")); Check(archivedZero.Status=="Saved"&&File.ReadAllText(archiveIni).Contains("NRPresentGuides=0"),"save archived zero to missing game INI: "+archivedZero.Reason);
     Check(svc.SaveCustomSlot(modern,"custom_slot_1","Legacy").Status=="Saved","new slot with archived game value");
     var custom=NnmConfigService.Obj(NnmConfigService.Obj(modern.Profile["slots"])["custom_slot_1"]);
     Check(!NnmConfigService.Obj(custom["snapshot"]).ContainsKey(guide),"new quality slot omits archived game metadata");
@@ -289,7 +289,7 @@ class NnmConfigHarness {
     Check(import(d,"full",backup).Count==1&&import(d,"full",backup)[mode]=="0","Full explicit follow-game prevents migration");
     if(d.SingleProfiles){
         var maskIni=Path.Combine(root,"manager-mask-type.ini");
-        File.WriteAllText(maskIni,"[RenoDX.DLSS5]\nNRIntensity=0.75\n");
+        File.WriteAllText(maskIni,"[ADDON]\nAddonPath=Game");
         var maskDoc=svc.Open(exe,version,maskIni);
         var maskRequest=svc.PresetValues(maskDoc,"official_lite");
         maskRequest["NRIntensity"]="0.9";
@@ -306,7 +306,9 @@ class NnmConfigHarness {
             &&Object.Equals(maskLast["NRPass2ControlMaskFollowPass1"],false)
             &&Object.Equals(maskLast["NRPass3ControlMaskFollowPass1"],true)
             &&Object.Equals(maskLast["NRPass4ControlMaskFollowPass1"],true)
-            &&File.ReadAllText(maskIni).Contains("NRIntensity=0.9"),
+            &&File.ReadAllText(maskIni).Contains("NRIntensity=0.9")
+            &&File.ReadAllLines(maskIni).Count(line=>line=="[RenoDX.DLSS5]")==1
+            &&File.ReadAllText(maskIni).Contains("[ADDON]\nAddonPath=Game"),
             "official explicit strength and all three real mask booleans serialize with exact current semantics");
         // Reopen a file produced by the earlier Manager preview. The next
         // profile save preserves existing selections and restores actual types.

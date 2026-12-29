@@ -144,9 +144,12 @@ namespace NexusSetup
             if(begin<0)
             {
                 string all=String.Concat(lines);
-                list.Clear();list.Add(all);
+
                 if(all.Length>0&&!all.EndsWith("\n")&&!all.EndsWith("\r"))list.Add(Newline);
-                list.Add("["+section+"]"+Newline+key+"="+value+Newline);
+                // Keep each inserted line separately addressable by Locate.
+                // A multi-line element hides its section from later edits.
+                list.Add("["+section+"]"+Newline);
+                list.Add(key+"="+value+Newline);
             }
             else
             {
