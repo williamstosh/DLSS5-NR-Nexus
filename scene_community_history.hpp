@@ -9,6 +9,7 @@
 
 #include "scene_community.hpp"
 #include "scene_database_store.hpp"
+#include "scene_database_validate.hpp"
 
 namespace renodx::addons::dlss5::scene_feed::database::history {
 
@@ -203,12 +204,49 @@ inline void Observe(const Path& root, const Path& learned, Json binding) noexcep
   } catch (...) {}
 }
 
+inline Json FindHistoricalBinding(const Path& path, const Json& games, uint64_t revision) {
+  if (!games.is_array()) return nullptr;
+  const auto file = internal::ReadDisk(path, internal::MAX_SNAPSHOT_BYTES);
+  if (file.error || file.bytes.empty()) return nullptr;
+  const auto raw = Json::parse(file.bytes, nullptr, false);
+  if (!raw.is_object() || !raw.contains("schema_version") || raw["schema_version"] != 1
+      || !raw.contains("producer_build") || !raw["producer_build"].is_string()) return nullptr;
+  const auto build = raw.at("producer_build").get<std::string>();
+  if (build.empty()) return nullptr;
+  Json match;
+  for (const auto& game : games) {
+    // Only explicit catalog facts plus the actual stored producer version can
+    // reconstruct a key. No guessed empty app IDs or alternate versions.
+    if (!game.at("app_id").is_string()) continue;
+    const auto id = game.at("app_id").get<std::string>();
+    if (id.empty()) continue;
+    for (const auto& exe_row : game.at("executables")) {
+      const auto exe = exe_row.get<std::string>();
+      catalog::Application app{.executable = exe, .app_id = id, .build = build};
+      const Json tuple{{"executable", exe}, {"app_id", id}, {"exe_version", build}};
+      if (!PublicData(tuple) || LearnedKey(tuple) != path.stem().string()) continue;
+      // An old process could inherit its Steam environment. A shared basename
+      // cannot establish its producer from that value alone; wait for an actual
+      // manifest-bound observation instead.
+      auto executable_only = app;
+      executable_only.app_id.clear();
+      if (catalog::Identify(games, executable_only) != &game) continue;
+      auto found = Binding(path, app, "", "", games, revision, 0);
+      if (found.is_null() || found.at("game_id") != game.at("game_id")) continue;
+      found["identity"]["matched_by"] = "catalog-and-legacy-key";
+      if (!match.is_null() && match.at("game_id") != found.at("game_id")) return nullptr;
+      match = std::move(found);
+    }
+  }
+  return match;
+}
 // Menu/NNM inventory is outside the rendering path. Only known key sidecars
 // are tried, never other game directories, fabricated versions or hash search.
 inline void Synchronize(const Path& root) noexcept {
   try {
     if (!root.is_absolute()) return;
     size_t unassociated = 0, invalid = 0;
+    std::optional<LocalSnapshot> catalog_snapshot;
     const auto directory = root.parent_path() / L"Learned";
     if (std::filesystem::exists(directory)) {
       for (const auto& entry : std::filesystem::directory_iterator(directory)) {
@@ -217,7 +255,18 @@ inline void Synchronize(const Path& root) noexcept {
         const auto key = path.stem().string();
         if (!community::Hex(key, 64)) continue;
         try {
-          const auto binding = community::Read(root / L"history" / (key + ".json"));
+          auto binding = community::Read(root / L"history" / (key + ".json"));
+          if (binding.is_null() || (binding.at("game_id").is_null() && !binding.at("conflict").get<bool>())) {
+            if (!catalog_snapshot) {
+              catalog_snapshot = LoadSnapshot(DatabasePaths({}, root.parent_path()), &Validate);
+            }
+            if (catalog_snapshot->document.is_object()) {
+              const auto candidate = FindHistoricalBinding(path, catalog_snapshot->document.at("games"), catalog_snapshot->version);
+              if (!candidate.is_null()) {
+                binding = Register(root, candidate);
+              }
+            }
+          }
           const auto status = Project(root, path, binding);
           if (status == Result::UNASSOCIATED) ++unassociated;
           if (status == Result::FAILED) ++invalid;

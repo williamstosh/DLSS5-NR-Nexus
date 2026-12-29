@@ -89,11 +89,22 @@ int main(int argc, char** argv) {
           "exact later identity closes original historical record");
     h::Register(root, s);
     const auto legacy_binding = h::Binding(legacy_path, legacy, "789", "", games, 8, 64);
+    check(h::FindHistoricalBinding(legacy_path, games, 8).is_null(), "no guessed producer version for original v1");
+    check(h::FindHistoricalBinding(old_path, games, 8).is_null(), "shared executable needs real producer attribution");
+    const k::Application offline{"Other.exe", "789", "2.0", "Unity"};
+    const auto offline_path = app_path(offline);
+    check(k::Merge(offline_path, a, std::span(proofs).first(1), offline.build) == ERROR_SUCCESS,
+          "old untouched unique executable record with actual producer build");
+    const auto recovered = h::FindHistoricalBinding(offline_path, games, 8);
+    check(h::Exact(recovered, offline_path.stem().string()) && recovered["game_id"] == "third" &&
+          recovered["identity"]["matched_by"] == "catalog-and-legacy-key" &&
+          !recovered["identity"].contains("app_id"), "exact catalog/producer key recovery without replaying game or claiming manifest");
+    h::Register(root, recovered);
     h::Register(root, legacy_binding);
     h::Synchronize(root);
     const auto preview = c::Store(root).Preview();
     check(c::Read(root / L"history-pending.json")["unassociated"] == 1 &&
-          preview.games == 3 && preview.rule_count == 6 && preview.calibration_count == 6,
+          preview.games == 3 && preview.rule_count == 7 && preview.calibration_count == 7,
           "cross-game scope aggregation, no duplicate Bridge/Carrier or invented legacy event");
     std::set<std::string> expected_ids, actual_ids;
     for (const auto& row : original.at("records")) {
