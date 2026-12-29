@@ -249,6 +249,7 @@ def export(ref,version):
         "NRPresentGuides":({"0":"Auto","1":"Required","2":"Never"} if "NRSceneMotionPolicy" in texts["preset_fields.hpp"] else {"0":"Optional","1":"Required","2":"Never"}),
         "NRVideoSRMode":{"0":"Off","1":"Fit window or screen","2":"Deblur only"},
         "UiMode":{"modern":"Modern","classic":"Classic"},
+        "UiGamepadGlyphTheme":{"0":"Kenney","1":"Nexus hand-drawn"},
         "UiGamepadIcons":{"0":"Auto","1":"Xbox","2":"PlayStation","3":"Switch"},
         "EnableHooks":{"":"Auto","0":"Off","1":"NGX + Streamline","2":"NGX only"},
         "NRPresentHdrPedestalPolicy":{"0":"Legacy","1":"Off (recommended)","2":"Legacy Smooth"},
@@ -260,7 +261,9 @@ def export(ref,version):
         "UiTheme":dict(re.findall(r'\.slug\s*=\s*"([\w-]+)",\s*\.name\s*=\s*"([^"]+)"',texts["ui/theme.hpp"]))}
     fields={f["key"]:f for f in result}
     joycon = fields.get("UiGamepadIcons",{}).get("max",0)>=4
+    ps4 = fields.get("UiGamepadIcons",{}).get("max",0)>=5
     if joycon: choices["UiGamepadIcons"].update({"3":"Switch Pro","4":"Joy-Con"})
+    if ps4: choices["UiGamepadIcons"].update({"2":"PlayStation 5","5":"PlayStation 4"})
     if "UiGamepadMenuChord" in fields:
         # XInput button values are fixed by the Windows SDK; use the actual
         # production kButtons and ButtonName mapping, not the keyboard VK domain.
@@ -281,8 +284,10 @@ def export(ref,version):
         for symbol, expression in re.findall(r'case (XINPUT_GAMEPAD_\w+|kLeftTrigger|kRightTrigger): return (.*?);',controller):
             strings = re.findall(r'"([^"]*)"', expression)
             if symbol not in symbols or not strings: continue
-            a,b,c = (strings[2],strings[0],strings[1]) if len(strings)==3 else (strings[0],)*3
-            labels[bit_names[symbol]] = [a,a,b,c,c] if joycon else [a,a,b,c]
+            if len(strings)==4: d,b,c,a = strings
+            elif len(strings)==3: b,c,a = strings; d=b
+            else: a=b=c=d=strings[0]
+            labels[bit_names[symbol]] = [a,a,b,c,c,d] if ps4 else [a,a,b,c,c] if joycon else [a,a,b,c]
         if len(labels) != len(symbols) or not labels or sum(labels) > fields["UiGamepadMenuChord"]["max"]:
             raise ValueError("Controller button declarations are incomplete")
         minimum = re.search(r'std::popcount\(buttons\)\s*>=\s*(\d+)', controller)

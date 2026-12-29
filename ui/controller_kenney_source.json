@@ -1,0 +1,386 @@
+{
+  "source": "Kenney Input Prompts 1.5A CC0 1.0 (official archive)",
+  "url": "https://kenney.nl/assets/input-prompts",
+  "archive_sha256": "ac2fcf599080b0f3ba2d174c9474db6df1a0e96ff0662580e2da79a122ab78a1",
+  "simplification_source_px": 0.025,
+  "icons": [
+    {
+      "name": "Xbox Series/Vector/xbox_button_y_outline.svg",
+      "sha256": "86bb6b4010c8c9266d3dde3c2d6652e40af295b6a40dd2a3fc9d33fdd1f85d46",
+      "triangles": 202,
+      "filled_area": 562.4012,
+      "original_filled_area": 561.9256
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_button_b_outline.svg",
+      "sha256": "ff2dff9ca5f8ef0e9d7f32ce97f83db807b7a67679d914c10ef0b5aaaf845f75",
+      "triangles": 263,
+      "filled_area": 666.4246,
+      "original_filled_area": 666.2593
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_button_a_outline.svg",
+      "sha256": "d4e5a26168d9ca3cc5f880befea9cc851359f410d6582ea7397e0da51a08c685",
+      "triangles": 202,
+      "filled_area": 605.2449,
+      "original_filled_area": 604.7694
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_button_x_outline.svg",
+      "sha256": "025d0ba752f08e010ebc8eec4970f0a9b85143f971626547059bab43da75e640",
+      "triangles": 209,
+      "filled_area": 620.0387,
+      "original_filled_area": 619.5631
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_dpad_up_outline.svg",
+      "sha256": "addf544d6a58f5c888ea5cfb69300cb668eed3d6c83d130290cccd607679cb08",
+      "triangles": 148,
+      "filled_area": 699.5392,
+      "original_filled_area": 699.5392
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_dpad_right_outline.svg",
+      "sha256": "579ef69456f160f697103915ce49692873318d7e7833630fcaa1489b314b13df",
+      "triangles": 148,
+      "filled_area": 699.5392,
+      "original_filled_area": 699.5392
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_dpad_down_outline.svg",
+      "sha256": "30191d381376e36424aea24977e9681d3dbde19cee0755b764ad56c6ce0854db",
+      "triangles": 148,
+      "filled_area": 699.5392,
+      "original_filled_area": 699.5392
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_dpad_left_outline.svg",
+      "sha256": "ea55e89dd9c1af652abce093589d96ee3188e964a2adccd056e58e5e1b59c703",
+      "triangles": 148,
+      "filled_area": 699.5392,
+      "original_filled_area": 699.5392
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_lb_outline.svg",
+      "sha256": "8646bcb49937539bb150f5f6713448dcae0bfdedc27ffd6e16767cb16f15211a",
+      "triangles": 185,
+      "filled_area": 578.8241,
+      "original_filled_area": 578.6283
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_rb_outline.svg",
+      "sha256": "c18817fc50574852e77826d07764f3f33a7a8f0897782f9f5020a486e8954456",
+      "triangles": 220,
+      "filled_area": 622.2677,
+      "original_filled_area": 622.4167
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_lt_outline.svg",
+      "sha256": "fac6ac0a51b3baba208708b17a0834c63a56ee19e32a276f705a9858a9518f47",
+      "triangles": 128,
+      "filled_area": 676.1202,
+      "original_filled_area": 676.1378
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_rt_outline.svg",
+      "sha256": "bf6220a227abbba88caf0b26b4511114df31d59d3181bcca1bad13e3648dfa0b",
+      "triangles": 170,
+      "filled_area": 740.1761,
+      "original_filled_area": 740.0595
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_ls_outline.svg",
+      "sha256": "91b1a0c4268d5a5170dd3efd0247c9bd376afef16e2a846223f3da593376e331",
+      "triangles": 284,
+      "filled_area": 678.0497,
+      "original_filled_area": 678.0571
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_rs_outline.svg",
+      "sha256": "311f37d779cbca12b87f8e35cac9c5ec5e1b490872d4b32100cc724c3187399e",
+      "triangles": 323,
+      "filled_area": 741.8623,
+      "original_filled_area": 741.9787
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_button_view_outline.svg",
+      "sha256": "bec7a4076d86f83a29c2aef6f2ec11350c3186b472a0814108ab7f80b8cc8681",
+      "triangles": 214,
+      "filled_area": 683.3947,
+      "original_filled_area": 682.9194
+    },
+    {
+      "name": "Xbox Series/Vector/xbox_button_menu_outline.svg",
+      "sha256": "b3452fb97956b9d4621f117a4531e88d52d90595f96a12caa4e369972e733059",
+      "triangles": 197,
+      "filled_area": 690.4447,
+      "original_filled_area": 689.9694
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_button_triangle_outline.svg",
+      "sha256": "dc52cd4b312b6acd8f21718674d803ae6dc19aae116c7b1484e0be3f60d40afc",
+      "triangles": 197,
+      "filled_area": 677.7725,
+      "original_filled_area": 677.2742
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_button_circle_outline.svg",
+      "sha256": "ae89d8b6fcce6abf720795aa31c8000b4ba51b6f0674f33c3f415a677484b592",
+      "triangles": 320,
+      "filled_area": 678.108,
+      "original_filled_area": 678.0407
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_button_cross_outline.svg",
+      "sha256": "bd861ae29336011eca5ffddc0622ba936bd1ad721e32a8dba04450f2c22299a9",
+      "triangles": 201,
+      "filled_area": 648.2048,
+      "original_filled_area": 647.7294
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_button_square_outline.svg",
+      "sha256": "0771443cba075eb5319e2c70fe5e7a3f5d6ce254ec9496305728d71a60d21589",
+      "triangles": 199,
+      "filled_area": 746.4449,
+      "original_filled_area": 745.9694
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_dpad_up_outline.svg",
+      "sha256": "87f2a7d4e01999addca14ac39b778b0acdeb4d48fd1f6c4b6472673370b4759a",
+      "triangles": 157,
+      "filled_area": 705.5614,
+      "original_filled_area": 705.7662
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_dpad_right_outline.svg",
+      "sha256": "73a39d0dc56e353454cea5d409125a447db38fc87a4e5c133bcd333f0cdba346",
+      "triangles": 157,
+      "filled_area": 704.8114,
+      "original_filled_area": 705.0162
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_dpad_down_outline.svg",
+      "sha256": "ee96e9d29ae6f1a6f74930d2f8f6c7ac5989f39e73f7c34b2b0466279dcfa5b8",
+      "triangles": 157,
+      "filled_area": 704.8114,
+      "original_filled_area": 705.0163
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_dpad_left_outline.svg",
+      "sha256": "5ada8b8134adb96c8af36d5dc272348519921013900118850b611451cd3876cf",
+      "triangles": 157,
+      "filled_area": 705.5614,
+      "original_filled_area": 705.7662
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_trigger_l1_outline.svg",
+      "sha256": "b3cfc5d2ccaf289c7ae3c20d8348a549f8723bf7305560db35e0584468ed9188",
+      "triangles": 140,
+      "filled_area": 582.6502,
+      "original_filled_area": 582.5658
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_trigger_r1_outline.svg",
+      "sha256": "727219e6900ccf30c5831832e4fac2827ef71ca0e7a93d70d9601fcb76703ea9",
+      "triangles": 178,
+      "filled_area": 646.1179,
+      "original_filled_area": 646.5017
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_trigger_l2_outline.svg",
+      "sha256": "3480a079952a7e919e7a1c1e68b2654a9247f77bd641a1c882495c84fc73a2a3",
+      "triangles": 185,
+      "filled_area": 717.9546,
+      "original_filled_area": 718.1364
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_trigger_r2_outline.svg",
+      "sha256": "89d66f57477b11f209dd74f0f8a3dde56d1b2b22d662761e6839d6490dd7ad55",
+      "triangles": 421,
+      "filled_area": 782.1314,
+      "original_filled_area": 782.1314
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_button_l3_outline.svg",
+      "sha256": "aa72bb73c11aafa082a04e61f8ee5bea38ad0da45cb59d734f6002cb977f6532",
+      "triangles": 278,
+      "filled_area": 778.1088,
+      "original_filled_area": 777.6654
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation_button_r3_outline.svg",
+      "sha256": "bfcc2beb5c1700c18941bd04cbd51d269ecddbe8ccb2dd898c490acf6e1c76cb",
+      "triangles": 318,
+      "filled_area": 841.9348,
+      "original_filled_area": 841.5876
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation5_button_create_outline.svg",
+      "sha256": "37e259e466236f6fe628826a353db60901bb79e21ae848daf3d64cb3c0853d49",
+      "triangles": 222,
+      "filled_area": 262.4747,
+      "original_filled_area": 262.4747
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation5_button_options_outline.svg",
+      "sha256": "9a5fd0cd08cc1bfd9a64bfdb2611b92f873c44a73f0f2ff9f6dbd41310f5403c",
+      "triangles": 195,
+      "filled_area": 282.7155,
+      "original_filled_area": 282.7155
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_button_x_outline.svg",
+      "sha256": "025d0ba752f08e010ebc8eec4970f0a9b85143f971626547059bab43da75e640",
+      "triangles": 209,
+      "filled_area": 620.0387,
+      "original_filled_area": 619.5631
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_button_a_outline.svg",
+      "sha256": "d4e5a26168d9ca3cc5f880befea9cc851359f410d6582ea7397e0da51a08c685",
+      "triangles": 202,
+      "filled_area": 605.2449,
+      "original_filled_area": 604.7694
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_button_b_outline.svg",
+      "sha256": "ff2dff9ca5f8ef0e9d7f32ce97f83db807b7a67679d914c10ef0b5aaaf845f75",
+      "triangles": 263,
+      "filled_area": 666.4246,
+      "original_filled_area": 666.2593
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_button_y_outline.svg",
+      "sha256": "86bb6b4010c8c9266d3dde3c2d6652e40af295b6a40dd2a3fc9d33fdd1f85d46",
+      "triangles": 202,
+      "filled_area": 562.4012,
+      "original_filled_area": 561.9256
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_dpad_up_outline.svg",
+      "sha256": "c214a413d253583937d5a95d479efbaa1558fc1311fe8abf5ed6936a51a29ad2",
+      "triangles": 178,
+      "filled_area": 658.8076,
+      "original_filled_area": 658.8076
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_dpad_right_outline.svg",
+      "sha256": "786a69285d63b36f7a4983a9fbe97012f3c3e946f5614e4d9505661c243e24df",
+      "triangles": 174,
+      "filled_area": 658.975,
+      "original_filled_area": 658.975
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_dpad_down_outline.svg",
+      "sha256": "3c7edb1f48a0183df4bbb2c180506c992fcabb572da0e094b4b5fb8b552ac936",
+      "triangles": 178,
+      "filled_area": 658.8076,
+      "original_filled_area": 658.8076
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_dpad_left_outline.svg",
+      "sha256": "c8df442b1a0d9d91d200d1f3d9319c14ba4a5b20df8d24513513127fd91d03cd",
+      "triangles": 178,
+      "filled_area": 658.8113,
+      "original_filled_area": 658.8113
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_button_l_outline.svg",
+      "sha256": "a5858e363c608a8d795b492b7e321d6d4693dacb0995bc1f9fbac637e57021fc",
+      "triangles": 118,
+      "filled_area": 549.9454,
+      "original_filled_area": 549.8747
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_button_r_outline.svg",
+      "sha256": "c0832563c08dd4d25adaf5aa739053dc11fe5f8bc2ecb12b5fcf8ebe3aac2ef9",
+      "triangles": 167,
+      "filled_area": 642.8045,
+      "original_filled_area": 642.6542
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_button_zl_outline.svg",
+      "sha256": "5a7c07b8de3fb75b5a3779c7fcf15e3514b1a910d1755f4f9bc1b372e2b52d76",
+      "triangles": 133,
+      "filled_area": 608.3281,
+      "original_filled_area": 608.3587
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_button_zr_outline.svg",
+      "sha256": "bc4e1c30893197a7d0a2b27c47ead613d8f2db149c36652289bcc6fe90f9cbb8",
+      "triangles": 176,
+      "filled_area": 651.6299,
+      "original_filled_area": 652.1472
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_stick_l_press.svg",
+      "sha256": "074541e658eb04c1084b3281d8dfe51ef5dd31fa1c6f8e8e6377f920637bbbcb",
+      "triangles": 275,
+      "filled_area": 1308.1105,
+      "original_filled_area": 1308.6666
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_stick_r_press.svg",
+      "sha256": "1f17890ab137d84c44eacaaf56ffa861ba7107b709926427218f4c4743024c0f",
+      "triangles": 311,
+      "filled_area": 1264.4847,
+      "original_filled_area": 1264.8781
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_button_minus_outline.svg",
+      "sha256": "f0173bb981d54301c19769bab149c3b437d4209202c5ad80bbeb6ec469d974ca",
+      "triangles": 193,
+      "filled_area": 570.4449,
+      "original_filled_area": 569.9694
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_button_plus_outline.svg",
+      "sha256": "e3bcd324fe553c2b4542d13a664fcc37dd09b91f0b7288b926429697ba04e2ff",
+      "triangles": 201,
+      "filled_area": 678.4449,
+      "original_filled_area": 677.9694
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_buttons_up_outline.svg",
+      "sha256": "b432293071b47e9063b3bb80320aad1fab7b88e1bbdd7a3f8ac16938909fface",
+      "triangles": 369,
+      "filled_area": 568.2918,
+      "original_filled_area": 568.4585
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_buttons_right_outline.svg",
+      "sha256": "8fc76ddbe44b2d9e79a38e133da63bd842431f118769b36e160439b702e62a89",
+      "triangles": 369,
+      "filled_area": 568.2918,
+      "original_filled_area": 568.4585
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_buttons_down_outline.svg",
+      "sha256": "0d63766e4a1c42a0b13b5384ec934743c52dbb49a7e172a894eaac78bece3b94",
+      "triangles": 370,
+      "filled_area": 568.2797,
+      "original_filled_area": 568.4585
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_buttons_left_outline.svg",
+      "sha256": "f5ae1a8c7da3ed35d0946e25afad52ca01049416ad6a1f3606455a6599ce53d5",
+      "triangles": 370,
+      "filled_area": 568.2797,
+      "original_filled_area": 568.4585
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation4_button_share_outline.svg",
+      "sha256": "c6268c3aa754e3dc789572e9f034cb0354499651e5a3263ee1ab2505e993abaf",
+      "triangles": 330,
+      "filled_area": 402.247,
+      "original_filled_area": 402.5171
+    },
+    {
+      "name": "PlayStation Series/Vector/playstation4_button_options_outline.svg",
+      "sha256": "8cd90ace8e17fcb8d0900c8d1238d8cd873bf204dbaa2a8044cf1bebc6113dfa",
+      "triangles": 378,
+      "filled_area": 442.4579,
+      "original_filled_area": 442.3836
+    }
+  ]
+}

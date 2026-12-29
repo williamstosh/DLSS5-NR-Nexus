@@ -1986,6 +1986,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && pad::ChordName(trigger_chord, 1) == "LT + RT" && pad::ChordName(trigger_chord, 2) == "L2 + R2"
                   && pad::ChordName(trigger_chord, 3) == "ZL + ZR",
               "analog chord has real runtime validation and controller-style labels");
+        check(runtime::kSetControllerGlyphTheme.AcceptsValue(0.f)&&runtime::kSetControllerGlyphTheme.AcceptsValue(1.f)
+                  &&!runtime::kSetControllerGlyphTheme.AcceptsValue(2.f)
+                  &&runtime::kSetControllerIcons.AcceptsValue(5.f)
+                  &&pad::ButtonName(XINPUT_GAMEPAD_BACK,5)=="Share"&&pad::ButtonName(XINPUT_GAMEPAD_BACK,2)=="Create"
+                  &&pad::KenneyButton(XINPUT_GAMEPAD_BACK,5)->points!=pad::KenneyButton(XINPUT_GAMEPAD_BACK,2)->points,
+              "original Kenney and Nexus hand-drawn themes share physical inputs with distinct PS4 and PS5 utility glyphs");
         auto& nr_chord = *runtime::kControllerShortcutSettings[0];
         check(nr_chord.AcceptsValue(static_cast<float>(trigger_chord))
                   && !nr_chord.AcceptsValue(static_cast<float>(pad::kLeftTrigger)),

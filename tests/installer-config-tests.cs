@@ -300,11 +300,20 @@ class NnmConfigHarness {
             var chord=Field(modern,"UiGamepadMenuChord");
             bool triggerChords=chord.Maximum>65535;
             Check(chord.Value=="48"&&chord.BindingKind=="controller"&&chord.MinimumButtons==2&&chord.ControllerButtons.Count==(triggerChords?16:14)
-                &&chord.ControllerButtons.Keys.Aggregate(0,(a,b)=>a|b)==(triggerChords?0x3F3FF:0xF3FF)&&chord.ControllerButtons[16][1]=="Menu"&&chord.ControllerButtons[32][2]==(Field(modern,"UiGamepadIcons").Maximum>=4?"Share / Create":"Share")
+                &&chord.ControllerButtons.Keys.Aggregate(0,(a,b)=>a|b)==(triggerChords?0x3F3FF:0xF3FF)&&chord.ControllerButtons[16][1]=="Menu"&&chord.ControllerButtons[32][2]==(Field(modern,"UiGamepadIcons").Maximum>=5?"Create":Field(modern,"UiGamepadIcons").Maximum>=4?"Share / Create":"Share")
                 &&chord.ControllerButtons[0x1000][2]=="Cross","actual controller default, allowed bits, and style labels");
             bool joycon=Field(modern,"UiGamepadIcons").Maximum>=4;
-            if(triggerChords)Check(chord.ControllerButtons[0x10000].SequenceEqual(joycon?new[]{"LT","LT","L2","ZL","ZL"}:new[]{"LT","LT","L2","ZL"})
-                &&chord.ControllerButtons[0x20000].SequenceEqual(joycon?new[]{"RT","RT","R2","ZR","ZR"}:new[]{"RT","RT","R2","ZR"}),"actual analog trigger chord icon names");
+            bool ps4=Field(modern,"UiGamepadIcons").Maximum>=5;
+            if(triggerChords)Check(chord.ControllerButtons[0x10000].SequenceEqual(ps4?new[]{"LT","LT","L2","ZL","ZL","L2"}:joycon?new[]{"LT","LT","L2","ZL","ZL"}:new[]{"LT","LT","L2","ZL"})
+                &&chord.ControllerButtons[0x20000].SequenceEqual(ps4?new[]{"RT","RT","R2","ZR","ZR","R2"}:joycon?new[]{"RT","RT","R2","ZR","ZR"}:new[]{"RT","RT","R2","ZR"}),"actual analog trigger chord icon names");
+            if(ps4)Check(Field(modern,"UiGamepadIcons").Choices["5"]=="PlayStation 4"&&chord.ControllerButtons[32][5]=="Share"
+                &&svc.Save(modern,Change("UiGamepadIcons","5")).Status=="Saved"&&Field(svc.Open(exe,version,modernIni),"UiGamepadIcons").Value=="5",
+                "PS4 and PS5 utility buttons share the same physical input with distinct labels");
+            if(d.Fields.Any(f=>f.Key=="UiGamepadGlyphTheme")){
+                var glyph=Field(modern,"UiGamepadGlyphTheme");
+                Check(glyph.Value=="0"&&!glyph.Explicit&&!glyph.SlotManaged&&glyph.Choices["0"]=="Kenney"&&glyph.Choices["1"]=="Nexus hand-drawn", "original Kenney default and Nexus alternative are global appearance only");
+                Check(svc.Save(modern,Change(glyph.Key,"1")).Status=="Saved"&&Field(svc.Open(exe,version,modernIni),glyph.Key).Value=="1", "alternative controller appearance round-trips");
+            }
             if(joycon)Check(Field(modern,"UiGamepadIcons").Choices["4"]=="Joy-Con"&&chord.ControllerButtons[0x1000][4]=="B"
                 &&svc.Save(modern,Change("UiGamepadIcons","4")).Status=="Saved"&&Field(svc.Open(exe,version,modernIni),"UiGamepadIcons").Value=="4",
                 "Joy-Con display style uses real supported Nintendo-mapped physical inputs");

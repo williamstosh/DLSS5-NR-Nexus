@@ -1,16 +1,20 @@
 /*
  * Copyright (C) 2026
  * SPDX-License-Identifier: MIT
- * White outline visual reference: Kenney Input Prompts (CC0 1.0).
+ * Kenney Input Prompts (CC0 1.0) exact source vectors and Nexus hand-drawn alternative.
  * https://kenney.nl/assets/input-prompts
  */
 #pragma once
 #include "controller_buttons.hpp"
+#include "controller_kenney_geometry.hpp"
+#include <atomic>
 #include <algorithm>
 #include <array>
 #include <iterator>
 
 namespace renodx::addons::dlss5::ui::controller {
+
+inline std::atomic_uint32_t glyph_theme{0};  // Kenney by default, Nexus hand-drawn alternative.
 
 struct GlyphColors {
   ImU32 ink;
@@ -63,7 +67,7 @@ inline void DrawGlyphLegend(ImDrawList* draw, ImVec2 center, float size, std::st
   }
 }
 
-inline void DrawButtonGlyph(ImDrawList* draw, ImVec2 at, float h, uint32_t button,
+inline void DrawNexusButtonGlyph(ImDrawList* draw, ImVec2 at, float h, uint32_t button,
                             uint32_t style, const GlyphColors& colors) {
   const float w = ButtonGlyphWidth(button,h);
   const float stroke = (std::max)(.75f,h*.065f);
@@ -76,7 +80,7 @@ inline void DrawButtonGlyph(ImDrawList* draw, ImVec2 at, float h, uint32_t butto
   const bool stick = button == XINPUT_GAMEPAD_LEFT_THUMB || button == XINPUT_GAMEPAD_RIGHT_THUMB;
   if (face) {
     outline(.5f,.5f,.455f);
-    if (style == 2) {
+    if (IsPlayStationStyle(style)) {
       switch (button) {
         case XINPUT_GAMEPAD_A: line(.30f,.30f,.70f,.70f); line(.30f,.70f,.70f,.30f); break;
         case XINPUT_GAMEPAD_B: draw->AddCircle(pos(.5f,.5f),h*.235f,colors.ink,22,stroke); break;
@@ -95,32 +99,34 @@ inline void DrawButtonGlyph(ImDrawList* draw, ImVec2 at, float h, uint32_t butto
       const ImVec2 cap[]{p(.16f,.08f),p(.86f,.08f),p(.94f,.18f),p(.94f,.65f),p(.84f,.83f),
           p(.70f,.92f),p(.16f,.92f),p(.07f,.83f),p(.07f,.17f)};
       draw->AddPolyline(cap,static_cast<int>(std::size(cap)),colors.outline,ImDrawFlags_Closed,stroke);
-    } else if (style==2) {
+    } else if (IsPlayStationStyle(style)) {
       draw->AddRect(pos(.17f,.08f),pos(.83f,.92f),colors.outline,h*.25f,0,stroke);
     } else {
       draw->AddRect(pos(.06f,.21f),pos(.94f,.79f),colors.outline,h*.12f,0,stroke);
     }
-    DrawGlyphLegend(draw,pos(.5f,.50f),h*(shoulder && style!=2 ? .36f : .45f),legend,colors.ink);
+    DrawGlyphLegend(draw,pos(.5f,.50f),h*(shoulder && !IsPlayStationStyle(style) ? .36f : .45f),legend,colors.ink);
     return;
   }
   if (stick) {
     outline(.5f,.5f,.455f);
     const bool left=button==XINPUT_GAMEPAD_LEFT_THUMB;
     DrawGlyphLegend(draw,pos(.5f,.5f),h*.42f,
-        style==2 ? (left?"L3":"R3") : style>=3 ? (left?"L":"R") : (left?"LS":"RS"), colors.ink);
+        IsPlayStationStyle(style) ? (left?"L3":"R3") : IsNintendoStyle(style) ? (left?"L":"R") : (left?"LS":"RS"), colors.ink);
     return;
   }
   if (button==XINPUT_GAMEPAD_START || button==XINPUT_GAMEPAD_BACK) {
-    if (style>=3) {
+    if (IsNintendoStyle(style)) {
       outline(.5f,.5f,.455f);
       line(.25f,.5f,.75f,.5f);
       if (button==XINPUT_GAMEPAD_START) line(.5f,.25f,.5f,.75f);
-    } else if (style==2) {
+    } else if (IsPlayStationStyle(style)) {
       // DualShock Share / DualSense Create use the left utility position;
       // Options uses the right one. Neither implies another hardware input.
       draw->AddRect(pos(.14f,.12f),pos(.86f,.88f),colors.outline,h*.27f,0,stroke);
       if (button==XINPUT_GAMEPAD_START) {
         line(.30f,.32f,.70f,.32f); line(.30f,.50f,.70f,.50f); line(.30f,.68f,.70f,.68f);
+      } else if(style==5){
+        line(.30f,.40f,.70f,.40f); line(.30f,.60f,.70f,.60f);
       } else {
         line(.31f,.30f,.41f,.44f); line(.50f,.24f,.50f,.44f); line(.69f,.30f,.59f,.44f);
         line(.30f,.66f,.70f,.66f);
@@ -141,7 +147,7 @@ inline void DrawButtonGlyph(ImDrawList* draw, ImVec2 at, float h, uint32_t butto
   // and Joy-Con; the ordinary Xbox/Switch pad uses one cross.
   const std::array<uint32_t,4> directions{
       XINPUT_GAMEPAD_DPAD_UP,XINPUT_GAMEPAD_DPAD_RIGHT,XINPUT_GAMEPAD_DPAD_DOWN,XINPUT_GAMEPAD_DPAD_LEFT};
-  if (style==2 || style==4) {
+  if (IsPlayStationStyle(style) || style==4) {
     for (size_t i=0;i<directions.size();++i) {
       const std::array<float,4> xs{.50f,.80f,.50f,.20f}, ys{.20f,.50f,.80f,.50f};
       const auto center=pos(xs[i],ys[i]);
@@ -170,6 +176,38 @@ inline void DrawButtonGlyph(ImDrawList* draw, ImVec2 at, float h, uint32_t butto
       case XINPUT_GAMEPAD_DPAD_LEFT: draw->AddRectFilled(pos(.07f,.35f),pos(.35f,.65f),colors.ink); break;
       case XINPUT_GAMEPAD_DPAD_RIGHT: draw->AddRectFilled(pos(.65f,.35f),pos(.93f,.65f),colors.ink); break;
     }
+  }
+}
+// Physical position order matches the original SVG atlas. The off-line
+// conversion preserves filled paths and holes at source precision.
+inline const kenney::Icon* KenneyButton(uint32_t button, uint32_t style) {
+  constexpr std::array<uint32_t,16> physical{XINPUT_GAMEPAD_Y,XINPUT_GAMEPAD_B,XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_X,
+      XINPUT_GAMEPAD_DPAD_UP,XINPUT_GAMEPAD_DPAD_RIGHT,XINPUT_GAMEPAD_DPAD_DOWN,XINPUT_GAMEPAD_DPAD_LEFT,
+      XINPUT_GAMEPAD_LEFT_SHOULDER,XINPUT_GAMEPAD_RIGHT_SHOULDER,kLeftTrigger,kRightTrigger,
+      XINPUT_GAMEPAD_LEFT_THUMB,XINPUT_GAMEPAD_RIGHT_THUMB,XINPUT_GAMEPAD_BACK,XINPUT_GAMEPAD_START};
+  const auto found=std::ranges::find(physical,button);
+  if(found==physical.end())return nullptr;
+  const auto row=style>=2&&style<=5?style-1:0;
+  return &kenney::styles[row][static_cast<size_t>(found-physical.begin())];
+}
+inline void DrawButtonGlyph(ImDrawList* draw, ImVec2 at, float h, uint32_t button,
+                            uint32_t style, const GlyphColors& colors) {
+  if(glyph_theme.load(std::memory_order_relaxed)!=0){
+    DrawNexusButtonGlyph(draw,at,h,button,style,colors);return;
+  }
+  const auto* icon=KenneyButton(button,style);
+  if(!icon)return;
+  const ImVec2 center(at.x+ButtonGlyphWidth(button,h)*.5f,at.y+h*.5f);
+  const float scale=h*.94f/32768.f;
+  const ImVec2 uv=ImGui::GetFontTexUvWhitePixel();
+  // Use only ImDrawList primitives exported by the bundled ReShade ABI.
+  // A degenerate fourth corner represents each triangle without private buffers.
+  const int triangles=static_cast<int>(icon->count/3);
+  draw->PrimReserve(triangles*6,triangles*4);
+  const auto point=[&](const kenney::Point& p){return ImVec2(center.x+scale*p.x,center.y+scale*p.y);};
+  for(size_t i=0;i<icon->count;i+=3){
+    const auto a=point(icon->points[i]),b=point(icon->points[i+1]),c=point(icon->points[i+2]);
+    draw->PrimQuadUV(a,b,c,c,uv,uv,uv,uv,colors.ink);
   }
 }
 inline float ChordGlyphWidth(uint32_t buttons,float height) {

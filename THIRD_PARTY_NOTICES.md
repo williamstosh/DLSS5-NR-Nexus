@@ -834,7 +834,7 @@ SOFTWARE.
 ```
 
 ## Controller input prompts
-- [Kenney Input Prompts](https://kenney.nl/assets/input-prompts), CC0 1.0: white outline visual reference for Xbox, PlayStation, Switch and Joy-Con button geometry. Nexus renders the adapted geometry through its existing ImGui draw list (`ui/controller_glyphs.hpp`); no third-party runtime, font or texture assets are distributed.
+- [Kenney Input Prompts](https://kenney.nl/assets/input-prompts), CC0 1.0: original 1.5A white outline SVG paths for Xbox One/Series, PlayStation 4/5, Switch Pro and Joy-Con. The offline generator (`tools/generate-controller-glyphs.py`) converts the official vector geometry, preserving holes and source proportions, into `ui/controller_kenney_geometry.hpp`; source file hashes are recorded in `ui/controller_kenney_source.json`. Nexus renders these through its existing ImGui draw list and retains its own hand-drawn theme; no third-party runtime, font or texture dependency is distributed.
 
 - Controller device identity: selected XInput extended-capability layout and USB VID/PID values adapted from [SDL](https://github.com/libsdl-org/SDL), zlib license (full notice retained in `ui/controller_devices.hpp`). GameInput v0 is obtained optionally from Windows; no SDL or GameInput runtime is bundled.
 

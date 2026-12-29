@@ -37221,7 +37221,8 @@ struct Setting {
     if (u == &carrier_queue_limit) return value == 1.f || value == 2.f;
     if (ui::controller::IsShortcutSetting(u)) return value >= 0.f && value <= static_cast<float>(ui::controller::kButtons)
         && value == std::floor(value) && ui::controller::ValidChord(static_cast<uint32_t>(value));
-    if (u == &ui::controller::icon_style) return value >= 0.f && value <= 4.f && value == std::floor(value);
+    if (u == &ui::controller::icon_style) return value >= 0.f && value <= 5.f && value == std::floor(value);
+    if (u == &ui::controller::glyph_theme) return value == 0.f || value == 1.f;
     if (f == &hdr_brightness_protection || f == &ffx_safety_margin || f == &ffx_variance) return value >= 0.f && value <= 1.f;
     if (spatial_field != nullptr) {
       const auto range = foveated_nr::RangeFor(ReadFoveatedLayout(), spatial_field);
@@ -37799,6 +37800,7 @@ inline constexpr const char* kControllerShortcutLabels[] = {
     "Cycle runtime monitor mode with controller",
     "Toggle frame generation with controller", "Open / close Nexus with controller"};
 inline constexpr Setting kSetControllerIcons{"UiGamepadIcons", &ui::controller::icon_style, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetControllerGlyphTheme{"UiGamepadGlyphTheme", &ui::controller::glyph_theme, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetControllerSwapConfirmBack{"UiGamepadSwapConfirmBack", &ui::controller::swap_confirm_back, false, SettingEffect::kNone};
 inline constexpr Setting kSetUiAnimations{"UiAnimations", &ui_animations, true, SettingEffect::kNone};
 inline constexpr Setting kSetMonitorKeepVisible{"UiMonitorKeepVisible", &monitor_keep_visible, true, SettingEffect::kNone};
@@ -38213,7 +38215,7 @@ inline constexpr const Setting* kStackingSettings[] = {
     &kSetPassUiCorrection[2]};
 inline constexpr const Setting* kHotkeySettings[] = {
     &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey, &kSetFloatingMenuKey,
-    &kSetControllerChord, &kSetControllerIcons, &kSetControllerSwapConfirmBack,
+    &kSetControllerChord, &kSetControllerIcons, &kSetControllerGlyphTheme, &kSetControllerSwapConfirmBack,
     &kSetControllerNrChord, &kSetControllerScreenshotChord, &kSetControllerOfficialChord,
     &kSetControllerCustomChord, &kSetControllerMonitorChord, &kSetControllerMonitorModeChord, &kSetControllerFgChord,
     &kSetOfficialCycleKey, &kSetCustomCycleKey,
@@ -45709,7 +45711,10 @@ inline void SaveControllerDevicePreference(ui::controller::devices::Preference p
 }
 inline void DrawSectionControllerSettings(const ui::PanelText& text) {
   namespace pad = ui::controller;
-  static constexpr const char* styles[] = {"Auto", "Xbox", "PlayStation", "Switch Pro", "Joy-Con"};
+  static constexpr const char* styles[] = {"Auto", "Xbox", "PlayStation 5", "Switch Pro", "Joy-Con", "PlayStation 4"};
+  static constexpr const char* glyph_themes[] = {"Kenney", "Nexus hand-drawn"};
+  ChoiceSetting(text, kSetControllerGlyphTheme, "Controller icon theme", glyph_themes,
+      "Choose the original Kenney outline icons or the Nexus hand-drawn icons.");
   ChoiceSetting(text, kSetControllerIcons, "Controller button style", styles,
       "Choose the button symbols that match your controller.");
   ToggleSetting(text, kSetControllerSwapConfirmBack, "Swap confirm / back buttons",
@@ -47830,7 +47835,10 @@ inline void LoadConfiguration() {
   }
   uint32_t gamepad_icons = 0;
   configuration::Get(nullptr, kConfigSection, kSetControllerIcons.key, gamepad_icons);
-  ui::controller::icon_style = gamepad_icons <= 4 ? gamepad_icons : 0;
+  ui::controller::icon_style = gamepad_icons <= 5 ? gamepad_icons : 0;
+  uint32_t glyph_theme = 0;
+  configuration::Get(nullptr, kConfigSection, kSetControllerGlyphTheme.key, glyph_theme);
+  ui::controller::glyph_theme = glyph_theme <= 1 ? glyph_theme : 0;
   bool swap_confirm_back = false;
   configuration::Get(nullptr, kConfigSection, kSetControllerSwapConfirmBack.key, swap_confirm_back);
   ui::controller::swap_confirm_back = swap_confirm_back;

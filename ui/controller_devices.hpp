@@ -67,7 +67,8 @@ constexpr Model IdentifyModel(HardwareId id) {
 }
 constexpr uint32_t ModelStyle(Model model) {
   switch (model) {
-    case Model::PS4: case Model::PS5: return 2;
+    case Model::PS4: return 5;
+    case Model::PS5: return 2;
     case Model::SWITCH_PRO: return 3;
     case Model::JOYCON_LEFT: case Model::JOYCON_RIGHT: case Model::JOYCON_PAIR: return 4;
     default: return 1;
@@ -202,7 +203,7 @@ inline std::atomic_uint32_t detected_style{1}, device_style{0};
 inline std::atomic_int device_swap{-1};
 inline uint64_t identity_generation=0;
 inline void ApplyPreference(Preference preference) {
-  device_style=preference.style<=4?preference.style:0;
+  device_style=preference.style<=5?preference.style:0;
   device_swap=preference.swap>=-1&&preference.swap<=1?preference.swap:-1;
 }
 inline bool Refresh(HMODULE xinput,const std::array<bool,XUSER_MAX_COUNT>& connected,DWORD selected,bool topology) {

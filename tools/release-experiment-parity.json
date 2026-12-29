@@ -3720,6 +3720,7 @@
     "UiGamepadFgChord": { "catalogs": ["settings", "presets", "ini"], "purpose": "Toggle frame generation with controller." },
     "UiGamepadMenuChord": { "catalogs": ["settings", "presets", "ini"], "purpose": "Assign the physical controller shortcut for the Nexus window." },
     "UiGamepadSwapConfirmBack": { "catalogs": ["settings", "presets", "ini"], "purpose": "Swap physical confirm and back only for Nexus menu navigation." },
+    "UiGamepadGlyphTheme": { "catalogs": ["settings", "presets", "ini"], "purpose": "Choose Kenney source vectors or Nexus hand-drawn controller icons." },
     "UiGamepadIcons": { "catalogs": ["settings", "presets", "ini"], "purpose": "Choose controller button glyphs without changing game inputs or rendering." },
     "NRSceneMotionPolicy": { "catalogs": ["presets"], "purpose": "Recognize retired motion preferences for import only. They never restrict live sources." },
     "NRSceneTAA": { "catalogs": ["presets"], "purpose": "Recognize the retired takeover switch without changing the unified SR request." },

@@ -59,20 +59,22 @@ inline uint32_t MatchingShortcutButtons(uint32_t physical, const ShortcutBinding
   return result;
 }
 
+constexpr bool IsPlayStationStyle(uint32_t style) { return style == 2 || style == 5; }
+constexpr bool IsNintendoStyle(uint32_t style) { return style == 3 || style == 4; }
 inline std::string_view ButtonName(uint32_t bit, uint32_t style) {
   switch (bit) {
-    case XINPUT_GAMEPAD_A: return style == 2 ? "Cross" : style >= 3 ? "B" : "A";
-    case XINPUT_GAMEPAD_B: return style == 2 ? "Circle" : style >= 3 ? "A" : "B";
-    case XINPUT_GAMEPAD_X: return style == 2 ? "Square" : style >= 3 ? "Y" : "X";
-    case XINPUT_GAMEPAD_Y: return style == 2 ? "Triangle" : style >= 3 ? "X" : "Y";
-    case XINPUT_GAMEPAD_LEFT_SHOULDER: return style == 2 ? "L1" : style >= 3 ? "L" : "LB";
-    case XINPUT_GAMEPAD_RIGHT_SHOULDER: return style == 2 ? "R1" : style >= 3 ? "R" : "RB";
-    case kLeftTrigger: return style == 2 ? "L2" : style >= 3 ? "ZL" : "LT";
-    case kRightTrigger: return style == 2 ? "R2" : style >= 3 ? "ZR" : "RT";
-    case XINPUT_GAMEPAD_LEFT_THUMB: return style == 2 ? "L3" : style >= 3 ? "L" : "LS";
-    case XINPUT_GAMEPAD_RIGHT_THUMB: return style == 2 ? "R3" : style >= 3 ? "R" : "RS";
-    case XINPUT_GAMEPAD_START: return style == 2 ? "Options" : style >= 3 ? "+" : "Menu";
-    case XINPUT_GAMEPAD_BACK: return style == 2 ? "Share / Create" : style >= 3 ? "-" : "View";
+    case XINPUT_GAMEPAD_A: return IsPlayStationStyle(style) ? "Cross" : IsNintendoStyle(style) ? "B" : "A";
+    case XINPUT_GAMEPAD_B: return IsPlayStationStyle(style) ? "Circle" : IsNintendoStyle(style) ? "A" : "B";
+    case XINPUT_GAMEPAD_X: return IsPlayStationStyle(style) ? "Square" : IsNintendoStyle(style) ? "Y" : "X";
+    case XINPUT_GAMEPAD_Y: return IsPlayStationStyle(style) ? "Triangle" : IsNintendoStyle(style) ? "X" : "Y";
+    case XINPUT_GAMEPAD_LEFT_SHOULDER: return IsPlayStationStyle(style) ? "L1" : IsNintendoStyle(style) ? "L" : "LB";
+    case XINPUT_GAMEPAD_RIGHT_SHOULDER: return IsPlayStationStyle(style) ? "R1" : IsNintendoStyle(style) ? "R" : "RB";
+    case kLeftTrigger: return IsPlayStationStyle(style) ? "L2" : IsNintendoStyle(style) ? "ZL" : "LT";
+    case kRightTrigger: return IsPlayStationStyle(style) ? "R2" : IsNintendoStyle(style) ? "ZR" : "RT";
+    case XINPUT_GAMEPAD_LEFT_THUMB: return IsPlayStationStyle(style) ? "L3" : IsNintendoStyle(style) ? "L" : "LS";
+    case XINPUT_GAMEPAD_RIGHT_THUMB: return IsPlayStationStyle(style) ? "R3" : IsNintendoStyle(style) ? "R" : "RS";
+    case XINPUT_GAMEPAD_START: return IsPlayStationStyle(style) ? "Options" : IsNintendoStyle(style) ? "+" : "Menu";
+    case XINPUT_GAMEPAD_BACK: return style == 5 ? "Share" : style == 2 ? "Create" : IsNintendoStyle(style) ? "-" : "View";
     case XINPUT_GAMEPAD_DPAD_UP: return "D ↑";
     case XINPUT_GAMEPAD_DPAD_DOWN: return "D ↓";
     case XINPUT_GAMEPAD_DPAD_LEFT: return "D ←";

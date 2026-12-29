@@ -61,7 +61,7 @@ __declspec(dllexport) BOOL FixtureIdentityCases() {
   std::array<bool,XUSER_MAX_COUNT> connected{true,true,true,true};
   std::vector<dev::Record> records{{sony,"s","physical_sony",true},{xbox,"x","physical_xbox",true},
       {joy,"j","physical_joy",true},{virtual_xbox,"v","steam_virtual",false}};
-  bool ok=dev::IdentifyModel(sony)==dev::Model::PS4&&dev::ModelStyle(dev::IdentifyModel(xbox))==1
+  bool ok=dev::IdentifyModel(sony)==dev::Model::PS4&&dev::ModelStyle(dev::IdentifyModel(sony))==5&&dev::ModelStyle(dev::IdentifyModel(xbox))==1
       &&dev::ModelStyle(dev::IdentifyModel(joy))==4&&dev::IdentifyModel(virtual_xbox)==dev::Model::UNKNOWN;
   ok &= dev::UniqueInstance(ids,connected,0,records)=="physical_sony";
   ok &= dev::UniqueInstance(ids,connected,1,records)=="physical_xbox";
