@@ -1588,7 +1588,7 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
         if (ui::ActionButton(ui::Tr("Cancel"))) issue_report::cancel = true;
         break;
       case Step::kReview: {
-        ImGui::TextUnformatted(ui::Tr("Step 3 of 3: review what is sent"));
+        ImGui::TextUnformatted(ui::Tr("Step 3 of 3: review the report"));
         if (ui::text_input::Draw("##review_description", issue_report::typed, sizeof(issue_report::typed),
                                  false, {}, ui::Tr("Title"))) {
           std::lock_guard lock(issue_report::mutex);
