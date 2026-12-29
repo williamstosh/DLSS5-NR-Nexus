@@ -76,8 +76,12 @@ int main() {
   const ui::ThemeId expected_ids[] = {ui::ThemeId::CYBER_NEON, ui::ThemeId::NEXUS_DARK,
                                     ui::ThemeId::FLUENT_LIGHT, ui::ThemeId::MIDNIGHT_OLED,
                                     ui::ThemeId::NEON_VIOLET, ui::ThemeId::TACTICAL_AMBER,
-                                    ui::ThemeId::AURORA_GLASS};
-  check(ui::kThemes.size() == 7, "seven public themes are available");
+                                    ui::ThemeId::AURORA_GLASS, ui::ThemeId::OBSIDIAN};
+  check(ui::kThemes.size() == 8, "eight public themes are available");
+  check(static_cast<unsigned>(ui::ThemeId::CYBER_NEON)==0 && static_cast<unsigned>(ui::ThemeId::AURORA_GLASS)==6
+            && static_cast<unsigned>(ui::ThemeId::CANDIDATE_NEON_VIOLET)==7
+            && static_cast<unsigned>(ui::ThemeId::CANDIDATE_AURORA_GLASS)==11,
+        "adding Obsidian retains the original public and historical candidate IDs");
   for (size_t index = 0; index < ui::kThemes.size(); ++index) {
     const auto& palette = ui::kThemes[index];
     check(palette.id == expected_ids[index], "theme IDs retain their public order");
@@ -102,7 +106,7 @@ int main() {
     check(palette.control_rounding == ui::tokens::kRadiusControl
           && palette.card_rounding == ui::tokens::kRadiusCard
           && palette.row_gap == ui::tokens::kRowGap,
-          "the seven public themes share geometry");
+          "the eight public themes share geometry");
     for (float game_luma : {0.f, 1.f}) {
       const float alpha = palette.bg_window.w;
       const ImVec4 composite(palette.bg_window.x * alpha + game_luma * (1.f - alpha),

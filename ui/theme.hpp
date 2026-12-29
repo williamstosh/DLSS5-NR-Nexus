@@ -72,6 +72,7 @@ enum class ThemeId : std::uint8_t {
   NEON_VIOLET, TACTICAL_AMBER, AURORA_GLASS,
   CANDIDATE_NEON_VIOLET, CANDIDATE_TACTICAL_AMBER, CANDIDATE_IVORY_STUDIO,
   CANDIDATE_CRIMSON_NOIR, CANDIDATE_AURORA_GLASS,
+  OBSIDIAN,
 };
 
 struct ThemeTokens {
@@ -117,7 +118,7 @@ struct ThemeTokens {
 
 // Immutable palettes, shared geometry. Theme changes select a table entry;
 // widgets never rebuild a palette or branch on a theme's identity.
-inline constexpr std::array<ThemeTokens, 7> kThemes = {{
+inline constexpr std::array<ThemeTokens, 8> kThemes = {{
     {.id = ThemeId::CYBER_NEON, .slug = "cyber_neon", .name = "Cyber Neon",
      .description = "Precision cyan on deep blue.",
      .bg_window = tokens::Hex(0x0D1421, 0.96f), .bg_card = tokens::Hex(0x141E2B),
@@ -212,6 +213,20 @@ inline constexpr std::array<ThemeTokens, 7> kThemes = {{
      .connector = tokens::Hex(0xAEC7DC), .slider_knob = tokens::Hex(0xE9F3FA),
      .switch_knob = tokens::Hex(0x101D2B), .slider_rail = tokens::Hex(0x4C657B),
      .text_selection = tokens::Hex(0x3D638A)},
+    {.id = ThemeId::OBSIDIAN, .slug = "obsidian", .name = "Obsidian",
+     .description = "Graphite black with cool white and silver.",
+     .bg_window = tokens::Hex(0x101114, 0.96f), .bg_card = tokens::Hex(0x17191D),
+     .bg_control = tokens::Hex(0x1D2025), .bg_control_hover = tokens::Hex(0x2A2E35),
+     .bg_control_active = tokens::Hex(0x363A42), .stroke = tokens::Hex(0x34383F),
+     .text_primary = tokens::Hex(0xF0F2F5), .text_secondary = tokens::Hex(0xB9BEC7),
+     .good = tokens::Hex(0x91D5AE), .warn = tokens::Hex(0xF2C66E),
+     .bad = tokens::Hex(0xF29BA2), .idle = tokens::Hex(0x9AA1AD),
+     .accent = tokens::Hex(0xC9CDD4), .accent_hover = tokens::Hex(0xE7E9ED),
+     .accent_active = tokens::Hex(0xA9B0BA), .on_accent = tokens::Hex(0x15171B),
+     .node_selected = tokens::Hex(0x30343B), .node_border = tokens::Hex(0x555D68),
+     .connector = tokens::Hex(0x8F98A4), .slider_knob = tokens::Hex(0xEEF0F3),
+     .switch_knob = tokens::Hex(0x15171B), .slider_rail = tokens::Hex(0x454C56),
+     .text_selection = tokens::Hex(0x49505B)},
 }};
 
 // Historical design directions remain available to the offline snapshot matrix. Ivory
@@ -272,7 +287,11 @@ inline constexpr std::array<ThemeTokens, 5> kDesignCandidates = {{
 
 inline const ThemeTokens& GetTheme(ThemeId id) {
   const auto index = static_cast<std::size_t>(id);
-  if (index < kThemes.size()) return kThemes[index];
+  if (index < kThemes.size() && kThemes[index].id == id) return kThemes[index];
+  // The public selector can grow without recycling historical candidate IDs.
+  for (const auto& theme : kThemes) {
+    if (theme.id == id) return theme;
+  }
   for (const auto& candidate : kDesignCandidates) {
     if (candidate.id == id) return candidate;
   }
