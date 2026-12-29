@@ -2901,6 +2901,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 &&std::abs(fg_label.GetCenter().x-(fg_number.Min.x+fg_unit.Max.x)*.5f)<=2.f
                 &&std::abs(pcl.GetCenter().x-(latency.Min.x+unit.Max.x)*.5f)<=2.f,
             "labels center on actual rate, delivered multiplier and latency units");
+      check(std::ranges::none_of(rendered_text,[&](const auto& text) {
+                return text.window==menu_settings_window() &&
+                    text.text.starts_with(std::string(ui::Tr("Requested")) + ": ");
+              }), "Overview switches no longer repeat their requested on/off state");
       check(fps.GetHeight()>headline.GetHeight()*1.5f&&fps.GetHeight()>fg_number.GetHeight()
                 &&fps.GetHeight()>latency.GetHeight()&&latency.GetHeight()>unit.GetHeight()*1.35f,
             "actual display rate is the main instrument; multiplier and latency remain readable");

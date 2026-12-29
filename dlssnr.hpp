@@ -47000,7 +47000,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       if (ui::OverviewWarningBadge(snapshot.warnings)) ui_open_diagnostics=true;
       char nr_title[256];
       ui::FormatCardTitle(nr_title, sizeof(nr_title), card);
-      ui::OverviewFeature nr{.icon = ui::MenuGlyph::NEURAL_RENDERING, .detail = nr_title, .tone = card.tone};
+      ui::OverviewFeature nr{.icon = ui::MenuGlyph::NEURAL_RENDERING,
+          .detail = card.id == ui::CardId::kOffByUser && !enabled.load() ? std::string{} : nr_title, .tone = card.tone};
       DrawNrToggle(text, &nr);
       const ui::OverviewFeature sr_feature{.icon = ui::MenuGlyph::UPSCALING,
           .detail = snapshot.monitor.super_resolution.empty() && sr::enabled.load()
@@ -47013,6 +47014,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           fg_detail += *part;
         }
       }
+      if (kSetIndependentFg.Displayed() == 0.f && snapshot.monitor.fg_state == ui::MonitorFeatureState::OFF) fg_detail.clear();
       const ui::OverviewFeature fg{.icon = ui::MenuGlyph::FRAME_GENERATION, .detail = std::move(fg_detail)};
       DrawFgQuickSwitch(runtime, text, &fg);
 
@@ -47035,7 +47037,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       DrawHdrOutput(text, runtime, true, &hdr_feature);
 
       const ui::OverviewFeature scene{.icon = ui::MenuGlyph::SCENE,
-          .detail = snapshot.monitor.scene_summary.empty() ? ui::Tr("Pending confirmation") : snapshot.monitor.scene_summary,
+          .detail = snapshot.monitor.scene_summary.empty() && kSetSceneFeed.Displayed() != 0.f
+              ? ui::Tr("Pending confirmation") : snapshot.monitor.scene_summary,
           .single_line = true, .detail_tooltip = snapshot.monitor.scene};
       ToggleSetting(text, kSetSceneFeed, "Scene Feed",
           "Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.",

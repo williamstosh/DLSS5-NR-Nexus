@@ -1747,8 +1747,8 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
   const bool stack_action = text_width < font * 4.5f;
   const float available_text = (stack_action ? (std::max)(1.f, right - text_x) : text_width);
   const std::string primary = std::string(Tr(label)) + (shortcut.empty() ? "" : " · " + shortcut);
-  const std::string detail = (feature.single_line && !feature.detail.empty()) ? feature.detail
-      : requested + (!requested.empty() && !feature.detail.empty() ? " · " : "") + feature.detail;
+  // The switch already presents the requested setting; only observed state belongs in the row.
+  const auto& detail = feature.detail;
   // Use the same value column across the five features. Narrow windows use
   // a second readable line instead of shrinking or clipping translations.
   const bool columns = !detail.empty() && available_text >= font * 18.f;
