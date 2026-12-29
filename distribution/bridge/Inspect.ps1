@@ -998,7 +998,7 @@ function Get-BridgePayload([string]$Root, [string]$RhiStage, [string]$RhiRuntime
                 throw "Missing or mismatched package file $relative ($origin)"
             }
             if ($relative -match '\.(dll|exe|addon32|addon64)$') {
-                $expectedBits = if ($bridge) { Get-BridgeComponentBits $relative } else { 64 }
+                $expectedBits = Get-BridgeComponentBits $relative
                 $image = Get-BridgeImage $source -Dll:($relative -notlike '*.exe')
                 if ($image.bits -ne $expectedBits) { throw "Expected $expectedBits-bit image in $relative" }
             }
