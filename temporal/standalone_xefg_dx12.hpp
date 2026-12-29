@@ -811,7 +811,8 @@ inline void Transition(ID3D12GraphicsCommandList* commands, ID3D12Resource* reso
 // Applying a nonlinear transfer directly to premultiplied UI would also
 // transform its coverage. Both presenters retire this slot before reuse.
 inline bool RecordHudlessColor(ID3D12Device* device, ID3D12CommandQueue* queue,
-                               hdr::PassDx12* pass, GuideSlot* slot, UINT index, Frame* frame) noexcept {
+                               hdr::PassDx12* pass, GuideSlot* slot, UINT index, Frame* frame,
+                               ID3D12GraphicsCommandList* commands = nullptr) noexcept {
   auto& image = frame->hudless;
   if (!image.texture || !image.color_transform) return true;
   const auto& settings = *image.color_transform;
@@ -826,7 +827,7 @@ inline bool RecordHudlessColor(ID3D12Device* device, ID3D12CommandQueue* queue,
     if (FAILED(AllocateVideoColor(device, {static_cast<UINT>(base.Width), base.Height}, base.Format,
                                   &converted, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))) return false;
   }
-  auto* commands = slot->commands.Get();
+  if (!commands) commands = slot->commands.Get();
   Transition(commands, image.texture, image.state, D3D12_RESOURCE_STATE_COMMON);
   const auto result = pass->Record({.queue = queue, .commands = commands, .input = image.texture,
                                     .output = converted.Get(), .slot = index}, settings);
@@ -1642,7 +1643,7 @@ class Window {
     slot.early_guides = frame.early_guides;
     if (ingress_queue_ != nullptr) {
 #if defined(NR_NEXUS_DEV_CONTROL)
-      const auto result = SnapshotInputs(slot, &frame, interpolation_eligible, trace_ingress ? &ingress_snapshot : nullptr);
+      const auto result = SnapshotInputs(index, &frame, interpolation_eligible, trace_ingress ? &ingress_snapshot : nullptr);
       if (trace_ingress) {
         TraceLoggingWrite(
             xefg_stage_timing::Provider(), "StandaloneXeFGIngressPrepare", TraceLoggingLevel(5),
@@ -1667,11 +1668,14 @@ class Window {
             TraceLoggingUInt32(source_frame.hudless.texture ? source_frame.hudless.texture->GetDesc().Format : 0, "HudlessFormat"),
             TraceLoggingUInt32(source_frame.ui.texture ? source_frame.ui.texture->GetDesc().Format : 0, "UiFormat"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.hudless.texture), "HudlessSource"),
+            TraceLoggingUInt64(SUCCEEDED(result) ? reinterpret_cast<uintptr_t>(frame.hudless.texture) : 0, "HudlessSnapshot"),
+            TraceLoggingBool(SUCCEEDED(result) && frame.hudless.texture
+                && frame.hudless.texture == slot.converted_hudless.Get(), "HudlessConverted"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.ui.texture), "UiSource"),
             TraceLoggingInt32(result, "Result"));
       }
 #else
-      const auto result = SnapshotInputs(slot, &frame, interpolation_eligible);
+      const auto result = SnapshotInputs(index, &frame, interpolation_eligible);
 #endif
       if (FAILED(result)) {
         return finish(result, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
@@ -2522,6 +2526,7 @@ class Window {
     }
     slots_.clear();
     hudless_pass_.RetireBuffers();
+    ingress_hudless_pass_.RetireBuffers();
     resizing_ = true;
     resize_color_requested_ = false;
     if (failure != nullptr) *failure = S_OK;
@@ -2638,6 +2643,7 @@ class Window {
     // refusal. The depth/dilation pipeline belongs to the retired device.
     depth_rebase_ = {};
     hudless_pass_ = {};
+    ingress_hudless_pass_ = {};
     depth_rebase_available_ = false;
     swapchain_.Reset();
     bool destroy_deferred = false;
@@ -2752,11 +2758,12 @@ class Window {
 
   // Snapshot on the application's queue. The old FG queue owns only these
   // copies, so its retirement cannot extend the application's color/guide reads.
-  HRESULT SnapshotInputs(Slot& slot, Frame* frame, bool interpolation_eligible
+  HRESULT SnapshotInputs(UINT slot_index, Frame* frame, bool interpolation_eligible
 #if defined(NR_NEXUS_DEV_CONTROL)
                          , IngressSnapshotTiming* timing
 #endif
   ) noexcept {
+    auto& slot = slots_[slot_index];
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (timing != nullptr) {
       timing->begin_qpc = xefg_stage_timing::Qpc();
@@ -2786,12 +2793,13 @@ class Window {
     const bool split_guides = frame->early_guides != nullptr;
     const std::array resources{&frame->base, split_guides ? nullptr : &frame->motion,
                                split_guides ? nullptr : &frame->depth, &frame->hudless, &frame->ui};
-    for (size_t index = 0; index < resources.size(); ++index) {
-      if (resources[index] == nullptr) continue;
+    const auto reserve_copy = [&](size_t index) -> HRESULT {
       const auto& input = *resources[index];
-      if (input.texture == nullptr) continue;
-      if (!SameDevice(input.texture)) return E_INVALIDARG;
       auto desc = input.texture->GetDesc();
+      if (&input == &frame->hudless && input.color_transform) {
+        // A copy-only source still needs a shader-readable private snapshot.
+        desc.Flags &= ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+      }
       auto& image = slot.ingress_images[index];
       if (index == 0) {
         desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
@@ -2834,6 +2842,24 @@ class Window {
 #endif
         if (FAILED(result)) return result;
       }
+      return S_OK;
+    };
+    // For an absolute scRGB source, the PQ conversion itself can take the
+    // snapshot. Both queues already retire this slot before it is rewritten.
+    // Leave tone mapping and its queue-local scratch on the generation list.
+    bool encode_hudless = false;
+    for (size_t index = 0; index < resources.size(); ++index) {
+      const auto* input = resources[index];
+      if (!input || !input->texture) continue;
+      if (!SameDevice(input->texture)) return E_INVALIDARG;
+      if (input == &frame->hudless && input->color_transform && input->color_transform->mode == 6 && !frame->ui.texture) {
+        const auto desc = input->texture->GetDesc();
+        encode_hudless = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+            && !(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+            && frame->base.texture->GetDesc().Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+        if (encode_hudless) continue;
+      }
+      if (const auto result = reserve_copy(index); FAILED(result)) return result;
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (timing != nullptr) {
@@ -2869,8 +2895,23 @@ class Window {
       if (resources[index] == nullptr) continue;
       auto& input = *resources[index];
       if (input.texture == nullptr) continue;
-      auto* image = slot.ingress_images[index].Get();
       slot.inputs.emplace_back(input.texture);
+      if (&input == &frame->hudless && encode_hudless) {
+        if (RecordHudlessColor(device_.Get(), ingress_queue_.Get(), &ingress_hudless_pass_,
+                               &slot, slot_index, frame, commands)) {
+          slot.ingress_images[index].Reset();
+          input.producer_fence = nullptr;
+          input.producer_value = 0;
+          continue;
+        }
+        // Record restores the original state on failure. Preserve the normal
+        // later conversion and its base-only fallback on the FG queue.
+        if (const auto result = reserve_copy(index); FAILED(result)) {
+          slot.ingress_commands.Reset();
+          return result;
+        }
+      }
+      auto* image = slot.ingress_images[index].Get();
       Transition(commands, input.texture, input.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
       Transition(commands, image, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
       commands->CopyResource(image, input.texture);
@@ -3114,6 +3155,7 @@ class Window {
   xefg_swapchain_d3d12_init_params_t initialization_{};
   std::vector<Slot> slots_;
   hdr::PassDx12 hudless_pass_;
+  hdr::PassDx12 ingress_hudless_pass_;
   renodx::addons::dlss5::ui::layer_view::CaptureDx12 layer_view_;
   uint64_t submitted_ = 0;
   std::optional<UINT> unfenced_slot_;
