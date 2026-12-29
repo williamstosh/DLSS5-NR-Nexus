@@ -690,6 +690,55 @@ void TestIssueBoundaries(const std::string& mode) {
   runtime::CloseIssueReport();
   Require(Read(zip) == zip_bytes, "closing platform error retains saved ZIP");
 }
+// Explicit interactive local-only test, never part of CI or the normal report
+// suite. It uses the production Explorer/clipboard functions, not real platform
+// URLs. The caller supplies an already checked idle desktop; a non-empty user
+// clipboard is never read or replaced.
+void TestLocalOsBoundaries() {
+  const auto attachment=base_directory/"Synthetic feedback attachment.zip";
+  const std::string manifest=R"({"schema":"synthetic-os-fixture"})";
+  report::ZipWriter zip(attachment);
+  Require(zip.AddBytes("report.json",manifest.data(),manifest.size()) && zip.Finish(), "fixture ZIP created");
+  Require(runtime::OpenReportAttachmentLocation(attachment), "actual Explorer launch request accepted");
+  std::cout<<"local_attachment="<<report::Utf8(attachment.wstring())<<'\n';
+  const DWORD before=GetClipboardSequenceNumber();
+  if(!OpenClipboard(nullptr)){
+    std::cout<<"clipboard=busy_untouched\n";
+    return;
+  }
+  const bool empty=CountClipboardFormats()==0;
+  CloseClipboard();
+  if(!empty || before!=GetClipboardSequenceNumber()){
+    std::cout<<"clipboard=nonempty_or_changed_untouched\n";
+    return;
+  }
+  constexpr char message[]="Synthetic fixture " "\xE4\xB8\xAD\xE6\x96\x87";
+  Require(runtime::CopyReportText(message), "actual UTF-8 feedback clipboard copy");
+  const DWORD copied=GetClipboardSequenceNumber();
+  bool opened=false;
+  for(unsigned i=0;i<10 && !opened;++i){
+    opened=OpenClipboard(nullptr)!=FALSE;
+    if(!opened)Sleep(10);
+  }
+  Require(opened, "read back the isolated synthetic clipboard");
+  bool exact=false,restored=false,changed=false;
+  if(GetClipboardSequenceNumber()==copied){
+    if(const HGLOBAL data=GetClipboardData(CF_UNICODETEXT)){
+      if(const auto* text=static_cast<const wchar_t*>(GlobalLock(data))){
+        exact=std::wstring_view(text)==L"Synthetic fixture \u4e2d\u6587";
+        GlobalUnlock(data);
+      }
+    }
+    // No preexisting formats; restore the empty state only if this is still
+    // our exact synthetic value. Never clear a newer clipboard operation.
+    if(GetClipboardSequenceNumber()==copied)restored=EmptyClipboard()!=FALSE;
+    else changed=GetClipboardSequenceNumber()!=copied;
+  }else changed=true;
+  CloseClipboard();
+  if(changed){std::cout<<"clipboard=changed_externally_untouched\n";return;}
+  Require(exact && restored, "actual Unicode text round trip and original empty clipboard restored");
+  std::cout<<"clipboard=unicode_roundtrip_restored_empty\n";
+}
 }  // namespace
 
 extern "C" __declspec(dllexport) void ReShadeLogMessage(void*, int, const char* message) {
@@ -727,6 +776,11 @@ int main(int argc, char** argv) {
     base_directory = std::filesystem::current_path();
     Require(std::filesystem::is_empty(base_directory), "flow fixture requires empty private cwd");
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
+    if (mode == "os-local-attachment") {
+      TestLocalOsBoundaries();
+      std::cout << checks << " local OS checks, 0 failures\n";
+      return 0;
+    }
     std::filesystem::create_directory(base_directory / "Saved");
     Write(base_directory / "Saved" / "pre.png", "synthetic-original-pre");
     Write(base_directory / "Saved" / "post.png", "synthetic-original-post");
