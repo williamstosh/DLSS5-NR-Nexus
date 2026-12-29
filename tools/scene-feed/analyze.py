@@ -73,19 +73,19 @@ def _grid(h, w, limit=32000):
 
 
 def _attach_camera(f, temporal):
-    """Keep native TAA and TAAU permutations separate, even with identical input formats."""
+    """Use the active render and output rectangles to distinguish TAA from upsampling."""
     if temporal["status"] != "read_only_match" and temporal["reasons"] != ["missing_adjacent_dispatch"]:
         return
     signature = (temporal["shader"], f.get("shader_bytes"))
     five_tap = temporal["profile"] == FIVE_TAP_PROFILE
-    upscaling = not five_tap and signature == ("0x0f76ba02", 10292)
+    # The same six-input TAA shader also runs with a smaller active render grid.
+    taa = signature == ("0x3de48fae", 10864)
+    upscaling = temporal["lower_resolution"] and (taa or signature == ("0x0f76ba02", 10292))
     if five_tap:
         if type(signature[1]) is not int or signature[1] <= 0:
             temporal["camera_rejection"] = "missing_shader_length"
             return
     elif upscaling:
-        if not temporal["lower_resolution"]:
-            return
         # TAAU keeps scene guides on the render grid and previous history on the output grid.
         # Independently check the two rectangles before assigning a pixel scale to camera motion.
         globals_file, = (cb["file"] for cb in f["constant_buffers"] if cb["slot"] == 0)
@@ -100,7 +100,7 @@ def _attach_camera(f, temporal):
                 or not np.allclose(g[28, 2:], [render[0] / target[0], target[0] / render[0]], rtol=1e-5)):
             temporal["camera_rejection"] = "inconsistent_taau_extents"
             return
-    elif signature != ("0x3de48fae", 10864) or temporal["rendered_size"] != temporal["output_size"]:
+    elif not taa or temporal["rendered_size"] != temporal["output_size"]:
         return
     views = {t.get("binding"): t for t in f["candidates"]}
     if any(f"cs.srv.{i}" not in views for i in (1, 2, 3)):

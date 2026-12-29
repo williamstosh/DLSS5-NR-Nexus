@@ -282,10 +282,10 @@ class SceneFeedTests(unittest.TestCase):
         save(self.src, rows)
         self.assertEqual(analyze(self.src, self.root / "other-shader")["status"], "insufficient")
 
-    def test_taau_uses_render_grid_and_checks_history_output_and_time(self):
+    def upscaled_camera_rows(self, shader, shader_bytes):
         rows = self.camera_rows()
         for i, row in enumerate(rows):
-            row.update(shader="0x0F76BA02", shader_bytes=10292, groups=[32, 20, 1])
+            row.update(shader=shader, shader_bytes=shader_bytes, groups=[32, 20, 1])
             row["outputs"][0].update(width=256, height=160)
             history = row["inputs"][5]
             history.update(width=256, height=160, kind="color")
@@ -302,6 +302,35 @@ class SceneFeedTests(unittest.TestCase):
             g[27] = g[19]
             g[28, 2:] = [.5, 2.]
             g.tofile(path)
+        return rows
+
+    def test_taa_shader_can_upsample_from_a_padded_render_grid(self):
+        rows = self.upscaled_camera_rows("0x3DE48FAE", 10864)
+        for row in rows:
+            for view in row["inputs"][1:5]:
+                view.update(width=130, height=82)
+            for texture in row["candidates"][:3]:
+                texture.update(source_width=130, source_height=82)
+            path = self.src / row["constant_buffers"][0]["file"]
+            g = np.fromfile(path, "<f4").reshape(-1, 4)
+            g[19] = [130, 82, 1 / 130, 1 / 82]
+            g.tofile(path)
+        save(self.src, rows)
+        result = analyze(self.src, self.out)
+        self.assertEqual(result["status"], "candidate")
+        match = result["motion"][0]["match"]
+        self.assertEqual(match["render_size"], [128, 80])
+        self.assertEqual(match["output_size"], [256, 160])
+        # A pooled width is not the active render width for the scale pair.
+        path = self.src / rows[-1]["constant_buffers"][0]["file"]
+        g = np.fromfile(path, "<f4").reshape(-1, 4)
+        g[28, 2:] = [130 / 256, 256 / 130]
+        g.tofile(path)
+        rejected = analyze(self.src, self.root / "pool-scale")
+        self.assertEqual(rejected["temporal_passes"][-1]["camera_rejection"], "inconsistent_taau_extents")
+
+    def test_taau_uses_render_grid_and_checks_history_output_and_time(self):
+        rows = self.upscaled_camera_rows("0x0F76BA02", 10292)
         save(self.src, rows)
         result = analyze(self.src, self.out)
         self.assertEqual(result["status"], "candidate")
