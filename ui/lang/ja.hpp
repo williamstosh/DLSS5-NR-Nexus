@@ -3277,6 +3277,8 @@ inline constexpr Translation kJa[] = {
     {"Could not export pending results. Check the save folder or try again.", "送信待ちの成果をエクスポートできませんでした。保存先を確認するか、再試行してください。"},
     {"Calibration events", "キャリブレーションイベント"},
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "ネットワーク事業者が接続を処理します。Nexus は提供者の識別情報としてネットワークアドレスを保存しません。"},
+    {"Upload cancelled. Unreceived results are kept locally.", "アップロードを中止しました。未受領の成果はローカルに保持されます。"},
+    {"Could not prepare the contribution. Try again.", "提供データを準備できませんでした。再試行してください。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

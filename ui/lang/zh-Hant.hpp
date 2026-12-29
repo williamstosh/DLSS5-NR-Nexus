@@ -3278,6 +3278,8 @@ inline constexpr Translation kZhHant[] = {
     {"Could not export pending results. Check the save folder or try again.", "無法匯出待提交成果，請檢查儲存資料夾或重試。"},
     {"Calibration events", "校準事件"},
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "網路服務商會處理網路連線，Nexus 不會將網路位址儲存為貢獻者身分。"},
+    {"Upload cancelled. Unreceived results are kept locally.", "已取消上傳，尚未收到的成果保留於本機。"},
+    {"Could not prepare the contribution. Try again.", "無法準備貢獻，請重試。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

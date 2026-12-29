@@ -3277,6 +3277,8 @@ inline constexpr Translation kTh[] = {
     {"Could not export pending results. Check the save folder or try again.", "ส่งออกผลที่รอส่งไม่ได้ โปรดตรวจสอบโฟลเดอร์หรือลองใหม่"},
     {"Calibration events", "เหตุการณ์การปรับเทียบ"},
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "ผู้ให้บริการเครือข่ายจัดการการเชื่อมต่อ Nexus ไม่เก็บที่อยู่เครือข่ายเพื่อระบุตัวผู้ร่วมส่งข้อมูล"},
+    {"Upload cancelled. Unreceived results are kept locally.", "ยกเลิกการอัปโหลดแล้ว ผลที่ยังไม่ได้รับจะเก็บไว้ในเครื่อง"},
+    {"Could not prepare the contribution. Try again.", "เตรียมข้อมูลที่จะร่วมส่งไม่ได้ โปรดลองใหม่"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -3277,6 +3277,8 @@ inline constexpr Translation kBg[] = {
     {"Could not export pending results. Check the save folder or try again.", "Неуспешно експортиране на чакащите резултати. Проверете папката или опитайте отново."},
     {"Calibration events", "Събития за калибриране"},
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Мрежовият доставчик обработва връзката. Nexus не съхранява мрежов адрес като самоличност на участника."},
+    {"Upload cancelled. Unreceived results are kept locally.", "Изпращането е отменено. Неполучените резултати се пазят локално."},
+    {"Could not prepare the contribution. Try again.", "Приносът не можа да бъде подготвен. Опитайте отново."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

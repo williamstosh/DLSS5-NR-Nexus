@@ -3277,6 +3277,8 @@ inline constexpr Translation kEs[] = {
     {"Could not export pending results. Check the save folder or try again.", "No se pudieron exportar los resultados pendientes. Comprueba la carpeta o inténtalo de nuevo."},
     {"Calibration events", "Eventos de calibración"},
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "El proveedor de red gestiona la conexión. Nexus no guarda la dirección de red como identidad del contribuyente."},
+    {"Upload cancelled. Unreceived results are kept locally.", "Envío cancelado. Los resultados no recibidos se conservan localmente."},
+    {"Could not prepare the contribution. Try again.", "No se pudo preparar la contribución. Inténtalo de nuevo."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

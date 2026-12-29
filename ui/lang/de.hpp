@@ -3277,6 +3277,8 @@ inline constexpr Translation kDe[] = {
     {"Could not export pending results. Check the save folder or try again.", "Ausstehende Ergebnisse konnten nicht exportiert werden. Speicherordner prüfen oder erneut versuchen."},
     {"Calibration events", "Kalibrierungsereignisse"},
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Der Netzdienst verarbeitet die Verbindung. Nexus speichert keine Netzwerkadresse als Beitragsidentität."},
+    {"Upload cancelled. Unreceived results are kept locally.", "Übertragung abgebrochen. Nicht empfangene Ergebnisse bleiben lokal gespeichert."},
+    {"Could not prepare the contribution. Try again.", "Der Beitrag konnte nicht vorbereitet werden. Versuche es erneut."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

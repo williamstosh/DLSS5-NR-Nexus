@@ -3277,6 +3277,8 @@ inline constexpr Translation kTr[] = {
     {"Could not export pending results. Check the save folder or try again.", "Bekleyen sonuçlar dışa aktarılamadı. Kayıt klasörünü kontrol et veya yeniden dene."},
     {"Calibration events", "Kalibrasyon olayları"},
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Bağlantıyı ağ sağlayıcısı işler. Nexus, ağ adresini katkıda bulunan kişinin kimliği olarak saklamaz."},
+    {"Upload cancelled. Unreceived results are kept locally.", "Yükleme iptal edildi. Alınmayan sonuçlar yerelde saklanır."},
+    {"Could not prepare the contribution. Try again.", "Katkı hazırlanamadı. Yeniden dene."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -3277,6 +3277,8 @@ inline constexpr Translation kSl[] = {
     {"Could not export pending results. Check the save folder or try again.", "Čakajočih rezultatov ni bilo mogoče izvoziti. Preveri mapo ali poskusi znova."},
     {"Calibration events", "Dogodki umerjanja"},
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Omrežni ponudnik obdela povezavo. Nexus ne shranjuje omrežnega naslova kot identitete sodelujočega."},
+    {"Upload cancelled. Unreceived results are kept locally.", "Pošiljanje je preklicano. Neprejeti rezultati ostanejo shranjeni lokalno."},
+    {"Could not prepare the contribution. Try again.", "Prispevka ni bilo mogoče pripraviti. Poskusi znova."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

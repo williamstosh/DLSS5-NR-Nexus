@@ -3277,6 +3277,8 @@ inline constexpr Translation kIt[] = {
     {"Could not export pending results. Check the save folder or try again.", "Impossibile esportare i risultati in attesa. Controlla la cartella o riprova."},
     {"Calibration events", "Eventi di calibrazione"},
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Il fornitore di rete gestisce la connessione. Nexus non salva l’indirizzo di rete come identità del collaboratore."},
+    {"Upload cancelled. Unreceived results are kept locally.", "Invio annullato. I risultati non ricevuti restano in locale."},
+    {"Could not prepare the contribution. Try again.", "Impossibile preparare il contributo. Riprova."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

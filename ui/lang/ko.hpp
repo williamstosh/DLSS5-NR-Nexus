@@ -3277,6 +3277,8 @@ inline constexpr Translation kKo[] = {
     {"Could not export pending results. Check the save folder or try again.", "대기 중인 결과를 내보낼 수 없습니다. 저장 폴더를 확인하거나 다시 시도하세요."},
     {"Calibration events", "보정 이벤트"},
     {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "네트워크 제공자가 연결을 처리합니다. Nexus는 네트워크 주소를 기여자 식별 정보로 저장하지 않습니다."},
+    {"Upload cancelled. Unreceived results are kept locally.", "업로드가 취소되었습니다. 수신되지 않은 결과는 로컬에 보관됩니다."},
+    {"Could not prepare the contribution. Try again.", "기여 데이터를 준비하지 못했습니다. 다시 시도하세요."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
