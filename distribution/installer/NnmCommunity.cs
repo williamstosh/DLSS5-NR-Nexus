@@ -32,7 +32,7 @@ namespace NexusSetup
     internal sealed class NnmCommunity
     {
         const int MaxBatch = 256 * 1024, MaxRecords = 16;
-        internal const string Endpoint = ""; // Awaiting separately authorized deployment.
+        internal const string Endpoint = "https://nr-nexus-community-intake.nr-nexus-community.workers.dev/v1/contributions";
         readonly string root;
         readonly bool offline;
         int? unmatchedFallback;

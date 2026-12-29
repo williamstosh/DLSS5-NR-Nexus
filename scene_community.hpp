@@ -30,7 +30,7 @@ using Json = nlohmann::json;
 using Path = std::filesystem::path;
 inline constexpr size_t MAX_BATCH_BYTES = 256u << 10;
 inline constexpr size_t MAX_BATCH_RECORDS = 16;
-inline constexpr std::wstring_view ENDPOINT = L""; // Awaiting separately authorized deployment.
+inline constexpr std::wstring_view ENDPOINT = L"https://nr-nexus-community-intake.nr-nexus-community.workers.dev/v1/contributions";
 
 inline void Require(bool ok) {
   if (!ok) throw std::runtime_error("Invalid contribution data");

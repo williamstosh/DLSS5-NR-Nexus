@@ -16,9 +16,9 @@ NNM 启动时检查 GitHub 官方最新稳定版本，出现**更新管理器**�
 
 ## Community contributions / 社区贡献
 
-Open **Compatibility** even without selecting a game. The Manager and game add-on share the same local anonymous results and pending batches. **Contribute my game results** prepares one submission of existing results from all games, with optional read-only details. No game needs to be running. Pending results can be cancelled, retried or exported; future results require another click. The local development build does not yet have a deployed online inbox. Manual compatibility-report export and GitHub drafts remain available for a selected game.
+Open **Compatibility** even without selecting a game. The Manager and game add-on share the same local anonymous results and pending batches. **Contribute my game results** prepares one submission of existing results from all games, with optional read-only details. No game needs to be running. Pending results can be cancelled, retried or exported; future results require another click. Contributions go to the private online inbox; unreceived results stay on your PC when offline or during service interruptions. Manual compatibility-report export and GitHub drafts remain available for a selected game.
 
-即使未选择游戏，也可打开**兼容性**。管理器与游戏内插件共用本机匿名成果及待提交批次。点击**贡献我的游戏成果**即可准备本机各款游戏已保存的成果，可展开只读详情，无需启动游戏。待提交成果可取消、重试或导出；后续成果需再次点击贡献。当前开发版尚未部署在线接收服务。选择游戏后仍可使用手工兼容性报告导出和 GitHub 草稿。
+即使未选择游戏，也可打开**兼容性**。管理器与游戏内插件共用本机匿名成果及待提交批次。点击**贡献我的游戏成果**即可准备本机各款游戏已保存的成果，可展开只读详情，无需启动游戏。待提交成果可取消、重试或导出；后续成果需再次点击贡献。成果提交至在线私有待审核区；离线或服务不可用时，未收到回执的成果仍保留在本机。选择游戏后仍可使用手工兼容性报告导出和 GitHub 草稿。
 
 The contained WPF and database fixture is available via `tools/test-nnm-database.ps1`. It uses synthetic observations and simulated receipts; no player records are uploaded.
 
