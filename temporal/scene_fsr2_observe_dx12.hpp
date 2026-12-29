@@ -519,7 +519,8 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
 // Adapted from TableView, ReadPlace, AddRead/AddWrite and GatherPass. The
 // upstream bounds cover the FSR2 passes and keep unbounded tables finite.
 struct Gather {
-  std::array<chain::Binding, 16> reads;
+  static constexpr size_t READ_LIMIT = 16;
+  std::array<chain::Binding, READ_LIMIT + 1> reads;  // One named SRV beyond the general discovery budget.
   std::array<chain::Binding, 8> writes;
   std::array<Source, 4> sources;
   size_t read_count = 0, write_count = 0, source_count = 0;
@@ -530,10 +531,15 @@ struct Gather {
   scene_feed::shader_dx12::Targets targets;
   scene_feed::shader_dx12::Targets vertex;
   Source vertex_source;
+  ID3D12Resource* depth_hint = nullptr;
 
   template <typename State>
   void Read(const Device& owner, const State& state, const Shader& shader,
-            const bind::RootLayout& layout) {
+            const bind::RootLayout& layout, bool read_depth) {
+    auto depth = read_depth && shader.reflected
+        ? targets.SpacedDepth() : scene_feed::shader_dx12::DepthSrv{};
+    if (depth.space && (!depth.direct || targets.program->pass == "scene-read")
+        && !temporal_backend::standalone_camera_source::observer.WatchDepthTargets()) depth = {};
     bool vertex_read = false;
     const auto constant = [&](bind::Place slot, uint32_t reg, Source source) {
       if (!source.address && !source.constants) return;
@@ -561,7 +567,8 @@ struct Gather {
       source.location = (static_cast<uint64_t>(slot.parameter) << 32) | slot.offset;
       sources[index] = source;
     };
-    const auto place = [&](bind::Register kind, bind::Place slot, bool declared, uint32_t reg) {
+    const auto place = [&](bind::Register kind, bind::Place slot, bool declared, uint32_t reg,
+                           bool named_depth = false, bool extra = false) {
       const bool write = kind == bind::Register::eWrite;
       const auto missing = [&] { unknown_writes |= write && declared; };
       if (slot.parameter < 0 || static_cast<size_t>(slot.parameter) >= layout.parameters.size()) return missing();
@@ -608,6 +615,9 @@ struct Gather {
       binding.whole &= view.whole;
       binding.width = (std::max)(1u, binding.width >> view.mip);
       binding.height = (std::max)(1u, binding.height >> view.mip);
+      const bool matched = named_depth && binding.whole && !view.mip && !binding.simultaneous && depth.Fits(binding.format);
+      if (matched && !depth.direct) depth_hint = resource;
+      if (extra && !(matched && depth.direct)) return;
       const auto append = [&](auto& items, size_t& count) {
         size_t i = 0;
         for (; i < count; ++i) {
@@ -618,7 +628,9 @@ struct Gather {
           unknown_writes |= write;
           return;
         }
+        if (!write && i == count && count == READ_LIMIT && !(matched && depth.direct)) return;
         if (i == count) items[count++] = binding;
+        if (matched && depth.direct) targets.depth = static_cast<uint32_t>(i);
         targets.View(reg, static_cast<uint32_t>(i), binding.format, write);
       };
       if (write) {
@@ -653,13 +665,20 @@ struct Gather {
     }
     constexpr uint32_t RANGE_CAP = 16;
     if (shader.reflected) {
+      bind::Place extra;
       for (const auto& range : std::span(shader.ranges).first(shader.count)) {
         const auto end = (std::min)(uint64_t{range.upper} + 1, uint64_t{range.lower} + RANGE_CAP);
+        const bool named = range.kind == bind::Register::eRead && depth.space && range.space == depth.space
+            && depth.reg >= range.lower && depth.reg <= range.upper;
+        if (named && depth.reg >= end) {
+          extra = bind::Locate(layout, range.kind, range.space, depth.reg, std::is_same_v<State, Graphics>);
+        }
         for (uint64_t reg = range.lower; reg < end; ++reg) {
           place(range.kind, bind::Locate(layout, range.kind, range.space, static_cast<uint32_t>(reg), std::is_same_v<State, Graphics>),
-                range.upper != UINT32_MAX, range.space == 0 ? static_cast<uint32_t>(reg) : UINT32_MAX);
+                range.upper != UINT32_MAX, range.space == 0 ? static_cast<uint32_t>(reg) : UINT32_MAX, named && reg == depth.reg);
         }
       }
+      if (extra.table) place(bind::Register::eRead, extra, true, UINT32_MAX, true, true);
       return;
     }
     for (size_t i = 0; i < layout.parameters.size(); ++i) {
@@ -801,7 +820,7 @@ inline void WithShadow(ID3D12GraphicsCommandList* list, Observe observe) {
 }
 
 inline bool GatherBindings(const ComputeStateFields& state, Device& owner, Gather& pass,
-                           Shader& shader, const Graphics* graphics = nullptr) {
+                           Shader& shader, const Graphics* graphics = nullptr, bool read_depth = true) {
   auto* root = graphics ? graphics->signature : state.compute_root_signature;
   if (!state.pipeline_state || !root) return false;
   UINT bytes = sizeof(shader);
@@ -825,8 +844,8 @@ inline bool GatherBindings(const ComputeStateFields& state, Device& owner, Gathe
   const auto layout = owner.scene_layouts.find(root);
   if (layout == owner.scene_layouts.end()) return false;
   pass.root_layout = layout->second.fingerprint;
-  if (graphics) pass.Read(owner, *graphics, shader, layout->second);
-  else pass.Read(owner, state, shader, layout->second);
+  if (graphics) pass.Read(owner, *graphics, shader, layout->second, read_depth);
+  else pass.Read(owner, state, shader, layout->second, read_depth);
   return true;
 }
 
@@ -955,6 +974,8 @@ inline bool SceneDraw(api::command_list* commands, uint32_t vertices, uint32_t i
         Gather pass;
         Shader shader{};
         if (!owner || !GatherBindings(state, *owner, pass, shader, &graphics)) return;
+        if (pass.depth_hint) temporal_backend::standalone_camera_source::observer.HintDepth(
+            reinterpret_cast<uintptr_t>(list), taa::Identity(pass.depth_hint));
         if (pass.vertex.vertex_camera != UINT32_MAX) {
           temporal_backend::standalone_camera_source::observer.KnownCamera(reinterpret_cast<uintptr_t>(list), graphics.depth,
               [&](uint32_t width, uint32_t height, auto use) {
@@ -1098,6 +1119,8 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
       Shader shader{};
       Gather pass;
       if (!GatherBindings(state, *owner, pass, shader)) return;
+      if (pass.depth_hint) temporal_backend::standalone_camera_source::observer.HintDepth(
+          reinterpret_cast<uintptr_t>(list), taa::Identity(pass.depth_hint));
 #if defined(NR_NEXUS_DEV_CONTROL)
       diagnostics::heaps.fetch_add(1, std::memory_order_relaxed);
 #endif

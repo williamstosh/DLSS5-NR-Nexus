@@ -1905,6 +1905,8 @@ void TestD12SceneAlternates() {
   camera::VelocityTarget motion;
   camera::SceneAlternates fields;
   bool same_direction = false;
+  bool tied = false, unsubmitted = false;
+  uintptr_t hint = 0;
   const auto frame = [&](bool want_motion, bool want_depth, uintptr_t overwrite = 0) {
     const auto token = observe.Activate(SOURCE, false);
     ++target.frame.sequence;
@@ -1924,7 +1926,7 @@ void TestD12SceneAlternates() {
                           &desc);
         observe.DepthPipeline(LIST, {}, i && !same_direction ? std::nullopt : std::optional{true});
       }
-      const size_t draws = i ? 12 : camera::internal::MAX_LIST_OPERATIONS + 1;
+      const size_t draws = i || tied ? 12 : camera::internal::MAX_LIST_OPERATIONS + 1;
       for (size_t n = 0; n < draws; ++n) observe.DepthDraw(NATIVE, true);
       if (want_depth) {
         D3D12_RESOURCE_BARRIER transition{};
@@ -1932,6 +1934,14 @@ void TestD12SceneAlternates() {
                                  D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
         observe.DepthBarriers(NATIVE, {&transition, 1});
       }
+    }
+    if (unsubmitted) {
+      observe.AddList(LIST + 1, NATIVE + 1, SOURCE.device, ListKind::D12_DIRECT);
+      observe.ResetList(LIST + 1);
+      observe.HintDepth(NATIVE + 1, hint);
+      observe.CloseList(LIST + 1);
+    } else if (hint) {
+      observe.HintDepth(NATIVE, hint);
     }
     if (overwrite) observe.NativeDepthOverwrite(NATIVE, overwrite);
     observe.CloseList(LIST);
@@ -1999,6 +2009,34 @@ void TestD12SceneAlternates() {
   frame(true, true);
   Check(fields.depth.token && fields.motion.owner, "ambiguous depth roles retain alternatives");
   db::exchange = nullptr;
+  ++target.frame.epoch;
+  tied = true;
+  frame(false, true);
+  const auto natural = fields.primary_depth.surface.depth_resource;
+  hint = fields.depth.surface.depth_resource;
+  Check(natural && hint && hint != natural, "the tie needs two real submitted DSVs");
+  ++target.frame.epoch;
+  unsubmitted = true;
+  frame(false, true);
+  Check(fields.primary_depth.surface.depth_resource == natural, "an unsubmitted shader read changed depth selection");
+  ++target.frame.epoch;
+  unsubmitted = false;
+  frame(false, true);
+  Check(fields.primary_depth.surface.depth_resource == hint && fields.depth.surface.depth_resource == natural,
+        "a submitted SRV must break a cold depth tie without suppressing the alternate");
+  hint = natural;
+  frame(false, true);
+  Check(fields.primary_depth.surface.depth_resource != hint, "a learned SRV displaced the established depth");
+  ++target.frame.epoch;
+  hint = DEPTH + 1;
+  tied = false;
+  frame(false, true);
+  Check(fields.primary_depth.surface.depth_resource == DEPTH, "a weak SRV displaced a stronger writer");
+  ++target.frame.epoch;
+  tied = true;
+  frame(false, true, hint);
+  Check(fields.primary_depth.surface.depth_resource == DEPTH && !fields.depth.token,
+        "an overwritten SRV nominated stale depth");
 }
 
 void TestD12SubmittedVelocity() {

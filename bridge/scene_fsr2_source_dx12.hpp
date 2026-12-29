@@ -530,11 +530,15 @@ inline void Observe(Recording* record, Device* owner, const Stage& stage, const 
   const bool guides = scene_feed::taa_dx12::GuideShader(targets);
   const bool tsr = targets.program && targets.program->pass.starts_with("tsr-");
   const bool post = tsr || (following && shader.reflected);
+  auto depth = targets.SpacedDepth();
+  if (!shader.reflected || (depth.space && (!depth.direct || targets.program->pass == "scene-read")
+      && !temporal_backend::standalone_camera_source::observer.WatchDepthTargets())) depth = {};
+  const bool limited = pixel && !guides && !post;
   Targets vertex;
   if (pixel && list && rec.depth && (!targets.program || !targets.program->Get(scene_feed::database::Field::CAMERA).Direct())) {
     vertex.vertex_program = scene_feed::database::program::Read(shader.vertex_program);
   }
-  if (pixel && !guides && !post && !vertex.vertex_program) return;
+  if (limited && !vertex.vertex_program && !depth.space) return;
   const auto layout = device.layouts.find(stage.layout);
   if (layout == device.layouts.end()) return;
   std::vector<fsr::Binding> reads, writes;
@@ -560,6 +564,7 @@ inline void Observe(Recording* record, Device* owner, const Stage& stage, const 
         }
         if ((ranges[0].visibility & api::shader_stage::pixel) == api::shader_stage{}) continue;
       }
+      if (limited) continue;
       if (arg.buffer.range.buffer.handle) {
         cbvs.push_back({arg.buffer, (uint64_t{1} << 62) | i, reg, static_cast<uint32_t>(i)});
       } else {
@@ -578,9 +583,16 @@ inline void Observe(Recording* record, Device* owner, const Stage& stage, const 
         const auto at = device.descriptors.find({heap, offset + range.binding + (vertex_slot - range.dx_register_index)});
         if (at != device.descriptors.end()) vertex_buffer = at->second.buffer;
       }
-      if (pixel && !guides && !post) continue;
       if (pixel && (range.visibility & api::shader_stage::pixel) == api::shader_stage{}) continue;
-      for (uint32_t slot = 0; slot < (std::min)(range.count, 16u); ++slot) {
+      const auto named = (range.type == api::descriptor_type::shader_resource_view
+                           || range.type == api::descriptor_type::texture_shader_resource_view)
+          ? depth.Offset(range.dx_register_space, range.dx_register_index, range.count) : UINT32_MAX;
+      // A named tN can be far beyond the bounded table walk. Check the
+      // actual declaration and descriptor once without scanning up to N.
+      const auto normal = limited ? 0u : (std::min)(range.count, 16u);
+      const auto count = normal + (named != UINT32_MAX && named >= normal);
+      for (uint32_t i_slot = 0; i_slot < count; ++i_slot) {
+        const auto slot = i_slot < normal ? i_slot : named;
         // A root table can contain descriptors belonging to a different pass.
         // Use the same upstream shader-declaration reader as the main plugin.
         const bool write = range.type == api::descriptor_type::unordered_access_view
@@ -594,7 +606,9 @@ inline void Observe(Recording* record, Device* owner, const Stage& stage, const 
               return declared.kind == kind && declared.space == range.dx_register_space
                   && reg >= declared.lower && reg <= declared.upper;
             })) continue;
-        const auto descriptor = device.descriptors.find({heap, offset + range.binding + slot});
+        const auto position_in_heap = uint64_t{offset} + range.binding + slot;
+        if (position_in_heap > UINT32_MAX) continue;
+        const auto descriptor = device.descriptors.find({heap, static_cast<uint32_t>(position_in_heap)});
         if (descriptor == device.descriptors.end()) continue;
         const auto& value = descriptor->second;
         const auto reg = (range.dx_register_space ? UINT32_MAX : range.dx_register_index + slot);
@@ -622,12 +636,20 @@ inline void Observe(Recording* record, Device* owner, const Stage& stage, const 
             .state = write ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
                            : (pixel ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             .allocation = view.allocation};
+        const bool matched = slot == named && value.type == api::descriptor_type::texture_shader_resource_view
+            && image.whole && !image.simultaneous && depth.Fits(image.format);
+        if (matched && !depth.direct && list && (pixel || (x && y && z))) {
+          temporal_backend::standalone_camera_source::observer.HintDepth(
+              reinterpret_cast<uintptr_t>(list), reinterpret_cast<uintptr_t>(image.resource));
+        }
+        if (i_slot == normal && !(matched && depth.direct)) continue;
         auto& fields = (write ? writes : reads);
         const auto existing = std::ranges::find_if(fields, [&](const auto& field) {
           return field.resource == image.resource && field.format == image.format && field.whole == image.whole;
         });
         const auto position = static_cast<uint32_t>(existing - fields.begin());
         if (existing == fields.end()) fields.push_back(image);
+        if (matched && depth.direct) targets.depth = position;
         targets.View(reg, position, image.format, write);
       }
     }
@@ -760,7 +782,7 @@ inline void Dispatch(List* list, UINT x, UINT y, UINT z) {
   const auto pipeline = device.shaders.find(rec.compute.pipeline);
   if (pipeline == device.shaders.end()) return;
   const auto& shader = pipeline->second.Resolve();
-  Observe(&rec, &device, rec.compute, shader, false, x, y, z);
+  Observe(&rec, &device, rec.compute, shader, false, x, y, z, list);
 }
 
 inline void Draw(List* list) {

@@ -110,7 +110,7 @@ struct BoundPixels {
       if (probe) probe->read = "pipeline";
 #endif
       if (reinterpret_cast<uint64_t>(shadow.pipeline_state) == recording.pipeline.handle) {
-        known = embedded_fsr2::GatherBindings(shadow, *owner, pass, shader, &state->graphics);
+        known = embedded_fsr2::GatherBindings(shadow, *owner, pass, shader, &state->graphics, false);
 #if defined(NR_SCENE_LAYER_PROBE_DX12)
         if (probe) {
           probe->read = known ? "gathered" : !shadow.pipeline_state ? "pipeline" : !pass.heap_size ? "heap" : "layout";
@@ -126,7 +126,7 @@ struct BoundPixels {
     });
     if (!known) return false;
     signature = shader.fingerprint;
-    static_assert(std::tuple_size_v<decltype(pass.reads)> == std::tuple_size_v<decltype(pictures.images)>);
+    static_assert(embedded_fsr2::Gather::READ_LIMIT == std::tuple_size_v<decltype(pictures.images)>);
     const auto& target = *recording.target;
     pictures.width = static_cast<uint32_t>(target.shape.Width);
     pictures.height = target.shape.Height;

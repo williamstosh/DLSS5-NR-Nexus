@@ -995,6 +995,7 @@ struct VelocityRecording {
     uint64_t motion_layout = 0;
   };
   uint64_t depth = 0, clear_view = 0, clear_resource = 0;
+  uint64_t depth_hint = 0;
   std::optional<bool> writer;
   uint64_t token = 0;
   std::array<uint64_t, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> bound{};
@@ -1005,6 +1006,7 @@ struct VelocityRecording {
 
   void Record(Event event) {
     if (!event.resource) return;
+    if (event.resource == depth_hint && (event.draws || !event.state)) depth_hint = 0;
     // One draw can write every RTV and the DSV. Fold repeated draws
     // into the latest event for each attachment, never past a transition,
     // clear or extent change for that same resource.
@@ -1068,6 +1070,7 @@ struct VelocityWatch {
   bool depths = false, direct = false;
   DeviceQueue source;
   uint64_t token = 0;
+  uint64_t depth_hint = 0;
   std::array<uintptr_t, 2 * DXGI_MAX_SWAP_CHAIN_BUFFERS> buffers{};
   std::unordered_map<uint64_t, Use> uses;
 
@@ -1159,6 +1162,7 @@ struct VelocityWatch {
   void Submit(const VelocityRecording* list, bool local) {
     if (!list) return;
     for (const auto& event : list->events) {
+      if (event.resource == depth_hint && (event.draws || !event.state)) depth_hint = 0;
       if (!local) {
         // The other queue may submit before the first local RTV binding.
         uses[event.resource].foreign = true;
@@ -1193,6 +1197,11 @@ struct VelocityWatch {
         }
         use.draws += event.draws;
       }
+    }
+    if (local && list->token == token && list->depth_hint) {
+      const auto found = uses.find(list->depth_hint);
+      if (found != uses.end() && found->second.draws && found->second.written && !found->second.foreign)
+        depth_hint = list->depth_hint;
     }
     if (!list->overflow) return;
     for (const auto resource : *list->overflow) {
@@ -1446,6 +1455,17 @@ class Observer {
   void BindVelocity(uint64_t list, std::span<const VelocityTarget> targets) {
     const internal::ObservationLock lock(mutex_);
     if (auto* state = VelocityList(list)) velocity_->Bind(*state->velocity, targets);
+  }
+
+  // A named shader read only nominates an already owned DSV. The
+  // submitted writer, readable state and polarity remain independent.
+  void HintDepth(uint64_t native, uint64_t resource) {
+    if (!resource || !WatchDepthTargets()) return;
+    const internal::ObservationLock lock(mutex_);
+    if (auto* state = NativeVelocityList(native)) {
+      const auto found = velocity_->uses.find(resource);
+      if (found != velocity_->uses.end() && found->second.depth) state->velocity->depth_hint = resource;
+    }
   }
 
   bool DepthMrtArmed() const noexcept { return DepthArmed() && depth_mrt_armed_.load(std::memory_order_acquire); }
@@ -3068,6 +3088,11 @@ class Observer {
               identity->directions}), .key = key, .scene = use.draws >= policy::kMinSceneDraws};
         }
         depths[depth_count++] = {key, use.draws, use.width, use.height};
+        // DepthPicker keeps the first equal draw count. Only break a
+        // cold tie, preserving established selections and every alternate.
+        if (id == velocity_->depth_hint && !picks.depths.Main() && depth_count > 1) {
+          std::rotate(depths.begin(), depths.begin() + depth_count - 1, depths.begin() + depth_count);
+        }
       } else if (picks.graph.feedback.Rejected(key, target.frame.sequence)) {
         continue;
       }

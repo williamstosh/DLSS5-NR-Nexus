@@ -18,6 +18,24 @@
 
 namespace renodx::addons::dlss5::scene_feed::shader_dx12 {
 
+// A separate method keeps older readers from treating tN, spaceM as tN
+// in the default space. The register is relative to the declared range,
+// never to the start of the heap or to the compacted image array.
+struct DepthSrv {
+  uint32_t reg = UINT32_MAX, space = 0, format = 0;
+  bool direct = false;
+
+  uint32_t Offset(uint32_t actual_space, uint32_t base, uint64_t count) const noexcept {
+    return space && space == actual_space && reg >= base && reg - base < count ? reg - base : UINT32_MAX;
+  }
+
+  bool Fits(DXGI_FORMAT view) const noexcept {
+    if (!space || (format && format != static_cast<uint32_t>(view))) return false;
+    return view == DXGI_FORMAT_R32_FLOAT || view == DXGI_FORMAT_R16_UNORM
+        || view == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || view == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+  }
+};
+
 // The indices refer to this draw/dispatch's compacted arrays. Resolve them
 // while visiting actual views so a null descriptor, a heap offset or a
 // nonzero register space cannot shift a shader role to another texture.
@@ -35,6 +53,14 @@ struct Targets {
 
   bool Temporal() const noexcept {
     return program && (program->pass == "taa" || program->pass == "taau" || program->pass == "tsr");
+  }
+
+  DepthSrv SpacedDepth() const noexcept {
+    if (!program) return {};
+    const auto& site = program->Get(database::Field::DEPTH);
+    if (!site.Known() || site.method != "shader.srv.space" || site.value != "srv" || site.count != 2
+        || site.slot == UINT32_MAX || !site.words[1]) return {};
+    return {site.slot, site.words[1], site.format, site.Direct()};
   }
 
   void View(uint32_t slot, uint32_t index, DXGI_FORMAT format, bool write, bool pixel = false) noexcept {

@@ -394,6 +394,59 @@ inline void EmbeddedHotToggle() {
   Check(queries && queries == after && embedded::lists.empty(), "OFF runs no active classification or recording");
   frame(6);
   embedded::Reset();
+  {
+    namespace db = renodx::addons::dlss5::scene_feed::database;
+    namespace bind = ::scene_feed::d3d12_bindings;
+    auto index = std::make_shared<db::program::Index>();
+    auto& program = index->Add(db::Api::DX12, true, db::program::Hash::CRC32, 0x049eb5a2);
+    program.pass = "scene-read";
+    auto& plane = program.Get(db::Field::DEPTH);
+    plane = {.state = db::State::CONFIRMED, .slot = 39, .method = "shader.srv.space",
+             .value = "srv", .words = {39, 36}, .count = 2};
+    db::program::Publish(index);
+    embedded::Shader cs{.reflected = true,
+                        .program = db::program::Identify(db::Api::DX12, true, nullptr, 0, 0x049eb5a2), .count = 3};
+    cs.ranges[0] = {bind::Register::eRead, 0, 39, 39};
+    cs.ranges[1] = {bind::Register::eRead, 36, 39, 39};
+    cs.ranges[2] = {bind::Register::eWrite, 0, 0, 0};
+    constexpr api::pipeline_layout wide{13};
+    const api::descriptor_range inputs[]{
+        {.binding = 0, .dx_register_index = 39, .count = 1, .type = api::descriptor_type::shader_resource_view},
+        {.binding = 7, .dx_register_index = 4, .dx_register_space = 36, .count = 128,
+         .type = api::descriptor_type::shader_resource_view},
+        {.binding = 135, .count = 1, .type = api::descriptor_type::unordered_access_view}};
+    const api::pipeline_layout_param parameters[]{api::pipeline_layout_param{3, inputs}};
+    embedded::InitLayout(&device, 1, parameters, wide);
+    descriptor(10, 0, color, false);
+    descriptor(10, 7 + 39 - 4, depth, false);
+    descriptor(10, 135, output, true);
+    embedded::Stage stage{.layout = wide.handle};
+    stage.arguments[0].table = {0x10000 + 10 * 5};
+    const auto selected = [&]() -> ID3D12Resource* {
+      embedded::Recording rec{.device = &device};
+      embedded::Observe(&rec, &embedded::devices.at(&device), stage, cs, false, 80, 45, 1, list.Native());
+      for (const auto& op : rec.operations) {
+        if (op.match) return op.match->depth.resource;
+      }
+      return nullptr;
+    };
+    Check(!selected(), "a scene without a depth request captured an additional SRV");
+    const camera::DeviceQueue owner{reinterpret_cast<uintptr_t>(&device), reinterpret_cast<uintptr_t>(&direct)};
+    const auto token = camera::observer.Activate(owner, false);
+    const std::array<uintptr_t, 1> buffers{reinterpret_cast<uintptr_t>(&images[display])};
+    Check(camera::observer.WatchVelocity(token, owner, buffers, false, true, false), "Bridge depth request");
+    Check(selected() == &images[depth], "t39 in space36 must reach a high relative offset in the real table");
+    cs.ranges[1].space = 35;
+    Check(!selected(), "space zero or a mismatched shader declaration supplied a depth");
+    cs.ranges[1].space = 36;
+    plane.state = db::State::LEARNING;
+    Check(!selected(), "a learning shader registered a direct Bridge source");
+    plane.state = db::State::CONFIRMED;
+    embedded::InitResource(&device, {}, nullptr, {}, resource(depth));
+    Check(!selected(), "space-qualified read reused a stale allocation");
+    camera::observer.Clear();
+    db::program::Publish({});
+  }
   embedded::DestroyDevice(&device);
 }
 }  // namespace depth_events_dx12

@@ -672,6 +672,27 @@ void CheckUavRelations() {
 
 void CheckProgramBindings() {
   namespace taa = renodx::addons::dlss5::scene_feed::taa_dx12;
+  {
+    auto scene = std::make_shared<db::program::Bindings>();
+    scene->pass = "scene-read";
+    auto& plane = scene->Get(Field::DEPTH);
+    plane = {.state = db::State::LEARNING, .slot = 39, .method = "shader.srv.space",
+             .value = "srv", .words = {39, 36}, .count = 2};
+    shader12::Targets bound{.program = scene};
+    bound.View(39, 1, DXGI_FORMAT_R32_FLOAT, false);
+    auto read = bound.SpacedDepth();
+    Check(!read.direct && !taa::GuideShader(bound) && bound.depth == UINT32_MAX
+              && read.Offset(36, 4, 96) == 35 && read.Offset(36, 4, 35) == UINT32_MAX
+              && read.Offset(0, 4, 96) == UINT32_MAX && read.Offset(36, 40, UINT32_MAX) == UINT32_MAX
+              && read.Fits(DXGI_FORMAT_R32_FLOAT) && !read.Fits(DXGI_FORMAT_R32_UINT),
+          "a learned space-qualified depth must match only its own register range and depth plane");
+    plane.state = db::State::CONFIRMED;
+    Check(bound.SpacedDepth().direct && taa::GuideShader(bound), "confirmed spaced depth did not enter the guide reader");
+    plane.method = "shader.srv";
+    plane.count = 1;
+    bound.View(39, 2, DXGI_FORMAT_R32_FLOAT, false);
+    Check(!bound.SpacedDepth().space && bound.depth == 2, "old space-zero SRV binding changed");
+  }
   auto index = std::make_shared<db::program::Index>();
   auto& program = index->Add(db::Api::DX12, false, db::program::Hash::FNV32, 0x87654321);
   program.pass = "taa";
