@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,11 +21,15 @@ struct FieldView {
   double score = 0;
   std::string en, zh;
   bool missing = false;
+  std::string route, layout;
 };
 
 struct View {
   std::string game_id, game_build, api, route;
   std::vector<FieldView> fields;
+  uint64_t data_version = 0, pending_version = 0;
+  uint32_t save_error = 0;
+  bool update_failed = false;
 };
 
 // The add-on owns the session. Tests and consumers without a database can
@@ -34,6 +39,7 @@ struct ViewProvider {
   nlohmann::json (*export_rules)();
   std::filesystem::path (*directory)();
   void (*check)() noexcept = nullptr;
+  std::shared_ptr<const View> (*share)() = nullptr;
 };
 inline std::atomic<const ViewProvider*> view_provider{nullptr};
 inline std::atomic<Api> device_api{Api::SOURCE};
@@ -58,6 +64,14 @@ inline void CheckForUpdates() noexcept {
 inline View Snapshot() {
   const auto* provider = view_provider.load(std::memory_order_acquire);
   return provider ? provider->snapshot() : View{};
+}
+
+inline std::shared_ptr<const View> SharedSnapshot() {
+  const auto* provider = view_provider.load(std::memory_order_acquire);
+  if (provider && provider->share) return provider->share();
+  if (provider) return std::make_shared<View>(provider->snapshot());
+  static const auto empty = std::make_shared<const View>();
+  return empty;
 }
 
 inline nlohmann::json ExportRules() {

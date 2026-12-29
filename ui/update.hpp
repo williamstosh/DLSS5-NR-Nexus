@@ -16,6 +16,7 @@
 #include <deps/imgui/imgui.h>
 
 #include "../update.hpp"
+#include "../scene_database_view.hpp"
 #include "../version.h"
 #include "i18n.hpp"
 #include "strings.hpp"
@@ -71,7 +72,7 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
   const bool rate_limited = snapshot.retry_after_utc > 0 && snapshot.retry_after_utc > update::UtcNow();
   ImGui::BeginDisabled(snapshot.busy || rate_limited);
   if (ActionButton(Tr(text::kUpdateCheck), "update_check")) {
-    update::StartCheck();
+    if (update::StartCheck()) scene_feed::database::CheckForUpdates();
   }
   ImGui::EndDisabled();
   const char* check_label = text::kUpdateUnchecked;

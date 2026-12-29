@@ -1,0 +1,332 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "scene_database.hpp"
+
+namespace {
+namespace db = renodx::addons::dlss5::scene_feed::database;
+namespace model = db::catalog;
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+
+void Check(bool condition, const char* name) {
+  if (!condition) throw std::runtime_error(name);
+}
+
+constexpr uint64_t FOREST = 0x3d9e8eea2a948e84ull;
+const model::Locator FIELD{db::Api::DX11, db::Route::NATIVE, db::Field::MOTION, 34, FOREST, "motion.decode"};
+const model::Session FIRST{"22ab22662cd83e12", "2026-12-21"};
+const model::Session SECOND{"61ad92398df8433b", "2026-12-22"};
+const model::Application APP{"THEFOREST.EXE", "242760", "fixture", "Unity"};
+
+db::Recipe Read(std::string_view value) {
+  db::Recipe result;
+  Check(result.Set(value), "recipe size");
+  return result;
+}
+
+void Evidence(const Json& baseline) {
+  const auto& games = baseline.at("games");
+  Check(!model::Identify(games, {"TheForest.exe", "999999"}) && !model::Identify(games, {"other.exe", "242760"}),
+        "explicit store and executable conflicts");
+  Check(model::Identify(games, {"theforest.EXE"}) && model::Identify(games, {"", "242760"}),
+        "absent store or executable");
+  model::Catalog catalog;
+  catalog.Import(baseline, APP);
+  catalog.Restore({});
+  auto here = FIELD;
+  const auto motion = catalog.Find(here);
+  Check(catalog.game_id == "the-forest" && motion.Direct() && motion.score == 98
+            && motion.source == db::Source::SHARED && motion.recipe.value == std::string_view("plain/uv/x-/y-"),
+        "known game and real signed UV convention");
+  Check(!catalog.Record({here, motion.recipe, db::Evidence::PROVEN}, FIRST)
+            && !catalog.Record({here, motion.recipe, db::Evidence::LOCATED}, FIRST)
+            && catalog.entries.at(here).learned.empty(), "confirmed lookup never writes a shared copy");
+  Check(!catalog.Record({here, {}, db::Evidence::MISSING}, FIRST)
+            && catalog.entries.at(here).selection.missing && !catalog.entries.at(here).selection.zh.empty()
+            && catalog.Find(here).Direct(), "reported stable absence only suggests settings");
+  catalog.Record({here, {}, db::Evidence::AVAILABLE}, FIRST);
+  Check(!catalog.entries.at(here).selection.missing, "advice cleared without changing score");
+
+  ++here.layout;
+  Check(!catalog.Find(here).Known(), "different layout");
+  here = FIELD;
+  here.route = db::Route::CARRIER;
+  Check(!catalog.Find(here).Known(), "different route");
+  here = FIELD;
+  here.api = db::Api::VULKAN;
+  Check(!catalog.Find(here).Known(), "different API");
+  here = FIELD;
+  here.format = 16;
+  Check(!catalog.Find(here).Known(), "different format");
+  here = FIELD;
+  here.field = db::Field::DEPTH;
+  here.method = "depth.attachment";
+  Check(!catalog.Find(here).Known(), "other field still discovers");
+  auto depth = Read("attachment");
+  depth.words[0] = 2;
+  depth.count = 1;
+  Check(catalog.Record({here, depth, db::Evidence::LOCATED}, FIRST) && catalog.Find(here).score == 55,
+        "a stable position is a hint");
+  Check(!catalog.Record({here, depth, db::Evidence::LOCATED}, SECOND), "elapsed time cannot promote a hint");
+  Check(catalog.Record({here, depth, db::Evidence::PROVEN}, FIRST), "first real proof");
+  for (unsigned i = 0; i < 100; ++i) {
+    Check(!catalog.Record({here, depth, db::Evidence::PROVEN}, FIRST), "repeat cannot add evidence");
+  }
+  Check(catalog.Find(here).score == 88 && !catalog.Find(here).Direct(), "one launch");
+  Check(catalog.Record({here, depth, db::Evidence::PROVEN}, SECOND)
+            && catalog.Find(here).Direct() && catalog.Find(here).source == db::Source::LOCAL, "two launches");
+  Check(catalog.Record({FIELD, motion.recipe, db::Evidence::CONTRADICTION}, SECOND), "contradicted shared field");
+  Check(!catalog.Find(FIELD).Known() && catalog.Find(here).Direct(), "field-specific correction");
+  Check(!catalog.Record({FIELD, motion.recipe, db::Evidence::CONTRADICTION}, SECOND), "loss deduplicated");
+  for (const bool contrary_first : {false, true}) {
+    model::Local candidate;
+    if (contrary_first) candidate.Apply(db::Evidence::CONTRADICTION, FIRST);
+    candidate.Apply(db::Evidence::PROVEN, FIRST);
+    candidate.Apply(db::Evidence::CONTRADICTION, FIRST);
+    candidate.Apply(db::Evidence::PROVEN, SECOND);
+    Check(candidate.Score() == 88 && candidate.verified_sessions == 1 && candidate.contradictions == 1,
+          "companion ordering cannot turn same-session conflict into independent confirmation");
+  }
+  Check(catalog.Record({FIELD, Read("plain/uv/x+/y-"), db::Evidence::PROVEN}, SECOND)
+            && catalog.Find(FIELD).state == db::State::LEARNING, "alternate proof");
+  auto export_rules = model::Proposals(catalog, db::Api::DX11, db::Route::NATIVE);
+  Check(export_rules.size() == 2 && export_rules.dump().find(FIRST.id) == std::string::npos
+            && export_rules[0]["fields"][0]["confidence"]["verified_sessions"] == 0
+            && export_rules[0]["fields"][0]["confidence"]["source"] == "community", "neutral export");
+  Check(model::Proposals(catalog, db::Api::DX11, db::Route::CARRIER).empty(), "route-specific report");
+  here.route = db::Route::BRIDGE;
+  Check(catalog.Record({here, Read("plain/pixels/x+/y-"), db::Evidence::PROVEN}, FIRST), "source learned");
+  const auto from_carrier = model::Proposals(catalog, db::Api::DX11, db::Route::CARRIER);
+  Check(from_carrier.size() == 1 && from_carrier[0].at("route") == "bridge"
+            && model::Proposals(catalog, db::Api::DX11, db::Route::NATIVE).size() == 2,
+        "carrier exports the source's own binding, not a native or carrier binding");
+}
+
+void MultiLayout(const Json& baseline) {
+  auto fixture = baseline;
+  auto rule = *std::find_if(fixture.at("rules").begin(), fixture.at("rules").end(), [](const Json& value) {
+    return value.at("rule_id") == "nexus-the-forest-dx11-motion";
+  });
+  auto& rules = fixture["rules"] = Json::array();
+  rule["game_id"] = nullptr;
+  rule["game_build"] = "other";
+  rules.push_back(rule);
+  auto load = [&] {
+    model::Catalog book;
+    book.Import(fixture, APP);
+    book.Restore({});
+    return book;
+  };
+  Check(!load().Find(FIELD).Known(), "build-specific match");
+  rules[0]["game_build"] = APP.build;
+  Check(load().Find(FIELD).Direct(), "engine match");
+  model::Catalog delayed;
+  delayed.Import(fixture, {"other.exe", "", APP.build});
+  delayed.Restore({});
+  Check(delayed.NeedsEngine() && !delayed.Find(FIELD).Known(), "engine pending");
+  delayed.AssociateEngine("unity");
+  Check(!delayed.NeedsEngine() && delayed.Find(FIELD).Direct(), "existing engine observer supplies family");
+  auto identical = rules[0];
+  identical["fields"][0]["confidence"]["state"] = "learning";
+  rules.push_back(identical);
+  Check(load().Find(FIELD).Direct(), "equivalent learning hint cannot downgrade reading");
+  std::swap(rules[0], rules[1]);
+  Check(load().Find(FIELD).Direct(), "equivalent confirmation independent of insertion order");
+  rules.erase(rules.begin());
+  auto& prior = rules[0]["fields"][0]["confidence"];
+  prior["state"] = "learning";
+  prior["score"] = 86;
+  auto warm = load();
+  Check(!warm.Find(FIELD).Direct() && warm.Find(FIELD).Known(), "warm recipe first");
+  warm.Record({FIELD, Read("plain/uv/x-/y-"), db::Evidence::PROVEN}, FIRST);
+  Check(warm.Find(FIELD).Direct() && warm.Find(FIELD).source == db::Source::COMBINED, "matching independent proof");
+  rules.push_back(rule);
+  rules.back()["game_build"] = APP.build;
+  rules.back()["fields"][0]["value"] = "plain/uv/x+/y-";
+  rules[0]["fields"][0]["confidence"] = rules[1]["fields"][0]["confidence"];
+  Check(load().Find(FIELD).state == db::State::LEARNING, "equal conflicts require learning");
+  const auto conflict = load().Find(FIELD);
+  std::swap(rules[0], rules[1]);
+  Check(std::string_view(load().Find(FIELD).recipe.value) == conflict.recipe.value,
+        "submission order does not pick the winner");
+  rules[1]["fields"][0]["confidence"]["score"] = 99;
+  Check(load().Find(FIELD).Direct(), "stronger evidence resolves conflict");
+  rules.clear();
+  Check(!load().Find(FIELD).Known(), "withdrawn shared reading absent on next launch");
+}
+
+void Files(const fs::path& path) {
+  auto key = FIELD;
+  key.layout = db::Layout({FOREST, 2});
+  const auto recipe = Read("plain/pixels/x+/y+");
+  const std::array first{model::Event{FIELD, recipe, db::Evidence::PROVEN}};
+  const std::array other{model::Event{key, recipe, db::Evidence::PROVEN}};
+  DWORD a = 1, b = 1;
+  std::thread worker([&] { a = model::Merge(path, FIRST, first); });
+  std::thread companion([&] { b = model::Merge(path, FIRST, other); });
+  worker.join();
+  companion.join();
+  Check(!a && !b && !model::Merge(path, FIRST, first), "concurrent merge");
+  model::Records records;
+  Check(model::ReadRecords(path, &records) && records.size() == 2
+            && records.at(FIELD).at(recipe).verified_sessions == 1, "replay once");
+  Check(!model::Merge(path, SECOND, first), "new game launch");
+  records.clear();
+  Check(model::ReadRecords(path, &records) && records.at(FIELD).at(recipe).Score() == 96
+            && records.at(key).at(recipe).Score() == 88, "separate launch, separate layouts");
+  auto local = model::Serialize(records);
+  for (auto& row : local["records"]) {
+    row["confidence"]["state"] = "confirmed";
+    row["confidence"]["score"] = 100;
+  }
+  auto broken = local["records"][0];
+  broken["words"] = Json::array({-1});
+  local["records"].push_back(broken);
+  records.clear();
+  Check(model::RestoreRecords(local, &records) && records.at(key).at(recipe).Score() == 88,
+        "ignore edited score and invalid word");
+  const std::array challenge{model::Event{FIELD, recipe, db::Evidence::CONTRADICTION}};
+  Check(!model::Merge(path, SECOND, challenge), "contradiction stored");
+  records.clear();
+  Check(model::ReadRecords(path, &records) && !records.at(FIELD).at(recipe).Score()
+            && records.at(key).at(recipe).Score() == 88, "persisted correction only on affected layout");
+  const auto truncated = path.parent_path() / "truncated.json";
+  std::ofstream(truncated) << "{";
+  records.clear();
+  Check(!model::ReadRecords(truncated, &records) && !model::Merge(truncated, FIRST, first)
+            && model::ReadRecords(truncated, &records) && records.size() == 1
+            && fs::file_size(truncated.native() + L".invalid") == 1, "corrupt cache relearns with backup");
+  const auto future = path.parent_path() / "future.json";
+  std::ofstream(future) << R"({"schema_version":2})";
+  Check(model::Merge(future, FIRST, first) == ERROR_INVALID_DATA && fs::file_size(future) == 20, "newer cache retained");
+}
+
+template <typename CheckReady>
+void Await(CheckReady check, const char* what) {
+  const auto start = GetTickCount64();
+  while (!check()) {
+    if (GetTickCount64() - start > 10000) throw std::runtime_error(what);
+    Sleep(5);
+  }
+}
+
+void Host(Json data, int stage, const fs::path& directory) {
+  Check(SetEnvironmentVariableW(L"LOCALAPPDATA", directory.c_str()) && SetEnvironmentVariableW(L"SteamAppId", L"242760"),
+        "fixture isolated");
+  const auto paths = db::DatabasePaths({});
+  Check(paths.cache.is_absolute() && paths.cache.lexically_relative(directory).native().find(L"..") != 0, "cache root");
+  if (stage == 1) {
+    // This private, writable test catalog advertises the test executable.
+    for (auto& game : data.at("games")) {
+      if (game.at("game_id") == "the-forest") game["executables"] = {"scene_database_tests.exe"};
+    }
+    fs::create_directories(paths.cache.parent_path());
+    std::ofstream out(paths.cache, std::ios::binary);
+    out << data.dump();
+    Check(out.good(), "fixture published");
+  }
+  // In the add-on, each work item holds the DLL until its callback returns.
+  // The test host is the EXE itself, so drain retired owners before CRT exit.
+  std::vector<std::weak_ptr<db::host::Runtime>> retired;
+  const auto detach = [&] {
+    retired.emplace_back(db::host::current.load());
+    db::host::Stop();
+  };
+  db::host::Start(GetModuleHandleW(nullptr), db::Route::NATIVE);
+  db::device_api.store(db::SourceApi(0xb000));
+  Await(db::Ready, "background initialization");
+  db::Key req{db::Api::SOURCE, db::Route::PROCESS, FIELD.field, FIELD.format, FIELD.layout, "motion.decode"};
+  const auto hit = db::Lookup(req);
+  Check(hit.Direct() && hit.source == db::Source::SHARED, "shared discovery");
+  const auto view = db::Snapshot();
+  Check(view.game_id == "the-forest" && view.route == "native" && view.api == "dx11"
+            && view.fields.size() == 1 && !view.fields.front().en.empty() && view.fields.front().route == "native"
+            && view.fields.front().layout == model::Hex(FOREST) && view.data_version == data.at("data_version")
+            && !view.pending_version && !view.update_failed && !view.save_error, "active field diagnostic");
+  const auto published = db::SharedSnapshot();
+  db::Lookup(req);
+  Check(db::SharedSnapshot() == published, "stable snapshot retained");
+  db::Record(req, hit.recipe, db::Evidence::MISSING);
+  Check(db::SharedSnapshot()->fields.front().missing && !published->fields.front().missing, "missing observed");
+  db::Record(req, hit.recipe, db::Evidence::AVAILABLE);
+  Check(!db::SharedSnapshot()->fields.front().missing, "recovered");
+  Check(db::ReportsDirectory() == paths.cache.parent_path() / L"Reports", "report path");
+  req.layout = db::Layout({FOREST, 4});
+  const auto before = db::Lookup(req);
+  Check(stage == 1 ? !before.Known() : stage == 2 ? before.Known() && !before.Direct() : before.Direct(), "restart state");
+  if (stage != 3) db::Record(req, Read("plain/pixels/x+/y-"), db::Evidence::PROVEN);
+  Check(db::Lookup(req).Direct() == (stage != 1), "in-session promotion");
+  Check(db::ExportRules().size() == 1, "selected local proposal");
+  const auto file = db::host::IdentifyGame(GetModuleHandleW(nullptr), db::Route::NATIVE).learned;
+  detach();
+  Check(!db::Ready() && !db::Lookup(req).Known() && db::Snapshot().fields.empty(), "unloaded");
+  Await([&] {
+    model::Records records;
+    return model::ReadRecords(file, &records) && records.size() == 1
+        && records.begin()->second.begin()->second.verified_sessions == (stage == 1 ? 1u : 2u);
+  }, "background merge completion");
+  if (stage == 3) {
+    const auto start = [] {
+      db::host::Start(GetModuleHandleW(nullptr), db::Route::NATIVE);
+      db::device_api.store(db::Api::DX11);
+      Await(db::Ready, "restart");
+    };
+    start();
+    {
+      renodx::addons::dlss5::presets::internal::Handle lock;
+      Check(!db::AcquireFileLock(file.native() + L".lock", lock), "hold writer");
+      db::Record(req, before.recipe, db::Evidence::CONTRADICTION);
+      detach();
+      start();
+      Check(!db::Lookup(req).Direct(), "pending contradiction survives reload");
+    }
+    detach();
+    Await([&] {
+      model::Records records;
+      return model::ReadRecords(file, &records) && records.size() == 1
+          && records.begin()->second.begin()->second.contradictions == 1;
+    }, "pending contradiction saved once");
+  }
+  for (unsigned i = 0; i < 4; ++i) {
+    db::host::Start(GetModuleHandleW(nullptr), db::Route::BRIDGE);
+    detach();
+  }
+  Await([&] {
+    return std::all_of(retired.begin(), retired.end(), [](const auto& owner) { return owner.expired(); });
+  }, "retired callbacks");
+  Check(!db::Ready(), "no stale publication after unload");
+}
+
+}  // namespace
+
+int wmain(int argc, wchar_t** argv) {
+  try {
+    Check(argc == 3, "expected a reviewed catalog and a session number");
+    const auto data = db::LoadSnapshot({fs::path(argv[1]), {}}, &db::Validate);
+    Check(data.version != 0, "actual offline catalog");
+    const auto stage = _wtoi(argv[2]);
+    if (stage == 1) {
+      Evidence(data.document);
+      MultiLayout(data.document);
+      Files(fs::current_path() / "multi" / "learned.json");
+    }
+    Host(data.document, stage, fs::current_path() / "local");
+    std::puts("PASS scene database");
+    return 0;
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "FAIL: %s\n", error.what());
+    return 1;
+  }
+}

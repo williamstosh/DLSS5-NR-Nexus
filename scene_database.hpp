@@ -1,0 +1,405 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "bridge/identity.hpp"
+#include "bridge/source_tuning.hpp"
+#include "scene_database_store.hpp"
+#include "scene_database_validate.hpp"
+#include "temporal/scene_engine.hpp"
+
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "version.lib")
+
+namespace renodx::addons::dlss5::scene_feed::database {
+namespace host {
+
+using Binding = void (*)(HMODULE owner, bool ready) noexcept;
+using SourceFolder = std::filesystem::path (*)(const std::filesystem::path&, const std::filesystem::path&);
+
+struct Game {
+  catalog::Application app;
+  catalog::Session session;
+  Api source_api = Api::SOURCE;
+  Route route = Route::NATIVE;
+  Locations paths;
+  std::filesystem::path learned;
+};
+
+inline std::wstring ModulePath(HMODULE module) {
+  std::wstring path(32768, L'\0');
+  const auto size = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+  if (size == 0 || size >= path.size()) return {};
+  path.resize(size);
+  return path;
+}
+
+inline Game IdentifyGame(HMODULE module, Route route, SourceFolder resolve = nullptr) {
+  Game game;
+  game.route = route;
+  const auto addon = std::filesystem::path(ModulePath(module));
+  game.paths = DatabasePaths(resolve ? resolve(addon, ModulePath(nullptr)) : addon.parent_path());
+  std::filesystem::path binary;
+  presets::internal::Handle source;
+  HANDLE process = GetCurrentProcess();
+  if (route == Route::CARRIER) {
+    bridge::SourceTuningSnapshot tuning;
+    if (bridge::SourceTuningExchange(&tuning)) game.source_api = SourceApi(tuning.api);
+    const auto identity = bridge::ReadSourceIdentity();
+    if (!identity) return game;
+    process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, identity->source_pid);
+    if (!process) return game;
+    source.value = process;
+    std::wstring path(32768, L'\0');
+    DWORD length = static_cast<DWORD>(path.size());
+    if (!QueryFullProcessImageNameW(process, 0, path.data(), &length)) return game;
+    path.resize(length);
+    binary = std::move(path);
+    DWORD ignored = 0;
+    std::vector<uint8_t> info(GetFileVersionInfoSizeW(binary.c_str(), &ignored));
+    if (!info.empty() && GetFileVersionInfoW(binary.c_str(), 0, static_cast<DWORD>(info.size()), info.data())) {
+      game.app.build = engine::internal::FileVersion(info);
+    }
+  } else {
+    binary = ModulePath(nullptr);
+    game.app.build = engine::internal::ExecutableVersion();
+  }
+  const auto name = binary.filename().u8string();
+  game.app.executable.assign(name.begin(), name.end());
+  char steam[32]{};
+  const auto digits = GetEnvironmentVariableA("SteamAppId", steam, sizeof(steam));
+  if (digits && digits < sizeof(steam) && std::string_view(steam).find_first_not_of("0123456789") == std::string_view::npos) {
+    game.app.app_id = steam;
+  }
+  FILETIME created{}, exit{}, kernel{}, user{};
+  if (GetProcessTimes(process, &created, &exit, &kernel, &user)) {
+    game.session.id = catalog::Hex(Layout({created.dwLowDateTime, created.dwHighDateTime}));
+  }
+  SYSTEMTIME date{};
+  GetSystemTime(&date);
+  char buffer[32];
+  std::snprintf(buffer, sizeof(buffer), "%04u-%02u-%02u", unsigned(date.wYear), unsigned(date.wMonth), unsigned(date.wDay));
+  game.session.date = buffer;
+  if (!game.paths.cache.empty() && !name.empty() && !game.session.id.empty()) {
+    const auto key = catalog::Fold(game.app.executable) + "|" + game.app.app_id + "|" + game.app.build;
+    const auto digest = profiles::internal::ManifestDigest(key);
+    if (!digest.empty()) game.learned = game.paths.cache.parent_path() / L"Learned" / (digest + ".json");
+  }
+  return game;
+}
+
+class Runtime;
+inline std::atomic<std::shared_ptr<Runtime>> current;
+// Stop never joins a disk worker on the render thread. A new host in this
+// process must nevertheless see contradictions while that worker is saving.
+struct Unwritten {
+  std::filesystem::path file;
+  std::string session;
+  std::vector<catalog::Event> events;
+};
+inline std::atomic<std::shared_ptr<const Unwritten>> suspended;
+inline void WINAPI Dispatch(uint32_t size, const Key* request, Evidence evidence,
+                            const Recipe* recipe, Reading* result) noexcept;
+
+class Runtime : public std::enable_shared_from_this<Runtime> {
+  enum class Job { LOAD, MERGE, REFRESH };
+  struct Work {
+    std::shared_ptr<Runtime> owner;
+    HMODULE module;
+    Job job;
+  };
+
+  HMODULE module_;
+  const Route route_;
+  Binding binding_;
+  SourceFolder resolve_;
+  std::atomic<UpdateStop> stop_{UpdateStop::NONE};
+  std::mutex mutex_;
+  Game game_;
+  catalog::Catalog catalog_;
+  std::vector<catalog::Event> pending_, writing_;
+  std::shared_ptr<const View> view_;
+  uint64_t data_version_ = 0;
+  bool ready_ = false, scheduled_ = false, checking_ = false;
+  Api active_api_ = Api::SOURCE;
+  DWORD save_error_ = ERROR_SUCCESS;
+  UpdateResult update_{UpdateState::CURRENT};
+
+  Api SourceDevice() const noexcept {
+    if (game_.source_api != Api::SOURCE) return game_.source_api;
+    return device_api.load(std::memory_order_relaxed);
+  }
+
+  static void CALLBACK Run(PTP_CALLBACK_INSTANCE caller, void* raw) noexcept {
+    std::unique_ptr<Work> work(static_cast<Work*>(raw));
+    FreeLibraryWhenCallbackReturns(caller, work->module);
+    auto& owner = *work->owner;
+    try {
+      switch (work->job) {
+        case Job::LOAD: owner.Load(); break;
+        case Job::MERGE: owner.Flush(); break;
+        case Job::REFRESH: owner.Refresh(); break;
+      }
+    } catch (...) {
+      // A failed update or cache operation cannot stop scene discovery.
+      std::lock_guard lock(owner.mutex_);
+      if (work->job == Job::REFRESH) {
+        owner.checking_ = false;
+        owner.update_.state = UpdateState::FAILED;
+      } else {
+        owner.scheduled_ = false;
+        owner.save_error_ = ERROR_GEN_FAILURE;
+      }
+      owner.view_.reset();
+    }
+  }
+
+  bool Submit(Job job) {
+    auto work = std::make_unique<Work>(Work{shared_from_this(), nullptr, job});
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&Run),
+                            &work->module)) return false;
+    auto* task = work.release();
+    if (!TrySubmitThreadpoolCallback(Run, task, nullptr)) {
+      work.reset(task);
+      FreeLibrary(work->module);
+      return false;
+    }
+    return true;
+  }
+
+  void Load() {
+    auto game = IdentifyGame(module_, route_, resolve_);
+    auto data = LoadSnapshot(game.paths, &Validate);
+    catalog::Catalog book;
+    book.Import(data.document, game.app);
+    catalog::Records learned;
+    if (!game.learned.empty()) catalog::ReadRecords(game.learned, &learned);
+    auto previous = suspended.load();
+    std::vector<catalog::Event> retry;
+    if (previous && previous->file == game.learned && previous->session == game.session.id) {
+      for (const auto& event : previous->events) {
+        if (learned[event.key][event.recipe].Apply(event.evidence, game.session)) retry.push_back(event);
+      }
+    }
+    book.Restore(std::move(learned));
+
+    std::lock_guard lock(mutex_);
+    if (stop_.load() != UpdateStop::NONE) return;
+    game_ = std::move(game);
+    catalog_ = std::move(book);
+    data_version_ = data.version;
+    view_.reset();
+    if (previous) suspended.compare_exchange_strong(previous, nullptr);
+    pending_ = std::move(retry);
+    if (!pending_.empty()) scheduled_ = Submit(Job::MERGE);
+    ready_ = true;
+    BindHost(Dispatch);
+    if (binding_) binding_(module_, true);
+    if (checking_) checking_ = Submit(Job::REFRESH);
+  }
+
+  void Refresh() {
+    const auto result = RefreshSnapshot(game_.paths, &Validate, stop_);
+    std::lock_guard lock(mutex_);
+    update_ = result;
+    checking_ = false;
+    view_.reset();
+  }
+
+  void Flush() {
+    // Coalesce fields proved together. Only this worker touches the file.
+    for (;;) {
+      {
+        std::lock_guard lock(mutex_);
+        if (pending_.empty()) {
+          scheduled_ = false;
+          return;
+        }
+        writing_.swap(pending_);
+      }
+      DWORD error = ERROR_SUCCESS;
+      try {
+        error = catalog::Merge(game_.learned, game_.session, writing_);
+      } catch (...) {
+        error = ERROR_WRITE_FAULT;
+      }
+      std::lock_guard lock(mutex_);
+      if (save_error_ != error) view_.reset();
+      save_error_ = error;
+      if (error) {
+        pending_.insert(pending_.begin(), std::make_move_iterator(writing_.begin()), std::make_move_iterator(writing_.end()));
+        writing_.clear();
+        scheduled_ = false;
+        return;
+      }
+      writing_.clear();
+    }
+  }
+
+ public:
+  Runtime(HMODULE module, Route route, Binding binding, SourceFolder resolve)
+      : module_(module), route_(route), binding_(binding), resolve_(resolve) {}
+
+  bool Start() { return Submit(Job::LOAD); }
+
+  void Close() {
+    stop_.store(UpdateStop::DETACH);
+    std::lock_guard lock(mutex_);
+    BindHost(nullptr);
+    if (binding_) binding_(module_, false);
+    ready_ = false;
+    if (!pending_.empty() || !writing_.empty()) {
+      auto remaining = std::make_shared<Unwritten>(game_.learned, game_.session.id, writing_);
+      remaining->events.insert(remaining->events.end(), pending_.begin(), pending_.end());
+      suspended.store(std::move(remaining));
+    }
+    if (!scheduled_ && !pending_.empty()) scheduled_ = Submit(Job::MERGE);
+  }
+
+  void Check() {
+    std::lock_guard lock(mutex_);
+    if (!checking_ && stop_.load() == UpdateStop::NONE) checking_ = !ready_ || Submit(Job::REFRESH);
+  }
+
+  void Handle(const Key& key, Evidence evidence, const Recipe* recipe, Reading* result) {
+    if (!key.method || !key.layout) return;
+    std::lock_guard lock(mutex_);
+    if (!ready_) return;
+    const auto api = key.api == Api::SOURCE ? SourceDevice() : key.api;
+    const auto route = key.route == Route::PROCESS ? route_ : key.route;
+    catalog::Locator locator{api, route, key.field, key.format, key.layout, key.method};
+    if (!locator.Valid()) return;
+    if (catalog_.NeedsEngine() && route_ != Route::CARRIER) {
+      const auto id = engine::observed.load(std::memory_order_relaxed);
+      if (id != engine::Id::UNKNOWN) {
+        catalog_.AssociateEngine(id == engine::Id::UNREAL ? "Unreal Engine" : engine::Name(id));
+        view_.reset();
+      }
+    }
+    if (api != active_api_) {
+      active_api_ = api;
+      view_.reset();
+    }
+    if (evidence == Evidence::LOOKUP) {
+      if (result) {
+        bool activated = false;
+        *result = catalog_.Find(locator, &activated);
+        if (activated) view_.reset();
+      }
+      return;
+    }
+    if (!recipe) return;
+    catalog::Event event{std::move(locator), *recipe, evidence};
+    view_.reset();
+    if (catalog_.Record(event, game_.session) && !game_.learned.empty()) {
+      pending_.push_back(std::move(event));
+      if (!scheduled_) scheduled_ = Submit(Job::MERGE);
+    }
+  }
+
+  std::shared_ptr<const View> Describe() {
+    std::lock_guard lock(mutex_);
+    const auto api = active_api_ == Api::SOURCE ? SourceDevice() : active_api_;
+    const auto name = catalog::API_NAMES.at(static_cast<size_t>(api));
+    if (view_ && view_->api == name) return view_;
+    auto result = std::make_shared<View>();
+    result->game_id = catalog_.game_id;
+    result->game_build = catalog_.game_build;
+    result->api = name;
+    result->route = catalog::ROUTE_NAMES.at(static_cast<size_t>(route_));
+    result->data_version = data_version_;
+    result->pending_version = update_.version > data_version_ ? update_.version : 0;
+    result->save_error = save_error_;
+    result->update_failed = update_.state == UpdateState::REJECTED || update_.state == UpdateState::FAILED;
+    for (const auto& [key, entry] : catalog_.entries) {
+      if (!entry.active || key.api != api) continue;
+      const auto& selected = entry.selection;
+      const auto& field = selected.result;
+      result->fields.push_back({catalog::FIELD_NAMES.at(static_cast<size_t>(key.field)), key.method,
+                                catalog::STATE_NAMES.at(static_cast<size_t>(field.state)),
+                                catalog::SOURCE_NAMES.at(static_cast<size_t>(field.source)), field.score,
+                                selected.en, selected.zh, selected.missing,
+                                catalog::ROUTE_NAMES.at(static_cast<size_t>(key.route)), catalog::Hex(key.layout)});
+    }
+    view_ = std::move(result);
+    return view_;
+  }
+
+  nlohmann::json Export() {
+    catalog::Catalog copy;
+    Api api;
+    {
+      std::lock_guard lock(mutex_);
+      api = active_api_;
+      copy.game_id = catalog_.game_id;
+      copy.game_build = catalog_.game_build;
+      copy.engine = catalog_.engine;
+      for (const auto& [key, entry] : catalog_.entries) {
+        if (entry.active && key.api == api && !entry.learned.empty()) copy.entries.emplace(key, entry);
+      }
+    }
+    // JSON encoding and proposal IDs must never serialize a producer lookup.
+    return catalog::Proposals(copy, api, route_);
+  }
+
+  std::filesystem::path Directory() {
+    std::lock_guard lock(mutex_);
+    if (game_.paths.cache.empty()) return {};
+    return game_.paths.cache.parent_path() / L"Reports";
+  }
+};
+
+inline void WINAPI Dispatch(uint32_t size, const Key* request, Evidence evidence,
+                            const Recipe* recipe, Reading* result) noexcept {
+  if (size != sizeof(Reading) || !request) return;
+  try {
+    if (const auto runtime = current.load(std::memory_order_acquire)) runtime->Handle(*request, evidence, recipe, result);
+  } catch (...) {
+    // Lookup is optional. The caller still has its regular discovery path.
+  }
+}
+
+inline const ViewProvider provider{
+    [] { const auto self = current.load(); return self ? *self->Describe() : View{}; },
+    [] { const auto self = current.load(); return self ? self->Export() : nlohmann::json::array(); },
+    [] { const auto self = current.load(); return self ? self->Directory() : std::filesystem::path{}; },
+    []() noexcept {
+      try {
+        if (const auto self = current.load()) self->Check();
+      } catch (...) {}
+    },
+    [] { const auto self = current.load(); return self ? self->Describe() : std::make_shared<const View>(); }};
+
+inline void Start(HMODULE module, Route route, Binding binding = nullptr, SourceFolder resolve = nullptr) noexcept {
+  try {
+    if (current.load()) return;
+    auto runtime = std::make_shared<Runtime>(module, route, binding, resolve);
+    current.store(runtime);
+    view_provider.store(&provider);
+    if (runtime->Start()) return;
+  } catch (...) {}
+  view_provider.store(nullptr);
+  current.store(nullptr);
+}
+
+inline void Stop() noexcept {
+  view_provider.store(nullptr);
+  try {
+    if (auto runtime = current.exchange(nullptr)) runtime->Close();
+  } catch (...) {}
+  device_api.store(Api::SOURCE);
+}
+
+}  // namespace host
+}  // namespace renodx::addons::dlss5::scene_feed::database

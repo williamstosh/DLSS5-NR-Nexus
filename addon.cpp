@@ -24,11 +24,19 @@
 #include "bridge/host_shutdown.hpp"
 #include "lastgasp.hpp"
 #include "output_framerate.hpp"
+#include "scene_database.hpp"
 
 namespace {
 namespace nr = renodx::addons::dlss5;
 
 bool addon_registered = false;
+
+void BindCarrierRules(HMODULE, bool ready) noexcept {
+  namespace rules = nr::scene_feed::database;
+  using Bind = void(WINAPI*)(rules::Exchange) noexcept;
+  const auto bind = std::bit_cast<Bind>(GetProcAddress(GetModuleHandleW(nullptr), "NexusBindCarrierSceneRulesV1"));
+  if (bind) bind(ready ? rules::host::Dispatch : nullptr);
+}
 
 void WINAPI ExchangeReading(uint32_t size, nr::scene_feed::MotionReading* read,
                             const nr::scene_feed::MotionReading* proven) noexcept {
@@ -220,6 +228,10 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
   // This optional lane cannot make the add-on fail to initialize.
   nr::internal::RefreshNvidiaStreamlineUnlock(true);
   nr::internal::frame_contract_writer.Start(reshade_module);
+  namespace rules = nr::scene_feed::database;
+  const bool carrier = nr::bridge::IsCarrierProcess();
+  rules::host::Start(module, carrier ? rules::Route::CARRIER : rules::Route::NATIVE,
+                     carrier ? BindCarrierRules : nullptr);
   return true;
 }
 
@@ -232,6 +244,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
   // ReShade still owns its callbacks during termination, but the dynamically
   // loaded companion may already have destroyed both frontend registries.
   const bool terminating = nr::bridge::HostTerminating();
+  if (!terminating) nr::scene_feed::database::host::Stop();
   nr::ui::controller::xinput::Shutdown(terminating, nr::internal::NoteDetourRemoval);
   reshade::unregister_event<reshade::addon_event::init_pipeline>(nr::scene_feed::dx11::OnInitPipeline);
   nr::internal::scene_layers::Events(false);

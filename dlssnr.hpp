@@ -32056,6 +32056,7 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (device && !bridge_creating_device) {
     using enum reshade::api::device_api;
     const auto api = device->get_api();
+    scene_feed::database::device_api.store(scene_feed::database::SourceApi(static_cast<uint32_t>(api)));
     const auto native = device->get_native();
     if (hooks_enabled.load() && (api == d3d12 || api == d3d11 || api == vulkan)) profile_ui::StartBoundLoad();
     if (api == d3d12 || api == d3d11) {
@@ -47073,7 +47074,7 @@ inline void LoadUpdateConfiguration() {
 }
 
 inline void OnUpdateInit(reshade::api::effect_runtime*) {
-  update::OnStartup();
+  if (update::OnStartup()) scene_feed::database::CheckForUpdates();
 }
 
 inline void OnUpdatePresent(reshade::api::effect_runtime* runtime) {

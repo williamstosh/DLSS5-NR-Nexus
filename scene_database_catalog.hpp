@@ -7,8 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
-#include <optional>
-#include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -61,24 +60,24 @@ struct Application {
   std::string executable, app_id, build, engine;
 };
 
-// Prefer an explicit application ID where launcher names are shared.
-// The game still learns locally when the public catalog has no such game.
+// Match the same identity as NNM. A missing store ID is not a mismatch,
+// but a known ID belonging to another title must not win on basename.
 inline const Json* Identify(const Json& games, const Application& app) {
   const auto exe = Fold(app.executable);
   const Json* match = nullptr;
-  unsigned best = 0;
+  const bool known = !app.app_id.empty() && std::any_of(games.begin(), games.end(), [&](const Json& game) {
+    return game.at("app_id") == app.app_id;
+  });
   for (const auto& game : games) {
     const bool by_id = !app.app_id.empty() && game.at("app_id") == app.app_id;
     const auto& binaries = game.at("executables");
     const bool by_exe = std::any_of(binaries.begin(), binaries.end(), [&](const Json& file) {
       return Fold(file.get<std::string>()) == exe;
     });
-    const unsigned rank = (by_id ? 2u : 0u) + (by_exe ? 1u : 0u);
-    if (rank == best) match = nullptr;
-    if (rank > best) {
-      best = rank;
-      match = &game;
-    }
+    const bool use_id = known || (!app.app_id.empty() && !game.at("app_id").is_null());
+    if (use_id ? !by_id || (!exe.empty() && !binaries.empty() && !by_exe) : !by_exe) continue;
+    if (match) return nullptr;
+    match = &game;
   }
   return match;
 }
@@ -176,10 +175,16 @@ struct Local {
     if (std::find(evidence_ids.begin(), evidence_ids.end(), id) != evidence_ids.end()) return false;
     if (proof) {
       if (proofs_since_conflict >= 2) return false;
+      // A companion can publish its result before or after the game.
+      // A disputed launch cannot count as independent reconfirmation.
+      if (contradictions && std::find(evidence_ids.begin(), evidence_ids.end(), "conflict-" + session.id)
+                                != evidence_ids.end()) return false;
       ++verified_sessions;
       ++proofs_since_conflict;
       last_verified_at = (std::max)(last_verified_at, session.date);
     } else {
+      if (std::erase(evidence_ids, "proof-" + session.id)) --verified_sessions;
+      if (!verified_sessions) last_verified_at.clear();
       ++contradictions;
       proofs_since_conflict = 0;
     }
@@ -194,6 +199,19 @@ struct Shared {
   double score = 0;
   bool confirmed = false;
   std::string en, zh;
+
+  void Combine(const Shared& other) {
+    // Multiple publishers may describe exactly the same binding. Preserve
+    // reviewed equivalence even when a newer learning hint scores as high.
+    const bool prefer = confirmed != other.confirmed ? other.confirmed
+                      : score != other.score ? other.score > score : other.en < en;
+    if (!other.en.empty() && (prefer || en.empty())) {
+      en = other.en;
+      zh = other.zh;
+    }
+    score = (std::max)(score, other.score);
+    confirmed |= other.confirmed;
+  }
 };
 
 struct Selection {
@@ -265,9 +283,29 @@ struct Entry {
 };
 
 class Catalog {
+  using Entries = std::map<Locator, Entry>;
+  std::map<std::string, Entries> by_engine_;
+
  public:
   std::string game_id, game_build, engine;
-  std::map<Locator, Entry> entries;
+  Entries entries;
+
+  bool NeedsEngine() const noexcept { return engine.empty() && !by_engine_.empty(); }
+
+  // The existing engine observer may finish after the background load.
+  // All recipes have already been decoded, so activation never parses JSON.
+  void AssociateEngine(std::string_view name) {
+    if (!NeedsEngine() || name.empty()) return;
+    engine = name;
+    if (auto it = by_engine_.find(Fold(engine)); it != by_engine_.end()) {
+      for (const auto& [key, candidate] : it->second) {
+        auto& entry = entries[key];
+        for (const auto& [recipe, prior] : candidate.shared) entry.shared[recipe].Combine(prior);
+        entry.Resolve();
+      }
+    }
+    by_engine_.clear();
+  }
 
   void Import(const Json& data, const Application& app) {
     game_build = app.build;
@@ -279,30 +317,30 @@ class Catalog {
       if (!game->at("engine").is_null()) engine = game->at("engine").get<std::string>();
     }
     for (const auto& rule : data.at("rules")) {
-      if (rule.at("game_id").is_null() ? engine.empty() || rule.at("engine") != engine
-                                       : rule.at("game_id") != game_id) continue;
+      const bool generic = rule.at("game_id").is_null();
+      if (!generic && rule.at("game_id") != game_id) continue;
       if (!rule.at("game_build").is_null() && rule.at("game_build") != game_build) continue;
+      const auto target = Fold(rule.at("engine").get<std::string>());
+      if (generic && !engine.empty() && target != Fold(engine)) continue;
+      auto& destination = generic && engine.empty() ? by_engine_[target] : entries;
       for (const auto& row : rule.at("fields")) {
         const auto key = ReadKey(rule, row);
         const auto recipe = ReadRecipe(row);
         if (!key.Valid() || !Usable(recipe)) continue;
-        auto& prior = entries[key].shared[recipe];
         const auto& confidence = row.at("confidence");
-        const double score = confidence.at("score").get<double>();
-        if (score > prior.score) {
-          prior.score = score;
-          prior.confirmed = confidence.at("state") == "confirmed";
+        Shared prior{confidence.at("score").get<double>(), confidence.at("state") == "confirmed"};
+        if (game) {
+          const auto& ids = rule.at("settings");
+          for (const auto& setting : game->at("settings")) {
+            const auto& fields = setting.at("fields");
+            if (std::find(ids.begin(), ids.end(), setting.at("id")) == ids.end()
+                || std::find(fields.begin(), fields.end(), row.at("field")) == fields.end()) continue;
+            prior.en = setting.at("en").get<std::string>();
+            prior.zh = setting.at("zh").get<std::string>();
+            break;
+          }
         }
-        if (!game) continue;
-        const auto& ids = rule.at("settings");
-        for (const auto& setting : game->at("settings")) {
-          const auto& fields = setting.at("fields");
-          if (std::find(ids.begin(), ids.end(), setting.at("id")) == ids.end()
-              || std::find(fields.begin(), fields.end(), row.at("field")) == fields.end()) continue;
-          prior.en = setting.at("en").get<std::string>();
-          prior.zh = setting.at("zh").get<std::string>();
-          break;
-        }
+        destination[key].shared[recipe].Combine(prior);
       }
     }
   }
@@ -312,9 +350,10 @@ class Catalog {
     for (auto& [key, entry] : entries) entry.Resolve();
   }
 
-  Reading Find(const Locator& key) {
+  Reading Find(const Locator& key, bool* activated = nullptr) {
     const auto found = entries.find(key);
     if (found == entries.end()) return {};
+    if (activated) *activated = !found->second.active;
     found->second.active = true;
     return found->second.selection.result;
   }
