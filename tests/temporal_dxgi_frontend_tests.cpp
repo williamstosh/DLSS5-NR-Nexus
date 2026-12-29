@@ -558,8 +558,7 @@ void RunPhysicalCreationObservation() {
   chain.Reset();
   dxgi::UninstallFactoryCallbacks();
   DestroyWindow(window);
-  std::cout << "PASS WARP private physical creation, actual chain/queue and existing external callback
-";
+  std::cout << "PASS WARP private physical creation, actual chain/queue and existing external callback" << std::endl;
 }
 
 int wmain(int argc, wchar_t** argv) {
