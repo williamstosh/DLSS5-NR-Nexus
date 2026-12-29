@@ -1554,8 +1554,10 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
   const auto manage_label = ui::Ellipsize(ui::Tr("Manage profiles"),
       (std::max)(1.f, manage_width - ImGui::GetStyle().FramePadding.x * 2.f)) + "###open_presets";
   const bool manage = ImGui::Button(manage_label.c_str(), ImVec2(manage_width, 0.f));
+  ui::controller::Track("open_presets");
   ui::ItemTooltip("%s", ui::Tr("Manage profiles"));
-  ImGui::BeginDisabled(!loaded || !writable || applying || pending_action != Action::NONE);
+  const bool profiles_enabled = loaded && writable && !applying && pending_action == Action::NONE;
+  ImGui::BeginDisabled(!profiles_enabled);
   const char* labels[] = {"Lite", "Balanced", "Max"};
   int selected = -1;
   bool blocked[6]{};
@@ -1579,7 +1581,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
         ImGui::PopID();
       }
       ImGui::EndCombo();
-    }
+    } else ui::controller::Track("official_profiles", 0, profiles_enabled);
   } else {
     ImGui::PushID("##official_profiles");
     const float width = (available - gap * 2.f) / 3.f;
@@ -1593,8 +1595,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
                                 ImVec2(width, 0.f), active == i, true)) {
         selected = i;
       }
-      ui::controller::Track("official_profile", static_cast<unsigned>(i),
-                            loaded && writable && !applying && pending_action == Action::NONE && !blocked[i]);
+      ui::controller::Track("official_profile", static_cast<unsigned>(i), profiles_enabled && !blocked[i]);
       ImGui::EndDisabled();
       // Each official context popup belongs to its stable segment identity.
       ImGui::PushID(labels[i]);
@@ -1637,7 +1638,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
         ImGui::PopID();
       }
       ImGui::EndCombo();
-    }
+    } else ui::controller::Track("custom_profiles", 0, profiles_enabled);
   } else {
     const float width = (available - gap * 2.f) / 3.f;
     for (int i = 3; i < 6; ++i) {
@@ -1651,8 +1652,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
                                 ImVec2(width, 0.f), active == i)) {
         chosen_custom = i;
       }
-      ui::controller::Track("custom_profile", static_cast<unsigned>(i),
-                            loaded && writable && !applying && pending_action == Action::NONE && !blocked[i]);
+      ui::controller::Track("custom_profile", static_cast<unsigned>(i), profiles_enabled && !blocked[i]);
       ImGui::EndDisabled();
       DrawSlotContext(i, unavailable[i]);
       ImGui::PopID();

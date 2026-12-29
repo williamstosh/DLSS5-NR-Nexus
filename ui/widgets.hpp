@@ -279,7 +279,6 @@ inline bool ProfileSlotButton(const char* id, const char* label, ImVec2 size, bo
     hidden.Color(ImGuiCol_Text, ImVec4(0.f, 0.f, 0.f, 0.f));
     pressed = ImGui::Button(id, size);
   }
-  controller::Track(id);
   const ImVec2 begin = ImGui::GetItemRectMin();
   const ImVec2 end = ImGui::GetItemRectMax();
   const std::string shown = Ellipsize(label, end.x - begin.x - ImGui::GetStyle().FramePadding.x * 2.f);
