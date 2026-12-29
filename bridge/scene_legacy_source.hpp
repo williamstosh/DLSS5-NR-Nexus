@@ -78,6 +78,7 @@ class Source {
           auto& source = Owner(context);
           source.camera_.Constants(list, stage, layout, param, first, count, data, source.observer_.Pipeline());
         },
+        .forget_program = [](void* context, uint64_t program) noexcept { Owner(context).camera_.ForgetProgram(program); },
         .init = [](void* context, api::device* device, const api::resource_desc& desc, const api::subresource_data* data,
                    api::resource_usage usage, api::resource image) noexcept {
           Owner(context).camera_.Init(device, desc, data, usage, image);

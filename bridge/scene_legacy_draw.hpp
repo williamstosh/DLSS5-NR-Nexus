@@ -82,6 +82,14 @@ struct Material {
   explicit operator bool() const noexcept { return view.handle != 0; }
 };
 
+// Resolved for one draw only. GL sampler uniforms can be reassigned without
+// relinking the program. The camera position is in floats in the active bank.
+struct ProgramInputs {
+  uint64_t color = 0, depth = 0, motion = 0, history = 0;
+  uint32_t camera = UINT32_MAX;
+  bool tonemap = false;
+};
+
 struct Draw {
   api::command_list* list = nullptr;
   uint64_t sequence = 0, pipeline = 0;
@@ -102,6 +110,7 @@ struct Draw {
   bool factors_known = false, mask_known = false;
   Clip (*clip)() noexcept = nullptr;
   std::span<const Material> materials;
+  ProgramInputs program;
 };
 
 namespace raster {
@@ -155,6 +164,7 @@ struct Sink {
                       const api::descriptor_table_update&) noexcept = nullptr;
   void (*constants)(void*, api::command_list*, api::shader_stage, api::pipeline_layout, uint32_t, uint32_t, uint32_t,
                     const void*) noexcept = nullptr;
+  void (*forget_program)(void*, uint64_t) noexcept = nullptr;
   void (*init)(void*, api::device*, const api::resource_desc&, const api::subresource_data*, api::resource_usage,
                api::resource) noexcept = nullptr;
   void (*copy)(void*, api::resource dst) noexcept = nullptr;

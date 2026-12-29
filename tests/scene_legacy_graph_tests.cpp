@@ -3,6 +3,9 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string_view>
 
 #pragma warning(push)
 #pragma warning(disable : 4100)
@@ -270,8 +273,8 @@ void DirectedAttachments() {
     uint32_t lookups = 0, proofs = 0, rejected = 0;
   };
   static Rule velocity, z;
-  database::exchange.store(+[](uint32_t bytes, const database::Key* key, database::Evidence evidence,
-                               const database::Recipe* recipe, database::Reading* reading) noexcept {
+  database::exchange.store([](uint32_t bytes, const database::Key* key, database::Evidence evidence,
+                              const database::Recipe* recipe, database::Reading* reading) noexcept {
     CHECK(bytes == sizeof(database::Reading) && key->route == database::Route::PROCESS);
     auto& rule = (key->field == database::Field::MOTION ? velocity : z);
     if (evidence == database::Evidence::LOOKUP) {
@@ -350,6 +353,197 @@ void DirectedAttachments() {
     CHECK(!changed.Finish(display).motion && !z.rejected);
   }
   database::exchange.store(nullptr);
+}
+
+template <class Interface>
+struct Shader9 final : Interface {
+  api::shader_desc shader;
+  size_t calls = 0;
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+  ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+  ULONG STDMETHODCALLTYPE Release() override { return 1; }
+  HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetFunction(void* data, UINT* size) override {
+    ++calls;
+    if (data && *size < shader.code_size) return D3DERR_INVALIDCALL;
+    *size = static_cast<UINT>(shader.code_size);
+    if (data) std::memcpy(data, shader.code, shader.code_size);
+    return S_OK;
+  }
+};
+
+void ProgramBindings() {
+  namespace program = database::program;
+  using Api = database::Api;
+  using Field = database::Field;
+  using Type = api::pipeline_subobject_type;
+  constexpr char CODE[] = "synthetic fragment";
+  const auto hash = program::Identify(Api::OPENGL, false, CODE, sizeof(CODE)).fnv;
+  auto table = std::make_shared<program::Index>();
+  auto& fragment = table->Add(Api::OPENGL, false, program::Hash::FNV32, hash);
+  constexpr auto DIRECT = database::State::CONFIRMED;
+  fragment.Get(Field::COLOR) = {.state = DIRECT, .method = "shader.sampler", .value = "picture"};
+  fragment.Get(Field::DEPTH) = {.state = DIRECT, .method = "shader.sampler", .value = "scene_z"};
+  fragment.Get(Field::CAMERA) = {.state = DIRECT, .method = "shader.constants", .value = "vp",
+                                 .words = {4, 128}, .count = 2};
+  fragment.Get(Field::MOTION) = {.state = DIRECT, .slot = 3, .format = DXGI_FORMAT_R16G16_SNORM,
+                                .method = "shader.srv", .value = "srv"};
+  for (const auto api : {Api::DX9, Api::DX9EX}) {
+    auto& tone = table->Add(api, false, program::Hash::FNV32, hash);
+    tone.pass = "tonemap";
+    tone.Get(Field::COLOR) = {.state = DIRECT, .slot = 0, .method = "shader.srv", .value = "srv"};
+    table->Named(api).Get(Field::CAMERA) = {.state = DIRECT, .method = "shader.ctab", .value = "fViewProj"};
+  }
+  events::State state;
+  events::observers.push_back(&state);
+  events::attached.store(true);
+  state.type = api::device_api::opengl;
+  state.active = true;
+  state.demand = {.camera = true, .source_api = Api::OPENGL};
+  constexpr api::pipeline PIXEL{32}, VERTEX{14};
+  api::shader_desc ps{CODE, sizeof(CODE)};
+  const api::pipeline_subobject part{Type::pixel_shader, 1, &ps};
+  static uint32_t queries = 0;
+  static GLint unit = 2;
+  state.gl.location = [](GLuint name, const char* uniform) -> GLint {
+    CHECK(name == PIXEL.handle);
+    ++queries;
+    return std::string_view(uniform) == "scene_z" ? 5 : 0;
+  };
+  state.gl.uniform = [](GLuint name, GLint location, GLint* result) {
+    CHECK(name == PIXEL.handle);
+    *result = location == 5 ? unit : 0;
+  };
+  events::InitPipeline(nullptr, {}, 1, &part, PIXEL);
+  state.Pipeline(api::pipeline_stage::all_shader_stages, PIXEL);
+  state.reads = {color, Target(5, depth.format, 1), Target(6, depth.format, 2), Target(7, motion.format, 3)};
+  ProgramInputs inputs;
+  state.sink.context = &inputs;
+  state.sink.draw = [](void* context, const Draw& draw) noexcept {
+    *static_cast<ProgramInputs*>(context) = draw.program;
+  };
+  const auto draw = [&]() { state.Execute({.vertices = 3, .instances = 1}); };
+  draw();
+  CHECK(!queries && !inputs.color && state.pending.size() == 1 && state.waiting);
+  events::InitPipeline(nullptr, {}, 1, &part, {55});
+  events::DestroyPipeline(nullptr, {55});
+  CHECK(state.pending.size() == 1);
+  program::Publish(table);
+  draw();
+  CHECK(!state.waiting && state.pending.empty());
+  CHECK(inputs.color == color.id && inputs.depth == 6 && inputs.motion == 7 && inputs.camera == 32);
+  unit = 1;
+  state.reads.back().format = api::format::r16g16_float;
+  draw();
+  CHECK(inputs.depth == 5 && !inputs.motion && queries == 2);
+  unit = -1;
+  draw();
+  CHECK(inputs.color == color.id && !inputs.depth && queries == 2);
+  ps.code_size--;
+  events::InitPipeline(nullptr, {}, 1, &part, PIXEL);
+  draw();
+  CHECK(!inputs.color && inputs.camera == UINT32_MAX && state.programs.empty());
+  ps.code_size++;
+  std::array<uint32_t, 19> code{D3DVS_VERSION(3, 0), D3DSHADER_COMMENT(16), MAKEFOURCC('C', 'T', 'A', 'B'),
+                                28, 0, D3DVS_VERSION(3, 0), 1, 28, 0, 0, 48, (6 << 16) | 2, 4};
+  std::memcpy(code.data() + 15, "fViewProj", sizeof("fViewProj"));
+  code.back() = D3DSIO_END;
+  api::shader_desc vs{code.data(), sizeof(code)};
+  const api::pipeline_subobject vertex{Type::vertex_shader, 1, &vs};
+  CHECK(events::CameraPosition(vs, "fView") == UINT32_MAX);
+  state.type = api::device_api::d3d9;
+  for (const auto source : {Api::DX9, Api::DX9EX}) {
+    state.demand.source_api = source;
+    events::InitPipeline(nullptr, {}, 1, &part, PIXEL);
+    events::InitPipeline(nullptr, {}, 1, &vertex, VERTEX);
+    state.Pipeline(api::pipeline_stage::pixel_shader, PIXEL);
+    state.Pipeline(api::pipeline_stage::vertex_shader, VERTEX);
+    draw();
+    CHECK(inputs.color == color.id && inputs.tonemap && inputs.camera == 24 && !inputs.depth);
+    code[7] = UINT32_MAX;
+    events::InitPipeline(nullptr, {}, 1, &vertex, VERTEX);
+    draw();
+    CHECK(inputs.color == color.id && inputs.camera == UINT32_MAX);
+    code[7] = 28;
+    events::DestroyPipeline(nullptr, PIXEL);
+    draw();
+    CHECK(!inputs.color && !inputs.tonemap);
+  }
+  state.active = false;
+  events::InitPipeline(nullptr, {}, 1, &part, PIXEL);
+  CHECK(state.programs.empty());
+  Shader9<IDirect3DVertexShader9> early_vs;
+  Shader9<IDirect3DPixelShader9> early_ps;
+  early_vs.shader = vs;
+  early_ps.shader = ps;
+  const auto bind = [&] {
+    state.Pipeline(api::pipeline_stage::vertex_shader, {reinterpret_cast<uintptr_t>(&early_vs)});
+    state.Pipeline(api::pipeline_stage::pixel_shader, {reinterpret_cast<uintptr_t>(&early_ps)});
+  };
+  bind();
+  CHECK(!early_vs.calls && !early_ps.calls);
+  state.active = true;
+  program::Publish(nullptr);
+  state.SeedPrograms9(nullptr, false);
+  CHECK(state.seeded9 == program::revision.load());
+  bind();
+  CHECK(!early_vs.calls && !early_ps.calls);
+  program::Publish(table);
+  renodx::addons::dlss5::scene_feed::enabled.store(false);
+  bind();
+  CHECK(!early_vs.calls && !early_ps.calls);
+  renodx::addons::dlss5::scene_feed::enabled.store(true);
+  state.demand.camera = false;
+  bind();
+  CHECK(!early_vs.calls && !early_ps.calls);
+  state.demand.camera = true;
+  bind();
+  draw();
+  CHECK(inputs.camera == 24 && inputs.color == color.id && inputs.tonemap);
+  CHECK(state.seeded9 != program::revision.load());
+  state.SeedPrograms9(nullptr, false);
+  CHECK(state.seeded9 == program::revision.load());
+  bind();
+  CHECK(early_vs.calls == 2 && early_ps.calls == 2);
+  events::DestroyPipeline(nullptr, {reinterpret_cast<uintptr_t>(&early_ps)});
+  --early_ps.shader.code_size;
+  bind();
+  draw();
+  CHECK(!inputs.tonemap && !inputs.color && inputs.camera == 24);
+  bind();
+  CHECK(early_ps.calls == 4);
+  events::observers.clear();
+  events::attached.store(false);
+  program::Publish(nullptr);
+}
+
+void ProgramGraph() {
+  const auto other = Target(9, api::format::d24_unorm_s8_uint);
+  const auto normals = Target(10, api::format::r16g16_float, 2);
+  const auto scratch = Target(12);
+  const std::array input{color, motion, depth, other, normals};
+  for (const bool displayed : {true, false}) {
+    Graph graph;
+    graph.Begin(1, 1920, 1080, guides);
+    Geometry(graph, 1);
+    graph.Record({.sequence = 1, .order = 25, .vertices = 10, .instances = 1, .depth_write = true,
+                  .colors = {&normals, 1}, .depth = other, .reversed = false});
+    const auto& output = (displayed ? display : scratch);
+    const auto candidate = graph.Record({.sequence = 1, .pipeline = 71, .order = 26, .vertices = 3, .instances = 1,
+                                         .reads = input, .colors = {&output, 1},
+                                         .program = {.color = color.id, .depth = other.id, .motion = motion.id}});
+    CHECK(candidate.depth.id == other.id && candidate.motion.id == motion.id && candidate.color.id == color.id);
+    CHECK(candidate.depth_stable && candidate.motion_stable && !candidate.temporal);
+    if (!displayed) graph.Transfer(display, color, false, true, 27);
+    const auto result = graph.Finish(display);
+    if (displayed) {
+      CHECK(result.depth.id == other.id && result.linked_depth && result.reversed == false);
+      CHECK(result.motion.id == motion.id && result.linked_motion && result.motion_stable);
+      CHECK(!result.alternate_depth.image && !result.alternate_motion.image);
+    } else {
+      CHECK(result.depth.id == depth.id && result.linked_depth && !result.linked_motion);
+    }
+  }
 }
 
 void MaterialBindings() {
@@ -475,6 +669,8 @@ int main() {
   MotionRejection();
   Alternatives();
   DirectedAttachments();
+  ProgramBindings();
+  ProgramGraph();
   MaterialBindings();
   SourceEvents();
   if (!failures) std::puts("legacy Scene Feed graph and source events (CPU mock) OK");

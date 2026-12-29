@@ -178,8 +178,10 @@ class Graph {
   }
 
   Keys Alternatives() const noexcept {
-    return {demand_.motion ? scene_.Alternative(pool_.data(), count_, true, primary_.motion, sequence_) : 0,
-            demand_.depth ? scene_.Alternative(pool_.data(), count_, false, primary_.depth, sequence_) : 0};
+    return {demand_.motion && !scene_.last.directedMotion
+                ? scene_.Alternative(pool_.data(), count_, true, primary_.motion, sequence_) : 0,
+            demand_.depth && !scene_.last.directedDepth
+                ? scene_.Alternative(pool_.data(), count_, false, primary_.depth, sequence_) : 0};
   }
 
   void Observe(const MotionFeedback& report, uint64_t sequence, uint64_t direct_motion) noexcept {
@@ -345,6 +347,7 @@ class Graph {
     if (!wc && !(depth && draw.depth_write)) return candidate;
     bool multiple = false;
     uint32_t source_slot = 0;
+    uint8_t direct_depth = trace::kReads, direct_motion = trace::kReads;
     for (const auto& input : draw.reads) {
       if (!Sized(input)) continue;
       const auto* current = Find(current_, input.id);
@@ -358,19 +361,27 @@ class Graph {
         break;
       }
       const auto format = Dxgi(input.format);
-      const bool vectors = current && current->rank && policy::VelocityRank(format);
+      const bool picture = current && input.id == draw.program.color && !current->image.depth;
+      if (picture) candidate.color = Sampled(input, *current);
+      const bool vectors = current && !picture && current->rank && policy::VelocityRank(format);
       if (vectors && !scene_.feedback.Rejected(input.id, sequence_)) {
-        multiple |= candidate.motion.id != 0;
+        const bool directed = input.id == draw.program.motion;
+        if (directed) direct_motion = static_cast<uint8_t>(rc);
+        multiple = direct_motion == trace::kReads && candidate.motion.id != 0;
         const auto sampled = Sampled(input, *current);
-        if (!candidate.motion || input.id == primary_.motion || (!primary_.motion && input.id == scene_.Motion())) {
+        if (directed || !candidate.motion || (direct_motion == trace::kReads
+            && (input.id == primary_.motion || (!primary_.motion && input.id == scene_.Motion())))) {
           source_slot = rc;
           candidate.motion = sampled;
         }
         if (input.id == probe_.motion) candidate.alternate_motion = {sampled, draw.order};
       }
       if (current && current->image.depth) {
+        const bool directed = input.id == draw.program.depth;
+        if (directed) direct_depth = static_cast<uint8_t>(rc);
         const auto sampled = Sampled(input, *current);
-        if (!candidate.depth || input.id == primary_.depth || (!primary_.depth && input.id == scene_.Depth())) {
+        if (directed || !candidate.depth || (direct_depth == trace::kReads
+            && (input.id == primary_.depth || (!primary_.depth && input.id == scene_.Depth())))) {
           if (!candidate.motion) source_slot = rc;
           candidate.depth = sampled;
           candidate.reversed = current->reversed;
@@ -383,6 +394,10 @@ class Graph {
                      .drawn = current != nullptr, .drawnBefore = prior != nullptr, .order = current ? current->order : 0};
     }
     auto step = trace::Describe(draw.compute, static_cast<trace::Id>(draw.pipeline), reads, rc, writes, wc, !draw.compute);
+    // The read array is already deduplicated by subresource. The walk,
+    // not the shader match, establishes whether this draw reaches Present.
+    step.directedDepth = direct_depth;
+    step.directedMotion = direct_motion;
     step.clipped |= clipped;
     if (depth) {
       const auto id = static_cast<trace::Id>(draw.depth.id);
@@ -405,8 +420,10 @@ class Graph {
       candidate.layout = step.shape;
       candidate.order = draw.order;
       candidate.viewport = draw.viewport;
-      candidate.depth_stable = KnownDepth(candidate.depth.id);
-      candidate.motion_stable = KnownMotion(candidate.motion.id);
+      candidate.depth_stable = direct_depth < rc || KnownDepth(candidate.depth.id);
+      candidate.motion_stable = direct_motion < rc || KnownMotion(candidate.motion.id);
+      if (direct_depth < rc) candidate.alternate_depth = {};
+      if (direct_motion < rc) candidate.alternate_motion = {};
       const bool traced = scene_.Layout() == step.shape && scene_.last.pipeline == step.pipeline
                           && scene_.last.outputs.Feeds(step);
       const uint32_t target = traced && scene_.last.displayedSlot < wc ? scene_.last.displayedSlot : 0u;
@@ -423,7 +440,7 @@ class Graph {
         if (direct.effect == policy::GameEffect::eTemporalAa) verdict = direct;
       }
       made = verdict.makesFromVectors;
-      if (verdict.picture >= 0) {
+      if (!candidate.color && verdict.picture >= 0) {
         const auto& input = *read[verdict.picture];
         if (const auto* picture = Find(current_, input.id)) candidate.color = Sampled(input, *picture);
       }
@@ -431,6 +448,10 @@ class Graph {
         for (uint32_t i = 0; i < rc; ++i) {
           if (!reads[i].drawnBefore || !policy::PictureFormat(reads[i].format)
               || reads[i].width != writes[target].width || reads[i].height != writes[target].height) continue;
+          if (reads[i].id == draw.program.history) {
+            candidate.history = *read[i];
+            break;
+          }
           if (!candidate.history || scene_.last.outputs.Has(reads[i].id)) candidate.history = *read[i];
         }
         candidate.temporal = candidate.history && !step.other && !step.clipped;
@@ -549,7 +570,8 @@ class Graph {
       image = item.image;
       (vectors ? out.motion_order : out.depth_order) = item.order;
       if (!out.temporal && item.order) out.order = (std::max)(out.order, item.order);
-      stable = key == (vectors ? scene_.Motion() : scene_.Depth()) || key == (vectors ? old_motion : old_depth);
+      stable = key == (vectors ? result.directedMotion : result.directedDepth)
+          || key == (vectors ? scene_.Motion() : scene_.Depth()) || key == (vectors ? old_motion : old_depth);
       if (!vectors) out.reversed = item.reversed;
     };
     if (demand_.depth || demand_.camera || demand_.temporal) select(false, depth, out.depth, out.depth_stable);
@@ -624,8 +646,8 @@ class Graph {
       }
       selection.sent[sequence_ % selection.sent.size()] = {sequence_, main, other};
     };
-    if (demand_.motion && mc > 1) resolve(true, motion_selection_, out.motion, out.alternate_motion);
-    if (demand_.depth && dc > 1) resolve(false, depth_selection_, out.depth, out.alternate_depth);
+    if (demand_.motion && mc > 1 && !result.directedMotion) resolve(true, motion_selection_, out.motion, out.alternate_motion);
+    if (demand_.depth && dc > 1 && !result.directedDepth) resolve(false, depth_selection_, out.depth, out.alternate_depth);
     // Keep independent picks without claiming they were established by
     // the walk from this output. A tie or another input is not a win.
     out.linked_depth = out.depth.id && out.depth.id == result.depth.Winner();

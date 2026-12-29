@@ -4,20 +4,27 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <d3d10.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "../temporal/scene_program.hpp"
 #include "gl_api.hpp"
 #include "scene_legacy_graph.hpp"
 
@@ -67,10 +74,14 @@ struct Gl {
   using GetIndexed = void(APIENTRY*)(GLenum, GLuint, GLint*);
   GetAttachment attachment = nullptr;
   GetIndexed indexed = nullptr;
+  GLint(APIENTRY* location)(GLuint, const char*) = nullptr;
+  void(APIENTRY* uniform)(GLuint, GLint, GLint*) = nullptr;
 
   void Load() noexcept {
     attachment = gl::Proc<GetAttachment>("glGetFramebufferAttachmentParameteriv");
     indexed = gl::Proc<GetIndexed>("glGetIntegeri_v");
+    location = gl::Proc<decltype(location)>("glGetUniformLocation");
+    uniform = gl::Proc<decltype(uniform)>("glGetUniformiv");
   }
 
   void Region(bool depth, uint32_t slot, const api::resource_desc& desc, uint32_t& mip, uint32_t& layer) const noexcept {
@@ -83,6 +94,80 @@ struct Gl {
     if (desc.texture.depth_or_layers > 1) attachment(gl::DRAW_FRAMEBUFFER, target, 0x8CD4, &slice);
     mip += level;
     layer += slice;
+  }
+};
+
+// As in RE6DLSS (GreatDanish, MIT), the VS constant table identifies a
+// float4 register range by name. Inspect only the bytecode ReShade supplied.
+inline uint32_t CameraPosition(const api::shader_desc& shader, std::string_view name) noexcept {
+  const auto* bytes = static_cast<const std::byte*>(shader.code);
+  const auto word = [](const std::byte* address) {
+    uint32_t value;
+    std::memcpy(&value, address, sizeof(value));
+    return value;
+  };
+  if (!bytes || shader.code_size < 8 || shader.code_size % 4 || name.empty()
+      || word(bytes) < D3DVS_VERSION(2, 0) || word(bytes) >= D3DVS_VERSION(4, 0)) return UINT32_MAX;
+  const auto words = shader.code_size / 4;
+  for (size_t i = 1; i < words;) {
+    const auto token = word(bytes + i++ * 4);
+    const auto opcode = token & D3DSI_OPCODE_MASK;
+    if (opcode == D3DSIO_END) break;
+    if (opcode != D3DSIO_COMMENT) {
+      i += (token & D3DSI_INSTLENGTH_MASK) >> D3DSI_INSTLENGTH_SHIFT;
+      continue;
+    }
+    const size_t size = (token & D3DSI_COMMENTSIZE_MASK) >> D3DSI_COMMENTSIZE_SHIFT;
+    if (size > words - i) break;
+    const auto* comment = bytes + i * 4;
+    i += size;
+    if (size < 8 || word(comment) != MAKEFOURCC('C', 'T', 'A', 'B')) continue;
+    const auto* table = comment + 4;
+    const auto length = (size - 1) * 4;
+    const auto count = word(table + 12), first = word(table + 16);
+    if (first > length || count > (length - first) / 20) break;
+    for (uint32_t j = 0; j < count; ++j) {
+      const auto* entry = table + first + j * 20;
+      const auto offset = word(entry), location = word(entry + 4);
+      const auto index = location >> 16;
+      if ((location & 0xffff) != 2 || (word(entry + 8) & 0xffff) < 4 || index > 256 - 4
+          || offset >= length || name.size() >= length - offset) continue;
+      const auto* text = reinterpret_cast<const char*>(table + offset);
+      if (!text[name.size()] && std::string_view(text, name.size()) == name) return index * 4;
+    }
+  }
+  return UINT32_MAX;
+}
+
+struct Program {
+  struct Input {
+    uint32_t slot = UINT32_MAX, format = 0;
+    GLint location = -1;
+  };
+  Input color, depth, motion, history;
+  uint32_t camera = UINT32_MAX;
+  bool tonemap = false;
+
+  ProgramInputs Resolve(const Gl& gl, uint64_t pipeline, std::span<const Surface> reads) const noexcept {
+    const auto resolve = [&](const Input& input) -> uint64_t {
+      auto slot = input.slot;
+      if (input.location >= 0 && gl.uniform) {
+        // glProgramUniform* does not issue a push_constants callback.
+        // Only the location, never the sampler unit, is fixed at link time.
+        GLint unit[16]{-1};
+        gl.uniform(static_cast<GLuint>(pipeline), input.location, unit);
+        if (unit[0] < 0) return 0;
+        slot = static_cast<uint32_t>(unit[0]);
+      }
+      if (slot == UINT32_MAX) return 0;
+      const auto found = std::ranges::lower_bound(reads, slot, {}, &Surface::slot);
+      if (found == reads.end() || found->slot != slot || !*found
+          || (input.format && input.format != static_cast<uint32_t>(Dxgi(found->format)))) return 0;
+      return found->id;
+    };
+    const auto scene = resolve(color);
+    return {.color = scene, .depth = resolve(depth), .motion = resolve(motion),
+            .history = resolve(history), .camera = camera, .tonemap = tonemap && scene};
   }
 };
 
@@ -103,7 +188,15 @@ struct State {
   Graph graph;
   Gl gl;
   bool active = false, failed = false;
-  uint64_t sequence = 0, next = 1, pixel = 0, compute = 0;
+  uint64_t sequence = 0, next = 1, vertex = 0, pixel = 0, compute = 0;
+  std::unordered_map<uint64_t, Program> programs;
+  const Program* pixel_program = nullptr;
+  std::unordered_map<uint64_t, database::program::Tag> pending;
+  const database::program::Tag* waiting = nullptr;
+  std::unordered_set<uint64_t> checked9;
+  uint32_t revision9 = UINT32_MAX, seeded9 = UINT32_MAX;
+  bool pixel_rules9 = false, vertex_rules9 = false;
+  uint32_t vs_camera = UINT32_MAX;
   uint32_t order = 0;
   std::unordered_map<uint64_t, Entry> images;
   std::unordered_map<uint64_t, Surface> views;
@@ -283,9 +376,124 @@ struct State {
     blend.factors_known = factors == 7;
   }
 
-  void Pipeline(api::pipeline_stage stages, api::pipeline object) noexcept {
+  void ForgetProgram(uint64_t handle) noexcept {
+    if (pixel == handle) {
+      pixel_program = nullptr;
+      waiting = nullptr;
+    }
+    if (vertex == handle) vs_camera = UINT32_MAX;
+    if (type == api::device_api::opengl && sink.forget_program) sink.forget_program(sink.context, handle);
+    programs.erase(handle);
+    pending.erase(handle);
+    checked9.erase(handle);
+  }
+
+  void MatchPixel(uint64_t handle, const database::program::Tag& tag) {
+    const auto program = database::program::Read(tag);
+    if (!program) {
+      if (type == api::device_api::d3d9 && (tag.crc || tag.fnv || tag.short64)) checked9.insert(handle);
+      return;
+    }
+    const auto input = [&](database::Field field) -> Program::Input {
+      const auto& entry = program->Get(field);
+      if (!entry.Direct()) return {};
+      if (entry.method == "shader.srv" && entry.value == "srv") {
+        return {.slot = entry.slot, .format = entry.format};
+      }
+      if (entry.method == "shader.sampler" && !entry.value.empty() && gl.location && gl.uniform) {
+        return {.format = entry.format, .location = gl.location(static_cast<GLuint>(handle), entry.value.c_str())};
+      }
+      return {};
+    };
+    auto& matched = programs[handle];
+    matched.tonemap = program->pass == "tonemap";
+    matched.color = input(database::Field::COLOR);
+    matched.depth = input(database::Field::DEPTH);
+    matched.motion = input(database::Field::MOTION);
+    matched.history = input(database::Field::HISTORY);
+    const auto& camera = program->Get(database::Field::CAMERA);
+    if (type == api::device_api::opengl && camera.Direct() && camera.method == "shader.constants" && camera.value == "vp"
+        && camera.count >= 2 && camera.words[0] == 4 && camera.words[1] % sizeof(float) == 0) {
+      matched.camera = camera.words[1] / sizeof(float);
+    }
+    if (pixel == handle) pixel_program = &matched;
+  }
+
+  void Shader(uint64_t handle, bool is_vertex, const api::shader_desc& shader) {
+    if (is_vertex) {
+      const auto named = database::program::Named(demand.source_api);
+      if (!named) return;
+      const auto& camera = named->Get(database::Field::CAMERA);
+      if (!camera.Direct() || camera.method != "shader.ctab") return;
+      const auto offset = CameraPosition(shader, camera.value);
+      if (offset == UINT32_MAX) {
+        checked9.insert(handle);
+        return;
+      }
+      programs[handle].camera = offset;
+      if (vertex == handle) vs_camera = offset;
+      return;
+    }
+    const auto tag = database::program::Identify(demand.source_api, false, shader.code, shader.code_size);
+    if (!tag.entry && tag.api != database::Api::SOURCE && !database::program::current.load(std::memory_order_acquire)) {
+      // Only numeric signatures survive the creation callback while the
+      // worker opens the catalog. A relink or release drops the pending tag.
+      auto& signature = pending[handle];
+      signature = tag;
+      if (pixel == handle) waiting = &signature;
+      return;
+    }
+    MatchPixel(handle, tag);
+  }
+
+  void Rules9() noexcept {
+    const auto revision = database::program::revision.load(std::memory_order_acquire);
+    if (revision == revision9) return;
+    const auto index = database::program::current.load(std::memory_order_acquire);
+    const auto api_index = static_cast<size_t>(demand.source_api);
+    pixel_rules9 = index && index->algorithms[api_index][0];
+    const auto* named = (index ? index->named[api_index].get() : nullptr);
+    vertex_rules9 = named && named->Get(database::Field::CAMERA).Direct()
+        && named->Get(database::Field::CAMERA).method == "shader.ctab";
+    revision9 = revision;
+  }
+
+  void Pipeline(api::pipeline_stage stages, api::pipeline object) {
     using P = api::pipeline_stage;
-    if (uint32_t(stages) & uint32_t(P::pixel_shader)) pixel = object.handle;
+    // D3D9 exposes the immutable CPU token stream on the bound shader.
+    // This recovers pre-demand creations without enumerating device objects.
+    const auto recover = [&](auto* shader, bool is_vertex) {
+      if (!shader || !active || !scene_feed::Enabled()) return;
+      Rules9();
+      if (!(is_vertex ? vertex_rules9 && (demand.camera || demand.motion || demand.temporal)
+                      : pixel_rules9 && (demand.depth || demand.camera || demand.motion || demand.temporal))
+          || !checked9.insert(object.handle).second) return;
+      UINT bytes = 0;
+      if (FAILED(shader->GetFunction(nullptr, &bytes)) || !bytes) return;
+      std::unique_ptr<std::byte[]> data(new (std::nothrow) std::byte[bytes]);
+      UINT written = bytes;
+      if (data && SUCCEEDED(shader->GetFunction(data.get(), &written)) && written && written <= bytes) {
+        Shader(object.handle, is_vertex, {.code = data.get(), .code_size = written});
+      }
+    };
+    if (uint32_t(stages) & uint32_t(P::pixel_shader)) {
+      pixel = object.handle;
+      const auto it = (programs.empty() ? programs.end() : programs.find(pixel));
+      pixel_program = (it == programs.end() ? nullptr : &it->second);
+      const auto deferred = (pending.empty() ? pending.end() : pending.find(pixel));
+      waiting = (deferred == pending.end() ? nullptr : &deferred->second);
+      if (!pixel_program && !waiting && type == api::device_api::d3d9 && stages == P::pixel_shader) {
+        recover(reinterpret_cast<IDirect3DPixelShader9*>(static_cast<uintptr_t>(pixel)), false);
+      }
+    }
+    if (type == api::device_api::d3d9 && (uint32_t(stages) & uint32_t(P::vertex_shader))) {
+      vertex = object.handle;
+      const auto it = (programs.empty() ? programs.end() : programs.find(vertex));
+      vs_camera = (it == programs.end() ? UINT32_MAX : it->second.camera);
+      if (it == programs.end() && stages == P::vertex_shader) {
+        recover(reinterpret_cast<IDirect3DVertexShader9*>(static_cast<uintptr_t>(vertex)), true);
+      }
+    }
     if (uint32_t(stages) & uint32_t(P::compute_shader)) compute = object.handle;
     if (type != api::device_api::d3d10) return;
     if (stages == P::all && !object.handle) {
@@ -316,6 +524,24 @@ struct State {
       blend.blend_known = !desc.AlphaToCoverageEnable;
       blend.factors_known = blend.mask_known = true;
       std::copy_n(desc.RenderTargetWriteMask, 8, masks.begin());
+    }
+  }
+
+  void SeedPrograms9(IDirect3DDevice9* native, bool first) {
+    Rules9();
+    seeded9 = revision9;
+    const bool camera = demand.camera || demand.motion || demand.temporal;
+    if (first || (pixel_rules9 && (camera || demand.depth) && !pixel_program && !waiting)) {
+      Microsoft::WRL::ComPtr<IDirect3DPixelShader9> ps;
+      if (SUCCEEDED(native->GetPixelShader(&ps)) && ps) {
+        Pipeline(api::pipeline_stage::pixel_shader, {reinterpret_cast<uintptr_t>(ps.Get())});
+      }
+    }
+    if (vertex_rules9 && camera && vs_camera == UINT32_MAX && scene_feed::Enabled()) {
+      Microsoft::WRL::ComPtr<IDirect3DVertexShader9> vs;
+      if (SUCCEEDED(native->GetVertexShader(&vs)) && vs) {
+        Pipeline(api::pipeline_stage::vertex_shader, {reinterpret_cast<uintptr_t>(vs.Get())});
+      }
     }
   }
 
@@ -361,11 +587,7 @@ struct State {
       D3DVIEWPORT9 view{};
       if (SUCCEEDED(d->GetViewport(&view))) viewport = {float(view.X), float(view.Y), float(view.Width), float(view.Height),
                                                         view.MinZ, view.MaxZ};
-      IDirect3DPixelShader9* ps = nullptr;
-      if (SUCCEEDED(d->GetPixelShader(&ps)) && ps) {
-        pixel = reinterpret_cast<uintptr_t>(ps);
-        ps->Release();
-      }
+      SeedPrograms9(d, true);
       IDirect3DSurface9* surface = nullptr;
       if (SUCCEEDED(d->GetRenderTarget(0, &surface)) && surface) {
         const auto target = View({reinterpret_cast<uintptr_t>(surface)}, 0, true);
@@ -494,6 +716,13 @@ struct State {
         draw.reads = reads;
       }
     } else {
+      if (waiting && database::program::revision.load(std::memory_order_acquire) != waiting->revision) {
+        MatchPixel(pixel, *waiting);
+        waiting = nullptr;
+        pending.erase(pixel);
+      }
+      if (pixel_program) draw.program = pixel_program->Resolve(gl, pixel, reads);
+      if (type == api::device_api::d3d9) draw.program.camera = vs_camera;
       uint32_t count = 0;
       for (const auto& target : outputs) {
         if (target.slot < masks.size() && masks[target.slot]) colors[count++] = target;
@@ -560,6 +789,30 @@ inline void Targets(api::command_list* list, uint32_t count, const api::resource
 }
 inline void Viewport(api::command_list* list, uint32_t first, uint32_t count, const api::viewport* views) {
   if (!first) Visit(nullptr, list, [&](State& state) { state.viewport = count ? views[0] : api::viewport{}; });
+}
+
+inline void InitPipeline(api::device* device, api::pipeline_layout, uint32_t count,
+                         const api::pipeline_subobject* objects, api::pipeline pipeline) {
+  if (!pipeline.handle) return;
+  Visit(device, nullptr, [&](State& state) {
+    // GL can relink the same program. D3D9 does not always report shader
+    // destruction, so a newly allocated pointer must also retire old rules.
+    state.ForgetProgram(pipeline.handle);
+    if (!state.active || !objects) return;
+    using Type = api::pipeline_subobject_type;
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto& part = objects[i];
+      if (!part.count || !part.data) continue;
+      const bool vertex = part.type == Type::vertex_shader && state.type == api::device_api::d3d9;
+      if (part.type != Type::pixel_shader && !vertex) continue;
+      const auto& shader = *static_cast<const api::shader_desc*>(part.data);
+      if (!shader.code || !shader.code_size) continue;
+      state.Shader(pipeline.handle, vertex, shader);
+    }
+  }, true);
+}
+inline void DestroyPipeline(api::device* device, api::pipeline object) {
+  Visit(device, nullptr, [&](State& state) { state.ForgetProgram(object.handle); }, true);
 }
 inline void Pipeline(api::command_list* list, api::pipeline_stage stages, api::pipeline object) {
   Visit(nullptr, list, [&](State& state) { state.Pipeline(stages, object); });
@@ -794,12 +1047,16 @@ class Observer {
       source.order = 0;
       source.displayed = source.Resource(owner->get_current_back_buffer());
       source.graph.Begin(sequence, width, height, demand, report, direct_motion);
+      source.active = true;
       if (fresh) {
         source.Seed();
         events::observers.push_back(&source);
         events::attached.store(true, std::memory_order_release);
+      } else if (type == api::device_api::d3d9 && scene_feed::Enabled()
+                 && source.seeded9 != database::program::revision.load(std::memory_order_acquire)) {
+        // A retained shader may not have been rebound since catalog loading.
+        source.SeedPrograms9(reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native())), false);
       }
-      source.active = true;
       return true;
     } catch (...) {
       Detach();
@@ -841,6 +1098,8 @@ inline void Events(bool install) {
   NR_LEGACY_EVENT(update_texture_region, UpdateTexture);
   NR_LEGACY_EVENT(bind_render_targets_and_depth_stencil, Targets);
   NR_LEGACY_EVENT(bind_viewports, Viewport);
+  NR_LEGACY_EVENT(init_pipeline, InitPipeline);
+  NR_LEGACY_EVENT(destroy_pipeline, DestroyPipeline);
   NR_LEGACY_EVENT(bind_pipeline, Pipeline);
   NR_LEGACY_EVENT(bind_pipeline_states, States);
   NR_LEGACY_EVENT(push_descriptors, Descriptors);

@@ -79,18 +79,19 @@ void MappedOwners11() {
   receipt.Apply(schedule, reader.Selected());
   Check(schedule.owners.Alone() && !schedule.owners.Held(), "DX11 pending or stale reply counted as a camera");
   receipt.Report(true);
-  receipt.Apply(schedule, {a.handle, sizeof(memory)});
+  constexpr camera::Observer::Source owner{.buffer = static_cast<uintptr_t>(a.handle), .bytes = sizeof(memory)};
+  receipt.Apply(schedule, owner);
   Check(schedule.owners.Held() == 1, "DX11 completed pose did not advance ownership");
   receipt.Issue();
   receipt.Report(false);
   receipt.Apply(schedule, {});
   Check(!schedule.owners.Alone() && mapped(other, true), "DX11 first missed pose did not reopen the pool");
   for (uint32_t i = 1; i < Owners::kTries; ++i) {
-    for (uint32_t n = 0; n < Owners::kLearnFrames; ++n) schedule.Frame({a.handle, sizeof(memory)});
+    for (uint32_t n = 0; n < Owners::kLearnFrames; ++n) schedule.Frame(owner);
     Check(schedule.owners.Alone(), "DX11 early fallback");
     schedule.Frame({});
   }
-  for (uint32_t n = 0; n < Owners::kLearnFrames; ++n) schedule.Frame({a.handle, sizeof(memory)});
+  for (uint32_t n = 0; n < Owners::kLearnFrames; ++n) schedule.Frame(owner);
   Check(!schedule.owners.Alone() && mapped(other, true), "DX11 unstable camera pool was restricted again");
   for (uint32_t i = 0; i < camera::CameraOwners11::kSearchFrames; ++i) schedule.Frame({});
   uint32_t visits = 0;
@@ -213,6 +214,51 @@ void GlUniforms() {
   Check(!observer.Finish().camera, "GL uniform from another program was attached to a draw");
 }
 
+void DirectedProjection() {
+  constexpr uint64_t PROGRAM = 57;
+  legacy::CameraObserver observer;
+  legacy::Draw draw{.pipeline = PROGRAM, .viewport = {0, 0, WIDTH, HEIGHT, 0, 1}, .colors = {&COLOR, 1},
+                    .program = {.camera = 32}};
+  std::array<float, 48> data{};
+  const auto decoy = Projection();
+  std::copy(decoy.begin(), decoy.end(), data.begin());
+  for (const auto type : {api::device_api::opengl, api::device_api::d3d9}) {
+    const bool gl = type == api::device_api::opengl;
+    for (uint64_t frame = 1; frame <= 4; ++frame) {
+      observer.Begin(type, 1, frame, WIDTH, HEIGHT, CAMERA);
+      auto actual = Projection(frame % 2 ? .25f : -.25f);
+      actual[11] = .25f;
+      for (size_t i = 0; i < actual.size(); ++i) {
+        data[32 + i] = actual[gl ? i : (i % 4) * 4 + i / 4];
+      }
+      if (gl) {
+        observer.Constants(nullptr, api::shader_stage::all, {}, 4, 0, 48, data.data(), PROGRAM);
+      } else {
+        observer.Constants(nullptr, api::shader_stage::vertex, {}, 2, 0, 40, data.data());
+        observer.Constants(nullptr, api::shader_stage::vertex, {}, 2, 40, 8, data.data() + 40);
+      }
+      observer.Draw(draw);
+      const auto pose = observer.Finish();
+      Check(pose.camera && pose.camera.world_to_clip[11] == (gl ? -.125 : .25),
+            "directed projection lost its storage order or selected a decoy");
+      Check(pose.jitter_known == (frame == 4), "directed projection skipped phase learning");
+    }
+  }
+  observer.Begin(api::device_api::opengl, 1, 5, WIDTH, HEIGHT, CAMERA);
+  observer.Constants(nullptr, api::shader_stage::all, {}, 4, 0, 16, decoy.data(), PROGRAM);
+  observer.Draw(draw);
+  Check(observer.Finish().camera.world_to_clip[11] == -.1875, "short directed uniform blocked ordinary discovery");
+  observer.Begin(api::device_api::opengl, 1, 6, WIDTH, HEIGHT, CAMERA);
+  observer.Constants(nullptr, api::shader_stage::all, {}, 4, 0, 48, data.data(), PROGRAM + 1);
+  observer.Draw(draw);
+  Check(!observer.Finish().camera, "directed projection leaked across programs");
+  observer.Begin(api::device_api::opengl, 1, 7, WIDTH, HEIGHT, CAMERA);
+  observer.Constants(nullptr, api::shader_stage::all, {}, 4, 0, 48, data.data(), PROGRAM);
+  observer.ForgetProgram(PROGRAM);
+  observer.Draw(draw);
+  Check(!observer.Finish().camera, "relinked program kept the previous uniform block");
+}
+
 // Same period and source layout as CheckDeferredPhase in scene_fsr2_dx12_tests.
 void PixelPhase() {
   legacy::CameraObserver observer;
@@ -249,8 +295,8 @@ void DirectedPhase() {
   namespace db = legacy::database;
   static uint64_t selected = 0;
   static uint32_t jitter_requests = 0, region_requests = 0;
-  db::exchange.store(+[](uint32_t, const db::Key* key, db::Evidence evidence,
-                         const db::Recipe*, db::Reading* result) noexcept {
+  db::exchange.store([](uint32_t, const db::Key* key, db::Evidence evidence,
+                        const db::Recipe*, db::Reading* result) noexcept {
     if (evidence != db::Evidence::LOOKUP || key->api != db::Api::DX9EX || key->route != db::Route::PROCESS) return;
     if (key->field == db::Field::DIMENSIONS) ++region_requests;
     if (key->field != db::Field::JITTER) return;
@@ -293,6 +339,7 @@ int main() try {
   VertexRegisters();
   BufferUploads();
   GlUniforms();
+  DirectedProjection();
   PixelPhase();
   DirectedPhase();
   std::puts("PASS scene-legacy-camera CPU");

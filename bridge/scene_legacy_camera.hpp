@@ -67,9 +67,12 @@ class CameraObserver {
     std::array<api::buffer_range, camera_vs::kSlots> pixel{};
     Registers vs, ps;
     uint64_t program = 0;
+    uint32_t uniform_block = 0;
     Clip clip;
     uint32_t rank = 0;
-    bool measured = false;
+    bool measured = false, directed = false, past_tonemap = false;
+    ::scene_feed::live_policy::CameraOffsets offsets;
+    uint64_t directed_frame = 0;
     CameraReading view;
     // Keep two simultaneous layouts separate when an intermediate TAA
     // (e.g. a reflection) precedes the displayed pass. Histories allocate
@@ -98,8 +101,10 @@ class CameraObserver {
         view.camera = observer.Pick(draws);
         if (view.camera) view.jitter_known = observer.Jitter(view.jitter);
       };
-      pick(buffers, bound);
-      if (!view.camera) pick(registers, pushed);
+      if (!directed) {
+        pick(buffers, bound);
+        if (!view.camera) pick(registers, pushed);
+      }
       if (!view.camera) return view;
       // Work in the source image's orientation and original device Z.
       // Depth conversion to the bridge's reverse Z happens downstream.
@@ -154,10 +159,10 @@ class CameraObserver {
     s.bound = {};
     s.pushed = {};
     s.rank = 0;
-    s.measured = false;
+    s.measured = s.directed = s.past_tonemap = false;
     s.view = {};
     if (s.Gl()) {
-      s.vs.extent = s.ps.extent = 0;
+      s.vs.extent = s.ps.extent = s.uniform_block = 0;
       s.program = 0;
     }
   }
@@ -216,6 +221,12 @@ class CameraObserver {
     if ((stages & api::shader_stage::vertex) != 0) s.buffers.Bind(update);
   }
 
+  void ForgetProgram(uint64_t pipeline) noexcept {
+    if (!state_ || !state_->Gl() || state_->program != pipeline) return;
+    state_->program = 0;
+    state_->vs.extent = state_->ps.extent = state_->uniform_block = 0;
+  }
+
   void Constants(api::command_list*, api::shader_stage stages, api::pipeline_layout, uint32_t param,
                  uint32_t first, uint32_t count, const void* data, uint64_t pipeline = 0) noexcept {
     if (!state_ || !data || !count) return;
@@ -225,7 +236,7 @@ class CameraObserver {
       if (param == 5 && (stages & api::shader_stage::pixel) != 0) s.ps.Set(first, count, data);
     } else if (s.Gl() && param == 4) {
       if (s.program != pipeline) {
-        s.vs.extent = s.ps.extent = 0;
+        s.vs.extent = s.ps.extent = s.uniform_block = 0;
         s.program = pipeline;
       }
       // The host exposes GL locations in units of four floats. A mat4
@@ -233,6 +244,9 @@ class CameraObserver {
       // its remaining rows. Keep a separate matrix bank for the VS picker.
       if (count >= 16 && count % 16 == 0 && first < s.vs.values.size() / 4) s.vs.Set(first * 4, count, data);
       s.ps.Set(first, count, data);
+      // Array offsets are relative to one upload starting at location 0.
+      // Do not splice a later uniform into a partially observed matrix.
+      s.uniform_block = (first ? (std::min)(first, s.uniform_block) : (std::min)(count, s.ps.extent));
     }
   }
 
@@ -241,7 +255,39 @@ class CameraObserver {
     auto& s = *state_;
     const auto& image = draw.depth ? draw.depth : draw.colors.front();
     const auto width = image.width, height = image.height;
-    if (!width || !height) return;
+    if (!width || !height || s.directed) return;
+    const auto clip = [&] {
+      return s.Gl() ? (draw.clip ? draw.clip() : Clip{})
+                    : Clip{false, true, draw.viewport.min_depth, draw.viewport.max_depth};
+    };
+    s.past_tonemap |= draw.program.tonemap;
+    if (!s.past_tonemap && draw.program.camera != UINT32_MAX) {
+      // GL supplies world-to-clip rows to a post effect. D3D9 supplies
+      // columns in the VS register file of a scene-sized geometry draw.
+      const auto& bank = (s.Gl() ? s.ps : s.vs);
+      const bool applicable = (s.Gl() ? s.program && s.program == draw.pipeline
+          : s.api_type == api::device_api::d3d9 && !draw.colors.empty() && !draw.colors.front().slot
+              && draw.colors.front().width == s.width && draw.colors.front().height == s.height);
+      if (applicable) {
+        const auto camera = ::scene_feed::live_policy::SceneCameraAt(
+            bank.values.data(), s.Gl() ? s.uniform_block : bank.extent, draw.program.camera, !s.Gl(), width, height);
+        if (camera.found && !camera.turnOnly) {
+          s.directed = true;
+          s.measured = false;
+          s.view = {};
+          std::copy_n(camera.viewProjection, s.view.camera.world_to_clip.size(), s.view.camera.world_to_clip.begin());
+          if (s.directed_frame + 1 != s.sequence) s.offsets = {};
+          s.directed_frame = s.sequence;
+          s.offsets.Add(camera.jitterX, camera.jitterY);
+          if (s.offsets.Known()) {
+            s.view.jitter_known = true;
+            s.view.jitter = {camera.jitterX / width, camera.jitterY / height};
+          }
+          s.clip = clip();
+          return;
+        }
+      }
+    }
     // Prefer an output-sized geometry target over shadow and HUD draws.
     // A color-only draw can still carry a valid absolute projection.
     const uint32_t rank = 1u + (draw.depth_write ? 8u : 0u) + (draw.depth ? 4u : 0u)
@@ -253,8 +299,7 @@ class CameraObserver {
       s.pushed = {};
       s.measured = false;
       s.view = {};
-      s.clip = s.Gl() ? (draw.clip ? draw.clip() : Clip{}) :
-          Clip{false, true, draw.viewport.min_depth, draw.viewport.max_depth};
+      s.clip = clip();
     }
     if (s.measured && !s.view.camera) s.measured = false;
     s.buffers.Draw(s.bound, width, height);
