@@ -21,6 +21,54 @@ runtime::direct_runtime_requirements.dual_models = true;
 runtime::enabled = true;
 runtime::native_fg_declaration = runtime::NativeFgDeclaration::kOff;
 runtime::native_fg_public_off = true;
+{
+  const auto saved_requirements = runtime::direct_runtime_requirements;
+  const auto saved_api = runtime::direct_api;
+  const auto saved_load_state = runtime::direct_load_state;
+  const auto* saved_loader = runtime::ngx_loader_published.exchange(nullptr);
+  runtime::direct_runtime_requirements = {};
+  runtime::direct_api = {};
+  runtime::direct_load_state = runtime::DirectLoadState::Unknown;
+  const Json model_b{{"NRPasses", 1u}, {"NRHookPoint", 2u}, {"NRPreset", 2u},
+                     {"NRFollowInputRes", true}, {"NRResolutionScale", 1.f}};
+  const auto query = [&]() { return runtime::QueryConfigurationCapability(model_b); };
+  Check(query().configuration.reason == cap::Reason::MODEL_UNCONFIRMED,
+        "Unidentified cold NR runtime does not admit explicit Model B.");
+  runtime::NgxLoaderSymbols compatible;
+  compatible.nr_ready = true;
+  compatible.nr_module = reinterpret_cast<HMODULE>(uintptr_t{0xCA9108});
+  compatible.nr_requirements.file_version = "310.9.16.0";
+  compatible.nr_requirements.dual_models = true;
+  runtime::ngx_loader_published = &compatible;
+  Check(query().CanSubmit() && !query().execution_proven
+            && runtime::direct_api.module == nullptr && !runtime::direct_runtime_requirements.dual_models,
+        "Identified published Model B runtime admits configuration without claiming NR execution or binding.");
+  auto nondual = compatible;
+  nondual.nr_requirements.file_version = "310.8.0.0";
+  nondual.nr_requirements.dual_models = false;
+  runtime::ngx_loader_published = &nondual;
+  Check(query().configuration.reason == cap::Reason::MODEL_UNCONFIRMED,
+        "An identified nondual runtime still rejects explicit Model B.");
+  auto unresolved = compatible;
+  unresolved.nr_ready = false;
+  runtime::ngx_loader_published = &unresolved;
+  Check(query().configuration.reason == cap::Reason::MODEL_UNCONFIRMED,
+        "An unpublished readiness verdict cannot authorize Model B.");
+  runtime::ngx_loader_published = &compatible;
+  runtime::direct_api.module = nondual.nr_module;
+  runtime::direct_load_state = runtime::DirectLoadState::Ready;
+  runtime::direct_runtime_requirements = nondual.nr_requirements;
+  Check(query().configuration.reason == cap::Reason::MODEL_UNCONFIRMED,
+        "Adopted nondual identity takes precedence over a compatible loader snapshot.");
+  runtime::direct_runtime_requirements = compatible.nr_requirements;
+  runtime::ngx_loader_published = &nondual;
+  Check(query().CanSubmit(),
+        "Adopted compatible identity takes precedence over a different nondual loader snapshot.");
+  runtime::ngx_loader_published = saved_loader;
+  runtime::direct_runtime_requirements = saved_requirements;
+  runtime::direct_api = saved_api;
+  runtime::direct_load_state = saved_load_state;
+}
 const auto* capability_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9101});
 struct CapabilityFixtureDevice11 final : IUnknown {
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {

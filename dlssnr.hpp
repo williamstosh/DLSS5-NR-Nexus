@@ -38514,10 +38514,17 @@ inline capability::Result QueryConfigurationCapability(const presets::Json& valu
     }
   }
   auto result = capability::Query(input);
+  // Before the first NR evaluation, the loader may already have identified the
+  // selected runtime. Configuration must not require the binding it will enable.
+  bool dual_models = direct_runtime_requirements.dual_models;
+  if (!dual_models && direct_api.module == nullptr && direct_load_state == DirectLoadState::Unknown) {
+    const auto& symbols = NgxLoaderView();
+    dual_models = symbols.nr_ready && symbols.nr_module != nullptr && symbols.nr_requirements.dual_models;
+  }
   for (uint32_t pass = 0; pass < input.plan.pass_count; ++pass) {
     const std::string key = (pass == 0 ? "NRPreset" : "NRPass" + std::to_string(pass + 1) + "Preset");
     const auto model = static_cast<uint32_t>(number(key.c_str(), pass == 0 ? preset.load() : pass_preset[pass - 1].load()));
-    if (model == 2 && !direct_runtime_requirements.dual_models && result.CanSubmit()) {
+    if (model == 2 && !dual_models && result.CanSubmit()) {
       result.configuration = {.status = capability::Status::NEEDS_PROOF, .reason = capability::Reason::MODEL_UNCONFIRMED, .pass = pass};
     }
   }
