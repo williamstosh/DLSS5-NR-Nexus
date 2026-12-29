@@ -11,12 +11,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <optional>
 
 #include <include/reshade.hpp>
 
 #include "../scene_feed.hpp"
+#include "scene_program.hpp"
+#include "scene_motion_encoding.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/engine_motion.h"
 #if __has_include(<utils/hash.hpp>)
 #include <utils/hash.hpp>
@@ -30,6 +33,7 @@ using Microsoft::WRL::ComPtr;
 using MotionFamily = ::scene_feed::engine_motion::Family;
 
 enum class Kind : uint8_t { OTHER, COLOR, DEPTH, MOTION };
+enum class DepthEncoding : uint8_t { DEVICE, LINEAR_W, SIGNED_SQUARE_W };
 
 // Process-local tokens match the upstream graph's uintptr_t IDs on both
 // Bridge architectures. Frame numbers, route generations and hashes stay 64-bit.
@@ -41,6 +45,8 @@ struct Surface {
   Kind kind = Kind::OTHER;
   bool depth_stencil = false;
   uint32_t subresource = 0, samples = 1;
+  MotionEncoding motion_encoding{};
+  DepthEncoding depth_encoding = DepthEncoding::DEVICE;
 };
 
 struct Shader {
@@ -54,6 +60,7 @@ struct Shader {
   uint32_t globals_registers = 0, view_registers = 0;
   uint8_t taa_srvs = 0;
   uint32_t taa_fnv32 = 0;
+  database::program::Tag program{};
 };
 
 struct Frame {
@@ -117,6 +124,17 @@ struct Resources {
   // counts never certify a full UE view or cross a stage or a write map.
   bool constants_compute = true;
   uint32_t globals_valid_bytes = 0, view_valid_bytes = 0;
+  // Packed fields beyond the ordinary b0/b1 mirrors. All source byte
+  // offsets are relative to the shader binding, including split XY pairs.
+  struct ConstantSpan {
+    uint32_t offset, bytes;
+  };
+  // At most four camera positions, four phase components, size and reset.
+  std::array<ConstantSpan, 10> phase_spans;
+  std::array<std::byte, 64> phase_bytes;
+  uint32_t phase_size = 0, phase_slot = UINT32_MAX;
+  std::shared_ptr<const database::program::Bindings> constant_program;
+  uint32_t mapped_constants = 0;
   // Binding metadata names the live b1 range, even when a write map
   // prevents a CPU copy. A COM reference does not preserve its contents.
   bool view_bound = false;
@@ -227,6 +245,7 @@ inline void TagShader(ID3D11DeviceChild* native, const void* code, size_t size, 
     }
     shader.taa_fnv32 = hash;
   }
+  shader.program = database::program::Identify(database::Api::DX11, compute, code, size, shader.crc32, shader.taa_fnv32);
   native->SetPrivateData(SHADER_KEY, sizeof(shader), &shader);
 }
 

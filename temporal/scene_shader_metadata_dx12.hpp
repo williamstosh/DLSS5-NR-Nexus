@@ -18,7 +18,7 @@
 #include <cstring>
 #include <span>
 
-#include "scene_rule.hpp"
+#include "scene_program.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/d3d12_bindings.h"
 
 namespace renodx::addons::dlss5::scene_feed::shader_dx12 {
@@ -30,12 +30,15 @@ struct Shader {
   ::scene_feed::shader_threads::Group threads{};
   bool reflected = false;
   bool graphics_writes = false;
+  database::program::Tag program{};
+  database::program::Tag vertex_program{};
   uint32_t count = 0;
   std::array<bind::ShaderRegisters, 64> ranges{};
 };
 
 inline Shader Read(const api::shader_desc& code, std::span<const api::pipeline_subobject> graphics = {}) {
   Shader shader{};
+  shader.program = database::program::Identify(database::Api::DX12, graphics.empty(), code.code, code.code_size);
   if (graphics.empty()) {
     shader.threads = ::scene_feed::shader_threads::Read(code.code, code.code_size);
   }
@@ -56,15 +59,19 @@ inline Shader Read(const api::shader_desc& code, std::span<const api::pipeline_s
              return range.kind == bind::Register::eWrite;
            });
   };
-  reflect(code, &shader);
-  if (!graphics.empty() && shader.reflected && !shader.graphics_writes) {
+  if (code.code && code.code_size) reflect(code, &shader);
+  if (!graphics.empty()) {
     // Replaying the compositor also runs its vertex shader. Keep its UAV
     // declarations out of the pixel reads used for scene discovery.
     for (const auto& vertex : graphics) {
       if (vertex.type != api::pipeline_subobject_type::vertex_shader || !vertex.count || !vertex.data) continue;
-      Shader vs{};
-      reflect(*static_cast<const api::shader_desc*>(vertex.data), &vs);
-      shader.graphics_writes = vs.graphics_writes;
+      const auto& desc = *static_cast<const api::shader_desc*>(vertex.data);
+      shader.vertex_program = database::program::Identify(database::Api::DX12, false, desc.code, desc.code_size, 0, 0, true);
+      if (shader.reflected && !shader.graphics_writes) {
+        Shader vs{};
+        reflect(desc, &vs);
+        shader.graphics_writes = vs.graphics_writes;
+      }
       break;
     }
   }
