@@ -3458,9 +3458,16 @@ inline ui::hotkey::Edge carrier_host_menu_key_edge;
 inline std::atomic_bool carrier_host_menu_pending{false}, carrier_menu_cancel{false};
 
 inline void SetFloatingMenu(bool open) {
-  if (open && bridge::IsCarrierProcess()) {
-    carrier_menu_cancel = false;
-    carrier_host_menu_pending = false;
+  if (bridge::IsCarrierProcess()) {
+    if (open) {
+      carrier_menu_cancel = false;
+      carrier_host_menu_pending = false;
+    } else if (floating_menu_open.load(std::memory_order_relaxed)) {
+      // Closing the Carrier's independent window returns the source input,
+      // including when its private ReShade host opened during the transfer.
+      carrier_host_menu_pending = false;
+      carrier_menu_cancel = true;
+    }
   }
   floating_menu_open.store(open, std::memory_order_relaxed);
 }
@@ -47589,7 +47596,7 @@ inline void OnOverlay(reshade::api::effect_runtime* runtime) {
 }
 
 inline void CloseFloatingMenu() {
-  floating_menu_open = false;
+  SetFloatingMenu(false);
   menu_host.active = MenuHostState::Surface::EMBEDDED;
   menu_host.floating_seen = false;
   menu_host.floating_position_request.reset();
@@ -47617,6 +47624,14 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
   if (runtime != nullptr && monitor_runtime.load() != nullptr && monitor_runtime.load() != runtime) return;
   const bool opening = !menu_host.floating_seen;
   if (opening) {
+    // In the separate Carrier process the embedded host shares its foreground
+    // lease. Opening the independent window must not leave a second menu open.
+    // A native game's ReShade overlay keeps its existing transfer behavior.
+    if (runtime != nullptr && bridge::IsCarrierProcess() && hud_overlay_open.load()
+        && runtime->open_overlay(false, reshade::api::input_source::keyboard)
+        && hud_overlay_open.load()) {
+      OnReshadeOpenOverlay(runtime, false, reshade::api::input_source::keyboard);
+    }
     menu_host.active = Surface::FLOATING;
     menu_host.transfer = true;
     if (monitor_visible_preference.load()) monitor_requested = true;
