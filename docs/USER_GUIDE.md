@@ -2,7 +2,7 @@
 
 [English](#english) · [简体中文](#简体中文) · [Wiki Home](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
 
-**This guide describes v2.3.0.** For the unreleased changes, see [new settings center](#en-uiux), [Unified DLSS SR](#en-unified-sr), [Scene Feed](#en-scene-feed) and [automatic FG input](#en-frame-generation). Older menu names and screenshots refer to v2.3.0. [Bridge and fullscreen modes](#en-bridge-preview) require that version and its matching Bridge package. See the [v2.2.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.2.0/docs/USER_GUIDE.md) for the prior version. Experimental features and hardware still needing community verification are marked in the relevant sections. [Previous v2.1.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md).
+**This guide describes v2.3.0.** For the unreleased changes, see [new settings center](#en-uiux), [DLSS Super Resolution](#en-unified-sr), [Scene Feed](#en-scene-feed) and [automatic FG input](#en-frame-generation). Older menu names and screenshots refer to v2.3.0. [Bridge and fullscreen modes](#en-bridge-preview) require that version and its matching Bridge package. See the [v2.2.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.2.0/docs/USER_GUIDE.md) for the prior version. Experimental features and hardware still needing community verification are marked in the relevant sections. [Previous v2.1.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md).
 
 ## English
 
@@ -98,7 +98,7 @@ Bridge sends the final image with the HUD to Carrier and leaves the game EXE unc
 | Goal | Bridge settings |
 | --- | --- |
 | NR | Choose **Present** for the final image. In the development build, adjust [Scene data](#en-scene-feed) only if needed. |
-| DLSS SR at Present | Enable **Unified DLSS SR** and turn off VSR. In the development build, matching game and output sizes allow DLAA. For upscaling, set **both** game dimensions below the output. In v2.3.0 use the smaller size, turn on optical flow and turn off separate DLAA. Check **DLSS SR at Present** for actual sizes and order. |
+| DLSS SR at Present | Enable **DLSS Super Resolution** and turn off VSR. In the development build, matching game and output sizes allow DLAA. For upscaling, set **both** game dimensions below the output. In v2.3.0 use the smaller size, turn on optical flow and turn off separate DLAA. Check **DLSS SR at Present** for actual sizes and order. |
 | Change NR order | **NR passes before DLSS SR** and **NR passes before VSR** share one setting. With two Present passes, **0** runs both after upscaling, **1** runs one on each side and **2** runs both first. |
 | Frame generation | Bridge receives the final image. Use **Nexus FG**, or leave **Auto** in the development build. In v2.3.0 turn on optical flow for motion-based models. VFG and Frayxel-FG can use color alone. |
 
@@ -197,7 +197,7 @@ The next version reorganizes NR Nexus into six pages. It keeps the same saved se
 | --- | --- |
 | **Overview** | Lite / Balanced / Max, Custom 1–3, quick feature switches and current status |
 | **Neural Rendering** | Models, passes, insertion points, working resolutions and picture controls |
-| **Upscaling** | Unified DLSS SR / DLAA, actual and requested render ratios, model presets and RTX VSR |
+| **Upscaling** | DLSS Super Resolution / DLAA, actual and requested render ratios, model presets and RTX VSR |
 | **Frame Gen** | Algorithm, multiplier, pacing, HUD protection, limits and low latency |
 | **General** | Scene Feed, motion estimation, HDR, display mode, driver, interface, shortcuts and monitor |
 | **Diagnostics** | Actual input sources, processing chain, compatibility, Layer View, feedback and updates |
@@ -234,7 +234,7 @@ The v2.3.0 modern layout has **Quality**, **Multi-Pass**, **Frame generation**, 
 | **Balanced** | B at Present at 67% | Quality | Medium |
 | **Max** | A then B at Present, both at 100%. Cinematic then Default, with character masking at 0.80 and 0.50. | Quality | High |
 
-All three request NR on game frames, automatic HUD preservation, [Scene Feed](#en-scene-feed), [Unified DLSS SR](#en-unified-sr) and [frame generation](#en-frame-generation). Extra temporal stabilization and adaptive NR sizing start off. FG uses Auto input, with XeSS-FG as the starting algorithm. It keeps a working game FG path. On supported routes Nexus prefers Streamline and automatic multiplication, then 3× or 2× as available. Check the active path in the [runtime monitor](#en-capture) (**F10** by default).
+All three request NR on game frames, automatic HUD preservation, [Scene Feed](#en-scene-feed), [DLSS Super Resolution](#en-unified-sr) and [frame generation](#en-frame-generation). Extra temporal stabilization and adaptive NR sizing start off. FG uses Auto input, with XeSS-FG as the starting algorithm. It keeps a working game FG path. On supported routes Nexus prefers Streamline and automatic multiplication, then 3× or 2× as available. Check the active path in the [runtime monitor](#en-capture) (**F10** by default).
 
 The percentages set the NR working size only. For SR, a manual quality mode or ratio takes priority where supported. Otherwise Nexus keeps the game’s valid render scale. If a native DLSS size query omits the mode and the SDK supports the suggested size, an active official profile (template 5 or later) can request the mode shown above.
 
@@ -248,7 +248,7 @@ Choose **Custom 1–3** to [save a setup](#en-presets). Each NR pass can use Bef
 | Combine independent looks | Follow the [two-pass example](#en-two-pass-example) for models, looks and results. |
 | Reduce NR cost | Reduce passes, then compare [working resolution](#en-resolution); use [GPU A/B](#en-gpu-ab). |
 | Keep and switch favourites | Create a [custom profile](#en-presets), then export files or copy share text. |
-| Replace FSR/XeSS with DLSS, or adjust native DLSS | [Set up Unified DLSS SR](#en-unified-sr). |
+| Replace FSR/XeSS with DLSS, or adjust native DLSS | [Set up DLSS Super Resolution](#en-unified-sr). |
 | Upscale a game without a built-in upscaler or reduce blur at the same resolution | [Set up NVIDIA RTX VSR](#en-video-sr). |
 | Convert SDR to HDR | [Set up SDR to HDR](#en-sdr-hdr). |
 | Add FG to a game without active FG | [Turn on independent frame generation](#en-estimated-guides-and-fg). |
@@ -261,7 +261,7 @@ Choose **Custom 1–3** to [save a setup](#en-presets). Each NR pass can use Bef
 <a id="en-unified-sr"></a>
 #### Choose DLSS SR or DLAA and check where it runs
 
-Follow the [installation instructions for your version](#en-install). Open **Quality → Processing & compatibility → Unified DLSS SR**. NR can stay off. In v2.3.0 the SR switch starts off. In the development build the same switch covers all three paths below, including DLAA. Leave your game's upscaler enabled if you already use one.
+Follow the [installation instructions for your version](#en-install). In the development build, open **Upscaling → DLSS Super Resolution**. In v2.3.0, open **Quality → Processing & compatibility → Unified DLSS SR**. NR can stay off. In v2.3.0 the SR switch starts off. In the development build the same switch covers all three paths below, including DLAA. Leave your game's upscaler enabled if you already use one.
 
 | Available input | What to do | How to tell what ran |
 | --- | --- | --- |
@@ -279,7 +279,7 @@ flowchart TD
   E -->|Yes| F["Present DLAA or SR at the available output size"]
   E -->|No| G["Keep the game output"]
 ```
-**If the game keeps its own TAA**, Present DLAA or SR can still run. Turning off Scene Feed stops pass detection and replacement. Direct game and mod upscaler calls still work. Bridge uses the actual input and output sizes. If you prefer the game's built-in anti-aliasing alone, turn off Unified DLSS SR.
+**If the game keeps its own TAA**, Present DLAA or SR can still run. Turning off Scene Feed stops pass detection and replacement. Direct game and mod upscaler calls still work. Bridge uses the actual input and output sizes. If you prefer the game's built-in anti-aliasing alone, turn off DLSS Super Resolution.
 
 **Check the result in gameplay.** Compare the reported path and dimensions with the request. If they differ, check the status or fallback reason before adjusting the ratio. [RTX VSR](#en-video-sr) has its own switch and takes priority over Present DLSS on the same output. [NR working resolution](#en-resolution) changes NR cost independently.
 
@@ -310,7 +310,7 @@ flowchart TD
 
 **What games actually rendered.** The output stayed at 3840×2160. The DX12 checks below used the new ratio controls. Earlier checks on Vulkan and DX11 show how those games handled size recommendations.
 
-| Game and API | What changed with Unified DLSS SR |
+| Game and API | What changed with DLSS Super Resolution |
 | --- | --- |
 | **The Witcher 3**, DX12 | With XeSS Balanced selected, changing only Balanced to 66.67% raised the DLSS input from 1920×1080 to 2560×1440. Native DLSS Balanced used 1920×1080 at 50% and 2560×1440 with a unified 66.67% ratio. |
 | **The Bridge Curse**, DX12 | Setting just the FSR 2 Quality ratio to 50% changed input from 2560×1440 to 1920×1080. DLSS, NR and independent XeSS-FG ran together. |
@@ -433,7 +433,7 @@ These checks cover the listed inputs and paths. Check image quality in motion fo
 <a id="en-estimated-guides-and-fg"></a>
 #### Estimate missing inputs or turn on independent frame generation
 
-**Development build.** If the game lacks a compatible upscaler, try **Hook point → Present** for NR. For edge smoothing, enable [Unified DLSS SR](#en-unified-sr). With a verified 1:1 path, check for DLAA and equal input and output sizes. NR and FG can stay off.
+**Development build.** If the game lacks a compatible upscaler, try **Hook point → Present** for NR. For edge smoothing, enable [DLSS Super Resolution](#en-unified-sr). With a verified 1:1 path, check for DLAA and equal input and output sizes. NR and FG can stay off.
 
 **v2.3.0.** Enable **Optical flow estimation** when needed. For Present NR, select **Depth and motion → Optional**. For same-size antialiasing without another temporal upscaler, use **DLAA (Estimated Motion)**. The separate switches belong to this version.
 
@@ -1178,7 +1178,7 @@ Use the **measured GPU A/B comparison** above to compare configuration cost. The
 - Shared library: `%LOCALAPPDATA%\NR Nexus\Presets\`; per-game Slots: `%LOCALAPPDATA%\NR Nexus\Profiles\<32hex-id>\slots.json`. Exit normally before backup/migration.
 - **Quality** includes the base model, look, results, Pass 1 location and size, and upsampling. **Quality + Multi-Pass** adds enabled passes. **Full backup** also includes inactive passes and eligible compatibility and general settings. Prefer Quality when sharing across games. Review compatibility fields before importing a backup and restart after changing startup hooks.
 - **Development build.** [Six pipeline profiles](#en-game-preset) can store NR passes, SR, Scene Feed, motion estimation and FG together. Older partial files leave missing settings unchanged. Archived `NRPresentGuides` values (0, 1 or 2) round-trip without affecting processing. Direct Slot export with **Quality + Multi-Pass** preserves inactive passes too.
-- When restoring a Full backup, select **Include game compatibility settings** to apply saved game choices. Missing fields normally leave current settings unchanged. An active legacy optical-flow DLAA setup migrates to **Unified DLSS SR → Native AA / DLAA**. A dormant DLAA request alone does not enable SR. [Field and migration details](PRESET_FORMAT.md)
+- When restoring a Full backup, select **Include game compatibility settings** to apply saved game choices. Missing fields normally leave current settings unchanged. An active legacy optical-flow DLAA setup migrates to **DLSS Super Resolution → Native AA / DLAA**. A dormant DLAA request alone does not enable SR. [Field and migration details](PRESET_FORMAT.md)
 - Only allowed settings/metadata are exported, excluding logs, screenshots, saves, report-upload settings and other add-ons. Files are validated/applied locally. Use ordinary local directories; network paths, reparse points and hard links are rejected.
 - Clearing Slots keeps running settings and library files; library deletion requires confirmation. Damaged, read-only or future-format data is protected; back up and resolve reported issues.
 - Name/author/source game each allow 128 UTF-8 bytes; description 2048. Chinese reaches limits sooner. Apply assisted text back to the form, then save; Enter in single-line editors does not apply, Esc first cancels composition.
@@ -1245,7 +1245,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 [玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki) 是现行在线手册。本文件是其版本化发布来源。
 
-**本指南适用于 v2.3.0。** 尚未发布的变化见[新版设置中心](#zh-uiux)、[统一 DLSS 超分](#zh-unified-sr)、[场景感知](#zh-scene-feed)和[自动选择补帧入口](#zh-frame-generation)。旧菜单名称和截图对应 v2.3.0。 [Bridge 与全屏模式](#zh-bridge-preview)要求该版本及匹配的 Bridge 包；上一版请参考 [v2.2.0 手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.2.0/docs/USER_GUIDE.md)。实验性能力及待社区实机验证的硬件在相应章节标注。[v2.1.0 原版手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md)。
+**本指南适用于 v2.3.0。** 尚未发布的变化见[新版设置中心](#zh-uiux)、[DLSS 超分](#zh-unified-sr)、[场景感知](#zh-scene-feed)和[自动选择补帧入口](#zh-frame-generation)。旧菜单名称和截图对应 v2.3.0。 [Bridge 与全屏模式](#zh-bridge-preview)要求该版本及匹配的 Bridge 包；上一版请参考 [v2.2.0 手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.2.0/docs/USER_GUIDE.md)。实验性能力及待社区实机验证的硬件在相应章节标注。[v2.1.0 原版手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md)。
 
 从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[最新正式版下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)
 
@@ -1337,7 +1337,7 @@ Bridge 保留游戏 EXE，把最终画面交给 Carrier 处理。HUD 包含在�
 | 目的 | Bridge 设置 |
 | --- | --- |
 | NR | 选择**呈现**来处理最终画面。开发版可按需调整[场景数据](#zh-scene-feed)。 |
-| Present 阶段的 DLSS 超分 | 开启**统一 DLSS 超分**，关闭 VSR。开发版中，游戏和输出尺寸相同时可用 DLAA。要放大画面，游戏的**宽和高**都要小于输出。v2.3.0 需用较小尺寸，开启光流估算并关闭独立 DLAA。到 **Present 阶段的 DLSS 超分**核对实际尺寸和处理顺序。 |
+| Present 阶段的 DLSS 超分 | 开启**DLSS 超分**，关闭 VSR。开发版中，游戏和输出尺寸相同时可用 DLAA。要放大画面，游戏的**宽和高**都要小于输出。v2.3.0 需用较小尺寸，开启光流估算并关闭独立 DLAA。到 **Present 阶段的 DLSS 超分**核对实际尺寸和处理顺序。 |
 | 调整 NR 顺序 | **DLSS 超分前的 NR 次数**和 **VSR 前的 NR 次数**共用同一设置。使用两次 Present NR 时，选 **0** 在超分后执行两次，选 **1** 在超分前后各执行一次，选 **2** 在超分前执行两次。 |
 | 补帧 | Bridge 接收最终画面。选择 **Nexus FG**，开发版可保留**自动**。v2.3.0 的运动模型需开启光流估算。VFG 和 Frayxel-FG 可只用颜色帧。 |
 
@@ -1474,7 +1474,7 @@ v2.3.0 现代布局有**画质、叠层、补帧、诊断、高级**五个页签
 | **均衡** | 呈现阶段使用 B，工作比例 67% | 画质 | 中 |
 | **极致** | 呈现阶段依次执行 A 和 B，各 100%。第一层电影感，第二层默认，开启角色遮罩，角色结构分别为 0.80 和 0.50。 | 画质 | 高 |
 
-三档都请求在游戏帧上运行 NR，自动保留 HUD，开启[场景感知](#zh-scene-feed)、[统一 DLSS 超分](#zh-unified-sr)和[补帧](#zh-frame-generation)。额外的结果时域稳定和 NR 自适应分辨率默认关闭。补帧入口为自动，首选 XeSS-FG，保留已工作的游戏补帧。支持时优先使用 Streamline 和自动倍率，其次按可用能力选 3× 或 2×。打开[运行监视器](#zh-capture)核对实际路径，默认按 **F10**。
+三档都请求在游戏帧上运行 NR，自动保留 HUD，开启[场景感知](#zh-scene-feed)、[DLSS 超分](#zh-unified-sr)和[补帧](#zh-frame-generation)。额外的结果时域稳定和 NR 自适应分辨率默认关闭。补帧入口为自动，首选 XeSS-FG，保留已工作的游戏补帧。支持时优先使用 Streamline 和自动倍率，其次按可用能力选 3× 或 2×。打开[运行监视器](#zh-capture)核对实际路径，默认按 **F10**。
 
 百分比只影响 NR 工作尺寸。超分尺寸可控时，手动选择的画质档或比例优先。未手动指定时，保留游戏有效的渲染比例。只有原生 DLSS 查询尺寸时未指定档位，且 SDK 支持建议尺寸，当前启用的官方方案（模板 5 或更新版本）才会自动请求表中的档位。
 
@@ -1488,7 +1488,7 @@ v2.3.0 现代布局有**画质、叠层、补帧、诊断、高级**五个页签
 | 混搭两种独立外观 | 按[两层实例](#zh-two-pass-example)分别设置模型、外观和结果。 |
 | 降低 NR 开销 | 先减少层数，再比较[工作分辨率](#zh-resolution)；使用 [GPU A/B](#zh-gpu-ab)。 |
 | 保留并切换喜欢的设置 | 创建[自定义方案](#zh-presets)，需要分享时导出文件或复制分享文本。 |
-| 将 FSR／XeSS 换成 DLSS，或调整原生 DLSS | [开启统一 DLSS 超分](#zh-unified-sr)。 |
+| 将 FSR／XeSS 换成 DLSS，或调整原生 DLSS | [开启DLSS 超分](#zh-unified-sr)。 |
 | 给没有自带超分的游戏放大画面，或在原分辨率下去模糊 | [设置 NVIDIA RTX VSR](#zh-video-sr)。 |
 | 将 SDR 转为 HDR | [设置 SDR 转 HDR](#zh-sdr-hdr)。 |
 | 给没有启用补帧的游戏加补帧 | [开启独立帧生成](#zh-estimated-guides-and-fg)。 |
@@ -1501,12 +1501,12 @@ v2.3.0 现代布局有**画质、叠层、补帧、诊断、高级**五个页签
 <a id="zh-unified-sr"></a>
 #### 选择 DLSS 超分或 DLAA 并确认生效位置
 
-按[相应版本的安装说明](#zh-install)放好配套文件，打开**画质 → 处理与兼容性 → 统一 DLSS 超分**。NR 可以保持关闭。v2.3.0 的超分默认关闭。开发版用这一个开关管理下表三类路径，包括 DLAA。已在用游戏超分时，保留游戏里的超分设置。
+按[相应版本的安装说明](#zh-install)放好配套文件，开发版打开**超分 → DLSS 超分**；v2.3.0 打开**画质 → 处理与兼容性 → 统一 DLSS 超分**。NR 可以保持关闭。v2.3.0 的超分默认关闭。开发版用这一个开关管理下表三类路径，包括 DLAA。已在用游戏超分时，保留游戏里的超分设置。
 
 | 可用入口 | 操作 | 如何判断实际效果 |
 | --- | --- | --- |
 | 游戏或[模组](COMMUNITY_UPSCALERS.md#简体中文)提供 DLSS、FSR 或 XeSS | 保留游戏内超分选项。Nexus 可复用 DLSS 或替换兼容的 FSR／XeSS 调用。 | 核对成功调用及游戏输入 → 输出。确认游戏内超分已生效时，Nexus 不再于呈现阶段追加时域处理。 |
-| DX12 内嵌 FSR 2，实验性 | 在游戏中开启 FSR 2，保持[场景感知](#zh-scene-feed)开启。用游戏内的画质档位调节渲染分辨率。 | 即使游戏没有单独的 FSR 2 DLL，Nexus 也可以取得游戏运动与深度。开启统一超分后，DLSS 评估成功才会在游戏后处理前替换 FSR 2 的最终输出，否则保留游戏原有输出。 |
+| DX12 内嵌 FSR 2，实验性 | 在游戏中开启 FSR 2，保持[场景感知](#zh-scene-feed)开启。用游戏内的画质档位调节渲染分辨率。 | 即使游戏没有单独的 FSR 2 DLL，Nexus 也可以取得游戏运动与深度。开启 DLSS 超分后，DLSS 评估成功才会在游戏后处理前替换 FSR 2 的最终输出，否则保留游戏原有输出。 |
 | 已验证的 DX11 TAA 阶段，实验性 | 保持[场景感知](#zh-scene-feed)开启。开发版可将《迷失》（Stray）的游戏渲染比例保持在 100%，在 Nexus 手动指定 67%，进档后查看**实际渲染比例**。也可直接在游戏中调整比例。 | 场景和输出等尺寸时为引擎内 DLAA。场景较小时可做游戏内超分。渲染阶段或输入无法确认时，保留游戏原有 TAA。 |
 | 只有最终画面 | 支持的路径在输入与输出尺寸相同时可用 DLAA。[Bridge](#zh-bridge-preview) 需关闭 VSR。要放大画面，游戏的宽和高都要小于输出。 | 呈现阶段按实际尺寸处理画面。无法分离界面时，HUD 也会一起处理。此步骤无法降低游戏的内部渲染分辨率。 |
 
@@ -1519,7 +1519,7 @@ flowchart TD
   E -->|是| F["根据可用输出尺寸在呈现阶段执行 DLAA 或超分"]
   E -->|否| G["保留游戏原有画面"]
 ```
-**游戏保留原有 TAA 时**，呈现阶段仍可执行 DLAA 或超分。关闭场景感知会停止阶段识别与接管，游戏和模组直接调用的超分仍可工作。Bridge 按实际输入和输出尺寸处理。如只想使用游戏自带的抗锯齿，请关闭统一 DLSS 超分。
+**游戏保留原有 TAA 时**，呈现阶段仍可执行 DLAA 或超分。关闭场景感知会停止阶段识别与接管，游戏和模组直接调用的超分仍可工作。Bridge 按实际输入和输出尺寸处理。如只想使用游戏自带的抗锯齿，请关闭DLSS 超分。
 
 **进入游戏核对结果。** 对照接入路径、实际尺寸和所选设置。若不一致，先查看状态或回退原因，再调整比例。[RTX VSR](#zh-video-sr) 独立开关，同一输出由 VSR 优先处理。[NR 工作分辨率](#zh-resolution)独立调节 NR 开销。
 
@@ -1550,7 +1550,7 @@ flowchart TD
 
 **游戏实际采用的渲染分辨率。** 以下实测均保持 3840×2160 输出。表中的 DX12 场景使用新的比例设置验证，Vulkan 和 DX11 列出此前开发版实测的建议尺寸采纳情况。
 
-| 游戏与接口 | 开启统一 DLSS 超分后的效果 |
+| 游戏与接口 | 开启DLSS 超分后的效果 |
 | --- | --- |
 | 《巫师 3》DX12 | 游戏内选 XeSS 平衡档，只把平衡调至 66.67%，DLSS 实际输入从 1920×1080 变为 2560×1440。原生 DLSS 平衡档设为 50% 时输入 1920×1080，开启 66.67% 的统一比例后为 2560×1440。 |
 | 《女鬼桥：开魂路》DX12 | 只把 FSR 2 画质档设为 50%，输入从 2560×1440 改为 1920×1080。DLSS、NR 和独立 XeSS-FG 同时运行。 |
@@ -1659,7 +1659,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 开发版实测游戏与 API | 游玩时实际使用的数据 |
 | --- | --- |
 | 《巫师 3》· DX12，原生 DLSS | 开启和关闭 DLSS 帧生成时，Max 的两次处理都使用了游戏运动与深度。 |
-| 《生化危机 4 重制版》· DX12，内嵌 FSR 2 | 隔离外部模组，在 4K 无边框模式使用 FSR 2 性能档。开启和关闭统一超分时，NR 和 XeSS-FG 都使用了游戏运动与深度。DLSS 的实际输入为 1920 × 1080。 |
+| 《生化危机 4 重制版》· DX12，内嵌 FSR 2 | 隔离外部模组，在 4K 无边框模式使用 FSR 2 性能档。开启和关闭 DLSS 超分时，NR 和 XeSS-FG 都使用了游戏运动与深度。DLSS 的实际输入为 1920 × 1080。 |
 | 《女鬼桥》· DX12，用 DLSS 替换 FSR 2 | NR 在超分前和呈现阶段都收到了游戏运动与深度。 |
 | 《博德之门 3》· Vulkan，原生 DLSS | 呈现阶段和 Lite 的超分前处理都使用了游戏运动与深度。 |
 | 《传送门 2》· 32 位 Bridge | 关闭超分后，两次测试中 NR 和 XeSS-FG 都用到了游戏深度。DX9Ex 关闭 MSAA，运动来自 NVIDIA 光流。Vulkan 开启**场景感知**、使用 4× MSAA，运动由相机和深度重建。 |
@@ -1673,7 +1673,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 <a id="zh-estimated-guides-and-fg"></a>
 #### 使用估算输入或开启独立帧生成
 
-**开发版。** 游戏没有兼容超分时，NR 可使用**介入点 → 呈现**。想平滑边缘时，开启[统一 DLSS 超分](#zh-unified-sr)。在支持 1:1 的路径上，核对状态是否为 DLAA 及输入与输出尺寸是否相同。NR 和补帧都可以保持关闭。
+**开发版。** 游戏没有兼容超分时，NR 可使用**介入点 → 呈现**。想平滑边缘时，开启[DLSS 超分](#zh-unified-sr)。在支持 1:1 的路径上，核对状态是否为 DLAA 及输入与输出尺寸是否相同。NR 和补帧都可以保持关闭。
 
 **v2.3.0。** 按需开启**光流估算**。呈现阶段使用 NR 时选择**深度与运动 → 可选**。没有其他时域超分时，可用 **DLAA（估算运动）**做等尺寸抗锯齿。独立开关适用于这个版本。
 
@@ -2418,7 +2418,7 @@ GPU A/B 每组收集 16 有效样本，开始／重建后 1 秒稳定期、10 �
 - 共享库默认 `%LOCALAPPDATA%\NR Nexus\Presets\`；槽位按游戏存于 `%LOCALAPPDATA%\NR Nexus\Profiles\<32hex-id>\slots.json`。备份／迁移前正常退出。
 - **画质**含基础模型、外观、结果、第 1 层位置与尺寸及上采样。**画质＋叠层**增加已启用的层。**完整备份**还包括停用层和允许的兼容、通用设置。跨游戏优先分享画质范围。导入备份前检查兼容选项，改动启动期 Hook 后请重启。
 - **开发版。** [六个全链路槽位](#zh-game-preset)可一起保存 NR 各层、超分、场景感知、运动估算和补帧。导入旧版部分配置时，缺失的设置保持不变。旧字段 `NRPresentGuides`（0、1、2）仅供文件往返，不影响处理。直接按**画质＋叠层**导出槽位也会保留停用层。
-- 恢复完整备份时，勾选**包含游戏兼容性设置**可应用保存的游戏设置。缺键一般保留当前值。旧版已生效的光流 DLAA 会迁移到**统一 DLSS 超分 → 原生抗锯齿 / DLAA**。单独留存的未生效 DLAA 请求不会开启超分。[字段和迁移说明](PRESET_FORMAT.md)
+- 恢复完整备份时，勾选**包含游戏兼容性设置**可应用保存的游戏设置。缺键一般保留当前值。旧版已生效的光流 DLAA 会迁移到**DLSS 超分 → 原生抗锯齿 / DLAA**。单独留存的未生效 DLAA 请求不会开启超分。[字段和迁移说明](PRESET_FORMAT.md)
 - 只导出允许设置及元数据，不含日志、截图、存档、报告上传设置或其他 Add-on 配置。文件在本机验证和应用；用普通本地目录，网络路径、重解析点和硬链接会被拒绝。
 - 清空槽位保留当前运行配置和库文件；删除库文件须确认。损坏、只读或未来格式数据受保护，先备份并解决提示问题。
 - 名称／作者／来源游戏各限 128 UTF-8 字节，描述 2048 字节，中文较早到上限。辅助输入点“应用”返回表单再保存；单行窗 Enter 不应用，Esc 优先取消输入法组合。

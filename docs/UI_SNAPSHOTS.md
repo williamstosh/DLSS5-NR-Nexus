@@ -12,7 +12,7 @@
 ./tools/preview-ui.ps1 -Scenario quality                    # 单页的登记场景
 ./tools/preview-ui.ps1 -Scenario model-dropdown,preset-save # 精确场景
 ./tools/preview-ui.ps1 -Scenario scene-rules-en,scene-rules-zh,compatibility-report-en,compatibility-report-zh
-./tools/preview-ui.ps1 -Scenario dlss-sr-en,dlss-sr-zh     # 统一 DLSS 超分控件与驱动反馈
+./tools/preview-ui.ps1 -Scenario dlss-sr-en,dlss-sr-zh     # DLSS 超分控件与驱动反馈
 ./tools/preview-ui.ps1 -Scenario video-sr-en,video-sr-zh   # VSR 放大、同分辨率去模糊与 NR 顺序
 ./tools/preview-ui.ps1 -Scenario sdr-hdr-en,sdr-hdr-zh      # HDR 后端切换、HUD 保护和实际输出状态
 ./tools/preview-ui.ps1 -Documentation Check                 # 候选＋比较，不替换
