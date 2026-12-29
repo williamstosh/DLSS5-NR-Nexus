@@ -376,11 +376,25 @@ inline void CheckDelivery(d3d12_test::Gpu* gpu) {
   // The application keeps its scRGB texture while the independent writer
   // publishes the matching PQ operation for this one source image.
   auto pq = gpu->Texture(16, 8, DXGI_FORMAT_R10G10B10A2_UNORM);
-  auto fp16 = gpu->Texture(16, 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
-  clean->image = fp16;
-  stream.sr_layers.hudless = {.texture = fp16, .width = 16, .height = 8, .snapshot = clean};
-  stream.sr_layers.ui = {.texture = gpu->Texture(16, 8, DXGI_FORMAT_R16G16B16A16_FLOAT), .width = 16, .height = 8};
+  auto source = gpu->Texture(8, 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
+  auto enlarged = gpu->Texture(16, 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
+  stream.sr_layers = {};
+  stream.discovered_layers = std::make_unique<runtime::scene_layers::Stream>();
+  stream.discovered_layers->work.queue = gpu->queue;
+  stream.discovered_layers->images = {.epoch = 5, .sequence = 3, .hudless = {.texture = source, .width = 8, .height = 4}};
+  stream.temporal_fg_owner = true;
+  stream.temporal_fg_layers = true;
   stream.layer_color_changed = true;
+  runtime::scene_layers::SrTurn hdr_layers;
+  hdr_layers.Begin(stream, gpu->device.Get(), gpu->queue.Get(), source->GetDesc(), enlarged->GetDesc());
+  const auto sr_layer = hdr_layers.Input();
+  Check(sr_layer.clean == source.Get() && sr_layer.exported != nullptr
+            && sr_layer.exported->GetDesc().Format == enlarged->GetDesc().Format,
+        "the pending output transfer preserves the source and the SR export");
+  hdr_layers.exported = true;
+  hdr_layers.Deliver(stream, gpu->fence.Get(), gpu->serial);
+  auto fp16 = stream.sr_layers.hudless.texture;
+  stream.sr_layers.ui = {.texture = gpu->Texture(16, 8, DXGI_FORMAT_R16G16B16A16_FLOAT), .width = 16, .height = 8};
   stream.layer_transport = {.source_format = DXGI_FORMAT_R16G16B16A16_FLOAT,
                             .settings = addon::hdr::PassSettings{.mode = 6, .peak_nits = 780.f}};
   backend::WindowFrameDx12 frame{.final_color = pq.Get(), .motion = motion.Get(), .depth = depth.Get(),
