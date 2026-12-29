@@ -6817,6 +6817,15 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
   try {
     if (!fg::PinRuntimeCallback()) return WindowResult::FAILED;
     ConfigureNativePhysicalDiagnostics();
+    if constexpr (VulkanBridge) {
+      // No application DXGI device event is required by this route. The
+      // private Streamline factory still needs the same physical observer.
+      Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
+      if (info->factory) {
+        info->factory->QueryInterface(IID_PPV_ARGS(&factory));
+      }
+      temporal_dxgi::EnsureFactoryObservation(factory.Get());
+    }
     std::shared_ptr<standalone_xefg::Runtime> xefg;
     const bool tensor = standalone_xefg_tensor_core.load(std::memory_order_relaxed);
     DxgiMfgCreation creation;

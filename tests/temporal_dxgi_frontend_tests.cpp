@@ -552,13 +552,34 @@ int wmain(int argc, wchar_t** argv) {
     gpu.Transition(state.motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     gpu.Transition(state.depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     gpu.Submit();
-    d3d12_test::Check(dxgi::InstallFactoryCallbacks({.create = &Create, .context = &state}, factory.Get()), "native factory body hooks");
     const auto window = CreateWindowExW(0, L"STATIC", L"Nexus temporal DXGI contract", WS_OVERLAPPEDWINDOW,
                                         CW_USEDEFAULT, CW_USEDEFAULT, 272, 168, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     d3d12_test::Check(window != nullptr, "window");
     ShowWindow(window, SW_SHOWNOACTIVATE);
     DXGI_SWAP_CHAIN_DESC1 description{.Width = 256, .Height = 128, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2, .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, .AlphaMode = DXGI_ALPHA_MODE_IGNORE, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
     ComPtr<IDXGISwapChain1> chain;
+    // A Vulkan-created private DXGI writer has no application DXGI device
+    // callback. Its real native factory still has an internal observer.
+    d3d12_test::Check(dxgi::EnsureFactoryObservation(factory.Get()), "observe private factory without app callback");
+    struct PhysicalCreation {
+      IDXGISwapChain* chain = nullptr;
+      IUnknown* queue = nullptr;
+    } physical;
+    {
+      dxgi::InternalCreationScope creation(nullptr, nullptr,
+          +[](void* context, IDXGISwapChain* created, IUnknown* queue) noexcept {
+            *static_cast<PhysicalCreation*>(context) = {.chain = created, .queue = queue};
+          }, &physical);
+      d3d12_test::Check(SUCCEEDED(cached_create(factory.Get(), gpu.queue.Get(), window, &description, nullptr, nullptr, &chain)),
+                        "physical private factory creation");
+    }
+    d3d12_test::Check(physical.chain == chain.Get() && physical.queue == gpu.queue.Get()
+                          && state.factory_calls == 0,
+                      "internal physical observer receives actual objects without app route interception");
+    chain.Reset();
+    d3d12_test::Check(dxgi::InstallFactoryCallbacks({.create = &Create, .context = &state}, factory.Get()),
+                      "native factory body hooks");
+    d3d12_test::Check(dxgi::EnsureFactoryObservation(factory.Get()), "reuse physical observation without clearing app callback");
     d3d12_test::Check(SUCCEEDED(cached_create(factory.Get(), gpu.queue.Get(), window, &description, nullptr, nullptr, &chain)), "cached factory passthrough");
     d3d12_test::Check(state.factory_calls == 1, "cached native method entered hook");
     const UINT nodes[]{1, 1, 1};

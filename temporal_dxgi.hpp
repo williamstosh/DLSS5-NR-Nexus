@@ -275,9 +275,7 @@ inline HRESULT STDMETHODCALLTYPE FactoryCreateHook(IDXGIFactory* factory, IUnkno
 
 // Install/Clear must not be called recursively from a factory callback. The
 // callback read lock makes Clear a drain of just this foreign CPU code.
-inline bool InstallFactoryCallbacks(const FactoryCallbacks& callbacks, IDXGIFactory2* known_factory = nullptr) {
-  std::unique_lock lock(factory_state.mutex);
-  factory_state.callbacks = callbacks;
+inline bool InstallFactoryHooksLocked(IDXGIFactory2* known_factory) {
   if (factory_state.create != nullptr && factory_state.create_hwnd != nullptr) return true;
   ComPtr<IDXGIFactory2> factory = known_factory;
   if (factory == nullptr) {
@@ -308,6 +306,20 @@ inline bool InstallFactoryCallbacks(const FactoryCallbacks& callbacks, IDXGIFact
   }
   factory_state.factory = std::move(factory);
   return true;
+}
+
+// Vulkan creates a private DXGI presenter without an external DXGI game
+// callback. Observe its actual internal creation without registering or
+// changing the independent frontend policy for other DXGI windows.
+inline bool EnsureFactoryObservation(IDXGIFactory2* known_factory = nullptr) {
+  std::unique_lock lock(factory_state.mutex);
+  return InstallFactoryHooksLocked(known_factory);
+}
+
+inline bool InstallFactoryCallbacks(const FactoryCallbacks& callbacks, IDXGIFactory2* known_factory = nullptr) {
+  std::unique_lock lock(factory_state.mutex);
+  factory_state.callbacks = callbacks;
+  return InstallFactoryHooksLocked(known_factory);
 }
 
 inline void ClearFactoryCallbacks() {
