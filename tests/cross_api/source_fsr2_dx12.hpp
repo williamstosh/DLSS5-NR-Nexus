@@ -13,8 +13,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 
 #include "source_frame.hpp"
+#include "source_scene_hud_dx12.hpp"
 
 namespace nr::test::source {
 
@@ -32,6 +34,7 @@ class EmbeddedFsr2 {
   static constexpr UINT TABLE = 9;
   static constexpr UINT BLOCK = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
   static constexpr UINT STRIDE = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+  static constexpr UINT HUD_OFFSET = 6 * BLOCK;
 
   struct Sample {
     Resource buffer;
@@ -53,6 +56,7 @@ class EmbeddedFsr2 {
   std::array<Sample, 2> samples_;
   D3D12_CPU_DESCRIPTOR_HANDLE color_rtv_{}, motion_rtv_{}, alias_rtv_{}, dsv_{};
   UINT table_stride_ = 0;
+  std::optional<Dx12SceneHud> hud_;
   Size render_;
   Size output_size_;
   DXGI_FORMAT output_format_;
@@ -72,6 +76,7 @@ class EmbeddedFsr2 {
     DepthDirection depth_direction = DepthDirection::UNKNOWN;
     bool cut_probe = false;
     ReceiptProbe receipt_probe = ReceiptProbe::NONE;
+    bool scene_hud = false;
   };
 
   struct Counts {
@@ -79,7 +84,7 @@ class EmbeddedFsr2 {
       uint32_t frames = 0, changed = 0;
     };
     std::array<Segment, 3> segments{};
-    uint32_t snorm_frames = 0, depth_frames = 0, cut_probe_frames = 0;
+    uint32_t snorm_frames = 0, depth_frames = 0, cut_probe_frames = 0, hud_frames = 0;
     uint32_t receipt_frames = 0, read_only_frames = 0, alias_frames = 0;
     uint32_t frames = 0, original = 0, changed = 0, wrong_groups = 0, wrong_constants = 0, resumed = 0, resumed_changed = 0;
   };
@@ -207,6 +212,7 @@ class EmbeddedFsr2 {
     // Keep the old allocation alive so that resumed SR cannot reuse its identity.
     if (mode.source_switch) restored_output_ = texture(output_format_, size, UAV, READ);
     Check(output_->GetDesc().Format == output_format_, "unexpected FSR2 output texture format");
+    if (mode.scene_hud) hud_.emplace(device, root_.Get(), output_->GetDesc());
 
     const UINT tables = mode.source_switch ? 8u : 4u;
     const D3D12_DESCRIPTOR_HEAP_DESC views{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = tables * TABLE,
@@ -253,7 +259,8 @@ class EmbeddedFsr2 {
       device->CreateUnorderedAccessView(exposure_.Get(), nullptr, nullptr, at(8));
     }
     const D3D12_HEAP_PROPERTIES read_heap{.Type = D3D12_HEAP_TYPE_READBACK};
-    const D3D12_RESOURCE_DESC read_info{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = (mode.cut_probe || known_depth_ ? 6 : 4) * BLOCK, .Height = 1,
+    const UINT sample_bytes = hud_ ? HUD_OFFSET + BLOCK : (mode.cut_probe || known_depth_ ? 6 : 4) * BLOCK;
+    const D3D12_RESOURCE_DESC read_info{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = sample_bytes, .Height = 1,
         .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {.Count = 1}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     for (auto& sample : samples_) {
       CheckHr(device->CreateCommittedResource(&read_heap, D3D12_HEAP_FLAG_NONE, &read_info,
@@ -281,19 +288,21 @@ class EmbeddedFsr2 {
     auto& sample = samples_.at(slot);
     if (!sample.pending) return;
     const UINT last_probe = sample.reset_probe ? 5u : known_depth_ ? 4u : (snorm_ || retain_fields_ || alias_probe_) ? 3u : 2u;
-    const D3D12_RANGE read_range{0, last_probe * BLOCK + 4}, no_write{0, 0};
+    const D3D12_RANGE read_range{0, hud_ ? HUD_OFFSET + 8 : last_probe * BLOCK + 4}, no_write{0, 0};
     void* mapped = nullptr;
     CheckHr(sample.buffer->Map(0, &read_range, &mapped), "FSR2 readback");
-    uint16_t before[4]{}, shown[4]{}, after[2]{}, motion[2]{}, depth[2]{}, reset_probe[2]{};
+    uint16_t before[4]{}, shown[4]{}, hud[4]{}, after[2]{}, motion[2]{}, depth[2]{}, reset_probe[2]{};
     const auto* bytes = static_cast<const uint8_t*>(mapped);
     std::memcpy(before, bytes, sizeof(before));
-    if (output_format_ == RGBA) {
-      std::memcpy(shown, bytes + BLOCK, sizeof(shown));
-    } else {
-      for (UINT i = 0; i < 4; ++i) {
-        shown[i] = bytes[BLOCK + i];
+    const auto read_color = [&](UINT offset, uint16_t (&color)[4]) {
+      if (output_format_ == RGBA) {
+        std::memcpy(color, bytes + offset, sizeof(color));
+      } else {
+        for (UINT i = 0; i < 4; ++i) color[i] = bytes[offset + i];
       }
-    }
+    };
+    read_color(BLOCK, shown);
+    if (hud_) read_color(HUD_OFFSET, hud);
     std::memcpy(after, bytes + 2 * BLOCK, sizeof(after));
     if (snorm_ || sample.reset_probe || retain_fields_ || alias_probe_) {
       std::memcpy(motion, bytes + 3 * BLOCK, sizeof(motion));
@@ -330,6 +339,15 @@ class EmbeddedFsr2 {
     const auto decode = [&](uint16_t code) {
       return (output_format_ == RGBA ? XMConvertHalfToFloat(code) : (static_cast<float>(code) / 255.f));
     };
+    if (hud_) {
+      Check(decode(hud[0]) == 1.f && std::fabs(decode(hud[1]) - .75f) < .005f
+                && decode(hud[2]) == 0.f && decode(hud[3]) == 1.f, "missing DX12 status bar in swap chain");
+      if (!counts->hud_frames) {
+        std::printf("{\"event\":\"fsr2_hud_sample\",\"frame\":%u,\"rgba\":[%u,%u,%u,%u]}\n",
+                    sample.frame, hud[0], hud[1], hud[2], hud[3]);
+      }
+      ++counts->hud_frames;
+    }
     const auto red = decode(shown[0]), green = decode(shown[1]), blue = decode(shown[2]);
     const bool own = (output_format_ == RGBA
         ? (red == .75f && green == sample.green && blue == .25f)
@@ -493,7 +511,11 @@ class EmbeddedFsr2 {
     list->Dispatch(1, 1, 1);
 
     move(output, WRITE, COPY);
-    list->CopyResource(back, output);
+    if (hud_) {
+      hud_->Composite(list, root_.Get(), output, back, output_size_, move);
+    } else {
+      list->CopyResource(back, output);
+    }
     move(output, COPY, READ);
     // The scene is sampled before sharpening; its actual delivered pixel comes
     // from the swap chain. All samples retire with the existing source slot.
@@ -510,6 +532,8 @@ class EmbeddedFsr2 {
     };
     pixel(accumulated, READ, 0, 16, 16, RGBA);
     pixel(back, D3D12_RESOURCE_STATE_COPY_DEST, BLOCK, 16, 16, output_format_);
+    // The status bar's solid fill is separate from the sharpening and history probes.
+    if (hud_) pixel(back, D3D12_RESOURCE_STATE_COPY_DEST, HUD_OFFSET, width * 13 / 16, height / 8, output_format_);
     pixel(dilated_.Get(), WRITE, 2 * BLOCK, 0, 0, XY);
     if (snorm_ || sample.reset_probe || retain_fields_ || alias_probe_) {
       pixel(dilated_.Get(), WRITE, 3 * BLOCK, box.left + 1, box.top + 1, XY);

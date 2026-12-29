@@ -111,6 +111,10 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
         if ($dx10 -and $DepthSamples -gt 1) { throw 'DX10 scene MRTs and the DSV must all be single-sample.' }
         $options += '--scene-fields'
     }
+    if ($BridgeSource -and $SceneHud) {
+        if (!$EmbeddedFsr2 -or $FixtureApi -ne 'dx12') { throw 'SceneHud uses DX12 EmbeddedFsr2.' }
+        $options += '--scene-hud'
+    }
     if ($SceneCutAt) {
         if ((!$SceneFields -or $FixtureApi -ne 'dx11') -and (!$EmbeddedFsr2 -or $FixtureApi -ne 'dx12')) {
             throw 'SceneCutAt uses DX11 SceneFields or DX12 EmbeddedFsr2.'
@@ -404,9 +408,19 @@ function Get-PipelineSceneName([string]$FixtureApi) {
 # Source submissions only. Discovery, transport and actual consumption require the separate Bridge/Carrier receipts.
 # The shader records an actual prior-history read marker after the scheduled
 # camera cut; direction samples are independent and derive from the DSV SRV.
-function Assert-PipelineFsr2Probes($Events, [int]$CutAt = 0, [string]$DepthDirection = '', [string]$ReceiptProbe) {
+function Assert-PipelineFsr2Probes($Events, [int]$CutAt = 0, [string]$DepthDirection = '', [string]$ReceiptProbe,
+                                   [switch]$SceneHud) {
     $start = $Events[0]
     $end = $Events[-1]
+    if ($SceneHud) {
+        # The source checks a status bar pixel in every composited frame.
+        # This receipt covers the fixture independently of Carrier settings.
+        $sample = @($Events | Where-Object event -ceq 'fsr2_hud_sample')
+        if (!$start.scene_hud -or $sample.Count -ne 1 -or $sample[0].rgba.Count -ne 4 -or
+            !$end.fsr2_hud_frames -or $end.fsr2_hud_frames -ne $end.frames) {
+            throw 'Missing DX12 status bar swap-chain samples.'
+        }
+    }
     if ($ReceiptProbe) {
         $sample = @($Events | Where-Object event -ceq 'fsr2_receipt_sample')
         if ($start.fsr2_receipt_probe -cne $ReceiptProbe.ToLowerInvariant() -or $end.fsr2_receipt_frames -ne $end.frames -or $sample.Count -ne 1) {

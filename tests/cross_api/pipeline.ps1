@@ -38,6 +38,11 @@ param(
     [switch]$SceneFields,
     [ValidateRange(1,1000000)][int]$SceneCutAt,
     [switch]$EmbeddedFsr2,
+    # -Api dx12 -EmbeddedFsr2 -SceneHud adds one offscreen status bar. Omit
+    # -SceneHud on the same fixture for the original copy-only control.
+    # Source pixels are in fsr2_hud_sample. For DEV -Reflex captures, inspect
+    # capture/reflex.json scene_layers for actual handoffs and linked SDK use.
+    [switch]$SceneHud,
     [ValidateSet('Unknown','Forward','Reversed')][string]$Fsr2DepthDirection,
     [ValidateSet('ReadOnly','Disjoint','Overlap')][string]$Fsr2ReceiptProbe,
     [switch]$SceneMotionSnorm,
@@ -391,6 +396,7 @@ try {
     if ($DevDepthDX10) { $request.dev_depth_dx10 = 'cpu' }
     if ($SourceDepthDX11) { $request.source_depth_dx11 = $SourceDepthDX11 }
     if ($EmbeddedFsr2) { $request.embedded_fsr2 = $true }
+    if ($SceneHud) { $request.scene_hud = $true }
     if ($Fsr2ReceiptProbe) { $request.fsr2_receipt_probe = $Fsr2ReceiptProbe.ToLowerInvariant() }
     if ($SceneFields) { $request.scene_fields = Get-PipelineSceneName $sourceApi }
     if ($SceneFields -and $sourceApi -in 'dx10','dx10.1') { $request.scene_motion_format = 'R32G32_FLOAT' }
@@ -459,7 +465,7 @@ try {
             $ResizeAt $ResizeRestoreAt $UseStartupResizeStyle.IsPresent
     }
     if ($EmbeddedFsr2) {
-        Assert-PipelineFsr2Probes $events $SceneCutAt $Fsr2DepthDirection $Fsr2ReceiptProbe
+        Assert-PipelineFsr2Probes $events $SceneCutAt $Fsr2DepthDirection $Fsr2ReceiptProbe -SceneHud:$SceneHud
         $last = $events[-1]
         if (!$started.embedded_fsr2 -or $last.event -ne 'finished' -or !$last.fsr2_frames -or
             $last.fsr2_frames -ne $last.frames -or $last.fsr2_original -ne $last.frames -or $last.fsr2_changed) {

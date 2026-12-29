@@ -177,6 +177,15 @@ try {
     # FSR2 cut and depth direction are independent source fixture options.
     $cutFsr2 = & $inspect -OutputDirectory $directory -Api dx12 -EmbeddedFsr2 -SceneCutAt 5
     if (($cutFsr2.arguments -join ' ') -cne '--scene-cut-at 5') { throw 'Missing embedded FSR2 reset argument.' }
+    $hud = & $inspect -OutputDirectory $directory -Api dx12 -Architecture x86 -EmbeddedFsr2 -SceneHud
+    if (($hud.arguments -join ' ') -cne '--scene-hud') { throw 'Missing opt-in DX12 HUD argument.' }
+    $hudEvents = @(@{event='started';scene_hud=$true},
+                   @{event='fsr2_hud_sample';frame=0;rgba=@(255,191,0,255)},
+                   @{event='finished';frames=8;fsr2_hud_frames=8})
+    Assert-PipelineFsr2Probes $hudEvents -SceneHud
+    $rejected = $false
+    try { Assert-PipelineFsr2Probes @($hudEvents[0],$hudEvents[-1]) -SceneHud } catch { $rejected = $true }
+    if (!$rejected) { throw 'Accepted DX12 HUD without a swap-chain pixel.' }
     foreach ($direction in 'Forward','Reversed') {
         $plan = & $inspect -OutputDirectory $directory -Api dx12 -EmbeddedFsr2 -Fsr2DepthDirection $direction
         if (($plan.arguments -join ' ') -cne "--fsr2-depth-direction $($direction.ToLowerInvariant())") {
@@ -216,7 +225,8 @@ try {
     $rejected = $false
     try { Assert-PipelineFsr2Probes $reset 5 } catch { $rejected = $true }
     if (!$rejected) { throw 'Accepted FSR2 history read on camera cut.' }
-    foreach ($bad in @(@{Api='dx12';SceneCutAt=5}, @{Api='dx12';Fsr2DepthDirection='Forward'})) {
+    foreach ($bad in @(@{Api='dx12';SceneCutAt=5}, @{Api='dx12';Fsr2DepthDirection='Forward'},
+                       @{Api='dx12';SceneHud=$true}, @{Api='dx11';EmbeddedFsr2=$true;SceneHud=$true})) {
         $rejected = $false
         try { & $inspect -OutputDirectory $directory @bad | Out-Null } catch { $rejected = $true }
         if (!$rejected) { throw 'Accepted FSR2 option outside applicable fixture.' }

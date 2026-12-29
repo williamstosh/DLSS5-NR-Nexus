@@ -590,6 +590,8 @@ int RunSource(int argc, wchar_t** argv) {
         Check(!fsr2.enabled, "duplicate embedded FSR2 mode");
         fsr2.enabled = true;
         fsr2.faults = option == L"--fsr2-faults";
+      } else if (option == L"--scene-hud") {
+        fsr2.scene_hud = true;
       } else if (option == L"--fsr2-receipt-probe" && i + 1 < argc) {
         Check(fsr2_receipt.empty(), "duplicate FSR2 receipt probe");
         fsr2_receipt = argv[++i];
@@ -838,6 +840,7 @@ int RunSource(int argc, wchar_t** argv) {
     const bool scheduled = metadata.change != UINT32_MAX || metadata.clear != UINT32_MAX;
     Check((!scheduled && !metadata.disabled) || signal == Signal::HDR10, "metadata requires --signal hdr10");
     const bool embedded_fsr2 = fsr2.enabled;
+    Check(!fsr2.scene_hud || embedded_fsr2, "--scene-hud requires the embedded FSR2 fixture");
     Check(!fsr2.source_switch || (embedded_fsr2 && !frame_limit),
           "--fsr2-source-switch requires timed embedded FSR2");
     Check(fsr2_snorm.empty() || embedded_fsr2, "--fsr2-snorm requires an embedded FSR2 fixture");
@@ -1170,6 +1173,7 @@ int RunSource(int argc, wchar_t** argv) {
       if (resize_restore_at != UINT32_MAX) std::printf(",\"resize_restore_at\":%u", resize_restore_at);
     }
     if (embedded_fsr2) {
+      if (fsr2.scene_hud) std::printf(",\"scene_hud\":true");
       if (fsr2.source_switch) std::printf(",\"fsr2_source_switch\":true");
       std::printf(",\"embedded_fsr2\":true,\"fsr2_faults\":%u,\"fsr2_output_dxgi\":%u", unsigned(fsr2.faults),
                   unsigned(static_cast<Dx12*>(renderer.get())->Description(size).BufferDesc.Format));
@@ -1896,6 +1900,7 @@ int RunSource(int argc, wchar_t** argv) {
         std::printf(",\"fsr2_depth_frames\":%u", fsr2_counts.depth_frames);
       }
       if (fsr2.cut_probe) std::printf(",\"fsr2_cut_probe_frames\":%u", fsr2_counts.cut_probe_frames);
+      if (fsr2.scene_hud) std::printf(",\"fsr2_hud_frames\":%u", fsr2_counts.hud_frames);
       if (!fsr2_receipt.empty()) {
         std::printf(",\"fsr2_receipt_frames\":%u,\"fsr2_read_only_frames\":%u,\"fsr2_alias_frames\":%u",
                     fsr2_counts.receipt_frames, fsr2_counts.read_only_frames, fsr2_counts.alias_frames);
