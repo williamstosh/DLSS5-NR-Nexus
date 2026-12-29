@@ -86,6 +86,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         .action = "overview-community-open", .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1080.f, .font = 20.f});
     scenarios.push_back({.id = "overview-community-open-zh", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
         .action = "overview-community-open", .theme = ui::ThemeId::NEON_VIOLET, .language = 14, .width = 450.f, .font = 20.f});
+    scenarios.push_back({.id = "overview-community-known-zh", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+        .action = "overview-community-known", .theme = ui::ThemeId::NEON_VIOLET, .language = 14, .width = 450.f, .font = 20.f});
     for (const bool middle : {true, false}) {
       scenarios.push_back({.id = middle ? "tab-motion-mid" : "tab-motion-end", .action = "tab-motion",
           .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1280.f, .font = 20.f});
@@ -2519,6 +2521,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       interaction = "first-run guide, actual dismissal and reopened guide; shared completion and settings preserved";
     }
     if (scenario.action.starts_with("overview-community")) {
+      const bool known = scenario.action == "overview-community-known";
+      const auto* previous = report_db::view_provider.load();
+      if (known) {
+        static const report_db::ViewProvider provider{
+            .export_rules = [] { return Json::array(); },
+            .share = [] {
+              static const auto view = std::make_shared<const report_db::View>(report_db::View{
+                  .game_id = "sample-game", .api = "dx11", .route = "native",
+                  .game_name_en = "Synthetic game", .game_name_zh = "示例游戏"});
+              return view;
+            }};
+        report_db::view_provider = &provider;
+      }
       frame(); frame();
       check(runtime::issue_report::step.load() == report_ui::Step::kClosed
                 && !runtime::issue_report::worker_active.load(),
@@ -2526,7 +2541,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto link = find("overview_community");
       check(link.rect.Max.x <= link.window->InnerClipRect.Max.x + 1.f,
             "the Overview contribution link fits the current host width");
-      if (scenario.action == "overview-community-open") {
+      if (scenario.action == "overview-community-open" || known) {
         click(link);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (runtime::issue_report::worker_active.load() && std::chrono::steady_clock::now() < deadline) {
@@ -2538,14 +2553,28 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && runtime::issue_report::step.load() == report_ui::Step::kCompatibility
                   && !runtime::issue_report::worker_active.load() && !report_ui::editor.saved,
               "one actual Overview click opens the existing editable contribution flow without saving or submitting");
-        const auto game = find("##compatibility_game");
-        check(game.id != 0 && find("##compatibility_notes").id != 0
-                  && game.window->InnerClipRect.Contains(game.rect.GetCenter()),
-              "the same report editor shows its first editable field immediately after the Overview link");
-        restore_floating_fixture = [] {
+        const auto contribution = find("community_preview");
+        const auto notes = find("##compatibility_notes");
+        check(contribution.rect.Min.y < notes.rect.Min.y && contribution.window->InnerClipRect.Contains(contribution.rect.GetCenter()),
+              "the actual contribution preview action is at the top and visible");
+        if (known) {
+          check(!contribution.disabled && report_ui::editor.identified_game_id == "sample-game"
+                    && report_ui::editor.game_name_zh == "示例游戏"
+                    && std::ranges::any_of(rendered_text, [](const auto& item) { return item.text == "示例游戏"; }),
+                "a known game gets its actual localized name and enabled contribution action");
+          check(std::ranges::none_of(items, [](const auto& entry) {
+            return entry.second.label.find("compatibility_game") != std::string::npos;
+          }), "a correctly identified game is not asked to enter its ID");
+        } else {
+          const auto game = find("##compatibility_game");
+          check(game.id != 0 && contribution.disabled && game.window->InnerClipRect.Contains(game.rect.GetCenter()),
+                "the unknown game stays editable, with preview correctly disabled until a valid ID is provided");
+        }
+        restore_floating_fixture = [previous] {
           runtime::issue_report::step = report_ui::Step::kClosed;
           report_ui::editor = {};
           runtime::ui_open_community_report = false;
+          report_db::view_provider = previous;
         };
         interaction = "explicit Overview link opens the same compatibility editor; no upload or export";
       } else {
