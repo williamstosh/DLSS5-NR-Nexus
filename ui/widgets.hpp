@@ -1150,10 +1150,18 @@ inline bool SectionHeader(const char* english, const char* hint, const char* res
   if (shown_title != title) {
     ItemTooltip("%s", title);
   }
+  // Continue the title's slanted accent in the existing leading padding,
+  // leaving the native disclosure arrow, title and focus rectangle intact.
   const ImVec2 lo = ImGui::GetItemRectMin();
-  if (open) {
-    ImGui::GetWindowDrawList()->AddRectFilled(lo, ImVec2(lo.x + 2.f, ImGui::GetItemRectMax().y), ToU32(CurrentTheme().accent));
-  }
+  const float mark_width = (std::min)(pad * .72f, font * .5f);
+  const float top = lo.y + kPadY + font * .13f;
+  const float bottom = lo.y + kPadY + font * .87f;
+  const float x = lo.x + (std::max)(1.f, pad * .10f);
+  const float stroke = (std::max)(1.f, mark_width * .34f);
+  ImGui::GetWindowDrawList()->AddQuadFilled(
+      ImVec2(x, bottom), ImVec2(x + stroke, bottom),
+      ImVec2(x + mark_width, top), ImVec2(x + mark_width - stroke, top),
+      ToU32(CurrentTheme().accent));
   float hint_end = right;
   *reset = false;
   if (modified && reset_label != nullptr) {

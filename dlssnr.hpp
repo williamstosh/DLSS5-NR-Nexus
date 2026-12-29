@@ -46233,8 +46233,11 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
     menu_host.transfer = false;
     if (!restore_scroll && !jump_to_diagnostics) ui::controller::Scroll();
     bool reset = false;
+    if (ui_menu_page != static_cast<int>(PanelPage::DIAGNOSTICS)) {
+      ui::SectionCaption(ui::menu_navigation::kPageNames[
+          ui::menu_navigation::PagePosition(static_cast<PanelPage>(ui_menu_page))], nullptr, false, true);
+    }
     if (ui_menu_page == static_cast<int>(PanelPage::OVERVIEW)) {
-      ui::SectionCaption("Overview", nullptr, false, true);
       const auto binding = monitor_hotkey.load();
       const auto shortcut = (!MonitorKeyConflict(binding) ? VirtualKeyName(binding) : std::string{});
       const float available = ImGui::GetContentRegionAvail().x;
@@ -46325,7 +46328,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       if (reset) ResetSettings({kNrFixesSettings});
     } else if (ui_menu_page == static_cast<int>(PanelPage::DIAGNOSTICS)) {
       if (ui::SectionCaption(ui::text::kDiagnostics, ui::text::kResetDiagnostics,
-                             AnyModified({kDiagnosticsSettings}))) {
+                             AnyModified({kDiagnosticsSettings}), true)) {
         ResetSettings({kDiagnosticsSettings});
       }
       if (ui::TreeNode("fg_input_protocol", ui::Tr("FG input (advanced)"), ImGuiTreeNodeFlags_CollapsingHeader)) {
