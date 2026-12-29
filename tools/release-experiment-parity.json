@@ -123,6 +123,7 @@
         ["temporal_window.hpp", "ResolveStandaloneFsrHudless("],
         ["temporal/fg_dx12.hpp", ".HUDLessColor = fg_dx12::Resource(use_hudless ? clean : nullptr,"],
         ["temporal/standalone_dlss_mfg.hpp", "sdk::RecordHudlessColor("],
+        ["temporal/standalone_xefg_dx12.hpp", "RecordHudlessColor(device_.Get(), ingress_queue_.Get(), &ingress_hudless_pass_,"],
         ["temporal/standalone_xefg_dx12.hpp", "if (interpolate && frame.hudless.texture && frame.hudless.color_transform)"],
         ["present_path.hpp", "scene_layers::Current(stream.discovered_layers,"]
       ],
@@ -213,7 +214,7 @@
       "intent": [],
       "commands": [],
       "producer": "DX11 draw, dispatch, target, copy and clear events provide resource identities and the graph of the application frame.",
-      "consumer": "Graph selection evaluates compute and pixel effects against the displayed frame. Stable history feedback can distinguish a single producer from passes borrowing its output. The motion audit compares candidate readings using luminance history before decoding UV displacement and coverage.",
+      "consumer": "Graph selection evaluates compute and pixel effects against the displayed frame. Stable history feedback can distinguish a single producer from passes borrowing its output. The shared motion audit revalidates the game's saved screen-relative reading against current luminance pairs before decoding UV displacement and coverage. DX11 camera sampling narrows mapped buffer copies to proven owners and resumes discovery after loss.",
       "success": "The GPU delivers motion and its validity mask together. A moving object can establish an encoding against the game camera even when most pixels carry no vector. Only a completely empty field loses motion after counting. Depth is independent.",
       "refusal": "An unresolved encoding stays in learning. A missing CPU phase does not invalidate GPU-dejittered motion or the independent depth field.",
       "fallback": "Leave unknown fields unavailable. Preserve sparse coverage and restore the application's context.",
@@ -245,6 +246,17 @@
         ["temporal_window.hpp", "if (discover) motion_family = engine.VerifiedFamily();"],
         ["temporal/scene_motion_profile.hpp", "motion_policy::UsualReading(family, format, usual)"],
         ["temporal/scene_motion_profile.hpp", "const auto state = audit.Add(pair, moved);"],
+        ["temporal/scene_motion_profile.hpp", "LearnedReading(current_.format, screen_layout_, count, readings)"],
+        ["temporal/scene_motion_profile.hpp", "KeepLearnedReading(current_.format, screen_layout_, reading_);"],
+        ["temporal/scene_motion_reading.hpp", "DescribeHypothesis(screen, reading, sizeof(reading))"],
+        ["temporal/scene_motion_config.hpp", "configuration::Set(nullptr, SECTION, KEY, static_cast<const char*>(value.text));"],
+        ["addon.cpp", "nr::scene_feed::motion_config.Load();"],
+        ["bridge/carrier.cpp", "feed::exchange_motion_reading = std::bit_cast<feed::ExchangeMotionReading>"],
+        ["sr/runtime_dx12.hpp", ".pass = offer.shape, .local_pass = pass,"],
+        ["bridge/scene_camera_vs.hpp", "if (owners.Alone()) return owners.Has(id);"],
+        ["bridge/scene_camera_look11.hpp", "if (!schedule_.Wants(run))"],
+        ["bridge/depth_source_dx11.hpp", "if (looks_) looks_->Seal();"],
+        ["temporal/scene_depth_dx11.hpp", "if (vertex) vertex->looks.Seal();"],
         ["shaders/scene_audit_motion.cs_5_0.hlsl", "MeasureCamera(id.xy);"],
         ["temporal/scene_family_dx11.hpp", "motion_policy::NeverVelocity(family, motion.format)"],
         ["temporal/scene_audit_dx11.hpp", "profile.Decode(trial.readings[best], motion_width, motion_height)"],
@@ -298,8 +310,11 @@
         {
           "suite": "scene-camera-dx11", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS scene-camera-dx11 dev={dev}$",
-          "scenarios": ["camera"],
-          "expect": {"camera": "^PASS DX11 temporal pass camera, jitter phase, history and conflicting views \\(CPU\\)$"}
+          "scenarios": ["camera", "motion-restart"],
+          "expect": {
+            "camera": "^PASS DX11 temporal pass camera, jitter phase, history and conflicting views \\(CPU\\)$",
+            "motion-restart": "^PASS Scene Feed screen reading restart and current image revalidation \\(CPU\\)$"
+          }
         },
         {
           "suite": "scene-graph-dx11", "name": "test", "log": "test", "existingTrace": true,
