@@ -329,7 +329,7 @@ class MotionAuditRing12 {
   }
 
   void SetReadingLayout(scene_feed::ReadingLayout layout) noexcept {
-    if (reading_layout_.route != layout.route || reading_layout_.pass != layout.pass
+    if (reading_layout_.route != layout.route || reading_layout_.pass != layout.pass || reading_layout_.local_pass != layout.local_pass
         || reading_layout_.upside_down != layout.upside_down) Discontinuity();
     reading_layout_ = layout;
   }

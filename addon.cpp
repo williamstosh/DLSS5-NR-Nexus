@@ -24,11 +24,19 @@
 #include "bridge/host_shutdown.hpp"
 #include "lastgasp.hpp"
 #include "output_framerate.hpp"
+#include "temporal/scene_motion_config.hpp"
 
 namespace {
 namespace nr = renodx::addons::dlss5;
 
 bool addon_registered = false;
+
+void WINAPI ExchangeReading(uint32_t size, nr::scene_feed::MotionReading* read,
+                            const nr::scene_feed::MotionReading* proven) noexcept {
+  if (size == sizeof(*read) && !nr::internal::shutting_down.load(std::memory_order_acquire)) {
+    nr::scene_feed::motion_config.Exchange(read, proven);
+  }
+}
 
 void ObserveOutputInit(reshade::api::swapchain* swapchain, bool resize) {
   if (swapchain == nullptr) return;
@@ -90,6 +98,8 @@ bool RegisterAddon(HMODULE module, HMODULE reshade_module = nullptr) {
     reshade::unregister_addon(module, reshade_module);
     return false;
   }
+  nr::scene_feed::motion_config.Load();
+  nr::scene_feed::exchange_motion_reading = ExchangeReading;
   reshade::register_event<reshade::addon_event::init_swapchain>(ObserveOutputInit);
   reshade::register_event<reshade::addon_event::present>(ObserveOutputPresent);
   reshade::register_event<reshade::addon_event::destroy_swapchain>(ObserveOutputDestroy);
@@ -105,6 +115,12 @@ bool RegisterAddon(HMODULE module, HMODULE reshade_module = nullptr) {
 
 extern "C" __declspec(dllexport) constexpr const char* NAME = NR_NEXUS_ADDON_NAME;
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = NR_NEXUS_DESCRIPTION;
+
+extern "C" __declspec(dllexport) void WINAPI NexusCarrierMotionReadingV1(
+    uint32_t size, nr::scene_feed::MotionReading* read, const nr::scene_feed::MotionReading* proven) noexcept {
+  if (nr::bridge::IsCarrierProcess()) ExchangeReading(size, read, proven);
+}
+static_assert(std::is_same_v<decltype(&NexusCarrierMotionReadingV1), nr::scene_feed::ExchangeMotionReading>);
 
 extern "C" __declspec(dllexport) BOOL WINAPI NexusQueryCarrierOutputV1(
     uint32_t size, uint32_t width, uint32_t height, nr::bridge::OutputRequest* output) noexcept {

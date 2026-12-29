@@ -393,7 +393,14 @@ int Run(Session* session, SceneSlot* extension) {
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(addon), &retained_addon)) {
     return fail(Status::HOST_MISSING, HRESULT_FROM_WIN32(GetLastError()));
   }
-  std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> addon_hold(retained_addon, &FreeLibrary);
+  namespace feed = renodx::addons::dlss5::scene_feed;
+  const auto release_addon = [](HMODULE module) noexcept {
+    feed::exchange_motion_reading = nullptr;
+    FreeLibrary(module);
+  };
+  std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(release_addon)> addon_hold(retained_addon, release_addon);
+  feed::exchange_motion_reading = std::bit_cast<feed::ExchangeMotionReading>(
+      GetProcAddress(addon_hold.get(), "NexusCarrierMotionReadingV1"));
   const auto query_output = std::bit_cast<QueryOutput>(GetProcAddress(addon_hold.get(), "NexusQueryCarrierOutputV1"));
   const auto query_limit = std::bit_cast<QueryQueueLimit>(GetProcAddress(addon_hold.get(), "NexusQueryCarrierQueueLimitV1"));
   const auto update_limit = [&]() {

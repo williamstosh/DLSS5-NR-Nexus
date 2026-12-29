@@ -423,9 +423,20 @@ class MotionAudit {
     const UINT motion_width = displayed ? live->motion.active.width : shared_size ? graph.width : motion.width;
     const UINT motion_height = displayed ? live->motion.active.height : shared_size ? graph.height : motion.height;
     const auto* z = (graph.depth < pass.input_count ? &pass.inputs[graph.depth] : nullptr);
+    const bool use_attachment = !z && attachment && attachment->plane;
+    policy::SceneRegion z_region;
+    DXGI_FORMAT z_format = DXGI_FORMAT_UNKNOWN;
+    if (use_attachment) {
+      z_region = attachment->active;
+      z_format = policy::DepthReadFormat(attachment->format);
+    } else if (z) {
+      z_region = displayed ? live->depth.active : policy::SceneRegion{graph.width, graph.height};
+      z_format = z->format;
+    }
     const ReadingLayout layout{.route = ReadingLayout::Route::DX11, .pass = graph.layout,
-        .depth = z ? z->format : DXGI_FORMAT_UNKNOWN,
-        .same_grid = z && z->width == motion.width && z->height == motion.height};
+        .depth = z_format, .same_grid = z_region.width && z_region.width == motion_width && z_region.height == motion_height,
+        .offset = z_region.x || z_region.y || (displayed && (live->motion.active.x || live->motion.active.y)),
+        .upside_down = unity && unity->turned};
     want_motion = want_motion && profile.valid;
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
@@ -433,7 +444,7 @@ class MotionAudit {
                       .width = graph.width, .height = graph.height,
                       .output_width = pass.frame.width, .output_height = pass.frame.height,
                       .color_format = color.format, .compute = pass.compute,
-                      .family = pass.frame.family, .valid_motion = profile.valid, .turned = unity && unity->turned};
+                      .family = pass.frame.family, .valid_motion = profile.valid, .turned = layout.upside_down};
     if (device == device_ && route == route_ && pass.frame.sequence <= sequence_) return invalidate();
     if (device != device_ || route != route_ || pass.frame.sequence != sequence_ + 1) {
       const auto prior = candidates_.suggestion;
@@ -620,7 +631,6 @@ class MotionAudit {
     // A saved DSV has its own viewport. Use it in this decode when
     // the shader only reads motion. Independent D still has its normal
     // Present reader, including the MSAA decoder and VS camera history.
-    const bool use_attachment = !z && attachment && attachment->plane;
     auto& camera_rows = camera.clip_to_previous;
     // Compare game motion against the same camera used to fill holes.
     // A game can write just moving objects. The sparse proof precedes
@@ -703,18 +713,10 @@ class MotionAudit {
     }
     if (use_depth || movers) {
       if (movers || (fill && publish)) std::memcpy(cb.game_camera, camera_rows.data(), sizeof(camera_rows));
-      cb.sizes[2] = use_attachment ? attachment->active.width : graph.width;
-      cb.sizes[3] = use_attachment ? attachment->active.height : graph.height;
-      if (use_attachment) {
-        cb.origins[0] = attachment->active.x;
-        cb.origins[1] = attachment->active.y;
-      }
-      if (displayed && !use_attachment) {
-        cb.sizes[2] = live->depth.active.width;
-        cb.sizes[3] = live->depth.active.height;
-        cb.origins[0] = live->depth.active.x;
-        cb.origins[1] = live->depth.active.y;
-      }
+      cb.sizes[2] = z_region.width;
+      cb.sizes[3] = z_region.height;
+      cb.origins[0] = z_region.x;
+      cb.origins[1] = z_region.y;
       cb.flips[0] = flip.flipped;
       cb.flips[2] = orient;
       cb.flips[3] = scene_depth::RawInverted(reversed);

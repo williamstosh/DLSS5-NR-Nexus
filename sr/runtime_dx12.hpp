@@ -279,7 +279,8 @@ struct TaaMotion12 {
     state.MarkInjectionCommandsRecorded();
     const nexus::InjectedCommandScope inside;
     if (learn) nexus::GuardHook([&] { constants.Record(device.Get(), list, slot.constants, offer); });
-    audit.SetReadingLayout({.route = scene_feed::ReadingLayout::Route::TAA_DX12, .pass = pass,
+    audit.SetReadingLayout({.route = scene_feed::ReadingLayout::Route::TAA_DX12,
+        .pass = offer.shape, .local_pass = pass,
         .depth = offer.depth.format,
         .same_grid = offer.depth.width == offer.motion.width && offer.depth.height == offer.motion.height,
         .offset = view.x || view.y});

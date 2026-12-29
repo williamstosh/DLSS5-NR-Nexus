@@ -1,4 +1,6 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+// CheckMotionRestart adapts TestAuditHint from MFG Unlocker.
+// Copyright (c) 2026 Michael Robles. See third_party/mfg-unlocker/LICENSE.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -298,6 +300,94 @@ void CheckLearnedMotion() {
   Check(!audit.Hinted(), "watch loss retires the obsolete suggestion");
 }
 
+using SavedReading = renodx::addons::dlss5::scene_feed::MotionReading;
+SavedReading persisted;
+uint32_t writes = 0;
+
+void WINAPI Exchange(uint32_t bytes, SavedReading* read, const SavedReading* keep) noexcept {
+  if (bytes != sizeof(persisted)) return;
+  if (read) *read = persisted;
+  if (keep && *keep != persisted) {
+    persisted = *keep;
+    ++writes;
+  }
+}
+
+void CheckMotionRestart() {
+  namespace feed = renodx::addons::dlss5::scene_feed;
+  namespace policy = ::scene_feed::live_policy;
+  using Route = feed::ReadingLayout::Route;
+  constexpr auto format = DXGI_FORMAT_R16G16_FLOAT;
+  const feed::MotionProfile profile{MotionFamily::eNone, true};
+  feed::exchange_motion_reading = Exchange;
+  policy::Hypothesis set[policy::kMaxHypotheses]{};
+  const auto count = profile.Build(format, set);
+  // Upstream TestAuditHint: a unique, consistently cheaper current
+  // reading can revalidate early. A different winner takes the full audit.
+  const auto prove = [&](auto& memory, auto& audit, uint32_t winner, uint32_t pairs) {
+    policy::AuditPair pair{.samples = 4000, .still = 40000};
+    std::fill_n(pair.warped, count, pair.still);
+    pair.warped[winner] = 12000;
+    for (uint32_t i = 0; i < pairs; ++i) {
+      Check(audit.State() == policy::AuditState::eLearning, "cache must not skip current image pairs");
+      memory.Add(audit, pair, count, set, std::nullopt);
+    }
+    Check(audit.FlipKnown() && audit.Best() == winner, "expected confirmed reading");
+  };
+  for (auto route : {Route::DX11, Route::DX12, Route::TAA_DX12, Route::VULKAN, Route::CARRIER}) {
+    const auto view = route == Route::CARRIER ? DXGI_FORMAT_R16G16B16A16_FLOAT : format;
+    feed::ReadingLayout layout{.route = route, .pass = 18, .depth = DXGI_FORMAT_R32_FLOAT, .same_grid = true};
+    if (route == Route::TAA_DX12) layout.local_pass = 0x101;
+    policy::Audit audit;
+    feed::LearnedMotion cold;
+    cold.Start(profile, audit, format, count, set, layout, view);
+    Check(!audit.Hinted(), "another API has its own reading layout");
+    const auto before = writes;
+    prove(cold, audit, 3, policy::kMinAuditPairs);
+    const auto expected = persisted;
+    Check(writes == before + 1 && std::string_view(expected.text).find("@screen2/") != std::string_view::npos,
+          "save one screen-relative decoding");
+    feed::LearnedMotion warm;
+    if (route == Route::TAA_DX12) layout.local_pass = 0x202;
+    layout.upside_down = true;
+    warm.Start(profile, audit, format, count, set, layout, view);
+    const auto index = feed::TurnedReading(3, count, set, true);
+    Check(index != 3 && audit.Hinted() && audit.Measured() == index && !audit.Pairs() && !audit.FlipKnown(),
+          "new stream uses a turned hint without inheriting proof or a process address");
+    prove(warm, audit, index, policy::kHintPairs);
+    Check(persisted == expected && writes == before + 1, "same reading is not rewritten upside down");
+    feed::LearnedMotion changed;
+    layout.upside_down = false;
+    layout.offset = true;
+    changed.Start(profile, audit, format, count, set, layout, view);
+    Check(!audit.Hinted(), "a changed active origin needs fresh learning");
+    layout.offset = false;
+    changed.Start(profile, audit, format, count, set, layout, DXGI_FORMAT_R32G32_FLOAT);
+    Check(!audit.Hinted(), "not the same velocity view");
+    changed.Start(profile, audit, format, count, set, layout, view);
+    Check(audit.Measured() == 3, "original signed reading restored");
+    prove(changed, audit, 4, policy::kMinAuditPairs);
+    Check(persisted != expected && writes == before + 2, "a stale reading yields to current picture evidence");
+    audit.Carry(count, set, 3, true, true);
+    changed.Keep(audit, count, set);
+    audit.Carry(count, set, 3, false);
+    changed.Keep(audit, count, set);
+    set[0].declared = true;
+    changed.Start(profile, audit, format, count, set, layout, view);
+    Check(!audit.Hinted(), "declared input remains independent of saved readings");
+    audit.Carry(count, set, 0, true);
+    changed.Keep(audit, count, set);
+    set[0].declared = false;
+    Check(writes == before + 2, "no writes for movers, unresolved orientation or SDK declarations");
+  }
+  for (const auto* old : {"10:plain/uv/x+/y+", "10:plain/uv/x+/y+@screen", "10:unknown@screen2/1", "invalid"}) {
+    std::snprintf(persisted.text, sizeof(persisted.text), "%s", old);
+    Check(feed::LearnedReading(format, 1, count, set) == -1, "unusable cache leaves the normal learner in control");
+  }
+  feed::exchange_motion_reading = nullptr;
+  std::cout << "PASS Scene Feed screen reading restart and current image revalidation (CPU)\n";
+}
+
 void CheckFamilyProfiles() {
   namespace policy = ::scene_feed::live_policy;
   namespace motion = ::scene_feed::engine_motion;
@@ -530,6 +620,7 @@ int main() {
   try {
     CheckFamilyProfiles();
     CheckLearnedMotion();
+    CheckMotionRestart();
     CheckRespawn();
     CheckEnginePhase();
     CheckUnrealView();

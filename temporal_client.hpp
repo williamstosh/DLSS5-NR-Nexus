@@ -1642,7 +1642,8 @@ struct GuideSubmission {
       const auto width = audit_motion ? raw.width : inputs.depth.width;
       const auto height = audit_motion ? raw.height : inputs.depth.height;
       audit->SetReadingLayout({.depth = depth_view.Format,
-          .same_grid = inputs.depth.width == width && inputs.depth.height == height});
+          .same_grid = inputs.depth.width == width && inputs.depth.height == height,
+          .offset = inputs.depth.x || inputs.depth.y});
       // A cropped Present color does not move either attachment's origin.
       audit->SetSourceView(DXGI_FORMAT_UNKNOWN, frame.visible_x, frame.visible_y,
                            frame.visible_width, frame.visible_height, false);

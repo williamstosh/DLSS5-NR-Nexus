@@ -14,6 +14,8 @@
 #include "../bridge/scene_feedback.hpp"
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/engine_motion.h"
+#include "dev_xefg_stage_timing.hpp"
+#include "scene_motion_reading.hpp"
 
 namespace renodx::addons::dlss5::scene_feed {
 
@@ -26,10 +28,17 @@ struct ReadingLayout {
   enum class Route : uint32_t { DX12 = 1, CARRIER, DX11, VULKAN, TAA_DX12 };
   Route route = Route::DX12;
   uint64_t pass = 0;
+  // A live PSO can distinguish two recordings, but its address changes on
+  // restart. The stored layout uses just the upstream graph shape.
+  uint64_t local_pass = 0;
   DXGI_FORMAT depth = DXGI_FORMAT_UNKNOWN;
   bool same_grid = false, offset = false, upside_down = false;
 
   uint64_t Signature() const noexcept {
+    return family_policy::ReadingSignature(static_cast<uint32_t>(route), local_pass ? local_pass : pass, depth, same_grid, offset);
+  }
+
+  uint64_t ScreenSignature() const noexcept {
     return family_policy::ReadingSignature(static_cast<uint32_t>(route), pass, depth, same_grid, offset);
   }
 };
@@ -109,18 +118,59 @@ class LearnedMotion {
   };
   Key current_, saved_;
   family_policy::Hypothesis reading_;
+  uint64_t screen_layout_ = 0;
   bool upside_down_ = false;
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t started_ = 0;
+  uint32_t expected_ = UINT32_MAX;
+  const char* origin_ = "none";
+
+  void Report(const char* event, const family_policy::Audit& audit) const noexcept {
+    namespace timing = temporal_backend::xefg_stage_timing;
+    if (!timing::Enabled()) return;
+    TraceLoggingWrite(timing::Provider(), "SceneMotionReading", TraceLoggingLevel(5),
+        TraceLoggingString(event, "Event"), TraceLoggingString(origin_, "Hint"),
+        TraceLoggingUInt64(started_, "StartQpc"), TraceLoggingUInt64(timing::Qpc(), "ObservedQpc"),
+        TraceLoggingUInt64(screen_layout_, "Layout"), TraceLoggingUInt32(current_.format, "Format"),
+        TraceLoggingBool(upside_down_, "Turned"), TraceLoggingUInt32(expected_, "Expected"),
+        TraceLoggingUInt32(audit.Best(), "Best"), TraceLoggingUInt32(audit.Pairs(), "Pairs"),
+        TraceLoggingUInt32(audit.Skipped(), "Skipped"), TraceLoggingBool(audit.FlipKnown(), "FlipKnown"),
+        TraceLoggingBool(audit.ByMovers(), "ByMovers"));
+  }
+#endif
 
  public:
   void Start(const MotionProfile& profile, family_policy::Audit& audit, DXGI_FORMAT format, uint32_t count,
              const family_policy::Hypothesis* readings, const ReadingLayout& layout,
              DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN) noexcept {
     current_ = {layout.Signature(), view == DXGI_FORMAT_UNKNOWN ? format : view, profile.family};
+    screen_layout_ = layout.ScreenSignature();
     upside_down_ = layout.upside_down;
     profile.Start(audit, format, count, readings, upside_down_);
-    if (current_ != saved_ || !count || readings[0].declared) return;
-    const auto index = motion_policy::IndexOf(readings, count, reading_);
-    if (index < count) audit.Hint(TurnedReading(index, count, readings, upside_down_));
+    if (!count || readings[0].declared) return;
+    const auto local = current_ == saved_ ? motion_policy::IndexOf(readings, count, reading_) : count;
+    const int learned = local < count ? -1 : LearnedReading(current_.format, screen_layout_, count, readings);
+    if (local < count || learned >= 0) {
+      const auto screen = local < count ? local : static_cast<uint32_t>(learned);
+      audit.Hint(TurnedReading(screen, count, readings, upside_down_));
+    }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    started_ = temporal_backend::xefg_stage_timing::Qpc();
+    expected_ = audit.Measured();
+    origin_ = local < count ? "stream" : learned >= 0 ? "config" : audit.Hinted() ? "engine" : "none";
+    Report("start", audit);
+#endif
+  }
+
+  void Keep(const family_policy::Audit& audit, uint32_t count, const family_policy::Hypothesis* readings) noexcept {
+    if (!audit.FlipKnown() || audit.ByMovers() || audit.Best() >= count || readings[audit.Best()].declared) return;
+    saved_ = current_;
+    reading_ = readings[TurnedReading(audit.Best(), count, readings, upside_down_)];
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Report("proven", audit);
+#endif
+    KeepLearnedReading(current_.format, screen_layout_, reading_);
   }
 
   void Add(family_policy::Audit& audit, const family_policy::AuditPair& pair, uint32_t count,
@@ -132,14 +182,13 @@ class LearnedMotion {
     const bool moved = camera_pixels && *camera_pixels >= family_policy::kCameraMovedPixels;
     const auto state = audit.Add(pair, moved);
     if (state == family_policy::AuditState::eRejected || (known && !audit.FlipKnown())) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      Report("lost", audit);
+#endif
       if (current_ == saved_) saved_ = {};
       return;
     }
-    if (!audit.FlipKnown() || audit.ByMovers() || (known && before == audit.Best())
-        || audit.Best() >= count || readings[audit.Best()].declared) return;
-    const auto best = TurnedReading(audit.Best(), count, readings, upside_down_);
-    saved_ = current_;
-    reading_ = readings[best];
+    if (audit.FlipKnown() && (!known || before != audit.Best())) Keep(audit, count, readings);
   }
 };
 
@@ -249,7 +298,10 @@ class MotionAudits {
       profile.Hint(&item.audit, format, item.count, item.readings, layout.upside_down);
     }
     // Promotion takes effect on the frame that actually binds the winner.
-    resources_.Take(key, width, height, format, image.layout, sequence, item.audit);
+    if (resources_.Take(key, width, height, format, image.layout, sequence, item.audit)) {
+      item.learned.Keep(item.audit, item.count, item.readings);
+      if (item.audit.FlipKnown() && !item.audit.ByMovers()) suggestion = item.learned;
+    }
     item.last = sequence;
     return item;
   }
