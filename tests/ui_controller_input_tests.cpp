@@ -21,6 +21,7 @@ using TransactionFn = BOOL (*)();
 using ShutdownFn = int (*)();
 using DevFn = int (*)();
 using NativeNavFn = void (*)(int, uint32_t);
+using HandoffFn = void (*)(DWORD, uint32_t, uint32_t);
 int checks = 0;
 void Check(bool pass, const char* what) {
   std::printf("%s %s\n", pass ? "PASS" : "FAIL", what);
@@ -57,7 +58,8 @@ int main() {
     auto begin_transaction = reinterpret_cast<TransactionFn>(GetProcAddress(addon, "FixtureTransactionBegin"));
     auto abort_transaction = reinterpret_cast<TransactionFn>(GetProcAddress(addon, "FixtureTransactionAbort"));
     auto native_nav = reinterpret_cast<NativeNavFn>(GetProcAddress(addon, "FixtureNativeNavigation"));
-    Check(state && stateex && key && host && init && read && capture && shutdown && capture_at && begin_transaction && abort_transaction && native_nav, "all production adapter and test caller entry points resolved");
+    auto handoff = reinterpret_cast<HandoffFn>(GetProcAddress(addon, "FixtureHandoff"));
+    Check(state && stateex && key && host && init && read && capture && shutdown && capture_at && begin_transaction && abort_transaction && native_nav && handoff, "all production adapter and test caller entry points resolved");
     Check(init(addon, hardware), "mock API substituted only for hardware reader");
     XINPUT_STATE original{}, from_game{}, from_ordinal{}, from_addon{}, from_host{}, other{};
     XINPUT_KEYSTROKE stroke{};
@@ -116,7 +118,30 @@ int main() {
     Check(host(0, &from_host) && from_host.Gamepad.wButtons == 0 && from_host.dwPacketNumber == 102, "host native input consumes the Nexus-level Back button without disconnecting");
     native_nav(-1, 0);
     Check(host(0, &from_host) && from_host.Gamepad.wButtons == XINPUT_GAMEPAD_A, "host slot zero restored when native navigation released");
+    // The closing press stays consumed, but unrelated gameplay inputs
+    // immediately return after the menu releases Capture.
+    handoff(1, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_B);
     Check(!capture(-1), "second close releases");
+    Check(state(1, &other) == ERROR_SUCCESS && other.Gamepad.wButtons == 0
+              && other.Gamepad.sThumbLX == 22000 && other.Gamepad.bLeftTrigger == 180,
+        "held close B is consumed while game axes and triggers return immediately");
+    Check(key(1, 0, &stroke) == ERROR_EMPTY && stroke.VirtualKey == 0, "closing B keystroke does not reach game");
+    Check(read(1, &from_addon) && from_addon.Gamepad.wButtons == XINPUT_GAMEPAD_B, "raw sample still sees held B");
+    Check(state(0, &from_game) == ERROR_SUCCESS && from_game.Gamepad.wButtons == XINPUT_GAMEPAD_A,
+        "other controller is unaffected by the closing press");
+    handoff(1, 0, 0);
+    Check(state(1, &other) == ERROR_SUCCESS && other.Gamepad.wButtons == XINPUT_GAMEPAD_B, "a fresh B after physical release reaches game");
+    Check(key(1, 0, &stroke) == ERROR_SUCCESS && stroke.VirtualKey == VK_PAD_B, "released closing latch no longer filters new B");
+    // An actual native A activation happens before the next physical sample.
+    // Its held press must not activate a second item on the new host.
+    handoff(0, 0, XINPUT_GAMEPAD_A);
+    native_nav(0, 0);
+    Check(host(0, &from_host) && from_host.Gamepad.wButtons == 0, "native A consumed during owner transfer before the next sample");
+    handoff(0, XINPUT_GAMEPAD_A, 0);
+    Check(host(0, &from_host) && from_host.Gamepad.wButtons == 0, "held A remains consumed across the next host frame");
+    handoff(0, 0, 0);
+    Check(host(0, &from_host) && from_host.Gamepad.wButtons == XINPUT_GAMEPAD_A, "fresh A reaches native host after release");
+    native_nav(-1, 0);
     Check(shutdown() == 0, "production Shutdown detached all installed detours");
     Check(std::memcmp(state_head.data(), reinterpret_cast<void*>(state), 5) == 0 && std::memcmp(stateex_head.data(), reinterpret_cast<void*>(stateex), 5) == 0 && std::memcmp(key_head.data(), reinterpret_cast<void*>(key), 5) == 0, "all original API prologues restored");
     FreeLibrary(addon);
@@ -127,6 +152,7 @@ int main() {
     std::printf("NR_RELEASE_PARITY ui-controller-input packets transitions=1 stable=1 cache_neutral=%d cache_restore=%d\n", packet_neutral, packet_restored);
     std::printf("NR_RELEASE_PARITY ui-controller-input retry busy=uninstalled refresh=attached\n");
     std::printf("NR_RELEASE_PARITY ui-controller-input native-navigation host=selected game=original blocked=back close=original\n");
+    std::printf("NR_RELEASE_PARITY ui-controller-input held-handoff transfer=once close=consumed other-input=immediate release=fresh\n");
     std::printf("PASS case=ui-controller-input evidence=NATIVE_WIN32_DETOURS+MOCK_INPUT dev=%d\n", dev);
     std::printf("%d checks passed\n", checks);
     return 0;

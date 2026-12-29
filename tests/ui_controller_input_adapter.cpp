@@ -48,6 +48,13 @@ __declspec(dllexport) void FixtureNativeNavigation(int slot, uint32_t blocked) {
   pad::xinput::native_nav_slot = slot;
   pad::xinput::native_nav_block_buttons = blocked;
 }
+__declspec(dllexport) void FixtureHandoff(DWORD slot, uint32_t buttons, uint32_t consumed) {
+  const auto sample = pad::Sample{.connected = true, .index = slot, .buttons = buttons};
+  pad::state.ObserveHandoff(sample);
+  pad::state.input.Update(sample, pad::kDefaultChord);
+  pad::state.ConsumeHandoff(consumed);
+  pad::state.PublishHandoff();
+}
 __declspec(dllexport) BOOL FixtureTransactionBegin() {
   return DetourTransactionBegin() == NO_ERROR;
 }

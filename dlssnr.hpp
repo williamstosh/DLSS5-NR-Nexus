@@ -35511,8 +35511,10 @@ inline void OnInitEffectRuntime(reshade::api::effect_runtime* runtime) {
 inline void CancelDx12HostColor(reshade::api::swapchain* swapchain, reshade::api::effect_runtime* runtime = nullptr);
 
 inline void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
-  if (controller_host_navigation.runtime == runtime) {
+  if (controller_host_navigation.runtime == runtime || monitor_runtime.load() == runtime) {
     controller_host_navigation.Release();
+    ui::controller::state.handoff_buttons = 0;
+    ui::controller::state.PublishHandoff();
     ui::controller::xinput::Capture(std::nullopt, 0);
     ui::controller::state.owns_nav = false;
   }
@@ -46085,7 +46087,13 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         const auto shortcut = (!binding || HotkeyBindingConflict(binding, 7) ? std::string{} : VirtualKeyName(binding));
         const auto label = (shortcut.empty() ? std::string(ui::Tr("Open Nexus window"))
             : std::string(ui::Tr("Open Nexus window")) + " (" + shortcut + ")");
-        if (ui::ActionButton(label.c_str(), "open_nexus_window")) floating_menu_open = true;
+        if (ui::ActionButton(label.c_str(), "open_nexus_window")) {
+          if (ui::controller::gamepad_mode && ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown)) {
+            ui::controller::state.ConsumeHandoff(XINPUT_GAMEPAD_A);
+            ui::controller::state.PublishHandoff();
+          }
+          floating_menu_open = true;
+        }
       }
       ui::SectionCaption("Core features", nullptr, false, true);
       char nr_title[256];
@@ -46432,6 +46440,10 @@ inline void DrawHostTransfer(MenuHostState::Surface surface) {
   ui::StyleScope theme;
   ui::PushPanelTheme(theme);
   if (ui::ActionButton(ui::Tr("Continue here"), "take_nexus_menu")) {
+    if (ui::controller::gamepad_mode && ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown)) {
+      ui::controller::state.ConsumeHandoff(XINPUT_GAMEPAD_A);
+      ui::controller::state.PublishHandoff();
+    }
     menu_host.active = surface;
     menu_host.transfer = true;
   }
@@ -46548,7 +46560,9 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
   namespace pad = ui::controller;
   auto& controller = pad::state;
   auto& io = ImGui::GetIO();
+  const bool handoff_changed = controller.ObserveHandoff(sample);
   const auto edges = controller.input.Update(sample, pad::menu_chord.load());
+  if (runtime && handoff_changed) controller.PublishHandoff();
   if (edges.used) pad::gamepad_mode = true;
   else if (focused && (std::abs(io.MouseDelta.x) + std::abs(io.MouseDelta.y) > 1.f
       || ImGui::IsAnyMouseDown() || ImGui::GetIO().MouseWheel != 0.f)) pad::gamepad_mode = false;
@@ -46605,12 +46619,16 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
         ui_menu_page = *ui_return_page;
         ui_return_page.reset();
       } else if (menu_host.active == MenuHostState::Surface::FLOATING) {
+        controller.ConsumeHandoff(XINPUT_GAMEPAD_B);
+        if (runtime) controller.PublishHandoff();
         CloseFloatingMenu();
         controller_host_navigation.Release();
         controller.ReleaseNavigation(io);
         if (runtime != nullptr) pad::xinput::Capture(std::nullopt, now);
         return;
       } else if (runtime != nullptr) {
+        controller.ConsumeHandoff(XINPUT_GAMEPAD_B);
+        controller.PublishHandoff();
         runtime->open_overlay(false, reshade::api::input_source::gamepad);
         controller_host_navigation.Release();
         controller.ReleaseNavigation(io);
@@ -46628,7 +46646,9 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
   }
 #if defined(NR_NEXUS_TEST_DIRECT_IMGUI)
   else {
-    pad::QueueNavigation(io, sample, !pad::focus.requested.has_value(), back_to_widget);
+    pad::QueueNavigation(io, sample,
+        !pad::focus.requested.has_value() && !(controller.handoff_buttons & XINPUT_GAMEPAD_A),
+        back_to_widget && !(controller.handoff_buttons & XINPUT_GAMEPAD_B));
   }
 #endif
 }

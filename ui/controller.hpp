@@ -110,6 +110,16 @@ inline std::atomic_int captured_slot{-1};
 // is mapped to the active Nexus controller; game and add-on reads stay native.
 inline std::atomic_int native_nav_slot{-1};
 inline std::atomic_uint32_t native_nav_block_buttons{0};
+// A consumed host transfer or close belongs to its original press until the
+// physical controller releases it. Keep this separate from menu-wide capture
+// so the game can immediately regain every other button and axis after close.
+inline std::atomic_uint32_t held_handoff{0};
+inline void PublishHandoff(DWORD slot, uint32_t buttons) {
+  held_handoff.store(buttons ? ((slot + 1u) << 16u) | buttons : 0u, std::memory_order_release);
+}
+inline uint32_t HandoffButtons(uint32_t state, DWORD slot) {
+  return (state >> 16u) == slot + 1u ? state & 0xffffu : 0u;
+}
 inline std::array<std::atomic_uint32_t, XUSER_MAX_COUNT> capture_epochs{};
 inline HMODULE reader_module = nullptr;
 inline bool attempted_reader = false;
@@ -151,8 +161,10 @@ template <size_t I>
 DWORD WINAPI ReadState(DWORD index, XINPUT_STATE* state) {
   const bool nested = forwarding;
   const auto nav_slot = native_nav_slot.load(std::memory_order_acquire);
+  const auto handoff = held_handoff.load(std::memory_order_acquire);
   HMODULE caller = nullptr;
-  if (!nested && (nav_slot >= 0 || (index < XUSER_MAX_COUNT && capture_epochs[index].load(std::memory_order_acquire) != 0))) {
+  if (!nested && (nav_slot >= 0 || handoff != 0
+      || (index < XUSER_MAX_COUNT && capture_epochs[index].load(std::memory_order_acquire) != 0))) {
     caller = CallerModule(_ReturnAddress());
   }
   const bool host_navigation = !nested && host_module != nullptr && caller == host_module && index == 0 && nav_slot >= 0;
@@ -162,7 +174,8 @@ DWORD WINAPI ReadState(DWORD index, XINPUT_STATE* state) {
   forwarding = nested;
   if (!nested && result == ERROR_SUCCESS && state != nullptr && index < XUSER_MAX_COUNT) {
     if (host_navigation) {
-      state->Gamepad.wButtons &= static_cast<WORD>(~native_nav_block_buttons.load(std::memory_order_acquire));
+      state->Gamepad.wButtons &= static_cast<WORD>(~(native_nav_block_buttons.load(std::memory_order_acquire)
+          | HandoffButtons(handoff, physical_index)));
       state->Gamepad.bLeftTrigger = 0;
       state->Gamepad.bRightTrigger = 0;
     } else {
@@ -173,6 +186,9 @@ DWORD WINAPI ReadState(DWORD index, XINPUT_STATE* state) {
         if (epoch & 1u) {
           state->Gamepad = {};
         }
+      }
+      if (caller != addon_module) {
+        state->Gamepad.wButtons &= static_cast<WORD>(~HandoffButtons(handoff, index));
       }
     }
   }
@@ -185,11 +201,19 @@ DWORD WINAPI ReadKey(DWORD index, DWORD reserved, PXINPUT_KEYSTROKE key) {
   forwarding = true;
   const auto result = reinterpret_cast<KeyFn>(targets[I].real)(index, reserved, key);
   forwarding = nested;
-  if (!nested && result == ERROR_SUCCESS && key != nullptr && key->UserIndex < XUSER_MAX_COUNT
-      && (capture_epochs[key->UserIndex].load(std::memory_order_acquire) & 1u)
-      && (CallerModule(_ReturnAddress()) != addon_module) && (CallerModule(_ReturnAddress()) != host_module)) {
-    *key = {};
-    return ERROR_EMPTY;
+  if (!nested && result == ERROR_SUCCESS && key != nullptr && key->UserIndex < XUSER_MAX_COUNT) {
+    const auto handoff = HandoffButtons(held_handoff.load(std::memory_order_acquire), key->UserIndex);
+    const auto button = key->VirtualKey == VK_PAD_A ? XINPUT_GAMEPAD_A
+        : key->VirtualKey == VK_PAD_B ? XINPUT_GAMEPAD_B : 0u;
+    const bool handoff_key = (handoff & button) != 0;
+    const bool captured = (capture_epochs[key->UserIndex].load(std::memory_order_acquire) & 1u) != 0;
+    if (captured || handoff_key) {
+      const auto caller = CallerModule(_ReturnAddress());
+      if (caller != addon_module && (handoff_key || caller != host_module)) {
+        *key = {};
+        return ERROR_EMPTY;
+      }
+    }
   }
   return result;
 }
@@ -259,6 +283,7 @@ template <class OnRemoval>
 void Shutdown(bool terminating, OnRemoval on_removal) {
   native_nav_slot = -1;
   native_nav_block_buttons = 0;
+  held_handoff = 0;
   SetCapturedSlot(-1);
   if (terminating) return;
   for (size_t index = 0; index < targets.size(); ++index) {
@@ -313,6 +338,29 @@ struct MenuInput {
   bool binding_capture = false, capture_released = false;
   uint32_t captured = 0;
   std::optional<uint32_t> binding_ready;
+  uint32_t handoff_buttons = 0;
+
+  bool ObserveHandoff(const Sample& sample) {
+    const auto previous = handoff_buttons;
+    if (!input.last.connected || !sample.connected || input.last.index != sample.index) {
+      handoff_buttons = 0;
+    } else {
+      handoff_buttons &= sample.buttons;
+    }
+    return previous != handoff_buttons;
+  }
+
+  void ConsumeHandoff(uint32_t buttons) {
+    // ReShade delivers its current native A before our own sample callback.
+    // The native activation or our own closing edge is the proof of the press.
+    if (input.last.connected) {
+      handoff_buttons |= buttons;
+    }
+  }
+
+  void PublishHandoff() const {
+    xinput::PublishHandoff(input.last.index, handoff_buttons);
+  }
 
   void ActivateNavigation(ImGuiIO& current) {
 #if defined(NR_NEXUS_TEST_DIRECT_IMGUI)
