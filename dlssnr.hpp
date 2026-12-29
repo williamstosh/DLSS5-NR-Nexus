@@ -46758,8 +46758,12 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       const auto shortcut = DisplayShortcut(ui::controller::ShortcutAction::MONITOR);
       const float available = ImGui::GetContentRegionAvail().x;
       const float gap = ImGui::GetStyle().ItemSpacing.x * 2.f;
-      const bool split = available >= ImGui::GetFontSize() * 46.f;
-      const float profile_width = (split ? (available - gap) * .58f : available);
+      const float profile_min=profile_ui::QuickMinimumWidth();
+      const float metrics_min=ui::OverviewMetricsMinimumWidth(snapshot.summary,shortcut.key);
+      const float surplus=available-gap-profile_min-metrics_min;
+      const bool split=surplus>=0.f;
+      const float profile_width=split?profile_min+surplus*.56f:available;
+      const float metrics_width=split?available-gap-profile_width:available;
       const auto top = ImGui::GetCursorPos();
       ImGui::BeginGroup();
       preset_ui::DrawEntry(false, false, runtime, split ? profile_width : 0.f, false);
@@ -46769,8 +46773,9 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         ImGui::SetCursorPos(ImVec2(top.x + profile_width + gap, top.y));
       }
       ImGui::BeginGroup();
-      const bool monitor = ui::DrawOverviewMetrics(snapshot.summary, split ? available - profile_width - gap : available,
-                                                   snapshot.warnings, shortcut.key, top.x, available, profiles_end,shortcut.Glyph());
+      const bool monitor = ui::DrawOverviewMetrics(snapshot.summary, metrics_width,
+          snapshot.warnings, shortcut.key, split?top.x+profile_width+gap:top.x,
+          metrics_width, profiles_end,shortcut.Glyph());
       ImGui::EndGroup();
       ImGui::SetCursorPos(ImVec2(top.x, (std::max)(profiles_end, ImGui::GetCursorPosY())));
       ImGui::Dummy(ImVec2(0.f, 0.f));

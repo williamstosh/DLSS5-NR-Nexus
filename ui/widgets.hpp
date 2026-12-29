@@ -612,6 +612,29 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   ImGui::Dummy(ImVec2(0.f, 0.f));
 }
 
+// Use the real number strings and translated labels at readable sizes when
+// allocating the overview columns, not a fixed combined-width threshold.
+inline float OverviewMetricsMinimumWidth(const StatusSummaryFields& fields,
+                                          const std::string& monitor_hotkey) {
+  const float font=BodyFontSize();
+  const float gap=ImGui::GetStyle().ItemSpacing.x;
+  float cell=font*3.4f;
+  {
+    StyleScope label;
+    label.FontSize(SmallFontSize()*.94f);
+    for(const char* text:{Tr(fields.fps_label),Tr("Base"),Tr("PCL")})
+      cell=(std::max)(cell,ImGui::CalcTextSize(text).x);
+  }
+  {
+    StyleScope reading;
+    reading.FontSize(font*1.65f);
+    for(const auto* text:{&fields.fps,&fields.base,&fields.pcl})
+      cell=(std::max)(cell,ImGui::CalcTextSize(text->empty()?"—":text->c_str()).x+font*.12f);
+  }
+  const std::string action=std::string(Tr("Monitor"))+
+      (monitor_hotkey.empty()?"":" · "+monitor_hotkey);
+  return (std::max)(3.f*cell+gap*2.f,ImGui::CalcTextSize(action.c_str()).x+ImGui::GetStyle().FramePadding.x*2.f);
+}
 // Overview uses the same authoritative metric strings as the runtime monitor.
 // The headline retains its real rate basis (game, submitted, OS or displayed),
 // and unavailable readings never become a synthetic zero.

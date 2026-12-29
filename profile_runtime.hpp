@@ -1528,6 +1528,30 @@ inline void DrawSlotContext(int index, const std::string& unavailable) {
   }
 }
 
+// The actual localized title, management action and slot names determine the
+// width of the six-button profile group. Keep its existing compact crossover.
+inline float QuickMinimumWidth() {
+  const auto& style = ImGui::GetStyle();
+  const float gap = style.ItemSpacing.x;
+  const float padding = style.FramePadding.x * 2.f;
+  const float manage = ImGui::CalcTextSize(ui::Tr("Manage profiles")).x + padding;
+  float title = 0.f;
+  {
+    ui::StyleScope heading;
+    heading.FontSize(ui::ModuleFontSize());
+    title = ImGui::CalcTextSize(ui::Tr("Pipeline profiles")).x;
+  }
+  float slot = 0.f;
+  for (int i = 0; i < 6; ++i) {
+    // Name includes user-named slots; compact status decoration uses the
+    // existing profile vocabulary without re-running SaveStatus/HasOverrides.
+    const auto label = Name(i) + (i >= 3 ? " +" : "");
+    slot = (std::max)(slot, ImGui::CalcTextSize(label.c_str()).x + padding);
+  }
+  return (std::max)({ImGui::GetFontSize() * 18.f, 3.f * slot + 2.f * gap,
+                           title + manage + gap, manage / .40f});
+}
+
 inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float width_limit = 0.f,
                       bool show_current_association = true) {
   Initialize();
