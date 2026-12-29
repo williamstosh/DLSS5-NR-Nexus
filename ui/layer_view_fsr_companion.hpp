@@ -39,10 +39,10 @@ inline void* ObserveCompanionFg(temporal_backend::FgGuideEventDx12 event,
       auto& capture = captures[details.device];
       if (!capture) capture = std::make_unique<CaptureDx12>();
       constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-      // The private D3D12 output can be shared with the D3D11 game host.
+      // The common capture selects the actual GUI's preview transport.
       ticket->Record(*capture, frame->commands, details, view,
           {.depth = Dx12Read(d, true), .motion = Dx12Read(m), .current = Dx12Read(c)},
-          {read, read, frame->color_state}, frame->fence, true);
+          {read, read, frame->color_state}, frame->fence);
       return ticket.release();
     }
     auto* ticket = static_cast<OwnedGuideCapture*>(cookie);
