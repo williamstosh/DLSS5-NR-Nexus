@@ -2807,6 +2807,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           check(std::ranges::count_if(monitor.window->DrawList->VtxBuffer,[&](const auto& v){
                 return v.col==ink && monitor.rect.Contains(v.pos);})>20,
                 "actual monitor link draws the vector button legend inside its focusable rectangle");
+          if (scenario.id == "overview-window-hint-wide-en") {
+            // The text item's bounds alone can hide clipped outline vertices.
+            const float right=monitor.window->InnerClipRect.Max.x;
+            check(std::ranges::none_of(monitor.window->DrawList->VtxBuffer,[&](const auto& v){
+                  return v.col==ink && v.pos.y>=monitor.rect.Min.y-1.f &&
+                      v.pos.y<=monitor.rect.Max.y+1.f && v.pos.x>right &&
+                      v.pos.x>=monitor.rect.Min.x;}),
+                  "all actual right-aligned monitor chord geometry stays inside the visible body");
+          }
         } else {
           check(monitor.label==caption+"###status_details","unbound controller adds no space or separator");
         }

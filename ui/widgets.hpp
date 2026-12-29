@@ -1116,6 +1116,17 @@ inline void SameLineIfFits(float width) {
 
 // One plain text link alongside the opening instructions. Native focus and
 // activation remain on the link; controller glyphs are only its legend.
+// ImGui rounds CalcTextSize of a single space up to a whole pixel. Reserving
+// a run from that rounded advance can leave a glyph wider than the TextLink.
+inline float ReserveMonitorChordLegend(std::string& caption, float icon_width) {
+  const float icon_offset=ImGui::CalcTextSize(caption.c_str()).x;
+  const float space_advance=(std::max)(.125f,ImGui::CalcTextSize("        ").x/8.f);
+  caption.append(static_cast<size_t>(std::ceil(icon_width/space_advance)),' ');
+  const float shortfall=icon_offset+icon_width-ImGui::CalcTextSize(caption.c_str()).x;
+  if(shortfall>0.f)
+    caption.append(static_cast<size_t>(std::ceil(shortfall/space_advance))+1,' ');
+  return icon_offset;
+}
 // Measure the same plain link and optional controller glyph legend at their
 // real drawing font, so a wide Overview may align both shortcuts to its title.
 inline float OverviewMonitorLinkWidth(const std::string& key, controller::ChordGlyph glyph) {
@@ -1124,9 +1135,8 @@ inline float OverviewMonitorLinkWidth(const std::string& key, controller::ChordG
   std::string caption=std::string(Tr("Monitor"))+(key.empty()?"":" · "+key);
   if(!glyph)return ImGui::CalcTextSize(caption.c_str()).x;
   caption+=(key.empty()?" · ":" / ");
-  const float space=ImGui::CalcTextSize(" ").x;
   const auto icon=controller::ChordGlyphWidth(glyph.buttons,ImGui::GetFontSize()*.96f);
-  caption.append(static_cast<size_t>(std::ceil(icon/(std::max)(1.f,space))),' ');
+  ReserveMonitorChordLegend(caption,icon);
   return ImGui::CalcTextSize(caption.c_str()).x;
 }
 
@@ -1148,9 +1158,7 @@ inline bool DrawOverviewMonitorLink(const StatusSummaryFields& fields, const std
   bool inline_glyph = false;
   if (glyph && !wrap_key) {
     std::string with_glyph = caption + (key.empty() ? " · " : " / ");
-    icon_offset = ImGui::CalcTextSize(with_glyph.c_str()).x;
-    const float space_width = ImGui::CalcTextSize(" ").x;
-    with_glyph.append(static_cast<size_t>(std::ceil(icon_width / (std::max)(1.f, space_width))), ' ');
+    icon_offset = ReserveMonitorChordLegend(with_glyph,icon_width);
     if (ImGui::CalcTextSize(with_glyph.c_str()).x <= available) {
       inline_glyph = true;
       rendered = std::move(with_glyph);
