@@ -2865,19 +2865,27 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         if (scenario.id.starts_with("controller-artwork-switch2-")) {
           namespace pad=ui::controller;
           const auto old_style=pad::icon_style.exchange(6);
+          const auto old_identity=pad::devices::active;
+          pad::devices::active={};  // controlled virtual/unknown controller; explicit player layout
+          const auto has_switch2_choice=[&]{
+            const auto group=setting_value_id(menu_settings_window(),runtime::kSetControllerIcons);
+            return items.contains(group)||items.contains(ImHashStr(ui::Tr("Switch 2 Pro"),0,group));
+          };
           fit_settings_page();
-          if(!items.contains(setting_value_id(menu_settings_window(),runtime::kSetControllerIcons))){
+          if(!has_switch2_choice()){
             click(find("Controller"));fit_settings_page();
           }
-          check(items.contains(setting_value_id(menu_settings_window(),runtime::kSetControllerIcons)),
-                "existing production Controller section shows independent Switch 2 Pro style");
+          check(has_switch2_choice(),
+                "existing production Controller section shows independent Switch 2 Pro choice in combo or segment");
           auto body=ui::CurrentTheme().text_secondary;body.w*=.46f;
           const auto ink=ui::ToU32(body);
           const size_t expected=pad::kenney::controllers[9].icon.count/3*4;
           const auto* content=menu_settings_window();
           check(std::ranges::count_if(content->DrawList->VtxBuffer,[&](const auto& v){return v.col==ink;})>=expected,
                 "actual General/controller source submits the selected original Switch 2 controller silhouette");
-          restore_floating_fixture=[&,old_style]{pad::icon_style=old_style;};
+          restore_floating_fixture=[&,old_style,old_identity]{
+            pad::icon_style=old_style;pad::devices::active=old_identity;
+          };
         }
         check(shows_temporal_text(ui::Tr("Fullscreen mode")) && shows_temporal_text(ui::Tr("SDR to HDR"))
                   && !contains(runtime::kSetUnifiedDlssSr), "General owns display and HDR, not SR");
