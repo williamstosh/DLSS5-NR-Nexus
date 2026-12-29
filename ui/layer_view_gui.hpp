@@ -4,6 +4,7 @@
 #include "layer_view_consumed.hpp"
 #include "layer_view_capture_dx.hpp"
 #include "layer_view_final_state.hpp"
+#include "layer_view_vk_bridge.hpp"
 #include "i18n.hpp"
 #include <d3d11_1.h>
 #include <d3d12.h>
@@ -169,7 +170,12 @@ inline void DrawGui(reshade::api::effect_runtime* runtime, bool menu_visible = f
                     ImVec2 menu_pos = {}, ImVec2 menu_size = {}) {
   const auto request = GetRequest();
   if (request.mode == Mode::OFF) {
-    if (const auto window = FinalWindowForGui(runtime); window && HasFinalVkWindow(window)) PublishFinalVkImage(window, {});
+    if (const auto window = FinalWindowForGui(runtime); window) {
+      PublishFinalVkImage(window, {});
+      PublishFinalDx12Image(window, {});
+      if (runtime && runtime->get_device()->get_api() == reshade::api::device_api::vulkan)
+        PrepareVkDx12Thumbnail(window, runtime->get_device(), runtime->get_command_queue(), request);
+    }
     SetDx11GuiDevice(runtime, nullptr);
     final_gui_window.store(nullptr, std::memory_order_release);
     display.store(Display::OFF, std::memory_order_relaxed);
@@ -200,6 +206,8 @@ inline void DrawGui(reshade::api::effect_runtime* runtime, bool menu_visible = f
       if (device->get_api() == reshade::api::device_api::vulkan && HasFinalVkWindow(window)) {
         final_vk = window;
       } else {
+        if (device->get_api() == reshade::api::device_api::vulkan)
+          PrepareVkDx12Thumbnail(window, device, queue, request);
         if (gui_work.load(std::memory_order_acquire)) {
           std::lock_guard lock(gui_mutex);
           if (auto entry = gui_surfaces.find(runtime); entry != gui_surfaces.end()) entry->second.current = nullptr;
@@ -373,7 +381,10 @@ inline void FinishGui(reshade::api::command_queue* queue, reshade::api::swapchai
 }
 
 inline void DestroyGui(reshade::api::effect_runtime* runtime) {
-  if (const auto window = FinalWindowForGui(runtime); window && HasFinalVkWindow(window)) PublishFinalVkImage(window, {});
+  if (const auto window = FinalWindowForGui(runtime); window) {
+    PublishFinalVkImage(window, {});
+    PublishFinalDx12Image(window, {});
+  }
   ForgetDx11GuiDevice(runtime);
   if (!gui_work.load(std::memory_order_acquire)) return;
   std::lock_guard lock(gui_mutex);

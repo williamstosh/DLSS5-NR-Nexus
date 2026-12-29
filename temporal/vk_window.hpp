@@ -1374,6 +1374,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
           }
           if (startup == Startup::UNKNOWN) {
             window->prepared_interop = candidate->GuideDevice();
+            ui::layer_view::RegisterVkDx12Thumbnail(hwnd, *window->prepared_interop);
             window->mfg_live_rate = candidate->LiveRateEnabled();
             window->sdk = kVulkanMfgApi;
             window->mfg = candidate.release();

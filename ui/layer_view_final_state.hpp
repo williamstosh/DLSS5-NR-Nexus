@@ -18,9 +18,20 @@ struct FinalVkImage {
   uint64_t view = 0, fence = 0, completion = 0;
 };
 
+// A Vulkan producer's private, exported thumbnail may be read on the actual
+// D3D12 output. The transfer owns both its producer and physical writer leases.
+struct FinalDx12Image {
+  std::shared_ptr<const Preview> preview;
+  Microsoft::WRL::ComPtr<ID3D12Resource> image;
+  std::shared_ptr<void> transport;
+  bool (*record)(void*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*) noexcept = nullptr;
+  void (*submitted)(void*, ID3D12Fence*, uint64_t) noexcept = nullptr;
+};
+
 struct FinalWindow {
   unsigned writers = 0, vk_writers = 0;
   std::shared_ptr<const FinalVkImage> vk_image;
+  std::shared_ptr<const FinalDx12Image> dx12_image;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   std::array<float, 4> preserve{};
   std::optional<Details> details;
@@ -76,11 +87,31 @@ inline void PublishFinalVkImage(HWND window, std::shared_ptr<const FinalVkImage>
   }
 }
 inline std::shared_ptr<const FinalVkImage> ReadFinalVkImage(HWND window, const Request& request, uintptr_t device) {
+  if (const auto input = ReadDetails(request.consumer); input && input->color_only) return {};
   std::lock_guard lock(final_window_mutex);
   const auto found = final_windows.find(window);
   if (found == final_windows.end()) return {};
   const auto& image = found->second.vk_image;
   if (!image || image->device != device || image->preview->request.generation != request.generation
+      || image->preview->request.consumer != request.consumer) return {};
+  return image;
+}
+inline void PublishFinalDx12Image(HWND window, std::shared_ptr<const FinalDx12Image> image) {
+  std::shared_ptr<const FinalDx12Image> prior;
+  {
+    std::lock_guard lock(final_window_mutex);
+    if (auto it = final_windows.find(window); it != final_windows.end() && it->second.device) {
+      prior = std::exchange(it->second.dx12_image, std::move(image));
+    }
+  }
+}
+inline std::shared_ptr<const FinalDx12Image> ReadFinalDx12Image(HWND window, const Request& request) {
+  if (const auto input = ReadDetails(request.consumer); input && input->color_only) return {};
+  std::lock_guard lock(final_window_mutex);
+  const auto found = final_windows.find(window);
+  if (found == final_windows.end()) return {};
+  const auto& image = found->second.dx12_image;
+  if (!image || image->preview->request.generation != request.generation
       || image->preview->request.consumer != request.consumer) return {};
   return image;
 }
@@ -110,6 +141,7 @@ inline std::array<float, 4> FinalPreservedArea(HWND window) {
   return {};
 }
 inline std::optional<Details> FinalGuiInput(HWND window, const Request& request) {
+  if (const auto input = ReadDetails(request.consumer); input && input->color_only) return {};
   std::lock_guard lock(final_window_mutex);
   if (const auto it = final_windows.find(window); it != final_windows.end()
       && it->second.generation == request.generation && it->second.details

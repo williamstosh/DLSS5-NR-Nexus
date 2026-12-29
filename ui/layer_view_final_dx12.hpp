@@ -19,6 +19,7 @@ class FinalOutputDx12 {
   struct DrawSlot {
     final_gpu::Binding binding;
     std::shared_ptr<const Preview> preview;
+    std::shared_ptr<const FinalDx12Image> exported;
   };
 
  public:
@@ -32,9 +33,10 @@ class FinalOutputDx12 {
     auto slot = std::static_pointer_cast<DrawSlot>(slot_storage);
     // The physical copy owner has already retired this slot. Its recorded
     // bindings and preview lease share the very same completion fence.
-    if (slot && slot->binding.recorded) {
-      if (!slot->binding.RetireCompleted()) return false;
+    if (slot) {
+      if (slot->binding.recorded && !slot->binding.RetireCompleted()) return false;
       slot->preview.reset();
+      slot->exported.reset();
     }
     if (request.mode == Mode::OFF) {
       slot_storage.reset();
@@ -45,6 +47,9 @@ class FinalOutputDx12 {
     if (FAILED(destination->GetDevice(IID_PPV_ARGS(&device)))) return false;
     auto preview = ReadPreview(request.consumer, reinterpret_cast<uintptr_t>(device.Get()), 0);
     if (!preview) preview = ReadPreview(request.consumer, 0, 0);
+    auto exported = ReadFinalDx12Image(window_, request);
+    if (exported && (!preview || preview->details.api == Api::VULKAN
+        || exported->preview->details.frame_serial >= preview->details.frame_serial)) preview = exported->preview;
     if (!preview) {
       if (!FinalGuiInput(window_, request)) display.store(Display::WAITING, std::memory_order_relaxed);
       return false;
@@ -66,6 +71,17 @@ class FinalOutputDx12 {
     // be opened on another D3D12 device on the same adapter, without copying.
     if (!image && preview->shared_handle)
       device->OpenSharedHandle(reinterpret_cast<HANDLE>(preview->shared_handle), IID_PPV_ARGS(&image));
+    if (!image && exported && exported->preview == preview) {
+      ComPtr<ID3D12Device> source_device;
+      ComPtr<IUnknown> source_identity, target_identity;
+      if (SUCCEEDED(exported->image->GetDevice(IID_PPV_ARGS(&source_device)))
+          && SUCCEEDED(source_device.As(&source_identity)) && SUCCEEDED(device.As(&target_identity))
+          && source_identity == target_identity) {
+        image = exported->image;
+        image_state = DIAGNOSTIC_READ;
+      }
+    }
+    if (!image || !exported || image.Get() != exported->image.Get()) exported.reset();
     if (!image) {
       display.store(Display::NO_VIEW, std::memory_order_relaxed);
       return false;
@@ -99,6 +115,10 @@ class FinalOutputDx12 {
         .destination_rect = {0, 0, static_cast<uint32_t>(desc.Width), desc.Height},
         .domain = srgb ? final_gpu::BlendDomain::LINEAR_SRGB : final_gpu::BlendDomain::STORED_VALUES,
         .preview = &mapping};
+    // Keep the source transfer even if a later diagnostic-only draw refuses
+    // the target: a shared physical writer may still execute the copy list.
+    slot->exported = exported;
+    if (exported && !exported->record(exported->transport.get(), commands, queue)) return false;
     if (compositor->RecordGeneratedForOwnedFfx(frame, device.Get(), &slot->binding).result
         != final_gpu::Result::RECORDED) return false;
     slot->preview = std::move(preview);
@@ -107,13 +127,17 @@ class FinalOutputDx12 {
 
   void Submitted(const std::shared_ptr<void>& slot_storage, ID3D12Fence* fence, uint64_t value) {
     if (auto slot = std::static_pointer_cast<DrawSlot>(slot_storage); slot && slot->preview
-        && slot->binding.CommitSubmitted(fence, value)) PublishFinalDisplay(window_, *slot->preview);
+        && slot->binding.CommitSubmitted(fence, value)) {
+      if (slot->exported) slot->exported->submitted(slot->exported->transport.get(), fence, value);
+      PublishFinalDisplay(window_, *slot->preview);
+    }
   }
 
   static void RetireSlot(std::shared_ptr<void>& storage) noexcept {
     if (auto slot = std::static_pointer_cast<DrawSlot>(storage)) {
       if (slot->binding.recorded && !slot->binding.RetireCompleted()) return;
       slot->preview.reset();
+      slot->exported.reset();
       if (GetRequest().mode == Mode::OFF) storage.reset();
     }
   }
@@ -121,6 +145,7 @@ class FinalOutputDx12 {
     if (auto slot = std::static_pointer_cast<DrawSlot>(storage)) {
       slot->binding.DiscardRecording();
       slot->preview.reset();
+      slot->exported.reset();
     }
   }
   static temporal_backend::PresentDiagnosticOverlay Create(IDXGISwapChain4* chain) noexcept {
