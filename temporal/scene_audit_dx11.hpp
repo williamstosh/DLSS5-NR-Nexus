@@ -54,6 +54,7 @@ struct AuditedMotion {
   ComPtr<ID3D11Texture2D> depth;     // R32F reversed Z. Evidence only until row order is known.
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t motion_id = 0;
+  bool object_input = false;
   database::RuleUse decoder;
 #endif
 };
@@ -949,6 +950,7 @@ class MotionAudit {
       output->coverage = coverage_.texture;
 #if defined(NR_NEXUS_DEV_CONTROL)
       output->motion_id = identity[0];
+      output->object_input = reading.marker != 0;
       output->decoder = trial.learned.Decoder();
 #endif
     }

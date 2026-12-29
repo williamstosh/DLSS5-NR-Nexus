@@ -592,6 +592,7 @@ inline bool CompleteLive(ID3D11DeviceContext* context, ID3D11Texture2D* displaye
   fields->discovered_motion = !sample.camera_fill;
 #if defined(NR_NEXUS_DEV_CONTROL)
   fields->motion_id = sample.motion_id;
+  fields->rules.object_input = sample.object_input;
   fields->rules.decode = sample.decoder;
 #endif
   return true;
@@ -1075,6 +1076,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         fields.discovered_motion = !candidate.camera_fill;
 #if defined(NR_NEXUS_DEV_CONTROL)
         fields.motion_id = candidate.motion_id;
+        fields.rules.object_input = candidate.object_input;
         fields.rules.decode = candidate.decoder;
 #endif
       }

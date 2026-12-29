@@ -432,6 +432,9 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
       check_state();
     }
     Check(audit.ByMovers() && !audit.Pairs() && out.coverage_insufficient, "DX11 sparse proof over attached depth");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(out.object_input && out.motion_id == pass.inputs[3].id, "learned sparse motion keeps its input binding");
+#endif
     Check(!out.convention_known && out.motion && out.coverage && out.camera_fill
               && Sample<uint8_t>(context, out.coverage.Get(), 19, 30) == 1
               && Sample<uint8_t>(context, out.coverage.Get(), 96, 30) == 2,
@@ -727,6 +730,9 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
       active_frame();
       Check(audit.Observe(context, pass, resources, &out, true, true, game_camera) && out.motion && out.coverage
                 && out.camera_fill && !out.receipt_queued && !audit.Pairs(), "direct mixed motion without CPU counts");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      Check(out.object_input && out.motion_id == pass.inputs[3].id, "direct sparse motion keeps its input binding");
+#endif
       Check(Sample<uint8_t>(context, out.coverage.Get(), 19, 23) == 1
                 && Sample<uint8_t>(context, out.coverage.Get(), 64, 23) == 2, "direct camera and game mask");
       const auto still = Sample<std::array<uint16_t, 2>>(context, out.motion.Get(), 64, 23);
@@ -746,6 +752,9 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
             && out.depth && out.convention_known && out.raw_includes_jitter == encoded && out.receipt_queued == !encoded,
         "only a proven unjittered field survives missing raster phases");
   if (!encoded) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(!out.object_input, "dense motion is not a sparse object binding");
+#endif
     const auto uv = Sample<std::array<uint16_t, 2>>(context, out.motion.Get(), 128, 32);
     const auto complete = audit.Poll(context, pass.frame.sequence, pass.frame.epoch);
     Check(complete && complete->motion && complete->discovered_motion

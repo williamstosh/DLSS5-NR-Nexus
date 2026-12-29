@@ -557,7 +557,9 @@ class Decoder {
 #if defined(NR_NEXUS_DEV_CONTROL)
     result.rules.motion = pass.ue4_motion;
     result.rules.depth = pass.ue4_depth;
-    result.rules.object_input = result.rules.motion.layout != 0;
+    // A matching graph rule can be attached later at Present. The decode
+    // already consumed the sparse object texture regardless of rule origin.
+    result.rules.object_input = true;
 #endif
     if (copy_color) {
       result.color = targets_[3].texture;
