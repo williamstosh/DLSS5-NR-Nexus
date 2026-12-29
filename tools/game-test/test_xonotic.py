@@ -309,7 +309,7 @@ class Xonotic(unittest.TestCase):
         for mode in ("follow", "borderless"):
             ini = x.source_ini(mode, wgl=wgl)
             self.assertIn("[PROXY]\nEnableProxyLibrary=1\nProxyLibrary=nexus-wgl32.dll\n", ini)
-            self.assertEqual("LoadFromDllMain=nexus-wgl32.dll" in ini, mode == "borderless")
+            self.assertIn("LoadFromDllMain=nexus-wgl32.dll", ini)
         dxvk = x.source_ini("borderless", wgl=wgl, early_only=True)
         self.assertNotIn("[PROXY]", dxvk)
         self.assertIn("[ADDON]\nLoadFromDllMain=nexus-wgl32.dll", dxvk)

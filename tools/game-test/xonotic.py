@@ -652,7 +652,8 @@ def source_ini(fullscreen_mode, *, upgrade_d3d9=False, wgl=None, early_only=Fals
     if wgl:
         if not early_only:
             ini += f"[PROXY]\nEnableProxyLibrary=1\nProxyLibrary={wgl['dll']}\n"
-        if fullscreen_mode in ("borderless", "auto"):
+        # The installed OpenGL companion observes native requests even in Follow.
+        if not early_only or fullscreen_mode in ("borderless", "auto"):
             ini += f"[ADDON]\nLoadFromDllMain={wgl['dll']}\n"
     return ini
 
