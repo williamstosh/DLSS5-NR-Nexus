@@ -155,6 +155,7 @@
 #include "ui/profile_hotkeys.hpp"
 #include "ui/overlay_modifiers.hpp"
 #include "ui/runtime_monitor.hpp"
+#include "ui/monitor_layout_storage.hpp"
 #include "ui/text_input.hpp"
 #include "ui/driver_settings.hpp"
 #include "ui/update.hpp"
@@ -3414,6 +3415,7 @@ struct ControllerHostNavigation {
   void Release() {
     ui::controller::xinput::native_nav_slot = -1;
     ui::controller::xinput::native_nav_block_buttons = 0;
+    ui::controller::xinput::native_nav_block_stick = false;
     if (runtime && changed) {
       bool observed = false;
       if (reshade::get_config_value(runtime, "INPUT", "GamepadNavigation", observed) && observed) {
@@ -45023,7 +45025,41 @@ inline ui::MonitorState ui_runtime_monitor_state;
 inline bool ui_monitor_geometry_dirty = false;
 inline bool ui_monitor_edit_requested = false;
 inline bool ui_monitor_saved_pin = false;
+struct MonitorLayoutSession {
+  ui::monitor_layout::Storage storage;
+  std::vector<ui::monitor_layout::Layout> saved;
+  ui::monitor_layout::Editor editor;
+  ui::monitor_layout::Grid editor_grid;
+  ui::MonitorState draft_state;
+  std::array<char,257> name{};
+  std::string selected_id,delete_id,original_name,error,notice;
+  bool loaded=false,loading=false,load_attempted=false,restore_pending=false,restore_custom=false;
+  bool open=false,position_preview=false,geometry_changed=false,close_requested=false;
+  bool saving=false,save_close=false;
+  uint64_t saved_revision=1,preview_revision=0;
+};
+inline MonitorLayoutSession ui_monitor_layout_session;
+inline bool MonitorLayoutOnPage() {
+  return ui_monitor_layout_session.open && (ui_classic_layout.load()
+      || ui_menu_page==static_cast<int>(ui::menu_navigation::Page::GENERAL));
+}
+inline bool MonitorLayoutVisible(bool menu=false) {
+  return MonitorLayoutOnPage() && (menu||MenuOpen());
+}
+inline bool MonitorInstrumentDemand() {
+  return monitor_requested.load(std::memory_order_relaxed)||MonitorLayoutVisible();
+}
+inline bool MonitorBoardDemand() {
+  const auto& session=ui_monitor_layout_session;
+  if(MonitorLayoutVisible())return session.draft_state.WantsBoardPower();
+  return monitor_requested.load(std::memory_order_relaxed)&&ui_runtime_monitor_state.WantsBoardPower();
+}
+namespace monitor_layout_runtime {
+inline void StartEditor(const ui::monitor_layout::Layout* layout);
+inline void PersistSelection();
+}
 #include "monitor_runtime.hpp"
+#include "monitor_layout_runtime.hpp"
 
 struct ReportGpuGroup {
   stage_plan::Group group;
@@ -45886,6 +45922,8 @@ inline void CycleMonitorMode() {
   configuration::Set(nullptr, kConfigSection, "UiMonitorMinimal", state.minimal);
   configuration::Set(nullptr, kConfigSection, "UiMonitorTrends", state.trends);
   configuration::Set(nullptr, kConfigSection, "UiMonitorAutoFit", state.auto_fit);
+  ui_monitor_layout_session.restore_custom=false;
+  monitor_layout_runtime::PersistSelection();
 }
 
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
@@ -46007,38 +46045,37 @@ inline void DrawSectionControllerSettings(const ui::PanelText& text) {
 }
 
 inline void DrawSectionMonitorSettings() {
-  auto& state = ui_runtime_monitor_state;
-  bool changed = false;
-  static constexpr const char* modes[] = {"Minimal", "Compact", "Details", "Trends", "Details + trends"};
-  static constexpr unsigned mode_ids[] = {4, 0, 1, 2, 3};
-  const auto current_mode = ui::MonitorModeIndex(state);
-  const int selected = static_cast<int>(std::ranges::find(mode_ids, current_mode) - std::begin(mode_ids));
-  ui::RowLabel("Monitor display mode", nullptr, true);
-  if (const int clicked = ui::Segmented("##monitor_mode", modes, 5, selected, nullptr); clicked >= 0) {
-    const auto mode = mode_ids[clicked];
-    if (mode != current_mode) {
-      ui::SetMonitorMode(&state, mode);
+  monitor_layout_runtime::Pump();
+  auto& session=ui_monitor_layout_session;
+  bool changed=false;
+  if(!session.open){
+    auto& current=ui_runtime_monitor_state;
+    static constexpr const char* modes[] = {"Minimal","Compact","Details","Trends","Details + trends","Custom monitor"};
+    static constexpr unsigned ids[]={4,0,1,2,3,5};
+    const int count=current.custom_layout?6:5;
+    const auto mode=ui::MonitorModeIndex(current);
+    const int selected=static_cast<int>(std::ranges::find(ids,mode)-std::begin(ids));
+    ui::RowLabel("Monitor display mode",nullptr,true);
+    if(const int clicked=ui::Segmented("##monitor_mode",modes,count,selected,nullptr);clicked>=0&&ids[clicked]!=mode){
+      ui::SetMonitorMode(&current,ids[clicked]);
+      session.restore_custom=false;
+      monitor_layout_runtime::PersistSelection();
       monitor_settings_epoch.fetch_add(1);
-      changed = true;
+      changed=true;
     }
+    const auto shortcut_hint=[](const char* label,ui::controller::ShortcutAction action){
+      const auto shortcut=DisplayShortcut(action);
+      if(!shortcut.chord&&shortcut.key.empty())return;
+      const auto sentence=std::string(ui::Tr(label))+": "+(shortcut.chord?ui::kShortcutGlyphMarker:shortcut.key);
+      ui::DrawShortcutSentence(sentence,shortcut.Glyph());
+    };
+    shortcut_hint("Runtime monitor",ui::controller::ShortcutAction::MONITOR);
+    shortcut_hint("Monitor display mode",ui::controller::ShortcutAction::MONITOR_MODE);
+    if(ui::ActionButton(ui::Tr("Edit monitor layout"),"layout_edit"))monitor_layout_runtime::StartEditor(nullptr);
+    if(!session.open)monitor_layout_runtime::DrawSavedLayouts();
   }
-  const auto draw_shortcut=[](const char* label, ui::controller::ShortcutAction action) {
-    const auto shortcut=DisplayShortcut(action);
-    if(!shortcut.chord&&shortcut.key.empty()) return;
-    const auto sentence=std::string(ui::Tr(label))+": "+(shortcut.chord?ui::kShortcutGlyphMarker:shortcut.key);
-    ui::DrawShortcutSentence(sentence,shortcut.Glyph());
-  };
-  draw_shortcut("Runtime monitor",ui::controller::ShortcutAction::MONITOR);
-  draw_shortcut("Monitor display mode",ui::controller::ShortcutAction::MONITOR_MODE);
-  if (ui::ActionButton(ui::Tr(ui_monitor_edit_requested ? "Done" : "Edit monitor layout"), "layout_edit")) {
-    ui_monitor_edit_requested = !ui_monitor_edit_requested;
-    if (ui_monitor_edit_requested && !monitor_requested.load()) {
-      ToggleMonitor();
-    }
-  }
-  if (ui_monitor_edit_requested) {
-    ImGui::TextWrapped("%s", ui::Tr("The monitor is passive outside layout editing."));
-  }
+  if(session.open)monitor_layout_runtime::DrawEditor();
+  auto& state=session.open?session.draft_state:ui_runtime_monitor_state;
   ui::RowLabel("Lock position and size");
   changed |= ui::Checkbox("##monitor_pin", &state.pin);
   ui::RowLabel("Fit to content");
@@ -46114,8 +46151,11 @@ inline void DrawSectionMonitorSettings() {
     state.geometry = ui::PositionMonitorGeometry(state.geometry, state.anchor, state.offset,
         ImVec2(0.f, 0.f), display, scale);
   }
-  ui_monitor_geometry_dirty |= changed;
-  SaveMonitorSettings();
+  if(session.open)session.geometry_changed|=changed;
+  else {
+    ui_monitor_geometry_dirty |= changed;
+    SaveMonitorSettings();
+  }
 }
 // i18n: end
 inline void CompleteDriverSettings() {
@@ -46210,6 +46250,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
           && hotkey_capture_target.load() == 0 && !ui::controller::state.binding_capture && bridge::HotkeyForeground()) {
     ApplyFrameGenerationHotkey(runtime);
   }
+  monitor_layout_runtime::Pump();
   if (monitor_mode_cycle_request.exchange(0) != 0) CycleMonitorMode();
   profile_ui::capability_validator = ValidateConfigurationCapability;
   profile_ui::interaction_busy = [] { return preset_ui::manager_geometry.was_open; };
@@ -46667,6 +46708,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
     ui_menu_page = *ui_return_page;
     ui_return_page.reset();
   }
+  if(ui_monitor_layout_session.open && !MonitorLayoutOnPage() && !ui_monitor_layout_session.close_requested)
+    monitor_layout_runtime::RequestClose();
   if (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING))
     ui_selected_pass = std::clamp(ui_selected_pass, 0, static_cast<int>(stack_passes.load()) - 1);
   ui::fold_scope = ui_menu_page * 8 + (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING) ? ui_selected_pass : 0);
@@ -46722,9 +46765,18 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
   std::optional<ui::ControllerGuide> controller_guide;
   if(ui::controller::gamepad_mode){
     const bool modal=ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel);
+    using Guide=ui::ControllerGuideContext;
+    Guide guide=Guide::DEFAULT;
+    if(!modal&&MonitorLayoutOnPage()&&!ui_monitor_layout_session.position_preview &&
+        !ImGui::GetIO().WantTextInput){
+      const auto hints=ui::monitor_layout::Hints(ui_monitor_layout_session.editor);
+      if(hints.mode==ui::monitor_layout::EditMode::MOVE)guide=Guide::MOVE;
+      else if(hints.mode==ui::monitor_layout::EditMode::RESIZE)guide=Guide::RESIZE;
+      else if(hints.card_actions)guide=Guide::CARD;
+    }
     controller_guide=ui::PlanControllerGuide(ui::controller::ConfirmButton(),ui::controller::BackButton(),
         ui::controller::EffectiveIconStyle(),!modal&&ui::controller::focus.adjustable&&ImGui::IsAnyItemActive(),
-        !modal&&menu_host.scroll_page==ui_menu_page&&menu_host.controller_scrollable);
+        !modal&&menu_host.scroll_page==ui_menu_page&&menu_host.controller_scrollable,guide);
   }
   const float footer_height=controller_guide?controller_guide->height+ImGui::GetStyle().ItemSpacing.y:0.f;
   // The settings scroller and its page tools form one native navigation
@@ -46968,7 +47020,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       }
 
       if (ui::SectionHeader("Runtime monitor", nullptr, "Restore monitor defaults",
-                            AnyModified({kMonitorSettings}) || !ui_runtime_monitor_state.minimal
+                            AnyModified({kMonitorSettings}) || ui_runtime_monitor_state.custom || !ui_runtime_monitor_state.minimal
                                 || ui_runtime_monitor_state.detailed || ui_runtime_monitor_state.trends
                                 || ui_runtime_monitor_state.background_opacity != ui::kDefaultMinimalBackgroundOpacity, &reset)) {
         ToggleSetting(text, kSetMonitorKeepVisible, "Keep monitor visible after closing the menu",
@@ -47027,6 +47079,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
   }
   ImGui::EndChild();
   if(controller_guide)ui::DrawControllerGuide(*controller_guide);
+  monitor_layout_runtime::DrawClosePrompt();
   ImGui::PopID();
   ui::fold_scope = -1;
 }
@@ -47207,6 +47260,7 @@ inline void DrawSharedMenuHost(reshade::api::effect_runtime* runtime, MenuHostSt
     }
     ImGui::EndChild();
   }
+  if (ui_classic_layout.load()) monitor_layout_runtime::DrawClosePrompt();
   SettleSlider(false);
   SettleDeferredSlider(false);
   nr_adaptive_editing.store(slider_pending != nullptr, std::memory_order_relaxed);
@@ -47456,6 +47510,8 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
     pad::xinput::Capture(active ? std::optional(sample.index) : std::nullopt, now);
   }
   if (!active) {
+    if(ui_monitor_layout_session.editor.mode!=ui::monitor_layout::EditMode::NONE)
+      ui_monitor_layout_session.editor.Cancel();
     if (!MenuOpen()) controller.binding_capture = false;
     pad::right_stick_y = 0.f;
     controller_host_navigation.Release();
@@ -47483,18 +47539,34 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
       || std::abs(sample.lx)>=.01f || std::abs(sample.ly)>=.01f || std::abs(sample.ry)>=.01f;
   const bool modal = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
   const bool editing = ImGui::IsAnyItemActive() || io.WantTextInput || hotkey_capture_target != 0;
-  bool back_to_widget = modal || editing;
+  auto local_sample=sample;
+  const auto shortcut_buttons=pad::MatchingShortcutButtons(sample.buttons,bindings);
+  local_sample.buttons&=~shortcut_buttons;
+  uint32_t local_pressed=edges.pressed&~shortcut_buttons;
+  if(edges.action){local_sample.buttons&=~edges.chord_buttons;local_pressed&=~edges.chord_buttons;}
+  ui::monitor_layout::ControllerResult local;
+  if(MonitorLayoutOnPage()&&!ui_monitor_layout_session.position_preview&&!modal&&!ui_monitor_layout_session.saving){
+    local=ui::monitor_layout::HandleController(&ui_monitor_layout_session.editor,local_sample,local_pressed,true,editing,now);
+    if(local.consumed){
+      controller.ConsumeHandoff(local.consumed&sample.buttons);
+      if(runtime)controller.PublishHandoff();
+    }
+    if(local.cancel_editor)monitor_layout_runtime::RequestClose();
+  }
+  local_pressed&=~local.consumed;
+  bool back_to_widget = modal || editing || local.block_native != 0 || local.cancel_editor;
   if (!modal && !editing) {
     using Nav = ui::menu_navigation::Page;
     const int current = ui::menu_navigation::PagePosition(static_cast<Nav>(ui_menu_page));
     const int count = static_cast<int>(ui::menu_navigation::kPageOrder.size());
-    const int direction = (edges.pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER ? 1 : 0)
-        - (edges.pressed & XINPUT_GAMEPAD_LEFT_SHOULDER ? 1 : 0);
+    const int direction = (local_pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER ? 1 : 0)
+        - (local_pressed & XINPUT_GAMEPAD_LEFT_SHOULDER ? 1 : 0);
     if (direction != 0 && !ui_classic_layout.load()) {
+      if(MonitorLayoutOnPage())ui_monitor_layout_session.editor.Cancel();
       ui_menu_page = static_cast<int>(ui::menu_navigation::PageAt((current + direction + count) % count));
       ui_return_page.reset();
     }
-    if (edges.pressed & pad::BackButton()) {
+    if (!local.cancel_editor && (local_pressed & pad::BackButton())) {
       if (ui_return_page) {
         ui_menu_page = *ui_return_page;
         ui_return_page.reset();
@@ -47521,12 +47593,16 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
   // the native focused control and uses its own compatible event queue.
   if (runtime) {
     pad::xinput::native_nav_block_buttons = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER
-        | (pad::focus.requested ? pad::ConfirmButton() : 0u) | (back_to_widget ? 0u : pad::BackButton());
+        | (pad::focus.requested ? pad::ConfirmButton() : 0u) | (back_to_widget ? 0u : pad::BackButton())
+        | local.block_native;
+    pad::xinput::native_nav_block_stick=local.block_native_stick;
     pad::xinput::native_nav_slot = static_cast<int>(sample.index);
   }
 #if defined(NR_NEXUS_TEST_DIRECT_IMGUI)
   else {
-    pad::QueueNavigation(io, sample,
+    local_sample.buttons&=~(local.block_native|local.consumed);
+    if(local.block_native_stick)local_sample.lx=local_sample.ly=0.f;
+    pad::QueueNavigation(io, local_sample,
         !pad::focus.requested.has_value() && !(controller.handoff_buttons & pad::ConfirmButton()),
         back_to_widget && !(controller.handoff_buttons & pad::BackButton()));
   }
@@ -48141,7 +48217,7 @@ inline void LoadConfiguration() {
   const auto global_version_raw = ReadPresentRestoreRaw("ConfigVersion");
   const auto profile_id = ReadPresentRestoreRaw("ProfileGameId");
   if (profile_id) section_has_settings = true;
-  for (const auto* key : {"ProfileBalancedInitialized", "UiTheme", "UiLanguage", "UiMode",
+  for (const auto* key : {"ProfileBalancedInitialized", "UiTheme", "UiLanguage", "UiMode", "UiMonitorCustom", "UiMonitorLayoutId",
                           "UiMonitorDetailed", "UiMonitorTrends", "UiMonitorMinimal", "UiMonitorVisible", "UiMonitorOpacity"}) {
     if (ReadPresentRestoreRaw(key)) {
       section_has_settings = true;
@@ -48159,6 +48235,17 @@ inline void LoadConfiguration() {
   ui_runtime_monitor_state.detailed = false;
   configuration::Get(nullptr, kConfigSection, "UiMonitorDetailed", ui_runtime_monitor_state.detailed);
   auto& monitor_state = ui_runtime_monitor_state;
+  monitor_state.custom=false;
+  monitor_state.custom_layout.reset();
+  monitor_state.custom_board_power=false;
+  auto& layout_session=ui_monitor_layout_session;
+  layout_session.selected_id=ReadPresentRestoreRaw("UiMonitorLayoutId").value_or("");
+  layout_session.restore_custom=false;
+  configuration::Get(nullptr,kConfigSection,"UiMonitorCustom",layout_session.restore_custom);
+  layout_session.restore_pending=!layout_session.selected_id.empty();
+  layout_session.load_attempted=false;
+  layout_session.loaded=false;
+  layout_session.saved.clear();
   const bool new_monitor = first_install_evidence == profile_ui::FirstInstallEvidence::PROVEN_EMPTY;
   monitor_state.minimal = new_monitor;
   if (!configuration::Get(nullptr, kConfigSection, "UiMonitorMinimal", monitor_state.minimal) && new_monitor) {

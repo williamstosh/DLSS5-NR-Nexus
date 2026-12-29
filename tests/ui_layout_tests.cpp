@@ -21,6 +21,9 @@
 #include "runtime_monitor_cases.hpp"
 #include "monitor_history_cases.hpp"
 #include "monitor_hud_cases.hpp"
+#include "monitor_layout_cases.hpp"
+#include "monitor_layout_editor_cases.hpp"
+#include "monitor_layout_storage_cases.hpp"
 #include "notice_position_cases.hpp"
 #include "frame_metrics_cases.hpp"
 
@@ -623,6 +626,9 @@ int main() {
   RunFrameMetricsCases(check);
   RunNoticePositionCases(check);
   RunMonitorHudCases(check);
+  RunMonitorLayoutCases(check);
+  RunMonitorLayoutEditorCases(check);
+  RunMonitorLayoutStorageCases(check);
   std::printf("summary scenarios=%u languages=%d max_delta_y=%.3f px checks=%u failures=%u\n",
               scenarios, ui::kLanguageCount, max_delta, checks, failures);
   ImGui::DestroyContext();

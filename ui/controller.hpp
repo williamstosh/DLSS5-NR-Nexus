@@ -194,6 +194,7 @@ inline std::atomic_int captured_slot{-1};
 // is mapped to the active Nexus controller; game and add-on reads stay native.
 inline std::atomic_int native_nav_slot{-1};
 inline std::atomic_uint32_t native_nav_block_buttons{0};
+inline std::atomic_bool native_nav_block_stick{false};
 // A consumed host transfer or close belongs to its original press until the
 // physical controller releases it. Keep this separate from menu-wide capture
 // so the game can immediately regain every other button and axis after close.
@@ -281,6 +282,7 @@ DWORD WINAPI ReadState(DWORD index, XINPUT_STATE* state) {
           | HandoffButtons(handoff, physical_index) | MatchingShortcutButtons(physical, bindings));
       state->Gamepad.bLeftTrigger = 0;
       state->Gamepad.bRightTrigger = 0;
+      if(native_nav_block_stick.load(std::memory_order_acquire))state->Gamepad.sThumbLX=state->Gamepad.sThumbLY=0;
       state->Gamepad.wButtons = static_cast<WORD>(MapNavigationButtons(state->Gamepad.wButtons));
     } else {
       const auto epoch = capture_epochs[index].load(std::memory_order_acquire);
@@ -464,6 +466,7 @@ template <class OnRemoval>
 void Shutdown(bool terminating, OnRemoval on_removal) {
   native_nav_slot = -1;
   native_nav_block_buttons = 0;
+  native_nav_block_stick = false;
   held_handoff = 0;
   SetCapturedSlot(-1);
   devices::Shutdown(terminating);

@@ -6879,7 +6879,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(items.contains(section), "General exposes the monitor layout controls");
       if ((items.at(section).status & ImGuiItemStatusFlags_Opened) == 0) click(items.at(section));
       click(find("layout_edit"));
-      if (!runtime::ui_runtime_monitor_state.detailed) click(find("monitor_details"));
+      check(runtime::ui_monitor_layout_session.open, "existing monitor action opens the shared layout editor");
+      click(find("monitor_layout_position_preview"));
       const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
       check(monitor != nullptr && monitor->Active && (monitor->Flags & ImGuiWindowFlags_ChildWindow) == 0,
             "narrow runtime details remain an independent window");
@@ -6890,7 +6891,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(action.rect.Min.y >= action.window->InnerRect.Min.y && action.rect.Max.y <= action.window->InnerRect.Max.y,
               "runtime detail navigation must remain visible outside the scrolling status body");
       }
-      interaction = "real Overview monitor toggle, General layout editor and detailed view; GPU-complete data is synthetic";
+      interaction = "real Overview monitor toggle, General DIY editor and independent position preview; GPU data is synthetic";
+
     } else if (scenario.action.starts_with("diagnostics-")) {
       diagnostic = &card;
       frame(diagnostic); frame(diagnostic); frame(diagnostic);
@@ -8071,6 +8073,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::independent_fg_saved.initial_disk_observed = saved_fg_disk_observed;
       runtime::independent_fg_saved.next_disk_check_ns.store(saved_fg_disk_check_ns);
       ++runtime::independent_fg_saved.revision;
+    }
+    if (scenario.action == "status-details") {
+      runtime::monitor_layout_runtime::EndEditor();
     }
     runtime::monitor_requested = false;
     runtime::monitor_keep_visible = true;

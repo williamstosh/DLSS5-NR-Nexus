@@ -26,7 +26,7 @@ $executable = Join-Path $OutputDirectory 'ui-layout-tests.exe'
 $sources = @((Join-Path $SourceRoot 'tests/ui_layout_tests.cpp'))
 $sources += @('imgui.cpp','imgui_draw.cpp','imgui_tables.cpp','imgui_widgets.cpp') | ForEach-Object { Join-Path $imguiRoot $_ }
 if (-not $SnapshotMode -and -not $DevControlOnly -and -not $MonitorSessionMode) {
-$arguments = @('/nologo','/std:c++20','/EHsc','/O2','/MT','/utf-8','/DNOMINMAX',"/I$SourceRoot","/I$imguiRoot")
+$arguments = @('/nologo','/std:c++20','/EHsc','/O2','/MT','/utf-8','/DNOMINMAX',"/I$SourceRoot","/I$imguiRoot","/I$HostRoot/external/json/include")
 $arguments += $sources
 $arguments += @("/Fo$OutputDirectory/", "/Fe$executable")
 Register-TestCompilerOutput $OutputDirectory -ObjectPath @($sources | ForEach-Object { Join-Path $OutputDirectory ([IO.Path]::GetFileNameWithoutExtension($_) + '.obj') }) -ExecutablePath $executable

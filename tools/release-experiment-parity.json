@@ -3084,7 +3084,11 @@
         ["presentmon_metrics.hpp", "class Aggregator"],
         ["presentmon_hardware.hpp", "class Subscription"],
         ["tools/presentmon/power_worker.hpp", "class BoardPowerWorker"],
-        ["ui/monitor_instruments.hpp", "inline void DrawDefault("]
+        ["ui/monitor_instruments.hpp", "inline void DrawDefault("],
+          ["ui/monitor_layout.hpp", "struct Document"],
+          ["ui/monitor_layout_editor.hpp", "inline void DrawEditor("],
+          ["ui/monitor_layout_storage.hpp", "inline Result Execute("],
+          ["monitor_layout_runtime.hpp", "inline void Pump()"]
       ],
       "cases": [
         {

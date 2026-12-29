@@ -136,7 +136,8 @@ inline void DrawShortcutSentence(std::string_view sentence, controller::ChordGly
   }
 }
 
-enum class ControllerGuideKind { BUTTON, ADJUST, SCROLL };
+enum class ControllerGuideKind { BUTTON, ADJUST, SCROLL, DIRECTION };
+enum class ControllerGuideContext { DEFAULT, CARD, MOVE, RESIZE };
 struct ControllerGuideItem {
   ControllerGuideKind kind;
   uint32_t button = 0;
@@ -145,24 +146,32 @@ struct ControllerGuideItem {
   float glyph_width = 0.f, text_height = 0.f;
 };
 struct ControllerGuide {
-  std::array<ControllerGuideItem,3> items{};
+  std::array<ControllerGuideItem,5> items{};
   size_t count=0;
   float height=0.f, width=0.f, font=0.f, glyph=0.f;
   uint32_t style=1;
 };
-inline ControllerGuide PlanControllerGuide(uint32_t confirm,uint32_t back,uint32_t style,bool adjusting,bool scrollable) {
+inline ControllerGuide PlanControllerGuide(uint32_t confirm,uint32_t back,uint32_t style,bool adjusting,bool scrollable,
+    ControllerGuideContext context=ControllerGuideContext::DEFAULT) {
   ControllerGuide guide{.width=(std::max)(1.f,ImGui::GetContentRegionAvail().x),.font=SmallFontSize(),.style=style};
   StyleScope guide_font_scope; guide_font_scope.FontSize(guide.font);
   guide.glyph=guide.font*1.15f;
-  guide.items[guide.count++]={adjusting?ControllerGuideKind::ADJUST:ControllerGuideKind::BUTTON,confirm,
-      adjusting?Tr("Adjust"):Tr("Confirm")};
-  guide.items[guide.count++]={ControllerGuideKind::BUTTON,back,Tr("Back")};
-  if(scrollable)guide.items[guide.count++]={ControllerGuideKind::SCROLL,XINPUT_GAMEPAD_RIGHT_THUMB,Tr("Scroll")};
+  if(context==ControllerGuideContext::CARD){
+    guide.items[guide.count++]={ControllerGuideKind::BUTTON,XINPUT_GAMEPAD_X,Tr("Resize")};
+    guide.items[guide.count++]={ControllerGuideKind::BUTTON,XINPUT_GAMEPAD_Y,Tr("Move")};
+  }else if(context==ControllerGuideContext::MOVE||context==ControllerGuideContext::RESIZE){
+    guide.items[guide.count++]={ControllerGuideKind::DIRECTION,0,Tr(context==ControllerGuideContext::MOVE?"Move":"Resize")};
+  }
+  guide.items[guide.count++]={adjusting&&context==ControllerGuideContext::DEFAULT?ControllerGuideKind::ADJUST:ControllerGuideKind::BUTTON,confirm,
+      Tr(adjusting&&context==ControllerGuideContext::DEFAULT?"Adjust":"Confirm")};
+  guide.items[guide.count++]={ControllerGuideKind::BUTTON,back,Tr(context==ControllerGuideContext::MOVE||context==ControllerGuideContext::RESIZE?"Cancel":"Back")};
+  if(scrollable&&context!=ControllerGuideContext::MOVE&&context!=ControllerGuideContext::RESIZE)guide.items[guide.count++]={ControllerGuideKind::SCROLL,XINPUT_GAMEPAD_RIGHT_THUMB,Tr("Scroll")};
   const float padding=guide.font*.30f, gap=guide.font*.65f;
   float x=0.f,y=padding,row_height=0.f;
   for(size_t i=0;i<guide.count;++i){
     auto& item=guide.items[i];
     item.glyph_width=item.kind==ControllerGuideKind::ADJUST?guide.glyph*2.2f:
+        item.kind==ControllerGuideKind::DIRECTION?guide.glyph*4.6f:
         item.kind==ControllerGuideKind::SCROLL?guide.glyph*1.6f:controller::ButtonGlyphWidth(item.button,guide.glyph);
     const float text_max=(std::max)(1.f,guide.width-item.glyph_width-padding);
     const auto text=ImGui::CalcTextSize(item.label,nullptr,false,text_max);
@@ -187,6 +196,10 @@ inline void DrawControllerGuide(const ControllerGuide& guide) {
     if(item.kind==ControllerGuideKind::ADJUST){
       controller::DrawButtonGlyph(list,icon,guide.glyph,XINPUT_GAMEPAD_DPAD_LEFT,guide.style,colors);
       controller::DrawButtonGlyph(list,ImVec2(icon.x+guide.glyph*1.2f,icon.y),guide.glyph,XINPUT_GAMEPAD_DPAD_RIGHT,guide.style,colors);
+    }else if(item.kind==ControllerGuideKind::DIRECTION){
+      constexpr uint32_t dirs[]={XINPUT_GAMEPAD_DPAD_LEFT,XINPUT_GAMEPAD_DPAD_UP,XINPUT_GAMEPAD_DPAD_DOWN,XINPUT_GAMEPAD_DPAD_RIGHT};
+      for(size_t i=0;i<std::size(dirs);++i)
+        controller::DrawButtonGlyph(list,ImVec2(icon.x+guide.glyph*1.2f*i,icon.y),guide.glyph,dirs[i],guide.style,colors);
     }else{
       controller::DrawButtonGlyph(list,icon,guide.glyph,item.button,guide.style,colors);
       if(item.kind==ControllerGuideKind::SCROLL){

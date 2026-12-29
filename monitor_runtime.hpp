@@ -934,8 +934,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     // The monitor owner is the actual native presentation/processing
     // device (including the separately registered Carrier). Query identity
     // only when a power subscriber or its owner changes.
-    const bool board_power = monitor_requested.load(std::memory_order_relaxed)
-        && ui_runtime_monitor_state.WantsBoardPower();
+    const bool board_power = MonitorBoardDemand();
     if (board_power) {
       const auto* device = owner->get_device();
       if (!cadence.power_requested || cadence.power_device != device
@@ -955,7 +954,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         .board_power = board_power});
   }
   const auto& measured = external.metrics;
-  if (need_monitor && monitor_requested.load(std::memory_order_relaxed)) {
+  if (need_monitor && MonitorInstrumentDemand()) {
     cadence.instrument_receipt.Update(measured, external.board_power);
   }
   // Native Streamline may acknowledge the recording but omit its exact SDK
@@ -1126,7 +1125,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       cached.card.frame_gen_multiplier = cached.monitor.card.frame_gen_multiplier = 0;
     }
     cached.monitor.output_rates = output_rates;
-    if (need_monitor && monitor_requested.load(std::memory_order_relaxed)) {
+    if (need_monitor && MonitorInstrumentDemand()) {
       cached.monitor.instruments.CopyDisplayFrom(cadence.instrument_receipt);
     }
     cached.streamline = streamline;
@@ -1582,7 +1581,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   ui::MonitorInputs monitor{.card = card, .now_ns = now, .output_rates = output_rates, .fg_pacing_owner = pacing_owner};
   monitor.summary = summary;
   monitor.fg_state = fg_feature(independent_fg);
-  if (need_monitor && monitor_requested.load(std::memory_order_relaxed)) {
+  if (need_monitor && MonitorInstrumentDemand()) {
     monitor.instruments.CopyDisplayFrom(cadence.instrument_receipt);
   }
   monitor.instruments.fg_off = monitor.fg_state == ui::MonitorFeatureState::OFF;
@@ -1991,6 +1990,9 @@ inline void RestoreMonitorModeDefaults() {
   state.minimal = true;
   state.detailed = false;
   state.trends = false;
+  state.custom=false;
+  ui_monitor_layout_session.restore_custom=false;
+  monitor_layout_runtime::PersistSelection();
   state.background_opacity = ui::kDefaultMinimalBackgroundOpacity;
   state.fit_content = state.auto_fit;
   ui_monitor_geometry_dirty = true;
@@ -2048,7 +2050,12 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
   if (!menu && !MenuOpen()) {
     ui_monitor_edit_requested = false;
   }
-  if (shutting_down.load() || !monitor_requested.load()) return;
+  auto& layout_session=ui_monitor_layout_session;
+  const bool editor_visible=MonitorLayoutVisible(menu);
+  if(editor_visible&&!layout_session.position_preview)return;
+  const bool layout_preview=editor_visible&&layout_session.position_preview;
+  if (shutting_down.load() || (!monitor_requested.load()&&!layout_preview)) return;
+  auto& draw_state=layout_preview?layout_session.draft_state:ui_runtime_monitor_state;
   const auto* owner = monitor_runtime.load();
   if (runtime != nullptr && owner != nullptr && runtime != owner) return;
   const auto epoch = monitor_observation_epoch.load();
@@ -2083,16 +2090,16 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
   const auto prep_begin = read_probe_clock();
 #endif
   RefreshUiLanguage();
-  const bool record_history = ui_runtime_monitor_state.trends;
+  const bool record_history = draw_state.trends&&!draw_state.custom&&!layout_preview;
   PrepareMonitorHistory(record_history);
   UpdateMonitorCadence(runtime);
-  const bool interactive = ui_monitor_edit_requested && (menu || MenuOpen());
+  const bool interactive = layout_preview || (ui_monitor_edit_requested && (menu || MenuOpen()));
   if (!interactive && runtime != nullptr) {
     const auto window = static_cast<HWND>(runtime->get_hwnd());
     // A hidden swapchain's last image can be stretched when its window first appears.
     if (IsWindow(window) && !IsWindowVisible(window)) {
       // Keep the monitor state warm without drawing.
-      RefreshMonitorSnapshot(true, nullptr, !ui_runtime_monitor_state.minimal);
+      RefreshMonitorSnapshot(true, nullptr, !draw_state.minimal&&!draw_state.custom);
       if (++ui_monitor_hidden_requests == 1) {
         const auto extent = ImGui::GetIO().DisplaySize;
         std::ostringstream message;
@@ -2102,10 +2109,11 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
       return;
     }
   }
-  const auto& snapshot = RefreshMonitorSnapshot(true, nullptr, interactive || !ui_runtime_monitor_state.minimal);
+  const auto& snapshot = RefreshMonitorSnapshot(true, nullptr, interactive || (!draw_state.minimal&&!draw_state.custom));
   ui_monitor_drawn_frame = ImGui::GetFrameCount();
   ui::SetTheme(ui_theme_choice.load());
-  ui_runtime_monitor_state.open = true;
+  draw_state.open = true;
+  const bool previous_custom=draw_state.custom;
   monitor_snapshot.monitor.history = (record_history ? &monitor_history.values : nullptr);
   monitor_snapshot.monitor.now_ns = SteadyNowNs();
   // Only layout editing draws a title, so the passive path need not resolve
@@ -2125,17 +2133,17 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
   const auto draw_begin = read_probe_clock();
   ui::MonitorActions actions;
   if (!probe_no_draw) {
-    actions = ui::DrawRuntimeMonitor(snapshot.monitor, &ui_runtime_monitor_state, nullptr, interactive, true);
+    actions = ui::DrawRuntimeMonitor(snapshot.monitor, &draw_state, nullptr, interactive, true);
   }
   const auto draw_end = read_probe_clock();
 #else
   if (interactive && !ui_monitor_was_interactive && !ui::controller::gamepad_mode) ImGui::SetNextWindowFocus();
   ui_monitor_was_interactive = interactive;
-  const auto actions = ui::DrawRuntimeMonitor(snapshot.monitor, &ui_runtime_monitor_state, nullptr, interactive, true);
+  const auto actions = ui::DrawRuntimeMonitor(snapshot.monitor, &draw_state, nullptr, interactive, true);
 #endif
   if (ui_monitor_hidden_requests != 0) {
     const auto extent = ImGui::GetIO().DisplaySize;
-    const auto size = ui_runtime_monitor_state.geometry.size;
+    const auto size = draw_state.geometry.size;
     std::ostringstream message;
     message << "monitor drawn after hidden requests=" << std::exchange(ui_monitor_hidden_requests, 0)
             << ", viewport=" << extent.x << 'x' << extent.y << ", card=" << size.x << 'x' << size.y
@@ -2145,6 +2153,18 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
   if (actions.open_diagnostics) {
     ui_open_diagnostics = true;
     ui_monitor_edit_requested = false;
+  }
+  if(actions.open_layout_editor) {
+    ui_menu_page=static_cast<int>(ui::menu_navigation::Page::GENERAL);
+    monitor_layout_runtime::StartEditor(nullptr);
+  }
+  if(layout_preview){
+    layout_session.geometry_changed|=actions.settings_changed||(actions.geometry_changed&&ImGui::IsMouseDown(ImGuiMouseButton_Left));
+    if(!draw_state.open){layout_session.position_preview=false;ui_monitor_edit_requested=false;}
+  }else{
+  if(previous_custom!=draw_state.custom) {
+    layout_session.restore_custom=false;
+    monitor_layout_runtime::PersistSelection();
   }
   if (!ui_runtime_monitor_state.open) {
     std::unique_lock visibility_lock(monitor_visibility_mutex);
@@ -2161,6 +2181,7 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
       || ui_monitor_saved_detailed != ui_runtime_monitor_state.detailed
       || ui_monitor_saved_minimal != ui_runtime_monitor_state.minimal;
   SaveMonitorSettings();
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (probe_active) {
     const auto prep_end = read_probe_clock();
