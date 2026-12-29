@@ -414,7 +414,9 @@ namespace NexusSetup
                 if(f.Availability!="Available"||f.Default==null)throw new InvalidOperationException("The selected profile requires an unresolved setting: "+f.Key);
                 string raw;
                 if(customChanges==null||!customChanges.TryGetValue(f.Key,out raw)){
-                    raw=ini.Read(RuntimeSection,f.Key);
+                    // This selection and the explicit edits are one transaction.
+                    // Exact staged values own the profile comparison snapshot.
+                    if(customId!=null||!gameChanges.TryGetValue(f.Key,out raw))raw=ini.Read(RuntimeSection,f.Key);
                     if(d.SingleProfiles&&raw==null){
                         if(customId!=null&&f.InheritMissing)continue;
                         if(f.Key=="NRDLSSMFGDynamic")raw=ImplicitMfgRate(d,key=>ini.Read(RuntimeSection,key))?"1":"0";
@@ -469,6 +471,18 @@ namespace NexusSetup
                     }
                 }
                 slot["snapshot"]=stored;slot["template_version"]=Get(d.Contract,"templateVersion");slot["populated"]=true;
+            }
+            // Previous Manager previews inferred the three pass mask follow
+            // members from numeric fallback literals. Normalize only that
+            // known legacy representation before writing the current profile.
+            foreach(var fields in ProfileFields(profile))if(fields!=null)for(int pass=2;pass<=4;pass++){
+                var key="NRPass"+pass+"ControlMaskFollowPass1";
+                object value;
+                var contractField=d.Fields.FirstOrDefault(f=>f.Key==key&&f.Kind=="boolean");
+                if(contractField!=null&&fields.TryGetValue(key,out value)&&!(value is bool)){
+                    var raw=Str(value);
+                    if(raw=="0"||raw=="1")fields[key]=raw=="1";
+                }
             }
             // Keep the digest-bound resource-strategy extension exactly as the runtime does.
             var strategies=new List<object>();bool any=false;

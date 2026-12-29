@@ -57,6 +57,7 @@ class NnmConfigHarness {
     TestRestoreAdapters(svc,exe,"2.3.0",root);
     var d=svc.Open(exe,"2.3.0",ini);
     Check(d.Fields.Count>200,"historical field contract");
+    Check(Enumerable.Range(2,3).All(pass=>Field(d,"NRPass"+pass+"ControlMaskFollowPass1").Kind=="boolean"),"historical PassControlMask follows production boolean type");
     Check(Field(d,"NRIndependentFGBackend").Choices["3"]=="NVIDIA DLSS-MFG"&&Field(d,"NRDLSSMFGModel").Choices.Count==0,
         "2.3 retains historical output label and numeric model editor");
     Check(Field(d,"NRFrameGenerationInput").Group=="Frame generation"&&Field(d,"NRPass2Preset").Choices.Count==0
@@ -287,6 +288,41 @@ class NnmConfigHarness {
     backup[estimation]=true;backup[mode]=0;
     Check(import(d,"full",backup).Count==1&&import(d,"full",backup)[mode]=="0","Full explicit follow-game prevents migration");
     if(d.SingleProfiles){
+        var maskIni=Path.Combine(root,"manager-mask-type.ini");
+        File.WriteAllText(maskIni,"[RenoDX.DLSS5]\nNRIntensity=0.75\n");
+        var maskDoc=svc.Open(exe,version,maskIni);
+        var maskRequest=svc.PresetValues(maskDoc,"official_lite");
+        maskRequest["NRIntensity"]="0.9";
+        maskRequest["NRPass2ControlMaskFollowPass1"]="0";
+        Check(Enumerable.Range(2,3).All(pass=>Field(maskDoc,"NRPass"+pass+"ControlMaskFollowPass1").Kind=="boolean"),
+            "current PassControlMask actual member type is boolean in the Manager contract");
+        Check(svc.Save(maskDoc,maskRequest).Status=="Saved","save one official selection with explicit model strength");
+        var maskProfile=maskDoc.Profile;
+        var maskLast=NnmConfigService.Obj(maskProfile["last_applied"]);
+        var maskSlot=NnmConfigService.Obj(NnmConfigService.Obj(maskProfile["slots"])["official_lite"]);
+        var maskOverrides=NnmConfigService.Obj(maskSlot["overrides"]);
+        Check(Math.Abs(Convert.ToDouble(maskLast["NRIntensity"])-0.9)<0.00001
+            &&Math.Abs(Convert.ToDouble(maskOverrides["NRIntensity"])-0.9)<0.00001
+            &&Object.Equals(maskLast["NRPass2ControlMaskFollowPass1"],false)
+            &&Object.Equals(maskLast["NRPass3ControlMaskFollowPass1"],true)
+            &&Object.Equals(maskLast["NRPass4ControlMaskFollowPass1"],true)
+            &&File.ReadAllText(maskIni).Contains("NRIntensity=0.9"),
+            "official explicit strength and all three real mask booleans serialize with exact current semantics");
+        // Reopen a file produced by the earlier Manager preview. The next
+        // profile save preserves existing selections and restores actual types.
+        var malformed=NnmConfigService.Obj(maskSlot["snapshot"]);
+        malformed["NRPass2ControlMaskFollowPass1"]=0;
+        malformed["NRPass3ControlMaskFollowPass1"]=1;
+        maskLast["NRPass4ControlMaskFollowPass1"]=1;
+        File.WriteAllText(maskDoc.ProfilePath,json.Serialize(maskProfile),new UTF8Encoding(false));
+        maskDoc=svc.Open(exe,version,maskIni);
+        Check(svc.Save(maskDoc,svc.PresetValues(maskDoc,"official_lite")).Status=="Saved","repair known earlier preview mask types on explicit save");
+        maskSlot=NnmConfigService.Obj(NnmConfigService.Obj(maskDoc.Profile["slots"])["official_lite"]);
+        Check(Object.Equals(NnmConfigService.Obj(maskSlot["snapshot"])["NRPass2ControlMaskFollowPass1"],false)
+            &&Object.Equals(NnmConfigService.Obj(maskSlot["snapshot"])["NRPass3ControlMaskFollowPass1"],true)
+            &&Math.Abs(Convert.ToDouble(NnmConfigService.Obj(maskDoc.Profile["last_applied"])["NRIntensity"])-0.9)<0.00001,
+            "historical numeric mask snapshot repaired while explicit strength survives");
+        Console.WriteLine("MANAGER_STRICT_PROFILE "+maskDoc.ProfilePath);
         TestRestoreAdapters(svc,exe,version,root);
         if(d.Fields.Any(f=>f.Key=="UiGamepadMenuChord")){
             var modernIni=Path.Combine(root,"uiux-native.ini");

@@ -193,9 +193,16 @@ def export(ref,version):
         kind=("boolean" if isinstance(default,bool) else "integer" if isinstance(default,int) else "number" if isinstance(default,float) else "unknown")
         if binding:
             atom=re.search(r'\bstd::atomic(?:_(bool|uint32_t)|\s*<\s*(float|uint32_t|bool)\s*>)\s+'+re.escape(binding.split("::")[-1].split("[")[0])+r'\b',texts["dlssnr.hpp"])
+            # Extra pass settings bind into an array of actual struct members,
+            # whose atomic type can differ from the numeric fallback literal.
+            mask_member=re.fullmatch(r'pass_control_mask\[\d+\]\.([\w]+)',binding)
+            if mask_member:
+                mask_struct=re.search(r'\bstruct PassControlMask\s*\{(.*?)^\};',texts["dlssnr.hpp"],re.S|re.M)
+                atom=re.search(r'\bstd::atomic(?:_(bool|uint32_t)|\s*<\s*(float|uint32_t|bool)\s*>)\s+'+re.escape(mask_member[1])+r'\b',mask_struct[1]) if mask_struct else None
             if atom:
                 at=atom[1] or atom[2]
                 kind={"bool":"boolean","uint32_t":"integer","float":"number"}[at]
+                if at=="bool" and default is not None: default=bool(default)
         adapters={"UiLanguage":("string","auto"),"UiMode":("string","modern"),"UiTheme":("string","cyber_neon"),"UiHudAnchor":("integer",-1),"UiHudOffsetX":("number",0.0),"UiHudOffsetY":("number",0.0),"DedupeMode":("integer",resolve("defaults::kDedupeMode",maps)),"ListStateMode":("integer",resolve("defaults::kListStateMode",maps)),"NRIndependentXeFGStreamline":("unknown",None),"NRIndependentVFGPreferDriverPacing":("unknown",None),"EnableHooks":("integer",None),"DX11Source":("string",None),"ForeignNr":("string",None),"NRPresentHdrPedestalPolicy":("integer",resolve("DEFAULT_POLICY",maps,"present_hdr_pedestal_policy.hpp")),"NRPresentRestoreScope":("integer",resolve("Scope::FINAL_PRESENT_AND_PRE_FG",maps,"present_restore_scope.hpp"))}
         if key in adapters:kind,default=adapters[key]
         if kind=="unknown" or (default is None and key not in ("EnableHooks","DX11Source","ForeignNr")): issues.append(key+" "+expr)
