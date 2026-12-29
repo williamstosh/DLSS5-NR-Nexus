@@ -14,8 +14,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <cstring>
 #include <span>
 
+#include "scene_rule.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/d3d12_bindings.h"
 
 namespace renodx::addons::dlss5::scene_feed::shader_dx12 {
@@ -23,6 +26,7 @@ namespace api = reshade::api;
 namespace bind = ::scene_feed::d3d12_bindings;
 
 struct Shader {
+  uint64_t fingerprint = 0;
   ::scene_feed::shader_threads::Group threads{};
   bool reflected = false;
   bool graphics_writes = false;
@@ -34,6 +38,15 @@ inline Shader Read(const api::shader_desc& code, std::span<const api::pipeline_s
   Shader shader{};
   if (graphics.empty()) {
     shader.threads = ::scene_feed::shader_threads::Read(code.code, code.code_size);
+  }
+  // DXBC and DXIL containers carry their compiler checksum after the
+  // magic. A stripped checksum leaves the normal discovery path intact.
+  if (code.code && code.code_size >= 20 && std::memcmp(code.code, "DXBC", 4) == 0) {
+    std::array<uint64_t, 2> digest;
+    std::memcpy(digest.data(), static_cast<const uint8_t*>(code.code) + 4, sizeof(digest));
+    if (digest[0] || digest[1]) {
+      shader.fingerprint = database::Layout({digest[0], digest[1]});
+    }
   }
   const auto reflect = [&](const api::shader_desc& stage, Shader* info) {
     info->reflected = bind::ReadShader(stage.code, stage.code_size, info->ranges.data(),

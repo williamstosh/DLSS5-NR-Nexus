@@ -95,6 +95,7 @@ struct ResourceFact {
 };
 
 struct Device {
+  fsr::ConstantSites constants;
   std::unordered_map<Resource*, ResourceFact> allocations;
   std::unordered_map<uint64_t, RawView> views;
   std::map<std::pair<uint64_t, uint32_t>, Descriptor> descriptors;
@@ -491,14 +492,20 @@ inline void Dispatch(List* list, UINT x, UINT y, UINT z) {
   if (layout == device.layouts.end() || pipeline == device.shaders.end()) return;
   const auto& shader = pipeline->second.Resolve();
   std::vector<fsr::Binding> reads, writes;
-  std::vector<Buffer> cbvs;
+  struct Cbv {
+    Buffer source;
+    uint64_t location;
+  };
+  std::vector<Cbv> cbvs;
   bool unknown_writes = false;
   const auto append = [&](auto& fields, const fsr::Binding& image) {
     if (std::ranges::none_of(fields, [&](const auto& field) { return field.resource == image.resource; })) fields.push_back(image);
   };
   for (size_t i = 0; i < layout->second.size() && i < rec.arguments.size(); ++i) {
     const auto& arg = rec.arguments[i];
-    if (arg.buffer.range.buffer.handle) cbvs.push_back(arg.buffer);
+    if (arg.buffer.range.buffer.handle) {
+      cbvs.push_back({arg.buffer, (uint64_t{1} << 62) | i});
+    }
     if (!arg.table.handle) continue;
     const auto [heap, offset] = HeapOffset(rec.device, arg.table, 0, 0);
     if (!heap) continue;
@@ -521,7 +528,9 @@ inline void Dispatch(List* list, UINT x, UINT y, UINT z) {
         const auto descriptor = device.descriptors.find({heap, offset + range.binding + slot});
         if (descriptor == device.descriptors.end()) continue;
         const auto& value = descriptor->second;
-        if (constant && value.buffer.range.buffer.handle) cbvs.push_back(value.buffer);
+        if (constant && value.buffer.range.buffer.handle) {
+          cbvs.push_back({value.buffer, (uint64_t{2} << 62) | (uint64_t{i} << 32) | (range.binding + slot)});
+        }
         const auto& view = value.view;
         const auto found = device.allocations.find(view.resource);
         if (!view.resource || found == device.allocations.end() || found->second.generation != view.allocation) {
@@ -552,24 +561,34 @@ inline void Dispatch(List* list, UINT x, UINT y, UINT z) {
   for (const auto& write : writes) rec.operations.push_back({.resource = write.resource});
   const auto match = rec.upscaler.Dispatch(1, {reads, writes, x, y, z, shader.threads, unknown_writes},
       [&](auto accept) {
-        for (const auto& arg : rec.arguments) {
-          const auto words = std::countr_one(arg.words);
-          if (words && accept(std::span(arg.constants).first(words))) return;
+        std::array<size_t, std::tuple_size_v<decltype(rec.arguments)>> roots;
+        size_t root_count = 0;
+        for (size_t i = 0; i < rec.arguments.size(); ++i) {
+          if (rec.arguments[i].words & 1) {
+            roots[root_count++] = i;
+          }
         }
         std::array<float, 128> values{};
-        for (const auto& source : cbvs) {
+        device.constants.Read(shader.fingerprint, root_count + cbvs.size(), [&](size_t i) {
+          return (i < root_count ? uint64_t{roots[i]} : cbvs[i - root_count].location);
+        }, [&](size_t i) {
+          if (i < root_count) {
+            const auto& arg = rec.arguments[roots[i]];
+            return accept(std::span(arg.constants).first(std::countr_one(arg.words)));
+          }
+          const auto& source = cbvs[i - root_count].source;
           const auto& cbv = source.range;
           auto* buffer = reinterpret_cast<Resource*>(cbv.buffer.handle);
           const auto live = device.allocations.find(buffer);
-          if (live == device.allocations.end() || live->second.generation != source.allocation) continue;
+          if (live == device.allocations.end() || live->second.generation != source.allocation) return false;
           D3D12_HEAP_PROPERTIES heap{};
-          if (FAILED(buffer->GetHeapProperties(&heap, nullptr)) || !fsr::CpuUploadHeap(heap.Type)) continue;
+          if (FAILED(buffer->GetHeapProperties(&heap, nullptr)) || !fsr::CpuUploadHeap(heap.Type)) return false;
           const auto desc = buffer->GetDesc();
-          if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || cbv.offset >= desc.Width) continue;
+          if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || cbv.offset >= desc.Width) return false;
           const auto bytes = (std::min)({cbv.size, desc.Width - cbv.offset, uint64_t{sizeof(values)}});
           const auto words = fsr::ReadCpuUpload(buffer, cbv.offset, bytes, values);
-          if (words && accept(std::span(values).first(words))) return;
-        }
+          return words && accept(std::span(values).first(words));
+        });
       });
   if (match) rec.operations.push_back({.kind = Operation::MATCH, .match = std::make_shared<fsr::Match>(*match)});
 }

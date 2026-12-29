@@ -160,11 +160,13 @@ class TaaConstants12 {
     list->SetComputeRootUnorderedAccessView(2, result.storage->GetGPUVirtualAddress());
     // Only retain layout and clocks. The application buffers and VAs are
     // borrowed for the command above, never dereferenced after this recording.
-    result.sample = {.region = current.region, .frame = current.frame, .generation = current.generation,
-                     .shape = current.shape, .pipeline = current.pipeline};
+    result.sample = {.color = {.format = current.color.format}, .region = current.region,
+                     .frame = current.frame, .generation = current.generation,
+                     .shape = current.shape, .pipeline = current.pipeline, .shader_layout = current.shader_layout};
+    const auto selected = history_.DeferredSource(current);
     for (UINT i = 0; i < current.unreadable.size(); ++i) {
       const auto& source = current.unreadable[i];
-      if (!source.bytes) continue;
+      if (!source.bytes || (selected && i != *selected)) continue;
       const UINT copy[]{source.bytes / 16, i * (BLOCK / 16)};
       list->SetComputeRootConstantBufferView(0, source.address);
       list->SetComputeRoot32BitConstants(1, 2, copy, 0);
@@ -175,7 +177,9 @@ class TaaConstants12 {
     const D3D12_RESOURCE_BARRIER leaving{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         .Transition = {result.storage.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE}};
     list->ResourceBarrier(1, &leaving);
-    list->CopyBufferRegion(result.readback.Get(), 0, result.storage.Get(), 0, BYTES);
+    const UINT offset = (selected ? *selected * BLOCK : 0);
+    const UINT bytes = (selected ? current.unreadable[*selected].bytes : BYTES);
+    list->CopyBufferRegion(result.readback.Get(), offset, result.storage.Get(), offset, bytes);
   }
 
   void Complete(Pending& pending) {

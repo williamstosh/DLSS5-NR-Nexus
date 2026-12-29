@@ -14,9 +14,13 @@
 #include <cstring>
 #include <utility>
 #include <initializer_list>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
+#include <string_view>
 
+#include "scene_rule.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/capture_order.h"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 
@@ -131,6 +135,78 @@ struct Match {
   Binding color, depth, motion, accumulated, output;
   Constants numbers;
   std::optional<bool> reversed;
+};
+
+inline constexpr uint32_t BUILT_LOOKS = 4;
+
+// Keep the location, not the contents. The accumulation and sharpening
+// passes can bind different constants and each keeps its own decoding.
+class ConstantSites {
+  struct Site {
+    uint64_t layout = 0;
+    uint32_t source = UINT32_MAX;
+    bool reported = false;
+  };
+  std::shared_mutex mutex_;
+  std::array<Site, BUILT_LOOKS + 1> sites_{};
+  size_t next_ = 0;
+
+ public:
+  void Read(uint64_t shader, size_t count, auto location, auto read) {
+    if (count < 2 || !shader || !database::Ready()) {
+      for (size_t i = 0; i < count; ++i) {
+        if (read(i)) break;
+      }
+      return;
+    }
+    auto layout = database::Layout({shader, count});
+    for (size_t i = 0; i < count; ++i) {
+      layout = database::Layout({layout, location(i)});
+    }
+    const database::Key key{.api = database::Api::DX12, .field = database::Field::SR,
+                            .layout = layout, .method = "sr.fsr2.constants"};
+    Site current;
+    {
+      const std::shared_lock lock(mutex_);
+      for (const auto& site : sites_) {
+        if (site.layout == layout) {
+          current = site;
+          break;
+        }
+      }
+    }
+    if (!current.layout) {
+      const auto hint = database::Lookup(key);
+      current.layout = layout;
+      if (hint.Known() && hint.recipe.count == 1 && std::string_view("cbv") == hint.recipe.value
+          && hint.recipe.words[0] < count) {
+        current.source = hint.recipe.words[0];
+        current.reported = hint.Direct();
+      }
+      const std::unique_lock lock(mutex_);
+      sites_[next_] = current;
+      next_ = (next_ + 1) % sites_.size();
+    }
+    // A missing upload is common on a scene change. Try the remaining
+    // current bindings and never treat absence alone as a contradiction.
+    size_t found = current.source;
+    if (found >= count || !read(found)) {
+      for (found = 0; found < count; ++found) {
+        if (found != current.source && read(found)) break;
+      }
+    }
+    if (found == count || (found == current.source && current.reported)) return;
+    database::Recipe recipe{.words = {static_cast<uint32_t>(found)}, .count = 1};
+    recipe.Set("cbv");
+    database::Record(key, recipe, database::Evidence::LOCATED);
+    const std::unique_lock lock(mutex_);
+    for (auto& site : sites_) {
+      if (site.layout == layout) {
+        site.source = static_cast<uint32_t>(found);
+        site.reported = true;
+      }
+    }
+  }
 };
 
 // A standard FSR counter belongs to the temporal pass. A custom layout
@@ -330,7 +406,6 @@ class BuiltUpscaler {
     // The sharpening pass may only bind its own constants. Preserve the first
     // valid FSR constants from accumulation or the few intervening passes.
     if (!reads_accumulated) {
-      constexpr uint32_t BUILT_LOOKS = 4;
       if (!pending.numbers.found && looks < BUILT_LOOKS) {
         ++looks;
         pending.numbers = read_numbers();

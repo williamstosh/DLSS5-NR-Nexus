@@ -292,11 +292,15 @@ struct Device {
   std::shared_mutex mutex;
   std::unordered_map<SIZE_T, View> descriptors;
   uint64_t next_descriptor = 0;
-  std::unordered_map<ID3D12RootSignature*, ::scene_feed::d3d12_bindings::RootLayout> scene_layouts;
+  struct SceneLayout : ::scene_feed::d3d12_bindings::RootLayout {
+    uint64_t fingerprint = 0;
+  };
+  std::unordered_map<ID3D12RootSignature*, SceneLayout> scene_layouts;
   std::unordered_map<ID3D12Resource*, SceneResource> scene_resources;
   std::map<uint64_t, Upload> scene_uploads;
   std::shared_ptr<sr::provider_activity::OriginalContext12> scene_provider;
   scene_feed::fsr2_dx12::History scene_history;
+  scene_feed::fsr2_dx12::ConstantSites scene_constants;
   struct TemporalAa {
     std::mutex mutex;
     scene_feed::taa_dx12::DisplayPath path;

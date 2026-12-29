@@ -40,6 +40,7 @@ struct ConstantWindow {
 };
 
 struct Offer {
+  static constexpr auto api = database::Api::DX12;
   Binding color, motion, depth, output;
   policy::SceneRegion region;
   uint64_t frame = 0, generation = 0, shape = 0;
@@ -49,6 +50,7 @@ struct Offer {
   bool phase = false, replaceable = false, auxiliary = false;
   Family family = Family::eNone;
   std::array<ConstantWindow, 4> unreadable{};
+  uint64_t shader_layout = 0;
 };
 
 // Only an executed, displayed TAA can describe the game's own working

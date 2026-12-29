@@ -17,6 +17,7 @@ namespace embedded_fsr2 {
 namespace api = reshade::api;
 namespace bind = ::scene_feed::d3d12_bindings;
 namespace chain = scene_feed::fsr2_dx12;
+namespace database = scene_feed::database;
 using Device = native_renderer::Device;
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -46,8 +47,18 @@ inline std::shared_ptr<Device> Owner(api::device* host) {
 inline void OnLayout(ID3D12Device* device, ID3D12RootSignature* root, const D3D12_ROOT_SIGNATURE_DESC1& source) {
   const auto owner = native_renderer::FindDevice(device);
   if (!owner) return;
-  bind::RootLayout layout;
+  Device::SceneLayout layout;
   if (!bind::BuildLayoutOf(source, layout)) return;
+  auto& fingerprint = layout.fingerprint;
+  fingerprint = database::Layout({layout.parameters.size(), layout.ranges.size()});
+  for (const auto& entry : layout.parameters) {
+    fingerprint = database::Layout({fingerprint, static_cast<uint32_t>(entry.type), static_cast<uint32_t>(entry.visibility),
+        entry.firstRange, entry.rangeCount, entry.space, entry.reg, entry.values});
+  }
+  for (const auto& range : layout.ranges) {
+    fingerprint = database::Layout({fingerprint, static_cast<uint32_t>(range.kind),
+        range.space, range.base, range.count, range.offset});
+  }
   std::unique_lock lock(owner->mutex);
   owner->scene_layouts.insert_or_assign(root, std::move(layout));
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -280,6 +291,7 @@ inline void Layouts(ID3D12GraphicsCommandList* list, UINT count, const D3D12_BAR
 struct Source {
   const RootArgumentState* constants = nullptr;
   uint64_t address = 0, bytes = 0;
+  uint64_t location = 0;
 
   size_t Read(Device& owner, std::span<float> values) const {
     if (constants) {
@@ -320,6 +332,8 @@ struct CameraPlace {
   uint32_t parameter = 0, slot = 0, offset = 0;
   bool columns = false;
   ::scene_feed::live_policy::CameraForm form = ::scene_feed::live_policy::CameraForm::eProduct;
+  uint64_t root_layout = 0, pattern = 0;
+  bool reported = false;
 };
 
 inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& frame, CameraPlace& held) {
@@ -336,11 +350,46 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
   };
   std::array<Candidate, 24> candidates;
   uint32_t count = 0;
-  {
+  database::Key key{.api = database::Api::DX12, .field = database::Field::CAMERA,
+                    .layout = held.pattern, .method = "camera.vs.upload"};
+  const auto pattern = [&]() -> uint64_t {
+    if (!database::Ready()) return 0;
+    auto result = database::Layout({bindings.size()});
+    const std::shared_lock lock(owner->mutex);
+    for (const auto& binding : bindings) {
+      const auto layout = owner->scene_layouts.find(reinterpret_cast<ID3D12RootSignature*>(binding.signature));
+      if (layout == owner->scene_layouts.end()) return 0;
+      result = database::Layout({result, layout->second.fingerprint, binding.parameter, binding.descriptors != 0});
+    }
+    return result;
+  };
+  if (!held.signature) {
+    key.layout = pattern();
+    if (key.layout && key.layout != held.pattern) {
+      held = {.pattern = key.layout};
+      const auto hint = database::Lookup(key);
+      const auto& words = hint.recipe.words;
+      if (hint.Known() && hint.recipe.count == 5 && std::string_view("matrix") == hint.recipe.value
+          && words[0] < bindings.size() && words[3] <= 1 && words[4] <= static_cast<uint32_t>(policy::CameraForm::eProjectionView)) {
+        const auto form = static_cast<policy::CameraForm>(words[4]);
+        const auto& binding = bindings[words[0]];
+        if (words[2] <= 1024 - policy::CameraFloats(form)) {
+          held = {.signature = binding.signature, .parameter = binding.parameter, .slot = words[1],
+                  .offset = words[2], .columns = words[3] != 0, .form = form,
+                  .pattern = key.layout, .reported = hint.Direct()};
+        }
+      }
+    }
+  }
+  const auto collect = [&](bool directed) {
+    count = 0;
     const std::shared_lock lock(owner->mutex);
     for (const auto& binding : bindings) {
       if (count == candidates.size()) break;
+      if (directed && (binding.signature != held.signature || binding.parameter != held.parameter)) continue;
       const auto layout = owner->scene_layouts.find(reinterpret_cast<ID3D12RootSignature*>(binding.signature));
+      const auto root = (layout != owner->scene_layouts.end() ? layout->second.fingerprint : 0);
+      if (directed && held.root_layout && held.root_layout != root) continue;
       const auto* parameter = layout != owner->scene_layouts.end() && binding.parameter < layout->second.parameters.size()
           ? &layout->second.parameters[binding.parameter] : nullptr;
       if (parameter && parameter->visibility != D3D12_SHADER_VISIBILITY_ALL
@@ -348,10 +397,12 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
       const auto add = [&](uint32_t slot, uint64_t address, uint64_t bytes) {
         if (address && count < candidates.size()) {
           candidates[count++] = {{.address = address, .bytes = bytes},
-                                 {binding.signature, binding.parameter, slot}, binding.draws};
+                                 {.signature = binding.signature, .parameter = binding.parameter, .slot = slot,
+                                  .root_layout = root}, binding.draws};
         }
       };
       if (!binding.descriptors) {
+        if (directed && held.slot) continue;
         const auto buffer = owner->scene_resources.find(reinterpret_cast<ID3D12Resource*>(binding.buffer));
         if (buffer == owner->scene_resources.end() || !buffer->second.upload) continue;
         const auto upload = owner->scene_uploads.find(buffer->second.upload);
@@ -363,6 +414,7 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
         for (const auto& range : std::span(layout->second.ranges).subspan(parameter->firstRange, parameter->rangeCount)) {
           if (range.kind != bind::Register::eConstants) continue;
           for (uint32_t i = 0; i < (std::min)(4u, range.count); ++i) {
+            if (directed && range.offset + i != held.slot) continue;
             const auto index = binding.offset / stride + range.offset + i;
             if (index >= binding.descriptors) break;
             const auto view = owner->descriptors.find(static_cast<SIZE_T>(binding.buffer + index * stride));
@@ -373,19 +425,28 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
         }
       }
     }
-  }
+  };
   const auto width = frame.source.width, height = frame.source.height;
   const auto use = [&](const policy::SceneCamera& selected) {
     std::copy_n(selected.viewProjection, frame.world_to_clip.size(), frame.world_to_clip.begin());
     frame.jitter = {selected.jitterX, selected.jitterY};
     frame.optics = {static_cast<float>(selected.focalX), static_cast<float>(selected.focalY), selected.turnOnly};
+    if (key.layout && !held.reported) {
+      const auto source = std::ranges::find_if(bindings, [&](const auto& binding) {
+        return binding.signature == held.signature && binding.parameter == held.parameter;
+      });
+      if (source == bindings.end()) return;
+      database::Recipe recipe{.words = {static_cast<uint32_t>(source - bindings.begin()), held.slot, held.offset,
+                                        held.columns, static_cast<uint32_t>(held.form)}, .count = 5};
+      recipe.Set("matrix");
+      database::Record(key, recipe, database::Evidence::LOCATED);
+      held.reported = true;
+    }
   };
   std::array<float, 1024> values;
-  auto active = std::span(candidates).first(count);
   if (held.signature) {
-    for (const auto& candidate : active) {
-      if (candidate.place.signature != held.signature || candidate.place.parameter != held.parameter
-          || candidate.place.slot != held.slot) continue;
+    collect(true);
+    for (const auto& candidate : std::span(candidates).first(count)) {
       const auto size = policy::CameraFloats(held.form);
       const auto offset = uint64_t{held.offset} * sizeof(float);
       if (offset + size * sizeof(float) > candidate.source.bytes) break;
@@ -393,13 +454,21 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
       source.address += offset;
       if (source.Read(*owner, std::span(values).first(size)) != size) break;
       const auto selected = policy::SceneCameraAt(values.data(), size, 0, held.columns, width, height, held.form);
-      if (selected.found) return use(selected);
+      if (selected.found) {
+        held.root_layout = candidate.place.root_layout;
+        return use(selected);
+      }
       break;
     }
-    held = {};
+    // A missing upload may be a scene cut. A different set of bindings
+    // needs a fresh layout before it can contribute another observation.
+    key.layout = pattern();
+    held = {.pattern = held.pattern};
   }
   // Only the six most-drawn places are searched. Once identified, the
   // matrix alone is addressed in the current frame's binding above.
+  collect(false);
+  auto active = std::span(candidates).first(count);
   std::ranges::sort(active, std::ranges::greater{}, &Candidate::draws);
   std::array<policy::SceneCamera, 8> found;
   std::array<Candidate, 8> owners;
@@ -419,6 +488,7 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
   const auto choice = static_cast<size_t>(best);
   const auto& selected = found[choice];
   held = owners[choice].place;
+  held.pattern = key.layout;
   held.offset = selected.offset;
   held.columns = selected.columns;
   held.form = selected.form;
@@ -433,15 +503,17 @@ struct Gather {
   std::array<Source, 4> sources;
   size_t read_count = 0, write_count = 0, source_count = 0;
   bool unknown_writes = false;
+  uint64_t root_layout = 0;
   uint64_t heap_gpu = 0, heap_cpu = 0;
   uint32_t heap_size = 0, stride = 0;
 
   template <typename State>
   void Read(const Device& owner, const State& state, const Shader& shader,
             const bind::RootLayout& layout) {
-    const auto constant = [&](uint64_t address, uint64_t size) {
+    const auto constant = [&](bind::Place slot, uint64_t address, uint64_t size) {
       if (!address || source_count == sources.size()) return;
-      sources[source_count++] = {.address = address, .bytes = size};
+      sources[source_count++] = {.address = address, .bytes = size,
+          .location = (static_cast<uint64_t>(slot.parameter) << 32) | slot.offset};
     };
     const auto place = [&](bind::Register kind, bind::Place slot, bool declared) {
       const bool write = kind == bind::Register::eWrite;
@@ -451,10 +523,10 @@ struct Gather {
       const auto& arg = state.root_arguments[slot.parameter];
       if (!slot.table) {
         if (kind == bind::Register::eConstants) {
-          if (arg.kind == RootArgumentKind::kConstantBufferView) constant(arg.address, UINT64_MAX);
+          if (arg.kind == RootArgumentKind::kConstantBufferView) constant(slot, arg.address, UINT64_MAX);
           if constexpr (std::is_same_v<State, ComputeStateFields>) {
             if (arg.kind == RootArgumentKind::kConstants && source_count < sources.size()) {
-              sources[source_count++] = {.constants = &arg};
+              sources[source_count++] = {.constants = &arg, .location = static_cast<uint64_t>(slot.parameter) << 32};
             }
           }
         } else if (write && arg.kind == RootArgumentKind::kUnorderedAccessView) {
@@ -470,7 +542,7 @@ struct Gather {
       if (at == owner.descriptors.end() || at->second.scene.kind != kind) return missing();
       const auto& view = at->second.scene;
       if (!view.address) return;  // A real null descriptor.
-      if (kind == bind::Register::eConstants) return constant(view.address, view.detail);
+      if (kind == bind::Register::eConstants) return constant(slot, view.address, view.detail);
       auto* resource = reinterpret_cast<ID3D12Resource*>(view.address);
       const auto found = owner.scene_resources.find(resource);
       if (found == owner.scene_resources.end() || found->second.generation != view.generation) return missing();
@@ -634,6 +706,7 @@ inline bool GatherBindings(const ComputeStateFields& state, Device& owner, Gathe
   std::shared_lock lock(owner.mutex);
   const auto layout = owner.scene_layouts.find(root);
   if (layout == owner.scene_layouts.end()) return false;
+  pass.root_layout = layout->second.fingerprint;
   if (graphics) pass.Read(owner, *graphics, shader, layout->second);
   else pass.Read(owner, state, shader, layout->second);
   return true;
@@ -837,13 +910,15 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
            x, y, z, shader.threads, pass.unknown_writes},
           [&](auto accept) {
             std::array<float, 128> values;
-            for (const auto& source : std::span(pass.sources).first(pass.source_count)) {
-              const auto count = source.Read(*owner, values);
+            const auto signature = (shader.fingerprint ? database::Layout({shader.fingerprint, pass.root_layout}) : 0);
+            owner->scene_constants.Read(signature, pass.source_count,
+                [&](size_t i) { return pass.sources[i].location; }, [&](size_t i) {
+              const auto count = pass.sources[i].Read(*owner, values);
 #if defined(NR_NEXUS_DEV_CONTROL)
               if (count) diagnostics::readable.fetch_add(1, std::memory_order_relaxed);
 #endif
-              if (count && accept(std::span<const float>(values).first(count))) break;
-            }
+              return count && accept(std::span<const float>(values).first(count));
+            });
           });
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto& seen = match ? *match : recording->built.Observed();
@@ -865,6 +940,12 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
         offer = owner->taa.path.Observe(recording->path,
             match ? 0 : reinterpret_cast<uintptr_t>(state.pipeline_state), observed);
         if (offer) {
+          if (shader.fingerprint) {
+            offer->shader_layout = database::Layout({shader.fingerprint, pass.root_layout, offer->shape});
+            for (const auto& source : std::span(pass.sources).first(pass.source_count)) {
+              offer->shader_layout = database::Layout({offer->shader_layout, source.location});
+            }
+          }
           owner->taa.sampling.Observe(*offer, pass.source_count, [&](size_t i, std::span<float> values) {
             const auto& source = pass.sources[i];
             const auto count = source.Read(*owner, values);
@@ -875,6 +956,11 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
             }
             return count;
           });
+          // The effective viewport can be smaller than the resource, and
+          // becomes known only after reading this dispatch's view constants.
+          auto& size = recording->path.sizes.back().size;
+          size.width = offer->region.width;
+          size.height = offer->region.height;
         }
       }
       if (!match && !offer) return;

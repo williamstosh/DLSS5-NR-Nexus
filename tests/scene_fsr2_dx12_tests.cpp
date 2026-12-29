@@ -383,6 +383,7 @@ void CheckDeferredPhase() {
   const auto record = [&](bool changed = false) {
     history.Observe(sample, 2, [&](size_t index, std::span<float> values) {
       if (!index) return 0u;
+      std::fill_n(values.begin(), 64, 0.f);
       values[0] = static_cast<float>(sample.frame);
       values[12] = changed ? .22f : jitter(sample.frame, 2) / 1920.f;
       values[13] = jitter(sample.frame, 3) / 1080.f;
@@ -409,6 +410,112 @@ void CheckDeferredPhase() {
   sample.frame = current.frame++;
   record(true);
   Check(!history.Predict(current), "a changed periodic signal kept its prediction");
+}
+
+void CheckDirectedConstants() {
+  namespace db = renodx::addons::dlss5::scene_feed::database;
+  namespace taa = renodx::addons::dlss5::scene_feed::taa_dx12;
+  static std::array<db::Recipe, 12> recipes;
+  static std::array<uint64_t, 12> layouts{};
+  static unsigned lookups = 0, contradictions = 0;
+  static auto state = db::State::UNKNOWN;
+  db::exchange = +[](uint32_t, const db::Key* key, db::Evidence event, const db::Recipe* recipe,
+                     db::Reading* out) noexcept {
+    const auto i = static_cast<size_t>(key->field);
+    if (event == db::Evidence::LOOKUP) {
+      ++lookups;
+      if (layouts[i] == key->layout && key->api == db::Api::DX12) {
+        out->recipe = recipes[i];
+        out->state = state;
+      }
+    } else if (event == db::Evidence::CONTRADICTION) {
+      ++contradictions;
+    } else {
+      layouts[i] = key->layout;
+      recipes[i] = *recipe;
+    }
+  };
+  const auto fsr_read = [](fsr::ConstantSites& sites, size_t valid) {
+    uint32_t reads = 0;
+    sites.Read(42, 4, [](size_t i) { return i + 7; }, [&](size_t i) {
+      ++reads;
+      return i == valid;
+    });
+    return reads;
+  };
+  fsr::ConstantSites initial;
+  Check(fsr_read(initial, 3) == 4, "new FSR layout searches current uploads");
+  state = db::State::LEARNING;
+  fsr::ConstantSites learning;
+  Check(fsr_read(learning, 3) == 1 && fsr_read(learning, 1) == 3, "FSR tries the learned upload first, then recovers");
+  const auto sample = [](taa::Sampling& history, uint32_t width, uint64_t layout, uint64_t frame) {
+    unsigned reads = 0;
+    taa::Offer image{.color = {.width = 1920, .height = 1080, .format = Recording::PICTURE},
+                     .region = {1920, 1080}, .frame = frame, .generation = 8, .shape = 16,
+                     .pipeline = 31, .shader_layout = layout};
+    history.Observe(image, 4, [&](size_t i, std::span<float> values) {
+      ++reads;
+      if (i != 2) return 0u;
+      std::fill_n(values.begin(), 48, 0.f);
+      const auto size = [&](uint32_t at, float w, float h) {
+        values[at] = w;
+        values[at + 1] = h;
+        values[at + 2] = 1.f / w;
+        values[at + 3] = 1.f / h;
+      };
+      size(4, static_cast<float>(width), 720);
+      size(8, 1920, 1080);
+      for (auto at : {16, 32}) {
+        values[at] = values[at + 5] = values[at + 11] = 1.f;
+        values[at + 14] = .01f;
+      }
+      values[24] = .5f / width;
+      return 48u;
+    });
+    Check(image.phase && std::abs(image.jitter_x - .25f) < 1e-5f && image.region.width == width
+              && image.region.height == 720, "same-frame UE view and live subrectangle");
+    return reads;
+  };
+  state = db::State::UNKNOWN;
+  taa::Sampling learn;
+  Check(sample(learn, 1280, 5, 1) > 1, "unknown layout keeps discovery");
+  state = db::State::CONFIRMED;
+  taa::Sampling reuse;
+  Check(sample(reuse, 1120, 5, 1) == 1, "shared viewport and jitter read a single live binding");
+  const auto cold = lookups;
+  Check(sample(reuse, 1088, 5, 2) == 1 && lookups == cold, "dynamic rendering keeps the same layout");
+  Check(sample(reuse, 1096, 6, 3) > 1, "new shader layout resumes automatic discovery");
+  Check(contradictions == 0, "a changed binding or layout alone is not a contradiction");
+
+  taa::Offer gpu{.region = {1920, 1080}, .frame = 1, .generation = 8, .shape = 16,
+                 .pipeline = 31, .shader_layout = 7};
+  gpu.unreadable[1] = {0x1000, 256};
+  const auto jitter = static_cast<size_t>(db::Field::JITTER);
+  layouts[jitter] = db::Layout({gpu.shader_layout, gpu.unreadable.size(), true});
+  recipes[jitter] = {.words = {1, 12, 8}, .count = 3};
+  recipes[jitter].Set("uv");
+  taa::Sampling late;
+  Check(late.DeferredSource(gpu) == 1 && !late.Predict(gpu), "known source still needs real samples");
+  const auto read = [&](size_t i, std::span<float> row) {
+    if (i != 1) return 0u;
+    std::fill_n(row.begin(), 64, 0.f);
+    row[12] = .25f / 1920.f;
+    row[13] = -.125f / 1080.f;
+    return 64u;
+  };
+  late.Observe(gpu, gpu.unreadable.size(), read, true);
+  ++gpu.frame;
+  Check(!late.Predict(gpu), "missing phase cannot use the latest readback");
+  gpu.frame = 9;
+  const auto phase = late.Predict(gpu);
+  Check(phase && std::abs(phase->x - .25f) < 1e-5f && std::abs(phase->y + .125f) < 1e-5f,
+        "confirmed GPU phase reads the matching application frame");
+  ++gpu.shader_layout;
+  Check(!late.Predict(gpu), "a different root layout must not inherit the old phase");
+  --gpu.shader_layout;
+  gpu.unreadable[1].bytes = 0;
+  Check(!late.DeferredSource(gpu) && !late.Predict(gpu) && !contradictions, "missing source keeps discovery");
+  db::exchange = nullptr;
 }
 
 void CheckSubmittedAlias() {
@@ -500,6 +607,7 @@ int main() try {
   CheckRecognition();
   CheckTemporalPath();
   CheckDeferredPhase();
+  CheckDirectedConstants();
   CheckSubmittedReceipt();
   CheckSubmittedAlias();
   std::puts("NR_RELEASE_PARITY scene-fsr2-dx12 recognition layouts=20,21,custom viewport=dynamic history=1 overwrite=1 recovery=1");
