@@ -477,46 +477,108 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
                                 unsigned warnings, const std::string& monitor_hotkey,
                                 float action_x, float action_width, float action_y) {
   const ImVec2 origin = ImGui::GetCursorPos();
-  const float font = ImGui::GetFontSize();
+  const ImVec2 screen = ImGui::GetCursorScreenPos();
+  const float font = BodyFontSize();
   const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const float label_size = SmallFontSize() * .94f;
+  const float preferred_value_size = font * 2.10f;
+  const float unit_gap = font * .10f;
   const char* labels[]{Tr(fields.fps_label), Tr("Base"), Tr("PCL")};
   const std::string* readings[]{&fields.fps, &fields.base, &fields.pcl};
-  const float value_size = BaseFontSize() * 1.76f;
-  const float columns_width = (width - gap * 2.f) / 3.f;
-  float widest_value = 0.f;
+  std::array<std::string_view, 3> numbers;
+  std::array<std::string_view, 3> units{};
+  for (size_t i = 0; i < numbers.size(); ++i) {
+    numbers[i] = readings[i]->empty() ? std::string_view("—") : std::string_view(*readings[i]);
+  }
+  // PCL uses the existing measured value's ms suffix, never a fabricated unit.
+  // Keep it visually secondary without changing the receipt or its precision.
+  if (numbers[2].size() > 2 && numbers[2].ends_with("ms")) {
+    units[2] = numbers[2].substr(numbers[2].size() - 2);
+    numbers[2].remove_suffix(2);
+    if (numbers[2].ends_with(' ')) numbers[2].remove_suffix(1);
+  }
+  const auto measure = [](std::string_view text) {
+    return text.empty() ? ImVec2{} : ImGui::CalcTextSize(text.data(), text.data() + text.size());
+  };
+  std::array<float, 3> unit_width{}, value_width{};
+  float unit_height = 0.f;
   {
-    StyleScope value_font;
-    value_font.FontSize(value_size);
-    for (const auto* reading : readings) {
-      widest_value = (std::max)(widest_value, ImGui::CalcTextSize(reading->empty() ? "—" : reading->c_str()).x);
+    StyleScope unit_font;
+    unit_font.FontSize(label_size);
+    unit_height = ImGui::GetTextLineHeight();
+    for (size_t i = 0; i < units.size(); ++i) {
+      unit_width[i] = units[i].empty() ? 0.f : measure(units[i]).x + unit_gap;
     }
   }
-  const int columns = (columns_width >= (std::max)(font * 3.2f, widest_value) ? 3 : 1);
-  const float cell = (width - gap * static_cast<float>(columns - 1)) / static_cast<float>(columns);
-  float label_height = ImGui::GetTextLineHeight();
-  for (const char* label : labels) {
-    label_height = (std::max)(label_height, ImGui::CalcTextSize(label, nullptr, false, cell).y);
+  {
+    StyleScope number_font;
+    number_font.FontSize(preferred_value_size);
+    for (size_t i = 0; i < numbers.size(); ++i) value_width[i] = measure(numbers[i]).x;
   }
-  float y = origin.y;
+  const float column_width = (width - gap * 2.f) / 3.f;
+  const int columns = column_width >= font * 3.4f ? 3 : 1;
+  const float cell = (width - gap * static_cast<float>(columns - 1)) / static_cast<float>(columns);
+  float value_size = preferred_value_size;
+  // Keep all three values at the same size, including longer latency readings.
+  // Scale only to fit the actual cell; the usual wide/narrow hosts stay one row.
+  for (size_t i = 0; i < numbers.size(); ++i) {
+    if (value_width[i] > 0.f) value_size = (std::min)(value_size,
+        preferred_value_size * (std::max)(1.f, cell - unit_width[i] - font * .12f) / value_width[i]);
+  }
+  float value_height = 0.f;
+  {
+    StyleScope number_font;
+    number_font.FontSize(value_size);
+    value_height = ImGui::GetTextLineHeight();
+    for (size_t i = 0; i < numbers.size(); ++i) value_width[i] = measure(numbers[i]).x;
+  }
+  std::array<ImVec2, 3> label_extent{};
+  float label_height = 0.f;
+  float label_line = 0.f;
+  {
+    StyleScope label_font;
+    label_font.FontSize(label_size);
+    label_line = ImGui::GetTextLineHeight();
+    for (size_t i = 0; i < label_extent.size(); ++i) {
+      label_extent[i] = ImGui::CalcTextSize(labels[i], nullptr, false, cell);
+      label_height = (std::max)(label_height, label_extent[i].y);
+    }
+  }
+  const float value_top = label_height + font * .10f;
+  const float row_height = value_top + value_height;
+  const float row_pitch = row_height + font * .30f;
+  const auto& theme = CurrentTheme();
+  auto divider = theme.stroke;
+  divider.w *= .80f;
   for (int index = 0; index < 3; ++index) {
     const float x = origin.x + (index % columns) * (cell + gap);
+    const float y = origin.y + (index / columns) * row_pitch;
     ImGui::SetCursorPos(ImVec2(x, y));
     ImGui::BeginGroup();
     {
-      StyleScope label;
-      label.Color(ImGuiCol_Text, CurrentTheme().text_secondary);
+      StyleScope label_font;
+      label_font.FontSize(label_size).Color(ImGuiCol_Text, theme.text_secondary);
+      const float inset = label_extent[index].y <= label_line + 1.f
+          ? (std::max)(0.f, (cell - label_extent[index].x) * .5f) : 0.f;
+      ImGui::SetCursorPos(ImVec2(x + inset, y));
       ImGui::PushTextWrapPos(x + cell);
       ImGui::TextWrapped("%s", labels[index]);
       ImGui::PopTextWrapPos();
     }
-    ImGui::SetCursorPos(ImVec2(x, y + label_height + gap * .35f));
-    float end;
+    const float value_x = x + (std::max)(0.f, (cell - value_width[index] - unit_width[index]) * .5f);
     {
-      StyleScope value;
-      value.FontSize(value_size).Color(ImGuiCol_Text,
-          readings[index]->empty() || *readings[index] == "—" ? CurrentTheme().text_secondary : CurrentTheme().MetricValueColor());
-      ImGui::TextUnformatted(readings[index]->empty() ? "—" : readings[index]->c_str());
-      end = ImGui::GetCursorPosY();
+      StyleScope number_font;
+      number_font.FontSize(value_size).Color(ImGuiCol_Text,
+          numbers[index] == "—" ? theme.text_secondary : theme.text_primary);
+      ImGui::SetCursorPos(ImVec2(value_x, y + value_top));
+      ImGui::TextUnformatted(numbers[index].data(), numbers[index].data() + numbers[index].size());
+    }
+    if (!units[index].empty()) {
+      StyleScope unit_font;
+      unit_font.FontSize(label_size).Color(ImGuiCol_Text, theme.text_secondary);
+      ImGui::SetCursorPos(ImVec2(value_x + value_width[index] + unit_gap,
+          y + value_top + (std::max)(0.f, value_height - unit_height - font * .08f)));
+      ImGui::TextUnformatted(units[index].data(), units[index].data() + units[index].size());
     }
     ImGui::EndGroup();
     if (index == 0 && ImGui::IsItemHovered()) {
@@ -525,16 +587,16 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
     if (index == 2) {
       ItemTooltip("%s", Tr("PCL requires a matching input event from the game."));
     }
-    if (index % columns == columns - 1 || index == 2) {
-      y = end;
-    } else {
-      const auto at = ImGui::GetCursorScreenPos();
-      // Only a divider in an existing gutter, not a second set of cards.
-      const float right = ImGui::GetWindowPos().x + x + cell + gap * .5f - ImGui::GetScrollX();
-      ImGui::GetWindowDrawList()->AddLine(ImVec2(right, at.y - (end - y)), ImVec2(right, at.y - gap),
-                                         ToU32(CurrentTheme().stroke));
+    if (index % columns != columns - 1 && index != 2) {
+      // A single thin stroke in the shared gutter, aligned to the instrument
+      // group instead of three separately boxed controls.
+      const float right = screen.x + (index % columns + 1) * (cell + gap) - gap * .5f;
+      const float top = screen.y + (index / columns) * row_pitch;
+      ImGui::GetWindowDrawList()->AddLine(ImVec2(right, top + font * .12f),
+          ImVec2(right, top + row_height - font * .12f), ToU32(divider));
     }
   }
+  const float y = origin.y + ((3 + columns - 1) / columns) * row_pitch;
   // Metrics may sit beside the profiles, but the interactive monitor action
   // belongs after both profile rows in the same spatial navigation domain.
   const std::string label = std::string(Tr("Monitor"))

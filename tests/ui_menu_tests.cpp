@@ -2511,6 +2511,7 @@ int main() {
     bool preset_fixture = false;
     bool preset_latin_font = false;
     const ui::MonitorInputs* monitor_fixture = nullptr;
+    const ui::MonitorInputs* overview_receipt_fixture = nullptr;
     const update::Snapshot* update_fixture = nullptr;
     std::function<void()> draw_scene_report;
     renodx::addons::dlss5::sr::video::Observation carrier_sr_fixture;
@@ -2644,6 +2645,16 @@ int main() {
         runtime::DrawFgRoute(false, fg_route_detailed);
       } else if (summary_fixture) {
         ui::DrawStatusSummary(ui::StatusCard{}, 0, summary_fields);
+      } else if (overview_receipt_fixture != nullptr) {
+        runtime::RefreshUiLanguage();
+        ui::SetTheme(runtime::ui_theme_choice.load());
+        ui::StyleScope theme;
+        ui::PushPanelTheme(theme);
+        const runtime::MonitorSnapshot overview{
+            .verdict = renodx::addons::dlss5::ComputeNrVerdict(runtime::CollectFunnelInputs()),
+            .card = overview_receipt_fixture->card, .monitor = *overview_receipt_fixture,
+            .summary = overview_receipt_fixture->summary};
+        runtime::DrawModernLayout(nullptr, overview);
       } else if (adaptive_editor_fixture) {
         const auto* saved_view = runtime::ui_monitor_view;
         runtime::ui_monitor_view = resolution_observed_fixture;

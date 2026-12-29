@@ -64,6 +64,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             .width = wide ? 1280.f : 450.f, .font = 20.f});
       }
     }
+    for (const bool wide : {true, false}) {
+      scenarios.push_back({.id = wide ? "overview-gauge-wide" : "overview-gauge-narrow",
+          .action = "overview-gauge", .theme = ui::ThemeId::NEON_VIOLET, .language = wide ? 1 : 14,
+          .width = wide ? 1280.f : 450.f, .font = 20.f});
+    }
     for (const bool middle : {true, false}) {
       scenarios.push_back({.id = middle ? "tab-motion-mid" : "tab-motion-end", .action = "tab-motion",
           .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1280.f, .font = 20.f});
@@ -2316,6 +2321,48 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::ui_system_animations = old_system_motion;
         ui::SetInteractionMotionAllowed(old_motion && old_system_motion);
         ui::ResetInteractionMotion();
+      };
+    }
+    if (scenario.action == "overview-gauge") {
+      const auto old_active = profile::active;
+      profile::active = 1;
+      // Use the existing production Overview with explicit deterministic
+      // receipt values. These are example inputs, not physical game data.
+      window_evidence.summary.fps_label = "OS FPS";
+      window_evidence.summary.fps = "116";
+      window_evidence.summary.base = "39";
+      window_evidence.summary.pcl = "42.0ms";
+      overview_receipt_fixture = &window_evidence;
+      frame(); frame();
+      const auto metric = [&](std::string_view value) {
+        const auto item = std::ranges::find_if(rendered_text, [&](const auto& text) {
+          return text.window == menu_settings_window() && text.text == value;
+        });
+        check(item != rendered_text.end(), std::string("actual gauge renders receipt text: ") + std::string(value));
+        return item->rect;
+      };
+      const auto headline = metric(ui::Tr("OS FPS")), base = metric(ui::Tr("Base")), pcl = metric(ui::Tr("PCL"));
+      const auto fps = metric("116"), base_number = metric("39"), latency = metric("42.0"), unit = metric("ms");
+      check(std::abs(fps.Min.y - base_number.Min.y) <= 1.f && std::abs(fps.Min.y - latency.Min.y) <= 1.f,
+            "all three actual metric values align on one row at both viewport widths");
+      check(std::abs(headline.GetCenter().x - fps.GetCenter().x) <= 2.f
+                && std::abs(base.GetCenter().x - base_number.GetCenter().x) <= 2.f
+                && std::abs(pcl.GetCenter().x - (latency.Min.x + unit.Max.x) * .5f) <= 2.f,
+            "labels are centered on their actual numeric groups, including the latency unit");
+      check(fps.GetHeight() > headline.GetHeight() * 1.5f && latency.GetHeight() > unit.GetHeight() * 1.5f,
+            "actual instrument numbers visually dominate labels and the real latency unit");
+      check(find("status_details").rect.Min.y >= custom_slot_button(5).rect.Max.y,
+            "compact instrument monitor remains after the actual custom row");
+      window_evidence.summary.pcl.clear(); frame(); frame();
+      metric("—");
+      check(std::ranges::none_of(rendered_text, [&](const auto& text) {
+        return text.window == menu_settings_window() && text.text == "ms";
+      }), "unknown latency shows a dash without a fabricated unit");
+      window_evidence.summary.pcl = "42.0ms"; frame(); frame();
+      interaction = "actual production Overview gauge; controlled synthetic OS 116 / Base 39 / PCL 42.0ms inputs, not a game measurement";
+      restore_floating_fixture = [&, old_active] {
+        overview_receipt_fixture = nullptr;
+        profile::active = old_active;
       };
     }
     if (scenario.action == "concept-glass") {
