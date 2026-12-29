@@ -65,6 +65,11 @@ inline std::unordered_map<uint64_t, std::weak_ptr<Output>> outputs;
 inline std::atomic_bool watching = false;
 inline std::mutex pool_mutex;
 inline std::vector<Snapshot> snapshots, redrawn;
+inline SnapshotRetirement<Snapshot, StreamlineViewportState::kFrames> retirement;
+
+inline void CollectRetired() {
+  retirement.Collect(pool_mutex, snapshots, redrawn);
+}
 
 inline bool Active() {
   return watching.load(std::memory_order_acquire) && scene_feed::Enabled() && !SuppressCommandStateObservation();
@@ -333,10 +338,9 @@ struct Stream {
       watching.store(!outputs.empty(), std::memory_order_release);
     }
     images = {};
-    std::lock_guard lock(pool_mutex);
-    const auto idle = [](const auto& item) { return item.use_count() == 1 && item->Reusable(); };
-    std::erase_if(snapshots, idle);
-    std::erase_if(redrawn, idle);
+    if (sources) {
+      retirement.Collect(pool_mutex, snapshots, redrawn, true);
+    }
   }
 
   void Watch(api::swapchain* chain) {

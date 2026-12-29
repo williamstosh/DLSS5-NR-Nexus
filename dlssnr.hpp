@@ -7891,6 +7891,10 @@ inline void ReleaseRetiredNrFeature(const RetiredNrFeature& retired) {
 // `tracker[... late_leases=N]`.
 inline uint64_t retired_late_leases = 0;
 
+namespace scene_layers {
+inline void CollectRetired();
+}
+
 inline void PruneCompletedSubmissionUses() {
   // Preserve readback provenance even when the user keeps NR worksets alive.
   // The screenshot state lock must be taken before tracker_mutex.
@@ -7903,6 +7907,7 @@ inline void PruneCompletedSubmissionUses() {
   // Ring replacements can retire even when the worksets themselves are kept
   // or NR is bypassed. The shutdown quiesce latch still holds runtime frees.
   if (!shutdown_quiesce_latched.load(std::memory_order_relaxed)) {
+    scene_layers::CollectRetired();
     std::erase_if(retired_look_motion_views, [](ID3D12Resource* motion) {
       if (!submission::ResourceReleasable(motion)) return false;
       motion->Release();
@@ -49054,6 +49059,9 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   GuardHook([&] {
     RuntimeLock lock(runtime_mutex);
     RetirePresentStream(swapchain);
+    if (scene_layers::retirement.pending.load(std::memory_order_acquire)) {
+      PruneCompletedSubmissionUses();
+    }
   });
   temporal_backend::client::GuideSubmission::CollectRetired();
   temporal_backend::StandaloneDepthDx11::PollRetired(depth_section && depth_section->OwnsSection() ? bridge.context_native : nullptr);
@@ -49536,6 +49544,7 @@ inline bool Shutdown(bool proof_gated) {
     // disarms the queue detour, which stays installed, so a submit racing
     // this teardown does not put a fresh fence into the emptied map.
     submission::ResetAll();
+    scene_layers::CollectRetired();
     ReleaseQueueCompletions();
     retiring_output = NexusStreamlineSession::TakeRetiring();
   }

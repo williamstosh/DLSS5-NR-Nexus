@@ -9,11 +9,51 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <initializer_list>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/layer_policy.h"
 
 namespace renodx::addons::dlss5::internal::scene_layers {
+
+// Acquisition only appends or reuses a slot. Retire the prefix that existed
+// at stream exit, never slots appended later by a surviving presenter.
+template <typename Snapshot, size_t Capacity>
+struct SnapshotRetirement {
+  std::atomic_bool pending = false;
+  size_t copies = 0, targets = 0;
+
+  void Collect(std::mutex& mutex, std::vector<Snapshot>& snapshots, std::vector<Snapshot>& redrawn,
+               bool closing = false) {
+    if (!closing && !pending.load(std::memory_order_acquire)) return;
+    // Release driver objects outside the pool lock. A final COM Release
+    // can synchronously call back into resource and device destruction.
+    std::array<Snapshot, 2 * Capacity> released;
+    size_t count = 0;
+    std::lock_guard lock(mutex);
+    const auto collect = [&](auto& pool, size_t& remaining) {
+      if (closing) {
+        remaining = pool.size();
+      }
+      const auto end = pool.begin() + remaining;
+      const auto kept = std::remove_if(pool.begin(), end, [&](const auto& item) {
+        if (item.use_count() != 1 || !item->Reusable()) return false;
+        released[count++] = item;
+        return true;
+      });
+      remaining = static_cast<size_t>(kept - pool.begin());
+      pool.erase(kept, end);
+    };
+    collect(snapshots, copies);
+    collect(redrawn, targets);
+    pending.store(copies || targets, std::memory_order_release);
+  }
+};
 
 // live_d3d12.cpp PassPicture / JoinedFrom. Keep distinct, large color
 // inputs, excluding guides, auxiliary mips and any bound output.

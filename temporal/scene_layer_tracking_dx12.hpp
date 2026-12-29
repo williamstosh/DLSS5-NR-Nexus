@@ -117,6 +117,9 @@ inline void Save(api::command_list* list, Recording& recording, Write& write) {
   Snapshot copy;
   {
     std::lock_guard lock(pool_mutex);
+    // A stream may detach between the draw and acquisition. No new slot
+    // may enter the pool after that stream's retirement pass.
+    if (!target.attached.load(std::memory_order_acquire)) return;
     copy = native_fg_input::AcquireFromPool(snapshots, device.Get(), shape, false);
   }
   if (copy && native_fg_input::RecordCopy(*copy, buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, commands,
@@ -164,7 +167,7 @@ struct LastPass {
   template <typename DrawCall>
   Snapshot Redraw(api::command_list* list, const Recording& recording, const Output& source,
                   const InterfaceDraws& layer, const Snapshot& picture, DrawCall draw) const {
-    if (!replay || !source.attached.load(std::memory_order_acquire)) return {};
+    if (!replay) return {};
     const auto& target = *recording.target;
     const auto format = layers::Storage(recording.view);
     if (format == DXGI_FORMAT_UNKNOWN || (target.shape.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
@@ -185,6 +188,7 @@ struct LastPass {
     Snapshot held, result;
     {
       std::lock_guard lock(pool_mutex);
+      if (!target.attached.load(std::memory_order_acquire) || !source.attached.load(std::memory_order_acquire)) return {};
       held = native_fg_input::AcquireFromPool(snapshots, device.Get(), source.shape, false);
       result = native_fg_input::AcquireFromPool(redrawn, device.Get(), shape, false, true);
     }

@@ -184,4 +184,46 @@ void TestOffscreenLayers12(bool hardware) {
     detector.Submitted(slot, gpu.serial);
   }
   Check(detector.Spread(), "persistent whole-picture differences require a display redraw");
+
+  // Closing the output can precede both the producer's last Reset and
+  // the independent consumer's read fence. Another output may still hold
+  // a reference, or append new scratch images while those two are busy.
+  struct Copy {
+    ComPtr<ID3D12Resource> image;
+    ComPtr<ID3D12DescriptorHeap> views;
+    ComPtr<ID3D12Fence> reader;
+    bool Reusable() const {
+      return (!reader || reader->GetCompletedValue() >= 1)
+          && d3d12_test::submission::ResourceReleasable(image.Get());
+    }
+  };
+  using Snapshot = std::shared_ptr<Copy>;
+  hud::SnapshotRetirement<Snapshot, 4> retirement;
+  std::mutex mutex;
+  std::vector<Snapshot> copies{std::make_shared<Copy>(), std::make_shared<Copy>(), std::make_shared<Copy>()};
+  std::vector<Snapshot> targets{std::make_shared<Copy>()};
+  copies[0]->image = gpu.Texture();
+  gpu.Write(copies[0]->image.Get(), 0x44);
+  d3d12_test::submission::TrackUse(gpu.list.Get(), copies[0]->image.Get(),
+                                  d3d12_test::submission::UseKind::kIndependentGuide);
+  auto other_output = copies[1];
+  targets[0]->image = replay;
+  targets[0]->views = std::move(rtvs);
+  ComPtr<ID3D12Fence> reader;
+  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reader))), "layer reader fence");
+  targets[0]->reader = reader;
+  std::weak_ptr<Copy> recording = copies[0], held_target = targets[0], idle = copies[2];
+  retirement.Collect(mutex, copies, targets, true);
+  Check(retirement.pending && idle.expired() && !recording.expired() && !held_target.expired(),
+        "only the idle layer can retire at exit");
+  copies.emplace_back(std::make_shared<Copy>());
+  gpu.Submit();
+  retirement.Collect(mutex, copies, targets);
+  Check(retirement.pending && recording.expired() && !held_target.expired() && copies.front() == other_output,
+        "recording retired before remaining readers");
+  other_output.reset();
+  Check(SUCCEEDED(reader->Signal(1)), "finish layer reader");
+  retirement.Collect(mutex, copies, targets);
+  Check(!retirement.pending && held_target.expired() && copies.size() == 1 && targets.empty(),
+        "retire last layer and preserve a newer output's cache");
 }
