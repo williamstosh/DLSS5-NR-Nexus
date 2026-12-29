@@ -23,6 +23,7 @@ struct Editor {
   const char* notice = nullptr;
   bool fallback = false;
   bool saved = false;
+  bool scroll_to_preview = false;
 };
 inline Editor editor;
 
@@ -287,6 +288,22 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step) {
 
   auto& input = editor.report;
   ui::SectionCaption("Contribute my game results", nullptr, false);
+  // Keep the actual preview action above the longer description and fields.
+  // An existing preview is reviewed in place; it is never submitted here.
+  const bool valid = db::ValidId(editor.game_id, true);
+  ImGui::BeginDisabled(!valid);
+  const bool preview_requested = ui::ActionButton(ui::Tr("Contribute my game results"), "community_preview");
+  ui::ItemTooltip("%s", ui::Tr("Preview report"));
+  ImGui::EndDisabled();
+  if (preview_requested) {
+    editor.scroll_to_preview = true;
+    if (editor.preview.empty()) {
+      input.game_id = editor.game_id;
+      input.notes = editor.notes;
+      Start(Action::PREVIEW);
+      return;
+    }
+  }
   {
     ui::StyleScope introduction;
     introduction.FontSize(ui::BaseFontSize() * 1.12f).Color(ImGuiCol_Text, ui::CurrentTheme().text_primary);
@@ -343,22 +360,15 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step) {
     ImGui::TextWrapped(ui::Tr("Saved: %s"), location.c_str());
   }
   if (editor.preview.empty()) {
-    const bool valid = db::ValidId(editor.game_id, true);
-    if (!valid) {
+    if (!db::ValidId(editor.game_id, true) && editor.game_id[0] != '\0') {
       ImGui::TextWrapped("%s", ui::Tr("Use a public game ID with lowercase letters, digits, dots, hyphens or underscores."));
-    }
-    ImGui::BeginDisabled(!valid);
-    const bool preview = ui::ActionButton(ui::Tr("Contribute my game results"), "community_preview");
-    ui::ItemTooltip("%s", ui::Tr("Preview report"));
-    ImGui::EndDisabled();
-    if (preview) {
-      input.game_id = editor.game_id;
-      input.notes = editor.notes;
-      Start(Action::PREVIEW);
-      return;
     }
   } else {
     ImGui::TextWrapped("%s", ui::Tr(ui::text::kReportPreview));
+    if (editor.scroll_to_preview) {
+      ImGui::SetScrollHereY(0.f);
+      editor.scroll_to_preview = false;
+    }
     ImGui::InputTextMultiline("##compatibility_preview", editor.preview.data(), editor.preview.size() + 1,
         ImVec2(-FLT_MIN, ImGui::GetTextLineHeightWithSpacing() * 8.f), ImGuiInputTextFlags_ReadOnly);
     ImGui::TextWrapped("%s", ui::Tr(ui::text::kReportPublicNotice));
