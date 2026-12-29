@@ -17,6 +17,12 @@ if (-not (Test-Path -LiteralPath $NotesPath -PathType Leaf)) {
     throw "Release notes missing: $NotesPath. Add reviewed highlights, validation, limitations and installation before publishing."
 }
 $notesText = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $NotesPath).Path).Replace("`r`n", "`n").Trim()
+$highlightsTool = Join-Path $PSScriptRoot 'release-highlights.ps1'
+$highlights = & $highlightsTool -Version $Tag.Substring(1) -SourceRoot $notesRoot
+if ($null -ne $highlights) {
+    & $highlightsTool -Version $Tag.Substring(1) -SourceRoot $notesRoot -Mode Check
+    $notesText = & $highlightsTool -Version $Tag.Substring(1) -SourceRoot $notesRoot -Mode Markdown -NotesText $notesText
+}
 $notesTitle = [regex]::Match($notesText, '\A# (NR Nexus ' + [regex]::Escape($Tag) + '(?: — .+)?)\n')
 if (-not $notesTitle.Success) { throw "Release notes title must start with '# NR Nexus $Tag'." }
 if ($notesText -match '(?im)\b(TODO|TBD|PLACEHOLDER)\b|待补充|待填写|占位符') {
@@ -97,4 +103,4 @@ if ($notesPreviousTag -ne 'none') {
 } else {
     $notesBody += "`n`n[Full Changelog](https://github.com/$Repository/commits/$Tag)"
 }
-[pscustomobject]@{ Title=$notesTitle.Groups[1].Value; Body=$notesBody + "`n"; Source=$notesSource; PreviousTag=$notesPreviousTag }
+[pscustomobject]@{ Title=$notesTitle.Groups[1].Value; Body=$notesBody + "`n"; Source=$notesSource; PreviousTag=$notesPreviousTag; HighlightsPath=$(if ($null -ne $highlights) { $highlights.Path }) }
