@@ -1,5 +1,6 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include "../../bridge/official_dx11/depth_events.hpp"
+#include "../../bridge/depth_source_dx11.hpp"
 #include "../../bridge/scene_camera_vs.hpp"
 #include "../../bridge/depth_source_dx12.hpp"
 #pragma warning(push)
@@ -322,6 +323,61 @@ void Takeover(HMODULE host) {
             && !a.context.notified && a.context.calls == 2 && !a.input.reads && a.Balanced() && b.Balanced()
             && detail::owner_lease && detail::host_lease, "early unload keeps only pass-through");
 }
+void CameraSearch() {
+  namespace depth = renodx::addons::dlss5::bridge::depth11;
+  namespace camera = renodx::addons::dlss5::bridge::camera_vs;
+  struct List final : nr::test::vk::CommandListApiStubs {
+    Face context{nullptr};
+    uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(&context); }
+    static void STDMETHODCALLTYPE Constants(Face* face, UINT slot, UINT count, ID3D11Buffer** buffers) {
+      Check(slot == 2 && count == 1, "only inspect the missing binding");
+      ++face->reads;
+      *buffers = nullptr;  // Stop at VSGetConstantBuffers, before any real GPU work.
+    }
+  } list;
+  auto commands = std::to_array(COMMANDS);
+  commands[72] = std::bit_cast<void*>(&List::Constants);
+  list.context.table = commands.data();
+  auto* chain = reinterpret_cast<api::swapchain*>(&list);
+  constexpr api::resource cb{0x1000};
+  constexpr api::viewport near_z{0, 0, 640, 360, 0, .98f}, far_z{0, 0, 640, 360, .98f, 1};
+  depth::Observer owner;
+  owner.immediate = &list;
+  owner.InitView(1, 2, {.width = 640, .height = 360, .format = DXGI_FORMAT_R24G8_TYPELESS,
+                       .samples = 1, .simple = true, .copy = true}, false);
+  owner.Bind(2);
+  owner.camera.Init(cb, {256, api::memory_heap::gpu_only, api::resource_usage::constant_buffer}, nullptr);
+  std::array<api::buffer_range, camera::kSlots> slots{};
+  const auto frame = [&](bool search) {
+    auto prior = owner.Seal(640, 360, chain);
+    owner.Take(chain, prior, nullptr, 0, true);
+    depth::Receipt held;
+    owner.Clear(2, 1, 0, nullptr, nullptr, &held);
+    Check(held.resource == 1, "camera-only mock did not arm the depth interval");
+    slots[2] = {search ? cb : api::resource{}, 0, 256};
+    owner.camera.Bind({{}, 0, 0, camera::kSlots, api::descriptor_type::constant_buffer, slots.data()});
+    owner.InvalidateCamera(cb, true);
+    owner.Viewport(near_z);
+    owner.Draw(3, 1, nullptr, &list);
+    const auto first = list.context.reads;
+    owner.Viewport(far_z);
+    owner.Draw(3, 1, nullptr, &list);
+    owner.Viewport(near_z);
+    owner.Draw(3, 1, nullptr, &list);
+    Check(list.context.reads == first, "partitioned range continued GPU camera search");
+    owner.Clear(2, 1, 0);
+  };
+  for (uint32_t i = 0; i < camera::CameraOwners11::kSearchFrames; ++i) {
+    frame(false);
+    frame(true);
+    Check(list.context.reads == i + 1, "empty frames advanced the search or a previous partition blocked this frame");
+  }
+  const auto before = list.context.reads;
+  for (uint32_t i = 0; i < camera::policy::kCameraTurns; ++i) frame(true);
+  Check(list.context.reads == before + 1, "no-Finish searches did not rotate over mapped buffers");
+  (void)owner.Retire(chain);
+}
+
 void SceneCamera() {
   namespace camera = renodx::addons::dlss5::bridge::camera_vs;
   camera::Observer observer;
@@ -455,6 +511,7 @@ void SceneCamera() {
 #include "depth_events_dx12.hpp"
 
 int main() {
+  CameraSearch();
   SceneCamera();
   depth_events_dx12::Exercise();
   depth_events_dx12::EmbeddedHotToggle();

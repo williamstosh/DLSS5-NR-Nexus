@@ -572,17 +572,6 @@ class Observer {
       }
     }
 #endif
-    if (sample_camera_ && xy && held_.generation == target->surface.birth) {
-      // DX10 shares the CPU observer. Only a DX11 draw provides this
-      // immediate context for a GPU copy of the bound VS constants.
-      if (list && !looks_) looks_.reset(new (std::nothrow) camera_vs::Looks11{});
-      if (list && looks_ && !plan_.attempted) {
-        auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
-        looks_->Draw(context, camera, camera_draws_, target->surface.width, target->surface.height);
-      } else {
-        camera.Draw(camera_draws_, target->surface.width, target->surface.height);
-      }
-    }
     if (xy && range) {
       activity.full = true;
     } else {
@@ -593,6 +582,17 @@ class Observer {
       if (!single || xy || !range || !(vp.x >= 0 && vp.y >= 0
           && static_cast<double>(vp.x) + vp.width <= target->surface.width
           && static_cast<double>(vp.y) + vp.height <= target->surface.height)) activity.unsafe_prefix = true;
+    }
+    if (sample_camera_ && xy && held_.generation == target->surface.birth) {
+      // A split Z range cannot use a single inverse at the next clear.
+      // Only stop GPU recording for this segment. DX10 shares the CPU path.
+      if (list && !looks_) looks_.reset(new (std::nothrow) camera_vs::Looks11{});
+      if (list && looks_ && !plan_.attempted && !activity.partitioned) {
+        auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
+        looks_->Draw(context, camera, camera_draws_, target->surface.width, target->surface.height);
+      } else {
+        camera.Draw(camera_draws_, target->surface.width, target->surface.height);
+      }
     }
     if (test_.DepthFunc == D3D11_COMPARISON_LESS || test_.DepthFunc == D3D11_COMPARISON_LESS_EQUAL) {
       activity.comparisons |= 1;

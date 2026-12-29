@@ -64,7 +64,7 @@ class Looks11 {
   CameraReply11 reply_;
   Observer::Source source_;
   uint32_t epoch_ = 0;
-  bool sealed_ = true, measured_ = false, waiting_ = false;
+  bool sealed_ = true, searched_ = false, waiting_ = false;
 
 #if defined(NR_NEXUS_DEV_CONTROL)
   struct Window {
@@ -93,7 +93,11 @@ class Looks11 {
       return;
     }
     if (!window_) {
-      window_.reset(new (std::nothrow) Window{});
+      try {
+        window_ = std::make_unique<Window>();
+      } catch (const std::bad_alloc&) {
+        // Both the window and the map's initial buckets can allocate.
+      }
       return;
     }
     auto& w = *window_;
@@ -108,7 +112,9 @@ class Looks11 {
         TraceLoggingUInt32(schedule_.bytes, "KnownBytes"), TraceLoggingUInt32(owners.Count(), "Owners"),
         TraceLoggingBool(owners.Alone(), "Alone"), TraceLoggingUInt32(schedule_.misses, "Misses"),
         TraceLoggingBool(schedule_.turn != 0, "Turns"), TraceLoggingUInt32(w.recoveries, "Recoveries"));
-    w = {};
+    w.resources.clear();
+    w.frames = w.mapped = w.copies = w.skipped = w.recoveries = 0;
+    w.bytes = 0;
   }
 #endif
 
@@ -118,14 +124,14 @@ class Looks11 {
 #if defined(NR_NEXUS_DEV_CONTROL)
     const bool alone = schedule_.owners.Alone();
 #endif
-    if (measured_) {
+    if (searched_) {
       if (waiting_) reply_.Apply(schedule_, source_);
       else schedule_.Frame(source_);
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     Trace(alone);
 #endif
-    sealed_ = measured_ = waiting_ = false;
+    sealed_ = searched_ = waiting_ = false;
     source_ = {};
   }
 
@@ -200,6 +206,10 @@ class Looks11 {
 
   void Record(ID3D11DeviceContext* context, uint32_t index, Tally::Run run) noexcept {
     if (pending_ || (known_.slot != kSlots && known_.slot != index)) return;
+    // As in ReadSceneCamera's lookedFrame, count an actual search even
+    // when a later split or discard prevents Finish. A sparse turn can
+    // legitimately skip every buffer, but still has to advance.
+    searched_ = true;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (window_) window_->Note(run);
 #endif
@@ -300,7 +310,7 @@ class Looks11 {
       known_ = {};
       pending_ = 0;
       schedule_ = {};
-      measured_ = false;
+      searched_ = false;
       Begin();
     }
     if (sealed_) Advance();
@@ -324,12 +334,11 @@ class Looks11 {
 
   Sample11 Finish(const Observer& observer, uint32_t width, uint32_t height, bool cpu,
                   bool pre_clear = false) noexcept {
-    // Do not advance the eight-way sweep on frames where a previous
-    // staging batch prevented any new search, or on an empty interval.
-    measured_ = !sealed_ && (cpu || drawn_ || !pending_);
+    if (sealed_) return {};
     waiting_ = false;
     source_ = {};
     if (cpu) {
+      searched_ = true;
       source_ = observer.Selected();
       known_ = observer.Learned();
       pending_ = 0;
