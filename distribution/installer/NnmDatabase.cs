@@ -23,7 +23,7 @@ namespace NexusSetup
         internal static readonly string[] Apis = { "dx9", "dx9ex", "dx10", "dx11", "dx12", "vulkan", "opengl" };
         internal static readonly string[] Routes = { "native", "bridge", "carrier" };
         internal static readonly string[] LicenseNames = { "LICENSE", "THIRD_PARTY_NOTICES.md", "sources/luma-license.md" };
-        static readonly string[] Fields = { "motion", "depth", "camera", "jitter", "reset", "history", "hudless", "ui", "layers", "dimensions", "pass", "sr" };
+        static readonly string[] Fields = { "motion", "depth", "camera", "jitter", "reset", "history", "hudless", "ui", "layers", "dimensions", "pass", "sr", "color" };
         readonly Dictionary<string,Row> games, reports, rules;
         readonly Dictionary<string,long> revoked = new Dictionary<string,long>();
         readonly Row document;
@@ -315,9 +315,14 @@ namespace NexusSetup
                 Require(ArrayOf(game, "routes").All(x => Routes.Contains(x as string)));
                 Ids(game, "platforms");
                 Ids(game, "rule_ids");
-                foreach (string id in ArrayOf(game, "rule_ids"))
-                    Require(rules.ContainsKey(id) && (rules[id].Str("game_id") == game.Str("game_id") ||
-                        (rules[id].Str("game_id") == "" && rules[id].Str("engine") == game.Str("engine"))));
+                foreach (string id in ArrayOf(game, "rule_ids")) {
+                    Row rule;
+                    Require(rules.TryGetValue(id, out rule) && rule.ContainsKey("game_id"));
+                    // Only a shared shader layout can cross engine boundaries.
+                    // A reference never establishes game identity or a test result.
+                    Require(rule["game_id"] != null ? rule.Str("game_id") == game.Str("game_id") :
+                        rule.Str("engine") == game.Str("engine") || rule.Obj("match").Str("scope") == "shader");
+                }
                 foreach (var setting in Index(game, "settings", "id").Values) {
                     Shape(setting, "id fields en zh evidence_ids");
                     Require(Text(setting["en"], 2048) && Text(setting["zh"], 2048) &&

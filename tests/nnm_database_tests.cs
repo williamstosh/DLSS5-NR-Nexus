@@ -145,6 +145,71 @@ namespace NexusSetup
             Check(File.ReadAllText(file) == "{\"schema_version\":2}", "preserve future schema");
         }
 
+        static void SharedRules()
+        {
+            var sample = Fixture();
+            var game = sample.Rows("games").Single();
+            var rule = sample.Rows("rules").Single();
+            var untested = Fixture().Rows("games").Single();
+            untested["game_id"] = "untested";
+            untested["app_id"] = untested["engine"] = null;
+            untested["executables"] = untested["platforms"] = untested["apis"] = untested["routes"] =
+                untested["settings"] = new object[0];
+            sample["games"] = new object[] { game, untested };
+            sample["reports"] = new object[0];
+            game["apis"] = new[] { "dx11", "dx12" };
+            rule["rule_id"] = "shared-input";
+            game["rule_ids"] = untested["rule_ids"] = new[] { "shared-input" };
+            var setting = game.Rows("settings").Single();
+            setting["fields"] = new[] { "color", "pass" };
+            setting["evidence_ids"] = new object[0];
+            rule["game_id"] = null;
+            rule["engine"] = "Shared";
+            rule["settings"] = new object[0];
+            var match = rule.Obj("match");
+            match["scope"] = "shader";
+            match["routes"] = new[] { "native", "bridge" };
+            match["stage"] = "ps";
+            match["pass"] = "taa";
+            match["shader"] = new { algorithm = "crc32", hash = "12ab34cd" };
+            var field = rule.Rows("fields").Single();
+            field["field"] = "color";
+            field["method"] = "shader.srv";
+            field["value"] = "srv";
+            field["words"] = new[] { 0 };
+            field["format"] = 0;
+            var confidence = field.Obj("confidence");
+            confidence["state"] = "learning";
+            confidence["source"] = "hint";
+            confidence["score"] = confidence["verified_sessions"] = 0;
+            confidence["last_verified_at"] = null;
+            confidence["evidence_ids"] = new object[0];
+            var database = new NnmDatabase(Bytes(sample));
+            var steam = new GameEntry { Store = "Steam", Id = "42" };
+            Check(database.Match(steam, null).Str("game_id") == "fixture" && !database.Reports("fixture").Any(),
+                "shared color hint does not imply a tested game or a second API result");
+            Check(database.Match(new GameEntry { Store = "Manual", Name = "Fixture" }, "unknown.exe") == null &&
+                !database.Reports("untested").Any(), "no identity inferred from an untested shader reference");
+            rule["game_id"] = "fixture";
+            rule["engine"] = "Unity";
+            Reject(() => new NnmDatabase(Bytes(sample)), "shader scope cannot share a game-specific rule");
+            rule["game_id"] = null;
+            match.Remove("scope");
+            Reject(() => new NnmDatabase(Bytes(sample)), "engine sharing still requires an engine match");
+            untested["engine"] = "Unity";
+            Check(new NnmDatabase(Bytes(sample)).Match(steam, null) != null, "shared engine rule remains supported");
+            var report = Fixture().Rows("reports").Single();
+            var packet = ObjectOf(new { schema_version = 1, report, rules = sample["rules"] });
+            Reject(() => new NnmCompatibilityReport(packet, true, false), "a game report cannot propose a global engine rule");
+            var local = packet.Rows("rules").Single();
+            local["game_id"] = "fixture";
+            local.Obj("match")["device_id"] = "private";
+            var proposal = new NnmCompatibilityReport(packet, true, false);
+            Check(!proposal.Json.Contains("private") && proposal.Json.Contains("shader.srv"), "local color proposal still redacts private fields");
+            packet.Obj("report")["route"] = "bridge";
+            Reject(() => new NnmCompatibilityReport(packet, true, false), "supported routes do not override the observed route");
+        }
+
         static void CarrierScope(string root)
         {
             var catalog = Fixture();
@@ -274,6 +339,7 @@ namespace NexusSetup
                     clean.Save(Path.Combine(args[0], "plugin-report.json"));
                 }
                 Snapshot(args[0]);
+                SharedRules();
                 CarrierScope(args[0]);
                 Reports(args[0]);
                 Locales(args[0]);
