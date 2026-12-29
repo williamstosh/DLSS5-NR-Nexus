@@ -213,6 +213,7 @@ extern "C" BOOL WINAPI NexusWglControlV1(HMODULE addon, HMODULE host, DWORD requ
   if (request == companion::UNBIND) {
     if (!Origin(addon, frontend_bytes.load(), _ReturnAddress())) return FALSE;
     if (!frontend.compare_exchange_strong(addon, nullptr)) return FALSE;
+    hot_fullscreen_window.store(nullptr, std::memory_order_relaxed);
     epoch.fetch_add(1);
     // A temporary context can drop every add-on before the matching CDS
     // restore. The display ledger is owned by this component, not the addon.
