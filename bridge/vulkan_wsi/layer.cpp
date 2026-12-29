@@ -715,7 +715,7 @@ extern "C" void WINAPI NRNexusVulkanBindSceneRulesV1(HMODULE frontend, BOOL read
   std::unique_lock lock(rule_owner.mutex);
   if (!ready && rule_owner.frontend != frontend) return;
   rule_owner.frontend = (ready ? frontend : nullptr);
-  rules::exchange.store(ready ? ExchangeRules : nullptr, std::memory_order_release);
+  rules::BindHost(ready ? ExchangeRules : nullptr);
 }
 
 extern "C" BOOL WINAPI NRNexusVulkanWsiV1(Request* request, uint32_t size) {

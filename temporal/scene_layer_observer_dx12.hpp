@@ -171,6 +171,7 @@ struct WatchedOutputs {
   std::shared_ptr<Sources> sources;
   std::weak_ptr<Output> raw;
   Origin origin = Origin::NONE;
+  scene_feed::layer_rule::Sample rule;
 #if defined(NR_SCENE_LAYER_PROBE_DX12)
   LayerProbe probe;
   struct Votes {
@@ -228,6 +229,7 @@ struct WatchedOutputs {
     whole = false;
     raw.reset();
     origin = Origin::NONE;
+    rule = {};
 #if defined(NR_SCENE_LAYER_PROBE_DX12)
     probe = {};
     tracked_inputs = {};
@@ -259,6 +261,7 @@ struct WatchedOutputs {
         whole = boundary.NothingOver();
         if (boundary.frame.Kept()) {
           origin = boundary.origin;
+          rule = boundary.rule;
           return std::move(boundary.before);
         }
       }

@@ -79,7 +79,9 @@ inline void Destroy(api::command_list* list) {
 // Resolve only the pixel reads of this actual final draw. Reuse the host
 // observer's allocation generations, descriptor copies and root tables.
 struct BoundPixels {
+  static constexpr auto ROUTE = scene_feed::database::Route::PROCESS;
   embedded_fsr2::Recording* state = nullptr;
+  uint64_t signature = 0;
   Pictures pictures;
   bool replay = false;
 #if defined(NR_SCENE_LAYER_PROBE_DX12)
@@ -122,6 +124,7 @@ struct BoundPixels {
       }
     });
     if (!known) return false;
+    signature = shader.fingerprint;
     static_assert(std::tuple_size_v<decltype(pass.reads)> == std::tuple_size_v<decltype(pictures.images)>);
     const auto& target = *recording.target;
     pictures.width = static_cast<uint32_t>(target.shape.Width);
@@ -253,6 +256,8 @@ struct Stream : WatchedOutputs {
   bool nothing_over = false;
   std::shared_ptr<layers::Detector> detector;
   Submission work;
+  scene_feed::layer_rule::Verification verification;
+  bool reused = false;
 
   ~Stream() {
     Detach();
@@ -267,15 +272,20 @@ struct Stream : WatchedOutputs {
   void Quiet(uint64_t epoch, uint64_t sequence) {
     images = {.epoch = epoch, .sequence = sequence};
     nothing_over = true;
-    if (detector && work.fence) detector->Quiet(sequence, work.fence->GetCompletedValue());
+    if (detector && work.fence) {
+      detector->Quiet(sequence, work.fence->GetCompletedValue());
+      verification.Retire(detector->Proven());
+    }
   }
 
   // Probe only the application's real source, before NR/ReShade writes.
   // The private direct list owns all bindings and shares the normal guide
   // ring's allocator, outstanding Signal recovery and device retirement.
   bool Record(ID3D12CommandQueue* queue, ID3D12Resource* color, Snapshot copy, uint64_t epoch, uint64_t sequence,
-              ID3D12Resource* staged = nullptr) {
+              ID3D12Resource* staged = nullptr, scene_feed::layer_rule::Sample source = {},
+              scene_feed::database::Route route = scene_feed::database::Route::PROCESS) {
     nothing_over = false;
+    reused = false;
     if (!work.fence) {
       if (FAILED(queue->GetDevice(IID_PPV_ARGS(&work.device)))) return false;
       work.queue = queue;
@@ -289,7 +299,27 @@ struct Stream : WatchedOutputs {
     const auto done = work.fence->GetCompletedValue();
     if (done == UINT64_MAX) return false;
     detector->Retire(done, sequence);
+    verification.Retire(detector->Proven());
     if (!staged && (!copy || !copy->Order(queue))) return false;
+    if (!staged) {
+      source = rule;
+    }
+    auto* candidate = (staged ? staged : copy->image.Get());
+    if (source.layout) {
+      const auto shown = color->GetDesc();
+      const auto image = candidate->GetDesc();
+      const auto format = layers::Storage(shown.Format);
+      if (candidate == color || image.Width != shown.Width || image.Height != shown.Height
+          || image.SampleDesc.Count != 1 || image.MipLevels != 1 || image.DepthOrArraySize != 1
+          || shown.SampleDesc.Count != 1 || shown.MipLevels != 1 || shown.DepthOrArraySize != 1 || format == DXGI_FORMAT_UNKNOWN
+          || !layers::Holds(image.Format, format) || (image.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+        source = {};
+      } else {
+        source.layout = scene_feed::database::Layout({source.layout, source.picture.index, source.panel.index,
+                                                      static_cast<uint32_t>(image.Format), static_cast<uint32_t>(shown.Format)});
+      }
+    }
+    const bool confirmed = verification.Select(source, route, sequence);
     const auto index = work.next_guide_slot;
     static_assert(temporal_backend::RING_SIZE <= layers::Detector::kSlots);
     auto& item = work.slots[index];
@@ -322,10 +352,13 @@ struct Stream : WatchedOutputs {
     }
 #endif
     const bool standing = scene_feed::InterfaceStands();
-    auto* clean = detector->Record(work.device.Get(), slot.commands.Get(), index, sequence, done,
-                                   {.picture = color, .candidate = staged ? staged : copy->image.Get(),
-                                    .state = staged ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                    .standing = standing});
+    // A stationary mask still needs the game's current pixels. In the
+    // ordinary case the matched source already is the clean picture.
+    reused = confirmed && !standing;
+    constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const auto state = staged ? D3D12_RESOURCE_STATE_COMMON : read;
+    auto* clean = reused ? candidate : detector->Record(work.device.Get(), slot.commands.Get(), index, sequence, done,
+        {.picture = color, .candidate = candidate, .state = state, .standing = standing, .confirmed = confirmed});
     // live.cpp BeforeInterfaceLocked: a persistent display-wide difference
     // means the final shader changes the picture even at matching dimensions.
     if (!staged && !clean && detector->Spread()) {
@@ -350,14 +383,15 @@ struct Stream : WatchedOutputs {
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(staged), "Candidate"),
           TraceLoggingUInt32(color->GetDesc().Format, "ColorFormat"),
           TraceLoggingUInt32(staged->GetDesc().Format, "CandidateFormat"),
-          TraceLoggingString(detector->Reason(), "Reason"), TraceLoggingBool(detector->Spread(), "Spread"),
+          TraceLoggingString(reused ? "confirmed" : detector->Reason(), "Reason"), TraceLoggingBool(!reused && detector->Spread(), "Spread"),
           TraceLoggingBool(standing, "Standing"), TraceLoggingUInt64(reinterpret_cast<uintptr_t>(clean), "Clean"),
           TraceLoggingUInt64(copy ? reinterpret_cast<uintptr_t>(copy->image.Get()) : 0, "Handoff"));
     }
 #endif
     slot.inputs[0] = copy ? copy->image.Get() : nullptr;
-    constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    if (clean && copy) native_fg_input::CopyGuideImage(slot.commands.Get(), copy->image.Get(), clean, read);
+    if (clean && copy && clean != copy->image.Get()) {
+      native_fg_input::CopyGuideImage(slot.commands.Get(), copy->image.Get(), clean, reused ? state : read);
+    }
     if (FAILED(slot.commands->Close())) {
       slot.commands.Reset();
       detector->Reset();
@@ -368,7 +402,9 @@ struct Stream : WatchedOutputs {
     work.tail_slot = index;
     work.next_guide_slot = (index + 1) % temporal_backend::RING_SIZE;
     slot.fence_value = ++work.submitted;
-    detector->Submitted(index, slot.fence_value);
+    if (!reused) {
+      detector->Submitted(index, slot.fence_value);
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (sampled) sample.Submitted(slot.fence_value);
 #endif

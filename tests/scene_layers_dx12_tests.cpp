@@ -32,6 +32,48 @@ namespace {
 namespace hud = renodx::addons::dlss5::internal::scene_layers;
 using d3d12_test::Check;
 using hud::layers::Draw;
+namespace db = renodx::addons::dlss5::scene_feed::database;
+namespace rules = renodx::addons::dlss5::scene_feed::layer_rule;
+
+struct LayerCatalog {
+  struct Entry {
+    db::Key key;
+    db::Reading reading;
+  };
+  std::array<Entry, 3> entries{};
+  unsigned located = 0, proven = 0, contradicted = 0, lookups = 0;
+  db::Route route = db::Route::BRIDGE;
+  bool valid = true;
+};
+LayerCatalog catalog;
+
+void __stdcall ExchangeLayer(uint32_t size, const db::Key* key, db::Evidence evidence,
+                             const db::Recipe* recipe, db::Reading* reading) noexcept {
+  const auto index = static_cast<uint32_t>(key->field) - static_cast<uint32_t>(db::Field::HUDLESS);
+  if (index >= catalog.entries.size() || size != sizeof(db::Reading) || key->api != db::Api::SOURCE) {
+    catalog.valid = false;
+    return;
+  }
+  auto& entry = catalog.entries[index];
+  if (evidence == db::Evidence::LOOKUP) {
+    ++catalog.lookups;
+    if (entry.key.layout == key->layout && entry.key.route == key->route && entry.key.format == key->format) {
+      *reading = entry.reading;
+    }
+    return;
+  }
+  catalog.valid &= key->route == catalog.route && key->layout && recipe->count == 2;
+  if (evidence == db::Evidence::LOCATED) {
+    ++catalog.located;
+    entry = {*key, {*recipe, db::State::LEARNING}};
+  } else if (evidence == db::Evidence::PROVEN) {
+    ++catalog.proven;
+    entry = {*key, {*recipe, db::State::CONFIRMED}};
+  } else if (evidence == db::Evidence::CONTRADICTION) {
+    ++catalog.contradicted;
+    entry = {};
+  }
+}
 
 #include "scene_offscreen_layer_dx12_tests.hpp"
 #include "scene_bridge_layer_dx12_tests.hpp"
@@ -316,8 +358,30 @@ void TestJoinedDisplay11(ID3D11Device* device, ID3D11DeviceContext* context, ID3
     }
     auto clean = present(transparent);
     Check(clean && first(clean.Get()) == 0x3c00000000004400ull, "DX11 clean join missed a UI alias or the HDR transform");
+    const auto panel_rule = watch.rule;
+    Check(panel_rule.layout && panel_rule.method == rules::Method::APART && panel_rule.panel.layout
+        && !panel_rule.panel.index && !panel_rule.picture.layout, "DX11 layer binding follows both UI aliases");
     clean = present(red);
-    Check(clean && first(clean.Get()) == 0x3c00000000004500ull, "DX11 join did not reproduce the actual clear color");
+    Check(clean && first(clean.Get()) == 0x3c00000000004500ull && watch.rule == panel_rule,
+          "DX11 join did not reproduce the actual clear color");
+    // On a second route only the saved binding is known. The live alias
+    // and clear still belong to this draw, without new apartness votes.
+    auto& panel_entry = catalog.entries[1];
+    panel_entry.key = rules::Binding(panel_rule.panel, db::Field::UI, db::Route::BRIDGE);
+    panel_entry.reading.state = db::State::CONFIRMED;
+    auto& recipe = panel_entry.reading.recipe;
+    recipe.Set(panel_entry.key.method);
+    recipe.count = 2;
+    recipe.words[0] = static_cast<uint32_t>(rules::Method::APART);
+    recipe.words[1] = panel_rule.panel.index;
+    tracker.route = db::Route::BRIDGE;
+    auto& input = *tracker.Find(panel_id);
+    const auto score = std::exchange(input.score, 0u);
+    clean = present(transparent);
+    Check(clean && first(clean.Get()) == 0x3c00000000004400ull && watch.rule == panel_rule,
+          "confirmed UI binding still required more search or used the old clear");
+    tracker.route = db::Route::PROCESS;
+    input.score = score;
     Check(!present(transparent, false, true), "DX11 joined pass relied on active depth");
     Check(!present(transparent, true), "DX11 full picture mistaken for UI after learning");
     Check(SUCCEEDED(panel->SetPrivateData(feed::SURFACE_KEY, 0, nullptr)) && !present(transparent),
@@ -437,6 +501,45 @@ void TestDraws() {
   Check(!boundary.NothingOver() && !boundary.frame.Kept() && !boundary.before, "unclassified overwrite");
 }
 
+void TestLayerRebind() {
+  catalog = {};
+  constexpr auto route = db::Route::BRIDGE;
+  const rules::Sample original{.layout = 51, .format = DXGI_FORMAT_R8G8B8A8_UNORM, .method = rules::Method::REDRAW,
+                               .picture = {52, DXGI_FORMAT_R8G8B8A8_UNORM, 1}, .panel = {53, DXGI_FORMAT_R8G8B8A8_UNORM, 0}};
+  const auto picture = [&] { return rules::Preferred(original.picture, 2, db::Field::LAYERS, route); };
+  const auto panel = [&] { return rules::Preferred(original.panel, 2, db::Field::UI, route); };
+  rules::Verification owner, peer;
+  Check(!picture().direct && !panel().direct && !owner.Select(original, route, 1), "new layout already direct");
+  owner.Retire(1);
+  Check(picture().direct && picture().index == 1 && panel().direct && peer.Select(original, route, 2),
+        "a completed proof did not refresh an unchanged binding");
+  const auto lookups = catalog.lookups;
+  db::BindHost(ExchangeLayer);
+  Check(peer.Select(original, route, 3) && panel().direct && picture().direct && catalog.lookups == lookups,
+        "an unchanged host triggered lookup on a stable pass");
+
+  // The observed input differs. A gap or the observation alone cannot
+  // revoke it, but a completed contrary comparison must reach other readers.
+  auto changed = original;
+  changed.picture.index = 0;
+  Check(!owner.Select(changed, route, 4) && !catalog.contradicted && picture().index == 1,
+        "a pending comparison either trusted or retired the old input");
+  owner.Retire(4);
+  Check(catalog.contradicted == 1 && picture().direct && !picture().index && !peer.Select(original, route, 5),
+        "a confirmed capture masked a contrary input on another reader");
+
+  // No draw occurs while detached. Even at the same exchange address
+  // neither the old direct selection nor its pending proof belongs here.
+  db::BindHost(nullptr);
+  catalog = {};
+  db::BindHost(ExchangeLayer);
+  peer.Retire(5);
+  Check(!catalog.proven && !catalog.located && !catalog.contradicted && !picture().direct && !panel().direct,
+        "rebound host inherited a selection or an in-flight proof");
+  Check(!owner.Select(changed, route, 6) && catalog.located == 3 && !catalog.proven,
+        "rebound capture reused a withdrawn recipe");
+}
+
 void TestProbe(bool standing, bool hardware) {
   constexpr UINT WIDTH = 128, HEIGHT = 72;
   constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -449,11 +552,21 @@ void TestProbe(bool standing, bool hardware) {
   auto display = gpu.CreateTextureTransfer(picture.Get());
   auto layer = gpu.CreateTextureTransfer(candidate.Get());
   hud::layers::Detector detector;
+  catalog = {};
+  const rules::Sample sample{.layout = 42, .format = DXGI_FORMAT_R8G8B8A8_UNORM, .method = rules::Method::REDRAW,
+                             .picture = {43, DXGI_FORMAT_R8G8B8A8_UNORM, 1}, .panel = {44, DXGI_FORMAT_R8G8B8A8_UNORM, 0}};
+  rules::Verification verify;
   bool separated = false;
   const uint64_t last = standing ? 35 : 9;
   // Moving scene, stationary opaque UI, then a full-screen post-effect.
   // Exercise the upstream same-frame GPU veto before the CPU sees the cut.
   for (uint64_t frame = 1; frame <= last; ++frame) {
+    detector.Retire(gpu.fence->GetCompletedValue(), frame);
+    verify.Retire(detector.Proven());
+    const bool confirmed = verify.Select(sample, db::Route::BRIDGE, frame);
+    Check(confirmed == (detector.Proven() != 0), "only a completed comparison confirms the observed layer");
+    Check(catalog.located == 3 && catalog.proven == (confirmed ? 3u : 0u) && !catalog.contradicted && catalog.valid,
+          "unchanged layout was scored repeatedly");
     if (!standing && frame == 7) {
       detector.Quiet(frame, gpu.fence->GetCompletedValue());
       continue;
@@ -475,7 +588,8 @@ void TestProbe(bool standing, bool hardware) {
     upload(candidate.Get(), layer, scene, READ);
     const auto slot = static_cast<uint32_t>((frame - 1) % hud::layers::Detector::kSlots);
     auto* clean = detector.Record(gpu.device.Get(), gpu.list.Get(), slot, frame, gpu.fence->GetCompletedValue(),
-                                  {.picture = picture.Get(), .candidate = candidate.Get(), .standing = standing});
+                                  {.picture = picture.Get(), .candidate = candidate.Get(), .standing = standing,
+                                   .confirmed = standing && confirmed});
     if (clean) {
       // Exercise the same handoff used by the presenter after the probe:
       // the source layer stays alive independently of its double buffer.
@@ -505,7 +619,18 @@ void TestProbe(bool standing, bool hardware) {
           cut ? "full-screen effect mistaken for UI" : "HUD-less RGB mismatch");
     separated |= hold;
   }
-  Check(separated, "no HUD-less image delivered");
+  Check(separated && catalog.proven == 3, "no HUD-less image or actual comparison delivered");
+  const auto hint = rules::Preferred(sample.picture, 2, db::Field::LAYERS, db::Route::BRIDGE);
+  Check(hint.direct && hint.method == rules::Method::REDRAW && hint.index == 1, "confirmed picture binding");
+  const auto count = catalog.lookups;
+  Check(!rules::Preferred(sample.picture, 1, db::Field::LAYERS, db::Route::BRIDGE).direct && catalog.lookups == count,
+        "expired ordinal caused a lookup or direct access");
+  Check(!verify.Select({}, db::Route::BRIDGE, last + 1) && !catalog.contradicted, "a missing layer contradicted a binding");
+  auto changed = sample;
+  ++changed.layout;
+  Check(!verify.Select(changed, db::Route::BRIDGE, last + 2), "layout change inherited the last GPU proof");
+  verify.Retire(detector.Proven());
+  Check(catalog.proven == 3 && !catalog.contradicted, "a retired comparison was assigned to a different layout");
 }
 }  // namespace
 
@@ -516,12 +641,15 @@ int main(int argc, char** argv) {
 #if defined(NR_NEXUS_TEST_WARP_ONLY)
     Check(!hardware, "hardware adapter forbidden in WARP-only test build");
 #endif
+    db::BindHost(ExchangeLayer);
     TestDx11Snapshot(argc, argv);
     TestDraws();
     TestOffscreenLayers12(hardware);
     TestBridgeLayers12(hardware);
+    TestLayerRebind();
     TestProbe(false, hardware);
     TestProbe(true, hardware);
+    db::BindHost(nullptr);
     std::printf("PASS scene-layers-dx12 evidence=%s\n", hardware ? "NATIVE_GPU" : "WARP");
     std::puts("NR_RELEASE_PARITY scene-layers-dx12 boundary dx11=1 proxy=1 offscreen11=1 offscreen12=1 apart=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged");
     std::puts("NR_RELEASE_PARITY scene-layers-dx12 joined11 fp16=1 typeless=1 aliases=1 clear=1 overwrite=1 reuse=1 bindings=restored application=unchanged");

@@ -70,6 +70,14 @@ struct Reading {
 // allocations, GPU objects or host state are transferred across modules.
 using Exchange = void(__stdcall*)(uint32_t, const Key*, Evidence, const Recipe*, Reading*) noexcept;
 inline std::atomic<Exchange> exchange{nullptr};
+inline std::atomic<uint32_t> generation{0};
+
+// Command recording threads can outlive a profile or add-on reload.
+inline void BindHost(Exchange host) noexcept {
+  if (exchange.exchange(host, std::memory_order_acq_rel) != host) {
+    generation.fetch_add(1, std::memory_order_release);
+  }
+}
 
 inline bool Ready() noexcept { return exchange.load(std::memory_order_acquire) != nullptr; }
 

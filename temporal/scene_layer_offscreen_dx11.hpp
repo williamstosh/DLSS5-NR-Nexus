@@ -16,9 +16,12 @@
 
 #include "scene_inputs_dx11.hpp"
 #include "scene_layer_replay_dx11.hpp"
+#include "scene_layer_rule.hpp"
 
 namespace renodx::addons::dlss5::internal::scene_layers::dx11 {
 namespace layers = ::scene_feed::layers;
+namespace rules = scene_feed::layer_rule;
+namespace database = scene_feed::database;
 
 // live_d3d12.cpp ApartDraw / JoinedFrom. Only follow distinct images
 // actually consumed by a multi-picture display pass. A recycled COM
@@ -44,6 +47,8 @@ struct JoinedLayers {
   std::array<JoinedInput, 8> inputs{};
   uint32_t next = 0;
   bool changed = false;
+  uint32_t shader = 0;
+  database::Route route = database::Route::PROCESS;
 
   JoinedInput* Find(uintptr_t id) {
     for (auto& one : inputs) {
@@ -52,7 +57,7 @@ struct JoinedLayers {
     return nullptr;
   }
 
-  JoinedInput* Select(std::span<const layers::Read> reads, UINT width, UINT height) {
+  JoinedInput* Select(std::span<const layers::Read> reads, UINT width, UINT height, rules::Choice hint = {}) {
     std::array<uintptr_t, 3> images{};
     size_t count = 0;
     for (const auto& image : reads) {
@@ -63,7 +68,13 @@ struct JoinedLayers {
     if (count < 2) return nullptr;
     JoinedInput* layer = nullptr;
     uint32_t found = 0;
+    const auto preferred = (hint.index < reads.size() ? reads[hint.index].id : 0);
+    const auto selected = std::find(images.begin(), images.begin() + count, preferred);
+    if (selected != images.begin() + count) {
+      std::iter_swap(images.begin(), selected);
+    }
     for (const auto id : std::span(images).first(count)) {
+      if (hint.direct && id != preferred) continue;
       const auto generation = scene_feed::dx11::internal::SurfaceId(reinterpret_cast<ID3D11Resource*>(id));
       if (!generation) continue;
       auto* one = Find(id);
@@ -78,6 +89,7 @@ struct JoinedLayers {
       }
       // Several passes can read the same image. Count each turn only
       // once and freeze its evidence before any later use as scratch.
+      if (hint.direct) return one->draws.cleared && !one->draws.filled ? one : nullptr;
       one->next_score = layers::Apartness(one->score, one->draws);
       if (one->next_score < layers::kSureApart) continue;
       ++found;
@@ -102,6 +114,7 @@ struct Picture {
   uint32_t count = 0;
   bool several = false;
   const JoinedInput* layer = nullptr;
+  rules::Input binding;
 };
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -145,6 +158,10 @@ inline Picture PictureRead(ID3D11DeviceContext* context, UINT width, UINT height
   context->PSGetShaderResources(0, limit, views.data());
   uint32_t count = 0;
   bool full = false;
+  rules::Input binding;
+  if (joined && database::Ready()) {
+    binding.layout = database::Layout({joined->shader});
+  }
   for (UINT i = 0; i < limit; ++i) {
     if (!views[i]) continue;
     ComPtr<ID3D11ShaderResourceView> view;
@@ -180,6 +197,11 @@ inline Picture PictureRead(ID3D11DeviceContext* context, UINT width, UINT height
     if (candidate) candidate->accepted = true;
 #endif
     ids[i] = reinterpret_cast<uintptr_t>(resource.Get());
+    if (binding.layout) {
+      binding.layout = database::Layout({binding.layout, i, static_cast<uint32_t>(desc.Format), static_cast<uint32_t>(srv.Format),
+          desc.Width == width, desc.Height == height, layers::LargePart(desc.Width, desc.Height, width, height),
+          layers::LargePart(desc.Width, desc.Height, width, height, 75)});
+    }
     bool listed = false;
     for (uint32_t n = 0; n < count; ++n) {
       listed |= reads[n].id == ids[i];
@@ -191,14 +213,28 @@ inline Picture PictureRead(ID3D11DeviceContext* context, UINT width, UINT height
     }
     reads[count++] = {ids[i], desc.Width, desc.Height, desc.Format};
   }
-  const auto from = full ? layers::kSeveralPictures : layers::Picture(reads.data(), count, width, height);
-  Picture result{.several = from == layers::kSeveralPictures};
+  const auto route = (joined ? joined->route : database::Route::PROCESS);
+  if (binding.layout && count) {
+    binding.format = static_cast<uint32_t>(reads[0].format);
+    binding.layout = database::Layout({binding.layout, count});
+  }
+  const auto hint = rules::Preferred(binding, count, database::Field::LAYERS, route);
+  const auto from = (full ? layers::kSeveralPictures
+      : hint.direct ? static_cast<int>(hint.index) : layers::Picture(reads.data(), count, width, height));
+  Picture result{.several = from == layers::kSeveralPictures, .binding = binding};
   if (from >= 0) {
     result.source = reads[from].id;
+    result.binding.index = static_cast<uint32_t>(from);
   } else if (result.several && joined && declared && !full) {
     // Without the shader's declared slots a stale binding is
     // indistinguishable from an input to the composition.
-    result.layer = joined->Select(std::span(reads).first(count), width, height);
+    result.layer = joined->Select(std::span(reads).first(count), width, height,
+                                   rules::Preferred(binding, count, database::Field::UI, route));
+    if (result.layer) {
+      while (result.binding.index < count && reads[result.binding.index].id != result.layer->id) {
+        ++result.binding.index;
+      }
+    }
   }
   if (!result.source && !result.layer) return result;
   const auto replaced = result.layer ? result.layer->id : result.source;

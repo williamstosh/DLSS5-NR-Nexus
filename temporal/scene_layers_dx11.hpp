@@ -23,8 +23,17 @@ inline bool Observing(api::command_list* list) {
       && list->get_device()->get_api() == api::device_api::d3d11;
 }
 
+inline rules::Sample CameraLayer(ID3D11Texture2D* image, uint64_t layout) noexcept {
+  if (!image || !layout) return {};
+  D3D11_TEXTURE2D_DESC desc{};
+  image->GetDesc(&desc);
+  return {.layout = layout, .format = static_cast<uint32_t>(desc.Format), .method = rules::Method::SCENE};
+}
+
 struct Watch {
   std::vector<std::shared_ptr<Output>> buffers;
+  database::Route route = database::Route::PROCESS;
+  rules::Sample rule;
 
   ~Watch() {
     std::lock_guard lock(mutex);
@@ -35,6 +44,7 @@ struct Watch {
   }
 
   ComPtr<ID3D11Texture2D> Take(ID3D11DeviceContext* context, uint64_t color, bool* nothing_over = nullptr) {
+    rule = {};
     if (nothing_over) *nothing_over = false;
     for (const auto& item : buffers) {
       if (item->buffer != color) continue;
@@ -42,6 +52,8 @@ struct Watch {
       const bool offscreen = item->offscreen.clean;
 #endif
       const bool kept = item->Finish(context);
+      if (kept) rule = item->rule;
+      item->rule = {};
       if (nothing_over) {
         *nothing_over = !kept && item->NothingOver();
       }
@@ -104,6 +116,7 @@ struct Watch {
     }
     auto item = std::make_shared<Output>();
     item->buffer = color;
+    item->offscreen.joined.route = route;
     reinterpret_cast<ID3D11Texture2D*>(static_cast<uintptr_t>(color))->GetDesc(&item->shape);
     buffers.emplace_back(item);
     std::lock_guard lock(mutex);
@@ -184,6 +197,9 @@ inline Picture ReadPicture(ID3D11DeviceContext* context, const Output& output, J
   UINT bytes = sizeof(shader);
   const bool known = pixel && SUCCEEDED(pixel->GetPrivateData(scene_feed::dx11::internal::SHADER_KEY, &bytes, &shader))
       && bytes == sizeof(shader) && shader.reflected;
+  if (joined) {
+    joined->shader = shader.crc32;
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (probe) {
     probe->inspected = true;

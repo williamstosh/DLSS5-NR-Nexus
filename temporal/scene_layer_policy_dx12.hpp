@@ -7,6 +7,7 @@
 #pragma once
 
 #include "scene_offscreen_layer_dx12.hpp"
+#include "scene_layer_rule.hpp"
 #include "scene_shader_metadata_dx12.hpp"
 
 namespace renodx::addons::dlss5::internal::scene_layers {
@@ -58,11 +59,13 @@ struct Drawing {
   Snapshot before{};
   Origin origin = Origin::NONE;
   bool uncertain = false;
+  scene_feed::layer_rule::Sample rule;
 
   void Lose() {
     part.Lose();
     before = {};
     origin = Origin::NONE;
+    rule = {};
     uncertain = false;
   }
 
@@ -70,6 +73,7 @@ struct Drawing {
     part.Draw(true);
     before = {};
     origin = Origin::NONE;
+    rule = {};
     uncertain = joined;
   }
 
@@ -93,6 +97,7 @@ struct Boundary {
   Snapshot before{};
   Origin origin = Origin::NONE;
   bool uncertain = false;
+  scene_feed::layer_rule::Sample rule;
 
   // Whole() also accepts a known offscreen source with no draws. A swap
   // buffer needs a real replacement first; an empty recording proves nothing.
@@ -113,10 +118,12 @@ struct Boundary {
     if (share.saved && frame.saved) {
       before = recording.before;
       origin = recording.origin;
+      rule = recording.rule;
     }
     if (!frame.saved) {
       before = {};
       origin = Origin::NONE;
+      rule = {};
     }
   }
 
@@ -127,6 +134,7 @@ struct Boundary {
     if (source.frame.Kept()) {
       output.before = source.before;
       output.origin = source.origin;
+      output.rule.Include(source.rule);
       output.part.over += source.frame.over;
     } else if (source.uncertain || !source.frame.Whole()) {
       output.uncertain = true;

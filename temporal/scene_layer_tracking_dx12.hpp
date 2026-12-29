@@ -6,6 +6,9 @@
  */
 #pragma once
 
+namespace rules = scene_feed::layer_rule;
+namespace database = scene_feed::database;
+
 // Alias names the resource going away. A wildcard outgoing side can
 // invalidate another placed image only on known overlapping heap bytes.
 inline void Invalidate(api::command_list* list, ID3D12Resource* before, ID3D12Resource* after) {
@@ -89,6 +92,11 @@ inline void Save(api::command_list* list, Recording& recording, Write& write) {
                          submission::ObserveRecording(commands))) {
     write.before = std::move(copy);
     write.origin = target.display ? Origin::DIRECT : Origin::OFFSCREEN;
+    if (database::Ready()) {
+      write.rule = {.layout = database::Layout({write.rule.layout, static_cast<uint32_t>(shape.Format),
+                                               static_cast<uint32_t>(recording.view), target.display}),
+                    .format = static_cast<uint32_t>(recording.view), .method = rules::Method::DIRECT};
+    }
   }
 }
 
@@ -192,16 +200,31 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
       pass.probe = probe;
 #endif
       if (!recording->depth && pass.Read(list, *recording)) {
-        const auto layer = pass.pictures.Joined([&](const layers::Read& image) {
-          const auto input = Learn(target, image.id, true);
+        const auto count = pass.pictures.count;
+        rules::Input binding{.format = static_cast<uint32_t>(recording->view)};
+        if (database::Ready()) {
+          binding.layout = database::Layout({pass.signature, target.display, static_cast<uint32_t>(target.shape.Format),
+                                             static_cast<uint32_t>(recording->view), vertices, count});
+          for (const auto& image : std::span(pass.pictures.images).first(count)) {
+            binding.layout = database::Layout({binding.layout, static_cast<uint32_t>(image.format),
+                image.width == target.shape.Width, image.height == target.shape.Height,
+                layers::LargePart(image.width, image.height, pass.pictures.width, pass.pictures.height, 75)});
+          }
+        }
+        const auto panel_hint = (count >= 2 && count <= 3
+            ? rules::Preferred(binding, count, database::Field::UI, LastPass::ROUTE) : rules::Choice{});
+        const auto preferred = panel_hint.index < count ? Learn(target, pass.pictures.images[panel_hint.index].id, true) : nullptr;
+        const auto layer = (panel_hint.direct ? (preferred ? preferred->buffer : 0)
+            : pass.pictures.Joined([&](const layers::Read& image) {
+          const auto input = preferred && preferred->buffer == image.id ? preferred : Learn(target, image.id, true);
           if (!input) return 0u;
           std::lock_guard lock(output_mutex);
           return input->score;
-        });
+        }));
 #if defined(NR_SCENE_LAYER_PROBE_DX12)
         if (probe) probe->joined = layer;
 #endif
-        if (const auto panel = layer ? Lookup(layer) : nullptr) {
+        if (const auto panel = panel_hint.direct ? preferred : layer ? Lookup(layer) : nullptr) {
           InterfaceDraws info;
           {
             std::lock_guard lock(output_mutex);
@@ -213,15 +236,25 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
             }
             info.Add(it->second.interface_draws);
           }
-          if (auto result = pass.Redraw(list, *recording, *panel, info, {}, draw)) {
+          auto result = (panel_hint.direct && info.draws.filled ? Snapshot{}
+              : pass.Redraw(list, *recording, *panel, info, {}, draw));
+          if (result) {
             write.Replace();
             write.part.Draw(false);
             write.before = std::move(result);
             write.origin = Origin::APART;
+            while (binding.index < count && pass.pictures.images[binding.index].id != layer) {
+              ++binding.index;
+            }
+            if (binding.layout) {
+              write.rule = {.layout = database::Layout({binding.layout, binding.index, static_cast<uint32_t>(info.view)}),
+                            .format = binding.format, .method = rules::Method::APART, .panel = binding};
+            }
             return;
           }
         }
-        const auto index = pass.pictures.Picture();
+        const auto hint = rules::Preferred(binding, count, database::Field::LAYERS, LastPass::ROUTE);
+        const auto index = (hint.direct ? static_cast<int>(hint.index) : pass.pictures.Picture());
 #if defined(NR_SCENE_LAYER_PROBE_DX12)
         if (probe) {
           if (index == layers::kSeveralPictures) probe->selection = "several";
@@ -246,6 +279,9 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
           if (!source) return;
           LastCopy(*recording, write, source);
           write.sampled = true;
+          binding.index = static_cast<uint32_t>(index);
+          write.rule = {.layout = binding.layout, .format = binding.format,
+                        .method = rules::Method::SAME, .picture = binding};
           const bool same = SameImage(PictureShape(source->shape, picture.format),
                                       PictureShape(target.shape, recording->view));
 #if defined(NR_SCENE_LAYER_PROBE_DX12)
@@ -259,7 +295,8 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
             return;
           }
           const bool local = write.prefix.part.replaced && write.prefix.before;
-          if (!same || source->redraw.load(std::memory_order_relaxed)) {
+          if (!same || source->redraw.load(std::memory_order_relaxed)
+              || (hint.method == rules::Method::REDRAW && hint.index == binding.index)) {
             // A different display transform needs the actual last shader.
             // A snapshot from another, not-yet-submitted list cannot be
             // substituted here. Only replay an established local picture.
@@ -271,10 +308,14 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
               result = pass.Redraw(list, *recording, *source, {}, write.prefix.before, draw);
             }
             if (result) {
+              auto rule = write.rule;
+              rule.method = rules::Method::REDRAW;
+              rule.Include(write.prefix.rule);
               write.Replace();
               write.part.Draw(false);
               write.before = std::move(result);
               write.origin = Origin::REDRAW;
+              write.rule = rule;
               return;
             }
             if (!same) {
@@ -287,6 +328,7 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
               write.part.Draw(false);
               write.before = std::move(write.prefix.before);
               write.origin = write.prefix.origin;
+              write.rule.Include(write.prefix.rule);
             } else {
               write.uncertain = true;
             }
@@ -496,6 +538,11 @@ inline bool CopyRegion12(api::command_list* list, api::resource source, uint32_t
           return;
         }
         write.Replace();
+        if (database::Ready()) {
+          write.rule = {.layout = database::Layout({static_cast<uint32_t>(output->shape.Format),
+                                                     source_subresource, output->display}),
+                        .format = static_cast<uint32_t>(output->shape.Format), .method = rules::Method::COPY};
+        }
         if (!output->display || source_subresource || !full(source_rect)) return;
         const auto input = Learn(*output, source.handle, false);
 #if defined(NR_SCENE_LAYER_PROBE_DX12)

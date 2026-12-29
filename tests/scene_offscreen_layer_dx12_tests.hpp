@@ -156,6 +156,9 @@ void TestConvertedLayers12(d3d12_test::Gpu& gpu, D3D12_GRAPHICS_PIPELINE_STATE_D
     observer::Merge(record, reinterpret_cast<uintptr_t>(gpu.queue.Get()));
     bool quiet = false;
     const auto image = stream.Take(id(display), quiet);
+    Check(bool(stream.rule.layout) == bool(image) && (!image || (stream.rule.picture.layout
+        && stream.rule.method == rules::Method::SAME && stream.rule.format == static_cast<uint32_t>(packed))),
+        "Bridge carries a binding only for the actual converted image");
     Check(quiet == !overlay && bool(image) == (overlay && known_state) && redraws == unsigned(bool(image)),
           "offscreen conversion replays only a locally saved overlay");
     if (image) {

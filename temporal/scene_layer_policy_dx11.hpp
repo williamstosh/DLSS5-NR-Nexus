@@ -29,6 +29,7 @@ struct Output {
   OffscreenLayers offscreen;
   ComPtr<ID3D11Resource> redirected;
   bool layered = false;
+  rules::Sample rule;
 #if defined(NR_NEXUS_DEV_CONTROL)
   // A ReShade bind can name the application's buffer even when another
   // add-on has redirected the native draw. Keep both identities for one turn.
@@ -53,6 +54,8 @@ struct Output {
 
   // A whole new picture ends both sorts of pending offscreen transfer.
   void Replaced(bool unresolved_layers = false) {
+    rule = {};
+    offscreen.joined.shader = 0;
     redirected.Reset();
     offscreen.clean = false;
     layered = unresolved_layers;
@@ -91,6 +94,10 @@ struct Output {
         || shape.SampleDesc.Count != 1 || shape.MipLevels != 1 || shape.ArraySize != 1 || !EnsureBefore(context)) return;
     CopyWhole(context, before.Get(), saved.texture.Get());
     offscreen.clean = true;
+    if (database::Ready()) {
+      rule = {.layout = database::Layout({static_cast<uint32_t>(shape.Format), static_cast<uint32_t>(saved.shape.Format)}),
+              .format = static_cast<uint32_t>(shape.Format), .method = rules::Method::COPY};
+    }
   }
 
   template <class Draw>
@@ -100,11 +107,23 @@ struct Output {
     if (!picture.source && !picture.several) return;
     // A full-screen join may already include UI from a separate texture.
     Replaced(picture.several);
+    rule.layout = picture.binding.layout;
     if (!picture.layer && (!picture.source || !FinishedPicture(picture.source))) return;
     const auto input = picture.layer ? picture.layer->id : picture.source;
     offscreen.clean = replay.Render(context, reinterpret_cast<ID3D11Resource*>(input), buffer, shape,
                                     before, std::span(picture.slots).first(picture.count), draw,
                                     picture.layer ? &picture.layer->clear : nullptr);
+    if (offscreen.clean && picture.binding.layout) {
+      rule = {.layout = database::Layout({picture.binding.layout, static_cast<uint32_t>(shape.Format), picture.binding.index,
+                                        static_cast<uint32_t>(picture.layer ? picture.layer->clear.view : DXGI_FORMAT_UNKNOWN)}),
+              .format = static_cast<uint32_t>(shape.Format),
+              .method = picture.layer ? rules::Method::APART : rules::Method::REDRAW};
+      if (picture.layer) {
+        rule.panel = picture.binding;
+      } else {
+        rule.picture = picture.binding;
+      }
+    }
   }
 
   // A swap-chain proxy can replace the application's RTV before an
@@ -136,6 +155,7 @@ struct Output {
           constexpr UINT SOURCE[] = {0};
           overlay.saved = replay.Render(context, pending.Get(), buffer, shape, before, SOURCE,
                                         [context] { context->Draw(3, 0); });
+          if (overlay.saved) rule.method = rules::Method::PROXY;
 #if defined(NR_NEXUS_DEV_CONTROL)
           if (observation.enabled) {
             observation.proxy_rendered = overlay.saved;
@@ -236,6 +256,11 @@ inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t verti
   if (output->offscreen.clean) {
     output->overlay.saved = true;
     return;
+  }
+  if (database::Ready()) {
+    output->rule = {.layout = database::Layout({static_cast<uint32_t>(desc.Format), output->rule.layout,
+                                               static_cast<uint32_t>(kind)}),
+                    .format = static_cast<uint32_t>(desc.Format), .method = rules::Method::DIRECT};
   }
   ComPtr<ID3D11RenderTargetView> view;
   ComPtr<ID3D11Resource> target;
