@@ -7035,8 +7035,29 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             Sleep(1);
           } while (session.storage.Busy() || session.loading || session.saving);
         };
+        const auto reveal = [&](const char* key) {
+          auto* window=menu_settings_window();
+          const auto visible=[&](){
+            return std::ranges::find_if(items,[&](const auto& entry){
+              const auto& item=entry.second;
+              return item.window==window &&
+                  (item.label==key || item.label.ends_with(std::string("###")+key)) &&
+                  item.rect.GetCenter().y>=window->InnerClipRect.Min.y &&
+                  item.rect.GetCenter().y<window->InnerClipRect.Max.y;
+            });
+          };
+          if(const auto target=visible();target!=items.end())return target->second;
+          for(float offset=0.f; ; ){
+            ImGui::SetScrollY(window,offset);
+            settle();
+            if(const auto target=visible();target!=items.end())return target->second;
+            if(offset>=window->ScrollMax.y)break;
+            offset=(std::min)(offset+window->InnerClipRect.GetHeight()*.65f,window->ScrollMax.y);
+          }
+          return find(key);
+        };
         const auto edit_text = [&](const char* key, const char* value) {
-          click(find(key));
+          click(reveal(key));
           io.AddKeyEvent(ImGuiMod_Ctrl, true);
           io.AddKeyEvent(ImGuiKey_A, true); frame();
           io.AddKeyEvent(ImGuiKey_A, false);
@@ -7102,7 +7123,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         click(items.at(card_item.id));
         // Find the actual bottom-edge pointer target attached to this card,
         // rather than calling the pure resize method directly.
-        const auto face=items.at(card_item.id);
+        auto face=items.at(card_item.id);
+        if(face.rect.Max.y>=face.window->InnerClipRect.Max.y-2.f){
+          ImGui::SetScrollY(face.window,face.window->Scroll.y+face.rect.Max.y-face.window->InnerClipRect.GetCenter().y);
+          settle();
+          face=items.at(card_item.id);
+        }
         const auto edge=std::ranges::find_if(items,[&](const auto& entry){
           const auto& item=entry.second;
           return item.window==face.window && item.label=="resize" &&
@@ -7125,21 +7151,21 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         edit_text("##monitor_card_name", "Fixture metric");
         check(layout::Find(session.editor.draft.layout, card_id)->display_name == std::optional<std::string>("Fixture metric"),
               "actual card label field updates only the draft");
-        click(find(ui::Tr("Hide card name")));
+        click(reveal(ui::Tr("Hide card name")));
         check(layout::Find(session.editor.draft.layout, card_id)->hide_name, "actual checkbox hides card title");
-        click(find("monitor_reset_name"));
+        click(reveal("monitor_reset_name"));
         check(!layout::Find(session.editor.draft.layout, card_id)->hide_name
                   && !layout::Find(session.editor.draft.layout, card_id)->display_name,
               "actual reset restores the automatic metric label");
         edit_text("##monitor_layout_name", scenario.language == 14 ? "Synthetic narrow monitor" : "Synthetic wide monitor");
-        click(find("monitor_save_as"));
+        click(reveal("monitor_save_as"));
         wait_layout();
         check(!session.selected_id.empty() && session.selected_id != "draft" &&
                   runtime::monitor_layout_runtime::FindLayout(session.selected_id) != nullptr &&
                   std::filesystem::is_regular_file(runtime::InterfaceRecordPath(L"monitor-layouts.json")),
               "actual Save as action persists the selected named layout in the isolated profile");
         edit_text("##monitor_layout_name", "Unsaved fixture change");
-        click(find("monitor_layout_done"));
+        click(reveal("monitor_layout_done"));
         check(session.close_requested,"dirty layout close opens the actual confirmation");
         const auto save_close=find("monitor_save_close");
         const auto discard=find("monitor_discard");
@@ -7151,7 +7177,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "actual close modal has a natural usable width and all three visible actions");
         click(keep);
         check(session.open&&!session.close_requested,"Keep editing preserves the dirty draft");
-        click(find("monitor_layout_done"));
+        click(reveal("monitor_layout_done"));
         click(find("monitor_discard"));
         check(!session.open&&!session.close_requested,"Discard closes the draft without saving");
         interaction = "production card drag/resize, host X/Y/D-pad/A/B, named save and usable dirty-close confirmation";
