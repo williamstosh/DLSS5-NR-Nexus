@@ -1102,6 +1102,10 @@ def output_segments(path, report, rows):
 SOURCE_PROBES = ("BridgeInputRelay", "BridgeInputStatus")
 
 
+LAYER_PROBES = frozenset(("SceneLayerStagedProbe", "StandaloneXeFGGuideSource",
+                          "StandaloneXeFGGuideAccepted", "StandaloneFsrGenerate"))
+
+
 def decode(path, receipt, pid, *, source_pid=None, phase_sample=False):
     """Read raw QPC events. Only the source bridge may supply pump receipts."""
     if source_pid is not None and (not positive(source_pid) or source_pid == pid):
@@ -1143,7 +1147,7 @@ def decode(path, receipt, pid, *, source_pid=None, phase_sample=False):
             name = name.replace("ReflexStats", "PCLStats")
             if name not in ("PCLStatsInput", "PCLStatsEvent", "PCLStatsEventV3"):
                 continue
-        elif provider == fg_timing.VFG_PROVIDER and name == "SceneConsumer":
+        elif provider == fg_timing.VFG_PROVIDER and (name == "SceneConsumer" or name in LAYER_PROBES):
             # Diagnostic only. Keep names as text and validate the sequence
             # and output together, independently of the PCL/DXGI join.
             timestamp = system.find(tag + "TimeCreated")
@@ -1374,6 +1378,47 @@ def scene_consumers(records):
     return dict(available=bool(readers), rejected=rejected, groups=readers)
 
 
+def scene_layers(records):
+    """Correlate optional clean pictures inside a single Carrier display epoch."""
+    def number(fields, key):
+        try:
+            return fg_timing.etw_int(fields.get(key))
+        except ValueError:
+            return None
+
+    handoffs, selected = set(), set()
+    reasons, deliveries = Counter(), Counter()
+    for task, fields in records:
+        identity = number(fields, "Epoch"), number(fields, "Sequence")
+        if task == "SceneLayerStagedProbe":
+            reasons[fields.get("Reason") or "unknown"] += 1
+            image = number(fields, "Handoff")
+            if image and None not in identity:
+                handoffs.add((*identity, image))
+        elif task == "StandaloneXeFGGuideSource":
+            version = number(fields, "ColorVersion")
+            if version is not None and (*identity, number(fields, "SceneHudless")) in handoffs:
+                for field in ("SceneHudless", "SceneEditedHudless", "SrHudless", "SrEditedHudless"):
+                    if image := number(fields, field):
+                        selected.add((*identity, version, image))
+        else:
+            fsr = task == "StandaloneFsrGenerate"
+            source = number(fields, "SourceHudless" if fsr else "InputHudless")
+            layer = number(fields, "Hudless" if fsr else "TaggedHudless")
+            success = not fsr or number(fields, "SdkResult") == 0
+            # A direct address or the same color edit links a particular
+            # handoff. A converted SDK tag alone cannot establish its source.
+            linked = bool(layer and source and ((*identity, source) in handoffs or
+                          (*identity, number(fields, "ColorVersion"), source) in selected))
+            key = ("fsr" if fsr else "xefg", number(fields, "BaseFormat"), number(fields, "HudlessFormat"),
+                   number(fields, "ColorSpace" if fsr else "OutputColorSpace"), bool(layer), linked, success)
+            deliveries[key] += 1
+    return dict(probes=sum(reasons.values()), reasons=dict(reasons), handoffs=len(handoffs),
+                deliveries=[dict(backend=b, base_format=base, layer_format=h, color_space=space,
+                                 layer=present, linked=linked, sdk_success=ok, events=n)
+                            for (b, base, h, space, present, linked, ok), n in deliveries.items()])
+
+
 def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
     """Require one successful DXGI call and its unambiguous NPM1 whole-refresh receipt."""
     if isinstance(packets, dict):
@@ -1397,12 +1442,15 @@ def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
     if any(e["pid"] != identity["output_pid"] for e in pcl):
         raise ValueError("Unexpected PCL process")
     inputs, dxgi, source, missing = [], [], [], 0
-    scene = []
+    scene, layers = [], []
     for event in events:
-        if event["name"] == "SceneConsumer":
+        if event["name"] == "SceneConsumer" or event["name"] in LAYER_PROBES:
             if (event["pid"] == identity["output_pid"] and event["provider"] == fg_timing.VFG_PROVIDER
                     and first <= event["qpc"] < last):
-                scene.append(event["properties"])
+                if event["name"] == "SceneConsumer":
+                    scene.append(event["properties"])
+                else:
+                    layers.append((event["name"], event["properties"]))
             continue
         if not rows[0]["source_qpc"] <= event["qpc"] < last:
             continue
@@ -1446,6 +1494,7 @@ def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
                                               start=first, end=last, display_groups=result["groups"],
                                               hot_settings=hot_settings)
     result["scene_consumers"] = scene_consumers(scene)
+    result["scene_layers"] = scene_layers(layers)
     result["software_probe"] = software_probe_timings(result, inputs, source, roles)
     # DXGI arguments, SDK policy and actual scans are independent observations.
     def policies(records, keys):
@@ -1714,12 +1763,12 @@ def collect(args, directory, report):
             report["reflex"] = dict(scope=analysis["scope"], steady_state=False, counts=analysis["counts"],
                                     segments=[{k: part[k] for k in ("identity", "chain", "start_qpc", "end_qpc",
                                                                     "counts", "receipt_mismatches", "hardware_dxgi",
-                                                                    "scene_consumers")}
+                                                                    "scene_consumers", "scene_layers")}
                                               for part in analysis["segments"]])
         else:
             report["reflex"] = {key: analysis[key] for key in ("counts", "events", "rejected", "hardware_dxgi", "dxgi_join",
                                                               "receipt_mismatches", "periods", "policy", "probe_route",
-                                                              "software_probe", "frayxel", "scene_consumers")}
+                                                              "software_probe", "frayxel", "scene_consumers", "scene_layers")}
         observed = analysis["counts"]["linked"] > 0
         report["reflex"].update(available=observed, status="observed_samples" if observed else "insufficient_evidence")
 

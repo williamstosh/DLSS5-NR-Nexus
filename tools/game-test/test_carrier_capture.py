@@ -1097,6 +1097,33 @@ class CaptureTests(unittest.TestCase):
         self.assertNotIn("guides", rejected)
         self.assertEqual((rejected["RejectedBy"], rejected["unconfirmed"][0]["Token"]), ("PhaseIdentity", 46))
 
+    def test_staged_layers_follow_the_actual_color_edit_and_epoch(self):
+        def layer(qpc, task, pid=123, epoch=2, **fields):
+            return dict(name=task, pid=pid, tid=8, qpc=qpc, properties=dict(Epoch=epoch, Sequence=42, **fields))
+
+        tag = dict(BaseFormat=24, HudlessFormat=24, InputHudless="0x50", TaggedHudless=85,
+                   OutputColorSpace=12, ColorVersion=7)
+        xml, packets = xml_trace(extra=[
+            layer(3, "SceneLayerStagedProbe", Handoff=64, Reason="apart"),
+            layer(4, "StandaloneXeFGGuideSource", SceneHudless=64, SrEditedHudless=80, ColorVersion=7),
+            layer(5, "StandaloneXeFGGuideAccepted", **tag),
+            layer(6, "StandaloneXeFGGuideAccepted", **dict(tag, ColorVersion=8)),
+            layer(7, "StandaloneFsrGenerate", SourceHudless=64, Hudless=86, SdkResult=0),
+            layer(8, "StandaloneFsrGenerate", epoch=3, SourceHudless=64, Hudless=86, SdkResult=1),
+            layer(9, "StandaloneXeFGGuideAccepted", pid=456, **tag),
+            layer(60, "StandaloneXeFGGuideAccepted", **tag)])
+        events, pcl = capture.decode(xml, dict(qpc_frequency=1000, session="test"), 123, source_pid=456)
+        rows = [dict(sequence=149, source_qpc=1, submitted_qpc=3, display_epoch=4),
+                dict(sequence=150, source_qpc=3, input_ping=811, display_epoch=4),
+                dict(sequence=151, presented_qpc=60, display_epoch=4)]
+        result = capture.analyze_reflex(dict(CARRIER, processor_pid=123, frequency=1000), rows, packets, events, pcl)
+        layers = result["scene_layers"]
+        self.assertEqual((layers["handoffs"], layers["reasons"]), (1, {"apart": 1}))
+        self.assertCountEqual([(r["backend"], r["linked"], r["sdk_success"], r["events"])
+                               for r in layers["deliveries"]],
+                              [("xefg", True, True, 1), ("xefg", False, True, 1),
+                               ("fsr", True, True, 1), ("fsr", False, False, 1)])
+
     def test_scene_consumers_keep_inputs_separate(self):
         def event(qpc, sequence, pid=123, **changes):
             fields = dict(Output="0x18", OutputDevice=7, OutputView=0, OutputGeneration=3,
