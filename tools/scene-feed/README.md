@@ -64,6 +64,32 @@ For inferred motion, the previous-motion control must distinguish timing on at l
 These are screening thresholds for motion reprojection only. They do not qualify runtime consumption,
 GPU completion, final image quality or a game's compatibility.
 
+### D3D11 motion family replay
+
+To check a shared engine hint on a saved `capture-review` sample, build the optional CPU reader
+once with the prepared host and MSVC. Run the following from the project root. Set `$game` to
+the recording directory and substitute the recorded sample name and frame numbers. Repeat for
+other games with the same verified database snapshot.
+
+```powershell
+$reader = ./tools/scene-feed/build-motion-family.ps1
+python -B tools/scene-feed/replay_motion_family.py --reader $reader --snapshot database/scene-feed.json `
+    --receipt "$game/scene-feed.json" --sample "$game/capture-review/02-turn" --frames 100 101 --compare-gpu
+```
+
+Select a single motion SRV with `--slot` if needed. Supported views are RG16F, RG16 UNORM and
+RGBA16 UNORM. The reader uses the recorded engine verdict and native DX11 route. An unknown
+family leaves the cold selection empty. `--shader` takes original shader bytes matching the
+captured size and CRC for a separate shader binding lookup. `--compare-gpu` reads saved UE4
+coverage and motion planes when available. It runs no GPU work.
+
+The command prints a new `tmp/scene-feed/family/<id>/result.json` path. Compare `cold.queries`
+including rule IDs with `without_database`, which can select the same built-in decoding.
+`temporal_queries` and optional `shader_binding` describe the recorded pass independently.
+Pixel errors use the motion source grid. GPU differences cover only pixels marked game-written
+by both readings. An empty mask is a negative sample. Replay cannot establish which rule ran
+in the original session or qualify runtime delivery or image quality.
+
 ### D3D11 temporal dispatch
 
 `temporal_passes` reports `read_only_match`, `unverified` or `incompatible` for the UE4 profile.
@@ -235,6 +261,22 @@ or a manifest with `schema` and `frames`. Manifest-level fields can be shared. A
 
 通过范围仅限该组运动重投影。深度范围和边缘、常量缓冲区中的抖动或投影矩阵偏移、UE4 SM5 时域调用结构分别记录。
 缺少来源证据时保留未知，不据此认定主视图、深度方向、真实相机、游戏接管、GPU 完成或最终画质。
+
+### D3D11 引擎运动先验复验
+
+按[上方命令](#d3d11-motion-family-replay)用已准备的宿主和 MSVC 编译一次 CPU 读取器。
+将 `$game` 设为实录目录，填写实际样本名和帧号。用同一份已核数据库快照逐个复验不同游戏。
+支持 RG16F、RG16 UNORM 和 RGBA16 UNORM。多个运动候选可用 `--slot` 指定。
+按回执中的引擎判定和原生 DX11 路径查询，引擎未知时保留空的冷启动选择。
+`--shader` 可传与原始字节数及 CRC 一致的着色器，另查实际着色器绑定。
+`--compare-gpu` 只读取已有的 UE4 同帧覆盖和运动平面，全程无需 GPU。
+
+命令输出新建的 `tmp/scene-feed/family/<id>/result.json` 路径。用 `cold.queries` 的规则 ID
+核对共享来源，`without_database` 的内置读法可能相同。独立查看 `temporal_queries`
+及可选 `shader_binding`。像素误差按运动源尺寸换算，GPU 差值只统计双方均标记游戏写入的点，
+无写入的样本作为负例。该复验不推断原实机实际采用的规则、交付或画质。
+
+### D3D11 时域调用
 
 `temporal_passes` 按 UE4 调用结构标注 `read_only_match`、`unverified` 或 `incompatible`。
 `view_identified` 可能缺失，`suppress_original` 恒为 false。上方 Python 测试核对采集元数据和重投影，
