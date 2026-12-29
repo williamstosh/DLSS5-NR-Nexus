@@ -31,6 +31,9 @@ __declspec(dllexport) void FixtureChordPoll(DWORD slot, uint32_t binding, uint32
   result[3] = edges.pressed;
 }
 
+__declspec(dllexport) void FixtureBindAction(size_t action, uint32_t chord) {
+  if (action < pad::feature_chords.size()) pad::feature_chords[action] = chord;
+}
 __declspec(dllexport) void FixtureShortcuts(DWORD slot, const uint32_t* bindings, uint32_t* result) {
   pad::ShortcutBindings current{};
   std::copy_n(bindings, current.size(), current.begin());

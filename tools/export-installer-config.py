@@ -285,7 +285,9 @@ def export(ref,version):
             raise ValueError("Controller button declarations are incomplete")
         minimum = re.search(r'std::popcount\(buttons\)\s*>=\s*(\d+)', controller)
         if not minimum: raise ValueError("Missing Controller chord minimum")
-        fields["UiGamepadMenuChord"].update(bindingKind="controller",controllerButtons=labels,minimumButtons=int(minimum[1]))
+        for key, field in fields.items():
+            if key.startswith("UiGamepad") and key.endswith("Chord"):
+                field.update(bindingKind="controller",controllerButtons=labels,minimumButtons=int(minimum[1]))
     for key in ("EnableHooks","DX11Source","ForeignNr"):
         if key in fields: fields[key]["allowAbsent"]=True
     policy_versions = {

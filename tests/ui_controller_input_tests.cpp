@@ -27,6 +27,7 @@ using SetKeyFn = void (*)(DWORD, WORD);
 using ChordPollFn = void (*)(DWORD, uint32_t, uint32_t*);
 using ChordResetFn = void (*)();
 using ShortcutPollFn = void (*)(DWORD, const uint32_t*, uint32_t*);
+using BindActionFn = void (*)(size_t, uint32_t);
 using ChordValidFn = BOOL (*)(uint32_t);
 int checks = 0;
 void Check(bool pass, const char* what) {
@@ -72,8 +73,9 @@ int main() {
     auto chord_poll = reinterpret_cast<ChordPollFn>(GetProcAddress(addon, "FixtureChordPoll"));
     auto chord_valid = reinterpret_cast<ChordValidFn>(GetProcAddress(addon, "FixtureChordValid"));
     auto shortcut_poll = reinterpret_cast<ShortcutPollFn>(GetProcAddress(addon, "FixtureShortcuts"));
+    auto bind_action = reinterpret_cast<BindActionFn>(GetProcAddress(addon, "FixtureBindAction"));
     Check(state && stateex && key && host && init && read && capture && shutdown && capture_at && begin_transaction && abort_transaction && native_nav && handoff
-              && set_pad && set_key && chord_reset && chord_begin && chord_poll && chord_valid && shortcut_poll,
+              && set_pad && set_key && chord_reset && chord_begin && chord_poll && chord_valid && shortcut_poll && bind_action,
           "all production adapter and test caller entry points resolved");
     Check(init(addon, hardware), "mock API substituted only for hardware reader");
     XINPUT_STATE original{}, from_game{}, from_ordinal{}, from_addon{}, from_host{}, other{};
@@ -133,6 +135,16 @@ int main() {
     Check(host(0, &from_host) && from_host.Gamepad.wButtons == 0 && from_host.dwPacketNumber == 102, "host native input consumes the Nexus-level Back button without disconnecting");
     native_nav(-1, 0);
     Check(host(0, &from_host) && from_host.Gamepad.wButtons == XINPUT_GAMEPAD_A, "host slot zero restored when native navigation released");
+    bind_action(0, XINPUT_GAMEPAD_A | 0x10000u);
+    set_pad(1, XINPUT_GAMEPAD_A, 200, 100, TRUE);
+    native_nav(1, 0);
+    Check(host(0,&from_host) && from_host.Gamepad.wButtons == 0 && from_host.Gamepad.bLeftTrigger == 0,
+        "native host cannot also activate a focused widget with a matching feature chord");
+    Check(read(1,&from_addon) && from_addon.Gamepad.wButtons == XINPUT_GAMEPAD_A && from_addon.Gamepad.bLeftTrigger == 200,
+        "shortcut matching on native host read preserves the actual physical sample");
+    bind_action(0, 0);
+    set_pad(1, XINPUT_GAMEPAD_B, 180, 0, TRUE);
+    native_nav(-1, 0);
     // The closing press stays consumed, but unrelated gameplay inputs
     // immediately return after the menu releases Capture.
     handoff(1, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_B);

@@ -3711,6 +3711,13 @@
   "nonGameplaySettings": {
     "UiAnimations": { "catalogs": ["settings", "presets", "ini"], "purpose": "Enable short interface transitions while respecting Windows reduced motion; no rendering algorithm or input source change." },
     "UiFloatingMenuKey": { "catalogs": ["settings", "presets", "ini"], "purpose": "Open or close the in-game Nexus floating settings window." },
+    "UiGamepadNrChord": { "catalogs": ["settings", "presets", "ini"], "purpose": "Toggle NR with controller." },
+    "UiGamepadScreenshotChord": { "catalogs": ["settings", "presets", "ini"], "purpose": "Screenshot with controller." },
+    "UiGamepadOfficialChord": { "catalogs": ["settings", "presets", "ini"], "purpose": "Cycle official profiles with controller." },
+    "UiGamepadCustomChord": { "catalogs": ["settings", "presets", "ini"], "purpose": "Cycle custom profiles with controller." },
+    "UiGamepadMonitorChord": { "catalogs": ["settings", "presets", "ini"], "purpose": "Show / hide runtime monitor with controller." },
+    "UiGamepadMonitorModeChord": { "catalogs": ["settings", "presets", "ini"], "purpose": "Cycle runtime monitor mode with controller." },
+    "UiGamepadFgChord": { "catalogs": ["settings", "presets", "ini"], "purpose": "Toggle frame generation with controller." },
     "UiGamepadMenuChord": { "catalogs": ["settings", "presets", "ini"], "purpose": "Assign the physical controller shortcut for the Nexus window." },
     "UiGamepadIcons": { "catalogs": ["settings", "presets", "ini"], "purpose": "Choose controller button glyphs without changing game inputs or rendering." },
     "NRSceneMotionPolicy": { "catalogs": ["presets"], "purpose": "Recognize retired motion preferences for import only. They never restrict live sources." },

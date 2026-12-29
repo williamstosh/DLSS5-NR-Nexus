@@ -239,8 +239,13 @@ DWORD WINAPI ReadState(DWORD index, XINPUT_STATE* state) {
   forwarding = nested;
   if (!nested && result == ERROR_SUCCESS && state != nullptr && index < XUSER_MAX_COUNT) {
     if (host_navigation) {
+      // The native host reads directly before our overlay callback. Mask only
+      // complete configured combos in that navigation read, not game reads.
+      const auto physical = static_cast<uint32_t>(state->Gamepad.wButtons)
+          | (state->Gamepad.bLeftTrigger >= 128 ? kLeftTrigger : 0u)
+          | (state->Gamepad.bRightTrigger >= 128 ? kRightTrigger : 0u);
       SuppressButtons(&state->Gamepad, native_nav_block_buttons.load(std::memory_order_acquire)
-          | HandoffButtons(handoff, physical_index));
+          | HandoffButtons(handoff, physical_index) | MatchingShortcutButtons(physical, ReadShortcutBindings()));
       state->Gamepad.bLeftTrigger = 0;
       state->Gamepad.bRightTrigger = 0;
     } else {
@@ -402,7 +407,8 @@ inline void QueueNavigation(ImGuiIO& io, const Sample& sample, bool accept, bool
       std::pair{ImGuiKey_GamepadFaceRight, XINPUT_GAMEPAD_B}};
   for (auto [key, buttons] : mapping) {
     const bool enabled = (key != ImGuiKey_GamepadFaceDown || accept) && (key != ImGuiKey_GamepadFaceRight || back);
-    io.AddKeyAnalogEvent(key, enabled && (sample.buttons & buttons), enabled && (sample.buttons & buttons) ? 1.f : 0.f);
+    const auto physical = sample.buttons & ~MatchingShortcutButtons(sample.buttons, ReadShortcutBindings());
+    io.AddKeyAnalogEvent(key, enabled && (physical & buttons), enabled && (physical & buttons) ? 1.f : 0.f);
   }
   io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickLeft, -sample.lx > 0.f, (std::max)(0.f, -sample.lx));
   io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickRight, sample.lx > 0.f, (std::max)(0.f, sample.lx));

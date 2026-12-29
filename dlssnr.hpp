@@ -3384,6 +3384,7 @@ inline std::atomic_uint32_t fg_toggle_hotkey{defaults::kFgToggleHotkey};
 inline ui::hotkey::Edge fg_toggle_key_edge;
 // Deliver only an edge from the still-configured binding, even if an INI reload occurs before Present.
 inline std::atomic_uint32_t fg_toggle_key_request{0};
+inline constexpr uint32_t kFgControllerRequest = 0x80000000u;
 inline std::mutex primary_keys_mutex;
 inline std::array<ui::hotkey::Edge, 2> primary_key_edges;
 inline std::atomic_uint32_t hotkey_capture_target = 0;
@@ -3544,11 +3545,13 @@ inline std::array<uint32_t, 8> HotkeyBindings() {
           monitor_hotkey.load(), monitor_mode_key.load(), fg_toggle_hotkey.load(), floating_menu_key.load()};
 }
 
+inline constexpr const char* kHotkeyActionLabels[] = {"Toggle NR", "Screenshot", "Cycle official profiles", "Cycle custom profiles",
+    "Show / hide runtime monitor", "Cycle runtime monitor mode", "Toggle frame generation", "Open / close Nexus window"};
+static_assert(std::size(kHotkeyActionLabels) == ui::controller::kShortcutCount);
 inline const char* ConflictingHotkeyAction(uint32_t candidate, std::size_t action) {
   if (candidate == 0) return nullptr;
   if (HostOverlayBindingConflicts(candidate)) return "ReShade overlay";
-  constexpr const char* labels[] = {"Toggle NR", "Screenshot", "Cycle official profiles", "Cycle custom profiles",
-                                   "Show / hide runtime monitor", "Cycle runtime monitor mode", "Toggle frame generation", "Open / close Nexus window"};
+  constexpr auto& labels = kHotkeyActionLabels;
   const auto keys = HotkeyBindings();
   static_assert(std::size(labels) == std::tuple_size_v<decltype(keys)>);
   for (std::size_t i = 0; i < keys.size(); ++i) {
@@ -3582,6 +3585,7 @@ inline void PollMonitorKey(bool down, bool permitted, bool overlay_input, uint32
   std::scoped_lock lock(monitor_key_mutex);
   const auto binding = monitor_hotkey.load();
   if (monitor_key_edge.Poll(binding, true, down, permitted && !MonitorKeyConflict(binding), overlay_input, modifiers, other_down)) {
+    ui::controller::recent_gamepad = false;
     ToggleMonitor();
   }
 }
@@ -3591,6 +3595,7 @@ inline void PollMonitorModeKey(bool down, bool permitted, bool overlay_input, ui
   const auto binding = monitor_mode_key.load();
   if (monitor_mode_key_edge.Poll(binding, binding != 0, down, permitted && !MonitorModeKeyConflict(binding), overlay_input, modifiers, other_down)) {
     uint32_t empty = 0;
+    ui::controller::recent_gamepad = false;
     monitor_mode_cycle_request.compare_exchange_strong(empty, 1u);
   }
 }
@@ -3611,6 +3616,7 @@ inline void PollProfileKeys(bool official_down, bool custom_down, bool permitted
   for (std::size_t i = 0; i < profile_key_edges.size(); ++i) {
     if (profile_key_edges[i].Poll(keys[i], keys[i] != 0, downs[i], permitted && !ProfileKeyConflict(i + 2), MenuOpen(), modifiers, other_down)) {
       uint32_t empty = 0;
+      ui::controller::recent_gamepad = false;
       profile_cycle_request.compare_exchange_strong(empty, static_cast<uint32_t>(i + 1));
     }
   }
@@ -32320,6 +32326,31 @@ inline std::string VirtualKeyName(uint32_t binding) {
   return prefix + "VK " + std::to_string(virtual_key);
 }
 
+struct ShortcutPresentation {
+  std::string key;
+  uint32_t chord = 0;
+  uint32_t style = 0;
+
+  std::string Name() const {
+    return chord ? ui::controller::ChordName(chord, style) : key;
+  }
+};
+
+inline ShortcutPresentation DisplayShortcut(ui::controller::ShortcutAction action) {
+  const auto index = static_cast<size_t>(action);
+  const auto key = HotkeyBindings()[index];
+  const auto bindings = ui::controller::ReadShortcutBindings();
+  const auto buttons = bindings[index];
+  const bool key_valid = key != 0 && !HotkeyBindingConflict(key, index);
+  const bool pad_valid = ui::controller::ShortcutOwns(bindings, index);
+  if (pad_valid && (ui::controller::recent_gamepad.load(std::memory_order_relaxed) || !key_valid)) {
+    return {.chord = buttons, .style = ui::controller::icon_style.load()};
+  }
+  return {.key = key_valid ? VirtualKeyName(key) : std::string{}};
+}
+
+
+
 // Maps an ImGui keyboard key to the Windows virtual-key code stored in the
 // config and polled with GetAsyncKeyState on the present thread, or 0 for keys
 // that are not rebindable (mouse and gamepad keys have no virtual key here).
@@ -32435,7 +32466,7 @@ inline void NotifyModelRequestAdjustment(std::string_view requested, std::string
 // as the overlay checkbox: persist, and reset the failure latches when
 // switching NR back on.  The line names the key, and whether the overlay's
 // reader took it.
-inline void ToggleNrFromHotkey(uint32_t toggle_key, bool overlay_open) {
+inline void ToggleNrFromHotkey(std::string_view shortcut, bool overlay_open) {
   const bool next = !enabled.load();
   if (next && native_fg_owns.load(std::memory_order_acquire) && hook_point.load() == kHookPresent) {
     native_fg_marker.store(nullptr, std::memory_order_release);
@@ -32448,9 +32479,14 @@ inline void ToggleNrFromHotkey(uint32_t toggle_key, bool overlay_open) {
   Log(
       reshade::log::level::info,
       "NR toggled " + std::string(next ? "ON" : "OFF") + " via "
-          + VirtualKeyName(toggle_key) + (overlay_open ? " (overlay open)" : ""));
+          + std::string(shortcut) + (overlay_open ? " (overlay open)" : ""));
   if (next) RecreateFeatures();
   fg::xefg::ReconcileNrService();
+}
+
+inline void ToggleNrFromHotkey(uint32_t toggle_key, bool overlay_open) {
+  ui::controller::recent_gamepad = false;
+  ToggleNrFromHotkey(VirtualKeyName(toggle_key), overlay_open);
 }
 
 template <typename IsDown>
@@ -32490,21 +32526,27 @@ inline void PollBoundHotkeys(IsDown read_down, bool permitted, bool overlay, boo
     }
     if (fg_toggle_key_edge.Poll(bindings[6], base_down(bindings[6]), modifiers, bindings[6] != 0,
                                 permitted && !ProfileKeyConflict(6), overlay, other_down)) {
+      ui::controller::recent_gamepad = false;
       fg_toggle_key_request = bindings[6];
     }
     if (floating_menu_key_edge.Poll(bindings[7], base_down(bindings[7]), modifiers, bindings[7] != 0,
                                     permitted && !ProfileKeyConflict(7), overlay, other_down)) {
+      ui::controller::recent_gamepad = false;
       SetFloatingMenu(!floating_menu_open.load(std::memory_order_relaxed));
     }
     if (bridge::IsCarrierProcess()
         && carrier_host_menu_key_edge.Poll(host_binding, base_down(host_binding), modifiers, host_binding != 0,
                                          permitted && host_binding != 0, overlay, other_down)) {
+      ui::controller::recent_gamepad = false;
       carrier_menu_cancel = false;
       carrier_host_menu_pending = true;
     }
   }
   if (fire[0]) ToggleNrFromHotkey(bindings[0], overlay);
-  if (fire[1]) screenshot::RequestCapture();
+  if (fire[1]) {
+    ui::controller::recent_gamepad = false;
+    screenshot::RequestCapture();
+  }
 }
 
 inline void PollHotkeys() {
@@ -32589,7 +32631,7 @@ inline void OnOverlayHotkeys(reshade::api::effect_runtime* runtime) {
           default: return false;
         }
       }, foreground == GetCurrentProcessId() && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput
-          && hotkey_capture_target.load() == 0,
+          && hotkey_capture_target.load() == 0 && !ui::controller::state.binding_capture,
       true, monitor_runtime.load() == nullptr || monitor_runtime.load() == runtime);
 }
 
@@ -34219,7 +34261,7 @@ inline void OnHudOverlay(reshade::api::effect_runtime* runtime) {
       hint.FontSize(ui::SmallFontSize())
           .Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
       ImGui::Text(ui::Tr(ui::text::kHudHint), kOverlayTitle,
-                  VirtualKeyName(toggle_hotkey.load()).c_str());
+                  DisplayShortcut(ui::controller::ShortcutAction::NR).Name().c_str());
     }
     ImGui::PopTextWrapPos();
   }
@@ -37173,7 +37215,7 @@ struct Setting {
   bool AcceptsValue(float value) const noexcept {
     if (u == &bridge::fullscreen_mode) return value == 0.f || value == 1.f || value == 2.f;
     if (u == &carrier_queue_limit) return value == 1.f || value == 2.f;
-    if (u == &ui::controller::menu_chord) return value >= 0.f && value <= static_cast<float>(ui::controller::kButtons)
+    if (ui::controller::IsShortcutSetting(u)) return value >= 0.f && value <= static_cast<float>(ui::controller::kButtons)
         && value == std::floor(value) && ui::controller::ValidChord(static_cast<uint32_t>(value));
     if (u == &ui::controller::icon_style) return value >= 0.f && value <= 3.f && value == std::floor(value);
     if (f == &hdr_brightness_protection || f == &ffx_safety_margin || f == &ffx_variance) return value >= 0.f && value <= 1.f;
@@ -37733,6 +37775,25 @@ inline constexpr Setting kSetFloatingMenuKey{"UiFloatingMenuKey", &floating_menu
     defaults::kFloatingMenuHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetControllerChord{"UiGamepadMenuChord", &ui::controller::menu_chord,
     ui::controller::kDefaultChord, SettingEffect::kNone};
+inline constexpr Setting kSetControllerNrChord{"UiGamepadNrChord", &ui::controller::feature_chords[0], 0u, SettingEffect::kNone};
+inline constexpr Setting kSetControllerScreenshotChord{"UiGamepadScreenshotChord", &ui::controller::feature_chords[1], 0u, SettingEffect::kNone};
+inline constexpr Setting kSetControllerOfficialChord{"UiGamepadOfficialChord", &ui::controller::feature_chords[2], 0u, SettingEffect::kNone};
+inline constexpr Setting kSetControllerCustomChord{"UiGamepadCustomChord", &ui::controller::feature_chords[3], 0u, SettingEffect::kNone};
+inline constexpr Setting kSetControllerMonitorChord{"UiGamepadMonitorChord", &ui::controller::feature_chords[4], 0u, SettingEffect::kNone};
+inline constexpr Setting kSetControllerMonitorModeChord{"UiGamepadMonitorModeChord", &ui::controller::feature_chords[5], 0u, SettingEffect::kNone};
+inline constexpr Setting kSetControllerFgChord{"UiGamepadFgChord", &ui::controller::feature_chords[6], 0u, SettingEffect::kNone};
+inline constexpr std::array kControllerShortcutSettings{
+    &kSetControllerNrChord, &kSetControllerScreenshotChord, &kSetControllerOfficialChord,
+    &kSetControllerCustomChord, &kSetControllerMonitorChord, &kSetControllerMonitorModeChord,
+    &kSetControllerFgChord, &kSetControllerChord};
+inline constexpr const char* kControllerShortcutLabels[] = {
+    "Toggle NR with controller",
+    "Screenshot with controller",
+    "Cycle official profiles with controller",
+    "Cycle custom profiles with controller",
+    "Show / hide runtime monitor with controller",
+    "Cycle runtime monitor mode with controller",
+    "Toggle frame generation with controller", "Open / close Nexus with controller"};
 inline constexpr Setting kSetControllerIcons{"UiGamepadIcons", &ui::controller::icon_style, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetUiAnimations{"UiAnimations", &ui_animations, true, SettingEffect::kNone};
 inline constexpr Setting kSetMonitorKeepVisible{"UiMonitorKeepVisible", &monitor_keep_visible, true, SettingEffect::kNone};
@@ -38148,6 +38209,8 @@ inline constexpr const Setting* kStackingSettings[] = {
 inline constexpr const Setting* kHotkeySettings[] = {
     &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey, &kSetFloatingMenuKey,
     &kSetControllerChord, &kSetControllerIcons,
+    &kSetControllerNrChord, &kSetControllerScreenshotChord, &kSetControllerOfficialChord,
+    &kSetControllerCustomChord, &kSetControllerMonitorChord, &kSetControllerMonitorModeChord, &kSetControllerFgChord,
     &kSetOfficialCycleKey, &kSetCustomCycleKey,
     &kSetToggleKey,        &kSetScreenshotKey,         &kSetScreenshotSource,
     &kSetScreenshotFormat, &kSetScreenshotLayout,      &kSetScreenshotJpegQuality,
@@ -38888,7 +38951,7 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
 // modern one.
 inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
                           const char* label, const char* tooltip, bool wrap_label = false,
-                          uint32_t enabled_value = 1, std::optional<uint32_t> shortcut = std::nullopt,
+                          uint32_t enabled_value = 1, std::optional<ui::controller::ShortcutAction> shortcut = std::nullopt,
                           const std::function<void()>& on_enable = {}, const ui::OverviewFeature* overview = nullptr) {
   ui::controller::SettingScope focus_scope(setting.key);
   ImGui::PushID(setting.key);
@@ -38896,7 +38959,7 @@ inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
   bool changed = false;
   if (text.modern) {
     if (overview) {
-      const auto binding = (shortcut ? VirtualKeyName(*shortcut) : std::string{});
+      const auto binding = (shortcut ? DisplayShortcut(*shortcut).Name() : std::string{});
       const auto requested = std::string(ui::Tr("Requested")) + ": " + ui::Tr(value ? "On" : "Off");
       const auto row = ui::BeginOverviewRow(*overview, label, binding, requested, tooltip, ui::SwitchWidth());
       changed = ui::Switch("##value", &value);
@@ -38919,7 +38982,7 @@ inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
   }
   if (shortcut.has_value() && !overview) {
     ImGui::SameLine();
-    const std::string binding = VirtualKeyName(*shortcut);
+    const std::string binding = DisplayShortcut(*shortcut).Name();
     const float space = (text.modern ? ui::row_slot_x - ImGui::GetCursorScreenPos().x - ImGui::GetStyle().ItemSpacing.x
                                      : ImGui::GetContentRegionAvail().x);
     const std::string shown = ui::Ellipsize(binding.c_str(), space);
@@ -38937,7 +39000,7 @@ inline void DrawNrToggle(const ui::PanelText& text, const ui::OverviewFeature* o
   bool ui_enabled = enabled.load();
   if (overview && text.modern) {
     const auto requested = std::string(ui::Tr("Requested")) + ": " + ui::Tr(ui_enabled ? "On" : "Off");
-    const auto row = ui::BeginOverviewRow(*overview, text.nr_enable, VirtualKeyName(toggle_hotkey.load()), requested,
+    const auto row = ui::BeginOverviewRow(*overview, text.nr_enable, DisplayShortcut(ui::controller::ShortcutAction::NR).Name(), requested,
                                          ui::text::kNrEnableTip, ui::SwitchWidth());
     if (ui::Switch("##nr_enable", &ui_enabled)) {
       SetNrEnabledFromUi(ui_enabled);
@@ -38954,7 +39017,7 @@ inline void DrawNrToggle(const ui::PanelText& text, const ui::OverviewFeature* o
   if (text.modern) {
     // Keep the hotkey beside the switch it controls.
     ImGui::SameLine();
-    ImGui::TextDisabled("%s", VirtualKeyName(toggle_hotkey.load()).c_str());
+    ImGui::TextDisabled("%s", DisplayShortcut(ui::controller::ShortcutAction::NR).Name().c_str());
 
   }
 
@@ -41254,7 +41317,7 @@ inline void DrawFgQuickSwitch(reshade::api::effect_runtime* runtime, const ui::P
   ImGui::BeginDisabled(!action.allowed);
   ToggleSetting(text, kSetIndependentFg, "Enable frame generation",
       "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
-      false, 1u, fg_toggle_hotkey.load(), [&] { EnableFrameGeneration(action.first); }, overview ? &shown : nullptr);
+      false, 1u, ui::controller::ShortcutAction::FG, [&] { EnableFrameGeneration(action.first); }, overview ? &shown : nullptr);
   ImGui::EndDisabled();
   if (overview) return;
   if (action.external) ImGui::TextWrapped("%s", ui::Tr("Provide inputs to external FG"));
@@ -41431,7 +41494,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           : requested_dlss_model == panel::kDlssMfgFrayxelModel ? "Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm."
           : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
       false, 1u,
-      external ? std::nullopt : std::optional{fg_toggle_hotkey.load()},
+      external ? std::nullopt : std::optional{ui::controller::ShortcutAction::FG},
       [&] { EnableFrameGeneration(first); });
   ImGui::EndDisabled();
   if (!text.modern) {
@@ -44186,9 +44249,10 @@ inline void DrawSectionDiagnosticsRaw() {
 }
 
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
-inline std::string CurrentShortcutTip(const ui::PanelText& text, const char* format, const Setting& setting) {
+inline std::string CurrentShortcutTip(const ui::PanelText& text, const char* format, ui::controller::ShortcutAction action) {
   char tip[512];
-  std::snprintf(tip, sizeof(tip), text.Tr(format), VirtualKeyName(static_cast<uint32_t>(setting.Get())).c_str());
+  const auto name = DisplayShortcut(action).Name();
+  std::snprintf(tip, sizeof(tip), text.Tr(format), name.empty() ? ui::Tr("Unbound") : name.c_str());
   return tip;
 }
 
@@ -44206,12 +44270,64 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   const std::array settings = {&kSetToggleKey, &kSetScreenshotKey, &kSetOfficialCycleKey,
                                &kSetCustomCycleKey, &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey, &kSetFloatingMenuKey};
   ImGui::TextWrapped("%s", ui::Tr("Game and overlay shortcuts can still trigger. If both respond, choose another base key."));
+  namespace pad = ui::controller;
+  auto& recorder = pad::state;
+  static uint32_t rejected_chord = 0;
+  if (const auto candidate = std::exchange(recorder.binding_ready, std::nullopt)) {
+    const auto action = recorder.binding_ready_action;
+    if (pad::ConflictingShortcut(pad::ReadShortcutBindings(), *candidate, action)) {
+      rejected_chord = *candidate;
+      recorder.binding_capture = true;
+      recorder.capture_released = true;
+    } else {
+      kControllerShortcutSettings[action]->Commit(static_cast<float>(*candidate));
+      rejected_chord = 0;
+    }
+  }
+  const auto controller_button = [&](size_t action) {
+    const auto& setting = *kControllerShortcutSettings[action];
+    pad::SettingScope focus_scope(setting.key);
+    const bool capturing = recorder.binding_capture && recorder.capture_action == action;
+    const auto binding = static_cast<uint32_t>(setting.Get());
+    const auto style = pad::icon_style.load();
+    ui::RowLabel(kControllerShortcutLabels[action]);
+    const auto name = capturing ? (recorder.captured ? pad::ChordName(recorder.captured, style)
+        : std::string(ui::Tr("Unbound"))) : (binding ? pad::ChordName(binding, style) : std::string(ui::Tr("Unbound")));
+    const char* clear = ui::Tr("Clear");
+    const float clear_width = ImGui::CalcTextSize(clear).x + ImGui::GetStyle().FramePadding.x * 2.f;
+    const float key_width = (std::max)(ImGui::GetFrameHeight(), ImGui::CalcItemWidth() - clear_width - ImGui::GetStyle().ItemSpacing.x);
+    if (ImGui::Button((name + "###" + setting.key).c_str(), ImVec2(text.modern ? key_width : 0.f, 0.f))) {
+      hotkey_capture_target = 0;
+      recorder.capture_action = action;
+      recorder.binding_capture = !capturing;
+      recorder.capture_released = false;
+      recorder.captured = 0;
+      rejected_chord = 0;
+    }
+    pad::Track(setting.key);
+    ui::SameLineIfFits(clear_width);
+    ImGui::BeginDisabled(binding == 0);
+    if (ui::ActionButton(clear, (std::string("clear_") + setting.key).c_str())) {
+      setting.Commit(0.f);
+      recorder.binding_capture = false;
+      rejected_chord = 0;
+    }
+    ImGui::EndDisabled();
+    if (capturing) {
+      ImGui::TextWrapped("%s", ui::Tr("Release the buttons, then hold your new combination and release again."));
+      if (const auto conflict = pad::ConflictingShortcut(pad::ReadShortcutBindings(), rejected_chord, action)) {
+        ImGui::TextWrapped(ui::Tr("%s is already used by %s. Choose another shortcut or press Esc to cancel."),
+            pad::ChordName(rejected_chord, style).c_str(), ui::Tr(kHotkeyActionLabels[*conflict]));
+      }
+      if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) recorder.binding_capture = false;
+    }
+  };
   static uint32_t rejected_key = 0;
   if (const auto interrupted = capture_closed_by_host.exchange(0); interrupted && hotkey_capture_target.load() == 0) {
     rejected_key = interrupted & 0xffffu;
     hotkey_capture_target = interrupted >> 16;
   }
-  const auto hotkey_button = [&text](const char* label, const Setting& setting, uint32_t target, const char* tip = nullptr) {
+  const auto hotkey_button = [&text, &recorder](const char* label, const Setting& setting, uint32_t target, const char* tip = nullptr) {
     ui::controller::SettingScope focus_scope(setting.key);
     const bool capturing =
         hotkey_capture_target.load(std::memory_order_relaxed) == target;
@@ -44269,6 +44385,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
       const float key_width = (std::max)(ImGui::GetFrameHeight(), ImGui::CalcItemWidth() - clear_width - ImGui::GetStyle().ItemSpacing.x);
       if (ImGui::Button(shown.c_str(), ImVec2(key_width, 0.f))) {
         rejected_key = 0;
+        recorder.binding_capture = false;
         hotkey_capture_target = capturing ? 0 : target;
       }
       ui::controller::Track(setting.key);
@@ -44304,6 +44421,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
       }
     } else if (ui::ActionButton((std::string(label) + ": " + key).c_str())) {
       rejected_key = 0;
+      recorder.binding_capture = false;
       hotkey_capture_target = target;
     }
     if (tip) ui::ItemTooltip("%s", tip);
@@ -44312,16 +44430,24 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     draw_capture_hint();
   };
   hotkey_button(text.Pick("NR Toggle Key", "Toggle NR"), kSetToggleKey, 1);
+  controller_button(0);
   hotkey_button("Toggle frame generation", kSetFgToggleKey, 7);
+  controller_button(6);
   hotkey_button("Open / close Nexus window", kSetFloatingMenuKey, 8);
+  controller_button(7);
   hotkey_button("Show / hide runtime monitor", kSetMonitorKey, 5);
+  controller_button(4);
   hotkey_button("Cycle runtime monitor mode", kSetMonitorModeKey, 6,
-                CurrentShortcutTip(text, "Shortcut: %s. Cycle through monitor modes.", kSetMonitorModeKey).c_str());
+                CurrentShortcutTip(text, "Shortcut: %s. Cycle through monitor modes.", ui::controller::ShortcutAction::MONITOR_MODE).c_str());
+  controller_button(5);
   hotkey_button("Cycle official profiles", kSetOfficialCycleKey, 3,
-                CurrentShortcutTip(text, "Shortcut: %s. Cycle through the Lite, Balanced and Max profiles.", kSetOfficialCycleKey).c_str());
+                CurrentShortcutTip(text, "Shortcut: %s. Cycle through the Lite, Balanced and Max profiles.", ui::controller::ShortcutAction::OFFICIAL).c_str());
+  controller_button(2);
   hotkey_button("Cycle custom profiles", kSetCustomCycleKey, 4,
-                CurrentShortcutTip(text, "Shortcut: %s. Cycle through saved custom profiles, skipping empty slots.", kSetCustomCycleKey).c_str());
+                CurrentShortcutTip(text, "Shortcut: %s. Cycle through saved custom profiles, skipping empty slots.", ui::controller::ShortcutAction::CUSTOM).c_str());
+  controller_button(3);
   hotkey_button(text.Pick("Screenshot Key", "Screenshot"), kSetScreenshotKey, 2);
+  controller_button(1);
   if (MonitorKeyConflict(monitor_hotkey.load())) {
     ImGui::TextWrapped("%s", ui::Tr("Monitor key conflicts with another shortcut. Choose a different key."));
   }
@@ -44412,13 +44538,14 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   const bool model_diagnostic = screenshot::ResolveSource(
       screenshot::source_mode.load(), screenshot::separate_presentation.load())
       == screenshot::SourceMode::kEvaluatedBuffer;
-  const std::string capture_key = VirtualKeyName(screenshot_hotkey.load());
+  const std::string capture_key = DisplayShortcut(ui::controller::ShortcutAction::SCREENSHOT).Name();
   const char* const status = screenshot::StatusText();
   if (text.modern) {
     ui::RowLabel("Capture");
     if (ImGui::Button(ui::Tr("Take a screenshot now"), ImVec2(ImGui::CalcItemWidth(), 0.f))) {
       screenshot::RequestCapture();
     }
+    if (!capture_key.empty()) ImGui::TextDisabled("%s", capture_key.c_str());
     ui::RowLabel("Screenshot status");
     ImGui::TextWrapped("%s", ui::Tr(status));
     ImGui::TextWrapped("%s", ui::Tr(model_diagnostic
@@ -45541,28 +45668,7 @@ inline void DrawSectionControllerSettings(const ui::PanelText& text) {
   static constexpr const char* styles[] = {"Auto", "Xbox", "PlayStation", "Switch"};
   ChoiceSetting(text, kSetControllerIcons, "Controller button style", styles,
       "Choose the button symbols that match your controller.");
-  if (const auto binding = std::exchange(pad::state.binding_ready, std::nullopt)) {
-    kSetControllerChord.Commit(static_cast<float>(*binding));
-  }
-  ui::RowLabel("Open / close Nexus with controller");
-  const auto binding = pad::menu_chord.load();
   const auto style = pad::icon_style.load();
-  const auto chord = (binding != 0 ? pad::ChordName(binding, style) : std::string(ui::Tr("Unbound")));
-  if (ui::ActionButton(chord.c_str(), "controller_chord")) {
-    pad::state.binding_capture = !pad::state.binding_capture;
-    pad::state.capture_released = false;
-    pad::state.captured = 0;
-  }
-  ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Clear")).x + ImGui::GetStyle().FramePadding.x * 2.f);
-  if (ui::ActionButton(ui::Tr("Clear"), "controller_chord_clear")) {
-    kSetControllerChord.Commit(0.f);
-    pad::state.binding_capture = false;
-  }
-  if (pad::state.binding_capture) {
-    const auto captured = pad::ChordName(pad::state.captured, style);
-    ImGui::TextWrapped("%s", ui::Tr("Release the buttons, then hold your new combination and release again."));
-    if (!captured.empty()) ImGui::TextWrapped("%s", captured.c_str());
-  }
 
   const float font = ImGui::GetFontSize();
   const float width = (std::min)(ImGui::GetContentRegionAvail().x, font * 21.f);
@@ -45660,16 +45766,10 @@ inline void DrawSectionMonitorSettings() {
       changed = true;
     }
   }
-  const auto hotkey = monitor_hotkey.load();
-  const auto mode_hotkey = monitor_mode_key.load();
-  if (hotkey && !MonitorKeyConflict(hotkey)) {
-    const auto toggle = VirtualKeyName(hotkey);
-    ImGui::TextWrapped("%s: %s", ui::Tr("Runtime monitor"), toggle.c_str());
-  }
-  if (mode_hotkey && !MonitorModeKeyConflict(mode_hotkey)) {
-    const auto cycle = VirtualKeyName(mode_hotkey);
-    ImGui::TextWrapped("%s: %s", ui::Tr("Monitor display mode"), cycle.c_str());
-  }
+  const auto toggle = DisplayShortcut(ui::controller::ShortcutAction::MONITOR).Name();
+  const auto cycle = DisplayShortcut(ui::controller::ShortcutAction::MONITOR_MODE).Name();
+  if (!toggle.empty()) ImGui::TextWrapped("%s: %s", ui::Tr("Runtime monitor"), toggle.c_str());
+  if (!cycle.empty()) ImGui::TextWrapped("%s: %s", ui::Tr("Monitor display mode"), cycle.c_str());
   if (ui::ActionButton(ui::Tr(ui_monitor_edit_requested ? "Done" : "Edit monitor layout"), "layout_edit")) {
     ui_monitor_edit_requested = !ui_monitor_edit_requested;
     if (ui_monitor_edit_requested && !monitor_requested.load()) {
@@ -45844,7 +45944,10 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   }
   SaveMonitorVisibility();
   if (const auto key = fg_toggle_key_request.exchange(0);
-      key != 0 && key == fg_toggle_hotkey.load() && hotkey_capture_target.load() == 0 && bridge::HotkeyForeground()) {
+      key != 0 && ((key & kFgControllerRequest)
+          ? (key & ~kFgControllerRequest) == ui::controller::feature_chords[6].load()
+          : key == fg_toggle_hotkey.load())
+          && hotkey_capture_target.load() == 0 && !ui::controller::state.binding_capture && bridge::HotkeyForeground()) {
     ApplyFrameGenerationHotkey(runtime);
   }
   if (monitor_mode_cycle_request.exchange(0) != 0) CycleMonitorMode();
@@ -46296,8 +46399,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           ImGui::TextWrapped("%s", ui::Tr("Set a shortcut in General to open the Nexus window."));
         }
       }
-      const auto binding = monitor_hotkey.load();
-      const auto shortcut = (!MonitorKeyConflict(binding) ? VirtualKeyName(binding) : std::string{});
+      const auto shortcut = DisplayShortcut(ui::controller::ShortcutAction::MONITOR).Name();
       const float available = ImGui::GetContentRegionAvail().x;
       const float gap = ImGui::GetStyle().ItemSpacing.x * 2.f;
       const bool split = available >= ImGui::GetFontSize() * 46.f;
@@ -46428,7 +46530,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
                                 || ui_runtime_monitor_state.detailed || ui_runtime_monitor_state.trends
                                 || ui_runtime_monitor_state.background_opacity != ui::kDefaultMinimalBackgroundOpacity, &reset)) {
         ToggleSetting(text, kSetMonitorKeepVisible, "Keep monitor visible after closing the menu",
-            CurrentShortcutTip(text, "Shortcut: %s. Show or hide the monitor. Edit its layout in General.", kSetMonitorKey).c_str());
+            CurrentShortcutTip(text, "Shortcut: %s. Show or hide the monitor. Edit its layout in General.", ui::controller::ShortcutAction::MONITOR).c_str());
         DrawSectionMonitorSettings();
       }
       if (reset) {
@@ -46490,10 +46592,9 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
     ui_drawn_card.store(static_cast<uint16_t>((static_cast<unsigned>(card.tone) << 8)
                                               | static_cast<unsigned>(card.id)), std::memory_order_relaxed);
   }
-  const auto monitor_binding = monitor_hotkey.load();
   if (ui_classic_layout.load()) {
     if (ui::DrawStatusSummary(card, snapshot.warnings, snapshot.summary,
-        !MonitorKeyConflict(monitor_binding) ? VirtualKeyName(monitor_binding) : "")) ToggleMonitor();
+        DisplayShortcut(ui::controller::ShortcutAction::MONITOR).Name())) ToggleMonitor();
     ui::SectionGap();
   }
   // The monitor can be repositioned only at an explicit General-page request.
@@ -46823,12 +46924,13 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
   auto& controller = pad::state;
   auto& io = ImGui::GetIO();
   const auto sample = controller.input.ChordSample(raw_sample);
-  const auto binding = pad::menu_chord.load();
+  const auto bindings = (controller.binding_capture || hotkey_capture_target.load() != 0)
+      ? pad::ShortcutBindings{} : pad::ReadShortcutBindings();
   const bool handoff_changed = controller.ObserveHandoff(sample);
-  const auto edges = controller.input.Update(sample, binding);
+  const auto edges = controller.input.Update(sample, bindings);
   if (runtime && handoff_changed) controller.PublishHandoff();
   bool mouse_activity = focused && (ImGui::IsAnyMouseDown() || io.MouseWheel != 0.f);
-  if (runtime && focused) {
+  if (runtime && (focused || monitor_requested.load())) {
     // Read the actual host mouse event coordinates, not a private ImGui
     // context or a virtual gamepad navigation cursor.
     uint32_t x = 0, y = 0;
@@ -46843,32 +46945,65 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
     mouse_activity |= focused && (std::abs(io.MouseDelta.x) + std::abs(io.MouseDelta.y) > 0.f);
   }
   if (mouse_activity) {
-    if (pad::gamepad_mode) ImGui::SetNavCursorVisible(false);
+    if (pad::gamepad_mode && focused) ImGui::SetNavCursorVisible(false);
     pad::gamepad_mode = false;
+    pad::recent_gamepad = false;
   } else if (edges.used) {
     pad::gamepad_mode = true;
+    pad::recent_gamepad = true;
   }
   if (focused && !edges.used && pad::gamepad_mode) {
     for (int key = ImGuiKey_NamedKey_BEGIN; key < ImGuiKey_GamepadStart; ++key) {
       if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(key), false)) {
         pad::gamepad_mode = false;
+        pad::recent_gamepad = false;
         break;
       }
     }
   }
-  if (!controller.binding_capture && edges.toggle) {
-    controller.ConsumeHandoff(binding);
-    if (runtime) {
-      controller.PublishHandoff();
+  if (!focused && runtime && monitor_requested.load() && runtime->last_key_pressed() != 0) {
+    pad::recent_gamepad = false;
+  }
+  const bool editing_shortcut = focused && (ImGui::IsAnyItemActive() || io.WantTextInput);
+  if (!controller.binding_capture && edges.action && (!editing_shortcut || edges.toggle)) {
+    const auto action = static_cast<pad::ShortcutAction>(*edges.action);
+    // Other gameplay bindings are observational, just like keyboard shortcuts.
+    // Only menu ownership and currently captured widget input consume a press.
+    if (focused || edges.toggle) {
+      controller.ConsumeHandoff(edges.chord_buttons & sample.buttons);
+      if (runtime) controller.PublishHandoff();
     }
-    SetFloatingMenu(!floating_menu_open.load(std::memory_order_relaxed));
-    pad::gamepad_mode = true;
+    pad::recent_gamepad = true;
+    const FgRenderScope render_scope;
+    switch (action) {
+      case pad::ShortcutAction::NR:
+        ToggleNrFromHotkey(pad::ChordName(edges.chord_buttons, pad::icon_style.load()), MenuOpen()); break;
+      case pad::ShortcutAction::SCREENSHOT: screenshot::RequestCapture(); break;
+      case pad::ShortcutAction::OFFICIAL:
+      case pad::ShortcutAction::CUSTOM: {
+        uint32_t empty = 0;
+        profile_cycle_request.compare_exchange_strong(empty, action == pad::ShortcutAction::OFFICIAL ? 1u : 2u);
+        break;
+      }
+      case pad::ShortcutAction::MONITOR: ToggleMonitor(); break;
+      case pad::ShortcutAction::MONITOR_MODE: {
+        uint32_t empty = 0;
+        monitor_mode_cycle_request.compare_exchange_strong(empty, 1u);
+        break;
+      }
+      case pad::ShortcutAction::FG: fg_toggle_key_request = kFgControllerRequest | edges.chord_buttons; break;
+      case pad::ShortcutAction::MENU:
+        SetFloatingMenu(!floating_menu_open.load(std::memory_order_relaxed));
+        pad::gamepad_mode = true;
+        break;
+    }
   }
   const bool active = focused && sample.connected;
   if (runtime != nullptr) {
     pad::xinput::Capture(active ? std::optional(sample.index) : std::nullopt, now);
   }
   if (!active) {
+    if (!MenuOpen()) controller.binding_capture = false;
     pad::right_stick_y = 0.f;
     controller_host_navigation.Release();
     controller.ReleaseNavigation(io);
@@ -47606,9 +47741,12 @@ inline void LoadConfiguration() {
       setting.u->store(VK_F11);
     }
   }
-  uint32_t gamepad_chord = ui::controller::kDefaultChord;
-  configuration::Get(nullptr, kConfigSection, kSetControllerChord.key, gamepad_chord);
-  ui::controller::menu_chord = ui::controller::ValidChord(gamepad_chord) ? gamepad_chord : ui::controller::kDefaultChord;
+  for (const auto* setting : kControllerShortcutSettings) {
+    const auto fallback = static_cast<uint32_t>(setting->fallback);
+    uint32_t chord = fallback;
+    configuration::Get(nullptr, kConfigSection, setting->key, chord);
+    setting->u->store(ui::controller::ValidChord(chord) ? chord : fallback);
+  }
   uint32_t gamepad_icons = 0;
   configuration::Get(nullptr, kConfigSection, kSetControllerIcons.key, gamepad_icons);
   ui::controller::icon_style = gamepad_icons <= 3 ? gamepad_icons : 0;

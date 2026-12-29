@@ -1986,6 +1986,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && pad::ChordName(trigger_chord, 1) == "LT + RT" && pad::ChordName(trigger_chord, 2) == "L2 + R2"
                   && pad::ChordName(trigger_chord, 3) == "ZL + ZR",
               "analog chord has real runtime validation and controller-style labels");
+        auto& nr_chord = *runtime::kControllerShortcutSettings[0];
+        check(nr_chord.AcceptsValue(static_cast<float>(trigger_chord))
+                  && !nr_chord.AcceptsValue(static_cast<float>(pad::kLeftTrigger)),
+              "each action uses actual runtime controller validation");
+        const auto previous_recent = pad::recent_gamepad.exchange(true);
+        pad::feature_chords[0] = trigger_chord;
+        check(runtime::DisplayShortcut(pad::ShortcutAction::NR).chord == trigger_chord,
+              "latest controller input displays the configured physical combo");
+        pad::recent_gamepad = false;
+        check(runtime::DisplayShortcut(pad::ShortcutAction::NR).chord == 0,
+              "keyboard input selects the unchanged valid keyboard shortcut");
+        pad::feature_chords[0] = 0;
+        pad::recent_gamepad = true;
+        check(runtime::DisplayShortcut(pad::ShortcutAction::NR).chord == 0,
+              "unbound controller action retains available keyboard shortcut");
+        pad::recent_gamepad = previous_recent;
         pad::menu_chord = trigger_chord;
         frame(); frame();
         controller_fixture->lt = controller_fixture->rt = .8f;

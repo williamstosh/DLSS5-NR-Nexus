@@ -43,6 +43,22 @@ inline constexpr std::optional<size_t> ConflictingShortcut(const ShortcutBinding
   return std::nullopt;
 }
 
+inline bool ShortcutOwns(const ShortcutBindings& bindings, size_t index) {
+  const auto chord = bindings[index];
+  if (!chord || !ValidChord(chord)) return false;
+  if (index != kMenuShortcut && chord == bindings[kMenuShortcut]) return false;
+  for (size_t i = 0; i < index && index != kMenuShortcut; ++i) if (bindings[i] == chord) return false;
+  return true;
+}
+
+inline uint32_t MatchingShortcutButtons(uint32_t physical, const ShortcutBindings& bindings) {
+  uint32_t result = 0;
+  for (const auto chord : bindings) {
+    if (chord && ValidChord(chord) && (physical & chord) == chord) result |= chord;
+  }
+  return result;
+}
+
 inline std::string_view ButtonName(uint32_t bit, uint32_t style) {
   switch (bit) {
     case XINPUT_GAMEPAD_A: return style == 2 ? "Cross" : style == 3 ? "B" : "A";

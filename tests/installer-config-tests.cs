@@ -312,6 +312,22 @@ class NnmConfigHarness {
             foreach(var buttons in new[]{1,16,0x400,0xC00,0x8000,0x10000,0x20000,0x401,0x40001}){
                 Check(!NnmConfigService.IsControllerChordValid(chord,buttons)&&svc.Save(modern,Change(chord.Key,buttons.ToString())).Status=="Error","invalid controller chord rejected "+buttons);
             }
+            if(d.Fields.Any(f=>f.Key=="UiGamepadNrChord")){
+                string[] actions={"Nr","Screenshot","Official","Custom","Monitor","MonitorMode","Fg"};
+                var changes=new Dictionary<string,string>();
+                int[] bindings={0x11000,0x20200,0x0300,0x3000,0xC000,0xC0,0x30000};
+                for(int i=0;i<actions.Length;i++){
+                    var action=Field(modern,"UiGamepad"+actions[i]+"Chord");
+                    Check(action.Value=="0"&&!action.Explicit&&action.BindingKind=="controller"&&action.MinimumButtons==2
+                        &&action.ControllerButtons.Count==chord.ControllerButtons.Count&&!action.SlotManaged,"new controller action is independently optional: "+action.Key);
+                    changes[action.Key]=bindings[i].ToString();
+                }
+                Check(svc.Save(modern,changes).Status=="Saved","all optional controller actions save in one edit");
+                modern=svc.Open(exe,version,modernIni);
+                Check(changes.All(pair=>Field(modern,pair.Key).Value==pair.Value),"optional controller actions round-trip without changing keyboard bindings");
+                var controllerPreset=svc.PresetValues(modern,"official_balanced");
+                Check(changes.Keys.All(k=>!controllerPreset.ContainsKey(k)),"official profile does not replace independent controller actions");
+            }
             var newSettings=new Dictionary<string,string>{{"UiFloatingMenuKey","379"},{"UiGamepadIcons","2"},{"UiAnimations","0"},
                 {"NRReflexBoost","1"},{"NRScenePictureLayers","1"},{"NRSceneInterfaceStands","1"}};
             Check(svc.Save(modern,newSettings).Status=="Saved","save current UI, Boost and scene feature requests");
