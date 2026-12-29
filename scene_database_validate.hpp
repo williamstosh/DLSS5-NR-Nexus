@@ -248,11 +248,19 @@ inline bool Validate(const nlohmann::json& document) noexcept {
         if (!one_of(source, {"nexus", "mod", "upstream", "engine", "hint", "local", "community"})
             || !one_of(state, {"learning", "confirmed"}) || (!verified.is_null() && !date(text_of(verified)))) return false;
 
-        bool measured = false, independent = false;
+        bool measured = false, independent = false, reviewed = false, community = false;
         for (const auto& evidence : confidence.at("evidence_ids")) {
-          const auto found = reports.find(text_of(evidence));
+          const auto reference = text_of(evidence);
+          const auto found = reports.find(reference);
           if (found == reports.end()) {
-            independent = true;
+            // Only the offline reviewer publishes this summary. It refers
+            // to this field's calibrations, never to a Mod source reading.
+            constexpr std::string_view prefix = "verified-calibration-";
+            if (reference.starts_with(prefix) && hex(reference.substr(prefix.size()), 64)) {
+              reviewed = true;
+            } else {
+              independent = true;
+            }
             continue;
           }
           const auto& report = *found->second;
@@ -261,15 +269,17 @@ inline bool Validate(const nlohmann::json& document) noexcept {
           }
           // A Carrier reports the source layer it received from the Bridge.
           // Keep its association without treating it as a Bridge measurement.
-          if (!report.at("route").is_null() && report.at("route") != rule.at("route")
-              && !(report.at("route") == "carrier" && rule.at("route") == "bridge"
-                   && report.at("game_id") == rule.at("game_id") && report.at("api") == rule.at("api")
-                   && report.at("game_build") == rule.at("game_build"))) return false;
+          const bool bridge = report.at("route") == "carrier" && rule.at("route") == "bridge"
+                           && report.at("game_id") == rule.at("game_id") && report.at("api") == rule.at("api")
+                           && report.at("game_build") == rule.at("game_build");
+          if (!report.at("route").is_null() && report.at("route") != rule.at("route") && !bridge) return false;
           independent |= report.at("source") != "community";
-          measured |= report.at("source") == "nexus" && report.at("api") == rule.at("api")
-              && report.at("route") == rule.at("route")
-              && (rule.at("game_build").is_null() || rule.at("game_build") == report.at("game_build"));
+          const bool same = report.at("api") == rule.at("api") && report.at("route") == rule.at("route")
+                         && (rule.at("game_build").is_null() || rule.at("game_build") == report.at("game_build"));
+          measured |= report.at("source") == "nexus" && same;
+          community |= report.at("source") == "community" && (same || bridge);
         }
+        measured |= source == "nexus" && reviewed && community;
         if (source == "community" && (state != "learning" || confidence.at("score") >= catalog::DIRECT_SCORE
                                       || confidence.at("verified_sessions") != 0)) return false;
         if (state == "learning") continue;

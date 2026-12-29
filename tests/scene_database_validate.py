@@ -64,6 +64,19 @@ def main(exe, sample=None):
     add("community learning", doc, True)
     doc["rules"][0]["fields"][0]["confidence"]["verified_sessions"] = 1
     add("unreviewed community sessions", doc, False)
+    approval = "verified-calibration-" + "a" * 64
+    doc = deepcopy(original)
+    doc["reports"][0]["source"] = "community"
+    confidence = doc["rules"][0]["fields"][0]["confidence"]
+    confidence["evidence_ids"].append(approval)
+    add("field calibration reviewed by Nexus", doc, True)
+    confidence["verified_sessions"] = 0
+    add("review reference alone is not a proof", doc, False)
+    confidence["source"] = "upstream"
+    add("offline field review is not Mod equivalence", doc, False)
+    confidence.update(source="nexus", verified_sessions=1)
+    doc["reports"].append(dict(doc["reports"][0], report_id=approval))
+    add("an additional report named after a review is still a report", doc, False)
 
     # The source binding and the final consumer can share an observation,
     # but a Carrier SDK result is not a measurement of the Bridge reader.
@@ -101,6 +114,10 @@ def main(exe, sample=None):
     report["source"] = "nexus"
     reading["confidence"].update(source="nexus", state="confirmed", score=95, verified_sessions=1)
     add("Carrier success alone cannot confirm a Bridge reading", observed, False)
+    doc = deepcopy(observed)
+    doc["reports"][0]["source"] = "community"
+    doc["rules"][0]["fields"][0]["confidence"]["evidence_ids"].append(approval)
+    add("reviewed Bridge producer sent with a Carrier report", doc, True)
     observed["reports"].append(dict(report, report_id="source-proof", route="bridge"))
     reading["confidence"]["evidence_ids"].append("source-proof")
     add("matching Bridge measurement alongside the Carrier report", observed, True)
