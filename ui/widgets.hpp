@@ -279,6 +279,7 @@ inline bool ProfileSlotButton(const char* id, const char* label, ImVec2 size, bo
     hidden.Color(ImGuiCol_Text, ImVec4(0.f, 0.f, 0.f, 0.f));
     pressed = ImGui::Button(id, size);
   }
+  controller::Track(id);
   const ImVec2 begin = ImGui::GetItemRectMin();
   const ImVec2 end = ImGui::GetItemRectMax();
   const std::string shown = Ellipsize(label, end.x - begin.x - ImGui::GetStyle().FramePadding.x * 2.f);
@@ -342,13 +343,14 @@ inline ProcessingChainNode MeasureProcessingChainNode(const std::array<std::stri
   return node;
 }
 
-inline bool ProcessingChainButton(const ProcessingChainNode& node, ImVec2 size, bool selected) {
+inline bool ProcessingChainButton(const ProcessingChainNode& node, ImVec2 size, bool selected, unsigned pass = 0) {
   StyleScope style;
   style.Color(ImGuiCol_Button, selected ? CurrentTheme().node_selected : CurrentTheme().bg_card)
       .Color(ImGuiCol_Border, selected ? CurrentTheme().accent : CurrentTheme().node_border)
       .Var(ImGuiStyleVar_FrameBorderSize, selected ? 2.f : 1.f);
   // Keep a real button for keyboard navigation, hit testing and tooltips.
   const bool pressed = ImGui::Button("###chain_pass", size);
+  controller::Track("chain_pass", pass);
   const ImVec2 begin = ImGui::GetItemRectMin();
   const ImVec2 end = ImGui::GetItemRectMax();
   float y = begin.y + (size.y - node.content_height) * 0.5f;
@@ -803,6 +805,7 @@ inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, co
     }
     ImGui::SetCursorPos(ImVec2(heading_at.x + available - action_width, heading_at.y));
     details = ImGui::Button((monitor_label + "###status_details").c_str(), ImVec2(action_width, 0.f));
+    controller::Track("status_details");
     ItemTooltip("%s%s%s\n%s", Tr("Runtime monitor"), monitor_hotkey.empty() ? "" : " · ", monitor_hotkey.c_str(),
         Tr("Open the movable runtime monitor. Diagnostics remain available separately."));
     ImGui::SetCursorPos(ImVec2(heading_at.x, heading_at.y + heading_height + ImGui::GetStyle().ItemSpacing.y));
@@ -919,6 +922,7 @@ inline bool DrawStatusCard(const StatusCard& card, bool show_metrics = true) {
           .Color(ImGuiCol_ButtonActive, CurrentTheme().accent_active)
           .Color(ImGuiCol_Text, CurrentTheme().on_accent);
       pressed = ImGui::Button(label);
+      controller::Track(label);
     }
   }
   ImGui::EndChild();
@@ -1282,7 +1286,9 @@ inline bool RightLink(const char* label, float right) {
   ImGui::SameLine();
   ImGui::SetCursorScreenPos(
       ImVec2(right - ImGui::CalcTextSize(label).x, ImGui::GetCursorScreenPos().y));
-  return ImGui::TextLink(label);
+  const bool clicked = ImGui::TextLink(label);
+  controller::Track(label);
+  return clicked;
 }
 
 // An always-open section's caption: small text in the primary colour

@@ -43242,7 +43242,8 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
             shown[0] += std::string(" / ") + ui::Tr(ui::text::kEditing);
           }
           const auto node = ui::MeasureProcessingChainNode(shown, width);
-          if (ui::ProcessingChainButton(node, ImVec2(width, node_height), pass == ui_selected_pass)) {
+          if (ui::ProcessingChainButton(node, ImVec2(width, node_height), pass == ui_selected_pass,
+                                        static_cast<unsigned>(pass))) {
             ui_selected_pass = pass;
           }
           const auto requested = static_cast<uint32_t>((pass == 0 ? kSetPreset : kSetPassPreset[pass - 1]).Get());
@@ -44666,6 +44667,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     if (ImGui::Button(ui::Tr("Take a screenshot now"), ImVec2(ImGui::CalcItemWidth(), 0.f))) {
       screenshot::RequestCapture();
     }
+    ui::controller::Track("capture_now");
     if(capture_shortcut.chord) ui::DrawShortcutGlyph(capture_shortcut.Glyph());
     else if (!capture_key.empty()) ImGui::TextDisabled("%s", capture_key.c_str());
     ui::RowLabel("Screenshot status");
@@ -44732,6 +44734,7 @@ inline void DrawSectionTheme() {
           StoreUiTheme(palette.id);
         }
       }
+      ui::controller::Track("theme", static_cast<unsigned>(palette.id));
       const ImVec2 lo = ImGui::GetItemRectMin();
       const ImVec2 hi = ImGui::GetItemRectMax();
       const ImVec4 colors[] = {palette.bg_window, palette.bg_card, palette.accent};
@@ -44750,6 +44753,7 @@ inline void DrawSectionTheme() {
                                       ImGui::CalcTextSize(ui::Tr(ui::text::kRestoreTheme)).x + ImGui::GetStyle().FramePadding.x * 2.f), 0.f))) {
     StoreUiTheme(ui::ThemeId::CYBER_NEON);
   }
+  ui::controller::Track("restore_theme");
   ui::ItemTooltip("%s", ui::Tr(ui::text::kThemeTip));
 }
 
@@ -44770,7 +44774,7 @@ inline void DrawSectionLanguage(const ui::PanelText& text) {
       }
     }
     ImGui::EndCombo();
-  }
+  } else ui::controller::Track("ui_language");
   ui::ItemTooltip("%s", text.Tr(ui::text::kLanguageTip));
   if (text.modern && choice != 0
       && ui::ResetButton("ui_language_reset", ui::text::kLanguageAuto)) {
