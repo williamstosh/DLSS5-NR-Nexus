@@ -1350,7 +1350,7 @@ inline void EndOverviewRow(const OverviewRowEnd& row) {
 
 // Only controls currently transitioning have state. A hidden menu needs no
 // animation work; its close callback drops every in-flight transition.
-inline constexpr double kSwitchMotionSeconds = .140;
+inline constexpr double kSwitchMotionSeconds = controller::kInteractionMotionSeconds;
 struct SwitchMotion {
   float from;
   bool target;
@@ -1360,15 +1360,33 @@ struct SwitchMotion {
 
 static thread_local bool interaction_motion_allowed = true;
 static thread_local std::unordered_map<ImGuiID, SwitchMotion> switch_motion;
+struct TabVisual {
+  float x = 0.f, y = 0.f, width = 0.f, alpha = 1.f;
+};
+struct TabMotion {
+  ImGuiID owner = 0;
+  int columns = 0, selection = -1, frame = -1;
+  float layout_width = 0.f, row_height = 0.f;
+  TabVisual from, target;
+  double started = 0.;
+  bool animating = false;
+};
+static thread_local TabMotion tab_motion;
 
-inline void ResetInteractionMotion() { switch_motion.clear(); }
+inline void ResetInteractionMotion() {
+  switch_motion.clear();
+  tab_motion = {};
+  controller::ResetFocusFeedback();
+}
 inline void SetInteractionMotionAllowed(bool allowed) {
   if (interaction_motion_allowed == allowed) return;
   interaction_motion_allowed = allowed;
+  controller::SetFocusMotionAllowed(allowed);
   if (!allowed) ResetInteractionMotion();
 }
 
 inline void PruneInteractionMotion(int frame) {
+  if (tab_motion.owner && (frame < tab_motion.frame || frame > tab_motion.frame + 1)) tab_motion = {};
   if (!switch_motion.empty()) {
     std::erase_if(switch_motion, [frame](const auto& entry) {
       return frame < entry.second.last_frame || frame > entry.second.last_frame + 1;
@@ -1391,7 +1409,7 @@ inline float SwitchVisualPosition(ImGuiID id, bool before, bool target, bool pre
   }
   auto& motion = found->second;
   const float elapsed = static_cast<float>(std::clamp((time - motion.started) / kSwitchMotionSeconds, 0., 1.));
-  const float easing = elapsed * elapsed * (3.f - 2.f * elapsed);
+  const float easing = controller::InteractionProgress(time - motion.started);
   const float position = std::lerp(motion.from, motion.target ? 1.f : 0.f, easing);
   if (motion.target != target) {
     // A reversed click or rejected request starts from the current displayed
@@ -1505,6 +1523,44 @@ inline int Segmented(const char* id, const char* const* english, int count,
   return clicked;
 }
 
+// One slider-like underline for the whole native tab row. The actual
+// selected page and button tint are immediate; only this cue moves.
+inline TabVisual NavigationVisualLine(ImGuiID owner, int columns, float layout_width,
+    float row_height, int selection, TabVisual target, int frame, double time) {
+  if (!interaction_motion_allowed) return target;
+  auto& motion = tab_motion;
+  if (motion.owner != owner || motion.columns != columns || motion.layout_width != layout_width
+      || motion.row_height != row_height || frame < motion.frame || frame > motion.frame + 1) {
+    motion = {.owner = owner, .columns = columns, .selection = selection, .frame = frame,
+        .layout_width = layout_width, .row_height = row_height, .from = target, .target = target};
+    return target;
+  }
+  const auto position = [&]() {
+    if (!motion.animating || time - motion.started >= controller::kInteractionMotionSeconds) {
+      motion.animating = false;
+      return motion.target;
+    }
+    const float t = controller::InteractionProgress(time - motion.started);
+    return TabVisual{std::lerp(motion.from.x, motion.target.x, t), motion.target.y,
+        std::lerp(motion.from.width, motion.target.width, t),
+        std::lerp(motion.from.alpha, motion.target.alpha, t)};
+  };
+  auto visual = position();
+  if (motion.selection != selection) {
+    // Narrow layouts fade the new row's underline rather than sliding
+    // diagonally across unrelated controls. Rapid taps start at the actual
+    // visible underline rather than jumping to the prior destination.
+    motion.from = visual.y == target.y ? visual : TabVisual{target.x, target.y, target.width, 0.f};
+    motion.target = target;
+    motion.selection = selection;
+    motion.started = time;
+    motion.animating = true;
+    visual = motion.from;
+  }
+  motion.frame = frame;
+  return visual;
+}
+
 // Primary pages always keep six full names and an icon in the same visual row.
 // The actual font metrics decide when to reflow, not the game or language ID.
 inline int NavigationTabs(const char* id, const char* const* english, int count, int current) {
@@ -1551,6 +1607,9 @@ inline int NavigationTabs(const char* id, const char* const* english, int count,
     row_height = (std::max)(row_height, sizes[index].y + 2.f * padding.y);
   }
 
+  const ImGuiID motion_owner = ImGui::GetID(id);
+  const auto nav_origin = ImGui::GetCursorScreenPos();
+  std::array<TabVisual, kMaxTabs> underlines{};
   ImGui::PushID(id);
   StyleScope row;
   row.Var(ImGuiStyleVar_ItemSpacing, ImVec2(kGap, ImGui::GetStyle().ItemSpacing.y));
@@ -1581,6 +1640,8 @@ inline int NavigationTabs(const char* id, const char* const* english, int count,
     }
     const auto begin = ImGui::GetItemRectMin();
     const auto end = ImGui::GetItemRectMax();
+    underlines[index] = {.x = begin.x + padding.x - nav_origin.x, .y = end.y - 2.f - nav_origin.y,
+        .width = (std::max)(0.f, end.x - begin.x - padding.x * 2.f)};
     if (!ImGui::IsItemVisible()) continue;
     auto* draw = ImGui::GetWindowDrawList();
     draw->PushClipRect(begin, end, true);
@@ -1591,14 +1652,19 @@ inline int NavigationTabs(const char* id, const char* const* english, int count,
         MenuGlyph::FRAME_GENERATION, MenuGlyph::GENERAL, MenuGlyph::DIAGNOSTICS};
     const ImU32 ink = ToU32(index == current ? CurrentTheme().accent : CurrentTheme().text_primary);
     DrawMenuGlyph(glyphs[(std::min)(index, static_cast<int>(glyphs.size()) - 1)], origin, icon_size, ink);
-    if (index == current) {
-      draw->AddLine(ImVec2(begin.x + padding.x, end.y - 2.f),
-                    ImVec2(end.x - padding.x, end.y - 2.f), ToU32(CurrentTheme().accent), 2.f);
-    }
     draw->AddText(ImGui::GetFont(), font,
                   ImVec2(x + leading, center_y - sizes[index].y * .5f),
                   ImGui::GetColorU32(ImGuiCol_Text), labels[index], nullptr, wrap_width);
     draw->PopClipRect();
+  }
+  const int target = clicked >= 0 ? clicked : current;
+  if (target >= 0 && target < count) {
+    const auto line = NavigationVisualLine(motion_owner, columns, available, row_height,
+        target, underlines[target], ImGui::GetFrameCount(), ImGui::GetTime());
+    auto ink = CurrentTheme().accent;
+    ink.w *= line.alpha;
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(nav_origin.x + line.x, nav_origin.y + line.y),
+        ImVec2(nav_origin.x + line.x + line.width, nav_origin.y + line.y), ToU32(ink), 2.f);
   }
   ImGui::PopID();
   return clicked;
