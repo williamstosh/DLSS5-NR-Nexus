@@ -57,7 +57,11 @@ struct GuiSurface {
   std::vector<GuiRead> reads;
   const Preview* current = nullptr;
   bool current_stale = false;
-  bool final_vk = false;
+  HWND final_vk = nullptr;
+  uint64_t published_serial = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t imported_sequence = 0, signaled_sequence = 0, published_sequence = 0;
+#endif
 };
 
 inline std::mutex gui_mutex;
@@ -79,6 +83,27 @@ inline void CollectGui(GuiSurface& surface, bool all = false, const Preview* kee
     if (read.owned_resource.handle) surface.device->destroy_resource(read.owned_resource);
     return true;
   });
+}
+
+// The final native writer consumes a private imported image, not a host
+// GUI draw. Publish any completed eligible read before recycling it.
+inline void PublishCompletedFinalVk(GuiSurface& surface, const Request& request) {
+  if (!surface.final_vk || request.mode == Mode::OFF) return;
+  const auto complete = surface.device->get_completed_fence_value(surface.fence);
+  for (auto it = surface.reads.rbegin(); it != surface.reads.rend(); ++it) {
+    if (it->view.handle && !it->pending && it->completion && it->completion <= complete
+        && it->preview->request.generation == request.generation) {
+      if (it->preview->details.frame_serial <= surface.published_serial) return;
+      PublishFinalVkImage(surface.final_vk, std::make_shared<FinalVkImage>(FinalVkImage{
+          it->preview, it->vk_imported, surface.fence_lease, NativeDevice(surface.device),
+          it->view.handle, surface.fence.handle, it->completion}));
+      surface.published_serial = it->preview->details.frame_serial;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      surface.published_sequence = it->preview->details.sequence;
+#endif
+      break;
+    }
+  }
 }
 
 inline bool CreateGuiRead(GuiSurface& surface, std::shared_ptr<const Preview> preview, GuiRead* read) {
@@ -224,24 +249,12 @@ inline void DrawGui(reshade::api::effect_runtime* runtime, bool menu_visible = f
     // Native VK SRVs need no copy; cross-API sources use the existing import.
     // Both publish the same actual host queue completion before physical read.
     if (gui_work.load(std::memory_order_acquire)) {
-      std::shared_ptr<const FinalVkImage> ready;
-      {
-        std::lock_guard lock(gui_mutex);
-        if (auto entry = gui_surfaces.find(runtime); entry != gui_surfaces.end()) {
-          const auto& surface = entry->second;
-          const auto complete = surface.device->get_completed_fence_value(surface.fence);
-          for (auto it = surface.reads.rbegin(); it != surface.reads.rend(); ++it) {
-            if (it->view.handle && !it->pending && it->completion && it->completion <= complete
-                && it->preview->request.generation == request.generation) {
-              ready = std::make_shared<FinalVkImage>(FinalVkImage{
-                  it->preview, it->vk_imported, surface.fence_lease, native,
-                  it->view.handle, surface.fence.handle, it->completion});
-              break;
-            }
-          }
-        }
+      std::lock_guard lock(gui_mutex);
+      if (auto entry = gui_surfaces.find(runtime); entry != gui_surfaces.end()) {
+        auto& surface = entry->second;
+        surface.final_vk = final_vk;
+        PublishCompletedFinalVk(surface, request);
       }
-      if (ready) PublishFinalVkImage(final_vk, std::move(ready));
     }
     if (!preview) return;
   }
@@ -289,7 +302,7 @@ inline void DrawGui(reshade::api::effect_runtime* runtime, bool menu_visible = f
   // Creating another surface is never a substitute for the current owner's
   // GPU completion. A runtime is recreated when its native swapchain changes.
   if (surface.device != device || surface.queue != queue) return;
-  surface.final_vk = final_vk != nullptr;
+  surface.final_vk = final_vk;
   CollectGui(surface, false, preview.get());
   auto read = std::ranges::find_if(surface.reads, [&](const auto& frame) { return frame.preview == preview; });
   if (read == surface.reads.end()) {
@@ -299,7 +312,22 @@ inline void DrawGui(reshade::api::effect_runtime* runtime, bool menu_visible = f
       display.store(Display::NO_VIEW, std::memory_order_relaxed);
       return;
     }
-    next.pending = final_vk != nullptr;  // imported GPU copy must be fenced even without a host GUI draw
+    if (final_vk) {
+      // Both native snapshot and cross-API imports already flushed their
+      // actual host copy. Its fence belongs here, not to unrelated GUI draws.
+      next.pending = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      surface.imported_sequence = next.preview->details.sequence;
+#endif
+      const auto value = ++surface.next_value;
+      if (queue->signal(surface.fence, value)) {
+        next.completion = value;
+        next.pending = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        surface.signaled_sequence = next.preview->details.sequence;
+#endif
+      }
+    }
     surface.reads.push_back(std::move(next));
     read = std::prev(surface.reads.end());
   }
@@ -353,6 +381,9 @@ inline void FinishGui(reshade::api::command_queue* queue, reshade::api::swapchai
             if (read.pending) {
               read.completion = value;
               read.pending = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+              if (surface.final_vk) surface.signaled_sequence = read.preview->details.sequence;
+#endif
             }
           }
           if (!surface.final_vk) {
@@ -370,6 +401,9 @@ inline void FinishGui(reshade::api::command_queue* queue, reshade::api::swapchai
             && request.mode != Mode::OFF;
       });
       surface.current = preserve == surface.reads.end() ? nullptr : preserve->preview.get();
+      // On a busy GPU the previous copy may finish after DrawGui inspected
+      // it but before this retirement. Publish before removing that read.
+      PublishCompletedFinalVk(surface, request);
       CollectGui(surface, false, surface.current);
       if (surface.reads.empty() && request.mode == Mode::OFF) {
         entry = gui_surfaces.erase(entry);

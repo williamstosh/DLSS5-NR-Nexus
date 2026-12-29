@@ -205,6 +205,16 @@ inline Json Snapshot(bool include_spatial = false) {
     namespace lv = ui::layer_view;
     const auto requested = lv::GetRequest();
     if (requested.mode != lv::Mode::OFF) {
+      {
+        std::lock_guard gui_lock(lv::gui_mutex);
+        for (const auto& [runtime, surface] : lv::gui_surfaces) {
+          if (!surface.final_vk) continue;
+          state["layer_view_final_vk"] = {{"imported_sequence", surface.imported_sequence},
+              {"signaled_sequence", surface.signaled_sequence}, {"published_sequence", surface.published_sequence},
+              {"next_fence", surface.next_value}, {"completed_fence", surface.device->get_completed_fence_value(surface.fence)},
+              {"retained_reads", surface.reads.size()}};
+        }
+      }
       if (const auto preview = lv::ReadPreview(requested.consumer)) {
         if (preview->history_status) {
           state["layer_view_history"] = {{"consumer", static_cast<uint32_t>(preview->details.consumer)},
