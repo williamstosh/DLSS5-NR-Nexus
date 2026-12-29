@@ -2654,7 +2654,7 @@ int main() {
         const runtime::MonitorSnapshot overview{
             .verdict = renodx::addons::dlss5::ComputeNrVerdict(runtime::CollectFunnelInputs()),
             .card = overview_receipt_fixture->card, .monitor = *overview_receipt_fixture,
-            .summary = overview_receipt_fixture->summary};
+            .summary = overview_receipt_fixture->summary, .warnings = overview_receipt_fixture->recent.partial ? 2u : 0u};
         runtime::DrawModernLayout(nullptr, overview);
       } else if (adaptive_editor_fixture) {
         const auto* saved_view = runtime::ui_monitor_view;

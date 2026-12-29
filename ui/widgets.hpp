@@ -635,12 +635,39 @@ inline float OverviewMetricsMinimumWidth(const StatusSummaryFields& fields,
       (monitor_hotkey.empty()?"":" · "+monitor_hotkey);
   return (std::max)(3.f*cell+gap*2.f,ImGui::CalcTextSize(action.c_str()).x+ImGui::GetStyle().FramePadding.x*2.f);
 }
+inline std::string SummaryWarningsLabel(unsigned warnings) {
+  char label[256]{};
+  std::snprintf(label,sizeof(label),Tr(text::kStatusDetails),warnings);
+  return label;
+}
+inline ImVec2 SummaryWarningButtonSize(unsigned warnings,float maximum) {
+  const auto label=SummaryWarningsLabel(warnings);
+  const auto padding=ImGui::GetStyle().FramePadding;
+  const float width=(std::min)(maximum,ImGui::CalcTextSize(label.c_str()).x+padding.x*2.f);
+  const float wrap=(std::max)(1.f,width-padding.x*2.f);
+  return ImVec2(width,ImGui::CalcTextSize(label.c_str(),nullptr,false,wrap).y+padding.y*2.f);
+}
+inline bool SummaryWarningButton(unsigned warnings,ImVec2 size) {
+  const auto label=SummaryWarningsLabel(warnings);
+  const auto padding=ImGui::GetStyle().FramePadding;
+  const float wrap=(std::max)(1.f,size.x-padding.x*2.f);
+  const auto text_size=ImGui::CalcTextSize(label.c_str(),nullptr,false,wrap);
+  const bool clicked=ImGui::Button("###status_warnings",size);
+  controller::Track("status_warnings");
+  const auto pos=ImGui::GetItemRectMin();
+  ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(),ImGui::GetFontSize(),
+      ImVec2(pos.x+(size.x-text_size.x)*.5f,pos.y+padding.y),
+      ToU32(CurrentTheme().warn),label.c_str(),nullptr,wrap);
+  return clicked;
+}
+
 // Overview uses the same authoritative metric strings as the runtime monitor.
 // The headline retains its real rate basis (game, submitted, OS or displayed),
 // and unavailable readings never become a synthetic zero.
 inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
                                 unsigned warnings, const std::string& monitor_hotkey,
-                                float action_x, float action_width, float action_y, controller::ChordGlyph glyph = {}) {
+                                float action_x, float action_width, float action_y, controller::ChordGlyph glyph = {},
+                                bool* open_diagnostics = nullptr) {
   const ImVec2 origin = ImGui::GetCursorPos();
   const ImVec2 screen = ImGui::GetCursorScreenPos();
   const float font = BodyFontSize();
@@ -765,7 +792,7 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
   // Metrics may sit beside the profiles, but the interactive monitor action
   // belongs after both profile rows in the same spatial navigation domain.
   const std::string label = std::string(Tr("Monitor"))
-      + (!monitor_hotkey.empty() ? " · " + monitor_hotkey : "") + (warnings != 0 ? " !" : "");
+      + (!monitor_hotkey.empty() ? " · " + monitor_hotkey : "");
   const ImVec2 padding = ImGui::GetStyle().FramePadding;
   const float glyph_h = ImGui::GetFontSize()*1.05f;
   const float glyph_w = controller::ChordGlyphWidth(glyph.buttons,glyph_h);
@@ -794,13 +821,21 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
   const auto name=glyph?controller::ChordName(glyph.buttons,glyph.style):monitor_hotkey;
   ItemTooltip("%s%s%s\n%s", Tr("Runtime monitor"), name.empty() ? "" : " · ", name.c_str(),
       Tr("Open the movable runtime monitor. Diagnostics remain available separately."));
+  if(warnings){
+    // The monitor action remains the first control after the preset rows;
+    // a real warning is a separate destination, not part of the toggle.
+    const auto warning_size=SummaryWarningButtonSize(warnings,action_width);
+    ImGui::SetCursorPos(ImVec2(action_x+action_width-warning_size.x,ImGui::GetCursorPosY()));
+    const bool clicked=SummaryWarningButton(warnings,warning_size);
+    if(open_diagnostics)*open_diagnostics=clicked;
+  }
   return open;
 }
 
 // Only the compact child participates in settings layout. The caller opens
 // complete runtime details without expanding the summary's default height.
 inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, const StatusSummaryFields& fields,
-                              const std::string& monitor_hotkey = {}) {
+                              const std::string& monitor_hotkey = {}, bool* open_diagnostics = nullptr) {
   StyleScope frame;
   frame.FontSize(BodyFontSize())
       .Color(ImGuiCol_ChildBg, CurrentTheme().bg_card)
@@ -809,14 +844,15 @@ inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, co
   const float available = (std::max)(1.f, ImGui::GetContentRegionAvail().x - ImGui::GetStyle().WindowPadding.x * 2.f);
   const float gap = ImGui::GetStyle().ItemSpacing.x;
   const std::string monitor_label = std::string(Tr("Monitor"))
-      + (available >= font * 42.f && !monitor_hotkey.empty() ? " · " + monitor_hotkey : "")
-      + (warning_count != 0 ? " !" : "");
+      + (available >= font * 42.f && !monitor_hotkey.empty() ? " · " + monitor_hotkey : "");
   const float action_width = (std::min)(available, ImGui::CalcTextSize(monitor_label.c_str()).x
       + ImGui::GetStyle().FramePadding.x * 2.f);
   const float title_width = (std::max)(1.f, available - action_width - gap);
   const float heading_height = ImGui::GetFrameHeight();
+  const auto warning_size=warning_count?SummaryWarningButtonSize(warning_count,available):ImVec2{};
   const float height = ImGui::GetStyle().WindowPadding.y * 2.f + heading_height + ImGui::GetStyle().ItemSpacing.y
-      + ImGui::GetTextLineHeightWithSpacing() * PlanSummaryMetrics(available).lines;
+      + ImGui::GetTextLineHeightWithSpacing() * PlanSummaryMetrics(available).lines
+      + (warning_size.y>0.f?warning_size.y+ImGui::GetStyle().ItemSpacing.y:0.f);
   char title[256];
   FormatCardTitle(title, sizeof(title), card);
   const char* short_title = title;
@@ -850,6 +886,11 @@ inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, co
         Tr("Open the movable runtime monitor. Diagnostics remain available separately."));
     ImGui::SetCursorPos(ImVec2(heading_at.x, heading_at.y + heading_height + ImGui::GetStyle().ItemSpacing.y));
     DrawStatusMetrics(fields, ImGui::GetContentRegionAvail().x);
+    if(warning_size.y>0.f){
+      ImGui::SetCursorPosX(heading_at.x+available-warning_size.x);
+      const bool clicked=SummaryWarningButton(warning_count,warning_size);
+      if(open_diagnostics)*open_diagnostics=clicked;
+    }
   }
   ImGui::EndChild();
   return details;

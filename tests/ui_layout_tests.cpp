@@ -456,7 +456,7 @@ int main() {
                 && output.find("116") != std::string::npos && output.find("39") != std::string::npos
                 && output.find("—") != std::string::npos && output.find("Displayed output FPS") == std::string::npos,
             "Overview preserves the receipt source and does not substitute estimated display FPS or PCL");
-      check(ImGui::GetItemID() == ImGui::GetID("###status_details"), "Overview retains the real monitor action");
+      check(ImGui::GetItemID() == ImGui::GetID("###status_warnings"), "real warning is the separate action after monitor");
       const auto* window = ImGui::GetCurrentWindow();
       check(window->DC.CursorMaxPos.x <= window->WorkRect.Max.x + 1.f, "Overview metrics remain within available width");
     }

@@ -46773,13 +46773,15 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         ImGui::SetCursorPos(ImVec2(top.x + profile_width + gap, top.y));
       }
       ImGui::BeginGroup();
+      bool inspect_warnings=false;
       const bool monitor = ui::DrawOverviewMetrics(snapshot.summary, metrics_width,
           snapshot.warnings, shortcut.key, split?top.x+profile_width+gap:top.x,
-          metrics_width, profiles_end,shortcut.Glyph());
+          metrics_width, profiles_end,shortcut.Glyph(),&inspect_warnings);
       ImGui::EndGroup();
       ImGui::SetCursorPos(ImVec2(top.x, (std::max)(profiles_end, ImGui::GetCursorPosY())));
       ImGui::Dummy(ImVec2(0.f, 0.f));
       if (monitor) ToggleMonitor();
+      if (inspect_warnings) ui_open_diagnostics=true;
       ui::SectionGap();
       ui::SectionCaption("Core features", nullptr, false, true);
       char nr_title[256];
@@ -46996,8 +46998,10 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
                                               | static_cast<unsigned>(card.id)), std::memory_order_relaxed);
   }
   if (ui_classic_layout.load()) {
+    bool inspect_warnings=false;
     if (ui::DrawStatusSummary(card, snapshot.warnings, snapshot.summary,
-        DisplayShortcut(ui::controller::ShortcutAction::MONITOR).Name())) ToggleMonitor();
+        DisplayShortcut(ui::controller::ShortcutAction::MONITOR).Name(),&inspect_warnings)) ToggleMonitor();
+    if(inspect_warnings)ui_open_diagnostics=true;
     ui::SectionGap();
   }
   // The monitor can be repositioned only at an explicit General-page request.
