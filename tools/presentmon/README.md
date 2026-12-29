@@ -36,9 +36,27 @@ nexus-presentmon.exe --etl capture.etl --pid PID [--pcl] [--diagnose-scan]
 ~~~
 
 A live sampler owns a uniquely named session; closing its stdin pipe, sending any
-byte on that pipe, or losing the target process ends it. Replay uses only the
+byte on that pipe in a standalone command-line capture, or losing the target
+process ends it. Private add-on children optionally negotiate board-power
+subscriptions through stdin; the original pipe closing/target shutdown still
+ends them. Replay uses only the
 named ETL file, never opens the (historic) PID or starts a live session. An ETL
 with an unlocated loss reports that loss rather than reporting a complete window.
+
+### Optional board power
+
+The add-on negotiates optional NPM1 HC 1, then sends a small NPM1 HQ
+subscription carrying the selected adapter LUID and revision. NPM1 H records
+carry state, timestamp, sampling window, provider, scope and integer milliwatts.
+Only current real board power appears as watts; chip or module scope, unmatched
+adapters and missing/outdated samples do not appear as zero. Frame records
+remain independently readable by an older collector or without hardware data.
+The worker samples approximately once a second when a visible layout needs it;
+it waits when not requested. It uses driver-installed NVML, ADLX or Intel
+Graphics Control Library APIs only on the actual matching graphics device.
+See [provider-sources.md](provider-sources.md) and the original provider
+licenses. No proprietary runtime is included. The helper uses the existing
+private process lifetime.
 
 ### DXGI window and driver attribution
 

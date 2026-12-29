@@ -266,12 +266,26 @@ if ($taskMonitorLicenseHash -ine $taskMonitorLock.files.'LICENSE.txt') {
     throw 'PresentMon license differs from the pinned upstream license.'
 }
 $taskFiles[$taskMonitorLicense] = $taskMonitorLicenseBytes
+$taskMonitorVendor = Get-Content -LiteralPath (Join-Path $taskRoot 'tools/presentmon/provider-sources.json') -Raw | ConvertFrom-Json
+$taskMonitorProviderInputs = @(
+    foreach ($entry in $taskMonitorVendor.files | Where-Object { $_.path -match '^vendor/([^/]+)/LICENSE$' }) {
+        $name = 'NR-Nexus/monitor/licenses/' + $entry.path.Split('/')[1].ToUpperInvariant() + '.txt'
+        $path = Join-Path $taskBinaryDirectory $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing PresentMon provider license: $name" }
+        $bytes = [IO.File]::ReadAllBytes($path)
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+        if ($hash -ine $entry.sha256) { throw "PresentMon provider license differs: $name" }
+        $taskFiles[$name] = $bytes
+        [ordered]@{ package = $name; sha256 = $hash }
+    }
+)
 $taskTemporalSummary['PresentMon'] = [ordered]@{
     Version = $taskMonitorLock.version
     Commit = $taskMonitorLock.commit
     Inputs = @(
         [ordered]@{ package = $taskMonitorExe; sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskMonitorBytes)) },
         [ordered]@{ package = $taskMonitorLicense; sha256 = $taskMonitorLicenseHash }
+        $taskMonitorProviderInputs
     )
 }
 

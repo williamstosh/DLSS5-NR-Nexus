@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "../presentmon_metrics.hpp"
+#include "../presentmon_hardware.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -140,6 +141,50 @@ void HardwareCadence() {
 }  // namespace
 
 int main() {
+  namespace hw = pm::hardware;
+  {
+    hw::Subscription power;
+    const hw::Request first{3, 0x123456789ULL, true};
+    const auto control=hw::RequestLine(first);
+    Check(hw::ParseRequest(std::string_view(control).substr(0,control.size()-1))==first,
+          "board power request retains full LUID and revision");
+    Check(!hw::ParseRequest("NPM1 HQ 0 0 1") && !hw::ParseRequest("NPM1 HQ 3 0 1"),
+          "invalid optional request cannot start a board sampler");
+    power.Retarget(first);
+    power.ProtocolUnavailable();
+    Check(power.Read(1,1000000).state==hw::State::PROTOCOL_UNAVAILABLE,
+          "old collector frame protocol remains usable without hardware");
+    hw::Sample sample{.revision=first.revision,.luid=first.luid,.qpc=2000000,.begin_qpc=1000000,
+        .milliwatts=0,.state=hw::State::CURRENT,.provider=hw::Provider::NVML,.scope=hw::Scope::BOARD};
+    sample.adapter_name[0]='G'; sample.adapter_name[1]='P'; sample.adapter_name[2]='U';
+    const auto line=[&]{
+      auto wire=hw::SampleLine(sample);wire.pop_back();return wire;
+    };
+    Check(hw::ParseSample(line())==sample && power.Submit(line())
+              && hw::CurrentBoardPower(power.Read(2000001,1000000)),
+          "genuine zero with actual board scope, source, interval and identity is a valid receipt");
+    Check(power.Read(5000001,1000000).state==hw::State::STALE,"old power expires without falsifying a zero");
+    auto mixed=sample;mixed.luid++;
+    auto wire=hw::SampleLine(mixed);wire.pop_back();
+    Check(power.Submit(wire) && power.Read(2000001,1000000).luid==first.luid,
+          "another adapter's receipt cannot replace the selected board");
+    power.Retarget({4,first.luid+1,true});
+    Check(power.Submit(line()) && !hw::CurrentBoardPower(power.Read(2000000,1000000)),
+          "retarget immediately invalidates the prior board");
+    sample.revision=4;sample.luid++;sample.scope=hw::Scope::CHIP;
+    Check(power.Submit(line()) && !hw::CurrentBoardPower(power.Read(2000000,1000000)),
+          "a chip reading is not a board reading");
+    pm::Aggregator frames;
+    Start(&frames);
+    Check(!power.Submit("NPM1 H malformed") && power.Read(2000000,1000000).state==hw::State::FAILED,
+          "broken optional hardware record changes only hardware state");
+    Present(&frames,100,'S',1); Display(&frames,100,120,'B');
+    Present(&frames,200,'S',1); Display(&frames,200,220,'B');
+    Check(frames.Snapshot(221).fps.has_value(),"existing frame records survive invalid optional hardware");
+    power.Retarget({5,first.luid+1,false});
+    Check(power.Submit(line()) && power.Read(2000000,1000000).state==hw::State::INACTIVE,
+          "late hardware data after disabling the subscription is ignored");
+  }
   HardwareCadence();
   pm::Aggregator a;
   Start(&a);

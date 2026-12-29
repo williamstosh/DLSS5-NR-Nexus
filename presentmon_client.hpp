@@ -20,6 +20,7 @@
 
 #include "bridge/identity.hpp"
 #include "presentmon_metrics.hpp"
+#include "presentmon_hardware.hpp"
 #include "presentmon_trace_ownership.hpp"
 
 namespace renodx::addons::dlss5::presentmon::client {
@@ -55,6 +56,15 @@ struct Target {
   uint64_t epoch = 0;
   bool detailed = false;
   CarrierOutput carrier;
+  uint64_t adapter_luid = 0;
+  bool board_power = false;
+  bool SameFrameTarget(const Target& other) const noexcept {
+    return chain==other.chain && hwnd==other.hwnd && epoch==other.epoch
+        && detailed==other.detailed && carrier==other.carrier;
+  }
+  bool SamePowerTarget(const Target& other) const noexcept {
+    return board_power==other.board_power && (!board_power || adapter_luid==other.adapter_luid);
+  }
   bool operator==(const Target&) const = default;
 };
 
@@ -62,6 +72,7 @@ struct Target {
 struct Reading {
   Metrics metrics;
   bool requested = false;
+  hardware::Sample board_power;
 };
 
 struct Publication {
@@ -90,10 +101,39 @@ struct State {
   Reading reading;
   uint64_t records = 0;
   std::array<char, 240> rejected{};
-  std::atomic<uint64_t> target_revision{};
+  std::atomic<uint64_t> target_revision{}, power_revision{};
 };
 inline State state;
 inline constexpr uint64_t LEASE_MS = 5000;
+
+// Negotiate only in the private child's environment. An old EXE ignores
+// the variable, and an old client never requests the extension. No process
+// probing, game/global environment modification or failed old CLI retry.
+inline std::wstring CollectorEnvironment() noexcept {
+  try {
+    std::unique_ptr<wchar_t,decltype(&FreeEnvironmentStringsW)> block(GetEnvironmentStringsW(),FreeEnvironmentStringsW);
+    if (!block) return {};
+    std::wstring result;
+    const std::wstring variable=std::wstring(hardware::kProtocolVariable)+L"=1";
+    const std::wstring prefix=std::wstring(hardware::kProtocolVariable)+L"=";
+    bool inserted=false;
+    for (auto* line=block.get(); *line;) {
+      const std::wstring_view entry(line);
+      line+=entry.size()+1;
+      if (entry.size()>=prefix.size() &&
+          CompareStringOrdinal(entry.data(),static_cast<int>(prefix.size()),prefix.data(),
+                               static_cast<int>(prefix.size()),TRUE)==CSTR_EQUAL) continue;
+      if (!inserted && CompareStringOrdinal(entry.data(),static_cast<int>(entry.size()),
+            variable.data(),static_cast<int>(variable.size()),TRUE)==CSTR_GREATER_THAN) {
+        result.append(variable); result.push_back(L'\0'); inserted=true;
+      }
+      result.append(entry); result.push_back(L'\0');
+    }
+    if (!inserted) { result.append(variable); result.push_back(L'\0'); }
+    result.push_back(L'\0');
+    return result;
+  } catch (...) { return {}; }
+}
 
 inline DWORD WINAPI Work(void* parameter) {
   const auto module = static_cast<HMODULE>(parameter);
@@ -106,8 +146,9 @@ inline DWORD WINAPI Work(void* parameter) {
         std::string line;
         uint64_t sampled = 0;
         uint64_t started = 0;
-        bool failed = false;
-        uint64_t sequence = 0, begin_qpc = 0;
+        bool failed = false, power_protocol = false, discard_power_line=false;
+        uint64_t sequence = 0, begin_qpc = 0, hello_at=0, power_sent_revision=0;
+        hardware::Subscription power;
         Target target;
         Aggregator metrics;
         Reading reading;
@@ -131,12 +172,15 @@ inline DWORD WINAPI Work(void* parameter) {
         }
         ~Session() { Close(3000, true); }
       } s;
+      LARGE_INTEGER qpc_frequency{};
+      QueryPerformanceFrequency(&qpc_frequency);
       for (;;) {
         AcquireSRWLockExclusive(&state.lock);
         const auto now = GetTickCount64();
         const auto target = state.target;
         const auto sequence = state.sequence;
         const auto target_begin_qpc = state.target_begin_qpc;
+        const auto power_revision=state.power_revision.load(std::memory_order_relaxed);
         const bool active = state.addon == module && target.hwnd != 0 && now - state.heartbeat < LEASE_MS;
         if (!active) state.reading = {};
         ReleaseSRWLockExclusive(&state.lock);
@@ -150,7 +194,7 @@ inline DWORD WINAPI Work(void* parameter) {
           s.target = target;
           s.sampled = 0;
         }
-        if (s.sequence != sequence || s.target != target) {
+        if (s.sequence != sequence || !s.target.SameFrameTarget(target)) {
           // EOF can take a short while to retire the ETW session. Wait on this worker
           // for our own child only, before starting another logger for the same game.
           if (!s.Close()) continue;
@@ -158,6 +202,10 @@ inline DWORD WINAPI Work(void* parameter) {
           s.begin_qpc = target_begin_qpc;
           s.target = target;
           s.failed = false;
+          s.power_protocol=false;
+          s.discard_power_line=false;
+          s.hello_at=s.power_sent_revision=0;
+          s.power={};
           s.sampled = 0;
           s.started = now;
           s.records = 0;
@@ -205,11 +253,14 @@ inline DWORD WINAPI Work(void* parameter) {
                 startup.StartupInfo.hStdError = child_err.value;
                 startup.lpAttributeList = attributes;
                 PROCESS_INFORMATION process{};
+                auto environment=CollectorEnvironment();
+                const DWORD flags=EXTENDED_STARTUPINFO_PRESENT|CREATE_NO_WINDOW|
+                    (environment.empty()?0u:CREATE_UNICODE_ENVIRONMENT);
                 if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                                inherited, sizeof(inherited), nullptr, nullptr)
                     || !CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
-                                       EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
-                                       nullptr, exe.parent_path().c_str(), &startup.StartupInfo, &process)) {
+                                       flags, environment.empty()?nullptr:environment.data(),
+                                       exe.parent_path().c_str(), &startup.StartupInfo, &process)) {
                   error = GetLastError();
                 } else {
                   s.child.value = process.hProcess;
@@ -227,6 +278,9 @@ inline DWORD WINAPI Work(void* parameter) {
           }
         }
 
+        s.target=target;
+        const hardware::Request demand{power_revision,target.adapter_luid,target.board_power && target.adapter_luid!=0};
+        s.power.Retarget(demand);
         if (!s.failed) {
           DWORD available = 0;
           if (!PeekNamedPipe(s.output.value, nullptr, 0, nullptr, &available, nullptr)) {
@@ -247,14 +301,29 @@ inline DWORD WINAPI Work(void* parameter) {
               s.failed = true;
               s.reading.metrics = {.state = SourceState::FAILED, .status_code = GetLastError()};
             } else {
-              s.line.append(buffer.data(), size);
+              std::string_view bytes(buffer.data(),size);
+              if (s.discard_power_line) {
+                const auto end=bytes.find('\n');
+                if (end==bytes.npos) bytes={};
+                else { bytes.remove_prefix(end+1); s.discard_power_line=false; }
+              }
+              if (!bytes.empty()) s.line.append(bytes);
               size_t from = 0;
               for (;;) {
                 const auto nl = s.line.find('\n', from);
                 if (nl == std::string::npos) break;
                 const auto line = std::string_view(s.line).substr(from, nl - from);
                 ++s.records;
-                if (!s.metrics.SubmitLine(line)) {
+                if (line==hardware::kCapability || (line.ends_with('\r')
+                    && line.substr(0,line.size()-1)==hardware::kCapability)) {
+                  s.power_protocol=true;
+                } else if (line.starts_with("NPM1 HC ")) {
+                  s.power.ProtocolUnavailable();
+                } else if (line.starts_with("NPM1 H ")) {
+                  // Damaged hardware records are local to the optional metric;
+                  // old and valid P/D/TIMING records keep their own authority.
+                  s.power.Submit(line);
+                } else if (!s.metrics.SubmitLine(line)) {
                   // Store only the bounded numeric wire record, never an arbitrary child's text.
                   if ((line.starts_with("NPM1 P ") || line.starts_with("NPM1 D "))
                       && line.size() < s.rejected.size()
@@ -264,16 +333,36 @@ inline DWORD WINAPI Work(void* parameter) {
                   s.failed = true;
                   s.reading.metrics = {.state = SourceState::FAILED, .status_code = ERROR_INVALID_DATA};
                   break;
+                } else if (line.starts_with("NPM1 HELLO ")) {
+                  s.hello_at=now;
                 }
                 from = nl + 1;
               }
               s.line.erase(0, from);
               if (s.line.size() > 4096) {
-                s.failed = true;
-                s.reading.metrics = {.state = SourceState::FAILED, .status_code = ERROR_INVALID_DATA};
+                if (s.line.starts_with("NPM1 H ") || s.line.starts_with("NPM1 HC ")) {
+                  s.power.TransportFailed();
+                  s.discard_power_line=true;
+                  s.line.clear();
+                } else {
+                  s.failed = true;
+                  s.reading.metrics = {.state = SourceState::FAILED, .status_code = ERROR_INVALID_DATA};
+                }
               }
             }
           }
+        }
+        if (!s.failed && s.power_protocol && s.power_sent_revision!=demand.revision
+            && (demand.enabled || s.power_sent_revision)) {
+          const auto command=hardware::RequestLine(demand);
+          DWORD sent=0;
+          if (!WriteFile(s.input.value,command.data(),static_cast<DWORD>(command.size()),&sent,nullptr)
+              || sent!=static_cast<DWORD>(command.size())) {
+            s.power.TransportFailed();
+          }
+          s.power_sent_revision=demand.revision;
+        } else if (!s.power_protocol && s.hello_at && now-s.hello_at>=500) {
+          s.power.ProtocolUnavailable();
         }
         if (s.failed && s.child.value) s.Close();
 
@@ -283,6 +372,14 @@ inline DWORD WINAPI Work(void* parameter) {
           QueryPerformanceCounter(&qpc);
           if (!s.failed) {
             s.reading.metrics = s.metrics.Snapshot(qpc.QuadPart, target.detailed, !target.carrier.output_pid);
+            s.reading.board_power=s.power.Read(static_cast<uint64_t>(qpc.QuadPart),
+                static_cast<uint64_t>(qpc_frequency.QuadPart));
+            if (target.board_power && !target.adapter_luid) {
+              s.reading.board_power={.revision=power_revision,.state=hardware::State::ADAPTER_UNKNOWN};
+            }
+          } else {
+            s.reading.board_power={.revision=power_revision,.luid=target.adapter_luid,
+                .state=target.board_power?hardware::State::FAILED:hardware::State::INACTIVE};
           }
           AcquireSRWLockExclusive(&state.lock);
           if (state.sequence == sequence && state.target == target && state.target_begin_qpc == target_begin_qpc) {
@@ -316,6 +413,7 @@ inline void Stop(bool unload = false) {
   AcquireSRWLockExclusive(&internal::state.lock);
   ++internal::state.sequence;
   ++internal::state.target_revision;
+  ++internal::state.power_revision;
   internal::state.target = {};
   internal::state.reading = {};
   if (unload) internal::state.addon = nullptr;
@@ -340,25 +438,37 @@ inline Reading Observe(const Target& target) {
   // A busy publish must not flicker the HUD or expose a different target's last sample.
   thread_local Target previous_target;
   thread_local Reading previous;
-  thread_local uint64_t read_at = 0, read_revision = 0;
+  thread_local uint64_t read_at = 0, read_revision = 0, read_power_revision=0;
   if (target.hwnd == 0 || (target.carrier.output_pid
       && (!target.carrier.display_epoch || target.carrier.output_window != target.hwnd))) return {};
   if (!TryAcquireSRWLockExclusive(&state.lock)) {
-    return target == previous_target && read_revision == state.target_revision.load(std::memory_order_relaxed)
-        && GetTickCount64() - read_at <= 200 ? previous : Reading{};
+    if (!target.SameFrameTarget(previous_target) || read_revision!=state.target_revision.load(std::memory_order_relaxed)
+        || GetTickCount64()-read_at>200) return {};
+    auto reading=previous;
+    if (!target.SamePowerTarget(previous_target) || read_power_revision!=state.power_revision.load(std::memory_order_relaxed)) {
+      reading.board_power={};
+    }
+    return reading;
   }
   const bool start = state.addon != nullptr && !state.running;
-  if (state.target != target || GetTickCount64() - state.heartbeat >= internal::LEASE_MS) {
+  const bool frame_changed=!state.target.SameFrameTarget(target)
+      || GetTickCount64()-state.heartbeat>=internal::LEASE_MS;
+  if (frame_changed) {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     ++state.target_revision;
     state.target_begin_qpc = static_cast<uint64_t>(now.QuadPart);
     state.reading = {};
   }
+  if (frame_changed || !state.target.SamePowerTarget(target)) {
+    ++state.power_revision;
+    state.reading.board_power={};
+  }
   state.heartbeat = GetTickCount64();
   state.target = target;
   read_at = state.heartbeat;
   read_revision = state.target_revision.load(std::memory_order_relaxed);
+  read_power_revision=state.power_revision.load(std::memory_order_relaxed);
   previous_target = target;
   previous = state.reading;
   const Reading reading = previous;

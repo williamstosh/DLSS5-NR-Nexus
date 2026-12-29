@@ -1,0 +1,89 @@
+{
+  "files": [
+    {
+      "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/ADLX/58f816d5e2d362cdd8ab6962bda0d16d0705d79f/SDK/Include/ADLX.h",
+      "bytes": 17156,
+      "path": "vendor/adlx/ADLX.h",
+      "commit": "58f816d5e2d362cdd8ab6962bda0d16d0705d79f",
+      "sha256": "A7FD218B772F7955D5E88FBB14CEAE5F3A281BE5BDC7BDB6AE0372FC36DBBD36"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/ADLX/58f816d5e2d362cdd8ab6962bda0d16d0705d79f/SDK/Include/ADLXDefines.h",
+      "bytes": 61167,
+      "path": "vendor/adlx/ADLXDefines.h",
+      "commit": "58f816d5e2d362cdd8ab6962bda0d16d0705d79f",
+      "sha256": "CEDDBBF3B1A2FE92C1614CC1FCEF4D37A2D9D02668BFCEF07F3596DDE8E3B17F"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/ADLX/58f816d5e2d362cdd8ab6962bda0d16d0705d79f/SDK/Include/ADLXStructures.h",
+      "bytes": 8877,
+      "path": "vendor/adlx/ADLXStructures.h",
+      "commit": "58f816d5e2d362cdd8ab6962bda0d16d0705d79f",
+      "sha256": "E19A1384ED226B9DA29848E625DD122FB3CF29BBC208DF62DD244947087EF63E"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/ADLX/58f816d5e2d362cdd8ab6962bda0d16d0705d79f/SDK/Include/ADLXVersion.h",
+      "bytes": 438,
+      "path": "vendor/adlx/ADLXVersion.h",
+      "commit": "58f816d5e2d362cdd8ab6962bda0d16d0705d79f",
+      "sha256": "7532D1DC988602F6593EE632855D23E3057A25DCE1DA1A11A038B1265BD8BDD4"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/ADLX/58f816d5e2d362cdd8ab6962bda0d16d0705d79f/SDK/Include/ICollections.h",
+      "bytes": 10922,
+      "path": "vendor/adlx/ICollections.h",
+      "commit": "58f816d5e2d362cdd8ab6962bda0d16d0705d79f",
+      "sha256": "2F38E038A12B000955D47345CBF33F5155EEF874E7BDFE7431A1408080CDE1F9"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/ADLX/58f816d5e2d362cdd8ab6962bda0d16d0705d79f/SDK/Include/IPerformanceMonitoring.h",
+      "bytes": 132976,
+      "path": "vendor/adlx/IPerformanceMonitoring.h",
+      "commit": "58f816d5e2d362cdd8ab6962bda0d16d0705d79f",
+      "sha256": "250E86AB3BD655FEE20C79166C160D59846E319F5A72B6C52BF012D26086053D"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/ADLX/58f816d5e2d362cdd8ab6962bda0d16d0705d79f/SDK/Include/ISystem.h",
+      "bytes": 80987,
+      "path": "vendor/adlx/ISystem.h",
+      "commit": "58f816d5e2d362cdd8ab6962bda0d16d0705d79f",
+      "sha256": "7FE4D9874B2F0A2C4852B4516D49EF1F2006C0B814B22EE6D2D986AE13C2FBD0"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/ADLX/58f816d5e2d362cdd8ab6962bda0d16d0705d79f/LICENSE",
+      "bytes": 1097,
+      "path": "vendor/adlx/LICENSE",
+      "commit": "58f816d5e2d362cdd8ab6962bda0d16d0705d79f",
+      "sha256": "ECB0A0E7F7DFA3979EF329936010C04E62036F576D4B12485BE53CC4B0026352"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/intel/drivers.gpu.control-library/1db55c364b15649427a71a05d950ab9c1eaf9a07/include/igcl_api.h",
+      "bytes": 508441,
+      "path": "vendor/igcl/igcl_api.h",
+      "commit": "1db55c364b15649427a71a05d950ab9c1eaf9a07",
+      "sha256": "8A60349AC2C5CBBC24DCFD68529881C07BFF4CCC28327A4EA4221E807AF37C26"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/intel/drivers.gpu.control-library/1db55c364b15649427a71a05d950ab9c1eaf9a07/LICENSE",
+      "bytes": 4676,
+      "path": "vendor/igcl/LICENSE",
+      "commit": "1db55c364b15649427a71a05d950ab9c1eaf9a07",
+      "sha256": "9F639077F02F8F38546B76CBE44B678142F51045FFB11318E4252D07E247B079"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GameTechDev/PresentMon/95d0312ab564d89f4b98278a3501ba347259f6cb/LICENSE.txt",
+      "bytes": 1067,
+      "path": "vendor/nvml/LICENSE",
+      "commit": "95d0312ab564d89f4b98278a3501ba347259f6cb",
+      "sha256": "4C949341B1893C8C6AD82F7FB4EEDF622CD1FD9C22A9AF8F19B2DAC19D1947B6"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GameTechDev/PresentMon/95d0312ab564d89f4b98278a3501ba347259f6cb/IntelPresentMon/ControlLib/nvml/nvml.h",
+      "bytes": 3535,
+      "path": "vendor/nvml/nvml.h",
+      "commit": "95d0312ab564d89f4b98278a3501ba347259f6cb",
+      "sha256": "78A44272824F004B01B690018EACF95478505176EA67D5461227B32614486530"
+    }
+  ],
+  "schema": 1
+}
