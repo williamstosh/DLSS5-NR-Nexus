@@ -197,8 +197,16 @@ inline void DrawClosePrompt() {
   auto& session=Session();
   if(!session.open||!session.close_requested)return;
   if(!ImGui::IsPopupOpen("###monitor_close"))ImGui::OpenPopup("###monitor_close");
+  const auto display=ImGui::GetIO().DisplaySize;
+  const auto& style=ImGui::GetStyle();
+  float content_width=ImGui::GetFontSize()*18.f;
+  for(const char* label:{"Unsaved layout changes","Save and close","Discard changes","Keep editing"})
+    content_width=(std::max)(content_width,ImGui::CalcTextSize(ui::Tr(label)).x+style.FramePadding.x*2.f);
+  // Wrapped actions cannot give auto-fit an initial natural width.
+  const float width=(std::max)(1.f,(std::min)(content_width+style.WindowPadding.x*2.f,display.x*.94f));
+  ImGui::SetNextWindowSizeConstraints(ImVec2(width,0.f),ImVec2(width,display.y*.9f));
   if(ImGui::BeginPopupModal((std::string(ui::Tr("Unsaved layout changes"))+"###monitor_close").c_str(),nullptr,
-        ImGuiWindowFlags_AlwaysAutoResize)){
+        ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoSavedSettings)){
     ImGui::TextWrapped("%s",ui::Tr("Unsaved layout changes"));
     ImGui::BeginDisabled(session.saving);
     if(ui::ActionButton(ui::Tr("Save and close"),"monitor_save_close")){

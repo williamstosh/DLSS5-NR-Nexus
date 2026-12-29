@@ -7138,7 +7138,23 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   runtime::monitor_layout_runtime::FindLayout(session.selected_id) != nullptr &&
                   std::filesystem::is_regular_file(runtime::InterfaceRecordPath(L"monitor-layouts.json")),
               "actual Save as action persists the selected named layout in the isolated profile");
-        interaction = "production card drag/resize, host X/Y/D-pad/A/B, label edit/hide/reset and named save through the real local layout worker";
+        edit_text("##monitor_layout_name", "Unsaved fixture change");
+        click(find("monitor_layout_done"));
+        check(session.close_requested,"dirty layout close opens the actual confirmation");
+        const auto save_close=find("monitor_save_close");
+        const auto discard=find("monitor_discard");
+        const auto keep=find("monitor_keep");
+        check(save_close.window==discard.window && discard.window==keep.window &&
+                  save_close.window->InnerRect.GetWidth()>=scenario.font*8.f &&
+                  save_close.rect.GetWidth()>=scenario.font*4.f &&
+                  keep.rect.Max.y<=keep.window->InnerRect.Max.y+1.f,
+              "actual close modal has a natural usable width and all three visible actions");
+        click(keep);
+        check(session.open&&!session.close_requested,"Keep editing preserves the dirty draft");
+        click(find("monitor_layout_done"));
+        click(find("monitor_discard"));
+        check(!session.open&&!session.close_requested,"Discard closes the draft without saving");
+        interaction = "production card drag/resize, host X/Y/D-pad/A/B, named save and usable dirty-close confirmation";
       } else {
       click(find("monitor_layout_position_preview"));
       const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
