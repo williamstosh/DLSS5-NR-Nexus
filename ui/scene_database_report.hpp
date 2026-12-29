@@ -269,7 +269,8 @@ inline bool Capture(reshade::api::effect_runtime* runtime, const db::View& view,
       default: break;
     }
   }
-  const auto fg = ReadFrameGenerationMenuWindow(runtime, output, now);
+  // Consume the existing owner receipt; do not run the menu-only rate query while playing.
+  const auto fg = ReadFrameGenerationWindow(runtime, output, now);
   if (fg.actual.generated_displayed) {
     input.results[2].status = Status::PASSED;
   } else if (fg.actual.generated_submitted) {
@@ -309,8 +310,26 @@ inline bool Capture(reshade::api::effect_runtime* runtime, const db::View& view,
     const auto actual = verified ? Json(true) : observed.status == Status::OFF ? Json(false) : Json(nullptr);
     add(i == 2 ? "display" : "execution", i == 2 && observed.status == Status::PARTIAL ? "submitted"
         : submission::STATUS_NAMES.at(static_cast<size_t>(observed.status)), actual, nullptr);
-    if (!observed.motion.empty()) add("motion", "consumed", true, observed.motion);
-    if (!observed.depth.empty()) add("depth", "consumed", true, observed.depth);
+    const auto field = [&](const char* name, const char* state, Json actual_value, Json source) {
+      // A feature toggle is not proof that its SDK requested this specific optional input.
+      captured->evidence.push_back({{"consumer", submission::READERS[i]}, {"field", name},
+          {"requested", nullptr}, {"actual", std::move(actual_value)}, {"source", std::move(source)}, {"status", state}});
+    };
+    for (const auto& [name, source] : {std::pair{"motion", &observed.motion}, std::pair{"depth", &observed.depth}}) {
+      if (!source->empty()) field(name, "consumed", true, *source);
+      else field(name, "unknown", nullptr, nullptr);
+    }
+    const auto* used = i == 2 ? SceneReaderReceipt(scene, scene_feed::Consumer::FG, now) : nullptr;
+    const auto* receipt = used && fg.intel ? &fg.intel->submission : nullptr;
+    const bool same_frame = receipt && receipt->source_epoch == scene.frame.source.generation
+        && receipt->source_sequence == used->sequence && receipt->GeneratedOutputWasQueued();
+    const bool constants = same_frame && receipt->constants_result == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    const bool hudless = same_frame && receipt->tag_results[XEFG_SWAPCHAIN_RES_HUDLESS_COLOR] == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    for (const char* name : {"jitter", "camera", "hudless"}) {
+      const bool supplied = std::string_view(name) == "hudless" ? hudless : constants;
+      field(name, supplied ? "tagged_for_generated_frame" : "unknown", nullptr,
+            supplied ? Json("xefg-sdk-input") : Json(nullptr));
+    }
   }
   return diagnostic.output.selected;
 }
