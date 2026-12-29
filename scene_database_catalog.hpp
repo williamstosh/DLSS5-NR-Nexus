@@ -117,6 +117,16 @@ inline bool SharedDxbc(const Json& match) {
       && std::find(names.begin(), names.end(), "dx12") != names.end();
 }
 
+// The DX11 Bridge uses the native temporal graph, motion audit and VS
+// observer before transport. Carrier sees different resources and layouts.
+inline bool SharedDx11Layout(const Locator& key) noexcept {
+  if (key.api != Api::DX11 || key.route != Route::NATIVE) return false;
+  if (key.method == "motion.decode") return key.field == Field::MOTION;
+  if (key.method == "camera.vs") return key.field == Field::CAMERA;
+  return key.method == "dx11.temporal"
+      && (key.field == Field::PASS || key.field == Field::HISTORY || key.field == Field::MOTION || key.field == Field::DEPTH);
+}
+
 inline bool Usable(const Recipe& recipe) noexcept {
   const auto* end = static_cast<const char*>(std::memchr(recipe.value, 0, sizeof(recipe.value)));
   return recipe.count <= recipe.words.size() && end && end != recipe.value
@@ -341,15 +351,17 @@ class Catalog {
       auto& destination = by_name && engine.empty() ? by_engine_[target] : entries;
       for (const auto& row : rule.at("fields")) {
         auto key = ReadKey(rule, row);
-        if (shader || family) {
-          if (shader && !key.method.starts_with("shader.")) continue;
-          if (family && key.method != "motion.decode") continue;
-          if (route != Route::PROCESS && route != key.route) {
-            if (!match.contains("routes")) continue;
+        if (shader && !key.method.starts_with("shader.")) continue;
+        if (family && key.method != "motion.decode") continue;
+        const bool bridge_layout = route == Route::BRIDGE && !match.contains("scope") && SharedDx11Layout(key);
+        if ((shader || family || bridge_layout) && route != Route::PROCESS && route != key.route) {
+          if (match.contains("routes")) {
             const auto& routes = match.at("routes");
             if (std::find(routes.begin(), routes.end(), ROUTE_NAMES[static_cast<size_t>(route)]) == routes.end()) continue;
-            key.route = route;
+          } else if (!bridge_layout) {
+            continue;
           }
+          key.route = route;
         }
         const auto recipe = ReadRecipe(row);
         if (!key.Valid() || !Usable(recipe)) continue;

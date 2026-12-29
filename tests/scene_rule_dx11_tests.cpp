@@ -4,12 +4,15 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
 
+#include "../scene_database_catalog.hpp"
 #include "../temporal/scene_constants_dx11.hpp"
 #include "../temporal/scene_graph_dx11.hpp"
 #include "../temporal/scene_ue4_dx11.hpp"
@@ -37,6 +40,7 @@ struct Probe {
   };
   std::array<Counts, static_cast<size_t>(db::Field::COLOR) + 1> counts{};
   bool bad = false;
+  db::catalog::Catalog* bridge = nullptr;
 
   Counts& operator[](db::Field field) { return counts[static_cast<unsigned>(field)]; }
 };
@@ -61,6 +65,11 @@ void __stdcall Exchange(uint32_t bytes, const db::Key* key, db::Evidence event, 
     return;
   }
   ++tally.lookups;
+  if (probe.bridge) {
+    if (key->route != db::Route::PROCESS) probe.bad = true;
+    *answer = probe.bridge->Find({key->api, db::Route::BRIDGE, key->field, key->format, key->layout, key->method});
+    return;
+  }
   if (std::string_view(key->method) == "dx11.unity.camera" && key->format == DXGI_FORMAT_R16G16_UNORM) return;
   if (std::string_view(key->method) == "dx11.temporal") {
     if (key->layout == BRIDGE_CRC) {
@@ -201,7 +210,7 @@ void Replay(Probe test, bool demand = true, ID3D11DeviceContext* context = nullp
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (demand && test.state == db::State::CONFIRMED && test.motion == 3) {
       Check(result.motion_rule.direct && result.motion_rule.layout == (test.upstream ? STRAY_FNV : STRAY_CRC)
-                && result.motion_rule.source == (test.upstream ? db::Source::SHARED : db::Source::LOCAL)
+                && result.motion_rule.source == (test.upstream || test.bridge ? db::Source::SHARED : db::Source::LOCAL)
                 && result.motion_rule.method == db::RuleUse::Method::TEMPORAL,
             "actual displayed Stray lookup");
     } else if (n == 4) {
@@ -234,6 +243,49 @@ void Replay(Probe test, bool demand = true, ID3D11DeviceContext* context = nullp
     Check(counts.conflicts == unsigned(wrong && valid && test.state == db::State::CONFIRMED),
           "only a proven, different binding contradicts a rule");
   }
+}
+
+void BridgeLayouts() {
+  using enum db::Route;
+  using enum db::Field;
+  const auto root = std::filesystem::path(__FILE__).parent_path().parent_path();
+  std::ifstream file(root / "database/scene-feed.json");
+  Check(file.good(), "offline catalog");
+  const auto data = db::catalog::Json::parse(file);
+  db::catalog::Catalog stray;
+  stray.Import(data, {"Stray-Win64-Shipping.exe"}, BRIDGE);
+  stray.Restore({});
+  Replay({.state = db::State::CONFIRMED, .bridge = &stray});
+  for (auto field : {PASS, HISTORY, MOTION, DEPTH}) {
+    const auto format = field == MOTION ? DXGI_FORMAT_R16G16B16A16_UNORM
+                      : field == DEPTH ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const db::catalog::Locator key{db::Api::DX11, BRIDGE, field, format, STRAY_CRC, "dx11.temporal"};
+    Check(stray.entries.at(key).active && stray.Find(key).Direct(), "bridge graph used the exact shared field");
+  }
+
+  const db::catalog::Application app{"TheForest.exe"};
+  db::catalog::Catalog forest;
+  forest.Import(data, app, BRIDGE);
+  const db::catalog::Locator camera{db::Api::DX11, BRIDGE, CAMERA, 0, 0xe263e8287f25ea26, "camera.vs"};
+  db::catalog::Locator motion{db::Api::DX11, BRIDGE, MOTION, DXGI_FORMAT_R16G16_FLOAT, 0x3d9e8eea2a948e84, "motion.decode"};
+  forest.Restore({});
+  Replay({.bridge = &forest});  // Unrelated layout must still discover the displayed pass.
+  probe = {};
+  const auto shared = forest.Find(motion);
+  Check(shared.Direct() && forest.Find(camera).Direct(), "bridge motion and VS layouts");
+  Check(forest.Record({motion, shared.recipe, db::Evidence::CONTRADICTION}, {"launch", "2026-12-29"})
+            && !forest.Find(motion).Known() && forest.Find(camera).Direct(), "bridge conflict stays on the actual reading");
+  db::catalog::Catalog native;
+  native.Import(data, app, NATIVE);
+  native.Restore({{motion, forest.entries.at(motion).learned}});
+  motion.route = NATIVE;
+  Check(native.Find(motion).Direct(), "bridge conflict cannot suppress the native layout");
+  db::catalog::Catalog carrier;
+  carrier.Import(data, app, CARRIER);
+  carrier.Restore({});
+  motion.route = CARRIER;
+  Check(!carrier.Find(motion).Known(), "source layout cannot identify a Carrier plane");
+  std::cout << "PASS MOCK DX11 Bridge shared layouts, local conflicts and Carrier isolation\n";
 }
 
 void Directed(ID3D11DeviceContext* context, bool compute, bool depth_only) {
@@ -839,6 +891,7 @@ int main() {
     Replay({.state = CONFIRMED, .motion = 7, .history = 2, .picture = 5});
     Replay({.state = CONFIRMED, .motion = UINT32_MAX});
     Replay({.state = CONFIRMED}, false);
+    BridgeLayouts();
     probe = {.state = CONFIRMED};
     discovery::Tracker tracker;
     for (uint64_t n = 1; n <= 15; ++n) {
