@@ -396,7 +396,8 @@ inline void PushPanelTheme(StyleScope& scope) {
       .Color(ImGuiCol_TableBorderLight, CurrentTheme().stroke)
       .Color(ImGuiCol_TableRowBg, tokens::Hex(0, 0.f))
       .Color(ImGuiCol_TableRowBgAlt, CurrentTheme().bg_card)
-      .Color(ImGuiCol_NavCursor, CurrentTheme().accent)
+      // Navigation is the next action; the theme accent remains the selected state.
+      .Color(ImGuiCol_NavCursor, CurrentTheme().text_primary)
       .Color(ImGuiCol_InputTextCursor, CurrentTheme().text_primary)
       .Color(ImGuiCol_PlotLines, CurrentTheme().connector)
       .Color(ImGuiCol_PlotLinesHovered, CurrentTheme().accent)
