@@ -2902,6 +2902,10 @@ class Frontend final : public IDXGISwapChain4 {
       changing_to_fullscreen.reset();
     }
     if (SUCCEEDED(result)) {
+      UINT receipt = 0, bytes = sizeof(receipt);
+      if (physical->GetPrivateData(SCENE_SR_VIRTUAL_FULLSCREEN_DXGI, &bytes, &receipt) == S_OK) {
+        physical->SetPrivateData(SCENE_SR_VIRTUAL_FULLSCREEN_DXGI, 0, nullptr);
+      }
       RefreshFullscreenMode(result);
       hdr_signal_pending = hdr != nullptr;
       ++generation;
@@ -2934,6 +2938,9 @@ class Frontend final : public IDXGISwapChain4 {
           const bool post = !IsIconic(window_handle)
               && scene_size_notice.Due(target.Width, target.Height, description.Width, description.Height,
                                        false, GetTickCount64());
+          fullscreen.RefreshRate = target.RefreshRate;
+          fullscreen.ScanlineOrdering = target.ScanlineOrdering;
+          fullscreen.Scaling = target.Scaling;
           lock.unlock();
           if (post && !PostMessageW(window_handle, WM_SIZE, SIZE_RESTORED, MAKELPARAM(target.Width, target.Height))) {
             return HRESULT_FROM_WIN32(GetLastError());
@@ -2998,7 +3005,17 @@ class Frontend final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput** value) override { return physical->GetContainingOutput(value); }
   HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* value) override { return physical->GetFrameStatistics(value); }
   HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* value) override { return physical->GetLastPresentCount(value); }
-  HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* value) override { return physical->GetFullscreenDesc(value); }
+  HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* value) override {
+    UINT receipt = 0, bytes = sizeof(receipt);
+    if (physical->GetPrivateData(SCENE_SR_VIRTUAL_FULLSCREEN_DXGI, &bytes, &receipt) == S_OK && receipt == 1) {
+      if (value == nullptr) return E_POINTER;
+      std::shared_lock lock(frame_mutex);
+      *value = fullscreen;
+      value->Windowed = FALSE;
+      return S_OK;
+    }
+    return physical->GetFullscreenDesc(value);
+  }
   HRESULT STDMETHODCALLTYPE GetHwnd(HWND* value) override { return physical->GetHwnd(value); }
   HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID iid, void** value) override { return physical->GetCoreWindow(iid, value); }
   BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() override { return physical->IsTemporaryMonoSupported(); }

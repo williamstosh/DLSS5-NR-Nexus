@@ -109,6 +109,14 @@ class Fullscreen {
     } else if (type == Type::d3d9 && read_d3d9) {
       if (const auto value = read_d3d9(chain)) exclusive = value;
     }
+    if (state.scene_sr_fullscreen) {
+      auto* native = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(chain->get_native()));
+      uint32_t accepted = 0;
+      UINT bytes = sizeof(accepted);
+      if (native && native->GetPrivateData(temporal_backend::SCENE_SR_VIRTUAL_FULLSCREEN_DXGI, &bytes, &accepted) == S_OK) {
+        exclusive = accepted != 0;
+      }
+    }
     std::snprintf(message, sizeof(message),
                   "NR-BRIDGE source_hwnd=%llu NRFullscreenMode=%u native_windowed=%s virtual_exclusive=%s hr=%08lx",
                   static_cast<uint64_t>(reinterpret_cast<uintptr_t>(window)),
@@ -215,21 +223,36 @@ class Fullscreen {
     }
     if (!SourcePresentation::Dxgi(type) || !SourcePresentation::SourceWindow(static_cast<HWND>(chain->get_hwnd()))) return false;
     revision_.fetch_add(1, std::memory_order_release);
+    IDXGISwapChain* scene_frontend = nullptr;
     if (type == Type::d3d11) {
       auto* native = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(chain->get_native()));
       uint32_t marker = 0;
       UINT bytes = sizeof(marker);
       if (native && SUCCEEDED(native->GetPrivateData(temporal_backend::SCENE_SR_FRONTEND_DXGI, &bytes, &marker))
           && marker == 1) {
+        scene_frontend = native;
         const uint32_t original_fullscreen = exclusive;
         native->SetPrivateData(temporal_backend::SCENE_SR_OUTPUT_FULLSCREEN_DXGI, sizeof(original_fullscreen), &original_fullscreen);
       }
+    }
+    // The official host reports the consumed game's request through
+    // GetFullscreenState and GetDesc. Its GetFullscreenDesc forwards directly
+    // to our independent physical frontend, which needs the same receipt.
+    // Keep the physical observation separate from that virtual description.
+    bool scene_virtual = false;
+    if (scene_frontend) {
+      const auto actual = SourcePresentation::Observe(type, chain->get_native());
+      scene_virtual = exclusive && actual.result == S_OK && actual.windowed;
+      const uint32_t virtual_fullscreen = scene_virtual;
+      scene_frontend->SetPrivateData(temporal_backend::SCENE_SR_VIRTUAL_FULLSCREEN_DXGI,
+                                     sizeof(virtual_fullscreen), &virtual_fullscreen);
     }
     // ReShade also emits notifications on initialization. Only a matching
     // live dispatch can mark a request and verify the native state change.
     if (!exclusive) return false;
     if (mark_ && mark_(chain)) return true;
     if (official_ && official_dxgi::Set(chain, exclusive)) return true;
+    if (scene_virtual) return true;
     return SourcePresentation{.windowed = true}.KeepWindowed(type, true, SourcePresentation::Observe(type, chain->get_native()));
   }
 
