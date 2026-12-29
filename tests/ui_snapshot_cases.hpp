@@ -897,6 +897,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::issue_report::step = report_ui::Step::kCompatibility;
         auto& editor = report_ui::editor;
         editor = {};
+        editor.manual = true; // The retained v1 editor has its own published preview.
         auto& input = editor.report;
         input.id = "community-2026-01-02-sample";
         input.date = "2026-01-02";
@@ -2614,6 +2615,42 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             }};
         report_db::view_provider = &provider;
       }
+      // Drive the real report editor with an isolated user store. Only the HTTP
+      // receiver is replaced; storage, batching and acknowledgement stay real.
+      static std::filesystem::path contribution_test_root;
+      static unsigned contribution_posts = 0;
+      namespace delivery = report_ui::community;
+      contribution_test_root = profile_fixture_root / L"community-cases" / delivery::RandomId();
+      contribution_posts = 0;
+      const auto previous_root = report_ui::contribution_root;
+      const auto previous_send = report_ui::private_send;
+      report_ui::contribution_root = +[] { return contribution_test_root; };
+      report_ui::private_send = +[](std::string_view wire) {
+        const auto payload = Json::parse(wire);
+        ++contribution_posts;
+        Json records = Json::array();
+        for (const auto& record : payload.at("records")) records.push_back({
+            {"record_id", record.at("record_id")}, {"digest", record.at("digest")}, {"status", "accepted"}});
+        const Json receipt{{"intake_schema", 1}, {"dataset", "scene-feed"}, {"batch_id", payload.at("batch_id")},
+            {"digest", payload.at("digest")}, {"receipt_id", delivery::RandomId()}, {"status", "received"}, {"records", records}};
+        return delivery::Response{.code = 202, .body = delivery::Canonical(receipt)};
+      };
+      if (known) {
+        for (const char* game : {"sample-game", "previous-game"}) {
+          report_ui::submission::Report sample;
+          sample.game_id = game;
+          sample.api = "dx11";
+          sample.route = "native";
+          sample.sr_requested = true;
+          sample.results[1] = {.status = report_ui::submission::Status::PASSED, .motion = "native", .depth = "discovered"};
+          const Json source{{"executable", std::string(game) + ".exe"}, {"source_api", "dx11"}};
+          const Json evidence = Json::array({{{"consumer", "sr"}, {"field", "motion"}, {"requested", true},
+              {"actual", true}, {"source", "native"}, {"status", "consumed"}}});
+          check(delivery::Persist(contribution_test_root, {{"report", report_ui::submission::ObservedReport(sample)},
+                    {"identity", source}, {"observations", evidence}, {"rules", Json::array()}}),
+                "real observation serializer persists the two synthetic game identities");
+        }
+      }
       frame(); frame();
       check(runtime::issue_report::step.load() == report_ui::Step::kClosed
                 && !runtime::issue_report::worker_active.load(),
@@ -2633,24 +2670,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && runtime::issue_report::step.load() == report_ui::Step::kCompatibility
                   && !runtime::issue_report::worker_active.load() && !report_ui::editor.saved,
               "one actual Overview click opens the existing editable contribution flow without saving or submitting");
-        const auto contribution = find("community_preview");
-        const auto notes = find("##compatibility_notes");
-        check(contribution.rect.Min.y < notes.rect.Min.y && contribution.window->InnerClipRect.Contains(contribution.rect.GetCenter()),
-              "the actual contribution preview action is at the top and visible");
+        const auto contribution = find("community_send_all");
+        check(contribution.window->InnerClipRect.Contains(contribution.rect.GetCenter())
+                  && std::ranges::none_of(items, [](const auto& entry) {
+                       return entry.second.label.find("compatibility_game") != std::string::npos;
+                     }) && contribution_posts == 0,
+              "the default private contribution is a single explicit action without form fields");
         if (known) {
-          check(!contribution.disabled && report_ui::editor.identified_game_id == "sample-game"
-                    && report_ui::editor.game_name_zh == "示例游戏"
-                    && std::ranges::any_of(rendered_text, [](const auto& item) { return item.text == "示例游戏"; }),
-                "a known game gets its actual localized name and enabled contribution action");
-          check(std::ranges::none_of(items, [](const auto& entry) {
-            return entry.second.label.find("compatibility_game") != std::string::npos;
-          }), "a correctly identified game is not asked to enter its ID");
+          check(!contribution.disabled && report_ui::editor.inventory.games == 2 && report_ui::editor.inventory.records == 2,
+                "the currently selected game does not restrict historical results");
+          click(find("community_details")); frame(); frame();
+          check(std::ranges::any_of(rendered_text, [](const auto& entry) {
+                  return entry.text.find("previous-game") != std::string::npos; }), "expanded details show the previous game");
+          click(contribution);
+          const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+          while (runtime::issue_report::worker_active.load() && std::chrono::steady_clock::now() < until) { frame(); Sleep(1); }
+          frame(); frame();
+          check(!runtime::issue_report::worker_active.load() && contribution_posts == 1
+                && report_ui::editor.inventory.received == 2 && report_ui::editor.inventory.records == 0
+                && find("community_send_all").disabled, "one real click sends both games and verifies the matching receipt");
         } else {
-          const auto game = find("##compatibility_game");
-          check(game.id != 0 && contribution.disabled && game.window->InnerClipRect.Contains(game.rect.GetCenter()),
-                "the unknown game stays editable, with preview correctly disabled until a valid ID is provided");
+          check(contribution.disabled && report_ui::editor.inventory.records == 0, "no results means no upload");
         }
-        restore_floating_fixture = [previous] {
+        restore_floating_fixture = [previous, previous_root, previous_send] {
+          report_ui::contribution_root = previous_root;
+          report_ui::private_send = previous_send;
           runtime::issue_report::step = report_ui::Step::kClosed;
           report_ui::editor = {};
           runtime::ui_open_community_report = false;
@@ -2658,6 +2702,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         };
         interaction = "explicit Overview link opens the same compatibility editor; no upload or export";
       } else {
+        report_ui::contribution_root = previous_root;
+        report_ui::private_send = previous_send;
         interaction = "passive narrow community entry, no report collection before the explicit click";
       }
     }
