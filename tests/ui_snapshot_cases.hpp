@@ -6907,9 +6907,81 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         wait_layout();
         check(runtime::InterfaceRecordPath(L"monitor-layouts.json").wstring().starts_with(profile_fixture_root.wstring()),
               "layout storage is confined to the isolated fixture profile root");
-        click(find("card"));
+        const int old_rows=session.editor.draft.layout.rows;
+        edit_text("##monitor_rows",std::to_string(old_rows+1).c_str());
+        check(session.editor.draft.layout.rows==old_rows+1,"actual row editor expands the grid without discarding cards");
+        const auto card_item=find("card");
+        click(card_item);
         check(session.editor.selected != 0, "clicking the actual preview card selects its draft item");
         const auto card_id = session.editor.selected;
+        const auto before_rect=layout::Find(session.editor.draft.layout,card_id)->rect;
+        const auto before_move=layout::Encode(session.editor.draft.layout);
+        const int dx=before_rect.col+before_rect.width<session.editor.draft.layout.columns?1:-1;
+        const auto origin=items.at(card_item.id).rect.GetCenter();
+        io.AddMousePosEvent(origin.x,origin.y);frame();
+        io.AddMouseButtonEvent(0,true);frame();
+        io.AddMousePosEvent(origin.x+session.editor_grid.cell_width*dx,origin.y);frame();frame();
+        check(session.editor.mode==layout::EditMode::MOVE && session.editor.dragging &&
+                  session.editor.preview.has_value() && layout::Encode(session.editor.draft.layout)==before_move,
+              "actual pointer drag previews a valid grid swap without writing the draft before release");
+        io.AddMouseButtonEvent(0,false);settle();
+        check(layout::Find(session.editor.draft.layout,card_id)->rect.col==before_rect.col+dx &&
+                  session.editor.mode==layout::EditMode::NONE,"actual mouse release commits the moved card");
+
+        namespace pad=ui::controller;
+        const auto old_overlay=runtime::hud_overlay_open.load();
+        runtime::hud_overlay_open=true;
+        controller_fixture=pad::Sample{.connected=true};
+        const auto press=[&](uint32_t buttons) {
+          controller_fixture->buttons=buttons;frame();frame();
+          controller_fixture->buttons=0;frame();frame();
+        };
+        // The actual card receives mouse focus; the existing host controller
+        // consumes its next physical sample and uses the same editor.
+        click(items.at(card_item.id));
+        const auto committed_move=layout::Encode(session.editor.draft.layout);
+        press(XINPUT_GAMEPAD_Y);
+        check(session.editor.mode==layout::EditMode::MOVE,"actual Y starts card move via host controller dispatch");
+        press(dx>0?XINPUT_GAMEPAD_DPAD_LEFT:XINPUT_GAMEPAD_DPAD_RIGHT);
+        check(session.editor.preview.has_value() && layout::Encode(session.editor.draft.layout)==committed_move,
+              "actual host direction previews a move without committing");
+        press(pad::BackButton());
+        check(session.editor.mode==layout::EditMode::NONE && layout::Encode(session.editor.draft.layout)==committed_move,
+              "actual effective Back cancels only the card transaction");
+        press(XINPUT_GAMEPAD_X);
+        check(session.editor.mode==layout::EditMode::RESIZE,"actual X starts card resize via host controller dispatch");
+        const auto resize_before=layout::Find(session.editor.draft.layout,card_id)->rect;
+        press(XINPUT_GAMEPAD_DPAD_DOWN);
+        check(session.editor.preview.has_value(),"actual host D-pad creates a valid resize preview in the expanded grid");
+        press(pad::ConfirmButton());
+        check(session.editor.mode==layout::EditMode::NONE &&
+                  layout::Find(session.editor.draft.layout,card_id)->rect.height==resize_before.height+1,
+              "actual effective Confirm applies resized span");
+        controller_fixture->connected=false;frame();frame();
+        controller_fixture.reset();
+        runtime::hud_overlay_open=old_overlay;
+        click(items.at(card_item.id));
+        // Find the actual bottom-edge pointer target attached to this card,
+        // rather than calling the pure resize method directly.
+        const auto face=items.at(card_item.id);
+        const auto edge=std::ranges::find_if(items,[&](const auto& entry){
+          const auto& item=entry.second;
+          return item.window==face.window && item.label=="resize" &&
+              std::abs(item.rect.Min.x-face.rect.Min.x)<=1.f &&
+              std::abs(item.rect.Min.y-face.rect.Max.y)<=1.f &&
+              item.rect.GetWidth()>item.rect.GetHeight();
+        });
+        check(edge!=items.end(),"actual bottom resize handle is available");
+        const auto resize_origin=edge->second.rect.GetCenter();
+        const auto resized=layout::Find(session.editor.draft.layout,card_id)->rect;
+        io.AddMousePosEvent(resize_origin.x,resize_origin.y);frame();
+        io.AddMouseButtonEvent(0,true);frame();
+        io.AddMousePosEvent(resize_origin.x,resize_origin.y-session.editor_grid.cell_height);frame();frame();
+        check(session.editor.mode==layout::EditMode::RESIZE && session.editor.preview.has_value(),
+              "actual bottom-edge drag previews a smaller span");
+        io.AddMouseButtonEvent(0,false);settle();
+        check(layout::Find(session.editor.draft.layout,card_id)->rect.height==resized.height-1,
+              "actual pointer resize commits on release");
         edit_text("##monitor_card_name", "Fixture metric");
         check(layout::Find(session.editor.draft.layout, card_id)->display_name == std::optional<std::string>("Fixture metric"),
               "actual card label field updates only the draft");
@@ -6926,7 +6998,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   runtime::monitor_layout_runtime::FindLayout(session.selected_id) != nullptr &&
                   std::filesystem::is_regular_file(runtime::InterfaceRecordPath(L"monitor-layouts.json")),
               "actual Save as action persists the selected named layout in the isolated profile");
-        interaction = "production card selection, label edit/hide/reset and named save through actual local layout worker";
+        interaction = "production card drag/resize, host X/Y/D-pad/A/B, label edit/hide/reset and named save through the real local layout worker";
       } else {
       click(find("monitor_layout_position_preview"));
       const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
