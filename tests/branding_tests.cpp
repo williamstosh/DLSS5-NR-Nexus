@@ -782,7 +782,11 @@ int main() {
       }
       const bool model_identifier = std::string_view(english) == "A (Legacy)"
                                     || std::string_view(english) == "B (Small FP8)" || std::string_view(english) == "Multi-Pass";
-      if (matches != 1 || *translated == '\0' || (!model_identifier && std::string_view(translated) == english)) {
+      // Obsidian is the natural material name in German and Slovenian as
+      // well; an explicit, nonempty translation entry remains required.
+      const bool shared_theme_name = std::string_view(english) == "Obsidian"
+          && (std::string_view(kLanguages[language].code) == "de" || std::string_view(kLanguages[language].code) == "sl");
+      if (matches != 1 || *translated == '\0' || (!model_identifier && !shared_theme_name && std::string_view(translated) == english)) {
         std::fprintf(stderr, "Translation mismatch: language=%s matches=%d key=%s\n", kLanguages[language].code, matches, english);
         return 5;
       }
