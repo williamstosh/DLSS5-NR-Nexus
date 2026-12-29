@@ -2015,9 +2015,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && (content->ScrollMax.y <= scroll_before + 1.f || content->Scroll.y > scroll_before),
             "the right stick actually moves scrollable content without leaving its bounds");
       if (nav_context->NavWindow == content && content->Scroll.y > scroll_before) {
-        const auto active = nav_context->NavWindow->NavRectRel[nav_context->NavLayer];
-        check(active.Min.y + content->Pos.y >= content->InnerClipRect.Min.y - 1.f
-                  && active.Max.y + content->Pos.y <= content->InnerClipRect.Max.y + 1.f,
+        // NavRectRel is ImGui's private navigation scoring cache and can retain
+        // pre-scroll coordinates. The public item receipt matches the focus
+        // outline actually rendered in the current native child.
+        const auto active = items.find(nav_context->NavId);
+        check(active != items.end(), "right-stick scroll keeps a real focused control");
+        const auto& rect = active->second.rect;
+        if (rect.Min.y < content->InnerClipRect.Min.y - 1.f
+            || rect.Max.y > content->InnerClipRect.Max.y + 1.f) {
+          std::printf("scroll focused=%08x item=[%.1f,%.1f] clip=[%.1f,%.1f] scroll=%.1f\n",
+              nav_context->NavId, rect.Min.y, rect.Max.y,
+              content->InnerClipRect.Min.y, content->InnerClipRect.Max.y, content->Scroll.y);
+        }
+        check(rect.Min.y >= content->InnerClipRect.Min.y - 1.f
+                  && rect.Max.y <= content->InnerClipRect.Max.y + 1.f,
               "right-stick scrolling retains a visible actual focus target");
       }
       if (!embedded) {
@@ -2226,7 +2237,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       concept_background_fixture = true;
       panel_width = wide ? 1280.f : 450.f;
       panel_height = 760.f;
-      io.DisplaySize = ImVec2(1280.f, 800.f);
+      io.DisplaySize = ImVec2(wide ? 1280.f : 450.f, 800.f);
       if (wide) runtime::menu_host.resize_request = 3;
       profile::active = 1;  // visual fixture: show the selected slot without applying a game configuration
       frame(); frame(); frame();
