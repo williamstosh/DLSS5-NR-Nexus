@@ -65,6 +65,7 @@ inline void DestroyLayout(api::device* host, api::pipeline_layout layout) {
 struct Shader {
   ::scene_feed::shader_threads::Group threads;
   bool reflected = false;
+  bool graphics_writes = false;
   uint32_t count = 0;
   std::array<bind::ShaderRegisters, 64> ranges;
 };
@@ -82,8 +83,27 @@ inline void InitPipeline(api::device* host, api::pipeline_layout, uint32_t count
     if (part.type == api::pipeline_subobject_type::compute_shader) {
       shader.threads = ::scene_feed::shader_threads::Read(code.code, code.code_size);
     }
-    shader.reflected = bind::ReadShader(code.code, code.code_size, shader.ranges.data(),
-                                        static_cast<uint32_t>(shader.ranges.size()), shader.count);
+    const bool graphics = part.type == api::pipeline_subobject_type::pixel_shader;
+    const auto reflect = [graphics](const api::shader_desc& stage, Shader* info) {
+      info->reflected = bind::ReadShader(stage.code, stage.code_size, info->ranges.data(),
+                                         static_cast<uint32_t>(info->ranges.size()), info->count);
+      info->graphics_writes = graphics && info->reflected
+          && std::ranges::any_of(std::span(info->ranges).first(info->count), [](const auto& range) {
+               return range.kind == bind::Register::eWrite;
+             });
+    };
+    reflect(code, &shader);
+    if (graphics && shader.reflected && !shader.graphics_writes) {
+      // Replaying the compositor also runs its vertex shader. Keep its UAV
+      // declarations out of the pixel reads used for scene discovery.
+      for (const auto& vertex : std::span(parts, count)) {
+        if (vertex.type != api::pipeline_subobject_type::vertex_shader || !vertex.count || !vertex.data) continue;
+        Shader vs{};
+        reflect(*static_cast<const api::shader_desc*>(vertex.data), &vs);
+        shader.graphics_writes = vs.graphics_writes;
+        break;
+      }
+    }
     auto* state = reinterpret_cast<ID3D12PipelineState*>(pipeline.handle);
     const auto size = offsetof(Shader, ranges) + shader.count * sizeof(bind::ShaderRegisters);
     state->SetPrivateData(kShader, static_cast<UINT>(size), &shader);

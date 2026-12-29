@@ -157,10 +157,7 @@ struct LastPass {
       pictures.Add({reinterpret_cast<uintptr_t>(image.resource), image.width, image.height, image.format});
     }
     // Replaying a draw with additional shader writes could change the game.
-    replay = shader.reflected && !pass.unknown_writes && !pass.write_count
-        && std::ranges::none_of(std::span(shader.ranges).first(shader.count), [](const auto& range) {
-             return range.kind == embedded_fsr2::bind::Register::eWrite;
-           });
+    replay = shader.reflected && !shader.graphics_writes && !pass.unknown_writes && !pass.write_count;
     return true;
   }
 
