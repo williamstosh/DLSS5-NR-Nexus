@@ -104,7 +104,7 @@ struct TaskResult {
   int64_t retry_after_utc = 0;
 };
 
-enum class TaskKind { CHECK, DOWNLOAD, CHOOSE_DIRECTORY, OPEN_DIRECTORY, OPEN_RELEASE };
+enum class TaskKind { CHECK, DOWNLOAD, CHOOSE_DIRECTORY, OPEN_DIRECTORY, OPEN_RELEASE, OPEN_HISTORY };
 
 class Service {
  public:
@@ -243,6 +243,8 @@ class Service {
       case TaskKind::OPEN_RELEASE:
         if (!snapshot.release) return false;
         break;
+      case TaskKind::OPEN_HISTORY:
+        break;
     }
 
     DWORD os_code = 0;
@@ -373,6 +375,23 @@ class Service {
                     if (result.error.code != Error::NONE) return result;
                     auto release = ParseRelease(body, service.origin_);
                     if (release) {
+                      // Highlights are optional display data, independently of the verified
+                      // download asset. An unavailable or invalid summary never fails the check.
+                      const auto local = ParseVersion(NR_NEXUS_VERSION);
+                      const auto newer = local && CompareVersions(*local, *ParseVersion(release->version)) == CheckState::UPDATE_AVAILABLE;
+                      if (newer && release->highlights_asset) {
+                        const auto& asset = *release->highlights_asset;
+                        const auto summary_deadline = (std::min)(deadline, TransferClock::now() + std::chrono::seconds(5));
+                        const auto summary = OpenResponse(service.origin_, asset.url, true, {}, service.stop_, summary_deadline);
+                        if (summary.error.code == Error::NONE && summary.status == 200) {
+                          std::string json;
+                          const auto error = ReadBody(summary, asset.size, Error::RESPONSE_TOO_LARGE, service.stop_, summary_deadline,
+                              [&](const char* data, DWORD bytes) -> Failure { json.append(data, bytes); return {}; });
+                          if (error.code == Error::NONE && json.size() == asset.size) {
+                            release->highlights = ParseHighlights(json, release->version);
+                          }
+                        }
+                      }
                       result.release = std::make_shared<const Release>(std::move(*release));
                       result.etag = response.Header(WINHTTP_QUERY_ETAG);
                       auto tag = std::wstring_view(result.etag);
@@ -573,12 +592,18 @@ class Service {
                 if (!dialogs::OpenFolder(task->directory, nullptr)) return {.error = {.code = Error::SHELL}};
                 return {};
               }
-              case TaskKind::OPEN_RELEASE: {
-                http::Url parts;
-                if (!TrustedUrl(task->release->html_url, service.origin_, UrlUse::RELEASE_PAGE, &parts)) {
-                  return {.error = {.code = Error::INVALID_URL}};
+              case TaskKind::OPEN_RELEASE:
+              case TaskKind::OPEN_HISTORY: {
+                std::wstring url;
+                if (task->kind == TaskKind::OPEN_RELEASE) {
+                  http::Url parts;
+                  if (!TrustedUrl(task->release->html_url, service.origin_, UrlUse::RELEASE_PAGE, &parts)) {
+                    return {.error = {.code = Error::INVALID_URL}};
+                  }
+                  url.assign(task->release->html_url.begin(), task->release->html_url.end());
+                } else {
+                  url = L"https://github.com/williamstosh/DLSS5-NR-Nexus/releases";
                 }
-                const std::wstring url(task->release->html_url.begin(), task->release->html_url.end());
                 dialogs::internal::Apartment apartment;
                 if (FAILED(apartment.status)) {
                   return {.error = {.code = Error::SHELL, .os_code = static_cast<uint32_t>(apartment.status)}};
@@ -663,6 +688,7 @@ inline bool StartDownload() { return internal::service.Start(internal::TaskKind:
 inline bool ChooseDirectory() { return internal::service.Start(internal::TaskKind::CHOOSE_DIRECTORY); }
 inline bool OpenDirectory(bool completed) { return internal::service.Start(internal::TaskKind::OPEN_DIRECTORY, UtcNow(), false, completed); }
 inline bool OpenRelease() { return internal::service.Start(internal::TaskKind::OPEN_RELEASE); }
+inline bool OpenHistory() { return internal::service.Start(internal::TaskKind::OPEN_HISTORY); }
 inline void OnHostUnload() { internal::service.OnHostUnload(); }
 inline void Shutdown() noexcept { internal::service.Shutdown(); }
 
