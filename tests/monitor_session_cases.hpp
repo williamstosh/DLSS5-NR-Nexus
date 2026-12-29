@@ -186,14 +186,16 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     sample.bases[8 % sample.bases.size()] = {8, 43, 1920, 1080};
     sample.bases[9 % sample.bases.size()] = {9, 44, 1920, 1080};
     const auto current = [&] { return r::DescribeSrOutput(sample, 44, stream.get(), nullptr); };
-    check(!current().in_game_write, "temporal activity alone cannot confirm an in-game replacement");
+    check(!current().in_game_write && current().feature_state != ui::MonitorFeatureState::ACTIVE,
+          "temporal activity alone cannot confirm an in-game replacement or green monitor state");
     sample.consumers[sr_index] = {8, 1, feed::Source::RECONSTRUCTED, feed::Source::DISCOVERED};
     check(r::SceneReaderReceipt(sample, feed::Consumer::SR, 44) == &sample.consumers[sr_index]
               && !r::SceneReaderReceipt(sample, feed::Consumer::SR, 44 + feed::MAX_AGE_NS)
               && !r::SceneReaderReceipt(sample, feed::Consumer::NR, 44),
           "settings and F11 keep reconstructed SR motion with discovered depth scoped to its active reader");
     sample.sr_size = {1280, 720, 1920, 1080};
-    check(current().in_game_write && std::string_view(current().path) == "In-game DLSS SR"
+    check(current().in_game_write && current().feature_state == ui::MonitorFeatureState::ACTIVE
+              && std::string_view(current().path) == "In-game DLSS SR"
               && current().FormatLine().find("1280x720 -> 1920x1080") != std::string::npos,
           "the current path uses the delayed conditional writer's own dimensions");
     sample.sr_size = {1920, 1080, 1920, 1080};
@@ -205,7 +207,8 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     sample.consumers[taa_index] = {9, 1};
     check(!r::SceneReaderReceipt(sample, feed::Consumer::SR, 44),
           "settings and F11 retire SR motion on a later game TAA delivery");
-    check(!current().in_game_write && std::string_view(current().path) == "Using game TAA",
+    check(!current().in_game_write && current().feature_state == ui::MonitorFeatureState::PENDING
+              && std::string_view(current().path) == "Using game TAA",
           "a newer game fallback supersedes SDK success");
     sample.rejected_input = {1280, 720, 1920, 1080};
     const auto mismatch = current();
@@ -223,19 +226,22 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     sample.plan.demand.sr_at_present = true;
     check(!current().size.Valid(), "a pending Present write cannot report a delivered size");
     stream->dlaa.accepted = true;
-    check(std::string_view(current().path) == "Present DLAA" && current().size.NativeSize(),
+    check(std::string_view(current().path) == "Present DLAA" && current().size.NativeSize()
+              && current().feature_state == ui::MonitorFeatureState::ACTIVE,
           "an accepted Present is distinct from replacement inside the game");
     stream->dlaa.accepted = false;
     stream->present_sr_activity.observation = {.owner = output_a, .configuration = configuration,
         .returned_ns = 42, .size = {960, 540, 1920, 1080}, .source = addon::sr::Source::FFX, .exact_output = true};
     stream->present_sr = r::PresentSrChoice::GAME_SR;
-    check(std::string_view(current().path) == "FSR -> DLSS SR" && current().size.render_width == 960,
+    check(std::string_view(current().path) == "FSR -> DLSS SR" && current().size.render_width == 960
+              && current().feature_state == ui::MonitorFeatureState::ACTIVE,
           "the confirmed replacement retains the actual source and input size");
     stream->present_sr_activity.observation.exact_output = false;
     check(!current().size.Valid(), "a duplicate veto cannot certify a specific output");
     stream->present_sr = r::PresentSrChoice::DLAA;
     stream->dlaa.accepted = true;
-    check(std::string_view(current().path) == "Present DLAA" && current().size.NativeSize(),
+    check(std::string_view(current().path) == "Present DLAA" && current().size.NativeSize()
+              && current().feature_state == ui::MonitorFeatureState::ACTIVE,
           "a diagnostic-only call must not mask the accepted Present edit");
     stream->dlaa.accepted = false;
 
@@ -1773,7 +1779,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       accepted.measured_ns = r::SteadyNowNs();
     }
     const auto& confirmed = r::RefreshMonitorSnapshot(true);
-    check(confirmed.summary.fg == "2x"
+    check(confirmed.summary.fg == "2x" && confirmed.monitor.fg_state == ui::MonitorFeatureState::ACTIVE
           && confirmed.summary.fg_tip.find(ui::Tr("Applied to this window")) == std::string::npos
           && confirmed.summary.fg_tip.find(std::string(ui::Tr("Physically accepted FPS")) + ": "
               + ui::Tr("Pending confirmation")) != std::string::npos
@@ -2180,7 +2186,8 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
             "a stale driver sample and a stale SDK delta expire together");
       publish_mfg(model, 1);
       const auto& base_only = r::RefreshMonitorSnapshot(true);
-      check(base_only.summary.fg == "1x" && base_only.summary.fg_tip.find(ui::Tr("Base frames only")) != std::string::npos
+      check(base_only.summary.fg == "1x" && base_only.monitor.fg_state == ui::MonitorFeatureState::PENDING
+                && base_only.summary.fg_tip.find(ui::Tr("Base frames only")) != std::string::npos
                 && base_only.monitor.output_rates.accepted_multiplier == 0.,
             "an SDK base-only group immediately withdraws the previous multiplier");
       publish_mfg(model, 2);

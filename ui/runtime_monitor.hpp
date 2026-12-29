@@ -23,6 +23,23 @@ namespace renodx::addons::dlss5::ui {
 
 enum class MonitorGpuState { UNAVAILABLE, CURRENT, STALE };
 
+enum class MonitorFeatureState { OFF, PENDING, ACTIVE, WARNING, FAILED };
+
+inline MonitorFeatureState NrMonitorFeature(const StatusCard& card) noexcept {
+  switch (card.id) {
+    case CardId::kOffByUser:
+    case CardId::kDisabledBySetting:
+    case CardId::kForeignNr: return MonitorFeatureState::OFF;
+    case CardId::kActive: return MonitorFeatureState::ACTIVE;
+    default: break;
+  }
+  // The existing card already separates confirmed NR problems from neutral
+  // waiting; the minimalist presentation does not impose another criterion.
+  if (card.tone == CardTone::kBad) return MonitorFeatureState::FAILED;
+  if (card.tone == CardTone::kWarn) return MonitorFeatureState::WARNING;
+  return MonitorFeatureState::PENDING;
+}
+
 struct MonitorPass {
   std::string requested_stage;
   std::string effective_stage;
@@ -111,7 +128,76 @@ struct MonitorInputs {
   std::string scene_summary;
   std::string hotkey;
   std::string mode_hotkey;
+  MonitorFeatureState sr_state = MonitorFeatureState::PENDING;
+  MonitorFeatureState fg_state = MonitorFeatureState::PENDING;
 };
+
+inline void DrawMonitorFeatureStatus(ImDrawList* draw, ImVec2 center, float size,
+                                     MonitorFeatureState state) {
+  const auto& theme = CurrentTheme();
+  const auto color = ToU32(state == MonitorFeatureState::ACTIVE ? theme.good
+      : state == MonitorFeatureState::FAILED ? theme.bad
+      : state == MonitorFeatureState::WARNING ? theme.warn
+      : state == MonitorFeatureState::OFF ? theme.idle : theme.text_secondary);
+  const float r = size * .43f;
+  const float thickness = (std::max)(1.f, size * .075f);
+  const auto at = [&](float x, float y) { return ImVec2(center.x + r*x, center.y + r*y); };
+  const auto line = [&](float x1,float y1,float x2,float y2) {
+    draw->AddLine(at(x1,y1), at(x2,y2), color, thickness);
+  };
+  if (state == MonitorFeatureState::WARNING) {
+    const ImVec2 points[]{at(0.f,-1.f), at(.98f,.85f), at(-.98f,.85f)};
+    draw->AddPolyline(points, 3, color, ImDrawFlags_Closed, thickness);
+    line(0.f,-.38f,0.f,.16f);
+    draw->AddCircleFilled(at(0.f,.49f),thickness*.60f,color,8);
+    return;
+  }
+  draw->AddCircle(center,r,color,20,thickness);
+  switch (state) {
+    case MonitorFeatureState::ACTIVE:
+      line(-.52f,.03f,-.16f,.39f);
+      line(-.16f,.39f,.56f,-.39f);
+      break;
+    case MonitorFeatureState::OFF: line(-.48f,0.f,.48f,0.f); break;
+    case MonitorFeatureState::FAILED:
+      line(-.43f,-.43f,.43f,.43f);
+      line(-.43f,.43f,.43f,-.43f);
+      break;
+    case MonitorFeatureState::PENDING: {
+      const ImVec2 points[]{at(-.39f,-.32f),at(-.24f,-.51f),at(.14f,-.55f),
+          at(.40f,-.34f),at(.36f,-.10f),at(.03f,.12f),at(.03f,.30f)};
+      draw->AddPolyline(points,7,color,ImDrawFlags_None,thickness);
+      draw->AddCircleFilled(at(.03f,.56f),thickness*.60f,color,8);
+      break;
+    }
+    case MonitorFeatureState::WARNING: break;
+  }
+}
+
+inline void DrawMinimalFeatureStates(const MonitorInputs& inputs) {
+  const char* labels[]{"NR","SR","FG"};
+  const MonitorFeatureState states[]{NrMonitorFeature(inputs.card),inputs.sr_state,inputs.fg_state};
+  const float font = ImGui::GetFontSize();
+  const float available = ImGui::GetContentRegionAvail().x;
+  float text_width = 0.f;
+  for (const auto* label : labels) text_width += ImGui::CalcTextSize(label).x;
+  const float icon_margin = font*.27f;
+  const float icon_size = (std::min)(font, (std::max)(font*.64f,
+      (available-text_width-3.f*icon_margin)/3.f));
+  const float gap = (std::min)(font*.95f, (std::max)(0.f,
+      (available-text_width-3.f*(icon_margin+icon_size))*.5f));
+  StyleScope muted;
+  muted.Color(ImGuiCol_Text,CurrentTheme().text_secondary);
+  for (size_t i = 0; i < std::size(labels); ++i) {
+    if (i) ImGui::SameLine(0.f,gap);
+    ImGui::TextUnformatted(labels[i]);
+    ImGui::SameLine(0.f,icon_margin);
+    const auto position = ImGui::GetCursorScreenPos();
+    DrawMonitorFeatureStatus(ImGui::GetWindowDrawList(),
+        ImVec2(position.x+icon_size*.5f,position.y+ImGui::GetTextLineHeight()*.5f),icon_size,states[i]);
+    ImGui::Dummy(ImVec2(icon_size,ImGui::GetTextLineHeight()));
+  }
+}
 
 // Physical screen coordinates with the UI scale used when they were saved.
 // The caller may copy this value to its existing settings persistence layer.
@@ -491,19 +577,23 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       ImGui::TableNextColumn();
       ImGui::TextWrapped("%s", value.empty() ? Tr("Pending confirmation") : value.c_str());
     };
-    ImGui::PushStyleColor(ImGuiCol_Text, ToneColor(inputs.card.tone));
-    const char* conclusion = (inputs.current_conclusion.empty() ? Tr(inputs.card.title) : inputs.current_conclusion.c_str());
-    if (inputs.current_conclusion.empty()) {
-      switch (inputs.card.id) {
-        case CardId::kOffByUser: conclusion = Tr("NR disabled"); break;
-        case CardId::kActive: conclusion = Tr(inputs.card.fg_submitted_frames.has_value()
-            ? "NR submitted before FG" : "NR running normally"); break;
-        case CardId::kStarting: conclusion = Tr(inputs.card.tone == CardTone::kWarn ? "Needs attention" : "Checking NR"); break;
-        default: break;
+    if (state->minimal) {
+      DrawMinimalFeatureStates(inputs);
+    } else {
+      ImGui::PushStyleColor(ImGuiCol_Text, ToneColor(inputs.card.tone));
+      const char* conclusion = (inputs.current_conclusion.empty() ? Tr(inputs.card.title) : inputs.current_conclusion.c_str());
+      if (inputs.current_conclusion.empty()) {
+        switch (inputs.card.id) {
+          case CardId::kOffByUser: conclusion = Tr("NR disabled"); break;
+          case CardId::kActive: conclusion = Tr(inputs.card.fg_submitted_frames.has_value()
+              ? "NR submitted before FG" : "NR running normally"); break;
+          case CardId::kStarting: conclusion = Tr(inputs.card.tone == CardTone::kWarn ? "Needs attention" : "Checking NR"); break;
+          default: break;
+        }
       }
+      ImGui::TextWrapped("%s", conclusion);
+      ImGui::PopStyleColor();
     }
-    ImGui::TextWrapped("%s", conclusion);
-    ImGui::PopStyleColor();
     const float font = ImGui::GetFontSize();
     DrawStatusMetrics(inputs.summary, ImGui::GetContentRegionAvail().x);
     const auto field = [](const char* label, const std::string& value) {

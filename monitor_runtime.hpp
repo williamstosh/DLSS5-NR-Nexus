@@ -530,6 +530,7 @@ inline void InvalidateMonitorDisplay(const std::optional<fg::xefg::StatusSnapsho
   }
   cached.execution = ui::Tr("Execution stage pending confirmation");
   cached.monitor = {.card = cached.card};
+  if (!sr::enabled.load(std::memory_order_relaxed)) cached.monitor.sr_state = ui::MonitorFeatureState::OFF;
   cached.summary = {};
   cached.summary.fg = "—";
   cached.complete = false;
@@ -1100,6 +1101,34 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     cached.streamline = streamline;
     cached.monitor.fg_pacing_owner = pacing_owner;
   };
+  // Use the same selected-output observations as the numeric heading.
+  // A valid dynamic base-only group is not a failure or a synthetic active group.
+  const auto fg_feature = [&](const std::optional<temporal_backend::WindowResult>& independent_fg) {
+    using State = ui::MonitorFeatureState;
+    using Result = temporal_backend::WindowResult;
+    if (displayed_multiplier && *displayed_multiplier > 1u) return State::ACTIVE;
+    if (carrier.output_pid) return State::PENDING;
+    const bool independent = output_rates.independent_attached;
+    const bool native_off = !independent && (output_rate.fg_off || output_rate.native_mode == 0u);
+    if (native_off || independent_fg == Result::DISABLED || (streamline && streamline->disabled)) {
+      return State::OFF;
+    }
+    if ((displayed_multiplier && *displayed_multiplier == 1u) || output_rates.xefg_base_only
+        || (streamline && streamline->delivered == 1u) || independent_fg == Result::MEDIA_BASE_ONLY) {
+      return State::PENDING;
+    }
+    if (output_rates.vfg_applied_multiplier.value_or(0u) > 1u
+        || output_rates.xefg_applied_multiplier.value_or(0u) > 1u
+        || (streamline && streamline->delivered > 1u
+            && (!streamline->submitted || streamline->submitted == streamline->delivered))
+        || (independent ? output_rates.accepted_multiplier : output_rate.observed_multiplier) > 1.) {
+      return State::ACTIVE;
+    }
+    if (independent_fg == Result::FAILED) return State::FAILED;
+    if (independent_fg == Result::INVALID_INPUT || independent_fg == Result::HDR_FORMAT_UNSUPPORTED
+        || independent_fg == Result::HOST_GUI_FAILED) return State::WARNING;
+    return confirmed_algorithm ? State::ACTIVE : State::PENDING;
+  };
   const auto summarize_fg = [&](ui::StatusSummaryFields* summary,
                                 const std::optional<temporal_backend::WindowResult>& independent_fg) {
     summary->fg = "—";
@@ -1201,6 +1230,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       summarize_fg(&cached.summary, std::nullopt);
       cached.monitor.summary.fg = cached.summary.fg;
       cached.monitor.summary.fg_tip = cached.summary.fg_tip;
+      cached.monitor.fg_state = fg_feature(std::nullopt);
     }
     return cached;
   }
@@ -1234,6 +1264,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       summarize_fg(&cached.summary, std::nullopt);
       cached.monitor.summary.fg = cached.summary.fg;
       cached.monitor.summary.fg_tip = cached.summary.fg_tip;
+      cached.monitor.fg_state = fg_feature(std::nullopt);
     }
     if (edit_reuse_changed) {
       cached.monitor.current_conclusion.clear();
@@ -1517,12 +1548,16 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   summary.resolution_tip = ui::Tr("No current completed sample");
   ui::MonitorInputs monitor{.card = card, .now_ns = now, .output_rates = output_rates, .fg_pacing_owner = pacing_owner};
   monitor.summary = summary;
+  monitor.fg_state = fg_feature(independent_fg);
+  if (!sr::enabled.load(std::memory_order_relaxed)) monitor.sr_state = ui::MonitorFeatureState::OFF;
   if (need_monitor && scene_output) {
     const auto scene = scene_feed::Read(scene_output);
     monitor.scene = SceneUsage(scene, now, &monitor.scene_summary);
     if (sr_requested && !bridge::IsCarrierProcess()) {
-      monitor.super_resolution = DescribeSrOutput(scene, now, vulkan_dlaa ? nullptr : SrOutputStream(scene_output),
-          vulkan_dlaa ? &*vulkan_dlaa : nullptr).FormatLine();
+      const auto sr_output = DescribeSrOutput(scene, now, vulkan_dlaa ? nullptr : SrOutputStream(scene_output),
+          vulkan_dlaa ? &*vulkan_dlaa : nullptr);
+      monitor.super_resolution = sr_output.FormatLine();
+      monitor.sr_state = sr_output.feature_state;
     }
   }
   if (sr_requested && bridge::IsCarrierProcess()) {
@@ -1531,9 +1566,15 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       monitor.super_resolution = ui::Tr("VSR uses this output.");
     } else if (const auto size = video::ConfirmedCarrierSize(present); size.Valid()) {
       monitor.super_resolution = SrOutputStatus{size.NativeSize() ? "Present DLAA" : "Present SR", nullptr, size}.FormatLine();
+      monitor.sr_state = ui::MonitorFeatureState::ACTIVE;
     } else {
       monitor.super_resolution = ui::Tr(present.state == sr::video::State::FAILED ? "DLSS SR could not process this frame."
                                                                                 : "Waiting for first valid frame");
+      if (present.state == sr::video::State::FAILED) {
+        monitor.sr_state = ui::MonitorFeatureState::FAILED;
+      } else if (present.state == sr::video::State::UNAVAILABLE || present.state == sr::video::State::UNSUPPORTED) {
+        monitor.sr_state = ui::MonitorFeatureState::WARNING;
+      }
     }
   }
   if (need_monitor) {

@@ -1360,8 +1360,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool synthetic_window = round_five_monitor || scene_summary_window || (scenario.action.starts_with("r3-")
         && scenario.action != "r3-hotkey" && scenario.action != "r3-fixed-scale" && scenario.action != "r3-custom-scale");
     if (synthetic_window) {
-      window_evidence.card = {.tone = ui::CardTone::kGood, .glyph = ui::CardGlyph::kCheck,
-                              .title = "Neural Rendering is on"};
+      window_evidence.card = {.id = ui::CardId::kActive, .tone = ui::CardTone::kGood,
+                              .glyph = ui::CardGlyph::kCheck, .title = "Neural Rendering is on"};
       window_evidence.current_conclusion = "Synthetic clean window";
       window_evidence.recent = {.available = true, .ready = true, .eligible = 120, .injected = 120,
                                 .last_sample_ns = 1'000'000'000LL};
@@ -1370,6 +1370,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if (round_five_monitor) {
         window_evidence.pass_count = scenario.monitor_passes;
         window_evidence.super_resolution = "Synthetic SR 67%";
+        // Controlled UI states for showing both the normal and mixed
+        // minimalist status icons; not a physical game receipt.
+        if (scenario.monitor_minimal) {
+          const bool mixed = scenario.id.ends_with("-zh");
+          window_evidence.sr_state = mixed ? ui::MonitorFeatureState::PENDING : ui::MonitorFeatureState::ACTIVE;
+          window_evidence.fg_state = mixed ? ui::MonitorFeatureState::WARNING : ui::MonitorFeatureState::ACTIVE;
+        }
       }
       runtime::hook_point = runtime::kHookRender;
       runtime::stack_passes = window_evidence.pass_count;
@@ -6331,7 +6338,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           return text.window == monitor && text.text.find("Synthetic SR 67%") != std::string::npos;
         });
         check(sr_visible == !scenario.monitor_minimal,
-              "actual SR status is hidden only in Minimal monitor mode");
+              "the detailed SR status is hidden only in Minimal monitor mode");
+        if (scenario.monitor_minimal) {
+          const auto status_text = [&](std::string_view name) {
+            return std::ranges::find_if(rendered_text,[&](const auto& text){
+              return text.window==monitor && text.text==name;
+            });
+          };
+          const auto nr=status_text("NR"),sr=status_text("SR"),fg=status_text("FG");
+          check(nr!=rendered_text.end()&&sr!=rendered_text.end()&&fg!=rendered_text.end(),
+                "minimal monitor renders all three short feature labels");
+          check(std::abs(nr->rect.Min.y-sr->rect.Min.y)<=2.f&&std::abs(nr->rect.Min.y-fg->rect.Min.y)<=2.f,
+                "the actual NR, SR and FG status labels occupy one row at real monitor widths and DPI");
+        }
         if (scenario.font_scale > 1.f && scenario.action != "r5-monitor-centered") {
           const auto value_visible = [&](std::string_view value) {
             return std::ranges::any_of(rendered_text, [&](const auto& text) {

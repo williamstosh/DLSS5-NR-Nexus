@@ -40300,6 +40300,7 @@ struct SrOutputStatus {
   uintptr_t device = 0;
   bool rr = false;
   bool last_call = false;
+  ui::MonitorFeatureState feature_state = ui::MonitorFeatureState::PENDING;
 
   std::string FormatLine() const {
     std::string line = path ? ui::Tr(path) : "";
@@ -40328,9 +40329,25 @@ inline const char* PresentSrReason(std::string_view reason, bool pending) {
   return "DLSS SR could not process this frame.";
 }
 
+// Project the explicit attempted result for the display only. Ordinary SR
+// preparation, valid game TAA and lack of a lower-resolution input are neutral.
+inline ui::MonitorFeatureState SrAttemptFeatureState(std::string_view reason,
+                                                     bool failed, bool unavailable) noexcept {
+  using State=ui::MonitorFeatureState;
+  if (reason.empty() || reason == "present_scale_unavailable" || reason == "current_guides_not_ready"
+      || reason == "vulkan_dlaa_upstream_sr") return State::PENDING;
+  if (failed) return State::FAILED;
+  if (unavailable) return State::WARNING;
+  return State::PENDING;
+}
+
 inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_t now, const PresentStream* stream,
                                         const vk::PresentDlaaReceipt* vulkan, NativeOutput12* native = nullptr) {
   using scene_feed::Consumer;
+  const auto accepted = [](SrOutputStatus receipt) {
+    receipt.feature_state = ui::MonitorFeatureState::ACTIVE;
+    return receipt;
+  };
   const auto recent = [&](int64_t time) {
     return time > 0 && now >= time && now - time <= scene_feed::MAX_AGE_NS;
   };
@@ -40348,7 +40365,7 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
       && scene.frame.output == stream->application_output && scene.epoch == stream->application_output.generation;
   if (same_output && stream->scene_sr_frontend && scene.plan.demand.sr_at_present
       && !upstream && recent_sr && scene.sr_size.Valid()) {
-    return {scene.sr_size.NativeSize() ? "Present DLAA" : "Present DLSS SR", nullptr, scene.sr_size, true};
+    return accepted({scene.sr_size.NativeSize() ? "Present DLAA" : "Present DLSS SR", nullptr, scene.sr_size, true});
   }
   if (same_output && !scene.plan.demand.sr_at_present) {
     // A delayed conditional writer is still reportable, unless the current
@@ -40360,7 +40377,7 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
       return {"Using game TAA", scene.rejected_input.Valid() ? "Actual size differs" : nullptr, scene.rejected_input};
     }
     if (recent_sr && scene.sr_size.Valid() && visible(Consumer::SR)) {
-      return {scene.sr_size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR", nullptr, scene.sr_size, true};
+      return accepted({scene.sr_size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR", nullptr, scene.sr_size, true});
     }
   }
   if (current) {
@@ -40379,20 +40396,21 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
       const auto& sample = last->observation;
       const char* label = sample.rr_generation ? "DLSS Ray Reconstruction"
           : !sample.size.Valid() ? "DLSS SR" : sample.size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR";
-      return {label, sample.size.Valid() ? nullptr : "Render size not reported", sample.size, false,
-              sample.sr_token, stream->application_output.device, sample.rr_generation != 0};
+      return accepted({label, sample.size.Valid() ? nullptr : "Render size not reported", sample.size, false,
+              sample.sr_token, stream->application_output.device, sample.rr_generation != 0});
     }
     if (observed && (game.exact_output || linked)) {
       const auto* label = game.original_sdk ? (game.source == sr::Source::XESS ? "XeSS" : "FSR")
           : game.source == sr::Source::FFX ? "FSR -> DLSS SR" : game.source == sr::Source::XESS ? "XeSS -> DLSS SR"
           : !game.size.Valid() ? "DLSS SR" : game.size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR";
-      return {game.rr_generation ? "DLSS Ray Reconstruction" : label,
+      return accepted({game.rr_generation ? "DLSS Ray Reconstruction" : label,
               game.size.Valid() ? nullptr : "Render size not reported", game.size, false,
-              game.original_sdk ? 0 : game.sr_token, stream->application_output.device, game.rr_generation != 0};
+              game.original_sdk ? 0 : game.sr_token, stream->application_output.device, game.rr_generation != 0});
     }
     if (!upstream && stream->present_sr == PresentSrChoice::DLAA && stream->dlaa.accepted
         && recent(stream->dlaa.accepted_ns) && (!last || stream->dlaa.accepted_ns >= last->observation.returned_ns)) {
-      return {"Present DLAA", nullptr, recent_sr && scene.plan.demand.sr_at_present ? scene.sr_size : scene_feed::SrSize{}};
+      return accepted({"Present DLAA", nullptr,
+          recent_sr && scene.plan.demand.sr_at_present ? scene.sr_size : scene_feed::SrSize{}});
     }
     // A generated presentation need not have a new source evaluation. Keep
     // the last linked base frame visible without making it the current owner.
@@ -40401,9 +40419,9 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
                           || (game.sr_token != 0 && game.sr_token == last->observation.sr_token)))) {
       if (native) *native = *last;
       const auto& sample = last->observation;
-      return {sample.rr_generation ? "Last Ray Reconstruction call" : "Last DLSS SR call",
+      return accepted({sample.rr_generation ? "Last Ray Reconstruction call" : "Last DLSS SR call",
               sample.size.Valid() ? nullptr : "Render size not reported", sample.size, false,
-              sample.sr_token, stream->application_output.device, sample.rr_generation != 0, true};
+              sample.sr_token, stream->application_output.device, sample.rr_generation != 0, true});
     }
     if (const auto* call = RecentNativeGameCall12(*stream, now)) {
       if (native) *native = *call;
@@ -40421,26 +40439,34 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
       const auto* label = vulkan->original_sdk ? (vulkan->source == sr::Source::XESS ? "XeSS" : "FSR")
           : vulkan->source == sr::Source::FFX ? "FSR -> DLSS SR" : vulkan->source == sr::Source::XESS ? "XeSS -> DLSS SR"
           : !vulkan->size.Valid() ? "Game upscaling" : vulkan->size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR";
-      return {label, vulkan->size.Valid() ? nullptr : "Render size not reported", vulkan->size, false,
-              vulkan->original_sdk ? 0 : vulkan->sr_token, scene.frame.output.device};
+      return accepted({label, vulkan->size.Valid() ? nullptr : "Render size not reported", vulkan->size, false,
+              vulkan->original_sdk ? 0 : vulkan->sr_token, scene.frame.output.device});
     }
     if (reason == "vulkan_dlaa_upstream_sr") return {"Game upscaling"};
     if (recent(vulkan->accepted_ns)) {
       const bool matching = recent_sr && scene.epoch == vulkan->source_epoch
           && scene.consumers[static_cast<size_t>(Consumer::SR)].sequence == vulkan->source_sequence;
-      return {"Present DLAA", nullptr, matching && scene.sr_size.Valid() ? scene.sr_size : vulkan->size};
+      return accepted({"Present DLAA", nullptr, matching && scene.sr_size.Valid() ? scene.sr_size : vulkan->size});
     }
   }
   if (sr::video::Requested()) return {"VSR uses this output."};
   if (!sr::AllowPresentDlaa()) return {"Present SR", "No lower-resolution input"};
   if (vulkan) {
-    return {"Present SR", PresentSrReason(vulkan->status.reason ? vulkan->status.reason : "",
-        vulkan->status.result == native_dlaa::ResultVk::BUSY || vulkan->status.result == native_dlaa::ResultVk::READY)};
+    const auto result = vulkan->status.result;
+    const std::string_view reason = vulkan->status.reason ? vulkan->status.reason : "";
+    return {.path = "Present SR",
+            .detail = PresentSrReason(reason, result == native_dlaa::ResultVk::BUSY || result == native_dlaa::ResultVk::READY),
+            .feature_state = SrAttemptFeatureState(reason, result == native_dlaa::ResultVk::FAILED,
+                result == native_dlaa::ResultVk::UNSUPPORTED || result == native_dlaa::ResultVk::INVALID_INPUT)};
   }
   if (stream && recent(stream->application_time_ns) && stream->present_sr != PresentSrChoice::OFF) {
     const auto& call = stream->dlaa.status;
-    return {"Present SR", PresentSrReason(call.reason ? call.reason : "",
-        call.result == native_dlaa::Result::BUSY || call.result == native_dlaa::Result::READY)};
+    const std::string_view reason = call.reason ? call.reason : "";
+    using Result = native_dlaa::Result;
+    return {.path = "Present SR",
+            .detail = PresentSrReason(reason, call.result == Result::BUSY || call.result == Result::READY),
+            .feature_state = SrAttemptFeatureState(reason, call.result == Result::FAILED || call.result == Result::RELEASE_FAILED,
+                call.result == Result::UNSUPPORTED || call.result == Result::INVALID_INPUT)};
   }
   return {"Waiting for first valid frame"};
 }

@@ -418,12 +418,36 @@ void RunMonitorHudCases(const Check& check) {
   interactive = false;
   frame(); frame();
   inputs.super_resolution = "Synthetic SR 67%";
+  inputs.card.id = ui::CardId::kActive;
+  inputs.card.tone = ui::CardTone::kGood;
+  inputs.sr_state = ui::MonitorFeatureState::OFF;
+  inputs.fg_state = ui::MonitorFeatureState::PENDING;
   frame();
-  check(output.find("Synthetic SR 67%") == std::string::npos,
-        "passive minimal hides SR status while the observed data remain available");
+  check(output.find("Synthetic SR 67%") == std::string::npos
+            && output.find("Confirmed source frames") == std::string::npos
+            && output.find("NR") != std::string::npos && output.find("SR") != std::string::npos
+            && output.find("FG") != std::string::npos,
+        "passive minimal replaces the long NR/SR descriptions with one NR/SR/FG status row");
+  const auto feature_color = [&](ImVec4 tone) {
+    const auto color = ui::ToU32(tone);
+    return std::ranges::count_if(window->DrawList->VtxBuffer,
+        [&](const auto& vertex) { return vertex.col == color; });
+  };
+  check(feature_color(ui::CurrentTheme().good)>10 && feature_color(ui::CurrentTheme().idle)>10,
+        "confirmed active and explicitly off use distinct actual icon strokes");
+  const auto calm_geometry=state.geometry;
+  inputs.sr_state=ui::MonitorFeatureState::WARNING;
+  inputs.fg_state=ui::MonitorFeatureState::FAILED;
+  frame();
+  check(feature_color(ui::CurrentTheme().warn)>10 && feature_color(ui::CurrentTheme().bad)>10
+            && same_geometry(calm_geometry,state.geometry),
+        "warning and failure draw their own vector shapes without changing monitor geometry");
+  inputs.sr_state=ui::MonitorFeatureState::OFF;
+  inputs.fg_state=ui::MonitorFeatureState::PENDING;
+  frame();
   const auto minimal_height = state.geometry.size.y;
   const auto minimal_vertices = window->DrawList->VtxBuffer.Size;
-  check(output.find("Confirmed source frames") != std::string::npos
+  check(output.find("Confirmed source frames") == std::string::npos
             && output.find("153") != std::string::npos && output.find("3×") != std::string::npos
             && output.find("Execution chain") == std::string::npos,
         "passive minimal preserves status and actual metrics without any pass drawing");
