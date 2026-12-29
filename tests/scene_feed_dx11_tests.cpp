@@ -807,6 +807,15 @@ float4 PS(float4 p : SV_Position) : SV_Target {
   // Reproduce the real discovery order: a PS, a different CS with equal
   // geometry and a later, uniquely identified TAA shader.
   SetObserver(nullptr);
+  ue4::test::Fixture scaled;
+  Check(scaled.SetupTaau(context.Get(), 40, 23, 52, 30), "scaled shared permutation");
+  scaled.pass.shader.crc32 = ue4::SHADER_CRC32;
+  scaled.pass.shader.size = ue4::SHADER_BYTES;
+  Check(ArmCapture(1), "scaled discovery");
+  OnPresent(context.Get(), 98, 52, 30, false, 12);
+  internal::CapturePass(context.Get(), internal::state.current.capture, scaled.pass, scaled.resources);
+  Check(CaptureStatus()["passes"][0]["layout"] == "taau", "shared permutation reports upsampling");
+  CancelCapture();
   ue4::test::Fixture taa;
   Check(taa.Setup(context.Get(), WIDTH, HEIGHT), "known temporal layout");
   const auto scout = [&](bool include_exact) {

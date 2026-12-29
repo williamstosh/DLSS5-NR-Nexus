@@ -399,7 +399,9 @@ inline nlohmann::json CaptureStatus() {
                                 {"score", score}, {"layout_match", layout_match},
                                 {"threads", pass.shader.threads}, {"groups", pass.groups}});
     if (layout_match) {
-      status["passes"].back().update({{"layout", pass.shader.crc32 == ue4::TAAU_SHADER_CRC32 ? "taau" : "taa"},
+      const bool upscale = ue4::Program(pass) == Ue4Program::TAAU
+          || (pass.inputs[1].width < pass.frame.width && pass.inputs[1].height < pass.frame.height);
+      status["passes"].back().update({{"layout", upscale ? "taau" : "taa"},
                                       {"input_width", pass.inputs[1].width}, {"input_height", pass.inputs[1].height}});
     }
   }
