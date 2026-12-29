@@ -17,6 +17,7 @@ param(
     [switch]$CrysisWin8Compatibility,
     [ValidateSet('WIN8RTM','VISTASP2')][string]$CrysisCompatibility,
     [string]$ExternalAddonPath,
+    [ValidateSet('amd-fsr','streamline')][string]$Bg3ExternalFgBackend,
     [string]$ReferenceDirectory,
     [switch]$BridgeCurseFsr2,
     [ValidateSet('auto','controller','keyboard')][string]$InputMode = 'auto',
@@ -81,6 +82,7 @@ try {
     if ($Jc2LongExit) { $arguments += '--jc2-long-exit' }
     if ($Jc2SizeSyntax) { $arguments += @('--jc2-size-syntax', $Jc2SizeSyntax.ToLowerInvariant()) }
     if ($ExternalAddonPath) { $arguments += @('--external-addon-path', $ExternalAddonPath) }
+    if ($Bg3ExternalFgBackend) { $arguments += @('--bg3-external-fg-backend', $Bg3ExternalFgBackend) }
     if ($ReferenceDirectory) { $arguments += @('--reference-dir', $ReferenceDirectory) }
     if ($BridgeCurseFsr2) { $arguments += '--bridge-curse-fsr2' }
     $arguments += @('--input-mode', $InputMode)

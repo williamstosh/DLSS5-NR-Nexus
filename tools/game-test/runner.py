@@ -308,10 +308,11 @@ def bg3_external_addon_config(cfg, out):
             if not count:
                 section = line + ending + section
         return data[:first] + section + data[end:]
+    backend = {'amd-fsr': b'0', 'streamline': b'3'}[cfg.get('bg3_external_fg_backend', 'streamline')]
     staged = update(original, b'ADDON', {b'AddonPath': str(Path(external).parent).encode('utf8')})
     staged = update(staged, b'RenoDX.DLSS5', {
         b'NeuralUplift': b'1', b'NRSceneFeed': b'1', b'NRIndependentFG': b'1',
-        b'NRIndependentFGBackend': b'3', b'NRDLSSMFGModel': b'1', b'NRDLSSMFGMultiplier': b'3',
+        b'NRIndependentFGBackend': backend, b'NRDLSSMFGModel': b'1', b'NRDLSSMFGMultiplier': b'3',
         b'NRFrameGenerationInput': b'0', b'NRIndependentFGOutputFps': b'0',
         b'NRPasses': b'2', b'NRPass2Stage': b'3', b'NRHookPoint': b'2', b'NRPresentBlockHudless': b'1',
     })

@@ -5803,6 +5803,11 @@ def resolve_target(args, *, location=None, preview_host=None):
                run_timeout=175 + args.capture_seconds)
     if external is not None:
         cfg['external_addon_path'] = str(external)
+    external_fg = getattr(args, 'bg3_external_fg_backend', None)
+    if external_fg is not None:
+        if args.game != 'bg3-vulkan' or external is None:
+            raise ValueError('BG3 external FG backend requires its protected Vulkan fixture')
+        cfg['bg3_external_fg_backend'] = external_fg
     if carrier:
         if bridge_root:
             cfg["bridge_root"] = str(bridge_root)
@@ -6160,6 +6165,8 @@ def main():
     parser.add_argument("--jc2-size-syntax", choices=JC2_SIZE_SYNTAX,
                         help="Compare JC2 launch dimensions using /width or /WidthW and /WidthFS")
     parser.add_argument("--external-addon-path", type=Path, help="Verify an external supported game add-on fixture")
+    parser.add_argument("--bg3-external-fg-backend", choices=("amd-fsr", "streamline"),
+                        help="Select FG in the protected BG3 Vulkan external fixture (default Streamline)")
     parser.add_argument("--output-root", type=Path, default=runner.ROOT / "tmp/game-test")
     parser.add_argument("--capture-script", type=Path)
     parser.add_argument("--capture-seconds", type=int, default=0)

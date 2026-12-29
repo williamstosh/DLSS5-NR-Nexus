@@ -49,7 +49,7 @@
 - **四海兄弟：最终版 Steam／DX11**：`./tools/game-test/run-steam-game.ps1 -Game mafia-de -Scene window -Preflight`。
   复用已证直启、主窗口和公共采集，保护实际存档及配置；要求 Steam 已运行。`window` 不发任何菜单输入。可附加现有采集脚本；迁入组合首次完整实机待验。
 - **博德之门 3 Steam／Vulkan**：`./tools/game-test/run-steam-game.ps1 -Game bg3-vulkan -Scene continue-save -Preflight`。
-  `window` 核验实际 Vulkan 窗口，`continue-save` 使用两次相同「继续」识别及指定存档进入 Running 的日志确认。已实测载档、自动采集与恢复，详见 [BG3 入口与实机状态](BG3.md)。
+  `window` 核验实际 Vulkan 窗口，`continue-save` 使用两次相同「继续」识别及指定存档进入 Running 的日志确认。已实测载档、自动采集与恢复，详见 [BG3 入口与实机状态](BG3.md)。使用 `-ExternalAddonPath` 时可显式传入 `-Bg3ExternalFgBackend amd-fsr` 测试原生 Vulkan FFX，默认仍为 Streamline；实际生效／送显另核回执，原 INI 由同一保护事务恢复。
   `continue-save` 在原超时内先被动观察同一 Vulkan 窗口连续 6 秒未挂起，再激活并读屏，避开启动时的交换链重建。此步骤不依赖插件日志。
 - **如龙 8 Xbox／4K**：见 [如龙 8 手动 02 存档入口](LAD8.md)。已有受保护进程可复用分阶段载档校验；按实际菜单与存档选中项移动，历史画面回放通过，新导航待实机验证。独立 Xbox 启动入口仍待确权验证。
 - **怪物猎人：崛起 Steam／DX12**：`./tools/game-test/run-steam-game.ps1 -Game mhr -Scene window -Preflight`。
