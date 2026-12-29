@@ -81,6 +81,8 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 
 ### DX11 FSR 3 尺寸查询和接管
 
+`sr-runtime-dx11-single` 使用同一真实 NGX 夹具，创建 `D3D11_CREATE_DEVICE_SINGLETHREADED` 应用设备，核对冷启、实际输出、预设切换及原应用线程退役；参数沿用 `sr-runtime-dx11`（无需另装 FSR SDK）。不声称覆盖整个游戏。
+
 `sr-runtime-dx11` 在支持 DLSS 的设备上检查 DX11 超分与 NR 桥接。可加 `-NativeFsr3Dx11SdkDirectory` 运行真实的 `ffxFsr3ContextDispatchUpscale` 导出。此模式使用 FSR 3.1.2 搭配 SDK 1.0.1 短接口的 DX11 移植版，要求 D3D 功能级别 11.1。以下命令使用已有的 DEV 构建输入，便于核对每次调用的转发计数。
 
 ~~~powershell

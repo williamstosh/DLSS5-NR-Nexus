@@ -29,7 +29,7 @@ namespace addon = renodx::addons::dlss5;
 namespace sr = addon::sr;
 namespace native = addon::internal;
 
-inline int Run(const char* project_id_path) {
+inline int Run(const char* project_id_path, bool single_threaded = false) {
   native::addon_module = GetModuleHandleW(nullptr);
   reshade::internal::get_reshade_module_handle(native::addon_module);
   addon::lastgasp::Install(native::addon_module, native::kAddonVersion);
@@ -48,8 +48,10 @@ inline int Run(const char* project_id_path) {
   constexpr const D3D_FEATURE_LEVEL* levels = nullptr;
   constexpr UINT level_count = 0;
 #endif
-  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, level_count,
-                  D3D11_SDK_VERSION, &device, nullptr, &context)) && SUCCEEDED(device->CreateDeferredContext(0, &deferred)),
+  const UINT flags = single_threaded ? D3D11_CREATE_DEVICE_SINGLETHREADED : 0;
+  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, level_count,
+                  D3D11_SDK_VERSION, &device, nullptr, &context))
+            && (single_threaded || SUCCEEDED(device->CreateDeferredContext(0, &deferred))),
         "create the application's D3D11 hardware contexts");
   const auto* identity = renodx::utils::directx::NativeIdentity(device.Get());
   native::hooks_enabled = true;
@@ -162,8 +164,10 @@ inline int Run(const char* project_id_path) {
   sr::enabled = true;
   sr::preset = 11;
   auto invalid = frame;
-  invalid.immediate = deferred.Get();
-  Check(sr::DispatchDx11(invalid) == sr::DispatchResult::BYPASS, "deferred contexts cannot dispatch NGX");
+  if (!single_threaded) {
+    invalid.immediate = deferred.Get();
+    Check(sr::DispatchDx11(invalid) == sr::DispatchResult::BYPASS, "deferred contexts cannot dispatch NGX");
+  }
   invalid = frame;
   invalid.source = sr::Source::NATIVE;
   Check(sr::DispatchDx11(invalid) == sr::DispatchResult::BYPASS, "native DLSS cannot re-enter translation");
@@ -247,6 +251,13 @@ inline int Run(const char* project_id_path) {
   }
 #endif
   Check(!sr::Snapshot().active && native::create_contracts.empty(), "completed streams retire on the D3D11 fence");
+  if (single_threaded) {
+    Check(sr::internal::registry11.devices->front().application_thread == GetCurrentThreadId(),
+          "the SDK session belongs to the original single-threaded application context");
+    Check(native::Shutdown(false) && !sr::HasDeviceDx11(identity), "single-threaded SR release on the application thread");
+    std::cout << "PASS case=sr-runtime-dx11-single evidence=NATIVE_NGX+NATIVE_GPU\n";
+    return 0;
+  }
   const auto original_preset = sr::preset.exchange(sr::RECOMMENDED_PRESET);
   for (const bool upscale : {false, true}) {
     // Exercise real DLAA and SR on synthetic engine bindings.

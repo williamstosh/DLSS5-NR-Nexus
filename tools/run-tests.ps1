@@ -37,7 +37,7 @@ param(
     [ValidateNotNullOrEmpty()][string]$NativeNgxVideoRuntimePath,
     [ValidateNotNullOrEmpty()][string]$NativeFfxSrRuntimePath,
     [ValidateNotNullOrEmpty()][string]$NativeXessSrRuntimePath,
-    [ValidateSet('dlaa','sr','stage-resolution','same-stage-resolution','render-stage-resolution','present-stage-resolution','ordinary-watchdog','ordinary-present-watchdog','ordinary-present-prequeue','edit-reuse-production','foveated-upscaled','foveated-upscaled-sdr-dual','adaptive','adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11')][string[]]$BridgeCase = @(),
+    [ValidateSet('dlaa','sr','stage-resolution','same-stage-resolution','render-stage-resolution','present-stage-resolution','ordinary-watchdog','ordinary-present-watchdog','ordinary-present-prequeue','edit-reuse-production','foveated-upscaled','foveated-upscaled-sdr-dual','adaptive','adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11','sr-runtime-dx11-single')][string[]]$BridgeCase = @(),
     [ValidateNotNullOrEmpty()][string]$NativeFsr3Dx11SdkDirectory,
     [switch]$BuildOnly,
     [ValidateSet('Standard','Full','Acceptance')][string]$RetentionMode = $(if ($env:NR_NEXUS_TEST_RETENTION) { $env:NR_NEXUS_TEST_RETENTION } else { 'Standard' }),
@@ -331,7 +331,7 @@ if ($VulkanCase -eq 'sr-provider-vk') {
 $bridgeCases = if ($BridgeCase.Count) { $BridgeCase }
     elseif ($SoftwareOnly) { @('', 'ordinary-present-prequeue') }
     else { @('') }
-$bridgeNativeNgx = @($bridgeCases | Where-Object { $_ -in @('adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11') }).Count -gt 0
+$bridgeNativeNgx = @($bridgeCases | Where-Object { $_ -in @('adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11','sr-runtime-dx11-single') }).Count -gt 0
 if ($NativeFsr3Dx11SdkDirectory) {
     if ($Suite -notcontains 'bridge-motion' -or $BridgeCase -notcontains 'sr-runtime-dx11') {
         throw '-NativeFsr3Dx11SdkDirectory requires -Suite bridge-motion -BridgeCase sr-runtime-dx11.'
@@ -354,7 +354,7 @@ if ($NativeFsr3Dx11SdkDirectory) {
         if (-not (Test-Path -LiteralPath $inputFile -PathType Leaf)) { throw "Missing DX11 FidelityFX input: $inputFile" }
     }
 }
-if ($SoftwareOnly -and @($BridgeCase | Where-Object { $_ -in @('adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11') }).Count) {
+if ($SoftwareOnly -and @($BridgeCase | Where-Object { $_ -in @('adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11','sr-runtime-dx11-single') }).Count) {
     throw 'Explicit Bridge hardware cases conflict with -SoftwareOnly; no hardware or WARP fallback is permitted.'
 }
 $nativeNgxCases = @('control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb',
@@ -848,7 +848,7 @@ foreach ($item in $Suite) {
                 $bridgeArguments = @()
                 $suffix = ''
                 if ($case) { $bridgeArguments += "--$case"; $suffix = "-$case" }
-                if ($case -in @('adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11')) {
+                if ($case -in @('adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11','sr-runtime-dx11-single')) {
                     $runtimeLink = Join-Path $directory 'nvngx_dlssnr.dll'
                     $srRuntimeLink = Join-Path $directory 'NR-Nexus/nvngx_dlss.dll'
                     if ((Test-Path -LiteralPath $runtimeLink) -or (Test-Path -LiteralPath $srRuntimeLink)) {

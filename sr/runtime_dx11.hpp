@@ -13,6 +13,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -123,6 +124,12 @@ struct StreamDx11 {
 struct DeviceDx11 {
   enum class Phase { COLD, STARTING, READY, UNAVAILABLE, EXPIRED };
   const void* identity = nullptr;
+  // A SINGLETHREADED application device cannot be initialized or released
+  // by the detached startup worker or another device's Present callback.
+  DWORD application_thread = 0;
+  bool OnApplicationThread() const noexcept {
+    return !application_thread || application_thread == GetCurrentThreadId();
+  }
   Microsoft::WRL::ComPtr<ID3D11Device> device;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext4> immediate;
   Microsoft::WRL::ComPtr<ID3DDeviceContextState> private_state;
@@ -151,8 +158,11 @@ struct DeviceDx11 {
       }
       api = {};
       const auto& directory = nexus11::AddonDirectory();
-      const nexus11::BridgeDeviceLock section(immediate.Get());
-      if (!section.OwnsSection()) return;
+      std::optional<nexus11::BridgeDeviceLock> section;
+      if (!application_thread) {
+        section.emplace(immediate.Get());
+        if (!section->OwnsSection()) return;
+      }
       const ngx_serial::PresentTurn turn(true);
       if (!turn.owns()) {
         publish.result = Phase::COLD;
@@ -338,10 +348,16 @@ inline void CollectDx11() noexcept {
       }
     }
     for (auto* device : owners) {
-      const nexus::BridgeDeviceLock section(device->immediate.Get());
+      if (!device->OnApplicationThread()) {
+        std::unique_lock lock(registry.mutex);
+        registry.pending = true;
+        continue;
+      }
+      std::optional<nexus::BridgeDeviceLock> section;
+      if (!device->application_thread) section.emplace(device->immediate.Get());
       const ngx_serial::PresentTurn turn(true);
       std::list<internal::StreamDx11> ready;
-      if (!section.OwnsSection() || !turn.owns() || device->unproven) {
+      if ((section && !section->OwnsSection()) || !turn.owns() || device->unproven) {
         std::unique_lock lock(registry.mutex);
         registry.pending = true;
         continue;
@@ -379,11 +395,16 @@ inline bool DrainDx11() noexcept {
   if (devices == nullptr) return true;
   for (auto& owner : *devices) {
     if (owner.phase.load(std::memory_order_acquire) == internal::DeviceDx11::Phase::STARTING) return false;
-    if (owner.unproven) return false;
+    // A release on a different thread would violate the application's
+    // device contract, even if all GPU work happens to be complete.
+    if (!owner.OnApplicationThread() || owner.unproven) return false;
     if (owner.serial == 0) continue;
     if (owner.fence->GetCompletedValue() < owner.serial) {
-      const internal::nexus11::BridgeDeviceLock section(owner.immediate.Get());
-      if (!section.OwnsSection()) return false;
+      std::optional<internal::nexus11::BridgeDeviceLock> section;
+      if (!owner.application_thread) {
+        section.emplace(owner.immediate.Get());
+        if (!section->OwnsSection()) return false;
+      }
       owner.immediate->Flush();
       HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
       if (event == nullptr) return false;
@@ -409,9 +430,10 @@ inline void ShutdownDx11() noexcept {
   if (!closed) return;
   for (auto& owner : *closed) {
     {
-      const internal::nexus11::BridgeDeviceLock section(owner.immediate.Get());
+      std::optional<internal::nexus11::BridgeDeviceLock> section;
+      if (!owner.application_thread) section.emplace(owner.immediate.Get());
       const ngx_serial::PresentTurn turn(true, ngx_serial::kGameWait);
-      if (!section.OwnsSection() || !turn.owns()) {
+      if (!owner.OnApplicationThread() || (section && !section->OwnsSection()) || !turn.owns()) {
         std::unique_lock lock(registry.mutex);
         registry.devices = closed.release();
         registry.pending = true;
@@ -462,9 +484,13 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
     const auto* identity = NativeIdentity(device.Get());
-    if (!identity || (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)) return DispatchResult::BYPASS;
-    const nexus::BridgeDeviceLock section(context);
-    if (!section.OwnsSection()) return DispatchResult::BYPASS;
+    if (!identity) return DispatchResult::BYPASS;
+    const bool single_threaded = (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) != 0;
+    std::optional<nexus::BridgeDeviceLock> section;
+    if (!single_threaded) {
+      section.emplace(context);
+      if (!section->OwnsSection()) return DispatchResult::BYPASS;
+    }
     if (!ValidateResources11(frame, identity)) return DispatchResult::BYPASS;
 
     auto& registry = internal::registry11;
@@ -498,19 +524,28 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       }
       owner = &registry.devices->emplace_back();
       owner->identity = identity;
+      if (single_threaded) owner->application_thread = GetCurrentThreadId();
       owner->device = std::move(device);
       owner->immediate = std::move(immediate);
       owner->private_state = std::move(state);
       owner->fence = std::move(fence);
     }
-    const auto phase = owner->phase.load(std::memory_order_acquire);
-    if (phase == Phase::COLD && fg::PinRuntimeCallback()) {
+    if (!owner->OnApplicationThread()) return DispatchResult::BYPASS;
+    auto phase = owner->phase.load(std::memory_order_acquire);
+    if (phase == Phase::COLD && (single_threaded || fg::PinRuntimeCallback())) {
       owner->phase.store(Phase::STARTING, std::memory_order_release);
-      try {
-        std::thread worker(&internal::DeviceDx11::Open, owner);
-        worker.detach();
-      } catch (...) {
-        owner->phase.store(Phase::COLD, std::memory_order_release);
+      if (single_threaded) {
+        // The same SDK and stream are created on the actual application
+        // context thread. Later evaluations use the ordinary direct path.
+        owner->Open();
+        phase = owner->phase.load(std::memory_order_acquire);
+      } else {
+        try {
+          std::thread worker(&internal::DeviceDx11::Open, owner);
+          worker.detach();
+        } catch (...) {
+          owner->phase.store(Phase::COLD, std::memory_order_release);
+        }
       }
     }
     if (phase != Phase::READY || owner->unproven) return DispatchResult::BYPASS;

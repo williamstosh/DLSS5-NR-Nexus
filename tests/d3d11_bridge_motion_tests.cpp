@@ -563,6 +563,7 @@ int main(int argc, char** argv) {
   try {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
     if (argc == 3 && std::strcmp(argv[1], "--sr-runtime-dx11") == 0) return sr_runtime_dx11_cases::Run(argv[2]);
+    if (argc == 3 && std::strcmp(argv[1], "--sr-runtime-dx11-single") == 0) return sr_runtime_dx11_cases::Run(argv[2], true);
 #endif
 #if defined(NR_NEXUS_DEV_CONTROL)
     constexpr int dev = 1;
