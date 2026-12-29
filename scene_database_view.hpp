@@ -31,6 +31,10 @@ struct View {
   uint32_t save_error = 0;
   bool update_failed = false, update_checking = false, update_checked = false;
   std::string game_name_en, game_name_zh;
+  // Only the local digest keys the learned file. It never enters a network payload.
+  std::string learned_key;
+  uint64_t learned_revision = 0;
+  nlohmann::json public_identity;
 };
 
 // The add-on owns the session. Tests and consumers without a database can
@@ -41,6 +45,8 @@ struct ViewProvider {
   std::filesystem::path (*directory)();
   void (*check)(bool automatic) noexcept = nullptr;
   std::shared_ptr<const View> (*share)() = nullptr;
+  nlohmann::json (*contribution_rules)(std::string_view learned_key, std::string_view api,
+                                      std::string_view route) = nullptr;
 };
 inline std::atomic<const ViewProvider*> view_provider{nullptr};
 inline std::atomic_bool startup_update_pending{false};
@@ -83,6 +89,11 @@ inline std::shared_ptr<const View> SharedSnapshot() {
 inline nlohmann::json ExportRules() {
   const auto* provider = view_provider.load(std::memory_order_acquire);
   return provider ? provider->export_rules() : nlohmann::json::array();
+}
+
+inline nlohmann::json ContributionRules(std::string_view key, std::string_view api, std::string_view route) {
+  const auto* provider = view_provider.load(std::memory_order_acquire);
+  return provider && provider->contribution_rules ? provider->contribution_rules(key, api, route) : nlohmann::json::array();
 }
 
 inline std::filesystem::path ReportsDirectory() {

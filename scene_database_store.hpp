@@ -163,12 +163,12 @@ inline DWORD Merge(const std::filesystem::path& path, const Session& session, st
 
 // The data repo reviews both proofs and contradictions, with no inherited
 // score, private launch key, or association between different fields.
-inline Json Proposals(const Catalog& catalog, Api api, Route route) {
+inline Json Proposals(const Catalog& catalog, Api api, Route route, size_t limit = 64, bool active_only = true) {
   Json result = Json::array();
   if (catalog.game_id.empty()) return result;
   const auto build = ProducerBuild(catalog.game_build);
   for (const auto& [key, entry] : catalog.entries) {
-    if (!entry.active || key.api != api || (key.route != route && !(route == Route::CARRIER && key.route == Route::BRIDGE))) continue;
+    if ((active_only && !entry.active) || key.api != api || (key.route != route && !(route == Route::CARRIER && key.route == Route::BRIDGE))) continue;
     for (const auto& [recipe, local] : entry.learned) {
       if (!local.proofs_since_conflict
           && (local.evidence_ids.empty() || !local.calibrations.contains(local.evidence_ids.back()))) continue;
@@ -201,7 +201,7 @@ inline Json Proposals(const Catalog& catalog, Api api, Route route) {
                         {"api", api_name}, {"route", route_name},
                         {"layout", layout}, {"match", std::move(match)}, {"fields", Json::array({std::move(row)})},
                         {"settings", Json::array()}, {"sources", Json::array()}, {"history", Json::array()}});
-      if (result.size() == 64) return result;  // v1 proposal envelope
+      if (limit && result.size() == limit) return result;  // The manual v1 envelope keeps its existing limit.
     }
   }
   return result;

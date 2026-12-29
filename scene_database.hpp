@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <regex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,6 +38,8 @@ struct Game {
   Route route = Route::NATIVE;
   Locations paths;
   std::filesystem::path learned;
+  uint32_t source_bits = 0;
+  std::string steam_app_id, store_build;
 };
 
 inline std::wstring ModulePath(HMODULE module) {
@@ -83,6 +86,38 @@ inline Game IdentifyGame(HMODULE module, Route route, SourceFolder resolve = nul
   const auto digits = GetEnvironmentVariableA("SteamAppId", steam, sizeof(steam));
   if (digits && digits < sizeof(steam) && std::string_view(steam).find_first_not_of("0123456789") == std::string_view::npos) {
     game.app.app_id = steam;
+  }
+  USHORT process_machine = 0, native_machine = 0;
+  if (IsWow64Process2(process, &process_machine, &native_machine)) {
+    const auto machine = process_machine ? process_machine : native_machine;
+    if (machine == IMAGE_FILE_MACHINE_I386 || machine == IMAGE_FILE_MACHINE_ARMNT) game.source_bits = 32;
+    if (machine == IMAGE_FILE_MACHINE_AMD64 || machine == IMAGE_FILE_MACHINE_ARM64) game.source_bits = 64;
+  }
+  // Carrier process environment alone does not identify its source game.
+  // Confirm the Steam manifest against both the actual source folder and app id.
+  if (!game.app.app_id.empty() && game.app.app_id.size() <= 20) {
+    for (auto dir = binary.parent_path(); !dir.empty() && dir != dir.root_path(); dir = dir.parent_path()) {
+      const auto common = dir.parent_path();
+      if (_wcsicmp(common.filename().c_str(), L"common") ||
+          _wcsicmp(common.parent_path().filename().c_str(), L"steamapps")) continue;
+      const auto acf = internal::ReadDisk(common.parent_path() / ("appmanifest_" + game.app.app_id + ".acf"), 2u << 20);
+      if (!acf.error && !acf.bytes.empty()) {
+        const auto prop = [&](const std::string& name) {
+          std::smatch m;
+          const std::regex entry("\"" + name + "\"\\s*\"([^\"\\r\\n]{1,255})\"", std::regex_constants::icase);
+          return std::regex_search(acf.bytes, m, entry) ? m[1].str() : std::string{};
+        };
+        if (prop("appid") == game.app.app_id && catalog::Fold(prop("installdir")) == catalog::Fold(
+                [&] { const auto s = dir.filename().u8string(); return std::string(s.begin(), s.end()); }())) {
+          game.steam_app_id = game.app.app_id;
+          const auto build = prop("buildid");
+          if (!build.empty() && build.size() <= 20 && build.find_first_not_of("0123456789") == build.npos) {
+            game.store_build = build;
+          }
+        }
+      }
+      break;
+    }
   }
   FILETIME created{}, exit{}, kernel{}, user{};
   if (GetProcessTimes(process, &created, &exit, &kernel, &user)) {
@@ -132,7 +167,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
   catalog::Catalog catalog_;
   std::vector<catalog::Event> pending_, writing_;
   std::shared_ptr<const View> view_;
-  uint64_t data_version_ = 0;
+  uint64_t data_version_ = 0, learned_revision_ = 0;
   bool ready_ = false, scheduled_ = false, checking_ = false;
   bool startup_check_seen_ = false, automatic_check_ = false, checked_ = false;
   Api active_api_ = Api::SOURCE;
@@ -259,6 +294,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
       std::lock_guard lock(mutex_);
       if (!error || save_error_ != error) view_.reset();
       save_error_ = error;
+      if (!error) ++learned_revision_;
       if (error) {
         pending_.insert(pending_.begin(), std::make_move_iterator(writing_.begin()), std::make_move_iterator(writing_.end()));
         writing_.clear();
@@ -353,6 +389,24 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     result->api = name;
     result->route = catalog::ROUTE_NAMES.at(static_cast<size_t>(route_));
     result->data_version = data_version_;
+    result->learned_revision = learned_revision_;
+    result->learned_key = game_.learned.stem().string();
+    auto& identity = result->public_identity;
+    identity = nlohmann::json::object();
+    if (!game_.app.executable.empty()) identity["executable"] = game_.app.executable;
+    if (!game_.app.build.empty()) identity["exe_version"] = game_.app.build;
+    if (!game_.steam_app_id.empty()) {
+      identity["platform"] = "steam";
+      identity["app_id"] = game_.steam_app_id;
+    }
+    if (!game_.store_build.empty()) identity["store_build"] = game_.store_build;
+    if (!result->api.empty()) identity["source_api"] = result->api;
+    if (!result->route.empty()) identity["source_route"] = result->route;
+    if (game_.source_bits) identity["source_bits"] = game_.source_bits;
+    if (route_ == Route::CARRIER) identity["carrier_bits"] = 8u * sizeof(void*);
+    identity["nexus_version"] = NR_NEXUS_VERSION;
+    if (data_version_) identity["catalog_revision"] = data_version_;
+    identity["matched_by"] = (result->game_id.empty() ? "unmapped" : game_.steam_app_id.empty() ? "catalog-executable" : "catalog-and-manifest");
     result->pending_version = update_.version > data_version_ ? update_.version : 0;
     result->save_error = save_error_;
     result->update_failed = update_.state == UpdateState::REJECTED || update_.state == UpdateState::FAILED;
@@ -404,6 +458,30 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     return catalog::Proposals(copy, api, route_);
   }
 
+  nlohmann::json Contribution(std::string_view key, std::string_view api_name, std::string_view route_name) {
+    catalog::Catalog copy;
+    std::filesystem::path path;
+    Api api;
+    {
+      std::lock_guard lock(mutex_);
+      if (!ready_ || key.empty() || game_.learned.stem().string() != key ||
+          route_name != catalog::ROUTE_NAMES.at(static_cast<size_t>(route_))) return nlohmann::json::array();
+      const auto found = std::ranges::find(catalog::API_NAMES, api_name);
+      if (found == catalog::API_NAMES.end() || found == catalog::API_NAMES.begin()) return nlohmann::json::array();
+      api = static_cast<Api>(std::distance(catalog::API_NAMES.begin(), found));
+      copy.game_id = catalog_.game_id;
+      copy.game_build = catalog_.game_build;
+      copy.engine = catalog_.engine;
+      path = game_.learned;
+    }
+    catalog::Records saved;
+    if (!catalog::ReadRecords(path, &saved)) return nlohmann::json::array();
+    copy.Restore(std::move(saved));
+    // History need not have been active again in this run. Only committed,
+    // exactly scoped readings are considered, never the private session IDs.
+    return catalog::Proposals(copy, api, route_, 0, false);
+  }
+
   std::filesystem::path Directory() {
     std::lock_guard lock(mutex_);
     if (game_.paths.cache.empty()) return {};
@@ -430,7 +508,11 @@ inline const ViewProvider provider{
         if (const auto self = current.load()) self->Check(automatic);
       } catch (...) {}
     },
-    [] { const auto self = current.load(); return self ? self->Describe() : std::make_shared<const View>(); }};
+    [] { const auto self = current.load(); return self ? self->Describe() : std::make_shared<const View>(); },
+    [](std::string_view key, std::string_view api, std::string_view route) {
+      const auto self = current.load();
+      return self ? self->Contribution(key, api, route) : nlohmann::json::array();
+    }};
 
 inline void Start(HMODULE module, Route route, Binding binding = nullptr, SourceFolder resolve = nullptr) noexcept {
   try {
