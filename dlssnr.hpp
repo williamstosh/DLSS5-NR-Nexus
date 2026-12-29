@@ -46093,7 +46093,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
   // One brand / actual profile association and fixed navigation across pages.
   {
     ui::StyleScope brand;
-    brand.FontSize(ui::BaseFontSize() * 1.42f);
+    brand.FontSize(ui::BaseFontSize() * 1.50f);
     const auto at = ImGui::GetCursorScreenPos();
     const float font = ImGui::GetFontSize();
     const float gap = ImGui::GetStyle().ItemSpacing.x;

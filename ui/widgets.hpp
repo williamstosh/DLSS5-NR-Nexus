@@ -481,7 +481,7 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
   const float gap = ImGui::GetStyle().ItemSpacing.x;
   const char* labels[]{Tr(fields.fps_label), Tr("Base"), Tr("PCL")};
   const std::string* readings[]{&fields.fps, &fields.base, &fields.pcl};
-  const float value_size = BaseFontSize() * 1.7f;
+  const float value_size = BaseFontSize() * 1.76f;
   const float columns_width = (width - gap * 2.f) / 3.f;
   float widest_value = 0.f;
   {
@@ -1305,8 +1305,12 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
   auto* draw = ImGui::GetWindowDrawList();
   draw->AddRectFilled(screen, ImVec2(screen.x + width, screen.y + row_height),
                      ToU32(CurrentTheme().PanelCard()), CurrentTheme().control_rounding);
-  draw->AddRect(screen, ImVec2(screen.x + width, screen.y + row_height),
-                ToU32(CurrentTheme().stroke), CurrentTheme().control_rounding);
+  // A quiet divider keeps the rows part of one feature group. The accent
+  // belongs to the switch, status and actual navigation focus, not five boxes.
+  auto hairline = CurrentTheme().stroke;
+  hairline.w *= .55f;
+  draw->AddLine(ImVec2(screen.x + pad, screen.y + row_height - .5f),
+                ImVec2(screen.x + width - pad, screen.y + row_height - .5f), ToU32(hairline));
   DrawMenuGlyph(feature.icon,
       ImVec2(screen.x + pad, screen.y + label_y - origin.y + (label_height - icon) * .5f),
       icon, ToU32(CurrentTheme().text_primary));
