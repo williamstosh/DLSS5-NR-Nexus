@@ -5,6 +5,7 @@
 #include <numeric>
 #include <windows.h>
 #include <d3d12sdklayers.h>
+#include <DirectXPackedVector.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -3955,9 +3956,8 @@ int main(int argc, char** argv) {
             "direct color contract fixture prepares real GPU resources");
       native::fg_service::RecordNativeColorInputs(&ui_stream, ui_slot, gpu.list.Get(), color_input);
       gpu.Submit();
-      const auto read_unorm16 = [&](ID3D12Resource* texture) {
-        Check(texture->GetDesc().Format == DXGI_FORMAT_R16G16B16A16_UNORM,
-              "FG auxiliary colors retain sixteen-bit channels");
+      const auto read_rgba16 = [&](ID3D12Resource* texture, DXGI_FORMAT format = DXGI_FORMAT_R16G16B16A16_UNORM) {
+        Check(texture->GetDesc().Format == format, "FG auxiliary colors retain the expected sixteen-bit domain");
         const auto desc = texture->GetDesc();
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         uint64_t length = 0;
@@ -3980,8 +3980,8 @@ int main(int argc, char** argv) {
         readback->Unmap(0, nullptr);
         return result;
       };
-      const auto h_codes = read_unorm16(ui_slot->coupled_hudless);
-      const auto u_codes = read_unorm16(ui_slot->coupled_ui);
+      const auto h_codes = read_rgba16(ui_slot->coupled_hudless);
+      const auto u_codes = read_rgba16(ui_slot->coupled_ui);
       for (uint32_t pixel = 0; pixel < 64; ++pixel) {
         const auto alpha = static_cast<uint16_t>(alphas[pixel % 8] * 257u);
         Check(u_codes[pixel * 4 + 3] == alpha, "all original alpha codes survive exactly in UNORM16");
@@ -3998,6 +3998,46 @@ int main(int argc, char** argv) {
                 && pixels(backbuffer.Get(), NATIVE_INPUT_STATE) == std::vector<uint8_t>(256, 64)
                 && pixels(hudless.Get(), NATIVE_INPUT_STATE) == std::vector<uint8_t>(256, 96),
             "color coupling leaves the NR result and original game color surfaces unchanged");
+      {
+        using DirectX::PackedVector::XMConvertFloatToHalf;
+        using DirectX::PackedVector::XMConvertHalfToFloat;
+        constexpr auto fp16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        const auto layer = [&](const std::array<float, 4>& rgba) {
+          auto texture = gpu.Texture(8, 8, fp16, D3D12_RESOURCE_STATE_COPY_DEST);
+          auto transfer = gpu.CreateTextureTransfer(texture.Get());
+          std::array<uint16_t, 8 * 8 * 4> data;
+          for (size_t i = 0; i < data.size(); ++i) data[i] = XMConvertFloatToHalf(rgba[i % 4]);
+          gpu.UploadTexture(texture.Get(), transfer, reinterpret_cast<const uint8_t*>(data.data()), sizeof(data), 64);
+          gpu.Transition(texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
+          return texture;
+        };
+        auto original_fp16 = layer({1.5f, -.125f, .25f, 1.f});
+        auto clean = layer({2.f, -.25f, .5f, .75f});
+        auto overlay = layer({.5f, 0.f, 0.f, .5f});
+        auto enhanced_fp16 = layer({3.f, -.25f, .125f, 1.f});
+        auto sc_rgb = color_input;
+        sc_rgb.color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+        sc_rgb.backbuffer = original_fp16.Get();
+        sc_rgb.ui = overlay.Get();
+        auto* previous_color = ui_slot->color[0];
+        ui_slot->color[0] = enhanced_fp16.Get();
+        Check(!native::fg_service::PrepareNativeColorInputs(&ui_stream, ui_slot, sc_rgb),
+              "no implicit code-value to linear conversion for a mismatched HUD-less scene");
+        sc_rgb.hudless = clean.Get();
+        Check(native::fg_service::PrepareNativeColorInputs(&ui_stream, ui_slot, sc_rgb),
+              "same-size UNORM to scRGB transition prepares floating-point auxiliary surfaces");
+        native::fg_service::RecordNativeColorInputs(&ui_stream, ui_slot, gpu.list.Get(), sc_rgb);
+        gpu.Submit();
+        ui_slot->color[0] = previous_color;
+        const auto h = read_rgba16(ui_slot->coupled_hudless, fp16);
+        const auto u = read_rgba16(ui_slot->coupled_ui, fp16);
+        constexpr std::array expected_scene{3.5f, -.375f, .375f, .75f};
+        constexpr std::array expected_ui{1.25f, -.0625f, -.0625f, .5f};
+        for (size_t i = 0; i < h.size(); ++i) {
+          Check(XMConvertHalfToFloat(h[i]) == expected_scene[i % 4] && XMConvertHalfToFloat(u[i]) == expected_ui[i % 4],
+                "scRGB preserves highlights, negative channels, alpha and premultiplied composition");
+        }
+      }
       {
         ComPtr<ID3D12Resource> original10, hudless10, enhanced10;
         for (auto* target : {original10.GetAddressOf(), hudless10.GetAddressOf(), enhanced10.GetAddressOf()}) {
@@ -4048,8 +4088,8 @@ int main(int argc, char** argv) {
               "RGB10 boundary fixture prepares without changing output format");
         native::fg_service::RecordNativeColorInputs(&ui_stream, ui_slot, gpu.list.Get(), rgb10_input);
         gpu.Submit();
-        const auto h10 = read_unorm16(ui_slot->coupled_hudless);
-        const auto u10 = read_unorm16(ui_slot->coupled_ui);
+        const auto h10 = read_rgba16(ui_slot->coupled_hudless);
+        const auto u10 = read_rgba16(ui_slot->coupled_ui);
         for (uint32_t pixel = 0; pixel < 64; ++pixel) {
           const auto a = alphas[pixel % 8] * 257u;
           Check(u10[pixel * 4 + 3] == a, "RGB10 preserves the original UI alpha codes");

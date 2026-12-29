@@ -595,30 +595,37 @@ inline bool PrepareNativeColorInputs(Stream* stream, Slot* slot, const fg::Frame
             L"" NR_NEXUS_NAME " native FG HDR composition", "native FG HDR composition",
             codec_pipeline.root_signature, true)) return false;
   } else {
-    // These FG colors are normalized code values, including HDR10/PQ. Float
-    // scene-linear inputs require a different range contract, not a clamp.
-    for (auto* source : {input.backbuffer, input.hudless, input.ui}) {
-      if (!readable(source)) return false;
-      switch (CodecViewFormat(ConcreteResourceFormat(source->GetDesc().Format))) {
+    // NGX requires matching B and H outside the HUD. Preserve their domain
+    // through the residual calculation. Only alpha is read from the game's UI.
+    const auto layer_format = [&](ID3D12Resource* source) {
+      if (!readable(source)) return DXGI_FORMAT_UNKNOWN;
+      const auto format = ConcreteResourceFormat(source->GetDesc().Format);
+      switch (format) {
         case DXGI_FORMAT_R8G8B8A8_UNORM:
         case DXGI_FORMAT_B8G8R8A8_UNORM:
         case DXGI_FORMAT_R10G10B10A2_UNORM:
-        case DXGI_FORMAT_R16G16B16A16_UNORM: break;
-        default: return false;
+        case DXGI_FORMAT_R16G16B16A16_UNORM: return DXGI_FORMAT_R16G16B16A16_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: return format;
+        default: return DXGI_FORMAT_UNKNOWN;
       }
-    }
-    constexpr auto kFormat = DXGI_FORMAT_R16G16B16A16_UNORM;
-    if (!SupportsCodecFormat(stream->device, kFormat)
+    };
+    const auto format = layer_format(input.backbuffer);
+    if (format == DXGI_FORMAT_UNKNOWN || layer_format(input.hudless) != format
+        || layer_format(input.ui) == DXGI_FORMAT_UNKNOWN || !SupportsCodecFormat(stream->device, format)
         || !EnsureCodecRootSignature(stream->device)
         || !CreateCodecPipelineState(stream->device, __native_fg_color, &stream->color_pipeline,
                                     L"DLSS5 native FG color inputs", "native FG color inputs")) return false;
     for (auto** resource : {&slot->coupled_hudless, &slot->coupled_ui}) {
-      if (*resource != nullptr && ((*resource)->GetDesc().Width != input.color_width
-          || (*resource)->GetDesc().Height != input.color_height || NativeParameterBorrowsResource(*resource))) {
-        RetirePresentResource(resource);
+      if (*resource != nullptr) {
+        const auto desc = (*resource)->GetDesc();
+        if (desc.Width != input.color_width || desc.Height != input.color_height || desc.Format != format
+            || NativeParameterBorrowsResource(*resource)) {
+          RetirePresentResource(resource);
+        }
       }
       if (*resource == nullptr && !CreateScratchTexture(stream->device, input.color_width, input.color_height,
-              kFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+              format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, resource, L"DLSS5 coupled FG color")) return false;
     }
   }
@@ -639,7 +646,7 @@ inline void RecordNativeColorInputs(Stream* stream, Slot* slot, ID3D12GraphicsCo
     Transition(list, input.hudless, input.hudless_state, kRead);
   }
   DispatchNativeLayers(stream->device, list, renderer ? stream->renderer_pipeline : stream->color_pipeline,
-      slot->color_heap, sources, outputs, renderer ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_UNORM,
+      slot->color_heap, sources, outputs, outputs[0]->GetDesc().Format,
       input.color_width, input.color_height, renderer ? &renderer->profile : nullptr);
   if (renderer != nullptr) {
     Transition(list, input.hudless, kRead, input.hudless_state);
