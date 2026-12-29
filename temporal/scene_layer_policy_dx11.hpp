@@ -11,6 +11,14 @@
 
 #include <utility>
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#if __has_include(<utils/directx.hpp>)
+#include <utils/directx.hpp>
+#else
+#include "../../../utils/directx.hpp"
+#endif
+#endif
+
 #include "../third_party/mfg-unlocker/source/native/scene_feed/layer_policy.h"
 #include "dev_xefg_stage_timing.hpp"
 #include "scene_layer_offscreen_dx11.hpp"
@@ -41,6 +49,18 @@ struct Output {
     uintptr_t first_target = 0, target = 0;
     DXGI_FORMAT first_format = DXGI_FORMAT_UNKNOWN, view_format = DXGI_FORMAT_UNKNOWN;
     D3D11_TEXTURE2D_DESC texture{};
+    std::array<PictureProbe, 2> passes{};
+    // The first eight entries follow the last output reads. The rest
+    // cover newly cleared transparent targets, including rotating images.
+    std::array<PictureProbe::Writes, 16> writes{};
+    uint32_t next = 0;
+
+    PictureProbe::Writes* FindWrite(uintptr_t id) {
+      for (auto& entry : writes) {
+        if (entry.id == id) return &entry;
+      }
+      return nullptr;
+    }
   } observation;
 #endif
 
@@ -172,7 +192,14 @@ inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t verti
 #if defined(NR_NEXUS_DEV_CONTROL)
   auto& observation = output->observation;
   if (observation.enabled) {
-    if (!observation.opaque && !observation.alpha && !observation.unknown) {
+    const bool initial = !observation.opaque && !observation.alpha && !observation.unknown;
+    auto* pass = kind == layers::Draw::Opaque && observation.opaque < observation.passes.size()
+        ? &observation.passes[observation.opaque] : nullptr;
+    if (pass) {
+      pass->vertices = vertices;
+      pass->instances = instances;
+    }
+    if (initial || pass) {
       ComPtr<ID3D11RenderTargetView> first;
       context->OMGetRenderTargets(1, &first, nullptr);
       if (first) {
@@ -180,8 +207,14 @@ inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t verti
         first->GetResource(&image);
         D3D11_RENDER_TARGET_VIEW_DESC rtv{};
         first->GetDesc(&rtv);
-        observation.first_target = reinterpret_cast<uintptr_t>(image.Get());
-        observation.first_format = rtv.Format;
+        if (initial) {
+          observation.first_target = reinterpret_cast<uintptr_t>(image.Get());
+          observation.first_format = rtv.Format;
+        }
+        if (pass) {
+          pass->target = reinterpret_cast<uintptr_t>(image.Get());
+          pass->format = rtv.Format;
+        }
       }
     }
     switch (kind) {

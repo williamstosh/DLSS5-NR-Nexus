@@ -8,6 +8,9 @@
 #include <array>
 #include <bitset>
 #include <cstdint>
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include <cstdio>
+#endif
 #include <span>
 
 #include "scene_layer_replay_dx11.hpp"
@@ -24,9 +27,39 @@ struct Picture {
   bool several = false;
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// A bounded snapshot at the actual output read. Identity alone never
+// publishes an input to the production offscreen tracker.
+struct PictureProbe {
+  struct Writes {
+    uintptr_t id = 0;
+    uint32_t clears = 0, binds = 0, draws = 0, copies = 0;
+    uint32_t alpha = 0, opaque = 0, other = 0, depth = 0, redirected = 0;
+    bool transparent = false, black = false;
+  };
+  struct Input {
+    layers::Read read;
+    DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;
+    UINT slot = 0;
+    bool accepted = false;
+    layers::Offscreen tracked;
+    Writes writes;
+  };
+  uint32_t vertices = 0, instances = 0, crc = 0, count = 0;
+  uintptr_t target = 0, pixel = 0, source = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  bool inspected = false, reflected = false, several = false;
+  std::array<Input, 4> inputs{};
+};
+#endif
+
 using TextureSlots = std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>;
 
-inline Picture PictureRead(ID3D11DeviceContext* context, UINT width, UINT height, const TextureSlots* declared) {
+inline Picture PictureRead(ID3D11DeviceContext* context, UINT width, UINT height, const TextureSlots* declared
+#if defined(NR_NEXUS_DEV_CONTROL)
+                           , PictureProbe* probe = nullptr
+#endif
+) {
   std::array<layers::Read, 16> reads{};
   std::array<ID3D11ShaderResourceView*, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> views{};
   std::array<uintptr_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> ids{};
@@ -55,10 +88,25 @@ inline Picture PictureRead(ID3D11DeviceContext* context, UINT width, UINT height
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
     if (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    PictureProbe::Input* candidate = nullptr;
+    if (probe && layers::LargePart(desc.Width, desc.Height, width, height)) {
+      if (probe->count < probe->inputs.size()) {
+        candidate = &probe->inputs[probe->count];
+        candidate->read = {reinterpret_cast<uintptr_t>(resource.Get()), desc.Width, desc.Height, desc.Format};
+        candidate->view = srv.Format;
+        candidate->slot = i;
+      }
+      ++probe->count;
+    }
+#endif
     if (layers::Storage(desc.Format) == DXGI_FORMAT_UNKNOWN && desc.Format != DXGI_FORMAT_R11G11B10_FLOAT
         && desc.Format != DXGI_FORMAT_R32G32B32A32_FLOAT && desc.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS
         && desc.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS && desc.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS
         && desc.Format != DXGI_FORMAT_R10G10B10A2_TYPELESS) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (candidate) candidate->accepted = true;
+#endif
     ids[i] = reinterpret_cast<uintptr_t>(resource.Get());
     bool listed = false;
     for (uint32_t n = 0; n < count; ++n) {

@@ -544,6 +544,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 **DX11 游戏图层与 HDR。** 使用 DEV 和已有 `--mode read --measure` 入口。采集教程等实际有 UI 的场景，正常退出后用 [build-filtered-reader.ps1](build-filtered-reader.ps1) 构建的当前读器读取 ETL。调用 `fg_timing.read_vfg_trace(..., include_scene=True)` 查看以下事件。
 
 - `SceneLayerDx11Take` 按应用缓冲及其实际绘制顺序记录绑定、绘制、复制、清屏、原生 RTV、首次叠加前保存及最终 `BeforeUi`。观察重定向时对照 `ApplicationColor`、`FirstTarget` 和 `SaveTarget`。`ProxySaved` 表示已保存重定向的原图，`ProxyInput` 是显示转换实际读取的资源，`ProxyRendered` 表示已用当前显示着色器绘制无 HUD 候选。`OffscreenClean` 表示离屏图层已随末次复制或绘制送至私有输出。使用下游探测和 SDK 标签核实实际消费。地址可能循环使用，不能单独作为帧号。
+  - `Opaque1`、`Opaque2` 仅在 DEV 采集时记录前两次不透明绘制的真实目标、几何和着色器，以及已有图像读取所见的前四个大纹理槽。`inspected=0` 表示该绘制未进入读取，`reflected=0` 时槽位只说明绑定。`accepted` 记录颜色格式判定，`tracked` 指生产跟踪器已认识该资源。
+  - 排查多个全幅输入时，按同一资源对照 `clear/transparent/black` 和最近一次清除后的 `bind/draw/copy`。写入观察只跟随上次读取和本次透明清除的有限候选，`seen=0` 表示未知。每个候选只抽样前八次绘制的混合、深度和重定向信息。这些字段仅用于定位，不决定图层交付。
 - `SceneLayerDx12Take` 记录同一代次和基础帧的实际候选与提交。`Origin` 取 0 无独立候选、1 直接背缓、2 离屏原图、3 末次绘制重放、4 独立界面重绘。`Quiet` 记录完整无叠加帧。`Submitted` 指提交探测命令，`Handoff` 才表示已发布图层纹理。未提交时不沿用上次探测原因。
 - `StandaloneFsrGenerate` 在 FSR 插帧回调记录实际调度结果。用 `Frontend/Epoch/Sequence/ColorVersion` 关联源帧，按 `BackendSequence` 对齐后端。`SourceHudless` 是转换前图层，`Hudless` 是后端使用的图层，零值表示未提供。对照 `Base`、三种格式、`ColorSpace`、`TransferFunction`、`Transformed` 和 `SeparateGui` 判断交付方式。`SdkResult=0` 表示调度成功，GPU 完成与送显另查。
 - `SceneLayerStagedProbe` 记录跨设备候选纹理、实际格式、检测原因和交付目标。按对应代次、序号和资源继续核对 `StandaloneXeFGGuideSource` 的颜色变化及可用图层，再核对 `StandaloneXeFGGuideAccepted` 的输入、实际标签、格式和输出色彩空间。未提供色彩空间时为 `UINT32_MAX`。采集、识别、SDK 接受和物理送显分别统计。
