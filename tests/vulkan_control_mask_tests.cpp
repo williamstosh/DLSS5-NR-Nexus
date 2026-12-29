@@ -1786,7 +1786,21 @@ struct ClassicAttachmentPass {
         *observed = true;
         return original;
       });
-      Check(begin_pass && end_pass && owner->other.size() == 14 && !owner->native_depth_layout_observed
+      constexpr const char* classic[] = {
+          "vkCreateRenderPass", "vkCreateRenderPass2", "vkCreateRenderPass2KHR", "vkDestroyRenderPass",
+          "vkCreateFramebuffer", "vkDestroyFramebuffer", "vkCreateImageView", "vkDestroyImageView",
+          "vkCmdBeginRenderPass", "vkCmdBeginRenderPass2", "vkCmdBeginRenderPass2KHR",
+          "vkCmdEndRenderPass", "vkCmdEndRenderPass2", "vkCmdEndRenderPass2KHR"};
+      for (const auto* name : classic) {
+        Check(owner->other.contains(name), name);
+      }
+      size_t expected = std::size(classic);
+      addon::vk::InstallSceneEntries(device, [&](const char* name, bool) {
+        Check(owner->other.contains(name), name);
+        ++expected;
+        return false;  // Inspect the registry without opening a second camera observer.
+      });
+      Check(begin_pass && end_pass && owner->other.size() == expected && !owner->native_depth_layout_observed
                 && !owner->other.contains("vkCmdPipelineBarrier"),
             "ordinary WSI installs classic passes without the replacement layout hooks");
     }
@@ -1884,6 +1898,7 @@ struct ClassicAttachmentPass {
     if (load_pass) addon::vk::HookedNativeDestroyRenderPass<0>(device, load_pass, nullptr);
     if (pass) addon::vk::HookedNativeDestroyRenderPass<0>(device, pass, nullptr);
     if (view) addon::vk::HookedNativeDestroyImageView<0>(device, view, nullptr);
+    addon::vk::camera_vk::Close(device);
     std::unique_lock lock(addon::vk::native_wsi_mutex);
     addon::vk::native_wsi_devices.erase(device);
     addon::vk::native_wsi_hooks.clear();
@@ -2495,6 +2510,9 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     addon::vk::present_windows.windows.erase(window.identity.native);
     const auto* shadow = draw_pass ? addon::vk::Shadow(&list) : nullptr;
     if (draw_pass) {
+      std::cout << "attachment frame=" << frame_id << " observing=" << observing
+                << " draws=" << (shadow ? shadow->attachment_depth_draws : 0)
+                << " recorded=" << (shadow && shadow->attachment_depth_recording) << '\n';
       Check(shadow && shadow->attachment_depth_draws == (observing ? ::scene_feed::live_policy::kMinSceneDraws : 0u)
                 && bool(shadow->attachment_depth_recording) == observing
                 && (!observing || !shadow->attachment_depth_recording->latest.load()),
@@ -2615,10 +2633,13 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     advance(native);
     return true;
   };
+  // Only the first acquisition follows SDK depth. Check its holdoff before
+  // warming up AMD, since an accepted attachment-only frame ends the holdoff.
   bool flow_ready = false;
-  for (uint32_t i = 0; i < 12 && !flow_ready; ++i) flow_ready = sample_attachment(Attachment::ACTIVE);
-  Check(flow_ready, "actual AMD warm-up completes with discovered D24S8");
-  Check(sample_attachment(Attachment::UNOBSERVED), "submitted SDK depth suspends attachment observation");
+  for (uint32_t i = 0; i <= 12 && !flow_ready; ++i) {
+    flow_ready = sample_attachment(i == 0 ? Attachment::UNOBSERVED : Attachment::ACTIVE);
+  }
+  Check(flow_ready && sample_attachment(Attachment::ACTIVE), "AMD motion and discovered D24S8 follow the SDK holdoff");
   Check(sample_attachment(Attachment::DISABLED) && sample_attachment(Attachment::REOPENED)
             && sample_attachment(Attachment::ACTIVE),
         "AMD motion survives discovery off, stale generation rejection and depth recovery");
