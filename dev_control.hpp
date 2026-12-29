@@ -1141,6 +1141,21 @@ inline Json SceneCapture(const Json& request) {
           && resolved == census_directory && dev_census::Save(census_directory));
     }
     result = dev_census::Status();
+  } else if (action == "layer_pixels" || action == "layer_cancel") {
+    namespace timing = temporal_backend::xefg_stage_timing;
+    uint32_t origin = timing::NO_LAYER_REQUEST;
+    if (action == "layer_pixels") {
+      const auto left = request.value("left", Json(nullptr));
+      const auto top = request.value("top", Json(nullptr));
+      constexpr auto limit = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION - timing::LAYER_SIDE;
+      if (!left.is_number_unsigned() || left > limit || !top.is_number_unsigned() || top > limit) {
+        return {{"ok", false}, {"reason", "invalid_layer_region"}};
+      }
+      origin = left.get<uint32_t>() | (top.get<uint32_t>() << 16);
+    }
+    timing::requested_layer_pixel.store(origin, std::memory_order_relaxed);
+    result["armed"] = origin != timing::NO_LAYER_REQUEST;
+    accepted = true;
   } else if (action == "compare") {
     const auto source = request.find("source");
     if (source == request.end() || !source->is_string()) return {{"ok", false}, {"reason", "invalid_comparison"}};

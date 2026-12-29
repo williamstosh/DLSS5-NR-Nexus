@@ -48,7 +48,7 @@ bool IsVfgTask(std::wstring_view name) {
       || name == L"StandaloneXeFGNrCopy11" || name == L"StandaloneXeFGNrEvaluate"
       || name == L"StandaloneXeFGGuideSource" || name == L"AmdFlowDx11NrUse" || name == L"SceneConsumer"
       || name == L"StandaloneXeFGGuideAccepted" || name == L"StandaloneXeFGGuidePixels"
-      || name == L"StandaloneFsrGenerate"
+      || name == L"StandaloneFsrGenerate" || name == L"StandaloneXeFGLayerPixels"
       || name == L"SceneLayerDx11Take" || name == L"SceneLayerDx12Take" || name == L"SceneLayerStagedProbe"
       || name == L"SceneCameraOwners11" || name == L"SceneMotionReading" || name == L"StandaloneXeFGIngressPrepare"
       || name == L"SceneSparseTransfer" || name == L"SceneSparsePixels" || name == L"SceneSparseSrEvaluate"
@@ -302,15 +302,16 @@ struct Reader {
       const auto& property = info->EventPropertyInfoArray[i];
       const auto name = MetadataText(property.NameOffset, size);
       if (name == L"Pixels" && i + 1 == info->TopLevelPropertyCount
-          && (task == L"SceneSparsePixels" || task == L"StandaloneXeFGGuidePixels")) {
+          && (task == L"SceneSparsePixels" || task == L"StandaloneXeFGGuidePixels" || task == L"StandaloneXeFGLayerPixels")) {
         // TraceLoggingBinary has a USHORT length prefix. TDH may expose that
         // prefix as a separate scalar immediately before the binary field.
-        const auto bytes = (task == L"SceneSparsePixels" ? 9u : 10u) * 64u * 16u;
+        const auto bytes = task == L"StandaloneXeFGLayerPixels" ? 2u * 4u * 64u * 64u
+                                                               : (task == L"SceneSparsePixels" ? 9u : 10u) * 64u * 16u;
         if (remaining == bytes + 2 && ReadScalar<uint16_t>(data, 0) == bytes) {
           data += 2;
           remaining -= 2;
         }
-        if (remaining != bytes) throw std::runtime_error("Unexpected guide pixel payload");
+        if (remaining != bytes) throw std::runtime_error("Unexpected scene pixel payload");
         constexpr char HEX[] = "0123456789abcdef";
         xml += "<Data Name=\"Pixels\">";
         for (ULONG j = 0; j < bytes; ++j) {

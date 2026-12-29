@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -339,6 +340,12 @@ struct GuideSampleResource {
   D3D12_RESOURCE_STATES state;
 };
 
+// The protected capture arms one pair between measurement intervals. The
+// tag-list slot already owns the resources, readback and completion fence.
+inline constexpr uint32_t LAYER_SIDE = 64;
+inline constexpr uint32_t NO_LAYER_REQUEST = UINT32_MAX;
+inline std::atomic<uint32_t> requested_layer_pixel{NO_LAYER_REQUEST};
+
 class GuideSample {
  public:
   bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, const GuideSampleIdentity& identity,
@@ -373,14 +380,7 @@ class GuideSample {
       if (!fixed_pixels_) return false;
     }
     const auto stride = identity.fixed_view ? FIXED_STRIDE : PLANE_STRIDE;
-    if (readback_ == nullptr || readback_->GetDesc().Width != stride * guides.size()) {
-      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK};
-      const D3D12_RESOURCE_DESC buffer{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
-          .Width = stride * guides.size(), .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
-          .SampleDesc = {.Count = 1}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-      if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                nullptr, IID_PPV_ARGS(&readback_)))) return false;
-    }
+    if (!Reserve(device, stride * guides.size())) return false;
     if (identity.sparse_view) {
       // Use the same lower-third boundary at both readers to capture
       // foreground motion and the surrounding camera reprojection together.
@@ -397,7 +397,50 @@ class GuideSample {
       const uint32_t y = top + (height - SAMPLE_HEIGHT) * band / 2;
       region_ = {x, y, 0, x + SAMPLE_WIDTH, y + SAMPLE_HEIGHT, 1};
     }
+    layer_format_ = DXGI_FORMAT_UNKNOWN;
     identity_ = identity;
+    Copy(list, guides, formats, stride);
+    return true;
+  }
+
+  bool RecordLayers(ID3D12Device* device, ID3D12GraphicsCommandList* list, const GuideSampleIdentity& identity,
+                    uint32_t left, uint32_t top, uint32_t width, uint32_t height,
+                    const std::array<GuideSampleResource, 2>& pair) noexcept {
+    auto position = requested_layer_pixel.load(std::memory_order_relaxed);
+    if (position == NO_LAYER_REQUEST || fence_value_ || !Enabled()) return false;
+    const uint32_t x = position & 0xffff, y = position >> 16;
+    if (x + LAYER_SIDE > width || y + LAYER_SIDE > height) return false;
+    const auto format = pair[0].texture->GetDesc().Format;
+    if (format != DXGI_FORMAT_R10G10B10A2_UNORM && format != DXGI_FORMAT_R8G8B8A8_UNORM
+        && format != DXGI_FORMAT_B8G8R8A8_UNORM) return false;
+    for (const auto& input : pair) {
+      const auto desc = input.texture->GetDesc();
+      if (desc.Format != format || desc.SampleDesc.Count != 1 || uint64_t{left} + width > desc.Width
+          || uint64_t{top} + height > desc.Height) return false;
+    }
+    if (!requested_layer_pixel.compare_exchange_strong(position, NO_LAYER_REQUEST, std::memory_order_relaxed)
+        || !Reserve(device, 2 * LAYER_STRIDE)) return false;
+    layer_format_ = format;
+    identity_ = identity;
+    region_ = {left + x, top + y, 0, left + x + LAYER_SIDE, top + y + LAYER_SIDE, 1};
+    Copy(list, pair, std::array{format, format}, LAYER_STRIDE);
+    return true;
+  }
+
+ private:
+  bool Reserve(ID3D12Device* device, size_t bytes) noexcept {
+    if (readback_ && readback_->GetDesc().Width >= bytes) return true;
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK};
+    const D3D12_RESOURCE_DESC buffer{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes,
+        .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {.Count = 1},
+        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback_)));
+  }
+
+  template <size_t N>
+  void Copy(ID3D12GraphicsCommandList* list, const std::array<GuideSampleResource, N>& guides,
+            const std::array<DXGI_FORMAT, N>& formats, size_t stride) noexcept {
     list_ = reinterpret_cast<uintptr_t>(list);
     for (size_t plane = 0; plane < guides.size(); ++plane) {
       const auto& guide = guides[plane];
@@ -419,9 +462,9 @@ class GuideSample {
         list->ResourceBarrier(1, &barrier);
       }
     }
-    return true;
   }
 
+ public:
   void Submitted(uint64_t completion_value) noexcept {
     fence_value_ = completion_value;
   }
@@ -434,9 +477,24 @@ class GuideSample {
     if (completed == UINT64_MAX || !Enabled()
         || (identity_.fixed_view && !(identity_.sparse_view ? SparseGuideSamplesEnabled() : FixedGuideSamplesEnabled()))) return;
     const auto stride = identity_.fixed_view ? FIXED_STRIDE : PLANE_STRIDE;
-    const D3D12_RANGE range{0, stride * FORMATS.size()};
+    const D3D12_RANGE range{0, layer_format_ != DXGI_FORMAT_UNKNOWN ? 2 * LAYER_STRIDE : stride * FORMATS.size()};
     void* data = nullptr;
     if (FAILED(readback_->Map(0, &range, &data)) || data == nullptr) return;
+    const D3D12_RANGE no_writes{0, 0};
+    if (layer_format_ != DXGI_FORMAT_UNKNOWN) {
+      TraceLoggingWrite(Provider(), "StandaloneXeFGLayerPixels", TraceLoggingLevel(5),
+          TraceLoggingUInt64(identity_.context, "Context"), TraceLoggingUInt32(identity_.present_id, "PresentId"),
+          TraceLoggingUInt64(identity_.epoch, "Epoch"), TraceLoggingUInt64(identity_.sequence, "Sequence"),
+          TraceLoggingUInt64(identity_.color_version, "ColorVersion"), TraceLoggingUInt64(list_, "TagList"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(fence), "Fence"), TraceLoggingUInt64(submitted, "FenceValue"),
+          TraceLoggingUInt64(completed, "Completed"), TraceLoggingUInt64(resources_[0], "BackBuffer"),
+          TraceLoggingUInt64(resources_[1], "TaggedHudless"), TraceLoggingUInt32(layer_format_, "Format"),
+          TraceLoggingUInt32(region_.left, "Left"), TraceLoggingUInt32(region_.top, "Top"),
+          TraceLoggingUInt32(LAYER_SIDE, "Width"), TraceLoggingUInt32(LAYER_SIDE, "Height"),
+          TraceLoggingBinary(data, 2 * LAYER_STRIDE, "Pixels"));
+      readback_->Unmap(0, &no_writes);
+      return;
+    }
     // Both motion planes are tightly packed FP16 XY. The final plane is either
     // the R8 coverage read by normalization or the FP16 depth tagged for XeFG.
     const uint32_t width = region_.right - region_.left;
@@ -451,7 +509,6 @@ class GuideSample {
         write += row_bytes;
       }
     }
-    const D3D12_RANGE no_writes{0, 0};
     readback_->Unmap(0, &no_writes);
     if (identity_.normalization) {
       TraceLoggingWrite(Provider(), "SceneSparsePixels", TraceLoggingLevel(5),
@@ -508,6 +565,8 @@ class GuideSample {
   static constexpr uint32_t FIXED_HEIGHT = FIXED_REGION.bottom - FIXED_REGION.top;
   static constexpr size_t PLANE_STRIDE = 2 * D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
   static constexpr size_t FIXED_STRIDE = FIXED_HEIGHT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+  static constexpr size_t LAYER_STRIDE = LAYER_SIDE * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+  static_assert(LAYER_SIDE * 4 == D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
   using FixedPixels = std::array<uint16_t, 5 * FIXED_WIDTH * FIXED_HEIGHT>;
   static_assert(FIXED_WIDTH >= SAMPLE_WIDTH && FIXED_HEIGHT >= SAMPLE_HEIGHT);
   static_assert(FIXED_WIDTH * 2 * sizeof(uint16_t) <= D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
@@ -517,6 +576,7 @@ class GuideSample {
   Microsoft::WRL::ComPtr<ID3D12Resource> readback_;
   std::unique_ptr<FixedPixels> fixed_pixels_;
   GuideSampleIdentity identity_;
+  DXGI_FORMAT layer_format_ = DXGI_FORMAT_UNKNOWN;
   std::array<uint64_t, 3> resources_{};
   std::array<D3D12_RESOURCE_STATES, 3> states_{};
   D3D12_BOX region_{};

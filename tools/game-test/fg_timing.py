@@ -365,7 +365,8 @@ SCENE_TASKS = frozenset(("SceneConsumer", "AmdFlowDx11NrUse", "StandaloneXeFGNrE
                          "StandaloneXeFGNrCopy11", "StandaloneXeFGGuideSource", "StandaloneXeFGGuideAccepted",
                          "StandaloneFsrGenerate", "SceneLayerDx11Take", "SceneLayerDx12Take", "SceneLayerStagedProbe",
                          "SceneCameraOwners11", "SceneMotionReading", "StandaloneXeFGIngressPrepare",
-                         "StandaloneXeFGGuidePixels", "SceneSparseTransfer", "SceneSparsePixels", "SceneSparseSrEvaluate"))
+                         "StandaloneXeFGGuidePixels", "StandaloneXeFGLayerPixels", "SceneSparseTransfer",
+                         "SceneSparsePixels", "SceneSparseSrEvaluate"))
 
 
 def read_vfg_trace(path, pid, *, include_scene=False):

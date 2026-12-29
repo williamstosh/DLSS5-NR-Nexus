@@ -370,7 +370,24 @@ def measure(out, owner, target, meta, client, check, stop):
                 sample = dict(name=f'{i:02}-{motion}', inputs=[], complete=False)
                 meta['samples'].append(sample)
                 boundary(sample, 'before')
-                wait(.8)
+                position = meta['plan']['options'].get('layer_pixels')
+                if position is None:
+                    wait(.8)
+                else:
+                    # Keep both the GPU copy and the pipe command out of the
+                    # timed interval. No HUD-less tag is a valid observation.
+                    probe = sample['layer_pixels'] = dict(position=position, request_qpc=vfg.clock())
+                    try:
+                        armed = client.scene_feed('layer_pixels', layer_pixels=position,
+                                                  deadline=min(stop, time.monotonic() + client.timeout))
+                        if not armed['ok']:
+                            raise RuntimeError('Layer sample request rejected')
+                        probe['armed_qpc'] = vfg.clock()
+                        wait(.8)
+                    finally:
+                        if not client.scene_feed('layer_cancel', deadline=min(stop, time.monotonic() + client.timeout))['ok']:
+                            raise RuntimeError('Layer sample cancellation rejected')
+                    probe['cancelled_qpc'] = vfg.clock()
                 check()
                 sample['start'] = vfg.clock()
                 sample_cpu()

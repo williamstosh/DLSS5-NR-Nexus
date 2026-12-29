@@ -46,6 +46,12 @@ def validate_plan(mode, samples, options):
         if type(options.get('enable_nr_after_entry', False)) is not bool:
             raise ValueError('enable_nr_after_entry must be Boolean')
         keys = set(options) - {'enable_nr_after_entry'}
+        if 'layer_pixels' in keys:
+            patch = options['layer_pixels']
+            if (mode != 'read' or options.get('measure') is not True or not isinstance(patch, list)
+                    or len(patch) != 2 or any(type(v) is not int or not 0 <= v <= 16384 - 64 for v in patch)):
+                raise ValueError('Layer pixels require a measured read and a valid 64x64 region')
+            keys.remove('layer_pixels')
         if 'warmup_seconds' in keys:
             if mode != 'read':
                 raise ValueError('Warm-up is a read observation offset')
@@ -100,6 +106,8 @@ def prepare(argv):
     parser.add_argument('--samples', choices=('static', 'turn'), nargs='+', default=['static'])
     read_action = parser.add_mutually_exclusive_group()
     read_action.add_argument('--measure', action='store_true', help='Measure protected read stages with one bounded ETL')
+    parser.add_argument('--layer-pixels', nargs=2, type=int, metavar=('LEFT', 'TOP'),
+                        help='Before each measurement, sample a 64x64 backbuffer and XeFG HUD-less pair in the ETL')
     read_action.add_argument('--sparse-guides', action='store_true',
                              help='Trace a same-raster guide patch from D3D11 decode through normalization and XeFG tags')
     read_action.add_argument('--sr-status', action='store_true', help='Read SR instance counters and driver reports without an ETL')
@@ -122,6 +130,10 @@ def prepare(argv):
     args = parser.parse_args(argv)
     options = {key: value for key, value in vars(args).items()
                if key in ('frames', 'shader', 'crop_width', 'crop_height', 'warmup_seconds') and value is not None}
+    if args.layer_pixels is not None:
+        if not args.measure:
+            parser.error('--layer-pixels requires --measure')
+        options['layer_pixels'] = args.layer_pixels
     if args.sparse_guides:
         if args.mode != 'dx11':
             parser.error('--sparse-guides requires --mode dx11')
@@ -206,7 +218,8 @@ def load_plan(run, game, *, steam_scene=None):
         raise ValueError('Expected a protected D3D11 or D3D12 gameplay scene for a census')
     if plan['options'].get('native_view') and not witcher_run:
         raise ValueError('Native view requires a protected Witcher 3 acceptance run')
-    if (witcher_run and plan['mode'] == 'read' and plan['options'].keys() == {'measure', 'sampler_sha256'}):
+    read_keys = plan['options'].keys() - {'layer_pixels'}
+    if witcher_run and plan['mode'] == 'read' and read_keys == {'measure', 'sampler_sha256'}:
         return plan
     if (game == 'witcher3' and plan['mode'] == 'read' and plan['options'].get('sr_status')
             and 'profile_slots' not in plan['options']):
@@ -214,7 +227,7 @@ def load_plan(run, game, *, steam_scene=None):
     if game == 're4-dx12' and plan['mode'] == 'read':
         if set(plan['samples']) == {'static'} and set(plan['options']) == {'sr_status', 'sampler_sha256'}:
             return plan
-        if steam_scene == 'checkpoint' and set(plan['options']) in (
+        if steam_scene == 'checkpoint' and read_keys in (
                 {'measure', 'sampler_sha256'}, {'sr_status', 'sampler_sha256'}, {'toggle'}):
             return plan
     if game == 'bg3-vulkan' and plan['mode'] == 'read' and set(plan['samples']) == {'static'}:

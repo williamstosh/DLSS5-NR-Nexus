@@ -31,6 +31,17 @@ class SceneFeedTests(unittest.TestCase):
     def prepare(self, *args):
         return capture.prepare(['--output-root', str(self.base), *args])
 
+    def test_layer_pixels_follow_the_protected_measurement_scope(self):
+        folder = self.prepare('--mode', 'read', '--measure', '--layer-pixels', '320', '84')
+        plan = capture.load_plan(folder / 'run', 're4-dx12', steam_scene='checkpoint')
+        self.assertEqual(plan['options']['layer_pixels'], [320, 84])
+        with self.assertRaises(ValueError):
+            capture.load_plan(folder / 'run', 're4-dx12', steam_scene='window')
+        with self.assertRaises(ValueError):
+            capture.validate_plan('read', ['static'], {'layer_pixels': [0, 0]})
+        with self.assertRaises(ValueError):
+            capture.validate_plan('read', ['static'], dict(plan['options'], layer_pixels=[16321, 0]))
+
     def start(self, mode='dx11', samples=('static',), game='stray', enable_nr=False, measure=False, toggle=None,
               sr_status=False, profile_slots=None, native_view=False, slot_images=False, stray_meow_prompt=False, warmup_seconds=None,
               sparse_guides=False):

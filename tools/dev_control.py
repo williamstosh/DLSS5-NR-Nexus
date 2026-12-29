@@ -471,11 +471,19 @@ class Client:
         return self._mutation(request, deadline)
 
     def scene_feed(self, action, *, output_directory=None, frames=None, shader=None,
-                   crop_width=None, crop_height=None, source=None, deadline=None):
+                   crop_width=None, crop_height=None, source=None, layer_pixels=None, deadline=None):
         """Inspect Scene Feed, select a DEV comparison, or record a dispatch or resource census."""
-        if action not in ('arm', 'status', 'cancel', 'read', 'compare', 'census_arm', 'census_status', 'census_cancel'):
+        if action not in ('arm', 'status', 'cancel', 'read', 'compare', 'census_arm', 'census_status', 'census_cancel',
+                          'layer_pixels', 'layer_cancel'):
             raise ValueError('Unknown scene_feed action')
         request = dict(id=str(uuid.uuid4()), op='scene_feed', action=action)
+        if action == 'layer_pixels':
+            if (not isinstance(layer_pixels, (list, tuple)) or len(layer_pixels) != 2
+                    or any(type(v) is not int or not 0 <= v <= 16384 - 64 for v in layer_pixels)):
+                raise ValueError('Expected the top left of a 64x64 layer sample')
+            request.update(left=layer_pixels[0], top=layer_pixels[1])
+        elif layer_pixels is not None:
+            raise ValueError('Layer coordinates apply only to layer_pixels')
         if action == 'compare':
             if source not in ('auto', 'estimated', 'native'):
                 raise ValueError('compare requires source auto, estimated, or native')

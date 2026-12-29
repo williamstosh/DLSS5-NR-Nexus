@@ -68,6 +68,19 @@ class ClientTests(unittest.TestCase):
                 client.scene_feed(action, **args)
         self.assertEqual(len(self.transport.requests), 3)
 
+    def test_layer_pixel_pair_is_an_explicit_scene_request(self):
+        client = self.client()
+        client.scene_feed('layer_pixels', layer_pixels=(0, 8192))
+        sent = self.transport.requests[-1]
+        self.assertEqual(sent, dict(op='scene_feed', action='layer_pixels', id=sent['id'], left=0, top=8192))
+        client.scene_feed('layer_cancel')
+        self.assertEqual(self.transport.requests[-1]['action'], 'layer_cancel')
+        for action, patch in [('read', [0, 0]), ('layer_pixels', [-1, 0]), ('layer_pixels', [0, 16321]),
+                              ('layer_pixels', [True, 0]), ('layer_pixels', None)]:
+            with self.assertRaises(ValueError):
+                client.scene_feed(action, layer_pixels=patch)
+        self.assertEqual(len(self.transport.requests), 2)
+
     def test_scene_feed_lost_comparison_queries_only_the_original_receipt(self):
         def handle(request):
             if request['op'] == 'scene_feed':

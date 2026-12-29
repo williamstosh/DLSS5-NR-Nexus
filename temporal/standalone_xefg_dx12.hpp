@@ -1868,6 +1868,16 @@ class Window {
             {{{frame.motion.texture, frame.motion.state}, {sdk_motion.texture, sdk_motion.state},
               {sdk_depth.texture, sdk_depth.state}}});
       }
+      // The SDK reads the proxy buffer, not the ingress base. A HUD-less
+      // tag rules out split_guides, so record_base has already run here.
+      if (!sample_this_list && frame.hudless.texture && frame.hudless.offset.x == frame.base.offset.x
+          && frame.hudless.offset.y == frame.base.offset.y) {
+        sample_this_list = slot.guide_sample.RecordLayers(device_.Get(), slot.commands.Get(),
+            {.context = reinterpret_cast<uintptr_t>(context_), .epoch = frame.source_epoch,
+             .sequence = frame.source_sequence, .color_version = frame.color_version, .present_id = frame.present_id},
+            frame.base.offset.x, frame.base.offset.y, base_extent.x, base_extent.y,
+            {{{target.Get(), D3D12_RESOURCE_STATE_PRESENT}, {frame.hudless.texture, frame.hudless.state}}});
+      }
       if (timing_this_list) slot.timing.Mark(slot.commands.Get(), 2);
 #endif
       const auto tag = [&](const xefg_swapchain_d3d12_resource_data_t& data) {
