@@ -1276,6 +1276,7 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
   const float font = ImGui::GetFontSize();
   const float gap = (std::max)(ImGui::GetStyle().ItemSpacing.x, font * .42f);
   const float pad = font * .50f;
+  const float row_pad = font * .42f;
   const float icon = font * .9f;
   const float text_x = origin.x + pad + icon + gap;
   const float right = origin.x + width - pad;
@@ -1298,8 +1299,8 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
   const float content = columns ? (std::max)(label_height, detail_height)
       : label_height + (detail.empty() ? 0.f : gap * .30f + detail_height);
   const float frame = ImGui::GetFrameHeight();
-  const float row_height = pad * 2.f + (stack_action ? content + gap + frame : (std::max)(frame, content));
-  const float text_y = origin.y + pad + (stack_action ? 0.f : ((std::max)(frame, content) - content) * .5f);
+  const float row_height = row_pad * 2.f + (stack_action ? content + gap + frame : (std::max)(frame, content));
+  const float text_y = origin.y + row_pad + (stack_action ? 0.f : ((std::max)(frame, content) - content) * .5f);
   const float label_y = columns ? text_y + (content - label_height) * .5f : text_y;
   auto* draw = ImGui::GetWindowDrawList();
   draw->AddRectFilled(screen, ImVec2(screen.x + width, screen.y + row_height),
@@ -1320,7 +1321,7 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
     color.Color(ImGuiCol_Text, feature.tone == CardTone::kIdle ? CurrentTheme().MetricValueColor() : ToneColor(feature.tone));
     if (columns) {
       const float divider = screen.x + detail_x - origin.x - gap;
-      draw->AddLine(ImVec2(divider, screen.y + pad), ImVec2(divider, screen.y + row_height - pad),
+      draw->AddLine(ImVec2(divider, screen.y + row_pad), ImVec2(divider, screen.y + row_height - row_pad),
                     ToU32(CurrentTheme().stroke));
     }
     ImGui::SetCursorPos(ImVec2(detail_x, columns ? text_y + (content - detail_height) * .5f
@@ -1336,7 +1337,7 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
     }
   }
   ImGui::SetCursorPos(ImVec2(right - action_width,
-      origin.y + pad + (stack_action ? content + gap : ((std::max)(frame, content) - frame) * .5f)));
+      origin.y + row_pad + (stack_action ? content + gap : ((std::max)(frame, content) - frame) * .5f)));
   ImGui::SetNextItemWidth(action_width);
   return {.origin = origin, .bottom = origin.y + row_height};
 }

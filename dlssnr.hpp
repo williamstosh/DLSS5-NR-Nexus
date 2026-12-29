@@ -46259,6 +46259,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       ImGui::SetCursorPos(ImVec2(top.x, (std::max)(profiles_end, ImGui::GetCursorPosY())));
       ImGui::Dummy(ImVec2(0.f, 0.f));
       if (monitor) ToggleMonitor();
+      ui::SectionGap();
       ui::SectionCaption("Core features", nullptr, false, true);
       char nr_title[256];
       ui::FormatCardTitle(nr_title, sizeof(nr_title), card);
