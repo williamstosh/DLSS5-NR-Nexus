@@ -6238,10 +6238,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         visit_page(ui::menu_navigation::Page::GENERAL);
       };
       constexpr std::array<unsigned, 7> factory_keys{VK_F6, VK_F3, 0, 0, VK_F10, VK_F8, VK_F7};
+      const auto visible_shortcut = [&](const char* key) {
+        auto row = find(key);
+        const auto center = row.rect.GetCenter();
+        if (row.window != nullptr && !row.window->InnerClipRect.Contains(center)) {
+          ImGui::SetScrollY(row.window, row.window->Scroll.y
+              + center.y - row.window->InnerClipRect.GetCenter().y);
+          frame();
+          frame();
+          row = find(key);
+        }
+        return row;
+      };
       const auto check_factory_keys = [&](bool restored) {
         for (size_t i = 0; i < factory_keys.size(); ++i) {
           const auto expected = factory_keys[i];
-          const auto row=find(settings[i]->key);
+          const auto row = visible_shortcut(settings[i]->key);
           if(settings[i]->fallback!=expected||settings[i]->Get()!=expected
               ||!row.label.starts_with(runtime::VirtualKeyName(expected)+"###")){
             std::printf("shortcut row key=%s expected=%u actual=%g fallback=%g rendered=%s\n",
@@ -6257,7 +6269,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
       };
       check_factory_keys(false);
-      check(settings[8]->Get() == (0x100u | VK_F12) && find(settings[8]->key).label.starts_with("Ctrl+F12"),
+      check(settings[8]->Get() == (0x100u | VK_F12) && visible_shortcut(settings[8]->key).label.starts_with("Ctrl+F12"),
             "the window shortcut displays its actual new binding");
       float previous_bottom = find(settings[0]->key).rect.Max.y;
       for (const auto* setting : {settings[6], settings[4], settings[5], settings[2], settings[3], settings[1]}) {
