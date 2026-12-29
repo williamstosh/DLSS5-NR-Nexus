@@ -304,7 +304,7 @@ int main() {
             const bool hovered = ImGui::IsItemHovered();
             const bool held = ImGui::IsItemActive() && hovered;
             const ImU32 text = ImGui::GetColorU32(palette.text_primary);
-            const ImVec4 background = (selected ? (hovered && !held ? palette.bg_control_active : palette.node_selected)
+            const ImVec4 background = (selected ? (held ? palette.node_selected : palette.SelectedSurface())
                                                 : (held ? palette.bg_control_active : hovered ? palette.bg_control_hover : palette.bg_control));
             bool has_text = false, has_background = false;
             for (int vertex = first_vertex; vertex < draw->VtxBuffer.Size; ++vertex) {
