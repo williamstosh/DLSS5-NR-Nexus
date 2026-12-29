@@ -2276,6 +2276,18 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         std::printf("overview after Custom 3: actual=%08x monitor=%08x\n", nav_context->NavId, monitor.id);
       }
       check(nav_context->NavId == monitor.id, "Down from Custom 3 reaches the compact monitor action");
+      const auto shows_monitor_tip=[&]{
+        const std::string hint=ui::Tr("Open the movable runtime monitor. Diagnostics remain available separately.");
+        return std::ranges::any_of(tooltip_text,[&](const auto& line){return line.find(hint)!=std::string::npos;});
+      };
+      check(!shows_monitor_tip(),"actual controller focus does not show monitor tooltip immediately");
+      for(int tick=0;tick<40;++tick)frame();
+      check(shows_monitor_tip(),"actual controller focus shows monitor tooltip after 0.6 seconds stationary");
+      controller_fixture->buttons=XINPUT_GAMEPAD_DPAD_RIGHT;
+      frame();
+      check(!shows_monitor_tip(),"actual ongoing controller navigation hides monitor tooltip");
+      controller_fixture->buttons=0;
+      frame();
       focus_item(find("open_presets"));
       press(XINPUT_GAMEPAD_A);
       check(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel),
