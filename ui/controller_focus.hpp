@@ -37,7 +37,6 @@ struct FocusState {
   std::string_view setting;
   std::vector<FocusCandidate> candidates;
   ImDrawList* scrolling = nullptr;
-  ImVec2 clip_lo{}, clip_hi{};
   float delta = 0.f;
 };
 inline FocusState focus;
@@ -96,9 +95,6 @@ inline void Scroll() {
       * ImGui::GetIO().DeltaTime, 0.f, ImGui::GetScrollMaxY());
   if (desired == current) return;
   focus.scrolling = ImGui::GetWindowDrawList();
-  focus.clip_lo = ImGui::GetWindowPos();
-  const auto size = ImGui::GetWindowSize();
-  focus.clip_hi = ImVec2(focus.clip_lo.x + size.x, focus.clip_lo.y + size.y);
   focus.delta = desired - current;
   ImGui::SetScrollY(desired);
 }
@@ -121,8 +117,13 @@ inline void FinishScroll() {
     return;
   }
   const auto visible = [&](const FocusCandidate& candidate) {
-    return candidate.lo.y - focus.delta >= focus.clip_lo.y
-        && candidate.hi.y - focus.delta <= focus.clip_hi.y;
+    // The child can be clipped by its parent, padding and scrollbars. Query
+    // the negotiated host's actual clip instead of comparing to its outer
+    // window rectangle. Two interior points test the entire vertical span.
+    const float x = (candidate.lo.x + candidate.hi.x) * .5f;
+    const ImVec2 top(x, candidate.lo.y - focus.delta + .5f);
+    const ImVec2 bottom(x, candidate.hi.y - focus.delta - .5f);
+    return ImGui::IsRectVisible(top, top) && ImGui::IsRectVisible(bottom, bottom);
   };
   const auto active = std::ranges::find_if(focus.candidates, [&](const auto& candidate) {
     return candidate.key == focus.selected;
