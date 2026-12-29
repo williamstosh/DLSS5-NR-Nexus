@@ -1251,15 +1251,20 @@ class Tracker {
       // Prefer a directly related depth when the graph identifies one.
       // An absent graph edge does not invalidate the current depth pick.
       uint64_t visible = last.directedDepth;
+      auto preferred = scene.Preferred(false, frame.sequence);
       if (!visible && displayed && !last.incomplete) {
-        const auto preferred = scene.Preferred(false, frame.sequence);
         const bool compared = preferred && scene.feedback.Verified(false, frame.sequence) == preferred;
-        const auto suggested = hint(hinted_depth);
-        const auto linked = compared ? preferred : suggested ? suggested
-            : scene.DepthFits(preferred) ? preferred : last.depth.Winner();
+        const auto linked = compared || scene.DepthFits(preferred) ? preferred : last.depth.Winner();
         for (size_t i = 0; i < depth_count; ++i) {
           const auto key = depths[i].key;
-          if (key == linked || (!linked && key == depth_source.Selected() && scene.DepthFits(key))) visible = key;
+          if (key == linked || (!linked && key == selected && scene.DepthFits(key))) visible = key;
+        }
+        // Only break an unresolved tie among captured leaders. Keep a
+        // viable main channel live when the hint is the comparison image.
+        const auto suggested = hint(hinted_depth);
+        if (!linked && suggested && (suggested == selected || suggested == probing) && scene.DepthFits(suggested)) {
+          preferred = suggested;
+          if (!visible) visible = suggested;
         }
       }
       // Color can be uploaded independently. A single full-size depth
@@ -1267,7 +1272,7 @@ class Tracker {
       if (!displayed || local_depths != 1 || last.HasLinks(false)) standalone = 0;
       proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible,
                                                     standalone, available,
-                                                    scene.Preferred(false, frame.sequence),
+                                                    preferred,
                                                     other_output && !last.visited && !last.incomplete,
                                                     last.directedDepth != 0);
       // CloseStats, Capture and Discovery::Alternative. A burst compares

@@ -122,6 +122,8 @@ void Replay(Probe test, bool demand = true, ID3D11DeviceContext* context = nullp
   probe = test;
   discovery::Tracker tracker;
   std::array<ComPtr<ID3D11Texture2D>, 2> depth;
+  program::Tag post_shader;
+  Resources post_inputs;
   if (context) {
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
@@ -130,6 +132,17 @@ void Replay(Probe test, bool demand = true, ID3D11DeviceContext* context = nullp
                               .BindFlags = D3D11_BIND_DEPTH_STENCIL};
     for (auto& image : depth) {
       Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &image)), "depth candidate");
+    }
+    post_inputs.inputs[2] = depth[1];
+    if (test.state == db::State::LEARNING) {
+      // A later post effect has a valid auxiliary depth read. Its hint
+      // must not displace the graph's stronger temporal depth candidate.
+      auto index = std::make_shared<program::Index>();
+      index->Add(db::Api::DX11, false, program::Hash::FNV32, 0x78ab).Get(db::Field::DEPTH) = {
+          .state = db::State::LEARNING, .slot = 7, .method = "shader.srv", .value = "srv"};
+      program::Publish(std::move(index));
+      post_shader = program::Identify(db::Api::DX11, false, nullptr, 0, 0, 0x78ab);
+      Check(post_shader.entry != 0, "missing auxiliary shader hint");
     }
   }
   for (uint64_t n = 1; n <= 7; ++n) {
@@ -166,15 +179,21 @@ void Replay(Probe test, bool demand = true, ID3D11DeviceContext* context = nullp
     if (context) {
       post.inputs[2] = pass.inputs[2];
       post.inputs[2].id = 6;
+      post.inputs[2].slot = 7;
+      post.shader.program = post_shader;
       ++post.input_count;
     }
     post.outputs[0] = Plane(30, 0, DXGI_FORMAT_R8G8B8A8_UNORM, Kind::COLOR);
-    tracker.Record(&post);
+    tracker.Record(&post, false, nullptr, nullptr, &post_inputs);
     if (n == 6) {
       tracker.scene.feedback.Observe(3, true, n);
       tracker.measured_motion_key = 3;
     }
     const auto result = tracker.Finish(30, context);
+    if (post_shader.entry && n == 4) {
+      Check(tracker.scene.last.depth.Winner() == 2 && result.independent_depth == 2 && result.other_depth == 6,
+            "a lower-ranked learning hint suppressed the displayed main depth or its comparison");
+    }
     Check(result.confirmed == (n >= 4 && n < 7), "history, write and display proof");
     if (!result.confirmed) continue;
     Check(pass.graph.color == 1 && pass.graph.motion == 3 && pass.graph.depth == 2 && pass.graph.history == 5,
@@ -199,6 +218,7 @@ void Replay(Probe test, bool demand = true, ID3D11DeviceContext* context = nullp
     }
     Check(!probe.bad, "rule exchange contract");
   }
+  if (post_shader.entry) program::Publish(nullptr);
   for (auto field : {db::Field::PASS, db::Field::HISTORY, db::Field::MOTION, db::Field::DEPTH}) {
     const auto& counts = probe[field];
     if (!demand && (field == db::Field::MOTION || field == db::Field::DEPTH)) {
