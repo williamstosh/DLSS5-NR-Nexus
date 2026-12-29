@@ -450,7 +450,7 @@ int main() {
       ImGui::LogToBuffer();
       const auto origin = ImGui::GetCursorPos();
       const float available = ImGui::GetContentRegionAvail().x;
-      ui::DrawOverviewMetrics(fields, available, 2, "F11", origin.x, available, origin.y);
+      ui::DrawOverviewMetrics(fields, available, 2, origin.x, available, origin.y);
       const std::string output = ImGui::GetCurrentContext()->LogBuffer.c_str();
       ImGui::LogFinish();
       check(output.find("Submitted FPS") != std::string::npos

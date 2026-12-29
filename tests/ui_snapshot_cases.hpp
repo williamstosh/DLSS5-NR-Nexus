@@ -2262,8 +2262,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(nav_context->NavId == item.id, "controller fixture focuses the selected real widget");
       };
       // Focus a known actual official button, then drive the same physical
-      // D-pad samples used by the player. The right-aligned action must not
-      // jump ahead of the custom preset row.
+      // D-pad samples used by the player. The relocated monitor shortcut
+      // remains above the presets; official to custom navigation is unchanged.
       const auto official = find(ui::Tr("Max"));
       const auto custom = custom_slot_button(5);
       const auto monitor = find("status_details");
@@ -2274,11 +2274,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                     nav_context->NavId, custom.id, monitor.id);
       }
       check(nav_context->NavId == custom.id, "Down from the official Max preset reaches the actual Custom 3 slot");
+      check(monitor.rect.Max.y <= official.rect.Min.y + 1.f,
+            "the actual monitor link is in the heading guide, before the preset controls");
+      focus_item(monitor);
       press(XINPUT_GAMEPAD_DPAD_DOWN);
-      if (nav_context->NavId != monitor.id) {
-        std::printf("overview after Custom 3: actual=%08x monitor=%08x\n", nav_context->NavId, monitor.id);
-      }
-      check(nav_context->NavId == monitor.id, "Down from Custom 3 reaches the compact monitor action");
+      const auto heading_destination=items.find(nav_context->NavId);
+      check(heading_destination!=items.end()&&heading_destination->second.rect.Min.y>=monitor.rect.Max.y-1.f
+                 &&heading_destination->second.rect.Min.y<=custom.rect.Max.y+1.f,
+            "physical D-pad Down leaves the heading link for the real preset controls");
+      focus_item(find("status_details"));
+      const bool monitor_before=runtime::monitor_requested.load();
+      press(XINPUT_GAMEPAD_A);
+      check(runtime::monitor_requested.load()!=monitor_before, "A activates the actual heading monitor link");
+      focus_item(find("status_details"));
+      press(XINPUT_GAMEPAD_A);
+      check(runtime::monitor_requested.load()==monitor_before, "A closes the same monitor without leaving the Overview");
+      focus_item(find("status_details"));
       const auto shows_monitor_tip=[&]{
         const std::string hint=ui::Tr("Open the movable runtime monitor. Diagnostics remain available separately.");
         return std::ranges::any_of(tooltip_text,[&](const auto& line){return line.find(hint)!=std::string::npos;});
@@ -2626,6 +2637,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto old_overlay = runtime::hud_overlay_open.load();
       const auto old_floating = runtime::floating_menu_open.load();
       const auto old_monitor = runtime::monitor_requested.load();
+      constexpr size_t monitor_index=static_cast<size_t>(pad::ShortcutAction::MONITOR);
+      const auto old_monitor_key=runtime::monitor_hotkey.exchange(VK_F10);
+      const auto old_monitor_chord=pad::feature_chords[monitor_index].exchange(XINPUT_GAMEPAD_BACK|XINPUT_GAMEPAD_DPAD_UP);
+      const auto old_recent=pad::recent_gamepad.exchange(false);
       runtime::hud_overlay_open = true;
       runtime::floating_menu_open = false;
       runtime::monitor_requested = false;
@@ -2665,8 +2680,38 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           return item.second.label == expected || item.second.label.ends_with("###open_nexus_window");
         }), "the guidance is not an interactive control and no direct-open button is created");
       };
+      const auto check_monitor_guide = [&] {
+        frame(); frame();
+        const auto monitor=find("status_details");
+        const auto expected=runtime::BothShortcuts(pad::ShortcutAction::MONITOR);
+        const std::string caption=std::string(ui::Tr("Monitor"))+(expected.key.empty()?"":" · "+expected.key);
+        check(monitor.label.starts_with(caption), "the real monitor link uses its valid current keyboard binding");
+        check(monitor.rect.Max.x<=menu_settings_window()->InnerClipRect.Max.x+1.f
+                 &&monitor.rect.Max.y<=find("open_presets").rect.Min.y+1.f,
+              "monitor text link stays inside the heading guide at narrow width");
+        check(std::ranges::count_if(items,[](const auto& item){
+              return item.second.label.ends_with("###status_details");})==1,
+              "monitor has exactly one interactive action");
+        if(expected.chord){
+          check(monitor.label.starts_with(caption+(expected.key.empty()?" · ":" / ")),
+                "the actual handpad glyph accompanies the monitor link independently of input mode");
+          const auto ink=ui::ShortcutGlyphColors().ink;
+          check(std::ranges::count_if(monitor.window->DrawList->VtxBuffer,[&](const auto& v){
+                return v.col==ink && monitor.rect.Contains(v.pos);})>20,
+                "actual monitor link draws the vector button legend inside its focusable rectangle");
+        } else {
+          check(monitor.label==caption+"###status_details","unbound controller adds no space or separator");
+        }
+      };
       check_guidance();
+      check_monitor_guide();
       if (scenario.language == 1 || scenario.language == ui::kLanguageCount - 1) {
+        pad::recent_gamepad=true;check_monitor_guide();
+        runtime::monitor_hotkey=0;check_monitor_guide();
+        pad::feature_chords[monitor_index]=0;check_monitor_guide();
+        runtime::monitor_hotkey=VK_F10;check_monitor_guide();
+        pad::feature_chords[monitor_index]=XINPUT_GAMEPAD_BACK|XINPUT_GAMEPAD_DPAD_UP;
+        pad::recent_gamepad=false;check_monitor_guide();
         runtime::floating_menu_key = ui::hotkey::kCtrl | ui::hotkey::kAlt | VK_F12;
         pad::menu_chord = pad::kLeftTrigger | pad::kRightTrigger;
         pad::icon_style = 2u;
@@ -2682,7 +2727,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check_guidance();
       }
       interaction = "embedded production Overview read-only dynamic shortcut guidance; physical game not running";
-      restore_floating_fixture = [&, old_key, old_chord, old_icon, old_overlay, old_floating, old_monitor] {
+      restore_floating_fixture = [&, old_key, old_chord, old_icon, old_overlay, old_floating, old_monitor,
+                                  old_monitor_key, old_monitor_chord, old_recent] {
+        runtime::monitor_hotkey=old_monitor_key;
+        pad::feature_chords[monitor_index]=old_monitor_chord;
+        pad::recent_gamepad=old_recent;
         runtime::floating_menu_key = old_key;
         pad::menu_chord = old_chord;
         pad::icon_style = old_icon;
@@ -2729,8 +2778,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       window_evidence.summary.fg=ui::Tr("Not enabled");frame();frame();metric(ui::Tr("Off"));
       window_evidence.summary.fg=ui::Tr("Pending confirmation");frame();frame();metric(ui::Tr("Pending"));
       window_evidence.summary.fg="3x";frame();frame();
-      check(find("status_details").rect.Min.y >= custom_slot_button(5).rect.Max.y,
-            "compact instrument monitor remains after the actual custom row");
+      check(find("status_details").rect.Max.y <= find("open_presets").rect.Min.y+1.f,
+            "the unique monitor link precedes the performance and preset instruments");
       window_evidence.summary.pcl.clear(); frame(); frame();
       metric("—");
       check(std::ranges::none_of(rendered_text, [&](const auto& text) {
@@ -2783,11 +2832,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto monitor = find("status_details");
       const auto custom = find("##custom_slot");
       check(monitor.rect.GetWidth() < menu_settings_window()->InnerRect.GetWidth() * .75f,
-            "the Overview monitor action is a compact right-aligned button, not a full-width bar");
+            "the Overview monitor action is a compact text link, not a full-width bar");
       check(std::ranges::none_of(items, [](const auto& entry) {
         return entry.second.label.ends_with("###open_nexus_window");
       }), "the floating-window action is no longer duplicated in Overview");
-      check(monitor.rect.Min.y >= custom.rect.Max.y, "monitor action follows the custom slot row in both hosts");
+      check(monitor.rect.Max.y <= custom.rect.Min.y, "monitor link precedes the custom slot row in both hosts");
+      check(monitor.rect.Max.x<=body->InnerClipRect.Max.x+1.f,
+            "monitor guide remains inside the real host content width");
       check(items.contains(setting_value_id(body, runtime::kSetHdrBackend)),
             "Overview draws the production HDR quick switch");
       if (wide && scenario.theme == ui::ThemeId::NEON_VIOLET) {
@@ -6505,20 +6556,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const auto monitor = find("status_details");
         const std::string summary = std::string(ui::Tr("Monitor")) + " · " + monitor_key;
         const bool visible = monitor.window->InnerClipRect.Contains(monitor.rect.GetCenter());
-        // The button ID is stable. Its wrapped caption is drawn directly into the window's draw list.
-        const char* remaining = summary.c_str();
-        auto* font = io.Fonts->Fonts[0]->GetFontBaked(font_size);
-        for (const auto& vertex : monitor.window->DrawList->VtxBuffer) {
-          if (!*remaining) break;
-          if (!monitor.rect.Contains(vertex.pos)) continue;
-          unsigned int codepoint = 0;
-          const int bytes = ImTextCharFromUtf8(&codepoint, remaining, nullptr);
-          const auto* glyph = font->FindGlyph(static_cast<ImWchar>(codepoint));
-          if (vertex.uv.x != glyph->U0 || vertex.uv.y != glyph->V0) continue;
-          remaining += bytes;
-          while (*remaining == ' ') ++remaining;
-        }
-        check(visible && !*remaining, "the wide Overview monitor button draws the current shortcut");
+        check(visible && monitor.label.starts_with(summary),
+              "the visible native Overview monitor link carries the current keyboard shortcut");
         const auto set_monitor_open = [&](bool open) {
           if (runtime::monitor_requested.load() == open) return;
           const auto status = find("status_details");

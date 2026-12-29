@@ -642,8 +642,7 @@ inline bool OverviewNumericMultiplier(std::string_view value) {
 }
 // Use the real number strings and translated labels at readable sizes when
 // allocating the overview columns, not a fixed combined-width threshold.
-inline float OverviewMetricsMinimumWidth(const StatusSummaryFields& fields,
-                                          const std::string& monitor_hotkey) {
+inline float OverviewMetricsMinimumWidth(const StatusSummaryFields& fields) {
   const float font=BodyFontSize();
   const float gap=ImGui::GetStyle().ItemSpacing.x;
   float cell=font*3.4f;
@@ -663,9 +662,7 @@ inline float OverviewMetricsMinimumWidth(const StatusSummaryFields& fields,
       cell=(std::max)(cell,ImGui::CalcTextSize(value.data(),value.data()+value.size()).x+font*.12f);
     }
   }
-  const std::string action=std::string(Tr("Monitor"))+
-      (monitor_hotkey.empty()?"":" · "+monitor_hotkey);
-  return (std::max)(3.f*cell+gap*2.f,ImGui::CalcTextSize(action.c_str()).x+ImGui::GetStyle().FramePadding.x*2.f);
+  return 3.f*cell+gap*2.f;
 }
 inline std::string SummaryWarningsLabel(unsigned warnings) {
   char label[256]{};
@@ -697,9 +694,7 @@ inline bool SummaryWarningButton(unsigned warnings,ImVec2 size) {
 // The headline retains its real rate basis (game, submitted, OS or displayed),
 // and unavailable readings never become a synthetic zero.
 inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
-                                unsigned warnings, const std::string& monitor_hotkey,
-                                float action_x, float action_width, float action_y, controller::ChordGlyph glyph = {},
-                                bool* open_diagnostics = nullptr) {
+                                unsigned warnings, float action_x, float action_width, float action_y) {
   const ImVec2 origin = ImGui::GetCursorPos();
   const ImVec2 screen = ImGui::GetCursorScreenPos();
   const float font = BodyFontSize();
@@ -825,46 +820,16 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
     }
   }
   const float y = origin.y + ((3 + columns - 1) / columns) * row_pitch;
-  // Metrics may sit beside the profiles, but the interactive monitor action
-  // belongs after both profile rows in the same spatial navigation domain.
-  const std::string label = std::string(Tr("Monitor"))
-      + (!monitor_hotkey.empty() ? " · " + monitor_hotkey : "");
-  const ImVec2 padding = ImGui::GetStyle().FramePadding;
-  const float glyph_h = ImGui::GetFontSize()*1.05f;
-  const float glyph_w = controller::ChordGlyphWidth(glyph.buttons,glyph_h);
-  const float label_w = ImGui::CalcTextSize(label.c_str()).x;
-  const float button_width = (std::min)(action_width, label_w + padding.x*2.f + (glyph ? gap + glyph_w : 0.f));
-  const float wrap = (std::max)(1.f, button_width - padding.x * 2.f);
-  const bool stack_glyph = glyph && label_w+gap+glyph_w>wrap;
-  const float icon_h = glyph ? FitChordHeight(glyph,glyph_h,wrap) : 0.f;
-  const float icon_w = controller::ChordGlyphWidth(glyph.buttons,icon_h);
-  const auto text_size = ImGui::CalcTextSize(label.c_str(), nullptr, false, wrap);
-  const float body_height = stack_glyph ? text_size.y+gap*.30f+icon_h : (std::max)(text_size.y,icon_h);
-  // Keep the action below every official/custom row while letting it sit
-  // visually at the right-hand end of the compact performance group.
-  ImGui::SetCursorPos(ImVec2(action_x + action_width - button_width, (std::max)(y, action_y)));
-  const bool open = ImGui::Button("###status_details", ImVec2(button_width, body_height + padding.y * 2.f));
-  controller::Track("status_details");
-  const auto at = ImGui::GetItemRectMin();
-  const float text_x = at.x+(button_width-text_size.x-(glyph&&!stack_glyph?gap+icon_w:0.f))*.5f;
-  const float text_y = at.y+padding.y+(stack_glyph?0.f:(body_height-text_size.y)*.5f);
-  ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
-      ImVec2(text_x,text_y), ToU32(CurrentTheme().text_primary), label.c_str(), nullptr, wrap);
-  if(glyph) controller::DrawChordGlyphs(ImGui::GetWindowDrawList(),
-      stack_glyph?ImVec2(at.x+(button_width-icon_w)*.5f,text_y+text_size.y+gap*.30f)
-          :ImVec2(text_x+text_size.x+gap,at.y+padding.y+(body_height-icon_h)*.5f),
-      glyph.buttons,glyph.style,icon_h,ShortcutGlyphColors());
-  const auto name=glyph?controller::ChordName(glyph.buttons,glyph.style):monitor_hotkey;
-  MonitorActionTooltip(fields,name);
-  if(warnings){
-    // The monitor action remains the first control after the preset rows;
-    // a real warning is a separate destination, not part of the toggle.
-    const auto warning_size=SummaryWarningButtonSize(warnings,action_width);
-    ImGui::SetCursorPos(ImVec2(action_x+action_width-warning_size.x,ImGui::GetCursorPosY()));
-    const bool clicked=SummaryWarningButton(warnings,warning_size);
-    if(open_diagnostics)*open_diagnostics=clicked;
+  ImGui::SetCursorPos(ImVec2(origin.x, y));
+  ImGui::Dummy(ImVec2(width, 0.f));
+  if (warnings) {
+    // Keep the real warning separate from the monitor shortcut.
+    const auto warning_size = SummaryWarningButtonSize(warnings, action_width);
+    ImGui::SetCursorPos(ImVec2(action_x+action_width-warning_size.x,
+                              (std::max)(action_y, ImGui::GetCursorPosY())));
+    return SummaryWarningButton(warnings, warning_size);
   }
-  return open;
+  return false;
 }
 
 // Only the compact child participates in settings layout. The caller opens
@@ -1134,6 +1099,70 @@ inline void SameLineIfFits(float width) {
   if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + width <= right) {
     ImGui::SameLine();
   }
+}
+
+// One plain text link alongside the opening instructions. Native focus and
+// activation remain on the link; controller glyphs are only its legend.
+inline bool DrawOverviewMonitorLink(const StatusSummaryFields& fields, const std::string& key,
+                                    controller::ChordGlyph glyph, bool follows_window_hint) {
+  StyleScope hint;
+  hint.FontSize(SmallFontSize()).Color(ImGuiCol_Text, CurrentTheme().text_secondary)
+      .Color(ImGuiCol_TextLink, CurrentTheme().text_secondary);
+  const float font = ImGui::GetFontSize();
+  const float available = ImGui::GetContentRegionAvail().x;
+  const float icon_height = font * .96f;
+  const float icon_width = controller::ChordGlyphWidth(glyph.buttons, icon_height);
+  const std::string name = Tr("Monitor");
+  std::string caption = name + (key.empty() ? "" : " · " + key);
+  const bool wrap_key = ImGui::CalcTextSize(caption.c_str()).x > available;
+  if (wrap_key) caption = name;
+  std::string rendered = caption;
+  float icon_offset = 0.f;
+  bool inline_glyph = false;
+  if (glyph && !wrap_key) {
+    std::string with_glyph = caption + (key.empty() ? " · " : " / ");
+    icon_offset = ImGui::CalcTextSize(with_glyph.c_str()).x;
+    const float space_width = ImGui::CalcTextSize(" ").x;
+    with_glyph.append(static_cast<size_t>(std::ceil(icon_width / (std::max)(1.f, space_width))), ' ');
+    if (ImGui::CalcTextSize(with_glyph.c_str()).x <= available) {
+      inline_glyph = true;
+      rendered = std::move(with_glyph);
+    }
+  }
+  if (follows_window_hint && !wrap_key && (!glyph || inline_glyph)) {
+    const auto previous_lo = ImGui::GetItemRectMin();
+    const auto previous_hi = ImGui::GetItemRectMax();
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float right = ImGui::GetCursorScreenPos().x + available;
+    const float needed = ImGui::CalcTextSize("·").x + spacing * 2.f
+        + ImGui::CalcTextSize(rendered.c_str()).x;
+    if (previous_hi.y - previous_lo.y <= font * 1.25f && previous_hi.x + needed <= right) {
+      ImGui::SameLine();
+      ImGui::TextUnformatted("·");
+      ImGui::SameLine();
+    }
+  }
+  const bool open = ImGui::TextLink((rendered + "###status_details").c_str());
+  controller::Track("status_details");
+  if (inline_glyph && ImGui::IsItemVisible()) {
+    const auto lo = ImGui::GetItemRectMin();
+    const auto hi = ImGui::GetItemRectMax();
+    controller::DrawChordGlyphs(ImGui::GetWindowDrawList(),
+        ImVec2(lo.x + icon_offset, (lo.y + hi.y - icon_height) * .5f),
+        glyph.buttons, glyph.style, icon_height, ShortcutGlyphColors());
+  }
+  std::string binding_name = key;
+  if (glyph) {
+    if (!binding_name.empty()) binding_name += " / ";
+    binding_name += controller::ChordName(glyph.buttons, glyph.style);
+  }
+  MonitorActionTooltip(fields, binding_name);
+  if (wrap_key) ImGui::TextWrapped("%s", key.c_str());
+  if (glyph && !inline_glyph) {
+    if (wrap_key) SameLineIfFits(icon_width);
+    DrawShortcutGlyph(glyph);
+  }
+  return open;
 }
 
 // Native controls keep their values and keyboard interaction; placing long

@@ -32338,17 +32338,24 @@ struct ShortcutPresentation {
   }
 };
 
-inline ShortcutPresentation DisplayShortcut(ui::controller::ShortcutAction action) {
+// Discoverability guidance shows both usable bindings, not just the active device.
+inline ShortcutPresentation BothShortcuts(ui::controller::ShortcutAction action) {
   const auto index = static_cast<size_t>(action);
   const auto key = HotkeyBindings()[index];
   const auto bindings = ui::controller::ReadShortcutBindings();
-  const auto buttons = bindings[index];
-  const bool key_valid = key != 0 && !HotkeyBindingConflict(key, index);
-  const bool pad_valid = ui::controller::ShortcutOwns(bindings, index);
-  if (pad_valid && (ui::controller::recent_gamepad.load(std::memory_order_relaxed) || !key_valid)) {
-    return {.chord = buttons, .style = ui::controller::EffectiveIconStyle()};
+  return {
+      .key = key && !HotkeyBindingConflict(key, index) ? VirtualKeyName(key) : std::string{},
+      .chord = ui::controller::ShortcutOwns(bindings, index) ? bindings[index] : 0u,
+      .style = ui::controller::EffectiveIconStyle()};
+}
+
+inline ShortcutPresentation DisplayShortcut(ui::controller::ShortcutAction action) {
+  auto binding = BothShortcuts(action);
+  if (binding.chord && (ui::controller::recent_gamepad.load(std::memory_order_relaxed) || binding.key.empty())) {
+    binding.key.clear();
+    return binding;
   }
-  return {.key = VirtualKeyName(key_valid ? key : 0u)};
+  return {.key = binding.key.empty() ? VirtualKeyName(0u) : std::move(binding.key)};
 }
 
 
@@ -46317,13 +46324,9 @@ inline void DrawRuntimeStatus(const ui::StatusCard& card, bool overview = false)
 }
 
 inline void DrawMenuOpenHint() {
-  const auto key_binding = floating_menu_key.load();
-  const auto bindings = ui::controller::ReadShortcutBindings();
-  const auto key = (key_binding != 0 && !HotkeyBindingConflict(key_binding, 7)
-                        ? VirtualKeyName(key_binding) : std::string{});
-  const ui::controller::ChordGlyph chord{
-      ui::controller::ShortcutOwns(bindings, 7) ? bindings[7] : 0u,
-      ui::controller::EffectiveIconStyle()};
+  const auto bindings = BothShortcuts(ui::controller::ShortcutAction::MENU);
+  const auto& key = bindings.key;
+  const auto chord = bindings.Glyph();
   ui::StyleScope guidance;
   guidance.FontSize(ui::SmallFontSize()).Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
   char message[512]{};
@@ -46369,14 +46372,9 @@ inline bool DrawWelcomeCard() {
     {
       ui::StyleScope hint;
       hint.FontSize(ui::SmallFontSize()).Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
-      constexpr size_t index = static_cast<size_t>(ui::controller::ShortcutAction::MONITOR);
-      const auto key_binding = HotkeyBindings()[index];
-      const auto bindings = ui::controller::ReadShortcutBindings();
-      const auto key = (key_binding != 0 && !HotkeyBindingConflict(key_binding, index)
-                            ? VirtualKeyName(key_binding) : std::string{});
-      const ui::controller::ChordGlyph chord{
-          ui::controller::ShortcutOwns(bindings, index) ? bindings[index] : 0u,
-          ui::controller::EffectiveIconStyle()};
+      const auto bindings = BothShortcuts(ui::controller::ShortcutAction::MONITOR);
+      const auto& key = bindings.key;
+      const auto chord = bindings.Glyph();
       char line[256]{};
       if (!key.empty() && chord) {
         std::snprintf(line, sizeof(line), ui::Tr("Monitor shortcut: %s or %s."), key.c_str(), ui::kShortcutGlyphMarker);
@@ -46751,15 +46749,22 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           DrawVersionHighlightsCard();
           ui::SectionGap();
         }
-        if (menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load()) {
-          DrawMenuOpenHint();
-        }
       }
-      const auto shortcut = DisplayShortcut(ui::controller::ShortcutAction::MONITOR);
+      const bool window_hint = !show_welcome &&
+          menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load();
+      if (window_hint) {
+        ImGui::BeginGroup();
+        DrawMenuOpenHint();
+        ImGui::EndGroup();
+      }
+      const auto shortcut = BothShortcuts(ui::controller::ShortcutAction::MONITOR);
+      if (ui::DrawOverviewMonitorLink(snapshot.summary, shortcut.key, shortcut.Glyph(), window_hint)) {
+        ToggleMonitor();
+      }
       const float available = ImGui::GetContentRegionAvail().x;
       const float gap = ImGui::GetStyle().ItemSpacing.x * 2.f;
       const float profile_min=profile_ui::QuickMinimumWidth();
-      const float metrics_min=ui::OverviewMetricsMinimumWidth(snapshot.summary,shortcut.key);
+      const float metrics_min=ui::OverviewMetricsMinimumWidth(snapshot.summary);
       const float surplus=available-gap-profile_min-metrics_min;
       const bool split=surplus>=0.f;
       const float profile_width=split?profile_min+surplus*.56f:available;
@@ -46773,14 +46778,11 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         ImGui::SetCursorPos(ImVec2(top.x + profile_width + gap, top.y));
       }
       ImGui::BeginGroup();
-      bool inspect_warnings=false;
-      const bool monitor = ui::DrawOverviewMetrics(snapshot.summary, metrics_width,
-          snapshot.warnings, shortcut.key, split?top.x+profile_width+gap:top.x,
-          metrics_width, profiles_end,shortcut.Glyph(),&inspect_warnings);
+      const bool inspect_warnings = ui::DrawOverviewMetrics(snapshot.summary, metrics_width,
+          snapshot.warnings, split?top.x+profile_width+gap:top.x, metrics_width, profiles_end);
       ImGui::EndGroup();
       ImGui::SetCursorPos(ImVec2(top.x, (std::max)(profiles_end, ImGui::GetCursorPosY())));
       ImGui::Dummy(ImVec2(0.f, 0.f));
-      if (monitor) ToggleMonitor();
       if (inspect_warnings) ui_open_diagnostics=true;
       ui::SectionGap();
       ui::SectionCaption("Core features", nullptr, false, true);
