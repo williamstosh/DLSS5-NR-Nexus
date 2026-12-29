@@ -50,6 +50,7 @@ bool IsVfgTask(std::wstring_view name) {
       || name == L"StandaloneXeFGGuideAccepted" || name == L"StandaloneXeFGGuidePixels"
       || name == L"StandaloneFsrGenerate" || name == L"StandaloneXeFGLayerPixels"
       || name == L"SceneLayerDx11Take" || name == L"SceneLayerDx12Take" || name == L"SceneLayerStagedProbe"
+      || name == L"SceneLayerCounts" || name == L"SceneLayerInputPixels"
       || name == L"SceneCameraOwners11" || name == L"SceneMotionReading" || name == L"StandaloneXeFGIngressPrepare"
       || name == L"SceneSparseTransfer" || name == L"SceneSparsePixels" || name == L"SceneSparseSrEvaluate"
       || name == L"StandaloneVfgIntake" || name == L"StandaloneVfgBorrowedCleanPack"
@@ -298,15 +299,15 @@ struct Reader {
     auto* data = static_cast<BYTE*>(event.UserData);
     auto remaining = event.UserDataLength;
     if (remaining != 0 && data == nullptr) throw std::runtime_error("Missing ETW user data");
+    const bool layers = task == L"StandaloneXeFGLayerPixels" || task == L"SceneLayerInputPixels";
     for (ULONG i = 0; i < info->TopLevelPropertyCount; ++i) {
       const auto& property = info->EventPropertyInfoArray[i];
       const auto name = MetadataText(property.NameOffset, size);
       if (name == L"Pixels" && i + 1 == info->TopLevelPropertyCount
-          && (task == L"SceneSparsePixels" || task == L"StandaloneXeFGGuidePixels" || task == L"StandaloneXeFGLayerPixels")) {
+          && (task == L"SceneSparsePixels" || task == L"StandaloneXeFGGuidePixels" || layers)) {
         // TraceLoggingBinary has a USHORT length prefix. TDH may expose that
         // prefix as a separate scalar immediately before the binary field.
-        const auto bytes = task == L"StandaloneXeFGLayerPixels" ? 2u * 4u * 64u * 64u
-                                                               : (task == L"SceneSparsePixels" ? 9u : 10u) * 64u * 16u;
+        const auto bytes = layers ? 2u * 4u * 64u * 64u : (task == L"SceneSparsePixels" ? 9u : 10u) * 64u * 16u;
         if (remaining == bytes + 2 && ReadScalar<uint16_t>(data, 0) == bytes) {
           data += 2;
           remaining -= 2;

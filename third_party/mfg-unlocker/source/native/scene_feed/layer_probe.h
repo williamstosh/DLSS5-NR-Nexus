@@ -242,6 +242,9 @@ private:
             } else if (SUCCEEDED(first->result->Map(0,&read,&memory)) && memory) {
                 auto counts = static_cast<const uint32_t*>(memory);
                 proof_.Count(counts[0],counts[1],counts[2],counts[3],first->number);
+#ifdef NR_NEXUS_LAYER_COUNTS
+                NR_NEXUS_LAYER_COUNTS(this,first->number,counts);
+#endif
                 spread_ = counts[0] <= kPoints && counts[0] * 4 >= kPoints * 3 ? spread_ + 1 : 0;
                 first->result->Unmap(0,&written);
             } else proof_.Reset();

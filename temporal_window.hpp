@@ -3364,6 +3364,7 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
       used += static_cast<size_t>(added);
     }
     TraceLoggingWrite(temporal_backend::xefg_stage_timing::Provider(), "SceneLayerDx12Take", TraceLoggingLevel(5),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(probe), "Detector"),
         TraceLoggingUInt64(epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
         TraceLoggingUInt64(buffer, "ApplicationColor"), TraceLoggingUInt32(color->GetDesc().Format, "ColorFormat"),
         TraceLoggingUInt32(static_cast<UINT>(layers->origin), "Origin"), TraceLoggingBool(nothing_over, "Quiet"),

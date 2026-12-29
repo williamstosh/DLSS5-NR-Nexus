@@ -209,7 +209,11 @@
 #include "scene_feed.hpp"
 #include "temporal/scene_motion_config.hpp"
 #include "temporal/scene_layer_policy_dx11.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#define NR_NEXUS_LAYER_COUNTS ::renodx::addons::dlss5::temporal_backend::xefg_stage_timing::TraceLayerCounts
+#endif
 #include "third_party/mfg-unlocker/source/native/scene_feed/layer_probe.h"
+#undef NR_NEXUS_LAYER_COUNTS
 #include "temporal/scene_layer_policy_dx12.hpp"
 #include "temporal/scene_depth_request_dx12.hpp"
 #include "temporal/nr_inline_dx12.hpp"

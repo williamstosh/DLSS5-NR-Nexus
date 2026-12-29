@@ -1154,6 +1154,7 @@ inline Json SceneCapture(const Json& request) {
       origin = left.get<uint32_t>() | (top.get<uint32_t>() << 16);
     }
     timing::requested_layer_pixel.store(origin, std::memory_order_relaxed);
+    timing::requested_candidate_pixel.store(origin, std::memory_order_relaxed);
     result["armed"] = origin != timing::NO_LAYER_REQUEST;
     accepted = true;
   } else if (action == "compare") {

@@ -195,6 +195,15 @@ def subset(tree):
     }
 """
             local = local.replace(anchor, quiet + anchor)
+            # Forward the four counters already mapped by the detector to
+            # the optional host trace. No extra readback or proof changes.
+            count = b'                proof_.Count(counts[0],counts[1],counts[2],counts[3],first->number);\n'
+            if local.count(count) != 1:
+                raise ValueError('Review the upstream layer count readback')
+            local = local.replace(count, count + b"""#ifdef NR_NEXUS_LAYER_COUNTS
+                NR_NEXUS_LAYER_COUNTS(this,first->number,counts);
+#endif
+""")
         if name == FEED + 'live_compose.cpp':
             # Carrier can already deliver unpacked R16_FLOAT reverse Z.
             formats = b'    case DXGI_FORMAT_R32_FLOAT:\n    case DXGI_FORMAT_R16_UNORM:'

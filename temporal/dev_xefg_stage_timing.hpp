@@ -41,6 +41,15 @@ inline bool Enabled() noexcept {
   return TraceLoggingProviderEnabled(Provider(), 5, 0);
 }
 
+inline void TraceLayerCounts(const void* detector, uint64_t sequence, const uint32_t* counts) noexcept {
+  if (!Enabled()) return;
+  TraceLoggingWrite(Provider(), "SceneLayerCounts", TraceLoggingLevel(5),
+      TraceLoggingUInt64(reinterpret_cast<uintptr_t>(detector), "Detector"),
+      TraceLoggingUInt64(sequence, "Sequence"), TraceLoggingUInt32(counts[0], "Changed"),
+      TraceLoggingUInt32(counts[1], "Common"), TraceLoggingUInt32(counts[2], "Previous"),
+      TraceLoggingUInt32(counts[3], "Moving"));
+}
+
 // Only this explicit second provider opts into per-frame readback. Keep the
 // records on the normal timing provider so the same reader can join both.
 inline bool FixedGuideSamplesEnabled() noexcept {
@@ -333,6 +342,7 @@ struct GuideSampleIdentity {
   bool sparse_view = false;
   bool normalization = false;
   bool composed = false;
+  bool layer_candidate = false;
 };
 
 struct GuideSampleResource {
@@ -340,11 +350,12 @@ struct GuideSampleResource {
   D3D12_RESOURCE_STATES state;
 };
 
-// The protected capture arms one pair between measurement intervals. The
-// tag-list slot already owns the resources, readback and completion fence.
+// Each actual reader can sample the requested region once between timed
+// intervals. Its slot owns the textures, readback and completion fence.
 inline constexpr uint32_t LAYER_SIDE = 64;
 inline constexpr uint32_t NO_LAYER_REQUEST = UINT32_MAX;
 inline std::atomic<uint32_t> requested_layer_pixel{NO_LAYER_REQUEST};
+inline std::atomic<uint32_t> requested_candidate_pixel{NO_LAYER_REQUEST};
 
 class GuideSample {
  public:
@@ -406,7 +417,8 @@ class GuideSample {
   bool RecordLayers(ID3D12Device* device, ID3D12GraphicsCommandList* list, const GuideSampleIdentity& identity,
                     uint32_t left, uint32_t top, uint32_t width, uint32_t height,
                     const std::array<GuideSampleResource, 2>& pair) noexcept {
-    auto position = requested_layer_pixel.load(std::memory_order_relaxed);
+    auto& request = identity.layer_candidate ? requested_candidate_pixel : requested_layer_pixel;
+    auto position = request.load(std::memory_order_relaxed);
     if (position == NO_LAYER_REQUEST || fence_value_ || !Enabled()) return false;
     const uint32_t x = position & 0xffff, y = position >> 16;
     if (x + LAYER_SIDE > width || y + LAYER_SIDE > height) return false;
@@ -418,7 +430,7 @@ class GuideSample {
       if (desc.Format != format || desc.SampleDesc.Count != 1 || uint64_t{left} + width > desc.Width
           || uint64_t{top} + height > desc.Height) return false;
     }
-    if (!requested_layer_pixel.compare_exchange_strong(position, NO_LAYER_REQUEST, std::memory_order_relaxed)
+    if (!request.compare_exchange_strong(position, NO_LAYER_REQUEST, std::memory_order_relaxed)
         || !Reserve(device, 2 * LAYER_STRIDE)) return false;
     layer_format_ = format;
     identity_ = identity;
@@ -481,6 +493,19 @@ class GuideSample {
     void* data = nullptr;
     if (FAILED(readback_->Map(0, &range, &data)) || data == nullptr) return;
     const D3D12_RANGE no_writes{0, 0};
+    if (identity_.layer_candidate) {
+      TraceLoggingWrite(Provider(), "SceneLayerInputPixels", TraceLoggingLevel(5),
+          TraceLoggingUInt64(identity_.context, "Detector"), TraceLoggingUInt64(identity_.epoch, "Epoch"),
+          TraceLoggingUInt64(identity_.sequence, "Sequence"), TraceLoggingUInt64(list_, "List"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(fence), "Fence"), TraceLoggingUInt64(submitted, "FenceValue"),
+          TraceLoggingUInt64(completed, "Completed"), TraceLoggingUInt64(resources_[0], "Color"),
+          TraceLoggingUInt64(resources_[1], "Candidate"), TraceLoggingUInt32(layer_format_, "Format"),
+          TraceLoggingUInt32(region_.left, "Left"), TraceLoggingUInt32(region_.top, "Top"),
+          TraceLoggingUInt32(LAYER_SIDE, "Width"), TraceLoggingUInt32(LAYER_SIDE, "Height"),
+          TraceLoggingBinary(data, 2 * LAYER_STRIDE, "Pixels"));
+      readback_->Unmap(0, &no_writes);
+      return;
+    }
     if (layer_format_ != DXGI_FORMAT_UNKNOWN) {
       TraceLoggingWrite(Provider(), "StandaloneXeFGLayerPixels", TraceLoggingLevel(5),
           TraceLoggingUInt64(identity_.context, "Context"), TraceLoggingUInt32(identity_.present_id, "PresentId"),

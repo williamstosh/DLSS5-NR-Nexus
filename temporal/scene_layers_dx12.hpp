@@ -305,6 +305,22 @@ struct Stream : WatchedOutputs {
     if (FAILED(opened)) return false;
     slot.layer_detector = detector;
     slot.inputs[1] = staged;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace timing = temporal_backend::xefg_stage_timing;
+    // The detector's list has its own Submission ring. Read the exact
+    // before/after images here, before the candidate becomes the handoff.
+    auto& sample = slot.sparse_sample;
+    sample.Collect(queue, work.fence.Get());
+    bool sampled = false;
+    if (timing::requested_candidate_pixel.load(std::memory_order_relaxed) != timing::NO_LAYER_REQUEST) {
+      const auto desc = color->GetDesc();
+      sampled = sample.RecordLayers(work.device.Get(), slot.commands.Get(),
+          {.context = reinterpret_cast<uintptr_t>(detector.get()), .epoch = epoch, .sequence = sequence, .layer_candidate = true},
+          0, 0, static_cast<uint32_t>(desc.Width), desc.Height,
+          {{{color, D3D12_RESOURCE_STATE_PRESENT}, {staged ? staged : copy->image.Get(),
+            staged ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}}});
+    }
+#endif
     const bool standing = scene_feed::InterfaceStands();
     auto* clean = detector->Record(work.device.Get(), slot.commands.Get(), index, sequence, done,
                                    {.picture = color, .candidate = staged ? staged : copy->image.Get(),
@@ -328,6 +344,7 @@ struct Stream : WatchedOutputs {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (staged && temporal_backend::xefg_stage_timing::Enabled()) {
       TraceLoggingWrite(temporal_backend::xefg_stage_timing::Provider(), "SceneLayerStagedProbe", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(detector.get()), "Detector"),
           TraceLoggingUInt64(epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(color), "Color"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(staged), "Candidate"),
@@ -352,6 +369,9 @@ struct Stream : WatchedOutputs {
     work.next_guide_slot = (index + 1) % temporal_backend::RING_SIZE;
     slot.fence_value = ++work.submitted;
     detector->Submitted(index, slot.fence_value);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (sampled) sample.Submitted(slot.fence_value);
+#endif
     if (copy) copy->read = {.fence = work.fence, .value = slot.fence_value};
     if (!slot.SignalTail(queue, work.fence.Get())) return true;
     work.signaled = work.submitted;
