@@ -411,6 +411,7 @@ inline ActiveDevices active_devices;
 inline ActiveSelection ReadActive(HMODULE addon,HMODULE host,uint64_t now) {
   PrepareReader(addon,host);
   if(!read_state) return {};
+  devices::StartPreferred(addon);
   return active_devices.Poll([](DWORD slot) {
     XINPUT_STATE raw{};
     return read_state(slot,&raw)==ERROR_SUCCESS?FromState(slot,raw):Sample{};
@@ -459,7 +460,7 @@ void Shutdown(bool terminating, OnRemoval on_removal) {
   native_nav_block_buttons = 0;
   held_handoff = 0;
   SetCapturedSlot(-1);
-  devices::provider.Shutdown(terminating);
+  devices::Shutdown(terminating);
   if (terminating) return;
   for (size_t index = 0; index < targets.size(); ++index) {
     auto& target = targets[index];

@@ -23,11 +23,17 @@
 #include <windows.h>
 #include <Xinput.h>
 #include <gameinput.h>
+#pragma push_macro("GAMEINPUT_API_VERSION")
+#undef GAMEINPUT_API_VERSION
+#include "../third_party/gameinput/GameInput.h"
+#pragma pop_macro("GAMEINPUT_API_VERSION")
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <memory>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -177,6 +183,139 @@ class GameInputIdentity {
   std::atomic_uint64_t generation_{0};
 };
 inline GameInputIdentity provider;
+
+// v4 has the real XInput user index and root identity in its public API.
+// The small loader uses the private Nexus deployment first; the registry
+// location and architecture-specific names are from Microsoft's MIT
+// GameInput.cpp loader (4.1.327). The signed runtime forwards to a newer
+// installed version itself. No process-wide DLL path or service changes.
+namespace gi4 = GameInput::v4;
+inline HMODULE LoadGameInput4(HMODULE addon) {
+  wchar_t module[32768]{};
+  const DWORD size=GetModuleFileNameW(addon,module,static_cast<DWORD>(std::size(module)));
+  if(size&&size<std::size(module)){
+    const auto private_dir=std::filesystem::path(module).parent_path()/L"NR-Nexus"/L"gameinput"/
+#ifdef _WIN64
+        L"x64";
+#else
+        L"x86";
+#endif
+    const auto path=private_dir/L"GameInputRedist.dll";
+    if(auto image=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32))
+      return image;
+  }
+  // Follow the official loader's architecture-specific installed path.
+  const auto installed=[]()->HMODULE {
+    const auto advapi=LoadLibraryExW(L"advapi32.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if(!advapi)return nullptr;
+    using RegGet=decltype(&RegGetValueW);
+    const auto read=reinterpret_cast<RegGet>(GetProcAddress(advapi,"RegGetValueW"));
+    constexpr wchar_t name[]=
+#ifdef _WIN64
+        L"RedistDir";
+#else
+        L"RedistDirX86";
+#endif
+    wchar_t directory[32768]{}; DWORD bytes=sizeof(directory);
+    const auto ok=read&&read(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\GameInput",name,
+        RRF_RT_REG_SZ|RRF_SUBKEY_WOW6432KEY,nullptr,directory,&bytes)==ERROR_SUCCESS;
+    FreeLibrary(advapi);
+    if(!ok||!directory[0])return nullptr;
+    const auto path=std::filesystem::path(directory)/L"GameInputRedist.dll";
+    return LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+  };
+#ifndef _WIN64
+  if(auto image=installed())return image;
+#endif
+  if(auto image=LoadLibraryExW(L"GameInputRedist.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32))return image;
+#ifdef _WIN64
+  if(auto image=installed())return image;
+#endif
+  return nullptr;
+}
+struct DirectRecord {
+  Record identity;
+  DWORD slot=XUSER_INDEX_ANY;
+  std::shared_ptr<gi4::IGameInputDevice> device;
+};
+class GameInput4Identity {
+ public:
+  bool Start(HMODULE addon) {
+    if(attempted_)return token_!=0;
+    attempted_=true;
+    module_=LoadGameInput4(addon);
+    using Initialize=HRESULT(STDAPICALLTYPE*)(REFIID,void**);
+    const auto initialize=module_?reinterpret_cast<Initialize>(GetProcAddress(module_,"GameInputInitialize")):nullptr;
+    if(!initialize||FAILED(initialize(gi4::IID_IGameInput,reinterpret_cast<void**>(&input_)))||!input_)return false;
+    if(FAILED(input_->RegisterDeviceCallback(nullptr,gi4::GameInputKindGamepad,this,&DeviceChanged,&token_)))token_=0;
+    return token_!=0;
+  }
+  bool Available() const { return token_!=0; }
+  uint64_t Generation() const {return generation_.load(std::memory_order_acquire);}
+  std::optional<DirectRecord> AtSlot(DWORD slot) {
+    std::lock_guard lock(mutex_);
+    std::optional<DirectRecord> found;
+    for(const auto& record:records_){
+      if(record.slot!=slot)continue;
+      // Prefer the concrete device over an aggregate alias for the same index.
+      if(found&&found->identity.physical==record.identity.physical&&found->identity.root!=record.identity.root)
+        return std::nullopt;
+      if(!found||record.identity.physical)found=record;
+    }
+    return found;
+  }
+  void Shutdown(bool terminating) {
+    if(terminating)return;
+    if(input_&&token_)input_->UnregisterCallback(token_);
+    token_=0;
+    {std::lock_guard lock(mutex_);records_.clear();}
+    if(input_){input_->Release();input_=nullptr;}
+    if(module_){FreeLibrary(module_);module_=nullptr;}
+    attempted_=false;generation_.fetch_add(1,std::memory_order_release);
+  }
+ private:
+  static void CALLBACK DeviceChanged(gi4::GameInputCallbackToken,void* context,gi4::GameInputDeviceEvent event,
+      gi4::IGameInputDevice* device) {
+    if(!device|| (event!=gi4::GameInputDeviceEventConnected&&event!=gi4::GameInputDeviceEventDisconnected
+        &&event!=gi4::GameInputDeviceEventXInputIndexUpdated))return;
+    auto& self=*static_cast<GameInput4Identity*>(context);
+    APP_LOCAL_DEVICE_ID id{},root_id{};
+    device->GetDeviceId(&id);device->GetDeviceRootId(&root_id);
+    const auto instance=EncodeId(id);
+    if(instance.empty())return;
+    std::lock_guard lock(self.mutex_);
+    std::erase_if(self.records_,[&](const DirectRecord& record){return record.identity.instance==instance;});
+    if(event!=gi4::GameInputDeviceEventDisconnected){
+      uint32_t slot=XUSER_INDEX_ANY;
+      if(!device->GetXInputDeviceIndex(&slot)||slot>=XUSER_MAX_COUNT)slot=XUSER_INDEX_ANY;
+      const auto family=device->GetDeviceFamily();
+      const bool physical=family!=gi4::GameInputFamilyVirtual&&family!=gi4::GameInputFamilyAggregate;
+      const auto root=EncodeId(root_id);
+      const auto vendor=device->GetVendorId(),product=device->GetProductId();
+      device->AddRef();
+      self.records_.push_back({{{vendor!=0&&product!=0,vendor,product,device->GetRevisionNumber()},
+          instance,root.empty()?instance:root,physical},slot,
+          std::shared_ptr<gi4::IGameInputDevice>(device,[](gi4::IGameInputDevice* owned){owned->Release();})});
+    }
+    self.generation_.fetch_add(1,std::memory_order_release);
+  }
+  bool attempted_=false;
+  HMODULE module_=nullptr;
+  gi4::IGameInput* input_=nullptr;
+  gi4::GameInputCallbackToken token_=0;
+  std::mutex mutex_;
+  std::vector<DirectRecord> records_;
+  std::atomic_uint64_t generation_{0};
+};
+inline GameInput4Identity provider4;
+inline void StartPreferred(HMODULE addon) {
+  if(!provider4.Start(addon))provider.Start();
+}
+inline void Shutdown(bool terminating) {
+  provider4.Shutdown(terminating);
+  provider.Shutdown(terminating);
+}
+
 inline std::string UniqueInstance(const std::array<HardwareId,XUSER_MAX_COUNT>& slots,
     const std::array<bool,XUSER_MAX_COUNT>& connected,DWORD selected,const std::vector<Record>& records) {
   if(selected>=slots.size()||!connected[selected]||!slots[selected].valid)return {};
@@ -214,8 +353,9 @@ inline bool Refresh(HMODULE xinput,const std::array<bool,XUSER_MAX_COUNT>& conne
     if(active.slot==XUSER_INDEX_ANY)return false;
     active={}; detected_style=1; ApplyPreference({}); return true;
   }
-  provider.Start();
-  const auto generation=provider.Generation();
+  const bool direct=provider4.Available();
+  if(!direct)provider.Start();
+  const auto generation=direct?provider4.Generation():provider.Generation();
   if(!topology&&selected==active.slot&&generation==identity_generation)return false;
   identity_generation=generation;
   for(size_t i=0;i<slot_ids.size();++i){
@@ -223,7 +363,13 @@ inline bool Refresh(HMODULE xinput,const std::array<bool,XUSER_MAX_COUNT>& conne
     if(!connected[i]||(slot_ids[i].valid&&next!=slot_ids[i]))session_preferences[i]={};
     slot_ids[i]=next;
   }
-  const ActiveIdentity next{selected,IdentifyModel(slot_ids[selected]),UniqueInstance(slot_ids,connected,selected,provider.Snapshot())};
+  ActiveIdentity next{selected,IdentifyModel(slot_ids[selected]),{}};
+  if(direct){
+    if(const auto record=provider4.AtSlot(selected);record&&record->identity.physical){
+      if(record->identity.hardware.valid)next.model=IdentifyModel(record->identity.hardware);
+      next.instance=record->identity.root;
+    }
+  }else next.instance=UniqueInstance(slot_ids,connected,selected,provider.Snapshot());
   const bool changed=active.slot!=next.slot||active.model!=next.model||active.instance!=next.instance;
   if(changed){
     active=next; detected_style=ModelStyle(active.model);
