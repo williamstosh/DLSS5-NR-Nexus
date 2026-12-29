@@ -46885,6 +46885,9 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load();
       const auto menu_shortcut=window_hint?BothShortcuts(ui::controller::ShortcutAction::MENU):ShortcutPresentation{};
       const auto menu_hint=window_hint?MenuOpenHintText(menu_shortcut):std::string{};
+      // Measure at the same menu base font as the upcoming drawing. Calling
+      // SmallFontSize again inside a pushed small font shrinks the measurement.
+      const float menu_hint_width=window_hint?MenuOpenHintWidth(menu_hint,menu_shortcut.Glyph()):0.f;
       const auto shortcut=BothShortcuts(ui::controller::ShortcutAction::MONITOR);
       const auto draw_hints=[&](bool inline_heading) {
         if(window_hint) {
@@ -46892,6 +46895,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           ImGui::BeginGroup();
           DrawMenuOpenHint(menu_hint,menu_shortcut.Glyph());
           ImGui::EndGroup();
+          const float menu_right=ImGui::GetItemRectMax().x;
           if(inline_heading) {
             // The enclosing heading's larger line height is inherited by
             // ImGui's group bounds even when every hint fragment fits.
@@ -46899,7 +46903,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
             ui::StyleScope size;
             size.FontSize(ui::SmallFontSize()).Color(ImGuiCol_Text,ui::CurrentTheme().text_secondary);
             const float gap=ImGui::GetStyle().ItemSpacing.x;
-            const float separator_x=hint_start.x+MenuOpenHintWidth(menu_hint,menu_shortcut.Glyph())+gap;
+            const float separator_x=(std::max)(menu_right,hint_start.x+menu_hint_width)+gap;
             ImGui::SameLine();
             ImGui::SetCursorScreenPos(ImVec2(separator_x,hint_start.y));
             ImGui::TextUnformatted("·");
@@ -46921,16 +46925,16 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         ui::StyleScope size;
         size.FontSize(ui::SmallFontSize());
         hint_height=ImGui::GetTextLineHeight()*1.05f;
-        if(window_hint)hints_width+=MenuOpenHintWidth(menu_hint,menu_shortcut.Glyph())
-            +ImGui::CalcTextSize("·").x+gap_hint*2.f;
+        if(window_hint)hints_width+=menu_hint_width+ImGui::CalcTextSize("·").x+gap_hint*2.f;
       }
       // Keep the welcome card's already approved instructional order. Ordinary
       // Overview has a single title/shortcut row when the actual localized text
       // and both active key legends fit, with the original flow as fallback.
-      const bool inline_hints=!show_welcome && right-hints_width-2.f>=title_hi.x+gap_hint;
+      const float edge=std::ceil(hints_width)+4.f;
+      const bool inline_hints=!show_welcome && right-edge>=title_hi.x+gap_hint;
       if(inline_hints) {
         ImGui::SameLine();
-        ImGui::SetCursorScreenPos(ImVec2(right-hints_width-2.f,
+        ImGui::SetCursorScreenPos(ImVec2(right-edge,
             title_lo.y+(std::max)(0.f,(title_hi.y-title_lo.y-hint_height)*.5f)));
         draw_hints(true);
         const auto after=ImGui::GetCursorScreenPos();

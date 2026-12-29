@@ -2740,6 +2740,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           check(title!=rendered_text.end() && title->rect.Max.x<opening->rect.Min.x &&
                 title->rect.Min.y<monitor.rect.Max.y && monitor.rect.Min.y<title->rect.Max.y,
               "the actual wide Overview places its title left and both shortcut guides on the same right-aligned row");
+          const auto tail=marker==std::string::npos?first:statement.substr(marker+1);
+          const auto ending=std::ranges::find_if(rendered_text,[&](const auto& text){
+            return text.window==menu_settings_window()&&text.text==tail;
+          });
+          const auto separator=std::ranges::find_if(rendered_text,[&](const auto& text){
+            return text.window==menu_settings_window()&&text.text=="·"&&
+                std::abs(text.rect.Min.y-monitor.rect.Min.y)<=3.f;
+          });
+          check(ending!=rendered_text.end()&&separator!=rendered_text.end()&&
+                ending->rect.Max.x+1.f<=separator->rect.Min.x&&
+                separator->rect.Max.x+1.f<=monitor.rect.Min.x&&
+                monitor.rect.Max.x<=menu_settings_window()->InnerClipRect.Max.x,
+              "actual title guide fragments, separator and monitor link do not overlap or clip at the visible edge");
         }
         if(expected.chord){
           check(monitor.label.starts_with(caption+(expected.key.empty()?" · ":" / ")),
