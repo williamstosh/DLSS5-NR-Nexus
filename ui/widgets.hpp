@@ -407,8 +407,11 @@ struct StatusSummaryFields {
   } hardware;
 };
 
+inline constexpr const char* kFrameReceiptHelp = "Displayed FPS uses hardware display timing; OS FPS uses OS display timing. Base FPS counts displayed game frames without generated frames. — means no valid reading.";
+inline constexpr const char* kPclReceiptHelp = "PC latency (PCL) adds average game input-to-simulation time to average simulation-to-OS-display time (ms). — means matching current input/display samples are unavailable; display panel response is not measured.";
 inline std::string FpsTooltip(const StatusSummaryFields& fields) {
   std::string text = Tr(fields.fps_tip);
+  text += std::string("\n") + Tr(kFrameReceiptHelp);
   const auto& samples = fields.hardware;
   if (samples.fps || samples.base || samples.generated || samples.repeated || samples.unknown) {
     text += std::format("\n{}  {}\n{}\n{} / {} / {} / {}", Tr("Hardware-timed FPS"),
@@ -417,10 +420,24 @@ inline std::string FpsTooltip(const StatusSummaryFields& fields) {
         samples.base, samples.generated, samples.repeated, samples.unknown);
   }
   if (fields.source_pid && fields.output_pid) {
-    text += std::format("\n{}  {}\n{}  {}\n{}", Tr("Game PID"), fields.source_pid,
-        Tr("Display PID"), fields.output_pid, Tr("PCL requires a matching input event from the game."));
+    text += std::format("\n{}  {}\n{}  {}", Tr("Game PID"), fields.source_pid,
+        Tr("Display PID"), fields.output_pid);
   }
   return text;
+}
+inline void MonitorActionTooltip(const StatusSummaryFields& fields,const std::string& hotkey) {
+  const auto* action=Tr("Open the movable runtime monitor. Diagnostics remain available separately.");
+  if(controller::gamepad_mode){
+    // Use the existing focusable monitor action for the same descriptions
+    // that a mouse can inspect directly on the noninteractive readings.
+    if(!ItemTooltipVisible())return;
+    const auto fps=FpsTooltip(fields);
+    ItemTooltip("%s%s%s\n%s\n\n%s\n%s: %s\n%s",
+        Tr("Runtime monitor"),hotkey.empty()?"":" · ",hotkey.c_str(),action,
+        fps.c_str(),Tr("FG multiplier"),fields.fg_tip.c_str(),Tr(kPclReceiptHelp));
+  }else{
+    ItemTooltip("%s%s%s\n%s",Tr("Runtime monitor"),hotkey.empty()?"":" · ",hotkey.c_str(),action);
+  }
 }
 
 // Reserve representative widths instead of measuring live values, so the
@@ -594,8 +611,8 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   };
   cell(0, 0, std::string_view(fields.fps_label) == "OS FPS" ? "OS FPS" : "FPS", fields.fps, fields.fps_tip);
   cell(0, 1, "1%L", fields.low, "1% LOW");
-  cell(0, 2, "Base", fields.base);
-  cell(1, 0, "PCL", fields.pcl);
+  cell(0, 2, "Base", fields.base,kFrameReceiptHelp);
+  cell(1, 0, "PCL", fields.pcl,kPclReceiptHelp);
   cell(1, 1, "NR", fields.gpu, fields.gpu_tip);
   cell(1, 2, "DFT", fields.p95, "Displayed Frame Time (P95): 95% of displayed frame intervals are at or below this value.");
   const auto& fg = fields.fg;
@@ -633,7 +650,7 @@ inline float OverviewMetricsMinimumWidth(const StatusSummaryFields& fields,
   {
     StyleScope label;
     label.FontSize(SmallFontSize()*.94f);
-    for(const char* text:{Tr(fields.fps_label),Tr("FG multiplier"),Tr("PCL")})
+    for(const char* text:{Tr(fields.fps_label),Tr("FG multiplier"),Tr("Latency (PCL)")})
       cell=(std::max)(cell,ImGui::CalcTextSize(text).x);
   }
   {
@@ -689,7 +706,7 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
   const float gap = ImGui::GetStyle().ItemSpacing.x;
   const float label_size = SmallFontSize() * .94f;
   const float unit_gap = font * .10f;
-  const char* labels[]{Tr(fields.fps_label), Tr("FG multiplier"), Tr("PCL")};
+  const char* labels[]{Tr(fields.fps_label), Tr("FG multiplier"), Tr("Latency (PCL)")};
   std::array<std::string_view,3> numbers{
       fields.fps.empty()?std::string_view("—"):std::string_view(fields.fps),
       OverviewFgReading(fields),
@@ -796,7 +813,7 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
     }
     if(index==1)ItemTooltip("%s",fields.fg_tip.c_str());
     if (index == 2) {
-      ItemTooltip("%s", Tr("PCL requires a matching input event from the game."));
+      ItemTooltip("%s", Tr(kPclReceiptHelp));
     }
     if (index % columns != columns - 1 && index != 2) {
       // A single thin stroke in the shared gutter, aligned to the instrument
@@ -838,8 +855,7 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
           :ImVec2(text_x+text_size.x+gap,at.y+padding.y+(body_height-icon_h)*.5f),
       glyph.buttons,glyph.style,icon_h,ShortcutGlyphColors());
   const auto name=glyph?controller::ChordName(glyph.buttons,glyph.style):monitor_hotkey;
-  ItemTooltip("%s%s%s\n%s", Tr("Runtime monitor"), name.empty() ? "" : " · ", name.c_str(),
-      Tr("Open the movable runtime monitor. Diagnostics remain available separately."));
+  MonitorActionTooltip(fields,name);
   if(warnings){
     // The monitor action remains the first control after the preset rows;
     // a real warning is a separate destination, not part of the toggle.
@@ -906,8 +922,7 @@ inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, co
     ImGui::SetCursorPos(ImVec2(heading_at.x + available - action_width, heading_at.y));
     details = ImGui::Button((monitor_label + "###status_details").c_str(), ImVec2(action_width, 0.f));
     controller::Track("status_details");
-    ItemTooltip("%s%s%s\n%s", Tr("Runtime monitor"), monitor_hotkey.empty() ? "" : " · ", monitor_hotkey.c_str(),
-        Tr("Open the movable runtime monitor. Diagnostics remain available separately."));
+    MonitorActionTooltip(fields,monitor_hotkey);
     if(warning_width>0.f){
       ImGui::SetCursorPos(ImVec2(heading_at.x+available-action_width-warning_space,heading_at.y));
       {

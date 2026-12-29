@@ -2286,6 +2286,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!shows_monitor_tip(),"actual controller focus does not show monitor tooltip immediately");
       for(int tick=0;tick<40;++tick)frame();
       check(shows_monitor_tip(),"actual controller focus shows monitor tooltip after 0.6 seconds stationary");
+      check(std::ranges::any_of(tooltip_text,[](const auto& line){return line.find(ui::Tr(ui::kFrameReceiptHelp))!=std::string::npos;})
+                &&std::ranges::any_of(tooltip_text,[](const auto& line){return line.find(ui::Tr(ui::kPclReceiptHelp))!=std::string::npos;}),
+            "existing monitor focus explains actual FPS and PCL receipts without adding a navigation stop");
       controller_fixture->buttons=XINPUT_GAMEPAD_DPAD_RIGHT;
       frame();  // Host's real order: draw, then receive the new controller sample.
       check(pad::tooltip_navigation_input,"same physical sample marks ongoing controller navigation");
@@ -2708,7 +2711,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(item != rendered_text.end(), (std::string("actual gauge renders receipt text: ") + std::string(value)).c_str());
         return item->rect;
       };
-      const auto headline=metric(ui::Tr("OS FPS")), fg_label=metric(ui::Tr("FG multiplier")), pcl=metric(ui::Tr("PCL"));
+      const auto headline=metric(ui::Tr("OS FPS")), fg_label=metric(ui::Tr("FG multiplier")), pcl=metric(ui::Tr("Latency (PCL)"));
       const auto fps=metric("116"), fg_number=metric("3"), fg_unit=metric("×"), latency=metric("42.0"), unit=metric("ms");
       check(std::abs(fps.Max.y-fg_number.Max.y)<=2.f&&std::abs(fps.Max.y-latency.Max.y)<=2.f,
             "actual metric values share a baseline at both viewport widths");

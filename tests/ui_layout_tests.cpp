@@ -456,6 +456,7 @@ int main() {
       check(output.find("Submitted FPS") != std::string::npos
                 && output.find("116") != std::string::npos && output.find("39") == std::string::npos
                 && output.find("FG multiplier") != std::string::npos && output.find("×") != std::string::npos
+                && output.find("Latency (PCL)") != std::string::npos
                 && output.find("—") != std::string::npos && output.find("Displayed output FPS") == std::string::npos,
             "Overview uses actual receipt source and multiplier, not base FPS or fabricated display FPS/PCL");
       check(ImGui::GetItemID() == ImGui::GetID("###status_warnings"), "real warning is the separate action after monitor");
