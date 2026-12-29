@@ -360,6 +360,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                          .action = "restore-all-confirmation", .language = 1, .width = 450.f});
     scenarios.push_back({.id = "quality-viewport", .action = "viewport"});
     scenarios.push_back({.id = "status-details", .action = "status-details"});
+    scenarios.push_back({.id = "monitor-diy-edit-wide", .action = "monitor-diy-edit", .language = 1, .width = 1080.f});
+    scenarios.push_back({.id = "monitor-diy-edit-narrow", .action = "monitor-diy-edit", .language = 14, .width = 450.f});
+    scenarios.push_back({.id = "issue-report-review-en", .page = 2, .action = "issue-report-review", .language = 1, .width = 1080.f});
+    scenarios.push_back({.id = "issue-report-ready-zh", .page = 2, .action = "issue-report-ready", .language = 14, .width = 520.f});
     for (const char* action : {"slot-context", "official-context", "slot-rename", "slot-copy", "slot-export", "slot-import", "slot-clear"}) {
       scenarios.push_back({.id = action, .action = action});
     }
@@ -522,7 +526,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                   "Rename is an inline editor and delete uses an inline consent checkbox; neither is a modal in the production UI.",
                                   "Snapshot scenarios do not execute file rename/delete, preset apply, or custom-slot writes.",
                                   "Reset confirmations are production modals; the report description wizard remains inline.",
-                                  "Report collection, screenshot capture, attachments, ZIP saving, upload and browser submission are not executed or captured."}}};
+                                  "Dedicated report cases collect and pack only isolated synthetic fixture text; the browser, clipboard, screenshot and platform attachment are not executed."}}};
   for (const auto& scenario : scenarios) {
     if (filters.empty() || std::ranges::any_of(filters, [&](const auto& filter) {
       return filter == scenario.id || filter == pages[scenario.page];
@@ -795,7 +799,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if (scenario.action.starts_with("profile") || scenario.action.starts_with("preset")
           || scenario.action.starts_with("slot-") || scenario.action.starts_with("auxiliary-")
           || scenario.action == "official-context" || scenario.action == "custom-slot-create"
-          || scenario.action == "restore-confirmation" || scenario.action == "status-details"
+          || scenario.action == "restore-confirmation" || scenario.action == "status-details" || scenario.action == "monitor-diy-edit"
           || scenario.id.find("presets") != std::string::npos) return Page::OVERVIEW;
       if (scenario.page == 0 || scenario.page == 1) return Page::NEURAL_RENDERING;
       return static_cast<Page>(scenario.page);
@@ -1151,7 +1155,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::vulkan_present_seen = false;
       runtime::stage_source_rr = false;
     }
-    if (scenario.action == "gpu-pass-diagnostics" || scenario.action == "status-details") {
+    if (scenario.action == "gpu-pass-diagnostics" || scenario.action == "status-details" || scenario.action == "monitor-diy-edit") {
       namespace timers = renodx::addons::dlss5::gpu_timers;
       for (auto& timing : timers::stage_stats) timing = {};
       auto& sample = timers::stage_stats[1];
@@ -6871,7 +6875,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       click(find("reset_page"));
       check(!find("cancel_page_reset").disabled, "shared page reset confirmation is accessible");
       interaction = "real reset-page command; confirmation only, no persistence or reset";
-    } else if (scenario.action == "status-details") {
+    } else if (scenario.action == "status-details" || scenario.action == "monitor-diy-edit") {
       click(find("status_details"));
       check(!runtime::ui_monitor_was_interactive, "opening from Overview leaves the monitor passive");
       click(find(ui::Tr("General")));
@@ -6880,6 +6884,50 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if ((items.at(section).status & ImGuiItemStatusFlags_Opened) == 0) click(items.at(section));
       click(find("layout_edit"));
       check(runtime::ui_monitor_layout_session.open, "existing monitor action opens the shared layout editor");
+      if (scenario.action == "monitor-diy-edit") {
+        namespace layout = ui::monitor_layout;
+        auto& session = runtime::ui_monitor_layout_session;
+        const auto wait_layout = [&] {
+          const auto deadline = GetTickCount64() + 10000;
+          do {
+            runtime::monitor_layout_runtime::Pump();
+            settle();
+            check(GetTickCount64() < deadline, "monitor layout worker did not settle");
+            Sleep(1);
+          } while (session.storage.Busy() || session.loading || session.saving);
+        };
+        const auto edit_text = [&](const char* key, const char* value) {
+          click(find(key));
+          io.AddKeyEvent(ImGuiMod_Ctrl, true);
+          io.AddKeyEvent(ImGuiKey_A, true); frame();
+          io.AddKeyEvent(ImGuiKey_A, false);
+          io.AddKeyEvent(ImGuiMod_Ctrl, false); frame();
+          io.AddInputCharactersUTF8(value); settle();
+        };
+        wait_layout();
+        check(runtime::InterfaceRecordPath(L"monitor-layouts.json").wstring().starts_with(profile_fixture_root.wstring()),
+              "layout storage is confined to the isolated fixture profile root");
+        click(find("card"));
+        check(session.editor.selected != 0, "clicking the actual preview card selects its draft item");
+        const auto card_id = session.editor.selected;
+        edit_text("##monitor_card_name", "Fixture metric");
+        check(layout::Find(session.editor.draft.layout, card_id)->display_name == std::optional<std::string>("Fixture metric"),
+              "actual card label field updates only the draft");
+        click(find(ui::Tr("Hide card name")));
+        check(layout::Find(session.editor.draft.layout, card_id)->hide_name, "actual checkbox hides card title");
+        click(find("monitor_reset_name"));
+        check(!layout::Find(session.editor.draft.layout, card_id)->hide_name
+                  && !layout::Find(session.editor.draft.layout, card_id)->display_name,
+              "actual reset restores the automatic metric label");
+        edit_text("##monitor_layout_name", scenario.language == 14 ? "Synthetic narrow monitor" : "Synthetic wide monitor");
+        click(find("monitor_save_as"));
+        wait_layout();
+        check(!session.selected_id.empty() && session.selected_id != "draft" &&
+                  runtime::monitor_layout_runtime::FindLayout(session.selected_id) != nullptr &&
+                  std::filesystem::is_regular_file(runtime::InterfaceRecordPath(L"monitor-layouts.json")),
+              "actual Save as action persists the selected named layout in the isolated profile");
+        interaction = "production card selection, label edit/hide/reset and named save through actual local layout worker";
+      } else {
       click(find("monitor_layout_position_preview"));
       const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
       check(monitor != nullptr && monitor->Active && (monitor->Flags & ImGuiWindowFlags_ChildWindow) == 0,
@@ -6892,6 +6940,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "runtime detail navigation must remain visible outside the scrolling status body");
       }
       interaction = "real Overview monitor toggle, General DIY editor and independent position preview; GPU data is synthetic";
+      }
 
     } else if (scenario.action.starts_with("diagnostics-")) {
       diagnostic = &card;
@@ -6953,6 +7002,75 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       click(find("open_reset_all"));
       check(!find("cancel_page_reset").disabled, "restore-all protected confirmation did not open");
       interaction = "click restore-all action and open shared confirmation; no restore";
+    } else if (scenario.action == "issue-report-review" || scenario.action == "issue-report-ready") {
+      namespace flow = runtime::issue_report;
+      const auto wait_report = [&] {
+        const auto deadline = GetTickCount64() + 10000;
+        while (flow::worker_active.load()) {
+          settle();
+          check(GetTickCount64() < deadline, "report worker did not complete in the synthetic fixture");
+          Sleep(1);
+        }
+        settle();
+      };
+      const auto reveal_and_click = [&](const std::string& label) {
+        auto item = find(label);
+        for (auto* parent = item.window; parent != nullptr; parent = parent->ParentWindow) {
+          const float center_y = item.rect.GetCenter().y;
+          if (parent->ScrollMax.y > 1.f &&
+              (center_y < parent->InnerClipRect.Min.y + 1.f || center_y >= parent->InnerClipRect.Max.y - 1.f)) {
+            ImGui::SetScrollY(parent, parent->Scroll.y + center_y - parent->InnerClipRect.GetCenter().y);
+            settle();
+            item = find(label);
+          }
+        }
+        click(item);
+      };
+      flow::test_reason.clear();
+      reveal_and_click("report_start");
+      check(flow::step == flow::Step::kDescribe && !flow::typed_capture, "capture checkbox defaults Off");
+      reveal_and_click("##issue_description");
+      io.AddInputCharactersUTF8("Synthetic fixture issue"); settle();
+      reveal_and_click(ui::Tr("Full diagnostic report (recommended)"));
+      wait_report();
+      check(flow::step == flow::Step::kReview && !flow::capture_requested &&
+                !flow::items.empty() && !flow::upload, "actual collection leads to one review; no capture or upload");
+      const auto effective = std::ranges::find_if(flow::items, [](const auto& item) {
+        return item.entry == "nexus-effective-config.json";
+      });
+      check(effective != flow::items.end() && effective->include &&
+                !effective->reviewed_digest.empty(), "effective configuration included by default");
+      reveal_and_click(ui::Tr("Effective Nexus settings"));
+      check(!effective->include, "actual review checkbox can exclude the diagnostic item");
+      // Keep real platform boundaries suppressed; dedicated report_flow_tests
+      // independently exercise the exact mocked Shell/clipboard parameters.
+      flow::test_reason = "fixture";
+      if (scenario.action == "issue-report-ready") {
+        reveal_and_click("report_prepare_local");
+        wait_report();
+        check(flow::step == flow::Step::kDone && !flow::public_scope_confirmed &&
+                  std::filesystem::is_regular_file(flow::zip) && flow::zip_size == std::filesystem::file_size(flow::zip)
+                  && !flow::zip_digest.empty(), "actual Prepare action produces a local ZIP and a non-prechecked scope");
+        check(find("report_github").disabled && find("report_discord").disabled,
+              "public destinations initially require actual reviewed content selection");
+        const auto zip = flow::zip;
+        const auto digest = flow::zip_digest;
+        reveal_and_click(ui::Tr("I reviewed the selected public content"));
+        check(flow::public_scope_confirmed && !find("report_github").disabled && !find("report_discord").disabled,
+              "actual scope checkbox enables both destination actions");
+        reveal_and_click("report_github");
+        wait_report();
+        check(flow::destination == renodx::addons::dlss5::report::issue::Destination::GITHUB && !flow::issue_body.empty(),
+              "actual GitHub action reaches production job");
+        reveal_and_click("report_discord");
+        wait_report();
+        check(flow::destination == renodx::addons::dlss5::report::issue::Destination::DISCORD && flow::zip == zip &&
+                  flow::zip_digest == digest && !flow::browser_attempted && !flow::clipboard_attempted,
+              "actual Discord action uses same saved ZIP and does not contact a real platform in the fixture");
+        interaction = "real description, capture-Off collection, selection, local ZIP, scope confirmation and both production destination actions; OS boundaries suppressed";
+      } else {
+        interaction = "real description and capture-Off collection, default complete diagnostic review and checkbox exclusion";
+      }
     } else if (scenario.action == "issue-report-description") {
       click(find("report_start"));
       check(runtime::issue_report::step.load() == runtime::issue_report::Step::kDescribe
@@ -8074,7 +8192,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::independent_fg_saved.next_disk_check_ns.store(saved_fg_disk_check_ns);
       ++runtime::independent_fg_saved.revision;
     }
-    if (scenario.action == "status-details") {
+    if (scenario.action == "status-details" || scenario.action == "monitor-diy-edit") {
       runtime::monitor_layout_runtime::EndEditor();
     }
     runtime::monitor_requested = false;
@@ -8101,10 +8219,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::native_fg_public_off = true;
     } else if (scenario.action == "restore-all-confirmation") {
       click(find("cancel_page_reset"));
-    } else if (scenario.action == "issue-report-description") {
+    } else if (scenario.action == "issue-report-description" || scenario.action == "issue-report-review" || scenario.action == "issue-report-ready") {
       runtime::CloseIssueReport();
+      const auto deadline = GetTickCount64() + 10000;
+      while (runtime::issue_report::worker_active.load()) {
+        check(GetTickCount64() < deadline, "report snapshot cleanup did not complete");
+        Sleep(1);
+      }
+      if (runtime::issue_report::step == runtime::issue_report::Step::kDone) runtime::CloseIssueReport();
       check(runtime::issue_report::step.load() == runtime::issue_report::Step::kClosed
-                && !runtime::issue_report::worker_active.load(), "report description did not close without a worker");
+                && !runtime::issue_report::worker_active.load(), "report snapshot did not close");
+      runtime::issue_report::test_reason.clear();
     }
     if (!ImGui::GetCurrentContext()->OpenPopupStack.empty()) ImGui::ClosePopupToLevel(0, true);
     for (const auto& [setting, value] : round_seven_restore) setting->Store(value);
