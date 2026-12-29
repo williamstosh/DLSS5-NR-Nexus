@@ -7018,6 +7018,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         io.AddMouseButtonEvent(0,false);settle();
         check(layout::Find(session.editor.draft.layout,card_id)->rect.height==resized.height-1,
               "actual pointer resize commits on release");
+        check(session.editor.selected==card_id,"the edited card remains selected after the pointer resize");
         edit_text("##monitor_card_name", "Fixture metric");
         check(layout::Find(session.editor.draft.layout, card_id)->display_name == std::optional<std::string>("Fixture metric"),
               "actual card label field updates only the draft");

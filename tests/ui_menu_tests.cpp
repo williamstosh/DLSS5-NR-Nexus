@@ -285,7 +285,10 @@ void ImGuiTestEngineHook_ItemAdd(ImGuiContext* context, ImGuiID id, const ImRect
   // BeginCombo does not emit ItemInfo in the pinned ImGui version.
   if (context->CurrentWindow != nullptr && !context->CurrentWindow->IDStack.empty()) {
     auto* window = context->CurrentWindow;
-    for (const char* label : {"##model", "##theme", "##resolution", "##adaptive_levels", "##nr_pages", "##stage_value"}) {
+    // A clipped InputTextWithHint also submits its ID before emitting ItemInfo;
+    // the scoped DIY card label must remain discoverable by the actual click/scroll helper.
+    for (const char* label : {"##model", "##theme", "##resolution", "##adaptive_levels", "##nr_pages", "##stage_value",
+                              "##monitor_card_name"}) {
       if (id == window->GetID(label)) {
         items[id].label = label;
       }
