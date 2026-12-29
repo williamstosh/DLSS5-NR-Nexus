@@ -5,8 +5,7 @@
  * Gamepad mapping adapted from ReShade (Copyright 2014 Patrick Mours).
  * Gamepad event mapping follows ReShade's Windows XInput backend (BSD-3-Clause).
  * Copyright (c) 2014-2025 Omar Cornut (Dear ImGui).
- * The event-queue adapter uses Dear ImGui's MIT AddKeyAnalogEvent implementation
- * for the exact function-table version negotiated by the host.
+ * Real hosts use their own native Dear ImGui event queue.
  */
 #pragma once
 
@@ -107,6 +106,10 @@ using KeyFn = DWORD(WINAPI*)(DWORD, DWORD, PXINPUT_KEYSTROKE);
 inline constexpr std::array modules{L"xinput1_4.dll", L"xinput1_3.dll", L"xinput1_2.dll",
                                    L"xinput1_1.dll", L"xinput9_1_0.dll", L"xinputuap.dll"};
 inline std::atomic_int captured_slot{-1};
+// The native ReShade backend polls logical slot zero. Only that host call
+// is mapped to the active Nexus controller; game and add-on reads stay native.
+inline std::atomic_int native_nav_slot{-1};
+inline std::atomic_uint32_t native_nav_block_buttons{0};
 inline std::array<std::atomic_uint32_t, XUSER_MAX_COUNT> capture_epochs{};
 inline HMODULE reader_module = nullptr;
 inline bool attempted_reader = false;
@@ -132,32 +135,44 @@ inline void SetCapturedSlot(int slot) {
   if (slot >= 0) capture_epochs[slot].fetch_add(1u, std::memory_order_release);
 }
 
-inline bool PhysicalCaller(const void* address) noexcept {
+inline HMODULE CallerModule(const void* address) noexcept {
   static thread_local const void* previous = nullptr;
-  static thread_local bool trusted = false;
+  static thread_local HMODULE caller = nullptr;
   if (previous != address) {
-    HMODULE caller = nullptr;
-    trusted = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(address), &caller) && (caller == addon_module || caller == host_module);
+    caller = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(address), &caller);
     previous = address;
   }
-  return trusted;
+  return caller;
 }
 
 template <size_t I>
 DWORD WINAPI ReadState(DWORD index, XINPUT_STATE* state) {
   const bool nested = forwarding;
+  const auto nav_slot = native_nav_slot.load(std::memory_order_acquire);
+  HMODULE caller = nullptr;
+  if (!nested && (nav_slot >= 0 || (index < XUSER_MAX_COUNT && capture_epochs[index].load(std::memory_order_acquire) != 0))) {
+    caller = CallerModule(_ReturnAddress());
+  }
+  const bool host_navigation = !nested && host_module != nullptr && caller == host_module && index == 0 && nav_slot >= 0;
+  const DWORD physical_index = (host_navigation ? static_cast<DWORD>(nav_slot) : index);
   forwarding = true;
-  const auto result = reinterpret_cast<StateFn>(targets[I].real)(index, state);
+  const auto result = reinterpret_cast<StateFn>(targets[I].real)(physical_index, state);
   forwarding = nested;
   if (!nested && result == ERROR_SUCCESS && state != nullptr && index < XUSER_MAX_COUNT) {
-    const auto epoch = capture_epochs[index].load(std::memory_order_acquire);
-    if (epoch != 0 && !PhysicalCaller(_ReturnAddress())) {
-      // Each capture transition contributes a packet change independently
-      // of real hardware events. Keep the offset after closing the menu.
-      state->dwPacketNumber += epoch;
-      if (epoch & 1u) {
-        state->Gamepad = {};
+    if (host_navigation) {
+      state->Gamepad.wButtons &= static_cast<WORD>(~native_nav_block_buttons.load(std::memory_order_acquire));
+      state->Gamepad.bLeftTrigger = 0;
+      state->Gamepad.bRightTrigger = 0;
+    } else {
+      const auto epoch = capture_epochs[index].load(std::memory_order_acquire);
+      if (epoch != 0 && caller != addon_module && caller != host_module) {
+        // Preserve game-visible packet changes across capture transitions.
+        state->dwPacketNumber += epoch;
+        if (epoch & 1u) {
+          state->Gamepad = {};
+        }
       }
     }
   }
@@ -172,7 +187,7 @@ DWORD WINAPI ReadKey(DWORD index, DWORD reserved, PXINPUT_KEYSTROKE key) {
   forwarding = nested;
   if (!nested && result == ERROR_SUCCESS && key != nullptr && key->UserIndex < XUSER_MAX_COUNT
       && (capture_epochs[key->UserIndex].load(std::memory_order_acquire) & 1u)
-      && !PhysicalCaller(_ReturnAddress())) {
+      && (CallerModule(_ReturnAddress()) != addon_module) && (CallerModule(_ReturnAddress()) != host_module)) {
     *key = {};
     return ERROR_EMPTY;
   }
@@ -242,6 +257,8 @@ inline void Capture(std::optional<DWORD> index, uint64_t now) {
 
 template <class OnRemoval>
 void Shutdown(bool terminating, OnRemoval on_removal) {
+  native_nav_slot = -1;
+  native_nav_block_buttons = 0;
   SetCapturedSlot(-1);
   if (terminating) return;
   for (size_t index = 0; index < targets.size(); ++index) {
@@ -264,35 +281,9 @@ inline bool Captured() {
 }
 }  // namespace xinput
 
-// ReShade's ImGui function table exposes GetIO but omits AddKeyEvent. Queue
-// the same native ImGui gamepad input events using the locked 1.92.5 state
-// and host allocator, without a second context or synthetic mouse cursor.
-// Adapted from imgui.cpp ImGuiIO::AddKeyAnalogEvent (MIT).
-inline void QueueGamepadKey(ImGuiIO& io, ImGuiKey key, float value) {
-  if (!io.Ctx || !io.AppAcceptingEvents || key < ImGuiKey_GamepadStart || key > ImGuiKey_GamepadRStickDown) return;
-  auto& context = *io.Ctx;
-  const ImGuiInputEvent* latest = nullptr;
-  for (int i = context.InputEventsQueue.Size - 1; i >= 0; --i) {
-    const auto& event = context.InputEventsQueue[i];
-    if (event.Type == ImGuiInputEventType_Key && event.Key.Key == key) {
-      latest = &event;
-      break;
-    }
-  }
-  const auto& data = io.KeysData[key - ImGuiKey_NamedKey_BEGIN];
-  const bool down = value > 0.f;
-  if ((latest ? latest->Key.Down : data.Down) == down
-      && (latest ? latest->Key.AnalogValue : data.AnalogValue) == value) return;
-  ImGuiInputEvent event;
-  event.Type = ImGuiInputEventType_Key;
-  event.Source = ImGuiInputSource_Gamepad;
-  event.EventId = context.InputEventsNextEventId++;
-  event.Key.Key = key;
-  event.Key.Down = down;
-  event.Key.AnalogValue = value;
-  context.InputEventsQueue.push_back(event);
-}
-
+#if defined(NR_NEXUS_TEST_DIRECT_IMGUI)
+// This fixture owns and directly links the ImGui context. Production uses
+// ReShade's own input backend rather than accessing a compatibility IO's Ctx.
 inline void QueueNavigation(ImGuiIO& io, const Sample& sample, bool accept, bool back) {
   constexpr std::array mapping{
       std::pair{ImGuiKey_GamepadDpadUp, XINPUT_GAMEPAD_DPAD_UP},
@@ -303,13 +294,15 @@ inline void QueueNavigation(ImGuiIO& io, const Sample& sample, bool accept, bool
       std::pair{ImGuiKey_GamepadFaceRight, XINPUT_GAMEPAD_B}};
   for (auto [key, buttons] : mapping) {
     const bool enabled = (key != ImGuiKey_GamepadFaceDown || accept) && (key != ImGuiKey_GamepadFaceRight || back);
-    QueueGamepadKey(io, key, enabled && (sample.buttons & buttons) ? 1.f : 0.f);
+    io.AddKeyAnalogEvent(key, enabled && (sample.buttons & buttons), enabled && (sample.buttons & buttons) ? 1.f : 0.f);
   }
-  QueueGamepadKey(io, ImGuiKey_GamepadLStickLeft, (std::max)(0.f, -sample.lx));
-  QueueGamepadKey(io, ImGuiKey_GamepadLStickRight, (std::max)(0.f, sample.lx));
-  QueueGamepadKey(io, ImGuiKey_GamepadLStickUp, (std::max)(0.f, sample.ly));
-  QueueGamepadKey(io, ImGuiKey_GamepadLStickDown, (std::max)(0.f, -sample.ly));
+  io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickLeft, -sample.lx > 0.f, (std::max)(0.f, -sample.lx));
+  io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickRight, sample.lx > 0.f, (std::max)(0.f, sample.lx));
+  io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickUp, sample.ly > 0.f, (std::max)(0.f, sample.ly));
+  io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickDown, -sample.ly > 0.f, (std::max)(0.f, -sample.ly));
 }
+
+#endif
 
 struct MenuInput {
   InputState input;
@@ -322,6 +315,7 @@ struct MenuInput {
   std::optional<uint32_t> binding_ready;
 
   void ActivateNavigation(ImGuiIO& current) {
+#if defined(NR_NEXUS_TEST_DIRECT_IMGUI)
     if (!owns_nav || io != &current) {
       io = &current;
       old_nav = (current.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) != 0;
@@ -330,15 +324,19 @@ struct MenuInput {
     }
     current.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     current.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+#endif
+    owns_nav = true;
   }
 
   void ReleaseNavigation(ImGuiIO& current) {
     if (!owns_nav) return;
+#if defined(NR_NEXUS_TEST_DIRECT_IMGUI)
     if (io == &current) {
       QueueNavigation(current, {}, false, false);
       if (!old_nav) current.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
       if (!old_gamepad) current.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
     }
+#endif
     owns_nav = false;
     io = nullptr;
   }

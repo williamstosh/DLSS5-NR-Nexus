@@ -3397,6 +3397,49 @@ inline std::shared_mutex profile_keys_mutex;
 inline std::array<ui::ProfileKeyEdge, 2> profile_key_edges;
 // Shared by the gameplay and ReShade input readers.
 inline std::atomic_bool hud_overlay_open{false};
+// ReShade owns the actual gamepad event queue. The public config API reloads
+// the selected runtime's input configuration on change, without replacing
+// the host or touching a version-dependent ImGuiContext.
+struct ControllerHostNavigation {
+  reshade::api::effect_runtime* runtime = nullptr;
+  bool changed = false;
+  bool had_local = false;
+
+  void Release() {
+    ui::controller::xinput::native_nav_slot = -1;
+    ui::controller::xinput::native_nav_block_buttons = 0;
+    if (runtime && changed) {
+      bool observed = false;
+      if (reshade::get_config_value(runtime, "INPUT", "GamepadNavigation", observed) && observed) {
+        bool global = false;
+        if (!had_local) reshade::get_config_value(nullptr, "INPUT", "GamepadNavigation", global);
+        reshade::set_config_value(runtime, "INPUT", "GamepadNavigation", had_local ? false : global);
+        if (!had_local) {
+          reshade::set_config_value(runtime, "INPUT", "GamepadNavigation", static_cast<const char*>(nullptr));
+        }
+      }
+    }
+    runtime = nullptr;
+    changed = false;
+    had_local = false;
+  }
+
+  void Activate(reshade::api::effect_runtime* current) {
+    if (runtime == current) return;
+    Release();
+    runtime = current;
+    if (!runtime) return;
+    bool enabled = false;
+    had_local = reshade::get_config_value(runtime, "INPUT", "GamepadNavigation", enabled);
+    if (!had_local) reshade::get_config_value(nullptr, "INPUT", "GamepadNavigation", enabled);
+    if (!enabled) {
+      reshade::set_config_value(runtime, "INPUT", "GamepadNavigation", true);
+      changed = true;
+    }
+  }
+};
+inline ControllerHostNavigation controller_host_navigation;
+
 inline std::atomic_bool floating_menu_open{false};
 inline std::atomic_bool ui_animations{true};
 inline std::atomic_bool ui_system_animations{true};
@@ -35468,6 +35511,11 @@ inline void OnInitEffectRuntime(reshade::api::effect_runtime* runtime) {
 inline void CancelDx12HostColor(reshade::api::swapchain* swapchain, reshade::api::effect_runtime* runtime = nullptr);
 
 inline void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
+  if (controller_host_navigation.runtime == runtime) {
+    controller_host_navigation.Release();
+    ui::controller::xinput::Capture(std::nullopt, 0);
+    ui::controller::state.owns_nav = false;
+  }
   ui::layer_view::DestroyGui(runtime);
   hdr_output::existing_surface::Retire(nullptr, runtime);
   if (ui::overlay_modifiers::window.load() != nullptr
@@ -46504,9 +46552,9 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
   if (edges.used) pad::gamepad_mode = true;
   else if (focused && (std::abs(io.MouseDelta.x) + std::abs(io.MouseDelta.y) > 1.f
       || ImGui::IsAnyMouseDown() || ImGui::GetIO().MouseWheel != 0.f)) pad::gamepad_mode = false;
-  if (focused && io.Ctx) {
-    for (const auto& event : io.Ctx->InputEventsTrail) {
-      if (event.Type == ImGuiInputEventType_Key && event.Source == ImGuiInputSource_Keyboard && event.Key.Down) {
+  if (focused && !edges.used && pad::gamepad_mode) {
+    for (int key = ImGuiKey_NamedKey_BEGIN; key < ImGuiKey_GamepadStart; ++key) {
+      if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(key), false)) {
         pad::gamepad_mode = false;
         break;
       }
@@ -46522,6 +46570,7 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
   }
   if (!active) {
     pad::right_stick_y = 0.f;
+    controller_host_navigation.Release();
     controller.ReleaseNavigation(io);
     if (!sample.connected) pad::gamepad_mode = false;
     return;
@@ -46529,10 +46578,12 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
   controller.RecordBinding(sample);
   if (!pad::gamepad_mode || controller.binding_capture) {
     pad::right_stick_y = 0.f;
+    controller_host_navigation.Release();
     controller.ReleaseNavigation(io);
     return;
   }
   controller.ActivateNavigation(io);
+  if (runtime) controller_host_navigation.Activate(runtime);
   ImGui::SetNavCursorVisible(true);
   io.MouseDrawCursor = false;
   pad::right_stick_y = sample.ry;
@@ -46555,20 +46606,31 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
         ui_return_page.reset();
       } else if (menu_host.active == MenuHostState::Surface::FLOATING) {
         CloseFloatingMenu();
+        controller_host_navigation.Release();
         controller.ReleaseNavigation(io);
         if (runtime != nullptr) pad::xinput::Capture(std::nullopt, now);
         return;
       } else if (runtime != nullptr) {
         runtime->open_overlay(false, reshade::api::input_source::gamepad);
+        controller_host_navigation.Release();
         controller.ReleaseNavigation(io);
         pad::xinput::Capture(std::nullopt, now);
         return;
       }
     }
   }
-  // Right-stick scrolling can place the previous native focus off-screen.
-  // Until the visible replacement has landed, never activate a hidden item.
-  pad::QueueNavigation(io, sample, !pad::focus.requested.has_value(), back_to_widget);
+  // Page switching and menu-level Back remain Nexus actions. ReShade handles
+  // the native focused control and uses its own compatible event queue.
+  if (runtime) {
+    pad::xinput::native_nav_block_buttons = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER
+        | (pad::focus.requested ? XINPUT_GAMEPAD_A : 0u) | (back_to_widget ? 0u : XINPUT_GAMEPAD_B);
+    pad::xinput::native_nav_slot = static_cast<int>(sample.index);
+  }
+#if defined(NR_NEXUS_TEST_DIRECT_IMGUI)
+  else {
+    pad::QueueNavigation(io, sample, !pad::focus.requested.has_value(), back_to_widget);
+  }
+#endif
 }
 
 inline void OnControllerOverlay(reshade::api::effect_runtime* runtime) {

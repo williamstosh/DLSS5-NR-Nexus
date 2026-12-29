@@ -1860,7 +1860,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             nav_context->NavId, nr_switch, nav_context->NavWindow ? nav_context->NavWindow->Name : "none",
             pad::gamepad_mode, runtime::menu_host.focused, io.ConfigFlags, io.BackendFlags);
         for (const auto& candidate : pad::focus.candidates) {
-          if (candidate.visible) std::printf("visible candidate=%08x window=%s\n", candidate.id, candidate.window->Name);
+          if (candidate.visible) std::printf("visible candidate=%08x\n", candidate.id);
         }
       }
       check(nav_context->NavId == nr_switch, "native controller focus reaches the real NR enable switch");

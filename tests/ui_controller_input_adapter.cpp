@@ -44,6 +44,10 @@ __declspec(dllexport) BOOL MenuCaptureAt(int slot, uint64_t now) {
   pad::xinput::Capture(slot < 0 ? std::nullopt : std::optional<DWORD>(static_cast<DWORD>(slot)), now);
   return pad::xinput::Captured();
 }
+__declspec(dllexport) void FixtureNativeNavigation(int slot, uint32_t blocked) {
+  pad::xinput::native_nav_slot = slot;
+  pad::xinput::native_nav_block_buttons = blocked;
+}
 __declspec(dllexport) BOOL FixtureTransactionBegin() {
   return DetourTransactionBegin() == NO_ERROR;
 }

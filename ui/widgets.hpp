@@ -1019,7 +1019,8 @@ inline bool Slider(const char* id, float* value, float min, float max,
           .Color(ImGuiCol_Text, clear);
     }
     ImGui::SetNextItemWidth(was_typing ? width : (std::max)(width - value_width, height * 2.f));
-    changed = ImGui::SliderFloat(id, value, min, max, format);
+    changed = ImGui::SliderFloat(id, value, min, max, format,
+                                 controller::gamepad_mode ? ImGuiSliderFlags_NoInput : ImGuiSliderFlags_None);
   }
   controller::Track(id);
   if (tooltip != nullptr) ItemTooltip("%s", tooltip);
@@ -1472,7 +1473,7 @@ inline int Segmented(const char* id, const char* const* english, int count,
       for (int i = 0; i < count; ++i) {
         ImGui::BeginDisabled(disabled != nullptr && disabled[i]);
         if (ImGui::Selectable(labels[i], i == current)) clicked = i;
-        controller::Track(id, static_cast<unsigned>(i + 1));
+        controller::Track(id, static_cast<unsigned>(i + 1), disabled == nullptr || !disabled[i]);
         ImGui::EndDisabled();
         ItemTooltip("%s", option_tips != nullptr ? Tr(option_tips[i]) : labels[i]);
       }
@@ -1497,7 +1498,7 @@ inline int Segmented(const char* id, const char* const* english, int count,
       }
       ImGui::BeginDisabled(disabled != nullptr && disabled[i]);
       if (ImGui::Button(labels[i], ImVec2(width, 0.f))) clicked = i;
-      controller::Track(id, static_cast<unsigned>(i + 1));
+      controller::Track(id, static_cast<unsigned>(i + 1), disabled == nullptr || !disabled[i]);
       ImGui::EndDisabled();
     }
     // After the segment's colours pop: a tooltip draws its text in the

@@ -11,10 +11,10 @@
 #include <string_view>
 #include <vector>
 
-#if __has_include(<deps/imgui/imgui_internal.h>)
-#include <deps/imgui/imgui_internal.h>
+#if __has_include(<deps/imgui/imgui.h>)
+#include <deps/imgui/imgui.h>
 #else
-#include <imgui_internal.h>
+#include <imgui.h>
 #endif
 
 namespace renodx::addons::dlss5::ui::controller {
@@ -26,8 +26,8 @@ inline float right_stick_y = 0.f;
 struct FocusCandidate {
   size_t key;
   ImGuiID id;
-  ImGuiWindow* window;
-  ImRect bounds;
+  ImDrawList* window;
+  ImVec2 lo, hi;
   bool visible;
 };
 struct FocusState {
@@ -36,7 +36,8 @@ struct FocusState {
   std::optional<size_t> selected, requested;
   std::string_view setting;
   std::vector<FocusCandidate> candidates;
-  ImGuiWindow* scrolling = nullptr;
+  ImDrawList* scrolling = nullptr;
+  ImVec2 clip_lo{}, clip_hi{};
   float delta = 0.f;
 };
 inline FocusState focus;
@@ -63,20 +64,18 @@ inline void BeginFocus(int page, bool transfer) {
   focus.delta = 0.f;
 }
 
-inline void Track(std::string_view local, unsigned index = 0) {
-  if (!gamepad_mode) return;
-  auto* context = ImGui::GetIO().Ctx;
-  if (!context || !context->CurrentWindow) return;
-  const auto& item = context->LastItemData;
-  if (!item.ID || (item.ItemFlags & (ImGuiItemFlags_Disabled | ImGuiItemFlags_NoNav))) return;
-  // Keep the setting identity independent of the ImGui window and locale.
+// A compatibility ImGuiIO can expose a context pointer whose private
+// fields have a different layout. Use the negotiated public functions.
+inline void Track(std::string_view local, unsigned index = 0, bool enabled = true) {
+  if (!gamepad_mode || !enabled) return;
+  const auto id = ImGui::GetItemID();
+  if (!id) return;
   const auto hash = std::hash<std::string_view>{};
   size_t key = hash(focus.setting) ^ (hash(local) + 0x9e3779b9u + (hash(focus.setting) << 6));
   key ^= index + 0x9e3779b9u + (key << 6);
   const bool visible = ImGui::IsItemVisible();
-  focus.candidates.push_back({key, item.ID, context->CurrentWindow, item.NavRect, visible});
-  // Native page buttons can leave focus on a different child's old item.
-  // On a new page start with the first real usable content control.
+  focus.candidates.push_back({key, id, ImGui::GetWindowDrawList(),
+                             ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), visible});
   if (focus.first_visible && visible) {
     focus.first_visible = false;
     focus.requested = key;
@@ -87,9 +86,6 @@ inline void Track(std::string_view local, unsigned index = 0) {
   }
   if (focus.requested == key && visible) {
     ImGui::SetKeyboardFocusHere(-1);
-    // ImGui's Focus API also activates inputable items for keyboard
-    // tabbing. A gamepad focus transfer must not edit or open a control.
-    context->NavMoveFlags &= ~ImGuiNavMoveFlags_Activate;
   }
 }
 
@@ -99,7 +95,10 @@ inline void Scroll() {
   const float desired = std::clamp(current - right_stick_y * ImGui::GetFontSize() * 26.f
       * ImGui::GetIO().DeltaTime, 0.f, ImGui::GetScrollMaxY());
   if (desired == current) return;
-  focus.scrolling = ImGui::GetIO().Ctx->CurrentWindow;
+  focus.scrolling = ImGui::GetWindowDrawList();
+  focus.clip_lo = ImGui::GetWindowPos();
+  const auto size = ImGui::GetWindowSize();
+  focus.clip_hi = ImVec2(focus.clip_lo.x + size.x, focus.clip_lo.y + size.y);
   focus.delta = desired - current;
   ImGui::SetScrollY(desired);
 }
@@ -121,25 +120,21 @@ inline void FinishScroll() {
     }
     return;
   }
-  auto* context = ImGui::GetIO().Ctx;
-  const auto clip = focus.scrolling->InnerClipRect;
-  const auto visible = [&](const FocusCandidate& c) {
-    return c.bounds.Min.y - focus.delta >= clip.Min.y && c.bounds.Max.y - focus.delta <= clip.Max.y;
+  const auto visible = [&](const FocusCandidate& candidate) {
+    return candidate.lo.y - focus.delta >= focus.clip_lo.y
+        && candidate.hi.y - focus.delta <= focus.clip_hi.y;
   };
-  const auto active = std::ranges::find_if(focus.candidates, [&](const auto& c) { return c.id == context->NavId; });
+  const auto active = std::ranges::find_if(focus.candidates, [&](const auto& candidate) {
+    return candidate.key == focus.selected;
+  });
   if (active != focus.candidates.end() && visible(*active)) return;
-  if (active == focus.candidates.end() && context->NavWindow == focus.scrolling) {
-    const auto rect = context->NavWindow->NavRectRel[context->NavLayer];
-    if (rect.Min.y + context->NavWindow->Pos.y - focus.delta >= clip.Min.y
-        && rect.Max.y + context->NavWindow->Pos.y - focus.delta <= clip.Max.y) return;
-  }
   // Choose the item nearest the entering viewport edge without changing the
   // setting selected by a prior A press.
   const FocusCandidate* best = nullptr;
   for (const auto& candidate : focus.candidates) {
     if (candidate.window != focus.scrolling || !visible(candidate)) continue;
-    if (!best || (focus.delta > 0.f ? candidate.bounds.Min.y < best->bounds.Min.y
-                                     : candidate.bounds.Max.y > best->bounds.Max.y)) best = &candidate;
+    if (!best || (focus.delta > 0.f ? candidate.lo.y < best->lo.y
+                                     : candidate.hi.y > best->hi.y)) best = &candidate;
   }
   if (best) focus.requested = best->key;
 }

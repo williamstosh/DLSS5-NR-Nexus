@@ -20,6 +20,7 @@ using CaptureAtFn = BOOL (*)(int, uint64_t);
 using TransactionFn = BOOL (*)();
 using ShutdownFn = int (*)();
 using DevFn = int (*)();
+using NativeNavFn = void (*)(int, uint32_t);
 int checks = 0;
 void Check(bool pass, const char* what) {
   std::printf("%s %s\n", pass ? "PASS" : "FAIL", what);
@@ -55,7 +56,8 @@ int main() {
     auto capture_at = reinterpret_cast<CaptureAtFn>(GetProcAddress(addon, "MenuCaptureAt"));
     auto begin_transaction = reinterpret_cast<TransactionFn>(GetProcAddress(addon, "FixtureTransactionBegin"));
     auto abort_transaction = reinterpret_cast<TransactionFn>(GetProcAddress(addon, "FixtureTransactionAbort"));
-    Check(state && stateex && key && host && init && read && capture && shutdown && capture_at && begin_transaction && abort_transaction, "all production adapter and test caller entry points resolved");
+    auto native_nav = reinterpret_cast<NativeNavFn>(GetProcAddress(addon, "FixtureNativeNavigation"));
+    Check(state && stateex && key && host && init && read && capture && shutdown && capture_at && begin_transaction && abort_transaction && native_nav, "all production adapter and test caller entry points resolved");
     Check(init(addon, hardware), "mock API substituted only for hardware reader");
     XINPUT_STATE original{}, from_game{}, from_ordinal{}, from_addon{}, from_host{}, other{};
     XINPUT_KEYSTROKE stroke{};
@@ -106,6 +108,14 @@ int main() {
     Check(capture(1), "next menu captures second slot");
     Check(state(1, &other) == ERROR_SUCCESS && Neutral(other), "second slot neutral when captured");
     Check(state(0, &from_game) == ERROR_SUCCESS && !Neutral(from_game), "previous slot immediately unaffected");
+    native_nav(1, 0);
+    Check(host(0, &from_host) && from_host.Gamepad.wButtons == XINPUT_GAMEPAD_B && from_host.dwPacketNumber == 102, "only host logical slot zero receives selected slot one");
+    Check(state(0, &from_game) == ERROR_SUCCESS && from_game.Gamepad.wButtons == XINPUT_GAMEPAD_A, "game slot zero remains original during host remap");
+    Check(state(1, &other) == ERROR_SUCCESS && Neutral(other), "selected game slot one still isolated during native host navigation");
+    native_nav(1, XINPUT_GAMEPAD_B);
+    Check(host(0, &from_host) && from_host.Gamepad.wButtons == 0 && from_host.dwPacketNumber == 102, "host native input consumes the Nexus-level Back button without disconnecting");
+    native_nav(-1, 0);
+    Check(host(0, &from_host) && from_host.Gamepad.wButtons == XINPUT_GAMEPAD_A, "host slot zero restored when native navigation released");
     Check(!capture(-1), "second close releases");
     Check(shutdown() == 0, "production Shutdown detached all installed detours");
     Check(std::memcmp(state_head.data(), reinterpret_cast<void*>(state), 5) == 0 && std::memcmp(stateex_head.data(), reinterpret_cast<void*>(stateex), 5) == 0 && std::memcmp(key_head.data(), reinterpret_cast<void*>(key), 5) == 0, "all original API prologues restored");
@@ -116,6 +126,7 @@ int main() {
     std::printf("NR_RELEASE_PARITY ui-controller-input isolation game=neutral addon=physical host=physical other-slot=preserved disconnected=preserved key=filtered close=restored unload=original\n");
     std::printf("NR_RELEASE_PARITY ui-controller-input packets transitions=1 stable=1 cache_neutral=%d cache_restore=%d\n", packet_neutral, packet_restored);
     std::printf("NR_RELEASE_PARITY ui-controller-input retry busy=uninstalled refresh=attached\n");
+    std::printf("NR_RELEASE_PARITY ui-controller-input native-navigation host=selected game=original blocked=back close=original\n");
     std::printf("PASS case=ui-controller-input evidence=NATIVE_WIN32_DETOURS+MOCK_INPUT dev=%d\n", dev);
     std::printf("%d checks passed\n", checks);
     return 0;

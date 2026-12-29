@@ -326,7 +326,7 @@ SDK distributions, binaries, and models are **not vendored in this repository**:
 | NVIDIA Streamline | <https://github.com/NVIDIA-RTX/Streamline> (its upstream license and bundled third-party notices) |
 | NVIDIA DLSS SDK/runtime | <https://github.com/NVIDIA/DLSS> (NVIDIA's applicable SDK/runtime terms) |
 
-The [controller adapter](ui/controller.hpp) adapts the XInput mapping from the pinned ReShade Windows backend (BSD-3-Clause, Copyright 2014 Patrick Mours) and the event-queue input logic from Dear ImGui 1.92.5 (MIT, Copyright (c) 2014-2025 Omar Cornut) for ReShade's exposed function table. The upstream license notices are included with the ReShade runtime.
+The [controller adapter](ui/controller.hpp) adapts the XInput mapping from the pinned ReShade Windows backend (BSD-3-Clause, Copyright 2014 Patrick Mours) and uses ReShade's native gamepad event backend through its public configuration and ImGui interfaces. The standalone fixture uses the pinned Dear ImGui 1.92.5 (MIT, Copyright (c) 2014-2025 Omar Cornut) API. The upstream license notices are included with the ReShade runtime.
 
 An add-on binary can incorporate dependency code even when this source-only
 repository does not. Before distributing one, check the exact versions' licenses

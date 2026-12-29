@@ -190,6 +190,7 @@ inline BOOL WINAPI Foreground(HWND window) {
 #define GetWindowThreadProcessId native_window_fixture::WindowThreadProcessId
 #endif
 #undef IMGUI_VERSION_NUM
+#define NR_NEXUS_TEST_DIRECT_IMGUI
 #include "ui/runtime_monitor.hpp"
 #include "dlssnr.hpp"
 #include "bridge_params.hpp"
