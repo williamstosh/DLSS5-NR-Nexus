@@ -2281,8 +2281,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         auto selected = std::make_shared<lv::Preview>();
         selected->request = original_request;
         selected->details = {.consumer=lv::Reader::FG, .context=11, .frame_serial=73};
-        auto* owner = reinterpret_cast<reshade::api::effect_runtime*>(uintptr_t{1});
-        auto* another = reinterpret_cast<reshade::api::effect_runtime*>(uintptr_t{2});
+        // Final-output association now inspects the actual runtime's API and
+        // window. Reuse real interface fixtures instead of opaque sentinel addresses.
+        OutputRuntimeFixture owner_runtime, another_runtime;
+        owner_runtime.device.api = another_runtime.device.api = reshade::api::device_api::vulkan;
+        auto* owner = &owner_runtime;
+        auto* another = &another_runtime;
         {
           std::lock_guard lock(lv::gui_mutex);
           auto& surface = lv::gui_surfaces[owner];
