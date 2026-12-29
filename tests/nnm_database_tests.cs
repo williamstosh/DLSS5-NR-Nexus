@@ -363,6 +363,56 @@ namespace NexusSetup
             Reject(() => new NnmDatabase(Bytes(catalog)), "a Carrier receipt cannot verify a Bridge reader");
         }
 
+        static void ReviewedEngineRule()
+        {
+            var catalog = Fixture();
+            var game = catalog.Rows("games").Single();
+            var report = catalog.Rows("reports").Single();
+            var rule = catalog.Rows("rules").Single();
+            // The offline reviewer matched the same reader and layout in
+            // two titles. The manager must keep the reports game-specific.
+            rule["game_id"] = null;
+            rule.Obj("match")["engine_version"] = game["engine_version"] = "2021.3.33f1";
+            rule["settings"] = game["settings"] = new object[0];
+            var other = new Dictionary<string,object>(game);
+            other["game_id"] = "other";
+            other["app_id"] = "43";
+            other["executables"] = new[] { "Other.exe" };
+            report["source"] = "community";
+            var second = new Dictionary<string,object>(report);
+            second["game_id"] = other["game_id"];
+            second["report_id"] = "second";
+            catalog["games"] = new object[] { game, other };
+            catalog["reports"] = new object[] { report, second };
+            rule.Rows("fields").Single().Obj("confidence")["evidence_ids"] =
+                new[] { "test", "second", "verified-calibration-" + new string('a', 64),
+                        "verified-calibration-" + new string('b', 64) };
+            var db = new NnmDatabase(Bytes(catalog));
+            Check(db.Reports("fixture").Single().Str("report_id") == "test" &&
+                db.Reports("other").Single().Str("report_id") == "second",
+                "reviewed engine rule accepts matching games while keeping each report separate");
+
+            rule["route"] = "bridge";
+            report["route"] = second["route"] = "carrier";
+            report["game_build"] = "first-build";
+            second["game_build"] = "second-build";
+            Check(new NnmDatabase(Bytes(catalog)).Reports("fixture").Single().Str("route") == "carrier",
+                "Carrier can convey reviewed Bridge evidence for the same engine version");
+            rule.Obj("match")["scope"] = "engine";
+            Check(new NnmDatabase(Bytes(catalog)).Reports("other").Single().Str("route") == "carrier",
+                "explicit engine scope preserves the second Bridge calibration");
+            var packet = new Dictionary<string,object> { { "report", report }, { "rules", catalog["rules"] } };
+            Reject(() => new NnmCompatibilityReport(packet, true, false), "raw Carrier proposals still require a game-specific Bridge source");
+            other["engine_version"] = "2021.3.34f1";
+            Reject(() => new NnmDatabase(Bytes(catalog)), "all Bridge evidence must match the reviewed engine version");
+            other["engine_version"] = game["engine_version"];
+            second["source"] = "nexus";
+            Reject(() => new NnmDatabase(Bytes(catalog)), "ordinary Carrier consumption cannot support an engine Bridge link");
+            second["source"] = "community";
+            rule.Rows("fields").Single().Obj("confidence")["evidence_ids"] = new[] { "test", "second" };
+            Reject(() => new NnmDatabase(Bytes(catalog)), "unreviewed Carrier reports cannot confirm an engine Bridge rule");
+        }
+
         static void Reports(string root)
         {
             var catalog = Fixture();
@@ -450,6 +500,7 @@ namespace NexusSetup
                 CarrierScope(args[0]);
                 CalibrationReports(args[0]);
                 ReviewedCalibrations();
+                ReviewedEngineRule();
                 Reports(args[0]);
                 Locales(args[0]);
                 Console.WriteLine("TOTAL " + count);

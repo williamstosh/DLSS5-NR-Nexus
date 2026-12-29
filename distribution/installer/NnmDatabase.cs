@@ -227,17 +227,36 @@ namespace NexusSetup
                     rule.ContainsKey(key) && Object.Equals(rule[key], report[key]));
         }
 
+        bool CatalogBridgeSource(Row rule, Row report)
+        {
+            if (IsBridgeSource(rule, report)) return true;
+            // Only the catalog can link a game-specific source calibration
+            // to a shared reader through the game's known engine version.
+            if (rule["game_id"] != null || rule["game_build"] != null || rule.Str("route") != "bridge" ||
+                report.Str("route") != "carrier" || report.Str("source") != "community" ||
+                rule.Str("api") != report.Str("api")) return false;
+            var game = games[report.Str("game_id")];
+            var version = game["engine_version"] as string;
+            var match = rule.Obj("match");
+            return (!match.ContainsKey("scope") || match.Str("scope") == "engine") &&
+                (!match.ContainsKey("tested_build") || match["tested_build"] == null) &&
+                String.Equals(rule.Str("engine"), game.Str("engine"), StringComparison.OrdinalIgnoreCase) &&
+                !String.IsNullOrWhiteSpace(version) && version != "*" &&
+                !String.Equals(version, "unknown", StringComparison.OrdinalIgnoreCase) &&
+                match.ContainsKey("engine_version") && Object.Equals(match["engine_version"], version);
+        }
+
         static bool CalibrationDigest(string id)
         {
             return Regex.IsMatch(id, @"\Averified-calibration-[0-9a-f]{64}\z");
         }
 
-        static bool MeasuredBy(Row rule, Row report, bool reviewed)
+        bool MeasuredBy(Row rule, Row report, bool reviewed)
         {
             // Only an offline review can attribute the source calibration
             // carried by a community report. Carrier consumption is separate.
             bool calibrated = reviewed && report.Str("source") == "community";
-            if (calibrated && IsBridgeSource(rule, report)) return true;
+            if (calibrated && CatalogBridgeSource(rule, report)) return true;
             return (calibrated || report.Str("source") == "nexus") &&
                 report.Str("api") == rule.Str("api") && report.Str("route") == rule.Str("route") &&
                 (rule["game_build"] == null || rule.Str("game_build") == report.Str("game_build"));
@@ -385,7 +404,7 @@ namespace NexusSetup
                         Require(measured || equivalent);
                     }
                     foreach (var report in evidence) {
-                        if (IsBridgeSource(rule, report)) continue;
+                        if (CatalogBridgeSource(rule, report)) continue;
                         foreach (string key in new[] { "game_id", "game_build", "api", "route" })
                             Require(rule[key] == null || report[key] == null || rule.Str(key) == report.Str(key));
                     }
