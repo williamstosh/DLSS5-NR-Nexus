@@ -65,6 +65,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
     }
     for (const bool wide : {true, false}) {
+      scenarios.push_back({.id=wide?"controller-artwork-switch2-wide":"controller-artwork-switch2-narrow",
+          .page=static_cast<int>(ui::menu_navigation::Page::GENERAL),.action="six-page",
+          .theme=ui::ThemeId::NEON_VIOLET,.language=wide?1:14,.width=wide?1280.f:450.f,.font=20.f});
       scenarios.push_back({.id = wide ? "overview-gauge-wide" : "overview-gauge-narrow",
           .action = "overview-gauge", .theme = ui::ThemeId::NEON_VIOLET, .language = wide ? 1 : 14,
           .width = wide ? 1280.f : 450.f, .font = 20.f});
@@ -2859,6 +2862,23 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(runtime::ui_menu_page == static_cast<int>(Page::FRAME_GENERATION),
               "return restores the source FG page");
       } else if (target == Page::GENERAL) {
+        if (scenario.id.starts_with("controller-artwork-switch2-")) {
+          namespace pad=ui::controller;
+          const auto old_style=pad::icon_style.exchange(6);
+          fit_settings_page();
+          if(!items.contains(setting_value_id(menu_settings_window(),runtime::kSetControllerIcons))){
+            click(find("Controller"));fit_settings_page();
+          }
+          check(items.contains(setting_value_id(menu_settings_window(),runtime::kSetControllerIcons)),
+                "existing production Controller section shows independent Switch 2 Pro style");
+          auto body=ui::CurrentTheme().text_secondary;body.w*=.46f;
+          const auto ink=ui::ToU32(body);
+          const size_t expected=pad::kenney::controllers[9].icon.count/3*4;
+          const auto* content=menu_settings_window();
+          check(std::ranges::count_if(content->DrawList->VtxBuffer,[&](const auto& v){return v.col==ink;})>=expected,
+                "actual General/controller source submits the selected original Switch 2 controller silhouette");
+          restore_floating_fixture=[&,old_style]{pad::icon_style=old_style;};
+        }
         check(shows_temporal_text(ui::Tr("Fullscreen mode")) && shows_temporal_text(ui::Tr("SDR to HDR"))
                   && !contains(runtime::kSetUnifiedDlssSr), "General owns display and HDR, not SR");
         if (runtime::menu_host.drawn == runtime::MenuHostState::Surface::EMBEDDED) {
