@@ -2609,7 +2609,7 @@ int main() {
               colors[i % 4], colors[(i + 1) % 4], colors[(i + 2) % 4], colors[(i + 3) % 4]);
         }
       }
-      ImGui::SetNextWindowPos(concept_background_fixture && embedded_menu_fixture
+      ImGui::SetNextWindowPos(concept_background_fixture && embedded_menu_fixture && io.DisplaySize.x > panel_width + 48.f
           ? ImVec2(io.DisplaySize.x - panel_width - 24.f, 16.f) : ImVec2(0.f, 0.f));
       ImGui::SetNextWindowSize(ImVec2(panel_width, panel_height));
       // Isolated panels stand in for the production themed child.
