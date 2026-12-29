@@ -34,6 +34,7 @@ struct Recording {
   fsr::BuiltUpscaler chain;
   uint64_t serial = 1;
   unsigned probes = 0;
+  bool standard = false;
   uintptr_t ids[12]{};
   ID3D12Resource* Id(unsigned index) { return reinterpret_cast<ID3D12Resource*>(&ids[index]); }
 
@@ -57,7 +58,7 @@ struct Recording {
       const float other[] = {0.25f, -0.5f, 1.0f, 0.0f};
       rejected_other = !accept(other);
       if (!constants.empty()) {
-        accept(constants);
+        accept(constants, &standard);
       }
     });
     Check(rejected_other, "unrelated constant buffer");
@@ -166,7 +167,7 @@ void CheckRecognition() {
   list.Inputs();
   list.Accumulate(modern);
   auto match = list.Sharpen(legacy);
-  Check(match && match->numbers.layout == 20 && match->numbers.jitterX == 0.25f
+  Check(match && list.standard && match->numbers.layout == 20 && match->numbers.jitterX == 0.25f
         && match->numbers.frame_index == 0 && !match->numbers.jittered_motion && match->reversed == false
         && match->numbers.jitter_cancellation == std::array<float, 2>{}
         && match->numbers.scaleX == 0.5f, "prefer FSR 2.0 constants bound at sharpening");
@@ -224,7 +225,7 @@ void CheckRecognition() {
   }
   Check(list.probes == initial + 3, "constant sampling is bounded after accumulation");
   match = list.Sharpen(custom);
-  Check(match && !match->numbers.layout && match->numbers.scaleX == custom[12]
+  Check(match && !list.standard && !match->numbers.layout && match->numbers.scaleX == custom[12]
         && match->numbers.jitterY == custom[6], "engine-specific constant layout");
   custom[5] = 0.2222f;
   list.Inputs();
@@ -417,7 +418,7 @@ void CheckDirectedConstants() {
   namespace taa = renodx::addons::dlss5::scene_feed::taa_dx12;
   static std::array<db::Recipe, 12> recipes;
   static std::array<uint64_t, 12> layouts{};
-  static unsigned lookups = 0, contradictions = 0;
+  static unsigned lookups = 0, contradictions = 0, proofs = 0;
   static auto state = db::State::UNKNOWN;
   db::exchange = +[](uint32_t, const db::Key* key, db::Evidence event, const db::Recipe* recipe,
                      db::Reading* out) noexcept {
@@ -431,20 +432,24 @@ void CheckDirectedConstants() {
     } else if (event == db::Evidence::CONTRADICTION) {
       ++contradictions;
     } else {
+      if (event == db::Evidence::PROVEN) ++proofs;
       layouts[i] = key->layout;
       recipes[i] = *recipe;
     }
   };
-  const auto fsr_read = [](fsr::ConstantSites& sites, size_t valid) {
+  const auto fsr_read = [](fsr::ConstantSites& sites, size_t valid, bool sdk = false) {
     uint32_t reads = 0;
-    sites.Read(42, 4, [](size_t i) { return i + 7; }, [&](size_t i) {
+    sites.Read(42, 4, [](size_t i) { return i + 7; }, [&](size_t i, bool& standard) {
       ++reads;
+      standard = sdk && i == valid;
       return i == valid;
     });
     return reads;
   };
   fsr::ConstantSites initial;
   Check(fsr_read(initial, 3) == 4, "new FSR layout searches current uploads");
+  Check(!proofs && fsr_read(initial, 3, true) == 1 && fsr_read(initial, 3, true) == 1 && proofs == 1,
+        "FSR2 promotes the location once only after an SDK-layout match");
   state = db::State::LEARNING;
   fsr::ConstantSites learning;
   Check(fsr_read(learning, 3) == 1 && fsr_read(learning, 1) == 3, "FSR tries the learned upload first, then recovers");

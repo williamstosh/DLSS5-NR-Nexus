@@ -145,7 +145,7 @@ class ConstantSites {
   struct Site {
     uint64_t layout = 0;
     uint32_t source = UINT32_MAX;
-    bool reported = false;
+    bool reported = false, proven = false;
   };
   std::shared_mutex mutex_;
   std::array<Site, BUILT_LOOKS + 1> sites_{};
@@ -153,9 +153,10 @@ class ConstantSites {
 
  public:
   void Read(uint64_t shader, size_t count, auto location, auto read) {
+    bool standard = false;
     if (count < 2 || !shader || !database::Ready()) {
       for (size_t i = 0; i < count; ++i) {
-        if (read(i)) break;
+        if (read(i, standard)) break;
       }
       return;
     }
@@ -181,7 +182,7 @@ class ConstantSites {
       if (hint.Known() && hint.recipe.count == 1 && std::string_view("cbv") == hint.recipe.value
           && hint.recipe.words[0] < count) {
         current.source = hint.recipe.words[0];
-        current.reported = hint.Direct();
+        current.proven = current.reported = hint.Direct();
       }
       const std::unique_lock lock(mutex_);
       sites_[next_] = current;
@@ -190,20 +191,21 @@ class ConstantSites {
     // A missing upload is common on a scene change. Try the remaining
     // current bindings and never treat absence alone as a contradiction.
     size_t found = current.source;
-    if (found >= count || !read(found)) {
+    if (found >= count || !read(found, standard)) {
       for (found = 0; found < count; ++found) {
-        if (found != current.source && read(found)) break;
+        if (found != current.source && read(found, standard)) break;
       }
     }
-    if (found == count || (found == current.source && current.reported)) return;
+    if (found == count || (found == current.source && current.reported && (!standard || current.proven))) return;
     database::Recipe recipe{.words = {static_cast<uint32_t>(found)}, .count = 1};
     recipe.Set("cbv");
-    database::Record(key, recipe, database::Evidence::LOCATED);
+    database::Record(key, recipe, standard ? database::Evidence::PROVEN : database::Evidence::LOCATED);
     const std::unique_lock lock(mutex_);
     for (auto& site : sites_) {
       if (site.layout == layout) {
         site.source = static_cast<uint32_t>(found);
         site.reported = true;
+        site.proven = standard;
       }
     }
   }
@@ -395,10 +397,13 @@ class BuiltUpscaler {
 
     const auto read_numbers = [&]() {
       Constants numbers;
-      read_constants([&](std::span<const float> values) {
+      read_constants([&](std::span<const float> values, bool* standard = nullptr) {
         if (!numbers.found) {
           numbers = Decode(values, color, pending.accumulated);
         }
+        // The SDK layouts match the live render and accumulation sizes,
+        // scale and jitter together. Custom offsets are only a location.
+        if (standard) *standard = numbers.layout == 20 || numbers.layout == 21;
         return numbers.found;
       });
       return numbers;

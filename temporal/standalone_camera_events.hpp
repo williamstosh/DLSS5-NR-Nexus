@@ -11,6 +11,7 @@
 #include <include/reshade.hpp>
 
 #include "../scene_feed.hpp"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
 #include "standalone_camera_source.hpp"
 #include "scene_depth_mrt_dx12.hpp"
 
@@ -446,10 +447,13 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     if (observer.WatchMotionTargets() && device->get_api() == api::device_api::d3d12) {
       std::array<VelocityTarget, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> targets{};
       uint32_t n = 0;
+      uint64_t layout = ::scene_feed::graph::Mix(1469598103934665603ull, count);
+      layout = ::scene_feed::graph::Mix(layout, depth.handle != 0);
       for (uint32_t i = 0; colors && i < count && i < targets.size(); ++i) {
         if (!colors[i].handle) continue;
         const auto view = device->get_resource_view_desc(colors[i]);
         const auto format = static_cast<DXGI_FORMAT>(view.format);
+        layout = ::scene_feed::graph::Mix(layout, (uint64_t{i} << 32) | uint32_t(format));
         if (!(format >= DXGI_FORMAT_R8G8_TYPELESS && format <= DXGI_FORMAT_R8G8_SINT)
             && !(format >= DXGI_FORMAT_R16G16_TYPELESS && format <= DXGI_FORMAT_R16G16_SINT)
             && !(format >= DXGI_FORMAT_R32G32_TYPELESS && format <= DXGI_FORMAT_R32G32_SINT)
@@ -464,6 +468,10 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
         target.format = format;
         target.width = static_cast<uint32_t>(desc.Width);
         target.height = desc.Height;
+        target.motion_layout = i;
+      }
+      for (uint32_t i = 0; i < n; ++i) {
+        targets[i].motion_layout = ::scene_feed::graph::Mix(layout, targets[i].motion_layout);
       }
       observer.BindVelocity(id, {targets.data(), n});
     }

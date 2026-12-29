@@ -571,10 +571,10 @@ inline void Dispatch(List* list, UINT x, UINT y, UINT z) {
         std::array<float, 128> values{};
         device.constants.Read(shader.fingerprint, root_count + cbvs.size(), [&](size_t i) {
           return (i < root_count ? uint64_t{roots[i]} : cbvs[i - root_count].location);
-        }, [&](size_t i) {
+        }, [&](size_t i, bool& standard) {
           if (i < root_count) {
             const auto& arg = rec.arguments[roots[i]];
-            return accept(std::span(arg.constants).first(std::countr_one(arg.words)));
+            return accept(std::span(arg.constants).first(std::countr_one(arg.words)), &standard);
           }
           const auto& source = cbvs[i - root_count].source;
           const auto& cbv = source.range;
@@ -587,7 +587,7 @@ inline void Dispatch(List* list, UINT x, UINT y, UINT z) {
           if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || cbv.offset >= desc.Width) return false;
           const auto bytes = (std::min)({cbv.size, desc.Width - cbv.offset, uint64_t{sizeof(values)}});
           const auto words = fsr::ReadCpuUpload(buffer, cbv.offset, bytes, values);
-          return words && accept(std::span(values).first(words));
+          return words && accept(std::span(values).first(words), &standard);
         });
       });
   if (match) rec.operations.push_back({.kind = Operation::MATCH, .match = std::make_shared<fsr::Match>(*match)});

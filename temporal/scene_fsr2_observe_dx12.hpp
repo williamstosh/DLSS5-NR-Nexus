@@ -327,25 +327,31 @@ struct Source {
 // CameraState / NoteCameraCandidates / ReadCamera / IdentifyCameraLocked.
 // Use the same graphics heap, descriptor copies and UPLOAD range resolver
 // as embedded FSR2. Never call Map while either registry is locked.
-struct CameraPlace {
+struct CameraLocation {
   uint64_t signature = 0;
   uint32_t parameter = 0, slot = 0, offset = 0;
   bool columns = false;
   ::scene_feed::live_policy::CameraForm form = ::scene_feed::live_policy::CameraForm::eProduct;
   uint64_t root_layout = 0, pattern = 0;
-  bool reported = false;
 };
 
-inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& frame, CameraPlace& held) {
+struct CameraPlace {
+  CameraLocation location;
+  temporal_backend::standalone_camera_source::internal::CameraEvidence evidence;
+  uint32_t ordinal = 0;
+};
+
+inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& frame, CameraPlace& site) {
   namespace camera = temporal_backend::standalone_camera_source;
   namespace policy = ::scene_feed::live_policy;
+  auto& held = site.location;
   auto bindings = camera::observer.CameraUploads(frame.source);
   if (bindings.empty()) return;
   const auto owner = Owner(host);
   if (!owner) return;
   struct Candidate {
     Source source;
-    CameraPlace place;
+    CameraLocation place;
     uint32_t draws = 0;
   };
   std::array<Candidate, 24> candidates;
@@ -376,7 +382,8 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
         if (words[2] <= 1024 - policy::CameraFloats(form)) {
           held = {.signature = binding.signature, .parameter = binding.parameter, .slot = words[1],
                   .offset = words[2], .columns = words[3] != 0, .form = form,
-                  .pattern = key.layout, .reported = hint.Direct()};
+                  .pattern = key.layout};
+          site.evidence.proven = hint.Direct();
         }
       }
     }
@@ -431,16 +438,21 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
     std::copy_n(selected.viewProjection, frame.world_to_clip.size(), frame.world_to_clip.begin());
     frame.jitter = {selected.jitterX, selected.jitterY};
     frame.optics = {static_cast<float>(selected.focalX), static_cast<float>(selected.focalY), selected.turnOnly};
-    if (key.layout && !held.reported) {
-      const auto source = std::ranges::find_if(bindings, [&](const auto& binding) {
+    if (key.layout && !site.evidence.proven) {
+      const auto matches = [&](const auto& binding) {
         return binding.signature == held.signature && binding.parameter == held.parameter;
-      });
-      if (source == bindings.end()) return;
-      database::Recipe recipe{.words = {static_cast<uint32_t>(source - bindings.begin()), held.slot, held.offset,
+      };
+      if (!site.evidence.previous.found) {
+        const auto source = std::ranges::find_if(bindings, matches);
+        if (source == bindings.end()) return;
+        site.ordinal = static_cast<uint32_t>(source - bindings.begin());
+      } else if (site.ordinal >= bindings.size() || !matches(bindings[site.ordinal])) {
+        return;
+      }
+      database::Recipe recipe{.words = {site.ordinal, held.slot, held.offset,
                                         held.columns, static_cast<uint32_t>(held.form)}, .count = 5};
       recipe.Set("matrix");
-      database::Record(key, recipe, database::Evidence::LOCATED);
-      held.reported = true;
+      site.evidence.Observe(key, recipe, frame.source.frame, selected);
     }
   };
   std::array<float, 1024> values;
@@ -463,6 +475,7 @@ inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& fra
     // A missing upload may be a scene cut. A different set of bindings
     // needs a fresh layout before it can contribute another observation.
     key.layout = pattern();
+    site.evidence = {};
     held = {.pattern = held.pattern};
   }
   // Only the six most-drawn places are searched. Once identified, the
@@ -912,12 +925,12 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
             std::array<float, 128> values;
             const auto signature = (shader.fingerprint ? database::Layout({shader.fingerprint, pass.root_layout}) : 0);
             owner->scene_constants.Read(signature, pass.source_count,
-                [&](size_t i) { return pass.sources[i].location; }, [&](size_t i) {
+                [&](size_t i) { return pass.sources[i].location; }, [&](size_t i, bool& standard) {
               const auto count = pass.sources[i].Read(*owner, values);
 #if defined(NR_NEXUS_DEV_CONTROL)
               if (count) diagnostics::readable.fetch_add(1, std::memory_order_relaxed);
 #endif
-              return count && accept(std::span<const float>(values).first(count));
+              return count && accept(std::span<const float>(values).first(count), &standard);
             });
           });
 #if defined(NR_NEXUS_DEV_CONTROL)

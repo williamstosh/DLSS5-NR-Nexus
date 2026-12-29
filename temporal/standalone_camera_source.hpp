@@ -15,6 +15,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,6 +28,7 @@
 #include "../third_party/mfg-unlocker/source/native/scene_feed/capture_order.h"
 #include "scene_depth_copy_dx12.hpp"
 #include "scene_depth_direction.hpp"
+#include "scene_rule.hpp"
 #include "standalone_camera_geometry.hpp"
 
 #include <d3d12.h>
@@ -38,6 +40,8 @@ struct DepthRequest;
 }
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_camera_source {
+
+namespace database = scene_feed::database;
 
 struct DeviceQueue {
   uint64_t device = 0;
@@ -124,6 +128,7 @@ struct VelocityTarget {
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   uint64_t key = 0, token = 0;
   uint32_t x = 0, y = 0;
+  uint64_t motion_layout = 0;
 };
 
 // A lens shift in a different root range is not a change of sample phase.
@@ -623,10 +628,38 @@ struct CameraBindings {
   }
 };
 
+// A shape alone can also identify a static matrix. The normal extraction
+// of the next scene frame can prove motion at the same unjittered location.
+struct CameraEvidence {
+  FrameId frame;
+  ::scene_feed::live_policy::SceneCamera previous;
+  bool proven = false;
+
+  void Observe(const database::Key& key, const database::Recipe& recipe, FrameId current,
+               const ::scene_feed::live_policy::SceneCamera& camera) noexcept {
+    if (!previous.found) {
+      database::Record(key, recipe, database::Evidence::LOCATED);
+    } else if (frame.epoch == current.epoch && frame.sequence + 1 == current.sequence
+               && previous.turnOnly == camera.turnOnly && !::scene_feed::live_policy::SameSceneCamera(previous, camera)) {
+      database::Record(key, recipe, database::Evidence::PROVEN);
+      proven = true;
+    }
+    previous = camera;
+    frame = current;
+  }
+};
+
 // Adapted from MFG Unlocker 1.8.2 live_d3d12.cpp (Michael Robles, MIT).
 // Retain the most-used root payload per parameter in the submitted depth
 // segment. PushConstants already keeps immutable versions across rewrites.
 struct DepthRoots {
+  struct Site {
+    database::Key key{.api = database::Api::DX12, .field = database::Field::CAMERA, .method = "camera.vs.root"};
+    uint32_t index = UINT32_MAX, offset = 0;
+    ::scene_feed::live_policy::CameraForm form{};
+    bool columns = false, direct = false;
+    CameraEvidence evidence;
+  };
   struct Run {
     uint64_t layout = 0;
     uint32_t parameter = 0;
@@ -685,24 +718,81 @@ struct DepthRoots {
     }
   }
 
-  std::array<double, 16> Projection(uint32_t width, uint32_t height, std::array<float, 2>* jitter = nullptr,
+  std::array<double, 16> Projection(Site& site, FrameId frame, uint32_t width, uint32_t height,
+                                    std::array<float, 2>* jitter = nullptr,
                                     ProjectionInfo* lens = nullptr, ProjectionPlace* place = nullptr) const noexcept {
     namespace policy = ::scene_feed::live_policy;
+    if (runs.empty()) return {};
+    constexpr uint32_t words = ROOT_CONSTANT_BYTES / sizeof(float);
+    // A run's layout generation is local to the device. Use the root
+    // parameter and the written DWORDs to identify its submitted role.
+    if (database::Ready()) {
+      auto layout = database::Layout({runs.size(), lens != nullptr});
+      std::array<uint64_t, 24> roles;
+      size_t count = 0;
+      for (const auto& run : runs) {
+        uint64_t written = 0;
+        for (uint32_t i = 0; i < words; ++i) {
+          if (run.bytes->known[i * sizeof(float)]) written |= uint64_t{1} << i;
+        }
+        const auto role = database::Layout({run.parameter, written});
+        if (std::find(roles.begin(), roles.begin() + count, role) != roles.begin() + count) {
+          layout = 0;
+          break;
+        }
+        roles[count++] = role;
+        layout = database::Layout({layout, role});
+      }
+      if (layout != site.key.layout) {
+        site = {};
+        site.key.layout = layout;
+        if (layout) {
+          const auto reading = database::Lookup(site.key);
+          const auto& at = reading.recipe.words;
+          if (reading.Known() && reading.recipe.count == 4 && std::string_view("matrix") == reading.recipe.value
+              && at[0] < runs.size() && at[1] < words && at[2] <= 1
+              && at[3] <= static_cast<uint32_t>(policy::CameraForm::eProjectionView)) {
+            site.index = at[0];
+            site.offset = at[1];
+            site.columns = at[2] != 0;
+            site.form = static_cast<policy::CameraForm>(at[3]);
+            site.direct = reading.Direct();
+          }
+        }
+      }
+    } else {
+      site = {};
+    }
     // Keep both pixel shapes and both kinds of camera. The upstream
     // picker prefers one that can describe translation when available.
     std::array<policy::SceneCamera, 4> best;
     const Run* locations[4]{};
     uint32_t weights[4]{};
     uint32_t count = 0;
-    for (const auto& run : runs) {
+    const auto read = [](const Run& run) {
       const auto& bytes = *run.bytes;
-      std::array<float, ROOT_CONSTANT_BYTES / sizeof(float)> values;
+      std::array<float, words> values;
       std::memcpy(values.data(), bytes.data.data(), sizeof(values));
       // Root writes are whole DWORDs. SceneCameraAt rejects non-finite words,
       // including unwritten zeroes that would otherwise complete a matrix.
       for (size_t i = 0; i < values.size(); ++i) {
         if (!bytes.known[i * sizeof(float)]) values[i] = std::numeric_limits<float>::quiet_NaN();
       }
+      return values;
+    };
+    if (site.direct) {
+      const auto& run = runs[site.index];
+      const auto values = read(run);
+      best[0] = policy::SceneCameraAt(values.data(), words, site.offset, site.columns, width, height, site.form);
+      if (best[0].found && (!best[0].turnOnly || lens)) {
+        locations[0] = &run;
+        weights[0] = run.best;
+        count = 1;
+      }
+    }
+    const auto search = count ? std::span<const Run>{} : std::span(runs);
+    for (const auto& run : search) {
+      const auto values = read(run);
       policy::SceneCamera found[4];
       const auto n = policy::FindSceneCameras(values.data(), static_cast<uint32_t>(values.size()),
                                                width, height, found, 4);
@@ -719,12 +809,28 @@ struct DepthRoots {
       }
     }
     const auto pick = policy::ChooseSceneCamera(count, false, [&](uint32_t i) -> const auto& { return best[i]; },
-        [&](uint32_t i) { return weights[i]; }, [](uint32_t) { return false; });
+        [&](uint32_t i) { return weights[i]; }, [&](uint32_t i) {
+          return site.index < runs.size() && locations[i] == &runs[site.index] && best[i].offset == site.offset
+              && best[i].form == site.form && best[i].columns == site.columns;
+        });
     std::array<double, 16> matrix{};
     if (pick >= 0) {
       const auto& camera = best[static_cast<size_t>(pick)];
+      const auto& run = *locations[static_cast<size_t>(pick)];
+      if (site.key.layout && !site.direct && !site.evidence.proven) {
+        const auto index = static_cast<uint32_t>(&run - runs.data());
+        if (index != site.index || site.offset != camera.offset || site.columns != camera.columns || site.form != camera.form) {
+          site.index = index;
+          site.offset = camera.offset;
+          site.columns = camera.columns;
+          site.form = camera.form;
+          site.evidence = {};
+        }
+        database::Recipe recipe{.words = {index, camera.offset, camera.columns, static_cast<uint32_t>(camera.form)}, .count = 4};
+        recipe.Set("matrix");
+        site.evidence.Observe(site.key, recipe, frame, camera);
+      }
       if (place) {
-        const auto& run = *locations[static_cast<size_t>(pick)];
         *place = {run.layout, run.parameter, camera.offset, camera.form, camera.columns};
       }
       std::copy_n(camera.viewProjection, matrix.size(), matrix.begin());
@@ -853,11 +959,13 @@ struct VelocityRecording {
     uint32_t directions = 0;
     bool written = false, srv_only = false;
     uint32_t x = 0, y = 0;
+    uint64_t motion_layout = 0;
   };
   uint64_t depth = 0, clear_view = 0, clear_resource = 0;
   std::optional<bool> writer;
   uint64_t token = 0;
   std::array<uint64_t, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> bound{};
+  std::array<uint64_t, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> layouts{};
   uint32_t count = 0, unsupported = 0;
   std::vector<Event> events;
   std::optional<std::unordered_set<uint64_t>> overflow;
@@ -873,7 +981,8 @@ struct VelocityRecording {
         auto& previous = events[events.size() - i];
         if (previous.resource != event.resource) continue;
         if (previous.draws && previous.state == event.state && previous.width == event.width
-            && previous.height == event.height && previous.x == event.x && previous.y == event.y) {
+            && previous.height == event.height && previous.x == event.x && previous.y == event.y
+            && previous.motion_layout == event.motion_layout) {
           previous.draws += event.draws;
           previous.directions |= event.directions;
           previous.written |= event.written;
@@ -939,6 +1048,7 @@ struct VelocityWatch {
       } else {
         uses.try_emplace(id, Use{target});
       }
+      list.layouts[list.count] = target.motion_layout;
       list.bound[list.count++] = id;
       if (list.count == list.bound.size()) break;
     }
@@ -994,7 +1104,8 @@ struct VelocityWatch {
                                                                  target.width, target.height, true);
         if (region.part) {
           list.Record({.resource = id, .state = D3D12_RESOURCE_STATE_RENDER_TARGET,
-                       .width = region.width, .height = region.height, .draws = 1, .x = region.x, .y = region.y});
+                       .width = region.width, .height = region.height, .draws = 1, .x = region.x, .y = region.y,
+                       .motion_layout = list.layouts[i]});
           continue;
         }
       }
@@ -1006,8 +1117,9 @@ struct VelocityWatch {
         list.Record({id, D3D12_RESOURCE_STATE_RENDER_TARGET});
         continue;
       }
-      list.Record({id, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                   static_cast<uint32_t>(area.width), static_cast<uint32_t>(area.height), 1});
+      list.Record({.resource = id, .state = D3D12_RESOURCE_STATE_RENDER_TARGET,
+                   .width = static_cast<uint32_t>(area.width), .height = static_cast<uint32_t>(area.height),
+                   .draws = 1, .motion_layout = list.layouts[i]});
     }
   }
 
@@ -1033,6 +1145,13 @@ struct VelocityWatch {
       use.directions |= event.directions;
       use.written |= event.written;
       if (event.draws) {
+        // Recording order is not submission order. An attachment used by
+        // several different MRT layouts still needs the image comparison.
+        if (!use.draws) {
+          use.target.motion_layout = event.motion_layout;
+        } else if (use.target.motion_layout != event.motion_layout) {
+          use.target.motion_layout = 0;
+        }
         if (!use.draws || uint64_t{event.width} * event.height > uint64_t{use.width} * use.height) {
           use.x = event.x;
           use.y = event.y;
@@ -1057,6 +1176,24 @@ struct VelocityWatch {
 // Prefer proven motion, otherwise keep the current view through brief
 // changes in workload. A one-draw field is still a candidate for audit.
 struct ScenePicks {
+  // The DSV snapshot pool is unordered. A sorted set of submitted roles
+  // is stable across launches, while equal roles stay ambiguous.
+  struct DepthRole {
+    uint64_t layout = 0, key = 0;
+    bool scene = false;
+  };
+  std::array<DepthRole, ::scene_feed::graph::kFrontier> roles;
+  size_t role_count = 0;
+  database::Key selection{.api = database::Api::DX12, .field = database::Field::DEPTH, .method = "depth.attachment"};
+  uint64_t since = 0;
+  uint32_t selected = UINT32_MAX;
+  bool direct = false, reported = false;
+
+  bool Unique(size_t index) const noexcept {
+    return index < role_count && (!index || roles[index].layout != roles[index - 1].layout)
+        && (index + 1 == role_count || roles[index].layout != roles[index + 1].layout);
+  }
+
   uint64_t velocity = 0, challenger = 0;
   uint32_t streak = 0;
 
@@ -1113,6 +1250,7 @@ struct List {
 struct Queue {
   DeviceQueue source;
   DepthWindow depth;
+  mutable DepthRoots::Site root_site;
   ::scene_feed::live_policy::DepthPicker picker;
   std::unique_ptr<ScenePicks> picks;
   uint64_t borrowed_token = 0, convention_generation = 0;
@@ -1403,7 +1541,7 @@ class Observer {
       return {};
     }
     if (camera && !pass.roots.runs.empty()) {
-      *camera = pass.roots.Projection(source.width, source.height, jitter, lens, place);
+      *camera = pass.roots.Projection(queue.root_site, source.frame, source.width, source.height, jitter, lens, place);
     }
     if (!readable_now) return {};
     auto result = source;
@@ -1434,7 +1572,27 @@ class Observer {
     if (known(result.key)) picks.graph.feedback.Observe(result.key, false, sequence);
     if (known(result.other_rejected)) picks.graph.feedback.Observe(result.other_rejected, false, sequence);
     if (known(result.accepted_motion)) picks.graph.feedback.Observe(result.accepted_motion, true, sequence);
-    if (known(result.accepted_depth)) picks.graph.feedback.Depth(result.accepted_depth, sequence);
+    if (known(result.accepted_depth)) {
+      picks.graph.feedback.Depth(result.accepted_depth, sequence);
+      if (picks.selection.layout && (!result.sequence || result.sequence >= picks.since)) {
+        for (uint32_t i = 0; i < picks.role_count; ++i) {
+          if (picks.roles[i].key != result.accepted_depth || !picks.Unique(i)) continue;
+          if (picks.selected == i && picks.reported) break;
+          database::Recipe recipe{.words = {i}, .count = 1};
+          recipe.Set("dsv");
+          if (picks.direct && picks.selected != i) {
+            auto prior = recipe;
+            prior.words[0] = picks.selected;
+            database::Record(picks.selection, prior, database::Evidence::CONTRADICTION);
+            picks.direct = false;
+          }
+          database::Record(picks.selection, recipe, database::Evidence::PROVEN);
+          picks.selected = i;
+          picks.reported = true;
+          break;
+        }
+      }
+    }
     if (known(result.standing_motion)) picks.graph.Stands(result.standing_motion, sequence);
   }
 
@@ -1465,7 +1623,7 @@ class Observer {
   bool ConfirmDepth(const DepthSource& proof, const FrameView& current, uint64_t generation, uint64_t displayed,
                     std::array<double, 16>* camera = nullptr, std::array<float, 2>* jitter = nullptr,
                     ProjectionInfo* lens = nullptr) const {
-    const std::shared_lock lock(mutex_);
+    const std::unique_lock lock(mutex_);
     const auto found = queues_.find(proof.source.queue);
     if (found == queues_.end() || found->second.token != 0 || !DepthFrame(found->second, current)) return false;
     const auto& window = found->second.depth;
@@ -1481,7 +1639,7 @@ class Observer {
            && actual.width == proof.width && actual.height == proof.height
            && actual.state == proof.state && actual.reversed == proof.reversed;
     if (matched && camera && !window.pass.roots.runs.empty()) {
-      *camera = window.pass.roots.Projection(proof.width, proof.height, jitter, lens);
+      *camera = window.pass.roots.Projection(found->second.root_site, proof.frame, proof.width, proof.height, jitter, lens);
     }
     return matched;
   }
@@ -2803,6 +2961,7 @@ class Observer {
     std::array<graph::Candidate, graph::kFrontier> pool;
     std::array<policy::DepthUse, graph::kFrontier> depths;
     std::array<uint32_t, graph::kFrontier> conventions{};
+    const bool learn_depth = other && database::Ready();
     size_t count = 0, depth_count = 0;
     for (const auto& [id, use] : velocity_->uses) {
       if (use.foreign || !use.draws || (!other && (use.x || use.y)) || static_cast<float>(use.width) > output.width
@@ -2837,6 +2996,14 @@ class Observer {
         if (id == queue.depth.source.surface.depth_resource) other->watched_depth_key = key;
         if (use.directions) identity->directions = use.directions;
         conventions[count] = identity->directions;
+        if (learn_depth) {
+          const auto& view = *use.depth->depth_subresource;
+          picks.roles[depth_count] = {.layout = database::Layout({
+              view.format, view.dimension, use.needs_copy, use.x != 0, use.y != 0,
+              use.width == use.target.width, use.height == use.target.height,
+              static_cast<float>(use.width) == output.width, static_cast<float>(use.height) == output.height,
+              identity->directions}), .key = key, .scene = use.draws >= policy::kMinSceneDraws};
+        }
         depths[depth_count++] = {key, use.draws, use.width, use.height};
       } else if (picks.graph.feedback.Rejected(key, target.frame.sequence)) {
         continue;
@@ -2847,7 +3014,37 @@ class Observer {
     }
     const auto sequence = target.frame.sequence;
     const auto first_motion = velocity ? picks.PickVelocity({pool.data(), count}) : 0;
-    auto first_depth = picks.depths.Update(depths.data(), depth_count, picks.graph.Preferred(false, sequence));
+    auto preferred_depth = picks.graph.Preferred(false, sequence);
+    uint64_t direct_depth = 0;
+    picks.role_count = (learn_depth && depth_count > 1 ? depth_count : 0);
+    if (picks.role_count) {
+      auto roles = std::span(picks.roles).first(picks.role_count);
+      std::ranges::sort(roles, {}, &internal::ScenePicks::DepthRole::layout);
+      uint64_t shape = database::Layout({velocity_->direct, depth_count});
+      for (const auto& role : roles) {
+        shape = database::Layout({shape, role.layout});
+      }
+      if (shape != picks.selection.layout) {
+        picks.selection.layout = shape;
+        picks.since = sequence;
+        const auto reading = database::Lookup(picks.selection);
+        picks.selected = (reading.Known() && reading.recipe.count == 1 && std::string_view("dsv") == reading.recipe.value
+            ? reading.recipe.words[0] : UINT32_MAX);
+        picks.direct = reading.Direct() && picks.Unique(picks.selected);
+        picks.reported = picks.direct;
+      }
+      if (picks.Unique(picks.selected) && roles[picks.selected].scene) {
+        const auto key = roles[picks.selected].key;
+        const auto verified = picks.graph.feedback.Verified(false, sequence);
+        if (!verified || verified == key) {
+          preferred_depth = key;
+          if (picks.direct) {
+            direct_depth = key;
+          }
+        }
+      }
+    }
+    auto first_depth = picks.depths.Update(depths.data(), depth_count, preferred_depth);
     // DepthPicker predicts the next frame. If its allocation is resting,
     // only a target used in this frame can be handed to the consumer.
     if (depth_count && std::none_of(depths.begin(), depths.begin() + depth_count,
@@ -2855,7 +3052,8 @@ class Observer {
       first_depth = policy::DepthPicker{}.Update(depths.data(), depth_count);
     }
     const auto second_motion = other ? picks.graph.Alternative(pool.data(), count, true, first_motion, sequence) : 0;
-    const auto second_depth = picks.graph.Alternative(pool.data(), count, false, first_depth, sequence);
+    const auto second_depth = (direct_depth && first_depth == direct_depth
+        ? 0 : picks.graph.Alternative(pool.data(), count, false, first_depth, sequence));
     fields_ = {};
     for (size_t i = 0; i < count; ++i) {
       const auto& item = pool[i];
@@ -2867,7 +3065,16 @@ class Observer {
       field = {target.source, item.resource, item.key, ++serial_, use.target.state};
       if (item.motion) {
         auto& out = slot ? other->motion : *velocity;
-        out = {use.target.owner, use.target.format, use.width, use.height, field.state, field.key, field.token, use.x, use.y};
+        out = {use.target.owner, use.target.format, use.width, use.height, field.state, field.key, field.token,
+               use.x, use.y, use.target.motion_layout};
+        if (out.motion_layout) {
+          for (const auto& [id, peer] : velocity_->uses) {
+            if (id != item.resource && !peer.foreign && peer.draws && peer.target.motion_layout == out.motion_layout) {
+              out.motion_layout = 0;
+              break;
+            }
+          }
+        }
       } else {
         auto& out = slot == 2 ? other->primary_depth : other->depth;
         out = {.source = target.source, .frame = target.frame, .token = field.token, .generation = field.key,

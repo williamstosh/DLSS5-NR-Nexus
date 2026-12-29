@@ -21,6 +21,7 @@
 
 namespace {
 namespace camera = renodx::addons::dlss5::temporal_backend::standalone_camera_source;
+namespace db = renodx::addons::dlss5::scene_feed::database;
 using camera::internal::ListKind;
 
 using renodx::addons::dlss5::temporal_backend::standalone_xefg_camera::VirtualCamera;
@@ -1789,6 +1790,84 @@ void TestD12BorrowWatch() {
         "replacement allocation needs its own observed writes");
 }
 
+struct SceneRule {
+  static inline uint64_t layout;
+  static inline db::Recipe recipe;
+  static inline unsigned lookups, reports, contradictions, proofs;
+  static inline std::string_view method;
+
+  static void Start(std::string_view name) {
+    layout = 0;
+    lookups = reports = contradictions = proofs = 0;
+    method = name;
+    db::exchange = +[](uint32_t, const db::Key* key, db::Evidence event, const db::Recipe* data, db::Reading* out) noexcept {
+      if (key->api != db::Api::DX12 || method != key->method) return;
+      if (event == db::Evidence::LOOKUP) {
+        ++lookups;
+        if (layout == key->layout) {
+          out->state = db::State::CONFIRMED;
+          out->recipe = recipe;
+        }
+      } else if (event == db::Evidence::CONTRADICTION) {
+        ++contradictions;
+      } else {
+        ++reports;
+        if (event == db::Evidence::PROVEN) ++proofs;
+        layout = key->layout;
+        recipe = *data;
+      }
+    };
+  }
+};
+
+void TestDirectedRoots() {
+  using camera::internal::DepthRoots;
+  SceneRule::Start("camera.vs.root");
+  const auto make_root = [](float x) {
+    const camera::Matrix view{1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    constexpr camera::Matrix projection{
+        .5625f, 0, .5f / 1280, 0, 0, 1, 0, 0, 0, 0, -.1f, .9f, 0, 0, 1, 0};
+    auto result = std::make_shared<camera::internal::Bytes>();
+    result->data.resize(camera::internal::ROOT_CONSTANT_BYTES);
+    std::memcpy(result->data.data(), view.data(), sizeof(view));
+    std::memcpy(result->data.data() + sizeof(view), projection.data(), sizeof(projection));
+    result->known.resize(result->data.size());
+    std::fill_n(result->known.begin(), sizeof(view) + sizeof(projection), 1);
+    return result;
+  };
+  DepthRoots roots;
+  roots.runs = {{.layout = 30, .parameter = 1, .best = 2, .bytes = make_root(1.f)},
+                {.layout = 30, .parameter = 3, .best = 5, .bytes = make_root(.5f)}};
+  DepthRoots::Site cold, confirmed;
+  camera::ProjectionPlace place;
+  uint64_t sequence = 0;
+  const auto read = [&](DepthRoots::Site& site) {
+    return roots.Projection(site, {1, ++sequence}, 1280, 720, nullptr, nullptr, &place);
+  };
+  Check(read(cold)[3] == .28125 && place.parameter == 3 && SceneRule::reports == 1,
+        "root camera discovery records only the winning matrix location");
+  Check(read(cold)[3] == .28125 && !SceneRule::proofs, "a static camera shape is only a location");
+  roots.runs[1].bytes = make_root(.25f);
+  ++sequence;
+  Check(read(cold)[3] == .140625 && !SceneRule::proofs, "camera motion across a gap is not a proof");
+  roots.runs[1].bytes = make_root(.5f);
+  Check(read(cold)[3] == .28125 && SceneRule::proofs == 1, "adjacent unjittered motion corroborates the location");
+  roots.runs[0].best = 6;
+  roots.runs[1].layout = 77;
+  roots.runs[1].bytes = make_root(.25f);
+  Check(read(confirmed)[3] == .140625 && place.parameter == 3 && place.layout == 77,
+        "direct root uses the current layout generation and the current matrix");
+  roots.runs[1].bytes = make_root(.5f);
+  Check(read(confirmed)[3] == .28125 && SceneRule::lookups == 2 && SceneRule::reports == 2,
+        "stable root does not repeat knowledge lookup or learning");
+  auto broken = make_root(.5f);
+  broken->known[sizeof(float) * 7] = 0;
+  roots.runs[1].bytes = broken;
+  Check(read(confirmed)[3] == .5625 && place.parameter == 1 && !SceneRule::contradictions,
+        "missing root DWORDs resume camera discovery without downgrading the prior layout");
+  db::exchange = nullptr;
+}
+
 void TestD12SceneAlternates() {
   camera::Observer observe;
   constexpr uintptr_t OUTPUT = 5700, NATIVE = 5800, DEPTH = 5900, MOTION = 6000;
@@ -1802,6 +1881,7 @@ void TestD12SceneAlternates() {
   camera::FrameTarget target{.source = SOURCE, .frame = {.epoch = 17}, .viewport = area};
   camera::VelocityTarget motion;
   camera::SceneAlternates fields;
+  bool same_direction = false;
   const auto frame = [&](bool want_motion, bool want_depth, uintptr_t overwrite = 0) {
     const auto token = observe.Activate(SOURCE, false);
     ++target.frame.sequence;
@@ -1819,7 +1899,7 @@ void TestD12SceneAlternates() {
                           {},
 #endif
                           &desc);
-        observe.DepthPipeline(LIST, {}, i ? std::nullopt : std::optional{true});
+        observe.DepthPipeline(LIST, {}, i && !same_direction ? std::nullopt : std::optional{true});
       }
       const size_t draws = i ? 12 : camera::internal::MAX_LIST_OPERATIONS + 1;
       for (size_t n = 0; n < draws; ++n) observe.DepthDraw(NATIVE, true);
@@ -1879,6 +1959,23 @@ void TestD12SceneAlternates() {
   observe.RemoveResource(SOURCE.device, MOTION + 1);
   frame(true, false);
   Check(fields.motion.key && fields.motion.key != second_motion.key, "a recycled address has no old rejection");
+  SceneRule::Start("depth.attachment");
+  ++target.frame.epoch;
+  frame(true, true);
+  const auto alternate = fields.depth.generation;
+  observe.Feedback(SOURCE, target.frame.epoch, {.accepted_depth = alternate});
+  Check(alternate && SceneRule::reports == 1, "real depth feedback identifies a distinct attachment role");
+  ++target.frame.epoch;
+  frame(true, true);
+  Check(fields.primary_depth.generation == alternate && !fields.depth.token && fields.motion.owner,
+        "confirmed target skips only depth alternatives, leaving motion discovery active");
+  frame(true, true, DEPTH + 1);
+  Check(fields.primary_depth.surface.depth_resource == DEPTH && !SceneRule::contradictions,
+        "an overwritten depth cannot be selected by a saved rule");
+  same_direction = true;
+  frame(true, true);
+  Check(fields.depth.token && fields.motion.owner, "ambiguous depth roles retain alternatives");
+  db::exchange = nullptr;
 }
 
 void TestD12SubmittedVelocity() {
@@ -2529,6 +2626,7 @@ int main() {
   TestD12BorrowWatch();
   TestD12SubmittedDepth();
   TestD12SubmittedVelocity();
+  TestDirectedRoots();
   TestD12SceneAlternates();
   TestD12DepthColorCopy();
   TestD12FiniteBufferProvenance();
