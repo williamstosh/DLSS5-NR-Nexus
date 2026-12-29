@@ -2932,8 +2932,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       click(find("return_to_page"));frame();frame();
       check(runtime::ui_menu_page==static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
             "diagnostics returns to the actual Overview");
-      window_evidence.recent.partial=false;frame();frame();
-      interaction = "actual production Overview gauge; controlled synthetic OS 116 / observed FG 3x / PCL 42.0ms inputs, not a game measurement";
+      window_evidence.recent.partial=true;frame();frame();
+      interaction = "actual production Overview gauge and warning badge; controlled synthetic OS 116 / observed FG 3x / PCL 42.0ms inputs, not a game measurement";
       restore_floating_fixture = [&, old_active] {
         overview_receipt_fixture = nullptr;
         profile::active = old_active;
