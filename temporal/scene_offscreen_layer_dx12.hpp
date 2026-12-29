@@ -97,15 +97,16 @@ struct Pictures {
   uint32_t count = 0;
   uint32_t width, height;
 
+  // An input of the final shader need not be a display format.
+  static DXGI_FORMAT InputFormat(DXGI_FORMAT view) noexcept {
+    if (view == DXGI_FORMAT_R11G11B10_FLOAT || view == DXGI_FORMAT_R32G32B32A32_FLOAT) return view;
+    return ::scene_feed::layers::Storage(view);
+  }
+
   void Add(Read image) {
-    namespace policy = ::scene_feed::layers;
-    if (!image.id || !policy::LargePart(image.width, image.height, width, height)) return;
-    const auto storage = policy::Storage(image.format);
-    if (storage != DXGI_FORMAT_UNKNOWN) {
-      image.format = storage;
-    } else if (image.format != DXGI_FORMAT_R11G11B10_FLOAT && image.format != DXGI_FORMAT_R32G32B32A32_FLOAT) {
-      return;
-    }
+    if (!image.id || !::scene_feed::layers::LargePart(image.width, image.height, width, height)) return;
+    image.format = InputFormat(image.format);
+    if (image.format == DXGI_FORMAT_UNKNOWN) return;
     for (uint32_t i = 0; i < count; ++i) {
       if (images[i].id == image.id) return;
     }

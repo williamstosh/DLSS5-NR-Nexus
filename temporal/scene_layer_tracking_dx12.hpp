@@ -43,6 +43,18 @@ inline void LastCopy(Recording& recording, Write& write, const std::shared_ptr<O
   }
 }
 
+// Keep typeless application allocations intact. The bound RTV, sampled SRV
+// or destination of a whole copy supplies the actual pixel interpretation.
+inline D3D12_RESOURCE_DESC PictureShape(D3D12_RESOURCE_DESC shape, DXGI_FORMAT view) {
+  const auto format = Pictures::InputFormat(view);
+  if (format != DXGI_FORMAT_UNKNOWN
+      && (layers::Storage(shape.Format) == format
+          || static_cast<api::format>(shape.Format) == api::format_to_typeless(static_cast<api::format>(format)))) {
+    shape.Format = format;
+  }
+  return shape;
+}
+
 inline void Save(api::command_list* list, Recording& recording, Write& write) {
   auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
   renodx::utils::directx::NativeFromReShadeProxy(&commands);
@@ -51,11 +63,7 @@ inline void Save(api::command_list* list, Recording& recording, Write& write) {
   auto* buffer = reinterpret_cast<ID3D12Resource*>(target.buffer);
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   if (FAILED(buffer->GetDevice(IID_PPV_ARGS(&device)))) return;
-  auto shape = target.shape;
-  const auto format = layers::Storage(recording.view);
-  if (format != DXGI_FORMAT_UNKNOWN && (layers::Holds(shape.Format, format) || layers::Storage(shape.Format) == format)) {
-    shape.Format = format;
-  }
+  const auto shape = PictureShape(target.shape, recording.view);
   Snapshot copy;
   {
     std::lock_guard lock(pool_mutex);
@@ -79,7 +87,7 @@ struct LastPass : BoundPixels {
     const auto& target = *recording.target;
     const auto format = layers::Storage(recording.view);
     if (format == DXGI_FORMAT_UNKNOWN || (target.shape.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
-        || (!picture && layers::Storage(layer.view) == DXGI_FORMAT_UNKNOWN)) return {};
+        || (!picture && Pictures::InputFormat(layer.view) == DXGI_FORMAT_UNKNOWN)) return {};
     auto* image = reinterpret_cast<ID3D12Resource*>(source.buffer);
     const auto state_mask = State(image);
     if (state_mask == UINT_MAX || !(state_mask & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) return {};
@@ -180,11 +188,12 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
         }
         if (index >= 0 && target.display) {
           write.Replace();
-          const auto source = Learn(target, pass.pictures.images[index].id, false);
+          const auto& picture = pass.pictures.images[index];
+          const auto source = Learn(target, picture.id, false);
           if (!source) return;
           LastCopy(*recording, write, source);
           write.sampled = true;
-          const bool same = SameImage(source->shape, target.shape);
+          const bool same = SameImage(PictureShape(source->shape, picture.format), target.shape);
           if (!same || source->redraw.load(std::memory_order_relaxed)) {
             // A different display transform needs the actual last shader.
             // A snapshot from another, not-yet-submitted list cannot be
@@ -361,7 +370,7 @@ inline bool CopyRegion12(api::command_list* list, api::resource source, uint32_t
         write.Replace();
         if (!output->display || source_subresource || !full(source_rect)) return;
         const auto input = Learn(*output, source.handle, false);
-        if (input && SameImage(input->shape, output->shape)) {
+        if (input && SameImage(PictureShape(input->shape, output->shape.Format), output->shape)) {
           LastCopy(*recording, write, input);
         }
       }

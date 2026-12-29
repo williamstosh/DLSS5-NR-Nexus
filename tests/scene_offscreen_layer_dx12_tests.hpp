@@ -65,14 +65,13 @@ void TestOffscreenLayers12(bool hardware) {
   constexpr auto target = D3D12_RESOURCE_STATE_RENDER_TARGET;
   constexpr auto copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
   d3d12_test::Gpu gpu(hardware);
-  auto held = gpu.Texture(8, 8, format, read);
   auto clean = gpu.Texture();
   auto background = gpu.Texture();
   gpu.Write(clean.Get(), 0xff);
   gpu.Write(background.Get(), 0x66);
   gpu.Transition(clean.Get(), D3D12_RESOURCE_STATE_COMMON, read);
   gpu.Transition(background.Get(), D3D12_RESOURCE_STATE_COMMON, pixel);
-  auto shape = held->GetDesc();
+  auto shape = clean->GetDesc();
   shape.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
   const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
   const auto make = [&](D3D12_RESOURCE_STATES state) {
@@ -81,16 +80,13 @@ void TestOffscreenLayers12(bool hardware) {
                                                        nullptr, IID_PPV_ARGS(&image))), "replay texture");
     return image;
   };
-  auto layer = make(target), output_image = make(target), replay = make(read);
+  auto output_image = make(target), replay = make(read);
   ComPtr<ID3D12DescriptorHeap> rtvs, views;
   hud::ReplayViews rtv;
-  Check(rtv.Prepare(gpu.device.Get(), rtvs, replay.Get(), output_image.Get(), format, layer.Get(), format),
-        "replay RTVs");
   const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
                                              D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
   Check(SUCCEEDED(gpu.device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&views))), "replay SRV heap");
   auto cpu = views->GetCPUDescriptorHandleForHeapStart();
-  gpu.device->CreateShaderResourceView(layer.Get(), nullptr, cpu);
   cpu.ptr += gpu.device->GetDescriptorHandleIncrementSize(heap_desc.Type);
   gpu.device->CreateShaderResourceView(background.Get(), nullptr, cpu);
   constexpr char shader[] = R"(
@@ -99,7 +95,8 @@ void TestOffscreenLayers12(bool hardware) {
     float4 PS(float4 position : SV_Position) : SV_Target {
       const int3 p = int3(position.xy, 0);
       const float4 ui = hud.Load(p);
-      return lerp(scene.Load(p), ui, ui.a);
+      // R11G11B10 supplies an implicit alpha of one. Its green channel carries coverage.
+      return lerp(scene.Load(p), ui, ui.a * ui.g);
     })";
   ComPtr<ID3DBlob> code, blob;
   Check(SUCCEEDED(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "PS", "ps_5_0",
@@ -149,10 +146,22 @@ void TestOffscreenLayers12(bool hardware) {
   pso.SampleDesc.Count = 1;
   ComPtr<ID3D12PipelineState> pipeline;
   Check(SUCCEEDED(gpu.device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipeline))), "compositor pipeline");
-  auto source_pixels = gpu.CreateTextureTransfer(layer.Get());
   auto game_pixels = gpu.CreateTextureTransfer(output_image.Get());
   auto result_pixels = gpu.CreateTextureTransfer(replay.Get());
-  for (const bool substituted : {false, true}) {
+  enum class Mode { APART, SUBSTITUTE, APART_RGB };
+  for (const auto mode : {Mode::APART, Mode::SUBSTITUTE, Mode::APART_RGB}) {
+    const bool substituted = mode == Mode::SUBSTITUTE;
+    const bool rgb = mode == Mode::APART_RGB;
+    shape.Format = rgb ? DXGI_FORMAT_R11G11B10_FLOAT : format;
+    clear.view = shape.Format;
+    clear.clear[1] = rgb ? 0.f : 1.f;  // Test RGB coverage and RGBA alpha separately.
+    Check(hud::Pictures::InputFormat(clear.view) == shape.Format, "offscreen clear RTV rejected");
+    auto layer = make(target);
+    auto held = gpu.Texture(8, 8, shape.Format, read);
+    auto source_pixels = gpu.CreateTextureTransfer(layer.Get());
+    Check(rtv.Prepare(gpu.device.Get(), rtvs, replay.Get(), output_image.Get(), format, layer.Get(), clear.view),
+          "replay RTVs");
+    gpu.device->CreateShaderResourceView(layer.Get(), nullptr, views->GetCPUDescriptorHandleForHeapStart());
     auto* list = gpu.list.Get();
     constexpr float green[4]{0, 1, 0, 1};
     list->ClearRenderTargetView(rtv.layer, green, 0, nullptr);
@@ -185,9 +194,46 @@ void TestOffscreenLayers12(bool hardware) {
     const auto game = gpu.ReadTexture(game_pixels);
     const auto result = gpu.ReadTexture(result_pixels);
     const std::vector<uint32_t> expected(64, 0xff00ff00u);
-    Check(source == game && !std::memcmp(game.data(), expected.data(), game.size()),
+    // In R11G11B10 the exponent of 1.0 green starts at bit 11 + 6.
+    const std::vector<uint32_t> original(64, rgb ? (15u << 17) : 0xff00ff00u);
+    Check(!std::memcmp(source.data(), original.data(), source.size())
+              && !std::memcmp(game.data(), expected.data(), game.size()),
           "original layer, application RTV and bindings restored");
     Check(result == std::vector<uint8_t>(256, substituted ? 0xff : 0x66), "private HUD-less composite");
+  }
+
+  // A game may bind a typed HDR view of a typeless texture, then copy it
+  // straight to the swap chain. The saved image must have the display type.
+  namespace observer = renodx::addons::dlss5::bridge::layers12;
+  for (auto view : {DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT}) {
+    const bool packed = view == DXGI_FORMAT_R10G10B10A2_UNORM;
+    shape.Format = packed ? DXGI_FORMAT_R10G10B10A2_TYPELESS : DXGI_FORMAT_R16G16B16A16_TYPELESS;
+    auto layer = make(target);
+    const D3D12_RENDER_TARGET_VIEW_DESC typed{view, D3D12_RTV_DIMENSION_TEXTURE2D};
+    gpu.device->CreateRenderTargetView(layer.Get(), &typed, rtv.layer);
+    const auto snapshot = observer::PictureShape(layer->GetDesc(), typed.Format);
+    auto display = shape;
+    display.Format = view;
+    Check(snapshot.Format == view && observer::SameImage(snapshot, display)
+              && observer::PictureShape(shape, format).Format == shape.Format,
+          "HDR snapshot must follow its actual view family");
+    std::vector<observer::Snapshot> pool;
+    auto saved = observer::AcquireFromPool(pool, gpu.device.Get(), snapshot, false);
+    constexpr float green[]{0, 1, 0, 1}, red[]{1, 0, 0, 1};
+    gpu.list->ClearRenderTargetView(rtv.layer, green, 0, nullptr);
+    Check(saved && observer::RecordCopy(*saved, layer.Get(), target, gpu.list.Get(),
+                                        d3d12_test::submission::ObserveRecording(gpu.list.Get())), "HDR layer snapshot");
+    gpu.list->ClearRenderTargetView(rtv.layer, red, 0, nullptr);
+    auto pixels = gpu.CreateTextureTransfer(saved->image.Get());
+    gpu.Transition(saved->image.Get(), read, copy);
+    gpu.RecordTextureReadback(saved->image.Get(), pixels);
+    gpu.Submit();
+    const auto result = gpu.ReadTexture(pixels);
+    const uint64_t expected = packed ? 0xc00ffc00u : 0x3c0000003c000000ull;
+    const size_t stride = packed ? 4 : 8;
+    for (size_t i = 0; i < result.size(); i += stride) {
+      Check(!std::memcmp(result.data() + i, &expected, stride), "typed HDR snapshot lost pre-overlay pixels");
+    }
   }
 
   // The two images have identical format and size but differ everywhere.
