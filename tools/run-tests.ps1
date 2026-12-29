@@ -576,6 +576,7 @@ foreach ($item in $Suite) {
             $link = @('d3d11.lib','d3d12.lib','dxgi.lib','dxguid.lib','user32.lib')
             if ($item -eq 'scene-layers-dx12') { $link += 'd3dcompiler.lib' }
         }
+        if ($item -in 'scene-taa-dx11','scene-layers-dx12') { $link += 'advapi32.lib' }
         if ($item -eq 'scene-receipts-dx11') { $link += 'd3d12.lib' }
     }
     if ($item -in 'scene-audit-dx11','scene-taa-dx11','sr-fsr2-dx11','sr-fsr2-dx12','sr-fsr2-vk','sr-fsr3-dx11') {
