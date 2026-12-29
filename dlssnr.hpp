@@ -1557,6 +1557,9 @@ struct PresentTarget {
   std::optional<temporal_backend::MotionSourceDx12> nr_motion_source;
   DXGI_FORMAT swapchain_format = DXGI_FORMAT_UNKNOWN;
   bool d3d11_bridge = false;
+  // Private recording owner supplies its real direct queue for diagnostic
+  // history ordering only; no scene-input or SDK admission depends on it.
+  ID3D12CommandQueue* layer_view_queue = nullptr;
   bool late_composed_bridge = false;
   // Private to the bridge until ordinary Present accepts the completed frame.
   ID3D12Resource* bridge_hdr_twin = nullptr;
@@ -11689,12 +11692,26 @@ inline void RecordAcceptedNrLayerView(ID3D12Device* device, ID3D12GraphicsComman
     };
     lv::NativeBindingsDx12 actual{.depth=bind(frame.depth,true),.motion=bind(frame.motion),
         .current=bind(resources.proxy)};
-    auto [ready, retired] = lv::RecordingProof(submission::ObserveRecording(commands));
+    const auto recording = submission::ObserveRecording(commands);
+    auto [ready, retired] = lv::RecordingProof(recording);
+    FenceRef history_fence;
+    lv::Ready ordered_read;
+    if (present && present->layer_view_queue && lv::WantsHistory(lv::GetRequest())) {
+      auto* queue = present->layer_view_queue;
+      renodx::utils::directx::NativeFromReShadeProxy(&queue);
+      std::shared_lock completion_lock(queue_completion_mutex);
+      if (const auto completion = queue_completions.find(queue); completion != queue_completions.end()) {
+        history_fence = FenceRef(completion->second.fence);
+      }
+      ordered_read = [recording](uintptr_t fence) {
+        return lv::RecordingReadable(recording, reinterpret_cast<ID3D12Fence*>(fence));
+      };
+    }
     const bool share_dx11 = !bridge::IsCarrierProcess()
         && (feature.source_device11_identity != nullptr || (present && present->d3d11_bridge) || D3D11OnlySession());
     constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     feature.layer_view->Record(commands, details, view, actual, {read, read, resources.proxy_state},
-        std::move(ready), std::move(retired), false, share_dx11);
+        std::move(ready), std::move(retired), false, share_dx11, nullptr, history_fence.fence, std::move(ordered_read));
   } catch (...) {
     // Diagnostics cannot take ownership of the accepted NR output or history.
   }

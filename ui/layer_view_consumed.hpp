@@ -94,6 +94,10 @@ struct Preview {
   uintptr_t vk_device = 0; // exact native Vulkan GUI device for this transport
   std::function<bool(reshade::api::device*, reshade::api::command_queue*,
                      reshade::api::resource*, reshade::api::resource_view*)> vk_import;
+  // Optional reason from the diagnostic recorder, not the consumer's M/D
+  // admission. Reports whether the comparison used an actual prior base.
+  const char* history_status = nullptr;
+  bool history_copied = false;
 };
 
 struct ConsumedState {

@@ -201,6 +201,20 @@ inline Json Snapshot(bool include_spatial = false) {
   if (!lock.owns_lock()) return state;
   const auto identity = Identity();
   const auto now = SteadyNowNs();
+  {
+    namespace lv = ui::layer_view;
+    const auto requested = lv::GetRequest();
+    if (requested.mode != lv::Mode::OFF) {
+      if (const auto preview = lv::ReadPreview(requested.consumer)) {
+        if (preview->history_status) {
+          state["layer_view_history"] = {{"consumer", static_cast<uint32_t>(preview->details.consumer)},
+              {"sequence", preview->details.sequence}, {"epoch", preview->details.epoch},
+              {"status", preview->history_status}, {"copied_current", preview->history_copied},
+              {"reset", preview->details.reset}};
+        }
+      }
+    }
+  }
   Json settings = Json::object();
   settings[kSetFullscreenMode.key] = static_cast<uint32_t>(kSetFullscreenMode.Get());
   if (const auto source = bridge::ReadSourceIdentity()) {

@@ -2684,6 +2684,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
 #endif
         at_present.output_state = nr_twin_state;
         at_present.d3d11_bridge = true;
+        at_present.layer_view_queue = bridge.queue;
         at_present.bridge_hdr_twin = (late_composed && ordinary_access != nullptr && !strict_delivery
             ? set->output12 : nullptr);
         if (present != nullptr) {

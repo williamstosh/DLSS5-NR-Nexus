@@ -81,6 +81,40 @@ int main() {
   assert(!ready(0)); // no actual completion
   recording->submitted = false;
   assert(!ready(0));
+  struct HistoryFence final : ID3D12Fence {
+    ULONG references = 1;
+    UINT64 completed = 0;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+    ULONG STDMETHODCALLTYPE Release() override { return --references; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) override { return E_NOTIMPL; }
+    UINT64 STDMETHODCALLTYPE GetCompletedValue() override { return completed; }
+    HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64, HANDLE) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Signal(UINT64) override { return E_NOTIMPL; }
+  } queue_fence, foreign_fence;
+  namespace tracker = renodx::addons::dlss5::submission;
+  recording->list = 0xA5141; recording->generation = 3;
+  recording->submitted = true;
+  auto& generation = tracker::tracked_lists[recording->list].generations[recording->generation];
+  generation.open = false;
+  generation.submissions.push_back({.pending = false, .healthy_native_forward = true,
+      .fence = renodx::addons::dlss5::FenceRef(&queue_fence), .value = 3});
+  assert(!ready(0)); // external GUI still needs completed GPU output
+  assert(lv::RecordingReadable(recording, &queue_fence)); // same ordered private queue
+  assert(!lv::RecordingReadable(recording, &foreign_fence));
+  generation.submissions.front().pending = true;
+  assert(!lv::RecordingReadable(recording, &queue_fence));
+  generation.submissions.front().pending = false;
+  generation.submissions.front().healthy_native_forward = false;
+  assert(!lv::RecordingReadable(recording, &queue_fence));
+  generation.submissions.front().healthy_native_forward = true;
+  queue_fence.completed = 3;
+  assert(ready(0) && lv::RecordingReadable(recording, &foreign_fence));
+  tracker::tracked_lists.erase(recording->list);
 #if defined(NR_NEXUS_DEV_CONTROL)
   constexpr int dev = 1;
 #else

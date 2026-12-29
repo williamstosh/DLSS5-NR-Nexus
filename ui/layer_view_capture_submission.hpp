@@ -4,30 +4,37 @@
 #include "../submission_tracker.hpp"
 
 namespace renodx::addons::dlss5::ui::layer_view {
+// An internal history sample can follow an irrevocably submitted copy on
+// the same ordered queue; a GUI read supplies no such queue-fence identity.
+inline bool RecordingReadable(const std::shared_ptr<submission::RecordingStatus>& record,
+                              ID3D12Fence* ordered_fence = nullptr) {
+  if (!record || !record->submitted.load() || !record->closed.load()) return false;
+  std::lock_guard lock(submission::tracker_mutex);
+  if (record->completed_healthy && record->completed_submission_count != 0) return true;
+  const auto list = submission::tracked_lists.find(record->list);
+  if (list == submission::tracked_lists.end()) return false;
+  const auto generation = list->second.generations.find(record->generation);
+  if (generation == list->second.generations.end() || generation->second.unreserved_submissions
+      || generation->second.submissions.empty()) return false;
+  for (const auto& value : generation->second.submissions) {
+    const auto proof = submission::ReadSubmission(value);
+    if (proof.state == submission::SubmissionProofState::kComplete) continue;
+    // This exact healthy Execute has already reached the queue. Do not
+    // substitute another queue's fence, a reservation, or failed submission.
+    if (!ordered_fence || proof.state != submission::SubmissionProofState::kInFlight
+        || proof.fence.fence != ordered_fence || !value.healthy_native_forward) return false;
+  }
+  return true;
+}
+
 // The producer already records its real SDK use in submission_tracker.
 // Restrict diagnostics to that exact recording, not another reader's use.
 // No new production submission gate, queue wait or independent fence.
 inline std::pair<Ready, Retired> RecordingProof(std::shared_ptr<submission::RecordingStatus> record) {
   return {
       [record](uintptr_t) {
-        if (!record || !record->submitted.load() || !record->closed.load()) return false;
-        // The GUI queue is not necessarily this game's submission queue.
-        // Completion without reset or owner discard still permits replay into
-        // the same UAV. A completed, non-replayable recording is sufficient;
-        // native private lists do not require a separate intercepted Close.
-        std::lock_guard lock(submission::tracker_mutex);
-        if (record->completed_healthy && record->completed_submission_count != 0) {
-          return true;
-        }
-        const auto list = submission::tracked_lists.find(record->list);
-        if (list == submission::tracked_lists.end()) return false;
-        const auto generation = list->second.generations.find(record->generation);
-        if (generation == list->second.generations.end() || generation->second.unreserved_submissions
-            || generation->second.submissions.empty()) return false;
-        for (const auto& value : generation->second.submissions) {
-          if (submission::ReadSubmission(value).state != submission::SubmissionProofState::kComplete) return false;
-        }
-        return true;
+        // The GUI's actual queue needs completed, non-replayable contents.
+        return RecordingReadable(record);
       },
       [record] {
         if (!record || !record->closed.load()) return false;

@@ -94,6 +94,7 @@ struct SurfaceDx12 {
   std::shared_ptr<SurfaceDx12> previous;
   Retired retired;
   Ready ready;
+  Ready ordered_read;
   Details details;
   Request request;
   DXGI_FORMAT history_format = DXGI_FORMAT_UNKNOWN;
@@ -115,7 +116,8 @@ class CaptureDx12 {
   bool Record(ID3D12GraphicsCommandList* commands, Details details, Inputs in, NativeBindingsDx12 source,
               const std::array<D3D12_RESOURCE_STATES, 3>& states, Ready ready, Retired retired,
               bool ordered_history = false, bool share_dx11 = false,
-              std::shared_ptr<const Preview>* deferred = nullptr) noexcept {
+              std::shared_ptr<const Preview>* deferred = nullptr,
+              ID3D12Fence* history_queue_fence = nullptr, Ready ordered_read = {}) noexcept {
     const auto request = GetRequest();
     if (request.mode == Mode::OFF || request.consumer != details.consumer) return false;
     try {
@@ -129,6 +131,7 @@ class CaptureDx12 {
       if (!surface) return false;
       surface->ready = std::move(ready);
       surface->retired = std::move(retired);
+      surface->ordered_read = std::move(ordered_read);
       surface->details = details;
       surface->request = request;
       surface->previous.reset();
@@ -179,18 +182,29 @@ class CaptureDx12 {
       // consumer and actual color region. The ordered queue can consume its
       // preceding private copy; readers on another queue require its proof.
       in.history = false;
+      const char* history_status = WantsHistory(request) ? "no_current_picture" : nullptr;
       if (WantsHistory(request) && source.current.resource && in.current.width && in.current.height) {
         const std::array color_size{in.current.width, in.current.height};
         const auto prev = last_.lock();
-        const bool consecutive = prev && prev != surface && prev->request.generation == request.generation
-            && prev->details.context == details.context && prev->details.epoch == details.epoch
-            && (!details.sequence || (prev->details.sequence && details.sequence == prev->details.sequence + 1u));
-        if (consecutive && !details.reset && prev->history_valid && prev->history_size == color_size
-            && prev->history_format == source.current.format && (ordered_history || (prev->ready && prev->ready(0)))) {
-          surface->previous = prev;
-          source.previous = {prev->history.Get(), prev->history_format};
-          in.previous = {.x = 0, .y = 0, .width = color_size[0], .height = color_size[1]};
-          in.history = true;
+        if (!prev || prev == surface) history_status = "no_previous_capture";
+        else if (prev->request.generation != request.generation) history_status = "request_changed";
+        else if (prev->details.context != details.context || prev->details.epoch != details.epoch) history_status = "source_changed";
+        else if (details.sequence && (!prev->details.sequence || details.sequence != prev->details.sequence + 1u)) history_status = "not_consecutive";
+        else if (details.reset) history_status = "reset";
+        else if (!prev->history_valid) history_status = "previous_copy_unavailable";
+        else if (prev->history_size != color_size || prev->history_format != source.current.format) history_status = "picture_layout_changed";
+        else {
+          const bool completed = !ordered_history && prev->ready && prev->ready(0);
+          const bool queue_ordered = !ordered_history && !completed && history_queue_fence && prev->ordered_read
+              && prev->ordered_read(reinterpret_cast<uintptr_t>(history_queue_fence));
+          history_status = ordered_history ? "owner_ordered" : completed ? "completed"
+              : queue_ordered ? "queue_ordered" : "previous_not_ready";
+          if (ordered_history || completed || queue_ordered) {
+            surface->previous = prev;
+            source.previous = {prev->history.Get(), prev->history_format};
+            in.previous = {.x = 0, .y = 0, .width = color_size[0], .height = color_size[1]};
+            in.history = true;
+          }
         }
         const auto desc = source.current.resource->GetDesc();
         if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count == 1
@@ -259,7 +273,8 @@ class CaptureDx12 {
       if (drawn) {
         auto preview = std::make_shared<Preview>(Preview{.details = details, .request = request,
             .width = size[0], .height = size[1], .resource = reinterpret_cast<uintptr_t>(surface->image.Get()),
-            .shared_handle = reinterpret_cast<uintptr_t>(surface->shared_handle), .lease = surface, .ready = surface->ready});
+            .shared_handle = reinterpret_cast<uintptr_t>(surface->shared_handle), .lease = surface, .ready = surface->ready,
+            .history_status = history_status, .history_copied = surface->history_valid});
         if (deferred) *deferred = std::move(preview);
         else PublishPreview(std::move(preview));
       }
