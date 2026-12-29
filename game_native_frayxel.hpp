@@ -2,6 +2,7 @@
 #pragma once
 
 #include "temporal/frayxel_stream.hpp"
+#include "temporal/native_dxgi_face.hpp"
 
 // The game owns this Streamline presenter. Keep the Frayxel producer on its
 // observed evaluation device/queue and never create a second swapchain.
@@ -10,25 +11,7 @@ using Microsoft::WRL::ComPtr;
 namespace producer = temporal_backend::frayxel;
 namespace sl_output = temporal_backend::standalone_xefg::streamline;
 
-// Streamline documents this COM query specifically for third-party SDKs
-// which receive its proxies (Programming Guide 搂5.3). It queries the actual
-// object, not a guessed game/private interposer module. The returned base is
-// borrowed here from the caller's still-live face.
-inline IUnknown* NativeFace(IUnknown* object) noexcept {
-  static constexpr GUID streamline_base = {
-      0xADEC44E2, 0x61F0, 0x45C3, {0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF}};
-  if (!object) return nullptr;
-  for (;;) {
-    auto* original = object;
-    renodx::utils::directx::NativeFromReShadeProxy(&object);
-    IUnknown* base = nullptr;
-    if (SUCCEEDED(object->QueryInterface(streamline_base, reinterpret_cast<void**>(&base))) && base) {
-      object = base;
-      base->Release();
-    }
-    if (object == original) return object;
-  }
-}
+using temporal_backend::NativeFace;
 
 inline bool SameDeviceFace(ID3D12Device* first, ID3D12Device* second) noexcept {
   return renodx::utils::directx::SameNativeObject(NativeFace(first), NativeFace(second));

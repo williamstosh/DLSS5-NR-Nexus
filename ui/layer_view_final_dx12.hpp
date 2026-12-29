@@ -4,6 +4,7 @@
 #include "layer_view_capture_dx.hpp"
 #include "../temporal/fg_ui_composition_dx12.hpp"
 #include "../temporal/present_diagnostic_overlay.hpp"
+#include "../temporal/native_dxgi_face.hpp"
 #include <embed/layer_view_final.h>
 #include <algorithm>
 #include <array>
@@ -23,7 +24,10 @@ class FinalOutputDx12 {
   };
 
  public:
-  FinalOutputDx12(HWND window, ID3D12Device* device) : window_(window) { AttachFinalWindow(window_, device); }
+  FinalOutputDx12(HWND window, ID3D12Device* device, bool physical_native)
+      : window_(window), physical_device_(physical_native ? device : nullptr) {
+    AttachFinalWindow(window_, device);
+  }
   ~FinalOutputDx12() { DetachFinalWindow(window_); }
 
   bool Record(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
@@ -43,8 +47,22 @@ class FinalOutputDx12 {
       return false;
     }
     if (!commands || !destination || !queue) return false;
-    ComPtr<ID3D12Device> device;
-    if (FAILED(destination->GetDevice(IID_PPV_ARGS(&device)))) return false;
+    // The private physical writer creates its command list and every
+    // descriptor on the physical queue's native device. SDK swapchain
+    // GetDevice can expose a different COM face of that same device.
+    ComPtr<ID3D12Device> device = physical_device_;
+    if (!device && FAILED(destination->GetDevice(IID_PPV_ARGS(&device)))) return false;
+    const auto recording_image = [&](ID3D12Resource* resource) {
+      return physical_device_ ? static_cast<ID3D12Resource*>(temporal_backend::NativeFace(resource)) : resource;
+    };
+    const auto same_recording_device = [&](ID3D12Device* source) {
+      if (physical_device_) {
+        source = static_cast<ID3D12Device*>(temporal_backend::NativeFace(source));
+      }
+      ComPtr<IUnknown> source_identity, target_identity;
+      return SUCCEEDED(source->QueryInterface(IID_PPV_ARGS(&source_identity)))
+          && SUCCEEDED(device.As(&target_identity)) && source_identity == target_identity;
+    };
     auto preview = ReadPreview(request.consumer, reinterpret_cast<uintptr_t>(device.Get()), 0);
     if (!preview) preview = ReadPreview(request.consumer, 0, 0);
     auto exported = ReadFinalDx12Image(window_, request);
@@ -57,7 +75,7 @@ class FinalOutputDx12 {
     ComPtr<ID3D12Resource> image;
     D3D12_RESOURCE_STATES image_state = D3D12_RESOURCE_STATE_COMMON;
     if (preview->details.api == Api::DX12) {
-      auto* source = reinterpret_cast<ID3D12Resource*>(preview->resource);
+      auto* source = recording_image(reinterpret_cast<ID3D12Resource*>(preview->resource));
       ComPtr<ID3D12Device> source_device;
       ComPtr<IUnknown> source_identity, target_identity;
       if (source && SUCCEEDED(source->GetDevice(IID_PPV_ARGS(&source_device)))
@@ -74,14 +92,15 @@ class FinalOutputDx12 {
     if (!image && exported && exported->preview == preview) {
       ComPtr<ID3D12Device> source_device;
       ComPtr<IUnknown> source_identity, target_identity;
-      if (SUCCEEDED(exported->image->GetDevice(IID_PPV_ARGS(&source_device)))
+      auto* source = recording_image(exported->image.Get());
+      if (SUCCEEDED(source->GetDevice(IID_PPV_ARGS(&source_device)))
           && SUCCEEDED(source_device.As(&source_identity)) && SUCCEEDED(device.As(&target_identity))
           && source_identity == target_identity) {
-        image = exported->image;
+        image = source;
         image_state = DIAGNOSTIC_READ;
       }
     }
-    if (!image || !exported || image.Get() != exported->image.Get()) exported.reset();
+    if (!image || !exported || image.Get() != recording_image(exported->image.Get())) exported.reset();
     if (!image) {
       display.store(Display::NO_VIEW, std::memory_order_relaxed);
       return false;
@@ -148,13 +167,14 @@ class FinalOutputDx12 {
       slot->exported.reset();
     }
   }
-  static temporal_backend::PresentDiagnosticOverlay Create(IDXGISwapChain4* chain) noexcept {
+  static temporal_backend::PresentDiagnosticOverlay CreateForDevice(IDXGISwapChain4* chain,
+                                                                    ID3D12Device* physical_device) noexcept {
     try {
       HWND window = nullptr;
       if (!chain || FAILED(chain->GetHwnd(&window)) || !window) return {};
-      ComPtr<ID3D12Device> device;
-      if (FAILED(chain->GetDevice(IID_PPV_ARGS(&device)))) return {};
-      auto owner = std::make_shared<FinalOutputDx12>(window, device.Get());
+      ComPtr<ID3D12Device> device = physical_device;
+      if (!device && FAILED(chain->GetDevice(IID_PPV_ARGS(&device)))) return {};
+      auto owner = std::make_shared<FinalOutputDx12>(window, device.Get(), physical_device != nullptr);
       return {.context = owner,
               .active = +[](void*) noexcept { return GetRequest().mode != Mode::OFF; },
               .idle = +[](void* context) noexcept { static_cast<FinalOutputDx12*>(context)->compositors_.clear(); },
@@ -170,8 +190,13 @@ class FinalOutputDx12 {
     } catch (...) { return {}; }
   }
 
+  static temporal_backend::PresentDiagnosticOverlay Create(IDXGISwapChain4* chain) noexcept {
+    return CreateForDevice(chain, nullptr);
+  }
+
  private:
   HWND window_;
+  ComPtr<ID3D12Device> physical_device_;
   std::unordered_map<DXGI_FORMAT, std::unique_ptr<final_gpu::Compositor>> compositors_;
 };
 
@@ -187,11 +212,17 @@ class PhysicalFinalOutputDx12 {
   };
 
  public:
-  PhysicalFinalOutputDx12(IDXGISwapChain4* chain, ID3D12CommandQueue* queue,
-                          temporal_backend::PresentDiagnosticOverlay overlay)
-      : chain_(chain), queue_(queue), overlay_(std::move(overlay)) {
-    queue_->GetDevice(IID_PPV_ARGS(&device_));
+  PhysicalFinalOutputDx12(IDXGISwapChain4* chain, ID3D12CommandQueue* queue)
+      : chain_(chain),
+        queue_(static_cast<ID3D12CommandQueue*>(temporal_backend::NativeFace(queue))) {
+    ComPtr<ID3D12Device> queue_device;
+    if (SUCCEEDED(queue_->GetDevice(IID_PPV_ARGS(&queue_device)))) {
+      device_ = static_cast<ID3D12Device*>(temporal_backend::NativeFace(queue_device.Get()));
+      overlay_ = FinalOutputDx12::CreateForDevice(chain_.Get(), device_.Get());
+    }
   }
+
+  bool Valid() const noexcept { return device_ != nullptr && overlay_.context != nullptr; }
 
   void Draw(DXGI_COLOR_SPACE_TYPE space) {
     const bool active = overlay_.active(overlay_.context.get());
@@ -235,7 +266,8 @@ class PhysicalFinalOutputDx12 {
     ComPtr<ID3D12Resource> destination;
     if (FAILED(chain_->GetBuffer(chain_->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&destination)))
         || FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return;
-    const bool recorded = overlay_.record(overlay_.context.get(), slot.commands.Get(), destination.Get(),
+    auto* native_destination = static_cast<ID3D12Resource*>(temporal_backend::NativeFace(destination.Get()));
+    const bool recorded = overlay_.record(overlay_.context.get(), slot.commands.Get(), native_destination,
                                           queue_.Get(), space, slot.preview);
     const auto closed = slot.commands->Close();
     if (FAILED(closed) || !recorded) {
@@ -296,9 +328,8 @@ class PhysicalFinalOutputDx12 {
 inline constexpr temporal_backend::PhysicalDiagnosticObserverDx12 PHYSICAL_DX12_OBSERVER{
     .create = +[](IDXGISwapChain4* chain, ID3D12CommandQueue* queue) noexcept -> void* {
       try {
-        auto overlay = FinalOutputDx12::Create(chain);
-        if (!overlay.context) return nullptr;
-        return new PhysicalFinalOutputDx12(chain, queue, std::move(overlay));
+        auto output = std::make_unique<PhysicalFinalOutputDx12>(chain, queue);
+        return output->Valid() ? output.release() : nullptr;
       } catch (...) { return nullptr; }
     },
     .draw = +[](void* context, DXGI_COLOR_SPACE_TYPE space) noexcept {
@@ -321,10 +352,9 @@ struct NativePhysicalOutputDx12 {
   PhysicalFinalOutputDx12 output;
 
   NativePhysicalOutputDx12(HWND window, IDXGISwapChain* identity, IDXGISwapChain4* chain,
-                           ID3D12CommandQueue* queue, DXGI_COLOR_SPACE_TYPE color,
-                           temporal_backend::PresentDiagnosticOverlay overlay)
-      : window(window), identity(identity), space(color), output(chain, queue, std::move(overlay)) {}
-  ~NativePhysicalOutputDx12() { output.Drain(); }
+                           ID3D12CommandQueue* queue, DXGI_COLOR_SPACE_TYPE color)
+      : window(window), identity(identity), space(color), output(chain, queue) {}
+  ~NativePhysicalOutputDx12() { if (output.Valid()) output.Drain(); }
 };
 
 inline std::mutex native_final_mutex;
@@ -355,14 +385,12 @@ inline constexpr temporal_backend::NativePhysicalDiagnosticObserverDx12 NATIVE_P
             || FAILED(chain->QueryInterface(IID_PPV_ARGS(&identity))) || FAILED(chain->GetDesc1(&desc))) return {};
         const auto install = temporal_backend::native_physical_diagnostic_install.load(std::memory_order_acquire);
         if (!install || !install(identity.Get())) return {};
-        auto overlay = FinalOutputDx12::Create(chain);
-        if (!overlay.context) return {};
         // The default DXGI interpretation is scRGB for FP16; R10 alone is
         // not PQ. The real frontend updates the color on successful changes.
         const auto color = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
             ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-        auto writer = std::make_shared<NativePhysicalOutputDx12>(window, identity.Get(), chain, queue,
-                                                                  color, std::move(overlay));
+        auto writer = std::make_shared<NativePhysicalOutputDx12>(window, identity.Get(), chain, queue, color);
+        if (!writer->output.Valid()) return {};
         std::lock_guard lock(native_final_mutex);
         native_final_outputs[identity.Get()] = writer;
         return writer;
