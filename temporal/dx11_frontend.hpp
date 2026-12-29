@@ -38,14 +38,16 @@ struct CallbackRegistration {
   std::shared_mutex mutex;
   Dx11Callbacks callbacks;
   PrepareDx11FrameWithReceipt prepare_with_receipt = nullptr;
+  ResolveFsrHudlessDx12Fn resolve_fsr_hudless = nullptr;
   uint64_t revision = 0;
 
   bool Replace(const Dx11Callbacks& value, const void* expected_context = nullptr,
-               PrepareDx11FrameWithReceipt prepare = nullptr) {
+               PrepareDx11FrameWithReceipt prepare = nullptr, ResolveFsrHudlessDx12Fn resolve = nullptr) {
     std::unique_lock lock(mutex);
     if (expected_context != nullptr && callbacks.context != expected_context) return false;
     callbacks = value;
     prepare_with_receipt = prepare;
+    resolve_fsr_hudless = resolve;
     ++revision;
     return true;
   }
@@ -491,8 +493,10 @@ class Frontend final : public IDXGISwapChain4 {
   ComPtr<ID3D12CommandQueue> queue12;
   ComPtr<VideoOutputDx12> video;
   ComPtr<HdrOutputDx12> hdr;
+  ComPtr<HdrOutputDx12> hdr_transport;
   HdrTargetDx12 hdr_target;
   RecordHdrHostGuiDx12Fn record_hdr_host_gui = nullptr;
+  bool track_source_signal = false;
   bool hdr_signal_pending = false, native_hdr_metadata = false;
   ComPtr<ID3D11Fence> ready11, completed11;
   ComPtr<ID3D12Fence> ready12, completed12;
@@ -587,15 +591,26 @@ class Frontend final : public IDXGISwapChain4 {
   Frontend(const CreateFrontendDx11& information, const WindowFunctionsDx12& functions,
            PrepareDx11FrameWithReceipt prepare_with_receipt, bool require_nvidia_vfg, bool metadata_prepare = false)
       : window_functions(functions), vfg_prepare_metadata(metadata_prepare ? prepare_with_receipt : nullptr) {
-    registration.Replace(information.callbacks, nullptr, prepare_with_receipt);
+    const bool extended = information.abi_version == HDR_TRANSPORT_FRONTEND_ABI_VERSION;
+    registration.Replace(information.callbacks, nullptr, prepare_with_receipt,
+                         extended ? information.resolve_fsr_hudless : nullptr);
     description = *information.window.description;
     fullscreen = (information.window.fullscreen != nullptr ? *information.window.fullscreen : DXGI_SWAP_CHAIN_FULLSCREEN_DESC{.Windowed = TRUE});
     if (IsHdrFrontendAbi(information.abi_version)) {
-      hdr = information.hdr;
-      if (information.abi_version == HDR_HOST_GUI_FRONTEND_ABI_VERSION) record_hdr_host_gui = information.record_hdr_host_gui;
-      hdr_target = hdr->Target();
+      if (extended && information.transport_only) {
+        hdr_transport = information.hdr;
+      }
+      if (!hdr_transport || NeedsHdrTransport(description.Format)) {
+        hdr = information.hdr;
+      }
+      if (information.abi_version != HDR_FRONTEND_ABI_VERSION) {
+        record_hdr_host_gui = information.record_hdr_host_gui;
+      }
+      if (hdr) {
+        hdr_target = hdr->Target();
+      }
     }
-    if (information.abi_version == VIDEO_FRONTEND_ABI_VERSION || hdr) {
+    if (information.abi_version == VIDEO_FRONTEND_ABI_VERSION || IsHdrFrontendAbi(information.abi_version)) {
       video = information.video;
     }
     color_space = information.window.color_space;
@@ -604,10 +619,10 @@ class Frontend final : public IDXGISwapChain4 {
       initialization = DXGI_ERROR_UNSUPPORTED;
       return;
     }
-    default_source_color_space = (video || hdr) && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    if ((require_nvidia_vfg || video || hdr) && description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
-        && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) {
-      color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    track_source_signal = IsHdrFrontendAbi(information.abi_version) || window_functions.prepare == &NexusTemporalPrepareWindowDx12;
+    default_source_color_space = video && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    if ((require_nvidia_vfg || video || track_source_signal) && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) {
+      color_space = FrontendColorSpace(description.Format, color_space);
     }
     window_handle = information.window.window;
     device12 = information.bridge_device;
@@ -709,6 +724,8 @@ class Frontend final : public IDXGISwapChain4 {
     auto display = physical_description;
     if (hdr) {
       display.Format = hdr_target.format;
+    }
+    if (hdr || hdr_transport) {
       display.BufferUsage |= DXGI_USAGE_RENDER_TARGET_OUTPUT;
     }
     creation.description = &display;
@@ -1004,11 +1021,11 @@ class Frontend final : public IDXGISwapChain4 {
     if (format_rejected) *format_rejected = false;
     if (hdr) {
       if (const auto result = CheckHdrOutput(physical.Get(), hdr_target, format_rejected); FAILED(result)) return result;
-      if (native_hdr_metadata && source != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
-        const auto result = OutputControl()->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
-        if (FAILED(result)) return result;
-        native_hdr_metadata = false;
-      }
+    }
+    if (native_hdr_metadata && source != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+      const auto result = OutputControl()->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
+      if (FAILED(result)) return result;
+      native_hdr_metadata = false;
     }
     const auto space = (hdr ? hdr_target.color_space : source);
     if (output_change.set_color_space != nullptr) return output_change.set_color_space(window_owner, space);
@@ -1207,12 +1224,16 @@ class Frontend final : public IDXGISwapChain4 {
     return true;
   }
 
+  bool UsesHdrOutput(DXGI_FORMAT format) const noexcept {
+    return hdr_transport ? NeedsHdrTransport(format) : hdr != nullptr;
+  }
+
   DXGI_FORMAT BridgeFormat(DXGI_FORMAT format) const noexcept {
     switch (format) {
       case DXGI_FORMAT_B8G8R8A8_UNORM:
         // The HDR pass reads BGRA directly. Video still needs a writable
         // RGBA bridge for its same-grid return to the D3D11 application.
-        if (hdr && !video) return format;
+        if (UsesHdrOutput(format) && !video) return format;
         [[fallthrough]];
       case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
       case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1856,11 +1877,13 @@ class Frontend final : public IDXGISwapChain4 {
     if (application_buffers.empty() || application_buffers[0].texture == nullptr || scenes[0].image11 == nullptr
         || scenes[1].image11 == nullptr) return E_FAIL;
     CallbackLease callback_lease;
+    ResolveFsrHudlessDx12Fn resolve_fsr_hudless = nullptr;
     uint64_t callback_revision = 0;
     {
       std::shared_lock lock(registration.mutex);
       callback_lease.callbacks = registration.callbacks;
       callback_lease.prepare_with_receipt = registration.prepare_with_receipt;
+      resolve_fsr_hudless = registration.resolve_fsr_hudless;
       callback_revision = registration.revision;
     }
     // Do not hold a callback lock when the loader supplies the short module
@@ -2340,6 +2363,9 @@ class Frontend final : public IDXGISwapChain4 {
         if (prepare_with_identity != nullptr) {
           prepare_with_identity(window_owner, &input, &pending_receipt,
               {pending_source.buffer_generation, pending_source.application_attempt});
+        } else if (resolve_fsr_hudless && window_functions.prepare == &NexusTemporalPrepareWindowDx12) {
+          PrepareWindowWithHostGuiDx12(window_owner, &input, &pending_receipt, nullptr, nullptr,
+                                       resolve_fsr_hudless, pending_source.application);
         } else {
           window_functions.prepare(window_owner, &input, &pending_receipt);
         }
@@ -2397,7 +2423,8 @@ class Frontend final : public IDXGISwapChain4 {
         } else if (host_gui_attempt == pending_source.application_attempt && full_source) {
           if (window_functions.prepare == &NexusTemporalPrepareWindowDx12) {
             PrepareWindowWithHostGuiDx12(window_owner, &input, &pending_receipt,
-                                          host_gui_scene.image12.Get(), host_gui_layer.image12.Get());
+                                         host_gui_scene.image12.Get(), host_gui_layer.image12.Get(),
+                                         resolve_fsr_hudless, pending_source.application);
           } else {
             if (host_gui_needs_clean_scene) {
               input.final_color = host_gui_scene.image12.Get();
@@ -2718,7 +2745,8 @@ class Frontend final : public IDXGISwapChain4 {
     }
     output.Flags = requested.Flags & ~DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE;
     output.Format = BridgeFormat(requested.Format);
-    const auto display_format = (hdr ? hdr_target.format : output.Format);
+    const bool next_hdr = UsesHdrOutput(requested.Format);
+    const auto display_format = (next_hdr ? hdr_target.format : output.Format);
     const bool retain_shared_scenes = requested.Width == description.Width && requested.Height == description.Height
                                       && output.Width == physical_description.Width
                                       && output.Height == physical_description.Height && output.Format == physical_description.Format;
@@ -2795,14 +2823,17 @@ class Frontend final : public IDXGISwapChain4 {
     if (SUCCEEDED(result) || !resize_preserves_retry) ClearApplicationAttempt();
     if (SUCCEEDED(result)) {
       if (!changing_to_fullscreen) RefreshFullscreenMode(result);
-      if (requested.Format != description.Format && (default_source_color_space || hdr)) {
-        if (requested.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-          color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
-        } else if (requested.Format != DXGI_FORMAT_R10G10B10A2_UNORM || color_space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
-          color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+      const auto previous_space = color_space;
+      if (requested.Format != description.Format && (default_source_color_space || track_source_signal)) {
+        color_space = FrontendColorSpace(requested.Format, color_space);
+      }
+      hdr_signal_pending = hdr || next_hdr || (track_source_signal && previous_space != color_space);
+      if (hdr_transport) {
+        hdr = next_hdr ? hdr_transport.Get() : nullptr;
+        if (hdr) {
+          hdr_target = hdr->Target();
         }
       }
-      hdr_signal_pending = hdr != nullptr;
       description = requested;
       physical_description = output;
       scene_size_notice.Followed(description.Width, description.Height);
@@ -2956,7 +2987,8 @@ class Frontend final : public IDXGISwapChain4 {
       target.Height = size.height;
     }
     if (target.Format != DXGI_FORMAT_UNKNOWN) {
-      target.Format = (hdr ? hdr_target.format : physical_description.Format);
+      target.Format = UsesHdrOutput(target.Format) ? hdr_target.format
+                      : hdr_transport ? BridgeFormat(target.Format) : physical_description.Format;
     }
     // Direct DXGI can synchronously send WM_SIZE to the application, which
     // can re-enter GetDesc or ResizeBuffers. A borrowed XeFG control stays locked.
@@ -2975,7 +3007,14 @@ class Frontend final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return physical->SetPrivateData(name, size, data); }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return physical->SetPrivateDataInterface(name, value); }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
-    if (hdr && name == HDR_OUTPUT_DXGI) return ReadVideoProperty(size, data, hdr_target);
+    if (name == HDR_OUTPUT_DXGI) {
+      std::shared_lock lock(frame_mutex, std::defer_lock);
+      if (hdr_transport) {
+        lock.lock();
+      }
+      if (hdr) return ReadVideoProperty(size, data, hdr_target);
+      if (hdr_transport) return DXGI_ERROR_NOT_FOUND;
+    }
     if (video != nullptr && name == VIDEO_OUTPUT_DXGI) return ReadVideoProperty(size, data, 1u);
     if (video != nullptr && name == VIDEO_OUTPUT_EXTENT_DXGI) {
       std::shared_lock lock(frame_mutex);
@@ -3094,11 +3133,17 @@ class Frontend final : public IDXGISwapChain4 {
   }
   HRESULT STDMETHODCALLTYPE GetMatrixTransform(DXGI_MATRIX_3X2_F* value) override { return physical->GetMatrixTransform(value); }
   HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE space, UINT* flags) override {
+    std::shared_lock lock(frame_mutex, std::defer_lock);
+    if (hdr_transport) {
+      lock.lock();
+    }
     if (hdr) return CheckHdrSourceSupport(physical.Get(), hdr_target, space, flags);
     return physical->CheckColorSpaceSupport(space, flags);
   }
   HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void* value) override {
-    if (!hdr && !nvidia_vfg_output && xefg_handoff.output_control == nullptr) return physical->SetHDRMetaData(type, size, value);
+    if (!track_source_signal && !nvidia_vfg_output && xefg_handoff.output_control == nullptr) {
+      return physical->SetHDRMetaData(type, size, value);
+    }
     std::unique_lock lock(frame_mutex);
     frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
     if (hdr) {
@@ -3107,7 +3152,7 @@ class Frontend final : public IDXGISwapChain4 {
           || color_space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) return S_OK;
     }
     const auto result = OutputControl()->SetHDRMetaData(type, size, value);
-    if (hdr && SUCCEEDED(result)) {
+    if (track_source_signal && SUCCEEDED(result)) {
       native_hdr_metadata = type != DXGI_HDR_METADATA_TYPE_NONE;
     }
     return result;
@@ -3127,11 +3172,8 @@ inline WindowResult CreateConfiguredFrontend(const CreateFrontendDx11* informati
       || information->window.queue == nullptr || information->window.description == nullptr
       || information->window.window == nullptr || information->window.factory == nullptr
       || information->window.library_path == nullptr) return WindowResult::INVALID_INPUT;
-  if (information->abi_version != WINDOW_ABI_VERSION) {
-    const bool has_transform = (information->abi_version == VIDEO_FRONTEND_ABI_VERSION && information->video)
-                               || (IsHdrFrontendAbi(information->abi_version) && information->hdr
-                                   && (information->abi_version != HDR_HOST_GUI_FRONTEND_ABI_VERSION || information->record_hdr_host_gui));
-    if (!has_transform || !functions->query) return WindowResult::INVALID_INPUT;
+  if (!ValidFrontendAbi(*information) || (information->abi_version != WINDOW_ABI_VERSION && !functions->query)) {
+    return WindowResult::INVALID_INPUT;
   }
   *owner = nullptr;
   *output = nullptr;
