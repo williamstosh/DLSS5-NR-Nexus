@@ -2564,6 +2564,13 @@ int main() {
       const float right_margin = content_right - multiplier->rect.Max.x;
       const float first_gap = pcl_label->rect.Min.x - fps->rect.Max.x;
       const float second_gap = fg_label->rect.Min.x - pcl->rect.Max.x;
+      if (!aligned(left_margin, right_margin) || !aligned(first_gap, second_gap)
+          || !aligned(first->rect.Min.y, fg_label->rect.Min.y)
+          || first_gap < left_margin*2.f - 2.f || second_gap < right_margin*2.f - 2.f) {
+        std::printf("compact geometry window=%s width=%.3f inner=%.3f left=%.3f right=%.3f gaps=%.3f,%.3f y=%.3f,%.3f\n",
+            window->Name, window->Size.x, window->InnerRect.GetWidth(), left_margin, right_margin,
+            first_gap, second_gap, first->rect.Min.y, fg_label->rect.Min.y);
+      }
       check(aligned(left_margin, right_margin) && aligned(first_gap, second_gap)
                 && aligned(first->rect.Min.y, fg_label->rect.Min.y)
                 && first_gap >= left_margin * 2.f - 2.f && second_gap >= right_margin * 2.f - 2.f,
