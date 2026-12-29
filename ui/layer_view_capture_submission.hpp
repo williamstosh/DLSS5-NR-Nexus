@@ -10,11 +10,11 @@ namespace renodx::addons::dlss5::ui::layer_view {
 inline std::pair<Ready, Retired> RecordingProof(std::shared_ptr<submission::RecordingStatus> record) {
   return {
       [record](uintptr_t) {
-        if (!record || !record->submitted.load() || !record->commands_closed.load()
-            || !record->closed.load()) return false;
+        if (!record || !record->submitted.load() || !record->closed.load()) return false;
         // The GUI queue is not necessarily this game's submission queue.
-        // Completion without reset still permits replay into the same UAV;
-        // a private preview may be consumed only once that writer retires.
+        // Completion without reset or owner discard still permits replay into
+        // the same UAV. A completed, non-replayable recording is sufficient;
+        // native private lists do not require a separate intercepted Close.
         std::lock_guard lock(submission::tracker_mutex);
         if (record->completed_healthy && record->completed_submission_count != 0) {
           return true;

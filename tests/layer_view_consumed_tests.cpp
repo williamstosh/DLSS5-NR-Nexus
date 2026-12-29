@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include <windows.h>
 #include "../ui/layer_view_capture_vk.hpp"
+#include "../ui/layer_view_capture_submission.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -64,6 +65,22 @@ int main() {
       == reshade::api::format::r16g16_snorm);
   lv::SetRequest({});
   assert(!lv::Wanted(lv::Reader::FG));
+  // Bridge owns and discards its private list directly. It has a positive
+  // queue completion receipt, but it need not install a game Close detour.
+  auto recording = std::make_shared<renodx::addons::dlss5::submission::RecordingStatus>();
+  auto [ready, retired] = lv::RecordingProof(recording);
+  assert(!ready(0));
+  recording->submitted = true;
+  recording->completed_healthy = true;
+  recording->completed_submission_count = 1;
+  assert(!ready(0));  // still replayable
+  recording->closed = true;
+  recording->close_reason = renodx::addons::dlss5::submission::CloseReason::kOwnerDiscarded;
+  assert(!recording->commands_closed && ready(0));
+  recording->completed_healthy = false;
+  assert(!ready(0)); // no actual completion
+  recording->submitted = false;
+  assert(!ready(0));
 #if defined(NR_NEXUS_DEV_CONTROL)
   constexpr int dev = 1;
 #else
