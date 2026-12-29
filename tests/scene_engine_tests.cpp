@@ -136,15 +136,16 @@ int main() try {
     uint32_t calls, width, height;
     int beforeWidth, beforeHeight;
     const char* why = "";
+    int screenWidth = -1, screenHeight = -1;
   };
-  sizes.UnityScreen(Screen{3, 1280, 720, 1920, 1080});
+  sizes.UnityScreen(Screen{3, 1280, 720, 1920, 1080}, reduced_source);
   reduced_source.width = 1280;
   reduced_source.height = 720;
   sizes.Observe(reduced_source);
   sizes.Posted(reduced_source, 960, 540, 3);
-  sizes.UnityScreen(Screen{3, 960, 540, 1280, 720, "windowed"});
+  sizes.UnityScreen(Screen{3, 960, 540, 1280, 720, "windowed"}, reduced_source);
   Check(sizes.Owns(reduced_source), "a refused next size cannot discard the one still in effect");
-  sizes.UnityScreen(Screen{4, 960, 540, 1280, 720});
+  sizes.UnityScreen(Screen{4, 960, 540, 1280, 720}, reduced_source);
   reduced_source.width = 960;
   reduced_source.height = 540;
   sizes.Observe(reduced_source);
@@ -158,8 +159,33 @@ int main() try {
   Check(!sizes.Owns(frame), "a return to the original size needs no second resize");
   sizes = {};
   sizes.Posted(frame, 960, 540, 4);
-  sizes.UnityScreen(Screen{5, 960, 540, 1600, 900});
+  sizes.UnityScreen(Screen{5, 960, 540, 1600, 900}, reduced_source);
   Check(sizes.Owns(frame) && sizes.original.width == 1600, "Unity can keep its swap chain at the window's size");
+  auto native4k = frame;
+  native4k.width = native4k.output_width = 3840;
+  native4k.height = native4k.output_height = 2160;
+  auto rounded4k = native4k;
+  rounded4k.width = 2560;
+  rounded4k.height = 1440;
+  sizes = {};
+  sizes.Posted(native4k, 2573, 1447, 5);
+  sizes.UnityScreen(Screen{6, 2573, 1447, 3840, 2160, "", 3840, 2160}, native4k);
+  Check(!sizes.Current(rounded4k), "the successful request alone does not identify a rounded GPU extent");
+  sizes.UnityScreen(Screen{6, 0, 0, 3840, 2160, "", 2560, 1440}, rounded4k);
+  Check(sizes.Current(rounded4k) && sizes.Owns(rounded4k) && sizes.original.width == 3840,
+        "Unity and the actual current source agree on a rounded size; restore the original");
+  uint32_t listed[]{sizes.applied.width, sizes.applied.height};
+  ::scene_feed::live_policy::ResolutionInputs accepted_size{
+      .mode = ::scene_feed::live_policy::DlssModeForScale(.67), .scale = .67, .bridged = true,
+      .atWindow = true, .dlss = true, .engine = true, .gameWidth = 2560, .gameHeight = 1440,
+      .windowWidth = 3840, .windowHeight = 2160, .listed = listed, .listedCount = 1};
+  const auto accepted_step = ::scene_feed::live_policy::PlanResolution(accepted_size);
+  Check(!accepted_step.ask && accepted_step.width == 2560 && accepted_step.height == 1440,
+        "keep Unity's actual supported size rather than retry the ideal extent");
+  rounded4k.width = 1920;
+  rounded4k.height = 1080;
+  sizes.UnityScreen(Screen{6, 0, 0, 3840, 2160, "", 1920, 1080}, rounded4k);
+  Check(!sizes.Owns(rounded4k), "a subsequent user or game resize is not ours");
   probe::UnityScale urp;
   Check(urp.Update(frame, .58f, true, 0.f, false, true) == 0.f,
         "no camera reduction when only final color can be relayed");

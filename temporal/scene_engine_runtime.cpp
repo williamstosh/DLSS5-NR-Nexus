@@ -63,11 +63,20 @@ struct Control {
   // The active source may now be the size we asked for. It is still
   // owned by this request, not an independent game override.
   bool AtAskedSize() const noexcept {
-    return resolution.asks && frame.width == resolution.askedWidth && frame.height == resolution.askedHeight;
+    return resolution.asks && ((frame.width == resolution.askedWidth && frame.height == resolution.askedHeight)
+        || (frame.engine == Id::UNITY && source.Current(frame)));
   }
 
   policy::ResolutionStep SourceStep(float scale) noexcept {
     auto& in = resolution;
+    const bool same_request = in.scale == scale && in.windowWidth == frame.output_width && in.windowHeight == frame.output_height;
+    const uint32_t observed[]{source.applied.width, source.applied.height};
+    if (frame.engine == Id::UNITY && same_request && source.Current(frame)) {
+      // PlanResolution accepts an actual supported extent instead of asking
+      // for the mode's ideal integer dimensions again.
+      in.listed = observed;
+      in.listedCount = 1;
+    }
     in.windowWidth = frame.output_width;
     in.windowHeight = frame.output_height;
     in.gameWidth = frame.width;
@@ -129,7 +138,7 @@ struct Control {
     if (frame.engine == Id::UNITY) {
       unity::SetSceneDone(nullptr);
       unity::WantVectors(false);
-      if (frame.independent) source.UnityScreen(unity::Last());
+      if (frame.independent) source.UnityScreen(unity::Last(), frame);
       const bool restore = unity::WantUrp({});
       uint32_t width = 0, height = 0;
       if (UnityRestore(width, height) || event.input.asked) unity::Ask(frame.window, width, height, false);
@@ -162,7 +171,7 @@ struct Control {
     pace.Present(now);
     unity::WantVectors(frame.NeedsUnityVectors());
     const auto last = unity::Last();
-    if (frame.independent) source.UnityScreen(last);
+    if (frame.independent) source.UnityScreen(last, frame);
     state.orthographic = last.lensKnown && last.orthographic;
     state.vertical_focal = last.lensKnown && !last.orthographic && last.fovDegrees >= 5.f && last.fovDegrees <= 170.f
         ? 1.f / std::tan(last.fovDegrees * std::numbers::pi_v<float> / 360.f) : 0.f;
@@ -198,7 +207,10 @@ struct Control {
       }
       event.Asked(want_scene);
     } else {
-      if (!reconcile && !changed && camera_ms && now - camera_ms < (last.vectors && last.lensKnown ? 5000u : 2000u)) return;
+      const bool changed_source = frame.independent && source.accepted_call && !source.current_applied
+          && !source.requested_from.Matches(frame);
+      if (!reconcile && !changed && camera_ms
+          && now - camera_ms < (changed_source ? 250u : last.vectors && last.lensKnown ? 5000u : 2000u)) return;
       if (!unity::AskCamera(frame.window)) return;
     }
     camera_ms = now;

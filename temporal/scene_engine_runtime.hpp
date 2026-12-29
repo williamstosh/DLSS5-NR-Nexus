@@ -58,28 +58,49 @@ struct SourceSize {
       return width && width == frame.width && height == frame.height;
     }
   };
-  Size initial, original, posted, applied;
-  uint32_t calls = 0;
-  bool unity_called = false;
+  Size initial, original, posted, applied, requested_from;
+  uint32_t calls = 0, accepted_call = 0;
+  bool unity_called = false, current_applied = false;
 
   void Posted(const ScreenFrame& frame, uint32_t width, uint32_t height, uint32_t before = 0) noexcept {
     if (!initial.width) original = initial = {frame.width, frame.height};
     posted = {width, height};
+    requested_from = {frame.width, frame.height};
     calls = before;
+    accepted_call = 0;
+    current_applied = false;
   }
 
   void Observe(const ScreenFrame& frame) noexcept {
-    if (posted.Matches(frame)) applied = posted;
+    if (posted.Matches(frame)) {
+      applied = posted;
+      current_applied = true;
+    }
+  }
+
+  bool Current(const ScreenFrame& frame) const noexcept {
+    return current_applied && applied.Matches(frame);
   }
 
   // Screen.width may differ from the swap chain in borderless mode.
-  // The next successful call's beforeWidth would be our own lower size.
-  void UnityScreen(const auto& result) noexcept {
-    if (unity_called || !posted.width || result.calls == calls || *result.why
-        || result.width != posted.width || result.height != posted.height) return;
-    unity_called = true;
-    if (result.beforeWidth > 0 && result.beforeHeight > 0) {
-      original = {static_cast<uint32_t>(result.beforeWidth), static_cast<uint32_t>(result.beforeHeight)};
+  // Keep the original size and attribute the first actual source extent
+  // confirmed after the same successful Unity request, including rounding.
+  void UnityScreen(const auto& result, const ScreenFrame& frame) noexcept {
+    if (!posted.width) return;
+    if (!accepted_call && result.calls != calls && !*result.why
+        && result.width == posted.width && result.height == posted.height) {
+      accepted_call = result.calls;
+      if (!unity_called && result.beforeWidth > 0 && result.beforeHeight > 0) {
+        original = {static_cast<uint32_t>(result.beforeWidth), static_cast<uint32_t>(result.beforeHeight)};
+      }
+      unity_called = true;
+    }
+    if (current_applied || !accepted_call || result.calls != accepted_call
+        || result.screenWidth <= 0 || result.screenHeight <= 0) return;
+    const Size observed{static_cast<uint32_t>(result.screenWidth), static_cast<uint32_t>(result.screenHeight)};
+    if (observed.Matches(frame) && !requested_from.Matches(frame)) {
+      applied = observed;
+      current_applied = true;
     }
   }
 

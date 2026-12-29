@@ -106,6 +106,7 @@ struct Outcome
     int mode = -1;                     // UnityEngine.FullScreenMode it was asked with (0 exclusive, 1 borderless,
                                        // 2 maximised window, 3 window); -1 unknown
     int beforeWidth = -1, beforeHeight = -1;   // Screen.width and Screen.height before the call
+    int screenWidth = -1, screenHeight = -1;   // current Screen extent on this main-thread pass
     const char* why = "";              // "" when the last ask reached SetResolution (or asked for none); else a code
     bool event = false;                // the scene event is on a camera after the last ask
     bool scriptable = false;           // GraphicsSettings.currentRenderPipeline returned an asset

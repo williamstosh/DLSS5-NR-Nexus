@@ -875,6 +875,13 @@ void ApplyDisplay(const Api& api, const Images& images, uint32_t width, uint32_t
         out.urp.why = ConfigureUrp(api, images, asset, screen, target, gLease, previous, out);
     }
     out.urp.owned = gLease.handle != 0;
+    // The requested value may be rounded by Unity or the display mode list.
+    // Read its current extent during the existing main-thread camera refresh.
+    out.screenWidth = out.screenHeight = -1;
+    if (screen && (width || target.width) && !out.urp.identified) {
+        GetInt(api, FindMethod(api, screen, "get_width", 0), out.screenWidth);
+        GetInt(api, FindMethod(api, screen, "get_height", 0), out.screenHeight);
+    }
     const bool managed = target.width && (out.urp.identified || *out.urp.why);
     if (managed || *out.urp.why) out.why = out.urp.why;
     else if (width && height) out.why = screen ? SetResolution(api, screen, width, height, out) : "no_unity_screen";
