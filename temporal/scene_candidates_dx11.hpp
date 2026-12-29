@@ -164,8 +164,16 @@ class MotionCandidates {
     return Read(context, *target, channel ? *channel : current, false);
   }
 
-  void Finish(const graph::Discovery& scene, const graph::Candidate* pool, size_t count, uint64_t number) noexcept {
+  void Finish(const graph::Discovery& scene, const graph::Candidate* pool, size_t count, uint64_t number,
+              uint64_t bound = 0, bool direct = false) noexcept {
     if (!enabled) return;
+    // Learning narrows the picker only when the graph independently
+    // prefers the same resource. Keep its comparison candidate until proven.
+    if (bound && !scene.feedback.Rejected(bound, number) && (direct || scene.Preferred(true, number) == bound)) {
+      main = bound;
+      other = (direct ? 0 : scene.Alternative(pool, count, true, main, number));
+      return;
+    }
     std::array<depth_policy::DepthUse, graph::kFrontier> votes;
     size_t used = 0;
     uint64_t best = 0;

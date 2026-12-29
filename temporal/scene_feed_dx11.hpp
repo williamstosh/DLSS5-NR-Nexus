@@ -241,6 +241,9 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
       source.redirected_at = graph.tracker->scene.trace.Size();
       source.scaled_layer = resources.camera_overlay ? resources.camera_layer != nullptr
           : window.unity.layer && source.after_scale.Save(context, pass.outputs[0], resources.outputs[0].Get());
+      if (source.scaled_layer) {
+        source.redirect_layout = discovery::BindingLayout::Of(pass).primary;
+      }
     }
   }
   return replaced;

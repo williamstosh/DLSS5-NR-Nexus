@@ -17,6 +17,7 @@
 #include "scene_unity_dx11.hpp"
 #include "scene_candidates_dx11.hpp"
 #include "scene_family_dx11.hpp"
+#include "scene_rule_dx11.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/creation_policy.h"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
 
@@ -204,6 +205,7 @@ struct DisplayProof {
   ComPtr<ID3D11Texture2D> before_ui;
   bool unity_motion = false;
   uint32_t scale_pass = 0, scene_width = 0, scene_height = 0, camera_event = 0;
+  uint64_t layer_layout = 0;
 
   template <class Fields>
   bool Matches(const Fields& fields) const noexcept {
@@ -313,6 +315,9 @@ class Tracker {
   uint64_t next_depth = 0;
   MotionCandidates velocity;
   uint64_t audited = 0;
+  // Follows the lifetime of scene.feedback's last motion proof. A decoder
+  // reusing a known convention did not independently verify the SRV slot.
+  uint64_t measured_motion_key = 0;
 
   DepthSource& SelectedDepth() noexcept {
     return probe_depth && proof.independent_depth == probe_depth->Selected() ? *probe_depth : depth_source;
@@ -375,6 +380,7 @@ class Tracker {
     writes_[current_].table.fill({});
     order_ = peer_order_ = 0;
     accepted = finished = false;
+    selected_rules_ = UINT32_MAX;
     stretch_ = Stretch::NONE;
     proof = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -453,7 +459,7 @@ class Tracker {
     std::array<policy::EffectWrite, graph::kWrites> writes{};
     std::array<uint32_t, graph::kReads> indices{};
     bool whole[graph::kWrites]{};
-    uint32_t count = 0;
+    uint32_t count = 0, vector = graph::kReads;
     const bool missing = pass->other_views && (!reader || !reader->auxiliary || reader->missing_image);
     const bool unknown_shader = !pass->shader.reflected && (!reader || pass->input_count);
     bool clipped = missing || unknown_shader;
@@ -513,6 +519,9 @@ class Tracker {
         break;
       }
       indices[count] = i;
+      if (vectors) {
+        vector = count;
+      }
       reads[count++] = {.id = input.id, .width = input.width, .height = input.height, .format = input.format,
                         .vectors = vectors, .drawn = written && current->order != 0,
                         .drawnBefore = !written && previous && previous->id == input.id && previous->order != 0,
@@ -574,7 +583,21 @@ class Tracker {
 #endif
     const size_t at = scene.trace.Size();
     scene.trace.Record(step);
-    if (motion && !multiple && !step.other && !step.clipped && !preserves && step.temporal && step.pipeline) {
+    const bool tracked = motion && !step.other && !step.clipped && step.temporal && step.pipeline;
+    const bool identify = tracked && !multiple && !preserves;
+    const bool remember = tracked && at < scene.trace.Size();
+    uint64_t signature = 0;
+    BindingLayout layout;
+    if (identify || remember) {
+      // Describe hashes relative scale. Feedback also needs exact extents,
+      // including the TAAU grid. Keep those out of the persistent layout.
+      signature = graph::Mix(step.shape, step.preserves);
+      layout = BindingLayout::Visit(*pass, identify, [&](const Surface& surface, uint64_t binding) {
+        signature = graph::Mix(signature, (uint64_t(surface.width) << 32) | surface.height);
+        signature = graph::Mix(signature, binding);
+      });
+    }
+    if (identify) {
       const auto& picture = pass->inputs[temporal_vectors ? role.color : role.motion];
       const auto* z = depth ? &pass->inputs[role.depth] : nullptr;
       // Discovery votes for the displayed pipeline and motion independently
@@ -586,14 +609,85 @@ class Tracker {
                           && scene.Accepts(step, depth->id, motion->Key());
       const bool traced = paired || (scene.Layout() == step.shape && scene.last.pipeline == step.pipeline
                                      && scene.last.outputs.Feeds(step) && scene.MotionFits(motion->Key()));
-      auto verdict = pass->compute
-          ? policy::JudgeComputeEffect(reads.data(), count, writes.data(), pass->output_count, picture.width, picture.height)
-          : policy::JudgePixelEffect(reads.data(), count, writes.data(), pass->output_count, picture.width, picture.height,
-                                     traced);
       // MFG Unlocker v1.8.2 GameEffectDraw / ApplyEffect (MIT, Michael Robles).
       // A direct screen draw can read more than one current picture and
       // write its own history next to the screen. Use the traced screen slot.
       const auto slot = (traced && scene.last.displayedSlot < pass->output_count ? scene.last.displayedSlot : 0u);
+      const auto& out = pass->outputs[slot];
+      TemporalBindings* bindings = nullptr;
+      uint32_t hinted_picture = count, history = count;
+      const auto feedback = [&](uint32_t i) {
+        const auto& value = reads[i];
+        return value.drawnBefore && value.width == out.width && value.height == out.height
+            && policy::PictureFormat(value.format) && scene.last.outputs.Has(value.id);
+      };
+      if (layout.primary) {
+        // Different temporal stages can alternate in the same frame.
+        // Cache only structural keys. Never evict the pending display proof.
+        for (auto& entry : bindings_) {
+          if (entry.picture.primary == layout.primary || !entry.picture.primary) {
+            bindings = &entry;
+            break;
+          }
+        }
+        if (!bindings) {
+          if (next_binding_ == selected_rules_) {
+            next_binding_ = (next_binding_ + 1) % TemporalFrame::CAPACITY;
+          }
+          bindings = &bindings_[next_binding_];
+          *bindings = {};
+          next_binding_ = (next_binding_ + 1) % TemporalFrame::CAPACITY;
+        }
+      }
+      if (bindings) {
+        using enum database::Field;
+        bindings->picture.Read(layout, "dx11.temporal", PASS, out.format, "picture");
+        if (bindings->history.primary != layout.primary) {
+          bindings->history.Read(layout, "dx11.temporal", HISTORY, out.format, "feedback");
+        }
+        if (velocity.enabled) {
+          bindings->motion.Read(layout, "dx11.temporal", MOTION, pass->inputs[role.motion].format, "velocity");
+        }
+        if (z && depth_source.enabled) {
+          bindings->depth.Read(layout, "dx11.temporal", DEPTH, z->format, "depth");
+        }
+        const auto input = [&](uint32_t i) -> const Surface& { return pass->inputs[indices[i]]; };
+        if (bindings->picture.output == out.slot) {
+          hinted_picture = bindings->picture.Index(count, input);
+        }
+        const auto prior = bindings->history.Index(count, input);
+        if (prior < count && bindings->history.key.format == uint32_t(input(prior).format) && feedback(prior)) {
+          history = prior;
+        }
+      }
+      if (history == count) {
+        for (uint32_t i = 0; i < count; ++i) {
+          if (!feedback(i)) continue;
+          history = i;
+          break;
+        }
+      }
+      const auto judge = [&](const policy::EffectRead* inputs, uint32_t size) {
+        return pass->compute
+            ? policy::JudgeComputeEffect(inputs, size, writes.data(), pass->output_count, picture.width, picture.height)
+            : policy::JudgePixelEffect(inputs, size, writes.data(), pass->output_count, picture.width, picture.height, traced);
+      };
+      policy::EffectVerdict verdict;
+      // A confirmed single-output binding replaces the picture search.
+      // MRT masks, direct screen draws and paired motion still need the
+      // complete judge. A dead slot resumes ordinary discovery immediately.
+      if (bindings && traced && pass->output_count == 1 && !temporal_vectors && hinted_picture < count
+          && bindings->picture.state == database::State::CONFIRMED && vector < count && history < count
+          && reads[hinted_picture].drawn && !reads[hinted_picture].vectors) {
+        const std::array bound{reads[hinted_picture], reads[history], reads[vector]};
+        verdict = judge(bound.data(), static_cast<uint32_t>(bound.size()));
+        if (verdict.effect == policy::GameEffect::eTemporalAa) {
+          verdict.picture = static_cast<int>(hinted_picture);
+        }
+      }
+      if (verdict.effect != policy::GameEffect::eTemporalAa) {
+        verdict = judge(reads.data(), count);
+      }
       bool screen = false;
       if (!pass->compute && traced && policy::AsksDirect(verdict.effect, pass->output_count)) {
         const auto direct = policy::JudgeDirectEffect(reads.data(), count, writes.data(), pass->output_count,
@@ -621,15 +715,9 @@ class Tracker {
         role.height = region ? depth->height : picture.height;
         role.part = role.width != picture.width || role.height != picture.height;
         role.cut = region && depth->cut;
-        const auto& out = pass->outputs[slot];
-        for (uint32_t i = 0; i < count; ++i) {
-          const auto& value = reads[i];
-          if (value.drawnBefore && value.width == out.width && value.height == out.height
-              && policy::PictureFormat(value.format) && scene.last.outputs.Has(value.id)) {
-            role.history = indices[i];
-            role.traced_history = true;
-            break;
-          }
+        if (history < count) {
+          role.history = indices[history];
+          role.traced_history = true;
         }
         const bool scaled = temporal_vectors && !role.part && out.width < frame.width && out.height < frame.height;
         const bool partial = frame.family == MotionFamily::eCreation && !pass->compute && pass->output_count == 2
@@ -684,12 +772,25 @@ class Tracker {
             } else {
               role.reversed = depth->direction;
             }
+            if (bindings) {
+              selected_rules_ = static_cast<uint32_t>(bindings - bindings_.data());
+              bindings->picture.Select(pass->inputs[role.color].slot, out.slot);
+              const auto& prior = pass->inputs[role.history];
+              bindings->history.Read(layout, "dx11.temporal", database::Field::HISTORY, prior.format, "feedback");
+              bindings->history.Select(prior.slot);
+              if (velocity.enabled) {
+                bindings->motion.Select(pass->inputs[role.motion].slot);
+              }
+              if (paired && depth_source.enabled) {
+                bindings->depth.Select(z->slot);
+              }
+            }
           }
         }
       }
     }
-    if (step.temporal && !step.other && !step.clipped && step.pipeline && motion && at < scene.trace.Size()) {
-      Remember(*pass, step, at, reads.data(), count, !multiple && depth ? depth->id : 0, motion->Key());
+    if (remember) {
+      Remember(*pass, step, at, signature, reads.data(), count, !multiple && depth ? depth->id : 0, motion->Key());
     }
     for (uint32_t i = 0; i < pass->output_count; ++i) {
       const auto& out = pass->outputs[i];
@@ -758,6 +859,13 @@ class Tracker {
         } else if (unity->request.layer && !unity->turned && color.width == frame.width && color.height == frame.height) {
           proof.before_ui = unity->color.image;
         }
+        if (proof.before_ui && (!unity->scaled_layer || unity->redirect_layout)) {
+          // AfterEverything is a camera marker, not a PS. Only its
+          // optional display-sized transfer has an actual shader layout.
+          proof.layer_layout = database::Layout({unity->request.urp, unity->scaled_layer, color.slot,
+                                                 uint32_t(color.format), uint32_t(unity->screen_family),
+                                                 (unity->scaled_layer ? unity->redirect_layout : 0)});
+        }
       }
     }
     // Geometry written directly to a different target is an observed
@@ -787,10 +895,37 @@ class Tracker {
       }
       if (image_path) other_output = other_probe = false;
     }
-    FollowHistories(displayed, pool.data());
-    scene.Finish(displayed, pool.data(), candidates, frame.sequence);
+    if (!FinishHistories(displayed, pool.data())) {
+      scene.Finish(displayed, pool.data(), candidates, frame.sequence);
+    }
     const auto& last = scene.last;
-    velocity.Finish(scene, pool.data(), candidates, frame.sequence);
+    proof.confirmed = accepted && displayed && !last.incomplete && last.temporal == 1
+                      && last.pipeline == proof.shader_generation && last.shape == proof.layout
+                      && last.displayedSlot == slot_ && last.outputs.Has(proof.output_id)
+                      && (!depth_ || last.depth.Winner() == depth_)
+                      && last.motion.Winner() == motion_ && last.passMotion == motion_;
+    uint64_t bound_motion = 0;
+    bool direct_motion = false, direct_depth = false;
+    if (proof.confirmed && selected_rules_ < bindings_.size()) {
+      auto& source = bindings_[selected_rules_];
+      source.picture.Report(database::Evidence::PROVEN);
+      source.history.Report(database::Evidence::PROVEN);
+      if (velocity.enabled) {
+        // Even a real UE velocity attachment can be entirely clear. Its
+        // binding is located; only the image audit can promote that motion.
+        const bool verified = measured_motion_key == motion_ && scene.feedback.Verified(true, frame.sequence) == motion_;
+        source.motion.Report(verified ? database::Evidence::PROVEN : database::Evidence::LOCATED);
+        if (source.motion.state != database::State::UNKNOWN && source.motion.slot == source.motion.observed) {
+          bound_motion = motion_;
+          direct_motion = source.motion.Direct(source.motion.observed);
+        }
+      }
+      if (depth_ && depth_source.enabled) {
+        source.depth.Report(database::Evidence::PROVEN);
+        direct_depth = source.depth.Direct(source.depth.observed);
+      }
+    }
+    velocity.Finish(scene, pool.data(), candidates, frame.sequence, bound_motion, direct_motion);
     if (velocity.main && displayed) {
       proof.frame = frame;
       proof.motion = velocity.main;
@@ -820,7 +955,9 @@ class Tracker {
       // one other linked plane, with its own direction, on this same frame.
       // A camera with a rotating set of DSVs must not compete with itself.
       const auto main = proof.independent_depth ? proof.independent_depth : depth_source.Expected();
-      next_depth = scene.Alternative(pool.data(), candidates, false, main, frame.sequence);
+      if (!direct_depth || main != depth_) {
+        next_depth = scene.Alternative(pool.data(), candidates, false, main, frame.sequence);
+      }
       if (probe_depth) {
         const auto probe = probe_depth->Selected();
         const auto candidate = probe && displayed && (!last.HasLinks(false) || last.Linked(probe)) ? probe : 0;
@@ -838,11 +975,6 @@ class Tracker {
         proof.scene_height = image.active.height;
       }
     }
-    proof.confirmed = accepted && displayed && !last.incomplete && last.temporal == 1
-                      && last.pipeline == proof.shader_generation && last.shape == proof.layout
-                      && last.displayedSlot == slot_ && last.outputs.Has(proof.output_id)
-                      && (!depth_ || last.depth.Winner() == depth_)
-                      && last.motion.Winner() == motion_ && last.passMotion == motion_;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (summary.probes) {
       summary.accepted = accepted;
@@ -865,6 +997,11 @@ class Tracker {
   }
 
  private:
+  struct TemporalBindings {
+    BindingRule picture, history, motion, depth;
+  };
+  std::array<TemporalBindings, TemporalFrame::CAPACITY> bindings_{};
+  uint32_t selected_rules_ = UINT32_MAX, next_binding_ = 0;
   std::array<Writes, 2> writes_{};
   std::array<TemporalFrame, 2> temporal_{};
   graph::Trace filtered_;
@@ -874,7 +1011,7 @@ class Tracker {
   uint32_t slot_ = UINT32_MAX;
   Stretch stretch_ = Stretch::NONE;
 
-  void Remember(const Pass& pass, const graph::Step& step, size_t at, const policy::EffectRead* reads,
+  void Remember(const Pass& pass, const graph::Step& step, size_t at, uint64_t signature, const policy::EffectRead* reads,
                 uint32_t count, uint64_t depth, uint64_t motion) noexcept {
     auto& current = temporal_[current_];
     if (current.count == current.passes.size()) {
@@ -882,15 +1019,6 @@ class Tracker {
       return;
     }
     const uint32_t index = current.count++;
-    // Describe hashes relative scale. Feedback additionally requires the
-    // exact typed bindings and extents, including the render grid of TAAU.
-    auto signature = graph::Mix(step.shape, step.preserves);
-    const auto mix = [&](const Surface& surface) {
-      signature = graph::Mix(signature, (uint64_t(surface.width) << 32) | surface.height);
-      signature = graph::Mix(signature, (uint64_t(surface.slot) << 32) | uint32_t(surface.format));
-    };
-    for (uint32_t i = 0; i < pass.input_count; ++i) mix(pass.inputs[i]);
-    for (uint32_t i = 0; i < pass.output_count; ++i) mix(pass.outputs[i]);
     const auto& out = pass.outputs[pass.graph.temporal ? pass.graph.output : 0];
     auto& item = current.passes[index];
     item = {.step = at, .pipeline = step.pipeline, .signature = signature, .depth = depth, .motion = motion,
@@ -946,11 +1074,11 @@ class Tracker {
 #endif
   }
 
-  void FollowHistories(graph::Id displayed, const graph::Candidate* pool) noexcept {
+  bool FinishHistories(graph::Id displayed, const graph::Candidate* pool) noexcept {
     auto& current = temporal_[current_];
     if (!displayed || scene.trace.Incomplete() || current.overflow) {
       current.count = 0;
-      return;
+      return false;
     }
     const auto& previous = temporal_[current_ ^ 1];
     bool stable = current.count > 1 && current.count == previous.count;
@@ -980,10 +1108,10 @@ class Tracker {
         }
       }
     }
-    if (!stable || owner >= current.count || !current.passes[owner].qualified) return;
+    if (!stable || owner >= current.count || !current.passes[owner].qualified) return false;
     const auto& producer = current.passes[owner];
     for (uint32_t i = 0; i < current.count; ++i) {
-      if (i != owner && current.passes[i].pipeline == producer.pipeline) return;
+      if (i != owner && current.passes[i].pipeline == producer.pipeline) return false;
     }
     // Trace exposes immutable steps. Reclassify only the proven borrowers,
     // retaining their dependencies and all upstream rejection checks.
@@ -1005,11 +1133,13 @@ class Tracker {
     const auto& source = scene.trace.At(producer.step);
     if (result.incomplete || result.temporal != 1 || result.pipeline != producer.pipeline || result.shape != source.shape
         || result.displayedSlot != 0 || result.passMotion != producer.motion || result.depth.Winner() != producer.depth
-        || !result.outputs.Has(source.write[0])) return;
+        || !result.outputs.Has(source.write[0])) return false;
     std::swap(scene.trace, filtered_);
+    scene.Finish(displayed, result);
 #if defined(NR_NEXUS_DEV_CONTROL)
     for (uint32_t i = 0; i < current.count; ++i) summary.temporal_candidates[i].other = i != owner;
 #endif
+    return true;
   }
 
   bool Sized(const Surface& target) const noexcept {

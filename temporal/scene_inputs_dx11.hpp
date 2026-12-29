@@ -53,6 +53,7 @@ struct Shader {
   uintptr_t generation = 0;
   uint32_t globals_registers = 0, view_registers = 0;
   uint8_t taa_srvs = 0;
+  uint32_t taa_fnv32 = 0;
 };
 
 struct Frame {
@@ -212,8 +213,19 @@ inline void TagShader(ID3D11DeviceChild* native, const void* code, size_t size, 
   }
   // D3D11 has no bytecode getter. Retain declarations and the identity
   // needed by the UE4 matcher if discovery starts after shader creation.
-  if (scene_feed::Enabled() || (compute && shader.taa_srvs == 6 && shader.buffers == 3u)) {
+  const bool taa = compute && shader.taa_srvs && shader.buffers == 3u;
+  if (scene_feed::Enabled() || taa) {
     shader.crc32 = utils::hash::ComputeCRC32(static_cast<const uint8_t*>(code), size);
+  }
+  if (taa) {
+    // StrayDLSS and VisageDLSS identify these CS bytecodes by FNV-1a.
+    // Compute it once, only for the two supported declaration layouts.
+    const auto* bytecode = static_cast<const uint8_t*>(code);
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < size; ++i) {
+      hash = (hash ^ bytecode[i]) * 16777619u;
+    }
+    shader.taa_fnv32 = hash;
   }
   native->SetPrivateData(SHADER_KEY, sizeof(shader), &shader);
 }

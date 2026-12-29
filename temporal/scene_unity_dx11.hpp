@@ -9,6 +9,7 @@
 #include <memory>
 
 #include "scene_depth_dx11.hpp"
+#include "scene_rule_dx11.hpp"
 #include "../sr/scene_unity_ui_dx11.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
 
@@ -212,10 +213,42 @@ struct UnitySceneSource {
   bool scaled_layer = false;
   uintptr_t redirected = 0;
   size_t redirected_at = 0;
+  uint64_t redirect_layout = 0;
   std::shared_ptr<MotionAudit> audit;
   size_t at = 0;
   uintptr_t output = 0;
   bool seen = false, saved = false, paired = false, visible = false, turned = false;
+  BindingRule scale_binding;
+  // Only a unique slot and format at this camera marker are reusable.
+  // A saved copy alone does not prove that its vectors describe this camera.
+  mutable std::array<BindingRule, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> motion_bindings{};
+  uint32_t motion_formats = 0;
+  mutable uint32_t motion_index = 0;
+  uint64_t motion_layout = 0;
+  mutable bool motion_proven = false;
+
+  uint32_t MotionFormat(DXGI_FORMAT format) const noexcept {
+    uint32_t i = 0;
+    while (i < motion_formats && motion_bindings[i].key.format != uint32_t(format)) ++i;
+    return i;
+  }
+
+  void ReportMotion() const noexcept {
+    auto& rule = motion_bindings[motion_index];
+    rule.Report(motion_proven ? database::Evidence::PROVEN : database::Evidence::LOCATED);
+    if (rule.state > motion_bindings.front().state) {
+      std::swap(rule, motion_bindings.front());
+      motion_index = 0;
+    }
+  }
+
+  void ProveMotion() const noexcept {
+    if (!paired || !motion_layout) return;
+    motion_proven = true;
+    if (visible) {
+      ReportMotion();
+    }
+  }
 
   void ReleaseTargets() noexcept {
     last = {};
@@ -232,6 +265,8 @@ struct UnitySceneSource {
     path.screen = screen;
     scale_depth = 0;
     scale_pass = camera_event = 0;
+    motion_layout = 0;
+    motion_proven = false;
     ReleaseTargets();
     sized_count = sized_binds = 0;
     screen_output = 0;
@@ -250,6 +285,7 @@ struct UnitySceneSource {
     }
     request = next;
     output = redirected = 0;
+    redirect_layout = 0;
     seen = saved = paired = visible = turned = scaled_layer = false;
     if (!request.scene_sr || !request.layer) after_scale = {};
     if (!next.motion) {
@@ -283,25 +319,88 @@ struct UnitySceneSource {
     seen = true;
     at = position;
     output = target.id;
-    std::array<policy::DepthUse, ::scene_feed::graph::kFrontier> uses;
-    uint32_t used = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-      const auto& surface = vectors[i].surface;
-      const auto* use = writes.Find(surface.id);
-      if (!use || !use->draws || !use->rank || use->depth || use->id != surface.id || surface.id == output) continue;
-      uses[used++] = {surface.id, (use->rank << 24) | (std::min)(use->draws, 0x00ffffffu)};
-    }
-    const auto velocity_key = picker.Update(uses.data(), used);
-    if (!request.layer && !request.scene_sr && !velocity_key) return;
-    saved = color.Save(context, target, last.texture.Get());
-    if (!saved || !velocity_key) return;
-    for (uint32_t i = 0; i < count; ++i) {
-      const auto& candidate = vectors[i];
-      if (candidate.surface.id != velocity_key) continue;
-      for (uint32_t j = 0; j < used; ++j) {
-        if (uses[j].key == velocity_key) paired = velocity.Save(context, candidate.surface, candidate.texture.Get());
+    // Include all live RTV roles in the key, never the camera dimensions
+    // or resource identities. The same texture can be replaced each frame.
+    uint64_t layout = 0;
+    if (request.motion && count && database::Ready()) {
+      layout = database::Layout({request.urp, target.slot, uint32_t(target.format), count});
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto& plane = vectors[i].surface;
+        const bool same_size = plane.width == target.width && plane.height == target.height;
+        layout = ::scene_feed::graph::Mix(layout, (uint64_t{plane.slot} << 32) | uint32_t(plane.format));
+        layout = ::scene_feed::graph::Mix(layout, same_size);
       }
-      break;
+      if (layout != motion_bindings.front().primary) {
+        motion_formats = 0;
+        for (uint32_t i = 0; i < count && motion_formats < motion_bindings.size(); ++i) {
+          const auto format = vectors[i].surface.format;
+          if (MotionFormat(format) < motion_formats) continue;
+          auto& rule = motion_bindings[motion_formats++];
+          rule = {};
+          rule.Read({layout}, "dx11.unity.camera", database::Field::MOTION, format, "velocity",
+                    D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+          if (rule.state > motion_bindings.front().state) {
+            std::swap(rule, motion_bindings.front());
+          }
+        }
+      }
+    }
+    const auto unique = [&](uint32_t slot, uint32_t format) {
+      uint32_t found = count;
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto& candidate = vectors[i].surface;
+        if (candidate.slot != slot || uint32_t(candidate.format) != format) continue;
+        if (found != count) return count;
+        found = i;
+      }
+      return found;
+    };
+    const auto live = [&](const Surface& surface) {
+      const auto* use = writes.Find(surface.id);
+      if (!use || !use->draws || !use->rank || use->depth || use->id != surface.id || surface.id == output) return 0u;
+      return (use->rank << 24) | (std::min)(use->draws, 0x00ffffffu);
+    };
+    const auto& motion_binding = motion_bindings.front();
+    const auto hint = (layout && motion_binding.slot != UINT32_MAX
+                           ? unique(motion_binding.slot, motion_binding.key.format) : count);
+    uint32_t velocity_index = count;
+    if (hint < count && live(vectors[hint].surface)) {
+      velocity_index = hint;
+    }
+    // A learning hint selects the first image to audit. A rejected or
+    // missing binding falls back to the same frame's complete picker.
+    if (velocity_index == count) {
+      std::array<policy::DepthUse, ::scene_feed::graph::kFrontier> uses;
+      std::array<uint32_t, ::scene_feed::graph::kFrontier> indices;
+      uint32_t used = 0;
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto& surface = vectors[i].surface;
+        const auto score = live(surface);
+        if (!score) continue;
+        indices[used] = i;
+        uses[used++] = {surface.id, score};
+      }
+      const auto velocity_key = picker.Update(uses.data(), used);
+      for (uint32_t i = 0; i < used; ++i) {
+        if (uses[i].key == velocity_key) {
+          velocity_index = indices[i];
+          break;
+        }
+      }
+    }
+    if (!request.layer && !request.scene_sr && velocity_index == count) return;
+    saved = color.Save(context, target, last.texture.Get());
+    if (!saved || velocity_index == count) return;
+    const auto& candidate = vectors[velocity_index];
+    paired = velocity.Save(context, candidate.surface, candidate.texture.Get());
+    const auto& plane = candidate.surface;
+    if (paired && layout && (velocity_index == hint || unique(plane.slot, plane.format) == velocity_index)) {
+      // One frame can miss a write without changing the camera layout.
+      // Keep the preferred format intact while a different one is live.
+      motion_index = MotionFormat(plane.format);
+      if (motion_index == motion_formats) return;
+      motion_bindings[motion_index].Select(plane.slot);
+      motion_layout = database::Layout({layout, plane.slot, uint32_t(plane.format)});
     }
   }
 
@@ -496,21 +595,42 @@ struct UnitySceneSource {
     uint32_t picture = UINT32_MAX, native_reads = 0;
     uintptr_t native_source = 0;
     bool ambiguous = false;
-    for (uint32_t i = 0; i < pass.input_count; ++i) {
+    const auto inspect = [&](uint32_t i) {
       const auto& input = pass.inputs[i];
-      if (input.kind != Kind::COLOR || input.mip || !input.id || !resources.inputs[i]) continue;
+      if (input.kind != Kind::COLOR || input.mip || !input.id || !resources.inputs[i]) return;
       if (trace && input.width == target.width && input.height == target.height) {
         ++native_reads;
         native_source = input.id;
       }
-      if (!scaled || input.width != region.width || input.height != region.height) continue;
+      if (!scaled || input.width != region.width || input.height != region.height) return;
       const auto* use = writes.Find(input.id);
-      if (!use || use->id != input.id || !use->order) continue;
+      if (!use || use->id != input.id || !use->order) return;
       D3D11_TEXTURE2D_DESC desc{};
       resources.inputs[i]->GetDesc(&desc);
-      if (!(desc.BindFlags & D3D11_BIND_RENDER_TARGET)) continue;
-      if (picture != UINT32_MAX) ambiguous = true;
+      if (!(desc.BindFlags & D3D11_BIND_RENDER_TARGET)) return;
+      if (picture != UINT32_MAX) {
+        ambiguous = true;
+      }
       picture = i;
+    };
+    uint32_t hint = pass.input_count;
+    if (scaled) {
+      const auto layout = BindingLayout::Of(pass);
+      scale_binding.Read(layout, "dx11.unity.scale", database::Field::PASS, target.format, "picture");
+      if (scale_binding.output == target.slot) {
+        hint = scale_binding.Index(pass.input_count, [&](uint32_t i) -> const Surface& { return pass.inputs[i]; });
+        if (hint < pass.input_count) {
+          inspect(hint);
+        }
+      }
+    }
+    // A URP transfer still has to establish its native-sized dependency.
+    if (trace || picture == UINT32_MAX || scale_binding.state != database::State::CONFIRMED) {
+      for (uint32_t i = 0; i < pass.input_count; ++i) {
+        if (i != hint) {
+          inspect(i);
+        }
+      }
     }
     if ((!trace && picture == UINT32_MAX) || !PlainScaleTarget(context, target.width, target.height, request.urp)) return;
     if (trace) path.Write(target.id, native_reads == 1 && picture == UINT32_MAX ? native_source : 0);
@@ -533,6 +653,7 @@ struct UnitySceneSource {
     ReleaseTargets();
     output = target.id;
     scale_pass = pass.index;
+    scale_binding.Select(input.slot, target.slot);
     auto& role = pass.graph;
     role = {};
     role.color = role.stretch_input = picture;
@@ -568,6 +689,12 @@ struct UnitySceneSource {
     }
     visible = follows.Has(displayed);
     turned = output != displayed;
+    if (visible && scale_pass) {
+      scale_binding.Report(database::Evidence::PROVEN);
+    }
+    if (visible && motion_layout && paired) {
+      ReportMotion();
+    }
   }
 };
 
