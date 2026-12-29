@@ -1073,7 +1073,9 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           states, nullptr, false, {}, video_nr, nullptr, {}, composition, composition_flags);
     };
     ApplyOrderedDx11Reset(stream, native_guides, frame);
-    if (!ReadStandaloneFieldsDx11(&stream, &frame, native_guides, scene, fg_guides || video_nr,
+    // The independent SR reader consumes these same normalized fields even
+    // when NR and FG are disabled.
+    if (!ReadStandaloneFieldsDx11(&stream, &frame, native_guides, scene, fg_guides || video_guides,
                                   force_flow, submit, have, &composition, &composition_flags)
         && !native_only && submit()) {
       ObserveStandaloneGuides(stream);
