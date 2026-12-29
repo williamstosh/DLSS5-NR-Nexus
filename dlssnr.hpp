@@ -46613,10 +46613,11 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
 // close affordance. The embedded ReShade host keeps its own chrome.
 inline void DrawMenuBrand(bool floating, reshade::api::effect_runtime* runtime = nullptr,
                           bool interactive_profiles = false) {
-  // One brand / actual profile association and fixed navigation across pages.
+  // Keep the profile selector at the menu body size, independent of the larger wordmark.
+  const float body_size = ui::BodyFontSize();
   {
     ui::StyleScope brand;
-    brand.FontSize(ui::BaseFontSize() * 1.50f);
+    brand.FontSize(body_size * 1.50f);
     const auto at = ImGui::GetCursorScreenPos();
     const float font = ImGui::GetFontSize();
     const float gap = ImGui::GetStyle().ItemSpacing.x;
@@ -46662,14 +46663,16 @@ inline void DrawMenuBrand(bool floating, reshade::api::effect_runtime* runtime =
     const auto slot = (profile_ui::active >= 0 && profile_ui::active < 6
         ? profile_ui::SlotLabel(profile_ui::active, true) : std::string(ui::Tr("Current game settings")));
     ui::StyleScope slot_style;
-    slot_style.FontSize(ui::BodyFontSize()).Color(ImGuiCol_Text, ui::CurrentTheme().MetricValueColor());
+    slot_style.FontSize(body_size).Color(ImGuiCol_Text, ui::CurrentTheme().MetricValueColor());
     const float slot_width = ImGui::CalcTextSize(slot.c_str()).x;
     const float chip_pad = font * .28f;
     const float spare = header_width - mark - title_width - gap;
     float drag_width=header_width;
     if (interactive_profiles) {
+      // Retain the original touch/handheld navigation height while reducing text size.
+      const float pad_y=ImGui::GetStyle().FramePadding.y+(std::max)(0.f,font-ImGui::GetFontSize())*.5f;
       slot_style.Color(ImGuiCol_FrameBg,theme.PanelCard())
-          .Var(ImGuiStyleVar_FramePadding,ImVec2(chip_pad,ImGui::GetStyle().FramePadding.y));
+          .Var(ImGuiStyleVar_FramePadding,ImVec2(chip_pad,pad_y));
       // Leave a real inner gutter: the native widget truncates fractional
       // widths, and an exact subtract/add can otherwise elide even "Lite".
       const float desired=std::ceil(slot_width+chip_pad*2.f+ImGui::GetFrameHeight()
