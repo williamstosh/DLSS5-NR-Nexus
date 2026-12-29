@@ -298,6 +298,16 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
         $symbol = $reader.Groups[1].Value
         if ($configSymbols.ContainsKey($symbol)) { $configSymbols[$symbol] }
     })
+    # Range-based loaders dereference a table of Setting pointers.
+    foreach ($loader in [regex]::Matches($Config, '\bfor\s*\(const auto\* setting : (\w+)\)\s*\{([^{}]*)\}')) {
+        if ($loader.Groups[2].Value -cnotmatch '\bconfiguration::Get\(nullptr, kConfigSection, setting->key,') { continue }
+        $tableName = $loader.Groups[1].Value
+        $members = [regex]::Match($Config, "\bstd::array\s+$tableName\s*(?:=\s*)?\{([^{}]+)\};").Groups[1].Value
+        $iniKeys += @(foreach ($entry in [regex]::Matches($members, '&(\w+)')) {
+            $symbol = $entry.Groups[1].Value
+            if ($configSymbols.ContainsKey($symbol)) { $configSymbols[$symbol] }
+        })
+    }
     # Hotkeys are read through the actual Settings table, while the old cycle flags are INI-only aliases.
     $bindingLoader = [regex]::Match($Config,
         '(?s)\bfor\s*\(size_t i = 0; i < binding_settings\.size\(\); \+\+i\)\s*\{(?<body>.*?)\r?\n  \}')
