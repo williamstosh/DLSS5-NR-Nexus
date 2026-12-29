@@ -243,6 +243,16 @@ class Cost(unittest.TestCase):
         self.assertEqual(result['owner_elapsed']['p50_ms'], 3)
         self.assertIsNone(result['gpu_copy'])
 
+    def test_screenshot_overlap_marks_the_gap_without_excluding_it(self):
+        data = capture()
+        data['samples'] = [dict(name='static', start=65, end=110,
+                                before_evidence=dict(screenshot_begin=30, screenshot_end=56))]
+        periods = cost.analyze(data)['periods']
+        display = periods['capture']['display']['hardware_content']
+        self.assertEqual((display['n'], display['stutters'], display['stutter_ms']), (3, 1, 45))
+        self.assertEqual(display['stutters_by_stage'], {'screenshot': 1, 'static': 1})
+        self.assertIn('window/static-before-screenshot', display['intervals'][0]['events'])
+
     def test_archived_boundaries_require_the_original_lifetime_and_session(self):
         trace = dict(valid=True, pid=7, hwnd=42, session='session', sha256='saved', process_created_filetime=12,
                      qpc_frequency=1000)

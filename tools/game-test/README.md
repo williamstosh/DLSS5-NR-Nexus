@@ -799,7 +799,7 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 | 应用与 Carrier | `source.cadence` 按成功应用提交或 Bridge 保留帧统计。`source.cpu_elapsed` 含等待，普通 DX11 对应 ReShade 开始至完成回调，`owner_elapsed` 对应唯一匹配的原生 DXGI 调用。Carrier 计源采集至 Post，`gpu_copy` 只计有查询回执的拷贝段，含段内审核。 |
 | 送显 | `display.hardware_content` 取连续硬件时间的非重复送显，OS 单独回执或未解决的 Present 会断开样本。有硬件未知帧 U 时 `hardware_base` 留空。`os_content` 单用 OS 时间，`present_to_hardware` 计提交到硬件端点。原时钟、失败项和 NVML 整卡功率见 `performance`。 |
 
-P50 至 P99.9（`p999_ms`）取最近秩，单位毫秒。严格超过 `--stutter-ms`（默认 33.333 毫秒）记一次卡顿。`stutter_ms` 计这些间隔总长，`excess_ms` 仅计超出部分。`intervals` 列出间隔内事件与重叠阶段。`stutters_by_event`、`stutters_by_stage` 对同一间隔内的每类只计一次，重叠分类不相加，时间重合不能确定原因。
+P50 至 P99.9（`p999_ms`）取最近秩，单位毫秒。严格超过 `--stutter-ms`（默认 33.333 毫秒）记一次卡顿。`stutter_ms` 计这些间隔总长，`excess_ms` 仅计超出部分。`intervals` 列出间隔内事件与重叠阶段。采集器已有截图起止时间时，`screenshot` 标记相交的长帧，全程统计保留这些间隔。`stutters_by_event`、`stutters_by_stage` 对同一间隔内的每类只计一次，重叠分类不相加，时间重合不能确定原因。
 
 成对运行可用 `--other-windows`、`--other-observe` 指定第二场输入。`comparison.conditions` 核对上节通用基线，`comparison.scope_checks` 独立核对各窗口的游戏、版本、场景、消费者输入、有效尺寸与实际字段。窗口检查有明确冲突时省略该窗差值。条件未知或基线不同时，`second_minus_first` 仅供并列观察。`matching_readings` 只对照运动读法。
 

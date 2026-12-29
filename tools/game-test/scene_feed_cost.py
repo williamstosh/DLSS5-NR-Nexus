@@ -657,6 +657,15 @@ def analyze(data, threshold=33.333, focus_ms=500, extra=None, perf=None):
     data['consumer_rows'] = consumer_rows(events)
     spans = windows(data, extra, focus_ms)
     markers = [w for w in spans if w['kind'] != 'capture']
+    # A foreground screenshot can overlap several gaps outside the active
+    # measurement. Annotate those intervals without dropping or splitting them.
+    for sample in data.get('samples', []):
+        for side in ('before', 'after'):
+            evidence = sample.get(side + '_evidence') or {}
+            first, last = evidence.get('screenshot_begin'), evidence.get('screenshot_end')
+            if first and last and first < last:
+                markers.append(dict(name=f"{sample['name']}-{side}-screenshot", kind='screenshot',
+                                    start=first, end=last))
 
     def measure(runs):
         return cadence(runs, hz, threshold, timeline, markers)
