@@ -46770,6 +46770,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       const float profile_width=split?profile_min+surplus*.56f:available;
       const float metrics_width=split?available-gap-profile_width:available;
       const auto top = ImGui::GetCursorPos();
+      const auto top_screen = ImGui::GetCursorScreenPos();
       ImGui::BeginGroup();
       preset_ui::DrawEntry(false, false, runtime, split ? profile_width : 0.f, false);
       ImGui::EndGroup();
@@ -46781,7 +46782,18 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       const bool inspect_warnings = ui::DrawOverviewMetrics(snapshot.summary, metrics_width,
           snapshot.warnings, split?top.x+profile_width+gap:top.x, metrics_width, profiles_end);
       ImGui::EndGroup();
-      ImGui::SetCursorPos(ImVec2(top.x, (std::max)(profiles_end, ImGui::GetCursorPosY())));
+      const float combined_end = (std::max)(profiles_end, ImGui::GetCursorPosY());
+      if (split) {
+        // A quiet boundary in the existing gutter. The stacked view needs
+        // only its natural spacing and never a full-width horizontal rule.
+        auto stroke = ui::CurrentTheme().stroke;
+        stroke.w *= .65f;
+        const float x = top_screen.x + profile_width + gap * .5f;
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(x, top_screen.y),
+            ImVec2(x, top_screen.y + combined_end - top.y - ImGui::GetStyle().ItemSpacing.y),
+            ui::ToU32(stroke));
+      }
+      ImGui::SetCursorPos(ImVec2(top.x, combined_end));
       ImGui::Dummy(ImVec2(0.f, 0.f));
       if (inspect_warnings) ui_open_diagnostics=true;
       ui::SectionGap();
