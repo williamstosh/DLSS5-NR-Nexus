@@ -174,7 +174,7 @@
     },
     "source/native/scene_feed/scene_graph.h": {
       "upstream_sha256": "1f5837afeb9896211e075d03a04700c01ed6f30398004d630c4395283853a231",
-      "sha256": "aaced4c85058ba9c23fe2b421f4c305197478c4d1dd64378ca5904d2e0fdb4b9"
+      "sha256": "6df5fec8d0dc7796b669eecd04b37e145d52f86315de15dd801bbacafc3939dc"
     },
     "source/native/scene_feed/shader_threads.h": {
       "upstream_sha256": "62e4429c731335461420804870b4e454cafc17ec3ed347c8f2b833eb8bf8700c",

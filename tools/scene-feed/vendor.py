@@ -169,6 +169,19 @@ def subset(tree):
             return match[1] + relative.encode('ascii') + match[3]
 
         local = INCLUDE.sub(resolve, data) if name.endswith(('.h', '.cpp', '.hlsl', '.hlsli')) else data
+        if name == FEED + 'scene_graph.h':
+            # DX11 has already resolved the displayed image when disambiguating borrowed history.
+            original = b'''        const auto previousSlot = last.displayedSlot;
+        last = trace.Resolve(displayed, pool, count, feedback, frame);'''
+            if local.count(original) != 1:
+                raise ValueError('Review the scene graph result handoff against upstream Discovery::Finish')
+            local = local.replace(original, b'''        Finish(displayed, trace.Resolve(displayed, pool, count, feedback, frame));
+    }
+    // Nexus: commit an already resolved trace before resetting that same trace.
+    void Finish(Id displayed, const Result& resolved) noexcept
+    {
+        const auto previousSlot = last.displayedSlot;
+        last = resolved;''')
         if name == NATIVE + 'scene_feed/d3d12_bindings.h':
             local = binding_layout(local)
         if name == NATIVE + 'game_inputs/game_inputs_abi.h':

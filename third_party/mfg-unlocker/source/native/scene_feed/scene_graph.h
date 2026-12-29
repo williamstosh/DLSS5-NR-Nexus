@@ -506,8 +506,13 @@ public:
     const char* lastWhy = "";
     void Finish(Id displayed, const Candidate* pool, size_t count, uint64_t frame) noexcept
     {
+        Finish(displayed, trace.Resolve(displayed, pool, count, feedback, frame));
+    }
+    // Nexus: commit an already resolved trace before resetting that same trace.
+    void Finish(Id displayed, const Result& resolved) noexcept
+    {
         const auto previousSlot = last.displayedSlot;
-        last = trace.Resolve(displayed, pool, count, feedback, frame);
+        last = resolved;
         lastSteps = trace.Size();
         lastWhy = !displayed ? "no_displayed_image" : trace.Incomplete() ? trace.Why() : last.incomplete ? "unreadable_pass" : "";
         trace.Reset();
