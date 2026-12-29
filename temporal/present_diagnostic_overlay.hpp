@@ -16,6 +16,8 @@ struct PresentDiagnosticOverlay {
   bool (*record)(void*, ID3D12GraphicsCommandList*, ID3D12Resource*,
                  ID3D12CommandQueue*, DXGI_COLOR_SPACE_TYPE, std::shared_ptr<void>&) noexcept = nullptr;
   void (*submitted)(void*, const std::shared_ptr<void>&, ID3D12Fence*, uint64_t) noexcept = nullptr;
+  void (*retired)(std::shared_ptr<void>&) noexcept = nullptr;
+  void (*discarded)(std::shared_ptr<void>&) noexcept = nullptr;
 };
 using CreatePresentDiagnosticOverlay = PresentDiagnosticOverlay (*)(IDXGISwapChain4*) noexcept;
 

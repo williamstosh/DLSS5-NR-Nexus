@@ -106,6 +106,19 @@ class FinalOutputDx12 {
         && slot->binding.CommitSubmitted(fence, value)) PublishFinalDisplay(window_, *slot->preview);
   }
 
+  static void RetireSlot(std::shared_ptr<void>& storage) noexcept {
+    if (auto slot = std::static_pointer_cast<DrawSlot>(storage)) {
+      if (slot->binding.recorded && !slot->binding.RetireCompleted()) return;
+      slot->preview.reset();
+      if (GetRequest().mode == Mode::OFF) storage.reset();
+    }
+  }
+  static void DiscardSlot(std::shared_ptr<void>& storage) noexcept {
+    if (auto slot = std::static_pointer_cast<DrawSlot>(storage)) {
+      slot->binding.DiscardRecording();
+      slot->preview.reset();
+    }
+  }
   static temporal_backend::PresentDiagnosticOverlay Create(IDXGISwapChain4* chain) noexcept {
     try {
       HWND window = nullptr;
@@ -124,7 +137,7 @@ class FinalOutputDx12 {
               .submitted = +[](void* context, const std::shared_ptr<void>& slot, ID3D12Fence* fence, uint64_t value) noexcept {
                 try { static_cast<FinalOutputDx12*>(context)->Submitted(slot, fence, value); }
                 catch (...) {}
-              }};
+              }, .retired = &RetireSlot, .discarded = &DiscardSlot};
     } catch (...) { return {}; }
   }
 
