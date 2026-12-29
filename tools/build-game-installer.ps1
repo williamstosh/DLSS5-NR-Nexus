@@ -40,7 +40,7 @@ if (-not $officialVersion -or "v$officialVersion" -cne $hostTag -or -not $offici
 }
 if ($SourceCommit) {
     if ($revision -cne $SourceCommit) { throw 'Installer source commit differs from package source.' }
-    $changes = @(& git --no-optional-locks -C $root status --porcelain --untracked-files=all -- 'distribution/installer' 'distribution/bridge' 'distribution/vulkan' 'ui/lang' 'docs/images/logo-mark.svg' 'version.h' 'brand.h' 'host/reshade-build.lock.json' 'host/reshade-official.lock.json' 'tools/build-game-installer.ps1' 'tools/export-installer-config.py')
+    $changes = @(& git --no-optional-locks -C $root status --porcelain --untracked-files=all -- 'distribution/installer' 'distribution/bridge' 'distribution/vulkan' 'database/scene-feed.json' 'ui/lang' 'docs/images/logo-mark.svg' 'version.h' 'brand.h' 'host/reshade-build.lock.json' 'host/reshade-official.lock.json' 'tools/build-game-installer.ps1' 'tools/export-installer-config.py')
     if ($LASTEXITCODE -ne 0 -or $changes.Count) { throw 'Freeze installer source and compatibility facts before packaging.' }
 }
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
@@ -154,6 +154,7 @@ try {
     }
     $resources=[ordered]@{
         'NNM.Strings'='distribution/installer/data/NnmStrings.tsv'
+        'NNM.Database'='database/scene-feed.json'
         'NNM.Engine.Bridge/Manage.ps1'='distribution/bridge/Manage.ps1'
         'NNM.Engine.Bridge/Inspect.ps1'='distribution/bridge/Inspect.ps1'
         'NNM.Engine.Vulkan/Manage.ps1'='distribution/vulkan/Manage.ps1'

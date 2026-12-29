@@ -107,6 +107,7 @@ namespace NexusSetup
             WindowChrome.SetWindowChrome(this,new WindowChrome{CaptionHeight=44,ResizeBorderThickness=new Thickness(6),CornerRadius=new CornerRadius(0),GlassFrameThickness=new Thickness(0)});
             Build(); SizeChanged+=(s,e)=>{if(hero!=null){hero.ColumnDefinitions[1].Width=new GridLength(ActualWidth<980?315:375);search.Width=ActualWidth<980?100:180;}};
             Loaded+=async(s,e)=>await Reload();
+            Loaded+=async(s,e)=>await LoadDatabase();
             Loaded+=async(s,e)=>{if(!String.IsNullOrEmpty(NnmSelfUpdate.LastUpdateError))MessageBox.Show(this,NnmSelfUpdate.LastUpdateError,T("Manager update failed"),MessageBoxButton.OK,MessageBoxImage.Warning);await CheckManagerUpdate(false);};
             Closing+=(s,e)=>{if(busy){e.Cancel=true;if(cancel!=null)cancel.Cancel();}else if(cancel!=null)cancel.Cancel();if(inventoryCancel!=null)inventoryCancel.Cancel();if(managerCheckCancel!=null)managerCheckCancel.Cancel();};
             Activated+=async(s,e)=>{if(selected!=null && plan!=null && !busy&&!loadingPlan)await RefreshPlan(false);};
@@ -203,7 +204,11 @@ namespace NexusSetup
             renderer=Combo(new string[0],"ChooseRenderer");renderer.Visibility=Visibility.Collapsed;renderer.SelectionChanged+=async(s,e)=>{var item=renderer.SelectedItem as NnmGameTarget;if(item!=null && item!=target)await ChooseTarget(item);};
             summary.Children.Add(renderer);Col(hero,summary,0);
             card=new Grid();card.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});card.RowDefinitions.Add(new RowDefinition());card.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
-            var opTitle=Label("NR Nexus",22);opTitle.FontWeight=FontWeights.SemiBold;Row(card,opTitle,0);
+            var header=new Grid();header.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});header.ColumnDefinitions.Add(new ColumnDefinition());
+            var opTitle=Label("NR Nexus",22);opTitle.FontWeight=FontWeights.SemiBold;Col(header,opTitle,0);
+            compatibility=Btn("Compatibility","GameCompatibility",ShowCompatibility);
+            compatibility.Content=Label(T("Compatibility"),13);compatibility.HorizontalAlignment=HorizontalAlignment.Right;
+            compatibility.Margin=new Thickness(6,0,0,0);compatibility.IsEnabled=selected!=null;Col(header,compatibility,1);Row(card,header,0);
             components=Stack();components.Margin=new Thickness(0,6,0,4);
             var scroll=new ScrollViewer{Content=components,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};Row(card,scroll,1);
             controls=Stack();progress=new ProgressBar{Height=5,Visibility=Visibility.Collapsed,Foreground=Accent,Margin=new Thickness(0,4,0,2)};
@@ -339,6 +344,7 @@ namespace NexusSetup
         void ShowSelection()
         {
             RefreshManagerUpdateButton();
+            compatibility.IsEnabled=selected!=null;
             if(selected==null){heading.Text=T("Select a game");return;}
             heading.Text=selected.Name;sourceLabel.Text=selected.Store;
             metadata.Text=plan==null?(target==null?T("Choose renderer"):T("Preparing…")):
@@ -487,13 +493,15 @@ namespace NexusSetup
         void ManagerSettings()
         {
             if(busy)return;
-            var dlg=Dialog(T("Settings"),470,400);var p=Stack();p.Margin=new Thickness(18);dlg.Content=p;
+            var dlg=Dialog(T("Settings"),470,400);var p=Stack();p.Margin=new Thickness(18);
+            dlg.Content=new ScrollViewer{Content=p,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
             p.Children.Add(Label("NR Nexus Manager "+Version,14,Muted));
             var checkUpdate=Btn("Check for Manager updates","CheckManagerUpdate",async()=>{dlg.Close();await CheckManagerUpdate(true);});checkUpdate.IsEnabled=!busy&&!managerUpdateChecking;p.Children.Add(checkUpdate);
             p.Children.Add(Label(T("Offline assets")+": "+(offlineAssets??T("Unknown")),14));
             p.Children.Add(Btn("Offline assets","ChooseOfflineAssets",()=>{using(var picker=new System.Windows.Forms.FolderBrowserDialog()){if(picker.ShowDialog()==System.Windows.Forms.DialogResult.OK){offlineAssets=picker.SelectedPath;service=NewService();dlg.Close();var _=RefreshPlan(true);}}}));
             p.Children.Add(Label("RHI manifest · GPL-3.0 · "+(manifest==null?T("Unknown"):manifest.Version),14,Muted));
             p.Children.Add(Btn("Refresh","RefreshManifest",async()=>{manifest=await Task.Run(()=>NnmManifest.Load(stateRoot,true));dlg.Close();if(selected!=null)await Select(selected);}));
+            if(database!=null&&database.Notices!=null)p.Children.Add(Btn("Database licenses","ManagerDatabaseLicenses",()=>ShowDatabaseLicenses(dlg)));
             p.Children.Add(Btn("Close","CloseSettings",()=>dlg.Close()));dlg.ShowDialog();
         }
         void ShowFeedback()
@@ -501,9 +509,10 @@ namespace NexusSetup
             var dlg=Dialog(T("Feedback"),680,500);var grid=new Grid{Margin=new Thickness(18)};grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});grid.RowDefinitions.Add(new RowDefinition());grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});dlg.Content=grid; Row(grid,Label(T("Review and edit the report before sharing. Nothing is uploaded automatically."),13,Muted),0);
             var fields=new Dictionary<string,string>{{"Category","Game compatibility"},{"Game",selected==null?"":selected.Name},{"Manager version",Version},{"Add-on version",plan==null?"":plan.Version},{"Original API",plan==null?"":plan.OriginalApi},{"Effective API",plan==null?"":plan.EffectiveApi},{"Architecture",plan==null?"":plan.Architecture},{"Route",plan==null?"":plan.Route},{"Host",plan==null?"":Value(plan.Raw,"hostSource")},{"Converter",plan==null?"":String.Join(", ",plan.Assets.Where(a=>a.Name.IndexOf("dgVoodoo",StringComparison.OrdinalIgnoreCase)>=0||a.Name.IndexOf("dxvk",StringComparison.OrdinalIgnoreCase)>=0||a.Name.IndexOf("d3d8to9",StringComparison.OrdinalIgnoreCase)>=0).Select(a=>a.Name))},{"Step",lastStep},{"Error",lastError}};
             var preview=new TextBox{Name="FeedbackPreview",Text=NnmFeedback.Preview(fields),AcceptsReturn=true,Background=Surface,Foreground=Text,CaretBrush=Text,BorderBrush=BorderBrushColor,Padding=new Thickness(8),TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
-            Row(grid,preview,1);var bar=Stack(true);
+            Row(grid,preview,1);var bar=new WrapPanel();
             bar.Children.Add(Btn("Copy","CopyFeedback",()=>{preview.Text=NnmFeedback.Redact(preview.Text);Clipboard.SetText(preview.Text);},true));
             bar.Children.Add(Btn("Open issue draft","OpenIssueDraft",()=>{preview.Text=NnmFeedback.Redact(preview.Text);Clipboard.SetText(preview.Text);Process.Start(NnmFeedback.IssueUrl);}));
+            if(selected!=null)bar.Children.Add(Btn("Submit compatibility report","FeedbackCompatibilityReport",()=>EditCompatibilityReport(dlg)));
             bar.Children.Add(Btn("Close","CloseFeedback",()=>dlg.Close()));Row(grid,bar,2);dlg.ShowDialog();
         }
     }
