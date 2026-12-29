@@ -69,6 +69,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           .action = "overview-gauge", .theme = ui::ThemeId::NEON_VIOLET, .language = wide ? 1 : 14,
           .width = wide ? 1280.f : 450.f, .font = 20.f});
     }
+    for (int language = 1; language <= ui::kLanguageCount; ++language) {
+      scenarios.push_back({.id = std::string("overview-window-hint-") + ui::kLanguages[language - 1].code,
+          .action = "overview-window-hint", .theme = ui::ThemeId::NEON_VIOLET,
+          .language = language, .width = 450.f, .font = 20.f});
+    }
     for (const bool middle : {true, false}) {
       scenarios.push_back({.id = middle ? "tab-motion-mid" : "tab-motion-end", .action = "tab-motion",
           .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1280.f, .font = 20.f});
@@ -740,7 +745,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto production_page = [&] {
       using Page = ui::menu_navigation::Page;
       if (scenario.action == "six-page" || scenario.action == "floating-host" || scenario.action == "gamepad-host"
-          || scenario.action == "concept-glass" || scenario.action == "overview-gauge" || scenario.action == "scene-summary"
+          || scenario.action == "concept-glass" || scenario.action == "overview-gauge"
+          || scenario.action == "overview-window-hint" || scenario.action == "scene-summary"
           || scenario.action == "tab-motion") return static_cast<Page>(scenario.page);
       if (scene_overview) return Page::OVERVIEW;
       if (scene_upscale) return Page::UPSCALING;
@@ -2323,6 +2329,79 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         ui::ResetInteractionMotion();
       };
     }
+    if (scenario.action == "overview-window-hint") {
+      namespace pad = ui::controller;
+      const auto old_key = runtime::floating_menu_key.exchange(
+          static_cast<uint32_t>(runtime::kSetFloatingMenuKey.fallback));
+      const auto old_chord = pad::menu_chord.exchange(pad::kDefaultChord);
+      const auto old_icon = pad::icon_style.exchange(1u);
+      const auto old_overlay = runtime::hud_overlay_open.load();
+      const auto old_floating = runtime::floating_menu_open.load();
+      const auto old_monitor = runtime::monitor_requested.load();
+      runtime::hud_overlay_open = true;
+      runtime::floating_menu_open = false;
+      runtime::monitor_requested = false;
+      runtime::menu_host = {};
+      embedded_menu_fixture = true;
+      floating_menu_fixture = false;
+      const auto expected_hint = [&] {
+        const auto binding = runtime::floating_menu_key.load();
+        const auto key = (binding ? runtime::VirtualKeyName(binding) : std::string{});
+        const auto chord = pad::ChordName(pad::menu_chord.load(), pad::icon_style.load());
+        char text[512]{};
+        if (!key.empty() && !chord.empty()) {
+          std::snprintf(text, sizeof(text), ui::Tr("Press %s or %s to open the Nexus window."), key.c_str(), chord.c_str());
+        } else if (!key.empty() || !chord.empty()) {
+          std::snprintf(text, sizeof(text), ui::Tr("Press %s to open the Nexus window."),
+                        (key.empty() ? chord : key).c_str());
+        } else {
+          std::snprintf(text, sizeof(text), "%s", ui::Tr("Set a shortcut in General to open the Nexus window."));
+        }
+        return std::string(text);
+      };
+      const auto check_guidance = [&] {
+        frame(); frame();
+        const auto expected = expected_hint();
+        const auto* body = menu_settings_window();
+        const auto actual = std::ranges::find_if(rendered_text, [&](const auto& item) {
+          return item.window == body && item.text == expected;
+        });
+        check(actual != rendered_text.end(), "embedded Overview shows current localized shortcut guidance");
+        check(actual->rect.Min.x >= body->InnerClipRect.Min.x - 1.f
+                  && actual->rect.Max.x <= body->InnerClipRect.Max.x + 1.f
+                  && actual->rect.Max.y <= find("open_presets").rect.Min.y + 1.f,
+              "the actual wrapped guidance fits before the profiles at narrow width");
+        check(std::ranges::none_of(items, [&](const auto& item) {
+          return item.second.label == expected || item.second.label.ends_with("###open_nexus_window");
+        }), "the guidance is not an interactive control and no direct-open button is created");
+      };
+      check_guidance();
+      if (scenario.language == 1 || scenario.language == ui::kLanguageCount - 1) {
+        runtime::floating_menu_key = ui::hotkey::kCtrl | ui::hotkey::kAlt | VK_F12;
+        pad::menu_chord = pad::kLeftTrigger | pad::kRightTrigger;
+        pad::icon_style = 2u;
+        check_guidance();
+        pad::menu_chord = 0;
+        check_guidance();
+        runtime::floating_menu_key = 0;
+        check_guidance();
+        pad::menu_chord = pad::kDefaultChord;
+        check_guidance();
+        runtime::floating_menu_key = static_cast<uint32_t>(runtime::kSetFloatingMenuKey.fallback);
+        pad::icon_style = 1;
+        check_guidance();
+      }
+      interaction = "embedded production Overview read-only dynamic shortcut guidance; physical game not running";
+      restore_floating_fixture = [&, old_key, old_chord, old_icon, old_overlay, old_floating, old_monitor] {
+        runtime::floating_menu_key = old_key;
+        pad::menu_chord = old_chord;
+        pad::icon_style = old_icon;
+        runtime::hud_overlay_open = old_overlay;
+        runtime::floating_menu_open = old_floating;
+        runtime::monitor_requested = old_monitor;
+        runtime::menu_host = {};
+      };
+    }
     if (scenario.action == "overview-gauge") {
       const auto old_active = profile::active;
       profile::active = 1;
@@ -2407,6 +2486,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         frame(); frame();
       }
       if (wide) {
+        char guidance[512]{};
+        std::snprintf(guidance, sizeof(guidance), ui::Tr("Press %s or %s to open the Nexus window."),
+                      runtime::VirtualKeyName(runtime::floating_menu_key.load()).c_str(),
+                      ui::controller::ChordName(ui::controller::menu_chord.load(), ui::controller::icon_style.load()).c_str());
+        check(!shows_temporal_text(guidance), "the independent floating window does not present its own opening instructions");
         const auto* window = ImGui::FindWindowByName(NR_NEXUS_ADDON_NAME "###nr_nexus_floating");
         const auto background = ui::ToU32(ui::CurrentTheme().PanelBackground());
         check(window && std::ranges::any_of(window->DrawList->VtxBuffer, [&](const auto& vertex) {
@@ -2481,12 +2565,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && !contains(runtime::kSetUnifiedDlssSr), "General owns display and HDR, not SR");
         if (runtime::menu_host.drawn == runtime::MenuHostState::Surface::EMBEDDED) {
           if (std::ranges::none_of(items, [](const auto& entry) {
-                return entry.second.label.ends_with("###open_nexus_window");
+                return entry.second.label.ends_with("###UiFloatingMenuKey");
               })) {
             click(find(ui::text::kHotkeys));
             fit_settings_page();
           }
-          check(find("open_nexus_window").id != 0, "General Hotkeys owns the independent-window action");
+          check(find("UiFloatingMenuKey").id != 0
+                    && std::ranges::none_of(items, [](const auto& entry) {
+                      return entry.second.label.ends_with("###open_nexus_window");
+                    }), "General Hotkeys retains keyboard binding configuration, not a duplicate direct-open action");
         }
       } else {
         check(shows_temporal_text(ui::Tr(ui::text::kAbout)), "Diagnostics owns the version/about section");

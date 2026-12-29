@@ -44314,19 +44314,6 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   hotkey_button(text.Pick("NR Toggle Key", "Toggle NR"), kSetToggleKey, 1);
   hotkey_button("Toggle frame generation", kSetFgToggleKey, 7);
   hotkey_button("Open / close Nexus window", kSetFloatingMenuKey, 8);
-  if (menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load()) {
-    const auto binding = floating_menu_key.load();
-    const auto shortcut = (!binding || HotkeyBindingConflict(binding, 7) ? std::string{} : VirtualKeyName(binding));
-    const auto label = (shortcut.empty() ? std::string(ui::Tr("Open Nexus window"))
-        : std::string(ui::Tr("Open Nexus window")) + " (" + shortcut + ")");
-    if (ui::ActionButton(label.c_str(), "open_nexus_window")) {
-      if (ui::controller::gamepad_mode && ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown)) {
-        ui::controller::state.ConsumeHandoff(XINPUT_GAMEPAD_A);
-        ui::controller::state.PublishHandoff();
-      }
-      SetFloatingMenu(true);
-    }
-  }
   hotkey_button("Show / hide runtime monitor", kSetMonitorKey, 5);
   hotkey_button("Cycle runtime monitor mode", kSetMonitorModeKey, 6,
                 CurrentShortcutTip(text, "Shortcut: %s. Cycle through monitor modes.", kSetMonitorModeKey).c_str());
@@ -46292,6 +46279,23 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           ui::menu_navigation::PagePosition(static_cast<PanelPage>(ui_menu_page))], nullptr, false, true);
     }
     if (ui_menu_page == static_cast<int>(PanelPage::OVERVIEW)) {
+      if (menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load()) {
+        const auto key_binding = floating_menu_key.load();
+        const auto pad_binding = ui::controller::menu_chord.load();
+        const auto key = (key_binding != 0 && !HotkeyBindingConflict(key_binding, 7)
+                              ? VirtualKeyName(key_binding) : std::string{});
+        const auto chord = ui::controller::ChordName(pad_binding, ui::controller::icon_style.load());
+        ui::StyleScope guidance;
+        guidance.FontSize(ui::SmallFontSize()).Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
+        if (!key.empty() && !chord.empty()) {
+          ImGui::TextWrapped(ui::Tr("Press %s or %s to open the Nexus window."), key.c_str(), chord.c_str());
+        } else if (!key.empty() || !chord.empty()) {
+          const auto& shortcut = (key.empty() ? chord : key);
+          ImGui::TextWrapped(ui::Tr("Press %s to open the Nexus window."), shortcut.c_str());
+        } else {
+          ImGui::TextWrapped("%s", ui::Tr("Set a shortcut in General to open the Nexus window."));
+        }
+      }
       const auto binding = monitor_hotkey.load();
       const auto shortcut = (!MonitorKeyConflict(binding) ? VirtualKeyName(binding) : std::string{});
       const float available = ImGui::GetContentRegionAvail().x;
