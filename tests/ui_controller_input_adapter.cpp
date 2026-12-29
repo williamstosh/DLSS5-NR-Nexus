@@ -31,6 +31,17 @@ __declspec(dllexport) void FixtureChordPoll(DWORD slot, uint32_t binding, uint32
   result[3] = edges.pressed;
 }
 
+__declspec(dllexport) void FixtureShortcuts(DWORD slot, const uint32_t* bindings, uint32_t* result) {
+  pad::ShortcutBindings current{};
+  std::copy_n(bindings, current.size(), current.begin());
+  const auto sample = chord_probe.input.ChordSample(pad::xinput::Read(pad::xinput::addon_module, pad::xinput::host_module, slot));
+  const auto edges = chord_probe.input.Update(sample, current);
+  result[0] = edges.action ? static_cast<uint32_t>(*edges.action + 1) : 0;
+  result[1] = edges.chord_buttons;
+  result[2] = edges.pressed;
+  result[3] = edges.used;
+}
+
 __declspec(dllexport) int FixtureDevMode() {
 #ifdef NR_NEXUS_DEV_CONTROL
   return 1;

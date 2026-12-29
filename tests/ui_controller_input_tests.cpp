@@ -26,6 +26,7 @@ using SetPadFn = void (*)(DWORD, WORD, BYTE, BYTE, BOOL);
 using SetKeyFn = void (*)(DWORD, WORD);
 using ChordPollFn = void (*)(DWORD, uint32_t, uint32_t*);
 using ChordResetFn = void (*)();
+using ShortcutPollFn = void (*)(DWORD, const uint32_t*, uint32_t*);
 using ChordValidFn = BOOL (*)(uint32_t);
 int checks = 0;
 void Check(bool pass, const char* what) {
@@ -70,8 +71,9 @@ int main() {
     auto chord_begin = reinterpret_cast<ChordResetFn>(GetProcAddress(addon, "FixtureChordBeginBinding"));
     auto chord_poll = reinterpret_cast<ChordPollFn>(GetProcAddress(addon, "FixtureChordPoll"));
     auto chord_valid = reinterpret_cast<ChordValidFn>(GetProcAddress(addon, "FixtureChordValid"));
+    auto shortcut_poll = reinterpret_cast<ShortcutPollFn>(GetProcAddress(addon, "FixtureShortcuts"));
     Check(state && stateex && key && host && init && read && capture && shutdown && capture_at && begin_transaction && abort_transaction && native_nav && handoff
-              && set_pad && set_key && chord_reset && chord_begin && chord_poll && chord_valid,
+              && set_pad && set_key && chord_reset && chord_begin && chord_poll && chord_valid && shortcut_poll,
           "all production adapter and test caller entry points resolved");
     Check(init(addon, hardware), "mock API substituted only for hardware reader");
     XINPUT_STATE original{}, from_game{}, from_ordinal{}, from_addon{}, from_host{}, other{};
@@ -197,6 +199,52 @@ int main() {
     poll(0,both,XINPUT_GAMEPAD_X,0,255);
     poll(0,both,0,0,0);
     Check(probe[2]==(rt|XINPUT_GAMEPAD_X), "binding records mixed chord through release");
+    // All actions use one physical edge and preserve overlaps between distinct chords.
+    chord_reset();
+    std::array<uint32_t, 8> shortcuts{};
+    const std::array<uint32_t, 8> configured{
+        XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_LEFT_SHOULDER,
+        XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_LEFT_SHOULDER,
+        XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_LEFT_SHOULDER,
+        XINPUT_GAMEPAD_Y | XINPUT_GAMEPAD_LEFT_SHOULDER,
+        XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_RIGHT_SHOULDER,
+        XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_RIGHT_SHOULDER,
+        lt | rt, XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK};
+    const auto multi = [&](uint32_t bits) {
+      set_pad(0, static_cast<WORD>(bits), bits & lt ? 200 : 0, bits & rt ? 200 : 0, TRUE);
+      shortcut_poll(0, shortcuts.data(), probe.data());
+    };
+    shortcuts = configured;
+    multi(0);
+    bool all = true;
+    for (size_t i=0; i<shortcuts.size(); ++i) {
+      multi(shortcuts[i]);
+      all &= probe[0] == i + 1 && probe[1] == shortcuts[i] && probe[2] == 0;
+      multi(shortcuts[i]);
+      all &= probe[0] == 0;
+      multi(0);
+      all &= probe[0] == 0;
+    }
+    Check(all, "eight separate actions fire once including analog triggers and existing menu");
+    shortcuts = {};
+    shortcuts[0] = XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B;
+    shortcuts[1] = shortcuts[0] | XINPUT_GAMEPAD_X;
+    multi(0); multi(shortcuts[0]);
+    Check(probe[0] == 0, "overlapping shorter chord waits for physical disambiguation");
+    multi(shortcuts[1]);
+    Check(probe[0] == 2, "expansion selects longer action instead of duplicate shorter action");
+    multi(shortcuts[0]); multi(0);
+    Check(probe[0] == 0, "release after longer action does not replay shorter");
+    multi(shortcuts[0]); multi(0);
+    Check(probe[0] == 1, "shorter combination alone remains usable");
+    shortcuts[7] = shortcuts[0];
+    shortcuts[1] = 0;
+    multi(0); multi(shortcuts[0]);
+    Check(probe[0] == 8, "externally duplicated combination deterministically fires only menu");
+    shortcuts[7] = 0; multi(shortcuts[0]);
+    Check(probe[0] == 0, "rebind while controls remain held does not execute the new action");
+    multi(0); multi(shortcuts[0]);
+    Check(probe[0] == 1, "fresh press works after rebind");
     // Only held chord inputs are filtered after close; other trigger/axis and
     // controller remain available to the real game call paths.
     set_pad(0,XINPUT_GAMEPAD_A,180,200,TRUE);

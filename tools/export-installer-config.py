@@ -9,7 +9,7 @@ import argparse, ast, json, pathlib, re, subprocess
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FILES = [
  "dlssnr.hpp","preset_fields.hpp","preset_runtime.hpp","profile_templates.hpp",
- "ui/independent_fg_panel.hpp","ui/hotkey_chord.hpp","ui/controller.hpp","fg_route_config.hpp",
+ "ui/independent_fg_panel.hpp","ui/hotkey_chord.hpp","ui/controller.hpp","ui/controller_buttons.hpp","fg_route_config.hpp",
  "hdr/config.hpp","sr/video.hpp","sr/policy.hpp","sr/render_size.hpp","bridge/fullscreen_mode.hpp","profile_store.hpp",
  "adaptive_resolution.hpp","foveated_nr_dx12.hpp","temporal/ffx_pacing_settings.hpp",
  "pipeline_preset.hpp","version.h","fg_input.hpp","look_stage.hpp","look_accumulation.hpp","look_accumulation_config.hpp","present_sdr_restore_policy.hpp","present_restore_scope.hpp","temporal/vfg_configuration.hpp","temporal/frayxel_configuration.hpp","temporal_backend_api.hpp","temporal_xefg_pacing_api.hpp","temporal/ffx_pacing_types.hpp","ui/i18n.hpp","ui/theme.hpp","present_hdr_pedestal_policy.hpp","nnm_pipeline_request.hpp",
@@ -266,7 +266,7 @@ def export(ref,version):
                               "LEFT_THUMB","RIGHT_THUMB","LEFT_SHOULDER","RIGHT_SHOULDER"),
                              (1 << n for n in range(10))))
         bit_names.update(A=0x1000,B=0x2000,X=0x4000,Y=0x8000)
-        controller = texts["ui/controller.hpp"]
+        controller = texts.get("ui/controller_buttons.hpp") or texts["ui/controller.hpp"]
         bit_names = {"XINPUT_GAMEPAD_" + name: value for name,value in bit_names.items()}
         # Nexus stores analog trigger chord bits above XInput's digital WORD.
         # Read their actual production values; older refs have no such bits.

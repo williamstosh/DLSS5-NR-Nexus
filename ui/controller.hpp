@@ -26,26 +26,25 @@
 #include <vector>
 
 #include "controller_focus.hpp"
+#include "controller_buttons.hpp"
 #include "../detour_guard.hpp"
 
 namespace renodx::addons::dlss5::ui::controller {
 
-// XInput exposes analog triggers separately from the 16-bit digital buttons.
-inline constexpr uint32_t kLeftTrigger = 0x10000u;
-inline constexpr uint32_t kRightTrigger = 0x20000u;
-inline constexpr uint32_t kButtons = XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN
-    | XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT | XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK
-    | XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_LEFT_SHOULDER
-    | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y
-    | kLeftTrigger | kRightTrigger;
-inline constexpr uint32_t kDefaultChord = 0x30u;
-static_assert(kDefaultChord == (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK));
 inline std::atomic_uint32_t menu_chord{kDefaultChord};
-inline std::atomic_uint32_t icon_style{0};
-
-constexpr bool ValidChord(uint32_t buttons) {
-  return buttons == 0 || ((buttons & ~kButtons) == 0 && std::popcount(buttons) >= 2);
+inline std::array<std::atomic_uint32_t, kMenuShortcut> feature_chords{};
+inline std::atomic_bool recent_gamepad{false};
+inline ShortcutBindings ReadShortcutBindings() {
+  ShortcutBindings result{};
+  for (size_t i = 0; i < feature_chords.size(); ++i) result[i] = feature_chords[i].load(std::memory_order_relaxed);
+  result[kMenuShortcut] = menu_chord.load(std::memory_order_relaxed);
+  return result;
 }
+inline bool IsShortcutSetting(const std::atomic_uint32_t* setting) {
+  return setting == &menu_chord || std::ranges::any_of(feature_chords,
+      [&](const auto& chord) { return setting == &chord; });
+}
+inline std::atomic_uint32_t icon_style{0};
 
 struct Sample {
   bool connected = false;
@@ -76,12 +75,14 @@ struct Edges {
   uint32_t pressed = 0;
   bool toggle = false;
   bool used = false;
+  std::optional<size_t> action;
+  uint32_t chord_buttons = 0;
 };
 
 struct InputState {
   Sample last;
-  uint32_t chord = kDefaultChord;
-  bool chord_held = true;
+  ShortcutBindings bindings{};
+  std::optional<size_t> pending;
 
   Sample ChordSample(Sample sample) const {
     const auto held = (last.connected && sample.connected && sample.index == last.index ? last.buttons : 0u);
@@ -98,21 +99,56 @@ struct InputState {
     return sample;
   }
 
-  Edges Update(const Sample& sample, uint32_t binding) {
+  Edges Update(const Sample& sample, const ShortcutBindings& current) {
     const bool same_device = last.connected && sample.connected && sample.index == last.index;
-    const bool matching = sample.connected && binding != 0 && (sample.buttons & binding) == binding;
+    const auto matching = [](uint32_t buttons, uint32_t binding) {
+      return binding != 0 && ValidChord(binding) && (buttons & binding) == binding;
+    };
     Edges result{
         .pressed = (same_device ? sample.buttons & ~last.buttons : 0u),
-        .toggle = same_device && binding == chord && matching && !chord_held,
         .used = same_device && ((sample.buttons & ~last.buttons) != 0
             || std::abs(sample.lx - last.lx) > .15f || std::abs(sample.ly - last.ly) > .15f
             || std::abs(sample.rx - last.rx) > .15f || std::abs(sample.ry - last.ry) > .15f
             || std::abs(sample.lt - last.lt) > .15f || std::abs(sample.rt - last.rt) > .15f)};
-    if (matching) result.pressed &= ~binding;
-    chord_held = matching;
-    chord = binding;
+    if (!same_device || current != bindings) pending.reset();
+    std::optional<size_t> best;
+    for (size_t i = 0; i < current.size(); ++i) {
+      const auto chord = current[i];
+      if (!sample.connected || !matching(sample.buttons, chord)) continue;
+      result.pressed &= ~chord;
+      if (!same_device || chord != bindings[i] || matching(last.buttons, chord)) continue;
+      const auto rank = std::popcount(chord);
+      if (!best || rank > std::popcount(current[*best])
+          || (rank == std::popcount(current[*best]) && i == kMenuShortcut)) best = i;
+    }
+    if (best) {
+      const auto chord = current[*best];
+      // Overlapping bindings are legal. A strict subset waits only until
+      // release or completion of a configured longer chord.
+      const bool longer = std::ranges::any_of(current, [&](uint32_t other) {
+        return other != chord && other != 0 && ValidChord(other) && (other & chord) == chord;
+      });
+      if (pending && (chord & current[*pending]) == current[*pending]) pending.reset();
+      if (longer) pending = best;
+      else result.action = best;
+    }
+    if (pending && !matching(sample.buttons, current[*pending])) {
+      if (!result.action) result.action = pending;
+      pending.reset();
+    }
+    if (result.action) {
+      result.chord_buttons = current[*result.action];
+      result.toggle = *result.action == kMenuShortcut;
+    }
+    bindings = current;
     last = sample;
     return result;
+  }
+
+  Edges Update(const Sample& sample, uint32_t binding) {
+    ShortcutBindings only_menu{};
+    only_menu[kMenuShortcut] = binding;
+    return Update(sample, only_menu);
   }
 };
 
@@ -385,6 +421,8 @@ struct MenuInput {
   bool binding_capture = false, capture_released = false;
   uint32_t captured = 0;
   std::optional<uint32_t> binding_ready;
+  size_t capture_action = kMenuShortcut;
+  size_t binding_ready_action = kMenuShortcut;
   uint32_t handoff_buttons = 0;
   uint32_t mouse_x = 0, mouse_y = 0;
   bool mouse_sampled = false;
@@ -452,6 +490,7 @@ struct MenuInput {
     if (sample.buttons == 0) {
       if (ValidChord(captured) && captured != 0) {
         binding_ready = captured;
+        binding_ready_action = capture_action;
         binding_capture = false;
       } else if (captured == XINPUT_GAMEPAD_B) {
         binding_capture = false;
@@ -463,37 +502,6 @@ struct MenuInput {
   }
 };
 inline MenuInput state;
-
-inline std::string_view ButtonName(uint32_t bit, uint32_t style) {
-  switch (bit) {
-    case XINPUT_GAMEPAD_A: return style == 2 ? "Cross" : style == 3 ? "B" : "A";
-    case XINPUT_GAMEPAD_B: return style == 2 ? "Circle" : style == 3 ? "A" : "B";
-    case XINPUT_GAMEPAD_X: return style == 2 ? "Square" : style == 3 ? "Y" : "X";
-    case XINPUT_GAMEPAD_Y: return style == 2 ? "Triangle" : style == 3 ? "X" : "Y";
-    case XINPUT_GAMEPAD_LEFT_SHOULDER: return style == 2 ? "L1" : style == 3 ? "L" : "LB";
-    case XINPUT_GAMEPAD_RIGHT_SHOULDER: return style == 2 ? "R1" : style == 3 ? "R" : "RB";
-    case kLeftTrigger: return style == 2 ? "L2" : style == 3 ? "ZL" : "LT";
-    case kRightTrigger: return style == 2 ? "R2" : style == 3 ? "ZR" : "RT";
-    case XINPUT_GAMEPAD_LEFT_THUMB: return "L3";
-    case XINPUT_GAMEPAD_RIGHT_THUMB: return "R3";
-    case XINPUT_GAMEPAD_START: return style == 2 ? "Options" : style == 3 ? "+" : "Menu";
-    case XINPUT_GAMEPAD_BACK: return style == 2 ? "Share" : style == 3 ? "-" : "View";
-    case XINPUT_GAMEPAD_DPAD_UP: return "D ↑";
-    case XINPUT_GAMEPAD_DPAD_DOWN: return "D ↓";
-    case XINPUT_GAMEPAD_DPAD_LEFT: return "D ←";
-    case XINPUT_GAMEPAD_DPAD_RIGHT: return "D →";
-    default: return "";
-  }
-}
-inline std::string ChordName(uint32_t buttons, uint32_t style) {
-  std::string output;
-  for (uint32_t bit = 1; bit <= kRightTrigger; bit <<= 1) {
-    if (!(buttons & bit)) continue;
-    if (!output.empty()) output += " + ";
-    output += ButtonName(bit, style);
-  }
-  return output;
-}
 
 }  // namespace renodx::addons::dlss5::ui::controller
 
