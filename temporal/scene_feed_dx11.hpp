@@ -137,6 +137,8 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   }
 
   Resources resources;
+  const auto program = window.tracing ? database::program::Read(pass.shader.program) : nullptr;
+  discovery::ProgramRoles::DepthAttachment attached;
   discovery::ViewReader reader{.reuse = window.reuse_views};
   const auto read_outputs = [&]<class View, class Desc>(std::array<View*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT>& views,
                                                         Desc, auto dimension) {
@@ -160,8 +162,25 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
     read_outputs(views, D3D11_UNORDERED_ACCESS_VIEW_DESC{}, D3D11_UAV_DIMENSION_TEXTURE2D);
   } else {
     std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> views{};
-    context->OMGetRenderTargets(static_cast<UINT>(views.size()), views.data(), nullptr);
+    const auto* binding = program && discovery::window.watch_depth.load(std::memory_order_relaxed)
+        ? &program->Get(database::Field::DEPTH) : nullptr;
+    const bool read_dsv = binding && binding->Known() && binding->method == "shader.dsv"
+                          && binding->value == "dsv" && !binding->slot;
+    ComPtr<ID3D11DepthStencilView> depth;
+    context->OMGetRenderTargets(static_cast<UINT>(views.size()), views.data(), read_dsv ? depth.GetAddressOf() : nullptr);
     read_outputs(views, D3D11_RENDER_TARGET_VIEW_DESC{}, D3D11_RTV_DIMENSION_TEXTURE2D);
+    if (depth) {
+      // A read-only attachment can name the depth used for linearization.
+      // Do not pass it to the geometry writer or cache it as writable.
+      D3D11_DEPTH_STENCIL_VIEW_DESC desc{};
+      depth->GetDesc(&desc);
+      discovery::TargetView view;
+      if (binding->Fits(desc.Format) && view.Read(desc) && !view.mip && view.count == 1
+          && ReadSurface(depth.Get(), pass.frame, 0, view.mip, desc.Format, &attached.surface,
+                         std::addressof(attached.texture), true, view.slice)) {
+        attached.state = binding->state;
+      }
+    }
   }
   // The scene may follow a reduced bloom output or a history UAV.
   bool picture = false;
@@ -203,7 +222,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   bool read_projection = false;
   if (window.tracing) {
     std::shared_ptr<const database::program::Bindings> projection;
-    const auto roles = discovery::ProgramRoles::Read(&pass, &projection);
+    const auto roles = discovery::ProgramRoles::Resolve(&pass, program, &projection, &attached);
     // The graph must associate a linearized plane with this draw's VP,
     // before accepting the depth. The observer reuses the same CB ranges.
     if (projection && discovery::window.watch_depth.load(std::memory_order_relaxed)) {

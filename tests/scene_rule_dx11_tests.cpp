@@ -376,12 +376,13 @@ void ProducerOutputs(ID3D11DeviceContext* context, bool compute, db::State state
   auto& temporal = catalog->Add(db::Api::DX11, true, program::Hash::FNV32, 0x2222);
   const auto output = compute ? "shader.uav" : "shader.rtv";
   const auto view = compute ? "uav" : "rtv";
-  writer.Get(MOTION) = {.state = state, .slot = compute ? 0u : 2u, .method = output, .value = view,
-                        .source = db::Source::COMBINED, .layout = 0x1111};
-  writer.Get(DEPTH) = {.state = state, .slot = compute ? 3u : 0u, .method = output, .value = view};
+  writer.GetWrite(MOTION) = {.state = state, .slot = compute ? 0u : 2u, .method = output, .value = view,
+                             .source = db::Source::COMBINED, .layout = 0x1111};
+  writer.GetWrite(DEPTH) = {.state = state, .slot = compute ? 3u : 0u, .method = output, .value = view};
+  writer.Get(DEPTH) = {.state = db::State::CONFIRMED, .slot = 4, .method = "shader.srv", .value = "srv"};
   temporal.Get(PASS) = {.state = db::State::CONFIRMED, .slot = 2, .method = "shader.output", .value = "uav"};
   temporal.Get(COLOR) = {.state = db::State::CONFIRMED, .slot = 1, .method = "shader.srv", .value = "srv"};
-  temporal.Get(HISTORY) = {.state = state, .slot = 3, .method = "shader.uav", .value = "uav"};
+  temporal.GetWrite(HISTORY) = {.state = state, .slot = 3, .method = "shader.uav", .value = "uav"};
   program::Publish(std::move(catalog));
   auto tracker = std::make_unique<discovery::Tracker>();
   ComPtr<ID3D11Device> device;
@@ -452,6 +453,46 @@ void ProducerOutputs(ID3D11DeviceContext* context, bool compute, db::State state
     Check(last.directedDepth == 2 && proof.independent_depth == 2, "producer depth not captured at its reader");
     Check(tracker->velocity.Field(context, proof.motion).image == resources.inputs[3], "motion producer owner");
     if (n >= 3) Check(read.graph.history == 5 && read.graph.traced_history, "wrong previous UAV history");
+  }
+}
+
+void MaskedHdrResolve(MotionFamily family, DXGI_FORMAT format, bool swap_history) {
+  auto tracker = std::make_unique<discovery::Tracker>();
+  for (uint32_t n = 1; n <= 5; ++n) {
+    auto pass = Temporal(n);
+    pass.frame.family = family;
+    pass.compute = false;
+    pass.shader.textures = 0x7b;
+    pass.inputs[0] = pass.inputs[2];
+    pass.inputs[0].slot = 0;
+    pass.inputs[1] = Plane(3, 1, DXGI_FORMAT_R16G16_FLOAT, Kind::MOTION);
+    pass.inputs[2] = Plane(1, 3, format, Kind::COLOR);
+    pass.inputs[3] = Plane(10 + (n + 1) % 2, swap_history ? 2 : 4, format, Kind::COLOR);
+    if (swap_history) std::swap(pass.inputs[2], pass.inputs[3]);
+    pass.inputs[4] = Plane(5, 5, DXGI_FORMAT_R8_UNORM, Kind::OTHER);
+    pass.inputs[5] = Plane(40 + (n + 1) % 2, 6, DXGI_FORMAT_R8_UNORM, Kind::OTHER);
+    pass.outputs[0] = Plane(30, 0, DXGI_FORMAT_R8_UNORM, Kind::OTHER);
+    pass.outputs[1] = Plane(20, 1, format, Kind::COLOR);
+    pass.outputs[2] = Plane(10 + n % 2, 2, format, Kind::COLOR);
+    pass.outputs[3] = Plane(31, 3, DXGI_FORMAT_R8_UNORM, Kind::OTHER);
+    pass.outputs[4] = Plane(40 + n % 2, 4, DXGI_FORMAT_R8_UNORM, Kind::OTHER);
+    pass.output_count = 5;
+    tracker->Begin(pass.frame);
+    discovery::Geometry draw{.colors = {pass.inputs[1], pass.inputs[swap_history ? 3 : 2], pass.inputs[4]},
+                             .depth = pass.inputs[0], .viewport = {.Width = float(WIDTH), .Height = float(HEIGHT)}};
+    draw.depth.format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    tracker->Draw(draw, 64);
+    tracker->Record(&pass);
+    const auto proof = tracker->Finish(20);
+    Check(!tracker->scene.last.directedMotion && !tracker->scene.last.directedDepth,
+          "unsigned layout reported as a confirmed binding");
+    if (family != MotionFamily::eFrostbite || swap_history || format == DXGI_FORMAT_R8_UNORM) {
+      Check(!proof.confirmed && !pass.graph.accepted, "wrong family, history, or secondary mask resolve accepted");
+    } else if (n == 5) {
+      Check(proof.confirmed && pass.graph.accepted && pass.graph.output == 1 && pass.graph.motion == 1
+            && pass.graph.color == 2 && pass.graph.history == 3 && pass.graph.depth == 0,
+            "two HDR pictures with adjacent mask history were not recognized");
+    }
   }
 }
 
@@ -744,6 +785,13 @@ int main() {
     ProducerOutputs(context.Get(), true, CONFIRMED);
     ProducerOutputs(context.Get(), true, LEARNING);
     RotatingProducer(context.Get());
+    program::Publish(nullptr);
+    MaskedHdrResolve(MotionFamily::eFrostbite, DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+    MaskedHdrResolve(MotionFamily::eFrostbite, DXGI_FORMAT_R11G11B10_FLOAT, false);
+    MaskedHdrResolve(MotionFamily::eFrostbite, DXGI_FORMAT_R8_UNORM, false);
+    MaskedHdrResolve(MotionFamily::eFrostbite, DXGI_FORMAT_R11G11B10_FLOAT, true);
+    MaskedHdrResolve(MotionFamily::eNone, DXGI_FORMAT_R11G11B10_FLOAT, false);
+    std::cout << "PASS MOCK Frostbite HDR MRTs and mask history without a shader signature\n";
     std::cout << "PASS MOCK/WARP producer RTV/UAV readback, history, copy, overwrite, candidate priority and rotation\n";
     PackedDepth(context.Get());
     std::cout << "PASS WARP packed-W and linear-X depth, geometry and ranged VP, fallback\n";

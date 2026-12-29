@@ -531,9 +531,9 @@ class Tracker {
     if (auto* use = writer(known.unsupported_motion)) {
       use->rank = use->kept_rank = 0;
     }
-    const auto bind_depth = [&](uint32_t i, Use* use) {
+    const auto bind_depth = [&](uint32_t i, Use* use, const ProgramRoles::DepthAttachment* dsv = nullptr) {
       if (!use || use->conflicting) return false;
-      const auto& surface = pass->inputs[i];
+      const auto& surface = dsv ? dsv->surface : pass->inputs[i];
       const bool packed = surface.depth_encoding != DepthEncoding::DEVICE;
       bridge::SceneProjection pose;
       if (surface.depth_encoding == DepthEncoding::LINEAR_X && resources && resources->constant_program) {
@@ -560,7 +560,8 @@ class Tracker {
         }
       }
       if (packed && !pose) return false;
-      if (depth_source.enabled && resources && resources->inputs[i]) {
+      const auto* texture = dsv ? std::addressof(dsv->texture) : resources ? std::addressof(resources->inputs[i]) : nullptr;
+      if (depth_source.enabled && texture && *texture) {
         auto* source = &depth_source;
         if (source->Selected() && source->Selected() != use->id) {
           if (!probe_depth) {
@@ -575,7 +576,7 @@ class Tracker {
         }
         if (source && source->NeedsResource()) {
           const bool part = use->width != surface.width || use->height != surface.height;
-          source->Sampled(surface, resources->inputs[i], use->draws, use->direction,
+          source->Sampled(surface, *texture, use->draws, use->direction,
                           {use->width, use->height, part, use->x, use->y}, pose);
         }
         if (source && source->Selected() == use->id) {
@@ -730,6 +731,26 @@ class Tracker {
     auto step = graph::Describe(pass->compute, pass->shader.generation, reads.data(), count,
                                 writes.data(), pass->output_count, !pass->compute);
     if (bound_depth < count) step.directedDepth = static_cast<uint8_t>(bound_depth);
+    if (const auto* dsv = known.attachment; dsv && bound_depth >= count) {
+      const auto id = dsv->surface.id;
+      auto* use = writes_[current_].Find(id);
+      // This is the OM depth dependency of a real draw. It is neither
+      // an SRV nor another geometry write, and never occupies a t slot.
+      uint8_t at = 0;
+      while (at < step.reads && step.read[at] != id) ++at;
+      if (at < graph::kReads && use && use->id == id && use->depth && use->order && use->draws
+          && bind_depth(UINT32_MAX, use, dsv)) {
+        step.Read(id);
+        if (dsv->state == database::State::CONFIRMED) {
+          step.directedDepth = at;
+#if defined(NR_NEXUS_DEV_CONTROL)
+          use->ReadBy(known.depth_rule);
+#endif
+        } else {
+          hinted_depth.Consider(id, 1);
+        }
+      }
+    }
     if (bound_motion < count) step.directedMotion = static_cast<uint8_t>(bound_motion);
     if (known.output < pass->output_count) {
       step.directedOutput = static_cast<uint8_t>(known.output);
@@ -927,6 +948,24 @@ class Tracker {
       }
       if (verdict.effect != policy::GameEffect::eTemporalAa) {
         verdict = judge(reads.data(), count);
+      }
+      // Catalyst Clarity, docs/taa.md and renderer/dlss_pass.cpp: two HDR
+      // pictures beside three R8 targets. There is no shader identity here.
+      // The existing trace must first find RTV1, the previous history and
+      // the independently rotating masks. Keep all five writes for replay.
+      if (verdict.effect == policy::GameEffect::eNone && !pass->compute && frame.family == MotionFamily::eFrostbite
+          && traced && slot == 1 && pass->output_count == 5 && pass->outputs[4].slot == 4
+          && step.masks == ((1u << 0) | (1u << 3) | (1u << 4)) && history < count
+          && pass->inputs[indices[history]].slot == 4 && picture.slot == 1 && picture.format == DXGI_FORMAT_R16G16_FLOAT
+          && (!z || !z->slot) && (out.format == DXGI_FORMAT_R16G16B16A16_FLOAT || out.format == DXGI_FORMAT_R11G11B10_FLOAT)
+          && reads[history].format == out.format && writes[2].format == out.format
+          && writes[0].format == DXGI_FORMAT_R8_UNORM && writes[3].format == DXGI_FORMAT_R8_UNORM
+          && writes[4].format == DXGI_FORMAT_R8_UNORM) {
+        const auto hdr = policy::JudgeEffect(reads.data(), count, &writes[slot], 2, picture.width, picture.height);
+        if (hdr.effect == policy::GameEffect::eTemporalAa && hdr.picture >= 0
+            && pass->inputs[indices[hdr.picture]].slot == 3 && reads[hdr.picture].format == out.format) {
+          verdict = hdr;
+        }
       }
       bool screen = false;
       if (!pass->compute && traced && policy::AsksDirect(verdict.effect, pass->output_count)) {

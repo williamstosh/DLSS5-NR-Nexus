@@ -24,7 +24,7 @@ enum class Evidence : uint32_t { LOOKUP, LOCATED, PROVEN, CONTRADICTION, MISSING
 // Keep the chosen lookup, never a pointer into a replaceable program index.
 // A recipe may name the image and leave its decoding to another source.
 struct RuleUse {
-  enum class Method : uint8_t { NONE, TEMPORAL, SRV, RTV, UAV, DECODE };
+  enum class Method : uint8_t { NONE, TEMPORAL, SRV, RTV, UAV, DECODE, DSV };
 
   uint64_t layout = 0;
   uint32_t format = 0;
@@ -40,6 +40,7 @@ struct RuleUse {
       case Method::SRV: return "shader.srv";
       case Method::RTV: return "shader.rtv";
       case Method::UAV: return "shader.uav";
+      case Method::DSV: return "shader.dsv";
       case Method::DECODE: return "motion.decode";
       default: return "";
     }

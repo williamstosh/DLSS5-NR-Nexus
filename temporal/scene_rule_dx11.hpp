@@ -33,13 +33,24 @@ struct ProgramRoles {
   uint32_t depth = UINT32_MAX, motion = UINT32_MAX, unsupported_motion = UINT32_MAX;
   uint32_t hint_motion = UINT32_MAX, hint_depth = UINT32_MAX, hint_history = UINT32_MAX;
   std::array<ProgramWrite, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> writes{};
+  struct DepthAttachment {
+    Surface surface;
+    ComPtr<ID3D11Texture2D> texture;
+    database::State state = database::State::UNKNOWN;
+  };
+  const DepthAttachment* attachment = nullptr;
 
 #if defined(NR_NEXUS_DEV_CONTROL)
   database::RuleUse motion_rule, depth_rule;
 #endif
 
-  static ProgramRoles Read(Pass* pass, std::shared_ptr<const database::program::Bindings>* projection = nullptr) noexcept {
-    const auto program = database::program::Read(pass->shader.program);
+  using ShaderBindings = std::shared_ptr<const database::program::Bindings>;
+  static ProgramRoles Read(Pass* pass, ShaderBindings* projection = nullptr) noexcept {
+    return Resolve(pass, database::program::Read(pass->shader.program), projection);
+  }
+
+  static ProgramRoles Resolve(Pass* pass, const ShaderBindings& program, ShaderBindings* projection,
+                              const DepthAttachment* dsv = nullptr) noexcept {
     if (!program) return {};
     using enum database::Field;
     const auto find = [](const auto& views, uint32_t count, uint32_t slot) {
@@ -63,6 +74,7 @@ struct ProgramRoles {
           ? index : UINT32_MAX;
     };
     ProgramRoles roles;
+    if (dsv && dsv->state != database::State::UNKNOWN && dsv->surface.id) roles.attachment = dsv;
     if (program->Get(COLOR).Direct()) roles.color = picture(COLOR);
     (program->Get(HISTORY).Direct() ? roles.history : roles.hint_history) = picture(HISTORY);
     const auto& target = program->Get(PASS);
@@ -107,15 +119,17 @@ struct ProgramRoles {
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto rule = [&](database::Field field, database::RuleUse::Method method) {
-      const auto& value = program->Get(field);
+      const auto& value = (method == database::RuleUse::Method::RTV || method == database::RuleUse::Method::UAV)
+          ? program->Output(field) : program->Get(field);
       return database::RuleUse{value.layout, value.format, method, value.source, value.Direct()};
     };
     using Method = database::RuleUse::Method;
     if (roles.motion != UINT32_MAX) roles.motion_rule = rule(MOTION, Method::SRV);
     if (roles.depth != UINT32_MAX) roles.depth_rule = rule(DEPTH, Method::SRV);
+    if (roles.attachment) roles.depth_rule = rule(DEPTH, Method::DSV);
 #endif
     for (auto field : {MOTION, DEPTH, HISTORY}) {
-      const auto& binding = program->Get(field);
+      const auto& binding = program->Output(field);
       if (!binding.Known() || binding.method != (pass->compute ? "shader.uav" : "shader.rtv")
           || binding.value != (pass->compute ? "uav" : "rtv")) continue;
       const auto i = find(pass->outputs, pass->output_count, binding.slot);

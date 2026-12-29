@@ -619,9 +619,42 @@ float4 PS(float4 p : SV_Position) : SV_Target {
     Check(graph.scene.last.directedMotion == seen.inputs[2].id && result.motion == seen.inputs[2].id
           && graph.velocity.Field(context.Get(), result.motion).image == velocity, "CS u0 to actual PS t3 read");
     context->PSSetShaderResources(3, 1, motion.GetAddressOf());
+    auto attachments = std::make_shared<db::program::Index>();
+    auto& linearize = attachments->Add(db::Api::DX11, false, db::program::Hash::CRC32, seen.shader.crc32);
+    linearize.Get(db::Field::DEPTH) = {.state = db::State::CONFIRMED, .slot = 0, .format = DXGI_FORMAT_D32_FLOAT,
+        .method = "shader.dsv", .value = "dsv", .words = {0}, .count = 1};
+    linearize.Get(db::Field::DEPTH).layout = 78;
+    linearize.GetWrite(db::Field::DEPTH) = {.state = db::State::CONFIRMED, .slot = 0,
+        .method = "shader.rtv", .value = "rtv.linear", .words = {0}, .count = 1};
+    db::program::Publish(std::move(attachments));
+    const auto actual_depth = make_texture(DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL);
+    const D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc{.Format = DXGI_FORMAT_D32_FLOAT,
+        .ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D, .Flags = D3D11_DSV_READ_ONLY_DEPTH};
+    ComPtr<ID3D11DepthStencilView> dsv;
+    Check(SUCCEEDED(device->CreateDepthStencilView(actual_depth.Get(), &dsv_desc, &dsv)), "read-only depth view");
+    context->OMSetRenderTargets(1, rtv.GetAddressOf(), dsv.Get());
+    for (uint64_t n = 65; n < 67; ++n) {
+      OnPresent(context.Get(), n, WIDTH, HEIGHT, true, 8, target.Get(), true, MotionFamily::eNone, true);
+      auto& tracker = *discovery::window.tracker;
+      const Surface owner{.id = internal::SurfaceId(actual_depth.Get()), .width = WIDTH, .height = HEIGHT,
+          .format = dsv_desc.Format, .storage = DXGI_FORMAT_R32_TYPELESS, .kind = Kind::DEPTH, .depth_stencil = true};
+      if (n == 65) tracker.Draw({.depth = owner, .viewport = viewport, .depth_reversed = true, .depth_writable = true}, 1);
+      Check(!internal::Observe(context.Get(), false) && seen.input_count == 4, "DSV must not add a shader resource");
+      const auto final = FinishGraph(context.Get(), n + 1, 8, WIDTH, HEIGHT, target.Get());
+      if (n == 65) {
+        Check(tracker.scene.last.directedDepth == owner.id && final.independent_depth == owner.id
+              && tracker.SelectedDepth().image.plane, "OM DSV lost to a different depth SRV");
+#if defined(NR_NEXUS_DEV_CONTROL)
+        Check(final.depth_rule.layout == 78 && std::string_view(final.depth_rule.MethodName()) == "shader.dsv",
+              "DSV reported the linear RTV producer");
+#endif
+      } else {
+        Check(!tracker.scene.last.directedDepth && !final.independent_depth, "read-only DSV manufactured a new frame");
+      }
+    }
     context->OMSetRenderTargets(0, nullptr, nullptr);
     db::program::Publish(nullptr);
-    std::cout << "PASS WARP directed PS/CS resources from current DX11 bindings\n";
+    std::cout << "PASS WARP directed PS/CS resources and read-only DSV from current DX11 bindings\n";
   }
   Reset(context.Get());
   const auto before = calls;
