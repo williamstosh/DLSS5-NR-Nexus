@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../reshade_config.hpp"
+#include "../temporal_fg_api.hpp"
 #include "fullscreen_mode.hpp"
 #include "official_dxgi/compat.hpp"
 #include "source_borderless.hpp"
@@ -52,6 +53,7 @@ class Fullscreen {
     uint32_t revision = 0;
     bool eligible = false;
     bool recheck = false;
+    bool scene_sr_fullscreen = false;
     uint64_t retry_display_at = 0;
     SIZE back_buffer{};
   };
@@ -90,7 +92,15 @@ class Fullscreen {
                               || (read_wgl_ && read_wgl_(window)));
     }
     if (type != Type::d3d9 && !SourcePresentation::Dxgi(type)) return false;
-    const auto actual = SourcePresentation::Observe(type, chain->get_native(), preserve_source_size_ ? window : nullptr);
+    if (type == Type::d3d11) {
+      auto* native = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(chain->get_native()));
+      uint32_t marker = 0;
+      UINT bytes = sizeof(marker);
+      state.scene_sr_fullscreen = native && SUCCEEDED(native->GetPrivateData(
+          temporal_backend::SCENE_SR_OUTPUT_FULLSCREEN_DXGI, &bytes, &marker)) && marker == 1;
+    }
+    const auto actual = SourcePresentation::Observe(type, chain->get_native(),
+        (preserve_source_size_ || state.scene_sr_fullscreen) ? window : nullptr);
     state.back_buffer = actual.back_buffer;
     std::optional<bool> exclusive;
     if (read_) exclusive = read_(chain) != FALSE;
@@ -104,7 +114,7 @@ class Fullscreen {
                   static_cast<uint64_t>(reinterpret_cast<uintptr_t>(window)),
                   mode, actual.result != S_OK ? "unknown" : actual.windowed ? "1" : "0",
                   exclusive ? (*exclusive ? "1" : "0") : "unavailable", actual.result);
-    const bool eligible = actual.result == S_OK && actual.windowed && (mode == 1 || exclusive.value_or(false));
+    const bool eligible = actual.result == S_OK && actual.windowed && (mode == 1 || exclusive.value_or(false) || state.scene_sr_fullscreen);
     reshade::log::message(actual.result == S_OK ? Level::info : Level::warning, message);
     // This callback runs under ReShade's graphics lock. Only identify the
     // selected chain here. The host decides whether this Present can safely
@@ -205,6 +215,16 @@ class Fullscreen {
     }
     if (!SourcePresentation::Dxgi(type) || !SourcePresentation::SourceWindow(static_cast<HWND>(chain->get_hwnd()))) return false;
     revision_.fetch_add(1, std::memory_order_release);
+    if (type == Type::d3d11) {
+      auto* native = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(chain->get_native()));
+      uint32_t marker = 0;
+      UINT bytes = sizeof(marker);
+      if (native && SUCCEEDED(native->GetPrivateData(temporal_backend::SCENE_SR_FRONTEND_DXGI, &bytes, &marker))
+          && marker == 1) {
+        const uint32_t original_fullscreen = exclusive;
+        native->SetPrivateData(temporal_backend::SCENE_SR_OUTPUT_FULLSCREEN_DXGI, sizeof(original_fullscreen), &original_fullscreen);
+      }
+    }
     // ReShade also emits notifications on initialization. Only a matching
     // live dispatch can mark a request and verify the native state change.
     if (!exclusive) return false;
@@ -232,7 +252,8 @@ class Fullscreen {
       return;
     }
     if (!ConvertsExclusive()) return;
-    const bool preserve_size = preserve_source_size_ && SourcePresentation::Dxgi(chain->get_device()->get_api());
+    const bool preserve_size = (preserve_source_size_ || last.scene_sr_fullscreen)
+        && SourcePresentation::Dxgi(chain->get_device()->get_api());
     if (const auto change = SourceBorderless::Select(chain, window, preserve_size, last.back_buffer)) {
       const auto& r = *change;
       char message[576];

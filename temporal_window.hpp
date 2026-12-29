@@ -7758,6 +7758,17 @@ inline HRESULT CreateIndependentDxgiRoute(
         std::exchange(*output, nullptr)->Release();
         return decline(Startup::FAILED);
       }
+      // Preserve the actual fullscreen output chosen before independent
+      // source scaling. Ordinary windows must not become fullscreen.
+      RECT client{};
+      MONITORINFO monitor{.cbSize = sizeof(monitor)};
+      uint32_t fullscreen = (request->fullscreen && !request->fullscreen->Windowed);
+      if (!fullscreen && GetClientRect(request->window, &client)
+          && GetMonitorInfoW(MonitorFromWindow(request->window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        MapWindowPoints(request->window, nullptr, reinterpret_cast<POINT*>(&client), 2);
+        fullscreen = EqualRect(&client, &monitor.rcMonitor);
+      }
+      (*output)->SetPrivateData(SCENE_SR_OUTPUT_FULLSCREEN_DXGI, sizeof(fullscreen), &fullscreen);
     }
     const HRESULT registered = independent ? (*output)->SetPrivateData(kIndependentFrontendEngine, sizeof(engine), &engine)
                                            : S_FALSE;
