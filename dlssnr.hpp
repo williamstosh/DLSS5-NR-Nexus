@@ -38852,7 +38852,7 @@ inline void SliderSetting(const ui::PanelText& text, const Setting& setting,
     ui::RowLabel(label, tooltip);
     changed = ui::Slider("##value", &value, min, max, shown_format, tooltip);
   } else {
-    changed = ImGui::SliderFloat(ui::ControlLabel(label).c_str(), &value, min, max, shown_format);
+    changed = ui::SliderFloatWithControllerHold(ui::ControlLabel(label).c_str(), &value, min, max, shown_format);
     if (tooltip != nullptr) ui::ItemTooltip("%s", tooltip);
   }
   if (changed) {
@@ -39106,7 +39106,7 @@ inline void DrawControlMaskValues(
         ui::RowLabel(label, tip);
         changed = ui::Slider("##value", &value, 0.f, precise ? 1.f : 100.f, format, tip);
       } else {
-        changed = ImGui::SliderFloat(ui::ControlLabel(label).c_str(), &value, 0.f, precise ? 1.f : 100.f, format);
+        changed = ui::SliderFloatWithControllerHold(ui::ControlLabel(label).c_str(), &value, 0.f, precise ? 1.f : 100.f, format);
         ui::ItemTooltip("%s", text.Tr(tip));
       }
       if (changed && std::isfinite(value)) {
@@ -39167,7 +39167,7 @@ inline void DrawControlMaskValues(
       ui::RowLabel(label, ui::text::kControlMaskMotionRangeTip);
       changed = ui::Slider("##value", &value, 0.f, 256.f, "%.2f", ui::text::kControlMaskMotionRangeTip);
     } else {
-      changed = ImGui::SliderFloat(ui::ControlLabel(label).c_str(), &value, 0.f, 256.f, "%.2f");
+      changed = ui::SliderFloatWithControllerHold(ui::ControlLabel(label).c_str(), &value, 0.f, 256.f, "%.2f");
       ui::ItemTooltip("%s", text.Tr(ui::text::kControlMaskMotionRangeTip));
     }
     if (changed) {
@@ -39678,7 +39678,7 @@ inline void DeferredSliderSetting(const ui::PanelText& text, const Setting& sett
     ui::RowLabel(label, tooltip, wrap_label);
     changed = ui::Slider("##value", &value, minimum, maximum, format, tooltip);
   } else {
-    changed = ImGui::SliderFloat(ui::ControlLabel(label).c_str(), &value, minimum, maximum, format);
+    changed = ui::SliderFloatWithControllerHold(ui::ControlLabel(label).c_str(), &value, minimum, maximum, format);
     if (tooltip != nullptr) ui::ItemTooltip("%s", text.Tr(tooltip));
   }
   if (changed) {
@@ -40385,7 +40385,7 @@ inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability
       auto* storage = ImGui::GetStateStorage();
       float percent = storage->GetFloat(drag, std::clamp(initial, lower, upper));
       ImGui::SetNextItemWidth(-1.f);
-      const bool edited = ImGui::SliderFloat("##percent", &percent, lower, upper, "%.2f%%", ImGuiSliderFlags_AlwaysClamp);
+      const bool edited = ui::SliderFloatWithControllerHold("##percent", &percent, lower, upper, "%.2f%%", ImGuiSliderFlags_AlwaysClamp);
       const bool active = ImGui::IsItemActive();
       if ((edited && !active) || ImGui::IsItemDeactivatedAfterEdit()) {
         commit(0, std::clamp(static_cast<uint32_t>(std::lround(percent * 100.f)), range.first, range.last));
@@ -42601,7 +42601,7 @@ inline void DrawResolutionObserved(const ui::PanelText& text, uint32_t pass = 0,
       ui::RowLabel("Resolution scale", nullptr);
       ImGui::BeginDisabled();
       ImGui::SetNextItemWidth(-1.f);
-      ImGui::SliderFloat("##actual_resolution_scale", &percentage, 0.f, 100.f,
+      ui::SliderFloatWithControllerHold("##actual_resolution_scale", &percentage, 0.f, 100.f,
           percentage > 0.f ? "%.0f%%" : text.Tr("Pending confirmation"), ImGuiSliderFlags_NoInput);
       ImGui::EndDisabled();
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -42747,7 +42747,7 @@ inline void DrawResolutionControls(const ui::PanelText& text) {
         ui::RowLabel("Resolution scale", kScaleTip);
         ui::Slider("##resolution_scale", &ui_res_pct, 33.f, 100.f, "%.0f%%", kScaleTip);
       } else {
-        ImGui::SliderFloat(ui::ControlLabel("Resolution scale").c_str(), &ui_res_pct, 33.f, 100.f, "%.0f%%");
+        ui::SliderFloatWithControllerHold(ui::ControlLabel("Resolution scale").c_str(), &ui_res_pct, 33.f, 100.f, "%.0f%%");
       }
       ImGui::EndDisabled();
       if (!following && ui_res_pct != original_pct) {
@@ -42885,7 +42885,7 @@ inline void DrawResolutionControls(const ui::PanelText& text) {
     if (text.modern) {
       changed = ui::Slider("##adaptive_minimum", &minimum, 33.f, 100.f, "%.0f%%", nullptr);
     } else {
-      changed = ImGui::SliderFloat(ui::ControlLabel("Minimum relative scale").c_str(), &minimum, 33.f, 100.f, "%.0f%%");
+      changed = ui::SliderFloatWithControllerHold(ui::ControlLabel("Minimum relative scale").c_str(), &minimum, 33.f, 100.f, "%.0f%%");
     }
     if (changed) {
       if (slider_pending != &kSetAdaptiveMinScale) {
@@ -43289,7 +43289,7 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
             ui::RowLabel(selected < 0 ? "Custom" : "Resolution scale", ui::text::kPassResolutionTip);
             ui::Slider("##pass_resolution_scale", &percentage, 33.f, 100.f, "%.0f%%", ui::text::kPassResolutionTip);
           } else {
-            ImGui::SliderFloat(ui::ControlLabel(selected < 0 ? "Custom" : "Resolution scale").c_str(), &percentage, 33.f, 100.f, "%.0f%%");
+            ui::SliderFloatWithControllerHold(ui::ControlLabel(selected < 0 ? "Custom" : "Resolution scale").c_str(), &percentage, 33.f, 100.f, "%.0f%%");
           }
           if (percentage != original_percentage
               && CanChooseSetting(kSetPassResolutionScale[pass - 1], std::clamp(percentage, 33.f, 100.f) / 100.f)) {
@@ -44725,7 +44725,7 @@ inline void DrawSectionHudPosition(const ui::PanelText& text) {
       ui::RowLabel(label);
       return ui::Slider(id, value, -limit, limit, "%.0f px", nullptr);
     }
-    return ImGui::SliderFloat(ui::ControlLabel(text.Tr(label)).c_str(), value, -limit, limit,
+    return ui::SliderFloatWithControllerHold(ui::ControlLabel(text.Tr(label)).c_str(), value, -limit, limit,
         "%.0f px", ImGuiSliderFlags_AlwaysClamp);
   };
   const auto display = ImGui::GetIO().DisplaySize;

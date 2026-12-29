@@ -1144,6 +1144,43 @@ inline bool ResetButton(const char* id, const char* default_text) {
   return clicked;
 }
 
+// The native ImGui slider still owns repeat cadence, minimum precision and
+// activation. Grow only the delta it actually accepted on a sustained
+// controller direction; a short press and every mouse/keyboard edit are unchanged.
+struct SliderHold {
+  ImGuiID item=0;
+  int direction=0;
+  double started=0.;
+};
+inline thread_local SliderHold slider_hold;
+inline constexpr unsigned ControllerHoldGain(double elapsed) {
+  return elapsed<.45?1u:elapsed<.9?2u:elapsed<1.4?3u:4u;
+}
+inline float ControllerHeldValue(float before,float accepted,float minimum,float maximum,double elapsed) {
+  return std::clamp(before+(accepted-before)*ControllerHoldGain(elapsed),minimum,maximum);
+}
+inline bool SliderFloatWithControllerHold(const char* id,float* value,float minimum,float maximum,
+    const char* format,ImGuiSliderFlags flags=ImGuiSliderFlags_None) {
+  const float before=*value;
+  const bool changed=ImGui::SliderFloat(id,value,minimum,maximum,format,flags);
+  if(!controller::gamepad_mode){slider_hold={};return changed;}
+  const auto item=ImGui::GetItemID();
+  if(!ImGui::IsItemActive()){
+    if(slider_hold.item==item)slider_hold={};
+    return changed;
+  }
+  const int right=ImGui::IsKeyDown(ImGuiKey_GamepadDpadRight)||ImGui::IsKeyDown(ImGuiKey_GamepadLStickRight);
+  const int left=ImGui::IsKeyDown(ImGuiKey_GamepadDpadLeft)||ImGui::IsKeyDown(ImGuiKey_GamepadLStickLeft);
+  const int direction=right-left;
+  if(!direction){slider_hold={};return changed;}
+  const auto time=ImGui::GetTime();
+  if(slider_hold.item!=item||slider_hold.direction!=direction||time<slider_hold.started)
+    slider_hold={item,direction,time};
+  if(changed&&(*value-before)*direction>0.f&&ControllerHoldGain(time-slider_hold.started)>1)
+    *value=ControllerHeldValue(before,*value,minimum,maximum,time-slider_hold.started);
+  return changed;
+}
+
 // A slider drawn the modern way: a thin rail filled up to the value, a round
 // knob, and the value in its own column on the right, so the number never
 // sits under the knob (alpha45 drew Strength's 1.00 under the grab).  ImGui's
@@ -1186,7 +1223,7 @@ inline bool Slider(const char* id, float* value, float min, float max,
           .Color(ImGuiCol_Text, clear);
     }
     ImGui::SetNextItemWidth(was_typing ? width : (std::max)(width - value_width, height * 2.f));
-    changed = ImGui::SliderFloat(id, value, min, max, format,
+    changed = SliderFloatWithControllerHold(id, value, min, max, format,
                                  controller::gamepad_mode ? ImGuiSliderFlags_NoInput : ImGuiSliderFlags_None);
   }
   controller::Track(id,0,true,true);

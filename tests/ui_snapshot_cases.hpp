@@ -1992,6 +1992,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   &&pad::ButtonName(XINPUT_GAMEPAD_BACK,5)=="Share"&&pad::ButtonName(XINPUT_GAMEPAD_BACK,2)=="Create"
                   &&pad::KenneyButton(XINPUT_GAMEPAD_BACK,5)->points!=pad::KenneyButton(XINPUT_GAMEPAD_BACK,2)->points,
               "original Kenney and Nexus hand-drawn themes share physical inputs with distinct PS4 and PS5 utility glyphs");
+        check(ui::ControllerHoldGain(.20)==1&&ui::ControllerHoldGain(.60)==2
+                  &&ui::ControllerHoldGain(1.10)==3&&ui::ControllerHoldGain(1.60)==4
+                  &&ui::ControllerHeldValue(100.f,101.f,0.f,200.f,.20)==101.f
+                  &&ui::ControllerHeldValue(100.f,101.f,0.f,200.f,1.60)==104.f
+                  &&ui::ControllerHeldValue(198.f,199.f,0.f,200.f,1.60)==200.f
+                  &&ui::ControllerHeldValue(2.f,1.f,0.f,200.f,1.60)==0.f,
+              "controller hold keeps the native short step, accelerates repeat deltas and clamps actual bounds");
         auto& nr_chord = *runtime::kControllerShortcutSettings[0];
         check(nr_chord.AcceptsValue(static_cast<float>(trigger_chord))
                   && !nr_chord.AcceptsValue(static_cast<float>(pad::kLeftTrigger)),
