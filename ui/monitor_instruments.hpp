@@ -208,15 +208,13 @@ inline CellMeasure MeasureCell(const Spec& spec,std::string_view label,std::stri
 
 inline void DrawCell(const Snapshot& data,const Spec& spec,std::string_view label,ImVec2 at,float width,
                      const CellMeasure& m,float label_height,float value_height,float scale=1.f,bool tooltip=true) {
-  const auto& theme=CurrentTheme();
   const auto* value=data.Value(spec.id);
-  const bool numeric=data.Read(spec.id).value.has_value();
   const float body=BodyFontSize()*scale;
   const float text_gap=body*.14f;
   ImGui::SetCursorPos(at);
   ImGui::BeginGroup();
   if(!label.empty()){
-    StyleScope scope;scope.FontSize(SmallFontSize()*scale).Color(ImGuiCol_Text,theme.text_secondary);
+    StyleScope scope;scope.FontSize(SmallFontSize()*scale).Color(ImGuiCol_Text,kMonitorLabelInk);
     const float x=at.x+(m.label.y<=ImGui::GetTextLineHeight()+1.f?(std::max)(0.f,(width-m.label.x)*.5f):0.f);
     ImGui::SetCursorPos(ImVec2(x,at.y));
     ImGui::PushTextWrapPos(at.x+width);
@@ -226,12 +224,12 @@ inline void DrawCell(const Snapshot& data,const Spec& spec,std::string_view labe
   const float value_top=at.y+label_height+(label_height>0.f?text_gap:0.f);
   const float x=at.x+(std::max)(0.f,(width-m.number_width-m.unit_width)*.5f);
   {
-    StyleScope scope;scope.FontSize(m.font).Color(ImGuiCol_Text,numeric?theme.MetricValueColor():theme.text_secondary);
+    StyleScope scope;scope.FontSize(m.font).Color(ImGuiCol_Text,kMonitorValueInk);
     ImGui::SetCursorPos(ImVec2(x,value_top+value_height-m.number_height));
     ImGui::TextUnformatted(value);
   }
   if(m.unit_width>0.f){
-    StyleScope scope;scope.FontSize(SmallFontSize()*scale).Color(ImGuiCol_Text,theme.text_secondary);
+    StyleScope scope;scope.FontSize(SmallFontSize()*scale).Color(ImGuiCol_Text,kMonitorUnitInk);
     ImGui::SetCursorPos(ImVec2(x+m.number_width+body*.12f,value_top+value_height-m.unit_height-body*.08f));
     ImGui::TextUnformatted(spec.unit);
   }

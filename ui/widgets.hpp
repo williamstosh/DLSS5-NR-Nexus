@@ -420,6 +420,12 @@ struct StatusSummaryFields {
   } hardware;
 };
 
+// The in-game monitor can be completely transparent. Its readable ink is
+// independent of theme accents; state symbols and graph series keep their own colors.
+inline constexpr ImVec4 kMonitorValueInk=tokens::Hex(0xFFFFFF);
+inline constexpr ImVec4 kMonitorLabelInk=tokens::Hex(0xF2F4F6);
+inline constexpr ImVec4 kMonitorUnitInk=tokens::Hex(0xE6EBEF);
+
 inline constexpr const char* kFrameReceiptHelp = "Displayed FPS uses hardware display timing; OS FPS uses OS display timing. Base FPS counts displayed game frames without generated frames. — means no valid reading.";
 inline constexpr const char* kPclReceiptHelp = "PC latency (PCL) adds average game input-to-simulation time to average simulation-to-OS-display time (ms). — means matching current input/display samples are unavailable; display panel response is not measured.";
 inline std::string FpsTooltip(const StatusSummaryFields& fields) {
@@ -536,7 +542,7 @@ inline int SummaryMetricColumns(float available) {
   return PlanSummaryMetrics(available).columns;
 }
 
-inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available) {
+inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available, bool monitor_ink = false) {
   const auto layout = PlanSummaryMetrics(available);
   StyleScope compact;
   // PushFont takes the *unscaled* base size. Passing GetFontSize() applies
@@ -578,7 +584,7 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
     draw->AddLine(ImVec2(x, y + font * .12f), ImVec2(x, y + 3.f * line - font * .30f), divider);
   }
   const auto& theme = CurrentTheme();
-  const ImVec4 metric_value_color = theme.MetricValueColor();
+  const ImVec4 metric_value_color = monitor_ink ? kMonitorValueInk : theme.MetricValueColor();
   const auto cell = [&](int col, int row, const char* label, const std::string& value, const char* tip = nullptr) {
     const int band = col / layout.columns;
     const int row_offset = layout.stacked ? (band * 6 + row * 2) : (band * 3 + row);
@@ -591,7 +597,7 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
     const float measured = ImGui::CalcTextSize(display).x;
     const float name_width = ImGui::CalcTextSize(name).x;
     if (*name) {
-      ImGui::PushStyleColor(ImGuiCol_Text, CurrentTheme().text_secondary);
+      ImGui::PushStyleColor(ImGuiCol_Text, monitor_ink ? kMonitorLabelInk : theme.text_secondary);
       ImGui::TextUnformatted(name);
       ImGui::PopStyleColor();
     }
@@ -601,7 +607,8 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
     const float space = (std::max)(0.f, width - left);
     const bool missing = value.empty() || value == "—";
     const bool numeric = !missing && *name && value.front() >= '0' && value.front() <= '9';
-    const ImVec4 text_color = (missing ? theme.text_secondary : numeric ? metric_value_color : theme.text_primary);
+    const ImVec4 text_color = monitor_ink ? kMonitorValueInk
+        : missing ? theme.text_secondary : numeric ? metric_value_color : theme.text_primary;
     ImGui::PushStyleColor(ImGuiCol_Text, text_color);
     if (measured <= space || value.empty() || (value.front() >= '0' && value.front() <= '9')) {
       ImGui::TextUnformatted(display);
@@ -622,7 +629,7 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
       ItemTooltip("%s", display);
     }
   };
-  cell(0, 0, std::string_view(fields.fps_label) == "OS FPS" ? "OS FPS" : "FPS", fields.fps, fields.fps_tip);
+  cell(0, 0, !monitor_ink && std::string_view(fields.fps_label) == "OS FPS" ? "OS FPS" : "FPS", fields.fps, fields.fps_tip);
   cell(0, 1, "1%L", fields.low, "1% LOW");
   cell(0, 2, "Base", fields.base,kFrameReceiptHelp);
   cell(1, 0, "PCL", fields.pcl,kPclReceiptHelp);

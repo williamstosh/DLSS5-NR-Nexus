@@ -1247,6 +1247,9 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
             &&notices.active[N::SINGLE_COLOR]&&notices.active[N::HOOK],
             "the shared actual FG restart projection counts input/enable/algorithm/single-color/hooks exactly once, even with changed model and engine");
       }
+      static_assert(ui::kMonitorValueInk.x==1.f && ui::kMonitorValueInk.y==1.f && ui::kMonitorValueInk.z==1.f
+          && ui::kMonitorLabelInk.x>=.9f && ui::kMonitorLabelInk.y>=.9f && ui::kMonitorLabelInk.z>=.9f,
+          "theme-independent monitor readings are white and their labels are near-white");
       std::puts("PASS production FG and motion defaults and saved preferences");
       {
         const auto load_fg = [&](const std::string& keys) {

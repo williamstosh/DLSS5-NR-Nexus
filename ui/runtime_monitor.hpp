@@ -183,7 +183,7 @@ inline void DrawMinimalFeatureStates(const MonitorInputs& inputs) {
   const MonitorFeatureState states[]{NrMonitorFeature(inputs.card),inputs.sr_state,inputs.fg_state};
   const float available = ImGui::GetContentRegionAvail().x;
   StyleScope muted;
-  muted.FontSize(SmallFontSize()*.90f).Color(ImGuiCol_Text,CurrentTheme().text_secondary);
+  muted.FontSize(SmallFontSize()*.90f).Color(ImGuiCol_Text,kMonitorLabelInk);
   const float font = ImGui::GetFontSize();
   float text_width = 0.f;
   for (const auto* label : labels) text_width += ImGui::CalcTextSize(label).x;
@@ -400,6 +400,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       || ImGui::GetContentRegionAvail().x < ImGui::GetFontSize() * 25.f);
   StyleScope theme;
   PushPanelTheme(theme);
+  theme.Color(ImGuiCol_Text,kMonitorValueInk);
 
   const float opacity = (std::isfinite(state->background_opacity)
       ? std::clamp(state->background_opacity, 0.f, 1.f) : .8f);
@@ -635,7 +636,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
           ImGui::GetContentRegionAvail().x,max_height);
     }else if (state->minimal) {
       instruments::DrawDefault(inputs.instruments, ImGui::GetContentRegionAvail().x, interactive);
-    }else DrawStatusMetrics(inputs.summary, ImGui::GetContentRegionAvail().x);
+    }else DrawStatusMetrics(inputs.summary, ImGui::GetContentRegionAvail().x,true);
     const auto field = [](const char* label, const std::string& value) {
       ImGui::TextWrapped("%s: %s", Tr(label), value.empty() ? Tr("Pending confirmation") : value.c_str());
     };
