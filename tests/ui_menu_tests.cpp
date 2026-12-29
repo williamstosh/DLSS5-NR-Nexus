@@ -2512,6 +2512,7 @@ int main() {
     bool preset_latin_font = false;
     const ui::MonitorInputs* monitor_fixture = nullptr;
     const update::Snapshot* update_fixture = nullptr;
+    std::function<void()> draw_scene_report;
     renodx::addons::dlss5::sr::video::Observation carrier_sr_fixture;
     const ui::MonitorInputs* resolution_observed_fixture = nullptr;
     float resolution_observed_bottom = 0.f;
@@ -2597,14 +2598,16 @@ int main() {
       ImGui::NewFrame();
       ImGui::SetNextWindowPos(ImVec2(0.f, 0.f));
       ImGui::SetNextWindowSize(ImVec2(panel_width, panel_height));
-      // The Carrier fixture stands in for the production themed child; its host window is otherwise dark.
-      if (carrier_panel) {
+      // Isolated panels stand in for the production themed child.
+      if (carrier_panel || draw_scene_report) {
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::GetTheme(runtime::ui_theme_choice.load()).bg_window);
       }
       ImGui::Begin("NR Nexus menu fixture", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar
           | ((independent_hud_fixture || synthetic_monitor_standalone)
               ? ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav : 0));
-      if (carrier_panel) ImGui::PopStyleColor();
+      if (carrier_panel || draw_scene_report) {
+        ImGui::PopStyleColor();
+      }
       auto& context = *ImGui::GetCurrentContext();
       const ImGuiStyle style_before = ImGui::GetStyle();
       const int color_depth = context.ColorStack.Size;
@@ -2683,6 +2686,15 @@ int main() {
         ui::driver_settings::DrawCarrierProfile(true);
         ImGui::EndGroup();
         snapshot_regions.insert_or_assign("carrier_controls", ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
+      } else if (draw_scene_report) {
+        runtime::RefreshUiLanguage();
+        ui::SetTheme(runtime::ui_theme_choice.load());
+        ui::StyleScope theme;
+        ui::PushPanelTheme(theme);
+        ImGui::BeginGroup();
+        draw_scene_report();
+        ImGui::EndGroup();
+        snapshot_regions.insert_or_assign("scene_report", ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
       } else if (update_fixture != nullptr) {
         runtime::RefreshUiLanguage();
         ui::SetTheme(runtime::ui_theme_choice.load());
@@ -2783,6 +2795,8 @@ int main() {
         // input's item bounds, rather than that private cursor, define layout.
         if (std::strstr(window->Name, "##preset_description_") != nullptr) continue;
         if (std::strstr(window->Name, "##issue_steps_") != nullptr
+            || std::strstr(window->Name, "##compatibility_notes_") != nullptr
+            || std::strstr(window->Name, "##compatibility_preview_") != nullptr
             || std::strstr(window->Name, "##update_original_markdown_") != nullptr) {
           // InputTextMultiline reserves cursor scrolling space beyond its
           // text viewport. Validate the editor bounds, not that private cursor.

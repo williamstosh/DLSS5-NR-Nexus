@@ -74,6 +74,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .width = 1280.f, .font = 20.f});
       scenarios.push_back({.id = "layer-view" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS),
                            .action = "layer-view", .language = language, .width = language == 14 ? 450.f : 1080.f, .font = 20.f});
+      for (const std::string action : {"scene-rules", "compatibility-report"}) {
+        scenarios.push_back({.id = action + suffix, .page = static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS),
+                             .action = action, .language = language, .width = language == 14 ? 480.f : 760.f, .font = 20.f});
+      }
       scenarios.push_back({.id = "carrier-controls" + suffix, .action = "carrier-controls", .language = language,
                            .width = (language == 14 ? 480.f : 760.f), .font = 22.f});
       scenarios.push_back({.id = "dlss-sr" + suffix, .action = "r7-dlss-sr", .language = language,
@@ -558,6 +562,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto saved_vulkan_ready = runtime::temporal_vulkan_present_ready.load();
     const bool edit_reuse_snapshot = scenario.action == "edit-reuse-enabled";
     const bool updates_snapshot = scenario.action.starts_with("updates-");
+    const bool rules_snapshot = scenario.action == "scene-rules";
+    const bool report_snapshot = scenario.action == "compatibility-report";
     const bool carrier_snapshot = scenario.action == "carrier-controls";
     const bool fg_panel_snapshot = scenario.action == "frame-generation-restart";
     const bool fg_mfg_frayxel_snapshot = scenario.action == "frame-generation-frayxel";
@@ -785,6 +791,74 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     std::optional<UnboundDxgiChain> fg_native;
     std::unique_ptr<OutputRuntimeFixture> sr_runtime;
     std::optional<OutputRuntimeFixture> fg_runtime;
+    namespace report_feed = renodx::addons::dlss5::scene_feed;
+    namespace report_db = report_feed::database;
+    namespace report_ui = runtime::compatibility_report;
+    std::unique_ptr<OutputRuntimeFixture> report_output;
+    const report_db::ViewProvider* previous_provider = nullptr;
+    bool previous_feed = false;
+    if (rules_snapshot || report_snapshot) {
+      check(runtime::issue_report::step.load() == report_ui::Step::kClosed && !runtime::issue_report::worker_active.load(),
+            "the isolated report panel starts without an active report");
+      if (rules_snapshot) {
+        static const report_db::ViewProvider provider{.share = [] {
+          static const auto view = std::make_shared<const report_db::View>(report_db::View{
+              .game_id = "sample-game", .api = "dx12", .route = "carrier",
+              .fields = {{.field = "depth", .method = "depth.copy", .state = "confirmed", .source = "shared",
+                          .score = 98, .route = "bridge", .layout = "1122334455667788"},
+                         {.field = "motion", .method = "motion.decode", .state = "learning", .source = "local",
+                          .score = 74, .en = "Check whether TAA is enabled in the game.", .zh = "请检查游戏中是否已开启 TAA。",
+                          .missing = true, .route = "carrier", .layout = "aabbccddeeff0011"}},
+              .data_version = 12, .pending_version = 13});
+          return view;
+        }};
+        previous_feed = report_feed::enabled.exchange(true);
+        previous_provider = report_db::view_provider.exchange(&provider);
+        report_output = std::make_unique<OutputRuntimeFixture>();
+        check(static_cast<bool>(report_output->output), "the rule panel has an isolated mock output");
+      } else {
+        // Seed only the in-memory editor. Collection, file and Shell actions
+        // stay untouched, including when the dashboard runs without a GPU.
+        runtime::issue_report::step = report_ui::Step::kCompatibility;
+        auto& editor = report_ui::editor;
+        editor = {};
+        auto& input = editor.report;
+        input.id = "community-2026-01-02-sample";
+        input.date = "2026-01-02";
+        input.game_id = "sample-game";
+        input.api = "dx12";
+        input.route = "carrier";
+        input.gpu = "Sample GPU";
+        input.driver = "1.0";
+        input.scene_feed = input.nr_requested = true;
+        input.results[0] = {.status = report_ui::submission::Status::PASSED, .motion = "nvof", .depth = "discovered"};
+        input.rules = Json::parse(R"([{
+          "rule_id":"sample-motion","revision":1,"game_id":"sample-game","game_build":null,"engine":"Sample",
+          "api":"dx12","route":"carrier","layout":"aabbccddeeff0011","match":{},"settings":[],"sources":[],"history":[],
+          "fields":[{"field":"motion","method":"motion.decode","format":34,"value":"plain/uv/x-/y-","words":[],
+                     "confidence":{"score":0,"state":"learning","source":"local","evidence_ids":[],
+                                   "verified_sessions":0,"layout":"aabbccddeeff0011","last_verified_at":null,"contradictions":0}}]
+        }])");
+        input.notes = scenario.language == 14 ? "DemoPlayer 在关闭 TAA 后使用运动估算。" : "DemoPlayer used motion estimation with TAA off.";
+        std::memcpy(editor.game_id, input.game_id.c_str(), input.game_id.size() + 1);
+        std::memcpy(editor.notes, input.notes.c_str(), input.notes.size() + 1);
+      }
+      draw_scene_report = [&] {
+        if (report_output) {
+          const auto output = report_output->output;
+          const auto now = runtime::SteadyNowNs();
+          const auto sequence = static_cast<uint64_t>(ImGui::GetFrameCount());
+          const report_feed::Frame base{.output = output, .source = {.source = 5, .generation = 1, .sequence = sequence},
+                                        .time = {.ticks = now, .clock = 1}, .region = {.width = 1920, .height = 1080}};
+          const auto plan = report_feed::Resolve(base, {.nr = true, .allow_estimation = true},
+              {.depth = true, .exact_view = true, .depth_source = report_feed::Source::DISCOVERED});
+          report_feed::Observe(base, output.generation, plan, now);
+          report_feed::Record(output, output.generation, sequence, report_feed::Consumer::NR,
+                              report_feed::Source::NVOF, report_feed::Source::DISCOVERED);
+        }
+        runtime::DrawIssueReport(report_output.get());
+      };
+    }
     fg_panel::Settings saved_fg_confirmation;
     decltype(runtime::independent_fg_saved.parameters) saved_fg_parameters;
     decltype(runtime::independent_fg_saved.expected) saved_fg_disk_expected;
@@ -1402,7 +1476,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     if (scenario.action != "doc-default" && scenario.action != "r7-common"
         && runtime::ui_menu_page != static_cast<int>(ui::menu_navigation::Page::OVERVIEW)
-        && !hdr_snapshot && !edit_reuse_snapshot && !synthetic_window && !updates_snapshot && !carrier_snapshot && !fg_runtime) {
+        && !hdr_snapshot && !edit_reuse_snapshot && !synthetic_window && !updates_snapshot && !carrier_snapshot
+        && !draw_scene_report && !fg_runtime) {
       // Settings pages expose the fold toolbar; Overview deliberately has none.
       click(find(collapsed ? "collapse_all" : "expand_all"));
     }
@@ -5159,6 +5234,36 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       settle();
       interaction = "Production Carrier queue, source settings and driver profile controls with synthetic source saves and PID profiles";
     }
+    if (draw_scene_report) {
+      if (rules_snapshot) {
+        const auto disclosure = find("scene_feed_rules");
+        if (!(disclosure.status & ImGuiItemStatusFlags_Opened)) {
+          click(disclosure);
+        }
+        interaction = "expand production Scene Feed rules with a synthetic missing motion signal and NR fallback";
+      } else {
+        auto& editor = report_ui::editor;
+        const renodx::addons::dlss5::report::Redaction privacy{.user = "DemoPlayer"};
+        editor.preview = report_ui::submission::Serialize(editor.report, privacy);
+        check(!editor.preview.empty(), "the synthetic editor has a reviewable report");
+        settle();
+        click(find(ui::Tr("Include GPU and driver")));
+        check(!editor.report.include_hardware && editor.preview.empty() && !find(ui::Tr("Preview report")).disabled,
+              "editing the real hardware checkbox invalidates the previous review");
+        // Generate the exact reviewed bytes without dispatching a collection or export job.
+        editor.preview = report_ui::submission::Serialize(editor.report, privacy);
+        check(editor.preview.find("<user>") != std::string::npos && editor.preview.find("DemoPlayer") == std::string::npos
+                  && editor.preview.find("Sample GPU") == std::string::npos && editor.preview.find("sample-motion") == std::string::npos,
+              "preview redacts the synthetic alias and omits deselected hardware and local rules");
+        editor.fallback = report_ui::submission::BuildDraft(editor.report, privacy, editor.preview).fallback;
+        interaction = "edit the real hardware checkbox and preview a fixed redacted report in memory";
+      }
+      io.AddMousePosEvent(-100.f, -100.f);
+      settle();
+      panel_height = std::ceil(snapshot_regions.at("scene_report").Max.y + font_size);
+      io.DisplaySize.y = panel_height;
+      settle();
+    }
     if (updates_snapshot) {
       interaction = "production update panel; synthetic update state without network or file actions";
       for (const char* id : {"update_check", "update_choose_directory", "update_open_directory"}) {
@@ -6379,6 +6484,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       regions[name] = {(std::max)(0.f, rect.Min.x - 4.f), (std::max)(0.f, rect.Min.y - 4.f),
                        (std::min)(panel_width, rect.Max.x + 4.f), (std::min)(panel_height, rect.Max.y + 4.f)};
     }
+    if (draw_scene_report) {
+      const auto bounds = snapshot_regions.at("scene_report");
+      check(bounds.Min.x >= 0.f && bounds.Max.x <= panel_width && bounds.Min.y >= 0.f && bounds.Max.y <= panel_height
+                && !runtime::issue_report::worker_active.load(), "the complete report panel is visible without starting a worker");
+      if (rules_snapshot) {
+        const auto shows = [&](const char* text) {
+          return std::ranges::any_of(rendered_text, [&](const auto& item) { return item.text.find(text) != std::string::npos; });
+        };
+        char current[128]{}, pending[128]{};
+        std::snprintf(current, sizeof(current), ui::Tr(ui::text::kUpdateCurrentVersion), "12");
+        std::snprintf(pending, sizeof(pending), ui::Tr("Version %s takes effect on the next launch."), "13");
+        check(shows(current) && shows(pending) && shows("Bridge") && shows("Carrier")
+                  && shows(ui::Tr("Direct read available")) && shows(ui::Tr("Learning"))
+                  && shows(ui::Tr("Check game settings")) && shows("TAA")
+                  && !find(ui::Tr("Submit compatibility report")).disabled,
+              "expanded rule details include the route, state, versions and qualified settings advice");
+      } else {
+        const auto& editor = report_ui::editor;
+        const auto* draft = editor.fallback ? ui::text::kReportPlainIssue : "Open GitHub draft";
+        check(!find("##compatibility_game").disabled && !find("##compatibility_notes").disabled
+                  && !find(ui::Tr("Include local rules")).disabled && !find("##compatibility_preview").disabled
+                  && !find(ui::Tr("Save JSON locally")).disabled && !find(ui::Tr(draft)).disabled,
+              "the report remains editable and shows both manual export choices");
+      }
+    }
     if (updates_snapshot) {
       check(snapshot_regions.contains("updates") && snapshot_regions.at("updates").Max.y <= panel_height,
             "the captured update panel fits within the fixture viewport");
@@ -6485,6 +6615,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           {"background_opacity", scenario.monitor_opacity}, {"history_seconds", 30}};
     }
     if (long_page) entry["checks"]["zero_scroll"] = true;
+    if (draw_scene_report) {
+      entry["checks"][rules_snapshot ? "rule_versions_routes_and_advice" : "report_edit_and_redaction"] = true;
+    }
     if (carrier_snapshot) {
       entry["checks"]["carrier_queue_pending_match_and_mismatch"] = true;
       entry["checks"]["driver_profile_selection_and_editability"] = true;
@@ -6976,6 +7109,18 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     synthetic_monitor_independent = false;
     synthetic_monitor_summary_width = 0.f;
     update_fixture = nullptr;
+    if (draw_scene_report) {
+      draw_scene_report = {};
+      if (rules_snapshot) {
+        report_feed::Forget(report_output->output);
+        report_output.reset();
+        report_db::view_provider = previous_provider;
+        report_feed::enabled = previous_feed;
+      } else {
+        report_ui::editor = {};
+        runtime::issue_report::step = report_ui::Step::kClosed;
+      }
+    }
     if (carrier_snapshot) {
       carrier_panel.reset();
       carrier_sr_fixture = {};

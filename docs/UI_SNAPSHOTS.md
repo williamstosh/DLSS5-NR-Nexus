@@ -11,6 +11,7 @@
 ./tools/preview-ui.ps1 -Mode Full                           # 重要布局／主题重构
 ./tools/preview-ui.ps1 -Scenario quality                    # 单页的登记场景
 ./tools/preview-ui.ps1 -Scenario model-dropdown,preset-save # 精确场景
+./tools/preview-ui.ps1 -Scenario scene-rules-en,scene-rules-zh,compatibility-report-en,compatibility-report-zh
 ./tools/preview-ui.ps1 -Scenario dlss-sr-en,dlss-sr-zh     # 统一 DLSS 超分控件与驱动反馈
 ./tools/preview-ui.ps1 -Scenario video-sr-en,video-sr-zh   # VSR 放大、同分辨率去模糊与 NR 顺序
 ./tools/preview-ui.ps1 -Scenario sdr-hdr-en,sdr-hdr-zh      # HDR 后端切换、HUD 保护和实际输出状态
@@ -55,6 +56,11 @@ VSR 的 Quick 场景 `video-sr-en` 演示从 1920×1080 放大到 3840×2160，`
 `foveated-monitor-en` 与 `foveated-monitor-zh` 验证 F11 详细视图把选中的工作比例、实际送模尺寸与当前布局分列。使用合成的已完成状态分别核对中心采样和回落常规布局；真实工作尺寸另由原生阶段夹具验证。
 
 `motion-estimator-en` 和 `motion-estimator-zh` 在「通用 → 场景数据」操作实际运动估算控件，核对选项顺序、保存值和 NVOF 标签。英中原图同时显示 Scene Feed 开启、画面运动分层和检测静止界面元素默认关闭。
+
+诊断页的四个 Quick 场景在独立面板中调用生产报告控件，捕获区域为 `scene_report`。英文宽度为 760 像素，简体中文为 480 像素。
+
+- `scene-rules-en` 和 `scene-rules-zh` 展开场景感知规则，显示当前版本、下次启动生效的版本、Bridge 已确认的深度规则和 Carrier 正在学习的运动规则。夹具提供合成缺失信号和同帧 NR 使用 NVOF 的回执，由实际提示逻辑判断是否显示 TAA 设置建议。
+- `compatibility-report-en` 和 `compatibility-report-zh` 取消勾选显卡与驱动信息，检查旧预览失效、合成昵称脱敏和未选规则排除，并展示可编辑的报告、JSON 预览与手动导出入口。场景只在内存中准备报告，不收集本机诊断、不保存报告、不访问剪贴板、不打开浏览器或检查更新。
 
 `amd-flow-feedback-en` 和 `amd-flow-feedback-zh` 在 480 像素宽的画质页选中高质量，通过合成回执核对高质量已生效、回退后的常规已生效、正在准备高质量和待确认四种状态。独立补帧领用高质量运动时，画质页在领用行显示档位，分析尺寸回退原因通过悬停查看。诊断页直接显示回退原因、采样预留量和重访执行量及各自的申请量。两张快照均保留高质量已生效的画质页画面，并标记分析网格和状态区域。
 
