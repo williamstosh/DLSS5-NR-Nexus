@@ -55,9 +55,9 @@ inline void BeginFocus(int page, bool transfer) {
     focus.requested.reset();
     focus.page = page;
     focus.first_visible = true;
-  } else if (transfer && focus.selected) {
+  } else if (transfer) {
     focus.requested = focus.selected;
-    focus.first_visible = false;
+    focus.first_visible = !focus.selected.has_value();
   }
   focus.candidates.clear();
   focus.scrolling = nullptr;
@@ -127,7 +127,8 @@ inline void FinishScroll() {
   const auto active = std::ranges::find_if(focus.candidates, [&](const auto& candidate) {
     return candidate.key == focus.selected;
   });
-  if (active != focus.candidates.end() && visible(*active)) return;
+  if (active != focus.candidates.end()
+      && (active->window != focus.scrolling || visible(*active))) return;
   // Choose the item nearest the entering viewport edge without changing the
   // setting selected by a prior A press.
   const FocusCandidate* best = nullptr;

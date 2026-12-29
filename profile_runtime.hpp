@@ -1593,6 +1593,8 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
                                 ImVec2(width, 0.f), active == i, true)) {
         selected = i;
       }
+      ui::controller::Track("official_profile", static_cast<unsigned>(i),
+                            loaded && writable && !applying && pending_action == Action::NONE && !blocked[i]);
       ImGui::EndDisabled();
       // Each official context popup belongs to its stable segment identity.
       ImGui::PushID(labels[i]);
@@ -1649,6 +1651,8 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float wid
                                 ImVec2(width, 0.f), active == i)) {
         chosen_custom = i;
       }
+      ui::controller::Track("custom_profile", static_cast<unsigned>(i),
+                            loaded && writable && !applying && pending_action == Action::NONE && !blocked[i]);
       ImGui::EndDisabled();
       DrawSlotContext(i, unavailable[i]);
       ImGui::PopID();

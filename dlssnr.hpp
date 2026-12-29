@@ -46108,9 +46108,11 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
     const char* fold_hint = (ui_menu_page == 0 || ui_menu_page == 1 || ui_menu_page == 4
         ? ui::Tr("Advanced groups on this page or the current Pass. Common settings stay visible.") : "");
     const bool expand = ImGui::Button((std::string(expand_label) + "###expand_all").c_str());
+    ui::controller::Track("expand_all");
     ui::ItemTooltip("%s\n%s", ui::Tr(ui::text::kExpandAll), fold_hint);
     ImGui::SameLine();
     const bool collapse = ImGui::Button((std::string(collapse_label) + "###collapse_all").c_str());
+    ui::controller::Track("collapse_all");
     ui::ItemTooltip("%s\n%s", ui::Tr(ui::text::kCollapseAll), fold_hint);
     if (expand || collapse) {
       ui::FoldScope& scope = ui::fold_scopes[ui::fold_scope];
@@ -46123,10 +46125,13 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         ui_reset_target = *page_reset;
         ui_reset_open = true;
       }
+      ui::controller::Track("reset_page");
       ui::ItemTooltip("%s", ui::Tr("Restore page defaults"));
     }
   }
-  if (ImGui::BeginChild("##nr_settings", ImVec2(0.f, 0.f), ImGuiChildFlags_None,
+  // The settings scroller and its page tools form one native navigation
+  // scope; no child-window activation is needed to cross their boundary.
+  if (ImGui::BeginChild("##nr_settings", ImVec2(0.f, 0.f), ImGuiChildFlags_NavFlattened,
                         ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
     ImGui::PushTextWrapPos(0.f);
     const bool new_page = menu_host.scroll_page != ui_menu_page;
@@ -46486,7 +46491,7 @@ inline void DrawSharedMenuHost(reshade::api::effect_runtime* runtime, MenuHostSt
                                                                     : ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     profile_ui::slot_menu_bounds = {.position = ImGui::GetWindowPos(), .size = ImGui::GetWindowSize()};
     if (ImGui::BeginChild("##nr_panel", ImVec2(0.f, 0.f),
-                          ImGuiChildFlags_AlwaysUseWindowPadding, scroll_flags)) {
+                          ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened, scroll_flags)) {
       // Every line of text wraps at the column's (the classic layout: the
       // panel's) edge.  Through v8.5.0-rc9 only some blocks did: a readout
       // after a row label, a translated hint and most Developer-view lines
@@ -46587,6 +46592,7 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
   const bool opening = !menu_host.floating_seen;
   if (opening) {
     menu_host.active = Surface::FLOATING;
+    menu_host.transfer = true;
     if (monitor_visible_preference.load()) monitor_requested = true;
     monitor_observation_epoch.fetch_add(1);
     menu_host.floating_seen = true;
