@@ -367,13 +367,14 @@ class NnmConfigHarness {
             var importedUi=svc.ImportPreset(modern,portable);
             Check(importedUi.Count==1&&importedUi["UiAnimations"]=="1"&&!modern.ImportedUnknown.ContainsKey("Bridge.Enabled"),"local-only keys stay out of imported shared presets");
             if(triggerChords){
-                Check(Convert.ToInt32(portableSettings[chord.Key])==0x3F3FF,"portable Full preserves trigger chord bits");
+                var portableChord=extendedChords?0xFFF3FF:0x3F3FF;
+                Check(Convert.ToInt32(portableSettings[chord.Key])==portableChord,"portable Full preserves the actual available chord bits");
                 Check(svc.Save(modern,Change(chord.Key,"48")).Status=="Saved","legacy default remains writable");
                 modern=svc.Open(exe,version,modernIni);
                 var triggerRestore=svc.ImportPreset(modern,triggerPortable);
-                Check(triggerRestore.ContainsKey(chord.Key)&&triggerRestore[chord.Key]==(0x3F3FF).ToString()
+                Check(triggerRestore.ContainsKey(chord.Key)&&triggerRestore[chord.Key]==portableChord.ToString()
                     &&svc.Save(modern,triggerRestore).Status=="Saved"
-                    &&Field(svc.Open(exe,version,modernIni),chord.Key).Value==(0x3F3FF).ToString(),"portable proxy round trip retains analog trigger chord bits");
+                    &&Field(svc.Open(exe,version,modernIni),chord.Key).Value==portableChord.ToString(),"portable proxy round trip retains analog trigger and available expanded chord bits");
                 modern=svc.Open(exe,version,modernIni);
             }
             var recipe=svc.PresetValues(modern,"official_balanced");
