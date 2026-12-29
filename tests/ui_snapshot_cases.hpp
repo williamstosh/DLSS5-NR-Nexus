@@ -57,6 +57,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             .width = language == 14 ? 450.f : 1080.f, .font = 20.f, .passes = 2});
       }
     }
+    for (const auto& theme : ui::kThemes) {
+      for (bool wide : {true, false}) {
+        scenarios.push_back({.id = std::string("concept-glass-") + theme.slug + (wide ? "-wide" : "-narrow"),
+            .action = "concept-glass", .theme = theme.id, .language = wide ? 1 : 14,
+            .width = wide ? 1280.f : 450.f, .font = 20.f});
+      }
+    }
     for (const char* action : {"updates-checking", "updates-available", "updates-error",
                                "updates-downloading", "updates-complete"}) {
       scenarios.push_back({.id = action, .page = 3, .action = action});
@@ -719,7 +726,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     runtime::RefreshUiLanguage();
     const auto production_page = [&] {
       using Page = ui::menu_navigation::Page;
-      if (scenario.action == "six-page" || scenario.action == "floating-host" || scenario.action == "gamepad-host") return static_cast<Page>(scenario.page);
+      if (scenario.action == "six-page" || scenario.action == "floating-host" || scenario.action == "gamepad-host"
+          || scenario.action == "concept-glass") return static_cast<Page>(scenario.page);
       if (scene_overview) return Page::OVERVIEW;
       if (scene_upscale) return Page::UPSCALING;
       if (sr_snapshot || video_sr_snapshot) return Page::UPSCALING;
@@ -1934,6 +1942,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(runtime::floating_menu_open && pad::gamepad_mode
                   && runtime::menu_host.drawn == runtime::MenuHostState::Surface::FLOATING,
               "real gamepad chord opens floating Nexus without the ReShade overlay");
+        auto* window = ImGui::FindWindowByName(NR_NEXUS_ADDON_NAME "###nr_nexus_floating");
+        for (unsigned size : {2u, 3u}) {
+          runtime::menu_host.resize_request = size;
+          frame(); frame();
+          const auto center = ImVec2(window->Pos.x + window->Size.x * .5f, window->Pos.y + window->Size.y * .5f);
+          check(std::abs(center.x - io.DisplaySize.x * .5f) <= 1.f
+                    && std::abs(center.y - io.DisplaySize.y * .5f) <= 1.f,
+                "controller's explicit larger sizes are centered, not expanded from the previous top-left");
+        }
+        runtime::menu_host.resize_request = 2;
+        frame(); frame();
       }
       press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
       if (runtime::ui_menu_page != static_cast<int>(Page::NEURAL_RENDERING)) {
@@ -1963,6 +1982,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
       }
       check(nav_context->NavId == nr_switch, "native controller focus reaches the real NR enable switch");
+      const auto expand = find("expand_all").id;
+      const auto collapse = find("collapse_all").id;
+      const auto reset = find("reset_page").id;
+      const auto toolbar = [&] { return nav_context->NavId == expand || nav_context->NavId == collapse
+          || nav_context->NavId == reset; };
+      for (int n = 0; n < 8 && !toolbar(); ++n) press(XINPUT_GAMEPAD_DPAD_UP);
+      check(toolbar(), "D-pad reaches the actual page tools from the settings child without A activation");
+      for (int n = 0; n < 8 && nav_context->NavId != nr_switch; ++n) press(XINPUT_GAMEPAD_DPAD_DOWN);
+      check(nav_context->NavId == nr_switch, "D-pad returns from page tools into the actual settings without A activation");
+      io.AddMousePosEvent(160.f, 160.f); frame(); frame();
+      check(!pad::gamepad_mode, "mouse movement switches the real menu away from controller navigation");
+      io.AddMousePosEvent(161.f, 161.f); frame(); frame();
+      press(XINPUT_GAMEPAD_DPAD_DOWN);
+      check(pad::gamepad_mode, "controller direction resumes the same native menu navigation after mouse use");
+      for (int n = 0; n < 8 && nav_context->NavId != nr_switch; ++n) press(XINPUT_GAMEPAD_DPAD_UP);
+      check(nav_context->NavId == nr_switch, "input mode changes leave the actual settings reachable");
       const bool requested = runtime::enabled.load();
       press(XINPUT_GAMEPAD_A);
       check(runtime::enabled.load() != requested, "A activates the real NR setting");
@@ -2173,6 +2208,64 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         lv::SetRequest(previous);
         lv::SetDetailsWanted(detail_previous);
         lv::ForgetConsumed(0);
+      };
+    }
+    if (scenario.action == "concept-glass") {
+      const bool wide = scenario.id.ends_with("-wide");
+      const auto display = io.DisplaySize;
+      const auto old_overlay = runtime::hud_overlay_open.load();
+      const auto old_hdr = runtime::kSetHdrBackend.Get();
+      const auto old_active = profile::active;
+      const auto old_monitor = runtime::monitor_requested.load();
+      runtime::monitor_requested = false;
+      runtime::menu_host = {};
+      runtime::floating_menu_open = wide;
+      runtime::hud_overlay_open = !wide;
+      floating_menu_fixture = wide;
+      embedded_menu_fixture = !wide;
+      concept_background_fixture = true;
+      panel_width = wide ? 1280.f : 450.f;
+      panel_height = 760.f;
+      io.DisplaySize = ImVec2(1280.f, 800.f);
+      if (wide) runtime::menu_host.resize_request = 3;
+      profile::active = 1;  // visual fixture: show the selected slot without applying a game configuration
+      frame(); frame(); frame();
+      const auto* body = menu_settings_window();
+      const auto monitor = find("status_details");
+      const auto custom = find("##custom_slot");
+      check(monitor.rect.Min.y >= custom.rect.Max.y, "monitor action follows the custom slot row in both hosts");
+      check(items.contains(setting_value_id(body, runtime::kSetHdrBackend)),
+            "Overview draws the production HDR quick switch");
+      if (wide && scenario.theme == ui::ThemeId::NEON_VIOLET) {
+        runtime::kSetHdrBackend.Store(2.f);
+        frame(); frame();
+        click(items.at(setting_value_id(menu_settings_window(), runtime::kSetHdrBackend)));
+        check(runtime::kSetHdrBackend.Get() == 0.f, "Overview switch disables the actual configured HDR converter");
+        click(items.at(setting_value_id(menu_settings_window(), runtime::kSetHdrBackend)));
+        check(runtime::kSetHdrBackend.Get() == 2.f, "Overview switch restores the last selected HAnS converter");
+        runtime::kSetHdrBackend.Commit(old_hdr);
+        frame(); frame();
+      }
+      if (wide) {
+        const auto* window = ImGui::FindWindowByName(NR_NEXUS_ADDON_NAME "###nr_nexus_floating");
+        const auto background = ui::ToU32(ui::CurrentTheme().PanelBackground());
+        check(window && std::ranges::any_of(window->DrawList->VtxBuffer, [&](const auto& vertex) {
+                return vertex.col == background;
+              }), "actual independent window submits the single translucent backdrop");
+      }
+      interaction = "native production Overview on controlled bright/dark synthetic background; embedded parent remains the host's window";
+      restore_floating_fixture = [&, display, old_overlay, old_hdr, old_active, old_monitor] {
+        runtime::floating_menu_open = false;
+        runtime::CloseFloatingMenu();
+        runtime::hud_overlay_open = old_overlay;
+        runtime::monitor_requested = old_monitor;
+        runtime::kSetHdrBackend.Commit(old_hdr);
+        profile::active = old_active;
+        floating_menu_fixture = false;
+        embedded_menu_fixture = true;
+        concept_background_fixture = false;
+        io.DisplaySize = display;
+        runtime::menu_host = {};
       };
     }
     if (scenario.action == "six-page") {

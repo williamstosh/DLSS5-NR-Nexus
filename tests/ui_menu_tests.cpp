@@ -2585,6 +2585,7 @@ int main() {
     };
     bool floating_menu_fixture = false;
     bool embedded_menu_fixture = true;
+    bool concept_background_fixture = false;
     std::optional<ui::controller::Sample> controller_fixture;
     const auto frame = [&](const ui::StatusCard* diagnostic_case = nullptr) {
       items.clear();
@@ -2596,14 +2597,28 @@ int main() {
       tooltip_text.clear();
       ImGui::GetStyle().FontSizeBase = font_size;
       ImGui::NewFrame();
-      ImGui::SetNextWindowPos(ImVec2(0.f, 0.f));
+      if (concept_background_fixture) {
+        // A controlled bright/dark image behind the unchanged production UI,
+        // not a simulated screenshot of any actual game.
+        auto* scene = ImGui::GetBackgroundDrawList();
+        constexpr ImU32 colors[]{IM_COL32(31, 41, 65, 255), IM_COL32(175, 144, 111, 255),
+                                 IM_COL32(62, 102, 110, 255), IM_COL32(235, 218, 187, 255)};
+        const float tile = io.DisplaySize.x / 8.f;
+        for (int i = 0; i < 8; ++i) {
+          scene->AddRectFilledMultiColor(ImVec2(tile * i, 0.f), ImVec2(tile * (i + 1), io.DisplaySize.y),
+              colors[i % 4], colors[(i + 1) % 4], colors[(i + 2) % 4], colors[(i + 3) % 4]);
+        }
+      }
+      ImGui::SetNextWindowPos(concept_background_fixture && embedded_menu_fixture
+          ? ImVec2(io.DisplaySize.x - panel_width - 24.f, 16.f) : ImVec2(0.f, 0.f));
       ImGui::SetNextWindowSize(ImVec2(panel_width, panel_height));
       // Isolated panels stand in for the production themed child.
       if (carrier_panel || draw_scene_report) {
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::GetTheme(runtime::ui_theme_choice.load()).bg_window);
       }
       ImGui::Begin("NR Nexus menu fixture", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar
-          | ((independent_hud_fixture || synthetic_monitor_standalone)
+          | ((independent_hud_fixture || synthetic_monitor_standalone
+              || (concept_background_fixture && !embedded_menu_fixture))
               ? ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav : 0));
       if (carrier_panel || draw_scene_report) {
         ImGui::PopStyleColor();
