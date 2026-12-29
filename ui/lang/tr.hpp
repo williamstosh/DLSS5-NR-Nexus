@@ -3128,6 +3128,7 @@ inline constexpr Translation kTr[] = {
     {"Update history", "Güncelleme geçmişi"},
     {"Full release notes", "Tam sürüm notları"},
     {"Official release", "Resmî sürüm"},
+    {"See what's new in %s", "%s sürümündeki yeniliklere bakın"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

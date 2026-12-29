@@ -3128,6 +3128,7 @@ inline constexpr Translation kTh[] = {
     {"Update history", "ประวัติการอัปเดต"},
     {"Full release notes", "บันทึกประจำรุ่นฉบับเต็ม"},
     {"Official release", "รุ่นทางการ"},
+    {"See what's new in %s", "ดูสิ่งใหม่ใน %s"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

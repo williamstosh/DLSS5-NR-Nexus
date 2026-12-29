@@ -3128,6 +3128,7 @@ inline constexpr Translation kPtBr[] = {
     {"Update history", "Histórico de atualizações"},
     {"Full release notes", "Notas completas da versão"},
     {"Official release", "Versão oficial"},
+    {"See what's new in %s", "Veja as novidades da versão %s"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

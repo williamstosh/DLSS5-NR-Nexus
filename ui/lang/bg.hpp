@@ -3128,6 +3128,7 @@ inline constexpr Translation kBg[] = {
     {"Update history", "История на актуализациите"},
     {"Full release notes", "Пълни бележки към версията"},
     {"Official release", "Официална версия"},
+    {"See what's new in %s", "Вижте новото във версия %s"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

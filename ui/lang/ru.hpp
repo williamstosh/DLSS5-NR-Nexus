@@ -3128,6 +3128,7 @@ inline constexpr Translation kRu[] = {
     {"Update history", "История обновлений"},
     {"Full release notes", "Полные примечания к выпуску"},
     {"Official release", "Официальный выпуск"},
+    {"See what's new in %s", "Что нового в %s"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

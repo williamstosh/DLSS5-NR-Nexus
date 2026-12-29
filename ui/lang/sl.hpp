@@ -3128,6 +3128,7 @@ inline constexpr Translation kSl[] = {
     {"Update history", "Zgodovina posodobitev"},
     {"Full release notes", "Celotne opombe ob izdaji"},
     {"Official release", "Uradna izdaja"},
+    {"See what's new in %s", "Poglejte novosti v %s"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

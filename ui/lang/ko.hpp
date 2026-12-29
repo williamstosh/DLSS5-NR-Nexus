@@ -3128,6 +3128,7 @@ inline constexpr Translation kKo[] = {
     {"Update history", "업데이트 기록"},
     {"Full release notes", "전체 릴리스 노트"},
     {"Official release", "공식 릴리스"},
+    {"See what's new in %s", "%s의 새로운 기능 보기"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

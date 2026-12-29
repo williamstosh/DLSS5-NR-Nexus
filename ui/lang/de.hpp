@@ -3128,6 +3128,7 @@ inline constexpr Translation kDe[] = {
     {"Update history", "Update-Verlauf"},
     {"Full release notes", "Vollständige Versionshinweise"},
     {"Official release", "Offizielle Version"},
+    {"See what's new in %s", "Neues in %s ansehen"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

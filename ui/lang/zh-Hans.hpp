@@ -3138,6 +3138,7 @@ inline constexpr Translation kZhHans[] = {
     {"Update history", "更新历史"},
     {"Full release notes", "完整发布说明"},
     {"Official release", "正式版本"},
+    {"See what's new in %s", "查看 %s 新功能"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -3128,6 +3128,7 @@ inline constexpr Translation kFr[] = {
     {"Update history", "Historique des mises à jour"},
     {"Full release notes", "Notes de version complètes"},
     {"Official release", "Version officielle"},
+    {"See what's new in %s", "Voir les nouveautés de %s"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -3128,6 +3128,7 @@ inline constexpr Translation kEs[] = {
     {"Update history", "Historial de actualizaciones"},
     {"Full release notes", "Notas completas de la versión"},
     {"Official release", "Versión oficial"},
+    {"See what's new in %s", "Ver novedades de %s"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

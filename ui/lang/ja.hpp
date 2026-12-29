@@ -3128,6 +3128,7 @@ inline constexpr Translation kJa[] = {
     {"Update history", "更新履歴"},
     {"Full release notes", "完全なリリースノート"},
     {"Official release", "正式版"},
+    {"See what's new in %s", "%s の新機能を見る"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

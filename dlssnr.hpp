@@ -46394,6 +46394,14 @@ inline bool DrawWelcomeCard() {
       ui::DrawShortcutSentence(line, chord);
       ImGui::TextWrapped("%s", ui::Tr("Help improve the game knowledge base from Overview."));
     }
+    if (!ui::CurrentReleaseHighlights().empty()) {
+      char label[192]{};
+      std::snprintf(label, sizeof(label), ui::Tr("See what's new in %s"), NR_NEXUS_VERSION);
+      if (ui::TreeNode("welcome_highlights", label)) {
+        ui::DrawReleaseHighlights(ui::CurrentReleaseHighlights());
+        ImGui::TreePop();
+      }
+    }
     ImGui::PopTextWrapPos();
     {
       ui::StyleScope button;

@@ -3128,6 +3128,7 @@ inline constexpr Translation kIt[] = {
     {"Update history", "Cronologia aggiornamenti"},
     {"Full release notes", "Note di rilascio complete"},
     {"Official release", "Versione ufficiale"},
+    {"See what's new in %s", "Scopri le novità di %s"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
