@@ -91,7 +91,11 @@ BOOL SourceSwap(HDC dc, Function original) noexcept {
   auto requested = hot_fullscreen_window.load(std::memory_order_relaxed);
   if (outermost && result && requested && requested == target.window
       && hot_fullscreen_window.compare_exchange_strong(requested, nullptr)) {
-    wgl::AdoptExclusive(requested);
+    [[maybe_unused]] const auto adopted = wgl::AdoptExclusive(requested);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    companion::message(companion::level::info, "NR-WGL-SWAP/1 hot-handoff outer=1 window=%p adopted=%u",
+                       requested, unsigned(adopted));
+#endif
   }
   SetLastError(last_error);
   return result;
@@ -247,9 +251,16 @@ extern "C" BOOL WINAPI NexusWglExclusiveV1(HWND window) {
   if (wgl::ReadExclusive(window) || (bridge::engine_display::owner && bridge::engine_display::ledger.OwnsWindow(window))) {
     return TRUE;
   }
-  if (window && scoped && wgl::ledger.HasNativeHandoff()) {
-    hot_fullscreen_window.store(window, std::memory_order_relaxed);
+  const bool pending = window && scoped && wgl::ledger.HasNativeHandoff();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  static std::atomic_int last{-1};
+  const int state = pending ? 1 : scoped ? 0 : 2;
+  if (last.exchange(state) != state) {
+    companion::message(companion::level::info, "NR-WGL-SWAP/1 hot-handoff request pending=%u scoped=%u window=%p",
+                       unsigned(pending), unsigned(scoped), window);
   }
+#endif
+  if (pending) hot_fullscreen_window.store(window, std::memory_order_relaxed);
   return FALSE;
 }
 

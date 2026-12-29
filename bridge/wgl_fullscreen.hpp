@@ -150,15 +150,15 @@ class WglFullscreen {
     Display before{};
     if (!candidate) {
       if (report) io.Pass(caller.module ? Native::STATE : Native::ORIGIN, mode);
-      return Forward(caller, target, mode, flags, !window && !parameter, call);
+      return Forward(caller, target, mode, flags, !window && !parameter, io, call);
     }
     if (!io.Read(target, before)) {
       if (report) io.Pass(Native::DISPLAY, mode);
-      return Forward(caller, target, mode, flags, !window && !parameter, call);
+      return Forward(caller, target, mode, flags, !window && !parameter, io, call);
     }
     if (mode && !Supported(*mode, before.current)) {
       if (report) io.Pass(Native::MODE, mode);
-      return Forward(caller, target, mode, flags, !window && !parameter, call);
+      return Forward(caller, target, mode, flags, !window && !parameter, io, call);
     }
     if (leave) {
       const auto& original = before.current;
@@ -174,7 +174,7 @@ class WglFullscreen {
           ++generation_;
         }
       }
-      if (!paired) return Forward(caller, target, mode, flags, !window && !parameter, call);
+      if (!paired) return Forward(caller, target, mode, flags, !window && !parameter, io, call);
       io.Trace(Action::LEAVE, before, mode, DISP_CHANGE_SUCCESSFUL);
       return DISP_CHANGE_SUCCESSFUL;
     }
@@ -187,7 +187,7 @@ class WglFullscreen {
     }
     if (!candidate) {
       if (report) io.Pass(Native::OWNERSHIP, mode);
-      return Forward(caller, target, mode, flags, !window && !parameter, call);
+      return Forward(caller, target, mode, flags, !window && !parameter, io, call);
     }
     Mode copy{};
     const auto bytes = mode->dmSize == sizeof(Mode) ? sizeof(Mode) : offsetof(Mode, dmDisplayFrequency) + sizeof(DWORD);
@@ -267,6 +267,9 @@ class WglFullscreen {
       }
     }
     if (restored) io.Trace(Action::HOT_ENTER, after, &receipt.entered.current, DISP_CHANGE_SUCCESSFUL);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    else io.TraceAdoption(receipt.desktop, receipt.entered, observed, after, normal);
+#endif
     return restored;
   }
 
@@ -291,8 +294,8 @@ class WglFullscreen {
     return left.primary == right.primary && !_wcsicmp(left.name, right.name) && SameMode(left.current, right.current);
   }
 
-  template <typename Mode, typename Call>
-  LONG Forward(Caller caller, const WCHAR* target, Mode* mode, DWORD flags, bool source_request, Call call) {
+  template <typename Mode, typename Io, typename Call>
+  LONG Forward(Caller caller, const WCHAR* target, Mode* mode, DWORD flags, bool source_request, [[maybe_unused]] Io& io, Call call) {
     const bool enter = source_request && caller.module && !caller.dxvk && mode && flags == CDS_FULLSCREEN;
     const std::wstring device = target ? target : L"";
     const auto matches = [&](const NativeDisplay& entry) {
@@ -300,12 +303,14 @@ class WglFullscreen {
     };
     std::optional<NativeReceipt> prior;
     bool observe = false;
+    [[maybe_unused]] bool watched = false;
     uint64_t generation;
     {
       std::lock_guard lock(mutex_);
       generation = ++generation_;
       ++pending_;
-      observe = native_handoff_ && enter;
+      watched = native_handoff_;
+      observe = watched && enter;
       if (observe) {
         if (const auto found = std::find_if(native_.begin(), native_.end(), matches);
             found != native_.end() && found->receipt
@@ -330,6 +335,7 @@ class WglFullscreen {
     owned = owned && result == DISP_CHANGE_SUCCESSFUL
         && ReadModes(target, entered, normal) && !_wcsicmp(before.name, entered.name)
         && SameMode(normal, desktop.current);
+    [[maybe_unused]] bool recorded = false;
     {
       std::lock_guard lock(mutex_);
       --pending_;
@@ -344,6 +350,7 @@ class WglFullscreen {
           std::optional<NativeReceipt> receipt;
           if (owned && generation_ == generation) {
             receipt = NativeReceipt{caller, target != nullptr, desktop, entered};
+            recorded = true;
           }
           if (found == native_.end()) native_.push_back({device, receipt});
           else found->receipt = receipt;
@@ -352,6 +359,9 @@ class WglFullscreen {
         }
       }
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (watched) io.TraceNative(caller, flags, mode, observe, owned, recorded, desktop, entered, result);
+#endif
     return result;
   }
 
@@ -460,6 +470,32 @@ struct Win32 {
     return ready;
   }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+  template <typename Mode>
+  void TraceNative(WglFullscreen::Caller caller, DWORD flags, const Mode* mode, bool observe, bool owned, bool recorded,
+                   const WglFullscreen::Display& desktop, const WglFullscreen::Display& entered, LONG result) const {
+    reshade::log::message(reshade::log::level::info,
+        "%s native-handoff caller=%u flags=%08lx abi=%s descriptor=%u requested=%lux%lu observed=%u owned=%u recorded=%u "
+        "desktop=%lux%lu@%lu entered=%lux%lu@%lu result=%ld",
+        tag, unsigned(caller.module != nullptr), flags, std::is_same_v<Mode, DEVMODEW> ? "W" : "A",
+        caller.module && mode ? unsigned(mode->dmSize) : 0u,
+        caller.module && mode && mode->dmSize >= offsetof(Mode, dmDisplayFrequency) ? mode->dmPelsWidth : 0ul,
+        caller.module && mode && mode->dmSize >= offsetof(Mode, dmDisplayFrequency) ? mode->dmPelsHeight : 0ul,
+        unsigned(observe), unsigned(owned), unsigned(recorded),
+        desktop.current.dmPelsWidth, desktop.current.dmPelsHeight, desktop.current.dmDisplayFrequency,
+        entered.current.dmPelsWidth, entered.current.dmPelsHeight, entered.current.dmDisplayFrequency, result);
+  }
+  void TraceAdoption(const WglFullscreen::Display& desktop, const WglFullscreen::Display& entered,
+                     const WglFullscreen::Display& observed, const WglFullscreen::Display& after,
+                     const DEVMODEW& normal) const {
+    reshade::log::message(reshade::log::level::info,
+        "%s hot-handoff not-transferred desktop=%lux%lu entered=%lux%lu observed=%lux%lu after=%lux%lu registry=%lux%lu",
+        tag, desktop.current.dmPelsWidth, desktop.current.dmPelsHeight,
+        entered.current.dmPelsWidth, entered.current.dmPelsHeight,
+        observed.current.dmPelsWidth, observed.current.dmPelsHeight, after.current.dmPelsWidth, after.current.dmPelsHeight,
+        normal.dmPelsWidth, normal.dmPelsHeight);
+  }
+#endif
   template <typename Mode>
   void Trace(WglFullscreen::Action action, const WglFullscreen::Display& display, const Mode* mode, LONG result) const {
     static std::atomic_uint reported{0};
