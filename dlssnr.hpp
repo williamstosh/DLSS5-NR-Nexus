@@ -38682,6 +38682,8 @@ struct MenuHostState {
   bool floating_seen = false;
   bool focused = false;
   unsigned resize_request = 0;
+  ImVec2 floating_position{}, floating_drag_origin{};
+  std::optional<ImVec2> floating_position_request;
   uint32_t last_hdr_backend = static_cast<uint32_t>(hdr::Backend::RENOFX);
   HWND hdr_probe_window = nullptr;
   std::unique_ptr<hdr::BrightnessProbe> hdr_probe;
@@ -46081,15 +46083,9 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
 // Branding and primary navigation stay outside the settings scroller. Page
 // content consumes the existing owner receipts and configuration groups.
-inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const MonitorSnapshot& snapshot) {
-  const auto& verdict = snapshot.verdict;
-  const auto& card = snapshot.card;
-  const ui::PanelText& text = ui::kModernText;
-  const bool jump_to_diagnostics = ui_open_diagnostics;
-  if (ui_open_diagnostics) {
-    JumpUiPage(ui::menu_navigation::Page::DIAGNOSTICS);
-    ui_open_diagnostics = false;
-  }
+// The independent window uses its own brand bar as title, drag target and
+// close affordance. The embedded ReShade host keeps its own chrome.
+inline void DrawMenuBrand(bool floating) {
   // One brand / actual profile association and fixed navigation across pages.
   {
     ui::StyleScope brand;
@@ -46098,6 +46094,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
     const float font = ImGui::GetFontSize();
     const float gap = ImGui::GetStyle().ItemSpacing.x;
     const float width = ImGui::GetContentRegionAvail().x;
+    const float close_side = floating ? font * 1.14f : 0.f;
+    const float header_width = (std::max)(1.f, width - (floating ? close_side + gap : 0.f));
     const float mark = font * 1.70f;
     const auto ink = ui::ToU32(ui::CurrentTheme().accent);
     auto* draw = ImGui::GetWindowDrawList();
@@ -46126,12 +46124,12 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
     slot_style.FontSize(ui::BodyFontSize()).Color(ImGuiCol_Text, ui::CurrentTheme().MetricValueColor());
     const float slot_width = ImGui::CalcTextSize(slot.c_str()).x;
     const float chip_pad = font * .28f;
-    const float spare = width - mark - title_width - gap;
+    const float spare = header_width - mark - title_width - gap;
     if (slot_width + chip_pad * 2.f <= spare) {
-      const float x = at.x + width - slot_width - chip_pad * 2.f;
-      draw->AddRectFilled(ImVec2(x, at.y), ImVec2(at.x + width, at.y + font),
+      const float x = at.x + header_width - slot_width - chip_pad * 2.f;
+      draw->AddRectFilled(ImVec2(x, at.y), ImVec2(at.x + header_width, at.y + font),
                           ui::ToU32(ui::CurrentTheme().PanelCard()), ui::tokens::kRadiusSmall);
-      draw->AddRect(ImVec2(x, at.y), ImVec2(at.x + width, at.y + font),
+      draw->AddRect(ImVec2(x, at.y), ImVec2(at.x + header_width, at.y + font),
                     ui::ToU32(ui::CurrentTheme().accent), ui::tokens::kRadiusSmall);
       ImGui::SameLine();
       ImGui::SetCursorScreenPos(ImVec2(x + chip_pad, at.y + (font - ImGui::GetFontSize()) * .5f));
@@ -46139,7 +46137,49 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
     } else {
       ImGui::TextWrapped("%s", slot.c_str());
     }
+    if (floating) {
+      const auto after = ImGui::GetCursorScreenPos();
+      const float height = font * 1.18f;
+      ImGui::SetCursorScreenPos(at);
+      ImGui::InvisibleButton("##nexus_title_drag", ImVec2(header_width, height), ImGuiButtonFlags_MouseButtonLeft);
+      if (ImGui::IsItemActivated()) menu_host.floating_drag_origin = menu_host.floating_position;
+      if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+        const auto delta = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
+        menu_host.floating_position_request = ImVec2(menu_host.floating_drag_origin.x + delta.x,
+                                                    menu_host.floating_drag_origin.y + delta.y);
+      }
+      ImGui::SetCursorScreenPos(ImVec2(at.x + width - close_side, at.y));
+      const bool close = ImGui::InvisibleButton("##nexus_title_close", ImVec2(close_side, height),
+                                               ImGuiButtonFlags_MouseButtonLeft);
+      const auto lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+      if (ImGui::IsItemHovered()) {
+        draw->AddRectFilled(lo, hi, ui::ToU32(ImGui::IsItemActive()
+            ? ui::CurrentTheme().bg_control_active : ui::CurrentTheme().bg_control_hover),
+            ui::CurrentTheme().control_rounding);
+      }
+      const auto center = ImVec2((lo.x + hi.x) * .5f, (lo.y + hi.y) * .5f);
+      const float arm = font * .20f;
+      const auto close_ink = ui::ToU32(ui::CurrentTheme().text_primary);
+      draw->AddLine(ImVec2(center.x - arm, center.y - arm), ImVec2(center.x + arm, center.y + arm), close_ink, 1.5f);
+      draw->AddLine(ImVec2(center.x - arm, center.y + arm), ImVec2(center.x + arm, center.y - arm), close_ink, 1.5f);
+      ui::ItemTooltip("%s", ui::Tr("Close"));
+      if (close) SetFloatingMenu(false);
+      ImGui::SetCursorScreenPos(ImVec2(at.x,
+          (std::max)(after.y, at.y + height + ImGui::GetStyle().ItemSpacing.y)));
+    }
   }
+}
+
+inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const MonitorSnapshot& snapshot) {
+  const auto& verdict = snapshot.verdict;
+  const auto& card = snapshot.card;
+  const ui::PanelText& text = ui::kModernText;
+  const bool jump_to_diagnostics = ui_open_diagnostics;
+  if (ui_open_diagnostics) {
+    JumpUiPage(ui::menu_navigation::Page::DIAGNOSTICS);
+    ui_open_diagnostics = false;
+  }
+  DrawMenuBrand(menu_host.drawn == MenuHostState::Surface::FLOATING && floating_menu_open.load());
   ImGui::Separator();
   if (ui::controller::gamepad_mode) {
     const auto left = ui::controller::ButtonName(XINPUT_GAMEPAD_LEFT_SHOULDER, ui::controller::icon_style.load());
@@ -46471,6 +46511,10 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
     ImGui::TextWrapped("%s", resolution_edit::error.c_str());
   }
   if (ui_classic_layout.load()) {
+    if (menu_host.drawn == MenuHostState::Surface::FLOATING && floating_menu_open.load()) {
+      DrawMenuBrand(true);
+      ImGui::Separator();
+    }
     DrawClassicLayout(runtime, card);
   } else {
     DrawModernLayout(runtime, snapshot);
@@ -46655,6 +46699,7 @@ inline void CloseFloatingMenu() {
   floating_menu_open = false;
   menu_host.active = MenuHostState::Surface::EMBEDDED;
   menu_host.floating_seen = false;
+  menu_host.floating_position_request.reset();
   if (!hud_overlay_open.load()) {
     ui::ResetInteractionMotion();
     nr_adaptive_editing = false;
@@ -46721,26 +46766,37 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
     // must accompany the explicit resize, not just initial creation.
     ImGui::SetNextWindowPos(ImVec2(viewport.x * .5f, viewport.y * .5f), ImGuiCond_Always, ImVec2(.5f, .5f));
     menu_host.resize_request = 0;
+    menu_host.floating_position_request.reset();
   } else {
     ImGui::SetNextWindowSize(size, ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowPos(ImVec2(viewport.x * .5f, viewport.y * .5f), ImGuiCond_FirstUseEver, ImVec2(.5f, .5f));
+    if (menu_host.floating_position_request) {
+      ImGui::SetNextWindowPos(*menu_host.floating_position_request, ImGuiCond_Always);
+      menu_host.floating_position_request.reset();
+    } else {
+      ImGui::SetNextWindowPos(ImVec2(viewport.x * .5f, viewport.y * .5f), ImGuiCond_FirstUseEver, ImVec2(.5f, .5f));
+    }
   }
   ImGui::SetNextWindowSizeConstraints(ImVec2((std::min)(font * 24.f, viewport.x),
       (std::min)(font * 18.f, viewport.y)), viewport);
   bool open = true;
-  if (ImGui::Begin(NR_NEXUS_ADDON_NAME "###nr_nexus_floating", &open, ImGuiWindowFlags_NoDocking)) {
+  if (opening) ImGui::SetNextWindowCollapsed(false, ImGuiCond_Always);
+  if (ImGui::Begin(NR_NEXUS_ADDON_NAME "###nr_nexus_floating", &open,
+                   ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse)) {
+    menu_host.floating_position = ImGui::GetWindowPos();
     if (menu_host.active == Surface::FLOATING) {
       const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
       DrawSharedMenuHost(runtime, Surface::FLOATING);
-      if (runtime != nullptr && focused && open && bridge::HotkeyForeground()) {
+      if (runtime != nullptr && focused && open && floating_menu_open.load() && bridge::HotkeyForeground()) {
         runtime->block_input_next_frame();
       }
     } else {
+      DrawMenuBrand(true);
+      ImGui::Separator();
       DrawHostTransfer(Surface::FLOATING);
     }
   }
   ImGui::End();
-  if (!open) CloseFloatingMenu();
+  if (!open || !floating_menu_open.load()) CloseFloatingMenu();
 }
 
 inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const ui::controller::Sample& raw_sample,

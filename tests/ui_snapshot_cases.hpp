@@ -1886,6 +1886,27 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       settle();
       check(runtime::floating_menu_open && runtime::menu_host.drawn == Surface::FLOATING,
             "standalone hotkey reopens the same production surface");
+      check((floating_window->Flags & ImGuiWindowFlags_NoTitleBar) != 0,
+            "the standalone host uses the actual branded title instead of a duplicate ImGui title");
+      const auto root_before_drag = floating_window->Pos;
+      const auto root_size = floating_window->Size;
+      const auto drag = find("##nexus_title_drag").rect.GetCenter();
+      io.AddMousePosEvent(drag.x, drag.y); frame();
+      io.AddMouseButtonEvent(0, true); frame();
+      io.AddMousePosEvent(drag.x + 35.f, drag.y + 24.f); frame(); frame();
+      io.AddMouseButtonEvent(0, false); frame(); frame();
+      check(std::abs(floating_window->Pos.x - root_before_drag.x - 35.f) <= 1.f
+                && std::abs(floating_window->Pos.y - root_before_drag.y - 24.f) <= 1.f
+                && floating_window->Size.x == root_size.x && floating_window->Size.y == root_size.y,
+            "dragging the actual brand row moves the standalone window without resizing it");
+      const auto saved_position = floating_window->Pos;
+      click(find("##nexus_title_close")); settle();
+      check(!runtime::floating_menu_open && !runtime::menu_host.floating_seen,
+            "the custom close action closes the same native window and releases its menu lifecycle");
+      press_window(false); settle();
+      check(runtime::floating_menu_open && floating_window->Pos.x == saved_position.x
+                && floating_window->Pos.y == saved_position.y,
+            "the native saved window identity preserves the actual dragged position on reopen");
       panel_width = 1280.f;
       panel_height = 800.f;
       settle();
