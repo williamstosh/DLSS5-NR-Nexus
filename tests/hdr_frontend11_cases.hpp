@@ -332,6 +332,19 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
       ComPtr<ID3D11RenderTargetView> view;
       require(frontend->GetBuffer(0, IID_PPV_ARGS(&texture)) == S_OK
               && SUCCEEDED(create.application_device->CreateRenderTargetView(texture.Get(), nullptr, &view)), "DX11 HDR application draw");
+      if (srgb && samples == 1) {
+        D3D11_RENDER_TARGET_VIEW_DESC actual{};
+        view->GetDesc(&actual);
+        require(actual.Format == application.Format, "DX11 native sRGB default RTV stays sRGB");
+        actual.Format = (format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM);
+        ComPtr<ID3D11RenderTargetView> linear, encoded;
+        require(SUCCEEDED(create.application_device->CreateRenderTargetView(texture.Get(), &actual, &linear)),
+                "DX11 native sRGB backbuffer supports ReShade linear RTV");
+        actual.Format = format;
+        require(SUCCEEDED(create.application_device->CreateRenderTargetView(texture.Get(), &actual, &encoded)),
+                "DX11 native sRGB backbuffer supports ReShade sRGB RTV");
+      }
       if (paced) {
         backend::ApplicationFrameIdentityDxgi identity;
         backend::VideoHostColorDxgi route;

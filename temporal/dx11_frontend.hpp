@@ -23,6 +23,7 @@
 #include "../dx11_context_state.hpp"
 #include "../temporal_dxgi_native.hpp"
 #include "../temporal_fg_api.hpp"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 #include "display_cadence_dxgi.hpp"
 #include "fg_dx12.hpp"
 #include "host_gui_hdr_layer.hpp"
@@ -126,7 +127,10 @@ struct BorrowableCleanScene {
   SharedScene scene;
   ComPtr<CleanSceneLease> lease;
 };
+using HiddenSdrWindow = std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)>;
+
 struct BufferAllocation {
+  HiddenSdrWindow sdr_window{nullptr, &DestroyWindow};
   ComPtr<IDXGISwapChain1> sdr_storage;
   std::vector<ApplicationBuffer> application_buffers;
   ComPtr<ID3D11Texture2D> raw_color;
@@ -500,7 +504,9 @@ class Frontend final : public IDXGISwapChain4 {
   ComPtr<ID3D11Texture2D> raw_color;
   ComPtr<ID3D11Texture2D> sequence_color;
   ComPtr<ID3D11ShaderResourceView> raw_view;
+  HiddenSdrWindow sdr_window{nullptr, &DestroyWindow};
   ComPtr<IDXGISwapChain1> sdr_storage;
+  ::scene_feed::live_policy::SizeNotice scene_size_notice;
   std::vector<ApplicationBuffer> application_buffers;
   std::array<SharedScene, 2> scenes;
   SharedScene pre_effects, before_ui;
@@ -916,6 +922,7 @@ class Frontend final : public IDXGISwapChain4 {
   void AdoptBuffers(BufferAllocation&& next, bool retain_shared_scenes) {
     application_buffers = std::move(next.application_buffers);
     sdr_storage = std::move(next.sdr_storage);
+    sdr_window = std::move(next.sdr_window);
     raw_color = std::move(next.raw_color);
     video_bgra = {};
     video_return = {};
@@ -1128,11 +1135,8 @@ class Frontend final : public IDXGISwapChain4 {
     HRESULT result = S_OK;
     if (FAILED(result = device11.As(&dxgi)) || FAILED(result = dxgi->GetAdapter(&adapter))
         || FAILED(result = adapter->GetParent(IID_PPV_ARGS(&composition_factory)))) return result;
-    // ReShade wraps the live Composition slot as well. Use the system
-    // implementation so this private allocation has no host runtime.
-    using CreateComposition = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*, IDXGIOutput*, IDXGISwapChain1**);
-    const auto create = reinterpret_cast<CreateComposition>(temporal_dxgi::NativeFactoryMethod(composition_factory.Get(), 24, true));
-    if (create == nullptr) return E_NOINTERFACE;
+    const bool srgb = buffer_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                      || buffer_description.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     const DXGI_SWAP_CHAIN_DESC1 storage_description{
         .Width = buffer_description.Width,
         .Height = buffer_description.Height,
@@ -1140,13 +1144,33 @@ class Frontend final : public IDXGISwapChain4 {
         .SampleDesc = {1, 0},
         .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT
                        | ((buffer_description.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0 ? DXGI_USAGE_UNORDERED_ACCESS : 0u),
-        .BufferCount = 2,
+        .BufferCount = srgb ? 1u : 2u,
         .Scaling = DXGI_SCALING_STRETCH,
-        .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        .SwapEffect = srgb ? DXGI_SWAP_EFFECT_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         .AlphaMode = DXGI_ALPHA_MODE_IGNORE};
-    // A true DXGI backbuffer supports both the app's default UNORM RTV and
-    // ReShade's explicit sRGB view. Never attach or present this chain.
-    result = create(composition_factory.Get(), device11.Get(), &storage_description, nullptr, &next->sdr_storage);
+    // Both normal and sRGB render-target views are supported by genuine
+    // DXGI buffers. Flip composition cannot represent the game's typed sRGB
+    // default view, so retain its native legacy format on a hidden HWND.
+    // MFG Unlocker live_bridge.cpp uses the same hidden game-chain contract.
+    if (srgb) {
+      next->sdr_window.reset(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"",
+          WS_POPUP, 0, 0, buffer_description.Width, buffer_description.Height,
+          nullptr, nullptr, GetModuleHandleW(nullptr), nullptr));
+      if (!next->sdr_window) return HRESULT_FROM_WIN32(GetLastError());
+      using CreateHwnd = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                                                     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+      const auto create = reinterpret_cast<CreateHwnd>(temporal_dxgi::NativeFactoryMethod(composition_factory.Get(), 15, true));
+      if (!create) return E_NOINTERFACE;
+      result = create(composition_factory.Get(), device11.Get(), next->sdr_window.get(),
+                      &storage_description, nullptr, nullptr, &next->sdr_storage);
+    } else {
+      // ReShade wraps the live Composition slot. Call the system
+      // implementation; this private allocation has no host runtime.
+      using CreateComposition = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*, IDXGIOutput*, IDXGISwapChain1**);
+      const auto create = reinterpret_cast<CreateComposition>(temporal_dxgi::NativeFactoryMethod(composition_factory.Get(), 24, true));
+      if (!create) return E_NOINTERFACE;
+      result = create(composition_factory.Get(), device11.Get(), &storage_description, nullptr, &next->sdr_storage);
+    }
     if (FAILED(result)) return result;
     result = next->sdr_storage->GetBuffer(0, IID_PPV_ARGS(&buffer->texture));
     if (FAILED(result)) return result;
@@ -1225,7 +1249,9 @@ class Frontend final : public IDXGISwapChain4 {
       const bool native_sdr_buffer = index == 0 && !requested.Stereo && buffer_description.MiscFlags == 0
                                      && buffer_description.SampleDesc.Count == 1 && buffer_description.SampleDesc.Quality == 0
                                      && (buffer_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM
-                                         || buffer_description.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+                                         || buffer_description.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+                                         || buffer_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                                         || buffer_description.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
       const auto result = (native_sdr_buffer ? CreateSdrBuffer(buffer_description, next, &buffer)
                                             : device11->CreateTexture2D(&buffer_description, nullptr, &buffer.texture));
       if (FAILED(result)) return result;
@@ -1322,6 +1348,7 @@ class Frontend final : public IDXGISwapChain4 {
     if (window_owner != nullptr) window_functions.destroy(window_owner);
     application_buffers.clear();
     sdr_storage.Reset();
+    sdr_window.reset();
   }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
@@ -2775,6 +2802,7 @@ class Frontend final : public IDXGISwapChain4 {
       hdr_signal_pending = hdr != nullptr;
       description = requested;
       physical_description = output;
+      scene_size_notice.Followed(description.Width, description.Height);
       AdoptBuffers(std::move(next), retain_shared_scenes);
       ++generation;
       display_cadence.ClearAccepted();
@@ -2891,6 +2919,26 @@ class Frontend final : public IDXGISwapChain4 {
     std::unique_lock lock(frame_mutex);
     frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
     auto target = *value;
+    if (video != nullptr && target.Width && target.Height) {
+      UINT marker = 0, bytes = sizeof(marker);
+      if (SUCCEEDED(physical->GetPrivateData(SCENE_SR_FRONTEND_DXGI, &bytes, &marker)) && marker == 1) {
+        const auto retained = video->Destination(window_handle, {target.Width, target.Height}, fullscreen.Windowed);
+        if (retained.width == physical_description.Width && retained.height == physical_description.Height
+            && (target.Width != retained.width || target.Height != retained.height)) {
+          // Upstream MFG Unlocker TellSize: the display window stays put,
+          // but the application gets the logical resize through its own
+          // WM_SIZE handler. Do not synchronously reenter it under this lock.
+          const bool post = !IsIconic(window_handle)
+              && scene_size_notice.Due(target.Width, target.Height, description.Width, description.Height,
+                                       false, GetTickCount64());
+          lock.unlock();
+          if (post && !PostMessageW(window_handle, WM_SIZE, SIZE_RESTORED, MAKELPARAM(target.Width, target.Height))) {
+            return HRESULT_FROM_WIN32(GetLastError());
+          }
+          return S_OK;
+        }
+      }
+    }
     if (video != nullptr && changing_to_fullscreen.value_or(!fullscreen.Windowed) && target.Width != 0 && target.Height != 0) {
       const auto size = video->Destination(window_handle, {target.Width, target.Height}, false);
       if (size.width == 0 || size.height == 0) return DXGI_ERROR_INVALID_CALL;
