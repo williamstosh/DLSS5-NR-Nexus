@@ -386,6 +386,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     } catch (...) {
       // The fallback overwrites any earlier NR write with the untouched base.
       nr_.DiscardWrite();
+      guides_.Layers().exported = false;
       latest_.before = latest_.after = signature_ = 0;
       latest_.state = State::FAILED;
       hr = colors_.Fallback(frame, frame.input);
@@ -427,8 +428,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     const bool resolved = !present_sr_ || upscale_.Submitted(fence, value, latest_, scene);
     submitted_ = resolved && fence && value != 0 && value != UINT64_MAX;
     if (present_sr_) {
-      const bool applied = submitted_ && latest_.state == sr::video::State::ACTIVE;
-      guides_.DeliverLayers(scene, applied ? fence : nullptr, value);
+      guides_.DeliverLayers(scene, submitted_ ? fence : nullptr, value);
     }
     if (direct_) direct_->Submitted(fence, value);
     if (!submitted_) {
@@ -562,11 +562,12 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     const bool allow_nr = !lite_vk || GuideScope::TakeLite(frame.application);
     const auto passes = owns_nr && allow_nr ? RequestedStagePlan().pass_count : 0u;
     const auto split = (std::min)(passes, passes_before.load());
+    auto* layers = present_sr_ && active ? &guides_.Layers() : nullptr;
     const auto acquire = [&](bool after_video) -> const temporal_backend::client::Delivery* {
-      return api_ == sr::Api::VULKAN ? GuideScope::For(frame.application) : guides_.Acquire(frame, after_video);
+      return api_ == sr::Api::VULKAN ? GuideScope::For(frame.application)
+                                     : guides_.Acquire(frame, after_video, layers ? device_.Get() : nullptr);
     };
     const auto* guides = split || (present_sr_ && active) ? acquire(false) : nullptr;
-    auto* layers = present_sr_ && active && guides ? &guides_.Layers() : nullptr;
     if (!owns_nr) nr_.Reset();
     if (split) {
       // Never edit the retained complete base: a later dirty update may
@@ -626,11 +627,18 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     if (latest_.state != State::ACTIVE && !(present_sr_ && active)) {
       if (const auto hr = colors_.Fallback(frame, source); FAILED(hr)) return hr;
     }
-    if (split == latest_.before && passes > split) {
-      if (split == 0 && !guides) {
-        guides = acquire(latest_.state == State::ACTIVE);
-        if (frame.prefix && FAILED(frame.prefix->result)) return frame.prefix->result;
-      }
+    const bool post = split == latest_.before && passes > split;
+    if (post && split == 0 && !guides) {
+      guides = acquire(latest_.state == State::ACTIVE);
+      if (frame.prefix && FAILED(frame.prefix->result)) return frame.prefix->result;
+    }
+    if (layers && latest_.state != State::ACTIVE) {
+      // Fallback copied the base before the SR attempt. Preserve its
+      // layer through the post group without reporting an SR evaluation.
+      if (!upscale) layers->ForwardCopy(latest_.before != 0);
+      else layers->exported = false;
+    }
+    if (post) {
       latest_.after = nr_.Record(frame, frame.output, {stage_plan::Stage::PRESENT, split, passes - split},
                                  guides, true, signature_, lite_vk, layers && layers->exported ? &layers->after : nullptr);
       if (layers && latest_.after && !layers->after.edited_hudless.texture) layers->exported = false;

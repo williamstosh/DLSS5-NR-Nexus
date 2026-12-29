@@ -384,6 +384,36 @@ inline void CheckDelivery(d3d12_test::Gpu* gpu) {
   stream.discovered_layers->images = {.epoch = 5, .sequence = 3, .hudless = {.texture = source, .width = 8, .height = 4}};
   stream.temporal_fg_owner = true;
   stream.temporal_fg_layers = true;
+  {
+    runtime::scene_layers::SrTurn copy;
+    auto& image = stream.discovered_layers->images.hudless;
+    image.snapshot = std::make_shared<runtime::native_fg_input::Copy>();
+    image.snapshot->image = source;
+    copy.Begin(stream, gpu->device.Get(), gpu->queue.Get(), source->GetDesc(), source->GetDesc());
+    copy.ForwardCopy(false);
+    copy.Deliver(stream, gpu->fence.Get(), gpu->serial);
+    backend::WindowFrameDx12 copied{.source_epoch = 5, .source_sequence = 3};
+    const auto original = runtime::scene_layers::Resolve(stream, copied, source->GetDesc(), false);
+    Check(original.hudless && original.hudless->texture == source && original.producer == gpu->fence.Get()
+              && original.value == gpu->serial, "unfiltered 1:1 output retains its current clean input and queue signal");
+    runtime::scene_layers::SrTurn pre;
+    pre.Begin(stream, gpu->device.Get(), gpu->queue.Get(), source->GetDesc(), source->GetDesc());
+    pre.ForwardCopy(true);
+    Check(!pre.exported && !pre.after.hudless.texture, "a missing pre-filter edit never publishes the original layer");
+    auto edited = gpu->Texture(8, 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    pre.before.edited_hudless = {.texture = edited, .width = 8, .height = 4};
+    pre.ForwardCopy(true);
+    Check(pre.exported && pre.after.hudless.texture == edited, "post group sees the first NR group's actual edit");
+    auto final_edit = gpu->Texture(8, 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    pre.after.edited_hudless = {.texture = final_edit, .width = 8, .height = 4};
+    pre.Deliver(stream, gpu->fence.Get(), gpu->serial);
+    copied.nr_edited = true;
+    const auto final = runtime::scene_layers::Resolve(stream, copied, source->GetDesc(), false);
+    Check(final.hudless && final.hudless->texture == final_edit,
+          "the final NR edit reaches the consumer during SR initialization");
+    stream.sr_layers = {};
+    image.snapshot.reset();
+  }
   stream.layer_color_changed = true;
   runtime::scene_layers::SrTurn hdr_layers;
   hdr_layers.Begin(stream, gpu->device.Get(), gpu->queue.Get(), source->GetDesc(), enlarged->GetDesc());

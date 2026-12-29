@@ -78,6 +78,15 @@ struct SrTurn {
             .pack = ::scene_feed::dxbc::EnlargePS, .quiet = quiet};
   }
 
+  // A same-size fallback copied the input, including any preceding NR
+  // group, to the output. Its clean counterpart can be borrowed as-is.
+  // Leave a missing edit empty rather than pairing two different images.
+  void ForwardCopy(bool edited) noexcept {
+    after.hudless = edited ? before.edited_hudless : before.hudless;
+    after.ui = edited ? before.edited_ui : before.ui;
+    exported = after.hudless.texture != nullptr;
+  }
+
   void Deliver(PresentStream& stream, ID3D12Fence* fence, uint64_t value) noexcept {
     if (!exported || !after.hudless.texture || !fence || !value || value == UINT64_MAX) return;
     after.hudless.MarkRead({fence, value});

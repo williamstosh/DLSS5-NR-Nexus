@@ -60,7 +60,8 @@ class D3DGuides {
   using Submission = temporal_backend::client::GuideSubmission;
 
  public:
-  const Delivery* Acquire(const temporal_backend::VideoFrameDx12& frame, bool after_video) noexcept {
+  const Delivery* Acquire(const temporal_backend::VideoFrameDx12& frame, bool after_video,
+                          ID3D12Device* layer_device = nullptr) noexcept {
     if (reader_ || !UsesGuides(frame.application) || !frame.application || !frame.application_color
         || !frame.input || !frame.queue || HoldingRuntimeLock()) return nullptr;
     const auto frontend = reinterpret_cast<uintptr_t>(frame.application);
@@ -86,6 +87,12 @@ class D3DGuides {
                       || early.application_attempt != frame.application_attempt || early.color_space != frame.color_space)) return;
       scene_ = SceneBase::Current(stream);
       const InjectedCommandScope injected;
+      // The application layer is independent of the M/D reader. It can
+      // still accompany an unscaled base while guides or SR are warming up.
+      const auto image = frame.input->GetDesc();
+      if (layer_device && !layers_.before.sequence) {
+        layers_.Begin(stream, layer_device, frame.queue, image, frame.output->GetDesc());
+      }
       if (producer.Staged(frame.queue, bridged ? early.color : frame.application_color,
                           source.source_epoch, source.source_sequence,
                           bridged ? early.producer_fence : nullptr, bridged ? early.producer_value : 0)) {
@@ -98,7 +105,6 @@ class D3DGuides {
       }
       if (!delivery.HasGuides(source.source_epoch, source.source_sequence) || !delivery.context
           || (!delivery.guides.motion_ready && !delivery.guides.depth_ready)) return;
-      const auto image = frame.input->GetDesc();
       if (delivery.context->width != image.Width || delivery.context->height != image.Height) return;
       const auto completed = delivery.fence->GetCompletedValue();
       if (completed == UINT64_MAX) return;
@@ -116,10 +122,6 @@ class D3DGuides {
         }
         if (delivery.HasNativeMotion() && PreferEstimatedMotion()) {
           estimated_motion_ = producer.EstimatedMotion(delivery);
-        }
-        if (CarrierSrRequested() || (SceneSrAttached(frame.application) && SceneSrActive())) {
-          layers_ = {};
-          layers_.Begin(stream, producer.device.Get(), frame.queue, image, frame.output->GetDesc());
         }
         interval_ms_ = stream.application_interval_ms;
         queue_ = frame.queue;
