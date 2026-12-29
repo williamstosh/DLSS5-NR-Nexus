@@ -21,6 +21,41 @@ namespace renodx::addons::dlss5::ui::controller {
 inline bool gamepad_mode = false;
 inline float right_stick_y = 0.f;
 
+// Cosmetic feedback only. Native focus and activation are never delayed.
+inline constexpr double kInteractionMotionSeconds = .120;
+inline float InteractionProgress(double elapsed) {
+  const float t = static_cast<float>(std::clamp(elapsed / kInteractionMotionSeconds, 0., 1.));
+  return t * t * (3.f - 2.f * t);
+}
+struct FocusFeedback {
+  ImGuiID id = 0;
+  double started = 0.;
+  int frame = -1;
+  bool animating = false;
+};
+inline thread_local FocusFeedback focus_feedback;
+inline thread_local bool focus_motion_allowed = true;
+inline void ResetFocusFeedback() { focus_feedback = {}; }
+inline void SetFocusMotionAllowed(bool allowed) {
+  if (focus_motion_allowed == allowed) return;
+  focus_motion_allowed = allowed;
+  if (!allowed) ResetFocusFeedback();
+}
+inline float FocusFeedbackOpacity(ImGuiID id, int frame, double time) {
+  if (!focus_motion_allowed || !id) return 0.f;
+  auto& feedback = focus_feedback;
+  if (feedback.id != id || frame < feedback.frame || frame > feedback.frame + 1) {
+    feedback = {.id = id, .started = time, .frame = frame, .animating = true};
+  }
+  feedback.frame = frame;
+  if (!feedback.animating) return 0.f;
+  if (const auto elapsed = time - feedback.started; elapsed >= kInteractionMotionSeconds) {
+    feedback.animating = false;
+    return 0.f;
+  }
+  return 1.f - InteractionProgress(time - feedback.started);
+}
+
 // Only while a controller is the effective input device, track native
 // focusable controls to retain logical focus during host and width changes.
 struct FocusCandidate {
@@ -82,6 +117,19 @@ inline void Track(std::string_view local, unsigned index = 0, bool enabled = tru
   if (ImGui::IsItemFocused()) {
     focus.selected = key;
     if (focus.requested == key) focus.requested.reset();
+    if (visible) {
+      // The native high-contrast focus ring is always immediate. A short
+      // peripheral tick confirms the new focus without moving the cursor.
+      const float flash = FocusFeedbackOpacity(id, ImGui::GetFrameCount(), ImGui::GetTime());
+      if (flash > 0.f) {
+        auto ink = ImGui::GetStyleColorVec4(ImGuiCol_NavCursor);
+        ink.w *= flash * .45f;
+        const auto lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+        ImGui::GetWindowDrawList()->AddRect(ImVec2(lo.x - 1.f, lo.y - 1.f),
+            ImVec2(hi.x + 1.f, hi.y + 1.f), ImGui::GetColorU32(ink),
+            ImGui::GetStyle().FrameRounding, ImDrawFlags_None, 1.f);
+      }
+    }
   }
   if (focus.requested == key && visible) {
     ImGui::SetKeyboardFocusHere(-1);
