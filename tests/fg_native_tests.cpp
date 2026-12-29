@@ -4002,12 +4002,18 @@ int main(int argc, char** argv) {
         using DirectX::PackedVector::XMConvertFloatToHalf;
         using DirectX::PackedVector::XMConvertHalfToFloat;
         constexpr auto fp16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        const auto layer = [&](const std::array<float, 4>& rgba) {
-          auto texture = gpu.Texture(8, 8, fp16, D3D12_RESOURCE_STATE_COPY_DEST);
+        const auto layer = [&](const std::array<float, 4>& rgba, UINT x = 0, UINT y = 0) {
+          const auto width = x + 8;
+          auto texture = gpu.Texture(width, y + 8, fp16, D3D12_RESOURCE_STATE_COPY_DEST);
           auto transfer = gpu.CreateTextureTransfer(texture.Get());
-          std::array<uint16_t, 8 * 8 * 4> data;
-          for (size_t i = 0; i < data.size(); ++i) data[i] = XMConvertFloatToHalf(rgba[i % 4]);
-          gpu.UploadTexture(texture.Get(), transfer, reinterpret_cast<const uint8_t*>(data.data()), sizeof(data), 64);
+          std::vector<uint16_t> data(width * (y + 8) * 4);
+          for (UINT row = y; row < y + 8; ++row) {
+            for (UINT i = x * 4; i < width * 4; ++i) {
+              data[row * width * 4 + i] = XMConvertFloatToHalf(rgba[i % 4]);
+            }
+          }
+          gpu.UploadTexture(texture.Get(), transfer, reinterpret_cast<const uint8_t*>(data.data()),
+                            data.size() * sizeof(uint16_t), width * 8);
           gpu.Transition(texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
           return texture;
         };
@@ -4037,6 +4043,36 @@ int main(int argc, char** argv) {
           Check(XMConvertHalfToFloat(h[i]) == expected_scene[i % 4] && XMConvertHalfToFloat(u[i]) == expected_ui[i % 4],
                 "scRGB preserves highlights, negative channels, alpha and premultiplied composition");
         }
+
+        using Operation = native::fg_service::NativeLayerOperation;
+        constexpr auto pq10 = DXGI_FORMAT_R10G10B10A2_UNORM;
+        ComPtr<ID3D12Resource> packed;
+        Check(native::CreateScratchTexture(gpu.device.Get(), 8, 8, pq10, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                           NATIVE_INPUT_STATE, packed.GetAddressOf(), L"XeSS private PQ fixture"),
+              "allocate private Intel colour");
+        constexpr std::array wide_gamut{-.25f, 2.f, 1.f, 1.f};
+        auto padded_scene = layer(wide_gamut, 1, 2);
+        native::fg_service::DispatchNativeLayers(gpu.device.Get(), gpu.list.Get(), ui_stream.color_pipeline,
+            ui_slot->color_heap, {padded_scene.Get()}, {packed.Get()}, pq10, 8, 8, nullptr,
+            {.operation = Operation::SCRGB_TO_PQ, .source_x = 1, .source_y = 2});
+        const auto pq_bytes = pixels(packed.Get(), NATIVE_INPUT_STATE);
+        for (size_t i = 0; i < pq_bytes.size(); i += sizeof(uint32_t)) {
+          uint32_t value;
+          std::memcpy(&value, pq_bytes.data() + i, sizeof(value));
+          Check(value == (437u | (560u << 10) | (504u << 20) | (3u << 30)),
+                "XeSS proxy encodes the exact source rectangle in ST.2084 after BT.709 to BT.2020 conversion");
+        }
+        gpu.Transition(ui_slot->coupled_hudless, NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        native::fg_service::DispatchNativeLayers(gpu.device.Get(), gpu.list.Get(), ui_stream.color_pipeline,
+            ui_slot->color_heap, {packed.Get()}, {ui_slot->coupled_hudless}, fp16, 8, 8, nullptr,
+            {.operation = Operation::PQ_TO_SCRGB, .output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS});
+        gpu.Transition(ui_slot->coupled_hudless, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NATIVE_INPUT_STATE);
+        const auto restored = read_rgba16(ui_slot->coupled_hudless, fp16);
+        for (size_t i = 0; i < restored.size(); ++i) {
+          Check(std::abs(XMConvertHalfToFloat(restored[i]) - wide_gamut[i % 4]) < .012f,
+                "XeSS interpolation returns to the original linear domain within PQ10 quantization");
+        }
+        std::puts("PASS native XeSS colour: regional scRGB to PQ10 and back, wide gamut, 80-nit linear unit");
       }
       {
         ComPtr<ID3D12Resource> original10, hudless10, enhanced10;
@@ -4103,6 +4139,23 @@ int main(int argc, char** argv) {
         }
         Check(pixels(enhanced10.Get(), NATIVE_INPUT_STATE) == unchanged10,
               "all ten-bit NR output codes survive coupling bit for bit");
+        ComPtr<ID3D12Resource> repacked;
+        Check(native::CreateScratchTexture(gpu.device.Get(), 8, 8, DXGI_FORMAT_R10G10B10A2_UNORM,
+                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, NATIVE_INPUT_STATE, repacked.GetAddressOf(),
+                  L"XeSS normalized HUD-less fixture"), "allocate normalized Intel scene");
+        native::fg_service::DispatchNativeLayers(gpu.device.Get(), gpu.list.Get(), ui_stream.color_pipeline,
+            ui_slot->color_heap, {ui_slot->coupled_hudless}, {repacked.Get()}, DXGI_FORMAT_R10G10B10A2_UNORM, 8, 8,
+            nullptr, {.operation = native::fg_service::NativeLayerOperation::REPACK});
+        const auto repacked_bytes = pixels(repacked.Get(), NATIVE_INPUT_STATE);
+        for (size_t i = 0; i < repacked_bytes.size(); i += sizeof(uint32_t)) {
+          uint32_t value;
+          std::memcpy(&value, repacked_bytes.data() + i, sizeof(value));
+          for (uint32_t c = 0; c < 3; ++c) {
+            const auto code = (value >> (10 * c)) & 1023u;
+            Check(std::abs(float(code) - h10[i + c] * (1023.f / 65535.f)) <= .501f,
+                  "repacking the normalized HUD-less scene preserves its code values");
+          }
+        }
         ui_slot->color[0] = previous_color;
       }
       {

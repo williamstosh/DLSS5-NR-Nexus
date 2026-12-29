@@ -1,3 +1,5 @@
+#include "v6_color.hlsli"
+
 // Preserve the final NR image. Distribute its edit into the auxiliary FG
 // colors while keeping B = U + (1-a)H and valid premultiplied UI values.
 // CodeMax is zero for floating-point scene colors and their premultiplied UI.
@@ -10,17 +12,35 @@ RWTexture2D<float4> UiOutput : register(u1);
 
 cbuffer ColorConstants : register(b0) {
   uint2 Size;
-  uint HudlessOnly;
+  uint Operation;
   uint CodeMax;
+  uint2 SourceOrigin;
 };
+
+// Match fg_service::NativeLayerOperation. The original game still presents
+// scRGB. Only the private XeFG scene and generated frame pass through PQ.
+static const uint HUDLESS_ONLY = 1;
+static const uint SCRGB_TO_PQ = 2;
+static const uint PQ_TO_SCRGB = 3;
+static const float PQ_PEAK = 10000.0 / 80.0;
 
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   if (any(id.xy >= Size)) return;
+  if (Operation >= SCRGB_TO_PQ) {
+    float4 color = EnhancedBack.Load(int3(id.xy + SourceOrigin, 0));
+    if (Operation == SCRGB_TO_PQ) {
+      color.rgb = LinearToPQ(Bt709ToBt2020(color.rgb) / PQ_PEAK);
+    } else if (Operation == PQ_TO_SCRGB) {
+      color.rgb = Bt2020ToBt709(PQToLinear(color.rgb)) * PQ_PEAK;
+    }
+    HudlessOutput[id.xy] = color;
+    return;
+  }
   const float3 b = EnhancedBack.Load(int3(id.xy, 0)).rgb;
   const float3 original = OriginalBack.Load(int3(id.xy, 0)).rgb;
   const float4 h = OriginalHudless.Load(int3(id.xy, 0));
-  if (HudlessOnly != 0) {
+  if (Operation == HUDLESS_ONLY) {
     // Preserve the game's B-H HUD residual in the original color space.
     // The destination format handles UNORM bounds; scRGB stays unclipped.
     HudlessOutput[id.xy] = float4(h.rgb + (b - original), h.a);

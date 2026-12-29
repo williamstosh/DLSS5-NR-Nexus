@@ -503,12 +503,20 @@ inline bool EnsureNativeLayerHeap(ID3D12Device* device, ID3D12DescriptorHeap** h
   return true;
 }
 
+enum class NativeLayerOperation : uint32_t { COUPLE, HUDLESS_ONLY, SCRGB_TO_PQ, PQ_TO_SCRGB, REPACK };
+
+struct NativeLayerTransfer {
+  NativeLayerOperation operation = NativeLayerOperation::COUPLE;
+  uint32_t source_x = 0, source_y = 0;
+  D3D12_RESOURCE_STATES output_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+};
+
 inline void DispatchNativeLayers(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                                  ID3D12PipelineState* pipeline, ID3D12DescriptorHeap* heap,
                                  const std::array<ID3D12Resource*, 5>& sources,
                                  const std::array<ID3D12Resource*, 2>& outputs, DXGI_FORMAT format,
-                                 uint32_t width, uint32_t height, const native_hdr_pair::Profile* renderer = nullptr) {
-  constexpr auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                 uint32_t width, uint32_t height, const native_hdr_pair::Profile* renderer = nullptr,
+                                 NativeLayerTransfer transfer = {}) {
   const auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
   const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   for (uint32_t i = 0; i < sources.size(); ++i) {
@@ -531,7 +539,7 @@ inline void DispatchNativeLayers(ID3D12Device* device, ID3D12GraphicsCommandList
     device->CreateUnorderedAccessView(resource, nullptr, &desc, DescriptorHeapSlot(cpu, 4 + i, stride));
     if (resource != nullptr) {
       submission::TrackUse(list, resource);
-      Transition(list, resource, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      Transition(list, resource, transfer.output_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
   }
   submission::TrackUse(list, heap);
@@ -548,17 +556,23 @@ inline void DispatchNativeLayers(ID3D12Device* device, ID3D12GraphicsCommandList
   list->SetComputeRootDescriptorTable(5, DescriptorHeapSlot(gpu, 8, stride));
   const uint32_t max_code = format == DXGI_FORMAT_R16G16B16A16_UNORM ? 65535u
       : format == DXGI_FORMAT_R10G10B10A2_UNORM ? 1023u : format == DXGI_FORMAT_R8G8B8A8_UNORM ? 255u : 0u;
-  const uint32_t size[4]{width, height, renderer == nullptr && outputs[1] == nullptr ? 1u : 0u,
-                         renderer == nullptr ? max_code : 0u};
-  list->SetComputeRoot32BitConstants(2, 4, size, 0);
+  if (renderer == nullptr && outputs[1] == nullptr && transfer.operation == NativeLayerOperation::COUPLE) {
+    transfer.operation = NativeLayerOperation::HUDLESS_ONLY;
+  }
+  const uint32_t size[]{width, height, static_cast<uint32_t>(transfer.operation), renderer == nullptr ? max_code : 0u,
+                        transfer.source_x, transfer.source_y};
+  list->SetComputeRoot32BitConstants(2, 6, size, 0);
   if (renderer != nullptr) {
     static_assert(sizeof(*renderer) == 4 * sizeof(float));
     list->SetComputeRoot32BitConstants(2, 4, renderer, 4);
   }
   list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
   for (auto* resource : outputs) {
-    if (resource != nullptr) {
-      Transition(list, resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+    if (resource == nullptr) continue;
+    if (transfer.output_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+      UavBarrier(list, resource);
+    } else {
+      Transition(list, resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, transfer.output_state);
     }
   }
 }
