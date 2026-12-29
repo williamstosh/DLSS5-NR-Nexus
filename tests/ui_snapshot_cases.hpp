@@ -2142,10 +2142,38 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       const float remembered_scroll=content->Scroll.y;
       const ImGuiID remembered_focus=nav_context->NavId;
-      press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
-      press(XINPUT_GAMEPAD_LEFT_SHOULDER);
-      frame(); frame();
+      std::vector<std::string> scroll_trace;
+      const auto trace_scroll = [&](const char* label) {
+        const auto* window = menu_settings_window();
+        const auto item = items.find(remembered_focus);
+        const auto rect = (item != items.end() ? item->second.rect : ImRect{});
+        char record[1024]{};
+        std::snprintf(record, sizeof(record),
+            "%s page=%d appearing=%d scroll=%.1f target=%.1f saved=%.1f clip=%.1f..%.1f item=%.1f..%.1f nav=%08x win=%s nav_move=%d flags=%x scroll_flags=%x result=%08x request=%zu selected=%zu",
+            label, runtime::ui_menu_page, window->Appearing, window->Scroll.y, window->ScrollTarget.y,
+            runtime::menu_host.scroll[runtime::ui_menu_page], window->InnerClipRect.Min.y, window->InnerClipRect.Max.y,
+            rect.Min.y, rect.Max.y, nav_context->NavId, nav_context->NavWindow ? nav_context->NavWindow->Name : "-",
+            nav_context->NavMoveSubmitted, unsigned(nav_context->NavMoveFlags), unsigned(nav_context->NavMoveScrollFlags),
+            nav_context->NavMoveResultLocal.ID, ui::controller::focus.requested.value_or(0), ui::controller::focus.selected.value_or(0));
+        scroll_trace.emplace_back(record);
+      };
+      trace_scroll("before");
+      const auto page_press = [&](uint32_t buttons) {
+        controller_fixture->buttons = buttons;
+        frame(); trace_scroll("pressed1");
+        frame(); trace_scroll("pressed2");
+        controller_fixture->buttons = 0;
+        frame(); trace_scroll("released1");
+        frame(); trace_scroll("released2");
+      };
+      page_press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+      page_press(XINPUT_GAMEPAD_LEFT_SHOULDER);
+      frame(); trace_scroll("after1");
+      frame(); trace_scroll("after2");
       content=menu_settings_window();
+      if (std::abs(content->Scroll.y-remembered_scroll)>1.f) {
+        for (const auto& record : scroll_trace) std::puts(record.c_str());
+      }
       check(std::abs(content->Scroll.y-remembered_scroll)<=1.f,
             "LB/RB restores the same page scroll position shared with mouse input");
       check(nav_context->NavId==remembered_focus,
