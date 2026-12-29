@@ -32348,7 +32348,7 @@ inline ShortcutPresentation DisplayShortcut(ui::controller::ShortcutAction actio
   if (pad_valid && (ui::controller::recent_gamepad.load(std::memory_order_relaxed) || !key_valid)) {
     return {.chord = buttons, .style = ui::controller::EffectiveIconStyle()};
   }
-  return {.key = key_valid ? VirtualKeyName(key) : std::string{}};
+  return {.key = VirtualKeyName(key_valid ? key : 0u)};
 }
 
 

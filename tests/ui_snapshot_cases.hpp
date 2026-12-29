@@ -6243,13 +6243,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         hover_hint(Item(items.at(setting_value_id(menu_settings_window(), runtime::kSetMonitorKeepVisible))), "Shortcut: %s. Show or hide the monitor. Edit its layout in General.", monitor_key);
 
         visit_page(ui::menu_navigation::Page::OVERVIEW);
-        const Item toggle = find("##nr_enable");
-        check(std::ranges::any_of(rendered_text, [&](const auto& item) {
+        Item toggle = find("##nr_enable");
+        if (!toggle.window->InnerClipRect.Contains(toggle.rect.GetCenter())) {
+          ImGui::SetScrollY(toggle.window, toggle.window->Scroll.y
+              + toggle.rect.GetCenter().y - toggle.window->InnerClipRect.GetCenter().y);
+          frame(); frame();
+          toggle = find("##nr_enable");
+        }
+        const bool actual_label = std::ranges::any_of(rendered_text, [&](const auto& item) {
             return item.window == toggle.window
                 && item.text == std::string(ui::Tr(ui::kModernText.nr_enable)) + " · " + nr_key
                 && item.rect.Max.x <= toggle.rect.Min.x && item.rect.Min.y < toggle.rect.Max.y
                 && item.rect.Max.y > toggle.rect.Min.y && item.window->InnerClipRect.Contains(item.rect.GetCenter());
-          }), "the visible Overview NR label shows its current binding beside the switch");
+          });
+        if (!actual_label) {
+          const auto shortcut = runtime::DisplayShortcut(ui::controller::ShortcutAction::NR);
+          std::printf("NR hint expected=%s actual=%s chord=%u item_visible=%d\n", nr_key,
+                      shortcut.key.c_str(), shortcut.chord, toggle.window->InnerClipRect.Contains(toggle.rect.GetCenter()));
+        }
+        check(actual_label, "the visible Overview NR label shows its current binding beside the switch");
 
         const auto resize = [&](float width) {
           panel_width = width;
