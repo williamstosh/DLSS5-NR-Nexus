@@ -40595,6 +40595,12 @@ inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability
   ImGui::PopID();
 }
 
+inline sr::Status ReadSrMenuStatus(const NativeOutput12& native, bool* native_linked = nullptr) {
+  const bool linked = native.status.active && native.status.token && native.observation.sr_token == native.status.token;
+  if (native_linked) *native_linked=linked;
+  return linked ? sr::WithPendingSettings(native.status) : sr::Snapshot();
+}
+
 inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_runtime* runtime, bool quick_only = false,
                               const ui::OverviewFeature* overview = nullptr) {
   ToggleSetting(text, kSetUnifiedDlssSr, "DLSS Super Resolution",
@@ -40621,8 +40627,8 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_ru
   }
   NativeOutput12 native{};
   const auto output = requested ? ReadSrOutput(runtime, &native) : SrOutputStatus{};
-  const bool linked = native.status.active && native.status.token && native.observation.sr_token == native.status.token;
-  const auto status = linked ? sr::WithPendingSettings(native.status) : sr::Snapshot();
+  bool linked=false;
+  const auto status = ReadSrMenuStatus(native,&linked);
   const auto draw_version = [&] {
     ui::RowLabel("DLSS SR version", nullptr, true);
     const auto& version = status.runtime;
@@ -40924,6 +40930,24 @@ inline void DrawFullscreenMode(const ui::PanelText& text) {
   }
 }
 
+inline const char* HdrMenuNotice(const hdr::Status& status) {
+  using hdr::State;
+  const char* notice = nullptr;
+  switch (status.state) {
+    case State::NOT_ATTACHED: notice = "Restart the game to enable HDR conversion."; break;
+    case State::NO_HDR_DISPLAY: notice = "Turn on HDR in Windows, then restart the game."; break;
+    case State::NATIVE: notice = "HDR input detected. Conversion skipped."; break;
+    case State::PRESERVED: notice = "Unconfirmed"; break;
+    case State::EXTERNAL: notice = "Another HDR converter is active."; break;
+    case State::PREPARING: notice = "Preparing TrueHDR. Using RenoFX for now."; break;
+    case State::FALLBACK: notice = "The selected mode is unavailable. Using RenoFX."; break;
+    case State::FAILED: notice = "HDR conversion failed. Check Windows HDR and restart the game."; break;
+    case State::OFF: notice = "Unconfirmed"; break;
+    case State::ACTIVE: break;
+  }
+  return notice;
+}
+
 inline void DrawHdrOutput(const ui::PanelText& text, reshade::api::effect_runtime* runtime,
                           bool quick_only = false, const ui::OverviewFeature* overview = nullptr) {
   using hdr::State;
@@ -41015,19 +41039,7 @@ inline void DrawHdrOutput(const ui::PanelText& text, reshade::api::effect_runtim
                 "Limit brightening on text and HUD edges. Some scene details may also be affected.");
 
   ui::RowLabel("HDR output", nullptr, true);
-  const char* notice = nullptr;
-  switch (status.state) {
-    case State::NOT_ATTACHED: notice = "Restart the game to enable HDR conversion."; break;
-    case State::NO_HDR_DISPLAY: notice = "Turn on HDR in Windows, then restart the game."; break;
-    case State::NATIVE: notice = "HDR input detected. Conversion skipped."; break;
-    case State::PRESERVED: notice = "Unconfirmed"; break;
-    case State::EXTERNAL: notice = "Another HDR converter is active."; break;
-    case State::PREPARING: notice = "Preparing TrueHDR. Using RenoFX for now."; break;
-    case State::FALLBACK: notice = "The selected mode is unavailable. Using RenoFX."; break;
-    case State::FAILED: notice = "HDR conversion failed. Check Windows HDR and restart the game."; break;
-    case State::OFF: notice = "Unconfirmed"; break;
-    case State::ACTIVE: break;
-  }
+  const char* notice = HdrMenuNotice(status);
   const bool delivered = status.state == State::ACTIVE || status.state == State::PREPARING || status.state == State::FALLBACK;
   const bool has_format = status.output > 0 && status.output <= std::size(kHdrOutputs);
   if (delivered && status.accepted && status.backend > 0 && status.backend < std::size(kHdrBackends) && has_format) {
@@ -41495,21 +41507,22 @@ struct FgQuickAction {
   bool external = false;
   std::optional<pipeline_preset::Choice> first;
 };
-inline FgQuickAction ReadFgQuickAction(reshade::api::effect_runtime* runtime) {
+inline FgQuickAction ReadFgQuickAction(reshade::api::effect_runtime* runtime,
+    const ui::independent_fg_panel::Runtime* observed = nullptr) {
   namespace panel = ui::independent_fg_panel;
   const auto* device = runtime ? runtime->get_device() : nullptr;
   auto engine = static_cast<panel::Engine>(independent_dxgi_backend.load(std::memory_order_relaxed));
   if (device && device->get_api() == reshade::api::device_api::vulkan && engine == panel::Engine::INTEL_XEFG) {
     engine = panel::Engine::AMD_FSR;
   }
-  const auto window = ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
+  const auto actual = observed ? *observed : ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs()).actual;
   // An external owner's settings row supplies guides; it is not a frame-generation switch.
   const auto current = static_cast<uint32_t>(kSetIndependentFg.Displayed());
-  if (panel::IsExternalOwner(window.actual.owner)
+  if (panel::IsExternalOwner(actual.owner)
       && fg::input::InitialSource(fg::input::ReadRequest(requested_fg_input.load())) == fg::input::Source::NEXUS)
     return {.requested = current, .external = true};
-  const auto policy = ProjectFrameGenerationSwitch(device, window.actual, engine, AvailableDlssMfgModes(device), current);
-  const auto first = FirstFgChoice(current, ReadPipelineEvidence(runtime, window.actual));
+  const auto policy = ProjectFrameGenerationSwitch(device, actual, engine, AvailableDlssMfgModes(device), current);
+  const auto first = FirstFgChoice(current, ReadPipelineEvidence(runtime, actual));
   return {.requested = current, .allowed = policy.CanToggle(first), .first = first};
 }
 inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
@@ -41522,9 +41535,10 @@ inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
   NotifyFgOperation(requested==(action.requested==0)?std::optional{requested}:std::nullopt);
 }
 inline void DrawFgQuickSwitch(reshade::api::effect_runtime* runtime, const ui::PanelText& text,
-                              const ui::OverviewFeature* overview = nullptr) {
+                              const ui::OverviewFeature* overview = nullptr,
+                              const ui::independent_fg_panel::Runtime* observed = nullptr) {
   const FgMenuScope menu;
-  const auto action = ReadFgQuickAction(runtime);
+  const auto action = ReadFgQuickAction(runtime, observed);
   ui::OverviewFeature shown{};
   if (overview) {
     shown = *overview;
@@ -41556,6 +41570,130 @@ inline FrameGenerationWindow ReadFrameGenerationMenuWindow(reshade::api::effect_
         && size == sizeof(rate)) actual.dlss_rate = rate;
   }
   return window;
+}
+
+struct FgMenuSelection {
+  ui::independent_fg_panel::Settings settings;
+
+  fg::input::Source protocol = fg::input::Source::NEXUS;
+  uint32_t shown_backend = 0;
+  bool carrier = false, game_input = false, game_sl = false, external = false;
+  bool dx12 = false, vulkan = false;
+  bool CanGenerate() const {return carrier ? !game_input : protocol == fg::input::Source::NEXUS || dx12;}
+};
+
+inline FgMenuSelection ReadFgMenuSelection(reshade::api::effect_runtime* runtime,
+    const output_framerate::OutputIdentity& output, const ui::independent_fg_panel::Runtime& actual,
+    const fg_route_config::Intent& intent) {
+  namespace panel = ui::independent_fg_panel;
+  using Input = fg::input::Source;
+  FgMenuSelection result;
+  auto& settings=result.settings;
+  {
+    std::shared_lock lock(independent_fg_saved.mutex);
+    settings = independent_fg_saved.values;
+  }
+  settings.enabled.requested = static_cast<uint32_t>(kSetIndependentFg.Displayed());
+  settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
+  settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
+  const auto* device = runtime ? runtime->get_device() : nullptr;
+  result.vulkan = device && device->get_api() == reshade::api::device_api::vulkan;
+  result.dx12 = device && device->get_api() == reshade::api::device_api::d3d12;
+  settings.engine.creation_locked = actual.installed_engine.has_value() && runtime != nullptr;
+  if (actual.current_output && actual.attach_requires_restart) {
+    settings.enabled.adopted = 0;
+    settings.enabled.creation_locked = true;
+  }
+  if (const auto external = fg::xefg::ReadStatus(output); external && external->owned && external->single_color_preference) {
+    settings.xefg_single_color.adopted = *external->single_color_preference ? 1u : 0u;
+    settings.xefg_single_color.creation_locked = true;
+  }
+  result.carrier = bridge::IsCarrierProcess();
+  const auto input_owner = output.view ? output_framerate::FindPresentColorOwnerForRoute(output) : output;
+  result.protocol = fg::input::route.Adopted(output_framerate::NativeSwapchain(input_owner));
+  settings.ObserveInput(fg::input::route.Requested(),
+                        fg::input::ReadRequest(static_cast<uint32_t>(kSetFgInput.Displayed())), !result.carrier);
+  result.game_input = fg::input::InitialSource(fg::input::ReadRequest(settings.input.requested)) != Input::NEXUS;
+  result.game_sl = settings.input.requested == static_cast<uint32_t>(Input::DLSS_G);
+  result.external = panel::IsExternalOwner(actual.owner) && !result.game_input;
+  // The first run may choose a compatible writer without saving a backend preference.
+  result.shown_backend = !intent.explicit_route && actual.installed_engine
+      ? static_cast<uint32_t>(*actual.installed_engine) : intent.route.backend;
+  settings.engine.requested = result.shown_backend;
+  if (result.vulkan) {
+    constexpr auto legacy = static_cast<uint32_t>(panel::Engine::INTEL_XEFG);
+    if (settings.engine.requested == legacy) settings.engine.requested = static_cast<uint32_t>(panel::Engine::AMD_FSR);
+    if (settings.engine.confirmed == legacy) settings.engine.confirmed = static_cast<uint32_t>(panel::Engine::AMD_FSR);
+  }
+  return result;
+}
+
+struct FgRestartNotices {
+  enum Item : size_t { ENABLE, ALGORITHM, INPUT, DYNAMIC_MAX, MULTIPLIER, TENSOR, FRAYXEL, SINGLE_COLOR, HOOK, COUNT };
+  std::array<bool,COUNT> active{};
+  unsigned Count() const {return static_cast<unsigned>(std::ranges::count(active,true));}
+  void Draw() const {
+    constexpr const char* labels[]{ "Frame generation", "FG algorithm", "FG input", "Dynamic MFG maximum",
+        "FG multiplier", "Tensor Core acceleration (experimental)", "Frayxel-FG quality",
+        "XeFG single-color processing", "Hook policy" };
+    for (size_t i=0;i<COUNT;++i) if (active[i])
+      ImGui::TextColored(ui::CurrentTheme().warn,"%s: %s",ui::Tr("Restart required"),ui::Tr(labels[i]));
+  }
+};
+
+inline FgRestartNotices ProjectFgRestartNotices(
+    const ui::independent_fg_panel::Settings& settings, const ui::independent_fg_panel::Runtime& actual,
+    const std::optional<temporal_backend::standalone_xefg_present::Diagnostics>& intel,
+    const ui::independent_fg_panel::Projection& status, const FrameGenerationSwitch& policy, size_t mfg_modes) {
+  namespace panel = ui::independent_fg_panel;
+  using N=FgRestartNotices;
+  N notices;
+  auto& flags=notices.active;
+  flags[N::ENABLE]=status.enable_restart;
+  flags[N::ALGORITHM]=status.engine_restart;
+  flags[N::INPUT]=settings.input.NeedsRestart();
+  flags[N::SINGLE_COLOR]=status.single_color_restart;
+  flags[N::HOOK]=status.hook_restart;
+  const auto& live=actual.dlss_rate;
+  const bool variable=live && (live->dynamic.enabled || live->driver_maximum || live->driver_override);
+  const auto model=static_cast<uint32_t>(kSetDlssMfgModel.Displayed());
+  const auto rate=static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
+  flags[N::DYNAMIC_MAX]=live && actual.owner==panel::Owner::NEXUS_DLSS_MFG && live->MaximumNeedsRestart();
+  if (actual.dlss_game_streamline) {
+    const auto startup=dlss_mfg_startup.load(std::memory_order_acquire);
+    flags[N::MULTIPLIER]=!variable && !actual.dlss_game_multiplier_live && startup.multiplier!=rate;
+    flags[N::ALGORITHM]|=model!=startup.model;
+  } else if (actual.owner==panel::Owner::NEXUS_DLSS_MFG && actual.dlss) {
+    flags[N::ALGORITHM]|=actual.dlss->model!=model;
+    flags[N::TENSOR]=actual.dlss->model==1 && intel
+        && intel->tensor_requested!=(kSetXeFGTensorCore.Displayed()!=0.f);
+  }
+  if (policy.xefg_controls && intel && actual.installed_engine==panel::Engine::INTEL_XEFG) {
+    flags[N::TENSOR]|=intel->tensor_requested!=(kSetXeFGTensorCore.Displayed()!=0.f);
+  }
+  flags[N::FRAYXEL]=policy.dlss_controls && mfg_modes && model==panel::kDlssMfgFrayxelModel
+      && actual.dlss && actual.dlss->model==panel::kDlssMfgFrayxelModel
+      && static_cast<uint32_t>(kSetFrayxelQuality.Displayed())!=frayxel_startup_quality.load();
+  return notices;
+}
+
+inline FgRestartNotices ReadFgRestartNotices(reshade::api::effect_runtime* runtime,
+    const output_framerate::OutputIdentity& output, const FrameGenerationWindow& window) {
+  namespace panel = ui::independent_fg_panel;
+  namespace routes = fg_route_recommendation;
+  const FgMenuScope menu;
+  const auto intent=menu.request ? menu.request->intent : ReadFgRouteIntent();
+  const auto selection=ReadFgMenuSelection(runtime,output,window.actual,intent);
+  const auto selected_algorithm=selection.vulkan && selection.shown_backend==1 ? panel::Algorithm::FSR
+      : panel::PlayerAlgorithm(selection.shown_backend,intent.route.model);
+  const auto caps=ReadFgRouteCapabilities(window.actual,selected_algorithm).streamline;
+  const auto modes=caps.support==routes::Support::SUPPORTED
+      ? (std::min)(panel::kDlssMfgMultipliers.size(),static_cast<size_t>(caps.max_generated))
+      : caps.support==routes::Support::UNSUPPORTED ? size_t{0}:panel::kDlssMfgMultipliers.size();
+  const auto policy=ProjectFrameGenerationSwitch(runtime?runtime->get_device():nullptr,window.actual,
+      static_cast<panel::Engine>(selection.settings.engine.requested),modes,selection.settings.enabled.requested);
+  return ProjectFgRestartNotices(selection.settings,window.actual,window.intel,
+      panel::Project(selection.settings,window.actual,selection.CanGenerate()),policy,modes);
 }
 
 inline bool HasVfgStreamlineGroup(const ui::independent_fg_panel::Runtime& actual,
@@ -41603,60 +41741,26 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const FgMenuScope menu;
   const auto now = SteadyNowNs();
   ObserveIndependentFgConfigurationFile(now);
-  panel::Settings settings;
-  {
-    std::shared_lock lock(independent_fg_saved.mutex);
-    settings = independent_fg_saved.values;
-  }
-  settings.enabled.requested = static_cast<uint32_t>(kSetIndependentFg.Displayed());
-  settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
-  settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
   const auto output = MatchRuntimeOutput(runtime);
   auto [actual, submitted_fps, displayed_fps, xefg_frontend, xefg_generation, intel, ffx, output_limit, vfg_pacing]
       = ReadFrameGenerationMenuWindow(runtime, output, now);
-  const auto* display_device = runtime != nullptr ? runtime->get_device() : nullptr;
-  const bool vulkan_output = display_device != nullptr && display_device->get_api() == reshade::api::device_api::vulkan;
-  settings.engine.creation_locked = actual.installed_engine.has_value() && runtime != nullptr;
-  if (actual.current_output && actual.attach_requires_restart) {
-    settings.enabled.adopted = 0;
-    settings.enabled.creation_locked = true;
-  }
-  if (const auto external = fg::xefg::ReadStatus(output); external && external->owned && external->single_color_preference) {
-    settings.xefg_single_color.adopted = *external->single_color_preference ? 1u : 0u;
-    settings.xefg_single_color.creation_locked = true;
-  }
+  const auto* display_device = runtime ? runtime->get_device() : nullptr;
+  namespace routes = fg_route_recommendation;
   using Input = fg::input::Source;
-  const bool dx12_output = display_device && display_device->get_api() == reshade::api::device_api::d3d12;
+  const auto intent = menu.request ? menu.request->intent : ReadFgRouteIntent();
+  auto selection = ReadFgMenuSelection(runtime,output,actual,intent);
+  auto& settings=selection.settings;
+  const bool vulkan_output=selection.vulkan, dx12_output=selection.dx12, carrier=selection.carrier;
+  const bool game_input=selection.game_input, game_sl=selection.game_sl, external=selection.external;
   constexpr auto* kVfgHelp = "NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.";
   const auto requested_dlss_model = static_cast<uint32_t>(kSetDlssMfgModel.Displayed());
-  const bool carrier = bridge::IsCarrierProcess();
-  const auto input_owner = output.view ? output_framerate::FindPresentColorOwnerForRoute(output) : output;
-  const auto protocol = fg::input::route.Adopted(output_framerate::NativeSwapchain(input_owner));
-  settings.ObserveInput(fg::input::route.Requested(),
-                        fg::input::ReadRequest(static_cast<uint32_t>(kSetFgInput.Displayed())), !carrier);
-  const bool game_input = fg::input::InitialSource(fg::input::ReadRequest(settings.input.requested)) != Input::NEXUS;
-  const bool game_sl = settings.input.requested == static_cast<uint32_t>(Input::DLSS_G);
-  const bool external = panel::IsExternalOwner(actual.owner) && !game_input;
-  namespace routes = fg_route_recommendation;
-  const auto intent = menu.request ? menu.request->intent : ReadFgRouteIntent();
-  // The first run can choose a compatible writer without saving a backend preference.
-  const auto menu_backend = [&](const auto& current) {
-    return !current.explicit_route && actual.installed_engine
-        ? static_cast<uint32_t>(*actual.installed_engine) : current.route.backend;
-  };
-  const auto shown_backend = menu_backend(intent);
+  const auto shown_backend=selection.shown_backend;
   const auto selected_algorithm = vulkan_output && shown_backend == 1 ? panel::Algorithm::FSR
       : panel::PlayerAlgorithm(shown_backend, intent.route.model);
   const auto window_sl = ReadFgRouteCapabilities(actual, selected_algorithm).streamline;
   const auto mfg_modes = window_sl.support == routes::Support::SUPPORTED
       ? (std::min)(panel::kDlssMfgMultipliers.size(), static_cast<size_t>(window_sl.max_generated))
       : window_sl.support == routes::Support::UNSUPPORTED ? size_t{0} : panel::kDlssMfgMultipliers.size();
-  settings.engine.requested = shown_backend;
-  if (vulkan_output) {
-    constexpr auto legacy = static_cast<uint32_t>(panel::Engine::INTEL_XEFG);
-    if (settings.engine.requested == legacy) settings.engine.requested = static_cast<uint32_t>(panel::Engine::AMD_FSR);
-    if (settings.engine.confirmed == legacy) settings.engine.confirmed = static_cast<uint32_t>(panel::Engine::AMD_FSR);
-  }
   const auto draw_input_override = [&] {
     const auto available = fg::input::available.load(std::memory_order_acquire);
     std::array<const char*, fg::input::kLastRequest + 1> names{"Auto"};
@@ -41876,9 +41980,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   }
   settings.enabled.requested = static_cast<uint32_t>(kSetIndependentFg.Displayed());
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
-  const bool frayxel_for_window = actual.dlss && actual.dlss->model == panel::kDlssMfgFrayxelModel;
-  const bool can_generate = carrier ? !game_input : protocol == Input::NEXUS || dx12_output;
-  const auto status = panel::Project(settings, actual, can_generate);
+  const auto status = panel::Project(settings, actual, selection.CanGenerate());
   const auto draw_setting_status = [](const char* requested, const char* saved, const char* current) {
     ImGui::TextWrapped("%s: %s | %s: %s | %s: %s",
         ui::Tr("Requested"), requested, ui::Tr("Saved"), saved, ui::Tr("This window"), current);
@@ -42130,9 +42232,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     } else if (model == panel::kDlssMfgFrayxelModel) {
       ChoiceSetting(text, kSetFrayxelQuality, "Frayxel-FG quality", panel::kFrayxelQualityNames,
           "The change takes effect after restarting the game.");
-      if (frayxel_for_window && static_cast<uint32_t>(kSetFrayxelQuality.Displayed()) != frayxel_startup_quality.load()) {
-        ImGui::TextWrapped("%s", ui::Tr("Restart required"));
-      }
       ToggleSetting(text, kSetFrayxelHudProtection, "Enhanced HUD protection",
           "Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.");
     }
@@ -42432,14 +42531,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     if (text.modern) ImGui::TreePop();
   }
-  const auto restart = [&](bool required, const char* item) {
-    if (!required) return;
-    ImGui::TextColored(ui::CurrentTheme().warn, "%s: %s",
-        ui::Tr("Restart required"), ui::Tr(item));
-  };
-  restart(status.enable_restart, "Frame generation");
-  restart(status.engine_restart, "FG algorithm");
-  restart(settings.input.NeedsRestart(), "FG input");
+  ProjectFgRestartNotices(settings,actual,intel,status,policy,mfg_modes).Draw();
   const auto& live = actual.dlss_rate;
   const bool variable = live && (live->dynamic.enabled || live->driver_maximum || live->driver_override);
   if (FgConfigurationPending()) ImGui::TextWrapped("%s", ui::Tr("Waiting for configuration save"));
@@ -42447,35 +42539,18 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (const auto maximum = live->CurrentMaximum(); maximum && live->dynamic.maximum && maximum > live->dynamic.maximum && !live->MaximumNeedsRestart()) {
       ImGui::TextWrapped("%s · %ux · %s", ui::Tr("Dynamic MFG maximum"), live->dynamic.maximum, ui::Tr("Unsupported"));
     }
-    if (live->MaximumNeedsRestart()) {
-      ImGui::TextWrapped("%s · %s", ui::Tr("Dynamic MFG maximum"), ui::Tr("Restart required"));
-    }
   }
   if (actual.dlss_game_streamline) {
     const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
     if (!variable && actual.dlss_game_multiplier_live && actual.dlss_game_multiplier_refused == requested) {
       ImGui::TextWrapped("%s %ux: %s", ui::Tr(kMultiplierLabel), requested, ui::Tr("Unsupported"));
     }
-    restart(!variable && !actual.dlss_game_multiplier_live
-            && dlss_mfg_startup.load(std::memory_order_acquire).multiplier != requested, kMultiplierLabel);
-    restart(static_cast<uint32_t>(kSetDlssMfgModel.Displayed()) != dlss_mfg_startup.load(std::memory_order_acquire).model, "Frame generation algorithm");
   } else if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss) {
-    const auto& installed = *actual.dlss;
     const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
     if (private_live && !variable && live->refused == requested) {
       ImGui::TextWrapped("%s %ux: %s", ui::Tr(kMultiplierLabel), requested, ui::Tr("Unsupported"));
     }
-    restart(installed.model != static_cast<uint32_t>(kSetDlssMfgModel.Displayed()), "Frame generation algorithm");
-    if (installed.model == 1 && intel) {
-      restart(intel->tensor_requested != (kSetXeFGTensorCore.Displayed() != 0.f), "Tensor Core acceleration (experimental)");
-    }
   }
-  if (xefg_controls && intel && actual.installed_engine == panel::Engine::INTEL_XEFG) {
-    restart(intel->tensor_requested != (kSetXeFGTensorCore.Displayed() != 0.f), "Tensor Core acceleration (experimental)");
-
-  }
-  restart(status.single_color_restart, "XeFG single-color processing");
-  restart(status.hook_restart, "Hook policy");
   const auto draw_fg_recovery = [&]() {
   if (!external && actual.vfg_failure && status.progress == panel::Progress::UNAVAILABLE) {
     ImGui::TextWrapped("%s", ui::Tr(panel::VfgFailureLabel(*actual.vfg_failure)));
@@ -46736,6 +46811,65 @@ inline void DrawMenuBrand(bool floating, reshade::api::effect_runtime* runtime =
   }
 }
 
+struct MenuFeatureWarnings {
+  FgRestartNotices fg;
+  std::string sr_problem, fg_problem;
+  const char* sr_pending=nullptr;
+  const char* hdr_problem=nullptr;
+  const char* vsr_problem=nullptr;
+  unsigned Count() const {
+    return fg.Count()+!sr_problem.empty()+!fg_problem.empty()+(sr_pending!=nullptr)
+        +(hdr_problem!=nullptr)+(vsr_problem!=nullptr);
+  }
+  void Draw() const {
+    fg.Draw();
+    const auto warning=[](const char* feature,const char* message) {
+      if (message && *message) ImGui::TextColored(ui::CurrentTheme().warn,"%s: %s",ui::Tr(feature),message);
+    };
+    warning("DLSS Super Resolution",sr_pending?ui::Tr(sr_pending):sr_problem.c_str());
+    warning("Frame generation",fg_problem.c_str());
+    warning("SDR to HDR",hdr_problem?ui::Tr(hdr_problem):nullptr);
+    warning("NVIDIA RTX VSR",vsr_problem?ui::Tr(vsr_problem):nullptr);
+  }
+};
+
+inline MenuFeatureWarnings ReadMenuFeatureWarnings(reshade::api::effect_runtime* runtime,
+    const MonitorSnapshot& snapshot,const output_framerate::OutputIdentity& output,
+    const FrameGenerationWindow& fg_window,const hdr::Status& hdr_status) {
+  MenuFeatureWarnings result;
+  result.fg=ReadFgRestartNotices(runtime,output,fg_window);
+  using Feature=ui::MonitorFeatureState;
+  if (snapshot.monitor.sr_state==Feature::FAILED || snapshot.monitor.sr_state==Feature::WARNING)
+    result.sr_problem=snapshot.monitor.super_resolution.empty()?ui::Tr("Unsupported"):snapshot.monitor.super_resolution;
+  if (result.sr_problem.empty() && !bridge::IsCarrierProcess()) {
+    NativeOutput12 native{};
+    if (sr::enabled.load()) ReadSrOutput(runtime,&native);
+    if (ReadSrMenuStatus(native).pending)
+      result.sr_pending="Changes apply when DLSS restarts. Toggle upscaling in the game or restart the game.";
+  }
+  if (snapshot.monitor.fg_state==Feature::FAILED || snapshot.monitor.fg_state==Feature::WARNING)
+    result.fg_problem=snapshot.summary.fg_tip.empty()?ui::Tr("FG activity unconfirmed"):snapshot.summary.fg_tip;
+  using H=hdr::State;
+  const bool hdr_requested=hdr::backend.load()!=static_cast<uint32_t>(hdr::Backend::OFF);
+  if (hdr_requested && (hdr_status.state==H::NO_HDR_DISPLAY || hdr_status.state==H::FALLBACK
+      || hdr_status.state==H::FAILED || (hdr_status.state==H::NOT_ATTACHED && output)))
+    result.hdr_problem=HdrMenuNotice(hdr_status);
+  else if (!hdr_requested && hdr_status.state==H::OFF)
+    result.hdr_problem="SDR uses paper white until you restart the game.";
+  using V=sr::video::State;
+  const auto vsr=sr::video::Snapshot();
+  const auto vsr_requested=static_cast<sr::video::Mode>(sr::video::mode.load());
+  if (vsr_requested!=sr::video::Mode::OFF) {
+    if (vsr.state==V::FAILED) result.vsr_problem="VSR processing failed.";
+    else if (vsr.state==V::UNAVAILABLE) result.vsr_problem="The NVIDIA VSR component is unavailable.";
+    else if (vsr.state==V::UNSUPPORTED) result.vsr_problem="VSR does not support this output format or size.";
+    else if (vsr.state==V::NOT_ATTACHED && output) result.vsr_problem="VSR is not attached. Restart the game to enable it.";
+    else if (vsr.state!=V::NOT_ATTACHED && vsr.mode!=vsr_requested)
+      result.vsr_problem="Restart the game to change the VSR output mode.";
+  }
+  return result;
+}
+
 inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const MonitorSnapshot& snapshot) {
   const auto& verdict = snapshot.verdict;
   const auto& card = snapshot.card;
@@ -46996,8 +47130,12 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       ImGui::SetCursorPos(ImVec2(top.x, combined_end));
       ImGui::Dummy(ImVec2(0.f, 0.f));
       ui::SectionGap();
+      const auto output=MatchRuntimeOutput(runtime);
+      const auto fg_window=ReadFrameGenerationMenuWindow(runtime,output,SteadyNowNs());
+      const auto hdr_status=hdr::Snapshot();
+      const auto feature_warnings=ReadMenuFeatureWarnings(runtime,snapshot,output,fg_window,hdr_status);
       ui::SectionCaption("Core features", nullptr, false, true);
-      if (ui::OverviewWarningBadge(snapshot.warnings)) ui_open_diagnostics=true;
+      if (ui::OverviewWarningBadge(snapshot.warnings+feature_warnings.Count())) ui_open_diagnostics=true;
       char nr_title[256];
       ui::FormatCardTitle(nr_title, sizeof(nr_title), card);
       ui::OverviewFeature nr{.icon = ui::MenuGlyph::NEURAL_RENDERING,
@@ -47016,9 +47154,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       }
       if (kSetIndependentFg.Displayed() == 0.f && snapshot.monitor.fg_state == ui::MonitorFeatureState::OFF) fg_detail.clear();
       const ui::OverviewFeature fg{.icon = ui::MenuGlyph::FRAME_GENERATION, .detail = std::move(fg_detail)};
-      DrawFgQuickSwitch(runtime, text, &fg);
-
-      const auto hdr_status = hdr::Snapshot();
+      DrawFgQuickSwitch(runtime, text, &fg, &fg_window.actual);
       const auto hdr_requested = static_cast<hdr::Backend>(hdr::backend.load());
       std::string hdr_detail;
       if (hdr_status.accepted && hdr_status.backend > 0 && hdr_status.backend < std::size(kHdrBackends)
@@ -47105,6 +47241,9 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       }
       ui::SectionCaption(ui::text::kRuntimeStatus, nullptr, false);
       DrawRuntimeStatus(card);
+      const auto output=MatchRuntimeOutput(runtime);
+      const auto fg_window=ReadFrameGenerationMenuWindow(runtime,output,SteadyNowNs());
+      ReadMenuFeatureWarnings(runtime,snapshot,output,fg_window,hdr::Snapshot()).Draw();
       DrawDiagnostics(verdict, runtime);
       DrawAbout();
     } else {

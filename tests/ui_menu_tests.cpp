@@ -1229,6 +1229,24 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       load_theme_case((old_choices + "NRFrameGenerationInput=2.5\n").c_str(), ui::ThemeId::CYBER_NEON);
       check(runtime::kSetFgInput.Get() == 0.f, "a partially parsed input never opts into FG conversion");
       fg_route_tests::CheckRawCompatibility(check);
+      {
+        namespace panel=ui::independent_fg_panel;
+        using N=runtime::FgRestartNotices;
+        panel::Settings settings;
+        panel::Runtime observed;
+        const runtime::FrameGenerationSwitch policy{};
+        const auto no_change=runtime::ProjectFgRestartNotices(settings,observed,{},panel::Projection{},policy,0);
+        check(no_change.Count()==0,"ordinary pending/off without a changed or rejected current setting is not a restart warning");
+        settings.input={.requested=1,.adopted=0,.creation_locked=true};
+        observed.owner=panel::Owner::NEXUS_DLSS_MFG;
+        observed.dlss=panel::DlssMfgChoice{static_cast<uint32_t>(runtime::kSetDlssMfgModel.Displayed())^1u,3};
+        panel::Projection projected{.progress=panel::Progress::RESTART,.enable_restart=true,.engine_restart=true,
+            .single_color_restart=true,.hook_restart=true};
+        const auto notices=runtime::ProjectFgRestartNotices(settings,observed,{},projected,policy,0);
+        check(notices.Count()==5&&notices.active[N::ALGORITHM]&&notices.active[N::INPUT]&&notices.active[N::ENABLE]
+            &&notices.active[N::SINGLE_COLOR]&&notices.active[N::HOOK],
+            "the shared actual FG restart projection counts input/enable/algorithm/single-color/hooks exactly once, even with changed model and engine");
+      }
       std::puts("PASS production FG and motion defaults and saved preferences");
       {
         const auto load_fg = [&](const std::string& keys) {
