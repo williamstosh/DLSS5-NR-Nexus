@@ -394,9 +394,9 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     for (auto& [key, entry] : copy.entries) {
       auto& committed = saved[key];
       std::erase_if(committed, [&](const auto& row) {
-        const auto selected = entry.learned.find(row.first);
+        const auto local_recipe = entry.learned.find(row.first);
         // Do not revive a proof while this host is saving its correction.
-        return selected == entry.learned.end() || row.second.contradictions < selected->second.contradictions;
+        return local_recipe == entry.learned.end() || row.second.contradictions < local_recipe->second.contradictions;
       });
       entry.learned = std::move(committed);
     }
