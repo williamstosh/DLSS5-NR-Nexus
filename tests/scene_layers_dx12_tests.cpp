@@ -169,6 +169,19 @@ void TestDisplayProxy(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11
         "plain last copy did not keep the offscreen picture before UI");
   output.Copied(context, raw.Get(), false);
   Check(!output.Finish(context), "partial transfer used an expired clean picture");
+
+  ComPtr<ID3D11ShaderResourceView> second;
+  Check(SUCCEEDED(device->CreateShaderResourceView(raw.Get(), nullptr, &second)), "second full-screen input");
+  context->RSSetViewports(1, &viewport);
+  context->OMSetRenderTargets(1, screen.GetAddressOf(), nullptr);
+  context->PSSetShaderResources(0, 1, source.GetAddressOf());
+  context->PSSetShaderResources(1, 1, second.GetAddressOf());
+  watch(static_cast<uintptr_t>(output.buffer), 3);
+  Check(output.overlay.scene && !output.Finish(context) && !output.NothingOver(),
+        "DX11 unresolved scene and UI join reported a frame without HUD");
+  context->ClearState();
+  output.Copied(context, raw.Get(), true);
+  Check(!output.Finish(context) && output.NothingOver(), "new whole image kept an earlier unresolved join");
 }
 
 void TestDx11Snapshot(int argc, char** argv) {

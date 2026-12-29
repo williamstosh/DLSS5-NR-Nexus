@@ -51,10 +51,10 @@ struct Output {
   }
 
   // A whole new picture ends both sorts of pending offscreen transfer.
-  void Replaced() {
+  void Replaced(bool unresolved_layers = false) {
     redirected.Reset();
     offscreen.clean = false;
-    layered = false;
+    layered = unresolved_layers;
   }
 
   bool FinishedPicture(uintptr_t id) {
@@ -96,7 +96,8 @@ struct Output {
     // A solid UI box reads no picture and does not replace the last
     // actual display image (live_d3d11.cpp OutputDraw).
     if (!picture.source && !picture.several) return;
-    Replaced();
+    // A full-screen join may already include UI from a separate texture.
+    Replaced(picture.several);
     if (!picture.source || !FinishedPicture(picture.source)) return;
     offscreen.clean = replay.Render(context, reinterpret_cast<ID3D11Resource*>(picture.source), buffer, shape,
                                     before, std::span(picture.slots).first(picture.count), draw);
