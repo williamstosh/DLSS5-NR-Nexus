@@ -46433,6 +46433,10 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
   const float footer_height=controller_guide?controller_guide->height+ImGui::GetStyle().ItemSpacing.y:0.f;
   // The settings scroller and its page tools form one native navigation
   // scope; no child-window activation is needed to cross their boundary.
+  const bool new_page = menu_host.scroll_page != ui_menu_page;
+  const bool restore_scroll = new_page || menu_host.transfer;
+  if(jump_to_diagnostics)ImGui::SetNextWindowScroll(ImVec2(-1.f,0.f));
+  else if(restore_scroll)ImGui::SetNextWindowScroll(ImVec2(-1.f,menu_host.scroll[ui_menu_page]));
   const bool settings_visible = [&] {
     ui::StyleScope scroller;
     scroller.Color(ImGuiCol_ChildBg, ImVec4(0.f, 0.f, 0.f, 0.f));
@@ -46441,13 +46445,6 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
   }();
   if (settings_visible) {
     ImGui::PushTextWrapPos(0.f);
-    const bool new_page = menu_host.scroll_page != ui_menu_page;
-    const bool restore_scroll = menu_host.scroll_page && (new_page || menu_host.transfer);
-    if (jump_to_diagnostics) {
-      ImGui::SetScrollY(0.f);
-    } else if (restore_scroll) {
-      ImGui::SetScrollY(menu_host.scroll[ui_menu_page]);
-    }
     menu_host.scroll_page = ui_menu_page;
     menu_host.transfer = false;
     if (!restore_scroll && !jump_to_diagnostics) ui::controller::Scroll();
@@ -46650,7 +46647,10 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
     }
     ui::controller::FinishScroll();
     menu_host.controller_scrollable=ImGui::GetScrollMaxY()>0.f;
-    if (!restore_scroll && !jump_to_diagnostics) menu_host.scroll[*menu_host.scroll_page] = ImGui::GetScrollY();
+    // One page scroll memory for mouse, keyboard and controller. Save the
+    // right-stick target too when a page switch occurs before its next frame.
+    menu_host.scroll[*menu_host.scroll_page] = ImGui::GetScrollY()+
+        (ui::controller::focus.scrolling==ImGui::GetWindowDrawList()?ui::controller::focus.delta:0.f);
     ImGui::PopTextWrapPos();
   }
   ImGui::EndChild();
@@ -46788,7 +46788,7 @@ inline void DrawSharedMenuHost(reshade::api::effect_runtime* runtime, MenuHostSt
     menu_host.scroll_page.reset();
   }
   if (menu_host.frame == ImGui::GetFrameCount()) return;
-  menu_host.transfer |= menu_host.drawn != surface;
+  menu_host.transfer |= menu_host.drawn != surface || menu_host.frame!=ImGui::GetFrameCount()-1;
   menu_host.drawn = surface;
   menu_host.frame = ImGui::GetFrameCount();
   menu_host.focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);

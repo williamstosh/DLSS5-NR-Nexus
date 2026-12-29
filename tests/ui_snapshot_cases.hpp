@@ -2128,12 +2128,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && rect.Max.y <= content->InnerClipRect.Max.y + 1.f,
               "right-stick scrolling retains a visible actual focus target");
       }
+      const float remembered_scroll=content->Scroll.y;
+      const ImGuiID remembered_focus=nav_context->NavId;
+      press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+      press(XINPUT_GAMEPAD_LEFT_SHOULDER);
+      frame(); frame();
+      content=menu_settings_window();
+      check(std::abs(content->Scroll.y-remembered_scroll)<=1.f,
+            "LB/RB restores the same page scroll position shared with mouse input");
+      check(nav_context->NavId==remembered_focus,
+            "returning to an unchanged page restores the last actual focus without pressing A");
       if (!embedded) {
         pad::swap_confirm_back = true;
         press(XINPUT_GAMEPAD_A);
         check(!runtime::floating_menu_open, "swapped physical bottom button closes the last focused menu surface");
         press(pad::kDefaultChord);
         check(runtime::floating_menu_open, "physical menu shortcut remains unchanged under swapped navigation");
+        frame();frame();
+        check(std::abs(menu_settings_window()->Scroll.y-remembered_scroll)<=1.f&&nav_context->NavId==remembered_focus,
+              "reopening the same menu restores its scroll and last valid actual focus");
         pad::swap_confirm_back = false;
         press(XINPUT_GAMEPAD_B);
         check(!runtime::floating_menu_open, "B closes the last focused menu surface");
@@ -2232,6 +2245,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       manager::Navigate(0);
       ImGui::ClosePopupToLevel(0, true);
       frame(); frame();
+      // Capture the actual active controller state (including fixed footer
+      // and source-vector LB/RB), not the final keyboard test state.
+      press(XINPUT_GAMEPAD_DPAD_DOWN);
+      frame();frame();
       interaction = "native ImGui gamepad events through the production controller adapter (synthetic physical samples), including same-host preset text Apply/Cancel";
       restore_floating_fixture = [&, old_overlay, old_monitor, old_chord, old_icons, old_width, old_height, old_display] {
         runtime::floating_menu_open = false;
@@ -6217,8 +6234,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto check_factory_keys = [&](bool restored) {
         for (size_t i = 0; i < factory_keys.size(); ++i) {
           const auto expected = factory_keys[i];
+          const auto row=find(settings[i]->key);
+          if(settings[i]->fallback!=expected||settings[i]->Get()!=expected
+              ||!row.label.starts_with(runtime::VirtualKeyName(expected)+"###")){
+            std::printf("shortcut row key=%s expected=%u actual=%g fallback=%g rendered=%s\n",
+                settings[i]->key,expected,settings[i]->Get(),settings[i]->fallback,row.label.c_str());
+          }
           check(settings[i]->fallback == expected && settings[i]->Get() == expected
-                    && find(settings[i]->key).label.starts_with(runtime::VirtualKeyName(expected) + "###"),
+                    && row.label.starts_with(runtime::VirtualKeyName(expected) + "###"),
                 "the production shortcut row shows its factory binding");
           if (restored) {
             check(GetPrivateProfileIntA(runtime::kConfigSection, settings[i]->key, 999, ".\\ReShade.ini") == expected,

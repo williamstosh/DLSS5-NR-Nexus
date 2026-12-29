@@ -5,6 +5,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include "menu_navigation.hpp"
 #include <cmath>
 #include <functional>
 #include <optional>
@@ -69,7 +71,10 @@ struct FocusState {
   int page = -1;
   bool first_visible = true;
   bool adjustable = false;
+  bool active = false;
   std::optional<size_t> selected, requested;
+  // The existing fold scope separates NR Passes; page focus follows it.
+  std::array<std::optional<size_t>, menu_navigation::kPageOrder.size()*8> remembered{};
   std::string_view setting;
   std::vector<FocusCandidate> candidates;
   ImDrawList* scrolling = nullptr;
@@ -84,17 +89,24 @@ struct SettingScope {
 };
 
 inline void BeginFocus(int page, bool transfer) {
-  if (!gamepad_mode) return;
-  if (focus.page != page) {
-    focus.selected.reset();
+  if (!gamepad_mode) {
+    focus.active=false;
     focus.requested.reset();
-    focus.page = page;
-    focus.first_visible = true;
-    focus.adjustable = false;
-  } else if (transfer) {
-    focus.requested = focus.selected;
-    focus.first_visible = !focus.selected.has_value();
+    focus.scrolling=nullptr;
+    focus.delta=0.f;
+    return;
   }
+  if (focus.page != page || transfer || !focus.active) {
+    if(focus.page!=page){
+      focus.selected=(page>=0&&static_cast<size_t>(page)<focus.remembered.size())
+          ?focus.remembered[page]:std::optional<size_t>{};
+      focus.page=page;
+    }
+    focus.requested=focus.selected;
+    focus.first_visible=!focus.selected.has_value();
+    focus.adjustable=false;
+  }
+  focus.active=true;
   focus.candidates.clear();
   focus.scrolling = nullptr;
   focus.delta = 0.f;
@@ -116,9 +128,11 @@ inline void Track(std::string_view local, unsigned index = 0, bool enabled = tru
     focus.first_visible = false;
     focus.requested = key;
   }
-  if (ImGui::IsItemFocused()) {
+  if (ImGui::IsItemFocused() && (!focus.requested || focus.requested==key)) {
     focus.selected = key;
     focus.adjustable = adjustable;
+    if(focus.page>=0&&static_cast<size_t>(focus.page)<focus.remembered.size())
+      focus.remembered[focus.page]=key;
     if (focus.requested == key) focus.requested.reset();
     if (visible) {
       // The native high-contrast focus ring is always immediate. A short
@@ -159,11 +173,16 @@ inline void FinishScroll() {
       // A conditional control can disappear between page/host/locale
       // changes. Find a real visible replacement, rather than trapping A
       // on an obsolete request identity.
-      const auto next = std::ranges::find_if(focus.candidates, [](const FocusCandidate& candidate) {
-        return candidate.visible;
+      const auto previous=std::ranges::find_if(focus.candidates,[](const FocusCandidate& candidate){
+        return candidate.key==focus.requested;
       });
-      focus.requested = next == focus.candidates.end() ? std::optional<size_t>{} : std::optional{next->key};
-      focus.first_visible = next == focus.candidates.end();
+      const FocusCandidate* next=nullptr;
+      for(const auto& candidate:focus.candidates)if(candidate.visible){
+        if(!next||(previous!=focus.candidates.end()
+            &&std::abs(candidate.lo.y-previous->lo.y)<std::abs(next->lo.y-previous->lo.y)))next=&candidate;
+      }
+      focus.requested=next?std::optional{next->key}:std::optional<size_t>{};
+      focus.first_visible=next==nullptr;
     }
     return;
   }
