@@ -3275,6 +3275,8 @@ inline constexpr Translation kJa[] = {
     {"The submission includes technical data such as game and graphics hardware versions, but not textures, paths or device identifiers. New results require another click.", "ゲームやグラフィックス機器のバージョンなどの技術情報を送信しますが、テクスチャ、パス、デバイス識別子は送信しません。新しい成果を提供するには再度クリックしてください。"},
     {"Private review inbox", "非公開の審査窓口"},
     {"Could not export pending results. Check the save folder or try again.", "送信待ちの成果をエクスポートできませんでした。保存先を確認するか、再試行してください。"},
+    {"Calibration events", "キャリブレーションイベント"},
+    {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "ネットワーク事業者が接続を処理します。Nexus は提供者の識別情報としてネットワークアドレスを保存しません。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

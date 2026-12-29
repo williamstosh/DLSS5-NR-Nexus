@@ -3275,6 +3275,8 @@ inline constexpr Translation kKo[] = {
     {"The submission includes technical data such as game and graphics hardware versions, but not textures, paths or device identifiers. New results require another click.", "게임 및 그래픽 하드웨어 버전 등의 기술 정보를 보내지만 텍스처, 경로 또는 장치 식별자는 보내지 않습니다. 새 결과를 기여하려면 다시 클릭해야 합니다."},
     {"Private review inbox", "비공개 검토함"},
     {"Could not export pending results. Check the save folder or try again.", "대기 중인 결과를 내보낼 수 없습니다. 저장 폴더를 확인하거나 다시 시도하세요."},
+    {"Calibration events", "보정 이벤트"},
+    {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "네트워크 제공자가 연결을 처리합니다. Nexus는 네트워크 주소를 기여자 식별 정보로 저장하지 않습니다."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

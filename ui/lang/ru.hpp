@@ -3275,6 +3275,8 @@ inline constexpr Translation kRu[] = {
     {"The submission includes technical data such as game and graphics hardware versions, but not textures, paths or device identifiers. New results require another click.", "Передаются технические данные, включая версии игр и графического оборудования, но не текстуры, пути или идентификаторы устройств. Для новых результатов нужно нажать снова."},
     {"Private review inbox", "Закрытый раздел проверки"},
     {"Could not export pending results. Check the save folder or try again.", "Не удалось экспортировать ожидающие результаты. Проверьте папку или повторите попытку."},
+    {"Calibration events", "События калибровки"},
+    {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Поставщик сетевых услуг обрабатывает соединение. Nexus не сохраняет сетевой адрес как идентификатор участника."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

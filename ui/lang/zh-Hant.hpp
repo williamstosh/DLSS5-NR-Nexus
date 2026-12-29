@@ -3276,6 +3276,8 @@ inline constexpr Translation kZhHant[] = {
     {"The submission includes technical data such as game and graphics hardware versions, but not textures, paths or device identifiers. New results require another click.", "提交內容包含遊戲、顯示卡等技術版本資訊，不包含材質、路徑或裝置識別碼。之後的新成果需要再次點選貢獻。"},
     {"Private review inbox", "私人待審核區"},
     {"Could not export pending results. Check the save folder or try again.", "無法匯出待提交成果，請檢查儲存資料夾或重試。"},
+    {"Calibration events", "校準事件"},
+    {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "網路服務商會處理網路連線，Nexus 不會將網路位址儲存為貢獻者身分。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

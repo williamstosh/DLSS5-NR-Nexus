@@ -3275,6 +3275,8 @@ inline constexpr Translation kTr[] = {
     {"The submission includes technical data such as game and graphics hardware versions, but not textures, paths or device identifiers. New results require another click.", "Gönderim, oyun ve grafik donanımı sürümleri gibi teknik verileri içerir; dokuları, dosya yollarını veya cihaz kimliklerini içermez. Yeni sonuçlar için yeniden tıkla."},
     {"Private review inbox", "Özel inceleme kutusu"},
     {"Could not export pending results. Check the save folder or try again.", "Bekleyen sonuçlar dışa aktarılamadı. Kayıt klasörünü kontrol et veya yeniden dene."},
+    {"Calibration events", "Kalibrasyon olayları"},
+    {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Bağlantıyı ağ sağlayıcısı işler. Nexus, ağ adresini katkıda bulunan kişinin kimliği olarak saklamaz."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

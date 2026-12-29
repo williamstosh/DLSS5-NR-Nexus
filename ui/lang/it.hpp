@@ -3275,6 +3275,8 @@ inline constexpr Translation kIt[] = {
     {"The submission includes technical data such as game and graphics hardware versions, but not textures, paths or device identifiers. New results require another click.", "L’invio include dati tecnici come le versioni del gioco e dell’hardware grafico, ma non texture, percorsi o identificativi del dispositivo. Per i nuovi risultati occorre un altro clic."},
     {"Private review inbox", "Area privata di revisione"},
     {"Could not export pending results. Check the save folder or try again.", "Impossibile esportare i risultati in attesa. Controlla la cartella o riprova."},
+    {"Calibration events", "Eventi di calibrazione"},
+    {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Il fornitore di rete gestisce la connessione. Nexus non salva l’indirizzo di rete come identità del collaboratore."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

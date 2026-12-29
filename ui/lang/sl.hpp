@@ -3275,6 +3275,8 @@ inline constexpr Translation kSl[] = {
     {"The submission includes technical data such as game and graphics hardware versions, but not textures, paths or device identifiers. New results require another click.", "Pošiljanje vključuje tehnične podatke, kot so različice igre in grafične opreme, ne pa tekstur, poti ali identifikatorjev naprav. Novi rezultati zahtevajo ponoven klik."},
     {"Private review inbox", "Zasebna mapa za pregled"},
     {"Could not export pending results. Check the save folder or try again.", "Čakajočih rezultatov ni bilo mogoče izvoziti. Preveri mapo ali poskusi znova."},
+    {"Calibration events", "Dogodki umerjanja"},
+    {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "Omrežni ponudnik obdela povezavo. Nexus ne shranjuje omrežnega naslova kot identitete sodelujočega."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

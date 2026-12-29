@@ -3275,6 +3275,8 @@ inline constexpr Translation kTh[] = {
     {"The submission includes technical data such as game and graphics hardware versions, but not textures, paths or device identifiers. New results require another click.", "ข้อมูลที่ส่งประกอบด้วยข้อมูลทางเทคนิค เช่น รุ่นเกมและฮาร์ดแวร์กราฟิก แต่ไม่รวมเท็กซ์เจอร์ พาธ หรือรหัสอุปกรณ์ ต้องคลิกอีกครั้งเพื่อส่งผลใหม่"},
     {"Private review inbox", "พื้นที่ตรวจสอบส่วนตัว"},
     {"Could not export pending results. Check the save folder or try again.", "ส่งออกผลที่รอส่งไม่ได้ โปรดตรวจสอบโฟลเดอร์หรือลองใหม่"},
+    {"Calibration events", "เหตุการณ์การปรับเทียบ"},
+    {"The network provider handles the connection. Nexus does not store a network address as a contributor identity.", "ผู้ให้บริการเครือข่ายจัดการการเชื่อมต่อ Nexus ไม่เก็บที่อยู่เครือข่ายเพื่อระบุตัวผู้ร่วมส่งข้อมูล"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
