@@ -57,6 +57,7 @@ struct Counts {
 #if defined(NR_NEXUS_DEV_CONTROL)
   ue4::PhaseCounts ue4_phase;
   uint64_t decode_us = 0, gate_us = 0, evaluate_us = 0, write_us = 0;
+  uint64_t unity_events = 0, unity_fields = 0, unity_attempts = 0, unity_commits = 0;
 #endif
 
   void Delivered(const Receipt& frame) noexcept {
@@ -112,11 +113,17 @@ struct Window {
   FgOwnerFn fg_owner = nullptr;
   int64_t started_ns = 0, upstream_ns = 0;
   bool blocked = false, needs_fields = false, needs_motion = false, preparing = false;
-  bool seen = false;
+  bool seen = false, camera_seen = false, camera_selected = false;
   DispatchFnDx11 dispatch = nullptr;
   RetireFn retire = nullptr;
   Stream* stream = nullptr;
+  // Unity's main-camera event and an earlier TAA observation have distinct
+  // input histories. Neither observation is a delivery receipt for the other.
+  Stream* camera_stream = nullptr;
   Counts counts;
+
+  Stream*& Selected() noexcept { return camera_selected ? camera_stream : stream; }
+  bool SelectedSeen() const noexcept { return camera_selected ? camera_seen : seen; }
 
   bool Current() const noexcept {
     return scene_feed::Enabled() && scene_generation == scene_feed::Generation();
@@ -146,7 +153,8 @@ inline bool PeerPresent(ID3D11DeviceContext* context, const output_framerate::Ou
     if (requested) {
       if (window.started_ns <= begin_ns) return false;
       const bool learning = feed::discovery::window.active.load(std::memory_order_acquire) == context;
-      if (!learning && (!window.stream || !window.stream->fields.frame.sequence)) return false;
+      if (!learning && (!window.stream || !window.stream->fields.frame.sequence)
+          && (!window.camera_stream || !window.camera_stream->fields.frame.sequence)) return false;
     }
     owner = window.output;
   }
@@ -157,7 +165,7 @@ inline bool PeerPresent(ID3D11DeviceContext* context, const output_framerate::Ou
 
 inline void Reset() noexcept {
   auto& window = internal::window;
-  std::unique_ptr<internal::Stream> released;
+  std::unique_ptr<internal::Stream> released, released_camera;
   {
     std::unique_lock lock(window.mutex);
     ++window.generation;
@@ -167,6 +175,8 @@ inline void Reset() noexcept {
     window.dispatch = nullptr;
     window.retire = nullptr;
     released.reset(std::exchange(window.stream, nullptr));
+    released_camera.reset(std::exchange(window.camera_stream, nullptr));
+    window.seen = window.camera_seen = window.camera_selected = false;
   }
 }
 
@@ -183,7 +193,7 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
     Reset();
     return;
   }
-  std::unique_ptr<internal::Stream> released;
+  std::unique_ptr<internal::Stream> released, released_camera;
   auto& window = internal::window;
   std::unique_lock lock(window.mutex);
   const bool same_window = window.context == context && window.epoch == epoch && window.sequence == sequence
@@ -200,37 +210,41 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
   window.started_ns = now_ns;
   // An observation-only graph has no SR history. Preserve its validated
   // depth orientation when a reader switches to flow or back.
-  const bool observer_only = window.stream && window.stream->audit && !window.stream->retire;
   const bool changed = window.dispatch != (requested ? dispatch : nullptr) || window.retire != (requested ? retire : nullptr);
-  if (!window.seen || !same_window || engine != window.counts.engine || (changed && !observer_only)) {
-    released.reset(std::exchange(window.stream, nullptr));
-    // The SDK stream retires independently of the graph. Switching SR off
-    // must not discard a continuing NR/FG reader's motion or depth learning.
-    if (released && released->audit && window.seen && same_window && engine == window.counts.engine) {
-      window.stream = new (std::nothrow) internal::Stream{};
-      if (window.stream) {
-        window.stream->audit = std::move(released->audit);
-        window.stream->camera = std::move(released->camera);
-        window.stream->phase_flipped = released->phase_flipped;
-        window.stream->fields.frame = released->fields.frame;
-        window.stream->qpc = released->qpc;
+  const auto advance = [&](internal::Stream*& active, bool seen, std::unique_ptr<internal::Stream>& released) {
+    const bool observer_only = active && active->audit && !active->retire;
+    if (!seen || !same_window || engine != window.counts.engine || (changed && !observer_only)) {
+      released.reset(std::exchange(active, nullptr));
+      // The SDK stream retires independently of the graph. Switching SR off
+      // must not discard a continuing NR/FG reader's motion or depth learning.
+      if (released && released->audit && seen && same_window && engine == window.counts.engine) {
+        active = new (std::nothrow) internal::Stream{};
+        if (active) {
+          active->audit = std::move(released->audit);
+          active->camera = std::move(released->camera);
+          active->phase_flipped = released->phase_flipped;
+          active->fields.frame = released->fields.frame;
+          active->qpc = released->qpc;
+        }
       }
     }
-    window.counts.audit_active = window.stream != nullptr;
-  }
-  // EndStretch: only a draw consuming this frame's original may
-  // publish its replacement. A missed stretch leaves the game in charge.
-  if (window.stream && window.stream->stretch) {
-    window.stream->stretch.reset();
-    if (!window.stream->committed) ++window.counts.undelivered;
-  }
+    // EndStretch: only a draw consuming this frame's original may publish
+    // its replacement. A missed stretch leaves the game in charge.
+    if (active && active->stretch) {
+      active->stretch.reset();
+      if (!active->committed) ++window.counts.undelivered;
+    }
+  };
+  advance(window.stream, window.seen, released);
+  advance(window.camera_stream, window.camera_seen, released_camera);
+  if (released || released_camera) window.counts.audit_active = window.stream || window.camera_stream;
   window.counts.engine = engine;
   ++window.generation;
   window.scene_generation = scene_generation;
   window.context = context;
   window.sequence = sequence + 1;
   window.epoch = epoch;
-  window.seen = false;
+  window.seen = window.camera_seen = window.camera_selected = false;
   window.dispatch = (requested ? dispatch : nullptr);
   window.retire = (requested ? retire : nullptr);
 }
@@ -303,34 +317,48 @@ inline DisplayStatus QualifyDisplay(ID3D11DeviceContext* context, uint64_t seque
                                     const output_framerate::OutputIdentity& output,
                                     const feed::discovery::DisplayProof& proof) noexcept {
   auto& window = internal::window;
-  std::unique_ptr<feed::MotionAudit> retired_audit;
-  ue4::Fields retired_fields;
+  std::unique_ptr<feed::MotionAudit> retired_audit, retired_camera_audit;
+  ue4::Fields retired_fields, retired_camera_fields;
   std::unique_lock lock(window.mutex);
   if (!context || !window.Current() || window.context != context || window.sequence != sequence || window.epoch != epoch
       || window.output != output) return DisplayStatus::UNRELATED;
-  if (!window.seen || !window.stream) return DisplayStatus::UNAVAILABLE;
-  auto& stream = *window.stream;
-  const auto& fields = stream.fields;
-  // An established UE4 permutation is independently certified at the pass.
-  if (fields.frame.sequence == sequence && fields.frame.epoch == epoch
-      && (stream.scale_draw ? fields.pass_index == (stream.camera_event ? proof.camera_event : proof.scale_pass)
-                              && fields.pass_index && proof.frame.sequence == sequence && proof.frame.epoch == epoch
-                            : (!stream.audit && !fields.layout) || proof.Matches(fields))) {
-    return DisplayStatus::READY;
-  }
-  // Preserve learning for a displayed pass still awaiting usable guides.
-  if (stream.audit && !fields.frame.sequence && proof.confirmed && proof.frame.sequence == sequence
-      && proof.frame.epoch == epoch) return DisplayStatus::UNAVAILABLE;
-  stream.receipts.RejectDisplay(sequence, epoch);
-  stream.reset = true;
-  stream.continuous = stream.motion_pending = false;
-  stream.gate.Skip();
-  stream.camera.Reset();
-  stream.phase_flipped.reset();
-  retired_audit = std::move(stream.audit);
-  retired_fields = std::exchange(stream.fields, {});
-  window.counts.audit_active = false;
-  return DisplayStatus::UNAVAILABLE;
+  const auto qualify = [&](internal::Stream* active, bool seen, std::unique_ptr<feed::MotionAudit>& retired_audit,
+                           ue4::Fields& retired_fields) {
+    if (!seen || !active) return false;
+    auto& stream = *active;
+    const auto& fields = stream.fields;
+    const auto scale_pass = stream.camera_event ? proof.camera_event : proof.scale_pass;
+    // An established UE4 permutation is independently certified at the pass.
+    const bool display = proof.frame.sequence == sequence && proof.frame.epoch == epoch;
+    if (fields.frame.sequence == sequence && fields.frame.epoch == epoch
+        && (stream.scale_draw ? fields.pass_index && fields.pass_index == scale_pass && display
+                              : (!stream.audit && !fields.layout) || proof.Matches(fields))) return true;
+    // Preserve learning for a displayed pass still awaiting usable guides.
+    if (stream.audit && !fields.frame.sequence && (stream.camera_event ? scale_pass != 0 : proof.confirmed) && display) {
+      return false;
+    }
+    stream.receipts.RejectDisplay(sequence, epoch);
+    stream.reset = true;
+    stream.continuous = stream.motion_pending = false;
+    stream.gate.Skip();
+    stream.camera.Reset();
+    stream.phase_flipped.reset();
+    retired_audit = std::move(stream.audit);
+    retired_fields = std::exchange(stream.fields, {});
+    return false;
+  };
+  const bool temporal = qualify(window.stream, window.seen, retired_audit, retired_fields);
+  const bool camera = qualify(window.camera_stream, window.camera_seen, retired_camera_audit, retired_camera_fields);
+  if (!temporal && retired_audit && !camera) window.counts.audit_active = false;
+  const auto fields = [](const internal::Stream* stream) {
+    return stream ? int(bool(stream->fields.motion)) + int(bool(stream->fields.depth)) : 0;
+  };
+  // A real delivery belongs to the shared output. Otherwise choose the
+  // usable current fields; the existing CompleteUnity/CompleteDepth paths
+  // can still independently supply what the selected producer lacks.
+  window.camera_selected = camera && (!temporal || window.camera_stream->committed
+      || (!window.stream->committed && fields(window.camera_stream) > fields(window.stream)));
+  return camera || temporal ? DisplayStatus::READY : DisplayStatus::UNAVAILABLE;
 }
 
 // The graph owns the private depth until its next application frame.
@@ -599,10 +627,10 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
   std::unique_ptr<internal::Stream> stream;
   std::unique_lock lock(window.mutex);
   if (!context || !window.Current() || window.context != context || window.sequence != sequence || window.epoch != epoch
-      || !window.seen || !window.stream) return std::nullopt;
-  if (window.stream->motion_pending && !window.stream->audit) {
+      || !window.SelectedSeen() || !window.Selected()) return std::nullopt;
+  if (window.Selected()->motion_pending && !window.Selected()->audit) {
     const auto generation = window.generation;
-    stream.reset(std::exchange(window.stream, nullptr));
+    stream.reset(std::exchange(window.Selected(), nullptr));
     lock.unlock();
     // The current dispatch already checked b1 before reconstructing velocities.
     // Pending telemetry cannot certify a camera or veto the phase-free field.
@@ -621,11 +649,11 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
 #if defined(NR_NEXUS_DEV_CONTROL)
     stream->decoder.RecordPhase(window.counts.ue4_phase, verified);
 #endif
-    window.stream = stream.release();
+    window.Selected() = stream.release();
   }
-  if (window.stream->motion_pending) {
+  if (window.Selected()->motion_pending) {
     const auto generation = window.generation;
-    stream.reset(std::exchange(window.stream, nullptr));
+    stream.reset(std::exchange(window.Selected(), nullptr));
     lock.unlock();
     // The GPU mask is already bound. An optional count only refines
     // provenance or reports a completely empty field on this base.
@@ -650,16 +678,16 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
       fields.discovered_motion = fields.motion && receipt->discovered_motion;
     }
     if (fields.motion) ++counts.motion_deliveries;
-    window.stream = stream.release();
+    window.Selected() = stream.release();
   }
-  if (window.stream->audit && !window.stream->fields.motion && !window.stream->fields.depth) return std::nullopt;
+  if (window.Selected()->audit && !window.Selected()->fields.motion && !window.Selected()->fields.depth) return std::nullopt;
   if (committed) {
-    *committed = window.stream->committed;
+    *committed = window.Selected()->committed;
   }
   if (continuous) {
-    *continuous = window.stream->continuous;
+    *continuous = window.Selected()->continuous;
   }
-  return window.stream->fields;
+  return window.Selected()->fields;
 }
 
 // Only this receipt confirms the GPU-selected writer. Read() reports direct
@@ -745,10 +773,13 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   const bool known = pass.compute && ue4::KnownShader(pass.shader.crc32);
   const bool scale = pass.graph.scale_draw || pass.graph.camera_event;
   const bool stretch = pass.graph.stretch_input < pass.input_count;
+  const bool camera_route = pass.graph.camera_event || pass.graph.camera_redirect;
   if (!context || (!known && !pass.graph.accepted && !stretch && !scale)) {
     return false;
   }
   auto& window = internal::window;
+  auto& active = camera_route ? window.camera_stream : window.stream;
+  auto& seen = camera_route ? window.camera_seen : window.seen;
   std::unique_ptr<internal::Stream> stream;
   DispatchFnDx11 dispatch = nullptr;
   RetireFn retire = nullptr;
@@ -779,20 +810,26 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       return false;
     }
     const bool upstream = window.blocked || window.upstream_ns != 0;
+    const auto* other = camera_route ? window.stream : window.camera_stream;
+    const bool other_delivered = other && other->committed && other->fields.frame.sequence == pass.frame.sequence
+        && other->fields.frame.epoch == pass.frame.epoch;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (pass.graph.camera_event) ++window.counts.unity_events;
+#endif
     // A competing SDK output forbids another writer, not the camera's
     // own depth and motion or their history for the next frame.
-    if (scale && (window.seen || (!pass.graph.camera_event && (upstream || !window.dispatch)))) return false;
+    if (scale && (seen || (!pass.graph.camera_event && (upstream || !window.dispatch)))) return false;
     if (stretch && !scale) {
       // The original TAA wrote its own history and never saw the SDK
       // image. Its downstream draw receives that image only when it runs.
-      if (upstream || !window.stream || !window.stream->stretch || !pass.draw.count) return false;
-      if (window.stream->camera_event != pass.graph.camera_redirect
-          || (pass.graph.camera_redirect && window.stream->fields.color_id != pass.graph.camera_source)) return false;
+      if (upstream || other_delivered || !active || !active->stretch || !pass.draw.count) return false;
+      if (active->camera_event != pass.graph.camera_redirect
+          || (pass.graph.camera_redirect && active->fields.color_id != pass.graph.camera_source)) return false;
       generation = window.generation;
       scene_generation = window.scene_generation;
       output = window.output;
       fg_owner = window.fg_owner;
-      stream.reset(std::exchange(window.stream, nullptr));
+      stream.reset(std::exchange(active, nullptr));
       lock.unlock();
       const bool committed = current_output()
                              && stream->picture.Commit(context, pass, resources, stream->scratch.Get());
@@ -801,10 +838,13 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         if (committed && !stream->committed) {
           // Additional reads of the same image share the replacement.
           window.counts.Delivered(*stream->stretch);
+#if defined(NR_NEXUS_DEV_CONTROL)
+          if (camera_route) ++window.counts.unity_commits;
+#endif
           stream->reset = false;
           stream->committed = true;
         }
-        window.stream = stream.release();
+        active = stream.release();
       }
       return committed;
     }
@@ -816,19 +856,19 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     preparing = window.preparing;
     if (!known && engine_layout) ++window.counts.engine_matches;
     ++window.counts.matches;
-    if (window.seen && other_view(window.stream)) return false;
-    stream.reset(std::exchange(window.stream, nullptr));
-    if (window.seen) {
+    if (seen && other_view(active)) return false;
+    stream.reset(std::exchange(active, nullptr));
+    if (seen) {
       ++window.counts.ambiguous;
       ++window.generation;
       return false;
     }
-    window.seen = true;
+    seen = true;
     generation = window.generation;
     scene_generation = window.scene_generation;
     const bool identified = engine.id == scene_feed::engine::Id::UNREAL && !engine.ambiguous
         && engine.confidence == scene_feed::engine::Confidence::eKnown && engine.modules_complete;
-    dispatch = (!upstream && (!engine_layout || known || identified) ? window.dispatch : nullptr);
+    dispatch = (!upstream && !other_delivered && (!engine_layout || known || identified) ? window.dispatch : nullptr);
     retire = window.retire;
     output = window.output;
     fg_owner = window.fg_owner;
@@ -1028,8 +1068,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     window.counts.decode_us += decode_us;
 #endif
     if (preserve && window.generation == generation && window.Current()) {
-      window.stream = stream.release();
-      window.seen = false;
+      active = stream.release();
+      seen = false;
     }
     return false;
   }
@@ -1186,6 +1226,11 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     window.counts.gate_us += gate_us;
     window.counts.evaluate_us += evaluate_us;
     window.counts.write_us += write_us;
+    if (pass.graph.camera_event) {
+      if (stream->fields.motion || stream->fields.depth) ++window.counts.unity_fields;
+      if (result) ++window.counts.unity_attempts;
+      if (committed) ++window.counts.unity_commits;
+    }
 #endif
     if (result) {
       ++window.counts.attempts;
@@ -1210,7 +1255,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       }
     }
     if (window.generation == generation && window.Current()) {
-      window.stream = stream.release();
+      active = stream.release();
     }
   }
   return committed || conditional;

@@ -1171,6 +1171,12 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
       const bool failure = step == 2 || step == 11 || step == 17;
       next_result = failure ? sr::DispatchResult::FAILED : sr::DispatchResult::SUCCESS;
       if (camera) {
+        // A recognized but not yet qualified generic temporal pass can run
+        // earlier in the same Unity camera interval. Its learning history
+        // is not a write receipt and must not consume AfterEverything.
+        feed::Pass observed{.frame = graph::window.tracker->frame, .index = 1};
+        observed.graph.accepted = true;
+        Check(!scene::OnPass(context, observed, {}), "earlier observed TAA has no delivery");
         const auto prior = evaluations;
         feed::UnityScene(773, number - 1);
         feed::UnityScene(773, number - 1);

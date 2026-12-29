@@ -1317,6 +1317,8 @@ inline Json SceneCapture(const Json& request) {
     result["dx11"]["graph"] = scene_feed::dx11::GraphStatus();
     result["dx11"]["audit"] = {
         {"active", pass.audit_active}, {"observations", pass.audited}, {"depth_frames", pass.depth_deliveries}};
+    result["dx11"]["unity_camera"] = {{"events", pass.unity_events}, {"fields", pass.unity_fields},
+                                      {"attempts", pass.unity_attempts}, {"commits", pass.unity_commits}};
     if (pass.audit_active) {
       result["dx11"]["audit"].update({
           {"state", ::scene_feed::live_policy::AuditStateName(pass.audit_state)},
