@@ -197,6 +197,65 @@ inline void DrawRules(const db::View& view) {
   ImGui::TreePop();
 }
 
+inline bool Begin(reshade::api::effect_runtime* runtime) {
+  if (issue_report::worker_active.load()) return false;
+  const auto snapshot = db::SharedSnapshot();
+  const auto& view = *snapshot;
+  Step expected = Step::kClosed;
+  if (!issue_report::step.compare_exchange_strong(expected, Step::kCompatibility)) return false;
+  editor = {};
+  const auto diagnostic = CaptureReportDiagnostics(runtime);
+  editor.adapter = diagnostic.render_adapter;
+  auto& input = editor.report;
+  if (db::ValidId(view.game_id, true)) {
+    input.game_id = view.game_id;
+    std::memcpy(editor.game_id, input.game_id.c_str(), input.game_id.size() + 1);
+  }
+  input.game_build = view.game_build;
+  input.api = view.api;
+  input.route = view.route;
+  input.scene_feed = scene_feed::Enabled();
+  input.nr_requested = enabled.load();
+  input.sr_requested = sr::enabled.load();
+  input.fg_requested = RequestedIndependentFgEnabled();
+  const auto output = SceneOutput(runtime);
+  const auto scene = (output ? scene_feed::Read(output) : scene_feed::Snapshot{});
+  const auto now = SteadyNowNs();
+  CaptureScene(&input, scene, ReadSrOutput(runtime), now);
+  using submission::Status;
+  if (!input.nr_requested) {
+    input.results[0].status = Status::OFF;
+  } else if (diagnostic.output.selected) {
+    switch (ui::ComputeStatusCard(diagnostic.card).id) {
+      case ui::CardId::kActive: input.results[0].status = Status::PASSED; break;
+      case ui::CardId::kActiveWithIssues:
+      case ui::CardId::kPartlyActive: input.results[0].status = Status::PARTIAL; break;
+      case ui::CardId::kRuntimeFailed: input.results[0].status = Status::FAILED; break;
+      default: break;
+    }
+  }
+  const auto fg = ReadFrameGenerationMenuWindow(runtime, output, now);
+  if (fg.actual.generated_displayed) {
+    input.results[2].status = Status::PASSED;
+  } else if (fg.actual.generated_submitted) {
+    input.results[2].status = Status::PARTIAL;
+  } else if (fg.actual.enabled == false && !input.fg_requested) {
+    input.results[2].status = Status::OFF;
+  }
+  if (const auto publication = presentmon::client::Published(); publication && output) {
+    const auto& metrics = publication->reading.metrics;
+    if (metrics.fresh && metrics.attributed && !metrics.ambiguous && metrics.chain
+        && metrics.chain == output_framerate::NativeSwapchain(output, true)) {
+      input.base_fps = metrics.displayed_base_fps;
+      input.display_fps = metrics.fps;
+      input.latency_ms = metrics.pcl_ms;
+      input.p99_ms = metrics.interval_p99_ms;
+    }
+  }
+  Start(Action::COLLECT);
+  return true;
+}
+
 inline void Draw(reshade::api::effect_runtime* runtime, Step step) {
   if (issue_report::worker_active.load()) {
     ImGui::TextWrapped("%s", ui::Tr("Preparing report..."));
@@ -222,63 +281,13 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step) {
       }
     }
     if (!ui::ActionButton(ui::Tr("Submit compatibility report"))) return;
-    Step expected = Step::kClosed;
-    if (!issue_report::step.compare_exchange_strong(expected, Step::kCompatibility)) return;
-    editor = {};
-    const auto diagnostic = CaptureReportDiagnostics(runtime);
-    editor.adapter = diagnostic.render_adapter;
-    auto& input = editor.report;
-    if (db::ValidId(view.game_id, true)) {
-      input.game_id = view.game_id;
-      std::memcpy(editor.game_id, input.game_id.c_str(), input.game_id.size() + 1);
-    }
-    input.game_build = view.game_build;
-    input.api = view.api;
-    input.route = view.route;
-    input.scene_feed = scene_feed::Enabled();
-    input.nr_requested = enabled.load();
-    input.sr_requested = sr::enabled.load();
-    input.fg_requested = RequestedIndependentFgEnabled();
-    const auto output = SceneOutput(runtime);
-    const auto scene = (output ? scene_feed::Read(output) : scene_feed::Snapshot{});
-    const auto now = SteadyNowNs();
-    CaptureScene(&input, scene, ReadSrOutput(runtime), now);
-    using submission::Status;
-    if (!input.nr_requested) {
-      input.results[0].status = Status::OFF;
-    } else if (diagnostic.output.selected) {
-      switch (ui::ComputeStatusCard(diagnostic.card).id) {
-        case ui::CardId::kActive: input.results[0].status = Status::PASSED; break;
-        case ui::CardId::kActiveWithIssues:
-        case ui::CardId::kPartlyActive: input.results[0].status = Status::PARTIAL; break;
-        case ui::CardId::kRuntimeFailed: input.results[0].status = Status::FAILED; break;
-        default: break;
-      }
-    }
-    const auto fg = ReadFrameGenerationMenuWindow(runtime, output, now);
-    if (fg.actual.generated_displayed) {
-      input.results[2].status = Status::PASSED;
-    } else if (fg.actual.generated_submitted) {
-      input.results[2].status = Status::PARTIAL;
-    } else if (fg.actual.enabled == false && !input.fg_requested) {
-      input.results[2].status = Status::OFF;
-    }
-    if (const auto publication = presentmon::client::Published(); publication && output) {
-      const auto& metrics = publication->reading.metrics;
-      if (metrics.fresh && metrics.attributed && !metrics.ambiguous && metrics.chain
-          && metrics.chain == output_framerate::NativeSwapchain(output, true)) {
-        input.base_fps = metrics.displayed_base_fps;
-        input.display_fps = metrics.fps;
-        input.latency_ms = metrics.pcl_ms;
-        input.p99_ms = metrics.interval_p99_ms;
-      }
-    }
-    Start(Action::COLLECT);
+    Begin(runtime);
     return;
   }
 
   auto& input = editor.report;
   ui::SectionCaption("Submit compatibility report", nullptr, false);
+  ImGui::TextWrapped("%s", ui::Tr("Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft."));
   ImGui::SetNextItemWidth(-FLT_MIN);
   bool changed = ui::text_input::Draw("##compatibility_game", editor.game_id, sizeof(editor.game_id),
                                       false, ImVec2(), ui::Tr("Game ID (e.g. the-forest)"));

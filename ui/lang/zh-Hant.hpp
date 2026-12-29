@@ -12,6 +12,8 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kZhHant[] = {
+    {"Help improve Nexus and the community", "協助改進 Nexus 和社群"},
+    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "分享遊戲相容性及選用的場景感知規則，協助完善 Nexus。儲存報告或開啟草稿前，可先預覽全部內容。"},
     {"Submit compatibility report", "提交相容性報告"},
     {"Scene Feed rules", "場景感知規則"},
     {"Native path", "原生路徑"},

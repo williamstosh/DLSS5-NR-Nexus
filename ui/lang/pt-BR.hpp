@@ -12,6 +12,8 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kPtBr[] = {
+    {"Help improve Nexus and the community", "Ajude a melhorar o Nexus e a comunidade"},
+    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "Compartilhe a compatibilidade do jogo e, opcionalmente, regras de cena para melhorar o Nexus. Revise o relatório antes de salvar ou abrir um rascunho."},
     {"Submit compatibility report", "Enviar relatório de compatibilidade"},
     {"Scene Feed rules", "Regras do Scene Feed"},
     {"Native path", "Caminho nativo"},

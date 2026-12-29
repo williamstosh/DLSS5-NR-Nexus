@@ -12,6 +12,8 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kEs[] = {
+    {"Help improve Nexus and the community", "Ayuda a mejorar Nexus y la comunidad"},
+    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "Comparte la compatibilidad del juego y, opcionalmente, sus reglas de escena para mejorar Nexus. Revisa el informe antes de guardarlo o abrir un borrador."},
     {"Submit compatibility report", "Enviar informe de compatibilidad"},
     {"Scene Feed rules", "Reglas de Scene Feed"},
     {"Native path", "Ruta nativa"},

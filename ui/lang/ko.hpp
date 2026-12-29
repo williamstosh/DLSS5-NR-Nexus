@@ -12,6 +12,8 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kKo[] = {
+    {"Help improve Nexus and the community", "Nexus 및 커뮤니티 개선에 참여"},
+    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "게임 호환성과 선택한 장면 규칙을 공유하여 Nexus 개선에 도움을 줄 수 있습니다. 저장하거나 초안을 열기 전에 보고서를 검토하세요."},
     {"Submit compatibility report", "호환성 보고서 제출"},
     {"Scene Feed rules", "Scene Feed 규칙"},
     {"Native path", "네이티브 경로"},

@@ -12,6 +12,8 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kJa[] = {
+    {"Help improve Nexus and the community", "Nexus とコミュニティの改善に協力"},
+    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "ゲームの互換性と任意のシーンルールを共有し、Nexus の改善に協力できます。保存や下書きの作成前にレポートを確認してください。"},
     {"Submit compatibility report", "互換性レポートを送信"},
     {"Scene Feed rules", "Scene Feed のルール"},
     {"Native path", "ネイティブ経路"},

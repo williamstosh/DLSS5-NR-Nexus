@@ -38834,6 +38834,7 @@ inline std::atomic_int ui_panel_resets{0};
 
 // Set by the card's "Open Diagnostics" button; consumed by that section.
 inline bool ui_open_diagnostics = false;
+inline bool ui_open_community_report = false;
 inline int ui_menu_page = 0;
 struct MenuHostState {
   enum class Surface : uint8_t { EMBEDDED, FLOATING };
@@ -46641,6 +46642,19 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           "Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.",
           true, 1u, {}, {}, &scene);
       DrawRuntimeStatus(card, true);
+      ui::SectionGap();
+      {
+        ui::StyleScope community;
+        community.FontSize(ui::SmallFontSize()).Color(ImGuiCol_TextLink, ui::CurrentTheme().text_secondary);
+        const auto link = std::string(ui::Tr("Help improve Nexus and the community")) + "  ›###overview_community";
+        const bool open = ImGui::TextLink(link.c_str());
+        ui::controller::Track("overview_community");
+        if (open) {
+          compatibility_report::Begin(runtime);
+          JumpUiPage(PanelPage::DIAGNOSTICS);
+          ui_open_community_report = true;
+        }
+      }
     } else if (ui_menu_page == static_cast<int>(PanelPage::UPSCALING)) {
       DrawUnifiedDlssSr(text, runtime);
       DrawVideoSr(text, runtime);
@@ -46675,6 +46689,10 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       ui::SectionCaption(ui::text::kRuntimeStatus, nullptr, false);
       DrawRuntimeStatus(card);
       DrawDiagnostics(verdict, runtime);
+      if (ui_open_community_report) {
+        ImGui::SetScrollFromPosY(ImGui::GetCursorPosY() - ImGui::GetScrollY(), 0.f);
+        ui_open_community_report = false;
+      }
       DrawIssueReport(runtime);
       DrawAbout();
     } else {

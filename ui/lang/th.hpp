@@ -12,6 +12,8 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTh[] = {
+    {"Help improve Nexus and the community", "ช่วยปรับปรุง Nexus และชุมชน"},
+    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "แชร์ข้อมูลความเข้ากันได้ของเกมและกฎฉากตามต้องการเพื่อช่วยปรับปรุง Nexus ตรวจสอบรายงานก่อนบันทึกหรือเปิดฉบับร่าง"},
     {"Submit compatibility report", "ส่งรายงานความเข้ากันได้"},
     {"Scene Feed rules", "กฎของ Scene Feed"},
     {"Native path", "เส้นทางเนทีฟ"},
