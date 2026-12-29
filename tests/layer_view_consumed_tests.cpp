@@ -79,6 +79,26 @@ int main() {
   assert(!immediate.reused);
   immediate.Observe(&owner, 7, 11, true);
   assert(immediate.reused);
+  // Several host/GUI flushes may return to the same native buffer before
+  // the next NR capture. Its exact accepted fence provides real retirement
+  // independently of observing a handle departure at the next frame.
+  const auto device = reinterpret_cast<VkDevice>(uintptr_t{2});
+  const auto fence = reinterpret_cast<VkFence>(uintptr_t{3});
+  static VkResult vk_status = VK_NOT_READY;
+  const auto status = +[](VkDevice device, VkFence fence) -> VkResult {
+    assert(device == reinterpret_cast<VkDevice>(uintptr_t{2}));
+    assert(fence == reinterpret_cast<VkFence>(uintptr_t{3}));
+    return vk_status;
+  };
+  lv::ImmediateCaptureRetirement exact{.owner = &owner, .queue = 7, .command = 11};
+  exact.Submitted(&foreign, 7, 11, device, fence, status);
+  exact.Submitted(&owner, 8, 11, device, fence, status);
+  exact.Submitted(&owner, 7, 12, device, fence, status);
+  assert(!exact.fence && !exact.Complete());
+  exact.Submitted(&owner, 7, 11, device, fence, status);
+  assert(!exact.Complete());
+  vk_status = VK_SUCCESS;
+  assert(exact.Complete());
   lv::SetRequest({});
   assert(!lv::Wanted(lv::Reader::FG));
   // Bridge owns and discards its private list directly. It has a positive

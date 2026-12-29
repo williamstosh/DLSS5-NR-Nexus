@@ -321,6 +321,7 @@ struct PresentSubmitProof {
   VkCommandBuffer commands = VK_NULL_HANDLE;
   VkQueue queue = VK_NULL_HANDLE;
   bool accepted = false;
+  VkFence fence = VK_NULL_HANDLE;
 };
 inline thread_local PresentSubmitProof* present_submit_proof = nullptr;
 
@@ -401,9 +402,10 @@ struct GuideSubmissions {
       lock.unlock();  // A released copy may call back into the resource owner.
     }
   }
-  void Submitted(VkQueue queue, VkCommandBuffer command) {
+  void Submitted(VkQueue queue, VkCommandBuffer command, VkFence fence = VK_NULL_HANDLE) {
     if (present_submit_proof != nullptr && present_submit_proof->commands == command && (present_submit_proof->queue == VK_NULL_HANDLE || present_submit_proof->queue == queue)) {
       present_submit_proof->accepted = true;
+      present_submit_proof->fence = fence;
     }
     if (pending.load(std::memory_order_acquire) == 0) return;
     std::shared_lock lock(mutex);
@@ -717,7 +719,7 @@ inline VkResult VKAPI_CALL HookedNativeSubmit(VkQueue queue, uint32_t count, con
     for (uint32_t index = 0; index < count; ++index) {
       const auto& batch = submit[index];
       for (uint32_t cmd = 0; cmd < batch.commandBufferCount; ++cmd) {
-        guide_submissions.Submitted(queue, batch.pCommandBuffers[cmd]);
+        guide_submissions.Submitted(queue, batch.pCommandBuffers[cmd], fence);
       }
     }
   }
@@ -747,7 +749,7 @@ inline VkResult VKAPI_CALL HookedNativeSubmit2(VkQueue queue, uint32_t count, co
     for (uint32_t i = 0; i < count; ++i) {
       const auto& batch = submits[i];
       for (uint32_t n = 0; n < batch.commandBufferInfoCount; ++n) {
-        guide_submissions.Submitted(queue, batch.pCommandBufferInfos[n].commandBuffer);
+        guide_submissions.Submitted(queue, batch.pCommandBufferInfos[n].commandBuffer, fence);
       }
     }
   }

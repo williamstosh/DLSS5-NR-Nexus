@@ -1205,6 +1205,15 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   auto* previous = std::exchange(present_submit_proof, &proof);
   queue->flush_immediate_command_list();
   present_submit_proof = previous;
+  if (proof.accepted && ui::layer_view::Wanted(ui::layer_view::Reader::NR)) {
+    RuntimeLock lock(runtime_mutex);
+    if (const auto found = features.find(window->nr_key); found != features.end()) {
+      const auto status = reinterpret_cast<PFN_vkGetFenceStatus>(
+          window->device.device_proc(window->device.device, "vkGetFenceStatus"));
+      found->second.layer_view.SubmittedImmediate(command, reinterpret_cast<uintptr_t>(source.queue),
+          reinterpret_cast<uintptr_t>(buffer), window->device.device, proof.fence, status);
+    }
+  }
   if (result == NrDeclineReason::kCount && proof.accepted) {
     if (output_look_delivery != nullptr) *output_look_delivery = std::move(look_delivery);
     ++window->nr_submitted;

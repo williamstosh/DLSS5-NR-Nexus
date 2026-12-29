@@ -13,6 +13,25 @@ struct ImmediateCaptureRetirement {
   const void* owner = nullptr;
   uintptr_t queue = 0, command = 0;
   bool departed = false, reused = false;
+  VkDevice device = VK_NULL_HANDLE;
+  VkFence fence = VK_NULL_HANDLE;
+  PFN_vkGetFenceStatus status = nullptr;
+
+  void Submitted(const void* list, uintptr_t current_queue, uintptr_t recorded,
+                 VkDevice actual_device, VkFence actual_fence, PFN_vkGetFenceStatus actual_status) noexcept {
+    if (!owner || owner != list || queue != current_queue || command != recorded || reused) return;
+    device = actual_device;
+    fence = actual_fence;
+    status = actual_status;
+  }
+
+  bool Complete() noexcept {
+    // This host-owned one-time recording cannot replay after its accepted
+    // submission. A successful status for its own fence (even after host
+    // ring reuse) proves the earlier work completed; no extra queue signal.
+    if (!reused && device && fence && status && status(device, fence) == VK_SUCCESS) reused = true;
+    return reused;
+  }
 
   void Observe(const void* list, uintptr_t current_queue, uintptr_t current, bool submitted) noexcept {
     if (!owner || owner != list || !queue || queue != current_queue || !current || !submitted || reused) return;
@@ -123,14 +142,7 @@ class CaptureVk {
       const auto size = PreviewExtent(details.render_width ? details.render_width : details.output_width,
                                       details.render_height ? details.render_height : details.output_height);
       if (!size[0] || !size[1]) return false;
-      if (owned_immediate) {
-        const auto native_commands = static_cast<uintptr_t>(commands->get_native());
-        for (const auto& prior : pool_) {
-          if (prior->immediate.owner == commands && prior->ready) {
-            prior->immediate.Observe(commands, ordered_queue, native_commands, prior->ready(ordered_queue));
-          }
-        }
-      }
+      if (owned_immediate) ObserveImmediate(commands, ordered_queue);
       auto surface = AcquireSurface(pool_);
       if (!surface || (surface->device && surface->device != device)) return false;
       if (!surface->device) {
@@ -145,7 +157,7 @@ class CaptureVk {
         const std::weak_ptr<SurfaceVk> weak = surface;
         surface->retired = [weak, native_retired = std::move(retired)] {
           const auto frame = weak.lock();
-          return (frame && frame->immediate.reused) || (native_retired && native_retired());
+          return (frame && frame->immediate.Complete()) || (native_retired && native_retired());
         };
       } else {
         surface->retired = std::move(retired);
@@ -263,6 +275,19 @@ class CaptureVk {
     }
   }
 
+  // Observe both sides of the existing owner flush, not merely one sample
+  // per frame: other host and thumbnail flushes can wrap its private ring in
+  // between NR evaluations. Only the exact accepted submission gets a fence.
+  void SubmittedImmediate(reshade::api::command_list* commands, uintptr_t queue, uintptr_t recorded,
+                          VkDevice device, VkFence fence, PFN_vkGetFenceStatus status) noexcept {
+    for (const auto& prior : pool_) {
+      if (prior->immediate.owner == commands && prior->ready && prior->ready(queue)) {
+        prior->immediate.Submitted(commands, queue, recorded, device, fence, status);
+      }
+    }
+    ObserveImmediate(commands, queue);
+  }
+
   void ReleaseDevice() noexcept {
     // Only from the original device destruction/retirement path after its
     // existing GPU drain. Invalidate the UI view before freeing Vulkan objects.
@@ -272,6 +297,15 @@ class CaptureVk {
   }
 
  private:
+  void ObserveImmediate(reshade::api::command_list* commands, uintptr_t queue) noexcept {
+    const auto native = static_cast<uintptr_t>(commands->get_native());
+    for (const auto& prior : pool_) {
+      if (prior->immediate.owner == commands && prior->ready) {
+        prior->immediate.Observe(commands, queue, native, prior->ready(queue));
+      }
+    }
+  }
+
   std::vector<std::shared_ptr<SurfaceVk>> pool_;
   std::weak_ptr<SurfaceVk> last_;
 };
