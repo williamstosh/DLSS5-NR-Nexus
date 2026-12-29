@@ -25,7 +25,8 @@ try {
     $exe = Join-Path $OutputDirectory 'scene_database_tests.exe'
     Register-TestCompilerOutput $OutputDirectory -ObjectPath $object -ExecutablePath $exe
     $arguments = @('/nologo','/std:c++20','/EHsc','/W4','/WX','/MT','/O2','/utf-8','/DNOMINMAX',
-        "/I$SourceRoot", "/I$HostRoot/external/json/include", $source, "/Fo$object", "/Fe$exe")
+        "/I$SourceRoot", "/I$HostRoot/external/json/include", "/I$HostRoot/src",
+        "/I$HostRoot/external/reshade", $source, "/Fo$object", "/Fe$exe")
     if ($DevControl) { $arguments += '/DNR_NEXUS_DEV_CONTROL' } else { $arguments += '/UNR_NEXUS_DEV_CONTROL' }
     $arguments += @('/link','/INCREMENTAL:NO','/DELAYLOAD:winhttp.dll')
     & $compiler @arguments *> "$OutputDirectory/compile.log"

@@ -1,11 +1,14 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include <windows.h>
+#include <d3dcompiler.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -13,12 +16,16 @@
 #include <vector>
 
 #include "scene_database.hpp"
+#include "temporal/scene_constants_dx11.hpp"
+#include "temporal/scene_graph_dx11.hpp"
+#include "temporal/scene_taa_dx12.hpp"
 
 namespace {
 namespace db = renodx::addons::dlss5::scene_feed::database;
 namespace model = db::catalog;
 namespace pr = db::program;
 namespace fs = std::filesystem;
+using renodx::addons::dlss5::scene_feed::MotionEncoding;
 using Json = nlohmann::json;
 
 void Check(bool condition, const char* name) {
@@ -223,6 +230,123 @@ void Await(CheckReady check, const char* what) {
   }
 }
 
+// A missing t4 must leave ordinary velocity discovery available without
+// discarding the shader's independent depth binding.
+void ReplayDx11(pr::Tag tag, bool moved) {
+  using namespace renodx::addons::dlss5::scene_feed::dx11;
+  auto tracker = std::make_unique<discovery::Tracker>();
+  const auto image = [](uintptr_t id, uint32_t slot, DXGI_FORMAT format, Kind kind) {
+    return Surface{.id = id, .slot = slot, .width = 320, .height = 192, .format = format, .storage = format, .kind = kind};
+  };
+  for (uint32_t n = 1; n <= 5; ++n) {
+    Pass pass{.frame = {n, 1, 320, 192}, .index = 2,
+              .shader = {.reflected = true, .generation = 123, .program = tag},
+              .viewport = {.Width = 320, .Height = 192, .MaxDepth = 1}, .input_count = 4, .output_count = 1};
+    pass.inputs[0] = image(1, 1, DXGI_FORMAT_R32_FLOAT, Kind::DEPTH);
+    pass.inputs[0].depth_stencil = true;
+    pass.inputs[0].storage = DXGI_FORMAT_R32_TYPELESS;
+    pass.inputs[1] = image(2, 2, DXGI_FORMAT_R11G11B10_FLOAT, Kind::COLOR);
+    pass.inputs[2] = image(10 + (n & 1), 3, DXGI_FORMAT_R16G16B16A16_FLOAT, Kind::COLOR);
+    pass.inputs[3] = image(3, moved ? 7 : 4, DXGI_FORMAT_R16G16B16A16_SNORM, Kind::MOTION);
+    pass.outputs[0] = image(11 - (n & 1), 0, DXGI_FORMAT_R16G16B16A16_FLOAT, Kind::COLOR);
+    tracker->Begin(pass.frame, true, false, true);
+    discovery::Geometry draw{.colors = {pass.inputs[1], pass.inputs[3]}, .depth = pass.inputs[0],
+                             .viewport = pass.viewport, .depth_reversed = true, .depth_writable = true};
+    draw.depth.format = DXGI_FORMAT_D32_FLOAT;
+    tracker->Draw(draw, 24);
+    tracker->Record(&pass);
+    const auto proof = tracker->Finish(pass.outputs[0].id);
+    if (n != 5) continue;
+    const auto& last = tracker->scene.last;
+    Check(proof.confirmed && proof.motion == 3 && pass.graph.depth == 0 && pass.graph.color == 1
+              && pass.graph.history == 2 && pass.graph.motion == 3 && last.directedDepth == 1,
+          "DX11 shared PS: displayed history, depth and velocity");
+    constexpr MotionEncoding yz{MotionEncoding::Basis::NDC_CURRENT, true};
+    Check(last.directedMotion == (moved ? 0u : 3u) && pass.inputs[3].motion_encoding == (moved ? MotionEncoding{} : yz),
+          "DX11 shared PS: YZ current jitter or independently discovered motion");
+  }
+}
+
+void ReplayDx12(pr::Tag tag, bool moved) {
+  namespace taa = renodx::addons::dlss5::scene_feed::taa_dx12;
+  namespace shader = renodx::addons::dlss5::scene_feed::shader_dx12;
+  // Opaque CPU identities, in descriptor visit order rather than register order.
+  std::array<uintptr_t, 5> ids{};
+  const auto image = [&](size_t id, DXGI_FORMAT format) {
+    return taa::Binding{reinterpret_cast<ID3D12Resource*>(&ids[id]), 320, 192, format};
+  };
+  auto reads = std::array{image(0, DXGI_FORMAT_R16G16_FLOAT), image(1, DXGI_FORMAT_R32_FLOAT),
+                          image(2, DXGI_FORMAT_R11G11B10_FLOAT), image(3, DXGI_FORMAT_R16G16B16A16_FLOAT)};
+  auto output = image(4, DXGI_FORMAT_R16G16B16A16_FLOAT);
+  shader::Targets slots{.program = pr::Read(tag)};
+  slots.View(moved ? 7 : 4, 0, reads[0].format, false);
+  for (uint32_t i = 1; i < reads.size(); ++i) slots.View(i, i, reads[i].format, false);
+  slots.View(0, 0, output.format, true, true);
+  Check(slots.Temporal() && slots.color == 2 && slots.depth == 1 && slots.history == 3 && slots.output == 0
+            && slots.motion == (moved ? UINT32_MAX : 0u), "DX12 shared PS: compact descriptor roles");
+  taa::DisplayPath path;
+  path.Begin(1);
+  for (unsigned n = 1; n <= 5; ++n) {
+    taa::Batch batch;
+    for (unsigned i = 0; i < 3; ++i) batch.Write(taa::Identity(reads[i].resource));
+    auto offer = path.Observe(batch, 123, {.reads = reads, .writes = {&output, 1}, .targets = &slots, .pixel = true});
+    path.Submit(batch);
+    path.Finish(taa::Identity(output.resource));
+    if (n == 5) {
+      constexpr MotionEncoding xy{MotionEncoding::Basis::NDC_CURRENT};
+      Check(offer && !offer->replaceable && offer->motion.resource == reads[0].resource
+                && offer->depth.resource == reads[1].resource && offer->color.resource == reads[2].resource
+                && offer->output.resource == output.resource && offer->motion_encoding == (moved ? MotionEncoding{} : xy),
+            "DX12 shared PS: XY current jitter or independently discovered motion");
+    }
+    std::swap(reads[3], output);
+  }
+}
+
+void SharedReaders(const Json& data) {
+  constexpr auto route = db::Route::NATIVE;
+  struct Title {
+    model::Application app;
+    std::string_view id;
+  };
+  const Title titles[] = {{{"re2.exe", "883710"}, "resident-evil-2"}, {{"re3.exe", "952060"}, "resident-evil-3"},
+                          {{"unlisted.exe", "", "", "unrelated name"}, ""}};
+  uint64_t layout11 = 0, layout12 = 0;
+  for (const auto& [app, id] : titles) {
+    model::Catalog book;
+    book.Import(data, app, route);
+    book.Restore({});
+    const auto* game = model::Identify(data.at("games"), app);
+    Check(book.game_id == id && (game != nullptr) == !id.empty(), "shared reader game identity");
+    pr::Publish(pr::Compile(data, book, route));
+    const auto identify = [&](db::Api api, uint32_t fnv, const char* prefix, uint64_t& layout) {
+      const auto tag = pr::Identify(api, false, nullptr, 0, 0, fnv);
+      const auto binding = pr::Read(tag);
+      Check(binding && binding->Get(db::Field::MOTION).source == db::Source::SHARED
+                && binding->Get(db::Field::DEPTH).source == db::Source::SHARED,
+            "shared program selected by shader");
+      if (!layout) layout = binding->layout;
+      Check(layout && binding->Get(db::Field::MOTION).layout == layout && binding->Get(db::Field::DEPTH).layout == layout,
+            "shared fields retain the same layout across titles");
+      if (game) {
+        const auto& links = game->at("rule_ids");
+        Check(std::find(links.begin(), links.end(), prefix + model::Hex(binding->layout)) != links.end(),
+              "title links the consumed layout");
+      }
+      return tag;
+    };
+    const auto dx11 = identify(db::Api::DX11, 0xddfad309u, "program-dx11-ps-", layout11);
+    const auto dx12 = identify(db::Api::DX12, 0x89b84994u, "program-dx12-ps-", layout12);
+    for (bool moved : {false, true}) {
+      ReplayDx11(dx11, moved);
+      ReplayDx12(dx12, moved);
+    }
+    pr::Publish(nullptr);
+    std::printf("PASS CPU %s shared readers and changed-slot discovery DX11=%s DX12=%s\n",
+                app.executable.c_str(), model::Hex(layout11).c_str(), model::Hex(layout12).c_str());
+  }
+}
+
 void Programs(const Json& data) {
   using enum db::Field;
   using enum db::Api;
@@ -247,6 +371,7 @@ void Programs(const Json& data) {
   if (!std::ranges::any_of(data.at("rules"), [](const Json& row) {
         return row.at("match").value("scope", "") == "shader";
       })) return;  // The previous offline baseline had only reviewed full layouts.
+  SharedReaders(data);
 
   constexpr char temporal[] = "PostProcess\\TempAA";
   constexpr char vertex[] = "Model_Velo";
