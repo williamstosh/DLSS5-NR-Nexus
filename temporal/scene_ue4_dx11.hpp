@@ -108,7 +108,6 @@ struct Fields {
 inline bool Matches(const Pass& pass) noexcept {
   const auto& shader = pass.shader;
   const auto& frame = pass.frame;
-  const bool native = Program(pass) == Ue4Program::TAA;
   const bool stencil = pass.input_count == 6;
   if (!pass.compute || !frame.sequence || !frame.epoch || !pass.index || !frame.width || !frame.height
       || !shader.reflected || shader.threads != std::array{8u, 8u, 1u}
@@ -118,7 +117,7 @@ inline bool Matches(const Pass& pass) noexcept {
   if (pass.ue4_program != Ue4Program::NONE) {
     if (shader.taa_srvs != pass.input_count || (pass.input_count != 5 && !stencil)) return false;
   } else if (KnownShader(shader.crc32)) {
-    if (!stencil || shader.size != (native ? SHADER_BYTES : TAAU_SHADER_BYTES)) return false;
+    if (!stencil || shader.size != (shader.crc32 == SHADER_CRC32 ? SHADER_BYTES : TAAU_SHADER_BYTES)) return false;
   } else if (!internal::EngineEvidence(pass)) {
     return false;
   }
@@ -129,7 +128,7 @@ inline bool Matches(const Pass& pass) noexcept {
       || out.width < frame.width || out.height < frame.height
       || in[0].width != 1 || in[0].height != 1 || in[0].format != DXGI_FORMAT_R32G32B32A32_FLOAT
       || !internal::IsHdrColor(in[1].format)
-      || !in[1].width || !in[1].height || (native && (in[1].width < frame.width || in[1].height < frame.height))
+      || !in[1].width || !in[1].height
       || !in[2].depth_stencil || in[2].format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
       || !internal::IsVelocityFormat(in[3].format)
       || (stencil && (in[4].format != DXGI_FORMAT_X32_TYPELESS_G8X24_UINT || in[4].id != in[2].id))
@@ -197,8 +196,9 @@ inline bool ReadView(PassLayout layout, const Resources& resources, Fields* fiel
   const auto program = Program(pass);
   if (program == Ue4Program::NONE && (pass.graph.width != width || pass.graph.height != height)) return false;
   const auto& history = pass.inputs[pass.input_count - 1];
-  const bool upscale = program == Ue4Program::TAAU
-      || (program == Ue4Program::NONE && (width != pass.frame.width || height != pass.frame.height));
+  // UE4 reuses the TAA permutation for temporal upsampling. The active
+  // input clamp, not the shader ID or the pool allocation, determines scale.
+  const bool upscale = program == Ue4Program::TAAU || width != pass.frame.width || height != pass.frame.height;
   float jitter_x = 0, jitter_y = 0;
   if (packed) {
     // This native layout has no proven scale or varying exposure contract.
@@ -225,8 +225,6 @@ inline bool ReadView(PassLayout layout, const Resources& resources, Fields* fiel
       if (!(extent(globals[27], w, h) && std::abs(ratio - w / ow) < 1.e-5f
             && std::abs(ratio * oh - h) <= 1.f && std::abs(ratio * globals[28][3] - 1.f) < 1.e-5f)) return false;
     }
-  } else if (width != pass.frame.width || height != pass.frame.height) {
-    return false;
   }
   Fields result{.frame = pass.frame, .pass_index = pass.index, .width = width, .height = height,
                 .color_id = pass.inputs[1].id, .history_id = history.id, .output_id = pass.outputs[0].id,

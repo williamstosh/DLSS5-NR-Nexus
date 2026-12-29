@@ -382,6 +382,41 @@ void CheckIndirect(ID3D11DeviceContext* context) {
   context->ClearState();
 }
 
+void CheckSharedPermutation(ID3D11DeviceContext* context) {
+  Fixture fixture;
+  constexpr UINT W = 40, H = 23;
+  Check(fixture.SetupTaau(context, W, H, 52, 30), "shared TAA/TAAU fixture");
+  auto& pass = fixture.pass;
+  pass.shader.crc32 = ue4::SHADER_CRC32;
+  pass.shader.size = ue4::SHADER_BYTES;
+  auto& resources = fixture.resources;
+  ue4::Fields fields;
+  Check(ue4::ReadView(pass, resources, &fields) && fields.width == W && fields.height == H,
+        "shared permutation uses active render extent");
+  auto bad = resources;
+  std::memset(bad.globals.data() + 28 * 16 + 8, 0, 8);
+  Check(!ue4::ReadView(pass, bad, &fields), "shared permutation checks the upsampling ratio");
+  pass.ue4_program = Ue4Program::TAA;
+  pass.shader.taa_srvs = pass.input_count;
+  Check(SUCCEEDED(fixture.shader->SetPrivateData(internal::SHADER_KEY, sizeof(pass.shader), &pass.shader)),
+        "shared permutation shader metadata");
+  std::vector<std::array<uint16_t, 4>> encoded(W * H);
+  encoded[1] = {49119, 40943, 0, 0};
+  encoded[2] = {32767, 32767, 0, 0};
+  context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, encoded.data(), W * sizeof(encoded[0]), 0);
+  fixture.UseGpuView();
+  ue4::Decoder decoder;
+  Check(decoder.Decode(context, pass, resources, &fields, true), "shared rule decodes render-size guides");
+  const auto mask = Read<uint8_t>(context, fields.coverage.Get());
+  const auto motion = Read<std::array<uint16_t, 2>>(context, fields.motion.Get());
+  Check(mask.size() == W * H && motion.size() == mask.size() && mask.back() == 1
+            && XMConvertHalfToFloat(motion.back()[0]) == .03125f && XMConvertHalfToFloat(motion.back()[1]) == .0625f
+            && mask[1] == 2 && std::abs(XMConvertHalfToFloat(motion[1][0]) + .5f) < .0004f
+            && mask[2] == 2 && XMConvertHalfToFloat(motion[2][0]) == 0 && XMConvertHalfToFloat(motion[2][1]) == 0,
+        "scaled shared layout reprojects only holes and preserves object motion including zero");
+  context->ClearState();
+}
+
 void CheckUpsampling(ID3D11DeviceContext* context) {
   Fixture fixture;
   constexpr UINT W = 31, H = 19, OW = 62, OH = 38;
@@ -397,10 +432,6 @@ void CheckUpsampling(ID3D11DeviceContext* context) {
   auto wrong = pass;
   wrong.shader.size = ue4::SHADER_BYTES;
   Check(!ue4::Matches(wrong), "wrong TAAU byte count");
-  wrong = pass;
-  wrong.shader.crc32 = ue4::SHADER_CRC32;
-  wrong.shader.size = ue4::SHADER_BYTES;
-  Check(!ue4::Matches(wrong), "native TAA cannot upscale");
   auto cb = resources;
   cb.globals[8] = std::byte{1};
   Check(!ue4::ReadView(pass, cb, &fields), "TAAU camera cut");
@@ -725,6 +756,7 @@ int main(int argc, char** argv) try {
   Check(SUCCEEDED(device.As(&queue)), "debug messages");
   CheckDispatch(context.Get());
   CheckIndirect(context.Get());
+  CheckSharedPermutation(context.Get());
   CheckUpsampling(context.Get());
   CheckViewRange(context.Get(), 136);
   CheckViewRange(context.Get(), 144);
