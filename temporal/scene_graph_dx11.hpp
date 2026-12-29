@@ -1293,7 +1293,8 @@ class Tracker {
         if (!proof.independent_depth && saved && (!available.texture || saved == visible)
             && (!visible || saved == visible)) proof.independent_depth = saved;
         else if (saved != proof.independent_depth) proof.other_depth = saved;
-        if (const auto* packed = writes_[current_].Find(last.directedDepth);
+        // Use::Key widens a surface ID to the graph's 64-bit candidate key.
+        if (const auto* packed = writes_[current_].Find(static_cast<graph::Id>(last.directedDepth));
             packed && saved && saved == last.directedDepth
             && probe_depth->image.encoding != DepthEncoding::DEVICE) {
           // Retain the geometry camera on its own DSV. The second

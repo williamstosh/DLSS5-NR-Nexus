@@ -102,7 +102,9 @@ struct MappedConstants {
     if (!program || !resource || !range.size) return;
     VisitConstantFields(*program, [&](uint32_t source, uint32_t offset, uint32_t bytes, bool compact) {
       if (source != slot || compact != Packed || offset + bytes > range.size || count == spans.size()) return;
-      if (Packed && packed_bytes + bytes > Bytes) return;
+      if constexpr (Packed) {
+        if (packed_bytes + bytes > Bytes) return;
+      }
       for (uint32_t i = 0; i < count; ++i) {
         if (spans[i].offset == offset && spans[i].bytes >= bytes) return;
       }
