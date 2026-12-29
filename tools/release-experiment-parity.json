@@ -92,6 +92,9 @@
         ["temporal/scene_layer_policy_dx11.hpp", "output->overlay.Observe("],
         ["temporal/scene_layer_policy_dx11.hpp", "overlay.saved = replay.Render("],
         ["temporal/scene_layers_dx11.hpp", "item->Finish(context)"],
+        ["temporal/scene_layer_offscreen_dx11.hpp", "layers::Picture(reads.data(), count, width, height)"],
+        ["temporal/scene_layers_dx11.hpp", "output->LastDraw(context, picture,"],
+        ["temporal/scene_layers_dx11.hpp", "output->Copied(context,"],
         ["temporal/scene_layer_replay_dx11.hpp", "context->PSSetShaderResources(slots[i], 1, replacement[i].GetAddressOf());"],
         ["temporal/dx11_frontend.hpp", "pack(before_ui, layer->source);"],
         ["temporal/scene_layer_policy_dx12.hpp", "frame.Add(share);"],
@@ -109,7 +112,7 @@
           "suite": "scene-layers-dx12", "name": "test", "log": "test",
           "receipt": "^PASS scene-layers-dx12 dev={dev}$",
           "scenarios": ["boundary"],
-          "expect": {"boundary": "^dx11=1 proxy=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged$"}
+          "expect": {"boundary": "^dx11=1 proxy=1 offscreen11=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged$"}
         }
       ]
     },

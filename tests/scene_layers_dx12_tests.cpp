@@ -6,16 +6,24 @@
 #include <cstdio>
 #include <cstring>
 #include <d3dcompiler.h>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <reshade_api_pipeline.hpp>
 
 #include "d3d12_test_gpu.hpp"
 #include "dx11_scene_test_gpu.hpp"
+#include "../temporal/scene_inputs_dx11.hpp"
 #include "../temporal/scene_layer_policy_dx11.hpp"
 #include "../temporal/scene_layer_policy_dx12.hpp"
+
+namespace renodx::addons::dlss5::internal::scene_layers {
+#include "../temporal/scene_layers_dx11.hpp"
+}
 
 namespace {
 namespace hud = renodx::addons::dlss5::internal::scene_layers;
@@ -102,7 +110,63 @@ void TestDisplayProxy(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11
   context->OMGetRenderTargets(1, &current, nullptr);
   context->PSGetShaderResources(0, 1, &bound);
   Check(!current && bound == source, "display bindings not restored");
+
+  // Next, the game draws into an offscreen image on its own and then
+  // draws a full-screen triangle. The first copy teaches the observer
+  // which image to follow, without using the previous turn's snapshot.
+  const auto intermediate = reinterpret_cast<uintptr_t>(clone.Get());
+  const auto watch = [&](uintptr_t target, UINT count) {
+    hud::dx11::ObserveDraw(context, &output, target, {.count = count}, 1);
+  };
+  context->OMSetRenderTargets(1, screen.GetAddressOf(), nullptr);
+  watch(static_cast<uintptr_t>(output.buffer), 3);
+  Check(!output.Finish(context) && output.offscreen.Find(intermediate), "DX11 last draw did not identify its input");
+  ComPtr<ID3D11ShaderResourceView> game_image;
+  Check(SUCCEEDED(device->CreateShaderResourceView(display.Get(), nullptr, &game_image)), "scene for offscreen draw");
+  context->OMSetRenderTargets(0, nullptr, nullptr);
+  context->PSSetShaderResources(0, 1, game_image.GetAddressOf());
+  context->OMSetRenderTargets(1, redirected.GetAddressOf(), nullptr);
+  watch(intermediate, 3);
+  context->ClearRenderTargetView(redirected.Get(), scene);
+  context->OMSetBlendState(alpha, nullptr, UINT_MAX);
+  watch(intermediate, 6);
+  context->ClearRenderTargetView(redirected.Get(), hud_color);
+  context->OMSetBlendState(nullptr, nullptr, UINT_MAX);
+  context->OMSetRenderTargets(0, nullptr, nullptr);
+  context->PSSetShaderResources(0, 1, source.GetAddressOf());
+  context->OMSetRenderTargets(1, screen.GetAddressOf(), nullptr);
+  watch(static_cast<uintptr_t>(output.buffer), 3);
+  context->Draw(3, 0);
+  context->OMGetRenderTargets(1, current.ReleaseAndGetAddressOf(), nullptr);
+  context->PSGetShaderResources(0, 1, bound.ReleaseAndGetAddressOf());
+  Check(current == screen && bound == source, "last draw lost its color target or input");
+  context->OMSetBlendState(alpha, nullptr, UINT_MAX);
+  watch(static_cast<uintptr_t>(output.buffer), 6);
+  context->OMSetRenderTargets(0, nullptr, nullptr);
+  Check(output.Finish(context) && first(output.before.Get()) == 0xc00003ffu && first(display.Get()) == 0xc00ffc00u,
+        "offscreen HUD persisted or later overlay replaced the first clean image");
+
+  // A plain texture copy is also a real display operation. The copy
+  // variant reuses the saved pixels without replaying the display shader.
   context->ClearState();
+  ComPtr<ID3D11Texture2D> raw;
+  ComPtr<ID3D11RenderTargetView> raw_view;
+  Check(SUCCEEDED(device->CreateTexture2D(&output.shape, nullptr, &raw))
+        && SUCCEEDED(device->CreateRenderTargetView(raw.Get(), nullptr, &raw_view)), "plain offscreen picture");
+  output.Copied(context, raw.Get(), true);
+  Check(!output.Finish(context), "new source reused a previous layer");
+  auto* tracked = output.offscreen.Find(reinterpret_cast<uintptr_t>(raw.Get()));
+  Check(tracked != nullptr, "whole copy source not followed");
+  tracked->Draw(true);
+  context->ClearRenderTargetView(raw_view.Get(), scene);
+  output.offscreen.Draw(context, *tracked, false, raw.Get(), output.replay);
+  context->ClearRenderTargetView(raw_view.Get(), hud_color);
+  output.Copied(context, raw.Get(), true);
+  context->CopyResource(display.Get(), raw.Get());
+  Check(output.Finish(context) && first(output.before.Get()) == 0xfff00000u && first(display.Get()) == 0xc00ffc00u,
+        "plain last copy did not keep the offscreen picture before UI");
+  output.Copied(context, raw.Get(), false);
+  Check(!output.Finish(context), "partial transfer used an expired clean picture");
 }
 
 void TestDx11Snapshot(int argc, char** argv) {
@@ -298,7 +362,7 @@ int main(int argc, char** argv) {
     TestProbe(false, hardware);
     TestProbe(true, hardware);
     std::printf("PASS scene-layers-dx12 evidence=%s\n", hardware ? "NATIVE_GPU" : "WARP");
-    std::puts("NR_RELEASE_PARITY scene-layers-dx12 boundary dx11=1 proxy=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged");
+    std::puts("NR_RELEASE_PARITY scene-layers-dx12 boundary dx11=1 proxy=1 offscreen11=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged");
 #if defined(NR_NEXUS_DEV_CONTROL)
     std::puts("PASS scene-layers-dx12 dev=1");
 #else

@@ -124,13 +124,17 @@ inline void BindPipeline(api::command_list* list, api::pipeline_stage stages, ap
   });
 }
 
-inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) {
+inline void Draw11(api::command_list* list, const scene_feed::dx11::Draw& draw, uint32_t instances) {
+  dx11::Draw(list, [&](ID3D11DeviceContext* context, dx11::Output* output, uint64_t target) {
+    renodx::utils::directx::NativeFromReShadeProxy(&context);
+    const InjectedCommandScope injected;
+    dx11::ObserveDraw(context, output, target, draw, instances);
+  });
+}
+
+inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t first, uint32_t start) {
   if (dx11::Observing(list) && !SuppressCommandStateObservation()) {
-    dx11::Draw(list, vertices, instances, [](ID3D11DeviceContext* context, dx11::Output* output, UINT count, UINT copies) {
-      renodx::utils::directx::NativeFromReShadeProxy(&context);
-      const InjectedCommandScope injected;
-      dx11::Observe(context, output, count, copies);
-    });
+    Draw11(list, {.count = vertices, .first = first, .instance = start}, instances);
     return false;
   }
   auto* recording = Find(list);
@@ -163,22 +167,17 @@ inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances,
   return false;
 }
 
-inline bool DrawIndexed(api::command_list* list, uint32_t indices, uint32_t instances, uint32_t, int32_t, uint32_t) {
-  return Draw(list, indices, instances, 0, 0);
+inline bool DrawIndexed(api::command_list* list, uint32_t indices, uint32_t instances, uint32_t first, int32_t base, uint32_t start) {
+  if (dx11::Observing(list) && !SuppressCommandStateObservation()) {
+    Draw11(list, {.count = indices, .first = first, .instance = start, .base_vertex = base, .indexed = true}, instances);
+    return false;
+  }
+  return Draw(list, indices, instances, first, start);
 }
 
-inline bool Clear(api::command_list* list, api::resource_view view, const float*, uint32_t, const api::rect*) {
+inline bool Clear(api::command_list* list, api::resource_view view, const float* color, uint32_t count, const api::rect*) {
   if (dx11::Observing(list) && !SuppressCommandStateObservation()) {
-    if (auto output = dx11::Find(list->get_device()->get_resource_from_view(view).handle)) {
-      if (reinterpret_cast<ID3D11DeviceContext*>(list->get_native())->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
-#if defined(NR_NEXUS_DEV_CONTROL)
-        if (output->observation.enabled) {
-          ++output->observation.clears;
-        }
-#endif
-        output->overlay.Clear();
-      }
-    }
+    dx11::Clear(list, view);
     return false;
   }
   if (!Active()) return false;
@@ -192,10 +191,11 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
   return false;
 }
 
-inline bool CopyRegion(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
-                       api::resource destination, uint32_t, const api::subresource_box* rect, api::filter_mode) {
+inline bool CopyRegion(api::command_list* list, api::resource source, uint32_t source_subresource,
+                       const api::subresource_box* source_rect, api::resource destination,
+                       uint32_t destination_subresource, const api::subresource_box* rect, api::filter_mode) {
   if (dx11::Observing(list) && !SuppressCommandStateObservation()) {
-    dx11::Copy(list, destination.handle, rect);
+    dx11::Copy(list, source, source_subresource, source_rect, destination, destination_subresource, rect);
     return false;
   }
   if (!Active()) return false;

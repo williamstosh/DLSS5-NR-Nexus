@@ -13,6 +13,7 @@
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/layer_policy.h"
 #include "dev_xefg_stage_timing.hpp"
+#include "scene_layer_offscreen_dx11.hpp"
 #include "scene_layer_replay_dx11.hpp"
 
 namespace renodx::addons::dlss5::internal::scene_layers::dx11 {
@@ -25,7 +26,9 @@ struct Output {
   layers::Sequence overlay;
   ComPtr<ID3D11Texture2D> before;
   LayerReplay replay;
+  OffscreenLayers offscreen;
   ComPtr<ID3D11Resource> redirected;
+  bool layered = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   // A ReShade bind can name the application's buffer even when another
   // add-on has redirected the native draw. Keep both identities for one turn.
@@ -44,7 +47,59 @@ struct Output {
   // OutputPresented: a complete picture was actually put there and no
   // later colour draw covered it. A missed/failed snapshot is not quiet.
   bool NothingOver() const noexcept {
-    return overlay.scene && overlay.target == static_cast<uintptr_t>(buffer) && !overlay.draws;
+    return overlay.scene && overlay.target == static_cast<uintptr_t>(buffer) && !overlay.draws && !layered;
+  }
+
+  // A whole new picture ends both sorts of pending offscreen transfer.
+  void Replaced() {
+    redirected.Reset();
+    offscreen.clean = false;
+    layered = false;
+  }
+
+  bool FinishedPicture(uintptr_t id) {
+    if (id == buffer) return false;
+    const bool kept = offscreen.Finished(id);
+    if (const auto* one = offscreen.Find(id)) {
+      layered = !one->Whole();
+    }
+    return kept;
+  }
+
+  bool EnsureBefore(ID3D11DeviceContext* context) {
+    if (before) return true;
+    auto copy = shape;
+    copy.Usage = D3D11_USAGE_DEFAULT;
+    copy.BindFlags = D3D11_BIND_RENDER_TARGET;
+    copy.MiscFlags = copy.CPUAccessFlags = 0;
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    return SUCCEEDED(device->CreateTexture2D(&copy, nullptr, &before));
+  }
+
+  void Copied(ID3D11DeviceContext* context, ID3D11Resource* source, bool whole) {
+    Replaced();
+    overlay.Clear();
+    if (!whole) return;
+    overlay.Scene(static_cast<uintptr_t>(buffer));
+    if (!source || !FinishedPicture(reinterpret_cast<uintptr_t>(source)) || !replay.picture) return;
+    const auto format = layers::Storage(shape.Format);
+    if (format == DXGI_FORMAT_UNKNOWN || replay.saved.Width != shape.Width || replay.saved.Height != shape.Height
+        || !(layers::Holds(replay.saved.Format, format) || layers::Storage(replay.saved.Format) == format)
+        || shape.SampleDesc.Count != 1 || shape.MipLevels != 1 || shape.ArraySize != 1 || !EnsureBefore(context)) return;
+    CopyWhole(context, before.Get(), replay.picture.Get());
+    offscreen.clean = true;
+  }
+
+  template <class Draw>
+  void LastDraw(ID3D11DeviceContext* context, const Picture& picture, const Draw& draw) {
+    // A solid UI box reads no picture and does not replace the last
+    // actual display image (live_d3d11.cpp OutputDraw).
+    if (!picture.source && !picture.several) return;
+    Replaced();
+    if (!picture.source || !FinishedPicture(picture.source)) return;
+    offscreen.clean = replay.Render(context, reinterpret_cast<ID3D11Resource*>(picture.source), buffer, shape,
+                                    before, std::span(picture.slots).first(picture.count), draw);
   }
 
   // A swap-chain proxy can replace the application's RTV before an
@@ -84,7 +139,9 @@ struct Output {
         }
       }
     }
-    return overlay.Complete(static_cast<uintptr_t>(buffer));
+    const bool kept = offscreen.clean || overlay.Complete(static_cast<uintptr_t>(buffer));
+    offscreen.ClearFrame();
+    return kept;
   }
 };
 
@@ -106,7 +163,8 @@ inline layers::Draw Kind(ID3D11DeviceContext* context, bool* colourless) {
       ? layers::Draw::Alpha : layers::Draw::Unknown;
 }
 
-inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t vertices, uint32_t instances) {
+inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t vertices, uint32_t instances,
+                    const auto& on_picture) {
   bool colourless = false;
   const auto kind = Kind(context, &colourless);
   if (colourless) return;
@@ -143,12 +201,24 @@ inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t verti
         ++observation.partial;
       }
 #endif
+      output->Replaced();
       output->overlay.Clear();
       return;
     }
   }
-  if (output->overlay.Observe(static_cast<uintptr_t>(output->buffer), kind, vertices, instances)
-      != layers::Step::Save) return;
+  const auto step = output->overlay.Observe(static_cast<uintptr_t>(output->buffer), kind, vertices, instances);
+  if (step == layers::Step::Cancel && kind == layers::Draw::Opaque) {
+    if (output->overlay.scene) {
+      on_picture();
+    } else {
+      output->Replaced();
+    }
+  }
+  if (step != layers::Step::Save) return;
+  if (output->offscreen.clean) {
+    output->overlay.saved = true;
+    return;
+  }
   ComPtr<ID3D11RenderTargetView> view;
   ComPtr<ID3D11Resource> target;
   context->OMGetRenderTargets(1, &view, nullptr);
@@ -173,6 +243,7 @@ inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t verti
   if (!target) return;
   if (reinterpret_cast<uintptr_t>(target.Get()) != output->buffer) {
     if (output->replay.Save(context, target.Get())) {
+      output->offscreen.InvalidateCopy();
       output->redirected = std::move(target);
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (observation.enabled) {
@@ -182,15 +253,7 @@ inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t verti
     }
     return;
   }
-  if (!output->before) {
-    auto copy = desc;
-    copy.Usage = D3D11_USAGE_DEFAULT;
-    copy.BindFlags = D3D11_BIND_RENDER_TARGET;
-    copy.MiscFlags = copy.CPUAccessFlags = 0;
-    ComPtr<ID3D11Device> device;
-    context->GetDevice(&device);
-    if (FAILED(device->CreateTexture2D(&copy, nullptr, &output->before))) return;
-  }
+  if (!output->EnsureBefore(context)) return;
   CopyWhole(context, output->before.Get(), target.Get());
   output->overlay.saved = true;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -198,6 +261,10 @@ inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t verti
     ++observation.saved;
   }
 #endif
+}
+
+inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t vertices, uint32_t instances) {
+  Observe(context, output, vertices, instances, [output] { output->Replaced(); });
 }
 
 }  // namespace renodx::addons::dlss5::internal::scene_layers::dx11

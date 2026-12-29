@@ -84,18 +84,28 @@ inline void DestroyLayers(api::command_list* list) {
   }
 }
 
-inline bool LayerDraw(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) {
-  if (layer::Observing(list)) layer::Draw(list, vertices, instances, layer::Observe);
+inline bool ObserveLayerDraw(api::command_list* list, const feed::Draw& draw, uint32_t instances) {
+  if (!layer::Observing(list)) return false;
+  layer::Draw(list, [&](ID3D11DeviceContext* context, layer::Output* output, uint64_t target) {
+    layer::ObserveDraw(context, output, target, draw, instances);
+  });
   return false;
 }
 
-inline bool LayerIndexed(api::command_list* list, uint32_t indices, uint32_t instances, uint32_t, int32_t, uint32_t) {
-  return LayerDraw(list, indices, instances, 0, 0);
+inline bool LayerDraw(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t first, uint32_t start) {
+  return ObserveLayerDraw(list, {.count = vertices, .first = first, .instance = start}, instances);
 }
 
-inline bool LayerCopyRegion(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
-                            api::resource destination, uint32_t, const api::subresource_box* box, api::filter_mode) {
-  if (layer::Observing(list)) layer::Copy(list, destination.handle, box);
+inline bool LayerIndexed(api::command_list* list, uint32_t indices, uint32_t instances, uint32_t first, int32_t base, uint32_t start) {
+  return ObserveLayerDraw(list, {.count = indices, .first = first, .instance = start, .base_vertex = base, .indexed = true}, instances);
+}
+
+inline bool LayerCopyRegion(api::command_list* list, api::resource source, uint32_t source_subresource,
+                            const api::subresource_box* source_box, api::resource destination, uint32_t dest_subresource,
+                            const api::subresource_box* box, api::filter_mode) {
+  if (layer::Observing(list)) {
+    layer::Copy(list, source, source_subresource, source_box, destination, dest_subresource, box);
+  }
   return false;
 }
 
@@ -105,10 +115,7 @@ inline bool LayerCopy(api::command_list* list, api::resource source, api::resour
 
 inline bool LayerClear(api::command_list* list, api::resource_view view, const float*, uint32_t, const api::rect*) {
   if (!layer::Observing(list)) return false;
-  if (const auto output = layer::Find(list->get_device()->get_resource_from_view(view).handle)) {
-    auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
-    if (context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) output->overlay.Clear();
-  }
+  layer::Clear(list, view);
   return false;
 }
 
