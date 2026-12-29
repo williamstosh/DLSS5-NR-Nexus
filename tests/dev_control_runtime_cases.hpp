@@ -752,6 +752,10 @@
       return control::SceneCapture({{"id", "scene-guides-query"}, {"action", "read"}}).at("scene_feed");
     };
     const auto initial_snapshot = read_scene();
+    check(initial_snapshot.at("database").at("fields").is_array()
+              && initial_snapshot.at("database").at("data_version").is_number_unsigned()
+              && initial_snapshot.at("database").at("ready").is_boolean(),
+          "scene discovery status is separate from delivery evidence");
     const auto& initial_scene = initial_snapshot.at("requested");
     {
       const auto& phase = initial_snapshot.at("dx11").at("ue4_phase");

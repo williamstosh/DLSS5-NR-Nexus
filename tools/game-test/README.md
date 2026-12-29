@@ -574,6 +574,8 @@ $out = & $pythonPath -B $script prepare --mode dx11 --sparse-guides --shader 0x3
 
 用 `Client.scene_feed("read")` 查询场景数据识别和消费情况。以下计数跨多个基础帧累计，比较同一进程内两次读数的差，并核对输出代次、序列和 `recent`。
 
+`database` 记录本进程的游戏、API、路径、离线版本、待下次启动生效的版本及读写状态。用 `fields` 中的 `layout`、`route`、`field` 和 `method` 区分查到的读法，`source`、`state`、`score` 和 `missing` 分别反映证据来源、学习阶段、工程分和持续缺项信号。版本 0 表示没有载入共享快照，本地仍可学习。表内可能包括本次会话之前见过的布局，当前帧实用的资源需对照 `outputs` 和对应消费者回执。
+
 | 字段 | 如何判断 |
 | --- | --- |
 | `requested`、`outputs[].demand` | `NRSceneFeed` 默认开启，`NRUnifiedDLSSSR` 控制统一超分，`NRDLSSSRMode` 是模式请求（整数 0–7）。`NRHookPoint` 和 `NRPass2Stage` 到 `NRPass4Stage` 保留请求的执行位置。`nr`、`sr`、`fg` 分别声明当前输出的场景输入需求。`allow_estimation`、`prefer_estimated_motion` 分别表示允许估算和 DEV 对照优先估算运动。`sr_at_present` 表示 Present 阶段，兼容字段 `sr_requires_flow` 仅在该阶段 SR 确实需要补估运动时为真。`NRPresentGuides` 只用于旧配置往返。 |

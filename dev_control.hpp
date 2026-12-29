@@ -1190,6 +1190,19 @@ inline Json SceneCapture(const Json& request) {
               {"discovery_generation", scene_feed::Generation()},
               {"fg_input", {{"request", static_cast<uint32_t>(fg::input::route.Requested())},
                             {"selected", static_cast<uint32_t>(fg::input::route.Adopted())}}}};
+    // A rule looked up by this process is not proof of use on this frame.
+    // Serialize only on the DEV pipe worker, separately from output receipts.
+    const auto rules = scene_feed::database::SharedSnapshot();
+    auto& database = result["database"];
+    database = {{"ready", scene_feed::database::Ready()}, {"game_id", rules->game_id},
+                {"api", rules->api}, {"route", rules->route}, {"data_version", rules->data_version},
+                {"pending_version", rules->pending_version}, {"save_error", rules->save_error},
+                {"update_failed", rules->update_failed}, {"fields", Json::array()}};
+    for (const auto& field : rules->fields) {
+      database["fields"].push_back({{"field", field.field}, {"method", field.method},
+                                    {"route", field.route}, {"layout", field.layout}, {"state", field.state},
+                                    {"source", field.source}, {"score", field.score}, {"missing", field.missing}});
+    }
     const auto& counts = scene_feed::refinements;
     result["refinements"] = {
         {"picture_layer_requests", counts.picture_requests.load(std::memory_order_relaxed)},
