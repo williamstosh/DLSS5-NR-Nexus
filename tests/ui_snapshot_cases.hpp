@@ -740,7 +740,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto production_page = [&] {
       using Page = ui::menu_navigation::Page;
       if (scenario.action == "six-page" || scenario.action == "floating-host" || scenario.action == "gamepad-host"
-          || scenario.action == "concept-glass" || scenario.action == "scene-summary"
+          || scenario.action == "concept-glass" || scenario.action == "overview-gauge" || scenario.action == "scene-summary"
           || scenario.action == "tab-motion") return static_cast<Page>(scenario.page);
       if (scene_overview) return Page::OVERVIEW;
       if (scene_upscale) return Page::UPSCALING;
