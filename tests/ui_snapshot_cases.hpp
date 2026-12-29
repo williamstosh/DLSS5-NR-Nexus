@@ -6507,6 +6507,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             }
             labels.push_back(&*label);
           }
+          if (scenario.id=="r5-monitor-minimal-wide-en" || scenario.id=="r5-monitor-minimal-compact-zh") {
+            check(labels.size()==6 && std::abs(labels[0]->rect.Min.y-labels[1]->rect.Min.y)<=2.f
+                && std::abs(labels[0]->rect.Min.y-labels[2]->rect.Min.y)<=2.f
+                && labels[3]->rect.Min.y>labels[0]->rect.Max.y
+                && std::abs(labels[3]->rect.Min.y-labels[4]->rect.Min.y)<=2.f
+                && std::abs(labels[3]->rect.Min.y-labels[5]->rect.Min.y)<=2.f,
+                "the ordinary default HUD places FPS/FG/PCL above Low/P99/Power in two rows at native usable widths");
+          }
         }
         if (scenario.font_scale > 1.f && scenario.action != "r5-monitor-centered" && !scenario.monitor_minimal) {
           const auto value_visible = [&](std::string_view value) {

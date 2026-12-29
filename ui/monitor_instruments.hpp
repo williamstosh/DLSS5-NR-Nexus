@@ -60,7 +60,7 @@ inline constexpr std::array<Spec,static_cast<size_t>(Id::COUNT)> kSpecs{{
   {Id::PASS3,"pass3_gpu","Pass 3 GPU","ms",1,"999.9",kGpuHelp},
   {Id::PASS4,"pass4_gpu","Pass 4 GPU","ms",1,"999.9",kGpuHelp},
 }};
-inline constexpr std::array<Id,6> kDefaults{Id::FPS,Id::FG,Id::LOW,Id::PCL,Id::P99,Id::BOARD_POWER};
+inline constexpr std::array<Id,6> kDefaults{Id::FPS,Id::FG,Id::PCL,Id::LOW,Id::P99,Id::BOARD_POWER};
 inline const Spec& Describe(Id id) noexcept {return kSpecs[static_cast<size_t>(id)];}
 inline const Spec* Find(std::string_view key) noexcept {
   const auto it=std::ranges::find_if(kSpecs,[&](const Spec& s){return s.key==key;});
@@ -159,7 +159,10 @@ inline float DefaultColumnsMin() {
   for(Id id:kDefaults){
     const auto& spec=Describe(id);
     float number=0.f,unit=0.f;
-    {StyleScope scope;scope.FontSize(font*(id==Id::FPS?1.65f:1.43f));number=ImGui::CalcTextSize(spec.sample).x;}
+    // Prefer the normal 3-by-2 grid when the largest representative values
+    // can fit legibly. MeasureCell still uses the larger preferred size and
+    // fits each value only as needed; extremely narrow windows remain adaptive.
+    {StyleScope scope;scope.FontSize(font*.90f);number=ImGui::CalcTextSize(spec.sample).x;}
     {StyleScope scope;scope.FontSize(SmallFontSize());unit=ImGui::CalcTextSize(spec.unit).x;}
     min_width=(std::max)(min_width,number+unit+font*.25f);
   }
