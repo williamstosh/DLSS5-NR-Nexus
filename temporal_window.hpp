@@ -6482,6 +6482,19 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
           Microsoft::WRL::ComPtr<ID3D12CommandQueue> physical_queue;
           if (chain && queue && SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&native)))
               && SUCCEEDED(queue->QueryInterface(IID_PPV_ARGS(&physical_queue)))) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+            // A physical SDK writer can expose different wrapper devices for
+            // its queue and swapchain. Capture the actual faces once per attachment.
+            Microsoft::WRL::ComPtr<ID3D12Device> queue_owner, chain_owner;
+            physical_queue->GetDevice(IID_PPV_ARGS(&queue_owner));
+            native->GetDevice(IID_PPV_ARGS(&chain_owner));
+            std::ostringstream diagnostic;
+            diagnostic << "Layer View physical D3D12 faces: queue_device=" << queue_owner.Get()
+                       << " chain_device=" << chain_owner.Get()
+                       << " queue_native=" << temporal_backend::NativeFace(queue_owner.Get())
+                       << " chain_native=" << temporal_backend::NativeFace(chain_owner.Get());
+            Log(reshade::log::level::info, diagnostic.str());
+#endif
             if (const auto observer = temporal_backend::native_physical_diagnostic_observer.load(std::memory_order_acquire)) {
               auto* output = static_cast<std::shared_ptr<void>*>(context);
               *output = observer->attach(native.Get(), physical_queue.Get());
