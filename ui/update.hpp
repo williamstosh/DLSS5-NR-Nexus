@@ -25,7 +25,7 @@
 
 namespace renodx::addons::dlss5::ui {
 
-inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
+inline void DrawUpdatePanel(const update::Snapshot& snapshot, bool show_heading = true) {
   const auto draw_failure = [](const update::Failure& failure) {
     const char* message = text::kUpdateErrorInternal;
     switch (failure.code) {
@@ -63,7 +63,7 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
 
   ImGui::PushID("nr_updates");
   ImGui::BeginGroup();
-  SubCaption(text::kUpdateHeading);
+  if (show_heading) SubCaption(text::kUpdateHeading);
   bool notify = snapshot.settings.notify_updates;
   if (Checkbox(Tr("Update notifications"), &notify)) update::SetNotifyUpdates(notify);
 
@@ -328,8 +328,8 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
   ImGui::PopID();
 }
 
-inline void DrawUpdatePanel() {
-  DrawUpdatePanel(update::GetSnapshot());
+inline void DrawUpdatePanel(bool show_heading = true) {
+  DrawUpdatePanel(update::GetSnapshot(), show_heading);
 }
 
 }  // namespace renodx::addons::dlss5::ui

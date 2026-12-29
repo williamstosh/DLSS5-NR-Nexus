@@ -46268,11 +46268,11 @@ inline void DrawRuntimeStatus(const ui::StatusCard& card, bool overview = false)
   }
 }
 
-inline void DrawAbout() {
+inline void DrawAbout(bool classic_updates = false) {
   ui::SubCaption(ui::text::kAbout);
   ImGui::TextWrapped(ui::text::kFooter, kAddonVersion, NrRuntimeVersionText(), GameExeName().c_str());
   ImGui::TextWrapped("%s", NR_NEXUS_DESCRIPTION);
-  ui::DrawUpdatePanel();
+  if (classic_updates) ui::DrawUpdatePanel();
 }
 
 // Developer view retains its flat settings and raw diagnostic controls.
@@ -46337,7 +46337,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   DrawSectionIssueNotice(text);
   DrawSectionHudPosition(text);
   DrawSectionLayoutToggle();
-  DrawAbout();
+  DrawAbout(true);
 }
 
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
@@ -46724,6 +46724,9 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         DrawSectionIssueNotice(text);
         DrawSectionHudPosition(text);
       }
+
+      if (ui::SectionHeader(ui::text::kUpdateHeading, nullptr, nullptr, false, &reset))
+        ui::DrawUpdatePanel(false);
 
       if (ui::SectionHeader("Game fixes & compatibility", ui::text::kFixesHint, ui::text::kResetFixes,
                             AnyModified({kSceneCalibrationSettings}), &reset)) {
