@@ -35850,7 +35850,9 @@ inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime)
   OnControllerOverlay(runtime);
   if (runtime != nullptr && (monitor_runtime.load() == nullptr || monitor_runtime.load() == runtime)) {
     if (ui::layer_view::details_frame != ImGui::GetFrameCount()) ui::layer_view::SetDetailsWanted(false);
-    GuardHook([&] { ui::layer_view::DrawGui(runtime); });
+    GuardHook([&] { ui::layer_view::DrawGui(runtime,
+      floating_menu_open.load(std::memory_order_relaxed) || hud_overlay_open.load(std::memory_order_relaxed),
+      profile_ui::slot_menu_bounds.position, profile_ui::slot_menu_bounds.size); });
   }
   if (floating_menu_open.load(std::memory_order_relaxed) && runtime != nullptr
       && (monitor_runtime.load() == nullptr || monitor_runtime.load() == runtime)) {

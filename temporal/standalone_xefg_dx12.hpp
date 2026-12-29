@@ -43,6 +43,7 @@
 #include "../ui/layer_view_capture_dx.hpp"
 #include "standalone_xefg_dynamic.hpp"
 #include "standalone_xefg_output.hpp"
+#include "../ui/layer_view_final_dx12.hpp"
 #include "xefg_streamline_output.hpp"
 #include "standalone_xefg_output_factory.hpp"
 #include "xefg_tensor_adapter.hpp"
@@ -1110,6 +1111,7 @@ class Window {
               queue_.Get(), physical_output_, false, 1, nullptr, false, this);
         }
       }
+      if (relay_timing_) relay_timing_->diagnostic_factory = &ui::layer_view::FinalOutputDx12::Create;
       output_factory.Attach(new (std::nothrow) standalone_xefg_output::Factory(
           info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
           (relay_timing_ != nullptr ? &standalone_xefg_output::SwapChain::Wrap : nullptr),
@@ -1136,6 +1138,7 @@ class Window {
             (software_receiver ? application : queue_.Get()), physical_output_,
             true, max_paced_interpolations_, info.bridge_copy_order,
             info.pace_output || software_receiver, nullptr, software_receiver, false, info.device_identity);
+        output_timing_->diagnostic_factory = &ui::layer_view::FinalOutputDx12::Create;
         if (output_timing_->Available()) {
           auto wrap = &standalone_xefg_output::SwapChain::Wrap;
           if (info.managed_dx11_bridge && software_receiver) {

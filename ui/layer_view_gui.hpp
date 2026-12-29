@@ -3,6 +3,7 @@
 
 #include "layer_view_consumed.hpp"
 #include "layer_view_capture_dx.hpp"
+#include "layer_view_final_state.hpp"
 #include "i18n.hpp"
 #include <d3d11_1.h>
 #include <d3d12.h>
@@ -17,8 +18,6 @@ namespace renodx::addons::dlss5::ui::layer_view {
 // The game's ReShade command queue is the last writer of the GUI. Keep each
 // preview's producer lease and its actual SRV through that queue's subsequent
 // finish_present signal, rather than guessing a number of application frames.
-enum class Display : uint8_t { OFF, WAITING, SHOWN, NO_VIEW, NO_FENCE, STALE };
-inline std::atomic<Display> display{Display::OFF};
 inline std::atomic_int details_frame{-1};
 
 struct GuiRead {
@@ -95,8 +94,21 @@ inline bool CreateGuiRead(GuiSurface& surface, std::shared_ptr<const Preview> pr
 
 // A shown preview carries the exact Details published with its immutable GPU lease.
 // The session-wide latest receipt can belong to a different output or context.
+inline HWND FinalWindowForGui(reshade::api::effect_runtime* runtime) {
+  if (!runtime || !runtime->get_device()) return nullptr;
+  const auto api = runtime->get_device()->get_api();
+  if (api != reshade::api::device_api::d3d11 && api != reshade::api::device_api::d3d12) return nullptr;
+  auto* chain = reinterpret_cast<IDXGISwapChain*>(runtime->get_native());
+  Microsoft::WRL::ComPtr<IDXGISwapChain1> chain1;
+  HWND window = nullptr;
+  if (chain && SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain1)))) chain1->GetHwnd(&window);
+  return window;
+}
+
 inline std::optional<Details> CurrentGuiInput(reshade::api::effect_runtime* runtime, const Request& request) {
   if (!runtime || request.mode == Mode::OFF) return {};
+  if (const auto window = FinalWindowForGui(runtime); window && HasFinalWindow(window))
+    return FinalGuiInput(window, request);
   std::lock_guard lock(gui_mutex);
   const auto entry = gui_surfaces.find(runtime);
   if (entry == gui_surfaces.end() || !entry->second.current) return {};
@@ -105,10 +117,12 @@ inline std::optional<Details> CurrentGuiInput(reshade::api::effect_runtime* runt
   return current->details;
 }
 
-inline void DrawGui(reshade::api::effect_runtime* runtime) {
+inline void DrawGui(reshade::api::effect_runtime* runtime, bool menu_visible = false,
+                    ImVec2 menu_pos = {}, ImVec2 menu_size = {}) {
   const auto request = GetRequest();
   if (request.mode == Mode::OFF) {
     SetDx11GuiDevice(runtime, nullptr);
+    final_gui_window.store(nullptr, std::memory_order_release);
     display.store(Display::OFF, std::memory_order_relaxed);
     return;
   }
@@ -122,6 +136,25 @@ inline void DrawGui(reshade::api::effect_runtime* runtime) {
   const auto native = NativeDevice(device);
   SetDx11GuiDevice(runtime, device->get_api() == reshade::api::device_api::d3d11
       ? reinterpret_cast<ID3D11Device*>(native) : nullptr);
+  // An independent final writer already composites after FG. Do not add
+  // diagnostic pixels to the ordinary host GUI/B/UI producer in this case.
+  if (const auto window = FinalWindowForGui(runtime); window) {
+    std::array<float, 4> preserve{};
+    const auto extent = ImGui::GetIO().DisplaySize;
+    if (menu_visible && extent.x > 0.f && extent.y > 0.f) {
+      const auto unit = [](float x) { return std::clamp(x, 0.f, 1.f); };
+      preserve = {unit(menu_pos.x / extent.x), unit(menu_pos.y / extent.y),
+                  unit((menu_pos.x + menu_size.x) / extent.x), unit((menu_pos.y + menu_size.y) / extent.y)};
+    }
+    if (UpdateFinalWindow(window, preserve)) {
+      if (gui_work.load(std::memory_order_acquire)) {
+        std::lock_guard lock(gui_mutex);
+        if (auto entry = gui_surfaces.find(runtime); entry != gui_surfaces.end()) entry->second.current = nullptr;
+      }
+      return;
+    }
+  }
+  final_gui_window.store(nullptr, std::memory_order_release);
   auto preview = ReadPreview(request.consumer, native, queue->get_native());
   if (!preview && device->get_api() == reshade::api::device_api::d3d11) {
     // A D3D12 NR/SR/FG producer can use the native D3D11 GUI.

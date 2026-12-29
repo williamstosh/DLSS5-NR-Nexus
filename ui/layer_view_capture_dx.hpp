@@ -2,6 +2,7 @@
 #pragma once
 #include "layer_view_consumed.hpp"
 #include "layer_view_native.hpp"
+#include "layer_view_final_state.hpp"
 #include "../bridge/shared_dx11_twin.hpp"
 
 #include <d3d11_4.h>
@@ -306,6 +307,10 @@ struct SurfaceDx11 {
   std::array<uint32_t, 2> size{}, history_size{};
   DXGI_FORMAT history_format = DXGI_FORMAT_UNKNOWN;
   bool history_valid = false;
+  ComPtr<ID3D12Device> final_device;
+  ComPtr<ID3D12Resource> shared_twin;
+  HANDLE shared_handle = nullptr;
+  ~SurfaceDx11() { if (shared_handle) CloseHandle(shared_handle); }
 };
 
 class CaptureDx11 {
@@ -338,13 +343,22 @@ class CaptureDx11 {
       };
       surface->details = details; surface->request = request; surface->previous.reset();
       surface->history_valid = false;
-      if (!surface->image || !surface->output || surface->size != size) {
+      const auto final_device = ReadFinalGuiDevice();
+      if (!surface->image || !surface->output || surface->size != size || surface->final_device.Get() != final_device.Get()) {
         surface->output.Reset(); surface->image.Reset();
+        surface->shared_twin.Reset(); surface->final_device.Reset();
+        if (surface->shared_handle) CloseHandle(std::exchange(surface->shared_handle, nullptr));
         const D3D11_TEXTURE2D_DESC desc{.Width = size[0], .Height = size[1], .MipLevels = 1, .ArraySize = 1,
             .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
             .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE};
-        if (FAILED(device->CreateTexture2D(&desc, nullptr, &surface->image))
-            || FAILED(device->CreateUnorderedAccessView(surface->image.Get(), nullptr, &surface->output))) return false;
+        if (final_device) {
+          bridge::CreateSharedDx11Twin(device.Get(), final_device.Get(), size[0], size[1],
+              desc.Format, desc.BindFlags, surface->image.GetAddressOf(), surface->shared_twin.GetAddressOf(),
+              &surface->shared_handle);
+        }
+        surface->final_device = final_device;
+        if (!surface->image && FAILED(device->CreateTexture2D(&desc, nullptr, &surface->image))) return false;
+        if (FAILED(device->CreateUnorderedAccessView(surface->image.Get(), nullptr, &surface->output))) return false;
         surface->size = size;
       }
       const auto view = [&](ID3D11Resource* resource, bool is_depth) {
@@ -411,6 +425,7 @@ class CaptureDx11 {
       if (drawn) {
         PublishPreview(std::make_shared<Preview>(Preview{.details = details, .request = request,
             .width = size[0], .height = size[1], .resource = reinterpret_cast<uintptr_t>(surface->image.Get()),
+            .shared_handle = reinterpret_cast<uintptr_t>(surface->shared_handle),
             .lease = surface, .ready = surface->ready}));
       }
       return drawn;
