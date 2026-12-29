@@ -10,7 +10,7 @@
 
 namespace renodx::addons::dlss5::scene_feed::layer_rule {
 
-enum class Method : uint32_t { NONE, DIRECT, COPY, SAME, REDRAW, APART, PROXY, SCENE };
+enum class Method : uint32_t { NONE, DIRECT, COPY, SAME, REDRAW, APART, PROXY, SCENE, PROGRAM };
 
 // A pass identifies its ordered bindings. The choice is the input ordinal,
 // never a slot handle, COM identity, frame number or live clear value.
@@ -126,11 +126,13 @@ struct Verification {
   bool Select(const Sample& actual, database::Route source, uint64_t sequence) noexcept {
     const auto current = Revision::Current();
     if (revision != current) *this = {.revision = current};
-    if (!database::Ready() || !actual.layout || !actual.format || actual.method == Method::NONE
-        || actual.method > Method::SCENE) {
+    const bool available = actual.layout && actual.format && database::Ready();
+    if (!available || actual.method == Method::NONE || actual.method > Method::SCENE) {
       first = 0;
       sample = {};
-      return false;
+      // A matched program already identified the actual pre-UI image. It
+      // must not promote a separate, pending discovery by association.
+      return available && actual.method == Method::PROGRAM;
     }
     if (actual != sample || route != source) {
       sample = actual;

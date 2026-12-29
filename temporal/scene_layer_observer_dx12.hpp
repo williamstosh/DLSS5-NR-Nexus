@@ -84,6 +84,13 @@ inline std::shared_ptr<Output> Lookup(uint64_t buffer) {
   return it == outputs.end() ? nullptr : it->second.lock();
 }
 
+inline bool Replayable(const D3D12_RESOURCE_DESC& shape) {
+  return shape.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && shape.MipLevels == 1
+      && shape.DepthOrArraySize == 1 && shape.SampleDesc.Count == 1
+      && (shape.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+      && !(shape.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+}
+
 // Learn only offscreen textures feeding a last copy or fullscreen draw.
 inline void Forget(const std::shared_ptr<Output>& image) {
   if (!image) return;
@@ -141,10 +148,7 @@ inline std::shared_ptr<Output> Learn(const Output& target, uint64_t image, bool 
   }
   if (next == pictures.size()) return {};
   const auto shape = reinterpret_cast<ID3D12Resource*>(image)->GetDesc();
-  if (shape.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || shape.MipLevels != 1
-      || shape.DepthOrArraySize != 1 || shape.SampleDesc.Count != 1
-      || !(shape.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-      || (shape.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)) return {};
+  if (!Replayable(shape)) return {};
   auto known = std::make_shared<Output>();
   known->buffer = image;
   known->shape = shape;

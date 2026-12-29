@@ -254,6 +254,7 @@ struct OffscreenLayers {
   JoinedLayers joined;
   bool changed = false;
   bool clean = false;
+  uint64_t program_layout = 0;  // Belongs to the single saved replay texture.
 
   layers::Offscreen* Find(uintptr_t id) {
     for (auto& one : tracked) {
@@ -277,9 +278,11 @@ struct OffscreenLayers {
     }
     joined.ClearFrame();
     clean = false;
+    program_layout = 0;
   }
 
   void InvalidateCopy() {
+    program_layout = 0;
     for (auto& one : tracked) {
       one.saved = false;
     }

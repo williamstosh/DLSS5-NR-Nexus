@@ -94,7 +94,10 @@ struct Output {
         || shape.SampleDesc.Count != 1 || shape.MipLevels != 1 || shape.ArraySize != 1 || !EnsureBefore(context)) return;
     CopyWhole(context, before.Get(), saved.texture.Get());
     offscreen.clean = true;
-    if (database::Ready()) {
+    if (offscreen.program_layout) {
+      rule = {.layout = offscreen.program_layout, .format = static_cast<uint32_t>(shape.Format),
+              .method = rules::Method::PROGRAM};
+    } else if (database::Ready()) {
       rule = {.layout = database::Layout({static_cast<uint32_t>(shape.Format), static_cast<uint32_t>(saved.shape.Format)}),
               .format = static_cast<uint32_t>(shape.Format), .method = rules::Method::COPY};
     }
@@ -113,7 +116,10 @@ struct Output {
     offscreen.clean = replay.Render(context, reinterpret_cast<ID3D11Resource*>(input), buffer, shape,
                                     before, std::span(picture.slots).first(picture.count), draw,
                                     picture.layer ? &picture.layer->clear : nullptr);
-    if (offscreen.clean && picture.binding.layout) {
+    if (offscreen.clean && !picture.layer && offscreen.program_layout) {
+      rule = {.layout = offscreen.program_layout, .format = static_cast<uint32_t>(shape.Format),
+              .method = rules::Method::PROGRAM};
+    } else if (offscreen.clean && picture.binding.layout) {
       rule = {.layout = database::Layout({picture.binding.layout, static_cast<uint32_t>(shape.Format), picture.binding.index,
                                         static_cast<uint32_t>(picture.layer ? picture.layer->clear.view : DXGI_FORMAT_UNKNOWN)}),
               .format = static_cast<uint32_t>(shape.Format),

@@ -83,6 +83,7 @@ struct BoundPixels {
   embedded_fsr2::Recording* state = nullptr;
   uint64_t signature = 0;
   Pictures pictures;
+  ProgramLayers layers_by_slot;
   bool replay = false;
 #if defined(NR_SCENE_LAYER_PROBE_DX12)
   LayerPassProbe* probe = nullptr;
@@ -131,7 +132,17 @@ struct BoundPixels {
     pictures.height = target.shape.Height;
     for (const auto& image : std::span(pass.reads).first(pass.read_count)) {
       if (!image.whole || image.depth_target || reinterpret_cast<uintptr_t>(image.resource) == target.buffer) continue;
-      pictures.Add({reinterpret_cast<uintptr_t>(image.resource), image.width, image.height, image.format});
+      const layers::Read read{reinterpret_cast<uintptr_t>(image.resource), image.width, image.height, image.format};
+      if (target.display && pass.targets.program) {
+        const auto index = static_cast<uint32_t>(&image - pass.reads.data());
+        if (index == pass.targets.hudless) {
+          layers_by_slot.Bind(*pass.targets.program, scene_feed::database::Field::HUDLESS, read);
+        }
+        if (index == pass.targets.ui) {
+          layers_by_slot.Bind(*pass.targets.program, scene_feed::database::Field::UI, read);
+        }
+      }
+      pictures.Add(read);
 #if defined(NR_SCENE_LAYER_PROBE_DX12)
       if (probe && probe->count != pictures.count) {
         if (probe->count < probe->images.size()) {

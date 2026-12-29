@@ -257,6 +257,8 @@ void TestJoinedDisplay11(ID3D11Device* device, ID3D11DeviceContext* context, ID3
   Check(SUCCEEDED(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vertex)), "vertex");
   compile("UI", "ps_5_0");
   Check(SUCCEEDED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &paint)), "paint");
+  feed::TagShader(paint.Get(), code->GetBufferPointer(), code->GetBufferSize(), false);
+  const auto identified = db::program::Identify(db::Api::DX11, false, code->GetBufferPointer(), code->GetBufferSize());
   compile("PS", "ps_5_0");
   Check(SUCCEEDED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &compose)), "compose");
   feed::TagShader(compose.Get(), code->GetBufferPointer(), code->GetBufferSize(), false);
@@ -386,6 +388,40 @@ void TestJoinedDisplay11(ID3D11Device* device, ID3D11DeviceContext* context, ID3
     Check(!present(transparent, true), "DX11 full picture mistaken for UI after learning");
     Check(SUCCEEDED(panel->SetPrivateData(feed::SURFACE_KEY, 0, nullptr)) && !present(transparent),
           "DX11 recycled allocation inherited UI evidence");
+
+    // An exact pre-draw RTV also works for a three-vertex overlay. Removing
+    // the program leaves the normal alpha-sequence heuristic in charge.
+    auto table = std::make_shared<db::program::Index>();
+    auto& stage = table->Add(db::Api::DX11, false, db::program::Hash::FNV32, identified.fnv);
+    stage.layout = 123;
+    stage.Get(db::Field::HUDLESS) = {.state = db::State::CONFIRMED, .slot = 0, .format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                    .method = "shader.rtv", .value = "rtv-before", .count = 1};
+    db::program::Publish(table);
+    context->PSSetShader(paint.Get(), nullptr, 0);
+    context->OMSetRenderTargets(1, screen.GetAddressOf(), nullptr);
+    context->OMSetBlendState(alpha, nullptr, UINT_MAX);
+    context->ClearRenderTargetView(screen.Get(), blue);
+    const auto before = first(display.Get());
+    hud::dx11::ObserveDraw(context, owner.get(), output_id, {.count = 3}, 1);
+    context->Draw(3, 0);
+    clean = watch.Take(context, output_id);
+    Check(clean && first(clean.Get()) == before && first(display.Get()) != before
+          && watch.rule.method == rules::Method::PROGRAM, "DX11 matched pre-draw RTV and original overlay");
+    const auto scene_id = reinterpret_cast<uintptr_t>(scene.Get());
+    owner->offscreen.Finished(scene_id);
+    context->OMSetRenderTargets(1, base.GetAddressOf(), nullptr);
+    context->ClearRenderTargetView(base.Get(), blue);
+    hud::dx11::ObserveDraw(context, owner.get(), scene_id, {.count = 3}, 1);
+    context->Draw(3, 0);
+    owner->Copied(context, scene.Get(), true);
+    context->CopyResource(display.Get(), scene.Get());
+    clean = watch.Take(context, output_id);
+    Check(clean && first(clean.Get()) == before && first(display.Get()) != before
+          && watch.rule.method == rules::Method::PROGRAM, "DX11 confirmed offscreen boundary followed a whole copy");
+    db::program::Publish(nullptr);
+    context->OMSetRenderTargets(1, screen.GetAddressOf(), nullptr);
+    hud::dx11::ObserveDraw(context, owner.get(), output_id, {.count = 3}, 1);
+    Check(!watch.Take(context, output_id), "DX11 retired program captured an unrelated overlay");
   }
   Check(!hud::dx11::Find(panel_id) && !hud::dx11::Find(output_id), "DX11 join ownership survived the output");
   context->ClearState();

@@ -8,11 +8,35 @@
 
 #include "scene_offscreen_layer_dx12.hpp"
 #include "scene_layer_rule.hpp"
+#include "scene_program.hpp"
 #include "scene_shader_metadata_dx12.hpp"
 
 namespace renodx::addons::dlss5::internal::scene_layers {
 namespace layers = ::scene_feed::layers;
 namespace api = reshade::api;
+
+// Slot numbers are resolved by each API's existing descriptor walk. Keep
+// typed views here, before picture selection collapses aliases and sRGB.
+struct ProgramLayers {
+  layers::Read scene{}, panel{};
+  uint64_t layout = 0;
+  bool display = false, transmittance = false;
+
+  void Bind(const scene_feed::database::program::Bindings& program, scene_feed::database::Field role,
+            const layers::Read& image) noexcept {
+    const auto& binding = program.Get(role);
+    if (!binding.Direct() || !image.id) return;
+    if (role == scene_feed::database::Field::HUDLESS) {
+      scene = image;
+      display = binding.value == "srv.display";
+      layout = program.layout;
+    } else if (role == scene_feed::database::Field::UI) {
+      panel = image;
+      transmittance = binding.value == "srv.transmittance";
+      layout = program.layout;
+    }
+  }
+};
 
 // live_d3d12.cpp Blend/FlatBlend, using the accepted ReShade PSO description.
 // A test on an unbound DSV cannot disqualify a screen-space draw.

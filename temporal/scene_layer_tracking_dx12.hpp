@@ -71,33 +71,23 @@ inline D3D12_RESOURCE_DESC PictureShape(D3D12_RESOURCE_DESC shape, DXGI_FORMAT v
   return shape;
 }
 
-inline void Save(api::command_list* list, Recording& recording, Write& write) {
+inline Snapshot Save(api::command_list* list, const Output& target, ID3D12Resource* buffer,
+                     const D3D12_RESOURCE_DESC& shape, D3D12_RESOURCE_STATES state) {
   auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
   renodx::utils::directx::NativeFromReShadeProxy(&commands);
-  if (!commands || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
-  const auto& target = *recording.target;
-  auto* buffer = reinterpret_cast<ID3D12Resource*>(target.buffer);
+  if (!commands || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return {};
   Microsoft::WRL::ComPtr<ID3D12Device> device;
-  if (FAILED(buffer->GetDevice(IID_PPV_ARGS(&device)))) return;
-  const auto shape = PictureShape(target.shape, recording.view);
+  if (FAILED(buffer->GetDevice(IID_PPV_ARGS(&device)))) return {};
   Snapshot copy;
   {
     std::lock_guard lock(pool_mutex);
     // A stream may detach between the draw and acquisition. No new slot
     // may enter the pool after that stream's retirement pass.
-    if (!target.attached.load(std::memory_order_acquire)) return;
+    if (!target.attached.load(std::memory_order_acquire)) return {};
     copy = AcquireFromPool(snapshots, device.Get(), shape, false);
   }
-  if (copy && RecordCopy(*copy, buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, commands,
-                         submission::ObserveRecording(commands))) {
-    write.before = std::move(copy);
-    write.origin = target.display ? Origin::DIRECT : Origin::OFFSCREEN;
-    if (database::Ready()) {
-      write.rule = {.layout = database::Layout({write.rule.layout, static_cast<uint32_t>(shape.Format),
-                                               static_cast<uint32_t>(recording.view), target.display}),
-                    .format = static_cast<uint32_t>(recording.view), .method = rules::Method::DIRECT};
-    }
-  }
+  if (!copy || !RecordCopy(*copy, buffer, state, commands, submission::ObserveRecording(commands))) return {};
+  return copy;
 }
 
 struct LastPass : BoundPixels {
@@ -200,6 +190,48 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
       pass.probe = probe;
 #endif
       if (!recording->depth && pass.Read(list, *recording)) {
+        const auto& known = pass.layers_by_slot;
+        if (known.layout && known.scene.id != known.panel.id) {
+          Snapshot result;
+          if (known.display) {
+            auto* image = reinterpret_cast<ID3D12Resource*>(known.scene.id);
+            const auto shape = PictureShape(image->GetDesc(), known.scene.format);
+            const auto state = pass.State(image);
+            if (SameImage(shape, PictureShape(target.shape, recording->view)) && shape.MipLevels == 1
+                && !(shape.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
+                && state != UINT_MAX && (state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) {
+              result = Save(list, target, image, shape, state);
+            }
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+            if (probe) probe->state_mask = state;
+#endif
+          } else if (known.transmittance) {
+            // Transmittance is one for a transparent panel. The compositor
+            // still owns display encoding, so the raw scene is not its output.
+            const Output panel{.buffer = known.panel.id,
+                               .shape = reinterpret_cast<ID3D12Resource*>(known.panel.id)->GetDesc()};
+            if (Replayable(panel.shape)) {
+              const InterfaceDraws empty{.view = known.panel.format, .clear = {0.f, 0.f, 0.f, 1.f}};
+              result = pass.Redraw(list, *recording, panel, empty, {}, draw);
+            }
+          }
+          if (result) {
+            write.Replace();
+            write.part.Draw(false);
+            write.before = std::move(result);
+            write.origin = (known.display ? Origin::OFFSCREEN : Origin::APART);
+            write.rule = {.layout = known.layout, .format = static_cast<uint32_t>(recording->view),
+                          .method = rules::Method::PROGRAM};
+#if defined(NR_SCENE_LAYER_PROBE_DX12)
+            if (probe) {
+              probe->selected = known.scene.id;
+              probe->joined = known.panel.id;
+              probe->selection = (known.display ? "display-srv" : "transmittance");
+            }
+#endif
+            return;
+          }
+        }
         const auto count = pass.pictures.count;
         rules::Input binding{.format = static_cast<uint32_t>(recording->view)};
         if (database::Ready()) {
@@ -353,7 +385,16 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
       // replacement came from another command list.
       return;
     }
-    Save(list, *recording, write);
+    const auto shape = PictureShape(target.shape, recording->view);
+    write.before = Save(list, target, reinterpret_cast<ID3D12Resource*>(target.buffer), shape,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (!write.before) return;
+    write.origin = (target.display ? Origin::DIRECT : Origin::OFFSCREEN);
+    if (database::Ready()) {
+      write.rule = {.layout = database::Layout({write.rule.layout, static_cast<uint32_t>(shape.Format),
+                                               static_cast<uint32_t>(recording->view), target.display}),
+                    .format = static_cast<uint32_t>(recording->view), .method = rules::Method::DIRECT};
+    }
   });
 }
 

@@ -75,8 +75,8 @@ void TestConvertedLayers12(d3d12_test::Gpu& gpu, D3D12_GRAPHICS_PIPELINE_STATE_D
   constexpr char shader[] = R"(
     Texture2D<float4> input : register(t0);
     float4 PS(float4 position : SV_Position) : SV_Target {
-      const float3 p = input.Load(int3(position.xy, 0)).rgb;
-      return float4(p.r, p.g, max(p.r, p.b), 1);
+      const float4 p = input.Load(int3(position.xy, 0));
+      return float4(p.r, p.g, max(p.r, p.b), p.a);
     }
     float4 UI() : SV_Target { return float4(0, 1, 0, 1); })";
   const auto pipeline = [&](const char* entry, DXGI_FORMAT format) {
@@ -111,7 +111,33 @@ void TestConvertedLayers12(d3d12_test::Gpu& gpu, D3D12_GRAPHICS_PIPELINE_STATE_D
   auto candidate = gpu.CreateTextureTransfer(display.Get());
   // Discover the two inputs, then exercise an overlay, its disappearance
   // and the same overlay without a known source state for replay.
-  for (int frame = 0; frame < 5; ++frame) {
+  observer::Shader shader_info{};
+  UINT bytes = sizeof(shader_info);
+  Check(SUCCEEDED(convert->GetPrivateData(observer::PIXEL_SHADER, &bytes, &shader_info))
+            && shader_info.program.digest, "PSO retained the shader digest");
+  for (int frame = 0; frame < 11; ++frame) {
+    const bool display_copy = frame == 5 || frame == 8;
+    const bool transmittance = frame == 7;
+    if (frame == 8 || frame == 10) {
+      auto metadata = shader_info;
+      if (frame == 8) {
+        metadata.reflected = false;
+        metadata.count = 0;
+      }
+      Check(SUCCEEDED(convert->SetPrivateData(observer::PIXEL_SHADER, bytes, &metadata)), "stripped shader metadata");
+    }
+    if (frame >= 5 && frame <= 9) {
+      const bool panel_rule = transmittance || frame == 9;
+      auto table = std::make_shared<db::program::Index>();
+      auto& stage = table->Add(db::Api::DX12, false, db::program::Hash::DIGEST64, shader_info.program.digest);
+      stage.layout = 912;
+      stage.Get(panel_rule ? db::Field::UI : db::Field::HUDLESS) =
+          {.state = db::State::CONFIRMED, .slot = 0, .format = frame == 6 ? 87u : static_cast<uint32_t>(packed),
+           .method = "shader.srv", .value = panel_rule ? "srv.transmittance" : "srv.display", .count = 1};
+      db::program::Publish(table);
+    } else if (frame == 10) {
+      db::program::Publish(nullptr);
+    }
     const bool overlay = frame == 2 || frame == 4;
     const bool known_state = frame != 4;
     record = {};
@@ -152,17 +178,33 @@ void TestConvertedLayers12(d3d12_test::Gpu& gpu, D3D12_GRAPHICS_PIPELINE_STATE_D
     draw(observer::Lookup(id(middle)), rtv.output, convert, 0);
     if (input) record.writes[input].Lose();  // The upstream texture is reused after conversion.
     gpu.Transition(middle.Get(), target, pixel);
+    if (frame >= 5) {
+      operations.push_back({.kind = bindings::Operation::TRANSITION, .resource = middle.Get(), .state = pixel});
+    }
     draw(screen, rtv.drawn, convert, 1);
     observer::Merge(record, reinterpret_cast<uintptr_t>(gpu.queue.Get()));
     bool quiet = false;
     const auto image = stream.Take(id(display), quiet);
-    Check(bool(stream.rule.layout) == bool(image) && (!image || (stream.rule.picture.layout
-        && stream.rule.method == rules::Method::SAME && stream.rule.format == static_cast<uint32_t>(packed))),
-        "Bridge carries a binding only for the actual converted image");
-    Check(quiet == !overlay && bool(image) == (overlay && known_state) && redraws == unsigned(bool(image)),
-          "offscreen conversion replays only a locally saved overlay");
+    if (display_copy || transmittance) {
+      rules::Verification verify;
+      const auto lookups = catalog.lookups;
+      Check(image && !quiet && stream.rule.method == rules::Method::PROGRAM && redraws == unsigned(transmittance)
+            && verify.Select(stream.rule, db::Route::BRIDGE, 1) && lookups == catalog.lookups,
+            "confirmed layer should not enter discovery or need another comparison");
+      Check(stream.origin == (display_copy ? hud::Origin::OFFSCREEN : hud::Origin::APART),
+            "display-space copy or transmittance replay");
+    } else {
+      Check(bool(stream.rule.layout) == bool(image) && (!image || (stream.rule.picture.layout
+          && stream.rule.method == rules::Method::SAME && stream.rule.format == static_cast<uint32_t>(packed))),
+          "Bridge carries a binding only for the actual converted image");
+      Check(quiet == !overlay && bool(image) == (overlay && known_state) && redraws == unsigned(bool(image)),
+            "offscreen conversion replays only a locally saved overlay");
+      if (image) {
+        Check(stream.origin == hud::Origin::REDRAW, "display-space candidate");
+      }
+    }
     if (image) {
-      Check(stream.origin == hud::Origin::REDRAW && image->image->GetDesc().Format == packed, "display-space candidate");
+      Check(image->image->GetDesc().Format == packed, "display-space format");
       gpu.Transition(image->image.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, from);
       gpu.RecordTextureReadback(image->image.Get(), candidate);
       gpu.Transition(image->image.Get(), from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -183,8 +225,9 @@ void TestConvertedLayers12(d3d12_test::Gpu& gpu, D3D12_GRAPHICS_PIPELINE_STATE_D
       const bool covered = overlay && i % 8 < 4;
       const uint32_t rgb_pixel = covered ? (15u << 17) : (15u << 6);
       const uint32_t screen_pixel = covered ? 0xc00ffc00u : magenta;
+      const uint32_t clean_pixel = (transmittance ? 0xc0000000u : magenta);
       Check(!std::memcmp(&rgb_pixel, raw.data() + i * 4, 4) && !std::memcmp(&screen_pixel, game.data() + i * 4, 4)
-                && (!image || !std::memcmp(&magenta, result.data() + i * 4, 4)),
+                && (!image || !std::memcmp(&clean_pixel, result.data() + i * 4, 4)),
             "conversion pixels or application bindings changed");
     }
   }

@@ -186,24 +186,42 @@ inline void Draw(api::command_list* list, const auto& record) {
   Publish(output);
 }
 
-inline Picture ReadPicture(ID3D11DeviceContext* context, const Output& output, JoinedLayers* joined = nullptr
+struct DrawShader {
+  scene_feed::dx11::Shader shader{};
+  uintptr_t id = 0;
+
+  void Inspect(ID3D11DeviceContext* context) {
+    ComPtr<ID3D11PixelShader> pixel;
+    context->PSGetShader(&pixel, nullptr, nullptr);
+    id = reinterpret_cast<uintptr_t>(pixel.Get());
+    UINT bytes = sizeof(shader);
+    if (!pixel || FAILED(pixel->GetPrivateData(scene_feed::dx11::internal::SHADER_KEY, &bytes, &shader))
+        || bytes != sizeof(shader)) {
+      shader = {};
+    }
+  }
+};
+
+inline Picture ReadPicture(ID3D11DeviceContext* context, const Output& output, JoinedLayers* joined = nullptr,
+                           const DrawShader* observed = nullptr
 #if defined(NR_NEXUS_DEV_CONTROL)
                            , PictureProbe* probe = nullptr
 #endif
 ) {
-  ComPtr<ID3D11PixelShader> pixel;
-  context->PSGetShader(&pixel, nullptr, nullptr);
-  scene_feed::dx11::Shader shader{};
-  UINT bytes = sizeof(shader);
-  const bool known = pixel && SUCCEEDED(pixel->GetPrivateData(scene_feed::dx11::internal::SHADER_KEY, &bytes, &shader))
-      && bytes == sizeof(shader) && shader.reflected;
+  DrawShader pixel;
+  if (!observed) {
+    pixel.Inspect(context);
+    observed = &pixel;
+  }
+  const auto& shader = observed->shader;
+  const bool known = shader.reflected;
   if (joined) {
     joined->shader = shader.crc32;
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (probe) {
     probe->inspected = true;
-    probe->pixel = reinterpret_cast<uintptr_t>(pixel.Get());
+    probe->pixel = observed->id;
     probe->crc = shader.crc32;
     probe->reflected = known;
     return PictureRead(context, output.shape.Width, output.shape.Height, known ? &shader.textures : nullptr, joined, probe);
@@ -215,13 +233,59 @@ inline Picture ReadPicture(ID3D11DeviceContext* context, const Output& output, J
 inline void ObserveDraw(ID3D11DeviceContext* context, Output* output, uint64_t target,
                         const scene_feed::dx11::Draw& draw, UINT instances) {
   if (!draw.count || !instances) return;
+  DrawShader pixel;
+  const bool inspect = database::program::BeforeHudDX11();
+  if (inspect) {
+    pixel.Inspect(context);
+    if (const auto program = database::program::Read(pixel.shader.program)) {
+      const auto& before = program->Get(database::Field::HUDLESS);
+      if (before.Direct() && before.method == "shader.rtv" && before.value == "rtv-before" && !before.slot) {
+        // The shader identifies a composition boundary even if its source
+        // is multisampled or its triangle is not a conventional UI quad.
+        ComPtr<ID3D11RenderTargetView> view;
+        ComPtr<ID3D11Resource> resource;
+        context->OMGetRenderTargets(1, &view, nullptr);
+        D3D11_RENDER_TARGET_VIEW_DESC desc{};
+        if (view) {
+          view->GetDesc(&desc);
+          view->GetResource(&resource);
+        }
+        if (resource && reinterpret_cast<uintptr_t>(resource.Get()) == target && before.Fits(desc.Format)
+            && desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D && !desc.Texture2D.MipSlice) {
+          if (target == output->buffer) {
+            if (output->rule.method == rules::Method::PROGRAM && output->overlay.Complete(static_cast<uintptr_t>(target))) return;
+            if (output->EnsureBefore(context)) {
+              output->Replaced();
+              CopyWhole(context, output->before.Get(), resource.Get());
+              output->overlay.Scene(static_cast<uintptr_t>(target));
+              output->overlay.draws = 1;
+              output->overlay.saved = true;
+              output->rule = {.layout = program->layout, .format = static_cast<uint32_t>(desc.Format),
+                              .method = rules::Method::PROGRAM};
+              return;
+            }
+          } else if (auto* image = output->offscreen.Find(static_cast<uintptr_t>(target)); image && !output->redirected) {
+            if (output->offscreen.program_layout && image->Kept()) return;
+            if (output->replay.Save(context, resource.Get())) {
+              output->offscreen.InvalidateCopy();
+              image->Draw(true);
+              image->Draw(false);
+              image->saved = true;
+              output->offscreen.program_layout = program->layout;
+              return;
+            }
+          }
+        }
+      }
+    }
+  }
   if (target == output->buffer) {
     Observe(context, output, draw.count, instances, [&] {
 #if defined(NR_NEXUS_DEV_CONTROL)
       auto& observed = output->observation;
       auto* pass = observed.enabled && observed.opaque && observed.opaque <= observed.passes.size()
           ? &observed.passes[observed.opaque - 1] : nullptr;
-      const auto picture = ReadPicture(context, *output, &output->offscreen.joined, pass);
+      const auto picture = ReadPicture(context, *output, &output->offscreen.joined, inspect ? &pixel : nullptr, pass);
       if (pass) {
         pass->source = picture.source;
         pass->layer = picture.layer ? picture.layer->id : 0;
@@ -233,7 +297,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, Output* output, uint64_t t
         }
       }
 #else
-      const auto picture = ReadPicture(context, *output, &output->offscreen.joined);
+      const auto picture = ReadPicture(context, *output, &output->offscreen.joined, inspect ? &pixel : nullptr);
 #endif
       output->LastDraw(context, picture, [&] {
         if (draw.indexed) {
@@ -296,7 +360,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, Output* output, uint64_t t
   }
   bool scene = false;
   if (whole) {
-    const auto picture = ReadPicture(context, *output);
+    const auto picture = ReadPicture(context, *output, nullptr, inspect ? &pixel : nullptr);
     if (picture.several) {
       one->Clear();
       one->drawn = true;

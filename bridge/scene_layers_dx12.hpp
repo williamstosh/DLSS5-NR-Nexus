@@ -104,8 +104,7 @@ inline bool RecordCopy(Copy& copy, ID3D12Resource* buffer, D3D12_RESOURCE_STATES
 
 using scene_feed::shader_dx12::Shader;
 
-inline const GUID PIXEL_SHADER = ModuleScopedGuid(
-    {0xd390620f, 0x984d, 0x45ae, {0xa6, 0xc3, 0x6f, 0x0f, 0xde, 0x8b, 0x97, 0xa8}});
+using embedded12::PIXEL_SHADER;
 
 // Only PSO creation supplies the bytecode. Store compact declarations on
 // eligible compositors so late Carrier demand does not depend on recompilation.
@@ -115,10 +114,11 @@ inline void PipelineCreated(api::device* device, api::pipeline_layout, uint32_t 
   using Kind = api::pipeline_subobject_type;
   const api::blend_desc* blend = nullptr;
   const api::shader_desc* ps = nullptr;
-  bool tests = false, triangle = false;
+  bool tests = false, triangle = false, eligible = true, vertex = false;
   for (const auto& part : std::span(parts, count)) {
     if (!part.data || !part.count) continue;
     switch (part.type) {
+      case Kind::vertex_shader: vertex = true; break;
       case Kind::pixel_shader: ps = static_cast<const api::shader_desc*>(part.data); break;
       case Kind::blend_state: blend = static_cast<const api::blend_desc*>(part.data); break;
       case Kind::depth_stencil_state: {
@@ -131,27 +131,30 @@ inline void PipelineCreated(api::device* device, api::pipeline_layout, uint32_t 
         triangle = topology == api::primitive_topology::triangle_list || topology == api::primitive_topology::triangle_strip;
         break;
       }
-      case Kind::render_target_formats: if (part.count != 1) return; break;
-      case Kind::sample_count: if (*static_cast<const uint32_t*>(part.data) != 1) return; break;
-      case Kind::sample_mask: if (!(*static_cast<const uint32_t*>(part.data) & 1)) return; break;
+      case Kind::render_target_formats: eligible &= part.count == 1; break;
+      case Kind::sample_count: eligible &= *static_cast<const uint32_t*>(part.data) == 1; break;
+      case Kind::sample_mask: eligible &= (*static_cast<const uint32_t*>(part.data) & 1) != 0; break;
       case Kind::geometry_shader:
       case Kind::domain_shader:
       case Kind::hull_shader:
       case Kind::mesh_shader:
       case Kind::amplification_shader:
-        if (static_cast<const api::shader_desc*>(part.data)->code_size) return;
+        if (static_cast<const api::shader_desc*>(part.data)->code_size) eligible = false;
         break;
       default: break;
     }
   }
-  if (!blend || !triangle) return;
+  if (!ps && !vertex) return;
   auto* pso = reinterpret_cast<ID3D12PipelineState*>(static_cast<uintptr_t>(pipeline.handle));
-  const auto tag = Classify(*blend, tests);
-  if (tag.flat == layers::Draw::Unknown) return;
-  pso->SetPrivateData(PIPELINE_TAG, sizeof(tag), &tag);
-  if (tag.flat != layers::Draw::Opaque || !ps || !ps->code || !ps->code_size) return;
-  const auto pixel = scene_feed::shader_dx12::Read(*ps, {parts, count});
-  if (!pixel.reflected) return;
+  const auto tag = eligible && blend && triangle ? Classify(*blend, tests) : Pipeline{};
+  if (tag.flat != layers::Draw::Unknown) pso->SetPrivateData(PIPELINE_TAG, sizeof(tag), &tag);
+  // The compositor has stricter blend and target requirements than a
+  // graphics shader supplying a scene SRV or a camera on a depth draw.
+  const bool compositor = tag.flat == layers::Draw::Opaque && ps && ps->code && ps->code_size;
+  if (!compositor && !scene_feed::Enabled()) return;
+  const auto pixel = scene_feed::shader_dx12::Read(ps ? *ps : api::shader_desc{}, {parts, count});
+  if ((!compositor || !pixel.reflected) && !scene_feed::database::program::MayMatch(pixel.program)
+      && !scene_feed::database::program::MayMatch(pixel.vertex_program)) return;
   const auto size = offsetof(Shader, ranges) + pixel.count * sizeof(bind::ShaderRegisters);
   pso->SetPrivateData(PIXEL_SHADER, static_cast<UINT>(size), &pixel);
 }
@@ -176,6 +179,7 @@ struct BoundPixels {
   static constexpr auto ROUTE = scene_feed::database::Route::BRIDGE;
   uint64_t signature = 0;
   Pictures pictures;
+  ProgramLayers layers_by_slot;
   bool replay = false;
   List* native_list = nullptr;
 
@@ -186,6 +190,19 @@ struct BoundPixels {
     UINT bytes = sizeof(shader);
     if (FAILED(pso->GetPrivateData(PIXEL_SHADER, &bytes, &shader))) return false;
     signature = shader.fingerprint;
+    const auto program = scene_feed::database::program::Read(shader.program);
+    std::span<const bind::ShaderRegisters> reads = std::span(shader.ranges).first(shader.count);
+    bind::ShaderRegisters display;
+    if (!shader.reflected) {
+      // A known display input can be copied without executing the shader.
+      // Missing write declarations still preclude any redraw.
+      if (!recording.target->display || !program) return false;
+      const auto& before = program->Get(scene_feed::database::Field::HUDLESS);
+      if (!before.Direct() || before.method != "shader.srv" || before.value != "srv.display"
+          || before.slot == UINT32_MAX) return false;
+      display = {.kind = bind::Register::eRead, .lower = before.slot, .upper = before.slot};
+      reads = {&display, 1};
+    }
     const std::lock_guard lock(embedded12::mutex);
     auto host = embedded12::devices.find(list->get_device());
     if (host == embedded12::devices.end()) return false;
@@ -193,7 +210,7 @@ struct BoundPixels {
     const auto layout = device.layouts.find(recording.layout.handle);
     if (layout == device.layouts.end()) return false;
     native_list = embedded12::Native(list);
-    replay = !shader.graphics_writes;
+    replay = shader.reflected && !shader.graphics_writes;
     const auto& target = *recording.target;
     pictures.width = static_cast<uint32_t>(target.shape.Width);
     pictures.height = target.shape.Height;
@@ -205,7 +222,7 @@ struct BoundPixels {
       for (const auto& range : layout->second[i]) {
         if (range.type != api::descriptor_type::texture_shader_resource_view
             || (range.visibility & api::shader_stage::pixel) == api::shader_stage{}) continue;
-        for (const auto& read : std::span(shader.ranges).first(shader.count)) {
+        for (const auto& read : reads) {
           if (read.kind != bind::Register::eRead || read.space != range.dx_register_space) continue;
           const uint64_t first = (std::max)(range.dx_register_index, read.lower);
           const uint64_t end = (std::min)({uint64_t{range.dx_register_index} + range.count,
@@ -223,8 +240,17 @@ struct BoundPixels {
             const auto& desc = *resource->second.description;
             if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
                 || desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) continue;
-            pictures.Add({image, static_cast<uint32_t>(desc.Width), desc.Height,
-                          view.format == api::format::unknown ? desc.Format : static_cast<DXGI_FORMAT>(view.format)});
+            const layers::Read input{image, static_cast<uint32_t>(desc.Width), desc.Height,
+                                     view.format == api::format::unknown ? desc.Format : static_cast<DXGI_FORMAT>(view.format)};
+            if (target.display && program && !read.space) {
+              using scene_feed::database::Field;
+              for (const auto role : {Field::HUDLESS, Field::UI}) {
+                if (program->Get(role).Srv(static_cast<uint32_t>(reg), input.format)) {
+                  layers_by_slot.Bind(*program, role, input);
+                }
+              }
+            }
+            if (shader.reflected) pictures.Add(input);
           }
         }
       }
