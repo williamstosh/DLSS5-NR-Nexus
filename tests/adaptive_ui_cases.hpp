@@ -214,6 +214,14 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
   void save_screenshot(const char *postfix = nullptr) override { throw std::logic_error("unsupported output fixture operation"); }
 };
 
+// The headless effects fixtures have no ImGui function table. Give the
+// menu its own output so the full overlay callback runs the color handoff
+// without polling the desktop controller or drawing on the test output.
+struct OfflineMenuRuntime final : OutputRuntimeFixture {
+  OfflineMenuRuntime() : OutputRuntimeFixture(false) { fixture_runtime::monitor_runtime = this; }
+  ~OfflineMenuRuntime() { fixture_runtime::monitor_runtime = saved_owner; }
+};
+
 #endif
 
 #if !defined(NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY)

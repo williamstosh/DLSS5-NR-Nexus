@@ -1734,6 +1734,7 @@ int main(int argc, char** argv) {
         }
         Check(native::bridge_timeouts.load() == timeouts_before, "all short gates released before the watchdog");
         {
+          OfflineMenuRuntime menu;
           struct Runtime final : OutputRuntimeFixture {
             explicit Runtime(host::Swapchain* owner) : OutputRuntimeFixture(false), owner(owner) {}
             uint64_t get_native() const override { return owner->get_native(); }

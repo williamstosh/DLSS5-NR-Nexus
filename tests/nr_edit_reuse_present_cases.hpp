@@ -866,6 +866,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
 
     event();  // Register the real swapchain inventory before the game's first producer.
     {
+      OfflineMenuRuntime menu;
       PresentFxRuntime host(&output);
       const auto key = reinterpret_cast<uintptr_t>(&output);
       addon::output_framerate::RegisterPresentOutput(key,
@@ -2367,6 +2368,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
         // sample therefore identifies exactly which effect saw NR, including the final reader.
         constexpr auto target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
         constexpr std::array<Pixel, 3> inputs{GAME_PIXEL, OVERWRITE_PIXEL, Pixel{0x3800, 0x3900, 0x3400, 0x3600}};
+        OfflineMenuRuntime menu;
         PresentFxRuntime host(&output);
         Check(native::present_fx::tail_registered.load(), "device initialization registers the late Present callback");
         for (const int position : {-1, 0, 1, 2}) {
