@@ -309,6 +309,8 @@ Xonotic 和早期 API 的桥接测试指定 `-CaptureSeconds` 后也会自动调
 
 同一窗口的 `reflex.scene_layers` 分别统计导入候选的探测原因、发布的快照和实际 SDK 图层。按后端、格式和色彩空间查看 `deliveries`，其中 `layer` 表示带图层，`linked` 表示同代次、源帧及纹理地址能关联到该快照或同一颜色版本的 NR/SR 编辑结果，`sdk_success` 表示 XeSS-FG 接受标签或 FSR 成功调度。缺少关联时保留 SDK 实际结果。物理显示另查 PresentMon。
 
+`deliveries[].frames[]` 按代次、输入图层有效位 `input_hudless` 和来源状态 `guide` 压缩有效帧序号，`sequence_ranges` 为闭区间。仅按同代次、同序号、同颜色版本的 XeSS-FG 源事件记录 NR 编辑、颜色变更及各阶段图层是否存在。来源未匹配或冲突时 `guide` 为 `null`，缺失字段也保留为 `null`。
+
 **Carrier 插帧回执。** 同一 DEV `-Reflex` 采集在 `reflex.json` 的 `streamline_receipts`（分段时在 `segments[]` 内）使用上述时间窗。`available` 和 `events` 对应宿主事件，`confirmed` 仅计 `Result=0` 且 `Confirmed=1`。`states[]` 按实际标签、原生推理、重置、SDK 报告及录制结果分组，`unconfirmed[]` 保留宿主 `Epoch/Sequence/Token`，可按令牌核对 `groups` 的实际显示时相。两次显示仍可能包含重复的基础图。`guide_samples` 和组内 `guides[]` 仅统计 `Tagged=1` 且 `ColorOnly=0` 的有效观测，标签成功与插帧确认分别统计。`GuideJitterX4096/Y4096` 除以 4096 得到像素偏移，`GuideMotionJittered` 表示运动是否带抖动，`GuideClipToPrevious=1` 时 `GuideClip8Q` 除以 4096 为实际相对矩阵的第 8 号元素（从 0 计）。缺失或不适用的量为 `null`，旧事件可能没有 `guides`。该摘要不影响原采集判定。
 
 | 角色 | 必须核验的证据 |

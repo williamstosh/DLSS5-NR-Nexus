@@ -1123,6 +1123,30 @@ class CaptureTests(unittest.TestCase):
                                for r in layers["deliveries"]],
                               [("xefg", True, True, 1), ("xefg", False, True, 1),
                                ("fsr", True, True, 1), ("fsr", False, False, 1)])
+        groups = {(r["backend"], r["linked"]): r["frames"][0] for r in layers["deliveries"]}
+        self.assertEqual(groups["xefg", True]["guide"],
+                         dict(nr_edited=None, layer_color_changed=None, scene_hudless=True,
+                              scene_edited_hudless=None, sr_hudless=None, sr_edited_hudless=True))
+        self.assertIsNone(groups["xefg", False]["guide"])
+        self.assertIsNone(groups["fsr", True]["guide"])
+        self.assertEqual(groups["fsr", False]["epoch"], 3)
+
+    def test_scene_layer_ranges_separate_missing_and_empty_guides(self):
+        records = []
+        for seq in (10, 11, 11, 13):
+            identity = dict(Epoch="2", Sequence=str(seq), ColorVersion=str(seq + 7))
+            records.append(("StandaloneXeFGGuideSource", dict(identity, NrEdited="TRUE", LayerColorChanged="0",
+                            SceneHudless="0x10", SceneEditedHudless="16", SrHudless="0", SrEditedHudless="bad")))
+            records.append(("StandaloneXeFGGuideAccepted", dict(identity, InputHudless="0", TaggedHudless="0")))
+        records.extend([("StandaloneXeFGGuideAccepted", dict(identity, Epoch="3", TaggedHudless="0")),
+                        ("StandaloneXeFGGuideAccepted", dict(identity, Sequence="bad", TaggedHudless="0"))])
+        row, = capture.scene_layers(records)["deliveries"]
+        self.assertEqual(row["events"], 6)
+        self.assertEqual(row["frames"], [
+            dict(epoch=2, input_hudless=False, events=4, unique_frames=3, sequence_ranges=[[10, 11], [13, 13]],
+                 guide=dict(nr_edited=True, layer_color_changed=False, scene_hudless=True, scene_edited_hudless=True,
+                            sr_hudless=False, sr_edited_hudless=None)),
+            dict(epoch=3, input_hudless=None, events=1, unique_frames=1, sequence_ranges=[[13, 13]], guide=None)])
 
     def test_scene_consumers_keep_inputs_separate(self):
         def event(qpc, sequence, pid=123, **changes):

@@ -1339,6 +1339,16 @@ def software_probe_timings(result, events, source, roles):
                              for name in names})
 
 
+def sequence_summary(counts):
+    ranges = []
+    for sequence in sorted(counts):
+        if ranges and sequence == ranges[-1][1] + 1:
+            ranges[-1][1] = sequence
+        else:
+            ranges.append([sequence, sequence])
+    return dict(events=sum(counts.values()), unique_frames=len(counts), sequence_ranges=ranges)
+
+
 def scene_consumers(records):
     """Count committed reads and distinct base frames in each consumer's own sequence domain."""
     groups = defaultdict(lambda: defaultdict(Counter))
@@ -1364,14 +1374,7 @@ def scene_consumers(records):
         seen = set()
         for (motion, depth), counts in sorted(sources.items()):
             seen.update(counts)
-            ranges = []
-            for sequence in sorted(counts):
-                if ranges and sequence == ranges[-1][1] + 1:
-                    ranges[-1][1] = sequence
-                else:
-                    ranges.append([sequence, sequence])
-            pairs.append(dict(motion=motion, depth=depth, events=sum(counts.values()), unique_frames=len(counts),
-                              sequence_ranges=ranges))
+            pairs.append(dict(motion=motion, depth=depth, **sequence_summary(counts)))
         readers.append(dict(output=output, device=device, view=view, generation=generation, epoch=epoch,
                             consumer=consumer, events=sum(p["events"] for p in pairs), unique_frames=len(seen),
                             sources=pairs))
@@ -1386,21 +1389,36 @@ def scene_layers(records):
         except ValueError:
             return None
 
+    def present(value):
+        return bool(value) if value == 0 or positive(value) else None
+
     handoffs, selected = set(), set()
+    guides = {}
+    frames = defaultdict(lambda: defaultdict(Counter))
+    flags = {"true": True, "false": False, "1": True, "0": False}
+    names = ("nr_edited", "layer_color_changed", "scene_hudless", "scene_edited_hudless",
+             "sr_hudless", "sr_edited_hudless")
     reasons, deliveries = Counter(), Counter()
     for task, fields in records:
         identity = number(fields, "Epoch"), number(fields, "Sequence")
+        version = number(fields, "ColorVersion")
         if task == "SceneLayerStagedProbe":
             reasons[fields.get("Reason") or "unknown"] += 1
             image = number(fields, "Handoff")
             if image and None not in identity:
                 handoffs.add((*identity, image))
         elif task == "StandaloneXeFGGuideSource":
-            version = number(fields, "ColorVersion")
-            if version is not None and (*identity, number(fields, "SceneHudless")) in handoffs:
-                for field in ("SceneHudless", "SceneEditedHudless", "SrHudless", "SrEditedHudless"):
-                    if image := number(fields, field):
-                        selected.add((*identity, version, image))
+            if version is None:
+                continue
+            images = tuple(number(fields, field) for field in
+                           ("SceneHudless", "SceneEditedHudless", "SrHudless", "SrEditedHudless"))
+            guide = (flags.get(str(fields.get("NrEdited")).lower()),
+                     flags.get(str(fields.get("LayerColorChanged")).lower()), *map(present, images))
+            edit = (*identity, version)
+            if guides.setdefault(edit, guide) != guide:
+                guides[edit] = None
+            if (*identity, images[0]) in handoffs:
+                selected.update((*edit, image) for image in images if image)
         else:
             fsr = task == "StandaloneFsrGenerate"
             source = number(fields, "SourceHudless" if fsr else "InputHudless")
@@ -1409,14 +1427,24 @@ def scene_layers(records):
             # A direct address or the same color edit links a particular
             # handoff. A converted SDK tag alone cannot establish its source.
             linked = bool(layer and source and ((*identity, source) in handoffs or
-                          (*identity, number(fields, "ColorVersion"), source) in selected))
+                          (*identity, version, source) in selected))
             key = ("fsr" if fsr else "xefg", number(fields, "BaseFormat"), number(fields, "HudlessFormat"),
                    number(fields, "ColorSpace" if fsr else "OutputColorSpace"), bool(layer), linked, success)
             deliveries[key] += 1
+            epoch, sequence = identity
+            if positive(epoch) and positive(sequence):
+                guide = None if fsr else guides.get((*identity, version))
+                frames[key][epoch, present(source), guide][sequence] += 1
+
+    def delivery(key, events):
+        backend, base, h, space, tagged, linked, ok = key
+        groups = [dict(epoch=epoch, input_hudless=source, guide=dict(zip(names, guide)) if guide else None,
+                       **sequence_summary(counts)) for (epoch, source, guide), counts in frames[key].items()]
+        return dict(backend=backend, base_format=base, layer_format=h, color_space=space,
+                    layer=tagged, linked=linked, sdk_success=ok, events=events, frames=groups)
+
     return dict(probes=sum(reasons.values()), reasons=dict(reasons), handoffs=len(handoffs),
-                deliveries=[dict(backend=b, base_format=base, layer_format=h, color_space=space,
-                                 layer=present, linked=linked, sdk_success=ok, events=n)
-                            for (b, base, h, space, present, linked, ok), n in deliveries.items()])
+                deliveries=[delivery(key, n) for key, n in deliveries.items()])
 
 
 def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
