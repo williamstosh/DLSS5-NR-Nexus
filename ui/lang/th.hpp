@@ -12,8 +12,14 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTh[] = {
-    {"Help improve Nexus and the community", "ช่วยปรับปรุง Nexus และชุมชน"},
-    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "แชร์ข้อมูลความเข้ากันได้ของเกมและกฎฉากตามต้องการเพื่อช่วยปรับปรุง Nexus ตรวจสอบรายงานก่อนบันทึกหรือเปิดฉบับร่าง"},
+    {"You can make Nexus smarter, too!", "คุณก็ทำให้ Nexus ฉลาดขึ้นได้!"},
+    {"The games you play can become a shortcut for the next player.", "เกมที่คุณเล่นสามารถเป็นทางลัดให้ผู้เล่นคนต่อไปได้"},
+    {"Nexus is building a game knowledge base with the community. Every time you play, you can contribute.", "Nexus กำลังสร้างฐานความรู้เกี่ยวกับเกมร่วมกับชุมชน การเล่นทุกครั้งของคุณมีส่วนช่วยได้"},
+    {"Game compatibility reports: help other players understand which features and settings work, and help Nexus identify and improve compatibility problems.", "รายงานความเข้ากันได้ของเกม: ช่วยให้ผู้เล่นคนอื่นรู้ว่าฟีเจอร์และการตั้งค่าใดใช้งานได้ และช่วย Nexus ค้นหาและแก้ปัญหาความเข้ากันได้"},
+    {"Scene Feed results: help Nexus retrieve game rendering data faster and more accurately, improve NR, SR and FG quality and stability, and reduce repeated learning overhead.", "ผลลัพธ์ Scene Feed: ช่วยให้ Nexus รับข้อมูลการเรนเดอร์ของเกมเร็วและแม่นยำขึ้น ปรับปรุงคุณภาพและความเสถียรของ NR, SR, FG และลดภาระการเรียนรู้ซ้ำ"},
+    {"You are more than a Nexus player: you help build it.", "คุณไม่ใช่แค่ผู้เล่น Nexus แต่ยังช่วยร่วมสร้างมันด้วย"},
+    {"Contribute my game results", "แบ่งปันผลลัพธ์จากเกมของฉัน"},
+    {"You can preview exactly what is shared and decide whether to submit.", "คุณสามารถดูตัวอย่างเนื้อหาที่จะแชร์และตัดสินใจเองว่าจะส่งหรือไม่"},
     {"Submit compatibility report", "ส่งรายงานความเข้ากันได้"},
     {"Scene Feed rules", "กฎของ Scene Feed"},
     {"Native path", "เส้นทางเนทีฟ"},

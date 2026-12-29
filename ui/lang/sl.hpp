@@ -12,8 +12,14 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kSl[] = {
-    {"Help improve Nexus and the community", "Pomagajte izboljšati Nexus in skupnost"},
-    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "Delite združljivost igre in neobvezna pravila prizorov za izboljšanje Nexusa. Preglejte poročilo, preden ga shranite ali odprete osnutek."},
+    {"You can make Nexus smarter, too!", "Tudi vi lahko naredite Nexus pametnejši!"},
+    {"The games you play can become a shortcut for the next player.", "Igre, ki jih igrate, lahko pomagajo naslednjemu igralcu."},
+    {"Nexus is building a game knowledge base with the community. Every time you play, you can contribute.", "Nexus s skupnostjo gradi zbirko znanja o igrah. Vsaka igralna seja lahko prispeva."},
+    {"Game compatibility reports: help other players understand which features and settings work, and help Nexus identify and improve compatibility problems.", "Poročila o združljivosti: pomagajte drugim igralcem ugotoviti, katere funkcije in nastavitve delujejo, Nexusu pa odkriti in odpraviti težave z združljivostjo."},
+    {"Scene Feed results: help Nexus retrieve game rendering data faster and more accurately, improve NR, SR and FG quality and stability, and reduce repeated learning overhead.", "Rezultati Scene Feed: pomagajo Nexusu hitreje in natančneje pridobiti podatke izrisovanja, izboljšati kakovost in stabilnost NR, SR in FG ter zmanjšati ponavljajoče se učenje."},
+    {"You are more than a Nexus player: you help build it.", "Niste le igralec Nexusa, temveč ga pomagate graditi."},
+    {"Contribute my game results", "Prispevam svoje igralne rezultate"},
+    {"You can preview exactly what is shared and decide whether to submit.", "Vsebino za skupno rabo lahko predogledate in se sami odločite, ali jo pošljete."},
     {"Submit compatibility report", "Pošlji poročilo o združljivosti"},
     {"Scene Feed rules", "Pravila Scene Feed"},
     {"Native path", "Izvorna pot"},

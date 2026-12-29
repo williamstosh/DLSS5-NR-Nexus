@@ -12,8 +12,14 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kFr[] = {
-    {"Help improve Nexus and the community", "Aider à améliorer Nexus et la communauté"},
-    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "Partagez la compatibilité du jeu et, si vous le souhaitez, les règles de scène afin d’améliorer Nexus. Vérifiez le rapport avant de l’enregistrer ou d’ouvrir un brouillon."},
+    {"You can make Nexus smarter, too!", "Vous aussi, rendez Nexus plus intelligent !"},
+    {"The games you play can become a shortcut for the next player.", "Les jeux auxquels vous jouez peuvent faciliter la tâche du prochain joueur."},
+    {"Nexus is building a game knowledge base with the community. Every time you play, you can contribute.", "Nexus construit une base de connaissances sur les jeux avec la communauté. Chaque session de jeu peut y contribuer."},
+    {"Game compatibility reports: help other players understand which features and settings work, and help Nexus identify and improve compatibility problems.", "Rapports de compatibilité : aidez les autres joueurs à connaître les fonctionnalités et réglages utilisables, ainsi que Nexus à détecter et résoudre les problèmes de compatibilité."},
+    {"Scene Feed results: help Nexus retrieve game rendering data faster and more accurately, improve NR, SR and FG quality and stability, and reduce repeated learning overhead.", "Résultats de Scene Feed : aidez Nexus à obtenir les données de rendu plus vite et plus précisément, à améliorer la qualité et la stabilité de NR, SR et FG et à réduire les réapprentissages."},
+    {"You are more than a Nexus player: you help build it.", "Vous n’êtes pas seulement un joueur de Nexus : vous participez à sa construction."},
+    {"Contribute my game results", "Contribuer avec mes résultats de jeu"},
+    {"You can preview exactly what is shared and decide whether to submit.", "Vous pouvez prévisualiser le contenu partagé et décider de le soumettre ou non."},
     {"Submit compatibility report", "Envoyer un rapport de compatibilité"},
     {"Scene Feed rules", "Règles de Scene Feed"},
     {"Native path", "Chemin natif"},

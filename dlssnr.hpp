@@ -46655,7 +46655,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       {
         ui::StyleScope community;
         community.FontSize(ui::SmallFontSize()).Color(ImGuiCol_TextLink, ui::CurrentTheme().text_secondary);
-        const auto link = std::string(ui::Tr("Help improve Nexus and the community")) + "    ###overview_community";
+        const auto link = std::string(ui::Tr("You can make Nexus smarter, too!")) + "    ###overview_community";
         const bool open = ImGui::TextLink(link.c_str());
         // Keep the complete link focusable, with a vector arrow that does
         // not require the host to include a particular Unicode glyph.

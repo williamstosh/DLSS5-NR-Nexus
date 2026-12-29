@@ -12,8 +12,14 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kBg[] = {
-    {"Help improve Nexus and the community", "Помогнете за развитието на Nexus и общността"},
-    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "Споделете съвместимостта на играта и по желание правила за сцената, за да подобрите Nexus. Прегледайте доклада преди запис или отваряне на чернова."},
+    {"You can make Nexus smarter, too!", "И вие можете да направите Nexus по-умен!"},
+    {"The games you play can become a shortcut for the next player.", "Игрите, които сте играли, могат да улеснят следващия играч."},
+    {"Nexus is building a game knowledge base with the community. Every time you play, you can contribute.", "Nexus изгражда база знания за игрите заедно с общността. Всяко ваше изиграване може да допринесе."},
+    {"Game compatibility reports: help other players understand which features and settings work, and help Nexus identify and improve compatibility problems.", "Доклади за съвместимост: помогнете на играчите да разберат кои функции и настройки работят и на Nexus да открива и подобрява проблемите със съвместимостта."},
+    {"Scene Feed results: help Nexus retrieve game rendering data faster and more accurately, improve NR, SR and FG quality and stability, and reduce repeated learning overhead.", "Резултати от Scene Feed: помогнете на Nexus да получава данни за рендирането по-бързо и точно, да подобрява качеството и стабилността на NR, SR и FG и да намалява повторното обучение."},
+    {"You are more than a Nexus player: you help build it.", "Вие не сте само играч на Nexus: участвате в изграждането му."},
+    {"Contribute my game results", "Споделете моите резултати от игрите"},
+    {"You can preview exactly what is shared and decide whether to submit.", "Можете да прегледате споделеното съдържание и сами да решите дали да го изпратите."},
     {"Submit compatibility report", "Изпращане на доклад за съвместимост"},
     {"Scene Feed rules", "Правила на Scene Feed"},
     {"Native path", "Нативен път"},

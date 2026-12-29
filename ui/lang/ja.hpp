@@ -12,8 +12,14 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kJa[] = {
-    {"Help improve Nexus and the community", "Nexus とコミュニティの改善に協力"},
-    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "ゲームの互換性と任意のシーンルールを共有し、Nexus の改善に協力できます。保存や下書きの作成前にレポートを確認してください。"},
+    {"You can make Nexus smarter, too!", "あなたも Nexus をもっと賢くできます！"},
+    {"The games you play can become a shortcut for the next player.", "あなたが遊んだゲームが、次のプレイヤーの近道になります。"},
+    {"Nexus is building a game knowledge base with the community. Every time you play, you can contribute.", "Nexus はコミュニティとともにゲームの知識ベースを構築しています。プレイするたびに貢献できます。"},
+    {"Game compatibility reports: help other players understand which features and settings work, and help Nexus identify and improve compatibility problems.", "ゲーム互換性レポート：使える機能や設定を他のプレイヤーに伝え、Nexus の互換性問題の発見と改善に役立ちます。"},
+    {"Scene Feed results: help Nexus retrieve game rendering data faster and more accurately, improve NR, SR and FG quality and stability, and reduce repeated learning overhead.", "Scene Feed の成果：ゲームの描画データをより速く正確に取得し、NR、SR、FG の画質と安定性を向上させ、繰り返し学習の負荷を減らします。"},
+    {"You are more than a Nexus player: you help build it.", "あなたは Nexus のプレイヤーであるだけでなく、共に作り上げる仲間です。"},
+    {"Contribute my game results", "ゲームの成果を提供する"},
+    {"You can preview exactly what is shared and decide whether to submit.", "共有内容はプレビューでき、送信するかどうかは自分で決められます。"},
     {"Submit compatibility report", "互換性レポートを送信"},
     {"Scene Feed rules", "Scene Feed のルール"},
     {"Native path", "ネイティブ経路"},

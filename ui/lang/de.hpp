@@ -12,8 +12,14 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kDe[] = {
-    {"Help improve Nexus and the community", "Nexus und die Community verbessern helfen"},
-    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "Teile die Spielkompatibilität und optional Szenenregeln, um Nexus zu verbessern. Prüfe den Bericht vor dem Speichern oder Öffnen eines Entwurfs."},
+    {"You can make Nexus smarter, too!", "Auch du kannst Nexus schlauer machen!"},
+    {"The games you play can become a shortcut for the next player.", "Die Spiele, die du spielst, können dem nächsten Spieler helfen."},
+    {"Nexus is building a game knowledge base with the community. Every time you play, you can contribute.", "Nexus baut gemeinsam mit der Community eine Wissensdatenbank für Spiele auf. Jede Spielsitzung kann dazu beitragen."},
+    {"Game compatibility reports: help other players understand which features and settings work, and help Nexus identify and improve compatibility problems.", "Kompatibilitätsberichte: Hilf anderen Spielern zu verstehen, welche Funktionen und Einstellungen funktionieren, und Nexus, Kompatibilitätsprobleme zu erkennen und zu verbessern."},
+    {"Scene Feed results: help Nexus retrieve game rendering data faster and more accurately, improve NR, SR and FG quality and stability, and reduce repeated learning overhead.", "Scene-Feed-Ergebnisse: Hilf Nexus, Rendering-Daten schneller und genauer zu erfassen, die Qualität und Stabilität von NR, SR und FG zu verbessern und wiederholtes Lernen zu reduzieren."},
+    {"You are more than a Nexus player: you help build it.", "Du bist mehr als ein Nexus-Spieler: Du gestaltest Nexus mit."},
+    {"Contribute my game results", "Meine Spielergebnisse beitragen"},
+    {"You can preview exactly what is shared and decide whether to submit.", "Du kannst den Inhalt in der Vorschau prüfen und selbst entscheiden, ob du ihn einreichst."},
     {"Submit compatibility report", "Kompatibilitätsbericht einreichen"},
     {"Scene Feed rules", "Scene Feed-Regeln"},
     {"Native path", "Nativer Pfad"},

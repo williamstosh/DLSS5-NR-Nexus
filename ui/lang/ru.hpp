@@ -12,8 +12,14 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kRu[] = {
-    {"Help improve Nexus and the community", "Помочь улучшить Nexus и сообщество"},
-    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "Поделитесь данными о совместимости игры и, при желании, правилами сцены для улучшения Nexus. Проверьте отчёт перед сохранением или открытием черновика."},
+    {"You can make Nexus smarter, too!", "Вы тоже можете сделать Nexus умнее!"},
+    {"The games you play can become a shortcut for the next player.", "Игры, в которые вы играли, могут упростить путь следующему игроку."},
+    {"Nexus is building a game knowledge base with the community. Every time you play, you can contribute.", "Nexus создаёт базу знаний об играх вместе с сообществом. Каждый игровой сеанс может внести вклад."},
+    {"Game compatibility reports: help other players understand which features and settings work, and help Nexus identify and improve compatibility problems.", "Отчёты о совместимости: помогите другим игрокам узнать, какие функции и настройки работают, а Nexus — находить и улучшать проблемы совместимости."},
+    {"Scene Feed results: help Nexus retrieve game rendering data faster and more accurately, improve NR, SR and FG quality and stability, and reduce repeated learning overhead.", "Результаты Scene Feed: помогают Nexus быстрее и точнее получать данные рендеринга, повышать качество и стабильность NR, SR и FG и сокращать повторное обучение."},
+    {"You are more than a Nexus player: you help build it.", "Вы не только игрок Nexus, но и один из тех, кто его развивает."},
+    {"Contribute my game results", "Внести мои игровые результаты"},
+    {"You can preview exactly what is shared and decide whether to submit.", "Вы можете просмотреть передаваемые данные и сами решить, отправлять ли их."},
     {"Submit compatibility report", "Отправить отчёт о совместимости"},
     {"Scene Feed rules", "Правила Scene Feed"},
     {"Native path", "Нативный путь"},

@@ -12,8 +12,14 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTr[] = {
-    {"Help improve Nexus and the community", "Nexus ve topluluğu geliştirmeye yardım et"},
-    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "Nexus'u geliştirmek için oyun uyumluluğunu ve isteğe bağlı sahne kurallarını paylaş. Kaydetmeden veya taslak açmadan önce raporu incele."},
+    {"You can make Nexus smarter, too!", "Sen de Nexus'u daha akıllı yapabilirsin!"},
+    {"The games you play can become a shortcut for the next player.", "Oynadığın oyunlar sonraki oyuncu için bir kısayol olabilir."},
+    {"Nexus is building a game knowledge base with the community. Every time you play, you can contribute.", "Nexus, toplulukla birlikte bir oyun bilgi tabanı oluşturuyor. Her oyun oturumu katkı sağlayabilir."},
+    {"Game compatibility reports: help other players understand which features and settings work, and help Nexus identify and improve compatibility problems.", "Oyun uyumluluğu raporları: diğer oyuncuların hangi özellik ve ayarların çalıştığını anlamasına, Nexus'un uyumluluk sorunlarını bulup iyileştirmesine yardımcı ol."},
+    {"Scene Feed results: help Nexus retrieve game rendering data faster and more accurately, improve NR, SR and FG quality and stability, and reduce repeated learning overhead.", "Scene Feed sonuçları: Nexus'un işleme verilerini daha hızlı ve doğru almasına, NR, SR ve FG kalitesini ve kararlılığını artırmasına ve tekrarlanan öğrenme yükünü azaltmasına yardımcı ol."},
+    {"You are more than a Nexus player: you help build it.", "Sen yalnızca bir Nexus oyuncusu değil, onu geliştirenlerden birisin."},
+    {"Contribute my game results", "Oyun sonuçlarımla katkıda bulun"},
+    {"You can preview exactly what is shared and decide whether to submit.", "Paylaşılan içeriği önizleyebilir ve göndermeye kendin karar verebilirsin."},
     {"Submit compatibility report", "Uyumluluk raporu gönder"},
     {"Scene Feed rules", "Scene Feed kuralları"},
     {"Native path", "Yerel işlem yolu"},

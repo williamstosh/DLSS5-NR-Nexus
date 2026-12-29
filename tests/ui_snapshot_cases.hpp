@@ -5740,7 +5740,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(!editor.preview.empty(), "the synthetic editor has a reviewable report");
         settle();
         click(find(ui::Tr("Include GPU and driver")));
-        check(!editor.report.include_hardware && editor.preview.empty() && !find(ui::Tr("Preview report")).disabled,
+        check(!editor.report.include_hardware && editor.preview.empty() && !find("community_preview").disabled,
               "editing the real hardware checkbox invalidates the previous review");
         // Generate the exact reviewed bytes without dispatching a collection or export job.
         editor.preview = report_ui::submission::Serialize(editor.report, privacy);
@@ -7053,7 +7053,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(shows(current) && shows(pending) && shows("Bridge") && shows("Carrier")
                   && shows(ui::Tr("Direct read available")) && shows(ui::Tr("Learning"))
                   && shows(ui::Tr("Check game settings")) && shows("TAA")
-                  && !find(ui::Tr("Submit compatibility report")).disabled,
+                  && !find("community_contribute").disabled,
               "expanded rule details include the route, state, versions and qualified settings advice");
       } else {
         const auto& editor = report_ui::editor;

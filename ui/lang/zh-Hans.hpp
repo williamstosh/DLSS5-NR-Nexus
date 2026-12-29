@@ -12,8 +12,14 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kZhHans[] = {
-    {"Help improve Nexus and the community", "帮助改进 Nexus 和社区"},
-    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "分享游戏兼容性及可选的场景感知规则，帮助完善 Nexus。保存报告或打开草稿前，可先预览全部内容。"},
+    {"You can make Nexus smarter, too!", "你也能让 Nexus 更聪明！"},
+    {"The games you play can become a shortcut for the next player.", "让你玩过的游戏，成为下一位玩家的捷径。"},
+    {"Nexus is building a game knowledge base with the community. Every time you play, you can contribute.", "Nexus 正在与社区共同建立游戏知识库，你的每一次游玩都可以贡献价值。"},
+    {"Game compatibility reports: help other players understand which features and settings work, and help Nexus identify and improve compatibility problems.", "游戏兼容性报告：帮助其他玩家了解可用的功能和配置，帮助 Nexus 发现并改善兼容性问题。"},
+    {"Scene Feed results: help Nexus retrieve game rendering data faster and more accurately, improve NR, SR and FG quality and stability, and reduce repeated learning overhead.", "场景感知成果：帮助 Nexus 更快、准确地获取游戏渲染数据，改善 NR、SR、FG 的画质与稳定性，减少重复学习开销。"},
+    {"You are more than a Nexus player: you help build it.", "你不只是 Nexus 的玩家，也是它的共同建设者。"},
+    {"Contribute my game results", "贡献我的游戏成果"},
+    {"You can preview exactly what is shared and decide whether to submit.", "共享内容可预览，由你决定是否提交。"},
     {"Submit compatibility report", "提交兼容性报告"},
     {"Scene Feed rules", "场景感知规则"},
     {"Native path", "原生路径"},

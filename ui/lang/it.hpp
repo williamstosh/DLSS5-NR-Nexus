@@ -12,8 +12,14 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kIt[] = {
-    {"Help improve Nexus and the community", "Aiuta a migliorare Nexus e la comunità"},
-    {"Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft.", "Condividi la compatibilità del gioco e facoltativamente le regole di scena per migliorare Nexus. Controlla il rapporto prima di salvarlo o aprire una bozza."},
+    {"You can make Nexus smarter, too!", "Anche tu puoi rendere Nexus più intelligente!"},
+    {"The games you play can become a shortcut for the next player.", "I giochi a cui giochi possono facilitare il percorso del prossimo giocatore."},
+    {"Nexus is building a game knowledge base with the community. Every time you play, you can contribute.", "Nexus sta costruendo una base di conoscenza dei giochi insieme alla comunità. Ogni sessione può dare un contributo."},
+    {"Game compatibility reports: help other players understand which features and settings work, and help Nexus identify and improve compatibility problems.", "Rapporti di compatibilità: aiuta gli altri giocatori a capire quali funzioni e impostazioni funzionano e Nexus a individuare e migliorare i problemi di compatibilità."},
+    {"Scene Feed results: help Nexus retrieve game rendering data faster and more accurately, improve NR, SR and FG quality and stability, and reduce repeated learning overhead.", "Risultati di Scene Feed: aiutano Nexus a ottenere i dati di rendering in modo più rapido e preciso, migliorare la qualità e la stabilità di NR, SR e FG e ridurre l'apprendimento ripetuto."},
+    {"You are more than a Nexus player: you help build it.", "Non sei solo un giocatore di Nexus: contribuisci a costruirlo."},
+    {"Contribute my game results", "Condividi i miei risultati di gioco"},
+    {"You can preview exactly what is shared and decide whether to submit.", "Puoi vedere in anteprima il contenuto condiviso e decidere se inviarlo."},
     {"Submit compatibility report", "Invia rapporto di compatibilità"},
     {"Scene Feed rules", "Regole di Scene Feed"},
     {"Native path", "Percorso nativo"},

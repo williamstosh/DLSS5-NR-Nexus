@@ -280,14 +280,30 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step) {
         }
       }
     }
-    if (!ui::ActionButton(ui::Tr("Submit compatibility report"))) return;
+    if (!ui::ActionButton(ui::Tr("Contribute my game results"), "community_contribute")) return;
     Begin(runtime);
     return;
   }
 
   auto& input = editor.report;
-  ui::SectionCaption("Submit compatibility report", nullptr, false);
-  ImGui::TextWrapped("%s", ui::Tr("Share game compatibility and optional scene rules to help improve Nexus. Review the report before saving or opening a draft."));
+  ui::SectionCaption("Contribute my game results", nullptr, false);
+  {
+    ui::StyleScope introduction;
+    introduction.FontSize(ui::BaseFontSize() * 1.12f).Color(ImGuiCol_Text, ui::CurrentTheme().text_primary);
+    ImGui::TextWrapped("%s", ui::Tr("The games you play can become a shortcut for the next player."));
+  }
+  ImGui::TextWrapped("%s", ui::Tr("Nexus is building a game knowledge base with the community. Every time you play, you can contribute."));
+  ImGui::Bullet();
+  ImGui::TextWrapped("%s", ui::Tr("Game compatibility reports: help other players understand which features and settings work, and help Nexus identify and improve compatibility problems."));
+  ImGui::Bullet();
+  ImGui::TextWrapped("%s", ui::Tr("Scene Feed results: help Nexus retrieve game rendering data faster and more accurately, improve NR, SR and FG quality and stability, and reduce repeated learning overhead."));
+  ImGui::TextWrapped("%s", ui::Tr("You are more than a Nexus player: you help build it."));
+  ImGui::Spacing();
+  {
+    ui::StyleScope privacy;
+    privacy.Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
+    ImGui::TextWrapped("%s", ui::Tr("You can preview exactly what is shared and decide whether to submit."));
+  }
   ImGui::SetNextItemWidth(-FLT_MIN);
   bool changed = ui::text_input::Draw("##compatibility_game", editor.game_id, sizeof(editor.game_id),
                                       false, ImVec2(), ui::Tr("Game ID (e.g. the-forest)"));
@@ -332,7 +348,8 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step) {
       ImGui::TextWrapped("%s", ui::Tr("Use a public game ID with lowercase letters, digits, dots, hyphens or underscores."));
     }
     ImGui::BeginDisabled(!valid);
-    const bool preview = ui::ActionButton(ui::Tr("Preview report"));
+    const bool preview = ui::ActionButton(ui::Tr("Contribute my game results"), "community_preview");
+    ui::ItemTooltip("%s", ui::Tr("Preview report"));
     ImGui::EndDisabled();
     if (preview) {
       input.game_id = editor.game_id;
