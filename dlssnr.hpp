@@ -39613,6 +39613,22 @@ inline const char* SceneSourceLabel(scene_feed::Source source) {
   }
 }
 
+inline const char* LayerViewSourceLabel(const ui::layer_view::PlaneDetails& plane) {
+  using Origin = ui::layer_view::Origin;
+  using Source = scene_feed::Source;
+  if (!plane.resource || !plane.region.width || !plane.region.height) return SceneSourceLabel(Source::NONE);
+  switch (plane.origin) {
+    case Origin::GAME: return SceneSourceLabel(Source::GAME);
+    case Origin::DISCOVERED: return SceneSourceLabel(Source::DISCOVERED);
+    case Origin::RECONSTRUCTED: return SceneSourceLabel(Source::RECONSTRUCTED);
+    case Origin::NVOF: return SceneSourceLabel(Source::NVOF);
+    case Origin::AMD: return SceneSourceLabel(Source::AMD);
+    case Origin::PLANE: return SceneSourceLabel(Source::PLANE);
+    case Origin::NEUTRAL: return SceneSourceLabel(Source::NEUTRAL);
+    default: return SceneSourceLabel(Source::NONE);
+  }
+}
+
 // Both the settings page and F11 describe the last real reader of this
 // output. Conditional SR delivery can complete later than NR or FG.
 inline const scene_feed::Receipt* SceneReaderReceipt(const scene_feed::Snapshot& snapshot,
@@ -45004,18 +45020,6 @@ inline void DrawLayerViewDiagnostics(reshade::api::effect_runtime* runtime) {
   const bool detail = ui::SectionHeader("Actual input details", nullptr, nullptr, false, &reset);
   lv::SetDetailsWanted(detail);
   if (!detail) return;
-  const auto source_label = [](lv::Origin value) {
-    switch (value) {
-      case lv::Origin::GAME: return SceneSourceLabel(scene_feed::Source::GAME);
-      case lv::Origin::DISCOVERED: return SceneSourceLabel(scene_feed::Source::DISCOVERED);
-      case lv::Origin::RECONSTRUCTED: return SceneSourceLabel(scene_feed::Source::RECONSTRUCTED);
-      case lv::Origin::NVOF: return SceneSourceLabel(scene_feed::Source::NVOF);
-      case lv::Origin::AMD: return SceneSourceLabel(scene_feed::Source::AMD);
-      case lv::Origin::PLANE: return SceneSourceLabel(scene_feed::Source::PLANE);
-      case lv::Origin::NEUTRAL: return SceneSourceLabel(scene_feed::Source::NEUTRAL);
-      default: return SceneSourceLabel(scene_feed::Source::NONE);
-    }
-  };
   if (!actual) {
     ImGui::TextWrapped("%s", ui::Tr("Waiting for the selected consumer"));
     return;
@@ -45034,7 +45038,7 @@ inline void DrawLayerViewDiagnostics(reshade::api::effect_runtime* runtime) {
     return;
   }
   const auto plane = [&](const char* label, const lv::PlaneDetails& value) {
-    ImGui::TextWrapped("%s: %s", ui::Tr(label), source_label(value.origin));
+    ImGui::TextWrapped("%s: %s", ui::Tr(label), LayerViewSourceLabel(value));
     if (!value.resource || !value.region.width || !value.region.height) {
       ImGui::TextWrapped("%s", ui::Tr("No current input"));
       return;
@@ -45105,11 +45109,21 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
   const auto snapshot = output ? scene_feed::Read(output) : scene_feed::Snapshot{};
   const auto now = SteadyNowNs();
   constexpr const char* consumer_names[] = {"NR", "SR", "FG"};
+  // Native SDK inputs can be observed by the selected diagnostic preview
+  // without a Scene Feed delivery for that output. The shown, fresh preview
+  // has its own genuine consumer receipt, not the session-wide latest guess.
+  namespace lv = ui::layer_view;
+  const auto preview = lv::CurrentGuiInput(runtime, lv::GetRequest());
+  const bool preview_current = preview && now >= preview->observed_ns
+      && now - preview->observed_ns <= scene_feed::MAX_AGE_NS && !preview->color_only;
   ui::RowLabel("Scene data", nullptr, true);
   for (size_t i = 0; i < std::size(consumer_names); ++i) {
     if (const auto* used = SceneReaderReceipt(snapshot, static_cast<scene_feed::Consumer>(i), now)) {
       ImGui::TextWrapped("%s · %s: %s · %s: %s", consumer_names[i], ui::Tr("Motion"),
           SceneSourceLabel(used->motion), ui::Tr("Depth"), SceneSourceLabel(used->depth));
+    } else if (preview_current && static_cast<size_t>(preview->consumer) == i) {
+      ImGui::TextWrapped("%s · %s: %s · %s: %s", consumer_names[i], ui::Tr("Motion"),
+          LayerViewSourceLabel(preview->motion), ui::Tr("Depth"), LayerViewSourceLabel(preview->depth));
     } else {
       ImGui::TextWrapped("%s · %s", consumer_names[i], ui::Tr("No current input"));
     }
