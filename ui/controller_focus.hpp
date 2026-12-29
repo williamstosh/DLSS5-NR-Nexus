@@ -67,20 +67,37 @@ struct FocusCandidate {
   ImVec2 lo, hi;
   bool visible;
 };
+struct FocusIdentity {
+  size_t key;
+  ImGuiID id;
+  size_t occurrence;
+};
 struct FocusState {
   int page = -1;
   bool first_visible = true;
   bool adjustable = false;
   bool active = false;
-  std::optional<size_t> selected, requested;
+  std::optional<FocusIdentity> selected, requested;
   // The existing fold scope separates NR Passes; page focus follows it.
-  std::array<std::optional<size_t>, menu_navigation::kPageOrder.size()*8> remembered{};
+  std::array<std::optional<FocusIdentity>, menu_navigation::kPageOrder.size()*8> remembered{};
   std::string_view setting;
   std::vector<FocusCandidate> candidates;
   ImDrawList* scrolling = nullptr;
   float delta = 0.f;
 };
 inline FocusState focus;
+
+// Different controls may deliberately reuse the same local name under
+// different ImGui ID scopes. The real native ID is authoritative in a host;
+// the semantic occurrence is only needed when transferring to another host.
+inline FocusIdentity IdentityFor(const FocusCandidate& target) {
+  size_t occurrence = 0;
+  for (const auto& candidate : focus.candidates) {
+    if (&candidate == &target) break;
+    if (candidate.key == target.key) ++occurrence;
+  }
+  return {target.key, target.id, occurrence};
+}
 
 struct SettingScope {
   std::string_view previous;
@@ -99,7 +116,7 @@ inline void BeginFocus(int page, bool transfer) {
   if (focus.page != page || transfer || !focus.active) {
     if(focus.page!=page){
       focus.selected=(page>=0&&static_cast<size_t>(page)<focus.remembered.size())
-          ?focus.remembered[page]:std::optional<size_t>{};
+          ?focus.remembered[page]:std::optional<FocusIdentity>{};
       focus.page=page;
     }
     focus.requested=focus.selected;
@@ -124,16 +141,18 @@ inline void Track(std::string_view local, unsigned index = 0, bool enabled = tru
   const bool visible = ImGui::IsItemVisible();
   focus.candidates.push_back({key, id, ImGui::GetWindowDrawList(),
                              ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), visible});
+  const auto& candidate = focus.candidates.back();
   if (focus.first_visible && visible) {
     focus.first_visible = false;
-    focus.requested = key;
+    focus.requested = IdentityFor(candidate);
   }
-  if (ImGui::IsItemFocused() && (!focus.requested || focus.requested==key)) {
-    focus.selected = key;
+  const bool requested = focus.requested && focus.requested->id == id;
+  if (ImGui::IsItemFocused() && (!focus.requested || requested)) {
+    focus.selected = IdentityFor(candidate);
     focus.adjustable = adjustable;
     if(focus.page>=0&&static_cast<size_t>(focus.page)<focus.remembered.size())
-      focus.remembered[focus.page]=key;
-    if (focus.requested == key) focus.requested.reset();
+      focus.remembered[focus.page]=focus.selected;
+    if (requested) focus.requested.reset();
     if (visible) {
       // The native high-contrast focus ring is always immediate. A short
       // peripheral tick confirms the new focus without moving the cursor.
@@ -151,7 +170,7 @@ inline void Track(std::string_view local, unsigned index = 0, bool enabled = tru
   // Both public focus APIs center an appearing window when their internal
   // clipping test fails, even if the item's vertical span is already visible.
   // Wait for the first steady frame, where native focus keeps the visible edge.
-  if (focus.requested == key && visible && !ImGui::IsWindowAppearing()) {
+  if (focus.requested && focus.requested->id == id && visible && !ImGui::IsWindowAppearing()) {
     ImGui::SetKeyboardFocusHere(-1);
   }
 }
@@ -170,21 +189,34 @@ inline void Scroll() {
 inline void FinishScroll() {
   if (!gamepad_mode) return;
   if (!focus.scrolling) {
-    if (focus.requested && std::ranges::none_of(focus.candidates, [](const FocusCandidate& candidate) {
-          return candidate.visible && candidate.key == focus.requested;
-        })) {
-      // A conditional control can disappear between page/host/locale
-      // changes. Find a real visible replacement, rather than trapping A
-      // on an obsolete request identity.
-      const auto previous=std::ranges::find_if(focus.candidates,[](const FocusCandidate& candidate){
-        return candidate.key==focus.requested;
+    if (focus.requested) {
+      auto previous = std::ranges::find_if(focus.candidates, [](const FocusCandidate& candidate) {
+        return candidate.id == focus.requested->id;
       });
+      if (previous != focus.candidates.end() && previous->visible) return;
+      if (previous == focus.candidates.end()) {
+        // Host/window ID changed: resolve exactly one matching semantic
+        // occurrence, instead of issuing focus requests for every alias.
+        size_t occurrence = 0;
+        for (auto it = focus.candidates.begin(); it != focus.candidates.end(); ++it) {
+          if (it->key != focus.requested->key) continue;
+          if (occurrence++ != focus.requested->occurrence) continue;
+          previous = it;
+          if (it->visible) {
+            focus.requested = IdentityFor(*it);
+            return;
+          }
+          break;
+        }
+      }
+      // A conditional control can disappear or leave the viewport. Keep
+      // navigation on the nearest actual visible control.
       const FocusCandidate* next=nullptr;
       for(const auto& candidate:focus.candidates)if(candidate.visible){
         if(!next||(previous!=focus.candidates.end()
             &&std::abs(candidate.lo.y-previous->lo.y)<std::abs(next->lo.y-previous->lo.y)))next=&candidate;
       }
-      focus.requested=next?std::optional{next->key}:std::optional<size_t>{};
+      focus.requested=next?std::optional{IdentityFor(*next)}:std::optional<FocusIdentity>{};
       focus.first_visible=next==nullptr;
     }
     return;
@@ -199,7 +231,7 @@ inline void FinishScroll() {
     return ImGui::IsRectVisible(top, top) && ImGui::IsRectVisible(bottom, bottom);
   };
   const auto active = std::ranges::find_if(focus.candidates, [&](const auto& candidate) {
-    return candidate.key == focus.selected;
+    return focus.selected && candidate.id == focus.selected->id;
   });
   if (active != focus.candidates.end()
       && (active->window != focus.scrolling || visible(*active))) return;
@@ -211,7 +243,7 @@ inline void FinishScroll() {
     if (!best || (focus.delta > 0.f ? candidate.lo.y < best->lo.y
                                      : candidate.hi.y > best->hi.y)) best = &candidate;
   }
-  if (best) focus.requested = best->key;
+  if (best) focus.requested = IdentityFor(*best);
 }
 
 }  // namespace renodx::addons::dlss5::ui::controller

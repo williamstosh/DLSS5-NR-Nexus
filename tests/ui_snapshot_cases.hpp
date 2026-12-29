@@ -2154,7 +2154,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             runtime::menu_host.scroll[runtime::ui_menu_page], window->InnerClipRect.Min.y, window->InnerClipRect.Max.y,
             rect.Min.y, rect.Max.y, nav_context->NavId, nav_context->NavWindow ? nav_context->NavWindow->Name : "-",
             nav_context->NavMoveSubmitted, unsigned(nav_context->NavMoveFlags), unsigned(nav_context->NavMoveScrollFlags),
-            nav_context->NavMoveResultLocal.ID, ui::controller::focus.requested.value_or(0), ui::controller::focus.selected.value_or(0));
+            nav_context->NavMoveResultLocal.ID,
+            ui::controller::focus.requested ? ui::controller::focus.requested->key : size_t{},
+            ui::controller::focus.selected ? ui::controller::focus.selected->key : size_t{});
         scroll_trace.emplace_back(record);
       };
       trace_scroll("before");
