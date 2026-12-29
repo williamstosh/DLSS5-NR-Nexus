@@ -516,12 +516,35 @@ namespace NexusSetup
         }
         void ShowFeedback()
         {
-            var dlg=Dialog(T("Feedback"),680,500);var grid=new Grid{Margin=new Thickness(18)};grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});grid.RowDefinitions.Add(new RowDefinition());grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});dlg.Content=grid; Row(grid,Label(T("Review and edit the report before sharing. Nothing is uploaded automatically."),13,Muted),0);
+            var dlg=Dialog(T("Feedback"),680,570);var grid=new Grid{Margin=new Thickness(18)};grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});grid.RowDefinitions.Add(new RowDefinition());grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});dlg.Content=grid; Row(grid,Label(T("Review and edit the report before sharing. Nothing is uploaded automatically.")+"\n"+T("Review attachments and save the ZIP locally. Attach it yourself in GitHub or Discord."),13,Muted),0);
             var fields=new Dictionary<string,string>{{"Category","Game compatibility"},{"Game",selected==null?"":selected.Name},{"Manager version",Version},{"Add-on version",plan==null?"":plan.Version},{"Original API",plan==null?"":plan.OriginalApi},{"Effective API",plan==null?"":plan.EffectiveApi},{"Architecture",plan==null?"":plan.Architecture},{"Route",plan==null?"":plan.Route},{"Host",plan==null?"":Value(plan.Raw,"hostSource")},{"Converter",plan==null?"":String.Join(", ",plan.Assets.Where(a=>a.Name.IndexOf("dgVoodoo",StringComparison.OrdinalIgnoreCase)>=0||a.Name.IndexOf("dxvk",StringComparison.OrdinalIgnoreCase)>=0||a.Name.IndexOf("d3d8to9",StringComparison.OrdinalIgnoreCase)>=0).Select(a=>a.Name))},{"Step",lastStep},{"Error",lastError}};
             var preview=new TextBox{Name="FeedbackPreview",Text=NnmFeedback.Preview(fields),AcceptsReturn=true,Background=Surface,Foreground=Text,CaretBrush=Text,BorderBrush=BorderBrushColor,Padding=new Thickness(8),TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
-            Row(grid,preview,1);var bar=new WrapPanel();
-            bar.Children.Add(Btn("Copy","CopyFeedback",()=>{preview.Text=NnmFeedback.Redact(preview.Text);Clipboard.SetText(preview.Text);},true));
-            bar.Children.Add(Btn("Open issue draft","OpenIssueDraft",()=>{preview.Text=NnmFeedback.Redact(preview.Text);Clipboard.SetText(preview.Text);Process.Start(NnmFeedback.IssueUrl);}));
+            var tabs=new TabControl{Background=Panel,BorderBrush=BorderBrushColor};
+            tabs.Items.Add(new TabItem{Header=T("Report"),Content=preview});
+            var attachments=NnmFeedback.Collect(target==null?null:target.Exe,Value(plan==null?null:plan.Raw,"config"),Value(plan==null?null:plan.Raw,"sourceConfig"),Value(plan==null?null:plan.Raw,"carrierConfig"));
+            var selectedAttachments=new HashSet<NnmFeedback.Attachment>();
+            foreach(var attachment in attachments){
+                var pane=new DockPanel();
+                var include=new CheckBox{Content=T("Include in ZIP"),Foreground=Text,Margin=new Thickness(8),IsChecked=false};
+                include.Checked+=(sender,args)=>selectedAttachments.Add(attachment);
+                include.Unchecked+=(sender,args)=>selectedAttachments.Remove(attachment);
+                DockPanel.SetDock(include,Dock.Top);pane.Children.Add(include);
+                pane.Children.Add(new TextBox{Text=attachment.Content,IsReadOnly=true,AcceptsReturn=true,Background=Surface,Foreground=Text,TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
+                tabs.Items.Add(new TabItem{Header=attachment.Name,Content=pane});
+            }
+            Row(grid,tabs,1);var bar=new WrapPanel();
+            bar.Children.Add(Btn("Copy","CopyFeedback",()=>{preview.Text=NnmFeedback.Redact(preview.Text);Clipboard.SetText(preview.Text);}));
+            bar.Children.Add(Btn("Save ZIP","SaveFeedbackZip",()=>{
+                var picker=new Microsoft.Win32.SaveFileDialog{Filter="ZIP (*.zip)|*.zip",FileName="Nexus-feedback.zip",DefaultExt=".zip"};
+                if(picker.ShowDialog(dlg)!=true)return;
+                try{
+                    preview.Text=NnmFeedback.Redact(preview.Text);
+                    NnmFeedback.SaveZip(picker.FileName,preview.Text,attachments.Where(selectedAttachments.Contains));
+                    Process.Start("explorer.exe","/select,\""+picker.FileName+"\"");
+                }catch(Exception ex){MessageBox.Show(dlg,NnmFeedback.Redact(ex.Message),T("Error"),MessageBoxButton.OK,MessageBoxImage.Error);}
+            },true));
+            bar.Children.Add(Btn("Open issue draft","OpenIssueDraft",()=>Process.Start(NnmFeedback.IssueUrl)));
+            bar.Children.Add(Btn("Discord","OpenFeedbackDiscord",()=>Process.Start(NnmFeedback.DiscordUrl)));
             if(selected!=null)bar.Children.Add(Btn("Submit compatibility report","FeedbackCompatibilityReport",()=>EditCompatibilityReport(dlg)));
             bar.Children.Add(Btn("Close","CloseFeedback",()=>dlg.Close()));Row(grid,bar,2);dlg.ShowDialog();
         }
