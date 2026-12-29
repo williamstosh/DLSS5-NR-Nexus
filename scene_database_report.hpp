@@ -21,6 +21,7 @@
 #include "report_bundle.hpp"
 #include "report_issue.hpp"
 #include "scene_database_public.hpp"
+#include "scene_community.hpp"
 #include "version.h"
 
 namespace renodx::addons::dlss5::report::compatibility {
@@ -47,7 +48,7 @@ struct Report {
   bool scene_feed = false, nr_requested = false, sr_requested = false, fg_requested = false;
   uint32_t render_width = 0, render_height = 0, output_width = 0, output_height = 0;
   std::array<Result, READERS.size()> results;
-  std::optional<double> base_fps, display_fps, latency_ms, p99_ms;
+  std::optional<double> base_fps, display_fps, latency_ms, p99_ms, board_power_w;
   std::string notes;
   bool include_hardware = true, include_rules = false;
   nlohmann::json rules = nlohmann::json::array();
@@ -72,16 +73,13 @@ struct Report {
   }
 };
 
-// Rebuild from the typed selections both for review and at the export
-// boundary. Never parse user-editable JSON into an arbitrary attachment.
-inline std::string Serialize(const Report& input, const Redaction& redaction) {
+// Both the manual v1 export and the private collector use these measured values.
+inline nlohmann::json ObservedReport(const Report& input) {
   using Json = nlohmann::json;
-  if (!db::ValidId(input.id, true) || !db::ValidId(input.game_id, true) || RedactText(input.game_id, redaction) != input.game_id
-      || RedactText(input.id, redaction) != input.id) return {};
   const auto text = [](const std::string& value) -> Json { return value.empty() ? Json(nullptr) : Json(value); };
   Json report{
       {"report_id", input.id}, {"date", input.date}, {"source", "community"},
-      {"game_id", input.game_id}, {"game_build", text(input.game_build)}, {"nexus_build", NR_NEXUS_VERSION},
+      {"game_id", text(input.game_id)}, {"game_build", text(input.game_build)}, {"nexus_build", NR_NEXUS_VERSION},
       {"api", text(input.api)}, {"route", text(input.route)}, {"hdr", text(input.hdr)},
       {"hardware", {{"gpu", input.include_hardware ? text(input.gpu) : Json(nullptr)},
                     {"driver", input.include_hardware ? text(input.driver) : Json(nullptr)}}},
@@ -107,6 +105,16 @@ inline std::string Serialize(const Report& input, const Redaction& redaction) {
   metric("display_fps", input.display_fps);
   metric("p99_ms", input.p99_ms);
   metric("latency_ms", input.latency_ms);
+  metric("board_power_w", input.board_power_w);
+  return report;
+}
+
+// Rebuild from the typed selections at the export boundary.
+inline std::string Serialize(const Report& input, const Redaction& redaction) {
+  using Json = nlohmann::json;
+  if (!db::ValidId(input.id, true) || !db::ValidId(input.game_id, true) || RedactText(input.game_id, redaction) != input.game_id
+      || RedactText(input.id, redaction) != input.id) return {};
+  auto report = ObservedReport(input);
   if (!input.notes.empty()) {
     auto notes = RedactText(input.notes, redaction);
     for (auto& c : notes) {

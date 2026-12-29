@@ -11,7 +11,8 @@ namespace compatibility_report {
 namespace db = scene_feed::database;
 namespace submission = report::compatibility;
 using Step = issue_report::Step;
-enum class Action { COLLECT, PREVIEW, SAVE, DRAFT };
+namespace community = db::community;
+enum class Action { COLLECT, PREVIEW, SAVE, DRAFT, INVENTORY, CONTRIBUTE, CANCEL, EXPORT_PENDING };
 
 struct Editor {
   Action action = Action::COLLECT;
@@ -24,9 +25,14 @@ struct Editor {
   const char* notice = nullptr;
   bool fallback = false;
   bool saved = false;
-  bool scroll_to_preview = false;
+  bool scroll_to_preview = false, manual = false;
+  community::PreviewData inventory;
 };
 inline Editor editor;
+inline std::atomic_bool cancel_send{false};
+inline constexpr auto default_private_send = +[](std::string_view wire) { return community::Post(community::ENDPOINT, wire); };
+inline auto private_send = default_private_send;
+inline auto contribution_root = +[] { return community::Root(); };
 
 inline constexpr auto PREVIEW_FAILED = "Check the game ID and remove links, paths or personal details. Try again without rules.";
 inline constexpr auto EXPORT_FAILED = "Could not export the report. Check the save folder or try again.";
@@ -38,6 +44,25 @@ inline DWORD WINAPI Worker(void* module) {
   try {
     const auto redaction = report::SystemRedaction();
     switch (editor.action) {
+      case Action::INVENTORY:
+      case Action::CONTRIBUTE:
+      case Action::CANCEL:
+      case Action::EXPORT_PENDING: {
+        community::Store store(contribution_root());
+        if (editor.action == Action::CONTRIBUTE && store.Freeze()) {
+          if (!community::ENDPOINT.empty() || private_send != default_private_send) {
+            store.Run(private_send, cancel_send);
+            if (cancel_send.load()) store.Cancel();
+          }
+        } else if (editor.action == Action::CANCEL) {
+          store.Cancel();
+        } else if (editor.action == Action::EXPORT_PENDING) {
+          if (!store.Export(db::ReportsDirectory())) editor.notice = EXPORT_FAILED;
+          else editor.saved = true;
+        }
+        editor.inventory = store.Preview();
+        break;
+      }
       case Action::COLLECT:
         if (editor.adapter.available) {
           const auto hardware = ResolveReportAdapter(editor.adapter.luid);
@@ -199,23 +224,19 @@ inline void DrawRules(const db::View& view) {
   ImGui::TreePop();
 }
 
-inline bool Begin(reshade::api::effect_runtime* runtime) {
-  if (issue_report::worker_active.load()) return false;
-  const auto snapshot = db::SharedSnapshot();
-  const auto& view = *snapshot;
-  Step expected = Step::kClosed;
-  if (!issue_report::step.compare_exchange_strong(expected, Step::kCompatibility)) return false;
-  editor = {};
+struct Observation {
+  submission::Report report;
+  ReportRenderAdapter adapter;
+  nlohmann::json identity, evidence;
+  std::string learned_key;
+  uint64_t learned_revision = 0;
+};
+
+inline bool Capture(reshade::api::effect_runtime* runtime, const db::View& view, Observation* captured) {
   const auto diagnostic = CaptureReportDiagnostics(runtime);
-  editor.adapter = diagnostic.render_adapter;
-  auto& input = editor.report;
-  if (db::ValidId(view.game_id, true)) {
-    input.game_id = view.game_id;
-    std::memcpy(editor.game_id, input.game_id.c_str(), input.game_id.size() + 1);
-    editor.identified_game_id = view.game_id;
-    editor.game_name_en = view.game_name_en;
-    editor.game_name_zh = view.game_name_zh;
-  }
+  auto& input = captured->report;
+  captured->adapter = diagnostic.render_adapter;
+  input.game_id = view.game_id;
   input.game_build = view.game_build;
   input.api = view.api;
   input.route = view.route;
@@ -228,6 +249,7 @@ inline bool Begin(reshade::api::effect_runtime* runtime) {
   const auto now = SteadyNowNs();
   CaptureScene(&input, scene, ReadSrOutput(runtime), now);
   using submission::Status;
+  if (!input.sr_requested && input.results[1].status == Status::UNKNOWN) input.results[1].status = Status::OFF;
   if (!input.nr_requested) {
     input.results[0].status = Status::OFF;
   } else if (diagnostic.output.selected) {
@@ -248,6 +270,12 @@ inline bool Begin(reshade::api::effect_runtime* runtime) {
     input.results[2].status = Status::OFF;
   }
   if (const auto publication = presentmon::client::Published(); publication && output) {
+    const auto& power = publication->reading.board_power;
+    const uint64_t luid = (static_cast<uint64_t>(static_cast<uint32_t>(diagnostic.render_adapter.luid.HighPart)) << 32)
+        | diagnostic.render_adapter.luid.LowPart;
+    if (diagnostic.render_adapter.available && power.luid == luid && presentmon::hardware::CurrentBoardPower(power)) {
+      input.board_power_w = static_cast<double>(power.milliwatts) / 1000.;
+    }
     const auto& metrics = publication->reading.metrics;
     if (metrics.fresh && metrics.attributed && !metrics.ambiguous && metrics.chain
         && metrics.chain == output_framerate::NativeSwapchain(output, true)) {
@@ -257,13 +285,127 @@ inline bool Begin(reshade::api::effect_runtime* runtime) {
       input.p99_ms = metrics.interval_p99_ms;
     }
   }
-  Start(Action::COLLECT);
+  captured->identity = view.public_identity;
+  captured->learned_key = view.learned_key;
+  captured->learned_revision = view.learned_revision;
+  captured->evidence = nlohmann::json::array();
+  const std::array requests{input.nr_requested, input.sr_requested, input.fg_requested};
+  for (size_t i = 0; i < input.results.size(); ++i) {
+    const auto& observed = input.results[i];
+    const auto add = [&](const char* field, const char* status, nlohmann::json actual, nlohmann::json source) {
+      captured->evidence.push_back({{"consumer", submission::READERS[i]}, {"field", field},
+          {"requested", requests[i]}, {"actual", std::move(actual)}, {"source", std::move(source)}, {"status", status}});
+    };
+    using Json = nlohmann::json;
+    const bool verified = observed.status == Status::PASSED;
+    const auto actual = verified ? Json(true) : observed.status == Status::OFF ? Json(false) : Json(nullptr);
+    add(i == 2 ? "display" : "execution", i == 2 && observed.status == Status::PARTIAL ? "submitted"
+        : submission::STATUS_NAMES.at(static_cast<size_t>(observed.status)), actual, nullptr);
+    if (!observed.motion.empty()) add("motion", "consumed", true, observed.motion);
+    if (!observed.depth.empty()) add("depth", "consumed", true, observed.depth);
+  }
+  return diagnostic.output.selected;
+}
+
+struct SaveWork {
+  Observation snapshot;
+  HMODULE module = nullptr;
+};
+inline std::atomic_bool save_active{false};
+inline std::atomic_uint64_t failed_saves{0};
+
+inline void CALLBACK SaveObservation(PTP_CALLBACK_INSTANCE instance, void* pointer) noexcept {
+  std::unique_ptr<SaveWork> work(static_cast<SaveWork*>(pointer));
+  FreeLibraryWhenCallbackReturns(instance, work->module);
+  bool saved = false;
+  try {
+    auto& item = work->snapshot;
+    if (item.adapter.available) {
+      const auto hardware = ResolveReportAdapter(item.adapter.luid);
+      if (hardware.resolved) {
+        item.report.gpu = hardware.gpu;
+        item.report.driver = hardware.driver;
+      }
+    }
+    auto rules = db::ContributionRules(item.learned_key, item.report.api, item.report.route);
+    saved = community::Persist(contribution_root(), {{"report", submission::ObservedReport(item.report)},
+        {"identity", std::move(item.identity)}, {"observations", std::move(item.evidence)}, {"rules", std::move(rules)}});
+  } catch (...) {}
+  if (!saved) ++failed_saves;
+  save_active.store(false);
+}
+
+// The existing selected-output present owner supplies live receipts even when
+// the menu was never opened. Only semantic transitions enqueue disk work.
+inline void Observe(reshade::api::effect_runtime* runtime) noexcept {
+  static std::atomic_uint64_t next_ms{0};
+  static std::string previous;
+  static uint64_t seen_failures = 0;
+  static std::mutex capture_mutex;
+  const uint64_t now = GetTickCount64();
+  uint64_t next = next_ms.load(std::memory_order_relaxed);
+  if (!runtime || now < next || save_active.load() || !next_ms.compare_exchange_strong(next, now + 2000)) return;
+  try {
+    std::unique_lock guard(capture_mutex, std::try_to_lock);
+    if (!guard.owns_lock()) return;
+    const auto view = db::SharedSnapshot();
+    if (view->learned_key.empty() || !view->public_identity.is_object() || view->api.empty()) return;
+    auto work = std::make_unique<SaveWork>();
+    auto& snapshot = work->snapshot;
+    if (!Capture(runtime, *view, &snapshot)) return;
+    // Continuous FPS/power changes within one semantic state are a metric
+    // sample, not thousands of independent compatibility reports.
+    auto signature = submission::ObservedReport(snapshot.report);
+    signature.erase("metrics");
+    const auto key = nlohmann::json::array({view->learned_key, view->learned_revision, view->public_identity,
+        std::move(signature), snapshot.evidence}).dump();
+    if (key == previous && seen_failures == failed_saves.load()) return;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&SaveObservation), &work->module)) return;
+    save_active.store(true);
+    auto* job = work.release();
+    if (!TrySubmitThreadpoolCallback(SaveObservation, job, nullptr)) {
+      work.reset(job);
+      FreeLibrary(work->module);
+      save_active.store(false);
+      return;
+    }
+    seen_failures = failed_saves.load();
+    previous = key;
+  } catch (...) {}
+}
+
+inline bool Begin(reshade::api::effect_runtime*) {
+  if (issue_report::worker_active.load()) return false;
+  Step expected = Step::kClosed;
+  if (!issue_report::step.compare_exchange_strong(expected, Step::kCompatibility)) return false;
+  editor = {};
+  Start(Action::INVENTORY);
   return true;
+}
+
+inline void BeginManual(reshade::api::effect_runtime* runtime) {
+  const auto snapshot = db::SharedSnapshot();
+  const auto& view = *snapshot;
+  Observation current;
+  Capture(runtime, view, &current);
+  editor.manual = true;
+  editor.adapter = current.adapter;
+  editor.report = std::move(current.report);
+  if (db::ValidId(view.game_id, true)) {
+    std::memcpy(editor.game_id, view.game_id.c_str(), view.game_id.size() + 1);
+    editor.identified_game_id = view.game_id;
+    editor.game_name_en = view.game_name_en;
+    editor.game_name_zh = view.game_name_zh;
+  }
+  Start(Action::COLLECT);
 }
 
 inline void Draw(reshade::api::effect_runtime* runtime, Step step, bool show_entry = true) {
   if (issue_report::worker_active.load()) {
-    ImGui::TextWrapped("%s", ui::Tr("Preparing report..."));
+    ImGui::TextWrapped("%s", ui::Tr("Preparing contribution..."));
+    if (editor.action == Action::CONTRIBUTE && ui::ActionButton(ui::Tr("Cancel pending upload"), "community_cancel_busy")) {
+      cancel_send.store(true);
+    }
     return;
   }
   if (step == Step::kClosed) {
@@ -291,8 +433,59 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step, bool show_ent
     return;
   }
 
-  auto& input = editor.report;
   ui::SectionCaption("Contribute my game results", nullptr, false);
+  if (!editor.manual) {
+    const auto& info = editor.inventory;
+    ImGui::TextWrapped("%s", ui::Tr("Send new results from this and previously played games to the private review inbox. No account, logs or screenshots."));
+    ImGui::TextWrapped("%s: %zu   %s: %zu", ui::Tr("Games"), info.games, ui::Tr("Observations and candidates"), info.records);
+    ImGui::BeginDisabled(info.records == 0 && info.pending == 0);
+    const bool send = ui::ActionButton(ui::Tr("Send anonymous game results"), "community_send_all");
+    ImGui::EndDisabled();
+    if (send) {
+      cancel_send.store(false);
+      Start(Action::CONTRIBUTE);
+      return;
+    }
+    if (info.pending) {
+      ImGui::TextWrapped("%s: %zu   %s: %zu", ui::Tr("Pending"), info.pending, ui::Tr("Received"), info.received);
+      ImGui::TextWrapped("%s", ui::Tr(community::ENDPOINT.empty() && private_send == default_private_send
+              ? "Saved locally. Online intake is not configured."
+              : "Some results are still pending. You can retry or export them."));
+      if (ui::ActionButton(ui::Tr("Export pending results"), "community_export")) { Start(Action::EXPORT_PENDING); return; }
+      if (ui::ActionButton(ui::Tr("Cancel pending upload"), "community_cancel")) { Start(Action::CANCEL); return; }
+    } else if (info.state == "received") {
+      ImGui::TextWrapped("%s", ui::Tr("Results received for private review."));
+    } else if (info.state == "failed") {
+      ImGui::TextWrapped("%s", ui::Tr("Could not prepare the contribution. Try again."));
+    } else if (!info.records) {
+      ImGui::TextWrapped("%s", ui::Tr("No new results to contribute."));
+    }
+    if (ui::TreeNode("community_details", ui::Tr("Contribution details"))) {
+      ImGui::TextWrapped("%s", ui::Tr("The submission includes technical data such as game and graphics hardware versions, but not textures, paths or device identifiers. New results require another click."));
+      for (const auto& summary : info.summaries) {
+        const auto& row = summary.at("report");
+        const auto& exe = summary.at("identity").at("executable");
+        const auto label = row.at("game_id").is_string() ? row.at("game_id").get<std::string>() :
+            exe.is_string() ? exe.get<std::string>() : std::string(ui::Tr("Unknown"));
+        const auto api = row.at("api").is_string() ? row.at("api").get<std::string>() : std::string{};
+        ImGui::TextWrapped("%s · %s", label.c_str(), api.c_str());
+        ImGui::TextWrapped("%s: %zu", ui::Tr("Calibration events"), summary.value("calibration_count", size_t{}));
+        ImGui::Indent();
+        for (const auto& [consumer, result] : row.at("results").items()) {
+          ImGui::TextWrapped("%s: %s", consumer.c_str(), result.at("status").get_ref<const std::string&>().c_str());
+        }
+        ImGui::Unindent();
+      }
+      if (info.invalid) ImGui::TextWrapped("%s: %zu", ui::Tr("Results excluded locally"), info.invalid);
+      ImGui::TreePop();
+    }
+    if (editor.notice) ImGui::TextWrapped("%s", ui::Tr(editor.notice));
+    if (editor.saved) ImGui::TextWrapped(ui::Tr("Saved: %s"), "%LOCALAPPDATA%/" NR_NEXUS_NAME "/Database/Reports/");
+    if (ui::ActionButton(ui::Tr("Manual report options"), "community_manual")) { BeginManual(runtime); return; }
+    if (ui::ActionButton(ui::Tr("Close"))) { editor = {}; issue_report::step = Step::kClosed; }
+    return;
+  }
+  auto& input = editor.report;
   // Keep the actual preview action above the longer description and fields.
   // An existing preview is reviewed in place; it is never submitted here.
   const bool valid = db::ValidId(editor.game_id, true);

@@ -46191,6 +46191,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
       monitor_status_output = MatchRuntimePresentOwner(runtime);
     }
   }
+  compatibility_report::Observe(runtime);
   PumpFgConfiguration();
   const auto routing = ReadInitialMfgPreferences();
   if (runtime && routing.pending_algorithm && !FgConfigurationPending()
