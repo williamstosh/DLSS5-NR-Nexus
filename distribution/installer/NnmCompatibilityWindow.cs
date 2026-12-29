@@ -2,11 +2,13 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Threading;
 using RowData = System.Collections.Generic.IDictionary<string,object>;
 
 namespace NexusSetup
@@ -23,6 +25,9 @@ namespace NexusSetup
             string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             bool isolated = fixture != null || !String.Equals(stateRoot, Path.Combine(local, "NR Nexus Manager"), StringComparison.OrdinalIgnoreCase);
             databaseRoot = isolated ? Path.Combine(stateRoot, "Database") : Path.Combine(local, "NR Nexus", "Database");
+            Closed += (s,e) => StopContributionWorker();
+            // Resume only batches explicitly authorized before this launch.
+            var resume = StartContribution(Community(), null);
             databaseLoading = true;
             try {
                 var baseline = await Task.Run(() => NnmDatabaseCache.Baseline(offlineAssets));
@@ -34,6 +39,7 @@ namespace NexusSetup
                 // no bearing on install, update, launch or renderer inspection.
                 Trace.TraceWarning("Scene Feed database: {0}", ex.GetType().Name);
             } finally { databaseLoading = false; }
+            try { await resume; } catch (Exception) { }
         }
 
         RowData SelectedDatabaseGame()
@@ -75,7 +81,7 @@ namespace NexusSetup
         {
             var lines = NnmDatabase.Features.Select(key => {
                 var result = report.Obj("results").Obj(key);
-                var status = T(ResultKeys[Array.IndexOf(NnmDatabase.Statuses, result.Str("status"))]);
+                var status = T(ResultKeys[Math.Max(0, Array.IndexOf(NnmDatabase.Statuses, result.Str("status")))]);
                 var info = new[] { result.Str("algorithm"), result.Str("path"),
                     result.Str("motion").Length == 0 ? "" : "M " + result.Str("motion"),
                     result.Str("depth").Length == 0 ? "" : "D " + result.Str("depth") };
@@ -119,15 +125,204 @@ namespace NexusSetup
             return button;
         }
 
+
+        Task communityTask;
+        CancellationTokenSource communityRunCancel;
+        bool communityClosing;
+
+        NnmCommunity Community()
+        {
+            string root = databaseRoot;
+            if (root == null) {
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                bool isolated = fixture != null || !String.Equals(stateRoot, Path.Combine(local, "NR Nexus Manager"), StringComparison.OrdinalIgnoreCase);
+                root = isolated ? Path.Combine(stateRoot, "Database") : Path.Combine(local, "NR Nexus", "Database");
+            }
+            return new NnmCommunity(Path.Combine(root, "Contribution"));
+        }
+
+        Task StartContribution(NnmCommunity store, Func<bool> authorize, Func<string, CommunityResponse> send = null)
+        {
+            if (communityClosing) return Task.FromResult(false);
+            if (communityTask != null && !communityTask.IsCompleted) return communityTask;
+            if (communityRunCancel != null) communityRunCancel.Dispose();
+            var cancellation = new CancellationTokenSource();
+            communityRunCancel = cancellation;
+            communityTask = Task.Run(() => {
+                if (authorize == null || authorize())
+                    store.Run(cancellation.Token, send);
+                else
+                    throw new IOException("Could not save the contribution queue.");
+            });
+            return communityTask;
+        }
+
+        void StopContributionWorker()
+        {
+            communityClosing = true;
+            if (communityTask != null && !communityTask.IsCompleted && communityRunCancel != null)
+                communityRunCancel.Cancel();
+        }
+
+        string ContributionSummary(RowData item)
+        {
+            var report = item.Obj("report");
+            var identity = item.Obj("identity");
+            if (report == null) return "";
+            string gameId = report.Str("game_id");
+            var entry = identity.Str("platform") == "steam" ? new GameEntry { Store = "Steam", Id = identity.Str("app_id") } : null;
+            var profile = database == null ? null : database.Match(entry, identity.Str("executable"));
+            if (profile != null && profile.Str("game_id") != gameId) profile = null;
+            string name = profile != null ? LocalText(profile.Obj("name")) : gameId;
+            if (String.IsNullOrEmpty(name))
+                name = identity.Str("executable") + " (" + T("Unknown") + ")";
+            string observations = String.Join("\n", item.Rows("observations").Select(o =>
+                o.Str("consumer").ToUpperInvariant() + "  " + o.Str("field") + ": " + o.Str("status") +
+                (o.Str("source").Length == 0 ? "" : "  ·  " + o.Str("source"))));
+            return name + "\n" + ReportSummary(report) + "\n" + T("Scene Feed rules") + ": " + item.Str("rule_count") +
+                "  ·  " + T("Calibration events") + ": " + item.Str("calibration_count") +
+                (observations.Length == 0 ? "" : "\n" + observations);
+        }
+
+        internal void AddContribution(Window dialog, StackPanel body, NnmCommunity store, Func<string, CommunityResponse> send = null)
+        {
+            var title = Label(T("Contribute my game results"), 22);
+            title.FontWeight = FontWeights.SemiBold;
+            body.Children.Add(title);
+            var description = Label(T("Send new results from this and previously played games to the private review inbox. No account, logs or screenshots."), 14, Muted);
+            description.Margin = new Thickness(0, 6, 0, 6);
+            body.Children.Add(description);
+            body.Children.Add(Label(T("The submission includes technical data such as game and graphics hardware versions, but not textures, paths or device identifiers. New results require another click."), 13, Muted));
+            body.Children.Add(Label(T("The network provider handles the connection. Nexus does not store a network address as a contributor identity."), 13, Muted));
+            var count = Label(T("Preparing contribution..."), 15);
+            count.Name = "CommunityCounts";
+            count.Margin = new Thickness(0, 12, 0, 6);
+            body.Children.Add(count);
+            var status = Label("", 14, Accent);
+            status.Name = "CommunityStatus";
+            status.Margin = new Thickness(0, 4, 0, 8);
+            body.Children.Add(status);
+            var actions = new WrapPanel();
+            body.Children.Add(actions);
+            var details = new Expander { Name = "ContributionDetails", Header = T("Contribution details"),
+                Foreground = Text, Margin = new Thickness(0, 6, 0, 12) };
+            AutomationProperties.SetName(details, T("Contribution details"));
+            var detailList = Stack();
+            details.Content = detailList;
+            body.Children.Add(details);
+            bool refreshing = false, refreshAgain = false, closed = false, localAction = false;
+            Button submit = null, retry = null, export = null, cancelUpload = null;
+            CommunityPreview latest = null;
+            Func<Task> refresh = async () => {
+                if (closed) return;
+                if (refreshing) { refreshAgain = true; return; }
+                refreshAgain = false;
+                refreshing = true;
+                try {
+                    var value = await Task.Run(() => store.Preview());
+                    if (closed) return;
+                    latest = value;
+                    bool running = communityTask != null && !communityTask.IsCompleted;
+                    count.Text = T("Games") + ": " + value.Games + "    ·    " +
+                        T("Observations and candidates") + ": " + (value.ObservationCount + value.RuleCount) + "\n" +
+                        T("Calibration events") + ": " + value.CalibrationCount + "\n" +
+                        T("Received") + ": " + value.Received + "    ·    " + T("Pending") + ": " + value.Pending +
+                        (value.Invalid == 0 ? "" : "\n" + T("Results excluded locally") + ": " + value.Invalid);
+                    if (value.Pending != 0 && !value.Configured && send == null) {
+                        status.Text = T("Saved locally. Online intake is not configured.");
+                    } else if (running || localAction) {
+                        status.Text = T("Preparing contribution...");
+                    } else if (value.Pending != 0 || value.State == "failed") {
+                        status.Text = T("Some results are still pending. You can retry or export them.");
+                    } else if (value.State == "received" && value.Received != 0) {
+                        status.Text = T("Results received for private review.");
+                    } else if (value.Records == 0) {
+                        status.Text = T("No new results to contribute.");
+                    } else {
+                        status.Text = "";
+                    }
+                    submit.IsEnabled = !running && !localAction && value.Records > 0;
+                    retry.IsEnabled = !running && !localAction && value.Pending > 0 && (value.Configured || send != null);
+                    cancelUpload.IsEnabled = !localAction && value.State == "active" && value.Pending > 0;
+                    export.IsEnabled = !localAction && value.Pending > 0;
+                    if (details.IsExpanded) {
+                        detailList.Children.Clear();
+                        foreach (var item in value.Summaries) {
+                            var summary = Label(ContributionSummary(item), 14);
+                            summary.Margin = new Thickness(0, 4, 0, 12);
+                            detailList.Children.Add(summary);
+                        }
+                        if (value.Invalid != 0)
+                            detailList.Children.Add(Label(T("Results excluded locally") + ": " + value.Invalid, 13, Muted));
+                    }
+                } catch (Exception) {
+                    if (!closed) status.Text = T("Some results are still pending. You can retry or export them.");
+                } finally { refreshing = false; }
+            };
+            Func<bool, Task> start = async retryOnly => {
+                submit.IsEnabled = retry.IsEnabled = false;
+                status.Text = T("Preparing contribution...");
+                try {
+                    await StartContribution(store, retryOnly ? (Func<bool>)store.Retry : store.Freeze, send);
+                } catch (Exception) {
+                    if (!closed) status.Text = T("Some results are still pending. You can retry or export them.");
+                } finally { await refresh(); }
+            };
+            submit = Btn("Send anonymous game results", "SendAnonymousGameResults", async () => await start(false), true);
+            retry = Btn("Retry pending results", "RetryCommunityResults", async () => await start(true));
+            cancelUpload = Btn("Cancel pending upload", "CancelCommunityUpload", async () => {
+                localAction = true;
+                try {
+                    if (await Task.Run(() => store.Cancel())) {
+                        if (communityRunCancel != null && communityTask != null && !communityTask.IsCompleted)
+                            communityRunCancel.Cancel();
+                    }
+                } finally { localAction = false; await refresh(); }
+            });
+            export = Btn("Export pending results", "ExportCommunityResults", async () => {
+                using (var picker = new System.Windows.Forms.FolderBrowserDialog()) {
+                    picker.Description = T("Export pending results");
+                    if (picker.ShowDialog() != System.Windows.Forms.DialogResult.OK) return;
+                    localAction = true;
+                    try {
+                        status.Text = T(await Task.Run(() => store.Export(picker.SelectedPath)) ? "Saved" :
+                            "Could not export pending results. Check the save folder or try again.");
+                    } finally { localAction = false; }
+                }
+            });
+            foreach (var b in new[] { submit, retry, cancelUpload, export }) {
+                b.IsEnabled = false;
+                actions.Children.Add(b);
+            }
+            details.Expanded += async (s,e) => await refresh();
+            // While a transfer is in progress, show real journal counts even
+            // if the other host is doing the sending. No polling while closed.
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            timer.Tick += async (s,e) => {
+                if (refreshAgain || latest == null || (latest.State == "active" && (latest.Configured || send != null)) || communityTask != null && !communityTask.IsCompleted)
+                    await refresh();
+            };
+            dialog.Loaded += async (s,e) => { timer.Start(); await refresh(); };
+            dialog.Closed += (s,e) => { closed = true; timer.Stop(); };
+        }
+
         void ShowCompatibility()
         {
-            if (selected == null) return;
-            var dialog = Dialog(T("Compatibility"), 720, 540);
+
+            var dialog = Dialog(T("Compatibility"), 760, 660);
             StackPanel body;
             WrapPanel actions;
             CompatibilityLayout(dialog, out body, out actions);
+            AddContribution(dialog, body, Community());
+            if (selected == null) {
+                actions.Children.Add(CloseDialog(dialog, "CloseCompatibility"));
+                dialog.ShowDialog();
+                return;
+            }
             var game = SelectedDatabaseGame();
-            body.Children.Add(Label(selected.Name, 24));
+            var gameHeading = Label(selected.Name, 20);
+            gameHeading.Margin = new Thickness(0, 10, 0, 4);
+            body.Children.Add(gameHeading);
             if (game != null) {
                 var facts = new[] { game.Str("game_id"), game.Str("engine"), game.Str("engine_version"), "Scene Feed v" + database.Version };
                 body.Children.Add(Label(String.Join("  ·  ", facts.Where(s => s.Length > 0)), 14, Muted));
@@ -158,7 +353,7 @@ namespace NexusSetup
                 body.Children.Add(choices);
                 body.Children.Add(summary);
             }
-            actions.Children.Add(Btn("Submit compatibility report", "SubmitCompatibilityReport", () => EditCompatibilityReport(dialog), true));
+            actions.Children.Add(Btn("Manual report options", "SubmitCompatibilityReport", () => EditCompatibilityReport(dialog)));
             actions.Children.Add(CloseDialog(dialog, "CloseCompatibility"));
             dialog.ShowDialog();
         }

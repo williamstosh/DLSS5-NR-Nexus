@@ -208,7 +208,7 @@ namespace NexusSetup
             var opTitle=Label("NR Nexus",22);opTitle.FontWeight=FontWeights.SemiBold;Col(header,opTitle,0);
             compatibility=Btn("Compatibility","GameCompatibility",ShowCompatibility);
             compatibility.Content=Label(T("Compatibility"),13);compatibility.HorizontalAlignment=HorizontalAlignment.Right;
-            compatibility.Margin=new Thickness(6,0,0,0);compatibility.IsEnabled=selected!=null;Col(header,compatibility,1);Row(card,header,0);
+            compatibility.Margin=new Thickness(6,0,0,0);compatibility.IsEnabled=true;Col(header,compatibility,1);Row(card,header,0);
             components=Stack();components.Margin=new Thickness(0,6,0,4);
             var scroll=new ScrollViewer{Content=components,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};Row(card,scroll,1);
             controls=Stack();progress=new ProgressBar{Height=5,Visibility=Visibility.Collapsed,Foreground=Accent,Margin=new Thickness(0,4,0,2)};
@@ -344,7 +344,7 @@ namespace NexusSetup
         void ShowSelection()
         {
             RefreshManagerUpdateButton();
-            compatibility.IsEnabled=selected!=null;
+            compatibility.IsEnabled=true;
             if(selected==null){heading.Text=T("Select a game");return;}
             heading.Text=selected.Name;sourceLabel.Text=selected.Store;
             metadata.Text=plan==null?(target==null?T("Choose renderer"):T("Preparing…")):
