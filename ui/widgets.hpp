@@ -537,13 +537,15 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
   }
   // Metrics may sit beside the profiles, but the interactive monitor action
   // belongs after both profile rows in the same spatial navigation domain.
-  ImGui::SetCursorPos(ImVec2(action_x, (std::max)(y, action_y)));
   const std::string label = std::string(Tr("Monitor"))
       + (!monitor_hotkey.empty() ? " · " + monitor_hotkey : "") + (warnings != 0 ? " !" : "");
   const ImVec2 padding = ImGui::GetStyle().FramePadding;
-  const float button_width = action_width;
+  const float button_width = (std::min)(action_width, ImGui::CalcTextSize(label.c_str()).x + padding.x * 2.f);
   const float wrap = (std::max)(1.f, button_width - padding.x * 2.f);
   const auto text_size = ImGui::CalcTextSize(label.c_str(), nullptr, false, wrap);
+  // Keep the action below every official/custom row while letting it sit
+  // visually at the right-hand end of the compact performance group.
+  ImGui::SetCursorPos(ImVec2(action_x + action_width - button_width, (std::max)(y, action_y)));
   const bool open = ImGui::Button("###status_details", ImVec2(button_width, text_size.y + padding.y * 2.f));
   controller::Track("status_details");
   const auto at = ImGui::GetItemRectMin();

@@ -2111,6 +2111,24 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
         check(nav_context->NavId == item.id, "controller fixture focuses the selected real widget");
       };
+      // Focus a known actual official button, then drive the same physical
+      // D-pad samples used by the player. The right-aligned action must not
+      // jump ahead of the custom preset row.
+      const auto official = find(ui::Tr("Max"));
+      const auto custom = custom_slot_button(5);
+      const auto monitor = find("status_details");
+      focus_item(official);
+      press(XINPUT_GAMEPAD_DPAD_DOWN);
+      if (nav_context->NavId != custom.id) {
+        std::printf("overview after Max: actual=%08x custom=%08x monitor=%08x\n",
+                    nav_context->NavId, custom.id, monitor.id);
+      }
+      check(nav_context->NavId == custom.id, "Down from the official Max preset reaches the actual Custom 3 slot");
+      press(XINPUT_GAMEPAD_DPAD_DOWN);
+      if (nav_context->NavId != monitor.id) {
+        std::printf("overview after Custom 3: actual=%08x monitor=%08x\n", nav_context->NavId, monitor.id);
+      }
+      check(nav_context->NavId == monitor.id, "Down from Custom 3 reaches the compact monitor action");
       focus_item(find("open_presets"));
       press(XINPUT_GAMEPAD_A);
       check(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel),
@@ -2323,6 +2341,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto* body = menu_settings_window();
       const auto monitor = find("status_details");
       const auto custom = find("##custom_slot");
+      check(monitor.rect.GetWidth() < menu_settings_window()->InnerRect.GetWidth() * .75f,
+            "the Overview monitor action is a compact right-aligned button, not a full-width bar");
       check(std::ranges::none_of(items, [](const auto& entry) {
         return entry.second.label.ends_with("###open_nexus_window");
       }), "the floating-window action is no longer duplicated in Overview");
