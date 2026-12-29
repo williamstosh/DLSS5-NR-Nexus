@@ -47622,6 +47622,8 @@ inline void LoadUpdateConfiguration() {
   };
   update::Settings settings;
   settings.auto_check = read("AutoCheck") != "0";
+  settings.auto_database = read("AutoDatabaseUpdate") != "0";
+  settings.notify_updates = read("NotifyUpdates") != "0";
   auto directory = read("DownloadDirectory");
   // ReShade exposes comma-separated INI values as a NUL-separated array.
   std::replace(directory.begin(), directory.end(), '\0', ',');
@@ -47643,7 +47645,8 @@ inline void LoadUpdateConfiguration() {
 }
 
 inline void OnUpdateInit(reshade::api::effect_runtime*) {
-  if (update::OnStartup()) scene_feed::database::CheckForUpdates();
+  update::OnStartup();
+  if (update::GetSnapshot().settings.auto_database) scene_feed::database::CheckForUpdates(true);
 }
 
 inline void OnUpdatePresent(reshade::api::effect_runtime* runtime) {
@@ -47672,6 +47675,8 @@ inline void OnUpdatePresent(reshade::api::effect_runtime* runtime) {
   const auto directory = settings->download_directory.u8string();
   const std::string utf8_directory(directory.begin(), directory.end());
   configuration::Set(nullptr, kUpdateConfigSection, "AutoCheck", settings->auto_check);
+  configuration::Set(nullptr, kUpdateConfigSection, "AutoDatabaseUpdate", settings->auto_database);
+  configuration::Set(nullptr, kUpdateConfigSection, "NotifyUpdates", settings->notify_updates);
   configuration::Set(nullptr, kUpdateConfigSection, "DownloadDirectory", utf8_directory.c_str());
   configuration::Set(nullptr, kUpdateConfigSection, "NextAutoCheckUtc", settings->next_auto_check_utc);
 }

@@ -64,6 +64,10 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
   ImGui::PushID("nr_updates");
   ImGui::BeginGroup();
   SubCaption(text::kUpdateHeading);
+  bool notify = snapshot.settings.notify_updates;
+  if (Checkbox(Tr("Update notifications"), &notify)) update::SetNotifyUpdates(notify);
+
+  SubCaption("Plugin");
   ImGui::TextWrapped(Tr(text::kUpdateCurrentVersion), NR_NEXUS_VERSION);
   bool auto_check = snapshot.settings.auto_check;
   if (Checkbox(Tr(text::kUpdateAutoCheck), &auto_check)) {
@@ -71,9 +75,7 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
   }
   const bool rate_limited = snapshot.retry_after_utc > 0 && snapshot.retry_after_utc > update::UtcNow();
   ImGui::BeginDisabled(snapshot.busy || rate_limited);
-  if (ActionButton(Tr(text::kUpdateCheck), "update_check")) {
-    if (update::StartCheck()) scene_feed::database::CheckForUpdates();
-  }
+  if (ActionButton(Tr(text::kUpdateCheck), "update_check")) update::StartCheck();
   ImGui::EndDisabled();
   const char* check_label = text::kUpdateUnchecked;
   switch (snapshot.check_state) {
@@ -96,6 +98,23 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
   }
 
   ImGui::Spacing();
+  SubCaption("Scene database");
+  const auto database = scene_feed::database::SharedSnapshot();
+  ImGui::TextWrapped(Tr(text::kUpdateCurrentVersion),
+                     database->data_version ? std::to_string(database->data_version).c_str() : Tr("Unknown"));
+  bool auto_database = snapshot.settings.auto_database;
+  if (Checkbox(Tr("Update database automatically"), &auto_database)) update::SetAutoDatabase(auto_database);
+  ImGui::BeginDisabled(database->update_checking);
+  if (ActionButton(Tr("Check database updates"), "database_update_check")) scene_feed::database::CheckForUpdates();
+  ImGui::EndDisabled();
+  if (database->update_checking) ImGui::TextWrapped("%s", Tr(text::kUpdateChecking));
+  else if (database->update_failed) ImGui::TextWrapped("%s", Tr("Could not check for rule updates."));
+  else if (database->pending_version) ImGui::TextWrapped(Tr("Version %s takes effect on the next launch."),
+                                                        std::to_string(database->pending_version).c_str());
+  else ImGui::TextWrapped("%s", Tr(database->update_checked ? "Database is up to date." : text::kUpdateUnchecked));
+
+  ImGui::Spacing();
+  SubCaption("Plugin download");
   const auto& directory = (snapshot.settings.download_directory.empty()
                                ? snapshot.addon_directory : snapshot.settings.download_directory);
   draw_path(text::kUpdateDirectory, directory);

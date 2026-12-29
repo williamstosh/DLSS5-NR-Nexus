@@ -43,6 +43,8 @@ struct Settings {
   bool auto_check = true;
   std::filesystem::path download_directory;
   int64_t next_auto_check_utc = 0;
+  bool auto_database = true;
+  bool notify_updates = true;
 };
 
 struct Snapshot {
@@ -147,10 +149,14 @@ class Service {
     return settings;
   }
 
-  void SetAutoCheck(bool enabled) {
+  void SetAutoCheck(bool enabled) { SetPreference(&Settings::auto_check, enabled); }
+  void SetAutoDatabase(bool enabled) { SetPreference(&Settings::auto_database, enabled); }
+  void SetNotifyUpdates(bool enabled) { SetPreference(&Settings::notify_updates, enabled); }
+
+  void SetPreference(bool Settings::* field, bool enabled) {
     const std::unique_lock lock(state_.mutex);
-    if (state_.snapshot.settings.auto_check != enabled) {
-      state_.snapshot.settings.auto_check = enabled;
+    if (state_.snapshot.settings.*field != enabled) {
+      state_.snapshot.settings.*field = enabled;
       state_.settings_dirty = true;
     }
   }
@@ -634,6 +640,8 @@ inline void Configure(const Settings& settings, const std::filesystem::path& add
 inline Snapshot GetSnapshot() { return internal::service.GetSnapshot(); }
 inline std::optional<Settings> TakeSettingsUpdate() { return internal::service.TakeSettingsUpdate(); }
 inline void SetAutoCheck(bool enabled) { internal::service.SetAutoCheck(enabled); }
+inline void SetAutoDatabase(bool enabled) { internal::service.SetAutoDatabase(enabled); }
+inline void SetNotifyUpdates(bool enabled) { internal::service.SetNotifyUpdates(enabled); }
 inline bool SetDownloadDirectory(const std::filesystem::path& path) { return internal::service.SetDownloadDirectory(path); }
 inline bool OnStartup(int64_t now_utc = UtcNow()) { return internal::service.Start(internal::TaskKind::CHECK, now_utc, true); }
 inline bool StartCheck(int64_t now_utc = UtcNow()) { return internal::service.Start(internal::TaskKind::CHECK, now_utc); }
