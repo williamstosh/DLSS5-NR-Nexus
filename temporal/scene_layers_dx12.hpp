@@ -171,6 +171,11 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
   if (dx11::Observing(list) && !SuppressCommandStateObservation()) {
     if (auto output = dx11::Find(list->get_device()->get_resource_from_view(view).handle)) {
       if (reinterpret_cast<ID3D11DeviceContext*>(list->get_native())->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (output->observation.enabled) {
+          ++output->observation.clears;
+        }
+#endif
         output->overlay.Clear();
       }
     }
@@ -350,6 +355,19 @@ struct Stream {
         if (copy) copy->recording.reset();
       });
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (staged && temporal_backend::xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(temporal_backend::xefg_stage_timing::Provider(), "SceneLayerStagedProbe", TraceLoggingLevel(5),
+          TraceLoggingUInt64(epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(color), "Color"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(staged), "Candidate"),
+          TraceLoggingUInt32(color->GetDesc().Format, "ColorFormat"),
+          TraceLoggingUInt32(staged->GetDesc().Format, "CandidateFormat"),
+          TraceLoggingString(detector->Reason(), "Reason"), TraceLoggingBool(detector->Spread(), "Spread"),
+          TraceLoggingBool(standing, "Standing"), TraceLoggingUInt64(reinterpret_cast<uintptr_t>(clean), "Clean"),
+          TraceLoggingUInt64(copy ? reinterpret_cast<uintptr_t>(copy->image.Get()) : 0, "Handoff"));
+    }
+#endif
     slot.inputs[0] = copy ? copy->image.Get() : nullptr;
     constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (clean && copy) native_fg_input::CopyGuideImage(slot.commands.Get(), copy->image.Get(), clean, read);

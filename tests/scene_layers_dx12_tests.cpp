@@ -68,6 +68,28 @@ void TestDx11Snapshot(int argc, char** argv) {
   const auto pixel = *static_cast<const uint32_t*>(mapped.pData);
   context->Unmap(read.Get(), 0);
   Check(pixel == 0xff0000ffu, "DX11 BGRA pre-overlay pixels");
+
+  auto redirected = output.shape;
+  redirected.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  ComPtr<ID3D11Texture2D> clone;
+  ComPtr<ID3D11RenderTargetView> clone_view;
+  Check(SUCCEEDED(device->CreateTexture2D(&redirected, nullptr, &clone))
+        && SUCCEEDED(device->CreateRenderTargetView(clone.Get(), nullptr, &clone_view)), "DX11 redirected render target");
+  context->OMSetRenderTargets(1, clone_view.GetAddressOf(), nullptr);
+  output.overlay.Scene(static_cast<uintptr_t>(output.buffer));
+#if defined(NR_NEXUS_DEV_CONTROL)
+  output.observation.enabled = true;
+#endif
+  hud::dx11::Observe(context.Get(), &output, 6, 1);
+  Check(!output.overlay.Complete(static_cast<uintptr_t>(output.buffer)) && !output.NothingOver(),
+        "DX11 redirected draw cannot reuse the previous buffer snapshot");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(output.observation.attempts == 1 && !output.observation.saved
+        && output.observation.target == reinterpret_cast<uintptr_t>(clone.Get())
+        && output.observation.first_target == output.observation.target && output.observation.first_format == redirected.Format
+        && output.observation.texture.Format == redirected.Format && output.observation.view_format == redirected.Format,
+        "DX11 layer trace identifies the native redirected RTV");
+#endif
 }
 
 void TestDraws() {

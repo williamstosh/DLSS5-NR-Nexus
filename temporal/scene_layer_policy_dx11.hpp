@@ -10,6 +10,7 @@
 #include <wrl/client.h>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/layer_policy.h"
+#include "dev_xefg_stage_timing.hpp"
 
 namespace renodx::addons::dlss5::internal::scene_layers::dx11 {
 namespace layers = ::scene_feed::layers;
@@ -20,6 +21,18 @@ struct Output {
   D3D11_TEXTURE2D_DESC shape{};
   layers::Sequence overlay;
   ComPtr<ID3D11Texture2D> before;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // A ReShade bind can name the application's buffer even when another
+  // add-on has redirected the native draw. Keep both identities for one turn.
+  struct Observation {
+    bool enabled = false;
+    uint32_t binds = 0, opaque = 0, alpha = 0, unknown = 0, partial = 0;
+    uint32_t copies = 0, clears = 0, attempts = 0, saved = 0;
+    uintptr_t first_target = 0, target = 0;
+    DXGI_FORMAT first_format = DXGI_FORMAT_UNKNOWN, view_format = DXGI_FORMAT_UNKNOWN;
+    D3D11_TEXTURE2D_DESC texture{};
+  } observation;
+#endif
 
   // OutputPresented: a complete picture was actually put there and no
   // later colour draw covered it. A missed/failed snapshot is not quiet.
@@ -50,12 +63,39 @@ inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t verti
   bool colourless = false;
   const auto kind = Kind(context, &colourless);
   if (colourless) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  auto& observation = output->observation;
+  if (observation.enabled) {
+    if (!observation.opaque && !observation.alpha && !observation.unknown) {
+      ComPtr<ID3D11RenderTargetView> first;
+      context->OMGetRenderTargets(1, &first, nullptr);
+      if (first) {
+        ComPtr<ID3D11Resource> image;
+        first->GetResource(&image);
+        D3D11_RENDER_TARGET_VIEW_DESC rtv{};
+        first->GetDesc(&rtv);
+        observation.first_target = reinterpret_cast<uintptr_t>(image.Get());
+        observation.first_format = rtv.Format;
+      }
+    }
+    switch (kind) {
+      case layers::Draw::Opaque: ++observation.opaque; break;
+      case layers::Draw::Alpha: ++observation.alpha; break;
+      default: ++observation.unknown; break;
+    }
+  }
+#endif
   auto& desc = output->shape;
   if (kind == layers::Draw::Opaque) {
     UINT count = 1;
     D3D11_VIEWPORT viewport{};
     context->RSGetViewports(&count, &viewport);
     if (count != 1 || !layers::Full(viewport, desc.Width, desc.Height)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (observation.enabled) {
+        ++observation.partial;
+      }
+#endif
       output->overlay.Clear();
       return;
     }
@@ -66,6 +106,22 @@ inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t verti
   ComPtr<ID3D11Resource> target;
   context->OMGetRenderTargets(1, &view, nullptr);
   if (view) view->GetResource(&target);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (observation.enabled) {
+    ++observation.attempts;
+    observation.target = reinterpret_cast<uintptr_t>(target.Get());
+    D3D11_RENDER_TARGET_VIEW_DESC rtv{};
+    if (view) {
+      view->GetDesc(&rtv);
+    }
+    observation.view_format = rtv.Format;
+    observation.texture = {};
+    ComPtr<ID3D11Texture2D> texture;
+    if (target && SUCCEEDED(target.As(&texture))) {
+      texture->GetDesc(&observation.texture);
+    }
+  }
+#endif
   if (!target || reinterpret_cast<uintptr_t>(target.Get()) != output->buffer) return;
   if (!output->before) {
     auto copy = desc;
@@ -82,6 +138,11 @@ inline void Observe(ID3D11DeviceContext* context, Output* output, uint32_t verti
   context->CopyResource(output->before.Get(), target.Get());
   if (predicate) context->SetPredication(predicate.Get(), value);
   output->overlay.saved = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (observation.enabled) {
+    ++observation.saved;
+  }
+#endif
 }
 
 }  // namespace renodx::addons::dlss5::internal::scene_layers::dx11

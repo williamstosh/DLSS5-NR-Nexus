@@ -40,6 +40,25 @@ struct Watch {
       if (item->buffer != color) continue;
       const bool kept = item->overlay.Complete(static_cast<uintptr_t>(color));
       if (nothing_over) *nothing_over = item->NothingOver();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const bool enabled = temporal_backend::xefg_stage_timing::Enabled();
+      const auto& observed = item->observation;
+      if (enabled && observed.enabled) {
+        TraceLoggingWrite(temporal_backend::xefg_stage_timing::Provider(), "SceneLayerDx11Take", TraceLoggingLevel(5),
+            TraceLoggingUInt64(color, "ApplicationColor"), TraceLoggingUInt32(item->shape.Format, "ApplicationFormat"),
+            TraceLoggingUInt64(observed.first_target, "FirstTarget"), TraceLoggingUInt32(observed.first_format, "FirstViewFormat"),
+            TraceLoggingUInt32(observed.binds, "Binds"), TraceLoggingUInt32(observed.opaque, "Opaque"),
+            TraceLoggingUInt32(observed.partial, "PartialViewport"), TraceLoggingUInt32(observed.alpha, "Alpha"),
+            TraceLoggingUInt32(observed.unknown, "Unknown"), TraceLoggingUInt32(observed.copies, "Copies"),
+            TraceLoggingUInt32(observed.clears, "Clears"), TraceLoggingUInt32(observed.attempts, "SaveAttempts"),
+            TraceLoggingUInt64(observed.target, "SaveTarget"), TraceLoggingUInt32(observed.view_format, "SaveViewFormat"),
+            TraceLoggingUInt32(observed.texture.Format, "SaveFormat"), TraceLoggingUInt32(observed.texture.Width, "SaveWidth"),
+            TraceLoggingUInt32(observed.texture.Height, "SaveHeight"), TraceLoggingUInt32(observed.saved, "Saved"),
+            TraceLoggingUInt32(item->overlay.draws, "FinalDraws"), TraceLoggingBool(item->NothingOver(), "Quiet"),
+            TraceLoggingUInt64(kept ? reinterpret_cast<uintptr_t>(item->before.Get()) : 0, "BeforeUi"));
+      }
+      item->observation = {.enabled = enabled};
+#endif
       item->overlay.Clear();
       if (kept) return item->before;
       return {};
@@ -67,6 +86,12 @@ inline void Bind(api::command_list* list, uint32_t count, const api::resource_vi
   if (count != 1 || !colors || !colors->handle) return;
   auto target = Find(list->get_device()->get_resource_from_view(*colors).handle);
   if (!target) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (reinterpret_cast<ID3D11DeviceContext*>(list->get_native())->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE
+      && target->observation.enabled) {
+    ++target->observation.binds;
+  }
+#endif
   if (!state) state = list->create_private_data<Bound>();
   state->output = target;
 }
@@ -85,6 +110,11 @@ inline void Copy(api::command_list* list, uint64_t buffer, const api::subresourc
   if (const auto output = Find(buffer)) {
     auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
     if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (output->observation.enabled) {
+      ++output->observation.copies;
+    }
+#endif
     if (!rect || (!rect->left && !rect->top && rect->right == output->shape.Width && rect->bottom == output->shape.Height)) {
       output->overlay.Scene(static_cast<uintptr_t>(buffer));
     } else output->overlay.Clear();
