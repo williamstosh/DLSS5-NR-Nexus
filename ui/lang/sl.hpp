@@ -3009,6 +3009,7 @@ inline constexpr Translation kSl[] = {
     {"Controller", "Igralni plošček"},
     {"Interface animations", "Animacije vmesnika"},
     {"Windows animation preferences are also respected.", "Upoštevane so tudi nastavitve animacij sistema Windows."},
+    {"Additional controller buttons", "Dodatni gumbi krmilnika"},
     {"Controller icon theme", "Tema ikon krmilnika"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Ročno narisano Nexus"},

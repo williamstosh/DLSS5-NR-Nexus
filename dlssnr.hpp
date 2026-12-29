@@ -45779,6 +45779,17 @@ inline void DrawSectionControllerSettings(const ui::PanelText& text) {
   key(style==4?.25f:.41f,.76f,XINPUT_GAMEPAD_LEFT_THUMB,font*1.25f);
   key(style==4?.75f:.59f,.76f,XINPUT_GAMEPAD_RIGHT_THUMB,font*1.25f);
   ImGui::Dummy(ImVec2(width, height));
+  if(pad::devices::active.slot<XUSER_MAX_COUNT){
+    const uint32_t additional=pad::devices::provider4.AvailableExtended(pad::devices::active.slot);
+    if(additional){
+      ui::RowLabel("Additional controller buttons");
+      for(uint32_t bit=pad::kPaddleLeft1;bit<=pad::kLastButton;bit<<=1){
+        if(!(additional&bit))continue;
+        ui::DrawShortcutGlyph({bit,style});
+        if(additional&~((bit<<1)-1u))ui::SameLineIfFits(ImGui::GetFontSize()*2.f);
+      }
+    }
+  }
   ImGui::TextWrapped("%s", ui::Tr("Shoulders: switch pages. D-pad or left stick: focus and adjust. Right stick: scroll."));
   ui::DrawShortcutGlyph({pad::ConfirmButton(),style});
   ImGui::SameLine(); ImGui::TextUnformatted(ui::Tr("Confirm"));

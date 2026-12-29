@@ -3009,6 +3009,7 @@ inline constexpr Translation kTh[] = {
     {"Controller", "คอนโทรลเลอร์"},
     {"Interface animations", "ภาพเคลื่อนไหวของอินเทอร์เฟซ"},
     {"Windows animation preferences are also respected.", "เคารพการตั้งค่าภาพเคลื่อนไหวของ Windows ด้วย"},
+    {"Additional controller buttons", "ปุ่มคอนโทรลเลอร์เพิ่มเติม"},
     {"Controller icon theme", "ธีมไอคอนคอนโทรลเลอร์"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Nexus วาดด้วยมือ"},

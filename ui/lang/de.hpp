@@ -3009,6 +3009,7 @@ inline constexpr Translation kDe[] = {
     {"Controller", "Controller"},
     {"Interface animations", "Oberflächenanimationen"},
     {"Windows animation preferences are also respected.", "Die Windows-Animationseinstellungen werden ebenfalls berücksichtigt."},
+    {"Additional controller buttons", "Zusätzliche Controller-Tasten"},
     {"Controller icon theme", "Controller-Symboldesign"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Nexus handgezeichnet"},

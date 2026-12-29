@@ -27,6 +27,7 @@ struct ChordGlyph {
 };
 
 inline float ButtonGlyphWidth(uint32_t button, float height) {
+  if(button&(kPaddleLeft1|kPaddleLeft2|kPaddleRight1|kPaddleRight2|kSystemGuide|kSystemShare))return height*1.45f;
   if (button == XINPUT_GAMEPAD_LEFT_SHOULDER || button == XINPUT_GAMEPAD_RIGHT_SHOULDER
       || button == kLeftTrigger || button == kRightTrigger) return height * 1.12f;
   return height;
@@ -54,6 +55,11 @@ inline void DrawGlyphLegend(ImDrawList* draw, ImVec2 center, float size, std::st
       case 'R': line(.10f,0,.10f,1); line(.1f,0,.62f,0); line(.62f,0,.90f,.20f);
         line(.90f,.20f,.90f,.36f); line(.9f,.36f,.62f,.52f); line(.62f,.52f,.10f,.52f); line(.48f,.52f,.94f,1); break;
       case 'T': line(.02f,0,.98f,0); line(.5f,0,.5f,1); break;
+      case 'P': line(.10f,0,.10f,1); line(.10f,0,.65f,0); line(.65f,0,.92f,.20f);
+        line(.92f,.20f,.65f,.47f); line(.65f,.47f,.10f,.47f); break;
+      case 'G': line(.9f,.1f,.30f,0);line(.30f,0,.08f,.28f);line(.08f,.28f,.08f,.75f);
+        line(.08f,.75f,.30f,1);line(.30f,1,.9f,.9f);line(.9f,.9f,.9f,.52f);line(.9f,.52f,.50f,.52f);break;
+      case '4': line(.72f,0,.10f,.64f);line(.10f,.64f,.94f,.64f);line(.72f,0,.72f,1);break;
       case 'S': line(.94f,0,.25f,0); line(.25f,0,.06f,.22f); line(.06f,.22f,.20f,.42f);
         line(.20f,.42f,.82f,.58f); line(.82f,.58f,.96f,.76f); line(.96f,.76f,.75f,1); line(.75f,1,.06f,1); break;
       case 'Z': line(.06f,0,.94f,0); line(.94f,0,.06f,1); line(.06f,1,.94f,1); break;
@@ -78,6 +84,19 @@ inline void DrawNexusButtonGlyph(ImDrawList* draw, ImVec2 at, float h, uint32_t 
   const bool shoulder = button == XINPUT_GAMEPAD_LEFT_SHOULDER || button == XINPUT_GAMEPAD_RIGHT_SHOULDER;
   const bool trigger = button == kLeftTrigger || button == kRightTrigger;
   const bool stick = button == XINPUT_GAMEPAD_LEFT_THUMB || button == XINPUT_GAMEPAD_RIGHT_THUMB;
+  if(button&kExtendedButtons){
+    // Named paddle positions are the public API labels, not a guessed
+    // top/bottom physical Elite mapping. Use compact, shared outlined chips.
+    const std::string_view label=button==kSystemGuide?"G":button==kSystemShare?"SH":ButtonName(button,style);
+    draw->AddRect(pos(.04f,.15f),pos(.96f,.85f),colors.outline,h*.13f,0,stroke);
+    if(button==kSystemShare){
+      draw->AddLine(pos(.5f,.32f),pos(.5f,.64f),colors.ink,stroke);
+      draw->AddLine(pos(.5f,.32f),pos(.34f,.48f),colors.ink,stroke);
+      draw->AddLine(pos(.5f,.32f),pos(.66f,.48f),colors.ink,stroke);
+      draw->AddLine(pos(.31f,.66f),pos(.69f,.66f),colors.ink,stroke);
+    }else DrawGlyphLegend(draw,pos(.5f,.5f),h*.40f,label,colors.ink);
+    return;
+  }
   if (face) {
     outline(.5f,.5f,.455f);
     if (IsPlayStationStyle(style)) {
@@ -192,7 +211,7 @@ inline const kenney::Icon* KenneyButton(uint32_t button, uint32_t style) {
 }
 inline void DrawButtonGlyph(ImDrawList* draw, ImVec2 at, float h, uint32_t button,
                             uint32_t style, const GlyphColors& colors) {
-  if(glyph_theme.load(std::memory_order_relaxed)!=0){
+  if((button&kExtendedButtons)||glyph_theme.load(std::memory_order_relaxed)!=0){
     DrawNexusButtonGlyph(draw,at,h,button,style,colors);return;
   }
   const auto* icon=KenneyButton(button,style);
@@ -212,7 +231,7 @@ inline void DrawButtonGlyph(ImDrawList* draw, ImVec2 at, float h, uint32_t butto
 }
 inline float ChordGlyphWidth(uint32_t buttons,float height) {
   float width=0.f;
-  for(uint32_t bit=1;bit<=kRightTrigger;bit<<=1) {
+  for(uint32_t bit=1;bit<=kLastButton;bit<<=1) {
     if(!(buttons&bit)||!(kButtons&bit)) continue;
     if(width>0.f) width+=height*.48f;
     width+=ButtonGlyphWidth(bit,height);
@@ -221,7 +240,7 @@ inline float ChordGlyphWidth(uint32_t buttons,float height) {
 }
 inline void DrawChordGlyphs(ImDrawList* draw,ImVec2 at,uint32_t buttons,uint32_t style,float height,const GlyphColors& colors) {
   float x=at.x;
-  for(uint32_t bit=1;bit<=kRightTrigger;bit<<=1) {
+  for(uint32_t bit=1;bit<=kLastButton;bit<<=1) {
     if(!(buttons&bit)||!(kButtons&bit)) continue;
     if(x!=at.x) {
       const float mx=x+height*.24f,y=at.y+height*.5f,arm=height*.10f;

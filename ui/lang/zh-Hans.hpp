@@ -3019,6 +3019,7 @@ inline constexpr Translation kZhHans[] = {
     {"Controller", "手柄"},
     {"Interface animations", "界面动效"},
     {"Windows animation preferences are also respected.", "同时遵循 Windows 的动画偏好。"},
+    {"Additional controller buttons", "手柄扩展按键"},
     {"Controller icon theme", "手柄图标主题"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Nexus 手绘"},

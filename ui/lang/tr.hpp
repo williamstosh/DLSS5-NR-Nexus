@@ -3009,6 +3009,7 @@ inline constexpr Translation kTr[] = {
     {"Controller", "Kontrolcü"},
     {"Interface animations", "Arayüz animasyonları"},
     {"Windows animation preferences are also respected.", "Windows animasyon tercihleri de dikkate alınır."},
+    {"Additional controller buttons", "Ek kontrolcü düğmeleri"},
     {"Controller icon theme", "Kontrolcü simge teması"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Nexus el çizimi"},

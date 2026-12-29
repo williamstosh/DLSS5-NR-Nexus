@@ -190,7 +190,7 @@ int main() {
     // Analog inputs are sampled through the same real hardware-read adapter.
     constexpr uint32_t lt = 0x10000u, rt = 0x20000u, both = lt | rt;
     Check(chord_valid(48u) && chord_valid(0u) && chord_valid(both) && chord_valid(lt | XINPUT_GAMEPAD_A)
-              && !chord_valid(lt) && !chord_valid(rt) && !chord_valid(0x40001u),
+              && !chord_valid(lt) && !chord_valid(rt) && chord_valid(0x40001u) && !chord_valid(0x01000001u),
           "default, unbound, trigger-pair and mixed chord validity preserve digital domain");
     chord_reset();
     std::array<uint32_t, 4> probe{};

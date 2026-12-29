@@ -20,6 +20,7 @@
  * 3. This notice may not be removed or altered from any source distribution.
  */
 #pragma once
+#include "controller_buttons.hpp"
 #include <windows.h>
 #include <Xinput.h>
 #include <gameinput.h>
@@ -233,10 +234,27 @@ inline HMODULE LoadGameInput4(HMODULE addon) {
 #endif
   return nullptr;
 }
+inline constexpr uint32_t MapExtended(uint32_t gamepad,uint32_t system) {
+  return ((gamepad & gi4::GameInputGamepadPaddleLeft1)?kPaddleLeft1:0u)
+      | ((gamepad & gi4::GameInputGamepadPaddleLeft2)?kPaddleLeft2:0u)
+      | ((gamepad & gi4::GameInputGamepadPaddleRight1)?kPaddleRight1:0u)
+      | ((gamepad & gi4::GameInputGamepadPaddleRight2)?kPaddleRight2:0u)
+      | ((system & gi4::GameInputSystemButtonGuide)?kSystemGuide:0u)
+      | ((system & gi4::GameInputSystemButtonShare)?kSystemShare:0u);
+}
+inline constexpr uint32_t SupportedExtended(const gi4::GameInputGamepadInfo& info,
+    gi4::GameInputSystemButtons system) {
+  // Share and View can be alternate names of one physical button (DS4).
+  // The actual reported label is the evidence, not a device-wide ban.
+  if(info.viewButtonLabel==gi4::GameInputLabelShare)
+    system=static_cast<gi4::GameInputSystemButtons>(system&~gi4::GameInputSystemButtonShare);
+  return MapExtended(info.supportedLayout,system);
+}
 struct DirectRecord {
   Record identity;
   DWORD slot=XUSER_INDEX_ANY;
   std::shared_ptr<gi4::IGameInputDevice> device;
+  uint32_t extended=0;
 };
 class GameInput4Identity {
  public:
@@ -254,15 +272,37 @@ class GameInput4Identity {
   uint64_t Generation() const {return generation_.load(std::memory_order_acquire);}
   std::optional<DirectRecord> AtSlot(DWORD slot) {
     std::lock_guard lock(mutex_);
-    std::optional<DirectRecord> found;
-    for(const auto& record:records_){
-      if(record.slot!=slot)continue;
-      // Prefer the concrete device over an aggregate alias for the same index.
-      if(found&&found->identity.physical==record.identity.physical&&found->identity.root!=record.identity.root)
-        return std::nullopt;
-      if(!found||record.identity.physical)found=record;
+    if(const auto* record=FindSlot(slot))return *record;
+    return std::nullopt;
+  }
+  uint32_t ReadExtended(DWORD slot) {
+    if(!Available())return 0;
+    std::shared_ptr<gi4::IGameInputDevice> device;
+    uint32_t supported=0;
+    {
+      std::lock_guard lock(mutex_);
+      if(const auto* record=FindSlot(slot);record&&record->extended){
+        device=record->device; supported=record->extended;
+      }
     }
-    return found;
+    if(!device)return 0;
+    gi4::IGameInputReading* reading=nullptr;
+    if(FAILED(input_->GetCurrentReading(gi4::GameInputKindGamepad|gi4::GameInputKindSystemButton,device.get(),&reading))||!reading)
+      return 0;
+    gi4::GameInputGamepadState gamepad{};
+    gi4::GameInputSystemButtons system=gi4::GameInputSystemButtonNone;
+    reading->GetGamepadState(&gamepad);
+    reading->GetSystemButtonState(&system);
+    reading->Release();
+    // Only independent named controls reported by this device participate.
+    // Analog-to-digital translations and unknown extra indexes stay out.
+    return MapExtended(gamepad.buttons,system)&supported;
+  }
+  uint32_t AvailableExtended(DWORD slot) {
+    if(!Available())return 0;
+    std::lock_guard lock(mutex_);
+    if(const auto* record=FindSlot(slot))return record->extended;
+    return 0;
   }
   void Shutdown(bool terminating) {
     if(terminating)return;
@@ -274,6 +314,18 @@ class GameInput4Identity {
     attempted_=false;generation_.fetch_add(1,std::memory_order_release);
   }
  private:
+  const DirectRecord* FindSlot(DWORD slot) const {
+    const DirectRecord* found=nullptr;
+    bool ambiguous=false;
+    for(const auto& record:records_){
+      if(record.slot!=slot)continue;
+      if(!found||(record.identity.physical&&!found->identity.physical)){
+        found=&record;ambiguous=false;
+      }else if(found->identity.physical==record.identity.physical&&found->identity.root!=record.identity.root)
+        ambiguous=true;
+    }
+    return ambiguous?nullptr:found;
+  }
   static void CALLBACK DeviceChanged(gi4::GameInputCallbackToken,void* context,gi4::GameInputDeviceEvent event,
       gi4::IGameInputDevice* device) {
     if(!device|| (event!=gi4::GameInputDeviceEventConnected&&event!=gi4::GameInputDeviceEventDisconnected
@@ -292,10 +344,13 @@ class GameInput4Identity {
       const bool physical=family!=gi4::GameInputFamilyVirtual&&family!=gi4::GameInputFamilyAggregate;
       const auto root=EncodeId(root_id);
       const auto vendor=device->GetVendorId(),product=device->GetProductId();
+      gi4::GameInputGamepadInfo info{};
+      device->GetGamepadInfo(&info);
+      const uint32_t extended=SupportedExtended(info,device->GetSupportedSystemButtons());
       device->AddRef();
       self.records_.push_back({{{vendor!=0&&product!=0,vendor,product,device->GetRevisionNumber()},
           instance,root.empty()?instance:root,physical},slot,
-          std::shared_ptr<gi4::IGameInputDevice>(device,[](gi4::IGameInputDevice* owned){owned->Release();})});
+          std::shared_ptr<gi4::IGameInputDevice>(device,[](gi4::IGameInputDevice* owned){owned->Release();}),extended});
     }
     self.generation_.fetch_add(1,std::memory_order_release);
   }

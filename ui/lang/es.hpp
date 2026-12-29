@@ -3009,6 +3009,7 @@ inline constexpr Translation kEs[] = {
     {"Controller", "Mando"},
     {"Interface animations", "Animaciones de interfaz"},
     {"Windows animation preferences are also respected.", "También se respetan las preferencias de animación de Windows."},
+    {"Additional controller buttons", "Botones adicionales del mando"},
     {"Controller icon theme", "Tema de iconos del mando"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Nexus dibujado a mano"},

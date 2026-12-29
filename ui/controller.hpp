@@ -271,11 +271,14 @@ DWORD WINAPI ReadState(DWORD index, XINPUT_STATE* state) {
     if (host_navigation) {
       // The native host reads directly before our overlay callback. Mask only
       // complete configured combos in that navigation read, not game reads.
+      const auto bindings=ReadShortcutBindings();
+      const bool extended=std::ranges::any_of(bindings,[](uint32_t chord){return (chord&kExtendedButtons)!=0;});
       const auto physical = static_cast<uint32_t>(state->Gamepad.wButtons)
+          | (extended?devices::provider4.ReadExtended(physical_index):0u)
           | (state->Gamepad.bLeftTrigger >= 128 ? kLeftTrigger : 0u)
           | (state->Gamepad.bRightTrigger >= 128 ? kRightTrigger : 0u);
       SuppressButtons(&state->Gamepad, native_nav_block_buttons.load(std::memory_order_acquire)
-          | HandoffButtons(handoff, physical_index) | MatchingShortcutButtons(physical, ReadShortcutBindings()));
+          | HandoffButtons(handoff, physical_index) | MatchingShortcutButtons(physical, bindings));
       state->Gamepad.bLeftTrigger = 0;
       state->Gamepad.bRightTrigger = 0;
       state->Gamepad.wButtons = static_cast<WORD>(MapNavigationButtons(state->Gamepad.wButtons));
@@ -414,7 +417,10 @@ inline ActiveSelection ReadActive(HMODULE addon,HMODULE host,uint64_t now) {
   devices::StartPreferred(addon);
   return active_devices.Poll([](DWORD slot) {
     XINPUT_STATE raw{};
-    return read_state(slot,&raw)==ERROR_SUCCESS?FromState(slot,raw):Sample{};
+    if(read_state(slot,&raw)!=ERROR_SUCCESS)return Sample{};
+    auto sample=FromState(slot,raw);
+    sample.buttons|=devices::provider4.ReadExtended(slot);
+    return sample;
   },now);
 }
 

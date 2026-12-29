@@ -3009,6 +3009,7 @@ inline constexpr Translation kFr[] = {
     {"Controller", "Manette"},
     {"Interface animations", "Animations de l’interface"},
     {"Windows animation preferences are also respected.", "Les préférences d’animation de Windows sont également respectées."},
+    {"Additional controller buttons", "Boutons supplémentaires de la manette"},
     {"Controller icon theme", "Thème des icônes de manette"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Nexus dessiné à la main"},

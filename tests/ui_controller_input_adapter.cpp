@@ -61,7 +61,21 @@ __declspec(dllexport) BOOL FixtureIdentityCases() {
   std::array<bool,XUSER_MAX_COUNT> connected{true,true,true,true};
   std::vector<dev::Record> records{{sony,"s","physical_sony",true},{xbox,"x","physical_xbox",true},
       {joy,"j","physical_joy",true},{virtual_xbox,"v","steam_virtual",false}};
-  bool ok=dev::IdentifyModel(sony)==dev::Model::PS4&&dev::ModelStyle(dev::IdentifyModel(sony))==5&&dev::ModelStyle(dev::IdentifyModel(xbox))==1
+  namespace gi=GameInput::v4;
+  gi::GameInputGamepadInfo supported{};
+  supported.supportedLayout = gi::GameInputGamepadPaddleLeft1|gi::GameInputGamepadPaddleRight2|gi::GameInputGamepadLeftTriggerButton;
+  supported.viewButtonLabel = gi::GameInputLabelShare;
+  bool ok=dev::SupportedExtended(supported,gi::GameInputSystemButtonShare|gi::GameInputSystemButtonGuide)==
+      (pad::kPaddleLeft1|pad::kPaddleRight2|pad::kSystemGuide)
+      &&dev::MapExtended(gi::GameInputGamepadPaddleRight1|gi::GameInputGamepadLeftThumbstickUp,gi::GameInputSystemButtonShare)==
+      (pad::kPaddleRight1|pad::kSystemShare);
+  pad::InputState extension_input; pad::ShortcutBindings ext_bindings{};
+  ext_bindings[0]=pad::kPaddleLeft1|XINPUT_GAMEPAD_A;
+  extension_input.Update({.connected=true,.index=0},ext_bindings);
+  const auto extension_edge=extension_input.Update({.connected=true,.index=0,.buttons=ext_bindings[0]},ext_bindings);
+  ok &= extension_edge.action==0 && extension_edge.chord_buttons==ext_bindings[0]
+      && !extension_input.Update({.connected=true,.index=0,.buttons=ext_bindings[0]},ext_bindings).action;
+  ok &= dev::IdentifyModel(sony)==dev::Model::PS4&&dev::ModelStyle(dev::IdentifyModel(sony))==5&&dev::ModelStyle(dev::IdentifyModel(xbox))==1
       &&dev::ModelStyle(dev::IdentifyModel(joy))==4&&dev::IdentifyModel(virtual_xbox)==dev::Model::UNKNOWN;
   ok &= dev::UniqueInstance(ids,connected,0,records)=="physical_sony";
   ok &= dev::UniqueInstance(ids,connected,1,records)=="physical_xbox";

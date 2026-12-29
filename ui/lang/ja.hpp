@@ -3009,6 +3009,7 @@ inline constexpr Translation kJa[] = {
     {"Controller", "コントローラー"},
     {"Interface animations", "インターフェースのアニメーション"},
     {"Windows animation preferences are also respected.", "Windows のアニメーション設定も尊重します。"},
+    {"Additional controller buttons", "追加コントローラーボタン"},
     {"Controller icon theme", "コントローラーアイコンテーマ"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Nexus 手描き"},

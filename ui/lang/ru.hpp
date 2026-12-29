@@ -3009,6 +3009,7 @@ inline constexpr Translation kRu[] = {
     {"Controller", "Геймпад"},
     {"Interface animations", "Анимации интерфейса"},
     {"Windows animation preferences are also respected.", "Настройки анимации Windows также учитываются."},
+    {"Additional controller buttons", "Дополнительные кнопки контроллера"},
     {"Controller icon theme", "Тема значков контроллера"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Рисованные Nexus"},

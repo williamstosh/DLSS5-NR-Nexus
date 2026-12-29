@@ -3009,6 +3009,7 @@ inline constexpr Translation kKo[] = {
     {"Controller", "컨트롤러"},
     {"Interface animations", "인터페이스 애니메이션"},
     {"Windows animation preferences are also respected.", "Windows 애니메이션 설정도 존중합니다."},
+    {"Additional controller buttons", "추가 컨트롤러 버튼"},
     {"Controller icon theme", "컨트롤러 아이콘 테마"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Nexus 손그림"},

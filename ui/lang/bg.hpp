@@ -3009,6 +3009,7 @@ inline constexpr Translation kBg[] = {
     {"Controller", "Контролер"},
     {"Interface animations", "Анимации на интерфейса"},
     {"Windows animation preferences are also respected.", "Предпочитанията за анимации на Windows също се спазват."},
+    {"Additional controller buttons", "Допълнителни бутони на контролера"},
     {"Controller icon theme", "Тема на иконите на контролера"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Рисувани от Nexus"},

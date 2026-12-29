@@ -3009,6 +3009,7 @@ inline constexpr Translation kPtBr[] = {
     {"Controller", "Controle"},
     {"Interface animations", "Animações da interface"},
     {"Windows animation preferences are also respected.", "As preferências de animação do Windows também são respeitadas."},
+    {"Additional controller buttons", "Botões adicionais do controle"},
     {"Controller icon theme", "Tema de ícones do controle"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Nexus desenhado à mão"},

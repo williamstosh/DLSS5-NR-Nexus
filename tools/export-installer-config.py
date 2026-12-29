@@ -275,19 +275,23 @@ def export(ref,version):
         bit_names = {"XINPUT_GAMEPAD_" + name: value for name,value in bit_names.items()}
         # Nexus stores analog trigger chord bits above XInput's digital WORD.
         # Read their actual production values; older refs have no such bits.
-        for match in re.finditer(r'\b(kLeftTrigger|kRightTrigger)\s*=\s*([^;]+);', controller):
+        ext_symbols=r'kLeftTrigger|kRightTrigger|kPaddleLeft1|kPaddleLeft2|kPaddleRight1|kPaddleRight2|kSystemGuide|kSystemShare'
+        for match in re.finditer(r'\b('+ext_symbols+r')\s*=\s*([^;]+);', controller):
             value = literals(match[2])
             if isinstance(value,int): bit_names[match[1]] = value
         valid_bits = re.search(r'\bkButtons\s*=([^;]+);', controller)
-        symbols = re.findall(r'XINPUT_GAMEPAD_\w+|kLeftTrigger|kRightTrigger',valid_bits[1]) if valid_bits else []
+        symbols = re.findall(r'XINPUT_GAMEPAD_\w+|'+ext_symbols,valid_bits[1]) if valid_bits else []
         labels = {}
-        for symbol, expression in re.findall(r'case (XINPUT_GAMEPAD_\w+|kLeftTrigger|kRightTrigger): return (.*?);',controller):
+        for symbol, expression in re.findall(r'case (XINPUT_GAMEPAD_\w+|'+ext_symbols+r'): return (.*?);',controller):
             strings = re.findall(r'"([^"]*)"', expression)
             if symbol not in symbols or not strings: continue
             if len(strings)==4: d,b,c,a = strings
             elif len(strings)==3: b,c,a = strings; d=b
             else: a=b=c=d=strings[0]
             labels[bit_names[symbol]] = [a,a,b,c,c,d] if ps4 else [a,a,b,c,c] if joycon else [a,a,b,c]
+        if "kPaddleLeft1" in symbols:
+            for key,field in fields.items():
+                if key.startswith("UiGamepad") and key.endswith("Chord"): field["max"]=sum(labels)
         if len(labels) != len(symbols) or not labels or sum(labels) > fields["UiGamepadMenuChord"]["max"]:
             raise ValueError("Controller button declarations are incomplete")
         minimum = re.search(r'std::popcount\(buttons\)\s*>=\s*(\d+)', controller)

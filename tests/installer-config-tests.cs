@@ -299,8 +299,9 @@ class NnmConfigHarness {
             }
             var chord=Field(modern,"UiGamepadMenuChord");
             bool triggerChords=chord.Maximum>65535;
-            Check(chord.Value=="48"&&chord.BindingKind=="controller"&&chord.MinimumButtons==2&&chord.ControllerButtons.Count==(triggerChords?16:14)
-                &&chord.ControllerButtons.Keys.Aggregate(0,(a,b)=>a|b)==(triggerChords?0x3F3FF:0xF3FF)&&chord.ControllerButtons[16][1]=="Menu"&&chord.ControllerButtons[32][2]==(Field(modern,"UiGamepadIcons").Maximum>=5?"Create":Field(modern,"UiGamepadIcons").Maximum>=4?"Share / Create":"Share")
+            bool extendedChords=chord.ControllerButtons.ContainsKey(0x40000);
+            Check(chord.Value=="48"&&chord.BindingKind=="controller"&&chord.MinimumButtons==2&&chord.ControllerButtons.Count==(extendedChords?22:triggerChords?16:14)
+                &&chord.ControllerButtons.Keys.Aggregate(0,(a,b)=>a|b)==(extendedChords?0xFFF3FF:triggerChords?0x3F3FF:0xF3FF)&&chord.ControllerButtons[16][1]=="Menu"&&chord.ControllerButtons[32][2]==(Field(modern,"UiGamepadIcons").Maximum>=5?"Create":Field(modern,"UiGamepadIcons").Maximum>=4?"Share / Create":"Share")
                 &&chord.ControllerButtons[0x1000][2]=="Cross","actual controller default, allowed bits, and style labels");
             bool joycon=Field(modern,"UiGamepadIcons").Maximum>=4;
             bool ps4=Field(modern,"UiGamepadIcons").Maximum>=5;
@@ -317,12 +318,15 @@ class NnmConfigHarness {
             if(joycon)Check(Field(modern,"UiGamepadIcons").Choices["4"]=="Joy-Con"&&chord.ControllerButtons[0x1000][4]=="B"
                 &&svc.Save(modern,Change("UiGamepadIcons","4")).Status=="Saved"&&Field(svc.Open(exe,version,modernIni),"UiGamepadIcons").Value=="4",
                 "Joy-Con display style uses real supported Nintendo-mapped physical inputs");
-            var validChords=new[]{0,48,0x300,0x3000,0xC000,0xF3FF}.Concat(triggerChords?new[]{0x30000,0x11000,0x20200,0x3F3FF}:new int[0]);
+            var validChords=new[]{0,48,0x300,0x3000,0xC000,0xF3FF}.Concat(triggerChords?new[]{0x30000,0x11000,0x20200,0x3F3FF}:new int[0])
+                .Concat(extendedChords?new[]{0x40001,0x400000|0x2000,0x800000|0x200,0xFFF3FF}:new int[0]);
+            if(extendedChords)Check(chord.ControllerButtons[0x40000][1]=="PL1"&&chord.ControllerButtons[0x200000][1]=="PR2"&&chord.ControllerButtons[0x400000][3]=="Home",
+                "GameInput paddles and system buttons retain their independently mapped labels");
             foreach(var buttons in validChords){
                 Check(NnmConfigService.IsControllerChordValid(chord,buttons)&&svc.Save(modern,Change(chord.Key,buttons.ToString())).Status=="Saved"
                     &&Field(svc.Open(exe,version,modernIni),chord.Key).Value==buttons.ToString(),"valid controller chord saves "+buttons);
             }
-            foreach(var buttons in new[]{1,16,0x400,0xC00,0x8000,0x10000,0x20000,0x401,0x40001}){
+            foreach(var buttons in new[]{1,16,0x400,0xC00,0x8000,0x10000,0x20000,0x401,0x01000001,extendedChords?0x40000:0x40001}){
                 Check(!NnmConfigService.IsControllerChordValid(chord,buttons)&&svc.Save(modern,Change(chord.Key,buttons.ToString())).Status=="Error","invalid controller chord rejected "+buttons);
             }
             if(d.Fields.Any(f=>f.Key=="UiGamepadNrChord")){

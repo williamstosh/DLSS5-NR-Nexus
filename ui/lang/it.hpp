@@ -3009,6 +3009,7 @@ inline constexpr Translation kIt[] = {
     {"Controller", "Controller"},
     {"Interface animations", "Animazioni dell’interfaccia"},
     {"Windows animation preferences are also respected.", "Vengono rispettate anche le preferenze di animazione di Windows."},
+    {"Additional controller buttons", "Pulsanti aggiuntivi del controller"},
     {"Controller icon theme", "Tema delle icone del controller"},
     {"Kenney", "Kenney"},
     {"Nexus hand-drawn", "Nexus disegnato a mano"},

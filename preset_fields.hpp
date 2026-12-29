@@ -11,6 +11,7 @@
 
 #include "adaptive_resolution.hpp"
 #include "ui/hotkey_chord.hpp"
+#include "ui/controller_buttons.hpp"
 #include "ui/independent_fg_panel.hpp"
 
 namespace renodx::addons::dlss5::presets {
@@ -294,14 +295,14 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRMonitorKey", .label = "Show / hide runtime monitor", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},
       {.key = "NRMonitorModeKey", .label = "Cycle runtime monitor mode", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},
       {.key = "UiFloatingMenuKey", .label = "Open / close Nexus window", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},
-      {.key = "UiGamepadNrChord", .label = "Toggle NR with controller", .group = "Hotkeys", .minimum = 0, .maximum = 0x3f3ffu, .category = FieldRule::GENERAL},
-      {.key = "UiGamepadScreenshotChord", .label = "Screenshot with controller", .group = "Hotkeys", .minimum = 0, .maximum = 0x3f3ffu, .category = FieldRule::GENERAL},
-      {.key = "UiGamepadOfficialChord", .label = "Cycle official profiles with controller", .group = "Hotkeys", .minimum = 0, .maximum = 0x3f3ffu, .category = FieldRule::GENERAL},
-      {.key = "UiGamepadCustomChord", .label = "Cycle custom profiles with controller", .group = "Hotkeys", .minimum = 0, .maximum = 0x3f3ffu, .category = FieldRule::GENERAL},
-      {.key = "UiGamepadMonitorChord", .label = "Show / hide runtime monitor with controller", .group = "Hotkeys", .minimum = 0, .maximum = 0x3f3ffu, .category = FieldRule::GENERAL},
-      {.key = "UiGamepadMonitorModeChord", .label = "Cycle runtime monitor mode with controller", .group = "Hotkeys", .minimum = 0, .maximum = 0x3f3ffu, .category = FieldRule::GENERAL},
-      {.key = "UiGamepadFgChord", .label = "Toggle frame generation with controller", .group = "Hotkeys", .minimum = 0, .maximum = 0x3f3ffu, .category = FieldRule::GENERAL},
-      {.key = "UiGamepadMenuChord", .label = "Open / close Nexus with controller", .group = "Hotkeys", .minimum = 0, .maximum = 0x3f3ffu, .category = FieldRule::GENERAL},
+      {.key = "UiGamepadNrChord", .label = "Toggle NR with controller", .group = "Hotkeys", .minimum = 0, .maximum = ui::controller::kButtons, .category = FieldRule::GENERAL},
+      {.key = "UiGamepadScreenshotChord", .label = "Screenshot with controller", .group = "Hotkeys", .minimum = 0, .maximum = ui::controller::kButtons, .category = FieldRule::GENERAL},
+      {.key = "UiGamepadOfficialChord", .label = "Cycle official profiles with controller", .group = "Hotkeys", .minimum = 0, .maximum = ui::controller::kButtons, .category = FieldRule::GENERAL},
+      {.key = "UiGamepadCustomChord", .label = "Cycle custom profiles with controller", .group = "Hotkeys", .minimum = 0, .maximum = ui::controller::kButtons, .category = FieldRule::GENERAL},
+      {.key = "UiGamepadMonitorChord", .label = "Show / hide runtime monitor with controller", .group = "Hotkeys", .minimum = 0, .maximum = ui::controller::kButtons, .category = FieldRule::GENERAL},
+      {.key = "UiGamepadMonitorModeChord", .label = "Cycle runtime monitor mode with controller", .group = "Hotkeys", .minimum = 0, .maximum = ui::controller::kButtons, .category = FieldRule::GENERAL},
+      {.key = "UiGamepadFgChord", .label = "Toggle frame generation with controller", .group = "Hotkeys", .minimum = 0, .maximum = ui::controller::kButtons, .category = FieldRule::GENERAL},
+      {.key = "UiGamepadMenuChord", .label = "Open / close Nexus with controller", .group = "Hotkeys", .minimum = 0, .maximum = ui::controller::kButtons, .category = FieldRule::GENERAL},
       {.key = "UiGamepadSwapConfirmBack", .label = "Swap confirm / back buttons", .group = "UI", .minimum = 0, .maximum = 1, .category = FieldRule::GENERAL},
       {.key = "UiGamepadGlyphTheme", .label = "Controller icon theme", .group = "UI", .minimum = 0, .maximum = 1, .category = FieldRule::GENERAL},
       {.key = "UiGamepadIcons", .label = "Controller button style", .group = "UI", .minimum = 0, .maximum = 5, .category = FieldRule::GENERAL},
