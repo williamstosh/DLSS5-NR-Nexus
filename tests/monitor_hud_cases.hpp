@@ -417,6 +417,10 @@ void RunMonitorHudCases(const Check& check) {
   check(click_tool(5).settings_changed && !state.trends, "minimal trends can be turned off");
   interactive = false;
   frame(); frame();
+  inputs.super_resolution = "Synthetic SR 67%";
+  frame();
+  check(output.find("Synthetic SR 67%") == std::string::npos,
+        "passive minimal hides SR status while the observed data remain available");
   const auto minimal_height = state.geometry.size.y;
   const auto minimal_vertices = window->DrawList->VtxBuffer.Size;
   check(output.find("Confirmed source frames") != std::string::npos
@@ -467,6 +471,10 @@ void RunMonitorHudCases(const Check& check) {
   state.background_opacity = before_outline_opacity;
   check(click_tool(1).settings_changed && state.detailed && !state.minimal,
         "the details tool restores the execution chain directly from minimal");
+  frame();
+  check(output.find("Synthetic SR 67%") != std::string::npos,
+        "the detail view retains the same actual SR status");
+  inputs.super_resolution.clear();
   state.trends = true;
   state.fit_content = true;
   frame();

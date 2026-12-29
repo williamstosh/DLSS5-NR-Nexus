@@ -512,7 +512,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     if (state->detailed && inputs.output_rates.collector_error) {
       ImGui::TextDisabled("PresentMon: Win32 %u", inputs.output_rates.collector_error);
     }
-    if (!inputs.super_resolution.empty()) {
+    if (!state->minimal && !inputs.super_resolution.empty()) {
       field("DLSS SR", inputs.super_resolution);
     }
     if (state->detailed && !inputs.scene.empty()) {

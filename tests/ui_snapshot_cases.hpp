@@ -1311,6 +1311,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       window_evidence.pass_count = (scenario.action == "r3-pass1" ? 1u : (scenario.action == "r3-pass4" ? 4u : 2u));
       if (round_five_monitor) {
         window_evidence.pass_count = scenario.monitor_passes;
+        window_evidence.super_resolution = "Synthetic SR 67%";
       }
       runtime::hook_point = runtime::kHookRender;
       runtime::stack_passes = window_evidence.pass_count;
@@ -5642,6 +5643,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           check(summary != rendered_text.end(), "the wide status summary is actually rendered");
           check_summary_alignment(summary->window, window_evidence.summary);
         }
+        const bool sr_visible = std::ranges::any_of(rendered_text, [&](const auto& text) {
+          return text.window == monitor && text.text.find("Synthetic SR 67%") != std::string::npos;
+        });
+        check(sr_visible == !scenario.monitor_minimal,
+              "actual SR status is hidden only in Minimal monitor mode");
         if (scenario.font_scale > 1.f && scenario.action != "r5-monitor-centered") {
           const auto value_visible = [&](std::string_view value) {
             return std::ranges::any_of(rendered_text, [&](const auto& text) {
