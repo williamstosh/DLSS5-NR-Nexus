@@ -2694,6 +2694,31 @@ void main(uint3 tid : SV_DispatchThreadID) {
     Check(!scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
           "a delayed writer receipt cannot reclaim the rejected display");
     scene::Reset();
+    fixture.UseCpuView();
+    pass.graph.accepted = false;
+    pass.ue4_program = stencil ? scene::feed::Ue4Program::TAAU : scene::feed::Ue4Program::TAA;
+    step({});
+    observe(false);
+    Check(read() && !continuous && !delivered, "a directed UE4 pass still seeds its own history");
+    step({});
+    observe(true);
+    Check(scene::QualifyDisplay(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}, {})
+              == scene::DisplayStatus::READY, "a directed UE4 pass does not depend on a graph or engine hint");
+    const auto directed = read();
+    Check(directed && !directed->layout && directed->motion && directed->coverage && directed->depth
+              && continuous && delivered && calls == start + 6, "receive the directed UE4 dispatch and its guides");
+    step({});
+    resources.globals[8] = std::byte{1};
+    fixture.Bind();
+    observe(false);
+    const auto directed_cut = read();
+    Check(directed_cut && directed_cut->game_reset && directed_cut->motion && directed_cut->coverage
+              && !directed_cut->camera_known && !delivered, "read the current cut and retain masked object motion");
+    pass.ue4_program = scene::feed::Ue4Program::NONE;
+    step({});
+    observe(false);
+    Check(!read() && calls == start + 6, "an unlisted pass again needs observation after withdrawal");
+    scene::Reset();
   }
   CheckIndependentDepth(immediate.Get());
   CheckBridgeSource(immediate.Get());

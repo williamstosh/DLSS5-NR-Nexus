@@ -91,6 +91,8 @@ inline void CompleteCurrentGuides(ue4::Fields& fields, const ue4::Fields& other,
     fields.discovered_motion = other.discovered_motion;
 #if defined(NR_NEXUS_DEV_CONTROL)
     fields.motion_id = other.motion_id;
+    fields.rules.motion = other.rules.motion;
+    fields.rules.object_input = other.rules.object_input;
     fields.rules.decode = other.rules.decode;
 #endif
   }
@@ -98,6 +100,9 @@ inline void CompleteCurrentGuides(ue4::Fields& fields, const ue4::Fields& other,
   if (!fields.depth && other.depth) {
     fields.depth = other.depth;
     fields.depth_id = other.depth_id;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    fields.rules.depth = other.rules.depth;
+#endif
   }
   fields.game_reset |= other.game_reset;
 }
@@ -685,8 +690,7 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
       stream->fields.discovered_motion = true;
       stream->continuous = true;
     } else if (!verified && !pending) {
-      stream->fields.motion.Reset();
-      stream->fields.coverage.Reset();
+      stream->fields.DropMotion();
     }
     stream->motion_pending = false;
     lock.lock();
@@ -717,8 +721,7 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
       counts.unknown_pixels = receipt->unknown_pixels;
       counts.partial_motion = receipt->unknown_pixels != 0;
       if (!receipt->native_pixels && !receipt->reconstructed_pixels) {
-        fields.motion.Reset();
-        fields.coverage.Reset();
+        fields.DropMotion();
       }
       fields.discovered_motion = fields.motion && receipt->discovered_motion;
     }
@@ -823,7 +826,7 @@ inline bool ScaleFields(ID3D11DeviceContext* context, const feed::Pass& pass, in
 
 
 inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const feed::Resources& resources) noexcept {
-  const bool known = pass.compute && ue4::KnownShader(pass.shader.crc32);
+  const bool known = pass.compute && ue4::Program(pass) != feed::Ue4Program::NONE;
   const bool scale = pass.graph.scale_draw || pass.graph.camera_event;
   const bool stretch = pass.graph.stretch_input < pass.input_count;
   const bool camera_route = pass.graph.camera_event || pass.graph.camera_redirect;
@@ -839,6 +842,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   RetireFn retire = nullptr;
   output_framerate::OutputIdentity output;
   FgOwnerFn fg_owner = nullptr;
+  const ue4::PassLayout layout(pass);
   bool engine_layout = false, preparing = false;
   bool needs_motion = false;
   bool reset_picture = false;
@@ -856,7 +860,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     if (!known || !engine_layout || !current || current->audit || current->fields.layout
         || current->fields.output_id == pass.outputs[0].id) return false;
     ue4::Fields view, inputs;
-    return !ue4::ReadView(pass, resources, &view, &inputs) && !inputs.game_reset;
+    return !ue4::ReadView(layout, resources, &view, &inputs) && !inputs.game_reset;
   };
   {
     std::unique_lock lock(window.mutex);
@@ -904,7 +908,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     }
     if (upstream && !window.needs_fields) return false;
     const auto& engine = window.counts.engine;
-    engine_layout = pass.compute && !engine.ContradictsUe4() && ue4::Matches(pass);
+    engine_layout = layout.matches && (pass.ue4_program != feed::Ue4Program::NONE || !engine.ContradictsUe4());
     if (!engine_layout && !pass.graph.accepted && !scale) return false;
     needs_motion = window.needs_motion || (!upstream && window.dispatch);
     preparing = window.preparing;
@@ -1133,7 +1137,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       fields.color = stream->picture.input;
     }
   }
-  const bool decoded = use_audit || stream->decoder.Decode(context, pass, resources, &fields, translate, translate,
+  const bool decoded = use_audit || stream->decoder.Decode(context, layout, resources, &fields, translate, translate,
                                                             needs_motion ? &stream->fields : nullptr, accept_size);
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto decode_us = (output_framerate::NowNs() - decode_start) / 1000;
@@ -1290,8 +1294,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         && (fields.discovered_motion || (motion_history && !fields.camera_known));
   }
   if (!needs_motion || (!motion_history && !fields.discovered_motion)) {
-    fields.motion.Reset();
-    fields.coverage.Reset();
+    fields.DropMotion();
   }
   // The GPU retained object vectors across a conflicting history. Do not
   // ask a later composer to fill its holes using that same relative camera.

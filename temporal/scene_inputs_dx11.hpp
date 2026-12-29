@@ -79,6 +79,10 @@ struct Frame {
 // TAA may be a smaller image, or occupy a corner of a display-size image.
 enum class Stretch : uint8_t { NONE, RESAMPLE, CORNER };
 
+// A shader descriptor can select the fixed UE4 reader only after the
+// corresponding views have actually been bound on this dispatch.
+enum class Ue4Program : uint8_t { NONE, TAA, TAAU };
+
 // Indices address the compact arrays in Pass and Resources, not register
 // numbers. A graph match identifies roles, never the motion encoding.
 struct GraphEvidence {
@@ -119,6 +123,10 @@ struct Pass {
   bool other_views = false;
   GraphEvidence graph;
   Draw draw;
+  Ue4Program ue4_program = Ue4Program::NONE;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  database::RuleUse ue4_motion, ue4_depth;
+#endif
 };
 
 struct Resources {

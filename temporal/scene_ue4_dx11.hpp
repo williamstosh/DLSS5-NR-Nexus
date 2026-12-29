@@ -27,13 +27,18 @@ namespace renodx::addons::dlss5::scene_feed::dx11::ue4 {
 
 // Verified Stray 4.27 TAA and temporal upsampling permutations. A matching
 // resource layout alone cannot identify another game's encoding.
-inline constexpr uint32_t SHADER_CRC32 = 0x3DE48FAEu;
 inline constexpr uint32_t SHADER_BYTES = 10864;
-inline constexpr uint32_t TAAU_SHADER_CRC32 = 0x0F76BA02u;
 inline constexpr uint32_t TAAU_SHADER_BYTES = 10292;
 
 inline bool KnownShader(uint32_t crc32) noexcept {
   return crc32 == SHADER_CRC32 || crc32 == TAAU_SHADER_CRC32;
+}
+
+inline Ue4Program Program(const Pass& pass) noexcept {
+  if (pass.ue4_program != Ue4Program::NONE) return pass.ue4_program;
+  if (pass.shader.crc32 == SHADER_CRC32) return Ue4Program::TAA;
+  if (pass.shader.crc32 == TAAU_SHADER_CRC32) return Ue4Program::TAAU;
+  return Ue4Program::NONE;
 }
 
 enum class WriteFailure : uint8_t {
@@ -80,6 +85,16 @@ struct Fields {
   database::RuleUses rules;
 #endif
 
+  void DropMotion() noexcept {
+    motion.Reset();
+    coverage.Reset();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    motion_id = 0;
+    rules.motion = rules.decode = {};
+    rules.object_input = false;
+#endif
+  }
+
   bool Follows(const Fields& prior) const noexcept {
     return !game_reset && prior.frame.sequence + 1 == frame.sequence && prior.frame.epoch == frame.epoch
            && prior.width == width && prior.height == height && prior.layout == layout
@@ -93,15 +108,16 @@ struct Fields {
 inline bool Matches(const Pass& pass) noexcept {
   const auto& shader = pass.shader;
   const auto& frame = pass.frame;
-  const bool native = shader.crc32 == SHADER_CRC32;
-  const bool upscale = shader.crc32 == TAAU_SHADER_CRC32;
+  const bool native = Program(pass) == Ue4Program::TAA;
   const bool stencil = pass.input_count == 6;
   if (!pass.compute || !frame.sequence || !frame.epoch || !pass.index || !frame.width || !frame.height
       || !shader.reflected || shader.threads != std::array{8u, 8u, 1u}
       || shader.textures != (stencil ? 0x3fu : 0x1fu) || shader.buffers != 3u
       || pass.groups != std::array{(frame.width + 7) / 8, (frame.height + 7) / 8, 1u}
       || pass.other_views || pass.output_count != 1) return false;
-  if (native || upscale) {
+  if (pass.ue4_program != Ue4Program::NONE) {
+    if (shader.taa_srvs != pass.input_count || (pass.input_count != 5 && !stencil)) return false;
+  } else if (KnownShader(shader.crc32)) {
     if (!stencil || shader.size != (native ? SHADER_BYTES : TAAU_SHADER_BYTES)) return false;
   } else if (!internal::EngineEvidence(pass)) {
     return false;
@@ -128,17 +144,27 @@ inline bool Matches(const Pass& pass) noexcept {
   return true;
 }
 
-inline bool ReadView(const Pass& pass, const Resources& resources, Fields* fields,
+// Borrow the immutable pass for one observer call. Standalone readers
+// validate on entry; the scheduler shares that result with the decoder.
+struct PassLayout {
+  const Pass& pass;
+  const bool matches;
+  PassLayout(const Pass& source) noexcept : pass(source), matches(Matches(source)) {}
+};
+
+inline bool ReadView(PassLayout layout, const Resources& resources, Fields* fields,
                      Fields* inputs = nullptr) noexcept {
   if (!fields) return false;
   *fields = {};
+  if (!layout.matches) return false;
+  const auto& pass = layout.pass;
   const bool engine = !KnownShader(pass.shader.crc32);
   // The pool may bind a much larger allocation. Only the shader's declared
   // registers can describe the current pass. c26..28 may contain stale data.
   const bool packed = engine && pass.shader.globals_registers == internal::PACKED_REGISTERS;
   const auto globals_bytes = packed ? internal::PACKED_REGISTERS * 16 : sizeof(resources.globals);
   const auto view_bytes = engine ? sizeof(internal::ViewRegisters) : sizeof(resources.view);
-  if (!Matches(pass) || (!resources.globals_valid && !(packed && resources.globals_valid_bytes >= globals_bytes))
+  if ((!resources.globals_valid && !(packed && resources.globals_valid_bytes >= globals_bytes))
       || resources.constants_valid != (resources.globals_valid && resources.view_valid)
       || !resources.view_bound || !resources.view_buffer || resources.view_offset > resources.view_bytes
       || resources.view_size < view_bytes
@@ -168,10 +194,11 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
   if (!(globals[0][0] > 0) || !std::isfinite(globals[0][0])
       || !extent(globals[19], static_cast<float>(pass.inputs[1].width), static_cast<float>(pass.inputs[1].height))
       || !extent(globals[23], ow, oh) || globals[24] != std::array{0.f, 0.f, ow, oh}) return false;
-  if (engine && (pass.graph.width != width || pass.graph.height != height)) return false;
+  const auto program = Program(pass);
+  if (program == Ue4Program::NONE && (pass.graph.width != width || pass.graph.height != height)) return false;
   const auto& history = pass.inputs[pass.input_count - 1];
-  const bool upscale = pass.shader.crc32 == TAAU_SHADER_CRC32
-      || (engine && (width != pass.frame.width || height != pass.frame.height));
+  const bool upscale = program == Ue4Program::TAAU
+      || (program == Ue4Program::NONE && (width != pass.frame.width || height != pass.frame.height));
   float jitter_x = 0, jitter_y = 0;
   if (packed) {
     // This native layout has no proven scale or varying exposure contract.
@@ -204,7 +231,7 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
   Fields result{.frame = pass.frame, .pass_index = pass.index, .width = width, .height = height,
                 .color_id = pass.inputs[1].id, .history_id = history.id, .output_id = pass.outputs[0].id,
                 .depth_id = pass.inputs[2].id,
-                .layout = engine ? pass.graph.layout : 0, .shader_generation = pass.shader.generation,
+                .layout = program == Ue4Program::NONE ? pass.graph.layout : 0, .shader_generation = pass.shader.generation,
                 .packed_globals = packed, .jitter_x = jitter_x, .jitter_y = jitter_y,
                 .history_pre_exposure_scale = globals[0][0], .game_reset = cut != 0};
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -427,7 +454,7 @@ class Decoder {
            && std::abs(std::bit_cast<float>((*words)[1]) - expected_y_) < 1.e-5f;
   }
 
-  bool Decode(ID3D11DeviceContext* context, const Pass& pass, const Resources& resources,
+  bool Decode(ID3D11DeviceContext* context, PassLayout layout, const Resources& resources,
               Fields* fields, bool copy_color = false, bool gpu_color = false, const Fields* previous = nullptr,
               bool (*accept_size)(const Fields&) noexcept = nullptr) noexcept {
     pending_ = {};
@@ -436,7 +463,8 @@ class Decoder {
     *fields = {};
     Fields result, inputs;
     internal::Bindings original;
-    const bool valid_view = ReadView(pass, resources, &result, &inputs);
+    const auto& pass = layout.pass;
+    const bool valid_view = ReadView(layout, resources, &result, &inputs);
     if (!valid_view) {
       if (!inputs.frame.sequence || (!previous && !inputs.game_reset)) return false;
       result = std::move(inputs);
@@ -528,6 +556,11 @@ class Decoder {
     result.motion = targets_[0].texture;
     result.depth = targets_[1].texture;
     result.coverage = targets_[2].texture;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    result.rules.motion = pass.ue4_motion;
+    result.rules.depth = pass.ue4_depth;
+    result.rules.object_input = result.rules.motion.layout != 0;
+#endif
     if (copy_color) {
       result.color = targets_[3].texture;
       pending_ = {.context = context, .sequence = result.frame.sequence, .epoch = result.frame.epoch,
@@ -572,7 +605,7 @@ class Decoder {
         || pass.frame.sequence != pending.sequence || pass.frame.epoch != pending.epoch
         || pass.index != pending.index || pass.outputs[0].id != pending.output
         || pass.shader.generation != pending.shader_generation || pass.inputs[pass.input_count - 1].id != pending.history
-        || (KnownShader(pass.shader.crc32) ? pending.layout != 0 : pass.graph.layout != pending.layout)
+        || (Program(pass) == Ue4Program::NONE ? pass.graph.layout != pending.layout : pending.layout != 0)
         || pass.frame.width != pending.width || pass.frame.height != pending.height) return Reject(WriteFailure::TICKET);
     if (result == resources.outputs[0].Get()) return Reject(WriteFailure::ALIAS);
     for (uint32_t i = 0; i < pass.input_count; ++i) {

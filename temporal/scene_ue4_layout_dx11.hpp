@@ -16,7 +16,13 @@
 
 #include "scene_inputs_dx11.hpp"
 
-namespace renodx::addons::dlss5::scene_feed::dx11::ue4::internal {
+namespace renodx::addons::dlss5::scene_feed::dx11::ue4 {
+
+// Verified Stray 4.27 TAA and temporal upsampling permutations.
+inline constexpr uint32_t SHADER_CRC32 = 0x3DE48FAEu;
+inline constexpr uint32_t TAAU_SHADER_CRC32 = 0x0F76BA02u;
+
+namespace internal {
 
 inline bool IsHdrColor(DXGI_FORMAT format) noexcept {
   return format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R11G11B10_FLOAT;
@@ -148,4 +154,5 @@ inline bool ViewLayoutOk(const ViewRegisters& view, bool inferred, RasterPhase* 
       && std::abs(phase->previous_x) <= limit && std::abs(phase->previous_y) <= limit;
 }
 
-}  // namespace renodx::addons::dlss5::scene_feed::dx11::ue4::internal
+}  // namespace internal
+}  // namespace renodx::addons::dlss5::scene_feed::dx11::ue4

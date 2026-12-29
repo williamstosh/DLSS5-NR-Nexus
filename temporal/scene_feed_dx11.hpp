@@ -11,6 +11,7 @@
 #include "scene_inputs_dx11.hpp"
 #include "scene_constants_dx11.hpp"
 #include "scene_graph_dx11.hpp"
+#include "scene_ue4_layout_dx11.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "scene_capture_dx11.hpp"
 #endif
@@ -32,6 +33,15 @@ struct ShaderFilter {
 
   bool Matches(uint32_t crc) const noexcept {
     return !Restricted() || (crc != 0 && (crc == primary || crc == alternate));
+  }
+
+  Ue4Program Temporal(const database::program::Bindings& program) const noexcept {
+    using enum database::Field;
+    const auto& motion = program.Get(MOTION);
+    if (!motion.Direct() || motion.value != "srv.xy.ue4") return Ue4Program::NONE;
+    if (program.pass == "taa" && Matches(ue4::SHADER_CRC32)) return Ue4Program::TAA;
+    if (program.pass == "taau" && Matches(ue4::TAAU_SHADER_CRC32)) return Ue4Program::TAAU;
+    return Ue4Program::NONE;
   }
 };
 
@@ -109,12 +119,18 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   }
   bool match = window.observer != nullptr && (compute || !window.filter.compute_only)
                && window.filter.Matches(identity.crc32);
+  // The observer stays armed when a known pass closes the graph. Resolve
+  // its existing shader tag even then, only for the two UE4 CS declarations.
+  const bool temporal = compute && window.observer && window.filter.Restricted() && identity.taa_srvs
+      && identity.buffers == 3u;
+  const auto program = window.tracing || temporal ? database::program::Read(identity.program) : nullptr;
+  const auto declared = temporal && program ? window.filter.Temporal(*program) : Ue4Program::NONE;
 #if defined(NR_NEXUS_DEV_CONTROL)
-  if (!match && !window.tracing && window.capture == 0) return false;
+  if (!match && !window.tracing && declared == Ue4Program::NONE && window.capture == 0) return false;
   lookup.Stop();
   CpuSample bindings(match ? &cpu_trace.bindings : &cpu_trace.capture_scan, match ? 1 : 17);
 #else
-  if (!match && !window.tracing) return false;
+  if (!match && !window.tracing && declared == Ue4Program::NONE) return false;
 #endif
   UINT srv_count = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
   if (identity.reflected) {
@@ -137,7 +153,6 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   }
 
   Resources resources;
-  const auto program = window.tracing ? database::program::Read(pass.shader.program) : nullptr;
   discovery::ProgramRoles::DepthAttachment attached;
   discovery::ViewReader reader{.reuse = window.reuse_views};
   const auto read_outputs = [&]<class View, class Desc>(std::array<View*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT>& views,
@@ -220,16 +235,30 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
     if (surface.kind == Kind::MOTION) ++pass.motions;
   }
   bool read_projection = false;
-  if (window.tracing) {
+  if (window.tracing || declared != Ue4Program::NONE) {
     std::shared_ptr<const database::program::Bindings> projection;
     const auto roles = discovery::ProgramRoles::Resolve(&pass, program, &projection, &attached);
+    // The existing decoder reads t1/t2/t3 in place. UE4.24 binds history
+    // at t4; a stencil view moves it to t5. Keep all other layouts on the
+    // normal CRC or graph path, including a temporarily missing binding.
+    if (declared != Ue4Program::NONE && pass.input_count == identity.taa_srvs
+        && roles.color == 1 && roles.depth == 2 && roles.motion == 3
+        && roles.history == pass.input_count - 1 && roles.output == 0
+        && pass.inputs[2].depth_encoding == DepthEncoding::DEVICE) {
+      pass.ue4_program = declared;
+      match = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      pass.ue4_motion = roles.motion_rule;
+      pass.ue4_depth = roles.depth_rule;
+#endif
+    }
     // The graph must associate a linearized plane with this draw's VP,
     // before accepting the depth. The observer reuses the same CB ranges.
     if (projection && discovery::window.watch_depth.load(std::memory_order_relaxed)) {
       constants.Read(context, &resources, compute, &pass, std::move(projection));
       read_projection = true;
     }
-    discovery::Record(context, &pass, reader, roles, &resources);
+    if (window.tracing) discovery::Record(context, &pass, reader, roles, &resources);
     if (indirect) return false;
     if ((pass.graph.accepted || pass.graph.stretch_input < pass.input_count) && window.observer) match = true;
   }
@@ -253,7 +282,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
       PassConstants(pass, resources).ApplyDimensions(dimensions, &pass);
     }
   } else if (!read_projection && match && window.filter.Restricted() && (compute || pass.graph.accepted)) {
-    constants.Read(context, &resources, compute, &pass);
+    constants.Read(context, &resources, compute, &pass, pass.graph.accepted && pass.graph.temporal ? program : nullptr);
   }
 
 #if defined(NR_NEXUS_DEV_CONTROL)

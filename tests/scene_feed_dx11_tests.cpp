@@ -39,6 +39,69 @@ bool ObservePass(ID3D11DeviceContext* context, const Pass& pass, const Resources
   return intercept && resources.inputs[0] != nullptr && resources.outputs[0] != nullptr;
 }
 
+void CheckProgramTaa(ID3D11Device* device, ID3D11DeviceContext* context) {
+  namespace db = renodx::addons::dlss5::scene_feed::database;
+  SetObserver(+[](ID3D11DeviceContext* context, const Pass& pass, const Resources& resources) noexcept {
+    seen = pass;
+    ue4::Decoder decoder;
+    ue4::Fields fields;
+    saw_constants = decoder.Decode(context, pass, resources, &fields)
+        && !fields.layout && !fields.camera_known && fields.depth && fields.motion && fields.coverage;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    saw_constants &= fields.rules.object_input && fields.rules.motion.layout == 71 && fields.rules.depth.layout == 71
+                     && fields.rules.motion.direct && fields.rules.depth.direct;
+    fields.DropMotion();
+    saw_constants &= !fields.rules.object_input && !fields.rules.motion.layout && fields.rules.depth.layout == 71;
+#endif
+    return false;
+  }, ue4::SHADER_CRC32, ue4::TAAU_SHADER_CRC32, true);
+  for (const bool stencil : {false, true}) {
+    ue4::test::Fixture fixture;
+    Check(fixture.SetupEngine(context, stencil, stencil), "unlisted UE4 program fixture");
+    const auto& pass = fixture.pass;
+    const auto publish = [&](db::State state, DXGI_FORMAT motion) {
+      auto catalog = std::make_shared<db::program::Index>();
+      auto& program = catalog->Add(db::Api::DX11, true, db::program::Hash::FNV32, pass.shader.taa_fnv32);
+      program.pass = stencil ? "taau" : "taa";
+      const auto bind = [&](db::Field field, uint32_t slot, DXGI_FORMAT format, const char* value) {
+        program.Get(field) = {.state = state, .slot = slot, .format = uint32_t(format),
+                              .method = field == db::Field::PASS ? "shader.output" : "shader.srv",
+                              .value = value, .words = {slot}, .count = 1, .source = db::Source::SHARED, .layout = 71};
+      };
+      bind(db::Field::COLOR, 1, pass.inputs[1].format, "srv");
+      bind(db::Field::DEPTH, 2, pass.inputs[2].format, "srv");
+      bind(db::Field::MOTION, 3, motion, "srv.xy.ue4");
+      bind(db::Field::HISTORY, pass.input_count - 1, pass.inputs[pass.input_count - 1].format, "srv");
+      bind(db::Field::PASS, 0, pass.outputs[0].format, "uav");
+      db::program::Publish(std::move(catalog));
+    };
+    const auto observe = [&] {
+      const auto& frame = pass.frame;
+      OnPresent(context, frame.sequence, frame.width, frame.height, true, frame.epoch);
+      Check(fixture.Advance(), "advance declared history");
+      const auto& globals = fixture.resources.globals;
+      internal::constants.Write(reinterpret_cast<uintptr_t>(device), reinterpret_cast<uintptr_t>(fixture.globals.Get()),
+                                sizeof(globals), 0, UINT64_MAX, globals.data());
+      seen = {};
+      saw_constants = false;
+      Check(!internal::Observe(context, true, pass.groups), "read-only TAA observer");
+      return seen.ue4_program;
+    };
+    const auto expected = stencil ? Ue4Program::TAAU : Ue4Program::TAA;
+    publish(db::State::CONFIRMED, pass.inputs[3].format);
+    Check(observe() == expected && observe() == expected && saw_constants && !seen.graph.accepted,
+          "declared t4/t5 history and actual M/D reach the UE4 reader without graph discovery");
+    publish(db::State::CONFIRMED, DXGI_FORMAT_R32G32_FLOAT);
+    Check(observe() == Ue4Program::NONE, "a conflicting SRV format cannot select the fixed reader");
+    publish(db::State::LEARNING, pass.inputs[3].format);
+    Check(observe() == Ue4Program::NONE, "a learning hint still needs normal discovery");
+    db::program::Publish(nullptr);
+    Check(observe() == Ue4Program::NONE, "revoked shader no longer selects the fixed reader");
+    Reset(context);
+  }
+  SetObserver(nullptr);
+}
+
 void CheckKnownPassContinuity(ID3D11Device* device, ID3D11DeviceContext* context) {
   ue4::test::Fixture taau;
   Check(taau.SetupTaau(context, 32, 24, 64, 48), "known TAAU continuity fixture");
@@ -738,6 +801,7 @@ float4 PS(float4 p : SV_Position) : SV_Target {
   Reset(context.Get());
   const auto before = calls;
   Check(!internal::active_draws.load() && !internal::Observe(context.Get(), false) && calls == before, "detached");
+  CheckProgramTaa(device.Get(), context.Get());
   CheckKnownPassContinuity(device.Get(), context.Get());
 #if defined(NR_NEXUS_DEV_CONTROL)
   // Reproduce the real discovery order: a PS, a different CS with equal
