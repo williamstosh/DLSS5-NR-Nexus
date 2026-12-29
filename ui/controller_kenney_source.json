@@ -382,5 +382,137 @@
       "filled_area": 442.4579,
       "original_filled_area": 442.3836
     }
+  ],
+  "controllers": [
+    {
+      "name": "Xbox Series/Vector/controller_xbox360.svg",
+      "sha256": "318e400448efb80c3d24e9594f87701607b33f29560f3f143db79333ecae330d",
+      "triangles": 435,
+      "filled_area": 1027.8756,
+      "original_filled_area": 1028.2494,
+      "source_bounds": [
+        7.996,
+        15.0104,
+        55.9883,
+        48.9898
+      ]
+    },
+    {
+      "name": "Xbox Series/Vector/controller_xboxone.svg",
+      "sha256": "9be34e824ae31392831ef31d948e57bb4fbe5718e2d4ebccb655e4edfa74a321",
+      "triangles": 376,
+      "filled_area": 991.2238,
+      "original_filled_area": 991.8835,
+      "source_bounds": [
+        8.0073,
+        15.0,
+        55.9927,
+        49.0
+      ]
+    },
+    {
+      "name": "Xbox Series/Vector/controller_xboxseries.svg",
+      "sha256": "c425409da32a5bad6bff5bb4eba4919cb650a7476c5215c1f7a004553ab4af71",
+      "triangles": 399,
+      "filled_area": 932.3344,
+      "original_filled_area": 932.8381,
+      "source_bounds": [
+        7.9929,
+        15.0,
+        56.0071,
+        48.0
+      ]
+    },
+    {
+      "name": "PlayStation Series/Vector/controller_playstation4.svg",
+      "sha256": "975205a7c956c1ebbce08d66213d7354d01142810195a78e456512d0137ddb8e",
+      "triangles": 365,
+      "filled_area": 777.1121,
+      "original_filled_area": 777.702,
+      "source_bounds": [
+        8.0125,
+        16.001,
+        55.9875,
+        46.0095
+      ]
+    },
+    {
+      "name": "PlayStation Series/Vector/controller_playstation5.svg",
+      "sha256": "d6be8689d760d916cc2f7720896bec0ce9422eed2eea3199bab31e6cd9277076",
+      "triangles": 331,
+      "filled_area": 813.1542,
+      "original_filled_area": 813.6599,
+      "source_bounds": [
+        7.9951,
+        16.05,
+        56.0056,
+        48.0
+      ]
+    },
+    {
+      "name": "Nintendo Switch/Vector/controller_switch_pro.svg",
+      "sha256": "3ec61bb97234cc18725b1bcc801c222d120534d9e5771195b387355a2f7a8861",
+      "triangles": 329,
+      "filled_area": 1006.9098,
+      "original_filled_area": 1007.614,
+      "source_bounds": [
+        8.0006,
+        14.9914,
+        55.9994,
+        47.9883
+      ]
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_joycon_left.svg",
+      "sha256": "b5857bf083774afaeb8a9a96dbfa50e5abb8cf026f3d75463a7baad0260edf60",
+      "triangles": 216,
+      "filled_area": 870.8795,
+      "original_filled_area": 870.766,
+      "source_bounds": [
+        21.0,
+        8.0,
+        43.0,
+        56.0
+      ]
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_joycon_right.svg",
+      "sha256": "480e0be1ebfc8b9e4c675d9f056840b4b7002327249a8b4dd0933721d9098ccf",
+      "triangles": 216,
+      "filled_area": 870.9613,
+      "original_filled_area": 870.8321,
+      "source_bounds": [
+        21.0,
+        8.0,
+        43.0,
+        56.0
+      ]
+    },
+    {
+      "name": "Nintendo Switch/Vector/switch_joycon.svg",
+      "sha256": "36fe716c92d75877b5b132408c6daaa43d2a9b855fc27c6e2a50e5d3d449d46f",
+      "triangles": 423,
+      "filled_area": 1741.8968,
+      "original_filled_area": 1741.5981,
+      "source_bounds": [
+        8.0,
+        8.0,
+        56.0,
+        56.0
+      ]
+    },
+    {
+      "name": "Nintendo Switch 2/Vector/controller_switch_pro.svg",
+      "sha256": "473c35308b6aca74c1bf43fab8ef9a0d70ed83d41994272c03cc8372c5fe3bf5",
+      "triangles": 335,
+      "filled_area": 1089.9219,
+      "original_filled_area": 1090.7861,
+      "source_bounds": [
+        8.0,
+        14.0,
+        56.0,
+        49.0045
+      ]
+    }
   ]
 }

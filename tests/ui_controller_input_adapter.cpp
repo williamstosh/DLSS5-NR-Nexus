@@ -63,18 +63,28 @@ __declspec(dllexport) BOOL FixtureIdentityCases() {
       {joy,"j","physical_joy",true},{virtual_xbox,"v","steam_virtual",false}};
   namespace gi=GameInput::v4;
   gi::GameInputGamepadInfo supported{};
-  supported.supportedLayout = gi::GameInputGamepadPaddleLeft1|gi::GameInputGamepadPaddleRight2|gi::GameInputGamepadLeftTriggerButton;
+  supported.supportedLayout = gi::GameInputGamepadPaddleLeft1|gi::GameInputGamepadPaddleRight2|gi::GameInputGamepadLeftTriggerButton|gi::GameInputGamepadC;
   supported.viewButtonLabel = gi::GameInputLabelShare;
   bool ok=dev::SupportedExtended(supported,gi::GameInputSystemButtonShare|gi::GameInputSystemButtonGuide)==
-      (pad::kPaddleLeft1|pad::kPaddleRight2|pad::kSystemGuide)
+      (pad::kPaddleLeft1|pad::kPaddleRight2|pad::kSystemGuide|pad::kGamepadC)
       &&dev::MapExtended(gi::GameInputGamepadPaddleRight1|gi::GameInputGamepadLeftThumbstickUp,gi::GameInputSystemButtonShare)==
       (pad::kPaddleRight1|pad::kSystemShare);
+  ok &= dev::MapExtended(gi::GameInputGamepadC,0)==pad::kGamepadC;
+  XINPUT_STATE reserved{}; reserved.Gamepad.wButtons=static_cast<WORD>(pad::kGamepadC|XINPUT_GAMEPAD_A);
+  ok &= pad::FromState(0,reserved).buttons==XINPUT_GAMEPAD_A;
+  const dev::HardwareId switch1{true,0x057e,0x2009,0},switch2{true,0x057e,0x2069,0};
+  ok &= dev::IdentifyModel(switch2)==dev::Model::SWITCH2_PRO&&dev::ModelStyle(dev::IdentifyModel(switch2))==6
+      &&dev::IdentifyModel(switch1)==dev::Model::SWITCH_PRO&&dev::ModelStyle(dev::IdentifyModel(switch1))==3;
   pad::InputState extension_input; pad::ShortcutBindings ext_bindings{};
   ext_bindings[0]=pad::kPaddleLeft1|XINPUT_GAMEPAD_A;
+  ext_bindings[1]=pad::kGamepadC|XINPUT_GAMEPAD_DPAD_UP;
   extension_input.Update({.connected=true,.index=0},ext_bindings);
   const auto extension_edge=extension_input.Update({.connected=true,.index=0,.buttons=ext_bindings[0]},ext_bindings);
   ok &= extension_edge.action==0 && extension_edge.chord_buttons==ext_bindings[0]
       && !extension_input.Update({.connected=true,.index=0,.buttons=ext_bindings[0]},ext_bindings).action;
+  extension_input.Update({.connected=true,.index=0},ext_bindings);
+  const auto c_edge=extension_input.Update({.connected=true,.index=0,.buttons=ext_bindings[1]},ext_bindings);
+  ok &= c_edge.action==1&&c_edge.chord_buttons==ext_bindings[1];
   ok &= dev::IdentifyModel(sony)==dev::Model::PS4&&dev::ModelStyle(dev::IdentifyModel(sony))==5&&dev::ModelStyle(dev::IdentifyModel(xbox))==1
       &&dev::ModelStyle(dev::IdentifyModel(joy))==4&&dev::IdentifyModel(virtual_xbox)==dev::Model::UNKNOWN;
   ok &= dev::UniqueInstance(ids,connected,0,records)=="physical_sony";

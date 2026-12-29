@@ -305,7 +305,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "UiGamepadMenuChord", .label = "Open / close Nexus with controller", .group = "Hotkeys", .minimum = 0, .maximum = ui::controller::kButtons, .category = FieldRule::GENERAL},
       {.key = "UiGamepadSwapConfirmBack", .label = "Swap confirm / back buttons", .group = "UI", .minimum = 0, .maximum = 1, .category = FieldRule::GENERAL},
       {.key = "UiGamepadGlyphTheme", .label = "Controller icon theme", .group = "UI", .minimum = 0, .maximum = 1, .category = FieldRule::GENERAL},
-      {.key = "UiGamepadIcons", .label = "Controller button style", .group = "UI", .minimum = 0, .maximum = 5, .category = FieldRule::GENERAL},
+      {.key = "UiGamepadIcons", .label = "Controller button style", .group = "UI", .minimum = 0, .maximum = 6, .category = FieldRule::GENERAL},
       {.key = "UiMonitorKeepVisible", .label = "Keep monitor visible after closing the menu", .group = "Interface", .minimum = 0, .maximum = 1, .category = FieldRule::GENERAL},
       {.key = "NROfficialCycleKey", .label = "Cycle official profiles", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},
       {.key = "NRCustomCycleKey", .label = "Cycle custom profiles", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},

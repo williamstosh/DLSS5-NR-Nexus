@@ -37375,7 +37375,7 @@ struct Setting {
     if (u == &carrier_queue_limit) return value == 1.f || value == 2.f;
     if (ui::controller::IsShortcutSetting(u)) return value >= 0.f && value <= static_cast<float>(ui::controller::kButtons)
         && value == std::floor(value) && ui::controller::ValidChord(static_cast<uint32_t>(value));
-    if (u == &ui::controller::icon_style) return value >= 0.f && value <= 5.f && value == std::floor(value);
+    if (u == &ui::controller::icon_style) return value >= 0.f && value <= 6.f && value == std::floor(value);
     if (u == &ui::controller::glyph_theme) return value == 0.f || value == 1.f;
     if (f == &hdr_brightness_protection || f == &ffx_safety_margin || f == &ffx_variance) return value >= 0.f && value <= 1.f;
     if (spatial_field != nullptr) {
@@ -45872,7 +45872,7 @@ inline void SaveControllerDevicePreference(ui::controller::devices::Preference p
 }
 inline void DrawSectionControllerSettings(const ui::PanelText& text) {
   namespace pad = ui::controller;
-  static constexpr const char* styles[] = {"Auto", "Xbox", "PlayStation 5", "Switch Pro", "Joy-Con", "PlayStation 4"};
+  static constexpr const char* styles[] = {"Auto", "Xbox", "PlayStation 5", "Switch Pro", "Joy-Con", "PlayStation 4", "Switch 2 Pro"};
   static constexpr const char* glyph_themes[] = {"Kenney", "Nexus hand-drawn"};
   ChoiceSetting(text, kSetControllerGlyphTheme, "Controller icon theme", glyph_themes,
       "Choose the original Kenney outline icons or the Nexus hand-drawn icons.");
@@ -45898,53 +45898,48 @@ inline void DrawSectionControllerSettings(const ui::PanelText& text) {
   }
   const auto style = pad::EffectiveIconStyle();
 
-  const float font = ImGui::GetFontSize();
-  const float width = (std::min)(ImGui::GetContentRegionAvail().x, font * 21.f);
-  const float height = font * 8.6f;
-  const auto origin = ImGui::GetCursorScreenPos();
-  const auto point = [&](float x, float y) { return ImVec2(origin.x + x * width, origin.y + y * height); };
-  auto* draw = ImGui::GetWindowDrawList();
-  const auto stroke = ui::ToU32(ui::CurrentTheme().stroke);
-  const auto ink = ui::ToU32(ui::CurrentTheme().text_primary);
-  const auto surface = ui::ToU32(ui::CurrentTheme().bg_control);
-  // Shared white-outline physical glyphs are also used by the shortcut UI.
-  if (style == 4) {
-    draw->AddRectFilled(point(.08f,.05f),point(.43f,.93f),surface,font*.85f);
-    draw->AddRectFilled(point(.57f,.05f),point(.92f,.93f),surface,font*.85f);
-    draw->AddRect(point(.08f,.05f),point(.43f,.93f),stroke,font*.85f);
-    draw->AddRect(point(.57f,.05f),point(.92f,.93f),stroke,font*.85f);
-  } else {
-    draw->AddRectFilled(point(.08f,.15f),point(.92f,.81f),surface,font*1.4f);
-    draw->AddRect(point(.08f,.15f),point(.92f,.81f),stroke,font*1.4f);
+  // Physical model from the existing identity provider; manually selected
+  // glyph styles still control the legend. A virtual/unknown pad uses its chosen family.
+  using Model = pad::devices::Model;
+  size_t artwork = 2;  // modern Xbox, default logical layout
+  switch (pad::devices::active.model) {
+    case Model::XBOX: artwork = 0; break;
+    case Model::XBOX_ONE: artwork = 1; break;
+    case Model::XBOX_SERIES: artwork = 2; break;
+    case Model::PS4: artwork = 3; break;
+    case Model::PS5: artwork = 4; break;
+    case Model::SWITCH_PRO: artwork = 5; break;
+    case Model::JOYCON_LEFT: artwork = 6; break;
+    case Model::JOYCON_RIGHT: artwork = 7; break;
+    case Model::JOYCON_PAIR: artwork = 8; break;
+    case Model::SWITCH2_PRO: artwork = 9; break;
+    case Model::UNKNOWN:
+      switch (style) {
+        case 2: artwork = 4; break;
+        case 3: artwork = 5; break;
+        case 4: artwork = 8; break;
+        case 5: artwork = 3; break;
+        case 6: artwork = 9; break;
+        default: break;
+      }
+      break;
   }
-  const pad::GlyphColors colors{ink,ink};
-  const auto key=[&](float x,float y,uint32_t button,float size) {
-    const auto center=point(x,y);
-    pad::DrawButtonGlyph(draw,ImVec2(center.x-pad::ButtonGlyphWidth(button,size)*.5f,center.y-size*.5f),
-        size,button,style,colors);
-  };
-  key(.26f,.16f,XINPUT_GAMEPAD_LEFT_SHOULDER,font*.95f);
-  key(.74f,.16f,XINPUT_GAMEPAD_RIGHT_SHOULDER,font*.95f);
-  key(.26f,.055f,pad::kLeftTrigger,font*.86f);
-  key(.74f,.055f,pad::kRightTrigger,font*.86f);
-  key(.78f,.35f,XINPUT_GAMEPAD_Y,font*1.25f);
-  key(.71f,.49f,XINPUT_GAMEPAD_X,font*1.25f);
-  key(.85f,.49f,XINPUT_GAMEPAD_B,font*1.25f);
-  key(.78f,.63f,XINPUT_GAMEPAD_A,font*1.25f);
-  key(.25f,.33f,XINPUT_GAMEPAD_DPAD_UP,font*.91f);
-  key(.19f,.47f,XINPUT_GAMEPAD_DPAD_LEFT,font*.91f);
-  key(.31f,.47f,XINPUT_GAMEPAD_DPAD_RIGHT,font*.91f);
-  key(.25f,.61f,XINPUT_GAMEPAD_DPAD_DOWN,font*.91f);
-  key(style==4?.37f:.42f,.32f,XINPUT_GAMEPAD_BACK,font*1.05f);
-  key(style==4?.63f:.58f,.32f,XINPUT_GAMEPAD_START,font*1.05f);
-  key(style==4?.25f:.41f,.76f,XINPUT_GAMEPAD_LEFT_THUMB,font*1.25f);
-  key(style==4?.75f:.59f,.76f,XINPUT_GAMEPAD_RIGHT_THUMB,font*1.25f);
-  ImGui::Dummy(ImVec2(width, height));
+  const auto bindings = pad::ReadShortcutBindings();
+  const auto menu_binding = pad::ShortcutOwns(bindings, pad::kMenuShortcut) ? bindings[pad::kMenuShortcut] : 0u;
+  auto body = ui::CurrentTheme().text_secondary;
+  body.w *= .46f;
+  pad::DrawControllerArtwork(artwork, style, ui::ToU32(body),
+      ui::ToU32(ui::CurrentTheme().text_primary), ui::ToU32(ui::CurrentTheme().accent),
+      pad::ConfirmButton(), menu_binding);
+  const pad::ChordGlyph key{menu_binding, style};
+  const std::string shortcut = std::string(ui::Tr(kControllerShortcutLabels[pad::kMenuShortcut])) + ": "
+      + (key ? ui::kShortcutGlyphMarker : ui::Tr("Unbound"));
+  ui::DrawShortcutSentence(shortcut,key);
   if(pad::devices::active.slot<XUSER_MAX_COUNT){
     const uint32_t additional=pad::devices::provider4.AvailableExtended(pad::devices::active.slot);
     if(additional){
       ui::RowLabel("Additional controller buttons");
-      for(uint32_t bit=pad::kPaddleLeft1;bit<=pad::kLastButton;bit<<=1){
+      for(uint32_t bit=1;bit<=pad::kLastButton;bit<<=1){
         if(!(additional&bit))continue;
         ui::DrawShortcutGlyph({bit,style});
         if(additional&~((bit<<1)-1u))ui::SameLineIfFits(ImGui::GetFontSize()*2.f);
@@ -48182,7 +48177,7 @@ inline void LoadConfiguration() {
   }
   uint32_t gamepad_icons = 0;
   configuration::Get(nullptr, kConfigSection, kSetControllerIcons.key, gamepad_icons);
-  ui::controller::icon_style = gamepad_icons <= 5 ? gamepad_icons : 0;
+  ui::controller::icon_style = gamepad_icons <= 6 ? gamepad_icons : 0;
   uint32_t glyph_theme = 0;
   configuration::Get(nullptr, kConfigSection, kSetControllerGlyphTheme.key, glyph_theme);
   ui::controller::glyph_theme = glyph_theme <= 1 ? glyph_theme : 0;

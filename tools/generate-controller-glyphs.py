@@ -48,7 +48,7 @@ def winding(pt,ring):
   if b<=y<d and side>0:n+=1
   elif d<=y<b and side<0:n-=1
  return n
-def geometry(data):
+def geometry(data, source_canvas=False):
  rt=ET.fromstring(data); polys=[]
  for e in rt.iter():
   assert 'transform' not in e.attrib
@@ -70,6 +70,7 @@ def geometry(data):
  elif shape.geom_type=='MultiPolygon':pieces=list(shape.geoms)
  else:raise ValueError(shape.geom_type)
  x0,y0,x1,y1=shape.bounds; factor=max(x1-x0,y1-y0); cx=(x1+x0)/2;cy=(y1+y0)/2
+ if source_canvas:factor=64;cx=32;cy=32
  triangles=[];tri_area=0
  for piece in pieces:
   contours=[np.array(piece.exterior.coords[:-1])]+[np.array(h.coords[:-1]) for h in piece.interiors]
@@ -79,20 +80,20 @@ def geometry(data):
    a,b,c=pts[t];tri_area+=abs(np.linalg.det(np.array([b-a,c-a])))*.5
    triangles.extend((float((x-cx)/factor),float((y-cy)/factor)) for x,y in pts[t])
  assert abs(tri_area-shape.area)<max(.01,shape.area*.0001),(tri_area,shape.area)
- return triangles,shape.area,original.area
+ return triangles,shape.area,original.area,shape.bounds
 
 lines=['// Generated from official Kenney Input Prompts 1.5A (CC0 1.0).',
        '// Regenerate with tools/generate-controller-glyphs.py; source hashes in controller_kenney_source.json.',
        '#pragma once','#include <cstdint>','#include <cstddef>',
        'namespace renodx::addons::dlss5::ui::controller::kenney {',
        'struct Point { int16_t x, y; };',
-       'struct Icon { const Point* points; size_t count; };']
+       'struct Icon { const Point* points; size_t count; };','struct Controller { Icon icon; float left, top, right, bottom; };']
 manifest={'source':'Kenney Input Prompts 1.5A CC0 1.0 (official archive)',
           'url':'https://kenney.nl/assets/input-prompts',
           'archive_sha256':hashlib.sha256(archive.read_bytes()).hexdigest(),
           'simplification_source_px':0.025,'icons':[]}
 for i,name in enumerate(unique):
- data=z.read(name); tris,area,original=geometry(data)
+ data=z.read(name); tris,area,original,_=geometry(data)
  packed=[(round(x*32768),round(y*32768)) for x,y in tris]
  assert all(abs(v)<=16384 for p in packed for v in p)
  lines.append(f'inline constexpr Point icon_{i}[] = {{')
@@ -103,6 +104,23 @@ for i,name in enumerate(unique):
 lines.append('inline constexpr Icon styles[5][16] = {')
 for style in all_styles:
  lines.append('  {'+', '.join('{icon_%d, sizeof(icon_%d)/sizeof(Point)}'%(unique.index(x),unique.index(x)) for x in style)+'},')
+lines.append('};')
+controller_sources=paths('Xbox Series',['controller_xbox360','controller_xboxone','controller_xboxseries'])+paths('PlayStation Series',['controller_playstation4','controller_playstation5'])+paths('Nintendo Switch',['controller_switch_pro','switch_joycon_left','switch_joycon_right','switch_joycon'])+paths('Nintendo Switch 2',['controller_switch_pro'])
+manifest['controllers']=[]
+bounds_all=[]
+for i,name in enumerate(controller_sources):
+ data=z.read(name); tris,area,original,bounds=geometry(data,True)
+ packed=[(round(x*32768),round(y*32768)) for x,y in tris]
+ assert all(abs(v)<=16384 for p in packed for v in p)
+ lines.append(f'inline constexpr Point controller_{i}[] = {{')
+ for j in range(0,len(packed),12):lines.append('  '+','.join('{%d,%d}'%p for p in packed[j:j+12])+',')
+ lines.append('};')
+ bounds_all.append(bounds)
+ manifest['controllers'].append({'name':name,'sha256':hashlib.sha256(data).hexdigest(),'triangles':len(tris)//3,
+      'filled_area':round(area,4),'original_filled_area':round(original,4),'source_bounds':[round(v,4) for v in bounds]})
+lines.append('inline constexpr Controller controllers[] = {')
+for i,bounds in enumerate(bounds_all):
+ lines.append('  {{controller_%d, sizeof(controller_%d)/sizeof(Point)}, %s},'%(i,i,', '.join('%.5ff'%b for b in bounds)))
 lines.extend(['};','}  // namespace renodx::addons::dlss5::ui::controller::kenney'])
 args.header.write_text('\n'.join(lines)+'\n',encoding='utf-8')
 args.manifest.write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')

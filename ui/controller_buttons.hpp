@@ -28,13 +28,16 @@ inline constexpr uint32_t kPaddleRight1 = 0x100000u;
 inline constexpr uint32_t kPaddleRight2 = 0x200000u;
 inline constexpr uint32_t kSystemGuide = 0x400000u;
 inline constexpr uint32_t kSystemShare = 0x800000u;
+// XInput has no public C button. Use an otherwise unassigned WORD slot for
+// this named GameInput control, explicitly excluded from ordinary XInput reads.
+inline constexpr uint32_t kGamepadC = 0x0800u;
 inline constexpr uint32_t kLastButton = kSystemShare;
-inline constexpr uint32_t kExtendedButtons = kPaddleLeft1|kPaddleLeft2|kPaddleRight1|kPaddleRight2|kSystemGuide|kSystemShare;
+inline constexpr uint32_t kExtendedButtons = kPaddleLeft1|kPaddleLeft2|kPaddleRight1|kPaddleRight2|kSystemGuide|kSystemShare|kGamepadC;
 inline constexpr uint32_t kButtons = XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN
     | XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT | XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK
     | XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_LEFT_SHOULDER
     | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y
-    | kLeftTrigger | kRightTrigger | kPaddleLeft1 | kPaddleLeft2 | kPaddleRight1 | kPaddleRight2 | kSystemGuide | kSystemShare;
+    | kLeftTrigger | kRightTrigger | kPaddleLeft1 | kPaddleLeft2 | kPaddleRight1 | kPaddleRight2 | kSystemGuide | kSystemShare | kGamepadC;
 static_assert(kButtons < (1u << 24));
 inline constexpr uint32_t kDefaultChord = 0x30u;
 static_assert(kDefaultChord == (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK));
@@ -71,7 +74,7 @@ inline uint32_t MatchingShortcutButtons(uint32_t physical, const ShortcutBinding
 }
 
 constexpr bool IsPlayStationStyle(uint32_t style) { return style == 2 || style == 5; }
-constexpr bool IsNintendoStyle(uint32_t style) { return style == 3 || style == 4; }
+constexpr bool IsNintendoStyle(uint32_t style) { return style == 3 || style == 4 || style == 6; }
 inline std::string_view ButtonName(uint32_t bit, uint32_t style) {
   switch (bit) {
     case XINPUT_GAMEPAD_A: return IsPlayStationStyle(style) ? "Cross" : IsNintendoStyle(style) ? "B" : "A";
@@ -86,12 +89,13 @@ inline std::string_view ButtonName(uint32_t bit, uint32_t style) {
     case XINPUT_GAMEPAD_RIGHT_THUMB: return IsPlayStationStyle(style) ? "R3" : IsNintendoStyle(style) ? "R" : "RS";
     case XINPUT_GAMEPAD_START: return IsPlayStationStyle(style) ? "Options" : IsNintendoStyle(style) ? "+" : "Menu";
     case XINPUT_GAMEPAD_BACK: return style == 5 ? "Share" : style == 2 ? "Create" : IsNintendoStyle(style) ? "-" : "View";
-    case kPaddleLeft1: return "PL1";
+    case kPaddleLeft1: return style == 6 ? "GL" : "PL1";
     case kPaddleLeft2: return "PL2";
-    case kPaddleRight1: return "PR1";
+    case kPaddleRight1: return style == 6 ? "GR" : "PR1";
     case kPaddleRight2: return "PR2";
     case kSystemGuide: return IsPlayStationStyle(style) ? "PS" : IsNintendoStyle(style) ? "Home" : "Guide";
     case kSystemShare: return IsPlayStationStyle(style) ? "Share" : IsNintendoStyle(style) ? "Capture" : "Share";
+    case kGamepadC: return "C";
     case XINPUT_GAMEPAD_DPAD_UP: return "D ↑";
     case XINPUT_GAMEPAD_DPAD_DOWN: return "D ↓";
     case XINPUT_GAMEPAD_DPAD_LEFT: return "D ←";

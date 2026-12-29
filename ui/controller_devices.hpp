@@ -45,7 +45,7 @@ struct HardwareId {
   uint16_t vendor = 0, product = 0, version = 0;
   bool operator==(const HardwareId&) const = default;
 };
-enum class Model { UNKNOWN, XBOX, XBOX_ONE, XBOX_SERIES, PS4, PS5, SWITCH_PRO, JOYCON_LEFT, JOYCON_RIGHT, JOYCON_PAIR };
+enum class Model { UNKNOWN, XBOX, XBOX_ONE, XBOX_SERIES, PS4, PS5, SWITCH_PRO, JOYCON_LEFT, JOYCON_RIGHT, JOYCON_PAIR, SWITCH2_PRO };
 constexpr Model IdentifyModel(HardwareId id) {
   if (!id.valid) return Model::UNKNOWN;
   if (id.vendor == 0x045e) {
@@ -64,7 +64,9 @@ constexpr Model IdentifyModel(HardwareId id) {
   }
   if (id.vendor == 0x057e) {
     switch (id.product) {
-      case 0x2009: case 0x2069: return Model::SWITCH_PRO;
+      case 0x2009: return Model::SWITCH_PRO;
+      // Nintendo Switch 2 Pro: 057e:2069 (Linux upstream hid-ids.h).
+      case 0x2069: return Model::SWITCH2_PRO;
       case 0x2006: case 0x2067: return Model::JOYCON_LEFT;
       case 0x2007: case 0x2066: return Model::JOYCON_RIGHT;
       case 0x2008: case 0x200e: case 0x2068: return Model::JOYCON_PAIR;
@@ -77,18 +79,20 @@ constexpr uint32_t ModelStyle(Model model) {
     case Model::PS4: return 5;
     case Model::PS5: return 2;
     case Model::SWITCH_PRO: return 3;
+    case Model::SWITCH2_PRO: return 6;
     case Model::JOYCON_LEFT: case Model::JOYCON_RIGHT: case Model::JOYCON_PAIR: return 4;
     default: return 1;
   }
 }
 inline const char* ModelName(Model model) {
   switch (model) {
-    case Model::XBOX: return "Xbox";
+    case Model::XBOX: return "Xbox 360";
     case Model::XBOX_ONE: return "Xbox One";
     case Model::XBOX_SERIES: return "Xbox Series";
     case Model::PS4: return "DualShock 4";
     case Model::PS5: return "DualSense";
     case Model::SWITCH_PRO: return "Switch Pro";
+    case Model::SWITCH2_PRO: return "Switch 2 Pro";
     case Model::JOYCON_LEFT: return "Joy-Con (L)";
     case Model::JOYCON_RIGHT: return "Joy-Con (R)";
     case Model::JOYCON_PAIR: return "Joy-Con";
@@ -240,7 +244,8 @@ inline constexpr uint32_t MapExtended(uint32_t gamepad,uint32_t system) {
       | ((gamepad & gi4::GameInputGamepadPaddleRight1)?kPaddleRight1:0u)
       | ((gamepad & gi4::GameInputGamepadPaddleRight2)?kPaddleRight2:0u)
       | ((system & gi4::GameInputSystemButtonGuide)?kSystemGuide:0u)
-      | ((system & gi4::GameInputSystemButtonShare)?kSystemShare:0u);
+      | ((system & gi4::GameInputSystemButtonShare)?kSystemShare:0u)
+      | ((gamepad & gi4::GameInputGamepadC)?kGamepadC:0u);
 }
 inline constexpr uint32_t SupportedExtended(const gi4::GameInputGamepadInfo& info,
     gi4::GameInputSystemButtons system) {
@@ -397,7 +402,7 @@ inline std::atomic_uint32_t detected_style{1}, device_style{0};
 inline std::atomic_int device_swap{-1};
 inline uint64_t identity_generation=0;
 inline void ApplyPreference(Preference preference) {
-  device_style=preference.style<=5?preference.style:0;
+  device_style=preference.style<=6?preference.style:0;
   device_swap=preference.swap>=-1&&preference.swap<=1?preference.swap:-1;
 }
 inline bool Refresh(HMODULE xinput,const std::array<bool,XUSER_MAX_COUNT>& connected,DWORD selected,bool topology) {

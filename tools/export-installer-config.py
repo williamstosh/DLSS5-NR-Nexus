@@ -262,8 +262,10 @@ def export(ref,version):
     fields={f["key"]:f for f in result}
     joycon = fields.get("UiGamepadIcons",{}).get("max",0)>=4
     ps4 = fields.get("UiGamepadIcons",{}).get("max",0)>=5
+    switch2 = fields.get("UiGamepadIcons",{}).get("max",0)>=6
     if joycon: choices["UiGamepadIcons"].update({"3":"Switch Pro","4":"Joy-Con"})
     if ps4: choices["UiGamepadIcons"].update({"2":"PlayStation 5","5":"PlayStation 4"})
+    if switch2: choices["UiGamepadIcons"].update({"6":"Switch 2 Pro"})
     if "UiGamepadMenuChord" in fields:
         # XInput button values are fixed by the Windows SDK; use the actual
         # production kButtons and ButtonName mapping, not the keyboard VK domain.
@@ -275,7 +277,7 @@ def export(ref,version):
         bit_names = {"XINPUT_GAMEPAD_" + name: value for name,value in bit_names.items()}
         # Nexus stores analog trigger chord bits above XInput's digital WORD.
         # Read their actual production values; older refs have no such bits.
-        ext_symbols=r'kLeftTrigger|kRightTrigger|kPaddleLeft1|kPaddleLeft2|kPaddleRight1|kPaddleRight2|kSystemGuide|kSystemShare'
+        ext_symbols=r'kLeftTrigger|kRightTrigger|kPaddleLeft1|kPaddleLeft2|kPaddleRight1|kPaddleRight2|kSystemGuide|kSystemShare|kGamepadC'
         for match in re.finditer(r'\b('+ext_symbols+r')\s*=\s*([^;]+);', controller):
             value = literals(match[2])
             if isinstance(value,int): bit_names[match[1]] = value
@@ -287,8 +289,10 @@ def export(ref,version):
             if symbol not in symbols or not strings: continue
             if len(strings)==4: d,b,c,a = strings
             elif len(strings)==3: b,c,a = strings; d=b
+            elif len(strings)==2 and "style == 6" in expression: a=b=c=d=strings[1]
             else: a=b=c=d=strings[0]
             labels[bit_names[symbol]] = [a,a,b,c,c,d] if ps4 else [a,a,b,c,c] if joycon else [a,a,b,c]
+            if switch2: labels[bit_names[symbol]].append(strings[0] if len(strings)==2 and "style == 6" in expression else c)
         if "kPaddleLeft1" in symbols:
             for key,field in fields.items():
                 if key.startswith("UiGamepad") and key.endswith("Chord"): field["max"]=sum(labels)

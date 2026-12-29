@@ -87,7 +87,7 @@ inline Sample FromState(DWORD index, const XINPUT_STATE& state) {
     return value > XINPUT_GAMEPAD_TRIGGER_THRESHOLD ? value / 255.f : 0.f;
   };
   const auto& pad = state.Gamepad;
-  return {.connected = true, .index = index, .buttons = pad.wButtons & kButtons,
+  return {.connected = true, .index = index, .buttons = pad.wButtons & (kButtons & ~kExtendedButtons),
           .lx = axis(pad.sThumbLX, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE),
           .ly = axis(pad.sThumbLY, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE),
           .rx = axis(pad.sThumbRX, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE),
@@ -273,7 +273,7 @@ DWORD WINAPI ReadState(DWORD index, XINPUT_STATE* state) {
       // complete configured combos in that navigation read, not game reads.
       const auto bindings=ReadShortcutBindings();
       const bool extended=std::ranges::any_of(bindings,[](uint32_t chord){return (chord&kExtendedButtons)!=0;});
-      const auto physical = static_cast<uint32_t>(state->Gamepad.wButtons)
+      const auto physical = (static_cast<uint32_t>(state->Gamepad.wButtons) & (kButtons & ~kExtendedButtons))
           | (extended?devices::provider4.ReadExtended(physical_index):0u)
           | (state->Gamepad.bLeftTrigger >= 128 ? kLeftTrigger : 0u)
           | (state->Gamepad.bRightTrigger >= 128 ? kRightTrigger : 0u);

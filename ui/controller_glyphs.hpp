@@ -49,6 +49,7 @@ inline void DrawGlyphLegend(ImDrawList* draw, ImVec2 center, float size, std::st
       case 'B': line(.08f,0,.08f,1); line(.08f,0,.63f,0); line(.63f,0,.9f,.20f);
         line(.9f,.20f,.9f,.30f); line(.9f,.30f,.63f,.48f); line(.08f,.48f,.63f,.48f);
         line(.63f,.48f,1,.68f); line(1,.68f,1,.80f); line(1,.8f,.7f,1); line(.7f,1,.08f,1); break;
+      case 'C': line(.92f,.08f,.30f,0); line(.30f,0,.08f,.24f); line(.08f,.24f,.08f,.76f); line(.08f,.76f,.30f,1); line(.30f,1,.92f,.92f); break;
       case 'X': line(.06f,0,.94f,1); line(.94f,0,.06f,1); break;
       case 'Y': line(.06f,0,.5f,.52f); line(.94f,0,.5f,.52f); line(.5f,.52f,.5f,1); break;
       case 'L': line(.12f,0,.12f,1); line(.12f,1,.92f,1); break;
@@ -206,7 +207,7 @@ inline const kenney::Icon* KenneyButton(uint32_t button, uint32_t style) {
       XINPUT_GAMEPAD_LEFT_THUMB,XINPUT_GAMEPAD_RIGHT_THUMB,XINPUT_GAMEPAD_BACK,XINPUT_GAMEPAD_START};
   const auto found=std::ranges::find(physical,button);
   if(found==physical.end())return nullptr;
-  const auto row=style>=2&&style<=5?style-1:0;
+  const auto row=style==6?2:style>=2&&style<=5?style-1:0;
   return &kenney::styles[row][static_cast<size_t>(found-physical.begin())];
 }
 inline void DrawButtonGlyph(ImDrawList* draw, ImVec2 at, float h, uint32_t button,
@@ -229,6 +230,84 @@ inline void DrawButtonGlyph(ImDrawList* draw, ImVec2 at, float h, uint32_t butto
     draw->PrimQuadUV(a,b,c,c,uv,uv,uv,uv,colors.ink);
   }
 }
+// Whole-controller geometry uses the original 64×64 SVG coordinate system.
+// Hole centers below are the actual official silhouette's face/stick centers.
+struct ControllerArtworkLayout {
+  size_t mesh;
+  float face_x, face_y, face_dx, face_dy, face_size;
+  ImVec2 left_stick, right_stick;
+};
+inline constexpr ControllerArtworkLayout kControllerArtwork[] = {
+    {0,45,27,4,4,4,{18.5f,25.5f},{37.5f,34.5f}}, // Xbox 360
+    {1,43,27,4,4,4,{20.5f,25.5f},{36,34}},       // Xbox One
+    {2,43,25,4,4,4,{20.5f,23.5f},{36,32}},       // Xbox Series
+    {3,46.5f,26.5f,3,3,3,{24,32},{40,32}},      // DualShock 4
+    {4,46.5f,26.5f,3,3,3,{25,32},{39,32}},      // DualSense
+    {5,45,25,4,3,4,{19,24},{38,32}},            // Switch Pro
+    {6,0,0,0,0,0,{32,22},{0,0}},                // Joy-Con L
+    {7,32,22,4,4,4,{0,0},{32,42}},              // Joy-Con R
+    {8,45,22,4,4,4,{19,22},{45,42}},            // paired Joy-Con
+    {9,45,25,4,3,4,{19,24},{38,32}},            // Switch 2 Pro
+};
+inline void DrawControllerArtwork(size_t model, uint32_t style, ImU32 body, ImU32 text, ImU32 accent,
+                                  uint32_t confirm, uint32_t active_binding) {
+  const auto& layout = kControllerArtwork[model];
+  const auto& artwork = kenney::controllers[layout.mesh];
+  const bool single = model == 6 || model == 7;
+  const float available = ImGui::GetContentRegionAvail().x;
+  const float font = ImGui::GetFontSize();
+  const float scale = (std::min)((std::min)(available, font * 15.f) / (artwork.right - artwork.left),
+                                font * 10.f / (artwork.bottom - artwork.top));
+  if (scale <= 0.f) return;
+  const float width = (artwork.right - artwork.left) * scale;
+  const float height = (artwork.bottom - artwork.top) * scale;
+  const float top = single ? 0.f : font * 1.35f;
+  const auto start = ImGui::GetCursorScreenPos();
+  const ImVec2 origin(start.x + (available - width) * .5f, start.y + top);
+  const auto position = [&](float x,float y) {
+    return ImVec2(origin.x + (x - artwork.left) * scale, origin.y + (y - artwork.top) * scale);
+  };
+  auto* draw = ImGui::GetWindowDrawList();
+  const auto uv = ImGui::GetFontTexUvWhitePixel();
+  const auto& mesh = artwork.icon;
+  const auto point = [&](const kenney::Point& p) {
+    return position(32.f + p.x / 512.f, 32.f + p.y / 512.f);
+  };
+  const int triangles = static_cast<int>(mesh.count / 3);
+  draw->PrimReserve(triangles * 6, triangles * 4);
+  for (size_t i = 0; i < mesh.count; i += 3) {
+    const auto a = point(mesh.points[i]), b = point(mesh.points[i + 1]), c = point(mesh.points[i + 2]);
+    draw->PrimQuadUV(a,b,c,c,uv,uv,uv,uv,body);
+  }
+  const auto glyph = [&](ImVec2 center,uint32_t button,float h) {
+    if (h <= 0.f) return;
+    const auto ink = (button == confirm || (active_binding & button)) ? accent : text;
+    DrawButtonGlyph(draw, ImVec2(center.x - ButtonGlyphWidth(button,h)*.5f,center.y-h*.5f),
+                    h,button,style,{ink,ink});
+  };
+  if (layout.face_size > 0.f) {
+    const float h = layout.face_size * scale * .84f;
+    glyph(position(layout.face_x,layout.face_y-layout.face_dy),XINPUT_GAMEPAD_Y,h);
+    glyph(position(layout.face_x-layout.face_dx,layout.face_y),XINPUT_GAMEPAD_X,h);
+    glyph(position(layout.face_x+layout.face_dx,layout.face_y),XINPUT_GAMEPAD_B,h);
+    glyph(position(layout.face_x,layout.face_y+layout.face_dy),XINPUT_GAMEPAD_A,h);
+  }
+  if (!single && layout.left_stick.x > 0.f) {
+    glyph(position(layout.left_stick.x,layout.left_stick.y),XINPUT_GAMEPAD_LEFT_THUMB,4.6f*scale);
+  }
+  if (!single && layout.right_stick.x > 0.f) {
+    glyph(position(layout.right_stick.x,layout.right_stick.y),XINPUT_GAMEPAD_RIGHT_THUMB,4.6f*scale);
+  }
+  if (!single) {
+    const float y = start.y + font * .55f;
+    glyph(ImVec2(origin.x+width*.13f,y),kLeftTrigger,font*.93f);
+    glyph(ImVec2(origin.x+width*.29f,y),XINPUT_GAMEPAD_LEFT_SHOULDER,font*.93f);
+    glyph(ImVec2(origin.x+width*.71f,y),XINPUT_GAMEPAD_RIGHT_SHOULDER,font*.93f);
+    glyph(ImVec2(origin.x+width*.87f,y),kRightTrigger,font*.93f);
+  }
+  ImGui::Dummy(ImVec2(available, top + height + font*.20f));
+}
+
 inline float ChordGlyphWidth(uint32_t buttons,float height) {
   float width=0.f;
   for(uint32_t bit=1;bit<=kLastButton;bit<<=1) {

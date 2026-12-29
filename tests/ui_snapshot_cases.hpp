@@ -2023,6 +2023,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(runtime::kSetControllerGlyphTheme.AcceptsValue(0.f)&&runtime::kSetControllerGlyphTheme.AcceptsValue(1.f)
                   &&!runtime::kSetControllerGlyphTheme.AcceptsValue(2.f)
                   &&runtime::kSetControllerIcons.AcceptsValue(5.f)
+                  &&runtime::kSetControllerIcons.AcceptsValue(6.f)&&!runtime::kSetControllerIcons.AcceptsValue(7.f)
+                  &&pad::ButtonName(pad::kGamepadC,6)=="C"&&pad::ButtonName(pad::kPaddleLeft1,6)=="GL"
+                  &&pad::ButtonName(pad::kPaddleRight1,6)=="GR"&&std::size(pad::kenney::controllers)==10
                   &&pad::ButtonName(XINPUT_GAMEPAD_BACK,5)=="Share"&&pad::ButtonName(XINPUT_GAMEPAD_BACK,2)=="Create"
                   &&pad::KenneyButton(XINPUT_GAMEPAD_BACK,5)->points!=pad::KenneyButton(XINPUT_GAMEPAD_BACK,2)->points,
               "original Kenney and Nexus hand-drawn themes share physical inputs with distinct PS4 and PS5 utility glyphs");
