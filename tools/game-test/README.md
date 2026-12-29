@@ -829,6 +829,16 @@ $exe = Join-Path $out 'scene-database-capture-cost-dx11/scene_database_capture_c
 
 `dx11_fixture_references[]` 逐份保留 WARP 或 NATIVE_GPU 级别。仅 `shared_cpu.nexus_minus_luma_us` 比较两项 `cpu.shared`，均未启用 SR、NR、FG、图发现或全帧拷贝。独立 CPU 工作、Nexus 硬件和 WARP 时间分列。Luma 仅输出 RG32F 运动，Nexus 输出 RG16F 运动、R32F 深度和 R8_UINT 掩码，缺少等价的 Luma GPU 计时，`luma_gpu` 留空。游戏内卡顿和帧率仍按实际采集记录归约。
 
+### DX11 运动学习与直取成本 / Motion learning and direct reads
+
+从仓库根运行 [运动读法测试](../../tests/scene_motion_rule_tests.ps1)。保留 `-MeasureCost`、去掉 `-Hardware` 可在 WARP 上核对测试逻辑。两个参数均省略时沿用原有 MOCK 与 WARP 回归。
+
+```powershell
+./tests/scene_motion_rule_tests.ps1 -MeasureCost -Hardware -OutputDirectory (Join-Path $PWD "tmp/tests/motion-cost-$([guid]::NewGuid().ToString('N'))")
+```
+
+`ordinary.stdout.log` 和 `dev.stdout.log` 分别记录 4K 合成 RG16F 运动的首次交付、审核对数、计算线程数、全图运动与覆盖掩码误差。稳态在同一设备上交替提交 48 对同输入解码，另列预热和跟踪审核。每两个相反顺序的样本配对，`gpu.ab_ba_counted_minus_direct` 与 `cpu.submit.ab_ba_counted_minus_direct` 为保留统计减去直接读取的耗时，单位微秒。GPU 时间含生产路径的拷贝，`cpu.counted.poll_ready` 单列 GPU 已完成后的回收。计时不含夹具上传、等待、时间戳读取和逐像素校验。游戏时序和最终画质另用实际采集验证。
+
 ### Scene Feed 消费摘录 / Consumption receipts
 
 ```powershell

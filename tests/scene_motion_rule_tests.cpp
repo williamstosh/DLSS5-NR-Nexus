@@ -3,6 +3,7 @@
 #include "../temporal/scene_audit_dx11.hpp"
 #include "d3d12_test_gpu.hpp"
 #include "dx11_scene_test_gpu.hpp"
+#include "scene_motion_rule_cost.hpp"
 
 #include <DirectXPackedVector.h>
 
@@ -18,6 +19,7 @@
 namespace {
 namespace nexus = renodx::addons::dlss5;
 namespace feed = nexus::scene_feed;
+namespace dx11 = feed::dx11;
 namespace db = feed::database;
 namespace policy = ::scene_feed::live_policy;
 using d3d12_test::Check;
@@ -146,9 +148,186 @@ void CheckAvailability(const feed::MotionProfile& profile) {
     Check(!store.missing && !store.available && !store.bad, "miss and direct are not audited hints");
   }
 }
+
+dx11::Pass BindMotion(ID3D11Device* device, ID3D11DeviceContext* context, UINT width, UINT height,
+                      const std::vector<uint32_t>& pixels, dx11::Resources& resources) {
+  dx11::Pass pass{.frame = {.epoch = 1, .width = width, .height = height}, .input_count = 2};
+  pass.shader.generation = 1;
+  pass.graph = {.temporal = true, .accepted = true, .layout = FOREST.pass, .color = 0,
+                .motion = 1, .width = width, .height = height};
+  for (UINT i = 0; i < 2; ++i) {
+    const auto format = (i ? FORMAT : DXGI_FORMAT_R8G8B8A8_UNORM);
+    D3D11_TEXTURE2D_DESC desc{.Width = width, .Height = height, .MipLevels = 1, .ArraySize = 1,
+                             .Format = format, .SampleDesc = {1}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+    const D3D11_SUBRESOURCE_DATA init{.pSysMem = pixels.data(), .SysMemPitch = width * 4};
+    auto& texture = resources.inputs[i];
+    dx11::ComPtr<ID3D11ShaderResourceView> view;
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, &init, &texture))
+              && SUCCEEDED(device->CreateShaderResourceView(texture.Get(), nullptr, &view)), "DX11 source");
+    context->PSSetShaderResources(i, 1, view.GetAddressOf());
+    pass.inputs[i] = {.id = dx11::internal::SurfaceId(texture.Get()), .slot = i, .width = width,
+                      .height = height, .format = format};
+  }
+  return pass;
+}
+
+int MeasureCost(int argc, char** argv) {
+  using DirectX::PackedVector::XMConvertFloatToHalf;
+  constexpr UINT W = 3840, H = 2160, HOLES = W / 8, PIXELS = W * H;
+  dx11::ComPtr<ID3D11Device> device;
+  dx11::ComPtr<ID3D11DeviceContext> context;
+  const bool hardware = dx11_scene_test::CreateDevice(argc, argv, 0, &device, &context);
+  const char* evidence = hardware ? "NATIVE_GPU" : "WARP";
+  std::printf("%s source=synthetic extent=%ux%u format=RG16F screen=%016llx reading=%s "
+              "native=%u unknown=%u camera=0\n", evidence, W, H, SCREEN, NAME, PIXELS - HOLES * H, HOLES * H);
+  std::puts("timing gpu=Observe_including_queued_copies cpu=QPC poll=after_completion wait=excluded "
+            "through_delivery=includes_initialization steady_order=AB_BA");
+  // Two separately translating bands make the signs and row order
+  // observable. The left strip contains only unwritten velocity.
+  std::vector<uint32_t> velocity(PIXELS), color(PIXELS);
+  const auto shift = [](UINT y) { return y < H / 2 ? std::array{4, 2} : std::array{-6, 4}; };
+  for (UINT y = 0; y < H; ++y) {
+    const auto [x_step, y_step] = shift(y);
+    const uint32_t vector = XMConvertFloatToHalf(-float(x_step) / W)
+                            | uint32_t(XMConvertFloatToHalf(-float(y_step) / H)) << 16;
+    std::fill_n(velocity.begin() + y * W + HOLES, W - HOLES, vector);
+  }
+  dx11::Resources resources{};
+  auto pass = BindMotion(device.Get(), context.Get(), W, H, velocity, resources);
+  const auto picture = [&] {
+    const auto frame = static_cast<int>(pass.frame.sequence);
+    for (UINT y = 0; y < H; ++y) {
+      const auto [x_step, y_step] = shift(y);
+      const auto b = (y + frame * y_step) >> 1;
+      for (UINT x = 0; x < W; ++x) {
+        const auto a = (x + frame * x_step) >> 1;
+        UINT noise = a * 0x219C8975u ^ b * 0xF32119DBu;
+        noise ^= noise >> 13;
+        noise *= 0x85EBCA6Bu;
+        color[y * W + x] = noise >> 31 ? 0xffffffffu : 0xff000000u;
+      }
+    }
+    context->UpdateSubresource(resources.inputs[0].Get(), 0, nullptr, color.data(), W * 4, 0);
+  };
+  motion_cost::Timer timer(device.Get(), context.Get());
+  motion_cost::Arm counted(device.Get()), direct(device.Get());
+  const auto poll = [&] {
+    const auto start = motion_cost::Now();
+    const auto receipt = counted.audit.Poll(context.Get(), pass.frame.sequence, pass.frame.epoch);
+    counted.sample.poll = static_cast<double>(motion_cost::Now() - start) * timer.us;
+    Check(receipt && receipt->native_pixels == PIXELS - HOLES * H && receipt->unknown_pixels == HOLES * H
+              && !receipt->reconstructed_pixels && receipt->motion == counted.result.motion
+              && receipt->coverage == counted.result.coverage, "same-frame counted coverage");
+  };
+  // Start with no reading. Count actual comparisons rather than seeding
+  // PROVEN, and keep the cold GPU work out of the paired steady samples.
+  Reset(db::State::UNKNOWN);
+  store.reading.recipe = {};
+  UINT audits = 0;
+  UINT64 cold_threads = 0;
+  double cold_gpu = 0., cold_submit = 0., cold_read = 0.;
+  while (!counted.delivered) {
+    Check(++pass.frame.sequence <= policy::kRejectAuditPairs + 2, "cold DX11 reading did not converge");
+    picture();
+    timer.Measure(pass, resources, {&counted});
+    cold_threads += counted.sample.threads;
+    cold_gpu += counted.sample.gpu;
+    cold_submit += counted.sample.submit;
+    const auto start = motion_cost::Now();
+    if (counted.audit.CollectPending(context.Get())) {
+      cold_read += static_cast<double>(motion_cost::Now() - start) * timer.us;
+      ++audits;
+    }
+  }
+  Check(counted.audit.Measured(pass.inputs[1].id) && counted.result.receipt_queued
+            && !store.bad && store.last.layout == SCREEN && store.proofs == 1
+            && std::string_view(store.reading.recipe.value) == NAME, "image proof matches the signed UV reading");
+  poll();
+  std::printf("cold through_delivery=%llu pairs=%u audit_reads=%u cs_invocations=%llu "
+              "gpu_total_us=%.4f submit_total_us=%.4f audit_read_total_us=%.4f poll_ready_us=%.4f\n",
+              pass.frame.sequence, counted.audit.Pairs(), audits, cold_threads,
+              cold_gpu, cold_submit, cold_read, counted.sample.poll);
+
+  // The other instance sees the same bound images and a confirmed rule.
+  // Changing the store does not reconfigure the already measured instance.
+  Reset(db::State::CONFIRMED);
+  timer.Measure(pass, resources, {&direct});
+  Check(direct.delivered && direct.result.motion && direct.result.coverage
+            && direct.sample.threads == PIXELS && !direct.result.receipt_queued
+            && !direct.audit.CollectPending(context.Get()) && !direct.audit.Pairs(), "first direct decode");
+  std::printf("direct through_delivery=1 pairs=0 audit_reads=0 cs_invocations=%llu "
+              "gpu_total_us=%.4f submit_total_us=%.4f\n", direct.sample.threads, direct.sample.gpu, direct.sample.submit);
+
+  std::vector<double> counted_gpu, direct_gpu, counted_cpu, direct_cpu, ready, gpu_delta, cpu_delta;
+  constexpr size_t PAIRS = 48;
+  constexpr UINT WARM = 2;
+  UINT warm = 0, probes = 0;
+  while (direct_gpu.size() < PAIRS) {
+    ++pass.frame.sequence;
+    const bool probe = pass.frame.sequence % policy::kWatchEveryFrames < 2;
+    if (probe) picture();
+    const bool first = direct_gpu.size() % 2 == 0;
+    if (first) timer.Measure(pass, resources, {&counted, &direct});
+    else timer.Measure(pass, resources, {&direct, &counted});
+    Check(counted.delivered && direct.delivered && counted.result.receipt_queued && !direct.result.receipt_queued
+              && counted.result.motion && direct.result.motion && counted.result.coverage && direct.result.coverage
+              && direct.sample.threads == PIXELS && !direct.audit.CollectPending(context.Get()), "paired DX11 decode");
+    poll();
+    if (probe) {
+      Check(counted.sample.threads > PIXELS, "scheduled luma or comparison missing");
+      counted.audit.CollectPending(context.Get());
+      ++probes;
+      continue;
+    }
+    Check(counted.sample.threads == PIXELS, "extra compute in timed coverage arm");
+    if (warm < WARM) {
+      ++warm;
+      continue;
+    }
+    counted_gpu.push_back(counted.sample.gpu);
+    direct_gpu.push_back(direct.sample.gpu);
+    counted_cpu.push_back(counted.sample.submit);
+    direct_cpu.push_back(direct.sample.submit);
+    ready.push_back(counted.sample.poll);
+    // The first submission after a flush can cost more on either arm.
+    // Average each AB and BA block before reporting the difference.
+    if (!first) {
+      const auto previous = direct_gpu.size() - 2;
+      gpu_delta.push_back(.5 * (counted_gpu[previous] - direct_gpu[previous] + counted.sample.gpu - direct.sample.gpu));
+      cpu_delta.push_back(.5 * (counted_cpu[previous] - direct_cpu[previous] + counted.sample.submit - direct.sample.submit));
+    }
+    std::printf("pair=%zu sequence=%llu first=%s gpu_counted_us=%.4f gpu_direct_us=%.4f "
+                "submit_counted_us=%.4f submit_direct_us=%.4f poll_ready_us=%.4f\n", direct_gpu.size(),
+                pass.frame.sequence, first ? "counted" : "direct", counted.sample.gpu, direct.sample.gpu,
+                counted.sample.submit, direct.sample.submit, counted.sample.poll);
+  }
+  Check(!store.bad && !store.conflicts && !store.proofs && store.lookups == 1 && store.last.layout == SCREEN
+            && !direct.audit.Pairs() && !direct.audit.WatchWindows()
+            && !direct.audit.Poll(context.Get(), pass.frame.sequence, pass.frame.epoch), "no direct re-audit or receipt");
+  for (auto* arm : {&counted, &direct}) {
+    motion_cost::CheckPlane<uint8_t>(device.Get(), context.Get(), arm->result.coverage.Get(), W, H,
+                                    [&](UINT i) { return velocity[i] ? 2 : 0; });
+    motion_cost::CheckPlane<uint32_t>(device.Get(), context.Get(), arm->result.motion.Get(), W, H,
+                                     [&](UINT i) { return velocity[i] ? velocity[i] ^ 0x80008000u : 0u; });
+  }
+  motion_cost::Report("gpu.counted", std::move(counted_gpu));
+  motion_cost::Report("gpu.direct", std::move(direct_gpu));
+  motion_cost::Report("gpu.ab_ba_counted_minus_direct", std::move(gpu_delta));
+  motion_cost::Report("cpu.submit.counted", std::move(counted_cpu));
+  motion_cost::Report("cpu.submit.direct", std::move(direct_cpu));
+  motion_cost::Report("cpu.submit.ab_ba_counted_minus_direct", std::move(cpu_delta));
+  motion_cost::Report("cpu.counted.poll_ready", std::move(ready));
+  std::printf("PASS %s synthetic DX11 motion cost pairs=%zu excluded_warm=%u excluded_probe=%u "
+              "cs_invocations_per_arm=%u full_plane_uv_errors=0 full_plane_mask_errors=0\n",
+              evidence, PAIRS, warm, probes, PIXELS);
+  db::exchange.store(nullptr);
+  return 0;
+}
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+  if (argc >= 2 && std::string_view(argv[1]) == "--measure-cost") return MeasureCost(argc - 1, argv + 1);
+  Check(argc == 1, "Usage: fixture [--measure-cost [--hardware]]");
   Check(FOREST.ScreenSignature() == SCREEN, "existing DX11 screen signature");
   constexpr feed::MotionProfile profile{.family = feed::motion_policy::Family::eNone, .valid = true};
   CheckAvailability(profile);
@@ -318,29 +497,12 @@ int main() try {
   pixels[1] = 0;
   pixels[2] = 0x7e00u;  // Invalid half-float, not a stationary vector.
   {
-    namespace dx11 = feed::dx11;
     Reset(db::State::CONFIRMED);
     dx11::ComPtr<ID3D11Device> device;
     dx11::ComPtr<ID3D11DeviceContext> context;
     dx11_scene_test::CreateDevice(0, nullptr, 0, &device, &context);
-    dx11::Pass pass{.frame = {.epoch = 1, .width = WIDTH, .height = HEIGHT}, .input_count = 2};
-    pass.shader.generation = 1;
-    pass.graph = {.temporal = true, .accepted = true, .layout = FOREST.pass, .color = 0,
-                  .motion = 1, .width = WIDTH, .height = HEIGHT};
     dx11::Resources resources{};
-    for (UINT i = 0; i < 2; ++i) {
-      const auto format = (i ? FORMAT : DXGI_FORMAT_R8G8B8A8_UNORM);
-      D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
-                               .Format = format, .SampleDesc = {1}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
-      const D3D11_SUBRESOURCE_DATA init{.pSysMem = pixels.data(), .SysMemPitch = WIDTH * 4};
-      auto& texture = resources.inputs[i];
-      dx11::ComPtr<ID3D11ShaderResourceView> view;
-      Check(SUCCEEDED(device->CreateTexture2D(&desc, &init, &texture))
-                && SUCCEEDED(device->CreateShaderResourceView(texture.Get(), nullptr, &view)), "DX11 source");
-      context->PSSetShaderResources(i, 1, view.GetAddressOf());
-      pass.inputs[i] = {.id = dx11::internal::SurfaceId(texture.Get()), .slot = i, .width = WIDTH,
-                        .height = HEIGHT, .format = format};
-    }
+    auto pass = BindMotion(device.Get(), context.Get(), WIDTH, HEIGHT, pixels, resources);
     dx11::MotionAudit audit;
     dx11::AuditedMotion sample;
     for (UINT n = 1; n <= 2 * policy::kWatchEveryFrames + 2; ++n) {
