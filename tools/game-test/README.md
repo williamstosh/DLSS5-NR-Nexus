@@ -556,7 +556,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 - `StandaloneFsrGenerate` 在 FSR 插帧回调记录实际调度结果。用 `Frontend/Epoch/Sequence/ColorVersion` 关联源帧，按 `BackendSequence` 对齐后端。`SourceHudless` 是转换前图层，`Hudless` 是后端使用的图层，零值表示未提供。对照 `Base`、三种格式、`ColorSpace`、`TransferFunction`、`Transformed` 和 `SeparateGui` 判断交付方式。`SdkResult=0` 表示调度成功，GPU 完成与送显另查。
 - `SceneLayerStagedProbe` 记录跨设备候选纹理、实际格式、检测原因和交付目标。按对应代次、序号和资源继续核对 `StandaloneXeFGGuideSource` 的颜色变化及可用图层，再核对 `StandaloneXeFGGuideAccepted` 的输入、实际标签、格式和输出色彩空间。未提供色彩空间时为 `UINT32_MAX`。采集、识别、SDK 接受和物理送显分别统计。
 - `StandaloneXeFGIngressPrepare` 中的 `HudlessConverted` 表示输入队列已将 scRGB 无 HUD 原图直接转为私有 PQ 快照。按同一进程的 `Epoch/Sequence/PresentId` 和资源对应 `HudlessSource`、`HudlessSnapshot` 与后续 SDK 标签。转换失败或仅有复制时，继续查提交和标签结果。
-- `SceneMotionReading` 记录运动读法的开始、当前画面确认及失效。按同一 PID、`StartQpc/Layout/Format` 关联，用 `ObservedQpc - StartQpc` 除以 QPC 频率计算该候选的实际复验时间。对照 `Hint`（`none/engine/stream/config`）、`Turned`、`Expected/Best`、`Pairs/Skipped` 与 `FlipKnown`。比较冷暖启动时先记录受保护的游戏配置，冷启动不带 `[SceneFeed] LearnedMotion`，暖启动沿用上次真实写出的值。核实进程已更换，启动后使用同一场景与转镜。运行中也会更新配置缓存，单条 `config` 记录不能证明跨启动命中。无 GPU 审核需求的原生调用无需产生这些事件。
+- `SceneMotionReading` 记录运动读法的开始、直接采用、当前画面确认及失效。按同一 PID、`StartQpc/Layout/Format` 关联，用 `ObservedQpc - StartQpc` 除以 QPC 频率计算该候选的实际复验时间。对照 `Hint`（`none/engine/stream/config/database/local`）、`Turned`、`Expected/Best`、`Pairs/Skipped` 与 `FlipKnown`。`direct` 表示直接采用，可独立出现，不能据此计入图像审核通过数。比较冷暖启动时先记录受保护的游戏配置，冷启动不带 `[SceneFeed] LearnedMotion`，暖启动沿用上次真实写出的值。核实进程已更换，启动后使用同一场景与转镜。运行中也会更新配置缓存，单条 `config` 记录不能证明跨启动命中。无 GPU 审核需求的原生调用无需产生这些事件。
 - `SceneCameraOwners11` 按 `Observer` 记录 DX11 源端的相机观察。独立 Bridge 需读取游戏 PID。每 61 个活跃窗口或 `Alone` 变化时上报，`WindowFrames` 为本次跨度，`Resources/MappedResources` 为窗口内不同候选数及其中映射过的数量，`GpuCopies/GpuBytes` 为实际录制的复制数及字节。用 `KnownBytes/Owners/Alone` 查看已知分配尺寸、来源数及收窄状态，`Misses/Turns/Recoveries` 对应未找到的窗口、轮询与恢复。`Skipped` 统计去重前被跳过的请求，不能直接换算为节省的 GPU 复制或耗时。
 
 **稀疏运动的实际消费。** 使用带 NumPy 的项目 Python，先用 [build-filtered-reader.ps1](build-filtered-reader.ps1) 构建当前读器。在已核对的 Stray 4K 同尺寸、墙内第二存档上，可用以下计划配合上面的受保护入口和 `-Scene inside-wall-slot-2`。保留要验证的实际设置，例如游戏内统一 SR、Present 单 Pass NR、独立 XeSS-FG。选项仅启用观测，采集按原流程正常退出并恢复后再归约。
@@ -771,6 +771,23 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 - `--compare-with` 使用两份已保存报告，列出候选、场景、GPU、采集计划和设置差异。各边界的 `requested` 一致时合入 `baseline.settings`，另核对运动来源并单列 `baseline.comparison`。用 `--vary` 声明 `NRSceneFeed`、`NRUnifiedDLSSSR`、`NRDLSSSRMode` 或 `NRIndependentFG`。旧报告保留原有基线与旧键名，仍可按 `NRSceneTAA`、`NRNativeDlaa` 或 `NRSceneMotionPolicy` 比对。游戏 INI 的 `ScreenPercentage` 需另核，各比例分别保留报告。复核结束后按上节释放本场 ETL 与截图。
 
 离线测试用 `& $pythonPath -B tools/game-test/test_scene_feed_performance.py`。Stray DX11 既有实机测量已取得静止与转镜的显示事件、进程 CPU 时间及整卡功耗，完成 H／O 分组。统一设置和 DEV 来源对照已做 CPU／MOCK 验证。新版单项热切和进档后启用 NR 的性能采集待实机核验。
+
+### Scene Feed 离线成本与卡顿 / Cost and stutter
+
+```powershell
+& $pythonPath -B tools/game-test/scene_feed_cost.py --run $run --stutter-ms 33.333 --output $result
+& $pythonPath -B tools/game-test/scene_feed_cost.py --run $on --compare-with $off --vary NRSceneFeed --output $pair
+& $pythonPath -B tools/game-test/scene_feed_cost.py --run $bridgeRoot --observe $observerRoot --output $bridgeResult
+& $pythonPath -B tools/game-test/test_scene_feed_cost.py
+```
+
+- 只读原生 `--measure` 记录或 `bridge_deploy.ps1` 已恢复的场次根目录。输出选用项目 `tmp/` 下的新 JSON。原生 ETL 复用 `read-vfg-etl.exe` 和 `nexus-presentmon.exe --etl`，可用 `--reader`、`--monitor` 指定版本，或提供同场 `trace.xml`、`display.npm1`。只留 `scene-feed-performance.json` 时，按保留区间重算送显间隔。Carrier 用 `--observe` 或已有 `carrier-capture/work` 关联源端观察。成对运行可传 `--other-observe`、`--other-windows`。比对沿用上节条件，条件不同或未知时仅并列观察。
+- `capture` 覆盖录制范围，原采样段保留静止和转镜标签。`first_observed` 取首条消费者使用发现或重建字段的回执，`first_direct` 取首条直接采用运动读法的回执，前后各取 `--focus-ms` 毫秒（默认 500）。两者可能来自不同视图，首条记录也可能晚于实际首次执行。学习段只统计已配对的 start 至 proven 或 lost，含静止、等待和跳过的图对。
+- 有确切边界时用 `--windows` 传入 JSON。保留报告的 `identity` 对象，增加 `windows` 数组，例如 `[{"name":"level-load","kind":"load","start":123400,"end":134500}]`。还支持 `shader_compile`、`stable`、`turn`。每段名称唯一，使用原始 QPC 左闭右开区间。重叠区间不相加。缺少边界列入 `missing_windows`，无法测量的值为 null。
+- `source.cadence` 统计成功的应用源提交或 Bridge 保留的源帧。`cpu_elapsed` 是 Present 调用或 Bridge 源采集至 Post 的壁钟耗时，含等待。`gpu_copy` 仅覆盖有 GPU 查询回执的 Carrier 拷贝段，含段内审核。功率为 NVML 整卡读数。DX11 相机复制按同一观察器的完整统计窗口汇总。
+- `display.hardware_content` 只统计连续硬件时间的非重复送显。仅有 OS 回执或未解决的 Present 会断开样本。`hardware_base` 仅计已知 B 帧，U 保持未知。`os_content` 单用 OS 时间，`present_to_hardware` 是提交到硬件端点的间隔。原测量时钟及失败项保留在 `performance`。
+- 毫秒分位取最近秩，同时查看样本数和最大值。每个严格超过阈值的间隔记一次卡顿。`stutter_ms` 为这些间隔总长，`excess_ms` 仅计超出阈值部分。`intervals` 列出前一端点之后至后一端点的事件及重叠阶段，`stutters_by_event` 对每个间隔内的同类事件只计一次。时间重合不能确定原因。
+- `learning.predictions` 只对有提示、经独立图像审核通过、方向已知且非局部运动的候选统计 Expected 与 Best 不一致率。另列直接采用后的失效次数。无独立证据时错误率为 null。
 
 ### Scene Feed 消费摘录 / Consumption receipts
 
