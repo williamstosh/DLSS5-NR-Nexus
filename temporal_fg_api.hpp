@@ -11,6 +11,8 @@
 #include <cstring>
 #include <utility>
 
+#include "hdr/pass_settings.hpp"
+
 namespace renodx::addons::dlss5::temporal_backend {
 
 inline constexpr uint32_t WINDOW_ABI_VERSION = 5;
@@ -24,8 +26,13 @@ inline constexpr uint32_t HDR_FRONTEND_ABI_VERSION = 7;
 // export permits the caller to append this optional, owner-bound callback.
 inline constexpr uint32_t HDR_HOST_GUI_FRONTEND_ABI_VERSION = 8;
 inline constexpr char SUPPORTS_HDR_HOST_GUI_FRONTEND[] = "NexusTemporalSupportsHdrHostGuiFrontend";
+// v9 extends only the two frontend creation records. Retain v5 window
+// frames and the v7 HDR owner vtable for already installed companions.
+inline constexpr uint32_t HDR_TRANSPORT_FRONTEND_ABI_VERSION = 9;
+inline constexpr char SUPPORTS_HDR_TRANSPORT_FRONTEND[] = "NexusTemporalSupportsHdrTransportFrontend";
 inline constexpr bool IsHdrFrontendAbi(uint32_t version) noexcept {
-  return version == HDR_FRONTEND_ABI_VERSION || version == HDR_HOST_GUI_FRONTEND_ABI_VERSION;
+  return version == HDR_FRONTEND_ABI_VERSION || version == HDR_HOST_GUI_FRONTEND_ABI_VERSION
+      || version == HDR_TRANSPORT_FRONTEND_ABI_VERSION;
 }
 inline constexpr GUID HDR_OUTPUT_DXGI{0x518e148e, 0x77c0, 0x463d, {0xbf, 0xf7, 0x1a, 0x06, 0x28, 0x9e, 0xa9, 0xac}};
 // Optional owner receipt. A frontend may absorb an inapplicable metadata
@@ -595,6 +602,18 @@ struct WindowFrameDx12 {
   ID3D12Resource* complete_base = nullptr;
 };
 
+// Borrowed for the current FSR preparation only. The producer retains the
+// image until the same first-read receipt that covers motion and depth.
+struct FsrHudlessDx12 {
+  ID3D12Resource* texture = nullptr;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+  ID3D12Fence* producer_fence = nullptr;
+  uint64_t producer_value = 0;
+  hdr::PassSettings color_transform{};
+  bool transform_color = false;
+};
+using ResolveFsrHudlessDx12Fn = bool (*)(IDXGISwapChain4*, const WindowFrameDx12*, FsrHudlessDx12*) noexcept;
+
 // Optional diagnostic callback across the existing companion DLL boundary.
 // Kept separate from the production Window/Generator ABI. The source is the
 // exact successful SDK prepare after all substitutions, on its own list.
@@ -741,8 +760,34 @@ struct CreateFrontendDx11 {
   Dx11Callbacks callbacks;
   VideoOutputDx12* video = nullptr;
   HdrOutputDx12* hdr = nullptr;
-  RecordHdrHostGuiDx12Fn record_hdr_host_gui = nullptr;  // Only v8.
+  RecordHdrHostGuiDx12Fn record_hdr_host_gui = nullptr;  // v8 and later.
+  ResolveFsrHudlessDx12Fn resolve_fsr_hudless = nullptr;  // v9.
+  bool transport_only = false;
 };
+
+// Only read the fields present in the caller's creation record.
+template <typename Frontend>
+inline bool ValidFrontendAbi(const Frontend& info) noexcept {
+  switch (info.abi_version) {
+    case WINDOW_ABI_VERSION: return true;
+    case VIDEO_FRONTEND_ABI_VERSION: return info.video != nullptr;
+    case HDR_FRONTEND_ABI_VERSION: return info.hdr != nullptr;
+    case HDR_HOST_GUI_FRONTEND_ABI_VERSION: return info.hdr && info.record_hdr_host_gui;
+    case HDR_TRANSPORT_FRONTEND_ABI_VERSION: return info.hdr || (!info.transport_only && info.resolve_fsr_hudless);
+    default: return false;
+  }
+}
+
+inline bool NeedsHdrTransport(DXGI_FORMAT format) noexcept {
+  return format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+}
+
+// Engines can signal PQ before requesting the corresponding ten-bit surface.
+inline DXGI_COLOR_SPACE_TYPE FrontendColorSpace(DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE previous) noexcept {
+  if (format == DXGI_FORMAT_R10G10B10A2_UNORM && previous == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) return previous;
+  return format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                                : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+}
 
 using CreateFrontendDx11Fn = WindowResult (*)(const CreateFrontendDx11*, void**, IDXGISwapChain4**) noexcept;
 // The owner is borrowed from the returned COM frontend; hold that COM object

@@ -97,6 +97,7 @@ struct Module {
   CapturePreEffectsFrontendDx11Fn capture_pre_effects11 = nullptr;
   CapturePreEffectsWithReaderDx11Fn capture_pre_effects_with_reader11 = nullptr;
   CapturePreEffectsWithLayerDx11Fn capture_pre_effects_with_layer11 = nullptr;
+  bool hdr_transport_frontend = false;
   CaptureHostGuiFrontendDx11Fn capture_host_gui11 = nullptr;
   CaptureHostGuiWithDeviceIdentityFrontendDx11Fn capture_host_gui_with_device_identity11 = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -248,6 +249,7 @@ inline void Load() {
       symbol("NexusTemporalCapturePreEffectsWithReaderDx11"));
   candidate->capture_pre_effects_with_layer11 = reinterpret_cast<CapturePreEffectsWithLayerDx11Fn>(
       symbol("NexusTemporalCapturePreEffectsWithLayerDx11"));
+  candidate->hdr_transport_frontend = symbol(SUPPORTS_HDR_TRANSPORT_FRONTEND) != nullptr;
   candidate->capture_host_gui11 = reinterpret_cast<CaptureHostGuiFrontendDx11Fn>(
       symbol("NexusTemporalCaptureHostGuiFrontendDx11"));
   candidate->capture_host_gui_with_device_identity11 = reinterpret_cast<CaptureHostGuiWithDeviceIdentityFrontendDx11Fn>(
