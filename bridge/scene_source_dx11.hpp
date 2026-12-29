@@ -241,7 +241,7 @@ class Interval {
     } else {
       try {
         if (!state.layers) state.layers.emplace();
-        before_ui = state.layers->Take(reinterpret_cast<uintptr_t>(displayed), &nothing_over);
+        before_ui = state.layers->Take(context, reinterpret_cast<uintptr_t>(displayed), &nothing_over);
       } catch (const std::bad_alloc&) {
         state.layers.reset();
       }

@@ -541,7 +541,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 **DX11 游戏图层与 HDR。** 使用 DEV 和已有 `--mode read --measure` 入口。采集教程等实际有 UI 的场景，正常退出后用 [build-filtered-reader.ps1](build-filtered-reader.ps1) 构建的当前读器读取 ETL。调用 `fg_timing.read_vfg_trace(..., include_scene=True)` 查看以下事件。
 
-- `SceneLayerDx11Take` 按应用缓冲及其实际绘制顺序记录绑定、绘制、复制、清屏、原生 RTV、首次叠加前保存及最终 `BeforeUi`。观察重定向时对照 `ApplicationColor`、`FirstTarget` 和 `SaveTarget`。地址可能循环使用，不能单独作为帧号。
+- `SceneLayerDx11Take` 按应用缓冲及其实际绘制顺序记录绑定、绘制、复制、清屏、原生 RTV、首次叠加前保存及最终 `BeforeUi`。观察重定向时对照 `ApplicationColor`、`FirstTarget` 和 `SaveTarget`。`ProxySaved` 表示已保存重定向的原图，`ProxyInput` 是显示转换实际读取的资源，`ProxyRendered` 表示已用当前显示着色器绘制无 HUD 候选。使用下游探测和 SDK 标签核实实际消费。地址可能循环使用，不能单独作为帧号。
 - `SceneLayerStagedProbe` 记录候选纹理、实际格式、检测原因和交付目标。按对应代次、序号和资源继续核对 `StandaloneXeFGGuideSource` 的颜色变化及可用图层，再核对 `StandaloneXeFGGuideAccepted` 的输入、实际标签、格式和输出色彩空间。未提供色彩空间时为 `UINT32_MAX`。采集、识别、SDK 接受和物理送显分别统计。
 
 **稀疏运动的实际消费。** 使用带 NumPy 的项目 Python，先用 [build-filtered-reader.ps1](build-filtered-reader.ps1) 构建当前读器。在已核对的 Stray 4K 同尺寸、墙内第二存档上，可用以下计划配合上面的受保护入口和 `-Scene inside-wall-slot-2`。保留要验证的实际设置，例如游戏内统一 SR、Present 单 Pass NR、独立 XeSS-FG。选项仅启用观测，采集按原流程正常退出并恢复后再归约。

@@ -574,6 +574,7 @@ foreach ($item in $Suite) {
                 $auditInputs += (Resolve-Path -LiteralPath (Join-Path $ShaderIncludeDirectory "scene_feed_dxbc/$inputName")).Path
             }
             $link = @('d3d11.lib','d3d12.lib','dxgi.lib','dxguid.lib','user32.lib')
+            if ($item -eq 'scene-layers-dx12') { $link += 'd3dcompiler.lib' }
         }
         if ($item -eq 'scene-receipts-dx11') { $link += 'd3d12.lib' }
     }

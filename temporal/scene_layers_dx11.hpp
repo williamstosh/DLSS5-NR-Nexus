@@ -34,11 +34,11 @@ struct Watch {
     active.store(!watched.empty(), std::memory_order_release);
   }
 
-  ComPtr<ID3D11Texture2D> Take(uint64_t color, bool* nothing_over = nullptr) {
+  ComPtr<ID3D11Texture2D> Take(ID3D11DeviceContext* context, uint64_t color, bool* nothing_over = nullptr) {
     if (nothing_over) *nothing_over = false;
     for (const auto& item : buffers) {
       if (item->buffer != color) continue;
-      const bool kept = item->overlay.Complete(static_cast<uintptr_t>(color));
+      const bool kept = item->Finish(context);
       if (nothing_over) *nothing_over = item->NothingOver();
 #if defined(NR_NEXUS_DEV_CONTROL)
       const bool enabled = temporal_backend::xefg_stage_timing::Enabled();
@@ -54,6 +54,8 @@ struct Watch {
             TraceLoggingUInt64(observed.target, "SaveTarget"), TraceLoggingUInt32(observed.view_format, "SaveViewFormat"),
             TraceLoggingUInt32(observed.texture.Format, "SaveFormat"), TraceLoggingUInt32(observed.texture.Width, "SaveWidth"),
             TraceLoggingUInt32(observed.texture.Height, "SaveHeight"), TraceLoggingUInt32(observed.saved, "Saved"),
+            TraceLoggingBool(observed.proxy_saved, "ProxySaved"), TraceLoggingUInt64(observed.proxy_input, "ProxyInput"),
+            TraceLoggingBool(observed.proxy_rendered, "ProxyRendered"),
             TraceLoggingUInt32(item->overlay.draws, "FinalDraws"), TraceLoggingBool(item->NothingOver(), "Quiet"),
             TraceLoggingUInt64(kept ? reinterpret_cast<uintptr_t>(item->before.Get()) : 0, "BeforeUi"));
       }

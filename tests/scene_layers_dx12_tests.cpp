@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <d3dcompiler.h>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -20,6 +21,89 @@ namespace {
 namespace hud = renodx::addons::dlss5::internal::scene_layers;
 using d3d12_test::Check;
 using hud::layers::Draw;
+
+void TestDisplayProxy(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11BlendState* alpha) {
+  using Microsoft::WRL::ComPtr;
+  constexpr char SHADER[] = R"(
+    Texture2D<float4> picture : register(t0);
+    cbuffer Display : register(b13) { float scale; };
+    float4 VS(uint i : SV_VertexID) : SV_POSITION {
+      return float4(float2((i << 1) & 2, i & 2) * float2(2,-2) + float2(-1,1), 0, 1);
+    }
+    float4 PS(float4 p : SV_POSITION) : SV_TARGET {
+      return float4(picture.Load(int3(p.xy,0)).bgr * scale, 1);
+    })";
+  ComPtr<ID3DBlob> code;
+  ComPtr<ID3D11VertexShader> vertex;
+  ComPtr<ID3D11PixelShader> pixel;
+  Check(SUCCEEDED(D3DCompile(SHADER, sizeof(SHADER) - 1, nullptr, nullptr, nullptr, "VS", "vs_5_0",
+                             0, 0, &code, nullptr))
+        && SUCCEEDED(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vertex)),
+        "proxy vertex shader");
+  Check(SUCCEEDED(D3DCompile(SHADER, sizeof(SHADER) - 1, nullptr, nullptr, nullptr, "PS", "ps_5_0",
+                             0, 0, code.ReleaseAndGetAddressOf(), nullptr))
+        && SUCCEEDED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &pixel)),
+        "proxy pixel shader");
+  constexpr float params[4] = {.125f};
+  D3D11_BUFFER_DESC param_desc{.ByteWidth = sizeof(params), .Usage = D3D11_USAGE_IMMUTABLE, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+  const D3D11_SUBRESOURCE_DATA data{.pSysMem = params};
+  ComPtr<ID3D11Buffer> constants;
+  Check(SUCCEEDED(device->CreateBuffer(&param_desc, &data, &constants)), "proxy constants");
+  D3D11_TEXTURE2D_DESC desc{.Width = 128, .Height = 72, .MipLevels = 1, .ArraySize = 1,
+      .Format = DXGI_FORMAT_R10G10B10A2_UNORM, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
+  ComPtr<ID3D11Texture2D> display, clone, readback;
+  ComPtr<ID3D11RenderTargetView> screen, redirected;
+  ComPtr<ID3D11ShaderResourceView> source;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &display))
+        && SUCCEEDED(device->CreateRenderTargetView(display.Get(), nullptr, &screen)), "10-bit display");
+  hud::dx11::Output output{.buffer = reinterpret_cast<uintptr_t>(display.Get()), .shape = desc};
+  desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &clone))
+        && SUCCEEDED(device->CreateRenderTargetView(clone.Get(), nullptr, &redirected))
+        && SUCCEEDED(device->CreateShaderResourceView(clone.Get(), nullptr, &source)), "FP16 clone");
+  desc = output.shape;
+  desc.Usage = D3D11_USAGE_STAGING;
+  desc.BindFlags = 0;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &readback)), "proxy readback");
+  const auto first = [&](ID3D11Texture2D* texture) {
+    context->CopyResource(readback.Get(), texture);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "proxy read");
+    const auto value = *static_cast<const uint32_t*>(mapped.pData);
+    context->Unmap(readback.Get(), 0);
+    return value;
+  };
+  const D3D11_VIEWPORT viewport{0, 0, 128, 72, 0, 1};
+  context->RSSetViewports(1, &viewport);
+  context->OMSetRenderTargets(1, redirected.GetAddressOf(), nullptr);
+  context->OMSetBlendState(nullptr, nullptr, UINT_MAX);
+  constexpr float scene[] = {0, 0, 8, 1}, hud_color[] = {0, 8, 0, 1};
+  context->ClearRenderTargetView(redirected.Get(), scene);
+  hud::dx11::Observe(context, &output, 3, 1);
+  context->OMSetBlendState(alpha, nullptr, UINT_MAX);
+  hud::dx11::Observe(context, &output, 6, 1);
+  context->ClearRenderTargetView(redirected.Get(), hud_color);
+  context->OMSetBlendState(nullptr, nullptr, UINT_MAX);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->VSSetShader(vertex.Get(), nullptr, 0);
+  context->PSSetShader(pixel.Get(), nullptr, 0);
+  context->PSSetConstantBuffers(13, 1, constants.GetAddressOf());
+  context->OMSetRenderTargets(1, screen.GetAddressOf(), nullptr);
+  context->PSSetShaderResources(0, 1, source.GetAddressOf());
+  context->Draw(3, 0);
+  context->OMSetRenderTargets(0, nullptr, nullptr);
+  Check(output.Finish(context) && output.before && !output.redirected, "proxy layer not delivered");
+  Check(first(output.before.Get()) == 0xc00003ffu && first(display.Get()) == 0xc00ffc00u,
+        "display transform, constants or original pixels changed");
+  ComPtr<ID3D11RenderTargetView> current;
+  ComPtr<ID3D11ShaderResourceView> bound;
+  context->OMGetRenderTargets(1, &current, nullptr);
+  context->PSGetShaderResources(0, 1, &bound);
+  Check(!current && bound == source, "display bindings not restored");
+  context->ClearState();
+}
 
 void TestDx11Snapshot(int argc, char** argv) {
   using Microsoft::WRL::ComPtr;
@@ -90,6 +174,8 @@ void TestDx11Snapshot(int argc, char** argv) {
         && output.observation.texture.Format == redirected.Format && output.observation.view_format == redirected.Format,
         "DX11 layer trace identifies the native redirected RTV");
 #endif
+  Check(!output.Finish(context.Get()) && !output.redirected, "unrelated pending proxy reused an earlier layer");
+  TestDisplayProxy(device.Get(), context.Get(), alpha.Get());
 }
 
 void TestDraws() {
@@ -212,7 +298,7 @@ int main(int argc, char** argv) {
     TestProbe(false, hardware);
     TestProbe(true, hardware);
     std::printf("PASS scene-layers-dx12 evidence=%s\n", hardware ? "NATIVE_GPU" : "WARP");
-    std::puts("NR_RELEASE_PARITY scene-layers-dx12 boundary dx11=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged");
+    std::puts("NR_RELEASE_PARITY scene-layers-dx12 boundary dx11=1 proxy=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged");
 #if defined(NR_NEXUS_DEV_CONTROL)
     std::puts("PASS scene-layers-dx12 dev=1");
 #else

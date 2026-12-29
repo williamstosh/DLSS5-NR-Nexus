@@ -1775,7 +1775,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       if (layers && (!wants_layer || layers->generation != scene_feed::Generation())) layers.reset();
       if (wants_layer) GuardHook([&] {
         if (!layers) layers = std::make_unique<scene_layers::Stream>();
-        before_ui = layers->application11.Take(color.handle, &nothing_over);
+        auto* context = reinterpret_cast<ID3D11DeviceContext*>(queue->get_native());
+        renodx::utils::directx::NativeFromReShadeProxy(&context);
+        const InjectedCommandScope injected;
+        before_ui = layers->application11.Take(context, color.handle, &nothing_over);
       });
     }
     stream.temporal_vfg_source = {};
