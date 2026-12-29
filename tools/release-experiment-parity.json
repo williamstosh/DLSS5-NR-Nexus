@@ -520,7 +520,7 @@
         ["temporal/vk_window.hpp", "scene_feed::Observe(scene_frame, window->source_epoch, selection, now);"],
         ["temporal/vk_window.hpp", "receipt.Motion(), SceneDepth(generated.depth_source, receipt.depth.native_source)"],
         ["monitor_runtime.hpp", "monitor.scene = SceneUsage(scene, now, &monitor.scene_summary);"],
-        ["monitor_runtime.hpp", "monitor.super_resolution = DescribeSrOutput(scene, now,"],
+        ["monitor_runtime.hpp", "const auto sr_output = DescribeSrOutput(scene, now,"],
         ["scene_feed.hpp", "slot.UpdateReaders(plan.demand, frame.source.sequence);"],
         ["present_path.hpp", "inline bool MatchesNrSceneDx11("]
       ],
@@ -3071,7 +3071,7 @@
       "intent": [],
       "commands": [],
       "producer": "The selected effect runtime supplies its output/window identity; the overlay supplies monitor intent; the portable PresentMon collector reports attributed OS display events separately from the game's and FG provider's submissions.",
-      "consumer": "DrawIndependentMonitor refreshes diagnostics and checks window visibility; the ordinary monitor client and aggregation path use the same collector record contract in both builds.",
+      "consumer": "DrawIndependentMonitor refreshes diagnostics and checks window visibility; the ordinary monitor client and aggregation path use the same collector record contract in both builds. The default six instruments and optional board power draw from the measured output and selected adapter.",
       "success": "A passive monitor remains suppressed while its valid window is hidden, preserves saved geometry, and draws when the window becomes visible. Fresh attributable displayed FPS and display intervals use the measured output; application cadence, accepted submissions, base-frame evidence and effective measured multiplier have separate meanings.",
       "refusal": "Hidden passive frames do not commit drawing or geometry. Missing permissions, ambiguous or stale output attribution and lost samples must not manufacture displayed measurements.",
       "fallback": "The existing labeled game/submitted sources remain available without displaying them as confirmed display rates. The CPU metric contract is tested independently; physical display and latency accuracy require live evidence.",
@@ -3081,7 +3081,10 @@
         ["monitor_runtime.hpp", "IsWindow(window) && !IsWindowVisible(window)"],
         ["monitor_runtime.hpp", "presentmon::client::Observe("],
         ["presentmon_client.hpp", "inline Reading Observe("],
-        ["presentmon_metrics.hpp", "class Aggregator"]
+        ["presentmon_metrics.hpp", "class Aggregator"],
+        ["presentmon_hardware.hpp", "class Subscription"],
+        ["tools/presentmon/power_worker.hpp", "class BoardPowerWorker"],
+        ["ui/monitor_instruments.hpp", "inline void DrawDefault("]
       ],
       "cases": [
         {

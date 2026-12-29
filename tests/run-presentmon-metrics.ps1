@@ -30,6 +30,14 @@ try {
         if ($LASTEXITCODE) { throw "Compile failed: $LASTEXITCODE" }
         & $exe
         if ($LASTEXITCODE) { throw "Metric assertions failed: $LASTEXITCODE" }
+        $boardExe = Join-Path $out 'board-provider.exe'
+        $boardObj = Join-Path $out 'board-provider.obj'
+        Register-TestDisposable $out $boardExe
+        Register-TestDisposable $out $boardObj
+        & cl.exe /nologo /std:c++20 /EHsc /W3 /O2 /MT /utf-8 /DNOMINMAX "/Fo$boardObj" "/Fe$boardExe" (Join-Path $root 'tools/presentmon/test-board-provider.cpp') /link /INCREMENTAL:NO advapi32.lib
+        if ($LASTEXITCODE) { throw "Board provider compile failed: $LASTEXITCODE" }
+        & $boardExe
+        if ($LASTEXITCODE) { throw "Board provider assertions failed: $LASTEXITCODE" }
         Complete-TestOutput $out -Outcome Passed
     } catch {
         Complete-TestOutput $out -Outcome Failed

@@ -19,11 +19,14 @@ int Peer(DWORD target) {
   if (!unique || GetLastError() == ERROR_ALREADY_EXISTS) return 13;
   char mode[16]{};
   GetEnvironmentVariableA("NR_NEXUS_FIXTURE_SOURCE", mode, sizeof(mode));
+  const bool power_mode=std::string_view(mode)=="power";
   if (std::string_view(mode) == "denied") {
     std::puts("NPM1 STATUS denied 5");
     std::fflush(stdout);
   } else {
     std::printf("NPM1 HELLO %llu %lu\nNPM1 STATUS ready 0\n", static_cast<uint64_t>(f.QuadPart), target);
+    if(power_mode)std::puts("NPM1 HC 1");
+    std::fflush(stdout);
     Sleep(270);
     QueryPerformanceCounter(&t);  // This generation's observations occur after subscribe.
     for (unsigned n = 0; n != 25; ++n) {
@@ -34,7 +37,30 @@ int Peer(DWORD target) {
     std::fflush(stdout);
   }
   DWORD available = 0;
-  while (PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), nullptr, 0, nullptr, &available, nullptr)) Sleep(10);
+  std::string pending;
+  while (PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), nullptr, 0, nullptr, &available, nullptr)) {
+    if(power_mode&&available){
+      char bytes[256]{};
+      DWORD count=0;
+      if(!ReadFile(GetStdHandle(STD_INPUT_HANDLE),bytes,(std::min)(available,static_cast<DWORD>(sizeof(bytes))),&count,nullptr))break;
+      pending.append(bytes,count);
+      for(;;){
+        const auto end=pending.find('\n');if(end==pending.npos)break;
+        const auto demand=pm::hardware::ParseRequest(std::string_view(pending).substr(0,end));
+        if(demand&&demand->enabled){
+          QueryPerformanceCounter(&t);
+          pm::hardware::Sample sample{.revision=demand->revision,.luid=demand->luid,.qpc=static_cast<uint64_t>(t.QuadPart),
+              .milliwatts=315000,.state=pm::hardware::State::CURRENT,.provider=pm::hardware::Provider::NVML,.scope=pm::hardware::Scope::BOARD};
+          if(demand->luid==99){sample.milliwatts=0;}
+          const auto line=pm::hardware::SampleLine(sample);
+          std::fputs(line.c_str(),stdout);
+          std::fflush(stdout);
+        }
+        pending.erase(0,end+1);
+      }
+    }
+    Sleep(10);
+  }
   Sleep(150);  // Emulate asynchronous ETW stop before releasing ownership.
   CloseHandle(unique);
   SetEvent(stopped);
@@ -75,6 +101,30 @@ int wmain(int argc, wchar_t** argv) {
     return false;
   };
   if (!await([](const auto& m) {return m.chain==7 && m.attributed && m.fresh && m.fps && *m.fps>99.9 && *m.fps<100.1 && !m.latest_complete_multiplier;})) return 2;
+  const auto await_reading=[&](const auto& condition){
+    for(unsigned n=0;n<200;++n){
+      if(condition(pm::client::Observe(target)))return true;
+      Sleep(10);
+    }
+    return false;
+  };
+  // An old peer has no hardware handshake; frame measurements remain live.
+  target.board_power=true;target.adapter_luid=10;
+  if(!await_reading([](const auto& r){return r.metrics.attributed&&r.metrics.fps&&
+      r.board_power.state==pm::hardware::State::PROTOCOL_UNAVAILABLE;}))return 21;
+  pm::client::Stop();
+  if(WaitForSingleObject(stopped,1500)!=WAIT_OBJECT_0)return 22;
+  SetEnvironmentVariableA("NR_NEXUS_FIXTURE_SOURCE","power");
+  if(!await_reading([](const auto& r){return r.metrics.attributed&&r.metrics.fps&&
+      pm::hardware::CurrentBoardPower(r.board_power)&&r.board_power.milliwatts==315000;}))return 23;
+  const auto frame_revision=pm::client::internal::state.target_revision.load();
+  target.adapter_luid=99;
+  if(!await_reading([](const auto& r){return r.metrics.attributed&&r.metrics.fps&&
+      pm::hardware::CurrentBoardPower(r.board_power)&&r.board_power.luid==99&&r.board_power.milliwatts==0;}))return 24;
+  target.board_power=false;
+  if(!await_reading([](const auto& r){return r.metrics.attributed&&r.metrics.fps&&
+      r.board_power.state==pm::hardware::State::INACTIVE;}))return 25;
+  if(pm::client::internal::state.target_revision.load()!=frame_revision)return 26;
   SetEnvironmentVariableA("NR_NEXUS_FIXTURE_SOURCE","denied");
   target.detailed = false;  // Change the subscribed providers without overlapping old/new loggers.
   if (!await([](const auto& m) {return m.state==pm::SourceState::DENIED && !m.fps;})) return 6;
