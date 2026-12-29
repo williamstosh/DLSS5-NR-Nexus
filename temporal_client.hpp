@@ -32,6 +32,7 @@
 #include "temporal_dxgi.hpp"
 
 #include "ui/layer_view_fsr_companion.hpp"
+#include "ui/layer_view_final_dx12.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::client {
 
@@ -86,6 +87,7 @@ struct Module {
   ReadSceneGeneratorCameraDx12Fn read_generator_camera = nullptr;
   temporal_dxgi::WindowFunctions window;
   SetFgGuideObserverDx12Fn set_fg_guide_observer = nullptr;
+  SetPhysicalDiagnosticObserverDx12 set_physical_diagnostic_observer = nullptr;
   bool (*accepted_output_dxgi)(IDXGISwapChain4*, HWND, uint64_t, bool, double*) noexcept = nullptr;
   void (*read_display_intervals_dxgi)(IDXGISwapChain4*, HWND, uint64_t, output_framerate::DisplayIntervals*) noexcept = nullptr;
   ffx_pacing::Result (*apply_ffx_pacing_dxgi)(IDXGISwapChain4*, uint64_t, const ffx_pacing::Settings*, ffx_pacing::Receipt*) noexcept = nullptr;
@@ -118,6 +120,8 @@ struct Module {
   ~Module() {
     if (image != nullptr && !process_termination_started.load(std::memory_order_relaxed)) {
       if (set_fg_guide_observer) set_fg_guide_observer(nullptr);
+      if (set_physical_diagnostic_observer) set_physical_diagnostic_observer(nullptr);
+      physical_diagnostic_observer.store(nullptr, std::memory_order_release);
       fg_guide_observer.store(nullptr, std::memory_order_release);
       FreeLibrary(image);
     }
@@ -185,6 +189,11 @@ inline void Load() {
   fg_guide_observer.store(&ui::layer_view::ObserveCompanionFg, std::memory_order_release);
   candidate->set_fg_guide_observer = reinterpret_cast<SetFgGuideObserverDx12Fn>(symbol("NexusTemporalSetFgGuideObserverDx12"));
   if (candidate->set_fg_guide_observer) candidate->set_fg_guide_observer(&ui::layer_view::ObserveCompanionFg);
+  candidate->set_physical_diagnostic_observer = reinterpret_cast<SetPhysicalDiagnosticObserverDx12>(
+      symbol("NexusTemporalSetPhysicalDiagnosticObserverDx12"));
+  physical_diagnostic_observer.store(&ui::layer_view::PHYSICAL_DX12_OBSERVER, std::memory_order_release);
+  if (candidate->set_physical_diagnostic_observer)
+    candidate->set_physical_diagnostic_observer(&ui::layer_view::PHYSICAL_DX12_OBSERVER);
   candidate->create_native_guides = reinterpret_cast<CreateDx12Fn>(symbol("NexusTemporalCreateNativeGuidesDx12"));
   candidate->record_native_guides = reinterpret_cast<RecordWithMotionSourceDx12Fn>(symbol("NexusTemporalRecordNativeGuidesDx12"));
   candidate->record_current_guides = reinterpret_cast<RecordCurrentGuidesDx12Fn>(symbol("NexusTemporalRecordCurrentGuidesDx12"));

@@ -3,6 +3,7 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <memory>
+#include <atomic>
 
 namespace renodx::addons::dlss5::temporal_backend {
 
@@ -20,5 +21,17 @@ struct PresentDiagnosticOverlay {
   void (*discarded)(std::shared_ptr<void>&) noexcept = nullptr;
 };
 using CreatePresentDiagnosticOverlay = PresentDiagnosticOverlay (*)(IDXGISwapChain4*) noexcept;
+
+// Optional companion ABI: opaque state and callbacks live in the add-on that
+// owns the diagnostic previews. The SDK's physical writer supplies its real
+// swapchain and presentation queue, not a virtual model input.
+struct PhysicalDiagnosticObserverDx12 {
+  void* (*create)(IDXGISwapChain4*, ID3D12CommandQueue*) noexcept;
+  void (*draw)(void*, DXGI_COLOR_SPACE_TYPE) noexcept;
+  void (*resize)(void*) noexcept;
+  void (*destroy)(void*) noexcept;
+};
+using SetPhysicalDiagnosticObserverDx12 = void (*)(const PhysicalDiagnosticObserverDx12*) noexcept;
+inline std::atomic<const PhysicalDiagnosticObserverDx12*> physical_diagnostic_observer{nullptr};
 
 }  // namespace renodx::addons::dlss5::temporal_backend

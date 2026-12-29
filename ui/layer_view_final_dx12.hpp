@@ -5,6 +5,9 @@
 #include "../temporal/fg_ui_composition_dx12.hpp"
 #include "../temporal/present_diagnostic_overlay.hpp"
 #include <embed/layer_view_final.h>
+#include <algorithm>
+#include <array>
+#include <mutex>
 
 namespace renodx::addons::dlss5::ui::layer_view {
 namespace final_gpu = temporal_backend::fg_ui_composition;
@@ -145,5 +148,142 @@ class FinalOutputDx12 {
   HWND window_;
   std::unordered_map<DXGI_FORMAT, std::unique_ptr<final_gpu::Compositor>> compositors_;
 };
+
+// FFX owns the physical copy, UI composition and pacing inside its SDK.
+// Its existing private DXGI writer calls this after that work, before native
+// Present, on the real presentation queue. Do not touch the complete B frame.
+class PhysicalFinalOutputDx12 {
+  struct Slot {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> commands;
+    std::shared_ptr<void> preview;
+    uint64_t retire = 0;
+  };
+
+ public:
+  PhysicalFinalOutputDx12(IDXGISwapChain4* chain, ID3D12CommandQueue* queue,
+                          temporal_backend::PresentDiagnosticOverlay overlay)
+      : chain_(chain), queue_(queue), overlay_(std::move(overlay)) {
+    queue_->GetDevice(IID_PPV_ARGS(&device_));
+  }
+
+  void Draw(DXGI_COLOR_SPACE_TYPE space) {
+    const bool active = overlay_.active(overlay_.context.get());
+    if (!active && !outstanding_.load(std::memory_order_relaxed)) return;
+    std::lock_guard lock(mutex_);
+    if (!device_) return;
+    if (FAILED(signal_error_)) {
+      signal_error_ = queue_->Signal(fence_.Get(), submitted_);
+      if (FAILED(signal_error_)) return;
+      auto& pending = slots_[unsealed_];
+      overlay_.submitted(overlay_.context.get(), pending.preview, fence_.Get(), pending.retire);
+    }
+    const auto done = fence_ ? fence_->GetCompletedValue() : 0;
+    if (done == UINT64_MAX) return;
+    bool outstanding = false;
+    for (auto& slot : slots_) {
+      if (slot.preview && slot.retire <= done) overlay_.retired(slot.preview);
+      if (!active && slot.retire <= done) slot = {};
+      outstanding |= slot.allocator != nullptr || slot.preview != nullptr;
+    }
+    outstanding_.store(outstanding, std::memory_order_relaxed);
+    if (!active) {
+      if (!outstanding) overlay_.idle(overlay_.context.get());
+      return;
+    }
+    const auto available = std::find_if(slots_.begin(), slots_.end(),
+                                       [&](const auto& slot) { return slot.retire <= done; });
+    if (available == slots_.end()) return;
+    auto& slot = *available;
+    if (!fence_ && FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) return;
+    if (!slot.allocator) {
+      if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
+          || FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
+                                              IID_PPV_ARGS(&slot.commands)))
+          || FAILED(slot.commands->Close())) {
+        slot = {};
+        return;
+      }
+    }
+    outstanding_.store(true, std::memory_order_relaxed);
+    ComPtr<ID3D12Resource> destination;
+    if (FAILED(chain_->GetBuffer(chain_->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&destination)))
+        || FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return;
+    const bool recorded = overlay_.record(overlay_.context.get(), slot.commands.Get(), destination.Get(),
+                                          queue_.Get(), space, slot.preview);
+    const auto closed = slot.commands->Close();
+    if (FAILED(closed) || !recorded) {
+      overlay_.discarded(slot.preview);
+      if (FAILED(closed)) slot = {};
+      return;
+    }
+    ID3D12CommandList* lists[] = {slot.commands.Get()};
+    queue_->ExecuteCommandLists(1, lists);
+    slot.retire = ++submitted_;
+    outstanding_.store(true, std::memory_order_relaxed);
+    signal_error_ = queue_->Signal(fence_.Get(), slot.retire);
+    if (SUCCEEDED(signal_error_)) {
+      overlay_.submitted(overlay_.context.get(), slot.preview, fence_.Get(), slot.retire);
+    } else {
+      unsealed_ = static_cast<size_t>(available - slots_.begin());
+    }
+  }
+
+  void Drain() noexcept {
+    std::lock_guard lock(mutex_);
+    // Match the actual display queue's existing retirement policy: wait only
+    // on teardown/resize for this diagnostic's previously submitted work.
+    while (submitted_ && fence_->GetCompletedValue() < submitted_
+           && SUCCEEDED(device_->GetDeviceRemovedReason())) {
+      if (FAILED(signal_error_)) {
+        signal_error_ = queue_->Signal(fence_.Get(), submitted_);
+        if (SUCCEEDED(signal_error_)) {
+          auto& pending = slots_[unsealed_];
+          overlay_.submitted(overlay_.context.get(), pending.preview, fence_.Get(), pending.retire);
+        }
+      }
+      if (SUCCEEDED(signal_error_) && SUCCEEDED(fence_->SetEventOnCompletion(submitted_, nullptr))) break;
+      Sleep(1);
+    }
+    for (auto& slot : slots_) slot = {};
+    overlay_.idle(overlay_.context.get());
+    outstanding_.store(false, std::memory_order_relaxed);
+    submitted_ = 0;
+    signal_error_ = S_OK;
+    fence_.Reset();
+  }
+
+ private:
+  ComPtr<IDXGISwapChain4> chain_;
+  ComPtr<ID3D12CommandQueue> queue_;
+  ComPtr<ID3D12Device> device_;
+  temporal_backend::PresentDiagnosticOverlay overlay_;
+  std::mutex mutex_;
+  std::array<Slot, 4> slots_;
+  ComPtr<ID3D12Fence> fence_;
+  std::atomic_bool outstanding_{false};
+  uint64_t submitted_ = 0;
+  size_t unsealed_ = 0;
+  HRESULT signal_error_ = S_OK;
+};
+
+inline constexpr temporal_backend::PhysicalDiagnosticObserverDx12 PHYSICAL_DX12_OBSERVER{
+    .create = +[](IDXGISwapChain4* chain, ID3D12CommandQueue* queue) noexcept -> void* {
+      try {
+        auto overlay = FinalOutputDx12::Create(chain);
+        if (!overlay.context) return nullptr;
+        return new PhysicalFinalOutputDx12(chain, queue, std::move(overlay));
+      } catch (...) { return nullptr; }
+    },
+    .draw = +[](void* context, DXGI_COLOR_SPACE_TYPE space) noexcept {
+      try { static_cast<PhysicalFinalOutputDx12*>(context)->Draw(space); }
+      catch (...) {}
+    },
+    .resize = +[](void* context) noexcept { static_cast<PhysicalFinalOutputDx12*>(context)->Drain(); },
+    .destroy = +[](void* context) noexcept {
+      auto* output = static_cast<PhysicalFinalOutputDx12*>(context);
+      output->Drain();
+      delete output;
+    }};
 
 }  // namespace renodx::addons::dlss5::ui::layer_view

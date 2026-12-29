@@ -180,7 +180,7 @@ class Factory final : public IDXGIFactory7 {
  public:
   // Other private SDKs may own their entire queue and pacing policy. In
   // this mode only observe the native result of their HWND creation call.
-  using ObservePhysical = void (*)(IDXGISwapChain1**, const std::shared_ptr<void>&) noexcept;
+  using ObservePhysical = void (*)(IDXGISwapChain1**, IUnknown*, const std::shared_ptr<void>&) noexcept;
   Factory(HWND window, IDXGIFactory2* original_factory, ObservePhysical observe, std::shared_ptr<void> context) noexcept
       : Factory(window, original_factory, nullptr, nullptr, nullptr, nullptr, std::move(context)) {
     observe_physical_ = observe;
@@ -289,7 +289,7 @@ class Factory final : public IDXGIFactory7 {
                                                    IDXGIOutput* restrict_output, IDXGISwapChain1** output) override {
     if (observe_physical_ != nullptr) {
       const auto result = original_->CreateSwapChainForHwnd(device_or_queue, window, description, fullscreen, restrict_output, output);
-      if (result == S_OK && window == window_ && output != nullptr && *output != nullptr) observe_physical_(output, wrap_context_);
+      if (result == S_OK && window == window_ && output != nullptr && *output != nullptr) observe_physical_(output, device_or_queue, wrap_context_);
       return result;
     }
     const auto finish = [&](const char* stage, HRESULT hr, std::optional<HRESULT> transport_hr = {}) noexcept {

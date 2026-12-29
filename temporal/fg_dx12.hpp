@@ -596,7 +596,7 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
     if (QueryPerformanceFrequency(&frequency)) window->media_qpc_frequency = frequency.QuadPart;
     if (FAILED(window->queue->GetDevice(IID_PPV_ARGS(&window->device)))) return WindowResult::FAILED;
     if (!window->Load(information->library_path)) return WindowResult::FAILED;
-    window->physical_writer = ffx_present_writer::Observe(information->window, window->factory);
+    window->physical_writer = ffx_present_writer::Observe(information->window, window->factory, window->color_space);
     window->swapchain_description = {.header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12},
                                      .swapchain = &window->swapchain,
                                      .hwnd = information->window,
@@ -1115,6 +1115,11 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
 extern "C" __declspec(dllexport) void NexusTemporalSetFgGuideObserverDx12(
     renodx::addons::dlss5::temporal_backend::FgGuideObserverDx12 observer) noexcept {
   renodx::addons::dlss5::temporal_backend::fg_guide_observer.store(observer, std::memory_order_release);
+}
+
+extern "C" __declspec(dllexport) void NexusTemporalSetPhysicalDiagnosticObserverDx12(
+    const renodx::addons::dlss5::temporal_backend::PhysicalDiagnosticObserverDx12* observer) noexcept {
+  renodx::addons::dlss5::temporal_backend::physical_diagnostic_observer.store(observer, std::memory_order_release);
 }
 
 extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalPrepareWindowDx12(
