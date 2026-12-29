@@ -386,6 +386,8 @@ struct MenuInput {
   uint32_t captured = 0;
   std::optional<uint32_t> binding_ready;
   uint32_t handoff_buttons = 0;
+  uint32_t mouse_x = 0, mouse_y = 0;
+  bool mouse_sampled = false;
 
   bool ObserveHandoff(const Sample& sample) {
     const auto previous = handoff_buttons;

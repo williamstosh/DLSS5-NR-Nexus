@@ -46641,7 +46641,6 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
       DrawSharedMenuHost(runtime, Surface::FLOATING);
       if (runtime != nullptr && focused && open && bridge::HotkeyForeground()) {
         runtime->block_input_next_frame();
-        ImGui::GetIO().MouseDrawCursor = !ui::controller::gamepad_mode;
       }
     } else {
       DrawHostTransfer(Surface::FLOATING);
@@ -46661,9 +46660,27 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
   const bool handoff_changed = controller.ObserveHandoff(sample);
   const auto edges = controller.input.Update(sample, binding);
   if (runtime && handoff_changed) controller.PublishHandoff();
-  if (edges.used) pad::gamepad_mode = true;
-  else if (focused && (std::abs(io.MouseDelta.x) + std::abs(io.MouseDelta.y) > 1.f
-      || ImGui::IsAnyMouseDown() || ImGui::GetIO().MouseWheel != 0.f)) pad::gamepad_mode = false;
+  bool mouse_activity = focused && (ImGui::IsAnyMouseDown() || io.MouseWheel != 0.f);
+  if (runtime && focused) {
+    // Read the actual host mouse event coordinates, not a private ImGui
+    // context or a virtual gamepad navigation cursor.
+    uint32_t x = 0, y = 0;
+    int16_t wheel = 0;
+    runtime->get_mouse_cursor_position(&x, &y, &wheel);
+    mouse_activity |= wheel != 0 || (controller.mouse_sampled && (x != controller.mouse_x || y != controller.mouse_y));
+    controller.mouse_x = x;
+    controller.mouse_y = y;
+    controller.mouse_sampled = true;
+  } else {
+    controller.mouse_sampled = false;
+    mouse_activity |= focused && (std::abs(io.MouseDelta.x) + std::abs(io.MouseDelta.y) > 0.f);
+  }
+  if (mouse_activity) {
+    if (pad::gamepad_mode) ImGui::SetNavCursorVisible(false);
+    pad::gamepad_mode = false;
+  } else if (edges.used) {
+    pad::gamepad_mode = true;
+  }
   if (focused && !edges.used && pad::gamepad_mode) {
     for (int key = ImGuiKey_NamedKey_BEGIN; key < ImGuiKey_GamepadStart; ++key) {
       if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(key), false)) {
@@ -46701,7 +46718,6 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
   controller.ActivateNavigation(io);
   if (runtime) controller_host_navigation.Activate(runtime);
   ImGui::SetNavCursorVisible(true);
-  io.MouseDrawCursor = false;
   pad::right_stick_y = sample.ry;
   const bool modal = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
   const bool editing = ImGui::IsAnyItemActive() || io.WantTextInput || hotkey_capture_target != 0;
@@ -46792,6 +46808,51 @@ inline void OnControllerOverlay(reshade::api::effect_runtime* runtime) {
   const auto sample = foreground ? pad::xinput::Read(addon_module, reshade::internal::get_reshade_module_handle(),
       pad::state.input.last.index) : pad::Sample{};
   ApplyControllerSample(runtime, sample, focused, now);
+  // ReShade draws its own cursor only while its native overlay is open.
+  // The legacy public GetIO ABI is a read-only compatibility snapshot, so
+  // draw the stand-alone window's missing cursor using its public draw-list.
+  if (focused && floating_menu_open.load() && !hud_overlay_open.load()
+      && menu_host.active == MenuHostState::Surface::FLOATING && !pad::gamepad_mode
+      && !ImGui::GetIO().MouseDrawCursor && ImGui::IsMousePosValid()) {
+    CURSORINFO os_cursor{.cbSize = sizeof(CURSORINFO)};
+    if (GetCursorInfo(&os_cursor) && (os_cursor.flags & CURSOR_SHOWING)) return;
+    auto* draw = ImGui::GetForegroundDrawList(nullptr);
+    const auto cursor = ImGui::GetMousePos();
+    const float scale = (std::max)(1.f, ImGui::GetFontSize() / 16.f);
+    const auto at = [&](float x, float y) { return ImVec2(cursor.x + x * scale, cursor.y + y * scale); };
+    const auto line = [&](ImVec2 a, ImVec2 b) {
+      draw->AddLine(a, b, IM_COL32_BLACK, 4.f * scale);
+      draw->AddLine(a, b, IM_COL32_WHITE, 2.f * scale);
+    };
+    const auto arrow = [&](float x, float y, float dx, float dy) {
+      line(at(x, y), at(x - dx + dy, y - dy - dx));
+      line(at(x, y), at(x - dx - dy, y - dy + dx));
+    };
+    switch (ImGui::GetMouseCursor()) {
+      case ImGuiMouseCursor_TextInput:
+        line(at(0, -8), at(0, 8)); line(at(-4, -8), at(4, -8)); line(at(-4, 8), at(4, 8));
+        break;
+      case ImGuiMouseCursor_ResizeEW:
+        line(at(-10, 0), at(10, 0)); arrow(-10, 0, -4, 0); arrow(10, 0, 4, 0);
+        break;
+      case ImGuiMouseCursor_ResizeNS:
+        line(at(0, -10), at(0, 10)); arrow(0, -10, 0, -4); arrow(0, 10, 0, 4);
+        break;
+      case ImGuiMouseCursor_ResizeNESW:
+        line(at(-8, 8), at(8, -8)); arrow(-8, 8, -3, 3); arrow(8, -8, 3, -3);
+        break;
+      case ImGuiMouseCursor_ResizeNWSE:
+        line(at(-8, -8), at(8, 8)); arrow(-8, -8, -3, -3); arrow(8, 8, 3, 3);
+        break;
+      default: {
+        const ImVec2 outline[]{at(0, 0), at(0, 19), at(5, 14), at(9, 22), at(13, 20), at(9, 12), at(16, 12)};
+        draw->AddTriangleFilled(outline[0], outline[1], outline[6], IM_COL32_WHITE);
+        draw->AddQuadFilled(outline[2], outline[3], outline[4], outline[5], IM_COL32_WHITE);
+        draw->AddPolyline(outline, 7, IM_COL32_BLACK, ImDrawFlags_Closed, 1.5f * scale);
+        break;
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
