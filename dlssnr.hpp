@@ -40683,7 +40683,7 @@ inline void DrawSceneDataSettings(const ui::PanelText& text, reshade::api::effec
   }
   ImGui::TextWrapped("%s", text.Tr(ui::text::kSceneDataTip));
   ToggleSetting(text, kSetSceneFeed, "Scene Feed",
-      "Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.",
+      "Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.",
       /*wrap_label=*/true);
   ImGui::BeginDisabled(!scene_feed::Enabled());
   ToggleSetting(text, kSetScenePictureLayers, "Picture motion layers",
@@ -46074,7 +46074,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       const ui::OverviewFeature scene{.icon = ui::MenuGlyph::SCENE,
           .detail = snapshot.monitor.scene.empty() ? ui::Tr("Pending confirmation") : snapshot.monitor.scene};
       ToggleSetting(text, kSetSceneFeed, "Scene Feed",
-          "Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.",
+          "Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.",
           true, 1u, {}, {}, &scene);
       DrawRuntimeStatus(card, true);
     } else if (ui_menu_page == static_cast<int>(PanelPage::UPSCALING)) {
