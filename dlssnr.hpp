@@ -44312,6 +44312,19 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   hotkey_button(text.Pick("NR Toggle Key", "Toggle NR"), kSetToggleKey, 1);
   hotkey_button("Toggle frame generation", kSetFgToggleKey, 7);
   hotkey_button("Open / close Nexus window", kSetFloatingMenuKey, 8);
+  if (menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load()) {
+    const auto binding = floating_menu_key.load();
+    const auto shortcut = (!binding || HotkeyBindingConflict(binding, 7) ? std::string{} : VirtualKeyName(binding));
+    const auto label = (shortcut.empty() ? std::string(ui::Tr("Open Nexus window"))
+        : std::string(ui::Tr("Open Nexus window")) + " (" + shortcut + ")");
+    if (ui::ActionButton(label.c_str(), "open_nexus_window")) {
+      if (ui::controller::gamepad_mode && ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown)) {
+        ui::controller::state.ConsumeHandoff(XINPUT_GAMEPAD_A);
+        ui::controller::state.PublishHandoff();
+      }
+      SetFloatingMenu(true);
+    }
+  }
   hotkey_button("Show / hide runtime monitor", kSetMonitorKey, 5);
   hotkey_button("Cycle runtime monitor mode", kSetMonitorModeKey, 6,
                 CurrentShortcutTip(text, "Shortcut: %s. Cycle through monitor modes.", kSetMonitorModeKey).c_str());
@@ -46243,19 +46256,6 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       ImGui::SetCursorPos(ImVec2(top.x, (std::max)(profiles_end, ImGui::GetCursorPosY())));
       ImGui::Dummy(ImVec2(0.f, 0.f));
       if (monitor) ToggleMonitor();
-      if (menu_host.drawn == MenuHostState::Surface::EMBEDDED && !floating_menu_open.load()) {
-        const auto binding = floating_menu_key.load();
-        const auto shortcut = (!binding || HotkeyBindingConflict(binding, 7) ? std::string{} : VirtualKeyName(binding));
-        const auto label = (shortcut.empty() ? std::string(ui::Tr("Open Nexus window"))
-            : std::string(ui::Tr("Open Nexus window")) + " (" + shortcut + ")");
-        if (ui::ActionButton(label.c_str(), "open_nexus_window")) {
-          if (ui::controller::gamepad_mode && ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown)) {
-            ui::controller::state.ConsumeHandoff(XINPUT_GAMEPAD_A);
-            ui::controller::state.PublishHandoff();
-          }
-          floating_menu_open = true;
-        }
-      }
       ui::SectionCaption("Core features", nullptr, false, true);
       char nr_title[256];
       ui::FormatCardTitle(nr_title, sizeof(nr_title), card);
