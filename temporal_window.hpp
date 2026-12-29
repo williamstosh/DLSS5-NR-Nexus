@@ -7797,6 +7797,9 @@ inline HRESULT CreateIndependentDxgi(
   using namespace temporal_backend;
   using Status = temporal_dxgi::StartupOutcome;
   if (!request || !output || !request->description || !request->window || !request->device_or_queue) return S_FALSE;
+  // The native backbuffer storage can be recreated after the startup
+  // factory scope ended. It is an owned internal allocation, not a new game.
+  if (GetPropW(request->window, HIDDEN_DX11_STORAGE_WINDOW)) return S_FALSE;
   try {
     const auto intent = ReadFgRouteIntent();
     auto& transfer = carrier_output_rebind;

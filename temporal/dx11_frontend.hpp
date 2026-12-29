@@ -1157,6 +1157,9 @@ class Frontend final : public IDXGISwapChain4 {
           WS_POPUP, 0, 0, buffer_description.Width, buffer_description.Height,
           nullptr, nullptr, GetModuleHandleW(nullptr), nullptr));
       if (!next->sdr_window) return HRESULT_FROM_WIN32(GetLastError());
+      if (!SetPropW(next->sdr_window.get(), HIDDEN_DX11_STORAGE_WINDOW, reinterpret_cast<HANDLE>(1))) {
+        return HRESULT_FROM_WIN32(GetLastError());
+      }
       using CreateHwnd = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
                                                      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
       const auto create = reinterpret_cast<CreateHwnd>(temporal_dxgi::NativeFactoryMethod(composition_factory.Get(), 15, true));
