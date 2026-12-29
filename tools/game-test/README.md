@@ -543,6 +543,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 - `SceneLayerDx11Take` 按应用缓冲及其实际绘制顺序记录绑定、绘制、复制、清屏、原生 RTV、首次叠加前保存及最终 `BeforeUi`。观察重定向时对照 `ApplicationColor`、`FirstTarget` 和 `SaveTarget`。`ProxySaved` 表示已保存重定向的原图，`ProxyInput` 是显示转换实际读取的资源，`ProxyRendered` 表示已用当前显示着色器绘制无 HUD 候选。`OffscreenClean` 表示离屏图层已随末次复制或绘制送至私有输出。使用下游探测和 SDK 标签核实实际消费。地址可能循环使用，不能单独作为帧号。
 - `SceneLayerDx12Take` 记录同一代次和基础帧的实际候选与提交。`Origin` 取 0 无独立候选、1 直接背缓、2 离屏原图、3 末次绘制重放、4 独立界面重绘。`Quiet` 记录完整无叠加帧。`Submitted` 指提交探测命令，`Handoff` 才表示已发布图层纹理。未提交时不沿用上次探测原因。
+- `StandaloneFsrGenerate` 在 FSR 插帧回调记录实际调度结果。用 `Frontend/Epoch/Sequence/ColorVersion` 关联源帧，按 `BackendSequence` 对齐后端。`SourceHudless` 是转换前图层，`Hudless` 是后端使用的图层，零值表示未提供。对照 `Base`、三种格式、`ColorSpace`、`TransferFunction`、`Transformed` 和 `SeparateGui` 判断交付方式。`SdkResult=0` 表示调度成功，GPU 完成与送显另查。
 - `SceneLayerStagedProbe` 记录跨设备候选纹理、实际格式、检测原因和交付目标。按对应代次、序号和资源继续核对 `StandaloneXeFGGuideSource` 的颜色变化及可用图层，再核对 `StandaloneXeFGGuideAccepted` 的输入、实际标签、格式和输出色彩空间。未提供色彩空间时为 `UINT32_MAX`。采集、识别、SDK 接受和物理送显分别统计。
 
 **稀疏运动的实际消费。** 使用带 NumPy 的项目 Python，先用 [build-filtered-reader.ps1](build-filtered-reader.ps1) 构建当前读器。在已核对的 Stray 4K 同尺寸、墙内第二存档上，可用以下计划配合上面的受保护入口和 `-Scene inside-wall-slot-2`。保留要验证的实际设置，例如游戏内统一 SR、Present 单 Pass NR、独立 XeSS-FG。选项仅启用观测，采集按原流程正常退出并恢复后再归约。
