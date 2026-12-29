@@ -286,6 +286,7 @@ void Programs(const Json& data) {
     renodx::addons::dlss5::scene_feed::enabled = true;
     pr::Publish(nullptr);
   }
+  std::puts("PASS source shader bindings, startup, read/write and API separation");
 }
 
 void Host(Json data, int stage, const fs::path& directory) {

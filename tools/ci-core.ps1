@@ -91,6 +91,7 @@ function Test-CoreSceneDatabase([string]$Directory) {
         $loopback = Join-Path $update 'loopback.stdout.log'
         $pairs[$mode] = [ordered]@{
             catalog = Get-CoreCaseReceipt 'scene database' (Join-Path $store 'catalog.stdout.log') '^PASS scene database$'
+            programs = Get-CoreCaseReceipt 'source shader bindings' (Join-Path $store 'cold.stdout.log') '^PASS source shader bindings, startup, read/write and API separation$'
             validation = Get-CoreCaseReceipt 'scene catalog' (Join-Path $update 'validate.stdout.log') '^PASS [1-9][0-9]* catalog checks through the production decoder and validator$'
             update = Get-CoreCaseReceipt 'scene update' $loopback '^PASS local fallback, ETag binding, HTTP, rejection, atomic failure, history and revocations$'
             publication = Get-CoreCaseReceipt 'scene publication' $loopback '^PASS concurrent publication, stale reply, shared lock and retry$'
