@@ -3517,6 +3517,10 @@ inline void SetControlMaskParameters(NVSDK_NGX_Parameter* parameters,
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MaskBlendMode", blend);
 }
 
+inline constexpr bool PresentSdrColor(VkColorSpaceKHR space) noexcept {
+  return space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || space == VK_COLOR_SPACE_BT709_NONLINEAR_EXT;
+}
+
 inline reshade::api::format PresentViewFormat(VkFormat native_format) {
   using reshade::api::format;
   switch (native_format) {
@@ -3525,6 +3529,7 @@ inline reshade::api::format PresentViewFormat(VkFormat native_format) {
     case VK_FORMAT_B8G8R8A8_SRGB:
     case VK_FORMAT_B8G8R8A8_UNORM: return format::b8g8r8a8_unorm;
     case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return format::r10g10b10a2_unorm;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return format::b10g10r10a2_unorm;
     case VK_FORMAT_R16G16B16A16_SFLOAT: return format::r16g16b16a16_float;
     default: return format::unknown;
   }
@@ -4796,7 +4801,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // dispatch of the frame.
   const float frame_divisor = hdr_mode != 0 ? FrameCodecDivisor(*workset) : 0.f;
   const uint32_t v6_encoding = V6EncodingConstant(workset->units);
-  const bool sdr_present = present_evidence.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+  const bool sdr_present = PresentSdrColor(present_evidence.color_space);
   const auto brightness = (hdr_mode == 0 || sdr_present ? HdrBrightness{}
       : FrameHdrBrightness(workset->units, input.vulkan_present_route ? present_white_nits.load() : 0.f));
   const float v6_dark_gate = V6DarkGate(workset->units);

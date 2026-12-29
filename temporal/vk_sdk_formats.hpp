@@ -150,6 +150,10 @@ FfxSurfaceFormat ffxGetSurfaceFormatVK(VkFormat fmt)
         return FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
     case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
         return FFX_SURFACE_FORMAT_R10G10B10A2_UNORM;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        // FFX has no BGR10A2 view. Keep the native VkImage format for WSI
+        // copies. The generation callback converts RGB10 back before Compose.
+        return FFX_SURFACE_FORMAT_UNKNOWN;
     case VK_FORMAT_R16G16_SFLOAT:
         return FFX_SURFACE_FORMAT_R16G16_FLOAT;
     case VK_FORMAT_R16G16_UINT:

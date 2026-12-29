@@ -293,6 +293,7 @@ inline VkFormat ToVkFormat(reshade::api::format value) {
   switch (value) {
     case format::r8g8b8a8_unorm: return VK_FORMAT_R8G8B8A8_UNORM;
     case format::r10g10b10a2_unorm: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case format::b10g10r10a2_unorm: return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     case format::r16_float: return VK_FORMAT_R16_SFLOAT;
     case format::r16g16_float: return VK_FORMAT_R16G16_SFLOAT;
     case format::r16g16b16a16_float: return VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -340,6 +341,14 @@ class Device final : public DeviceApiStubs {
   }
   reshade::api::device_api get_api() const override { return reshade::api::device_api::vulkan; }
 
+  bool check_format_support(reshade::api::format value, reshade::api::resource_usage usage) const override {
+    if (usage != reshade::api::resource_usage::unordered_access) return DeviceApiStubs::check_format_support(value, usage);
+    VkFormatProperties properties{};
+    context->InstanceProc<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties")(
+        context->physical, ToVkFormat(value), &properties);
+    return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+  }
+
   bool create_resource(const reshade::api::resource_desc& desc,
                        const reshade::api::subresource_data*, reshade::api::resource_usage,
                        reshade::api::resource* output, void** = nullptr) override {
@@ -378,7 +387,11 @@ class Device final : public DeviceApiStubs {
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
     info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    info.usage |= IsDepthFormat(format) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT;
+    if (IsDepthFormat(format)) {
+      info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    } else if ((desc.usage & Usage::unordered_access) != Usage::undefined) {
+      info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
     if ((desc.usage & reshade::api::resource_usage::render_target) != reshade::api::resource_usage::undefined) {
       info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }

@@ -10,6 +10,7 @@
 
 #include "../bridge/scene_reprojection.hpp"
 #include "../temporal_backend_api.hpp"
+#include "vk_color_transfer.hpp"
 #include "vk_native_guides.hpp"
 
 namespace renodx::addons::dlss5::bridge { template <UINT Slots> class MotionAuditRing12; }
@@ -102,6 +103,7 @@ struct Estimator {
       case VK_FORMAT_R8G8B8A8_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
       case VK_FORMAT_B8G8R8A8_UNORM:
       case VK_FORMAT_B8G8R8A8_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+      case VK_FORMAT_A2R10G10B10_UNORM_PACK32:  // Exported through a typed blit.
       case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return DXGI_FORMAT_R10G10B10A2_UNORM;
       case VK_FORMAT_R16G16B16A16_SFLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
       default: return DXGI_FORMAT_UNKNOWN;
@@ -130,6 +132,7 @@ struct Estimator {
   VkExtent2D extent{};
   VkFormat source_format = VK_FORMAT_UNDEFINED;
   DXGI_FORMAT dx12_format = DXGI_FORMAT_UNKNOWN;
+  PackedColorImage packed_color;
   VkQueue graphics_queue = VK_NULL_HANDLE;
   uint32_t queue_family = UINT32_MAX;
   VkCommandPool pool = VK_NULL_HANDLE;
@@ -183,6 +186,10 @@ struct Estimator {
     }
     dx12_format = SourceFormat(source_format);
     if (dx12_format == DXGI_FORMAT_UNKNOWN) throw std::runtime_error("Vulkan source wire format has no matching D3D12 analysis format");
+    if (source_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32
+        && !packed_color.Create(device, extent, PackedColorBlit(native, true))) {
+      throw std::runtime_error("Vulkan source BGR10 to RGB10 transfer unavailable");
+    }
     const auto get = [&](const char* name) { return native.device_proc(native.device, name); };
     create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(get("vkCreateCommandPool"));
     destroy_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(get("vkDestroyCommandPool"));
@@ -516,30 +523,8 @@ struct Estimator {
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (reset(slot.source_commands, 0) != VK_SUCCESS || begin(slot.source_commands, &begin_info) != VK_SUCCESS) return receipt;
     const VkImageSubresourceRange range{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
-    const VkImageMemoryBarrier source_barrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .oldLayout = source.layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = source.color, .subresourceRange = range};
-    VkBufferMemoryBarrier buffer_barrier{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL, .dstQueueFamilyIndex = queue_family,
-        .buffer = source_buffer->buffer, .size = source_buffer->bytes};
-    barrier(slot.source_commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-        0, nullptr, 1, &buffer_barrier, 1, &source_barrier);
-    const uint32_t source_pixel_bytes = (dx12_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u);
-    const VkBufferImageCopy source_copy{.bufferOffset = 0,
-        .bufferRowLength = source_footprint.Footprint.RowPitch / source_pixel_bytes,
-        .bufferImageHeight = extent.height, .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
-        .imageExtent = {extent.width, extent.height, 1}};
-    image_to_buffer(slot.source_commands, source.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, source_buffer->buffer, 1, &source_copy);
-    auto restored = source_barrier;
-    restored.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; restored.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-    restored.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; restored.newLayout = source.layout;
-    buffer_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; buffer_barrier.dstAccessMask = 0;
-    buffer_barrier.srcQueueFamilyIndex = queue_family; buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-    barrier(slot.source_commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-        0, nullptr, 1, &buffer_barrier, 1, &restored);
+    ExportPresentedColor(slot.source_commands, barrier, image_to_buffer, queue_family, dx12_format,
+                         source_footprint, source, source_buffer, packed_color);
     const auto export_native = [&](const NativeGuidePlane& plane, const NativeGuideTransfer& transfer) {
       VkBufferMemoryBarrier memory[] = {
           {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,

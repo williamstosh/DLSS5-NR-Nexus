@@ -593,6 +593,7 @@ struct PresentWindow {
   VkQueueFlags dlaa_queue_flags = 0;
   bool dlaa_color = false;
   std::unique_ptr<PresentTexture> color, motion, depth, neutral_motion, plane_depth, confidence;
+  PFN_vkCmdBlitImage packed_nr_blit = nullptr;
   vulkan_backend::Guides targets;
   // This key never crosses to NGX. The recorder only looks it up in the
   // existing per-feature bookkeeping; real Feature18 handles stay vendor-owned.
@@ -1037,9 +1038,18 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   auto* command = queue->get_immediate_command_list();
   if (command == nullptr) return false;
   auto* device = command->get_device();
-  const auto view_format = PresentViewFormat(source.format);
-  if (view_format == format::unknown) return false;
   if (window->color == nullptr) {
+    auto view_format = PresentViewFormat(source.format);
+    if (view_format == format::unknown) return false;
+    if (view_format == format::b10g10r10a2_unorm
+        && !device->check_format_support(view_format, resource_usage::unordered_access)) {
+      // The same private NR image can serve as a typed RGB10 target when
+      // the application format is displayable but cannot be a storage image.
+      const auto blit = vulkan_backend::PackedColorBlit(window->device, true);
+      if (!blit || !vulkan_backend::PackedColorBlit(window->device, false)) return false;
+      window->packed_nr_blit = blit;
+      view_format = format::r10g10b10a2_unorm;
+    }
     window->color = std::make_unique<PresentTexture>(device, source.extent, view_format, true);
   }
   const auto buffer = reinterpret_cast<VkCommandBuffer>(command->get_native());
@@ -1084,8 +1094,16 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   const resource_usage before[]{read, window->color_initialized ? resource_usage::unordered_access : resource_usage::undefined};
   const resource_usage copied[]{resource_usage::copy_source, resource_usage::copy_dest};
   const resource_usage input[]{read, resource_usage::unordered_access};
+  const auto copy_color = [&](resource from, resource to) {
+    if (window->packed_nr_blit) {
+      vulkan_backend::BlitPackedColor(window->packed_nr_blit, buffer,
+          reinterpret_cast<VkImage>(from.handle), reinterpret_cast<VkImage>(to.handle), source.extent);
+    } else {
+      command->copy_texture_region(from, 0, nullptr, to, 0, nullptr);
+    }
+  };
   command->barrier(2, images, before, copied);
-  command->copy_texture_region(native_image, 0, nullptr, target, 0, nullptr);
+  copy_color(native_image, target);
   command->barrier(2, images, copied, input);
   window->color_initialized = true;
 
@@ -1096,7 +1114,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
       item.id = kFeatureDlss;
       item.device = command->get_device();
       item.create_flags = NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
-      if (window->color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+      if (!PresentSdrColor(window->color_space)) {
         item.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
       }
       item.ngx.source_generation = ++source_generation;
@@ -1105,7 +1123,8 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
       features.emplace(window->nr_key, std::move(item));
     }
   }
-  const auto source_format = (source.format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM
+  const auto source_format = (window->packed_nr_blit ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
+      : source.format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM
       : source.format == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : source.format);
   auto output = ImageResource(window->color->view, target, source.extent.width, source.extent.height, true, source_format);
   auto motion = ImageResource({reinterpret_cast<uint64_t>(guides.motion_view)}, {reinterpret_cast<uint64_t>(guides.motion)},
@@ -1157,7 +1176,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   if (result == NrDeclineReason::kCount) {
     const resource_usage write_back[]{resource_usage::copy_dest, resource_usage::copy_source};
     command->barrier(2, images, input, write_back);
-    command->copy_texture_region(target, 0, nullptr, native_image, 0, nullptr);
+    copy_color(target, native_image);
     command->barrier(2, images, write_back, input);
     if (before_host_flush) {
       // The ReShade input binary was signaled before our NR write. The

@@ -23,11 +23,12 @@ struct Image {
   VkImage image = VK_NULL_HANDLE;
   VkImageView view = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
-  Image(nr::test::vk::VulkanContext& owner, VkFormat format, VkExtent2D extent) : context(owner) {
+  Image(nr::test::vk::VulkanContext& owner, VkFormat format, VkExtent2D extent,
+        VkImageUsageFlags storage = VK_IMAGE_USAGE_STORAGE_BIT) : context(owner) {
     const VkImageCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
         .format = format, .extent = {extent.width, extent.height, 1}, .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+        .usage = storage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
     Require(context.DeviceProc<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "create image");
     VkMemoryRequirements requirements{};
     context.DeviceProc<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(context.device, image, &requirements);
@@ -136,6 +137,62 @@ int wmain(int argc, wchar_t** argv) {
       const auto idle = context.DeviceProc<PFN_vkQueueWaitIdle>("vkQueueWaitIdle");
       const VkCommandBufferBeginInfo start{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
           .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+      static_assert(vk::Estimator::SourceFormat(VK_FORMAT_A2R10G10B10_UNORM_PACK32) == DXGI_FORMAT_R10G10B10A2_UNORM);
+      if (estimator.packed_color.image) throw std::runtime_error("matching Vulkan source allocated a conversion image");
+      if (scene_feed) {
+        const auto to_rgb = vk::PackedColorBlit(native, true);
+        const auto to_bgr = vk::PackedColorBlit(native, false);
+        if (to_rgb && to_bgr) {
+          Image bgr(context, VK_FORMAT_A2R10G10B10_UNORM_PACK32, extent, 0);
+          vk::PackedColorImage rgb;
+          if (!rgb.Create(estimator.device, extent, to_rgb)) throw std::runtime_error("RGB10 transfer allocation failed");
+          Buffer returned(context, extent.width * extent.height * 4);
+          auto* pixels = static_cast<uint32_t*>(upload.mapped);
+          for (uint32_t i = 0; i < extent.width * extent.height; ++i) {
+            pixels[i] = ((i & 3u) << 30) | ((i & 1023u) << 20) | (((i * 7u) & 1023u) << 10) | ((i + 397u) & 1023u);
+          }
+          const auto commands = context.command_buffer;
+          Require(begin(commands, &start), "begin packed color");
+          const auto layout = [&](VkImageLayout before, VkImageLayout after, VkAccessFlags src, VkAccessFlags dst) {
+            const VkImageMemoryBarrier change{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = src, .dstAccessMask = dst, .oldLayout = before, .newLayout = after,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = bgr.image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                    0, nullptr, 0, nullptr, 1, &change);
+          };
+          constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+          constexpr auto read = VK_ACCESS_TRANSFER_READ_BIT, write = VK_ACCESS_TRANSFER_WRITE_BIT;
+          const VkBufferImageCopy copy{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+              .imageExtent = {extent.width, extent.height, 1}};
+          layout(VK_IMAGE_LAYOUT_UNDEFINED, dst, 0, write);
+          estimator.buffer_to_image(commands, upload.buffer, bgr.image, dst, 1, &copy);
+          layout(dst, src, write, read);
+          rgb.Transition(commands, barrier, false);
+          vk::BlitPackedColor(to_rgb, commands, bgr.image, rgb.image, extent);
+          rgb.Transition(commands, barrier, true);
+          estimator.image_to_buffer(commands, rgb.image, src, readback.buffer, 1, &copy);
+          layout(src, dst, read, write);
+          vk::BlitPackedColor(to_bgr, commands, rgb.image, bgr.image, extent);
+          layout(dst, src, write, read);
+          estimator.image_to_buffer(commands, bgr.image, src, returned.buffer, 1, &copy);
+          Require(end(commands), "end packed color");
+          const VkSubmitInfo batch{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
+          Require(submit(context.queue, 1, &batch, VK_NULL_HANDLE), "submit packed color");
+          Require(idle(context.queue), "retire packed color");
+          for (uint32_t i = 0; i < extent.width * extent.height; ++i) {
+            const auto value = pixels[i];
+            const auto converted = (value & 0xc00ffc00u) | ((value & 1023u) << 20) | ((value >> 20) & 1023u);
+            if (static_cast<const uint32_t*>(readback.mapped)[i] != converted
+                || static_cast<const uint32_t*>(returned.mapped)[i] != value) {
+              throw std::runtime_error("BGR10/RGB10 transfer changed color or alpha codes");
+            }
+          }
+          std::printf("PASS NATIVE_GPU Vulkan BGR10 -> RGB10 -> BGR10 exact RGBA codes pixels=%u\n", extent.width * extent.height);
+        } else {
+          std::printf("SKIP Vulkan packed color bidirectional blit unavailable\n");
+        }
+      }
       VkImageLayout color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
       bool depth_ready = false;
       bool estimated_motion_native_depth = false, native_motion_fixed_plane = false;

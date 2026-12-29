@@ -1334,12 +1334,13 @@ struct PresentImmediateQueue final : reshade::api::command_queue {
   uint64_t get_timestamp_frequency() const override { return 0; }
 };
 
-void RunPresentFxMarker(VkColorSpaceKHR space) {
+uint64_t RunPresentFxMarker(VkColorSpaceKHR space, bool bgr10 = false) {
   using namespace reshade::api;
   namespace backend = renodx::addons::dlss5::temporal_backend;
   const bool linear = space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
   const bool pq = space == VK_COLOR_SPACE_HDR10_ST2084_EXT;
   const auto native_format = (linear ? VK_FORMAT_R16G16B16A16_SFLOAT
+      : bgr10 ? VK_FORMAT_A2R10G10B10_UNORM_PACK32
       : pq ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM);
   const auto target_format = addon::vk::PresentViewFormat(native_format);
   vk_test::VulkanContext context(true, {}, {.graphics = true});
@@ -1349,7 +1350,8 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
   VkPhysicalDeviceProperties gpu{};
   context.InstanceProc<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(context.physical, &gpu);
   std::cout << "Vulkan Present FX GPU=" << gpu.deviceName << " driver=0x" << std::hex << gpu.driverVersion << std::dec
-            << " queue_family=" << context.queue_family << " format=" << (linear ? "scRGB" : pq ? "HDR10" : "RGBA8_UNORM")
+            << " queue_family=" << context.queue_family << " format="
+            << (linear ? "scRGB" : pq ? (bgr10 ? "HDR10 BGR10" : "HDR10") : bgr10 ? "SDR BT709 BGR10" : "RGBA8_UNORM")
             << " host=mock NGX=mock\n";
   struct Host final : OutputRuntimeFixture, swapchain {
     Host() : OutputRuntimeFixture(false) {}
@@ -1561,6 +1563,10 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
     mature = render(Mode::MARKER);
   }
   Check(mature.first == 2 && mature.second != original.second, "two Present passes write actual marker pixels");
+  if (space == VK_COLOR_SPACE_BT709_NONLINEAR_EXT) {
+    Check(addon::vk::features.at(owner->nr_key).worksets.front().hdr_mode == 0,
+          "ten-bit BT.709 video codes remain SDR through Present NR");
+  }
   Check(render(Mode::STALE_IMPORT) == mature, "a previous frame's import preserves the color-only result");
   Check(render(Mode::UNSUBMITTED_IMPORT) == mature, "an unsubmitted current import preserves the color-only result");
   Check(render(Mode::ACQUIRE_CHANGED) == original, "acquisition change cancels the deferred write");
@@ -1605,6 +1611,7 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
   device.destroy_resource(image);
   std::cout << "PASS Vulkan Present FX evidence=NATIVE_GPU+MOCK marker=2 default=2 stale=0 duplicate=0 fg_request=off,on"
             << " scene_rgba=" << std::hex << original.second << " corrected_rgba=" << mature.second << std::dec << '\n';
+  return mature.second;
 }
 
 void CheckAttachmentOutputIsolation(const addon::vk::PresentWindow& window) {
@@ -5209,7 +5216,11 @@ int wmain(int argc, wchar_t** argv) {
     } else if (argc == 2 && std::wstring_view(argv[1]) == L"--present-fx") {
       RunPresentFxMarker(VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
       RunPresentFxMarker(VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);
-      RunPresentFxMarker(VK_COLOR_SPACE_HDR10_ST2084_EXT);
+      const auto rgb = RunPresentFxMarker(VK_COLOR_SPACE_HDR10_ST2084_EXT);
+      const auto bgr = RunPresentFxMarker(VK_COLOR_SPACE_HDR10_ST2084_EXT, true);
+      Check(bgr == ((rgb & 0xc00ffc00u) | ((rgb & 1023u) << 20) | ((rgb >> 20) & 1023u)),
+            "HDR10 Present NR returns matching color codes in both Vulkan channel orders");
+      RunPresentFxMarker(VK_COLOR_SPACE_BT709_NONLINEAR_EXT, true);
     } else if (argc == 3 && std::wstring_view(argv[1]) == L"--present-guide-return-failure") {
       RunPresentGuideReturnFailure(argv[2]);
     } else if (argc > 1 && (std::wstring_view(argv[1]) == L"--sr-runtime-vk"
