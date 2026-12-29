@@ -135,6 +135,8 @@ jobs:
             Copy-Item -LiteralPath $manager.Path -Destination $target
             @{schema=1;name=[IO.Path]::GetFileName($target);version=$manager.Version;source=$manager.Source;length=(Get-Item -LiteralPath $target).Length;sha256=$manager.Sha256} | ConvertTo-Json | Set-Content -LiteralPath ($target+'.receipt.json') -Encoding utf8
             ./tools/check-nnm-release.ps1 -Path $target -ReceiptPath ($target+'.receipt.json') -Version $manager.Version -Source $source
+            $managerHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+            [IO.File]::WriteAllText(($target+'.sha256'), "$managerHash  $([IO.Path]::GetFileName($target))`n", [Text.UTF8Encoding]::new($false))
             ./tools/test-nnm-library.ps1
           }
           "artifact_name=windows-x64-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
@@ -149,5 +151,6 @@ jobs:
             dist/RHI-Nexus-*-manifest.json
             dist/NR-Nexus-Manager-*.exe
             dist/NR-Nexus-Manager-*.exe.receipt.json
+            dist/NR-Nexus-Manager-*.exe.sha256
           if-no-files-found: error
           retention-days: 14

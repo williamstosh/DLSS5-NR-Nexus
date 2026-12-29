@@ -57,7 +57,10 @@ if ($taskPolicy.ManagerAssetSchema -eq 1) {
     $managerDir=Split-Path -Parent $taskArchive
     $manager=Join-Path $managerDir "NR-Nexus-Manager-v$($taskVersion.Version)-$($taskSource.Substring(0,8)).exe"
     & (Join-Path $PSScriptRoot 'check-nnm-release.ps1') -Path $manager -ReceiptPath ($manager+'.receipt.json') -Version $taskVersion.Version -Source $taskSource | Out-Null
-    $taskFiles += $manager
+    $managerChecksum = $manager + '.sha256'
+    $managerHash = (Get-FileHash -LiteralPath $manager -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ([IO.File]::ReadAllText($managerChecksum).Trim() -cne "$managerHash  $([IO.Path]::GetFileName($manager))") { throw 'Manager SHA-256 sidecar mismatch.' }
+    $taskFiles += $manager, $managerChecksum
 }
 $taskHeaders = @{
     Authorization = "Bearer $env:GH_TOKEN"
