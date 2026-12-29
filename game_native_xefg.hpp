@@ -415,6 +415,35 @@ inline std::optional<Region> ColourRegion(const NVSDK_NGX_Parameter* parameters,
   return NativeFgColourWindow(parameters, desc, base_desc, window, fields);
 }
 
+inline constexpr std::array kUiFields{NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX,
+    NVSDK_NGX_DLSSG_Parameter_UISubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UISubrectWidth,
+    NVSDK_NGX_DLSSG_Parameter_UISubrectHeight};
+inline constexpr std::array kAlphaFields{NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseX,
+    NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectWidth,
+    NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectHeight};
+
+// The exact compositor reads .r on scalar UIAlpha and .a on colour layers.
+// An unusable optional plane must not hide a valid UI or the SDK's B/H path.
+inline NativeFgUiWindow GameUiLayer(const NVSDK_NGX_Parameter* parameters,
+                                    const D3D12_RESOURCE_DESC& base, const Region& window) {
+  for (const bool alpha : {true, false}) {
+    auto* layer = PreFgResource(parameters, alpha ? NVSDK_NGX_DLSSG_Parameter_UIAlpha : NVSDK_NGX_DLSSG_Parameter_UI);
+    if (!layer) continue;
+    const auto desc = layer->GetDesc();
+    const auto format = CodecViewFormat(ConcreteResourceFormat(desc.Format));
+    const bool scalar = format == DXGI_FORMAT_R8_UNORM || format == DXGI_FORMAT_R16_UNORM
+        || format == DXGI_FORMAT_R16_FLOAT || format == DXGI_FORMAT_R32_FLOAT;
+    const bool rgba = format == DXGI_FORMAT_A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM
+        || format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_R10G10B10A2_UNORM
+        || format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R16G16B16A16_UNORM
+        || format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+    if (!rgba && !(alpha && scalar)) continue;
+    const auto region = ColourRegion(parameters, desc, base, window, alpha ? kAlphaFields : kUiFields);
+    if (region) return {layer, *region, alpha};
+  }
+  return {};
+}
+
 // NGX's deprecated BackbufferSubrect fields cover both source and outputs.
 // The new InputBackbufferSubrect fields do not authorize an output offset.
 inline std::optional<Region> OutputRegion(const NVSDK_NGX_Parameter* parameters,
@@ -569,6 +598,50 @@ inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3
   } else {
     fg_service::CopyColor(list,target->Get(),state,source,source_state,region.x,region.y,0,0,region.width,region.height);
   }
+  return true;
+}
+
+// Only the replacement paired with this NGX binding has a known normalized
+// domain. A foreign UNORM16 scene can carry a different transfer function.
+inline bool CoupledHudless(const NativePreFgBindings& prepared, ID3D12Resource* clean,
+                           DXGI_FORMAT base_format) {
+  const auto& binding = prepared.inputs[0];
+  if (!clean || binding.replacement.Get() != clean || !binding.original
+      || clean->GetDesc().Format != DXGI_FORMAT_R16G16B16A16_UNORM) return false;
+  const auto original = binding.original->GetDesc();
+  return SimpleTexture(original)
+      && fg_ui_composition::FormatFamily(original.Format) == fg_ui_composition::FormatFamily(base_format);
+}
+
+inline bool EnsureColorSurface(ID3D12Device* device, ComPtr<ID3D12Resource>* surface, const Region& region,
+                               DXGI_FORMAT format) {
+  if (*surface) {
+    const auto desc = (*surface)->GetDesc();
+    if (desc.Width == region.width && desc.Height == region.height && desc.Format == format
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) return true;
+    surface->Reset();
+  }
+  return SupportsCodecFormat(device, format)
+      && CreateScratchTexture(device, region.width, region.height, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, surface->GetAddressOf(),
+                              L"" NR_NEXUS_NAME " native FG colour conversion");
+}
+
+// The game supplies an NPS-readable image. Each owner retains a descriptor
+// heap per recording and a compact model input until its last reader retires.
+inline bool ConvertColorInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3D12Resource* source,
+                              const Region& region, DXGI_FORMAT format, fg_service::NativeLayerOperation operation,
+                              ID3D12PipelineState** pipeline, ID3D12DescriptorHeap** heap,
+                              ComPtr<ID3D12Resource>* surface) {
+  if ((source->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0
+      || !EnsureCodecRootSignature(device)
+      || !CreateCodecPipelineState(device, __native_fg_color, pipeline, L"" NR_NEXUS_NAME " native FG colour",
+                                  "native FG colour", codec_pipeline.root_signature, true)
+      || !fg_service::EnsureNativeLayerHeap(device, heap) || !EnsureColorSurface(device, surface, region, format)) {
+    return false;
+  }
+  fg_service::DispatchNativeLayers(device, list, *pipeline, *heap, {source}, {surface->Get()}, format,
+      region.width, region.height, nullptr, {.operation = operation, .source_x = region.x, .source_y = region.y});
   return true;
 }
 
@@ -816,20 +889,14 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     auto* motion = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_MVecs);
     auto* depth = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_Depth);
     auto* game_hudless = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_HUDLess);
-    auto* alpha = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_UIAlpha);
-    const bool alpha_plane = alpha != nullptr;
-    if (!alpha) alpha = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_UI);
+    const auto ui_layer = GameUiLayer(parameters, base_desc, *base_window);
+    auto* alpha = ui_layer.resource;
+    const bool alpha_plane = ui_layer.alpha;
     const auto* hudless_identity = game_hudless ? renodx::utils::directx::NativeIdentity(game_hudless) : nullptr;
     const bool distinct_hudless = game_hudless && hudless_identity != base_identity;
     constexpr std::array hudless_fields{NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseX,
         NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth,
         NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight};
-    constexpr std::array ui_fields{NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX,
-        NVSDK_NGX_DLSSG_Parameter_UISubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UISubrectWidth,
-        NVSDK_NGX_DLSSG_Parameter_UISubrectHeight};
-    constexpr std::array alpha_fields{NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseX,
-        NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectWidth,
-        NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectHeight};
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto describe_geometry = [](ID3D12Resource* resource, const std::optional<Region>& resolved,
                              const std::array<const char*, 4>& keys, const NVSDK_NGX_Parameter* parameters) {
@@ -878,9 +945,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
         : std::nullopt);
     // The coupled NR route keeps normalized H in UNORM16 so it can recover
     // premultiplied UI without quantizing it to the swapchain's alpha bits.
-    const bool repack_hudless = !sc_rgb && distinct_hudless && prepared.inputs[0].replacement.Get() == game_hudless
-        && game_hudless->GetDesc().Format == DXGI_FORMAT_R16G16B16A16_UNORM
-        && prepared.inputs[0].original && compatible(prepared.inputs[0].original->GetDesc());
+    const bool repack_hudless = !sc_rgb && distinct_hudless && CoupledHudless(prepared, game_hudless, base_desc.Format);
     const bool valid_hudless = source_hudless_window && (repack_hudless || compatible(game_hudless->GetDesc()));
     // With B and H but no alpha, the Intel recorder can extract UI itself.
     // Use the same BACKBUFFER_HUDLESS mode as the private Streamline provider.
@@ -913,8 +978,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       alpha = renderer->ui.Get();
     }
     const auto alpha_window = (renderer != nullptr ? std::optional(FullRegion(alpha->GetDesc()))
-        : hud && alpha ? ColourRegion(parameters,alpha->GetDesc(),base_desc,*base_window,
-                                      alpha_plane ? alpha_fields : ui_fields) : std::nullopt);
+        : hud && alpha ? std::optional(ui_layer.region) : std::nullopt);
     if (hud && (!alpha_window || !valid_hudless
         || (!regional && (*alpha_window != FullRegion(alpha->GetDesc())
                          || *hudless_window != FullRegion(game_hudless->GetDesc()))))) {
@@ -925,7 +989,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
         std::ostringstream evidence;
         evidence << "native XeSS HUD input: B=" << describe_geometry(base,base_window,backbuffer_fields,parameters)
                  << " H=" << describe_geometry(game_hudless,hudless_window,hudless_fields,parameters)
-                 << " A=" << describe_geometry(alpha,alpha_window,alpha_plane ? alpha_fields : ui_fields,parameters)
+                 << " A=" << describe_geometry(alpha,alpha_window,alpha_plane ? kAlphaFields : kUiFields,parameters)
                  << " alpha_plane=" << alpha_plane << " regional=" << regional << " count=" << count;
         LogPresent(reshade::log::level::info,evidence.str());
       }
@@ -1077,26 +1141,10 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
         }
       }
     }
-    if ((sc_rgb || repack_hudless) && (!EnsureCodecRootSignature(s.device.Get())
-        || !CreateCodecPipelineState(s.device.Get(), __native_fg_color, s.color_pipeline.GetAddressOf(),
-                                     L"" NR_NEXUS_NAME " XeSS colour", "XeSS colour", codec_pipeline.root_signature, true))) {
-      return reject("Intel colour pipeline");
-    }
     // One compact decoded I suffices. The session's model recording orders
     // the complete conversion and compositing work across phases and queues.
-    const auto ensure_surface = [&](ComPtr<ID3D12Resource>* surface, DXGI_FORMAT format) {
-      if (*surface) {
-        const auto desc = (*surface)->GetDesc();
-        if (desc.Width == compact.width && desc.Height == compact.height && desc.Format == format
-            && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) return true;
-        surface->Reset();
-      }
-      return SupportsCodecFormat(s.device.Get(), format)
-          && CreateScratchTexture(s.device.Get(), compact.width, compact.height, format,
-              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, read, surface->GetAddressOf(),
-              L"" NR_NEXUS_NAME " XeSS colour conversion");
-    };
-    if (sc_rgb && (hud || regional) && !ensure_surface(std::addressof(s.unpacked), dst_desc.Format)) {
+    if (sc_rgb && (hud || regional)
+        && !EnsureColorSurface(s.device.Get(), std::addressof(s.unpacked), compact, dst_desc.Format)) {
       return reject("generated scRGB staging");
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1118,20 +1166,14 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     };
     const auto capture_color = [&](ID3D12Resource* source, D3D12_RESOURCE_STATES state,
                                    size_t destination, const Region& region) {
-      if (!sc_rgb && !repack_hudless) return snapshot(source, state, destination, false, &region);
+      if (!sc_rgb && (!repack_hudless || source != game_hudless)) {
+        return snapshot(source, state, destination, false, &region);
+      }
       auto& heap = target.input_heaps[destination == 0 ? 0 : 1];
-      auto& surface = target.owned[destination];
-      if ((source->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0
-          || !fg_service::EnsureNativeLayerHeap(s.device.Get(), heap.GetAddressOf())
-          || !ensure_surface(std::addressof(surface), requested.format)) return false;
       using Operation = fg_service::NativeLayerOperation;
-      Transition(list, source, state, read);
-      fg_service::DispatchNativeLayers(s.device.Get(), list, s.color_pipeline.Get(), heap.Get(),
-          {source}, {surface.Get()}, requested.format, compact.width, compact.height, nullptr,
-          {.operation = (sc_rgb ? Operation::SCRGB_TO_PQ : Operation::REPACK),
-           .source_x = region.x, .source_y = region.y});
-      Transition(list, source, read, state);
-      return true;
+      return ConvertColorInput(list, s.device.Get(), source, region, requested.format,
+          sc_rgb ? Operation::SCRGB_TO_PQ : Operation::REPACK, s.color_pipeline.GetAddressOf(),
+          heap.GetAddressOf(), std::addressof(target.owned[destination]));
     };
     if (!capture_color(clean, clean_state, 0, *hudless_window)
         || !snapshot(depth,producer_state,1,true)

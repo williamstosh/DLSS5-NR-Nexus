@@ -819,12 +819,48 @@ inline int Run() {
       Check(!alias_group.hud_separate && !alias_group.hud,
           "Frayxel doesn't borrow an alpha plane that aliases the writable output");
       auto native_composed = read_color({native_output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS});
+      auto coupled_clean = gpu.Texture(8, 8, DXGI_FORMAT_R16G16B16A16_UNORM);
+      auto coupled_ui = gpu.Texture(8, 8, DXGI_FORMAT_R16G16B16A16_UNORM);
+      gpu.Write(coupled_clean.Get(), 181);
+      gpu.Write(coupled_ui.Get(), 97);
+      gpu.Transition(coupled_clean.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+      gpu.Transition(coupled_ui.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_HUDLess, coupled_clean.Get());
+      auto invalid_alpha = gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT);
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_UIAlpha, invalid_alpha.Get());
+      const auto absent = native::native_game_xefg::GameUiLayer(&parameters, backbuffer->GetDesc(), full);
+      Check(!absent.resource && native::native_game_xefg::SelectColourMode(true, true, absent.resource != nullptr, false)
+                == native::native_game_xefg::ColourMode::ExtractHud,
+            "A two-channel plane cannot hide the SDK's usable B/H pair");
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_UI, coupled_ui.Get());
+      frayxel::Group unrelated_group, coupled_group;
+      frayxel::PrepareNativeHud(gpu.list.Get(), native_session, unrelated_group, &parameters, native_bindings,
+                               backbuffer.Get(), native_output.Get(), nullptr, full);
+      Check(!unrelated_group.hud_separate, "unrelated UNORM16 does not establish a common colour domain");
+      native_bindings.inputs[0].original = hudless.Get();
+      native_bindings.inputs[0].replacement = coupled_clean.Get();
+      frayxel::PrepareNativeHud(gpu.list.Get(), native_session, coupled_group, &parameters, native_bindings,
+                               backbuffer.Get(), native_output.Get(), nullptr, full);
+      Check(coupled_group.hud_separate && !coupled_group.alpha_plane,
+            "Frayxel separates the coupled NR scene and preserves explicit UI alpha");
+      const auto& planes = coupled_group.hud->color;
+      Check(planes[frayxel::HudSlot::CLEAN]->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_UNORM
+                && planes[frayxel::HudSlot::ALPHA]->GetDesc().Format == DXGI_FORMAT_R16G16B16A16_UNORM,
+            "only the model scene is repacked to the game's format");
+      auto coupled_input = read_color({planes[frayxel::HudSlot::CLEAN].Get(), NATIVE_INPUT_STATE});
+      auto original_input = read_color({planes[frayxel::HudSlot::ORIGINAL_H].Get(), NATIVE_INPUT_STATE});
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_HUDLess, hudless.Get());
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_UI, static_cast<ID3D12Resource*>(nullptr));
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_UIAlpha, static_cast<ID3D12Resource*>(nullptr));
       auto reference = read_color(copied);
       auto optimized = read_color(direct);
       auto legacy = read_color({legacy_output.Get(),NATIVE_INPUT_STATE});
       Check(SUCCEEDED(gpu.list->Close()),"Close direct composition test with independent results");
       execute(gpu.list.Get());
       const auto expected = gpu.ReadTexture(reference);
+      Check(gpu.ReadTexture(coupled_input) == std::vector<uint8_t>(256, 181)
+                && gpu.ReadTexture(original_input) == std::vector<uint8_t>(256, 96),
+            "Frayxel observes edited HUD-less colours and retains the original game scene for UI composition");
       Check(expected == gpu.ReadTexture(optimized) && expected == gpu.ReadTexture(legacy)
                 && expected == gpu.ReadTexture(native_composed)
                 && expected != std::vector<uint8_t>(256,181),
