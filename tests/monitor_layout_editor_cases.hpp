@@ -17,33 +17,41 @@ void RunMonitorLayoutEditorCases(const Check& check) {
   editor.card_focus = true;
   const auto initial = ml::Encode(editor.draft.layout);
   const auto sample = [](uint32_t buttons) { return controller::Sample{.connected = true, .buttons = buttons}; };
-  const auto moved = ml::HandleController(&editor, sample(XINPUT_GAMEPAD_Y), XINPUT_GAMEPAD_Y, true, false, 100);
+  constexpr uint32_t confirm=XINPUT_GAMEPAD_A, back=XINPUT_GAMEPAD_B;
+  const auto handle=[&](const controller::Sample& input,uint32_t pressed,bool owns,bool editing,uint64_t time) {
+    return ml::HandleController(&editor,input,pressed,owns,editing,time,confirm,back);
+  };
+  const auto moved = handle(sample(XINPUT_GAMEPAD_Y), XINPUT_GAMEPAD_Y, true, false, 100);
   check(editor.mode == ml::EditMode::MOVE && moved.consumed == XINPUT_GAMEPAD_Y && moved.block_native_stick,
         "Y begins a local card move and owns navigation until completion");
-  ml::HandleController(&editor, sample(XINPUT_GAMEPAD_DPAD_RIGHT), XINPUT_GAMEPAD_DPAD_RIGHT, true, false, 200);
+  handle(sample(XINPUT_GAMEPAD_DPAD_RIGHT), XINPUT_GAMEPAD_DPAD_RIGHT, true, false, 200);
   check(editor.preview && editor.target.col == 1 && ml::Encode(editor.draft.layout) == initial,
         "controller direction changes only transient preview");
-  const auto back = controller::BackButton();
-  auto cancelled = ml::HandleController(&editor, sample(back), back, true, false, 300);
+  auto cancelled = handle(sample(back), back, true, false, 300);
   check(editor.mode == ml::EditMode::NONE && (cancelled.consumed & back) && ml::Encode(editor.draft.layout) == initial,
         "effective back cancels local move without changing draft");
-  ml::HandleController(&editor, sample(XINPUT_GAMEPAD_X), XINPUT_GAMEPAD_X, true, false, 400);
-  ml::HandleController(&editor, sample(XINPUT_GAMEPAD_DPAD_DOWN), XINPUT_GAMEPAD_DPAD_DOWN, true, false, 500);
-  const auto confirm = controller::ConfirmButton();
-  auto accepted = ml::HandleController(&editor, sample(confirm), confirm, true, false, 600);
+  handle(sample(XINPUT_GAMEPAD_X), XINPUT_GAMEPAD_X, true, false, 400);
+  handle(sample(XINPUT_GAMEPAD_DPAD_DOWN), XINPUT_GAMEPAD_DPAD_DOWN, true, false, 500);
+  auto accepted = handle(sample(confirm), confirm, true, false, 600);
   check(editor.mode == ml::EditMode::NONE && (accepted.consumed & confirm)
             && ml::Find(editor.draft.layout, editor.selected)->rect.height == 2,
         "effective confirm applies current resize and releases local mode");
   editor.card_focus = false;
-  ml::HandleController(&editor, sample(XINPUT_GAMEPAD_X), XINPUT_GAMEPAD_X, true, false, 700);
+  handle(sample(XINPUT_GAMEPAD_X), XINPUT_GAMEPAD_X, true, false, 700);
   check(editor.mode == ml::EditMode::NONE, "X outside card context retains ordinary menu meaning");
-  auto unowned = ml::HandleController(&editor, sample(back), back, false, false, 800);
+  auto unowned = handle(sample(back), back, false, false, 800);
   check(!unowned.cancel_editor && unowned.consumed == 0, "unowned editor does not take menu/game input");
-  auto typing = ml::HandleController(&editor, sample(back), back, true, true, 900);
+  auto typing = handle(sample(back), back, true, true, 900);
   check(!typing.cancel_editor, "existing text widget owns its own Back");
-  auto close = ml::HandleController(&editor, sample(back), back, true, false, 1000);
+  auto close = handle(sample(back), back, true, false, 1000);
   check(close.cancel_editor && close.consumed == back, "editor-level Back returns once");
 
+  editor.card_focus=true;
+  ml::HandleController(&editor,sample(XINPUT_GAMEPAD_Y),XINPUT_GAMEPAD_Y,true,false,1100,back,confirm);
+  ml::HandleController(&editor,sample(XINPUT_GAMEPAD_DPAD_RIGHT),XINPUT_GAMEPAD_DPAD_RIGHT,true,false,1200,back,confirm);
+  const auto inverted=ml::HandleController(&editor,sample(confirm),confirm,true,false,1300,back,confirm);
+  check(editor.mode==ml::EditMode::NONE && (inverted.consumed&confirm),
+        "host-supplied reverse mapping makes the old physical confirm cancel the local ghost");
   ml::Grid grid;
   auto empty = ml::MakeLayout("empty", "Empty", {});
   instruments::Snapshot data;

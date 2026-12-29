@@ -47546,7 +47546,8 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
   if(edges.action){local_sample.buttons&=~edges.chord_buttons;local_pressed&=~edges.chord_buttons;}
   ui::monitor_layout::ControllerResult local;
   if(MonitorLayoutOnPage()&&!ui_monitor_layout_session.position_preview&&!modal&&!ui_monitor_layout_session.saving){
-    local=ui::monitor_layout::HandleController(&ui_monitor_layout_session.editor,local_sample,local_pressed,true,editing,now);
+    local=ui::monitor_layout::HandleController(&ui_monitor_layout_session.editor,local_sample,local_pressed,true,editing,now,
+        pad::ConfirmButton(),pad::BackButton());
     if(local.consumed){
       controller.ConsumeHandoff(local.consumed&sample.buttons);
       if(runtime)controller.PublishHandoff();

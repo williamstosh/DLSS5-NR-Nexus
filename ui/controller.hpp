@@ -70,14 +70,6 @@ inline uint32_t MapNavigationButtons(uint32_t physical) {
       | ((physical & XINPUT_GAMEPAD_B) ? XINPUT_GAMEPAD_A : 0u);
 }
 
-struct Sample {
-  bool connected = false;
-  DWORD index = 0;
-  uint32_t buttons = 0;
-  float lx = 0.f, ly = 0.f, rx = 0.f, ry = 0.f;
-  float lt = 0.f, rt = 0.f;
-};
-
 inline Sample FromState(DWORD index, const XINPUT_STATE& state) {
   const auto axis = [](SHORT value, int deadzone) {
     if (std::abs(static_cast<int>(value)) <= deadzone) return 0.f;

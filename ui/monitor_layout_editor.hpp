@@ -15,7 +15,8 @@
 
 #include "monitor_layout.hpp"
 #include "monitor_instruments.hpp"
-#include "controller.hpp"
+#include "controller_buttons.hpp"
+#include "controller_focus.hpp"
 #include "text_input.hpp"
 
 namespace renodx::addons::dlss5::ui::monitor_layout {
@@ -91,13 +92,12 @@ struct ControllerResult {
 // menu controller owner. Do not poll a device or emit/reinject key events.
 inline ControllerResult HandleController(Editor* editor, const controller::Sample& sample,
                                          uint32_t pressed, bool owns_editor,
-                                         bool widget_editing, uint64_t now_ms) {
+                                         bool widget_editing, uint64_t now_ms,
+                                         uint32_t confirm,uint32_t back) {
   ControllerResult result;
   if (!owns_editor || !sample.connected) return result;
   constexpr uint32_t direction_mask = XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT
                                     | XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN;
-  const uint32_t confirm = controller::ConfirmButton();
-  const uint32_t back = controller::BackButton();
   if (editor->mode == EditMode::NONE) {
     if (widget_editing) return result;
     if (editor->card_focus && (pressed & (XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y))) {
@@ -162,12 +162,9 @@ inline ControllerResult HandleController(Editor* editor, const controller::Sampl
 struct HintState {
   EditMode mode = EditMode::NONE;
   bool card_actions = false;
-  uint32_t confirm = 0;
-  uint32_t back = 0;
 };
 inline HintState Hints(const Editor& editor) {
-  return {.mode = editor.mode, .card_actions = editor.card_focus || editor.mode != EditMode::NONE,
-          .confirm = controller::ConfirmButton(), .back = controller::BackButton()};
+  return {.mode = editor.mode, .card_actions = editor.card_focus || editor.mode != EditMode::NONE};
 }
 
 // Layout cache is owned by a single HUD/editor surface. Coordinate projection

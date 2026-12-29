@@ -17,6 +17,14 @@
 
 namespace renodx::addons::dlss5::ui::controller {
 
+struct Sample {
+  bool connected = false;
+  DWORD index = 0;
+  uint32_t buttons = 0;
+  float lx = 0.f, ly = 0.f, rx = 0.f, ry = 0.f;
+  float lt = 0.f, rt = 0.f;
+};
+
 // XInput exposes analog triggers separately from the 16-bit digital buttons.
 inline constexpr uint32_t kLeftTrigger = 0x10000u;
 inline constexpr uint32_t kRightTrigger = 0x20000u;
