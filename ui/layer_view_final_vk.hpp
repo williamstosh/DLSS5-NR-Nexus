@@ -5,14 +5,6 @@
 #include <embed/vk_layer_final_vert.h>
 #include <embed/vk_layer_final_frag.h>
 #include <cstring>
-#include <cstdio>
-#if defined(NR_NEXUS_DEV_CONTROL)
-#if __has_include(<include/reshade.hpp>)
-#include <include/reshade.hpp>
-#else
-#include <reshade.hpp>
-#endif
-#endif
 #include <vector>
 
 namespace renodx::addons::dlss5::ui::layer_view {
@@ -35,12 +27,6 @@ class FinalOutputVk {
     if (window_) DetachFinalVkWindow(window_);
     window_ = window;
     AttachFinalVkWindow(window_);
-#if defined(NR_NEXUS_DEV_CONTROL)
-    char message[160];
-    std::snprintf(message, sizeof(message), "Layer View physical Vulkan bound real host HWND=%p device=%p",
-                  window_, device_.device);
-    reshade::log::message(reshade::log::level::info, message);
-#endif
   }
   template <typename T>
   T Call(const char* name) const noexcept {
@@ -266,12 +252,6 @@ inline std::shared_ptr<FinalOutputVk> AttachFinalVk(const native_vk::Device& dev
     auto writer = std::make_shared<FinalOutputVk>(device, window);
     std::lock_guard lock(final_vk_mutex);
     final_vk_writers[chain] = writer;
-#if defined(NR_NEXUS_DEV_CONTROL)
-    char message[200];
-    std::snprintf(message, sizeof(message), "Layer View physical Vulkan registered chain=%p HWND=%p device=%p",
-                  chain, window, device.device);
-    reshade::log::message(reshade::log::level::info, message);
-#endif
     return writer;
   } catch (...) { return {}; }
 }

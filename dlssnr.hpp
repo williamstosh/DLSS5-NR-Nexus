@@ -47552,6 +47552,19 @@ inline void DrawSharedMenuHost(reshade::api::effect_runtime* runtime, MenuHostSt
 }
 
 inline void DrawLayerViewGui(reshade::api::effect_runtime* runtime) {
+  namespace lv = ui::layer_view;
+  if (lv::GetRequest().mode != lv::Mode::OFF && runtime && runtime->get_device()
+      && runtime->get_device()->get_api() == reshade::api::device_api::vulkan) {
+    const auto hwnd = static_cast<HWND>(runtime->get_hwnd());
+    if (hwnd && !lv::HasFinalVkWindow(hwnd)
+        && lv::BindFinalVkHost(reinterpret_cast<VkSwapchainKHR>(runtime->get_native()),
+                               reinterpret_cast<VkDevice>(runtime->get_device()->get_native()), hwnd)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      Log(reshade::log::level::info, std::format("Layer View physical Vulkan bound real host HWND={} chain={} device={}",
+          reinterpret_cast<uintptr_t>(hwnd), runtime->get_native(), runtime->get_device()->get_native()));
+#endif
+    }
+  }
   ui::layer_view::DrawGui(runtime,
       floating_menu_open.load(std::memory_order_relaxed) || hud_overlay_open.load(std::memory_order_relaxed),
       profile_ui::slot_menu_bounds.position, profile_ui::slot_menu_bounds.size);
