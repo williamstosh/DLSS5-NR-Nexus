@@ -74,6 +74,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           .action = "overview-window-hint", .theme = ui::ThemeId::NEON_VIOLET,
           .language = language, .width = 450.f, .font = 20.f});
     }
+    scenarios.push_back({.id = "overview-community-zh", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+        .action = "overview-community", .theme = ui::ThemeId::NEON_VIOLET, .language = 14, .width = 450.f, .font = 20.f});
+    scenarios.push_back({.id = "overview-community-open-en", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+        .action = "overview-community-open", .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1080.f, .font = 20.f});
     for (const bool middle : {true, false}) {
       scenarios.push_back({.id = middle ? "tab-motion-mid" : "tab-motion-end", .action = "tab-motion",
           .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1280.f, .font = 20.f});
@@ -746,7 +750,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       using Page = ui::menu_navigation::Page;
       if (scenario.action == "six-page" || scenario.action == "floating-host" || scenario.action == "gamepad-host"
           || scenario.action == "concept-glass" || scenario.action == "overview-gauge"
-          || scenario.action == "overview-window-hint" || scenario.action == "scene-summary"
+          || scenario.action == "overview-window-hint" || scenario.action.starts_with("overview-community")
+          || scenario.action == "scene-summary"
           || scenario.action == "tab-motion") return static_cast<Page>(scenario.page);
       if (scene_overview) return Page::OVERVIEW;
       if (scene_upscale) return Page::UPSCALING;
@@ -2394,6 +2399,38 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         ui::SetInteractionMotionAllowed(old_motion && old_system_motion);
         ui::ResetInteractionMotion();
       };
+    }
+    if (scenario.action.starts_with("overview-community")) {
+      frame(); frame();
+      check(runtime::issue_report::step.load() == report_ui::Step::kClosed
+                && !runtime::issue_report::worker_active.load(),
+            "the Overview contribution link does not collect or open a report before a click");
+      const auto link = find("overview_community");
+      check(link.rect.Max.x <= link.window->InnerClipRect.Max.x + 1.f,
+            "the Overview contribution link fits the current host width");
+      if (scenario.action == "overview-community-open") {
+        click(link);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (runtime::issue_report::worker_active.load() && std::chrono::steady_clock::now() < deadline) {
+          frame();
+          Sleep(1);
+        }
+        frame(); frame();
+        check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS)
+                  && runtime::issue_report::step.load() == report_ui::Step::kCompatibility
+                  && !runtime::issue_report::worker_active.load() && !report_ui::editor.saved,
+              "one actual Overview click opens the existing editable contribution flow without saving or submitting");
+        check(find("##compatibility_game").id != 0 && find("##compatibility_notes").id != 0,
+              "the same report editor exposes its actual editable fields");
+        restore_floating_fixture = [] {
+          runtime::issue_report::step = report_ui::Step::kClosed;
+          report_ui::editor = {};
+          runtime::ui_open_community_report = false;
+        };
+        interaction = "explicit Overview link opens the same compatibility editor; no upload or export";
+      } else {
+        interaction = "passive narrow community entry, no report collection before the explicit click";
+      }
     }
     if (scenario.action == "overview-window-hint") {
       namespace pad = ui::controller;
@@ -5808,6 +5845,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && std::ranges::none_of(items, [](const auto& entry) {
                     return entry.second.label.ends_with("###chain_pass");
                   }), "General shows the requested control group without an NR Pass editor");
+        if (scene_general) {
+          check(find("update_check").id != 0 && find("database_update_check").id != 0,
+                "the actual expanded General page owns both independent update actions");
+        }
       } else if (scenario.page == 0) {
         for (const char* group : {"Core quality", "Processing & compatibility", "Appearance & result"}) {
           check(std::ranges::any_of(rendered_text, [&](const auto& text) { return text.text == ui::Tr(group); }),
