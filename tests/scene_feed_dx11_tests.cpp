@@ -231,12 +231,14 @@ float4 PS(float4 p : SV_Position) : SV_Target { return Read(uint2(p.xy)); }
     constexpr char temporal[] = R"(
 Texture2D<float4> scene : register(t0);
 cbuffer Dimensions : register(b0) { float2 size : packoffset(c0); float2 tail : packoffset(c37); };
+cbuffer Rays : register(b1) { float4 lens; float2 distanceAB; };
 cbuffer Phase : register(b2) {
   float2 jitter : packoffset(c1); float2 render : packoffset(c14.z);
-  float horizontal : packoffset(c30.z); float vertical : packoffset(c31.z);
+  float horizontal : packoffset(c30.z); float vertical : packoffset(c31.z); float2 eye : packoffset(c47);
 };
+cbuffer Temporal : register(b5) { float2 phase : packoffset(c7); };
 float4 PS(float4 p : SV_Position) : SV_Target {
-  return scene[uint2(p.xy)] + float4(size + tail + render, jitter + float2(horizontal, vertical));
+  return lens + scene[uint2(p.xy)] + float4(size + tail + render + eye, jitter + float2(horizontal, vertical) + phase + distanceAB);
 }
 )";
     ComPtr<ID3DBlob> code;
@@ -343,12 +345,89 @@ float4 PS(float4 p : SV_Position) : SV_Target {
               "two non-contiguous phase components in a separately bound CB");
       }
     }
+    {
+      auto next = std::make_shared<db::program::Index>();
+      auto& target = next->Add(db::Api::DX11, false, db::program::Hash::CRC32, fingerprint);
+      target.Get(db::Field::JITTER) = {.state = db::State::CONFIRMED, .slot = 5, .method = "shader.cbv",
+                                       .value = "pixels--", .words = {5, 112}, .count = 2};
+      target.Get(db::Field::CAMERA) = {.state = db::State::CONFIRMED, .slot = 2, .method = "shader.cbv",
+                                       .value = "vp-prev-column-jittered", .words = {2, 704, 512, 640, 352}, .count = 5};
+      db::program::Publish(std::move(next));
+      ranged->PSSetConstantBuffers1(2, 1, streamed.GetAddressOf(), offsets + 1, lengths + 1);
+      ranged->PSSetConstantBuffers1(5, 1, streamed.GetAddressOf(), offsets, lengths);
+      mirror.Read(context.Get(), &cached, false, &pass);
+      Check(SUCCEEDED(context->Map(streamed.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)), "mapped camera");
+      internal::OnConstantMap(nullptr, dynamic_id, 0, UINT64_MAX, reshade::api::map_access::write_discard, &mapped.pData);
+      std::memcpy(mapped.pData, upload.data(), upload.size());
+      internal::OnConstantUnmap(nullptr, dynamic_id);
+      context->Unmap(streamed.Get(), 0);
+      mirror.Read(context.Get(), &cached, false, &pass);
+      Check(cached.camera_slot == 2 && cached.phase_slot == 5 && cached.mapped_constants == 12
+                && cached.camera_size == 204 && cached.phase_size == 8
+                && !std::memcmp(cached.camera_bytes.data(), upload.data() + 768 + 704, 64)
+                && !std::memcmp(cached.camera_bytes.data() + 64, upload.data() + 768 + 512, 64)
+                && !std::memcmp(cached.camera_bytes.data() + 128, upload.data() + 768 + 640, 64)
+                && !std::memcmp(cached.camera_bytes.data() + 192, upload.data() + 768 + 352, 12)
+                && !std::memcmp(cached.phase_bytes.data(), upload.data() + 256 + 112, 8),
+            "only the bound b2 camera and b5 phase ranges share a mapped upload");
+    }
+    {
+      auto next = std::make_shared<db::program::Index>();
+      auto& target = next->Add(db::Api::DX11, false, db::program::Hash::CRC32, fingerprint);
+      target.Get(db::Field::CAMERA) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.cbv",
+                                       .value = "view-ray-prev-xyw", .words = {0, 432, 480, 1, 0}, .count = 5};
+      db::program::Publish(std::move(next));
+      ranged->PSSetConstantBuffers1(1, 1, buffers + 1, offsets + 1, lengths + 1);
+      mirror.Read(context.Get(), &cached, false, &pass);
+      mirror.Write(reinterpret_cast<uintptr_t>(device.Get()), handle, upload.size(), 0, UINT64_MAX, upload.data());
+      mirror.Read(context.Get(), &cached, false, &pass);
+      Check(!cached.camera_size && cached.phase_slot == 0 && cached.phase_size == 64
+                && !std::memcmp(cached.phase_bytes.data(), upload.data() + 256 + 464, 48)
+                && !std::memcmp(cached.phase_bytes.data() + 48, upload.data() + 256 + 528, 16)
+                && !std::memcmp(cached.view.data(), upload.data() + 768, 24),
+            "the b0 camera tail skips previous Z without losing the b1 ray parameters");
+    }
+    {
+      auto next = std::make_shared<db::program::Index>();
+      auto& target = next->Add(db::Api::DX11, false, db::program::Hash::CRC32, fingerprint);
+      target.Get(db::Field::CAMERA) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.cbv",
+                                       .value = "inverse-vp-origin", .words = {0, 16, 80}, .count = 3};
+      target.Get(db::Field::DEPTH) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.srv",
+                                      .value = "srv", .count = 1};
+      db::program::Publish(std::move(next));
+      auto& input = pass.inputs[0];
+      input = {.id = 7, .width = WIDTH, .height = HEIGHT, .format = DXGI_FORMAT_R32_FLOAT, .kind = Kind::DEPTH};
+      discovery::ProgramRoles::ShaderBindings projection;
+      const auto roles = discovery::ProgramRoles::Read(&pass, &projection);
+      Check(roles.depth == 0 && projection, "the depth reader requests its matched camera independently of motion");
+      mirror.Read(context.Get(), &cached, false, &pass, projection);
+      const std::array<float, 16> inverse{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 10, 0};
+      const std::array origin{10.f, 12.f, 18.f};
+      std::memcpy(upload.data() + 256 + 16, inverse.data(), sizeof(inverse));
+      std::memcpy(upload.data() + 256 + 80, origin.data(), sizeof(origin));
+      context->UpdateSubresource(cb.Get(), 0, nullptr, upload.data(), 0, 0);
+      mirror.Write(reinterpret_cast<uintptr_t>(device.Get()), handle, upload.size(), 0, UINT64_MAX, upload.data());
+      mirror.Read(context.Get(), &cached, false, &pass, projection);
+      const auto pose = internal::PassConstants(pass, cached).RelativeProjection(projection->Get(db::Field::CAMERA));
+      discovery::DepthSource source;
+      source.Begin(true);
+      source.Sampled(input, make_texture(DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_SHADER_RESOURCE), 32, true, {WIDTH, HEIGHT});
+      source.SampledCamera(pose);
+      Check(source.AtTemporalPass(context.Get(), input.id) == input.id
+                && source.image.camera.world_to_clip[3] == -10. && source.image.camera.world_to_clip[15] == -18.,
+            "the sampled device depth copy carries the absolute camera");
+      source.Draw(input, 1, true, true, {WIDTH, HEIGHT});
+      Check(source.AtTemporalPass(context.Get(), input.id) == input.id && !source.image.camera,
+            "a new depth write cannot inherit the sampled pose");
+    }
     db::program::Publish(nullptr);
     mirror.Read(context.Get(), &cached, false, &pass);
-    Check(!mirror.phase.range.size, "unmatched shader releases the targeted slot");
+    Check(!mirror.phase.range.size && !mirror.camera.range.size, "unmatched shader releases the targeted slots");
     ID3D11Buffer* empty = nullptr;
     context->PSSetConstantBuffers(0, 1, &empty);
+    context->PSSetConstantBuffers(1, 1, &empty);
     context->PSSetConstantBuffers(2, 1, &empty);
+    context->PSSetConstantBuffers(5, 1, &empty);
     mirror.Read(context.Get(), &cached);
   }
 

@@ -139,6 +139,11 @@ struct Resources {
   std::array<ConstantSpan, 10> phase_spans;
   std::array<std::byte, 64> phase_bytes;
   uint32_t phase_size = 0, phase_slot = UINT32_MAX;
+  // The camera block can be bound separately from the phase block.
+  // Keep only the three addressed matrices and the camera position.
+  decltype(phase_spans) camera_spans;
+  std::array<std::byte, (3 * 16 + 3) * sizeof(float)> camera_bytes;
+  uint32_t camera_size = 0, camera_slot = UINT32_MAX;
   std::shared_ptr<const database::program::Bindings> constant_program;
   uint32_t mapped_constants = 0;
   // Binding metadata names the live b1 range, even when a write map

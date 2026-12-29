@@ -91,6 +91,11 @@ struct ProgramRoles {
       const auto& value = binding.value;
       if ((value == "srv" || value == "srv.x") && input.kind == Kind::DEPTH) {
         (binding.Direct() ? roles.depth : roles.hint_depth) = index;
+        const auto& camera = program->Get(CAMERA);
+        if (projection && binding.Direct() && camera.Direct() && camera.method == "shader.cbv"
+            && camera.value == "inverse-vp-origin" && camera.count == 3) {
+          *projection = program;
+        }
       } else if (binding.Direct() && value == "srv.x.linear" && LinearViewDepthFormat(input.format)) {
         input.depth_encoding = DepthEncoding::LINEAR_X;
         roles.depth = index;

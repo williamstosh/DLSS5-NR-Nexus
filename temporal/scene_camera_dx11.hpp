@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Michael Robles. See third_party/mfg-unlocker/LICENSE.
 // Projection and jitter conventions adapted from dlss-addons and styx2-upscaler.
 // Copyright (c) 2026 Gabarsolon and MasterBerkay. See THIRD_PARTY_NOTICES.md.
+// Column-vector reprojection adapted from grb-dlss (Copyright (c) 2026 Umair Bin Mohammad, MIT).
 #pragma once
 
 #include <DirectXMath.h>
@@ -41,7 +42,7 @@ struct SceneCameraEvidence {
   // scene nor the jitter convention of the game's vectors follows from this.
   bool camera_pair = false;
   std::array<float, 11> clip_to_previous{};
-  // Row-major, column vectors and raw device depth. Includes z for visibility.
+  // Row-major, column vectors and raw device depth. Empty for XYW-only inputs.
   std::array<double, 16> clip_to_previous_full{};
   // Adjacent history images survive a missing CB mirror. They do not
   // establish a camera, a raster phase or a velocity convention.
@@ -78,6 +79,33 @@ struct ProgramCamera {
       if (!std::isfinite(values[i])) return false;
       (*output)[transpose ? 4 * (i % 4) + i / 4 : i] = values[i];
     }
+    return true;
+  }
+
+  // Watch Dogs recovers a view ray from UV and divides by d - A. Keep
+  // that division homogeneous so the usual XYW solver can consume it.
+  static bool ViewRay(const PassConstants& data, const database::program::Binding& binding,
+                      Matrix* transform) noexcept {
+    namespace policy = ::scene_feed::live_policy;
+    std::array<float, 8> view_xy, previous_xy;
+    std::array<float, 4> view_z, previous_w;
+    std::array<float, 6> parameters;
+    if (!data.Read(binding, 1, &view_xy) || !data.Read(binding, 2, &previous_xy)
+        || !data.ReadAt(binding.slot, binding.words[1] + 32, &view_z)
+        || !data.ReadAt(binding.slot, binding.words[2] + 48, &previous_w)
+        || !data.ReadAt(binding.words[3], binding.words[4], &parameters)) return false;
+    const auto [x, y, u, v, a, b] = parameters;
+    if (!b || !std::isfinite(b)) return false;
+    const Matrix ray{.5 * x, 0, 0, .5 * x + u, 0, -.5 * y, 0, .5 * y + v,
+                     0, 0, 0, -1, 0, 0, 1. / b, -double(a) / b};
+    Matrix world{}, previous{}, inverse;
+    std::ranges::copy(view_xy, world.begin());
+    std::ranges::copy(view_z, world.begin() + 8);
+    world[15] = 1.;
+    std::ranges::copy(previous_xy, previous.begin());
+    std::ranges::copy(previous_w, previous.begin() + 12);
+    policy::Multiply4(world.data(), ray.data(), inverse.data());
+    policy::Multiply4(previous.data(), inverse.data(), transform->data());
     return true;
   }
 
@@ -155,6 +183,29 @@ struct ProgramCamera {
     Matrix current, previous, inverse, transform;
     if (value == "clip-to-prev" && binding.count == 2) {
       if (!MatrixAt(data, binding, 1, true, &transform)) return false;
+    } else if (value == "view-ray-prev-xyw" && binding.count == 5) {
+      if (!ViewRay(data, binding, &transform)) return false;
+    } else if (value == "vp-prev-column-jittered" && binding.count == 5) {
+      // Both GRB view-projections carry their own jitter. Rebase each
+      // view onto the current stable projection, using adjacent frames.
+      Matrix lens, inverse_lens;
+      std::array<float, 3> eye;
+      if (!data.Read(binding, 4, &eye) || eye == std::array<float, 3>{}
+          || !std::ranges::all_of(eye, [](float x) { return std::isfinite(x); })
+          || !MatrixAt(data, binding, 3, false, &lens) || !policy::Invert4(lens.data(), inverse_lens.data())
+          || !MatrixAt(data, binding, 1, false, &current)) return false;
+      lens[2] = lens[6] = 0.;
+      const auto stable = [&](const Matrix& from, const Matrix& vp) {
+        Matrix correction, result;
+        policy::Multiply4(lens.data(), from.data(), correction.data());
+        policy::Multiply4(correction.data(), vp.data(), result.data());
+        return result;
+      };
+      if (!policy::Invert4(stable(inverse_lens, current).data(), inverse.data())) return false;
+      projection = inverse_lens;
+      if (!prior || !evidence->image_history) return true;
+      if (!MatrixAt(data, binding, 2, false, &previous)) return false;
+      policy::Multiply4(stable(*prior, previous).data(), inverse.data(), transform.data());
     } else if ((value == "inverse-vp" || value == "vp") && binding.count == 2) {
       if (!MatrixAt(data, binding, 1, value == "vp", &current)) return false;
       if (value == "inverse-vp") {
@@ -209,8 +260,10 @@ struct ProgramCamera {
       rows[4 * (i % 4) + i / 4] = static_cast<float>(transform[i] / transform[15]);
     }
     if (!policy::UnrealCamera(rows.data(), evidence->clip_to_previous.data())) return false;
-    for (uint32_t i = 0; i < rows.size(); ++i) {
-      evidence->clip_to_previous_full[i] = transform[i] / transform[15];
+    if (value != "view-ray-prev-xyw") {
+      for (uint32_t i = 0; i < rows.size(); ++i) {
+        evidence->clip_to_previous_full[i] = transform[i] / transform[15];
+      }
     }
     evidence->camera_pair = true;
     return true;

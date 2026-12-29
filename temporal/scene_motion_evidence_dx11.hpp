@@ -4,6 +4,7 @@
 #include <d3d11.h>
 
 #include <algorithm>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -12,6 +13,7 @@
 #include <optional>
 #include <type_traits>
 
+#include "../bridge/scene_camera.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 #include "scene_inputs_dx11.hpp"
 #include "scene_program.hpp"
@@ -39,7 +41,7 @@ struct PassConstants {
   const Resources& resources;
   Range globals, view;
   std::array<uint32_t, 2> addressed_bytes{};
-  uint32_t packed_bytes = 0;
+  uint32_t packed_bytes = 0, camera_bytes = 0;
 
   PassConstants(const Pass& pass, const Resources& data) noexcept : resources(data) {
     if (pass.compute != data.constants_compute || !pass.shader.reflected) return;
@@ -63,32 +65,60 @@ struct PassConstants {
                        available(1, pass.shader.view_registers, data.view_size, sizeof(data.view), view)};
     if (data.phase_size <= data.phase_bytes.size() && data.phase_slot < pass.shader.buffers.size()
         && pass.shader.buffers[data.phase_slot]) packed_bytes = data.phase_size;
+    if (data.camera_size <= data.camera_bytes.size() && data.camera_slot < pass.shader.buffers.size()
+        && pass.shader.buffers[data.camera_slot]) camera_bytes = data.camera_size;
   }
 
   template <typename T>
   bool Read(const database::program::Binding& binding, uint32_t word, T* result) const noexcept {
-    static_assert(std::is_trivially_copyable_v<T>);
     if (!binding.Direct() || binding.method != "shader.cbv" || binding.count > 5 || word >= binding.count) return false;
-    const uint32_t offset = binding.words[word];
+    return ReadAt(binding.slot, binding.words[word], result);
+  }
+
+  template <typename T>
+  bool ReadAt(uint32_t slot, uint32_t offset, T* result) const noexcept {
+    static_assert(std::is_trivially_copyable_v<T>);
     if (offset % 4) return false;
-    if (binding.slot < 2 && offset <= addressed_bytes[binding.slot]
-        && sizeof(T) <= addressed_bytes[binding.slot] - offset) {
-      const auto* data = (binding.slot ? resources.view.data() : resources.globals.data());
+    if (slot < 2 && offset <= addressed_bytes[slot] && sizeof(T) <= addressed_bytes[slot] - offset) {
+      const auto* data = (slot ? resources.view.data() : resources.globals.data());
       std::memcpy(result, data + offset, sizeof(T));
       return true;
     }
-    if (!packed_bytes || binding.slot != resources.phase_slot) return false;
+    const bool camera = slot == resources.camera_slot;
+    const auto size = camera ? camera_bytes : packed_bytes;
+    if (!size || (!camera && slot != resources.phase_slot)) return false;
+    const auto* data = camera ? resources.camera_bytes.data() : resources.phase_bytes.data();
     uint32_t at = 0;
-    for (const auto& [source, bytes] : resources.phase_spans) {
-      if (!bytes || bytes > packed_bytes - at) return false;
+    for (const auto& [source, bytes] : camera ? resources.camera_spans : resources.phase_spans) {
+      if (!bytes || bytes > size - at) return false;
       if (source == offset && sizeof(T) <= bytes) {
-        std::memcpy(result, resources.phase_bytes.data() + at, sizeof(T));
+        std::memcpy(result, data + at, sizeof(T));
         return true;
       }
       at += bytes;
-      if (at == packed_bytes) break;
+      if (at == size) break;
     }
     return false;
+  }
+
+  // The Evil Within's inverse VP reconstructs camera-relative positions.
+  // Carry an absolute projection so the depth owner can pair the actual
+  // source frames, even when intervening images were skipped.
+  bridge::SceneProjection RelativeProjection(const database::program::Binding& binding) const noexcept {
+    std::array<float, 16> relative;
+    std::array<float, 3> origin;
+    if (binding.value != "inverse-vp-origin" || binding.count != 3
+        || !Read(binding, 1, &relative) || !Read(binding, 2, &origin)) return {};
+    std::array<double, 16> inverse;
+    std::ranges::copy(relative, inverse.begin());
+    bridge::SceneProjection pose;
+    auto& m = pose.world_to_clip;
+    if (!::scene_feed::live_policy::Invert4(inverse.data(), m.data())) return {};
+    for (uint32_t i = 0; i < m.size(); i += 4) {
+      m[i + 3] -= m[i] * origin[0] + m[i + 1] * origin[1] + m[i + 2] * origin[2];
+      if (!std::isfinite(m[i + 3])) return {};
+    }
+    return pose;
   }
 
   void ApplyDimensions(const database::program::Binding& dimensions, Pass* pass) const noexcept {

@@ -41,13 +41,12 @@ inline void VisitConstantFields(const database::program::Bindings& program, F vi
   for (const auto field : {JITTER, DIMENSIONS, RESET, CAMERA}) {
     const auto& binding = program.Get(field);
     if (!binding.Direct() || binding.method != "shader.cbv" || binding.count < 2 || binding.count > 5) continue;
-    const auto add = [&](uint32_t index, uint32_t bytes) {
-      const auto offset = binding.words[index];
+    const auto add_at = [&](uint32_t slot, uint32_t offset, uint32_t bytes) {
       if (offset % 4 || offset > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u - bytes) return;
-      const auto capacity = (binding.slot == 0 ? sizeof(Resources::globals)
-                            : binding.slot == 1 ? sizeof(Resources::view) : 0u);
-      visit(binding.slot, offset, bytes, offset + bytes > capacity);
+      const auto capacity = (slot == 0 ? sizeof(Resources::globals) : slot == 1 ? sizeof(Resources::view) : 0u);
+      visit(slot, offset, bytes, offset + bytes > capacity);
     };
+    const auto add = [&](uint32_t index, uint32_t bytes) { add_at(binding.slot, binding.words[index], bytes); };
     const auto& value = binding.value;
     if (field == DIMENSIONS || field == RESET) {
       add(1, field == DIMENSIONS ? 8u : 4u);
@@ -55,6 +54,20 @@ inline void VisitConstantFields(const database::program::Bindings& program, F vi
       for (uint32_t i = 1; i < binding.count; ++i) {
         add(i, binding.count == 2 ? 8u : 4u);
       }
+    } else if (binding.count == 5 && value == "view-ray-prev-xyw") {
+      // The last view row falls outside the b0 mirror. Skip previous Z.
+      if (binding.words[1] > 65536 - 48 || binding.words[2] > 65536 - 64) continue;
+      add(1, 32);
+      add_at(binding.slot, binding.words[1] + 32, 16);
+      add(2, 32);
+      add_at(binding.slot, binding.words[2] + 48, 16);
+      add_at(binding.words[3], binding.words[4], 24);
+    } else if (binding.count == 5 && value == "vp-prev-column-jittered") {
+      for (uint32_t i = 1; i <= 3; ++i) add(i, 64);
+      add(4, 12);
+    } else if (binding.count == 3 && value == "inverse-vp-origin") {
+      add(1, 64);
+      add(2, 12);
     } else if ((binding.count == 2 && (value == "clip-to-prev" || value == "vp" || value == "inverse-vp"))
                || (binding.count == 3 && (value == "vp-prev" || value.starts_with("inverse-vp")))
                || (binding.count == 5 && value == "clip-world-prev")) {
@@ -88,7 +101,7 @@ struct MappedConstants {
     written = false;
     if (!program || !resource || !range.size) return;
     VisitConstantFields(*program, [&](uint32_t source, uint32_t offset, uint32_t bytes, bool compact) {
-      if (source != slot || compact != Packed || offset + bytes > range.size) return;
+      if (source != slot || compact != Packed || offset + bytes > range.size || count == spans.size()) return;
       if (Packed && packed_bytes + bytes > Bytes) return;
       for (uint32_t i = 0; i < count; ++i) {
         if (spans[i].offset == offset && spans[i].bytes >= bytes) return;
@@ -278,6 +291,7 @@ struct Constants {
   ConstantSlot<sizeof(Resources::globals)> globals;
   ConstantSlot<sizeof(Resources::view)> view;
   ConstantSlot<sizeof(Resources::phase_bytes), true> phase;
+  ConstantSlot<sizeof(Resources::camera_bytes), true> camera;
 #if defined(NR_NEXUS_DEV_CONTROL)
   ConstantTrace trace;
 #endif
@@ -298,6 +312,7 @@ struct Constants {
       globals.range = {};
       view.range = {};
       phase.range = {};
+      camera.range = {};
       program.reset();
     }
     ClearUploads();
@@ -312,6 +327,7 @@ struct Constants {
     clear(globals);
     clear(view);
     clear(phase);
+    clear(camera);
     mapping.store(false, std::memory_order_release);
   }
 
@@ -328,6 +344,7 @@ struct Constants {
     globals.Observe(resource, bytes, offset, length, data);
     view.Observe(resource, bytes, offset, length, data);
     if (phase.range.size) phase.Observe(resource, bytes, offset, length, data);
+    if (camera.range.size) camera.Observe(resource, bytes, offset, length, data);
   }
 
   void Invalidate(uint64_t resource, ConstantSource source = ConstantSource::UNKNOWN,
@@ -347,6 +364,7 @@ struct Constants {
     globals.Invalidate(resource, destroyed);
     view.Invalidate(resource, destroyed);
     if (phase.range.size) phase.Invalidate(resource, destroyed);
+    if (camera.range.size) camera.Invalidate(resource, destroyed);
     if (!program || !upload) return;
     const auto remember = [&](auto& target) {
       if (target.count && resource == target.resource && length >= target.range.bytes) {
@@ -357,6 +375,7 @@ struct Constants {
     remember(globals.mapped);
     remember(view.mapped);
     remember(phase.mapped);
+    remember(camera.mapped);
   }
 
   void Unmap(uint64_t resource) noexcept {
@@ -375,7 +394,9 @@ struct Constants {
     complete(globals.mapped);
     complete(view.mapped);
     complete(phase.mapped);
-    mapping.store(globals.mapped.mapping || view.mapped.mapping || phase.mapped.mapping, std::memory_order_release);
+    complete(camera.mapped);
+    mapping.store(globals.mapped.mapping || view.mapped.mapping || phase.mapped.mapping || camera.mapped.mapping,
+                  std::memory_order_release);
   }
 
   void Read(ID3D11DeviceContext* context, Resources* resources, bool compute = true, Pass* pass = nullptr,
@@ -389,6 +410,8 @@ struct Constants {
       resources->globals_valid_bytes = resources->view_valid_bytes = 0;
       resources->phase_size = 0;
       resources->phase_slot = UINT32_MAX;
+      resources->camera_size = 0;
+      resources->camera_slot = UINT32_MAX;
       resources->constant_program.reset();
       resources->mapped_constants = 0;
       resources->view_bound = false;
@@ -405,20 +428,25 @@ struct Constants {
     }
     // Keep the ordinary mirrors at their original sizes. A tail of b0
     // or b1 reuses the existing binding and needs no additional query.
-    uint32_t extra_slot = UINT32_MAX;
+    uint32_t extra_slot = UINT32_MAX, camera_slot = UINT32_MAX;
     if (bindings) {
+      const auto& pose = bindings->Get(database::Field::CAMERA);
       VisitConstantFields(*bindings, [&](uint32_t slot, uint32_t, uint32_t, bool compact) {
-        if (compact && extra_slot == UINT32_MAX && slot < pass->shader.buffers.size() && pass->shader.buffers[slot]) {
+        if (!compact || slot >= pass->shader.buffers.size() || !pass->shader.buffers[slot]) return;
+        if (slot >= 2 && pose.Direct() && pose.slot == slot && pose.method == "shader.cbv") {
+          camera_slot = slot;
+        } else if (extra_slot == UINT32_MAX) {
           extra_slot = slot;
         }
       });
     }
-    const bool extra = extra_slot != UINT32_MAX;
-    std::array<ComPtr<ID3D11Buffer>, 3> buffers;
-    std::array<ConstantRange, 3> ranges{};
-    std::array<uint64_t, 3> identity{};
-    for (UINT slot = 0; slot < (extra && extra_slot >= 2 ? 3u : 2u); ++slot) {
-      const UINT binding = (slot == 2 ? extra_slot : slot);
+    std::array<ComPtr<ID3D11Buffer>, 4> buffers;
+    std::array<ConstantRange, 4> ranges{};
+    std::array<uint64_t, 4> identity{};
+    const std::array<UINT, 4> slots{0, 1, extra_slot, camera_slot};
+    for (UINT slot = 0; slot < slots.size(); ++slot) {
+      const UINT binding = slots[slot];
+      if (binding == UINT32_MAX || (slot >= 2 && binding < 2)) continue;
       UINT first = 0, count = 0;
       if (compute) {
         ranged->CSGetConstantBuffers1(binding, 1, &buffers[slot], &first, &count);
@@ -433,7 +461,8 @@ struct Constants {
       ranges[slot] = {.bytes = desc.ByteWidth, .offset = first * 16,
                       .size = std::min(desc.ByteWidth - first * 16, count * 16), .compute = compute};
     }
-    if (extra) {
+    if (camera_slot != UINT32_MAX) resources->camera_slot = camera_slot;
+    if (extra_slot != UINT32_MAX) {
       resources->phase_slot = extra_slot;
       if (extra_slot < 2) {
         identity[2] = identity[extra_slot];
@@ -459,9 +488,22 @@ struct Constants {
       program = bindings;
       globals.mapped.Bind(program.get(), 0, identity[0], ranges[0], changed);
       view.mapped.Bind(program.get(), 1, identity[1], ranges[1], changed);
-      if (changed) phase.count = phase.next = 0;
-      phase.mapped.Bind(program.get(), extra_slot, identity[2], ranges[2], changed);
-      const bool packed = phase.Read(identity[2], ranges[2], resources ? &resources->phase_bytes : nullptr);
+      const auto read_packed = [&](auto& slot, uint32_t i, auto* bytes, auto* spans, uint32_t* size) {
+        if (changed) slot.count = slot.next = 0;
+        slot.mapped.Bind(program.get(), slots[i], identity[i], ranges[i], changed);
+        const bool packed = slot.Read(identity[i], ranges[i], bytes);
+        if (!bytes || !(slot.mapped.written || packed)) return;
+        if (slot.mapped.written) {
+          std::memcpy(bytes->data(), slot.mapped.snapshot.data(), slot.mapped.packed_bytes);
+          resources->mapped_constants |= 1u << i;
+        }
+        std::copy_n(slot.mapped.spans.begin(), slot.mapped.count, spans->begin());
+        *size = slot.mapped.packed_bytes;
+      };
+      read_packed(phase, 2, resources ? &resources->phase_bytes : nullptr,
+                  resources ? &resources->phase_spans : nullptr, resources ? &resources->phase_size : nullptr);
+      read_packed(camera, 3, resources ? &resources->camera_bytes : nullptr,
+                  resources ? &resources->camera_spans : nullptr, resources ? &resources->camera_size : nullptr);
       if (resources) {
         resources->constant_program = bindings;
         if (globals.mapped.written) {
@@ -472,17 +514,9 @@ struct Constants {
           view.mapped.Copy(view.mapped.snapshot.data(), resources->view.data());
           resources->mapped_constants |= 2;
         }
-        if (phase.mapped.written) {
-          std::memcpy(resources->phase_bytes.data(), phase.mapped.snapshot.data(), phase.mapped.packed_bytes);
-          resources->mapped_constants |= 4;
-        }
-        if (phase.mapped.written || packed) {
-          std::copy_n(phase.mapped.spans.begin(), phase.mapped.count, resources->phase_spans.begin());
-          resources->phase_size = phase.mapped.packed_bytes;
-        }
       }
     }
-    if (device && (globals.range.bytes || view.range.bytes || phase.range.bytes)) {
+    if (device && (globals.range.bytes || view.range.bytes || phase.range.bytes || camera.range.bytes)) {
       active_device.store(reinterpret_cast<uintptr_t>(device.Get()), std::memory_order_release);
     }
     if (resources != nullptr) {

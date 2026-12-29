@@ -161,7 +161,7 @@ class DepthSource {
   uint64_t expected_ = 0, selected_ = 0;
   ComPtr<ID3D11Texture2D> source_;
   Surface surface_;
-  bridge::SceneProjection sampled_camera_;
+  std::optional<bridge::SceneProjection> sampled_camera_;
   depth_policy::SceneRegion region_;
   std::optional<bool> direction_;
   bool invalid_ = false, copied_ = false, current_copy_ = false;
@@ -171,7 +171,8 @@ class DepthSource {
   bool CopyDepth(ID3D11DeviceContext* context, bool pre_clear = false, ID3D11Texture2D* shared = nullptr) noexcept {
     if (!source_ || invalid_) return false;
     const bool packed = surface_.depth_encoding != DepthEncoding::DEVICE;
-    const auto coefficients = (packed ? DepthFromW(sampled_camera_, surface_.depth_encoding) : std::array<float, 2>{});
+    const auto coefficients = (packed && sampled_camera_ ? DepthFromW(*sampled_camera_, surface_.depth_encoding)
+                                                        : std::array<float, 2>{});
     if (packed && !coefficients[1]) return false;
     const auto copy = DepthCopyDesc(source_.Get(), surface_);
     if (copy.Format == DXGI_FORMAT_UNKNOWN) return false;
@@ -208,7 +209,7 @@ class DepthSource {
     image.depth_from_w = coefficients;
     if (packed) {
       image.reversed = coefficients[1] > 0.f;
-      image.camera = sampled_camera_;
+      image.camera = *sampled_camera_;
       image.sample = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
       image.camera_evidence = {.armed = true, .selected = true};
@@ -229,6 +230,7 @@ class DepthSource {
     image.camera_evidence.armed = !!vertex;
     image.camera_evidence.selected = static_cast<bool>(image.camera);
 #endif
+    if (!image.camera && sampled_camera_) image.camera = *sampled_camera_;
     if (vertex) {
       image.sample = vertex->looks.Finish(vertex->Bindings(), region_.width, region_.height,
                                           static_cast<bool>(image.camera), pre_clear);
@@ -380,13 +382,24 @@ class DepthSource {
     Draw(depth, draws, direction, true, region);
   }
 
+  // The current SRV can already be tracked as a DSV. Preserve any camera
+  // from its geometry writer and never attach this pose to an older copy.
+  void SampledCamera(const bridge::SceneProjection& pose) noexcept {
+    if (invalid_ || !source_ || surface_.depth_encoding != DepthEncoding::DEVICE) return;
+    sampled_camera_ = pose;
+    if (current_copy_ && !image.camera) image.camera = pose;
+  }
+
   void Draw(const Surface& depth, uint32_t draws, std::optional<bool> direction, bool consistent,
             depth_policy::SceneRegion region) noexcept {
     if (depth.id != selected_ || !source_) return;
     if (!consistent || (direction_ && direction && direction_ != direction)) invalid_ = true;
     if (direction) direction_ = direction;
     region_ = region;
-    if (draws) current_copy_ = false;
+    if (draws) {
+      current_copy_ = false;
+      if (surface_.depth_encoding == DepthEncoding::DEVICE) sampled_camera_.reset();
+    }
     segments_.Draw(draws);
   }
 
@@ -430,6 +443,7 @@ class DepthSource {
     if (current_copy_ && vertex) vertex->looks.Preserve(image.sample);
     if (segments_.EndSegment()) copied_ = current_copy_ || (context && CopyDepth(context, true, shared));
     current_copy_ = false;
+    if (surface_.depth_encoding == DepthEncoding::DEVICE) sampled_camera_.reset();
     direction_ = clear ? scene_depth::FromClear(*clear, direction_) : std::nullopt;
     invalid_ = !clear && !discard;
     if (vertex) vertex->draws = {};
@@ -471,13 +485,13 @@ class DepthSource {
     const bool same = capture ? available.texture == source_.Get() && !surface_.subresource
                               : copied_ && available.texture == image.copy.Get();
     const bool reuse = available.texture && (!direct || (same && !region.part));
-    if (same && available.texture && !region.part && vertex) {
+    if (same && available.texture && !region.part && (vertex || sampled_camera_ || (!capture && image.camera))) {
       if (available.camera && !*available.camera) {
         if (capture && !current_copy_) CaptureCamera(false);
         *available.camera = image.camera;
         if (available.sample && !available.sample->values) *available.sample = image.sample;
       }
-      if (available.relearn_camera) vertex->looks.Relearn();
+      if (available.relearn_camera && vertex) vertex->looks.Relearn();
     }
     if (capture) copied_ = !reuse && selected_ && selected_ == depth && (current_copy_ || CopyDepth(context));
     segments_.EndFrame();

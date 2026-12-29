@@ -956,24 +956,90 @@ void CheckProgramCamera() {
   {
     Fixture f(false);
     db::program::Bindings program;
+    program.Get(CAMERA) = binding("view-ray-prev-xyw", {0, 432, 480, 1, 0});
+    use(&f, program);
+    f.pass.shader.globals_registers = 34;
+    f.resources.globals_bytes = 1024;
+    f.resources.globals_size = 544;
+    f.resources.globals_valid_bytes = sizeof(f.resources.globals);
+    f.resources.phase_slot = 0;
+    f.resources.phase_spans = {{{464, 16}, {480, 32}, {528, 16}}};
+    f.resources.phase_size = 64;
+    for (uint32_t i = 0; i < 3; ++i) {
+      f.Frame(i);
+      put(f.resources.globals, 432, std::array{1.f, 0.f, 0.f, 1.f, 0.f, 1.f, 0.f, -2.f});
+      put(f.resources.phase_bytes, 0, std::array{0.f, 0.f, 1.f, 0.f});
+      put(f.resources.phase_bytes, 16, std::array{1.f, 0.f, 0.f, -.75f, 0.f, 1.f, 0.f, 1.5f});
+      put(f.resources.phase_bytes, 48, std::array{0.f, 0.f, -1.f, 0.f});
+      put(f.resources.view, 0, std::array{2.f, -2.f, -1.f, 1.f, .25f, i == 2 ? 0.f : .5f});
+      const auto result = f.history.Observe(f.pass, f.resources);
+      Check(result.camera_pair == (i == 1), "view ray requires a valid depth equation and adjacent images");
+      if (i == 1) {
+        const auto& coefficients = result.clip_to_previous;
+        Check(close(coefficients[0], 1) && close(coefficients[5], 1) && close(coefficients[2], .5f)
+                  && close(coefficients[3], -.125f) && close(coefficients[6], -1) && close(coefficients[7], .25f)
+                  && result.clip_to_previous_full == std::array<double, 16>{},
+              "the view ray uses the previous W row and does not invent a previous Z");
+      }
+    }
+  }
+  {
+    Fixture f(false);
+    f.pass.shader.globals_registers = 6;
+    f.resources.globals_size = f.resources.globals_valid_bytes = 96;
+    const auto camera = binding("inverse-vp-origin", {0, 16, 80});
+    auto relative = IDENTITY;
+    relative[3] = 2;
+    relative[5] = .5f;
+    put(f.resources.globals, 16, relative);
+    put(f.resources.globals, 80, std::array{100.f, 200.f, -10.f});
+    const internal::PassConstants data(f.pass, f.resources);
+    const auto pose = data.RelativeProjection(camera);
+    Check(pose && pose.world_to_clip[3] == -102 && pose.world_to_clip[7] == -400
+              && pose.world_to_clip[11] == 10, "camera-relative inverse and origin produce an absolute projection");
+    put(f.resources.globals, 80, std::numeric_limits<float>::quiet_NaN());
+    Check(!data.RelativeProjection(camera), "a missing origin cannot supply an absolute projection");
+  }
+  {
+    Fixture f(false);
+    db::program::Bindings program;
     program.Get(JITTER) = binding("pixels--", {5, 112});
     program.Get(RESET) = binding("zero-flag", {5, 64});
     program.Get(DIMENSIONS) = binding("float2", {5, 96});
-    f.pass.shader.buffers.set(5);
+    program.Get(CAMERA) = binding("vp-prev-column-jittered", {2, 704, 512, 640, 352});
+    f.pass.shader.buffers.set(5).set(2);
     use(&f, program);
+    f.resources.camera_slot = 2;
+    f.resources.camera_spans = {{{704, 64}, {512, 64}, {640, 64}, {352, 12}}};
+    f.resources.camera_size = 204;
     f.resources.phase_slot = 5;
     f.resources.phase_spans = {{{112, 8}, {96, 8}, {64, 4}}};
     f.resources.phase_size = 20;
-    for (uint32_t i = 0; i < 3; ++i) {
+    auto previous = IDENTITY;
+    for (uint32_t i = 0; i < 6; ++i) {
       f.Frame(i);
+      auto lens = IDENTITY;
+      lens[2] = (i % 2 ? .0125f : -.0625f);
+      lens[6] = -lens[2];
+      auto vp = lens;
+      vp[3] = float(i) * .125f;
+      put(f.resources.camera_bytes, 0, vp);
+      put(f.resources.camera_bytes, 64, previous);
+      put(f.resources.camera_bytes, 128, lens);
+      put(f.resources.camera_bytes, 192, std::array{0.f, 0.f, i == 3 ? 0.f : 1.f});
+      previous = vp;
       put(f.resources.phase_bytes, 16, uint32_t(i != 2));
       put(f.resources.phase_bytes, 8, std::array{320.f, 180.f});
       put(f.resources.phase_bytes, 0, std::array{.25f, -.375f});
       internal::PassConstants(f.pass, f.resources).ApplyDimensions(program.Get(DIMENSIONS), &f.pass);
       const auto result = f.history.Observe(f.pass, f.resources);
       Check(result.current_phase_known && result.jitter_x == -.25f && result.jitter_y == .375f
-                && result.image_history == (i == 1) && f.pass.graph.width == 320 && f.pass.graph.height == 180,
+                && result.image_history == (i != 0 && i != 2) && f.pass.graph.width == 320 && f.pass.graph.height == 180,
             "reset, dimensions and pixel phase share one sparse b5 range");
+      Check(result.camera_pair == (i == 1 || i == 5)
+                && (!result.camera_pair || (close(result.clip_to_previous[2], 0) && close(result.clip_to_previous[6], 0)
+                                            && close(result.clip_to_previous[3], -.125f))),
+            "the separate b2 camera removes both projection offsets and skips the menu placeholder");
     }
   }
   {
