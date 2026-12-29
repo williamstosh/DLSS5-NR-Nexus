@@ -64,6 +64,47 @@ def main(exe, sample=None):
     add("community learning", doc, True)
     doc["rules"][0]["fields"][0]["confidence"]["verified_sessions"] = 1
     add("unreviewed community sessions", doc, False)
+
+    # The source binding and the final consumer can share an observation,
+    # but a Carrier SDK result is not a measurement of the Bridge reader.
+    observed = deepcopy(original)
+    observed["games"][0]["routes"] = ["bridge", "carrier"]
+    report = observed["reports"][0]
+    report.update(route="carrier", source="community")
+    report["results"]["sr"]["status"] = "passed"
+    rule = observed["rules"][0]
+    rule["route"] = "bridge"
+    reading = rule["fields"][0]
+    reading.update(field="layers", method="layer.picture", format=28, value="layer.picture", words=[3, 0])
+    reading["confidence"].update(source="community", state="learning", score=0, verified_sessions=0)
+    add("Carrier report with Bridge layer observation", observed, True)
+    doc = deepcopy(observed)
+    doc["reports"][0]["game_build"] = doc["rules"][0]["game_build"] = None
+    add("Carrier and Bridge with no build restriction", doc, True)
+    for case, source, final in (
+            ("reversed roles", {"route": "carrier"}, {"route": "bridge"}),
+            ("native report", {}, {"route": "native"}),
+            ("engine-wide rule", {"game_id": None}, {}),
+            ("different API", {}, {"api": "dx12"}),
+            ("missing API", {}, {"api": None}),
+            ("different build", {}, {"game_build": "2"}),
+            ("missing source build", {"game_build": None}, {}),
+            ("missing report build", {}, {"game_build": None})):
+        doc = deepcopy(observed)
+        doc["rules"][0].update(source)
+        doc["reports"][0].update(final)
+        add("invalid Bridge association: " + case, doc, False)
+    doc = deepcopy(observed)
+    doc["games"].append(dict(doc["games"][0], game_id="other", rule_ids=[]))
+    doc["reports"][0]["game_id"] = "other"
+    add("Carrier and Bridge belong to different known games", doc, False)
+    report["source"] = "nexus"
+    reading["confidence"].update(source="nexus", state="confirmed", score=95, verified_sessions=1)
+    add("Carrier success alone cannot confirm a Bridge reading", observed, False)
+    observed["reports"].append(dict(report, report_id="source-proof", route="bridge"))
+    reading["confidence"]["evidence_ids"].append("source-proof")
+    add("matching Bridge measurement alongside the Carrier report", observed, True)
+
     doc = deepcopy(original)
     doc["revocations"].append(dict(rule_id="velocity", revision=1, reason="withdrawn"))
     add("withdrawn", doc, False)

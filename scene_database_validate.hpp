@@ -255,9 +255,15 @@ inline bool Validate(const nlohmann::json& document) noexcept {
             continue;
           }
           const auto& report = *found->second;
-          for (const auto* key : {"game_id", "game_build", "api", "route"}) {
+          for (const auto* key : {"game_id", "game_build", "api"}) {
             if (!rule.at(key).is_null() && !report.at(key).is_null() && rule.at(key) != report.at(key)) return false;
           }
+          // A Carrier reports the source layer it received from the Bridge.
+          // Keep its association without treating it as a Bridge measurement.
+          if (!report.at("route").is_null() && report.at("route") != rule.at("route")
+              && !(report.at("route") == "carrier" && rule.at("route") == "bridge"
+                   && report.at("game_id") == rule.at("game_id") && report.at("api") == rule.at("api")
+                   && report.at("game_build") == rule.at("game_build"))) return false;
           independent |= report.at("source") != "community";
           measured |= report.at("source") == "nexus" && report.at("api") == rule.at("api")
               && report.at("route") == rule.at("route")
