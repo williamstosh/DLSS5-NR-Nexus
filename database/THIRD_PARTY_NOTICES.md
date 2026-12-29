@@ -15,8 +15,63 @@ Commercial use requires a separate paid license agreed in writing in advance.
   `upstream-the-bridge-curse-dx11-taa` in `data/rules/` and bundled catalogs.
   Look for `LicenseRef-Luma-NonCommercial` in the rule's sources.
   Its shader identity and history checks come from independent Nexus captures.
+- [Luma game modules and shared SR paths at 78405c46](https://github.com/Filoppi/Luma-Framework/tree/78405c46ec4284362dccd22bf12d4e78287a30c7/Source/Games)
+  are the source of `tools/community_luma.py`, `sources/research/Filoppi--Luma-Framework.json`
+  and the generated readings carrying that license. The adapter extracts render
+  operations and resource roles from active source branches. Credit to Filippo
+  Tarpini and the Luma contributors, including Pumbo, DristoforColumb, Izueh,
+  Ersh, Musa, PetarBadzhakov and williamstosh. Each file retains its own
+  attribution and license. External libraries and game shader implementations
+  are excluded.
+- The [Unreal Engine shader list](https://github.com/Filoppi/Luma-Framework/blob/78405c46ec4284362dccd22bf12d4e78287a30c7/Shaders/Unreal%20Engine/Unreal%20Engine%20EULA.md)
+  identifies six files containing code derived from Unreal Engine, Copyright
+  Epic Games, Inc. The [separate Unreal Engine EULA](https://github.com/Filoppi/Luma-Framework/blob/78405c46ec4284362dccd22bf12d4e78287a30c7/Shaders/Unreal%20Engine/Unreal%20Engine%20EULA.txt)
+  applies to that code. The inventory records file hashes for change detection.
+  No implementation from the six listed shaders is included in the database,
+  its adapters or the generated rules.
+
+## Rendering observations
+
+The [project inventory](sources/community-projects.json) and [revision lock](sources/community-revisions.json)
+identify the repositories behind the research. Each source record identifies the
+files, authors where supplied, revisions, terms, algorithms and observations.
+The runtime projection carries its source file and revision with each rule.
+No license to a game's shader bytecode, an SDK or its binaries is implied.
+
+[Unity Upscaler Bridge](https://github.com/cdozdil/UnityUpscalerBridge),
+[DynamicShaderFrameGen](https://github.com/jatelop8/DynamicShaderFrameGen),
+[Monster Hunter World DLSS](https://github.com/Gargauth/mhworld-dlss) and
+[ReShade Asynchronous Reprojection](https://github.com/xPoiler/Reshade-Asynchronous-Reprojection)
+are GPL sources of technical observations. No GPL source code is imported by the
+adapters. [MHW-FSR](https://github.com/kooten111/MHW-FSR) is a BSD-2-Clause
+reference by odt1. Records with no identifiable license provide context only.
+
+### Components described by the upstream projects
+
+The research records describe rendering behavior. They do not distribute
+the projects' game shaders, SDK headers, helper libraries or release binaries.
+Those components retain their own terms. For the corresponding notices, see
+[AeonSR](https://github.com/BarbatosAWLS/AeonSR/blob/9ae29cc093a11aaa35b92811a6c611aff6e9fd91/THIRD-PARTY-NOTICES.md),
+[Monster Hunter World DLSS](https://github.com/Gargauth/mhworld-dlss/blob/c286e9d3adfb305b24e215fc47023d1a55f0d62c/THIRD-PARTY-NOTICES.md)
+and [FrameWarp](https://github.com/xPoiler/Reshade-Asynchronous-Reprojection/blob/15f6e561535fde8405897c9527fb6047f28db99a/THIRD_PARTY_NOTICES.md).
+
+GreatDanish1026 lists the components of each applicable game project in
+`THIRD_PARTY_NOTICES.txt` at its [locked revision](sources/community-revisions.json).
+These vary by project and version. Examples include
+[ReShade, Dear ImGui, REFramework and upscaling SDKs](https://github.com/GreatDanish1026/DMC5DLSS/blob/239dc9482e53dfc5fef8d3d0567c874567f9254d/THIRD_PARTY_NOTICES.txt),
+[MinHook and Vulkan headers](https://github.com/GreatDanish1026/RDR2FG/blob/9ff251c266d2a037492aef004b602bd1972ceccb/THIRD_PARTY_NOTICES.txt)
+and [separate Streamline and DLSS runtime terms](https://github.com/GreatDanish1026/ResonanceTweaks/blob/682ac80f58173e159647617c6f4c23aaa0d3715f/THIRD_PARTY_NOTICES.txt).
 
 ## MIT sources
+
+The additional MIT references include the GreatDanish1026 game adapters and
+RenoDX fork (GreatDanish, Scott Dinwiddie and the respective RenoDX authors),
+DLSS Addons (Gabarsolon), Styx2 Upscaler (MasterBerkay), Elden Ring DLSS
+(Mason Petrosky), GRB DLSS (Umair Bin Mohammad), Catalyst Clarity and KCD1
+Clarity contributors, Skyrim Upscaler (PureDark and Tim), WotR Upscaler
+(Malla-h, with Playdead's separately credited WotRTaa), Siris (laurensanp),
+AeonSR (Barbatos AWLS) and OpenNR (cLohan). Individual headers and secondary
+components remain subject to their respective terms.
 
 - [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker/tree/e9ac94c53d5785a8c4e6d45859c49cab6e99d3e1/source/native/scene_feed)
   and [RenoDX MFG Unlock](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/tree/069406c58848c7e30b2ed96481260f4c5c33ec2c/src/addons/mfgunlock/scene_feed).
@@ -43,6 +98,16 @@ Copyright (c) 2026 ImDreamt
 Copyright (c) 2026 Scott Dinwiddie
 
 Copyright (c) 2026 GreatDanish
+
+Copyright (c) 2026 Barbatos AWLS
+
+Copyright (c) 2026 Gabarsolon
+
+Copyright (c) 2026 MasterBerkay
+
+Copyright (c) 2026 Mason Petrosky
+
+Copyright (c) 2026 Umair Bin Mohammad
 
 Copyright (c) 2025 Carlos Lopez Jr.
 
