@@ -14,6 +14,11 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kKo[] = {
     {"Submit compatibility report", "호환성 보고서 제출"},
     {"Scene Feed rules", "Scene Feed 규칙"},
+    {"Native path", "네이티브 경로"},
+    {"Layout", "리소스 레이아웃"},
+    {"Version %s takes effect on the next launch.", "다음 실행 시 %s 버전이 적용됩니다."},
+    {"Could not check for rule updates.", "규칙 업데이트를 확인할 수 없습니다."},
+    {"Could not save local rules.", "로컬 규칙을 저장할 수 없습니다."},
     {"Direct read available", "직접 읽기 가능"},
     {"Learning", "학습 중"},
     {"Shared rules", "공유 규칙"},

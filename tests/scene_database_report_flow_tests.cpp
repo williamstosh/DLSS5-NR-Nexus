@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -104,12 +105,26 @@ int main() {
     issue::step = flow::Step::kCompatibility;
     require(!runtime::BeginIssueReport("test"), "legacy flow cannot take over the editor");
     const db::ViewProvider provider{
-        .snapshot = [] { return db::View{.game_id = "test-game"}; },
+        .snapshot = [] { return db::View{}; },
         .export_rules = [] { return Json::array(); },
-        .directory = [] { return std::filesystem::current_path() / "reports"; }};
+        .directory = [] { return std::filesystem::current_path() / "reports"; },
+        .share = [] {
+          static const auto snapshot = std::make_shared<const db::View>(db::View{
+              .game_id = "test-game", .route = "carrier",
+              .fields = {{.field = "depth", .method = "surface", .route = "bridge", .layout = "0123456789abcdef"},
+                         {.field = "depth", .method = "surface", .route = "carrier", .layout = "fedcba9876543210"}},
+              .data_version = 12, .pending_version = 13, .save_error = ERROR_WRITE_FAULT, .update_failed = true});
+          return snapshot;
+        }};
     db::view_provider = &provider;
+    const auto view = db::SharedSnapshot();
+    require(view == db::SharedSnapshot() && view->game_id == "test-game", "reuse the immutable view");
+    require(std::string_view(flow::RuleRoute(view->fields[0])) == "Bridge"
+            && std::string_view(flow::RuleRoute(view->fields[1])) == "Carrier", "field routes override the process route");
+    require(std::string_view(flow::RuleRoute({.route = "native"})) == "Native path"
+            && std::string_view(flow::RuleRoute({})) == "Unknown", "missing routes stay unknown");
     auto& editor = flow::editor;
-    editor.report.game_id = db::Snapshot().game_id;
+    editor.report.game_id = view->game_id;
     editor.report.notes = "Synthetic ghp_fixture123";
     const auto run = [&](flow::Action action) {
       flow::Start(action);
@@ -142,6 +157,8 @@ int main() {
     require(opened == 2 && copied == 2 && url.find(L"&body=") == url.npos
             && clipboard == "```json\n" + Json::parse(editor.preview).dump() + "\n```", "explicit manual fallback");
     db::view_provider = nullptr;
+    require(db::SharedSnapshot()->game_id.empty() && view->data_version == 12 && view->pending_version == 13
+            && view->save_error == ERROR_WRITE_FAULT && view->update_failed, "held view survives provider removal");
     run(flow::Action::SAVE);
     require(!editor.saved && editor.notice == flow::EXPORT_FAILED, "missing directory does not claim success");
     std::cout << "Compatibility report flow checks passed: " << checks << '\n';

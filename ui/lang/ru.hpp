@@ -14,6 +14,11 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kRu[] = {
     {"Submit compatibility report", "Отправить отчёт о совместимости"},
     {"Scene Feed rules", "Правила Scene Feed"},
+    {"Native path", "Нативный путь"},
+    {"Layout", "Размещение ресурсов"},
+    {"Version %s takes effect on the next launch.", "Версия %s вступит в силу при следующем запуске."},
+    {"Could not check for rule updates.", "Не удалось проверить обновления правил."},
+    {"Could not save local rules.", "Не удалось сохранить локальные правила."},
     {"Direct read available", "Доступно прямое чтение"},
     {"Learning", "Обучение"},
     {"Shared rules", "Общие правила"},

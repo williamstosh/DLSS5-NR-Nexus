@@ -14,6 +14,11 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kTh[] = {
     {"Submit compatibility report", "ส่งรายงานความเข้ากันได้"},
     {"Scene Feed rules", "กฎของ Scene Feed"},
+    {"Native path", "เส้นทางเนทีฟ"},
+    {"Layout", "รูปแบบการจัดวางทรัพยากร"},
+    {"Version %s takes effect on the next launch.", "เวอร์ชัน %s จะมีผลเมื่อเปิดเกมครั้งถัดไป"},
+    {"Could not check for rule updates.", "ตรวจสอบการอัปเดตกฎไม่ได้"},
+    {"Could not save local rules.", "บันทึกกฎในเครื่องไม่ได้"},
     {"Direct read available", "อ่านข้อมูลโดยตรงได้"},
     {"Learning", "กำลังเรียนรู้"},
     {"Shared rules", "กฎที่แชร์"},

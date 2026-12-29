@@ -14,6 +14,11 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kTr[] = {
     {"Submit compatibility report", "Uyumluluk raporu gönder"},
     {"Scene Feed rules", "Scene Feed kuralları"},
+    {"Native path", "Yerel işlem yolu"},
+    {"Layout", "Kaynak düzeni"},
+    {"Version %s takes effect on the next launch.", "%s sürümü bir sonraki açılışta geçerli olacak."},
+    {"Could not check for rule updates.", "Kural güncellemeleri denetlenemedi."},
+    {"Could not save local rules.", "Yerel kurallar kaydedilemedi."},
     {"Direct read available", "Doğrudan okuma kullanılabilir"},
     {"Learning", "Öğreniliyor"},
     {"Shared rules", "Paylaşılan kurallar"},

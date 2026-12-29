@@ -14,6 +14,11 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kPtBr[] = {
     {"Submit compatibility report", "Enviar relatório de compatibilidade"},
     {"Scene Feed rules", "Regras do Scene Feed"},
+    {"Native path", "Caminho nativo"},
+    {"Layout", "Layout de recursos"},
+    {"Version %s takes effect on the next launch.", "A versão %s será aplicada na próxima inicialização."},
+    {"Could not check for rule updates.", "Não foi possível verificar atualizações das regras."},
+    {"Could not save local rules.", "Não foi possível salvar as regras locais."},
     {"Direct read available", "Leitura direta disponível"},
     {"Learning", "Aprendendo"},
     {"Shared rules", "Regras compartilhadas"},

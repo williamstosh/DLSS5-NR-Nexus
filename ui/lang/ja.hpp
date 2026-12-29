@@ -14,6 +14,11 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kJa[] = {
     {"Submit compatibility report", "互換性レポートを送信"},
     {"Scene Feed rules", "Scene Feed のルール"},
+    {"Native path", "ネイティブ経路"},
+    {"Layout", "リソース配置"},
+    {"Version %s takes effect on the next launch.", "バージョン %s は次回の起動時に適用されます。"},
+    {"Could not check for rule updates.", "ルールの更新を確認できませんでした。"},
+    {"Could not save local rules.", "ローカルルールを保存できませんでした。"},
     {"Direct read available", "直接読み取り可能"},
     {"Learning", "学習中"},
     {"Shared rules", "共有ルール"},

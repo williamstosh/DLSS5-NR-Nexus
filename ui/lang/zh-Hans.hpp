@@ -14,6 +14,11 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kZhHans[] = {
     {"Submit compatibility report", "提交兼容性报告"},
     {"Scene Feed rules", "场景感知规则"},
+    {"Native path", "原生路径"},
+    {"Layout", "资源布局"},
+    {"Version %s takes effect on the next launch.", "下次启动游戏时启用版本 %s。"},
+    {"Could not check for rule updates.", "无法检查规则更新。"},
+    {"Could not save local rules.", "无法保存本地规则。"},
     {"Direct read available", "可直接读取"},
     {"Learning", "学习中"},
     {"Shared rules", "共享规则"},

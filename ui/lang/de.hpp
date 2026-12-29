@@ -14,6 +14,11 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kDe[] = {
     {"Submit compatibility report", "Kompatibilitätsbericht einreichen"},
     {"Scene Feed rules", "Scene Feed-Regeln"},
+    {"Native path", "Nativer Pfad"},
+    {"Layout", "Ressourcenlayout"},
+    {"Version %s takes effect on the next launch.", "Version %s wird beim nächsten Start aktiv."},
+    {"Could not check for rule updates.", "Regelupdates konnten nicht geprüft werden."},
+    {"Could not save local rules.", "Lokale Regeln konnten nicht gespeichert werden."},
     {"Direct read available", "Direktes Auslesen möglich"},
     {"Learning", "Lernt"},
     {"Shared rules", "Gemeinsame Regeln"},

@@ -14,6 +14,11 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kEs[] = {
     {"Submit compatibility report", "Enviar informe de compatibilidad"},
     {"Scene Feed rules", "Reglas de Scene Feed"},
+    {"Native path", "Ruta nativa"},
+    {"Layout", "Distribución de recursos"},
+    {"Version %s takes effect on the next launch.", "La versión %s se aplicará en el próximo inicio."},
+    {"Could not check for rule updates.", "No se pudieron buscar actualizaciones de las reglas."},
+    {"Could not save local rules.", "No se pudieron guardar las reglas locales."},
     {"Direct read available", "Lectura directa disponible"},
     {"Learning", "Aprendiendo"},
     {"Shared rules", "Reglas compartidas"},

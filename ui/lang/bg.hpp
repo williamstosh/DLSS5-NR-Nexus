@@ -14,6 +14,11 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kBg[] = {
     {"Submit compatibility report", "Изпращане на доклад за съвместимост"},
     {"Scene Feed rules", "Правила на Scene Feed"},
+    {"Native path", "Нативен път"},
+    {"Layout", "Подредба на ресурсите"},
+    {"Version %s takes effect on the next launch.", "Версия %s ще влезе в сила при следващото стартиране."},
+    {"Could not check for rule updates.", "Неуспешна проверка за актуализации на правилата."},
+    {"Could not save local rules.", "Локалните правила не бяха запазени."},
     {"Direct read available", "Възможно е директно четене"},
     {"Learning", "Обучение"},
     {"Shared rules", "Споделени правила"},

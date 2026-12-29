@@ -14,6 +14,11 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kIt[] = {
     {"Submit compatibility report", "Invia rapporto di compatibilità"},
     {"Scene Feed rules", "Regole di Scene Feed"},
+    {"Native path", "Percorso nativo"},
+    {"Layout", "Layout delle risorse"},
+    {"Version %s takes effect on the next launch.", "La versione %s sarà attiva dal prossimo avvio."},
+    {"Could not check for rule updates.", "Impossibile verificare gli aggiornamenti delle regole."},
+    {"Could not save local rules.", "Impossibile salvare le regole locali."},
     {"Direct read available", "Lettura diretta disponibile"},
     {"Learning", "Apprendimento in corso"},
     {"Shared rules", "Regole condivise"},

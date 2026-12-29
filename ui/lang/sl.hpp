@@ -14,6 +14,11 @@ namespace renodx::addons::dlss5::ui::lang {
 inline constexpr Translation kSl[] = {
     {"Submit compatibility report", "Pošlji poročilo o združljivosti"},
     {"Scene Feed rules", "Pravila Scene Feed"},
+    {"Native path", "Izvorna pot"},
+    {"Layout", "Razporeditev virov"},
+    {"Version %s takes effect on the next launch.", "Različica %s bo veljala ob naslednjem zagonu."},
+    {"Could not check for rule updates.", "Posodobitev pravil ni bilo mogoče preveriti."},
+    {"Could not save local rules.", "Lokalnih pravil ni bilo mogoče shraniti."},
     {"Direct read available", "Na voljo je neposredno branje"},
     {"Learning", "Učenje"},
     {"Shared rules", "Pravila v skupni rabi"},

@@ -160,27 +160,53 @@ inline void CaptureScene(submission::Report* input, const scene_feed::Snapshot& 
   }
 }
 
+inline const char* RuleRoute(const db::FieldView& field) {
+  if (field.route == "bridge") return "Bridge";
+  if (field.route == "carrier") return "Carrier";
+  return field.route == "native" ? "Native path" : "Unknown";
+}
+
+inline void DrawRules(const db::View& view) {
+  if (view.fields.empty() && !view.data_version && !view.pending_version && !view.save_error && !view.update_failed) return;
+  if (!ui::TreeNode("scene_feed_rules", ui::Tr("Scene Feed rules"))) return;
+  ImGui::TextWrapped(ui::Tr(ui::text::kUpdateCurrentVersion),
+                     view.data_version ? std::to_string(view.data_version).c_str() : ui::Tr("Unknown"));
+  if (view.pending_version) {
+    ImGui::TextWrapped(ui::Tr("Version %s takes effect on the next launch."), std::to_string(view.pending_version).c_str());
+  }
+  if (view.update_failed) {
+    ImGui::TextWrapped("%s", ui::Tr("Could not check for rule updates."));
+  }
+  if (view.save_error) {
+    ImGui::TextWrapped("%s", ui::Tr("Could not save local rules."));
+    ImGui::TextWrapped(ui::Tr(ui::text::kUpdateWindowsError), static_cast<unsigned>(view.save_error));
+  }
+  for (const auto& field : view.fields) {
+    const auto* state = (field.state == "confirmed" ? "Direct read available"
+        : field.state == "learning" ? "Learning" : "Unknown");
+    const auto* source = (field.source == "shared" ? "Shared rules" : field.source == "local" ? "Local rules"
+        : field.source == "combined" ? "Shared and local rules" : "Unknown");
+    const auto* name = (field.field == "motion" ? "Motion" : field.field == "depth" ? "Depth"
+        : field.field == "camera" ? "Camera" : field.field == "dimensions" ? "Dimensions" : field.field.c_str());
+    ImGui::TextWrapped("%s · %s · %s · %s · %s (%.0f)", ui::Tr(name), ui::Tr(RuleRoute(field)),
+                       ui::Tr(state), ui::Tr(source), field.method.c_str(), field.score);
+    if (!field.layout.empty()) {
+      ui::ItemTooltip("%s · %s", ui::Tr("Layout"), field.layout.c_str());
+    }
+  }
+  ImGui::TreePop();
+}
+
 inline void Draw(reshade::api::effect_runtime* runtime, Step step) {
   if (issue_report::worker_active.load()) {
     ImGui::TextWrapped("%s", ui::Tr("Preparing report..."));
     return;
   }
   if (step == Step::kClosed) {
-    const auto view = db::Snapshot();
-    if (scene_feed::Enabled() && !view.fields.empty()) {
-      if (ui::TreeNode("scene_feed_rules", ui::Tr("Scene Feed rules"))) {
-        for (const auto& field : view.fields) {
-          const auto* state = (field.state == "confirmed" ? "Direct read available"
-              : field.state == "learning" ? "Learning" : "Unknown");
-          const auto* source = (field.source == "shared" ? "Shared rules" : field.source == "local" ? "Local rules"
-              : field.source == "combined" ? "Shared and local rules" : "Unknown");
-          const auto* name = (field.field == "motion" ? "Motion" : field.field == "depth" ? "Depth"
-              : field.field == "camera" ? "Camera" : field.field == "dimensions" ? "Dimensions" : field.field.c_str());
-          ImGui::TextWrapped("%s · %s · %s · %s (%.0f)", ui::Tr(name), ui::Tr(state), ui::Tr(source),
-                             field.method.c_str(), field.score);
-        }
-        ImGui::TreePop();
-      }
+    const auto snapshot = db::SharedSnapshot();
+    const auto& view = *snapshot;
+    if (scene_feed::Enabled()) {
+      DrawRules(view);
       if (std::ranges::any_of(view.fields, [](const auto& field) { return field.missing; })) {
         const bool chinese = std::string_view(ui::kLanguages[ui::CurrentLanguage()].code).starts_with("zh");
         const auto output = SceneOutput(runtime);
