@@ -84,6 +84,14 @@ inline Sample FromState(DWORD index, const XINPUT_STATE& state) {
           .lt = trigger(pad.bLeftTrigger), .rt = trigger(pad.bRightTrigger)};
 }
 
+inline bool UsedSample(const Sample& before, const Sample& after) {
+  return before.connected && after.connected && before.index==after.index
+      && ((after.buttons & ~before.buttons)!=0 || std::abs(after.lx-before.lx)>.15f
+          || std::abs(after.ly-before.ly)>.15f || std::abs(after.rx-before.rx)>.15f
+          || std::abs(after.ry-before.ry)>.15f || std::abs(after.lt-before.lt)>.15f
+          || std::abs(after.rt-before.rt)>.15f);
+}
+
 struct Edges {
   uint32_t pressed = 0;
   bool toggle = false;
@@ -119,10 +127,7 @@ struct InputState {
     };
     Edges result{
         .pressed = (same_device ? sample.buttons & ~last.buttons : 0u),
-        .used = same_device && ((sample.buttons & ~last.buttons) != 0
-            || std::abs(sample.lx - last.lx) > .15f || std::abs(sample.ly - last.ly) > .15f
-            || std::abs(sample.rx - last.rx) > .15f || std::abs(sample.ry - last.ry) > .15f
-            || std::abs(sample.lt - last.lt) > .15f || std::abs(sample.rt - last.rt) > .15f)};
+        .used = UsedSample(last,sample)};
     if (!same_device || current != bindings) pending.reset();
     std::optional<size_t> best;
     for (size_t i = 0; i < current.size(); ++i) {
@@ -327,7 +332,7 @@ auto Replacements(std::index_sequence<I...>) {
 }
 inline auto replacements = Replacements(std::make_index_sequence<targets.size()>{});
 
-inline Sample Read(HMODULE addon, HMODULE host, DWORD preferred) {
+inline void PrepareReader(HMODULE addon, HMODULE host) {
   addon_module = addon;
   host_module = host;
   if (!attempted_reader) {
@@ -336,6 +341,10 @@ inline Sample Read(HMODULE addon, HMODULE host, DWORD preferred) {
     if (!reader_module) reader_module = LoadLibraryExW(L"xinput9_1_0.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (reader_module) read_state = reinterpret_cast<StateFn>(GetProcAddress(reader_module, "XInputGetState"));
   }
+}
+
+inline Sample Read(HMODULE addon, HMODULE host, DWORD preferred) {
+  PrepareReader(addon,host);
   if (!read_state) return {};
   for (DWORD offset = 0; offset < XUSER_MAX_COUNT; ++offset) {
     const DWORD slot = (preferred + offset) % XUSER_MAX_COUNT;
@@ -343,6 +352,56 @@ inline Sample Read(HMODULE addon, HMODULE host, DWORD preferred) {
     if (read_state(slot, &state) == ERROR_SUCCESS) return FromState(slot, state);
   }
   return {};
+}
+
+struct ActiveSelection {
+  Sample sample;
+  Sample previous;
+  bool switched_existing = false;
+  bool topology_changed = false;
+};
+struct ActiveDevices {
+  // The established input poll reads connected slots. Discovery of empty slots
+  // is bounded and independent of rendering cadence.
+  std::array<Sample,XUSER_MAX_COUNT> samples{};
+  DWORD selected = XUSER_INDEX_ANY;
+  uint64_t next_discovery = 0;
+  template<typename ReadSlot>
+  ActiveSelection Poll(ReadSlot read, uint64_t now) {
+    const bool discover = now>=next_discovery;
+    const auto old_selected=selected;
+    if(discover) next_discovery=now+500;
+    std::optional<DWORD> latest;
+    bool topology=false;
+    std::array<Sample,XUSER_MAX_COUNT> previous=samples;
+    for(DWORD slot=0;slot<XUSER_MAX_COUNT;++slot) {
+      if(!discover&&!samples[slot].connected) continue;
+      const auto raw=read(slot);
+      InputState tracking{.last=samples[slot]};
+      const auto current=tracking.ChordSample(raw);
+      topology |= current.connected!=samples[slot].connected;
+      if(UsedSample(samples[slot],current)&&(!latest||slot==old_selected)) latest=slot;
+      samples[slot]=current;
+    }
+    if(latest) selected=*latest;
+    else if(selected>=XUSER_MAX_COUNT||!samples[selected].connected) {
+      selected=XUSER_INDEX_ANY;
+      for(DWORD slot=0;slot<XUSER_MAX_COUNT;++slot) if(samples[slot].connected){selected=slot;break;}
+    }
+    if(selected>=XUSER_MAX_COUNT) return {.topology_changed=topology};
+    return {.sample=samples[selected], .previous=previous[selected],
+        .switched_existing=selected!=old_selected&&previous[selected].connected&&latest==selected,
+        .topology_changed=topology};
+  }
+};
+inline ActiveDevices active_devices;
+inline ActiveSelection ReadActive(HMODULE addon,HMODULE host,uint64_t now) {
+  PrepareReader(addon,host);
+  if(!read_state) return {};
+  return active_devices.Poll([](DWORD slot) {
+    XINPUT_STATE raw{};
+    return read_state(slot,&raw)==ERROR_SUCCESS?FromState(slot,raw):Sample{};
+  },now);
 }
 
 inline void Capture(std::optional<DWORD> index, uint64_t now) {
@@ -399,6 +458,7 @@ void Shutdown(bool terminating, OnRemoval on_removal) {
   reader_module = nullptr;
   attempted_reader = false;
   read_state = nullptr;
+  active_devices = {};
   next_refresh = 0;
 }
 

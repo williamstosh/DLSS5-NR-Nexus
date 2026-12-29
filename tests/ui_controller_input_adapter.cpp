@@ -31,6 +31,13 @@ __declspec(dllexport) void FixtureChordPoll(DWORD slot, uint32_t binding, uint32
   result[3] = edges.pressed;
 }
 
+__declspec(dllexport) void FixtureReadActive(uint64_t now,uint32_t* result) {
+  const auto chosen=pad::xinput::ReadActive(pad::xinput::addon_module,pad::xinput::host_module,now);
+  result[0]=chosen.sample.connected?chosen.sample.index+1:0;
+  result[1]=chosen.sample.buttons;
+  result[2]=chosen.switched_existing;
+  result[3]=chosen.previous.buttons;
+}
 __declspec(dllexport) void FixtureSwapConfirmBack(BOOL swap) { pad::swap_confirm_back = swap != FALSE; }
 __declspec(dllexport) void FixtureBindAction(size_t action, uint32_t chord) {
   if (action < pad::feature_chords.size()) pad::feature_chords[action] = chord;

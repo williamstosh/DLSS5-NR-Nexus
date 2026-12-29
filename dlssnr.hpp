@@ -47122,9 +47122,22 @@ inline void OnControllerOverlay(reshade::api::effect_runtime* runtime) {
   const bool foreground = bridge::HotkeyForeground();
   if (!focused && now < pad::state.next_poll && foreground && !pad::state.owns_nav) return;
   pad::state.next_poll = now + (focused ? 0 : 16);
-  const auto sample = foreground ? pad::xinput::Read(addon_module, reshade::internal::get_reshade_module_handle(),
-      pad::state.input.last.index) : pad::Sample{};
-  ApplyControllerSample(runtime, sample, focused, now);
+  const auto selected=foreground?pad::xinput::ReadActive(addon_module,reshade::internal::get_reshade_module_handle(),now)
+      :pad::xinput::ActiveSelection{};
+  if(selected.switched_existing && pad::state.input.last.connected
+      && pad::state.input.last.index!=selected.sample.index) {
+    // The other slot was already measured, so its first deliberate press is
+    // valid. A new device or a return from lost focus still arms on release.
+    pad::state.ObserveHandoff({});
+    pad::state.PublishHandoff();
+    pad::state.input.last=selected.previous;
+    pad::state.input.pending.reset();
+    if(pad::state.binding_capture) {
+      pad::state.capture_released=false;
+      pad::state.captured=0;
+    }
+  }
+  ApplyControllerSample(runtime, selected.sample, focused, now);
   // ReShade draws its own cursor only while its native overlay is open.
   // The legacy public GetIO ABI is a read-only compatibility snapshot, so
   // draw the stand-alone window's missing cursor using its public draw-list.

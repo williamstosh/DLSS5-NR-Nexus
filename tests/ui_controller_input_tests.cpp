@@ -29,6 +29,7 @@ using ChordResetFn = void (*)();
 using ShortcutPollFn = void (*)(DWORD, const uint32_t*, uint32_t*);
 using BindActionFn = void (*)(size_t, uint32_t);
 using SwapConfirmBackFn = void (*)(BOOL);
+using ReadActiveFn=void (*)(uint64_t,uint32_t*);
 using ChordValidFn = BOOL (*)(uint32_t);
 int checks = 0;
 void Check(bool pass, const char* what) {
@@ -76,8 +77,9 @@ int main() {
     auto shortcut_poll = reinterpret_cast<ShortcutPollFn>(GetProcAddress(addon, "FixtureShortcuts"));
     auto bind_action = reinterpret_cast<BindActionFn>(GetProcAddress(addon, "FixtureBindAction"));
     auto swap_confirm_back = reinterpret_cast<SwapConfirmBackFn>(GetProcAddress(addon, "FixtureSwapConfirmBack"));
+    auto read_active=reinterpret_cast<ReadActiveFn>(GetProcAddress(addon,"FixtureReadActive"));
     Check(state && stateex && key && host && init && read && capture && shutdown && capture_at && begin_transaction && abort_transaction && native_nav && handoff
-              && set_pad && set_key && chord_reset && chord_begin && chord_poll && chord_valid && shortcut_poll && bind_action && swap_confirm_back,
+              && set_pad && set_key && chord_reset && chord_begin && chord_poll && chord_valid && shortcut_poll && bind_action && swap_confirm_back && read_active,
           "all production adapter and test caller entry points resolved");
     Check(init(addon, hardware), "mock API substituted only for hardware reader");
     XINPUT_STATE original{}, from_game{}, from_ordinal{}, from_addon{}, from_host{}, other{};
@@ -271,6 +273,21 @@ int main() {
     Check(probe[0] == 0, "rebind while controls remain held does not execute the new action");
     multi(0); multi(shortcuts[0]);
     Check(probe[0] == 1, "fresh press works after rebind");
+    set_pad(0,0,0,0,TRUE);set_pad(1,0,0,0,TRUE);
+    read_active(3000,probe.data());
+    Check(probe[0]==1&&!probe[2],"first connected device is idle baseline rather than a manufactured input edge");
+    set_pad(1,XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_RIGHT_SHOULDER,0,0,TRUE);
+    read_active(3016,probe.data());
+    Check(probe[0]==2&&probe[2]&&probe[3]==0,"operation on another connected pad transfers the actual first edge");
+    read_active(3032,probe.data());
+    Check(probe[0]==2&&!probe[2],"held controls do not repeat or switch the active device");
+    set_pad(0,XINPUT_GAMEPAD_X,0,0,TRUE);
+    read_active(3048,probe.data());
+    Check(probe[0]==1&&probe[2],"new operation on first pad selects its real input");
+    set_pad(0,0,0,0,FALSE);
+    read_active(3064,probe.data());
+    Check(probe[0]==2&&!probe[2],"disconnect selects a remaining controller without manufacturing a chord");
+    set_pad(1,XINPUT_GAMEPAD_B,180,0,TRUE);
     // Only held chord inputs are filtered after close; other trigger/axis and
     // controller remain available to the real game call paths.
     set_pad(0,XINPUT_GAMEPAD_A,180,200,TRUE);
