@@ -5111,6 +5111,41 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
         entry->second.temporal_fg_status_ns = now;
       }
     }
+    const auto& vfg_source = entry->second.temporal_vfg_source;
+    const auto input_source = fg::input::route.ForFrontend(frontend);
+    const bool frayxel_application = actual.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG
+        && actual.dlss && actual.dlss->model == ui::independent_fg_panel::kDlssMfgFrayxelModel
+        && input_source == fg::input::Source::NEXUS;
+    const bool same_source = (vfg != nullptr || frayxel_application
+        ? vfg_source.source_epoch != 0 && receipt.source_epoch == vfg_source.source_epoch
+            && receipt.source_sequence == vfg_source.source_sequence && receipt.color_version == vfg_source.application_attempt
+        : receipt.source_epoch == entry->second.temporal_epoch
+            && receipt.source_sequence == entry->second.temporal_source.pair.current.source.sequence);
+    auto& native = entry->second.native_input;
+    // The queue may have read the pictures before Present reported a retry
+    // or occlusion. Protect that work independently of display accounting.
+    if (same_source && receipt.first_read_fence && receipt.first_read_value) {
+      const temporal_backend::client::GuideSubmission::ReadPoint read{receipt.first_read_fence, receipt.first_read_value};
+      if (auto* adjusted = entry->second.SrLayers(receipt.source_epoch, receipt.source_sequence)) {
+        adjusted->hudless.MarkRead(read);
+        adjusted->edited_hudless.MarkRead(read);
+        adjusted->ui.MarkRead(read);
+        adjusted->edited_ui.MarkRead(read);
+      }
+      if (native.lease) {
+        native.hudless.MarkRead(read);
+        native.edited_hudless.MarkRead(read);
+        native.edited_ui.MarkRead(read);
+        native.ui.MarkRead(read);
+      }
+      // An OFF transition stops new discovery but cannot cancel an already
+      // scheduled read of this exact frame.
+      if (const auto& layers = entry->second.discovered_layers; layers && layers->images.epoch == receipt.source_epoch
+          && layers->images.sequence == receipt.source_sequence) {
+        layers->images.hudless.MarkRead(read);
+        layers->images.edited_hudless.MarkRead(read);
+      }
+    }
     if (result == DXGI_STATUS_OCCLUDED || result == DXGI_ERROR_WAS_STILL_DRAWING) return;
     using temporal_backend::WindowResult;
     auto status = receipt.result;
@@ -5133,19 +5168,8 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
       cadence.accepted.Observe(cadence.application_presents, submitted_id.value_or(0), now, false);
       return;
     }
-    const auto& vfg_source = entry->second.temporal_vfg_source;
-    const auto input_source = fg::input::route.ForFrontend(frontend);
-    const bool frayxel_application = actual.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG
-        && actual.dlss && actual.dlss->model == ui::independent_fg_panel::kDlssMfgFrayxelModel
-        && input_source == fg::input::Source::NEXUS;
-    const bool same_source = (vfg != nullptr || frayxel_application
-        ? vfg_source.source_epoch != 0 && receipt.source_epoch == vfg_source.source_epoch
-            && receipt.source_sequence == vfg_source.source_sequence && receipt.color_version == vfg_source.application_attempt
-        : receipt.source_epoch == entry->second.temporal_epoch
-            && receipt.source_sequence == entry->second.temporal_source.pair.current.source.sequence);
     actual.first_color_read_submitted = result == S_OK && same_source && receipt.first_color_read_submitted;
     actual.generation_scheduled = result == S_OK && same_source && receipt.generation_scheduled;
-    auto& native = entry->second.native_input;
     actual.consumed_input.reset();
     if (actual.first_color_read_submitted && actual.generation_scheduled) {
       if (input_source == fg::input::Source::NEXUS) {
@@ -5164,28 +5188,6 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
         }
       } else if (native.Matches(entry->second.temporal_frontend, receipt.source_epoch, receipt.source_sequence)) {
         actual.consumed_input = native.lease.source;
-      }
-    }
-    if (same_source && receipt.first_read_fence && receipt.first_read_value) {
-      const temporal_backend::client::GuideSubmission::ReadPoint read{receipt.first_read_fence, receipt.first_read_value};
-      if (auto* adjusted = entry->second.SrLayers(receipt.source_epoch, receipt.source_sequence)) {
-        adjusted->hudless.MarkRead(read);
-        adjusted->edited_hudless.MarkRead(read);
-        adjusted->ui.MarkRead(read);
-        adjusted->edited_ui.MarkRead(read);
-      }
-      if (native.lease) {
-        native.hudless.MarkRead(read);
-        native.edited_hudless.MarkRead(read);
-        native.edited_ui.MarkRead(read);
-        native.ui.MarkRead(read);
-      }
-      // An OFF transition stops new discovery but cannot cancel an already
-      // scheduled read of this exact frame.
-      if (const auto& layers = entry->second.discovered_layers; layers && layers->images.epoch == receipt.source_epoch
-          && layers->images.sequence == receipt.source_sequence) {
-        layers->images.hudless.MarkRead(read);
-        layers->images.edited_hudless.MarkRead(read);
       }
     }
     const auto prepared = std::exchange(entry->second.prepared_fg_motion, {});

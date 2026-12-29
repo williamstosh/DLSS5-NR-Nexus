@@ -420,6 +420,19 @@ inline void CheckDelivery(d3d12_test::Gpu* gpu) {
   frame.final_color = fp16.Get();
   Check(runtime::ResolveStandaloneFsrHudless(application, &frame, &layer) && !layer.transform_color
             && layer.texture == fp16.Get(), "FP16 FSR uses the original image without a conversion");
+  Microsoft::WRL::ComPtr<ID3D12Fence> reader;
+  Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reader))), "layer reader fence");
+  stream.temporal_registered_frontend = frontend;
+  backend::WindowReceiptDx12 receipt{.source_epoch = 5, .source_sequence = 3, .first_read_fence = reader.Get(),
+                                    .first_read_value = 1, .first_color_read_submitted = true};
+  for (HRESULT result : {DXGI_ERROR_WAS_STILL_DRAWING, DXGI_STATUS_OCCLUDED}) {
+    runtime::PublishIndependentWindowFrame(frontend, 1, receipt, result, {}, 0., 0, 0);
+    const auto& read = stream.sr_layers.hudless.snapshot->read;
+    Check(read.fence == reader && read.value == receipt.first_read_value
+              && !stream.temporal_fg_cadence.application_presents,
+          "an enqueued FG read pins the clean layer even when Present cannot display the frame");
+    Check(SUCCEEDED(reader->Signal(receipt.first_read_value++)), "release the submitted layer read");
+  }
   runtime::present_streams.erase(gpu);
   runtime::standalone_xefg_frontend = old;
 }
