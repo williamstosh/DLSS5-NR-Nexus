@@ -144,11 +144,11 @@ inline bool ProfileSlotButton(const char* id, const char* label, ImVec2 size, bo
     size.y = (std::max)(size.y, ImGui::GetFrameHeight() * 1.35f);
   }
   if (selected) {
-    style.Color(ImGuiCol_Button, CurrentTheme().node_selected)
-        .Color(ImGuiCol_ButtonHovered, CurrentTheme().bg_control_active)
+    style.Color(ImGuiCol_Button, CurrentTheme().SelectedSurface())
+        .Color(ImGuiCol_ButtonHovered, CurrentTheme().SelectedSurface())
         .Color(ImGuiCol_ButtonActive, CurrentTheme().node_selected)
         .Color(ImGuiCol_Border, CurrentTheme().accent)
-        .Var(ImGuiStyleVar_FrameBorderSize, 1.f);
+        .Var(ImGuiStyleVar_FrameBorderSize, 1.5f);
   }
   bool pressed;
   {
@@ -518,7 +518,7 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
   const float gap = ImGui::GetStyle().ItemSpacing.x;
   const char* labels[]{Tr(fields.fps_label), Tr("Base"), Tr("PCL")};
   const std::string* readings[]{&fields.fps, &fields.base, &fields.pcl};
-  const float value_size = BaseFontSize() * 1.5f;
+  const float value_size = BaseFontSize() * 1.7f;
   const float columns_width = (width - gap * 2.f) / 3.f;
   float widest_value = 0.f;
   {
@@ -1090,7 +1090,7 @@ inline bool RightLink(const char* label, float right) {
 // shown while `modified`.  Returns true on the frame the link was clicked.
 inline bool SectionCaption(const char* caption, const char* reset_label, bool modified, bool prominent = false) {
   StyleScope caption_font;
-  caption_font.FontSize(prominent ? TitleFontSize() : ModuleFontSize());
+  caption_font.FontSize(prominent ? BaseFontSize() * 1.25f : ModuleFontSize());
   const char* title = Tr(caption);
   reset_label = Tr(reset_label);
   ImGui::Dummy(ImVec2(0.f, tokens::kRowGap * 0.5f));
@@ -1099,9 +1099,6 @@ inline bool SectionCaption(const char* caption, const char* reset_label, bool mo
   const float width = ImGui::GetContentRegionAvail().x - padding * 2.f;
   const float right = at.x + width + padding;
   if (prominent) {
-    ImGui::GetWindowDrawList()->AddRectFilled(at,
-        ImVec2(right + padding, at.y + ImGui::GetFontSize() + padding * 2.f),
-        ToU32(CurrentTheme().bg_card), tokens::kRadiusSmall);
     ImGui::SetCursorScreenPos(ImVec2(at.x + padding, at.y + padding));
   }
   const float mark_width = ImGui::GetFontSize() * .75f;
@@ -1304,9 +1301,9 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
   const auto screen = ImGui::GetCursorScreenPos();
   const float width = ImGui::GetContentRegionAvail().x;
   const float font = ImGui::GetFontSize();
-  const float gap = ImGui::GetStyle().ItemSpacing.x;
-  const float pad = font * .42f;
-  const float icon = font * .85f;
+  const float gap = (std::max)(ImGui::GetStyle().ItemSpacing.x, font * .42f);
+  const float pad = font * .50f;
+  const float icon = font * .9f;
   const float text_x = origin.x + pad + icon + gap;
   const float right = origin.x + width - pad;
   action_width = (std::min)(action_width, (std::max)(1.f, width - pad * 2.f));
@@ -1328,16 +1325,17 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
   const float frame = ImGui::GetFrameHeight();
   const float row_height = pad * 2.f + (stack_action ? content + gap + frame : (std::max)(frame, content));
   const float text_y = origin.y + pad + (stack_action ? 0.f : ((std::max)(frame, content) - content) * .5f);
+  const float label_y = columns ? text_y + (content - label_height) * .5f : text_y;
   auto* draw = ImGui::GetWindowDrawList();
   draw->AddRectFilled(screen, ImVec2(screen.x + width, screen.y + row_height),
-                     ToU32(CurrentTheme().bg_card), CurrentTheme().control_rounding);
+                     ToU32(CurrentTheme().PanelCard()), CurrentTheme().control_rounding);
   draw->AddRect(screen, ImVec2(screen.x + width, screen.y + row_height),
                 ToU32(CurrentTheme().stroke), CurrentTheme().control_rounding);
   DrawMenuGlyph(feature.icon,
-      ImVec2(screen.x + pad, screen.y + text_y - origin.y + (label_height - icon) * .5f),
+      ImVec2(screen.x + pad, screen.y + label_y - origin.y + (label_height - icon) * .5f),
       icon, ToU32(CurrentTheme().text_primary));
 
-  ImGui::SetCursorPos(ImVec2(text_x, text_y));
+  ImGui::SetCursorPos(ImVec2(text_x, label_y));
   ImGui::PushTextWrapPos(text_x + label_width);
   ImGui::TextWrapped("%s", primary.c_str());
   ImGui::PopTextWrapPos();
@@ -1540,7 +1538,7 @@ inline int NavigationTabs(const char* id, const char* const* english, int count,
   const float available = ImGui::CalcItemWidth();
   const float font = ImGui::GetFontSize();
   const ImVec2 padding((std::min)(ImGui::GetStyle().FramePadding.x, font * .25f),
-                       ImGui::GetStyle().FramePadding.y);
+                       (std::max)(ImGui::GetStyle().FramePadding.y, font * .33f));
   const float icon_size = font * .82f;
   const float icon_gap = font * .25f;
   const float leading = icon_size + icon_gap;
@@ -1565,7 +1563,7 @@ inline int NavigationTabs(const char* id, const char* const* english, int count,
   const float width = width_for(columns);
   const float wrap_width = (std::max)(1.f, width - leading - padding.x * 2.f);
   std::array<ImVec2, kMaxTabs> sizes{};
-  float row_height = ImGui::GetFrameHeight();
+  float row_height = (std::max)(ImGui::GetFrameHeight(), font * 1.95f);
   for (int index = 0; index < count; ++index) {
     sizes[index] = ImGui::CalcTextSize(labels[index], nullptr, false, wrap_width);
     row_height = (std::max)(row_height, sizes[index].y + 2.f * padding.y);
@@ -1579,11 +1577,11 @@ inline int NavigationTabs(const char* id, const char* const* english, int count,
     if (index % columns != 0) ImGui::SameLine();
     StyleScope selected;
     if (index == current) {
-      selected.Color(ImGuiCol_Button, CurrentTheme().node_selected)
-          .Color(ImGuiCol_ButtonHovered, CurrentTheme().bg_control_active)
+      selected.Color(ImGuiCol_Button, CurrentTheme().SelectedSurface())
+          .Color(ImGuiCol_ButtonHovered, CurrentTheme().SelectedSurface())
           .Color(ImGuiCol_ButtonActive, CurrentTheme().node_selected)
           .Color(ImGuiCol_Border, CurrentTheme().accent)
-          .Var(ImGuiStyleVar_FrameBorderSize, 1.f);
+          .Var(ImGuiStyleVar_FrameBorderSize, 1.5f);
     }
     {
       StyleScope hidden;

@@ -46045,33 +46045,51 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
   // One brand / actual profile association and fixed navigation across pages.
   {
     ui::StyleScope brand;
-    brand.FontSize(ui::TitleFontSize());
+    brand.FontSize(ui::BaseFontSize() * 1.42f);
     const auto at = ImGui::GetCursorScreenPos();
     const float font = ImGui::GetFontSize();
     const float gap = ImGui::GetStyle().ItemSpacing.x;
     const float width = ImGui::GetContentRegionAvail().x;
-    const float mark = font * .8f;
-    ImGui::GetWindowDrawList()->AddQuadFilled(
-        ImVec2(at.x + font * .04f, at.y + font * .88f),
-        ImVec2(at.x + font * .23f, at.y + font * .88f),
-        ImVec2(at.x + font * .61f, at.y + font * .12f),
-        ImVec2(at.x + font * .42f, at.y + font * .12f), ui::ToU32(ui::CurrentTheme().accent));
+    const float mark = font * 1.70f;
+    const auto ink = ui::ToU32(ui::CurrentTheme().accent);
+    auto* draw = ImGui::GetWindowDrawList();
+    auto glow = ui::CurrentTheme().accent;
+    glow.w = .075f;
+    auto clear = glow;
+    clear.w = 0.f;
+    draw->AddRectFilledMultiColor(at, ImVec2(at.x + width, at.y + font * 1.32f),
+                                  ui::ToU32(glow), ui::ToU32(clear), ui::ToU32(clear), ui::ToU32(clear));
+    // Abstract N/slash motif of the approved concept. The plugin's official
+    // name and existing asset/branding contract remain unchanged.
+    const ImVec2 points[]{ImVec2(at.x + font * .05f, at.y + font * .88f),
+        ImVec2(at.x + font * .48f, at.y + font * .12f),
+        ImVec2(at.x + font * 1.04f, at.y + font * .80f),
+        ImVec2(at.x + font * 1.43f, at.y + font * .10f)};
+    draw->AddPolyline(points, 4, ink, ImDrawFlags_None, font * .13f);
     ImGui::SetCursorScreenPos(ImVec2(at.x + mark, at.y));
     ImGui::TextUnformatted(NR_NEXUS_ADDON_NAME);
+    const float title_width = ImGui::CalcTextSize(NR_NEXUS_ADDON_NAME).x;
     const auto slot = (profile_ui::active >= 0 && profile_ui::active < 6
         ? profile_ui::SlotLabel(profile_ui::active, true) : std::string(ui::Tr("Current game settings")));
+    ui::StyleScope slot_style;
+    slot_style.FontSize(ui::BodyFontSize()).Color(ImGuiCol_Text, ui::CurrentTheme().MetricValueColor());
     const float slot_width = ImGui::CalcTextSize(slot.c_str()).x;
-    const float spare = width - mark - ImGui::CalcTextSize(NR_NEXUS_ADDON_NAME).x - gap;
-    if (slot_width <= spare) {
+    const float chip_pad = font * .28f;
+    const float spare = width - mark - title_width - gap;
+    if (slot_width + chip_pad * 2.f <= spare) {
+      const float x = at.x + width - slot_width - chip_pad * 2.f;
+      draw->AddRectFilled(ImVec2(x, at.y), ImVec2(at.x + width, at.y + font),
+                          ui::ToU32(ui::CurrentTheme().PanelCard()), ui::tokens::kRadiusSmall);
+      draw->AddRect(ImVec2(x, at.y), ImVec2(at.x + width, at.y + font),
+                    ui::ToU32(ui::CurrentTheme().accent), ui::tokens::kRadiusSmall);
       ImGui::SameLine();
-      ImGui::SetCursorScreenPos(ImVec2(at.x + width - slot_width, at.y));
-      ImGui::TextDisabled("%s", slot.c_str());
+      ImGui::SetCursorScreenPos(ImVec2(x + chip_pad, at.y + (font - ImGui::GetFontSize()) * .5f));
+      ImGui::TextUnformatted(slot.c_str());
     } else {
-      ui::StyleScope smaller;
-      smaller.FontSize(ui::SmallFontSize());
       ImGui::TextWrapped("%s", slot.c_str());
     }
   }
+  ImGui::Separator();
   if (ui::controller::gamepad_mode) {
     const auto left = ui::controller::ButtonName(XINPUT_GAMEPAD_LEFT_SHOULDER, ui::controller::icon_style.load());
     const auto right = ui::controller::ButtonName(XINPUT_GAMEPAD_RIGHT_SHOULDER, ui::controller::icon_style.load());
@@ -46145,8 +46163,13 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
   }
   // The settings scroller and its page tools form one native navigation
   // scope; no child-window activation is needed to cross their boundary.
-  if (ImGui::BeginChild("##nr_settings", ImVec2(0.f, 0.f), ImGuiChildFlags_NavFlattened,
-                        ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
+  const bool settings_visible = [&] {
+    ui::StyleScope scroller;
+    scroller.Color(ImGuiCol_ChildBg, ImVec4(0.f, 0.f, 0.f, 0.f));
+    return ImGui::BeginChild("##nr_settings", ImVec2(0.f, 0.f), ImGuiChildFlags_NavFlattened,
+                             ImGuiWindowFlags_AlwaysVerticalScrollbar);
+  }();
+  if (settings_visible) {
     ImGui::PushTextWrapPos(0.f);
     const bool new_page = menu_host.scroll_page != ui_menu_page;
     const bool restore_scroll = menu_host.scroll_page && (new_page || menu_host.transfer);
@@ -46504,8 +46527,16 @@ inline void DrawSharedMenuHost(reshade::api::effect_runtime* runtime, MenuHostSt
     const ImGuiWindowFlags scroll_flags = (ui_classic_layout.load() ? ImGuiWindowFlags_None
                                                                     : ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     profile_ui::slot_menu_bounds = {.position = ImGui::GetWindowPos(), .size = ImGui::GetWindowSize()};
-    if (ImGui::BeginChild("##nr_panel", ImVec2(0.f, 0.f),
-                          ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened, scroll_flags)) {
+    const bool panel_visible = [&] {
+      ui::StyleScope panel;
+      // Floating has its own translucent backdrop; an embedded add-on owns
+      // only this child, not the already-drawn ReShade parent window.
+      panel.Color(ImGuiCol_ChildBg, surface == MenuHostState::Surface::FLOATING
+          ? ImVec4(0.f, 0.f, 0.f, 0.f) : ui::CurrentTheme().PanelBackground());
+      return ImGui::BeginChild("##nr_panel", ImVec2(0.f, 0.f),
+                              ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened, scroll_flags);
+    }();
+    if (panel_visible) {
       // Every line of text wraps at the column's (the classic layout: the
       // panel's) edge.  Through v8.5.0-rc9 only some blocks did: a readout
       // after a row label, a translated hint and most Developer-view lines
@@ -46630,6 +46661,11 @@ inline void OnFloatingMenuOverlay(reshade::api::effect_runtime* runtime) {
   }
   ui::StyleScope theme;
   ui::PushPanelTheme(theme);
+  auto edge = ui::CurrentTheme().accent;
+  edge.w = .68f;
+  theme.Color(ImGuiCol_WindowBg, ui::CurrentTheme().PanelBackground())
+       .Color(ImGuiCol_Border, edge)
+       .Var(ImGuiStyleVar_WindowBorderSize, 1.5f);
   const auto viewport = ImGui::GetIO().DisplaySize;
   const float font = ImGui::GetFontSize();
   const ImVec2 size((std::min)(font * 56.f, viewport.x * .88f),

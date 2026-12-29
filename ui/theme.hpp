@@ -90,6 +90,20 @@ struct ThemeTokens {
   float card_rounding = tokens::kRadiusCard;
   float row_gap = tokens::kRowGap;
 
+  // Apply glass opacity once at the owning panel, not on every nested child.
+  constexpr ImVec4 PanelBackground() const {
+    return ImVec4(bg_window.x, bg_window.y, bg_window.z, .80f);
+  }
+  constexpr ImVec4 PanelCard() const {
+    return ImVec4(bg_card.x, bg_card.y, bg_card.z, .48f);
+  }
+  constexpr ImVec4 SelectedSurface() const {
+    constexpr float tint = .22f;
+    return ImVec4(node_selected.x + (accent.x - node_selected.x) * tint,
+                  node_selected.y + (accent.y - node_selected.y) * tint,
+                  node_selected.z + (accent.z - node_selected.z) * tint, 1.f);
+  }
+
   // Instrument readings borrow the theme hue without competing with the
   // full-strength action accent or semantic warning/success colors.
   constexpr ImVec4 MetricValueColor() const {
