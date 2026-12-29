@@ -77,10 +77,8 @@ class FinalOutputDx12 {
     if (preview->details.api == Api::DX12) {
       auto* source = recording_image(reinterpret_cast<ID3D12Resource*>(preview->resource));
       ComPtr<ID3D12Device> source_device;
-      ComPtr<IUnknown> source_identity, target_identity;
       if (source && SUCCEEDED(source->GetDevice(IID_PPV_ARGS(&source_device)))
-          && SUCCEEDED(source_device.As(&source_identity)) && SUCCEEDED(device.As(&target_identity))
-          && source_identity == target_identity) {
+          && same_recording_device(source_device.Get())) {
         image = source;
         image_state = preview->shared_handle ? D3D12_RESOURCE_STATE_COMMON : DIAGNOSTIC_READ;
       }
@@ -91,11 +89,9 @@ class FinalOutputDx12 {
       device->OpenSharedHandle(reinterpret_cast<HANDLE>(preview->shared_handle), IID_PPV_ARGS(&image));
     if (!image && exported && exported->preview == preview) {
       ComPtr<ID3D12Device> source_device;
-      ComPtr<IUnknown> source_identity, target_identity;
       auto* source = recording_image(exported->image.Get());
       if (SUCCEEDED(source->GetDevice(IID_PPV_ARGS(&source_device)))
-          && SUCCEEDED(source_device.As(&source_identity)) && SUCCEEDED(device.As(&target_identity))
-          && source_identity == target_identity) {
+          && same_recording_device(source_device.Get())) {
         image = source;
         image_state = DIAGNOSTIC_READ;
       }
