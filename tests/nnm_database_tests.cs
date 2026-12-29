@@ -463,7 +463,7 @@ namespace NexusSetup
                 "Notes (optional, no personal details)", "Import report", "Route", "Preview report", "Save JSON locally", "Open GitHub draft",
                 "Opening a draft sends its contents to GitHub. You decide whether to publish it.", "Database licenses", "Render resolution", "Send anonymous game results", "No new results to contribute.",
                 "Results received for private review.", "Saved locally. Online intake is not configured.", "Contribution details",
-                "Cancel pending upload", "Export pending results", "Manual report options", "Calibration events" };
+                "Cancel pending upload", "Export pending results", "Manual report options", "Calibration events", "Historical results waiting for game identity" };
             foreach (string code in NnmLanguage.Codes) {
                 var language = new NnmLanguage(code);
                 Check(labels.All(key => language.Has(key) && language.T(key).Length > 0), "localized report labels " + code);

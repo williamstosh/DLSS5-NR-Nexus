@@ -227,7 +227,8 @@ namespace NexusSetup
                         T("Observations and candidates") + ": " + (value.ObservationCount + value.RuleCount) + "\n" +
                         T("Calibration events") + ": " + value.CalibrationCount + "\n" +
                         T("Received") + ": " + value.Received + "    ·    " + T("Pending") + ": " + value.Pending +
-                        (value.Invalid == 0 ? "" : "\n" + T("Results excluded locally") + ": " + value.Invalid);
+                        (value.Invalid == 0 ? "" : "\n" + T("Results excluded locally") + ": " + value.Invalid) +
+                        (value.Unassociated == 0 ? "" : "\n" + T("Historical results waiting for game identity") + ": " + value.Unassociated);
                     if (preparationFailed) {
                         status.Text = T("Could not prepare the contribution. Try again.");
                     } else if (value.State == "cancelled" && value.Pending != 0) {
@@ -258,6 +259,8 @@ namespace NexusSetup
                         }
                         if (value.Invalid != 0)
                             detailList.Children.Add(Label(T("Results excluded locally") + ": " + value.Invalid, 13, Muted));
+                        if (value.Unassociated != 0)
+                            detailList.Children.Add(Label(T("Historical results waiting for game identity") + ": " + value.Unassociated, 13, Muted));
                     }
                 } catch (Exception) {
                     if (!closed) status.Text = T("Some results are still pending. You can retry or export them.");
