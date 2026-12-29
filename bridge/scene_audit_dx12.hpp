@@ -325,6 +325,11 @@ class MotionAuditRing12 {
     return candidates_.NeedsDepthAlternate(sequence_ ? turn_ + (sequence > sequence_) : sequence);
   }
   uint64_t SelectedMotion() const noexcept { return selected_motion_; }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  scene_feed::database::RuleUse Decoder() const noexcept {
+    return candidates_.Current().learned.Decoder();
+  }
+#endif
   uint64_t SelectedDepth() const noexcept { return selected_depth_; }
   ::scene_feed::live_policy::FlipDecision DepthRows(uint64_t key) const noexcept {
     if (key) {

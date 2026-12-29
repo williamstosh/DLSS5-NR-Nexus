@@ -42,6 +42,16 @@ struct Use {
   bool live_depth = false, with_color = false, directed_motion = false;
   graph::Id partner = 0, camera_depth = 0;
   ProgramWrite produced;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  database::RuleUse directed;
+
+  void ReadBy(database::RuleUse rule) noexcept {
+    // Multiple shader declarations may refer to this same image. The
+    // display walk proves the resource, not which conflicting declaration.
+    if (directed.method == database::RuleUse::Method::NONE) directed = rule;
+    else if (directed != rule) directed.layout = 0;
+  }
+#endif
   policy::DepthUse attachment;
   uint32_t kept_rank = 0, kept_draws = 0;
 
@@ -216,6 +226,17 @@ struct DisplayProof {
   bool unity_motion = false;
   uint32_t scale_pass = 0, scene_width = 0, scene_height = 0, camera_event = 0;
   uint64_t layer_layout = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t motion_key = 0, depth_key = 0;
+  database::RuleUse motion_rule, depth_rule;
+
+  template <class Fields>
+  void Attach(Fields& fields) const noexcept {
+    if (fields.frame.sequence != frame.sequence || fields.frame.epoch != frame.epoch) return;
+    if (motion_key && fields.motion && fields.motion_id == motion_key) fields.rules.motion = motion_rule;
+    if (depth_key && fields.depth && fields.depth_id == depth_key) fields.rules.depth = depth_rule;
+  }
+#endif
 
   template <class Fields>
   bool Matches(const Fields& fields) const noexcept {
@@ -735,6 +756,16 @@ class Tracker {
         }
       }
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (motion && bound_motion < count) {
+      motion->ReadBy(known.motion == role.motion ? known.motion_rule : motion->produced.motion_rule);
+    }
+    if (depth && bound_depth < count) {
+      if (auto* read = writer(role.depth)) {
+        read->ReadBy(known.depth == role.depth ? known.depth_rule : depth->produced.depth_rule);
+      }
+    }
+#endif
     if (motion && bound_motion < count) {
       motion->directed_motion = true;
       if (velocity.enabled && resources) {
@@ -976,9 +1007,16 @@ class Tracker {
               }
               if (need_motion) {
                 bindings->motion.Select(pass->inputs[role.motion].slot);
+#if defined(NR_NEXUS_DEV_CONTROL)
+                // Report can promote or replace the recipe after this draw.
+                proof.motion_rule = bindings->motion.Applied();
+#endif
               }
               if (paired && need_depth) {
                 bindings->depth.Select(z->slot);
+#if defined(NR_NEXUS_DEV_CONTROL)
+                proof.depth_rule = bindings->depth.Applied();
+#endif
               }
             }
           }
@@ -1103,6 +1141,25 @@ class Tracker {
                       && last.motion.Winner() == motion_ && last.passMotion == motion_;
     uint64_t bound_motion = last.directedMotion;
     bool direct_motion = bound_motion != 0, direct_depth = last.directedDepth != 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (!proof.confirmed || direct_motion) proof.motion_rule = {};
+    if (!proof.confirmed || direct_depth) proof.depth_rule = {};
+    if (proof.motion_rule.layout) proof.motion_key = motion_;
+    if (proof.depth_rule.layout) proof.depth_key = depth_;
+    // A displayed motion pair uses the smaller key but the bound texture
+    // can be the other member. Follow the same candidates the graph saw.
+    if (direct_motion || direct_depth) {
+      for (size_t i = 0; i < candidates; ++i) {
+        const auto& item = pool[i];
+        const auto id = item.motion ? last.directedMotion : last.directedDepth;
+        if (!id || item.key != id) continue;
+        const auto* use = writes_[current_].Find(item.resource);
+        if (!use || use->id != item.resource || !use->directed.layout) continue;
+        (item.motion ? proof.motion_key : proof.depth_key) = id;
+        (item.motion ? proof.motion_rule : proof.depth_rule) = use->directed;
+      }
+    }
+#endif
     if (proof.confirmed && selected_rules_ < bindings_.size()) {
       auto& source = bindings_[selected_rules_];
       source.picture.Report(database::Evidence::PROVEN);
@@ -1378,6 +1435,9 @@ class Tracker {
     use->partner = 0;
     use->camera_depth = camera_depth;
     use->produced = produced;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    use->directed = {};
+#endif
     use->directed_motion = false;
     use->depth = depth;
     if (!depth) {

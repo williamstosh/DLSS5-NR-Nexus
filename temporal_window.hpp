@@ -766,9 +766,12 @@ inline void ObserveStandaloneGuides(PresentStream& stream) {
       && !stream.temporal_game_reset && stream.temporal_source.pair.continuous;
   const bool supplied_motion = scene_feed::Native(motion) || motion == Source::RECONSTRUCTED;
   if (supplied_motion || scene_feed::Native(depth)) {
-    scene_feed::Refine(output, output.generation, sequence,
-        {.motion = supplied_motion, .depth = scene_feed::Native(depth),
-         .jitter = pair, .exact_view = pair, .motion_source = motion, .depth_source = depth});
+    scene_feed::Evidence evidence{.motion = supplied_motion, .depth = scene_feed::Native(depth),
+                                  .jitter = pair, .exact_view = pair, .motion_source = motion, .depth_source = depth};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    evidence.rules.decode = delivery.motion_decoder;
+#endif
+    scene_feed::Refine(output, output.generation, sequence, evidence);
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   ++stream.present_work.guides;
@@ -2138,6 +2141,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 }
                 stream.nr_scene_view = continuous && !committed && !game_taa && !upstream
                     && demand.nr && !demand.fg && !foreign && !external_native && !stream.temporal_source_pending;
+#if defined(NR_NEXUS_DEV_CONTROL)
+                proof.Attach(*fields);
+#endif
                 stream.scene_fields = std::move(fields);
               }
             }
@@ -2266,6 +2272,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                     .exact_view = continuous, .motion_source = fields->discovered_motion
                         ? scene_feed::Source::DISCOVERED : scene_feed::Source::RECONSTRUCTED,
                     .depth_source = scene_feed::Source::DISCOVERED};
+#if defined(NR_NEXUS_DEV_CONTROL)
+        evidence.rules = fields->rules;
+#endif
       }
       if (embedded_write) {
         evidence = {.motion = true, .depth = true, .jitter = true, .exact_view = true,

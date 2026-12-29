@@ -52,6 +52,10 @@ struct AuditedMotion {
   ComPtr<ID3D11Texture2D> motion;    // RG16F previous UV minus current UV.
   ComPtr<ID3D11Texture2D> coverage;  // R8_UINT, 2 game velocity, 1 camera, 0 unknown.
   ComPtr<ID3D11Texture2D> depth;     // R32F reversed Z. Evidence only until row order is known.
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t motion_id = 0;
+  database::RuleUse decoder;
+#endif
 };
 
 // One instance per serialized immediate-context stream. Consumers must enqueue
@@ -936,6 +940,10 @@ class MotionAudit {
       output->receipt_queued = true;
       output->motion = motion_.texture;
       output->coverage = coverage_.texture;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      output->motion_id = identity[0];
+      output->decoder = trial.learned.Decoder();
+#endif
     }
     return proven;
   }

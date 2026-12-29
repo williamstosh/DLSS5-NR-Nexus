@@ -148,6 +148,7 @@ class LearnedMotion {
   bool waiting_ = false, direct_ = false, learning_rule_ = false;
 
 #if defined(NR_NEXUS_DEV_CONTROL)
+  database::Source source_ = database::Source::NONE;
   uint64_t started_ = 0;
   uint32_t expected_ = UINT32_MAX;
   const char* origin_ = "none";
@@ -168,6 +169,14 @@ class LearnedMotion {
 #endif
 
  public:
+#if defined(NR_NEXUS_DEV_CONTROL)
+  database::RuleUse Decoder() const noexcept {
+    // A shader declaration or a local hypothesis can also bypass the
+    // audit. Neither constitutes a database decoder lookup.
+    if (!direct_ || source_ == database::Source::NONE) return {};
+    return {rule_.layout, rule_.format, database::RuleUse::Method::DECODE, source_, true};
+  }
+#endif
   bool Direct() const noexcept { return direct_; }
   uint64_t RuleLayout() const noexcept { return rule_.layout; }
   bool Matches(const database::Key& key) const noexcept {
@@ -189,6 +198,9 @@ class LearnedMotion {
     if (!found.Known() || found.recipe.count || found.recipe.value[sizeof(found.recipe.value) - 1]) return false;
     const int match = ReadingIndex(found.recipe.value, count, readings);
     if (match < 0) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    source_ = found.source;
+#endif
     learning_rule_ = found.state == database::State::LEARNING;
     expected_screen_ = static_cast<uint32_t>(match);
     const auto index = TurnedReading(expected_screen_, count, readings, upside_down_);
@@ -223,6 +235,9 @@ class LearnedMotion {
     screen_layout_ = layout.ScreenSignature(profile.encoding.yz);
     upside_down_ = layout.upside_down;
     waiting_ = direct_ = learning_rule_ = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    source_ = database::Source::NONE;
+#endif
     expected_screen_ = UINT32_MAX;
     rule_ = {};
     if (count && !readings[0].declared) {

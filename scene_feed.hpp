@@ -15,6 +15,9 @@
 #include "scene_availability.hpp"
 #include "temporal/dev_xefg_stage_timing.hpp"
 #include "temporal/scene_options.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "temporal/scene_rule.hpp"
+#endif
 #include "temporal_backend_api.hpp"
 #include "temporal_guides.hpp"
 
@@ -219,6 +222,9 @@ struct Evidence {
   Source motion_source = Source::GAME;
   Source depth_source = Source::GAME;
   bool confirmed_absent = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  database::RuleUses rules;
+#endif
 };
 
 struct Plan {
@@ -290,6 +296,22 @@ struct ObservedBase {
   uint64_t sequence = 0;
   int64_t observed_ns = 0;
   uint32_t width = 0, height = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  database::RuleUses rules;
+
+  // An SDK plane, a camera reconstruction and an optical-flow fallback
+  // can each supersede a valid discovery on this very same application base.
+  database::RuleUses Consumed(Consumer consumer, Source motion, Source depth) const noexcept {
+    if (consumer == Consumer::GAME_TAA) return {};
+    database::RuleUses selected;
+    if (motion == Source::DISCOVERED) {
+      if (rules.motion.layout) selected.motion = rules.motion;
+      if (rules.decode.layout) selected.decode = rules.decode;
+    }
+    if (depth == Source::DISCOVERED && rules.depth.layout) selected.depth = rules.depth;
+    return selected;
+  }
+#endif
 };
 
 // Metadata only. The API owner retains every resource, fence and lifetime.
@@ -374,6 +396,9 @@ inline void Observe(const Frame& frame, uint64_t epoch, const Plan& plan, int64_
   }
   slot.bases[frame.source.sequence % slot.bases.size()] = {
       frame.source.sequence, now_ns, frame.region.width, frame.region.height};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  slot.bases[frame.source.sequence % slot.bases.size()].rules = plan.evidence.rules;
+#endif
 }
 
 // Actual resource ordering is sometimes known only at the SR/NR/FG read
@@ -384,6 +409,12 @@ inline void Refine(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
   for (auto& slot : diagnostics.outputs) {
     if (slot.frame.output != output || slot.epoch != epoch || slot.frame.source.sequence != sequence
         || slot.frame.content != temporal_guides::Content::APPLICATION) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // A Carrier can decode motion after the base has been observed.
+    if (current.motion && current.motion_source == Source::DISCOVERED && current.rules.decode.layout) {
+      slot.bases[sequence % slot.bases.size()].rules.decode = current.rules.decode;
+    }
+#endif
     const auto& prior = slot.plan.evidence;
     if (auto verified = Resolve(slot.frame, slot.plan.demand, current); verified.reliable_pair) {
       // Upgrade a verified pair as a unit, never by splicing unrelated views.
@@ -440,15 +471,34 @@ inline void Record(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
 #if defined(NR_NEXUS_DEV_CONTROL)
     // Trace the committed consumer fields, including repeated reads of one
     // base frame. The snapshot counter still counts distinct frames.
-    lock.unlock();
     namespace trace = temporal_backend::xefg_stage_timing;
     if (trace::Enabled()) {
+      const auto rules = slot.bases[sequence % slot.bases.size()].Consumed(consumer, motion, depth);
+      lock.unlock();
       TraceLoggingWrite(trace::Provider(), "SceneConsumer", TraceLoggingLevel(5),
           TraceLoggingUInt64(output.swapchain, "Output"), TraceLoggingUInt64(output.device, "OutputDevice"),
           TraceLoggingUInt64(output.view, "OutputView"), TraceLoggingUInt64(output.generation, "OutputGeneration"),
           TraceLoggingUInt64(epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
           TraceLoggingString(CONSUMER_NAMES[static_cast<size_t>(consumer)], "Consumer"),
           TraceLoggingString(Name(motion), "Motion"), TraceLoggingString(Name(depth), "Depth"),
+          TraceLoggingString(rules.motion.layout ? "motion" : "", "MotionField"),
+          TraceLoggingString(rules.motion.MethodName(), "MotionMethod"),
+          TraceLoggingUInt64(rules.motion.layout, "MotionLayout"),
+          TraceLoggingUInt32(rules.motion.format, "MotionFormat"),
+          TraceLoggingString(rules.motion.SourceName(), "MotionSource"),
+          TraceLoggingBool(rules.motion.direct, "MotionDirect"),
+          TraceLoggingString(rules.depth.layout ? "depth" : "", "DepthField"),
+          TraceLoggingString(rules.depth.MethodName(), "DepthMethod"),
+          TraceLoggingUInt64(rules.depth.layout, "DepthLayout"),
+          TraceLoggingUInt32(rules.depth.format, "DepthFormat"),
+          TraceLoggingString(rules.depth.SourceName(), "DepthSource"),
+          TraceLoggingBool(rules.depth.direct, "DepthDirect"),
+          TraceLoggingString(rules.decode.layout ? "motion" : "", "DecodeField"),
+          TraceLoggingString(rules.decode.MethodName(), "DecodeMethod"),
+          TraceLoggingUInt64(rules.decode.layout, "DecodeLayout"),
+          TraceLoggingUInt32(rules.decode.format, "DecodeFormat"),
+          TraceLoggingString(rules.decode.SourceName(), "DecodeSource"),
+          TraceLoggingBool(rules.decode.direct, "DecodeDirect"),
           TraceLoggingUInt32(size.render_width, "RenderWidth"), TraceLoggingUInt32(size.render_height, "RenderHeight"),
           TraceLoggingUInt32(size.output_width, "OutputWidth"), TraceLoggingUInt32(size.output_height, "OutputHeight"));
     }

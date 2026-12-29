@@ -75,6 +75,10 @@ struct Fields {
   // camera reconstruction and may have no independently verified phase.
   bool discovered_motion = false, jitter_known = true;
   bool color_size_rejected = false, game_reset = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t motion_id = 0;
+  database::RuleUses rules;
+#endif
 
   bool Follows(const Fields& prior) const noexcept {
     return !game_reset && prior.frame.sequence + 1 == frame.sequence && prior.frame.epoch == frame.epoch
@@ -203,6 +207,9 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
                 .layout = engine ? pass.graph.layout : 0, .shader_generation = pass.shader.generation,
                 .packed_globals = packed, .jitter_x = jitter_x, .jitter_y = jitter_y,
                 .history_pre_exposure_scale = globals[0][0], .game_reset = cut != 0};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  result.motion_id = pass.inputs[3].id;
+#endif
   // The active rectangle and typed velocity binding are independent of
   // the camera transform. Keep them when b1 cannot drive reprojection.
   if (inputs) *inputs = result;

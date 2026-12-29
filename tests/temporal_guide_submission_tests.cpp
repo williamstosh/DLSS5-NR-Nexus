@@ -942,6 +942,27 @@ int wmain(int argc, wchar_t** argv) try {
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::cout << "Guide submission fixture mode: DEV\n";
+  {
+    namespace bridge = renodx::addons::dlss5::bridge;
+    namespace db = renodx::addons::dlss5::scene_feed::database;
+    bridge::SceneRuleDelivery delivery;
+    auto& source = delivery.layers.sample.delivery.scene.depth;
+    source.key = {1, 22, 3};
+    delivery.decoder = {71, DXGI_FORMAT_R16G16_FLOAT, db::RuleUse::Method::DECODE, db::Source::SHARED, true};
+    {
+      const bridge::DepthScope scope(delivery);
+      Check(bridge::CurrentSceneLayer(source.key) == &delivery.layers
+                && bridge::CurrentSceneDecoder(source) == delivery.decoder, "same Present scope and old layer prefix");
+      auto alternate = source;
+      Check(!bridge::CurrentSceneDecoder(alternate).layout, "same sequence, different resource owner");
+      {
+        const bridge::DepthScope earlier(delivery.layers);
+        Check(!bridge::CurrentSceneDecoder(source).layout, "older Carrier exposes no decoder");
+      }
+      Check(bridge::CurrentSceneDecoder(source) == delivery.decoder, "restore nested Carrier scope");
+    }
+    Check(!bridge::CurrentSceneDecoder(source).layout, "retired Carrier scope");
+  }
 #else
   std::cout << "Guide submission fixture mode: ordinary\n";
 #endif

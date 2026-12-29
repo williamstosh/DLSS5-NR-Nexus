@@ -571,6 +571,9 @@ struct Delivery {
   bool discovered_depth = false;
   bool discovered_sr_motion = false;
   bool discovered_sr_depth = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  scene_feed::database::RuleUse motion_decoder;
+#endif
   // Metadata of the imported source, never a loan on the rotating IPC slot.
   bridge::DepthHistory carrier_depth{};
   std::optional<std::array<float, 16>> carrier_projection;
@@ -1193,6 +1196,9 @@ struct GuideSubmission {
       view.native_motion_source = 0;
       view.motion_tag.reset();
       view.discovered_motion = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      view.motion_decoder = {};
+#endif
       view.discovered_sr_motion = false;
       view.game_motion_phase_known = false;
       view.raster_jitter_uv.reset();
@@ -1614,6 +1620,9 @@ struct GuideSubmission {
     std::shared_ptr<Dx12Context::VelocityAudit> audit;
     uint64_t audit_generation = 0;
     bool decoded_motion = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    scene_feed::database::RuleUse decoder;
+#endif
     const auto* scene_input_camera = scene;
     SparseMotionDx12 sparse;
     if (frame.native_motion && native_states && producer->CanComposePicture()) {
@@ -1686,6 +1695,9 @@ struct GuideSubmission {
         frame.motion_view_offset_x = frame.motion_view_offset_y = 0.f;
         frame.motion_includes_jitter = false;
         decoded_motion = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        decoder = audit->Decoder();
+#endif
       }
     }
     SceneMotionDx12 turned;
@@ -2104,6 +2116,12 @@ struct GuideSubmission {
           : scene || (carrier.motion && carrier.fields->kind == bridge::MotionKind::RECONSTRUCTED));
       delivery->discovered_motion = supplied && (composed_motion ? composition.decoded_only
           : decoded_motion || (carrier.motion && carrier.fields->kind == bridge::MotionKind::DISCOVERED));
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (delivery->discovered_motion && carrier.motion && carrier.view) {
+        decoder = bridge::CurrentSceneDecoder(*carrier.view);
+      }
+      delivery->motion_decoder = delivery->discovered_motion ? decoder : scene_feed::database::RuleUse{};
+#endif
       delivery->game_motion_phase_known = false;
       delivery->raster_jitter_uv = motion_source == MotionSourceDx12::NATIVE ? phase : std::nullopt;
       delivery->nvof = nvof_outcome;

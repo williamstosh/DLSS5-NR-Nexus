@@ -12,6 +12,9 @@
 #include <utility>
 
 #include "../temporal_backend_api.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "../temporal/scene_rule.hpp"
+#endif
 #include "identity.hpp"
 #include "protocol.hpp"
 #include "scene_transport.hpp"
@@ -170,6 +173,16 @@ struct SceneLayerDelivery {
 };
 static_assert(std::is_standard_layout_v<SceneLayerDelivery> && offsetof(SceneLayerDelivery, sample) == 0);
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// Process-local Present scope only. Keep the entire production prefix so
+// either module can be upgraded independently, with no mailbox ABI change.
+struct SceneRuleDelivery {
+  SceneLayerDelivery layers;
+  scene_feed::database::RuleUse decoder;
+};
+static_assert(std::is_standard_layout_v<SceneRuleDelivery> && offsetof(SceneRuleDelivery, layers) == 0);
+#endif
+
 struct CarrierPhase {
   bool known = false, shifted = false, game = false;
 };
@@ -195,12 +208,18 @@ class DepthScope {
   explicit DepthScope(SceneDeliveryEx& extra) noexcept : DepthScope(extra.scene) { size_ = sizeof(extra); }
   explicit DepthScope(SceneDeliverySample& sample) noexcept : DepthScope(sample.delivery) { size_ = sizeof(sample); }
   explicit DepthScope(SceneLayerDelivery& packet) noexcept : DepthScope(packet.sample) { size_ = sizeof(packet); }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  explicit DepthScope(SceneRuleDelivery& packet) noexcept : DepthScope(packet.layers) { size_ = sizeof(packet); }
+#endif
   ~DepthScope() { current_ = previous_; }
   DepthScope(const DepthScope&) = delete;
   DepthScope& operator=(const DepthScope&) = delete;
 
   static DepthDelivery* Find(const DepthKey& key, uint32_t size = sizeof(DepthDelivery)) noexcept {
     if (!current_ || current_->view_.key != key || size > current_->size_) return nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (size == sizeof(SceneRuleDelivery)) return &current_->view_;
+#endif
     if (size == sizeof(DepthDelivery) || size == sizeof(SceneDelivery)
         || size == sizeof(SceneDeliveryEx) || size == sizeof(SceneDeliverySample)
         || size == sizeof(SceneLayerDelivery)) return &current_->view_;
@@ -241,6 +260,14 @@ inline SceneLayerDelivery* CurrentSceneLayer(const DepthKey& key) noexcept {
   const auto query = CarrierSceneQuery();
   return query ? reinterpret_cast<SceneLayerDelivery*>(query(sizeof(SceneLayerDelivery), &key)) : nullptr;
 }
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline scene_feed::database::RuleUse CurrentSceneDecoder(const DepthDelivery& source) noexcept {
+  const auto query = CarrierSceneQuery();
+  const auto* view = query ? query(sizeof(SceneRuleDelivery), &source.key) : nullptr;
+  return view == &source ? reinterpret_cast<const SceneRuleDelivery*>(view)->decoder : scene_feed::database::RuleUse{};
+}
+#endif
 
 inline SceneDeliveryEx* CurrentSceneEx(const DepthKey& key) noexcept {
   const auto query = CarrierSceneQuery();

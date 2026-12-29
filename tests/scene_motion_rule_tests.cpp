@@ -166,6 +166,12 @@ int main() try {
     Check(item.learned.Direct() && item.audit.Best() == 1 && item.audit.FlipKnown()
               && !item.audit.Pairs() && !probe.seed && !probe.watch && !cache.NeedsAlternate(n),
           "direct rule bypasses both watch and candidate comparison");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto decoder = item.learned.Decoder();
+    Check(decoder.direct && decoder.layout == SCREEN && decoder.format == FORMAT
+              && decoder.method == db::RuleUse::Method::DECODE && decoder.source == db::Source::SHARED,
+          "The Forest retains the selected shared decoder without repeating a lookup");
+#endif
     nexus::bridge::MotionFeedback feedback;
     uint64_t direct_motion = 0;
     Check(cache.TakeFeedback(feedback, n, &direct_motion) && feedback.standing_motion == 19
@@ -230,6 +236,9 @@ int main() try {
     store.reading.state = known ? db::State::CONFIRMED : db::State::UNKNOWN;
     auto& item = select(n, known ? FOREST : changed);
     Check(item.learned.Direct() == known && item.Learning() != known, "independent rotating layouts");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(bool(item.learned.Decoder().layout) == known, "no stale decoder on a rotating layout");
+#endif
   }
   Check(store.lookups == 2, "one lookup per layout on the same rotating texture");
   for (auto route : {Route::DX12, Route::TAA_DX12, Route::VULKAN, Route::CARRIER}) {
@@ -238,6 +247,10 @@ int main() try {
     auto& item = select(400, {.route = route, .upside_down = true, .source_layout = 18});
     Check(item.learned.Direct() && item.audit.Best() == feed::TurnedReading(1, item.count, item.readings, true),
           "screen-relative sign and row conversion");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(item.learned.Decoder().source == db::Source::LOCAL && item.learned.Decoder().layout == store.last.layout,
+          "local decoder belongs to the current API");
+#endif
     if (route == Route::CARRIER) {
       Check(store.last.api == db::Api::SOURCE && store.last.route == db::Route::CARRIER, "carrier retains real source API");
     } else {
@@ -306,6 +319,10 @@ int main() try {
       Check(audit.Observe(context.Get(), pass, resources, &sample) && !audit.Measured(pass.inputs[1].id)
                 && sample.motion && sample.coverage
                 && sample.receipt_queued && !audit.ByMovers(), "DX11 direct decode and live coverage");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      Check(sample.motion_id == pass.inputs[1].id && sample.decoder.layout == store.last.layout && sample.decoder.direct,
+            "DX11 publication retains the selected resource and decoder");
+#endif
     }
     const auto read = [&](ID3D11Texture2D* texture, void* bytes, UINT length) {
       D3D11_TEXTURE2D_DESC desc{};
@@ -361,6 +378,9 @@ int main() try {
     read(sample.coverage.Get(), coverage.data(), 2);
     Check(coverage[1] == 2, "dense zero is still a game vector");
     Check(store.lookups == 1 && !store.proofs, "shader proof avoids a competing image recipe");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(!sample.decoder.layout, "shader-declared motion does not consume a motion.decode lookup");
+#endif
     std::puts("WARP DX11 packed YZ signed NDC with current-only jitter and zero audit passed");
     context->ClearState();
     ++pass.frame.sequence;
@@ -388,6 +408,10 @@ int main() try {
       Check((out != nullptr) == (n > 1) && !audit.HasPending() && !audit.PendingCosts(0), "DX12 real history only");
       if (n > 1) {
         Check(sparse.packed == motion.Get() && sparse.scale_x < 0 && sparse.scale_y < 0, "DX12 sparse source preserved");
+#if defined(NR_NEXUS_DEV_CONTROL)
+        Check(audit.Decoder().source == db::Source::SHARED && audit.Decoder().layout == store.last.layout,
+              "decoded image retains its database source");
+#endif
       }
       if (n == 2) {
         auto readback = gpu.CreateTextureTransfer(out);

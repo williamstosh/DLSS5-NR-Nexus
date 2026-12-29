@@ -89,6 +89,10 @@ inline void CompleteCurrentGuides(ue4::Fields& fields, const ue4::Fields& other)
     fields.motion = other.motion;
     fields.coverage = other.coverage;
     fields.discovered_motion = other.discovered_motion;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    fields.motion_id = other.motion_id;
+    fields.rules.decode = other.rules.decode;
+#endif
   }
   if (!fields.depth && other.depth) {
     fields.depth = other.depth;
@@ -423,6 +427,10 @@ inline bool CompleteUnity(ID3D11DeviceContext* context, const feed::discovery::D
   fields->motion = std::move(sample.motion);
   fields->coverage = std::move(sample.coverage);
   fields->discovered_motion = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  fields->motion_id = 0;
+  fields->rules.decode = sample.decoder;
+#endif
   return true;
 }
 
@@ -571,6 +579,10 @@ inline bool CompleteLive(ID3D11DeviceContext* context, ID3D11Texture2D* displaye
   fields->motion = std::move(sample.motion);
   fields->coverage = std::move(sample.coverage);
   fields->discovered_motion = !sample.camera_fill;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  fields->motion_id = sample.motion_id;
+  fields->rules.decode = sample.decoder;
+#endif
   return true;
 }
 
@@ -791,6 +803,9 @@ inline bool ScaleFields(ID3D11DeviceContext* context, const feed::Pass& pass, in
       fields.motion = std::move(sample.motion);
       fields.coverage = std::move(sample.coverage);
       fields.discovered_motion = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      fields.rules.decode = sample.decoder;
+#endif
     }
   }
   auto* vertex = !fields.motion ? depth.vertex.get() : nullptr;
@@ -1040,6 +1055,10 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         fields.coverage = std::move(candidate.coverage);
         // Keep the conservative mixed label until the pixel counts arrive.
         fields.discovered_motion = !candidate.camera_fill;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        fields.motion_id = candidate.motion_id;
+        fields.rules.decode = candidate.decoder;
+#endif
       }
     }
     std::unique_lock lock(window.mutex);

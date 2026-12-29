@@ -20,6 +20,46 @@ enum class State : uint32_t { UNKNOWN, LEARNING, CONFIRMED };
 enum class Source : uint32_t { NONE, SHARED, LOCAL, COMBINED };
 enum class Evidence : uint32_t { LOOKUP, LOCATED, PROVEN, CONTRADICTION, MISSING, AVAILABLE };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// Keep the chosen lookup, never a pointer into a replaceable program index.
+// A recipe may name the image and leave its decoding to another source.
+struct RuleUse {
+  enum class Method : uint8_t { NONE, TEMPORAL, SRV, RTV, UAV, DECODE };
+
+  uint64_t layout = 0;
+  uint32_t format = 0;
+  Method method = Method::NONE;
+  Source source = Source::NONE;
+  bool direct = false;
+
+  bool operator==(const RuleUse&) const = default;
+
+  const char* MethodName() const noexcept {
+    switch (method) {
+      case Method::TEMPORAL: return "dx11.temporal";
+      case Method::SRV: return "shader.srv";
+      case Method::RTV: return "shader.rtv";
+      case Method::UAV: return "shader.uav";
+      case Method::DECODE: return "motion.decode";
+      default: return "";
+    }
+  }
+
+  const char* SourceName() const noexcept {
+    switch (source) {
+      case Source::LOCAL: return "local";
+      case Source::SHARED: return "shared";
+      case Source::COMBINED: return "combined";
+      default: return "";
+    }
+  }
+};
+
+struct RuleUses {
+  RuleUse motion, depth, decode;
+};
+#endif
+
 // Keep existing signatures where a producer already has one. For layouts
 // built from multiple numeric fields use the same byte order on both ABIs.
 constexpr uint64_t Layout(std::initializer_list<uint64_t> parts) noexcept {

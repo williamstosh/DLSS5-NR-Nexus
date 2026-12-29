@@ -20,6 +20,9 @@ struct ProgramWrite {
   database::State motion : 2 = database::State::UNKNOWN;
   database::State depth : 2 = database::State::UNKNOWN;
   database::State history : 2 = database::State::UNKNOWN;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  database::RuleUse motion_rule, depth_rule;
+#endif
 };
 
 // The observer compacts the actual views in register order. Unbound
@@ -29,6 +32,10 @@ struct ProgramRoles {
   uint32_t depth = UINT32_MAX, motion = UINT32_MAX, unsupported_motion = UINT32_MAX;
   uint32_t hint_motion = UINT32_MAX, hint_depth = UINT32_MAX, hint_history = UINT32_MAX;
   std::array<ProgramWrite, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> writes{};
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+  database::RuleUse motion_rule, depth_rule;
+#endif
 
   static ProgramRoles Read(Pass* pass) noexcept {
     const auto program = database::program::Read(pass->shader.program);
@@ -89,6 +96,15 @@ struct ProgramRoles {
         roles.unsupported_motion = index;
       }
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto rule = [&](database::Field field, database::RuleUse::Method method) {
+      const auto& value = program->Get(field);
+      return database::RuleUse{value.layout, value.format, method, value.source, value.Direct()};
+    };
+    using Method = database::RuleUse::Method;
+    if (roles.motion != UINT32_MAX) roles.motion_rule = rule(MOTION, Method::SRV);
+    if (roles.depth != UINT32_MAX) roles.depth_rule = rule(DEPTH, Method::SRV);
+#endif
     for (auto field : {MOTION, DEPTH, HISTORY}) {
       const auto& binding = program->Get(field);
       if (!binding.Known() || binding.method != (pass->compute ? "shader.uav" : "shader.rtv")
@@ -98,8 +114,14 @@ struct ProgramRoles {
       const auto& view = pass->outputs[i];
       if (field == MOTION && MotionEncoding{}.Supported(view.format)) {
         roles.writes[i].motion = binding.state;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        roles.writes[i].motion_rule = rule(field, pass->compute ? Method::UAV : Method::RTV);
+#endif
       } else if (field == DEPTH && view.kind == Kind::DEPTH && program->pass != "linear-depth") {
         roles.writes[i].depth = binding.state;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        roles.writes[i].depth_rule = rule(field, pass->compute ? Method::UAV : Method::RTV);
+#endif
       } else if (field == HISTORY && ::scene_feed::live_policy::PictureFormat(view.format)) {
         roles.writes[i].history = binding.state;
       }
@@ -154,6 +176,14 @@ struct BindingRule {
   uint32_t observed = UINT32_MAX, destination = UINT32_MAX;
   database::State state = database::State::UNKNOWN;
   database::Evidence sent = database::Evidence::LOOKUP;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  database::Source origin = database::Source::NONE;
+
+  database::RuleUse Applied() const noexcept {
+    if (state == database::State::UNKNOWN || slot == UINT32_MAX || slot != observed) return {};
+    return {key.layout, key.format, database::RuleUse::Method::TEMPORAL, origin, Direct(observed)};
+  }
+#endif
 
   void Read(BindingLayout layout, const char* method, database::Field field, DXGI_FORMAT format,
             const char* value, uint32_t slots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) noexcept {
@@ -175,6 +205,9 @@ struct BindingRule {
           || (picture && recipe.words[1] >= D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT)) return;
       key = candidate;
       state = result.state;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      origin = result.source;
+#endif
       slot = recipe.words[0];
       if (picture) {
         output = recipe.words[1];
@@ -238,6 +271,9 @@ struct BindingRule {
           && !std::memcmp(update.recipe.value, name, std::strlen(name) + 1)
           && update.recipe.words[0] == observed && (recipe.count == 1 || update.recipe.words[1] == destination)) {
         state = update.state;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        origin = update.source;
+#endif
         slot = observed;
         output = destination;
       }

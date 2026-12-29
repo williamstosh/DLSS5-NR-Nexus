@@ -791,7 +791,12 @@ int Run(Session* session, SceneSlot* extension, SceneLayout* layouts) {
 
     // Keep the submitted color, input timing and HDR metadata, including
     // during reactivation. Only filter our local copy of the optional fields.
+#if defined(NR_NEXUS_DEV_CONTROL)
+    SceneRuleDelivery traced{};
+    auto& delivery = traced.layers;
+#else
     SceneLayerDelivery delivery{};
+#endif
     auto& packet = delivery.sample;
     auto& extra = packet.delivery;
     auto& scene = extra.scene;
@@ -981,6 +986,9 @@ int Run(Session* session, SceneSlot* extension, SceneLayout* layouts) {
       if (decoded) {
         extra.sparse = sparse;
         scene.Decoded(decoded, raw);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        traced.decoder = audit.Decoder();
+#endif
         facts.reference = raw.reference;
       } else {
         scene.motion = imported;
@@ -1018,7 +1026,11 @@ int Run(Session* session, SceneSlot* extension, SceneLayout* layouts) {
       copy.scene_sample.hudless = extra.hudless != nullptr;
 #endif
       hr = direct_writer.Submit(addon, chain.Get(), identity, [&] {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const DepthScope scope(traced);
+#else
         const DepthScope scope(delivery);
+#endif
         return present();
       });
       input.depth.guides.Submitted(view);

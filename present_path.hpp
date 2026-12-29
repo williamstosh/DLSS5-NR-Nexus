@@ -8262,9 +8262,12 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               || written_color.scene_motion == scene_feed::Source::RECONSTRUCTED);
       const bool carrier_depth = bound_scene_depth && guide_delivery && guide_delivery->carrier_depth.resource_generation;
       if (scene_motion || carrier_depth) {
-        scene_feed::Refine(target.adaptive_output, target.adaptive_output.generation, target.temporal_source_sequence,
-                           {.motion = scene_motion, .depth = carrier_depth, .motion_source = written_color.scene_motion,
-                            .depth_source = scene_feed::Source::DISCOVERED});
+        scene_feed::Evidence used{.motion = scene_motion, .depth = carrier_depth,
+                                  .motion_source = written_color.scene_motion, .depth_source = scene_feed::Source::DISCOVERED};
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (scene_motion && guide_delivery) used.rules.decode = guide_delivery->motion_decoder;
+#endif
+        scene_feed::Refine(target.adaptive_output, target.adaptive_output.generation, target.temporal_source_sequence, used);
       }
       written_color.RecordScene(target.adaptive_output, target.temporal_source_sequence);
       if (ordinary_depth && bound_depth) stream.ConfirmOrdinaryNrDepth12(written_color);

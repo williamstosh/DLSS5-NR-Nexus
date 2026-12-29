@@ -68,6 +68,7 @@ void __stdcall Exchange(uint32_t bytes, const db::Key* key, db::Evidence event, 
   }
   answer->state = (probe.promote && tally.proven ? db::State::CONFIRMED : probe.state);
   answer->score = (answer->state == db::State::CONFIRMED ? 96 : 55);
+  answer->source = probe.upstream ? db::Source::SHARED : db::Source::LOCAL;
   auto& binding = answer->recipe;
   binding.count = 1;
   switch (key->field) {
@@ -175,6 +176,16 @@ void Replay(Probe test, bool demand = true, ID3D11DeviceContext* context = nullp
     if (!result.confirmed) continue;
     Check(pass.graph.color == 1 && pass.graph.motion == 3 && pass.graph.depth == 2 && pass.graph.history == 5,
           "actual compact input roles");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (demand && test.state == db::State::CONFIRMED && test.motion == 3) {
+      Check(result.motion_rule.direct && result.motion_rule.layout == (test.upstream ? STRAY_FNV : STRAY_CRC)
+                && result.motion_rule.source == (test.upstream ? db::Source::SHARED : db::Source::LOCAL)
+                && result.motion_rule.method == db::RuleUse::Method::TEMPORAL,
+            "actual displayed Stray lookup");
+    } else if (n == 4) {
+      Check(!result.motion_rule.direct, "a missing or replaced binding is not direct");
+    }
+#endif
     const bool bound = n == 6 || (demand && test.state == db::State::CONFIRMED && test.motion == 3);
     if (demand) {
       Check(result.motion == 3 && result.other_motion == (bound ? 0 : 4), "independent motion probe");
@@ -210,7 +221,7 @@ void Directed(ID3D11DeviceContext* context, bool compute, bool depth_only) {
   const auto bind = [&](db::Field field, uint32_t slot) {
     auto& site = rule.Get(field);
     site = {.state = db::State::CONFIRMED, .slot = slot, .method = "shader.srv", .value = "srv",
-            .words = {slot}, .count = 1};
+            .words = {slot}, .count = 1, .source = db::Source::SHARED, .layout = 500 + slot};
   };
   bind(COLOR, 2);
   bind(DEPTH, 4);
@@ -290,8 +301,33 @@ void Directed(ID3D11DeviceContext* context, bool compute, bool depth_only) {
     const auto& last = tracker->scene.last;
     if (n == 6) {
       Check(!last.directedDepth && !last.directedMotion && !proof.confirmed, "non-displayed result kept a directed role");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      Check(!proof.motion_rule.layout && !proof.depth_rule.layout, "offscreen lookups do not reach readers");
+#endif
       continue;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(proof.depth_rule.layout == 504 && proof.depth_rule.direct && proof.depth_rule.source == db::Source::SHARED,
+          "actual directed depth");
+    if (!depth_only) {
+      namespace feed = renodx::addons::dlss5::scene_feed;
+      ue4::Fields fields{.frame = proof.frame, .depth_id = 2, .motion = resources.inputs[3], .depth = resources.inputs[2]};
+      fields.motion_id = 4;
+      proof.Attach(fields);
+      Check(fields.rules.depth.layout == 504 && !fields.rules.motion.layout, "alternate image does not inherit a rule");
+      fields.motion_id = 3;
+      proof.Attach(fields);
+      Check(fields.rules.motion.layout == 507 && fields.rules.motion.direct
+                && fields.rules.motion.method == db::RuleUse::Method::SRV, "selected shader image");
+      const feed::ObservedBase base{.rules = fields.rules};
+      using enum feed::Source;
+      const auto mixed = base.Consumed(feed::Consumer::FG, DISCOVERED, PLANE);
+      Check(mixed.motion.layout == 507 && !mixed.depth.layout
+                && !base.Consumed(feed::Consumer::NR, NVOF, GAME).motion.layout
+                && !base.Consumed(feed::Consumer::GAME_TAA, DISCOVERED, DISCOVERED).depth.layout,
+            "filter each final reader and reject game/estimator fallbacks");
+    }
+#endif
     Check(last.directedDepth == 2 && proof.independent_depth == 2 && !proof.other_depth && !tracker->next_depth,
           "known Z with competing originals and a single draw");
     const auto& source = tracker->SelectedDepth();
@@ -337,7 +373,8 @@ void ProducerOutputs(ID3D11DeviceContext* context, bool compute, db::State state
   auto& temporal = catalog->Add(db::Api::DX11, true, program::Hash::FNV32, 0x2222);
   const auto output = compute ? "shader.uav" : "shader.rtv";
   const auto view = compute ? "uav" : "rtv";
-  writer.Get(MOTION) = {.state = state, .slot = compute ? 0u : 2u, .method = output, .value = view};
+  writer.Get(MOTION) = {.state = state, .slot = compute ? 0u : 2u, .method = output, .value = view,
+                        .source = db::Source::COMBINED, .layout = 0x1111};
   writer.Get(DEPTH) = {.state = state, .slot = compute ? 3u : 0u, .method = output, .value = view};
   temporal.Get(PASS) = {.state = db::State::CONFIRMED, .slot = 2, .method = "shader.output", .value = "uav"};
   temporal.Get(COLOR) = {.state = db::State::CONFIRMED, .slot = 1, .method = "shader.srv", .value = "srv"};
@@ -402,6 +439,11 @@ void ProducerOutputs(ID3D11DeviceContext* context, bool compute, db::State state
       }
       continue;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(proof.motion_rule.layout == 0x1111 && proof.motion_rule.source == db::Source::COMBINED
+              && proof.motion_rule.method == (compute ? db::RuleUse::Method::UAV : db::RuleUse::Method::RTV),
+          "actual producer lookup");
+#endif
     Check(last.directedMotion == read.inputs[3].id && proof.motion == read.inputs[3].id && !proof.other_motion,
           "actual producer output did not win over the other motion view");
     Check(last.directedDepth == 2 && proof.independent_depth == 2, "producer depth not captured at its reader");
