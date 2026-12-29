@@ -22,7 +22,9 @@ foreach ($taskIndex in 1..3) {
 }
 if ($ExpectedTag -and $ExpectedTag -cne "v$taskVersion") { throw "Tag must equal v$taskVersion" }
 # Only a version with explicitly authored highlights requires an exact generated header.
-& (Join-Path $PSScriptRoot 'release-highlights.ps1') -Version $taskVersion -SourceRoot $taskRoot -Mode Check
+if (Test-Path -LiteralPath (Join-Path $taskRoot "docs/releases/NR-Nexus-v$taskVersion-highlights.json") -PathType Leaf) {
+    & (Join-Path $PSScriptRoot 'release-highlights.ps1') -Version $taskVersion -SourceRoot $taskRoot -Mode Check
+}
 $taskSource = Get-Content -LiteralPath (Join-Path $taskRoot 'dlssnr.hpp') -Raw
 if (-not $taskSource.Contains('#include "version.h"') -or
     -not $taskSource.Contains('constexpr char kAddonVersion[] = "v" NR_NEXUS_VERSION;')) {
