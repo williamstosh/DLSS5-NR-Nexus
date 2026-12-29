@@ -806,14 +806,15 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
         {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = app_commands + 1}};
     Check(DEPTH_D(QueueSubmit)(queue1, 2, submissions, VK_NULL_HANDLE) == VK_SUCCESS, "two submitted velocity candidates");
     acquire(chain);
-    wsi::AuditRequest request{};
+    wsi::LayoutRequest layouts{};
+    auto& request = layouts.audit;
     auto& fields = request.raster.view.scene;
     fields.depth = {.needed = 1, .device = reinterpret_cast<uintptr_t>(device1),
                     .chain = std::bit_cast<uint64_t>(chain), .queue = reinterpret_cast<uintptr_t>(queue1),
                     .index = 1, .width = 1920, .height = 1080};
     fields.motion_needed = 1;
     request.feedback.accepted_motion = promote;
-    Check(query(&fields.depth, sizeof(request)) && fields.supported && fields.depth.lease && fields.motion.lease
+    Check(query(&fields.depth, promote ? sizeof(request) : sizeof(layouts)) && fields.supported && fields.depth.lease && fields.motion.lease
               && request.depth_key && (request.facts & wsi::AuditRequest::DIRECTION_KNOWN) && fields.depth.reversed,
           "extended query retains submitted primary D and direction");
     release_snapshot(fields.depth);
@@ -822,6 +823,8 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
       Check(fields.motion.generation == promote && !request.other_motion.lease,
             "motion audit promotes the runner-up without a second steady lease");
     } else {
+      Check(layouts.motion_layout && layouts.other_motion_layout && layouts.motion_layout != layouts.other_motion_layout,
+            "different pass bindings keep distinct structural readings across the WSI boundary");
       Check(request.other_motion.lease && request.other_motion.buffer != fields.motion.buffer
                 && request.other_motion.generation != fields.motion.generation,
             "submitted runner-up retains its own buffer, identity and lease");

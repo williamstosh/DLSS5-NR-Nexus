@@ -37,6 +37,7 @@ struct VulkanMotionCandidate {
   uint32_t row_bytes = 0;
   uint64_t generation = 0;
   std::shared_ptr<void> hold;
+  uint64_t motion_layout = 0;
 };
 
 // The WSI observes the game's draws, independently of a successful D

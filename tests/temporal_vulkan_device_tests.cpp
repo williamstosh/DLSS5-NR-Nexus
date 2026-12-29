@@ -209,6 +209,87 @@ void CheckDxvkRaster() {
   check(!census.Selected(2));
 }
 
+void CheckVulkanAttachmentRules() {
+  struct Rule {
+    vk_rules::Key key;
+    vk_rules::Recipe recipe;
+  };
+  static std::array<Rule, 4> records;
+  static unsigned reads = 0, located = 0, proven = 0, conflicts = 0;
+  static vk_rules::State state = vk_rules::State::UNKNOWN;
+  vk_rules::exchange.store(+[](uint32_t, const vk_rules::Key* key, vk_rules::Evidence evidence,
+                              const vk_rules::Recipe* recipe, vk_rules::Reading* reading) noexcept {
+    if (evidence == vk_rules::Evidence::LOOKUP) {
+      ++reads;
+      for (const auto& record : records) {
+        if (record.key.layout == key->layout && record.key.field == key->field && record.key.format == key->format
+            && std::strcmp(record.key.method, key->method) == 0) {
+          reading->state = state;
+          reading->recipe = record.recipe;
+        }
+      }
+    } else if (evidence == vk_rules::Evidence::LOCATED) {
+      if (located < records.size()) records[located] = {*key, *recipe};
+      ++located;
+    } else if (evidence == vk_rules::Evidence::PROVEN) {
+      ++proven;
+    } else if (evidence == vk_rules::Evidence::CONTRADICTION) {
+      ++conflicts;
+    }
+  });
+  constexpr VkExtent2D output{1920, 1080};
+  AttachmentDepthUse scene{.key = 31, .extent = {1280, 720}, .draws = 180, .clear = 0.f,
+      .format = VK_FORMAT_D32_SFLOAT, .site = {.index = 2, .count = 3, .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL},
+      .peer_format = VK_FORMAT_R16G16_SFLOAT, .peer_index = 1};
+  AttachmentDepthCensus census;
+  census.Advance(output, false, std::span{&scene, 1});
+  census.Review({.sequence = 1, .accepted_depth = scene.key});
+  census.Review({.sequence = 1, .accepted_depth = scene.key});
+  if (reads != 4 || located != 4 || proven != 3 || records[0].key.api != vk_rules::Api::VULKAN
+      || records[0].key.format != scene.format || !records[0].key.layout)
+    throw std::runtime_error("submitted Vulkan attachment learning lost the binding or credited a comparison twice");
+
+  state = vk_rules::State::CONFIRMED;
+  census = {};
+  scene.key = 72;
+  scene.clear.reset();
+  auto other = scene;
+  other.key = 73;
+  other.draws *= 2;
+  other.peer_index = 0;
+  other.extent = output;
+  const std::array candidates{other, scene};
+  for (unsigned frame = 0; frame < 300; ++frame) {
+    census.Advance(output, false, candidates);
+    if (!census.Selected(scene.key) || census.OtherDepth(other.key))
+      throw std::runtime_error("a matching scene attachment should not periodically sample another pass");
+  }
+  if (reads != 12 || !census.End(scene).reversed.value_or(false))
+    throw std::runtime_error("a stable Vulkan binding repeated lookup or lost its known clear direction");
+  scene.clear = 1.f;
+  if (census.End(scene).reversed != false) throw std::runtime_error("actual Vulkan clear must override a rule immediately");
+  census.Advance(output, false, std::span{&scene, 1});
+  census.Advance(output, false, std::span{&scene, 1});
+  if (conflicts != 1) throw std::runtime_error("depth polarity conflict must retire only the stale field");
+  census.Advance(output, true, candidates);
+  if (census.Ready() || census.End(scene).wanted || reads != 12)
+    throw std::runtime_error("scene bindings must not override an active Vulkan SDK depth");
+
+  other = scene;
+  other.key = 73;
+  other.draws *= 2;
+  census = {};  // Start in the existing discovery warm-up window.
+  census.Advance(output, false, std::array{other, scene});
+  if (!census.Selected(other.key) || !census.OtherDepth(scene.key))
+    throw std::runtime_error("identical attachment layouts still require the original comparison");
+  state = vk_rules::State::LEARNING;
+  census = {};
+  census.Advance(output, false, candidates);
+  if (!census.Selected(other.key) || !census.OtherDepth(scene.key))
+    throw std::runtime_error("an unconfirmed attachment must preserve discovery");
+  vk_rules::exchange.store(nullptr);
+}
+
 void CheckAttachmentDepthCensus() {
   AttachmentDepthCensus census;
   constexpr VkExtent2D output{1920, 1080};
@@ -420,6 +501,7 @@ int wmain(int argument_count, wchar_t** arguments) {
   try {
     CheckNativeDepthBarrierLifetime();
     CheckAttachmentDepthCensus();
+    CheckVulkanAttachmentRules();
     CheckDxvkRaster();
     CheckDirectPresentWait();
     CheckMfgWindowTeardown();

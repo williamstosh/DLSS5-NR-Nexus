@@ -555,7 +555,7 @@ class DepthSource {
 #endif
 
   bool Request(DepthRequest& request, MotionCandidate* motion = nullptr, SceneProjection* projection = nullptr,
-               RasterRequest* raster = nullptr, AuditRequest* audit = nullptr) noexcept try {
+               RasterRequest* raster = nullptr, AuditRequest* audit = nullptr, LayoutRequest* layouts = nullptr) noexcept try {
     std::lock_guard lock(mutex_);
     if (request.action == DepthRequest::Action::RELEASE) {
       if (!request.lease) return false;
@@ -748,8 +748,12 @@ class DepthSource {
     if (best_motion) {
       motion_key_ = best_motion->use.key;
       *motion = lease(*best_motion);
+      if (layouts) layouts->motion_layout = best_motion->use.site.Layout(best_motion->format, best_motion->use.peer_format);
     }
-    if (other_motion) audit->other_motion = lease(*other_motion);
+    if (other_motion) {
+      audit->other_motion = lease(*other_motion);
+      if (layouts) layouts->other_motion_layout = other_motion->use.site.Layout(other_motion->format, other_motion->use.peer_format);
+    }
     if (!best) return best_motion || (audit && (measured.draws.moved || measured.draws.still));
     if (other_depth) {
       audit->other_depth = lease(*other_depth);
@@ -1111,7 +1115,8 @@ class DepthSource {
         if (a.index >= attachments.size()) continue;
         const auto view = motion_views_.find(attachments[a.index]);
         if (view == motion_views_.end() || view->second.format != a.format) continue;
-        ChooseMotion(motion, record->second->other_motion, view->second, area, interval, a.layout, a.load);
+        ChooseMotion(motion, record->second->other_motion, view->second, area, interval,
+            {.index = a.index, .count = static_cast<uint32_t>(attachments.size()), .layout = a.layout}, a.load);
       }
     }
     if (!want_depth_ || entry == passes_.end()) return;
@@ -1119,7 +1124,7 @@ class DepthSource {
     if (a.index >= attachments.size()) return;
     const auto view = views_.find(attachments[a.index]);
     if (view == views_.end() || view->second.format != a.format) return;
-    ChooseDepth(command, *record->second, view->second, area, interval, a);
+    ChooseDepth(command, *record->second, view->second, area, interval, a, static_cast<uint32_t>(attachments.size()));
     if (pass.image && a.load == VK_ATTACHMENT_LOAD_OP_CLEAR && info->pClearValues && a.index < info->clearValueCount)
       pass.use.clear = info->pClearValues[a.index].depthStencil.depth;
   }
@@ -1130,7 +1135,7 @@ class DepthSource {
   }
 
   void ChooseMotion(Pass& motion, Pass& other, const View& v, VkRect2D area, uint64_t interval,
-                    VkImageLayout layout, VkAttachmentLoadOp load) {
+                    const scene::AttachmentSite& site, VkAttachmentLoadOp load) {
     const auto resource = motion_images_.find(v.image);
     if (resource == motion_images_.end() || resource->second.format != v.format) return;
     const auto& image = resource->second;
@@ -1139,8 +1144,8 @@ class DepthSource {
         || uint64_t(area.offset.x) + area.extent.width > image.extent.width
         || uint64_t(area.offset.y) + area.extent.height > image.extent.height) return;
     if (motion.image == v.image || other.image == v.image) return;
-    Pass candidate{.use = {.key = image.key, .extent = area.extent}, .image = v.image, .format = v.format,
-        .layout = layout, .aspects = VK_IMAGE_ASPECT_COLOR_BIT, .origin = area.offset, .frame = interval};
+    Pass candidate{.use = {.key = image.key, .extent = area.extent, .site = site}, .image = v.image, .format = v.format,
+        .layout = site.layout, .aspects = VK_IMAGE_ASPECT_COLOR_BIT, .origin = area.offset, .frame = interval};
     if (load == VK_ATTACHMENT_LOAD_OP_CLEAR) candidate.use.clear = 0.f;
     const auto rank = [&](const Pass& pass) { return MotionRank(pass.use.key, pass.format); };
     if (!motion.image || rank(candidate) > rank(motion)) std::swap(candidate, motion);
@@ -1148,7 +1153,7 @@ class DepthSource {
   }
 
   void ChooseDepth(VkCommandBuffer command, Recording& recording, const View& v, VkRect2D area, uint64_t interval,
-                   const scene::ClassicDepthAttachment& a, bool dynamic = false, bool same_stencil = false) {
+                   const scene::ClassicDepthAttachment& a, uint32_t count, bool dynamic = false, bool same_stencil = false) {
     const auto resource = images_.find(v.image);
     if (resource == images_.end() || resource->second.format != a.format || (!dynamic && resource->second.samples != a.samples)) return;
     const auto& image = resource->second;
@@ -1169,7 +1174,10 @@ class DepthSource {
       if (!scene::AttachmentDepthLayout(a.format, a.final_layout, aspects)) return;
     }
     auto& pass = recording.pass;
-    pass = {.use = {.key = image.key, .extent = area.extent, .format = a.format}, .image = v.image, .format = a.format,
+    pass = {.use = {.key = image.key, .extent = area.extent, .format = a.format,
+                    .site = {.index = (dynamic ? VK_ATTACHMENT_UNUSED : a.index), .count = count,
+                             .layout = a.final_layout, .samples = image.samples, .dynamic = dynamic}},
+        .image = v.image, .format = a.format,
         .layout = a.final_layout, .aspects = aspects, .origin = area.offset, .frame = interval,
         .samples = image.samples, .image_extent = {image.extent.width, image.extent.height},
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1201,11 +1209,13 @@ class DepthSource {
     const bool suspended = (info->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
     auto& motion = recording.motion;
     if (want_motion_ && info->pColorAttachments) {
-      for (const auto& color : std::span(info->pColorAttachments, info->colorAttachmentCount)) {
+      for (uint32_t index = 0; index < info->colorAttachmentCount; ++index) {
+        const auto& color = info->pColorAttachments[index];
         if (!color.imageView || (!suspended && color.storeOp != VK_ATTACHMENT_STORE_OP_STORE)) continue;
         const auto view = motion_views_.find(color.imageView);
         if (view == motion_views_.end()) continue;
-        ChooseMotion(motion, recording.other_motion, view->second, area, interval, color.imageLayout,
+        ChooseMotion(motion, recording.other_motion, view->second, area, interval,
+                     {.index = index, .count = info->colorAttachmentCount, .layout = color.imageLayout, .dynamic = true},
                      resumed ? VK_ATTACHMENT_LOAD_OP_LOAD : color.loadOp);
       }
       recording.other_motion.use.suspended = motion.use.suspended = suspended;
@@ -1223,7 +1233,7 @@ class DepthSource {
     const bool joint = stencil && stencil->imageView == z->imageView && stencil->imageLayout == z->imageLayout;
     ChooseDepth(command, recording, view->second, area, interval,
                 {.format = view->second.format, .final_layout = z->imageLayout,
-                 .load = resumed ? VK_ATTACHMENT_LOAD_OP_LOAD : z->loadOp}, true, joint);
+                 .load = resumed ? VK_ATTACHMENT_LOAD_OP_LOAD : z->loadOp}, info->colorAttachmentCount, true, joint);
     auto& pass = recording.pass;
     if (!pass.image) return false;
     pass.use.suspended = suspended;
@@ -1395,7 +1405,9 @@ class DepthSource {
     const auto it = recordings_.find(command);
     if (it == recordings_.end()) return;
     auto& recording = *it->second;
-    const auto pass = std::exchange(recording.pass, Pass{});
+    auto pass = std::exchange(recording.pass, Pass{});
+    pass.use.peer_format = recording.motion.format;
+    pass.use.peer_index = recording.motion.use.site.index;
     const bool watching = pass.image && recording.camera_epoch && recording.camera_epoch == camera.Epoch();
     if (watching) vk_camera::PassEnds(command);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1437,6 +1449,7 @@ class DepthSource {
       if (copy) {
         auto& observed = Observe(recording, motion.frame,
             {.use = motion.use, .format = motion.format, .draws = plan.plan.Draws(), .motion = true});
+        observed.use.peer_format = pass.format;
         record_snapshot(motion, observed);
         if (observed.plane || observed.scratch) primary = motion.use.key;
       }

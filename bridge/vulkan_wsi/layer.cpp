@@ -729,7 +729,8 @@ extern "C" BOOL WINAPI NRNexusVulkanDepthV1(DepthRequest* request, uint32_t size
 #else
   constexpr bool probe = false;
 #endif
-  auto* audit = size == sizeof(AuditRequest) ? reinterpret_cast<AuditRequest*>(request) : nullptr;
+  auto* layouts = (size == sizeof(LayoutRequest) ? reinterpret_cast<LayoutRequest*>(request) : nullptr);
+  auto* audit = (layouts || size == sizeof(AuditRequest) ? reinterpret_cast<AuditRequest*>(request) : nullptr);
   auto* raster = audit || size == sizeof(RasterRequest) ? reinterpret_cast<RasterRequest*>(request) : nullptr;
   const bool extended = raster || size == sizeof(CameraRequest);
   const bool scene = request && (extended || size == sizeof(SceneRequest)) && request->action == DepthRequest::Action::SEAL;
@@ -760,7 +761,8 @@ extern "C" BOOL WINAPI NRNexusVulkanDepthV1(DepthRequest* request, uint32_t size
       audit->depth_key = 0;
       audit->other_motion = audit->other_depth = {};
     }
-    return owner->depth.Request(*request, fields->motion_needed ? &fields->motion : nullptr, projection, raster, audit);
+    if (layouts) layouts->motion_layout = layouts->other_motion_layout = 0;
+    return owner->depth.Request(*request, fields->motion_needed ? &fields->motion : nullptr, projection, raster, audit, layouts);
   }
   return owner->depth.Request(*request);
 }

@@ -104,7 +104,8 @@ inline VulkanScene SealScene(reshade::api::command_queue* queue, reshade::api::s
   if (!query || !queue || !chain || queue->get_device() != chain->get_device()
       || queue->get_device()->get_api() != reshade::api::device_api::vulkan) return {};
   using Audit = vulkan_wsi::AuditRequest;
-  Audit audit{.feedback = feedback};
+  vulkan_wsi::LayoutRequest layouts{.audit = {.feedback = feedback}};
+  auto& audit = layouts.audit;
   auto& raster = audit.raster;
   auto& extended = raster.view;
   raster.flags = (camera_needed ? vulkan_wsi::RasterRequest::CAMERA : 0u)
@@ -125,7 +126,10 @@ inline VulkanScene SealScene(reshade::api::command_queue* queue, reshade::api::s
     }
   }
   bool accepted = false;
-  if (depth_needed || motion_needed) accepted = query(&request, sizeof(audit)) != FALSE;
+  if (depth_needed || motion_needed) {
+    if (motion_needed) accepted = query(&request, sizeof(layouts)) != FALSE;
+    if (!fields.supported) accepted = query(&request, sizeof(audit)) != FALSE;
+  }
   if (!fields.supported && depth_needed) accepted = query(&request, sizeof(raster)) != FALSE;
   if (!fields.supported && camera_needed && depth_needed) accepted = query(&request, sizeof(extended)) != FALSE;
   if (!fields.supported && motion_needed) accepted = query(&request, sizeof(fields)) != FALSE;
@@ -165,15 +169,15 @@ inline VulkanScene SealScene(reshade::api::command_queue* queue, reshade::api::s
         .generation = other.generation, .hold = std::move(lease), .key = other.generation,
         .reversed_known = (audit.facts & Audit::OTHER_DIRECTION_KNOWN) != 0};
   }
-  const auto read_motion = [&](const vulkan_wsi::MotionCandidate& motion, VulkanMotionCandidate& result) {
+  const auto read_motion = [&](const vulkan_wsi::MotionCandidate& motion, uint64_t layout, VulkanMotionCandidate& result) {
     if (auto lease = hold(motion.lease)) {
       result = {.buffer = std::bit_cast<VkBuffer>(motion.buffer), .format = static_cast<VkFormat>(motion.format),
           .extent = {motion.width, motion.height}, .row_bytes = motion.row_bytes,
-          .generation = motion.generation, .hold = std::move(lease)};
+          .generation = motion.generation, .hold = std::move(lease), .motion_layout = layout};
     }
   };
-  read_motion(fields.motion, scene.motion);
-  read_motion(audit.other_motion, scene.other_motion);
+  read_motion(fields.motion, layouts.motion_layout, scene.motion);
+  read_motion(audit.other_motion, layouts.other_motion_layout, scene.other_motion);
   return scene;
 }
 

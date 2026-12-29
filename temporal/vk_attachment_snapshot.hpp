@@ -143,6 +143,7 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
                                 area.extent.width, area.extent.height);
     if (!guides.candidate.buffer) return false;
     guides.candidate_key = candidate_key;
+    if (observation) guides.motion_layout = observation->site.Layout(format, observation->peer_format);
     record->velocity_rank = velocity_rank;
     record->discovery_generation = generation;
     record->depth_draws = draws;

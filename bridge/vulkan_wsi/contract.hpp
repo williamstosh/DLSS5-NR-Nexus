@@ -97,6 +97,13 @@ struct AuditRequest {
 static_assert(sizeof(AuditRequest) == 416 && offsetof(AuditRequest, raster) == 0
               && std::is_standard_layout_v<AuditRequest> && std::is_trivially_copyable_v<AuditRequest>);
 
+struct LayoutRequest {
+  AuditRequest audit;
+  uint64_t motion_layout = 0, other_motion_layout = 0;
+};
+static_assert(sizeof(LayoutRequest) == 432 && offsetof(LayoutRequest, audit) == 0
+              && std::is_standard_layout_v<LayoutRequest> && std::is_trivially_copyable_v<LayoutRequest>);
+
 #if defined(NR_NEXUS_DEV_CONTROL)
 // Read-only, opt-in query. The 80-byte source and release calls stay unchanged.
 struct DepthProbe {

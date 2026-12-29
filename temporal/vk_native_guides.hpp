@@ -46,6 +46,7 @@ struct NativeGuides {
   uint64_t reference_sequence = 0;
   NativeGuidePlane other_candidate, other_depth;
   uint64_t other_candidate_key = 0;
+  uint64_t motion_layout = 0, other_motion_layout = 0;
   bool other_depth_inverted = false;
   bool depth_phase = false;  // A measured D phase can be in a different row domain than SDK M.
 
@@ -74,6 +75,7 @@ struct NativeGuides {
       candidate_key = 0;
       other_candidate = {};
       other_candidate_key = 0;
+      motion_layout = other_motion_layout = 0;
       camera = {};
     }
     if (!plan.native_motion) {

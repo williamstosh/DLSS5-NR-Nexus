@@ -1703,6 +1703,7 @@ struct __declspec(uuid("6a3f1e52-8c1d-4b7e-9f2a-5d0c3b4e7a91")) ComputeShadow {
     uint32_t offset = 0;
     ::scene_feed::vulkan_observer::JitterUse jitter;
     bool suspended = false;
+    temporal_backend::vulkan::AttachmentSite site;
   } attachment_depth_pass, attachment_motion_pass, alternate_motion_pass;
   uint32_t attachment_depth_draws = 0;
   std::shared_ptr<GuideSubmitProof> attachment_depth_recording;
@@ -2054,7 +2055,8 @@ inline bool ObserveAttachmentDrawIndirect(reshade::api::command_list* list, resh
 }
 
 inline void SelectVelocityAttachment(VkDevice device, ComputeShadow& shadow, const NativeDepthPassMetadata::View& view,
-                                     VkImageLayout layout, VkRect2D area, bool cleared) {
+                                     VkImageLayout layout, VkRect2D area, bool cleared,
+                                     uint32_t index, uint32_t count, bool dynamic) {
   auto& current = shadow.attachment_motion_pass;
   auto& other = shadow.alternate_motion_pass;
   auto rank = VelocityRankVk(view.format);
@@ -2079,7 +2081,8 @@ inline void SelectVelocityAttachment(VkDevice device, ComputeShadow& shadow, con
     }
   }
   *dest = {.image = view.image, .format = view.format, .range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-             .layout = layout, .area = area, .first_draw = shadow.attachment_depth_draws};
+             .layout = layout, .area = area, .first_draw = shadow.attachment_depth_draws,
+             .site = {.index = index, .count = count, .layout = layout, .dynamic = dynamic}};
   if (cleared) dest->clear = 0.f;
 }
 
@@ -2143,18 +2146,22 @@ inline bool BeginDynamicAttachments(VkCommandBuffer commands, const VkRenderingI
         // of the view, even if the backing image contains other subresources.
         pass = {.image = v.image, .view = {reinterpret_cast<uint64_t>(z->imageView)}, .format = v.format,
                 .range = {aspects, 0, 1, 0, 1}, .layout = z->imageLayout, .area = area,
-                .first_draw = shadow->attachment_depth_draws};
+                .first_draw = shadow->attachment_depth_draws,
+                .site = {.count = info->colorAttachmentCount, .layout = z->imageLayout, .dynamic = true}};
         if (!resumed && z->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) pass.clear = z->clearValue.depthStencil.depth;
         StartDepthObservation(device, commands, pass);
       }
     }
   }
   if (info->pColorAttachments) {
-    for (const auto& a : std::span(info->pColorAttachments, info->colorAttachmentCount)) {
+    for (uint32_t index = 0; index < info->colorAttachmentCount; ++index) {
+      const auto& a = info->pColorAttachments[index];
       if (!a.imageView || (!suspend && a.storeOp != VK_ATTACHMENT_STORE_OP_STORE)) continue;
       const auto view = native_depth_pass.views.find({device, a.imageView});
-      if (view != native_depth_pass.views.end())
-        SelectVelocityAttachment(device, *shadow, view->second, a.imageLayout, area, !resumed && a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      if (view != native_depth_pass.views.end()) {
+        SelectVelocityAttachment(device, *shadow, view->second, a.imageLayout, area,
+            !resumed && a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR, index, info->colorAttachmentCount, true);
+      }
     }
   }
   if (suspend) {
@@ -2252,7 +2259,8 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo
         if (a.index >= attachments.size()) continue;
         const auto view = native_depth_pass.views.find({dev, attachments[a.index]});
         if (view == native_depth_pass.views.end() || view->second.format != a.format) continue;
-        SelectVelocityAttachment(dev, *sh, view->second, a.layout, info.renderArea, a.cleared);
+        SelectVelocityAttachment(dev, *sh, view->second, a.layout, info.renderArea, a.cleared,
+            a.index, static_cast<uint32_t>(attachments.size()), false);
       }
     }
     if (pass == native_depth_pass.passes.end()) return;
@@ -2319,7 +2327,8 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo
       auto& candidate = sh->attachment_depth_pass;
       candidate = {.image = v.image, .view = {reinterpret_cast<uint64_t>(attachments[a.index])},
           .format = v.format, .range = {aspects, 0, 1, 0, 1},
-          .layout = a.final_layout, .area = area, .first_draw = sh->attachment_depth_draws};
+          .layout = a.final_layout, .area = area, .first_draw = sh->attachment_depth_draws,
+          .site = {.index = a.index, .count = static_cast<uint32_t>(attachments.size()), .layout = a.final_layout}};
       if (a.load == VK_ATTACHMENT_LOAD_OP_CLEAR && info.pClearValues && a.index < info.clearValueCount) {
         candidate.clear = info.pClearValues[a.index].depthStencil.depth;
       }
@@ -2358,7 +2367,9 @@ inline void EndNativeDepthPass(VkCommandBuffer commands) try {
     if (!draws && !field->clear) continue;
     const AttachmentDepthUse use{.key = reinterpret_cast<uint64_t>(field->image), .extent = field->area.extent,
                                  .draws = draws, .clear = field->clear, .format = field->format, .jitter = field->jitter,
-                                 .suspended = field->suspended, .primary_saved = primary_saved};
+                                 .suspended = field->suspended, .primary_saved = primary_saved,
+                                 .site = field->site, .peer_format = (field == &pass ? velocity.format : pass.format),
+                                 .peer_index = (field == &pass ? velocity.site.index : pass.site.index)};
     const bool saved = RecordAttachmentDepth(commands, field->image, field->format, field->range, field->layout,
                                               field->area, std::nullopt, 0, &use);
     if (field == &velocity) primary_saved = saved;
