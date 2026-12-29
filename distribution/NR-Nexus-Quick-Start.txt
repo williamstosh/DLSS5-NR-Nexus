@@ -86,7 +86,7 @@ For detailed installation, updates, uninstall, settings and troubleshooting, ope
    Vulkan 安装器会将特效放到实际搜索路径；若提示跳过该特效，请按上方着色器文件夹步骤操作，
    确保只有一份生效的 NR Nexus.fx。
 3. 进入游戏，通常按 Home 打开 ReShade，进入 Add-ons > NR Nexus。
-   在“画质 > 全链路方案”选择“均衡”，一起设置 NR、DLSS 超分、场景输入和补帧。
+   在“画质 > 全链路方案”选择“均衡”，一起设置 NR、DLSS 超分、场景感知和补帧。
    在同一场景对比 NR 开／关。补帧可独立使用，建议先在“补帧输入（高级）”中选“自动”。
    SDR 游戏可单独开启 HDR，无需开启 NR。先打开 Windows HDR，关闭其他 SDR 转 HDR 方案。
    在“画质 > 处理与兼容性 > SDR 转 HDR”中选择 RenoFX、RenoFX + HAnS 或 NVIDIA TrueHDR。

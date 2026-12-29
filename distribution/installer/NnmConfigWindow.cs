@@ -215,7 +215,6 @@ namespace NexusSetup
                                 caption+=" · 0 = "+T("No extra FPS cap");
                             if(f.Key.StartsWith("NRIndependentXeFGDynamic",StringComparison.Ordinal))caption="XeSS-FG · "+caption;
                             if(f.Key.StartsWith("NRIndependentVFGDynamic",StringComparison.Ordinal))caption="VFG · "+caption;
-                            if(f.Key=="NRSceneFeed")caption+=" · "+T("Depth and motion");
                             if(f.Key=="NRAmdFlowRefinement"||f.Key=="NRNvofPreset")
                                 children.Children.Add(Label(T(f.Key=="NRNvofPreset"?"NVIDIA Optical Flow":"AMD FidelityFX"),14,Muted));
                         }
