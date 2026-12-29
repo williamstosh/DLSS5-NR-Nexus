@@ -247,7 +247,11 @@ void CheckDepthSnapshots(ID3D11DeviceContext* context, ID3D11Texture2D* staging)
       Check(restored == predicate && !expected, "restore predicate after pre-discard snapshot");
       context->ClearDepthStencilView(view.Get(), D3D11_CLEAR_DEPTH, far_z, 0);
       capture.Draw(surface, 1, !reversed, true, active);
-      Check(capture.Finish(context, &use, 1, surface.id, false) == surface.id
+      // Valid current pre-discard snapshots remain usable if the graph
+      // cannot link this depth to an explicit color edge. Keep the directly
+      // linked variants and exercise the upstream picker on the same data.
+      const auto linked = (samples == 1 && !reversed ? 0 : surface.id);
+      Check(capture.Finish(context, &use, 1, linked) == surface.id
             && capture.image.reversed == reversed && capture.image.samples.Count == samples
             && feed::MotionAudit::DecodeDepth(context, capture.image, frame.width, frame.height),
             "a smaller second segment retains the selected slice and its depth convention");

@@ -346,8 +346,8 @@ class DepthSource {
   }
 
   uint64_t Finish(ID3D11DeviceContext* context, const depth_policy::DepthUse* uses, size_t count,
-                  uint64_t displayed_depth, bool incomplete, uint64_t isolated_depth = 0,
-                  DepthExport available = {}, uint64_t preferred = 0) noexcept {
+                  uint64_t displayed_depth, uint64_t isolated_depth = 0,
+                  DepthExport available = {}, uint64_t preferred = 0, bool other_output = false) noexcept {
     // CloseStats uses the graph as a preference for the depth picker. An
     // opaque post-process can hide the color path after a valid DSV copy.
     const bool predicted = turns_.Turns() && selected_ && picker_.Main();
@@ -356,8 +356,9 @@ class DepthSource {
     const bool on_turn = predicted && turn;
     const auto main = on_turn ? picker_.Main() : picker_.Update(uses, count, preferred);
     const auto direct = displayed_depth ? displayed_depth : isolated_depth;
-    const auto picked = direct ? direct : (on_turn ? selected_ : main);
-    const auto depth = direct || incomplete ? picked : 0;
+    // The graph may prefer a different known depth; without that evidence,
+    // the upstream picker still identifies a usable current depth segment.
+    const auto depth = direct ? direct : (other_output ? 0 : (on_turn ? selected_ : main));
     // The picker retains the last target through gaps. Only a live
     // alternative should keep the discovery window out of cooldown.
     following = depth && selected_ != depth && std::any_of(uses, uses + count, [depth](const auto& use) {
@@ -393,7 +394,7 @@ class DepthSource {
     source_.Reset();
     owner = context;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    observation = {.targets = static_cast<uint32_t>(count), .bound = !!selected_, .picked = selected_ && selected_ == picked,
+    observation = {.targets = static_cast<uint32_t>(count), .bound = !!selected_, .picked = selected_ && selected_ == depth,
                    .visible = !!displayed_depth, .invalid = invalid_, .copied = copied_, .pre_clear = copied_ && !capture};
     if (copied_) observation.camera = image.camera_evidence;
     for (size_t i = 0; i < count; ++i) {

@@ -760,6 +760,33 @@ class Tracker {
         }
       }
     }
+    // Geometry written directly to a different target is an observed
+    // competing view only if the interval has no intervening image path.
+    // Opaque post-processing may legitimately leave the selected depth
+    // without a direct link even when other parts of the graph resolve.
+    const auto selected = depth_source.Selected();
+    const auto probing = probe_depth ? probe_depth->Selected() : 0;
+    bool other_output = false, other_probe = false;
+    const auto* shown = depth_source.enabled && (selected || probing) ? writes_[current_].Find(displayed) : nullptr;
+    if (depth_source.enabled && (selected || probing) && displayed && (!shown || shown->id != displayed)
+        && !scene.trace.Incomplete()) {
+      bool image_path = false;
+      for (size_t i = 0; i < scene.trace.Size(); ++i) {
+        const auto& step = scene.trace.At(i);
+        if (step.kind != graph::Kind::Geometry && step.kind != graph::Kind::Clear) {
+          image_path = true;
+          break;
+        }
+        if (!step.depth || (step.depth != selected && step.depth != probing)) continue;
+        for (uint32_t w = 0; w < step.writes; ++w) {
+          const auto color = step.write[w];
+          if (color == step.depth || color == displayed) continue;
+          other_output |= step.depth == selected;
+          other_probe |= step.depth == probing;
+        }
+      }
+      if (image_path) other_output = other_probe = false;
+    }
     FollowHistories(displayed, pool.data());
     scene.Finish(displayed, pool.data(), candidates, frame.sequence);
     const auto& last = scene.last;
@@ -770,8 +797,8 @@ class Tracker {
       proof.other_motion = velocity.other;
     }
     if (depth_source.enabled && context) {
-      // A complete path can exclude a different output. A gap in a
-      // later shader does not undo the depth pick for this frame.
+      // Prefer a directly related depth when the graph identifies one.
+      // An absent graph edge does not invalidate the current depth pick.
       uint64_t visible = 0;
       if (displayed && !last.incomplete) {
         const auto preferred = scene.Preferred(false, frame.sequence);
@@ -786,8 +813,9 @@ class Tracker {
       // pass without any color binding has no edge into the color graph.
       if (!displayed || local_depths != 1 || last.HasLinks(false)) standalone = 0;
       proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible,
-                                                    displayed && last.incomplete, standalone, available,
-                                                    scene.Preferred(false, frame.sequence));
+                                                    standalone, available,
+                                                    scene.Preferred(false, frame.sequence),
+                                                    other_output && !last.visited && !last.incomplete);
       // CloseStats, Capture and Discovery::Alternative. A burst compares
       // one other linked plane, with its own direction, on this same frame.
       // A camera with a rotating set of DSVs must not compete with itself.
@@ -796,7 +824,8 @@ class Tracker {
       if (probe_depth) {
         const auto probe = probe_depth->Selected();
         const auto candidate = probe && displayed && (!last.HasLinks(false) || last.Linked(probe)) ? probe : 0;
-        const auto saved = probe_depth->Finish(context, depths.data(), depth_count, candidate, false);
+        const auto saved = probe_depth->Finish(context, depths.data(), depth_count, candidate, 0, {}, 0,
+                                               other_probe && !last.visited && !last.incomplete);
         if (!proof.independent_depth && saved && (!available.texture || saved == visible)
             && (!visible || saved == visible)) proof.independent_depth = saved;
         else if (saved != proof.independent_depth) proof.other_depth = saved;
