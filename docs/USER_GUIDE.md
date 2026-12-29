@@ -50,6 +50,8 @@ NNM does not take over an RHI-managed installation. Use **Update**, **Uninstall*
 
 NNM checks the official stable Release for a newer Manager when opened. Choose **Update Manager** when it appears, review the version and download size, and confirm. NNM verifies the published SHA-256, replaces only its own executable, then restarts. A failed download or replacement preserves the prior Manager and your per-game files and settings. You can also check manually in **Settings**.
 
+The Release includes the standalone portable Manager EXE and its matching `.exe.sha256` file. The footer Wiki and Discord icons open the official help and community. In **Feedback**, edit the report and preview and select any relevant log or configuration attachments. **Save ZIP** exports the redacted bundle locally; attach it yourself to GitHub or Discord. Nothing is uploaded automatically.
+
 #### 3. Install, upgrade or remove manually (alternative)
 
 1. Close the game, back up existing add-ons, settings and DLLs, then download and extract the [Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Find the actual game EXE; it may be under `Binaries/Win64`.
@@ -1293,6 +1295,8 @@ RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹�
 NNM 不接管 RHI 管理的安装。退出游戏后，可管理本次安装的**更新／卸载／恢复**；借用、共享和外部修改的组件按实际归属保留。**设置**支持匹配的官方离线资产，按版本保留已核验的 Release 元数据，断网重启后不会将已安装游戏退回旧版本；卸载和恢复依据实际安装记录。**问题反馈**提供可编辑的脱敏预览，可复制或打开公开问题草稿，不会自动提交或上传。已有 v2.3.0 及手动 ZIP 方法仍见下文。
 
 NNM 打开时会检查 GitHub 官方稳定版本中是否有新版管理器。出现**更新管理器**后核对版本及下载大小，确认即可；NNM 核验发布资产的 SHA-256，仅更新管理器 EXE 并重新启动。下载或替换失败时保留原管理器，同时保留游戏文件和设置。也可在**设置**中手动检查管理器更新。
+
+发布页同时提供独立便携管理器 EXE 和同名 `.exe.sha256` 校验文件。管理器底部的 Wiki 与 Discord 图标可打开官方帮助与社区。选择**反馈**，编辑报告，并逐个预览、勾选需要的日志或配置附件；点击**保存 ZIP**只在本地导出脱敏包，手动在 GitHub 或 Discord 附加提交。不会自动上传。
 
 #### 3. 手动安装、升级或卸载（备选）
 
