@@ -1819,11 +1819,17 @@ inline int Segmented(const char* id, const char* const* english, int count,
         if (ImGui::Selectable(labels[i], i == current)) clicked = i;
         controller::Track(id, static_cast<unsigned>(i + 1), disabled == nullptr || !disabled[i]);
         ImGui::EndDisabled();
-        ItemTooltip("%s", option_tips != nullptr ? Tr(option_tips[i]) : labels[i]);
+        if (disabled != nullptr && disabled[i] && option_tips != nullptr)
+          UnavailableItemTooltip("%s", Tr(option_tips[i]));
+        else
+          ItemTooltip("%s", option_tips != nullptr ? Tr(option_tips[i]) : labels[i]);
       }
       ImGui::EndCombo();
     } else if (current >= 0 && current < count) {
-      ItemTooltip("%s", option_tips != nullptr ? Tr(option_tips[current]) : labels[current]);
+      if (disabled != nullptr && disabled[current] && option_tips != nullptr)
+        UnavailableItemTooltip("%s", Tr(option_tips[current]));
+      else
+        ItemTooltip("%s", option_tips != nullptr ? Tr(option_tips[current]) : labels[current]);
     }
     return clicked;
   }
@@ -1848,9 +1854,12 @@ inline int Segmented(const char* id, const char* const* english, int count,
     // After the segment's colours pop: a tooltip draws its text in the
     // current ImGuiCol_Text, and the selected segment's is the window
     // background, which on the popup's dark fill left the text unreadable.
-    if (option_tips != nullptr)
-      ItemTooltip("%s", Tr(option_tips[i]));
-    else if (tooltip != nullptr)
+    if (option_tips != nullptr) {
+      if (disabled != nullptr && disabled[i])
+        UnavailableItemTooltip("%s", Tr(option_tips[i]));
+      else
+        ItemTooltip("%s", Tr(option_tips[i]));
+    } else if (tooltip != nullptr)
       ItemTooltip("%s", labels[i]);
   }
   ImGui::PopID();
