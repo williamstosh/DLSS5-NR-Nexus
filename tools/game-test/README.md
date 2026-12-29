@@ -553,6 +553,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
   - `Route` 区分无对应提交、当前列表、合并输入前缀、保留直接快照和其他队列（`none/list/display/direct/foreign`）。比对 `Queue/PriorQueue`、`Local*`、`Prior*` 和合并后结果定位跨列表交付。`selection=transform` 表示需要显示转换，`redraw=recorded` 仅说明命令已录制。
 - `StandaloneFsrGenerate` 在 FSR 插帧回调记录实际调度结果。用 `Frontend/Epoch/Sequence/ColorVersion` 关联源帧，按 `BackendSequence` 对齐后端。`SourceHudless` 是转换前图层，`Hudless` 是后端使用的图层，零值表示未提供。对照 `Base`、三种格式、`ColorSpace`、`TransferFunction`、`Transformed` 和 `SeparateGui` 判断交付方式。`SdkResult=0` 表示调度成功，GPU 完成与送显另查。
 - `SceneLayerStagedProbe` 记录跨设备候选纹理、实际格式、检测原因和交付目标。按对应代次、序号和资源继续核对 `StandaloneXeFGGuideSource` 的颜色变化及可用图层，再核对 `StandaloneXeFGGuideAccepted` 的输入、实际标签、格式和输出色彩空间。未提供色彩空间时为 `UINT32_MAX`。采集、识别、SDK 接受和物理送显分别统计。
+- `StandaloneXeFGIngressPrepare` 中的 `HudlessConverted` 表示输入队列已将 scRGB 无 HUD 原图直接转为私有 PQ 快照。按同一进程的 `Epoch/Sequence/PresentId` 和资源对应 `HudlessSource`、`HudlessSnapshot` 与后续 SDK 标签。转换失败或仅有复制时，继续查提交和标签结果。
+- `SceneMotionReading` 记录运动读法的开始、当前画面确认及失效。按同一 PID、`StartQpc/Layout/Format` 关联，用 `ObservedQpc - StartQpc` 除以 QPC 频率计算该候选的实际复验时间。对照 `Hint`（`none/engine/stream/config`）、`Turned`、`Expected/Best`、`Pairs/Skipped` 与 `FlipKnown`。比较冷暖启动时先记录受保护的游戏配置，冷启动不带 `[SceneFeed] LearnedMotion`，暖启动沿用上次真实写出的值。核实进程已更换，启动后使用同一场景与转镜。运行中也会更新配置缓存，单条 `config` 记录不能证明跨启动命中。无 GPU 审核需求的原生调用无需产生这些事件。
+- `SceneCameraOwners11` 按 `Observer` 记录 DX11 源端的相机观察。独立 Bridge 需读取游戏 PID。每 61 个活跃窗口或 `Alone` 变化时上报，`WindowFrames` 为本次跨度，`Resources/MappedResources` 为窗口内不同候选数及其中映射过的数量，`GpuCopies/GpuBytes` 为实际录制的复制数及字节。用 `KnownBytes/Owners/Alone` 查看已知分配尺寸、来源数及收窄状态，`Misses/Turns/Recoveries` 对应未找到的窗口、轮询与恢复。`Skipped` 统计去重前被跳过的请求，不能直接换算为节省的 GPU 复制或耗时。
 
 **稀疏运动的实际消费。** 使用带 NumPy 的项目 Python，先用 [build-filtered-reader.ps1](build-filtered-reader.ps1) 构建当前读器。在已核对的 Stray 4K 同尺寸、墙内第二存档上，可用以下计划配合上面的受保护入口和 `-Scene inside-wall-slot-2`。保留要验证的实际设置，例如游戏内统一 SR、Present 单 Pass NR、独立 XeSS-FG。选项仅启用观测，采集按原流程正常退出并恢复后再归约。
 

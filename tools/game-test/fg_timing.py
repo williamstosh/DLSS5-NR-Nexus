@@ -364,6 +364,7 @@ def etw_int(value):
 SCENE_TASKS = frozenset(("SceneConsumer", "AmdFlowDx11NrUse", "StandaloneXeFGNrEvaluate",
                          "StandaloneXeFGNrCopy11", "StandaloneXeFGGuideSource", "StandaloneXeFGGuideAccepted",
                          "StandaloneFsrGenerate", "SceneLayerDx11Take", "SceneLayerDx12Take", "SceneLayerStagedProbe",
+                         "SceneCameraOwners11", "SceneMotionReading", "StandaloneXeFGIngressPrepare",
                          "StandaloneXeFGGuidePixels", "SceneSparseTransfer", "SceneSparsePixels", "SceneSparseSrEvaluate"))
 
 

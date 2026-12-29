@@ -50,6 +50,7 @@ bool IsVfgTask(std::wstring_view name) {
       || name == L"StandaloneXeFGGuideAccepted" || name == L"StandaloneXeFGGuidePixels"
       || name == L"StandaloneFsrGenerate"
       || name == L"SceneLayerDx11Take" || name == L"SceneLayerDx12Take" || name == L"SceneLayerStagedProbe"
+      || name == L"SceneCameraOwners11" || name == L"SceneMotionReading" || name == L"StandaloneXeFGIngressPrepare"
       || name == L"SceneSparseTransfer" || name == L"SceneSparsePixels" || name == L"SceneSparseSrEvaluate"
       || name == L"StandaloneVfgIntake" || name == L"StandaloneVfgBorrowedCleanPack"
       || name == L"StandaloneVfgModelPackFailure"
