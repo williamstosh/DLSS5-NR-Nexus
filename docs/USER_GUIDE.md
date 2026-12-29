@@ -722,7 +722,7 @@ For garbled Chinese, use the **keyboard button** by the field title or right-cli
 
 **Pending confirmation** means Nexus found no matching NR frame for the selected output and settings in the last two seconds. Earlier frames may have used NR. This status does not indicate whether DLSS is running. If no upscaler is running and the NR position is **After SR** (Upscaled in v2.3.0), open **Quality** and select **Present** instead. If NR is already set to **Present** and remains unconfirmed during gameplay, open **Diagnostics** and compare the support report with `ReShade.log`.
 
-Read NR status, reasons, dimensions, GPU cost and reporting here. Address status issues first, then compare performance; expand **Detailed diagnostics** for more.
+Read NR status, reasons, dimensions, GPU cost and reporting here. The top of **Diagnostics** offers **Report an issue** and the independent **Contribute my game results**. For an issue, enter what happened and the steps to reproduce it, choose the recommended full diagnostics or text-only feedback, and review the selected sanitized files. The full report collects the current game's relevant ReShade logs and INI, effective Nexus configuration, and any applicable Carrier/source or crash logs. Screenshots are off by default and can be reviewed before selecting. Prepare the local ZIP and confirm the selected public details once; choose GitHub or Discord, then drag the file from the opened Explorer location into the platform and submit it yourself. Nexus does not upload your report. GitHub supports ZIPs up to 25 MB; Discord attachments depend on account/server limits (often 10–20 MB). Keep the full local ZIP if a platform limit is reached. If the game will not reach the menu, open the [GitHub issue form](https://github.com/williamstosh/DLSS5-NR-Nexus/issues/new/choose) or the [official Discord section](https://discord.com/channels/1408098019194310818/1571133175827271833), describe the problem, and attach the relevant local ReShade.log and ReShade.ini after reviewing private information.
 
 ##### Persistent performance HUD
 
@@ -1965,6 +1965,8 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 #### 诊断与运行监视器
 
 **待确认**表示 Nexus 在最近两秒内没有找到与当前输出和设置匹配的 NR 帧记录。更早的帧可能已应用 NR；此状态也不表示游戏是否启用了 DLSS。如果游戏没有正在运行的上采样器，且 NR 位置设为 **超分后**（v2.3.0 称为 Upscaled），请在**画质（Quality）**页改选 **呈现**。如果已选 **呈现**，进入实际游戏后仍显示待确认，再打开**诊断**查看支持报告，并对照 `ReShade.log`。
+
+**问题反馈：** 在诊断页顶部选择**反馈问题**，填写实际现象和复现步骤，选择推荐的完整诊断或仅文字反馈，再预览、撤选已脱敏的文件。完整报告收集本游戏相关的 ReShade 日志与 INI、Nexus 实际有效配置，以及适用的源端／Carrier 或崩溃日志；截图默认关闭，可预览后明确选择。准备本地 ZIP 并确认公开范围一次，选择 GitHub 或 Discord 后，从自动打开的资源管理器拖入该平台并自行提交。Nexus 不上传报告。GitHub 支持不超过 25 MB 的 ZIP，Discord 取决于账号／服务器限制（通常 10–20 MB）；超限仍保留本地完整报告。若游戏无法打开菜单，可直接到 [GitHub 问题表单](https://github.com/williamstosh/DLSS5-NR-Nexus/issues/new/choose) 或[官方 Discord 专区](https://discord.com/channels/1408098019194310818/1571133175827271833)，填写问题并在检查私人信息后附上相关本地 ReShade.log、ReShade.ini。场景知识贡献仍是独立入口。
 
 诊断集中显示 NR 状态、原因、工作尺寸、GPU 开销和反馈入口。先解决状态问题，再比较性能；需要细节时展开**详细诊断**。
 

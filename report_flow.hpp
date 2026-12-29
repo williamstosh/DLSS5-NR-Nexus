@@ -17,7 +17,7 @@
 //   3. a review of every file with its size and a checkbox, and the consent
 //      statement (which host, that anyone with the link can download it, when
 //      it is deleted); [Upload & copy link] [Save zip only] [Cancel];
-//   4. optional upload, followed by a separately reviewed public GitHub draft.
+//   4. optional upload, then explicit GitHub or Discord feedback drafts using the approved scope.
 // Nothing leaves the PC without the Upload click.
 //
 // Threads: the panel only reads and writes the flow's state under
@@ -98,6 +98,9 @@ struct Item {
   bool required = false;
   std::string preview;
   bool image = false;
+  std::string reviewed_digest;
+  std::string review_error;
+  report::capture::Metadata evidence{};
 };
 
 inline std::mutex mutex;
@@ -111,6 +114,8 @@ inline std::string summary;  // valid redacted JSON; send appends left_out struc
 inline ReportDiagnosticsSnapshot diagnostics_snapshot;
 inline std::filesystem::path stage;
 inline std::filesystem::path zip;
+inline uint64_t zip_size=0;
+inline std::string zip_digest;
 inline std::filesystem::path preview_file;
 inline std::string link;  // the secret: the panel and the clipboard only
 inline std::string error;
@@ -122,11 +127,27 @@ inline std::string issue_notice;
 inline bool upload_consent = false;
 inline bool public_link_consent = false;
 inline bool public_summary_consent = false;
+inline bool share_attachment_selected=true;
+inline bool public_scope_confirmed=false;
+inline bool public_attachment_consent=false;
+inline bool browser_attempted=false,browser_opened=false;
+inline bool clipboard_attempted=false,clipboard_copied=false;
+inline bool explorer_attempted=false,explorer_opened=false,attachment_changed=false;
 inline bool link_copied = false;
 inline bool capture_requested = false;
 inline bool feature_request = false;
 inline bool force_issue_fallback = false;
+inline report::issue::Destination destination = report::issue::Destination::GITHUB;
+inline bool copy_only = false;
+inline bool public_choice_expanded = false;
+inline bool review_changed = false;
+inline bool share_link_selected = true;
+inline bool share_summary_selected = true;
+inline bool copy_link_only = false;
+inline report::Redaction review_redaction;
+inline std::string report_game;
 inline std::atomic_bool worker_active{false};
+inline std::string authorized_host_setting;
 inline std::string host_setting = report::kDefaultHosts;  // NRReportHost
 
 inline std::atomic<Step> step{Step::kClosed};
@@ -175,6 +196,14 @@ inline bool BeginIssueReport(const char* reason_slug) {
     issue_report::link.clear();
     issue_report::error.clear();
     issue_report::zip.clear();
+    issue_report::zip_size=0;
+    issue_report::zip_digest.clear();
+    issue_report::share_attachment_selected=true;
+    issue_report::public_scope_confirmed=false;
+    issue_report::public_attachment_consent=false;
+    issue_report::browser_attempted=issue_report::browser_opened=false;
+    issue_report::clipboard_attempted=issue_report::clipboard_copied=false;
+    issue_report::explorer_attempted=issue_report::explorer_opened=issue_report::attachment_changed=false;
     issue_report::stage.clear();
     issue_report::summary.clear();
     issue_report::diagnostics_snapshot = {};
@@ -186,6 +215,17 @@ inline bool BeginIssueReport(const char* reason_slug) {
     issue_report::upload_consent = false;
     issue_report::public_link_consent = false;
     issue_report::public_summary_consent = false;
+    issue_report::destination = report::issue::Destination::GITHUB;
+    issue_report::force_issue_fallback = false;
+    issue_report::copy_only = false;
+    issue_report::public_choice_expanded = false;
+    issue_report::review_changed = false;
+    issue_report::share_link_selected = true;
+    issue_report::share_summary_selected = true;
+    issue_report::copy_link_only = false;
+    issue_report::review_redaction = {};
+    issue_report::report_game.clear();
+    issue_report::authorized_host_setting.clear();
     issue_report::link_copied = false;
     issue_report::capture_requested = false;
     issue_report::feature_request = false;
@@ -196,25 +236,46 @@ inline bool BeginIssueReport(const char* reason_slug) {
   return true;
 }
 
-// Shows the zip in Explorer (selected), from a thread that is not the
-// game's: ShellExecute loads shell extensions.  Never in a test session.
-inline void ShowReportZip() {
+// Only the saved attachment is selected in Explorer, never sent to either
+// platform by the plugin. Tests may replace this single local OS boundary.
+inline bool OpenReportAttachmentLocation(const std::filesystem::path& zip) {
+  if(zip.empty()) return false;
+  const HRESULT com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
+  const std::wstring select=L"/select,\"" + zip.wstring() + L"\"";
+  const bool opened=reinterpret_cast<INT_PTR>(
+      ShellExecuteW(nullptr,L"open",L"explorer.exe",select.c_str(),nullptr,SW_SHOWNORMAL))>32;
+  if(SUCCEEDED(com)) CoUninitialize();
+  return opened;
+}
+namespace issue_report {
+inline bool (*select_zip)(const std::filesystem::path&)=OpenReportAttachmentLocation;
+}
+inline bool ShowReportZip() {
   std::filesystem::path zip;
   {
     std::lock_guard lock(issue_report::mutex);
-    zip = issue_report::zip;
+    zip=issue_report::zip;
   }
-  if (zip.empty() || !issue_report::test_reason.empty()) return;
-  const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-  const std::wstring select = L"/select,\"" + zip.wstring() + L"\"";
-  ShellExecuteW(nullptr, L"open", L"explorer.exe", select.c_str(), nullptr, SW_SHOWNORMAL);
-  if (SUCCEEDED(com)) CoUninitialize();
+  if(zip.empty() || (!issue_report::test_reason.empty()&&issue_report::select_zip==OpenReportAttachmentLocation)) return false;
+  std::error_code error;
+  const bool exists=std::filesystem::is_regular_file(zip,error);
+  const bool opened=exists && issue_report::select_zip(zip);
+  std::lock_guard lock(issue_report::mutex);
+  issue_report::explorer_attempted=true;
+  issue_report::explorer_opened=opened;
+  return opened;
 }
-
 inline DWORD WINAPI ShowReportZipMain(void* module) {
   ShowReportZip();
-  issue_report::worker_active = false;
-  FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
+  issue_report::worker_active=false;
+  FreeLibraryAndExitThread(static_cast<HMODULE>(module),0);
+}
+inline void SetReportPublicScope(bool confirmed) {
+  std::lock_guard lock(issue_report::mutex);
+  issue_report::public_scope_confirmed=confirmed;
+  issue_report::public_summary_consent=confirmed&&issue_report::share_summary_selected;
+  issue_report::public_attachment_consent=confirmed&&issue_report::share_attachment_selected&&!issue_report::zip.empty();
+  issue_report::issue_body.clear();
 }
 
 inline bool CopyReportText(std::string_view text) {
@@ -281,7 +342,8 @@ inline void AppendSelectedReportDiagnostics(nlohmann::json& diagnostics, const R
       auto& passes = group["passes"] = nlohmann::json::array();
       for (uint32_t pass = 0; pass < timing.group.count; ++pass) {
         const auto& sample = timing.passes[pass];
-        passes.push_back({{"pass", sample.id + 1}, {"total_us", sample.total_us}, {"evaluate_us", sample.eval_us}});
+        passes.push_back({{"pass", sample.id + 1}, {"total_us", sample.total_us}, {"evaluate_us", sample.eval_us},
+            {"resolved_creation_model",sample.model},{"state",gpu_timers::StateText(sample.state)}});
       }
     }
     groups.push_back(std::move(group));
@@ -352,6 +414,103 @@ inline ReportAdapterResolution ResolveReportAdapter(const LUID& luid) {
 }
 
 // The worker's first job: the F5 capture, then everything the review lists.
+// Worker-side only. Capture stages already-redacted text; an image is an
+// explicitly selected existing capture. The digest binds the exact preview
+// to subsequent final export, not a new collection/admission requirement.
+inline void SealReportReview(std::vector<issue_report::Item>* items) {
+  for (auto& item : *items) {
+    item.required = false;
+    if (item.file.empty()) {
+      item.include = false;
+      continue;
+    }
+    item.reviewed_digest = report::FileDigestHex(item.file, BCRYPT_SHA256_ALGORITHM);
+    if (item.reviewed_digest.empty()) {
+      item.include = false;
+      item.review_error = "Attachment unavailable";
+    }
+  }
+}
+
+// The lock denies writes and replacements while the exact bytes are checked
+// and read. Never export bytes from a second unlocked lookup of the preview.
+struct ReportReadLock {
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  explicit ReportReadLock(const std::filesystem::path& path)
+      : handle(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+  ~ReportReadLock() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+  ReportReadLock(const ReportReadLock&) = delete;
+  ReportReadLock& operator=(const ReportReadLock&) = delete;
+};
+
+inline bool ReadReportText(const issue_report::Item& item, std::string* text,const report::Redaction& redaction) {
+  std::ifstream source(item.file, std::ios::binary | std::ios::ate);
+  if (!source || source.tellg() < 0 || source.tellg() > static_cast<std::streamoff>((std::max<uint64_t>)(issue_report::kTextTailBytes + 1024, item.bytes))) return false;
+  const auto size = static_cast<size_t>(source.tellg());
+  std::string bytes(size, '\0');
+  source.seekg(0);
+  source.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  if (source.gcount() != static_cast<std::streamsize>(bytes.size())) return false;
+  if (std::filesystem::path(item.entry).extension() == ".json") {
+    return report::RedactJson(bytes, redaction, text);
+  }
+  *text = report::RedactText(bytes, redaction);
+  return true;
+}
+
+// A changed file is not silently included under a previous upload decision.
+// Only the affected preview is refreshed; all other staged data is retained.
+inline void RefreshReportReviewItem(issue_report::Item* item, const std::filesystem::path& stage, size_t index,
+                                    std::string_view digest, std::string* summary,const report::Redaction& redaction) {
+  item->review_error.clear();
+  if (digest.empty()) {
+    item->include = false;
+    item->reviewed_digest.clear();
+    item->preview.clear();
+    item->review_error = "Attachment unavailable";
+    return;
+  }
+  if (item->image) {
+    std::error_code error;
+    item->bytes = std::filesystem::file_size(item->file, error);
+    item->reviewed_digest = digest;
+    item->include = false;
+    item->review_error = "Image changed; preview and select it again.";
+    if (error) item->reviewed_digest.clear();
+    return;
+  }
+  std::string text;
+  if (!ReadReportText(*item, &text,redaction)) {
+    item->include = false;
+    item->reviewed_digest.clear();
+    item->preview.clear();
+    item->review_error = "Attachment could not be sanitized";
+    return;
+  }
+  // Keep the original changed stage file private; expose only a newly
+  // sanitized preview. This never changes the captured game's own files.
+  std::filesystem::path file = stage / ("review-" + std::to_string(index) + "-" + std::to_string(GetTickCount64()) + ".txt");
+  std::ofstream out(file, std::ios::binary | std::ios::trunc);
+  out.write(text.data(), static_cast<std::streamsize>(text.size()));
+  out.close();
+  if (!out.good()) {
+    item->include = false;
+    item->reviewed_digest.clear();
+    item->review_error = "Attachment unavailable";
+    return;
+  }
+  item->file = std::move(file);
+  item->bytes = text.size();
+  item->preview = text.substr(0, 65536);
+  item->reviewed_digest = report::FileDigestHex(item->file, BCRYPT_SHA256_ALGORITHM);
+  if (item->reviewed_digest.empty()) {
+    item->include = false;
+    item->review_error = "Attachment unavailable";
+  }
+  if (item->entry == "report.json") *summary = std::move(text);
+}
+
 inline void RunReportCaptureJob() {
   using issue_report::Step;
   ReportDiagnosticsSnapshot snapshot;
@@ -359,6 +518,11 @@ inline void RunReportCaptureJob() {
     std::lock_guard lock(issue_report::mutex);
     snapshot = issue_report::diagnostics_snapshot;
   }
+  std::filesystem::path base = renodx::utils::path::GetReShadeBasePath();
+  if (base.empty()) base = AddonDirectory();
+  const auto request = report::capture::ResolveRequest(snapshot.source_identity, snapshot.carrier, base,
+                                          std::filesystem::path(lastgasp::crash_log_path));
+  Log(reshade::log::level::info, request.log_marker);
   const int64_t started_ns = SteadyNowNs();
   issue_report::capture_started_ns = started_ns;
   screenshot::internal::FinishedCapture capture;
@@ -393,16 +557,28 @@ inline void RunReportCaptureJob() {
       "NR-REPORT v1 capture result=" + result + " ms=" + std::to_string(capture_ms)
           + " serial=" + std::to_string(capture.serial));
   if (issue_report::cancel) {
-    issue_report::step = Step::kClosed;
+    const auto redaction=report::capture::RequestRedaction(request);
+    {
+      std::lock_guard lock(issue_report::mutex);
+      issue_report::review_redaction=redaction;
+      issue_report::report_game=report::RedactText(report::capture::GameName(request),redaction);
+      issue_report::description=report::RedactText(issue_report::description,redaction);
+      issue_report::reproduction=report::RedactText(issue_report::reproduction,redaction);
+    }
+    issue_report::step = Step::kDone;
     Log(reshade::log::level::info, "NR-REPORT v1 outcome=cancelled step=capture");
     return;
   }
   issue_report::step = Step::kCollecting;
 
   // Everything below is file IO into <ReShade folder>\DLSS5 Reports.
-  const report::Redaction redaction = report::SystemRedaction();
-  std::filesystem::path base = renodx::utils::path::GetReShadeBasePath();
-  if (base.empty()) base = AddonDirectory();
+  const report::Redaction redaction = report::capture::RequestRedaction(request);
+  auto collected = report::capture::Collect(request);
+  snapshot.report_game=report::capture::GameName(request);
+  if (snapshot.report_game=="unknown" && !collected.source_game.empty()) {
+    snapshot.report_game=collected.source_game;
+  }
+  report::capture::AppendStoredConfig(&snapshot.effective_config,collected,snapshot.carrier);
   SYSTEMTIME now{};
   GetLocalTime(&now);
   char stamp[32];
@@ -419,60 +595,50 @@ inline void RunReportCaptureJob() {
   }
 
   std::vector<issue_report::Item> items;
-  const auto read_text = [](const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) return std::string();
-    const auto size = static_cast<uint64_t>((std::max)(in.tellg(), std::streampos(0)));
-    const uint64_t skipped = size > issue_report::kTextTailBytes ? size - issue_report::kTextTailBytes : 0;
-    std::string text(static_cast<size_t>(size - skipped), '\0');
-    in.seekg(static_cast<std::streamoff>(skipped));
-    in.read(text.data(), static_cast<std::streamsize>(text.size()));
-    text.resize(static_cast<size_t>((std::max)(in.gcount(), std::streamsize(0))));
-    return skipped == 0 ? text
-                        : "[the first " + std::to_string(skipped) + " bytes are left out]\n" + text;
-  };
-  const auto add_text = [&](const char* label, const std::string& entry, std::string_view text) {
-    if (text.empty()) return;
-    const std::string redacted = report::RedactText(text, redaction);
-    const std::filesystem::path file = stage / std::filesystem::path(entry).filename();
-    std::ofstream out(file, std::ios::binary | std::ios::trunc);
-    out.write(redacted.data(), static_cast<std::streamsize>(redacted.size()));
-    if (!out.good()) throw std::runtime_error("A report text file could not be written.");
-    items.push_back({label, entry, file, redacted.size(), true, false, redacted.substr(0, 65536)});
-  };
-  const std::string support = BuildSupportReport(snapshot);
-  // i18n: begin - the review step's file labels, drawn through ui::Tr
-  add_text("Support report",
-           "support-report.txt", support);  // i18n: skip
-  // i18n: end
-  // ReShade writes ReShade.log beside ReShade.ini, or ReShade.log1..9 when
-  // another process holds it: the newest is this session's.
-  std::filesystem::path reshade_log;
-  std::filesystem::file_time_type newest{};
-  for (int suffix = 0; suffix <= 9; ++suffix) {
-    const std::filesystem::path candidate =
-        base / (suffix == 0 ? std::string("ReShade.log") : "ReShade.log" + std::to_string(suffix));
-    const auto written = std::filesystem::last_write_time(candidate, ignored);
-    if (!ignored && (reshade_log.empty() || written > newest)) {
-      reshade_log = candidate;
-      newest = written;
+  const auto add_evidence = [&](report::capture::Evidence evidence) {
+    issue_report::Item item{.label=evidence.label,.entry=std::move(evidence.entry),
+                            .evidence=std::move(evidence.meta)};
+    if (item.evidence.availability=="available") {
+      std::string sanitized;
+      if (evidence.json) {
+        if (!report::RedactJson(evidence.text,redaction,&sanitized)) {
+          item.review_error="Attachment could not be sanitized";
+        }
+      } else {
+        sanitized=report::RedactText(evidence.text,redaction);
+      }
+      if (item.review_error.empty()) {
+        const auto file=stage/std::filesystem::path(item.entry);
+        std::error_code error;
+        std::filesystem::create_directories(file.parent_path(),error);
+        std::ofstream out(file,std::ios::binary|std::ios::trunc);
+        out.write(sanitized.data(),static_cast<std::streamsize>(sanitized.size()));
+        out.close();
+        if (out.good()&&!error) {
+          item.file=file;
+          item.bytes=sanitized.size();
+          item.preview=sanitized.substr(0,65536);
+        } else {
+          item.review_error="Attachment unavailable";
+        }
+      }
     }
-    ignored.clear();
+    if(item.file.empty())item.include=false;
+    items.push_back(std::move(item));
+  };
+  const auto owner = snapshot.carrier ? "carrier" : "game";
+  const std::string support = BuildSupportReport(snapshot);
+  add_evidence({.label="Support report",.entry="support-report.txt",.text=support,
+    .meta={.owner=owner,.availability="available",.session="current_session_confirmed",
+        .original_bytes=support.size(),.captured_filetime=report::capture::Now()}});
+  const auto effective=snapshot.effective_config.dump(2,' ',false,nlohmann::json::error_handler_t::replace);
+  add_evidence({.label="Effective Nexus settings",.entry="nexus-effective-config.json",.text=effective,
+    .meta={.owner=owner,.availability="available",.session="current_config_owner",
+        .original_bytes=effective.size(),.captured_filetime=snapshot.effective_config.value("captured_filetime_utc",uint64_t(0))},.json=true});
+  for (auto& evidence:collected.items) {
+    add_evidence(std::move(evidence));
   }
-  const std::string log_text = reshade_log.empty() ? std::string() : read_text(reshade_log);
   // i18n: begin - the review step's file labels, drawn through ui::Tr
-  add_text("ReShade log",
-           "logs/ReShade.log", log_text);  // i18n: skip
-  add_text("ReShade settings (ReShade.ini)",
-           "logs/ReShade.ini", read_text(base / "ReShade.ini"));  // i18n: skip
-  // The last-gasp crash reporter's log (lastgasp.hpp), appended sessions and
-  // all.  Skipped when the addon never opened it, so a clean session ships
-  // without the entry.
-  if (!lastgasp::crash_log_path.empty()) {
-    add_text("Crash log (" NR_NEXUS_NAME ")",
-             "logs/RenoDX-DLSS5-crash.log",  // i18n: skip
-             read_text(std::filesystem::path(lastgasp::crash_log_path)));
-  }
   // The capture's PNG when it wrote one, else its JPEG; the entry keeps the
   // extension (ours: .png or .jpg, ASCII).
   const auto add_image = [&](const char* label, const char* entry, const std::filesystem::path& file) {
@@ -489,8 +655,11 @@ inline void RunReportCaptureJob() {
             capture.model_diagnostic ? "capture/MODEL_INPUT" : "capture/NR_OFF",  // i18n: skip
             capture.pre_image);
   if (!capture.meta.empty()) {
-    add_text("Capture details",
-             "capture/capture.meta.txt", read_text(capture.meta));  // i18n: skip
+    auto meta=report::capture::ReadText(capture.meta);
+    meta.meta.owner=owner;
+    meta.meta.session="current_session_confirmed";
+    add_evidence({.label="Capture details",.entry="capture/capture.meta.txt",
+                   .text=std::move(meta.text),.meta=std::move(meta.meta)});  // i18n: skip
   }
   // i18n: end
 
@@ -525,9 +694,12 @@ inline void RunReportCaptureJob() {
                      + report::JsonString(__DATE__ " " __TIME__) + ", \"md5\": "
                      + report::JsonString(report::FileDigestHex(addon_path, BCRYPT_MD5_ALGORITHM))
                      + "}");
-  field("game", "{\"exe\": " + report::JsonString(GameExeName()) + ", \"api\": "
-                    + report::JsonString(verdict.api) + ", \"path\": "
-                    + report::JsonString(verdict.path) + "}");
+  const std::string source_api = snapshot.carrier ? collected.source_api : (verdict.api ? verdict.api : "unknown");
+  field("game", nlohmann::json{{"exe",snapshot.report_game},
+      {"api",source_api.empty()?"unknown":source_api},
+      {"output_api",verdict.api},{"output_owner",owner},{"path",verdict.path},
+      {"source_bits",request.game.bits? nlohmann::json(request.game.bits):nlohmann::json(nullptr)},
+      {"source_generation",snapshot.source_identity? nlohmann::json(snapshot.source_identity->generation):nlohmann::json(nullptr)}}.dump());
   // Frame totals are not an observation of the selected output.
   field("verdict", "{\"state\": " + report::JsonString(NrStateName(verdict.state))
                        + ", \"stage\": " + report::JsonString(verdict.StageName())
@@ -605,14 +777,9 @@ inline void RunReportCaptureJob() {
            + "." + std::to_string(version.dwBuildNumber) + (revision_known ? "." + std::to_string(revision) : "");
     }
   }
-  std::string reshade_version;
-  if (const size_t at = log_text.find("ReShade version '"); at != std::string::npos) {
-    const size_t begin = at + std::strlen("ReShade version '");
-    reshade_version = log_text.substr(begin, log_text.find('\'', begin) - begin);
-  }
-  field("system", "{\"gpu\": " + report::JsonString(gpu) + ", \"driver\": "
-                      + report::JsonString(driver) + ", \"os\": " + report::JsonString(os)
-                      + ", \"reshade\": " + report::JsonString(reshade_version) + "}");
+  const std::string& reshade_version=collected.output_version;
+  field("system", nlohmann::json{{"gpu",gpu},{"driver",driver},{"os",os},
+          {"reshade",reshade_version},{"reshade_source",collected.source_version}}.dump());
   const auto& loader = NgxLoaderView();
   field("nr_runtime", "{\"sha256\": " + report::JsonString(loader.nr_sha256)
                           + ", \"reference_match\": "
@@ -713,23 +880,39 @@ inline void RunReportCaptureJob() {
     diagnostics["colour"]["restore_scope"] = static_cast<uint32_t>(present_restore_configuration.scope.scope);
   }
   AppendSelectedReportDiagnostics(diagnostics, snapshot.output);
+  diagnostics["current_receipts"]=snapshot.current_receipts;
   diagnostics["permissions"] = {{"screenshots", issue_report::capture_requested ? "authorized" : "not_authorized"},
       {"hardware_diagnostics", "authorized_local_collection"}, {"network_upload", "not_authorized"},
       {"public_report_link", "not_authorized"}};
   field("diagnostics", diagnostics.dump());
   json += "\n}\n";
+  issue_report::Item summary_item{
+    .label="Summary: version, status, settings, GPU and driver", .entry="report.json",
+    .evidence={.owner=owner,.availability="available",.session="current_session_confirmed",
+        .original_bytes=json.size(),.captured_filetime=report::capture::Now()}};
   std::string redacted_json;
-  if (!report::RedactJson(json, redaction, &redacted_json)) {
-    throw std::runtime_error("Report JSON could not be sanitized.");
+  if (report::RedactJson(json,redaction,&redacted_json)) {
+    json=std::move(redacted_json);
+    const auto file=stage/"report.json";
+    std::ofstream preview(file,std::ios::binary|std::ios::trunc);
+    preview.write(json.data(),static_cast<std::streamsize>(json.size()));
+    preview.close();
+    if(preview.good()) {
+      summary_item.file=file;
+      summary_item.bytes=json.size();
+      summary_item.preview=json;
+    } else {
+      summary_item.review_error="Attachment unavailable";
+    }
+  } else {
+    summary_item.review_error="Attachment could not be sanitized";
   }
-  json = std::move(redacted_json);
-  {
-    std::ofstream preview(stage / "report.json", std::ios::binary | std::ios::trunc);
-    preview.write(json.data(), static_cast<std::streamsize>(json.size()));
-    if (!preview.good()) throw std::runtime_error("The report summary could not be written.");
+  if(summary_item.file.empty()) {
+    summary_item.include=false;
+    json="{\"schema\":\"renodx-dlss5-report/1\"}";
   }
   const std::string public_summary = std::string(NR_NEXUS_NAME " ") + kAddonVersion
-      + " | API=" + verdict.api + " | NR=" + NrStateName(verdict.state) + " | path=" + verdict.path
+      + " | API=" + (source_api.empty()? "unknown":source_api) + " | NR=" + NrStateName(verdict.state) + " | path=" + verdict.path
       + " | DLSSNR=" + (NgxLoaderView().nr_requirements.file_version.empty()
           ? std::string("unavailable") : NgxLoaderView().nr_requirements.file_version)
       + " | Native FG owner=" + (native_fg_owns.load() ? "yes" : "no")
@@ -740,17 +923,23 @@ inline void RunReportCaptureJob() {
       + " | ReShade=" + (reshade_version.empty() ? "unavailable" : reshade_version);
   if (issue_report::cancel) {
     std::filesystem::remove_all(stage);
-    issue_report::step = Step::kClosed;
+    {
+      std::lock_guard lock(issue_report::mutex);
+      issue_report::report_game=report::RedactText(snapshot.report_game,redaction);
+      issue_report::description=report::RedactText(issue_report::description,redaction);
+      issue_report::reproduction=report::RedactText(issue_report::reproduction,redaction);
+      issue_report::stage.clear();
+    }
+    issue_report::step = Step::kDone;
     return;
   }
 
   uint64_t total = json.size();
   for (const issue_report::Item& item : items) total += item.bytes;
   // i18n: begin - the review step's file labels, drawn through ui::Tr
-  items.insert(items.begin(),
-               issue_report::Item{"Summary: version, status, settings, GPU and driver",
-                                  "report.json", stage / "report.json", json.size(), true, true, json});  // i18n: skip
+  items.insert(items.begin(),std::move(summary_item));  // i18n: skip
   // i18n: end
+  SealReportReview(&items);
   const size_t files = items.size();
   std::string hosts = issue_report::test_url.empty() ? std::string() : "test";
   {
@@ -763,6 +952,10 @@ inline void RunReportCaptureJob() {
     issue_report::items = std::move(items);
     issue_report::summary = std::move(json);
     issue_report::public_summary = report::RedactText(public_summary, redaction);
+    issue_report::report_game = report::RedactText(snapshot.report_game, redaction);
+    issue_report::review_redaction = redaction;
+    issue_report::description = report::RedactText(issue_report::description, redaction);
+    issue_report::reproduction = report::RedactText(issue_report::reproduction, redaction);
     issue_report::stage = stage;
   }
   Log(reshade::log::level::info,
@@ -781,23 +974,22 @@ inline void RunReportSendJob() {
   std::string json;
   std::filesystem::path stage;
   std::string host_setting;
+  report::Redaction redaction;
   {
     std::lock_guard lock(issue_report::mutex);
+    redaction=issue_report::review_redaction;
     items = issue_report::items;
     json = issue_report::summary;
     stage = issue_report::stage;
-    host_setting = issue_report::host_setting;
+    host_setting = issue_report::authorized_host_setting;
   }
-  std::string left_out = "[";
-  for (const issue_report::Item& item : items) {
-    if (!item.include) left_out += (left_out.size() > 1 ? ", " : "") + report::JsonString(item.entry);
-  }
-  auto document = nlohmann::json::parse(json);
-  document["left_out"] = nlohmann::json::parse(left_out + "]");
-  document["diagnostics"]["permissions"]["network_upload"] = issue_report::upload.load() ? "authorized" : "not_authorized";
-  if (!report::RedactJson(document.dump(2), report::SystemRedaction(), &json)) {
-    throw std::runtime_error("Report JSON could not be sanitized.");
-  }
+  // One locked verification/read per selected attachment. A changed file
+  // returns to review, rather than expanding the existing authorization.
+  bool changed = false;
+  nlohmann::json included = nlohmann::json::array();
+  nlohmann::json left_out = nlohmann::json::array();
+  nlohmann::json selected_metadata = nlohmann::json::array();
+  bool include_summary = false;
   const std::filesystem::path reports = stage.parent_path().parent_path();
   const std::filesystem::path zip = reports / ("renodx-dlss5-" + stage.filename().string() + ".zip");
   uint64_t zip_bytes = 0;
@@ -805,32 +997,85 @@ inline void RunReportSendJob() {
   {
     report::ZipWriter writer(stage / "archive.zip");
     bool attachments_valid = true;
-    writer.AddBytes("report.json", json.data(), json.size());
-    for (const issue_report::Item& item : items) {
+    for (size_t index = 0; index < items.size() && attachments_valid; ++index) {
+      auto& item = items[index];
       if (issue_report::cancel) break;
-      if (!item.include || item.required) continue;
-      if (item.image) {
-        if (!writer.AddFile(item.entry, item.file)) break;
+      if (!item.include) {
+        left_out.push_back(item.entry);
+        continue;
+      }
+      ReportReadLock lock(item.file);
+      const auto digest = lock.handle == INVALID_HANDLE_VALUE ? std::string{} :
+          report::FileDigestHex(item.file, BCRYPT_SHA256_ALGORITHM);
+      if (digest.empty() || digest != item.reviewed_digest) {
+        RefreshReportReviewItem(&item, stage, index, digest, &json, redaction);
+        changed = true;
+        continue;
+      }
+      if (item.entry == "report.json") {
+        include_summary = ReadReportText(item, &json,redaction);
+        if (!include_summary) {
+          item.include = false;
+          item.review_error = "Attachment could not be sanitized";
+          changed = true;
+          continue;
+        }
+      } else if (item.image) {
+        attachments_valid = writer.AddFile(item.entry, item.file);
       } else {
-        // A staged file opened for review can be edited. Re-sanitize at the final export boundary.
-        std::ifstream source(item.file, std::ios::binary | std::ios::ate);
-        if (!source || source.tellg() < 0 || source.tellg() > static_cast<std::streamoff>(issue_report::kTextTailBytes + 1024)) {
-          attachments_valid = false;
-          break;
+        std::string text;
+        if (!ReadReportText(item, &text,redaction)) {
+          item.include = false;
+          item.review_error = "Attachment could not be sanitized";
+          changed = true;
+          continue;
         }
-        std::string text(static_cast<size_t>(source.tellg()), '\0');
-        source.seekg(0);
-        source.read(text.data(), static_cast<std::streamsize>(text.size()));
-        if (source.gcount() != static_cast<std::streamsize>(text.size())) {
-          attachments_valid = false;
-          break;
-        }
-        const std::string redacted = report::RedactText(text, report::SystemRedaction());
-        if (!writer.AddBytes(item.entry, redacted.data(), redacted.size())) break;
+        attachments_valid = writer.AddBytes(item.entry, text.data(), text.size());
+      }
+      included.push_back(item.entry);
+      const auto& evidence = item.evidence;
+      if (!evidence.owner.empty()) {
+        selected_metadata.push_back({{"entry", item.entry}, {"owner", evidence.owner},
+          {"availability", evidence.availability}, {"session", evidence.session},
+          {"original_bytes", evidence.original_bytes}, {"captured_filetime", evidence.captured_filetime},
+          {"modified_filetime", evidence.modified_filetime}, {"truncated", evidence.truncated}});
       }
     }
-    packed = writer.Finish() && attachments_valid && !issue_report::cancel.load();
+    if (!changed && attachments_valid && !issue_report::cancel) {
+      auto document = include_summary ? nlohmann::json::parse(json)
+          : nlohmann::json{{"schema", "renodx-dlss5-report/1"}};
+      document["included"] = included;
+      document["left_out"] = left_out;
+      if (!selected_metadata.empty()) document["attachment_metadata"] = std::move(selected_metadata);
+      if (include_summary) {
+        std::lock_guard lock(issue_report::mutex);
+        document["description"] = issue_report::description;
+        document["reproduction"] = issue_report::reproduction;
+        document["diagnostics"]["permissions"]["network_upload"] = issue_report::upload.load() ? "authorized" : "not_authorized";
+      }
+      std::string final_json;
+      if (!report::RedactJson(document.dump(2), redaction, &final_json)) {
+        throw std::runtime_error("Report JSON could not be sanitized.");
+      }
+      attachments_valid = writer.AddBytes("report.json", final_json.data(), final_json.size());
+    }
+    packed = writer.Finish() && attachments_valid && !changed && !issue_report::cancel.load();
     zip_bytes = writer.Bytes();
+  }
+  if (changed && !issue_report::cancel) {
+    std::error_code cleanup_error;
+    std::filesystem::remove(stage / "archive.zip", cleanup_error);
+    std::lock_guard lock(issue_report::mutex);
+    issue_report::items = std::move(items);
+    issue_report::summary = std::move(json);
+    issue_report::upload_consent = false;
+    issue_report::public_link_consent = false;
+    issue_report::public_summary_consent = false;
+    issue_report::public_scope_confirmed=false;
+    issue_report::public_attachment_consent=false;
+    issue_report::review_changed = true;
+    issue_report::step = Step::kReview;
+    return;
   }
   std::error_code ignored;
   if (packed) {
@@ -839,9 +1084,14 @@ inline void RunReportSendJob() {
   }
   std::filesystem::remove_all(stage, ignored);
   // Explicitly saved ZIPs, including legacy reports, are never pruned automatically.
+  const auto actual_size=packed?std::filesystem::file_size(zip,ignored):0;
+  const auto digest=packed?report::FileDigestHex(zip,BCRYPT_SHA256_ALGORITHM):std::string{};
   {
     std::lock_guard lock(issue_report::mutex);
     issue_report::zip = packed ? zip : std::filesystem::path();
+    issue_report::zip_size=ignored?0:actual_size;
+    issue_report::zip_digest=digest;
+    issue_report::attachment_changed=false;
   }
   const std::string zip_name = zip.filename().string();
   const auto finish = [&](const char* outcome, const std::string& detail) {
@@ -872,7 +1122,7 @@ inline void RunReportSendJob() {
                                            : std::vector<const report::Host*>{&report::kHosts[0]};
   }
   if (hosts.empty()) {
-    ShowReportZip();
+    // The local ZIP remains available from the explicit Open folder action.
     finish("saved", issue_report::upload ? " hosts=none" : "");
     return;
   }
@@ -906,14 +1156,13 @@ inline void RunReportSendJob() {
       std::lock_guard lock(issue_report::mutex);
       issue_report::error = result.error;
     }
-    ShowReportZip();
+    // The local ZIP remains available from the explicit Open folder action.
     finish("upload_failed", " error=\"" + result.error + "\"");
     return;
   }
-  // The link to the clipboard now, so it is there whether or not the
-  // overlay is open when the upload ends.  A test session leaves the
-  // developer's clipboard alone.
-  const bool copied = !test && CopyReportText(result.link);
+  // Upload authorization is not an instruction to publish or open a page.
+  // Clipboard/browser actions remain explicit after the actual receipt.
+  const bool copied = false;
   {
     std::lock_guard lock(issue_report::mutex);
     issue_report::link = result.link;
@@ -926,39 +1175,61 @@ inline void RunReportSendJob() {
 
 inline void RunReportIssueJob() {
   report::issue::Input input;
-  bool force_fallback = false;
+  bool force_fallback = false, copy_only = false, copy_link_only = false;
+  bool scope_confirmed=false, selected_attachment=false;
+  std::filesystem::path zip;
+  std::string zip_digest;
+  report::Redaction approved_redaction;
+  report::issue::Destination destination;
   {
     std::lock_guard lock(issue_report::mutex);
     input.kind = issue_report::feature_request ? report::issue::Kind::FEATURE : report::issue::Kind::BUG;
-    input.title = issue_report::description.empty() ? std::string(NR_NEXUS_NAME " - ") + GameExeName()
+    input.game = issue_report::report_game;
+    input.title = issue_report::description.empty() ? std::string(NR_NEXUS_NAME " - ") + input.game
                                                    : issue_report::description;
-    input.categories.clear();
     for (size_t i = 0; i < std::size(issue_report::kTicks); ++i) {
       if ((issue_report::ticks >> i) & 1u) input.categories.emplace_back(issue_report::kTicks[i].slug);
     }
-    input.game = GameExeName();
     input.reproduction = issue_report::description + "\n\n" + issue_report::reproduction;
     if (issue_report::public_summary_consent) input.diagnostics = issue_report::public_summary;
     input.include_report_link = issue_report::public_link_consent;
     input.report_link = issue_report::link;
     force_fallback = issue_report::force_issue_fallback;
+    destination = issue_report::destination;
+    copy_only = issue_report::copy_only;
+    copy_link_only = issue_report::copy_link_only;
+    scope_confirmed=issue_report::public_scope_confirmed;
+    selected_attachment=issue_report::public_attachment_consent;
+    zip=issue_report::zip;
+    zip_digest=issue_report::zip_digest;
+    approved_redaction=issue_report::review_redaction;
   }
-  const auto redaction = report::SystemRedaction();
+  if (!copy_only && !copy_link_only && !scope_confirmed) {
+    issue_report::step=Step::kDone;
+    return;
+  }
+  const auto& redaction=approved_redaction;
+  const bool changed=selected_attachment && (zip_digest.empty() || report::FileDigestHex(zip,BCRYPT_SHA256_ALGORITHM)!=zip_digest);
+  input.attach_zip=selected_attachment&&!changed;
   input.title = report::RedactText(input.title, redaction);
   input.game = report::RedactText(input.game, redaction);
   input.reproduction = report::RedactText(input.reproduction, redaction);
   input.diagnostics = report::RedactText(input.diagnostics, redaction);
-  auto draft = report::issue::BuildDraft(input);
-  if (force_fallback) { draft.url = report::issue::NEW_ISSUE_URL; draft.fallback = true; }
+  auto draft = report::issue::BuildDraft(input, destination);
+  if (force_fallback && destination == report::issue::Destination::GITHUB) {
+    draft.url = report::issue::NEW_ISSUE_URL;
+    draft.fallback = true;
+  }
   bool copied = false;
   bool opened = false;
+  bool clipboard_attempted=false,browser_attempted=false;
   const bool test = !issue_report::test_reason.empty();
   const bool substituted = issue_report::copy_draft != CopyReportText || issue_report::open_browser != ShellExecuteW;
   if (!test || issue_report::copy_draft != CopyReportText) {
-    copied = issue_report::copy_draft(draft.body);
+    clipboard_attempted=true;
+    copied = issue_report::copy_draft(copy_link_only ? input.report_link : draft.body);
   }
-  if (!test || issue_report::open_browser != ShellExecuteW) {
-    // Keep a full manual fallback even if GitHub ignores a form prefill or the browser is offline.
+  if (!copy_only && !copy_link_only && (!test || issue_report::open_browser != ShellExecuteW)) {
     const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, draft.url.data(),
                                           static_cast<int>(draft.url.size()), nullptr, 0);
     if (length > 0) {
@@ -966,23 +1237,37 @@ inline void RunReportIssueJob() {
       MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, draft.url.data(),
                           static_cast<int>(draft.url.size()), url.data(), length);
       const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+      browser_attempted=true;
       opened = reinterpret_cast<INT_PTR>(issue_report::open_browser(
           nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
       if (SUCCEEDED(com)) CoUninitialize();
     }
   }
+  if (!copy_only && !copy_link_only && input.attach_zip) {
+    ShowReportZip();
+  }
   {
     std::lock_guard lock(issue_report::mutex);
-    issue_report::issue_body = std::move(draft.body);
+    issue_report::clipboard_attempted=clipboard_attempted;
+    issue_report::clipboard_copied=copied;
+    issue_report::browser_attempted=browser_attempted;
+    issue_report::browser_opened=opened;
+    issue_report::attachment_changed=changed;
+    if (!copy_link_only && !input.attach_zip) {
+      issue_report::explorer_attempted=false;
+      issue_report::explorer_opened=false;
+    }
+    if (!copy_link_only) issue_report::issue_body = std::move(draft.body);
+    else issue_report::link_copied = copied;
     issue_report::issue_notice = test && !substituted ? "test_browser_suppressed"
-        : !opened ? "browser_unavailable" : !copied ? "clipboard_unavailable"
-        : draft.fallback ? "manual_fallback" : "draft_opened";
+        : !copy_only && !copy_link_only && !opened ? "browser_unavailable" : !copied ? "clipboard_unavailable"
+        : copy_only || copy_link_only ? "copied" : draft.fallback ? "manual_fallback" : "draft_opened";
+    issue_report::copy_only = false;
+    issue_report::copy_link_only = false;
   }
-  // Never log a URL, title, clipboard text or temporary report link.
   Log(reshade::log::level::info, "NR-REPORT v1 issue action=prepare result=ready");
   issue_report::step = issue_report::Step::kDone;
 }
-
 inline DWORD WINAPI ReportPreviewMain(void* module) {
   std::filesystem::path file;
   { std::lock_guard lock(issue_report::mutex); file = issue_report::preview_file; }
@@ -1003,11 +1288,11 @@ inline DWORD WINAPI IssueReportMain(void* module) {
       std::filesystem::path stage;
       { std::lock_guard lock(issue_report::mutex); stage = issue_report::stage; }
       if (!stage.empty()) std::filesystem::remove_all(stage);
-      issue_report::typed[0] = '\0';
-      issue_report::typed_steps[0] = '\0';
-      issue_report::typed_ticks = 0;
       issue_report::typed_capture = false;
-      issue_report::step = issue_report::Step::kClosed;
+      issue_report::upload_consent = false;
+      issue_report::public_link_consent = false;
+      issue_report::public_summary_consent = false;
+      issue_report::step = issue_report::Step::kDone;
     } else if (issue_report::step.load() == issue_report::Step::kCapturing) {
       RunReportCaptureJob();
     } else {
@@ -1052,10 +1337,26 @@ inline bool StartReportThread(LPTHREAD_START_ROUTINE main) {
 // Step 1 -> 2: keeps what the player typed and starts the capture.
 inline void ContinueIssueReport(bool collect_diagnostics = true, reshade::api::effect_runtime* runtime = nullptr) {
   if (issue_report::step.load() != issue_report::Step::kDescribe || issue_report::worker_active.load()) return;
-  const auto snapshot = collect_diagnostics ? CaptureReportDiagnostics(runtime) : ReportDiagnosticsSnapshot{};
+  auto snapshot = collect_diagnostics ? CaptureReportDiagnostics(runtime) : ReportDiagnosticsSnapshot{};
+  snapshot.carrier=bridge::IsCarrierProcess();
+  if(snapshot.carrier) snapshot.source_identity=bridge::ReadSourceIdentity();
+  if (collect_diagnostics) {
+    snapshot.effective_config=CaptureReportEffectiveConfig();
+    snapshot.current_receipts=CaptureReportFeatureReceipts(runtime);
+  }
   {
     std::lock_guard lock(issue_report::mutex);
     issue_report::diagnostics_snapshot = snapshot;
+    if (issue_report::report_game.empty()) {
+      issue_report::report_game = snapshot.carrier ? "unknown" : GameExeName();
+      if (snapshot.carrier && snapshot.source_identity) {
+        const auto source=report::capture::ReadProcess(snapshot.source_identity->source_pid,
+                                                      snapshot.source_identity->source_bits);
+        if (!source.image.empty()) {
+          issue_report::report_game=report::Utf8(source.image.filename().wstring());
+        }
+      }
+    }
     issue_report::description = issue_report::typed;
     issue_report::ticks = issue_report::typed_ticks;
     issue_report::reproduction = issue_report::typed_steps;
@@ -1063,6 +1364,19 @@ inline void ContinueIssueReport(bool collect_diagnostics = true, reshade::api::e
     issue_report::feature_request = issue_report::typed_feature;
   }
   if (!collect_diagnostics) {
+    report::capture::Request identity;
+    identity.carrier=snapshot.carrier;
+    identity.output=report::capture::ReadProcess(GetCurrentProcessId());
+    identity.game=snapshot.carrier && snapshot.source_identity
+        ? report::capture::ReadProcess(snapshot.source_identity->source_pid) : identity.output;
+    const auto redaction = report::capture::RequestRedaction(identity,false);
+    {
+      std::lock_guard lock(issue_report::mutex);
+      issue_report::review_redaction=redaction;
+      issue_report::description = report::RedactText(issue_report::description, redaction);
+      issue_report::reproduction = report::RedactText(issue_report::reproduction, redaction);
+      issue_report::report_game = report::RedactText(issue_report::report_game, redaction);
+    }
     issue_report::capture_requested = false;
     issue_report::step = issue_report::Step::kDone;
     return;
@@ -1070,14 +1384,28 @@ inline void ContinueIssueReport(bool collect_diagnostics = true, reshade::api::e
   issue_report::step = issue_report::Step::kCapturing;
   if (!StartReportThread(IssueReportMain)) {
     Log(reshade::log::level::warning, "NR-REPORT v1 outcome=failed error=\"no worker thread\"");
-    issue_report::step = issue_report::Step::kClosed;
+    issue_report::step = issue_report::Step::kDone;
   }
 }
 
 // Step 3 -> 4: the zip, and the upload when `with_upload`.
-inline void SendIssueReport(bool with_upload) {
+inline void SendIssueReport(bool with_upload, [[maybe_unused]] bool explicit_upload = false) {
   if (issue_report::step.load() != issue_report::Step::kReview || issue_report::worker_active.load()) return;
-  if (with_upload && issue_report::test_reason.empty() && !issue_report::upload_consent) return;
+  {
+    std::lock_guard lock(issue_report::mutex);
+    // The one explicit UI button is the authorization action. Scope selections
+    // are not independent approvals and no post-upload repeat is required.
+    if (with_upload && (issue_report::test_reason.empty() || issue_report::test_url.empty())) return;
+    issue_report::upload_consent = with_upload;
+    issue_report::authorized_host_setting = issue_report::host_setting;
+    issue_report::public_link_consent = with_upload && issue_report::share_link_selected;
+    issue_report::public_summary_consent = with_upload && issue_report::share_summary_selected;
+    issue_report::public_scope_confirmed=false;
+    issue_report::public_attachment_consent=false;
+    issue_report::description = report::RedactText(issue_report::description, issue_report::review_redaction);
+    issue_report::reproduction = report::RedactText(issue_report::reproduction, issue_report::review_redaction);
+    issue_report::review_changed = false;
+  }
   issue_report::upload = with_upload;
   issue_report::progress.cancel = false;
   issue_report::step = issue_report::Step::kPacking;
@@ -1087,7 +1415,7 @@ inline void SendIssueReport(bool with_upload) {
   }
 }
 
-// Cancel in step 1 or 3, Close in step 4: back to the button.
+// Cancel review retains text feedback after removing staging; Close returns to the button.
 inline void CloseIssueReport() {
   const issue_report::Step at = issue_report::step.load();
   if (issue_report::worker_active.load()) return;
@@ -1129,6 +1457,41 @@ inline const char* CaptureNote(const std::string& result) {
 
 // The report, drawn under the status card and the health ledger's issue
 // list: the button while closed, the current step otherwise.
+// Player-visible evidence labels use the same metadata captured by the
+// collection owner; no file discovery or timestamp inference in the panel.
+// i18n: begin - display strings
+inline const char* ReportAvailabilityLabel(std::string_view value) {
+  if (value == "available") return "Available";
+  if (value == "missing") return "Missing";
+  if (value == "busy") return "File is busy";
+  if (value == "unreadable") return "Unreadable";
+  if (value == "owner_unavailable") return "Source unavailable";
+  if (value == "no_matching_current_log") return "No matching current log";
+  if (value == "not_generated") return "Not generated";
+  if (value == "no_matching_current_session") return "No matching current session";
+  return "Unknown";
+}
+inline const char* ReportSessionLabel(std::string_view value) {
+  if (value == "confirmed_current") return "Current session confirmed";
+  if (value == "related_session_unconfirmed") return "Related session unconfirmed";
+  if (value == "current_config_owner") return "Current configuration owner";
+  if (value == "related_config_owner_unconfirmed") return "Related configuration owner unconfirmed";
+  if (value == "current_pid_same_exe_and_related_unclean_date_unavailable") return "Related crash; time unavailable";
+  return "Unknown";
+}
+// i18n: end
+inline std::string ReportFileTime(uint64_t value) {
+  if (!value) return {};
+  FILETIME time{static_cast<DWORD>(value), static_cast<DWORD>(value >> 32)};
+  SYSTEMTIME utc{};
+  if (!FileTimeToSystemTime(&time, &utc)) return {};
+  char text[32]{};
+  std::snprintf(text, sizeof(text), "%04u-%02u-%02u %02u:%02u UTC",
+                static_cast<unsigned>(utc.wYear), static_cast<unsigned>(utc.wMonth),
+                static_cast<unsigned>(utc.wDay), static_cast<unsigned>(utc.wHour),
+                static_cast<unsigned>(utc.wMinute));
+  return text;
+}
 inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
   using issue_report::Step;
   const Step at = issue_report::step.load();
@@ -1146,13 +1509,20 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
         row_slug = health::kRows[i].slug;
       }
     }
-    if (ui::ActionButton(ui::Tr(row_slug != nullptr ? "Send a report about these issues"
-                                                    : "I'm having issues..."))) {
+    if (ui::ActionButton(ui::Tr("Report an issue"),"report_start")) {
       BeginIssueReport(row_slug != nullptr ? row_slug : "button");  // i18n: skip
     }
     ui::ItemTooltip("%s", ui::Tr(ui::text::kReportPrivacy));
     if (issue_report::step.load() == Step::kClosed) {
-      compatibility_report::Draw(runtime, at);
+      const auto width=ImGui::CalcTextSize(ui::Tr("Contribute my game results")).x
+          +ImGui::GetStyle().FramePadding.x*2.f;
+      ui::SameLineIfFits(width);
+      if (ui::ActionButton(ui::Tr("Contribute my game results"),"community_contribute")) {
+        compatibility_report::Begin(runtime);
+      }
+      if(issue_report::step.load()==Step::kClosed) {
+        compatibility_report::Draw(runtime, at, false);
+      }
     }
     return;
   }
@@ -1192,8 +1562,8 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
         }
         ImGui::TextDisabled("%s", ui::Tr(ui::text::kReportLocalSaved));
         ui::Checkbox(ui::Tr(ui::text::kReportCapture), &issue_report::typed_capture);
-        if (ui::ActionButton(ui::Tr(ui::text::kReportCollect))) ContinueIssueReport(true, runtime);
-        if (ui::ActionButton(ui::Tr(ui::text::kReportWithoutDiagnostics))) ContinueIssueReport(false);
+        if (ui::ActionButton(ui::Tr("Full diagnostic report (recommended)"))) ContinueIssueReport(true, runtime);
+        if (ui::ActionButton(ui::Tr("Text feedback only"))) ContinueIssueReport(false);
         ui::SameLineIfFits(ImGui::GetFontSize() * 12.f);
         if (ui::ActionButton(ui::Tr("Cancel"))) CloseIssueReport();
         break;
@@ -1219,6 +1589,17 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
         break;
       case Step::kReview: {
         ImGui::TextUnformatted(ui::Tr("Step 3 of 3: review what is sent"));
+        if (ui::text_input::Draw("##review_description", issue_report::typed, sizeof(issue_report::typed),
+                                 false, {}, ui::Tr("Title"))) {
+          std::lock_guard lock(issue_report::mutex);
+          issue_report::description = report::RedactText(issue_report::typed, issue_report::review_redaction);
+        }
+        if (ui::text_input::Draw("##review_reproduction", issue_report::typed_steps, sizeof(issue_report::typed_steps),
+                                 true, ImVec2(-FLT_MIN, ImGui::GetTextLineHeightWithSpacing() * 3.f),
+                                 ui::Tr(ui::text::kReportSteps))) {
+          std::lock_guard lock(issue_report::mutex);
+          issue_report::reproduction = report::RedactText(issue_report::typed_steps, issue_report::review_redaction);
+        }
         bool send = false;
         bool save = false;
         bool close = false;
@@ -1226,22 +1607,41 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
         {
         std::lock_guard lock(issue_report::mutex);
         ImGui::TextDisabled("%s", ui::Tr(CaptureNote(issue_report::capture_result)));
+        if (issue_report::review_changed) ImGui::TextWrapped("%s", ui::Tr("An attachment changed. Review the updated selection before continuing."));
         ImGui::TextUnformatted(ui::Tr(ui::text::kReportPrivacy));
         ImGui::TextDisabled("%s", ui::Tr(ui::text::kReportPreviewLimit));
         uint64_t total = 0;
         for (size_t i = 0; i < issue_report::items.size(); ++i) {
           issue_report::Item& item = issue_report::items[i];
           ImGui::PushID(static_cast<int>(i));
-          ImGui::BeginDisabled(item.required);
+          ImGui::BeginDisabled(item.file.empty() || item.reviewed_digest.empty());
           ui::Checkbox(ui::Tr(item.label), &item.include);
           ImGui::EndDisabled();
           ImGui::PopID();
           ui::SameLineIfFits(ImGui::GetFontSize() * 12.f);
           ImGui::TextDisabled("%s, %s", item.entry.c_str(), FormatBytes(item.bytes).c_str());
-          if (!item.file.empty()) {
+          const auto& evidence = item.evidence;
+          if (!evidence.owner.empty()) {
+            const auto* owner = evidence.owner == "carrier" ? ui::Tr("Carrier") :
+                evidence.owner == "source" ? ui::Tr("Game source") : ui::Tr("Game");
+            ImGui::TextWrapped("%s · %s · %s", owner, ui::Tr(ReportAvailabilityLabel(evidence.availability)),
+                               ui::Tr(ReportSessionLabel(evidence.session)));
+            if (const auto captured = ReportFileTime(evidence.captured_filetime); !captured.empty()) {
+              ImGui::TextWrapped("%s: %s", ui::Tr("Collected"), captured.c_str());
+            }
+            if (const auto modified = ReportFileTime(evidence.modified_filetime); !modified.empty()) {
+              ImGui::TextWrapped("%s: %s", ui::Tr("File modified"), modified.c_str());
+            }
+            if (evidence.truncated) {
+              ImGui::TextWrapped("%s: %s", ui::Tr("Truncated from"), FormatBytes(evidence.original_bytes).c_str());
+            }
+          }
+          if (!item.review_error.empty()) ImGui::TextWrapped("%s", ui::Tr(item.review_error.c_str()));
+          if (item.image) ImGui::TextWrapped("%s", ui::Tr("Images may contain private visible information. Preview before selecting."));
+          if (!item.file.empty() && !item.reviewed_digest.empty()) {
             ImGui::PushID(static_cast<int>(i));
             ImGui::BeginDisabled(issue_report::worker_active.load());
-            if (ImGui::SmallButton(ui::Tr(ui::text::kReportOpenPreview))) {
+            if (ui::ActionButton(ui::Tr(ui::text::kReportOpenPreview), "attachment_open")) {
               issue_report::preview_file = item.file;
               preview = true;
             }
@@ -1252,7 +1652,7 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
                   + std::to_string(i)).c_str(), ui::Tr(ui::text::kReportPreview))) {
             if (ImGui::BeginChild(("##attachment_preview" + std::to_string(i)).c_str(),
                 ImVec2(0.f, ImGui::GetTextLineHeightWithSpacing() * 8.f), ImGuiChildFlags_Borders)) {
-              ImGui::TextUnformatted(item.preview.c_str());
+              ImGui::TextWrapped("%s",item.preview.c_str());
             }
             ImGui::EndChild();
             ImGui::TreePop();
@@ -1260,39 +1660,20 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
           if (item.include) total += item.bytes;
         }
         ImGui::Text(ui::Tr("Total: %s"), FormatBytes(total).c_str());
-        const std::vector<const report::Host*> hosts =
-            report::ParseHosts(issue_report::host_setting, nullptr);
-        const bool can_upload = !hosts.empty() || !issue_report::test_url.empty();
-        if (!issue_report::test_url.empty()) {
-          ImGui::TextUnformatted("Upload sends the zip to the loopback test server.");  // i18n: skip (test only)
-        } else if (can_upload) {
-          ImGui::Text(
-              ui::Tr("Upload sends the zip to %s. Anyone with the link can download it; it is"
-                     " deleted after %u hours."),
-              hosts.front()->display, hosts.front()->retention_hours);
-          if (hosts.size() > 1) {
-            ImGui::TextDisabled(ui::Tr("If it does not answer: %s, deleted after %u hours."),
-                                hosts[1]->display, hosts[1]->retention_hours);
-          }
-        } else {
-          ImGui::TextUnformatted(
-              ui::Tr("Uploading is off (NRReportHost=none): the zip is saved on this PC."));
-        }
-    ImGui::TextDisabled("%s", ui::Tr(ui::text::kReportPrivacy));
-        if (can_upload) {
-          ui::Checkbox(ui::Tr(ui::text::kReportUploadConsent), &issue_report::upload_consent);
-          ImGui::BeginDisabled(!issue_report::upload_consent);
-          send = ui::ActionButton(ui::Tr("Upload & copy link"));
-          ImGui::EndDisabled();
-          ui::SameLineIfFits(ImGui::GetFontSize() * 12.f);
-        }
-        save = ui::ActionButton(ui::Tr("Save zip only"));
-        ui::SameLineIfFits(ImGui::GetFontSize() * 12.f);
+        ImGui::TextWrapped("%s", ui::Tr(ui::text::kReportLocalSaved));
+        send = ui::ActionButton(ui::Tr("Prepare local report"),"report_prepare_local");
+        ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Save zip only")).x+ImGui::GetStyle().FramePadding.x*2.f);
+        save = ui::ActionButton(ui::Tr("Save zip only"),"report_save_local");
+        ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Cancel")).x+ImGui::GetStyle().FramePadding.x*2.f);
         close = ui::ActionButton(ui::Tr("Cancel"));
         }
         // Out of the lock: both take it.
         if (preview) StartReportThread(ReportPreviewMain);
-        if (send || save) SendIssueReport(send);
+        if (send || save) {
+          issue_report::share_summary_selected=send;
+          issue_report::share_attachment_selected=send;
+          SendIssueReport(false);
+        }
         if (close) CloseIssueReport();
         break;
       }
@@ -1304,7 +1685,7 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
         ImGui::TextUnformatted(ui::Tr(ui::text::kReportCleaning));
         break;
       case Step::kOpeningIssue:
-        ImGui::TextUnformatted("GitHub...");
+        ImGui::TextUnformatted(ui::Tr("Preparing feedback..."));
         break;
       case Step::kUploading: {
         std::string host;
@@ -1321,67 +1702,77 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
         break;
       }
       case Step::kDone: {
-        std::string link;
-        std::string error;
         std::filesystem::path zip;
-        std::string body, notice, public_summary;
+        uint64_t zip_size=0;
+        std::string body,public_summary,title,reproduction,game,error;
+        bool browser_attempted,browser_opened,clipboard_attempted,clipboard_copied,explorer_attempted,explorer_opened,attachment_changed;
         {
           std::lock_guard lock(issue_report::mutex);
-          body = issue_report::issue_body;
-          notice = issue_report::issue_notice;
-          public_summary = issue_report::public_summary;
-          link = issue_report::link;
-          error = issue_report::error;
-          zip = issue_report::zip;
+          zip=issue_report::zip;
+          zip_size=issue_report::zip_size;
+          body=issue_report::issue_body;
+          public_summary=issue_report::public_summary;
+          title=issue_report::description;
+          reproduction=issue_report::reproduction;
+          game=issue_report::report_game;
+          error=issue_report::error;
+          browser_attempted=issue_report::browser_attempted;browser_opened=issue_report::browser_opened;
+          clipboard_attempted=issue_report::clipboard_attempted;clipboard_copied=issue_report::clipboard_copied;
+          explorer_attempted=issue_report::explorer_attempted;explorer_opened=issue_report::explorer_opened;
+          attachment_changed=issue_report::attachment_changed;
         }
-        if (!link.empty()) {
-          ImGui::TextColored(ui::CurrentTheme().good, "%s %s", ui::icons::kCheck,
-                             ui::Tr(ui::text::kReportLinkReady));
-          ImGui::SetNextItemWidth(-FLT_MIN);
-          ImGui::InputText("##issue_link", link.data(), link.size() + 1, ImGuiInputTextFlags_ReadOnly);
-          ImGui::TextUnformatted(ui::Tr(ui::text::kReportPublicNotice));
-          if (ui::ActionButton(ui::Tr("Copy again"))) ImGui::SetClipboardText(link.c_str());
-          ui::SameLineIfFits(ImGui::GetFontSize() * 12.f);
-        } else {
-          if (!error.empty()) {
-            ImGui::TextColored(ui::CurrentTheme().warn, ui::Tr(ui::text::kReportFailed), error.c_str());
-          }
-          if (!zip.empty()) {
-            ImGui::Text(ui::Tr("Saved: %s"), report::Utf8(zip.filename().wstring()).c_str());
-            ImGui::TextUnformatted(ui::Tr(
-                ui::text::kReportLocalSaved));
-            if (ui::ActionButton(ui::Tr("Open folder"))) StartReportThread(ShowReportZipMain);
-            ui::SameLineIfFits(ImGui::GetFontSize() * 12.f);
-          }
-        }
-        ImGui::TextUnformatted(ui::Tr(ui::text::kReportPublicNotice));
-        if (!public_summary.empty()) {
-          ui::Checkbox(ui::Tr(ui::text::kReportPublicSummaryConsent), &issue_report::public_summary_consent);
-          ImGui::TextUnformatted(public_summary.c_str());
-        }
-        if (!link.empty()) {
-          ui::Checkbox(ui::Tr(ui::text::kReportPublicLinkConsent), &issue_report::public_link_consent);
-        }
+        if (!error.empty()) ImGui::TextWrapped(ui::Tr(ui::text::kReportFailed),error.c_str());
         ImGui::BeginDisabled(issue_report::worker_active.load());
-        const bool open_issue = ui::ActionButton(ui::Tr(ui::text::kReportGitHub));
-        const bool plain_issue = ui::ActionButton(ui::Tr(ui::text::kReportPlainIssue));
-        if (open_issue || plain_issue) {
-          issue_report::force_issue_fallback = plain_issue;
-          issue_report::step = Step::kOpeningIssue;
-          if (!StartReportThread(IssueReportMain)) issue_report::step = Step::kDone;
+        if(!zip.empty()) {
+          ImGui::TextWrapped("%s · %s",report::Utf8(zip.filename().wstring()).c_str(),FormatBytes(zip_size).c_str());
+          ImGui::TextWrapped("%s",ui::Tr("Local report ready. Attach the ZIP yourself; nothing is uploaded by Nexus."));
+          ImGui::TextWrapped("%s",ui::Tr("GitHub ZIP attachments: 25 MB. Discord limits depend on the account or server (often 10–20 MB)."));
+          if(zip_size>10'000'000) ImGui::TextWrapped("%s",ui::Tr("This report may exceed a platform limit. Keep the full ZIP and choose another destination or select attachments yourself."));
+          if(ui::ActionButton(ui::Tr("Open attachment location"),"report_attachment_location")) StartReportThread(ShowReportZipMain);
         }
-        if (!notice.empty()) {
-          ImGui::TextUnformatted(ui::Tr(notice == "browser_unavailable" ? ui::text::kReportBrowserFailed
-              : notice == "clipboard_unavailable" ? ui::text::kReportClipboardFailed
-              : notice == "manual_fallback" ? ui::text::kReportManualFallback : ui::text::kReportDraftReady));
+        ImGui::TextWrapped("%s",ui::Tr("Public feedback preview"));
+        ImGui::TextWrapped("%s: %s",ui::Tr("Game"),game.c_str());
+        ImGui::TextWrapped("%s",title.c_str());
+        ImGui::TextWrapped("%s",reproduction.c_str());
+        bool scope_changed=false;
+        if(!public_summary.empty()) {
+          scope_changed|=ui::Checkbox(ui::Tr("Include the reviewed summary in GitHub or Discord feedback"),&issue_report::share_summary_selected);
+          if(issue_report::share_summary_selected) ImGui::TextWrapped("%s",public_summary.c_str());
         }
-        if (!body.empty() && ui::TreeNode("public_report_preview", ui::Tr(ui::text::kReportPreview))) {
-          ImGui::InputTextMultiline("##public_markdown", body.data(), body.size() + 1,
-              ImVec2(-FLT_MIN, ImGui::GetTextLineHeightWithSpacing() * 8.f), ImGuiInputTextFlags_ReadOnly);
-          if (ui::ActionButton(ui::Tr("Copy again"))) ImGui::SetClipboardText(body.c_str());
+        if(!zip.empty()) {
+          scope_changed|=ui::Checkbox(ui::Tr("Include the prepared ZIP as an attachment"),&issue_report::share_attachment_selected);
+        }
+        if(scope_changed) SetReportPublicScope(false);
+        ImGui::TextWrapped("%s",ui::Tr("The chosen description, summary and attached files may be visible to GitHub or Discord readers and forwarded. GitHub uploads a file when you attach it."));
+        bool confirmed=issue_report::public_scope_confirmed;
+        if(ui::Checkbox(ui::Tr("I reviewed the selected public content"),&confirmed)) SetReportPublicScope(confirmed);
+        ImGui::BeginDisabled(!confirmed);
+        const bool github=ui::ActionButton(ui::Tr("Report on GitHub"),"report_github");
+        ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Report on Discord")).x+ImGui::GetStyle().FramePadding.x*2.f);
+        const bool discord=ui::ActionButton(ui::Tr("Report on Discord"),"report_discord");
+        ImGui::EndDisabled();
+        const bool copy=ui::ActionButton(ui::Tr("Copy feedback text"),"report_copy_body");
+        if(github || discord || copy) {
+          if(github || discord) issue_report::destination=discord?report::issue::Destination::DISCORD:report::issue::Destination::GITHUB;
+          issue_report::force_issue_fallback=false;
+          issue_report::copy_only=copy;
+          issue_report::copy_link_only=false;
+          issue_report::step=Step::kOpeningIssue;
+          if(!StartReportThread(IssueReportMain)) {
+            issue_report::copy_only=false;
+            issue_report::step=Step::kDone;
+          }
+        }
+        if(attachment_changed) ImGui::TextWrapped("%s",ui::Tr("The saved ZIP changed or is missing. Prepare it again or select a file manually."));
+        if(browser_attempted) ImGui::TextWrapped("%s",ui::Tr(browser_opened?"The browser opened. Paste or submit the feedback yourself.":"Browser could not open. Copy the feedback and open your chosen destination manually."));
+        if(clipboard_attempted) ImGui::TextWrapped("%s",ui::Tr(clipboard_copied?"Copied":ui::text::kReportClipboardFailed));
+        if(explorer_attempted) ImGui::TextWrapped("%s",ui::Tr(explorer_opened?"Attachment location opened":"Attachment location could not open. Select the saved ZIP manually."));
+        if(!body.empty()&&ui::TreeNode("public_report_preview",ui::Tr(ui::text::kReportPreview))) {
+          ImGui::InputTextMultiline("##public_markdown",body.data(),body.size()+1,
+              ImVec2(-FLT_MIN,ImGui::GetTextLineHeightWithSpacing()*8.f),ImGuiInputTextFlags_ReadOnly);
           ImGui::TreePop();
         }
-        if (ui::ActionButton(ui::Tr("Close"))) CloseIssueReport();
+        if(ui::ActionButton(ui::Tr("Close"))) CloseIssueReport();
         ImGui::EndDisabled();
         break;
       }

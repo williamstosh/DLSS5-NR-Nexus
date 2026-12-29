@@ -4,8 +4,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Review all text before submitting. Issues and links here are public. Never include passwords, tokens, personal paths or private data.
-        提交前请检查全部文本。这里的问题及链接公开可见，请勿包含密码、令牌、私人路径或隐私数据。
+        Review all text and selected files before submitting. Issues and attachments here are public. GitHub uploads files as soon as they are attached. Never include passwords, tokens, personal paths or private data.
+        提交前请检查全部文本和所选附件。此处问题及附件公开可见，GitHub 加入附件时即上传文件，请勿包含密码、令牌、私人路径或隐私数据。
         You can submit without a report file or an upload. / 无报告文件或上传也可以提交。
   - type: input
     id: category
@@ -32,7 +32,7 @@ body:
     id: diagnostics
     attributes:
       label: Non-sensitive diagnostics / 非敏感诊断
-      description: Optional reviewed summary (GPU, driver, runtime, settings). Remove personal paths and identifiers. / 可选的已检查摘要（GPU、驱动、运行时、设置）。移除私人路径及标识。
+      description: Optional reviewed summary (GPU, driver, runtime, settings). Drag the prepared diagnostic ZIP into this text area if you want to share it. Remove personal paths and identifiers. / 可选的已检查摘要（GPU、驱动、运行时、设置）。如愿分享，可将已准备好的诊断 ZIP 拖入此文本框。移除私人路径及标识。
   - type: input
     id: reportlink
     attributes:

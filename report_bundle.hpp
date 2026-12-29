@@ -64,6 +64,7 @@ struct Redaction {
   std::string profile;        // "C:\Users\Example UTF-8
   std::string profile_short;  // "C:\Users\EXAMPL~1 or empty when it has none
   std::string user;           // "Name"
+  std::vector<std::string> install_roots;  // actual report's game/Carrier/ReShade directories
 };
 
 // The running user's, from the process environment (USERPROFILE and
@@ -141,7 +142,7 @@ inline bool IsSensitiveReportKey(std::string_view key) {
       "credential", "credentials", "awsaccesskeyid", "awssecretaccesskey", "awssessiontoken",
       "githubtoken", "apitoken", "authtoken", "sessiontoken", "personalaccesstoken",
       "accesskeyid", "secretaccesskey", "secretkey", "privatekey",
-      "username", "userdomain", "computername"};
+      "username", "userdomain", "computername", "profilegameid"};
   return std::find(std::begin(keys), std::end(keys), normalized) != std::end(keys);
 }
 
@@ -152,7 +153,7 @@ inline std::string RedactText(std::string_view text, const Redaction& redaction)
     // Export runs before preview and again after optional fields are added.
     // Do not reinterpret our markers as real usernames (e.g. Windows "User").
     bool marker = false;
-    for (const std::string_view replacement : {"%USERPROFILE%", "<user>", "<redacted>", "<report-link>"}) {
+    for (const std::string_view replacement : {"%USERPROFILE%", "%GAME_DIR%", "<user>", "<redacted>", "<report-link>"}) {
       if (text.substr(at).starts_with(replacement)) {
         out.append(replacement);
         at += replacement.size();
@@ -288,6 +289,17 @@ inline std::string RedactText(std::string_view text, const Redaction& redaction)
           continue;
         }
       }
+    }
+    size_t matched_root=0;
+    // Match the longest known installation root: a Carrier folder can be a
+    // child of the current game's directory. Keep the relative file suffix.
+    for (const auto& root: redaction.install_roots) {
+      matched_root=(std::max)(matched_root,MatchPath(text,at,root));
+    }
+    if(matched_root!=0) {
+      out += "%GAME_DIR%";
+      at += matched_root;
+      continue;
     }
     size_t matched = MatchPath(text, at, redaction.profile);
     if (matched == 0) matched = MatchPath(text, at, redaction.profile_short);

@@ -261,7 +261,7 @@ inline bool Begin(reshade::api::effect_runtime* runtime) {
   return true;
 }
 
-inline void Draw(reshade::api::effect_runtime* runtime, Step step) {
+inline void Draw(reshade::api::effect_runtime* runtime, Step step, bool show_entry = true) {
   if (issue_report::worker_active.load()) {
     ImGui::TextWrapped("%s", ui::Tr("Preparing report..."));
     return;
@@ -285,8 +285,9 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step) {
         }
       }
     }
-    if (!ui::ActionButton(ui::Tr("Contribute my game results"), "community_contribute")) return;
-    Begin(runtime);
+    if(show_entry && ui::ActionButton(ui::Tr("Contribute my game results"), "community_contribute")) {
+      Begin(runtime);
+    }
     return;
   }
 

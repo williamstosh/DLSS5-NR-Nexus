@@ -20,11 +20,11 @@ if (-not $OutputDirectory) { $OutputDirectory = Join-Path $SourceRoot ('tmp/test
 $OutputDirectory = Initialize-TestOutput $OutputDirectory
 Initialize-TestBuild $VcVars64
 $projectInputs = Get-TestProjectInputs $BuildProject $SourceRoot $HostRoot $ShaderIncludeDirectory
-$sources = @('report_issue_tests', 'report_privacy_tests', 'report_flow_tests')
+$sources = @('report_issue_tests', 'report_privacy_tests', 'report_flow_tests', 'report_capture_tests')
 # 上传夹具由独立 worker 维护。
 if (Test-Path (Join-Path $PSScriptRoot 'report_upload_tests.cpp')) { $sources += 'report_upload_tests' }
 $snapshot = @{}
-foreach ($path in @('dlssnr.hpp','report_flow.hpp','report_bundle.hpp','report_upload.hpp','report_issue.hpp')) {
+foreach ($path in @('dlssnr.hpp','report_flow.hpp','report_bundle.hpp','report_upload.hpp','report_issue.hpp','report_capture.hpp','report_effective_config.hpp')) {
     $full = Join-Path $SourceRoot $path
     $snapshot[$full] = (Get-FileHash -LiteralPath $full).Hash
 }
@@ -67,12 +67,14 @@ if (-not $PythonExecutable) {
     throw "Python interpreter is missing or not runnable: $PythonExecutable"
 }
 Invoke-TestProcess "$OutputDirectory/report_issue_tests/report_issue_tests.exe" $OutputDirectory 'issue'
+$captureData = New-Item -ItemType Directory -Path "$OutputDirectory/capture-data"
+Invoke-TestProcess "$OutputDirectory/report_capture_tests/report_capture_tests.exe" $OutputDirectory 'capture' @($captureData.FullName)
 $privacyData = New-Item -ItemType Directory -Path "$OutputDirectory/privacy-data"
 Invoke-TestProcess "$OutputDirectory/report_privacy_tests/report_privacy_tests.exe" $OutputDirectory 'privacy' @($privacyData.FullName)
-$cases = @('selected-output','selected-xefg-output','no-capture','no-nr-frame','timeout','written','selection','retention','json-privacy',
+$cases = @('selected-output','selected-xefg-output','no-capture','no-nr-frame','timeout','written','selection','retention','json-privacy','minimal-summary',
     'cancel-describe','cancel-review','cancel-capture','repeat','collect-failure','pack-failure','upload-consent',
     'issue-default','issue-consent','issue-feature','issue-fallback','staged-edit','test-environment','test-empty-url',
-    'boundary-browser-failure','boundary-clipboard-failure','boundary-both-failure','boundary-success','boundary-manual-fallback')
+    'boundary-browser-failure','boundary-clipboard-failure','boundary-both-failure','boundary-explorer-failure','boundary-success','boundary-manual-fallback')
 foreach ($case in $cases) {
     $directory = New-Item -ItemType Directory -Path (Join-Path $OutputDirectory $case)
     # 日志放在夹具 cwd 外，保持空目录前置条件。

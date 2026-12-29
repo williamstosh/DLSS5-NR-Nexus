@@ -96,6 +96,34 @@ void TestLinkConsentAndEmptyReport() {
   Check(empty.url.find("reportlink") == std::string::npos, "no empty link field");
 }
 
+void TestDiscord() {
+  issue::Input input{.kind = issue::Kind::FEATURE, .title = "中文 & title", .categories = {"other"},
+      .game = "Demo", .reproduction = "steps\n<@everyone>", .diagnostics = "approved summary",
+      .report_link = "https://example.test/temporary"};
+  auto private_draft = issue::BuildDraft(input, issue::Destination::DISCORD);
+  Check(private_draft.url == issue::DISCORD_URL && !private_draft.fallback, "official Discord channel");
+  Check(private_draft.body.find("temporary") == std::string::npos, "Discord no unapproved public link");
+  input.include_report_link = true;
+  auto discord = issue::BuildDraft(input, issue::Destination::DISCORD);
+  auto github = issue::BuildDraft(input);
+  Check(discord.body.find("<https://example.test/temporary>") != std::string::npos, "approved actual clickable link");
+  Check(github.url.find(issue::PercentEncodeUtf8(input.report_link)) != std::string::npos, "same approved link in GitHub");
+  Check(discord.body.find(input.diagnostics) != std::string::npos && github.body.find(input.diagnostics) != std::string::npos,
+        "same reviewed summary in both outlets");
+  Check(discord.body.find("<@everyone>") == std::string::npos, "user text is Markdown escaped");
+  input.attach_zip=true;
+  input.include_report_link=false;
+  const auto direct_github=issue::BuildDraft(input);
+  const auto direct_discord=issue::BuildDraft(input,issue::Destination::DISCORD);
+  Check(direct_github.body.find("diagnostic ZIP")!=std::string::npos &&
+      direct_discord.body.find("diagnostic ZIP")!=std::string::npos &&
+      direct_github.url.find("reportlink=")==std::string::npos &&
+      direct_discord.body.find("https://example.test/temporary")==std::string::npos,
+      "direct native attachment hints use no invented public link or local path");
+  input.report_link = "https://example.test/>\nscript";
+  Check(issue::BuildDraft(input, issue::Destination::DISCORD).body.find("example.test") == std::string::npos,
+        "malformed URL never enters Discord body");
+}
 void TestUrlBound() {
   issue::Input input;
   const auto overhead = issue::BuildDraft(input).url.size();
@@ -123,6 +151,7 @@ int main() {
   TestTextSafety();
   TestLinkConsentAndEmptyReport();
   TestUrlBound();
+  TestDiscord();
   if (failures != 0) return EXIT_FAILURE;
   std::cout << "report_issue_tests: all checks passed\n";
   return EXIT_SUCCESS;

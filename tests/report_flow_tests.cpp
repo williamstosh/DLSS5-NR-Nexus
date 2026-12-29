@@ -39,7 +39,9 @@ unsigned checks = 0;
 bool copy_result = true;
 INT_PTR browser_result = 33;
 unsigned copy_calls = 0;
-unsigned browser_calls = 0;
+unsigned browser_calls = 0, explorer_calls=0;
+bool explorer_result=true;
+std::filesystem::path selected_zip;
 std::string copied_text;
 std::wstring browser_url;
 
@@ -87,6 +89,12 @@ HINSTANCE WINAPI FakeOpenBrowser(HWND window, LPCWSTR operation, LPCWSTR file,
   return reinterpret_cast<HINSTANCE>(browser_result);
 }
 
+bool FakeSelectZip(const std::filesystem::path& zip) {
+  ++explorer_calls;
+  selected_zip=zip;
+  return explorer_result;
+}
+
 void Begin() {
   Require(runtime::BeginIssueReport("fixture"), "begin report");
   flow::test_reason = "fixture";  // Disable Explorer/browser; no automatic present callback is registered.
@@ -125,6 +133,9 @@ void Collect(const std::string& mode) {
     flow::cancel = true;
   }
   try {
+    flow::diagnostics_snapshot.carrier=false;
+    runtime::intensity.store(.73f);
+    flow::diagnostics_snapshot.effective_config=runtime::CaptureReportEffectiveConfig();
     runtime::RunReportCaptureJob();
   } catch (...) {
     if (publisher.joinable()) publisher.join();
@@ -133,7 +144,7 @@ void Collect(const std::string& mode) {
   if (publisher.joinable()) publisher.join();
   capture::Disarm();
   if (mode == "cancel-capture") {
-    Require(flow::step == flow::Step::kClosed, "capture cancelled");
+    Require(flow::step == flow::Step::kDone, "capture cancelled; text feedback remains available");
     return;
   }
   Require(flow::step == flow::Step::kReview, "collection enters review");
@@ -154,6 +165,16 @@ void Collect(const std::string& mode) {
     Require(summary["diagnostics"].contains(field), "diagnostic extension field");
   }
   CheckPrivacy(flow::summary);
+  const auto config=std::ranges::find_if(flow::items,[](const auto& item){return item.entry=="nexus-effective-config.json";});
+  Require(config!=flow::items.end()&&config->include&&!config->file.empty(),"complete actual effective configuration is selected");
+  const auto effective=Json::parse(Read(config->file));
+  Require(effective["fields"].contains("NRIntensity") &&
+      effective["fields"]["NRIntensity"]["stored_request"]=="0.51" &&
+      std::abs(effective["fields"]["NRIntensity"]["live_configured"].get<double>()-.73)<.0001,
+      "current live setting is not overwritten by captured stored INI");
+  for (const auto& rule : renodx::addons::dlss5::presets::FieldRules()) {
+    if(std::string_view(rule.key)!="ProfileGameId")Require(effective["fields"].contains(rule.key),"full setting registry represented");
+  }
   for (const auto& item : flow::items) {
     if (!item.file.empty() && !item.image) {
       CheckPrivacy(Read(item.file));
@@ -177,17 +198,18 @@ void Save(const std::string& mode) {
     if (mode == "written" && item.image && item.entry.find("NR_ON") != std::string::npos) {
       item.include = true;
     }
-    if (mode == "staged-edit" && !item.file.empty() && !item.image) {
+    if (mode == "staged-edit" && !item.file.empty() && !item.image && item.entry != "report.json" && !item.entry.ends_with(".json")) {
       Write(item.file, "Edited after review: ghp_SYNTHETIC123\ntoken=opaque-secret\n"
                        "Authorization: Bearer private-header\n?token=query-value&fps=60\n"
                        "{\"credentials\":{\"value\":\"opaque-secret\"}}\n");
     }
-    if (mode == "selection" && item.entry == "logs/ReShade.ini") {
+    if ((mode == "selection" && item.entry.ends_with("ReShade.ini"))
+        || (mode == "minimal-summary" && item.entry == "report.json")) {
       item.include = false;
     }
     if (!item.include) {
       excluded.push_back(item.entry);
-    } else if (!item.required && item.include) {
+    } else if (item.entry != "report.json" && item.include) {
       included.push_back(item.entry);
     }
   }
@@ -202,7 +224,9 @@ void Save(const std::string& mode) {
         {"profile_path", report::SystemRedaction().profile + "\\test.txt"},
         {"nested", Json::array({true, 42, "中文"})},
     };
-    flow::summary = summary.dump();
+    for (const auto& item : flow::items) {
+      if (item.entry == "report.json") Write(item.file, summary.dump());
+    }
   }
   if (mode == "pack-failure") {
     flow::items.push_back({.label = "Missing fixture", .entry = "missing.txt",
@@ -212,14 +236,26 @@ void Save(const std::string& mode) {
   flow::step = flow::Step::kPacking;
   const auto staging = flow::stage;
   runtime::RunReportSendJob();
+  if (mode == "staged-edit" || mode == "json-privacy" || mode == "pack-failure") {
+    Require(flow::step == flow::Step::kReview && flow::review_changed && !flow::upload_consent,
+            "changed or unavailable attachment returns to review without prior authorization");
+    Require(flow::zip.empty() && std::filesystem::exists(staging), "changed preview keeps staging and has no new ZIP");
+    for (const auto& item : flow::items) {
+      if (item.include && !item.image) CheckPrivacy(Read(item.file));
+    }
+    flow::step = flow::Step::kPacking;
+    runtime::RunReportSendJob();
+    excluded = Json::array();
+    included = Json::array({"report.json"});
+    for (const auto& item : flow::items) {
+      if (!item.include) excluded.push_back(item.entry);
+      else if (item.entry != "report.json") included.push_back(item.entry);
+    }
+  }
   Require(flow::step == flow::Step::kDone, "send job completes");
   Require(!std::filesystem::exists(staging), "private staging removed");
   Require(flow::link.empty(), "local save has no uploaded link");
   Require(Read(base_directory / "Saved" / "pre.png") == "synthetic-original-pre", "original Saved capture retained");
-  if (mode == "pack-failure") {
-    Require(flow::zip.empty() && !flow::error.empty(), "packing failure surfaced without saved ZIP");
-    return;
-  }
   Require(!flow::zip.empty() && std::filesystem::is_regular_file(flow::zip), "local ZIP created without upload");
   for (const auto& path : old_zips) {
     Require(Read(path) == "user saved archive", "more than three old ZIPs retained byte for byte");
@@ -227,6 +263,7 @@ void Save(const std::string& mode) {
   Write(base_directory / "archive-manifest.json", Json({
       {"archive", report::Utf8(flow::zip.wstring())}, {"included", included}, {"excluded", excluded},
       {"future_extension", mode == "json-privacy"},
+      {"minimal_summary", mode == "minimal-summary"},
   }).dump(2));
   runtime::CloseIssueReport();
   Require(std::filesystem::exists(reports), "closing done retains reports");
@@ -565,8 +602,9 @@ void TestIssueJob(const std::string& mode) {
   flow::link = "https://example.invalid/PRIVATE_LINK_SENTINEL";
   flow::feature_request = mode == "issue-feature";
   flow::force_issue_fallback = mode == "issue-fallback";
-  flow::public_summary_consent = mode == "issue-consent";
-  flow::public_link_consent = mode == "issue-consent";
+  flow::share_summary_selected=mode=="issue-consent";
+  runtime::SetReportPublicScope(true);
+  flow::public_link_consent=mode=="issue-consent";
   flow::step = flow::Step::kOpeningIssue;
   runtime::RunReportIssueJob();
   Require(flow::step == flow::Step::kDone, "issue worker completes");
@@ -585,18 +623,32 @@ void TestIssueBoundaries(const std::string& mode) {
   Save(mode);
   const auto zip = flow::zip;
   const auto zip_bytes = Read(zip);
-  Require(flow::copy_draft == runtime::CopyReportText && flow::open_browser == ShellExecuteW,
-          "production boundaries default to real platform functions");
+  Require(flow::copy_draft == runtime::CopyReportText && flow::open_browser == ShellExecuteW &&
+              flow::select_zip == runtime::OpenReportAttachmentLocation,
+            "production boundaries default to real local platform functions");
+  Require(flow::zip_size==zip_bytes.size()&&!flow::zip_digest.empty(),"actual persisted ZIP size and identity");
+  Require(!flow::public_scope_confirmed,"local save does not authorize publication");
   copy_result = mode != "boundary-clipboard-failure" && mode != "boundary-both-failure";
   browser_result = (mode == "boundary-browser-failure" || mode == "boundary-both-failure" ? 31 : 33);
   flow::force_issue_fallback = mode == "boundary-manual-fallback";
   flow::copy_draft = FakeCopyDraft;
   flow::open_browser = FakeOpenBrowser;
+  flow::select_zip=FakeSelectZip;
+  explorer_result=mode!="boundary-explorer-failure";
+  runtime::SetReportPublicScope(false);
+  flow::step=flow::Step::kOpeningIssue;
+  runtime::RunReportIssueJob();
+  Require(copy_calls==0&&browser_calls==0&&explorer_calls==0,"unconfirmed public scope opens no external destination");
+  flow::share_attachment_selected=true;
+  flow::share_summary_selected=true;
+  runtime::SetReportPublicScope(true);
   flow::step = flow::Step::kOpeningIssue;
   runtime::RunReportIssueJob();
-  flow::copy_draft = runtime::CopyReportText;
-  flow::open_browser = ShellExecuteW;
-  Require(copy_calls == 1 && browser_calls == 1, "both injected boundaries called once");
+  Require(copy_calls == 1 && browser_calls == 1&&explorer_calls==1&&selected_zip==zip,
+          "all actual OS boundaries receive one request; Explorer selects the real saved ZIP");
+  Require(flow::browser_attempted&&flow::browser_opened==(browser_result>32)&&
+              flow::clipboard_attempted&&flow::clipboard_copied==copy_result&&flow::explorer_attempted&&
+              flow::explorer_opened==explorer_result,"each platform result surfaced independently");
   Require(flow::step == flow::Step::kDone, "platform failure completes with manual recovery");
   const std::string expected = (browser_result <= 32 ? "browser_unavailable" : !copy_result ? "clipboard_unavailable"
       : flow::force_issue_fallback ? "manual_fallback" : "draft_opened");
@@ -610,6 +662,31 @@ void TestIssueBoundaries(const std::string& mode) {
     Require(report::Utf8(browser_url) == report::issue::NEW_ISSUE_URL, "manual fallback opens ordinary new issue");
   }
   Require(flow::zip == zip && Read(zip) == zip_bytes, "all platform outcomes preserve saved ZIP byte for byte");
+  if (mode == "boundary-success") {
+    flow::copy_draft = FakeCopyDraft;
+    flow::open_browser = FakeOpenBrowser;
+    flow::destination = report::issue::Destination::DISCORD;
+      flow::public_link_consent = false;
+      flow::link.clear();
+      flow::public_summary = "approved summary";
+      flow::share_summary_selected=true;
+      runtime::SetReportPublicScope(true);
+    flow::step = flow::Step::kOpeningIssue;
+    runtime::RunReportIssueJob();
+    Require(browser_url == std::wstring(report::issue::DISCORD_URL.begin(), report::issue::DISCORD_URL.end()),
+            "Discord opens exact official channel");
+      Require(copy_calls == 2 && browser_calls == 2 && explorer_calls==2&&selected_zip==zip&&
+                  copied_text.find("approved summary") != std::string::npos &&
+                  copied_text.find("diagnostic ZIP")!=std::string::npos&&
+                  copied_text.find("https://example.invalid/approved-report")==std::string::npos,
+              "second outlet reuses the same actual approved ZIP and summary, without a fake link");
+    Require(Read(zip) == zip_bytes, "second outlet does not repack or upload");
+    flow::copy_draft = runtime::CopyReportText;
+    flow::open_browser = ShellExecuteW;
+  }
+  flow::copy_draft=runtime::CopyReportText;
+  flow::open_browser=ShellExecuteW;
+  flow::select_zip=runtime::OpenReportAttachmentLocation;
   runtime::CloseIssueReport();
   Require(Read(zip) == zip_bytes, "closing platform error retains saved ZIP");
 }
@@ -654,8 +731,12 @@ int main(int argc, char** argv) {
     Write(base_directory / "Saved" / "pre.png", "synthetic-original-pre");
     Write(base_directory / "Saved" / "post.png", "synthetic-original-post");
     Write(base_directory / "Saved" / "capture.meta.txt", "token=opaque-secret\nwidth=1920");
-    Write(base_directory / "ReShade.log", "ReShade version 'fixture'\nAuthorization: Bearer private-header\nghp_SYNTHETIC123");
-    Write(base_directory / "ReShade.ini", "[Synthetic]\naccess_token=opaque-secret\nUrl=https://example.invalid/?token=query-value\n");
+    wchar_t image[32768]{};
+    const auto image_len=GetModuleFileNameW(nullptr,image,static_cast<DWORD>(std::size(image)));
+    Require(image_len>0,"actual process image for synthetic ReShade session header");
+    Write(base_directory / "ReShade.log", "12:00:00:000 [ 1234] | INFO  | Initializing crosire's ReShade version 'fixture' (64-bit) loaded from 'D:\\dxgi.dll' into '"
+        +report::Utf8(std::wstring(image,image_len))+"' (0x1234) ...\nAuthorization: Bearer private-header\nghp_SYNTHETIC123");
+    Write(base_directory / "ReShade.ini", "[RenoDX.DLSS5]\nNRIntensity=0.51\nProfileGameId=private-header\n[Synthetic]\naccess_token=opaque-secret\nUrl=https://example.invalid/?token=query-value\n");
     Begin();
     if (mode == "cancel-describe") {
       runtime::CloseIssueReport();
@@ -719,7 +800,7 @@ int main(int argc, char** argv) {
           std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         Require(!flow::worker_active, "cleanup worker completes within bound");
-        Require(flow::step == flow::Step::kClosed && !std::filesystem::exists(staging), "cancel review removes staging");
+        Require(flow::step == flow::Step::kDone && !std::filesystem::exists(staging), "cancel review removes staging and retains text feedback");
         Require(std::filesystem::exists(base_directory / "Saved" / "pre.png"), "cancel retains source capture");
       } else if (mode == "upload-consent") {
         Require(!flow::upload_consent, "upload consent defaults off");

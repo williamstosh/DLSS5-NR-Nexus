@@ -53,6 +53,14 @@ int main(int argc, char** argv) {
     Require(report::RedactText("fps=60 token_count=42 shader=abc123", privacy)
                 == "fps=60 token_count=42 shader=abc123", "Preserve text diagnostics");
     Require(report::RedactText("token=opaque", {}) == "token=<redacted>", "No environment required for credentials");
+    Require(report::RedactText("ProfileGameId=private-profile\nNRIntensity=0.51", {})
+                == "ProfileGameId=<redacted>\nNRIntensity=0.51","private game identity redacted without dropping configured strength");
+    auto local=privacy;
+    local.install_roots={"D:\\Private library\\game","D:\\Private library\\game\\NR-Nexus-Carrier"};
+    Require(report::RedactText("D:/Private library/game/NR-Nexus-Carrier/ReShade.ini",local)=="%GAME_DIR%/ReShade.ini",
+            "known install root redaction preserves relative diagnostics and chooses longest owner path");
+    Require(report::RedactText("%GAME_DIR%/ReShade.ini",local)=="%GAME_DIR%/ReShade.ini",
+            "final export preserves the exact reviewed location marker");
     for (const auto nested : {R"({"credentials":{"value":"opaque-secret"},"fps":60})",
                               R"({"credentials":[{"value":"opaque-secret"},["opaque-secret",{"other":true}]],"fps":60})",
                               R"({"credentials":{"value":"opaque-secret \"quoted\" } ] \\ tail"},"fps":60})",

@@ -6954,7 +6954,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!find("cancel_page_reset").disabled, "restore-all protected confirmation did not open");
       interaction = "click restore-all action and open shared confirmation; no restore";
     } else if (scenario.action == "issue-report-description") {
-      click(find(ui::Tr("I'm having issues...")));
+      click(find("report_start"));
       check(runtime::issue_report::step.load() == runtime::issue_report::Step::kDescribe
                 && !runtime::issue_report::worker_active.load(), "report description started an unexpected worker");
       click(find("##issue_description"));

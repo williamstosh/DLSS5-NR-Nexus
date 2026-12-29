@@ -18,10 +18,14 @@ def verify_archives(root):
         with zipfile.ZipFile(manifest["archive"]) as archive:
             assert archive.testzip() is None, "ZIP CRC mismatch"
             assert set(archive.namelist()) == set(manifest["included"]), "ZIP attachment selection mismatch"
-            assert not set(manifest["excluded"]) & set(archive.namelist()), "Excluded attachment exported"
+            assert not (set(manifest["excluded"]) - {"report.json"}) & set(archive.namelist()), "Excluded attachment exported"
             document = json.loads(archive.read("report.json"))
-            assert document["diagnostics"]["extension_version"] == 2
-            assert document["diagnostics"]["permissions"]["network_upload"] == "not_authorized"
+            if manifest.get("minimal_summary"):
+                assert document["schema"] == "renodx-dlss5-report/1"
+                assert not ({"diagnostics", "description", "system", "game"} & document.keys()), "Deselected report.json retained diagnostics"
+            else:
+                assert document["diagnostics"]["extension_version"] == 2
+                assert document["diagnostics"]["permissions"]["network_upload"] == "not_authorized"
             assert document["left_out"] == manifest["excluded"]
             if manifest["future_extension"]:
                 extension = document["future_extension"]

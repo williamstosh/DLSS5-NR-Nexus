@@ -245,6 +245,7 @@
 #include "norm_trace.hpp"
 #include "telemetry.hpp"
 #include "report_bundle.hpp"
+#include "report_capture.hpp"
 #include "report_issue.hpp"
 #include "scene_database_report.hpp"
 #include "scene_database_view.hpp"
@@ -45096,6 +45097,11 @@ struct ReportDiagnosticsSnapshot {
   ui::CardInputs card{.starting = true};
   ui::CardInputs session;
   ReportRenderAdapter render_adapter;
+  bool carrier=false;
+  std::optional<bridge::SourceIdentity> source_identity;
+  std::string report_game;
+  nlohmann::json effective_config;
+  nlohmann::json current_receipts;
 };
 
 inline constexpr const char* ReportCardBasis(bool selected) {
@@ -45244,7 +45250,7 @@ inline std::string BuildSupportReport(const ReportDiagnosticsSnapshot& snapshot)
   std::ostringstream report;
   report << NR_NEXUS_NAME " support report v1\n"
          << "version: " << kAddonVersion << "\n"
-         << "game: " << GameExeName() << "\n"
+         << "game: " << (snapshot.report_game.empty()?GameExeName():snapshot.report_game) << "\n"
          << "card: " << card_title << "\n"
          << "card_basis: " << ReportCardBasis(snapshot.output.selected) << "\n"
          << "selected_verdict: " << NrStateName(verdict.state)
@@ -45895,8 +45901,13 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
 
 // i18n: end
 // The issue report (rc11): BeginIssueReport and the panel's steps.
+// Collection requests own the effective configuration and feature receipts;
+// definitions depend on the existing preset reader composed below.
+inline nlohmann::json CaptureReportEffectiveConfig();
+inline nlohmann::json CaptureReportFeatureReceipts(reshade::api::effect_runtime* runtime);
 #include "report_flow.hpp"
 #include "preset_runtime.hpp"
+#include "report_effective_config.hpp"
 
 inline bool CommitSrResolution(uint32_t mode, uint32_t points, std::string* error) {
   if (mode > sr::GAME_MODE_COUNT || !sr::ValidRenderRatio(points) || (mode && points)) return false;
@@ -46548,8 +46559,8 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
     DrawPresentRestoreControls(text);
   }
   if (DiagnosticsHeader(text)) {
-    DrawRuntimeStatus(card);
     DrawIssueReport(runtime);
+    DrawRuntimeStatus(card);
     DrawSectionGuideOverrides(text);
     DrawChainedHistory(text);
     DrawLayerViewDiagnostics(runtime);
@@ -46977,17 +46988,15 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
                              AnyModified({kDiagnosticsSettings}), true)) {
         ResetSettings({kDiagnosticsSettings});
       }
-      // From the Overview shortcut, show the same editor first so its
-      // purpose and inputs are visible immediately. The other diagnostic
-      // sections remain below it; ordinary navigation keeps their order.
-      if (direct_community) DrawIssueReport(runtime);
+      // Feedback and community contribution remain independent actions;
+      // the same form is first in Diagnostics from either entry.
+      DrawIssueReport(runtime);
       if (ui::TreeNode("fg_input_protocol", ui::Tr("FG input (advanced)"), ImGuiTreeNodeFlags_CollapsingHeader)) {
         DrawFrameGenerationSettings(runtime, text, FrameGenerationSettingsView::INPUT_OVERRIDE);
       }
       ui::SectionCaption(ui::text::kRuntimeStatus, nullptr, false);
       DrawRuntimeStatus(card);
       DrawDiagnostics(verdict, runtime);
-      if (!direct_community) DrawIssueReport(runtime);
       DrawAbout();
     } else {
       if (ui::ActionButton(ui::Tr("Quick start"), "quick_start")) {
