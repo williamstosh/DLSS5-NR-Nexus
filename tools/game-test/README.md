@@ -786,8 +786,31 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 - 有确切边界时用 `--windows` 传入 JSON。将该场报告 `identity` 内的字段直接放在 JSON 根级，和 `windows` 数组同级。例如 `{"pid":123,"qpc_frequency":10000000,"session":"example","windows":[{"name":"level-load","kind":"load","start":123400,"end":134500}]}`。还支持 `shader_compile`、`stable`、`turn`。每段名称唯一，使用原始 QPC 左闭右开区间。重叠区间不相加。缺少边界列入 `missing_windows`，无法测量的值为 null。
 - `source.cadence` 统计成功的应用源提交或 Bridge 保留的源帧。`cpu_elapsed` 是 Present 调用或 Bridge 源采集至 Post 的壁钟耗时，含等待。`gpu_copy` 仅覆盖有 GPU 查询回执的 Carrier 拷贝段，含段内审核。功率为 NVML 整卡读数。DX11 相机复制按同一观察器的完整统计窗口汇总。
 - `display.hardware_content` 只统计连续硬件时间的非重复送显。仅有 OS 回执或未解决的 Present 会断开样本。`hardware_base` 仅计已知 B 帧，U 保持未知。`os_content` 单用 OS 时间，`present_to_hardware` 是提交到硬件端点的间隔。原测量时钟及失败项保留在 `performance`。
-- 毫秒分位取最近秩，同时查看样本数和最大值。每个严格超过阈值的间隔记一次卡顿。`stutter_ms` 为这些间隔总长，`excess_ms` 仅计超出阈值部分。`intervals` 列出前一端点之后至后一端点的事件及重叠阶段，`stutters_by_event` 对每个间隔内的同类事件只计一次。时间重合不能确定原因。
+- P50、P95、P99、P99.9（`p999_ms`）取最近秩，单位毫秒，同时查看样本数和最大值。每个严格超过 `--stutter-ms`（默认 33.333 毫秒）的间隔记一次卡顿。`stutter_ms` 为这些间隔总长，`excess_ms` 仅计超出阈值部分。`intervals` 列出前一端点之后至后一端点的事件及重叠阶段，`stutters_by_event` 对每个间隔内的同类事件只计一次。时间重合不能确定原因。
 - `learning.predictions` 只对有提示、经独立图像审核通过、方向已知且非局部运动的候选统计 Expected 与 Best 不一致率。另列直接采用后的失效次数。无独立证据时错误率为 null。
+
+**DX11 资源读取对照与裁块回放。** [独立测试](../../tests/scene_database_capture_cost_tests.cpp) 用自建 Shader 和《迷失》原生 3840×2160 TAA 绑定布局，默认在 WARP 上运行合成输入，无需安装游戏、NGX 或插件。测试中的 [Luma 计算着色器资源读取片段](../../tests/scene_database_capture_cost_luma.hpp) 适用 [Luma 非商业许可](../../database/sources/luma-license.md)，不含游戏 Shader。
+
+```powershell
+$out = Join-Path 'tmp/scene-feed' ('capture-cost-' + [guid]::NewGuid().ToString('N'))
+./tools/run-tests.ps1 -Suite scene-database-capture-cost-dx11 -OutputDirectory $out -UiPreview None -DevControlMode Off
+$exe = Join-Path $out 'scene-database-capture-cost-dx11/scene_database_capture_cost_tests.exe'
+# 可选回放。$frameJson 指向上文稀疏运动采集中的单帧 JSON，保留同目录配套 .bin 文件。
+& $exe --capture $frameJson --hardware
+```
+
+去掉 `--hardware` 可用 WARP 回放，去掉 `--capture $frameJson` 则使用合成输入。两者并用时 `--capture` 在前。回放仅支持原生 4K 计算着色器 `0x3DE48FAE` 的完整绑定，b0 和 b1 从零偏移起分别为 4096 和 8192 字节。b0 对 CPU 可见，b1 由 GPU 读取。选择无切镜、`decoded.camera_known=false` 的帧，须含同一区域的 t1、t2、t3、t5 原始裁块及同帧解码运动和覆盖掩码。回放保留裁块原坐标，其余像素、t0 曝光和 u0 内容由夹具生成。
+
+| 输出 | 计量范围 |
+| --- | --- |
+| `cpu.shared.luma_cs_resources`、`cpu.shared.nexus_view_reader_subset` | 同一立即上下文和已知绑定下，读取并核对 t1 颜色、t2 深度、t3 速度和 u0 输出。Luma 请求 16 个 SRV 和 8 个 UAV，Nexus 的生产 ViewReader 按反射声明请求 6 个 SRV 和 8 个 UAV。交替先后顺序，共 32 批，每批 128 次。QPC 测量每批的单次均值，报告这些均值的 P50、P95，单位微秒。 |
+| `cpu.separate.luma_repeat_initial_srv_scan` | 重复测量一次性的候选 SRV 签名识别，排除 DXBC 扫描、缓存登记和相机映射回调。 |
+| `cpu.separate.nexus_observe_known_pass` | 已知 Pass 的生产 Observe，从 Shader 查找、输入输出和常量范围读取到测试回调核对。已含资源读取。 |
+| `cpu.separate.nexus_guides_submit` | 生产解码器向已分配资源提交运动、深度与覆盖掩码，计至 CPU 返回。 |
+| `gpu.separate.nexus_guides`、`warp.separate.nexus_guides` | DX11 时间戳和 DISJOINT 查询测量上述解码，硬件 48 次或 WARP 4 次。编译、分配与读回在计时窗外。WARP 仅验证测试通路。 |
+| `crop` | 深度与掩码按像素核对，变化即失败。运动差异按未覆盖、相机、对象分组统计分量数，列出最大半精度间隔和单轴像素误差，不设运动误差阈值。 |
+
+只有两项 `cpu.shared` 适合同口径对照，均未启用 SR、NR、FG、图发现或全帧拷贝。Luma 解码仅输出 RG32F 运动，Nexus 输出 RG16F 运动、R32F 深度和 R8_UINT 掩码。本测试没有等价的 Luma GPU 耗时，不能将分段结果相减推断完整 Mod 开销、数据库收益或游戏帧率。游戏内卡顿仍按上文的实际采集记录归约。
 
 ### Scene Feed 消费摘录 / Consumption receipts
 
