@@ -50,7 +50,9 @@ inline DWORD WINAPI Worker(void* module) {
       case Action::RETRY:
       case Action::CANCEL:
       case Action::EXPORT_PENDING: {
-        community::Store store(contribution_root());
+        const auto root = contribution_root();
+        if (editor.action == Action::INVENTORY || editor.action == Action::CONTRIBUTE) db::history::Synchronize(root);
+        community::Store store(root);
         if (editor.action == Action::CONTRIBUTE || editor.action == Action::RETRY) {
           const bool authorized = editor.action == Action::CONTRIBUTE ? store.Freeze() : store.Retry();
           if (!authorized) editor.notice = "Could not prepare the contribution. Try again.";
@@ -359,6 +361,7 @@ inline void Observe(reshade::api::effect_runtime* runtime) noexcept {
     auto work = std::make_unique<SaveWork>();
     auto& snapshot = work->snapshot;
     if (!Capture(runtime, *view, &snapshot)) return;
+    snapshot.report.game_id = view->contribution_game_id;
     // Continuous FPS/power changes within one semantic state are a metric
     // sample, not thousands of independent compatibility reports.
     auto signature = submission::ObservedReport(snapshot.report);

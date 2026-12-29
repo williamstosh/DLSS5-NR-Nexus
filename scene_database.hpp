@@ -151,7 +151,7 @@ inline void WINAPI Dispatch(uint32_t size, const Key* request, Evidence evidence
                             const Recipe* recipe, Reading* result) noexcept;
 
 class Runtime : public std::enable_shared_from_this<Runtime> {
-  enum class Job { LOAD, MERGE, REFRESH };
+  enum class Job { LOAD, MERGE, REFRESH, RESUME_CONTRIBUTION };
   struct Work {
     std::shared_ptr<Runtime> owner;
     HMODULE module;
@@ -163,6 +163,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
   Binding binding_;
   SourceFolder resolve_;
   std::atomic<UpdateStop> stop_{UpdateStop::NONE};
+  std::atomic_bool stop_contribution_{false};
   std::mutex mutex_;
   Game game_;
   catalog::Catalog catalog_;
@@ -190,8 +191,17 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
         case Job::LOAD: owner.Load(); break;
         case Job::MERGE: owner.Flush(); break;
         case Job::REFRESH: owner.Refresh(); break;
+        case Job::RESUME_CONTRIBUTION: {
+          const auto root = community::Root();
+          if (root.is_absolute() && std::filesystem::is_regular_file(root / L"active.json")) {
+            community::Store(root).Run([](std::string_view wire) { return community::Post(community::ENDPOINT, wire); },
+                                       owner.stop_contribution_);
+          }
+          break;
+        }
       }
     } catch (...) {
+      if (work->job == Job::RESUME_CONTRIBUTION) return;
       // A failed update or cache operation cannot stop scene discovery.
       std::lock_guard lock(owner.mutex_);
       if (work->job == Job::LOAD && owner.stop_.load() == UpdateStop::NONE) program::Publish(nullptr);
@@ -260,6 +270,8 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     pending_ = std::move(retry);
     if (!pending_.empty()) scheduled_ = Submit(Job::MERGE);
     ready_ = true;
+    // Starting a game only resumes previously authorized batches; it never freezes fresh observations.
+    if (!community::ENDPOINT.empty()) Submit(Job::RESUME_CONTRIBUTION);
     program::Publish(std::move(programs));
     BindHost(Dispatch);
     if (binding_) binding_(module_, true);
@@ -327,6 +339,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
   bool Start() { return Submit(Job::LOAD); }
 
   void Close() {
+    stop_contribution_.store(true);
     stop_.store(UpdateStop::DETACH);
     std::lock_guard lock(mutex_);
     BindHost(nullptr);

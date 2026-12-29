@@ -21,7 +21,7 @@
 #include "report_bundle.hpp"
 #include "report_issue.hpp"
 #include "scene_database_public.hpp"
-#include "scene_community.hpp"
+#include "scene_community_history.hpp"
 #include "version.h"
 
 namespace renodx::addons::dlss5::report::compatibility {
