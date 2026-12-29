@@ -1682,12 +1682,13 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
   const auto before = scene::Snapshot();
   bool takeover = false;
   bool saw_motion = false, saw_depth = false, without_camera = false;
+  bool force_no_camera = false, unknown_pair_tested = false;
   ComPtr<ID3D11Texture2D> attachment;
   const auto draw = [&](UINT n, bool hole, bool needs_motion, bool immediate = false, bool empty = false) {
     if (n) Check(fixture.Advance(), "generic history exchange");
     WriteProjection(resources, n);
     // A generic producer need not expose a CPU mirror of either CB.
-    const bool no_camera = n <= ::scene_feed::live_policy::kMinAuditPairs + 2;
+    const bool no_camera = force_no_camera || n <= ::scene_feed::live_policy::kMinAuditPairs + 2;
     resources.globals_valid_bytes = no_camera ? 0 : 16;
     resources.view_valid_bytes = no_camera ? 0 : 64;
     fixture.Bind();
@@ -1758,8 +1759,9 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
                 && stats.native_pixels == WIDTH * HEIGHT - UINT(hole) && stats.unknown_pixels == UINT(hole),
             "the ordinary reader retains the known velocity and actual mask");
       if (no_camera) {
-        Check(!stats.convention_known && !fields->jitter_known && !fields->camera_known && !fields->color
-                  && !delivered, "current M alone cannot replace the temporal color pass");
+        Check(!stats.convention_known && !fields->jitter_known && !fields->camera_known
+                  && (takeover ? fields->color && delivered : !fields->color && !delivered),
+              "the missing phase remains unknown without rejecting usable M/D");
         without_camera = true;
       }
       Check(scene::Read(context, frame, pass.frame.epoch) && scene::Snapshot().motion_checks == stats.motion_checks,
@@ -1770,7 +1772,25 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
     return fields;
   };
   UINT n = 0;
-  for (; n < 240 && !saw_motion; ++n) draw(n, false, true);
+  for (; n < 240 && !saw_motion; ++n) {
+    const auto fields = draw(n, false, true);
+    if (with_depth && !unknown_pair_tested && fields && fields->motion && fields->depth && !fields->jitter_known) {
+      const auto saved_width = render_width, saved_height = render_height;
+      render_width = WIDTH;
+      render_height = HEIGHT;
+      takeover = force_no_camera = true;
+      next_result = sr::DispatchResult::SUCCESS;
+      const auto before = scene::Snapshot().commits;
+      const auto native_pair = draw(++n, false, true);
+      Check(native_pair && !native_pair->jitter_known && scene::Snapshot().commits == before + 1,
+            "phase-free motion and real depth reach an actual temporal mock SR dispatch without declared jitter");
+      takeover = force_no_camera = false;
+      render_width = saved_width;
+      render_height = saved_height;
+      unknown_pair_tested = true;
+    }
+  }
+  Check(!with_depth || unknown_pair_tested, "exercise a valid M/D pair with unknown jitter");
   const auto learned = scene::Snapshot();
   if (!saw_motion) {
     std::fprintf(stderr, "graph history=%u jitter=%u motion=%u convention=%u checks=%llu receipts=%llu\n",

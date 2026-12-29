@@ -1036,7 +1036,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     fields.color_size_rejected = !(preparing && full) && !accept_size(fields);
     // A TAA shader can read motion and its own history without sampling
     // the scene DSV. The same picker and private plane serve Present later.
-    if (!fields.color_size_rejected && fields.motion && fields.jitter_known && !fields.depth) {
+    if (!fields.color_size_rejected && fields.motion && !fields.depth) {
       auto& graph = feed::discovery::window;
       std::lock_guard lock(graph.mutex);
       if (graph.tracker && graph.active.load(std::memory_order_relaxed) == context && !graph.tracker->finished) {
@@ -1048,9 +1048,10 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         }
       }
     }
-    // As in FrameJitterLocked, a stretch has no declared raster offset.
-    // Do not invent a phase for other consumers.
-    if (!fields.color_size_rejected && fields.motion && fields.depth && (fields.jitter_known || scale)
+    // As in FrameJitterLocked, an unknown raster offset is not a known
+    // zero phase. The SDK receives zero for an unreported offset, while
+    // the accepted phase-free motion and real depth remain usable.
+    if (!fields.color_size_rejected && fields.motion && fields.depth
         && stream->picture.Prepare(context, pass, resources, fields.width, fields.height)) {
       fields.color = stream->picture.input;
     }
@@ -1141,7 +1142,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
           .depth = {.resource = fields.depth.Get()}, .output = {.resource = stream->scratch.Get()},
           .render_width = fields.width, .render_height = fields.height,
           .output_width = pass.frame.width, .output_height = pass.frame.height,
-          .jitter_x = fields.jitter_x, .jitter_y = fields.jitter_y,
+          .jitter_x = fields.jitter_known ? fields.jitter_x : 0.f,
+          .jitter_y = fields.jitter_known ? fields.jitter_y : 0.f,
           .mv_scale_x = static_cast<float>(fields.width), .mv_scale_y = static_cast<float>(fields.height),
           .pre_exposure = fields.scene_linear ? 1.f : fields.pre_exposure,
           .frame_time_ms = stream->qpc ? static_cast<float>(1000.0 * (pass.qpc - stream->qpc) / frequency.QuadPart) : 0.f,
