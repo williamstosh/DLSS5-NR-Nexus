@@ -149,7 +149,15 @@ inline void Track(std::string_view local, unsigned index = 0, bool enabled = tru
     }
   }
   if (focus.requested == key && visible) {
-    ImGui::SetKeyboardFocusHere(-1);
+    // SetKeyboardFocusHere always centers an appearing window's target,
+    // undoing the shared scroll restoration. Default focus does not center
+    // an already visible item; keep the request for the first steady frame
+    // if the host has not yet selected it.
+    if (ImGui::IsWindowAppearing()) {
+      ImGui::SetItemDefaultFocus();
+    } else {
+      ImGui::SetKeyboardFocusHere(-1);
+    }
   }
 }
 
