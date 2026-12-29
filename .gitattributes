@@ -13,3 +13,6 @@ distribution/installer/data/Compatibility.ini -text
 
 # Installer ownership checks compare the packaged marker byte for byte.
 "distribution/NR Nexus.fx" text eol=lf
+
+# The offline knowledge snapshot and its licenses match the published bytes.
+database/** -text whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof
