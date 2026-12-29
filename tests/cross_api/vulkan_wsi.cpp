@@ -17,6 +17,7 @@
 
 #include "../../bridge/vk_fullscreen.hpp"
 #include "../../bridge/vulkan.hpp"
+#include "../../temporal/scene_rule.hpp"
 #include "../../third_party/mfg-unlocker/tests/scene_feed/vulkan_camera_truth.h"
 #include "parity_receipt.hpp"
 
@@ -24,8 +25,11 @@ namespace {
 using namespace reshade::api;
 namespace bridge = renodx::addons::dlss5::bridge;
 namespace wsi = bridge::vulkan_wsi;
+namespace rules = renodx::addons::dlss5::scene_feed::database;
 using Fse = bridge::VulkanFullscreen;
 using Request = wsi::Request;
+
+bool rule_route = true, rule_located = false, rule_retired = false;
 
 void Check(bool condition, const char* label) {
   if (!condition) throw std::runtime_error(label);
@@ -297,7 +301,11 @@ void Exercise(HMODULE module, bool mock_window) {
   VkSwapchainKHR first{}, second{};
   next_chain = std::bit_cast<VkSwapchainKHR>(FIRST);
   Check(D(CreateSwapchainKHR)(device1, &ci, nullptr, &first) == VK_SUCCESS, "first create");
+  wsi::BindSceneRules(GetModuleHandleW(nullptr), true);
+  wsi::BindSceneRules(module, false);  // A stale owner's detach cannot withdraw this front end.
   depth_mock::Exercise(module, gd, gi, first);
+  Check(rule_located && rule_retired && rule_route,
+        "submitted Vulkan depth reaches the Bridge rule owner and stops on detach");
   Check(observed == (mock_window ? VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT : VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT)
             && fse.fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT && latency.pNext == &fse,
         "DXVK typed pNext copied only on override");
@@ -416,11 +424,37 @@ void Exercise(HMODULE module, bool mock_window) {
 
 }  // namespace
 
+extern "C" void WINAPI NexusSceneRulesV1(uint32_t size, const rules::Key* key, rules::Evidence evidence,
+                                        const rules::Recipe* recipe, rules::Reading* reading) noexcept {
+  rule_route &= !rule_retired && size == sizeof(rules::Reading) && key->api == rules::Api::VULKAN
+                && key->route == rules::Route::BRIDGE && key->layout;
+  if (evidence == rules::Evidence::LOOKUP) {
+    rule_route &= !recipe && reading;
+    if (reading && std::strcmp(key->method, "vk.depth.clear") == 0) {
+      // The submitted scene actually clears to zero (reversed).
+      reading->state = rules::State::CONFIRMED;
+      reading->recipe = {.value = "clear", .words = {0}, .count = 1};
+    }
+  } else if (evidence == rules::Evidence::LOCATED) {
+    rule_route &= recipe && !reading;
+    rule_located |= key->field == rules::Field::DEPTH;
+  } else {
+    rule_route &= recipe && !reading && evidence == rules::Evidence::CONTRADICTION
+                  && std::strcmp(key->method, "vk.depth.clear") == 0 && recipe->count == 1 && !recipe->words[0];
+    rule_retired = true;
+    // A real callback may finish while unbinding. No layer lock may
+    // span the call, and all later observations must stay local.
+    wsi::BindSceneRules(GetModuleHandleW(nullptr), false);
+  }
+}
+
 extern "C" void WINAPI ReShadeNexusSetFullscreenPolicyV1(BOOL) {}
 #ifdef _WIN64
 #pragma comment(linker, "/EXPORT:ReShadeNexusSetFullscreenPolicyV1")
+#pragma comment(linker, "/EXPORT:NexusSceneRulesV1")
 #else
 #pragma comment(linker, "/EXPORT:ReShadeNexusSetFullscreenPolicyV1=_ReShadeNexusSetFullscreenPolicyV1@4")
+#pragma comment(linker, "/EXPORT:NexusSceneRulesV1=_NexusSceneRulesV1@20")
 #endif
 
 int wmain(int argc, wchar_t** argv) {
@@ -430,6 +464,8 @@ int wmain(int argc, wchar_t** argv) {
     Check(module != nullptr, "layer load");
     Exercise(module, argv[2][0] == L'1');
     Check(FreeLibrary(module) && !wsi::Resolve(), "loader teardown");
+    wsi::BindSceneRules(GetModuleHandleW(nullptr), true);
+    Check(!wsi::Resolve(), "asynchronous notification never loads a missing layer");
     nr::test::cross_api::Receipt("vulkan-wsi");
     return 0;
   } catch (const std::exception& error) {

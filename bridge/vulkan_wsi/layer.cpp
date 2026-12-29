@@ -6,17 +6,20 @@
 #include <vulkan/vk_layer.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 
 #include "camera_log.hpp"
 #include "contract.hpp"
 #include "depth.hpp"
+#include "../../temporal/scene_rule.hpp"
 #define NR_NEXUS_VK_WSI_LAYER 1
 #include "../vk_fullscreen.hpp"
 
@@ -25,6 +28,37 @@ namespace {
 
 using Fse = VulkanFullscreen;
 using Handle = uint64_t;
+namespace rules = scene_feed::database;
+
+struct RuleOwner {
+  std::shared_mutex mutex;
+  HMODULE frontend = nullptr;
+} rule_owner;
+
+// The loader may keep this layer alive after the Bridge front end exits.
+// Never keep a callback or a module reference between learning events.
+void __stdcall ExchangeRules(uint32_t size, const rules::Key* key, rules::Evidence evidence,
+                             const rules::Recipe* recipe, rules::Reading* reading) noexcept {
+  HMODULE owner = nullptr;
+  {
+    std::shared_lock lock(rule_owner.mutex);
+    owner = rule_owner.frontend;
+  }
+  HMODULE held = nullptr;
+  if (!owner || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(owner), &held)) return;
+  const auto exchange = std::bit_cast<rules::Exchange>(GetProcAddress(held, "NexusSceneRulesV1"));
+  bool current = false;
+  {
+    std::shared_lock lock(rule_owner.mutex);
+    current = held == owner && owner == rule_owner.frontend;
+  }
+  if (current && exchange) {
+    auto source = *key;
+    source.route = rules::Route::BRIDGE;
+    exchange(size, &source, evidence, recipe, reading);
+  }
+  FreeLibrary(held);
+}
 
 template <typename T>
 Handle Id(T value) {
@@ -676,6 +710,14 @@ PFN_vkVoidFunction VKAPI_CALL GetPhysicalDeviceProcAddr(VkInstance instance, con
 
 }  // namespace
 
+extern "C" void WINAPI NRNexusVulkanBindSceneRulesV1(HMODULE frontend, BOOL ready) noexcept {
+  if (!frontend) return;
+  std::unique_lock lock(rule_owner.mutex);
+  if (!ready && rule_owner.frontend != frontend) return;
+  rule_owner.frontend = (ready ? frontend : nullptr);
+  rules::exchange.store(ready ? ExchangeRules : nullptr, std::memory_order_release);
+}
+
 extern "C" BOOL WINAPI NRNexusVulkanWsiV1(Request* request, uint32_t size) {
   if (!request || size != sizeof(Request)) return FALSE;
   std::lock_guard lock(registry);
@@ -785,8 +827,10 @@ extern "C" VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiat
 #pragma comment(linker, "/EXPORT:vkNegotiateLoaderLayerInterfaceVersion")
 #pragma comment(linker, "/EXPORT:NRNexusVulkanWsiV1")
 #pragma comment(linker, "/EXPORT:NRNexusVulkanDepthV1")
+#pragma comment(linker, "/EXPORT:NRNexusVulkanBindSceneRulesV1")
 #else
 #pragma comment(linker, "/EXPORT:vkNegotiateLoaderLayerInterfaceVersion=_vkNegotiateLoaderLayerInterfaceVersion@4")
 #pragma comment(linker, "/EXPORT:NRNexusVulkanWsiV1=_NRNexusVulkanWsiV1@8")
 #pragma comment(linker, "/EXPORT:NRNexusVulkanDepthV1=_NRNexusVulkanDepthV1@8")
+#pragma comment(linker, "/EXPORT:NRNexusVulkanBindSceneRulesV1=_NRNexusVulkanBindSceneRulesV1@8")
 #endif
