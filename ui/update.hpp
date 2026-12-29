@@ -107,11 +107,12 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
   ImGui::BeginDisabled(database->update_checking);
   if (ActionButton(Tr("Check database updates"), "database_update_check")) scene_feed::database::CheckForUpdates();
   ImGui::EndDisabled();
+  if (database->pending_version) ImGui::TextWrapped(Tr("Version %s takes effect on the next launch."),
+                                                   std::to_string(database->pending_version).c_str());
   if (database->update_checking) ImGui::TextWrapped("%s", Tr(text::kUpdateChecking));
   else if (database->update_failed) ImGui::TextWrapped("%s", Tr("Could not check for rule updates."));
-  else if (database->pending_version) ImGui::TextWrapped(Tr("Version %s takes effect on the next launch."),
-                                                        std::to_string(database->pending_version).c_str());
-  else ImGui::TextWrapped("%s", Tr(database->update_checked ? "Database is up to date." : text::kUpdateUnchecked));
+  else if (!database->pending_version)
+    ImGui::TextWrapped("%s", Tr(database->update_checked ? "Database is up to date." : text::kUpdateUnchecked));
 
   ImGui::Spacing();
   SubCaption("Plugin download");

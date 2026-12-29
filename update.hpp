@@ -29,6 +29,7 @@
 
 #include "brand.h"
 #include "update_release.hpp"
+#include "update_notice.hpp"
 #include "preset_dialog.hpp"
 #include "version.h"
 
@@ -219,7 +220,8 @@ class Service {
     auto task = std::make_unique<Task>(Task{.service = this,
                                            .kind = kind,
                                            .now_utc = now_utc,
-                                           .release = snapshot.release});
+                                           .release = snapshot.release,
+                                           .automatic = automatic});
     switch (kind) {
       case TaskKind::CHECK:
         task->etag = state_.etag;
@@ -304,6 +306,7 @@ class Service {
     TaskKind kind;
     int64_t now_utc;
     std::shared_ptr<const Release> release;
+    bool automatic = false;
     std::wstring etag;
     std::filesystem::path directory;
     std::filesystem::path fallback_directory;
@@ -599,32 +602,39 @@ class Service {
       } catch (...) {
         result.error.code = Error::INTERNAL;
       }
-      const std::unique_lock lock(service.state_.mutex);
-      auto& snapshot = service.state_.snapshot;
-      if (result.retry_after_utc > snapshot.retry_after_utc) {
-        snapshot.retry_after_utc = result.retry_after_utc;
+      std::shared_ptr<const Release> notice;
+      {
+        const std::unique_lock lock(service.state_.mutex);
+        auto& snapshot = service.state_.snapshot;
+        if (result.retry_after_utc > snapshot.retry_after_utc) {
+          snapshot.retry_after_utc = result.retry_after_utc;
+        }
+        switch (task->kind) {
+          case TaskKind::CHECK:
+            snapshot.check_error = result.error;
+            if (result.error.code == Error::NONE) {
+              snapshot.release = std::move(result.release);
+              service.state_.etag = std::move(result.etag);
+              snapshot.settings.next_auto_check_utc = task->CurrentUtc() + DAY;
+              service.state_.settings_dirty = true;
+              if (task->automatic && snapshot.settings.notify_updates
+                  && result.check_state == CheckState::UPDATE_AVAILABLE) notice = snapshot.release;
+            }
+            snapshot.check_state = result.check_state;
+            snapshot.stale = result.error.code != Error::NONE && snapshot.release != nullptr;
+            break;
+          case TaskKind::DOWNLOAD:
+            snapshot.download_error = result.error;
+            snapshot.download_state = (result.error.code == Error::NONE ? DownloadState::COMPLETED : DownloadState::FAILED);
+            snapshot.completed_path = std::move(result.path);
+            break;
+          default:
+            snapshot.action_error = result.error;
+            break;
+        }
       }
-      switch (task->kind) {
-        case TaskKind::CHECK:
-          snapshot.check_error = result.error;
-          if (result.error.code == Error::NONE) {
-            snapshot.release = std::move(result.release);
-            service.state_.etag = std::move(result.etag);
-            snapshot.settings.next_auto_check_utc = task->CurrentUtc() + DAY;
-            service.state_.settings_dirty = true;
-          }
-          snapshot.check_state = result.check_state;
-          snapshot.stale = result.error.code != Error::NONE && snapshot.release != nullptr;
-          break;
-        case TaskKind::DOWNLOAD:
-          snapshot.download_error = result.error;
-          snapshot.download_state = (result.error.code == Error::NONE ? DownloadState::COMPLETED : DownloadState::FAILED);
-          snapshot.completed_path = std::move(result.path);
-          break;
-        default:
-          snapshot.action_error = result.error;
-          break;
-      }
+      // Notification delivery must not serialize menu or settings reads.
+      if (notice) PublishNotice(NoticeKind::PLUGIN, notice->version);
     }
     FreeLibraryAndExitThread(module, 0);
   }
@@ -636,12 +646,16 @@ inline Service service;
 
 inline void Configure(const Settings& settings, const std::filesystem::path& addon_directory) {
   internal::service.Configure(settings, addon_directory);
+  notify_enabled.store(internal::service.GetSnapshot().settings.notify_updates, std::memory_order_relaxed);
 }
 inline Snapshot GetSnapshot() { return internal::service.GetSnapshot(); }
 inline std::optional<Settings> TakeSettingsUpdate() { return internal::service.TakeSettingsUpdate(); }
 inline void SetAutoCheck(bool enabled) { internal::service.SetAutoCheck(enabled); }
 inline void SetAutoDatabase(bool enabled) { internal::service.SetAutoDatabase(enabled); }
-inline void SetNotifyUpdates(bool enabled) { internal::service.SetNotifyUpdates(enabled); }
+inline void SetNotifyUpdates(bool enabled) {
+  internal::service.SetNotifyUpdates(enabled);
+  notify_enabled.store(enabled, std::memory_order_relaxed);
+}
 inline bool SetDownloadDirectory(const std::filesystem::path& path) { return internal::service.SetDownloadDirectory(path); }
 inline bool OnStartup(int64_t now_utc = UtcNow()) { return internal::service.Start(internal::TaskKind::CHECK, now_utc, true); }
 inline bool StartCheck(int64_t now_utc = UtcNow()) { return internal::service.Start(internal::TaskKind::CHECK, now_utc); }

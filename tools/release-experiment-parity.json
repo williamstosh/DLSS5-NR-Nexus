@@ -41,7 +41,7 @@
         ["scene_database.hpp", "return catalog::Proposals(copy, api, route_);"],
         ["scene_database_catalog.hpp", "const bool direct = score >= DIRECT_SCORE && (trusted || (local && local->proofs_since_conflict));"],
         ["scene_database_store.hpp", "dirty |= current[event.key][event.recipe].Apply(event.evidence, session);"],
-        ["dlssnr.hpp", "if (update::GetSnapshot().settings.auto_database) scene_feed::database::CheckForUpdates(true);"],
+        ["dlssnr.hpp", "scene_feed::database::CheckForUpdates(true);"],
         ["ui/update.hpp", "if (ActionButton(Tr(\"Check database updates\"), \"database_update_check\")) scene_feed::database::CheckForUpdates();"],
         ["scene_database.hpp", "CheckSnapshot(game_.paths, &Validate, stop_, automatic)"],
         ["scene_database_validate.hpp", "!PublicData(document, true)"],

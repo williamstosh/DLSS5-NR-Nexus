@@ -32420,21 +32420,72 @@ struct ProfileFeedback {
   std::string message;
   // Translated when drawn, so a language change cannot leave a stale Toast.
   const char* operation = nullptr;
+  std::atomic_bool update_notice{false};
+  std::string plugin_update, database_update;
 };
 inline ProfileFeedback profile_feedback;
 inline std::atomic_int64_t profile_feedback_until_ns{0};
 inline constexpr int64_t kHudToastNs = 2'000'000'000LL;
+
+// The plugin release is shared across games, just like the database. Mark a
+// successfully reported version once; storage failure does not stop a check.
+inline bool ClaimPluginUpdateNoticeAt(const std::filesystem::path& directory, std::string_view version) {
+  std::vector<presets::internal::Handle> ancestors;
+  if (!presets::internal::OpenDirectory(directory, true, &ancestors, nullptr)) return true;
+  presets::internal::Handle lock;
+  lock.value = CreateFileW((directory / L"notice.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+                           0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (lock.value == INVALID_HANDLE_VALUE) return GetLastError() != ERROR_SHARING_VIOLATION;
+  const auto path = directory / L"plugin-notice.json";
+  presets::Json prior;
+  if (presets::ReadJsonFile(path, &prior) && prior.is_string()) {
+    const auto old = update::internal::ParseVersion(prior.get_ref<const std::string&>());
+    const auto current = update::internal::ParseVersion(version);
+    if (old && current && update::internal::CompareVersions(*old, *current) != update::CheckState::UPDATE_AVAILABLE)
+      return false;
+  }
+  const presets::Json value = std::string(version);
+  presets::WriteJsonFile(path, value.dump(), true, [](const presets::Json& item, std::string*) {
+    return item.is_string() && update::internal::ParseVersion(item.get_ref<const std::string&>()).has_value();
+  });
+  return true;
+}
+
+inline bool ClaimPluginUpdateNotice(std::string_view version) {
+  std::filesystem::path directory;
+  return !profiles::ProfileRoot(directory)
+      || ClaimPluginUpdateNoticeAt(directory.parent_path() / L"Updates", version);
+}
+
+inline void NotifyUpdateAvailable(update::NoticeKind kind, std::string_view version) noexcept {
+  try {
+    if (kind == update::NoticeKind::PLUGIN && !ClaimPluginUpdateNotice(version)) return;
+    std::unique_lock lock(profile_feedback.mutex);
+    if (!profile_feedback.update_notice.load(std::memory_order_relaxed)
+        || profile_feedback_until_ns.load(std::memory_order_relaxed) <= SteadyNowNs()) {
+      profile_feedback.plugin_update.clear();
+      profile_feedback.database_update.clear();
+    }
+    if (kind == update::NoticeKind::PLUGIN) profile_feedback.plugin_update = version;
+    else profile_feedback.database_update = version;
+    profile_feedback.operation = "Update notification";
+    profile_feedback.update_notice.store(true, std::memory_order_relaxed);
+    profile_feedback_until_ns.store(SteadyNowNs() + kHudToastNs, std::memory_order_release);
+  } catch (...) {}
+}
 inline std::array<std::atomic_uint64_t, kMaxNrPasses> model_adjustment_notice_signatures{};
 
 inline void NotifyNrOperation(bool on) {
   if (!on) CancelAsyncAutoscalePreparation();
   std::unique_lock lock(profile_feedback.mutex);
+  profile_feedback.update_notice.store(false, std::memory_order_relaxed);
   profile_feedback.operation = (on ? "NR enabled" : "NR disabled");
   profile_feedback_until_ns.store(SteadyNowNs() + kHudToastNs, std::memory_order_release);
 }
 
 inline void NotifyFgOperation(std::optional<bool> requested) {
   std::unique_lock lock(profile_feedback.mutex);
+  profile_feedback.update_notice.store(false, std::memory_order_relaxed);
   profile_feedback.operation=!requested?"FG unavailable":*requested?"FG enabled":"FG disabled";
   profile_feedback_until_ns.store(SteadyNowNs()+kHudToastNs,std::memory_order_release);
 }
@@ -32464,6 +32515,7 @@ inline void NotifyModelRequestAdjustment(std::string_view requested, std::string
   if (pass >= model_adjustment_notice_signatures.size()
       || model_adjustment_notice_signatures[pass].exchange(signature) == signature) return;
   std::unique_lock lock(profile_feedback.mutex);
+  profile_feedback.update_notice.store(false, std::memory_order_relaxed);
   profile_feedback.operation = nullptr;
   profile_feedback.message = std::string(ui::Tr("Model request adjusted")) + ": "
       + std::string(requested) + " -> " + std::string(created);
@@ -34129,27 +34181,47 @@ inline void OnHudOverlay(reshade::api::effect_runtime* runtime) {
   DrawIndependentMonitor(runtime);
   // Registered only while due, except when a second effect runtime froze
   // the listeners (OnPresent): then this is the check.
-  if (!hud_enabled.load(std::memory_order_relaxed)) return;
-  RefreshUiLanguage();
   const int64_t now_ns = SteadyNowNs();
-  const bool operation_notice = profile_feedback_until_ns.load(std::memory_order_acquire) > now_ns
+  const bool is_update_notice = profile_feedback.update_notice.load(std::memory_order_relaxed);
+  const bool active_feedback = profile_feedback_until_ns.load(std::memory_order_acquire) > now_ns;
+  const bool update_visible = is_update_notice && active_feedback && update::notify_enabled.load(std::memory_order_relaxed);
+  if (!hud_enabled.load(std::memory_order_relaxed) && !update_visible) return;
+  RefreshUiLanguage();
+  const bool operation_notice = active_feedback && (!is_update_notice || update_visible)
       && [&] { std::shared_lock lock(profile_feedback.mutex); return profile_feedback.operation != nullptr; }();
   if (operation_notice) {
     // A no-input window can remain behind Home after a modal returns focus.
     // Keep the existing operation notice above host windows without focusing it.
     const char* operation=nullptr;
+    std::string plugin_update, database_update;
     {
       std::shared_lock feedback_lock(profile_feedback.mutex);
       operation=profile_feedback.operation;
+      if (operation && std::strcmp(operation, "Update notification") == 0) {
+        plugin_update = profile_feedback.plugin_update;
+        database_update = profile_feedback.database_update;
+      }
     }
     if(!operation)return;
+    const bool update_notice = std::strcmp(operation, "Update notification") == 0;
+    if (update_notice && !update::notify_enabled.load(std::memory_order_relaxed)) return;
     const bool is_fg=std::string_view(operation).starts_with("FG ");
     const bool available=std::strcmp(operation,"FG unavailable")!=0;
     const bool on=std::string_view(operation).ends_with("enabled");
-    const std::string title_text=available
+    const std::string title_text=update_notice?ui::Tr(ui::text::kUpdateHeading):available
         ?std::string(ui::Tr(is_fg?"Frame generation":"Neural Rendering"))+" · "+ui::Tr("Requested")+": "+ui::Tr(on?"On":"Off")
         :ui::Tr("Frame generation unavailable");
-    const std::string detail_text=available?ReadOperationFeedback(runtime,is_fg):std::string{};
+    std::string detail_text;
+    if (update_notice) {
+      if (!plugin_update.empty())
+        detail_text = std::string(ui::Tr("New plugin version available")) + ": " + plugin_update;
+      if (!database_update.empty()) {
+        char text[384]{};
+        std::snprintf(text, sizeof(text), ui::Tr("Version %s takes effect on the next launch."), database_update.c_str());
+        if (!detail_text.empty()) detail_text += "\n";
+        detail_text += std::string(ui::Tr("Database updated")) + " · " + text;
+      }
+    } else if (available) detail_text = ReadOperationFeedback(runtime,is_fg);
     const char* title=title_text.c_str();
     const char* detail=detail_text.empty()?nullptr:detail_text.c_str();
     const auto display = ImGui::GetIO().DisplaySize;
@@ -34193,7 +34265,7 @@ inline void OnHudOverlay(reshade::api::effect_runtime* runtime) {
       && now_ns >= health_notice_until_ns.load() && now_ns >= profile_feedback_until_ns.load()) return;
   const ui::StatusCard card = CurrentOutputCard(runtime, xefg);
   const bool pill = ui::ShowsOnHud(card);
-  const bool profile_notice = profile_feedback_until_ns.load() > now_ns;
+  const bool profile_notice = active_feedback && (!is_update_notice || update_visible);
   // The issue notice (rc11): a warn row of the health ledger entered, or is
   // still active five minutes on.  Below the pill (NR not working says more)
   // and above the green toast, which an issue keeps from being green anyway.
@@ -36224,6 +36296,9 @@ inline void OnPresent(
     const bool overlay_open = hud_overlay_open.load(std::memory_order_relaxed);
     listen(&overlay_listeners.hud,
            monitor_requested.load(std::memory_order_relaxed)
+           || (profile_feedback.update_notice.load(std::memory_order_relaxed)
+               && update::notify_enabled.load(std::memory_order_relaxed)
+               && present_ns < profile_feedback_until_ns.load(std::memory_order_relaxed))
            || (hud_enabled.load(std::memory_order_relaxed)
                && ((!MenuOpen() && (hud_pill.load(std::memory_order_relaxed)
                    || present_ns < hud_toast_until_ns.load(std::memory_order_relaxed)
@@ -46052,6 +46127,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
       pending_feedback = (profile_ui::pending_index >= 0 ? profile_ui::pending_index : profile_ui::active);
       if(pending_feedback>=0){
         std::unique_lock feedback_lock(profile_feedback.mutex);
+        profile_feedback.update_notice.store(false, std::memory_order_relaxed);
         profile_feedback.operation=nullptr;
         profile_feedback.message=std::string(ui::Tr("Requested"))+": "+profile_ui::Name(pending_feedback)
             +" · "+ui::Tr("Pending confirmation");
@@ -46060,6 +46136,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
     }
     else {
       std::unique_lock feedback_lock(profile_feedback.mutex);
+      profile_feedback.update_notice.store(false, std::memory_order_relaxed);
       profile_feedback.operation = nullptr;
       profile_feedback.message = (profile_ui::notice.empty() ? ui::Tr("Profile switch unavailable") : ui::Tr(profile_ui::notice.c_str()));
       profile_feedback_until_ns = SteadyNowNs() + kHudToastNs;
@@ -46080,6 +46157,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   }
   if (pending_feedback >= 0 && profile_ui::pending_action == profile_ui::Action::NONE && !profile_ui::Busy()) {
     std::unique_lock feedback_lock(profile_feedback.mutex);
+    profile_feedback.update_notice.store(false, std::memory_order_relaxed);
     profile_feedback.operation = nullptr;
     profile_feedback.message = (profile_ui::active == pending_feedback
         ? std::string(ui::Tr("Switched profile")) + ": " + profile_ui::Name(pending_feedback)
@@ -47642,11 +47720,14 @@ inline void LoadUpdateConfiguration() {
     settings.next_auto_check_utc = utc;
   }
   update::Configure(settings, AddonDirectory());
+  update::notice_sink.store(NotifyUpdateAvailable, std::memory_order_release);
 }
 
 inline void OnUpdateInit(reshade::api::effect_runtime*) {
   update::OnStartup();
-  if (update::GetSnapshot().settings.auto_database) scene_feed::database::CheckForUpdates(true);
+  static std::atomic_bool database_startup_seen{false};
+  if (!database_startup_seen.exchange(true) && update::GetSnapshot().settings.auto_database)
+    scene_feed::database::CheckForUpdates(true);
 }
 
 inline void OnUpdatePresent(reshade::api::effect_runtime* runtime) {

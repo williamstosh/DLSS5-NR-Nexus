@@ -491,9 +491,11 @@ inline void RecordDatabaseCheck(const Locations& paths, const std::atomic<Update
 
 inline std::optional<UpdateResult> CheckSnapshot(const Locations& paths, ValidateSnapshot validate,
                                                 const std::atomic<UpdateStop>& stop, bool automatic) {
-  if (automatic && !internal::ReserveDatabaseCheck(paths, stop, update::UtcNow())) return {};
+  try {
+    if (automatic && !internal::ReserveDatabaseCheck(paths, stop, update::UtcNow())) return {};
+  } catch (...) {}
   const auto result = RefreshSnapshot(paths, validate, stop);
-  internal::RecordDatabaseCheck(paths, stop, result, update::UtcNow());
+  try { internal::RecordDatabaseCheck(paths, stop, result, update::UtcNow()); } catch (...) {}
   return result;
 }
 

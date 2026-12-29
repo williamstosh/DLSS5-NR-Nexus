@@ -18,6 +18,7 @@
 #include "scene_database_program.hpp"
 #include "scene_database_store.hpp"
 #include "scene_database_validate.hpp"
+#include "update_notice.hpp"
 #include "temporal/scene_engine.hpp"
 
 #pragma comment(lib, "bcrypt.lib")
@@ -225,13 +226,17 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
       automatic = automatic_check_;
     }
     const auto result = CheckSnapshot(game_.paths, &Validate, stop_, automatic);
-    std::lock_guard lock(mutex_);
-    if (result) {
-      update_ = *result;
-      checked_ = true;
+    {
+      std::lock_guard lock(mutex_);
+      if (result) {
+        update_ = *result;
+        checked_ = true;
+      }
+      checking_ = false;
+      view_.reset();
     }
-    checking_ = false;
-    view_.reset();
+    if (automatic && result && result->state == UpdateState::UPDATED)
+      update::PublishNotice(update::NoticeKind::DATABASE, std::to_string(result->version));
   }
 
   void Flush() {
