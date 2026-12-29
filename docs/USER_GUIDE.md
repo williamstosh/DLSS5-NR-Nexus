@@ -44,6 +44,8 @@ Use **Settings and presets** to edit the selected game's supported parameters. S
 
 In the development build, NNM and the overlay share [six profiles](#en-game-preset). Pick a profile at the top, then adjust individual NR passes by number. Leave **FG input (advanced)** on Auto unless you need to match a specific game protocol. **Scene Feed** controls scene discovery. The bottom selector sets the scope for **Reset** and **Export**. **Save** writes all pending edits.
 
+Select a game and open **Compatibility** to see available settings advice and dated reports. Check the game version, hardware, resolution and active features before comparing results. You can [contribute a report](#en-scene-feed) from here or in the game.
+
 NNM does not take over an RHI-managed installation. Use **Update**, **Uninstall**, or **Recover** for managed installations after exiting the game. Borrowed/shared components and externally changed files are retained according to the actual ownership record. **Settings** accepts matching official cached/offline assets. Previously verified Release metadata is retained by version, so a restart without Internet access does not revert an installed game to an older version. Uninstall and recovery use the actual installation record. **Feedback** lets you edit a redacted report and copy it or open a blank public issue; it does not submit or upload automatically. Existing v2.3.0 and manual ZIP instructions remain below.
 
 NNM checks the official stable Release for a newer Manager when opened. Choose **Update Manager** when it appears, review the version and download size, and confirm. NNM verifies the published SHA-256, replaces only its own executable, then restarts. A failed download or replacement preserves the prior Manager and your per-game files and settings. You can also check manually in **Settings**.
@@ -397,7 +399,11 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 
 NR, SR and FG can use different sources in the same frame. Moving an NR pass leaves source selection automatic. When DX11 provides motion for only part of a scene, Nexus can keep those pixels, including stationary ones, and fill gaps using available scene data.
 
-**Starting the game again.** Scene Feed can remember how to read motion in this game. It checks that hint against new frames. If the layout changes, it learns again. You can keep playing while it checks.
+**Starting the game again.** Scene Feed remembers how to find and read game data. It can use a matching, confirmed reading immediately and continue learning other inputs. A different layout, such as a different anti-aliasing mode, may need its own reading. The included rules work offline. The manager and add-on share rule updates. Updated rules take effect on the next launch and keep your local learning.
+
+**Checking a game.** Open **Diagnostics → Scene Feed rules** to see the data version and which readings are available or still learning. The [runtime monitor](#en-capture) shows the inputs actually used. If **Check game settings** appears during gameplay, check the suggested option in the game, such as TAA. Nexus leaves this choice to you.
+
+**Sharing a result.** Select **Submit compatibility report** under **Diagnostics** or in NNM. Review the game ID and results for NR, SR and FG. Leave untested features marked **Unknown**. Hardware details and local rules are optional when available. Select **Preview report**, then **Save JSON locally** or **Open GitHub draft**. Check the public text before submitting it on GitHub. Nothing is submitted automatically.
 
 **Keeping the HUD separate.** Nexus gives priority to a matching HUD-free image supplied by the game or a mod. Where the game draws the interface separately, Scene Feed can also capture the scene before the interface is added. With Bridge, this happens in the game. Carrier uses that snapshot. The game can still draw the complete frame when no separate image is available.
 
@@ -1277,6 +1283,8 @@ RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹�
 
 开发版中，NNM 和游戏菜单共用[六个方案槽](#zh-game-preset)。在顶部选择方案，再按编号调整每个 NR Pass。通常保留**补帧输入（高级）**的自动设置，需要匹配特定游戏协议时再改动。**场景感知（Scene Feed）**控制场景发现。底部下拉框指定**重置**和**导出**的范围，**保存**会写入所有待应用的改动。
 
+选择游戏后打开**兼容性**，可查看已有的设置建议和按日期记录的报告。对比结果前，先核对游戏版本、硬件、分辨率和启用的功能。也可以在这里或游戏内[提交兼容性报告](#zh-scene-feed)。
+
 NNM 不接管 RHI 管理的安装。退出游戏后，可管理本次安装的**更新／卸载／恢复**；借用、共享和外部修改的组件按实际归属保留。**设置**支持匹配的官方离线资产，按版本保留已核验的 Release 元数据，断网重启后不会将已安装游戏退回旧版本；卸载和恢复依据实际安装记录。**问题反馈**提供可编辑的脱敏预览，可复制或打开公开问题草稿，不会自动提交或上传。已有 v2.3.0 及手动 ZIP 方法仍见下文。
 
 NNM 打开时会检查 GitHub 官方稳定版本中是否有新版管理器。出现**更新管理器**后核对版本及下载大小，确认即可；NNM 核验发布资产的 SHA-256，仅更新管理器 EXE 并重新启动。下载或替换失败时保留原管理器，同时保留游戏文件和设置。也可在**设置**中手动检查管理器更新。
@@ -1631,7 +1639,11 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 同一帧中，NR、超分和补帧使用的数据来源可以不同。改变 NR 的介入点后仍会自动选源。DX11 游戏只提供局部运动时，Nexus 可保留这些像素的运动信息，包括真实静止的像素，再根据可用的场景数据补全空缺。
 
-**再次启动游戏。** 场景感知可记住这款游戏的运动编码，再用当前画面复验。布局变化后会重新学习，期间可以正常游玩。
+**再次启动游戏。** 场景感知会记住如何定位和读取游戏数据。匹配到已确认的读法后可直接使用，其他输入继续学习。切换抗锯齿模式等操作可能改变资源布局，需要学习对应读法。随包规则可离线使用。管理器与插件共用规则更新，下次启动游戏时生效，保留本机学习结果。
+
+**查看游戏状态。** 打开**诊断 → 场景感知规则**，查看数据版本、可直接读取的项目和仍在学习的项目。要了解功能实际用了哪些输入，请查看[性能监视器](#zh-capture)。若在游玩时看到**检查游戏设置**，可按提示核对游戏内的选项，例如 TAA。是否调整由你决定。
+
+**分享实测结果。** 在**诊断**或 NNM 中选择**提交兼容性报告**，核对游戏 ID 和 NR、超分、补帧的结果。未测功能保留为**未知**。若有硬件信息或本地规则，可选择是否附上。点击**预览报告**，再选择**保存 JSON 到本机**或**打开 GitHub 草稿**。请在 GitHub 上核对公开内容后自行提交，Nexus 不会自动提交。
 
 **分开处理游戏画面和界面。** Nexus 优先使用游戏或模组直接提供的匹配无 HUD 画面。游戏单独绘制界面时，场景感知也可取得叠加前的场景。使用 Bridge 时由游戏端采集，Carrier 直接使用对应画面。无法分离时，游戏仍可正常绘制完整画面。
 
