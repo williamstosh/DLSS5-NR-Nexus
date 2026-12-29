@@ -1,6 +1,7 @@
 // SceneFeed live: the camera of a Vulkan game (vulkan_camera.h).
 #include "vulkan_camera.h"
 #include "vulkan_camera_policy.h"
+#include "../../../../../temporal/scene_rule.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -556,6 +557,21 @@ std::vector<Candidate> gCandidates;
 uint32_t gSearchRead = 0;
 std::vector<Contender> gContenders;
 bool gChosen = false, gProven = false;  // gContenders[0] is the camera
+namespace rules = ::renodx::addons::dlss5::scene_feed::database;
+rules::Key gCameraKey{.api = rules::Api::VULKAN, .field = rules::Field::CAMERA, .method = "vk.camera.block"};
+bool gDirect = false;
+
+void ReportPlace(const Place& place, rules::Evidence evidence) noexcept
+{
+    if (!gCameraKey.layout) return;
+    const auto& slot = place.slot;
+    rules::Recipe recipe{.value = "matrix",
+        .words = {uint32_t(slot.source), slot.set, slot.binding, slot.element, slot.range, slot.at,
+                  place.offset, place.columns, uint32_t(place.form), place.turnOnly,
+                  uint32_t(place.centred + 1), place.centredColumns, uint32_t(place.exact + 1), uint32_t(place.shift)},
+        .count = 14};
+    rules::Record(gCameraKey, recipe, evidence);
+}
 uint32_t gWatched = 0, gMissed = 0, gSearches = 0, gReports = 0, gRestarts = 0, gLeftAlone = 0;
 uint32_t gFrameDraws = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -606,7 +622,7 @@ void StartSearch()
 {
     gCandidates.clear();
     gContenders.clear();
-    gChosen = gProven = false;
+    gChosen = gProven = gDirect = false;
     gWatched = gMissed = gSearches = 0;
     gPrevious = View{};
     Plan plan;
@@ -621,7 +637,7 @@ void StartWatch()
         contender.samples.clear();
         uint32_t first = contender.place.First(), end = contender.place.End();
         // Without an exact place yet the whole block is read: the game may write one later (Enshrouded has none while it loads).
-        if (gChosen && !contender.place.Exact() && contender.place.slot.source != Source::ePush)
+        if (gChosen && !gDirect && !contender.place.Exact() && contender.place.slot.source != Source::ePush)
         {
             first = 0;
             const uint32_t range = contender.place.slot.range;
@@ -860,6 +876,54 @@ void SearchEnds(const Call& call, uint64_t depth_pass)
     std::vector<const Candidate*> ranked;
     for (const Candidate& candidate : gCandidates)
         if ((!named || candidate.depth == call.depth) && pick(&candidate)) ranked.push_back(&candidate);
+    // Only the already sampled bindings of this submitted scene participate.
+    // No device, descriptor, buffer address or live offset enters the recipe.
+    if (!ranked.empty() && rules::Ready())
+    {
+        auto layout = rules::Layout({call.upscaler, call.exact_depth, ranked.size()});
+        for (const Candidate* candidate : ranked)
+        {
+            const auto& slot = candidate->slot;
+            layout = rules::Layout({layout, uint32_t(slot.source), slot.set, slot.binding, slot.element, slot.range, slot.at});
+        }
+        if (gCameraKey.layout != layout)
+        {
+            gCameraKey.layout = layout;
+            const auto reading = rules::Lookup(gCameraKey);
+            const auto& recipe = reading.recipe;
+            const auto& w = recipe.words;
+            const auto limit = kBlockBytes / 4;
+            if (reading.Direct() && recipe.count == 14 && std::memcmp(recipe.value, "matrix", 7) == 0
+                && w[6] < limit && w[7] <= 1 && w[8] <= uint32_t(CameraForm::eProjectionView) && w[9] <= 1
+                && w[10] <= limit && w[11] <= 1 && w[12] <= limit && bool(w[10]) == bool(w[12])
+                && w[13] <= kMostShift && (!w[12] || w[13] >= kLeastShift))
+            {
+                for (const Candidate* candidate : ranked)
+                {
+                    const auto& slot = candidate->slot;
+                    if (uint32_t(slot.source) != w[0] || slot.set != w[1] || slot.binding != w[2]
+                        || slot.element != w[3] || slot.range != w[4] || slot.at != w[5]) continue;
+                    const Place place{slot, w[6], w[7] != 0, CameraForm(w[8]), w[9] != 0,
+                                      int(w[10]) - 1, w[11] != 0, int(w[12]) - 1, int(w[13])};
+                    const Sample& sample = *pick(candidate);
+                    uint32_t width = 0, height = 0;
+                    Size(call, sample, width, height);
+                    const auto view = ReadView(sample.values.data(), uint32_t(sample.values.size()), 0, place, width, height, sample.down);
+                    if (!view.found || view.exactRefused || (call.exact_depth && view.world.turnOnly))
+                    {
+                        rules::Record(gCameraKey, recipe, rules::Evidence::CONTRADICTION);
+                        break;
+                    }
+                    gContenders.push_back({.place = place, .draws = sample.draws, .copied = sample.serial != 0});
+                    gChosen = gDirect = true;
+                    gCandidates.clear();
+                    gSearchRead = 0;
+                    StartWatch();
+                    return;
+                }
+            }
+        }
+    }
     const auto draws = [&](const Candidate* candidate) { return pick(candidate)->draws; };
     std::stable_sort(ranked.begin(), ranked.end(), [&](const Candidate* a, const Candidate* b) { return draws(a) > draws(b); });
     std::vector<Contender> found;
@@ -930,6 +994,7 @@ void Take(size_t index, bool proven, const wchar_t* why)
     gContenders.resize(1);
     gChosen = true;
     gProven = proven;
+    ReportPlace(gContenders[0].place, proven ? rules::Evidence::PROVEN : rules::Evidence::LOCATED);
     gMissed = 0;
     LogPlace(L"taken", gContenders[0], gContenders[0].view.world);
     const JitterMatch& jitter = gContenders[0].jitter;
@@ -1070,6 +1135,7 @@ bool LookForExact(Contender& own, const Call& call, uint64_t depth_pass)
         if (SamePlace(places[index], own.place) && places[index].Exact())
         {
             own.place = places[index];
+            ReportPlace(own.place, gProven ? rules::Evidence::PROVEN : rules::Evidence::LOCATED);
             Log(L"vulkan camera: its block has the exact place now: the camera at the origin at float %d, the place at float %d in steps of 2^-%d",
                 own.place.centred, own.place.exact, own.place.shift);
             return true;
@@ -1129,7 +1195,8 @@ void FrameEnds(const Call& call, uint64_t serial, uint64_t depth_pass = 0)
         if (gChosen)
         {
             Contender& own = gContenders[0];
-            if (own.view.found && (!call.exact_depth || (!own.view.world.turnOnly && !Mixed(own, call, own.view, depth_pass))))
+            if (own.view.found && (!gDirect || !own.view.exactRefused)
+                && (!call.exact_depth || (!own.view.world.turnOnly && !Mixed(own, call, own.view, depth_pass))))
             {
                 gMissed = 0;
                 ++gTally.found;
@@ -1161,7 +1228,13 @@ void FrameEnds(const Call& call, uint64_t serial, uint64_t depth_pass = 0)
                 if (serial) Store(serial, frame);
                 gPrevious = own.view;
                 gPreviousFrame = gFrame;
-                renew = renew || LookForExact(own, call, depth_pass);
+                renew = renew || (!gDirect && LookForExact(own, call, depth_pass));
+            }
+            else if (gDirect && gFrameDraws)
+            {
+                if (MostDrawn(own.samples, call.depth, call.exact_depth, depth_pass))
+                    ReportPlace(own.place, rules::Evidence::CONTRADICTION);
+                StartSearch();
             }
             else if (gFrameDraws && ++gMissed >= 300)
             {
@@ -1194,7 +1267,7 @@ void CallSubmitted(const Event& event)
         const auto& own = gContenders[0];
         VkViewport viewport{};
         const View view = ViewOf(own, event.call, event.depth_pass, &viewport);
-        if (!view.found) return;
+        if (!view.found || (gDirect && view.exactRefused)) return;
         if (event.call.exact_depth
             && (!event.depth_pass || view.world.turnOnly || Mixed(own, event.call, view, event.depth_pass))) return;
         Frame answer = Answer(view, event.call.exact_depth && event.call.reset);
@@ -1249,7 +1322,8 @@ void ResetObservation() noexcept
         gReprojections.clear();
         gResults = {};
         gNextResult = 0;
-        gChosen = gProven = gBeforeKnown = gFirstLogged = false;
+        gChosen = gProven = gBeforeKnown = gFirstLogged = gDirect = false;
+        gCameraKey.layout = 0;
         gPrevious = {};
         gPreviousFrame = 0;
         gWatched = gMissed = gSearches = gReports = gRestarts = gLeftAlone = gFrameDraws = gUnfed = gSmaller = gSearchRead = gInexact = 0;
@@ -1297,7 +1371,8 @@ void Close(VkDevice device) noexcept
         gContenders.clear();
         gReprojections.clear();
         gResults = {};
-        gChosen = gProven = gBeforeKnown = gFirstLogged = false;
+        gChosen = gProven = gBeforeKnown = gFirstLogged = gDirect = false;
+        gCameraKey.layout = 0;
         gPrevious = View{};
         gPreviousFrame = 0;
         gWatched = gMissed = gSearches = gReports = gRestarts = gLeftAlone = gFrameDraws = gUnfed = gSmaller = gSearchRead = gInexact = 0;

@@ -3,9 +3,36 @@
 #include "../../third_party/mfg-unlocker/tests/scene_feed/vulkan_camera_routes_tests.cpp"
 #undef main
 
+#include "../../temporal/scene_rule.hpp"
+
 namespace {
+namespace rules = renodx::addons::dlss5::scene_feed::database;
+rules::Recipe camera_recipe{};
+uint64_t camera_layout = 0;
+unsigned lookups = 0, located = 0, contradictions = 0;
+void __stdcall CameraRule(uint32_t size, const rules::Key* key, rules::Evidence evidence,
+                          const rules::Recipe* recipe, rules::Reading* reading) noexcept {
+  CHECK(size == sizeof(rules::Reading) && key->api == rules::Api::VULKAN && key->field == rules::Field::CAMERA);
+  CHECK(key->layout && std::strcmp(key->method, "vk.camera.block") == 0);
+  if (evidence == rules::Evidence::LOOKUP) {
+    ++lookups;
+    if (key->layout == camera_layout) {
+      reading->state = rules::State::CONFIRMED;
+      reading->recipe = camera_recipe;
+    }
+  } else if (evidence == rules::Evidence::LOCATED) {
+    ++located;
+    camera_recipe = *recipe;
+    camera_layout = key->layout;
+  } else {
+    CHECK(evidence == rules::Evidence::CONTRADICTION);
+    ++contradictions;
+  }
+}
+
 void TestObservedDepthCamera() {
   Start("Bridge camera with exact observed depth");
+  rules::exchange.store(CameraRule);
   camera::PresentObserved(truth::kWidth, truth::kHeight, VK_NULL_HANDLE);
   CHECK(camera::Owns(kDevice) && camera::Watching());
 
@@ -70,6 +97,7 @@ void TestObservedDepthCamera() {
     if (frame(index, Geometry::PRIMARY)) first = (std::min)(first, index);
   }
   CHECK(first < 100);  // Never waits for the SDK-absence timeout.
+  CHECK(lookups == 1 && located == 1 && camera_recipe.count == 14 && camera_recipe.words[1] == 1 && camera_recipe.words[2] == 4);
   CHECK(!frame(100, Geometry::WRONG_DEPTH));
   CHECK(!frame(101, Geometry::WRONG_PASS));
   CHECK(!frame(102, Geometry::MIXED));
@@ -80,11 +108,22 @@ void TestObservedDepthCamera() {
   camera::PresentObserved(truth::kWidth, truth::kHeight, VK_NULL_HANDLE);
   camera::Submitted(&kCommands, 1);
   CHECK(!camera::Of(serial, gone));
-  bool recovered = false;
+  uint32_t recovery = 204;
   for (uint32_t index = 104; index < 204; ++index) {
-    recovered |= frame(index, Geometry::PRIMARY);
+    if (frame(index, Geometry::PRIMARY)) recovery = (std::min)(recovery, index);
   }
-  CHECK(recovered);  // The descriptor and mapped memory metadata survived.
+  CHECK(recovery < 112 && lookups == 2 && located == 1);  // No second 60-frame search.
+  CHECK(!frame(204, Geometry::MIXED));
+  CHECK(contradictions == 1);
+  camera::ResetObservation();
+  camera::PresentObserved(truth::kWidth, truth::kHeight, VK_NULL_HANDLE);
+  camera_recipe.words[6] = UINT32_MAX;  // Invalid offset cannot enlarge or wrap a read.
+  recovery = 305;
+  for (uint32_t index = 205; index < 305; ++index) {
+    if (frame(index, Geometry::PRIMARY)) recovery = (std::min)(recovery, index);
+  }
+  CHECK(recovery >= 265 && recovery < 305 && lookups == 3 && located == 2);
+  rules::exchange.store(nullptr);
   camera::Close(kDevice);
 }
 }  // namespace
