@@ -124,8 +124,8 @@ inline void DrawGui(reshade::api::effect_runtime* runtime) {
       ? reinterpret_cast<ID3D11Device*>(native) : nullptr);
   auto preview = ReadPreview(request.consumer, native, queue->get_native());
   if (!preview && device->get_api() == reshade::api::device_api::d3d11) {
-    // The native Direct3D 11 NR producer is a private D3D12 interop consumer.
-    // Its diagnostic output, not a game texture, owns the explicit NT handle.
+    // A D3D12 NR/SR/FG producer can use the native D3D11 GUI.
+    // Its diagnostic output, not any game texture, owns the explicit NT handle.
     auto shared = ReadPreview(request.consumer, 0, queue->get_native());
     if (shared && shared->shared_handle) preview = std::move(shared);
 

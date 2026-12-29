@@ -115,7 +115,7 @@ class CaptureDx12 {
   // specific submission/read/retirement callbacks, never an inferred fence.
   bool Record(ID3D12GraphicsCommandList* commands, Details details, Inputs in, NativeBindingsDx12 source,
               const std::array<D3D12_RESOURCE_STATES, 3>& states, Ready ready, Retired retired,
-              bool ordered_history = false, bool share_dx11 = false,
+              bool ordered_history = false,
               std::shared_ptr<const Preview>* deferred = nullptr,
               ID3D12Fence* history_queue_fence = nullptr, Ready ordered_read = {}) noexcept {
     const auto request = GetRequest();
@@ -136,7 +136,10 @@ class CaptureDx12 {
       surface->request = request;
       surface->previous.reset();
       surface->history_valid = false;
-      const auto gui_device = share_dx11 ? ReadDx11GuiDevice() : ComPtr<ID3D11Device>{};
+      // The selected GUI API determines the private preview transport, not
+      // the consumer API or backend. NR, SR and FG can all record on D3D12
+      // while the real GUI belongs to D3D11.
+      const auto gui_device = ReadDx11GuiDevice();
       const auto target_rest = gui_device ? D3D12_RESOURCE_STATE_COMMON : DIAGNOSTIC_READ;
       if (surface->size != size || !surface->image || surface->shared_device.Get() != gui_device.Get()) {
         if (surface->shared_handle) CloseHandle(std::exchange(surface->shared_handle, nullptr));

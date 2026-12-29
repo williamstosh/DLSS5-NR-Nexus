@@ -19,7 +19,7 @@ struct OwnedGuideCapture {
 
   void Record(CaptureDx12& capture, ID3D12GraphicsCommandList* commands, Details inputs,
               Inputs view, NativeBindingsDx12 resources,
-              const std::array<D3D12_RESOURCE_STATES, 3>& states, ID3D12Fence* fence, bool share_dx11 = false) noexcept {
+              const std::array<D3D12_RESOURCE_STATES, 3>& states, ID3D12Fence* fence) noexcept {
     if (!ObserveWanted(inputs.consumer)) return;
     try {
       Abandon();
@@ -39,7 +39,7 @@ struct OwnedGuideCapture {
         const auto value = signal->value.load(std::memory_order_acquire);
         return value && signal->fence->GetCompletedValue() >= value;
       };
-      capture.Record(commands, details, view, resources, states, std::move(ready), std::move(retired), false, share_dx11, &preview);
+      capture.Record(commands, details, view, resources, states, std::move(ready), std::move(retired), false, &preview);
     } catch (...) {}
   }
   void Submitted() noexcept {

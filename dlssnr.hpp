@@ -11707,11 +11707,9 @@ inline void RecordAcceptedNrLayerView(ID3D12Device* device, ID3D12GraphicsComman
         return lv::RecordingReadable(recording, reinterpret_cast<ID3D12Fence*>(fence));
       };
     }
-    const bool share_dx11 = !bridge::IsCarrierProcess()
-        && (feature.source_device11_identity != nullptr || (present && present->d3d11_bridge) || D3D11OnlySession());
     constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     feature.layer_view->Record(commands, details, view, actual, {read, read, resources.proxy_state},
-        std::move(ready), std::move(retired), false, share_dx11, nullptr, history_fence.fence, std::move(ordered_read));
+        std::move(ready), std::move(retired), false, nullptr, history_fence.fence, std::move(ordered_read));
   } catch (...) {
     // Diagnostics cannot take ownership of the accepted NR output or history.
   }
