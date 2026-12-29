@@ -2656,6 +2656,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && !runtime::issue_report::worker_active.load(),
             "the Overview contribution link does not collect or open a report before a click");
       const auto link = find("overview_community");
+      check(runtime::hook_point.load() == runtime::kHookPresent
+                && std::ranges::none_of(items, [](const auto& entry) {
+                     return entry.second.label == std::string("###") + ui::Tr(ui::text::kOpenPresentSettings);
+                   }), "the Overview keeps contribution without an unrelated Present settings shortcut");
       check(link.rect.Max.x <= link.window->InnerClipRect.Max.x + 1.f,
             "the Overview contribution link fits the current host width");
       if (scenario.action == "overview-community-open" || known) {
@@ -2670,6 +2674,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && runtime::issue_report::step.load() == report_ui::Step::kCompatibility
                   && !runtime::issue_report::worker_active.load() && !report_ui::editor.saved,
               "one actual Overview click opens the existing editable contribution flow without saving or submitting");
+        check(std::ranges::any_of(items, [](const auto& entry) {
+                return entry.second.label == std::string("###") + ui::Tr(ui::text::kOpenPresentSettings);
+              }), "the Present settings action remains in Diagnostics");
         const auto contribution = find("community_send_all");
         check(contribution.window->InnerClipRect.Contains(contribution.rect.GetCenter())
                   && std::ranges::none_of(items, [](const auto& entry) {

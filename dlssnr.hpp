@@ -46398,7 +46398,7 @@ inline void DrawRuntimeStatus(const ui::StatusCard& card, bool overview = false)
     ImGui::TextWrapped("%s", ui::Tr("Streamline hooks are on (EnableHooks=1). If the game crashes at boot,"
                                     " set EnableHooks=2: NGX-only still covers Streamline's DLSS calls."));
   }
-  if (hook_point.load() == kHookPresent && !ui_classic_layout.load()) {
+  if (!overview && hook_point.load() == kHookPresent && !ui_classic_layout.load()) {
     if (ui::ActionButton(ui::Tr(ui::text::kOpenPresentSettings))) {
       JumpUiPage(ui::menu_navigation::Page::NEURAL_RENDERING);
       ui_selected_pass = 0;
@@ -47037,7 +47037,6 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       ToggleSetting(text, kSetSceneFeed, "Scene Feed",
           "Finds game motion and depth and fills in missing motion for neural rendering, upscaling and frame generation. In supported games, upscaling can run inside the engine.",
           true, 1u, {}, {}, &scene);
-      DrawRuntimeStatus(card, true);
       ui::SectionGap();
       {
         ui::StyleScope community;
@@ -47063,6 +47062,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           ui_open_community_report = true;
         }
       }
+      DrawRuntimeStatus(card, true);
     } else if (ui_menu_page == static_cast<int>(PanelPage::UPSCALING)) {
       DrawUnifiedDlssSr(text, runtime);
       DrawVideoSr(text, runtime);
