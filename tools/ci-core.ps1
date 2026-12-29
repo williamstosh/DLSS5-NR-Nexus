@@ -74,6 +74,43 @@ function Get-CoreCaseReceipt([string]$Case, [string]$Stdout, [string]$Pattern) {
     return $receipts[0]
 }
 
+function Test-CoreSceneDatabase([string]$Directory) {
+    # These fixtures own their child processes, local HTTP server or embedded shaders.
+    # The editor and binding fixtures use the regular suite compiler below.
+    $catalog = Join-Path $repo 'database/scene-feed.json'
+    $motion = Join-Path $Directory 'motion'
+    & (Join-Path $repo 'tests/scene_motion_rule_tests.ps1') -OutputDirectory $motion | Out-Host
+    $pairs = [ordered]@{}
+    foreach ($mode in 'ordinary','dev') {
+        $dev = $mode -ceq 'dev'
+        $store = Join-Path $Directory "store-$mode"
+        $update = Join-Path $Directory "update-$mode"
+        & (Join-Path $repo 'tests/scene_database_tests.ps1') -OutputDirectory $store -DevControl:$dev | Out-Host
+        & (Join-Path $repo 'tests/scene_database_update_tests.ps1') -OutputDirectory $update -DevControl:$dev -CatalogPath $catalog | Out-Host
+        $motionLog = Join-Path $motion "$mode.stdout.log"
+        $loopback = Join-Path $update 'loopback.stdout.log'
+        $pairs[$mode] = [ordered]@{
+            catalog = Get-CoreCaseReceipt 'scene database' (Join-Path $store 'catalog.stdout.log') '^PASS scene database$'
+            validation = Get-CoreCaseReceipt 'scene catalog' (Join-Path $update 'validate.stdout.log') '^PASS [1-9][0-9]* catalog checks through the production decoder and validator$'
+            update = Get-CoreCaseReceipt 'scene update' $loopback '^PASS local fallback, ETag binding, HTTP, rejection, atomic failure, history and revocations$'
+            publication = Get-CoreCaseReceipt 'scene publication' $loopback '^PASS concurrent publication, stale reply, shared lock and retry$'
+            motion = Get-CoreCaseReceipt 'scene decode' $motionLog '^MOCK motion\.decode late-load, keyed layouts, invalid recipe, learning, correction and promotion passed$'
+            dx11 = Get-CoreCaseReceipt 'scene DX11' $motionLog '^WARP DX11 motion\.decode RG16F signed UV, sparse mask, missing binding and zero audit passed$'
+            dx12 = Get-CoreCaseReceipt 'scene DX12' $motionLog '^WARP DX12 Vulkan route, signed UV, sparse source, linked history and zero audit passed$'
+        }
+    }
+    if (($pairs.ordinary | ConvertTo-Json -Compress) -cne ($pairs.dev | ConvertTo-Json -Compress)) {
+        throw 'Scene database results differ between ordinary and DEV.'
+    }
+    # The Manager has one build configuration and reads the same offline snapshot.
+    $manager = & (Join-Path $repo 'tools/test-nnm-database.ps1') -OutputRoot $Directory -Snapshot $catalog
+    $log = Join-Path $manager[-1] 'result.log'
+    return [ordered]@{
+        status='Passed'; evidence='CPU / MOCK / WARP / loopback'; builds=$pairs
+        manager = Get-CoreCaseReceipt 'NNM database' $log '^PASS offline resource matches distribution$'
+    }
+}
+
 
 function Assert-CoreFgReceipt($Case, [string]$Log, [string]$Variant) {
     $id = "$($Case.suite)/$($Case.name)"
@@ -341,6 +378,7 @@ try {
     $hostRoot = Join-Path $repo '.local/renodx'
     $buildContext = Get-ReleaseParityBuildContext $repo $hostRoot
     $summary['crossApiComponents'] = Test-CrossApiComponentPairs $OutputDirectory $registration
+    $summary['sceneDatabase'] = Test-CoreSceneDatabase (Join-Path $OutputDirectory 'scene-database')
     $parityCases = @($registration.rows | ForEach-Object { $_.cases })
     $pairedFgCases = @($parityCases | Where-Object suite -CEQ 'fg-native' | ForEach-Object name | Select-Object -Unique)
     $pairedBridgeCases = @($parityCases | Where-Object suite -CEQ 'bridge-motion' | ForEach-Object name | Select-Object -Unique)

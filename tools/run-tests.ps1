@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('all','scene-legacy','scene-legacy-graph','scene-legacy-camera','scene-legacy-controls','scene-legacy-snapshot','scene-legacy-layers','scene-legacy-dx10','scene-legacy-dx9','scene-legacy-gl',
+        'scene-rule-dx11','scene-database-capture-cost-dx11','scene-database-report','scene-database-report-flow',
         'scene-upstream','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-vulkan-cpu','scene-vulkan-estimator','scene-engine','scene-camera-dx11','scene-graph-dx11','scene-audit-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11','cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-source-tuning','cross-api-fullscreen','cross-api-borderless','cross-api-vk-fullscreen','cross-api-wgl-fullscreen','update','update-lifecycle','report','branding','ui','ui-controller-input','layer-view','layer-view-native','layer-view-consumed','layer-view-fg-observation','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','driver-limiter-policy','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
@@ -97,6 +98,10 @@ $sources = [ordered]@{
     'scene-composition-dx12'='scene_composition_dx12_tests'
     'scene-camera-dx11'='scene_camera_dx11_tests'
     'scene-graph-dx11'='scene_graph_dx11_tests'
+    'scene-rule-dx11'='scene_rule_dx11_tests'
+    'scene-database-capture-cost-dx11'='scene_database_capture_cost_tests'
+    'scene-database-report'='scene_database_report_tests'
+    'scene-database-report-flow'='scene_database_report_flow_tests'
     'scene-audit-dx11'='scene_audit_dx11_tests'
     'scene-feed-dx11'='scene_feed_dx11_tests'
     'scene-ue4-dx11'='scene_ue4_dx11_tests'
@@ -194,7 +199,8 @@ $vulkanEstimatorCases = [ordered]@{
     'mixed-native' = 'Vulkan_estimated_motion_native_depth=1 native_motion_fixed_plane=1'
 }
 $sceneLiveSuites = @('scene-layers-dx12','scene-composition-dx12')
-$sceneSuites = $sceneLiveSuites + @($legacyScene.Keys) + @('scene-engine','scene-fsr2-dx12') + @($sources.Keys -clike 'scene-*-dx11') + $vulkanSceneSuites
+$sceneSuites = $sceneLiveSuites + @($legacyScene.Keys) + @('scene-engine','scene-fsr2-dx12','scene-database-report','scene-database-report-flow') +
+    @($sources.Keys -clike 'scene-*-dx11') + $vulkanSceneSuites
 $layerViewSuites = @('layer-view','layer-view-native','layer-view-consumed','layer-view-fg-observation')
 $macroSuites = $layerViewSuites + $crossApiSuites + $sceneSuites + @('ui-controller-input','fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
 $isAllRequest = $Suite.Count -eq 1 -and $Suite[0] -ceq 'all'
@@ -208,7 +214,7 @@ if ($SoftwareOnly -and @($NativeCase | Where-Object { $_ -in @('video-sr-hardwar
     throw 'The selected HDR color/delivery cases require a hardware D3D12 device.'
 }
 if ($Suite -contains 'all') {
-    $optIn = @('vulkan-look-accumulation','dx11-present-native') + $vulkanSceneSuites + $legacyNative
+    $optIn = @('vulkan-look-accumulation','dx11-present-native','scene-database-capture-cost-dx11') + $vulkanSceneSuites + $legacyNative
     $Suite = @($sources.Keys | Where-Object { $_ -notin $optIn -or $Suite -contains $_ })
 }
 if ($DevControlMode -ne 'Auto') {
@@ -563,7 +569,14 @@ foreach ($item in $Suite) {
         $arguments += "/I$HostRoot/external/json/include"
         $link = @('d3d11.lib','dxgi.lib','dxguid.lib','d3dcompiler.lib','user32.lib')
         if ($item -in 'scene-engine','scene-camera-dx11') { $link = @('user32.lib') }
-        if ($item -eq 'scene-fsr2-dx12') { $link = @() }
+        if ($item -in 'scene-fsr2-dx12','scene-database-report') { $link = @() }
+        if ($item -eq 'scene-database-report-flow') {
+            # The report lifecycle fixture uses the actual add-on and its installed SDK headers.
+            $project = Get-TestProjectInputs $BuildProject $SourceRoot $HostRoot $ShaderIncludeDirectory
+            $arguments = $common + @('/bigobj','/Gy','/Gw','/DNDEBUG','/DWIN32=1','/DRESHADE_ADDON=2') +
+                @($project.Includes | ForEach-Object { "/I$_" })
+            $link = @($project.Libraries) + $link + @('d3d12.lib','psapi.lib')
+        }
         if ($item -in $sceneLiveSuites) {
             $native = Join-Path $SourceRoot 'third_party/mfg-unlocker/source/native'
             if (!$SceneHardware) { $arguments += '/DNR_NEXUS_TEST_WARP_ONLY' }

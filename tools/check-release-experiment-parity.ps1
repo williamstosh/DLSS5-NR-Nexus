@@ -39,7 +39,9 @@ function Get-ReleaseParityBuildContext([string]$SourceRoot, [string]$HostRoot) {
     }
     $patterns = @('*.hpp','*.h','*.cpp','shaders/*.hlsl','shaders/*.hlsli','shaders/*.slang','shaders/*.cu',
         'tools/*.ps1','tools/release-experiment-parity.json','tests/run-ui-layout-tests.ps1','tests/run-ui-controller-input-tests.ps1','tests/cross_api/parity.ps1',
-        'tests/run-scene-feed-*.ps1','third_party/mfg-unlocker/upstream.lock.json','third_party/mfg-unlocker/source/native/scene_feed/shaders/*',
+        'tests/run-scene-feed-*.ps1','tests/scene_database*.ps1','tests/scene_database*.py','tests/scene_motion_rule_tests.ps1',
+        'tests/nnm_database_tests.cs','distribution/installer/Nnm*.cs','distribution/installer/data/NnmStrings.tsv','database/scene-feed.json',
+        'third_party/mfg-unlocker/upstream.lock.json','third_party/mfg-unlocker/source/native/scene_feed/shaders/*',
         'tests/cross_api/pipeline*.ps1','tests/cross_api/legacy-pipeline.ps1','tests/cross_api/stage.ps1','tests/cross_api/official_dx*.ps1',
         'tests/cross_api/embedded_dx9.ps1','tests/cross_api/wgl_host.ps1','tests/cross_api/vulkan_wsi.ps1','bridge/*.def','bridge/*.rc',
         'tests/cross_api/depth_events.ps1','tests/cross_api/depth_observer.ps1','tests/cross_api/depth_observer_dx10.ps1',
@@ -415,6 +417,7 @@ function Get-ReleaseParityCatalogHash([string[]]$Keys) {
 }
 
 function Get-SceneFeedParitySuites {
+    'scene-rule-dx11','scene-database-report','scene-database-report-flow'
     'scene-legacy-graph','scene-legacy-camera','scene-legacy-snapshot','scene-legacy-layers','scene-legacy-controls','scene-legacy-dx10'
     'scene-engine','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-camera-dx11','scene-graph-dx11','scene-audit-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11'
 }
@@ -578,6 +581,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     $crossApiSuites = @(Get-CrossApiParitySuites)
     $sceneSuites = @(Get-SceneFeedParitySuites)
     $requiredRows = @('cross-api-bridge','cross-api-color','carrier-present-sr','cross-api-fullscreen','cross-api-source-tuning',
+        'scene-database','scene-directed-readers',
         'scene-feed','scene-legacy','scene-engine','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-discovery-dx11','scene-taa-dx11','pipeline-preset','unified-dlss-sr','native-rr-observation',
         'bridge-adaptive','native-prefg-present-x2','dx12-upscaled-adaptive-x2',
         'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation','temporal-dlss-mfg','layer-view','ui-controller-input')
