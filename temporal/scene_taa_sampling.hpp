@@ -34,6 +34,8 @@ class Sampling {
   uint32_t count_ = 0, next_ = 0, width_ = 0, height_ = 0;
   policy::GameJitterFind known_, prior_;
   std::array<uint64_t, FRAMES> recorded_{};
+  std::optional<uint32_t> counter_;
+  std::optional<std::array<double, 16>> projection_;
 
   struct Site {
     database::Key key;
@@ -113,12 +115,16 @@ class Sampling {
     return source;
   }
 
-  template <typename Read>
-  void Observe(Offer& offer, size_t sources, Read read, bool deferred = false) {
-    if (!sources) return;
+  template <typename Read, typename Targets = std::nullptr_t>
+  void Observe(Offer& offer, size_t sources, Read read, bool deferred = false, Targets targets = nullptr) {
+    if (!sources) {
+      projection_.reset();
+      return;
+    }
     Select(offer, sources, deferred);
     if (!rows_) rows_ = std::make_unique_for_overwrite<float[]>(FRAMES * STRIDE);
     const bool changed = generation_ != offer.generation || shape_ != offer.shape || pipeline_ != offer.pipeline;
+    const bool consecutive = !changed && offer.frame == last_ + 1;
     if (changed || offer.frame <= last_ || offer.frame - last_ >= FRAMES
         || (!known_.found && offer.frame != last_ + 1)) {
       if (changed) prior_ = periodic_;
@@ -139,7 +145,11 @@ class Sampling {
       auto values = row.subspan(i * BLOCK, BLOCK);
       sizes[i] = static_cast<uint32_t>(read(i, values));
     };
-    if (!deferred && !offer.region.part) {
+    const auto find_region = [&] {
+      if (deferred || offer.region.part) return;
+      if constexpr (requires { offer.guides_only; }) {
+        if (offer.guides_only) return;
+      }
       const auto& rect = dimensions_.recipe;
       const auto block = rect.words[0], corner = rect.words[1];
       bool located = false;
@@ -172,6 +182,39 @@ class Sampling {
           }
         }
       }
+    };
+    if constexpr (requires { targets->program; offer.counter; }) {
+      if (!deferred && targets && targets->program) {
+        targets->Read(&offer, [&](uint32_t i) -> std::span<const float> {
+          if (i >= sizes.size() || i >= sources) return {};
+          sample(i);
+          return row.subspan(i * BLOCK, sizes[i]);
+        }, find_region, consecutive && projection_ ? &*projection_ : nullptr);
+        if (consecutive && counter_ && offer.counter && *counter_ + 1 != *offer.counter) {
+          offer.reset = true;
+          offer.clip_to_previous.reset();
+        }
+        counter_ = offer.counter;
+        if (offer.world_to_clip && targets->program->Get(database::Field::CAMERA).value == "vp") {
+          projection_ = offer.world_to_clip;
+        } else {
+          projection_.reset();
+        }
+        if (offer.phase || offer.reset) {
+          known_ = {};
+          count_ = next_ = 0;
+        }
+        if (offer.phase) return;
+        if constexpr (requires { offer.guides_only; }) {
+          if (offer.guides_only) return;
+        }
+      } else {
+        counter_.reset();
+        projection_.reset();
+        find_region();
+      }
+    } else {
+      find_region();
     }
     const auto width = offer.region.width, height = offer.region.height;
     if (jitter_.direct && periodic_.found && width && height) {

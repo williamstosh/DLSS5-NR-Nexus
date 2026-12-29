@@ -514,8 +514,9 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
       // No audit is needed for a declared FSR scale and UV cancellation.
       constexpr std::array<float, 2> scale{.5f, -.25f};
       const std::array<float, 2> cancellation = reversed ? std::array<float, 2>{} : std::array{.03125f, -.0625f};
+      const bool yz = wide && !reversed;
       const auto known = writer.RecordKnownMotion(channel, gpu.device.Get(), gpu.list.Get(), SLOT,
-          motion.Get(), STATE, motion_format, width, height, scale, cancellation, generation + 10, generation + 20);
+          motion.Get(), STATE, motion_format, width, height, scale, cancellation, generation + 10, generation + 20, {}, yz);
       Check(known && known != field.texture && known != frame.texture, "separate decoded UV handle");
       if (!known_recipient) known_recipient.reset(bridge::Inherited(known));
       Check(known_recipient.get() == bridge::Inherited(known), "normalized plane reuses the fence-protected slot");
@@ -578,7 +579,7 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
             const bool snorm = motion_format == DXGI_FORMAT_R16G16_SNORM || motion_format == DXGI_FORMAT_R16G16B16A16_SNORM;
             for (size_t axis = 0; axis < 2; ++axis) {
               uint16_t packed = 0;
-              std::memcpy(&packed, source + axis * 2, 2);
+              std::memcpy(&packed, source + (axis + yz) * 2, 2);
               raw[axis] = snorm ? (std::max)(-1.f, static_cast<float>(std::bit_cast<int16_t>(packed)) / 32767.f)
                                 : static_cast<float>(packed) / 65535.f;
             }
@@ -629,11 +630,33 @@ void SharedDepth12(d3d12_test::Gpu& gpu) {
       }
       writer.Release(SLOT);
       std::cout << "DX12 motion format=" << motion_format << " active=" << width << 'x' << height
-                << " shared slot, raw and normalized FSR UV pixels passed\n";
+                << " shared slot, raw and normalized " << (yz ? "YZ" : "XY") << " UV pixels passed\n";
       std::cout << "DX12 depth source=" << depth.source << " reversed=" << reversed << " format=" << format
                 << " generation=" << generation << " borrowed planes unchanged, shared near=1 pixels passed\n";
     }
   }
+  // The decoder can consume a known packed colour-compatible SRV without
+  // enabling such images in the raw motion discovery/transport list.
+  constexpr auto rgba = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  Check(!bridge::MotionFormat(rgba), "FP16 scene colour is not a generic raw motion candidate");
+  auto packed = gpu.Texture(WIDTH, HEIGHT, rgba, D3D12_RESOURCE_STATE_COPY_DEST);
+  auto copy = gpu.CreateTextureTransfer(packed.Get());
+  const std::vector<std::array<uint16_t, 4>> values(WIDTH * HEIGHT, {0, 0x3400, 0xb000, 0});
+  gpu.UploadTexture(packed.Get(), copy, reinterpret_cast<const uint8_t*>(values.data()), values.size() * 8, WIDTH * 8);
+  constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+  gpu.Transition(packed.Get(), D3D12_RESOURCE_STATE_COPY_DEST, common);
+  const auto handle = writer.RecordKnownMotion(channel, gpu.device.Get(), gpu.list.Get(), SLOT,
+      packed.Get(), common, rgba, WIDTH, HEIGHT, {.5f, -.5f}, {}, generation + 10, generation + 20, {}, true);
+  Check(handle && bridge::Inherited(handle) == known_recipient.get(), "packed FP16 uses the same normalized plane");
+  const auto transfer = gpu.CreateTextureTransfer(known_image.Get());
+  gpu.Transition(known_image.Get(), common, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(known_image.Get(), transfer);
+  gpu.Transition(known_image.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, common);
+  gpu.Submit();
+  uint32_t decoded{};
+  std::memcpy(&decoded, gpu.ReadTexture(transfer).data(), sizeof(decoded));
+  Check(decoded == 0x2c003000u, "packed FP16 YZ NDC to signed UV");
+  writer.Release(SLOT);
 }
 
 void Gpu(bool hardware, UINT vendor, bool debug, bool dx12_only = false) {

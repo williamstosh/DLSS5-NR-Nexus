@@ -78,7 +78,7 @@ inline bool OnEmbeddedFsr2(reshade::api::command_list* commands, const scene_fee
   // The game's accumulation is still its history. NGX writes to an isolated
   // result, so every non-success can run the original final dispatch once.
   bool replaced = false;
-  if (frame.color.resource && frame.motion.resource && frame.depth.resource
+  if (!match.guides_only && frame.color.resource && frame.motion.resource && frame.depth.resource
       && UnifiedSrDx12Requested() && !PreferEstimatedMotion() && !match.output.simultaneous
       && match.output.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && scene_feed::Enabled()) {
     frame.reset |= !prior_replacement;
@@ -120,12 +120,12 @@ inline bool OnSceneTaa12(reshade::api::command_list* commands, const scene_feed:
   bool delivered = false, reset = false;
   float elapsed = 0;
   {
-    auto& taa = owner->taa;
-    const std::lock_guard lock(taa.mutex);
+    const std::lock_guard lock(owner->taa.mutex);
+    auto& taa = owner->taa.Stream(offer.guides_only);
     if (!taa.provider) taa.provider = sr::provider_activity::OriginalContext12::Create();
     provider = taa.provider;
     if (!provider) return false;
-    reset = taa.generation != offer.generation || taa.last_frame + 1 != offer.frame
+    reset = offer.reset || taa.generation != offer.generation || taa.last_frame + 1 != offer.frame
         || taa.pipeline != offer.pipeline || taa.shape != offer.shape;
     delivered = !reset && taa.delivered + 1 == offer.frame;
     if (!reset && now > taa.last_ns) elapsed = static_cast<float>(now - taa.last_ns) / 1'000'000.f;
@@ -161,7 +161,7 @@ inline bool OnSceneTaa12(reshade::api::command_list* commands, const scene_feed:
   const auto contains = [&](const auto& view) {
     return uint64_t{region.x} + region.width <= view.width && uint64_t{region.y} + region.height <= view.height;
   };
-  if ((call.configuration || sr_requested) && offer.color.state != UINT_MAX && offer.motion.state != UINT_MAX
+  if ((call.configuration || sr_requested) && offer.motion.resource && offer.color.state != UINT_MAX && offer.motion.state != UINT_MAX
       && offer.color.resource != offer.motion.resource && contains(offer.color) && contains(offer.motion)) {
     GuardHook([&] {
       // Bind only the decoder's normalized current-to-previous UVs. Depth
@@ -198,6 +198,10 @@ inline bool OnSceneTaa12(reshade::api::command_list* commands, const scene_feed:
   if (prediction) {
     frame.jitter_x = prediction->x;
     frame.jitter_y = prediction->y;
+  } else if (!offer.phase) {
+    // A real zero phase is meaningful. PublishProviderGuides12 uses
+    // finiteness to distinguish an unavailable measurement from zero.
+    frame.jitter_x = frame.jitter_y = std::numeric_limits<float>::quiet_NaN();
   }
   if (sr_requested && (offer.phase || prediction) && frame.depth.resource && frame.motion.resource
       && offer.output.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && scene_feed::Enabled()) {
@@ -216,7 +220,7 @@ inline bool OnSceneTaa12(reshade::api::command_list* commands, const scene_feed:
   GuardHook([&] {
     if (!reset && replaced == delivered) return;
     std::ostringstream note;
-    note << "Scene Feed DX12 TAA sequence=" << call.sequence
+    note << (offer.guides_only ? "Scene Feed DX12 guides sequence=" : "Scene Feed DX12 TAA sequence=") << call.sequence
          << " render=" << frame.render_width << 'x' << frame.render_height
          << " output=" << frame.output_width << 'x' << frame.output_height
          << " motion=" << (frame.motion.resource ? "decoded" : "learning")

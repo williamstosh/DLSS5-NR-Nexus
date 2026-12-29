@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <utility>
 
 #include <embed/scene_audit_decode.h>
@@ -41,6 +42,8 @@ struct AuditView12 {
 struct MotionAlternates12 {
   AuditView12 motion, depth, other_depth;
   const temporal_backend::SceneMotionDx12* camera = nullptr;
+  scene_feed::MotionEncoding encoding;
+  std::optional<::scene_feed::live_policy::JitterOffset> phase;
 };
 
 // MFG Unlocker live.cpp and live_compose.cpp, Copyright (c) 2026 Michael
@@ -70,7 +73,8 @@ class MotionAuditRing12 {
     UINT origins[4];
     std::array<UINT, 4> picture_rect;
     std::array<float, 4> picture_scale;
-    UINT lens[4], turn[4], truth[4];
+    float jitter_uv[4];  // Aliases the unused lens row, like the DX11 decoder.
+    UINT turn[4], truth[4];
     std::array<float, 4> hypothesis[HYPOTHESES];
     std::array<UINT, 4> flags[HYPOTHESES];
   };
@@ -269,7 +273,8 @@ class MotionAuditRing12 {
     read(depth ? depth->resource : nullptr, depth ? depth->format : DXGI_FORMAT_R32_FLOAT);
     const auto view = other ? other->format : candidates_.Current().image.format;
     read(pass != LUMA ? velocity : nullptr, velocity ? view : DXGI_FORMAT_R16G16_FLOAT);
-    read(pass == LUMA ? color : nullptr, color_view_ == DXGI_FORMAT_UNKNOWN ? color->GetDesc().Format : color_view_);
+    read(pass == LUMA ? color : nullptr, pass != LUMA ? DXGI_FORMAT_R8G8B8A8_UNORM
+        : color_view_ == DXGI_FORMAT_UNKNOWN ? color->GetDesc().Format : color_view_);
     read(pass == COMPARE ? luma_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
     read(pass == COMPARE ? previous_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
     write(nullptr, DXGI_FORMAT_R32_FLOAT);
@@ -371,20 +376,23 @@ class MotionAuditRing12 {
       Discontinuity();
       return nullptr;
     };
-    if (!device || !commands || !color || !sequence || !width || !height
+    if (!device || !commands || !sequence || !width || !height
         || slot >= Slots || next_signal <= completed || slots_[slot].submitted > completed) return abandon();
-    const auto image = color->GetDesc();
+    const MotionAlternates12 empty;
+    const auto& inputs = alternatives ? *alternatives : empty;
+    // A motion-only shader can supply a complete decode. No luma exists
+    // in that pass to support a search or resolve a second depth target.
+    if (!color && !inputs.encoding.Direct()) return abandon();
     const auto velocity = candidate ? candidate->GetDesc() : D3D12_RESOURCE_DESC{};
+    const auto image = color ? color->GetDesc() : velocity;
     if (velocity_view == DXGI_FORMAT_UNKNOWN) velocity_view = velocity.Format;
     // RenoDX ReadsAsColor also accepts known RGBA16F motion. Keep the
     // four-channel SRV, but learn the same signed XY readings as RG16F.
     // VelocityRank still excludes ordinary FP16 scene colour from discovery.
-    const auto reading_format = velocity_view == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_FORMAT_R16G16_FLOAT : velocity_view;
+    const auto reading_format = scene_feed::MotionReadingFormat(velocity_view);
     if (image.Width < 2 || image.Height < 2) return abandon();
     const bool motion = candidate && candidate_key && width <= image.Width && height <= image.Height
         && width <= velocity.Width && height <= velocity.Height && policy::VelocityRank(reading_format);
-    const MotionAlternates12 empty;
-    const auto& inputs = alternatives ? *alternatives : empty;
     const auto& depth = inputs.depth;
     const auto& second = inputs.other_depth;
     const auto& runner = inputs.motion;
@@ -393,7 +401,7 @@ class MotionAuditRing12 {
     if (sequence <= sequence_) Discontinuity();
     Collect(completed);
     const bool have_depth = depth.Readable();
-    if (have_depth) selected_depth_ = depth.key;
+    if (have_depth && color) selected_depth_ = depth.key;
     const bool compare_depth = selected_depth_ && second.key && second.key != selected_depth_ && second.Readable()
         && second.resource != depth.resource && second.resource != color && second.resource != candidate;
     if (!motion) {
@@ -407,7 +415,7 @@ class MotionAuditRing12 {
       height_ = image.Height;
     }
     if (image.Width != width_ || image.Height != height_) return abandon();
-    const scene_feed::MotionProfile profile{.family = family, .valid = motion};
+    const scene_feed::MotionProfile profile{.family = family, .valid = motion, .encoding = inputs.encoding};
     // The producer names the previous real picture. Its identifiers can
     // skip Presents. Count linked pictures for the watch and promotion
     // windows, but keep the original tags for luma and feedback.
@@ -418,7 +426,8 @@ class MotionAuditRing12 {
     sequence_ = sequence;
     auto& audit = trial.audit;
     const bool ready = motion && !trial.learned.Direct() && (State() != Verdict::eRejected || audit.Rest());
-    const bool decode = motion && adjacent && State() == Verdict::eProven;
+    const bool decode = motion && adjacent && State() == Verdict::eProven
+                        && (!inputs.encoding.CurrentJitter() || inputs.phase);
     const auto probe = candidates_.Probe(turn_);
     bool orient = compare_depth;
     if (selected_depth_) {
@@ -432,14 +441,15 @@ class MotionAuditRing12 {
       orient |= (!known && rows.edges.Verdict() == policy::Orient::eUnknown) || probe.watch;
     }
     const bool learning = motion && trial.Learning();
-    const bool measure = orient || learning || (probe.seed && (ready || probe.rotating)) || (ready && probe.watch);
-    const bool compare = ready && adjacent && history_ == reference && (learning || probe.watch);
+    const bool measure = color && (orient || learning || (probe.seed && (ready || probe.rotating)) || (ready && probe.watch));
+    const bool compare = color && ready && adjacent && history_ == reference && (learning || probe.watch);
     history_ = 0;
     if (!measure && !decode) return nullptr;
     auto& entry = slots_[slot];
     if (!Prepare(device, entry, decode, measure)) return abandon();
 
     Constants cb{}, other{};
+    cb.truth[2] = inputs.encoding.ShaderFlags();
     scene_feed::ComparedFields fields;
     if (compare || orient) fields = {.frame = sequence, .turn = turn_};
     const UINT half_width = width_ / 2, half_height = height_ / 2;
@@ -493,7 +503,15 @@ class MotionAuditRing12 {
       }
     }
     const bool read_depth = orient || cb.truth[1];
-    if (read_depth) {
+    // A TAA pass can provide its unjittered, raw-Z projection beside
+    // sparse object velocity. Fill just its unwritten texels in this
+    // same dispatch. Other routes carry their own sparse plane onward.
+    const bool fill = decode && inputs.encoding.ObjectVelocity() && inputs.camera && have_depth;
+    if (fill) {
+      std::memcpy(cb.game_camera, inputs.camera->camera, sizeof(inputs.camera->camera));
+      cb.modes[0] = 4;
+    }
+    if (read_depth || fill) {
       cb.flips[0] = DepthRows(depth.key).flipped;
       cb.flips[3] = depth.reversed;
       cb.sizes[2] = depth.width;
@@ -534,6 +552,12 @@ class MotionAuditRing12 {
       cb.modes[2] = reading.marker | (reading.curve << 1);
       cb.flips[1] = reading.flipped;
       cb.decode = {reading.biasX, reading.biasY, reading.scaleX / width, reading.scaleY / height};
+      if (inputs.encoding.CurrentJitter()) {
+        const auto correction = inputs.encoding.Cancellation(inputs.phase->x, inputs.phase->y, width, height);
+        cb.jitter_uv[0] = correction[0];
+        cb.jitter_uv[1] = correction[1];
+        cb.truth[2] |= 2u;
+      }
     }
     void* data = nullptr;
     const D3D12_RANGE no_reads{};
@@ -556,11 +580,18 @@ class MotionAuditRing12 {
     if (change_motion) Transition(commands, candidate, velocity_state, read);
     Transition(commands, sums_.Get(), common, write);
     if (decode) {
+      if (fill && !(depth.state & read)) {
+        Transition(commands, depth.resource, depth.state, read);
+      }
       Transition(commands, entry.decoded.Get(), common, write);
       Transition(commands, coverage_.Get(), common, write);
-      Dispatch(device, commands, entry, color, candidate, DECODE, (width + 7) / 8, (height + 7) / 8);
+      Dispatch(device, commands, entry, color, candidate, DECODE, (width + 7) / 8, (height + 7) / 8,
+               (fill ? &depth : nullptr));
       Transition(commands, coverage_.Get(), write, common);
       Transition(commands, entry.decoded.Get(), write, common);
+      if (fill && !(depth.state & read)) {
+        Transition(commands, depth.resource, read, depth.state);
+      }
       // The decoder also writes a coverage counter. LumaCS clears it
       // before measuring the next pair. Only AuditCS costs reach the CPU.
       if (measure) commands->ResourceBarrier(1, &order);

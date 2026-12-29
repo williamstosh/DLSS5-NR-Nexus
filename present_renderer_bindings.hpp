@@ -301,14 +301,19 @@ struct Device {
   std::shared_ptr<sr::provider_activity::OriginalContext12> scene_provider;
   scene_feed::fsr2_dx12::History scene_history;
   scene_feed::fsr2_dx12::ConstantSites scene_constants;
-  struct TemporalAa {
-    std::mutex mutex;
-    scene_feed::taa_dx12::DisplayPath path;
+  struct TemporalStream {
     scene_feed::taa_dx12::Sampling sampling;
     std::shared_ptr<sr::provider_activity::OriginalContext12> provider;
     uint64_t generation = 0, last_frame = 0, delivered = 0, shape = 0;
     uintptr_t pipeline = 0;
     int64_t last_ns = 0;
+  };
+  struct TemporalAa : TemporalStream {
+    std::mutex mutex;
+    scene_feed::taa_dx12::DisplayPath path;
+    // An earlier scene or velocity pass must not advance TAA's clock.
+    TemporalStream guides;
+    TemporalStream& Stream(bool guides_only) { return guides_only ? guides : *this; }
   } taa;
   int64_t scene_time_ns = 0;
   bool scene_replaced = false;

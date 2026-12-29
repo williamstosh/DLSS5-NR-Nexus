@@ -116,7 +116,7 @@ inline void Exercise() {
     auto* table = *reinterpret_cast<void***>(queue.direct);
     std::bit_cast<raw::Execute>(table[10])(queue.direct, 1, lists);
   };
-  bool want_camera = false, want_depth = true;
+  bool want_camera = false, want_depth = true, shader_camera = false;
   float phase = 0.f;
   uint32_t parameter = 3;
   api::viewport viewport{0, 0, 1280, 720, 0, 1};
@@ -145,6 +145,13 @@ inline void Exercise() {
     for (UINT i = 0; i < ::scene_feed::live_policy::kMinSceneDraws; ++i) {
       raw::events::OnDraw(&list, 3, 1, 0, 0);
       list.Native()->DrawInstanced(3, 1, 0, 0);
+      if (shader_camera && i == 0) {
+        camera::observer.KnownCamera(reinterpret_cast<uintptr_t>(list.Native()), queue.device.depth.handle,
+            [&](uint32_t width, uint32_t height, auto use) {
+              Check(width == viewport.width && height == viewport.height, "VS jitter uses the current DSV viewport");
+              use({.5625, 0, 0, .625, 0, 1, 0, 0, 0, 0, -.1, .9, 0, 0, 1, 0}, true, phase, -phase);
+            });
+      }
     }
     raw::events::OnRenderTargets(&list, 0, nullptr, {});
     D3D12_RESOURCE_BARRIER barrier{};
@@ -207,6 +214,17 @@ inline void Exercise() {
               && !candidate.jitter_declared && !candidate.jitter_mixed && !candidate.reset && !candidate.reference,
           "a fixed centre stays unknown while measured moving offsets include exact zero and remain in UV units");
   }
+  shader_camera = true;
+  for (float p : {0.f, .375f}) {
+    phase = p;
+    const auto candidate = frame(replacement, copy);
+    Check(candidate && candidate.camera.world_to_clip[3] == .625 && candidate.jitter_known
+              && candidate.jitter_declared && candidate.jitter_width == 1280 && candidate.jitter_height == 720
+              && candidate.jitter[0] == p / viewport.width && candidate.jitter[1] == -p / viewport.height,
+          "VS camera and declared pixel phase follow this submitted DSV, including zero jitter");
+  }
+  Check(!frame(replacement, copy, false).camera, "unsubmitted VS camera is discarded");
+  shader_camera = false;
   ++parameter;
   {
     const auto value = frame(replacement, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -230,6 +248,13 @@ inline void Exercise() {
     Check(area && area.camera && area.x == 32 && area.y == 24 && area.width == 960 && area.height == 540
               && area.format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS && area.state == copy && !area.jitter_known,
           "a padded scene keeps the selected region, state and its own submitted projection");
+  }
+  shader_camera = true;
+  {
+    const auto area = frame(replacement, copy);
+    Check(area && area.camera.world_to_clip[3] == .625 && area.jitter_width == 960 && area.jitter_height == 540
+              && area.jitter[0] == phase / 960 && area.jitter[1] == -phase / 540,
+          "VS camera does not treat the full DSV allocation as the padded scene's render size");
   }
   bridge::Forget(&output);
   Check(!raw::watching && Commands::slots == start && depth.references == 1 && replacement.references == 1,

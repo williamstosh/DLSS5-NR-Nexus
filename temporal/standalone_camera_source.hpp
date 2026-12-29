@@ -43,6 +43,10 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_camera_source {
 
 namespace database = scene_feed::database;
 
+// ReShade reports native Map with a nonempty read range as read_write.
+// An observer-owned read must neither dirty nor unmap an application CB.
+inline thread_local uintptr_t reading_upload = 0;
+
 struct DeviceQueue {
   uint64_t device = 0;
   uint64_t queue = 0;
@@ -131,18 +135,32 @@ struct VelocityTarget {
   uint64_t motion_layout = 0;
 };
 
+enum class ProjectionPhase : uint8_t { OPTICAL_CENTER, UNKNOWN, DECLARED };
+
+inline bool ProjectionJitter(::scene_feed::live_policy::CameraOffsets& offsets, ProjectionPhase phase,
+                             const std::array<float, 2>& pixels) noexcept {
+  if (phase != ProjectionPhase::OPTICAL_CENTER) {
+    offsets = {};
+    return phase == ProjectionPhase::DECLARED;
+  }
+  offsets.Add(pixels[0], pixels[1]);
+  return offsets.Known();
+}
+
 // A lens shift in a different root range is not a change of sample phase.
 struct ProjectionPlace {
   uint64_t layout = 0;
   uint32_t parameter = 0, offset = 0;
   ::scene_feed::live_policy::CameraForm form{};
   bool columns = false;
+  ProjectionPhase phase = ProjectionPhase::OPTICAL_CENTER;
   bool operator==(const ProjectionPlace&) const = default;
 };
 
 struct ProjectionInfo {
   float x = 0.f, y = 0.f;
   bool turn_only = false;
+  ProjectionPhase phase = ProjectionPhase::OPTICAL_CENTER;
 };
 
 struct DepthSource {
@@ -653,6 +671,11 @@ struct CameraEvidence {
 // Retain the most-used root payload per parameter in the submitted depth
 // segment. PushConstants already keeps immutable versions across rewrites.
 struct DepthRoots {
+  struct ShaderCamera {
+    std::array<double, 16> world_to_clip;
+    std::array<float, 2> pixels;
+    ProjectionPhase phase;
+  };
   struct Site {
     database::Key key{.api = database::Api::DX12, .field = database::Field::CAMERA, .method = "camera.vs.root"};
     uint32_t index = UINT32_MAX, offset = 0;
@@ -669,6 +692,7 @@ struct DepthRoots {
   };
   std::vector<Run> runs;
   std::vector<CameraBinding> uploads;
+  std::optional<ShaderCamera> shader;
 
   void Note(CameraBinding place, uint32_t draws) {
     for (auto& kept : uploads) {
@@ -712,6 +736,9 @@ struct DepthRoots {
   }
 
   void Append(const DepthRoots& next) {
+    if (next.shader) {
+      shader = next.shader;
+    }
     for (const auto& place : next.uploads) Note(place, place.draws);
     for (const auto& run : next.runs) {
       if (auto* held = At(run.layout, run.parameter); held && run.best > held->best) *held = run;
@@ -722,6 +749,12 @@ struct DepthRoots {
                                     std::array<float, 2>* jitter = nullptr,
                                     ProjectionInfo* lens = nullptr, ProjectionPlace* place = nullptr) const noexcept {
     namespace policy = ::scene_feed::live_policy;
+    if (shader) {
+      if (jitter) *jitter = shader->pixels;
+      if (lens) *lens = {.phase = shader->phase};
+      if (place) *place = {.phase = shader->phase};
+      return shader->world_to_clip;
+    }
     if (runs.empty()) return {};
     constexpr uint32_t words = ROOT_CONSTANT_BYTES / sizeof(float);
     // A run's layout generation is local to the device. Use the root
@@ -1540,7 +1573,7 @@ class Observer {
         && !(window.watch_only && (pass.direct_buffers & window.BufferBit(displayed)))) {
       return {};
     }
-    if (camera && !pass.roots.runs.empty()) {
+    if (camera) {
       *camera = pass.roots.Projection(queue.root_site, source.frame, source.width, source.height, jitter, lens, place);
     }
     if (!readable_now) return {};
@@ -1638,7 +1671,7 @@ class Observer {
            && actual.surface.depth_owner == proof.surface.depth_owner && proof.surface.depth_owner == current.surface.depth_owner
            && actual.width == proof.width && actual.height == proof.height
            && actual.state == proof.state && actual.reversed == proof.reversed;
-    if (matched && camera && !window.pass.roots.runs.empty()) {
+    if (matched && camera) {
       *camera = window.pass.roots.Projection(found->second.root_site, proof.frame, proof.width, proof.height, jitter, lens);
     }
     return matched;
@@ -2009,6 +2042,36 @@ class Observer {
       state.depth.watch_only = window->watch_only;
       state.depth.resource = window->source.surface.depth_resource;
     }
+  }
+
+  // Copy a VS upload while the draw still owns its bytes. Its matrix has
+  // the same submit, clear and alias lifetime as the watched DSV's roots.
+  void KnownCamera(uint64_t native, uint64_t resource, auto read) {
+    if (!DepthArmed()) return;
+    uint64_t token, generation;
+    uint32_t width, height;
+    {
+      const std::shared_lock lock(mutex_);
+      const auto* state = NativeDepthList(native);
+      if (!state || state->depth.resource != resource) return;
+      const auto& shader = state->depth.pass.roots.shader;
+      if (shader && shader->phase == ProjectionPhase::DECLARED) return;
+      const auto& target = ActiveDepth(state->source.device)->source;
+      if (!target.surface.MatchesDepthSurface(state->surface) || target.surface.depth_owner != state->surface.depth_owner) return;
+      token = state->depth.token;
+      generation = state->generation;
+      width = target.width;
+      height = target.height;
+    }
+    // The host can re-enter the observer while reading an upload. Pass
+    // the actual viewport, even when the DSV allocation has padding.
+    read(width, height, [&](const std::array<double, 16>& world_to_clip, bool phase, float x, float y) {
+      const internal::ObservationLock lock(mutex_);
+      auto* state = NativeDepthList(native);
+      if (!state || state->depth.token != token || state->generation != generation || state->surface.depth_resource != resource) return;
+      state->depth.pass.roots.shader = internal::DepthRoots::ShaderCamera{
+          world_to_clip, {x, y}, phase ? ProjectionPhase::DECLARED : ProjectionPhase::UNKNOWN};
+    });
   }
 
   std::optional<bool> RecordedDepthDirection(uint64_t native, uint64_t resource) {

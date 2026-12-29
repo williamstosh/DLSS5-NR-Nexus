@@ -29,10 +29,6 @@ inline DeviceQueue SourceIdentity(reshade::api::command_queue* queue) {
   return {.device = queue->get_device()->get_native(), .queue = queue->get_native()};
 }
 
-// ReShade reports native Map with a nonempty read range as read_write.
-// An observer-owned read must neither dirty nor unmap an application CB.
-inline thread_local uintptr_t reading_upload = 0;
-
 inline bool SceneDepthArmed() noexcept {
   return observer.DepthArmed() && scene_feed::Enabled();
 }

@@ -222,21 +222,24 @@ class DepthSend12 {
     return planes.Candidate12(index, key, reference, width, height);
   }
 
-  // #267 already identified this vector's encoding. It is not an unknown
-  // raw candidate. Normalize into the same UV, no-jitter plane that the
-  // DX11 source publishes, preserving the source queue and slot lifetime.
+  // Known FSR and TAA bindings normalize to the same unjittered UV
+  // plane as DX11. The source SRV selects channels before transport.
   uint64_t RecordKnownMotion(const Channel& channel, ID3D12Device* device,
                              ID3D12GraphicsCommandList* list, uint32_t index, ID3D12Resource* source,
                              D3D12_RESOURCE_STATES state, DXGI_FORMAT format, uint32_t width, uint32_t height,
                              const std::array<float, 2>& scale, const std::array<float, 2>& cancellation,
-                             uint64_t key, uint64_t reference, PlaneArea12 area = {}) noexcept {
-    if (!source || index >= SLOT_COUNT || !MotionFormat(format)
+                             uint64_t key, uint64_t reference, PlaneArea12 area = {}, bool yz = false) noexcept {
+    // The wire carries normalized RG16F, so a known packed FP16 input
+    // need not be a transport format for raw candidates.
+    const bool rgba_float = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!source || index >= SLOT_COUNT || (!rgba_float && !MotionFormat(format))
         || !std::isfinite(scale[0]) || !std::isfinite(scale[1]) || !scale[0] || !scale[1]
         || !std::isfinite(cancellation[0]) || !std::isfinite(cancellation[1])) return 0;
     const auto desc = source->GetDesc();
     const auto storage = format == DXGI_FORMAT_R32G32_FLOAT ? DXGI_FORMAT_R32G32_TYPELESS
-        : (format == DXGI_FORMAT_R16G16B16A16_SNORM || format == DXGI_FORMAT_R16G16B16A16_UNORM)
+        : (rgba_float || format == DXGI_FORMAT_R16G16B16A16_SNORM || format == DXGI_FORMAT_R16G16B16A16_UNORM)
         ? DXGI_FORMAT_R16G16B16A16_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS;
+    if (yz && storage != DXGI_FORMAT_R16G16B16A16_TYPELESS) return 0;
     if (desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
         || (desc.Format != format && desc.Format != storage)
         || !Fits(desc, channel.session->route, area.x, area.y, width, height, area.subresource)) return 0;
@@ -254,8 +257,9 @@ class DepthSend12 {
     slot.velocity = source;
     slot.shared_velocity = dst.image;
     auto handle = slot.motion_views->GetCPUDescriptorHandleForHeapStart();
+    constexpr UINT YZ = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 2, 0, 3);
     const D3D12_SHADER_RESOURCE_VIEW_DESC srv{.Format = format, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
-        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        .Shader4ComponentMapping = (yz ? YZ : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING),
         .Texture2D = {.MostDetailedMip = area.subresource, .MipLevels = 1}};
     device->CreateShaderResourceView(source, &srv, handle);
     handle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);

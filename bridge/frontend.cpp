@@ -884,7 +884,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, {}, candidate.layer);
               }
               if (copy_motion) {
-                // FSR's confirmed raw scale/cancellation is sufficient;
+                // A confirmed raw scale and cancellation are sufficient;
                 // only unknown raw candidates need the color audit.
                 const bool same_depth_extent = (!candidate || (candidate.width == candidate.motion_width
                     && candidate.height == candidate.motion_height)) && (!candidate.other_depth.texture
@@ -893,7 +893,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                   scene.motion = writer->RecordKnownMotion(channel, device, list, slot, candidate.motion.Get(),
                       candidate.motion_state, candidate.motion_format, candidate.motion_width, candidate.motion_height,
                       candidate.motion_scale, candidate.motion_cancellation, candidate.motion_key, facts.reference,
-                      {.x = candidate.motion_x, .y = candidate.motion_y});
+                      {.x = candidate.motion_x, .y = candidate.motion_y}, candidate.motion_yz);
                   if (scene.motion) {
                     scene.kind = bridge::MotionKind::DISCOVERED;
                     scene.reference = facts.reference;
@@ -902,7 +902,9 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                   }
                 }
                 const auto plane = bridge::MotionFormatIndex(candidate.motion_format);
-                if (!scene.motion && candidate.motion && plane < velocities.size()) {
+                // Raw transport implies XY. A packed YZ view still needs its
+                // source conversion if a descriptor or shared slot was unavailable.
+                if (!scene.motion && candidate.motion && !candidate.motion_yz && plane < velocities.size()) {
                   motion = writer->RecordMotion(channel, velocities[plane], device, list, slot, candidate.motion.Get(),
                       candidate.motion_state, candidate.motion_format, candidate.motion_width, candidate.motion_height,
                       candidate.motion_key, facts.reference, {.x = candidate.motion_x, .y = candidate.motion_y});

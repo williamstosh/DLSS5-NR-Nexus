@@ -22,6 +22,8 @@
 #include <type_traits>
 
 #include "scene_rule.hpp"
+#include "scene_motion_encoding.hpp"
+#include "scene_program_dx12.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/capture_order.h"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 
@@ -67,6 +69,8 @@ struct Pass {
   uint32_t groups_x = 0, groups_y = 0, groups_z = 1;
   ::scene_feed::shader_threads::Group threads{};
   bool unknown_writes = false;
+  const shader_dx12::Targets* targets = nullptr;
+  bool pixel = false;
 };
 
 struct Constants : policy::Fsr2Constants {
@@ -179,6 +183,14 @@ struct Match {
   Binding color, depth, motion, accumulated, output;
   Constants numbers;
   std::optional<bool> reversed;
+  // A temporal shader locates source textures but need not describe either
+  // motion units or raster jitter. FSR2 has both in its decoded constants.
+  bool temporal = false, phase = false, reset = false, guides_only = false;
+  uint32_t x = 0, y = 0;
+  uint64_t layout = 0;
+  MotionEncoding motion_encoding;
+  // Bridge pairs the actual displayed source frames, which can be nonadjacent.
+  std::optional<std::array<double, 16>> world_to_clip;
 };
 
 inline constexpr uint32_t BUILT_LOOKS = 4;
@@ -234,17 +246,21 @@ class ConstantSites {
   }
 
  public:
-  void Read(uint64_t shader, size_t count, auto location, auto read) {
+  void Read(uint64_t shader, size_t count, auto location, auto read, uint32_t preferred = UINT32_MAX) {
     database::Key key;
     Site current;
     ConstantLocation decoded;
-    const bool enabled = shader && database::Ready();
-    if (enabled && count > 1) current = Select(shader, count, location, key);
+    const bool have_database = shader && database::Ready();
+    if (preferred < count) {
+      current.source = preferred;
+    } else if (have_database && count > 1) {
+      current = Select(shader, count, location, key);
+    }
     // The live SDK header tells us whether a single CBV needs a custom
     // layout. Delay lookup until then, and never re-read an upload.
     const auto probe = [&](size_t i) {
       return read(i, [&](bool sdk_header) -> ConstantLocation* {
-        if (!enabled || (count == 1 && sdk_header)) return nullptr;
+        if (!have_database || (count == 1 && sdk_header) || (preferred == i && sdk_header)) return nullptr;
         if (count == 1) current = Select(shader, count, location, key);
         decoded = (i == current.source ? current.location : ConstantLocation{});
         return &decoded;
@@ -284,7 +300,7 @@ struct History {
     std::optional<uint64_t> next = values.frame_index;
     if (next) owner = 0;
     else if (owner) next = sequence;
-    const bool reset = generation != current || values.frame_index == 0
+    const bool reset = generation != current || values.frame_index == 0u
         || (last && next && (output != owner || *last + 1 != *next));
     generation = current;
     output = owner;
@@ -300,6 +316,7 @@ class BuiltUpscaler {
   Match pending;
   uint64_t recording = 0;
   uint32_t looks = 0;
+  bool located_inputs = false;
 
   void Invalidate(auto&& overwritten) noexcept {
     for (auto* field : {&pending.accumulated, &pending.color, &pending.depth, &pending.motion}) {
@@ -315,7 +332,7 @@ class BuiltUpscaler {
   }
 
  public:
-  bool Active() const noexcept { return pending.color.resource || pending.accumulated.resource; }
+  bool Active() const noexcept { return located_inputs || pending.color.resource || pending.accumulated.resource; }
 #if defined(NR_NEXUS_DEV_CONTROL)
   const Match& Observed() const noexcept { return pending; }
 #endif
@@ -367,7 +384,32 @@ class BuiltUpscaler {
 
     // A game's own exposure pass can precede FSR's luminance pyramid.
     // Keep the last single picture until the depth/vector pass binds its inputs.
-    const bool seek_inputs = !pending.motion.resource && !pending.accumulated.resource;
+    using database::Field;
+    const auto* targets = (pass.targets && pass.targets->program && pass.targets->program->pass.starts_with("fsr2")
+                               ? pass.targets : nullptr);
+    const auto directed = [&](Field field, uint32_t slot) -> const Binding* {
+      if (slot >= pass.reads.size() || !targets->program->Get(field).Direct()) return nullptr;
+      const auto& read = pass.reads[slot];
+      return (read.resource && read.whole && !read.simultaneous ? &read : nullptr);
+    };
+    const std::string_view phase = targets ? std::string_view(targets->program->pass) : std::string_view{};
+    const bool reconstruct = phase == "fsr2-reconstruct";
+    const bool seek_inputs = !located_inputs && !pending.accumulated.resource;
+    if ((seek_inputs && phase == "fsr2-luminance") || (phase == "fsr2-prepare" && !pending.accumulated.resource)) {
+      const auto* picture = directed(Field::COLOR, targets->color);
+      if (picture && policy::PictureFormat(picture->format)) {
+        // Some games prepare the jittered picture after reconstruction.
+        for (auto* input : {&pending.depth, &pending.motion}) {
+          if (input->resource == picture->resource || input->width != picture->width || input->height != picture->height) {
+            *input = {};
+          }
+        }
+        located_inputs = pending.depth.resource || pending.motion.resource;
+        pending.color = *picture;
+        recording = serial;
+        return {};
+      }
+    }
     if (seek_inputs && std::any_of(pass.writes.begin(), pass.writes.end(), [](const Binding& write) {
           return write.resource && write.width == 1 && write.height == 1;
         })) {
@@ -387,21 +429,42 @@ class BuiltUpscaler {
         return std::nullopt;
       }
     }
-    if (!Active()) return std::nullopt;
+    if (!pending.color.resource && !pending.accumulated.resource && !reconstruct) return std::nullopt;
     const auto& color = pending.color;
     if (seek_inputs) {
       const Binding* motion = nullptr;
       const Binding* depth = nullptr;
+      const Binding* rejected = nullptr;
+      if (targets) {
+        const auto fits = [&](const Binding* image) {
+          return image && image->resource != color.resource
+              && (!color.resource || (image->width == color.width && image->height == color.height));
+        };
+        const auto* vectors = directed(Field::MOTION, targets->motion);
+        if (fits(vectors)) {
+          const auto encoding = ParseMotionEncoding(targets->program->Get(Field::MOTION).value, true);
+          if (encoding.Supported(vectors->format) && !encoding.yz && !encoding.ObjectVelocity()
+              && !encoding.CurrentJitter()) motion = vectors;
+          else rejected = vectors;
+        }
+        const auto* plane = directed(Field::DEPTH, targets->depth);
+        if (fits(plane) && plane != vectors) depth = plane;
+      }
+      const bool fixed_motion = motion != nullptr, fixed_depth = depth != nullptr;
       const Binding* packed = nullptr;
-      bool ambiguous_packed = false;
+      bool ambiguous_packed = false, ambiguous_motion = false, ambiguous_depth = false;
       for (const auto& read : pass.reads) {
+        if (!color.resource || (fixed_motion && fixed_depth)) break;
         if (!read.resource || !read.whole || read.simultaneous || read.resource == color.resource
+            || (rejected && read.resource == rejected->resource) || (fixed_depth && read.resource == depth->resource)
+            || (fixed_motion && read.resource == motion->resource)
             || read.width != color.width || read.height != color.height) continue;
         switch (read.format) {
           case DXGI_FORMAT_R16G16_FLOAT:
           case DXGI_FORMAT_R32G32_FLOAT:
           case DXGI_FORMAT_R16G16_SNORM:
-            if (motion && motion->resource != read.resource) return std::nullopt;
+            if (fixed_motion) continue;
+            if (motion && motion->resource != read.resource) ambiguous_motion = true;
             motion = &read;
             break;
           case DXGI_FORMAT_R16G16B16A16_SNORM:
@@ -416,7 +479,8 @@ class BuiltUpscaler {
           case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
           case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
           case DXGI_FORMAT_R16_UNORM:
-            if (depth && depth->resource != read.resource) return std::nullopt;
+            if (fixed_depth) continue;
+            if (depth && depth->resource != read.resource) ambiguous_depth = true;
             depth = &read;
             break;
           default:
@@ -426,9 +490,13 @@ class BuiltUpscaler {
       if (!motion && !ambiguous_packed) {
         motion = packed;
       }
-      if (motion && depth) {
-        pending.motion = *motion;
-        pending.depth = *depth;
+      if (ambiguous_motion) motion = nullptr;
+      if (ambiguous_depth) depth = nullptr;
+      if ((motion && depth) || ((fixed_depth || fixed_motion) && reconstruct)) {
+        if (motion) pending.motion = *motion;
+        if (depth) pending.depth = *depth;
+        located_inputs = true;
+        recording = serial;
       }
       return std::nullopt;
     }
@@ -438,13 +506,20 @@ class BuiltUpscaler {
              return read.resource == pending.accumulated.resource;
            });
     if (!pending.accumulated.resource) {
-      if (pass.reads.size() < 4) return std::nullopt;
-      for (const auto& write : pass.writes) {
+      const bool described = targets && targets->output < pass.writes.size()
+          && targets->program->Get(Field::PASS).Direct() && targets->program->pass == "fsr2-accumulate";
+      if (!described && pass.reads.size() < 4) return std::nullopt;
+      const auto outputs = (described ? pass.writes.subspan(targets->output, 1) : pass.writes);
+      for (const auto& write : outputs) {
         const float x = static_cast<float>(write.width) / static_cast<float>(color.width);
         const float y = static_cast<float>(write.height) / static_cast<float>(color.height);
-        if (!write.resource || x < 1.1f || x > 3.2f || std::fabs(x - y) > 0.03f * x
+        if (!write.resource || (!described && (x < 1.1f || x > 3.2f || std::fabs(x - y) > 0.03f * x))
             || !policy::PictureFormat(write.format)
             || !policy::CoversImage(pass.groups_x, pass.groups_y, write.width, write.height, pass.threads)) continue;
+        if (described && write.whole) {
+          pending.accumulated = write;
+          break;
+        }
         bool history = false, scene = false;
         for (const auto& read : pass.reads) {
           if (!read.resource) continue;
@@ -478,6 +553,18 @@ class BuiltUpscaler {
       if (!pending.numbers.found && looks < BUILT_LOOKS) {
         ++looks;
         pending.numbers = read_numbers();
+      }
+      // Some integrations present the accumulate output without RCAS.
+      // Keep the application's auxiliary writes and its own history intact.
+      if (targets && targets->program->pass == "fsr2-accumulate" && targets->output < pass.writes.size()
+          && targets->program->Get(Field::PASS).Direct() && targets->fsr != UINT32_MAX
+          && pending.accumulated.resource == pass.writes[targets->output].resource && pending.numbers.layout) {
+        Match made = pending;
+        made.output = made.accumulated;
+        made.reversed = made.numbers.inverted;
+        made.guides_only = true;
+        Reset();
+        return made;
       }
       return std::nullopt;
     }

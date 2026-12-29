@@ -2615,12 +2615,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                   // PickCameraLocked: separate a moving camera offset from a
                   // static lens shift. Missing phase never rejects M or D.
                   if (stream.scene_cameras12.sequence != previous || !projection) stream.scene_offsets12 = {};
-                  if (projection) {
-                    stream.scene_offsets12.Add(depth12.jitter[0], depth12.jitter[1]);
-                    if (stream.scene_offsets12.Known()) {
-                      stream.scene_phase12 = std::array{depth12.jitter[0] / depth12.source.width,
-                                                       depth12.jitter[1] / depth12.source.height};
-                    }
+                  if (projection && camera_source::ProjectionJitter(stream.scene_offsets12, depth12.optics.phase, depth12.jitter)) {
+                    stream.scene_phase12 = std::array{depth12.jitter[0] / depth12.source.width,
+                                                     depth12.jitter[1] / depth12.source.height};
                   }
                   depth12.lens = {depth12.optics.x, depth12.optics.y};
                   if (stream.scene_cameras12.AdvanceRaw(projection, sequence, previous, camera.camera,

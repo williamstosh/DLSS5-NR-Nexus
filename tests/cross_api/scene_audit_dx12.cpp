@@ -22,7 +22,7 @@ using DirectX::PackedVector::XMConvertFloatToHalf;
 using DirectX::PackedVector::XMConvertHalfToFloat;
 constexpr UINT WIDTH = 640, HEIGHT = 360;
 
-void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, const char* evidence, bool unity = false) {
+void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, const char* evidence, bool unity = false, bool yz = false) {
   const bool half = format == DXGI_FORMAT_R16G16_FLOAT;
   const bool marker = format == DXGI_FORMAT_R16G16_UNORM;
   const bool snorm = format == DXGI_FORMAT_R16G16B16A16_SNORM;
@@ -57,9 +57,10 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, const char* evidence, bo
                                 XMConvertFloatToHalf(12.f), XMConvertFloatToHalf(-8.f)};
         std::memcpy(raw.data() + (y * WIDTH + x) * stride, packed.data(), stride);
       } else if (snorm) {
-        // The XY channels are signed UVs. BA must not affect the reading.
-        const std::array<int16_t, 4> packed{static_cast<int16_t>(std::lround(dx * 32767.f / WIDTH)),
-                                            static_cast<int16_t>(std::lround(-dy * 32767.f / HEIGHT)), -32768, 32767};
+        // Leave a fixed, unrelated signal outside the selected signed pair.
+        std::array<int16_t, 4> packed{-32768, 0, -32768, 32767};
+        packed[yz ? 1 : 0] = static_cast<int16_t>(std::lround(dx * 32767.f / WIDTH));
+        packed[yz ? 2 : 1] = static_cast<int16_t>(std::lround(-dy * 32767.f / HEIGHT));
         std::memcpy(raw.data() + (y * WIDTH + x) * stride, packed.data(), stride);
       } else {
         const std::array pair{dx / WIDTH, -dy / HEIGHT};
@@ -75,6 +76,7 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, const char* evidence, bo
   upload(velocity.Get(), vectors, raw, WIDTH * stride);
 
   bridge::MotionAudit12 audit;
+  const bridge::MotionAlternates12 channels{.encoding = renodx::addons::dlss5::scene_feed::ParseMotionEncoding("srv.yz", true)};
   renodx::addons::dlss5::temporal_backend::SparseMotionDx12 sparse;
   const auto record = [&](uint64_t key, uint64_t sequence, uint64_t reference, uint64_t completed,
                           const bridge::MotionAlternates12* alternatives = nullptr) {
@@ -91,7 +93,8 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, const char* evidence, bo
                                 static_cast<UINT>(sequence % bridge::SLOT_COUNT), completed, gpu.serial + 1, width, height,
                                 color_state, motion_state, typed_view ? format : DXGI_FORMAT_UNKNOWN,
                                 half && sequence >= 2 ? ::scene_feed::engine_motion::Family::eUnityBuiltIn
-                                                      : ::scene_feed::engine_motion::Family::eNone, &sparse, alternatives);
+                                                      : ::scene_feed::engine_motion::Family::eNone, &sparse,
+                                (yz ? &channels : alternatives));
     Check((sparse.packed != nullptr) == (marker && result), "only a decoded marker field can be filled");
     if (sparse.packed) {
       Check(sparse.packed == velocity.Get() && sparse.format == format && sparse.width == width && sparse.height == height
@@ -164,7 +167,7 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, const char* evidence, bo
           "decoded Carrier plane");
     verify(output);
     std::printf("%s BridgeMotion raw=%s active=%ux%u pairs=%u ratio=%.6f pixels=%u\n", evidence,
-                marker ? "RG16_UNORM" : half ? "RG16F" : snorm ? "RGBA16_SNORM" : rgba ? "RGBA16F" : "RG32F",
+                marker ? "RG16_UNORM" : half ? "RG16F" : yz ? "RGBA16_SNORM_YZ" : snorm ? "RGBA16_SNORM" : rgba ? "RGBA16F" : "RG32F",
                 width, height, audit.Pairs(), audit.BestRatio(), width * height);
   }
   Check(!record(17, LAST + 3, LAST + 2, gpu.serial), "skipped source used an unrelated reference");
@@ -516,6 +519,7 @@ int main(int argc, char** argv) {
     Exercise(gpu, DXGI_FORMAT_R32G32_FLOAT, evidence);
     Exercise(gpu, DXGI_FORMAT_R16G16_UNORM, evidence);
     Exercise(gpu, DXGI_FORMAT_R16G16B16A16_SNORM, evidence);
+    Exercise(gpu, DXGI_FORMAT_R16G16B16A16_SNORM, evidence, false, true);
     Exercise(gpu, DXGI_FORMAT_R16G16B16A16_FLOAT, evidence);
     if (debug) {
       Microsoft::WRL::ComPtr<ID3D12InfoQueue> messages;

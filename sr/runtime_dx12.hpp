@@ -289,9 +289,23 @@ struct TaaMotion12 {
         .same_grid = offer.depth.width == offer.motion.width && offer.depth.height == offer.motion.height,
         .offset = view.x || view.y, .source_layout = offer.shader_layout});
     audit.SetSourceView(offer.color.format, view.x, view.y, view.width, view.height);
+    bridge::MotionAlternates12 inputs{.encoding = offer.motion_encoding};
+    if (offer.phase) {
+      inputs.phase = ::scene_feed::live_policy::JitterOffset{offer.jitter_x, offer.jitter_y};
+    } else if (prediction) {
+      inputs.phase = *prediction;
+    }
+    temporal_backend::SceneMotionDx12 camera;
+    if (offer.motion_encoding.ObjectVelocity() && offer.clip_to_previous && offer.depth.resource
+        && offer.depth.resource != offer.motion.resource && offer.depth.state != UINT_MAX) {
+      std::ranges::copy(*offer.clip_to_previous, camera.camera);
+      inputs.camera = &camera;
+      inputs.depth = {.resource = offer.depth.resource, .format = offer.depth.format,
+                      .width = view.width, .height = view.height, .state = offer.depth.state, .x = view.x, .y = view.y};
+    }
     return audit.Record(device.Get(), list, offer.color.resource, offer.motion.resource, key,
                         offer.frame, offer.frame - 1, index, completed, slot.signal, view.width, view.height,
-                        offer.color.state, offer.motion.state, offer.motion.format, offer.family);
+                        offer.color.state, offer.motion.state, offer.motion.format, offer.family, nullptr, &inputs);
   }
 };
 

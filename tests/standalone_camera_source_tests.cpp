@@ -1764,15 +1764,38 @@ void TestD12BorrowWatch() {
   Check(borrow() && lens.turn_only && lens.y == 1.f, "rotation-only draw still supplies the lens");
   Check(!history.Advance({matrix}, true, 2, 1, relative, lens.turn_only, turn) && history.turn_known
             && std::abs(std::abs(turn[1]) - .1f) < 1.e-5f, "retain the measured turn without inventing translation");
+  constexpr std::array<double, 16> shader_pose{.5625, 0, 0, 2, 0, 1, 0, 0, 0, 0, -.1, .9, 0, 0, 1, 0};
+  ::scene_feed::live_policy::CameraOffsets offsets;
+  const auto shader = [&](uint32_t width, uint32_t height, auto use) {
+    Check(width == 1280 && height == 720 && observe.RecordedDepthDirection(NATIVE, MAIN_DEPTH).value_or(false),
+          "VS upload reads the active viewport outside of the observer lock");
+    use(shader_pose, true, .125f, 0.f);
+  };
+  const auto unexpected = [](uint32_t, uint32_t, auto) { Check(false, "unexpected VS upload"); };
+  begin();
+  roots(true);
+  draw(false, true, 1, OUTPUT, true);
+  observe.KnownCamera(NATIVE, ALT_DEPTH, unexpected);
+  observe.KnownCamera(NATIVE, MAIN_DEPTH, shader);
+  observe.KnownCamera(NATIVE, MAIN_DEPTH, unexpected);
+  Check(borrow() && matrix == shader_pose && offset[0] == .125f && offset[1] == 0
+            && camera::ProjectionJitter(offsets, lens.phase, offset),
+        "submitted VS upload takes priority over root search only on the bound DSV");
+  begin();
+  draw(false, true, 1, OUTPUT, true);
+  observe.KnownCamera(NATIVE, MAIN_DEPTH, [&](uint32_t, uint32_t, auto use) { use(shader_pose, false, 0.f, 0.f); });
+  Check(borrow() && matrix == shader_pose && !camera::ProjectionJitter(offsets, lens.phase, offset),
+        "VS pose survives unavailable phase without claiming zero jitter");
   begin();
   roots(true);
   draw(false, true, 3, OUTPUT, false);
+  observe.KnownCamera(NATIVE, MAIN_DEPTH, shader);
   observe.CloseList(LIST);
   NativeBatch(&observe, SOURCE, true, NATIVE);
   observe.ResetList(LIST);
   roots(false);
   draw(false, true, 1, OUTPUT, true);
-  Check(borrow() && matrix == missing, "second submitted clear cuts previous camera, incomplete roots preserve D");
+  Check(borrow() && matrix == missing, "second submitted clear cuts root and VS cameras, incomplete roots preserve D");
   begin();
   roots(true);
   observe.BindLayout(LIST, ROOT_LAYOUT + 1, 0, 0, true);
@@ -2439,6 +2462,10 @@ void TestD12DepthObserver() {
                          0, {}, bound_subresource);
     if (fault == Fault::NATIVE_BEFORE_DRAW) observe.NativeDepthOverwrite(native, displayed);
     draw(bound_view, bound_subresource);
+    constexpr std::array<double, 16> pose{.5625, 0, 0, .25, 0, 1, 0, 0, 0, 0, -.1, .9, 0, 0, 1, 0};
+    if (fault == Fault::NONE) {
+      observe.KnownCamera(native, MAIN_DEPTH, [&](uint32_t, uint32_t, auto use) { use(pose, true, 0.f, 0.f); });
+    }
     if (fault != Fault::NO_DRAW) observe.DepthDraw(native, fault != Fault::PREDICATED);
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -2518,7 +2545,10 @@ void TestD12DepthObserver() {
     if (fault == Fault::RETIRED) observe.RemoveDepthView(SOURCE.device, MAIN_DSV);
     if (!current || observe.DepthArmed() || proof->reversed != (fault != Fault::NORMAL)
         || proof->state != barrier.Transition.StateAfter || proof->recording == 0 || proof->producer != native) return false;
-    return observe.ConfirmDepth(*proof, *current, 12, displayed)
+    std::array<double, 16> projection{};
+    camera::ProjectionInfo lens;
+    return observe.ConfirmDepth(*proof, *current, 12, displayed, &projection, nullptr, &lens)
+           && (fault != Fault::NONE || (projection == pose && lens.phase == camera::ProjectionPhase::DECLARED))
            && !observe.ConfirmDepth(*proof, *current, 13, displayed)
            && !observe.ConfirmDepth(*proof, *current, 12, displayed + 1);
   };

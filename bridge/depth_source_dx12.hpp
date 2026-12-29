@@ -53,7 +53,7 @@ struct Candidate {
   uint64_t motion_key = 0;
   uint64_t motion_layout = 0, other_motion_layout = 0;
   std::array<float, 2> motion_scale{}, motion_cancellation{};
-  bool motion_encoding_known = false;
+  bool motion_encoding_known = false, motion_yz = false;
   uint32_t motion_width = 0, motion_height = 0;
   bool direction_known = false;
   uint32_t x = 0, y = 0, width = 0, height = 0;
@@ -207,10 +207,14 @@ inline Candidate SealObserved(std::unique_lock<std::recursive_mutex>& guard, uin
     // identify jitter. A moving sequence can include a genuine zero.
     if (window.place != place) window.offsets = {};
     window.place = place;
-    window.offsets.Add(pixels[0], pixels[1]);
-    if (window.offsets.Known()) {
+    if (source::ProjectionJitter(window.offsets, place.phase, pixels)) {
       result.jitter = {pixels[0] / surface.viewport.width, pixels[1] / surface.viewport.height};
       result.jitter_known = true;
+      if (place.phase == source::ProjectionPhase::DECLARED) {
+        result.jitter_declared = true;
+        result.jitter_width = static_cast<uint32_t>(surface.viewport.width);
+        result.jitter_height = static_cast<uint32_t>(surface.viewport.height);
+      }
     }
   }
 
@@ -251,9 +255,19 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
   const auto identified = embedded12::Seal(displayed, window.sequence);
   if (!identified) return result;
   const auto& match = identified->fields;
-  // A recognized FSR dispatch provides a separate scene-data candidate
-  // even when no DSV/RTV draw produced a candidate for this frame.
-  if (window.motion && match.motion.resource && MotionFormat(match.motion.format)) {
+  // A shader role alone does not describe units or sparse velocity fill.
+  // Keep the Carrier's ordinary color audit for unqualified XY sources.
+  const auto& encoding = match.motion_encoding;
+  const bool linear = encoding.Linear() && (!encoding.CurrentJitter() || match.phase);
+  if (encoding.yz && match.motion.resource) {
+    // The generic candidate transport reads XY. A missing current phase
+    // must not send this very same YZ allocation through that decoder.
+    if (!linear && result.motion.Get() == match.motion.resource) result.motion.Reset();
+    if (result.other_motion.texture.Get() == match.motion.resource) result.other_motion = {};
+  }
+  const bool supported = MotionFormat(match.motion.format)
+      || (linear && match.motion.format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+  if (window.motion && match.motion.resource && supported && (!encoding.yz || linear)) {
     const auto& plane = match.motion;
     if (result.motion && result.motion.Get() != plane.resource) {
       result.other_motion_layout = result.motion_layout;
@@ -265,16 +279,28 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
     if (!same_motion) {
       result.motion_layout = 0;
     }
+    if (match.temporal && match.layout) result.motion_layout = match.layout;
     result.motion = plane.resource;
     result.motion_state = plane.state;
     result.motion_format = plane.format;
     result.motion_width = match.numbers.renderWidth <= plane.width ? match.numbers.renderWidth : plane.width;
     result.motion_height = match.numbers.renderHeight <= plane.height ? match.numbers.renderHeight : plane.height;
-    result.motion_scale = {match.numbers.scaleX, match.numbers.scaleY};
-    result.motion_cancellation = match.numbers.jitter_cancellation.value_or(std::array<float, 2>{});
-    result.motion_encoding_known = true;
+    if (match.temporal) {
+      if (linear) {
+        result.motion_scale = encoding.UvScale(result.motion_width, result.motion_height);
+        result.motion_cancellation = encoding.Cancellation(match.numbers.jitterX, match.numbers.jitterY,
+                                                           result.motion_width, result.motion_height);
+        result.motion_encoding_known = true;
+        result.motion_yz = encoding.yz;
+      }
+    } else {
+      result.motion_scale = {match.numbers.scaleX, match.numbers.scaleY};
+      result.motion_cancellation = match.numbers.jitter_cancellation.value_or(std::array<float, 2>{});
+      result.motion_encoding_known = true;
+    }
     if (!same_motion || !result.motion_key) result.motion_key = plane.allocation | (uint64_t{1} << 63);
-    result.motion_x = result.motion_y = 0;
+    result.motion_x = match.x;
+    result.motion_y = match.y;
   }
   if (window.depth && match.depth.resource && ReadDepth12(match.depth.resource->GetDesc(), match.depth.format)) {
     const auto& plane = match.depth;
@@ -285,7 +311,8 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
     if (result.camera && result.texture && result.texture.Get() != plane.resource) {
       result.other_depth = {.texture = plane.resource, .state = plane.state, .format = plane.format,
                             .width = width, .height = height, .key = plane.allocation | (uint64_t{1} << 63),
-                            .reversed = match.reversed.value_or(false), .direction_known = match.reversed.has_value()};
+                            .reversed = match.reversed.value_or(false), .direction_known = match.reversed.has_value(),
+                            .x = match.x, .y = match.y};
     } else {
       if (result.texture && result.texture.Get() != plane.resource) {
         result.other_depth = {.texture = result.texture, .state = result.state, .format = result.format,
@@ -300,7 +327,8 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
       if (!same_depth || !result.generation) result.generation = plane.allocation | (uint64_t{1} << 63);
       result.width = width;
       result.height = height;
-      result.x = result.y = 0;
+      result.x = match.x;
+      result.y = match.y;
       if (!same_depth) result.direction_known = false;
       if (match.reversed) {
         result.reversed = *match.reversed;
@@ -308,15 +336,21 @@ inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t di
       }
     }
   }
-  result.jitter_width = match.numbers.renderWidth;
-  result.jitter_height = match.numbers.renderHeight;
-  result.jitter = {match.numbers.jitterX / result.jitter_width, match.numbers.jitterY / result.jitter_height};
-  result.jitter_known = true;
-  // An FSR jitter constant is directly declared in the game's raster
-  // convention. Motion-cancellation is handled on the source normalized
-  // plane, not the protocol's mixed-raster indicator. Pre-exposure belongs
-  // to the pre-FSR render color, not the final back buffer we transport.
-  result.jitter_declared = true;
+  if (!match.temporal || match.phase) {
+    result.jitter_width = match.numbers.renderWidth;
+    result.jitter_height = match.numbers.renderHeight;
+    result.jitter = {match.numbers.jitterX / result.jitter_width, match.numbers.jitterY / result.jitter_height};
+    result.jitter_known = result.jitter_declared = true;
+  }
+  if (window.camera && match.world_to_clip) {
+    // Do not displace a camera already paired with a different primary DSV.
+    const bool same_plane = match.depth.resource && result.texture.Get() == match.depth.resource;
+    if (!result.camera || same_plane) {
+      result.camera.world_to_clip = *match.world_to_clip;
+      result.camera_direction_known = match.reversed.has_value() || (same_plane && result.direction_known);
+      result.camera_reversed = match.reversed.value_or(same_plane && result.reversed);
+    }
+  }
   result.reset = identified->reset;
   if ((result.motion || result.texture || result.other_depth.texture) && !result.submission.owns_lock()) {
     result.submission = std::move(guard);

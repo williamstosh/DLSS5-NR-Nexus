@@ -78,20 +78,25 @@ using scene_feed::shader_dx12::Shader;
 inline void InitPipeline(api::device* host, api::pipeline_layout, uint32_t count,
                          const api::pipeline_subobject* parts, api::pipeline pipeline) {
   if (!host || host->get_api() != api::device_api::d3d12 || !pipeline.handle || !parts) return;
+  const api::shader_desc* code = nullptr;
+  bool vertex = false, compute = false;
   for (const auto& part : std::span(parts, count)) {
-    if ((part.type != api::pipeline_subobject_type::compute_shader && part.type != api::pipeline_subobject_type::pixel_shader)
-        || !part.count || !part.data) continue;
-    if (part.type == api::pipeline_subobject_type::pixel_shader && !scene_feed::Enabled()) return;
-    const auto& code = *static_cast<const api::shader_desc*>(part.data);
-    if (!code.code || !code.code_size) return;
-    const auto graphics = (part.type == api::pipeline_subobject_type::pixel_shader
-        ? std::span(parts, count) : std::span<const api::pipeline_subobject>{});
-    const auto shader = scene_feed::shader_dx12::Read(code, graphics);
-    auto* state = reinterpret_cast<ID3D12PipelineState*>(pipeline.handle);
-    const auto size = offsetof(Shader, ranges) + shader.count * sizeof(bind::ShaderRegisters);
-    state->SetPrivateData(kShader, static_cast<UINT>(size), &shader);
-    return;
+    if (!part.count || !part.data) continue;
+    if (part.type == api::pipeline_subobject_type::vertex_shader) vertex = true;
+    if (part.type != api::pipeline_subobject_type::compute_shader && part.type != api::pipeline_subobject_type::pixel_shader) continue;
+    const auto* stage = static_cast<const api::shader_desc*>(part.data);
+    if (!stage->code || !stage->code_size) continue;
+    compute = part.type == api::pipeline_subobject_type::compute_shader;
+    code = stage;
+    break;
   }
+  if ((!code && !vertex) || (!compute && !scene_feed::Enabled())) return;
+  const auto graphics = compute ? std::span<const api::pipeline_subobject>{} : std::span(parts, count);
+  const auto shader = scene_feed::shader_dx12::Read(code ? *code : api::shader_desc{}, graphics);
+  if (!code && !database::program::MayMatch(shader.vertex_program)) return;
+  auto* state = reinterpret_cast<ID3D12PipelineState*>(pipeline.handle);
+  const auto size = offsetof(Shader, ranges) + shader.count * sizeof(bind::ShaderRegisters);
+  state->SetPrivateData(kShader, static_cast<UINT>(size), &shader);
 }
 
 inline void InitResource(api::device* host, const api::resource_desc& desc, const api::subresource_data*,
@@ -142,21 +147,24 @@ struct Graphics {
   struct Table {
     RootArgumentKind kind = RootArgumentKind::kNone;
     uint64_t address = 0;
+    uint64_t offset = 0, bytes = 0;
   };
   std::array<Table, kMaxRootParameters> root_arguments{};
   ID3D12DescriptorHeap* heaps[kMaxDescriptorHeaps]{};
   UINT heap_count = 0;
   ID3D12RootSignature* signature = nullptr;
   std::array<uintptr_t, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> targets{};
+  std::array<api::resource_view, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> views{};
   uintptr_t depth = 0;
   uint64_t window = 0;
+  bool directed = false;
 
   void Restore(ID3D12GraphicsCommandList* list) const noexcept {
     if (!signature) return;
     const InjectedCommandScope inside;
     for (UINT i = 0; i < root_arguments.size(); ++i) {
       const auto& table = root_arguments[i];
-      if (table.address) list->SetGraphicsRootDescriptorTable(i, {table.address});
+      if (table.kind == RootArgumentKind::kTable && table.address) list->SetGraphicsRootDescriptorTable(i, {table.address});
     }
   }
 };
@@ -519,16 +527,41 @@ struct Gather {
   uint64_t root_layout = 0;
   uint64_t heap_gpu = 0, heap_cpu = 0;
   uint32_t heap_size = 0, stride = 0;
+  scene_feed::shader_dx12::Targets targets;
+  scene_feed::shader_dx12::Targets vertex;
+  Source vertex_source;
 
   template <typename State>
   void Read(const Device& owner, const State& state, const Shader& shader,
             const bind::RootLayout& layout) {
-    const auto constant = [&](bind::Place slot, uint64_t address, uint64_t size) {
-      if (!address || source_count == sources.size()) return;
-      sources[source_count++] = {.address = address, .bytes = size,
-          .location = (static_cast<uint64_t>(slot.parameter) << 32) | slot.offset};
+    bool vertex_read = false;
+    const auto constant = [&](bind::Place slot, uint32_t reg, Source source) {
+      if (!source.address && !source.constants) return;
+      if (vertex_read) {
+        vertex.VertexConstant(reg, 0);
+        vertex_source = source;
+        return;
+      }
+      auto index = static_cast<uint32_t>(source_count);
+      const auto root = (slot.table ? UINT32_MAX : static_cast<uint32_t>(slot.parameter));
+      if (index == sources.size()) {
+        if (!targets.program) return;
+        const auto free = [&](uint32_t i) {
+          return i != targets.dimensions && i != targets.jitter && i != targets.reset
+              && i != targets.camera && i != targets.fsr;
+        };
+        while (index && !free(index - 1)) --index;
+        if (!index) return;
+        targets.Constant(reg, root, --index);
+        if (free(index)) return;
+      } else {
+        targets.Constant(reg, root, index);
+        ++source_count;
+      }
+      source.location = (static_cast<uint64_t>(slot.parameter) << 32) | slot.offset;
+      sources[index] = source;
     };
-    const auto place = [&](bind::Register kind, bind::Place slot, bool declared) {
+    const auto place = [&](bind::Register kind, bind::Place slot, bool declared, uint32_t reg) {
       const bool write = kind == bind::Register::eWrite;
       const auto missing = [&] { unknown_writes |= write && declared; };
       if (slot.parameter < 0 || static_cast<size_t>(slot.parameter) >= layout.parameters.size()) return missing();
@@ -536,11 +569,18 @@ struct Gather {
       const auto& arg = state.root_arguments[slot.parameter];
       if (!slot.table) {
         if (kind == bind::Register::eConstants) {
-          if (arg.kind == RootArgumentKind::kConstantBufferView) constant(slot, arg.address, UINT64_MAX);
-          if constexpr (std::is_same_v<State, ComputeStateFields>) {
-            if (arg.kind == RootArgumentKind::kConstants && source_count < sources.size()) {
-              sources[source_count++] = {.constants = &arg, .location = static_cast<uint64_t>(slot.parameter) << 32};
+          if (arg.kind == RootArgumentKind::kConstantBufferView) {
+            if constexpr (std::is_same_v<State, Graphics>) {
+              const auto it = owner.scene_resources.find(reinterpret_cast<ID3D12Resource*>(arg.address));
+              if (it != owner.scene_resources.end() && it->second.upload && arg.offset <= UINT64_MAX - it->second.upload) {
+                constant(slot, reg, {.address = it->second.upload + arg.offset, .bytes = arg.bytes});
+              }
+            } else {
+              constant(slot, reg, {.address = arg.address, .bytes = UINT64_MAX});
             }
+          }
+          if constexpr (std::is_same_v<State, ComputeStateFields>) {
+            if (arg.kind == RootArgumentKind::kConstants) constant(slot, reg, {.constants = &arg});
           }
         } else if (write && arg.kind == RootArgumentKind::kUnorderedAccessView) {
           unknown_writes = true;  // A buffer side effect cannot be replaced by one output texture.
@@ -555,7 +595,7 @@ struct Gather {
       if (at == owner.descriptors.end() || at->second.scene.kind != kind) return missing();
       const auto& view = at->second.scene;
       if (!view.address) return;  // A real null descriptor.
-      if (kind == bind::Register::eConstants) return constant(slot, view.address, view.detail);
+      if (kind == bind::Register::eConstants) return constant(slot, reg, {.address = view.address, .bytes = view.detail});
       auto* resource = reinterpret_cast<ID3D12Resource*>(view.address);
       const auto found = owner.scene_resources.find(resource);
       if (found == owner.scene_resources.end() || found->second.generation != view.generation) return missing();
@@ -569,26 +609,55 @@ struct Gather {
       binding.width = (std::max)(1u, binding.width >> view.mip);
       binding.height = (std::max)(1u, binding.height >> view.mip);
       const auto append = [&](auto& items, size_t& count) {
-        for (size_t i = 0; i < count; ++i) {
-          if (items[i].resource == resource && items[i].width == binding.width && items[i].height == binding.height) return;
+        size_t i = 0;
+        for (; i < count; ++i) {
+          if (items[i].resource == resource && items[i].width == binding.width && items[i].height == binding.height
+              && items[i].format == binding.format) break;
         }
-        if (count < items.size()) items[count++] = binding;
-        else unknown_writes |= write;
+        if (i == items.size()) {
+          unknown_writes |= write;
+          return;
+        }
+        if (i == count) items[count++] = binding;
+        targets.View(reg, static_cast<uint32_t>(i), binding.format, write);
       };
       if (write) {
         binding.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         append(writes, write_count);
       } else {
+        if constexpr (std::is_same_v<State, Graphics>) binding.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         append(reads, read_count);
       }
     };
+    if constexpr (std::is_same_v<State, Graphics>) {
+      if (vertex.vertex_program) {
+        const auto reg = vertex.vertex_program->Get(database::Field::CAMERA).slot;
+        vertex_read = true;
+        for (int i = 0; i < static_cast<int>(layout.parameters.size()); ++i) {
+          const auto& parameter = layout.parameters[i];
+          if (parameter.visibility != D3D12_SHADER_VISIBILITY_ALL && parameter.visibility != D3D12_SHADER_VISIBILITY_VERTEX) continue;
+          if (parameter.type == bind::Parameter::eConstantBuffer && !parameter.space && parameter.reg == reg) {
+            place(bind::Register::eConstants, {i, 0, false}, true, reg);
+          } else if (parameter.type == bind::Parameter::eTable) {
+            for (const auto& range : std::span(layout.ranges).subspan(parameter.firstRange, parameter.rangeCount)) {
+              if (range.kind == bind::Register::eConstants && !range.space && reg >= range.base && reg - range.base < range.count) {
+                place(range.kind, {i, range.offset + (reg - range.base), true}, true, reg);
+              }
+            }
+          }
+          if (vertex.vertex_camera != UINT32_MAX) break;
+        }
+        vertex_read = false;
+        if (!targets.program) return;
+      }
+    }
     constexpr uint32_t RANGE_CAP = 16;
     if (shader.reflected) {
       for (const auto& range : std::span(shader.ranges).first(shader.count)) {
         const auto end = (std::min)(uint64_t{range.upper} + 1, uint64_t{range.lower} + RANGE_CAP);
         for (uint64_t reg = range.lower; reg < end; ++reg) {
           place(range.kind, bind::Locate(layout, range.kind, range.space, static_cast<uint32_t>(reg), std::is_same_v<State, Graphics>),
-                range.upper != UINT32_MAX);
+                range.upper != UINT32_MAX, range.space == 0 ? static_cast<uint32_t>(reg) : UINT32_MAX);
         }
       }
       return;
@@ -601,20 +670,21 @@ struct Gather {
       if (parameter.type != bind::Parameter::eTable) {
         const auto kind = parameter.type == bind::Parameter::eRead ? bind::Register::eRead
             : parameter.type == bind::Parameter::eWrite ? bind::Register::eWrite : bind::Register::eConstants;
-        place(kind, {static_cast<int>(i), 0, false}, false);
+        place(kind, {static_cast<int>(i), 0, false}, false, parameter.space == 0 ? parameter.reg : UINT32_MAX);
         continue;
       }
       for (const auto& range : std::span(layout.ranges).subspan(parameter.firstRange, parameter.rangeCount)) {
         for (uint32_t slot = 0; slot < (std::min)(range.count, RANGE_CAP); ++slot) {
-          place(range.kind, {static_cast<int>(i), range.offset + slot, true}, false);
+          place(range.kind, {static_cast<int>(i), range.offset + slot, true}, false,
+                range.space == 0 ? range.base + slot : UINT32_MAX);
         }
       }
     }
   }
 };
 
-// A draw is used only for display ancestry and the geometry viewport. The
-// game's own graphics pass is never suppressed by a compute TAA offer.
+// A recognized pixel pass can provide guides. Its original draw is never
+// suppressed or treated as an unordered-access compute output.
 inline Recording* Current(api::command_list* commands) {
   if (!commands || commands->get_device()->get_api() != api::device_api::d3d12 || !EmbeddedFsr2Requested()) return nullptr;
   auto* recording = Find(reinterpret_cast<ID3D12GraphicsCommandList*>(commands->get_native()));
@@ -631,7 +701,8 @@ inline void Targets(api::command_list* commands, uint32_t count, const api::reso
   };
   graphics.depth = image(depth);
   for (size_t i = 0; i < graphics.targets.size(); ++i) {
-    graphics.targets[i] = views && i < count ? image(views[i]) : 0;
+    graphics.views[i] = (views && i < count ? views[i] : api::resource_view{});
+    graphics.targets[i] = image(graphics.views[i]);
   }
 }
 
@@ -659,6 +730,34 @@ inline void Tables(api::command_list* commands, api::shader_stage stages, api::p
   }
 }
 
+inline void GraphicsCbv(api::command_list* commands, api::shader_stage stages, api::pipeline_layout layout,
+                        uint32_t parameter, const api::descriptor_table_update& update) {
+  if ((stages & (api::shader_stage::pixel | api::shader_stage::vertex)) == api::shader_stage{} || update.type != api::descriptor_type::constant_buffer
+      || !update.descriptors || !update.count || parameter >= kMaxRootParameters) return;
+  auto* recording = Current(commands);
+  if (!recording) return;
+  auto& graphics = recording->graphics;
+  auto* signature = reinterpret_cast<ID3D12RootSignature*>(layout.handle);
+  if (signature != graphics.signature || !signature) {
+    graphics.signature = signature;
+    graphics.root_arguments = {};
+  }
+  const auto& range = *static_cast<const api::buffer_range*>(update.descriptors);
+  graphics.root_arguments[parameter] = {RootArgumentKind::kConstantBufferView, range.buffer.handle, range.offset, range.size};
+}
+
+inline void BindGraphics(api::command_list* commands, api::pipeline_stage stages, api::pipeline pipeline) {
+  if (!database::program::geometry_dx12.load(std::memory_order_relaxed)
+      || (stages & (api::pipeline_stage::pixel_shader | api::pipeline_stage::vertex_shader)) == api::pipeline_stage{}) return;
+  auto* recording = Current(commands);
+  if (!recording) return;
+  auto* state = reinterpret_cast<ID3D12PipelineState*>(pipeline.handle);
+  Shader shader{};
+  UINT bytes = sizeof(shader);
+  recording->graphics.directed = state && SUCCEEDED(state->GetPrivateData(kShader, &bytes, &shader))
+      && (database::program::MayMatch(shader.vertex_program) || database::program::MayMatch(shader.program));
+}
+
 inline void Heaps(ID3D12GraphicsCommandList* list, UINT count, ID3D12DescriptorHeap* const* heaps) {
   auto& camera = temporal_backend::standalone_camera_source::observer;
   if (camera.DirectVelocity() && camera.DepthArmed()) {
@@ -679,7 +778,9 @@ inline void Heaps(ID3D12GraphicsCommandList* list, UINT count, ID3D12DescriptorH
   if (auto* recording = Find(list)) {
     auto& graphics = recording->graphics;
     if (count <= kMaxDescriptorHeaps && SameDescriptorHeapSet(graphics.heaps, graphics.heap_count, heaps, count)) return;
-    graphics.root_arguments = {};
+    for (auto& argument : graphics.root_arguments) {
+      if (argument.kind == RootArgumentKind::kTable) argument = {};
+    }
     graphics.heap_count = count <= kMaxDescriptorHeaps ? count : 0;
     if (graphics.heap_count) std::copy_n(heaps, graphics.heap_count, graphics.heaps);
   }
@@ -705,6 +806,10 @@ inline bool GatherBindings(const ComputeStateFields& state, Device& owner, Gathe
   if (!state.pipeline_state || !root) return false;
   UINT bytes = sizeof(shader);
   if (FAILED(state.pipeline_state->GetPrivateData(kShader, &bytes, &shader))) shader = {};
+  pass.targets.program = database::program::Read(shader.program);
+  if (graphics && graphics->depth && (!pass.targets.program || !pass.targets.program->Get(database::Field::CAMERA).Direct())) {
+    pass.vertex.vertex_program = database::program::Read(shader.vertex_program);
+  }
   for (UINT i = 0; i < state.heap_count; ++i) {
     auto* heap = state.heaps[i];
     if (!heap || heap->GetDesc().Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) continue;
@@ -715,7 +820,7 @@ inline bool GatherBindings(const ComputeStateFields& state, Device& owner, Gathe
     pass.stride = owner.scene_stride;
     break;
   }
-  if (!pass.heap_size) return false;
+  if (!pass.heap_size && !pass.vertex.vertex_program) return false;
   std::shared_lock lock(owner.mutex);
   const auto layout = owner.scene_layouts.find(root);
   if (layout == owner.scene_layouts.end()) return false;
@@ -761,7 +866,9 @@ inline bool DrawMaterial(api::command_list* commands, const Graphics& graphics, 
     list->SetDescriptorHeaps(graphics.heap_count, heaps);
     for (UINT i = 0; i < graphics.root_arguments.size(); ++i) {
       const auto& table = graphics.root_arguments[i];
-      if (table.address) list->SetGraphicsRootDescriptorTable(i, {mirror->Translate(table.address)});
+      if (table.kind == RootArgumentKind::kTable && table.address) {
+        list->SetGraphicsRootDescriptorTable(i, {mirror->Translate(table.address)});
+      }
     }
     draw();
     recorded = true;
@@ -774,6 +881,55 @@ inline bool DrawMaterial(api::command_list* commands, const Graphics& graphics, 
     }
   });
   return recorded;
+}
+
+inline std::optional<taa::Offer> ObserveTaa(Device& owner, Recording* recording, uintptr_t pipeline,
+                                           const chain::Pass& observed, const Shader& shader, const Gather& pass) {
+  const std::lock_guard lock(owner.taa.mutex);
+  owner.taa.path.Begin(recording->generation);
+  auto offer = owner.taa.path.Observe(recording->path, pipeline, observed);
+  if (!offer) return {};
+  if (shader.fingerprint || pass.targets.program) {
+    const auto signature = (shader.fingerprint ? shader.fingerprint : pass.targets.program->layout);
+    offer->shader_layout = database::Layout({signature, pass.root_layout, offer->shape});
+    for (const auto& source : std::span(pass.sources).first(pass.source_count)) {
+      offer->shader_layout = database::Layout({offer->shader_layout, source.location});
+    }
+  }
+  auto& stream = owner.taa.Stream(offer->guides_only);
+  if (offer->guides_only && (stream.last_frame == offer->frame || owner.taa.last_frame == offer->frame)) return {};
+  stream.sampling.Observe(*offer, pass.source_count, [&](size_t i, std::span<float> values) {
+    const auto& source = pass.sources[i];
+    const auto count = source.Read(owner, values);
+    if (!count && source.address) {
+      const auto declared = (source.bytes == UINT64_MAX ? 0u : static_cast<uint32_t>(source.bytes));
+      offer->unreadable[i] = {source.address, taa::policy::ConstantWindow(source.address, declared,
+                                                                        static_cast<uint32_t>(values.size_bytes()))};
+    }
+    return count;
+  }, false, &pass.targets);
+  if (offer->guides_only) return offer;
+  // The effective viewport can be smaller than the resource and becomes
+  // known only after reading this operation's view constants.
+  auto& size = recording->path.sizes.back().size;
+  size.width = offer->region.width;
+  size.height = offer->region.height;
+  return offer;
+}
+
+inline void ResolveInputs(Device& owner, const Recording& recording, ID3D12GraphicsCommandList* list, auto* inputs) {
+  for (auto* image : {&inputs->color, &inputs->motion, &inputs->depth, &inputs->output}) {
+    if (image->resource) recording.Resolve(image);
+  }
+  if (inputs->depth.resource && !inputs->reversed) {
+    inputs->reversed = temporal_backend::standalone_camera_source::observer.RecordedDepthDirection(
+        reinterpret_cast<uintptr_t>(list), reinterpret_cast<uintptr_t>(inputs->depth.resource));
+  }
+  if (inputs->depth.resource && !inputs->reversed) {
+    const std::shared_lock lock(owner.mutex);
+    const auto at = owner.scene_resources.find(inputs->depth.resource);
+    if (at != owner.scene_resources.end()) inputs->reversed = at->second.reversed;
+  }
 }
 
 template <class DrawCall>
@@ -790,22 +946,66 @@ inline bool SceneDraw(api::command_list* commands, uint32_t vertices, uint32_t i
       if (image) edge.Write(image);
     }
     if (!edge.writes && !edge.depth) return;
-    if (instances == 1 && (vertices == 3 || vertices == 4 || vertices == 6) && graphics.signature && edge.writes) {
+    bool traced = false;
+    const bool screen = instances == 1 && (vertices == 3 || vertices == 4 || vertices == 6);
+    if ((graphics.directed || (screen && edge.writes)) && graphics.signature) {
       auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(commands->get_native());
       WithShadow(list, [&](const ComputeStateFields& state) {
         const auto owner = Owner(commands->get_device());
         Gather pass;
         Shader shader{};
         if (!owner || !GatherBindings(state, *owner, pass, shader, &graphics)) return;
+        if (pass.vertex.vertex_camera != UINT32_MAX) {
+          temporal_backend::standalone_camera_source::observer.KnownCamera(reinterpret_cast<uintptr_t>(list), graphics.depth,
+              [&](uint32_t width, uint32_t height, auto use) {
+                std::array<float, 1024> values;
+                const auto count = pass.vertex_source.Read(*owner, values);
+                taa::ReadVertex(pass.vertex, width, height, std::span(values).first(count), use);
+              });
+        }
+        if (!screen && !taa::GuideShader(pass.targets)) return;
         edge.kind = taa::graph::Kind::Pixel;
         for (const auto& read : std::span(pass.reads).first(pass.read_count)) {
           edge.Read(taa::Identity(read.resource));
         }
+        if (!taa::GuideShader(pass.targets)) return;
+        // Retain the real RTV slots even when a lower register is null.
+        std::array<chain::Binding, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> outputs;
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < graphics.targets.size(); ++i) {
+          auto* resource = reinterpret_cast<ID3D12Resource*>(graphics.targets[i]);
+          if (!resource) continue;
+          const auto desc = resource->GetDesc();
+          if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width > UINT32_MAX) return;
+          const auto view = commands->get_device()->get_resource_view_desc(graphics.views[i]);
+          const auto format = (view.format == api::format::unknown ? desc.Format : static_cast<DXGI_FORMAT>(view.format));
+          outputs[count] = {.resource = resource, .width = static_cast<uint32_t>(desc.Width), .height = desc.Height,
+                            .format = format, .whole = desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1
+                                && !view.texture.first_level && !view.texture.first_layer,
+                            .state = D3D12_RESOURCE_STATE_RENDER_TARGET};
+          const std::shared_lock lock(owner->mutex);
+          const auto found = owner->scene_resources.find(resource);
+          if (found != owner->scene_resources.end()) outputs[count].allocation = found->second.generation;
+          pass.targets.View(i, count++, format, true, true);
+        }
+        if (!count) return;
+        const chain::Pass observed{.reads = std::span(pass.reads).first(pass.read_count),
+            .writes = std::span(outputs).first(count), .unknown_writes = shader.graphics_writes,
+            .targets = &pass.targets, .pixel = true};
+        auto offer = ObserveTaa(*owner, recording, reinterpret_cast<uintptr_t>(state.pipeline_state), observed, shader, pass);
+        traced = true;
+        if (!offer || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+        ResolveInputs(*owner, *recording, list, &*offer);
+        bool unused = false;
+        OnSceneTaa12(commands, *offer, 0, 0, unused);
+        graphics.Restore(list);
       });
     }
-    recording->path.trace.Record(edge);
+    if (!traced) recording->path.trace.Record(edge);
     if (graphics.depth) recording->path.Write(graphics.depth, graphics.window, true);
-    for (uint32_t i = 0; i < edge.writes; ++i) recording->path.Write(edge.write[i], graphics.window);
+    if (!traced) {
+      for (uint32_t i = 0; i < edge.writes; ++i) recording->path.Write(edge.write[i], graphics.window);
+    }
     if (scene_feed::render::internal::running.load(std::memory_order_relaxed)) {
       recorded = DrawMaterial(commands, graphics, draw);
     }
@@ -883,7 +1083,6 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
     // A second window can present in the middle of this recording.
     // Only reset/re-record or a provider change ends this list's chain.
     recording->Refresh();
-    const auto generation = recording->generation;
     if (recording->predicated || (z != 1 && !recording->built.Active() && !recording->final_image)) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
     diagnostics::eligible.fetch_add(1, std::memory_order_relaxed);
@@ -920,7 +1119,7 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
 #endif
       auto match = recording->built.Dispatch(recording->serial,
           {std::span(pass.reads).first(pass.read_count), std::span(pass.writes).first(pass.write_count),
-           x, y, z, shader.threads, pass.unknown_writes},
+           x, y, z, shader.threads, pass.unknown_writes, &pass.targets},
           [&](auto accept) {
             std::array<float, 128> values;
             const auto signature = (shader.fingerprint ? database::Layout({shader.fingerprint, pass.root_layout}) : 0);
@@ -931,7 +1130,7 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
               if (count) diagnostics::readable.fetch_add(1, std::memory_order_relaxed);
 #endif
               return count && accept(std::span<const float>(values).first(count), locate);
-            });
+            }, pass.targets.fsr);
           });
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto& seen = match ? *match : recording->built.Observed();
@@ -945,54 +1144,12 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
 #endif
       const chain::Pass observed{std::span(pass.reads).first(pass.read_count),
                                  std::span(pass.writes).first(pass.write_count), x, y, z,
-                                 shader.threads, pass.unknown_writes};
-      std::optional<taa::Offer> offer;
-      {
-        const std::lock_guard lock(owner->taa.mutex);
-        owner->taa.path.Begin(generation);
-        offer = owner->taa.path.Observe(recording->path,
-            match ? 0 : reinterpret_cast<uintptr_t>(state.pipeline_state), observed);
-        if (offer) {
-          if (shader.fingerprint) {
-            offer->shader_layout = database::Layout({shader.fingerprint, pass.root_layout, offer->shape});
-            for (const auto& source : std::span(pass.sources).first(pass.source_count)) {
-              offer->shader_layout = database::Layout({offer->shader_layout, source.location});
-            }
-          }
-          owner->taa.sampling.Observe(*offer, pass.source_count, [&](size_t i, std::span<float> values) {
-            const auto& source = pass.sources[i];
-            const auto count = source.Read(*owner, values);
-            if (!count && source.address) {
-              const auto declared = source.bytes == UINT64_MAX ? 0u : static_cast<uint32_t>(source.bytes);
-              offer->unreadable[i] = {source.address, taa::policy::ConstantWindow(source.address, declared,
-                                                                                static_cast<uint32_t>(values.size_bytes()))};
-            }
-            return count;
-          });
-          // The effective viewport can be smaller than the resource, and
-          // becomes known only after reading this dispatch's view constants.
-          auto& size = recording->path.sizes.back().size;
-          size.width = offer->region.width;
-          size.height = offer->region.height;
-        }
-      }
+                                 shader.threads, pass.unknown_writes, &pass.targets};
+      auto offer = ObserveTaa(*owner, recording, match ? 0 : reinterpret_cast<uintptr_t>(state.pipeline_state),
+                              observed, shader, pass);
       if (!match && !offer) return;
-      const auto resolve = [&](auto& inputs) {
-        for (auto* image : {&inputs.color, &inputs.motion, &inputs.depth, &inputs.output}) {
-          if (image->resource) recording->Resolve(image);
-        }
-        if (inputs.depth.resource && !inputs.reversed) {
-          inputs.reversed = temporal_backend::standalone_camera_source::observer.RecordedDepthDirection(
-              reinterpret_cast<uintptr_t>(list), reinterpret_cast<uintptr_t>(inputs.depth.resource));
-        }
-        if (inputs.depth.resource && !inputs.reversed) {
-          std::shared_lock lock(owner->mutex);
-          const auto at = owner->scene_resources.find(inputs.depth.resource);
-          if (at != owner->scene_resources.end()) inputs.reversed = at->second.reversed;
-        }
-      };
       if (offer) {
-        resolve(*offer);
+        ResolveInputs(*owner, *recording, list, &*offer);
         if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
         struct Restore {
           const Graphics& graphics;
@@ -1006,7 +1163,7 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
         }
         return;
       }
-      resolve(*match);
+      ResolveInputs(*owner, *recording, list, &*match);
       if (match->accumulated.resource) recording->Resolve(&match->accumulated);
       // DispatchDx12 owns the existing capture/restore envelope. Release
       // descriptor and striped shadow locks before invoking any SDK code.
@@ -1029,9 +1186,11 @@ inline void Events(bool install) {
   NR_EMBEDDED_FSR2_EVENT(destroy_resource, DestroyResource);
   NR_EMBEDDED_FSR2_EVENT(destroy_pipeline_layout, DestroyLayout);
   NR_EMBEDDED_FSR2_EVENT(init_pipeline, InitPipeline);
+  NR_EMBEDDED_FSR2_EVENT(bind_pipeline, BindGraphics);
   NR_EMBEDDED_FSR2_EVENT(bind_render_targets_and_depth_stencil, Targets);
   NR_EMBEDDED_FSR2_EVENT(bind_viewports, Viewports);
   NR_EMBEDDED_FSR2_EVENT(bind_descriptor_tables, Tables);
+  NR_EMBEDDED_FSR2_EVENT(push_descriptors, GraphicsCbv);
   NR_EMBEDDED_FSR2_EVENT(draw, Draw);
   NR_EMBEDDED_FSR2_EVENT(draw_indexed, DrawIndexed);
   NR_EMBEDDED_FSR2_EVENT(execute_command_list, Submit);

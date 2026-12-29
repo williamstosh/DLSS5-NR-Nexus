@@ -10,16 +10,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 
 #include "../temporal/scene_fsr2_receipt_dx12.hpp"
 #include "../temporal/scene_taa_dx12.hpp"
+#include "scene_program_camera_dx12_cases.hpp"
 
 namespace {
 
 namespace fsr = renodx::addons::dlss5::scene_feed::fsr2_dx12;
+namespace shader12 = renodx::addons::dlss5::scene_feed::shader_dx12;
+namespace db = renodx::addons::dlss5::scene_feed::database;
+using db::Field;
 using fsr::Binding;
 using fsr::Match;
 using fsr::Pass;
@@ -135,6 +140,55 @@ void CheckRecognition() {
   custom[15] = legacy[25];
 
   const Binding packed{list.Id(9), 1706, 960, DXGI_FORMAT_R16G16B16A16_SNORM};
+  {
+    Recording direct;
+    auto program = std::make_shared<db::program::Bindings>();
+    shader12::Targets fields{.program = program};
+    program->pass = "fsr2-luminance";
+    program->Get(Field::COLOR) = {.state = db::State::CONFIRMED, .slot = 1, .method = "shader.srv", .value = "srv"};
+    fields.View(1, 1, direct.color.format, false);
+    const std::array pictures{direct.history, direct.color};
+    direct.Record({.reads = pictures, .writes = {&direct.luminance, 1}, .targets = &fields});
+    program->pass = "fsr2-reconstruct";
+    program->Get(Field::DEPTH) = {.state = db::State::CONFIRMED, .slot = 2, .method = "shader.srv", .value = "srv"};
+    program->Get(Field::MOTION) = {.state = db::State::CONFIRMED, .slot = 3, .method = "shader.srv", .value = "srv.xy.uv++"};
+    fields.View(2, 2, direct.depth.format, false);
+    fields.View(3, 3, direct.vectors.format, false);
+    const std::array guides{Binding{direct.Id(9), 1706, 960, direct.depth.format},
+                            Binding{direct.Id(10), 1706, 960, direct.vectors.format}, direct.depth, direct.vectors};
+    direct.Record({.reads = guides, .writes = {&direct.dilated, 1}, .targets = &fields});
+    program->pass = "fsr2-accumulate";
+    program->Get(Field::PASS) = {.state = db::State::CONFIRMED, .slot = 2, .method = "shader.output", .value = "uav"};
+    program->Get(Field::SR) = {.state = db::State::CONFIRMED, .slot = 2, .method = "shader.root-cbv",
+                               .value = "fsr2", .words = {2, 0}, .count = 2};
+    fields.View(2, 1, direct.output.format, true);
+    fields.Constant(8, 2, 3);
+    const std::array writes{direct.accumulated, direct.output};
+    auto result = direct.Record({pictures, writes, 320, 180, 1, {8, 8, 1}, true, &fields}, modern);
+    Check(result && result->guides_only && result->depth.resource == direct.depth.resource
+              && result->motion.resource == direct.vectors.resource && result->output.resource == direct.output.resource
+              && result->numbers.layout == 21 && result->numbers.renderWidth == 1280 && result->numbers.frame_index == 5,
+          "explicit FSR2 inputs, root constants and final accumulation cannot depend on RCAS");
+    fsr::ConstantSites sites;
+    unsigned probes = 0;
+    sites.Read(0, 4, [](size_t i) { return i; }, [&](size_t index, auto) {
+      ++probes;
+      return index == 3;
+    }, fields.fsr);
+    Check(probes == 1, "confirmed root source must be tried without unrelated probes");
+
+    // A missing pyramid does not prevent a named prepare-input pass
+    // following a named reconstruction pass from supplying its picture.
+    program->pass = "fsr2-reconstruct";
+    fields.motion = UINT32_MAX;
+    direct.Record({.reads = guides, .writes = {&direct.dilated, 1}, .targets = &fields});
+    program->pass = "fsr2-prepare";
+    direct.Record({.reads = pictures, .targets = &fields});
+    program->pass = "fsr2-accumulate";
+    result = direct.Record({pictures, writes, 320, 180, 1, {8, 8, 1}, true, &fields}, modern);
+    Check(result && result->depth.resource == direct.depth.resource && !result->motion.resource,
+          "independent named depth with unresolved FSR motion");
+  }
   for (auto format : {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R16G16_SNORM,
                       DXGI_FORMAT_R16G16B16A16_SNORM}) {
     list.vectors.format = format;
@@ -391,6 +445,192 @@ void CheckTemporalPath() {
   Check(offer && offer->replaceable && !offer->auxiliary && offer->family == taa::Family::eUnreal4,
         "single-UAV feedback did not recover with the engine profile");
   Check(!run(12, false, true, true, true), "reallocated feedback reused its previous address");
+}
+
+void CheckProgramBindings() {
+  namespace taa = renodx::addons::dlss5::scene_feed::taa_dx12;
+  auto index = std::make_shared<db::program::Index>();
+  auto& program = index->Add(db::Api::DX12, false, db::program::Hash::FNV32, 0x87654321);
+  program.pass = "taa";
+  program.layout = 68;
+  const auto source = [&](Field field, uint32_t slot, DXGI_FORMAT format, const char* value = "srv") {
+    program.Get(field) = {.state = db::State::CONFIRMED, .slot = slot, .format = static_cast<uint32_t>(format),
+                          .method = "shader.srv", .value = value};
+  };
+  Recording resources;
+  auto color = resources.color;
+  auto depth = resources.depth;
+  auto motion = resources.vectors;
+  motion.format = DXGI_FORMAT_R16G16B16A16_SNORM;
+  source(Field::DEPTH, 1, depth.format);
+  source(Field::COLOR, 2, color.format);
+  source(Field::HISTORY, 3, resources.history.format);
+  source(Field::MOTION, 4, motion.format, "srv.xy.ndc+-.current");
+  program.Get(Field::PASS) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.output", .value = "rtv"};
+  program.Get(Field::JITTER) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.cbv", .value = "ndc-+",
+                                .words = {0, 168}, .count = 2};
+  program.Get(Field::DIMENSIONS) = {.state = db::State::CONFIRMED, .slot = 4, .method = "shader.root-cbv",
+                                    .value = "float2", .words = {4, 96, 80}, .count = 3};
+  program.Get(Field::RESET) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.cbv", .value = "counter",
+                               .words = {0, 20}, .count = 2};
+  program.Get(Field::CAMERA) = {.state = db::State::CONFIRMED, .slot = 0, .method = "shader.cbv", .value = "clip-to-prev",
+                                .words = {0, 192}, .count = 2};
+  db::program::Publish(index);
+  const auto tag = db::program::Identify(db::Api::DX12, false, nullptr, 0, 0, 0x87654321);
+  shader12::Targets targets{.program = db::program::Read(tag)};
+  Check(targets.Temporal(), "matching PS program missing");
+  targets.View(UINT32_MAX, 0, motion.format, false);
+  targets.View(1, 1, DXGI_FORMAT_R16G16_FLOAT, false);
+  targets.View(0, 0, color.format, true);
+  Check(targets.depth == UINT32_MAX && targets.output == UINT32_MAX && targets.motion == UINT32_MAX,
+        "space, view or output kind crossed");
+  // Real descriptors need not appear in register order. A depth copy
+  // need not have been a DSV and another image can have higher MV rank.
+  targets.View(4, 0, motion.format, false);
+  targets.View(2, 1, color.format, false);
+  targets.View(3, 2, color.format, false);
+  targets.View(1, 3, depth.format, false);
+  targets.View(0, 1, color.format, true, true);
+  targets.Constant(0, 4, 2);
+  taa::DisplayPath path;
+  path.Begin(1);
+  const auto run = [&](unsigned frame, bool pixel, const shader12::Targets& active) {
+    const auto prior = frame & 1;
+    auto history = resources.history;
+    history.resource = resources.Id(8 + prior);
+    auto next = resources.output;
+    next.resource = resources.Id(8 + (1 - prior));
+    const std::array reads{motion, color, history, depth, resources.dilated,
+                           Binding{resources.Id(10), color.width, color.height, color.format}};
+    const std::array writes{resources.accumulated, next};
+    taa::Batch batch;
+    for (uint32_t i : {0u, 1u, 3u, 4u, 5u}) batch.Write(taa::Identity(reads[i].resource));
+    auto offer = path.Observe(batch, 331, {reads, writes, 320, 180, 1, {8, 8, 1}, false, &active, pixel});
+    path.Submit(batch);
+    path.Finish(taa::Identity(next.resource));
+    return offer;
+  };
+  run(0, true, targets);
+  run(1, true, targets);
+  auto offer = run(2, true, targets);
+  Check(offer && !offer->replaceable && offer->depth.resource == depth.resource
+            && offer->color.resource == color.resource && offer->motion.resource == motion.resource
+            && offer->motion_encoding.CurrentJitter() && offer->output.resource == resources.Id(9),
+        "actual PS roles must beat more recent and higher-ranked textures without replacing the draw");
+  std::array<float, 64> values{};
+  values[20] = std::bit_cast<float>(5u);
+  values[21] = std::bit_cast<float>(11u);
+  values[24] = 1280;
+  values[25] = 720;
+  values[42] = .5f / 1280;
+  values[43] = -1.f / 720;
+  values[48] = values[53] = values[58] = values[63] = 1;
+  taa::Sampling sampling;
+  unsigned reads = 0;
+  const auto capture = [&](uint32_t counter) {
+    values[5] = std::bit_cast<float>(counter);
+    sampling.Observe(*offer, 4, [&](size_t i, std::span<float> block) {
+      ++reads;
+      Check(i == 2, "confirmed layout enumerated an unrelated CBV");
+      std::ranges::copy(values, block.begin());
+      return values.size();
+    }, false, &targets);
+  };
+  capture(6);
+  Check(reads == 1 && offer->phase && offer->jitter_x == -.25f && offer->jitter_y == -.5f
+            && offer->region.width == 1280 && offer->region.height == 720
+            && offer->region.x == 5 && offer->region.y == 11 && offer->clip_to_previous
+            && (*offer->clip_to_previous)[0] == 1 && offer->counter == 6 && !offer->reset,
+        "single upload must supply the actual origin, signed pixel phase and camera");
+  offer = run(3, true, targets);
+  Check(offer.has_value(), "lost PS feedback");
+  values[24] = 960;
+  values[42] = 0;
+  capture(8);
+  Check(reads == 2 && offer->reset && offer->jitter_x == 0 && offer->region.width == 960,
+        "discontinuous counter and dynamic viewport must be read on this draw");
+  const std::array bound{motion, color, resources.history, depth};
+  const std::array outputs{resources.accumulated, resources.output};
+  const Pass pass{.reads = bound, .writes = outputs, .targets = &targets, .pixel = true};
+  const auto bridge = taa::SourceInputs(pass, [&](uint32_t) { return std::span(values); });
+  Check(bridge && bridge->temporal && bridge->phase && bridge->numbers.frame_index == 8 && bridge->x == 5
+        && bridge->motion_encoding.CurrentJitter() && bridge->output.resource == resources.output.resource,
+        "Bridge shader roles and CPU phase");
+  const auto short_read = taa::SourceInputs(pass, [&](uint32_t) { return std::span(values).first(24); });
+  Check(short_read && !short_read->phase && short_read->depth.resource == depth.resource
+            && short_read->numbers.renderWidth == color.width && short_read->numbers.frame_index == 8,
+        "short constant buffer fabricated phase or dropped independent guides");
+  auto missing = targets;
+  missing.motion = UINT32_MAX;
+  const auto depth_only = taa::SourceInputs({.reads = bound, .writes = outputs, .targets = &missing, .pixel = true},
+      [](uint32_t) { return std::span<const float>{}; });
+  Check(depth_only && depth_only->depth.resource && !depth_only->motion.resource && !depth_only->phase,
+        "missing M and jitter cannot suppress a real D");
+  auto secondary = std::make_shared<db::program::Bindings>();
+  secondary->pass = "tsr-dilate";
+  secondary->Get(Field::DEPTH) = program.Get(Field::DEPTH);
+  secondary->Get(Field::MOTION) = program.Get(Field::MOTION);
+  shader12::Targets standalone{.program = secondary, .depth = 3, .motion = 0};
+  const Pass dilation{.reads = bound, .writes = {&resources.dilated, 1}, .targets = &standalone};
+  const auto directed = taa::SourceInputs(dilation, [](uint32_t) { return std::span<const float>{}; });
+  Check(directed && directed->guides_only && !directed->color.resource && directed->motion.resource == motion.resource
+            && directed->depth.resource == depth.resource && directed->output.resource == resources.dilated.resource,
+        "dilation may identify the guides before any temporal color or feedback");
+  taa::DisplayPath scene;
+  scene.Begin(4);
+  const auto draw = [&](bool linked) {
+    taa::Batch batch;
+    const auto result = scene.Observe(batch, 778, dilation);
+    Check(batch.sizes.empty(), "guide-only dispatch reported a TAA working resolution");
+    auto display = taa::Identity(resources.output.resource);
+    if (linked) batch.Transfer(display, taa::Identity(resources.dilated.resource));
+    else batch.Write(display);
+    scene.Submit(batch);
+    scene.Finish(display);
+    return result;
+  };
+  Check(!draw(false) && !draw(true), "unrelated display proved a depth candidate");
+  const auto observed = draw(true);
+  Check(observed && observed->guides_only && !observed->replaceable && !observed->color.resource
+            && observed->motion.resource == motion.resource && observed->depth.resource == depth.resource,
+        "an actual scene pass may supply D and M without TAA, jitter, history or SDK success");
+  fsr::Receipt submitted;
+  const auto combined = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  submitted.Apply({.kind = fsr::Operation::TRANSITION, .resource = depth.resource, .state = combined});
+  submitted.Apply({.kind = fsr::Operation::READ, .resource = depth.resource, .state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE});
+  submitted.Apply({.kind = fsr::Operation::MATCH, .match = std::make_shared<fsr::Match>(*bridge)});
+  auto* screen = resources.Id(11);
+  auto* post = resources.Id(10);
+  submitted.Apply({.kind = fsr::Operation::POST, .resource = post, .source = resources.output.resource});
+  submitted.Apply({.kind = fsr::Operation::COPY, .resource = screen, .source = post});
+  Check(submitted.Reaches(screen) && submitted.match.depth.state == combined, "PS postprocess or combined depth state lost");
+  submitted.Apply({.resource = screen});
+  Check(!submitted.Reaches(screen) && submitted.Reaches(post), "replacement retained a stale display branch");
+  submitted = {};
+  submitted.Apply({.kind = fsr::Operation::READ, .resource = motion.resource, .state = Recording::READ});
+  submitted.Apply({.kind = fsr::Operation::READ, .resource = depth.resource, .state = Recording::READ});
+  submitted.Apply({.kind = fsr::Operation::MATCH, .match = std::make_shared<fsr::Match>(*directed)});
+  submitted.Apply({.kind = fsr::Operation::BEGIN_POST});
+  submitted.Apply({.kind = fsr::Operation::READ, .resource = resources.dilated.resource,
+                   .source = resources.dilated.resource, .state = Recording::READ});
+  submitted.Apply({.kind = fsr::Operation::POST, .resource = resources.history.resource});
+  submitted.Apply({.kind = fsr::Operation::POST, .resource = post});
+  submitted.Apply({.kind = fsr::Operation::BEGIN_POST});
+  submitted.Apply({.kind = fsr::Operation::POST, .resource = screen});
+  Check(submitted.Reaches(post) && !submitted.Reaches(screen), "a TSR dependency escaped into a later pass");
+  submitted.Apply({.kind = fsr::Operation::READ, .resource = post, .source = post, .state = Recording::READ});
+  submitted.Apply({.kind = fsr::Operation::POST, .resource = screen});
+  auto final = *directed;
+  final.guides_only = false;
+  final.output.resource = screen;
+  final.motion = {};
+  submitted.Apply({.kind = fsr::Operation::MATCH, .match = std::make_shared<fsr::Match>(final)});
+  Check(submitted.Reaches(screen) && submitted.match.motion.resource == motion.resource,
+        "a linked later resolve did not keep the independently established M");
+  submitted.Apply({.kind = fsr::Operation::MATCH, .match = std::make_shared<fsr::Match>(*directed)});
+  Check(submitted.Reaches(screen), "a later auxiliary pass displaced an actual resolve");
+  db::program::Publish(nullptr);
+  Check(!db::program::Read(tag), "retired program retained");
 }
 
 // Adapted from MFG Unlocker JitterRows and TestGameJitter. Completion
@@ -670,6 +910,8 @@ void CheckSubmittedReceipt() {
 int main() try {
   CheckRecognition();
   CheckTemporalPath();
+  CheckProgramBindings();
+  renodx::addons::dlss5::scene_feed::taa_dx12::camera_test::CheckProgramCamera();
   CheckDeferredPhase();
   CheckDirectedConstants();
   CheckSubmittedReceipt();
