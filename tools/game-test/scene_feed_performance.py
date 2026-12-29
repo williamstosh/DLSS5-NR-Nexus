@@ -318,6 +318,13 @@ def measure(out, owner, target, meta, client, check, stop):
                             lambda response: response.get('reason') == 'runtime_busy')
         sample[side + '_dlss'] = dict(begin_qpc=marker_start, end_qpc=vfg.clock(), **preset_evidence(reply))
         check()
+        # The game's SR input may be linear HDR even when the final display
+        # is SDR. Keep the display transform separate from the SR instance.
+        marker_start = vfg.clock()
+        reply = client.sr_output_marker('hdr_status', deadline=min(stop, time.monotonic() + client.timeout))
+        sample[side + '_hdr'] = dict(begin_qpc=marker_start, end_qpc=vfg.clock(),
+                                    reason=reply.get('reason'), output=reply.get('hdr') if reply.get('ok') else None)
+        check()
         shot = review / f"{sample['name']}-{side}.png"
         begin = vfg.clock()
         stats = desktop.capture(owner, shot, activate=False)
@@ -411,6 +418,7 @@ def period(wire, timeline, owner, sample, board, cpu):
                   cpu_percent_one_logical=bridge_telemetry.aggregate(cpu, 'source', start, end, hz, cpu=True),
                   sdk_status='unavailable', display_status='unavailable')
     result['dlss'] = preset_window(sample)
+    result['hdr'] = {side: sample.get(side + '_hdr') for side in ('before', 'after')}
     result['power_status'] = ('whole_adapter_nvml' if (result['board'] or {}).get('power_w') else 'unavailable')
     if len(chains) != 1:
         return dict(result, reason='ambiguous_output_chain' if chains else 'no_matching_window')

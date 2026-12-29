@@ -294,7 +294,10 @@ class SceneFeedPerformanceTests(unittest.TestCase):
             client.scene_feed.side_effect = [busy, ready, busy, busy, busy, old, ready]
             client.status.return_value = dict(ok=True, state=state)
             marker = dict(ok=True, sr=dict(active=True, ngx_preset=13, ngx_preset_override=True))
-            client.sr_output_marker.side_effect = [dict(ok=False, reason='runtime_busy')] + [marker] * 4
+            hdr = dict(ok=True, reason='hdr_status', hdr=dict(state='active', output=1, accepted=5))
+            missing = dict(ok=False, reason='unavailable')
+            client.sr_output_marker.side_effect = [dict(ok=False, reason='runtime_busy'),
+                                                   marker, hdr, marker, hdr, marker, missing, marker, hdr]
 
             @contextmanager
             def trace(*args, **kwargs):
@@ -331,6 +334,8 @@ class SceneFeedPerformanceTests(unittest.TestCase):
                 self.assertLess(item['end'], item['after_evidence']['screenshot_begin'])
                 self.assertLess(item['before_dlss']['end_qpc'], item['start'])
                 self.assertLess(item['end'], item['after_dlss']['begin_qpc'])
+                self.assertLess(item['before_hdr']['end_qpc'], item['start'])
+                self.assertLess(item['end'], item['after_hdr']['begin_qpc'])
                 self.assertEqual(item['before_dlss']['preset_name'], 'M')
             first, second = meta['samples']
             self.assertEqual(first['before'], ready['scene_feed'])
@@ -341,7 +346,10 @@ class SceneFeedPerformanceTests(unittest.TestCase):
             self.assertFalse(first['after_evidence']['nr_stages_available'])
             self.assertEqual(second['before_evidence']['scene_reads'], 1)
             self.assertFalse(second['before_evidence']['nr_stages_available'])
-            self.assertEqual([call.args for call in client.sr_output_marker.call_args_list], [('status',)] * 5)
+            self.assertEqual(first['before_hdr']['output'], hdr['hdr'])
+            self.assertIsNone(second['before_hdr']['output'])
+            self.assertEqual([call.args for call in client.sr_output_marker.call_args_list],
+                             [('status',)] + [('status',), ('hdr_status',)] * 4)
             client.set.assert_not_called()
 
 

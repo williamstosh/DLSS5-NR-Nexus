@@ -742,6 +742,7 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 归约用 `.local/game-test/read-vfg-etl.exe` 和 DEV 的 [项目版 PresentMon](../presentmon/README.md#capture-and-replay) 离线读取同一 ETL。查看 `scene-feed-performance.json`，仅在同一 PID、HWND、唯一输出交换链及同窗时间范围内统计。独立 VFG 的 SDK 调用、DXGI 接纳与显示记录分别列出。缺事件标记为 `unavailable`。不要以应用或 SDK 的输出估计代替显示。
 
 - `domains.hardware`（H）对应内核事件关联到适配器、输出源、图层和扫描 ID 的 VSync 帧时间。`os_only`（O）使用系统、驱动或合成器端点。两组分别统计，局部样本的节奏只描述该组。混合样本的 `content_cadence` 只使用完整且递增的共同 OS 时间，见 `clock_check`。屏幕像素实际发光时间不在此测量内。
+- 同样在测量窗外查询一次 `hdr_status`，结果保存在 `before_hdr / after_hdr`，归约后查 `periods[].hdr`。以同一实例的实际状态、输出编码与接纳次数变动确认 HDR 转换，缺少回执保留空值。层资源和最终扫描另按同一帧的 ETL 记录核对。
 - 脚本在测量窗外只读 `sr_output_marker status`，把请求设置、创建提示和预设报告分别存入本局样本的 `before_dlss`、`after_dlss`。归约后查 `periods[].dlss.before` 和 `after`。`settings` 是当前设置，`sr.requested` 是该功能绑定的请求，`sr.game_mode`、`sr.create_quality` 和 `sr.create_preset` 分别记录游戏模式、创建时的质量模式与预设提示。预设 0 表示自动，11 为 K，13 为 M。
 - `sr.ngx_preset` 来自当前活动功能，`driver` 为 NVAPI 进程级反馈。分别核对 `ngx_override`、`driver_override` 与 `source`。驱动对模式或比例的覆盖单列，原始 `driver.reported_preset` 可能含选择器或与 RR 共用，不单独据此判定。两种报告不一致时保留双方值并标记 `conflict`。缺少有效报告或读取旧数据时标记 `unknown`。
 - `stable_scene_feature` 要求两端均为已生效的 Scene Feed、同一 API 和同一进程内的非零创建序号。此时两端 NGX 预设相同且没有报告冲突，才填写 `scene_ngx_preset`。两端读回不能确认每一帧的内部模型。比对两次性能时，另查 `dlss_presets`，并保留预设证据缺失或冲突的说明。
