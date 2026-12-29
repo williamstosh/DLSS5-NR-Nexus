@@ -11,7 +11,7 @@ using Microsoft::WRL::ComPtr;
 namespace producer = temporal_backend::frayxel;
 namespace sl_output = temporal_backend::standalone_xefg::streamline;
 
-using temporal_backend::NativeFace;
+inline IUnknown* NativeFace(IUnknown* object) noexcept { return temporal_backend::NativeFace(object); }
 
 inline bool SameDeviceFace(ID3D12Device* first, ID3D12Device* second) noexcept {
   return renodx::utils::directx::SameNativeObject(NativeFace(first), NativeFace(second));
