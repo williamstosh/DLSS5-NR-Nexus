@@ -295,6 +295,16 @@ class Xonotic(unittest.TestCase):
                 "NR-BRIDGE WGL delegated=1 flags=0 generation=2 presented=1 visible=1\n"
                 "NR-WGL-FSE/2 action=virtual-leave display=TEST requested=0x0 observed=3840x2160 hz=120 result=0\n")
         self.assertTrue(x.wgl_proxy_evidence(text, plan, 2, True)["delegated"])
+        auto = dict(plan, fullscreen_mode="auto")
+        self.assertTrue(x.wgl_proxy_evidence(text, auto, 2, True)["virtual_fullscreen"])
+        ini = x.source_ini("auto", wgl=dict(dll="nexus-wgl32.dll"))
+        self.assertIn("NRFullscreenMode=2", ini)
+        self.assertIn("LoadFromDllMain=nexus-wgl32.dll", ini)
+        windowed_auto = dict(auto, display_mode="windowed")
+        auto_window = "NR-WGL-FSE/2 policy=1 installed=1 component=proxy\nNR-WGL-SWAP/1 import=1"
+        self.assertFalse(x.wgl_proxy_evidence(auto_window, windowed_auto, 2, False)["virtual_fullscreen"])
+        with self.assertRaises(ValueError):
+            x.wgl_proxy_evidence(text, windowed_auto, 2, False)
         for bad in ("installed=1", "import=1", "virtual-leave", "visible=1", "delegated=0"):
             with self.assertRaises(ValueError):
                 x.wgl_proxy_evidence(text.replace(bad, ""), plan, 2, True)

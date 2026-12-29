@@ -29,7 +29,7 @@ DEMO = "demos/the-big-keybench.dem"
 SHORT_DEMO = "demos/nexus-keybench-short.dem"
 PROCESSOR = Path("NR-Nexus-Carrier/nexus-carrier.exe")
 ADDON = "renodx-dlss5.addon64"
-FULLSCREEN_MODES = {"follow": 0, "borderless": 1}
+FULLSCREEN_MODES = {"follow": 0, "borderless": 1, "auto": 2}
 EXECUTABLES = {"wgl": {32: "xonotic-x86-wgl.exe", 64: "xonotic-wgl.exe"},
                "sdl": {32: "xonotic-x86.exe", 64: "xonotic.exe"}}
 # DarkPlaces loads this local startup script before the stock archive's
@@ -641,7 +641,7 @@ def source_ini(fullscreen_mode, *, upgrade_d3d9=False, wgl=None, early_only=Fals
     if wgl:
         if not early_only:
             ini += f"[PROXY]\nEnableProxyLibrary=1\nProxyLibrary={wgl['dll']}\n"
-        if fullscreen_mode == "borderless":
+        if fullscreen_mode in ("borderless", "auto"):
             ini += f"[ADDON]\nLoadFromDllMain={wgl['dll']}\n"
     return ini
 
@@ -1194,14 +1194,17 @@ def wgl_proxy_evidence(text, plan, generation, covered):
     if Path(plan["source"]["path"]).name.lower() not in EXECUTABLES[backend].values():
         return None
     forced = plan["fullscreen_mode"] == "borderless"
-    entry = re.search(rf"NR-WGL-FSE/2 policy={int(forced)} installed=([01]) component=proxy", text)
+    automatic = plan["fullscreen_mode"] == "auto"
+    policy = forced or automatic
+    virtual = policy and plan["display_mode"] == "fullscreen"
+    requires_copy = forced or virtual
+    entry = re.search(rf"NR-WGL-FSE/2 policy={int(policy)} installed=([01]) component=proxy", text)
     # Xonotic WGL uses ChoosePixelFormat. SDL may use a temporary HDC and
     # wglChoosePixelFormatARB. An unbound format choice is not the game PFD.
     pixel = re.search(r"NR-WGL-PFD/1 GDI native=(\d+) selected=([1-9]\d*)", text) if backend == "wgl" else None
     swap = "NR-WGL-SWAP/1 import=1" in text
-    if not entry or not swap or (backend == "wgl" and forced and not pixel):
+    if not entry or not swap or (backend == "wgl" and requires_copy and not pixel):
         raise ValueError("Missing WGL proxy, GDI pixel format or swap import evidence")
-    virtual = forced and plan["display_mode"] == "fullscreen"
     switches = re.findall(r"NR-WGL-FSE/2 action=virtual-(enter|leave) display=(\S+) requested=(\d+x\d+) "
                           r"observed=(\d+x\d+) hz=\d+ result=0\b", text)
     if virtual:
@@ -1209,13 +1212,13 @@ def wgl_proxy_evidence(text, plan, generation, covered):
         if (entry[1] != "1" or len(switches) < 2 or switches[0][0] != "enter" or switches[0][2] != size
                 or switches[-1][0] != "leave" or switches[0][1] != switches[-1][1]):
             raise ValueError("Missing matching virtual fullscreen entry or release")
-    elif backend == "sdl" and switches:
-        raise ValueError("Unexpected SDL virtual display switch without a forced fullscreen request")
+    elif (automatic or backend == "sdl") and switches:
+        raise ValueError("Unexpected virtual display switch without an exclusive request")
     swaps = re.findall(r"NR-BRIDGE WGL delegated=([01]) [^\r\n]*?"
                        rf"generation={generation} presented=(\d+) visible=([01])\b", text)
     initial = bool(swaps and swaps[0][0] == "0")
     delegated = any(active == visible == "1" and int(count) > 0 for active, count, visible in swaps)
-    if covered and forced and (not initial or not delegated):
+    if covered and requires_copy and (not initial or not delegated):
         raise ValueError("Missing initial source swap or visible Carrier handoff")
     return dict(component=plan["wgl_component"]["dll"], generation=generation, cds_installed=entry[1] == "1",
                 virtual_fullscreen=virtual,
