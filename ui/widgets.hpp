@@ -1326,7 +1326,7 @@ inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const cha
     ImGui::SetCursorPos(ImVec2(detail_x, columns ? text_y + (content - detail_height) * .5f
                                                 : text_y + label_height + gap * .30f));
     if (feature.single_line) {
-      ImGui::TextUnformatted(Ellipsize(detail, detail_width).c_str());
+      ImGui::TextUnformatted(Ellipsize(detail.c_str(), detail_width).c_str());
       const auto& full = feature.detail_tooltip.empty() ? detail : feature.detail_tooltip;
       ItemTooltip("%s%s%s", requested.c_str(), requested.empty() ? "" : "\n", full.c_str());
     } else {
