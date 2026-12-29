@@ -266,7 +266,7 @@ Follow the [installation instructions for your version](#en-install). Open **Qua
 | Game or [mod](COMMUNITY_UPSCALERS.md#english) offers DLSS, FSR or XeSS | Keep the game's upscaler selected. Nexus can reuse DLSS or replace a compatible FSR/XeSS call. | Check the successful call and the game input → output. When Nexus detects active in-game upscaling, it skips a second temporal pass at Present. |
 | Embedded FSR 2 on DX12, experimental | Enable FSR 2 in the game and keep [Scene Feed](#en-scene-feed) on. Set the rendering resolution with the game’s quality option. | Nexus can use the game’s motion and depth even without a separate FSR 2 DLL. With unified SR on, a successful DLSS evaluation replaces the final FSR 2 image before post-processing. Otherwise the game keeps its FSR 2 output. |
 | Verified DX11 TAA pass, experimental | Keep [Scene Feed](#en-scene-feed) on. In the development build of Nexus, try a manual 67% render ratio in *Stray* with the game set to 100%. After loading, check **Actual render ratio**. You can also set the scale in the game. | Equal scene and output sizes give in-engine DLAA. A lower scene resolution can give in-engine SR. If the pass or its inputs cannot be verified, the game keeps its own TAA. |
-| Finished image only | Use matching input and output sizes for DLAA on a supported path. On [Bridge](#en-bridge-preview), turn off VSR. To upscale, set both game dimensions below the output. | Present uses the actual sizes and processes the image including the HUD. It cannot lower the game’s internal rendering resolution. |
+| Finished image only | Use matching input and output sizes for DLAA on a supported path. On [Bridge](#en-bridge-preview), turn off VSR. To upscale, set both game dimensions below the output. | Present uses the actual sizes. When no separate scene image is available, it also processes the HUD. This step cannot lower the game's internal rendering resolution. |
 
 ```mermaid
 flowchart TD
@@ -274,7 +274,7 @@ flowchart TD
   A -->|No| C{"Did Scene Feed deliver in-game DLAA or SR?"}
   C -->|Yes| D["Keep the result before post-processing"]
   C -->|No| E{"Do the settings and sizes allow processing at Present?"}
-  E -->|Yes| F["Present DLAA or Bridge SR"]
+  E -->|Yes| F["Present DLAA or SR at the available output size"]
   E -->|No| G["Keep the game output"]
 ```
 **If the game keeps its own TAA**, Present DLAA or SR can still run. Turning off Scene Feed stops pass detection and replacement. Direct game and mod upscaler calls still work. Bridge uses the actual input and output sizes. If you prefer the game's built-in anti-aliasing alone, turn off Unified DLSS SR.
@@ -288,7 +288,7 @@ flowchart TD
 - **Render ratio at last call** is read-only. Both sizes came from the last successful DLSS SR call. Nexus has yet to confirm that the output belongs to this window.
 - **Manual override** shows a saved request. Check **Actual render ratio** for the measured value. **Waiting for first valid frame** means the size is still unknown. **Waiting for motion and depth** means the required inputs are not ready. If the sizes do not match, experimental TAA replacement can leave the game’s TAA in place.
 
-**Experimental engine control.** Some games first run at their original size while Nexus checks the in-game path. Look at the dimensions during gameplay. On supported native DX11 routes, an explicit lower render ratio may require restarting the game to attach its independent output. A 100% DLAA cold start does not require that output. If the lower-resolution scene never reaches SR, Nexus requests the original size again. Turning off Scene Feed also releases this control. The current development build of *The Forest* has a known menu-pointer offset at a lower ratio; use 100% until that input mapping is fixed.
+**Experimental engine control.** Some games first run at their original size while Nexus checks the in-game path. Look at the dimensions during gameplay. On supported native DX11 routes, an explicit lower render ratio may require restarting the game to attach its independent output. A 100% DLAA cold start does not require that output. If the lower-resolution scene never reaches SR, Nexus requests the original size again. Turning off Scene Feed also releases this control. In the 4K test of *The Forest*, menu clicks followed the visible cursor at 2560 × 1440 internal resolution and the game kept its original display settings on exit.
 
 **Read the model feedback**
 
@@ -387,7 +387,7 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 <a id="en-scene-feed"></a>
 #### Use game motion and depth with Nexus Scene Feed
 
-**In development after v2.3.0.** Open **General → Scene data**. **Scene Feed** starts on. It looks for usable game resources and can reconstruct motion or [replace compatible TAA or embedded FSR 2 passes](#en-unified-sr). Turning it off stops discovery, including [Bridge game depth](#en-bridge-preview), discards learned inputs and returns those passes to the game. Direct game and mod inputs, color transfer and supported estimation remain available.
+**In development after v2.3.0.** Open **General → Scene data**. **Scene Feed** starts on. It looks for usable game resources and can reconstruct motion or [replace compatible TAA or embedded FSR 2 passes](#en-unified-sr). Turning it off stops discovery, including [Bridge game depth](#en-bridge-preview), stops reconstruction, releases the active scene data and returns those passes to the game. Direct game and mod inputs, color transfer and supported estimation remain available.
 
 | Step | What Nexus uses |
 | --- | --- |
@@ -396,6 +396,12 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 | 3. Check the result | Open the [runtime monitor](#en-capture) in gameplay and look at **Scene data** for the source and validity of each input. Use your assigned key, including **F11** on older bindings. If estimated motion is still unavailable, Nexus keeps a supported fallback or skips that operation. |
 
 NR, SR and FG can use different sources in the same frame. Moving an NR pass leaves source selection automatic. When DX11 provides motion for only part of a scene, Nexus can keep those pixels, including stationary ones, and fill gaps using available scene data.
+
+**Starting the game again.** Scene Feed can remember how to read motion in this game. It checks that hint against new frames. If the layout changes, it learns again. You can keep playing while it checks.
+
+**Keeping the HUD separate.** Nexus gives priority to a matching HUD-free image supplied by the game or a mod. Where the game draws the interface separately, Scene Feed can also capture the scene before the interface is added. With Bridge, this happens in the game. Carrier uses that snapshot. The game can still draw the complete frame when no separate image is available.
+
+**HDR and frame generation.** Leave the game's native HDR enabled. If the selected frame generator needs HDR10, Nexus can convert scRGB to HDR10 for that step and apply the same conversion to the HUD-free image. Compatible formats pass through directly. This works with **SDR to HDR** off.
 
 Two optional controls under **Scene data** start off. Try one at a time in the same scene. Turning off **Scene Feed** suspends both and keeps your choices.
 
@@ -414,7 +420,7 @@ Two optional controls under **Scene data** start off. Try one at a time in the s
 | *Just Cause 2* · 32-bit DX10.1 Bridge | With SR off, NR and XeSS-FG used depth throughout the sample. Motion came from NVIDIA Optical Flow or camera reconstruction. The benchmark did not exit normally. |
 | *Tomb Raider* (2013) · 32-bit DX11 Bridge | In the 4K benchmark, **Scene Feed** supplied game depth and motion reconstructed from the camera to NR and XeSS-FG with SR on or off. At 1:1, DLAA used the same inputs. The earlier depth capture also worked with NVIDIA Optical Flow. |
 | *Xonotic* · 32-bit OpenGL Bridge | The earlier OpenGL capture supplied depth to NR and XeSS-FG with SR off. The unified switch is pending game verification. |
-| *Stray* · DX11 | With Luma's FSR integration, NR used game motion and depth. In the 4K TAA replacement test, in-game DLAA, NR and XeSS-FG all used reconstructed motion and depth found by Scene Feed, both with the camera still and while turning. |
+| *Stray* · DX11 | With Luma's FSR integration, NR used game motion and depth. In the 4K TAA replacement test, in-game DLAA, NR and XeSS-FG all used reconstructed motion and depth found by Scene Feed, both with the camera still and while turning. With the game's HDR on and **Detect stationary UI** enabled, XeSS-FG also received a separate HUD-free HDR10 image. |
 
 These checks cover the listed inputs and paths. Check image quality in motion for your own settings.
 
@@ -1494,7 +1500,7 @@ v2.3.0 现代布局有**画质、叠层、补帧、诊断、高级**五个页签
 | 游戏或[模组](COMMUNITY_UPSCALERS.md#简体中文)提供 DLSS、FSR 或 XeSS | 保留游戏内超分选项。Nexus 可复用 DLSS 或替换兼容的 FSR／XeSS 调用。 | 核对成功调用及游戏输入 → 输出。确认游戏内超分已生效时，Nexus 不再于呈现阶段追加时域处理。 |
 | DX12 内嵌 FSR 2，实验性 | 在游戏中开启 FSR 2，保持[场景感知](#zh-scene-feed)开启。用游戏内的画质档位调节渲染分辨率。 | 即使游戏没有单独的 FSR 2 DLL，Nexus 也可以取得游戏运动与深度。开启统一超分后，DLSS 评估成功才会在游戏后处理前替换 FSR 2 的最终输出，否则保留游戏原有输出。 |
 | 已验证的 DX11 TAA 阶段，实验性 | 保持[场景感知](#zh-scene-feed)开启。开发版可将《迷失》（Stray）的游戏渲染比例保持在 100%，在 Nexus 手动指定 67%，进档后查看**实际渲染比例**。也可直接在游戏中调整比例。 | 场景和输出等尺寸时为引擎内 DLAA。场景较小时可做游戏内超分。渲染阶段或输入无法确认时，保留游戏原有 TAA。 |
-| 只有最终画面 | 支持的路径在输入与输出尺寸相同时可用 DLAA。[Bridge](#zh-bridge-preview) 需关闭 VSR。要放大画面，游戏的宽和高都要小于输出。 | 呈现阶段按实际尺寸处理含 HUD 的画面，无法降低游戏的内部渲染分辨率。 |
+| 只有最终画面 | 支持的路径在输入与输出尺寸相同时可用 DLAA。[Bridge](#zh-bridge-preview) 需关闭 VSR。要放大画面，游戏的宽和高都要小于输出。 | 呈现阶段按实际尺寸处理画面。无法分离界面时，HUD 也会一起处理。此步骤无法降低游戏的内部渲染分辨率。 |
 
 ```mermaid
 flowchart TD
@@ -1502,7 +1508,7 @@ flowchart TD
   A -->|否| C{"场景感知已成功接管并输出游戏内 DLAA 或超分结果？"}
   C -->|是| D["保留游戏后处理前的结果"]
   C -->|否| E{"设置和实际尺寸允许在呈现阶段处理？"}
-  E -->|是| F["呈现阶段执行 DLAA 或 Bridge 超分"]
+  E -->|是| F["根据可用输出尺寸在呈现阶段执行 DLAA 或超分"]
   E -->|否| G["保留游戏原有画面"]
 ```
 **游戏保留原有 TAA 时**，呈现阶段仍可执行 DLAA 或超分。关闭场景感知会停止阶段识别与接管，游戏和模组直接调用的超分仍可工作。Bridge 按实际输入和输出尺寸处理。如只想使用游戏自带的抗锯齿，请关闭统一 DLSS 超分。
@@ -1516,7 +1522,7 @@ flowchart TD
 - **上次调用渲染比例**只供查看。输入和输出尺寸来自上次成功的 DLSS 超分调用，尚未确认该次输出对应当前窗口。
 - **手动指定**显示已保存的请求，实测比例请看**实际渲染比例**。**等待首个有效帧**表示尺寸尚未确认，**等待运动与深度**表示所需输入尚未就绪。尺寸不匹配时，游戏可能继续使用自己的 TAA。
 
-**实验性引擎控制。** 有些游戏会先按原尺寸运行，等 Nexus 确认游戏内接入路径。请在关卡中查看实际尺寸。支持的原生 DX11 路径显式选择较低渲染比例时，可能需要重启游戏才能接入独立输出；100% DLAA 冷启动不需要该输出。低分辨率场景一直未能交给超分时，Nexus 会重新请求原尺寸。关闭场景感知也会交还尺寸控制权。当前开发版《森林》在较低比例下存在菜单光标偏移，坐标接线修复前请使用 100%。
+**实验性引擎控制。** 有些游戏会先按原尺寸运行，等 Nexus 确认游戏内接入路径。请在关卡中查看实际尺寸。支持的原生 DX11 路径显式选择较低渲染比例时，可能需要重启游戏才能接入独立输出；100% DLAA 冷启动不需要该输出。低分辨率场景一直未能交给超分时，Nexus 会重新请求原尺寸。关闭场景感知也会交还尺寸控制权。《森林》在 4K 输出、2560 × 1440 内部渲染的实测中，菜单点击位置与屏幕光标一致，退出后保留原显示设置。
 
 **核对模型反馈**
 
@@ -1615,7 +1621,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 <a id="zh-scene-feed"></a>
 #### 使用场景感知获取游戏运动与深度
 
-**开发中，尚未随 v2.3.0 发布。** 打开**通用 → 场景数据**。**场景感知（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管兼容的 TAA 或内嵌 FSR 2](#zh-unified-sr)。关闭后停止发现和重建，包括 [Bridge 游戏深度](#zh-bridge-preview)采集，清除学习结果，将对应的处理交回游戏。游戏和模组直接提供的输入、颜色传输及受支持的估算仍可用。
+**开发中，尚未随 v2.3.0 发布。** 打开**通用 → 场景数据**。**场景感知（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管兼容的 TAA 或内嵌 FSR 2](#zh-unified-sr)。关闭后停止发现和重建，包括 [Bridge 游戏深度](#zh-bridge-preview)采集，释放当前的场景数据，将对应的处理交回游戏。游戏和模组直接提供的输入、颜色传输及受支持的估算仍可用。
 
 | 步骤 | Nexus 如何处理 |
 | --- | --- |
@@ -1624,6 +1630,12 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 3. 检查实际结果 | 进入游玩场景，按[运行监视器快捷键](#zh-capture)查看**场景数据**中各项来源及有效性。沿用旧绑定时可按 **F11**。估算运动尚未就绪时，Nexus 会沿用可用的回退路径或跳过该项处理。 |
 
 同一帧中，NR、超分和补帧使用的数据来源可以不同。改变 NR 的介入点后仍会自动选源。DX11 游戏只提供局部运动时，Nexus 可保留这些像素的运动信息，包括真实静止的像素，再根据可用的场景数据补全空缺。
+
+**再次启动游戏。** 场景感知可记住这款游戏的运动编码，再用当前画面复验。布局变化后会重新学习，期间可以正常游玩。
+
+**分开处理游戏画面和界面。** Nexus 优先使用游戏或模组直接提供的匹配无 HUD 画面。游戏单独绘制界面时，场景感知也可取得叠加前的场景。使用 Bridge 时由游戏端采集，Carrier 直接使用对应画面。无法分离时，游戏仍可正常绘制完整画面。
+
+**原生 HDR 与补帧。** 保持游戏原生 HDR 开启即可。如果所选补帧算法需要 HDR10，Nexus 可在交付时将 scRGB 转成 HDR10，对无 HUD 画面应用相同转换。兼容的格式直接使用，无需开启 **SDR 转 HDR**。
 
 **场景数据**下的两项可选功能默认关闭。建议在同一场景中每次只开启一项做对照。关闭**场景感知**会暂停两项功能，并保留你的选择。
 
@@ -1642,7 +1654,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 《正当防卫 2》· 32 位 DX10.1 Bridge | 关闭超分后，采样期间 NR 和 XeSS-FG 全程使用游戏深度，运动来自 NVIDIA 光流或相机重建。基准测试未能正常退出。 |
 | 《古墓丽影》（2013）· 32 位 DX11 Bridge | 4K 基准中，无论超分是否开启，NR 和 XeSS-FG 都能使用**场景感知**取得的游戏深度和根据相机重建的运动。1:1 DLAA 也使用了这组输入。原有深度采集也可与 NVIDIA 光流配合。 |
 | Xonotic · 32 位 OpenGL Bridge | 早期 OpenGL 采集路径在关闭超分后仍能为 NR 和 XeSS-FG 提供深度。统一开关待实机复验。 |
-| 《迷失》· DX11 | 使用 Luma 的 FSR 入口时，NR 使用了游戏运动与深度。4K 接管 TAA 测试中，镜头静止和转动时，引擎内 DLAA、NR 和 XeSS-FG 都使用了重建运动和场景感知发现的游戏深度。 |
+| 《迷失》· DX11 | 使用 Luma 的 FSR 入口时，NR 使用了游戏运动与深度。4K 接管 TAA 测试中，镜头静止和转动时，引擎内 DLAA、NR 和 XeSS-FG 都使用了重建运动和场景感知发现的游戏深度。开启游戏原生 HDR 和**检测静止界面元素**后，XeSS-FG 也收到了独立的 HDR10 无 HUD 画面。 |
 
 上述实测覆盖表中的输入和路径。建议用自己的设置转动视角，检查实际画质。
 
