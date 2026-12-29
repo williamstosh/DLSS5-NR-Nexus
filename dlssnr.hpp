@@ -32345,7 +32345,7 @@ inline ShortcutPresentation DisplayShortcut(ui::controller::ShortcutAction actio
   const bool key_valid = key != 0 && !HotkeyBindingConflict(key, index);
   const bool pad_valid = ui::controller::ShortcutOwns(bindings, index);
   if (pad_valid && (ui::controller::recent_gamepad.load(std::memory_order_relaxed) || !key_valid)) {
-    return {.chord = buttons, .style = ui::controller::icon_style.load()};
+    return {.chord = buttons, .style = ui::controller::EffectiveIconStyle()};
   }
   return {.key = key_valid ? VirtualKeyName(key) : std::string{}};
 }
@@ -44305,7 +44305,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     pad::SettingScope focus_scope(setting.key);
     const bool capturing = recorder.binding_capture && recorder.capture_action == action;
     const auto binding = static_cast<uint32_t>(setting.Get());
-    const auto style = pad::icon_style.load();
+    const auto style = pad::EffectiveIconStyle();
     ui::RowLabel(kControllerShortcutLabels[action]);
     const auto name = capturing ? (recorder.captured ? pad::ChordName(recorder.captured, style)
         : std::string(ui::Tr("Unbound"))) : (binding ? pad::ChordName(binding, style) : std::string(ui::Tr("Unbound")));
@@ -45687,14 +45687,49 @@ inline void CycleMonitorMode() {
 }
 
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
+inline void LoadControllerDevicePreference() {
+  namespace dev=ui::controller::devices;
+  if(dev::active.instance.empty())return;
+  dev::Preference preference{};
+  const std::string key=dev::active.instance;
+  configuration::Get(nullptr,"RenoDX.DLSS5.ControllerDevices",(key+"_Style").c_str(),preference.style);
+  uint32_t swap=0;
+  configuration::Get(nullptr,"RenoDX.DLSS5.ControllerDevices",(key+"_Swap").c_str(),swap);
+  preference.swap=swap<=2?static_cast<int>(swap)-1:-1;
+  dev::ApplyPreference(preference);
+}
+inline void SaveControllerDevicePreference(ui::controller::devices::Preference preference) {
+  namespace dev=ui::controller::devices;
+  dev::StoreSessionPreference(preference);
+  if(dev::active.instance.empty())return;
+  const auto& key=dev::active.instance;
+  configuration::Set(nullptr,"RenoDX.DLSS5.ControllerDevices",(key+"_Style").c_str(),preference.style);
+  configuration::Set(nullptr,"RenoDX.DLSS5.ControllerDevices",(key+"_Swap").c_str(),static_cast<uint32_t>(preference.swap+1));
+}
 inline void DrawSectionControllerSettings(const ui::PanelText& text) {
   namespace pad = ui::controller;
-  static constexpr const char* styles[] = {"Auto", "Xbox", "PlayStation", "Switch", "Joy-Con"};
+  static constexpr const char* styles[] = {"Auto", "Xbox", "PlayStation", "Switch Pro", "Joy-Con"};
   ChoiceSetting(text, kSetControllerIcons, "Controller button style", styles,
       "Choose the button symbols that match your controller.");
   ToggleSetting(text, kSetControllerSwapConfirmBack, "Swap confirm / back buttons",
       "Swap the two physical face buttons in the Nexus menu only. Game inputs and assigned shortcuts keep their original buttons.");
-  const auto style = pad::icon_style.load();
+  if(pad::devices::active.slot<XUSER_MAX_COUNT){
+    const auto& active=pad::devices::active;
+    ImGui::TextWrapped("%s: %s · %u",ui::Tr("Detected controller"),ui::Tr(pad::devices::ModelName(active.model)),active.slot+1);
+    pad::devices::Preference preference{pad::devices::device_style.load(),pad::devices::device_swap.load()};
+    ui::RowLabel("Layout for this controller");
+    if(const int choice=ui::Segmented("##device_icon_style",styles,static_cast<int>(std::size(styles)),
+        static_cast<int>(preference.style),nullptr);choice>=0&&choice!=static_cast<int>(preference.style)){
+      preference.style=static_cast<uint32_t>(choice);SaveControllerDevicePreference(preference);
+    }
+    constexpr const char* swaps[]{"Use global","Normal","Reversed"};
+    ui::RowLabel("Confirm / back for this controller");
+    if(const int choice=ui::Segmented("##device_swap",swaps,3,preference.swap+1,nullptr);choice>=0&&choice!=preference.swap+1){
+      preference.swap=choice-1;SaveControllerDevicePreference(preference);
+    }
+    if(active.instance.empty())ImGui::TextWrapped("%s",ui::Tr("This controller's individual identity is unavailable. Its local preference lasts until disconnection."));
+  }
+  const auto style = pad::EffectiveIconStyle();
 
   const float font = ImGui::GetFontSize();
   const float width = (std::min)(ImGui::GetContentRegionAvail().x, font * 21.f);
@@ -45744,7 +45779,7 @@ inline void DrawSectionControllerSettings(const ui::PanelText& text) {
   ui::SameLineIfFits(ImGui::GetFontSize()*6.f);
   ui::DrawShortcutGlyph({pad::BackButton(),style});
   ImGui::SameLine(); ImGui::TextUnformatted(ui::Tr("Back"));
-  ImGui::TextWrapped("%s", ui::Tr(pad::swap_confirm_back.load()
+  ImGui::TextWrapped("%s", ui::Tr(pad::EffectiveSwapConfirmBack()
       ? "Right face button: confirm. Bottom face button: back. Only while Nexus has control."
       : "Bottom face button: confirm. Right face button: back. Only while Nexus has control."));
   if (pad::state.input.last.connected) {
@@ -46300,12 +46335,11 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
   DrawMenuBrand(menu_host.drawn == MenuHostState::Surface::FLOATING && floating_menu_open.load());
   ImGui::Separator();
   if (ui::controller::gamepad_mode) {
-    const auto left = ui::controller::ButtonName(XINPUT_GAMEPAD_LEFT_SHOULDER, ui::controller::icon_style.load());
-    const auto right = ui::controller::ButtonName(XINPUT_GAMEPAD_RIGHT_SHOULDER, ui::controller::icon_style.load());
-    ImGui::TextDisabled("[%.*s]", static_cast<int>(left.size()), left.data());
-    const float width = ImGui::CalcTextSize(right.data()).x + ImGui::CalcTextSize("[]").x;
-    ImGui::SameLine(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - width);
-    ImGui::TextDisabled("[%.*s]", static_cast<int>(right.size()), right.data());
+    const auto style=ui::controller::EffectiveIconStyle();
+    ui::DrawShortcutGlyph({XINPUT_GAMEPAD_LEFT_SHOULDER,style});
+    const float width=ui::controller::ButtonGlyphWidth(XINPUT_GAMEPAD_RIGHT_SHOULDER,ImGui::GetFontSize()*1.05f);
+    ImGui::SameLine(ImGui::GetCursorPosX()+ImGui::GetContentRegionAvail().x-width);
+    ui::DrawShortcutGlyph({XINPUT_GAMEPAD_RIGHT_SHOULDER,style});
   }
   ImGui::SetNextItemWidth(-1.f);
   using PanelPage = ui::menu_navigation::Page;
@@ -46401,7 +46435,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
         const auto pad_binding = ui::controller::menu_chord.load();
         const auto key = (key_binding != 0 && !HotkeyBindingConflict(key_binding, 7)
                               ? VirtualKeyName(key_binding) : std::string{});
-        const ui::controller::ChordGlyph chord{pad_binding,ui::controller::icon_style.load()};
+        const ui::controller::ChordGlyph chord{pad_binding,ui::controller::EffectiveIconStyle()};
         ui::StyleScope guidance;
         guidance.FontSize(ui::SmallFontSize()).Color(ImGuiCol_Text, ui::CurrentTheme().text_secondary);
         char message[512]{};
@@ -46992,7 +47026,7 @@ inline void ApplyControllerSample(reshade::api::effect_runtime* runtime, const u
     const FgRenderScope render_scope;
     switch (action) {
       case pad::ShortcutAction::NR:
-        ToggleNrFromHotkey(pad::ChordName(edges.chord_buttons, pad::icon_style.load()), MenuOpen()); break;
+        ToggleNrFromHotkey(pad::ChordName(edges.chord_buttons, pad::EffectiveIconStyle()), MenuOpen()); break;
       case pad::ShortcutAction::SCREENSHOT: screenshot::RequestCapture(); break;
       case pad::ShortcutAction::OFFICIAL:
       case pad::ShortcutAction::CUSTOM: {
@@ -47124,6 +47158,12 @@ inline void OnControllerOverlay(reshade::api::effect_runtime* runtime) {
   pad::state.next_poll = now + (focused ? 0 : 16);
   const auto selected=foreground?pad::xinput::ReadActive(addon_module,reshade::internal::get_reshade_module_handle(),now)
       :pad::xinput::ActiveSelection{};
+  if(foreground) {
+    std::array<bool,XUSER_MAX_COUNT> connected{};
+    for(size_t slot=0;slot<connected.size();++slot)connected[slot]=pad::xinput::active_devices.samples[slot].connected;
+    if(pad::devices::Refresh(pad::xinput::reader_has_extended_caps?pad::xinput::reader_module:nullptr,connected,
+        selected.sample.connected?selected.sample.index:XUSER_INDEX_ANY,selected.topology_changed))LoadControllerDevicePreference();
+  }
   if(selected.switched_existing && pad::state.input.last.connected
       && pad::state.input.last.index!=selected.sample.index) {
     // The other slot was already measured, so its first deliberate press is
@@ -47781,6 +47821,7 @@ inline void LoadConfiguration() {
   bool swap_confirm_back = false;
   configuration::Get(nullptr, kConfigSection, kSetControllerSwapConfirmBack.key, swap_confirm_back);
   ui::controller::swap_confirm_back = swap_confirm_back;
+  LoadControllerDevicePreference();
   bool saved_animations = true;
   configuration::Get(nullptr, kConfigSection, kSetUiAnimations.key, saved_animations);
   ui_animations.store(saved_animations, std::memory_order_relaxed);

@@ -27,6 +27,7 @@
 
 #include "controller_focus.hpp"
 #include "controller_buttons.hpp"
+#include "controller_devices.hpp"
 #include "../detour_guard.hpp"
 
 namespace renodx::addons::dlss5::ui::controller {
@@ -46,14 +47,24 @@ inline bool IsShortcutSetting(const std::atomic_uint32_t* setting) {
 }
 inline std::atomic_uint32_t icon_style{0};
 inline std::atomic_bool swap_confirm_back{false};
+inline uint32_t EffectiveIconStyle() {
+  const auto global=icon_style.load(std::memory_order_relaxed);
+  if(global) return global;
+  const auto selected=devices::device_style.load(std::memory_order_relaxed);
+  return selected?selected:devices::detected_style.load(std::memory_order_relaxed);
+}
+inline bool EffectiveSwapConfirmBack() {
+  const auto selected=devices::device_swap.load(std::memory_order_relaxed);
+  return selected<0?swap_confirm_back.load(std::memory_order_relaxed):selected!=0;
+}
 inline uint32_t ConfirmButton() {
-  return swap_confirm_back.load(std::memory_order_relaxed) ? XINPUT_GAMEPAD_B : XINPUT_GAMEPAD_A;
+  return EffectiveSwapConfirmBack() ? XINPUT_GAMEPAD_B : XINPUT_GAMEPAD_A;
 }
 inline uint32_t BackButton() {
-  return swap_confirm_back.load(std::memory_order_relaxed) ? XINPUT_GAMEPAD_A : XINPUT_GAMEPAD_B;
+  return EffectiveSwapConfirmBack() ? XINPUT_GAMEPAD_A : XINPUT_GAMEPAD_B;
 }
 inline uint32_t MapNavigationButtons(uint32_t physical) {
-  if (!swap_confirm_back.load(std::memory_order_relaxed)) return physical;
+  if (!EffectiveSwapConfirmBack()) return physical;
   return (physical & ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B))
       | ((physical & XINPUT_GAMEPAD_A) ? XINPUT_GAMEPAD_B : 0u)
       | ((physical & XINPUT_GAMEPAD_B) ? XINPUT_GAMEPAD_A : 0u);
@@ -205,6 +216,7 @@ inline void SuppressButtons(XINPUT_GAMEPAD* pad, uint32_t buttons) {
 }
 inline std::array<std::atomic_uint32_t, XUSER_MAX_COUNT> capture_epochs{};
 inline HMODULE reader_module = nullptr;
+inline bool reader_has_extended_caps=false;
 inline bool attempted_reader = false;
 inline StateFn read_state = nullptr;
 inline HMODULE addon_module = nullptr, host_module = nullptr;
@@ -338,6 +350,7 @@ inline void PrepareReader(HMODULE addon, HMODULE host) {
   if (!attempted_reader) {
     attempted_reader = true;
     reader_module = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    reader_has_extended_caps=reader_module!=nullptr;
     if (!reader_module) reader_module = LoadLibraryExW(L"xinput9_1_0.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (reader_module) read_state = reinterpret_cast<StateFn>(GetProcAddress(reader_module, "XInputGetState"));
   }
@@ -446,6 +459,7 @@ void Shutdown(bool terminating, OnRemoval on_removal) {
   native_nav_block_buttons = 0;
   held_handoff = 0;
   SetCapturedSlot(-1);
+  devices::provider.Shutdown(terminating);
   if (terminating) return;
   for (size_t index = 0; index < targets.size(); ++index) {
     auto& target = targets[index];
@@ -456,6 +470,7 @@ void Shutdown(bool terminating, OnRemoval on_removal) {
   for (auto& epoch : capture_epochs) epoch.store(0u, std::memory_order_relaxed);
   if (reader_module) FreeLibrary(reader_module);
   reader_module = nullptr;
+  reader_has_extended_caps=false;
   attempted_reader = false;
   read_state = nullptr;
   active_devices = {};

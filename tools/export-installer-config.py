@@ -260,7 +260,7 @@ def export(ref,version):
         "UiTheme":dict(re.findall(r'\.slug\s*=\s*"([\w-]+)",\s*\.name\s*=\s*"([^"]+)"',texts["ui/theme.hpp"]))}
     fields={f["key"]:f for f in result}
     joycon = fields.get("UiGamepadIcons",{}).get("max",0)>=4
-    if joycon: choices["UiGamepadIcons"]["4"]="Joy-Con"
+    if joycon: choices["UiGamepadIcons"].update({"3":"Switch Pro","4":"Joy-Con"})
     if "UiGamepadMenuChord" in fields:
         # XInput button values are fixed by the Windows SDK; use the actual
         # production kButtons and ButtonName mapping, not the keyboard VK domain.

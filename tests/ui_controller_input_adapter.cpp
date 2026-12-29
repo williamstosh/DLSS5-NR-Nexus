@@ -53,6 +53,34 @@ __declspec(dllexport) void FixtureShortcuts(DWORD slot, const uint32_t* bindings
   result[3] = edges.used;
 }
 
+__declspec(dllexport) BOOL FixtureIdentityCases() {
+  namespace dev=pad::devices;
+  const dev::HardwareId sony{true,0x054c,0x09cc,0},xbox{true,0x045e,0x0b13,0};
+  const dev::HardwareId joy{true,0x057e,0x2008,0},virtual_xbox{true,0x28de,0x11ff,0};
+  std::array<dev::HardwareId,XUSER_MAX_COUNT> ids{sony,xbox,joy,virtual_xbox};
+  std::array<bool,XUSER_MAX_COUNT> connected{true,true,true,true};
+  std::vector<dev::Record> records{{sony,"s","physical_sony",true},{xbox,"x","physical_xbox",true},
+      {joy,"j","physical_joy",true},{virtual_xbox,"v","steam_virtual",false}};
+  bool ok=dev::IdentifyModel(sony)==dev::Model::PS4&&dev::ModelStyle(dev::IdentifyModel(xbox))==1
+      &&dev::ModelStyle(dev::IdentifyModel(joy))==4&&dev::IdentifyModel(virtual_xbox)==dev::Model::UNKNOWN;
+  ok &= dev::UniqueInstance(ids,connected,0,records)=="physical_sony";
+  ok &= dev::UniqueInstance(ids,connected,1,records)=="physical_xbox";
+  ok &= dev::UniqueInstance(ids,connected,3,records).empty();
+  ids[1]=sony;
+  ok &= dev::UniqueInstance(ids,connected,0,records).empty();
+  ids[1]={};
+  ok &= dev::UniqueInstance(ids,connected,0,records).empty();
+  connected[1]=false;records.push_back({sony,"other","other_physical_sony",true});
+  ok &= dev::UniqueInstance(ids,connected,0,records).empty();
+  records.pop_back();records.push_back({sony,"second_interface","physical_sony",true});
+  ok &= dev::UniqueInstance(ids,connected,0,records)=="physical_sony";
+  const auto global=pad::icon_style.exchange(0);
+  dev::detected_style=2;dev::ApplyPreference({4,1});
+  ok &= pad::EffectiveIconStyle()==4&&pad::EffectiveSwapConfirmBack();
+  pad::icon_style=1;ok &= pad::EffectiveIconStyle()==1;
+  pad::icon_style=global;dev::detected_style=1;dev::ApplyPreference({});
+  return ok;
+}
 __declspec(dllexport) int FixtureDevMode() {
 #ifdef NR_NEXUS_DEV_CONTROL
   return 1;

@@ -82,6 +82,8 @@ int main() {
               && set_pad && set_key && chord_reset && chord_begin && chord_poll && chord_valid && shortcut_poll && bind_action && swap_confirm_back && read_active,
           "all production adapter and test caller entry points resolved");
     Check(init(addon, hardware), "mock API substituted only for hardware reader");
+    const auto identity=reinterpret_cast<BOOL(*)()>(GetProcAddress(addon,"FixtureIdentityCases"));
+    Check(identity&&identity(),"identity uses exact slot model, unique instance, no virtual or ambiguous match, manual layout override");
     XINPUT_STATE original{}, from_game{}, from_ordinal{}, from_addon{}, from_host{}, other{};
     XINPUT_KEYSTROKE stroke{};
     Check(state(0, &original) == ERROR_SUCCESS && original.Gamepad.wButtons == XINPUT_GAMEPAD_A && original.Gamepad.sThumbLX == 22000 && original.Gamepad.bLeftTrigger == 180, "game receives nonneutral actual payload before menu");
