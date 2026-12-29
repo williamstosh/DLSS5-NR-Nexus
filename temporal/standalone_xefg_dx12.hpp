@@ -1237,12 +1237,12 @@ class Window {
       if (FAILED(physical_output_->Chain()->SetColorSpace1(info.color_space))) {
         return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
       }
-      physical_output_->color_space.store(info.color_space, std::memory_order_release);
+      physical_output_->PublishColorSpace(info.color_space);
     }
     if (FAILED(swapchain_->CheckColorSpaceSupport(info.color_space, &color_support))
         || (color_support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0
         || FAILED(swapchain_->SetColorSpace1(info.color_space))) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
-    if (info.sdk_native) physical_output_->color_space.store(info.color_space, std::memory_order_release);
+    if (info.sdk_native) physical_output_->PublishColorSpace(info.color_space);
     if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     }
@@ -2592,7 +2592,7 @@ class Window {
     if (!base_ready) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     generation_available_ = result >= 0;
     if (resizing_ && UsesNativeOutput()) {
-      physical_output_->color_space.store(color_space, std::memory_order_release);
+      physical_output_->PublishColorSpace(color_space);
       output_retiring_ = !generation_available_ || !BindNativeController(native_window_);
       generation_available_ = !output_retiring_;
     }

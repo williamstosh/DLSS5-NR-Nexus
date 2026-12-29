@@ -15,6 +15,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <utility>
+#include "present_diagnostic_overlay.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output {
 
@@ -132,7 +133,7 @@ class PhysicalOutput {
     auto submission = LockSubmission();
     if (sdk_proxy == nullptr || writer == nullptr || !CanPresent(writer)) return DXGI_ERROR_INVALID_CALL;
     const auto result = sdk_proxy->SetColorSpace1(space);
-    if (SUCCEEDED(result)) color_space.store(space, std::memory_order_release);
+    if (SUCCEEDED(result)) PublishColorSpace(space);
     return result;
   }
 
@@ -147,6 +148,14 @@ class PhysicalOutput {
     return result;
   }
 
+  void PublishColorSpace(DXGI_COLOR_SPACE_TYPE space) noexcept {
+    color_space.store(space, std::memory_order_release);
+    if (native_diagnostic_) {
+      if (const auto observer = native_physical_diagnostic_observer.load(std::memory_order_acquire)) {
+        observer->color(window_, space);
+      }
+    }
+  }
   std::atomic<DXGI_COLOR_SPACE_TYPE> color_space{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
 
  private:
@@ -158,6 +167,7 @@ class PhysicalOutput {
   std::atomic<const void*> writer_{nullptr};
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
   Microsoft::WRL::ComPtr<IDXGISwapChain4> chain_;
+  std::shared_ptr<void> native_diagnostic_;
   Microsoft::WRL::ComPtr<IDXGIOutput> restriction_;
   HWND window_ = nullptr;
   DXGI_SWAP_CHAIN_DESC1 request_{};
@@ -356,6 +366,7 @@ class Factory final : public IDXGIFactory7 {
         physical_output_->request_ = *description;
         physical_output_->description_ = actual;
       }
+      if (physical_output_) physical_output_->native_diagnostic_.reset();
       *output = wrapped.Detach();
       creation_.store(Creation::VIRTUAL_PUBLISHED);
       return S_OK;
@@ -460,7 +471,14 @@ class Factory final : public IDXGIFactory7 {
           return finish("relay-requires-independent-queue", DXGI_ERROR_UNSUPPORTED);
         }
         const auto result = physical_output_->chain_->QueryInterface(IID_PPV_ARGS(output));
-        if (SUCCEEDED(result)) native_producer_ = producer;
+        if (SUCCEEDED(result)) {
+          native_producer_ = producer;
+          if (!physical_output_->native_diagnostic_) {
+            if (const auto observer = native_physical_diagnostic_observer.load(std::memory_order_acquire)) {
+              physical_output_->native_diagnostic_ = observer->attach(physical_output_->chain_.Get(), producer.Get());
+            }
+          }
+        }
         creation_.store(SUCCEEDED(result) ? Creation::NATIVE_PUBLISHED : Creation::CLOSED);
         return finish("direct-return", result);
       }
@@ -511,6 +529,9 @@ class Factory final : public IDXGIFactory7 {
       physical_output_->window_ = window;
       physical_output_->request_ = *description;
       physical_output_->description_ = actual;
+      if (const auto observer = native_physical_diagnostic_observer.load(std::memory_order_acquire)) {
+        physical_output_->native_diagnostic_ = observer->attach(physical_output_->chain_.Get(), producer.Get());
+      }
       *output = native.Detach();
       creation_.store(Creation::NATIVE_PUBLISHED);
       return result;
