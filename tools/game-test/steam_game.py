@@ -578,7 +578,7 @@ def _wait_for_launch_process(cfg, out, launch, recovery, bg3_parent):
                 if preparation and (not progress or (preparation["action_id"] is not None
                                                      and progress["action_id"] != preparation["action_id"])):
                     raise RuntimeError("Lost the pending Steam launch action")
-                if not progress or progress["task"] in ("Failed", "Canceled"):
+                if not progress or progress["task"] in ("Failed", "Canceled", "CloudExit"):
                     return None, deadline
                 changed = not preparation or preparation["task"] != progress["task"]
                 if changed:

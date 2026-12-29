@@ -661,6 +661,26 @@ class SteamPreparationTests(unittest.TestCase):
         self.assertGreaterEqual(self.now, 306)
         notify.assert_called_once()
 
+    def test_cloud_exit_without_console_canceled_releases_recovery(self):
+        launch = self.pending_launch()
+        self.append(self.task.format("SynchronizingCloud"))
+        self.append(self.task.format("SynchronizingCloud").replace(
+            'changed task to SynchronizingCloud with ""', 'waiting for user response to SynchronizingCloud "syncfailed"'))
+        self.now = 300
+        cloud = self.out / "logs/cloud_log.txt"
+
+        def inventory(*_):
+            if self.now >= 306:
+                cloud.write_text(
+                    "[2026-12-15 08:08:48] [AppID 1332010] Starting sync (up,AC Exit,)\n"
+                    "[2026-12-15 08:08:48] [AppID 1332010] Upload complete in build list\n", encoding="utf-8")
+            return None
+
+        with patch.object(steam_game, "find_owned", side_effect=inventory), patch("builtins.print") as notify:
+            self.assertIsNone(steam_game.recover_launch(self.cfg, self.out, None))
+        self.assertGreaterEqual(self.now, 306)
+        notify.assert_called_once()
+
     def test_terminal_action_without_process_is_bounded_and_does_not_rearm(self):
         self.pending_launch()
         self.now = 66
