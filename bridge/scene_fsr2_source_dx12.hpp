@@ -14,7 +14,7 @@
 
 #include "../temporal/scene_fsr2_receipt_dx12.hpp"
 #include "../temporal/scene_placement_dx12.hpp"
-#include "../third_party/mfg-unlocker/source/native/scene_feed/d3d12_bindings.h"
+#include "../temporal/scene_shader_metadata_dx12.hpp"
 
 namespace renodx::addons::dlss5::bridge::embedded12 {
 
@@ -24,12 +24,7 @@ namespace bind = ::scene_feed::d3d12_bindings;
 using List = ID3D12GraphicsCommandList;
 using Resource = ID3D12Resource;
 
-struct Shader {
-  ::scene_feed::shader_threads::Group threads{};
-  bool reflected = false;
-  uint32_t count = 0;
-  std::array<bind::ShaderRegisters, 64> ranges{};
-};
+using scene_feed::shader_dx12::Shader;
 
 struct Pipeline {
   // ReShade's creation callback is the only source of the application's
@@ -40,10 +35,7 @@ struct Pipeline {
 
   const Shader& Resolve() {
     if (!shader) {
-      auto& parsed = shader.emplace();
-      parsed.threads = ::scene_feed::shader_threads::Read(code.data(), code.size());
-      parsed.reflected = bind::ReadShader(code.data(), code.size(), parsed.ranges.data(),
-                                          static_cast<uint32_t>(parsed.ranges.size()), parsed.count);
+      shader = scene_feed::shader_dx12::Read({.code = code.data(), .code_size = code.size()});
       std::vector<std::byte>().swap(code);
     }
     return *shader;
@@ -89,6 +81,7 @@ using Receipt = fsr::Receipt;
 
 struct Recording {
   api::device* device = nullptr;
+  api::command_list* layer_list = nullptr;
   uint64_t layout = 0, pipeline = 0;
   std::array<Argument, 64> arguments{};
   fsr::BuiltUpscaler upscaler;

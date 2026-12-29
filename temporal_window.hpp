@@ -3375,6 +3375,11 @@ inline void ObserveStandaloneLayers(reshade::api::command_queue* queue, reshade:
     layer_submitted = true;
 #endif
     if (extra) {
+      // The detector sees the difference, but only the source knows the
+      // final draw and its inputs. Keep the Carrier out of draw discovery.
+      if (extra->hudless && !layers->images.hudless.texture && layers->detector->Spread()) {
+        extra->layer = bridge::SceneDeliveryEx::REDRAW;
+      }
       // Record submitted the read even if it could not signal its tail.
       // Let the same slot recovery cover that case, including training frames.
       const auto& work = layers->work;

@@ -994,6 +994,7 @@ int Run(Session* session, SceneSlot* extension) {
       const bool screen = scene.screen.Ratio() != 0;
       const bool hudless = shared_planes && extra.hudless_requested && SceneLayers(route)
           && hudless_plan.PlaneDemand(now, depth_support, depth_report, route.format);
+      const bool redraw_layer = hudless && route.api == Api::D3D12 && extra.layer == SceneDeliveryEx::REDRAW;
       const bool discover = motion || demand != DepthDemand::NONE || camera || screen || hudless;
       if (!discover && session->RequestedScene() && scene_requests.Withdraw(*session)) {
         audit.Discontinuity();
@@ -1008,7 +1009,8 @@ int Run(Session* session, SceneSlot* extension) {
         const bool move = route.api == Api::VULKAN && demand != DepthDemand::NONE && scene.raster_requested;
         if (screen) InterlockedExchange64(&session->screen_request, scene.screen.Pack());
         InterlockedExchange(&session->discover_requested, TRUE | (move ? Session::MOVE_VIEWPORT : 0)
-                            | (screen ? Session::SCREEN : 0) | (hudless ? Session::HUDLESS : 0));
+                            | (screen ? Session::SCREEN : 0) | (hudless ? Session::HUDLESS : 0)
+                            | (redraw_layer ? Session::HUDLESS_REDRAW : 0));
       }
     } else {
       hr = direct_writer.Submit(addon, chain.Get(), identity, present);

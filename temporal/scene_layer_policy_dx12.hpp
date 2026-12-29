@@ -6,8 +6,8 @@
  */
 #pragma once
 
-#include "../third_party/mfg-unlocker/source/native/scene_feed/layer_probe.h"
 #include "scene_offscreen_layer_dx12.hpp"
+#include "scene_shader_metadata_dx12.hpp"
 
 namespace renodx::addons::dlss5::internal::scene_layers {
 namespace layers = ::scene_feed::layers;

@@ -104,6 +104,27 @@ void TestOffscreenLayers12(bool hardware) {
   ComPtr<ID3DBlob> code, blob;
   Check(SUCCEEDED(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "PS", "ps_5_0",
                              0, 0, &code, nullptr)), "interface compositor");
+  namespace api = reshade::api;
+  namespace metadata = renodx::addons::dlss5::scene_feed::shader_dx12;
+  const api::shader_desc pixel_shader{.code = code->GetBufferPointer(), .code_size = code->GetBufferSize()};
+  const D3D12_SHADER_BYTECODE screen = ::scene_feed::dxbc::ScreenVS;
+  api::shader_desc vertex_shader{.code = screen.pShaderBytecode, .code_size = screen.BytecodeLength};
+  const api::pipeline_subobject graphics[]{
+      {.type = api::pipeline_subobject_type::vertex_shader, .count = 1, .data = &vertex_shader}};
+  const auto ordinary = metadata::Read(pixel_shader, graphics);
+  Check(ordinary.reflected && ordinary.count == 2 && !ordinary.graphics_writes, "read-only compositor");
+  constexpr char writing_vertex[] = R"(
+    RWByteAddressBuffer side_effect : register(u1);
+    float4 VS(uint vertex : SV_VertexID) : SV_Position {
+      side_effect.Store(vertex * 4, vertex);
+      return float4(0, 0, 0, 1);
+    })";
+  ComPtr<ID3DBlob> writing;
+  Check(SUCCEEDED(D3DCompile(writing_vertex, sizeof(writing_vertex) - 1, nullptr, nullptr, nullptr,
+                            "VS", "vs_5_0", 0, 0, &writing, nullptr)), "vertex UAV shader");
+  vertex_shader = {.code = writing->GetBufferPointer(), .code_size = writing->GetBufferSize()};
+  const auto unsafe = metadata::Read(pixel_shader, graphics);
+  Check(unsafe.graphics_writes && unsafe.count == ordinary.count, "vertex UAV blocks replay without changing pixel reads");
   const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2};
   D3D12_ROOT_PARAMETER table{};
   table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;

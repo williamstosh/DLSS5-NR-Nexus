@@ -13,13 +13,15 @@
 #include <unordered_map>
 #include <vector>
 
-#include <reshade_api_pipeline.hpp>
+#include <reshade_api.hpp>
 
 #include "d3d12_test_gpu.hpp"
 #include "dx11_scene_test_gpu.hpp"
 #include "../temporal/scene_inputs_dx11.hpp"
 #include "../temporal/scene_layer_policy_dx11.hpp"
 #include "../temporal/scene_layer_policy_dx12.hpp"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/layer_probe.h"
+#include "../bridge/scene_layers_dx12.hpp"
 
 namespace renodx::addons::dlss5::internal::scene_layers {
 #include "../temporal/scene_layers_dx11.hpp"
@@ -31,6 +33,7 @@ using d3d12_test::Check;
 using hud::layers::Draw;
 
 #include "scene_offscreen_layer_dx12_tests.hpp"
+#include "scene_bridge_layer_dx12_tests.hpp"
 
 void TestDisplayProxy(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11BlendState* alpha) {
   using Microsoft::WRL::ComPtr;
@@ -375,6 +378,7 @@ int main(int argc, char** argv) {
     TestDx11Snapshot(argc, argv);
     TestDraws();
     TestOffscreenLayers12(hardware);
+    TestBridgeLayers12(hardware);
     TestProbe(false, hardware);
     TestProbe(true, hardware);
     std::printf("PASS scene-layers-dx12 evidence=%s\n", hardware ? "NATIVE_GPU" : "WARP");

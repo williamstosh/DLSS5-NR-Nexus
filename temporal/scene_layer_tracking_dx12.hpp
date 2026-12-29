@@ -6,33 +6,11 @@
  */
 #pragma once
 
-// Included inside internal::scene_layers. As in live_d3d12.cpp, learn
-// offscreen textures from the last copy or fullscreen draw, not by watching
-// every render target of every list.
-inline void Forget(const std::shared_ptr<Output>& image) {
-  if (!image) return;
-  const auto it = outputs.find(image->buffer);
-  if (it != outputs.end() && it->second.lock() == image) {
-    outputs.erase(it);
-  }
-  image->attached.store(false, std::memory_order_release);
-  image->current = {};
-}
-
-inline void DestroyResource(api::device* device, api::resource resource) {
-  if (!watching.load(std::memory_order_relaxed) || device->get_api() != api::device_api::d3d12) return;
-  std::lock_guard lock(output_mutex);
-  const auto it = outputs.find(resource.handle);
-  if (it != outputs.end()) {
-    Forget(it->second.lock());
-  }
-}
-
 // Alias names the resource going away. A wildcard outgoing side can
 // invalidate another placed image only on known overlapping heap bytes.
 inline void Invalidate(api::command_list* list, ID3D12Resource* before, ID3D12Resource* after) {
   if (!Active()) return;
-  const auto incoming = native_renderer::PlacementOf(after);
+  const auto incoming = scene_feed::placement_dx12::PlacementOf(after);
   const auto lose = [&](const std::shared_ptr<Output>& output) {
     if (auto* recording = Find(list, true)) {
       auto& write = recording->writes[output];
@@ -55,42 +33,6 @@ inline void Invalidate(api::command_list* list, ID3D12Resource* before, ID3D12Re
       lose(output);
     }
   }
-}
-
-inline std::shared_ptr<Output> Learn(const Output& target, uint64_t image, bool joined) {
-  if (!image || image == target.buffer) return {};
-  const auto sources = target.sources.lock();
-  if (!sources) return {};
-  std::lock_guard lock(output_mutex);
-  if (!target.attached.load(std::memory_order_acquire)) return {};
-  if (const auto it = outputs.find(image); it != outputs.end()) {
-    auto known = it->second.lock();
-    if (!known || known->display || known->sources.lock() != sources) return {};
-    known->joined.store(joined, std::memory_order_relaxed);
-    return known;
-  }
-  const auto shape = reinterpret_cast<ID3D12Resource*>(image)->GetDesc();
-  if (shape.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || shape.MipLevels != 1
-      || shape.DepthOrArraySize != 1 || shape.SampleDesc.Count != 1
-      || !(shape.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-      || (shape.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)) return {};
-  auto known = std::make_shared<Output>();
-  known->buffer = image;
-  known->shape = shape;
-  known->placement = native_renderer::PlacementOf(reinterpret_cast<ID3D12Resource*>(image));
-  known->sources = sources;
-  known->joined.store(joined, std::memory_order_relaxed);
-  auto& slot = sources->pictures[sources->next++ % sources->pictures.size()];
-  Forget(slot);
-  slot = known;
-  outputs[image] = known;
-  return known;
-}
-
-inline bool SameImage(const D3D12_RESOURCE_DESC& source, const D3D12_RESOURCE_DESC& output) {
-  const auto format = layers::Storage(output.Format);
-  return source.Width == output.Width && source.Height == output.Height && format != DXGI_FORMAT_UNKNOWN
-      && (layers::Storage(source.Format) == format || layers::Holds(source.Format, format));
 }
 
 inline void LastCopy(Recording& recording, Write& write, const std::shared_ptr<Output>& source) {
@@ -120,50 +62,16 @@ inline void Save(api::command_list* list, Recording& recording, Write& write) {
     // A stream may detach between the draw and acquisition. No new slot
     // may enter the pool after that stream's retirement pass.
     if (!target.attached.load(std::memory_order_acquire)) return;
-    copy = native_fg_input::AcquireFromPool(snapshots, device.Get(), shape, false);
+    copy = AcquireFromPool(snapshots, device.Get(), shape, false);
   }
-  if (copy && native_fg_input::RecordCopy(*copy, buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, commands,
-                                         submission::ObserveRecording(commands))) {
+  if (copy && RecordCopy(*copy, buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, commands,
+                         submission::ObserveRecording(commands))) {
     write.before = std::move(copy);
     write.origin = target.display ? Origin::DIRECT : Origin::OFFSCREEN;
   }
 }
 
-// Resolve only the pixel reads of this actual final draw. Reuse the host
-// observer's allocation generations, descriptor copies and root tables.
-struct LastPass {
-  embedded_fsr2::Recording* state = nullptr;
-  Pictures pictures;
-  bool replay = false;
-
-  bool Read(api::command_list* list, const Recording& recording) {
-    state = embedded_fsr2::Current(list);
-    if (!state || state->predicated || !state->graphics.signature) return false;
-    const auto owner = embedded_fsr2::Owner(list->get_device());
-    if (!owner) return false;
-    embedded_fsr2::Gather pass;
-    embedded_fsr2::Shader shader{};
-    bool known = false;
-    auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
-    embedded_fsr2::WithShadow(commands, [&](const ComputeStateFields& shadow) {
-      if (reinterpret_cast<uint64_t>(shadow.pipeline_state) == recording.pipeline.handle) {
-        known = embedded_fsr2::GatherBindings(shadow, *owner, pass, shader, &state->graphics);
-      }
-    });
-    if (!known) return false;
-    static_assert(std::tuple_size_v<decltype(pass.reads)> == std::tuple_size_v<decltype(pictures.images)>);
-    const auto& target = *recording.target;
-    pictures.width = static_cast<uint32_t>(target.shape.Width);
-    pictures.height = target.shape.Height;
-    for (const auto& image : std::span(pass.reads).first(pass.read_count)) {
-      if (!image.whole || image.depth_target || reinterpret_cast<uintptr_t>(image.resource) == target.buffer) continue;
-      pictures.Add({reinterpret_cast<uintptr_t>(image.resource), image.width, image.height, image.format});
-    }
-    // Replaying a draw with additional shader writes could change the game.
-    replay = shader.reflected && !shader.graphics_writes && !pass.unknown_writes && !pass.write_count;
-    return true;
-  }
-
+struct LastPass : BoundPixels {
   template <typename DrawCall>
   Snapshot Redraw(api::command_list* list, const Recording& recording, const Output& source,
                   const InterfaceDraws& layer, const Snapshot& picture, DrawCall draw) const {
@@ -173,9 +81,8 @@ struct LastPass {
     if (format == DXGI_FORMAT_UNKNOWN || (target.shape.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
         || (!picture && layers::Storage(layer.view) == DXGI_FORMAT_UNKNOWN)) return {};
     auto* image = reinterpret_cast<ID3D12Resource*>(source.buffer);
-    embedded_fsr2::chain::Binding input{image};
-    state->Resolve(&input);
-    if (input.state == UINT_MAX || !(input.state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) return {};
+    const auto state_mask = State(image);
+    if (state_mask == UINT_MAX || !(state_mask & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) return {};
     auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
     renodx::utils::directx::NativeFromReShadeProxy(&commands);
     if (!commands || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return {};
@@ -189,8 +96,8 @@ struct LastPass {
     {
       std::lock_guard lock(pool_mutex);
       if (!target.attached.load(std::memory_order_acquire) || !source.attached.load(std::memory_order_acquire)) return {};
-      held = native_fg_input::AcquireFromPool(snapshots, device.Get(), source.shape, false);
-      result = native_fg_input::AcquireFromPool(redrawn, device.Get(), shape, false, true);
+      held = AcquireFromPool(snapshots, device.Get(), source.shape, false);
+      result = AcquireFromPool(redrawn, device.Get(), shape, false, true);
     }
     ReplayViews views;
     if (!held || !result || !views.Prepare(device.Get(), result->heap, result->image.Get(),
@@ -199,7 +106,7 @@ struct LastPass {
     if (!result->recording) return {};
     submission::TrackUse(commands, held->image.Get(), submission::UseKind::kIndependentGuide);
     submission::TrackUse(commands, result->image.Get(), submission::UseKind::kIndependentGuide);
-    views.Record(commands, image, input.state, held->image.Get(), result->image.Get(), layer.clear.data(),
+    views.Record(commands, image, state_mask, held->image.Get(), result->image.Get(), layer.clear.data(),
                  picture ? picture->image.Get() : nullptr, [&] { draw(commands); });
     return result;
   }
@@ -316,12 +223,17 @@ inline void Draw12(api::command_list* list, uint32_t vertices, uint32_t instance
   });
 }
 
-inline void Merge(Recording& recording, uint64_t queue) {
+inline void Merge(Recording& recording, uint64_t queue, bool presenting = true) {
   std::lock_guard lock(output_mutex);
   // Read the previous submissions before advancing ANY source to the
   // end of this list. Map iteration order cannot decide what was shown.
   for (const auto& [output, write] : recording.writes) {
     if (!output->display || !output->attached.load(std::memory_order_acquire)) continue;
+    if (!presenting) {
+      output->current = {};
+      output->raw.reset();
+      continue;
+    }
     if (write.part.replaced || write.part.lost) {
       output->raw.reset();
     }
@@ -331,6 +243,12 @@ inline void Merge(Recording& recording, uint64_t queue) {
       if (output->current.Display(write, write.source->current, write.prefix) && write.sampled) {
         output->raw = write.source;
       }
+    } else if (!direct && write.source) {
+      // Another queue touched this input. A later local pre-UI snapshot
+      // is usable, but the unavailable prefix cannot prove a quiet frame.
+      Drawing<Snapshot> local = write;
+      local.uncertain = true;
+      output->current.Add(local);
     } else {
       output->current.Add(write);
     }
@@ -347,4 +265,107 @@ inline void Merge(Recording& recording, uint64_t queue) {
     }
     source->interface_draws.Add(write.interface_draws);
   }
+}
+
+inline void Bind12(api::command_list* list, uint32_t count, const api::resource_view* views, api::resource_view depth) {
+  if (!Active()) return;
+  GuardHook([&] {
+    auto* recording = Find(list, true);
+    if (!recording) return;
+    recording->target.reset();
+    recording->depth = depth.handle != 0;
+    for (uint32_t i = 0; views && i < count; ++i) {
+      if (!views[i].handle) continue;
+      auto output = Lookup(list->get_device()->get_resource_from_view(views[i]).handle);
+      if (!output) continue;
+      if (count == 1) {
+        recording->target = std::move(output);
+        recording->view = static_cast<DXGI_FORMAT>(list->get_device()->get_resource_view_desc(views[i]).format);
+      } else {
+        recording->writes[output].Lose();
+      }
+    }
+  });
+}
+
+inline void BeginPass(api::command_list* list, uint32_t count, const api::render_pass_render_target_desc* colors,
+                      const api::render_pass_depth_stencil_desc*) {
+  if (!Active()) return;
+  GuardHook([&] {
+    auto* recording = Find(list, true);
+    if (!recording) return;
+    // CopyResource and the required RT transition cannot run in a render pass.
+    recording->target.reset();
+    for (uint32_t i = 0; colors && i < count; ++i) {
+      if (const auto output = Lookup(list->get_device()->get_resource_from_view(colors[i].view).handle)) {
+        recording->writes[output].Lose();
+      }
+    }
+  });
+}
+
+inline void Viewport(api::command_list* list, uint32_t first, uint32_t count, const api::viewport* views) {
+  if (!Active() || first) return;
+  GuardHook([&] {
+    if (auto* recording = Find(list, true)) {
+      recording->viewport = count == 1 && views ? D3D12_VIEWPORT{views->x, views->y, views->width, views->height,
+          views->min_depth, views->max_depth} : D3D12_VIEWPORT{};
+    }
+  });
+}
+
+inline void BindPipeline(api::command_list* list, api::pipeline_stage stages, api::pipeline pipeline) {
+  if (!Active() || (stages & api::pipeline_stage::output_merger) == api::pipeline_stage{}) return;
+  GuardHook([&] {
+    if (auto* recording = Find(list, true)) {
+      recording->pipeline = pipeline;
+    }
+  });
+}
+
+inline bool Clear12(api::command_list* list, api::resource_view view, const float* color, uint32_t count, const api::rect*) {
+  if (!Active()) return false;
+  GuardHook([&] {
+    if (auto* recording = Find(list, true)) {
+      if (auto output = Lookup(list->get_device()->get_resource_from_view(view).handle)) {
+        auto& write = recording->writes[output];
+        write.Lose();
+        if (color && !count && output->joined.load(std::memory_order_relaxed)) {
+          auto& data = write.interface_draws;
+          data.draws.cleared = true;
+          data.view = static_cast<DXGI_FORMAT>(list->get_device()->get_resource_view_desc(view).format);
+          std::copy_n(color, data.clear.size(), data.clear.begin());
+        }
+      }
+    }
+  });
+  return false;
+}
+
+inline bool CopyRegion12(api::command_list* list, api::resource source, uint32_t source_subresource,
+                         const api::subresource_box* source_rect, api::resource destination,
+                         uint32_t destination_subresource, const api::subresource_box* rect, api::filter_mode) {
+  if (!Active()) return false;
+  GuardHook([&] {
+    if (auto* recording = Find(list, true)) {
+      if (auto output = Lookup(destination.handle)) {
+        auto& write = recording->writes[output];
+        const auto full = [&](const api::subresource_box* box) {
+          return !box || (!box->left && !box->top && box->right == output->shape.Width
+                          && box->bottom == output->shape.Height);
+        };
+        if (destination_subresource || !full(rect)) {
+          write.Lose();
+          return;
+        }
+        write.Replace();
+        if (!output->display || source_subresource || !full(source_rect)) return;
+        const auto input = Learn(*output, source.handle, false);
+        if (input && SameImage(input->shape, output->shape)) {
+          LastCopy(*recording, write, input);
+        }
+      }
+    }
+  });
+  return false;
 }

@@ -466,6 +466,9 @@ class Producer {
   bool RequestedHudless() const noexcept {
     return channel_ && channel_->session->RequestedHudless();
   }
+  bool RequestedHudlessRedraw() const noexcept {
+    return channel_ && channel_->session->RequestedHudlessRedraw();
+  }
   bool RequestedCamera() const noexcept {
     return channel_ && channel_->session->RequestedCamera();
   }

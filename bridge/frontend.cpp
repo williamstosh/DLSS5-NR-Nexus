@@ -505,7 +505,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
     const auto metadata = source_api == bridge::Api::VULKAN ? output->vk_hdr.Read(color)
                                                            : bridge::SourceMetadata(source_api, color, chain->get_native());
     if (source_api != bridge::Api::D3D10 && source_api != bridge::Api::D3D9 && source_api != bridge::Api::OPENGL) {
-      sink.BeginFrame(window, source_api, color, metadata, bridge::SourceDepthApi(source_api));
+      sink.BeginFrame(window, source_api, color, metadata, bridge::SourceDepthApi(source_api), 0,
+                      source_api == bridge::Api::D3D12);
     }
     auto submit_current = [&](ID3D11DeviceContext* immediate, ID3D11Texture2D* image,
                               const bridge::depth11::Candidate& candidate, UINT mode,
@@ -828,13 +829,15 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         }
         const auto candidate = bridge::depth12::Present(queue, chain, sink.RequestedDepth() != bridge::DepthDemand::NONE,
                                                        page ? page->route.generation : 0, sink.RequestedCamera(),
-                                                       sink.RequestedMotion());
+                                                       sink.RequestedMotion(), sink.RequestedHudless(),
+                                                       sink.RequestedHudlessRedraw());
+        sink.NothingOver(candidate.nothing_over);
         accepted = sink.Submit12(reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native())),
             reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(buffer.handle)), D3D12_RESOURCE_STATE_PRESENT, 0,
             [&](bridge::Channel& channel, bridge::ScenePlaneExports& planes, auto& velocities, ID3D12Device* device,
                 ID3D12GraphicsCommandList* list, uint32_t slot, bridge::DepthDemand demand,
-                bridge::MotionCandidate& motion, bridge::SceneFrame& scene, bridge::ScenePlaneExports&,
-                uint64_t&, bridge::ScenePlaneExports& other_planes, auto& other_velocities,
+                bridge::MotionCandidate& motion, bridge::SceneFrame& scene, bridge::ScenePlaneExports& layers,
+                uint64_t& before_ui, bridge::ScenePlaneExports& other_planes, auto& other_velocities,
                 bridge::SceneSample& other) noexcept -> bridge::DepthFrame {
               auto& writer = channel.depth12;
               if (writer) writer->Release(slot, demand == bridge::DepthDemand::NONE);
@@ -859,13 +862,18 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               const bool copy_depth = demand != bridge::DepthDemand::NONE && (candidate || candidate.other_depth.texture);
               const bool copy_motion = sink.RequestedMotion() && (candidate.motion || candidate.other_motion.texture);
               bridge::DepthFrame frame{.camera = candidate.camera};
-              if (!copy_depth && !copy_motion) return frame;
+              const bool copy_layer = sink.RequestedHudless() && candidate.layer;
+              if (!copy_depth && !copy_motion && !copy_layer) return frame;
               if (!writer) {
                 try {
                   writer = std::make_shared<bridge::DepthSend12>();
                 } catch (...) {
                   return frame;
                 }
+              }
+              if (copy_layer) {
+                before_ui = writer->RecordHudless(channel, layers, device, list, slot, candidate.layer->image.Get(),
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, {}, candidate.layer);
               }
               if (copy_motion) {
                 // FSR's confirmed raw scale/cancellation is sufficient;

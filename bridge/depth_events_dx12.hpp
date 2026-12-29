@@ -16,6 +16,7 @@
 
 #include "../temporal/standalone_camera_events.hpp"
 #include "scene_fsr2_source_dx12.hpp"
+#include "scene_layers_dx12.hpp"
 #include "../present_renderer_slots.hpp"
 
 namespace renodx::addons::dlss5::bridge::depth12::detail {
@@ -168,10 +169,18 @@ struct Command {
 
   static void STDMETHODCALLTYPE Forward(List* list, Args... args) noexcept {
     const Call call;
-    entry.Original()(list, args...);
+    const auto original = entry.Original();
+    if (layers12::injecting) return original(list, args...);
+    [[maybe_unused]] const auto values = std::tie(args...);
+    if constexpr (Index == 12 || Index == 13) {
+      if (layers12::Active() && Unpredicated(list)) {
+        layers12::Draw12(layers12::Host(list), std::get<0>(values), std::get<1>(values),
+                         [&](List* commands) { original(commands, args...); });
+      }
+    }
+    original(list, args...);
     const bool velocity = capture_velocity.load(std::memory_order_acquire);
     if (!velocity && !source::observer.DepthArmed() && !embedded12::active.load(std::memory_order_acquire)) return;
-    [[maybe_unused]] const auto values = std::tie(args...);
     if constexpr (Index == 12 || Index == 13) {
       source::NativeDepthDraw(list, std::get<0>(values), std::get<1>(values), Unpredicated(list), velocity);
       if (std::get<0>(values) && std::get<1>(values) && Unpredicated(list)) events::Observe([&] { embedded12::Draw(list); });
@@ -203,11 +212,19 @@ struct Command {
       }
     } else if constexpr (Index == 26) {
       for (const auto& barrier : std::span(std::get<1>(values), std::get<0>(values))) {
-        if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY
+        if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
             && (barrier.Transition.Subresource == 0 || barrier.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) {
-          events::Observe([&] { embedded12::Apply(list, {.kind = embedded12::Operation::TRANSITION, .resource = barrier.Transition.pResource,
-                                   .state = barrier.Transition.StateAfter}); });
+          const bool split = barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+          events::Observe([&] {
+            embedded12::Apply(list, {.kind = split ? embedded12::Operation::UNKNOWN_STATE : embedded12::Operation::TRANSITION,
+                .resource = barrier.Transition.pResource, .state = barrier.Transition.StateAfter});
+          });
         } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+          if (layers12::Active()) {
+            layers12::GuardHook([&] {
+              layers12::Invalidate(layers12::Host(list), barrier.Aliasing.pResourceBefore, barrier.Aliasing.pResourceAfter);
+            });
+          }
           events::Observe([&] { embedded12::Alias(list, barrier.Aliasing.pResourceBefore, barrier.Aliasing.pResourceAfter); });
         }
       }
@@ -219,6 +236,9 @@ struct Command {
     } else if constexpr (Index == 48) {
       events::Observe([&] { embedded12::Clear(list, std::get<0>(values)); });
     } else if constexpr (Index == 51) {
+      if (layers12::Active()) {
+        layers12::GuardHook([&] { layers12::Invalidate(layers12::Host(list), std::get<0>(values), nullptr); });
+      }
       source::NativeDepthOverwrite(list, std::get<0>(values), velocity);
       events::Observe([&] { embedded12::Apply(list, {.resource = std::get<0>(values)}); });
     } else if constexpr (Index == 55) {
@@ -230,6 +250,9 @@ struct Command {
         for (const auto& barrier : std::span(group.pTextureBarriers, group.NumBarriers)) {
           const auto layout = ::scene_feed::order::Layout::Read(barrier);
           if (!::scene_feed::order::IncludesBase(layout.range)) continue;
+          if (layout.discard && layers12::Active()) {
+            layers12::GuardHook([&] { layers12::Invalidate(layers12::Host(list), barrier.pResource, nullptr); });
+          }
           // A field in an enhanced layout cannot be handed to the existing
           // legacy-state copy unless a later legacy transition re-establishes it.
           events::Observe([&] { embedded12::Apply(list, {.kind = layout.discard ? embedded12::Operation::WRITE
@@ -268,9 +291,16 @@ inline bool Covered(void* list) noexcept {
 inline void STDMETHODCALLTYPE Forward(Queue* queue, UINT count, ID3D12CommandList* const* lists) noexcept {
   const Call call;
   const auto original = submit.Original();
-  if (!watching.load(std::memory_order_acquire)) return original(queue, count, lists);
+  if (!watching.load(std::memory_order_acquire) && !layers12::retirement.pending.load(std::memory_order_acquire)) {
+    return original(queue, count, lists);
+  }
   const std::lock_guard guard(order);
-  original(queue, count, lists);
+  // The stream may have detached while this submit waited for the Present lease.
+  if (layers12::watching.load(std::memory_order_acquire) || layers12::retirement.pending.load(std::memory_order_acquire)) {
+    layers12::Execute(queue, count, lists, recording && reinterpret_cast<uintptr_t>(queue) == owner.queue, original);
+  } else {
+    original(queue, count, lists);
+  }
   if (!recording || !count || !lists) return;
   // The embedded observer only publishes a positively matched dispatch and
   // actual picture ancestry. An unobserved optional copy or unrelated
@@ -287,7 +317,7 @@ inline void STDMETHODCALLTYPE Forward(Queue* queue, UINT count, ID3D12CommandLis
 inline bool Remove() noexcept {
   watching.store(false, std::memory_order_release);
   recording = false;
-  bool clean = submit.Remove();
+  bool clean = !layers12::retirement.pending.load(std::memory_order_acquire) && submit.Remove();
   clean &= Enhanced::entry.Remove();
   clean &= Predication::entry.Remove();
   clean &= Discard::entry.Remove();

@@ -21,6 +21,40 @@
 
 namespace renodx::addons::dlss5::internal::scene_layers {
 
+template <size_t Capacity, typename Copy>
+inline std::shared_ptr<Copy> AcquireSnapshot(std::vector<std::shared_ptr<Copy>>& pool, ID3D12Device* device,
+                                             D3D12_RESOURCE_DESC shape, D3D12_RESOURCE_FLAGS flags,
+                                             bool (*supports)(ID3D12Device*, DXGI_FORMAT) = nullptr) {
+  auto entry = std::ranges::find_if(pool, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
+  if (entry == pool.end()) {
+    if (pool.size() >= Capacity) return {};
+    pool.push_back(std::make_shared<Copy>());
+    entry = pool.end() - 1;
+  }
+  auto& copy = **entry;
+  if (copy.image) {
+    const auto existing = copy.image->GetDesc();
+    Microsoft::WRL::ComPtr<ID3D12Device> owner;
+    if (existing.Width != shape.Width || existing.Height != shape.Height || existing.Format != shape.Format
+        || FAILED(copy.image->GetDevice(IID_PPV_ARGS(&owner))) || device != owner.Get()) {
+      copy.image.Reset();
+      copy.heap.Reset();
+    }
+  }
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  if (!copy.image) {
+    if (supports && !supports(device, shape.Format)) return {};
+    D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    shape.Flags = flags;
+    shape.Alignment = 0;
+    shape.MipLevels = 1;
+    shape.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shape,
+            read, nullptr, IID_PPV_ARGS(&copy.image)))) return {};
+  }
+  return *entry;
+}
+
 // Acquisition only appends or reuses a slot. Retire the prefix that existed
 // at stream exit, never slots appended later by a surviving presenter.
 template <typename Snapshot, size_t Capacity>

@@ -49,7 +49,11 @@
 #include <utility>
 #include <vector>
 
+#if __has_include("../../utils/directx.hpp")
 #include "../../utils/directx.hpp"
+#else
+#include <utils/directx.hpp>
+#endif
 #include "gpu_lease.hpp"
 #include "module_guid.hpp"
 #include "native_guide_read.hpp"
@@ -1322,7 +1326,7 @@ struct TrackerStats {
   size_t lists = 0;
   size_t generations = 0;
   size_t open_generations = 0;
-  size_t unprovable_submissions = 0;
+  uint64_t unprovable_submissions = 0;
   size_t live_uses = 0;
   // Lists that could not store an identity (see ListIdentity).  Above zero
   // means some list is keyed by pointer again and its submissions may go

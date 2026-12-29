@@ -487,6 +487,9 @@ void CheckSceneRestart() {
             && session.lenses[1].kind == bridge::SceneLens::Kind::ORTHOGRAPHIC,
         "the projection belongs to the selected color slot");
   session.PublishHudless(0, 27);
+  Check(!session.RequestedHudlessRedraw(), "an ordinary clean picture requires no source replay");
+  InterlockedOr(&session.discover_requested, bridge::Session::HUDLESS_REDRAW);
+  Check(session.RequestedHudlessRedraw(), "return display-curve feedback without replacing the layer");
   Check(requests.Hudless(session, 0) == 27 && !requests.Hudless(session, 1)
             && !session.RequestedMotion() && session.RequestedDepth() == bridge::DepthDemand::NONE,
         "an independent H request uses only the selected color slot");
@@ -501,7 +504,8 @@ void CheckSceneRestart() {
   pending.sequence = turn;
   box.Publish(Owner::POSTED);
   InterlockedExchange64(&session.source_sequence, static_cast<LONG64>(turn));
-  Check(requests.Withdraw(session) && !session.RequestedScene(), "withdraw a live request");
+  Check(requests.Withdraw(session) && !session.RequestedScene() && !session.RequestedHudlessRedraw(),
+        "withdraw the layer and its display-curve feedback together");
   InterlockedExchange64(&session.source_sequence, static_cast<LONG64>(turn + 1));
   Check(!requests.Withdraw(session), "an idle poll cannot retire another frame");
   session.discover_requested = TRUE | bridge::Session::HUDLESS;

@@ -58,6 +58,8 @@ struct Candidate {
   uint32_t x = 0, y = 0, width = 0, height = 0;
   uint32_t motion_x = 0, motion_y = 0;
   CandidatePlane other_motion, other_depth;
+  layers12::Snapshot layer;
+  bool nothing_over = false;
 
   explicit operator bool() const { return texture && submission.owns_lock(); }
 };
@@ -71,7 +73,7 @@ struct Interval {
   std::optional<source::Surface> candidate;
   source::ProjectionPlace place;
   ::scene_feed::live_policy::CameraOffsets offsets;
-  bool pending = false, depth = false, camera = false, motion = false;
+  bool pending = false, depth = false, camera = false, motion = false, hudless = false;
 };
 inline Interval window;
 inline std::atomic_bool capture_roots{false};
@@ -86,6 +88,7 @@ inline bool Reset() noexcept {
   owner = {};
   window = {};
   source::observer.Clear();
+  layers12::Stop();
   embedded12::Reset();
   return Remove();
 }
@@ -101,8 +104,15 @@ inline void Begin(std::span<const uintptr_t> buffers) {
       {.epoch = window.route, .sequence = window.sequence}, *window.candidate, window.generation, buffers);
   capture_roots.store(watched && window.camera, std::memory_order_release);
   recording = window.token != 0;
-  if (recording && Dispatch::entry.slot.installed_address
-      && (window.depth || window.motion || window.camera)) embedded12::Begin(static_cast<uintptr_t>(owner.queue));
+  if (recording && window.hudless) {
+    layers12::Collect();
+    if (!layers12::stream.sources) layers12::stream.Watch(window.chain);
+    layers12::observing.store(layers12::watching.load(std::memory_order_acquire), std::memory_order_release);
+  } else {
+    layers12::Stop();
+  }
+  if (recording && (window.hudless || (Dispatch::entry.slot.installed_address
+      && (window.depth || window.motion || window.camera)))) embedded12::Begin(static_cast<uintptr_t>(owner.queue));
 }
 
 inline Candidate SealObserved(std::unique_lock<std::recursive_mutex>& guard, uintptr_t displayed) {
@@ -225,6 +235,12 @@ inline Candidate SealObserved(std::unique_lock<std::recursive_mutex>& guard, uin
 
 inline Candidate Seal(std::unique_lock<std::recursive_mutex> guard, uintptr_t displayed) {
   auto result = SealObserved(guard, displayed);
+  if (layers12::observing.exchange(false, std::memory_order_acq_rel) && window.hudless) {
+    result.layer = layers12::stream.Take(displayed, result.nothing_over);
+    if (result.layer && !result.submission.owns_lock()) result.submission = std::move(guard);
+  } else if (layers12::stream.sources) {
+    layers12::Stop();
+  }
   result.camera_direction_known = result.camera && result.direction_known;
   result.camera_reversed = result.reversed;
   const auto identified = embedded12::Seal(displayed, window.sequence);
@@ -307,16 +323,30 @@ inline void DestroyDevice(api::device* device) noexcept {
 
 inline void DestroyQueue(api::command_queue* queue) noexcept {
   const std::lock_guard guard(order);
+  layers12::completions.erase(reinterpret_cast<Queue*>(static_cast<uintptr_t>(queue->get_native())));
   if (owner.queue && owner == source::SourceIdentity(queue)) Reset();
 }
 
 inline void ResetList(api::command_list* list) noexcept {
+  if (auto* layer = embedded12::Dx12(list->get_device()) ? list->get_private_data<layers12::Recording>() : nullptr;
+      layer && layer->generation) {
+    const std::lock_guard guard(order);
+    submission::OnCommandListReset(embedded12::Native(list));
+    *layer = {};
+    if (layers12::retirement.pending.load(std::memory_order_acquire)) layers12::Collect();
+  }
   if (any_predication.load(std::memory_order_acquire)) Predicate(reinterpret_cast<List*>(static_cast<uintptr_t>(list->get_native())), false);
   embedded12::ResetList(list);
   events::OnResetList(list);
 }
 
 inline void DestroyList(api::command_list* list) noexcept {
+  if (embedded12::Dx12(list->get_device()) && list->get_private_data<layers12::Recording>()) {
+    const std::lock_guard guard(order);
+    submission::OnCommandListDestroyed(embedded12::Native(list));
+    list->destroy_private_data<layers12::Recording>();
+    if (layers12::retirement.pending.load(std::memory_order_acquire)) layers12::Collect();
+  }
   if (any_predication.load(std::memory_order_acquire)) Predicate(reinterpret_cast<List*>(static_cast<uintptr_t>(list->get_native())), false);
   embedded12::ResetList(list);
   events::OnDestroyList(list);
@@ -333,32 +363,50 @@ inline void OnExecute(api::command_queue* queue, api::command_list* list) noexce
   events::OnExecute(queue, list);
 }
 
-inline bool Copy(api::command_list* list, api::resource, api::resource destination) noexcept {
+inline void Overwrite(api::command_list* list, api::resource destination) noexcept {
   if (source::SceneDepthArmed() || capture_velocity.load(std::memory_order_acquire)) {
     events::Observe([&] { source::observer.DepthOverwrite(events::ListKey(list), destination.handle); });
   }
+}
+
+inline bool CopyTexture(api::command_list* list, api::resource src, uint32_t from, const api::subresource_box* source_box,
+                        api::resource dest, uint32_t to, const api::subresource_box* target_box, api::filter_mode filter) noexcept {
+  if (layers12::Active() && Unpredicated(embedded12::Native(list))) {
+    layers12::CopyRegion12(list, src, from, source_box, dest, to, target_box, filter);
+  }
+  Overwrite(list, dest);
   return false;
 }
 
-inline bool CopyTexture(api::command_list* list, api::resource src, uint32_t, const api::subresource_box*,
-                        api::resource dest, uint32_t, const api::subresource_box*, api::filter_mode) noexcept {
-  return Copy(list, src, dest);
+inline bool Copy(api::command_list* list, api::resource src, api::resource dest) noexcept {
+  return CopyTexture(list, src, 0, nullptr, dest, 0, nullptr, {});
 }
 
-inline bool BufferToTexture(api::command_list* list, api::resource src, uint64_t, uint32_t, uint32_t,
+inline void ReplaceSubresource(api::command_list* list, api::resource dest) noexcept {
+  Overwrite(list, dest);
+  if (layers12::Active()) {
+    layers12::GuardHook([&] {
+      layers12::Invalidate(list, reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(dest.handle)), nullptr);
+    });
+  }
+}
+
+inline bool BufferToTexture(api::command_list* list, api::resource, uint64_t, uint32_t, uint32_t,
                             api::resource dest, uint32_t, const api::subresource_box*) noexcept {
-  return Copy(list, src, dest);
+  ReplaceSubresource(list, dest);
+  return false;
 }
 
-inline bool Resolve(api::command_list* list, api::resource src, uint32_t, const api::subresource_box*,
+inline bool Resolve(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
                     api::resource dest, uint32_t, uint32_t, uint32_t, uint32_t, api::format) noexcept {
-  return Copy(list, src, dest);
+  ReplaceSubresource(list, dest);
+  return false;
 }
 
 inline bool ClearColor(api::command_list* list, api::resource_view view, const float*, uint32_t,
                        const api::rect*) noexcept {
   if (view.handle && capture_velocity.load(std::memory_order_acquire)) {
-    Copy(list, {}, list->get_device()->get_resource_from_view(view));
+    Overwrite(list, list->get_device()->get_resource_from_view(view));
   }
   return false;
 }
@@ -370,7 +418,7 @@ inline void BeginPass(api::command_list* list, uint32_t count, const api::render
   // The store/resolve policy of an explicit pass is independent of OM bindings.
   events::Observe([&] { source::observer.BindVelocity(events::ListKey(list), {}); });
   for (uint32_t i = 0; colors && i < count; ++i) {
-    if (colors[i].view.handle) Copy(list, {}, list->get_device()->get_resource_from_view(colors[i].view));
+    if (colors[i].view.handle) Overwrite(list, list->get_device()->get_resource_from_view(colors[i].view));
   }
 }
 
@@ -413,6 +461,14 @@ inline void Observe(bool enabled) {
   NR_BRIDGE_DEPTH_EVENT(init_pipeline_layout, embedded12::InitLayout)
   NR_BRIDGE_DEPTH_EVENT(destroy_pipeline_layout, embedded12::DestroyLayout)
   NR_BRIDGE_DEPTH_EVENT(init_pipeline, embedded12::InitPipeline)
+  NR_BRIDGE_DEPTH_EVENT(init_pipeline, layers12::PipelineCreated)
+  NR_BRIDGE_DEPTH_EVENT(destroy_resource, layers12::DestroyResource)
+  NR_BRIDGE_DEPTH_EVENT(bind_pipeline, layers12::BindPipeline)
+  NR_BRIDGE_DEPTH_EVENT(bind_viewports, layers12::Viewport)
+  NR_BRIDGE_DEPTH_EVENT(bind_render_targets_and_depth_stencil, layers12::Bind12)
+  NR_BRIDGE_DEPTH_EVENT(begin_render_pass, layers12::BeginPass)
+  NR_BRIDGE_DEPTH_EVENT(bind_descriptor_tables, layers12::Tables)
+  NR_BRIDGE_DEPTH_EVENT(clear_render_target_view, layers12::Clear12)
   NR_BRIDGE_DEPTH_EVENT(destroy_pipeline, embedded12::DestroyPipeline)
   NR_BRIDGE_DEPTH_EVENT(update_descriptor_tables, embedded12::Update)
   NR_BRIDGE_DEPTH_EVENT(copy_descriptor_tables, embedded12::CopyDescriptors)
@@ -473,7 +529,12 @@ inline void Shutdown() {
 
 inline void Forget(reshade::api::swapchain* chain) noexcept {
   const std::lock_guard guard(detail::order);
-  if (detail::window.chain == chain) detail::Reset();
+  if (detail::window.chain == chain) {
+    detail::Reset();
+  } else if (!detail::window.chain && detail::submit.slot.installed_address) {
+    layers12::Collect();
+    if (!layers12::retirement.pending.load(std::memory_order_acquire)) detail::submit.Remove();
+  }
 }
 
 inline void Feedback(reshade::api::swapchain* chain, uint64_t route, const MotionFeedback& result) noexcept {
@@ -484,9 +545,10 @@ inline void Feedback(reshade::api::swapchain* chain, uint64_t route, const Motio
 }
 
 inline Candidate Present(reshade::api::command_queue* queue, reshade::api::swapchain* chain,
-                         bool demand, uint64_t route, bool camera = false, bool motion = false) noexcept {
+                         bool demand, uint64_t route, bool camera = false, bool motion = false,
+                         bool hudless = false, bool redraw = false) noexcept {
   using namespace detail;
-  if (!chain || !queue || (!demand && !camera && !motion) || !route || queue->get_device()->get_api() != api::device_api::d3d12
+  if (!chain || !queue || (!demand && !camera && !motion && !hudless) || !route || queue->get_device()->get_api() != api::device_api::d3d12
       || chain->get_device() != queue->get_device()) {
     Forget(chain);
     return {};
@@ -509,6 +571,10 @@ inline Candidate Present(reshade::api::command_queue* queue, reshade::api::swapc
     window.depth = demand;
     window.camera = camera;
     window.motion = motion;
+    // Feedback is for the previous submitted image of this route, before
+    // Take replaces its weak reference with the new presentation.
+    if (window.hudless && hudless && redraw) layers12::stream.RedrawLast();
+    window.hudless = hudless;
     return Seal(std::move(guard), static_cast<uintptr_t>(displayed));
   } catch (...) {
     Forget(chain);

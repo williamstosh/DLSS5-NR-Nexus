@@ -137,6 +137,9 @@ struct SceneDeliveryEx {
   // An older add-on leaves this former padding byte untouched.
   uint8_t layer = 0;
   static constexpr uint8_t NOTHING_OVER = 0x51;
+  // Feedback for a submitted offscreen image that needs the game's
+  // display transform. A quiet frame has no separate texture.
+  static constexpr uint8_t REDRAW = 0x52;
   bool NothingOver() const noexcept { return layer == NOTHING_OVER; }
   // The x64 query already pads to the next fence pointer.
   SceneLens::Kind projection = SceneLens::Kind::UNKNOWN;

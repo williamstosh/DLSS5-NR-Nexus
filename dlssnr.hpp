@@ -208,6 +208,7 @@
 #include "bridge/scene_reprojection.hpp"
 #include "scene_feed.hpp"
 #include "temporal/scene_layer_policy_dx11.hpp"
+#include "third_party/mfg-unlocker/source/native/scene_feed/layer_probe.h"
 #include "temporal/scene_layer_policy_dx12.hpp"
 #include "temporal/scene_depth_request_dx12.hpp"
 #include "temporal/nr_inline_dx12.hpp"

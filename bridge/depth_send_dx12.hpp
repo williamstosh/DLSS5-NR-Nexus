@@ -45,6 +45,7 @@ class DepthSend12 {
     ComPtr<ID3D12Resource> source, target, scratch;
     ComPtr<ID3D12Resource> velocity, shared_velocity;
     ComPtr<ID3D12Resource> before_ui, shared_ui;
+    std::shared_ptr<void> layer_lease;
   };
   std::array<std::array<Slot, 2>, SLOT_COUNT> slots_;
   ComPtr<ID3D12RootSignature> layout_;
@@ -125,6 +126,7 @@ class DepthSend12 {
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(slot.scratch.ReleaseAndGetAddressOf())));
   }
 
+ public:
   static void Copy(ID3D12GraphicsCommandList* list, ID3D12Resource* source, D3D12_RESOURCE_STATES state,
                    ID3D12Resource* target, D3D12_RESOURCE_STATES restore, UINT mip, const D3D12_BOX* box) noexcept {
     const auto read = (state & D3D12_RESOURCE_STATE_COPY_SOURCE) ? state : D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -138,7 +140,6 @@ class DepthSend12 {
     Transition(list, source, mip, read, state);
   }
 
- public:
   DepthFrame Record(const Channel& channel, ScenePlaneExports& planes, ID3D12Device* device,
                     ID3D12GraphicsCommandList* list, uint32_t index, DepthDemand demand,
                     ID3D12Resource* source, uint64_t generation, bool reversed, DepthArea12 area = {}) noexcept {
@@ -277,7 +278,8 @@ class DepthSend12 {
   }
   uint64_t RecordHudless(const Channel& channel, ScenePlaneExports& planes, ID3D12Device* device,
                          ID3D12GraphicsCommandList* list, uint32_t index, ID3D12Resource* source,
-                         D3D12_RESOURCE_STATES state, PlaneArea12 area = {}) noexcept {
+                         D3D12_RESOURCE_STATES state, PlaneArea12 area = {},
+                         std::shared_ptr<void> layer_lease = {}) noexcept {
     const auto desc = source->GetDesc();
     const auto& route = channel.session->route;
     const bool typeless = (desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS && route.format == DXGI_FORMAT_R16G16B16A16_FLOAT)
@@ -289,6 +291,7 @@ class DepthSend12 {
     auto& slot = slots_[index][0];
     slot.before_ui = source;
     slot.shared_ui = dst.image;
+    slot.layer_lease = std::move(layer_lease);
     const D3D12_BOX box{area.x, area.y, 0, area.x + route.width, area.y + route.height, 1};
     Copy(list, source, state, dst.image, D3D12_RESOURCE_STATE_COMMON, area.subresource, &box);
     return planes.Hudless12(index);
@@ -306,6 +309,7 @@ class DepthSend12 {
       slot.shared_velocity.Reset();
       slot.before_ui.Reset();
       slot.shared_ui.Reset();
+      slot.layer_lease.reset();
     }
   }
 };

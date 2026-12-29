@@ -268,7 +268,9 @@ struct alignas(64) Session {
   std::array<uint64_t, SLOT_COUNT> hudless{};
   std::array<SceneLens, SLOT_COUNT> lenses{};
   static constexpr LONG HUDLESS = 8;
+  static constexpr LONG HUDLESS_REDRAW = 16;
   bool RequestedHudless() const noexcept { return (discover_requested & HUDLESS) != 0; }
+  bool RequestedHudlessRedraw() const noexcept { return (discover_requested & HUDLESS_REDRAW) != 0; }
 
   // Published with the frame, while the producer owns this mailbox.
   void PublishHudless(uint32_t slot, uint64_t texture, bool nothing_over = false) noexcept {

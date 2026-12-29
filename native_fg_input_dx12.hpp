@@ -180,36 +180,14 @@ inline D3D12_RESOURCE_DESC GuideCopyShape(D3D12_RESOURCE_DESC source, bool depth
 inline std::array<std::vector<std::shared_ptr<Copy>>, static_cast<size_t>(Role::COUNT)> pools;
 inline std::shared_ptr<Copy> AcquireFromPool(std::vector<std::shared_ptr<Copy>>& pool, ID3D12Device* device,
                                              D3D12_RESOURCE_DESC shape, bool edited, bool target = false) {
-  auto entry = std::ranges::find_if(pool, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
-  if (entry == pool.end()) {
-    if (pool.size() >= StreamlineViewportState::kFrames) return {};
-    pool.push_back(std::make_shared<Copy>());
-    entry = pool.end() - 1;
+  const auto flags = (edited ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                             : target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE);
+  auto copy = scene_layers::AcquireSnapshot<StreamlineViewportState::kFrames>(
+      pool, device, shape, flags, edited ? &SupportsCodecFormat : nullptr);
+  if (copy) {
+    copy->read = {};
   }
-  auto& copy = **entry;
-  if (copy.image) {
-    const auto existing = copy.image->GetDesc();
-    ComPtr<ID3D12Device> owner;
-    if (existing.Width != shape.Width || existing.Height != shape.Height || existing.Format != shape.Format
-        || FAILED(copy.image->GetDevice(IID_PPV_ARGS(&owner))) || device != owner.Get()) {
-      copy.image.Reset();
-      copy.heap.Reset();
-    }
-  }
-  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  if (!copy.image) {
-    if (edited && !SupportsCodecFormat(device, shape.Format)) return {};
-    D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-    shape.Flags = edited ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-        : target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
-    shape.Alignment = 0;
-    shape.MipLevels = 1;
-    shape.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shape,
-            read, nullptr, IID_PPV_ARGS(&copy.image)))) return {};
-  }
-  copy.read = {};
-  return *entry;
+  return copy;
 }
 
 inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESOURCE_DESC shape) {
