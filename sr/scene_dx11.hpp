@@ -17,6 +17,9 @@
 #include "../scene_feed.hpp"
 #include "../temporal/scene_audit_dx11.hpp"
 #include "../temporal/scene_camera_dx11.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "../temporal/scene_capture_dx11.hpp"
+#endif
 #include "../temporal/scene_engine.hpp"
 #include "../temporal/scene_graph_dx11.hpp"
 #include "../temporal/scene_ue4_dx11.hpp"
@@ -1124,6 +1127,12 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   // GPU verification before any result can reach the game's history.
   const bool exposure_pair = previous.pre_exposure_known && fields.pre_exposure_known;
   const bool motion_history = use_audit ? stream->continuous : fields.Follows(previous);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (!use_audit && resources.capture_session) {
+    feed::internal::CaptureDecoded(context, resources.capture_session, fields,
+                                   motion_history ? previous.frame.sequence : 0);
+  }
+#endif
   // Only a temporal color writer needs to reconcile exposure histories.
   const bool continuous = motion_history && !previous.game_reset && (use_audit || pass.qpc > stream->qpc)
       && (!exposure_pair || std::abs(fields.history_pre_exposure_scale * previous.pre_exposure - fields.pre_exposure)
@@ -1191,7 +1200,11 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
           .pre_exposure = fields.scene_linear ? 1.f : fields.pre_exposure,
           .frame_time_ms = stream->qpc ? static_cast<float>(1000.0 * (pass.qpc - stream->qpc) / frequency.QuadPart) : 0.f,
           .hdr = true, .auto_exposure = true, .depth_inverted = scene_depth::NORMALIZED_INVERTED, .reset = reset,
-          .discovered_motion = fields.discovered_motion};
+          .discovered_motion = fields.discovered_motion,
+#if defined(NR_NEXUS_DEV_CONTROL)
+          .scene_epoch = pass.frame.epoch, .scene_sequence = pass.frame.sequence, .scene_pass = pass.index,
+#endif
+      };
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto evaluate_start = output_framerate::NowNs();
 #endif

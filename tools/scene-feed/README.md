@@ -79,6 +79,14 @@ Jitter alone cannot establish camera motion. `motion_sources` counts game-writte
 captured region, including explicitly encoded zero. Residuals above half a pixel distinguish disagreement
 with the camera prediction. A moving object needs separate evidence. A camera rule cannot verify it.
 
+During a DEV [DX11 capture](../game-test/README.md#scene-feed-采集dev), a UE4 dispatch decoded by the active
+Scene Feed path also saves `decoded.motion_plane` (RG16F, previous UV minus current UV) and
+`decoded.coverage_plane` (R8_UINT, 2 game, 1 camera, 0 missing). Compare the same coordinates in the raw
+`t3` crop and these planes. Both clips stop at the active render bounds. The `motion`, `coverage` and `depth`
+identifiers refer to the private D3D11 textures in this process. `reference_frame` identifies the matched
+history input, or is null. `camera_known` only reports CPU camera validation. Match the stream, frame,
+pass and resource to a separate SDK receipt to establish consumption.
+
 For TAAU, scene color, depth, velocity and jitter use the active render grid. The history texture
 uses the output grid. Equal file dimensions may cover different regions of these grids. The analyzer
 checks the input bounds, history allocation and output size against the bound constants. Replaying a rule
@@ -236,6 +244,12 @@ PowerShell 入口在普通与 DEV 两种配置下用 D3D11 WARP 检查合成采�
 仅在 `t3.r == 0` 的空洞内使用正值设备深度和前帧变换矩阵。比较两张带光栅抖动的输入色时叠加前帧减当帧的抖动差，
 同区域比较错帧、反向、仅抖动和抖动反向。仅抖动的帧对不计入相机运动。`motion_sources` 按整个采样区域统计游戏写入的速度，
 包括显式编码的零速度。与相机预测相差半像素以上的数量单列，动态物体仍需独立验证。
+
+使用 DEV [DX11 采集](../game-test/README.md#scene-feed-采集dev)时，若当前 Scene Feed 实际解码了该 UE4 调用，
+同帧文件还会保存 `decoded.motion_plane`（RG16F，前帧 UV 减本帧 UV）和 `decoded.coverage_plane`
+（R8_UINT，2 为游戏写入、1 为相机重建、0 为缺失）。两张裁片在有效渲染区边界截断，按相同坐标与原始 `t3` 对照。
+`motion`、`coverage`、`depth` 是本进程内的私有 D3D11 纹理标识。`reference_frame` 记录匹配的历史输入帧，未匹配时为 null。
+`camera_known` 只反映 CPU 相机校验结果。实际消费需用流、帧、Pass 及资源标识关联对应 SDK 回执。
 
 TAAU 的场景色、深度、速度及抖动按有效渲染尺寸计算，历史纹理使用输出尺寸。即使文件尺寸相同，裁片对应的画面范围也可能不同。
 分析器会根据绑定常量核对输入边界、历史纹理分配尺寸和有效输出尺寸。规则回放要求尺寸和着色器签名一致，

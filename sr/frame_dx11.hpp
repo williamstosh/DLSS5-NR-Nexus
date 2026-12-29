@@ -38,6 +38,10 @@ struct FrameDx11 {
   // TEMPORAL only. A complete game field can be native even after format
   // conversion. A field filled by camera reprojection is reconstructed.
   bool discovered_motion = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t scene_epoch = 0, scene_sequence = 0;
+  uint32_t scene_pass = 0;
+#endif
 };
 
 using DispatchFnDx11 = DispatchResult (*)(const FrameDx11&) noexcept;

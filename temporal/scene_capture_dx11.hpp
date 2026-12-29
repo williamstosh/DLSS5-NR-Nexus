@@ -3,6 +3,8 @@
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 
+#include <algorithm>
+#include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <format>
@@ -11,6 +13,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -27,8 +30,19 @@ struct Plane {
   bool buffer = false;
   uint32_t x = 0, y = 0, width = 0, height = 0, pitch = 0;
   uint32_t offset = 0, first_row = 0;
+  DXGI_FORMAT decoded_format = DXGI_FORMAT_UNKNOWN;
   ComPtr<ID3D11Resource> staging;
   std::unique_ptr<uint8_t[]> data;
+
+  bool Copy(ID3D11DeviceContext* context, ID3D11Device* device, ID3D11Texture2D* source, UINT subresource,
+            const D3D11_TEXTURE2D_DESC& desc, bool whole) noexcept {
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) return false;
+    const D3D11_BOX box{x, y, 0, x + width, y + height, 1};
+    context->CopySubresourceRegion(texture.Get(), 0, 0, 0, 0, source, subresource, whole ? nullptr : &box);
+    staging = std::move(texture);
+    return true;
+  }
 };
 
 struct Sample {
@@ -36,6 +50,12 @@ struct Sample {
   std::vector<Plane> planes;
   ComPtr<ID3D11Query> finished;
   uint64_t staging_bytes = 0, file_bytes = 0;
+  struct {
+    uintptr_t motion = 0, coverage = 0, depth = 0;
+    uint32_t width = 0, height = 0;
+    uint64_t reference_frame = 0;
+    bool game_reset = false, camera_known = false;
+  } decoded;
 };
 
 struct Candidate {
@@ -153,14 +173,12 @@ inline void CapturePass(ID3D11DeviceContext* context, uint64_t session, const Pa
       if (bpp == 0 || !reserve(uint64_t{desc.Width} * desc.Height * bpp, uint64_t{width} * height * bpp)) {
         return job.Fail("texture_budget");
       }
-      ComPtr<ID3D11Texture2D> staging;
-      if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging))) return job.Fail("texture_staging");
-      const D3D11_BOX box{x, y, 0, x + width, y + height, 1};
-      context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, resources.inputs[i].Get(), input.mip,
-                                     input.depth_stencil ? nullptr : &box);
-      sample.planes.push_back({.slot = i, .x = x, .y = y, .width = width, .height = height, .pitch = width * bpp,
-                               .offset = (input.depth_stencil ? x * bpp : 0),
-                               .first_row = (input.depth_stencil ? y : 0), .staging = staging});
+      Plane plane{.slot = i, .x = x, .y = y, .width = width, .height = height, .pitch = width * bpp,
+                  .offset = (input.depth_stencil ? x * bpp : 0), .first_row = (input.depth_stencil ? y : 0)};
+      if (!plane.Copy(context, device.Get(), resources.inputs[i].Get(), input.mip, desc, input.depth_stencil)) {
+        return job.Fail("texture_staging");
+      }
+      sample.planes.push_back(std::move(plane));
     }
 
     ComPtr<ID3D11DeviceContext1> ranged;
@@ -203,6 +221,65 @@ inline void CapturePass(ID3D11DeviceContext* context, uint64_t session, const Pa
     job.total_bytes += sample.file_bytes;
     job.pending.push_back(std::move(sample));
     ++job.captured;
+  } catch (...) {
+    job.Fail("capture_allocation");
+  }
+}
+
+// Only the decoder that saw this captured dispatch can append its private
+// output. Keep the raw t3 origin even when its allocation exceeds the active grid.
+inline void CaptureDecoded(ID3D11DeviceContext* context, uint64_t session, const ue4::Fields& fields,
+                           uint64_t reference_frame) noexcept {
+  std::unique_lock lock(capture_state.mutex);
+  auto& job = capture_state.request;
+  if (job.id != session || job.pending.empty()) return;
+  auto& sample = job.pending.back();
+  const auto& pass = sample.pass;
+  if (pass.frame.epoch != fields.frame.epoch || pass.frame.sequence != fields.frame.sequence
+      || pass.index != fields.pass_index || sample.decoded.motion) return;
+  try {
+    const auto raw = std::ranges::find_if(sample.planes, [](const Plane& plane) {
+      return !plane.buffer && plane.slot == 3;
+    });
+    if (raw == sample.planes.end() || raw->x >= fields.width || raw->y >= fields.height) return;
+    const auto x = raw->x, y = raw->y;
+    const auto width = std::min(raw->width, fields.width - x);
+    const auto height = std::min(raw->height, fields.height - y);
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    const D3D11_QUERY_DESC query{.Query = D3D11_QUERY_EVENT};
+    ComPtr<ID3D11Query> finished;
+    if (FAILED(device->CreateQuery(&query, &finished))) return job.Fail("completion_query");
+    for (auto* source : {fields.motion.Get(), fields.coverage.Get()}) {
+      D3D11_TEXTURE2D_DESC desc{};
+      source->GetDesc(&desc);
+      const auto pitch = reshade::api::format_row_pitch(static_cast<reshade::api::format>(desc.Format), width);
+      const auto bytes = uint64_t{pitch} * height;
+      if (!pitch || job.queue_bytes + 2 * bytes > QUEUE_LIMIT || job.total_bytes + bytes > SESSION_LIMIT) {
+        return job.Fail("texture_budget");
+      }
+      desc.Width = width;
+      desc.Height = height;
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.BindFlags = 0;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      Plane plane{.x = x, .y = y, .width = width, .height = height, .pitch = pitch, .decoded_format = desc.Format};
+      if (!plane.Copy(context, device.Get(), source, 0, desc, false)) return job.Fail("texture_staging");
+      sample.planes.push_back(std::move(plane));
+      sample.staging_bytes += bytes;
+      sample.file_bytes += bytes;
+      job.queue_bytes += 2 * bytes;
+      job.total_bytes += bytes;
+    }
+    // The original event only covers the raw inputs. Retire both sets
+    // through the same nonblocking reader after the last decoded copy.
+    context->End(finished.Get());
+    sample.finished = std::move(finished);
+    sample.decoded = {.motion = reinterpret_cast<uintptr_t>(fields.motion.Get()),
+                      .coverage = reinterpret_cast<uintptr_t>(fields.coverage.Get()),
+                      .depth = reinterpret_cast<uintptr_t>(fields.depth.Get()),
+                      .width = fields.width, .height = fields.height, .reference_frame = reference_frame,
+                      .game_reset = fields.game_reset, .camera_known = fields.camera_known};
   } catch (...) {
     job.Fail("capture_allocation");
   }
@@ -383,6 +460,14 @@ inline bool SaveCapture(const std::filesystem::path& directory) {
         record["outputs"].push_back(describe(pass.outputs[i], pass.compute ? "uav" : "rtv"));
       }
       record["output"] = record["outputs"][0];
+      const auto& decoded = sample.decoded;
+      if (decoded.motion) {
+        record["decoded"] = {{"type", "ue4"}, {"width", decoded.width}, {"height", decoded.height},
+                             {"motion", decoded.motion}, {"coverage", decoded.coverage}, {"depth", decoded.depth},
+                             {"game_reset", decoded.game_reset}, {"camera_known", decoded.camera_known},
+                             {"reference_frame", (decoded.reference_frame ? nlohmann::json(decoded.reference_frame)
+                                                                          : nlohmann::json(nullptr))}};
+      }
       const auto write = [&](const std::string& name, const void* data, size_t bytes) {
         const auto path = directory / name;
         if (std::filesystem::exists(path, ec) || ec) return false;
@@ -398,6 +483,12 @@ inline bool SaveCapture(const std::filesystem::path& directory) {
           name = std::format("{}-b{}.bin", prefix, plane.slot);
           record["constant_buffers"].push_back({{"slot", plane.slot}, {"offset", plane.offset},
                                                 {"size", plane.pitch}, {"file", name}});
+        } else if (plane.decoded_format != DXGI_FORMAT_UNKNOWN) {
+          const bool mask = plane.decoded_format == DXGI_FORMAT_R8_UINT;
+          name = std::format("{}-{}.bin", prefix, mask ? "coverage" : "motion");
+          record["decoded"][mask ? "coverage_plane" : "motion_plane"] = {
+              {"file", name}, {"format", uint32_t(plane.decoded_format)}, {"x", plane.x}, {"y", plane.y},
+              {"width", plane.width}, {"height", plane.height}, {"row_pitch", plane.pitch}};
         } else {
           const auto& surface = pass.inputs[plane.slot];
           name = std::format("{}-t{}.bin", prefix, surface.slot);

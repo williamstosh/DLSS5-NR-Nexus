@@ -221,6 +221,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
 
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (window.capture != 0) {
+    resources.capture_session = window.capture;
     CapturePass(context, window.capture, pass, resources, window.observer == nullptr);
   }
   if (!match) return false;

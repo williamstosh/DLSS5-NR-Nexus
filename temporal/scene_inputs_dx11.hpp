@@ -134,6 +134,9 @@ struct Resources {
   // Compact arrays follow Pass::inputs and Pass::outputs, not register numbers.
   std::array<ComPtr<ID3D11Texture2D>, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> inputs;
   std::array<ComPtr<ID3D11Texture2D>, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> outputs;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t capture_session = 0;
+#endif
 };
 
 namespace internal {

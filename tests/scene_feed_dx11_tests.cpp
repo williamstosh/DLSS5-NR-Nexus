@@ -1,8 +1,11 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include <d3d11sdklayers.h>
 #include <d3dcompiler.h>
+#include <DirectXPackedVector.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -318,7 +321,8 @@ float4 PS(float4 p : SV_Position) : SV_Target { return Read(uint2(p.xy)); }
   for (uint64_t sequence = 6; sequence <= 8; ++sequence) {
     std::ifstream stream(directory / std::format("{}-1.json", sequence));
     const auto record = nlohmann::json::parse(stream);
-    Check(record["frame"] == sequence && record["bindings_complete"] && record["inputs"].size() == 4
+    Check(record["frame"] == sequence && record["bindings_complete"] && !record.contains("decoded")
+          && record["inputs"].size() == 4
           && record["constant_buffers"].size() == 2 && record["candidates"].size() == 4, "manifest");
     for (const auto& plane : record["candidates"]) {
       std::ifstream file(directory / plane["file"].get<std::string>(), std::ios::binary);
@@ -515,6 +519,64 @@ float4 PS(float4 p : SV_Position) : SV_Target { return Read(uint2(p.xy)); }
   OnPresent(context.Get(), 114, WIDTH, HEIGHT, true, 13);
   Check(!dispatch() && seen.shader.crc32 == ue4::TAAU_SHADER_CRC32 && ue4::Matches(seen),
         "dual observer sees the actual TAAU bindings after capture is turned off");
+  Check(ArmCapture(1, ue4::TAAU_SHADER_CRC32, 4, 2), "arm paired raw and decoded crop");
+  OnPresent(context.Get(), 115, WIDTH, HEIGHT, true, 13);
+  dispatch();
+  OnPresent(context.Get(), 116, WIDTH, HEIGHT, true, 13);
+  const D3D11_BOX pair{6, 3, 0, 8, 4, 1};
+  const std::array<std::array<uint16_t, 4>, 2> packed{{{49119, 40943, 0, 0}, {32767, 32767, 0, 0}}};
+  context->UpdateSubresource(taau.resources.inputs[3].Get(), 0, &pair, packed.data(), sizeof(packed), 0);
+  Check(!dispatch() && CaptureStatus()["captured"] == 1, "raw TAAU input queued");
+  const auto session = internal::state.current.capture;
+  ue4::Decoder decoder;
+  ue4::Fields decoded;
+  Check(decoder.Decode(context.Get(), seen, taau.resources, &decoded), "decode captured dispatch");
+  auto wrong = decoded;
+  ++wrong.frame.epoch;
+  internal::CaptureDecoded(context.Get(), session, wrong, 116);
+  wrong = decoded;
+  ++wrong.pass_index;
+  internal::CaptureDecoded(context.Get(), session, wrong, 116);
+  internal::CaptureDecoded(context.Get(), session, decoded, 0);
+  context->Flush();
+  for (uint64_t i = 117; i < 144 && CaptureStatus()["pending"] != 0; ++i) {
+    Sleep(1);
+    OnPresent(context.Get(), i, WIDTH, HEIGHT, true, 13);
+  }
+  const auto paired = std::filesystem::path(std::format("capture-{}", session));
+  Check(CaptureStatus()["ready"] == 1 && SaveCapture(paired), "save decoded guides with raw inputs");
+  std::ifstream manifest(paired / std::format("{}-{}.json", seen.frame.sequence, seen.index));
+  const auto record = nlohmann::json::parse(manifest);
+  const auto& guides = record.at("decoded");
+  Check(guides["type"] == "ue4" && guides["width"] == WIDTH / 2 && guides["height"] == HEIGHT / 2
+        && guides["reference_frame"].is_null() && guides["camera_known"] && !guides["game_reset"].get<bool>()
+        && guides["motion"] == reinterpret_cast<uintptr_t>(decoded.motion.Get())
+        && guides["coverage"] == reinterpret_cast<uintptr_t>(decoded.coverage.Get())
+        && guides["depth"] == reinterpret_cast<uintptr_t>(decoded.depth.Get()), "same dispatch and decoded resources");
+  const auto read_plane = [&](const nlohmann::json& plane, DXGI_FORMAT format, auto* data) {
+    std::ifstream file(paired / plane.at("file").get<std::string>(), std::ios::binary);
+    file.read(reinterpret_cast<char*>(data->data()), sizeof(*data));
+    Check(file.good() && file.peek() == EOF && plane["x"] == 6 && plane["y"] == 3
+          && plane["width"] == 4 && plane["height"] == 2 && plane["format"] == uint32_t(format)
+          && plane["row_pitch"] == sizeof(*data) / 2, "typed TAAU crop");
+  };
+  std::array<std::array<uint16_t, 4>, 8> raw{};
+  std::array<std::array<uint16_t, 2>, 8> motion_crop{};
+  std::array<uint8_t, 8> tags{};
+  const auto& candidates = record.at("candidates");
+  const auto velocity = std::find_if(candidates.begin(), candidates.end(), [](const auto& item) { return item["slot"] == 3; });
+  Check(velocity != candidates.end(), "raw t3 retained");
+  read_plane(*velocity, DXGI_FORMAT_R16G16B16A16_UNORM, &raw);
+  read_plane(guides.at("coverage_plane"), DXGI_FORMAT_R8_UINT, &tags);
+  read_plane(guides.at("motion_plane"), DXGI_FORMAT_R16G16_FLOAT, &motion_crop);
+  using DirectX::PackedVector::XMConvertHalfToFloat;
+  Check(raw[0] == packed[0] && raw[1] == packed[1] && raw[2] == std::array<uint16_t, 4>{}
+        && tags == std::array<uint8_t, 8>{2, 2, 1, 1, 1, 1, 1, 1}
+        && std::abs(XMConvertHalfToFloat(motion_crop[0][0]) + .5f) < .0004f
+        && std::abs(XMConvertHalfToFloat(motion_crop[0][1]) - .25f) < .0004f
+        && std::abs(XMConvertHalfToFloat(motion_crop[1][0])) < 1.e-6f
+        && std::abs(XMConvertHalfToFloat(motion_crop[1][1])) < 1.e-6f
+        && XMConvertHalfToFloat(motion_crop[2][0]) == .03125f, "moving, stationary and camera pixels");
   Reset();
 #endif
   for (uint64_t i = 0; i < info->GetNumStoredMessages(); ++i) {
