@@ -159,7 +159,7 @@ inline void Configure(bool enabled, uint32_t mode) noexcept {
             unsigned(engine_display::normalized), imports.Rejection());
     if (engine_display::direct) return;
   }
-  wgl::ledger.Configure(forced);
+  wgl::ledger.Configure(forced, enabled && !wgl::dxvk_host.load());
   message(level::info, "%s policy=%u installed=%u component=proxy rejected=%s", wgl::Win32::Tag(),
           unsigned(forced), unsigned(wgl::installed.load()), imports.Rejection());
 }

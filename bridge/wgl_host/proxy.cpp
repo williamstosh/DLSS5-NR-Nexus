@@ -23,6 +23,7 @@ namespace companion = bridge::wgl_host;
 
 namespace {
 std::atomic<HMODULE> frontend{nullptr};
+std::atomic<HWND> hot_fullscreen_window{nullptr};
 std::atomic_uint64_t epoch{1};
 std::atomic<DWORD> frontend_bytes{0};
 std::atomic<DWORD> host_bytes{0};
@@ -75,9 +76,25 @@ companion::Swap::Target Current(HDC dc) noexcept {
 template <typename Function>
 BOOL SourceSwap(HDC dc, Function original) noexcept {
   const auto error = GetLastError();
-  companion::Swap scope(Current(dc));
-  SetLastError(error);
-  return original(dc);
+  const auto target = Current(dc);
+  BOOL result;
+  bool outermost;
+  {
+    companion::Swap scope(target);
+    outermost = scope.Outermost();
+    SetLastError(error);
+    result = original(dc);
+  }
+  // The renderer's outer swap has returned, outside the ReShade graphics
+  // callback lock. Restore only the actual source's verified native mode.
+  const auto last_error = GetLastError();
+  auto requested = hot_fullscreen_window.load(std::memory_order_relaxed);
+  if (outermost && result && requested && requested == target.window
+      && hot_fullscreen_window.compare_exchange_strong(requested, nullptr)) {
+    wgl::AdoptExclusive(requested);
+  }
+  SetLastError(last_error);
+  return result;
 }
 
 BOOL WINAPI GameSwap(HDC dc) {
@@ -226,7 +243,13 @@ extern "C" BOOL WINAPI NexusWglControlV1(HMODULE addon, HMODULE host, DWORD requ
 }
 
 extern "C" BOOL WINAPI NexusWglExclusiveV1(HWND window) {
-  return wgl::ReadExclusive(window) || (bridge::engine_display::owner && bridge::engine_display::ledger.OwnsWindow(window));
+  if (wgl::ReadExclusive(window) || (bridge::engine_display::owner && bridge::engine_display::ledger.OwnsWindow(window))) {
+    return TRUE;
+  }
+  if (window && scoped && wgl::ledger.HasNativeHandoff()) {
+    hot_fullscreen_window.store(window, std::memory_order_relaxed);
+  }
+  return FALSE;
 }
 
 extern "C" BOOL WINAPI NexusWglDelegateV1(const void* chain, HDC dc) {

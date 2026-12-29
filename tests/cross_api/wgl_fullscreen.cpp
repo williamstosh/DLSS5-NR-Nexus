@@ -72,6 +72,8 @@ bool carrier = false;
 bool change_during_test = false;
 bool real_mode = false;
 bool refresh_only = false;
+bool simulate_native_switch = false;
+bool fail_native_restore = false;
 LONG test_result = DISP_CHANGE_SUCCESSFUL;
 
 HMODULE Module(const WCHAR* name) {
@@ -156,6 +158,13 @@ LONG WINAPI Original(Mode* mode, DWORD flags) {
     if (change_during_test) real_mode = true;
     if (mode) mode->dmPelsHeight = 7;
     return test_result;
+  }
+  if (simulate_native_switch) {
+    if (mode && flags == CDS_FULLSCREEN) real_mode = true;
+    else if (!flags) {
+      if (fail_native_restore) return DISP_CHANGE_FAILED;
+      real_mode = false;
+    }
   }
   return DISP_CHANGE_SUCCESSFUL;
 }
@@ -316,6 +325,48 @@ void Startup() {
   change_during_test = true;
   Check(host::Change(&mode, CDS_FULLSCREEN) == DISP_CHANGE_FAILED, "racing mode change reported success");
   change_during_test = real_mode = false;
+}
+
+void HotNativeHandoff() {
+  auto mode = Description<DEVMODEA>(1600, 2160);
+  host::ledger.Configure(false, true);
+  simulate_native_switch = true;
+  const auto original = calls;
+  Check(host::Change(&mode, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL && real_mode
+            && calls == original + 1 && !host::ReadExclusive(window_handle)
+            && !host::ledger.HasNativeHandoff(), "Follow did not preserve the real game request");
+  host::ledger.Configure(true, true);
+  Check(host::ledger.HasNativeHandoff() && !host::AdoptExclusive(nullptr), "native handoff not pending");
+  Check(host::AdoptExclusive(window_handle) && !real_mode && calls == original + 2
+            && host::ReadExclusive(window_handle), "actual native display did not restore and transfer ownership");
+  Check(host::Change<DEVMODEA>(nullptr, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL
+            && !host::ReadExclusive(window_handle) && calls == original + 2,
+        "the game's matching restore was not consumed after hot virtualization");
+
+  host::ledger.Configure(false, true);
+  host::Change(&mode, CDS_FULLSCREEN);
+  host::ledger.Configure(true, true);
+  fail_native_restore = true;
+  const auto failure = calls;
+  Check(!host::AdoptExclusive(window_handle) && real_mode && calls == failure + 1
+            && !host::ledger.HasNativeHandoff() && !host::ReadExclusive(window_handle),
+        "failed restore was retried or claimed as virtual");
+  fail_native_restore = false;
+  host::ledger.Configure(false, true);
+  host::Change<DEVMODEA>(nullptr, 0);
+  Check(!real_mode && !host::ReadExclusive(window_handle), "native game restore was not forwarded");
+
+  // A foreign mode change is never converted, even when the monitor happens to
+  // be on the game's window. An ordinary window does not cause a mode change.
+  caller_module = other;
+  host::Change(&mode, CDS_FULLSCREEN);
+  caller_module = game;
+  host::ledger.Configure(true, true);
+  Check(!host::ledger.HasNativeHandoff() && !host::AdoptExclusive(window_handle) && real_mode,
+        "unowned native mode was converted");
+  host::Change<DEVMODEA>(nullptr, 0);
+  host::ledger.Configure(false);
+  simulate_native_switch = false;
 }
 
 void PixelFormat() {
@@ -725,6 +776,7 @@ int main() {
     ShortMode<DEVMODEA>(124, 0x007c0080);
     ShortMode<DEVMODEA>(124, 0x207c00a0);
     ShortMode<DEVMODEW>(188, 0x207c00a0);
+    HotNativeHandoff();
     PixelFormat();
     ArbFormat();
     Dxvk();

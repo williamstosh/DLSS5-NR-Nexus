@@ -11,6 +11,7 @@
 #include <cwchar>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -41,13 +42,22 @@ class WglFullscreen {
     bool dxvk = false;
   };
 
-  enum class Action { ENTER, LEAVE, DECLINED, CHANGED };
+  enum class Action { ENTER, LEAVE, DECLINED, CHANGED, HOT_ENTER };
   enum class Native { ORIGIN, STATE, DISPLAY, MODE, OWNERSHIP };
 
-  void Configure(bool force) noexcept {
+  void Configure(bool force, bool native_handoff = false) noexcept {
     std::lock_guard lock(mutex_);
-    if (force_ != force) ++generation_;
+    if (force_ != force || native_handoff_ != native_handoff) ++generation_;
     force_ = force;
+    native_handoff_ = native_handoff;
+  }
+
+  bool HasNativeHandoff() noexcept {
+    std::lock_guard lock(mutex_);
+    return force_ && native_handoff_ && !pending_ && !owner_.module
+        && std::any_of(native_.begin(), native_.end(), [&](const auto& entry) {
+             return entry.receipt && entry.attempted != generation_;
+           });
   }
 
   bool Forced() noexcept {
@@ -76,7 +86,7 @@ class WglFullscreen {
         && left.dmDisplayFixedOutput == right.dmDisplayFixedOutput;
   }
 
-  static bool ReadDesktop(const WCHAR* name, Display& display, DEVMODEW& normal) noexcept {
+  static bool ReadModes(const WCHAR* name, Display& display, DEVMODEW& normal) noexcept {
     DISPLAY_DEVICEW device{};
     device.cb = sizeof(device);
     for (DWORD index = 0; EnumDisplayDevicesW(nullptr, index, &device, 0); ++index) {
@@ -87,13 +97,15 @@ class WglFullscreen {
       display.primary = primary;
       display.current.dmSize = sizeof(DEVMODEW);
       normal.dmSize = sizeof(normal);
-      // An earlier native request needs a real restore, even if only the
-      // refresh rate differs. Do not claim an already switched display.
       return EnumDisplaySettingsW(display.name, ENUM_CURRENT_SETTINGS, &display.current)
-          && EnumDisplaySettingsW(display.name, ENUM_REGISTRY_SETTINGS, &normal)
-          && SameMode(display.current, normal);
+          && EnumDisplaySettingsW(display.name, ENUM_REGISTRY_SETTINGS, &normal);
     }
     return false;
+  }
+
+  static bool ReadDesktop(const WCHAR* name, Display& display, DEVMODEW& normal) noexcept {
+    // An earlier native request needs a real restore before claiming that display.
+    return ReadModes(name, display, normal) && SameMode(display.current, normal);
   }
 
   // A driver-enumerated mode may include layout fields. Never virtualize
@@ -138,15 +150,15 @@ class WglFullscreen {
     Display before{};
     if (!candidate) {
       if (report) io.Pass(caller.module ? Native::STATE : Native::ORIGIN, mode);
-      return Forward(caller, target, mode, flags, call);
+      return Forward(caller, target, mode, flags, !window && !parameter, call);
     }
     if (!io.Read(target, before)) {
       if (report) io.Pass(Native::DISPLAY, mode);
-      return Forward(caller, target, mode, flags, call);
+      return Forward(caller, target, mode, flags, !window && !parameter, call);
     }
     if (mode && !Supported(*mode, before.current)) {
       if (report) io.Pass(Native::MODE, mode);
-      return Forward(caller, target, mode, flags, call);
+      return Forward(caller, target, mode, flags, !window && !parameter, call);
     }
     if (leave) {
       const auto& original = before.current;
@@ -162,20 +174,20 @@ class WglFullscreen {
           ++generation_;
         }
       }
-      if (!paired) return Forward(caller, target, mode, flags, call);
+      if (!paired) return Forward(caller, target, mode, flags, !window && !parameter, call);
       io.Trace(Action::LEAVE, before, mode, DISP_CHANGE_SUCCESSFUL);
       return DISP_CHANGE_SUCCESSFUL;
     }
     {
       std::lock_guard lock(mutex_);
       candidate = generation == generation_ && (!owner_.module || SameDisplay(before, desktop_))
-          && std::none_of(native_.begin(), native_.end(), [&](const std::wstring& device) {
-               return device.empty() ? before.primary : !_wcsicmp(device.c_str(), before.name);
+          && std::none_of(native_.begin(), native_.end(), [&](const NativeDisplay& entry) {
+               return entry.device.empty() ? before.primary : !_wcsicmp(entry.device.c_str(), before.name);
              });
     }
     if (!candidate) {
       if (report) io.Pass(Native::OWNERSHIP, mode);
-      return Forward(caller, target, mode, flags, call);
+      return Forward(caller, target, mode, flags, !window && !parameter, call);
     }
     Mode copy{};
     const auto bytes = mode->dmSize == sizeof(Mode) ? sizeof(Mode) : offsetof(Mode, dmDisplayFrequency) + sizeof(DWORD);
@@ -204,19 +216,120 @@ class WglFullscreen {
     return status;
   }
 
+  // Called by the actual source's outer WGL Swap after ReShade returns, not
+  // while recording its callbacks or during initial configuration. The
+  // native receipt and current/registered desktop are verified independently.
+  template <typename Io, typename Restore>
+  bool AdoptNative(HWND window, Io& io, Restore restore) {
+    if (!window || !HasNativeHandoff()) return false;
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    const auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) return false;
+    NativeReceipt receipt;
+    uint64_t generation;
+    {
+      std::lock_guard lock(mutex_);
+      if (!force_ || !native_handoff_ || pending_ || owner_.module) return false;
+      const auto found = std::find_if(native_.begin(), native_.end(), [&](const NativeDisplay& entry) {
+        return entry.receipt && entry.attempted != generation_
+               && !_wcsicmp(entry.receipt->entered.name, info.szDevice);
+      });
+      if (found == native_.end()) return false;
+      receipt = *found->receipt;
+      generation = generation_;
+      found->attempted = generation;
+      ++pending_;
+    }
+    Display observed{}, after{};
+    DEVMODEW normal{};
+    bool restored = false;
+    if (ReadModes(receipt.entered.name, observed, normal)
+        && SameDisplay(observed, receipt.entered) && SameMode(normal, receipt.desktop.current)) {
+      auto mode = receipt.desktop.current;
+      const LONG status = SameDisplay(observed, receipt.desktop)
+          ? DISP_CHANGE_SUCCESSFUL : restore(receipt.desktop.name, &mode);
+      restored = status == DISP_CHANGE_SUCCESSFUL && ReadModes(receipt.desktop.name, after, normal)
+          && SameDisplay(after, receipt.desktop) && SameMode(normal, receipt.desktop.current);
+    }
+    {
+      std::lock_guard lock(mutex_);
+      --pending_;
+      restored = restored && force_ && native_handoff_ && generation == generation_;
+      if (restored) {
+        owner_ = receipt.caller;
+        named_ = receipt.named;
+        desktop_ = after;
+        std::erase_if(native_, [&](const NativeDisplay& entry) {
+          return entry.receipt && !_wcsicmp(entry.receipt->entered.name, after.name);
+        });
+        ++generation_;
+      }
+    }
+    if (restored) io.Trace(Action::HOT_ENTER, after, &receipt.entered.current, DISP_CHANGE_SUCCESSFUL);
+    return restored;
+  }
+
  private:
+  struct NativeReceipt {
+    Caller caller;
+    bool named = false;
+    Display desktop, entered;
+  };
+
+  struct NativeDisplay {
+    std::wstring device;
+    std::optional<NativeReceipt> receipt;
+    uint64_t attempted = 0;
+  };
+
+  static bool SameCaller(const Caller& left, const Caller& right) noexcept {
+    return left.module == right.module && left.wide == right.wide && left.extended == right.extended;
+  }
+
   static bool SameDisplay(const Display& left, const Display& right) noexcept {
     return left.primary == right.primary && !_wcsicmp(left.name, right.name) && SameMode(left.current, right.current);
   }
 
   template <typename Mode, typename Call>
-  LONG Forward(Caller caller, const WCHAR* target, Mode* mode, DWORD flags, Call call) {
+  LONG Forward(Caller caller, const WCHAR* target, Mode* mode, DWORD flags, bool source_request, Call call) {
+    const bool enter = source_request && caller.module && !caller.dxvk && mode && flags == CDS_FULLSCREEN;
+    const std::wstring device = target ? target : L"";
+    const auto matches = [&](const NativeDisplay& entry) {
+      return !_wcsicmp(entry.device.c_str(), device.c_str());
+    };
+    std::optional<NativeReceipt> prior;
+    bool observe = false;
+    uint64_t generation;
     {
       std::lock_guard lock(mutex_);
-      ++generation_;
+      generation = ++generation_;
       ++pending_;
+      observe = native_handoff_ && enter;
+      if (observe) {
+        if (const auto found = std::find_if(native_.begin(), native_.end(), matches);
+            found != native_.end() && found->receipt
+            && SameCaller(found->receipt->caller, caller) && found->receipt->named == (target != nullptr)) {
+          prior = found->receipt;
+        }
+      }
+    }
+    Display before{}, desktop{}, entered{};
+    DEVMODEW normal{};
+    bool owned = observe && ReadModes(target, before, normal) && Supported(*mode, before.current);
+    if (owned) {
+      if (SameMode(before.current, normal)) {
+        desktop = before;
+      } else if (prior && SameDisplay(before, prior->entered) && SameMode(normal, prior->desktop.current)) {
+        desktop = prior->desktop;
+      } else {
+        owned = false;
+      }
     }
     const LONG result = call(mode, flags);
+    owned = owned && result == DISP_CHANGE_SUCCESSFUL
+        && ReadModes(target, entered, normal) && !_wcsicmp(before.name, entered.name)
+        && SameMode(normal, desktop.current);
     {
       std::lock_guard lock(mutex_);
       --pending_;
@@ -225,13 +338,15 @@ class WglFullscreen {
         // turned back on in the meantime. Never consume the global Ex commit.
         const bool global = caller.extended && !target && !mode && !flags;
         if (global || (target ? !_wcsicmp(target, desktop_.name) : desktop_.primary)) owner_ = {};
-        const auto device = target ? target : L"";
-        const auto found = std::find_if(native_.begin(), native_.end(), [&](const std::wstring& name) {
-          return !_wcsicmp(name.c_str(), device);
-        });
+        const auto found = std::find_if(native_.begin(), native_.end(), matches);
         if (global) native_.clear();
         else if (mode && (flags & CDS_FULLSCREEN)) {
-          if (found == native_.end()) native_.emplace_back(device);
+          std::optional<NativeReceipt> receipt;
+          if (owned && generation_ == generation) {
+            receipt = NativeReceipt{caller, target != nullptr, desktop, entered};
+          }
+          if (found == native_.end()) native_.push_back({device, receipt});
+          else found->receipt = receipt;
         } else if (!flags || !mode) {
           if (found != native_.end()) native_.erase(found);
         }
@@ -244,7 +359,8 @@ class WglFullscreen {
   uint64_t generation_ = 0;
   unsigned pending_ = 0;
   bool force_ = false;
-  std::vector<std::wstring> native_;
+  bool native_handoff_ = false;
+  std::vector<NativeDisplay> native_;
   Caller owner_{};
   bool named_ = false;
   Display desktop_{};
@@ -349,7 +465,7 @@ struct Win32 {
     static std::atomic_uint reported{0};
     const auto bit = 1u << static_cast<unsigned>(action);
     if (reported.fetch_or(bit) & bit) return;
-    constexpr const char* NAMES[] = {"virtual-enter", "virtual-leave", "test-failed", "state-changed"};
+    constexpr const char* NAMES[] = {"virtual-enter", "virtual-leave", "test-failed", "state-changed", "hot-virtual-enter"};
     reshade::log::message(reshade::log::level::info,
         "%s action=%s display=%ls requested=%lux%lu observed=%lux%lu hz=%lu result=%ld", tag,
         NAMES[static_cast<unsigned>(action)], display.name, mode ? mode->dmPelsWidth : 0ul,
@@ -446,6 +562,19 @@ static void Install() {
 }
 
 BOOL WINAPI ReadExclusive(HWND window) noexcept { return ledger.OwnsWindow(window); }
+
+bool AdoptExclusive(HWND window) noexcept {
+  Win32 io;
+  const auto original = reshade::hooks::call(&ChangeEx<WCHAR, DEVMODEW>);
+  return ledger.AdoptNative(window, io, [&](const WCHAR* name, DEVMODEW* mode) {
+    const auto error = GetLastError();
+    forwarding = true;
+    const auto result = original(name, mode, nullptr, 0, nullptr);
+    forwarding = false;
+    SetLastError(error);
+    return result;
+  });
+}
 
 bool PreferCopy() noexcept {
   return bridge_enabled.load() && !dxvk_host.load() && ledger.Forced() && (!automatic.load() || ledger.Owned());
