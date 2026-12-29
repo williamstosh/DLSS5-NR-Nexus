@@ -286,7 +286,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     catalog::Locator locator{api, route, key.field, key.format, key.layout, key.method};
     if (!locator.Valid()) return;
     if (catalog_.NeedsEngine() && route_ != Route::CARRIER) {
-      const auto id = engine::observed.load(std::memory_order_relaxed);
+      const auto id = engine::observed_engine_id.load(std::memory_order_relaxed);
       if (id != engine::Id::UNKNOWN) {
         catalog_.AssociateEngine(id == engine::Id::UNREAL ? "Unreal Engine" : engine::Name(id));
         view_.reset();

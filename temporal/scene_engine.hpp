@@ -303,7 +303,7 @@ inline Result Inspect(HWND window, std::shared_ptr<layout::Evidence>& pending) {
 
 // Published only when the normal engine probe resolves. Consumers needing
 // a family hint do not inspect modules, windows or files a second time.
-inline std::atomic<Id> observed{Id::UNKNOWN};
+inline std::atomic<Id> observed_engine_id{Id::UNKNOWN};
 
 // Owned by the serialized presentation stream. Query once on demand outside
 // loader callbacks, reset with the output lifecycle even on address reuse.
@@ -327,7 +327,7 @@ class Cache {
       return result_;
     }
     if (!result_.ambiguous && result_.confidence == Confidence::eKnown && result_.id != Id::UNKNOWN) {
-      observed.store(result_.id, std::memory_order_relaxed);
+      observed_engine_id.store(result_.id, std::memory_order_relaxed);
     }
     return result_;
   }
