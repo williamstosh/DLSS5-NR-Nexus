@@ -1,6 +1,20 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include "layer_view_color.hlsli"
 
+#ifdef RENODX_VULKAN
+[[vk::binding(0, 0)]] Texture2D<float4> preview;
+struct Mapping {
+  float2 outputSize;
+  float opacity;
+  uint encoding;
+  float4 preserve;
+};
+[[vk::push_constant]] ConstantBuffer<Mapping> mapping;
+#define outputSize mapping.outputSize
+#define opacity mapping.opacity
+#define encoding mapping.encoding
+#define preserve mapping.preserve
+#else
 Texture2D<float4> preview : register(t0);
 cbuffer Mapping : register(b0) {
   float2 outputSize;
@@ -8,6 +22,7 @@ cbuffer Mapping : register(b0) {
   uint encoding;
   float4 preserve; // actual GUI window (normalized); empty when hidden
 };
+#endif
 
 float4 main(float4 pixel : SV_Position) : SV_Target {
   float2 uv = saturate(pixel.xy / outputSize);

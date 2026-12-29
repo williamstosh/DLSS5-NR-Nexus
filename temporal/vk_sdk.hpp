@@ -107,7 +107,8 @@ struct Swapchain {
     native_present = {.context = self, .swapchain = self->native,
         .extensions = (submit == nullptr ? nullptr : info->isInterpolatedFrame ? submit->generated.first : submit->base.first),
         .completed = Complete, .generated = info->isInterpolatedFrame, .owner = self->work.get(),
-        .composition = static_cast<VkCommandBuffer>(info->commandList)};
+        .composition = static_cast<VkCommandBuffer>(info->commandList),
+        .physical_image = static_cast<VkImage>(info->outputSwapChainBuffer.resource)};
 
     if (info->currentUI.resource != nullptr) return ffxFrameInterpolationUiComposition(info, nullptr);
     // The input already contains any inseparable game HUD or subtitles. Copy
@@ -337,6 +338,9 @@ inline const SdkApi API{
         const auto result = owner->sdk.init(&adjusted, &queues);
         if (result != VK_SUCCESS) return result;
         if (owner->native == VK_NULL_HANDLE || owner->work->sdk_present_event == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+        owner->work->color_space = info->imageColorSpace;
+        owner->work->format = info->imageFormat;
+        owner->work->extent = info->imageExtent;
         RegisterWindow(owner->native, owner->work);
         {
           std::unique_lock lock(active_swapchains.mutex);

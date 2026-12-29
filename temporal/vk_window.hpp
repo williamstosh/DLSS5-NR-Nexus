@@ -572,6 +572,7 @@ struct PresentWindow {
   int64_t motion_observed_ns = 0;
   std::shared_ptr<temporal_backend::client::Module> module;
   vulkan_backend::SdkApi sdk;
+  std::shared_ptr<ui::layer_view::FinalOutputVk> final_diagnostic;
   SetFfxOutputLimitVk set_output_limit = nullptr;
   void* proxy = nullptr;
   VulkanMfg* mfg = nullptr;  // Borrowed from proxy, owned by sdk.destroy.
@@ -645,6 +646,7 @@ struct PresentWindow {
     if (proxy != nullptr) {
       sdk.destroy(proxy);
     }
+    final_diagnostic.reset();
     generator.reset();
     estimator.reset();
     const auto free = reinterpret_cast<PFN_vkDestroySemaphore>(device.device_proc(device.device, "vkDestroySemaphore"));
@@ -938,6 +940,7 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
       window->sdk.destroy(window->proxy);
       window->proxy = nullptr;
       window->mfg = nullptr;
+      window->final_diagnostic.reset();
     }
     window->recovery.reset();
   }
@@ -1428,6 +1431,13 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
         if (window->proxy != nullptr) {
           window->set_output_limit = reinterpret_cast<SetFfxOutputLimitVk>(
               GetProcAddress(window->module->image, "NexusTemporalSetFfxOutputLimitVk"));
+          if (window->module->set_physical_diagnostic_vk) {
+            window->final_diagnostic = ui::layer_view::AttachFinalVk(
+                *device, *swapchain, SurfaceHwnd(device->instance, info->surface));
+            if (window->final_diagnostic) {
+              window->module->set_physical_diagnostic_vk(&ui::layer_view::PHYSICAL_VK_OBSERVER);
+            }
+          }
         }
       }
     }

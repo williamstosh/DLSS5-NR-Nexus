@@ -44,6 +44,7 @@
 #include "temporal/vk_device.hpp"
 #include "ui/layer_view_capture_vk.hpp"
 #include "ui/layer_view_vk_bridge.hpp"
+#include "ui/layer_view_final_vk.hpp"
 #include "temporal/vk_present_wait.hpp"
 #include "temporal/vk_window_teardown.hpp"
 #include "temporal/vk_borrowed_primary.hpp"

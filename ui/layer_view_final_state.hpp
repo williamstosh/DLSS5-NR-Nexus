@@ -11,8 +11,16 @@ namespace renodx::addons::dlss5::ui::layer_view {
 enum class Display : uint8_t { OFF, WAITING, SHOWN, NO_VIEW, NO_FENCE, STALE };
 inline std::atomic<Display> display{Display::OFF};
 
+struct FinalVkImage {
+  std::shared_ptr<const Preview> preview;
+  std::shared_ptr<void> lease, fence_lease;
+  uintptr_t device = 0;
+  uint64_t view = 0, fence = 0, completion = 0;
+};
+
 struct FinalWindow {
-  unsigned writers = 0;
+  unsigned writers = 0, vk_writers = 0;
+  std::shared_ptr<const FinalVkImage> vk_image;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   std::array<float, 4> preserve{};
   std::optional<Details> details;
@@ -36,6 +44,45 @@ inline void DetachFinalWindow(HWND window) {
     auto selected = window;
     final_gui_window.compare_exchange_strong(selected, nullptr);
   }
+}
+inline void AttachFinalVkWindow(HWND window) {
+  std::lock_guard lock(final_window_mutex);
+  auto& output = final_windows[window];
+  ++output.writers;
+  ++output.vk_writers;
+}
+inline void DetachFinalVkWindow(HWND window) {
+  std::shared_ptr<const FinalVkImage> retired;
+  {
+    std::lock_guard lock(final_window_mutex);
+    if (auto it = final_windows.find(window); it != final_windows.end() && it->second.vk_writers) {
+      if (--it->second.vk_writers == 0) retired = std::move(it->second.vk_image);
+    }
+  }
+  DetachFinalWindow(window);
+}
+inline bool HasFinalVkWindow(HWND window) {
+  std::lock_guard lock(final_window_mutex);
+  const auto it = final_windows.find(window);
+  return it != final_windows.end() && it->second.vk_writers != 0;
+}
+inline void PublishFinalVkImage(HWND window, std::shared_ptr<const FinalVkImage> image) {
+  std::shared_ptr<const FinalVkImage> prior;
+  {
+    std::lock_guard lock(final_window_mutex);
+    if (auto it = final_windows.find(window); it != final_windows.end() && it->second.vk_writers) {
+      prior = std::exchange(it->second.vk_image, std::move(image));
+    }
+  }
+}
+inline std::shared_ptr<const FinalVkImage> ReadFinalVkImage(HWND window, const Request& request, uintptr_t device) {
+  std::lock_guard lock(final_window_mutex);
+  const auto found = final_windows.find(window);
+  if (found == final_windows.end()) return {};
+  const auto& image = found->second.vk_image;
+  if (!image || image->device != device || image->preview->request.generation != request.generation
+      || image->preview->request.consumer != request.consumer) return {};
+  return image;
 }
 inline bool HasFinalWindow(HWND window) {
   std::lock_guard lock(final_window_mutex);

@@ -20,8 +20,18 @@ namespace renodx::addons::dlss5::ui::layer_view {
 // finish_present signal, rather than guessing a number of application frames.
 inline std::atomic_int details_frame{-1};
 
+struct GuiImportedVk {
+  reshade::api::device* device = nullptr;
+  reshade::api::resource image{};
+  reshade::api::resource_view view{};
+  ~GuiImportedVk() {
+    if (view.handle) device->destroy_resource_view(view);
+    if (image.handle) device->destroy_resource(image);
+  }
+};
 struct GuiRead {
   std::shared_ptr<const Preview> preview;
+  std::shared_ptr<GuiImportedVk> vk_imported;
   reshade::api::resource_view view{};
   reshade::api::resource owned_resource{};
   Microsoft::WRL::ComPtr<ID3D11Resource> opened;
@@ -30,15 +40,22 @@ struct GuiRead {
   uint64_t completion = 0;
 };
 
+struct GuiFenceLease {
+  reshade::api::device* device = nullptr;
+  reshade::api::fence fence{};
+  ~GuiFenceLease() { if (fence.handle) device->destroy_fence(fence); }
+};
 struct GuiSurface {
   reshade::api::device* device = nullptr;
   reshade::api::command_queue* queue = nullptr;
   uint64_t swapchain = 0;
   reshade::api::fence fence{};
+  std::shared_ptr<GuiFenceLease> fence_lease;
   uint64_t next_value = 0;
   std::vector<GuiRead> reads;
   const Preview* current = nullptr;
   bool current_stale = false;
+  bool final_vk = false;
 };
 
 inline std::mutex gui_mutex;
@@ -67,7 +84,32 @@ inline bool CreateGuiRead(GuiSurface& surface, std::shared_ptr<const Preview> pr
   const auto& frame = *read->preview;
   auto* device = surface.device;
   if (frame.view && frame.details.device == NativeDevice(device)) {
-    read->view = {frame.view};
+    if (!surface.final_vk || device->get_api() != reshade::api::device_api::vulkan) {
+      read->view = {frame.view};
+      return true;
+    }
+    // A game command list can replay the diagnostic producer. Its current
+    // proof grants same-queue reads, not immutability on the SDK queue.
+    // Copy only the existing thumbnail to a private read-only snapshot.
+    namespace api = reshade::api;
+    auto imported = std::make_shared<GuiImportedVk>();
+    imported->device = device;
+    const api::resource_desc desc{frame.width, frame.height, 1, 1, api::format::r16g16b16a16_float, 1,
+        api::memory_heap::gpu_only, api::resource_usage::copy_dest | api::resource_usage::shader_resource};
+    if (!device->create_resource(desc, nullptr, api::resource_usage::undefined, &imported->image)
+        || !device->create_resource_view(imported->image, api::resource_usage::shader_resource,
+             api::resource_view_desc(desc.texture.format), &imported->view)) return false;
+    auto* list = surface.queue->get_immediate_command_list();
+    if (!list) return false;
+    const api::resource source{frame.resource};
+    list->barrier(source, api::resource_usage::shader_resource, api::resource_usage::copy_source);
+    list->barrier(imported->image, api::resource_usage::undefined, api::resource_usage::copy_dest);
+    list->copy_texture_region(source, 0, nullptr, imported->image, 0, nullptr);
+    list->barrier(source, api::resource_usage::copy_source, api::resource_usage::shader_resource);
+    list->barrier(imported->image, api::resource_usage::copy_dest, api::resource_usage::shader_resource);
+    surface.queue->flush_immediate_command_list();
+    read->view = imported->view;
+    read->vk_imported = std::move(imported);
     return true;
   }
   uint64_t resource = frame.resource;
@@ -75,9 +117,14 @@ inline bool CreateGuiRead(GuiSurface& surface, std::shared_ptr<const Preview> pr
     if (device->get_api() == reshade::api::device_api::vulkan && frame.vk_import) {
       // Vulkan receives an explicit copy through the producer's existing
       // cross-API transport. The GUI owns the target image and its view.
-      if (!frame.vk_import(device, surface.queue, &read->owned_resource, &read->view)) return false;
-      read->owns_view = true;
-      return read->owned_resource.handle && read->view.handle;
+      auto imported = std::make_shared<GuiImportedVk>();
+      imported->device = device;
+      if (!frame.vk_import(device, surface.queue, &imported->image, &imported->view)
+          || !imported->image.handle || !imported->view.handle) return false;
+      // Retain the exact imported diagnostic image through both real readers.
+      read->view = imported->view;
+      read->vk_imported = std::move(imported);
+      return true;
     }
     if (device->get_api() != reshade::api::device_api::d3d11 || !frame.shared_handle) return false;
     auto* native = reinterpret_cast<ID3D11Device*>(device->get_native());
@@ -97,6 +144,7 @@ inline bool CreateGuiRead(GuiSurface& surface, std::shared_ptr<const Preview> pr
 inline HWND FinalWindowForGui(reshade::api::effect_runtime* runtime) {
   if (!runtime || !runtime->get_device()) return nullptr;
   const auto api = runtime->get_device()->get_api();
+  if (api == reshade::api::device_api::vulkan) return static_cast<HWND>(runtime->get_hwnd());
   if (api != reshade::api::device_api::d3d11 && api != reshade::api::device_api::d3d12) return nullptr;
   auto* chain = reinterpret_cast<IDXGISwapChain*>(runtime->get_native());
   Microsoft::WRL::ComPtr<IDXGISwapChain1> chain1;
@@ -121,6 +169,7 @@ inline void DrawGui(reshade::api::effect_runtime* runtime, bool menu_visible = f
                     ImVec2 menu_pos = {}, ImVec2 menu_size = {}) {
   const auto request = GetRequest();
   if (request.mode == Mode::OFF) {
+    if (const auto window = FinalWindowForGui(runtime); window && HasFinalVkWindow(window)) PublishFinalVkImage(window, {});
     SetDx11GuiDevice(runtime, nullptr);
     final_gui_window.store(nullptr, std::memory_order_release);
     display.store(Display::OFF, std::memory_order_relaxed);
@@ -138,6 +187,7 @@ inline void DrawGui(reshade::api::effect_runtime* runtime, bool menu_visible = f
       ? reinterpret_cast<ID3D11Device*>(native) : nullptr);
   // An independent final writer already composites after FG. Do not add
   // diagnostic pixels to the ordinary host GUI/B/UI producer in this case.
+  HWND final_vk = nullptr;
   if (const auto window = FinalWindowForGui(runtime); window) {
     std::array<float, 4> preserve{};
     const auto extent = ImGui::GetIO().DisplaySize;
@@ -147,15 +197,45 @@ inline void DrawGui(reshade::api::effect_runtime* runtime, bool menu_visible = f
                   unit((menu_pos.x + menu_size.x) / extent.x), unit((menu_pos.y + menu_size.y) / extent.y)};
     }
     if (UpdateFinalWindow(window, preserve)) {
-      if (gui_work.load(std::memory_order_acquire)) {
-        std::lock_guard lock(gui_mutex);
-        if (auto entry = gui_surfaces.find(runtime); entry != gui_surfaces.end()) entry->second.current = nullptr;
+      if (device->get_api() == reshade::api::device_api::vulkan && HasFinalVkWindow(window)) {
+        final_vk = window;
+      } else {
+        if (gui_work.load(std::memory_order_acquire)) {
+          std::lock_guard lock(gui_mutex);
+          if (auto entry = gui_surfaces.find(runtime); entry != gui_surfaces.end()) entry->second.current = nullptr;
+        }
+        return;
       }
-      return;
     }
   }
-  final_gui_window.store(nullptr, std::memory_order_release);
+  if (!final_vk) final_gui_window.store(nullptr, std::memory_order_release);
   auto preview = ReadPreview(request.consumer, native, queue->get_native());
+  if (final_vk) {
+    // The private physical queue needs real visibility of the host preview.
+    // Native VK SRVs need no copy; cross-API sources use the existing import.
+    // Both publish the same actual host queue completion before physical read.
+    if (gui_work.load(std::memory_order_acquire)) {
+      std::shared_ptr<const FinalVkImage> ready;
+      {
+        std::lock_guard lock(gui_mutex);
+        if (auto entry = gui_surfaces.find(runtime); entry != gui_surfaces.end()) {
+          const auto& surface = entry->second;
+          const auto complete = surface.device->get_completed_fence_value(surface.fence);
+          for (auto it = surface.reads.rbegin(); it != surface.reads.rend(); ++it) {
+            if (it->view.handle && !it->pending && it->completion && it->completion <= complete
+                && it->preview->request.generation == request.generation) {
+              ready = std::make_shared<FinalVkImage>(FinalVkImage{
+                  it->preview, it->vk_imported, surface.fence_lease, native,
+                  it->view.handle, surface.fence.handle, it->completion});
+              break;
+            }
+          }
+        }
+      }
+      if (ready) PublishFinalVkImage(final_vk, std::move(ready));
+    }
+    if (!preview) return;
+  }
   if (!preview && device->get_api() == reshade::api::device_api::d3d11) {
     // A D3D12 NR/SR/FG producer can use the native D3D11 GUI.
     // Its diagnostic output, not any game texture, owns the explicit NT handle.
@@ -187,16 +267,20 @@ inline void DrawGui(reshade::api::effect_runtime* runtime, bool menu_visible = f
     surface.device = device;
     surface.queue = queue;
     surface.swapchain = runtime->get_native();
-    if (!device->create_fence(0, reshade::api::fence_flags{}, &surface.fence)) {
+    surface.fence_lease = std::make_shared<GuiFenceLease>();
+    surface.fence_lease->device = device;
+    if (!device->create_fence(0, reshade::api::fence_flags{}, &surface.fence_lease->fence)) {
       gui_surfaces.erase(runtime);
       display.store(Display::NO_FENCE, std::memory_order_relaxed);
       return;
     }
+    surface.fence = surface.fence_lease->fence;
     gui_work.store(true, std::memory_order_release);
   }
   // Creating another surface is never a substitute for the current owner's
   // GPU completion. A runtime is recreated when its native swapchain changes.
   if (surface.device != device || surface.queue != queue) return;
+  surface.final_vk = final_vk != nullptr;
   CollectGui(surface, false, preview.get());
   auto read = std::ranges::find_if(surface.reads, [&](const auto& frame) { return frame.preview == preview; });
   if (read == surface.reads.end()) {
@@ -206,8 +290,14 @@ inline void DrawGui(reshade::api::effect_runtime* runtime, bool menu_visible = f
       display.store(Display::NO_VIEW, std::memory_order_relaxed);
       return;
     }
+    next.pending = final_vk != nullptr;  // imported GPU copy must be fenced even without a host GUI draw
     surface.reads.push_back(std::move(next));
     read = std::prev(surface.reads.end());
+  }
+  if (final_vk) {
+    surface.current = read->preview.get();
+    surface.current_stale = stale;
+    return;
   }
   const auto display_size = ImGui::GetIO().DisplaySize;
   if (display_size.x <= 0.f || display_size.y <= 0.f) return;
@@ -256,7 +346,9 @@ inline void FinishGui(reshade::api::command_queue* queue, reshade::api::swapchai
               read.pending = false;
             }
           }
-          display.store(surface.current_stale ? Display::STALE : Display::SHOWN, std::memory_order_relaxed);
+          if (!surface.final_vk) {
+            display.store(surface.current_stale ? Display::STALE : Display::SHOWN, std::memory_order_relaxed);
+          }
         } else {
           // The caller does not know that a submitted GPU read has finished.
           // Keep its lease and recover on the next real submission/teardown.
@@ -271,7 +363,6 @@ inline void FinishGui(reshade::api::command_queue* queue, reshade::api::swapchai
       surface.current = preserve == surface.reads.end() ? nullptr : preserve->preview.get();
       CollectGui(surface, false, surface.current);
       if (surface.reads.empty() && request.mode == Mode::OFF) {
-        surface.device->destroy_fence(surface.fence);
         entry = gui_surfaces.erase(entry);
         continue;
       }
@@ -282,6 +373,7 @@ inline void FinishGui(reshade::api::command_queue* queue, reshade::api::swapchai
 }
 
 inline void DestroyGui(reshade::api::effect_runtime* runtime) {
+  if (const auto window = FinalWindowForGui(runtime); window && HasFinalVkWindow(window)) PublishFinalVkImage(window, {});
   ForgetDx11GuiDevice(runtime);
   if (!gui_work.load(std::memory_order_acquire)) return;
   std::lock_guard lock(gui_mutex);
@@ -291,7 +383,6 @@ inline void DestroyGui(reshade::api::effect_runtime* runtime) {
   // This is the actual owner shutdown, not a per-frame stall.
   surface.queue->wait_idle();
   CollectGui(surface, true);
-  surface.device->destroy_fence(surface.fence);
   gui_surfaces.erase(it);
   gui_work.store(!gui_surfaces.empty(), std::memory_order_release);
 }

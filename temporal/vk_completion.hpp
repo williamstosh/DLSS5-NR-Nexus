@@ -97,9 +97,24 @@ struct PhysicalBinaryWait {
   PFN_vkGetDeviceProcAddr proc = nullptr;
   VkFence fence = VK_NULL_HANDLE;
 
-  VkResult Consume(const VkPresentInfoKHR& info, const auto& submit) {
-    if (info.waitSemaphoreCount == 0) return VK_SUCCESS;
+  VkResult Consume(const VkPresentInfoKHR& info, const auto& submit, VkCommandBuffer overlay = VK_NULL_HANDLE,
+                   VkSemaphore overlay_wait = VK_NULL_HANDLE, uint64_t overlay_value = 0) {
+    if (info.waitSemaphoreCount == 0 && overlay == VK_NULL_HANDLE) return VK_SUCCESS;
     std::vector<VkPipelineStageFlags> stages(info.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    std::vector<VkSemaphore> waits;
+    std::vector<uint64_t> values;
+    VkTimelineSemaphoreSubmitInfo timeline{.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    if (overlay_wait) {
+      if (info.waitSemaphoreCount) {
+        waits.assign(info.pWaitSemaphores, info.pWaitSemaphores + info.waitSemaphoreCount);
+      }
+      values.resize(info.waitSemaphoreCount, 0);
+      waits.push_back(overlay_wait);
+      values.push_back(overlay_value);
+      stages.push_back(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+      timeline.waitSemaphoreValueCount = static_cast<uint32_t>(values.size());
+      timeline.pWaitSemaphoreValues = values.data();
+    }
     if (fence == VK_NULL_HANDLE) {
       const auto create = reinterpret_cast<PFN_vkCreateFence>(proc(device, "vkCreateFence"));
       const VkFenceCreateInfo config{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -110,8 +125,11 @@ struct PhysicalBinaryWait {
       const auto result = reset(device, 1, &fence);
       if (result != VK_SUCCESS) return result;
     }
-    const VkSubmitInfo consume{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = info.waitSemaphoreCount,
-        .pWaitSemaphores = info.pWaitSemaphores, .pWaitDstStageMask = stages.data()};
+    const VkSubmitInfo consume{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = (overlay_wait ? &timeline : nullptr),
+        .waitSemaphoreCount = static_cast<uint32_t>(stages.size()),
+        .pWaitSemaphores = (overlay_wait ? waits.data() : info.pWaitSemaphores), .pWaitDstStageMask = stages.data(),
+        .commandBufferCount = (overlay == VK_NULL_HANDLE ? 0u : 1u),
+        .pCommandBuffers = (overlay == VK_NULL_HANDLE ? nullptr : &overlay)};
     const auto submitted = submit(&consume, fence);
     if (submitted != VK_SUCCESS) return submitted;
     return WaitForOwnedFence(device, proc, fence);

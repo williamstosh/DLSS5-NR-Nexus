@@ -124,7 +124,7 @@ class CaptureVk {
         if (surface->srv.handle) device->destroy_resource_view(std::exchange(surface->srv, {}));
         if (surface->image.handle) device->destroy_resource(std::exchange(surface->image, {}));
         const api::resource_desc desc{size[0], size[1], 1, 1, api::format::r16g16b16a16_float, 1,
-            api::memory_heap::gpu_only, read | write};
+            api::memory_heap::gpu_only, read | write | api::resource_usage::copy_source};
         if (!device->create_resource(desc, nullptr, read, &surface->image)
             || !device->create_resource_view(surface->image, write, api::resource_view_desc(desc.texture.format), &surface->output)
             || !device->create_resource_view(surface->image, read, api::resource_view_desc(desc.texture.format), &surface->srv)) return false;

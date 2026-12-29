@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <vulkan/vulkan.h>
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <condition_variable>
 #include <memory>
@@ -67,7 +68,13 @@ class PresentHandoff {
 
 using PhysicalLimit = ffx_pacing::PhysicalOutputLimit;
 
+inline std::atomic<const PhysicalDiagnosticObserver*> physical_diagnostic_observer{nullptr};
+
 struct WindowWork {
+  Device device;
+  VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  VkExtent2D extent{};
   QueueReceipts receipts;
   PhysicalBinaryWait present_wait;
   PhysicalLimit output_limit;
@@ -75,7 +82,7 @@ struct WindowWork {
   HANDLE sdk_present_event = nullptr;
 
   explicit WindowWork(const Device& device)
-      : receipts{.device = device.device, .proc = device.device_proc},
+      : device(device), receipts{.device = device.device, .proc = device.device_proc},
         present_wait{.device = device.device, .proc = device.device_proc} {}
 };
 
@@ -108,6 +115,8 @@ struct NativePresentHook {
   bool generated = false;
   WindowWork* owner = nullptr;
   VkCommandBuffer composition = VK_NULL_HANDLE;
+  VkImage physical_image = VK_NULL_HANDLE;
+  VkQueue composition_queue = VK_NULL_HANDLE;
   PhysicalLimit::Turn turn;
 };
 inline thread_local NativePresentHook native_present;
@@ -263,14 +272,28 @@ inline VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     native_info.pNext = armed.extensions;
   }
   VkResult result = VK_SUCCESS;
-  if (owner != nullptr && native_info.waitSemaphoreCount != 0) {
+  VkCommandBuffer diagnostic_commands = VK_NULL_HANDLE;
+  renodx::addons::dlss5::temporal_backend::vulkan::SdkDependency diagnostic_dependency{};
+  void* diagnostic = nullptr;
+  const auto diagnostic_observer = sdk::physical_diagnostic_observer.load(std::memory_order_acquire);
+  // The existing SDK physical wait orders its real final image. With no
+  // semaphore, the recorded Compose submission must be on this same queue.
+  if (diagnostic_observer && matched && owner && armed.physical_image
+      && (native_info.waitSemaphoreCount != 0 || armed.composition_queue == queue)) {
+    diagnostic = diagnostic_observer->record(&owner->device, armed.swapchain, queue, armed.physical_image,
+        owner->format, owner->extent, owner->color_space, &diagnostic_commands, &diagnostic_dependency);
+  }
+  if (owner != nullptr && (native_info.waitSemaphoreCount != 0 || diagnostic_commands != VK_NULL_HANDLE)) {
     const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(sdk::Resolve(queue, "vkQueueSubmit"));
-    if (submit == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    if (submit == nullptr) {
+      if (diagnostic) diagnostic_observer->retire(diagnostic, false);
+      return VK_ERROR_INITIALIZATION_FAILED;
+    }
     // These are the SDK's physical rendering binaries. Its game-facing waits
     // have already been consumed by the owner's own submitted work.
     result = owner->present_wait.Consume(native_info, [&](const VkSubmitInfo* commands, VkFence fence) {
       return sdk::WithPrivateQueue(queue, [&] { return submit(queue, 1, commands, fence); });
-    });
+    }, diagnostic_commands, diagnostic_dependency.semaphore, diagnostic_dependency.value);
     native_info.waitSemaphoreCount = 0;
     native_info.pWaitSemaphores = nullptr;
   }
@@ -301,6 +324,7 @@ inline VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
   if (matched) {
     armed.completed(armed.context, armed.generated, result);
   }
+  if (diagnostic) diagnostic_observer->retire(diagnostic, result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
   return result;
 }
 
@@ -335,12 +359,14 @@ inline VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo*
         window->present_handoff.Stop(result);
       }
     }
-    if (result == VK_SUCCESS && sdk::active_window_work == nullptr && armed.owner != nullptr
-        && armed.composition != VK_NULL_HANDLE && count == 1 && request->commandBufferCount == 1
-        && request->pCommandBuffers[0] == armed.composition) {
-      // The presenter just submitted this image and has yet to enter the
-      // SDK's swapchain critical section around vkQueuePresentKHR.
-      armed.turn = armed.owner->output_limit.BeforePresent();
+    if (result == VK_SUCCESS && armed.owner != nullptr && armed.composition != VK_NULL_HANDLE
+        && count == 1 && request->commandBufferCount == 1 && request->pCommandBuffers[0] == armed.composition) {
+      armed.composition_queue = queue;
+      if (sdk::active_window_work == nullptr) {
+        // The presenter just submitted this image and has yet to enter the
+        // SDK's swapchain critical section around vkQueuePresentKHR.
+        armed.turn = armed.owner->output_limit.BeforePresent();
+      }
     }
     return result;
   };

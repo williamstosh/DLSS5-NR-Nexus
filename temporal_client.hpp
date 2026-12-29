@@ -30,6 +30,7 @@
 #include "temporal_backend_api.hpp"
 #include "temporal_depth_policy.hpp"
 #include "temporal_dxgi.hpp"
+#include "temporal_vulkan_api.hpp"
 
 #include "ui/layer_view_fsr_companion.hpp"
 #include "ui/layer_view_final_dx12.hpp"
@@ -89,6 +90,7 @@ struct Module {
   SetFgGuideObserverDx12Fn set_fg_guide_observer = nullptr;
   SetPhysicalDiagnosticObserverDx12 set_physical_diagnostic_observer = nullptr;
   SetNativePhysicalDiagnosticObserverDx12 set_native_physical_diagnostic_observer = nullptr;
+  vulkan::SetPhysicalDiagnosticObserver set_physical_diagnostic_vk = nullptr;
   bool (*accepted_output_dxgi)(IDXGISwapChain4*, HWND, uint64_t, bool, double*) noexcept = nullptr;
   void (*read_display_intervals_dxgi)(IDXGISwapChain4*, HWND, uint64_t, output_framerate::DisplayIntervals*) noexcept = nullptr;
   ffx_pacing::Result (*apply_ffx_pacing_dxgi)(IDXGISwapChain4*, uint64_t, const ffx_pacing::Settings*, ffx_pacing::Receipt*) noexcept = nullptr;
@@ -123,6 +125,7 @@ struct Module {
       if (set_fg_guide_observer) set_fg_guide_observer(nullptr);
       if (set_physical_diagnostic_observer) set_physical_diagnostic_observer(nullptr);
       if (set_native_physical_diagnostic_observer) set_native_physical_diagnostic_observer(nullptr);
+      if (set_physical_diagnostic_vk) set_physical_diagnostic_vk(nullptr);
       native_physical_diagnostic_observer.store(nullptr, std::memory_order_release);
       physical_diagnostic_observer.store(nullptr, std::memory_order_release);
       fg_guide_observer.store(nullptr, std::memory_order_release);
@@ -199,6 +202,8 @@ inline void Load() {
     candidate->set_physical_diagnostic_observer(&ui::layer_view::PHYSICAL_DX12_OBSERVER);
   candidate->set_native_physical_diagnostic_observer = reinterpret_cast<SetNativePhysicalDiagnosticObserverDx12>(
       symbol("NexusTemporalSetNativePhysicalDiagnosticObserverDx12"));
+  candidate->set_physical_diagnostic_vk = reinterpret_cast<vulkan::SetPhysicalDiagnosticObserver>(
+      symbol("NexusTemporalSetPhysicalDiagnosticObserverVk"));
   native_physical_diagnostic_observer.store(&ui::layer_view::NATIVE_PHYSICAL_DX12_OBSERVER, std::memory_order_release);
   if (candidate->set_native_physical_diagnostic_observer) {
     candidate->set_native_physical_diagnostic_observer(&ui::layer_view::NATIVE_PHYSICAL_DX12_OBSERVER);
