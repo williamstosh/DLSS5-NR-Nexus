@@ -22,7 +22,7 @@ using Json = nlohmann::json;
 inline constexpr std::array API_NAMES{"", "dx9", "dx9ex", "dx10", "dx11", "dx12", "vulkan", "opengl"};
 inline constexpr std::array ROUTE_NAMES{"", "native", "bridge", "carrier"};
 inline constexpr std::array FIELD_NAMES{"motion", "depth", "camera", "jitter", "reset", "history",
-                                        "hudless", "ui", "layers", "dimensions", "pass", "sr"};
+                                        "hudless", "ui", "layers", "dimensions", "pass", "sr", "color"};
 inline constexpr std::array STATE_NAMES{"unknown", "learning", "confirmed"};
 inline constexpr std::array SOURCE_NAMES{"", "shared", "local", "combined"};
 inline constexpr double DIRECT_SCORE = 95;
@@ -106,6 +106,15 @@ inline Locator ReadKey(const Json& rule, const Json& row) {
           row.at("format").get<uint32_t>(),
           Fingerprint(rule.at("layout").get<std::string_view>()),
           row.at("method").get<std::string>()};
+}
+
+// Some original bytecode is identical on both D3D11 and D3D12. The reader
+// runs on the actual source API, including when a wrapper owns the device.
+inline bool SharedDxbc(const Json& match) {
+  if (!match.contains("apis")) return false;
+  const auto& names = match.at("apis");
+  return names.is_array() && std::find(names.begin(), names.end(), "dx11") != names.end()
+      && std::find(names.begin(), names.end(), "dx12") != names.end();
 }
 
 inline bool Usable(const Recipe& recipe) noexcept {
@@ -307,7 +316,7 @@ class Catalog {
     by_engine_.clear();
   }
 
-  void Import(const Json& data, const Application& app) {
+  void Import(const Json& data, const Application& app, Route route = Route::PROCESS) {
     game_build = app.build;
     engine = app.engine;
     if (data.empty()) return;
@@ -321,10 +330,21 @@ class Catalog {
       if (!generic && rule.at("game_id") != game_id) continue;
       if (!rule.at("game_build").is_null() && rule.at("game_build") != game_build) continue;
       const auto target = Fold(rule.at("engine").get<std::string>());
-      if (generic && !engine.empty() && target != Fold(engine)) continue;
-      auto& destination = generic && engine.empty() ? by_engine_[target] : entries;
+      const auto& match = rule.at("match");
+      const bool shader = match.contains("scope") && match.at("scope") == "shader";
+      if (generic && !shader && !engine.empty() && target != Fold(engine)) continue;
+      auto& destination = generic && !shader && engine.empty() ? by_engine_[target] : entries;
       for (const auto& row : rule.at("fields")) {
-        const auto key = ReadKey(rule, row);
+        auto key = ReadKey(rule, row);
+        if (shader) {
+          if (!key.method.starts_with("shader.")) continue;
+          if (route != Route::PROCESS && route != key.route) {
+            if (!match.contains("routes")) continue;
+            const auto& routes = match.at("routes");
+            if (std::find(routes.begin(), routes.end(), ROUTE_NAMES[static_cast<size_t>(route)]) == routes.end()) continue;
+            key.route = route;
+          }
+        }
         const auto recipe = ReadRecipe(row);
         if (!key.Valid() || !Usable(recipe)) continue;
         const auto& confidence = row.at("confidence");
@@ -341,6 +361,10 @@ class Catalog {
           }
         }
         destination[key].shared[recipe].Combine(prior);
+        if (shader && key.api == Api::DX11 && SharedDxbc(match)) {
+          key.api = Api::DX12;
+          destination[key].shared[recipe].Combine(prior);
+        }
       }
     }
   }

@@ -15,6 +15,7 @@
 
 #include "bridge/identity.hpp"
 #include "bridge/source_tuning.hpp"
+#include "scene_database_program.hpp"
 #include "scene_database_store.hpp"
 #include "scene_database_validate.hpp"
 #include "temporal/scene_engine.hpp"
@@ -154,6 +155,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     } catch (...) {
       // A failed update or cache operation cannot stop scene discovery.
       std::lock_guard lock(owner.mutex_);
+      if (work->job == Job::LOAD && owner.stop_.load() == UpdateStop::NONE) program::Publish(nullptr);
       if (work->job == Job::REFRESH) {
         owner.checking_ = false;
         owner.update_.state = UpdateState::FAILED;
@@ -182,7 +184,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     auto game = IdentifyGame(module_, route_, resolve_);
     auto data = LoadSnapshot(game.paths, &Validate);
     catalog::Catalog book;
-    book.Import(data.document, game.app);
+    book.Import(data.document, game.app, route_);
     catalog::Records learned;
     if (!game.learned.empty()) catalog::ReadRecords(game.learned, &learned);
     auto previous = suspended.load();
@@ -193,6 +195,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
       }
     }
     book.Restore(std::move(learned));
+    auto programs = program::Compile(data.document, book, route_);
 
     std::lock_guard lock(mutex_);
     if (stop_.load() != UpdateStop::NONE) return;
@@ -204,6 +207,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     pending_ = std::move(retry);
     if (!pending_.empty()) scheduled_ = Submit(Job::MERGE);
     ready_ = true;
+    program::Publish(std::move(programs));
     BindHost(Dispatch);
     if (binding_) binding_(module_, true);
     if (checking_) checking_ = Submit(Job::REFRESH);
@@ -257,6 +261,7 @@ class Runtime : public std::enable_shared_from_this<Runtime> {
     stop_.store(UpdateStop::DETACH);
     std::lock_guard lock(mutex_);
     BindHost(nullptr);
+    program::Publish(nullptr);
     if (binding_) binding_(module_, false);
     ready_ = false;
     if (!pending_.empty() || !writing_.empty()) {
@@ -387,8 +392,10 @@ inline void Start(HMODULE module, Route route, Binding binding = nullptr, Source
     auto runtime = std::make_shared<Runtime>(module, route, binding, resolve);
     current.store(runtime);
     view_provider.store(&provider);
+    if (route != Route::CARRIER) program::BeginLoad();
     if (runtime->Start()) return;
   } catch (...) {}
+  program::Publish(nullptr);
   view_provider.store(nullptr);
   current.store(nullptr);
 }

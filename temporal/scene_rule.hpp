@@ -15,7 +15,7 @@ namespace renodx::addons::dlss5::scene_feed::database {
 
 enum class Api : uint32_t { SOURCE, DX9, DX9EX, DX10, DX11, DX12, VULKAN, OPENGL };
 enum class Route : uint32_t { PROCESS, NATIVE, BRIDGE, CARRIER };
-enum class Field : uint32_t { MOTION, DEPTH, CAMERA, JITTER, RESET, HISTORY, HUDLESS, UI, LAYERS, DIMENSIONS, PASS, SR };
+enum class Field : uint32_t { MOTION, DEPTH, CAMERA, JITTER, RESET, HISTORY, HUDLESS, UI, LAYERS, DIMENSIONS, PASS, SR, COLOR };
 enum class State : uint32_t { UNKNOWN, LEARNING, CONFIRMED };
 enum class Source : uint32_t { NONE, SHARED, LOCAL, COMBINED };
 enum class Evidence : uint32_t { LOOKUP, LOCATED, PROVEN, CONTRADICTION, MISSING, AVAILABLE };

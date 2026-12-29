@@ -33,10 +33,8 @@ using output_framerate::OutputIdentity;
 
 // This switch belongs to discovery. SDK imports, flow, and the FG input
 // protocol keep their own owners. Never reuse a candidate across off/on.
-inline std::atomic_bool enabled{true};
 inline std::atomic_uint64_t discovery_generation{1};
 
-inline bool Enabled() noexcept { return enabled.load(std::memory_order_acquire); }
 inline uint64_t Generation() noexcept { return discovery_generation.load(std::memory_order_acquire); }
 
 // Optional Scene Feed metadata accompanies a delivered base. Toggling

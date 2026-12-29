@@ -197,7 +197,8 @@ inline bool Validate(const nlohmann::json& document) noexcept {
           || rule.at("layout") == "0000000000000000" || !rule.at("match").is_object() || !identifiers(rule.at("settings"))
           || !rule.at("sources").is_array() || !rule.at("history").is_array()
           || rule.at("history").size() != rule.at("revision").get<uint32_t>() - 1u
-          || !rule.at("fields").is_array() || rule.at("fields").empty() || rule.at("fields").size() > 12) return false;
+          || !rule.at("fields").is_array() || rule.at("fields").empty()
+          || rule.at("fields").size() > catalog::FIELD_NAMES.size()) return false;
       uint32_t revision = 1;
       for (const auto& change : rule.at("history")) {
         if (!shape(change, {"revision", "reason"}, {"commit", "digest"}) || !uint_value(change.at("revision"), 1)
@@ -292,7 +293,8 @@ inline bool Validate(const nlohmann::json& document) noexcept {
         const auto found = rules.find(rule_id);
         if (found == rules.end()) return false;
         const auto& rule = *found->second;
-        if (rule.at("game_id").is_null() ? rule.at("engine") != game.entry->at("engine")
+        if (rule.at("game_id").is_null() ? (rule.at("engine") != game.entry->at("engine")
+                                            && rule.at("match").value("scope", "") != "shader")
                                          : text_of(rule.at("game_id")) != id) return false;
       }
     }
