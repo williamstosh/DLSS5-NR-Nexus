@@ -2884,7 +2884,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(item != rendered_text.end(), (std::string("actual gauge renders receipt text: ") + std::string(value)).c_str());
         return item->rect;
       };
-      const auto headline=metric(ui::Tr("OS FPS")), fg_label=metric(ui::Tr("FG multiplier")), pcl=metric(ui::Tr("Latency (PCL)"));
+      const auto headline=metric(ui::Tr("FPS")), fg_label=metric(ui::Tr("FG multiplier")), pcl=metric(ui::Tr("Latency (PCL)"));
       const auto fps=metric("116"), fg_number=metric("3"), fg_unit=metric("×"), latency=metric("42.0"), unit=metric("ms");
       check(std::abs(fps.Max.y-fg_number.Max.y)<=2.f&&std::abs(fps.Max.y-latency.Max.y)<=2.f,
             "actual metric values share a baseline at both viewport widths");

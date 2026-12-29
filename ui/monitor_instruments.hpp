@@ -60,7 +60,7 @@ inline constexpr std::array<Spec,static_cast<size_t>(Id::COUNT)> kSpecs{{
   {Id::PASS3,"pass3_gpu","Pass 3 GPU","ms",1,"999.9",kGpuHelp},
   {Id::PASS4,"pass4_gpu","Pass 4 GPU","ms",1,"999.9",kGpuHelp},
 }};
-inline constexpr std::array<Id,6> kDefaults{Id::FPS,Id::FG,Id::PCL,Id::LOW,Id::P99,Id::BOARD_POWER};
+inline constexpr std::array<Id,6> kDefaults{Id::FPS,Id::FG,Id::LOW,Id::PCL,Id::P99,Id::BOARD_POWER};
 inline const Spec& Describe(Id id) noexcept {return kSpecs[static_cast<size_t>(id)];}
 inline const Spec* Find(std::string_view key) noexcept {
   const auto it=std::ranges::find_if(kSpecs,[&](const Spec& s){return s.key==key;});
@@ -117,7 +117,7 @@ struct Snapshot {
     power=other.power;os_rate=other.os_rate;
   }
   const char* Label(Id id) const {
-    return Tr(id==Id::FPS&&os_rate?"OS FPS":Describe(id).label);
+    return Tr(Describe(id).label);
   }
   const char* Value(Id id) const {
     const auto& r=Read(id);
@@ -145,6 +145,8 @@ inline void InstrumentTooltip(const Snapshot& data,const Spec& spec) {
     ItemTooltip("%s\n%s: %s\n%s%s%s",Tr(spec.help),Tr("GPU"),
         data.power.adapter_name[0]?data.power.adapter_name.data():Tr("Unknown"),
         Tr(PowerState(data.power.state)),provider.empty()?"":" · ",provider.empty()?"":provider.data());
+  } else if(spec.id==Id::FPS && data.Read(Id::FPS).value) {
+    ItemTooltip("%s\n%s",Tr(data.os_rate?"OS FPS":"Hardware-timed FPS"),Tr(spec.help));
   } else {
     ItemTooltip("%s",Tr(spec.id==Id::NR_GPU&&data.nr_reference
         ?"Reference sum of recent stage GPU times, including each stage's shared work once. Not same-frame or FG end-to-end latency.":spec.help));

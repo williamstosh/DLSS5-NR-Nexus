@@ -733,8 +733,8 @@ inline bool OverviewWarningBadge(unsigned warnings) {
 }
 
 // Overview uses the same authoritative metric strings as the runtime monitor.
-// The headline retains its real rate basis (game, submitted, OS or displayed),
-// and unavailable readings never become a synthetic zero.
+// Keep the receipt basis in the tooltip and diagnostics even when the compact
+// displayed/OS rate shares the FPS label; missing readings stay unknown.
 inline void DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
                                 std::optional<float> row_center = std::nullopt) {
   ImVec2 origin = ImGui::GetCursorPos();
@@ -743,7 +743,8 @@ inline void DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
   const float gap = ImGui::GetStyle().ItemSpacing.x;
   const float label_size = SmallFontSize() * .94f;
   const float unit_gap = font * .10f;
-  const char* labels[]{Tr(fields.fps_label), Tr("FG multiplier"), Tr("Latency (PCL)")};
+  const char* labels[]{Tr(std::string_view(fields.fps_label)=="OS FPS"?"FPS":fields.fps_label),
+                       Tr("FG multiplier"), Tr("Latency (PCL)")};
   std::array<std::string_view,3> numbers{
       fields.fps.empty()?std::string_view("—"):std::string_view(fields.fps),
       OverviewFgReading(fields),
