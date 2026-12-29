@@ -257,6 +257,7 @@ struct ScreenDriver {
   bool (*offset)(uint32_t, uint32_t, float&, float&) noexcept = nullptr;
   bool (*unity_runtime)() noexcept = nullptr;
   bool (*retained_unity_output)(HWND, uint32_t, uint32_t, uint32_t&, uint32_t&) noexcept = nullptr;
+  void (*native_source_resized)(uintptr_t, uint32_t, uint32_t) noexcept = nullptr;
 };
 inline ScreenDriver driver;
 
@@ -273,6 +274,10 @@ inline ScreenState Applied(HWND window) noexcept {
 }
 
 inline bool UnityRuntime() noexcept { return driver.unity_runtime && driver.unity_runtime(); }
+
+inline void NativeSourceResized(uintptr_t owner, uint32_t width, uint32_t height) noexcept {
+  if (driver.native_source_resized) driver.native_source_resized(owner, width, height);
+}
 
 inline bool RetainedUnityOutput(HWND window, uint32_t source_width, uint32_t source_height,
                                 uint32_t& width, uint32_t& height) noexcept {

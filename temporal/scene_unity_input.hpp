@@ -3,10 +3,14 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <shared_mutex>
+#include <string_view>
+#include <type_traits>
 
 #include "../brand.h"
 #include "../bridge/wgl_host/imports.hpp"
@@ -20,7 +24,7 @@ namespace renodx::addons::dlss5::scene_feed::engine::internal {
 struct UnityClient {
   std::shared_mutex mutex;
   HWND window = nullptr;
-  SourceSize::Size logical;
+  SourceSize::Size logical, original;
   bridge::wgl_host::Imports imports;
 };
 inline UnityClient unity_client;
@@ -29,6 +33,43 @@ inline auto OriginalScreenToClient() noexcept {
   static const auto original = std::bit_cast<decltype(&ScreenToClient)>(
       GetProcAddress(GetModuleHandleW(L"user32.dll"), "ScreenToClient"));
   return original;
+}
+
+// Unity writes the rounded render size to its Screenmanager preferences
+// before presenting the first resized frame. Persist the player's display
+// size instead. Leave every other preference and the Win32 result alone.
+template <class Char>
+inline auto OriginalUnityWrite() noexcept {
+  constexpr bool wide = std::is_same_v<Char, wchar_t>;
+  using Write = std::conditional_t<wide, decltype(&RegSetValueExW), decltype(&RegSetValueExA)>;
+  static const auto original = std::bit_cast<Write>(
+      GetProcAddress(GetModuleHandleW(L"advapi32.dll"), wide ? "RegSetValueExW" : "RegSetValueExA"));
+  return original;
+}
+
+template <class Char>
+inline DWORD UnityDisplaySetting(const Char* name, DWORD value) noexcept {
+  // These are the engine's PlayerPrefs names, shared across games.
+  const std::basic_string_view<Char> setting(name);
+  const bool width = std::ranges::equal(setting, std::string_view("Screenmanager Resolution Width_h182942802"));
+  if (!width && !std::ranges::equal(setting, std::string_view("Screenmanager Resolution Height_h2627697771"))) return value;
+  std::shared_lock lock(unity_client.mutex);
+  const auto member = width ? &SourceSize::Size::width : &SourceSize::Size::height;
+  const auto display = unity_client.original.*member;
+  return display && value == unity_client.logical.*member ? display : value;
+}
+
+template <class Char>
+inline LSTATUS WINAPI UnityWriteSetting(HKEY key, const Char* name, DWORD reserved, DWORD type, const BYTE* data, DWORD bytes) {
+  DWORD value;
+  if (type == REG_DWORD && bytes == sizeof(value) && data && name) {
+    std::memcpy(&value, data, sizeof(value));
+    if (const auto display = UnityDisplaySetting(name, value); display != value) {
+      value = display;
+      data = reinterpret_cast<const BYTE*>(&value);
+    }
+  }
+  return OriginalUnityWrite<Char>()(key, name, reserved, type, data, bytes);
 }
 
 // Both cursor polling and mouse messages enter Unity in screen coordinates.
@@ -76,9 +117,12 @@ inline void FollowUnityClient(const ScreenFrame& frame, const SourceSize& source
       if (!unity_client.imports.Attach(player, "USER32.dll", "ScreenToClient", OriginalScreenToClient(), &UnityScreenToClient)) {
         OutputDebugStringA(NR_NEXUS_ADDON_NAME ": Unity player has no available ScreenToClient import. Leaving input unchanged.\n");
       }
+      unity_client.imports.Attach(player, "ADVAPI32.dll", "RegSetValueExW", OriginalUnityWrite<wchar_t>(), &UnityWriteSetting<wchar_t>);
+      unity_client.imports.Attach(player, "ADVAPI32.dll", "RegSetValueExA", OriginalUnityWrite<char>(), &UnityWriteSetting<char>);
     }
   }
   unity_client.logical = (window ? source.applied : SourceSize::Size{});
+  unity_client.original = (window ? source.original : SourceSize::Size{});
 }
 
 }  // namespace renodx::addons::dlss5::scene_feed::engine::internal

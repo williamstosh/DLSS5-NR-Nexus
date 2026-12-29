@@ -30,7 +30,7 @@ namespace nr = renodx::addons::dlss5;
 
 bool addon_registered = false;
 
-void ObserveOutputInit(reshade::api::swapchain* swapchain, bool) {
+void ObserveOutputInit(reshade::api::swapchain* swapchain, bool resize) {
   if (swapchain == nullptr) return;
   auto* device = swapchain->get_device();
   if (device == nullptr || (device->get_api() != reshade::api::device_api::d3d12
@@ -40,7 +40,13 @@ void ObserveOutputInit(reshade::api::swapchain* swapchain, bool) {
     const auto count = swapchain->get_back_buffer_count();
     back_buffers.reserve(count);
     for (uint32_t index = 0; index < count; ++index) {
-      const auto buffer = static_cast<uintptr_t>(swapchain->get_back_buffer(index).handle);
+      const auto resource = swapchain->get_back_buffer(index);
+      const auto buffer = static_cast<uintptr_t>(resource.handle);
+      if (resize && index == 0 && buffer && device->get_api() == reshade::api::device_api::d3d11
+          && nr::internal::video::SceneSrAttached(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()))) {
+        const auto desc = device->get_resource_desc(resource);
+        nr::scene_feed::engine::NativeSourceResized(reinterpret_cast<uintptr_t>(swapchain), desc.texture.width, desc.texture.height);
+      }
       back_buffers.push_back(buffer);
       const auto canonical = reinterpret_cast<uintptr_t>(
           renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(buffer)));

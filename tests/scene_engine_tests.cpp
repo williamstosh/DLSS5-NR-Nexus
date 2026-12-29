@@ -133,8 +133,11 @@ void CheckUnityClient() {
   engine::ScreenFrame frame{.window = window, .width = 3840, .height = 2160, .output_width = 3840,
                             .output_height = 2160, .ratio = 6667, .sr = true, .independent = true, .native_frontend = true};
   probe::SourceSize source;
+  constexpr auto width_key = L"Screenmanager Resolution Width_h182942802";
+  constexpr auto height_key = "Screenmanager Resolution Height_h2627697771";
   source.Posted(frame, 2560, 1440);
   probe::FollowUnityClient(frame, source);
+  Check(probe::UnityDisplaySetting(width_key, 2560) == 2560, "a posted request is not a display change");
   point(window, 570, 975, 570, 975);
   frame.width = 2560;
   frame.height = 1440;
@@ -144,6 +147,10 @@ void CheckUnityClient() {
   point(window, 570, 975, 570, 975);
   frame.native_frontend = true;
   probe::FollowUnityClient(frame, source);
+  Check(probe::UnityDisplaySetting(width_key, 2560) == 3840 && probe::UnityDisplaySetting(height_key, 1440) == 2160,
+        "the engine saves its original display extent instead of the temporary rendering size");
+  Check(probe::UnityDisplaySetting(width_key, 1920) == 1920 && probe::UnityDisplaySetting("OtherSetting", 1440) == 1440,
+        "player changes and unrelated settings pass through");
   point(window, 570, 975, 380, 650);
   point(other, 90, 99, 90, 99);
   point(window, -1, -1, -1, -1);
@@ -159,6 +166,9 @@ void CheckUnityClient() {
   frame.height = 1080;
   source.Observe(frame);
   probe::FollowUnityClient(frame, source);
+  Check(probe::UnityDisplaySetting(width_key, 1920) == 3840 && probe::UnityDisplaySetting(height_key, 1080) == 2160
+            && probe::UnityDisplaySetting(width_key, 2560) == 2560,
+        "a second quality uses the original display size and releases the previous extent");
   point(window, 3839, 2159, 1919, 1079);
   frame.width = frame.output_width;
   frame.height = frame.output_height;
@@ -169,6 +179,7 @@ void CheckUnityClient() {
   probe::FollowUnityClient(frame, source);
   point(window, 1920, 1080, 960, 540);
   probe::FollowUnityClient({}, {});
+  Check(probe::UnityDisplaySetting(width_key, 1920) == 1920, "releasing the temporary display size restores ordinary writes");
   point(window, 570, 975, 570, 975);
   Check(renodx::addons::dlss5::bridge::wgl_host::Imports::Binds(GetModuleHandleW(nullptr), "USER32.dll", "ScreenToClient",
                                                                GetModuleHandleW(L"user32.dll")), "release player import");

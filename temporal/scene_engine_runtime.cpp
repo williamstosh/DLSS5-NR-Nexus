@@ -447,6 +447,19 @@ void Stop(uintptr_t owner) noexcept {
   if (control.frame.owner && (!owner || control.frame.owner == owner)) control.Restore();
 }
 
+// The player saves its display size immediately after ResizeBuffers returns,
+// before the next Present. Use the new application buffer, including any
+// rounding Unity applied to Screen.SetResolution.
+void OnNativeSourceResized(uintptr_t owner, uint32_t width, uint32_t height) noexcept {
+  std::lock_guard lock(control_mutex);
+  auto& frame = control.frame;
+  if (owner != frame.owner || !frame.native_frontend || frame.engine != Id::UNITY || !control.source.posted.width) return;
+  frame.width = width;
+  frame.height = height;
+  control.source.UnityScreen(unity::Last(), frame);
+  internal::FollowUnityClient(frame, control.source);
+}
+
 ScreenState Inspect(HWND window) noexcept {
   std::lock_guard lock(control_mutex);
   return control.frame.window == window ? control.state : ScreenState{};
@@ -476,6 +489,7 @@ struct RegisterDriver {
       return unity::Detect() != unity::Runtime::eNone || GetModuleHandleW(L"UnityPlayer.dll");
     };
     driver.retained_unity_output = &RetainedUnityOutput;
+    driver.native_source_resized = &OnNativeSourceResized;
 #if defined(_WIN64)
     driver.offset = +[](uint32_t width, uint32_t height, float& x, float& y) noexcept {
       // A Bridge can observe the engine's existing offset without asking
