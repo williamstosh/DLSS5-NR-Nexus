@@ -1,6 +1,7 @@
 """Opt-in Scene Feed measurement and offline reduction of the same protected ETL."""
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import desktop
 import runner
 from static_capture import ROOT, read
 import vfg_capture as vfg
+import virtual_controller
 
 
 PROVIDERS = (vfg.PROVIDERS
@@ -269,6 +271,29 @@ def preset_window(sample):
     return result
 
 
+@contextmanager
+def camera_controller(review, owner, target, meta):
+    if not any(s.startswith('pan-') for s in meta['plan']['samples']):
+        yield None
+        return
+    helper = Path(target['controller_path'])
+    if runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
+        raise RuntimeError('Expected the qualified XInput camera helper')
+    # Menu navigation has already removed its controller. Keep the new
+    # session's neutral and removal evidence separate from those button events.
+    folder = review / 'camera-pad'
+    folder.mkdir()
+    pad = virtual_controller.BoundController(owner, helper, folder)
+    try:
+        pad.attach()
+        meta['camera_pad'] = dict(helper_sha256=virtual_controller.VERIFIED_SHA256, slot=pad.slot)
+        yield pad
+    finally:
+        pad.close()
+        if 'camera_pad' in meta:
+            meta['camera_pad']['removed'] = pad.removed
+
+
 def measure(out, owner, target, meta, client, check, stop):
     """Called only by the protected read plan. No configuration changes or live PresentMon process."""
     if meta['plan']['mode'] != 'read' or meta['plan']['options'].get('measure') is not True:
@@ -362,7 +387,8 @@ def measure(out, owner, target, meta, client, check, stop):
     trace = None
     sampler.prepare()
     try:
-        with vfg.trace(out, owner, 512, providers_text=PROVIDERS) as trace:
+        with (camera_controller(review, owner, target, meta) as pad,
+              vfg.trace(out, owner, 512, providers_text=PROVIDERS) as trace):
             check()
             start = vfg.clock()
             sampler.begin(start, start + int((stop - time.monotonic()) * hz))
@@ -393,6 +419,12 @@ def measure(out, owner, target, meta, client, check, stop):
                 sample_cpu()
                 if motion == 'turn':
                     sample['inputs'] = vfg.movement(owner, check)
+                elif motion.startswith('pan-'):
+                    check()
+                    begin = vfg.clock()
+                    event = pad.pan(motion.removeprefix('pan-'))
+                    sample['inputs'].append(dict(begin_qpc=begin, end_qpc=vfg.clock(), **event))
+                    wait(.3)
                 else:
                     wait(10)
                 sample_cpu()

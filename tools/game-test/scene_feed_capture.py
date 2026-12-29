@@ -17,6 +17,7 @@ from vfg_capture import clock
 
 CAPTURE_DRIVE = 'D:'
 CAPTURE_MODES = ('dx11', 'replay', 'read', 'census')
+SAMPLES = ('static', 'turn', 'pan-right', 'pan-left')
 TOGGLE_KEYS = {'feed': 'NRSceneFeed', 'sr': 'NRUnifiedDLSSSR', 'motion': 'comparison', 'taa': 'NRSceneFeed',
                'picture-layers': 'NRScenePictureLayers', 'interface-stands': 'NRSceneInterfaceStands'}
 SCENE_SETTINGS = ('NRSceneFeed', 'NRUnifiedDLSSSR', 'NRDLSSSRMode', 'NRMotionEstimator', 'NRIndependentFG',
@@ -26,8 +27,10 @@ SCENE_SETTINGS = ('NRSceneFeed', 'NRUnifiedDLSSSR', 'NRDLSSSRMode', 'NRMotionEst
 def validate_plan(mode, samples, options):
     if mode not in CAPTURE_MODES or not isinstance(samples, list) or not samples:
         raise ValueError('Specify a capture mode and at least one sample')
-    if any(sample not in ('static', 'turn') for sample in samples):
-        raise ValueError('Expected static or turn samples')
+    if any(sample not in SAMPLES for sample in samples):
+        raise ValueError('Unexpected Scene Feed sample')
+    if any(s.startswith('pan-') for s in samples) and (mode != 'read' or options.get('measure') is not True):
+        raise ValueError('Controller pans require a measured read')
     if mode == 'census':
         if set(options) != {'frames'} or integer(options['frames'], 'frames', 3, 48) % 3:
             raise ValueError('A census takes only frames in groups of three')
@@ -103,7 +106,7 @@ def prepare(argv):
     parser = argparse.ArgumentParser(description='Prepare a protected capture. Prints the runner -OutputRoot.')
     parser.add_argument('--output-root', type=Path, required=True)
     parser.add_argument('--mode', choices=CAPTURE_MODES, required=True)
-    parser.add_argument('--samples', choices=('static', 'turn'), nargs='+', default=['static'])
+    parser.add_argument('--samples', choices=SAMPLES, nargs='+', default=['static'])
     read_action = parser.add_mutually_exclusive_group()
     read_action.add_argument('--measure', action='store_true', help='Measure protected read stages with one bounded ETL')
     parser.add_argument('--layer-pixels', nargs=2, type=int, metavar=('LEFT', 'TOP'),
@@ -202,6 +205,8 @@ def load_plan(run, game, *, steam_scene=None):
     if folder.name != 'plan-' + hashlib.sha256(data).hexdigest()[:16]:
         raise ValueError('Expected the original Scene Feed plan for this run')
     plan = validate_plan(**json.loads(data))
+    if any(s.startswith('pan-') for s in plan['samples']) and (game != 're4-dx12' or steam_scene != 'checkpoint'):
+        raise ValueError('Controller pans require the protected RE4 checkpoint')
     if plan['options'].get('stray_meow_prompt') and (game != 'stray' or steam_scene != 'inside-wall-slot-2'):
         raise ValueError('Stray meow prompt requires the protected inside-wall-slot-2 scene')
     if game == 'the-forest' and steam_scene == 'window':

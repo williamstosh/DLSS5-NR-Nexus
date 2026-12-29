@@ -31,6 +31,17 @@ class SceneFeedTests(unittest.TestCase):
     def prepare(self, *args):
         return capture.prepare(['--output-root', str(self.base), *args])
 
+    def test_camera_pans_require_the_bound_checkpoint(self):
+        folder = self.prepare('--mode', 'read', '--measure', '--samples', 'pan-right', 'pan-left')
+        plan = capture.load_plan(folder / 'run', 're4-dx12', steam_scene='checkpoint')
+        self.assertEqual(plan['samples'], ['pan-right', 'pan-left'])
+        with self.assertRaises(ValueError):
+            capture.load_plan(folder / 'run', 're4-dx12', steam_scene='window')
+        with self.assertRaises(ValueError):
+            capture.load_plan(folder / 'run', 'stray', steam_scene='inside-wall-slot-2')
+        with self.assertRaises(ValueError):
+            capture.validate_plan('read', ['pan-left'], {})
+
     def test_layer_pixels_follow_the_protected_measurement_scope(self):
         folder = self.prepare('--mode', 'read', '--measure', '--layer-pixels', '320', '84')
         plan = capture.load_plan(folder / 'run', 're4-dx12', steam_scene='checkpoint')

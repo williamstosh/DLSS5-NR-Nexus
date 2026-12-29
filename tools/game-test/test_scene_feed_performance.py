@@ -20,6 +20,21 @@ def packet(t, *, chain=3, hwnd=9, hardware=True, stamp=None, os_stamp=0, layer=0
 
 
 class SceneFeedPerformanceTests(unittest.TestCase):
+    def test_camera_pad_is_removed_even_if_sampling_stops(self):
+        meta = dict(plan=dict(samples=['pan-right']))
+        with (project_temporary_directory() as temp,
+              patch.object(perf.runner, 'sha', return_value=perf.virtual_controller.VERIFIED_SHA256),
+              patch.object(perf.virtual_controller, 'BoundController') as factory):
+            pad = factory.return_value
+            pad.slot, pad.removed = 1, True
+            with self.assertRaises(TimeoutError):
+                with perf.camera_controller(Path(temp), self.owner, dict(controller_path='qualified'), meta) as bound:
+                    self.assertIs(bound, pad)
+                    raise TimeoutError
+            pad.attach.assert_called_once()
+            pad.close.assert_called_once()
+            self.assertTrue(meta['camera_pad']['removed'])
+
     owner = dict(pid=42, hwnd=9, created=77, path='game.exe')
     sample = dict(name='01-static', start=10, end=100)
 

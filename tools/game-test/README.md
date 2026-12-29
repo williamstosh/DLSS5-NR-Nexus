@@ -723,6 +723,7 @@ $plan = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode re
 - `$settings` 为本轮 Nexus 数值设置表。游戏的 `-Fsr2` 为 0 关闭、1 质量、2 均衡、3 性能、4 超级性能，`-WindowMode` 为 0 窗口、1 独占、2 无边框，省略则沿用。暂时隔离已知的 REFramework、SCSKiller、DLSSTweaks 加载入口和游戏 RenoDX Add-on。核对 `preflight.json`、`re4-modules-*.json` 和 `verified.json`。现有存档只读，系统文件和临时部署在退出后还原。若出现驱动接管日志，只有本轮新建、匹配本游戏且仅记录原有限帧已关闭的状态可归档。其他接管记录原位保留并报告。
 - `window` 只检查窗口和加载。`title-probe`、`story-probe`、`continue-probe` 用虚拟手柄逐级操作简中菜单，最后一项选择继续游戏，需检查关卡画面。仅 `checkpoint` 在继续游戏后匹配经审阅的参考图才能转镜，支持 `--sr-status`、`--measure` 或 `--toggle feed`／`--toggle sr` 只改变并恢复指定设置。正式候选省略 `-DevControl` 和 DEV 采集计划。
 - 已在 Steam build 22377325 验证性能档、无边框、存档关卡与静止／转镜采集。对照时固定游戏 FSR2 和驱动覆盖，仅切换统一 SR，用下文离线工具读取同一场次的 ETW。检查录制、SDK 评估、各消费者与显示节奏。独占模式菜单实测未进入 Streamline FG，不能按请求倍率推算输出。
+- 在同一 `checkpoint` 核对图层时，可给 `--mode read --measure` 指定 `--samples static pan-right pan-left static`。保留原 `turn` 相对鼠标样本。两个 `pan-` 样本各用一次已核定的右摇杆脉冲，测量结束后卸下本次手柄。实测质量档 4K 无边框可见小幅双向位移。核对 `scene-feed.json` 中的 `camera_pad`、各段 `inputs`、`capture-review/camera-pad/pad-events.jsonl` 和实测前后画面。摇杆回中只证明手柄动作，游戏内转动幅度以画面为准。与 `--layer-pixels` 同用时取样在每段操作前。
 
 #### 同一游戏实例的超分回执
 
