@@ -217,14 +217,30 @@ namespace NexusSetup
             Ids(report, "evidence_ids");
         }
 
-        // A Carrier can report the result of a Bridge capture. This links the
-        // two observations, but only a same-route receipt can verify a reader.
+        // The link alone does not verify the source reader. A Carrier can
+        // describe a Bridge capture only within the same game, build and API.
         internal static bool IsBridgeSource(Row rule, Row report)
         {
             return rule.Str("route") == "bridge" && report.Str("route") == "carrier" &&
                 report.Str("game_id").Length != 0 && report.Str("api").Length != 0 &&
                 new[] { "game_id", "game_build", "api" }.All(key =>
                     rule.ContainsKey(key) && Object.Equals(rule[key], report[key]));
+        }
+
+        static bool CalibrationDigest(string id)
+        {
+            return Regex.IsMatch(id, @"\Averified-calibration-[0-9a-f]{64}\z");
+        }
+
+        static bool MeasuredBy(Row rule, Row report, bool reviewed)
+        {
+            // Only an offline review can attribute the source calibration
+            // carried by a community report. Carrier consumption is separate.
+            bool calibrated = reviewed && report.Str("source") == "community";
+            if (calibrated && IsBridgeSource(rule, report)) return true;
+            return (calibrated || report.Str("source") == "nexus") &&
+                report.Str("api") == rule.Str("api") && report.Str("route") == rule.Str("route") &&
+                (rule["game_build"] == null || rule.Str("game_build") == report.Str("game_build"));
         }
 
         internal static void CheckRule(Row rule)
@@ -239,6 +255,17 @@ namespace NexusSetup
             Require(rule["layout"] is string && rule.Str("layout") != "0000000000000000" && Regex.IsMatch(rule.Str("layout"), @"\A[0-9a-f]{16}\z"));
             var fields = Index(rule, "fields", "field");
             Require(fields.Count != 0);
+            var match = rule.Obj("match");
+            if (match.ContainsKey("calibrations")) {
+                foreach (object item in ArrayOf(match, "calibrations")) {
+                    var calibration = item as Row;
+                    Shape(calibration, "event_id digest field outcome");
+                    Require(Regex.IsMatch(calibration.Str("event_id"), @"\A[0-9a-f]{32}\z") &&
+                        Regex.IsMatch(calibration.Str("digest"), @"\A[0-9a-f]{64}\z") &&
+                        fields.ContainsKey(calibration.Str("field")) &&
+                        (calibration.Str("outcome") == "proof" || calibration.Str("outcome") == "conflict"));
+                }
+            }
             foreach (var field in fields.Values) {
                 Shape(field, "field method format value words confidence");
                 Require(Fields.Contains(field.Str("field")) && Regex.IsMatch(field.Str("method"), @"\A[a-z0-9._-]{1,47}\z"));
@@ -345,14 +372,16 @@ namespace NexusSetup
                 }
                 foreach (var field in rule.Rows("fields")) {
                     var confidence = field.Obj("confidence");
-                    var evidence = ArrayOf(confidence, "evidence_ids").Cast<string>().Where(reports.ContainsKey).Select(id => reports[id]).ToList();
+                    var ids = ArrayOf(confidence, "evidence_ids").Cast<string>();
+                    var evidence = ids.Where(reports.ContainsKey).Select(id => reports[id]).ToList();
                     if (confidence.Str("state") == "confirmed") {
-                        bool measured = Number(confidence, "verified_sessions", 0) > 0 && evidence.Any(r =>
-                            r.Str("source") == "nexus" && r.Str("api") == rule.Str("api") && r.Str("route") == rule.Str("route") &&
-                            (rule["game_build"] == null || rule.Str("game_build") == r.Str("game_build")));
+                        bool reviewed = confidence.Str("source") == "nexus" &&
+                            ids.Any(id => !reports.ContainsKey(id) && CalibrationDigest(id));
+                        bool measured = Number(confidence, "verified_sessions", 0) > 0 &&
+                            evidence.Any(r => MeasuredBy(rule, r, reviewed));
                         bool equivalent = new[] { "mod", "upstream", "engine" }.Contains(confidence.Str("source")) &&
-                            rule.Rows("sources").Any() && ArrayOf(confidence, "evidence_ids").Cast<string>()
-                            .Any(id => !reports.ContainsKey(id) || reports[id].Str("source") != "community");
+                            rule.Rows("sources").Any() && ids.Any(id => reports.ContainsKey(id)
+                                ? reports[id].Str("source") != "community" : !CalibrationDigest(id));
                         Require(measured || equivalent);
                     }
                     foreach (var report in evidence) {

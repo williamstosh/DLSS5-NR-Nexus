@@ -256,6 +256,113 @@ namespace NexusSetup
             Reject(() => new NnmCompatibilityReport(packet, true, false), "unknown report route");
         }
 
+        static void CalibrationReports(string root)
+        {
+            const string eventId = "0123456789abcdef0123456789abcdef";
+            const string digest = "1b19e4ff1b98063561489a22be92324fb49ba0337f23f4ed6ee3474468d46177";
+            var fixture = Fixture();
+            var packet = ObjectOf(new { schema_version = 1, report = fixture.Rows("reports").Single(), rules = fixture["rules"] });
+            var rule = packet.Rows("rules").Single();
+            packet.Obj("report")["game_id"] = rule["game_id"] = "the-forest";
+            rule["layout"] = "3d9e8eea2a948e84";
+            rule["settings"] = new object[0];
+            rule.Rows("fields").Single().Obj("confidence")["evidence_ids"] =
+                new[] { "test", "verified-calibration-" + new string('f', 64) };
+            var proof = new Dictionary<string,object> {
+                { "event_id", eventId }, { "digest", digest }, { "field", "motion" }, { "outcome", "proof" }
+            };
+            var match = rule.Obj("match");
+            match.Clear();
+            match["calibrations"] = new object[] { proof };
+            var imported = NnmCompatibilityReport.Parse(Bytes(packet), "the-forest");
+            var preview = new NnmCompatibilityReport(imported, true, false);
+            var edited = NnmCompatibilityReport.Parse(NnmDatabase.Utf8.GetBytes(preview.Preview), "the-forest");
+            edited.Obj("report")["notes"] = "Edited note";
+            var saved = new NnmCompatibilityReport(edited, true, false);
+            string path = Path.Combine(root, "calibration-report.json");
+            saved.Save(path);
+            var reloaded = NnmCompatibilityReport.Parse(File.ReadAllBytes(path), "the-forest");
+            var proposed = reloaded.Rows("rules").Single();
+            var confidence = proposed.Rows("fields").Single().Obj("confidence");
+            Check(NnmDatabase.Same(proof, proposed.Obj("match").Rows("calibrations").Single()) &&
+                reloaded.Obj("report").Str("notes") == "Edited note" &&
+                new NnmCompatibilityReport(reloaded, true, false).Bytes.SequenceEqual(saved.Bytes),
+                "anonymous calibration survives preview, editing, save and re-export");
+            Check(!saved.Json.Contains("verified-calibration-") &&
+                confidence.Str("state") == "learning" && confidence.Str("source") == "community" &&
+                confidence.Str("score") == "0" && confidence.Str("verified_sessions") == "0",
+                "a submitted proof never credits a session");
+            var minimal = new NnmCompatibilityReport(reloaded, false, false);
+            Check(!minimal.Preview.Contains("calibrations") && !minimal.Json.Contains(eventId) && !minimal.Json.Contains(digest),
+                "calibrations require explicit local rules");
+            proof["outcome"] = "conflict";
+            match["calibrations"] = new object[] { proof, proof };
+            var conflicts = NnmCompatibilityReport.Parse(Bytes(packet), "the-forest");
+            Check(conflicts.Rows("rules").Single().Obj("match").Rows("calibrations").Count(r => NnmDatabase.Same(r, proof)) == 2,
+                "conflicts and repeats stay untrusted for offline review");
+            foreach (string key in new[] { "event_id", "digest", "field", "outcome" }) {
+                object before = proof[key];
+                proof[key] = key == "field" ? "depth" : key == "outcome" ? "passed" : ((string)before).ToUpperInvariant();
+                Reject(() => new NnmCompatibilityReport(packet, true, false), "invalid calibration " + key);
+                proof[key] = before;
+            }
+            proof["extra"] = "unexpected";
+            Reject(() => new NnmCompatibilityReport(packet, true, false), "unexpected calibration metadata");
+        }
+
+        static void ReviewedCalibrations()
+        {
+            string review = "verified-calibration-" + new string('a', 64);
+            var catalog = Fixture();
+            var rule = catalog.Rows("rules").Single();
+            var confidence = rule.Rows("fields").Single().Obj("confidence");
+            var report = catalog.Rows("reports").Single();
+            report["source"] = "community";
+            Reject(() => new NnmDatabase(Bytes(catalog)), "community report alone is unverified");
+            confidence["evidence_ids"] = new[] { review };
+            Reject(() => new NnmDatabase(Bytes(catalog)), "review without a matching report");
+            confidence["evidence_ids"] = new[] { "test", review.Substring(0, review.Length - 1) };
+            Reject(() => new NnmDatabase(Bytes(catalog)), "truncated review digest");
+            confidence["evidence_ids"] = new[] { "test", review };
+            var alias = new Dictionary<string,object>(report);
+            alias["report_id"] = review;
+            catalog["reports"] = new object[] { report, alias };
+            Reject(() => new NnmDatabase(Bytes(catalog)), "report ID cannot double as a review digest");
+            catalog["reports"] = new object[] { report };
+            Check(new NnmDatabase(Bytes(catalog)).Reports("fixture").Single().Str("source") == "community",
+                "verified community evidence retains its original source");
+            confidence["verified_sessions"] = 0;
+            Reject(() => new NnmDatabase(Bytes(catalog)), "review with no sessions");
+            confidence["verified_sessions"] = 1;
+            confidence["source"] = "upstream";
+            Reject(() => new NnmDatabase(Bytes(catalog)), "review requires Nexus attribution");
+            rule["sources"] = new[] { new { project = "fixture", commit = new string('a', 40), path = "reader.cpp",
+                license = "MIT", extractor = "fixture", version = 1 } };
+            Reject(() => new NnmDatabase(Bytes(catalog)), "review alone is not upstream equivalence");
+            confidence["evidence_ids"] = new[] { "test", review, "upstream-reader" };
+            Check(new NnmDatabase(Bytes(catalog)).Version == 1, "independent upstream evidence remains valid");
+            confidence["evidence_ids"] = new[] { "test", review };
+            alias["source"] = "upstream";
+            catalog["reports"] = new object[] { report, alias };
+            Check(new NnmDatabase(Bytes(catalog)).Reports("fixture").Count() == 2,
+                "an upstream report with a digest-shaped ID remains a report");
+            catalog["reports"] = new object[] { report };
+            confidence["source"] = "nexus";
+            report["api"] = null;
+            Reject(() => new NnmDatabase(Bytes(catalog)), "unknown API cannot establish a measurement");
+            report["api"] = "dx11";
+            rule["game_build"] = "build-1";
+            Reject(() => new NnmDatabase(Bytes(catalog)), "unknown build cannot match a specific calibration");
+            report["game_build"] = "build-1";
+            report["route"] = "carrier";
+            Reject(() => new NnmDatabase(Bytes(catalog)), "Carrier cannot verify a native measurement");
+            rule["route"] = "bridge";
+            Check(new NnmDatabase(Bytes(catalog)).Reports("fixture").Single().Str("route") == "carrier",
+                "offline review can verify a linked Bridge source");
+            report["source"] = "nexus";
+            Reject(() => new NnmDatabase(Bytes(catalog)), "a Carrier receipt cannot verify a Bridge reader");
+        }
+
         static void Reports(string root)
         {
             var catalog = Fixture();
@@ -341,6 +448,8 @@ namespace NexusSetup
                 Snapshot(args[0]);
                 SharedRules();
                 CarrierScope(args[0]);
+                CalibrationReports(args[0]);
+                ReviewedCalibrations();
                 Reports(args[0]);
                 Locales(args[0]);
                 Console.WriteLine("TOTAL " + count);
