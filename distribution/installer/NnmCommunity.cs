@@ -13,7 +13,7 @@ namespace NexusSetup
     internal sealed class CommunityPreview
     {
         internal int Games, Records, Pending, Received, Invalid, RuleCount, CalibrationCount, ObservationCount, Unassociated;
-        internal bool Configured = NnmCommunity.Endpoint.Length != 0;
+        internal bool Configured;
         internal string State = "empty";
         internal Row[] Summaries = new Row[0];
     }
@@ -32,10 +32,19 @@ namespace NexusSetup
         const int MaxBatch = 256 * 1024, MaxRecords = 16;
         internal const string Endpoint = ""; // Awaiting separately authorized deployment.
         readonly string root;
-        internal NnmCommunity(string directory = null)
+        readonly bool offline;
+        int? unmatchedFallback;
+        internal NnmCommunity(string directory = null, bool offline = false)
         {
+            this.offline = offline;
             root = directory == null ? Path.Combine(Environment.GetFolderPath(
                 Environment.SpecialFolder.LocalApplicationData), "NR Nexus", "Database", "Contribution") : Path.GetFullPath(directory);
+        }
+
+        internal void SynchronizeHistory(NnmDatabase catalog)
+        {
+            NnmCommunityHistory.Synchronize(root, catalog);
+            unmatchedFallback = null;
         }
 
         static Row Obj(params object[] pairs)
@@ -232,6 +241,159 @@ namespace NexusSetup
             return part;
         }
 
+        static string EventKey(Row rule, Row evidence)
+        {
+            return Hash(Canonical(new object[] { rule["rule_id"], rule["game_id"], rule["game_build"],
+                rule["api"], rule["route"], rule["layout"], evidence["event_id"], evidence["digest"] }));
+        }
+
+        bool CompleteSnapshot(string key, out HashSet<string> evidence)
+        {
+            evidence = new HashSet<string>(StringComparer.Ordinal);
+            try {
+                Require(Hex(key, 64));
+                var manifest = Read(Path.Combine(root, "observations", key + ".json"));
+                var parts = Items(manifest, "parts");
+                Require(Convert.ToInt32(manifest["schema"]) == 1 && parts.Length > 0);
+                var ids = new HashSet<string>(StringComparer.Ordinal);
+                var rules = new Dictionary<int,Row>();
+                object[] scope = null;
+                int index = 0;
+                var actual = new HashSet<string>(StringComparer.Ordinal);
+                foreach (string id in parts) {
+                    Require(ids.Add(id));
+                    var record = Read(IdFile("parts", id), MaxBatch);
+                    Require(record.Str("record_id") == id);
+                    var part = Part(record);
+                    var identity = new object[] { part["report_id"], part["object_digest"], part["part_count"] };
+                    if (index == 0) scope = identity;
+                    Require(NnmDatabase.Same(scope, identity) && Convert.ToInt32(part["part_index"]) == index++ &&
+                        Convert.ToInt32(part["part_count"]) == parts.Length);
+                    var value = part.Obj("value");
+                    if (part.Str("kind") == "rule") rules.Add(Convert.ToInt32(value["index"]), value.Obj("rule"));
+                    if (part.Str("kind") == "calibrations")
+                        foreach (Row item in Items(value, "events"))
+                            actual.Add(EventKey(rules[Convert.ToInt32(value["index"])], item));
+                }
+                evidence = actual;
+                return true;
+            } catch (Exception) { return false; }
+        }
+
+        Row EventIndex(string path)
+        {
+            try {
+                var current = Read(path);
+                if (current != null && Convert.ToInt32(current["schema"]) == 1 && current.Obj("events") != null)
+                    return current;
+            } catch (Exception) { }
+            return Obj("schema", 1, "events", new Dictionary<string,object>());
+        }
+
+        // A historical projection uses exclusively original typed learning
+        // and game-identity data. Its compatibility statuses remain unknown.
+        // This is the exact same immutable manifest / part contract as C++.
+        internal bool PersistHistorical(Row logical)
+        {
+            try {
+                logical = Parse(Canonical(logical));
+                var original = logical.Obj("report");
+                original["report_id"] = original["date"] = null;
+                Require(original.Obj("results").Values.Cast<Row>().All(r => r.Str("status") == "unknown") &&
+                    Items(logical, "observations").Length == 0);
+                var semantic = Hash(Canonical(logical));
+                var scope = Hash(Canonical(new object[] { original["game_id"], original["game_build"] }));
+                var indexPath = Path.Combine(root, "event-index", scope + ".json");
+                var required = new HashSet<string>(StringComparer.Ordinal);
+                foreach (Row rule in Items(logical, "rules")) {
+                    if (!rule.Obj("match").ContainsKey("calibrations")) continue;
+                    foreach (Row item in Items(rule.Obj("match"), "calibrations")) required.Add(EventKey(rule, item));
+                }
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    var prior = EventIndex(indexPath);
+                    var updated = Parse(Canonical(prior));
+                    var revision = Parse(Canonical(logical));
+                    var known = new Dictionary<string,HashSet<string>>(StringComparer.Ordinal);
+                    Func<string,bool> preserved = eventKey => {
+                        object previous;
+                        prior.Obj("events").TryGetValue(eventKey, out previous);
+                        if (!(previous is string)) return false;
+                        string manifest = (string)previous;
+                        HashSet<string> facts;
+                        if (!known.TryGetValue(manifest, out facts)) {
+                            CompleteSnapshot(manifest, out facts);
+                            known.Add(manifest, facts);
+                        }
+                        return facts.Contains(eventKey);
+                    };
+                    string key = semantic;
+                    for (int recovery = 0; File.Exists(Path.Combine(root, "observations", key + ".json")); ++recovery) {
+                        HashSet<string> current;
+                        if (CompleteSnapshot(key, out current) && required.All(e => current.Contains(e) || preserved(e))) return true;
+                        key = Hash(semantic + "|recovery|" + recovery.ToString(CultureInfo.InvariantCulture));
+                    }
+                    foreach (Row rule in Items(revision, "rules")) {
+                        var match = rule.Obj("match");
+                        if (!match.ContainsKey("calibrations")) continue;
+                        var fresh = new List<object>();
+                        foreach (Row evt in Items(match, "calibrations")) {
+                            var eventKey = EventKey(rule, evt);
+                            if (!preserved(eventKey)) {
+                                fresh.Add(evt);
+                                updated.Obj("events")[eventKey] = key;
+                            }
+                        }
+                        match["calibrations"] = fresh.ToArray();
+                    }
+                    var report = revision.Obj("report");
+                    report["report_id"] = "community-" + RandomId();
+                    report["date"] = DateTime.UtcNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    string digest = Hash(Canonical(revision));
+                    var pieces = new List<Row>();
+                    pieces.Add(Obj("kind", "summary", "value", Obj("report", report, "identity", revision["identity"], "observations", revision["observations"])));
+                    int number = 0;
+                    foreach (Row rule in Items(revision, "rules")) {
+                        var match = rule.Obj("match");
+                        object[] events = new object[0];
+                        if (match.ContainsKey("calibrations")) {
+                            events = Items(match, "calibrations");
+                            match["calibrations"] = new object[0];
+                        }
+                        pieces.Add(Obj("kind", "rule", "value", Obj("index", number, "rule", rule)));
+                        for (int offset = 0; offset < events.Length; offset += 128)
+                            pieces.Add(Obj("kind", "calibrations", "value", Obj("index", number, "offset", offset,
+                                "events", events.Skip(offset).Take(128).ToArray())));
+                        ++number;
+                    }
+                    var ids = new List<object>();
+                    for (int i = 0; i < pieces.Count; ++i) {
+                        var part = pieces[i];
+                        part["report_id"] = report["report_id"];
+                        part["object_digest"] = digest;
+                        part["part_index"] = i;
+                        part["part_count"] = pieces.Count;
+                        string payload = Canonical(part);
+                        var id = RandomId();
+                        var record = Obj("record_id", id, "digest", Hash(payload), "payload", payload);
+                        Part(record);
+                        Require(NnmDatabase.Utf8.GetByteCount(Canonical(Batch(new object[] { record }, new string('0', 32)))) <= MaxBatch);
+                        Write(IdFile("parts", id), record);
+                        ids.Add(id);
+                    }
+                    var file = Path.Combine(root, "observations", key + ".json");
+                    using (Lock()) {
+                        if (File.Exists(file) || !NnmDatabase.Same(EventIndex(indexPath), prior)) continue;
+                        Write(file, Obj("schema", 1, "parts", ids.ToArray()));
+                        if (!NnmDatabase.Same(updated, prior)) {
+                            try { Write(indexPath, updated); } catch (Exception) { }
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            } catch (Exception) { return false; }
+        }
+
         List<string> Available(CommunityPreview preview, HashSet<string> exclude = null)
         {
             var accepted = Accepted();
@@ -245,11 +407,20 @@ namespace NexusSetup
                     Require(Convert.ToInt32(snapshot["schema"]) == 1);
                     Row summary = null;
                     var selected = new List<string>();
-                    int rules = 0, calibrations = 0;
-                    foreach (string partId in Items(snapshot, "parts")) {
+                    int rules = 0, calibrations = 0, expectedIndex = 0;
+                    object[] logicalScope = null;
+                    var parts = Items(snapshot, "parts");
+                    var seen = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (string partId in parts) {
+                        Require(seen.Add(partId));
                         var partPath = IdFile("parts", partId);
                         var record = Read(partPath, MaxBatch);
                         var part = Part(record);
+                        Require(record.Str("record_id") == partId);
+                        var identity = new object[] { part["report_id"], part["object_digest"], part["part_count"] };
+                        if (expectedIndex == 0) logicalScope = identity;
+                        Require(NnmDatabase.Same(logicalScope, identity) && Convert.ToInt32(part["part_index"]) == expectedIndex++ &&
+                            Convert.ToInt32(part["part_count"]) == parts.Length);
                         if (part.Str("kind") == "summary") summary = part.Obj("value");
                         if (part.Str("kind") == "rule") ++rules;
                         if (part.Str("kind") == "calibrations") calibrations += Items(part.Obj("value"), "events").Length;
@@ -287,13 +458,18 @@ namespace NexusSetup
 
         internal CommunityPreview Preview()
         {
-            var preview = new CommunityPreview();
+            var preview = new CommunityPreview { Configured = !offline && Endpoint.Length != 0 };
             try {
                 Row state;
                 using (Lock()) state = State();
                 {
                     preview.State = state.Str("status");
                     var historical = Read(Path.Combine(root, "history-pending.json"), MaxBatch);
+                    if (historical != null && historical.ContainsKey("unassociated")) {
+                        preview.Unassociated = Convert.ToInt32(historical["unassociated"]);
+                    } else if (unmatchedFallback.HasValue) {
+                        preview.Unassociated = unmatchedFallback.Value;
+                    } else {
                     int unmatched = 0;
                     var database = Path.GetDirectoryName(root);
                     var learned = Path.Combine(database, "Learned");
@@ -316,8 +492,9 @@ namespace NexusSetup
                             } catch (Exception) { ++unmatched; }
                         }
                     }
-                    preview.Unassociated = historical != null && historical.ContainsKey("unassociated") ?
-                        Math.Max(unmatched, Convert.ToInt32(historical["unassociated"])) : unmatched;
+                                        unmatchedFallback = unmatched;
+                    preview.Unassociated = unmatched;
+                    }
                     Available(preview);
                     foreach (string id in Items(state, "batches")) {
                         var batch = Read(BatchFile(id), MaxBatch);
@@ -446,7 +623,7 @@ namespace NexusSetup
 
         internal void Run(CancellationToken stop, Func<string,CommunityResponse> send = null)
         {
-            if (send == null && Endpoint.Length == 0) return;
+            if (send == null && (offline || Endpoint.Length == 0)) return;
             Row authorization = null;
             try {
                 using (Lock()) authorization = State();

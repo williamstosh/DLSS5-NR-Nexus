@@ -54,8 +54,14 @@ namespace NexusSetup
             Directory.CreateDirectory(learned);
             var key = new string('a', 64);
             File.WriteAllText(Path.Combine(learned, key + ".json"), "{}");
-            var historical = new NnmCommunity(Path.Combine(history, "Contribution")).Preview();
+            var historicalStore = new NnmCommunity(Path.Combine(history, "Contribution"), true);
+            var historical = historicalStore.Preview();
             Check(historical.Unassociated == 1, "NNM-only legacy unmapped cache counted without starting game");
+            const string source = "{\"report\":{\"report_id\":null,\"date\":null,\"game_id\":\"history-fixture\",\"game_build\":\"1.0\",\"nexus_build\":null,\"hardware\":{\"gpu\":null,\"driver\":null},\"api\":\"dx11\",\"route\":\"native\",\"settings\":{},\"resolution\":{\"render\":null,\"output\":null},\"hdr\":null,\"results\":{\"nr\":{\"status\":\"unknown\",\"motion\":null,\"depth\":null},\"sr\":{\"status\":\"unknown\",\"motion\":null,\"depth\":null},\"fg\":{\"status\":\"unknown\",\"motion\":null,\"depth\":null}},\"metrics\":{},\"source\":\"community\",\"evidence_ids\":[]},\"identity\":{\"platform\":\"steam\",\"app_id\":\"1234\",\"executable\":\"history.exe\",\"exe_version\":\"1.0\"},\"observations\":[],\"rules\":[]}";
+            var logical = NnmDatabase.Serializer().DeserializeObject(source) as Row;
+            Check(historicalStore.PersistHistorical(logical) && historicalStore.PersistHistorical(logical) &&
+                historicalStore.Preview().Records == 1 && !historicalStore.Preview().Configured,
+                "NNM historical projection uses stable shared identity and explicit offline policy");
             return 0;
         }
     }

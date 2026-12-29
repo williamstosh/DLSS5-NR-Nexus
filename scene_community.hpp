@@ -268,6 +268,51 @@ inline Json Fragment(const Json& logical) {
   return records;
 }
 
+// Event identity itself is unchanged. Scope + original digest preserve
+// independent contradictions and avoid merging the same ID in another game.
+inline std::string EventKey(const Json& rule, const Json& event) {
+  return Hash(Canonical(Json::array({rule.at("rule_id"), rule.at("game_id"), rule.at("game_build"),
+                                    rule.at("api"), rule.at("route"), rule.at("layout"),
+                                    event.at("event_id"), event.at("digest")})));
+}
+
+inline bool CompleteSnapshot(const Path& root, std::string_view key,
+                             std::set<std::string>* evidence = nullptr) noexcept {
+  try {
+    if (!Hex(key, 64)) return false;
+    const auto manifest = Read(root / L"observations" / (std::string(key) + ".json"));
+    if (manifest.at("schema") != 1 || !manifest.at("parts").is_array() || manifest.at("parts").empty()) return false;
+    Json scope;
+    size_t index = 0;
+    std::set<std::string> ids;
+    std::map<size_t, Json> rules;
+    std::set<std::string> actual_events;
+    for (const auto& id : manifest.at("parts")) {
+      const auto name = id.get<std::string>();
+      if (!Hex(name, 32) || !ids.insert(name).second) return false;
+      const auto part = Read(root / L"parts" / (name + ".json"), MAX_BATCH_BYTES);
+      if (part.at("record_id") != id) return false;
+      const auto data = ValidatedPart(part);
+      const auto identity = Json::array({data.at("report_id"), data.at("object_digest"), data.at("part_count")});
+      if (index == 0) scope = identity;
+      if (scope != identity || data.at("part_index") != index++ || data.at("part_count") != manifest.at("parts").size()) return false;
+      if (evidence && data.at("kind") == "rule") {
+        const auto& value = data.at("value");
+        if (!rules.emplace(value.at("index").get<size_t>(), value.at("rule")).second) return false;
+      }
+      if (evidence && data.at("kind") == "calibrations") {
+        const auto& value = data.at("value");
+        const auto& rule = rules.at(value.at("index").get<size_t>());
+        for (const auto& event : value.at("events")) actual_events.insert(EventKey(rule, event));
+      }
+    }
+    if (evidence) *evidence = std::move(actual_events);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 // Persist only on natural actual observation changes, in the existing worker.
 inline bool Persist(const Path& root, Json logical, const report::Redaction& redaction = report::SystemRedaction()) noexcept {
   try {
@@ -275,26 +320,87 @@ inline bool Persist(const Path& root, Json logical, const report::Redaction& red
     logical.at("report")["date"] = nullptr;
     if (!PublicLogical(logical, redaction)) return false;
     const auto semantic = Hash(Canonical(logical));
-    const auto file = root / L"observations" / (semantic + ".json");
-    if (std::filesystem::exists(file)) return true;
-    logical["report"]["report_id"] = "community-" + RandomId();
-    SYSTEMTIME now{};
-    GetSystemTime(&now);
-    char date[16]{};
-    std::snprintf(date, sizeof(date), "%04u-%02u-%02u", now.wYear, now.wMonth, now.wDay);
-    logical["report"]["date"] = date;
-    if (!PublicLogical(logical, redaction)) return false;
-    Json ids = Json::array();
-    for (const auto& record : Fragment(logical)) {
-      const auto id = record.at("record_id").get<std::string>();
-      Write(root / L"parts" / (id + ".json"), record);
-      ids.push_back(id);
+    const auto& original_report = logical.at("report");
+    const auto scope = Hash(Canonical(Json::array({original_report.at("game_id"), original_report.at("game_build")})));
+    const auto index_path = root / L"event-index" / (scope + ".json");
+    const auto load_index = [&] {
+      try {
+        auto index = Read(index_path);
+        if (index.is_object() && index.at("schema") == 1 && index.at("events").is_object()) return index;
+      } catch (const std::exception&) { }
+      // An absent or damaged derived index must never suppress real evidence.
+      return Json{{"schema", 1}, {"events", Json::object()}};
+    };
+    std::set<std::string> required_events;
+    for (const auto& rule : logical.at("rules")) {
+      for (const auto& event : rule.at("match").value("calibrations", Json::array())) {
+        required_events.insert(EventKey(rule, event));
+      }
     }
-    Lock lock(root);
-    if (!std::filesystem::exists(file)) {
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      const auto prior = load_index();
+      auto next = prior;
+      auto revision = logical;
+      std::map<std::string, std::set<std::string>> prior_evidence;
+      const auto preserved_event = [&](const std::string& event_key) {
+        if (!prior.at("events").contains(event_key)) return false;
+        const auto& source = prior.at("events").at(event_key);
+        if (!source.is_string()) return false;
+        const auto manifest = source.get<std::string>();
+        auto [it, inserted] = prior_evidence.emplace(manifest, std::set<std::string>{});
+        if (inserted) CompleteSnapshot(root, manifest, &it->second);
+        return it->second.contains(event_key);
+      };
+      // A valid revision may refer to older snapshots for already persisted
+      // events. Check their coverage too; if those bytes disappeared, recover
+      // the missing evidence instead of treating this revision as complete.
+      auto key = semantic;
+      for (unsigned recovery = 0; std::filesystem::exists(root / L"observations" / (key + ".json")); ++recovery) {
+        std::set<std::string> current_events;
+        if (CompleteSnapshot(root, key, &current_events)
+            && std::ranges::all_of(required_events, [&](const auto& event_key) {
+                 return current_events.contains(event_key) || preserved_event(event_key);
+               })) return true;
+        key = Hash(semantic + "|recovery|" + std::to_string(recovery));
+      }
+      for (auto& rule : revision.at("rules")) {
+        if (!rule.at("match").contains("calibrations")) continue;
+        auto& events = rule["match"]["calibrations"];
+        auto fresh = Json::array();
+        for (const auto& event : events) {
+          const auto event_key = EventKey(rule, event);
+          if (!preserved_event(event_key)) {
+            fresh.push_back(event);
+            next["events"][event_key] = key;
+          }
+        }
+        events = std::move(fresh);
+      }
+      revision["report"]["report_id"] = "community-" + RandomId();
+      SYSTEMTIME now{};
+      GetSystemTime(&now);
+      char date[16]{};
+      std::snprintf(date, sizeof(date), "%04u-%02u-%02u", now.wYear, now.wMonth, now.wDay);
+      revision["report"]["date"] = date;
+      if (!PublicLogical(revision, redaction)) return false;
+      Json ids = Json::array();
+      for (const auto& record : Fragment(revision)) {
+        const auto id = record.at("record_id").get<std::string>();
+        Write(root / L"parts" / (id + ".json"), record);
+        ids.push_back(id);
+      }
+      const auto file = root / L"observations" / (key + ".json");
+      Lock lock(root);
+      if (std::filesystem::exists(file) || load_index() != prior) continue;
       Write(file, Json{{"schema", 1}, {"parts", ids}});
+      // The manifest, not the derivative index, owns the evidence. If the
+      // index write fails recovery may resend a candidate, never lose it.
+      if (next != prior) {
+        try { Write(index_path, next); } catch (const std::exception&) { }
+      }
+      return true;
     }
-    return true;
+    return false;
   } catch (const std::exception&) {
     return false;
   }
@@ -451,17 +557,23 @@ struct Store {
         Require(snapshot.at("schema") == 1 && snapshot.at("parts").is_array());
         std::vector<Path> selected;
         Json summary;
-        size_t rules = 0, calibrations = 0;
+        size_t rules = 0, calibrations = 0, expected_index = 0;
+        Json logical_scope;
+        std::set<std::string> seen_parts;
         for (const auto& part_id : snapshot.at("parts")) {
           const auto name = part_id.get<std::string>();
-          Require(Hex(name, 32));
+          Require(Hex(name, 32) && seen_parts.insert(name).second);
           const auto part_path = root / L"parts" / (name + ".json");
           const auto record = Read(part_path, MAX_BATCH_BYTES);
           const auto id = record.at("record_id").get<std::string>();
           const auto digest = record.at("digest").get<std::string>();
           const auto payload = record.at("payload").get<std::string>();
-          Require(Hex(id, 32) && Hash(payload) == digest);
+          Require(id == name && Hex(id, 32) && Hash(payload) == digest);
           const auto part = ValidatedPart(record);
+          const auto identity = Json::array({part.at("report_id"), part.at("object_digest"), part.at("part_count")});
+          if (expected_index == 0) logical_scope = identity;
+          Require(logical_scope == identity && part.at("part_index") == expected_index++
+                  && part.at("part_count") == snapshot.at("parts").size());
           if (part.at("kind") == "summary") summary = part.at("value");
           if (part.at("kind") == "rule") ++rules;
           if (part.at("kind") == "calibrations") calibrations += part.at("value").at("events").size();
@@ -596,7 +708,7 @@ struct Store {
   }
 
   template<class Send>
-  void Run(Send send, const std::atomic_bool& stop) noexcept {
+  void Run(Send send, const std::atomic_bool& stop, std::function<void(size_t)> progress = {}) noexcept {
     Json authorization;
     try {
       {
@@ -604,6 +716,7 @@ struct Store {
         authorization = State();
       }
       if (authorization.at("status") != "active") return;
+      size_t confirmed = 0;
       for (const auto& id : authorization.at("batches")) {
         if (stop.load()) return;
         const auto batch = Read(BatchFile(id.get<std::string>()), MAX_BATCH_BYTES);
@@ -643,14 +756,18 @@ struct Store {
         }
         if (!complete) {
           Lock lock(root);
-          if (Received(batch)) continue;
-          auto current = State();
-          if (current.at("generation") == authorization.at("generation") && current.at("status") == "active") {
-            current["status"] = "paused";
-            Write(root / L"active.json", current);
+          complete = Received(batch);
+          if (!complete) {
+            auto current = State();
+            if (current.at("generation") == authorization.at("generation") && current.at("status") == "active") {
+              current["status"] = "paused";
+              Write(root / L"active.json", current);
+            }
+            return;
           }
-          return;
         }
+        confirmed += batch.at("records").size();
+        if (progress) progress(confirmed);
       }
       Lock lock(root);
       auto current = State();

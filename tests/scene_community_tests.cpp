@@ -57,6 +57,7 @@ int main(int argc, char** argv) {
     check(c::Persist(root, fixture("third")) && store.Freeze() && store.State() == frozen, "later records not authorized on duplicate click");
     const std::atomic_bool stop{false};
     auto calls = 0;
+    size_t progress = 0;
     store.Run([&](std::string_view wire) {
       ++calls;
       const auto batch = Json::parse(wire);
@@ -65,7 +66,8 @@ int main(int argc, char** argv) {
       Json receipt{{"intake_schema", 1}, {"dataset", "scene-feed"}, {"batch_id", batch["batch_id"]}, {"digest", batch["digest"]},
                    {"status", "received"}, {"receipt_id", c::RandomId()}, {"records", rows}};
       return c::Response{.code = 202, .body = c::Canonical(receipt)};
-    }, stop);
+    }, stop, [&](size_t count) { progress = count; });
+    check(progress == 2, "progress reports durable confirmed records");
     check(calls == 1 && store.Preview().received == 2 && store.Preview().records == 1, "receipt only marks frozen records");
     check(store.Freeze() && store.Cancel(), "cancel next authorization");
     store.Run([&](std::string_view) { ++calls; return c::Response{}; }, stop);
@@ -124,6 +126,59 @@ int main(int argc, char** argv) {
       const auto batch = c::Read(large_store.BatchFile(id.get<std::string>()));
       check(c::Canonical(batch).size() <= c::MAX_BATCH_BYTES && batch["records"].size() <= c::MAX_BATCH_RECORDS, "batch size measured");
     }
+
+    const auto delta_root = root / L"delta";
+    auto delta = large;
+    delta["rules"] = Json::array({large["rules"][0]});
+    c::Store delta_store(delta_root);
+    check(c::Persist(delta_root, delta) && c::Persist(delta_root, delta)
+          && delta_store.Preview().calibration_count == 32, "identical evidence keeps first logical identity");
+    auto evolved = delta;
+    evolved["report"]["metrics"]["latency_ms"] = 1.25;
+    auto& events = evolved["rules"][0]["match"]["calibrations"];
+    auto conflict = events.at(0);
+    conflict["outcome"] = "conflict";
+    conflict["digest"] = c::Hash(Json::array({"nr-calibration-v1", conflict["event_id"], "conflict", "large", "1.2.3.4", "dx11",
+            "native", "123456789abcdef0", "motion", "motion.decode", 34, "plain/uv/x-/y-", Json::array()}).dump());
+    events.push_back(conflict);
+    auto next = events.at(0);
+    next["event_id"] = c::RandomId();
+    next["digest"] = c::Hash(Json::array({"nr-calibration-v1", next["event_id"], "proof", "large", "1.2.3.4", "dx11",
+            "native", "123456789abcdef0", "motion", "motion.decode", 34, "plain/uv/x-/y-", Json::array()}).dump());
+    events.push_back(next);
+    check(c::Persist(delta_root, evolved) && c::Persist(delta_root, evolved)
+          && delta_store.Preview().calibration_count == 34, "new summary contains only new event and real contradiction");
+    auto cross_game = delta;
+    cross_game["report"]["game_id"] = "second-scope";
+    cross_game["rules"][0]["game_id"] = "second-scope";
+    auto cross_event = cross_game["rules"][0]["match"]["calibrations"][0];
+    cross_event["digest"] = c::Hash(Json::array({"nr-calibration-v1", cross_event["event_id"], "proof", "second-scope", "1.2.3.4", "dx11",
+            "native", "123456789abcdef0", "motion", "motion.decode", 34, "plain/uv/x-/y-", Json::array()}).dump());
+    cross_game["rules"][0]["match"]["calibrations"] = Json::array({cross_event});
+    check(c::Persist(delta_root, cross_game) && delta_store.Preview().calibration_count == 35,
+          "same event ID in different scope not silently suppressed");
+
+    auto original_delta = delta;
+    original_delta["report"]["report_id"] = nullptr;
+    original_delta["report"]["date"] = nullptr;
+    const auto original_key = c::Hash(c::Canonical(original_delta));
+    const auto prior_manifest = c::Read(delta_root / L"observations" / (original_key + ".json"));
+    const auto prior_part = delta_root / L"parts" / (prior_manifest["parts"].back().get<std::string>() + ".json");
+    std::filesystem::rename(prior_part, prior_part.native() + L".simulated-loss");
+    check(c::Persist(delta_root, evolved) && c::Persist(delta_root, evolved)
+          && delta_store.Preview().calibration_count == 35 && delta_store.Preview().invalid == 1,
+          "same delta repairs missing predecessor evidence without generating repeated recovery");
+
+    const auto recovery_root = root / L"recovery";
+    check(c::Persist(recovery_root, delta), "recovery seed");
+    const auto manifests = recovery_root / L"observations";
+    const auto manifest = c::Read(std::filesystem::directory_iterator(manifests)->path());
+    const auto missing = recovery_root / L"parts" / (manifest["parts"].back().get<std::string>() + ".json");
+    std::filesystem::rename(missing, missing.native() + L".simulated-loss");
+    check(c::Persist(recovery_root, delta), "rebuild coverage after missing persisted part without overwriting frozen history");
+    const auto recovered = c::Store(recovery_root).Preview();
+    check(recovered.invalid == 1 && recovered.calibration_count == 32,
+          "damaged prior snapshot not used to omit any evidence");
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
