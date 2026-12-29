@@ -87,6 +87,14 @@ def main(exe, sample=None):
     report["results"]["sr"]["status"] = "passed"
     rule = observed["rules"][0]
     rule["route"] = "bridge"
+    engine = deepcopy(observed)
+    engine["games"][0]["engine_version"] = "2022.3"
+    engine["rules"][0].update(game_id=None, game_build=None, match={"engine_version": "2022.3"})
+    add("a Carrier result cannot prove an engine source alone", engine, False)
+    engine["rules"][0]["fields"][0]["confidence"]["evidence_ids"].append(approval)
+    add("reviewed Bridge evidence for this engine release", engine, True)
+    engine["games"][0]["engine_version"] = "2023.1"
+    add("another engine release cannot supply this source calibration", engine, False)
     reading = rule["fields"][0]
     reading.update(field="layers", method="layer.picture", format=28, value="layer.picture", words=[3, 0])
     reading["confidence"].update(source="community", state="learning", score=0, verified_sessions=0)

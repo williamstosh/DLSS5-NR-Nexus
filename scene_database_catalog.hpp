@@ -60,6 +60,18 @@ struct Application {
   std::string executable, app_id, build, engine;
 };
 
+// Only evidence explicitly pooled for an engine release has this scope.
+// Game rules, shader bindings and motion families keep their own matching.
+inline bool VersionedEngine(const Json& rule) {
+  if (!rule.at("game_id").is_null() || !rule.at("game_build").is_null()) return false;
+  const auto& match = rule.at("match");
+  const auto version = match.find("engine_version");
+  return version != match.end() && version->is_string() && !version->get_ref<const std::string&>().empty()
+      && *version != "*" && Fold(version->get<std::string>()) != "unknown"
+      && (!match.contains("scope") || match.at("scope") == "engine")
+      && (!match.contains("tested_build") || match.at("tested_build").is_null());
+}
+
 // Match the same identity as NNM. A missing store ID is not a mismatch,
 // but a known ID belonging to another title must not win on basename.
 inline const Json* Identify(const Json& games, const Application& app) {
@@ -361,6 +373,11 @@ class Catalog {
       const bool family = match.contains("scope") && match.at("scope") == "motion-family";
       const bool by_name = generic && !shader && !family;
       if (by_name && !engine.empty() && target != Fold(engine)) continue;
+      // Cross-game measurements belong to a particular engine release.
+      // Keep the recipe available for learning on other releases and on
+      // unlisted games. Local proofs still resolve on the actual layout.
+      const bool measured_elsewhere = by_name && VersionedEngine(rule)
+                                   && (!game || game->at("engine_version") != match.at("engine_version"));
       auto& destination = by_name && engine.empty() ? by_engine_[target] : entries;
       for (const auto& row : rule.at("fields")) {
         auto key = ReadKey(rule, row);
@@ -380,6 +397,7 @@ class Catalog {
         if (!key.Valid() || !Usable(recipe)) continue;
         const auto& confidence = row.at("confidence");
         Shared prior{confidence.at("score").get<double>(), confidence.at("state") == "confirmed"};
+        if (measured_elsewhere && confidence.at("source") == "nexus") prior.confirmed = false;
         if (game) {
           const auto& ids = rule.at("settings");
           for (const auto& setting : game->at("settings")) {

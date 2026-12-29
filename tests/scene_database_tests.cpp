@@ -161,6 +161,28 @@ void MultiLayout(const Json& baseline) {
   Check(delayed.NeedsEngine() && !delayed.Find(FIELD).Known(), "engine pending");
   delayed.AssociateEngine("unity");
   Check(!delayed.NeedsEngine() && delayed.Find(FIELD).Direct(), "existing engine observer supplies family");
+  {
+    auto versioned = fixture;
+    auto& engine_rule = versioned["rules"][0];
+    engine_rule["game_build"] = nullptr;
+    engine_rule["match"] = {{"scope", "engine"}, {"engine_version", "5.6"}};
+    auto& game = *std::find_if(versioned["games"].begin(), versioned["games"].end(), [](const Json& item) {
+      return item["game_id"] == "the-forest";
+    });
+    auto lookup = [&](const model::Application& app) {
+      model::Catalog book;
+      book.Import(versioned, app);
+      book.Restore({});
+      book.AssociateEngine("Unity");
+      return book.Find(FIELD);
+    };
+    game["engine_version"] = "5.6";
+    Check(lookup(APP).Direct(), "matching engine field inherits reviewed evidence");
+    game["engine_version"] = "5.7";
+    Check(lookup(APP).Known() && !lookup(APP).Direct(), "other engine release keeps the binding for learning");
+    const auto unknown = lookup({"unlisted.exe", "", APP.build});
+    Check(unknown.Known() && !unknown.Direct(), "an unlisted game can still learn the versioned recipe");
+  }
   auto identical = rules[0];
   identical["fields"][0]["confidence"]["state"] = "learning";
   rules.push_back(identical);

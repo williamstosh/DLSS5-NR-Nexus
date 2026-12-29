@@ -269,9 +269,16 @@ inline bool Validate(const nlohmann::json& document) noexcept {
           }
           // A Carrier reports the source layer it received from the Bridge.
           // Keep its association without treating it as a Bridge measurement.
-          const bool bridge = report.at("route") == "carrier" && rule.at("route") == "bridge"
-                           && report.at("game_id") == rule.at("game_id") && report.at("api") == rule.at("api")
-                           && report.at("game_build") == rule.at("game_build");
+          bool bridge = false;
+          if (report.at("route") == "carrier" && rule.at("route") == "bridge" && report.at("api") == rule.at("api")) {
+            bridge = report.at("game_id") == rule.at("game_id") && report.at("game_build") == rule.at("game_build");
+            if (report.at("source") == "community" && catalog::VersionedEngine(rule)) {
+              const auto& game = *games.at(text_of(report.at("game_id"))).entry;
+              bridge = game.at("engine_version") == rule.at("match").at("engine_version")
+                    && game.at("engine").is_string()
+                    && catalog::Fold(game.at("engine").get<std::string>()) == catalog::Fold(rule.at("engine").get<std::string>());
+            }
+          }
           if (!report.at("route").is_null() && report.at("route") != rule.at("route") && !bridge) return false;
           independent |= report.at("source") != "community";
           const bool same = report.at("api") == rule.at("api") && report.at("route") == rule.at("route")
