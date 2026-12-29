@@ -237,6 +237,8 @@ namespace NexusSetup
             var options=Stack(true);options.VerticalAlignment=VerticalAlignment.Center;languages=Combo(NnmLanguage.Names,"ManagerLanguage");languages.SelectedIndex=Array.IndexOf(NnmLanguage.Codes,lang.Code);
             languages.SelectionChanged+=(s,e)=>{if(languages.SelectedIndex>=0&&!busy){lang.Set(NnmLanguage.Codes[languages.SelectedIndex]);File.WriteAllText(Path.Combine(stateRoot,"language.txt"),lang.Code);var oldImage=heroImage.Source;var oldChoices=renderer.ItemsSource;var oldSelected=renderer.SelectedItem;Build();RenderWall();heroImage.Source=oldImage;renderer.ItemsSource=oldChoices;renderer.SelectedItem=oldSelected;renderer.Visibility=renderer.Items.Count>1?Visibility.Visible:Visibility.Collapsed;ShowSelection();}};
             managerUpdateButton=Btn("Update Manager","UpdateManager",async()=>await PerformManagerUpdate(),true);options.Children.Add(managerUpdateButton);RefreshManagerUpdateButton();
+            options.Children.Add(FooterLink("Wiki","OpenWiki","M2 3 L8 3 L11 5 L14 3 L20 3 L20 17 L14 17 L11 19 L8 17 L2 17 Z M11 5 L11 19",NnmFeedback.WikiUrl));
+            options.Children.Add(FooterLink("Discord","OpenDiscord","M3 3 L19 3 L19 15 L11 15 L6 20 L6 15 L3 15 Z M7 8 L9 8 M13 8 L15 8",NnmFeedback.DiscordUrl));
             options.Children.Add(languages);options.Children.Add(Btn("Settings","ManagerSettings",ManagerSettings));feedback=Btn("Feedback","Feedback",ShowFeedback);options.Children.Add(feedback);Col(footer,options,1);Row(layout,footer,3); layout.SizeChanged+=(s,e)=>ResizeLibrary(e.NewSize.Width,e.NewSize.Height);
         }
         void ResizeLibrary(double width,double height)
@@ -503,6 +505,14 @@ namespace NexusSetup
             p.Children.Add(Btn("Refresh","RefreshManifest",async()=>{manifest=await Task.Run(()=>NnmManifest.Load(stateRoot,true));dlg.Close();if(selected!=null)await Select(selected);}));
             if(database!=null&&database.Notices!=null)p.Children.Add(Btn("Database licenses","ManagerDatabaseLicenses",()=>ShowDatabaseLicenses(dlg)));
             p.Children.Add(Btn("Close","CloseSettings",()=>dlg.Close()));dlg.ShowDialog();
+        }
+        Button FooterLink(string title,string id,string geometry,string url)
+        {
+            var button=Btn(title,id,()=>Process.Start(url));
+            button.ToolTip=T(title);
+            button.Content=new ShapePath{Data=Geometry.Parse(geometry),Stroke=Text,StrokeThickness=1.6,Width=17,Height=17,Stretch=Stretch.Uniform};
+            button.Padding=new Thickness(7,4,7,4);
+            return button;
         }
         void ShowFeedback()
         {

@@ -10,6 +10,8 @@ namespace NexusSetup
     public static class NnmFeedback
     {
         public const string IssueUrl="https://github.com/williamstosh/DLSS5-NR-Nexus/issues/new/choose";
+        public const string WikiUrl="https://github.com/williamstosh/DLSS5-NR-Nexus/wiki";
+        public const string DiscordUrl="https://discord.com/channels/1408098019194310818/1571133175827271833";
         static readonly string[] Fields={"Category","Game","Manager version","Add-on version","Original API","Effective API","Architecture","Route","Host","Converter","Step","Error","Reproduction"};
         public static string Redact(string source)
         {
