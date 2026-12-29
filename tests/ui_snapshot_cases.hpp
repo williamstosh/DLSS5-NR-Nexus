@@ -2620,7 +2620,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       static std::filesystem::path contribution_test_root;
       static unsigned contribution_posts = 0;
       namespace delivery = report_ui::community;
-      contribution_test_root = profile_fixture_root / L"community-cases" / delivery::RandomId();
+      contribution_test_root = profile_fixture_root / L"cc" / delivery::RandomId().substr(0, 8);
       contribution_posts = 0;
       const auto previous_root = report_ui::contribution_root;
       const auto previous_send = report_ui::private_send;
