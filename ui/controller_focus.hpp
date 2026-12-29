@@ -44,7 +44,9 @@ struct FocusTooltipDwell {
 };
 inline thread_local FocusTooltipDwell tooltip_dwell;
 inline bool FocusTooltipReady() {
-  if (!ImGui::IsItemFocused() || !ImGui::GetIO().NavVisible || !ImGui::IsItemVisible()) return false;
+  if (!ImGui::IsItemFocused()) return false;
+  const auto& io = ImGui::GetIO();
+  if (!io.NavVisible || !ImGui::IsItemVisible()) return false;
   // The host can supply native navigation before its addon overlay draws;
   // the addon sample itself is dispatched after drawing its menu.
   const bool moving = tooltip_navigation_input || ImGui::IsItemActive()
@@ -53,7 +55,8 @@ inline bool FocusTooltipReady() {
       || ImGui::IsKeyDown(ImGuiKey_GamepadLStickUp) || ImGui::IsKeyDown(ImGuiKey_GamepadLStickDown)
       || ImGui::IsKeyDown(ImGuiKey_GamepadLStickLeft) || ImGui::IsKeyDown(ImGuiKey_GamepadLStickRight)
       || ImGui::IsKeyDown(ImGuiKey_GamepadL1) || ImGui::IsKeyDown(ImGuiKey_GamepadR1);
-  return tooltip_dwell.Update(ImGui::GetCurrentContext(), ImGui::GetItemID(),
+  // The ReShade add-on interface exposes the owning context through IO.
+  return tooltip_dwell.Update(io.Ctx, ImGui::GetItemID(),
                               ImGui::GetFrameCount(), ImGui::GetTime(), moving);
 }
 
