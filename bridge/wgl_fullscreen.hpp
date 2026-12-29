@@ -260,9 +260,9 @@ class WglFullscreen {
         owner_ = receipt.caller;
         named_ = receipt.named;
         desktop_ = after;
-        std::erase_if(native_, [&](const NativeDisplay& entry) {
+        native_.erase(std::remove_if(native_.begin(), native_.end(), [&](const NativeDisplay& entry) {
           return entry.receipt && !_wcsicmp(entry.receipt->entered.name, after.name);
-        });
+        }), native_.end());
         ++generation_;
       }
     }
