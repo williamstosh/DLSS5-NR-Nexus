@@ -10,11 +10,14 @@
 #include <d3d10_1.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <cstdint>
+#include <optional>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/layer_policy.h"
 #include "gl_api.hpp"
 #include "scene_legacy_draw.hpp"
+#include "scene_legacy_layer_replay.hpp"
 #include "scene_legacy_snapshot.hpp"
 
 namespace renodx::addons::dlss5::bridge::legacy {
@@ -109,54 +112,101 @@ inline api::viewport Viewport(api::device_api type, uintptr_t native) noexcept {
   return {};
 }
 
-// Check the full ReShade handle before mapping this one output to the
-// upstream pointer-sized token. GL handles are 64 bits even in x86 games.
+// OutputFinished follows only pictures actually read by a display pass.
+// The observer's allocation/subresource ids survive views and never
+// truncate a GL target/name pair to the size of an x86 pointer.
 class Interval {
  public:
   void Open(api::resource displayed, uint32_t width, uint32_t height) noexcept {
     output_ = displayed;
     width_ = width;
     height_ = height;
-    sequence_.Clear();
-    image_ = {};
+    ClearOutput();
+    for (auto& one : tracked_) one.state.Clear();
+    saved_ = {};
   }
   bool Matches(api::resource resource) const noexcept {
     return output_.handle && resource.handle == output_.handle;
   }
   void Clear(const Surface& dst) noexcept {
-    if (Matches(dst.resource)) sequence_.Clear();
-  }
-  void Transfer(const Surface& dst, bool full) noexcept {
-    if (!Matches(dst.resource)) return;
-    if (full) sequence_.Scene(Token());
-    else sequence_.Clear();
-  }
-  const Surface* Target(const Draw& draw) const noexcept {
-    if (draw.compute || !output_.handle) return nullptr;
-    for (const auto& color : draw.colors) {
-      if (!color.slot && Matches(color.resource)) return &color;
+    if (Matches(dst.resource)) {
+      ClearOutput();
+    } else if (auto* one = Find(dst)) {
+      one->Clear();
+      one->drawn = true;
     }
-    return nullptr;
   }
-
-  template <typename Save>
-  void Observe(const Draw& draw, Writes writes, const api::viewport& viewport, Save&& save) noexcept {
-    if (writes.colourless) return;
-    if (writes.kind == layers::Draw::Opaque) {
-      const ViewportRect view{viewport.x, viewport.y, viewport.width, viewport.height};
-      if (!layers::Full(view, width_, height_)) {
-        sequence_.Clear();
-        return;
+  void Destroy(api::resource resource) noexcept {
+    for (auto& one : tracked_) {
+      if (one.resource.handle == resource.handle) one = {};
+    }
+  }
+  template <class Copy>
+  void Transfer(const Surface& dst, const Surface& src, bool full, Copy&& copy) noexcept {
+    if (!full) return Clear(dst);
+    if (!Matches(dst.resource)) {
+      if (auto* one = Find(dst)) one->Draw(true);
+      return;
+    }
+    ClearOutput();
+    sequence_.Scene(Token());
+    if (Finished(src)) image_ = copy(saved_);
+  }
+  const Surface* Target(const Draw& draw) noexcept {
+    if (!output_.handle) return nullptr;
+    const Surface* target = nullptr;
+    for (const auto& color : draw.colors) {
+      if (draw.compute || color.slot) {
+        Clear(color);
+      } else if (Matches(color.resource) || Find(color)) {
+        target = &color;
       }
     }
-    if (sequence_.Observe(Token(), writes.kind, draw.vertices, draw.instances) == layers::Step::Save) {
+    return target;
+  }
+
+  template <typename Save, typename Replay>
+  void Observe(const Draw& draw, const Surface& target, Writes writes, const api::viewport& viewport,
+               Save&& save, Replay&& replay) noexcept {
+    if (writes.colourless || !draw.vertices || !draw.instances) return;
+    const ViewportRect view{viewport.x, viewport.y, viewport.width, viewport.height};
+    const bool opaque = writes.kind == layers::Draw::Opaque;
+    const bool shaped = draw.instances == 1 && (draw.vertices == 3 || draw.vertices == 4 || draw.vertices == 6);
+    if (auto* one = Find(target)) {
+      bool scene = false;
+      if (opaque && shaped && layers::Full(view, target.width, target.height)) {
+        const auto picture = PictureRead(draw, width_, height_);
+        if (picture.several) return Clear(target);
+        scene = picture.source && picture.source->id != target.id;
+      }
+      if (one->Draw(scene) != layers::Step::Save) return;
+      // One capture per first overlay, shared by the learned pictures.
+      // A newer copy invalidates only users of that same scratch image.
+      if (image_.handle == saved_.handle) image_ = {};
+      for (auto& other : tracked_) other.state.saved = false;
+      saved_ = save();
+      one->saved = static_cast<bool>(saved_);
+      return;
+    }
+    if (opaque && !layers::Full(view, width_, height_)) return ClearOutput();
+    const auto step = sequence_.Observe(Token(), writes.kind, draw.vertices, draw.instances);
+    if (step == layers::Step::Cancel && opaque) {
+      if (!sequence_.scene) return ClearOutput();
+      const auto picture = PictureRead(draw, width_, height_);
+      if (!picture.source && !picture.several) return;
+      image_ = {};
+      layered_ = picture.several;
+      if (picture.source && Finished(*picture.source)) image_ = replay(picture, saved_);
+    } else if (step == layers::Step::Save && !layered_) {
       image_ = save();
       sequence_.saved = static_cast<bool>(image_);
     }
   }
   Image Take(api::resource displayed, bool* nothing_over = nullptr) noexcept {
-    if (nothing_over) *nothing_over = Matches(displayed) && sequence_.target == Token() && sequence_.scene && !sequence_.draws;
-    const bool complete = Matches(displayed) && sequence_.Complete(Token());
+    if (nothing_over) {
+      *nothing_over = Matches(displayed) && sequence_.target == Token() && sequence_.scene && !sequence_.draws && !layered_;
+    }
+    const bool complete = Matches(displayed) && (layered_ || sequence_.Complete(Token()));
     sequence_.Clear();
     output_ = {};
     return complete ? image_ : Image{};
@@ -166,11 +216,40 @@ class Interval {
   struct ViewportRect {
     float TopLeftX, TopLeftY, Width, Height;
   };
+  struct Tracked {
+    api::resource resource{};
+    uint64_t id = 0;
+    layers::Offscreen state;
+  };
+  void ClearOutput() noexcept {
+    sequence_.Clear();
+    image_ = {};
+    layered_ = false;
+  }
+  layers::Offscreen* Find(const Surface& surface) noexcept {
+    if (!surface.id) return nullptr;
+    for (auto& one : tracked_) {
+      if (one.id == surface.id && one.resource.handle == surface.resource.handle) return &one.state;
+    }
+    return nullptr;
+  }
+  bool Finished(const Surface& src) noexcept {
+    if (!src || !src.id || Matches(src.resource)) return false;
+    if (const auto* one = Find(src)) {
+      layered_ = !one->Whole();
+      return one->Kept();
+    }
+    tracked_[next_++ % tracked_.size()] = {.resource = src.resource, .id = src.id};
+    return false;
+  }
   uintptr_t Token() const noexcept { return reinterpret_cast<uintptr_t>(this); }
   api::resource output_{};
   uint32_t width_ = 0, height_ = 0;
   layers::Sequence sequence_;
-  Image image_;
+  std::array<Tracked, 4> tracked_{};
+  uint32_t next_ = 0;
+  bool layered_ = false;
+  Image image_, saved_;
 };
 
 inline DXGI_FORMAT Storage9(D3DFORMAT format) noexcept {
@@ -301,13 +380,80 @@ class Layers {
     if (writes.kind == layer_capture::layers::Draw::Opaque && (!viewport.width || !viewport.height)) {
       viewport = layer_capture::Viewport(type_, native_);
     }
-    interval_.Observe(draw, writes, viewport, [&] { return Save(draw.list, *target); });
+    interval_.Observe(draw, *target, writes, viewport, [&] {
+      const ScopedIgnore ignore;
+      const bool offscreen = !interval_.Matches(target->resource);
+      if (offscreen && !replay_) replay_.emplace();
+      Image image{.key = target->id, .width = target->width, .height = target->height};
+      switch (type_) {
+        case api::device_api::d3d9: {
+          auto& copy = (offscreen ? replay_->picture9 : dx9_);
+          if (!copy.Save(reinterpret_cast<IDirect3DDevice9*>(native_), *target, offscreen)) return Image{};
+          image.handle = reinterpret_cast<uintptr_t>(copy.Get());
+          image.format = layer_capture::Storage9(copy.Format());
+          break;
+        }
+        case api::device_api::d3d10: {
+          auto& copy = (offscreen ? replay_->picture10 : dx10_);
+          auto* previous = copy.Get();
+          if (!copy.Save(reinterpret_cast<ID3D10Device*>(native_), *target, true)) return Image{};
+          if (offscreen && previous != copy.Get()) replay_->srv.Reset();
+          image.handle = reinterpret_cast<uintptr_t>(copy.Get());
+          image.format = copy.Format();
+          break;
+        }
+        case api::device_api::opengl:
+          if (!offscreen) return gl_.Save(device_, draw.list, *target);
+          if (!draw.list) return Image{};
+          image = ToImage(replay_->picture_gl.Save(draw.list, *target, false));
+          image.bottom_up = true;
+          break;
+        default: return Image{};
+      }
+      return image;
+    }, [&](const layer_capture::Picture& picture, const Image& saved) {
+      return replay_->Render(device_, draw, *target, picture, saved);
+    });
   }
 
   void Clear(const Surface& dst) noexcept { interval_.Clear(dst); }
-  void Transfer(const Surface& dst, const Surface&, bool full) noexcept { interval_.Transfer(dst, full); }
+  void Transfer(const Surface& dst, const Surface& src, bool full,
+                api::filter_mode filter = api::filter_mode::min_mag_mip_point) noexcept {
+    interval_.Transfer(dst, src, full, [&](const Image& saved) {
+      const bool scaled = saved.width != dst.width || saved.height != dst.height;
+      const bool linear = filter == api::filter_mode::min_mag_mip_linear;
+      if (type_ == api::device_api::opengl) {
+        if (layer_capture::ClippedGl(dst) || glIsEnabled(gl::RASTERIZER_DISCARD)) return Image{};
+        if (!scaled && !glIsEnabled(gl::FRAMEBUFFER_SRGB)) return saved;
+        const ScopedIgnore ignore;
+        auto& output = replay_->Display();
+        return output.Write(dst, saved.key, [&] {
+          if (!output.commands.blit) return false;
+          return output.reader.Read(output.commands, saved, gl::COLOR_ATTACHMENT, [&] {
+            output.commands.blit(0, 0, saved.width, saved.height, 0, 0, dst.width, dst.height, GL_COLOR_BUFFER_BIT,
+                                 linear ? GL_LINEAR : GL_NEAREST);
+          });
+        });
+      }
+      if (!scaled) return saved;
+      if (type_ != api::device_api::d3d9) return Image{};
+      const ScopedIgnore ignore;
+      auto* d = reinterpret_cast<IDirect3DDevice9*>(native_);
+      const auto target = Surface9(ToImage(dst));
+      if (!target || !replay_->Destination9(d, target.Get(), dst)
+          || FAILED(d->StretchRect(replay_->picture9.Get(), nullptr, replay_->output9.Get(), nullptr,
+                                   linear ? D3DTEXF_LINEAR : D3DTEXF_POINT))) return Image{};
+      auto result = replay_->result;
+      result.key = saved.key;
+      return result;
+    });
+  }
   void Destroy(api::resource resource) noexcept {
-    if (interval_.Matches(resource)) Reset();
+    if (interval_.Matches(resource)) {
+      Reset();
+    } else {
+      interval_.Destroy(resource);
+    }
   }
 
   // The relay borrows the image through this Present. No back buffer
@@ -323,30 +469,12 @@ class Layers {
     dx9_.Reset();
     dx10_.Reset();
     gl_.Reset();
+    replay_.reset();
     device_ = nullptr;
     native_ = 0;
   }
 
  private:
-  Image Save(api::command_list* list, const Surface& target) noexcept {
-    const ScopedIgnore ignore;
-    Image image{.key = target.id, .width = target.width, .height = target.height};
-    switch (type_) {
-      case api::device_api::d3d9:
-        if (!dx9_.Save(reinterpret_cast<IDirect3DDevice9*>(native_), target)) return {};
-        image.handle = reinterpret_cast<uintptr_t>(dx9_.Get());
-        image.format = layer_capture::Storage9(dx9_.Format());
-        return image;
-      case api::device_api::d3d10:
-        if (!dx10_.Save(reinterpret_cast<ID3D10Device*>(native_), target, true)) return {};
-        image.handle = reinterpret_cast<uintptr_t>(dx10_.Get());
-        image.format = dx10_.Format();
-        return image;
-      case api::device_api::opengl: return gl_.Save(device_, list, target);
-      default: return {};
-    }
-  }
-
   api::device* device_ = nullptr;
   api::device_api type_{};
   uintptr_t native_ = 0;
@@ -354,5 +482,6 @@ class Layers {
   Snapshot9 dx9_;
   Snapshot10 dx10_;
   layer_capture::SnapshotGl gl_;
+  std::optional<layer_capture::Replay> replay_;
 };
 }  // namespace renodx::addons::dlss5::bridge::legacy

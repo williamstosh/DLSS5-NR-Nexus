@@ -415,11 +415,12 @@ struct State {
     graph.Clear(image, z, full, order);
   }
 
-  void Copy(Surface dst, Surface src, bool resolve, bool full) {
+  void Copy(Surface dst, Surface src, bool resolve, bool full,
+            api::filter_mode filter = api::filter_mode::min_mag_mip_point) {
     if (!dst) return;
     ++order;
     BeforeWrite(dst);
-    if (sink.transfer) sink.transfer(sink.context, dst, src, resolve, full);
+    if (sink.transfer) sink.transfer(sink.context, dst, src, resolve, full, filter);
     graph.Transfer(dst, src, resolve, full, order);
   }
 
@@ -706,11 +707,11 @@ inline bool CopyResource(api::command_list* list, api::resource source, api::res
   return false;
 }
 inline bool CopyRegion(api::command_list* list, api::resource source, uint32_t source_sub, const api::subresource_box* from,
-                       api::resource dest, uint32_t dest_sub, const api::subresource_box* to, api::filter_mode) {
+                       api::resource dest, uint32_t dest_sub, const api::subresource_box* to, api::filter_mode filter) {
   Visit(nullptr, list, [&](State& state) {
     const auto src = state.Resource(source, source_sub, false);
     const auto dst = state.Resource(dest, dest_sub, bool(src));
-    state.Copy(dst, src, false, Whole(src, from) && Whole(dst, to));
+    state.Copy(dst, src, false, Whole(src, from) && Whole(dst, to), filter);
   });
   return false;
 }

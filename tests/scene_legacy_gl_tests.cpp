@@ -6,6 +6,12 @@
 #include "cross_api/depth_gl_transfer.cpp"
 #undef main
 
+#include "../bridge/scene_legacy_layers.hpp"
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#include "vulkan_test_api_stubs.hpp"
+#pragma warning(pop)
+
 #include <vector>
 
 namespace {
@@ -233,13 +239,14 @@ int main() try {
       hudless[4 * i + 3] = 255;
     }
   }
-  const auto upload = [&](DXGI_FORMAT format, GLenum internal, GLenum channels, GLenum type, const void* data, UINT key) {
+  const auto upload = [&](DXGI_FORMAT format, GLenum internal, GLenum channels, GLenum type,
+                          const void* data, UINT key, UINT scale = 1) {
     GLuint id = 0;
     glGenTextures(1, &id);
     glBindTexture(GL_TEXTURE_2D, id);
-    glTexImage2D(GL_TEXTURE_2D, 0, internal, WIDTH, HEIGHT, 0, channels, type, data);
-    return legacy::Image{.handle = (uint64_t{GL_TEXTURE_2D} << 40) | id, .key = key, .width = WIDTH, .height = HEIGHT,
-                         .format = format, .storage_height = HEIGHT};
+    glTexImage2D(GL_TEXTURE_2D, 0, internal, WIDTH * scale, HEIGHT * scale, 0, channels, type, data);
+    return legacy::Image{.handle = (uint64_t{GL_TEXTURE_2D} << 40) | id, .key = key,
+                         .width = WIDTH * scale, .height = HEIGHT * scale, .format = format, .storage_height = HEIGHT * scale};
   };
   legacy::Frame fields;
   fields.motion = upload(DXGI_FORMAT_R32G32_FLOAT, 0x8230, 0x8227, GL_FLOAT, motion.data(), 17);
@@ -254,6 +261,115 @@ int main() try {
   signed_field.y = Y;
   fields.depth = upload(DXGI_FORMAT_D32_FLOAT, 0x8CAC, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data(), 18);
   fields.before_ui = upload(DXGI_FORMAT_R8G8B8A8_UNORM, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, hudless.data(), 19);
+  namespace api = reshade::api;
+  struct Adapter final : nr::test::vk::DeviceApiStubs {
+    UINT scale = 1;
+    uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(wglGetCurrentContext()); }
+    api::device_api get_api() const override { return api::device_api::opengl; }
+    api::resource_desc get_resource_desc(api::resource) const override {
+      return {WIDTH * scale, HEIGHT * scale, 1, 1, api::format::r8g8b8a8_unorm, 1, api::memory_heap::gpu_only,
+              api::resource_usage::render_target | api::resource_usage::shader_resource};
+    }
+    bool create_resource(const api::resource_desc& desc, const api::subresource_data*, api::resource_usage,
+                         api::resource* output, void**) override {
+      const auto storage = Load<void(APIENTRY*)(GLenum, GLsizei, GLenum, GLsizei, GLsizei)>("glTexStorage2D");
+      GLint previous = 0;
+      glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
+      GLuint texture = 0;
+      glGenTextures(1, &texture);
+      glBindTexture(GL_TEXTURE_2D, texture);
+      storage(GL_TEXTURE_2D, 1, GL_RGBA8, desc.texture.width, desc.texture.height);
+      glBindTexture(GL_TEXTURE_2D, previous);
+      output->handle = (uint64_t{GL_TEXTURE_2D} << 40) | texture;
+      return texture != 0;
+    }
+    void destroy_resource(api::resource resource) override {
+      const auto texture = static_cast<GLuint>(resource.handle);
+      glDeleteTextures(1, &texture);
+    }
+  } adapter;
+  struct Commands final : nr::test::vk::CommandListApiStubs {
+    api::device* owner = nullptr;
+    int copies = 0, replays = 0;
+    api::device* get_device() override { return owner; }
+    void copy_texture_region(api::resource source, uint32_t, const api::subresource_box*, api::resource destination,
+                             uint32_t, const api::subresource_box*, api::filter_mode) override {
+      const auto copy = Load<void(APIENTRY*)(GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint,
+                                            GLint, GLint, GLint, GLsizei, GLsizei, GLsizei)>("glCopyImageSubData");
+      const auto desc = owner->get_resource_desc(source);
+      copy(static_cast<GLuint>(source.handle), GL_TEXTURE_2D, 0, 0, 0, 0,
+           static_cast<GLuint>(destination.handle), GL_TEXTURE_2D, 0, 0, 0, 0, desc.texture.width, desc.texture.height, 1);
+      ++copies;
+    }
+    void draw(uint32_t count, uint32_t, uint32_t first, uint32_t) override {
+      ++replays;
+      glDrawArrays(GL_TRIANGLES, first, count);
+    }
+  } list;
+  list.owner = &adapter;
+  f.BindFramebuffer(FRAMEBUFFER, 0);
+  f.BindVertexArray(scene.vaos[0]);
+  f.ActiveTexture(UNIT0);
+  f.SetViewport(0, 0, WIDTH, HEIGHT);
+  const auto display_program = f.Program(R"glsl(#version 430 core
+    layout(binding = 0) uniform sampler2D source;
+    out vec4 color;
+    void main() { color = texelFetch(source, ivec2(gl_FragCoord.xy), 0).brga; }
+  )glsl");
+  f.UseProgram(display_program);
+  const legacy::Surface output{.resource = {(uint64_t{0x8218} << 40) | GL_BACK}, .id = 32,
+                               .format = api::format::b8g8r8a8_unorm, .width = WIDTH, .height = HEIGHT};
+  std::array<legacy::Layers, 3> layers;
+  std::array<legacy::Image, 3> captured;
+  for (size_t pass = 0; pass < layers.size(); ++pass) {
+    // Native GL rows run bottom-up. The shader path also rotates channels.
+    adapter.scale = (pass == 2 ? 2u : 1u);
+    const auto scale = adapter.scale;
+    std::vector<uint8_t> pixels(hudless.size() * scale * scale);
+    for (UINT y = 0; y < HEIGHT * scale; ++y) {
+      for (UINT x = 0; x < WIDTH * scale; ++x) {
+        auto* p = pixels.data() + (y * WIDTH * scale + x) * 4;
+        p[0] = static_cast<uint8_t>(x / scale);
+        p[1] = static_cast<uint8_t>(HEIGHT - 1 - y / scale);
+        p[2] = static_cast<uint8_t>(scale == 1 ? 51u : 50u + (x % 2) * 2);
+        p[3] = 255;
+        if (pass == 1) std::rotate(p, p + 1, p + 3);
+      }
+    }
+    const auto picture = upload(DXGI_FORMAT_R8G8B8A8_UNORM, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data(), 19, scale);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    const legacy::Surface offscreen{.resource = {picture.handle}, .id = picture.key,
+                                    .format = api::format::r8g8b8a8_unorm, .width = picture.width, .height = picture.height};
+    auto& source = layers[pass];
+    source.Open(&adapter, output.resource, WIDTH, HEIGHT, true);
+    source.Transfer(output, offscreen, true);
+    source.Take(output.resource);
+    source.Open(&adapter, output.resource, WIDTH, HEIGHT, true);
+    source.Transfer(offscreen, {}, true);
+    legacy::Draw draw{.list = &list, .vertices = 6, .instances = 1, .blend = true,
+                      .viewport = {0, 0, WIDTH, HEIGHT}, .colors = {&offscreen, 1},
+                      .blend_known = true, .dst = api::blend_factor::one_minus_source_alpha,
+                      .factors_known = true, .mask_known = true};
+    const State state(f);
+    source.OnDraw(draw);
+    source.OnDraw(draw);
+    std::fill(pixels.begin(), pixels.end(), 255);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, picture.width, picture.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    if (pass == 1) {
+      draw.blend = false;
+      draw.vertices = 3;
+      draw.colors = {&output, 1};
+      draw.reads = {&offscreen, 1};
+      source.OnDraw(draw);
+    } else {
+      source.Transfer(output, offscreen, true, api::filter_mode::min_mag_mip_linear);
+    }
+    bool quiet = false;
+    captured[pass] = source.Take(output.resource, &quiet);
+    CheckGl("capture private draw");
+    CHECK(captured[pass] && captured[pass].bottom_up && !quiet && state == State(f));
+  }
+  CHECK(list.copies == 3 && list.replays == 1);
   fields.jitter = {.125f / WIDTH, -.25f / HEIGHT};
   fields.jitter_known = true;
   f.BindBuffer(UNPACK, scene.buffers[1]);
@@ -268,6 +384,7 @@ int main() try {
       const bool upper = sink.frame % 2 != 0;
       clip(upper ? 0x8CA2 : 0x8CA1, upper ? 0x935F : 0x935E);
       auto frame = fields;
+      if (sink.frame % 4 != 3) frame.before_ui = captured[sink.frame % 4];
       frame.depth.reversed_known = upper;
       frame.depth.reversed = upper;
       frame.reference = sink.frame + 99;
@@ -343,6 +460,7 @@ int main() try {
                 static_cast<int>(sender.GetRoute()));
     sender.Reset();
   }
+  for (auto& source : layers) source.Reset();
   CheckGl("release");
   CHECK(wglMakeCurrent(nullptr, nullptr) && wglDeleteContext(context));
   ReleaseDC(window, dc);

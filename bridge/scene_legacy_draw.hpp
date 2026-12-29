@@ -97,6 +97,16 @@ struct Draw {
   std::span<const Material> materials;
 };
 
+namespace raster {
+inline void Replay(const Draw& draw) noexcept {
+  if (draw.indexed) {
+    draw.list->draw_indexed(draw.vertices, draw.instances, draw.first, draw.base_vertex, draw.first_instance);
+  } else {
+    draw.list->draw(draw.vertices, draw.instances, draw.first, draw.first_instance);
+  }
+}
+}  // namespace raster
+
 // One independently ranked image from the same base frame. Its read can
 // precede the primary pass and its depth convention can differ from it.
 struct Probe {
@@ -131,7 +141,7 @@ struct Sink {
   void* context = nullptr;
   void (*draw)(void*, const Draw&) noexcept = nullptr;
   void (*clear)(void*, const Surface&, const float*, bool full) noexcept = nullptr;
-  void (*transfer)(void*, const Surface& dst, const Surface& src, bool resolve, bool full) noexcept = nullptr;
+  void (*transfer)(void*, const Surface& dst, const Surface& src, bool resolve, bool full, api::filter_mode) noexcept = nullptr;
   void (*destroy)(void*, api::resource) noexcept = nullptr;
   void (*descriptors)(void*, api::command_list*, api::shader_stage, api::pipeline_layout, uint32_t,
                       const api::descriptor_table_update&) noexcept = nullptr;

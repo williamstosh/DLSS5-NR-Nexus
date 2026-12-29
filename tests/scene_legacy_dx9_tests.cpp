@@ -1,6 +1,13 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 
 #include "../bridge/dx9.hpp"
+#include "../bridge/scene_legacy_layers.hpp"
+
+#pragma comment(lib, "opengl32.lib")
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#include "vulkan_test_api_stubs.hpp"
+#pragma warning(pop)
 
 #include <DirectXPackedVector.h>
 
@@ -185,7 +192,51 @@ void Native(UINT vendor) {
     const auto target = [&](D3DFORMAT format, IDirect3DSurface9** surface) {
       HR(device->CreateRenderTarget(WIDTH, HEIGHT, format, D3DMULTISAMPLE_NONE, 0, FALSE, surface, nullptr));
     };
-    target(D3DFMT_A8R8G8B8, &layer);
+    ComPtr<IDirect3DTexture9> picture;
+    HR(device->CreateTexture(WIDTH, HEIGHT, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+                             D3DPOOL_DEFAULT, &picture, nullptr));
+    HR(picture->GetSurfaceLevel(0, &layer));
+    struct Adapter final : nr::test::vk::DeviceApiStubs {
+      IDirect3DDevice9* d = nullptr;
+      uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(d); }
+      reshade::api::device_api get_api() const override { return reshade::api::device_api::d3d9; }
+    } adapter;
+    adapter.d = device.Get();
+    struct Commands final : nr::test::vk::CommandListApiStubs {
+      IDirect3DDevice9* d = nullptr;
+      UINT replays = 0;
+      void draw(uint32_t count, uint32_t instances, uint32_t first, uint32_t start) override {
+        CHECK(count == 4 && instances == 1 && first == 1 && !start);
+        ++replays;
+        HR(d->DrawPrimitive(D3DPT_TRIANGLESTRIP, first, count - 2));
+      }
+    } list;
+    list.d = device.Get();
+    const legacy::Surface offscreen{.resource = {reinterpret_cast<uintptr_t>(picture.Get())}, .id = 300,
+                                    .format = reshade::api::format::b8g8r8a8_unorm, .width = WIDTH, .height = HEIGHT};
+    ComPtr<IDirect3DSurface9> small_layer;
+    HR(device->CreateRenderTarget(WIDTH / 2, HEIGHT / 2, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE,
+                                  0, FALSE, &small_layer, nullptr));
+    const legacy::Surface half_size{.resource = {reinterpret_cast<uintptr_t>(small_layer.Get())}, .id = 302,
+                                .format = offscreen.format, .width = WIDTH / 2, .height = HEIGHT / 2};
+    auto display = offscreen;
+    display.resource.handle = reinterpret_cast<uintptr_t>(back.Get());
+    display.id = 301;
+    legacy::Layers layers;
+    layers.Open(&adapter, display.resource, WIDTH, HEIGHT, true);
+    layers.Transfer(display, half_size, true);
+    layers.Transfer(display, offscreen, true);
+    layers.Take(display.resource);
+    struct Vertex { float x, y, z, w, u, v; };
+    const Vertex vertices[]{{}, {-.5f, -.5f, 0, 1, 0, 0}, {WIDTH - .5f, -.5f, 0, 1, 1, 0},
+                            {-.5f, HEIGHT - .5f, 0, 1, 0, 1}, {WIDTH - .5f, HEIGHT - .5f, 0, 1, 1, 1}};
+    ComPtr<IDirect3DVertexBuffer9> positions;
+    constexpr DWORD FVF = D3DFVF_XYZRHW | D3DFVF_TEX1;
+    HR(device->CreateVertexBuffer(sizeof(vertices), D3DUSAGE_WRITEONLY, FVF, D3DPOOL_DEFAULT, &positions, nullptr));
+    void* data = nullptr;
+    HR(positions->Lock(0, sizeof(vertices), &data, 0));
+    std::memcpy(data, vertices, sizeof(vertices));
+    HR(positions->Unlock());
     target(D3DFMT_G32R32F, &rg32);
     target(D3DFMT_R32F, &depth);
     target(D3DFMT_R32F, &inverted);
@@ -214,7 +265,6 @@ void Native(UINT vendor) {
         fields.depth.reversed_known = true;
       }
       if (frame == 1 || frame == 3) {
-        fields.before_ui = Image(layer.Get(), 300);
         fields.alternate_motion = Image(rg32.Get(), 401);
       }
       if (frame == 2) {
@@ -229,6 +279,49 @@ void Native(UINT vendor) {
       HR(device->ColorFill(layer.Get(), nullptr, Layer(frame)));
       HR(device->ColorFill(back.Get(), nullptr, Color(frame)));
       HR(device->BeginScene());
+      if (frame == 1 || frame == 3) {
+        layers.Open(&adapter, display.resource, WIDTH, HEIGHT, true);
+        const auto& scene = (frame == 1 ? half_size : offscreen);
+        auto* target_surface = (frame == 1 ? small_layer.Get() : layer.Get());
+        if (frame == 1) HR(device->ColorFill(target_surface, nullptr, Layer(frame)));
+        layers.Transfer(scene, {}, true);
+        HR(device->SetRenderTarget(0, target_surface));
+        legacy::Draw draw{.list = &list, .vertices = 6, .instances = 1, .blend = true,
+                          .viewport = {0, 0, float(scene.width), float(scene.height)}, .colors = {&scene, 1},
+                          .blend_known = true, .dst = reshade::api::blend_factor::one_minus_source_alpha,
+                          .factors_known = true, .mask_known = true};
+        layers.OnDraw(draw);
+        HR(device->ColorFill(target_surface, nullptr, Color(frame)));
+        HR(device->SetRenderTarget(0, back.Get()));
+        if (frame == 1) {
+          layers.Transfer(display, scene, true, reshade::api::filter_mode::min_mag_mip_linear);
+          HR(device->StretchRect(target_surface, nullptr, back.Get(), nullptr, D3DTEXF_LINEAR));
+        } else {
+          HR(device->SetFVF(FVF));
+          HR(device->SetStreamSource(0, positions.Get(), 0, sizeof(Vertex)));
+          HR(device->SetTexture(0, picture.Get()));
+          HR(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
+          HR(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
+          HR(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
+          draw.first = 1;
+          draw.vertices = 4;
+          draw.blend = false;
+          draw.colors = {&display, 1};
+          draw.reads = {&offscreen, 1};
+          const RECT scissor{1, 1, WIDTH - 1, HEIGHT - 1};
+          HR(device->SetScissorRect(&scissor));
+          layers.OnDraw(draw);
+          CHECK(list.replays == 1);
+          RECT restored{};
+          HR(device->GetScissorRect(&restored));
+          CHECK(EqualRect(&scissor, &restored));
+          HR(device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 1, 2));
+          HR(device->SetTexture(0, nullptr));
+          HR(device->SetStreamSource(0, nullptr, 0, 0));
+        }
+        fields.before_ui = layers.Take(display.resource, &fields.nothing_over);
+        CHECK(fields.before_ui && !fields.nothing_over);
+      }
       source.Present(back.Get(), &sink, [&](Dx9Source::Path path, int64_t stamp) {
         CHECK(path == Dx9Source::Path::SHARED);
         sink.current = frame;

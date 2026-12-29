@@ -56,10 +56,10 @@ class Source {
           source.saved_.Clear(target);
           if (source.demand_.layers) source.layers_.Clear(target);
         },
-        .transfer = [](void* context, const Surface& dst, const Surface& src, bool, bool full) noexcept {
+        .transfer = [](void* context, const Surface& dst, const Surface& src, bool, bool full, api::filter_mode filter) noexcept {
           auto& source = Owner(context);
           source.saved_.Transfer(dst);
-          if (source.demand_.layers) source.layers_.Transfer(dst, src, full);
+          if (source.demand_.layers) source.layers_.Transfer(dst, src, full, filter);
         },
         .destroy = [](void* context, api::resource resource) noexcept {
           auto& source = Owner(context);

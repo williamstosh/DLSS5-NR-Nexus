@@ -202,11 +202,6 @@ struct Samplers10 {
   }
 };
 
-inline void Replay(const Draw& draw) noexcept {
-  if (draw.indexed) draw.list->draw_indexed(draw.vertices, draw.instances, draw.first, draw.base_vertex, draw.first_instance);
-  else draw.list->draw(draw.vertices, draw.instances, draw.first, draw.first_instance);
-}
-
 struct D3D9 {
   D3DMATRIX projection{};
   std::array<DWORD, 16> original{};

@@ -304,12 +304,13 @@ class GlSource {
       if (field) {
         copied = reader_.Read(api_, *field, gl::COLOR_ATTACHMENT, [&] {
           const auto x = static_cast<GLint>(field->x);
-          const auto y = hudless ? static_cast<GLint>(field->y) : scene::Bottom(*field);
+          const bool flip = !hudless || field->bottom_up;
+          const auto y = flip ? scene::Bottom(*field) : static_cast<GLint>(field->y);
           const auto w = static_cast<GLint>(field->width);
           const auto h = static_cast<GLint>(field->height);
-          // The ReShade back-buffer snapshot already has DXGI row order.
-          // Raw motion retains the game's encoding for the shared audit.
-          api_.blit(x, y, x + w, y + h, 0, hudless ? 0 : h, w, hudless ? h : 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+          // ReShade flips the window snapshot. Offscreen copies and
+          // private display draws still have the game's native row order.
+          api_.blit(x, y, x + w, y + h, 0, flip ? h : 0, w, flip ? 0 : h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         });
       } else {
         api_.blit(0, 0, width, height, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);

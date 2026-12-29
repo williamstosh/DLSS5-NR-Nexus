@@ -23,6 +23,7 @@ namespace renodx::addons::dlss5::bridge::legacy {
 // exports them, in the same slot and order as the original color.
 class Snapshot9 {
   Microsoft::WRL::ComPtr<IDirect3DSurface9> image_;
+  Microsoft::WRL::ComPtr<IDirect3DTexture9> texture_;
   D3DSURFACE_DESC shape_{};
   IDirect3DDevice9* owner_ = nullptr;
 
@@ -31,10 +32,11 @@ class Snapshot9 {
   D3DFORMAT Format() const noexcept { return shape_.Format; }
   void Reset() noexcept {
     image_.Reset();
+    texture_.Reset();
     owner_ = nullptr;
   }
 
-  bool Save(IDirect3DDevice9* device, const Surface& source) noexcept {
+  bool Save(IDirect3DDevice9* device, const Surface& source, bool readable = false) noexcept {
     const auto surface = Surface9(ToImage(source));
     D3DSURFACE_DESC desc{};
     if (!device || !surface || FAILED(surface->GetDesc(&desc))) return false;
@@ -45,8 +47,15 @@ class Snapshot9 {
     if (!image_ || owner_ != device || shape_.Width != desc.Width || shape_.Height != desc.Height
         || shape_.Format != desc.Format) {
       Reset();
-      if (FAILED(device->CreateRenderTarget(desc.Width, desc.Height, desc.Format,
-                                           D3DMULTISAMPLE_NONE, 0, FALSE, &image_, nullptr))) return false;
+      // A private display draw needs a sampler as well as the normal
+      // relay surface. A copy-only source can still use a plain surface.
+      if (readable && SUCCEEDED(device->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
+                                                     desc.Format, D3DPOOL_DEFAULT, &texture_, nullptr))) {
+        if (FAILED(texture_->GetSurfaceLevel(0, &image_))) return false;
+      } else if (FAILED(device->CreateRenderTarget(desc.Width, desc.Height, desc.Format,
+                                                  D3DMULTISAMPLE_NONE, 0, FALSE, &image_, nullptr))) {
+        return false;
+      }
       owner_ = device;
       shape_ = desc;
     }
