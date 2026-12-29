@@ -696,6 +696,29 @@ namespace NexusSetup
             }
         }
 
+
+        static void StartupContribution(string root)
+        {
+            var directory = Path.Combine(root, "community-startup");
+            var storePath = Path.Combine(directory, "Database", "Contribution");
+            WriteContributionSummary(storePath, "first-game", "dx11", "native");
+            var store = new NnmCommunity(storePath);
+            var manager = new NnmWindow(directory, directory, null, false, root, null);
+            var load = typeof(NnmWindow).GetMethod("LoadDatabase", BindingFlags.Instance | BindingFlags.NonPublic);
+            var previous = System.Threading.SynchronizationContext.Current;
+            System.Threading.SynchronizationContext.SetSynchronizationContext(new FixtureContext());
+            try {
+                var task = (System.Threading.Tasks.Task)load.Invoke(manager, null);
+                AwaitUi(() => task.IsCompleted);
+                task.GetAwaiter().GetResult();
+                Check(store.Preview().Records == 1 && store.Preview().Pending == 0 &&
+                    !File.Exists(Path.Combine(storePath, "active.json")), "Manager startup does not authorize a new observation");
+            } finally {
+                System.Threading.SynchronizationContext.SetSynchronizationContext(previous);
+                manager.Close();
+            }
+        }
+
         [STAThread]
         static int Main(string[] args)
         {
@@ -726,6 +749,7 @@ namespace NexusSetup
                 Locales(args[0]);
                 CommunityUi(args[0]);
                 CommunityStates(args[0]);
+                StartupContribution(args[0]);
                 Console.WriteLine("TOTAL " + count);
                 return 0;
             } catch (Exception ex) { Console.WriteLine(ex); return 1; }
