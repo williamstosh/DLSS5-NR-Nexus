@@ -456,19 +456,19 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step, bool show_ent
         }
       }
     }
-    if(show_entry && ui::ActionButton(ui::Tr("Contribute my game results"), "community_contribute")) {
+    if(show_entry && ui::ActionButton(ui::Tr("You can make Nexus smarter, too!"), "community_contribute")) {
       Begin(runtime);
     }
     return;
   }
 
-  ui::SectionCaption("Contribute my game results", nullptr, false);
+  ui::SectionCaption("You can make Nexus smarter, too!", nullptr, false);
   if (!editor.manual) {
     const auto& info = editor.inventory;
     ImGui::TextWrapped("%s", ui::Tr("Send new results from this and previously played games to the private review inbox. No account, logs or screenshots."));
     ImGui::TextWrapped("%s: %zu   %s: %zu", ui::Tr("Games"), info.games, ui::Tr("Observations and candidates"), info.records);
     ImGui::BeginDisabled(info.records == 0 && info.pending == 0);
-    const bool send = ui::ActionButton(ui::Tr("Send anonymous game results"), "community_send_all");
+    const bool send = ui::ActionButton(ui::Tr("Contribute my game results"), "community_send_all");
     ImGui::EndDisabled();
     if (send) {
       confirmed_in_batch.store(0);
@@ -529,7 +529,7 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step, bool show_ent
   // An existing preview is reviewed in place; it is never submitted here.
   const bool valid = db::ValidId(editor.game_id, true);
   ImGui::BeginDisabled(!valid);
-  const bool preview_requested = ui::ActionButton(ui::Tr("Contribute my game results"), "community_preview");
+  const bool preview_requested = ui::ActionButton(ui::Tr("Preview report"), "community_preview");
   ui::ItemTooltip("%s", ui::Tr("Preview report"));
   ImGui::EndDisabled();
   if (preview_requested) {

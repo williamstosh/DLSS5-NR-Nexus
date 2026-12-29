@@ -1514,10 +1514,10 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
     }
     ui::ItemTooltip("%s", ui::Tr(ui::text::kReportPrivacy));
     if (issue_report::step.load() == Step::kClosed) {
-      const auto width=ImGui::CalcTextSize(ui::Tr("Contribute my game results")).x
+      const auto width=ImGui::CalcTextSize(ui::Tr("You can make Nexus smarter, too!")).x
           +ImGui::GetStyle().FramePadding.x*2.f;
       ui::SameLineIfFits(width);
-      if (ui::ActionButton(ui::Tr("Contribute my game results"),"community_contribute")) {
+      if (ui::ActionButton(ui::Tr("You can make Nexus smarter, too!"),"community_contribute")) {
         compatibility_report::Begin(runtime);
       }
       if(issue_report::step.load()==Step::kClosed) {

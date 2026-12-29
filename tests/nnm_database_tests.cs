@@ -461,7 +461,7 @@ namespace NexusSetup
             string[] labels = { "Compatibility", "Recommended settings", "Submit compatibility report", "Compatibility reports",
                 "Game ID (e.g. the-forest)", "Works", "Partly works", "Does not work", "Off", "Include local rules",
                 "Notes (optional, no personal details)", "Import report", "Route", "Preview report", "Save JSON locally", "Open GitHub draft",
-                "Opening a draft sends its contents to GitHub. You decide whether to publish it.", "Database licenses", "Render resolution", "Send anonymous game results", "No new results to contribute.",
+                "Opening a draft sends its contents to GitHub. You decide whether to publish it.", "Database licenses", "Render resolution", "You can make Nexus smarter, too!", "Contribute my game results", "No new results to contribute.",
                 "Results received for private review.", "Saved locally. Online intake is not configured.", "Contribution details",
                 "Cancel pending upload", "Export pending results", "Manual report options", "Calibration events", "Historical results waiting for game identity" };
             foreach (string code in NnmLanguage.Codes) {
@@ -629,7 +629,7 @@ namespace NexusSetup
                     var send = ControlOf<Button>(narrowBody, "SendAnonymousGameResults");
                     var details = ControlOf<Expander>(narrowBody, "ContributionDetails");
                     Check(narrowBody.DesiredSize.Width <= 310 && send.DesiredSize.Width <= 310 &&
-                        AutomationProperties.GetName(send) == language.T("Send anonymous game results") &&
+                        AutomationProperties.GetName(send) == language.T("Contribute my game results") &&
                         AutomationProperties.GetName(details) == language.T("Contribution details"), "narrow contribution controls " + locale);
                     narrowDialog.Close();
                 }

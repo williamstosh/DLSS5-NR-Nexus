@@ -203,7 +203,7 @@ namespace NexusSetup
 
         internal void AddContribution(Window dialog, StackPanel body, NnmCommunity store, Func<string, CommunityResponse> send = null)
         {
-            var title = Label(T("Contribute my game results"), 22);
+            var title = Label(T("You can make Nexus smarter, too!"), 22);
             title.FontWeight = FontWeights.SemiBold;
             body.Children.Add(title);
             var description = Label(T("Send new results from this and previously played games to the private review inbox. No account, logs or screenshots."), 14, Muted);
@@ -300,7 +300,7 @@ namespace NexusSetup
                 }
                 await refresh();
             };
-            submit = Btn("Send anonymous game results", "SendAnonymousGameResults", async () => await start(false), true);
+            submit = Btn("Contribute my game results", "SendAnonymousGameResults", async () => await start(false), true);
             retry = Btn("Retry pending results", "RetryCommunityResults", async () => await start(true));
             cancelUpload = Btn("Cancel pending upload", "CancelCommunityUpload", async () => {
                 localAction = true;
