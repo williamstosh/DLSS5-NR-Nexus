@@ -5736,8 +5736,8 @@ def resolve_target(args, *, location=None, preview_host=None):
         primary = carrier_guard.BRIDGE32 if args.game in carrier_guard.LEGACY_APIS else carrier_guard.BRIDGE
     external = getattr(args, 'external_addon_path', None)
     if external is not None:
-        if args.game not in ('bg3-vulkan', 're4-dx12') or args.candidate_dir or not external.is_absolute():
-            raise ValueError("External add-on requires a standalone absolute BG3 Vulkan or RE4 DX12 fixture")
+        if args.game not in ('bg3-vulkan', 're4-dx12', 'the-forest') or args.candidate_dir or not external.is_absolute():
+            raise ValueError("External add-on requires an absolute standalone supported game fixture")
         from guard import _plain_path
         external = _plain_path(external, file=True)
         external = external.resolve(strict=True)
@@ -6136,7 +6136,7 @@ def main():
                         help="Allow JC2 150 seconds to exit after a confirmed Yes and controller readback")
     parser.add_argument("--jc2-size-syntax", choices=JC2_SIZE_SYNTAX,
                         help="Compare JC2 launch dimensions using /width or /WidthW and /WidthFS")
-    parser.add_argument("--external-addon-path", type=Path, help="Verify an external BG3 Vulkan or RE4 DX12 add-on fixture")
+    parser.add_argument("--external-addon-path", type=Path, help="Verify an external supported game add-on fixture")
     parser.add_argument("--output-root", type=Path, default=runner.ROOT / "tmp/game-test")
     parser.add_argument("--capture-script", type=Path)
     parser.add_argument("--capture-seconds", type=int, default=0)

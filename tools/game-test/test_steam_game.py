@@ -153,6 +153,19 @@ class SteamLaunchTests(unittest.TestCase):
                 original.unlink()
                 fresh = steam_game.resolve_target(args, location=location)
                 self.assertEqual(fresh["lock_files"], [str(addon)])
+                # Original Unity game may use the very same private ReShade
+                # add-on fixture as the existing native DX11/12 host routes.
+                addon.unlink()
+                fixture = root / "fixture"
+                for relative in steam_game.MODULES:
+                    item = fixture / relative
+                    item.parent.mkdir(parents=True, exist_ok=True)
+                    item.write_bytes(b"fixture")
+                args.external_addon_path = fixture / steam_game.MODULES[0]
+                cfg = steam_game.resolve_target(args, location=location)
+                self.assertEqual(cfg["external_addon_path"], str(args.external_addon_path))
+                self.assertCountEqual(cfg["lock_files"], [str(fixture / rel) for rel in steam_game.MODULES])
+                self.assertNotIn(str(addon), cfg["lock_files"])
 
     def test_re4_external_window_protects_saves_and_restores_configuration(self):
         with project_temporary_directory() as temporary:
