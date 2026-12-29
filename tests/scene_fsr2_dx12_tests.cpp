@@ -58,7 +58,9 @@ struct Recording {
       const float other[] = {0.25f, -0.5f, 1.0f, 0.0f};
       rejected_other = !accept(other);
       if (!constants.empty()) {
-        accept(constants, &standard);
+        fsr::ConstantLocation location;
+        accept(constants, [&](bool) { return &location; });
+        standard = location.standard;
       }
     });
     Check(rejected_other, "unrelated constant buffer");
@@ -227,6 +229,26 @@ void CheckRecognition() {
   match = list.Sharpen(custom);
   Check(match && !list.standard && !match->numbers.layout && match->numbers.scaleX == custom[12]
         && match->numbers.jitterY == custom[6], "engine-specific constant layout");
+  fsr::ConstantLocation place;
+  Check(fsr::Decode(custom, list.color, list.output, &place).found && place.jitter == 5 && place.scale == 12,
+        "custom discovery retains only live vector and jitter offsets");
+  auto moving = custom;
+  moving[5] = fsr::policy::Halton(6, 2) - .5f;
+  moving[6] = fsr::policy::Halton(6, 3) - .5f;
+  moving[12] = -moving[12];
+  const auto changed = fsr::Decode(moving, list.color, list.output, &place);
+  Check(changed.found && changed.jitterX == moving[5] && changed.scaleX == moving[12] && !changed.frame_index,
+        "direct custom read measures the new frame without inventing an SDK clock");
+  moving[1] = moving[5];
+  moving[2] = moving[6];
+  moving[5] = moving[6] = 0.f;
+  Check(fsr::Decode(moving, list.color, list.output, &place).found && place.jitter == 1,
+        "moved custom jitter recovers through the original finder");
+  Check(fsr::Decode(legacy, list.color, list.output, &place).frame_index == 0 && place.standard && !place.scale,
+        "a standard frame counter and reset take priority over custom offsets");
+  place = {.jitter = UINT32_MAX, .scale = UINT32_MAX};
+  Check(fsr::Decode(custom, list.color, list.output, &place).found && place.jitter == 5 && place.scale == 12,
+        "invalid external offsets fall back to discovery");
   custom[5] = 0.2222f;
   list.Inputs();
   list.Accumulate(custom);
@@ -439,9 +461,9 @@ void CheckDirectedConstants() {
   };
   const auto fsr_read = [](fsr::ConstantSites& sites, size_t valid, bool sdk = false) {
     uint32_t reads = 0;
-    sites.Read(42, 4, [](size_t i) { return i + 7; }, [&](size_t i, bool& standard) {
+    sites.Read(42, 4, [](size_t i) { return i + 7; }, [&](size_t i, auto locate) {
       ++reads;
-      standard = sdk && i == valid;
+      if (auto* location = locate(sdk)) location->standard = sdk && i == valid;
       return i == valid;
     });
     return reads;
@@ -453,6 +475,37 @@ void CheckDirectedConstants() {
   state = db::State::LEARNING;
   fsr::ConstantSites learning;
   Check(fsr_read(learning, 3) == 1 && fsr_read(learning, 1) == 3, "FSR tries the learned upload first, then recovers");
+  fsr::ConstantSites single;
+  const auto before = lookups;
+  const auto source = [](size_t) { return 5u; };
+  single.Read(43, 1, source, [](size_t, auto locate) {
+    Check(!locate(true), "the SDK layout needs no hint");
+    return true;
+  });
+  Check(lookups == before, "a single SDK buffer needs no extra lookup");
+  const auto custom = [&](uint64_t shader, uint32_t jitter, bool known) {
+    single.Read(shader, 1, source, [&](size_t, auto locate) {
+      auto* location = locate(false);
+      Check(location && location->scale == (known ? 12u : 0u) && (!known || location->jitter == jitter),
+            "alternating shaders retain their own single-buffer locations");
+      *location = {.jitter = jitter, .scale = 12};
+      return true;
+    });
+  };
+  custom(44, 5, false);
+  custom(45, 3, false);
+  custom(44, 5, true);
+  custom(45, 3, true);
+  const auto& custom_site = recipes[static_cast<size_t>(db::Field::SR)];
+  Check(lookups == before + 2 && custom_site.count == 3 && custom_site.words[1] == 3 && custom_site.words[2] == 12,
+        "custom offsets share the existing source rule");
+  state = db::State::CONFIRMED;
+  fsr::ConstantSites cold_sites;
+  cold_sites.Read(45, 1, source, [](size_t, auto locate) {
+    const auto* current = locate(false);
+    Check(current && current->jitter == 3 && current->scale == 12, "cold confirmed layout skips first-frame discovery");
+    return true;
+  });
   const auto sample = [](taa::Sampling& history, uint32_t width, uint64_t layout, uint64_t frame) {
     unsigned reads = 0;
     taa::Offer image{.color = {.width = 1920, .height = 1080, .format = Recording::PICTURE},

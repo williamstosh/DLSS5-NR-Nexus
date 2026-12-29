@@ -19,6 +19,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 #include "scene_rule.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/capture_order.h"
@@ -76,16 +77,42 @@ struct Constants : policy::Fsr2Constants {
   bool jittered_motion = false;
 };
 
+struct ConstantLocation {
+  bool standard = false;
+  uint32_t jitter = 0, scale = 0;
+  bool operator==(const ConstantLocation&) const = default;
+
+  bool Fits(size_t count) const noexcept {
+    return scale >= 2 && scale <= 124 && jitter <= scale - 2 && scale + 4 <= count;
+  }
+};
+
+inline bool HasDisplaySize(std::span<const float> values, const Binding& output, size_t i) noexcept {
+  return values.size() >= i + 2 && std::bit_cast<uint32_t>(values[i]) == output.width
+      && std::bit_cast<uint32_t>(values[i + 1]) == output.height;
+}
+
 // FSR2 packs the motion scale and render-to-display ratios together. Some
 // engines keep 2.0's size and jitter fields but align that group at c6.
 // In that case a clip-space jitter followed by two incidental ratio values
 // can otherwise win the generic search ahead of the real motion scale.
-inline Constants Decode(std::span<const float> values, const Binding& color, const Binding& output) noexcept {
+inline Constants Decode(std::span<const float> values, const Binding& color, const Binding& output,
+                        ConstantLocation* location = nullptr) noexcept {
+  // A custom layout has no SDK frame counter. Pass just its two live
+  // groups to the original reader so jitter and ratios still have to fit.
+  const auto custom = [&](uint32_t jitter, uint32_t scale) {
+    const float fields[]{values[jitter], values[jitter + 1], values[scale], values[scale + 1],
+                         values[scale + 2], values[scale + 3]};
+    return policy::ReadFsr2(fields, 6, color.width, color.height, output.width, output.height);
+  };
+  if (location && location->Fits(values.size()) && !HasDisplaySize(values, output, 2) && !HasDisplaySize(values, output, 4)) {
+    const auto current = custom(location->jitter, location->scale);
+    if (current.found) return Constants{current};
+  }
   auto numbers = policy::ReadFsr2(values.data(), static_cast<uint32_t>(values.size()),
                                  color.width, color.height, output.width, output.height);
   bool aligned = false;
-  if (!numbers.layout && values.size() >= 28 && std::bit_cast<uint32_t>(values[2]) == output.width
-      && std::bit_cast<uint32_t>(values[3]) == output.height) {
+  if (!numbers.layout && values.size() >= 28 && HasDisplaySize(values, output, 2)) {
     std::array<float, 26> legacy{};
     std::copy_n(values.begin(), 12, legacy.begin());
     std::copy_n(values.begin() + 24, 4, legacy.begin() + 22);
@@ -94,6 +121,23 @@ inline Constants Decode(std::span<const float> values, const Binding& color, con
     if (packed.layout == 20) {
       numbers = packed;
       aligned = true;
+    }
+  }
+  if (location) {
+    *location = {.standard = numbers.layout == 20 || numbers.layout == 21};
+    if (numbers.found && !numbers.layout) {
+      // The upstream finder returns the values. Recover only their
+      // positions on discovery, in the same order as its custom search.
+      const auto end = (std::min)(values.size(), size_t{128});
+      uint32_t j = 0;
+      while (j + 2 <= end && (values[j] != numbers.jitterX || values[j + 1] != numbers.jitterY)) ++j;
+      for (uint32_t s = j + 2; s + 4 <= end; ++s) {
+        if (values[s] == numbers.scaleX && values[s + 1] == numbers.scaleY && custom(j, s).found) {
+          location->jitter = j;
+          location->scale = s;
+          break;
+        }
+      }
     }
   }
   Constants out{numbers};
@@ -145,27 +189,20 @@ class ConstantSites {
   struct Site {
     uint64_t layout = 0;
     uint32_t source = UINT32_MAX;
-    bool reported = false, proven = false;
+    ConstantLocation location;
+    bool reported = false;
   };
   std::shared_mutex mutex_;
   std::array<Site, BUILT_LOOKS + 1> sites_{};
   size_t next_ = 0;
 
- public:
-  void Read(uint64_t shader, size_t count, auto location, auto read) {
-    bool standard = false;
-    if (count < 2 || !shader || !database::Ready()) {
-      for (size_t i = 0; i < count; ++i) {
-        if (read(i, standard)) break;
-      }
-      return;
-    }
+  Site Select(uint64_t shader, size_t count, auto location, database::Key& key) {
     auto layout = database::Layout({shader, count});
     for (size_t i = 0; i < count; ++i) {
       layout = database::Layout({layout, location(i)});
     }
-    const database::Key key{.api = database::Api::DX12, .field = database::Field::SR,
-                            .layout = layout, .method = "sr.fsr2.constants"};
+    key = {.api = database::Api::DX12, .field = database::Field::SR,
+           .layout = layout, .method = "sr.fsr2.constants"};
     Site current;
     {
       const std::shared_lock lock(mutex_);
@@ -179,33 +216,59 @@ class ConstantSites {
     if (!current.layout) {
       const auto hint = database::Lookup(key);
       current.layout = layout;
-      if (hint.Known() && hint.recipe.count == 1 && std::string_view("cbv") == hint.recipe.value
+      if (hint.Known() && (hint.recipe.count == 1 || hint.recipe.count == 3) && std::string_view("cbv") == hint.recipe.value
           && hint.recipe.words[0] < count) {
         current.source = hint.recipe.words[0];
-        current.proven = current.reported = hint.Direct();
+        if (hint.recipe.count == 3) {
+          current.location = {.jitter = hint.recipe.words[1], .scale = hint.recipe.words[2]};
+        } else {
+          current.location.standard = hint.Direct();
+        }
+        current.reported = hint.Direct();
       }
       const std::unique_lock lock(mutex_);
       sites_[next_] = current;
       next_ = (next_ + 1) % sites_.size();
     }
+    return current;
+  }
+
+ public:
+  void Read(uint64_t shader, size_t count, auto location, auto read) {
+    database::Key key;
+    Site current;
+    ConstantLocation decoded;
+    const bool enabled = shader && database::Ready();
+    if (enabled && count > 1) current = Select(shader, count, location, key);
+    // The live SDK header tells us whether a single CBV needs a custom
+    // layout. Delay lookup until then, and never re-read an upload.
+    const auto probe = [&](size_t i) {
+      return read(i, [&](bool sdk_header) -> ConstantLocation* {
+        if (!enabled || (count == 1 && sdk_header)) return nullptr;
+        if (count == 1) current = Select(shader, count, location, key);
+        decoded = (i == current.source ? current.location : ConstantLocation{});
+        return &decoded;
+      });
+    };
     // A missing upload is common on a scene change. Try the remaining
     // current bindings and never treat absence alone as a contradiction.
     size_t found = current.source;
-    if (found >= count || !read(found, standard)) {
+    if (found >= count || !probe(found)) {
       for (found = 0; found < count; ++found) {
-        if (found != current.source && read(found, standard)) break;
+        if (found != current.source && probe(found)) break;
       }
     }
-    if (found == count || (found == current.source && current.reported && (!standard || current.proven))) return;
-    database::Recipe recipe{.words = {static_cast<uint32_t>(found)}, .count = 1};
+    if (!current.layout || found == count || (found == current.source && current.reported && decoded == current.location)) return;
+    database::Recipe recipe{.words = {static_cast<uint32_t>(found), decoded.jitter, decoded.scale},
+                            .count = decoded.scale ? 3u : 1u};
     recipe.Set("cbv");
-    database::Record(key, recipe, standard ? database::Evidence::PROVEN : database::Evidence::LOCATED);
+    database::Record(key, recipe, decoded.standard ? database::Evidence::PROVEN : database::Evidence::LOCATED);
     const std::unique_lock lock(mutex_);
     for (auto& site : sites_) {
-      if (site.layout == layout) {
+      if (site.layout == current.layout) {
         site.source = static_cast<uint32_t>(found);
         site.reported = true;
-        site.proven = standard;
+        site.location = decoded;
       }
     }
   }
@@ -397,13 +460,14 @@ class BuiltUpscaler {
 
     const auto read_numbers = [&]() {
       Constants numbers;
-      read_constants([&](std::span<const float> values, bool* standard = nullptr) {
+      read_constants([&]<typename Locate = std::nullptr_t>(std::span<const float> values, Locate locate = nullptr) {
         if (!numbers.found) {
-          numbers = Decode(values, color, pending.accumulated);
+          ConstantLocation* location = nullptr;
+          if constexpr (!std::is_null_pointer_v<Locate>) {
+            location = locate(HasDisplaySize(values, pending.accumulated, 2) || HasDisplaySize(values, pending.accumulated, 4));
+          }
+          numbers = Decode(values, color, pending.accumulated, location);
         }
-        // The SDK layouts match the live render and accumulation sizes,
-        // scale and jitter together. Custom offsets are only a location.
-        if (standard) *standard = numbers.layout == 20 || numbers.layout == 21;
         return numbers.found;
       });
       return numbers;

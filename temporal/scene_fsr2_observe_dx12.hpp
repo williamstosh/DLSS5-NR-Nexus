@@ -925,12 +925,12 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
             std::array<float, 128> values;
             const auto signature = (shader.fingerprint ? database::Layout({shader.fingerprint, pass.root_layout}) : 0);
             owner->scene_constants.Read(signature, pass.source_count,
-                [&](size_t i) { return pass.sources[i].location; }, [&](size_t i, bool& standard) {
+                [&](size_t i) { return pass.sources[i].location; }, [&](size_t i, auto locate) {
               const auto count = pass.sources[i].Read(*owner, values);
 #if defined(NR_NEXUS_DEV_CONTROL)
               if (count) diagnostics::readable.fetch_add(1, std::memory_order_relaxed);
 #endif
-              return count && accept(std::span<const float>(values).first(count), &standard);
+              return count && accept(std::span<const float>(values).first(count), locate);
             });
           });
 #if defined(NR_NEXUS_DEV_CONTROL)
