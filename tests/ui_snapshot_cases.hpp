@@ -64,6 +64,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             .width = wide ? 1280.f : 450.f, .font = 20.f});
       }
     }
+    for (const int language : {1, 2, 14}) {
+      scenarios.push_back({.id = std::string("scene-summary-") + (language == 1 ? "en" : language == 2 ? "de" : "zh"),
+          .action = "scene-summary", .language = language, .width = language == 1 ? 1080.f : 450.f, .font = 20.f});
+    }
     for (const char* action : {"updates-checking", "updates-available", "updates-error",
                                "updates-downloading", "updates-complete"}) {
       scenarios.push_back({.id = action, .page = 3, .action = action});
@@ -727,7 +731,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto production_page = [&] {
       using Page = ui::menu_navigation::Page;
       if (scenario.action == "six-page" || scenario.action == "floating-host" || scenario.action == "gamepad-host"
-          || scenario.action == "concept-glass") return static_cast<Page>(scenario.page);
+          || scenario.action == "concept-glass" || scenario.action == "scene-summary") return static_cast<Page>(scenario.page);
       if (scene_overview) return Page::OVERVIEW;
       if (scene_upscale) return Page::UPSCALING;
       if (sr_snapshot || video_sr_snapshot) return Page::UPSCALING;
@@ -1299,7 +1303,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     ui::MonitorInputs window_evidence;
     const bool round_five_monitor = scenario.action.starts_with("r5-monitor");
     auto window_history = (round_five_monitor ? std::make_unique<ui::MonitorHistory>() : nullptr);
-    const bool synthetic_window = round_five_monitor || (scenario.action.starts_with("r3-")
+    const bool scene_summary_window = scenario.action == "scene-summary";
+    const bool synthetic_window = round_five_monitor || scene_summary_window || (scenario.action.starts_with("r3-")
         && scenario.action != "r3-hotkey" && scenario.action != "r3-fixed-scale" && scenario.action != "r3-custom-scale");
     if (synthetic_window) {
       window_evidence.card = {.tone = ui::CardTone::kGood, .glyph = ui::CardGlyph::kCheck,
@@ -1374,7 +1379,29 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       // Match the independent window used by the runtime monitor. The older
       // r3 fixtures still exercise the inline monitor and its disclosure.
       synthetic_monitor_independent = round_five_monitor;
-      synthetic_monitor_state.open = true;
+      synthetic_monitor_state.open = !scene_summary_window;
+      if (scene_summary_window) {
+        namespace feed = renodx::addons::dlss5::scene_feed;
+        feed::Snapshot source;
+        source.frame.output = {.swapchain = 123, .generation = 1};
+        source.frame.source.sequence = 9;
+        source.observed_ns = 44;
+        source.plan.demand = {.nr = true, .sr = true, .fg = true};
+        source.plan.availability = feed::Availability::LOST;
+        source.UpdateReaders(source.plan.demand, 9);
+        source.bases[9 % source.bases.size()] = {9, 44, 1920, 1080};
+        source.consumers[static_cast<size_t>(feed::Consumer::NR)] = {9, 1, feed::Source::RECONSTRUCTED, feed::Source::DISCOVERED};
+        source.consumers[static_cast<size_t>(feed::Consumer::SR)] = {9, 1, feed::Source::RECONSTRUCTED, feed::Source::DISCOVERED};
+        source.consumers[static_cast<size_t>(feed::Consumer::FG)] = {9, 1, feed::Source::NVOF, feed::Source::PLANE};
+        window_evidence.scene = runtime::SceneUsage(source, 44, &window_evidence.scene_summary);
+        check(std::count(window_evidence.scene.begin(), window_evidence.scene.end(), '\n') == 3
+                  && window_evidence.scene_summary.find('\n') == std::string::npos
+                  && window_evidence.scene_summary.find("NR/SR: ") != std::string::npos
+                  && window_evidence.scene_summary.find("FG: ") != std::string::npos
+                  && window_evidence.scene_summary.starts_with(ui::Tr("Input lost")),
+              "the actual scene summary groups shared reader sources, preserves loss and retains complete details");
+        runtime::hook_point = runtime::kHookPresent;
+      }
       if (round_five_monitor) {
         window_evidence.hotkey = runtime::VirtualKeyName(static_cast<unsigned>(runtime::kSetMonitorKey.fallback));
         window_evidence.current_conclusion = (scenario.action == "r5-monitor-long"
@@ -2245,6 +2272,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto* body = menu_settings_window();
       const auto monitor = find("status_details");
       const auto custom = find("##custom_slot");
+      check(std::ranges::none_of(items, [](const auto& entry) {
+        return entry.second.label.ends_with("###open_nexus_window");
+      }), "the floating-window action is no longer duplicated in Overview");
       check(monitor.rect.Min.y >= custom.rect.Max.y, "monitor action follows the custom slot row in both hosts");
       check(items.contains(setting_value_id(body, runtime::kSetHdrBackend)),
             "Overview draws the production HDR quick switch");
@@ -2292,6 +2322,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       visit(target == Page::OVERVIEW ? Page::NEURAL_RENDERING : Page::OVERVIEW);
       visit(target);
       check(profile::Snapshot() == baseline, "reorganizing navigation does not edit settings");
+      const auto* title = ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(target)]);
+      check(std::ranges::any_of(rendered_text, [&](const auto& text) {
+        return text.window == menu_settings_window() && text.text == title;
+      }), "all six actual pages draw a consistent page caption");
       const auto contains = [&](const runtime::Setting& setting) {
         return items.contains(setting_value_id(settings, setting));
       };
@@ -2327,6 +2361,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       } else if (target == Page::GENERAL) {
         check(shows_temporal_text(ui::Tr("Fullscreen mode")) && shows_temporal_text(ui::Tr("SDR to HDR"))
                   && !contains(runtime::kSetUnifiedDlssSr), "General owns display and HDR, not SR");
+        if (runtime::menu_host.drawn == runtime::MenuHostState::Surface::EMBEDDED) {
+          if (std::ranges::none_of(items, [](const auto& entry) {
+                return entry.second.label.ends_with("###open_nexus_window");
+              })) {
+            click(find(ui::text::kHotkeys));
+            fit_settings_page();
+          }
+          check(find("open_nexus_window").id != 0, "General Hotkeys owns the independent-window action");
+        }
       } else {
         check(shows_temporal_text(ui::Tr(ui::text::kAbout)), "Diagnostics owns the version/about section");
         const auto input_fold = ImHashStr("fg_input_protocol", 0, settings->ID);
@@ -5629,6 +5672,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       diagnostic = &phase_a_card;
       interaction = "synthetic checking / completed GPU evidence card; no measured performance values";
     } else if (synthetic_window) {
+      if (scene_summary_window) {
+        const auto* body = menu_settings_window();
+        const auto present_action = find(ui::Tr(ui::text::kOpenPresentSettings));
+        const auto summary = std::ranges::find_if(rendered_text, [&](const auto& text) {
+          return text.window == body && text.text.starts_with(ui::Tr("Input lost"));
+        });
+        check(summary != rendered_text.end() && summary->text.find('\n') == std::string::npos
+                  && summary->rect.Max.y <= present_action.rect.Min.y + 1.f
+                  && summary->rect.Max.x <= body->InnerClipRect.Max.x + 1.f,
+              "live Scene Feed value is one actual line within the panel and above the Present action");
+        check(window_evidence.scene.find('\n') != std::string::npos,
+              "the full per-consumer status remains available for diagnostics");
+      }
       if (round_five_monitor) {
         const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
         check(monitor != nullptr && monitor->Active && monitor->ScrollMax.y <= 1.f,
