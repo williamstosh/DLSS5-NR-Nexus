@@ -729,8 +729,15 @@ namespace NexusSetup
                     Check(NnmDatabase.LicenseNames.All(n => baseline.Notices.Str(n).Length > 0), "actual license texts");
                 int manager = Array.IndexOf(args, "--manager");
                 if (manager >= 0) {
-                    using (var resource = Assembly.LoadFile(args[manager + 1]).GetManifestResourceStream("NNM.Database"))
+                    var built = Assembly.LoadFile(args[manager + 1]);
+                    using (var resource = built.GetManifestResourceStream("NNM.Database"))
                         Check(NnmAssets.Hash(resource).ToLowerInvariant() == baseline.Digest, "built Manager embeds identical snapshot");
+                    var community = built.GetType("NexusSetup.NnmCommunity");
+                    Check(community != null && community.GetMethod("Run", BindingFlags.Instance | BindingFlags.NonPublic) != null &&
+                        community.GetMethod("Freeze", BindingFlags.Instance | BindingFlags.NonPublic) != null,
+                        "built Manager contains the production shared contribution client");
+                    Check(built.GetManifestResourceNames().Count(n => n.StartsWith("NNM.Lang.", StringComparison.Ordinal)) == NnmLanguage.Codes.Length - 1,
+                        "built Manager contains every non-English language resource");
                 }
                 int proposal = Array.IndexOf(args, "--proposal");
                 if (proposal >= 0) {
