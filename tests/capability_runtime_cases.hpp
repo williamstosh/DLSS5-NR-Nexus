@@ -69,6 +69,29 @@ runtime::native_fg_public_off = true;
   runtime::direct_api = saved_api;
   runtime::direct_load_state = saved_load_state;
 }
+{
+  runtime::video::CarrierLiteTurn carrier_turn;
+  renodx::addons::dlss5::temporal_backend::VideoFrameDx12 frame{
+      .application = reinterpret_cast<IDXGISwapChain4*>(uintptr_t{0xCA9109}),
+      .application_color = reinterpret_cast<IUnknown*>(uintptr_t{0xCA9110}),
+      .buffer_generation = 7, .application_attempt = 1};
+  Check(carrier_turn.Take(frame) && !carrier_turn.Take(frame),
+        "Carrier Lite accepts the owned video application turn once, independently of ordinary ReShade owner.");
+  ++frame.application_attempt;
+  Check(carrier_turn.Take(frame) && !carrier_turn.Take(frame),
+        "Carrier Lite admits the next owned video application turn, not a duplicate callback.");
+  ++frame.buffer_generation;
+  frame.application_attempt = 1;
+  Check(carrier_turn.Take(frame), "Carrier Lite admits a new frontend buffer generation.");
+  frame.application = reinterpret_cast<IDXGISwapChain4*>(uintptr_t{0xCA9111});
+  Check(carrier_turn.Take(frame), "Carrier Lite identity does not cross application frontends.");
+  frame.application_color = nullptr;
+  Check(!carrier_turn.Take(frame), "The video callback must contain the actual application color.");
+  const auto fallback = plan::LitePresent(plan::Build({.pass_count = 1u, .hook_point = runtime::kHookRender}));
+  Check(plan::UsesLitePresent(fallback) && fallback.requested[0] == plan::Stage::RENDER
+            && fallback.effective[0] == plan::Stage::PRESENT,
+        "The owned video turn uses the existing Lite Present plan without rewriting requested Before SR.");
+}
 const auto* capability_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9101});
 struct CapabilityFixtureDevice11 final : IUnknown {
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {

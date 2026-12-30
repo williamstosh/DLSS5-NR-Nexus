@@ -238,6 +238,22 @@ struct MonitorColor {
   }
 };
 
+// Carrier receives the game's completed base, not a game Before-SR redirect.
+// Its owned video callback supplies a separate application frame identity.
+struct CarrierLiteTurn {
+  const IDXGISwapChain4* application = nullptr;
+  temporal_backend::ApplicationFrameIdentityDxgi consumed;
+
+  bool Take(const temporal_backend::VideoFrameDx12& frame) noexcept {
+    if (!frame.application || !frame.application_color || !frame.buffer_generation || !frame.application_attempt) return false;
+    const temporal_backend::ApplicationFrameIdentityDxgi current{.buffer_generation = frame.buffer_generation,
+                                                                 .application_attempt = frame.application_attempt};
+    if (application == frame.application && consumed == current) return false;
+    application = frame.application;
+    consumed = current;
+    return true;
+  }
+};
 // One independent output owns both sides of the filter. The frontend owns
 // the list, its slot colours and the queue, and serializes Record/Submitted.
 class NrStages {
@@ -516,7 +532,13 @@ class NrStages {
     }
     if (!status_) {
       monitor_ = MonitorColor::Match(frontend, backbuffer, configuration_);
-      if (stage_plan::UsesLitePresent(plan_) && !vulkan_lite_ && !TakeLitePresent(monitor_.attempt)) return false;
+      if (stage_plan::UsesLitePresent(plan_) && !vulkan_lite_) {
+        if (bridge::IsCarrierProcess()) {
+          if (!carrier_lite_.Take(frame)) return false;
+        } else if (!TakeLitePresent(monitor_.attempt)) {
+          return false;
+        }
+      }
     }
     target.adaptive_output = monitor_.output;
     if (group.count == plan_.pass_count) {
@@ -698,6 +720,7 @@ class NrStages {
   ID3D12GraphicsCommandList* commands_ = nullptr;
   std::shared_ptr<submission::RecordingStatus> status_;
   MonitorColor monitor_;
+  CarrierLiteTurn carrier_lite_;
   std::shared_ptr<PresentStream::VideoCompletion> split_;
   PresentNrColorWrite written_;
   temporal_backend::VideoExtent guide_size_{};
