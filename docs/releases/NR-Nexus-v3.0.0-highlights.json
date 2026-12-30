@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "version": "3.0.0",
+  "locales": {
+    "en": [
+      "Scene Feed shares motion and depth with neural rendering, unified DLSS SR and compatible frame generation.",
+      "Six full-pipeline profiles, a redesigned six-page Settings Center, customizable F10 monitor and controller navigation.",
+      "Portable NR Nexus Manager installs, updates, removes and configures supported games, including legacy compatibility layers.",
+      "Shared game knowledge and anonymous one-click contribution with private review.",
+      "Frayxel-FG 0.9.1 with Edge V4, cached composition and optional enhanced HUD protection."
+    ],
+    "zh-Hans": [
+      "场景感知统一为神经渲染、DLSS 超分和兼容补帧提供运动与深度。",
+      "六个全链路方案、全新六页设置中心、自定义 F10 监视器与手柄导航。",
+      "便携 NR Nexus Manager 一键安装、更新、卸载并配置支持的游戏及旧 API 兼容层。",
+      "共享游戏知识库及匿名一键贡献，私有待审。",
+      "Frayxel-FG 0.9.1：Edge V4、缓存合成及可选增强 HUD 保护。"
+    ]
+  }
+}
