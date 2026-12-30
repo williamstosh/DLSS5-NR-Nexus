@@ -456,7 +456,7 @@ try {
                 $body = Get-ReleaseAllCommitBlob $repo $record.sourceCommit 'tools/run-release-preflight.ps1'
                 $text = [Text.Encoding]::UTF8.GetString($body).Replace("`r`n","`n")
                 $hashes = @($text,$text.Replace("`n","`r`n") | ForEach-Object { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_))) })
-                if ($record.entrySha256 -in $hashes) { @{root=$checkpointRoot;hash=$record.entrySha256} }
+                if ($record.entrySha256 -in $hashes) { @{root=$checkpointRoot;hash=$record.entrySha256;checks=$record.checks} }
             } catch { Write-Host "Ignoring incomplete independent checkpoint: $checkpointRoot" }
         })
         $runtimeIdentity = [ordered]@{
@@ -504,6 +504,13 @@ try {
                 $checkpoint = $null
                 foreach ($priorRunner in $priorRunners) {
                     $oldCase = Join-Path $priorRunner.root "independent/$($case.log)"
+                    $priorCase = @($priorRunner.checks | Where-Object { $_.name -ceq $case.name -and $_.status -ceq 'Passed' })
+                    if ($priorCase.Count -eq 1 -and $priorCase[0]['checkpointIdentity'] -and $priorCase[0].executableSha256 -ceq $caseInputs[$case.exe][0] -and $priorCase[0].inputsSha256 -ceq $caseInputs[$case.exe][1] -and (ConvertTo-Json -InputObject @($priorCase[0].arguments) -Compress) -ceq (ConvertTo-Json -InputObject @($case.arguments) -Compress)) {
+                        $linkedCase = $priorCase[0].logs
+                        $linkedRoot = Split-Path -Parent (Split-Path -Parent $linkedCase)
+                        $linkedRunner = @($priorRunners | Where-Object root -IEQ $linkedRoot | Select-Object -First 1)
+                        if ($linkedRunner) { $oldCase = $linkedCase; $priorRunner = $linkedRunner[0] }
+                    }
                     $oldIdentity = ConvertTo-Json -InputObject @($case.name,$case.arguments,
                         @($priorRunner.hash,$runnerHashes[1]),$runtimeIdentity,$caseInputs[$case.exe]) -Compress -Depth 5
                     $oldFingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($oldIdentity)))

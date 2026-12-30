@@ -721,7 +721,7 @@ try {
         $stdout = if ($reused -and $reuse['directSuiteLog']) { $reuse.stdout } else { Join-Path $directory 'test.stdout.log' }
         $caseLogs[$case] = $stdout
         $receipt = Get-CoreCaseReceipt $case $stdout $independentCases[$case]
-        $caseResult = @{name=$case;status='Passed';receipt=$receipt;logs=$directory;reused=[bool]$reused
+        $caseResult = @{name=$case;status='Passed';receipt=$receipt;logs=$directory;stdout=$stdout;arguments=@("--$case");inputsSha256=(Get-FileHash -LiteralPath $fgManifest).Hash;reused=[bool]$reused
             evidence=$(if ($case -eq 'private-streamline-retirement') { 'CPU+MOCK' }
                        elseif ($case -in @('adaptive-status','output-framerate-sdk')) { 'MOCK' }
                        else { 'WARP+MOCK' })
