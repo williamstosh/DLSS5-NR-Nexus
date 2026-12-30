@@ -1072,15 +1072,20 @@ int wmain(int count, wchar_t** arguments) {
     ComPtr<IDXGIFactory6> factory;
     require(SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))), "DXGI unavailable");
     ComPtr<IDXGIAdapter1> adapter;
-    if (managed_dx11) {
+#if defined(NR_NEXUS_TEST_WARP_ONLY)
+    constexpr bool use_warp = true;
+#else
+    const bool use_warp = managed_dx11;
+#endif
+    if (use_warp) {
       require(SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))), "WARP adapter missing");
     } else {
       require(SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))), "Native adapter missing");
     }
     DXGI_ADAPTER_DESC1 adapter_description{};
     adapter->GetDesc1(&adapter_description);
-    require(!managed_dx11 || (adapter_description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0,
-            "Managed DX11 software fixture requires a software adapter");
+    require(!use_warp || (adapter_description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0,
+            "Software fixture requires a software adapter");
     require(!native_output_limit || (adapter_description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0,
             "Native output-limit fixture requires a hardware adapter");
     std::wcout << L"Adapter=" << adapter_description.Description << L'\n';
