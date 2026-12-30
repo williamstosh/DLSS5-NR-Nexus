@@ -3,6 +3,8 @@ param(
     [string]$OutputDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) 'tmp/ci-tests/core'),
     [string]$BuildProject = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.vcxproj'),
     [string]$ShaderIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.include'),
+    [string]$PythonExecutable,
+    [string]$VulkanIncludeDirectory,
     [hashtable]$ReusableSuites = @{},
     [hashtable]$ReusableIndependentCases = @{},
     [switch]$PlanOnly,
@@ -404,6 +406,9 @@ try {
         $env:CL = ($previousCl + ' /DNR_NEXUS_TEST_WARP_ONLY').Trim()
     }
     $compileInputs = @{BuildProject=$BuildProject; ShaderIncludeDirectory=$ShaderIncludeDirectory}
+    $suiteCompileInputs = $compileInputs.Clone()
+    if ($PythonExecutable) { $suiteCompileInputs.PythonExecutable = $PythonExecutable }
+    if ($VulkanIncludeDirectory) { $suiteCompileInputs.VulkanIncludeDirectory = $VulkanIncludeDirectory }
     $suiteOutput = Join-Path $OutputDirectory 'suites'
     $devOutput = Join-Path $OutputDirectory 'dev-suites'
     $previousDev = @{}
@@ -650,7 +655,7 @@ try {
     if ($needed.Count) {
         $baseRun = @{Suite=$needed; SoftwareOnly=$true; UiPreview='None'; OutputDirectory=$suiteOutput; RetentionMode='Standard'}
         if (@($needed | Where-Object { $_ -in $explicitOffSuites }).Count) { $baseRun.DevControlMode = 'Off' }
-        & (Join-Path $PSScriptRoot 'run-tests.ps1') @baseRun @compileInputs
+        & (Join-Path $PSScriptRoot 'run-tests.ps1') @baseRun @suiteCompileInputs
     }
     $summary['reusedSuites'] = $reusedSuites
     foreach ($policySuite in $policySuites) {
@@ -783,7 +788,7 @@ try {
     }
     if (!$uiPairs['bridge-motion'] -and !$bridgeCaseLogs.Count) {
         & (Join-Path $PSScriptRoot 'run-tests.ps1') -Suite bridge-motion -BridgeCase $pairedBridgeCases -DevControlMode Off `
-            -SoftwareOnly -UiPreview None -OutputDirectory $bridgeOutput -RetentionMode Standard @compileInputs
+            -SoftwareOnly -UiPreview None -OutputDirectory $bridgeOutput -RetentionMode Standard @suiteCompileInputs
     }
     $bridgeResult = Get-Content -LiteralPath (Join-Path $bridge 'result.json') -Raw | ConvertFrom-Json
     if ($bridgeResult.suite -cne 'bridge-motion' -or $bridgeResult.build -cne 'passed' -or $bridgeResult.run -cne 'passed') {
@@ -852,7 +857,7 @@ try {
             OutputDirectory=$devOutput; RetentionMode='Standard' }
         if ($neededDev -contains 'fg-native') { $devRun.NativeCase = $devCases }
         if ($neededDev -contains 'bridge-motion') { $devRun.BridgeCase = $pairedBridgeCases }
-        & (Join-Path $PSScriptRoot 'run-tests.ps1') @devRun @compileInputs
+        & (Join-Path $PSScriptRoot 'run-tests.ps1') @devRun @suiteCompileInputs
     }
     $monitorPair = [ordered]@{}
     foreach ($mode in 'Off','On') {

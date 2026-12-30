@@ -552,7 +552,7 @@ try {
         & (Join-Path $PSScriptRoot 'ci-core.ps1') -OutputDirectory $core -ReusableSuites $reusableSuites `
             -ReusableIndependentCases $reusableCases -UiRefreshOriginCommit $(if ($uiOrigin) { $uiOrigin.commit }) `
             -PartialAllCheckpoint $partialAllCheckpoint -PartialAllSetup $setup -PartialAllProofs $partialAllProofs `
-            -RefreshChangedInputs:$RefreshChangedAll -ResumeFrom @($resumeCandidates | ForEach-Object { Join-Path $_ "ci-core" }) @compileInputs
+            -RefreshChangedInputs:$RefreshChangedAll -ResumeFrom @($resumeCandidates | ForEach-Object { Join-Path $_ "ci-core" }) -PythonExecutable $PythonExecutable -VulkanIncludeDirectory $VulkanIncludeDirectory @compileInputs
         $corePath = Join-Path $core 'result.json'
         $coreResult = Get-Content -LiteralPath $corePath -Raw | ConvertFrom-Json -AsHashtable
         $tree = (& git --no-optional-locks -C $repo rev-parse 'HEAD^{tree}').Trim()
