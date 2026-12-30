@@ -156,7 +156,7 @@ function Test-ReleaseAllAddedInclude {
 # removes that executable after a successful run. Validate its original receipt
 # rather than requiring the generated output to remain on disk.
 function Get-ReleaseAllCleanedFixtureOutput {
-    param([string]$ManifestPath, [hashtable]$InputRecord, [string]$Commit)
+    param([string]$ManifestPath, [hashtable]$InputRecord, [string]$Commit, [ValidateSet('Off','On')][string]$ExpectedMode = 'Off')
     if (!$ManifestPath -or [IO.Path]::GetFileName($ManifestPath) -cne 'inputs.json' -or
         $Commit -cnotmatch '^[0-9a-f]{40}$' -or
         [string]$InputRecord.sha256 -cnotmatch '^[0-9a-fA-F]{64}$') { return }
@@ -168,7 +168,7 @@ function Get-ReleaseAllCleanedFixtureOutput {
         $identity = $result['buildIdentity']
         if (!$identity -or $result.suite -cne (Split-Path -Leaf $directory) -or
             $result.build -cne 'passed' -or $result.run -cne 'passed' -or
-            $identity.source.commit -cne $Commit -or $identity.mode -cne 'Off' -or $identity.softwareOnly -ne $true -or
+            $identity.source.commit -cne $Commit -or $identity.mode -cne $ExpectedMode -or $identity.softwareOnly -ne $true -or
             (Get-FileHash -LiteralPath $ManifestPath).Hash -ine $identity.inputsSha256 -or
             $identity.executableSha256 -ine $InputRecord.sha256 -or
             $state.schema -cne 'nr-nexus-test-output/1' -or

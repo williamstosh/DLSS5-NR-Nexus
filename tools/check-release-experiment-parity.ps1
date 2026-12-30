@@ -79,7 +79,15 @@ function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [s
         foreach ($file in @{ 'arguments.json'=$identity.argumentsSha256; 'inputs.json'=$identity.inputsSha256;
                 'dependencies.json'=$identity.dependenciesSha256;
                 $identity.executable=$identity.executableSha256 }.GetEnumerator()) {
-            if ((Get-FileHash -LiteralPath (Join-Path $directory $file.Key)).Hash -cne $file.Value) {
+            $path = Join-Path $directory $file.Key
+            if ($file.Key -ceq $identity.executable -and !(Test-Path -LiteralPath $path -PathType Leaf)) {
+                if (!(Get-Command Get-ReleaseAllCleanedFixtureOutput -ErrorAction SilentlyContinue)) {
+                    . (Join-Path $PSScriptRoot 'release-all-resume.ps1')
+                }
+                if (Get-ReleaseAllCleanedFixtureOutput (Join-Path $directory 'inputs.json') @{
+                    path=$path;sha256=$file.Value } $identity.source.commit $mode) { continue }
+            }
+            if ((Get-FileHash -LiteralPath $path).Hash -cne $file.Value) {
                 throw "$Suite $mode evidence changed: $($file.Key)"
             }
         }
@@ -102,7 +110,12 @@ function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [s
         foreach ($input in $inputs) {
             $pairReader = ($input.path -ieq (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1') -and
                 $input.sha256 -in $PriorPairReaderHashes)
-            $currentHash = (Get-FileHash -LiteralPath $input.path).Hash
+            $currentHash = if (!(Test-Path -LiteralPath $input.path -PathType Leaf) -and
+                (Get-Command Get-ReleaseAllCleanedFixtureOutput -ErrorAction SilentlyContinue) -and
+                (Get-ReleaseAllCleanedFixtureOutput (Join-Path $directory 'inputs.json') @{
+                    path=$input.path;sha256=$input.sha256 } $identity.source.commit $mode)) {
+                $input.sha256
+            } else { (Get-FileHash -LiteralPath $input.path).Hash }
             if (!$pairReader -and $currentHash -cne $input.sha256 -and
                 $input.path -ieq (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1')) {
                 if (!(Get-Command Get-ReleasePairReaderHashes -ErrorAction SilentlyContinue)) {
