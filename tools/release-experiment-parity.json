@@ -108,6 +108,7 @@
         ["temporal_window.hpp", "if (tagged) staged_rule = tagged->layer;"]
       ],
       "cases": [
+        {"suite": "scene-vulkan-cpu", "name": "test", "log": "test", "existingTrace": true, "receipt": "^PASS CPU Vulkan scene guide selection, jitter, media isolation and shared reader precedence$", "scenarios": ["guides", "display-ledger", "surface-destroy"], "expect": {"guides": "^PASS CPU Vulkan scene guide selection, jitter, media isolation and shared reader precedence$", "display-ledger": "^PASS CPU direct Vulkan ID2 physical presentation ledger, admission and MFG surface negotiation$", "surface-destroy": "^PASS CPU Vulkan MFG native HWND destruction transaction$"}},
         {
           "suite": "scene-rule-dx11", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS scene-rule-dx11 dev={dev}$",

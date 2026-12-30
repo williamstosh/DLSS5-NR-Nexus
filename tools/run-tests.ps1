@@ -230,7 +230,7 @@ if ($SoftwareOnly -and @($NativeCase | Where-Object { $_ -in @('video-sr-hardwar
     throw 'The selected HDR color/delivery cases require a hardware D3D12 device.'
 }
 if ($Suite -contains 'all') {
-    $optIn = @('vulkan-look-accumulation','dx11-present-native','scene-database-capture-cost-dx11') + $vulkanSceneSuites + $legacyNative
+    $optIn = @('vulkan-look-accumulation','dx11-present-native','scene-database-capture-cost-dx11') + @($vulkanSceneSuites | Where-Object { $_ -cne 'scene-vulkan-cpu' }) + $legacyNative
     $Suite = @($sources.Keys | Where-Object { $_ -notin $optIn -or $Suite -contains $_ })
 }
 if ($DevControlMode -ne 'Auto') {
@@ -817,7 +817,7 @@ foreach ($item in $Suite) {
     if ($auditShaderJob) { & $auditShaderJob }
     $arguments | ConvertTo-Json | Set-Content -LiteralPath "$directory/arguments.json" -Encoding utf8
     Register-TestCompilerOutput $directory -ObjectPath @(Join-Path $directory "$name.obj") -ExecutablePath $exe
-    if ($item -in $vulkanSceneSuites -or $item -in $legacyScene.Keys) { Register-TestDisposable $directory $exe 'fixture-executable' }
+    if (($item -in $vulkanSceneSuites -or $item -in $legacyScene.Keys) -and !($item -ceq 'scene-vulkan-cpu' -and $explicitMode)) { Register-TestDisposable $directory $exe 'fixture-executable' }
     & $compiler @arguments *> "$directory/compile.log"
     if ($LASTEXITCODE -ne 0) { throw "Compile/link failed: $item; see $directory/compile.log" }
     $recordIdentity = $explicitMode -or ($SoftwareOnly -and $DevControlMode -eq 'Off')

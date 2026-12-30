@@ -442,7 +442,7 @@ function Get-ReleaseParityCatalogHash([string[]]$Keys) {
 }
 
 function Get-SceneFeedParitySuites {
-    'scene-rule-dx11','scene-database-report','scene-database-report-flow'
+    'scene-rule-dx11','scene-database-report','scene-database-report-flow','scene-vulkan-cpu'
     'scene-legacy-graph','scene-legacy-camera','scene-legacy-snapshot','scene-legacy-layers','scene-legacy-controls','scene-legacy-dx10'
     'scene-engine','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-camera-dx11','scene-graph-dx11','scene-audit-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11'
 }
