@@ -515,7 +515,7 @@ void RunBakedGuiFrontend(bool separate = false) {
 
 void RunPhysicalCreationObservation() {
   using d3d12_test::Check;
-  d3d12_test::Gpu gpu(true, 256, 128);
+  d3d12_test::Gpu gpu(false, 256, 128);
   ComPtr<IDXGIFactory2> factory;
   Check(SUCCEEDED(gpu.factory.As(&factory)), "native factory");
   const auto cached_create = reinterpret_cast<dxgi::FactoryCreateHwnd>((*reinterpret_cast<void***>(factory.Get()))[15]);
