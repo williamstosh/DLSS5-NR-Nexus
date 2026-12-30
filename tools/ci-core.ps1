@@ -10,6 +10,7 @@ param(
     [switch]$PlanOnly,
     [string[]]$ResumeFrom,
     [switch]$RefreshChangedInputs,
+    [string]$FinalizationSuiteDirectory,
     [string]$UiRefreshOriginCommit,
     [string[]]$PartialAllCheckpoint,
     [string]$VerifiedAllDirectory,
@@ -185,6 +186,25 @@ function Resume-CoreParityFinalization {
     $previousContext = Get-ReleaseUiPriorBuildContext $CurrentContext @{commit=$previous;tree=$tree}
     $ordinary = Get-Content -LiteralPath (Join-Path $PriorDirectory 'ordinary-origins.json') -Raw | ConvertFrom-Json -AsHashtable
     $dev = Get-Content -LiteralPath (Join-Path $PriorDirectory 'dev-origins.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ($FinalizationSuiteDirectory) {
+        Assert-TestArtifactPath $FinalizationSuiteDirectory
+        foreach ($entry in Get-ChildItem -LiteralPath $FinalizationSuiteDirectory -Directory) {
+            if ($entry.Name -notin $suites) { throw "Unexpected supplemental suite: $($entry.Name)" }
+            $ordinary[$entry.Name] = $entry.FullName
+        }
+    }
+    function Get-CoreFinalizationContext([string]$Directory) {
+        Assert-TestArtifactPath $Directory
+        $state = Get-Content -LiteralPath (Join-Path $Directory 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+        if ($state.status -cne 'Passed' -or $state.sourceCommit -cnotmatch '^[0-9a-f]{40}$') {
+            throw "Missing exact completed Core receipt: $Directory"
+        }
+        $commit = $state.sourceCommit
+        & git --no-optional-locks -C $Repository merge-base --is-ancestor $commit $CurrentContext.commit
+        if ($LASTEXITCODE -ne 0) { throw "Receipt source is not an ancestor: $Directory" }
+        $tree = (& git --no-optional-locks -C $Repository rev-parse "$commit^{tree}").Trim()
+        Get-ReleaseUiPriorBuildContext $CurrentContext @{commit=$commit;tree=$tree}
+    }
     $hashes = @{}
     $readerPath = Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1'
     $reader = @{runnerPath=$readerPath;runnerHashes=@(Get-ReleasePairReaderHashes $Repository $previous)}
@@ -195,12 +215,19 @@ function Resume-CoreParityFinalization {
         if ($state.status -cne 'Passed' -or (Split-Path -Leaf $dir) -cne $suite) {
             throw "Missing prior ordinary suite: $suite."
         }
-        if ($state.sourceCommit -cne $previous) {
-            if (!$Partial -or $dir -ine (Read-ReleaseAllPassedSuite $Partial $suite $hashes) -or
-                $state.sourceCommit -cne (Get-ReleaseAllSuiteOrigin $Partial $suite).commit) {
-                throw "Unverified prior source for ordinary suite: $suite."
+        $context = Get-CoreFinalizationContext $dir
+        if ($ReusableSuites[$suite] -ieq $dir) {
+            if ($PartialAllProofs[$suite]) {
+                if ($dir -ine (Read-ReleaseAllPassedSuite -Origin $Partial -Suite $suite -Verified $hashes -Proof $PartialAllProofs[$suite] -SelectedPath $dir)) {
+                    throw "Unverified selected All suite: $suite."
+                }
+            } elseif (!(Test-ReleaseAllRunEvidence $dir $suite $state.sourceCommit)) {
+                throw "Missing completed All suite: $suite."
             }
-        } else {
+            continue
+        }
+        $origin = @{repository=$Repository;commit=$context.commit;allowRunnerExecution=$true}
+        if ($true) {
             if ($suite -cin @('config','constants')) {
                 $null = Get-CoreCaseReceipt $suite (Join-Path $dir 'run.log') '^status=passed$'
                 $map = Get-Content -LiteralPath (Join-Path $dir 'input-hashes.json') -Raw | ConvertFrom-Json -AsHashtable
@@ -219,10 +246,10 @@ function Resume-CoreParityFinalization {
                 }
                 $inputs = @(Get-Content -LiteralPath (Join-Path $dir 'inputs.json') -Raw | ConvertFrom-Json -AsHashtable)
             }
-            if (!(Test-ReleaseAllManifestInputs $inputs $hashes $reader)) { throw "Ordinary suite inputs changed: $suite." }
+            if (!(Test-ReleaseAllManifestInputs $inputs $hashes $origin (Join-Path $dir 'inputs.json'))) { throw "Ordinary suite inputs changed: $suite." }
         }
     }
-    $ordinary['bridge-motion'] = Join-Path $PriorDirectory 'bridge-suites/bridge-motion'
+    $ordinary['bridge-motion'] = if ($prior['reusedBridgeBuild']) { $prior.reusedBridgeBuild.directory } else { Join-Path $PriorDirectory 'bridge-suites/bridge-motion' }
     $ordinary['ui'] = Join-Path $PriorDirectory 'suites/ui'
     $dev['ui'] = Join-Path $PriorDirectory 'dev-suites/ui'
     $suiteNames = @($Registration.rows | ForEach-Object { $_.cases | ForEach-Object { $_.suite } } | Sort-Object -Unique)
@@ -231,18 +258,8 @@ function Resume-CoreParityFinalization {
     foreach ($suite in $suiteNames) {
         $off = $ordinary[$suite]; $on = $dev[$suite]
         if (!$off -or !$on) { throw "Missing completed Core paths: $suite." }
-        foreach ($variant in @(@{mode='Off';path=$off},@{mode='On';path=$on})) {
-            Assert-TestArtifactPath $variant.path
-            $state = Get-Content -LiteralPath (Join-Path $variant.path 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
-            $expected = $previous
-            if ($variant.mode -ceq 'Off' -and $Partial -and
-                $off -ieq (Read-ReleaseAllPassedSuite $Partial $suite $hashes)) {
-                $expected = (Get-ReleaseAllSuiteOrigin $Partial $suite).commit
-            }
-            if ($state.status -cne 'Passed' -or $state.sourceCommit -cne $expected) {
-                throw "Missing exact completed Core receipt: $suite $($variant.mode)."
-            }
-        }
+        $offContext = Get-CoreFinalizationContext $off
+        $onContext = Get-CoreFinalizationContext $on
         if ($suite -ceq 'ui') {
             $pair = [ordered]@{}
             foreach ($mode in 'Off','On') {
@@ -262,14 +279,8 @@ function Resume-CoreParityFinalization {
             if ($pair.Off.executableSha256 -ceq $pair.On.executableSha256) { throw 'Monitor session requires distinct executables.' }
             $builds[$suite] = $pair
         } else {
-            $offContext = $previousContext
-            if ($Partial -and $off -ieq (Read-ReleaseAllPassedSuite $Partial $suite $hashes)) {
-                $suiteOrigin = Get-ReleaseAllSuiteOrigin $Partial $suite
-                $partialTree = (& git --no-optional-locks -C $Repository rev-parse "$($suiteOrigin.commit)^{tree}").Trim()
-                $offContext = Get-ReleaseUiPriorBuildContext $CurrentContext @{commit=$suiteOrigin.commit;tree=$partialTree}
-            }
             try {
-                $pair = Assert-ReleaseParityBuildPair $suite $off $on $previousContext $offContext $reader.runnerHashes
+                $pair = Assert-ReleaseParityBuildPair $suite $off $on $onContext $offContext $reader.runnerHashes
             } catch {
                 # A resumed Core may have separately built a suite without the
                 # Vulkan include used by the original All and the DEV batch.
@@ -302,6 +313,7 @@ function Resume-CoreParityFinalization {
     $devController = Get-Content -LiteralPath (Join-Path $dev['adaptive-resolution'] 'result.json') -Raw | ConvertFrom-Json -AsHashtable
     if ($devController.dependency_policy -cne 'passed') { throw 'DEV controller requires STATIC dependency isolation.' }
     $caseDirs = @{}
+    $caseLogs = @{}
     $seen = @{}
     foreach ($case in $independentCases.Keys) {
         # The DEV decision has the same name as the ordinary checkpoint.
@@ -313,13 +325,33 @@ function Resume-CoreParityFinalization {
             throw "Finalization needs the verified independent checkpoint: $case."
         }
         if ($fresh -and $fresh.executableSha256 -cne $completed[0].executableSha256) { throw "Independent EXE differs: $case." }
-        $caseDir = if ($fresh) { $fresh.logs } else { $completed[0].logs }
-        $caseSource = if ($fresh) { $CurrentContext.commit } else { $previous }
+        $caseDir = $completed[0].logs
+        $log = $completed[0].stdout
         Assert-TestArtifactPath $caseDir
+        Assert-TestArtifactPath $log
+        if ($completed[0].inputsSha256 -cne $builds['fg-native'].Off.inputsSha256 -or
+            @($completed[0].arguments).Count -ne 1 -or $completed[0].arguments[0] -cne "--$case") {
+            throw "Independent invocation differs: $case"
+        }
         $done = Get-Content -LiteralPath (Join-Path $caseDir 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
-        if ($done.status -cne 'Passed' -or $done.sourceCommit -cne $caseSource) { throw "Independent checkpoint source differs: $case." }
+        if ($done.status -cne 'Passed') { throw "Independent checkpoint failed: $case" }
+        if ($caseDir -ieq $ordinary['fg-native']) {
+            if ($log -ine (Join-Path $caseDir "$case.stdout.log") -or $builds['fg-native'].Off.cases -cnotcontains $case) {
+                throw "Direct suite case differs: $case"
+            }
+        } else {
+            $checkpoint = Get-Content -LiteralPath (Join-Path $caseDir 'checkpoint.json') -Raw | ConvertFrom-Json -AsHashtable
+            if ($checkpoint.sourceCommit -cne $done.sourceCommit -or $log -ine (Join-Path $caseDir 'test.stdout.log')) {
+                throw "Independent checkpoint source differs: $case"
+            }
+            foreach ($name in 'test.stdout.log','test.stderr.log') {
+                if ((Get-FileHash -LiteralPath (Join-Path $caseDir $name)).Hash -cne $checkpoint.logs[$name]) {
+                    throw "Independent case log changed: $case"
+                }
+            }
+        }
         $caseDirs[$case] = $caseDir
-        $log = Join-Path $caseDir 'test.stdout.log'
+        $caseLogs[$case] = $log
         $seen[$case] = Get-CoreCaseReceipt $case $log $independentCases[$case]
         if ($adaptiveContractReceipts.ContainsKey($case)) { foreach ($pattern in $adaptiveContractReceipts[$case]) { $null = Get-CoreCaseReceipt $case $log $pattern } }
     }
@@ -330,7 +362,7 @@ function Resume-CoreParityFinalization {
         $cases = @(foreach ($case in $row.cases) {
             $pair = $builds[$case.suite]
             if ($pair.On.cases -cnotcontains $case.name) { throw "Missing DEV invocation: $($case.suite)/$($case.name)" }
-            $off = if ($case.suite -ceq 'fg-native' -and $caseDirs[$case.name]) { Join-Path $caseDirs[$case.name] 'test.stdout.log' } else {
+            $off = if ($case.suite -ceq 'fg-native' -and $caseDirs[$case.name]) { $caseLogs[$case.name] } else {
                 if ($pair.Off.cases -cnotcontains $case.name) { throw "Missing ordinary invocation: $($case.suite)/$($case.name)" }
                 Join-Path $ordinary[$case.suite] "$($case.log).stdout.log"
             }
@@ -356,7 +388,7 @@ function Resume-CoreParityFinalization {
     $result['receipt'] = Get-CoreCaseReceipt 'look-accumulation' $log '^PASS NR edit accumulation: CPU motion/publication and [1-9][0-9]* WARP shader cases\. No NGX or game\.$'
     return @{
         previous=$previous;ordinary=$ordinary;dev=$dev;builds=$builds;rows=$rows;prior=$prior;accumulation=$result
-        decision=$decision;bridgeLog=$bridgeLog;independent=$seen;caseDirectories=$caseDirs
+        decision=$decision;bridgeLog=$bridgeLog;independent=$seen;caseDirectories=$caseDirs;caseLogs=$caseLogs
     }
 }
 try {
@@ -548,7 +580,7 @@ try {
             receipt=$finalization.decision;executableSha256=$finalization.builds['fg-native'].On.executableSha256}
         $caseDirs = $finalization.caseDirectories
         $summary['presentFrameTrace'] = & (Join-Path $PSScriptRoot 'check-present-frame-traces.ps1') -OrdinaryLog (Join-Path $caseDirs['nr-edit-reuse-present-contracts'] 'test.stdout.log') -XefgLog (Join-Path $caseDirs['nr-edit-reuse-xefg-contracts'] 'test.stdout.log')
-        $summary['inlineFrameTrace'] = & (Join-Path $PSScriptRoot 'check-inline-frame-traces.ps1') -PublicLog (Join-Path $caseDirs['nr-edit-reuse-contracts-public'] 'test.stdout.log') -BridgeLog $finalization.bridgeLog
+        $summary['inlineFrameTrace'] = & (Join-Path $PSScriptRoot 'check-inline-frame-traces.ps1') -PublicLog $finalization.caseLogs['nr-edit-reuse-contracts-public'] -BridgeLog $finalization.bridgeLog
         $summary.releaseParity.builds = $finalization.builds
         $summary.releaseParity.rows = $finalization.rows
         $summary.releaseParity.status = 'Passed'

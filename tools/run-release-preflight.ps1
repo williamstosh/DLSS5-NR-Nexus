@@ -25,6 +25,7 @@ param(
     [string]$OutputDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) ('tmp/release-preflight/' + [guid]::NewGuid().ToString('N'))),
     [string]$ReuseAllOutputDirectory,
     [string[]]$ResumeFrom,
+    [string]$FinalizationSuiteDirectory,
     [string]$BuildProject = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.vcxproj'),
     [string]$ShaderIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.include'),
     [switch]$RefreshChangedAll,
@@ -620,7 +621,7 @@ try {
         & (Join-Path $PSScriptRoot 'ci-core.ps1') -OutputDirectory $core -ReusableSuites $reusableSuites `
             -ReusableIndependentCases $reusableCases -UiRefreshOriginCommit $(if ($uiOrigin) { $uiOrigin.commit }) `
             -PartialAllCheckpoint $coreAllCheckpoints -VerifiedAllDirectory $all -VerifiedAllCommit $allState.sourceCommit -PartialAllSetup $setup -PartialAllProofs $partialAllProofs `
-            -RefreshChangedInputs:$RefreshChangedAll -ResumeFrom @($resumeCandidates | ForEach-Object { Join-Path $_ "ci-core" }) -PythonExecutable $PythonExecutable -VulkanIncludeDirectory $VulkanIncludeDirectory @compileInputs
+            -RefreshChangedInputs:$RefreshChangedAll -FinalizationSuiteDirectory $FinalizationSuiteDirectory -ResumeFrom @($resumeCandidates | ForEach-Object { Join-Path $_ "ci-core" }) -PythonExecutable $PythonExecutable -VulkanIncludeDirectory $VulkanIncludeDirectory @compileInputs
         $corePath = Join-Path $core 'result.json'
         $coreResult = Get-Content -LiteralPath $corePath -Raw | ConvertFrom-Json -AsHashtable
         $tree = (& git --no-optional-locks -C $repo rev-parse 'HEAD^{tree}').Trim()
