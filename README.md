@@ -33,17 +33,55 @@ NR Nexus enhances compatible PC games through [ReShade](https://reshade.me/) wit
 ### Core features
 
 | Feature | What it does for you |
-| --- | --- |
-| **DLSS Neural Rendering (NR)** | Improve lighting, colour and detail; combine up to four passes with independent models, styles and working resolutions on compatible paths. |
-| **Frame generation** | Add smoother motion independently of NR. Choose NVIDIA VFG, XeSS-FG, DLSS-G, Frayxel-FG or AMD FSR FG, with fixed multipliers and automatic/dynamic modes where supported. Frayxel-FG offers enhanced HUD protection; VFG Medium/High offer an optional optimized DirectML backend. [Guide](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-frame-generation). |
-| **DLSS Super Resolution / DLAA** | Improve performance or antialiasing; adjust native DLSS or replace supported FSR/XeSS upscalers. Bridge also supports Present SR from a lower game resolution to a larger output, using compatible Scene Feed motion and depth. |
-| **RTX VSR** | Upscale or reduce blur in the finished game image, including compatible games without their own upscaler. |
-| **SDR to HDR** | Convert SDR games with RenoFX, RenoFX + HAnS, or NVIDIA TrueHDR, with automatic HDR10/scRGB output selection; works independently of NR. [Guide](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-sdr-hdr). |
-| **NVIDIA Reflex** | Reduce input latency and manage frame limits with supported frame-generation paths. |
-| **Presets & monitor** | Start with Lite, Balanced or Max, save personal profiles and check real-time performance. |
-| **Cross-API & 32-bit games** | A separate 64-bit Carrier brings compatible NR, SR, VSR, FG and HDR to older games and 32-bit renderers. Follow the game’s display mode or force borderless fullscreen. |
+|---|---|
+| **DLSS 5 Neural Rendering (NR)** | Improve lighting, color and detail with up to four independently configured passes on compatible RTX 20–50 paths; use valid native or Scene Feed data, or applicable estimation. |
+| **DLSS Super Resolution / DLAA** | Native DLSS, compatible FSR/XeSS replacement, experimental DX11 TAA takeover, and Present processing on applicable native or Bridge routes. Where the game's render size can be controlled, SR can lower internal render cost; Present enlargement alone does not. |
+| **Frame generation (FG)** | Preserve applicable game-native FG or use independent NVIDIA VFG, XeSS-FG, DLSS-G, Frayxel-FG or AMD FSR FG. Fixed and dynamic multipliers depend on the model and presentation path. Frayxel-FG offers optional enhanced HUD protection. |
+| **Scene Feed** | Automatically shares valid game/mod scene inputs, discovered/reconstructed data and supported motion estimates between NR, SR and FG. |
+| **SDR to HDR** | Convert SDR with RenoFX, RenoFX + HAnS or NVIDIA TrueHDR. These features can operate independently of NR. |
+| **Low latency** | Reflex On/optional Boost on compatible Nexus-owned Streamline sessions, with native game Reflex retained; Intel XeLL is available on applicable Intel SDK routes. |
+| **Cross-API / classic games** | Native x64 DX11/12/Vulkan; compatible x86/x64 DX9/10/11/12, OpenGL and Vulkan via Bridge/Carrier as required. DX8 and earlier Direct3D, DirectDraw and Glide use compatible conversion layers. Auto fullscreen preserves ordinary windows and handles detected exclusive fullscreen where supported. |
 
-**New in v3.0.0.** Start with one [pipeline profile](docs/USER_GUIDE.md#en-game-preset) for NR, [DLSS Super Resolution](docs/USER_GUIDE.md#en-unified-sr), [Scene Feed](docs/USER_GUIDE.md#en-scene-feed) and [frame generation](docs/USER_GUIDE.md#en-frame-generation). Balanced is the starting point for a compatible new setup. Upgrades keep your settings. The [new settings center](docs/USER_GUIDE.md#en-uiux) adds a controller-friendly floating window, responsive ReShade panel and Layer View for actual consumed inputs. Overview/Upscaling show actual input/output dimensions. F10 supports 19 selectable metrics and saved named layouts. Scene Feed knowledge and anonymous contribution work across games. Real-game menu, Layer View and matched display times have been checked in selected setups; see the [v3.0.0 Release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v3.0.0) for evidence and limits.
+Actual feature availability varies by GPU, runtime, renderer and game. [Compatibility](#en-compatibility) · [v3.0.0 release and evidence](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v3.0.0).
+
+<a id="en-interface"></a>
+
+### New Settings Center
+
+Six pages, one pipeline profile, quick switches and actual runtime status. Open the floating window or embedded ReShade view; both use the same settings.
+
+![New Settings Center](docs/images/releases/v3.0.0/expanded/overview-f10-en.webp)
+
+One pipeline profile coordinates NR, DLSS SR, FG and Scene Feed automatically on applicable paths.
+
+| Profile | Player goal |
+|---|---|
+| **Lite** | Reduce NR workload |
+| **Balanced** | Recommended starting point |
+| **Max** | Image quality first |
+| **Custom 1–3** | Save your own settings |
+
+[Detailed profile recipes](docs/USER_GUIDE.md#en-game-preset).
+
+### Eight visual themes
+
+Choose the appearance that suits your game. The interface adapts to wide or narrow windows, with optional lightweight animation.
+
+![Eight visual themes](docs/images/releases/v3.0.0/expanded/themes-rendered.webp)
+
+### Controller-friendly play
+
+Navigate with LB/RB, bind controller combinations, and use device-specific icons and on-screen editing. GameInput identifies supported devices, with XInput fallback.
+
+![Controller-friendly play](docs/images/releases/v3.0.0/expanded/controller-layouts-preview.png)
+
+### Nexus scene knowledge pipeline
+
+Community research and verified gameplay evidence become reusable scene-data rules for NR, SR and FG. The v3.0.0 baseline is database v8: 294 game profiles, 623 rules, 1,163 field entries and 42 reports.
+
+![Nexus scene knowledge pipeline](docs/images/releases/v3.0.0/expanded/knowledge-pipeline-en.png)
+
+See the [player guide](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-uiux) for the customizable F10 monitor and detailed settings.
 
 <a id="en-comparisons"></a>
 ### In-game comparisons
@@ -62,28 +100,6 @@ The Witcher 3 — Velen · Crookback Bog
 
 <!-- game-compare:en:end -->
 
-<a id="en-interface"></a>
-Six settings pages, eight themes and 15 languages; embedded ReShade or Ctrl+F12 floating window, GameInput devices with seven action combinations, and 19 customizable F10 metrics with named layouts. See the [player guide](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-uiux).
-
-![v3.0.0 actual Stray overview](docs/images/releases/v3.0.0/expanded/overview-f10-en.webp)
-
-<details>
-<summary>Explore themes, controllers, F10 and the knowledge pipeline</summary>
-
-![Eight themes](docs/images/releases/v3.0.0/expanded/themes-en.png)
-
-![Eight themes: actual rendered interface preview, synthetic inputs](docs/images/releases/v3.0.0/expanded/themes-rendered.webp)
-
-![Controller layout engineering preview](docs/images/releases/v3.0.0/expanded/controller-layouts-preview.png)
-
-![Standalone F10 actual game monitor](docs/images/releases/v3.0.0/expanded/monitor-f10-en.webp)
-
-![Custom monitor layout rendered preview](docs/images/releases/v3.0.0/expanded/monitor-diy-edit-wide.png)
-
-![Knowledge pipeline](docs/images/releases/v3.0.0/expanded/knowledge-pipeline-en.png)
-
-</details>
-
 <a id="en-install"></a>
 ### Install & get started
 
@@ -94,7 +110,7 @@ Six settings pages, eight themes and 15 languages; embedded ReShade or Ctrl+F12 
 
 Advanced users: [manual installation and Bridge guide](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-install).
 
-Open ReShade with **Home** (usually), then **Add-ons → NR Nexus**. Start with Balanced; compare NR with **F6**, toggle frame generation with **F7**, and open the monitor with **F10** (fresh-install defaults). Existing key bindings remain unchanged. With the separate Bridge, press **Ctrl+Shift+Home** to switch control to or from its Carrier menu.
+Press **Ctrl+F12** or **Menu+View** on a controller (equivalent buttons on other layouts) to open the Nexus floating window in native and Bridge games. Press the same shortcut again to close it and return input to the game. For the embedded view, open ReShade with **Home**, then **Add-ons → NR Nexus**. **Ctrl+Shift+Home** remains a Bridge compatibility shortcut. Start with Balanced; compare NR with **F6**, toggle frame generation with **F7**, and open the monitor with **F10** (fresh-install defaults). Existing key bindings remain unchanged.
 
 <a id="en-compatibility"></a>
 <a id="en-gpu"></a>
@@ -169,17 +185,55 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 ### 核心功能
 
 | 功能 | 玩家用途 |
-| --- | --- |
-| **DLSS 神经渲染（NR）** | 改善光影、色彩和细节；兼容路径支持最多四层 NR，逐层独立选择模型、风格和工作分辨率。 |
-| **补帧** | 可独立于 NR 使用，算法可选 NVIDIA VFG、XeSS-FG、DLSS-G、Frayxel-FG 或 AMD FSR FG，兼容路径支持固定倍率及自动／动态倍率。Frayxel-FG 支持增强 HUD 保护；VFG 中、高画质另有可选优化版 DirectML 推理后端。[使用指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-frame-generation)。 |
-| **DLSS 超分／DLAA** | 改善性能或抗锯齿效果；调整原生 DLSS 或替换受支持的 FSR／XeSS 超分。Bridge 还可在 Present 阶段将较低游戏分辨率放大到更大的输出，并可选用实验性游戏深度和估算运动。 |
-| **RTX VSR** | 放大游戏最终画面或去模糊，包括兼容的无原生超分游戏。 |
-| **SDR 转 HDR** | 使用 RenoFX、RenoFX + HAnS 或 NVIDIA TrueHDR 转换 SDR 游戏，自动选择 HDR10／scRGB 输出，可独立于 NR 使用。[使用指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-sdr-hdr)。 |
-| **NVIDIA Reflex** | 在兼容补帧路径上降低输入延迟并管理帧率上限。 |
-| **预设与监视器** | 使用轻量、均衡、极致预设快速起步，保存个人方案并观察实时性能。 |
-| **跨 API 与 32 位游戏** | 独立 64 位 Carrier 为兼容老游戏和 32 位渲染器提供 NR、超分、VSR、补帧与 HDR。全屏可跟随游戏或强制无边框。 |
+|---|---|
+| **DLSS 5 神经渲染（NR）** | 改善光影、色彩和细节；RTX 20–50 系列适用路线最多四层独立配置，使用有效原生／场景感知数据或适用估算。 |
+| **DLSS 超分／DLAA** | 支持原生 DLSS、适用的 FSR/XeSS 替换、实验性 DX11 TAA 接管及原生／Bridge 路线的呈现处理。可控制游戏渲染尺寸时能降低内部渲染成本；单纯呈现放大不降低游戏内部渲染负荷。 |
+| **帧生成（FG）** | 保留适用原生补帧，也可独立使用 NVIDIA VFG、XeSS-FG、DLSS-G、Frayxel-FG 或 AMD FSR FG；固定及动态倍率取决于模型和送显路径。Frayxel-FG 提供可选增强 HUD 保护。 |
+| **场景感知（Scene Feed）** | 在 NR、SR、FG 间自动共享有效游戏／模组数据、发现重建的数据及适用运动估算。 |
+| **SDR 转 HDR** | RenoFX、RenoFX + HAnS 或 NVIDIA TrueHDR 转换 SDR，可独立于 NR 使用。 |
+| **低延迟** | Nexus 自有兼容 Streamline 送显提供 Reflex On／可选 Boost，保留原生游戏 Reflex；适用 Intel SDK 路线提供 XeLL。 |
+| **跨 API／经典游戏** | 原生 x64 DX11/12/Vulkan；适用 x86/x64 DX9/10/11/12、OpenGL、Vulkan 按需通过 Bridge/Carrier。DX8 及更早 Direct3D、DirectDraw 与 Glide 使用适用兼容层。自动全屏按需处理独占模式，保留普通窗口。 |
 
-**v3.0.0 新增。** 选择一套[全链路方案](docs/USER_GUIDE.md#zh-game-preset)，一起配置 NR、[DLSS 超分](docs/USER_GUIDE.md#zh-unified-sr)、[场景感知](docs/USER_GUIDE.md#zh-scene-feed)和[补帧](docs/USER_GUIDE.md#zh-frame-generation)。兼容的新安装从均衡开始，升级保留已有设置。全新的[设置中心](docs/USER_GUIDE.md#zh-uiux)增加手柄友好的悬浮窗口、自适应 ReShade 内嵌界面和实际消费数据的图层查看。概览及超分状态显示真实输入／输出尺寸。F10 提供 19 项可选指标和命名布局。场景知识库及匿名一键贡献支持跨游戏使用。部分实机场景已验菜单、图层查看及同条件显示帧时间；实测及适用范围见 [v3.0.0 Release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v3.0.0)。
+实际功能取决于显卡、运行库、渲染接口及游戏。[兼容性](#zh-compatibility) · [v3.0.0 发布与验收证据](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v3.0.0)。
+
+<a id="zh-interface"></a>
+
+### 全新设置中心
+
+六大设置页、一个全链路方案、常用开关与真实运行状态。独立悬浮窗与 ReShade 内嵌界面共用设置。
+
+![全新设置中心](docs/images/releases/v3.0.0/expanded/overview-f10-en.webp)
+
+全链路方案协同 NR、DLSS 超分、补帧及场景感知，在适用路线自动调度。
+
+| 方案 | 玩家目标 |
+|---|---|
+| **轻量** | 降低 NR 开销 |
+| **均衡** | 推荐起步 |
+| **极致** | 画质优先 |
+| **自定义 1–3** | 保存自己的设置 |
+
+[详细方案参数](docs/USER_GUIDE.md#zh-game-preset)。
+
+### 八套界面主题
+
+选择适合游戏的界面风格。宽窄窗口自动适配，轻量动效可关闭。
+
+![八套界面主题](docs/images/releases/v3.0.0/expanded/themes-rendered.webp)
+
+### 手柄优先体验
+
+LB/RB 切换页面，支持组合快捷键、设备图标与屏幕编辑器。GameInput 识别适用设备，保留 XInput 兜底。
+
+![手柄优先体验](docs/images/releases/v3.0.0/expanded/controller-layouts-preview.png)
+
+### Nexus 自研场景知识流水线
+
+社区研究与真实游戏证据转化为可跨游戏复用的 NR、SR、FG 场景数据规则。v3.0.0 内置 v8：294 个游戏档案、623 条规则、1,163 个字段、42 份报告。
+
+![Nexus 自研场景知识流水线](docs/images/releases/v3.0.0/expanded/knowledge-pipeline-zh.png)
+
+自定义 F10 监视器及详细设置见[玩家指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-uiux)。
 
 <a id="zh-comparisons"></a>
 ### 实机画面对比
@@ -198,28 +252,6 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 
 <!-- game-compare:zh:end -->
 
-<a id="zh-interface"></a>
-六页设置中心、八套主题、15 种语言，ReShade 内嵌或 Ctrl+F12 独立悬浮窗；GameInput 手柄识别与七项动作组合，F10 的 19 项可选指标与命名布局。详见[玩家指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-uiux)。
-
-![正式 3.0.0《迷失》实际概览](docs/images/releases/v3.0.0/expanded/overview-f10-en.webp)
-
-<details>
-<summary>展开主题、手柄、F10 与知识流水线图表</summary>
-
-![八套主题](docs/images/releases/v3.0.0/expanded/themes-zh.png)
-
-![八套主题实际界面渲染预览（合成场景）](docs/images/releases/v3.0.0/expanded/themes-rendered.webp)
-
-![手柄布局工程预览](docs/images/releases/v3.0.0/expanded/controller-layouts-preview.png)
-
-![独立 F10 实机监视器](docs/images/releases/v3.0.0/expanded/monitor-f10-en.webp)
-
-![自定义监视器实际界面预览](docs/images/releases/v3.0.0/expanded/monitor-diy-edit-wide.png)
-
-![知识流水线](docs/images/releases/v3.0.0/expanded/knowledge-pipeline-zh.png)
-
-</details>
-
 <a id="zh-install"></a>
 ### 安装与快速上手
 
@@ -230,13 +262,13 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 
 高级用户：[手动安装及 Bridge 指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-install)。
 
-通常按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**。建议从均衡起步；默认快捷键 **F6** 比较 NR 开／关，**F7** 切换补帧，**F10** 打开监视器。已有快捷键保持原设置。使用独立 Bridge 时，按 **Ctrl+Shift+Home** 在游戏与 Carrier 菜单之间切换控制。
+原生及 Bridge 游戏中，按 **Ctrl+F12** 或手柄 **Menu+View**（其他手柄对应按键）打开 Nexus 独立悬浮窗，再按一次关闭并将输入归还游戏。内嵌界面可按 **Home** 打开 ReShade，再进 **Add-ons → NR Nexus**。**Ctrl+Shift+Home** 仍是 Bridge 兼容快捷键。 建议从均衡起步；默认 **F6** 对比 NR、**F7** 切换补帧、**F10** 打开监视器，升级保留已有键位。
 
 <a id="zh-compatibility"></a>
 <a id="zh-gpu"></a>
 ### 兼容性
 
-**v2.3.0** 在 Windows x64 上支持以下跨 API 接入路线。各功能的显卡与运行库要求有所不同。
+**v3.0.0** 在 Windows x64 上支持以下跨 API 接入路线。各功能的显卡与运行库要求有所不同。
 
 | 游戏渲染接口 | 安装方式 |
 | --- | --- |
