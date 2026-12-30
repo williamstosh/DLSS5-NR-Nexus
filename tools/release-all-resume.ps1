@@ -461,23 +461,35 @@ function Read-ReleaseAllPassedSuite {
         } catch { Write-Host "Re-testing $Suite (unusable partial All evidence at $source): $($_.Exception.Message)" }
     }
 }
-# These are release evidence readers, not compiler inputs. The fixtures use
-# Get-ReleaseParityBuildContext; that function and the rest of the file must
-# stay byte-identical outside final ordinary/DEV pairing.
+# The runner dot-sources the checker only to identify the actual source,
+# host and dependency context. Registration and final pairing separately
+# execute against the current checker, not the historical one.
 function Get-ReleasePairReaderHashes([string]$Repository, [string]$Previous) {
     if ($Previous -cnotmatch '^[0-9a-f]{40}$') { return }
     $relative = 'tools/check-release-experiment-parity.ps1'
-    $oldLines = @(& git --no-optional-locks -C $Repository show "${Previous}:$relative")
-    if ($LASTEXITCODE -ne 0 -or !$oldLines.Count) { return }
-    $old = ($oldLines -join "`n") + "`n"
+    $raw = Get-ReleaseAllCommitBlob $Repository $Previous $relative
+    $old = [Text.Encoding]::UTF8.GetString($raw).Replace("`r`n","`n")
     $now = [IO.File]::ReadAllText((Join-Path $Repository $relative)).Replace("`r`n","`n")
-    function Remove-PairReader([string]$Text) {
-        $start = $Text.IndexOf('function Assert-ReleaseParityBuildPair(')
-        $end = $Text.IndexOf('function Compare-ReleaseParityCase(', $start)
-        if ($start -lt 0 -or $end -le $start) { throw 'Release parity checker function boundaries changed.' }
-        return $Text.Remove($start, $end-$start)
+    $sources = foreach ($body in @($old,$now)) {
+        $tokens = $null; $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseInput($body,[ref]$tokens,[ref]$errors)
+        if ($errors.Count) { return }
+        $functions = @{}
+        $dotSourceStatements = [Collections.Generic.List[string]]::new()
+        foreach ($statement in $ast.EndBlock.Statements) {
+            if ($statement -is [Management.Automation.Language.FunctionDefinitionAst]) {
+                $functions[$statement.Name] = $statement.Extent.Text
+            } else {
+                $dotSourceStatements.Add($statement.Extent.Text)
+                if ($statement.Extent.Text -ceq 'if ($MyInvocation.InvocationName -eq ''.'') { return }') { break }
+            }
+        }
+        if (!$functions['Get-ReleaseParityBuildContext'] -or !$functions['Get-ReleaseParityGitRevision'] -or
+            $dotSourceStatements.Count -ne 1) { return }
+        [ordered]@{buildContext=$functions['Get-ReleaseParityBuildContext'];gitRevision=$functions['Get-ReleaseParityGitRevision'];
+            dotSource=@($dotSourceStatements);parameters=$ast.ParamBlock.Extent.Text} | ConvertTo-Json -Depth 4 -Compress
     }
-    if ((Remove-PairReader $old) -cne (Remove-PairReader $now)) { return }
+    if ($sources.Count -ne 2 -or $sources[0] -cne $sources[1]) { return }
     return @($old,$old.Replace("`n","`r`n") | ForEach-Object {
         [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_)))
     })
