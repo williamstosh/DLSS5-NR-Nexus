@@ -102,6 +102,21 @@ Use the [manual Bridge setup](https://github.com/williamstosh/DLSS5-NR-Nexus/wik
 
 Consult the [player Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki) or [open an issue](https://github.com/williamstosh/DLSS5-NR-Nexus/issues) with the game, GPU/driver, Nexus version, settings and reproduction steps.
 
+<a id="en-sources"></a>
+### Credits & license
+
+NR Nexus is built on the work of the following developers and communities. These links distinguish project foundations, adapted implementations, research and SDKs; they do not imply that every referenced project's code is incorporated.
+
+- **Project foundations:** [ReShade](https://reshade.me/) (Patrick Mours and contributors), [RenoDX](https://github.com/clshortfuse/renodx) (Carlos Lopez Jr.) and [Lecram's V8.5 RC10 source](https://github.com/Yukikaze20170315/RenoDX-DLSS5-Generic/tree/v8.5dev).
+- **Neural rendering and cross-API integration:** Hussain Abdullah's [GITC-Uplift](https://github.com/ghostinthecamera/GITC-Uplift), [DLSS5 ReShade AIO](https://github.com/kibblerz/DLSS5-Reshade-AIO) and [DLSS5 Feeder](https://github.com/jlrouzies-fr/DLSS5-Feeder) informed model selection, resource transport and compatibility.
+- **Scene Feed and community knowledge:** Michael Robles' [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker), ImDreamt's [RenoDX MFG Unlock](https://github.com/mavismmg/MFGAdaUnlock-RenoDx), Filippo Tarpini's [Luma Framework](https://github.com/Filoppi/Luma-Framework), GreatDanish's [VisageDLSS](https://github.com/GreatDanish1026/VisageDLSS) and Scott Dinwiddie's [StrayDLSS](https://github.com/GreatDanish1026/StrayDLSS), Gabarsolon's [DLSS Addons](https://github.com/Gabarsolon/dlss-addons) and [Unity Upscaler Bridge](https://github.com/cdozdil/UnityUpscalerBridge). These supply adapted scene-data code, game-specific observations and research references.
+- **Frame generation and HDR:** shiquc's [Frayxel](https://github.com/shiquc/Frayxel-Frame-Generation), [Veyra-NRVideo](https://github.com/Likely7/Veyra-NRVideo), and Carlos Lopez's [RenoFX HDR Toolkit and HAnS](https://github.com/clshortfuse/renofx).
+- **Vendor SDKs:** [NVIDIA DLSS](https://github.com/NVIDIA/DLSS), [Streamline](https://github.com/NVIDIA-RTX/Streamline), [Maxine VFX / TrueHDR](https://pypi.nvidia.com/nvidia-vfx/), [Intel XeSS and XeLL](https://github.com/intel/xess), and [AMD FidelityFX](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK).
+- **Monitoring and interaction:** [PresentMon](https://github.com/GameTechDev/PresentMon), Omar Cornut's [Dear ImGui](https://github.com/ocornut/imgui), [Microsoft GameInput](https://www.nuget.org/packages/Microsoft.GameInput/4.1.327), [Kenney Input Prompts](https://kenney.nl/assets/input-prompts), [SDL](https://github.com/libsdl-org/SDL), [Special K](https://github.com/SpecialKO/SpecialK) and [Prism NR](https://github.com/ChefDavid0815/prism-nr).
+- **Installation and legacy graphics:** [RHI](https://github.com/RankFTW/RHI), [DXVK](https://github.com/doitsujin/dxvk), Dege's [dgVoodoo2](https://github.com/dege-diosg/dgVoodoo2) and Patrick Mours' [d3d8to9](https://github.com/crosire/d3d8to9).
+
+[Original source history](https://github.com/williamstosh/RenoDX-DLSS5-Generic) · [MIT license](LICENSE) · [Full third-party notices](THIRD_PARTY_NOTICES.md) · [Scene Feed data notices](database/THIRD_PARTY_NOTICES.md). This is an independent, unofficial project. Third-party SDKs, models and adapted works retain their respective license terms, including Luma's non-commercial terms for attributed material.
+
 <a id="en-build"></a>
 ### Developer build
 
@@ -122,10 +137,6 @@ For an unpublished developer/test candidate, VFG Performance contributors can ru
 
 [Detailed build, test and packaging instructions](docs/BUILD.md#english). [CI](.github/workflows/ci.yml) · [Release workflow](.github/workflows/release.yml).
 
-<a id="en-sources"></a>
-### Credits & license
-
-Built on [RenoDX](https://github.com/clshortfuse/renodx) and [Lecram's V8.5 RC10 source](https://github.com/Yukikaze20170315/RenoDX-DLSS5-Generic/tree/v8.5dev). Thanks to Hussain Abdullah ([GITC-Uplift](https://github.com/ghostinthecamera/GITC-Uplift)) for model-selection research, and to community contributors. [Original source history](https://github.com/williamstosh/RenoDX-DLSS5-Generic) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md). Independent, unofficial project; third-party SDKs and models retain their own licenses. Scene Feed implementation references and reused code: [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker), [RenoDX MFG Unlock / ImDreamt](https://github.com/mavismmg/MFGAdaUnlock-RenoDx); also [Luma](https://github.com/Filoppi/Luma-Framework), [RenoFX](https://github.com/clshortfuse/renofx), NVIDIA TrueHDR, [Frayxel](https://github.com/shiquc/Frayxel-Frame-Generation), [RHI](https://github.com/RankFTW/RHI), [PresentMon](https://github.com/GameTechDev/PresentMon), [GameInput](https://www.nuget.org/packages/Microsoft.GameInput/4.1.327) and [Kenney](https://kenney.nl/assets/input-prompts). Full credits and sources are in the notices and release notes.
 
 ## 简体中文
 
@@ -208,6 +219,21 @@ RHI 新集成公开发行前，请按[手动 Bridge 指南](https://github.com/w
 
 查阅[玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)，或[提交问题](https://github.com/williamstosh/DLSS5-NR-Nexus/issues)，附游戏、显卡／驱动、Nexus 版本、设置及复现步骤。
 
+<a id="zh-sources"></a>
+### 来源、致谢与许可证
+
+NR Nexus 建立在以下开发者和社区的成果之上。链接分别对应项目基础、实际适配成果、研究参考和 SDK，并非所有参考项目的源码均已移植。
+
+- **项目基础：** [ReShade](https://reshade.me/)（Patrick Mours 与贡献者）、[RenoDX](https://github.com/clshortfuse/renodx)（Carlos Lopez Jr.）和 [Lecram V8.5 RC10 源码](https://github.com/Yukikaze20170315/RenoDX-DLSS5-Generic/tree/v8.5dev)。
+- **神经渲染与跨 API 接入：** Hussain Abdullah 的 [GITC-Uplift](https://github.com/ghostinthecamera/GITC-Uplift)、[DLSS5 ReShade AIO](https://github.com/kibblerz/DLSS5-Reshade-AIO) 和 [DLSS5 Feeder](https://github.com/jlrouzies-fr/DLSS5-Feeder)，为模型选择、资源传输及兼容性提供参考。
+- **Scene Feed 与社区知识库：** Michael Robles 的 [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)、ImDreamt 的 [RenoDX MFG Unlock](https://github.com/mavismmg/MFGAdaUnlock-RenoDx)、Filippo Tarpini 的 [Luma Framework](https://github.com/Filoppi/Luma-Framework)、GreatDanish 的 [VisageDLSS](https://github.com/GreatDanish1026/VisageDLSS)、Scott Dinwiddie 的 [StrayDLSS](https://github.com/GreatDanish1026/StrayDLSS)、Gabarsolon 的 [DLSS Addons](https://github.com/Gabarsolon/dlss-addons) 和 [Unity Upscaler Bridge](https://github.com/cdozdil/UnityUpscalerBridge)。这些项目提供实际适配的场景数据代码、游戏观察及研究参考。
+- **帧生成与 HDR：** shiquc 的 [Frayxel](https://github.com/shiquc/Frayxel-Frame-Generation)、[Veyra-NRVideo](https://github.com/Likely7/Veyra-NRVideo) 和 Carlos Lopez 的 [RenoFX HDR Toolkit 与 HAnS](https://github.com/clshortfuse/renofx)。
+- **厂商 SDK：** [NVIDIA DLSS](https://github.com/NVIDIA/DLSS)、[Streamline](https://github.com/NVIDIA-RTX/Streamline)、[Maxine VFX / TrueHDR](https://pypi.nvidia.com/nvidia-vfx/)、[Intel XeSS 与 XeLL](https://github.com/intel/xess) 和 [AMD FidelityFX](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)。
+- **监视与交互：** [PresentMon](https://github.com/GameTechDev/PresentMon)、Omar Cornut 的 [Dear ImGui](https://github.com/ocornut/imgui)、[Microsoft GameInput](https://www.nuget.org/packages/Microsoft.GameInput/4.1.327)、[Kenney Input Prompts](https://kenney.nl/assets/input-prompts)、[SDL](https://github.com/libsdl-org/SDL)、[Special K](https://github.com/SpecialKO/SpecialK) 和 [Prism NR](https://github.com/ChefDavid0815/prism-nr)。
+- **安装与早期图形 API：** [RHI](https://github.com/RankFTW/RHI)、[DXVK](https://github.com/doitsujin/dxvk)、Dege 的 [dgVoodoo2](https://github.com/dege-diosg/dgVoodoo2) 和 Patrick Mours 的 [d3d8to9](https://github.com/crosire/d3d8to9)。
+
+[原始源码历史](https://github.com/williamstosh/RenoDX-DLSS5-Generic) · [MIT 许可](LICENSE) · [完整第三方声明](THIRD_PARTY_NOTICES.md) · [Scene Feed 数据第三方声明](database/THIRD_PARTY_NOTICES.md)。本项目为独立非官方项目，第三方 SDK、模型和适配成果保留各自的许可条款，包括已注明来源的 Luma 内容所适用的非商业条款。
+
 <a id="zh-build"></a>
 ### 开发者构建
 
@@ -227,8 +253,3 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 [详细构建、测试与打包说明](docs/BUILD.md#简体中文)。[CI](.github/workflows/ci.yml) · [发布工作流](.github/workflows/release.yml)。
 
 开发/测试候选版的 VFG 性能模式的跨显卡离屏烟测（运行真实 Worker，无需启动游戏）：在本地项目源码目录执行（不限盘符） `pwsh ./tools/test-vfg-portable.ps1 -Vendor AMD`（可选 NVIDIA、AMD 或 Intel；`-RuntimeDirectory` 可指定项目内解压的 Full 包中的 `NR-Nexus` 目录）。可用 `-Model 1 -FlowShortSide 720` 指定 Medium 模型光流短边（540/720/864/1080）；High（模型 2）支持 384/416/448/480/540。不指定时默认 540。Core 单独不含完整共享运行库，请使用 Full 测试包或在项目测试目录组装完整的 RHI 载荷，不直接使用游戏安装目录。
-
-<a id="zh-sources"></a>
-### 来源、致谢与许可证
-
-基于 [RenoDX](https://github.com/clshortfuse/renodx) 及 [Lecram V8.5 RC10 源码](https://github.com/Yukikaze20170315/RenoDX-DLSS5-Generic/tree/v8.5dev)，感谢 Hussain Abdullah（[GITC-Uplift](https://github.com/ghostinthecamera/GITC-Uplift)）的模型选择研究及社区贡献者。[原始源码历史](https://github.com/williamstosh/RenoDX-DLSS5-Generic) · [MIT 许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)。独立的非官方项目；第三方 SDK 及模型保留原许可。 场景感知特别感谢 [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)、[RenoDX MFG Unlock / ImDreamt](https://github.com/mavismmg/MFGAdaUnlock-RenoDx) 的源码及研究，另感谢 [Luma](https://github.com/Filoppi/Luma-Framework)、[RenoFX](https://github.com/clshortfuse/renofx)、NVIDIA TrueHDR、[Frayxel](https://github.com/shiquc/Frayxel-Frame-Generation)、[RHI](https://github.com/RankFTW/RHI)、[PresentMon](https://github.com/GameTechDev/PresentMon)、[GameInput](https://www.nuget.org/packages/Microsoft.GameInput/4.1.327)、[Kenney](https://kenney.nl/assets/input-prompts)。实际来源和许可证见第三方声明及发布说明。
