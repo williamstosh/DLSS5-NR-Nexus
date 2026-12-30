@@ -610,7 +610,7 @@ foreach ($item in $Suite) {
         $arguments = $common + @('/X', '/Y-', "/I$SourceRoot", "/I$msvcInclude", "/I$ucrtInclude")
         if (-not $explicitMode) { $arguments += '/UNR_NEXUS_DEV_CONTROL' }
     }
-    if ($item -eq 'control-mask-execution' -or $item -in $vulkanGpuSuites) {
+    if ($item -in @('control-mask-execution','layer-view-consumed') -or $item -in $vulkanGpuSuites) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries

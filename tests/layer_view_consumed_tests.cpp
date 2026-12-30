@@ -1,14 +1,124 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include <windows.h>
+#define VK_USE_PLATFORM_WIN32_KHR
 #include "../ui/layer_view_capture_vk.hpp"
 #include "../ui/layer_view_capture_submission.hpp"
 #include "../ui/layer_view_owned_dx12.hpp"
+#include <deps/imgui/imgui.h>
+#include "../ui/layer_view_gui.hpp"
+#include "vulkan_test_api_stubs.hpp"
 
 #include <cassert>
 #include <cstdio>
 
 namespace lv = renodx::addons::dlss5::ui::layer_view;
 
+void CheckFinalVkGuiRetirement() {
+  namespace api = reshade::api;
+  struct Device final : nr::test::vk::DeviceApiStubs {
+    uint64_t completed = 0;
+    uint64_t get_native() const override { return 7; }
+    uint64_t get_completed_fence_value(api::fence fence) const override {
+      assert(fence.handle == 9);
+      return completed;
+    }
+  } device;
+  struct Queue final : api::command_queue {
+    api::device* owner = nullptr;
+    uint64_t signaled = 0;
+    uint64_t get_native() const override { return 8; }
+    void get_private_data(const uint8_t*, uint64_t*) const override {}
+    void set_private_data(const uint8_t*, uint64_t) override {}
+    api::device* get_device() override { return owner; }
+    api::command_queue_type get_type() const override { return api::command_queue_type::graphics; }
+    api::command_list* get_immediate_command_list() override { return nullptr; }
+    void wait_idle() const override { assert(false); }
+    void flush_immediate_command_list() const override { assert(false); }
+    void begin_debug_event(const char*, const float*) override {}
+    void end_debug_event() override {}
+    void insert_debug_marker(const char*, const float*) override {}
+    bool wait(api::fence, uint64_t) override { assert(false); return false; }
+    bool signal(api::fence fence, uint64_t value) override {
+      assert(fence.handle == 9 && value > signaled);
+      signaled = value;
+      return true;
+    }
+    uint64_t get_timestamp_frequency() const override { return 0; }
+  } queue;
+  struct Swapchain final : api::swapchain {
+    api::device* owner = nullptr;
+    uint64_t get_native() const override { return 10; }
+    void get_private_data(const uint8_t*, uint64_t*) const override {}
+    void set_private_data(const uint8_t*, uint64_t) override {}
+    api::device* get_device() override { return owner; }
+    void* get_hwnd() const override { return nullptr; }
+    api::resource get_back_buffer(uint32_t) override { return {}; }
+    uint32_t get_back_buffer_count() const override { return 1; }
+    uint32_t get_current_back_buffer_index() const override { return 0; }
+    bool check_color_space_support(api::color_space) const override { return false; }
+    api::color_space get_color_space() const override { return api::color_space::unknown; }
+  } swapchain;
+  queue.owner = swapchain.owner = &device;
+
+  const auto window = reinterpret_cast<HWND>(uintptr_t{11});
+  const auto runtime = reinterpret_cast<api::effect_runtime*>(uintptr_t{12});
+  lv::AttachFinalVkWindow(window);
+  lv::SetRequest({.consumer = lv::Reader::FG, .mode = lv::Mode::MOTION});
+  const auto request = lv::GetRequest();
+  const auto make_read = [](uint64_t frame_serial, bool pending, uint64_t completion, const lv::Request& frame_request) {
+    return lv::GuiRead{
+        .preview = std::make_shared<lv::Preview>(lv::Preview{
+            .details = {.consumer = frame_request.consumer, .sequence = frame_serial, .frame_serial = frame_serial},
+            .request = frame_request}),
+        .vk_imported = std::make_shared<lv::GuiImportedVk>(), .view = {frame_serial},
+        .pending = pending, .completion = completion};
+  };
+
+  auto& surface = lv::gui_surfaces[runtime];
+  surface.device = &device;
+  surface.queue = &queue;
+  surface.swapchain = swapchain.get_native();
+  surface.fence = {9};
+  surface.next_value = 1;
+  surface.final_vk = window;
+  surface.reads.push_back(make_read(100, false, 1, request));
+  const std::weak_ptr<lv::GuiImportedVk> first_lease = surface.reads.front().vk_imported;
+  surface.reads.push_back(make_read(101, true, 0, request));
+  surface.current = surface.reads.back().preview.get();
+  lv::gui_work.store(true);
+  // DrawGui's early poll still sees no completed read. The older read only
+  // becomes complete immediately before FinishGui; the new one is in flight.
+  lv::PublishCompletedFinalVk(surface, request);
+  assert(!lv::ReadFinalVkImage(window, request, device.get_native()));
+  device.completed = 1;
+  lv::FinishGui(&queue, &swapchain);
+  auto image = lv::ReadFinalVkImage(window, request, device.get_native());
+  assert(image && image->preview->details.frame_serial == 100 && image->completion == 1);
+  assert(queue.signaled == 2 && surface.reads.size() == 1 && surface.reads.front().completion == 2);
+  assert(surface.published_serial == 100 && !first_lease.expired());
+  image.reset();
+  device.completed = 2;
+  lv::FinishGui(&queue, &swapchain);
+  image = lv::ReadFinalVkImage(window, request, device.get_native());
+  assert(image && image->preview->details.frame_serial == 101 && image->completion == 2);
+  assert(surface.published_serial == 101 && first_lease.expired());
+  image.reset();
+
+  // A changed generation cannot publish a completed old-generation read.
+  lv::SetRequest({.consumer = lv::Reader::FG, .mode = lv::Mode::DEPTH});
+  const auto next_request = lv::GetRequest();
+  surface.reads.push_back(make_read(102, false, 2, request));
+  lv::FinishGui(&queue, &swapchain);
+  assert(surface.published_serial == 101 && surface.reads.empty());
+  assert(!lv::ReadFinalVkImage(window, next_request, device.get_native()));
+  lv::SetRequest({});
+  surface.reads.push_back(make_read(103, false, 2, lv::GetRequest()));
+  lv::FinishGui(&queue, &swapchain);
+  assert(!lv::gui_surfaces.contains(runtime) && !lv::gui_work.load());
+  assert(!lv::ReadFinalVkImage(window, lv::GetRequest(), device.get_native()));
+  lv::DetachFinalVkWindow(window);
+  std::puts("PASS final Vulkan GUI completed-read publication before retirement");
+}
 int main() {
   assert(lv::GetRequest().mode == lv::Mode::OFF);
   lv::SetDetailsWanted(true);
@@ -167,5 +277,6 @@ int main() {
 #else
   constexpr int dev = 0;
 #endif
+  CheckFinalVkGuiRetirement();
   std::printf("PASS layer-view-consumed evidence=CPU dev=%d\n", dev);
 }
