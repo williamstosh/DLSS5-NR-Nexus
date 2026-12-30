@@ -53,6 +53,25 @@
     }
     throw std::runtime_error("r7 production settings scroller missing");
   };
+  const auto result_scope = [&]() -> const ui::FoldScope& {
+    return ui::fold_scopes[8 + runtime::ui_selected_pass];
+  };
+  const auto result_fold = [&](const char* key) {
+    const auto& scope = result_scope();
+    const auto shared = scope.shared.find(key);
+    check(shared != scope.shared.end() && shared->second.widget != 0,
+          "r7 real result fold registers its stable key in the selected pass scope");
+    const auto widget = shared->second.widget;
+    const auto node = scope.nodes.find(widget);
+    check(node != scope.nodes.end() && node->second.seen && node->second.epoch == scope.epoch
+              && shared->second.epoch == scope.epoch,
+          "r7 actual result fold consumes the selected pass command");
+    // The stable key resolves to the real widget ID even when the translated
+    // header is clipped. The widget and shared host-transfer receipt must agree.
+    const bool actual = settings_window()->StateStorage.GetInt(widget, 0) != 0;
+    check(actual == shared->second.open, "r7 actual result fold agrees with its shared disclosure state");
+    return actual;
+  };
   runtime::edit_reuse_enabled = false;
   runtime::nr_adaptive_enabled = false;
   panel_width = 600.f;
@@ -140,12 +159,20 @@
       check(find(id).id != 0, "r7 narrow quality retains all common resolution controls");
     }
     if (resolution_dropdown) {
-      // The old heading rectangle may have scrolled offscreen when opening
-      // the combo. Close the actual popup through its normal Escape input.
-      io.AddKeyEvent(ImGuiKey_Escape, true);
+      // In this mouse-only fixture ImGui keyboard navigation is disabled,
+      // so Escape need not dismiss a combo. Click the empty left side of
+      // the fixed controls row, rather than a stale/offscreen text rectangle.
+      const auto expand = find("expand_all");
+      const ImVec2 outside(expand.window->InnerRect.Min.x + 3.f, expand.rect.GetCenter().y);
+      check(outside.x < expand.rect.Min.x, "r7 popup dismissal uses an empty part of the controls row");
+      io.AddMousePosEvent(outside.x, outside.y);
       frame();
-      io.AddKeyEvent(ImGuiKey_Escape, false);
+      io.AddMouseButtonEvent(0, true);
+      frame();
+      io.AddMouseButtonEvent(0, false);
       frame(); frame();
+      check(!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel),
+            "r7 real pointer click dismisses the resolution dropdown");
     }
     // The chain is now above this editor. Bring the actual resolution row into
     // the viewport instead of requiring an off-screen native slider label.
@@ -157,11 +184,17 @@
     check(settings_window()->ScrollbarY && settings_window()->ScrollMax.y > 0.f,
           "r7 narrow common quality exposes a real vertical scroller");
     const auto unchanged = profile::Snapshot();
+    const auto before_expand = result_scope().epoch;
     click(find("expand_all"));
-    check(fold_open(ui::text::kResultLimits) && fold_open(ui::text::kResultTemporal),
+    check(result_scope().epoch == before_expand + 1 && result_scope().target,
+          "r7 real Expand button dispatches precisely one command after popup dismissal");
+    check(result_fold("result_limits") && result_fold("result_temporal"),
           "r7 expand reaches result limits and temporal controls below all three quality groups");
+    const auto before_collapse = result_scope().epoch;
     click(find("collapse_all"));
-    check(!fold_open(ui::text::kResultLimits) && !fold_open(ui::text::kResultTemporal)
+    check(result_scope().epoch == before_collapse + 1 && !result_scope().target,
+          "r7 real Collapse button dispatches precisely one command");
+    check(!result_fold("result_limits") && !result_fold("result_temporal")
               && profile::Snapshot() == unchanged,
           "r7 collapse changes disclosure state without changing quality settings");
     check(text_item("Core quality").rect.Min.y < text_item("Appearance & result").rect.Min.y,
@@ -195,10 +228,11 @@
     frame();
     // No settling frame: the releasing click must transfer fold ownership now.
     check(runtime::ui_selected_pass == pass, "r7 real chain click selects the requested pass in its release frame");
-    const auto basic = find(ui::text::kResultBasic);
-    check(ui::fold_scopes[8 + pass].nodes.contains(basic.id),
+    const auto& destination = result_scope();
+    check(destination.shared.contains("result_basic") &&
+              destination.nodes.contains(destination.shared.at("result_basic").widget),
           "r7 newly selected editor registers folds in its own scope during the same frame");
-    check(fold_open(ui::text::kResultBasic) == ui::fold_scopes[8 + pass].target,
+    check(result_fold("result_basic") == destination.target,
           "r7 destination applies its pending fold command before drawing the selected editor");
     bool source_unchanged = ui::fold_scopes[8 + source_pass].nodes.size() == source_nodes.size();
     for (const auto& [id, state] : source_nodes) {
@@ -228,13 +262,13 @@
   };
   for (int pass : {1, 2, 3, 0, 1}) select_pass(pass);
   click(find("expand_all"));
-  check(fold_open(ui::text::kResultLimits), "r7 selected pass expand reaches result folds");
+  check(result_fold("result_limits"), "r7 selected pass expand reaches result folds");
   click(find("collapse_all"));
-  check(!fold_open(ui::text::kResultLimits), "r7 selected pass collapse reaches result folds");
+  check(!result_fold("result_limits"), "r7 selected pass collapse reaches result folds");
   select_pass(2);
-  check(fold_open(ui::text::kResultLimits), "r7 another pass retains its own expanded disclosure state");
+  check(result_fold("result_limits"), "r7 another pass retains its own expanded disclosure state");
   select_pass(1);
-  check(!fold_open(ui::text::kResultLimits), "r7 returning to a pass retains its collapsed disclosure state");
+  check(!result_fold("result_limits"), "r7 returning to a pass retains its collapsed disclosure state");
 
   runtime::kModelSteering[1].local_tone.Store(.625f);
   runtime::kLookResult[1].halo.Store(.7f);
