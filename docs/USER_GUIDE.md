@@ -38,7 +38,7 @@ RHI 2.9.7.2 or later uses the full package for a cold install and reuses matchin
 
 #### 2. Install and configure with NR Nexus Manager (v3.0.0+)
 
-RHI 2.9.7.7 or newer is recommended for supported native and Bridge routes; NNM is the second official installation method, a portable manager for native and suitable Bridge routes. Download the matching Manager EXE from a release that includes it. Open it, select the game (or the actual game EXE), choose a renderer only if required, and review the components and download size. The library uses optional public RHI hints to help locate the game EXE and identify likely graphics APIs; the actual executable and renderer remain authoritative. Click **Install** and confirm. If the detected add-on directory may be shared with other games, review that specific path and confirm separately. NNM prepares the correct official host, Nexus runtime and, when needed, the converter and Bridge. Use **Launch** for the manager's normal or private-layer startup method. Exact availability depends on the installed version and verified route.
+RHI 2.9.7.7 or newer is recommended for supported native and Bridge routes; NNM is the second official installation method, a portable manager for native and suitable Bridge routes. Download only the standalone Manager EXE from an [official release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets) that includes it. Open it, select the game (or the actual game EXE), choose a renderer only if required, and review the components and download size. The library uses optional public RHI hints to help locate the game EXE and identify likely graphics APIs; the actual executable and renderer remain authoritative. Click **Install** and confirm. If the detected add-on directory may be shared with other games, review that specific path and confirm separately. NNM prepares the correct official host, Nexus runtime and, when needed, the converter and Bridge. Use **Launch** for the manager's normal or private-layer startup method. Exact availability depends on the installed version and verified route.
 
 Use **Settings and presets** to edit the selected game's supported parameters. Save changes for the next startup; an uninstalled game's draft remains pending until the real version and owner are confirmed. If the game has changed the same setting, compare the values before saving.
 
@@ -46,11 +46,11 @@ In v3.0.0, NNM and the overlay share [six profiles](#en-game-preset). Pick a pro
 
 Open **Compatibility** to contribute saved results from all games, even without selecting one. Select a game to see its settings advice and dated reports. Check versions, hardware and active features before comparing results. See [community contributions](#en-scene-feed).
 
-NNM does not take over an RHI-managed installation. Use **Update**, **Uninstall**, or **Recover** for managed installations after exiting the game. Borrowed/shared components and externally changed files are retained according to the actual ownership record. **Settings** accepts matching official cached/offline assets. Previously verified Release metadata is retained by version, so a restart without Internet access does not revert an installed game to an older version. Uninstall and recovery use the actual installation record. **Feedback** lets you edit a redacted report, save a local ZIP and open GitHub or Discord. Attach it yourself; it does not submit or upload automatically. Existing v2.3.0 and manual ZIP instructions remain below.
+**Manage installations.** NNM does not take over RHI-managed installations. After exiting the game, use **Update**, **Uninstall** or **Recover** for NNM-managed installations. The actual ownership record guides these operations and retains borrowed/shared components and externally changed files. Downloaded official release assets are verified against GitHub’s published SHA-256. **Settings** accepts matching official cached/offline assets; verified Release metadata is retained by version, so an offline restart does not revert an installed game.
 
-NNM checks the official stable Release for a newer Manager when opened. Choose **Update Manager** when it appears, review the version and download size, and confirm. NNM verifies the published SHA-256, replaces only its own executable, then restarts. A failed download or replacement preserves the prior Manager and your per-game files and settings. You can also check manually in **Settings**.
+**Manager self-update.** NNM checks official stable releases at startup or when you check manually in **Settings**. Choose **Update Manager**, review the version and download size, and confirm. NNM downloads and verifies only the Manager EXE, replaces its own executable, then restarts. Failure preserves the previous Manager, game files and settings.
 
-Download only the standalone portable Manager EXE from the official release. The Manager verifies downloads against GitHub's published SHA-256 digest. The footer Wiki and Discord icons open the official help and community. In **Feedback**, edit the report and preview and select any relevant log or configuration attachments. **Save ZIP** exports the redacted bundle locally; attach it yourself to GitHub or Discord. Nothing is uploaded automatically.
+**Help & feedback.** The footer Wiki and Discord icons open official help and community pages. In **Feedback**, edit and preview the redacted report, select relevant logs or configuration attachments, and choose **Save ZIP**. The bundle stays local; attach it yourself on GitHub or Discord. NNM never automatically uploads the issue report.
 
 #### 3. Install, upgrade or remove manually (alternative)
 
@@ -1314,7 +1314,7 @@ RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹�
 
 #### 2. 使用 NR Nexus Manager 安装与设置（v3.0.0 起）
 
-首选 RHI；NNM 是第二种正式安装方式。从包含 Manager 的对应发行版本下载 EXE 并打开。选中游戏（或实际游戏 EXE），只在需要时选择渲染接口，核对组件及下载体积。游戏库利用可选的 RHI 公开提示帮助寻找游戏 EXE 和可能使用的图形 API，以本机实际 EXE 和渲染器为准。点击**安装**并确认；若检测到插件目录可能与其他游戏共用，再核对具体路径并单独确认。NNM 准备正确的官方宿主、Nexus 运行库，按需安装兼容层和 Bridge。点击**启动游戏**可使用正常或私有 Vulkan 层启动方式；具体能力取决于已安装版本和实际验证路线。
+首选 RHI；NNM 是第二种正式安装方式。从包含 Manager 的[官方发行版](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)仅下载独立管理器 EXE 并打开。选中游戏（或实际游戏 EXE），只在需要时选择渲染接口，核对组件及下载体积。游戏库利用可选的 RHI 公开提示帮助寻找游戏 EXE 和可能使用的图形 API，以本机实际 EXE 和渲染器为准。点击**安装**并确认；若检测到插件目录可能与其他游戏共用，再核对具体路径并单独确认。NNM 准备正确的官方宿主、Nexus 运行库，按需安装兼容层和 Bridge。点击**启动游戏**可使用正常或私有 Vulkan 层启动方式；具体能力取决于已安装版本和实际验证路线。
 
 通过**设置与预设**在游戏启动前编辑适用参数。保存后下次启动生效；未安装游戏的草稿在核对实际版本和配置归属后等待应用。游戏内同一参数发生变化时，比较当前值和本轮设置后再保存。
 
@@ -1322,11 +1322,11 @@ v3.0.0 中，NNM 和游戏菜单共用[六个方案槽](#zh-game-preset)。在�
 
 打开**兼容性**即可贡献本机各款游戏已保存的成果，无需选择游戏。选择游戏后还可查看其设置建议和按日期记录的报告；对比结果前，核对版本、硬件和启用的功能。参见[社区贡献](#zh-scene-feed)。
 
-NNM 不接管 RHI 管理的安装。退出游戏后，可管理本次安装的**更新／卸载／恢复**；借用、共享和外部修改的组件按实际归属保留。**设置**支持匹配的官方离线资产，按版本保留已核验的 Release 元数据，断网重启后不会将已安装游戏退回旧版本；卸载和恢复依据实际安装记录。**问题反馈**提供可编辑的脱敏预览，可保存脱敏本地 ZIP，并打开 GitHub 或 Discord 手动提交；不会自动上传。已有 v2.3.0 及手动 ZIP 方法仍见下文。
+**安装管理。** NNM 不接管 RHI 管理的安装。退出游戏后，可对 NNM 管理的安装执行**更新／卸载／恢复**；按实际安装归属保留借用、共享及外部修改的组件。下载的官方发行资产按 GitHub 公布的 SHA-256 校验。**设置**支持匹配的官方缓存或离线资产，按版本保留已核验的 Release 元数据，断网重启不会将已安装游戏退回旧版本。
 
-NNM 打开时会检查 GitHub 官方稳定版本中是否有新版管理器。出现**更新管理器**后核对版本及下载大小，确认即可；NNM 核验发布资产的 SHA-256，仅更新管理器 EXE 并重新启动。下载或替换失败时保留原管理器，同时保留游戏文件和设置。也可在**设置**中手动检查管理器更新。
+**管理器自更新。** NNM 启动时检查官方稳定版，也可在**设置**中手动检查。出现**更新管理器**时，核对版本及下载体积并确认。仅下载并校验管理器 EXE，替换自身并重启。下载或替换失败会保留原管理器、游戏文件及设置。
 
-从官方发布页下载独立便携管理器 EXE 即可。管理器会按 GitHub 公布的 SHA-256 自动校验下载内容。管理器底部的 Wiki 与 Discord 图标可打开官方帮助与社区。选择**反馈**，编辑报告，并逐个预览、勾选需要的日志或配置附件；点击**保存 ZIP**只在本地导出脱敏包，手动在 GitHub 或 Discord 附加提交。不会自动上传。
+**帮助与反馈。** 底部 Wiki 和 Discord 图标打开官方帮助及社区。在**反馈**中编辑、预览脱敏报告，选择相关日志或配置附件，点击**保存 ZIP**。报告包仅保存在本地，请自行附加到 GitHub 或 Discord 提交；NNM 不会自动上传问题报告。
 
 #### 3. 手动安装、升级或卸载（高级）
 
